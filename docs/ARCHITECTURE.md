@@ -127,6 +127,7 @@ Machines:
 - `machine` installs Docker by Docker's own convenience script at a pinned version, and offers no general package or file management
 - One SSH converge path serves rented and owned machines, and the baseline rises with each release of the product
 - Cloud-init on a rented machine installs the access key, the host key the engine generated, and `sudo`, at its first boot alone
+- Google Cloud's Debian image runs Google's guest agent and no cloud-init, and the agent writes and publishes the machine's host keys
 - Vendor machine resources hold their first-boot fields (`user_data`, `ssh_keys`) under `ignore_changes`, and a later key is a marked file of the baseline
 - Machines join the tailnet with their container subnets through their auth key
 - Deploying computer and CI join the tailnet and reach a machine by its Tailscale SSH rules
@@ -147,7 +148,7 @@ Builds:
 - `gix` writes that snapshot: `git2` runs no external filter, and the `ignore` crate drops tracked files that match an ignore pattern
 - `docker/context.rs` reads an app's paths, context being Docker's word, and a build request holds the Dockerfile alone, the builder fetching the snapshot with Git
 - Closures of pnpm and Cargo are read from the snapshot's manifests and lockfile, of uv and .NET by that tool's command in a container of its base
-- A closure's container reading is kept under a hash of the image, the command, and the bytes of each file it read
+- Container readings of a closure are kept under a hash of the image, the command, and the bytes of each file read
 - Under `'machine'` an app image reaches a machine through a registry on the deploying computer, tunnelled by an SSH remote forward
 
 Procedures:
@@ -403,8 +404,10 @@ Binding contract is defined once, as serialized messages, each one JSON value:
 |  [03]   | Complete    | Work's id and delivery, and completed, retry after a delay, failed without retry, or diverged         |
 |  [04]   | Send        | Payload with a dedup key, a delay, and headers its language's layer fills                             |
 |  [05]   | Shutdown    | Phases before and after a grace period, sent as `{ "grace": <text> }`                                 |
-|  [06]   | Worker      | `source` as its link, `timeout` as stated text, `retry` as `{ attempts, cap }`, one per opened worker |
+|  [06]   | Worker      | `source` of its kind, `timeout` as stated text, `retry` as `{ attempts, cap }`, one per opened worker |
 |  [07]   | Calls       | `{ step }`, `{ sleep }`, `{ wait }`, `{ emit }`, and `{ key }` of a running handler, each answered    |
+
+Worker's `source` holds a queue's link, a stream's link and `from`, or a schedule's `cron` and `into`.
 
 Where each concern runs:
 - Cancellation and shutdown reach a language through the one poll a binding keeps open, as Temporal's activity task does

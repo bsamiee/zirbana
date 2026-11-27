@@ -88,11 +88,11 @@ Rules that keep kinds apart:
 - Kinds join through fields alone: a field of one kind accepts a plain value another kind produces, with no glue module between them
 - Each field has a default, and a consumer of one kind never declares another to use it
 - Each vendor integration is a vendor module a consumer imports, and a consumer passes values it produces, never an adapter for a vendor
-- Daemon and keep are two words for two concepts: a daemon is a kind launchd on a Mac or systemd on Linux runs, and keep is a value
-- A daemon and a container take the whole `keep`: `start`, `restart`, `attempts`, `ready`, and `stop`
-- An app process takes `ready` and `stop` of `keep` alone, since it restarts whenever it exits under every `scheduling`
-- A run of a process to completion is `once`, since workload controllers force a restart policy of always
-- An instance holds no `keep`, its member holding how it is kept
+- Daemon and keep are separate words for separate concepts: a daemon is a kind launchd on a Mac or systemd on Linux runs, and keep is a value
+- Daemons and containers take the whole `keep`: `start`, `restart`, `attempts`, `ready`, and `stop`
+- App processes take `ready` and `stop` of `keep` alone, since each restarts whenever it exits under every `scheduling`
+- Runs of a process to completion are `once`, since workload controllers force a restart policy of always
+- Instances hold no `keep`, and an instance's member holds how it is kept
 
 Dagger shows the join: its modules accept a `Service` or `Container` of another module through a constructor argument. Aspire adds each resource kind as its own package beside one AppHost file, Radius keeps resource types apart from environments, and NixOS keeps modules apart from a machine's configuration.
 
@@ -104,7 +104,7 @@ Consumers hold rows and nothing else. A consuming repository states the backend'
 - Self-hosted to hosted: one value under `forms` of the backend or an environment, or one `place` row, with the move the plan derives
 - Machines to cluster: one word of `scheduling`, with the move the plan derives
 
-A logger is the comparison for every kind: a program configures it once where it starts, and code logs through one interface without knowing a destination. A backend states values once where it starts, and code that needs a machine, a container, a daemon, or a worker receives one configured.
+Logging is the comparison for every kind: a program configures a logger once where it starts, and code logs through one interface without knowing a destination. A backend states values once where it starts, and code that needs a machine, a container, a daemon, or a worker receives one configured.
 
 ### [01.4]-[LEVELS]
 
@@ -120,12 +120,12 @@ Levels of a backend and what a declaration at each one states:
 
 Rules that separate levels:
 - Machines hold capacity alone, and a machine row names no service
-- A machine is in one environment
+- Machines are in one environment each
 - Environments place instances on machines or at vendors, and own them
 - Apps request a share of an instance (database on a server, bucket in a store, key prefix in a cache), never a server
-- An instance outlives every app that takes a share of it, since data outlives apps and a share isolates its app
+- Instances outlive every app that takes a share of them, since data outlives apps and a share isolates its app
 - Instances are derived from requests, and an explicit instance replaces the derived one of its member in that environment
-- An app row states no instance class: a dedicated instance is a second instance whose `serves` names that app
+- App rows state no instance class: a dedicated instance is a second instance whose `serves` names that app
 - `place(thing, { on, replicas })` is the one placement word, and what no `place` row places the engine places by capacity and records
 - Every app of a backend runs in every environment, and `apps` of an environment narrows that
 - Catalog members hold every setting a writer never repeats (version policy, ports, roles, tuning, backup, metrics)
@@ -157,7 +157,7 @@ Choice of form for a request follows one order, most specific winning:
 2. Form value for its category under `forms` of the backend
 3. Self-hosted form its catalog member states for that environment's `scheduling`, or the sole form of a member that has one
 
-- A `place` row whose `on` names a hosted form value puts that one instance at its vendor, and every other instance keeps its category's form
+- `on` of a `place` row naming a hosted form value puts that one instance at its vendor, and every other instance keeps its category's form
 - `forms` of the backend and of an environment, and `on` of a `place` row, are the one statement of a hosted form
 - No form follows from which vendors a definition names
 - Radius applies the same order to parameters, environment values overriding recipe-pack values, and Humanitec to definitions
@@ -167,62 +167,63 @@ Consequences for a writer:
 - One value under the backend's `forms` moves one category in every environment, and one under an environment's `forms` moves it there alone
 - Options a form lacks fail planning with part, option, and form named, before any change applies
 - Each refusal names the file and line of the writer's TypeScript or Python source that wrote its value
-- An option that some forms lack is marked on its field in the engine, and each generated builder's doc comment holds that mark
-- A hosted form takes the options of its vendor's service this product integrates, and no raw provider setting passes through
+- Options that some forms lack are marked on their field in the engine, and each generated builder's doc comment holds that mark
+- Hosted forms take the options of their vendor's service this product integrates, and no raw provider setting passes through
 - Categories left out of every app and every environment create nothing
 
 Connection values and settings reach a process as environment variables under one prefix:
-- A connection value is `ZIRBANA_<KEY>_<PROPERTY>`, from an app's `needs` key and one property of its category (`ZIRBANA_DB_URL`)
-- A setting or a secret is `ZIRBANA_<SETTING>`, with an environment's `set` rows applied, and a plan refuses a missing secret by name
-- A key or a setting name is written in upper case with an underscore at each word boundary
-- Connection values and settings share one namespace, and two names that yield one variable are refused at check
-- A `secret()` whose variable is the root key's or an owned machine's key's is refused at check, naming both
-- The prefix keeps every name clear of `PATH`, `HOME`, and an app's own variables, as SST prefixes its links and Aspire its resources
+- Connection values are `ZIRBANA_<KEY>_<PROPERTY>`, from an app's `needs` key and one property of its category (`ZIRBANA_DB_URL`)
+- Settings and secrets are `ZIRBANA_<SETTING>`, with an environment's `set` rows applied, and a plan refuses a missing secret by name
+- Keys and setting names are written in upper case with an underscore at each word boundary
+- Connection values and settings share one namespace, and distinct names that yield one variable are refused at check
+- `secret()` whose variable is the root key's or an owned machine's key's is refused at check, naming both
+- Prefix `ZIRBANA_` keeps every name clear of `PATH`, `HOME`, and an app's own variables, as SST prefixes its links and Aspire its resources
 - OpenTelemetry's own variables reach every app process beside them under their standard names, since no SDK reads a prefix
 - App code reads them with names and types of its own language, and no project commits generated output for it
-- A declared container maps part outputs to the variable names its image reads, through its `env`
+- Declared containers map part outputs to the variable names their image reads, through their `env`
 
 Each category has one list of properties that every member of it emits, ending in `TLS`, modelled on Aspire's connection properties:
 
 | [INDEX] | [CATEGORY]                | [PROPERTIES]                                                                         |
 | :-----: | :------------------------ | :----------------------------------------------------------------------------------- |
 |  [01]   | Relational database       | `HOST`, `PORT`, `USER`, `PASSWORD`, `DATABASE`, `URL`, `POOL_URL`, `READ_URL`, `TLS` |
-|  [02]   | Cache and key-value store | `HOST`, `PORT`, `USER`, `PASSWORD`, `PREFIX`, `URL`, `TLS`                           |
-|  [03]   | Object storage            | `ENDPOINT`, `REGION`, `BUCKET`, `ACCESS_KEY_ID`, `SECRET_ACCESS_KEY`, `TLS`          |
-|  [04]   | Queue                     | `STORE`, `URL`, `NAME`, `TLS`                                                        |
-|  [05]   | Stream                    | `STORE`, `URL`, `NAME`, `RETENTION`, `APP`, `TLS`, a send trimming by `RETENTION`    |
-|  [06]   | Mail                      | `STORE`, `URL`, `NAME`, `FROM`, `TLS`                                                |
-|  [07]   | Identity                  | `ISSUER`, `DISCOVERY_URL`, `JWKS_URL`, `AUDIENCE`, `TLS`                             |
-|  [08]   | Identity sign-in client   | Identity's list, `CLIENT_ID`, `CLIENT_SECRET`, `CALLBACK`, and `SCOPES`              |
-|  [09]   | Another app's process     | `HOST` and `PORT`, no `URL`, named by a `needs` key holding its reference            |
+|  [02]   | Analytical database       | `HOST`, `PORT`, `USER`, `PASSWORD`, `DATABASE`, `ENDPOINT`, `TLS`                    |
+|  [03]   | Cache and key-value store | `HOST`, `PORT`, `USER`, `PASSWORD`, `PREFIX`, `URL`, `TLS`                           |
+|  [04]   | Object storage            | `ENDPOINT`, `REGION`, `BUCKET`, `ACCESS_KEY_ID`, `SECRET_ACCESS_KEY`, `TLS`          |
+|  [05]   | Queue                     | `STORE`, `URL`, `NAME`, `TLS`                                                        |
+|  [06]   | Stream                    | `STORE`, `URL`, `NAME`, `APP`, `TLS`                                                 |
+|  [07]   | Mail                      | `STORE`, `URL`, `NAME`, `FROM`, `TLS`                                                |
+|  [08]   | Identity                  | `ISSUER`, `DISCOVERY_URL`, `JWKS_URL`, `AUDIENCE`, `TLS`                             |
+|  [09]   | Identity sign-in client   | Identity's list, `CLIENT_ID`, `CLIENT_SECRET`, `CALLBACK`, and `SCOPES`              |
+|  [10]   | Another app's process     | `HOST` and `PORT`, no `URL`, named by a `needs` key holding its reference            |
 
 `POOL_URL` is a pooled endpoint and `READ_URL` a read-only one.
 
 ## [02]-[DOCUMENT]
 
-A definition prints one JSON document, and the engine decodes it with the Rust types that describe it, checks it, and resolves it.
+Every definition prints one JSON document, and the engine decodes it with the Rust types that describe it, checks it, and resolves it.
 
 ### [02.1]-[ENCODING]
 
 Rules every value of a document follows:
-- A document holds what its writer stated and no default, each builder printing the fields its writer passed alone
-- A field left out decodes to its type's own default where that default needs no context
-- The resolver applies each default that depends on what a thing is and where it runs, which a document alone does not say
+- Documents hold what their writer stated and no default, each builder printing the fields its writer passed alone
+- Fields left out decode to their type's own default where that default needs no context
+- Resolver applies each default that depends on what a thing is and where it runs, which a document alone does not say
 - `schema` holds the release that printed the document, filled by the kernel from its package's version
 - `schema` is the root's first key in every printed document, so a document of another release is refused at `schema` before any other key is read
-- The engine refuses a `schema` of any release but its own, since it arrives inside the declaring package at one version
+- Engine refuses a `schema` of any release but its own, since it arrives inside the declaring package at one version
 - Every record and every variant refuses an unknown key, and a refused field keeps its exact path from the document's root
-- A value with variants is tagged by its builder's word: the word alone where it takes no field (`"cache"`), else one key holding its fields
-- A tagged value holding a second key beside its tag is refused
-- A vendor builder's tag is its module, a dot, and its builder: one key (`{ "digitalocean.server": {...} }`), or that text where it holds no field
+- Values with variants are tagged by their builder's word: the word alone where it takes no field (`"cache"`), else one key holding its fields
+- Tagged values holding a second key beside their tag are refused
+- Tags of a vendor builder are its module, a dot, and its builder: one key (`{ "digitalocean.server": {...} }`), or that text where it holds no field
 - Vultr, Linode, and AWS each name their machine `instance`, and one key holding the module's name keeps them apart, each refused field at its path
 - Every machine vendor module names its machine builder `server`
 - Each slot taking a vendor's or a member's value is a plain closed enum of its forms in crate `document`, above `catalog` and `providers`
 - Option types of each form stay in their owner's file of `catalog` or `providers`
-- Only a closed enum keeps a refused field's path and lets the description reader refuse two variants of one tag
+- Only a closed enum keeps a refused field's path and lets the description reader refuse a second variant of one tag
 - `network`, each value of `forms`, and each machine's capacity decode as serde's derived externally tagged enums, which keep the variant's key
-- A form refused in a slot is refused at its own path, one segment past the slot (`capacity.ssh`)
-- A relative path of `file(...)` reads from the folder of the definition file that states it, so a definition reads one file from any working folder
+- Forms refused in a slot are refused at their own path, one segment past the slot (`capacity.ssh`)
+- Relative paths of `file(...)` read from the folder of the definition file that states them, so a definition reads one file from any working folder
 
 Sources, requests, and settings are tagged values under the same rule:
 
@@ -233,18 +234,18 @@ Sources, requests, and settings are tagged values under the same rule:
 |  [03]   | Setting | `secret`               | `setting`, holding its default as text                         |
 
 - Requests whose builder takes options alone (`postgres`, `bucket`, `stream`, `identity`) are one key holding their fields
-- A document that writes the word of such a request alone is refused
+- Documents that write the word of such a request alone are refused
 - Generators join a word and a record in one builder only where the record holds one positional argument and options
 - Word `queue` is a private queue at its default retention, and `retention` of a `stream` request is 7 days where unstated
 - `build`, `cache`, and `env` belong to bases `node`, `python`, `dotnet`, and `rust` alone, since `files` and `image` run no build of their own
 
 Times, sizes, and lists:
-- A time is text jiff reads, its friendly form (`'2d'`, `'1h 30m'`) or ISO 8601 (`'PT30S'`), above zero, each day counted as 24 hours
-- A time refuses a month or a year, whose length no count of days fixes, and a time in whole days refuses any other length
-- A size is text bytesize reads, a count of bytes or a number with an SI (`'50 MB'`) or IEC (`'8GiB'`) unit, above zero
+- Times are text jiff reads, their friendly form (`'2d'`, `'1h 30m'`) or ISO 8601 (`'PT30S'`), above zero, each day counted as 24 hours
+- Times refuse a month or a year, whose length no count of days fixes, and a time in whole days refuses any other length
+- Sizes are text bytesize reads, a count of bytes or a number with an SI (`'50 MB'`) or IEC (`'8GiB'`) unit, above zero
 - One crate owns each grammar, and no field has a meaning for zero
-- An empty list equals one left out where both mean none
-- A list whose absence means a default other than none holds at least one item, and an empty one is refused at its path
+- Empty lists equal lists left out where both mean none
+- Lists whose absence means a default other than none hold at least one item, and an empty one is refused at its path
 - `apps` of an environment and `serves` of an instance are such lists, and a set row of no value overrides nothing
 
 ### [02.2]-[NAMES]
@@ -264,20 +265,20 @@ Each text a document holds meets one rule, refused at decode as `Value` with the
 |  [09]   | Program  | Name with no `/`, or a path from `/`                                                                |
 |  [10]   | Folder   | Relative path inside its app's folder with no `..` component                                        |
 
-- A name a writer chooses becomes a host name of a route, a unit name, and a label, and the name rule is the one all three accept
+- Names a writer chooses become a route's host name, a unit name, and a label, and the name rule is the one each of those accepts
 - Let's Encrypt's Boulder refuses a label with `--` at positions 3 and 4 that is no valid punycode, so a name holds no `--` anywhere
-- A name refused at a later growth step would force a rename that orphans its data
-- A domain keeps `--` inside a label for an internationalized domain and lets a label open with a digit, so a zone takes a rule of its own
-- A key of `needs` or `settings` becomes a variable name
-- A key is refused for every app in any language where any language's app file reserves the name it spells the key by
+- Names refused at a later growth step would force a rename that orphans their data
+- Domains keep `--` inside a label for an internationalized domain and let a label open with a digit, so a zone takes a rule of its own
+- Keys of `needs` or `settings` become variable names
+- Keys are refused for every app in any language where any language's app file reserves the name it spells the key by
 - `toJSON` is reserved, since a record's own `toJSON` would shadow the one that hides each secret
 - Keys whose snake case is a keyword of Python 3.15 or of Rust's 2024 edition, `str`, or `field` are reserved
 - Keys whose upper camel case names a member or a record of C#'s `Resources` are reserved
-- A key of `processes` is a name, since a process becomes a container name
+- Keys of `processes` are names, since a process becomes a container name
 
 ### [02.3]-[IDENTITIES]
 
-An identity is `<kind>:<name>` for each thing a writer names, and its kind is part of its type, so a daemon's identity never stands for a container's:
+Identities are `<kind>:<name>` for each thing a writer names, and an identity's kind is part of its type, so a daemon's identity never stands for a container's:
 
 | [INDEX] | [KIND]      | [IDENTITY]           | [UNIQUE_IN]                              |
 | :-----: | :---------- | :------------------- | :--------------------------------------- |
@@ -289,20 +290,20 @@ An identity is `<kind>:<name>` for each thing a writer names, and its kind is pa
 |  [06]   | Daemon      | `daemon:<name>`      | Its environment, `local` counting as one |
 |  [07]   | Zone        | `zone:<domain>`      | Its domain                               |
 
-- A machine sits in one environment, and two environments can each hold `container:<name>`, since a daemon's label holds its environment
+- Machines sit in one environment each, and separate environments can each hold `container:<name>`, since a daemon's label holds its environment
 - Environments own instances, and an instance's part is no part of its identity
-- A rule that reads one value refuses at decode, where its path is kept
-- An environment named `local` is refused at decode at `environments[<i>].id`, by an identity rule that leaves out this computer's name
+- Rules that read one value refuse at decode, where its path is kept
+- Environment name `local` is refused at decode at `environments[<i>].id`, by an identity rule that leaves out this computer's name
 - Daemons of such an environment would take the labels that daemons of `local` hold
-- An app named `pg` is refused at check by its identity rule, as `local` is, since PostgreSQL reserves role names beginning `pg_`
-- An unnamed request's role is `<app>_<key>` with one `_`, and a migrator's `<spelling>_owner` takes two
-- A named request's spelling names a pgmq queue alone, so no two names of one instance are equal
+- App name `pg` is refused at check by its identity rule, as `local` is, since PostgreSQL reserves role names beginning `pg_`
+- Roles of unnamed requests are `<app>_<key>` with one `_`, and a migrator's `<spelling>_owner` takes 2
+- Spellings of named requests name a pgmq queue alone, so every name of one instance is distinct
 - No name of an instance is `postgres`, `queue`, `template0`, `template1`, `public`, or `none`
 - Refused at planning, app `pg` holding `kv()` would need a rename once it adds `postgres()`, changing its `pg_state:` prefix and losing its sessions
-- A request states a name only where it is shared, and a named request (`queue('uploads')`) belongs to the backend under its name
-- An unnamed request is private to its app and found by its app and key, `<app>.<key>`
-- A route, a place row, and a set row hold no identity, since a writer names none of them
-- A refusal names a row by the fields that make it: a route by its host and path, a place row by its thing, a set row by its app
+- Requests state a name only where they are shared, and a named request (`queue('uploads')`) belongs to the backend under its name
+- Unnamed requests are private to their app and found by their app and key, `<app>.<key>`
+- Routes, place rows, and set rows hold no identity, since a writer names none of them
+- Refusals name a row by the fields that make it: a route by its host and path, a place row by its thing, a set row by its app
 
 ### [02.4]-[CHECK]
 
@@ -317,17 +318,17 @@ Each rule runs where what it reads is known:
 - Check runs before resolve and fails a plan with its refusals, printing every refusal it finds
 - Each refusal of check is the variant of the relation it breaks, naming its subjects
 - Check asks for no store and no secret store, since both are derived
-- An environment with machines is refused as `Unhonored` on its `machines` where the backend states no `network`
-- An environment with machines is refused the same way where the backend's `forms` holds no object storage form
+- Environments with machines are refused as `Unhonored` on their `machines` where the backend states no `network`
+- Environments with machines are refused the same way where the backend's `forms` holds no object storage form
 
 Check refuses as `Unresolved`, naming what refers, what it names, and the scope that lacks it:
-- An app in an environment's `apps`, a set row, or a `serves` entry that the backend does not declare or that `apps` leaves out
-- A place row whose app `apps` leaves out, or whose process its app does not declare
-- A place row naming a container, a daemon, or an instance its environment does not hold
-- A named queue in `serves` that no app requests
-- An unresolved entry repeated within one instance's `serves` once, while a valid one repeated is read once, as a repeated app of `apps` is
+- Apps in an environment's `apps`, set rows, or `serves` entries that the backend does not declare or that `apps` leaves out
+- Place rows whose app `apps` leaves out, or whose process its app does not declare
+- Place rows naming a container, a daemon, or an instance their environment does not hold
+- Named queues in `serves` that no app requests
+- Unresolved entries repeated within one instance's `serves` once, while a valid one repeated is read once, as a repeated app of `apps` is
 
-An app with no `processes` runs one implied `web` process, which no place row or route names: check refuses either as `Unresolved`, naming the row, the process, and its app, since no builder makes a reference to a row its writer never wrote.
+Apps with no `processes` run one implied `web` process, which no place row or route names: check refuses either as `Unresolved`, naming the row, the process, and its app, since no builder makes a reference to a row its writer never wrote.
 
 ### [02.5]-[REFUSALS]
 
@@ -343,37 +344,37 @@ An app with no `processes` runs one implied `web` process, which no place row or
 
 - `Duplicate` names its scope or each subject that yields the name, as a nonempty set, since a duplicate by no subject names nothing
 - `Unhonored` names the field and what refuses it, never the refused value
-- A supervisor, PostgreSQL, a member's limit, or another statement refuses an `Unhonored` field
-- A new rule takes a variant only for a relation none states, since nothing branches on a refusal but tests
-- Kubernetes' field errors hold a dozen kinds that every rule of its API shares, and a variant per rule splits one relation in several
-- `Field` holds `Replicas`, and takes a variant for an option of `bucket` only once a form's refusal names one
-- `By::Form(<form>)` prints which form does not hold a field ("which `cloudflare.r2` does not hold")
+- Supervisors, PostgreSQL, a member's limit, or another statement refuse an `Unhonored` field
+- New rules take a variant only for a relation none states, since nothing branches on a refusal but tests
+- Kubernetes' field errors hold a dozen kinds that every rule of its API shares, and a variant per rule splits one relation into many
+- `Field` holds `Replicas` and no option of `bucket`, since every object storage form holds every bucket option
+- `By::Form(<form>)` prints which form does not hold a field ("which `<form>` does not hold")
 - `Vendor` and `Category` sit in `types` beside `By`, which `document` and `providers` depend on
 - `By::Postgres` reads as an extension the member's image does not hold
 - PGDG builds `pg_cron` for PostgreSQL 19, so words saying PostgreSQL cannot install an extension are false
-- No `By` word names a name PostgreSQL holds or reserves, since two equal names of one instance and a reserved word cannot arise
+- No `By` word names a name PostgreSQL holds or reserves, since equal names within one instance and a reserved word cannot arise
 
 Where a refusal was written:
-- A refused document's message names the file and line of the writer's TypeScript or Python source that wrote its value, read from `written.json`
-- A writer changes a line of source, which a document path does not name
-- A refusal at decode names the record nearest its path
-- A refusal of check or of the resolver names the record holding the subject of its first refusal alone
-- A `Duplicate` names the last record holding its subject, its repeat, an `Unresolved` or an `Unhonored` the first, and a `Cycle` its daemon's
-- A record holds a subject whose identity is its `id`, and an app's key, variable, process, place row, or set row is its app's
-- A route's record is its zone's, and a subject no record holds names the backend's record
-- A run that wrote no map prints each refusal's sentence alone
+- Messages of a refused document name the file and line of the writer's TypeScript or Python source that wrote its value, read from `written.json`
+- Writers change a line of source, which a document path does not name
+- Refusals at decode name the record nearest their path
+- Refusals of check or of the resolver name the record holding the subject of their first refusal alone
+- `Duplicate` names the last record holding its subject, its repeat, `Unresolved` or `Unhonored` the first, and `Cycle` its daemon's
+- Records hold a subject whose identity is their `id`, and an app's key, variable, process, place row, or set row is its app's
+- Route records are their zone's, and a subject no record holds names the backend's record
+- Runs that wrote no map print each refusal's sentence alone
 
 ## [03]-[DECLARING]
 
-A declaring package turns a definition in its language into one document: a kernel written by hand, and builders generated from the engine's annotated Rust types, committed in the package and checked in CI.
+Every declaring package turns a definition in its language into one document: a kernel written by hand, and builders generated from the engine's annotated Rust types, committed in the package and checked in CI.
 
 ### [03.1]-[PACKAGES]
 
-- The engine is written in Rust, and every builder of every declaring package is generated from its types
-- A field, a default, or a closed set of words cannot differ between languages
+- Engine is written in Rust, and every builder of every declaring package is generated from the engine's types
+- Fields, defaults, and closed sets of words cannot differ between languages
 - Declaring is built for TypeScript first, then Python and C#, then Rust
-- A kernel holds the value and reference model and the runner, which its package's own tests and checks read
-- A later language costs a kernel and a generator target
+- Kernels hold the value and reference model and the runner, which their package's own tests and checks read
+- Later languages cost a kernel and a generator target each
 - No general client generator is used, since a consumer writes builders (`postgres({...})`) and no such generator writes those
 - `cargo xtask write` writes the description and every generated file, and its check mode runs in CI
 - Each generated TypeScript and Python file opens with a header naming `cargo xtask write`
@@ -395,24 +396,24 @@ A declaring package turns a definition in its language into one document: a kern
 |  [08]   | `forms`    | Words of `forms`               | Option of a category a vendor's form serves, with each form holding it  |
 
 - Each option of a category a vendor's form serves takes `{ "forms": [<word>, ...] }`, listing each word whose form holds it
-- An option no form holds takes `[]`, and every self-hosted member holds every option
+- Options no form holds take `[]`, and every self-hosted member holds every option
 - One exhaustive `const fn holds(form: Form) -> Held` in `document`, one `bool` per option, feeds both the role and the resolver's refusal
 - Each generated doc comment names the list of forms after the field's own
-- A list per option whose silence meant every form would let a new form claim each option unread
-- An exhaustive function fails to compile until it answers a new form
+- Lists per option whose silence meant every form would let a new form claim each option unread
+- Exhaustive functions fail to compile until they answer a new form
 
-The description reader refuses, naming the builder and the field:
-- A module that declares one builder twice, since TypeScript refuses two functions of one name, and one name for two things of one module
-- A positional field the shape lacks, the kernel fills, or names twice, and a required field after a positional one that can be left out
-- An identity the builder does not take by position, and one on a shape that holds no kind
-- A word and a record of one tag whose record holds other than one plain positional field and options after it
-- A builder no JavaScript identifier names or strict JavaScript reserves
-- A parameter some language cannot spell, and two parameters some language spells alike
-- A kind no builder makes, and one whose builders disagree on the shape, field, or tag holding its identity
-- An attached map whose builder tags what it makes or cannot make the reference of its own identity and a key, as `Unattached`
-- An attached map its builder can leave out under a key Python spells no class field by, as `Unattached`
-- A `key` field that no builder holds as a map, or that two builders hold as maps of different values
-- An uncalled word no builder of that shape makes, and a union holding itself with no record, list, or map between
+Description reader refuses, naming the builder and the field:
+- Modules that declare one builder twice, since TypeScript refuses a second function of one name, and one name for more than one thing of one module
+- Positional fields the shape lacks, the kernel fills, or names twice, and required fields after a positional one that can be left out
+- Identities the builder does not take by position, and an identity on a shape that holds no kind
+- Tags with a word and a record whose record holds other than one plain positional field and options after it
+- Builders no JavaScript identifier names or strict JavaScript reserves
+- Parameters some language cannot spell, and parameters some language spells alike
+- Kinds no builder makes, and kinds whose builders disagree on the shape, field, or tag holding their identity
+- Attached maps whose builder tags what it makes or cannot make the reference of its own identity and a key, as `Unattached`
+- Attached maps their builder can leave out under a key Python spells no class field by, as `Unattached`
+- `key` fields that no builder holds as a map, or that more than one builder holds as maps of different values
+- Uncalled words no builder of that shape makes, and unions holding themselves with no record, list, or map between
 
 ### [03.3]-[BUILDERS]
 
@@ -422,9 +423,9 @@ Modules:
 - Sources are `node`, `python`, `dotnet`, `rust`, `files`, and `image`, and settings `setting` and `secret`
 - Requests are `postgres`, `bucket`, `cache`, `kv`, `stream`, `queue`, `receive`, and `identity`
 - Each vendor is module `zirbana/<vendor>` of builders named for their resource, and no hand-written file changes per vendor
-- A vendor module is `export const <vendor>` under one `"./*"` export pattern in TypeScript
-- A vendor module is a module in the root `__all__` in Python and a static class in C#
-- A module holds one builder per name, and one builder serves a word and a record of one tag, printing the word when its optional argument is absent
+- Vendor modules are `export const <vendor>` under one `"./*"` export pattern in TypeScript
+- Vendor modules are modules in the root `__all__` in Python and static classes in C#
+- Modules hold one builder per name, and one builder serves a word and a record of one tag, printing the word when its optional argument is absent
 - `queue()` beside `queue('uploads')`, and `cloudflare.r2()` in `forms` beside `cloudflare.r2('<bucket>')` as a `backup`, are one builder each
 
 Each builder takes by position what its sketch passes by position, and every other field as an option:
@@ -452,43 +453,43 @@ Each builder takes by position what its sketch passes by position, and every oth
 |  [19]   | `backblaze.b2`, `cloudflare.r2` | Bucket                        |
 
 - `ssh`, every other request, `secret`, and each vendor's `server`, `tailnet`, and `project` take options alone
-- The base whose build `files` serves is its second positional argument in every language, `files('dist', node('./apps/docs'))`
-- The document prints that base as `from`, a keyword of Python, so no field needs a reserved word
-- A list of at least one item is a plain sequence in Python (`command=["exporter"]`), as every other list is
-- The engine refuses an empty list of at least one item at its field's path
+- `files` takes the base whose build it serves as its second positional argument in every language, `files('dist', node('./apps/docs'))`
+- Documents print that base as `from`, a keyword of Python, so no field needs a reserved word
+- Lists of at least one item are plain sequences in Python (`command=["exporter"]`), as every other list is
+- Engine refuses an empty list of at least one item at its field's path
 - Python builders take positional fields as positional-only parameters and options as keyword-only ones
-- A Python parameter spelling a keyword takes a trailing `_`
+- Python parameters spelling a keyword take a trailing `_`
 
 Each builder is one generated function whose signature is its runtime's and whose body is a record of kernel calls, one per field step:
-- The description decides each step: an identity, a reference, a row, an uncalled word, a keyed value, or an attach
+- Description decides each step: an identity, a reference, a row, an uncalled word, a keyed value, or an attach
 - Each step refuses at the writer's call a value no builder of its kind returned, naming builder and field
-- A definition runs with no type checker, so a wrong value passed unrefused would reach the document
+- Definitions run with no type checker, so a wrong value passed unrefused would reach the document
 - No kernel interprets rows, and no stub stands apart from its body
 - Python names a builder from a `def` alone, and a body is checked against its declaration only where it is written
 - C# and Rust need a body per builder
 - Projection in the engine fails `keyed`, which needs object identity
 
 References:
-- A field referring to a kind prints the identity of a value a builder of that kind returned, so each compiler checks that a named thing exists
-- A reference holds an identity independent of its target's construction, so two apps can each name the other's process
-- The resolver checks that each reference meets exactly one compatible target
-- A process reference prints `{ "app": "app:<name>", "process": "<name>" }`
+- Fields referring to a kind print the identity of a value a builder of that kind returned, so each compiler checks that a named thing exists
+- References hold an identity independent of their target's construction, so a pair of apps can each name the other's process
+- Resolver checks that each reference meets exactly one compatible target
+- Process references print `{ "app": "app:<name>", "process": "<name>" }`
 - `place` and `route` read a process reference that the `app` builder attaches to each process row outside what it prints
-- A row a writer passes holds neither its app nor its name, and a process name as text loses the compiler's check
+- Rows a writer passes hold neither their app nor their name, and a process name as text loses the compiler's check
 - `App.processes` holds `"x-zirbana": { "attach": "ProcessReference" }`, and the `app` builder copies each row and attaches its reference
-- A reference is a `unique symbol` key in TypeScript, a `reference` slot of a `dict` subclass in Python, and a `[JsonIgnore]` property in C#
+- References are a `unique symbol` key in TypeScript, a `reference` slot of a `dict` subclass in Python, and a `[JsonIgnore]` property in C#
 - Each language's own JSON writer leaves its carrier out of the printed document
-- A row no `app` returned is refused at compile time in TypeScript and C# and at run time in Python
+- Rows no `app` returned are refused at compile time in TypeScript and C# and at run time in Python
 
 Keyed values:
 - `env` of a source holds `"x-zirbana": { "key": "settings" }`, naming `settings` of the `app` builder, whose record holds it and `env` below it
 - `app` prints the key whose value is the same object (`===`, `is`, `ReferenceEquals`)
-- Where no key or several hold that object, `app` prints the value as passed, which the document refuses at its path
+- Where no key or more than one holds that object, `app` prints the value as passed, which the document refuses at its path
 - `database` of a queue or a `receive` holds `{ "key": "needs" }` and prints the key of the PostgreSQL request passed the same way
 
 ### [03.4]-[DEFINITION_RUN]
 
-A definition is a module whose backend value its declaring package's runner writes as one document, and declaring needs no live protocol, since a declaration is plain data and passes no handle or callback:
+Every definition is a module whose backend value its declaring package's runner writes as one document, and declaring needs no live protocol, since a declaration is plain data and passes no handle or callback:
 
 | [INDEX] | [FILE]       | [BACKEND]                           | [STARTED_AS]                                                           |
 | :-----: | :----------- | :---------------------------------- | :--------------------------------------------------------------------- |
@@ -496,32 +497,32 @@ A definition is a module whose backend value its declaring package's runner writ
 |  [02]   | `backend.py` | One module-level `backend(...)`     | `python3 -m zirbana.definition`                                        |
 |  [03]   | `backend.cs` | Value passed to its one `Emit` call | `dotnet backend.cs <command>`, starting the engine `Zirbana` holds     |
 
-- The engine starts a TypeScript or Python definition in its folder with its file as the last argument, the runtime found on `PATH`
-- npm's scripts and `uv run` each put that runtime first on `PATH`
-- The runner is a file of the declaring package, which each runtime resolves from the consumer's environment as the definition resolves `zirbana`
-- The eval form runs alike in Node, Bun, and Deno, where a preload does not
-- The engine removes `NODE_OPTIONS` for Node, which can turn type stripping off
-- The engine removes `PYTHONSAFEPATH`, which takes the definition's folder off the module path, for Python
-- The engine removes `PYTHONINSPECT`, which prints the runner's own `SystemExit` after a failing definition's traceback, for Python
+- Engine starts a TypeScript or Python definition in its folder with its file as the last argument, the runtime found on `PATH`
+- Scripts of npm and `uv run` each put that runtime first on `PATH`
+- Runner is a file of the declaring package, which each runtime resolves from the consumer's environment as the definition resolves `zirbana`
+- Eval form runs alike in Node, Bun, and Deno, where a preload does not
+- Engine removes `NODE_OPTIONS` for Node, which can turn type stripping off
+- Engine removes `PYTHONSAFEPATH`, which takes the definition's folder off the module path, for Python
+- Engine removes `PYTHONINSPECT`, which prints the runner's own `SystemExit` after a failing definition's traceback, for Python
 - Node's warnings, the one a `package.json` with no `type` draws included, reach stderr as `node backend.ts` prints them
-- A Python definition's backend is its one module-level value `backend(...)` returned, under any name, and it calls no `emit`
-- The Python runner refuses a file holding no backend or two, naming what it found
-- A Python writer writes no call a TypeScript writer does not, whose default export is a value the runner reads
+- Backend of a Python definition is its one module-level value `backend(...)` returned, under any name, and the definition calls no `emit`
+- Python runner refuses a file holding no backend or more than one, naming what it found
+- Python writers write no call a TypeScript writer does not, whose default export is a value the runner reads
 - Dagster and Airflow find what a Python file declares by type among its module-level values
-- A C# definition is a one-file program that names `Zirbana` and its version on its first line
-- A folder holding both `backend.ts` and `backend.py` is refused, naming both
+- C# definitions are one-file programs that name `Zirbana` and its version on their first line
+- Folders holding both `backend.ts` and `backend.py` are refused, naming both
 - No variable of `npx` or `uv run` names the writer's language, and the folder is what a writer edits
 
 Files:
-- The engine creates a folder for each run and names it in `ZIRBANA_OUTDIR`
-- The runner creates `document.json` and `written.json` in that folder, each once and exclusively
+- Engine creates a folder for each run and names it in `ZIRBANA_OUTDIR`
+- Runner creates `document.json` and `written.json` in that folder, each once and exclusively
 - `written.json` maps each record's path in the document to the file and line of the writer's source where its builder was called
-- The engine reads both after the definition exits 0 and neither after any other status
-- The folder goes, with whatever the definition wrote into it, once the run ends, a definition killed after writing included
-- A folder holds in Node, Bun, Deno, and Python with nothing to drain while the engine waits
+- Engine reads both after the definition exits 0 and neither after any other status
+- Run folder goes, with whatever the definition wrote into it, once the run ends, a definition killed after writing included
+- Folders hold in Node, Bun, Deno, and Python with nothing to drain while the engine waits
 - No descriptor in a folder is one a spawn on another thread inherits, and a pipe or a socket needs the engine to read while it waits
-- A descriptor past 2 failed in Deno and stayed open across another thread's spawn
-- A folder costs Node's and Deno's permission models a write grant for one folder
+- Descriptors past 2 failed in Deno and stayed open across another thread's spawn
+- Folders cost Node's and Deno's permission models a write grant for one folder
 
 Each runner:
 - Imports the definition as a module, so `import.meta.main` is false and `__name__` is the file's stem, and writes no bytecode beside it
@@ -535,11 +536,11 @@ Each runner:
 - Node drops pending pipe writes on `process.exit` and on an uncaught throw, and its own report of one stops at 64 KiB on a macOS pipe
 
 Positions of records:
-- The TypeScript kernel's position of a record is the first frame outside the declaring package whose file is a path
-- A frame of `new Function`, `eval`, or a `vm` context names no file and is skipped
-- The kernel holds each record's stack behind a function, and the runner reads its frames under one swap of `Error.prepareStackTrace`
-- A writer's log of a record formats no stack
-- A tail call drops the builder's frame in Bun, so a fixed index names the wrong frame there, and Pulumi's Node SDK takes the first user frame
+- TypeScript kernel's position of a record is the first frame outside the declaring package whose file is a path
+- Frames of `new Function`, `eval`, or a `vm` context name no file and are skipped
+- Kernel holds each record's stack behind a function, and the runner reads its frames under one swap of `Error.prepareStackTrace`
+- Writers' logs of a record format no stack
+- Tail calls drop the builder's frame in Bun, so a fixed index names the wrong frame there, and Pulumi's Node SDK takes the first user frame
 - Python's kernel holds each record as a `dict` subclass with its site, the first frame outside the package
 - Python's `keyed` copies a builder's record with `copy.copy`, keeping its type and site
 
@@ -556,26 +557,27 @@ Exit statuses tell failures of a definition apart, and the definition's own stdo
 
 ## [04]-[BACKEND_AND_ENVIRONMENT]
 
-A backend is one root value holding its private network, each category's form, its apps, and its environments, and every other fact of a backend is derived from those values.
+Every backend is one root value holding its private network, each category's form, its apps, and its environments, and every other fact of a backend is derived from those values.
 
 ### [04.1]-[ROOT]
 
 Fields of the root, each holding what its writer stated:
 
-| [INDEX] | [FIELD]        | [HOLDS]                                   | [UNSTATED]                                     |
-| :-----: | :------------- | :---------------------------------------- | :--------------------------------------------- |
-|  [01]   | `network`      | Tailnet value every machine and CI join   | None, refused once an environment has machines |
-|  [02]   | `forms`        | Form values, at most one per category     | Each category's self-hosted form               |
-|  [03]   | `apps`         | App values, each imported from its folder | None                                           |
-|  [04]   | `environments` | Environment values beside `local`         | None                                           |
-|  [05]   | `local`        | `docker`, `containers`, and `daemons`     | Exists unstated, this computer                 |
+| [INDEX] | [FIELD]        | [HOLDS]                                     | [UNSTATED]                                                |
+| :-----: | :------------- | :------------------------------------------ | :-------------------------------------------------------- |
+|  [01]   | `network`      | Tailnet value every machine and CI join     | None, refused once an environment has machines            |
+|  [02]   | `forms`        | Form values, at most one per category       | Each category's self-hosted form                          |
+|  [03]   | `apps`         | App values, each imported from its folder   | None                                                      |
+|  [04]   | `environments` | Environment values beside `local`           | None                                                      |
+|  [05]   | `local`        | `docker`, `containers`, and `daemons`       | Exists unstated, this computer                            |
+|  [06]   | `displayName`  | Name each recipient and passkey holder sees | Each environment's zone, the backend's name under `local` |
 
-- A backend with machines states `network` and an object storage form in `forms` with its first machine, so a second machine adds no row
+- Backends with machines state `network` and an object storage form in `forms` with their first machine, so a second machine adds no row
 - Check refuses an environment holding machines where `network` or an object storage form is missing, naming that environment's `machines`
 - No field names the repository, the registry, a DNS account, or where stored state sits: each is a slot derived from the values above
-- A backend with `local` alone states neither `network` nor `forms`, and its stored state sits in files under the user's home
+- Backends with `local` alone state neither `network` nor `forms`, and their stored state sits in files under the user's home
 - `local` holds `docker`, `containers`, and `daemons`, and `docker` holds `cpus`, `memory`, and `start`
-- A field enters `local` or `docker` only with a consumer that needs it
+- Fields enter `local` or `docker` only with a consumer that needs them
 - `local` is an environment every backend has, its one implied machine is this computer, and no named environment takes the name `local`
 
 App rows sit beside each app in its own folder, so a change edits one small place:
@@ -600,38 +602,38 @@ Each slot of the backend takes its form from the root's values, and no resolutio
 |  [07]   | Private network     | `network`                                                          | Unused             |
 
 - Each slot's value is recorded at the first apply and printed by that plan, and a later change of one is a move the plan shows
-- The engine names each bucket it makes after the backend, so an object storage form under `forms` takes no bucket
-- The state bucket's own key sits outside the secret store, since the secret store's self-hosted form is records in that bucket
-- The secret store holds secret values, each vendor's credential, the root key of stored state, and each owned machine's key
-- A vendor's credential is held under the variable names its provider reads (`DIGITALOCEAN_TOKEN`), and no field repeats one
+- Engine names each bucket it makes after the backend, so an object storage form under `forms` takes no bucket
+- Key of the state bucket sits outside the secret store, since the secret store's self-hosted form is records in that bucket
+- Secret store holds secret values, each vendor's credential, the root key of stored state, and each owned machine's key
+- Vendor credentials are held under the variable names their provider reads (`DIGITALOCEAN_TOKEN`), and no field repeats one
 - Under `'machine'` the registry is the deploying computer's, tunnelled to each machine over SSH, and under `'cluster'` it is K3s's own
 
-The repository is the one Git remote `origin` names, imported and never created:
+Repository is the one Git remote `origin` names, imported and never created:
 - No field holds its visibility or merge methods, so GitHub's live values of both stay
-- The engine holds the three merge flags under `ignore_changes`, since GitHub's provider writes `true` for each one unset
+- Engine holds all 3 merge flags under `ignore_changes`, since GitHub's provider writes `true` for each one unset
 - What an import followed by an apply does to unset fields is read from the provider's and its SDK's source, and never run
 
 ### [04.3]-[FORMS]
 
-A category's form for one instance follows one order, most specific winning:
+Form of a category for one instance follows one order, most specific winning:
 1. Form value `on` of a `place` row that places that instance
 2. Form value of its category under `forms` of its environment
 3. Form value of its category under `forms` of the backend
 4. Self-hosted form its member states for its environment's `scheduling`, or the sole form of a member that has one
 
 - `forms` of the backend and of an environment, and `on` of a `place` row, are the one statement of a hosted form
-- One value under the backend's `forms` moves one category in every environment with machines
+- One value under the backend's `forms` moves one category in every environment with machines, and mail in its zone's environment with no `label` alone
 - One value under an environment's `forms` moves its category there alone
-- An environment's `forms` states only a form that differs from the backend's
-- A form value under `on` moves one instance: `place(postgres, { on: neon.postgres() })` puts one at its vendor, and `forms` keeps every other
-- A `place` row whose `on` names machines holds its instance self-hosted on them, whatever `forms` states for its category
-- A category takes its form from these values alone and never from which vendors a definition names elsewhere
-- Two forms of one category in one `forms` list are two of one category, which the resolver refuses for the backend and an environment alike when it places an environment
-- Two members of one category in `members` are refused alike
-- A form value under `on` outside its thing's category is refused at check, naming the row and the form
+- `forms` of an environment states only a form that differs from the backend's
+- Form values under `on` move one instance: `place(postgres, { on: neon.postgres() })` puts one at its vendor, and `forms` keeps every other
+- `place` rows whose `on` names machines hold their instance self-hosted on them, whatever `forms` states for its category
+- Categories take their form from these values alone and never from which vendors a definition names elsewhere
+- Resolver refuses more than one form of one category in one `forms` list, for the backend and an environment alike, when it places an environment
+- More than one member of one category in `members` is refused alike
+- Form values under `on` outside their thing's category are refused at check, naming the row and the form
 - Hosted forms ignore `scheduling`, and every self-hosted member has a form for each value of it
 
-A form stated in one environment and read by every other would give a value a scope its field does not show. Resolving a category to the one vendor a document names let a backup bucket in staging refuse production's `bucket()` with no row of production changed, and Radius resolves a recipe from its environment's own table alone.
+Forms stated in one environment and read by every other would give a value a scope its field does not show. Resolving a category to the one vendor a document names let a backup bucket in staging refuse production's `bucket()` with no row of production changed, and Radius resolves a recipe from its environment's own table alone.
 
 ### [04.4]-[ENVIRONMENT]
 
@@ -643,7 +645,7 @@ Fields of an environment, each holding what its writer stated:
 |  [02]   | `label`      | Name prefixing each of its names                        | No label                                      |
 |  [03]   | `machines`   | Machine values, each whole                              | None                                          |
 |  [04]   | `scheduling` | `'machine'` or `'cluster'`                              | Absent from the document, read as `'machine'` |
-|  [05]   | `forms`      | Form values that differ from the backend's              | The backend's                                 |
+|  [05]   | `forms`      | Form values that differ from the backend's              | Backend's                                     |
 |  [06]   | `members`    | Member values                                           | Catalog defaults                              |
 |  [07]   | `backup`     | Bucket value of a store                                 | None                                          |
 |  [08]   | `instances`  | Instance values                                         | Derived                                       |
@@ -653,37 +655,37 @@ Fields of an environment, each holding what its writer stated:
 |  [12]   | `settings`   | `set` rows, one per app                                 | Each app's own                                |
 |  [13]   | `containers` | Container values                                        | None                                          |
 |  [14]   | `daemons`    | Daemon values                                           | None                                          |
-|  [15]   | `oncall`     | Destination values                                      | The repository's issues                       |
+|  [15]   | `oncall`     | Destination values                                      | Repository's issues                           |
 
 - `machines` holds each machine value whole, its one home, and `on` of a `place` row and every other field naming a machine holds its identity
-- A machine sits in one environment, so no code collects machine values across fields
+- Machines sit in one environment each, so no code collects machine values across fields
 - `apps` is a list of at least one, and an empty list is refused at its path, since an empty list equals one left out and would mean every app
 - Every app of a backend runs in every environment unless `apps` narrows it
-- An entry of `apps` naming no app of the backend is refused at check
+- Entries of `apps` naming no app of the backend are refused at check
 
 ### [04.5]-[SCHEDULING]
 
 `scheduling` is one field of an environment, `'machine'` or `'cluster'`:
 - `'machine'`: each machine runs Docker Engine, and the engine places each thing on a machine with no scheduler
 - `'cluster'`: the environment's machines are the nodes of one K3s cluster, and a scheduler places, restarts, and replaces containers
-- A machine takes its baseline from it: Docker Engine under `'machine'`, K3s under `'cluster'`
+- Machines take their baseline from it: Docker Engine under `'machine'`, K3s under `'cluster'`
 - It is stated once per environment, never per machine, instance, or app, and separate environments can differ
 - App rows are identical under both values, and hosted forms ignore it
 - `local` is `'machine'` on this computer, with its daemon and endpoint derived from that computer's operating system
-- A change of its value is a move the plan derives, holding both container ranges of the environment while it runs
+- Changes of its value are moves the plan derives, holding both container ranges of the environment while they run
 - `machine` names a kind and a value of `scheduling`, the one double use of a word
 
-The schema holds `'cluster'` from the first build, since adding a cluster to a model shaped without one is a refactor, and building its driver later is not.
+Schema holds `'cluster'` from the first build, since adding a cluster to a model shaped without one is a refactor, and building its driver later is not.
 
 ### [04.6]-[PROCESSES]
 
-A process row of an app holds `entry`, `port`, `once`, `gpus`, `memory`, `cpus`, and `keep` of `ready` and `stop` alone:
+Process rows of an app hold `entry`, `port`, `once`, `gpus`, `memory`, `cpus`, and `keep` of `ready` and `stop` alone:
 - `entry` is an argument list whose first word is a file of app code or a program of its image
 - `once` makes a task that runs to completion at a release, in place of a process that runs continuously
-- A process restarts whenever it exits under every `scheduling`, since workload controllers force `restartPolicy: Always`
-- A process's `keep` for that reason takes no `start`, `restart`, or `attempts`
+- Processes restart whenever they exit under every `scheduling`, since workload controllers force `restartPolicy: Always`
+- `keep` of a process for that reason takes no `start`, `restart`, or `attempts`
 - Containers and daemons take the whole `keep`
-- An instance takes no `keep`, and its member holds how it is kept, since a field a hosted form refuses would be deleted at a move to a vendor
+- Instances take no `keep`, and their member holds how they are kept, since a field a hosted form refuses would be deleted at a move to a vendor
 
 ### [04.7]-[VENDOR_MODULES]
 
@@ -703,21 +705,21 @@ Each vendor a consumer uses is one module `zirbana/<vendor>`, and its values are
 |  [10]   | `zirbana`              | `ssh`        | Owned machine, which is no vendor                 |
 
 Known names of a vendor:
-- A field taking a known name or any text is its words or text: `'a' | (string & {})`, `Literal['a'] | str`, and C# `string`
+- Fields taking a known name or any text are their words or text: `'a' | (string & {})`, `Literal['a'] | str`, and C# `string`
 - `| string` alone widens a union to `string` and loses every completion, which the intersection keeps
-- A value is held as written and refused by its vendor alone, at planning
+- Values are held as written and refused by their vendor alone, at planning
 - Each vendor's known names are data of its file in `providers`, read from that vendor's own list, since resolving reads no network
 - DigitalOcean's regions are those `GET /v2/regions` lists as open, and its sizes those of its size list
 
 `<vendor>.server({ size, region })` is each machine vendor's one builder:
 - `size` is required and `region` optional, each a known name, since a vendor requires a plan and can compute a location
 - DigitalOcean maps them to `size` and `region` of `digitalocean_droplet`, with `zirbana.<backend>.<environment>.<machine>` as `name`
-- That name is a hostname of four labels, and every other machine vendor maps the two fields to its own machine resource alike
-- The builder takes no other field, since a product's words differ from a vendor's and a machine's baseline is the product's
+- That name is a hostname of four labels, and every other machine vendor maps `size` and `region` to its own machine resource alike
+- `<vendor>.server` takes no other field, since a product's words differ from a vendor's and a machine's baseline is the product's
 
 DigitalOcean leads every plain-machine signal a team leaves behind, and its facts hold for every Droplet:
 - It bills per second, and creates and destroys a Droplet with no person
-- A Droplet of 2 vCPU and 4 GiB costs $24 a month, and an account holds three Droplets of at most $48 a month until $50 is prepaid
+- Droplets of 2 vCPU and 4 GiB cost $24 a month, and an account holds 3 Droplets of at most $48 a month until $50 is prepaid
 - Ports 25, 465, and 587 are blocked, so mail leaves through its vendor's HTTPS API
 - No size is arm64, and a stopped Droplet is billed in full
 - Any change of `user_data` replaces the Droplet, so its first-boot fields sit under `ignore_changes`
@@ -728,45 +730,45 @@ Other vendor values:
 - Hostinger holds no module: a Hostinger machine is an owned machine, `ssh({ host, user })`, bought, renewed, and ended in Hostinger's panel
 - Hostinger's API holds no delete and each create is a prepaid purchase, and its provider v0.1.23 destroys through a removed route
 - That provider attaches a key and installs none, so a machine it creates holds no host key of the engine's at its purchase
-- A zone value holds its identity as `id`, `zone:<domain>`, which `cloudflare.zone` takes by position and a route names, typed `ZoneId` in `types`
-- A Cloudflare zone and bucket belong to the one account their token reaches, read through `cloudflare_accounts` at planning
-- A token reaching several Cloudflare accounts is refused, listing each, since the provider needs an account id and no writer names one
+- Zone values hold their identity as `id`, `zone:<domain>`, which `cloudflare.zone` takes by position and a route names, typed `ZoneId` in `types`
+- Cloudflare zones and buckets belong to the one account their token reaches, read through `cloudflare_accounts` at planning
+- Tokens reaching more than one Cloudflare account are refused, listing each, since the provider needs an account id and no writer names one
 - `backblaze.b2(bucket)` and `cloudflare.r2(bucket)` take a bucket by position, which `backup` requires and `forms` refuses
-- A bucket the engine makes for stored state or backup is private and takes no field, and a share's bucket takes its request's fields
-- A B2 bucket's region is the one its key's account fixes
+- Buckets the engine makes for stored state or backup are private and take no field, and a share's bucket takes its request's fields
+- Region of a B2 bucket is the one its key's account fixes
 - `doppler.project()` takes nothing: its project is named for the backend, the name Doppler's API reads it by
-- A person makes that project before a first apply, since it holds every credential, and the engine reads it and never creates it
+- That project is made by a person before a first apply, since it holds every credential, and the engine reads it and never creates it
 - Each environment reads the config of its own name in that project
 - Doppler's answer at planning is the one check of that name, since Doppler publishes no grammar and no length for a project's name
 
 ### [04.8]-[VENDOR_TRIALS]
 
-A vendor module is tried in layers, each with no account until the last:
+Vendor modules are tried in layers, each with no account until the last:
 1. Its Terraform JSON snapshot is checked by `tofu validate` with that vendor's real provider
 2. Each first-boot rule is checked by `tofu plan -refresh=false` over a written state with a fake credential, offline once providers are cached
-3. An Incus system container from `images:debian/13/cloud` with `openssh-server` added stands for the machine in every live case
+3. Incus system containers from `images:debian/13/cloud` with `openssh-server` added stand for the machine in every live case
 4. AWS's emulator serves the AWS module's create, read-back, drift, correction, delete, and lock
-5. A live case at a vendor runs on a schedule once an account exists there, DigitalOcean's first
+5. Live cases at a vendor run on a schedule once an account exists there, DigitalOcean's first
 
-- The system container boots the engine's cloud-config byte for byte as a vendor receives it, on any Apple silicon Mac and a hosted Linux runner
-- An Incus VM, or a `tun` device handed to the container, serves a kernel `tailscaled`
-- A system container proves no vendor's metadata service or public address, and no stand-in serves a plain-machine vendor's API
+- Incus system container boots the engine's cloud-config byte for byte as a vendor receives it, on any Apple silicon Mac and a hosted Linux runner
+- Incus VMs, or a `tun` device handed to the container, serve a kernel `tailscaled`
+- System containers prove no vendor's metadata service or public address, and no stand-in serves a plain-machine vendor's API
 
 ## [05]-[APPS]
 
-An app reads what its declaration requested, connection values of each `needs` key and its settings, as environment variables typed by one file the engine writes in the app's own language. No project commits that file, and nothing of this product enters production for it.
+Every app reads what its declaration requested, connection values of each `needs` key and its settings, as environment variables typed by one file the engine writes in the app's own language. No project commits that file, and nothing of this product enters production for it.
 
 ### [05.1]-[SETTINGS_AND_SECRETS]
 
-- An app declares each setting it reads: `setting(<default>)` for a plain value, and `secret()` for a value never written in code
-- A setting's value is text reaching a process as one environment variable, so `setting` requires its default and a bare app is valid everywhere
-- An environment overrides a plain setting by `set(app, values)`, printed `{ "app": "app:<name>", "values": {...} }`, text by setting key
+- Apps declare each setting they read: `setting(<default>)` for a plain value, and `secret()` for a value never written in code
+- Setting values are text reaching a process as one environment variable, so `setting` requires its default and a bare app is valid everywhere
+- Environments override a plain setting by `set(app, values)`, printed `{ "app": "app:<name>", "values": {...} }`, text by setting key
 - Check refuses a `set` row naming a key its app lacks or a `secret()` key, and a second row for one app in one environment
 - Secret values sit in the secret store, and a plan refuses a missing secret by name
-- A `secret()` whose variable is the root key's or an owned machine's key's fails at check, naming both
+- `secret()` whose variable is the root key's or an owned machine's key's fails at check, naming both
 - Under `local`, a `secret()` takes its value from `ZIRBANA_<SETTING>` of the environment that runs `up` or `exec`
 - `local` holds no account and so no secret store: a person passes a secret through `op run` or an export, and no file holds it
-- A secret missing under `local` is refused by its variable before any part starts
+- Secrets missing under `local` are refused by their variable before any part starts
 
 ### [05.2]-[VARIABLES]
 
@@ -776,14 +778,14 @@ An app reads what its declaration requested, connection values of each `needs` k
 - One variable per property, since one variable cannot hold a bucket and its key
 - Names join words with single underscores and hold no `__`, since .NET configuration binds a section only at `__`
 - .NET configuration reads each name as one flat key (`builder.Configuration["ZIRBANA_DB_URL"]`), and C# app code reads values through its file
-- `needs` keys and settings share one namespace: check refuses two names yielding one variable, one key in both, and two keys equal but for case
+- `needs` keys and settings share one namespace: check refuses distinct names yielding one variable, one key in both, and keys equal but for case
 - Any language reads the variables with no library, and the app's file types them
 - OpenTelemetry's own variables reach every process beside them under their standard names, which no SDK reads under a prefix
 
 Each output of a part has one value per consumer, and only its address differs, since no one address serves a host process and a container on a Mac:
-- A host process receives `127.0.0.1` and the part's published port in `HOST`, `PORT`, and every URL
-- A declared container of `local` maps outputs to the names its image reads through its `env`, with the part's alias and container port
-- A fixture returns its values to test code and sets no variable
+- Host processes receive `127.0.0.1` and the part's published port in `HOST`, `PORT`, and every URL
+- Declared containers of `local` map outputs to the names their image reads through their `env`, with the part's alias and container port
+- Fixtures return their values to test code and set no variable
 - `USER`, `PASSWORD`, `DATABASE`, `BUCKET`, `PREFIX`, `NAME`, and every other value are equal for every consumer
 
 ### [05.3]-[CONNECTION_VALUES]
@@ -793,34 +795,43 @@ Each category has one list of properties that every member of it emits, ending i
 | [INDEX] | [REQUEST]                | [PROPERTIES]                                                                                             |
 | :-----: | :----------------------- | :------------------------------------------------------------------------------------------------------- |
 |  [01]   | `postgres`               | `HOST`, `PORT`, `USER`, `PASSWORD`, `DATABASE`, `URL`, `POOL_URL`, `READ_URL`, `TLS`                     |
-|  [02]   | `cache`, `kv`            | `HOST`, `PORT`, `USER`, `PASSWORD`, `PREFIX`, `URL`, `TLS`                                               |
-|  [03]   | `bucket`                 | `ENDPOINT`, `REGION`, `BUCKET`, `ACCESS_KEY_ID`, `SECRET_ACCESS_KEY`, `TLS`, `PUBLIC_URL` if public      |
-|  [04]   | `queue`, `receive`       | `STORE`, `URL`, `NAME`, `TLS`                                                                            |
-|  [05]   | `stream`                 | `STORE`, `URL`, `NAME`, `RETENTION`, `APP`, `TLS`                                                        |
-|  [06]   | `mail`                   | `STORE`, `URL`, `NAME`, `FROM`, `TLS`                                                                    |
-|  [07]   | `identity`               | `ISSUER`, `DISCOVERY_URL`, `JWKS_URL`, `AUDIENCE`, `TLS`                                                 |
-|  [08]   | `identity({ callback })` | As `identity`, adding `CLIENT_ID`, `CLIENT_SECRET`, `CALLBACK`, `SCOPES`, a `files` app taking no secret |
-|  [09]   | Another app's process    | `HOST`, `PORT`, and no `URL`                                                                             |
+|  [02]   | `clickhouse`             | `HOST`, `PORT`, `USER`, `PASSWORD`, `DATABASE`, `ENDPOINT`, `TLS`                                        |
+|  [03]   | `cache`, `kv`            | `HOST`, `PORT`, `USER`, `PASSWORD`, `PREFIX`, `URL`, `TLS`                                               |
+|  [04]   | `bucket`                 | `ENDPOINT`, `REGION`, `BUCKET`, `ACCESS_KEY_ID`, `SECRET_ACCESS_KEY`, `TLS`, `PUBLIC_URL` if public      |
+|  [05]   | `queue`, `receive`       | `STORE`, `URL`, `NAME`, `TLS`                                                                            |
+|  [06]   | `stream`                 | `STORE`, `URL`, `NAME`, `APP`, `TLS`                                                                     |
+|  [07]   | `mail`                   | `STORE`, `URL`, `NAME`, `FROM`, `TLS`                                                                    |
+|  [08]   | `identity`               | `ISSUER`, `DISCOVERY_URL`, `JWKS_URL`, `AUDIENCE`, `TLS`                                                 |
+|  [09]   | `identity({ callback })` | As `identity`, adding `CLIENT_ID`, `CLIENT_SECRET`, `CALLBACK`, `SCOPES`, a `files` app taking no secret |
+|  [10]   | Another app's process    | `HOST`, `PORT`, and no `URL`                                                                             |
 
 Rules of each value:
 - Each client constructor takes those parts, and an S3 client takes an endpoint and keys and no URL
 - `TLS` is `true` or `false`, and every URL names its TLS mode, so a hosted form that requires TLS changes no app code
-- A database's URLs are `postgresql://<user>:<password>@<host>:<port>/<database>?sslmode=<mode>`, `POOL_URL` at the pooler's port
+- URLs of a database are `postgresql://<user>:<password>@<host>:<port>/<database>?sslmode=<mode>`, `POOL_URL` at the pooler's port
 - `pg`, Postgres.js, psycopg, asyncpg, `sqlx`, and `tokio-postgres` each read `postgresql://`
 - `READ_URL` connects from the first day as a role with `default_transaction_read_only = on`, so a write through it fails in tests
 - `READ_URL` equals `URL` in host until a standby exists, so adding one changes no app code
-- A plan adding a standby names each app holding `READ_URL` and states that its reads can now lag, since a read of its own write then breaks
-- A cache's and a `kv()`'s `URL` is `redis://<user>:<password>@<host>:<port>`, `rediss://` where `TLS` is `true`
+- Plans adding a standby name each app holding `READ_URL` and state that its reads can now lag, since a read of its own write then breaks
+- `URL` of a cache and of a `kv()` is `redis://<user>:<password>@<host>:<port>`, `rediss://` where `TLS` is `true`
 - `redis`, `ioredis`, redis-py, valkey-py, and Rust's `redis` read `redis://`, and `ioredis` and redis-py refuse `valkey://`
 - `PREFIX` is the share's key prefix, `<spelling>:`
 - `ENDPOINT` is `http://<host>:<port>`, or `https://` where `TLS` is `true`
 - `REGION` is `us-east-1` on a self-hosted member, which ignores the region every SDK requires
 - `STORE` of a queue and a stream is the member word its request resolved to, `postgres` for both
-- A queue's `URL` names its home for its receiver and for a sender holding no PostgreSQL request, and the sender's own database for any other
-- A stream's `URL` names the stream's database, and `APP` is the reading app's name
-- `RETENTION` is the stream's time as its request states it, `7d` unstated, by which the mover drops its log's partitions
+- Queue's `URL` names its home for its receiver and for a sender holding no PostgreSQL request
+- Any other sender's queue `URL` names its first PostgreSQL request by key
+- `URL` of a stream names the stream's database, and `APP` is the reading app's name
 - No engine runs beside a sender in production to trim a stream for it, and a worker reads only what its link states
 - Npgsql refuses a `postgresql://` URL and neither C# client of Valkey reads `redis://`, so C#'s file builds each one's own string
+- ClickHouse values reach its HTTP interface, which every official client of the four languages speaks, and no app reaches its native port
+- Analytical database's `ENDPOINT` is `http://<host>:<port>`, or `https://` where `TLS` is `true`, and holds no credential
+- No ClickHouse `URL` holds credentials, since the Rust client sends a user from `with_user` alone and reads none inside its URL
+- Python's ClickHouse client takes TLS from `secure` or the port, never from a scheme
+- `PORT` of a self-hosted ClickHouse is its HTTP port 8123, published at a drawn loopback port under `up` and `exec`, and ClickHouse Cloud's is 8443
+- C#'s file gives ClickHouse's `ConnectionString` in ClickHouse.Driver's keywords: `Host`, `Port`, `Protocol`, `Username`, `Password`, `Database`
+- `Protocol` is `https` where `TLS` is `true`, else `http`
+- TypeScript app code passes `endpoint` as `url` of `createClient` and never spreads the record, since `host` is that client's deprecated URL name
 
 ### [05.4]-[APP_FILE]
 
@@ -828,50 +839,52 @@ Each command that starts from the definition writes, for each app, one file in i
 
 Place and lifetime:
 - One writer per language serves a definition of any language, written from the document alone, and no builder holds a type parameter
-- An app in a language other than its definition's reads the same file, which needs no value of the declaration's language
+- Apps in a language other than their definition's read the same file, which needs no value of the declaration's language
 - Nothing app code reads is committed, and the plan's stale check guards the workflow file alone
-- A clone fails to check until its first command, and a file is stale from an edit of its declaration until the next command
-- The engine adds each app's file to that app's image build, since a file Git ignores reaches an image only where the engine adds it
+- Clones fail to check until their first command, and a file is stale from an edit of its declaration until the next command
+- Engine adds each app's file to that app's image build, since a file Git ignores reaches an image only where the engine adds it
 - No build runs the definition and no build step runs Python app source: the engine holds the document when it writes each Dockerfile
-- The engine writes no `.gitattributes` into a consuming repository
+- Engine writes no `.gitattributes` into a consuming repository
 - Each file's header comment marks it generated: "Generated by zirbana from the declaration of app `<app>` at each command..."
+- Each command writing app files records its definition root as `roots/<12 hex digits of the SHA-256 of its canonical path>` of the user's engine folder, holding that path
+- Entry is written through a temporary file renamed into place, only where its bytes differ, so each worktree holds an entry of its own
 
 Contents in every language:
 - One record per category its app requests, one `Resources` with a field per `needs` key and setting, `resources()`, and `fixtures`
-- `fixtures` holds each key's request in its document form, which a fixture starts
+- `fixtures` holds each key's request in its document form, which a fixture starts, its `structure` folder joined to its app's folder as a path from the definition root
 - Records hold typed values alone, and the file imports no package of this product or of a store's client
-- A file naming a client fails its compiler in an app without that client, so app code builds each client it chooses from the values
+- Files naming a client fail their compiler in an app without that client, so app code builds each client it chooses from the values
 - App code owns each client it builds and closes it, in every language
 - Names the declaration lacks, another app's or a misspelling, are refused at their access by each language's compiler or checker
 - `PORT` is a whole number from 1 to 65535, `TLS` a boolean of `true` or `false`, `STORE` its member's word, every other value text
 
 Reading:
 - `resources()` reads every variable of its app at its call, since a read at import fails a test file that never calls it
-- A process started without its values stops at its first line that reads them
+- Processes started without their values stop at their first line that reads them
 - `resources()` fails once, naming every variable missing or malformed, so a person sets them in one pass
 - Its message reads ``app <app> cannot read its resources: <fault>, ...: start it with `zirbana exec <app> -- <command>` ``
-- A fault reads `<VARIABLE> is not set`, or `<VARIABLE> holds "<value>", not <form>`, naming the port range, `true or false`, or the word
-- A `STORE` holding another member's word is refused by name
+- Faults read `<VARIABLE> is not set`, or `<VARIABLE> holds "<value>", not <form>`, naming the port range, `true or false`, or the word
+- `STORE` holding another member's word is refused by name
 
 Fields fixed by the file:
-- A bucket's record holds path-style addressing as a literal of the file, in the form its language's S3 client reads
+- Bucket records hold path-style addressing as a literal of the file, in the form its language's S3 client reads
 - At a host name, a container's alias among them, the S3 clients of TypeScript, C#, and Rust address `<bucket>.<host>`
 - SeaweedFS answers a request at `<bucket>.<host>` with an empty listing or `NoSuchBucket`, and boto3 addresses by path at any custom endpoint
 - TypeScript's bucket record holds `requestChecksumCalculation: "WHEN_REQUIRED"`, which app code passes beside the address fields
-- The TypeScript SDK's default presigned `PutObject` holds a CRC32 over no body, which SeaweedFS answers with `BadDigest`
-- The engine sets no unprefixed `AWS_` variable in place of those fields
-- A cache's key prefix is the field `prefix` of its record in its language's spelling, and the file holds no function applying it
+- TypeScript SDK's default presigned `PutObject` holds a CRC32 over no body, which SeaweedFS answers with `BadDigest`
+- Engine sets no unprefixed `AWS_` variable in place of those fields
+- Cache key prefixes are the field `prefix` of their record in their language's spelling, and the file holds no function applying them
 - App code passes `prefix` to a client that takes one (`keyPrefix` of `redis` and `ioredis`) or writes it before each key
 - No Python client applies a prefix to commands, and a function applying one calls a client
-- A queue's and a stream's record types `store` as its member's word, and each writer's output passes the record to that language's worker binding
+- Queue and stream records type `store` as their member's word, and each writer's output passes the record to that language's worker binding
 
 Secrets:
-- A record printed or logged through its language's default text form shows no password, URL, key, or secret
+- Records printed or logged through their language's default text form show no password, URL, key, or secret
 - App code reads each hidden value as the plain text it is, and no wrapper type stands between
 - Hidden values are `PASSWORD`, `URL`, `POOL_URL`, `READ_URL`, `SECRET_ACCESS_KEY`, `CLIENT_SECRET`, and each `secret()` setting
-- A read, a spread, `structuredClone`, and a worker's message give plain text in TypeScript
+- Reads, spreads, `structuredClone`, and worker messages give plain text in TypeScript
 
-A key of `needs` or `settings` is an ASCII letter, then ASCII letters and digits. Check refuses, for every app in any language, a key any language's file reserves in the spelling it gives the key, so no file marks, renames, writes raw, or refuses a key of its own:
+Keys of `needs` or `settings` are an ASCII letter, then ASCII letters and digits. Check refuses, for every app in any language, a key any language's file reserves in the spelling it gives the key, so no file marks, renames, writes raw, or refuses a key of its own:
 
 | [INDEX] | [KEY_SPELLED]                                                  | [RESERVED_BY]                                                          |
 | :-----: | :------------------------------------------------------------- | :--------------------------------------------------------------------- |
@@ -902,17 +915,17 @@ Names each file gives, shown for a database request under key `db`:
 TypeScript:
 - `rootDir` is what each `tsconfig*.json` of the app folder holding the app's sources by `include` or `files` states through `extends`
 - `${configDir}` reads as the app folder, and the file sits in the deepest root inside it, at `<app>/zirbana/resources.ts` where none states one
-- A file inside `rootDir` is emitted to `outDir` with the app's code, where one beside `src` fails TS6059
-- A config whose root does not hold the file's folder is refused, naming that config
-- An `extends` naming a package, a chain extending itself, and a path rising above the tree's root are refused at their config
-- A config that is no JSON with comments holding an object of compiler options is refused at its path
+- Files inside `rootDir` are emitted to `outDir` with the app's code, where one beside `src` fails TS6059
+- Configs whose root does not hold the file's folder are refused, naming that config
+- `extends` naming a package, a chain extending itself, and a path rising above the tree's root are refused at their config
+- Configs that are no JSON with comments holding an object of compiler options are refused at their path
 - Each record is an `interface` with every field `readonly`, named as a client's option names that value (`accessKeyId`, `forcePathStyle`)
 - `Resources` keeps each key's and setting's spelling, and `fixtures` is an object `as const`
 - App code passes a record's fields to a client's constructor, a bucket's as its address fields with `credentials: files`
-- A spread of a record into a client copies its secret key into the client's own config, and checks no excess property
-- The file reads variables through `globalThis` cast to `{ process: { env: Record<string, string | undefined> } }`
+- Spreads of a record into a client copy its secret key into the client's own config, and check no excess property
+- `resources.ts` reads variables through `globalThis` cast to `{ process: { env: Record<string, string | undefined> } }`
 - TypeScript 7 gives `process` no type without `@types/node`, and the cast compiles beside `@types/node`
-- The file imports nothing, and passes `tsc` under `strict`, `exactOptionalPropertyTypes`, `isolatedDeclarations`, and `types: []`
+- `resources.ts` imports nothing, and passes `tsc` under `strict`, `exactOptionalPropertyTypes`, `isolatedDeclarations`, and `types: []`
 - `resources()` throws an `Error` holding the message
 - One helper `sealed` builds each record holding a hidden value, `Resources` included, making each hidden field an enumerable getter
 - `sealed` sets a prototype whose `toJSON`, non-enumerable so `for...in` lists no key of it, writes `<hidden>` for each getter
@@ -930,56 +943,57 @@ Python, where `<package>` is the package the `[build-system]` backend builds, th
 - `module-root` is `src` unless stated, else the app's root, and an app with no package takes the same name
 - App code imports the file absolutely, since a relative import runs only inside a package
 - Records are `@dataclass(frozen=True, slots=True, kw_only=True)` over the standard library alone, `Resources` among them
-- A `TypedDict` gives no attribute access as `r.uploads` draws, and Pyright refuses every `frozendict(...)` call that `ty` passes
+- `TypedDict` gives no attribute access as `r.uploads` draws, and Pyright refuses every `frozendict(...)` call that `ty` passes
 - `resources()` reads `os.environ` and raises `LookupError` holding the message
 - Each hidden field is marked `field(repr=False)`
 - `fixtures` is a frozen dataclass of one `Fixture[R]` per key: `request`, the request's document form as text, and `record`, its record class `R`
 - `Fixture[R]` makes a fixture yield the app's own class in `ty`, Pyright, and basedpyright
-- A `frozendict` gives `fixtures.<key>` no attribute access
-- The file passes Pyright in strict mode and `ty` with `respect-ignore-files = false`, since `ty` skips a folder its `.gitignore` names
-- The development package's `pytest11` plugin writes the file at `pytest_configure` in the controller alone, never where `config.workerinput` exists
+- `frozendict` gives `fixtures.<key>` no attribute access
+- `zirbana/__init__.py` passes Pyright in strict mode and `ty` with `respect-ignore-files = false`, since `ty` skips a folder its `.gitignore` names
+- `pytest11` plugin of the development package writes the file at `pytest_configure` in the controller alone, never where `config.workerinput` exists
 - Under `pytest -n`, `pytest_configure` runs in the controller and again in each worker, so a write outside the controller races
 
 C#:
-- The file sits in the folder of the project file the `dotnet` source names, which the SDK's default compile glob takes in
-- The SDK excludes `**/.*/**`, and a file above the project's folder fails CS0103
-- A project other than `.csproj` takes no file
-- The file opens `// <auto-generated/>`, `#nullable enable`, and `global using global::<Namespace>;`, then declares `namespace <Namespace>;`
+- `Zirbana.g.cs` sits in the folder of the project file the `dotnet` source names, which the SDK's default compile glob takes in
+- .NET SDK excludes `**/.*/**`, and a file above the project's folder fails CS0103
+- Projects other than `.csproj` take no file
+- `Zirbana.g.cs` opens `// <auto-generated/>`, `#nullable enable`, and `global using global::<Namespace>;`, then declares `namespace <Namespace>;`
 - `// <auto-generated/>` marks it generated for Roslyn and CA1515 skips it, and `#nullable enable` keeps nullable checking on
-- A top-level program needs a `using` to read a namespace, which the file's own `global using` gives
+- Top-level programs need a `using` to read a namespace, which the file's own `global using` gives
 - `<Namespace>` is the project file's name less its extension as `dotnet new` spells it (`my-api` as `my_api`, `3d.Api` as `_3d.Api`)
-- The SDK's `RootNamespace` replaces spaces alone, and a test project `dotnet new` makes beside the app nests in `dotnet new`'s spelling
+- `RootNamespace` of the SDK replaces spaces alone, and a test project `dotnet new` makes beside the app nests in `dotnet new`'s spelling
 - Types are `public sealed record` in that namespace, so app code names them with no `using`
-- A test in `namespace <Namespace>.Tests;` reads `Fixtures` with no `using`, a static class of one `public const string` per key
-- A test project referencing two apps fails CS0433 on global-namespace types and CS0122 on `internal` ones, and needs no `InternalsVisibleTo` here
-- The file compiles over `Microsoft.NETCore.App` alone, which holds `IConfiguration`, and an app with no workers references nothing of this product
+- Tests in `namespace <Namespace>.Tests;` read `Fixtures` with no `using`, a static class of one `public const string` per key
+- Test projects referencing more than one app fail CS0433 on global-namespace types and CS0122 on `internal` ones, and need no `InternalsVisibleTo` here
+- `Zirbana.g.cs` compiles over `Microsoft.NETCore.App` alone, which holds `IConfiguration`, and an app with no workers references nothing of this product
 - Publish output holds the app alone
 - `Resources.Load()` reads the process environment, and `Resources.Load(IConfiguration)` any configuration source
 - `UseSetting` of a test's host reaches `builder.Configuration` before `Program.cs` reads it, and parallel tests share one process environment
 - `Resources.Load` throws `InvalidOperationException` holding the message
-- A database's record gives `ConnectionString`, `PoolConnectionString`, and `ReadConnectionString` in the keyword form Npgsql reads
+- Database records give `ConnectionString`, `PoolConnectionString`, and `ReadConnectionString` in the keyword form Npgsql reads
 - Each is built through `System.Data.Common.DbConnectionStringBuilder`: `Host`, `Port`, `Username`, `Password`, `Database`, `SSL Mode`, `Options`
 - `SSL Mode` is `VerifyFull` where `TLS` is `true`, else `Disable`, and `Options` is the URL's `options`
 - `PoolConnectionString` ends `;No Reset On Close=true`
-- A queue's, a stream's, and a mail's record give `ConnectionString` and convert implicitly to `(string Store, string Url, string Name)`
-- The worker binding takes that tuple, so it names no type of the app's file
-- A cache's and a `kv()`'s record give `Configuration`, `<host>:<port>,user=<user>,password=<password>,ssl=<tls>`
+- Analytical database's record gives `ConnectionString` in ClickHouse.Driver's keyword form, through `System.Data.Common.DbConnectionStringBuilder`
+- Queue, stream, and mail records give `ConnectionString` and convert implicitly to `(string Store, string Url, string Name)`
+- Worker binding takes that tuple, so it names no type of the app's file
+- Cache and `kv()` records give `Configuration`, `<host>:<port>,user=<user>,password=<password>,ssl=<tls>`
 - GLIDE and StackExchange.Redis both read `Configuration`
-- A bucket's record gives `ForcePathStyle` of `true`
+- Bucket records give `ForcePathStyle` of `true`
 - Each record holding a hidden value, and `Resources` holding a secret, gets `private bool PrintMembers(StringBuilder)` writing its other members
-- A record's generated `ToString` prints every member until `PrintMembers` replaces it
+- Generated `ToString` of a record prints every member until `PrintMembers` replaces it
 
 Rust:
-- An app's binary root declares `#[rustfmt::skip] mod backend;`, and an app with a library declares `#[rustfmt::skip] pub mod backend;` in its root
-- The file sits beside that root file, so a library's integration tests reach it
-- The engine finds the root by `cargo metadata`: the library, else the binary `bin` of its source or `default-run` names, else its one binary
-- A package with no library and no such binary is refused, naming `bin`
+- Binary roots of an app declare `#[rustfmt::skip] mod backend;`, and an app with a library declares `#[rustfmt::skip] pub mod backend;` in its root
+- `backend/mod.rs` sits beside that root file, so a library's integration tests reach it
+- Engine finds the root by `cargo metadata`: the library, else the binary `bin` of its source or `default-run` names, else its one binary
+- Packages with no library and no such binary are refused, naming `bin`
 - No `build.rs` or build crate exists for the file: Cargo and rust-analyzer read the module as source, and Cargo recompiles it once rewritten
-- rustfmt formats a file marked `@generated`, and a stable toolchain refuses `#![rustfmt::skip]` and `format_generated_files`
-- The file opens `#![allow(dead_code, reason = "an app reads the part of its requests it uses")]` and documents every item
-- A build under `-D warnings` fails an unread function, `clippy::allow_attributes_without_reason` refuses an `allow` with no `reason`
+- Files marked `@generated` are formatted by rustfmt, and a stable toolchain refuses `#![rustfmt::skip]` and `format_generated_files`
+- `backend/mod.rs` opens `#![allow(dead_code, reason = "an app reads the part of its requests it uses")]` and documents every item
+- Builds under `-D warnings` fail an unread function, `clippy::allow_attributes_without_reason` refuses an `allow` with no `reason`
 - `missing_docs` refuses an undocumented item of `pub mod backend;`
-- The file uses `std` alone and converts into no client crate's type, since `sqlx`, `redis`, `aws-sdk-s3`, and `object_store` take text or fields
+- `backend/mod.rs` uses `std` alone and converts into no client crate's type, since `sqlx`, `redis`, `aws-sdk-s3`, and `object_store` take text or fields
 - `port` is `NonZero<u16>`, since `str::parse::<NonZero<u16>>` refuses 0 and any value past 65535, and a leading `0` or `+` is refused
 - `store` is a unit struct per member word (`Postgres`), displaying the word
 - `pub fn resources() -> Result<Resources, Unset>`, where `Unset` names each variable missing, malformed, or not UTF-8, since `VarError` names none
@@ -987,17 +1001,17 @@ Rust:
 - Each record holds an associated function `read`, building it from any lookup of a property's name (`POOL_URL`) to its value
 - `resources()` calls each record's reading over `std::env::var`
 - Each record holding a hidden value, and `Resources` holding a secret, writes its `Debug` by hand, ending in `finish_non_exhaustive()`
-- A field a hand-written `Debug` reads is no dead code
-- `fixtures` is a module of one `pub const <KEY>: &str` per key
-- The module is `backend`, so `zirbana` names the development crate of fixtures, since a module `zirbana` at a crate root hides that crate
-- An app whose package, one of its dependencies, or a module of its crate root is named `backend` is refused before the file is written, naming it
+- Fields a hand-written `Debug` reads are no dead code
+- `fixtures` is a module of one `pub const <KEY>: Fixture<R>` per key, `R` being the key's record
+- `backend` is the module's name, so `zirbana` names the development crate of fixtures, since a module `zirbana` at a crate root hides that crate
+- Apps whose package, one of their dependencies, or a module of their crate root is named `backend` are refused before the file is written, naming it
 - `mod backend;` shadows a library named `backend` (E0432) and meets an app's own `src/backend.rs` (E0761)
-- A dependency renamed to `backend`, and `-` read as `_`, are refused alike, and a `backend` folder the engine wrote is no module of the app's
+- Dependencies renamed to `backend`, and `-` read as `_`, are refused alike, and a `backend` folder the engine wrote is no module of the app's
 
 ### [05.6]-[WRITERS]
 
 - Each writer of an app's file takes one record per app in `codegen`, selected at dispatch by the app's resolved base
-- The record holds each `needs` key with its category, member word, properties with their variable names, and request in document form
+- Records hold each `needs` key with its category, member word, properties with their variable names, and request in document form
 - It holds each setting with its variable name and whether it is secret, and no base, which no writer reads
 - `document` computes every variable name once, the same name its check forms, and the binary builds each record from the decoded document
 - Each category's share sits on one member, which the record names
@@ -1024,11 +1038,12 @@ Categories divide by who asks for them: an app requests a share of some, and an 
 |  [09]   | Stream                | App         | PostgreSQL                | None            | Stream                      | Share of a server |
 |  [10]   | Identity              | App         | Zitadel                   | None            | Project and clients per app | Server            |
 |  [11]   | Mail                  | App         | Mailpit, which captures   | Stalwart        | Send queue and address      | Server or vendor  |
-|  [12]   | Reverse proxy and TLS | Environment | Traefik                   | nginx           | Route per app               | Server or vendor  |
+|  [12]   | Reverse proxy and TLS | Environment | Traefik                   | Nginx           | Route per app               | Server or vendor  |
 |  [13]   | Telemetry             | Environment | Victoria store per signal | None            | Endpoint per machine        | Server or vendor  |
 |  [14]   | Backup                | Environment | Object storage            | None            | Path per instance           | Vendor or machine |
 |  [15]   | Secrets               | Backend     | Secret store              | None            | Named values                | Vendor            |
 |  [16]   | DNS                   | Environment | Zone                      | None            | Records per route           | Vendor            |
+|  [17]   | Edge                  | Environment | Records per machine       | None            | Host per route              | Records or vendor |
 
 Products that raise a category question sit as follows:
 - PostgreSQL is its category's sole member, and a document store is a category of its own, empty until an app requests one
@@ -1045,12 +1060,12 @@ Defaults follow one rule:
 - Every category names its default member, so a bare request is always valid, and no default waits on a measurement
 - Each part is complete by default, its version, ports, privileges, backup, and telemetry set by its member
 - Defaults are PostgreSQL, SQLite, DuckDB, ClickHouse, Valkey, SeaweedFS, Zitadel, Traefik, and the work schema for a queue and a stream
-- A default changes by one edited line of the catalog, and no app or environment row changes with it
-- A consumer selects only by naming another member under `members` or another form under `forms`, and a category left unnamed takes its default
+- Defaults change by one edited line of the catalog, and no app or environment row changes with them
+- Consumers select only by naming another member under `members` or another form under `forms`, and a category left unnamed takes its default
 
 ### [06.2]-[LEVELS]
 
-A category, a member, and a form each state their own part of one interface, and each level owns what varies with it:
+Categories, members, and forms each state their own part of one interface, and each level owns what varies with it:
 
 | [INDEX] | [LEVEL]  | [STATES]           | [MEANING]                                                                           |
 | :-----: | :------- | :----------------- | :---------------------------------------------------------------------------------- |
@@ -1061,7 +1076,7 @@ A category, a member, and a form each state their own part of one interface, and
 |  [05]   | Member   | Image pin          | One typed constant by digest in its member module, which an updater bumps           |
 |  [06]   | Member   | Forms              | One per value that selects it: `machine`, `cluster`, or a vendor's form value       |
 |  [07]   | Form     | Resources          | Containers, volumes, files, cluster objects, or vendor resources one instance needs |
-|  [08]   | Form     | Readiness          | A `ready` value, one shape for a part and for a container                           |
+|  [08]   | Form     | Readiness          | `ready` value, one shape for a part and for a container                             |
 |  [09]   | Form     | Share procedure    | Observe, create, and retire inside a running server                                 |
 |  [10]   | Form     | Backup and restore | How its data is copied out and brought back                                         |
 |  [11]   | Form     | Upgrade            | How a new release is taken, and how stored data is converted                        |
@@ -1069,11 +1084,11 @@ A category, a member, and a form each state their own part of one interface, and
 - Each level is data the resolver reads: `interface` of `catalog` gives a category its default member, limit, `.` character, endings, and properties
 - `document` holds no list of properties: its variable rule reads each category's list from `catalog`
 - Backup, restore, and upgrade belong to a form, never to a member, since a vendor database has no exec and an operator runs its own upgrade
-- A form writes backup, restore, and upgrade as code against traits of `types` that drivers implement, and the share procedure takes no trait
-- A member's `machine` form is its image in a container with a volume
-- A member's first `cluster` form is that image as a StatefulSet with a volume claim, where exec and copy still work, as score-k8s runs them
-- An operator form (CloudNativePG for PostgreSQL) is another form of its member, selected as any form is
-- An embedded member (SQLite, DuckDB) has no instance: it states a volume, a path output, and a backup command alone
+- Forms write backup, restore, and upgrade as code against traits of `types` that drivers implement, and the share procedure takes no trait
+- `machine` form of a member is its image in a container with a volume
+- First `cluster` form of a member is that image as a StatefulSet with a volume claim, where exec and copy still work, as score-k8s runs them
+- Operator forms (CloudNativePG for PostgreSQL) are another form of their member, selected as any form is
+- Embedded members (SQLite, DuckDB) have no instance: each states a volume, a path output, and a backup command alone
 - Each member states which values of `scheduling` it has a form for, and whether it runs on one machine, many, or both
 
 Each category's list of properties ends in `TLS`, and every member of the category emits the whole list:
@@ -1081,56 +1096,59 @@ Each category's list of properties ends in `TLS`, and every member of the catego
 | [INDEX] | [CATEGORY]          | [PROPERTIES]                                                                         |
 | :-----: | :------------------ | :----------------------------------------------------------------------------------- |
 |  [01]   | Relational database | `HOST`, `PORT`, `USER`, `PASSWORD`, `DATABASE`, `URL`, `POOL_URL`, `READ_URL`, `TLS` |
-|  [02]   | Object storage      | `ENDPOINT`, `REGION`, `BUCKET`, `ACCESS_KEY_ID`, `SECRET_ACCESS_KEY`, `TLS`          |
-|  [03]   | Cache, key-value    | `HOST`, `PORT`, `USER`, `PASSWORD`, `PREFIX`, `URL`, `TLS`                           |
-|  [04]   | Queue               | `STORE`, `URL`, `NAME`, `TLS`                                                        |
-|  [05]   | Stream              | `STORE`, `URL`, `NAME`, `RETENTION`, `TLS`                                           |
-|  [06]   | Mail                | `STORE`, `URL`, `NAME`, `FROM`, `TLS`                                                |
-|  [07]   | Identity            | `ISSUER`, `DISCOVERY_URL`, `JWKS_URL`, `AUDIENCE`, `TLS`                             |
+|  [02]   | Analytical database | `HOST`, `PORT`, `USER`, `PASSWORD`, `DATABASE`, `ENDPOINT`, `TLS`                    |
+|  [03]   | Object storage      | `ENDPOINT`, `REGION`, `BUCKET`, `ACCESS_KEY_ID`, `SECRET_ACCESS_KEY`, `TLS`          |
+|  [04]   | Cache, key-value    | `HOST`, `PORT`, `USER`, `PASSWORD`, `PREFIX`, `URL`, `TLS`                           |
+|  [05]   | Queue               | `STORE`, `URL`, `NAME`, `TLS`                                                        |
+|  [06]   | Stream              | `STORE`, `URL`, `NAME`, `APP`, `TLS`                                                 |
+|  [07]   | Mail                | `STORE`, `URL`, `NAME`, `FROM`, `TLS`                                                |
+|  [08]   | Identity            | `ISSUER`, `DISCOVERY_URL`, `JWKS_URL`, `AUDIENCE`, `TLS`                             |
 
-- An identity request stating a sign-in client adds `CLIENT_ID`, `CLIENT_SECRET`, and `CALLBACK`
+- Identity requests stating a sign-in client add `CLIENT_ID`, `CLIENT_SECRET`, and `CALLBACK`
+- Public bucket requests add `PUBLIC_URL`
 - `PASSWORD`, `URL`, `POOL_URL`, `READ_URL`, `SECRET_ACCESS_KEY`, and `CLIENT_SECRET` are secrets, and every other property is plain
 
 Members enter a category by one rule, which keeps each default replaceable:
 - Each category holds one default and any count of other members, each written once against its category's interface
-- A member enters with an open license, a release within the past year, its category's common interface, and a stated backup path
-- A member whose repository is archived leaves its category
-- A consumer adds a part the catalog lacks by composing it from containers, its outputs stated as named output kinds, as data
-- A composed part holds none of the upgrade and backup logic of the catalog's own members
+- Members enter with an open license, a release within the past year, their category's common interface, and a stated backup path
+- Members whose repository is archived leave their category
+- Consumers add a part the catalog lacks by composing it from containers, its outputs stated as named output kinds, as data
+- Composed parts hold none of the upgrade and backup logic of the catalog's own members
 
 ### [06.3]-[FORMS]
 
-- The category each form value serves is data of `providers`, each member value's data of `catalog`, and `forms` has no default
-- The resolver refuses two forms or two members of one category in one `forms` or `members`
-- The resolver refuses a form or member whose category neither the backend's vendors nor the catalog serve
-- A vendor's form serves one category under that category's interface in place of its member, so any vendor service speaking its protocol fits
-- An option of the member that a form lacks is refused at planning, naming the part, the option, the form, and the vendors that hold it
+- Which category each form value serves is data of `providers`, each member value's data of `catalog`, and `forms` has no default
+- Resolver refuses a second form or a second member of one category in one `forms` or `members`
+- Resolver refuses a form or member whose category neither the backend's vendors nor the catalog serve
+- Vendor forms serve one category under that category's interface in place of its member, so any vendor service speaking its protocol fits
+- Options of the member that a form lacks are refused at planning, naming the part, the option, the form, and the vendors that hold it
 - Self-hosted forms hold every option the product integrates, and a hosted form holds its vendor's service alone, passing no raw provider setting
 - Hosted forms ignore `scheduling`
-- A hosted form takes `major` of its instance and serves it where its vendor serves that major, refusing another naming the majors it serves
+- Hosted forms take `major` of their instance and serve it where their vendor serves that major, refusing another naming the majors it serves
 
 Each hosted form serves one category and holds its contract, or the category has no hosted form and a request of it is refused by name:
 
-| [INDEX] | [CATEGORY]          | [HOSTED_FORM]                | [CONTRACT]                                                      |
-| :-----: | :------------------ | :--------------------------- | :-------------------------------------------------------------- |
-|  [01]   | Relational database | `neon.postgres()`            | Neon project per instance, SQL roles, pooler as `POOL_URL`      |
-|  [02]   | Cache               | `aiven.cache()`              | Aiven for Valkey, evicting by `allkeys-lru`, persisting nothing |
-|  [03]   | Key-value store     | None                         | Refused by name, with the vendor facts that refuse it           |
-|  [04]   | Queue, stream       | PostgreSQL's form            | Work schema as SQL in its databases                             |
-|  [05]   | Object storage      | `cloudflare.r2()`            | R2 buckets, their options through Cloudflare's API              |
-|  [06]   | Backup bucket       | `backblaze.b2(bucket)` or R2 | B2 holds a `backup` bucket alone                                |
+| [INDEX] | [CATEGORY]          | [HOSTED_FORM]                | [CONTRACT]                                                              |
+| :-----: | :------------------ | :--------------------------- | :---------------------------------------------------------------------- |
+|  [01]   | Relational database | `neon.postgres()`            | Neon project per instance, SQL roles, pooler as `POOL_URL`              |
+|  [02]   | Cache               | `aiven.cache()`              | Aiven for Valkey, evicting by `allkeys-lru`, persisting nothing         |
+|  [03]   | Key-value store     | None                         | Refused by name, with the vendor facts that refuse it                   |
+|  [04]   | Queue, stream       | PostgreSQL's form            | Work schema as SQL in its databases                                     |
+|  [05]   | Object storage      | `cloudflare.r2()`            | R2 buckets, their options through Cloudflare's API                      |
+|  [06]   | Backup bucket       | `backblaze.b2(bucket)` or R2 | B2 holds a `backup` bucket alone                                        |
+|  [07]   | Edge                | `cloudflare.tunnel()`        | Tunnel per environment, a connector beside each proxy, a CNAME per host |
 
 ### [06.4]-[SHARES]
 
-- An unnamed request is private to its app, and its owner text is `<app>.<key>` (`portfolio.db`)
-- A named request belongs to the backend with its name as owner text, and a second app shares it by passing that same value
-- Identity of a shared thing survives in a document that way, and a queue is the request that takes a name
-- A share is identified by its owner text, which is unique since a name holds no `.`, and how a member spells it enters with its form
-- A share is no data: it sits inside a running server, drifts, and holds no label, so a procedure reconciles it by observe, create, and retire
+- Unnamed requests are private to their app, and their owner text is `<app>.<key>` (`portfolio.db`)
+- Named requests belong to the backend with their name as owner text, and a second app shares one by passing that same value
+- Identity of a shared thing survives in a document that way, and a request takes a name only to be shared, as `queue('uploads')` and `bucket('images')` do
+- Shares are identified by their owner text, which is unique since a name holds no `.`, and how a member spells it enters with its form
+- Shares are no data: each sits inside a running server, drifts, and holds no label, so a procedure reconciles it by observe, create, and retire
 - Shares are made after their server passes its readiness gate
 - Removing a stateful row never deletes data, so retiring a share revokes its access and keeps its data
 - Deleting a database, bucket, prefix, or queue is a separate stated act, since a drop at retire loses data a removed line held
-- A fixture's shares are dropped at the end of their scope
+- Fixture's shares are dropped at the end of its block
 
 Each member retires a share by its own mechanism:
 
@@ -1146,26 +1164,26 @@ Each member retires a share by its own mechanism:
 Inside its member a share's spelling is its owner text in lower case with each `.` written as its category's character, `_` in every category and `-` in a bucket: `portfolio.uploadQueue` is `portfolio_uploadqueue`, and bucket `portfolio-files`. A bucket name holds no `_` and no upper case, and no name or key holds a `_`, so each spelling keeps the length of its owner text, and a limit measured on owner text holds for the spelling.
 
 - Each category's rule, its `.` character, limit, and refused endings, is data of that category in `catalog`, refusing what any member refuses
-- A change of member therefore refuses no share: RustFS 1.0.6 accepts `a-s3alias`, which SeaweedFS 4.55 refuses
+- Changes of member therefore refuse no share: RustFS 1.0.6 accepts `a-s3alias`, which SeaweedFS 4.55 refuses
 - `spelled(owner, category)` of `resolver` is the one function that reads the rule, with no branch per category
-- A spelling its category refuses, a bucket ending `-s3alias`, is `Unhonored` at `Field::Name` of its owner by `By::Spelling`
-- A name holds no `--`, so a bucket's `xn--` never arises
+- Spellings their category refuses, a bucket ending `-s3alias`, are `Unhonored` at `Field::Name` of their owner by `By::Spelling`
+- Names hold no `--`, so a bucket's `xn--` never arises
 - Owner text past its category's limit is `Unhonored` at `Field::Name` by `By::Limit`, naming the limit
-- Two keys of one app equal but for case are refused at check, naming the app and both keys, since lower case joins their shares
+- Keys of one app equal but for case are refused at check, naming the app and those keys, since lower case joins their shares
 
 Each limit is its member's own, measured on owner text:
 
 | [INDEX] | [SHARE]                               | [LIMIT] | [REASON]                                                                       |
 | :-----: | :------------------------------------ | :-----: | :----------------------------------------------------------------------------- |
-|  [01]   | Bucket                                |   63    | A bucket name is 3 to 63 characters                                            |
+|  [01]   | Bucket                                |   63    | Bucket names are 3 to 63 characters                                            |
 |  [02]   | Database                              |   57    | Migrator role `<spelling>_owner` fits 63 bytes, where PostgreSQL cuts silently |
-|  [03]   | Queue or stream database              |   57    | A queue's or stream's own database keeps a database's limit                    |
-|  [04]   | Sender role                           |   63    | A sender holding no PostgreSQL request takes a role spelled from its owner     |
-|  [05]   | Queue name, cache or key-value prefix |  None   | A queue's name is a value of the work schema, which nothing cuts               |
+|  [03]   | Queue or stream database              |   57    | Own database of a queue or stream keeps a database's limit                     |
+|  [04]   | Sender role                           |   63    | Senders holding no PostgreSQL request take a role spelled from their owner     |
+|  [05]   | Queue name, cache or key-value prefix |  None   | Queue names are a value of the work schema, which nothing cuts                 |
 
 ### [06.6]-[PROCEDURE]
 
-The share procedure is `planned` and `carried` of `drivers::procedure`, each a `match` over `catalog::Member` that takes the store's record of the instance and calls that member's own `observed` and `created` in `drivers`, with no trait: no crate but `drivers` implements the procedure, and only a driver reaches a server. `planned` observes each share the request wants and each share the record holds, and the planner turns what it observed into steps; `carried` runs the steps in order. A share the server holds and no request wants is retired.
+`planned` and `carried` of `drivers::procedure` are the share procedure, each a `match` over `catalog::Member` that takes the store's record of the instance and calls that member's own `observed` and `created` in `drivers`, with no trait: no crate but `drivers` implements the procedure, and only a driver reaches a server. `planned` observes each share the request wants and each share the record holds, and the planner turns what it observed into steps; `carried` runs the steps in order. A share the server holds and no request wants is retired.
 
 Each member is reached at the loopback port the record holds for each container port `catalog` states:
 
@@ -1176,9 +1194,9 @@ Each member is reached at the loopback port the record holds for each container 
 |  [03]   | SeaweedFS  | `hyper`, presigned by `rusty-s3` | IAM API of its S3 port, signed by its admin key  |
 
 - Each client runs inside the engine, so a database per test starts no process
-- An IAM call is one HTTP request, where `weed shell` starts a process for each call
+- IAM calls are one HTTP request each, where `weed shell` starts a process for each call
 
-A database share is observed and made again as follows:
+Database shares are observed and made again as follows:
 - `observed` reads each role's presence and `rolcanlogin` from `pg_roles`
 - `observed` logs in through PgBouncer's port to database `postgres` as each role that can, with its record's password
 - Role `pg_roles` lacks -> `CREATE ROLE`
@@ -1189,9 +1207,9 @@ A database share is observed and made again as follows:
 - `created` carries out each step, so a share the record lacks has its password drawn and then set
 
 Each step answers a fact of PostgreSQL 19.0 and PgBouncer 1.26.1:
-- A password edited by hand in the record passes `pg_roles` and fails the app at login, so each login is tried
+- Passwords edited by hand in the record pass `pg_roles` and fail the app at login, so each login is tried
 - PgBouncer's `auth_query` checks SCRAM whatever `pg_hba` says, where a login to 5432 inside the container passes any password
-- The image's `127.0.0.1/32 trust` line is why port 5432 inside the container proves nothing
+- `127.0.0.1/32 trust` line of the image is why port 5432 inside the container proves nothing
 - PgBouncer answers a wrong password and a role absent or without `rolcanlogin` alike, with SQLSTATE `08P01`, so `pg_roles` tells them apart
 - Each `ALTER ROLE … PASSWORD` writes a new salt, so the engine sets a password on a mismatch alone
 - `LOGIN` alone leaves a role whose password the record lost failing until a second run
@@ -1202,21 +1220,21 @@ Each step answers a fact of PostgreSQL 19.0 and PgBouncer 1.26.1:
 
 PostgreSQL member uses no outside tool where the server does the job. PostgreSQL 19 has no connection pooler, job scheduler, queue, or DDL export, so pgschema, pgBackRest, and PgBouncer enter its image, and a queue and a stream are SQL of the worker's own:
 
-| [INDEX] | [CONCERN]                   | [PRESET]                                                                     | [DONE_BY]        |
-| :-----: | :-------------------------- | :--------------------------------------------------------------------------- | :--------------- |
-|  [01]   | Version                     | Major 19, held per instance until a writer states `major`                    | Catalog          |
-|  [02]   | Image                       | One image per release, built from `postgres:19` with PGDG packages           | This repository  |
-|  [03]   | Extensions                  | Installed in the image, preloaded per instance, created per database         | PGDG packages    |
-|  [04]   | Transport                   | TCP with SCRAM on a Docker network or the private network, vendor TLS hosted | Server           |
-|  [05]   | Pooling                     | Transaction mode, with a direct endpoint beside it                           | PgBouncer        |
-|  [06]   | Roles                       | Migrator and runtime role under `structure`, one owning role without         | Server           |
-|  [07]   | Tuning                      | Memory settings from the instance's memory budget, as server arguments       | Planner          |
-|  [08]   | Backup                      | Continuous WAL archive, daily full backup with verify, point-in-time restore | pgBackRest       |
-|  [09]   | Queue and stream            | Work schema in each database naming a queue or a stream, with no extension   | Worker's own SQL |
-|  [10]   | Structure                   | Folder of SQL, compared and applied by a one-off container of the image      | pgschema         |
-|  [11]   | Upgrade                     | `pg_upgrade --swap --jobs`, with the old major's image kept in the catalog   | Server           |
-|  [12]   | Telemetry                   | `pg_stat_statements`, and `auto_explain` logging slow plans                  | Server           |
-|  [13]   | Identifiers, checksums, I/O | UUIDv7, data checksums on, asynchronous I/O                                  | Server           |
+| [INDEX] | [CONCERN]                   | [PRESET]                                                                     | [DONE_BY]          |
+| :-----: | :-------------------------- | :--------------------------------------------------------------------------- | :----------------- |
+|  [01]   | Version                     | Major 19, held per instance until a writer states `major`                    | Catalog            |
+|  [02]   | Image                       | One image per release, built from `postgres:19` with PGDG packages           | This repository    |
+|  [03]   | Extensions                  | Installed in the image, preloaded per instance, created per database         | PGDG packages      |
+|  [04]   | Transport                   | TCP with SCRAM on a Docker network or the private network, vendor TLS hosted | Server             |
+|  [05]   | Pooling                     | Transaction mode, with a direct endpoint beside it                           | PgBouncer          |
+|  [06]   | Roles                       | Migrator and runtime role under `structure`, one owning role without         | Server             |
+|  [07]   | Tuning                      | Memory settings from the instance's memory budget, as server arguments       | Planner            |
+|  [08]   | Backup                      | Continuous WAL archive, daily full backup with verify, point-in-time restore | Image's pgBackRest |
+|  [09]   | Queue and stream            | Work schema in each database naming a queue or a stream, with no extension   | Worker's own SQL   |
+|  [10]   | Structure                   | Folder of SQL, compared and applied by a one-off container of the image      | Image's pgschema   |
+|  [11]   | Upgrade                     | `pg_upgrade --swap --jobs`, with the old major's image kept in the catalog   | Server             |
+|  [12]   | Telemetry                   | `pg_stat_statements`, and `auto_explain` logging slow plans                  | Server             |
+|  [13]   | Identifiers, checksums, I/O | UUIDv7, data checksums on, asynchronous I/O                                  | Server             |
 
 Pigsty packages PostgreSQL with extensions, pooling, point-in-time recovery, and monitoring preset, and CloudNativePG enables an extension by name from an image catalog, so a member that fixes all of these is an existing product class.
 
@@ -1244,9 +1262,12 @@ Memory:
 - Memory budget is the instance's stated memory, else its share of its machine's allocatable memory less every reservation
 - Reservations are those placement records: explicit limits, app replicas, telemetry, and the host's services
 - Settings take the instance's connection and maintenance bounds into account
-- They are written as server arguments the config hash covers, so a resize plans a recreate and resolving reads no machine
-- `max_connections` on a machine is `LEAST(<memory budget in bytes> / 9531392, 5000)`
-- Development part and a fixture run 19.0's own defaults, `max_connections` 100 among them, since a part here needs no tuning
+- Settings PostgreSQL lists `postmaster` are server arguments the config hash covers, so a change of one plans a recreate inside the environment's window
+- Every other setting is written by `ALTER SYSTEM` and applied by `pg_reload_conf()` at the apply, with no restart
+- `max_connections` is `LEAST(<memory budget in bytes> / 9531392, 5000)` on every form the engine starts, `local` and a fixture included
+- Copies of one instance take one `max_connections`, from the least budget among them, since a standby under its primary's value refuses queries
+- Development part and a fixture keep 19.0's own memory settings, since a part here needs no tuning
+- Fixed 100 under `local` refused a project of many apps, whose movers alone take 3 connections per database holding work
 - Entrypoint reading its cgroup would hide memory settings from the config hash, so the image computes none
 - Dividing a machine's memory among its stateful instances alone overcommits it: a 2,048 MiB machine reached 2,304 MiB committed
 
@@ -1292,8 +1313,8 @@ Search:
 
 Extensions refused by name, since no image holds them:
 - TimescaleDB and ParadeDB `pg_search`, which do not install on 19
-- pg_cron, which PGDG builds for 19 and nothing needs: slots of the work schema replace a scheduler, and the mover runs retention
-- pgmq, which no queue uses
+- Extension pg_cron, which PGDG builds for 19 and nothing needs: slots of the work schema replace a scheduler, and the mover runs retention
+- Extension pgmq, which no queue uses
 
 pg_cron's launcher would block no fixture template's copy, since pg_cron 1.6.8 blocks a copy only of `cron.database_name` or of a running job's database. pg_partman stays at 5.5.1, since the 5.5.0 worker commits its maintenance and then exits with `cannot drop portal` on every run.
 
@@ -1307,6 +1328,9 @@ Container:
 - Runs as user `postgres`, since `pgbouncer` as root exits `FATAL PgBouncer should not run as root`
 - Image's entrypoint runs any command but `postgres` as root, so the container states its user
 - Command `pgbouncer /etc/pgbouncer/pgbouncer.ini`, ready by `{ tcp: 6432 }`, which `POOL_URL` names
+- Its `nofile` is set soft and hard to the hard limit its runtime gives a container, read from `/proc/self/limits` in its server's container
+- PgBouncer raises no limit of its own, and Docker 29 gives a container 1024 soft and 524288 hard
+- Under `'machine'` `HostConfig.Ulimits` sets it, and under `'cluster'` K3s gives every container 1048576 for both, so the pod states none
 - Its files are written into the container at create, owned by `postgres`, mode `0600`
 - Debian's `pgbouncer` package holds both paths
 
@@ -1330,10 +1354,11 @@ Part's changes run in order, since PgBouncer's `auth_query` needs its server:
 |  [08]   | `listen_port`               | Default, 6432                 | Kept                                                              |
 |  [09]   | `auth_query`                | Default                       | Reads `pg_authid`, which `postgres` reads in every database       |
 |  [10]   | `max_prepared_statements`   | Default, 200                  | At zero, named statements failed `42P05`                          |
-|  [11]   | `max_client_conn`           | `nofile` less 10 and each cap | Client and server connections each hold a file descriptor         |
-|  [12]   | `[users]` per runtime role  | `max_user_connections`        | With `max_user_client_connections`, caps from capacity            |
+|  [11]   | `%include`                  | `/etc/pgbouncer/limits.ini`   | Last line, so a changed limit takes `RELOAD` and no recreate      |
 
-Fallback routes each database a share or a fixture's template copy makes. `/etc/pgbouncer/userlist.txt` is the one line `"postgres" "<password>"`, the instance's password in plain text with each `"` written twice, as the auth file escapes a quote inside a quoted field: a SCRAM secret logs in only for a client that authenticated by SCRAM with a secret of equal salt and iterations, which PgBouncer's own query lacks. An apply that changes a cap writes the ini again and runs `RELOAD`.
+Fallback routes each database a share or a fixture's template copy makes. `/etc/pgbouncer/userlist.txt` is the one line `"postgres" "<password>"`, the instance's password in plain text with each `"` written twice, as the auth file escapes a quote inside a quoted field: a SCRAM secret logs in only for a client that authenticated by SCRAM with a secret of equal salt and iterations, which PgBouncer's own query lacks.
+
+`/etc/pgbouncer/limits.ini` holds `max_client_conn`, the pooler's `nofile` less 10 and each `pool_size`, then a `[users]` row per runtime role of `pool_size`, `max_user_connections`, and `max_user_client_connections`. It opens with no `[pgbouncer]` header, since an included file that opened with one dropped every key above it. The share procedure writes it at the pooler's create and again where a value changes, then runs `RELOAD`, and the catalog's ini never changes. A missing include fails PgBouncer's start.
 
 ### [07.5]-[SHARES]
 
@@ -1385,22 +1410,24 @@ Bounds:
 - Each runtime role takes `ALTER ROLE … IN DATABASE … SET idle_in_transaction_session_timeout = '1min'`
 - `transaction_timeout` would end a long read's session, so the bound is on idle transactions alone
 - Each runtime role takes a `temp_file_limit` in its database, since `temp_file_limit` holds per process
-- `temp_file_limit` is the largest power of two in kB, at most 2^30, whose product with the limits' sum stays under half the free volume
+- `temp_file_limit` is the largest power of 2 in kB, at most 2^30, whose product with the limits' sum stays under half the free volume
 - Free volume is read at apply by `stat --file-system` of `$PGDATA` inside the server
 - Capacity is `max_connections` less `superuser_reserved_connections` and `reserved_connections`, read by `SHOW` at apply
 - Engine's own roles take their limits off the capacity first: the migrator during apply, and the mover's role in each database
-- Mover's role takes two connections per mover replica and one more, since the mover replaces each receiver's connection to each source
+- Mover's role takes 2 connections per mover replica and one more, since the mover replaces each receiver's connection to each source
 - Each runtime role takes `CONNECTION LIMIT` of its share of the rest, in proportion to the replicas of processes reaching its request
-- `postgres({ connections })` states a count of its role's server connections, which the share takes before the rest is divided
-- Stated count holds in every environment, so it refuses an environment whose instance is smaller
-- PgBouncer's `[users]` row of each runtime role takes `max_user_connections` of its share less one session per replica
+- Weight of a role is the sum of `replicas` over every process of every app reaching its request, `once` processes included
+- Replica rows, machine rows, and budgets move each share at the next apply, and no row states a count
+- PgBouncer's `[users]` row of each runtime role takes `pool_size` and `max_user_connections`, each its share less one session per replica
+- `pool_size` unset holds each role's pool at `default_pool_size` 20, since `max_user_connections` caps a user's sum of pools and never a pool
 - Same row takes `max_user_client_connections` of its share of `max_client_conn`
-- Pooler container's soft `nofile` is raised to its hard limit
-- Plan refuses by name a stated count past the capacity, or a share under its replicas and one
+- Plan refuses by name a share under its replicas and one, naming the instance's budget, and an app needing more takes a second instance through `serves`
 - App filling its own pool on `URL` is refused by the server past its role's limit
 - `CONNECTION LIMIT` is approximate, and a lowered cap takes effect as held connections close
 - Under `'cluster'` the engine runs each `ALTER ROLE … IN DATABASE … SET` itself, since CloudNativePG's managed roles set none
 - At Neon the pooler takes no cap, so a share is its role's `CONNECTION LIMIT` alone
+- Operator form whose pooler takes no per-user row holds a share as `CONNECTION LIMIT` alone, as at Neon
+- Fixture copies' roles take no `CONNECTION LIMIT`, and their server's capacity bounds them
 - `cl_waiting` and `maxwait` of `SHOW POOLS` per role are metrics, alerting before `query_wait_timeout` disconnects a client
 
 Connection of a share procedure:
@@ -1420,13 +1447,14 @@ Request's `structure` names a folder of SQL that states the whole wanted structu
 
 Folder:
 - Relative path with no `..` component, refused at check as `Value` at its decode path otherwise
-- Joined to its app's folder, a folder outside it is refused at resolve, since an app folder holding `..` takes one outside itself
+- Joined to its app's folder, a .NET app's being its project file's folder, and a folder outside it is refused at resolve
+- App folder holding `..` takes a folder outside itself, which that refusal covers
 - App whose source names no folder, as `image(...)`, reads a relative folder from the folder of the definition file stating it
 - That folder is read as `file(...)` reads one, so a definition reads the same folder from any working folder
 - Its `.sql` files directly inside are applied, in byte order of their names, links followed
 - Subfolder holding a `.sql` file is refused at planning, since a hash over the files passed would skip it in silence
 - File whose name ends `.sql` in another case (`a.SQL`) is refused at planning by its name
-- sqlx's migration source matches `.sql` by bytes and skips every other name, so no SQL file is skipped in silence
+- Migration source of sqlx matches `.sql` by bytes and skips every other name, so no SQL file is skipped in silence
 - Files of other names are no SQL and are not read
 
 Fresh database (a development database at its first creation, a fixture template) takes the folder directly:
@@ -1450,11 +1478,14 @@ Changes:
 - Changes that remove are applied after the old release stops and its bake ends, since an old release still reads what a removal drops
 
 Diff tool:
-- pgschema, Apache-2.0, built from its newest tag with major 19 added to `mapToEmbeddedPostgresVersion`
+- Apache-2.0 pgschema, built from its newest tag with major 19 added to `mapToEmbeddedPostgresVersion`
 - Release 2.0.0 refuses a 19 server at that map before any plan, and with 19 added it planned, applied, and named a dropped column and table on 19.0
 - Pgschema release that maps 19 replaces the patch
 - Built into the member's image and run as a one-off container of the instance's image on the instance's network
 - `plan` and `apply` take `--plan-host` at the instance and a plan database there, since embedded mode downloads a server at plan time
+- Plan host runs the folder's SQL as written, so its shared-object statements change the instance during `plan` and print no plan line
+- Shared-object statements are `COMMENT ON DATABASE`, `ALTER ROLE`, and `GRANT … ON DATABASE`
+- Folder holding `COMMENT ON DATABASE` is refused at planning, since that comment holds its database's structure hash
 - `pg-schema-diff` is no candidate: it stops at PostgreSQL 17 and publishes no binary
 
 ### [07.7]-[IMAGE]
@@ -1469,13 +1500,13 @@ One image per release serves every instance, so a first `up` pulls one image and
 |  [04]   | `postgresql-19-pg-textsearch` | 1.6.0              |
 |  [05]   | `pgbouncer`                   | 1.26.1             |
 |  [06]   | `pgbackrest`                  | 2.60.1             |
-|  [07]   | pgschema                      | Built from its tag |
+|  [07]   | `pgschema`                    | Built from its tag |
 
 Build and publish:
 - Built at each release once per platform, `linux/amd64` and `linux/arm64`, by one BuildKit solve each
 - Each solve sets `SOURCE_DATE_EPOCH` of the release, `rewrite-timestamp`, and OCI media types
 - Platform images merge into one index, pushed unchanged to `ghcr.io/<owner>/zirbana-postgres` and `docker.io/<owner>/zirbana-postgres`
-- One build pushed to two registries, a `crane copy`, and a one-source `imagetools create` each kept one digest
+- One build pushed to both registries, a `crane copy`, and a one-source `imagetools create` each kept one digest
 - Repositories are `ghcr.io/bsamiee/zirbana-postgres` and `docker.io/bsamiee/zirbana-postgres`, tag `19`
 - Personal namespaces hold a public image of a private repository, and a Docker Hub organization costs at least $30 a month
 - Copy keeps every digest, so a change of owner edits the pin's repository lines alone
@@ -1526,63 +1557,67 @@ Valkey is the member of cache and of key-value data, one image pin serving both.
 
 ### [08.1]-[REQUESTS]
 
-- An app states `cache()` or `kv()` under `needs` and receives an address, a credential, and a key prefix
-- A cache request is the same row under a self-hosted and a hosted form, since app code makes no distinction, and no field exists for one side alone
-- The catalog states each category's interface (the Redis protocol), member, memory limit, eviction, and persistence
-- An environment states which form serves each category by one value under `forms` of the backend or the environment
-- A `cache()` key can be evicted at any time
-- A `kv()` request holds data kept until its time passes or a client deletes it, never evicted: sessions, locks, and idempotency keys
+- Apps state `cache()` or `kv()` under `needs` and receive an address, a credential, and a key prefix
+- Cache requests are the same row under a self-hosted and a hosted form, since app code makes no distinction, and no field exists for one side alone
+- Catalog states each category's interface (the Redis protocol), member, memory limit, eviction, and persistence
+- Environments state which form serves each category by one value under `forms` of the backend or the environment
+- `cache()` keys can be evicted at any time
+- `kv()` requests hold data kept until its time passes or a client deletes it, never evicted: sessions, locks, and idempotency keys
 - Every app's `cache()` shares one Valkey server, and each `kv()` request takes a Valkey server of its own that no other request or cache shares
-- A Valkey server holds one `maxmemory-policy`, and each `volatile-*` policy evicts by expiry alone
-- A cache beside kept keys would therefore evict each kept key holding a TTL, sessions and locks among them
-- Two kept requests on one server refuse each other's writes once either fills its memory
+- Valkey servers hold one `maxmemory-policy` each, and each `volatile-*` policy evicts by expiry alone
+- Caches beside kept keys would therefore evict each kept key holding a TTL, sessions and locks among them
+- Kept requests sharing one server refuse each other's writes once one fills its memory
 - Valkey serves no stream: a stream is a log on PostgreSQL, and job state is the queue's
-- The cache's hosted form is `aiven.cache()`, Aiven for Valkey under `valkey_maxmemory_policy` `allkeys-lru` and `valkey_persistence` `off`
+- Hosted form of the cache is `aiven.cache()`, Aiven for Valkey under `valkey_maxmemory_policy` `allkeys-lru` and `valkey_persistence` `off`
 - `kv()` takes no hosted form, and a hosted form named for it is refused at planning by name with the vendor facts that refuse it
 
 ### [08.2]-[SERVER]
 
-Valkey runs its official image by digest, configured by command arguments, variables, and files on its volume alone, with no image of this repository: the image takes its whole configuration that way, and an image per member adds a build and a registry for no setting.
+Valkey runs its official image by digest, configured by command arguments, variables, files on its volume, and `CONFIG SET` alone, with no image of this repository: the image takes its whole configuration that way, and an image per member adds a build and a registry for no setting.
 
 - Command is `valkey-server --aclfile /data/users.acl --dir /data`, then the settings of its category, on port 6379 with its volume at `/data`
-- The engine uploads `/data/users.acl`, owned by uid and gid 999, at each create of the container, holding the default user alone
-- The default user's line is `user default on #<sha256 of a generated password> ~* &* +@all`, ended by a newline
-- A `nopass` default user serves any client, so the generated password guards the server from its first start
+- Engine uploads `/data/users.acl`, owned by uid and gid 999, at each create of the container, holding the default user alone
+- Default user's line is `user default on #<sha256 of a generated password> ~* &* +@all`, ended by a newline
+- `nopass` default users serve any client, so the generated password guards the server from its first start
 - Container variable `VALKEYCLI_AUTH` holds that password, and readiness is `{ exec: ['valkey-cli', '-e', 'ping'] }`
 - `PING` answers `-LOADING` while a dataset loads, where a TCP accept passes and every share command answers `-LOADING`
 - `valkey-cli ping` exits 0 under `-NOAUTH`, `WRONGPASS`, and `-LOADING`, where `-e` exits 1 under each
 
 Each category's server runs its own settings:
 
-| [INDEX] | [SETTING]          | [CACHE]       | [KEY_VALUE]                                                                               |
-| :-----: | :----------------- | :------------ | :---------------------------------------------------------------------------------------- |
-|  [01]   | `maxmemory`        | `512mb`       | Drawn from its machine's memory as placement records it, under a container limit above it |
-|  [02]   | `maxmemory-policy` | `allkeys-lru` | `noeviction`                                                                              |
-|  [03]   | `appendonly`       | `no`          | `yes`                                                                                     |
-|  [04]   | `appendfsync`      | Valkey's own  | `everysec`                                                                                |
-|  [05]   | `save`             | `""`          | `""`                                                                                      |
+| [INDEX] | [SETTING]          | [CACHE]                         | [KEY_VALUE]                     |
+| :-----: | :----------------- | :------------------------------ | :------------------------------ |
+|  [01]   | `maxmemory`        | 75 percent of its memory budget | 75 percent of its memory budget |
+|  [02]   | `maxmemory-policy` | `allkeys-lru`                   | `noeviction`                    |
+|  [03]   | `appendonly`       | `no`                            | `yes`                           |
+|  [04]   | `appendfsync`      | Valkey's own                    | `everysec`                      |
+|  [05]   | `save`             | `""`                            | `""`                            |
 
-- A cache holds nothing it cannot rebuild, and with no limit the host's out-of-memory killer evicts in Valkey's place
-- A full key-value server refuses a write with `-OOM`, which its sender sees, and never evicts a kept key
+- Caches hold nothing they cannot rebuild, and with no limit the host's out-of-memory killer evicts in Valkey's place
+- Full key-value servers refuse a write with `-OOM`, which its sender sees, and never evict a kept key
+- Container's memory limit is its memory budget, which placement records as it does PostgreSQL's
+- Quarter above `maxmemory` holds client buffers, fragmentation, and the copy-on-write of the fork each append-only rewrite takes
+- Valkey 9.2 forks every append-only rewrite, and its forkless save covers RDB alone
+- `maxclients` stays Valkey's 10000, which Valkey raises its own file limit to hold
 - With no limit the kernel kills a key-value server and the append-only file loses its last second, and a fixed `maxmemory` ignores the machine
-- A key-value server backs up through `BGREWRITEAOF` and a copy of `appendonlydir`, and a cache server holds nothing to back up
+- Key-value servers back up through `BGREWRITEAOF` and a copy of `appendonlydir`, and a cache server holds nothing to back up
 - Valkey states its telemetry as an ACL user allowed `info` alone, read by the Collector's `redis` receiver
 
 ### [08.3]-[SHARES]
 
-A share of either category is an ACL user named by its spelling `n`, with key prefix `n:`, and its rules are `on #<sha256 of its password> ~n:* &n:* +@all -@admin -@dangerous +info`, saved by `ACL SAVE`. The driver connects at the instance's loopback port as `default` and reads each user by `ACL GETUSER`: a user is current where the rules read back equal its stated rules exactly, off where it is `off`, and stale otherwise. A wanted user not current is set by `ACL SETUSER <user> reset` followed by its rules, a user no request wants is set `off`, and any change ends with `ACL SAVE`.
+Each share of either category is an ACL user named by its spelling `n`, with key prefix `n:`, and its rules are `on #<sha256 of its password> ~n:* &n:* +@all -@admin -@dangerous +info`, saved by `ACL SAVE`. The driver connects at the instance's loopback port as `default` and reads each user by `ACL GETUSER`: a user is current where the rules read back equal its stated rules exactly, off where it is `off`, and stale otherwise. A wanted user not current is set by `ACL SETUSER <user> reset` followed by its rules, a user no request wants is set `off`, and any change ends with `ACL SAVE`.
 
-- A separator keeps `~n:*` from matching another share whose spelling begins with `n`
+- Separator `:` keeps `~n:*` from matching another share whose spelling begins with `n`
 - `+@all` less admin and dangerous commands serves transactions and scripts, which a list of `+@read +@write` fails
 - GLIDE, the Valkey organization's client, runs `INFO REPLICATION` as it connects and refuses to connect without `INFO`, which `-@dangerous` removes
 - `ioredis` and `iovalkey` warn on every connect without `INFO` that their ready check failed
 - `INFO` shows a share user the server's version, clients, memory, persistence, replication role, and command and error counts
 - `INFO` also shows each database's count of keys, and no key name, value, or credential
-- A share publishes and subscribes on channels under its prefix, as `&n:*` grants, which the generated doc comment of `cache` states
+- Shares publish and subscribe on channels under their prefix, as `&n:*` grants, which the generated doc comment of `cache` states
 - In Valkey 9.2.0 `#` adds a password beside those a user holds and `reset` alone flushes them, so a user set again keeps no old password
 - `ACL SETUSER` alone is lost when Docker's restart policy restarts the server, so each change ends with `ACL SAVE`
 - `catalog` writes no share user: `drivers` writes each one after the server's gate
-- A recreate uploads the ACL file over the saved one, and the share procedure then makes each user again from the store's record
+- Recreates upload the ACL file over the saved one, and the share procedure then makes each user again from the store's record
 
 ## [09]-[OBJECT_STORAGE]
 
@@ -1592,12 +1627,12 @@ Object storage holds an app's buckets on SeaweedFS by default, RustFS its other 
 
 Object storage shows why the entry rule exists, and each product stands by what it does:
 
-| [INDEX] | [PRODUCT] | [STANDING] | [LICENSE]  | [REASON]                                                                                      |
-| :-----: | :-------- | :--------- | :--------- | :-------------------------------------------------------------------------------------------- |
-|  [01]   | SeaweedFS | Default    | Apache-2.0 | One binary serving S3, POSIX files, and S3 Tables, with a lifecycle pass, IAM, and an SSE key |
-|  [02]   | RustFS    | Member     | Apache-2.0 | Answers as SeaweedFS does at 1.0.6, and fetches an update check by default                    |
-|  [03]   | Garage    | No member  | AGPL-3.0   | v2.6.0 overwrote an object under `If-None-Match: *` and refused bucket policy and versioning  |
-|  [04]   | MinIO     | No member  | AGPL-3.0   | Repository archived, and its README states it is no longer maintained                         |
+| [INDEX] | [PRODUCT] | [STANDING] | [LICENSE]  | [REASON]                                                                                          |
+| :-----: | :-------- | :--------- | :--------- | :------------------------------------------------------------------------------------------------ |
+|  [01]   | SeaweedFS | Default    | Apache-2.0 | One binary serving S3, POSIX files, and S3 Tables, with a lifecycle pass, IAM, and an SSE key     |
+|  [02]   | RustFS    | Member     | Apache-2.0 | Answers as SeaweedFS does at 1.0.6, and fetches an update check by default                        |
+|  [03]   | Garage    | No member  | AGPL-3.0   | Release v2.6.0 overwrote an object under `If-None-Match: *`, refused bucket policy and versioning |
+|  [04]   | MinIO     | No member  | AGPL-3.0   | Repository archived, and its README states it is no longer maintained                             |
 
 - RustFS serves on port 9000 and takes every call of the engine under the same signing as SeaweedFS
 - Both members run their official images by digest, configured by command arguments, variables, and files on their volumes alone
@@ -1610,39 +1645,47 @@ SeaweedFS 4.55 runs its image's `server` command with these flags:
 | :-----: | :---------------------------------- | :-------------------------------------------------------------------------------------------- |
 |  [01]   | `server -s3`                        | Single production node, where `weed mini` presets an admin page, WebDAV, and development keys |
 |  [02]   | `-ip=127.0.0.1`, `-ip.bind=0.0.0.0` | Advertises loopback and binds every address of its container                                  |
-|  [03]   | `-s3.port=8333`                     | Port apps reach, and the one port the container publishes                                     |
+|  [03]   | `-s3.port=8333`                     | Port the environment's reverse proxy reaches, and the container publishes none                |
 |  [04]   | `-volume.preStopSeconds=1`          | 10 s made a stop take 12 s, which Docker's 10 s ended by `SIGKILL`, and 1 s exits 0           |
 |  [05]   | `-master.telemetry=false`           | No request leaves for SeaweedFS's telemetry                                                   |
-|  [06]   | `-s3.autoCreateBucket=false`        | A bucket exists only where a share creates it                                                 |
-|  [07]   | `-s3.iam.readOnly=false`            | The S3 port takes IAM writes only under it                                                    |
-|  [08]   | `-s3.allowedOrigins=`               | A bucket answers a browser's preflight by its own `cors` rule alone                           |
-|  [09]   | `-metricsPort=9327`                 | The machine's Collector scrapes it, and it publishes no host port                             |
+|  [06]   | `-s3.autoCreateBucket=false`        | Buckets exist only where a share creates them                                                 |
+|  [07]   | `-s3.iam.readOnly=false`            | S3 port takes IAM writes only under it                                                        |
+|  [08]   | `-s3.allowedOrigins=`               | Bucket answers a browser's preflight by its own rule alone                                    |
+|  [09]   | `-metricsPort=9327`                 | Machine's Collector scrapes it, and it publishes no host port                                 |
 
 - SeaweedFS reads a bucket's CORS rule first and falls back to the server's, whose `*` answered every origin's preflight with credentials allowed
-- An empty `-s3.allowedOrigins` refuses a preflight on a bucket with no rule with 403, while a bucket's own rule still serves its origin
-- The image's entrypoint prefixes `weed` to a first word it has no case for
+- Empty `-s3.allowedOrigins` refuses a preflight on a bucket with no rule with 403, while a bucket's own rule still serves its origin
+- Preflight with an `Origin` to `/` or a health path ends its connection with no answer, which a browser reads as a failed preflight, and logs a panic stack
+- Entrypoint of the image prefixes `weed` to a first word it has no case for
 - Its `server` case adds `-dir=/data`, `-master.volumeSizeLimitMB=1024`, and `-volume.max=0` where the command holds none, so it names none
-- The Iceberg REST catalog `weed server -s3` starts on port 8181 stays unpublished, reachable on the project's network alone
+- Each bucket is a collection of its own, and SeaweedFS 4.55 grows 7 volumes for a collection at its first write
+- Under `-volume.max=0` a disk holds as many volumes as its unclaimed space over 1024 MiB, each volume claiming its unused room
+- Under 8 slots a third bucket's first write answered 500 `No writable volumes and no free volumes left`, since the first buckets held 7 volumes and 1
+- Engine sets `WEED_MASTER_VOLUME_GROWTH_COPY_1` to the instance's count of volume servers, 1 on a machine, so an empty bucket refuses no other bucket's write
+- Instance joins a Docker network of its own beside its environment's reverse proxy, so no app reaches its filer, master, volume, or Iceberg port
 - Readiness is `{ http: ':8333/healthz' }`, probed by the engine's probe helper
-- Apps reach the S3 port, its handler answers 503 while draining, and the filer's `:8888/healthz` says nothing of that port
-- The engine sets `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` of the container to a generated admin key
-- With no identity every request passes, and the two variables make an admin identity from the first start with no `-s3.config` file to write
-- The engine sets `WEED_S3_SSE_KEK` to a generated key-encryption key of 64 hex digits, which the store keeps beside the admin key
+- Callers reach the S3 port through the proxy, its handler answers 503 while draining, and the filer's `:8888/healthz` says nothing of that port
+- Engine sets `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` of the container to a generated admin key
+- With no identity every request passes, and both variables make an admin identity from the first start with no `-s3.config` file to write
+- Engine sets `WEED_S3_SSE_KEK` to a generated key-encryption key of 64 hex digits, which the store keeps beside the admin key
 - With no key an SSE-S3 write answers `500 InternalError`, and the variable turns SSE-S3 on
 - SeaweedFS 4.55 decodes `WEED_S3_SSE_KEK` as 64 hex digits and refuses other text
 - `WEED_S3_SSE_KEY` takes any text through HKDF, is refused beside `WEED_S3_SSE_KEK`, and is refused once its filer holds a key
 
 SeaweedFS backs up through `weed filer.backup` with no `-doDeleteFiles` into the environment's `backup` bucket, which keeps each object's earlier versions apart from the source's deletes. The writer removes no restore point, expiry alone owns retention, and a restore reads the backup alone into an empty destination. `-doDeleteFiles` deletes in the destination, where the backup key holds no delete, and a mirrored current tree is no restore point.
 
+- Each source bucket backs up under a `directory` of its own, since the sink writes keys relative to `-filerPath`
+
 ### [09.3]-[SHARES]
 
-A bucket share `b`, its spelling, is made on the S3 port by `CreateBucket` of `b`, then IAM `CreateUser` of `b`, `CreateAccessKey` with the key id and secret the record holds, and `PutUserPolicy` named `b`. The policy allows `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, `s3:ListBucket`, `s3:GetObjectTagging`, and `s3:PutObjectTagging` on `arn:aws:s3:::b` and `arn:aws:s3:::b/*` alone.
+Each bucket share `b`, its spelling, is made on the S3 port by `CreateBucket` of `b`, then IAM `CreateUser` of `b`, `CreateAccessKey` with the key id and secret the record holds, and `PutUserPolicy` named `b`. The policy allows `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, `s3:ListBucket`, `s3:GetObjectTagging`, and `s3:PutObjectTagging` on `arn:aws:s3:::b` and `arn:aws:s3:::b/*` alone.
 
-- An app reads, writes, lists, and tags its objects and deletes no bucket, which `Admin:<bucket>` allows
+- Shares of a bucket under `lock` allow `s3:GetObject`, `s3:PutObject`, and `s3:ListBucket` alone
+- Apps read, write, list, and tag their objects and delete no bucket, which `Admin:<bucket>` allows
 - No SDK sends `WriteAcp` unasked, so the policy grants none
-- A key made so writes and lists its own bucket alone and is refused every IAM write
-- A spelling ending `-s3alias` is refused at planning by name: SeaweedFS 4.55 refuses such a bucket, and app `x` with key `s3alias` spells one
-- The share procedure observes by an admin-signed `HeadBucket`, IAM `GetUser`, `ListAccessKeys` with each key's `Status`, and `GetUserPolicy`
+- Keys made so write and list their own bucket alone and are refused every IAM write
+- Spellings ending `-s3alias` are refused at planning by name: SeaweedFS 4.55 refuses such a bucket, and app `x` with key `s3alias` spells one
+- Share procedure observes by an admin-signed `HeadBucket`, IAM `GetUser`, `ListAccessKeys` with each key's `Status`, and `GetUserPolicy`
 
 Observed state maps to calls:
 - Bucket absent -> `CreateBucket`
@@ -1656,9 +1699,9 @@ Observed state maps to calls:
 Retiring sets a key's status and never the user's:
 - SeaweedFS 4.55's IAM API on the S3 port serves `SetUserStatus`, `UpdateAccessKey`, `GetUser`, and `ListAccessKeys`
 - `GetUser` returns the name alone, and `ListAccessKeys` reports each key's `Status` and never the `Disabled` that `SetUserStatus` sets
-- A user retired by `SetUserStatus` reads as active, and one asked for again is never enabled
+- Users retired by `SetUserStatus` read as active, and one asked for again is never enabled
 - `UpdateAccessKey` sets what `ListAccessKeys` reads, and authentication refuses that key
-- An `Inactive` key's upload answers 403, and its bucket's objects stay
+- Uploads by an `Inactive` key answer 403, and its bucket's objects stay
 - `weed shell` serves the lifecycle pass alone
 
 ### [09.4]-[SIGNING]
@@ -1667,49 +1710,60 @@ Every call of the engine on a self-hosted object storage member is a presigned U
 
 - `rusty-s3` enters with `default-features = false` and `aws-lc-rs`, the crypto `hyper-rustls` builds, beside `md-5`
 - `rusty-s3` 0.12.0 signs presigned URLs alone, over `UNSIGNED-PAYLOAD`
-- An admin URL with no signed `content-md5` serves any IAM body until it expires
+- Admin URLs with no signed `content-md5` serve any IAM body until they expire
 - SeaweedFS reads IAM parameters from the form alone and checks `Content-MD5` after every signature
-- The crate's default `full` feature brings a second `base64`, which the bans refuse
+- Default `full` feature of `rusty-s3` brings a second `base64`, which the bans refuse
 - `reqsign-core` 3.3.4 needs `anyhow`, and `aws-sigv4` 1.6.6 needs `time`
 - SeaweedFS 4.55 and RustFS 1.0.6 take every call presigned, read each back, and refuse a `content-md5` of another body
 - R2 answers 400 to a presigned `CreateBucket` and presigned `?versioning`, `?cors`, and `?lifecycle`, and B2 501 to a presigned `CreateBucket`
 - R2 takes no bucket call through S3, so its options go through Cloudflare's API with a bearer token, set and read back
-- `cloudflare_r2_bucket_cors` and `cloudflare_r2_bucket_lifecycle` call that API
+- `cloudflare_r2_bucket_cors`, `cloudflare_r2_bucket_lifecycle`, `cloudflare_r2_bucket_lock`, and `cloudflare_r2_custom_domain` call that API
 
 ### [09.5]-[OPTIONS]
 
-`bucket(...)` takes four options, which the engine sets with its admin key, reads back by each `Get` call, and sets again where they differ:
+`bucket(...)` takes these options, which the engine sets with its admin key, reads back by each plan, and sets again where they differ:
 
-| [INDEX] | [OPTION]   | [DEFAULT] | [SELF_HOSTED]                     | [R2]           |
-| :-----: | :--------- | :-------- | :-------------------------------- | :------------- |
-|  [01]   | `public`   | `false`   | `PutBucketPolicy`                 | Refused        |
-|  [02]   | `cors`     | None      | `PutBucketCors`                   | Cloudflare API |
-|  [03]   | `expire`   | Never     | `PutBucketLifecycleConfiguration` | Cloudflare API |
-|  [04]   | `versions` | `false`   | `PutBucketVersioning`             | Refused        |
+| [INDEX] | [OPTION] | [DEFAULT] | [SELF_HOSTED]                                          | [R2]                                                 |
+| :-----: | :------- | :-------- | :----------------------------------------------------- | :--------------------------------------------------- |
+|  [01]   | `public` | `false`   | `PutBucketPolicy`                                      | `cloudflare_r2_custom_domain`                        |
+|  [02]   | `expire` | Never     | Lifecycle `Expiration`                                 | `deleteObjectsTransition` of `Age`                   |
+|  [03]   | `lock`   | `false`   | Proxy rule setting `If-None-Match: *`, no delete grant | `cloudflare_r2_bucket_lock` of `Age` or `Indefinite` |
 
-- A share's own key is refused all four calls, so an app's key changes none of them
-- R2 implements neither `PutBucketPolicy` nor `PutBucketVersioning`, and implements the CORS and lifecycle calls
-- An option a form cannot honor is refused at planning as `Unhonored` by that form, named by its vendor's word (`cloudflare.r2`)
-- Each option's annotation in the description lists the forms that hold it, and each generated doc comment and each refusal names that list
-- `public: true` serves an anonymous `GET` and `HEAD` of each object at `<ENDPOINT>/<BUCKET>/<key>`, a listing and every write staying signed
-- `public` is a bucket policy of `Principal: *` and `s3:GetObject` on `arn:aws:s3:::<bucket>/*`
+- Share's own key is refused every call of the table, so an app's key changes no option
+- Every form holds every option, so no bucket option is refused as `Unhonored` by a form
+- `public: true` serves an anonymous `GET` and `HEAD` of each object at `<PUBLIC_URL>/<key>`, a listing and every write staying signed
+- `public` is a bucket policy of `Principal: *` and `s3:GetObject` on `arn:aws:s3:::<bucket>/*` on a self-hosted member
 - Under such a policy SeaweedFS serves an anonymous `GET` and refuses an anonymous `PUT` and listing
-- `cors` is a list of at least one origin, each `<scheme>://<host>[:<port>]` or `'*'`
-- `cors` is sent as one rule allowing `GET`, `HEAD`, `PUT`, and `POST` with every request header, `ETag` exposed, and a max age of 3600 seconds
-- A browser uploads through a presigned URL, which needs `PUT` or `POST` from its origin
-- A bucket with no `cors` refuses every origin's preflight
-- `expire` is a time in whole days after which an object expires, and a noncurrent version under `versions: true`
-- A time of no whole days is refused at its path as `Value`, since S3's `Expiration.Days` and B2's rules count whole days
-- `versions: true` turns versioning on, and versioning once on is never suspended, since S3 suspends versioning and never removes it
+- `public` under R2 is a custom domain on the environment's zone, which sits in the R2 account, and never `r2.dev`, which Cloudflare rate-limits
+- One Cloudflare API call attaches that domain with the bearer token alone, and R2 writes the zone's record at the attach and removes it at the detach
+- `PUBLIC_URL`'s host is one label under the zone on R2, since Universal SSL covers first-level names alone
+- Every bucket holds one CORS rule: `GET`, `HEAD`, `PUT`, and `DELETE` from `*`, every request header, `ETag` exposed, a max age of 3600 seconds
+- Rule's methods are those R2 presigns, and `*` refuses nothing a presigned URL allows, since its signature is its whole authority
+- Every bucket's lifecycle list aborts an unfinished multipart upload 7 days after it starts, R2's own default, which a written list replaces
+- `expire` is a time in whole days, and a time of no whole days is refused at its path as `Value`
+- `lock: true` lets no app key delete, hide, or replace what a key shows, from its first write until `expire` removes it, on every form
+- R2 holds `lock` by a lock rule of prefix `""` and condition `Age` of `expire`'s days, or `Indefinite` with no `expire`
+- R2's rule refuses an overwrite, a delete, and a multipart completion over a present key with 409
+- Self-hosted members hold `lock` through the environment's reverse proxy, which sets `If-None-Match: *` on every `PUT` and `POST` but those under an unlocked bucket's prefix
+- SeaweedFS and RustFS answer such a write over a present key with 412 and take one of racing writes to a new key
+- SeaweedFS reads no `s3:if-none-match` condition, and RustFS reads it only where a client sends the header, so neither server requires the header itself
+- Shares of a locked bucket hold no delete and no tagging, so an app's delete answers 403 and its rename is refused
+- Self-hosted instances publish no host port, and their environment's reverse proxy is every caller's one route to their S3 port, admin calls included
+- Locked buckets stay unversioned, and adding or removing `lock` changes the proxy's rule and the share's policy in place
+- Under `'cluster'` an `HTTPRoute` filter `RequestHeaderModifier` sets the header, and a `NetworkPolicy` admits the instance's ports from the Gateway alone
 
 `weed server -s3` stores lifecycle rules and applies none, since the admin server's scheduled job or a pass by hand alone applies them. The engine runs `s3.lifecycle.run-shard -shards 0-15 -s3 localhost:18333 -events 0` through `weed shell` in an exec in the member's container, one call over every bucket, at each start of `up` and every 24 hours while `up` runs, and on a machine a supervisor timer runs it. The command refuses a call with no shard or no `-s3`, and loads every bucket's rules in one pass over 16 shards.
 
+- Piped `weed shell` exits 1 where the command returns an error: no `-s3`, a delete that cannot reach the S3 gRPC port, or a walker's halted outcome
+- It exits 0 on a replay pass halted by `RETRY_LATER` or `BLOCKED`, on deletes an object lock skips, and on malformed rules, printed as `warning:` lines
+- Such a pass prints `shards 0-15 complete; cursors checkpointed` as a full one does, so its exit status shows no halted pass and no skipped delete
+
 ### [09.6]-[VENDOR_BUCKETS]
 
-- A bucket the engine names at a vendor, for a share under `forms`, is `<backend>-<environment>-<share spelling>-<hash>`
+- Buckets the engine names at a vendor, for a share under `forms`, are `<backend>-<environment>-<share spelling>-<hash>`
 - `<hash>` is 8 hex digits of the SHA-256 over the vendor account id, the backend, the environment, and the share spelling
-- The part before the hash is cut so the whole name holds 63 characters at most
-- A bucket a writer names is held as written, for the vendor to refuse
+- Name part before the hash is cut so the whole name holds 63 characters at most
+- Buckets a writer names are held as written, for the vendor to refuse
 - B2's names are global across every account and 6 to 63 characters, and R2's are unique per account and 3 to 63
 - Both take lowercase letters, digits, and hyphens, with no hyphen at either end
 - B2 refuses a bucket name starting `b2-`, reserved for Backblaze, and B2 holds a backend's `backup` buckets
@@ -1737,7 +1791,7 @@ Each queue has one home database, which holds its jobs and where its workers lea
 - Private queues are homed in their app
 - Named queues are homed in the one app whose `needs` holds each as `receive(<queue>)`, every other app naming it a sender
 - Receiving apps home a queue in their one PostgreSQL request
-- Apps holding several PostgreSQL requests name one by `database` on `receive(<queue>, { database })` or `queue({ database })`
+- Apps holding more than one PostgreSQL request name one by `database` on `receive(<queue>, { database })` or `queue({ database })`
 - Apps holding no PostgreSQL request home each queue in a database of that queue's own, spelled from its owner `<app>.<key>`
 - Spelling from the owner keeps every home in place when an app adds a key
 - Such databases, and a stream's, keep a database's limit of 57 bytes of owner text
@@ -1749,14 +1803,14 @@ Homes follow `receive`, since a completion joins only a transaction on its home'
 
 Refusals of a home, each naming the queue or the app:
 
-| [INDEX] | [REFUSED]                                                                | [WHEN]          |
-| :-----: | :----------------------------------------------------------------------- | :-------------- |
-|  [01]   | Named queue that no app receives                                         | Check           |
-|  [02]   | Named queue that two apps receive                                        | Check           |
-|  [03]   | App receiving a queue among several PostgreSQL requests with no database | Check           |
-|  [04]   | `database` naming no PostgreSQL request of its app                       | Check           |
-|  [05]   | `serves` naming a queue, whose home its receiver derives                 | Planning        |
-|  [06]   | Worker over a queue not homed at its `URL`, naming the receiving app     | Its first lease |
+| [INDEX] | [REFUSED]                                                                     | [WHEN]          |
+| :-----: | :---------------------------------------------------------------------------- | :-------------- |
+|  [01]   | Named queue that no app receives                                              | Check           |
+|  [02]   | Named queue that more than one app receives                                   | Check           |
+|  [03]   | App receiving a queue among more than one PostgreSQL request with no database | Check           |
+|  [04]   | `database` naming no PostgreSQL request of its app                            | Check           |
+|  [05]   | `serves` naming a queue, whose home its receiver derives                      | Planning        |
+|  [06]   | Worker over a queue not homed at its `URL`, naming the receiving app          | Its first lease |
 
 ### [10.3]-[WORK_SCHEMA]
 
@@ -1775,35 +1829,38 @@ Installing a database:
 
 Relations of the schema:
 
-| [INDEX] | [RELATION]         | [HOLDS]                                                                             |
-| :-----: | :----------------- | :---------------------------------------------------------------------------------- |
-|  [01]   | `zirbana.self`     | One row: schema version, database's origin id, restore window                       |
-|  [02]   | `zirbana.queue`    | Per queue or stream: home or not, stream or not, receiver, retention, home's window |
-|  [03]   | `zirbana.job`      | Jobs of every queue homed in the database, state `waiting`, `done`, or `dead`       |
-|  [04]   | `zirbana.outbox`   | Sends and emissions bound for another home, ordered by a sequence, with digests     |
-|  [05]   | `zirbana.received` | Receipt per admitted id: origin, digest, job, disposition, acceptance number        |
-|  [06]   | `zirbana.high`     | Highest acceptance number the home admitted                                         |
-|  [07]   | `zirbana.slot`     | Schedule slots per queue                                                            |
-|  [08]   | `zirbana.op`       | Steps, sleeps, and waits of a run by ordinal, with outcomes                         |
-|  [09]   | `zirbana.wait`     | Open waits by job and name, with deadlines                                          |
-|  [10]   | `zirbana.event`    | First emission per queue and name                                                   |
-|  [11]   | `zirbana.intake`   | Stream sends waiting for a position                                                 |
-|  [12]   | `zirbana.head`     | Per stream: next position, range width, allocation, dropped count                   |
-|  [13]   | `zirbana.log`      | Stream entries, partitioned by `(stream, position)`                                 |
-|  [14]   | `zirbana.reader`   | Per stream and group: position, token, deadline                                     |
+| [INDEX] | [RELATION]         | [HOLDS]                                                                                    |
+| :-----: | :----------------- | :----------------------------------------------------------------------------------------- |
+|  [01]   | `zirbana.self`     | One row: schema version, database's origin id, restore window, last lift and its writers   |
+|  [02]   | `zirbana.queue`    | Per queue or stream: home or not, stream or not, receiver, retention, home's window, floor |
+|  [03]   | `zirbana.job`      | Jobs of every queue homed in the database, state `waiting`, `done`, or `dead`              |
+|  [04]   | `zirbana.outbox`   | Sends and emissions bound for another home, ordered by a sequence, with digests            |
+|  [05]   | `zirbana.received` | Receipt per admitted id: origin, digest, job, disposition, acceptance number               |
+|  [06]   | `zirbana.high`     | Highest acceptance number the home admitted                                                |
+|  [07]   | `zirbana.slot`     | Schedule slots per queue                                                                   |
+|  [08]   | `zirbana.op`       | Steps, sleeps, and waits of a run by ordinal, with outcomes                                |
+|  [09]   | `zirbana.wait`     | Open waits by job and name, with deadlines                                                 |
+|  [10]   | `zirbana.event`    | First emission per queue and name                                                          |
+|  [11]   | `zirbana.intake`   | Stream sends waiting for a position                                                        |
+|  [12]   | `zirbana.head`     | Per stream: next position, range width, allocation, dropped count                          |
+|  [13]   | `zirbana.log`      | Stream entries, partitioned by `(stream, position)`                                        |
+|  [14]   | `zirbana.reader`   | Per stream and group: position, token, deadline                                            |
 
 - Keys take a unique index over waiting jobs alone, so a key is free once no waiting job of its queue holds it
 - Structured shares take a database holding only the schema's relations as fresh
 
 Errors the schema raises, each inside its caller's transaction, aborting that transaction with every effect beside the call:
 
-| [INDEX] | [CODE]  | [RAISED_BY]                                                                          |
-| :-----: | :------ | :----------------------------------------------------------------------------------- |
-|  [01]   | `ZW001` | Lease call whose delivery no longer holds its job, or stream call whose token lapsed |
-|  [02]   | `ZW002` | Queue or stream name the database does not know, naming it                           |
-|  [03]   | `ZW003` | Stream's send stating `key` or `delay`, or an emission to a stream                   |
-|  [04]   | `ZW004` | Replay meeting a step name other than its next recorded one                          |
-|  [05]   | `ZW005` | Lease outside the queue's home, or on a stream, naming the receiving app             |
+| [INDEX] | [CODE]  | [RAISED_BY]                                                                                              |
+| :-----: | :------ | :------------------------------------------------------------------------------------------------------- |
+|  [01]   | `ZW001` | Lease call whose delivery no longer holds its job, or stream call whose token lapsed                     |
+|  [02]   | `ZW002` | Queue or stream name the database does not know, naming it                                               |
+|  [03]   | `ZW003` | Stream's send stating `key` or `delay`, or an emission to a stream                                       |
+|  [04]   | `ZW004` | Replay meeting a step name other than its next recorded one                                              |
+|  [05]   | `ZW005` | Call outside a name's home, naming its receiving app, or a lease on a stream and a group read on a queue |
+|  [06]   | `22004` | Wait stating no timeout                                                                                  |
+|  [07]   | `23514` | Headers that are no object of text values                                                                |
+|  [08]   | `42P01` | `zirbana.dropped` naming a table that is no log table of its stream                                      |
 
 ### [10.4]-[ROLES]
 
@@ -1822,10 +1879,13 @@ Each grant is made per database, never by default privileges, which would grant 
 
 Each send returns its id:
 - Outside a handler's transaction, ids are `uuidv7()`
-- After `zirbana.complete` or `zirbana.step` in a handler's transaction, the n-th send under that step is `md5(<job>/<step>/<n>)` as a uuid
-- Reruns after a rollback or a restore send the same ids, so a resend meets its receipt, and two sends in one step hold two ids
+- After `zirbana.complete`, `zirbana.step`, `zirbana.sleep`, or `zirbana.wait` in a handler's transaction, the n-th send after it is `md5(<job>/<ordinal>/<n>)` as a uuid
+- `<ordinal>` is that call's operation ordinal, and 0 after `complete`
+- Reruns after a rollback or a restore send the same ids, so a resend meets its receipt, and separate sends in one step hold separate ids
 
 Where a send goes:
+- Apps send from a transaction on any of their PostgreSQL databases, and the mover takes from each
+- Each such database holds the work schema and a row per queue and stream its app names
 - In a queue's home, a send inserts a job visible after its `delay`, and a key a waiting job holds merges the send into that job
 - Merged sends return the id of the job that holds their key
 - In a stream's database, a send enters the stream's intake
@@ -1841,6 +1901,16 @@ Schedules enqueue a slot by one statement, `zirbana.schedule(name, due)`. It ins
 
 `zirbana.lease(name, attempts, lease)` takes the earliest visible waiting job of its queue `FOR UPDATE SKIP LOCKED`, counts one attempt, and sets its `delivery` to a new `uuidv7()` and its `lease_until` and visibility to the lease's end. Jobs whose attempt passes `attempts` go dead in that statement with header `dead: attempts`, and the next job is taken.
 
+Floors:
+- `zirbana.lease` reads its queue at or past the queue row's `floor`, the earliest instant a waiting job of that queue can still be visible
+- Leases and completions leave index entries a held snapshot keeps, and a read from the floor walks none older than one lift
+- Every write of `visible_at` sets it at or after the clock it reads, and reads that clock while holding `ROW EXCLUSIVE` on `zirbana.job`
+- Admitted jobs and jobs a home move copies are visible no earlier than their write
+- `zirbana.lift()` raises each home queue's floor to the earlier of its last recorded instant and the queue's earliest waiting `visible_at`
+- `lift` raises floors only once no transaction it recorded holding `ROW EXCLUSIVE` on `zirbana.job` remains in `pg_locks`, then records the instant and those holders anew
+- Floors never fall, and a value a lift computes stays safe, so movers lifting at once lose time and never a job
+- Writers of other tables and of other databases never hold back a lift
+
 Calls on a lease:
 - `complete`, `renew`, `fail`, `step`, `sleep`, and `wait` name a lease by its job's id and its delivery token
 - Each locks the job's row and raises `ZW001` unless that delivery holds the job and `lease_until` is past `clock_timestamp()`
@@ -1848,7 +1918,7 @@ Calls on a lease:
 - `complete` marks the job `done`, and `renew` moves its lease's end
 - `fail` makes the job visible again after its retry delay, or marks it `dead` with its cause as header `dead`
 - Sleeps and waits that suspend a run clear `delivery` and `lease_until`, give back the attempt, and make the job visible at its deadline
-- `complete` or `step` called first in a handler's transaction names its job for the sends after it
+- `complete`, `step`, `sleep`, or `wait` called first in a handler's transaction names its job for the sends after it
 
 Delivery tokens fence every store: a lease that lapsed and that no other reader replaced still raises `ZW001`, where a fence by read count let it complete.
 
@@ -1856,23 +1926,33 @@ Delivery tokens fence every store: a lease that lapsed and that no other reader 
 
 What an app's accessor returns for a queue or a stream, `store` being `postgres` for both:
 
-| [INDEX] | [REQUEST] | [PROPERTIES]                                      | [URL_NAMES]                                       |
-| :-----: | :-------- | :------------------------------------------------ | :------------------------------------------------ |
-|  [01]   | Queue     | `STORE`, `URL`, `NAME`, `TLS`                     | Home, or a sender's own database where it has one |
-|  [02]   | Stream    | `STORE`, `URL`, `NAME`, `RETENTION`, `APP`, `TLS` | Stream's database                                 |
+| [INDEX] | [REQUEST] | [PROPERTIES]                         | [URL_NAMES]                                         |
+| :-----: | :-------- | :----------------------------------- | :-------------------------------------------------- |
+|  [01]   | Queue     | `STORE`, `URL`, `NAME`, `TLS`        | Home, or a sender's first PostgreSQL request by key |
+|  [02]   | Stream    | `STORE`, `URL`, `NAME`, `APP`, `TLS` | Stream's database                                   |
 
 - Queue records name the home in `URL` for the receiver and for a sender holding no PostgreSQL request
+- Senders holding PostgreSQL requests name their first by key in every queue record, since a library send joins no transaction
+- Any database of such a sender is a source, so its pick decides only where a library send enters
+- One sending database per app gives its process one pool and one gathered statement for every queue it sends to
 - `APP` of a stream is the reading app's name, which its worker's group takes
 - `retention` is a field of a queue request (`queue('uploads', { retention: '7d' })`, or `queue({ retention })`), 7 days where unstated
 - Queue retention sits in the queue's `zirbana.queue` row, which `install` writes in a program with no backend
 - Workers' `queue(r.uploads)` takes no retention, since retention is a property of the stored queue and programs share one named queue
-- `retention` is a field of a stream request (`stream({ retention: '3d' })`), 7 days where unstated, which `RETENTION` states
+- `retention` is a field of a stream request (`stream({ retention: '3d' })`), 7 days where unstated, held in the stream's `zirbana.queue` row
 
 ### [10.8]-[MOVER]
 
-One mover runs per environment: the worker core's own program, as a derived process, with two replicas in a cluster. It carries sends between databases and runs retention.
+One mover runs per environment: the worker core's own program, as a derived process, with 2 replicas in a cluster. It carries sends between databases and runs retention.
 
-Each transfer takes a source's unacknowledged outbox rows bound for one home by a read holding no lock, then admits them in one transaction of the home. Admission inserts each receipt first with `ON CONFLICT DO NOTHING`, and makes a job, a merge, an intake entry, or an event only for an id admitted then. It records each receipt's disposition and the home's acceptance number, and raises the home's high-water in that transaction. Sources then mark each row acknowledged with its acceptance number. Ids met again answer `duplicate`, or `conflict` where the digest differs.
+Each transfer takes a source's unacknowledged outbox rows bound for one home by a read holding no lock, then admits them in one transaction of the home. Admission locks the home's high-water row, looks each id's receipt up first, and makes a job, a merge, an intake entry, or an event only for an id holding none. It then inserts that id's receipt once with its disposition and the home's acceptance number, and raises the home's high-water in that transaction. Sources then mark each row acknowledged with its acceptance number. Ids met again answer `duplicate`, or `conflict` where the digest differs.
+
+Passes:
+- Each pass of the mover carries the rows whose stored size fits its session's `work_mem`, and at least one
+- `work_mem` bounds sorts and hashes alone, and a pass builds its rows into one value, so the pass applies that bound itself
+- Takes, intake moves, retention deletes, and the analytical read are each such a pass
+- Admission raises the home's high-water once per pass
+- Each pass over a database calls `zirbana.lift()` once
 
 Dispositions of an admitted row:
 
@@ -1886,12 +1966,12 @@ Dispositions of an admitted row:
 
 Receipts and restores:
 - Windows are the oldest point `zirbana restore` accepts for a database's form, and `zirbana restore` refuses a point past one
-- Homes drop a receipt only for an id its source reports settled: acknowledged earlier than the source's own window, or gone
+- Homes drop a receipt only for an id its source reports settled: acknowledged longer ago than the larger of both windows and one day, or gone
 - Sources delete acknowledged rows past the larger of both windows and one day
 - After a home is restored, each source reopens the rows whose acceptance number passes the restored high-water, then the mover resumes
 - Receipts kept until their source's word admit each id once, where retiring receipts by age admitted one twice
 
-Retention, run once a minute in batches:
+Retention, run once a minute in passes of the same bound:
 - Finished and dead jobs past their queue's `retention` are deleted
 - Receipts their source settled are deleted
 - Operations, waits, and events of finished runs past retention are deleted, and those of an unfinished run outlive every retention
@@ -1908,20 +1988,24 @@ Polling:
 Each stream is a log in a database of its own on the environment's PostgreSQL instance:
 - Apps holding a PostgreSQL request send through their outbox, and apps holding none send into the stream's intake
 - Movers give each intake entry its position under the stream's head row lock, in order of send time
-- Logs are partitioned by `(stream, position)` in ranges of the head row's `width`, 200,000 positions, the next three attached ahead
+- Logs are partitioned by `(stream, position)` in ranges of the head row's `width`, 200,000 positions, the next 3 attached ahead
 - Each worker reads as group `<app>/<name>` past its kept position, `<app>` being the stream record's `APP` and `<name>` the worker's
 - Replicas of a worker share its group, and one holder reads under a token and a deadline in the stream's database
 - `concurrency` above one on a stream worker is refused, and each worker reads one stream or one queue
 - Stream workers that state no `from` begin at `'start'`, the first kept entry, since a web process can send before a new group exists
+- `from` acts once, at its group's first claim, and a later change of it moves no group's position
 
 Reading:
 - `zirbana.claim(stream, group, from_start, lease)` makes the group's row at its start and takes the token where none holds or it lapsed
 - Workers read windows and hand their handler one entry at a time
-- `zirbana.hand(stream, group, token, want, lease, size)` completes every entry below `want` and returns up to `size` entries from it
+- `zirbana.hand(stream, group, token, want, from, lease, size)` completes every entry below `want` and returns up to `size` entries from `from`, at most `work_mem` of them by stored size and at least one
 - `hand` counts the first entry's delivery in the group's `attempt` and every later one as 1, and keeps the last position returned as `reach`
 - `hand` renews the group, and commits with `synchronous_commit` off
 - Holders whose claim finds `position` at or below `reach` read one entry at a time until past it
-- `size` is a field of the stream worker with a default
+- `from` is one past `reach` for a read ahead, and `want` for a retry, which reads the retried entry again
+- Cores keep one read in flight while their handler works the window before it
+- Each read asks for what its handler finishes in the time the previous read took, by the handler's busy time, and one where nothing is measured
+- Windows so hold what a handler takes in one round trip, the least that leaves it never idle, so a crash replays the fewest entries alone
 - `zirbana.renew(stream, group, token, lease, want)` renews the group and completes below `want`, or releases it
 
 Retry and dead entries:
@@ -1944,6 +2028,33 @@ Bounds:
 - Workers lagging past retention or the allocation lose the entries they did not read
 - Refusing new entries at a bound would move a transactional sender's bytes into its outbox on the same volume
 - Kafka, NATS, and Valkey each bound a log by size beside age
+
+### [10.10]-[MOVEMENT]
+
+Movers move a stream into an analytical database where its app's `clickhouse()` request lists it under `streams`:
+- `streams` holds stream requests of its own app, printed by key, and a stream listed by more requests moves into each
+- Table is the stream's key in the request's database, a ClickHouse identifier with no quoting
+- Derived tables are `(position UInt64, at DateTime64(6, 'UTC'), payload JSON) ENGINE = MergeTree ORDER BY at`, made by the member's share procedure
+- `JSON` keeps each path of an entry as a column, where `String` parses at each query, `Variant(JSON, String)` holds an object as text, and `Dynamic` loses its keys
+- Stated tables are tables of the request's `structure` named by a moved key, and replace the derived one
+- Request with no `structure` holds derived tables alone, and its plan reads no SQL
+- Plans print each table as `derived` or `stated`
+- Plans refuse a stated table lacking `position`, `at`, or `payload`, or typing `position` other than `UInt64` or `at` other than `DateTime64(6, 'UTC')`
+- `position` and `at` take fixed types, since ClickHouse wraps a position too wide for `UInt8` and truncates a time in silence
+- Inserts name `position`, `at`, and `payload`, so an `EPHEMERAL` `payload` feeds `DEFAULT` columns and stores no JSON
+- Each movement reads as group `<app>.<key>` of its request, which no worker's group `<app>/<name>` can equal
+- Windows insert as one synchronous block under `insert_deduplication_token` `<stream>/<group>/<first>-<last>`
+- One refused row refuses its block, so a refused window is halved until each refused entry stands alone
+- Each refused entry is parked naming its group, its position, and ClickHouse's error
+- Derived table refuses an entry whose JSON is no object
+- Switch to a stated table holds the group and renames the derived table `<key>_derived`
+- It copies those rows through the stated table's defaults under one token, and resumes
+- `<key>_derived` is kept until `zirbana delete`, and a stated table of that name is refused
+- Stated table leaving the `structure` while its stream stays under `streams` is refused, since its kept columns cannot rebuild a derived `payload`
+- Every table and view target deduplicates by the member's `non_replicated_deduplication_window`
+- Hosted ClickHouse creates every `MergeTree` as SharedMergeTree, so derived and stated tables are the same under every form
+- ClickPipes, `MaterializedPostgreSQL`, and a refreshable view over `postgresql()` move nothing
+- ClickPipes runs at ClickHouse Cloud alone over a replication slot, `MaterializedPostgreSQL` is experimental, and the view keeps no position
 
 ## [11]-[WORKER_LIBRARY]
 
@@ -2023,15 +2134,20 @@ Each message between the core and a binding is one JSON value, tagged as serde t
 |  [13]   | Key       | `{ "key": { id, name } }`                                                               |
 
 Opening:
-- `source` is `"memory"`, `{ "queue": <link> }`, or `{ "stream": { "store", "url", "name", "app", "from" } }`
-- Absent `retry` fields take 5 attempts and a `cap` of 5 minutes, and an absent `grace` takes 8 seconds
+- `source` is one key naming its kind: `{ "queue": <link> }`, `{ "stream": { "store", "url", "name", "app", "from" } }`, or `{ "schedule": { "cron", "into": <link> } }`
+- Queue links are `{ "store": "memory" }` or `{ "store": "postgres", "url", "name" }`, and a schedule's `into` is a queue link
+- `cron` is a field of a schedule's form and `from` of a stream's, so no opening holds a cron on a queue or a `from` on a schedule
+- Stream links hold `store` as a field, so a refusal inside one names its field's path
+- Cron text reads through `Cron`'s parse, and a refused expression is named at `source.schedule.cron`
+- Absent `retry` fields take 5 attempts and a `cap` of 5 minutes, an absent `from` takes `start`, and an absent `grace` takes 8 seconds
 - `retry` refuses `dead` and `backoff`, and a bare worker is valid
+- `attempts` of `retry` runs from 1 to 2,147,483,646
 - `Memory::new` takes the decoded message by reference, and `shutdown` and each store take decoded messages in place of durations
 
 Times:
 - Every time in a message (`timeout`, `cap`, `grace`, `delay`, `duration`) is the text its writer stated
 - Cores read each time with the document's grammar for a time, so no binding parses one and every language shares one grammar
-- One `serde_with` adapter decodes each time, refusing a time not above zero or with no fixed length
+- Times above zero are a type that decodes itself, refusing a time not above zero or with no fixed length
 
 Envelope:
 - Envelopes hold their id as text the store issued, the delivery their lease holds, their attempt, and their enqueued time
@@ -2042,7 +2158,7 @@ Envelope:
 Cores read messages by serde's derive:
 - Records refuse no list in their place, since serde holds no attribute that refuses one and each binding's message fixtures fix its form
 - Unit variants written as one key holding `null` read as that variant, as serde's derive reads them
-- Internally tagged variants with no field read past every key beside their tag, `"memory"` of an opening message among them
+- Internally tagged variants with no field read past every key beside their tag, a queue link's `{ "store": "memory" }` among them
 - Braced variants, which would refuse those keys, trip `clippy::empty_enums` in generated code no attribute reaches
 
 ### [11.4]-[CORE_TASK]
@@ -2063,7 +2179,7 @@ Reading:
 - No worker listens, since `LISTEN` adds a trigger per queue and a held connection per worker
 
 Connections:
-- Each process holds one pool of at most four connections per store URL, shared by every worker on that URL
+- Each tokio runtime of a process holds one pool of at most four connections per store URL, shared by every worker on that URL
 - Every call is one short statement and a poll holds no connection, where a connection per piece of work multiplies against `max_connections`
 - Cores open each pool from the URL a binding sends, over TLS through sqlx's `tls-rustls-aws-lc-rs` where the URL's `sslmode` asks
 - Rust apps build aws-lc-sys's C, which needs a C compiler and no CMake on a stable toolchain
@@ -2107,6 +2223,8 @@ Outcomes of a handler:
 
 `schedule(cron, { into })` enqueues into its worker's own queue, so it is correct under replicas with no knowledge of replicas:
 - Cron expressions have five fields and no seconds, read in UTC
+- `cron` and `into` are a schedule source's fields, and `into` takes a queue, `queue(link)` or `memory()`, never a stream or a schedule
+- Schedule workers lease `into` as a queue worker does
 - Lists with an empty element, as `0,,5`, are refused naming the expression
 - Schedules enqueue only their newest slot at or before now, named by the slot's instant in UTC, with no catch-up of missed slots
 - Stores deduplicate each slot by its row in the queue's home
@@ -2165,8 +2283,16 @@ Relay is an environment's internet-facing process for integrations, served at `h
 
 - Mail requests give `STORE`, `URL`, `NAME`, `FROM`, and `TLS`, each queue homed on the PostgreSQL member as every queue is
 - No app and no directory holds a mail credential or an SMTP value
+- Messages are `{ to, cc, bcc, replyTo, fromName, subject, text, html, headers, attachments }`, plain JSON
+- Each message's From is `<name> <<from>@<domain>>`, `<domain>` being its environment's mail domain
+- Its name is the message's `fromName`, else the backend's `displayName`, else the environment's zone, else under `local` the backend's name
+- `replyTo` lists addresses, and a message with none takes replies at its From, which its app owns where it lists `received`
+- `headers` naming `From`, `Sender`, `Reply-To`, `To`, `Cc`, `Bcc`, `Subject`, `Date`, `Content-Type`, or `MIME-Version` are refused, since a message or the relay states each
+- Message whose `fromName`, `replyTo`, or `headers` breaks its rule goes to its queue's dead place, naming the field
+- Relay quotes a name holding an RFC 5322 special and encodes a name outside ASCII as RFC 2047 words
+- Directory mail is sent from `noreply@<domain>` under the same name, with no Reply-To
 - Bare `mail()` is valid everywhere, and `local` captures every message
-- Environments with machines whose apps hold a `mail()` are refused at planning, naming each form that delivers, until `forms` names one
+- Environments with machines and no `each` whose apps hold a `mail()` are refused at planning, naming each form that delivers, until `forms` names one
 - Captured verification and reset mail of a directory lets no user verify an address or reset a password, which that refusal prevents
 - DigitalOcean blocks port 587 on every Droplet and no machine vendor read blocks 443: members are reached over HTTPS or the private network
 - SMTP retries in an app are retries by hand, which integrations refuse
@@ -2178,8 +2304,12 @@ Directory mail reaches the relay through Zitadel's signed HTTP provider, which s
 Each zone's mail domain is `mail.<zone>`, registered at the mail vendor by that zone's environment with no `label`:
 - DKIM and `send.` records are written into the zone, and `_dmarc.mail` at `p=reject; adkim=s`, which RFC 9989 fits to a transactional domain
 - MX is written once an app lists `received`, and the zone's apex is left as found
-- `label`ed environments take no mail form of their backend, and with machines name a sending form in their own `forms`
+- Backend's mail form serves the zone's one environment with no `label`, and every `label`ed or `each` environment takes the mail form its own `forms` names, else Mailpit
+- Mail is the one category whose form is a sending identity: a domain, its reputation, its vendor's suppression list, and its account's limits
+- Its messages reach people outside the company and are never recalled, so no environment inherits another's identity or spends its limits
+- `label`ed environments other than an `each` one with machines name a sending form in their own `forms`
 - `label`ed environments send from `mail-<label>.<zone>`, since a capture on their machines meets the refusal of a capturing form
+- Copies of an `each` environment send and receive as `<from>+pr-<number>@<domain>` under every form, an RFC 5233 subaddress of their environment's domain
 - Sending keys are scoped to their domain and held by the relay alone
 
 Received mail belongs to one app:
@@ -2209,6 +2339,7 @@ Identity is a category an app asks for, served by Zitadel, its image pinned by d
 - Client kinds are protocol roles, and public clients hold no secret, so a `files` app is the one case where a base decides
 - Directory values sit on `instance(identity, 'main', { logins, organizations, of })`, `logins` defaulting to `passkey` and `password`
 - Directory hosts are routes whose target is `identity` passed uncalled
+- Passkey prompts and authenticator apps show the name mail shows, set as Zitadel's `WebAuthNName` and OTP `Issuer`, which default to `ZITADEL`
 
 ### [12.5]-[FEATURE_FLAGS]
 
@@ -2236,8 +2367,8 @@ Each environment holds one Collector on each machine and one telemetry instance:
 |  [07]   | Grafana         | On demand, `expiring('1h', { renew: 'activity' })` | Dashboards                                                       |
 
 - Telemetry takes one store per signal and ClickHouse holds none: the Victoria stores idle together at a tenth of one ClickHouse's memory
-- Telemetry instances sit on a filesystem of their own, placed by derived placement or by `place(telemetry, { on })`
-- Moves of a telemetry instance copy its filesystem while the Collectors' queues hold their records
+- Telemetry instances sit on a project of their machine's store filesystem, placed by derived placement or by `place(telemetry, { on })`
+- Moves of a telemetry instance copy its project's folder while the Collectors' queues hold their records
 - Under `scheduling: 'cluster'` each store stays one server on one node, since a store's cluster form is a choice of replication and query
 - Each store takes a basic-auth credential from the secret store
 - Collectors of every machine reach the stores by name over the tailnet
@@ -2246,7 +2377,7 @@ Each environment holds one Collector on each machine and one telemetry instance:
 
 ### [13.2]-[DISK]
 
-Each telemetry instance takes a filesystem of its own: an ext4 file of a quarter of its machine's disk and at least 4 GiB, all of a machine that holds nothing else, on a loop device a systemd unit attaches, raised online as the machine grows. Store percentages and floors read their containing filesystem and reserve nothing for PostgreSQL, while a loop filesystem refuses a write past its size and leaves the root filesystem unchanged.
+Each telemetry instance takes a project of its machine's store filesystem, limited to a quarter of its machine's disk and at least 4 GiB, all of a machine that holds nothing else, raised as the machine grows. Store percentages and floors read their project's limit as their filesystem, and a write past it is refused while every other project and the root filesystem stay unchanged.
 
 - VictoriaLogs and VictoriaTraces take `-retention.maxDiskSpaceUsageBytes` of a share of that filesystem
 - VictoriaMetrics takes a `-retentionPeriod` derived at each apply from its share and its measured growth
@@ -2258,7 +2389,7 @@ Each telemetry instance takes a filesystem of its own: an ext4 file of a quarter
 
 On `local` the Collector, the stores, and `vmalert` are development parts of the session:
 - `up` or `exec` starts them beside the session's parts, and session end removes them with their volumes kept
-- They sit on a filesystem of 1 GiB in the guest
+- They sit on a project of 1 GiB of the guest's store filesystem
 - `vmalert` starts with `-notifier.blackhole` and notifies nobody, since it refuses to start with alerting rules and no notifier
 - `vmalert` evaluates one rule file alike in every environment
 - Grafana is `expiring('1h', { renew: 'activity' })`, started by `connect telemetry` or an MCP read, its image pulled at that first start
@@ -2407,19 +2538,19 @@ Every act of the engine writes its record to the store before it changes anythin
 
 ## [14]-[INSTANCES_AND_PLACEMENT]
 
-An instance is one running part in one environment, and placement decides which machine or vendor holds each instance, process, container, and daemon.
+Every instance is one running part in one environment, and placement decides which machine or vendor holds each instance, process, container, and daemon.
 
 ### [14.1]-[INSTANCES]
 
 Apps request a share of an instance (a database on a server, a bucket in a store, a key prefix in a cache), never a server:
 - Environments own instances, and an instance outlives every app that takes a share of it
-- A first request for a category in an environment derives one instance per category and member there, shared by every app, and no row states it
-- A `kv()` request takes a Valkey server of its own, which no other request shares, while every app's `cache()` shares one server
-- A queue's home and a stream's log are databases on the environment's PostgreSQL instance, and neither has a server of its own
-- A queue where no app requests a database still derives that PostgreSQL instance, its home a database of the queue's own
+- First request for a category in an environment derives one instance per category and member there, shared by every app, and no row states it
+- `kv()` requests take a Valkey server of their own, which no other request shares, while every app's `cache()` shares one server
+- Queue homes and stream logs are databases on the environment's PostgreSQL instance, and neither has a server of its own
+- Queues where no app requests a database still derive that PostgreSQL instance, their home a database of the queue's own
 - Beside the instance serving apps' requests, the directory and the relay each hold a PostgreSQL instance of their own, `identity` and `relay`
 
-A derived instance is named by its member's word, with its category's word appended where one member serves two, and PostgreSQL's is `main`:
+Derived instances are named by their member's word, with their category's word appended where one member serves more than one category, and PostgreSQL's is `main`:
 
 | [INDEX] | [CATEGORY]          | [MEMBER]   | [INSTANCE]                                 |
 | :-----: | :------------------ | :--------- | :----------------------------------------- |
@@ -2434,22 +2565,22 @@ A derived instance is named by its member's word, with its category's word appen
 - Every other instance takes its member's word, the product a person reads in `docker ps`, since a category's word alone names none
 - Under `local` an instance's kept volume takes its container's name, `zirbana.<backend>.local.<instance>`, which a second `up` finds again
 
-An instance a writer states replaces the derived one for its member in that environment:
+Instances a writer states replace the derived one for their member in that environment:
 - `instance(part, name, {...})` names its part by a request builder passed uncalled, printed as that builder's word (`postgres`, `cache`)
 - It serves that category with the member `members` names, or the catalog's default
-- The category word keeps Valkey's cache and key-value instances apart, and no member builder takes the name `postgres`
-- An app row states no instance class: a dedicated instance is a second instance of one member whose `serves` names that app
+- Category word keeps Valkey's cache and key-value instances apart, and no member builder takes the name `postgres`
+- App rows state no instance class: a dedicated instance is a second instance of one member whose `serves` names that app
 - Check refuses one instance identity stated twice in an environment
 
 ### [14.2]-[SERVES]
 
 Only a second instance of one member states `serves`, which takes the shares it holds from the first:
 - `serves` holds each app as its identity and each named request as the value `needs` prints for it, since a named request has no identity
-- A `serves` naming a queue is refused at planning as `Homed`, since a queue's home follows the app that receives it and is no placement
-- A second instance of one member that states no `serves` is refused at planning, naming the instance and `serves`
-- A share that two instances' `serves` take alike is refused as `Duplicate` of that share by both, since it has no one instance to land on
-- An instance naming a shared request takes it before one naming an app that passes it
-- A `serves` entry naming an app that `apps` leaves out of its environment is refused at check
+- `serves` naming a queue is refused at planning as `Homed`, since a queue's home follows the app that receives it and is no placement
+- Second instances of one member that state no `serves` are refused at planning, naming the instance and `serves`
+- Shares that more than one instance's `serves` take alike are refused as `Duplicate` of that share by each, since each has no one instance to land on
+- Instances naming a shared request take it before one naming an app that passes it
+- `serves` entries naming an app that `apps` leaves out of their environment are refused at check
 
 ### [14.3]-[PLACE_ROWS]
 
@@ -2458,12 +2589,12 @@ Only a second instance of one member states `serves`, which takes the shares it 
 - `postgres` passed uncalled places `main`, the instance serving apps, and the directory's `identity` and the relay's `relay` take their own rows
 - `on` is a hard constraint: a machine, a list of machines, or a hosted form value of the thing's category
 - `replicas` is the total copies of its thing, placed over the machines `on` names, or over every machine of its environment where it names none
-- A stateful instance's `replicas` is its primary and its standbys
-- A row stating neither `on` nor `replicas` runs one copy on every machine of its environment, so a machine row adds a copy with no edit
-- A row stating `on` alone runs one copy on each machine it names, so `on` narrows the machines that count
-- An app names no machine, and only a row of its environment places its process, which prints as its app's identity and its name
+- `replicas` of a stateful instance is its primary and its standbys
+- Rows stating neither `on` nor `replicas` run one copy on every machine of their environment, so a machine row adds a copy with no edit
+- Rows stating `on` alone run one copy on each machine they name, so `on` narrows the machines that count
+- Apps name no machine, and only a row of their environment places their process, which prints as its app's identity and its name
 
-A count beside a list made a fourth machine edit both `machines` and `replicas`, where Uncloud runs a `global` service once on each eligible machine and Kamal a role once on each host its `servers` lists. A row that places nothing would be a placement no writer sees, as Nomad's `distinct_hosts` fails one.
+Counts beside a list made a fourth machine edit both `machines` and `replicas`, where Uncloud runs a `global` service once on each eligible machine and Kamal a role once on each host its `servers` lists. A row that places nothing would be a placement no writer sees, as Nomad's `distinct_hosts` fails one.
 
 Check refuses each of these at its row:
 
@@ -2471,37 +2602,86 @@ Check refuses each of these at its row:
 | :-----: | :--------------------------------------------------------- | :----------------- |
 |  [01]   | `on` naming a machine outside its environment's `machines` | Unresolved machine |
 |  [02]   | `on` naming a form outside its thing's category            | Unhonored `on`     |
-|  [03]   | A thing its environment does not hold                      | Unresolved thing   |
-|  [04]   | Two rows placing one thing                                 | Duplicate row      |
+|  [03]   | Thing its environment does not hold                        | Unresolved thing   |
+|  [04]   | More than one row placing one thing                        | Duplicate row      |
 
 - `on` is a hard constraint under both values of `scheduling`, a node selector under `'cluster'`
 - `on` is never a preference, since a plan cannot say whether reality matches one
 - Every peer with placement uses a hard constraint: Incus `--target`, Uncloud's machine list, and CloudNativePG's node selector
-- A form value under `on` moves one instance, so moving one database can be told from moving every instance of its category
-- A changed machine or form of a stateful instance is a move the plan derives, shows, and carries out after the merge
+- Form values under `on` move one instance, so moving one database can be told from moving every instance of its category
+- Changing the machine or form of a stateful instance is a move the plan derives, shows, and carries out after the merge
 
 ### [14.4]-[DERIVED_PLACEMENT]
 
-Where no `place` row constrains a thing, the engine places it on a machine whose allocatable memory, CPUs, and GPUs hold what it states:
-- Allocatable capacity is a machine's plan's, or an owned machine's read at its first apply, less the measured baseline
-- A thing stating no memory, CPUs, or GPUs counts zero of each
-- A stateful instance stays on its volume's machine, and a new one takes the machine with most free memory, then the first by name
+Where no `place` row constrains a thing, the engine places it on a machine whose allocatable memory, CPUs, GPUs, and disk hold what it needs:
+- Allocatable memory, CPUs, and GPUs are a machine's plan's, or an owned machine's read at its first apply, less the measured baseline
+- Allocatable disk is a machine's plan's, or an owned machine's read at each apply, less the measured baseline and its root filesystem's keep
+- Thing's disk is never stated, and counts the need section 14.5 derives
+- Things stating no memory, CPUs, or GPUs count zero of each
+- Stateful instances stay on their volume's machine, and a new one takes the machine with most free memory, then the first by name
 - Process replicas stay where they run, and spread over locations before machines
-- A new replica takes the machine with fewest of that process, then fewest things in all, then the first by name
-- A lowered count removes the replica of the machine holding most of that process, then the last by name
+- New replicas take the machine with fewest of that process, then fewest things in all, then the first by name
+- Lowered counts remove the replica of the machine holding most of that process, then the last by name
 - Each placement is recorded at the apply that makes it and read back as a value, so a later machine or engine release moves nothing running
 - Placement records what each thing reserves of its machine, and a part's memory budget is its share of what remains
-- An environment can hold no machine, and the resolver refuses each app process or self-hosted part it would place there
+- Under `local` this computer is the one machine, its allocatable memory the `MemTotal` its Docker endpoint reports
+- Each part's operating limits derive from its memory budget, so placement's record sizes them on every form the engine runs
+- Environments can hold no machine, and the resolver refuses each app process or self-hosted part it would place there
 
 Under `'cluster'` the engine writes the same decisions for the scheduler:
-- Each pod takes the requests of its thing's memory, CPUs, and GPUs
+- Each pod takes the requests of its thing's memory, CPUs, and GPUs, and of its process's measured writes as ephemeral storage
 - `topologySpreadConstraints` of `maxSkew: 1`, `DoNotSchedule`, and `nodeTaintsPolicy: Honor` spread replicas over hostname and its location label
-- A stateful instance takes a node selector for its recorded machine
+- Stateful instances take a node selector for their recorded machine
 - `controller.kubernetes.io/pod-deletion-cost` follows the lowered-count order above
-- The engine records each pod's node
-- A row of neither `on` nor `replicas` is a DaemonSet, one copy per node
+- Engine records each pod's node
+- Rows of neither `on` nor `replicas` are a DaemonSet, one copy per node
 
 `NodeResourcesFit` reads allocatable capacity and requests, and Kubernetes's default spread constraints are soft with skews of 3 and 5. An unset `nodeTaintsPolicy` counts a lost node as a domain and holds an evicted replica pending. Every scheduler peer pins state to its volume, and Swarm filters by resources, then orders by tasks.
+
+### [14.5]-[DISK]
+
+Each machine holds one store filesystem, and each stateful instance on it keeps its data in a folder of its own under a project limit:
+- Store filesystem is XFS in a file allocated whole on the disk holding Docker's or K3s's data, on a loop device with direct I/O
+- It is mounted at `/var/lib/zirbana/store` with `prjquota`
+- Each instance's folder is `/var/lib/zirbana/store/<instance>`, its project id recorded at its first apply
+- XFS reports a folder's project limit as the size and free space of its filesystem, and refuses a write past it with `ENOSPC` to every user, root included
+- Mounted root filesystem takes no project quota, so the store filesystem is a file on it
+- PostgreSQL's `stat --file-system`, SeaweedFS's `-volume.max=0`, and each Victoria store's floor read their own project's limit
+- Instance at its limit refuses its own writes alone
+- PostgreSQL at its limit stops with a `PANIC` on its WAL, and starts again with every committed row once its limit rises
+
+Disk each thing needs, none of it stated:
+
+| [INDEX] | [THING]                 | [NEEDS]                                                                                    |
+| :-----: | :---------------------- | :----------------------------------------------------------------------------------------- |
+|  [01]   | PostgreSQL instance     | Its use, and `max_wal_size`                                                                |
+|  [02]   | Object storage instance | Its use, and one SeaweedFS volume of `-master.volumeSizeLimitMB`                           |
+|  [03]   | Key-value Valkey        | Its `maxmemory` times 3: a base, growth to `auto-aof-rewrite-percentage` 100, a new base   |
+|  [04]   | Cache Valkey            | Its ACL file                                                                               |
+|  [05]   | Telemetry instance      | Quarter of its machine's disk and at least 4 GiB, all of a machine that holds nothing else |
+|  [06]   | Process replica         | Its image where its machine lacks it, and its process's measured writes                    |
+|  [07]   | Container               | Its image, its log's `maxSize` times `maxFiles`, and its measured writes                   |
+
+- Root filesystem keeps the measured baseline, the images of the releases `tend` keeps, and each Collector's queue share
+- It keeps each container's log bound and measured writes too
+- Under `'cluster'` it also keeps the kubelet's `imagefs.available` threshold of 15 percent, below which the kubelet evicts pods
+- BuildKit's cache keeps its own policy, which prunes to hold a fifth of its disk free
+- New stateful instance needs its fixed need free beyond the root filesystem's keep and every project's use and headroom
+- Moved instance needs its source's use and headroom on its target
+
+`tend` holds each limit at each run:
+- It reads each project's use and keeps the readings of 3 days
+- Growing instance's headroom is its fixed need and the largest rise of its use between consecutive runs in those days
+- Growing instance's limit is the store filesystem less every other project's use and headroom, so free space serves whichever grows
+- Fixed instance's limit is its need
+- It grows the store filesystem online by `fallocate`, `losetup -c`, and `xfs_growfs` to hold every use and headroom, never into the root filesystem's keep, and never shrinks it
+- It exports each project's use and limit to its machine's Collector
+- Derived rule fires when a machine's disk left holds fewer than 3 days of its instances' measured growth
+- `plan` prints each instance's use, limit, and days left, and refuses by name a machine whose disk cannot hold its keep and its fixed needs
+
+Under `'cluster'` each instance's folder is a `local` PersistentVolume with node affinity to its recorded node and its limit as capacity, since K3s's local-path provisioner ignores a claim's capacity. A hosted form holds no project, and `plan` prints the size its vendor reports. The engine's guest holds a store filesystem as a machine does, each development part's kept volume a project of it, and fixtures keep anonymous volumes on its root filesystem.
+
+RDS grows a database's storage when a tenth is free for five minutes, CloudNativePG and every volume claim state a size, and Docker bounds a container's writes only on XFS with `pquota`. A store sharing one disk with another fails with it, and a size per instance is a guess every company would rewrite as it grows.
 
 ## [15]-[NETWORK]
 
@@ -2535,7 +2715,7 @@ Each environment's container ranges are drawn from `10.192.0.0/10`, with no over
 - Tailnet policy is the one ledger of ranges: an environment's ranges are its `autoApprovers.routes` entry, read before each draw
 
 Engine writes tailnet policy itself, at the tailnet's scope:
-- Each write is `POST /tailnet/{tailnet}/acl` with `If-Match` on the `ETag` it read, so two backends never take one range
+- Each write is `POST /tailnet/{tailnet}/acl` with `If-Match` on the `ETag` it read, so no range goes to more than one backend
 - Engine tags are `tag:<backend>-<environment>`
 - Engine changes only `tagOwners`, `grants`, `autoApprovers`, and `ssh` entries naming its tags, and keeps every other entry
 - Rules of a person granting an engine tag are refused at planning
@@ -2561,10 +2741,10 @@ Containers publish no host port on a machine:
 - Parts reached from another machine are reached at their container address over the tailnet
 - Ports on `0.0.0.0` bypass ufw, and no part is exposed on a public address
 - Each machine's proxy reaches an app process over the environment's network: by alias on its machine, by container address elsewhere
-- Each container holds its own address, so two Valkey servers on one data machine both listen on 6379
+- Each container holds its own address, so Valkey servers sharing one data machine each listen on 6379
 - New replicas start beside the old with no published port, so a release meets no port its predecessor holds
-- Ports 80 and 443 of a proxy are the only host ports a machine's containers publish
-- Two holders of one host port on one machine are refused at planning as a duplicate of that port by both, a proxy named by its machine
+- Port 443 and each `{ tcp }` route's port are the only host ports a machine's containers publish, on machines with a public address serving a self-hosted host
+- Holders sharing one host port on one machine are refused at planning as a duplicate of that port by each, a proxy named by its machine
 
 ### [15.3]-[SERVICE_ADDRESSES]
 
@@ -2582,7 +2762,8 @@ Each `needs` key keeps one identity and one property list under every form, and 
 - Apps name another app's process by a `needs` key holding that process's reference, and receive `HOST` and `PORT` with no `URL`
 - `PORT` is that process's `port`, where the proxy answers and routes by host
 - Under `local`, `HOST` is `127.0.0.1` and `PORT` that process's `port`
-- Calls between apps are HTTP, since a proxy routes them by host
+- Calls between apps to an HTTP port are routed by host, and to a `{ tcp }` port by that port on the caller's proxy
+- `{ tcp }` ports of one number in one environment are refused as a duplicate of that port
 - Changed values release each process holding them, which `plan` names
 
 Calls to another app's process pass through the caller's machine's proxy:
@@ -2596,7 +2777,7 @@ Calls to another app's process pass through the caller's machine's proxy:
 
 Reverse proxy members are Traefik, the default and built first, and nginx:
 - Instances take public traffic, end TLS, and forward each request to an app
-- Under `'machine'` every machine of an environment runs one instance on ports 80 and 443, over every replica of each process it serves
+- Under `'machine'` every machine of an environment runs one instance over every replica of each process it serves
 - Each instance serves each route landing on its machine and each process another app names
 - Under `'cluster'` one Gateway API implementation serves an environment: Traefik's Kubernetes Gateway provider, or NGINX Gateway Fabric
 - Sites are shares of an instance, as databases are shares of a server
@@ -2610,22 +2791,27 @@ Engine configures each proxy through files it writes, never through container la
 - Labels are fixed for a container's life, so a route changed in labels recreates its app
 - Label providers see no process placed on another machine
 - Traefik reads the engine's files through its file provider with no restart, and nginx reloads a generated `server` block
+- Each environment's reverse proxy fronts its object storage instance, `local` included, and sets `If-None-Match: *` on every write to a locked bucket
 
 Each process is one service of a proxy over every replica, by container address:
 
-| [INDEX] | [SETTING]     | [VALUE]                                                                 |
-| :-----: | :------------ | :---------------------------------------------------------------------- |
-|  [01]   | Active check  | Process's `keep.ready.http`, every 2 s with a 1 s timeout, where stated |
-|  [02]   | Passive check | Always                                                                  |
-|  [03]   | Dial timeout  | 1 s                                                                     |
-|  [04]   | Retry         | On 502 and 504, for idempotent methods                                  |
-|  [05]   | Failover      | From its location's replicas to every replica                           |
-|  [06]   | Entrypoints   | 80 and 443, HTTP redirected to HTTPS                                    |
-|  [07]   | Exposure      | Container or process routed only when a route or a `needs` key names it |
-|  [08]   | Read timeout  | Its member's own, unless a route states `timeout`                       |
-|  [09]   | Proxy health  | Ping check                                                              |
+| [INDEX] | [SETTING]       | [VALUE]                                                                                         |
+| :-----: | :-------------- | :---------------------------------------------------------------------------------------------- |
+|  [01]   | Active check    | Process's `keep.ready.http`, every 2 s with a 1 s timeout, where stated                         |
+|  [02]   | Passive check   | Always                                                                                          |
+|  [03]   | Dial timeout    | 1 s                                                                                             |
+|  [04]   | Retry           | On 502 and 504, for idempotent methods                                                          |
+|  [05]   | Failover        | From its location's replicas to every replica                                                   |
+|  [06]   | Entrypoints     | 443 and each `{ tcp }` route's port for self-hosted hosts, plain HTTP for a Tunnel's connectors |
+|  [07]   | Exposure        | Container or process routed only when a route or a `needs` key names it                         |
+|  [08]   | Read timeout    | Its member's own, unless a route states `timeout`                                               |
+|  [09]   | Proxy health    | Ping check                                                                                      |
+|  [10]   | Visitor address | TCP peer under the self-hosted edge, the form's own header from its addresses alone             |
 
-- Traefik's defaults drop requests when one of two replicas crashes or freezes, and these settings drop none
+- Traefik's defaults drop requests when one of 2 replicas crashes or freezes, and these settings drop none sent on a fresh connection
+- Request on a pooled connection to a machine lost in silence wrote its headers into the socket, and waits until its client gives up
+- Retry resends a network error only before headers are written, and the member's own read timeout bounds no wait for response headers
+- Bound on that wait makes each such request a 504 the retry resends, and cuts every answer slower than the bound
 - Traefik 3.8.0 holds a `Failover` service with a health check of its own
 - Checks read each process's own `ready` path, since a check on a path an app does not serve answers 503 to every request
 - Releases add the new replica to every proxy serving its process, and wait for its check to pass on every proxy
@@ -2636,7 +2822,7 @@ Each process is one service of a proxy over every replica, by container address:
 ### [15.5]-[ROUTES_AND_ZONES]
 
 `zone` is a field of an environment, and every route of that environment answers under its zone:
-- `route(target, { subdomain, path, timeout, zone })` names a second zone by its own `zone`
+- `route(target, { subdomain, path, timeout, zone, ca })` names a second zone by its own `zone`
 - Routes are derived for each app with exactly one process holding a port, under its environment's own `zone`
 - Zones of other environments change no derivation
 - Every other route is declared: a second zone, a second process with a port, or a container
@@ -2653,7 +2839,7 @@ Hosts follow one rule for users and for vendors:
 - Hosts users see are routes: `route(identity, { subdomain })` names an environment's directory, `auth` where it states none
 - Passkeys bind to their directory's domain, so a directory's host is a fact of each person's account that a rename breaks
 - Hosts only a vendor reads are derived: `hooks` for the relay, which Stripe alone reads
-- `label` of an environment prefixes each of its names, each one label under its zone, so two environments share one route list
+- `label` of an environment prefixes each of its names, so separate environments share one route list
 
 | [INDEX] | [HOST]                   | [NO_LABEL]    | [UNDER_LABEL]         |
 | :-----: | :----------------------- | :------------ | :-------------------- |
@@ -2662,51 +2848,88 @@ Hosts follow one rule for users and for vendors:
 |  [03]   | Directory, stated none   | `auth`        | `auth-<label>`        |
 |  [04]   | Relay                    | `hooks`       | `hooks-<label>`       |
 
-Check refuses each route and zone that a reader could read two ways:
+Check refuses each route and zone that a reader could read more than one way:
 
-| [INDEX] | [REFUSED]                                                               | [AS]                           |
-| :-----: | :---------------------------------------------------------------------- | :----------------------------- |
-|  [01]   | Route in an environment with no `zone`, naming no zone of its own       | Unhonored, naming `routes`     |
-|  [02]   | Route to a container its environment lacks, or to an undeclared process | Unresolved                     |
-|  [03]   | Route to a process of an app its environment's `apps` leaves out        | Unresolved                     |
-|  [04]   | Route to a process or a container stating no `port`                     | Unhonored, by name             |
-|  [05]   | Two routes of one zone, subdomain, and path in one environment          | Duplicate of the address       |
-|  [06]   | One name of a zone, after `label`, routed from two environments         | Duplicate, by its environments |
-|  [07]   | Two derived routes at one address, or at one another environment routes | Duplicate, as stated ones      |
-|  [08]   | One name a zone holds twice: a route's, a directory's, or a relay's     | Duplicate, naming both         |
-|  [09]   | One domain under two zone values across environments, at any vendors    | Duplicate of the zone, once    |
-|  [10]   | Prefixed name past a label's 63 characters                              | Refused by the domain rule     |
+| [INDEX] | [REFUSED]                                                                  | [AS]                                                   |
+| :-----: | :------------------------------------------------------------------------- | :----------------------------------------------------- |
+|  [01]   | Route in an environment with no `zone`, naming no zone of its own          | Unhonored, naming `routes`                             |
+|  [02]   | Route to a container its environment lacks, or to an undeclared process    | Unresolved                                             |
+|  [03]   | Route to a process of an app its environment's `apps` leaves out           | Unresolved                                             |
+|  [04]   | Route to a process or a container stating no `port`                        | Unhonored, by name                                     |
+|  [05]   | Routes repeating one zone, subdomain, and path in one environment          | Duplicate of the address                               |
+|  [06]   | One name of a zone, after `label`, routed from separate environments       | Duplicate, by its environments                         |
+|  [07]   | Derived routes sharing one address, or at one another environment routes   | Duplicate, as stated ones                              |
+|  [08]   | One name a zone holds twice: a route's, a directory's, or a relay's        | Duplicate, naming both                                 |
+|  [09]   | One domain under separate zone values across environments, at any vendors  | Duplicate of the zone, once                            |
+|  [10]   | Prefixed name past a label's 63 characters                                 | Refused by the domain rule                             |
+|  [11]   | `path` or `timeout` on a route to a `{ tcp }` port                         | Unhonored, by name                                     |
+|  [12]   | `ca` on a route to `identity`                                              | Unhonored, by name                                     |
+|  [13]   | Host needing the self-hosted edge in an environment with no public machine | Unhonored, naming the host, its fact, and the machines |
 
-- Routes stating `/` and stating no path, at one zone and subdomain, are two routes of one path
-- Two environments routing one name are refused whatever their paths
-- Duplicate zones are refused by the backend, at one vendor or at two
+- Routes stating `/` and stating no path, at one zone and subdomain, are routes of one path
+- Environments routing one name are refused whatever their paths
+- Duplicate zones are refused by the backend, at one vendor or across vendors
 - Zones of one label pass check, and their vendor refuses each at planning, as Cloudflare refuses `zone:a.b`
 - Cloudflare's grammar needs a dot and a last label of 2 to 20 characters
 - Cloudflare zones belong to the one account their token reaches, and a token reaching more than one is refused with each listed
 
 ### [15.6]-[EDGE]
 
-Each route's host name takes one edge form for every replica behind it, a value of its zone:
+Edge takes its form from the environment's `forms`, else the backend's, else its self-hosted form, and route rows read the same under every form.
 
-| [INDEX] | [FORM]  | [STATED]                                 | [DNS]                                            | [PROXY_TLS]           |
-| :-----: | :------ | :--------------------------------------- | :----------------------------------------------- | :-------------------- |
-|  [01]   | Records | `cloudflare.zone(name)`                  | `A` and `AAAA` per machine with a public address | Certificate per name  |
-|  [02]   | Tunnel  | `cloudflare.zone(name, { proxy: true })` | CNAME per host name, and no address record       | No origin certificate |
+Every edge form gives each host it serves a certificate, a removal of a dead machine from new requests, and nearest-region routing or its stated absence:
 
-- Records are the default of an environment whose machines share one region
-- Which default an environment spanning regions takes is undecided
-- Under records, ports 80 and 443 are open at the machine vendor's firewall
-- Under records, an environment with no machine holding a public address is refused, naming the zone's `proxy`
-- Under records, a machine with no public address serves through the proxies that have one
-- Under a Tunnel, ports 80 and 443 are closed at the machine vendor's firewall
-- Under a Tunnel, each environment holds one Cloudflare Tunnel, with a connector beside each proxy
-- Tunnel CNAMEs cannot share their name with address records, so each name holds one form
-- Proxied records retry with no health state, where a Tunnel sends each request to the nearest connector free to take it
-- Cloudflare accounts hold up to 1,000 tunnels
+| [INDEX] | [FORM]                | [CERTIFICATE]           | [DEAD_MACHINE]                      | [NEAREST] | [REACHES]                |
+| :-----: | :-------------------- | :---------------------- | :---------------------------------- | :-------- | :----------------------- |
+|  [01]   | Self-hosted           | Engine's, by DNS-01     | Edge check withdraws or moves an IP | None      | Machines' public address |
+|  [02]   | `cloudflare.tunnel()` | Cloudflare's, one level | Connector gone                      | Closest   | Outbound connectors      |
 
-Certificates under records are the engine's, never a proxy's:
+- Hosts a form cannot serve take the self-hosted form, which `plan` prints with the fact that sent each
+- Host needing the self-hosted form in an environment with no machine holding a public address is refused by name
+- Change of form, of a whole environment or of one host, is a move the plan derives and shows
+
+Under the self-hosted form:
+- Each host is an A and AAAA record per machine with a public address, DNS-only, at a 60 s TTL, Cloudflare's floor outside Enterprise
+- Firewall opens 443 and each `{ tcp }` route's port on those machines
+- Every machine with a public address runs an edge check every 10 s, a step of `tend` on its own timer, pinging each peer's public address
+- 3 failures in a row take the environment's edge lock in the store
+- Where the vendor holds a free movable address, as DigitalOcean's reserved IPs within a datacenter, records name it and a peer takes it over
+- Elsewhere the dead machine's records leave every host in one batch call, and 3 passes in a row return them
+- Host's last record never leaves, so a partitioned checker lowers capacity and serves no error
+- Machine leaving by plan has its records withdrawn and its connections drained first
+- Clients move to another address only after a failed connect or from IPv6 to IPv4, so a dead machine stalls new connections until it leaves
+- That window is 30 s of detection and the record TTL, or the reassignment under a reserved IP, which `plan` states, with no nearest region
+- Host stating `ca` binds TLS options of `RequireAndVerifyClientCert` with that CA to itself alone, and `passTLSClientCert` hands an HTTP app the certificate
+- `{ tcp }` route is a TCP router by `HostSNI`, passing TLS through to its process where it states `ca`, else ending TLS at the proxy
+- Process behind a passed-through route receives its host's certificate, key, and CA as files its app record names
+- Under `'cluster'` these are Gateway listeners with frontend validation by `caCertificateRefs`, and `TLSRoute` in `Passthrough` or `Terminate`
+
+Under `cloudflare.tunnel()`:
+- Its zone is Cloudflare's, and another zone vendor's is refused at check
+- Each host it serves is a proxied CNAME to `<tunnel>.cfargotunnel.com`, of one remotely managed tunnel per environment, its token in the secret store
+- Under `'machine'` a `cloudflared` container runs beside the proxy on up to 25 machines, chosen in the replica spread order and recorded
+- Under `'cluster'` `cloudflared` is a Deployment of up to 25 replicas spread over the location label and hostname
+- Cloudflare holds 25 active replicas per tunnel and 1,000 tunnels per account
+- Each connector's one ingress rule is a catch-all to its proxy's plain HTTP entrypoint, the Gateway's Service under `'cluster'`
+- Cloudflare forwards each request to the geographically closest connector and retries another when that connection fails
+- Connectors dial out on port 7844, so a machine with no public address carries one as any other
+- Each host takes one Cache Rule, edge TTL `bypass_by_default` and browser TTL from the origin
+- Every such host shares Cloudflare's proxy and its failures, which `plan` states once per zone
+- Cloudflare ends WebSockets when it restarts its servers
+- Self-hosted form takes a route stating `ca`, since Cloudflare verifies a customer's own CA on Enterprise alone, five per account
+- Self-hosted form takes a `{ tcp }` route, since Spectrum TCP is an Enterprise add-on and a Tunnel carries TCP only to a client running `cloudflared`
+- Self-hosted form takes a name of more than one label, since Universal SSL covers apex and first-level names alone
+- Self-hosted form takes a `timeout` past 125 s, since Cloudflare answers 524 there
+- Self-hosted form takes a host of a self-hosted bucket's objects, since bodies stop at 100 MB and the terms reserve large files to paid products
+
+Moving between the forms:
+- To the Tunnel, connectors register first, a probe host passes, then each host's records become its CNAME in one batch call
+- Leaving the Tunnel, certificates are ordered and 443 opens first, then each CNAME becomes records in one batch call
+- Leaving path keeps serving one hour, past twice either TTL, so no request fails and only connections open on it end
+
+Certificates of self-hosted hosts are the engine's, never a proxy's:
 - Engine orders one certificate per name by ACME DNS-01 once, through `instant-acme`, holds it in the store, and writes it to every proxy
-- Proxies ordering their own fail: two Traefik instances under HTTP-01 got one certificate and one 403
+- Proxies ordering their own fail: 2 Traefik instances under HTTP-01 got one certificate and one 403
 - Let's Encrypt allows 5 certificates per exact name set a week from any account, and exempts renewals ACME Renewal Information names
 - Renewal is a step of `tend`'s system timer on an environment's machines, inside the window ACME Renewal Information gives
 - Renewals take their environment unit's lock in the store, so one machine renews, and write the certificate to every proxy
@@ -2714,95 +2937,103 @@ Certificates under records are the engine's, never a proxy's:
 
 ## [16]-[MACHINES_AND_CLUSTER]
 
-A machine is a Linux computer an environment places things on, rented from a vendor or owned, and a cluster is K3s over the machines of one environment.
+Every machine is a Linux computer an environment places things on, rented from a vendor or owned, and a cluster is K3s over the machines of one environment.
 
 ### [16.1]-[MACHINES]
 
 `machine(name, capacity)` holds `id` and `capacity`, the vendor value or `ssh` value its builder takes second:
-- A rented machine is created and destroyed through its vendor's provider, and an owned one is reached by `ssh({ host, user })`
-- A machine holds capacity alone and names no service, and everything on it beyond its baseline is a container or a declared daemon
-- A machine sits in one environment, so one reverse proxy instance holds its ports 80 and 443, and a daemon's name holds one environment
-- Check refuses a machine in two environments as `Duplicate` of `machine:<name>` by the backend alone
+- Rented machines are created and destroyed through their vendor's provider, and an owned one is reached by `ssh({ host, user })`
+- Machines hold capacity alone and name no service, and everything on one beyond its baseline is a container or a declared daemon
+- Machine sits in one environment, so one reverse proxy instance holds its published ports, and a daemon's name holds one environment
+- Check refuses a machine in more than one environment as `Duplicate` of `machine:<name>` by the backend alone
 - Ten machines of unrelated purposes are ten machine values and an environment per purpose, since an environment groups machines with choices of form
 - Swapping a machine edits one value, and each language's compiler checks that a machine named by `on` exists
 
-A machine's location is its vendor value's region, and its jurisdiction is the mapping of that region its vendor's file in `providers` holds:
-- An environment whose machines share one jurisdiction holds every store, backup bucket, hosted form, mail region, and tried restore in it
+Location of a machine is its vendor value's region, and its jurisdiction is the mapping of that region its vendor's file in `providers` holds:
+- Environments whose machines share one jurisdiction hold every store, backup bucket, hosted form, mail region, and tried restore in it
 - R2 buckets of such an environment take that jurisdiction, and a vendor with no guarantee there is refused by name
-- An environment spanning jurisdictions derives none, which its plan states
-- A tried restore runs on an expiring machine of the environment's machine vendor in its location, sized from the backup
+- Environments spanning jurisdictions derive none, which their plan states
+- Tried restores run on an expiring machine of the environment's machine vendor in its location, sized from the backup
 - With owned machines alone, a tried restore runs on the one with most room, listed as shared
 - Residency for a tenant is a second environment
 
 ### [16.2]-[ACCESS]
 
-A rented machine runs Debian 13 and is reached as `root`:
-- Its firewall is a resource of its vendor's provider opening ports 22, 80, and 443, with 80 and 443 closed where its zone serves through a Tunnel
+Rented machine runs Debian 13 and is reached as `root`, or as a named user on Azure and Google Cloud:
+- Its firewall is a resource of its vendor's provider opening port 22, and 443 and each `{ tcp }` route's port where the machine serves a self-hosted host
 - Cloud-init installs the access key, a host key the engine generated, and `sudo`, at its first boot alone
+- Azure's Debian 13 image runs cloud-init beside `waagent`, takes the cloud-config as `custom_data` of at most 64 KB, and refuses `root` as its admin
+- Google Cloud's Debian 13 image runs Google's guest agent and no cloud-init, and takes the access key as `ssh-keys` metadata for a named user
 - Every vendor machine resource holds its first-boot fields (`user_data`, `ssh_keys`) under `ignore_changes`
-- A key changed later is a marked file of the baseline
+- Keys changed later are a marked file of the baseline
 - DigitalOcean's provider sets `ForceNew` on `user_data` and `ssh_keys` of `digitalocean_droplet`, so a change replaces a Droplet with its volume
 - AWS restarts an instance on such a change, OVHcloud wipes its disk, and Vultr ignores it
 
-An owned machine is reached as its stated `user`, `root` where absent:
+Owned machines are reached as their stated `user`, `root` where absent:
 - That user holds passwordless sudo, since the baseline writes system units
 - Every root step and every file runs through `sudo -n` on an exec channel, for `root` and a sudo user alike
 - Its SSH key sits in the secret store by machine name
 
 Host keys are kept in the store's record of each machine:
-- A rented machine's host key is an Ed25519 key the engine generates and cloud-init writes, its public half kept in that record
-- An owned machine's host key is learned at its first `apply` and kept there, and a changed key is refused by name
+- Host key of a rented machine is an Ed25519 key the engine generates and cloud-init writes, its public half kept in that record
+- Google's guest agent writes its own host keys at first boot and publishes each public half as guest attribute `hostkeys/<type>`
+- On Google Cloud the engine reads `hostkeys/ssh-ed25519` by API, or a `startup-script`, which runs at every boot, writes the engine's key
+- Host key of an owned machine is learned at its first `apply` and kept there, and a changed key is refused by name
 - Each is compared by key data, never by `PublicKey` equality, which takes a `.pub` file's comment so a key from a file never equals the wire's
 
 One SSH connection per machine holds everything the engine does there:
 - It holds the baseline, supervisor files, the registry tunnel, the Git endpoint, and each build
 - Docker's API runs through `docker system dial-stdio` on an exec channel per request
-- A file reaches a machine on an exec channel's standard input, by `install -D -m <mode> /dev/stdin <path>.tmp` and `Channel::eof` after its bytes
+- Each file reaches a machine on an exec channel's standard input, by `install -D -m <mode> /dev/stdin <path>.tmp` and `Channel::eof` after its bytes
 - That file is renamed into place by `mv -f`, each step through `sudo -n` where the file needs root, and `russh-sftp` does not enter
 
 ### [16.3]-[BASELINE]
 
-A machine holds a fixed baseline, and nothing else is managed on its host:
-- Under `'machine'`: Docker Engine, Git, the join to the backend's tailnet, the `tend` system timer, and the daemon units the engine writes
-- Under `'cluster'`: K3s and its cluster baseline in place of Docker Engine, with the same tailnet join, `tend` timer, and daemon units
+Every machine holds a fixed baseline, and nothing else is managed on its host:
+- Under `'machine'`: Docker Engine, Git, the store filesystem, the join to the backend's tailnet, the `tend` system timer, and the daemon units the engine writes
+- Under `'cluster'`: K3s and its cluster baseline in place of Docker Engine, with the same store filesystem, tailnet join, `tend` timer, and daemon units
 - One converge path over SSH brings a rented and an owned machine to that baseline, so it rises with each release of this product
 - No configuration tool is written anew, and no general package or file management exists
 
 Each step of the baseline:
 - Docker Engine is installed by Docker's own convenience script, fetched at a pinned commit with its hash checked, run at the pinned Engine release
 - Kamal, Coolify, Dokploy, and Uncloud install Docker by the same script
-- The step runs only where Docker is absent, its release unread, or older than the pin, so a newer Docker stays
-- A user other than `root` joins group `docker`, and the engine opens a new SSH connection after it, since a session keeps the groups it began with
+- Docker step runs only where Docker is absent, its release unread, or older than the pin, so a newer Docker stays
+- Users other than `root` join group `docker`, and the engine opens a new SSH connection after it, since a session keeps the groups it began with
 - Git comes from the machine's own `apt-get` or `dnf`, which Docker's script serves, since Docker's builder fetches a build's input with Git
-- The tailnet join is `tailscaled` in kernel TUN mode, since a machine advertises its container ranges, which userspace mode cannot route
-- The `tend` timer runs the engine's own Linux binary, which the deploying computer copies to the machine over SSH
+- Store filesystem's unit attaches its file to a loop device and mounts it before Docker or K3s starts
+- `xfsprogs` comes from the machine's own `apt-get` or `dnf`
+- Tailnet join is `tailscaled` in kernel TUN mode, since a machine advertises its container ranges, which userspace mode cannot route
+- `tend` timer runs the engine's own Linux binary, which the deploying computer copies to the machine over SSH
 
 ### [16.4]-[CLUSTER]
 
-A cluster is K3s that this product installs on an environment's declared machines:
-- Two environments never share a cluster, since a machine sits in one environment
+Every cluster is K3s that this product installs on an environment's declared machines:
+- Environments never share a cluster, since a machine sits in one environment
 - `'cluster'` over one machine is valid, since K3s runs every control plane component in one process
-- A K3s server needs 2 cores and 2 GB of memory, and an agent 512 MB
+- K3s servers need 2 cores and 2 GB of memory, and an agent 512 MB
 - Nodes run the containerd K3s packages, and no Docker setting applies to them
 
 Every cluster starts on embedded etcd with `--cluster-init`:
-- Its servers are the machines of the location holding most of its machines, three where that location holds three or more, else one
+- Its servers are the machines of the location holding most of its machines, 3 where that location holds 3 or more, else one
 - Every other machine joins as an agent
 - Servers are kept by name and changed one member at a time while quorum holds
 - K3s snapshots etcd to the environment's backup bucket by `--etcd-s3`, and the server token sits in the secret store
-- A lost quorum restores by `--cluster-reset --cluster-reset-restore-path`
+- Lost quorums restore by `--cluster-reset --cluster-reset-restore-path`
 - K3s states that embedded etcd servers belong in one location, and a snapshot restores only with its original token
 
 Parts a cluster holds beside K3s, each in the cluster baseline:
-- A storage class for volume claims
+- No storage class: each stateful instance's claim binds the `local` PersistentVolume of its project on its recorded node
 - One Gateway API implementation per environment, in place of K3s's bundled Traefik, whose Gateway provider is off
-- Each route's certificate is the one the engine orders by DNS-01, written as a Secret, so no certificate controller runs in a cluster
+- Each self-hosted host's certificate is the one the engine orders by DNS-01, written as a Secret, so no certificate controller runs in a cluster
 - K3s's `--embedded-registry`, with a mirror of a name no registry holds, since a node has no Docker daemon to build on or load into
 
 Images reach nodes with no registry stated:
-- The engine writes each image as an archive into `agent/images/` of up to two nodes, and the embedded registry serves it to every other node
+- Engine writes each image as an archive into `agent/images/` of up to 2 nodes, and the embedded registry serves it to every other node
 - Every image a kept release names is kept as an archive by digest in the environment's backup bucket
-- The engine writes an image from that archive to a node whenever no node holds it
+- Engine writes an image from that archive to a node whenever no node holds it
+- Signed pull of a row's image is a Secret of type `kubernetes.io/dockerconfigjson` holding its host's entry, named by that workload's `imagePullSecrets`
+- Catalog workloads name no pull Secret, and K3s's embedded registry serves a signed image to other nodes with no credential
 
 ### [16.5]-[WORKLOADS]
 
@@ -2815,15 +3046,15 @@ What each thing becomes under `'cluster'`:
 |  [03]   | Any other container                                            | Pod with no controller, `restartPolicy` from its `keep.restart` |
 |  [04]   | Part instance                                                  | Its member's `cluster` form                                     |
 |  [05]   | `once` task                                                    | One Job with no retry of its own                                |
-|  [06]   | Daemon                                                         | systemd unit on its node, written over SSH, every field honored |
+|  [06]   | Daemon                                                         | Node's systemd unit, written over SSH, every field honored      |
 
-- A Pod with no controller keeps its identity, start, attempts, deadline, and last state in the engine's record
+- Pods with no controller keep their identity, start, attempts, deadline, and last state in the engine's record
 - `tend` runs on every node and deletes a Pod past its deadline or whose `restartCount` reached `attempts`
 - `tend` removes an ephemeral Pod at its session's end
 - Renewal of an expiring Pod counts bytes it received from any address but its node's, read from conntrack accounting
 - `stop.signal` sets `lifecycle.stopSignal` with `os.name: linux` on every Pod, with `ContainerStopSignals` on at the API server and every node
-- A daemon stays a systemd unit, since it has a command and no image and a K3s node runs systemd
-- A daemon a `place` row places runs on each node that row names, and one no row places runs on every node, nodes joining later included
+- Daemons stay a systemd unit, since each has a command and no image and a K3s node runs systemd
+- Daemons a `place` row places run on each node that row names, and one no row places runs on every node, nodes joining later included
 - Cluster objects are the cluster driver's record, written by server-side apply under one field manager, with labels
 - No consumer meets the cluster's container runtime, and app rows never name the cluster
 
@@ -2921,25 +3152,26 @@ Lima alone runs the Mac's guest `zirbana`, with no `docker` client on the Mac an
 
 Engine's guest file states:
 
-| [INDEX] | [FIELD]         | [VALUE]                                                                                                                              |
-| :-----: | :-------------- | :----------------------------------------------------------------------------------------------------------------------------------- |
-|  [01]   | `vmType`        | `vz`                                                                                                                                 |
-|  [02]   | `base`          | Lima's own `template:_images/debian-13`: Debian 13 `genericcloud` for both architectures at its digests, and its SSH-delay provision |
-|  [03]   | `cpus`          | `cpus` of `docker`, else every processor of the Mac                                                                                  |
-|  [04]   | `memory`        | `memory` of `docker`, else half the Mac's, in bytes rounded down to a whole MiB, 1 MiB at least                                      |
-|  [05]   | Disk            | Lima's 100 GiB                                                                                                                       |
-|  [06]   | Mounts          | None                                                                                                                                 |
-|  [07]   | `containerd`    | Off for system and user                                                                                                              |
-|  [08]   | `param.release` | `29.10.1`, the pinned Docker Engine release                                                                                          |
-|  [09]   | `provision`     | Install script as `data` at `/usr/local/lib/zirbana/install.sh`, and a `system` script                                               |
-|  [10]   | `docker.socket` | `SocketUser` of the guest's user, by a `yq` provision                                                                                |
-|  [11]   | `portForwards`  | `/var/run/docker.sock` to `{{.Dir}}/sock/docker.sock` of the guest's folder                                                          |
-|  [12]   | `hostResolver`  | `host.docker.internal` as `host.lima.internal`                                                                                       |
-|  [13]   | Rosetta         | Off, with no handler for an amd64 program                                                                                            |
+| [INDEX] | [FIELD]         | [VALUE]                                                                                         |
+| :-----: | :-------------- | :---------------------------------------------------------------------------------------------- |
+|  [01]   | `vmType`        | `vz`                                                                                            |
+|  [02]   | `base`          | Lima's own `template:_images/debian-13`                                                         |
+|  [03]   | `cpus`          | `cpus` of `docker`, else every processor of the Mac                                             |
+|  [04]   | `memory`        | `memory` of `docker`, else half the Mac's, in bytes rounded down to a whole MiB, 1 MiB at least |
+|  [05]   | Disk            | Lima's 100 GiB                                                                                  |
+|  [06]   | Mounts          | None                                                                                            |
+|  [07]   | `containerd`    | Off for system and user                                                                         |
+|  [08]   | `param.release` | `29.10.1`, the pinned Docker Engine release                                                     |
+|  [09]   | `provision`     | Install script as `data` at `/usr/local/lib/zirbana/install.sh`, and a `system` script          |
+|  [10]   | `docker.socket` | `SocketUser` of the guest's user, by a `yq` provision                                           |
+|  [11]   | `portForwards`  | `/var/run/docker.sock` to `{{.Dir}}/sock/docker.sock` of the guest's folder                     |
+|  [12]   | `hostResolver`  | `host.docker.internal` as `host.lima.internal`                                                  |
+|  [13]   | Rosetta         | Off, with no handler for an amd64 program                                                       |
 
+- Lima's `template:_images/debian-13` is Debian 13 `genericcloud` for both architectures at its digests, and its SSH-delay provision
 - `system` script runs on each boot, exits where `dpkg-query` reports `docker-ce` at `5:<release>-*`, and else runs the install script
 - That install raises Docker in place with its volumes and images, and every release Docker's repository holds for Debian 13 serves the engine's API
-- Apple's Virtualization framework refuses memory that is no multiple of 1 MiB, and Lima passes the file's bytes as stated
+- Apple's Virtualization framework refuses memory not divisible by 1 MiB, and Lima passes the file's bytes as stated
 - Stated `cpus` or `memory` reaches the file as stated whatever the Mac holds, since neither Lima nor the planner knows Apple's limits
 - Each guest Apple refuses fails its command with Lima's error and stays stopped
 - Guest of 2 CPUs and 2 GiB links no Rust or .NET build, and no row of the model mounts a host folder
@@ -2947,10 +3179,10 @@ Engine's guest file states:
 - Lima registers Rosetta's handler only where `vmOpts.vz.rosetta` enables it, and the file installs no emulator
 - Each amd64 program in the guest so exits 255 with `exec format error`
 
-With no `start` in `docker` of `local`, the first command of each boot that needs Docker starts the guest: `limactl start --name zirbana --tty=false -` with the engine's file on standard input where no guest was made, and `limactl start --tty=false zirbana` where it is stopped or Lima lists it `Broken`. `limactl start` returns once the guest is ready, leaves its host agent running, and first recovers from the stale host agent and orphaned driver an unclean end leaves. Command that needs no Docker leaves a guest that does not run as it finds it, an edit of its file included. Nothing stops the guest but a restart of the Mac or a stated act, since a guest stopped after each command stops every stable container with it.
+With no `start` in `docker` of `local`, the first command of each boot that needs Docker starts the guest: `limactl start --name zirbana --tty=false -` with the engine's file on standard input where no guest was made, and `limactl start --tty=false zirbana` where it is stopped or Lima lists it `Broken`. `limactl start` returns once the guest is ready, leaves its host agent running, and first recovers from the stale host agent and orphaned driver an unclean end leaves. Lima lists a guest `Broken` whenever `ha.pid` names a live process other than its host agent, and `limactl start` recovers it only where `ha.sock` refuses a connection: with no `ha.sock` beside a reused PID it exits 1, and the command fails with Lima's error. Command that needs no Docker leaves a guest that does not run as it finds it, an edit of its file included. Nothing stops the guest but a restart of the Mac or a stated act, since a guest stopped after each command stops every stable container with it.
 
 - Command that acts on the guest holds an exclusive lock on `lima/start.lock` of the engine's folder through `File::lock` on a blocking task
-- Second command waits on that lock and wakes at its release, since two `limactl start` of one guest at once fail one start and stall the other
+- Second command waits on that lock and wakes at its release, since `limactl start` run twice at once on one guest fails one start and stalls the other
 
 `start: 'login'` writes the launchd agent `zirbana.lima` in `gui/<uid>`:
 - It runs `<folder>/bin/limactl start --tty=false zirbana` with no `--foreground`, and a run that finds the guest running exits 0
@@ -2976,7 +3208,7 @@ Planned restart of the guest:
 Docker on a machine is reached through `docker system dial-stdio` on an exec channel of the machine's one `russh` connection, one channel per request, the one stream form to a machine's Docker. Tailscale SSH refuses a forwarded stream to `/var/run/docker.sock` as `AdministrativelyProhibited`, forwarding sockets under the user's home, `/tmp`, or `/run/user/<uid>` alone by a fixed path check no setting changes. `dial-stdio` is how Docker's CLI reaches a daemon over SSH, and it holds under OpenSSH's `AllowStreamLocalForwarding no`.
 
 - Connection reaches `(host, 22)` and authenticates within 30 seconds with `TCP_NODELAY`, offering the kept key's algorithm alone
-- Keepalive every 15 seconds ends it after three are missed
+- Keepalive every 15 seconds ends it after 3 are missed
 - It logs in as `root` where `ssh` states no `user`, and authenticates by the store's key
 - It compares the presented host key's key data with the store's, refusing another by both SHA-256 fingerprints, since Tailscale SSH accepts any key
 - Remote forward binds port 0 on the machine's `127.0.0.1`, the one bind Tailscale SSH allows
@@ -3013,14 +3245,15 @@ Docker objects are their own record, by the model Docker Compose proves, and no 
 
 Names:
 - Row's container is `zirbana.<backend>.<environment>.<name>`, since one daemon holds one container per name
-- Two backends can each declare one name
+- Separate backends can each declare one name
 - It joins the bridge network `zirbana.<backend>.<environment>` under its row name as alias, both in its body as `NetworkMode` and `EndpointsConfig`
 - Project holds one network, wanted while one wanted container joins it, so an empty backend leaves nothing in Docker
 - Telemetry's instance holds a network of its own beside its project's
 - Part's volume takes its container's name
 - Derived instance whose container name equals a declared container's, its PgBouncer's `<instance>-pgbouncer` among them, is refused at planning
 - That refusal is `Duplicate` of that name, naming the container and the instance, as a declared `postgres` or `valkey-cache` takes a derived name
-- Recreating a volume loses its data, so the engine never recreates one, and a network's configuration is its name and driver, which the engine fixes
+- Part's volume is a `local` volume binding its project's folder, so its data outlives the volume and leaves with the folder at `zirbana delete`
+- Engine never recreates a volume, and a network's configuration is its name and driver, which the engine fixes
 
 Development part's volume is a change of its own in the plan, made before its container, labelled `zirbana.project` and `zirbana.name` and never `zirbana.session`. Volume Docker makes for a mount holds no label, and the session's removal deletes every volume holding `zirbana.session`, where a development part's volume outlives its session.
 
@@ -3062,15 +3295,27 @@ Images in the hash:
 - Row's image is hashed as its row writes it
 - Member image is hashed as the `sha256:<digest>` text it is created from, naming no repository
 - App image is hashed as the `sha256:<digest>` its store names it by, naming no registry or port
-- One image pulled from either repository or built here so hashes alike, where two repositories in the text give it two hashes
+- One image pulled from either repository or built here so hashes alike, where a repository in the text gives it a separate hash per repository
 
 ### [17.8]-[PLAN]
 
 `plan`, `tend`, and the session process read Docker by listing and watch no event stream, since the engine is no resident watcher and each reader runs at a moment of its own:
 - `plan` lists and inspects every container labelled with its project's `zirbana.project`
 - It lists every container named under `zirbana.<backend>.<environment>.` with no label filter, the volumes under that prefix, and every network
-- Wanted digest is a pin's own digest, or for a reference by tag the digest `inspect_registry_image` resolves at `plan`
-- Pin by digest needs no registry call, and a tag moves with its name unchanged
+- Wanted digest is a pin's own digest, or for a reference by tag the `Docker-Content-Digest` its registry read answers at `plan`
+- Catalog pin needs no registry call, and a tag moves with its name unchanged
+- Each other reference a create needs pulled takes one registry read at `plan`, on the engine's own `hyper` client
+- Read opens with an anonymous `HEAD /v2/<name>/manifests/<reference>`, accepting the OCI and Docker index and manifest types
+- Answer 200 ends it, as Quay and MCR answer a public image
+- Answer 401 under a `Bearer` challenge sends a `GET` of its `realm` with its own `service` and `scope`
+- That token request answers a `token` or `access_token`, and the `HEAD` is sent again with it
+- Docker Hub, GHCR, and ECR Public so answer a public image in 3 requests, and Docker Hub counts no `HEAD`
+- Answer 401 or 403 to that token request or to the `HEAD`, or 401 under a `Basic` challenge, makes the read signed by its host
+- Signed read sends the host's credential as Basic to the token request, or to the `HEAD` itself under a `Basic` challenge
+- Its 200 plans the pull signed by that host, and the plan line names the host
+- Signed pull with no credential of its host held is `Unresolved`, naming the reference, the host, and `DOCKER_AUTH_CONFIG`
+- Signed read still refused, or a manifest answered 404, fails `plan` naming the reference and its registry
+- `http-auth` parses each challenge, and the read keeps no token past the plan
 - Tag whose registry `plan` cannot reach fails `plan` with the driver's error naming the reference, and with no `Refusal`
 - `Refusal` belongs to a relation a document breaks, and an unreachable registry breaks none
 
@@ -3105,6 +3350,10 @@ Removed container frees its name before a create takes it, and a volume exists b
 
 - Pull is skipped where the local image's id or `RepoDigests` holds the wanted digest
 - Else each route is tried in order, each registry of the image, then for a member image a local build
+- Signed route sends its host's credential as `X-Registry-Auth` in base64url with padding, since Docker reads unpadded text as no credential
+- Docker's API takes registry authentication from its client on each call, so no credential is written on a machine
+- Catalog pulls and the base pulls before a solve send no credential, so a revoked credential fails no catalog pull
+- Anonymous pulls count against each daemon's own address, so a machine added shares no account's limit
 - Image a route brings without the wanted digest fails as moved, since a create from a tag runs whatever image that tag names
 - That check finds a tag moved between `plan` and `apply`, and a member build reaching another digest than its pin fails as unreproduced
 - Create sends the wanted body under its name and uploads its files, then starts it where `start` is `'boot'` and holds it to its start gate
@@ -3232,7 +3481,7 @@ Every helper runs `sh -c 'end=$(($(date +%s)+$0)); until "$@"; do code=$?; [ $(d
 
 Engine starts the helper, waits on it with `condition=not-running`, reads its exit alone, and removes it by one call on every path out of its start, a failed start and a probed container that exits first among them:
 - It watches the probed container through `wait_container` beside the helper
-- Wait after a start Docker answered finds the helper running or exited and answers its code, so no order of the two holds
+- Wait after a start Docker answered finds the helper running or exited and answers its code, so no order of helper and probed container holds
 - `not-running` answers 0 at once only for a container never started
 - Helper with `AutoRemove` is gone once it exits, so a wait reaching Docker after it finds no container, and the engine removes it itself
 - Helper keeps retrying in the namespace of a removed container, so the probed container's exit ends the gate
@@ -3270,7 +3519,7 @@ Lifetime belongs to an instance, never to a category, so one catalog member serv
 |  [04]   | App release                            | Stable                           | Next release replaces it             |
 |  [05]   | Sandbox                                | Expiring, or stable              | Its time, or by hand                 |
 |  [06]   | Development part, telemetry of `local` | Ephemeral container, kept volume | Session end                          |
-|  [07]   | Fixture                                | Ephemeral                        | Scope end, or last connection closed |
+|  [07]   | Fixture                                | Ephemeral                        | Block end, or last connection closed |
 
 - `instance` takes no `lifetime`, and an instance's lifetime is the one the act that creates it gives
 - Part instance is stable, and removing a stateful row never deletes data
@@ -3296,7 +3545,7 @@ Create's deadline is now plus its time, and `planner` takes it as an argument, r
 
 What renews an expiring container under `renew: 'activity'`, both read with no agent inside the container:
 - Act through the engine: `connect`, `exec`, or `logs`
-- Traffic: the bytes it received over its networks, summed from a one-shot `stats`, exceeding its record's by more than 16 KiB between two sweeps
+- Traffic: the bytes it received over its networks, summed from a one-shot `stats`, exceeding its record's by more than 16 KiB between 2 sweeps
 - Renewal moves a deadline to the later of itself and now plus the stated time, Coder's rule as Coder's source states it
 - Renewal is written only when it moves the deadline by more than 5% of that time, which keeps writes few
 
@@ -3332,6 +3581,7 @@ Engine files sit in `~/.zirbana` under user scope and in `/var/lib/zirbana` unde
 |  [11]   | `lima/`, guest `zirbana`, `bin/limactl` | Lima's home and program on a Mac                                  |
 |  [12]   | `lib/install.sh`                        | Docker's pinned install script, which the guest's file provisions |
 |  [13]   | `readings/<key>`                        | Reading of a base's closure, under the key of its files and image |
+|  [14]   | `roots/<digest>`                        | Path of a definition root that app files were written from        |
 
 Lima's home sets a limit on the user's home:
 - Planning refuses a Mac home whose resolved path passes 55 bytes, where a command acts on the guest
@@ -3368,8 +3618,8 @@ Folders and domains:
 - Property list of a daemon whose `start` is `'manual'` sits in the engine's `daemons` folder, which no domain loads at login or boot
 - `start: 'boot'` of a user-scope daemon is refused on Linux as on a Mac, and the engine turns on no lingering
 - Lingering starts every user unit under `default.target` at boot with no session open, which makes each `'login'` daemon a boot daemon
-- systemd of a scope is read only where its manager runs: `/run/systemd/system` and `/run/user/<uid>/systemd/private` mark each
-- launchd's `system` domain is read only where a system-scope file is held or a system-scope daemon is wanted
+- Each scope's systemd is read only where its manager runs: `/run/systemd/system` and `/run/user/<uid>/systemd/private` mark each
+- `system` domain of launchd is read only where a system-scope file is held or a system-scope daemon is wanted
 
 ### [19.3]-[DAEMON_FILES]
 
@@ -3393,11 +3643,13 @@ Refusals, each naming the daemon, the field, and the supervisor or the rule:
 - `files` above the user manager's hard limit under user scope on systemd is refused, since such a unit fails at start
 - Cycle of `after` is refused at check
 - Program a supervisor would refuse or read as another is refused at `command[0]` as `Refusal::Value` under `Rule::Program`
-  - A name with no `/` opens with none of `-`, `@`, `:`, `|`, `+`, and `!`, which systemd strips as prefixes, and is none of `.`, `..`, and `;`
-  - A path opens with `/` and ends in none of `/`, `/.`, and `/..`, since systemd runs no relative path
+  - Names with no `/` open with none of `-`, `@`, `:`, `|`, `+`, and `!`, which systemd strips as prefixes, and are none of `.`, `..`, and `;`
+  - Paths open with `/` and end in none of `/`, `/.`, and `/..`, since systemd runs no relative path
   - Neither holds a control character, a quote, `\`, `*`, `?`, or `[`, a name past 255 bytes, or more than 1023 bytes, the path limit of macOS
 - `cwd` other than a path from `/` with no `..` name inside the same lengths is refused at `cwd` under `Rule::WorkingDirectory`
-  - systemd reads an empty `WorkingDirectory=` as its default and fails a unit whose folder is relative or holds `..`
+  - Empty `WorkingDirectory=` reads as systemd's default, and systemd fails a unit whose folder is relative or holds `..`
+- `cwd` under `~/Documents`, `~/Desktop`, or `~/Downloads` is refused at `cwd` under `Rule::WorkingDirectory` on a Mac
+  - Such a job starts and launchd opens its log there, and TCC refuses the daemon's reads under those folders with `EPERM`
 - Unqualified program that differs from its uploaded file's base name is refused at check as `Unhonored`, naming the program and `binary`
 - Unqualified program its host holds nowhere along the daemon `PATH` is refused at planning as `Refusal::Unresolved`, naming daemon, program, and host
 
@@ -3410,12 +3662,13 @@ Programs and their path:
 - Plan writes it as the first folder of that `PATH` holding an executable file of its name
 - Uploaded `binary` keeps its file's base name, and its program is written as `daemons/<name>/<file>` of its scope's engine folder
 - `binary: file(...)` is copied there at mode 0755, since a unit cannot point into a project's packages, and a removal takes `daemons/<name>`
+- With SELinux enforcing, as on Fedora and AlmaLinux, systemd refuses a system unit that program, labelled `var_lib_t`, at step `EXEC` with `Permission denied`
 - Uploaded copy whose SHA-256 differs from its source is stale, and a stale copy reloads its daemon
 
 Variables and defaults:
 - Daemon's variables reach it in a file of mode 0600: its property list on launchd, and `daemons/<name>.env` on systemd
 - Unit holds no variable and is written at 0644, and systemd's `LoadCredential=` is not used, since launchd has no credential store
-- launchctl's rule of no group or world write permits mode 0600
+- Rule of no group or world write in launchctl permits mode 0600
 - `env` is text alone, and a daemon holds no secret of this product: a program that needs a token reads its own
 - Stated `PATH` replaces the default
 - `env`, `cwd`, and `user` stay absent through the resolver, and the file writers set default `PATH`, the scope's engine folder, and no user key
@@ -3446,10 +3699,10 @@ Text in a unit is quoted by where systemd reads it:
 |  [06]   | Path or user directive                                 | `%` doubled, and a line break refused |
 
 - Safe set is `A-Z a-z 0-9 _ . / : @ + , = -`
-- systemd ends a unit's line at a line break and at a carriage return, and keeps both raw inside a double-quoted value
+- Line breaks and carriage returns end a unit's line in systemd, which keeps both raw inside a double-quoted value
 - Each `ExecStart=` opens with `:`, systemd's own switch against variable substitution, so a `$` reaches the program as written, as under launchd
-- systemd still expands `%` in a command line, and reads the `:` ahead of a quoted program
-- systemd expands specifiers in a path directive and a user directive
+- `%` in a command line still expands under systemd, and systemd reads the `:` ahead of a quoted program
+- Specifiers in a path directive and a user directive expand under systemd
 
 ### [19.4]-[CHANGES]
 
@@ -3461,11 +3714,11 @@ Daemons hold no hash of their spec. The engine renders each wanted file, compare
 - Daemon whose uploaded copy is stale reads as holding none of its files
 
 Status of a job:
-- launchd: `launchctl list <label>`, where exit 113 is not loaded, `"PID" = n;` running, and `"LastExitStatus" = n;` a raw wait status
+- On launchd: `launchctl list <label>`, where exit 113 is not loaded, `"PID" = n;` running, and `"LastExitStatus" = n;` a raw wait status
 - Wait status `n` holds exit code `n >> 8` and signal `n & 0x7f`, and `print` is no stable interface where `list` prints a stable dictionary
-- systemd: `systemctl show` of `MainPID`, `ExecMainCode`, `ExecMainStatus`, `NeedDaemonReload`, and `DropInPaths`
+- On systemd: `systemctl show` of `MainPID`, `ExecMainCode`, `ExecMainStatus`, `NeedDaemonReload`, and `DropInPaths`
 - Main process is running, code 1 an exit of `ExecMainStatus`, codes 2 and 3 a signal of it, and code 0 with no process not loaded
-- systemd collects an unreferenced unit that exited 0 into the state of one never started
+- Unreferenced units that exited 0 are collected by systemd into the state of one never started
 - `LoadState`, `ActiveState`, `SubState`, and `Result` decide nothing those properties do not
 - Any other exit, code, or output with neither key fails the reading, naming the label, the exit, and the output
 
@@ -3515,9 +3768,9 @@ Steps on systemd:
 - `tend` rotates the file once its length passes the limit `logs: { maxSize }` states, on Linux as on a Mac
 - Rotation moves `.3` to `.1` each up one, copies the file to `.1`, and truncates it in place, keeping four rotated files
 - What a daemon writes between the copy's end and the truncation is lost, as `logrotate` states of `copytruncate`
-- launchd and systemd each open the file once, before exec and with `O_APPEND`, so a rename would leave the daemon writing to the old file
+- Both launchd and systemd open the file once, before exec and with `O_APPEND`, so a rename would leave the daemon writing to the old file
 - Truncated file takes the next write at its start
-- journald caps a whole journal and no single unit, so a per-daemon limit holds on both supervisors only as a file
+- Caps of journald cover a whole journal and no single unit, so a per-daemon limit holds on both supervisors only as a file
 - Document holding `logs: { max }` is refused as an unknown field
 
 Each log limit is written into its daemon's own supervisor file and read there alone:
@@ -3560,7 +3813,7 @@ Install by `apply` of `local` and by `up`:
 - Timer loads where unloaded, and reloads where loaded with a file of other bytes or none
 - Where no supervisor of its scope runs, as on a Linux computer with no user manager, its files are written and nothing is loaded
 - Where no supervisor runs, every command sweeps its folder before it acts
-- Sweep that finds its engine folder gone boots out its own job
+- Sweep that finds its engine folder gone boots out its own job as its last act, since launchd ends it by `SIGTERM` before `launchctl bootout` returns
 - Machine's baseline installs the system timer the same way
 
 On systemd the driver loads a change whose files hold a `.timer` by `daemon-reload` and `enable --now` of the timer, reloads it by `daemon-reload` and `restart` of the timer, and removes it by `disable --now` of the timer. It never enables or restarts the `.service` a timer starts, since `systemctl enable` of a unit with no `[Install]` exits 0 with a notice, so steps on the service run one sweep and leave the timer inactive.
@@ -3569,6 +3822,7 @@ Each sweep trims the engine folder first, whatever Docker answers:
 - It removes each `engine/<version>` whose copy no file under `zirbana.` in the supervisor folder or the `daemons` folder names
 - It rotates each daemon's `logs/<name>.log` past the limit its supervisor file holds
 - It removes `logs/<name>.log` and its `.1` to `.4` once no file of its scope's supervisor folders names `<name>`
+- It removes each `roots/` entry whose path no longer exists
 - Removal of a daemon deletes only supervisor files and no peer removes a log, so the sweep is the one reader of both
 - Computer whose Docker does not run still has its logs rotated and its old copies removed
 
@@ -3586,7 +3840,7 @@ It then reads Docker at the engine's endpoint:
 After its removals a sweep removes each file of `deadlines/` whose container ID no expiring container it keeps holds:
 - File of a container this sweep removes goes in the same sweep
 - File earlier than its container's label stays in force, since a recreate writes the deadline then in force as its label
-- A file is named by its container's ID, so a later container of the same name never takes an old deadline
+- Files are named by their container's ID, so a later container of the same name never takes an old deadline
 
 ## [20]-[LOCAL_DEVELOPMENT]
 
@@ -3628,6 +3882,7 @@ People reach a part by its port, and a saved client fails on a replaced port unt
 - It runs its command in the engine's process group, so a terminal's `INT` reaches both, and it passes `TERM` on to the command
 - It waits on the command before it releases its hold
 - It exits with its command's status, 128 and the signal's number for a command a signal ends, and the engine's own where no command started
+- It ends when its command ends, as `ssh` and a shell do, whatever a background descendant of the command still holds
 - Engine sets no `port` for that process, since a process states its own port
 - On a machine `exec` waits on its `ssh` session, and on an instance or a container on the act that runs the command there
 
@@ -3639,6 +3894,7 @@ People reach a part by its port, and a saved client fails on a replaced port unt
 - Records go through the engine's own OTLP encoder to the Collector `local` publishes on `127.0.0.1`
 - Process under `exec` writes to a terminal no Collector reads, so `exec` is the one reader that can export its lines
 - One pseudo-terminal for all streams merges them and echoes typed input, where one each keeps them apart
+- Both relays end when the command ends, so a background descendant holding a pseudo-terminal keeps no `exec` open
 
 ### [20.3]-[DEVELOPMENT_PARTS]
 
@@ -3652,6 +3908,7 @@ Reaching a part:
 - Node resolves `localhost` to `::1` first, and the guest of a Mac forwards IPv4 alone
 - Container of `local` reaches a part at its network alias and container port
 - Port is published on `127.0.0.1` alone, since a port published on every interface opens on the Mac's LAN and a Mac reaches no container address
+- Object storage publishes no port: `up` and `exec` start the reverse proxy member's container beside it, publishing the loopback port `ENDPOINT` names
 
 Each part's loopback port is drawn the first time it is published and kept for as long as it is free:
 - Store draws it on this computer before the part's first create, by binding `127.0.0.1:0` and releasing it
@@ -3742,6 +3999,7 @@ Waits:
 - `attach` creates objects only after its answer, so no object made under the new hold is listed by the old removal
 - Ryuk instead refuses the connection and filters objects by creation time, and a refused hold outlasts the 5 seconds `attach` retries
 - Waits run on the monotonic clock: `Counts` takes `std::time::Instant`, and `serve` sleeps until `tokio::time::Instant::from_std` of it
+- That clock is `CLOCK_UPTIME_RAW` on a Mac and `CLOCK_MONOTONIC` on Linux, and both stop while the computer sleeps, so neither wait counts time asleep
 - Wall clock that steps would end or stretch the waits, and jiff's `Timestamp::now` reads `SystemTime`, which is not monotonic
 - `Counts::next` gives the earliest instant a label falls due or the process falls idle, or none while every label is held or removing
 - `serve` waits on the listener, each connection, each removal's end, and a sleep until that instant, reading it again after every event
@@ -3757,20 +4015,35 @@ Removal:
 
 ## [21]-[TESTS_AND_FIXTURES]
 
-A fixture is a part value started for one scope of test code, by the engine, in every language a test is written in. The engine does the work a container library does once for every language, so no second container library enters a project.
+Fixture is a part value started for one block of test code, by the engine, in every language a test is written in. The engine does the work a container library does once for every language, so no second container library enters a project.
 
 ### [21.1]-[FIXTURES]
 
-- A fixture is the part value an app declares, started from its member's catalog image with that member's extensions and settings
-- A tested server equals a deployed one, a fixture server's durability settings aside
-- Fixtures are ephemeral: the engine starts one for a scope of test code and removes it at that scope's end, and no state unit knows it
-- A test in any language takes a fixture by key as `fixtures.<key>` of its app's file, the declared part value
-- A test starts a fixture without running the definition, and a bare part value (`fixture(postgres())`) needs no definition either
+- Every fixture is the part value an app declares, started from its member's catalog image with that member's extensions and settings
+- Tested servers equal deployed ones, a fixture server's durability settings aside
+- Fixtures are ephemeral: the engine starts one at its line and removes it at the end of the block that binds it, and no state unit knows it
+- Test in any language takes a fixture by key as `fixtures.<key>` of its app's file, the declared part value with its `structure` folder from the definition root
+- Tests start a fixture without running the definition, and a bare part value (`fixture(postgres())`) needs no definition either
 - Tests never reach a development or deployed instance
 - `fixture` and the engine that starts it arrive with `zirbana` as a development dependency of each language, the crate `zirbana` for Rust
-- `instance: 'shared'`, the default, takes a share on a server the run shares, and `instance: 'own'` gives a container per scope
-- A fixture's credentials are generated, returned, and never kept
-- An identity request takes no fixture, refused naming its category
+- `instance: 'shared'`, the default, takes a share on a server the run shares, and `instance: 'own'` gives a container per fixture
+- Fixture credentials are generated, returned, and never kept
+- Fixture reads its `structure` folder from the nearest recorded definition root above its test process's working folder
+- Under no recorded root it reads the folder from its working folder, the one base there, which serves a bare part value
+- Test runners start under the root: Node and pytest where a person runs them, Cargo at the package's root, `dotnet test` in `bin` or `artifacts`
+- Working folder alone fails `dotnet test` and pytest from the root, since a declaration's `structure` is read from its app's folder
+- No client sends a folder, no marker file exists, and no path of a computer enters an app's file, which each image build holds
+- Identity requests take no fixture, refused naming their category
+
+Scope:
+- Fixture's scope is the block holding its binding: `await using` in TypeScript and C#, `with` in Python, and a Rust binding dropped at its block's end
+- Its release runs when that block ends by return, failed assertion, or throw
+- Block is one test or part of one, so no fixture spans more than one test
+- Work tests share belongs to the engine and lasts the run: the server, and one template per distinct request holding its extensions and structure
+- What remains per test is a copy, 15 to 21 ms for a template of 40 tables and 13 MB, or an own server answering 0.8 s after its start
+- Module's `await using` releases once the module finishes evaluating, before any test of Vitest, `node:test`, or Bun runs, so module scope holds no fixture
+- One process holds one file under Vitest's `forks` pool and `node --test`, and every file under Bun, Deno, and Vitest's `threads` pool, so a process names no scope
+- No package holds a runner's fixture, hook, or plugin, and the `fixture` method of `attach` takes no scope
 
 Choice by what a test needs:
 
@@ -3779,73 +4052,82 @@ Choice by what a test needs:
 |  [01]   | Logic alone                              | No fixture                                    | Nothing                              |
 |  [02]   | SQL with no extension or server behavior | In-process engine (PGlite)                    | Outside this product                 |
 |  [03]   | Database on a production-like server     | One server per run, a fresh database per test | `fixture(part)`, the default         |
-|  [04]   | Control of a server process              | One container per scope                       | `fixture(part, { instance: 'own' })` |
+|  [04]   | Control of a server process              | One container per fixture                     | `fixture(part, { instance: 'own' })` |
 
 Row [04] serves a test that pauses a server or cuts its network, which needs a container no other test shares.
 
 ### [21.2]-[VALUES]
 
-A fixture hands test code its request's values, which a test passes where app code passes what `resources()` returns, in the form its language's types accept where app code takes its record:
+Every fixture hands test code its request's values, which a test passes where app code passes what `resources()` returns, in the form its language's types accept where app code takes its record:
 
 | [INDEX] | [LANGUAGE] | [FIXTURE_ANSWERS]                                                                                                          |
 | :-----: | :--------- | :------------------------------------------------------------------------------------------------------------------------- |
 |  [01]   | TypeScript | `fixture(fixtures.<key>)` answers an object the file's interface accepts by structure, released by `await using`           |
-|  [02]   | Python     | The record class `R` of the key's `Fixture[R]`, built from the values by keyword and yielded                               |
-|  [03]   | C#         | A map of `ZIRBANA_` names to values, which `UseSetting` passes to a test's host and `Resources.Load(IConfiguration)` reads |
-|  [04]   | Rust       | Each value by its property's name, from which a record's associated function `read` of `backend` builds it                 |
+|  [02]   | Python     | `with fixture(fixtures.<key>) as <key>` yields the key's record class `R` of `Fixture[R]`, built by keyword                |
+|  [03]   | C#         | `await using var` maps `ZIRBANA_` names to values, which `UseSetting` passes and `Resources.Load(IConfiguration)` reads    |
+|  [04]   | Rust       | `fixture(fixtures::<KEY>)` answers a guard that derefs to the `backend` record its pair's `read` built, released at `Drop` |
 
 - One type in every language fails where Python, C#, and Rust check a type by its name, and TypeScript checks a record by its structure
-- A protocol over `record: type[R]` yields the app's own class in `ty`, Pyright, and basedpyright
-- `Zirbana` compiles against no app's record, and two xUnit classes give their hosts two databases through `UseSetting`
-- A record of crate `zirbana` is no `backend::Db`, `set_var` is unsafe in edition 2024 and shared by a test binary's threads
-- A lookup keeps `backend` from `std` alone
+- Protocols over `record: type[R]` yield the app's own class in `ty`, Pyright, and basedpyright
+- `Zirbana` compiles against no app's record, and separate xUnit classes give their hosts separate databases through `UseSetting`
+- Records of crate `zirbana` are no `backend::Db`, `set_var` is unsafe in edition 2024 and shared by a test binary's threads
+- Lookups keep `backend` from `std` alone
+- `fixtures::<KEY>` of `backend` is a `Fixture<R>`, the pair of its request's document form and `R::read`, so crate `zirbana` builds the app's own record without naming it
+- `read` takes `&dyn Fn(&str) -> Option<String>`, since a constant holds no function pointer to a generic `impl Fn` parameter
+- `pub type Fixture<R>` names that pair, since spelled out it trips `clippy::type_complexity`
+- TypeScript's record carries `Symbol.asyncDispose` and stays assignable to the file's interface under `exactOptionalPropertyTypes`
+- Python's `fixture` is a sync context manager, which a sync test and an async test hold alike
+- C#'s `Fixture` takes no `CancellationToken`, since xUnit v3's analyzer xUnit1051 warns at each call leaving one out, and its member's readiness bounds a start
+- Rust's client is synchronous over `std::process`, with one session per test process in a `static`, so it outlives each `#[tokio::test]` runtime
+- Rust's `Drop` sends `release` and waits for its answer, during a panic's unwinding too
 - Values are those a host process receives: `127.0.0.1`, the server's published ports, and the share's own user, database, and password
 
 ### [21.3]-[POSTGRESQL]
 
-A PostgreSQL fixture is by default a fresh database per test, copied from a template, on one server per test run. The server holds one template database per distinct request, carrying the request's extensions, its structure, and the work schema, and each test copies it.
+Every PostgreSQL fixture is by default a fresh database per test, copied from a template, on one server per test run. The server holds one template database per distinct request, carrying the request's extensions, its structure, and the work schema, and each test copies it.
 
 Server:
-- A run's shared server is the container `zirbana.fixture.<label>.<instance>` of the Docker project `fixture.<label>`, beside its PgBouncer
+- Shared server of a run is the container `zirbana.fixture.<label>.<instance>` of the Docker project `fixture.<label>`, beside its PgBouncer
 - It is made once under the lock `fixture/<instance>.lock` of the engine's folder, and a second test process finds it by that name
 - It runs on a bridge network of its project, labelled with the run's session label and the engine's version
 - Docker's default bridge resolves no container name, and PgBouncer reaches its server by name
 - Its ports are loopback ports drawn and checked at each start as a part's are, and never kept, so only a test process on this computer reaches it
 - No store record finds it, since a fixture keeps no record
 - `session attach` reaches Docker at the engine's endpoint and starts no guest
-- An `own` fixture is the same server in the project `fixture.<label>.<handle>`, removed with its PgBouncer and network at its scope's end
-- A fixture server, shared or own, runs with `fsync=off`, `synchronous_commit=off`, and `full_page_writes=off`
-- Those settings change durability and no SQL behavior, and a fixture outlives no scope
+- `own` fixture is the same server in the project `fixture.<label>.<handle>`, removed with its PgBouncer and network at the end of its block
+- Fixture servers, shared or own, run with `fsync=off`, `synchronous_commit=off`, and `full_page_writes=off`
+- Those settings change durability and no SQL behavior, and a fixture outlives no test
 - It runs on its container's anonymous volume and on no tmpfs, since tmpfs spends the guest's memory
-- It keeps PostgreSQL 19.0's own memory settings and `max_connections` of 100
+- It keeps PostgreSQL 19.0's own memory settings, and its `max_connections` takes the whole `MemTotal` of its Docker endpoint as budget
 
 Template:
-- A template is named `t_<16 hex digits>`, the first digits of a SHA-256 over the request's document form and each file of its structure folder
+- Templates are named `t_<16 hex digits>`, the first digits of a SHA-256 over the request's document form and each file of its structure folder
 - Files enter the hash by name and bytes in name order, each piece prefixed by its length
-- A server outlives its run by 10 seconds, and a document form holds a structure folder's path and not its content
-- A name from the request alone then serves old structure to a later run
-- The template holds the request's extensions and its structure, applied as to a fresh database, so each copy holds the declared tables at once
+- Servers outlive their run by 10 seconds, and a document form holds a structure folder's path and not its content
+- Names from the request alone then serve old structure to a later run
+- Template holds the request's extensions and its structure, applied as to a fresh database, so each copy holds the declared tables at once
 - Structure is the `.sql` files of the folder run directly, in byte order of their names, in one transaction as its migrator
-- A share's template database holds its work schema, and a copy carries its queues, messages, key index, and grants
-- The template is marked `IS_TEMPLATE true ALLOW_CONNECTIONS false`, since a session on a template fails a copy after about 5 seconds
-- A template found unmarked, left by an interrupted start, is dropped and made again
+- Template database of a share holds its work schema, and a copy carries its queues, messages, key index, and grants
+- Template is marked `IS_TEMPLATE true ALLOW_CONNECTIONS false`, since a session on a template fails a copy after about 5 seconds
+- Templates found unmarked, left by an interrupted start, are dropped and made again
 
 Copy per scope:
 - Each copy's number comes from the sequence `fixtures` of database `postgres`, and the copy is `<template>_<n>`
-- The copy's role `<template>_<n>` logs in with a fresh password and is a member of the template's role
-- The copy is `CREATE DATABASE "<template>_<n>" OWNER "<template>_<n>" TEMPLATE "<template>" STRATEGY WAL_LOG`
+- Role `<template>_<n>` of the copy logs in with a fresh password and is a member of the template's role
+- Each copy is `CREATE DATABASE "<template>_<n>" OWNER "<template>_<n>" TEMPLATE "<template>" STRATEGY WAL_LOG`
 - Database grants are made per copy, every right revoked from `PUBLIC`, since a copy takes no grant of its template database
 - `FILE_COPY` is slower than `WAL_LOG` in every timed case
 - At its scope's end the copy is dropped `WITH (FORCE)`, then its role
 
 ### [21.4]-[OTHER_PARTS]
 
-- Within one test scope, a fixture of a PostgreSQL share is one copy of that share's template database holding its work schema
-- A queue fixture of the same app and scope names that copy
-- A stream fixture is one copy of the stream's database holding its work schema, dropped at the end of its scope
-- A shared fixture of a cache or a bucket gives each test a fresh share on the run's server: a prefix and its user, or a bucket and its identity
+- Within one test, a fixture of a PostgreSQL share is one copy of that share's template database holding its work schema
+- Queue fixture of the same app in the same test names that copy
+- Stream fixtures are one copy of the stream's database holding its work schema, dropped at the end of their scope
+- Shared fixtures of a cache or a bucket give each test a fresh share on the run's server: a prefix and its user, or a bucket and its identity
 - Such a share is spelled `<spelling>_<n>` and dropped at the end of its scope
 - `instance: 'own'` gives a cache or a bucket a container per test
+- Bucket fixtures start the reverse proxy member's container beside their server, publishing the loopback port `ENDPOINT` names, and the server publishes none
 
 ### [21.5]-[ATTACH]
 
@@ -3857,8 +4139,9 @@ Copy per scope:
 |  [02]   | `release` | `{ "handle": <n> }`                                  | `null`, at the end of the fixture's scope                  |
 
 - `fixture` starts the fixture's containers, and each language's package turns `values` into its form
+- `attach` inherits its caller's working folder and walks upward from it once, at its first request stating `structure`, reading each ancestor's entry by its path
 - `attach` holds the label, reaches Docker, and answers its caller, while `serve` counts connections and removes a label's objects alone
-- A killed test process leaves nothing: the session process, outside the test's process tree, removes a run's fixtures after its last connection
+- Killed test processes leave nothing: the session process, outside the test's process tree, removes a run's fixtures after its last connection
 
 ## [22]-[STORE_AND_SECRETS]
 
@@ -3866,7 +4149,7 @@ Stored state holds what no live system can answer, under one owner, one lock per
 
 ### [22.1]-[STORE]
 
-One store holds everything stored, in one of two forms by what a backend holds:
+One store holds everything stored, in a form decided by what a backend holds:
 
 | [INDEX] | [BACKEND]        | [FORM]                                                      | [ENCRYPTION]                        |
 | :-----: | :--------------- | :---------------------------------------------------------- | :---------------------------------- |
@@ -3887,12 +4170,12 @@ Store holds each thing a live system must never answer:
 |  [01]   | OpenTofu state of each unit        | No vendor API says which resources a backend owns              |
 |  [02]   | Generated credentials of each unit | No live system ever hands one out                              |
 |  [03]   | History of each unit               | Retired marks, held majors, and which commit each unit applied |
-|  [04]   | Lock of each unit                  | Two runs at once on one unit must be refused                   |
+|  [04]   | Lock of each unit                  | Concurrent runs on one unit must be refused                    |
 |  [05]   | Certificate of each route's name   | One order per name serves every proxy                          |
-|  [06]   | Host key of each machine           | A presented key is compared with a kept one                    |
+|  [06]   | Host key of each machine           | Presented keys are compared with a kept one                    |
 
 - Docker objects, daemons, shares inside a server, and cluster objects are read from the systems that hold them and never stored
-- Rented machines take an Ed25519 host key the engine generates and cloud-init writes, its public half kept in the machine's record
+- Rented machines have the public half of their host key kept in the machine's record from their first boot
 - Owned machines have their host key learned at their first `apply` and kept, and a changed key is refused by name
 - Host keys are compared by key data, since `ssh_key::PublicKey` equality takes a `.pub` file's comment
 
@@ -3907,7 +4190,9 @@ Units each own their state, generated credentials, and lock:
 
 - Later units read an earlier unit's generated credentials with a plain read, and only its owner writes them
 - OpenTofu persists each unit's state through a remote backend during its run, under the engine's lock, and `tofu` takes no lock
-- Runners dying between a vendor resource's create and the end of a run then leave that resource in state
+- OpenTofu writes that state at most every 20 s during a run, at once on a graceful interrupt, and at the run's end
+- Runner dying between a vendor resource's create and the next such write leaves that resource at its vendor outside state
+- Next run then creates it again or meets its vendor's refusal of the name, and one interrupt leaves an interrupted create `tainted`
 - Engine keeps each unit's state lineage and serial, and a failed state write leaves an unfinished reconciliation
 - OpenTofu's state encryption is on, with a key provider fed by the root key
 
@@ -3925,7 +4210,7 @@ File form keeps one JSON record per backend, `store/<backend>.json` in the engin
 
 ### [22.3]-[BUCKET_FORM]
 
-Bucket form keeps each unit's objects apart, so two runs holding two units' locks never write one object:
+Bucket form keeps each unit's objects apart, so runs holding locks of separate units never write one object:
 
 | [INDEX] | [OBJECT]                                          | [HOLDS]                                     |
 | :-----: | :------------------------------------------------ | :------------------------------------------ |
@@ -3945,7 +4230,7 @@ Bucket form keeps each unit's objects apart, so two runs holding two units' lock
 Planning probes the state bucket's conditional write before any lock rests on it:
 - Probe is a `PUT` of `<backend>/check` under `If-None-Match: *`, then a `DELETE` of it
 - Buckets answering with neither 200 nor 412 are refused at planning by name
-- R2 gave one writer 200 and the other 412 in every race of two, and 412 to a third write on a held lock
+- R2 gave one writer 200 and the other 412 in every race of 2, and 412 to a third write on a held lock
 - B2 answers 501 `NotImplemented` to every conditional write, so B2 holds no store and no app's bucket
 - `backup` buckets take no lock, and stay any vendor's, B2 among them
 - Each `backup` bucket is a resource the backend's unit creates at apply
@@ -3985,7 +4270,7 @@ Each generated secret is named once, by a word of `Generated` in `types`, and dr
 - SeaweedFS names its admin identity `admin-` and the key id's first 8 characters, so an uppercase key id meets no lowercase bucket user
 - Each member's data states which words its containers read, and the store draws and keeps each by that word
 - Secret words no member reads are refused where a record is read
-- Share credentials take 32 letters and digits: a login's by its spelling, a migrated database's also `<spelling>_owner`, a bucket key's two key words
+- Share credentials take 32 letters and digits: a login's by its spelling, a migrated database's also `<spelling>_owner`, a bucket key's 2 key words
 - `local` keeps every generated password and key in the file form, since a part's volume holds the password `initdb` wrote
 - Fixtures' credentials are generated, returned, and never kept
 
@@ -4002,13 +4287,14 @@ Kept secrets are held as `secrecy`'s types and read through `expose_secret` wher
 Secret store holds what a person or a vendor issued:
 - Each app's `secret()` values, as `ZIRBANA_<SETTING>`
 - Each vendor's credential, under the variable names its provider reads
+- `DOCKER_AUTH_CONFIG`, where a planned pull is signed by a host no vendor's credential serves
 - Root key `ZIRBANA_ROOT_KEY`, wherever a backend has machines
 - Each owned machine's key, `ZIRBANA_MACHINE_<NAME>_KEY` with its name in upper snake case
 - K3s's server token under `'cluster'`, and the GitHub App's key
 - `secret()` whose variable is the root key's or an owned machine's key's fails at check, naming both
 - Under `local`, secret values come from the invoking environment's `ZIRBANA_<SETTING>`
 
-Secret store takes one of two forms:
+Secret store takes one of these forms:
 
 | [INDEX] | [FORM]      | [STATED]                       | [HOLDS]                                                   |
 | :-----: | :---------- | :----------------------------- | :-------------------------------------------------------- |
@@ -4027,6 +4313,7 @@ Self-hosted form seals each record by age to each operator's key and to CI's own
 
 Under `doppler.project()`, each named plan reads its environment's config with `DOPPLER_TOKEN` alone:
 - Plan refuses as `Unresolved` each wanted secret the config lacks, naming the secret and its first reader in document order
+- Every answer also holds `DOPPLER_CONFIG`, `DOPPLER_ENVIRONMENT`, and `DOPPLER_PROJECT`, which the check reads past
 - Wanted secrets are each app's `secret()` where it has a process, each owned machine's key, the root key, and each vendor's credential
 - Each wanted kind is one a later step reads (root key, machine key, vendor set), so a plan refuses what `apply` would lack
 - Empty values count as held
@@ -4061,8 +4348,14 @@ Each vendor's credential is held under the variable names its provider reads, wi
 - Cloudflare's credential is its API token alone, since an R2 key derives from a token and the account is read from the one a token reaches
 - CI's join of the tailnet takes Tailscale's workload identity federation, with no stored Tailscale secret
 - Engine makes one GitHub App through GitHub's manifest flow at the first apply, installed on the definition's repository
-- That App holds the repository's settings, Actions secrets and variables, and issues, and the relay makes installation tokens from it
+- That App holds the repository's settings, contents, Actions secrets and variables, and issues, and the relay makes installation tokens from it
 - Every credential but CI's own is read from the secret store by name
+- `DOCKER_AUTH_CONFIG` holds Docker's own form, an `auths` entry per host with `auth` the base64 of user and token, refused with any other field
+- Its entries are keyed as Docker keys them: Docker Hub's as `https://index.docker.io/v1/`, every other registry by host name
+- GHCR's entry holds a classic personal access token with `read:packages`, since GHCR takes no other token outside a workflow
+- Workflow's `GITHUB_TOKEN` signs no pull, since it expires with its job and a cluster pulls after it
+- `registry.digitalocean.com` takes `DIGITALOCEAN_TOKEN` as user and password, and an ECR host a 12-hour token `GetAuthorizationToken` issues from AWS's credential
+- Entry for a host a vendor's credential serves is refused, naming both
 
 ## [23]-[BUILDS]
 
@@ -4070,7 +4363,7 @@ How an app's source becomes an image: its base, the build input, an app's paths,
 
 ### [23.1]-[BASES]
 
-An app's source is its project folder on a named base, never a build output. The engine builds that folder into an image inside a container, from a multi-stage Dockerfile it generates in memory per base, and no consumer writes a build file, an ignore file for builds, or a Dockerfile.
+Every app's source is its project folder on a named base, never a build output. The engine builds that folder into an image inside a container, from a multi-stage Dockerfile it generates in memory per base, and no consumer writes a build file, an ignore file for builds, or a Dockerfile.
 
 Source values:
 
@@ -4093,59 +4386,68 @@ How each base installs, packages, and runs, by its package manager's published r
 |  [03]   | `dotnet` | `dotnet restore -a $TARGETARCH`                          | Self-contained publish output             | .NET `runtime-deps` |
 |  [04]   | `rust`   | None, Cargo fetches in its build                         | Cargo's binary in `/usr/local/bin`        | Debian slim         |
 
-- A Node app at its workspace root packages by `pnpm prune --prod` in place of `pnpm deploy`
-- A Python image takes uv's managed Python and the app's virtual environment from the build stage, its `bin` first on `PATH`
+- Node apps at their workspace root package by `pnpm prune --prod` in place of `pnpm deploy`
+- Python images take uv's managed Python and the app's virtual environment from the build stage, its `bin` first on `PATH`
 - .NET restores and publishes on `$BUILDPLATFORM` for `$TARGETARCH`, since its output is portable
 
 Toolchains come from each ecosystem's own files, else the newest image a base pins:
 
 | [INDEX] | [BASE]   | [READ_FROM]                                         | [REFUSED_WHERE]                                |
 | :-----: | :------- | :-------------------------------------------------- | :--------------------------------------------- |
-|  [01]   | `node`   | `packageManager` and `engines` of its manifests     | No pinned Node satisfies the range             |
-|  [02]   | `python` | `.python-version` and `requires-python`, through uv | uv finds no managed Python that satisfies them |
+|  [01]   | `node`   | Root's pnpm pin and lockfile, manifests' `engines`  | No pinned Node meets the range, or no pnpm pin |
+|  [02]   | `python` | `.python-version` and `requires-python`, through uv | No managed Python uv finds satisfies them      |
 |  [03]   | `dotnet` | SDK `version` and `rollForward` of `global.json`    | No pinned SDK satisfies the version and roll   |
-|  [04]   | `rust`   | `rust-toolchain.toml`, through rustup in the image  | rustup installs no such toolchain              |
+|  [04]   | `rust`   | `rust-toolchain.toml`, through rustup in the image  | No such toolchain is installed by rustup       |
 
-- Node takes the newest pinned image `engines.node` admits, and npm installs the pnpm version `packageManager` names
+- Node takes the newest pinned image `engines.node` admits
+- `npm install --global` installs the pnpm that pnpm itself switches to for the workspace, and no pnpm of the product's own stands in
+- That pin is the workspace root's `devEngines.packageManager`, its `pnpm` entry where it lists more than one, else `packageManager`
+- Where both are stated `devEngines.packageManager` governs and `packageManager` is not read, as pnpm reads them
+- Entry pnpm ignores, by `onFail: 'ignore'` or by its place in a list, is no pin
+- Exact version is installed as written, with corepack's `+<algorithm>.<hash>` build dropped
+- Range takes the version the lockfile's first document records under `packageManagerDependencies`, where it satisfies the range
+- Range no recorded version satisfies is refused, since only the registry resolves it and pnpm resolves it to the registry's `latest`
+- Root pinning no pnpm version, or a package manager other than pnpm, is refused at that field
+- Member's manifest names no pnpm, since pnpm reads the workspace root's alone
 - Base images are typed constants of each base's module, pinned by digest as catalog members are
 - `files` serves through a pinned `static-web-server` image, at `/public`
 - `rust` is a base beside `node`, `python`, and `dotnet`
 
 What the product knows of a build:
-- The product knows bases and nothing else of a consumer's build: it detects no workspace tool, reads no file of one, and asks none for its inputs
+- Product knows bases and nothing else of a consumer's build: it detects no workspace tool, reads no file of one, and asks none for its inputs
 - No build tool, tool manager, or orchestrator of a consumer is assumed, and each base knows its own ecosystem's package manager
 - Nothing is built on the deploying computer's own toolchain
-- A Node or Python install made on a Mac holds Mac-only native code and is wrong in a Linux image, since a virtual environment is platform specific
+- Node or Python installs made on a Mac hold Mac-only native code and are wrong in a Linux image, since a virtual environment is platform specific
 - Which files reach an image is each base's packaging rule: `pnpm deploy` takes a package's `files`, else its ignore files
-- uv installs the project as its build backend packages it, `dotnet publish` takes its items, and a Rust image takes the binary
+- Project is installed by uv as its build backend packages it, `dotnet publish` takes its items, and a Rust image takes the binary
 - No install setting exists: an install comes from the lockfile
 - `image(reference)` is the one escape, and no Dockerfile field exists
 - Build caches are cache mounts inside Docker, never a host's caches
 
-A source value's settings are plain configuration a project states:
+Settings of a source value are plain configuration a project states:
 - `build` is an argument list run at the workspace root in place of the base's own build, and the engine runs it and never reads it
 - `build` runs after the install for Node and Python, after the restore for .NET, and after manifests and source are copied for Rust
 - Rust's build keeps cache mounts for Cargo's registry, its Git checkouts, and `target`
 - `cache` lists folders kept between builds as cache mounts of that step, for whatever a project's own build writes there
 - `env` maps each variable a build reads to a setting value of its app, since a bundler bakes such values into its output
-- The `app` builder prints, in place of that value, the `settings` key whose value is the same object (`===`, `is`, `ReferenceEquals`)
-- A value under no key or under several keys is printed as passed, and the document refuses it at its path
-- A secret is refused in a build's `env`, by name: what a bundler bakes in is public
+- `app` builder prints, in place of that value, the `settings` key whose value is the same object (`===`, `is`, `ReferenceEquals`)
+- Values under no key or under more than one key are printed as passed, and the document refuses them at their path
+- Secrets are refused in a build's `env`, by name: what a bundler bakes in is public
 - Each `env` variable is an `ARG` of the build stage, its setting's value passed as a build argument
 
 Routes refused as the main way to build:
 
-| [INDEX] | [ROUTE]                          | [PEERS]                         | [REFUSED_BECAUSE]                                             |
-| :-----: | :------------------------------- | :------------------------------ | :------------------------------------------------------------ |
-|  [01]   | Detection by an outside builder  | Railpack                        | Outside project's detection and images, one root per run      |
-|  [02]   | Buildpacks                       | Cloud Native Buildpacks, Paketo | A second toolchain, and Paketo's Node buildpack lists no pnpm |
-|  [03]   | A Dockerfile a consumer owns     | Kamal, SST, Fly.io              | A build file a consumer writes and keeps                      |
-|  [04]   | Host build with layer assembly   | .NET SDK, ko, Jib, Encore       | Sound only where output is portable                           |
-|  [05]   | Host install patched per package | SST, Alchemy                    | A hand-kept list of native packages                           |
+| [INDEX] | [ROUTE]                          | [PEERS]                         | [REFUSED_BECAUSE]                                           |
+| :-----: | :------------------------------- | :------------------------------ | :---------------------------------------------------------- |
+|  [01]   | Detection by an outside builder  | Railpack                        | Outside project's detection and images, one root per run    |
+|  [02]   | Buildpacks                       | Cloud Native Buildpacks, Paketo | Second toolchain, and Paketo's Node buildpack lists no pnpm |
+|  [03]   | Dockerfile a consumer owns       | Kamal, SST, Fly.io              | Build file a consumer writes and keeps                      |
+|  [04]   | Host build with layer assembly   | .NET SDK, ko, Jib, Encore       | Sound only where output is portable                         |
+|  [05]   | Host install patched per package | SST, Alchemy                    | Hand-kept list of native packages                           |
 
 ### [23.2]-[INPUT]
 
-A build's input is the working tree as Git would commit it: tracked files as they sit on disk, and untracked files that no ignore rule matches. A person builds what they see, an ignored file enters no build, and a laptop and CI agree by construction:
+Every build's input is the working tree as Git would commit it: tracked files as they sit on disk, and untracked files that no ignore rule matches. A person builds what they see, an ignored file enters no build, and a laptop and CI agree by construction:
 - Nothing is refused for being uncommitted or for its size, and nothing is left out in silence
 - `plan` and `apply` state the revision and each uncommitted and untracked file that enters a build, with its size
 - That statement reads `HEAD <rev> and 3 changed files`, each file listed
@@ -4153,44 +4455,46 @@ A build's input is the working tree as Git would commit it: tracked files as the
 Before a build the engine writes that input as one Git tree object, the snapshot, touching no index, branch, or stash of a user:
 - `gix` writes it in process: status, the filter pipeline that cleans a disk file into a blob, and the tree editor, and no `git` program runs
 - `git2` is not used, since it runs no external filter and stores a large-file-storage path wrongly
-- The `ignore` crate is not used for a Git repository, since it drops tracked files that an ignore pattern matches
-- The snapshot is `HEAD`'s tree with every change between it and the index whatever the pathspecs, then each index-to-disk change inside them
+- `ignore` crate is not used for a Git repository, since it drops tracked files that an ignore pattern matches
+- Snapshot is `HEAD`'s tree with every change between it and the index whatever the pathspecs, then each index-to-disk change inside them
 - That tree equals the one `git add -A -- <pathspec>` writes from a copied index
 - Without `core.fileMode` the executable bit follows the index entry, off for a new file, since gix's filter pipeline reads it from the disk
 - Without `core.symlinks` a regular file keeps a tracked link's mode, since gix's filter pipeline reads the mode from the disk
-- A submodule's gitlink follows its checkout unless its own `ignore` is `all`, as `git add` does whatever `diff.ignoreSubmodules` says
-- An unmerged path outside the pathspecs is refused, since Git writes no tree of an index holding it
-- The tree id names the input and is content-addressed, so equal content gives an equal id on any computer
+- Submodule gitlinks follow their checkout unless their own `ignore` is `all`, as `git add` does whatever `diff.ignoreSubmodules` says
+- Unmerged paths outside the pathspecs are refused, since Git writes no tree of an index holding one
+- Tree id names the input and is content-addressed, so equal content gives an equal id on any computer
 - In a clean CI checkout that id equals the tree of `HEAD`, shallow or not
 - In a Jujutsu workspace the snapshot is the tree of its working-copy commit, which keeps that user's own tracking settings
 - Git pathspecs limit the snapshot to the paths builds need: one status pass over root files and workspace manifests, then one over each app's paths
-- A file outside every app's paths is never read, hashed, or stored
-- A folder that is no Git repository is walked under its ignore files into a repository the engine keeps, and its image holds no revision
+- Files outside every app's paths are never read, hashed, or stored
+- Folders that are no Git repository are walked under their ignore files into a repository the engine keeps, and their image holds no revision
 
 Refused inside an app's paths, by name:
-- A file under large-file storage, tracked or untracked, since BuildKit's Git source checks out its pointer file
-- A submodule holding uncommitted work, since its commit leaves that work out
-- A submodule whose remote fetches over a scheme other than `http`, `https`, or `git` with no credential, since a builder fetches it from that remote
+- Files under large-file storage, tracked or untracked, since BuildKit's Git source checks out their pointer file
+- Submodules holding uncommitted work, since their commit leaves that work out
+- Submodules whose remote fetches over a scheme other than `http`, `https`, or `git` with no credential, since a builder fetches each from that remote
+
+Submodules build only where their remote answers an anonymous fetch, and one asking a credential fails its build with Git's refusal of a terminal prompt, whatever session the solve opens.
 
 Ref and commit of a snapshot:
-- The engine writes the ref `refs/zirbana/snapshots/<tree>`, which for a clean tree points at `HEAD`
+- Engine writes the ref `refs/zirbana/snapshots/<tree>`, which for a clean tree points at `HEAD`
 - For a tree with uncommitted work the ref points at a snapshot commit `zirbana snapshot`, parent `HEAD`, this computer's Git author and time
-- A snapshot commit already under that ref with parent `HEAD` is kept, so one tree takes one commit
+- Snapshot commits already under that ref with parent `HEAD` are kept, so one tree takes one commit
 - `git show` of that ref gives back exactly what was built
 
 Inputs refused:
 
 | [INDEX] | [INPUT]                               | [PEERS]                | [REFUSED_BECAUSE]                                                      |
 | :-----: | :------------------------------------ | :--------------------- | :--------------------------------------------------------------------- |
-|  [01]   | The tree of `HEAD` alone              | Kamal                  | It drops the edit a person sees, which its users report as a bug       |
+|  [01]   | Tree of `HEAD` alone                  | Kamal                  | It drops the edit a person sees, which its users report as a bug       |
 |  [02]   | Tracked files alone                   | Nix                    | New files seem not to exist                                            |
-|  [03]   | Refusing a tree with uncommitted work | werf, GoReleaser, pnpm | Pipelines that write files trip it, and werf adds `--dev` to escape it |
-|  [04]   | A `-dirty` suffix on a revision       | Skaffold, buildx       | Every such state looks alike                                           |
-|  [05]   | A hash of an archive                  | None                   | It changes with a file's time, owner, and order                        |
+|  [03]   | Refusing a tree with uncommitted work | GoReleaser, werf, pnpm | Pipelines that write files trip it, and werf adds `--dev` to escape it |
+|  [04]   | `-dirty` suffix on a revision         | Skaffold, buildx       | Every such state looks alike                                           |
+|  [05]   | Hash of an archive                    | None                   | It changes with a file's time, owner, and order                        |
 
 ### [23.3]-[PATHS]
 
-An app's paths are every manifest of its workspace, its ecosystem's root files, and the source of the app and of each workspace package it depends on, its closure. A consumer keeps no list of them:
+Paths of an app are every manifest of its workspace, its ecosystem's root files, and the source of the app and of each workspace package it depends on, its closure. A consumer keeps no list of them:
 - Every manifest is among them, since a workspace is valid only with each member's manifest present, and uv checks no lockfile without them
 - Root files are the lockfile, the workspace file, toolchain files, and shared configuration, per base below
 - Where an app states `build`, the engine cannot know what that command reads, so its paths are the workspace
@@ -4199,35 +4503,43 @@ Root files and closures per base:
 
 | [INDEX] | [BASE]   | [ROOT_FILES]                                                                 | [CLOSURE_FROM]                              |
 | :-----: | :------- | :--------------------------------------------------------------------------- | :------------------------------------------ |
-|  [01]   | `node`   | `package.json`, `pnpm-lock.yaml`, `pnpm-workspace.yaml`, `.npmrc`, `patches` | `workspace:` links, as the lockfile records |
+|  [01]   | `node`   | `package.json`, `pnpm-lock.yaml`, `pnpm-workspace.yaml`, `.npmrc`, `patches` | `link:` and `file:` entries of the lockfile |
 |  [02]   | `python` | `pyproject.toml`, `uv.lock`, `.python-version`, `uv.toml`                    | `uv export --only-emit-local`               |
 |  [03]   | `dotnet` | `global.json`, NuGet configuration, `Directory.Build.rsp`, imported MSBuild  | Restore graph of `dotnet msbuild`           |
 |  [04]   | `rust`   | `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/config.toml`      | Path dependencies, members of `Cargo.lock`  |
 
 - Node's root files include `.pnpmfile.cjs`, `.pnpmfile.mjs`, `tsconfig.json`, and `tsconfig.base.json`
 - Rust's root files include `rust-toolchain` and `.cargo/config`, read in the workspace root and every folder above it, as Cargo and rustup read them
-- pnpm's version is the one the workspace root's `packageManager` names, and uv reads the nearest `.python-version` or `.python-versions` from the app up to its root
+- Python's version comes from the nearest `.python-version` or `.python-versions` from the app up to its root, as uv reads it
 - .NET's root files are those of each project folder of the closure and every folder above it, and each MSBuild file a project imports
-- pnpm and Cargo closures are read from the snapshot's manifests and lockfile, where they are stated literally, and no program runs
-- uv and .NET closures are exact only as their own tool evaluates them, so the engine runs that tool in a container of that base's build image
-- uv runs `uv workspace list --paths` for every member, virtual ones among them, then `uv export --package <app> --only-emit-local`
+- Closures of pnpm and Cargo are read from the snapshot's manifests and lockfile, where they are stated literally, and no program runs
+- `link:` entry names a folder relative to its importer under `importers`, and relative to the workspace root under `snapshots`
+- Any other entry is looked up by key in `packages`, its `(peer@version)` suffix dropped, and its `resolution` decides it
+- `directory` resolution is a folder relative to the workspace root, and its own entries under `snapshots` are followed
+- `tarball` resolution under `file:` is a file relative to the workspace root
+- Injected workspace package is such a folder, written `file:<path>`, or `<name>@file:<path>` where an alias renames it
+- Injected packages are recorded as `link:` where pnpm dedupes the copy, and the closure follows either form
+- Closures of uv and .NET are exact only as their own tool evaluates them, so the engine runs that tool in a container of that base's build image
+- `uv workspace list --paths` runs for every member, virtual ones among them, then `uv export --package <app> --only-emit-local`
 - .NET runs `dotnet msbuild` with `-target:GenerateRestoreGraphFile` for project references, then `-preprocess` for imported files
 - That container holds the snapshot's manifests and root files alone, its reading kept under a hash of its image, command, and files' bytes
 - No tool of an app is needed on the deploying computer or on a CI runner, which hold Docker and Git alone
 - One reading per base serves every computer, so a laptop and CI name the same paths
-- A Cargo member outside the closure takes an empty file at each target its manifest infers, so Cargo loads the workspace without its source
-- A file a project reads from outside its closure is absent from a default build, which fails inside the builder, and such an app states `build`
+- Cargo members outside the closure take an empty file at each target their manifest infers, so Cargo loads the workspace without their source
+- Files a project reads from outside its closure are absent from a default build, which fails inside the builder, and such an app states `build`
 - Such files are read through `tsconfig` `paths` alone, `include_str!`, `<Compile Include>`, or a relative path
 
 ### [23.4]-[DOCKERFILE]
 
-A generated Dockerfile opens with a `src` stage that adds the snapshot by Git, and every later stage copies from it, so its text is constant across snapshots. The build stage then holds, in order, the build image, the base's prelude, `WORKDIR /repo`, the root files, Node's `pnpm fetch`, the workspace manifests, Rust's empty targets, the install, the closure's source, the file the app reads its resources through, an `ARG` per `env` variable, the build under its cache mounts, and the package step. The last stage is the base's run image with the packaged output, or the file server with the served folder of `files(folder, base)`.
+Generated Dockerfile opens with a `src` stage that adds the snapshot by Git, and every later stage copies from it, so its text is constant across snapshots. The build stage then holds, in order, the build image, the base's prelude, `WORKDIR /repo`, the root files with Node's `file:` tarballs and `file:` folder manifests, Node's `pnpm fetch`, the workspace manifests with Node's `file:` folders, Rust's empty targets, the install, the closure's source, the file the app reads its resources through, an `ARG` per `env` variable, the build under its cache mounts, and the package step. The last stage is the base's run image with the packaged output, or the file server with the served folder of `files(folder, base)`.
 
-- A Dockerfile copies manifests and root files, installs, then copies the closure's source, and never copies everything before the install
+- Generated Dockerfiles copy manifests and root files, install, then copy the closure's source, and never copy everything before the install
+- `pnpm fetch` reads each `file:` tarball and each `file:` folder's manifest, and fails where one is absent
+- Each `file:` folder is copied whole before the install, whether or not an app states `build`, since pnpm copies it into `node_modules` there
 - For a default build the closure chooses the `COPY --from=src` lines, so an unrelated change keeps an app's layers
 - One manifest line exists per member of the workspace, and one source line per workspace package of the closure
 - Where an app states `build`, one line copies the whole `src` stage after the install, and its command stands where the default build does
-- The file an app reads its resources through is written by a `RUN install` heredoc, since Git ignores it and no snapshot holds it
+- File an app reads its resources through is written by a `RUN install` heredoc, since Git ignores it and no snapshot holds it
 - Each path a line names is quoted for its shell or written in a `COPY`'s JSON form, so a folder holding a space builds
 - That heredoc's delimiter is `ZIRBANA` with underscores, longer than any line of the file that could close it
 
@@ -4262,61 +4574,61 @@ COPY --from=build ["/out", "."]
 ### [23.5]-[SOLVE]
 
 Each image build, an app's or a catalog member's, is one `Control.Solve` of BuildKit over gRPC on the building daemon's own socket:
-- The call runs here and on a machine through `docker system dial-stdio`, h2c with prior knowledge on the transport the Docker driver holds
-- The generated Dockerfile goes inline as the frontend input `dockerfile` of `dockerfile.v0`, and the request sends no build context
+- Solve call runs here and on a machine through `docker system dial-stdio`, h2c with prior knowledge on the transport the Docker driver holds
+- Generated Dockerfile goes inline as the frontend input `dockerfile` of `dockerfile.v0`, and the request sends no build context
 - Build arguments are `SOURCE`, `SOURCE_DATE_EPOCH`, and each `env` variable, beside the image's labels and its one `platform`
-- The `moby` exporter writes the image into the daemon's store with `rewrite-timestamp`, `oci-mediatypes`, and `unpack=false`
-- The answer's `containerimage.digest` names the built image
+- `moby` exporter writes the image into the daemon's store with `rewrite-timestamp`, `oci-mediatypes`, and `unpack=false`
+- `containerimage.digest` of the answer names the built image
 - Each solve builds one platform and opens no session, and the driver waits up to 30 minutes for its answer
 - `SOURCE_DATE_EPOCH` is the committer time of `HEAD`, or of the snapshot commit where no `HEAD` exists
 - No helper program runs a build, since one solve serves every build route Docker's `/build` endpoint and `docker buildx` offer
 
-A session enters only where a build needs one:
-- A `type=gha` cache takes no session, since BuildKit's `gha` cache reads its token from attributes and never calls the session
-- A secret, a registry cache, and a push to a registry that asks credentials take a `Control.Session` the engine serves on that connection
+Sessions enter only where a build needs one:
+- `type=gha` caches take no session, since BuildKit's `gha` cache reads its token from attributes and never calls the session
+- Secrets, registry caches, and pushes to a registry that asks credentials take a `Control.Session` the engine serves on that connection
 - That session serves `moby.filesync.v1.Auth`, its id in `SolveRequest.Session`, since registry credentials come from a session's `Auth` alone
-- The tunnelled registry asks no credential, so a push to it takes no session
+- Tunnelled registry asks no credential, so a push to it takes no session
 
-The builder fetches the snapshot with Git, which BuildKit does natively, so what is built is exactly what is named and no file is read again:
+Builder fetches the snapshot with Git, which BuildKit does natively, so what is built is exactly what is named and no file is read again:
 - `SOURCE` is `git://<host>:<port>/<repository>?ref=refs/zirbana/snapshots/<tree>&checksum=<commit>`
-- A named ref with its commit as checksum, never a bare commit, lets the builder's kept repository offer what it has
+- Named refs with their commit as checksum, never a bare commit, let the builder's kept repository offer what it has
 - `&submodules=false` ends the URL where no gitlink lies inside the paths, so such a build fetches no submodule
-- The engine serves the repository by `git daemon --inetd --export-all --strict-paths`, one process per connection, since `gix` has no server side
+- Engine serves the repository by `git daemon --inetd --export-all --strict-paths`, one process per connection, since `gix` has no server side
 - Its loopback port is drawn from the repository's path between 28,672 and 32,767, so one repository keeps one port across commands
 - BuildKit finds its kept repository by the remote URL, port included, so a port drawn per command would force a full fetch at every build
-- A machine's daemon reaches that port through an SSH remote forward of the same port, on the connection that carries the tunnelled registry
-- A local daemon reaches it on loopback on Linux and at `host.lima.internal` from the engine's guest on a Mac
+- Machine daemons reach that port through an SSH remote forward of the same port, on the connection that carries the tunnelled registry
+- Local daemons reach it on loopback on Linux and at `host.lima.internal` from the engine's guest on a Mac
 - Git is on the deploying computer and in a machine's baseline
-- The builder's checkout fixes modes from Git and owner root, so equal trees give equal `COPY` keys on any client under any commit id
+- Builder's checkout fixes modes from Git and owner root, so equal trees give equal `COPY` keys on any client under any commit id
 - BuildKit keys the Git source by commit and `COPY` by content, so a laptop's snapshot commit and CI's commit of one tree share every cache
-- A differing commit id of one tree costs a builder only the fetch
+- Differing commit ids of one tree cost a builder only the fetch
 - BuildKit's `COPY` keys ignore modification times, so the engine keeps no second rule for cache hits
 
 Platform:
-- An image is built for its machine's architecture, and emulation is never chosen
+- Images are built for their machine's architecture, and emulation is never chosen
 - Stages with portable output (a Node bundle, .NET) run on the building daemon's own platform
 - Stages that produce architecture-specific files run on a daemon of the target's architecture, this computer's where it matches
 - Else they run on the target machine's own daemon, over the SSH connection the engine holds, as Kamal's `remote` builder does
 - Before a solve the driver pulls each base image the daemon lacks, for the build's platform and for its own
 - BuildKit with no session resolves no `FROM` image from any registry, ECR Public among them, and refuses it with `no active sessions`
-- A generated workflow picks a runner of the machine's architecture
+- Generated workflows pick a runner of the machine's architecture
 
 Cache of a build in CI:
-- A build in a GitHub job exports and imports its cache by the solve's `type=gha` entry, `version=2`, `scope` the app's name, and `mode=max`
+- Builds in a GitHub job export and import their cache by the solve's `type=gha` entry, `version=2`, `scope` the app's name, and `mode=max`
 - Its `token` and `url_v2` come from `ACTIONS_RUNTIME_TOKEN` and `ACTIONS_RESULTS_URL`, which the job's `github-script` step exports
-- A runner's daemon whose image store is a graph driver is refused by name from `/info`'s `driver-type`
+- Runner daemons whose image store is a graph driver are refused by name from `/info`'s `driver-type`
 - Moby registers `gha` under the containerd image store alone
 - Under another code host a build exports its cache to a registry with `mode=max`, through a session the engine serves
 
 ### [23.6]-[REBUILD]
 
-A rebuild is decided by a hash over the tree ids of an app's paths, its generated Dockerfile, and the values its `env` names. The hash is SHA-256 of the canonical JSON (RFC 8785) of those three, and the Dockerfile holds each base pin, so a changed pin rebuilds:
+Rebuilds are decided by a hash over the tree ids of an app's paths, its generated Dockerfile, and the values its `env` names. The hash is SHA-256 of the canonical JSON (RFC 8785) of those inputs, and the Dockerfile holds each base pin, so a changed pin rebuilds:
 - That one rule holds with no knowledge of any build tool
 - Git hashed every file, so no file is read again
-- An image digest decides no rebuild, since identical builds can differ in digest
+- Image digests decide no rebuild, since identical builds can differ in digest
 - For a base's default build an app's paths are its closure, so a change in them rebuilds it and a change outside them rebuilds nothing of it
 - Where an app states `build`, any change in the snapshot runs its build, and its `cache` folders keep an unaffected build short
-- A release follows only where the layer digests of the built image differ from those of the one running
+- Releases follow only where the layer digests of the built image differ from those of the one running
 - `plan` compares the hash with the `zirbana.build` label of the current image and states for each app which case rebuilds it
 - Only `apply` builds, and `up` runs apps through `exec` with no image
 
@@ -4333,20 +4645,20 @@ Labels of an app image:
 Every app image a machine runs is one its own daemon built, or a registry reference by digest:
 - Under `'machine'` the registry is tunnelled: a registry on the deploying computer, reached from each machine by an SSH remote forward
 - That is Kamal's mechanism, and a tunnelled registry needs no vendor resource
-- The tunnelled registry is container `zirbana.registry` of a pinned `distribution` image, its volume of the same name holding its store
+- Tunnelled registry is container `zirbana.registry` of a pinned `distribution` image, its volume of the same name holding its store
 - Its port 5000 is published on the deploying computer's loopback alone
-- A push tags an image `<registry>/<backend>/<app>:<digest>`, pushes it, removes the tag, and reads its manifest back for both digests
-- A machine pulls `127.0.0.1:<port>/<backend>/<app>@<manifest digest>` through its remote forward, over plain HTTP, which Docker allows on loopback
-- A machine's Docker whose `/info` `InsecureRegistryCIDRs` lacks `127.0.0.0/8` is refused at planning as untunnelled, naming `insecure-registries`
-- An image's id is its manifest digest under Docker's containerd image store and its config digest under a graph driver
-- An image a machine's own daemon built is created there by the id `containerimage.digest` and that daemon report
-- The same solve exports that image to the tunnelled registry through that machine's remote forward, and every other machine pulls it by digest
+- Pushes tag an image `<registry>/<backend>/<app>:<digest>`, push it, remove the tag, and read its manifest back for both digests
+- Machines pull `127.0.0.1:<port>/<backend>/<app>@<manifest digest>` through their remote forward, over plain HTTP, which Docker allows on loopback
+- Docker of a machine whose `/info` `InsecureRegistryCIDRs` lacks `127.0.0.0/8` is refused at planning as untunnelled, naming `insecure-registries`
+- Image ids are the manifest digest under Docker's containerd image store and the config digest under a graph driver
+- Images a machine's own daemon built are created there by the id `containerimage.digest` and that daemon report
+- Solve that built it exports that image to the tunnelled registry through that machine's remote forward, and every other machine pulls it by digest
 
 Under `'cluster'` no registry is stated, since a node has no Docker daemon to load into:
 - K3s runs `--embedded-registry`, with a mirror of a name no registry holds
-- The engine writes each image as an archive into `agent/images/` of up to two nodes
+- Engine writes each image as an archive into `agent/images/` of up to 2 nodes
 - Every image a kept release names is kept as an archive by digest in the backup bucket
-- The engine writes that archive to a node whenever no node holds the image
+- Engine writes that archive to a node whenever no node holds the image
 
 ## [24]-[DELIVERY]
 
@@ -4377,17 +4689,18 @@ Scheduled plans see what a driver reads:
 
 One generated GitHub Actions file, `.github/workflows/zirbana.yml`, holds a job per environment and per kind of effect. It is in YAML because GitHub accepts no other form, it is generated output no person edits, and it is no workflow builder:
 
-| [INDEX] | [JOB]                    | [TRIGGER]                                   | [DOES]                                |
-| :-----: | :----------------------- | :------------------------------------------ | :------------------------------------ |
-|  [01]   | `check`                  | Pull request and merge group                | Plans, tests, and checks the file     |
-|  [02]   | `preview`                | Pull request                                | Reconciles the pull request's copy    |
-|  [03]   | `release-<environment>`  | Merge, after the job before it              | Releases that environment             |
-|  [04]   | `maintain-<environment>` | Daily, at the minute of the repository's id | Drift, tried restores                 |
-|  [05]   | `rollback`               | `workflow_dispatch`                         | `zirbana rollback`                    |
-|  [06]   | Outside probe            | Schedule, where a zone is not at Cloudflare | Probes every route from `ubuntu-slim` |
+| [INDEX] | [JOB]                    | [TRIGGER]                                              | [DOES]                                               |
+| :-----: | :----------------------- | :----------------------------------------------------- | :--------------------------------------------------- |
+|  [01]   | `check`                  | Pull request and merge group                           | Plans, tests, and checks the file                    |
+|  [02]   | `preview`                | Pull request                                           | Reconciles the pull request's copy                   |
+|  [03]   | `release-<environment>`  | Merge after the job before it, or the relay's dispatch | Releases that environment, or resumes a waiting step |
+|  [04]   | `maintain-<environment>` | Daily, at the minute of the repository's id            | Drift, tried restores                                |
+|  [05]   | `rollback`               | `workflow_dispatch`                                    | `zirbana rollback`                                   |
+|  [06]   | Outside probe            | Schedule, where a zone is not at Cloudflare            | Probes every route from `ubuntu-slim`                |
 
 - Release jobs run in the order `environments` lists, each needing the one before
 - Release jobs run on their environment's `github.runner()` daemon, which serves that environment alone
+- Relay starts a release job at a waiting step's hour by `repository_dispatch` of type `release-<environment>`, which the GitHub App's Contents write sends
 - Environments with no runner release on a hosted runner of their machines' architecture
 - `maintain-<environment>` always runs on a hosted runner
 - Release, preview, and rollback jobs hold `concurrency` with `queue: max`, `rollback` in its environment's group
@@ -4428,7 +4741,7 @@ CI jobs that reach a machine join the backend's tailnet first, by Tailscale's wo
 - It is refused in a public repository, which a self-hosted runner should almost never serve
 
 Engine makes one GitHub App through GitHub's manifest flow at the first apply, installed on the definition's repository, its key in the secret store:
-- It holds the repository's settings, Actions secrets and variables, and issues
+- It holds the repository's settings, contents, Actions secrets and variables, and issues
 - Relay and outside probe make installation tokens from it
 
 ### [24.4]-[RELEASES]
@@ -4500,7 +4813,20 @@ Tasks (`once: 'release'` or `once: 'seed'` of a process) run as a container `<ap
 - It holds its own PostgreSQL and Valkey instances, and its own buckets per request at the environment's object form, removed with it
 - It shares the environment's directory, relay, and telemetry, with its own clients and redirects registered by API
 - Its names take labels `pr-<number>` under one wildcard certificate
-- It sends mail through the environment's delivering form, and holds no backup
+- It holds no backup
+- Its mail is captured unless its environment's own `forms` names a delivering form, since it never takes the backend's
+- Under capture every copy and the environment's directory submit to one Mailpit of the environment, its store on a volume and its count unbounded
+- Relay tags each copy's message with `pr-<number>`, and the copy's removal deletes its messages by that tag
+- Directory mail takes no tag, since Zitadel's payload names a user and an organization and no client
+- Captured messages yield no outcome event, and under capture no mail from outside reaches a copy
+- Under a delivering form the environment registers its own domain, records, key, and webhook once, and no copy registers or removes any
+- Relay routes received mail and each outcome to its copy, by the subaddress and by the vendor's id of the send
+- Mail to a removed copy's subaddress is counted and dropped
+- `plan` prints what the copies share at their vendor and with which environments, from the domains the environment's key reaches
+- Under Resend that is the team's 10 requests a second, its quota counting received mail, one suppression list, and the bounce and complaint pause
+- Resend team of the environment's own, its key in the environment's config, shares none of them
+- Stalwart in `members` gives the copies a server shared with no other environment
+- `connect mail` opens Mailpit's web interface at the copy's tag
 - `plan` refuses a copy past its machines' memory, printing how many fit
 - First pushes make it, the `preview` job reconciles it at each push, and close or `tend` removes it
 - It is `expiring('3d', { renew: 'activity' })`
@@ -4518,6 +4844,7 @@ Tasks (`once: 'release'` or `once: 'seed'` of a process) run as a container `<ap
 
 Each source value takes `test`, an argument list defaulting to its base's convention:
 - `zirbana ci check` runs it in a container of the app's build stage, with the host's network and the session socket
+- It mounts one `roots/` entry naming `/repo` into the container's engine folder beside the socket, since that tree's app files are written from root `/repo`
 - It runs for each app whose paths a change touched
 - CI builds export their cache to the code host's cache service, `type=gha` version 2 under GitHub
 - Elsewhere CI builds export their cache to the account registry with `mode=max`
@@ -4557,18 +4884,25 @@ Registries in the order a pin takes them:
 | [INDEX] | [REGISTRY]                | [PINS]                                                               |
 | :-----: | :------------------------ | :------------------------------------------------------------------- |
 |  [01]   | GitHub Container Registry | RustFS, SeaweedFS, Valkey, `uv`, the file server                     |
-|  [02]   | Quay                      | curl                                                                 |
+|  [02]   | Quay                      | `curl`                                                               |
 |  [03]   | ECR Public                | PostgreSQL image's base, and copies of the official images bases use |
 |  [04]   | Project's own registry    | MCR for .NET, where the project publishes on no other                |
 |  [05]   | Docker Hub                | Only where no other registry holds the same digests                  |
 
-Consumer's machine pulls with no login, and the engine's own pulls carry no credentials, so each pull counts against the daemon's address, which Docker Hub limits to 100 per IPv4 address or IPv6 /64 each six hours, while GHCR and Quay publish no pull-count window. `postgres:19` exists outside Docker Hub only on `public.ecr.aws` and `mirror.gcr.io`.
+Catalog pulls send no credential, so each counts against the pulling daemon's own address:
+- Docker Hub allows 100 per IPv4 address or IPv6 /64 each six hours, a Personal account 200 across every address it signs, and counts no `HEAD`
+- ECR Public allows 1 unauthenticated pull a second and 500 GB a month
+- GHCR and Quay publish no pull-count window
+- Pull by digest of an image a daemon holds counts nothing
+- No catalog pin names Docker Hub but the PostgreSQL image's route after GHCR
+- `postgres:19` exists outside Docker Hub only on `public.ecr.aws` and `mirror.gcr.io`
 
 ### [25.2]-[UPGRADES]
 
 PostgreSQL major changes its data directory's format, so each form of a stateful member states how its stored data is converted, and the engine runs that conversion:
 - Major upgrade with no `backup` target is refused
-- Major upgrade without a tried restore since the last full backup is refused
+- Major upgrade without a tried restore of the newest full backup or the one before it is refused
+- Window can fall between a full backup and its tried restore, so the one before counts
 - CloudNativePG calls an in-place upgrade an exceptional operation that carries inherent risks and recommends a full backup first
 - Catalog keeps an image of each major it can upgrade from, since a conversion needs the old major's programs and extension files
 - Kept images are the one exception to the rule that no code serves an older version
@@ -4576,12 +4910,16 @@ PostgreSQL major changes its data directory's format, so each form of a stateful
 - NixOS sets its major explicitly and never floats it, which is what held means here
 
 PostgreSQL:
-- Server's own `pg_upgrade --swap --jobs` runs in a one-off container, and no outside upgrade image is used
+- Server's own `pg_upgrade --swap --jobs --sync-method=fsync` runs in a one-off container, and no outside upgrade image is used
+- New major is never started unless `pg_upgrade` exited 0, since one a kill left starts and serves empty tables
+- Old folder holding `global/pg_control.old` after a failed run is restored by pgBackRest `--delta` from its backup, and the new major is made again by `initdb` before the rerun
+- Old folder without `global/pg_control.old` is intact, and the new major alone is made again
 - `pg_upgrade` to 19 keeps optimizer statistics
 - `pg_upgrade` to 19 refuses a cluster with btree_gist indexes on `inet` or `cidr`, or with CR or LF in a name
 - Procedure refuses such an instance by name before it stops anything
 - Full-text, `pg_trgm`, and `fuzzystrmatch` indexes need a reindex after an upgrade to 19, and the procedure runs it
-- One machine has no failover, so a major upgrade there stops that part while it runs
+- One machine has no failover, so a major upgrade there holds that part's writes under PgBouncer `PAUSE` inside the window while `pg_upgrade` runs
+- Apply after the merge runs `pg_upgrade --check --swap` against the running server, so the window starts no conversion that check refuses
 
 ### [25.3]-[BACKUP]
 
@@ -4589,11 +4927,13 @@ Backup is no app request: each form of a stateful member states how it backs up,
 
 Target:
 - Each environment backs up into `<backend>-<environment>-backup` at the vendor its `backup` value names
-- With no `backup` value, the target is the state vendor where its buckets are versioned under a default object lock
+- With no `backup` value, the target is the state vendor where its buckets are versioned under a default object lock, which R2 is not
+- R2 keeps no earlier version, and its lock refuses a replace and halts `filer.backup` at it, so an R2 state vendor holds no `backup` bucket
 - Target sits in its environment's machines' location
 - Bucket under `backup` is a resource the backend's unit creates
 - Bucket is versioned under a governance lock of the horizon plus 2 days
 - One key writes it, with no governance bypass, and every object carries `Content-MD5` or a checksum header
+- B2 key holding `writeFiles` hides a file by a plain `DELETE` with no `deleteFiles`, and the governance lock keeps each hidden version
 - Lifecycle rule deletes a version a day after its lock ends
 - Horizon is 7 days, and `horizon` of the vendor value raises it
 - Further targets are verified copies, never a second repository
@@ -4605,20 +4945,26 @@ Each stateful form backs up so:
 
 | [INDEX] | [FORM]            | [METHOD]                                                                   |
 | :-----: | :---------------- | :------------------------------------------------------------------------- |
-|  [01]   | PostgreSQL        | pgBackRest, a continuous WAL archive and a daily full backup with `verify` |
+|  [01]   | PostgreSQL        | Continuous WAL archive and a daily full backup with `verify` by pgBackRest |
 |  [02]   | Valkey            | Daily `valkey-cli --rdb` as a user of `-@all +replconf +sync +ping`        |
 |  [03]   | SeaweedFS         | `weed filer.backup` with no `-doDeleteFiles`                               |
-|  [04]   | Hosted bucket     | Daily copy by the maintenance job                                          |
+|  [04]   | Hosted bucket     | Daily pass of the engine's transfer by the maintenance job                 |
 |  [05]   | Hosted PostgreSQL | Daily `pg_dump -Fc`, beside its vendor's own point in time                 |
 
 PostgreSQL:
 - WAL archiving is standing configuration of the instance: an `archive_command`, and pgBackRest inside its image
 - `archive_timeout = 60s` bounds the archive's lag
+- `archive-push-queue-max` is the instance's headroom, so a failing archive drops WAL past it in place of filling the instance's project
+- WAL so dropped breaks point-in-time recovery until the next full backup
 - Base backups run from a timer the supervisor driver writes per stateful instance, since the engine is no resident watcher
-- pgBackRest's `verify` runs after each backup, and `expire` after each with `repo1-retention-full-type=time`
+- `verify` of pgBackRest runs after each backup, and `expire` after each with `repo1-retention-full-type=time`
 - Repository settings are `repo-bundle`, `repo-block`, `process-max=4`, and encryption
-- pgBackRest 2.60.1 accepts 19.0, since its unreleased flag for 19 accepts 19.0's catalog version
+- Release 2.60.1 of pgBackRest accepts 19.0, since its unreleased flag for 19 accepts 19.0's catalog version
 - `stanza-create`, `check`, a full backup, `verify`, and a point-in-time restore of 2.60.1 ran on 19.0
+
+Hosted bucket:
+- Maintenance job runs one pass of the transfer of section 25.6 from each hosted bucket into the backup bucket under `buckets/<bucket>/`
+- Key the source deleted becomes a delete marker there, so a restore reads the bucket's versions as of a time
 
 SeaweedFS:
 - Backup bucket keeps each object's earlier versions apart from the source's deletes
@@ -4665,7 +5011,7 @@ Tried restores:
 
 ### [25.5]-[MOVES]
 
-Change of a stateful instance's machine or form is a move the plan derives, shows with its phase, and carries out over the applies that follow the merge, the merge being its consent. No `moves` row, `at`, or migration file exists: such a row restates the diff that already changed the form or machine, and a dated row is a migration file under another name.
+Change of a stateful instance's machine or form is a move the plan derives, shows with its phase, copies at the apply that follows the merge, and cuts over inside its environment's window, the merge being its consent. No `moves` row, `at`, or migration file exists: such a row restates the diff that already changed the form or machine, and a dated row is a migration file under another name.
 
 Move runs in order, resuming from its recorded phase after an interruption:
 1. Engine records source and target, apart from later definition changes
@@ -4677,31 +5023,105 @@ Move runs in order, resuming from its recorded phase after an interruption:
 
 Methods by pair:
 
-| [INDEX] | [PAIR]                                           | [METHOD]                                                                            |
-| :-----: | :----------------------------------------------- | :---------------------------------------------------------------------------------- |
-|  [01]   | PostgreSQL between machines at one major         | Physical standby, promoted at cutover                                               |
-|  [02]   | PostgreSQL to or from a vendor, or across majors | Logical replication `FOR ALL TABLES, ALL SEQUENCES`, `REFRESH SEQUENCES` at cutover |
-|  [03]   | Valkey                                           | `REPLICAOF`, `FAILOVER`, and `CLIENT KILL TYPE normal` on the source                |
-|  [04]   | Object storage                                   | Copy, and a final copy with write keys revoked                                      |
-|  [05]   | Cache                                            | None                                                                                |
+| [INDEX] | [PAIR]                                           | [METHOD]                                                                          |
+| :-----: | :----------------------------------------------- | :-------------------------------------------------------------------------------- |
+|  [01]   | PostgreSQL between machines at one major         | Physical standby, promoted at cutover                                             |
+|  [02]   | PostgreSQL to or from a vendor, or across majors | Logical replication `FOR ALL TABLES, ALL SEQUENCES`, sequences carried at cutover |
+|  [03]   | PostgreSQL into an operator form                 | Row [02]'s method, the target made by the operator's schema-only import           |
+|  [04]   | Valkey                                           | `REPLICAOF`, `FAILOVER`, and `CLIENT KILL TYPE normal` on the source              |
+|  [05]   | Object storage                                   | Engine's transfer of section 25.6, then one pass with each key's writes revoked   |
+|  [06]   | Cache                                            | None                                                                              |
 
 Rules:
+- Logical moves carry sequences by `REFRESH SEQUENCES` at cutover where the target runs 19 or later
+- Target of an older major takes `setval` of each of the source's `pg_sequences` inside the fence, since its subscriber drops the publication's sequences without a word
+- Move into CloudNativePG is an `initdb.import` with `schemaOnly: true` from an `externalClusters` entry naming the source, and a `Subscription` to the publication the engine makes on the source
+- Engine runs the sequence step on the CloudNativePG primary at cutover
+- Operator's `Publication` holds no sequences, and its managed subscription refreshes none
+- CloudNativePG advises against `pg_basebackup` from a source outside Kubernetes, so a move into it at one major takes no physical standby
 - Logical replication is refused while the source holds a large object, an unlogged table, or a table with no replica identity, each named
 - Logical replication is refused where the release also changes structure
 - Derived move whose method cannot carry every record the source holds is refused, naming each kind it loses
 - Such a move runs only where `move: 'import'` states that loss
 - `instance(<part>, <name>, { move })` states another method from `physical`, `logical`, `copy`, and `import`, and declares only that field
-- Physical and logical streaming are two methods, Zitadel's import carries no passkey, and Neon's subscription dials the source
+- Physical and logical streaming are separate methods, Zitadel's import carries no passkey, and Neon's subscription dials the source
 - Diff that reverts the change while the move is unfinished is refused by name
 - Move to a vendor opens the source's port at its machine vendor's firewall to the target region's published addresses for the move's life
 - That port serves under a certificate the engine orders
 - `zirbana delete <instance>` deletes a retired source only after the target's first tried restore
+- It removes a retired R2 source's lock rule before emptying the bucket, since R2 empties no bucket while one stands
+- `move` of a bucket instance is refused, since object storage moves by one method
 
 Change of a queue's home is a phase of its database's move. The old home stops admitting, and sends there commit into its outbox; every old delivery is fenced, records change, and the mover resumes once the target is verified. The move carries waiting and finished jobs, receipts with their acceptance numbers, the high-water, slots, operations, waits, and events with their ids, since a retry after cutover meets its receipt only where receipts moved.
 
+### [25.6]-[TRANSFER]
+
+Object storage moves by the engine's own transfer, one form for every pair of SeaweedFS, RustFS, and R2, and for the daily copy of a hosted bucket:
+- Every call is presigned by `rusty-s3` and sent by `hyper`, as every other object call of the engine
+- Pass lists source and target with `ListObjectsV2` and walks both lists once together, in S3 byte order
+- Pass refuses a listing whose keys do not rise
+- Each listing splits into ranges at keys of the pass before, one range per processor of the job's machine
+- Key is copied where the target lacks it, its size or `ETag` differs, or the source's `Last-Modified` is not 2 s before the target's
+- Each `Last-Modified` is read against its own server's `Date`, and 2 s are the whole seconds of both `Date` headers
+- Key the target holds and the source lacks is deleted at the target
+- Every read carries `If-Match` of the listed `ETag`, and a key answering 412 waits for the next pass
+- Object is copied part for part as the source stores it, so the target's `ETag` equals the source's
+- Single part is one `PutObject` whose `Content-MD5` is its `ETag` where that is 32 hex digits, else the MD5 of a first read
+- Multipart object takes `x-amz-mp-parts-count` from `HeadObject ?partNumber=1`, and each part is read by `partNumber` twice: once for its MD5, once into `UploadPart` with it
+- Answered part `ETag` other than the MD5 sent retries the key
+- Each copy keeps `Content-Type`, `Cache-Control`, `Content-Disposition`, `Content-Encoding`, `Content-Language`, `Expires`, and every `x-amz-meta-` header, and adds none
+- Target's listing is the record of what was copied, and no manifest exists
+- Passes run unfenced while each copies fewer bytes than the one before, then one pass runs behind the fence
+- Move verifies when a fenced pass finds nothing to copy and nothing to delete
+- R2 refuses parts of unequal size, so a move into R2 stops before its fence naming each key whose parts differ
+- Move of a locked bucket writes each key once at its target, which the target's lock accepts as each key is new there
+- Target lock refusing a pass's write or delete stops the move naming that key
+- Each end takes a key pair of the move's own, made as a need's key and removed at the move's end
+
+Where passes run:
+- Passes of a move run as the own job `zirbana.move.<hash>` of the engine's copy, between applies, and each apply records its phase
+- Its machine holds the source's self-hosted end, else the target's, else is the environment's machine with most free memory
+- Under `'cluster'` it runs on the node holding the instance's pod and reaches the instance at its Service
+- Self-hosted end on its machine is reached at its loopback port, and a remote end at its `ENDPOINT`
+- Plan prints each move's passes, keys and bytes left, the last pass's length as its window of refused writes, and its operations priced at the target
+- R2 serves `CopyObject` within one endpoint alone, and a jurisdiction's endpoint reaches no bucket outside it, so no move copies server side
+- Neither SeaweedFS nor R2 holds `PutBucketReplication`, and `weed filer.sync` serves SeaweedFS pairs alone
+
+### [25.7]-[WINDOWS]
+
+One procedure runs every step that pauses an instance's writes, inside its environment's `window`:
+- Pausing steps are a move's cutover, a `major` upgrade, and a recreate a new image, a `postmaster` setting, or an immutable Valkey setting needs
+- Valkey takes every other setting by `CONFIG SET` at the apply, `maxmemory` among them
+- Each step is prepared at the apply after its merge
+- Preparing makes and copies a move's target, pulls both images, runs `pg_upgrade --check`, and creates a new container left unstarted
+- Release operation that prepared it ends `released`, and the step waits recorded beside the move's phase
+- Window is the stated `window`, else the hour of the day the environment's stateful instances took fewest writes
+- Writes are counted over the days the metric store holds, up to 28
+- Writes are PostgreSQL's `postgresql.operations` of `ins`, `upd`, `del`, and `hot_upd` and Valkey's `redis.commands.processed`
+- Derived window is recorded, and every plan of a named environment prints it with its writes and the busiest hour
+- Environment with no recorded writes runs each step at the apply
+- Each step pauses at the hour inside the window its own instance took fewest writes
+- Relay starts the environment's release job at that hour, which resumes the step as an operation with receipts
+- Step whose last hour took more writes than the busiest hour the store holds waits for the window's next hour, and the drift issue names it
+- Under `'machine'` a restart and a major upgrade hold writes under PgBouncer `PAUSE`, and a move fences as its method states
+- Under `'cluster'` standbys update first, and the primary switches over to an updated standby inside the window
+- While a logical move waits, a release that changes its source's structure is refused by name
+- `local` and preview copies run each step at the apply, since their parts serve the session or pull request that made them
+
+Hosted forms write the window into their vendor's maintenance window at every apply:
+
+| [INDEX] | [FORM]            | [FIELD]                               | [TAKES]                                                  |
+| :-----: | :---------------- | :------------------------------------ | :------------------------------------------------------- |
+|  [01]   | `neon.postgres()` | `maintenance_window`                  | Window as it is, a derived one on every weekday          |
+|  [02]   | `aiven.cache()`   | `maintenance_dow`, `maintenance_time` | Window's weekday of fewest writes, at the window's start |
+
+- Neon's `maintenance_window` holds `weekdays`, `start_time`, and `end_time`
+- Window a hosted form's vendor cannot hold inside its stated hours is refused by name, naming the vendor's fixed length
+- Steps the engine starts on a hosted instance take the window as on a machine
+
 ## [26]-[COMMANDS]
 
-The engine's commands, what `plan` prints, how `apply` bounds its changes, how each command logs, and how each exits.
+Commands of the engine, what `plan` prints, how `apply` bounds its changes, how each command logs, and how each exits.
 
 ### [26.1]-[SET]
 
@@ -4729,11 +5149,11 @@ Commands of the engine, each a command a person types and a call of the declarin
 ### [26.2]-[PLAN]
 
 `plan` and `apply` take the environment as their one positional argument, `local` where none is given, since `local` is the one environment every definition holds:
-- An environment the document lacks is refused, naming `local` and each environment it holds
+- Environments the document lacks are refused, naming `local` and each environment it holds
 - `plan` installs and starts nothing, since a plan prints what an apply would change and changes nothing
 - Where Docker does not answer, a plan of `local` prints `containers: planned once Docker answers` in place of its container rows
-- A backend with no container starts no guest and installs no Docker, at plan and at apply
-- A plan of a named environment reads its secret store and refuses each missing secret by name, and changes nothing there
+- Backends with no container start no guest and install no Docker, at plan and at apply
+- Plans of a named environment read its secret store and refuse each missing secret by name, and change nothing there
 - `plan` exits 0 whether or not it names changes, with the changes printed, since a change is no failure
 - `terraform plan` exits 0 the same way unless asked for a detailed code
 - `plan` prints text, and JSON under `--json`, as `terraform plan` and `pulumi preview` do
@@ -4744,7 +5164,7 @@ Each text row is `<thing> <name>: <said>`, and each JSON row holds `thing`, `nam
 | [INDEX] | [THING]     | [ROW_OF]                                                    |
 | :-----: | :---------- | :---------------------------------------------------------- |
 |  [01]   | `engine`    | This engine's version and its copy in the engine's folder   |
-|  [02]   | `timer`     | The timer that runs `tend`                                  |
+|  [02]   | `timer`     | Timer that runs `tend`                                      |
 |  [03]   | `image`     | Image a container pulls, named by its routes                |
 |  [04]   | `network`   | Docker network                                              |
 |  [05]   | `volume`    | Docker volume                                               |
@@ -4753,15 +5173,15 @@ Each text row is `<thing> <name>: <said>`, and each JSON row holds `thing`, `nam
 |  [08]   | `instance`  | Part instance, by its name, its member's, or its category's |
 |  [09]   | `process`   | Process of an app, as `<app>.<process>`                     |
 
-A plan of `local` prints each change as its act: `start`, `restart`, `unchanged`, `pull`, `create`, `recreate`, `update`, `remove`, `load`, `reload`, or `write`:
+Plans of `local` print each change as its act: `start`, `restart`, `unchanged`, `pull`, `create`, `recreate`, `update`, `remove`, `load`, `reload`, or `write`:
 - On a Mac its first line is `guest: <act>`, the Linux guest started, restarted for an edit, or unchanged
 - Containers a guest restart stops are rows of `restart` before every other row
 - `engine <version>` is `write` or `unchanged`, and `timer <name>` is `load`, `reload`, `write`, or `unchanged`
 - JSON holds `guest`, `restarted`, `engine`, `containers`, and `daemons`, `containers` null where Docker does not answer
 
-A plan of a named environment prints where each thing runs as placement places it, sorted by thing and then name:
-- A process names each machine with its replica count, as `on box (2), web (1)` and in JSON `"on": {"box": 2, "web": 1}`
-- A process also prints what it runs where it states an `entry`, `once` where it runs to completion, and each of `memory`, `cpus`, and `gpus` it states
+Plans of a named environment print where each thing runs as placement places it, sorted by thing and then name:
+- Processes name each machine with their replica count, as `on box (2), web (1)` and in JSON `"on": {"box": 2, "web": 1}`
+- Processes print what they run where they state an `entry`, `once` where they run to completion, and each of `memory`, `cpus`, and `gpus` they state
 - Every other thing names its one machine, `on web` and `"on": "web"`, or its vendor, `at <vendor>` and `"at": "<vendor>"`
 - Each route, stated or derived, prints by its host, as `route search.example.com/api: to portfolio.web`, and in JSON under `routes`
 - JSON holds those rows under `placed`
@@ -4771,33 +5191,33 @@ A plan of a named environment prints where each thing runs as placement places i
 - `apply` prints its plan, then carries it out
 - `apply` makes at most as many changes at once as its bound: `--parallel <n>` where stated, else `std::thread::available_parallelism`
 - Pulumi and Compose spell that bound `--parallel`, and a bound of 0 is refused as usage
-- A command takes every bound from its caller, and `plan` bounds its reads by this computer's processors
+- Commands take every bound from their caller, and `plan` bounds its reads by this computer's processors
 
 ### [26.4]-[LOGGING]
 
 - Each command logs to standard error: warnings by default, information under `-v`, debugging under `-vv`, and nothing under `-q`
 - `-v` and `-q` are global and exclusive, as `clap-verbosity-flag` gives them, and its level is the default directive of `EnvFilter`
 - `ZIRBANA_LOG` holds `tracing-subscriber` filter directives, which replace that level wherever the variable holds one
-- An empty `ZIRBANA_LOG` keeps the level, and a value that holds no filter is refused as usage
-- The variable takes the product's `ZIRBANA_` prefix, so a consumer's `RUST_LOG` reaches no engine
-- A failed command writes `error:` and its chain of causes to standard error under every level
+- Empty `ZIRBANA_LOG` keeps the level, and a value that holds no filter is refused as usage
+- `ZIRBANA_LOG` takes the product's `ZIRBANA_` prefix, so a consumer's `RUST_LOG` reaches no engine
+- Failed commands write `error:` and their chain of causes to standard error under every level
 
 ### [26.5]-[EXIT]
 
-A command that succeeds exits 0, as does `--help` and `--version`. A failed command exits with the `sysexits` code of its cause:
+Commands that succeed exit 0, as do `--help` and `--version`. A failed command exits with the `sysexits` code of its cause:
 
 | [INDEX] | [CODE] | [NAME]        | [CAUSE]                                                                               |
 | :-----: | :----- | :------------ | :------------------------------------------------------------------------------------ |
-|  [01]   | 64     | `USAGE`       | An argument the parser refuses, an environment or app the definition lacks, a filter  |
-|  [02]   | 65     | `DATAERR`     | A document the engine refuses, a failed build, a share or record it cannot read       |
+|  [01]   | 64     | `USAGE`       | Argument the parser refuses, an environment or app the definition lacks, a filter     |
+|  [02]   | 65     | `DATAERR`     | Document the engine refuses, a failed build, a share or record it cannot read         |
 |  [03]   | 66     | `NOINPUT`     | No definition in this directory                                                       |
 |  [04]   | 69     | `UNAVAILABLE` | Docker, a machine, a vendor, or the secret store not answering, or a step not reached |
-|  [05]   | 70     | `SOFTWARE`    | A fault of the engine itself                                                          |
+|  [05]   | 70     | `SOFTWARE`    | Fault of the engine itself                                                            |
 |  [06]   | 71     | `OSERR`       | This computer's facts unread                                                          |
-|  [07]   | 73     | `CANTCREAT`   | A Docker object another project holds under a wanted name                             |
-|  [08]   | 75     | `TEMPFAIL`    | A lock another run holds, or an image moved under its pin                             |
-|  [09]   | 76     | `PROTOCOL`    | An answer the engine cannot read                                                      |
-|  [10]   | 77     | `NOPERM`      | A key, token, or host key refused                                                     |
+|  [07]   | 73     | `CANTCREAT`   | Docker object another project holds under a wanted name                               |
+|  [08]   | 75     | `TEMPFAIL`    | Lock another run holds, or an image moved under its pin                               |
+|  [09]   | 76     | `PROTOCOL`    | Answer the engine cannot read                                                         |
+|  [10]   | 77     | `NOPERM`      | Key, token, or host key refused                                                       |
 |  [11]   | 78     | `CONFIG`      | Both definition files, a failed definition, a missing secret, an untunnelled Docker   |
 
-- A file or socket error exits with the code its I/O kind maps to
+- File or socket errors exit with the code their I/O kind maps to

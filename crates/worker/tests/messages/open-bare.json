@@ -1,1 +1,1 @@
-{ "source": { "store": "memory" } }
+{ "source": { "queue": { "store": "memory" } } }

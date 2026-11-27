@@ -12,8 +12,8 @@
         "**/*.tsbuildinfo": true,
         "**/dist": true,
         "**/node_modules": true,
-        "live-tests/tests/engine_binary_arrives/nuget/bin": true,
-        "live-tests/tests/engine_binary_arrives/nuget/obj": true,
+        "live-tests/tests/**/bin": true,
+        "live-tests/tests/**/obj": true,
         "target": true
     },
     "files.watcherExclude": {
@@ -26,8 +26,8 @@
         "**/node_modules/**": true,
         ".scratch/**": true,
         "docs/research/**": true,
-        "live-tests/tests/engine_binary_arrives/nuget/bin/**": true,
-        "live-tests/tests/engine_binary_arrives/nuget/obj/**": true,
+        "live-tests/tests/**/bin/**": true,
+        "live-tests/tests/**/obj/**": true,
         "target/**": true
     },
 

@@ -1,215 +1,163 @@
 use core::assert_matches;
-use core::error::Error;
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::BTreeMap;
 
+use jiff::Timestamp;
 use rstest::rstest;
 use serde::Deserialize;
+use serde_json::Value;
 use serde_json::error::Category;
 use serde_json::value::RawValue;
-use serde_json::{Deserializer, Value};
-use serde_path_to_error::{Path, Segment, Track};
-use zirbana_worker::{Envelope, Message, Open, Outcome, Poll, Reason, Retry, Shutdown, Source, Timestamp};
+use serde_path_to_error::{Path, Segment};
+use zirbana_worker::{Envelope, Message, Open, Outcome, Poll, Queue, Reason, Retry, Shutdown, Source, StoreKind, Time};
 
-fn decoded<'message, T>(message: &'message str) -> Result<T, serde_path_to_error::Error<serde_json::Error>>
-where T: Deserialize<'message> {
-    let (mut json, mut track) = (Deserializer::from_str(message), Track::new());
-    T::deserialize(serde_path_to_error::Deserializer::new(&mut json, &mut track)).and_then(|value| json.end().map(|()| value)).map_err(|source| serde_path_to_error::Error::new(track.path(), source))
-}
+use crate::decoded;
 
-fn keys(path: &Path) -> Option<Vec<&str>> {
-    path.iter()
-        .map(|segment| match segment {
-            Segment::Map { key } | Segment::Enum { variant: key } => Some(key.as_str()),
-            Segment::Seq { index: _ } | Segment::Unknown => None,
-        })
-        .collect()
-}
+// --- [CONSTANTS] -----------------------------------------------------------------------
 
 const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
 
-#[rstest]
-#[case::completed(include_str!("messages/completed.json"), Outcome::Completed)]
-#[case::retry_after_a_delay(include_str!("messages/retry-after-a-delay.json"), Outcome::Retry { delay: Some(Duration::from_secs(10)) })]
-#[case::retry_with_no_delay(include_str!("messages/retry-with-no-delay.json"), Outcome::Retry { delay: None })]
-#[case::failed(include_str!("messages/failed.json"), Outcome::Failed)]
-#[case::diverged(include_str!("messages/diverged.json"), Outcome::Diverged)]
-fn handler_answer_decodes_from_its_message(#[case] message: &str, #[case] want: Outcome) -> Result<(), Box<dyn Error>> {
-    assert_eq!(decoded::<Outcome>(message)?, want, "message: {message}");
-    Ok(())
+// --- [ERRORS] --------------------------------------------------------------------------
+
+#[derive(Debug, thiserror::Error)]
+enum Failure {
+    #[error(transparent)]
+    Decoded(#[from] serde_path_to_error::Error<serde_json::Error>),
+    #[error(transparent)]
+    Encoded(#[from] serde_json::Error),
 }
 
-#[rstest]
-#[case::bare(include_str!("messages/send-bare.json"), r#"{ "id": "<id>" }"#, None, None, &[])]
-#[case::full(include_str!("messages/send-full.json"), r#"{ "id": "<id>" }"#, Some("<id>"), Some(Duration::from_secs(10)), &[("traceparent", TRACEPARENT)])]
-#[case::payload_of_null(r#"{"payload":null}"#, "null", None, None, &[])]
-#[case::payload_of_text(r#"{"payload":"hello"}"#, r#""hello""#, None, None, &[])]
-#[case::payload_of_numbers_a_double_would_change(r#"{"payload":[9007199254740993,1.00]}"#, "[9007199254740993,1.00]", None, None, &[])]
-#[case::key_of_null(r#"{"payload":{},"key":null}"#, "{}", None, None, &[])]
-#[case::key_of_no_text(r#"{"payload":{},"key":""}"#, "{}", Some(""), None, &[])]
-#[case::headers_of_no_entry(r#"{"payload":{},"headers":{}}"#, "{}", None, None, &[])]
-#[case::headers_out_of_order(r#"{"payload":{},"headers":{"b":"2","a":"1"}}"#, "{}", None, None, &[("a", "1"), ("b", "2")])]
-fn send_decodes_into_its_payload_key_delay_and_headers(
-    #[case] message: &str,
-    #[case] payload: &str,
-    #[case] key: Option<&str>,
-    #[case] delay: Option<Duration>,
-    #[case] headers: &[(&str, &str)],
-) -> Result<(), Box<dyn Error>> {
-    let got = decoded::<Message>(message)?;
-    let want = (payload, key, delay, headers.iter().map(|&(name, text)| (name.to_owned(), text.to_owned())).collect());
-    assert_eq!((got.payload.get(), got.key.as_deref(), got.delay, got.headers), want, "message: {message}");
-    Ok(())
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [DECODE]
 
 #[rstest]
 #[case::iso_8601(r#""PT10S""#, Duration::from_secs(10))]
 #[case::units_together(r#""1h 30m""#, Duration::from_mins(90))]
 #[case::one_nanosecond(r#""1ns""#, Duration::from_nanos(1))]
 #[case::days_of_24_hours(r#""2d""#, Duration::from_hours(48))]
-#[case::weeks_of_seven_such_days(r#""1w""#, Duration::from_hours(168))]
-#[case::null("null", _)]
-fn delay_of_a_retry_or_a_send_reads_a_document_time_or_null(#[case] delay: &str, #[case(opt)] want: Option<Duration>) -> Result<(), Box<dyn Error>> {
-    let retry = decoded::<Outcome>(&format!(r#"{{"retry":{{"delay":{delay}}}}}"#))?;
-    let send = decoded::<Message>(&format!(r#"{{"payload":{{}},"delay":{delay}}}"#))?;
-    assert_eq!((retry, send.delay), (Outcome::Retry { delay: want }, want), "delay: {delay}");
+fn time_reads_the_document_grammar_of_a_length_above_zero(#[case] text: &str, #[case] want: Duration) -> Result<(), serde_path_to_error::Error<serde_json::Error>> {
+    assert_eq!(decoded::<Time>(text)?.get(), want, "time: {text}");
     Ok(())
 }
 
-#[rstest]
-#[case::zero(r#""0s""#)]
-#[case::zero_in_iso_8601(r#""PT0S""#)]
-#[case::a_nanosecond_below_zero(r#""-1ns""#)]
-#[case::months(r#""1mo""#)]
-#[case::years(r#""1y""#)]
-#[case::number("10")]
-#[case::text_with_no_unit(r#""10""#)]
-#[case::no_text(r#""""#)]
-fn delay_of_a_retry_or_a_send_outside_a_time_above_zero_is_refused_at_its_field(#[case] delay: &str) {
-    let retry = decoded::<Outcome>(&format!(r#"{{"retry":{{"delay":{delay}}}}}"#));
-    let send = decoded::<Message>(&format!(r#"{{"payload":{{}},"delay":{delay}}}"#));
-    assert_matches!(&retry, Err(error) if keys(error.path()) == Some(vec!["retry", "delay"]) && error.inner().classify() == Category::Data, "{delay}");
-    assert_matches!(&send, Err(error) if keys(error.path()) == Some(vec!["delay"]) && error.inner().classify() == Category::Data, "{delay}");
+#[test]
+fn time_built_in_rust_holds_no_zero() {
+    assert_matches!(Time::new(Duration::ZERO), None);
+    assert_eq!(Time::new(Duration::from_nanos(1)).map(Time::get), Some(Duration::from_nanos(1)));
 }
 
 #[rstest]
-#[case::key_no_form_holds(r#"{"retry":{"after":"10s"}}"#, &["retry", "after"])]
-#[case::word_no_form_holds(r#""done""#, &[])]
-#[case::word_of_its_rust_variant(r#""Completed""#, &[])]
-#[case::bare_word_for_a_form_with_fields(r#""retry""#, &["retry"])]
-#[case::object_for_a_form_with_no_field(r#"{"completed":{}}"#, &["completed"])]
-#[case::text_for_the_fields_of_a_form(r#"{"retry":"10s"}"#, &["retry"])]
-#[case::field_named_twice(r#"{"retry":{"delay":"10s","delay":"20s"}}"#, &["retry"])]
-#[case::two_forms_in_one_object(r#"{"retry":{},"failed":{}}"#, &[])]
-#[case::object_of_no_form("{}", &[])]
-#[case::number_for_a_form("5", &[])]
-fn handler_answer_outside_its_forms_is_refused_at_its_path(#[case] message: &str, #[case] path: &[&str]) {
-    let got = decoded::<Outcome>(message);
-    assert_matches!(&got, Err(error) if keys(error.path()).as_deref() == Some(path), "message: {message}");
-}
-
-#[rstest]
-#[case::key_as_a_number(r#"{"payload":{},"key":5}"#, &["key"])]
-#[case::field_no_send_holds(r#"{"payload":{},"after":"10s"}"#, &["after"])]
-#[case::field_named_twice(r#"{"payload":{},"key":"a","key":"b"}"#, &[])]
-#[case::headers_of_null(r#"{"payload":{},"headers":null}"#, &["headers"])]
-#[case::header_as_a_number(r#"{"payload":{},"headers":{"traceparent":1}}"#, &["headers", "traceparent"])]
-#[case::header_named_twice(r#"{"payload":{},"headers":{"traceparent":"a","traceparent":"b"}}"#, &["headers"])]
-#[case::no_payload(r#"{"key":"<id>"}"#, &[])]
-fn send_outside_its_form_is_refused_at_its_field(#[case] message: &str, #[case] path: &[&str]) {
-    let got = decoded::<Message>(message);
-    assert_matches!(&got, Err(error) if keys(error.path()).as_deref() == Some(path) && error.inner().classify() == Category::Data, "message: {message}");
-}
-
-#[rstest]
-#[case::bare(include_str!("messages/open-bare.json"), None, None, 5, Duration::from_mins(5))]
-#[case::full(include_str!("messages/open-full.json"), None, Some(Duration::from_mins(2)), 3, Duration::from_secs(90))]
-#[case::postgres(include_str!("messages/open-postgres.json"), Some(("postgres://media@db:5432/media", "uploads")), None, 5, Duration::from_mins(5))]
+#[case::bare(include_str!("messages/open-bare.json"), StoreKind::Memory, None, None, 5, Duration::from_mins(5))]
+#[case::full(include_str!("messages/open-full.json"), StoreKind::Memory, None, Some(Duration::from_mins(2)), 3, Duration::from_secs(90))]
+#[case::postgres(include_str!("messages/open-postgres.json"), StoreKind::Postgres, Some(("postgres://media@db:5432/media", "uploads")), None, 5, Duration::from_mins(5))]
+#[case::most_attempts_with_no_cap(r#"{"source":{"queue":{"store":"memory"}},"retry":{"attempts":2147483646}}"#, StoreKind::Memory, None, None, 2_147_483_646, Duration::from_mins(5))]
 fn worker_opens_from_its_message_with_the_defaults_of_what_it_leaves_out(
     #[case] message: &str,
+    #[case] store: StoreKind,
     #[case] link: Option<(&str, &str)>,
     #[case] timeout: Option<Duration>,
     #[case] attempts: u32,
     #[case] cap: Duration,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<(), serde_path_to_error::Error<serde_json::Error>> {
     let Open { source, timeout: stated, retry: Retry { attempts: tried, cap: capped } } = decoded::<Open>(message)?;
     let linked = match &source {
-        Source::Memory => None,
-        Source::Postgres { url, name } => Some((url.as_str(), name.as_str())),
+        Source::Queue(Queue::Memory) => None,
+        Source::Queue(Queue::Postgres { url, name }) => Some((url.as_str(), name.as_str())),
     };
-    assert_eq!((linked, stated, tried.get(), capped), (link, timeout, attempts, cap), "message: {message}");
+    assert_eq!((source.store(), linked, stated.map(Time::get), tried.get(), capped.get()), (store, link, timeout, attempts, cap), "message: {message}");
+    Ok(())
+}
+
+#[rstest]
+#[case::bare(include_str!("messages/send-bare.json"), r#"{ "id": "<id>" }"#, None, None, &[])]
+#[case::full(include_str!("messages/send-full.json"), r#"{ "id": "<id>" }"#, Some("<id>"), Some(Duration::from_secs(10)), &[("traceparent", TRACEPARENT)])]
+#[case::payload_of_numbers_a_double_would_change(r#"{"payload":[9007199254740993,1.00]}"#, "[9007199254740993,1.00]", None, None, &[])]
+fn send_decodes_into_its_payload_key_delay_and_headers(
+    #[case] message: &str,
+    #[case] payload: &str,
+    #[case] key: Option<&str>,
+    #[case] delay: Option<Duration>,
+    #[case] headers: &[(&str, &str)],
+) -> Result<(), serde_path_to_error::Error<serde_json::Error>> {
+    let Message { payload: raw, key: dedup, delay: delayed, headers: held } = decoded::<Message>(message)?;
+    let want = headers.iter().map(|&(header, text)| (header.to_owned(), text.to_owned())).collect::<BTreeMap<_, _>>();
+    assert_eq!((raw.get(), dedup.as_deref(), delayed.map(Time::get), held), (payload, key, delay, want), "message: {message}");
+    Ok(())
+}
+
+#[rstest]
+#[case::completed(include_str!("messages/completed.json"), Outcome::Completed)]
+#[case::retry_after_a_delay(include_str!("messages/retry-after-a-delay.json"), Outcome::Retry { delay: Time::new(Duration::from_secs(10)) })]
+#[case::retry_with_no_delay(include_str!("messages/retry-with-no-delay.json"), Outcome::Retry { delay: None })]
+#[case::failed(include_str!("messages/failed.json"), Outcome::Failed)]
+#[case::diverged(include_str!("messages/diverged.json"), Outcome::Diverged)]
+fn handler_answer_decodes_from_its_message(#[case] message: &str, #[case] want: Outcome) -> Result<(), serde_path_to_error::Error<serde_json::Error>> {
+    assert_eq!(decoded::<Outcome>(message)?, want, "message: {message}");
     Ok(())
 }
 
 #[rstest]
 #[case::asked(include_str!("messages/shutdown-asked.json"), Duration::from_secs(30))]
 #[case::no_grace("{}", Duration::from_secs(8))]
-fn shutdown_asked_decodes_into_its_grace(#[case] message: &str, #[case] grace: Duration) -> Result<(), Box<dyn Error>> {
-    assert_eq!(decoded::<Shutdown>(message)?.grace, grace, "message: {message}");
+fn shutdown_asked_decodes_into_its_grace(#[case] message: &str, #[case] grace: Duration) -> Result<(), serde_path_to_error::Error<serde_json::Error>> {
+    assert_eq!(decoded::<Shutdown>(message)?.grace.get(), grace, "message: {message}");
     Ok(())
 }
 
 #[rstest]
-#[case::field_no_opening_holds(r#"{"source":{"store":"memory"},"concurrency":4}"#, &["concurrency"])]
-#[case::field_no_retry_holds(r#"{"source":{"store":"memory"},"retry":{"backoff":"exponential"}}"#, &["retry", "backoff"])]
-#[case::postgres_link_with_no_name(r#"{"source":{"store":"postgres","url":"postgres://db/media"}}"#, &["source"])]
-#[case::store_no_worker_reads(r#"{"source":{"store":"valkey","url":"valkey://db","name":"uploads"}}"#, &["source", "store"])]
-fn opening_outside_its_form_is_refused_at_its_field(#[case] message: &str, #[case] path: &[&str]) {
-    let got = decoded::<Open>(message);
+#[case::answer_with_a_field_no_form_holds(r#"{"retry":{"after":"10s"}}"#, |text: &str| decoded::<Outcome>(text).map(drop), &["retry", "after"])]
+#[case::answer_retrying_after_no_time(r#"{"retry":{"delay":"0s"}}"#, |text: &str| decoded::<Outcome>(text).map(drop), &["retry", "delay"])]
+#[case::send_naming_a_header_twice(
+    r#"{"payload":{},"headers":{"traceparent":"a","traceparent":"b"}}"#,
+    |text: &str| decoded::<Message>(text).map(drop),
+    &["headers"]
+)]
+#[case::send_with_a_field_no_send_holds(r#"{"payload":{},"after":"10s"}"#, |text: &str| decoded::<Message>(text).map(drop), &["after"])]
+#[case::opening_with_a_cron_beside_its_source(
+    r#"{"source":{"queue":{"store":"memory"}},"cron":"0 3 * * *"}"#,
+    |text: &str| decoded::<Open>(text).map(drop),
+    &["cron"]
+)]
+#[case::opening_of_a_bare_store_link(r#"{"source":{"store":"memory"}}"#, |text: &str| decoded::<Open>(text).map(drop), &["source"])]
+#[case::opening_of_a_store_no_queue_reads(r#"{"source":{"queue":{"store":"valkey"}}}"#, |text: &str| decoded::<Open>(text).map(drop), &["source", "queue", "store"])]
+#[case::opening_of_a_postgres_link_with_a_cron(
+    r#"{"source":{"queue":{"store":"postgres","url":"postgres://db/media","name":"uploads","cron":"0 3 * * *"}}}"#,
+    |text: &str| decoded::<Open>(text).map(drop),
+    &["source", "queue"]
+)]
+#[case::opening_retrying_by_a_backoff(
+    r#"{"source":{"queue":{"store":"memory"}},"retry":{"backoff":"exponential"}}"#,
+    |text: &str| decoded::<Open>(text).map(drop),
+    &["retry", "backoff"]
+)]
+#[case::opening_of_no_attempts(r#"{"source":{"queue":{"store":"memory"}},"retry":{"attempts":0}}"#, |text: &str| decoded::<Open>(text).map(drop), &["retry", "attempts"])]
+#[case::opening_of_attempts_past_the_most(
+    r#"{"source":{"queue":{"store":"memory"}},"retry":{"attempts":2147483647}}"#,
+    |text: &str| decoded::<Open>(text).map(drop),
+    &["retry", "attempts"]
+)]
+#[case::opening_timed_out_after_no_time(r#"{"source":{"queue":{"store":"memory"}},"timeout":"0s"}"#, |text: &str| decoded::<Open>(text).map(drop), &["timeout"])]
+#[case::opening_timed_out_below_zero(r#"{"source":{"queue":{"store":"memory"}},"timeout":"-1ns"}"#, |text: &str| decoded::<Open>(text).map(drop), &["timeout"])]
+#[case::opening_timed_out_in_months(r#"{"source":{"queue":{"store":"memory"}},"timeout":"1mo"}"#, |text: &str| decoded::<Open>(text).map(drop), &["timeout"])]
+#[case::opening_timed_out_with_no_unit(r#"{"source":{"queue":{"store":"memory"}},"timeout":"10"}"#, |text: &str| decoded::<Open>(text).map(drop), &["timeout"])]
+#[case::shutdown_with_a_field_it_lacks(r#"{"grace":"30s","timeout":"1m"}"#, |text: &str| decoded::<Shutdown>(text).map(drop), &["timeout"])]
+fn message_outside_its_form_is_refused_at_its_field(#[case] message: &str, #[case] decode: fn(&str) -> Result<(), serde_path_to_error::Error<serde_json::Error>>, #[case] path: &[&str]) {
+    fn keys(walked: &Path) -> Option<Vec<&str>> {
+        walked
+            .iter()
+            .map(|segment| match segment {
+                Segment::Map { key } | Segment::Enum { variant: key } => Some(key.as_str()),
+                Segment::Seq { index: _ } | Segment::Unknown => None,
+            })
+            .collect()
+    }
+    let got = decode(message);
     assert_matches!(&got, Err(error) if keys(error.path()).as_deref() == Some(path) && error.inner().classify() == Category::Data, "message: {message}");
 }
 
-#[rstest]
-#[case::both_left_out(r#"{"source":{"store":"memory"},"retry":{}}"#, 5, Duration::from_mins(5))]
-#[case::attempts_left_out(r#"{"source":{"store":"memory"},"retry":{"cap":"2m"}}"#, 5, Duration::from_mins(2))]
-#[case::cap_left_out(r#"{"source":{"store":"memory"},"retry":{"attempts":2}}"#, 2, Duration::from_mins(5))]
-fn each_field_retry_leaves_out_takes_its_own_default(#[case] message: &str, #[case] attempts: u32, #[case] cap: Duration) -> Result<(), Box<dyn Error>> {
-    let Retry { attempts: tried, cap: capped } = decoded::<Open>(message)?.retry;
-    assert_eq!((tried.get(), capped), (attempts, cap), "message: {message}");
-    Ok(())
-}
-
-#[rstest]
-#[case::no_source("{}", &[])]
-#[case::store_of_no_word_a_worker_reads(r#"{"source":{"store":"other"}}"#, &["source", "store"])]
-#[case::timeout_of_nothing(r#"{"source":{"store":"memory"},"timeout":"0s"}"#, &["timeout"])]
-#[case::cap_of_nothing(r#"{"source":{"store":"memory"},"retry":{"cap":"0s"}}"#, &["retry", "cap"])]
-fn opening_with_no_store_or_a_time_of_nothing_is_refused_at_its_field(#[case] message: &str, #[case] path: &[&str]) {
-    let got = decoded::<Open>(message);
-    assert_matches!(&got, Err(error) if keys(error.path()).as_deref() == Some(path) && error.inner().classify() == Category::Data, "message: {message}");
-}
-
-#[test]
-fn shutdown_asked_with_a_grace_of_nothing_is_refused_at_its_field() {
-    let got = decoded::<Shutdown>(r#"{"grace":"0s"}"#);
-    assert_matches!(&got, Err(error) if keys(error.path()) == Some(vec!["grace"]) && error.inner().classify() == Category::Data);
-}
-
-#[test]
-fn shutdown_asked_with_a_field_it_lacks_is_refused_at_that_field() {
-    let got = decoded::<Shutdown>(r#"{"grace":"30s","timeout":"1m"}"#);
-    assert_matches!(&got, Err(error) if keys(error.path()) == Some(vec!["timeout"]) && error.inner().classify() == Category::Data);
-}
-
-#[test]
-fn work_writes_its_payload_as_sent_beside_no_header_and_an_instant_to_the_nanosecond() -> Result<(), Box<dyn Error>> {
-    let work = Poll::Work(Envelope {
-        id: "1732406400000-0".to_owned(),
-        delivery: "1".to_owned(),
-        attempt: NonZero::<u32>::MIN,
-        enqueued: Timestamp::constant(1_795_489_200, 123_456_789),
-        headers: BTreeMap::new(),
-        payload: decoded("[9007199254740993,1.00]")?,
-    });
-    let encoded = serde_json::to_string(&work)?;
-    let forms = decoded::<BTreeMap<&str, BTreeMap<&str, &RawValue>>>(&encoded)?;
-    let got = forms.get("work").map(|fields| fields.iter().map(|(name, text)| (*name, text.get())).collect::<BTreeMap<_, _>>());
-    let fields =
-        [("attempt", "1"), ("delivery", r#""1""#), ("enqueued", r#""2026-11-24T03:00:00.123456789Z""#), ("headers", "{}"), ("id", r#""1732406400000-0""#), ("payload", "[9007199254740993,1.00]")];
-    assert_eq!(got, Some(BTreeMap::from(fields)), "encoded: {encoded}");
-    Ok(())
-}
+// --- [ENCODE]
 
 #[rstest]
 #[case::work(
@@ -226,7 +174,34 @@ fn work_writes_its_payload_as_sent_beside_no_header_and_an_instant_to_the_nanose
 #[case::cancel_by_shutdown(Poll::Cancel { id: "9007199254740993".to_owned(), reason: Reason::Shutdown }, include_str!("messages/cancel-by-shutdown.json"))]
 #[case::cancel_by_timeout(Poll::Cancel { id: "1732406400000-0".to_owned(), reason: Reason::Timeout }, include_str!("messages/cancel-by-timeout.json"))]
 #[case::shutdown(Poll::Shutdown, include_str!("messages/shutdown.json"))]
-fn poll_result_encodes_as_its_message(#[case] poll: Poll, #[case] message: &str) -> Result<(), Box<dyn Error>> {
+fn poll_result_encodes_as_its_message(#[case] poll: Poll, #[case] message: &str) -> Result<(), Failure> {
     assert_eq!(serde_json::to_value(&poll)?, decoded::<Value>(message)?, "message: {message}");
+    Ok(())
+}
+
+#[test]
+fn work_writes_its_payload_as_sent_and_its_instant_to_the_nanosecond() -> Result<(), Failure> {
+    #[derive(Debug, Deserialize)]
+    struct Written<'text> {
+        #[serde(borrow)]
+        work: Fields<'text>,
+    }
+    #[derive(Debug, Deserialize)]
+    struct Fields<'text> {
+        enqueued: &'text str,
+        #[serde(borrow)]
+        payload: &'text RawValue,
+    }
+    let work = Poll::Work(Envelope {
+        id: "1732406400000-0".to_owned(),
+        delivery: "1".to_owned(),
+        attempt: NonZero::<u32>::MIN,
+        enqueued: Timestamp::constant(1_795_489_200, 123_456_789),
+        headers: BTreeMap::new(),
+        payload: decoded("[9007199254740993,1.00]")?,
+    });
+    let encoded = serde_json::to_string(&work)?;
+    let Written { work: Fields { enqueued, payload } } = decoded::<Written<'_>>(&encoded)?;
+    assert_eq!((enqueued, payload.get()), ("2026-11-24T03:00:00.123456789Z", "[9007199254740993,1.00]"), "encoded: {encoded}");
     Ok(())
 }

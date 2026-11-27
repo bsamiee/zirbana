@@ -1,1 +1,1 @@
-{ "source": { "store": "postgres", "url": "postgres://media@db:5432/media", "name": "uploads" } }
+{ "source": { "queue": { "store": "postgres", "url": "postgres://media@db:5432/media", "name": "uploads" } } }

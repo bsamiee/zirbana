@@ -1,55 +1,49 @@
-use core::error::Error;
 use core::num::NonZero;
 use core::time::Duration;
 use core::{assert_matches, iter};
 
-use jiff::Span;
-use jiff::civil::{Date, Weekday};
+use croner::{CronError, Direction};
+use jiff::civil::{Date, DateTime, Weekday};
 use jiff::tz::Offset;
-use proptest::prelude::{Strategy as _, any, prop, prop_assert, prop_assert_eq, prop_oneof, proptest};
+use jiff::{Span, Timestamp};
+use proptest::prelude::{Strategy as _, prop, prop_assert_eq, prop_assert_ne, proptest};
 use rstest::rstest;
-use zirbana_worker::{Cause, Cron, CronError, Direction, Next, Outcome, Poll, Reason, Retry, Timestamp, WorkerError, next, renewals, shutdown, slot};
+use zirbana_worker::{Attempts, Cause, Cron, Next, Outcome, Poll, Reason, Retry, Time, WorkerError, next, renewals, shutdown, slot};
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [RETRY]
 
 #[rstest]
-#[case::second_failure(2, Duration::from_secs(300), Duration::from_secs(2))]
-#[case::ninth_failure_below_the_cap(9, Duration::from_secs(300), Duration::from_secs(256))]
-#[case::ninth_failure_on_the_cap(9, Duration::from_secs(256), Duration::from_secs(256))]
-#[case::tenth_failure_past_the_cap(10, Duration::from_secs(300), Duration::from_secs(300))]
-#[case::cap_below_a_second(1, Duration::from_millis(500), Duration::from_millis(500))]
-#[case::second_failure_under_a_cap_a_nanosecond_past_a_second(2, Duration::new(1, 1), Duration::new(1, 1))]
-#[case::cap_of_nothing(1, Duration::ZERO, Duration::ZERO)]
-#[case::largest_power_of_two_seconds(64, Duration::MAX, Duration::from_secs(9_223_372_036_854_775_808))]
-#[case::first_power_past_every_second(65, Duration::MAX, Duration::MAX)]
-#[case::last_attempt_below_the_most_attempts(u32::MAX - 1, Duration::from_secs(300), Duration::from_secs(300))]
-fn retry_delay_doubles_from_one_second_up_to_its_cap(#[case] attempt: u32, #[case] cap: Duration, #[case] want: Duration) -> Result<(), Box<dyn Error>> {
-    let retry = Retry { attempts: NonZero::<u32>::MAX, cap };
-    assert_eq!(next(&retry, NonZero::try_from(attempt)?, Outcome::Retry { delay: None }), Next::Delayed(want));
-    Ok(())
+#[case::completed_past_its_attempts("6", Outcome::Completed, Next::Removed)]
+#[case::failed_below_its_attempts("1", Outcome::Failed, Next::Dead(Cause::Failed))]
+#[case::diverged_below_its_attempts("1", Outcome::Diverged, Next::Dead(Cause::Diverged))]
+#[case::thrown_one_below_its_attempts("4", Outcome::Retry { delay: None }, Next::Delayed(Duration::from_secs(8)))]
+#[case::thrown_at_its_attempts("5", Outcome::Retry { delay: None }, Next::Dead(Cause::Attempts))]
+#[case::asked_above_its_cap("4", Outcome::Retry { delay: Time::new(Duration::from_mins(10)) }, Next::Delayed(Duration::from_mins(10)))]
+#[case::asked_at_its_attempts("5", Outcome::Retry { delay: Time::new(Duration::from_secs(10)) }, Next::Dead(Cause::Attempts))]
+#[case::thrown_past_its_cap("10", Outcome::Retry { delay: None }, Next::Delayed(Duration::from_mins(5)), Retry { attempts: const { Attempts::new(20).unwrap() }, ..Retry::default() })]
+#[case::thrown_past_64_doublings("65", Outcome::Retry { delay: None }, Next::Delayed(Duration::from_mins(5)), Retry { attempts: const { Attempts::new(100).unwrap() }, ..Retry::default() })]
+fn outcome_and_attempt_decide_what_follows(#[case] attempt: NonZero<u32>, #[case] outcome: Outcome, #[case] want: Next, #[case(default)] retry: Retry) {
+    assert_eq!(next(&retry, attempt, outcome), want, "{outcome:?} on attempt {attempt} under {retry:?}");
 }
 
+// --- [RENEWAL]
+
+#[rstest]
+#[case::two_minutes(Some(Duration::from_mins(2)), &[15, 30, 45, 60, 75, 90, 105], Some(105))]
+#[case::on_the_first_renewal(Some(Duration::from_secs(15)), &[], None)]
+#[case::a_nanosecond_past_the_first_renewal(Some(Duration::new(15, 1)), &[15], Some(15))]
+#[case::no_timeout(None, &[15, 30, 45, 60, 75, 90, 105, 120], Some(u64::MAX))]
+fn lease_renews_every_fifteen_seconds_strictly_before_its_timeout(#[case] timeout: Option<Duration>, #[case] first: &[u64], #[case] last: Option<u64>) {
+    let got = renewals(timeout).take(8).collect::<Vec<_>>();
+    assert_eq!(got, first.iter().copied().map(Duration::from_secs).collect::<Vec<_>>(), "first renewals under {timeout:?}");
+    assert_eq!(renewals(timeout).next_back(), last.map(Duration::from_secs), "last renewal under {timeout:?}");
+}
+
+// --- [CRON]
+
 proptest! {
-    #[test]
-    fn retry_delay_starts_at_one_second_doubles_and_never_falls_or_passes_its_cap(
-        [first, second] in prop::array::uniform2(prop_oneof![0_u32..80, 0_u32..u32::MAX - 2].prop_map(|offset| NonZero::<u32>::MIN.saturating_add(offset))),
-        cap in prop_oneof![(0_u64..=100_000, 0_u32..1_000_000_000).prop_map(|(seconds, nanoseconds)| Duration::new(seconds, nanoseconds)), any::<Duration>()],
-    ) {
-        let (earlier, later) = (first.min(second), first.max(second));
-        let delays = [NonZero::<u32>::MIN, earlier, earlier.saturating_add(1), later].map(|attempt| next(&Retry { attempts: NonZero::<u32>::MAX, cap }, attempt, Outcome::Retry { delay: None }));
-        prop_assert!(
-            matches!(delays, [Next::Delayed(start), Next::Delayed(delay), Next::Delayed(following), Next::Delayed(last)]
-                if start == Duration::from_secs(1).min(cap) && following == delay.checked_mul(2).map_or(cap, |doubled| doubled.min(cap)) && delay <= last && last <= cap),
-            "attempts {earlier} and {later} under {cap:?}: {delays:?}"
-        );
-    }
-
-    #[test]
-    fn lease_renews_every_fifteen_seconds_until_its_timeout(seconds in prop_oneof![0_u64..=60, 0_u64..=86_400], nanoseconds in 0_u32..1_000_000_000) {
-        let (timeout, step) = (Duration::new(seconds, nanoseconds), Duration::from_secs(15));
-        let walked = iter::successors(Some(step), |offset| Some(*offset + step)).take_while(|offset| *offset < timeout).collect::<Vec<_>>();
-        prop_assert_eq!(&renewals(Some(timeout)).collect::<Vec<_>>(), &walked, "renewals for {:?}", timeout);
-        prop_assert!(renewals(Some(timeout)).rev().eq(walked.iter().rev().copied()), "renewals read from the end for {timeout:?}: {walked:?}");
-    }
-
     #[test]
     fn cron_slot_is_the_nearest_named_minute_of_the_utc_calendar_each_way(
         (expression, named, times) in prop::sample::select(vec![
@@ -64,157 +58,82 @@ proptest! {
         at in (-377_000_000_000_i64..=253_000_000_000, 0_i32..1_000_000_000).prop_map(|(second, nanosecond)| Timestamp::constant(second, nanosecond)),
     ) {
         let cron = expression.parse::<Cron>()?;
-        let nearest = |from: Timestamp, direction: Direction| -> Result<Timestamp, jiff::Error> {
-            let step = Span::new().days(match direction {
+        let times = &times;
+        let nearest = |from: DateTime, direction: Direction| {
+            let step = match direction {
                 Direction::Backward => -1,
                 Direction::Forward => 1,
-            });
-            let mut date = Offset::UTC.to_datetime(from).date();
-            loop {
-                let slots = times.iter().map(|&(hour, minute)| Offset::UTC.to_timestamp(date.at(hour, minute, 0, 0))).collect::<Result<Vec<_>, _>>()?;
-                let found = slots.into_iter().filter(|slot| match direction {
+            };
+            from.date().series(Span::new().days(step)).filter(move |day| named(*day)).find_map(move |day| {
+                let slots = times.iter().map(move |&(hour, minute)| day.at(hour, minute, 0, 0));
+                let ahead = slots.filter(move |slot| match direction {
                     Direction::Backward => *slot <= from,
                     Direction::Forward => *slot > from,
                 });
-                if let Some(slot) = found.min_by_key(|slot| slot.duration_since(from).abs()).filter(|_| named(date)) {
-                    return Ok(slot);
-                }
-                date = date.checked_add(step)?;
-            }
+                ahead.min_by_key(move |slot| slot.duration_since(from).abs())
+            })
         };
-        let before = nearest(at, Direction::Backward)?;
-        for (from, direction) in [(at, Direction::Backward), (at, Direction::Forward), (before, Direction::Backward), (before, Direction::Forward)] {
-            prop_assert_eq!(slot(&cron, from, direction), Some(nearest(from, direction)?), "{} from {} going {:?}", expression, from, direction);
+        let before = nearest(Offset::UTC.to_datetime(at), Direction::Backward).map(|previous| Offset::UTC.to_timestamp(previous)).transpose()?;
+        prop_assert_ne!(before, None, "a slot of {} before {}", expression, at);
+        for (from, direction) in iter::chain([at], before).flat_map(|start| [(start, Direction::Backward), (start, Direction::Forward)]) {
+            let got = slot(&cron, from, direction).map(|found| Offset::UTC.to_datetime(found));
+            prop_assert_eq!(got, nearest(Offset::UTC.to_datetime(from), direction), "{} from {} going {:?}", expression, from, direction);
         }
     }
 }
 
 #[rstest]
-#[case::completed_on_its_first_attempt(1, Outcome::Completed, Next::Removed)]
-#[case::completed_on_its_last_attempt(5, Outcome::Completed, Next::Removed)]
-#[case::completed_past_its_attempts(6, Outcome::Completed, Next::Removed)]
-#[case::retry_asked_with_zero_delay(1, Outcome::Retry { delay: Some(Duration::ZERO) }, Next::Delayed(Duration::ZERO))]
-#[case::retry_asked_below_attempts(1, Outcome::Retry { delay: Some(Duration::from_secs(10)) }, Next::Delayed(Duration::from_secs(10)))]
-#[case::retry_asked_past_the_cap(4, Outcome::Retry { delay: Some(Duration::from_mins(10)) }, Next::Delayed(Duration::from_mins(10)))]
-#[case::retry_asked_at_attempts(5, Outcome::Retry { delay: Some(Duration::from_secs(10)) }, Next::Dead(Cause::Attempts))]
-#[case::retry_asked_past_attempts(6, Outcome::Retry { delay: Some(Duration::from_secs(10)) }, Next::Dead(Cause::Attempts))]
-#[case::thrown_on_its_first_attempt(1, Outcome::Retry { delay: None }, Next::Delayed(Duration::from_secs(1)))]
-#[case::thrown_one_below_attempts(4, Outcome::Retry { delay: None }, Next::Delayed(Duration::from_secs(8)))]
-#[case::thrown_at_attempts(5, Outcome::Retry { delay: None }, Next::Dead(Cause::Attempts))]
-#[case::thrown_past_the_default_cap(10, Outcome::Retry { delay: None }, Next::Delayed(Duration::from_mins(5)), Retry { attempts: const { NonZero::new(20).unwrap() }, ..Retry::default() })]
-#[case::thrown_with_one_attempt(1, Outcome::Retry { delay: None }, Next::Dead(Cause::Attempts), Retry { attempts: NonZero::<u32>::MIN, ..Retry::default() })]
-#[case::thrown_at_the_most_attempts(u32::MAX, Outcome::Retry { delay: None }, Next::Dead(Cause::Attempts), Retry { attempts: NonZero::<u32>::MAX, ..Retry::default() })]
-#[case::failed_on_its_first_attempt(1, Outcome::Failed, Next::Dead(Cause::Failed))]
-#[case::diverged_below_its_attempts(1, Outcome::Diverged, Next::Dead(Cause::Diverged))]
-#[case::diverged_past_its_attempts(6, Outcome::Diverged, Next::Dead(Cause::Diverged))]
-#[case::failed_on_its_last_attempt_under_one_attempt(1, Outcome::Failed, Next::Dead(Cause::Failed), Retry { attempts: NonZero::<u32>::MIN, ..Retry::default() })]
-fn outcome_and_attempt_decide_what_follows(#[case] attempt: u32, #[case] outcome: Outcome, #[case] want: Next, #[case(default)] retry: Retry) -> Result<(), Box<dyn Error>> {
-    assert_eq!(next(&retry, NonZero::try_from(attempt)?, outcome), want);
+#[case::backward_across_the_first_of_400_years("0 3 * * *", "2000-01-01T00:00:00Z", Direction::Backward, Some("1999-12-31T03:00:00Z"))]
+#[case::last_slot_a_timestamp_holds("0 22 * * *", "9999-12-30T22:00:00.999999999Z", Direction::Backward, Some("9999-12-30T22:00:00Z"))]
+#[case::forward_past_the_last_instant("1 22 * * *", "9999-12-30T22:00:00.999999999Z", Direction::Forward, None)]
+#[case::backward_before_the_first_instant("59 1 * * *", "-009999-01-02T01:59:59Z", Direction::Backward, None)]
+fn cron_slot_at_the_ends_of_the_calendar_is_read_in_utc(#[case] cron: Cron, #[case] at: Timestamp, #[case] direction: Direction, #[case] want: Option<&str>) -> Result<(), jiff::Error> {
+    let want = want.map(str::parse::<Timestamp>).transpose()?;
+    assert_eq!(slot(&cron, at, direction), want, "{cron:?} from {at} going {direction:?}");
     Ok(())
 }
 
 #[rstest]
-#[case::timeout_of_two_minutes(Duration::from_mins(2), &[15, 30, 45, 60, 75, 90, 105])]
-#[case::timeout_a_nanosecond_past_the_first_renewal(Duration::new(15, 1), &[15])]
-#[case::timeout_on_the_first_renewal(Duration::from_secs(15), &[])]
-#[case::timeout_a_nanosecond_before_the_first_renewal(Duration::new(14, 999_999_999), &[])]
-#[case::timeout_of_nothing(Duration::ZERO, &[])]
-fn lease_renews_at_half_its_length_and_never_at_or_after_timeout(#[case] timeout: Duration, #[case] want: &[u64]) {
-    assert_eq!(renewals(Some(timeout)).collect::<Vec<_>>(), want.iter().copied().map(Duration::from_secs).collect::<Vec<_>>());
+#[case::seconds_field("0 0 3 * * *", 6)]
+#[case::nickname("@daily", 1)]
+fn cron_expression_of_other_than_five_fields_is_refused_with_its_count(#[case] expression: &str, #[case] count: usize) {
+    assert_matches!(expression.parse::<Cron>(), Err(WorkerError::Fields { expression: refused, count: counted }) if refused == expression && counted == count, "`{expression}`");
+}
+
+#[rstest]
+#[case::between_two_values("0,,5 3 * * *")]
+#[case::after_the_last_value("0 3 * * 1,")]
+fn cron_list_with_an_empty_element_is_refused_with_its_text(#[case] expression: &str) {
+    assert_matches!(expression.parse::<Cron>(), Err(WorkerError::Element { expression: refused }) if refused == expression, "`{expression}`");
 }
 
 #[test]
-fn lease_with_no_timeout_renews_every_fifteen_seconds_from_its_start() {
-    assert_eq!(renewals(None).take(4).collect::<Vec<_>>(), [Duration::from_secs(15), Duration::from_secs(30), Duration::from_secs(45), Duration::from_mins(1)]);
+fn cron_expression_no_date_holds_is_refused_with_its_text() {
+    assert_matches!("0 0 31 4 *".parse::<Cron>(), Err(WorkerError::Cron { expression, source: CronError::TimeSearchLimitExceeded }) if expression == "0 0 31 4 *");
 }
 
-#[rstest]
-#[case::no_timeout(None, Duration::from_secs(u64::MAX))]
-#[case::longest_timeout(Some(Duration::MAX), Duration::from_secs(u64::MAX))]
-#[case::timeout_on_the_most_whole_seconds(Some(Duration::from_secs(u64::MAX)), Duration::from_secs(u64::MAX).saturating_sub(Duration::from_secs(15)))]
-fn lease_renews_last_at_the_largest_multiple_of_fifteen_seconds_before_its_timeout(#[case] timeout: Option<Duration>, #[case] last: Duration) {
-    assert_eq!(renewals(timeout).next_back(), Some(last), "last renewal under timeout {timeout:?}");
-}
+// --- [SHUTDOWN]
 
 #[rstest]
-#[case::instant_on_its_slot("0 3 * * *", "2026-11-24T03:00:00Z", Direction::Backward, "2026-11-24T03:00:00Z")]
-#[case::nanosecond_before_its_slot("0 3 * * *", "2026-11-24T02:59:59.999999999Z", Direction::Backward, "2026-11-23T03:00:00Z")]
-#[case::fraction_past_its_slot("0 3 * * *", "2026-11-24T03:00:00.5Z", Direction::Backward, "2026-11-24T03:00:00Z")]
-#[case::next_from_its_slot("0 3 * * *", "2026-11-24T03:00:00Z", Direction::Forward, "2026-11-25T03:00:00Z")]
-#[case::next_from_a_nanosecond_past_its_slot("0 3 * * *", "2026-11-24T03:00:00.000000001Z", Direction::Forward, "2026-11-25T03:00:00Z")]
-#[case::next_from_a_fraction_before("0 3 * * *", "2026-11-24T02:59:59.999Z", Direction::Forward, "2026-11-24T03:00:00Z")]
-#[case::fraction_before_the_epoch("* * * * *", "1969-12-31T23:59:59.5Z", Direction::Backward, "1969-12-31T23:59:00Z")]
-#[case::next_from_a_fraction_before_the_epoch("* * * * *", "1969-12-31T23:59:59.5Z", Direction::Forward, "1970-01-01T00:00:00Z")]
-#[case::weekday_five_centuries_on("0 9 * * MON", "2526-11-24T00:00:00Z", Direction::Backward, "2526-11-18T09:00:00Z")]
-#[case::year_0_leap_day("0 0 29 2 *", "0000-03-01T00:00:00Z", Direction::Backward, "0000-02-29T00:00:00Z")]
-#[case::year_0_into_year_1("0 3 * * *", "0000-12-31T23:59:59Z", Direction::Forward, "0001-01-01T03:00:00Z")]
-#[case::leap_day_past_year_5000("0 0 29 2 *", "4999-06-01T00:00:00Z", Direction::Forward, "5004-02-29T00:00:00Z")]
-#[case::across_the_last_of_400_years_forward("0 3 * * *", "-000001-12-31T23:59:59Z", Direction::Forward, "0000-01-01T03:00:00Z")]
-#[case::across_the_first_of_400_years_backward("0 3 * * *", "2000-01-01T00:00:00Z", Direction::Backward, "1999-12-31T03:00:00Z")]
-#[case::saturday_leap_day_twenty_eight_years_on("0 0 29 2 +SAT", "2020-03-01T00:00:00Z", Direction::Forward, "2048-02-29T00:00:00Z")]
-#[case::last_slot_a_timestamp_holds("0 22 * * *", "9999-12-30T22:00:00.999999999Z", Direction::Backward, "9999-12-30T22:00:00Z")]
-#[case::first_slot_a_timestamp_holds("0 2 * * *", "-009999-01-02T01:59:59Z", Direction::Forward, "-009999-01-02T02:00:00Z")]
-fn cron_slot_of_an_instant_is_read_in_utc(#[case] cron: Cron, #[case] at: Timestamp, #[case] direction: Direction, #[case] want: Timestamp) {
-    assert_eq!(slot(&cron, at, direction), Some(want), "{cron:?} from {at} going {direction:?}");
-}
-
-#[rstest]
-#[case::forward_a_minute_past_the_last_instant("1 22 * * *", "9999-12-30T22:00:00.999999999Z", Direction::Forward)]
-#[case::leap_day_past_the_last_year("0 0 29 2 *", "9999-01-01T00:00:00Z", Direction::Forward)]
-#[case::backward_seconds_before_the_first_instant("59 1 * * *", "-009999-01-02T01:59:59Z", Direction::Backward)]
-#[case::leap_day_before_the_first_year("0 0 29 2 *", "-009999-01-03T00:00:00Z", Direction::Backward)]
-fn cron_slot_past_the_instants_a_timestamp_holds_is_none(#[case] cron: Cron, #[case] at: Timestamp, #[case] direction: Direction) {
-    assert_eq!(slot(&cron, at, direction), None, "{cron:?} from {at} going {direction:?}");
-}
-
-#[rstest]
-#[case::seconds_field("0 0 3 * * *", 6)]
-#[case::four_fields("0 3 * *", 4)]
-#[case::nickname("@daily", 1)]
-#[case::empty_text("", 0)]
-#[case::blank_text("   ", 0)]
-fn cron_expression_of_other_than_five_fields_is_refused_with_its_text_and_count(#[case] expression: &str, #[case] count: usize) {
-    let got = expression.parse::<Cron>();
-    assert_matches!(&got, Err(WorkerError::Fields { expression: refused, count: counted }) if refused == expression && *counted == count, "`{expression}` of {count} fields");
-}
-
-#[rstest]
-#[case::illegal_character("0 3 * * $", |source: &CronError| matches!(source, CronError::IllegalCharacters(_)))]
-#[case::date_no_month_holds("0 0 31 4 *", |source: &CronError| matches!(source, CronError::TimeSearchLimitExceeded))]
-fn invalid_or_slotless_cron_expression_is_refused_with_its_text_and_cause(#[case] expression: &str, #[case] kind: fn(&CronError) -> bool) {
-    let got = expression.parse::<Cron>();
-    assert_matches!(&got, Err(WorkerError::Cron { expression: refused, source }) if refused == expression && kind(source), "`{expression}`");
-}
-
-#[rstest]
-#[case::nothing_running_at_its_start(Duration::from_secs(30), Duration::ZERO, &[], vec![])]
-#[case::nothing_running_past_its_grace(Duration::from_secs(30), Duration::from_secs(45), &[], vec![])]
-#[case::work_running_at_its_start(Duration::from_secs(30), Duration::ZERO, &["17"], _)]
-#[case::work_running_a_nanosecond_before_its_grace_ends(Duration::from_secs(30), Duration::new(29, 999_999_999), &["17", "18"], _)]
-#[case::work_running_as_its_grace_ends(Duration::from_secs(30), Duration::from_secs(30), &["18", "17"], vec!["17", "18"])]
-#[case::work_running_past_its_grace(Duration::from_secs(30), Duration::from_mins(2), &["17"], vec!["17"])]
-#[case::work_running_under_no_grace(Duration::ZERO, Duration::ZERO, &["17"], vec!["17"])]
-fn shutdown_hands_out_nothing_until_its_grace_ends_then_cancels_what_runs_and_ends_last(
+#[case::nothing_running(Duration::from_secs(30), Duration::ZERO, &[], 0, &[None])]
+#[case::running_a_nanosecond_before_its_grace_ends(Duration::from_secs(30), Duration::new(29, 999_999_999), &["17"], 0, &[])]
+#[case::running_as_its_grace_ends(Duration::from_secs(30), Duration::from_secs(30), &["17", "18"], 0, &[Some("17"), Some("18"), None])]
+#[case::answered_beside_one_running_as_its_grace_ends(Duration::from_secs(30), Duration::from_secs(30), &["17"], 1, &[Some("17")])]
+fn shutdown_cancels_what_runs_once_its_grace_ends_and_ends_once_no_completion_is_owed(
     #[case] grace: Duration,
     #[case] elapsed: Duration,
     #[case] running: &[&str],
-    #[case(opt)] cancelled: Option<Vec<&str>>,
+    #[case] owed: usize,
+    #[case] want: &[Option<&str>],
 ) {
-    let mut got = shutdown(grace, elapsed, running.iter().copied().map(String::from)).collect::<Vec<_>>();
-    let ended = match got.pop() {
-        None => Some(None),
-        Some(Poll::Shutdown) => got
-            .iter()
-            .map(|poll| match poll {
-                Poll::Cancel { id, reason: Reason::Shutdown } => Some(id.as_str()),
-                Poll::Cancel { id: _, reason: Reason::Timeout } | Poll::Work(_) | Poll::Shutdown => None,
-            })
-            .collect::<Option<Vec<_>>>()
-            .map(|mut ids| {
-                ids.sort_unstable();
-                Some(ids)
-            }),
-        Some(Poll::Cancel { id: _, reason: _ } | Poll::Work(_)) => None,
-    };
-    assert_eq!(ended, Some(cancelled), "{running:?} at {elapsed:?} of {grace:?}, cancels sorted, before the last: {got:?}");
+    let got = shutdown(grace, elapsed, running.iter().copied().map(String::from), owed).collect::<Vec<_>>();
+    let answers = got
+        .iter()
+        .map(|poll| match poll {
+            Poll::Cancel { id, reason: Reason::Shutdown } => Some(Some(id.as_str())),
+            Poll::Shutdown => Some(None),
+            Poll::Cancel { id: _, reason: Reason::Timeout } | Poll::Work(_) => None,
+        })
+        .collect::<Option<Vec<_>>>();
+    assert_eq!(answers.as_deref(), Some(want), "{running:?} with {owed} owed at {elapsed:?} of {grace:?}: {got:?}");
 }

@@ -2,6 +2,7 @@
 name = "zirbana-worker"
 version.workspace = true
 edition.workspace = true
+rust-version = "1.100" # Newest stable release, which a consumer's app builds it on, so clippy's MSRV lints refuse a newer API on the engine's nightly
 description = "Background work of any program: poll and complete on serialized messages, stores, decisions, and the typed Rust API over them"
 publish = false
 autotests = false # Its tests are one binary, `tests/main.rs`, as Cargo's `tests/testsuite` and uv's `tests/it` are, so a build links one test target
@@ -15,18 +16,19 @@ name = "worker"
 path = "tests/main.rs"
 
 [features]
-postgres = ["dep:jiff-sqlx", "dep:serde_path_to_error", "dep:sqlx"] # The PostgreSQL store: its work schema, a queue's poll and complete, gathered sends, the mover's steps, and one pool per URL over TLS where its `sslmode` asks
+postgres = ["dep:futures", "dep:jiff-sqlx", "dep:serde_path_to_error", "dep:sqlx"] # The PostgreSQL store: its work schema, a queue's poll and complete, sends gathered by one task, the mover's steps with no bound, and one pool per runtime and URL over TLS where its `sslmode` asks
 
 [dependencies]
 croner.workspace = true
 derive_more.workspace = true
-jiff = { workspace = true, features = ["serde", "std"] }
+futures = { workspace = true, optional = true, features = ["alloc"] }
+jiff ={ workspace = true, features = ["serde", "std"] }
 jiff-sqlx = { workspace = true, optional = true }
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 serde_path_to_error = { workspace = true, optional = true }
 serde_with.workspace = true
-sqlx = { workspace = true, optional = true, features = ["tls-rustls-aws-lc-rs"] }
+sqlx = { workspace = true, optional = true, features = ["json", "tls-rustls-aws-lc-rs"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
 

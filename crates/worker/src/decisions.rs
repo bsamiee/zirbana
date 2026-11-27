@@ -3,106 +3,16 @@ use core::num::NonZero;
 use core::str::FromStr;
 use core::time::Duration;
 use std::collections::BTreeMap;
-use std::collections::btree_map::Entry;
-use std::io;
-use std::sync::Arc;
 
-use croner::{CronError, Direction};
+use croner::Direction;
 use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
-use jiff::{SignedDuration, Span, SpanRelativeTo, Timestamp};
-use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::value::RawValue;
-use serde_with::{DeserializeAs, MapPreventDuplicates, serde_as};
+use jiff::{SignedDuration, Timestamp};
 
-#[serde_as]
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Open {
-    pub source: Source,
-    #[serde_as(deserialize_as = "Option<Time>")]
-    pub timeout: Option<Duration>,
-    #[serde(default)]
-    pub retry: Retry,
-}
+use crate::error::WorkerError;
+use crate::messages::{Outcome, Poll, Reason, Retry, Shutdown, Time};
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "store", rename_all = "lowercase")]
-pub enum Source {
-    Memory,
-    Postgres { url: String, name: String },
-}
-
-#[serde_as]
-#[derive(Debug, Clone, Copy, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Retry {
-    pub attempts: NonZero<u32>,
-    #[serde_as(deserialize_as = "Time")]
-    pub cap: Duration,
-}
-
-#[cfg_attr(dylint_lib = "rasm_lints", expect(manual_default_field_values, reason = "Field defaults are a nightly feature"))]
-impl Default for Retry {
-    fn default() -> Self { Self { attempts: const { NonZero::new(5).unwrap() }, cap: Duration::from_mins(5) } }
-}
-
-#[serde_as]
-#[derive(Debug, Clone, Copy, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Shutdown {
-    #[serde_as(deserialize_as = "Time")]
-    pub grace: Duration,
-}
-
-#[cfg_attr(dylint_lib = "rasm_lints", expect(manual_default_field_values, reason = "Field defaults are a nightly feature"))]
-impl Default for Shutdown {
-    fn default() -> Self { Self { grace: Duration::from_secs(8) } }
-}
-
-#[serde_as]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase", deny_unknown_fields)]
-pub enum Outcome {
-    Completed,
-    Retry {
-        #[serde_as(deserialize_as = "Option<Time>")]
-        delay: Option<Duration>,
-    },
-    Failed,
-    Diverged,
-}
-
-#[serde_as]
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Message {
-    pub payload: Box<RawValue>,
-    pub key: Option<String>,
-    #[serde_as(deserialize_as = "Option<Time>")]
-    pub delay: Option<Duration>,
-    #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
-    #[serde(default)]
-    pub headers: BTreeMap<String, String>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct Envelope {
-    pub id: String,
-    pub delivery: String,
-    pub attempt: NonZero<u32>,
-    pub enqueued: Timestamp,
-    pub headers: BTreeMap<String, String>,
-    pub payload: Box<RawValue>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Next {
-    Removed,
-    Delayed(Duration),
-    Dead(Cause),
-}
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 #[display(rename_all = "lowercase")]
@@ -112,36 +22,56 @@ pub enum Cause {
     Diverged,
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Poll {
-    Work(Envelope),
-    Cancel { id: String, reason: Reason },
-    Shutdown,
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Lessor {
+    Core,
+    #[cfg_attr(not(feature = "postgres"), expect(dead_code, reason = "The PostgreSQL store alone holds its leases in a database"))]
+    Database,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Reason {
-    Timeout,
-    Shutdown,
-}
+// --- [CONSTANTS] -----------------------------------------------------------------------
 
 pub(crate) const LEASE: Duration = Duration::from_secs(30);
+const HALF: u64 = LEASE.as_secs() / 2;
 
-#[derive(Debug)]
-pub(crate) struct Leases {
-    timeout: Option<Duration>,
-    held: BTreeMap<String, Lease>,
-    stopping: Option<Stopping>,
+// --- [MODELS] --------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Next {
+    Removed,
+    Delayed(Duration),
+    Dead(Cause),
+}
+
+#[derive(Debug, Clone)]
+pub struct Cron(croner::Cron);
+
+impl FromStr for Cron {
+    type Err = WorkerError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let (count, holed) = s.split_whitespace().fold((0, false), |(count, holed), field| (count + 1, holed || field.split(',').any(str::is_empty)));
+        (count == 5).ok_or_else(|| WorkerError::Fields { expression: s.to_owned(), count })?;
+        (!holed).ok_or_else(|| WorkerError::Element { expression: s.to_owned() })?;
+        let refused = |source| WorkerError::Cron { expression: s.to_owned(), source };
+        let schedule = s.parse::<croner::Cron>().map_err(refused)?;
+        schedule.find_next_occurrence(&const { DateTime::constant(2000, 1, 1, 0, 0, 0, 0) }, true).map(|_| Self(schedule)).map_err(refused)
+    }
 }
 
 #[derive(Debug)]
-pub(crate) struct Lease {
-    pub(crate) delivery: String,
-    pub(crate) attempt: NonZero<u32>,
-    since: Timestamp,
-    renewed: Option<usize>,
+pub(crate) enum Step {
+    Answer(Option<Poll>),
+    Release { id: String, delivery: String },
+    Lease,
+}
+
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(feature = "postgres"), expect(dead_code, reason = "The PostgreSQL store alone owes a completion to its database once a handler answers"))]
+enum Handler {
+    Running { renewals: u64 },
+    Answered { renewals: u64 },
+    Cancelled,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -151,54 +81,109 @@ enum Stopping {
 }
 
 #[derive(Debug)]
-pub(crate) enum Step {
-    Answer(Option<Poll>),
-    Release(String, #[cfg_attr(not(feature = "postgres"), expect(dead_code, reason = "The memory store is its own server and releases by id alone"))] Lease),
-    Lease,
+pub(crate) struct Lease {
+    pub(crate) delivery: String,
+    pub(crate) attempt: NonZero<u32>,
+    since: Timestamp,
+    ends: Duration,
+    handler: Handler,
+}
+
+#[derive(Debug)]
+pub(crate) struct Leases {
+    timeout: Option<Duration>,
+    lessor: Lessor,
+    held: BTreeMap<String, Lease>,
+    stopping: Option<Stopping>,
 }
 
 impl Leases {
-    pub(crate) const fn new(timeout: Option<Duration>) -> Self { Self { timeout, held: BTreeMap::new(), stopping: None } }
+    // --- [HOLDING]
 
-    pub(crate) fn hand(&mut self, id: String, delivery: String, attempt: NonZero<u32>, now: Timestamp) { self.held.insert(id, Lease { delivery, attempt, since: now, renewed: Some(0) }); }
+    pub(crate) const fn new(timeout: Option<Duration>, lessor: Lessor) -> Self { Self { timeout, lessor, held: BTreeMap::new(), stopping: None } }
+
+    pub(crate) fn hand(&mut self, id: String, delivery: String, attempt: NonZero<u32>, now: Timestamp) {
+        self.held.insert(id, Lease { delivery, attempt, since: now, ends: LEASE, handler: Handler::Running { renewals: 0 } });
+    }
+
+    #[cfg(feature = "postgres")]
+    pub(crate) fn answered(&mut self, id: &str, delivery: &str) -> Option<&Lease> {
+        let lease = self.held.get_mut(id).filter(|held| held.delivery == delivery)?;
+        lease.handler = match lease.handler {
+            Handler::Running { renewals } | Handler::Answered { renewals } => Handler::Answered { renewals },
+            Handler::Cancelled => Handler::Cancelled,
+        };
+        Some(&*lease)
+    }
+
+    pub(crate) fn take(&mut self, id: &str, delivery: &str) -> Option<Lease> {
+        self.held.get(id).filter(|lease| lease.delivery == delivery)?;
+        self.held.remove(id)
+    }
+
+    // --- [RENEWING]
 
     pub(crate) fn timed_out(&mut self, now: Timestamp) -> Option<Poll> {
         let timeout = self.timeout?;
-        let (id, lease) = self.held.iter_mut().find(|(_, lease)| lease.renewed.is_some() && lease.since.checked_add(timeout).is_ok_and(|due| due <= now))?;
-        lease.renewed = None;
+        let (id, lease) = self.held.iter_mut().find(|(_, held)| match held.handler {
+            Handler::Running { renewals: _ } => left(now, held.since, timeout).is_none(),
+            Handler::Answered { renewals: _ } | Handler::Cancelled => false,
+        })?;
+        lease.handler = Handler::Cancelled;
         Some(Poll::Cancel { id: id.clone(), reason: Reason::Timeout })
     }
 
     #[cfg(feature = "postgres")]
-    pub(crate) fn renewing(&self, now: Timestamp) -> Vec<(String, String, usize)> {
-        let timeout = self.timeout;
-        self.held
-            .iter()
-            .filter_map(|(id, lease)| {
-                let due = renewals(timeout).take_while(|offset| lease.since.checked_add(*offset).is_ok_and(|at| at <= now)).count();
-                lease.renewed.filter(|made| *made < due)?;
-                Some((id.clone(), lease.delivery.clone(), due))
-            })
-            .collect()
+    pub(crate) fn renewing(&self, now: Timestamp) -> Vec<(String, String, u64)> {
+        let (last, closed) = (most(self.timeout), self.closed(now));
+        let owed = self.held.iter().filter_map(|(id, lease)| {
+            let due = (passed(now, lease.since).as_secs() / HALF).min(last);
+            let made = match lease.handler {
+                Handler::Running { renewals } => Some(renewals),
+                Handler::Answered { renewals } if !closed => Some(renewals),
+                Handler::Answered { renewals: _ } | Handler::Cancelled => None,
+            };
+            made.filter(|count| *count < due).map(|_| (id.clone(), lease.delivery.clone(), due))
+        });
+        owed.collect()
     }
 
     #[cfg(feature = "postgres")]
-    pub(crate) fn renewed(&mut self, id: &str, made: usize) {
+    pub(crate) fn renewed(&mut self, id: &str, made: u64, at: Timestamp) {
         if let Some(lease) = self.held.get_mut(id) {
-            lease.renewed = lease.renewed.and(Some(made));
+            lease.ends = lease.ends.max(passed(at, lease.since).saturating_add(LEASE));
+            lease.handler = match lease.handler {
+                Handler::Running { renewals: _ } => Handler::Running { renewals: made },
+                Handler::Answered { renewals: _ } => Handler::Answered { renewals: made },
+                Handler::Cancelled => Handler::Cancelled,
+            };
         }
     }
 
     pub(crate) fn lapsed(&mut self, now: Timestamp) -> impl Iterator<Item = String> {
         let timeout = self.timeout;
-        self.held.extract_if(.., move |_, lease| lease.renewed.is_none() && lapsed(timeout, lease, now)).map(|(id, _)| id)
+        let lapsing = self.held.extract_if(.., move |_, lease| match lease.handler {
+            Handler::Cancelled => ended(timeout, lease, now),
+            Handler::Answered { renewals: _ } => left(now, lease.since, lease.ends).is_none(),
+            Handler::Running { renewals: _ } => false,
+        });
+        lapsing.map(|(id, _)| id)
     }
 
+    pub(crate) fn lapsed_by(&self, lease: &Lease, now: Timestamp) -> bool { ended(self.timeout, lease, now) }
+
     pub(crate) fn due(&self, now: Timestamp) -> Option<Duration> {
-        let timeout = self.timeout;
-        let leases = self.held.values().flat_map(|lease| match lease.renewed {
-            Some(made) => [timeout, renewals(timeout).nth(made)].map(|offset| offset.and_then(|offset| left(now, lease.since, offset))),
-            None => [ending(timeout).and_then(|offset| left(now, lease.since, offset)), None],
+        let (last, closed) = (most(self.timeout), self.closed(now));
+        let renewal = |renewals: u64| renewals.checked_add(1).filter(|coming| *coming <= last).map(|coming| Duration::from_secs(coming * HALF));
+        let leases = self.held.values().flat_map(|lease| {
+            let offsets = match (lease.handler, self.lessor) {
+                (Handler::Running { renewals }, Lessor::Database) => [self.timeout, renewal(renewals)],
+                (Handler::Running { renewals: _ }, Lessor::Core) => [self.timeout, None],
+                (Handler::Answered { renewals }, Lessor::Database) => [Some(lease.ends), renewal(renewals).filter(|_| !closed)],
+                (Handler::Answered { renewals: _ }, Lessor::Core) => [Some(lease.ends), None],
+                (Handler::Cancelled, Lessor::Core | Lessor::Database) => [end(self.timeout, lease), None],
+            };
+            offsets.map(move |offset| offset.and_then(move |length| left(now, lease.since, length)))
         });
         let grace = match self.stopping {
             Some(Stopping::Grace { began, grace }) => left(now, began, grace),
@@ -207,30 +192,35 @@ impl Leases {
         iter::chain(leases.flatten(), grace).min()
     }
 
-    pub(crate) fn holds(&self, id: &str) -> bool { self.held.contains_key(id) }
-
-    pub(crate) fn lapsed_by(&self, lease: &Lease, now: Timestamp) -> bool { lapsed(self.timeout, lease, now) }
-
-    pub(crate) fn take(&mut self, id: &str, delivery: &str) -> Option<Lease> {
-        match self.held.entry(id.to_owned()) {
-            Entry::Occupied(held) if held.get().delivery == delivery => Some(held.remove()),
-            Entry::Occupied(_) | Entry::Vacant(_) => None,
+    fn closed(&self, now: Timestamp) -> bool {
+        match self.stopping {
+            Some(Stopping::Grace { began, grace }) => left(now, began, grace).is_none(),
+            Some(Stopping::Ended) => true,
+            None => false,
         }
     }
 
-    #[cfg(feature = "postgres")]
-    pub(crate) fn forget(&mut self, id: &str) { self.held.remove(id); }
+    // --- [STOPPING]
 
-    pub(crate) fn shutdown(&mut self, asked: Shutdown, now: Timestamp) { self.stopping.get_or_insert(Stopping::Grace { began: now, grace: asked.grace }); }
+    pub(crate) fn shutdown(&mut self, asked: Shutdown, now: Timestamp) { self.stopping.get_or_insert_with(|| Stopping::Grace { began: now, grace: asked.grace.get() }); }
 
     pub(crate) fn stop(&mut self, now: Timestamp) -> Step {
-        let Some(Stopping::Grace { began, grace }) = self.stopping else {
-            return self.stopping.map_or(Step::Lease, |_| Step::Answer(None));
+        let (began, grace) = match self.stopping {
+            None => return Step::Lease,
+            Some(Stopping::Ended) => return Step::Answer(None),
+            Some(Stopping::Grace { began, grace }) => (began, grace),
         };
-        let elapsed = now.duration_since(began).max(SignedDuration::ZERO).unsigned_abs();
-        let running = self.held.iter().find(|(_, lease)| lease.renewed.is_some()).map(|(id, _)| id.clone());
-        match shutdown(grace, elapsed, running).next() {
-            Some(Poll::Cancel { id, reason: _ }) => self.held.remove_entry(&id).map_or(Step::Answer(None), |(id, lease)| Step::Release(id, lease)),
+        let running = self.held.iter().find_map(|(id, lease)| match lease.handler {
+            Handler::Running { renewals: _ } => Some((id.clone(), lease.delivery.clone())),
+            Handler::Answered { renewals: _ } | Handler::Cancelled => None,
+        });
+        let owed = self.held.values().filter(|lease| match lease.handler {
+            Handler::Answered { renewals: _ } => true,
+            Handler::Running { renewals: _ } | Handler::Cancelled => false,
+        });
+        let first = shutdown(grace, passed(now, began), running.as_ref().map(|(id, _)| id.clone()), owed.count()).next();
+        match first {
+            Some(Poll::Cancel { id: _, reason: _ }) => running.map_or(Step::Answer(None), |(id, delivery)| Step::Release { id, delivery }),
             Some(Poll::Shutdown) => {
                 self.stopping = Some(Stopping::Ended);
                 Step::Answer(Some(Poll::Shutdown))
@@ -240,99 +230,53 @@ impl Leases {
     }
 }
 
-fn ending(timeout: Option<Duration>) -> Option<Duration> { Some(renewals(Some(timeout?)).next_back().unwrap_or_default().saturating_add(LEASE)) }
-
-fn lapsed(timeout: Option<Duration>, lease: &Lease, now: Timestamp) -> bool { ending(timeout).is_some_and(|offset| lease.since.checked_add(offset).is_ok_and(|end| end <= now)) }
-
-pub(crate) fn left(now: Timestamp, from: Timestamp, offset: Duration) -> Option<Duration> {
-    let elapsed = now.duration_since(from).max(SignedDuration::ZERO).unsigned_abs();
-    offset.checked_sub(elapsed).filter(|left| !left.is_zero())
-}
-
-#[derive(Debug, Clone)]
-pub struct Cron(croner::Cron);
-
-#[derive(Debug, thiserror::Error)]
-pub enum WorkerError {
-    #[error("cron expression `{expression}` holds {count} fields, where a cron expression holds five")]
-    Fields { expression: String, count: usize },
-    #[error("refused cron expression `{expression}`")]
-    Cron { expression: String, source: CronError },
-    #[error("the runtime the core builds for a process with none did not start")]
-    Runtime { source: Arc<io::Error> },
-    #[cfg(feature = "postgres")]
-    #[error(transparent)]
-    Postgres(#[from] crate::postgres::PostgresError),
-    #[cfg(not(feature = "postgres"))]
-    #[error("a worker opened on the PostgreSQL store, which this build of the core leaves out")]
-    Unbuilt,
-    #[cfg(feature = "postgres")]
-    #[error("a worker on the PostgreSQL store takes no send, which the `Sender` of its database makes")]
-    Shared,
-    #[error("the worker shut down, and the memory queue it held with it")]
-    Ended,
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[must_use]
 pub fn next(retry: &Retry, attempt: NonZero<u32>, outcome: Outcome) -> Next {
-    let backoff = || 2_u64.checked_pow(attempt.get() - 1).map_or(retry.cap, |seconds| Duration::from_secs(seconds).min(retry.cap));
+    let cap = retry.cap.get();
+    let backoff = || 2_u64.checked_pow(attempt.get() - 1).map_or(cap, |seconds| Duration::from_secs(seconds).min(cap));
     match outcome {
         Outcome::Completed => Next::Removed,
         Outcome::Failed => Next::Dead(Cause::Failed),
         Outcome::Diverged => Next::Dead(Cause::Diverged),
-        Outcome::Retry { delay: _ } if attempt >= retry.attempts => Next::Dead(Cause::Attempts),
-        Outcome::Retry { delay } => Next::Delayed(delay.unwrap_or_else(backoff)),
+        Outcome::Retry { delay: _ } if attempt.get() >= retry.attempts.get() => Next::Dead(Cause::Attempts),
+        Outcome::Retry { delay } => Next::Delayed(delay.map_or_else(backoff, Time::get)),
     }
 }
 
-#[cfg_attr(all(test, dylint_lib = "rasm_lints"), expect(single_reader, reason = "Every store and binding reads it, outside the crate"))]
-pub fn renewals(timeout: Option<Duration>) -> impl DoubleEndedIterator<Item = Duration> {
-    let half = const { LEASE.as_secs() / 2 };
-    let before = timeout.map_or(Duration::MAX, |timeout| timeout.saturating_sub(Duration::from_nanos(1)));
-    (1..=before.as_secs() / half).map(move |renewal| Duration::from_secs(renewal * half))
-}
+pub fn renewals(timeout: Option<Duration>) -> impl DoubleEndedIterator<Item = Duration> { (1..=most(timeout)).map(|renewal| Duration::from_secs(renewal * HALF)) }
 
-#[cfg_attr(all(test, dylint_lib = "rasm_lints"), expect(single_reader, reason = "Every store and binding reads it, outside the crate"))]
-pub fn shutdown(grace: Duration, elapsed: Duration, running: impl IntoIterator<Item = String>) -> impl Iterator<Item = Poll> {
+pub fn shutdown(grace: Duration, elapsed: Duration, running: impl IntoIterator<Item = String>, owed: usize) -> impl Iterator<Item = Poll> {
     let mut running = running.into_iter().peekable();
     let ended = elapsed >= grace || running.peek().is_none();
-    ended.then(|| running.map(|id| Poll::Cancel { id, reason: Reason::Shutdown }).chain(iter::once(Poll::Shutdown))).into_iter().flatten()
+    let last = (owed == 0).then_some(Poll::Shutdown);
+    ended.then(|| iter::chain(running.map(|id| Poll::Cancel { id, reason: Reason::Shutdown }), last)).into_iter().flatten()
 }
 
 #[must_use]
 pub fn slot(cron: &Cron, at: Timestamp, direction: Direction) -> Option<Timestamp> {
     let shift = const { SignedDuration::from_hours(146_097 * 24) } * i32::from((at.to_zoned_datetime(TimeZone::UTC).year() - 2000).div_euclid(400));
     let moved = (at - shift).to_zoned_datetime(TimeZone::UTC);
-    let mut found = match direction {
-        Direction::Backward => cron.0.iter_from(moved, Direction::Backward),
-        Direction::Forward => cron.0.iter_after(moved),
-    };
-    let slot = found.next()?.timestamp().as_duration() + shift;
+    #[expect(clippy::expect_used, reason = "Each 400 years of the UTC calendar repeat the slots of a five-field expression, and its parse found one")]
+    let found = match direction {
+        Direction::Backward => cron.0.find_previous_occurrence(&moved, true),
+        Direction::Forward => cron.0.find_next_occurrence(&moved, false),
+    }
+    .expect("a slot within 400 years");
+    let slot = found.timestamp().as_duration() + shift;
     (Timestamp::MIN.as_duration()..=Timestamp::MAX.as_duration()).contains(&slot).then(|| Timestamp::UNIX_EPOCH + slot)
 }
 
-impl FromStr for Cron {
-    type Err = WorkerError;
+pub(crate) fn left(now: Timestamp, from: Timestamp, offset: Duration) -> Option<Duration> { offset.checked_sub(passed(now, from)).filter(|rest| !rest.is_zero()) }
 
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let count = s.split_whitespace().count();
-        (count == 5).ok_or_else(|| WorkerError::Fields { expression: s.to_owned(), count })?;
-        let refused = |source| WorkerError::Cron { expression: s.to_owned(), source };
-        let schedule = s.parse::<croner::Cron>().map_err(refused)?;
-        schedule.find_next_occurrence(&const { DateTime::constant(2000, 1, 1, 0, 0, 0, 0) }, true).map(|_| Self(schedule)).map_err(refused)
-    }
+fn passed(now: Timestamp, from: Timestamp) -> Duration { now.duration_since(from).max(SignedDuration::ZERO).unsigned_abs() }
+
+fn most(timeout: Option<Duration>) -> u64 { timeout.map_or(Duration::MAX, |limit| limit.saturating_sub(Duration::from_nanos(1))).as_secs() / HALF }
+
+fn end(timeout: Option<Duration>, lease: &Lease) -> Option<Duration> {
+    let nominal = Duration::from_secs(most(timeout) * HALF).saturating_add(LEASE);
+    timeout.is_some().then_some(nominal.max(lease.ends))
 }
 
-struct Time;
-
-impl<'de> DeserializeAs<'de, Duration> for Time {
-    fn deserialize_as<D>(deserializer: D) -> Result<Duration, D::Error>
-    where D: Deserializer<'de> {
-        let span = Span::deserialize(deserializer)?;
-        match span.to_duration(SpanRelativeTo::days_are_24_hours()) {
-            Ok(length) if length.is_positive() => Ok(length.unsigned_abs()),
-            Ok(_) => Err(D::Error::custom(format_args!("`{span:#}` is not above zero"))),
-            Err(source) => Err(D::Error::custom(format_args!("`{span:#}` has no fixed length: {source}"))),
-        }
-    }
-}
+fn ended(timeout: Option<Duration>, lease: &Lease, now: Timestamp) -> bool { end(timeout, lease).is_some_and(|length| left(now, lease.since, length).is_none()) }

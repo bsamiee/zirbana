@@ -48,7 +48,7 @@ enum Unstarted {
     #[error(transparent)]
     Sql(#[from] sqlx::Error),
     #[error(transparent)]
-    Worker(#[from] zirbana_worker::PostgresError),
+    Worker(#[from] zirbana_worker::WorkerError),
     #[error(transparent)]
     Docker(#[from] bollard::errors::Error),
     #[error(transparent)]
@@ -94,7 +94,6 @@ struct Started {
 
 #[tokio::test]
 async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -> Result<(), Box<dyn Error>> {
-    const BOUND: NonZero<u32> = NonZero::new(100).unwrap();
     fn databases(text: &str) -> Result<Vec<Database>, Unstarted> {
         const SYSTEM: Os = cfg_select! {
             target_os = "macos" => Os::Macos,
@@ -197,11 +196,11 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
         notify.close().await?;
         let (source, home, log) =
             (pool(&case.record, "api_db_mover", "api_db").await?, pool(&case.record, "media_inbox_mover", "media_inbox").await?, pool(&case.record, "api_events_mover", "api_events").await?);
-        let moved = (transfer(&source, &home, BOUND).await?, transfer(&source, &log, BOUND).await?);
-        let again = transfer(&source, &home, BOUND).await?;
+        let moved = (transfer(&source, &home).await?, transfer(&source, &log).await?);
+        let again = transfer(&source, &home).await?;
         sqlx::raw_sql("UPDATE zirbana.outbox SET acked_at = NULL, accepted = NULL").execute(&source).await?;
-        let retaken = transfer(&source, &home, BOUND).await?;
-        let logged = zirbana_worker::log(&log, "api_events", BOUND).await?;
+        let retaken = transfer(&source, &home).await?;
+        let logged = zirbana_worker::log(&log, "api_events").await?;
         let mut media = login(&case.record, "media_inbox", "media_inbox").await?;
         let lease = "SELECT message FROM zirbana.lease('uploads', 5, '30 seconds')";
         let mut messages = Vec::new();
@@ -253,7 +252,7 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
         ((vec![Disposition::Job], vec![Disposition::Job]), Vec::new(), vec![Disposition::Duplicate], 1),
         "the committed send moves once, nothing moves twice, a row taken again answers `duplicate`, and the stream's entry reaches its log"
     );
-    assert_eq!(messages, [r#"{"id":1}"#, r#"{"id":3}"#], "the committed send and the sender's arrive once each, and the rolled-back one never");
+    assert_eq!(messages, [r#"{"id":3}"#, r#"{"id":1}"#], "the sender's send, then the committed one visible from its admission, each once, and the rolled-back one never");
     assert_eq!(entries, [r#"{"kind":"uploaded"}"#], "the stream's one entry");
     let row = |name: &str, stream, receiver: &str| (name.to_owned(), false, stream, Some(receiver.to_owned()));
     assert_eq!(rows, [row("api_events", true, "api"), row("uploads", false, "media")], "`api_db`'s outbox rows, each naming its home's app");

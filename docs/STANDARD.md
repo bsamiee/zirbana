@@ -6,35 +6,36 @@ Checks, rules, and crates particular to this repository's Rust.
 
 `mise run gate` runs each check in this order, and a change is done when every one passes:
 
-| [INDEX] | [CHECK]               | [HOLDS]                                                             | [CONFIG]                      |
-| :-----: | :-------------------- | :------------------------------------------------------------------ | :---------------------------- |
-|  [01]   | `cargo fmt`           | One layout at width 200, style edition 2027                         | `rustfmt.toml`                |
-|  [02]   | `cargo clippy`        | Lint groups and named restriction lints at deny                     | `[workspace.lints]`           |
-|  [03]   | Same run              | Calls, macros, and types refused by path, each with its replacement | `clippy.toml`                 |
-|  [04]   | `cargo dylint`        | Duplicate bodies and types, lost errors, detached tasks, blocking   | `[workspace.metadata.dylint]` |
-|  [05]   | `cargo doc`           | Broken and private intra-doc links, invalid code blocks and HTML    | `[workspace.lints.rustdoc]`   |
-|  [06]   | `cargo deny`          | Advisories, edges between crates, refused crates, licenses          | `.cargo/deny.toml`            |
-|  [07]   | `cargo shear`         | Dependencies no target reads, `[dev-dependencies]` included         | Each crate's `Cargo.toml`     |
-|  [08]   | `cargo xtask check`   | Schema, generated builders, and manifest versions match the types   | `xtask`                       |
-|  [09]   | `tombi lint`          | TOML keys no reader reads, values of a wrong type, table order      | `[tool.tombi]`                |
-|  [10]   | `pnpm install`        | Workspace installs from its lockfile unchanged                      | `pnpm-lock.yaml`              |
-|  [11]   | `tsc --build`         | Fixtures' TypeScript definitions against the built package          | `tests/fixtures`              |
-|  [12]   | `ruff check`          | Python package and tests under default rules, generated module out  | `pyproject.toml` of `zirbana` |
-|  [13]   | `pytest`              | Python runner's documents and sites, `ty`, and Pyright              | `packages/python/zirbana`     |
-|  [14]   | `cargo +stable check` | `zirbana-worker` and its tests on stable Rust                       | `.config/mise.toml`           |
-|  [15]   | `cargo insta test`    | Every test under nextest with leak and slow limits, every snapshot  | `.config/nextest.toml`        |
-|  [16]   | Metrics test          | Per-crate files, lines, wide lines, types, functions, `pub`, edges  | `tests/src/snapshots`         |
+| [INDEX] | [CHECK]                 | [HOLDS]                                                               | [CONFIG]                      |
+| :-----: | :---------------------- | :-------------------------------------------------------------------- | :---------------------------- |
+|  [01]   | `cargo fmt`             | One layout at width 200, style edition 2027                           | `rustfmt.toml`                |
+|  [02]   | `cargo clippy`          | Lint groups and named restriction lints at deny                       | `[workspace.lints]`           |
+|  [03]   | Same run                | Calls, macros, and types refused by path, each with its replacement   | `clippy.toml`                 |
+|  [04]   | `cargo clippy -p`       | `zirbana-worker` without `postgres`, which the workspace run turns on | `.config/mise.toml`           |
+|  [05]   | `cargo dylint`          | Duplicate bodies and types, lost errors, detached tasks, blocking     | `[workspace.metadata.dylint]` |
+|  [06]   | `cargo doc`             | Broken and private intra-doc links, invalid code blocks and HTML      | `[workspace.lints.rustdoc]`   |
+|  [07]   | `cargo deny`            | Advisories, edges between crates, refused crates, licenses            | `.cargo/deny.toml`            |
+|  [08]   | `cargo shear`           | Dependencies no target reads, `[dev-dependencies]` included           | Each crate's `Cargo.toml`     |
+|  [09]   | `cargo xtask check`     | Schema, generated builders, and manifest versions match the types     | `xtask`                       |
+|  [10]   | `tombi lint`            | TOML keys no reader reads, values of a wrong type, table order        | `[tool.tombi]`                |
+|  [11]   | `pnpm install`          | Workspace installs from its lockfile unchanged                        | `pnpm-lock.yaml`              |
+|  [12]   | `tsc --build`           | Fixtures' TypeScript definitions against the built package            | `tests/fixtures`              |
+|  [13]   | `ruff check`            | Python package and tests under default rules, generated module out    | `pyproject.toml` of `zirbana` |
+|  [14]   | `pytest`                | Python runner's documents and sites, `ty`, and Pyright                | `packages/python/zirbana`     |
+|  [15]   | `cargo +stable nextest` | `zirbana-worker`'s tests on stable Rust, without and with `postgres`  | `.config/mise.toml`           |
+|  [16]   | `cargo insta test`      | Every test under nextest with leak and slow limits, every snapshot    | `.config/nextest.toml`        |
+|  [17]   | Metrics test            | Per-crate files, lines, wide lines, types, functions, `pub`, edges    | `tests/src/snapshots`         |
 
 [FLAGS]:
 - `cargo dylint --fail-on-no-libraries` — without it dylint exits 0 when no library loads, and every lint passes unrun
 - `cargo dylint -- --lib --bins --tests` — `--all-targets` would check each library harness that `test = false` leaves unbuilt
+- `cargo clippy -p zirbana-worker --config 'resolver.feature-unification="package"'` — builds the worker with its own features alone, where `.cargo/config.toml` unifies the workspace's
 - `cargo deny check -D warnings` — a wrapper naming no edge and a license no crate meets are warnings, so each row states what the graph holds
 - `cargo shear --deny-warnings --check-test-targets` — also refuses a library harness that holds no test or hides one
-- `cargo shear --exclude zirbana-worker`, then `-p zirbana-worker` — `--check-test-targets` reads the worker's `cfg_attr(all(test, ..))` as a test
 - `pnpm install --frozen-lockfile` — a lockfile the manifests would change fails
-- `RUSTFLAGS=` on the stable check — drops the nightly `-Zthreads` of `.cargo/config.toml`
-- `--tests` on the stable check — leaves out the worker library's empty harness
-- `--config 'build.fingerprint="mtime"'` on the stable check — silences stable's warnings on the nightly key of `.cargo/config.toml`
+- `RUSTFLAGS=` on the stable runs — drops the nightly `-Zthreads` of `.cargo/config.toml`
+- `--config 'build.fingerprint="mtime"'` on the stable runs — silences stable's warnings on the nightly key of `.cargo/config.toml`
+- `--all-features` on the second stable run — builds the PostgreSQL store, which the first run leaves out as a consumer's default build does
 - `cargo insta test --check --unreferenced reject` — holds `INSTA_UPDATE` at `no`, and fails a changed, pending, or orphaned snapshot
 - `--test-runner nextest --disable-nextest-doctest` — runs tests under nextest, doctests left out as nextest alone leaves them
 
@@ -64,7 +65,7 @@ Checks, rules, and crates particular to this repository's Rust.
 - Private or `pub(crate)` item with one reader -> nested inside that reader, in the tests crate too
 - Inline `mod name { .. }` outside tests -> a file per module
 - Error type past about 100 bytes -> the large variant's fields boxed
-- Two error variants of the same fields -> one variant
+- Error variants of the same fields -> one variant
 - Binding one letter off another in scope, as `named` beside `names` -> another word
 - Closure parameter reusing a function parameter's or an outer closure's name -> another word
 - Inner closure borrowing an outer closure's binding -> `move`
@@ -89,6 +90,14 @@ Checks, rules, and crates particular to this repository's Rust.
 - `let` or closure parameter shadowing an unrelated binding -> another word
 - `#![feature]` the crate no longer reads -> removed, as rustc's `unused_features` fails the build
 - `chunk_by`, `sorted_*`, and `join` of `itertools` need `use_alloc`, and `counts` needs `use_std`, under `default-features = false`
+- `.ok()` or an `Err(..) => None` arm over jiff `Timestamp` arithmetic -> `saturating_add` or `saturating_sub` with a `Duration`
+- `drop(handle.spawn(..))` -> an owner holding the `JoinHandle` and aborting it in its `Drop`
+- `TestCaseError::fail(..)` in a `proptest!` body -> `prop_assert!` or `prop_assert_ne!` on the value
+- Closure returning an `async` block -> an async closure, as `async move |..|`
+- `match` over an `Option` with one pattern arm and a default -> `if let .. else`
+- `vec.drain(..)` on a buffer a loop uses again -> `mem::take(&mut vec).into_iter()`, and `iter::repeat(x).take(n)` -> `iter::repeat_n(x, n)`
+- `#[must_use]` on a function returning `impl Iterator` -> no attribute, and `get_or_insert(<constructor>)` -> `get_or_insert_with`
+- Item read under one feature alone -> `#[cfg(feature = ..)]` on it, and `cfg_attr(not(feature = ..), expect(dead_code, ..))` on an enum holding such a variant
 - Exported object literal of shorthand properties in generated TypeScript -> an annotated export, as `tsc --build` refuses it with TS9016
 
 ## [02]-[CODE]

@@ -33,17 +33,18 @@ description = "Every check a change passes before it lands: format, clippy, the 
 run = [
     "cargo fmt --all --check",
     "cargo clippy --workspace --all-targets",
+    "cargo clippy -p zirbana-worker --all-targets --config 'resolver.feature-unification=\"package\"'", # The worker without its `postgres` feature, which the workspace run unifies on, as a consumer's app builds it
     "cargo dylint --all --workspace --fail-on-no-libraries -- --lib --bins --tests", # Without the flag dylint exits 0 when no library loads, and every custom lint passes unrun; arguments after `--` reach `cargo check`, where `--all-targets` would check each library's harness that `test = false` leaves unbuilt
     "cargo doc --workspace --no-deps --document-private-items",
     "cargo deny check -D warnings", # A wrapper or a license no crate meets is a warning of its own, so every row states an edge or a license the graph holds
-    "cargo shear --deny-warnings --check-test-targets --exclude zirbana-worker", # A dependency no target reads, `[dev-dependencies]` included, which Cargo's own lint leaves unread, and a library harness that holds no test or hides one
-    "cargo shear --deny-warnings -p zirbana-worker", # The worker apart, since the `cfg_attr(all(test, ...))` of `crates/worker/src/decisions.rs` reads as a test to `--check-test-targets`
+    "cargo shear --deny-warnings --check-test-targets", # A dependency no target reads, `[dev-dependencies]` included, which Cargo's own lint leaves unread, and a library harness that holds no test or hides one
     "cargo xtask check",
     "tombi lint", # Each TOML file against its schema: a key Cargo, uv, or a tool does not read, a value of the wrong type, and tables out of order
     "pnpm install --frozen-lockfile",
     "pnpm exec tsc --build tests/fixtures", # Type-checks the fixtures and builds the declaring package they import, which the fixture tests run
     "uv run --directory packages/python/zirbana ruff check",
     "uv run --directory packages/python/zirbana pytest", # Runs the Python runner's tests, and ty over the package and every definition
-    "RUSTFLAGS= cargo +stable check -p zirbana-worker --tests --config 'build.fingerprint=\"mtime\"'", # A consumer's app builds the worker on stable Rust; RUSTFLAGS= drops the nightly -Zthreads of .cargo/config.toml, --tests leaves out the library's empty harness, and the fingerprint setting silences stable's warnings on the unstable key, where stable still names the nightly `resolver.feature-unification` it ignores
+    "RUSTFLAGS= cargo +stable nextest run -p zirbana-worker --config 'build.fingerprint=\"mtime\"'", # A consumer's app builds and runs the worker on stable Rust, here without `postgres`; RUSTFLAGS= drops the nightly -Zthreads of .cargo/config.toml, and the fingerprint setting silences stable's warnings on the unstable key, where stable still names the nightly `resolver.feature-unification` it ignores
+    "RUSTFLAGS= cargo +stable nextest run -p zirbana-worker --all-features --config 'build.fingerprint=\"mtime\"'", # The same run with the PostgreSQL store built in
     "cargo insta test --workspace --test-runner nextest --check --unreferenced reject --disable-nextest-doctest", # A changed, pending, or orphaned snapshot fails, and `--check` holds `INSTA_UPDATE` at `no`; doctests stay out, as under nextest alone
 ]
