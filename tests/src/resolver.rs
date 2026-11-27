@@ -7,11 +7,11 @@ use proptest::option;
 use proptest::prelude::{Just, Strategy as _, any, prop_assert_eq, prop_oneof, proptest};
 use proptest::sample::select;
 use rstest::rstest;
-use zirbana_document::{Binary, CommandLine, Container, Daemon, Document, DocumentError, Limits, Logs, Program, Scope};
+use zirbana_document::{Binary, CommandLine, Container, ContainerLogs, Daemon, Document, DocumentError, Limits, Logs, Program};
 use zirbana_resolver::{Keep, Resources, resolved};
 use zirbana_types::{
-    Attempts, By, Duration, ExecProbe, Field, HttpProbe, Id, Key, Kind, Lifetime, Name, Os, Owner, ProcessReference, Ready, Refusal, Renew, Restart, Signal, Size, Start, Stop, Subject, Supervisor,
-    TcpProbe,
+    Attempts, By, Duration, ExecProbe, Field, HttpProbe, Id, Key, Kind, Lifetime, Name, Os, Owner, ProcessReference, Ready, Refusal, Renew, Restart, Scope, Signal, Size, Start, Stop, Subject,
+    Supervisor, TcpProbe,
 };
 
 use crate::document::{golden, thing};
@@ -66,7 +66,7 @@ fn kept_search() -> Result<Container<Keep>, Refusal> {
     let stop = Stop { signal: None, within: "10s".parse::<Duration>()? };
     let keep = Keep { start: Start::Boot, restart: Restart::Always, attempts: Attempts::Unlimited, ready: None, stop };
     let id = Id { name: Name::try_new("search")? };
-    Ok(Container { id, image: "<image>".to_owned(), command: None, env: BTreeMap::new(), lifetime: Lifetime::Stable, keep, port: None, on: () })
+    Ok(Container { id, image: "<image>".to_owned(), command: None, env: BTreeMap::new(), lifetime: Lifetime::Stable, keep, port: None, logs: ContainerLogs::default(), on: () })
 }
 
 fn kept_sync() -> Result<Resolved, Refusal> {
@@ -113,6 +113,7 @@ fn full_document_resolves_on_linux_as_it_states() -> Outcome {
             stop: Stop { signal: Some(Signal::Int), within: "1m".parse::<Duration>()? },
         },
         port: None,
+        logs: ContainerLogs::default(),
         on: (),
     };
     let five = Attempts::Count(const { NonZero::new(5).unwrap() });
@@ -123,7 +124,7 @@ fn full_document_resolves_on_linux_as_it_states() -> Outcome {
         binary: Binary::File("./bin/sync".to_owned()),
         scope: Scope::System,
         env: BTreeMap::from([("LOG".to_owned(), "warn".to_owned())]),
-        cwd: Some("/srv/sync".to_owned()),
+        cwd: Some("/srv/sync".parse()?),
         user: Some("sync".to_owned()),
         limits: Limits { memory: Some(Size(const { NonZero::new(1024 * 1024 * 1024).unwrap() })), cpus: NonZero::new(2), files: NonZero::new(4096) },
         after: BTreeSet::from([Id { name: Name::try_new("net")? }]),

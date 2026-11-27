@@ -5,7 +5,7 @@ use genco::lang::rust;
 use genco::quote;
 use genco::tokens::quoted;
 use heck::{AsShoutySnakeCase, AsSnakeCase, AsUpperCamelCase};
-use zirbana_catalog::Category;
+use zirbana_types::Category;
 
 use crate::{App, Need, Read, Valued, header, records, valued};
 

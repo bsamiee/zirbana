@@ -11,6 +11,7 @@ doctest = false # No doc comment holds an example to run
 
 [dependencies]
 heck.workspace = true
+itertools.workspace = true
 nonempty-collections = { workspace = true, features = ["serde"] }
 nutype.workspace = true
 schemars.workspace = true

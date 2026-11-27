@@ -3,7 +3,7 @@
 import * as _kernel from "../../kernel.ts";
 import {type DigitaloceanServer as DigitaloceanServer} from "../zirbana.ts";
 
-/** A server DigitalOcean rents. */
+/** A Droplet DigitalOcean rents, by its size and an optional region. */
 export function server(options: {
     /** Region of the Droplet, its machine's location, which DigitalOcean picks where it is left out. */
     readonly region?: "nyc1" | "nyc2" | "sgp1" | "lon1" | "nyc3" | "ams3" | "fra1" | "tor1" | "sfo2" | "blr1" | "sfo3" | "syd1" | "atl1" | "ric1" | "mkc1" | "mem1" | (string & {});

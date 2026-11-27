@@ -9,8 +9,8 @@ use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::Deserialize;
-use zirbana_catalog::{Category, Member, Property, interface, machine, ports, secrets};
-use zirbana_document::{Request, Scope};
+use zirbana_catalog::{Member, Property, interface, machine, ports, secrets};
+use zirbana_document::Request;
 use zirbana_drivers::docker::{Docker, changed, daemon, inspected};
 use zirbana_drivers::postgres::{Address, Fixture, fixed, numbered, read, templated};
 use zirbana_drivers::procedure::{ShareError, carried, planned};
@@ -20,7 +20,7 @@ use zirbana_planner::folder::{Own, kept};
 use zirbana_planner::share::Wanted;
 use zirbana_planner::variables::outputs;
 use zirbana_store::{Asked, Holds, Part, Record, StoreError, drawn, ported, shared, structure_hash};
-use zirbana_types::{Generated, Name, Owner};
+use zirbana_types::{Category, Generated, Name, Owner, Scope};
 
 use crate::{EngineError, Operation, SYSTEM};
 

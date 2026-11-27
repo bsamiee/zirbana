@@ -11,7 +11,7 @@ use futures::{StreamExt as _, TryStreamExt as _, stream};
 use jiff::Timestamp;
 use secrecy::SecretString;
 use zirbana_catalog::Machine;
-use zirbana_document::{Container, Daemon, DockerStart, Document, Environment, Scope};
+use zirbana_document::{Container, Daemon, DockerStart, Document, Environment};
 use zirbana_drivers::docker::access::accessed;
 use zirbana_drivers::docker::{Docker, DriverError, digest, guest, observed, reached};
 use zirbana_drivers::secrets::downloaded;
@@ -25,7 +25,7 @@ use zirbana_planner::secrets;
 use zirbana_planner::supervisor::{Change, OWN, Status, located, own, path, prefixed, tend, timer};
 use zirbana_providers::cloudflare;
 use zirbana_resolver::{Keep, Resources, placed, resolved};
-use zirbana_types::{Name, Os, Subject, Vendor};
+use zirbana_types::{Name, Os, Scope, Subject, Vendor};
 
 use super::emit::emitted;
 use crate::{EngineError, Host, Operation, SYSTEM, processors, runtime};
@@ -99,7 +99,7 @@ pub(crate) async fn needed(document: &Document, host: &Host, needs: bool) -> Res
     }
     let home = fs_err::tokio::canonicalize(&host.home.home).await?;
     let listed = guest::observed(&folder(host), &host.path).await?;
-    Ok(zirbana_planner::guest::guest(&document.local.as_ref().map_or_default(|local| local.docker), &home, listed.as_deref(), needs)?)
+    Ok(zirbana_planner::guest::guest(&document.local.docker, &home, listed.as_deref(), needs)?)
 }
 
 pub(crate) async fn docker(host: &Host) -> Result<Docker, EngineError> {
@@ -151,7 +151,7 @@ pub(crate) async fn changes(host: &Host, document: &Document, local: &Name, daem
             Status::Unloaded => BTreeMap::new(),
             status @ (Status::Running { pid: _ } | Status::Exited { code: _ } | Status::Signalled { signal: _ }) => BTreeMap::from([((name, Scope::User), status)]),
         };
-        let wanted = document.local.as_ref().is_some_and(|stated| stated.docker.start == Some(DockerStart::Login)).then_some(daemon);
+        let wanted = (document.local.docker.start == Some(DockerStart::Login)).then_some(daemon);
         changes.extend(zirbana_planner::supervisor::planned(SYSTEM, OWN, &host.home.home, wanted.as_slice(), &written, &running).map_err(render)?);
     }
     Ok(changes)

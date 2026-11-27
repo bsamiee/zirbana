@@ -14,10 +14,10 @@ use nonempty_collections::{IntoNonEmptyIterator as _, NonEmptyIterator as _};
 use secrecy::{ExposeSecret as _, SecretString};
 use tokio::process::Command;
 use tokio::time::{self, Instant};
-use zirbana_catalog::{Category, EXTENSIONS, Machine, Member, Server, machine};
+use zirbana_catalog::{EXTENSIONS, Machine, Member, Server, machine};
 use zirbana_drivers::docker::{changed, daemon, reached};
 use zirbana_planner::docker::{Change, Wanted, image};
-use zirbana_types::{Generated, Name, Ready};
+use zirbana_types::{Category, Generated, Name, Ready};
 
 const PASSWORD: &str = "zirbana\"trial";
 

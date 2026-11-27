@@ -6,9 +6,9 @@ use proptest::array::uniform2;
 use proptest::prelude::{ProptestConfig, Strategy as _, any, prop_assert, prop_assert_eq, prop_oneof, proptest};
 use proptest::sample::select;
 use rstest::rstest;
-use zirbana_catalog::{Category, instance};
+use zirbana_catalog::instance;
 use zirbana_resolver::{Instance, Resources, ShareKind, placed, resolved, spelled};
-use zirbana_types::{By, Field, Id, Key, Name, Os, Owner, Refusal, Subject};
+use zirbana_types::{By, Category, Field, Id, Key, Name, Os, Owner, Refusal, Subject};
 
 use crate::document::{assert_refusals, checked};
 
@@ -231,7 +231,7 @@ fn every_spelling_extension_and_limit_refusal_is_reported_at_once(#[values(Os::M
 #[test]
 fn bucket_spelling_its_member_refuses_is_refused_in_a_self_hosted_environment() -> Result<(), Box<dyn Error>> {
     let text = r#"{"schema":"<version>","backend":"studio",
-        "network":"tailscale.tailnet","forms":["backblaze.b2"],
+        "network":"tailscale.tailnet","forms":["cloudflare.r2"],
         "apps":[{"id":"app:lab","source":{"node":{"folder":"./apps/lab"}},"needs":{"s3alias":{"bucket":{}},"inbox":{"receive":{"queue":{"queue":{"name":"uploads"}}}}}}],
         "environments":[{"id":"environment:production","machines":[{"id":"machine:web","capacity":{"ssh":{"host":"203.0.113.7","user":"deploy"}}}],
                          "place":[{"thing":"bucket","on":"machine:web"}]}]}"#;

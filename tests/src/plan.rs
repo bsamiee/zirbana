@@ -5,12 +5,13 @@ use bollard_stubs::models::{ContainerCreateBody, ContainerUpdateBody, NetworkCre
 use nonempty_collections::nev;
 use rstest::rstest;
 use serde_json::json;
-use zirbana_document::{Scope, decoded};
+use zirbana_document::decoded;
 use zirbana_planner::docker::{self, Steps, Wanted};
 use zirbana_planner::guest::Guest;
 use zirbana_planner::plan::{Install, Plan, installed};
 use zirbana_planner::supervisor;
 use zirbana_resolver::placed;
+use zirbana_types::Scope;
 
 fn change(name: &str, scope: Scope, act: supervisor::Act) -> supervisor::Change { supervisor::Change { name: name.to_owned(), scope, act, upload: None, ready: None } }
 
@@ -197,7 +198,7 @@ fn each_install_prints_the_engine_and_its_timer(#[case] differs: bool, #[case] a
 #[test]
 fn a_named_environment_prints_where_each_thing_runs() -> Result<(), Box<dyn core::error::Error>> {
     let document = format!(
-        r#"{{"schema":"{}","backend":"studio","network":"tailscale.tailnet","forms":["doppler.project","backblaze.b2"],
+        r#"{{"schema":"{}","backend":"studio","network":"tailscale.tailnet","forms":["doppler.project","cloudflare.r2"],
         "apps":[{{"id":"app:portfolio","source":{{"node":{{"folder":"./apps/portfolio"}}}},"needs":{{"db":{{"postgres":{{}}}},"files":{{"bucket":{{}}}}}},
         "processes":{{"web":{{"port":3000}},"work":{{}}}}}}],
         "environments":[{{"id":"environment:production","zone":{{"cloudflare.zone":{{"id":"zone:example.com"}}}},"forms":["cloudflare.r2"],

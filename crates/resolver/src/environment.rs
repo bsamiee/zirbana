@@ -2,9 +2,9 @@ use core::iter;
 use std::collections::BTreeSet;
 
 use nonempty_collections::{NEVec, nev};
-use zirbana_document::{Document, Environment, Route, Scheduling, Scope, offered};
+use zirbana_document::{Document, Environment, Route, Scheduling};
 use zirbana_types::Supervisor::Systemd;
-use zirbana_types::{By, Field, Id, Kind, Refusal, Subject, Thing};
+use zirbana_types::{By, Field, Id, Kind, Refusal, Scope, Subject, Thing};
 
 use crate::parts::{Placed, collided, instances, requested};
 use crate::processes::{Run, processes, proxies, routes};
@@ -20,9 +20,9 @@ pub struct Placement {
 
 pub fn placed(document: &Document, environment: &Environment) -> Result<Placement, NEVec<Refusal>> {
     let within = Subject::from(&environment.id);
-    let cluster = environment.scheduling == Some(Scheduling::Cluster);
+    let cluster = environment.scheduling == Scheduling::Cluster;
     let rules = [
-        (environment.forms.iter().map(|form| offered(*form)).collect::<BTreeSet<_>>().len() < environment.forms.len(), Field::Forms, By::Twice),
+        (environment.forms.iter().map(|form| zirbana_providers::category(*form)).collect::<BTreeSet<_>>().len() < environment.forms.len(), Field::Forms, By::Twice),
         (environment.members.iter().map(|stated| membered(*stated).0).collect::<BTreeSet<_>>().len() < environment.members.len(), Field::Members, By::Twice),
     ];
     let broken = rules.into_iter().filter(|(broken, _, _)| *broken).map(|(_, field, by)| Refusal::Unhonored { subject: within.clone(), field, by });

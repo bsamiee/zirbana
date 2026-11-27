@@ -2,12 +2,11 @@
     "schema": "<version>",
     "backend": "studio",
     "network": "tailscale.tailnet",
-    "forms": ["backblaze.b2"],
+    "forms": ["cloudflare.r2"],
     "environments": [
         {
             "id": "environment:production",
             "machines": [{ "id": "machine:web", "capacity": { "digitalocean.server": { "size": "<plan>" } } }],
-            "forms": ["cloudflare.r2"],
             "members": ["rustfs"],
             "backup": { "backblaze.b2": { "bucket": "studio-backup" } }
         }

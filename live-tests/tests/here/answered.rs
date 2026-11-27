@@ -8,9 +8,8 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::TcpListener;
 use tokio::time::{self, Instant};
-use zirbana_document::Scope;
 use zirbana_drivers::supervisor::{JobError, Missed, On, answered};
-use zirbana_types::{Os, Ready};
+use zirbana_types::{Os, Ready, Scope};
 
 use crate::support::daemon;
 

@@ -25,7 +25,7 @@ export function r2(bucket?: string): "cloudflare.r2" | {
 }
 
 /**
- * A zone of Cloudflare.
+ * A zone of Cloudflare, by its domain.
  *
  * @param name Identity of this zone: `zone:` and its domain.
  */

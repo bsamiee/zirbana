@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use zirbana_document::Scope;
+use zirbana_types::Scope;
 
 #[derive(Debug, Clone, Copy)]
 pub enum Own<'name> {

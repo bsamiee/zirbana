@@ -5,23 +5,9 @@ use std::collections::BTreeMap;
 
 use nonempty_collections::NESlice;
 use secrecy::{ExposeSecret as _, SecretSlice, SecretString};
-use zirbana_types::{Command, Generated, Name, Ready};
+use zirbana_types::{Category, Command, Generated, Name, Ready};
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
-#[display(rename_all = "kebab-case")]
-pub enum Category {
-    RelationalDatabase,
-    ObjectStorage,
-    Cache,
-    KeyValue,
-    Queue,
-    Stream,
-    Identity,
-    Mail,
-    ReverseProxy,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
 #[display(rename_all = "lowercase")]

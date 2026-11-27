@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 use hmac_sha256::Hash;
 use itertools::Itertools as _;
 use nonempty_collections::NEVec;
-use zirbana_document::{Binary, CommandLine, Daemon, Program, Scope};
+use zirbana_document::{Binary, CommandLine, Daemon, Program};
 use zirbana_resolver::Keep;
-use zirbana_types::{Name, Os, Ready, Refusal, Size, Start, Subject};
+use zirbana_types::{Name, Os, Ready, Refusal, Scope, Size, Start, Subject};
 
 use crate::folder::{Own, kept};
 
@@ -54,7 +54,7 @@ pub fn files(os: Os, prefix: &str, daemon: &Daemon<Keep, Scope>, home: &Path) ->
     let name = format!("{prefix}{}", daemon.id.name);
     let text = |path: PathBuf| path.into_os_string().into_string().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "a path of the engine's folder is no UTF-8"));
     let log = text(kept(daemon.scope, home, Own::Log { name: &name }))?;
-    let cwd = daemon.cwd.clone().map_or_else(|| text(kept(daemon.scope, home, Own::Folder)), Ok)?;
+    let cwd = daemon.cwd.as_ref().map_or_else(|| text(kept(daemon.scope, home, Own::Folder)), |cwd| Ok(cwd.as_ref().to_owned()))?;
     let program = uploaded(prefix, daemon, home).map_or_else(|| Ok(daemon.command.program.as_ref().to_owned()), |(copy, _)| text(copy))?;
     Ok(match os {
         Os::Macos => {

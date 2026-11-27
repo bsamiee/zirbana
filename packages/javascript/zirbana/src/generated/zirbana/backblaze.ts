@@ -3,20 +3,15 @@
 import * as _kernel from "../../kernel.ts";
 import {type BackblazeB2 as BackblazeB2} from "../zirbana.ts";
 
-/** Backblaze B2, for object storage. */
-export function b2(): "backblaze.b2";
 /**
- * A bucket of Backblaze B2.
+ * A bucket of Backblaze B2, which holds a backup alone and serves no app's object storage.
  *
  * @param bucket Name of the bucket: 6 to 63 lowercase letters, digits, and hyphens, with no hyphen at either end, never starting `b2-`, unique across every account.
  */
 export function b2(bucket: string): {
     readonly "backblaze.b2": BackblazeB2;
-};
-export function b2(bucket?: string): "backblaze.b2" | {
-    readonly "backblaze.b2": BackblazeB2;
 } {
-    return _kernel.written(bucket === undefined ? "backblaze.b2" : { "backblaze.b2": { bucket: bucket } });
+    return _kernel.written({ "backblaze.b2": { bucket: bucket } });
 }
 
 export const backblaze = { b2 } as const;

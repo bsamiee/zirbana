@@ -7,7 +7,7 @@ use bollard::models::ContainerCreateBody;
 use jiff::{Timestamp, ToSpan as _};
 use nonempty_collections::NEVec;
 use tokio::process::Command;
-use zirbana_document::{Document, DocumentError, Scope, decoded};
+use zirbana_document::{Document, DocumentError, decoded};
 use zirbana_drivers::docker::deadline::renewed;
 use zirbana_drivers::docker::{DriverError, changed, digest, observed, reached};
 use zirbana_executor::applied;
@@ -15,7 +15,7 @@ use zirbana_planner::deadline::Record;
 use zirbana_planner::docker::{HeldError, carried, planned, project, wanted};
 use zirbana_planner::folder::{Own, kept};
 use zirbana_resolver::resolved;
-use zirbana_types::{Os, Refusal};
+use zirbana_types::{Os, Refusal, Scope};
 
 use crate::support::socket;
 

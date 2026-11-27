@@ -30,13 +30,12 @@ use tokio::sync::oneshot::error::RecvError;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{self, Instant};
 use tokio_util::codec::{Framed, LinesCodec, LinesCodecError};
-use zirbana_document::Scope;
 use zirbana_drivers::docker::removal::removed;
 use zirbana_drivers::docker::{Docker, DriverError, reached};
 use zirbana_planner::access::endpoint;
 use zirbana_planner::folder::{Own, kept};
 use zirbana_planner::session::{Counts, label};
-use zirbana_types::{ExternallyTagged, read};
+use zirbana_types::{ExternallyTagged, Scope, read};
 
 use crate::{EngineError, Home, Operation, SYSTEM, runtime};
 

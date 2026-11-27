@@ -3,10 +3,9 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use nonempty_collections::{NEBTreeMap, NEBTreeSet};
-use zirbana_catalog::Category;
 use zirbana_document::{App, Container, Document, Environment, Process, Route, Target, answered};
 use zirbana_types::Supervisor::Docker;
-use zirbana_types::{Id, Kind, Name, ProcessReference, Refusal, Restart, Row, Start, Subject, Thing, grouped};
+use zirbana_types::{Category, Id, Kind, Name, ProcessReference, Refusal, Restart, Row, Start, Subject, Thing, grouped};
 
 use crate::parts::{Form, Instance, Placed};
 use crate::rules::unhonored_by;

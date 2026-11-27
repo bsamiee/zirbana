@@ -19,9 +19,9 @@ use secrecy::ExposeSecret;
 use serde_json::Value;
 use serde_json::error::Category::{Data, Syntax};
 use tokio::runtime::{Builder, Handle};
-use zirbana_catalog::{Category, Member, machine, secrets};
+use zirbana_catalog::{Member, machine, secrets};
 use zirbana_store::{Instance, Lost, Part, Record, Replaced, Share, StoreError, drawn, files, ported, structure_hash, updated};
-use zirbana_types::{Generated, Name, Refusal, read};
+use zirbana_types::{Category, Generated, Name, Refusal, read};
 
 const FULL: &str = include_str!("../fixtures/store-full.json");
 

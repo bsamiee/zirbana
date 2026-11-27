@@ -202,7 +202,7 @@ impl<const KIND: Kind> FromStr for Id<KIND> {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.split_once(':').map(|(kind, name)| (kind.parse::<Kind>(), name)) {
-            Some((Ok(kind), name)) if kind == KIND && reserved(KIND).is_none_or(|word| word != name) => Name::try_new(name).map(|name| Self { name }),
+            Some((Ok(kind), name)) if kind == KIND && (KIND != Kind::Environment || reserved(KIND).is_none_or(|word| word != name)) => Name::try_new(name).map(|name| Self { name }),
             Some((Ok(_) | Err(_), _)) | None => Err(Refusal::Value { rule: Rule::Identity(KIND), found: s.to_owned() }),
         }
     }
@@ -298,7 +298,8 @@ impl<'de> Tagged<'de> for Thing {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) const fn reserved(kind: Kind) -> Option<&'static str> {
+#[must_use]
+pub const fn reserved(kind: Kind) -> Option<&'static str> {
     match kind {
         Kind::Environment => Some("local"),
         Kind::App => Some("pg"),

@@ -4,12 +4,12 @@ use std::collections::BTreeSet;
 
 use nonempty_collections::NEVec;
 use rstest::rstest;
-use zirbana_document::Scope;
 use zirbana_executor::{Drivers, applied, carried, guested};
 use zirbana_planner::docker::{Change, Steps};
 use zirbana_planner::guest::Guest;
 use zirbana_planner::plan::Install;
 use zirbana_planner::supervisor::{self, Act};
+use zirbana_types::Scope;
 
 struct Applied {
     failures: Vec<String>,

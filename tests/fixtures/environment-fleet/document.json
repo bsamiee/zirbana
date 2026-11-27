@@ -2,7 +2,7 @@
     "schema": "<version>",
     "backend": "studio",
     "network": "tailscale.tailnet",
-    "forms": ["backblaze.b2"],
+    "forms": ["cloudflare.r2"],
     "environments": [
         {
             "id": "environment:fleet",

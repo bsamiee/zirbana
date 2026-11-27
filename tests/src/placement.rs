@@ -3,11 +3,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nonempty_collections::{NEBTreeMap, NEBTreeSet, NEVec, nebts, nev};
 use rstest::rstest;
-use zirbana_catalog::{Category, Member};
-use zirbana_document::{Binary, CommandLine, Container, Daemon, Document, Limits, Logs, Program, Route, Scope, Target};
+use zirbana_catalog::Member;
+use zirbana_document::{Binary, CommandLine, Container, ContainerLogs, Daemon, Document, Limits, Logs, Program, Route, Target};
 use zirbana_resolver::{Form, Home, Instance, Keep, Placed, Placement, Resources, Run, Share, ShareKind, Work, placed};
 use zirbana_types::{
-    Attempts, By, Domain, Duration, Field, HttpProbe, Id, Kind, Lifetime, Name, Owner, ProcessReference, Ready, Refusal, Restart, Row, Size, Start, Stop, Subject, Supervisor, Vendor, ZoneId,
+    Attempts, By, Category, Domain, Duration, Field, HttpProbe, Id, Kind, Lifetime, Name, Owner, ProcessReference, Ready, Refusal, Restart, Row, Scope, Size, Start, Stop, Subject, Supervisor, Vendor,
+    ZoneId,
 };
 
 use crate::document::{assert_refusals, checked, thing};
@@ -95,7 +96,7 @@ fn assert_planned_refuses(text: &str, want: &[Refusal], context: &str) { assert_
 
 fn document(zone: &str, apps: &str, fields: &str) -> String {
     format!(
-        r#"{{"schema":"<version>","backend":"studio","network":"tailscale.tailnet","forms":["backblaze.b2","doppler.project"],
+        r#"{{"schema":"<version>","backend":"studio","network":"tailscale.tailnet","forms":["cloudflare.r2","doppler.project"],
         "apps":[{apps}],"environments":[{{"id":"environment:production"{zone}{fields}}}]}}"#
     )
 }
@@ -149,6 +150,7 @@ fn production_golden_places_each_thing_its_rows_place_and_refuses_the_rest() -> 
         lifetime: Lifetime::Stable,
         keep: Keep { ready: Some(Ready::Http(HttpProbe { http: "/health".parse()?, within: "1m".parse::<Duration>()? })), ..always()? },
         port: NonZero::new(8080),
+        logs: ContainerLogs::default(),
         on: on_box.clone(),
     };
     let exporter = Daemon {
@@ -481,9 +483,8 @@ fn app_its_environment_leaves_out_derives_no_share_and_no_route() -> Outcome {
 // --- [FORMS]
 
 #[rstest]
-#[case::backblaze_of_the_backend("", || Ok(Form::Vendor(Vendor::Backblaze)))]
-#[case::backblaze_beside_a_member(r#","members":["rustfs"]"#, || Ok(Form::Vendor(Vendor::Backblaze)))]
-#[case::cloudflare_of_the_environment(r#","forms":["cloudflare.r2"]"#, || Ok(Form::Vendor(Vendor::Cloudflare)))]
+#[case::cloudflare_of_the_backend("", || Ok(Form::Vendor(Vendor::Cloudflare)))]
+#[case::cloudflare_of_the_backend_beside_a_member(r#","members":["rustfs"]"#, || Ok(Form::Vendor(Vendor::Cloudflare)))]
 #[case::cloudflare_of_its_row(r#","place":[{"thing":"bucket","on":"cloudflare.r2"}]"#, || Ok(Form::Vendor(Vendor::Cloudflare)))]
 #[case::seaweedfs_by_its_row(r#","place":[{"thing":"bucket","on":"machine:web"}]"#, || Ok(Form::Machine { member: Member::Seaweedfs, on: Id { name: Name::try_new("web")? }, keep: always()? }))]
 #[case::rustfs_by_members(
@@ -501,7 +502,7 @@ fn bucket_takes_the_form_and_member_its_environment_gives(#[case] fields: &str, 
 }
 
 #[rstest]
-#[case::two_forms_of_object_storage(r#","forms":["backblaze.b2","cloudflare.r2"]"#, Field::Forms)]
+#[case::two_forms_of_object_storage(r#","forms":["cloudflare.r2","cloudflare.r2"]"#, Field::Forms)]
 #[case::one_form_twice(r#","forms":["cloudflare.r2","cloudflare.r2","cloudflare.r2"]"#, Field::Forms)]
 #[case::one_member_twice(r#","members":["rustfs","rustfs"]"#, Field::Members)]
 fn two_forms_or_members_of_one_category_are_refused(#[case] fields: &str, #[case] field: Field) -> Outcome {

@@ -18,7 +18,6 @@ use serde_json::{Value, json};
 use tempfile::{NamedTempFile, TempDir};
 use tokio::runtime::{Builder, Runtime};
 use tokio::time::Instant;
-use zirbana_document::Scope;
 use zirbana_drivers::docker::guest::LIMA;
 use zirbana_drivers::docker::{Docker, reached};
 use zirbana_drivers::fetch::{Packed, fetched, installed};
@@ -26,7 +25,7 @@ use zirbana_planner::access::{RELEASE, SCRIPT, SCRIPT_SHA256};
 use zirbana_planner::folder::{Own, kept};
 use zirbana_planner::guest::file;
 use zirbana_planner::supervisor::{Status, files, prefixed, status};
-use zirbana_types::{Name, Os, Size};
+use zirbana_types::{Name, Os, Scope, Size};
 
 use crate::support::{awaited, daemon};
 

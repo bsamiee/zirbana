@@ -13,7 +13,8 @@
     },
     "backend": {
       "description": "Name of the backend, which marks everything made for it.",
-      "type": "string"
+      "type": "string",
+      "pattern": "^(?!.{64})[a-z](?:-?[a-z0-9])*$"
     },
     "environments": {
       "description": "Environments of the backend beside `local`.",
@@ -23,7 +24,7 @@
       }
     },
     "forms": {
-      "description": "Each category's form, and each slot's, in every environment with machines, where an environment's own `forms` states one that differs:\nits object storage form holds stored state and each environment's first backup target, and a backend with machines states one.",
+      "description": "Form values, one per category or slot at most, each serving every environment with machines whose own `forms` states no other.\n\nIts object storage form holds stored state and each environment's first backup target, so a backend with machines states one.",
       "type": "array",
       "items": {
         "$ref": "#/$defs/Form"
@@ -31,14 +32,7 @@
     },
     "local": {
       "description": "This computer, an environment every backend has whether or not it is stated.",
-      "anyOf": [
-        {
-          "$ref": "#/$defs/Local"
-        },
-        {
-          "type": "null"
-        }
-      ]
+      "$ref": "#/$defs/Local"
     },
     "network": {
       "description": "The private network every machine and CI join, which a backend with machines states with its first machine.",
@@ -286,7 +280,7 @@
       "description": "A bucket a person named at a vendor, as `backup` holds it.",
       "oneOf": [
         {
-          "description": "A bucket of Backblaze B2.",
+          "description": "A bucket of Backblaze B2, which holds a backup alone and serves no app's object storage.",
           "type": "object",
           "properties": {
             "backblaze.b2": {
@@ -355,7 +349,7 @@
           }
         },
         {
-          "description": "A server DigitalOcean rents.",
+          "description": "A Droplet DigitalOcean rents, by its size and an optional region.",
           "type": "object",
           "properties": {
             "digitalocean.server": {
@@ -442,8 +436,12 @@
           "$ref": "#/$defs/Keep"
         },
         "lifetime": {
-          "description": "When it stops existing.",
+          "description": "When it stops existing: stable unless stated.",
           "$ref": "#/$defs/Lifetime"
+        },
+        "logs": {
+          "description": "Its output, which Docker writes and rotates.",
+          "$ref": "#/$defs/ContainerLogs"
         },
         "port": {
           "description": "Port it listens on, which a route to it and a `ready` probe naming no port reach.",
@@ -470,6 +468,24 @@
           ]
         }
       }
+    },
+    "ContainerLogs": {
+      "description": "Output of a container, which Docker's `json-file` driver writes to files it rotates.",
+      "type": "object",
+      "properties": {
+        "maxFiles": {
+          "description": "Files Docker keeps, the one it writes among them: 5 unless stated.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 5,
+          "minimum": 1
+        },
+        "maxSize": {
+          "description": "Size at which a file rotates: 50 MB unless stated.",
+          "$ref": "#/$defs/Size"
+        }
+      },
+      "additionalProperties": false
     },
     "Crate": {
       "description": "A crate folder and the binary its image runs, and how its build departs from building that binary.",
@@ -534,7 +550,7 @@
           "uniqueItems": true
         },
         "binary": {
-          "description": "Where its program comes from.",
+          "description": "Where its program comes from: present on its host unless stated.",
           "$ref": "#/$defs/Binary"
         },
         "command": {
@@ -546,14 +562,18 @@
           "minItems": 1
         },
         "cwd": {
-          "description": "Folder it runs in.",
-          "type": [
-            "string",
-            "null"
+          "description": "Folder it runs in: its scope's engine folder unless stated.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkingDirectory"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "env": {
-          "description": "Each variable it reads, with its value.",
+          "description": "Each variable it reads, with its value: `PATH` alone unless stated, which a stated `PATH` replaces.",
           "type": "object",
           "additionalProperties": {
             "type": "string"
@@ -589,7 +609,7 @@
           ]
         },
         "user": {
-          "description": "User it runs as, under system scope.",
+          "description": "User it runs as, under system scope: root unless stated.",
           "type": [
             "string",
             "null"
@@ -971,7 +991,7 @@
       "type": "object",
       "properties": {
         "cpus": {
-          "description": "Processors of the Linux guest of a Mac.",
+          "description": "Processors of the Linux guest of a Mac: every processor of the Mac unless stated.",
           "type": [
             "integer",
             "null"
@@ -981,7 +1001,7 @@
           "minimum": 1
         },
         "memory": {
-          "description": "Memory of the Linux guest of a Mac.",
+          "description": "Memory of the Linux guest of a Mac: half the Mac's unless stated.",
           "anyOf": [
             {
               "$ref": "#/$defs/Size"
@@ -1063,11 +1083,11 @@
       "type": "string"
     },
     "Environment": {
-      "description": "An environment of the backend, holding what its writer stated, each field left out at the default the resolver applies.",
+      "description": "An environment of the backend, holding what its writer stated, each field left out at its own default or at the one the resolver derives.",
       "type": "object",
       "properties": {
         "apps": {
-          "description": "Apps of the backend that run here: every app unless stated.",
+          "description": "Apps of the backend that run here, at least one: every app unless stated.",
           "type": [
             "array",
             "null"
@@ -1078,7 +1098,7 @@
           "minItems": 1
         },
         "backup": {
-          "description": "Where every stateful part of this environment backs up.",
+          "description": "Bucket every stateful part of this environment backs up into, where the plan warns of none.",
           "anyOf": [
             {
               "$ref": "#/$defs/Bucket"
@@ -1103,7 +1123,7 @@
           }
         },
         "forms": {
-          "description": "Each category, and each slot of the backend, whose form here differs from the backend's `forms`.",
+          "description": "Form of each category, and of each slot of the backend, where it differs here from the backend's `forms`.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/Form"
@@ -1115,67 +1135,61 @@
           "x-zirbana": "identity"
         },
         "instances": {
-          "description": "Instances that need their own values, where the requests of the apps derive the rest.",
+          "description": "Instances that need their own values, each replacing the instance its member derives here.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/Instance"
           }
         },
         "label": {
-          "description": "Prefix of each of its names, so it shares a zone and a list of routes with another environment.",
+          "description": "Name prefixing each of its names, so it shares a zone and a list of routes with another environment.",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "pattern": "^(?!.{64})[a-z](?:-?[a-z0-9])*$"
         },
         "machines": {
-          "description": "Machines this environment can place things on, each of which sits in this environment alone.",
+          "description": "Machines this environment places things on, each stated whole here and in no other environment.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/Machine"
           }
         },
         "members": {
-          "description": "Each category served by a member other than its default.",
+          "description": "Member serving each category in place of the catalog's default.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/Member"
           }
         },
         "place": {
-          "description": "Where a process, a container, a daemon, or an instance runs, and how many copies.",
+          "description": "Where a process, a container, a daemon, or an instance runs, and how many copies, beside the placement the engine derives and records.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/Place"
           }
         },
         "routes": {
-          "description": "Host names and paths that reach a process or a container, beside the routes the resolver derives.",
+          "description": "Host names and paths that reach a process, a container, or the directory, beside the routes the resolver derives.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/Route"
           }
         },
         "scheduling": {
-          "description": "Docker per machine, or one cluster across them: `'machine'` unless stated.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Scheduling"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "description": "Docker Engine on each machine, or one K3s cluster across them: `'machine'` unless stated.",
+          "$ref": "#/$defs/Scheduling"
         },
         "settings": {
-          "description": "Values of an app's settings here, one row per app.",
+          "description": "Values of an app's plain settings here, one row per app.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/Set"
           }
         },
         "zone": {
-          "description": "Zone its routes answer under, where a route names no zone of its own.",
+          "description": "Zone its routes, its directory, and its mail answer under, where a route names no zone of its own.",
           "anyOf": [
             {
               "$ref": "#/$defs/Zone"
@@ -1250,18 +1264,6 @@
     "Form": {
       "description": "A vendor's form a category or a slot of the backend takes, its tag alone, since the engine names each bucket and the Doppler project of a form after the backend.",
       "oneOf": [
-        {
-          "description": "Backblaze B2, for object storage.",
-          "type": "string",
-          "const": "backblaze.b2",
-          "x-zirbana": {
-            "builder": {
-              "module": "zirbana/backblaze",
-              "name": "b2",
-              "positional": []
-            }
-          }
-        },
         {
           "description": "Cloudflare R2, for object storage.",
           "type": "string",
@@ -1363,23 +1365,19 @@
       "type": "object",
       "properties": {
         "callback": {
-          "description": "Path of the app's sign-in callback, which makes it a sign-in client, confidential on an app with a process and public with PKCE on a\n`files` app.",
+          "description": "Path of the app's sign-in callback, which makes it a sign-in client, confidential on an app with a process and public with PKCE on a `files` app.",
           "type": [
             "string",
             "null"
           ]
         },
         "native": {
-          "description": "Redirects of a native client, given its own client.",
-          "type": [
-            "array",
-            "null"
-          ],
-          "default": null,
+          "description": "Redirects of a native client, given a client of its own where it lists one: none unless stated.",
+          "type": "array",
+          "default": [],
           "items": {
             "type": "string"
-          },
-          "minItems": 1
+          }
         }
       },
       "additionalProperties": false
@@ -1418,7 +1416,7 @@
           "minimum": 1
         },
         "move": {
-          "description": "Method of the move a change of its machine or form takes, where its writer states one in place of the method the plan derives.",
+          "description": "Method of the move a change of its machine or form takes, in place of the method the plan derives.",
           "anyOf": [
             {
               "$ref": "#/$defs/Move"
@@ -1436,20 +1434,23 @@
           }
         },
         "serves": {
-          "description": "Apps and named requests whose shares sit on it, where a second instance of one member takes them from the first: every app unless stated.",
+          "description": "Apps and named queues whose shares sit on it, taken from the first instance of its member: every app unless stated.",
           "type": [
             "array",
             "null"
           ],
           "items": {
-            "description": "What an instance serves: an app by its identity, or a named request as `needs` prints it.\n\nIts schema sits inline in `serves`, so that a builder takes an app where its identity is printed.",
+            "description": "What an instance serves: an app by its identity, or a named queue as `needs` prints it.\n\nIts schema sits inline in `serves`, so that a builder takes an app where its identity is printed.",
             "anyOf": [
               {
-                "description": "A queue the backend owns, by its name.",
+                "description": "A queue the backend owns, as `needs` prints it.",
                 "type": "object",
                 "properties": {
                   "queue": {
-                    "$ref": "#/$defs/Queue"
+                    "$ref": "#/$defs/Queue",
+                    "required": [
+                      "name"
+                    ]
                   }
                 },
                 "additionalProperties": false,
@@ -1665,7 +1666,7 @@
       "additionalProperties": false
     },
     "Logs": {
-      "description": "Output of a daemon, written to a file `tend` rotates.",
+      "description": "Output of a daemon, written to a file `tend` rotates, keeping four rotated copies.",
       "type": "object",
       "properties": {
         "maxSize": {
@@ -1680,7 +1681,7 @@
       "type": "object",
       "properties": {
         "capacity": {
-          "description": "What it runs on.",
+          "description": "What it runs on: a server a vendor rents, or a machine a project owns.",
           "$ref": "#/$defs/Capacity"
         },
         "id": {
@@ -1769,15 +1770,11 @@
       "type": "object",
       "properties": {
         "cors": {
-          "description": "Origins a browser reads and uploads from, each sent as one rule of `GET`, `HEAD`, `PUT`, and `POST`: none unless stated.",
-          "type": [
-            "array",
-            "null"
-          ],
+          "description": "Origins a browser reads and uploads from, each sent as one rule of `GET`, `HEAD`, `PUT`, and `POST`, where none refuses every preflight: none unless stated.",
+          "type": "array",
           "items": {
             "type": "string"
-          },
-          "minItems": 1
+          }
         },
         "expire": {
           "description": "Time in whole days after which an object, and a noncurrent version, expires: never unless stated.",
@@ -1886,7 +1883,7 @@
       "type": "object",
       "properties": {
         "on": {
-          "description": "Where it runs, a hard constraint: a machine of its environment, a list of them, or a vendor's form of the thing's category, every machine\nof its environment unless stated.",
+          "description": "Where it runs, a hard constraint: a machine of its environment, a list of them, or a hosted form of the thing's category, every machine of its environment unless stated.",
           "anyOf": [
             {
               "anyOf": [
@@ -1999,15 +1996,17 @@
             "null"
           ],
           "format": "uint16",
+          "default": null,
           "maximum": 65535,
           "minimum": 1
         },
         "entry": {
-          "description": "Arguments it runs, the first a program or a file of app code inside the built app.",
+          "description": "Arguments it runs, the first a program or a file of app code inside the built app: its base's entry unless stated.",
           "type": [
             "array",
             "null"
           ],
+          "default": null,
           "items": {
             "type": "string"
           },
@@ -2020,11 +2019,12 @@
             "null"
           ],
           "format": "uint16",
+          "default": null,
           "maximum": 65535,
           "minimum": 1
         },
         "keep": {
-          "description": "When a copy counts as ready, and how it stops.",
+          "description": "When a copy counts as ready, and how it stops: ready once started unless stated.",
           "$ref": "#/$defs/Steady"
         },
         "memory": {
@@ -2044,12 +2044,13 @@
           "default": false
         },
         "port": {
-          "description": "Port it listens on, which a route reaches.",
+          "description": "Port it listens on, which a route reaches: none unless stated, so no route reaches it.",
           "type": [
             "integer",
             "null"
           ],
           "format": "uint16",
+          "default": null,
           "maximum": 65535,
           "minimum": 1
         }
@@ -2077,32 +2078,35 @@
       ]
     },
     "Queue": {
-      "description": "A queue an app requests by its name, its retention, its database, or more: the backend's where it states a name, and its app's alone otherwise.",
+      "description": "A queue an app requests by its name, its retention, its database, or more, each stated with a value: the backend's where it states a name, and its app's alone otherwise.",
       "type": "object",
       "properties": {
         "database": {
-          "description": "The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that request's value and prints as\nits key: a private queue's alone, since a named queue's receiver states its own.",
-          "type": [
-            "string",
-            "null"
-          ],
+          "description": "The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that request's value and prints as its key: a private queue's alone, since a named queue's receiver states its own.",
+          "type": "string",
+          "pattern": "^[A-Za-z][A-Za-z0-9]*$",
           "x-zirbana": {
             "key": "needs"
           }
         },
         "name": {
           "description": "Name of the queue, under which the backend owns it.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "type": "string",
+          "pattern": "^(?!.{64})[a-z](?:-?[a-z0-9])*$"
         },
         "retention": {
           "description": "How long finished and dead work is kept: 7 days unless stated.",
           "$ref": "#/$defs/Duration"
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "minProperties": 1,
+      "not": {
+        "required": [
+          "name",
+          "database"
+        ]
+      }
     },
     "Ready": {
       "description": "When a started thing counts as ready: on the word of systemd's notify protocol, or once a probe answers.",
@@ -2128,11 +2132,12 @@
       "type": "object",
       "properties": {
         "database": {
-          "description": "The PostgreSQL request of this app its work commits in, where it holds several, which a builder takes as that request's value and prints as\nits key.",
+          "description": "The PostgreSQL request of this app its work commits in, where it holds several, which a builder takes as that request's value and prints as its key.",
           "type": [
             "string",
             "null"
           ],
+          "pattern": "^[A-Za-z][A-Za-z0-9]*$",
           "x-zirbana": {
             "key": "needs"
           }
@@ -2142,7 +2147,10 @@
           "type": "object",
           "properties": {
             "queue": {
-              "$ref": "#/$defs/Queue"
+              "$ref": "#/$defs/Queue",
+              "required": [
+                "name"
+              ]
             }
           },
           "additionalProperties": false,
@@ -2298,7 +2306,7 @@
           }
         },
         {
-          "description": "The environment's directory, in the protocol roles this app holds: a resource server whose tokens it checks, and a sign-in client where it\nstates one.",
+          "description": "The environment's directory, in the protocol roles this app holds: a resource server whose tokens it checks, and a sign-in client where it states one.",
           "type": "object",
           "properties": {
             "identity": {
@@ -2349,7 +2357,7 @@
       "type": "object",
       "properties": {
         "path": {
-          "description": "Path from `/` it answers under: every path unless stated.",
+          "description": "Path from `/` it answers under, every path below it included: `/` unless stated.",
           "type": [
             "string",
             "null"
@@ -2360,7 +2368,8 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "pattern": "^(?!.{254})[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$"
         },
         "target": {
           "description": "What it reaches, at that thing's `port`.",
@@ -2421,12 +2430,12 @@
       "description": "How an environment places what runs on its machines.",
       "oneOf": [
         {
-          "description": "Docker on each machine, each thing on one machine.",
+          "description": "Docker Engine on each machine, the engine placing each thing on one machine with no scheduler.",
           "type": "string",
           "const": "machine"
         },
         {
-          "description": "One cluster across the machines, whose scheduler places what no row constrains.",
+          "description": "One K3s cluster over the machines, whose scheduler places, restarts, and replaces what no row constrains.",
           "type": "string",
           "const": "cluster"
         }
@@ -2448,7 +2457,7 @@
       ]
     },
     "Set": {
-      "description": "Values of one app's settings in an environment.",
+      "description": "Values of one app's plain settings in an environment.",
       "type": "object",
       "properties": {
         "app": {
@@ -2729,11 +2738,15 @@
         "tcp"
       ]
     },
+    "WorkingDirectory": {
+      "description": "A folder a daemon runs in: a path from `/` with no `..` name.",
+      "type": "string"
+    },
     "Zone": {
       "description": "A zone an environment and its routes answer under, at the vendor that serves its names.",
       "oneOf": [
         {
-          "description": "A zone of Cloudflare.",
+          "description": "A zone of Cloudflare, by its domain.",
           "type": "object",
           "properties": {
             "cloudflare.zone": {

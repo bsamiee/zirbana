@@ -4,13 +4,13 @@ use futures::{StreamExt as _, stream};
 use itertools::Itertools as _;
 use jiff::Timestamp;
 use nonempty_collections::NEVec;
-use zirbana_document::Scope;
 use zirbana_drivers::docker::deadline::renewed;
 use zirbana_drivers::docker::{DriverError, reached};
 use zirbana_drivers::tend::{cleared, held, observed, tidied};
 use zirbana_planner::access::endpoint;
 use zirbana_planner::folder::{Own, kept};
 use zirbana_planner::tend::{renewing, swept, trimmed};
+use zirbana_types::Scope;
 
 use crate::{EngineError, SYSTEM, processors, runtime};
 

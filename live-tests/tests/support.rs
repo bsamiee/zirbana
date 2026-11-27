@@ -17,13 +17,13 @@ use tokio::net::{TcpStream, UnixListener, UnixStream};
 use tokio::process::Command;
 use tokio::task::JoinSet;
 use tokio::time;
-use zirbana_document::{Daemon, Scope, decoded};
+use zirbana_document::{Daemon, decoded};
 use zirbana_drivers::docker::{Docker, reached};
 use zirbana_drivers::supervisor::{On, observed_status};
 use zirbana_planner::access::endpoint;
 use zirbana_planner::supervisor::Status;
 use zirbana_resolver::{Keep, Resources, resolved};
-use zirbana_types::Os;
+use zirbana_types::{Os, Scope};
 
 pub(crate) fn succeeded(output: Output) -> io::Result<Output> {
     if output.status.success() {

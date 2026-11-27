@@ -52,8 +52,8 @@ async fn a_named_plan_reads_the_config_of_its_environment_and_refuses_each_secre
     let root = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
     let definition = format!(
         concat!(
-            r#"export default {{ schema: "{version}", backend: "tools", "#,
-            r#"account: {{ secrets: {{ "doppler.project": {{ name: "{project}" }} }}, store: {{ "backblaze.b2": {{ bucket: "tools-state" }} }} }}, "#,
+            r#"export default {{ schema: "{version}", backend: "{project}", "#,
+            r#"network: "tailscale.tailnet", forms: ["doppler.project", "cloudflare.r2"], "#,
             r#"environments: [{{ id: "environment:production", machines: [{{ id: "machine:web", capacity: {{ ssh: {{ host: "203.0.113.7" }} }} }}], "#,
             r#"containers: [{{ id: "container:search", image: "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6" }}] }}, "#,
             r#"{{ id: "environment:staging", machines: [{{ id: "machine:stage", capacity: {{ ssh: {{ host: "203.0.113.8" }} }} }}] }}] }};"#,
@@ -73,7 +73,7 @@ async fn a_named_plan_reads_the_config_of_its_environment_and_refuses_each_secre
     let ran = async {
         called(Method::POST, &format!("/environments?project={project}"), json!({ "name": "production", "slug": "production" })).await?;
         let set = async |secrets: Value| called(Method::POST, "/configs/config/secrets", json!({ "project": project, "config": "production", "secrets": secrets })).await;
-        set(json!({ "ZIRBANA_ROOT_KEY": "AGE-SECRET-KEY-1TRIAL", "B2_APPLICATION_KEY_ID": "005trial", "B2_APPLICATION_KEY": "K005trial" })).await?;
+        set(json!({ "ZIRBANA_ROOT_KEY": "AGE-SECRET-KEY-1TRIAL", "TAILSCALE_API_KEY": "tskey-api-trial", "CLOUDFLARE_API_TOKEN": "trial" })).await?;
         let lacking = planned("production", &token).await?;
         set(json!({ "ZIRBANA_MACHINE_WEB_KEY": "-----BEGIN OPENSSH PRIVATE KEY-----" })).await?;
         let holding = planned("production", &token).await?;

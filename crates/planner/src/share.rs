@@ -9,8 +9,7 @@ use jiff::SignedDuration;
 use nonempty_collections::NEVec;
 use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::{Value, json};
-use zirbana_catalog::Category;
-use zirbana_types::{By, Field, Owner, Refusal, Subject};
+use zirbana_types::{By, Category, Field, Owner, Refusal, Subject};
 
 pub const IDLE: &str = "1min";
 

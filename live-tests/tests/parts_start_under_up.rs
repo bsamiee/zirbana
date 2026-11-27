@@ -21,12 +21,12 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio::process::Command;
 use tokio::time::{self, Instant};
-use zirbana_catalog::{Category, Machine, Member, machine, secrets};
+use zirbana_catalog::{Machine, Member, machine, secrets};
 use zirbana_drivers::docker::{Docker, DriverError, changed, daemon, observed, reached};
 use zirbana_executor::applied;
 use zirbana_planner::docker::{Change, HeldError, Image, PartError, Project, Steps, Wanted, network, part, planned, project, published};
 use zirbana_store::{Part, Record, StoreError, drawn, ported, updated};
-use zirbana_types::{Generated, Name, Os};
+use zirbana_types::{Category, Generated, Name, Os};
 
 #[derive(Debug, thiserror::Error)]
 enum Unstarted {

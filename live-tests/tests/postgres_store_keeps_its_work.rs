@@ -17,10 +17,10 @@ use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use tokio::process::Command;
 use tokio::time::{self, Instant};
-use zirbana_catalog::{Category, Member, machine};
+use zirbana_catalog::{Member, machine};
 use zirbana_drivers::docker::{Docker, DriverError, changed, daemon, reached};
 use zirbana_planner::docker::{Change, PartError, image};
-use zirbana_types::{Generated, Name, Refusal};
+use zirbana_types::{Category, Generated, Name, Refusal};
 use zirbana_worker::{
     Cron, Disposition, Home, Message, Open, Outcome, Poll, Postgres, PostgresError, Reason, Sender, Timestamp, Worker, WorkerError, install, log, reopen, retire, sweep, transfer, trim,
 };

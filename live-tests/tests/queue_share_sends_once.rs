@@ -15,7 +15,7 @@ use secrecy::ExposeSecret as _;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use sqlx::{Connection as _, PgConnection, PgPool};
 use tokio::process::Command;
-use zirbana_catalog::{Category, Machine, Member, machine, secrets};
+use zirbana_catalog::{Machine, Member, machine, secrets};
 use zirbana_drivers::docker::{Docker, DriverError, changed, daemon, observed, reached};
 use zirbana_drivers::procedure::{Plan, ShareError, carried, planned};
 use zirbana_executor::applied;
@@ -23,7 +23,7 @@ use zirbana_planner::docker::{HeldError, PartError, Project, network, part, proj
 use zirbana_planner::share::{Row, Step, Wanted, mover, worked};
 use zirbana_resolver::{Instance, Resources, Share, ShareKind, resolved, spelled};
 use zirbana_store::{Asked, Holds, Part, Record, StoreError, drawn, ported, shared, updated};
-use zirbana_types::{Name, Os, Refusal};
+use zirbana_types::{Category, Name, Os, Refusal};
 use zirbana_worker::{Disposition, transfer};
 
 #[derive(Debug, thiserror::Error)]

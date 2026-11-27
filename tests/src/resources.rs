@@ -6,10 +6,10 @@ use std::process::Command;
 
 use rstest::rstest;
 use serde_json::{Value, json};
-use zirbana_catalog::{Category, interface};
+use zirbana_catalog::interface;
 use zirbana_codegen::typescript::resources::{path, written};
 use zirbana_codegen::{App, CodegenError, Need, Setting, csharp, python};
-use zirbana_types::{Key, Name, Refusal};
+use zirbana_types::{Category, Key, Name, Refusal};
 
 fn setting(key: &str, variable: &str, secret: bool) -> Result<(Key, Setting), Refusal> { Ok((Key::try_new(key)?, Setting { variable: variable.to_owned(), secret })) }
 

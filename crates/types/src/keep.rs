@@ -1,5 +1,5 @@
-use core::marker::PhantomData;
-use core::num::NonZero;
+use core::fmt;
+use core::num::{NonZero, TryFromIntError};
 use core::str::FromStr;
 
 use http::uri::PathAndQuery;
@@ -7,11 +7,11 @@ use nonempty_collections::NEVec;
 use nutype::nutype;
 use schemars::JsonSchema;
 use serde::de::value::MapAccessDeserializer;
-use serde::de::{self, Error as _, MapAccess, Unexpected};
+use serde::de::{self, Error as _, MapAccess, Unexpected, Visitor};
 use serde::{Deserialize, Deserializer};
-use serde_with::{DeserializeAs, DeserializeFromStr, serde_as};
+use serde_with::{DeserializeFromStr, serde_as};
 
-use crate::{Duration, ExternallyTagged, Object, Refusal, Rule, Tagged, Word};
+use crate::{Duration, ExternallyTagged, Refusal, Rule, Tagged};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -68,14 +68,45 @@ pub enum Renew {
 
 // --- [MODELS] --------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, JsonSchema)]
 #[schemars(description = "How many starts a supervisor tries: a count, or no limit.")]
-#[serde(rename_all = "lowercase")]
+#[schemars(rename_all = "lowercase")]
 pub enum Attempts {
     #[schemars(description = "No limit.")]
     Unlimited,
-    #[serde(untagged)]
+    #[schemars(untagged)]
     Count(NonZero<u32>),
+}
+
+impl<'de> Deserialize<'de> for Attempts {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where D: Deserializer<'de> {
+        struct Counted;
+
+        impl Visitor<'_> for Counted {
+            type Value = Attempts;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { formatter.write_str("`unlimited`, or a count above zero") }
+
+            fn visit_str<E>(self, v: &str) -> Result<Attempts, E>
+            where E: de::Error {
+                match v {
+                    "unlimited" => Ok(Attempts::Unlimited),
+                    word => Err(E::invalid_value(Unexpected::Str(word), &self)),
+                }
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Attempts, E>
+            where E: de::Error {
+                match u32::try_from(v).map(NonZero::new) {
+                    Ok(Some(count)) => Ok(Attempts::Count(count)),
+                    Ok(None) | Err(TryFromIntError { .. }) => Err(E::invalid_value(Unexpected::Unsigned(v), &self)),
+                }
+            }
+        }
+
+        deserializer.deserialize_any(Counted)
+    }
 }
 
 #[nutype(validate(with = routed, error = Refusal), derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, FromStr), derive_unchecked(DeserializeFromStr))]
@@ -199,13 +230,11 @@ impl<'de> Tagged<'de> for Ready {
     }
 }
 
-#[serde_as]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[schemars(description = "How a kept thing is stopped.")]
 #[serde(default, deny_unknown_fields)]
 pub struct Stop {
     #[schemars(description = "Signal sent first, where its supervisor sends `TERM` or the image's own if none is stated.")]
-    #[serde_as(deserialize_as = "Option<Word<Signal>>")]
     pub signal: Option<Signal> = None,
     #[schemars(description = "How long it may take to exit before it is killed: 10 seconds unless stated.")]
     pub within: Duration = Self::within(),
@@ -220,32 +249,28 @@ impl Stop {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[schemars(description = "How a daemon or a container is kept: when it starts and starts again, how many starts its supervisor tries, when it counts \
     as ready, and how it stops.")]
-#[serde(default, deny_unknown_fields, bound(deserialize = "S: Default, R: Default, Option<Word<Start>>: DeserializeAs<'de, S>, Option<Word<Restart>>: DeserializeAs<'de, R>"))]
+#[serde(default, deny_unknown_fields)]
 #[schemars(rename = "Keep", bound = "S: JsonSchema + Default, R: JsonSchema + Default")]
 #[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, so every instance evaluates it alike")]
 pub struct Keep<S = Option<Start>, R = Option<Restart>> {
     #[schemars(description = "When it starts: at login under user scope and at boot under system scope for a daemon, at boot for a stable or \
         expiring container, and at a stated act alone for an ephemeral one, unless stated.")]
-    #[serde_as(deserialize_as = "Option<Word<Start>>")]
     pub start: S,
     #[schemars(description = "Whether it starts again after it exits: on failure for a daemon, always for a stable or expiring container, and \
         never for an ephemeral one, unless stated.")]
-    #[serde_as(deserialize_as = "Option<Word<Restart>>")]
     pub restart: R,
     #[schemars(description = "How many starts its supervisor tries: no limit unless stated.")]
-    #[serde_as(deserialize_as = "Word<Attempts>")]
     pub attempts: Attempts = Attempts::Unlimited,
     #[schemars(description = "When a started thing counts as ready, where none makes it ready once started.")]
     #[serde_as(deserialize_as = "Option<ExternallyTagged<Ready>>")]
     pub ready: Option<Ready> = None,
     #[schemars(description = "How it is stopped.")]
-    #[serde_as(deserialize_as = "Object<Stop>")]
     pub stop: Stop = Stop { .. },
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, JsonSchema, derive_more::Display)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema, derive_more::Display)]
 #[schemars(description = "When a container stops existing.")]
-#[schemars(rename_all = "lowercase", deny_unknown_fields)]
+#[serde(rename_all = "lowercase", deny_unknown_fields)]
 #[display(rename_all = "lowercase")]
 pub enum Lifetime {
     #[schemars(description = "Removed when it stops, or when its session's last connection closes.")]
@@ -268,42 +293,4 @@ pub enum Lifetime {
 
 impl Lifetime {
     pub const EXPIRING: &'static str = "expiring";
-}
-
-#[serde_as]
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Expiring {
-    time: Duration,
-    #[serde_as(deserialize_as = "Option<Word<Renew>>")]
-    renew: Option<Renew>,
-}
-
-impl<'de> Tagged<'de> for Lifetime {
-    const EXPECTED: &'static str = "`ephemeral`, `stable`, or one key `expiring` holding its fields";
-
-    fn word<E>(word: &str) -> Result<Self, E>
-    where E: de::Error {
-        match word {
-            "ephemeral" => Ok(Self::Ephemeral),
-            "stable" => Ok(Self::Stable),
-            _ => Err(E::invalid_value(Unexpected::Str(word), &Self::EXPECTED)),
-        }
-    }
-
-    fn entries<A>(mut map: A) -> Result<Self, A::Error>
-    where A: MapAccess<'de> {
-        match map.next_key::<String>()? {
-            Some(form) if form == Self::EXPIRING => map.next_value_seed(Object(PhantomData)).map(|Expiring { time, renew }| Self::Expiring { time, renew }),
-            Some(form) => Err(A::Error::invalid_value(Unexpected::Str(&form), &Self::EXPECTED)),
-            None => Err(A::Error::invalid_length(0, &Self::EXPECTED)),
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for Lifetime {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where D: Deserializer<'de> {
-        ExternallyTagged::<Self>::deserialize_as(deserializer)
-    }
 }

@@ -5,14 +5,13 @@ use std::path::{Path, PathBuf};
 use bollard_stubs::models::{ContainerSummary, Network, Volume};
 use jiff::Timestamp;
 use rstest::rstest;
-use zirbana_document::Scope;
 use zirbana_planner::deadline::Record;
 use zirbana_planner::docker::{DEADLINE, ENGINE, LIFETIME, PROBE, PROJECT, RENEW, SESSION, TIME};
 use zirbana_planner::folder::{Own, kept};
 use zirbana_planner::supervisor::{files, prefixed, timer};
 use zirbana_planner::tend::{Held, Observed, Sweep, Trim, listed, renewing, swept, trimmed};
 use zirbana_resolver::{Resources, resolved};
-use zirbana_types::{Lifetime, Name, Os};
+use zirbana_types::{Lifetime, Name, Os, Scope};
 
 use crate::document::golden;
 

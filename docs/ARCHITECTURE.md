@@ -235,7 +235,7 @@ flowchart LR
 ```
 
 Types and their homes:
-- Shapes that `catalog` or `providers` must name sit in `types`: names, identities, `keep`, lifetimes, measures, refusals
+- Shapes that `catalog` or `providers` must name sit in `types`, with a daemon's scope, which `drivers` reads: names, identities, categories, `keep`, lifetimes, measures, refusals
 - Each vendor and member owns its option types in its own file of `providers` or `catalog`, and `document`, above both, holds the document type that names them
 - `document` holds every other shape of the document, each slot a plain enum of its forms
 - Engine and schema cannot disagree: they are the same types
@@ -583,7 +583,7 @@ Edges:
 - `planner` holds Docker's request bodies through `bollard-stubs`, the models crate `bollard` re-exports, at the exact release `bollard` pins
 - `kube-core` holds `k8s-openapi` apart from `kube-client` the same way, and Omicron holds sled-agent's types apart from its client
 - `drivers` alone names `bollard` and `russh`, beside the trials of `live-tests`
-- `codegen` reads the description for builders and one record per app for each app's file, naming `catalog` for `Category`, `Member`, and `Property`
+- `codegen` reads the description for builders and one record per app for each app's file, naming `catalog` for `Member` and `Property`
 - `xtask` derives the description through `codegen`, `document`, which names each crate owning option types, and `types`, and no crate names `xtask`
 - No worker crate uses an engine crate or the reverse, `tests` can use both, and `live-tests` alone uses a worker crate with `drivers`
 - `zirbana` names no engine crate and reaches the engine as a binary, building on stable Rust as a consumer's app does

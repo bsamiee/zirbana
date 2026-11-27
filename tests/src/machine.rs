@@ -2,11 +2,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use rstest::rstest;
-use zirbana_document::Scope;
 use zirbana_planner::machine::{Held, Step, baseline};
 use zirbana_planner::plan::{Install, installed};
 use zirbana_planner::supervisor::{Act, Change, tend, timer};
-use zirbana_types::Os;
+use zirbana_types::{Os, Scope};
 
 fn held(docker: Option<&str>, root: bool, grouped: bool, git: bool) -> Held { Held { docker: docker.map(str::to_owned), root, grouped, git } }
 

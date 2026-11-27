@@ -4,9 +4,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use itertools::Itertools as _;
-use zirbana_document::{CommandLine, Daemon, Limits, Logs, Scope};
+use zirbana_document::{CommandLine, Daemon, Limits, Logs};
 use zirbana_resolver::Keep;
-use zirbana_types::{Attempts, Os, Ready, Restart, Size, Start, Stop};
+use zirbana_types::{Attempts, Os, Ready, Restart, Scope, Size, Start, Stop};
 
 use super::{folder, path};
 use crate::tend::MINUTES;

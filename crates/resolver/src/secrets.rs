@@ -25,7 +25,6 @@ pub fn secrets(document: &Document, environment: &Environment, placement: &Place
     let zones = iter::chain(&environment.zone, environment.routes.iter().filter_map(|route| route.zone.as_ref()));
     let zones = zones.map(|Zone::Cloudflare(zone)| (Secret::Credential(cloudflare::CREDENTIAL), Subject::from(&zone.id)));
     let credentials = document.forms.iter().filter(|_| !environment.machines.is_empty()).filter_map(|form| match form {
-        Vendor::Backblaze => Some(Secret::Credential(backblaze::CREDENTIAL)),
         Vendor::Cloudflare => Some(Secret::Credential(cloudflare::CREDENTIAL)),
         Vendor::Doppler => None,
     });
@@ -37,7 +36,6 @@ pub fn secrets(document: &Document, environment: &Environment, placement: &Place
         Capacity::Digitalocean(_) => (Secret::Credential(digitalocean::CREDENTIAL), Subject::from(&machine.id)),
     });
     let forms = placement.resources.instances.iter().filter_map(|instance| match instance.placed.form {
-        Form::Vendor(Vendor::Backblaze) => Some(backblaze::CREDENTIAL),
         Form::Vendor(Vendor::Cloudflare) => Some(cloudflare::CREDENTIAL),
         Form::Vendor(Vendor::Doppler) | Form::Machine { member: _, on: _, keep: _ } => None,
     });

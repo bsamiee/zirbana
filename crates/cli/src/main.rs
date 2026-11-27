@@ -22,8 +22,6 @@ use tokio::runtime::{Builder, Runtime};
 use tokio_util::codec::LinesCodecError;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::ParseError;
-use zirbana_catalog::Category;
-use zirbana_document::Scope;
 use zirbana_drivers::docker::DriverError;
 use zirbana_drivers::docker::guest::Unmet;
 use zirbana_drivers::procedure::ShareError;
@@ -34,7 +32,7 @@ use zirbana_planner::access::Unregrouped;
 use zirbana_planner::docker::{HeldError, PartError};
 use zirbana_planner::guest::Unplanned;
 use zirbana_store::StoreError;
-use zirbana_types::{Name, Os, Owner, Refusal};
+use zirbana_types::{Category, Name, Os, Owner, Refusal, Scope};
 
 use crate::resources::cargo::Unrooted;
 

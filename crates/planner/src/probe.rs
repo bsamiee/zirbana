@@ -3,9 +3,10 @@ use core::num::NonZero;
 use std::collections::HashMap;
 
 use bollard_stubs::models::{ContainerCreateBody, HealthConfig, HostConfig};
+use zirbana_document::ContainerLogs;
 use zirbana_types::{ExecProbe, HttpProbe, Ready, TcpProbe};
 
-use crate::docker::{PROBE, PROJECT, logs};
+use crate::docker::{PROBE, PROJECT, log_config};
 
 pub(crate) fn gated(name: &str, ready: Option<&Ready>, port: Option<NonZero<u16>>) -> (Option<HealthConfig>, Option<ContainerCreateBody>) {
     const PIN: &str = include_str!("probe.pin").trim_ascii_end();
@@ -14,7 +15,7 @@ pub(crate) fn gated(name: &str, ready: Option<&Ready>, port: Option<NonZero<u16>
         image: Some(PIN.to_owned()),
         cmd: Some(iter::chain(["sh", "-c", LOOP, &seconds.to_string()], words.iter().copied()).map(str::to_owned).collect()),
         labels: Some(HashMap::from([(PROJECT.to_owned(), PROBE.to_owned())])),
-        host_config: Some(HostConfig { network_mode: Some(format!("container:{name}")), log_config: Some(logs()), ..HostConfig::default() }),
+        host_config: Some(HostConfig { network_mode: Some(format!("container:{name}")), log_config: Some(log_config(ContainerLogs::default())), ..HostConfig::default() }),
         ..ContainerCreateBody::default()
     };
     match ready {

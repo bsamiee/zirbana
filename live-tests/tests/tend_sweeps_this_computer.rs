@@ -16,7 +16,7 @@ use jiff::{Timestamp, ToSpan as _};
 use serde_json::json;
 use tokio::process::Command;
 use tokio::time::{self, Instant};
-use zirbana_document::{Scope, decoded};
+use zirbana_document::decoded;
 use zirbana_drivers::docker::reached;
 use zirbana_drivers::supervisor::{On, changed, contents, placed, same, timed};
 use zirbana_planner::access::endpoint;
@@ -27,7 +27,7 @@ use zirbana_planner::plan::installed;
 use zirbana_planner::supervisor::{Act, Change, ParseStatusError, Status, status, tend, timer};
 use zirbana_planner::tend::listed;
 use zirbana_resolver::{Resources, resolved};
-use zirbana_types::{Lifetime, Name, Os};
+use zirbana_types::{Lifetime, Name, Os, Scope};
 
 use crate::support::{built, socket};
 

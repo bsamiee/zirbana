@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use heck::AsUpperCamelCase;
 use serde_json::Value;
-use zirbana_catalog::{Category, Member, Property, secret};
-use zirbana_types::{Key, Name};
+use zirbana_catalog::{Member, Property, secret};
+use zirbana_types::{Category, Key, Name};
 
 pub mod csharp;
 mod description;

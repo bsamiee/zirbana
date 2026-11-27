@@ -13,9 +13,9 @@ use nonempty_collections::NEVec;
 pub use parts::{Form, Home, Instance, Placed, Share, ShareKind, Work, spelled};
 pub use processes::Run;
 pub use secrets::secrets;
-use zirbana_catalog::{Category, Member, interface};
-use zirbana_document::{App, Container, Daemon, Environment, On, Place, Scope};
-use zirbana_types::{By, Field, Id, Kind, Restart, Start, Thing};
+use zirbana_catalog::{Member, interface};
+use zirbana_document::{App, Container, Daemon, Environment, On, Place};
+use zirbana_types::{By, Category, Field, Id, Kind, Restart, Scope, Start, Thing};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Resources<M = (), P = Member> {

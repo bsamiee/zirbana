@@ -1,4 +1,4 @@
-from zirbana import app, backblaze, backend, bucket, cloudflare, container, daemon, doppler, environment, file, files, identity, instance, machine, node, place, postgres, queue, receive, route, secret, set, setting, ssh, tailscale
+from zirbana import app, backend, bucket, cloudflare, container, daemon, doppler, environment, file, files, identity, instance, machine, node, place, postgres, queue, receive, route, secret, set, setting, ssh, tailscale
 
 uploads = queue("uploads", retention="7d")
 
@@ -21,7 +21,7 @@ main = instance(postgres, "main", major=19, move="logical")
 studio = backend(
     "studio",
     network=tailscale.tailnet(),
-    forms=[backblaze.b2(), doppler.project()],
+    forms=[cloudflare.r2(), doppler.project()],
     apps=[portfolio, resize, docs],
     environments=[
         environment(
@@ -37,7 +37,7 @@ studio = backend(
                 place(search, on=box),
                 place(exporter, on=box),
                 place(main, on=box),
-                place(bucket, on=backblaze.b2()),
+                place(bucket, on=cloudflare.r2()),
                 place(identity),
             ],
             routes=[

@@ -17,7 +17,7 @@ use secrecy::{ExposeSecret as _, SecretString};
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use sqlx::{Connection as _, PgConnection};
 use tokio::process::Command;
-use zirbana_catalog::{Category, Machine, Member, machine, secrets};
+use zirbana_catalog::{Machine, Member, machine, secrets};
 use zirbana_drivers::docker::{Docker, DriverError, changed, daemon, observed, reached};
 use zirbana_drivers::postgres::{Address, created, read};
 use zirbana_drivers::procedure::ShareError;
@@ -25,7 +25,7 @@ use zirbana_executor::applied;
 use zirbana_planner::docker::{HeldError, PartError, Project, network, part, planned, project, published};
 use zirbana_planner::share::{Bound, Server, Step, Wanted};
 use zirbana_store::{Asked, Holds, Part, Record, StoreError, drawn, ported, shared, updated};
-use zirbana_types::{Generated, Name, Os, Owner, Refusal};
+use zirbana_types::{Category, Generated, Name, Os, Owner, Refusal};
 
 #[derive(Debug, thiserror::Error)]
 enum Unstarted {

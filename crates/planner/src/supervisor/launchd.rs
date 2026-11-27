@@ -6,9 +6,9 @@ use itertools::Itertools as _;
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::reader::Reader;
 use quick_xml::writer::Writer;
-use zirbana_document::{CommandLine, Daemon, Limits, Logs, Scope};
+use zirbana_document::{CommandLine, Daemon, Limits, Logs};
 use zirbana_resolver::Keep;
-use zirbana_types::{Os, Restart, Size, Stop};
+use zirbana_types::{Os, Restart, Scope, Size, Stop};
 
 use super::path;
 use crate::tend::MINUTES;

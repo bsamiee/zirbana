@@ -1,5 +1,4 @@
 import { app, backend, bucket, container, daemon, environment, file, files, identity, instance, machine, node, place, postgres, queue, receive, route, secret, set, setting, ssh } from 'zirbana';
-import { backblaze } from 'zirbana/backblaze';
 import { cloudflare } from 'zirbana/cloudflare';
 import { doppler } from 'zirbana/doppler';
 import { tailscale } from 'zirbana/tailscale';
@@ -22,7 +21,7 @@ const main = instance(postgres, 'main', { major: 19, move: 'logical' });
 
 export default backend('studio', {
     network: tailscale.tailnet(),
-    forms: [backblaze.b2(), doppler.project()],
+    forms: [cloudflare.r2(), doppler.project()],
     apps: [portfolio, resize, docs],
     environments: [
         environment('production', {
@@ -37,7 +36,7 @@ export default backend('studio', {
                 place(search, { on: box }),
                 place(exporter, { on: box }),
                 place(main, { on: box }),
-                place(bucket, { on: backblaze.b2() }),
+                place(bucket, { on: cloudflare.r2() }),
                 place(identity),
             ],
             routes: [

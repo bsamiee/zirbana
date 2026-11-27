@@ -12,8 +12,7 @@ use jsonc_parser::ParseOptions;
 use serde::Deserialize;
 use serde_with::de::DeserializeAsWrap;
 use serde_with::{OneOrMany, serde_as};
-use zirbana_catalog::Category;
-use zirbana_types::Object;
+use zirbana_types::{Category, Object};
 
 use crate::{App, CodegenError, Need, Read, Valued, header, records, valued};
 

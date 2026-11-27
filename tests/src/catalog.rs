@@ -8,10 +8,10 @@ use proptest::collection::{btree_map, vec};
 use proptest::prelude::{Just, Strategy, prop_assert_eq, prop_oneof, proptest};
 use proptest::sample::{select, subsequence};
 use rstest::rstest;
-use zirbana_catalog::{Built, Category, Digests, Member, Pin, Structure, major, pin, ports};
+use zirbana_catalog::{Built, Digests, Member, Pin, Structure, major, pin, ports};
 use zirbana_document::Reference;
 use zirbana_resolver::{Home, Instance, Resources, Share, ShareKind, Work, resolved};
-use zirbana_types::{By, Duration, Field, Folder, Id, Key, Name, Os, Owner, Refusal, Subject};
+use zirbana_types::{By, Category, Duration, Field, Folder, Id, Key, Name, Os, Owner, Refusal, Subject};
 
 use crate::document::{assert_refusals, checked};
 

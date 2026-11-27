@@ -2,9 +2,9 @@ use core::iter;
 use std::collections::BTreeMap;
 
 use secrecy::{ExposeSecret as _, SecretString};
-use zirbana_catalog::{Base, Category, Member, Property, ports};
+use zirbana_catalog::{Base, Member, Property, ports};
 use zirbana_document::{App, Source};
-use zirbana_types::{Generated, Name};
+use zirbana_types::{Category, Generated, Name};
 
 #[must_use]
 pub fn outputs(category: Category, member: Member, spelling: &str, ports: &BTreeMap<u16, u16>, secrets: &BTreeMap<String, SecretString>) -> Option<Vec<(Property, SecretString)>> {

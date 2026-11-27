@@ -22,14 +22,14 @@ use rusty_s3::{Bucket, Credentials, Method, S3Action as _, UrlStyle, signing};
 use secrecy::ExposeSecret as _;
 use tokio::process::Command;
 use tokio::time::{self, Instant};
-use zirbana_catalog::{Category, Machine, Member, machine, secrets};
+use zirbana_catalog::{Machine, Member, machine, secrets};
 use zirbana_drivers::docker::{Docker, DriverError, changed, daemon, observed, reached};
 use zirbana_drivers::procedure::{Plan, ShareError, carried, planned};
 use zirbana_executor::applied;
 use zirbana_planner::docker::{HeldError, PartError, Project, network, part, project, published};
 use zirbana_planner::share::{Acl, Call, Wanted};
 use zirbana_store::{Asked, Holds, Instance, Part, StoreError, drawn, ported, shared, updated};
-use zirbana_types::{Generated, Name, Os, Owner, Refusal};
+use zirbana_types::{Category, Generated, Name, Os, Owner, Refusal};
 
 #[derive(Debug, thiserror::Error)]
 enum Unstarted {

@@ -1,5 +1,5 @@
 import { backend, cache, container, daemon, environment, instance, machine, place, ssh, stable } from 'zirbana';
-import { backblaze } from 'zirbana/backblaze';
+import { cloudflare } from 'zirbana/cloudflare';
 import { tailscale } from 'zirbana/tailscale';
 
 const one = machine('one', ssh({ host: '10.0.0.1' }));
@@ -11,7 +11,7 @@ const exporter = daemon('exporter', { command: ['exporter'] });
 
 export default backend('studio', {
     network: tailscale.tailnet(),
-    forms: [backblaze.b2()],
+    forms: [cloudflare.r2()],
     environments: [
         environment('fleet', {
             machines: [one, two, three],

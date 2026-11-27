@@ -13,7 +13,7 @@ type Zone = ZoneCloudflareZone
 
 type _ZoneCloudflareZoneCloudflareZone = _generated.CloudflareZone
 ZoneCloudflareZone = TypedDict("ZoneCloudflareZone", {"cloudflare.zone": _ZoneCloudflareZoneCloudflareZone})
-"""A zone of Cloudflare."""
+"""A zone of Cloudflare, by its domain."""
 
 @overload
 def r2() -> Literal["cloudflare.r2"]:
@@ -34,7 +34,7 @@ def r2(bucket: str | None = None, /) -> Literal["cloudflare.r2"] | _generated.Bu
     return _kernel.written("cloudflare.r2" if bucket is None else {"cloudflare.r2": {"bucket": bucket}})
 
 def zone(name: str, /) -> ZoneCloudflareZone:
-    """A zone of Cloudflare.
+    """A zone of Cloudflare, by its domain.
 
     Args:
         name: Identity of this zone: `zone:` and its domain.

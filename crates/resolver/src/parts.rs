@@ -3,10 +3,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use nonempty_collections::{NEBTreeSet, NonEmptyIterator as _};
-use zirbana_catalog::{Base, Category, Crate, Files, MAX_IDENTIFIER_LENGTH, Member, Package, Postgres, Structure, creatable, interface, major, ports};
-use zirbana_document::{App, Document, Environment, Named, On, Place, Queue, Receive, Request, Serve, Source, Stream, offered, shared};
+use zirbana_catalog::{Base, Crate, Files, MAX_IDENTIFIER_LENGTH, Member, Package, Postgres, Structure, creatable, interface, major, ports};
+use zirbana_document::{App, Document, Environment, Named, On, Place, Queue, Receive, Request, Serve, Source, Stream, shared};
 use zirbana_types::Supervisor::Docker;
-use zirbana_types::{By, Duration, Field, Folder, Id, Key, Kind, Owner, Refusal, Restart, Start, Subject, Thing, grouped};
+use zirbana_types::{By, Category, Duration, Field, Folder, Id, Key, Kind, Owner, Refusal, Restart, Start, Subject, Thing, grouped};
 
 use crate::processes::Run;
 use crate::rules::unhonored_by;
@@ -69,10 +69,10 @@ pub(crate) fn instances(document: &Document, environment: &Environment, shares: 
         let subjects = stated.map_or_else(|| held.iter().map(|share| Subject::Owner(share.owner.clone())).collect(), |instance| vec![Subject::from(&instance.id)]);
         let placing = row(environment, |thing| match (thing, stated) {
             (Thing::Instance(id), Some(instance)) => *id == instance.id,
-            (Thing::Part(part), None) => zirbana_document::category(*part) == category,
+            (Thing::Part(part), None) => Category::from(*part) == category,
             (Thing::Instance(_), None) | (Thing::Part(_), Some(_)) | (Thing::Process(_) | Thing::Container(_) | Thing::Daemon(_), _) => false,
         });
-        let stated_form = |forms: &[zirbana_types::Vendor]| forms.iter().find(|form| offered(**form) == Some(category)).copied();
+        let stated_form = |forms: &[zirbana_types::Vendor]| forms.iter().find(|form| zirbana_providers::category(**form) == Some(category)).copied();
         let vendor = match placing {
             Some(Place { thing: _, on: Some(On::Form(form)), replicas: _ }) => Some(*form),
             Some(Place { thing: _, on: Some(On::Machines(_)), replicas: _ }) => None,
@@ -128,16 +128,16 @@ pub(crate) fn landed<'environment>(
     members: &[zirbana_document::Member],
     written: &'environment [zirbana_document::Instance],
 ) -> (impl Iterator<Item = ((Category, Member), Option<&'environment zirbana_document::Instance>, Vec<Share>)>, Vec<Refusal>) {
-    let written = written.iter().map(|instance| (serving(members, zirbana_document::category(instance.part)), instance)).collect::<Vec<_>>();
+    let written = written.iter().map(|instance| (serving(members, Category::from(instance.part)), instance)).collect::<Vec<_>>();
     let unserved = |index: usize| written.iter().take(index).filter(|(_, instance)| instance.serves.is_none());
     let second = written.iter().enumerate().filter(|(index, (key, instance))| instance.serves.is_none() && unserved(*index).any(|(earlier, _)| earlier == key));
     let second = second.map(|(_, (_, instance))| Refusal::Unhonored { subject: Subject::from(&instance.id), field: Field::Serves, by: By::Second });
-    let queued = written.iter().filter(|(_, instance)| instance.serves.iter().flatten().any(|serve| matches!(serve, Serve::Shared(_))));
+    let queued = written.iter().filter(|(_, instance)| instance.serves.iter().flatten().any(|serve| matches!(serve, Serve::Queue(_))));
     let queued = queued.map(|(_, instance)| Refusal::Unhonored { subject: Subject::from(&instance.id), field: Field::Serves, by: By::Homed });
     let named = |instance: &zirbana_document::Instance, owner: &Owner| {
         instance.serves.iter().flatten().any(|serve| match (serve, owner) {
             (Serve::App(app), Owner::App { app: of, key: _ }) => app == of,
-            (Serve::App(_), Owner::Backend { name: _ }) | (Serve::Shared(_), Owner::App { app: _, key: _ } | Owner::Backend { name: _ }) => false,
+            (Serve::App(_), Owner::Backend { name: _ }) | (Serve::Queue(_), Owner::App { app: _, key: _ } | Owner::Backend { name: _ }) => false,
         })
     };
     let seeded = written.iter().map(|(key, instance)| ((*key, Some(&instance.id)), (Some(*instance), Vec::new()))).collect::<BTreeMap<_, _>>();

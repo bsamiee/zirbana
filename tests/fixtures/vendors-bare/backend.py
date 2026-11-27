@@ -3,12 +3,11 @@ from zirbana import backblaze, backend, cloudflare, digitalocean, environment, m
 studio = backend(
     "studio",
     network=tailscale.tailnet(),
-    forms=[backblaze.b2()],
+    forms=[cloudflare.r2()],
     environments=[
         environment(
             "production",
             machines=[machine("web", digitalocean.server(size="<plan>"))],
-            forms=[cloudflare.r2()],
             members=[rustfs()],
             backup=backblaze.b2("studio-backup"),
         )

@@ -7,7 +7,7 @@ use genco::lang::csharp;
 use genco::quote;
 use genco::tokens::quoted;
 use heck::AsUpperCamelCase;
-use zirbana_catalog::Category;
+use zirbana_types::Category;
 
 use crate::{App, Read, header, records, valued};
 

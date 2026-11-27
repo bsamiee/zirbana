@@ -286,15 +286,16 @@ Open work in built code that no owed slice holds: faults, untested behavior, unt
 
 ### [03.1]-[TYPES]
 
-- `Object<T>` and `Word<T>` stand at about 57 field sites of `document`, `catalog`, `providers`, `store`, and `codegen`, though `read` now decodes through `Strict`
-  - Each `deserialize_as` site drops, then both types leave `crates/types/src/tagged.rs`
-  - `Attempts` needs a `Deserialize` of its own first, since serde buffers its untagged variant outside `Strict`
-  - `Lifetime`, `Binary`, and `Setting` become derives once their sites drop
-- `#[schemars(with = "String")]` stands on fields of `Name`, `Domain`, `Key`, `Host`, `Origin`, and `Folder` in four crates, though each type holds its schema
-  - Four maps keyed by `Key` or `Name` keep theirs until `crates/codegen/src/schema.rs` reads `patternProperties`
-- `reserved` in `crates/types/src/identity.rs` refuses app `pg` at decode; the design refuses it at check, in `document`
+- `Object<T>` and `Word<T>` of `crates/types/src/tagged.rs` stand at ten field sites, though `read` decodes through `Strict`
+  - `crates/catalog/src/bases.rs` holds four on `Base`'s variants, `crates/store/src/record.rs` two, and `crates/codegen/src/typescript/resources.rs` two
+  - `crates/codegen/src/typescript/resources.rs` decodes a tsconfig through jsonc, outside `read`; it becomes `Option::<Config>::deserialize(Strict(value))`
+  - Each site drops, then both types leave `types`
+- Four maps keyed by `Key` or `Name` keep `#[schemars(with = ...)]` until `crates/codegen/src/schema.rs` reads `patternProperties`
 - `Id.name` is public, so code can build `environment:local`, which decode refuses
+- `Program`'s variants in `crates/document/src/local.rs` are public, so `crates/planner/src/supervisor.rs` and `guest.rs` build `Program::Absolute` past its rule
 - `Generated` sits in `crates/types/src/identity.rs` and is no identity
+- `HttpPath` has no constructor a constant can use, so `crates/catalog/src/seaweedfs.rs` and `crates/document/src/environment.rs` each build one under an `expect`
+- `Attempts` in `crates/types/src/keep.rs` states the word `unlimited` in its schema attribute and again in its decoder
 - No test holds that each schema `pattern` of `Name`, `Domain`, `Id`, and `ZoneId` accepts exactly what its validator accepts
 - `schemars` enables `derive` in `[workspace.dependencies]` of `Cargo.toml`, where each member states the features it reads
 
@@ -312,41 +313,32 @@ Open work in built code that no owed slice holds: faults, untested behavior, unt
   - Building it takes its folder in the closure's sources, a run-stage copy of that folder, `WORKDIR` there, and a process command the consumer states
 - pnpm 12 also reads `devEngines.packageManager`, which the design decides nothing for: a root stating only that gets the pinned pnpm
 - Injected workspace dependencies of pnpm are recorded as `file:`, so a closure may miss them; one pnpm run settles it
-- `HttpPath` has no constructor a constant can use, so SeaweedFS's `/healthz` is built at run time under one `expect`
 - `SIZES` of `crates/providers/src/digitalocean.rs` holds names alone: memory, CPUs, and disk per size need one `GET /v2/sizes` with an API token
 - `Machine { server, pooler }` in `crates/catalog/src/lib.rs` builds PostgreSQL's two containers into the member interface
   - `Steps::pooled` and `<instance>-pgbouncer` in `crates/planner/src/docker.rs` follow it
   - A second member of several units (`pgbouncer_exporter`, Valkey Sentinel) then edits engine code where a member's data is enough
-- `crates/catalog/src/zitadel.pin` pins Zitadel's server alone; the login UI's image has no pin, needed before phase [I] slice I7
+- `crates/catalog/src/lib.rs` pins Zitadel's server alone; the login UI's image has no pin, needed before phase [I] slice I7
 - `closure` in `crates/catalog/src/bases/closure.rs` reads a base's closure on every build, with no cache under its manifests' tree ids
   - `docs/ARCHITECTURE.md` and `docs/DESIGN.md` state that cache
 - `ports` in `crates/catalog/src/lib.rs` publishes RustFS's 9000 alone, and no row of `tests/src/catalog.rs` holds RustFS's port
   - Before RustFS gains a container form, read RustFS's `--console-enable` default to learn whether its console on 9001 needs publishing
-- `crates/catalog/src/key_value/valkey.rs` fixes `--maxmemory 1gb`; the design draws it from the machine's memory under a container limit
+- `crates/catalog/src/valkey.rs` fixes `--maxmemory 1gb`; the design draws it from the machine's memory under a container limit
 - `instance` in `crates/catalog/src/lib.rs` names the derived PostgreSQL instance `postgres`; two decisions and SHAPE say `main` (owner choice still open)
-- The PgBouncer ini in `crates/catalog/src/relational_database/postgres.rs` holds no `[users]` rows and no `max_client_conn`
+- The PgBouncer ini in `crates/catalog/src/postgres.rs` holds no `[users]` rows and no `max_client_conn`
+- `interface(Category::Stream)` in `crates/catalog/src/lib.rs` gives no `APP`, the reading app's name a worker's group takes, and no `Property::App` exists
+  - `crates/planner/src/variables.rs` gives its value, and the generated resource files follow
 
 ### [03.4]-[DOCUMENT]
 
-- `Queue` in `crates/document/src/app.rs` decodes through `Stated`, whose plain `Option` fields read `null` as absent, unlike its description
-  - `"retention": null` reads as absent and takes 7 days, where the description refuses it
-  - `{"queue":{}}` and `{"queue":{"name":null}}` are refused, where the description admits both and types `name` and `database` as nullable
-  - Fix: `serde_with::rust::unwrap_or_skip` on each field of `Stated`, as `Probe` refuses `null`, `minProperties` 1, and `name` a `String` schema
-- `Shared(#[schemars(with = "Queue")] Name)` in `crates/document/src/environment.rs` lets the schema admit a nameless queue in `serves`
-  - Fix: a schema struct with `name` required and `retention` optional
 - `Request` in `crates/document/src/app.rs` holds no form for another app's process, so no `needs` key names one
   - `needs` gives such a key `HOST` and `PORT` of `<process>.<app>.internal`, `127.0.0.1` under `local`, and no writer prints it
   - Needed before phase [07] slice S19 resolves `<process>.<app>.internal`
-- `Upload` in `crates/document/src/local.rs` takes `binary: {}` and an extra key beside `file` with no case holding either
-- `crates/document/src/document.rs` is a module named for its crate; fix: fold it into `lib.rs`
-- `Scope` in `crates/document/src/local.rs` is the one item `drivers` reads from `document`; in `types` it drops that dependency
 - `mail()` states no default From display name or Reply-To; phase [I]'s mail decisions set both
-- `Serve` in `crates/document/src/environment.rs` names a type with a verb, and no field term for an instance's served thing is chosen
-- `crates/document/src/slots.rs` holds `offered`, mapping form values to categories; the design makes that `providers` data, and `offered` lets `backblaze.b2` serve app object storage, where B2 is a form of a `backup` bucket alone
+- `Environment` in `crates/document/src/environment.rs` holds no `oncall` and no `access`, since neither value has a type before phases [O] and [08]
 - `broken` in `crates/document/src/slots.rs` refuses two forms of one category at check; the design gives that refusal to the resolver
-- `answered` and `broken` in `crates/document/src/environment.rs` let a route stating `/` stand beside one stating no path
-- `given` in `crates/document/src/app.rs` gives a confidential client no `SCOPES`
-- `crates/document/src/app.rs`: a `files` app's sign-in client gets no `CLIENT_SECRET`
+  - It joins the same refusal for an environment's `forms` in `crates/resolver/src/environment.rs`, with its test of `tests/src/environments.rs`
+- `Container` holds `logs: { maxSize, maxFiles }` and `Daemon` holds `logs: { maxSize }`, two types, since `tend` keeps a fixed four rotated copies
+- `pinned` in `crates/document/src/app.rs` checks an image reference by hand, where no crate of the ledger parses one
 
 ### [03.5]-[RESOLVER]
 
@@ -437,7 +429,6 @@ Open work in built code that no owed slice holds: faults, untested behavior, unt
 - `trimmed` in `crates/planner/src/tend.rs` keeps a daemon's log while a file under `daemons/` names it, where the design keeps it for a file in the supervisor folders alone
 - `crates/planner/src/share.rs` uses a fixed `replicas * 4 + 2` connection limit; the design takes a role's share of its instance's capacity, with `postgres({ connections })`
 - `telemetry` in `crates/planner/src/variables.rs` sets no `OTEL_EXPORTER_OTLP_ENDPOINT`, `service.version`, or `zirbana.process`, and fixes `deployment.environment.name` to `local`
-- `logs()` in `crates/planner/src/docker.rs` fixes 50 MB and 5 files, where the design makes them defaults of a container field
 - `carried` in `crates/planner/src/docker.rs`: a recreate copies the old label, not the renewed deadline from its file
 - `installing` in `crates/planner/src/access.rs` runs `usermod` for a root login
 
@@ -550,7 +541,7 @@ Open work in built code that no owed slice holds: faults, untested behavior, unt
   - `io::Error` is fabricated in `planner/src/guest.rs`, `supervisor.rs` twice, and `supervisor/systemd.rs`
   - Fix: one enum per crate in its `error.rs`, forwarding variants gone, the exit map of `crates/cli/src/main.rs` shrunk with it
 - `#[error]` strings call `fmt::from_fn` closures where `thiserror`'s `#[error(fmt = <path>)]` calls a function with the fields
-  - `types/src/refusal.rs`, `store/src/file.rs`, `cli/src/main.rs` twice, `document/src/document.rs`, `planner/src/docker.rs`, `xtask/src/lib.rs`
+  - `types/src/refusal.rs`, `store/src/file.rs`, `cli/src/main.rs` twice, `planner/src/docker.rs`, `xtask/src/lib.rs`
 
 ### [03.14]-[DECLARING_PACKAGES]
 
@@ -629,18 +620,20 @@ Open work in built code that no owed slice holds: faults, untested behavior, unt
   - Fix: `"attr-macro"` in `proptest`'s features in `Cargo.toml`, and each block as `#[proptest]` functions
 - `tests/src` and `crates/*/tests` hold cases of crate behavior in place of the engine's; fix: delete them
   - JCS UTF-16 rows and the sha2 and hex property of `tests/src/docker.rs`, croner's cron property and `IllegalCharacters` row in `worker/tests`
-  - `quick-xml` escape rows of `tests/src/supervisor.rs`, `jiff` grammar rows of `tests/src/local.rs`, clap's `mistyped_command` of `emit.rs`
+  - `quick-xml` escape rows of `tests/src/supervisor.rs`, clap's `mistyped_command` of `emit.rs`
 - `tests/src` and `live-tests/tests` repeat helpers across files
   - `fn holding` in `tests/src/docker.rs` and `tests/src/parts.rs`; `PASSWORD` in `tests/src/members.rs` and `tests/src/parts.rs`
   - 14 files of `live-tests/tests` spell the busybox pin, which `live-tests/tests/support.rs` does not hold
   - `TEND_AGENT` sits inline in a test body of `tests/src/supervisor.rs`
-  - The domain rule is tested in both `tests/src/vendors.rs` and `tests/src/environments.rs`
 - `uploads` in `crates/planner/src/docker.rs` hashes uid and gid, and every upload is 999 and 999, so a swap of the two goes unseen
   - Fix: a case of `tests/src/docker.rs` with an upload whose uid and gid differ
 - `planner` and `drivers` hold these daemon behaviors with no case
   - Drift compared by length, only the first stray file removed, a held file dropped when also loaded, a signalled job reloaded
   - Every manual rule under systemd, refusals of `status` and `unit_status` past one row, reordered unit lines, a missing final newline
   - `RenewalError::Time`, renamed deadline-file keys, a null at `command[2]`, coerced `env` numbers, `limits.cpus` of 0 or a fraction
+- `tests/src/lib.rs` enables no `adt_const_params`, so the `id` helper of `tests/src/environments.rs` parses identity text where a kind parameter would type it
+- `formed` of `tests/src/secrets.rs` holds a form's credential only in an environment with no machines, since R2's credential is the backend's own there
+- `live-tests/tests/plan_reads_the_secret_store.rs` was rewritten for a document whose `forms` holds R2 and has not run since
 
 ### [03.16]-[LIVE_CASES]
 

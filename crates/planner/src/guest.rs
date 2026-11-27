@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 use nonempty_collections::{IntoIteratorExt as _, NEVec, NonEmptyIterator};
 use serde::Deserialize;
 use serde_json::json;
-use zirbana_document::{CommandLine, Daemon, Docker, Program, Scope};
+use zirbana_document::{CommandLine, Daemon, Docker, Program};
 use zirbana_resolver::Keep;
-use zirbana_types::{Id, Name, Os, Restart, Size, Start, read};
+use zirbana_types::{Id, Name, Os, Restart, Scope, Size, Start, read};
 
 use crate::access::RELEASE;
 use crate::folder::{Own, kept};

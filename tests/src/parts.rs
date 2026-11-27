@@ -8,11 +8,11 @@ use bollard_stubs::models::{
 use nonempty_collections::{NEVec, nebts, nev};
 use rstest::rstest;
 use secrecy::SecretString;
-use zirbana_catalog::{Category, Machine, Member, Server, Upload, machine};
+use zirbana_catalog::{Machine, Member, Server, Upload, machine};
 use zirbana_document::Container;
 use zirbana_planner::docker::{Change, Daemon, HeldError, Holder, Image, PartError, Project, Route, Steps, Store, Wanted, image, part, planned, project};
 use zirbana_resolver::Keep;
-use zirbana_types::{ExecProbe, Generated, Kind, Name, Os, Ready, Refusal, Rule, Subject};
+use zirbana_types::{Category, ExecProbe, Generated, Kind, Name, Os, Ready, Refusal, Rule, Subject};
 
 use crate::docker::{Failure, PIN, document, logs, pulled, resolved_of};
 use crate::probe::{LOOP, http};

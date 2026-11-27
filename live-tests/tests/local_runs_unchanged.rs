@@ -11,12 +11,11 @@ use tempfile::TempDir;
 use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
 use tokio::time::Instant;
-use zirbana_document::Scope;
 use zirbana_drivers::docker::reached;
 use zirbana_drivers::supervisor::{On, observed_status};
 use zirbana_planner::access::endpoint;
 use zirbana_planner::supervisor::Status;
-use zirbana_types::Os;
+use zirbana_types::{Os, Scope};
 
 const DAEMON: &str = "zirbana.zirbana-trial-local.local.sleeper";
 

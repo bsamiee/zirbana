@@ -12,7 +12,7 @@ use jiff::Timestamp;
 use nonempty_collections::{IntoIteratorExt as _, NEVec, NonEmptyIterator, nebts, nev};
 use secrecy::ExposeSecret as _;
 use zirbana_catalog::{Built, Digests, Machine, Member, Pin, Server, Upload, pin};
-use zirbana_document::{Container, Logs};
+use zirbana_document::{Container, ContainerLogs};
 use zirbana_resolver::Keep;
 use zirbana_types::{Attempts, Id, Kind, Lifetime, Name, Os, Refusal, Restart, Size, Start, Stop, Subject};
 
@@ -140,7 +140,7 @@ pub struct Steps {
 }
 
 pub fn wanted(project: &str, container: &Container<Keep>, base: ContainerCreateBody, system: Os, digest: &str, deadline: Option<Timestamp>) -> Result<Wanted, serde_json::Error> {
-    let Container { id, image, command, env, lifetime, keep: Keep { start, restart, attempts, ready, stop: Stop { signal, within: stop } }, port, on: () } = container;
+    let Container { id, image, command, env, lifetime, keep: Keep { start, restart, attempts, ready, stop: Stop { signal, within: stop } }, port, logs, on: () } = container;
     let (network, name) = (network(project).name, name(project, &container.id.name));
     let (renew, auto_remove) = match lifetime {
         Lifetime::Ephemeral => (None, Some(true)),
@@ -172,7 +172,7 @@ pub fn wanted(project: &str, container: &Container<Keep>, base: ContainerCreateB
                 }),
             }),
             auto_remove,
-            log_config: Some(logs()),
+            log_config: Some(log_config(*logs)),
             network_mode: Some(network),
             extra_hosts: match system {
                 Os::Linux => Some(vec!["host.docker.internal:host-gateway".to_owned()]),
@@ -366,9 +366,8 @@ pub fn published(observed: &[ContainerInspectResponse]) -> BTreeSet<u16> {
     ports.filter_map(|port| port.parse().ok()).collect()
 }
 
-pub(crate) fn logs() -> HostConfigLogConfig {
-    let Logs { max_size: Size(size) } = Logs::default();
-    let options = [("max-size", size.to_string()), ("max-file", 5.to_string()), ("tag", "{{.Name}}".to_owned()), ("labels", [PROJECT, NAME].join(","))];
+pub(crate) fn log_config(ContainerLogs { max_size: Size(size), max_files }: ContainerLogs) -> HostConfigLogConfig {
+    let options = [("max-size", size.to_string()), ("max-file", max_files.to_string()), ("tag", "{{.Name}}".to_owned()), ("labels", [PROJECT, NAME].join(","))];
     let config = options.into_iter().map(|(option, value)| (option.to_owned(), value)).collect();
     HostConfigLogConfig { typ: Some("json-file".to_owned()), config: Some(config) }
 }

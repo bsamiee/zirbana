@@ -114,7 +114,7 @@ Machines:
 
 Forms and slots:
 - `network` names the tailnet its credential owns, and a backend with machines states it with its first machine
-- `forms` lists one form per category or slot: `cloudflare.r2()` and `backblaze.b2()` for object storage, `doppler.project()` for the secret store
+- `forms` lists one form per category or slot: `cloudflare.r2()` for object storage, `doppler.project()` for the secret store
 - Categories take their form from the environment's `forms`, else the backend's, else their member's self-hosted form
 - Naming a vendor elsewhere in a definition chooses no form
 - Backends with machines state their object storage form with the first machine, and it holds stored state and each environment's first backup
@@ -379,14 +379,15 @@ export default backend('tools', {
 
 Fields of `container(name, {...})`:
 
-| [INDEX] | [FIELD]    | [VALUES]                                               | [DEFAULT]                     |
-| :-----: | :--------- | :----------------------------------------------------- | :---------------------------- |
-|  [01]   | `image`    | Image reference                                        | Required                      |
-|  [02]   | `command`  | Argument list, through its entrypoint                  | Image's command               |
-|  [03]   | `env`      | Map of variable to text                                | None                          |
-|  [04]   | `port`     | Port a route and a portless probe reach                | None                          |
-|  [05]   | `keep`     | Keep value                                             | Start at boot, restart always |
-|  [06]   | `lifetime` | `ephemeral()`, `expiring(time, { renew })`, `stable()` | `stable()`                    |
+| [INDEX] | [FIELD]    | [VALUES]                                               | [DEFAULT]                            |
+| :-----: | :--------- | :----------------------------------------------------- | :----------------------------------- |
+|  [01]   | `image`    | Image reference                                        | Required                             |
+|  [02]   | `command`  | Argument list, through its entrypoint                  | Image's command                      |
+|  [03]   | `env`      | Map of variable to text                                | None                                 |
+|  [04]   | `port`     | Port a route and a portless probe reach                | None                                 |
+|  [05]   | `keep`     | Keep value                                             | Start at boot, restart always        |
+|  [06]   | `lifetime` | `ephemeral()`, `expiring(time, { renew })`, `stable()` | `stable()`                           |
+|  [07]   | `logs`     | `{ maxSize, maxFiles }`                                | 50 MB and 5 files, rotated by Docker |
 
 Fields of `daemon(name, {...})`:
 
@@ -396,7 +397,7 @@ Fields of `daemon(name, {...})`:
 |  [02]   | `binary`  | Present, or `file(path)`  | Present on the host                                            |
 |  [03]   | `scope`   | `'user'`, `'system'`      | `'user'` in `local`, `'system'` on a machine                   |
 |  [04]   | `env`     | Map of variable to text   | Default `PATH` alone                                           |
-|  [05]   | `cwd`     | Path                      | `~/.zirbana` under user scope, `/var/lib/zirbana` under system |
+|  [05]   | `cwd`     | Path from `/`             | `~/.zirbana` under user scope, `/var/lib/zirbana` under system |
 |  [06]   | `user`    | Name, under system scope  | Session's user, or root under system scope                     |
 |  [07]   | `limits`  | `{ memory, cpus, files }` | None                                                           |
 |  [08]   | `after`   | Daemon values             | None                                                           |
@@ -452,7 +453,7 @@ environment('production', {
     zone,
     machines: [web, box],
     containers: [search],
-    place: [place(portfolio.processes.work, { on: box, replicas: 2 }), place(postgres, { on: box }), place(bucket, { on: backblaze.b2() })],
+    place: [place(portfolio.processes.work, { on: box, replicas: 2 }), place(postgres, { on: box }), place(bucket, { on: cloudflare.r2() })],
     routes: [route(portfolio.processes.web), route(search, { subdomain: 'search' }), route(identity, { subdomain: 'login' })],
 });
 ```

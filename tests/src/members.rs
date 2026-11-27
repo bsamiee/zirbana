@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rstest::rstest;
 use secrecy::{ExposeSecret as _, SecretString};
-use zirbana_catalog::{Category, Machine, Member, Server, digest, machine, secrets};
-use zirbana_types::{Generated, Keep, Name, Ready, Refusal};
+use zirbana_catalog::{Machine, Member, Server, digest, machine, secrets};
+use zirbana_types::{Category, Generated, Keep, Name, Ready, Refusal};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

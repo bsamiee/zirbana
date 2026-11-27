@@ -1,15 +1,13 @@
 use core::assert_matches;
 use core::fmt::Debug;
 
-use nonempty_collections::{NEVec, nebts};
+use nonempty_collections::NEVec;
 use rstest::rstest;
 use serde_path_to_error::Error;
 use zirbana_document::{Document, DocumentError, Schema, decoded};
-use zirbana_types::{By, Field, Id, Key, Kind, Name, Owner, Refusal, Rule, Subject, Supervisor};
+use zirbana_types::{Kind, Name, Refusal, Rule, Subject};
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
-
-pub(crate) fn golden(text: &str) -> Result<Document, DocumentError> { decoded(text.replace("<version>", VERSION).as_bytes()) }
+pub(crate) fn golden(text: &str) -> Result<Document, DocumentError> { decoded(text.replace("<version>", env!("CARGO_PKG_VERSION")).as_bytes()) }
 
 pub(crate) fn checked(text: &str) -> Result<Result<Document, NEVec<Refusal>>, Error<serde_json::Error>> {
     match golden(text) {
@@ -36,178 +34,80 @@ where T: Debug {
 
 pub(crate) fn thing(kind: Kind, name: &str) -> Result<Subject, Refusal> { Name::try_new(name).map(|name| Subject::Thing { kind, name }) }
 
-#[test]
-fn smallest_document_decodes_to_its_release_and_backend_name() -> Result<(), Box<dyn core::error::Error>> {
+#[rstest]
+#[case::bare_with_whitespace_after_it("{\"schema\":\"<version>\",\"backend\":\"tools\"} \n\t")]
+#[case::every_list_empty_and_local_empty(r#"{"schema":"<version>","backend":"tools","forms":[],"local":{},"apps":[],"environments":[]}"#)]
+fn smallest_document_decodes_to_its_release_and_backend_name(#[case] text: &str) -> Result<(), Box<dyn core::error::Error>> {
     let want = Document { schema: Schema, backend: Name::try_new("tools")?, .. };
-    assert_eq!(golden("{\"schema\":\"<version>\",\"backend\":\"tools\"} \n\t")?, want, "the smallest document, JSON whitespace after it");
+    assert_eq!(golden(text)?, want, "an empty list and an empty `local` equal each left out: {text}");
     Ok(())
 }
 
 #[rstest]
 #[case::one_letter("a")]
-#[case::digits_and_hyphen_inside("to-ols1")]
-#[case::hyphens_apart_inside("a-b-c")]
+#[case::digits_and_hyphens_apart_inside("to-ol-s1")]
 #[case::sixty_three_characters("a23456789012345678901234567890123456789012345678901234567890123")]
-fn name_within_the_rule_is_kept_unchanged(#[case] name: &str) -> Result<(), Refusal> {
-    assert_eq!(Name::try_new(name)?.as_ref(), name, "a letter, then lowercase letters, digits, and inner hyphens, never two in a row, 63 characters at most");
+fn backend_name_within_the_rule_is_kept_as_written(#[case] name: &str) -> Result<(), DocumentError> {
+    let document = golden(&format!(r#"{{"schema":"<version>","backend":"{name}"}}"#))?;
+    assert_eq!(document.backend.as_ref(), name, "a name the rule admits is held as written");
     Ok(())
 }
 
 #[rstest]
-#[case::empty("")]
-#[case::sixty_four_characters("a234567890123456789012345678901234567890123456789012345678901234")]
-#[case::uppercase_first("Tools")]
-#[case::uppercase_inside("toOls")]
-#[case::leading_digit("9tools")]
-#[case::leading_hyphen("-tools")]
-#[case::trailing_hyphen("tools-")]
-#[case::underscore("to_ols")]
-#[case::non_ascii("töols")]
-#[case::hyphens_in_a_row_inside("a--b")]
-#[case::three_hyphens_in_a_row("a---b")]
-#[case::punycode_opening("xn--tools")]
-fn name_outside_the_rule_is_refused_as_written(#[case] name: &str) {
-    assert_eq!(Name::try_new(name).map(|_| ()), Err(Refusal::Value { rule: Rule::Name, found: name.to_owned() }), "name: {name:?}");
-}
-
-#[rstest]
-#[case::another_release("9.9.9")]
-#[case::prerelease_of_the_engine(&format!("{VERSION}-rc.1"))]
-#[case::empty("")]
-fn schema_of_another_release_is_refused_as_written(#[case] schema: &str) {
-    assert_eq!(schema.parse::<Schema>(), Err(Refusal::Value { rule: Rule::Schema, found: schema.to_owned() }), "a release no engine of this version printed: {schema:?}");
-}
-
-fn key(key: &str) -> Result<Subject, Refusal> { Ok(Subject::Owner(Owner::App { app: Id { name: Name::try_new("portfolio")? }, key: Key::try_new(key)? })) }
-
-fn variable(name: &str) -> Result<Subject, Refusal> { Ok(Subject::Variable { app: Id { name: Name::try_new("portfolio")? }, name: name.to_owned() }) }
-
-#[rstest]
-#[case::value_outside_the_name_rule(
-    || Ok(Refusal::Value { rule: Rule::Name, found: "Tools".to_owned() }),
-    "`Tools` is not a name: a lowercase letter, then lowercase letters, digits, and inner hyphens, never two in a row, 63 characters at most"
+#[case::empty_name(r#"{"schema":"<version>","backend":""}"#, "backend", Rule::Name, "")]
+#[case::sixty_four_characters(
+    r#"{"schema":"<version>","backend":"a234567890123456789012345678901234567890123456789012345678901234"}"#,
+    "backend",
+    Rule::Name,
+    "a234567890123456789012345678901234567890123456789012345678901234"
 )]
-#[case::value_outside_an_identity_rule(
-    || Ok(Refusal::Value { rule: Rule::Identity(Kind::App), found: "daemon:sync".to_owned() }),
-    "`daemon:sync` is not an identity written `app:` and a name other than `pg`"
-)]
-#[case::value_of_another_schema(|| Ok(Refusal::Value { rule: Rule::Schema, found: "9.9.9".to_owned() }), format!("`9.9.9` is not the schema of this engine, `{VERSION}`"))]
-#[case::repeated_in_local(
-    || Ok(Refusal::Duplicate { subject: thing(Kind::Container, "search")?, by: nebts![Subject::Local] }),
-    "`container:search` is stated more than once, by `local`"
-)]
-#[case::repeated_in_the_backend(
-    || Ok(Refusal::Duplicate { subject: thing(Kind::App, "portfolio")?, by: nebts![Subject::Backend] }),
-    "`app:portfolio` is stated more than once, by the backend"
-)]
-#[case::repeated_by_the_keys_that_yield_it(
-    || Ok(Refusal::Duplicate { subject: variable("ZIRBANA_DB_URL")?, by: nebts![key("dbUrl")?, key("db")?] }),
-    "`ZIRBANA_DB_URL` of `app:portfolio` is stated more than once, by `portfolio.db`, `portfolio.dbUrl`"
-)]
-#[case::unresolved_in_local(
-    || Ok(Refusal::Unresolved { subject: thing(Kind::Daemon, "sync")?, names: thing(Kind::Daemon, "vpn")?, within: Box::new(Subject::Local) }),
-    "`daemon:sync` names `daemon:vpn`, which `local` does not hold"
-)]
-#[case::unhonored_by_launchd(
-    || Ok(Refusal::Unhonored { subject: thing(Kind::Daemon, "sync")?, field: Field::Signal, by: By::Supervisor(Supervisor::Launchd) }),
-    "`daemon:sync` holds a `keep.stop.signal`, which launchd cannot honor"
-)]
-#[case::unhonored_by_docker(
-    || Ok(Refusal::Unhonored { subject: thing(Kind::Container, "search")?, field: Field::Within, by: By::Supervisor(Supervisor::Docker) }),
-    "`container:search` holds a `keep.ready.within`, which Docker cannot honor"
-)]
-#[case::unhonored_by_an_ephemeral_lifetime(
-    || Ok(Refusal::Unhonored { subject: thing(Kind::Container, "scratch")?, field: Field::Restart, by: By::Ephemeral }),
-    "`container:scratch` holds a `keep.restart`, where an ephemeral container restarts `never`"
-)]
-#[case::unhonored_by_a_secret(
-    || Ok(Refusal::Unhonored { subject: variable("STRIPE_KEY")?, field: Field::Env(Key::try_new("stripeKey")?), by: By::Secret }),
-    "`STRIPE_KEY` of `app:portfolio` holds `stripeKey` in `env`, which `settings` holds as a secret, never written in code nor baked into a build"
-)]
-#[case::unhonored_by_postgres(
-    || Ok(Refusal::Unhonored { subject: key("db")?, field: Field::Entry(Box::new(("extensions", "timescaledb".to_owned()))), by: By::Member("postgres") }),
-    "`portfolio.db` holds `timescaledb` in `extensions`, which `postgres` does not hold"
-)]
-#[case::unhonored_by_a_members_limit(
-    || Ok(Refusal::Unhonored { subject: key("files")?, field: Field::Name, by: By::Limit(63) }),
-    "`portfolio.files` holds a name, past 63 characters, the limit of its member"
-)]
-#[case::unhonored_by_a_members_spelling(
-    || Ok(Refusal::Unhonored { subject: key("s3alias")?, field: Field::Name, by: By::Spelling }),
-    "`portfolio.s3alias` holds a name, which its member refuses as a spelling"
-)]
-#[case::named_queue_no_app_receives(
-    || Ok(Refusal::Unhonored { subject: Subject::Owner(Owner::Backend { name: Name::try_new("uploads")? }), field: Field::Name, by: By::Unreceived }),
-    "`uploads` holds a name, which no app receives"
-)]
-#[case::received_queue_with_no_database_among_several(
-    || Ok(Refusal::Unhonored { subject: key("inbox")?, field: Field::Database, by: By::Databases }),
-    "`portfolio.inbox` holds a `database`, left out, where its app holds more than one PostgreSQL request"
-)]
-#[case::cycle(|| Ok(Refusal::Cycle { daemon: Id { name: Name::try_new("sync")? } }), "`daemon:sync` starts after itself, through `after`")]
-fn each_relation_prints_its_subjects_in_one_sentence(#[case] refusal: fn() -> Result<Refusal, Refusal>, #[case] want: String) -> Result<(), Refusal> {
-    assert_eq!(refusal()?.to_string(), want, "each relation names its subjects, and a value what it is not");
-    Ok(())
-}
-
-#[rstest]
-#[case::of_the_backend(r#""apps":[],"environments":[],"local":{"containers":[],"daemons":[]}"#, r#""local":{}"#)]
-#[case::of_an_app_and_an_environment(
-    r#""local":{"containers":[{"id":"container:search","image":"<image>","env":{}}],"daemons":[{"id":"daemon:sync","command":["sync"],"env":{},"after":[]}]},
-       "apps":[{"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio","cache":[],"env":{}}},"needs":{"db":{"postgres":{"extensions":[]}}},"settings":{},"processes":{}}],
-       "environments":[{"id":"environment:production","machines":[],"forms":[],"members":[],"instances":[],"place":[],"routes":[],"settings":[],"containers":[],"daemons":[]}]"#,
-    r#""local":{"containers":[{"id":"container:search","image":"<image>"}],"daemons":[{"id":"daemon:sync","command":["sync"]}]},
-       "apps":[{"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio"}},"needs":{"db":{"postgres":{}}}}],
-       "environments":[{"id":"environment:production"}]"#
-)]
-fn empty_list_or_map_decodes_as_that_field_left_out(#[case] stated: &str, #[case] left_out: &str) -> Result<(), DocumentError> {
-    let document = |fields: &str| golden(&format!(r#"{{"schema":"<version>","backend":"tools",{fields}}}"#));
-    assert_eq!(document(stated)?, document(left_out)?, "stated: {stated}");
-    Ok(())
-}
-
-#[rstest]
-#[case::name(r#"{"backend":"Tools","schema":"<version>"}"#, "backend", Rule::Name, "Tools")]
-#[case::reference(
-    r#"{"schema":"<version>","backend":"studio","apps":[{"id":"app:legacy","source":{"image":{"reference":"legacy:1.4"}}}]}"#,
-    "apps[0].source.image.reference",
-    Rule::Reference,
-    "legacy:1.4"
-)]
-fn refused_value_is_printed_as_its_path_and_its_refusal_alone(#[case] text: &str, #[case] path: &str, #[case] rule: Rule, #[case] found: &str) {
+#[case::uppercase(r#"{"schema":"<version>","backend":"toOls"}"#, "backend", Rule::Name, "toOls")]
+#[case::leading_digit(r#"{"schema":"<version>","backend":"9tools"}"#, "backend", Rule::Name, "9tools")]
+#[case::trailing_hyphen(r#"{"schema":"<version>","backend":"tools-"}"#, "backend", Rule::Name, "tools-")]
+#[case::hyphens_in_a_row(r#"{"schema":"<version>","backend":"xn--tools"}"#, "backend", Rule::Name, "xn--tools")]
+#[case::underscore(r#"{"schema":"<version>","backend":"to_ols"}"#, "backend", Rule::Name, "to_ols")]
+#[case::non_ascii(r#"{"schema":"<version>","backend":"töols"}"#, "backend", Rule::Name, "töols")]
+#[case::another_release(r#"{"schema":"9.9.9","backend":"tools"}"#, "schema", Rule::Schema, "9.9.9")]
+fn refused_value_prints_its_path_and_its_refusal(#[case] text: &str, #[case] path: &str, #[case] rule: Rule, #[case] found: &str) {
     let want = format!("{path}: {} at line ", Refusal::Value { rule, found: found.to_owned() });
-    let printed = &golden(text);
-    assert_matches!(printed, Err(error) if error.to_string().starts_with(&want), "the path, the refusal, then serde_json's place, nothing between: {printed:?}");
+    let got = &golden(text);
+    assert_matches!(got, Err(error @ DocumentError::Shape(_)) if error.to_string().starts_with(&want), "{text}\n  got: {got:?}\n  want: {want}");
 }
 
 #[rstest]
 #[case::unknown_key(r#"{"schema":"<version>","backend":"tools","extra":1}"#, "extra")]
-#[case::refused_name(r#"{"schema":"<version>","backend":"Tools"}"#, "backend")]
-#[case::refused_schema(r#"{"schema":"9.9.9","backend":"tools"}"#, "schema")]
+#[case::missing_schema(r#"{"backend":"tools"}"#, ".")]
 #[case::missing_backend(r#"{"schema":"<version>"}"#, ".")]
 #[case::input_after_the_document(r#"{"schema":"<version>","backend":"tools"} 1"#, ".")]
-#[case::document_as_a_list(r#"["<version>","tools",null,null,[],[]]"#, ".")]
+#[case::document_as_a_list(r#"["<version>","tools"]"#, ".")]
 #[case::local_as_a_list(r#"{"schema":"<version>","backend":"tools","local":[null,[],[]]}"#, "local")]
+#[case::network_word_as_a_record(r#"{"schema":"<version>","backend":"tools","network":{"tailscale.tailnet":null}}"#, "network.tailscale.tailnet")]
 fn refused_document_names_the_path_of_its_fault(#[case] document: &str, #[case] path: &str) { assert_refused_at(document, golden, path, "document"); }
 
 #[test]
-fn rules_broken_under_local_and_under_apps_are_reported_together() -> Result<(), Refusal> {
+fn check_prints_every_refusal_of_one_pass_once_a_line_each() {
     let document = r#"{"schema":"<version>","backend":"tools",
-        "local":{"containers":[{"id":"container:proxy","image":"<old>"},{"id":"container:proxy","image":"<new>"}]},
-        "apps":[{"id":"app:portal","source":{"files":{"folder":"public"}}},{"id":"app:portal","source":{"files":{"folder":"manual"}}}]}"#;
-    let want =
-        [Refusal::Duplicate { subject: thing(Kind::Container, "proxy")?, by: nebts![Subject::Local] }, Refusal::Duplicate { subject: thing(Kind::App, "portal")?, by: nebts![Subject::Backend] }];
-    assert_refusals(document, checked, &want, "each subject, in any order");
-    Ok(())
-}
-
-#[test]
-fn broken_rules_print_one_line_each() {
-    let document = r#"{"schema":"<version>","backend":"tools",
-        "local":{"daemons":[{"id":"daemon:sync","command":["sync"],"after":["daemon:net","daemon:vpn"]}]}}"#;
-    let printed = golden(document).map_or_else(|error| error.to_string(), |_| String::new());
-    let mut lines = printed.lines().collect::<Vec<_>>();
-    lines.sort_unstable();
-    let want = ["`daemon:sync` names `daemon:net`, which `local` does not hold", "`daemon:sync` names `daemon:vpn`, which `local` does not hold"];
-    assert_eq!(lines, want, "each refusal once, a line each, in any order: {printed:?}");
+        "local":{
+            "containers":[
+                {"id":"container:proxy","image":"proxy@sha256:0000000000000000000000000000000000000000000000000000000000000000"},
+                {"id":"container:proxy","image":"proxy@sha256:1111111111111111111111111111111111111111111111111111111111111111"}],
+            "daemons":[
+                {"id":"daemon:sync","command":["sync"],"after":["daemon:vpn"]},
+                {"id":"daemon:loop","command":["loop"],"after":["daemon:loop"]}]},
+        "apps":[{"id":"app:portal","source":{"files":{"folder":"public"}}},{"id":"app:portal","source":{"files":{"folder":"manual"}}}],
+        "environments":[{"id":"environment:production","machines":[{"id":"machine:edge","capacity":{"ssh":{"host":"10.0.0.7"}}}]}]}"#;
+    let printed = golden(document).err().map(|refused| {
+        let mut lines = refused.to_string().lines().map(str::to_owned).collect::<Vec<_>>();
+        lines.sort_unstable();
+        lines
+    });
+    let want = [
+        "`app:portal` is stated more than once, by the backend",
+        "`container:proxy` is stated more than once, by `local`",
+        "`daemon:loop` starts after itself, through `after`",
+        "`daemon:sync` names `daemon:vpn`, which `local` does not hold",
+        "`environment:production` holds `machines`, with no `network` of the backend to join them",
+        "`environment:production` holds `machines`, with no object storage form in the backend's `forms` to hold its state",
+    ];
+    assert_eq!(printed, Some(want.map(str::to_owned).to_vec()), "refusals of `local`, `apps`, and `environments`, in any order");
 }

@@ -190,10 +190,10 @@ Each category has one list of properties that every member of it emits, ending i
 |  [02]   | Cache and key-value store | `HOST`, `PORT`, `USER`, `PASSWORD`, `PREFIX`, `URL`, `TLS`                           |
 |  [03]   | Object storage            | `ENDPOINT`, `REGION`, `BUCKET`, `ACCESS_KEY_ID`, `SECRET_ACCESS_KEY`, `TLS`          |
 |  [04]   | Queue                     | `STORE`, `URL`, `NAME`, `TLS`                                                        |
-|  [05]   | Stream                    | `STORE`, `URL`, `NAME`, `RETENTION`, `TLS`, a send trimming by `RETENTION`           |
+|  [05]   | Stream                    | `STORE`, `URL`, `NAME`, `RETENTION`, `APP`, `TLS`, a send trimming by `RETENTION`    |
 |  [06]   | Mail                      | `STORE`, `URL`, `NAME`, `FROM`, `TLS`                                                |
 |  [07]   | Identity                  | `ISSUER`, `DISCOVERY_URL`, `JWKS_URL`, `AUDIENCE`, `TLS`                             |
-|  [08]   | Identity sign-in client   | Identity's list, `CLIENT_ID`, `CLIENT_SECRET`, and `CALLBACK`                        |
+|  [08]   | Identity sign-in client   | Identity's list, `CLIENT_ID`, `CLIENT_SECRET`, `CALLBACK`, and `SCOPES`              |
 |  [09]   | Another app's process     | `HOST` and `PORT`, no `URL`, named by a `needs` key holding its reference            |
 
 `POOL_URL` is a pooled endpoint and `READ_URL` a read-only one.
@@ -209,6 +209,7 @@ Rules every value of a document follows:
 - A field left out decodes to its type's own default where that default needs no context
 - The resolver applies each default that depends on what a thing is and where it runs, which a document alone does not say
 - `schema` holds the release that printed the document, filled by the kernel from its package's version
+- `schema` is the root's first key in every printed document, so a document of another release is refused at `schema` before any other key is read
 - The engine refuses a `schema` of any release but its own, since it arrives inside the declaring package at one version
 - Every record and every variant refuses an unknown key, and a refused field keeps its exact path from the document's root
 - A value with variants is tagged by its builder's word: the word alone where it takes no field (`"cache"`), else one key holding its fields
@@ -332,13 +333,13 @@ An app with no `processes` runs one implied `web` process, which no place row or
 
 `Refusal` holds one variant per relation, each naming its subjects as typed data and printing one sentence:
 
-| [INDEX] | [VARIANT]    | [RELATION]                                             | [PRINTS]                                                |
-| :-----: | :----------- | :----------------------------------------------------- | :------------------------------------------------------ |
-|  [01]   | `Value`      | Text against its rule, at its decode path              | `` `<text>` is not <rule> ``                            |
-|  [02]   | `Duplicate`  | Identity or derived name stated more than once         | `<subject> is stated more than once, by <subjects>`     |
-|  [03]   | `Unresolved` | Subject naming another its scope does not hold         | `<subject> names <name>, which <scope> does not hold`   |
-|  [04]   | `Unhonored`  | Field stated, defaulted, or left out, and refused      | `<subject> holds <field>, <by>`                         |
-|  [05]   | `Cycle`      | Daemon after itself through `after`                    | `` `<daemon>` starts after itself, through `after` ``   |
+| [INDEX] | [VARIANT]    | [RELATION]                                        | [PRINTS]                                              |
+| :-----: | :----------- | :------------------------------------------------ | :---------------------------------------------------- |
+|  [01]   | `Value`      | Text against its rule, at its decode path         | `` `<text>` is not <rule> ``                          |
+|  [02]   | `Duplicate`  | Identity or derived name stated more than once    | `<subject> is stated more than once, by <subjects>`   |
+|  [03]   | `Unresolved` | Subject naming another its scope does not hold    | `<subject> names <name>, which <scope> does not hold` |
+|  [04]   | `Unhonored`  | Field stated, defaulted, or left out, and refused | `<subject> holds <field>, <by>`                       |
+|  [05]   | `Cycle`      | Daemon after itself through `after`               | `` `<daemon>` starts after itself, through `after` `` |
 
 - `Duplicate` names its scope or each subject that yields the name, as a nonempty set, since a duplicate by no subject names nothing
 - `Unhonored` names the field and what refuses it, never the refused value
@@ -347,7 +348,7 @@ An app with no `processes` runs one implied `web` process, which no place row or
 - Kubernetes' field errors hold a dozen kinds that every rule of its API shares, and a variant per rule splits one relation in several
 - `Field` holds `Replicas`, and takes a variant for an option of `bucket` only once a form's refusal names one
 - `By::Form(<form>)` prints which form does not hold a field ("which `cloudflare.r2` does not hold")
-- `Form` sits in `types` beside `By`, which `document` depends on
+- `Vendor` and `Category` sit in `types` beside `By`, which `document` and `providers` depend on
 - `By::Postgres` reads as an extension the member's image does not hold
 - PGDG builds `pg_cron` for PostgreSQL 19, so words saying PostgreSQL cannot install an extension are false
 - No `By` word names a name PostgreSQL holds or reserves, since two equal names of one instance and a reserved word cannot arise
@@ -544,14 +545,14 @@ Positions of records:
 
 Exit statuses tell failures of a definition apart, and the definition's own stdout reaches the engine's stderr:
 
-| [INDEX] | [STATUS] | [MEANS]                                                     |
-| :-----: | :------: | :---------------------------------------------------------- |
-|  [01]   |    66    | Folder holds no definition                                  |
-|  [02]   |    77    | Definition cannot be read                                   |
-|  [03]   |    74    | Folder in the definition's place                            |
-|  [04]   |    69    | Runtime cannot start, named                                 |
-|  [05]   |    78    | Both definitions, a definition that fails, or no document   |
-|  [06]   |    65    | Document refused                                            |
+| [INDEX] | [STATUS] | [MEANS]                                                   |
+| :-----: | :------: | :-------------------------------------------------------- |
+|  [01]   |    66    | Folder holds no definition                                |
+|  [02]   |    77    | Definition cannot be read                                 |
+|  [03]   |    74    | Folder in the definition's place                          |
+|  [04]   |    69    | Runtime cannot start, named                               |
+|  [05]   |    78    | Both definitions, a definition that fails, or no document |
+|  [06]   |    65    | Document refused                                          |
 
 ## [04]-[BACKEND_AND_ENVIRONMENT]
 
@@ -588,15 +589,15 @@ App rows sit beside each app in its own folder, so a change edits one small plac
 
 Each slot of the backend takes its form from the root's values, and no resolution reads which vendors a definition names:
 
-| [INDEX] | [SLOT]              | [FORM_FROM]                                                            | [WITH_LOCAL_ALONE] |
-| :-----: | :------------------ | :--------------------------------------------------------------------- | :----------------- |
-|  [01]   | Repository          | Git remote `origin` of the repository holding the definition           | Unused             |
-|  [02]   | DNS                 | `zone` of each environment                                             | Unused             |
-|  [03]   | Stored state        | Bucket `<backend>-state` at the backend's object storage form          | Files under home   |
-|  [04]   | First backup target | Backend's object storage form                                          | Unused             |
-|  [05]   | Registry            | Derived per `scheduling` of each environment                           | Unused             |
-|  [06]   | Secret store        | Age records in the state bucket, or `doppler.project()` in `forms`     | Files under home   |
-|  [07]   | Private network     | `network`                                                              | Unused             |
+| [INDEX] | [SLOT]              | [FORM_FROM]                                                        | [WITH_LOCAL_ALONE] |
+| :-----: | :------------------ | :----------------------------------------------------------------- | :----------------- |
+|  [01]   | Repository          | Git remote `origin` of the repository holding the definition       | Unused             |
+|  [02]   | DNS                 | `zone` of each environment                                         | Unused             |
+|  [03]   | Stored state        | Bucket `<backend>-state` at the backend's object storage form      | Files under home   |
+|  [04]   | First backup target | Backend's object storage form                                      | Unused             |
+|  [05]   | Registry            | Derived per `scheduling` of each environment                       | Unused             |
+|  [06]   | Secret store        | Age records in the state bucket, or `doppler.project()` in `forms` | Files under home   |
+|  [07]   | Private network     | `network`                                                          | Unused             |
 
 - Each slot's value is recorded at the first apply and printed by that plan, and a later change of one is a move the plan shows
 - The engine names each bucket it makes after the backend, so an object storage form under `forms` takes no bucket
@@ -623,6 +624,7 @@ A category's form for one instance follows one order, most specific winning:
 - One value under an environment's `forms` moves its category there alone
 - An environment's `forms` states only a form that differs from the backend's
 - A form value under `on` moves one instance: `place(postgres, { on: neon.postgres() })` puts one at its vendor, and `forms` keeps every other
+- A `place` row whose `on` names machines holds its instance self-hosted on them, whatever `forms` states for its category
 - A category takes its form from these values alone and never from which vendors a definition names elsewhere
 - Two forms of one category in one `forms` list are two of one category, which the resolver refuses for the backend and an environment alike
 - Two members of one category in `members` are refused alike
@@ -695,7 +697,7 @@ Each vendor a consumer uses is one module `zirbana/<vendor>`, and its values are
 |  [04]   | `zirbana/google`       | `server`     | Machine vendor                                    |
 |  [05]   | `zirbana/incus`        | `server`     | Machine vendor                                    |
 |  [06]   | `zirbana/cloudflare`   | `zone`, `r2` | DNS zone, object storage form, and bucket         |
-|  [07]   | `zirbana/backblaze`    | `b2`         | Object storage form and bucket                    |
+|  [07]   | `zirbana/backblaze`    | `b2`         | Backup bucket                                     |
 |  [08]   | `zirbana/doppler`      | `project`    | Hosted secret store                               |
 |  [09]   | `zirbana/tailscale`    | `tailnet`    | Private network                                   |
 |  [10]   | `zirbana`              | `ssh`        | Owned machine, which is no vendor                 |
@@ -1109,14 +1111,14 @@ Members enter a category by one rule, which keeps each default replaceable:
 
 Each hosted form serves one category and holds its contract, or the category has no hosted form and a request of it is refused by name:
 
-| [INDEX] | [CATEGORY]          | [HOSTED_FORM]          | [CONTRACT]                                                      |
-| :-----: | :------------------ | :--------------------- | :-------------------------------------------------------------- |
-|  [01]   | Relational database | `neon.postgres()`      | Neon project per instance, SQL roles, pooler as `POOL_URL`      |
-|  [02]   | Cache               | `aiven.cache()`        | Aiven for Valkey, evicting by `allkeys-lru`, persisting nothing |
-|  [03]   | Key-value store     | None                   | Refused by name, with the vendor facts that refuse it           |
-|  [04]   | Queue, stream       | PostgreSQL's form      | Work schema as SQL in its databases                             |
-|  [05]   | Object storage      | `cloudflare.r2()`      | R2 buckets, their options through Cloudflare's API              |
-|  [06]   | Backup bucket       | `backblaze.b2()` or R2 | B2 holds a `backup` bucket alone                                |
+| [INDEX] | [CATEGORY]          | [HOSTED_FORM]                | [CONTRACT]                                                      |
+| :-----: | :------------------ | :--------------------------- | :-------------------------------------------------------------- |
+|  [01]   | Relational database | `neon.postgres()`            | Neon project per instance, SQL roles, pooler as `POOL_URL`      |
+|  [02]   | Cache               | `aiven.cache()`              | Aiven for Valkey, evicting by `allkeys-lru`, persisting nothing |
+|  [03]   | Key-value store     | None                         | Refused by name, with the vendor facts that refuse it           |
+|  [04]   | Queue, stream       | PostgreSQL's form            | Work schema as SQL in its databases                             |
+|  [05]   | Object storage      | `cloudflare.r2()`            | R2 buckets, their options through Cloudflare's API              |
+|  [06]   | Backup bucket       | `backblaze.b2(bucket)` or R2 | B2 holds a `backup` bucket alone                                |
 
 ### [06.4]-[SHARES]
 
@@ -3387,7 +3389,12 @@ Refusals, each naming the daemon, the field, and the supervisor or the rule:
 - `files` of a system daemon on a Mac is refused, since launchd then sets `kern.maxfiles` and `kern.maxfilesperproc` for every process
 - `files` above the user manager's hard limit under user scope on systemd is refused, since such a unit fails at start
 - Cycle of `after` is refused at check
-- Program other than a name with no `/` or a path from `/` is refused at `command[0]` as `Refusal::Value` under `Rule::Program`
+- Program a supervisor would refuse or read as another is refused at `command[0]` as `Refusal::Value` under `Rule::Program`
+  - A name with no `/` opens with none of `-`, `@`, `:`, `|`, `+`, and `!`, which systemd strips as prefixes, and is none of `.`, `..`, and `;`
+  - A path opens with `/` and ends in none of `/`, `/.`, and `/..`, since systemd runs no relative path
+  - Neither holds a control character, a quote, `\`, `*`, `?`, or `[`, a name past 255 bytes, or more than 1023 bytes, the path limit of macOS
+- `cwd` other than a path from `/` with no `..` name inside the same lengths is refused at `cwd` under `Rule::WorkingDirectory`
+  - systemd reads an empty `WorkingDirectory=` as its default and fails a unit whose folder is relative or holds `..`
 - Unqualified program that differs from its uploaded file's base name is refused at check as `Unhonored`, naming the program and `binary`
 - Unqualified program its host holds nowhere along the daemon `PATH` is refused at planning as `Refusal::Unresolved`, naming daemon, program, and host
 

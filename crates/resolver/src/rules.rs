@@ -1,9 +1,9 @@
 use core::iter;
 use core::num::NonZero;
 
-use zirbana_document::{Container, Daemon, Scope};
+use zirbana_document::{Container, Daemon};
 use zirbana_types::Supervisor::{Docker, Launchd, Systemd};
-use zirbana_types::{Attempts, By, Field, Lifetime, Ready, Refusal, Restart, Signal, Start, Subject, Supervisor, Thing};
+use zirbana_types::{Attempts, By, Field, Lifetime, Ready, Refusal, Restart, Scope, Signal, Start, Subject, Supervisor, Thing};
 
 use crate::{Keep, keep, split};
 

@@ -7,20 +7,42 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::identity::reserved;
-use crate::{Domain, HttpPath, Id, Key, Kind, Name, Owner, ProcessReference, Supervisor, Thing, ZoneId};
+use crate::{Domain, HttpPath, Id, Key, Kind, Name, Owner, Part, ProcessReference, Supervisor, Thing, ZoneId};
 
 // --- [MODELS] --------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
+#[display(rename_all = "kebab-case")]
+pub enum Category {
+    RelationalDatabase,
+    ObjectStorage,
+    Cache,
+    KeyValue,
+    Queue,
+    Stream,
+    Identity,
+    Mail,
+    ReverseProxy,
+}
+
+impl From<Part> for Category {
+    fn from(value: Part) -> Self {
+        match value {
+            Part::Postgres => Self::RelationalDatabase,
+            Part::Bucket => Self::ObjectStorage,
+            Part::Cache => Self::Cache,
+            Part::Kv => Self::KeyValue,
+            Part::Stream => Self::Stream,
+            Part::Identity => Self::Identity,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema, derive_more::Display)]
 #[schemars(rename = "Form")]
 #[schemars(description = "A vendor's form a category or a slot of the backend takes, its tag alone, since the engine names each bucket and the \
     Doppler project of a form after the backend.")]
 pub enum Vendor {
-    #[schemars(description = "Backblaze B2, for object storage.")]
-    #[serde(rename = "backblaze.b2")]
-    #[display("backblaze.b2")]
-    #[schemars(extend("x-zirbana" = { "builder": { "name": "b2", "module": "zirbana/backblaze", "positional": [] } }))]
-    Backblaze,
     #[schemars(description = "Cloudflare R2, for object storage.")]
     #[serde(rename = "cloudflare.r2")]
     #[display("cloudflare.r2")]
@@ -66,8 +88,14 @@ pub enum Rule {
     Domain,
     #[display("a host: an IP address, or labels as a domain holds them")]
     Host,
-    #[display("a program: a name with no `/`, or a path from `/`")]
+    #[display(
+        "a program: a name with no `/` that starts with none of `-`, `@`, `:`, `|`, `+`, and `!` and is none of `.`, `..`, and `;`, or a path from \
+         `/` that ends in none of `/`, `/.`, and `/..`, holding no control character, quote, `\\`, `*`, `?`, or `[`, no name past 255 bytes, and \
+         1023 bytes at most"
+    )]
     Program,
+    #[display("a folder to run in: a path from `/` with no `..` name, no name past 255 bytes, and 1023 bytes at most")]
+    WorkingDirectory,
     #[display("a folder inside its app's folder: a relative path with no `..` component")]
     Folder,
 }

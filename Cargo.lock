@@ -6082,6 +6082,7 @@ name = "zirbana-document"
 version = "0.0.0"
 dependencies = [
  "heck",
+ "itertools",
  "nonempty-collections",
  "nutype",
  "schemars",

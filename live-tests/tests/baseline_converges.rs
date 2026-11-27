@@ -14,7 +14,7 @@ use rand::rngs::SysRng;
 use russh::keys::{Algorithm, PrivateKey, PublicKey, load_secret_key};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use zirbana_document::{Scope, Ssh};
+use zirbana_document::Ssh;
 use zirbana_drivers::docker::guest::LIMA;
 use zirbana_drivers::docker::{DriverError, dialed};
 use zirbana_drivers::fetch::{Packed, Unfetched, installed as fetched};
@@ -27,7 +27,7 @@ use zirbana_planner::guest::file;
 use zirbana_planner::machine::{Step, baseline};
 use zirbana_planner::plan::{Install, installed};
 use zirbana_planner::supervisor::{Act, Change, Status, folder, located, path, planned, prefixed, tend, timer};
-use zirbana_types::{Host, Name, Os, Refusal, Size};
+use zirbana_types::{Host, Name, Os, Refusal, Scope, Size};
 
 use crate::support::{daemons, musl};
 

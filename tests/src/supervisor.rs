@@ -9,11 +9,11 @@ use std::string::FromUtf8Error;
 
 use nonempty_collections::NEVec;
 use rstest::rstest;
-use zirbana_document::{CommandLine, Daemon, Document, DocumentError, Program, Scope};
+use zirbana_document::{CommandLine, Daemon, Document, DocumentError, Program};
 use zirbana_planner::folder::{Own, kept};
 use zirbana_planner::supervisor::{Act, Change, ParseStatusError, Status, disabled, files, located, planned, prefixed, status, timer};
 use zirbana_resolver::{Keep, Resources, resolved};
-use zirbana_types::{Duration, Kind, Name, Os, Ready, Refusal, Subject, TcpProbe};
+use zirbana_types::{Duration, Kind, Name, Os, Ready, Refusal, Scope, Subject, TcpProbe};
 
 use crate::document::golden;
 
@@ -317,7 +317,6 @@ fn unit_names_the_backend_the_environment_and_the_daemon_under_its_home() -> Res
 #[case::quoted_arguments(r#"["/opt/sync/sync","two words","say\"hi\"","a\\b","$HOME","100%","it's",""]"#, r#"ExecStart=/opt/sync/sync "two words" "say\"hi\"" "a\\b" "$$HOME" "100%%" "it's" """#)]
 #[case::program_needing_quotes(r#"["/opt/my $dir/sync%1","--watch"]"#, r#"ExecStart="/opt/my $dir/sync%%1" --watch"#)]
 #[case::line_break_and_carriage_return(r#"["/opt/sync/sync","first\nsecond","a\rb","a\\nb"]"#, r#"ExecStart=/opt/sync/sync "first\nsecond" "a\rb" "a\\nb""#)]
-#[case::program_with_a_line_break(r#"["/opt/a\nb/sync"]"#, r#"ExecStart="/opt/a\nb/sync""#)]
 fn command_becomes_exec_start_in_its_order(#[case] command: &str, #[case] line: &str) -> Result<(), Failure> {
     let document = local(&format!(r#"{{"id":"daemon:sync","command":{command}}}"#))?;
     let want = edited(LINUX_BARE, &[("ExecStart=/opt/sync/sync --watch", line)])?;

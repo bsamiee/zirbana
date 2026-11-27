@@ -4,7 +4,7 @@ use std::env;
 
 use nonempty_collections::NEVec;
 use sysinfo::{MemoryRefreshKind, RefreshKind, System};
-use zirbana_document::{DockerStart, Document, Scope};
+use zirbana_document::{DockerStart, Document};
 use zirbana_drivers::docker::{Docker, DriverError, changed, guest};
 use zirbana_drivers::supervisor::{self, On};
 use zirbana_executor::{Drivers, carried};
@@ -15,7 +15,7 @@ use zirbana_planner::guest::{Guest, agent, file};
 use zirbana_planner::plan::Plan;
 use zirbana_planner::supervisor::{Act, Change, located, own, path};
 use zirbana_resolver::{Resources, resolved};
-use zirbana_types::{Name, Os};
+use zirbana_types::{Name, Os, Scope};
 
 use super::emit::emitted;
 use super::plan::{changes, docker, folder, install, named, needed, steps};
@@ -59,7 +59,7 @@ pub(crate) async fn guested(document: &Document, host: &Host, needs: bool) -> Re
     if matches!(SYSTEM, Os::Linux) {
         return Ok((None, Vec::new(), None));
     }
-    let here = Here { host, sizes: document.local.as_ref().map_or_default(|local| local.docker), docker: None };
+    let here = Here { host, sizes: document.local.docker, docker: None };
     let lock = guest::locked(&folder(host)).await.map_err(|source| EngineError::Io { operation: Operation::Lock("lima/start.lock"), source })?;
     let needed = needed(document, host, needs).await?;
     let restarted = match &needed {
@@ -99,7 +99,7 @@ pub(crate) fn run(environment: &Name, parallel: Option<NonZero<usize>>, host: &H
         let plan = Plan::Local { guest, restarted, install, containers: Some(containers), daemons };
         crate::printed("the plan", plan.to_string().as_bytes())?;
         let Plan::Local { guest: _, restarted: _, install: installing, containers: Some(stepped), daemons: changing } = plan else { return Ok(()) };
-        let here = Here { host, sizes: document.local.as_ref().map_or_default(|local| local.docker), docker };
+        let here = Here { host, sizes: document.local.docker, docker };
         carried(&here, bound, installing, stepped, &changing).await
     })
 }

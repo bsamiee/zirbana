@@ -12,7 +12,7 @@ use tokio::net::UnixStream;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::oneshot;
 use tokio_util::codec::{Framed, LinesCodec};
-use zirbana_catalog::{Category, Member, machine, ports, secrets};
+use zirbana_catalog::{Member, machine, ports, secrets};
 use zirbana_document::{Container, Document};
 use zirbana_drivers::docker::{changed, daemon, observed};
 use zirbana_drivers::postgres::read;
@@ -22,7 +22,7 @@ use zirbana_planner::docker::{PartError, Project, image, name, part, project, pu
 use zirbana_planner::share::{Wanted, mover, worked};
 use zirbana_resolver::{Instance, Keep, Resources, ShareKind, resolved, spelled};
 use zirbana_store::{Asked, Holds, Part, Record, Replaced, StoreError, drawn, ported, shared, updated};
-use zirbana_types::{Generated, Name, Owner};
+use zirbana_types::{Category, Generated, Name, Owner};
 
 use super::apply::guested;
 use super::emit::emitted;

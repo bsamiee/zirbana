@@ -10,7 +10,7 @@ use tempfile::TempDir;
 const PLACED: &str = concat!(
     r#"export default { schema: "<version>", backend: "tools", "#,
     r#"local: { containers: [{ id: "container:web", image: "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6", keep: { start: "login" } }] }, "#,
-    r#"network: "tailscale.tailnet", forms: ["doppler.project", "backblaze.b2"], "#,
+    r#"network: "tailscale.tailnet", forms: ["doppler.project", "cloudflare.r2"], "#,
     r#"environments: [{ id: "environment:production", "#,
     r#"machines: [{ id: "machine:web", capacity: { ssh: { host: "203.0.113.7" } } }], containers: [{ id: "container:search", image: "busybox@sha256:"#,
     r#"80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6" }] }] };"#,

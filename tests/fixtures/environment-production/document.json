@@ -2,7 +2,7 @@
     "schema": "<version>",
     "backend": "studio",
     "network": "tailscale.tailnet",
-    "forms": ["backblaze.b2", "doppler.project"],
+    "forms": ["cloudflare.r2", "doppler.project"],
     "apps": [
         {
             "id": "app:portfolio",
@@ -39,7 +39,7 @@
                 { "thing": "container:search", "on": "machine:box" },
                 { "thing": "daemon:exporter", "on": "machine:box" },
                 { "thing": "instance:main", "on": "machine:box" },
-                { "thing": "bucket", "on": "backblaze.b2" },
+                { "thing": "bucket", "on": "cloudflare.r2" },
                 { "thing": "identity" }
             ],
             "routes": [

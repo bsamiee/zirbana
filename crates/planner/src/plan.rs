@@ -6,8 +6,8 @@ use std::path::PathBuf;
 
 use itertools::Itertools as _;
 use serde::{Serialize, Serializer};
-use zirbana_document::Scope;
 use zirbana_resolver::{Form, Placed, Placement, Resources, Run};
+use zirbana_types::Scope;
 
 use crate::docker::{self, Steps};
 use crate::guest::Guest;

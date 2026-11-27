@@ -1,9 +1,9 @@
 use core::iter;
 
 use nonempty_collections::NEVec;
-use zirbana_document::{Document, Scope};
+use zirbana_document::Document;
 use zirbana_types::Supervisor::{Launchd, Systemd};
-use zirbana_types::{Os, ProcessReference, Refusal, Subject, repeated};
+use zirbana_types::{Os, ProcessReference, Refusal, Scope, Subject, repeated};
 
 use crate::Resources;
 use crate::parts::{Instance, landed, requested};
@@ -14,8 +14,7 @@ pub fn resolved(document: &Document, system: Os) -> Result<Resources, NEVec<Refu
         Os::Macos => Launchd,
         Os::Linux => Systemd,
     };
-    let (containers, daemons) = document.local.as_ref().map_or((&[][..], &[][..]), |local| (&local.containers, &local.daemons));
-    let (containers, daemons, mut refused) = kept(containers, daemons, supervisor, Scope::User, |_| Ok(()));
+    let (containers, daemons, mut refused) = kept(&document.local.containers, &document.local.daemons, supervisor, Scope::User, |_| Ok(()));
     let (shares, requested) = requested(&document.apps);
     let instances = landed(shares, &[], &[]).0.map(|((category, member), _, shares)| Instance { category, shares, placed: member }).collect();
     let ported = document

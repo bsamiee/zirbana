@@ -1,9 +1,9 @@
 use std::collections::BTreeSet;
 
 use rstest::rstest;
-use zirbana_catalog::{Category, Member};
+use zirbana_catalog::Member;
 use zirbana_resolver::{Home, Instance, Resources, Share, ShareKind, Work, resolved};
-use zirbana_types::{By, Duration, Field, Id, Name, Os, Owner, Refusal, Subject};
+use zirbana_types::{By, Category, Duration, Field, Id, Name, Os, Owner, Refusal, Subject};
 
 use crate::document::{assert_refusals, checked};
 

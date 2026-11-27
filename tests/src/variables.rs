@@ -4,10 +4,10 @@ use std::collections::BTreeMap;
 
 use rstest::rstest;
 use secrecy::{ExposeSecret as _, SecretString};
-use zirbana_catalog::{Category, Member};
+use zirbana_catalog::Member;
 use zirbana_document::DocumentError;
 use zirbana_planner::variables::{outputs, telemetry};
-use zirbana_types::Name;
+use zirbana_types::{Category, Name};
 
 use crate::document::golden;
 

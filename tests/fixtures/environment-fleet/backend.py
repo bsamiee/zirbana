@@ -1,4 +1,4 @@
-from zirbana import backblaze, backend, cache, container, daemon, environment, instance, machine, place, ssh, stable, tailscale
+from zirbana import backend, cache, cloudflare, container, daemon, environment, instance, machine, place, ssh, stable, tailscale
 
 one = machine("one", ssh(host="10.0.0.1"))
 two = machine("two", ssh(host="two.fleet.example", user="ops"))
@@ -10,7 +10,7 @@ exporter = daemon("exporter", command=["exporter"])
 studio = backend(
     "studio",
     network=tailscale.tailnet(),
-    forms=[backblaze.b2()],
+    forms=[cloudflare.r2()],
     environments=[
         environment(
             "fleet",

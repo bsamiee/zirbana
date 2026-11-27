@@ -28,10 +28,10 @@ use tokio::net::TcpStream;
 use tokio::process::Command;
 use tokio::time::error::Elapsed;
 use tokio::time::{self, Instant, MissedTickBehavior};
-use zirbana_document::{Binary, Daemon, Program, Scope};
+use zirbana_document::{Binary, Daemon, Program};
 use zirbana_planner::folder::{Own, kept};
 use zirbana_planner::supervisor::{Act, Change, ParseStatusError, Status, disabled, folder, path, prefixed, status, uploaded};
-use zirbana_types::{ExecProbe, Http, HttpPath, HttpProbe, Name, Os, Ready, Stop, TcpProbe};
+use zirbana_types::{ExecProbe, Http, HttpPath, HttpProbe, Name, Os, Ready, Scope, Stop, TcpProbe};
 
 use crate::ssh::{self, Machine, MachineError, Ran};
 

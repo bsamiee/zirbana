@@ -10,12 +10,11 @@ use futures::{StreamExt as _, future, stream};
 use nonempty_collections::NEVec;
 use tokio::net::UnixStream;
 use tokio::task;
-use zirbana_document::Scope;
 use zirbana_planner::docker::SESSION;
 use zirbana_planner::folder::{Own, kept};
 use zirbana_planner::supervisor::folder;
 use zirbana_planner::tend::{Held, Observed, Sweep, Trim, listed};
-use zirbana_types::Os;
+use zirbana_types::{Os, Scope};
 
 use crate::docker::{Docker, DriverError, deadline, gone};
 
