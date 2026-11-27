@@ -38,7 +38,6 @@ pub enum Property {
     Prefix,
     Store,
     Name,
-    Retention,
     App,
     ReadUrl,
     Tls,
@@ -143,7 +142,6 @@ pub const fn secret(property: Property) -> bool {
         | Property::Prefix
         | Property::Store
         | Property::Name
-        | Property::Retention
         | Property::App
         | Property::Tls
         | Property::From
@@ -160,8 +158,8 @@ pub const fn secret(property: Property) -> bool {
 #[must_use]
 pub const fn interface(category: Category) -> Interface {
     use Property::{
-        AccessKeyId, App, Audience, Bucket, Database, DiscoveryUrl, Endpoint, From, Host, Issuer, JwksUrl, Name, Password, PoolUrl, Port, Prefix, ReadUrl, Region, Retention, SecretAccessKey, Store,
-        Tls, Url, User,
+        AccessKeyId, App, Audience, Bucket, Database, DiscoveryUrl, Endpoint, From, Host, Issuer, JwksUrl, Name, Password, PoolUrl, Port, Prefix, ReadUrl, Region, SecretAccessKey, Store, Tls, Url,
+        User,
     };
     const DATABASE: &[Property] = &[Host, Port, User, Password, Database, Url, PoolUrl, ReadUrl, Tls];
     const BUCKET: &[Property] = &[Endpoint, Region, Bucket, AccessKeyId, SecretAccessKey, Tls];
@@ -172,7 +170,7 @@ pub const fn interface(category: Category) -> Interface {
         Category::ObjectStorage => Interface { instance: (category, Member::Seaweedfs), limit: Some(63), dot: '-', endings: &["-s3alias"], properties: BUCKET },
         Category::Cache | Category::KeyValue => Interface { instance: (category, Member::Valkey), properties: CACHE, .. },
         Category::Queue => Interface { instance: relational, properties: &[Store, Url, Name, Tls], .. },
-        Category::Stream => Interface { instance: relational, properties: &[Store, Url, Name, Retention, App, Tls], .. },
+        Category::Stream => Interface { instance: relational, properties: &[Store, Url, Name, App, Tls], .. },
         Category::Mail => Interface { instance: relational, properties: &[Store, Url, Name, From, Tls], .. },
         Category::Identity => Interface { instance: (category, Member::Zitadel), properties: &[Issuer, DiscoveryUrl, JwksUrl, Audience, Tls], .. },
         Category::ReverseProxy => Interface { instance: (category, Member::Traefik), properties: &[], .. },

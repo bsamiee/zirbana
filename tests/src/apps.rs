@@ -9,8 +9,6 @@ use crate::document::{assert_refusals, assert_refused_at, checked, decode, thing
 
 fn document(apps: &str) -> String { format!(r#"{{"schema":"<version>","backend":"studio","apps":{apps}}}"#) }
 
-fn queue(name: &str) -> Result<Subject, Refusal> { Ok(Subject::Owner(Owner::Backend { name: Name::try_new(name)? })) }
-
 // --- [DEFAULTS]
 
 #[rstest]
@@ -83,15 +81,16 @@ fn identity_request_gives_the_variables_of_its_roles(#[case] app: &str, #[case] 
 
 #[test]
 fn every_broken_rule_of_every_app_is_reported_together() -> Result<(), Refusal> {
+    fn queue(name: &str) -> Result<Subject, Refusal> { Ok(Subject::Owner(Owner::Backend { name: Name::try_new(name)? })) }
     let text = document(
         r#"[
         {"id":"app:docs","source":{"files":{"folder":"./apps/docs/public"}}},
         {"id":"app:docs","source":{"files":{"folder":"./apps/docs/manual"}}},
         {"id":"app:pg","source":{"files":{"folder":"./apps/pg"}}},
-        {"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio","env":{"API_URL":"apiUrl","STRIPE_KEY":"stripeKey","SOURCE":"eventsRetention"}}},
+        {"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio","env":{"API_URL":"apiUrl","STRIPE_KEY":"stripeKey","SOURCE":"eventsApp"}}},
          "needs":{"db":{"postgres":{}},"ledger":{"postgres":{}},"events":{"stream":{}},"cache":"cache","jobs":"queue",
                   "imports":{"queue":{"database":"warehouse"}},"uploads":{"queue":{"name":"uploads","retention":"3d"}}},
-         "settings":{"db":{"setting":"main"},"eventsRetention":{"setting":"3d"},"Cache":{"setting":"on"},"stripeKey":"secret"}},
+         "settings":{"db":{"setting":"main"},"eventsApp":{"setting":"3d"},"Cache":{"setting":"on"},"stripeKey":"secret"}},
         {"id":"app:resize","source":{"files":{"folder":"dist","from":{"node":{"folder":"./apps/resize","env":{"SOURCE_DATE_EPOCH":"epoch"}}}}},
          "needs":{"inbox":{"receive":{"queue":{"queue":{"name":"uploads"}}}},"thumbs":{"receive":{"queue":{"queue":{"name":"thumbs"}}}}},
          "settings":{"epoch":{"setting":"0"}}},
@@ -106,11 +105,11 @@ fn every_broken_rule_of_every_app_is_reported_together() -> Result<(), Refusal> 
         Refusal::Duplicate { subject: thing(Kind::App, "docs")?, by: nebts![Subject::Backend] },
         Refusal::Value { rule: Rule::Identity(Kind::App), found: "app:pg".to_owned() },
         Refusal::Duplicate { subject: owner("portfolio", "db")?, by: nebts![portfolio.clone()] },
-        Refusal::Duplicate { subject: variable("portfolio", "ZIRBANA_EVENTS_RETENTION")?, by: nebts![owner("portfolio", "events")?, owner("portfolio", "eventsRetention")?] },
+        Refusal::Duplicate { subject: variable("portfolio", "ZIRBANA_EVENTS_APP")?, by: nebts![owner("portfolio", "events")?, owner("portfolio", "eventsApp")?] },
         Refusal::Duplicate { subject: owner("portfolio", "Cache")?, by: nebts![owner("portfolio", "Cache")?, owner("portfolio", "cache")?] },
         Refusal::Unresolved { subject: variable("portfolio", "API_URL")?, names: owner("portfolio", "apiUrl")?, within: Box::new(portfolio.clone()) },
         Refusal::Unhonored { subject: variable("portfolio", "STRIPE_KEY")?, field: Field::Env(Key::try_new("stripeKey")?), by: By::Secret },
-        Refusal::Duplicate { subject: variable("portfolio", "SOURCE")?, by: nebts![Subject::Backend, owner("portfolio", "eventsRetention")?] },
+        Refusal::Duplicate { subject: variable("portfolio", "SOURCE")?, by: nebts![Subject::Backend, owner("portfolio", "eventsApp")?] },
         Refusal::Duplicate { subject: variable("resize", zirbana_catalog::SOURCE_DATE_EPOCH)?, by: nebts![Subject::Backend, owner("resize", "epoch")?] },
         Refusal::Unhonored { subject: owner("portfolio", "jobs")?, field: Field::Database, by: By::Databases },
         Refusal::Unresolved { subject: owner("portfolio", "imports")?, names: owner("portfolio", "warehouse")?, within: Box::new(portfolio) },
@@ -137,4 +136,18 @@ fn apps_nearest_each_rule_are_kept() {
          "needs":{"outbox":{"queue":{"name":"uploads"}},"thumbs":{"queue":{"name":"thumbs","retention":"P7D"}}},"settings":{"apiUrl":{"setting":"<url>"}}}
     ]"#;
     assert_refusals(&document(apps), checked, &[], "no rule broken");
+}
+
+#[test]
+fn apps_whose_bases_name_one_folder_are_refused_naming_it() -> Result<(), Refusal> {
+    let apps = r#"[
+        {"id":"app:api","source":{"node":{"folder":"./apps/api"}}},
+        {"id":"app:worker","source":{"python":{"folder":"apps/api"}}},
+        {"id":"app:site","source":{"files":{"folder":"./apps/api"}}},
+        {"id":"app:docs","source":{"node":{"folder":"./apps/docs"}}}
+    ]"#;
+    let by = nebts![Subject::Thing { kind: Kind::App, name: Name::try_new("api")? }, Subject::Thing { kind: Kind::App, name: Name::try_new("worker")? }];
+    let want = [Refusal::Duplicate { subject: Subject::Folder("apps/api".into()), by }];
+    assert_refusals(&document(apps), checked, &want, "two bases on one folder, written `./apps/api` and `apps/api`, beside a folder of files and a base of its own");
+    Ok(())
 }

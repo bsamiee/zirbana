@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use hmac_sha256::Hash;
 use zirbana_types::Scope;
 
 use crate::docker::guest::NAME;
@@ -17,6 +18,7 @@ pub enum Subfolder {
     Fixture,
     Readings,
     Snapshots,
+    Roots,
     Lima,
     Bin,
     Lib,
@@ -41,6 +43,7 @@ pub enum Own<'name> {
     FixtureLock { instance: &'name str },
     Reading { key: &'name str },
     Snapshot { key: &'name str },
+    Root { root: &'name Path },
     Guest,
     GuestLock,
     Limactl,
@@ -72,6 +75,7 @@ pub fn kept(scope: Scope, home: &Path, own: Own<'_>) -> PathBuf {
         Own::FixtureLock { instance } => joined(Subfolder::Fixture).join(format!("{instance}.lock")),
         Own::Reading { key } => joined(Subfolder::Readings).join(key),
         Own::Snapshot { key } => joined(Subfolder::Snapshots).join(key),
+        Own::Root { root } => joined(Subfolder::Roots).join(hex::encode(&Hash::hash(root.as_os_str().as_encoded_bytes())[..6])),
         Own::Guest => joined(Subfolder::Lima).join(NAME),
         Own::GuestLock => joined(Subfolder::Lima).join("start.lock"),
         Own::Limactl => joined(Subfolder::Bin).join("limactl"),

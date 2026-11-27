@@ -180,7 +180,7 @@ pub(crate) async fn started(document: &Document, host: &Host, containers: &[Cont
 }
 
 pub(crate) fn run(host: &Host) -> Result<(), EngineError> {
-    let (written, document) = emitted()?;
+    let (written, document) = emitted(&host.home.home)?;
     let Resources { containers, daemons: _, instances } = resolved(&document, SYSTEM).map_err(|refusals| written.refused(refusals))?;
     let bound = processors()?;
     let printed = |Started { session: _, parts, record, replaced }: &Started| -> Result<String, fmt::Error> {

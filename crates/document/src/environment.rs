@@ -6,17 +6,18 @@ use std::path::Path;
 
 use itertools::Itertools as _;
 use nonempty_collections::NEVec;
+use schemars::transform::Transform as _;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::value::{MapAccessDeserializer, SeqAccessDeserializer};
 use serde::de::{self, Error as _, IntoDeserializer as _, MapAccess, SeqAccess, Unexpected};
 use serde::{Deserialize, Deserializer};
 use serde_with::{DeserializeAs as _, MapPreventDuplicates, serde_as};
 use zirbana_types::{
-    By, Category, Domain, Duration, ExternallyTagged, Field, Host, HttpPath, Id, Key, Kind, Lifetime, Name, Owner, Part, ProcessReference, Refusal, Restart, Row, Secret, Subject, Tagged, Text, Thing,
-    Vendor, ZoneId, grouped, repeated,
+    By, Category, Domain, Duration, ExternallyTagged, Field, Host, HttpPath, Id, Key, Kind, Lifetime, Name, Owner, Part, ProcessReference, Refusal, Restart, Role, Row, Secret, Subject, Tagged, Text,
+    Thing, Vendor, ZoneId, grouped, repeated,
 };
 
-use crate::{App, Binary, Bucket, Capacity, Container, Daemon, Document, Member, Named, Process, Program, ROOT_KEY, Setting, UserName, Zone, duplicates, machine_key, shared, variable};
+use crate::{App, Binary, Bucket, Capacity, Container, Daemon, Document, Member, Named, Process, Program, ROOT_KEY, Request, Setting, UserName, Zone, duplicates, machine_key, shared, variable};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -53,10 +54,10 @@ pub enum Move {
 #[schemars(description = "An environment of the backend, holding what its writer stated, each field left out at its own default or at the one the \
     resolver derives.")]
 #[serde(deny_unknown_fields)]
-#[schemars(extend("x-zirbana" = { "builder": { "name": "environment", "module": "zirbana", "positional": ["id"] } }))]
+#[schemars(transform = Role::Builder { name: "environment", module: "zirbana", positional: vec!["id"] })]
 pub struct Environment {
     #[schemars(description = "Identity of this environment: `environment:` and the name its writer chose, which is never `local`.")]
-    #[schemars(extend("x-zirbana" = "identity"))]
+    #[schemars(transform = Role::Identity)]
     pub id: Id<{ Kind::Environment }>,
     #[schemars(description = "Zone its routes, its directory, and its mail answer under, where a route names no zone of its own.")]
     pub zone: Option<Zone> = None,
@@ -103,10 +104,10 @@ pub struct Environment {
 #[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
 #[schemars(description = "A machine of an environment, and what it runs on.")]
 #[serde(deny_unknown_fields)]
-#[schemars(extend("x-zirbana" = { "builder": { "name": "machine", "module": "zirbana", "positional": ["id", "capacity"] } }))]
+#[schemars(transform = Role::Builder { name: "machine", module: "zirbana", positional: vec!["id", "capacity"] })]
 pub struct Machine {
     #[schemars(description = "Identity of this machine: `machine:` and the name its writer chose.")]
-    #[schemars(extend("x-zirbana" = "identity"))]
+    #[schemars(transform = Role::Identity)]
     pub id: Id<{ Kind::Machine }>,
     #[schemars(description = "What it runs on: a server a vendor rents, or a machine a project owns.")]
     pub capacity: Capacity,
@@ -128,13 +129,13 @@ pub struct Ssh {
 #[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
 #[schemars(description = "An instance a writer names, for a part that needs its own values.")]
 #[serde(deny_unknown_fields)]
-#[schemars(extend("x-zirbana" = { "builder": { "name": "instance", "module": "zirbana", "positional": ["part", "id"] } }))]
+#[schemars(transform = Role::Builder { name: "instance", module: "zirbana", positional: vec!["part", "id"] })]
 pub struct Instance {
     #[schemars(description = "Part it runs, by the word of its request's builder.")]
-    #[schemars(extend("x-zirbana" = { "uncalled": "Request" }))]
+    #[schemars(transform = Role::Uncalled(&Request::schema_name()))]
     pub part: Part,
     #[schemars(description = "Identity of this instance: `instance:` and the name its writer chose, its part no part of it.")]
-    #[schemars(extend("x-zirbana" = "identity"))]
+    #[schemars(transform = Role::Identity)]
     pub id: Id<{ Kind::Instance }>,
     #[schemars(description = "Major version it holds or raises, the one place a writer names a version, which a hosted form serves where its \
         vendor serves it.")]
@@ -186,7 +187,7 @@ impl<'de> Deserialize<'de> for Serve {
 #[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
 #[schemars(description = "Where a thing of an environment runs, and how many copies run.")]
 #[serde(deny_unknown_fields)]
-#[schemars(extend("x-zirbana" = { "builder": { "name": "place", "module": "zirbana", "positional": ["thing"] } }))]
+#[schemars(transform = Role::Builder { name: "place", module: "zirbana", positional: vec!["thing"] })]
 pub struct Place {
     #[schemars(description = "What it places: a process of an app, a container, a daemon, an instance, or a part's builder passed uncalled for its \
         derived instance.")]
@@ -248,7 +249,7 @@ impl<'de> Tagged<'de> for On {
 #[schemars(description = "A host name and path under its environment's zone, or a zone of its own, that reach a process, a container, or the \
     directory.")]
 #[serde(deny_unknown_fields)]
-#[schemars(extend("x-zirbana" = { "builder": { "name": "route", "module": "zirbana", "positional": ["target"] } }))]
+#[schemars(transform = Role::Builder { name: "route", module: "zirbana", positional: vec!["target"] })]
 pub struct Route {
     #[schemars(description = "What it reaches, at that thing's `port`.")]
     #[serde_as(deserialize_as = "ExternallyTagged<Target>")]
@@ -278,7 +279,9 @@ impl JsonSchema for Target {
 
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         let (process, container) = (generator.subschema_for::<ProcessReference>(), generator.subschema_for::<Id<{ Kind::Container }>>());
-        json_schema!({ "anyOf": [process, container, { "type": "string", "const": "identity", "x-zirbana": { "uncalled": "Request" } }] })
+        let mut identity = json_schema!({ "type": "string", "const": "identity" });
+        Role::Uncalled(&Request::schema_name()).transform(&mut identity);
+        json_schema!({ "anyOf": [process, container, identity] })
     }
 }
 
@@ -305,13 +308,12 @@ impl<'de> Tagged<'de> for Target {
 #[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
 #[schemars(description = "Values of one app's plain settings in an environment.")]
 #[serde(deny_unknown_fields)]
-#[schemars(extend("x-zirbana" = { "builder": { "name": "set", "module": "zirbana", "positional": ["app", "values"] } }))]
+#[schemars(transform = Role::Builder { name: "set", module: "zirbana", positional: vec!["app", "values"] })]
 pub struct Set {
     #[schemars(description = "The app whose settings it sets.")]
     pub app: Id<{ Kind::App }>,
     #[schemars(description = "Text of each plain setting it sets, by the setting's key.")]
     #[serde_as(deserialize_as = "MapPreventDuplicates<_, Text>")]
-    #[schemars(with = "BTreeMap<String, String>")]
     pub values: BTreeMap<Key, String>,
 }
 

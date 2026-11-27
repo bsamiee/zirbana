@@ -7,7 +7,7 @@ use secrecy::{ExposeSecret as _, SecretString};
 use zirbana_catalog::{Member, Property, interface};
 use zirbana_document::DocumentError;
 use zirbana_planner::variables::{Connection, local_telemetry, outputs};
-use zirbana_types::{Category, Duration, Name, Refusal};
+use zirbana_types::{Category, Name, Refusal};
 
 use crate::document::decode;
 
@@ -19,7 +19,7 @@ fn loopback(ports: &[(u16, u16)]) -> BTreeMap<NonZero<u16>, NonZero<u16>> { port
 
 #[test]
 fn each_connection_gives_every_property_of_its_category_in_its_order() -> Result<(), Refusal> {
-    let (password, secret, app, retention) = (SecretString::from("q8Lr2VxT"), SecretString::from("e5Tg1NkV"), Name::try_new("shop")?, "36h".parse::<Duration>()?);
+    let (password, secret, app) = (SecretString::from("q8Lr2VxT"), SecretString::from("e5Tg1NkV"), Name::try_new("shop")?);
     let (postgres, valkey, seaweedfs) = (loopback(&[(5432, 50001), (6432, 50002)]), loopback(&[(6379, 50004)]), loopback(&[(8333, 50003)]));
     let prefix = Connection::Prefix { spelling: "shop_cache", password: &password };
     let connections = [
@@ -28,7 +28,7 @@ fn each_connection_gives_every_property_of_its_category_in_its_order() -> Result
         (Category::KeyValue, prefix, Member::Valkey, &valkey),
         (Category::ObjectStorage, Connection::Bucket { spelling: "shop-files", id: &password, secret: &secret }, Member::Seaweedfs, &seaweedfs),
         (Category::Queue, Connection::Queue { name: "shop_jobs", role: "shop_db", database: "shop_db", password: &password }, Member::Postgres, &postgres),
-        (Category::Stream, Connection::Stream { spelling: "shop_events", app: &app, retention, password: &password }, Member::Postgres, &postgres),
+        (Category::Stream, Connection::Stream { spelling: "shop_events", app: &app, password: &password }, Member::Postgres, &postgres),
     ];
     for (category, connection, member, ports) in connections {
         let given = outputs(connection, member, ports).map(|values| values.into_iter().map(|(property, _)| property).collect::<Vec<_>>());
@@ -39,7 +39,7 @@ fn each_connection_gives_every_property_of_its_category_in_its_order() -> Result
 
 #[test]
 fn each_connection_reaches_its_part_at_the_loopback_port_of_the_unit_it_names() -> Result<(), Refusal> {
-    let (password, secret, app, retention) = (SecretString::from("q8Lr2VxT"), SecretString::from("e5Tg1NkV"), Name::try_new("shop")?, "36h".parse::<Duration>()?);
+    let (password, secret, app) = (SecretString::from("q8Lr2VxT"), SecretString::from("e5Tg1NkV"), Name::try_new("shop")?);
     let (postgres, valkey, seaweedfs) = (loopback(&[(5432, 50001), (6432, 50002)]), loopback(&[(6379, 50004)]), loopback(&[(8333, 50003)]));
     let cases = [
         (
@@ -92,14 +92,13 @@ fn each_connection_reaches_its_part_at_the_loopback_port_of_the_unit_it_names() 
             vec![(Property::Store, "postgres"), (Property::Url, "postgresql://shop_mailer:q8Lr2VxT@127.0.0.1:50002/billing_db?sslmode=disable"), (Property::Name, "mail"), (Property::Tls, "false")],
         ),
         (
-            Connection::Stream { spelling: "shop_events", app: &app, retention, password: &password },
+            Connection::Stream { spelling: "shop_events", app: &app, password: &password },
             Member::Postgres,
             &postgres,
             vec![
                 (Property::Store, "postgres"),
                 (Property::Url, "postgresql://shop_events:q8Lr2VxT@127.0.0.1:50002/shop_events?sslmode=disable"),
                 (Property::Name, "shop_events"),
-                (Property::Retention, "36h"),
                 (Property::App, "shop"),
                 (Property::Tls, "false"),
             ],

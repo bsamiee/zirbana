@@ -12,7 +12,7 @@ use serde::{Deserialize, Deserializer};
 use serde_with::de::DeserializeAsWrap;
 use serde_with::{DeserializeFromStr, serde_as};
 
-use crate::{Duration, ExternallyTagged, Refusal, Rule, Tagged, Text};
+use crate::{Duration, ExternallyTagged, Refusal, Role, Rule, Tagged, Text};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -275,10 +275,10 @@ pub struct Keep<S = Option<Start>, R = Option<Restart>> {
 #[display(rename_all = "lowercase")]
 pub enum Lifetime {
     #[schemars(description = "Removed when it stops, or when its session's last connection closes.")]
-    #[schemars(extend("x-zirbana" = { "builder": { "name": "ephemeral", "module": "zirbana", "positional": [] } }))]
+    #[schemars(transform = Role::Builder { name: "ephemeral", module: "zirbana", positional: vec![] })]
     Ephemeral,
     #[schemars(description = "Removed once a time passes, which a stated condition renews.")]
-    #[schemars(extend("x-zirbana" = { "builder": { "name": "expiring", "module": "zirbana", "positional": ["time"] } }))]
+    #[schemars(transform = Role::Builder { name: "expiring", module: "zirbana", positional: vec!["time"] })]
     #[display("{}", Self::EXPIRING)]
     Expiring {
         #[schemars(description = "Time until it is removed.")]
@@ -287,7 +287,7 @@ pub enum Lifetime {
         renew: Option<Renew>,
     },
     #[schemars(description = "Removed by a stated act of a person alone.")]
-    #[schemars(extend("x-zirbana" = { "builder": { "name": "stable", "module": "zirbana", "positional": [] } }))]
+    #[schemars(transform = Role::Builder { name: "stable", module: "zirbana", positional: vec![] })]
     #[default]
     Stable,
 }

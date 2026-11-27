@@ -27,12 +27,12 @@ export function r2(bucket?: string): "cloudflare.r2" | {
 /**
  * A zone of Cloudflare, by its domain.
  *
- * @param name Identity of this zone: `zone:` and its domain.
+ * @param domain Identity of this zone: `zone:` and its domain.
  */
-export function zone(name: string): {
+export function zone(domain: string): {
     readonly "cloudflare.zone": CloudflareZone;
 } {
-    return _kernel.written({ "cloudflare.zone": { id: _kernel.named("zone", name, "zone") } });
+    return _kernel.written({ "cloudflare.zone": { id: _kernel.named("zone", domain, "zone") } });
 }
 
 export const cloudflare: { readonly r2: typeof r2; readonly zone: typeof zone } = { r2, zone };

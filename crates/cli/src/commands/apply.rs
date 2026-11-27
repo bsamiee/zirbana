@@ -80,7 +80,7 @@ pub(crate) async fn guested(document: &Document, host: &Host, needs: bool) -> Re
 }
 
 pub(crate) fn run(environment: &Name, parallel: Option<NonZero<usize>>, host: &Host) -> Result<(), EngineError> {
-    let (written, document) = emitted()?;
+    let (written, document) = emitted(&host.home.home)?;
     if named(&document, environment)?.is_some() {
         return Err(EngineError::Unplaced { environment: environment.clone() });
     }

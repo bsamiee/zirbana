@@ -8,6 +8,7 @@ mod bucket_lock_refuses_a_second_holder;
 mod docker_answers_at_the_named_version;
 mod docker_installs_on_linux;
 mod fixture_gives_each_test_a_database;
+mod floor_keeps_pace_with_a_held_snapshot;
 mod guest_starts_under_its_home;
 mod here;
 mod image_builds_over_grpc;

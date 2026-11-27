@@ -1,3 +1,5 @@
+// --- [COMPOSITION] ---------------------------------------------------------------------
+
 pub mod builders;
 pub mod resources;
-mod types;
+pub(crate) mod types;

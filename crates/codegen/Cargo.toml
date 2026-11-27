@@ -23,9 +23,5 @@ toml.workspace = true
 zirbana-catalog.workspace = true
 zirbana-types.workspace = true
 
-[dev-dependencies]
-proptest.workspace = true
-rstest.workspace = true
-
 [lints]
 workspace = true

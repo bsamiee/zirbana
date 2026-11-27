@@ -80,15 +80,21 @@
         "needs": {
           "description": "Each share of a part this app requests, under the key its code reads it by.",
           "type": "object",
-          "additionalProperties": {
-            "$ref": "#/$defs/Request"
+          "additionalProperties": false,
+          "patternProperties": {
+            "^[A-Za-z][A-Za-z0-9]*$": {
+              "$ref": "#/$defs/Request"
+            }
           }
         },
         "processes": {
           "description": "Each process this app runs, by its name, each of which its builder returns with a reference that a place row and a route print.",
           "type": "object",
-          "additionalProperties": {
-            "$ref": "#/$defs/Process"
+          "additionalProperties": false,
+          "patternProperties": {
+            "^(?!.{64})[a-z](?:-?[a-z0-9])*$": {
+              "$ref": "#/$defs/Process"
+            }
           },
           "x-zirbana": {
             "attach": "ProcessReference"
@@ -97,8 +103,11 @@
         "settings": {
           "description": "Each setting this app reads, under its key.",
           "type": "object",
-          "additionalProperties": {
-            "$ref": "#/$defs/Setting"
+          "additionalProperties": false,
+          "patternProperties": {
+            "^[A-Za-z][A-Za-z0-9]*$": {
+              "$ref": "#/$defs/Setting"
+            }
           }
         },
         "source": {
@@ -1325,7 +1334,10 @@
       "type": "string",
       "pattern": "^app:(?!pg$)(?!.{64})[a-z](?:-?[a-z0-9])*$",
       "x-zirbana": {
-        "kind": "app"
+        "kind": {
+          "part": "name",
+          "word": "app"
+        }
       }
     },
     "Id_container": {
@@ -1333,7 +1345,10 @@
       "type": "string",
       "pattern": "^container:(?!.{64})[a-z](?:-?[a-z0-9])*$",
       "x-zirbana": {
-        "kind": "container"
+        "kind": {
+          "part": "name",
+          "word": "container"
+        }
       }
     },
     "Id_daemon": {
@@ -1341,7 +1356,10 @@
       "type": "string",
       "pattern": "^daemon:(?!.{64})[a-z](?:-?[a-z0-9])*$",
       "x-zirbana": {
-        "kind": "daemon"
+        "kind": {
+          "part": "name",
+          "word": "daemon"
+        }
       }
     },
     "Id_environment": {
@@ -1349,7 +1367,10 @@
       "type": "string",
       "pattern": "^environment:(?!local$)(?!.{64})[a-z](?:-?[a-z0-9])*$",
       "x-zirbana": {
-        "kind": "environment"
+        "kind": {
+          "part": "name",
+          "word": "environment"
+        }
       }
     },
     "Id_instance": {
@@ -1357,7 +1378,10 @@
       "type": "string",
       "pattern": "^instance:(?!.{64})[a-z](?:-?[a-z0-9])*$",
       "x-zirbana": {
-        "kind": "instance"
+        "kind": {
+          "part": "name",
+          "word": "instance"
+        }
       }
     },
     "Id_machine": {
@@ -1365,7 +1389,10 @@
       "type": "string",
       "pattern": "^machine:(?!.{64})[a-z](?:-?[a-z0-9])*$",
       "x-zirbana": {
-        "kind": "machine"
+        "kind": {
+          "part": "name",
+          "word": "machine"
+        }
       }
     },
     "Identity": {
@@ -2227,7 +2254,7 @@
           }
         },
         {
-          "description": "A cache.",
+          "description": "Key prefix on the server every app's cache shares, its keys evicted at any time, and pub/sub on its channels.",
           "type": "string",
           "const": "cache",
           "x-zirbana": {
@@ -2476,8 +2503,11 @@
         "values": {
           "description": "Text of each plain setting it sets, by the setting's key.",
           "type": "object",
-          "additionalProperties": {
-            "type": "string"
+          "additionalProperties": false,
+          "patternProperties": {
+            "^[A-Za-z][A-Za-z0-9]*$": {
+              "type": "string"
+            }
           }
         }
       },
@@ -2791,7 +2821,10 @@
       "type": "string",
       "pattern": "^zone:(?!.{254})[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$",
       "x-zirbana": {
-        "kind": "zone"
+        "kind": {
+          "part": "domain",
+          "word": "zone"
+        }
       }
     }
   }

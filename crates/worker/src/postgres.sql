@@ -37,7 +37,7 @@ create table zirbana.queue (
 
 create table zirbana.job (
     id          uuid primary key,
-    queue       text not null references zirbana.queue on update cascade on delete cascade,
+    queue       text not null,
     message     json not null,
     headers     zirbana.headers not null default '{}',
     key         text,
@@ -52,7 +52,7 @@ create table zirbana.job (
 );
 
 create table zirbana.slot (
-    queue text not null references zirbana.queue on update cascade on delete cascade,
+    queue text not null,
     at    timestamptz not null,
     primary key (queue, at)
 );
@@ -62,7 +62,7 @@ create table zirbana.slot (
 create table zirbana.outbox (
     position   bigint generated always as identity,
     id         uuid primary key,
-    queue      text not null references zirbana.queue on update cascade,
+    queue      text not null,
     message    json not null,
     headers    zirbana.headers not null default '{}',
     key        text,
@@ -119,14 +119,14 @@ create table zirbana.event (
 
 create table zirbana.intake (
     id      uuid primary key,
-    stream  text not null references zirbana.queue on delete cascade,
+    stream  text not null,
     payload json not null,
     headers zirbana.headers not null default '{}',
     at      timestamptz not null
 );
 
 create table zirbana.head (
-    stream     text primary key references zirbana.queue on delete cascade,
+    stream     text primary key,
     number     int generated always as identity unique,
     next       bigint not null default 0,
     width      bigint not null default 200000,
@@ -145,7 +145,7 @@ create table zirbana.log (
 ) partition by range (stream, position);
 
 create table zirbana.reader (
-    stream   text not null references zirbana.queue on delete cascade,
+    stream   text not null,
     grp      text not null,
     position bigint not null,
     token    uuid,

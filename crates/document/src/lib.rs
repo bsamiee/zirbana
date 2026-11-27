@@ -9,7 +9,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_path_to_error::Error;
 use serde_with::DeserializeFromStr;
-use zirbana_types::{Name, Refusal, Rule, Subject, Vendor, read};
+use zirbana_types::{Fill, Name, Refusal, Role, Rule, Subject, Vendor, read};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -25,10 +25,10 @@ impl FromStr for Schema {
 #[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
 #[schemars(description = "One backend as its definition printed it, holding what its writer stated and nothing else.")]
 #[serde(deny_unknown_fields)]
-#[schemars(extend("x-zirbana" = { "builder": { "name": "backend", "module": "zirbana", "positional": ["backend"] } }))]
+#[schemars(transform = Role::Builder { name: "backend", module: "zirbana", positional: vec!["backend"] })]
 pub struct Document {
     #[schemars(description = "Release that printed this document.")]
-    #[schemars(with = "String", extend("x-zirbana" = { "fill": "version" }))]
+    #[schemars(with = "String", transform = Role::Fill(Fill::Version))]
     pub schema: Schema,
     #[schemars(description = "Name of the backend, which marks everything made for it.")]
     pub backend: Name,
@@ -90,7 +90,7 @@ mod slots;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use app::{App, Identity, Image, Named, Objects, Process, Queue, ROOT_KEY, Receive, Request, Setting, Source, Steady, Stream, folder, given, machine_key, shared, variable};
+pub use app::{App, Identity, Image, Named, Objects, Process, Queue, ROOT_KEY, Receive, Request, Setting, Source, Steady, Stream, fixture, folder, given, machine_key, shared, variable};
 pub use environment::{Environment, Instance, Machine, Move, On, Place, Route, Scheduling, Serve, Set, Ssh, Target, answered};
 pub use local::{Binary, CommandLine, Container, ContainerLogs, Daemon, Docker, DockerStart, Limits, Local, Logs, Program, UserName, WorkingDirectory};
 pub use slots::{Bucket, Capacity, Member, Network, Zone};

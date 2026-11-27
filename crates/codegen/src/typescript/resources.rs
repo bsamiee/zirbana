@@ -1,20 +1,30 @@
 use core::cmp::Reverse;
-use core::fmt;
-use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
-use std::{io, slice};
+use core::{fmt, iter, slice};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
+use std::path::{Component, Path, PathBuf};
 
 use genco::lang::js;
 use genco::quote;
 use genco::tokens::quoted;
-use heck::{AsLowerCamelCase, AsUpperCamelCase};
+use heck::AsLowerCamelCase;
 use jsonc_parser::ParseOptions;
 use serde::Deserialize;
-use serde_with::de::DeserializeAsWrap;
+use serde_json::Value;
 use serde_with::{OneOrMany, serde_as};
-use zirbana_types::{Category, Object};
+use zirbana_types::{Category, Strict};
 
-use crate::{App, CodegenError, Need, Read, Valued, header, records, valued};
+use crate::{App, ConfigError, Need, Read, Unplaced, Valued, header, record, records, valued};
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum Usage {
+    Files,
+    Exclude,
+}
+
+// --- [MODELS] --------------------------------------------------------------------------
 
 struct Field {
     name: String,
@@ -22,6 +32,104 @@ struct Field {
     read: js::Tokens,
     hidden: bool,
 }
+
+#[derive(Debug, Deserialize)]
+struct Options {
+    #[expect(clippy::option_option, reason = "A `rootDir` of `null` unsets the one an extended config states, where one left out keeps it")]
+    #[serde(default, rename = "rootDir", with = "serde_with::rust::double_option")]
+    root: Option<Option<String>>,
+}
+
+#[serde_as]
+#[derive(Default, Deserialize)]
+struct Stated {
+    #[serde_as(as = "Option<OneOrMany<_>>")]
+    extends: Option<Vec<String>>,
+    #[serde(rename = "compilerOptions")]
+    options: Option<Options>,
+    include: Option<Vec<String>>,
+    files: Option<Vec<String>>,
+    exclude: Option<Vec<String>>,
+}
+
+#[derive(Debug)]
+pub struct Config {
+    at: PathBuf,
+    extends: Vec<(String, Vec<PathBuf>)>,
+    options: Option<Options>,
+    include: Option<Vec<String>>,
+    files: Option<Vec<String>>,
+    exclude: Option<Vec<String>>,
+}
+
+impl Config {
+    pub fn projects(folder: &Path, names: impl IntoIterator<Item: AsRef<OsStr>>) -> impl Iterator<Item = PathBuf> {
+        let project = |entry: &OsStr| entry.as_encoded_bytes().starts_with(b"tsconfig") && Path::new(entry).extension() == Some(OsStr::new("json"));
+        names.into_iter().filter(move |entry| project(entry.as_ref())).map(move |entry| folder.join(entry.as_ref()))
+    }
+
+    pub fn read(at: PathBuf, text: &str) -> Result<Self, ConfigError> {
+        const JSONC: ParseOptions = ParseOptions {
+            allow_comments: true,
+            allow_trailing_commas: true,
+            allow_loose_object_property_names: false,
+            allow_missing_commas: false,
+            allow_single_quoted_strings: false,
+            allow_hexadecimal_numbers: false,
+            allow_unary_plus_numbers: false,
+            allow_bare_decimal_point_numbers: false,
+            allow_non_finite_numbers: false,
+            allow_extended_string_escapes: false,
+        };
+        let value = jsonc_parser::parse_to_serde_value::<Value>(text, &JSONC).map_err(|source| ConfigError::Text { config: at.clone(), source })?;
+        let stated = serde_path_to_error::deserialize::<_, Option<Stated>>(Strict(value));
+        let stated = stated.map_err(|source| ConfigError::Options { config: at.clone(), source })?;
+        let Stated { extends, options, include, files, exclude } = stated.unwrap_or_default();
+        let within = at.parent().unwrap_or_else(|| Path::new(""));
+        let normal = |path: PathBuf| path.normalize_lexically().map_err(|source| ConfigError::Above { config: at.clone(), path, source });
+        let json = |named: &Path| named.extension().is_some_and(|extension| extension == "json");
+        let module = |named: PathBuf| {
+            let file = match (named.file_name(), json(&named)) {
+                (Some(_), true) => Some(named.clone()),
+                (Some(_), false) => Some(named.with_added_extension("json")),
+                (None, _) => None,
+            };
+            iter::chain(file, [named.join("tsconfig.json")])
+        };
+        let resolved = |spelled: String| -> Result<(String, Vec<PathBuf>), ConfigError> {
+            let slashed = spelled.replace('\\', "/");
+            let parts = Path::new(&slashed).components().take(2).collect::<Vec<_>>();
+            let candidates = match &parts {
+                [] => Vec::new(),
+                [Component::Prefix(_) | Component::RootDir, ..] | [Component::CurDir | Component::ParentDir, _, ..] => {
+                    let named = normal(within.join(&slashed))?;
+                    let added = (!json(&named)).then_some(named.with_added_extension("json"));
+                    iter::chain([named], added).collect()
+                }
+                [Component::CurDir | Component::ParentDir] => module(normal(within.join(&slashed))?).collect(),
+                [Component::Normal(_), ..] => {
+                    let named = Path::new(&slashed);
+                    let packages = within.ancestors().filter(|ancestor| ancestor.file_name().is_none_or(|name| name != "node_modules"));
+                    let packages = packages.map(move |ancestor| normal(ancestor.join("node_modules").join(named))).collect::<Result<Vec<_>, _>>()?;
+                    packages.into_iter().flat_map(module).collect()
+                }
+            };
+            Ok((spelled, candidates))
+        };
+        let extends = extends.into_iter().flatten().map(resolved).collect::<Result<Vec<_>, _>>()?;
+        Ok(Self { at, extends, options, include, files, exclude })
+    }
+
+    pub fn extended(&self) -> impl Iterator<Item = &[PathBuf]> { self.extends.iter().map(|(_, candidates)| candidates.as_slice()) }
+}
+
+struct Project {
+    include: Option<Vec<PathBuf>>,
+    files: Option<Vec<PathBuf>>,
+    exclude: Option<Vec<PathBuf>>,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub fn written(app: &App) -> Result<String, fmt::Error> {
     const SEALED: &str = r#"const hiding = Object.defineProperty({}, "toJSON", {
@@ -95,18 +203,19 @@ const sealed = <const Open extends object, const Secret extends object>(open: Op
         });
         read.chain(addressed).collect()
     };
-    let needs = app.needs.iter().map(|(key, need)| (key.as_ref(), AsUpperCamelCase(need.category.to_string()).to_string(), fields(need))).collect::<Vec<_>>();
+    let needs = app.needs.iter().map(|(key, need)| (key.as_ref(), record(need), fields(need))).collect::<Vec<_>>();
     let settings = app.settings.iter().map(|(key, setting)| Field { name: key.to_string(), typed: quote!(string), read: quote!(text($(quoted(&setting.variable)))), hidden: setting.secret });
     let settings = settings.collect::<Vec<_>>();
     let reads = app.needs.values().flat_map(valued).map(|valued| valued.read).chain(settings.first().map(|_| Read::Text));
-    let reads = reads.map(|read| match read {
-        Read::Text => TEXT,
-        Read::Port => PORT,
-        Read::Word(_) => WORD,
-        Read::Flag => FLAG,
-    });
-    let helpers = reads.collect::<BTreeSet<_>>();
-    let helpers = [TEXT, PORT, WORD, FLAG].into_iter().filter(|helper| helpers.contains(helper));
+    let used = reads
+        .map(|read| match read {
+            Read::Text => TEXT,
+            Read::Port => PORT,
+            Read::Word(_) => WORD,
+            Read::Flag => FLAG,
+        })
+        .collect::<BTreeSet<_>>();
+    let helpers = [TEXT, PORT, WORD, FLAG].into_iter().filter(|helper| used.contains(helper));
     let hidden = needs.iter().flat_map(|(_, _, held)| held).chain(&settings).any(|field| field.hidden);
     let typed = needs.iter().map(|(key, interface, _)| quote!(readonly $(*key): $interface;)).chain(settings.iter().map(|field| quote!(readonly $(&field.name): $(&field.typed);)));
     let found = needs.iter().map(|(key, _, held)| (*key, literal(held.iter().map(|field| (field.name.as_str(), field.read.clone(), field.hidden)), false), false));
@@ -143,82 +252,105 @@ const sealed = <const Open extends object, const Secret extends object>(open: Op
     tokens.to_file_string()
 }
 
-#[serde_as]
-#[derive(Default, Deserialize)]
-struct Config {
-    #[serde_as(as = "OneOrMany<_>")]
-    #[serde(default)]
-    extends: Vec<String>,
-    #[serde_as(as = "Option<Object<Options>>")]
-    #[serde(rename = "compilerOptions")]
-    options: Option<Options>,
-}
-
-#[derive(Deserialize)]
-struct Options {
-    #[expect(clippy::option_option, reason = "TypeScript reads a `rootDir` of `null` as one unset over each extended config, apart from one left out")]
-    #[serde(default, rename = "rootDir", with = "serde_with::rust::double_option")]
-    root: Option<Option<String>>,
-}
-
-pub fn path(folder: &Path, names: impl IntoIterator<Item: AsRef<str>>, mut read: impl FnMut(&Path) -> io::Result<String>) -> Result<PathBuf, CodegenError> {
-    fn rooted(folder: &Path, config: &Path, text: &str, read: &mut impl FnMut(&Path) -> io::Result<String>, extending: &[PathBuf]) -> Result<Option<PathBuf>, CodegenError> {
-        const JSONC: ParseOptions = ParseOptions {
-            allow_comments: true,
-            allow_trailing_commas: true,
-            allow_loose_object_property_names: false,
-            allow_missing_commas: false,
-            allow_single_quoted_strings: false,
-            allow_hexadecimal_numbers: false,
-            allow_unary_plus_numbers: false,
-            allow_bare_decimal_point_numbers: false,
-            allow_non_finite_numbers: false,
-            allow_extended_string_escapes: false,
-        };
-        let parsed = jsonc_parser::parse_to_serde_value::<DeserializeAsWrap<Option<Config>, Option<Object<Config>>>>(text, &JSONC);
-        let Config { extends, options } = parsed.map_err(|source| CodegenError::Config { config: config.to_owned(), source })?.into_inner().unwrap_or_default();
-        let within = config.parent().unwrap_or(folder);
-        let normal = |path: PathBuf| path.normalize_lexically().map_err(|source| CodegenError::Above { config: config.to_owned(), path, source });
-        let extended = extends.iter().map(|extends| {
-            let slashed = extends.replace('\\', "/");
-            if !(Path::new(&slashed).is_absolute() || slashed.starts_with("./") || slashed.starts_with("../")) {
-                return Err(CodegenError::Package { config: config.to_owned(), extends: extends.clone() });
+pub fn path(folder: &Path, configs: &BTreeMap<PathBuf, Config>) -> Result<PathBuf, ConfigError> {
+    fn chained<'map>(config: &'map Config, configs: &'map BTreeMap<PathBuf, Config>, seen: &[&'map Path]) -> Result<Vec<&'map Config>, ConfigError> {
+        let bases = config.extends.iter().map(|(extends, candidates)| {
+            let unresolved = move || ConfigError::Unresolved { config: config.at.clone(), extends: extends.clone() };
+            let (at, extended) = candidates.iter().find_map(move |candidate| configs.get_key_value(candidate)).ok_or_else(unresolved)?;
+            if seen.contains(&at.as_path()) {
+                return Err(ConfigError::Unplaced { config: at.clone(), fault: Unplaced::Circular });
             }
-            let named = normal(within.join(&slashed))?;
-            let (base, extended) = match read(&named) {
-                Ok(extended) => (named, extended),
-                Err(missing) if missing.kind() == io::ErrorKind::NotFound && named.extension().is_none_or(|extension| extension != "json") => {
-                    let base = named.with_added_extension("json");
-                    let extended = read(&base).map_err(|source| CodegenError::Unread { config: base.clone(), source })?;
-                    (base, extended)
-                }
-                Err(source) => return Err(CodegenError::Unread { config: named, source }),
-            };
-            if extending.contains(&base) {
-                return Err(CodegenError::Circular { config: base });
-            }
-            rooted(folder, &base, &extended, read, &[extending, slice::from_ref(&base)].concat())
+            chained(extended, configs, &[seen, slice::from_ref(&at.as_path())].concat())
         });
-        let extended = extended.collect::<Result<Vec<_>, _>>()?;
-        match options.and_then(|options| options.root).map(|root| root.map(|root| root.replace('\\', "/"))) {
-            Some(Some(root)) => normal(root.strip_prefix("${configDir}").map_or_else(|| within.join(&root), |rest| folder.join(rest.trim_start_matches('/')))).map(Some),
-            Some(None) => Ok(Some(folder.to_owned())),
-            None => Ok(extended.into_iter().flatten().last()),
+        let bases = bases.collect::<Result<Vec<_>, _>>()?;
+        Ok(iter::chain(bases.into_iter().flatten(), [config]).collect())
+    }
+    fn matched(globs: &[&[u8]], file: &[&[u8]], mode: Usage) -> bool {
+        const PACKAGES: [&[u8]; 3] = [b"node_modules", b"bower_components", b"jspm_packages"];
+        let guarded = matches!(mode, Usage::Files);
+        let package = |part: &[u8]| guarded && PACKAGES.iter().any(move |listed| part.eq_ignore_ascii_case(listed));
+        let hidden = |part: &[u8]| guarded && part.first() == Some(&b'.');
+        match (globs, file) {
+            (_, []) => globs.iter().all(|glob| matches!(*glob, b"**")),
+            ([], [_, ..]) => !guarded,
+            ([b"**", rest @ ..], [part, tail @ ..]) => matched(rest, file, mode) || (!(hidden(part) || package(part)) && matched(globs, tail, mode)),
+            ([glob, rest @ ..], [part, tail @ ..]) if !glob.iter().any(|byte| b"*?".contains(byte)) => glob == part && matched(rest, tail, mode),
+            ([glob, rest @ ..], [part, tail @ ..]) => {
+                let starred = matches!(glob.first(), Some(b'*' | b'?'));
+                !(package(part) || (starred && hidden(part))) && fitted(glob, part) && matched(rest, tail, mode)
+            }
         }
     }
-    let folder = &folder.normalize_lexically().map_err(|source| CodegenError::Above { config: folder.to_owned(), path: folder.to_owned(), source })?;
-    let configs = names
-        .into_iter()
-        .filter(|name| name.as_ref().starts_with("tsconfig") && Path::new(name.as_ref()).extension().is_some_and(|extension| extension == "json"))
-        .map(|name| folder.join(name.as_ref()));
-    let roots = configs.collect::<BTreeSet<_>>().into_iter().map(|config| {
-        let text = read(&config).map_err(|source| CodegenError::Unread { config: config.clone(), source })?;
-        Ok((rooted(folder, &config, &text, &mut read, slice::from_ref(&config))?.unwrap_or_else(|| folder.to_owned()), config))
+    fn fitted(glob: &[u8], part: &[u8]) -> bool {
+        match (glob, part) {
+            ([], []) => true,
+            ([b'*', rest @ ..], _) => fitted(rest, part) || matches!(part, [_, after @ ..] if fitted(glob, after)),
+            ([b'?', rest @ ..], [_, after @ ..]) => {
+                let continued = after.iter().take_while(|byte| **byte & 0b1100_0000 == 0b1000_0000).count();
+                fitted(rest, after.get(continued..).unwrap_or_default())
+            }
+            ([wanted, rest @ ..], [found, after @ ..]) => wanted == found && fitted(rest, after),
+            ([_, ..], []) | ([], [_, ..]) => false,
+        }
+    }
+    fn parts(path: &Path) -> Vec<&[u8]> { path.components().map(|component| component.as_os_str().as_encoded_bytes()).collect() }
+    let normal = folder.normalize_lexically().map_err(|source| ConfigError::Above { config: folder.to_owned(), path: folder.to_owned(), source })?;
+    let file = |root: &Path| root.join("zirbana/resources.ts");
+    let fits = |pattern: &Path, target: &Path, usage: Usage| {
+        let components = parts(pattern);
+        let implicit = components.last().is_some_and(|last| !last.iter().any(|byte| b".*?".contains(byte)));
+        let spread: &[&[u8]] = if implicit { &[b"**", b"*"] } else { &[] };
+        match (&components, usage) {
+            ([.., b"**"], Usage::Files) => false,
+            ([..], Usage::Files | Usage::Exclude) => matched(&[components.as_slice(), spread].concat(), &parts(target), usage),
+        }
+    };
+    let everything = [normal.join("**/*")];
+    let holds = |project: &Project, target: &Path| {
+        let include: &[PathBuf] = match (&project.include, &project.files) {
+            (Some(stated), _) => stated,
+            (None, Some(_)) => &[],
+            (None, None) => &everything,
+        };
+        let listed = project.files.iter().flatten().any(move |stated| stated == target);
+        let included = include.iter().any(move |pattern| fits(pattern, target, Usage::Files));
+        listed || (included && !project.exclude.iter().flatten().any(move |pattern| fits(pattern, target, Usage::Exclude)))
+    };
+    let names = configs.keys().filter(|config| config.parent() == Some(folder)).filter_map(|config| config.file_name());
+    let projects = Config::projects(folder, names).filter_map(|config| configs.get_key_value(&config)).map(|(at, config)| {
+        let chain = chained(config, configs, &[at.as_path()])?;
+        let resolved = |declared: &Config, spelled: &String| {
+            let spelled = spelled.replace('\\', "/");
+            let within = declared.at.parent().unwrap_or(&normal);
+            let configured = spelled.strip_prefix("${configDir}").map(|rest| normal.join(rest.trim_start_matches('/')));
+            let path = configured.unwrap_or_else(move || within.join(&spelled));
+            path.normalize_lexically().map_err(|source| ConfigError::Above { config: declared.at.clone(), path, source })
+        };
+        let last = |field: fn(&Config) -> Option<&Vec<String>>| {
+            let stated = chain.iter().rev().find_map(|declared| field(declared).map(move |items| (declared, items)));
+            stated.map(|(declared, items)| items.iter().map(move |spelled| resolved(declared, spelled)).collect::<Result<Vec<_>, _>>()).transpose()
+        };
+        let root = chain.iter().rev().find_map(|declared| Some((declared, declared.options.as_ref()?.root.as_ref()?)));
+        let root = root.and_then(|(declared, stated)| stated.as_ref().map(move |spelled| resolved(declared, spelled))).transpose()?;
+        let include = last(|stated| stated.include.as_ref())?;
+        let files = last(|stated| stated.files.as_ref())?;
+        let exclude = last(|stated| stated.exclude.as_ref())?;
+        Ok((at, root.unwrap_or_else(|| normal.clone()), Project { include, files, exclude }))
     });
-    let roots = roots.collect::<Result<Vec<_>, CodegenError>>()?;
-    let place = roots.iter().map(|(root, _)| root).filter(|root| root.starts_with(folder)).min_by_key(|root| Reverse(root.components().count())).map_or(folder.as_path(), PathBuf::as_path);
-    match roots.iter().find(|(root, _)| !place.starts_with(root)) {
-        Some((root, config)) => Err(CodegenError::Roots { config: config.clone(), root: root.clone(), place: place.to_owned() }),
-        None => Ok(place.join("zirbana/resources.ts")),
+    let projects = projects.collect::<Result<Vec<_>, ConfigError>>()?;
+    let entered = |project: &Project, root: &Path| {
+        let single = |entry: &&PathBuf| {
+            let wild = entry.as_os_str().as_encoded_bytes().iter().any(|byte| b"*?".contains(byte));
+            entry.file_name().is_some_and(|name| name.as_encoded_bytes().contains(&b'.')) && !wild
+        };
+        iter::chain(project.files.iter().flatten(), project.include.iter().flatten().filter(single)).any(move |entry| entry.starts_with(root))
+    };
+    let counts = |root: &Path, project: &Project| root.starts_with(&normal) && (holds(project, &file(root)) || entered(project, root));
+    let counted = projects.iter().filter(|(_, root, project)| counts(root, project)).map(|(_, root, _)| root);
+    let place = counted.min_by_key(|root| Reverse(root.components().count())).unwrap_or(&normal);
+    let refused = projects.iter().find(|(_, root, project)| (counts(root, project) || holds(project, &file(place))) && !place.starts_with(root));
+    match refused {
+        Some((config, root, _)) => Err(ConfigError::Roots { config: (*config).clone(), root: root.clone(), place: place.clone() }),
+        None => Ok(file(place)),
     }
 }

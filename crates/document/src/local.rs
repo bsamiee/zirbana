@@ -9,7 +9,7 @@ use serde::de::{Error as _, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_with::de::DeserializeAsWrap;
 use serde_with::{DeserializeAs, DeserializeFromStr, MapPreventDuplicates, SetPreventDuplicates, serde_as};
-use zirbana_types::{Command, Id, Keep, Kind, Lifetime, Refusal, Rule, Scope, Size, Text, VariableName};
+use zirbana_types::{Command, Id, Keep, Kind, Lifetime, Refusal, Role, Rule, Scope, Size, Text, VariableName};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -52,11 +52,11 @@ pub struct Docker {
 #[schemars(description = "A Docker container for any purpose, with a lifetime.")]
 #[serde(deny_unknown_fields, bound(deserialize = "K: Deserialize<'de> + Default, O: Default, I: From<Reference>"))]
 #[schemars(rename = "Container", bound = "K: JsonSchema + Default")]
-#[schemars(extend("x-zirbana" = { "builder": { "name": "container", "module": "zirbana", "positional": ["id"] } }))]
+#[schemars(transform = Role::Builder { name: "container", module: "zirbana", positional: vec!["id"] })]
 #[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, so every instance evaluates it alike")]
 pub struct Container<K = Keep, O = (), I = Reference> {
     #[schemars(description = "Identity of this container: `container:` and the name its writer chose.")]
-    #[schemars(extend("x-zirbana" = "identity"))]
+    #[schemars(transform = Role::Identity)]
     pub id: Id<{ Kind::Container }>,
     #[schemars(description = "Image it runs.")]
     #[schemars(with = "String")]
@@ -103,11 +103,11 @@ pub struct ContainerLogs {
 #[schemars(description = "A program the supervisor of its host runs directly: launchd on a Mac, systemd on Linux.")]
 #[serde(deny_unknown_fields, bound(deserialize = "K: Deserialize<'de> + Default, S: Deserialize<'de> + Default, O: Default"))]
 #[schemars(rename = "Daemon", bound = "K: JsonSchema + Default, S: JsonSchema + Default")]
-#[schemars(extend("x-zirbana" = { "builder": { "name": "daemon", "module": "zirbana", "positional": ["id"] } }))]
+#[schemars(transform = Role::Builder { name: "daemon", module: "zirbana", positional: vec!["id"] })]
 #[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, so every instance evaluates it alike")]
 pub struct Daemon<K = Keep, S = Option<Scope>, O = ()> {
     #[schemars(description = "Identity of this daemon: `daemon:` and the name its writer chose.")]
-    #[schemars(extend("x-zirbana" = "identity"))]
+    #[schemars(transform = Role::Identity)]
     pub id: Id<{ Kind::Daemon }>,
     #[schemars(description = "Program and its arguments.")]
     #[schemars(with = "Vec<String>", length(min = 1))]
@@ -248,7 +248,7 @@ pub enum Binary {
     #[default]
     Present,
     #[schemars(description = "A file the engine uploads, by its path.")]
-    #[schemars(extend("x-zirbana" = { "builder": { "name": "file", "module": "zirbana", "positional": ["file"] } }))]
+    #[schemars(transform = Role::Builder { name: "file", module: "zirbana", positional: vec!["file"] })]
     File(#[serde_as(deserialize_as = "Text")] String),
 }
 

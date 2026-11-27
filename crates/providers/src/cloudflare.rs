@@ -1,6 +1,6 @@
 use schemars::JsonSchema;
 use serde::Deserialize;
-use zirbana_types::ZoneId;
+use zirbana_types::{Role, ZoneId};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -14,7 +14,7 @@ pub const CREDENTIAL: &[&[&str]] = &[&[TOKEN]];
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "CloudflareZone", description = "A zone of Cloudflare by its domain, in the one account its token reaches, refused at planning where Cloudflare's grammar refuses that domain.")]
 pub struct Zone {
-    #[schemars(description = "Identity of this zone: `zone:` and its domain.", extend("x-zirbana" = "identity"))]
+    #[schemars(description = "Identity of this zone: `zone:` and its domain.", transform = Role::Identity)]
     pub id: ZoneId,
 }
 

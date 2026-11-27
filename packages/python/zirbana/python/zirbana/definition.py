@@ -3,7 +3,6 @@ import os
 import sys
 import types
 from pathlib import Path
-
 from zirbana import _kernel
 
 if __name__ == "__main__":

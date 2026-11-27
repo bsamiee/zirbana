@@ -604,7 +604,7 @@ Edges:
 - `kube-core` holds `k8s-openapi` apart from `kube-client` the same way, and Omicron holds sled-agent's types apart from its client
 - `drivers` alone names `bollard` and `russh`, beside the trials of `live-tests`
 - `codegen` reads the description for builders and one record per app for each app's file, naming `catalog` for `Member` and `Property`
-- `xtask` derives the description through `codegen`, `document`, which names each crate owning option types, and `types`, and no crate names `xtask`
+- `xtask` derives the description through `codegen`, `document`, which names each crate owning option types, and `types`, and no crate but `tests` names `xtask`
 - No worker crate uses an engine crate or the reverse, `tests` can use both, and `live-tests` alone uses a worker crate with `drivers`
 - `drivers` is named by `zirbana-cli` and `live-tests` alone, so a judgment `tests` checks sits in `planner`
 - Work schema's script and version are files of `worker`, `postgres.sql` and `postgres.version`, and `catalog` includes both by path with no crate edge

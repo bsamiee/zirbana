@@ -1,5 +1,6 @@
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use itertools::Itertools as _;
 use nonempty_collections::NEBTreeSet;
@@ -7,7 +8,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::identity::reserved;
-use crate::{Domain, HttpPath, Id, Key, Kind, Name, Owner, Part, ProcessReference, Registry, Supervisor, Thing, ZoneId};
+use crate::{Domain, HttpPath, Id, Key, Kind, Name, Owner, Part, ProcessReference, Registry, Role, Supervisor, Thing, ZoneId};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -46,12 +47,12 @@ pub enum Vendor {
     #[schemars(description = "Cloudflare R2, for object storage.")]
     #[serde(rename = "cloudflare.r2")]
     #[display("cloudflare.r2")]
-    #[schemars(extend("x-zirbana" = { "builder": { "name": "r2", "module": "zirbana/cloudflare", "positional": [] } }))]
+    #[schemars(transform = Role::Builder { name: "r2", module: "zirbana/cloudflare", positional: vec![] })]
     Cloudflare,
     #[schemars(description = "A Doppler project named for the backend, for the secret store, whose config each environment's name names.")]
     #[serde(rename = "doppler.project")]
     #[display("doppler.project")]
-    #[schemars(extend("x-zirbana" = { "builder": { "name": "project", "module": "zirbana/doppler", "positional": [] } }))]
+    #[schemars(transform = Role::Builder { name: "project", module: "zirbana/doppler", positional: vec![] })]
     Doppler,
 }
 
@@ -162,6 +163,8 @@ pub enum Subject {
     Process(ProcessReference),
     #[display("port `{_0}`")]
     Port(NonZero<u16>),
+    #[display("folder `{}`", _0.display())]
+    Folder(PathBuf),
     #[display("program `{_0}`")]
     Program(String),
     #[display("image `{_0}`")]

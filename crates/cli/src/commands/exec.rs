@@ -23,7 +23,7 @@ use tokio::process::Command;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::sync::CancellationToken;
 use zirbana_catalog::interface;
-use zirbana_document::{Named, Queue, Receive, Request, Setting, Stream, given, variable};
+use zirbana_document::{Named, Queue, Receive, Request, Setting, given, variable};
 use zirbana_planner::PlanError;
 use zirbana_planner::plan::unheld;
 use zirbana_planner::variables::{Connection, local_telemetry, outputs};
@@ -78,7 +78,7 @@ pub(crate) fn run(app: &Name, command: &[OsString], host: &Host) -> Result<u8, E
     }
     let failed = |operation: Operation| move |source| EngineError::Io { operation, source };
     let [program, arguments @ ..] = command else { return Err(failed(Operation::Run)(ErrorKind::InvalidInput.into())) };
-    let (written, document) = emitted()?;
+    let (written, document) = emitted(&host.home.home)?;
     let apps = || document.apps.iter().map(|held| held.id.name.clone()).collect();
     let app = document.apps.iter().find(|held| held.id.name == *app).ok_or_else(|| EngineError::Stranger { app: app.clone(), held: apps() })?;
     let caller = env::vars_os().filter_map(|(name, _)| name.to_str().map(str::to_owned)).collect::<BTreeSet<_>>();
@@ -155,7 +155,7 @@ pub(crate) fn run(app: &Name, command: &[OsString], host: &Host) -> Result<u8, E
                     Some(Share::Key { id, secret }) => Some(Connection::Bucket { spelling: &spelling, id, secret }),
                     Some(Share::Login { password: _ } | Share::Migrated { password: _, migrator: _ }) | None => None,
                 },
-                Request::Stream(Stream { retention }) => login(&spelling).map(|password| Connection::Stream { spelling: &spelling, app: &app.id.name, retention: *retention, password }),
+                Request::Stream(_) => login(&spelling).map(|password| Connection::Stream { spelling: &spelling, app: &app.id.name, password }),
                 Request::Queue(_) | Request::Receive(_) => queued.as_ref().and_then(|(database, role, name)| Some(Connection::Queue { name, role, database, password: login(role)? })),
                 Request::Identity(_) => None,
             };

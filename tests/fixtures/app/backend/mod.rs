@@ -2,7 +2,7 @@
 //! What app `portfolio` requested in its declaration, read from the variables the engine sets.
 #![allow(dead_code, reason = "an app reads the part of its requests it uses")]
 
-use std::{env, error, fmt};
+use std::{env, error, fmt, num::NonZero};
 
 /// What app `portfolio` requested, one field per key of its `needs` and per setting.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,7 +14,7 @@ pub struct Resources {}
 ///
 /// [`Unset`] names every variable missing or malformed.
 pub fn resources() -> Result<Resources, Unset> {
-    let read = Read { lookup: |name: &str| env::var(name), faults: Vec::new() };
+    let read = Read { lookup: &|name: &str| env::var(name), faults: Vec::new() };
     let found = Resources {};
     read.done(found)
 }
@@ -37,17 +37,61 @@ impl fmt::Debug for Unset {
 
 impl error::Error for Unset {}
 
+/// A key's request in its document form, which a fixture of crate `zirbana` starts, and its record's `read`.
+pub type Fixture<R> = (&'static str, fn(&dyn Fn(&str) -> Option<String>) -> Result<R, Unset>);
+
 /// A lookup of each value by its name, and each value it lacks or holds malformed.
-struct Read<L> {
-    lookup: L,
+struct Read<'lookup> {
+    lookup: &'lookup dyn Fn(&str) -> Result<String, env::VarError>,
     faults: Vec<String>,
 }
 
-impl<L: Fn(&str) -> Result<String, env::VarError>> Read<L> {
+impl Read<'_> {
+    fn held(&mut self, prefix: &str, name: &str) -> (String, Option<String>) {
+        let name = format!("{prefix}{name}");
+        let fault = match (self.lookup)(&name) {
+            Ok(held) => return (name, Some(held)),
+            Err(env::VarError::NotPresent) => format!("{name} is not set"),
+            Err(env::VarError::NotUnicode(held)) => format!("{name} holds \"{}\", not UTF-8 text", held.display()),
+        };
+        self.faults.push(fault);
+        (name, None)
+    }
+
+    fn text(&mut self, prefix: &str, name: &str) -> String {
+        self.held(prefix, name).1.unwrap_or_default()
+    }
+
+    fn port(&mut self, prefix: &str, name: &str) -> NonZero<u16> {
+        let (name, held) = self.held(prefix, name);
+        let port = held.as_deref().filter(|text| !text.starts_with(['0', '+'])).and_then(|text| text.parse().ok());
+        if let (Some(text), None) = (&held, port) {
+            self.faults.push(format!("{name} holds {text:?}, not a port from 1 to 65535"));
+        }
+        port.unwrap_or(NonZero::<u16>::MIN)
+    }
+
+    fn word<Word: Default + fmt::Display>(&mut self, prefix: &str, name: &str) -> Word {
+        let (name, held) = self.held(prefix, name);
+        let word = Word::default();
+        if let Some(text) = held.filter(|text| *text != word.to_string()) {
+            self.faults.push(format!("{name} holds {text:?}, not \"{word}\""));
+        }
+        word
+    }
+
+    fn flag(&mut self, prefix: &str, name: &str) -> bool {
+        let (name, held) = self.held(prefix, name);
+        if let Some(text) = held.as_ref().filter(|text| *text != "true" && *text != "false") {
+            self.faults.push(format!("{name} holds {text:?}, not true or false"));
+        }
+        held.is_some_and(|text| text == "true")
+    }
+
     fn done<T>(self, found: T) -> Result<T, Unset> {
         if self.faults.is_empty() { Ok(found) } else { Err(Unset(self.faults)) }
     }
 }
 
-/// Each key's request in its document form, which a fixture of crate `zirbana` starts.
+/// One `Fixture` per key of `needs`.
 pub mod fixtures {}

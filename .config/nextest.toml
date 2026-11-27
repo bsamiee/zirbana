@@ -117,6 +117,12 @@ success-output = "immediate"                               # The first case writ
 filter         = "test(/^ssh_reaches_docker_on_a_machine::/)"
 success-output = "immediate" # The cases write the times of a connection, an exec channel, and a ping over `dial-stdio`
 
+[[profile.live.overrides]]
+filter           = "test(/^floor_keeps_pace_with_a_held_snapshot::/)"
+slow-timeout     = { period = "120s", terminate-after = 10 } # Each rate runs two arms of 160 s on one machine after the member image's pull or build
+success-output   = "immediate"                               # The case writes each arm's pgbench output and its completions, backlog, floor lag, and jobs below the floor every 10 s
+threads-required = "num-test-threads"                        # Each rate runs alone, so the arms of one rate never load the machine the other rate measures
+
 [test-groups]
 image = { max-threads = 1 } # The cases of the PostgreSQL image's extensions and of its digest build one image each and share its tag, so none of them overlaps another, and one build runs at a time, an app's among them
 sweep = { max-threads = 1 } # A sweep of `tend` reads every object of every session on this Docker, both cases of a session outliving its caller hold their runner's one label, and the parts `up` starts hold a session label no session process holds, so none of them overlaps another

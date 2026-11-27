@@ -2,14 +2,10 @@
 
 from collections.abc import Callable, Mapping, Sequence
 from typing import Literal, NewType, NotRequired, ReadOnly, TypedDict, cast, overload
-import zirbana._generated.backblaze as backblaze
-import zirbana._generated.cloudflare as cloudflare
-import zirbana._generated.digitalocean as digitalocean
-import zirbana._generated.doppler as doppler
-import zirbana._generated.tailscale as tailscale
-import zirbana._kernel as _kernel
+from zirbana import _kernel
+from zirbana._generated import backblaze, cloudflare, digitalocean, doppler, tailscale
 
-__all__ = ["App", "AppId", "Attempts", "BackblazeB2", "Base", "BaseDotnet", "BaseNode", "BasePython", "BaseRust", "Binary", "BinaryFile", "Bucket", "BucketBackblazeB2", "BucketCloudflareR2", "Capacity", "CapacityDigitaloceanServer", "CapacitySsh", "CloudflareR2", "CloudflareZone", "Container", "ContainerId", "ContainerLogs", "Crate", "Daemon", "DaemonId", "Days", "DigitaloceanServer", "Docker", "DockerStart", "Document", "Dotnet", "Duration", "Environment", "EnvironmentId", "ExecProbe", "Files", "Form", "Http", "HttpProbe", "Identity", "Image", "Instance", "InstanceId", "InstanceServesItemQueue", "Keep", "Lifetime", "LifetimeExpiring", "LifetimeExpiringFields", "Limits", "Local", "Logs", "Machine", "MachineId", "Member", "Move", "Objects", "Package", "Part", "Place", "Postgres", "Process", "ProcessReference", "Queue", "Ready", "Receive", "ReceiveQueue", "Renew", "Request", "RequestBucket", "RequestIdentity", "RequestPostgres", "RequestQueue", "RequestReceive", "RequestStream", "Restart", "Route", "Scheduling", "Scope", "Set", "Setting", "SettingSetting", "Signal", "Size", "Source", "SourceFiles", "SourceImage", "Ssh", "Start", "Steady", "Stop", "Stream", "Structure", "TcpProbe", "UserName", "WorkingDirectory", "app", "backblaze", "backend", "bucket", "cache", "cloudflare", "container", "daemon", "digitalocean", "doppler", "dotnet", "environment", "ephemeral", "expiring", "file", "files", "identity", "image", "instance", "kv", "machine", "node", "place", "postgres", "python", "queue", "receive", "route", "rust", "rustfs", "secret", "set", "setting", "ssh", "stable", "stream", "tailscale"]
+__all__ = ["App", "AppId", "AppProcesses", "Attempts", "BackblazeB2", "Base", "BaseDotnet", "BaseNode", "BasePython", "BaseRust", "Binary", "BinaryFile", "Bucket", "BucketBackblazeB2", "BucketCloudflareR2", "Capacity", "CapacityDigitaloceanServer", "CapacitySsh", "CloudflareR2", "CloudflareZone", "Container", "ContainerId", "ContainerLogs", "Crate", "Daemon", "DaemonId", "Days", "DigitaloceanServer", "Docker", "DockerStart", "Document", "Dotnet", "Duration", "Environment", "EnvironmentId", "ExecProbe", "Files", "Form", "Http", "HttpProbe", "Identity", "Image", "Instance", "InstanceId", "InstanceServesItemQueue", "Keep", "Lifetime", "LifetimeExpiring", "LifetimeExpiringFields", "Limits", "Local", "Logs", "Machine", "MachineId", "Member", "Move", "Objects", "Package", "Part", "Place", "Postgres", "Process", "ProcessReference", "Queue", "QueueName", "Ready", "Receive", "ReceiveQueue", "Renew", "Request", "RequestBucket", "RequestIdentity", "RequestPostgres", "RequestQueue", "RequestQueueName", "RequestReceive", "RequestStream", "Restart", "Route", "Scheduling", "Scope", "Set", "Setting", "SettingSetting", "Signal", "Size", "Source", "SourceFiles", "SourceImage", "Ssh", "Start", "Steady", "Stop", "Stream", "Structure", "TcpProbe", "UserName", "WorkingDirectory", "app", "backblaze", "backend", "bucket", "cache", "cloudflare", "container", "daemon", "digitalocean", "doppler", "dotnet", "environment", "ephemeral", "expiring", "file", "files", "identity", "image", "instance", "kv", "machine", "node", "place", "postgres", "python", "queue", "receive", "route", "rust", "rustfs", "secret", "set", "setting", "ssh", "stable", "stream", "tailscale"]
 
 AppId = NewType("AppId", str)
 
@@ -335,7 +331,7 @@ class Instance(TypedDict):
 class InstanceServesItemQueue(TypedDict):
     """A queue the backend owns, as `needs` prints it."""
 
-    queue: Queue
+    queue: ReadOnly[QueueName]
 
 class Keep(TypedDict):
     """How a daemon or a container is kept: when it starts and starts again, how many starts its supervisor tries, when it counts as ready, and how it stops."""
@@ -351,7 +347,7 @@ class Keep(TypedDict):
     stop: NotRequired[Stop | None]
     """How it is stopped."""
 
-type Lifetime = Literal["ephemeral"] | LifetimeExpiring | Literal["stable"]
+type Lifetime = Literal["ephemeral", "stable"] | LifetimeExpiring
 """When a container stops existing."""
 
 class LifetimeExpiring(TypedDict):
@@ -484,10 +480,13 @@ class Queue(TypedDict):
 
     database: NotRequired[str | Request | None]
     """The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that request's value and prints as its key: a private queue's alone, since a named queue's receiver states its own."""
-    name: NotRequired[str | None]
+    name: NotRequired[ReadOnly[str | None]]
     """Name of the queue, under which the backend owns it."""
     retention: NotRequired[Duration | None]
     """How long finished and dead work is kept: 7 days unless stated."""
+
+class QueueName(Queue):
+    name: ReadOnly[str]
 
 type Ready = Literal["notify"] | HttpProbe | TcpProbe | ExecProbe
 """When a started thing counts as ready: on the word of systemd's notify protocol, or once a probe answers."""
@@ -503,12 +502,12 @@ class Receive(TypedDict):
 class ReceiveQueue(TypedDict):
     """The queue, as `needs` prints its value."""
 
-    queue: Queue
+    queue: ReadOnly[QueueName]
 
 type Renew = Literal["activity"]
 """What renews an expiring container's time."""
 
-type Request = RequestPostgres | RequestBucket | Literal["cache", "kv"] | RequestStream | RequestQueue | RequestReceive | RequestIdentity | Literal["queue"]
+type Request = RequestPostgres | RequestBucket | Literal["cache", "kv", "queue"] | RequestStream | RequestQueue | RequestReceive | RequestIdentity
 """A share of a part an app requests: unnamed, it is private to its app, and a named queue belongs to the backend."""
 
 class RequestPostgres(TypedDict):
@@ -529,7 +528,7 @@ class RequestStream(TypedDict):
 class RequestQueue(TypedDict):
     """A queue, which the backend owns where it states a name and every app that passes it sends to, and its app alone holds and receives otherwise."""
 
-    queue: Queue
+    queue: ReadOnly[Queue]
 
 class RequestReceive(TypedDict):
     """A queue the backend owns, which this app alone receives and works, every other app naming it sending to it."""
@@ -856,7 +855,7 @@ def place(thing: Process | Container | Daemon | Instance | Callable[..., Request
         on: Where it runs, a hard constraint: a machine of its environment, a list of them, or a hosted form of the thing's category, every machine of its environment unless stated.
         replicas: How many copies run in all, a stateful instance's primary and its standbys: one on each machine `on` counts unless stated.
     """
-    return _kernel.written({"thing": cast(ProcessReference | ContainerId | DaemonId | InstanceId | Part, _kernel.among(thing, (("container", "id", ()), ("daemon", "id", ()), ("instance", "id", ())), True, ((postgres, "postgres"), (bucket, "bucket"), (cache, "cache"), (kv, "kv"), (stream, "stream"), (identity, "identity")))), "on": None if on is None else cast(MachineId | Sequence[MachineId] | Form, _kernel.among(on, (("machine", "id", ()),), False)), "replicas": replicas})
+    return _kernel.written({"thing": cast(ProcessReference | ContainerId | DaemonId | InstanceId | Part, _kernel.among(thing, (("container", "id", ()), ("daemon", "id", ()), ("instance", "id", ())), True, ((postgres, "postgres"), (bucket, "bucket"), (cache, "cache"), (kv, "kv"), (stream, "stream"), (identity, "identity")))), "on": None if on is None else cast(MachineId | Sequence[MachineId] | Form, _kernel.among(on, (("machine", "id", ()), ("machine", "id", ())), False)), "replicas": replicas})
 
 def postgres(*, extensions: Sequence[str] | None = None, structure: str | Structure | None = None) -> RequestPostgres:
     """A PostgreSQL database.
@@ -879,7 +878,7 @@ def bucket(*, cors: Sequence[str] | None = None, expire: Days | None = None, pub
     return _kernel.written({"bucket": {"cors": cors, "expire": expire, "public": public, "versions": versions}})
 
 def cache() -> Literal["cache"]:
-    """A cache."""
+    """Key prefix on the server every app's cache shares, its keys evicted at any time, and pub/sub on its channels."""
     return "cache"
 
 def kv() -> Literal["kv"]:
@@ -894,11 +893,14 @@ def stream(*, retention: Duration | None = None) -> RequestStream:
     """
     return _kernel.written({"stream": {"retention": retention}})
 
+class RequestQueueName(RequestQueue):
+    queue: ReadOnly[QueueName]
+
 @overload
 def queue() -> Literal["queue"]:
     """A queue its app alone holds, kept at its default retention."""
 @overload
-def queue(name: str, /, *, database: Request | None = None, retention: Duration | None = None) -> RequestQueue:
+def queue(name: str, /, *, database: Request | None = None, retention: Duration | None = None) -> RequestQueueName:
     """A queue, which the backend owns where it states a name and every app that passes it sends to, and its app alone holds and receives otherwise.
 
     Args:

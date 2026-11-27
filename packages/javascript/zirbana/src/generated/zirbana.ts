@@ -292,9 +292,9 @@ export type Instance = {
     readonly part: Part;
     /** Apps and named queues whose shares sit on it, taken from the first instance of its member: every app unless stated. */
     readonly serves?: readonly [{
-        readonly queue: Queue;
+        readonly queue: Queue & Required<Pick<Queue, "name">>;
     } | `app:${string}`, ...ReadonlyArray<{
-        readonly queue: Queue;
+        readonly queue: Queue & Required<Pick<Queue, "name">>;
     } | `app:${string}`>];
 };
 
@@ -456,7 +456,7 @@ export type Receive = {
     readonly database?: string | Request;
     /** The queue, as `needs` prints its value. */
     readonly queue: {
-        readonly queue: Queue;
+        readonly queue: Queue & Required<Pick<Queue, "name">>;
     };
 };
 
@@ -850,14 +850,14 @@ export function instance(part: typeof postgres | typeof bucket | typeof cache | 
     readonly move?: Move;
     /** Apps and named queues whose shares sit on it, taken from the first instance of its member: every app unless stated. */
     readonly serves?: readonly [{
-        readonly queue: Queue;
+        readonly queue: Queue & Required<Pick<Queue, "name">>;
     } | App, ...ReadonlyArray<{
-        readonly queue: Queue;
+        readonly queue: Queue & Required<Pick<Queue, "name">>;
     } | App>];
 } = {}): Instance {
     const { serves: _0, ..._options } = options;
     return _kernel.written({ ..._options, part: _kernel.word(part, [[postgres, "postgres"], [bucket, "bucket"], [cache, "cache"], [kv, "kv"], [stream, "stream"], [identity, "identity"]], "instance", "part"), id: _kernel.named("instance", name, "instance"), ...(_0 !== undefined && { serves: _kernel.some(_0, (value) => _kernel.among<{
-        readonly queue: Queue;
+        readonly queue: Queue & Required<Pick<Queue, "name">>;
     } | `app:${string}`>(value, [["app", "id", []]], false)) }) });
 }
 
@@ -917,7 +917,7 @@ export function place(thing: Process & { readonly [_kernel.reference]: ProcessRe
     readonly replicas?: number;
 } = {}): Place {
     const { on: _0, ..._options } = options;
-    return _kernel.written({ ..._options, thing: _kernel.among<ProcessReference | `container:${string}` | `daemon:${string}` | `instance:${string}` | Part>(thing, [["container", "id", []], ["daemon", "id", []], ["instance", "id", []]], true, [[postgres, "postgres"], [bucket, "bucket"], [cache, "cache"], [kv, "kv"], [stream, "stream"], [identity, "identity"]]), ...(_0 !== undefined && { on: _kernel.among<`machine:${string}` | readonly [`machine:${string}`, ...ReadonlyArray<`machine:${string}`>] | Form>(_0, [["machine", "id", []]], false) }) });
+    return _kernel.written({ ..._options, thing: _kernel.among<ProcessReference | `container:${string}` | `daemon:${string}` | `instance:${string}` | Part>(thing, [["container", "id", []], ["daemon", "id", []], ["instance", "id", []]], true, [[postgres, "postgres"], [bucket, "bucket"], [cache, "cache"], [kv, "kv"], [stream, "stream"], [identity, "identity"]]), ...(_0 !== undefined && { on: _kernel.among<`machine:${string}` | readonly [`machine:${string}`, ...ReadonlyArray<`machine:${string}`>] | Form>(_0, [["machine", "id", []], ["machine", "id", []]], false) }) });
 }
 
 /** A PostgreSQL database. */
@@ -948,7 +948,7 @@ export function bucket(options: {
     return _kernel.written({ bucket: { ...options } });
 }
 
-/** A cache. */
+/** Key prefix on the server every app's cache shares, its keys evicted at any time, and pub/sub on its channels. */
 export function cache(): "cache" {
     return "cache";
 }
@@ -980,9 +980,7 @@ export function queue(name: string, options?: {
     readonly database?: Request;
     /** How long finished and dead work is kept: 7 days unless stated. */
     readonly retention?: Duration;
-}): {
-    readonly queue: Queue;
-};
+}): { readonly queue: Queue & Required<Pick<Queue, "name">> };
 export function queue(options: {
     /** The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that request's value and prints as its key: a private queue's alone, since a named queue's receiver states its own. */
     readonly database: Request;
@@ -1030,7 +1028,7 @@ export function queue(name?: string | {
  * @param queue The queue, as `needs` prints its value.
  */
 export function receive(queue: {
-    readonly queue: Queue;
+    readonly queue: Queue & Required<Pick<Queue, "name">>;
 }, options: {
     /** The PostgreSQL request of this app its work commits in, where it holds several, which a builder takes as that request's value and prints as its key. */
     readonly database?: Request;

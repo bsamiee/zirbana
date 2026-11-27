@@ -3,7 +3,7 @@ use core::num::NonZero;
 use std::collections::BTreeMap;
 use std::error::Report;
 use std::io::{self, ErrorKind, Read as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use itertools::Either;
@@ -52,6 +52,7 @@ impl Written {
             Subject::Backend
             | Subject::Owner(Owner::Backend { name: _ })
             | Subject::Port(_)
+            | Subject::Folder(_)
             | Subject::Program(_)
             | Subject::Image(_)
             | Subject::Registry(_)
@@ -126,7 +127,7 @@ impl Node {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn emitted() -> Result<(Written, Document), EngineError> {
+pub(crate) fn emitted(home: &Path) -> Result<(Written, Document), EngineError> {
     const LANGUAGES: [(&str, &str, &[&str], &[&str]); 2] = [
         ("backend.ts", "node", &["--input-type=module", "--eval", r#"await import("zirbana/definition")"#], &["NODE_OPTIONS"]),
         ("backend.py", "python3", &["-m", "zirbana.definition"], &["PYTHONSAFEPATH", "PYTHONINSPECT"]),
@@ -177,7 +178,7 @@ pub(crate) fn emitted() -> Result<(Written, Document), EngineError> {
         }
         DocumentError::Rules(refusals) => written.refused(refusals),
     })?;
-    Ok((Written { files: crate::resources::kept(&decoded, &written.bytes)?, ..written }, decoded))
+    Ok((Written { files: crate::resources::kept(&decoded, &written.bytes, home)?, ..written }, decoded))
 }
 
-pub(crate) fn run() -> Result<(), EngineError> { crate::printed("the document", &emitted()?.0.bytes) }
+pub(crate) fn run(home: &Path) -> Result<(), EngineError> { crate::printed("the document", &emitted(home)?.0.bytes) }

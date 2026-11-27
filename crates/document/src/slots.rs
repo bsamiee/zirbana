@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use zirbana_providers::{backblaze, category, cloudflare, digitalocean};
-use zirbana_types::{By, Category, Field, Refusal, Subject, Vendor};
+use zirbana_types::{By, Category, Field, Refusal, Role, Subject, Vendor};
 
 use crate::{Environment, Ssh};
 
@@ -14,7 +14,7 @@ use crate::{Environment, Ssh};
 pub enum Network {
     #[serde(rename = "tailscale.tailnet")]
     #[schemars(description = "The tailnet the credential of Tailscale owns, which the engine joins machines to and never creates.")]
-    #[schemars(extend("x-zirbana" = { "builder": { "name": "tailnet", "module": "zirbana/tailscale", "positional": [] } }))]
+    #[schemars(transform = Role::Builder { name: "tailnet", module: "zirbana/tailscale", positional: vec![] })]
     Tailscale,
 }
 
@@ -23,7 +23,7 @@ pub enum Network {
 #[serde(rename_all = "lowercase")]
 pub enum Member {
     #[schemars(description = "The member `rustfs`, for object storage.")]
-    #[schemars(extend("x-zirbana" = { "builder": { "name": "rustfs", "module": "zirbana", "positional": [] } }))]
+    #[schemars(transform = Role::Builder { name: "rustfs", module: "zirbana", positional: vec![] })]
     Rustfs,
 }
 
@@ -34,11 +34,11 @@ pub enum Member {
 pub enum Capacity {
     #[serde(rename = "ssh")]
     #[schemars(description = "A machine a project owns, reached over SSH.")]
-    #[schemars(extend("x-zirbana" = { "builder": { "name": "ssh", "module": "zirbana", "positional": [] } }))]
+    #[schemars(transform = Role::Builder { name: "ssh", module: "zirbana", positional: vec![] })]
     Ssh(Ssh),
     #[serde(rename = "digitalocean.server")]
     #[schemars(description = "A Droplet DigitalOcean rents, by its size and an optional region.")]
-    #[schemars(extend("x-zirbana" = { "builder": { "name": "server", "module": "zirbana/digitalocean", "positional": [] } }))]
+    #[schemars(transform = Role::Builder { name: "server", module: "zirbana/digitalocean", positional: vec![] })]
     Digitalocean(digitalocean::Server),
 }
 
@@ -47,7 +47,7 @@ pub enum Capacity {
 pub enum Zone {
     #[serde(rename = "cloudflare.zone")]
     #[schemars(description = "A zone of Cloudflare, by its domain.")]
-    #[schemars(extend("x-zirbana" = { "builder": { "name": "zone", "module": "zirbana/cloudflare", "positional": ["id"] } }))]
+    #[schemars(transform = Role::Builder { name: "zone", module: "zirbana/cloudflare", positional: vec!["id"] })]
     Cloudflare(cloudflare::Zone),
 }
 
@@ -56,11 +56,11 @@ pub enum Zone {
 pub enum Bucket {
     #[serde(rename = "backblaze.b2")]
     #[schemars(description = "A bucket of Backblaze B2, which holds a backup alone and serves no app's object storage.")]
-    #[schemars(extend("x-zirbana" = { "builder": { "name": "b2", "module": "zirbana/backblaze", "positional": ["bucket"] } }))]
+    #[schemars(transform = Role::Builder { name: "b2", module: "zirbana/backblaze", positional: vec!["bucket"] })]
     Backblaze(backblaze::B2),
     #[serde(rename = "cloudflare.r2")]
     #[schemars(description = "A bucket of Cloudflare R2.")]
-    #[schemars(extend("x-zirbana" = { "builder": { "name": "r2", "module": "zirbana/cloudflare", "positional": ["bucket"] } }))]
+    #[schemars(transform = Role::Builder { name: "r2", module: "zirbana/cloudflare", positional: vec!["bucket"] })]
     Cloudflare(cloudflare::R2),
 }
 

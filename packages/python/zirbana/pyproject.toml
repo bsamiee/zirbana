@@ -24,8 +24,10 @@ cache-keys = [{ file = "pyproject.toml" }, { file = "../../../Cargo.toml" }] # T
 strict = true # An unknown marker, an unregistered configuration key, and an `xfail` that passes each fail the run
 
 [tool.ruff]
-line-length    = 200
-extend-exclude = ["python/zirbana/_generated"] # The builders `crates/codegen` writes, whose form its tests hold
+line-length = 200
+
+[tool.ruff.lint.isort]
+no-lines-before = ["third-party", "first-party"] # Imports form one block, as genco writes the generated builders' imports
 
 [tool.ruff.lint.per-file-ignores]
 "python/zirbana/definition.py" = ["BLE001", "S102"] # The runner executes the definition's source and reports any throw of it as `python backend.py` reports it

@@ -9,13 +9,14 @@ use std::path::{Component, Path, PathBuf};
 use heck::{AsSnakeCase, AsUpperCamelCase};
 use itertools::Itertools as _;
 use nutype::nutype;
+use schemars::transform::Transform as _;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, IntoDeserializer as _, MapAccess, Unexpected};
 use serde::{Deserialize, Serialize};
 use serde_with::DeserializeFromStr;
 
-use crate::{Refusal, Rule, Tagged};
+use crate::{Refusal, Role, Rule, Tagged};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -137,6 +138,7 @@ fn keyed(key: &str) -> Result<(), Refusal> {
         "Fixtures",
         "GetHashCode",
         "GetType",
+        "IdentityClientValues",
         "IdentityValues",
         "KeyValueValues",
         "Keywords",
@@ -216,7 +218,7 @@ text! {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, DeserializeFromStr, JsonSchema, derive_more::Display)]
 #[schemars(description = "Identity of one thing of one kind, written `<kind>:<name>`: the kind is part of the type, so a daemon's identity never \
     stands where a container's is wanted.")]
-#[schemars(with = "String", rename = "Id_{KIND}", extend("x-zirbana" = { "kind": KIND.to_string() }))]
+#[schemars(with = "String", rename = "Id_{KIND}", transform = Role::Kind { word: &KIND.to_string(), part: "name" })]
 #[schemars(extend("pattern" = format!("^{KIND}:{}{NAME}$", reserved(KIND).into_iter().format_with("", |word, write| write(&format_args!("(?!{word}$)"))))))]
 #[display("{KIND}:{name}")]
 pub struct Id<const KIND: Kind> {
@@ -236,7 +238,7 @@ impl<const KIND: Kind> FromStr for Id<KIND> {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, DeserializeFromStr, JsonSchema, derive_more::Display)]
 #[schemars(description = "Identity of a zone, written `zone:<domain>`, its domain refused as the whole text it was read from.")]
-#[schemars(with = "String", extend("x-zirbana" = { "kind": "zone" }, "pattern" = format!("^zone:{DOMAIN}$")))]
+#[schemars(with = "String", extend("pattern" = format!("^zone:{DOMAIN}$")), transform = Role::Kind { word: "zone", part: "domain" })]
 #[display("zone:{domain}")]
 pub struct ZoneId {
     pub domain: Domain,
@@ -294,7 +296,7 @@ impl JsonSchema for Thing {
 
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         let mut part = generator.subschema_for::<Part>();
-        part.insert("x-zirbana".to_owned(), serde_json::json!({ "uncalled": "Request" }));
+        Role::Uncalled("Request").transform(&mut part);
         let process = generator.subschema_for::<ProcessReference>();
         let (container, daemon, instance) =
             (generator.subschema_for::<Id<{ Kind::Container }>>(), generator.subschema_for::<Id<{ Kind::Daemon }>>(), generator.subschema_for::<Id<{ Kind::Instance }>>());

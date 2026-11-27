@@ -640,8 +640,40 @@ fn definition_run_writes_the_file_its_typescript_app_reads_where_its_configs_pla
     Ok(())
 }
 
+#[test]
+fn typescript_config_extending_a_package_reads_it_from_node_modules_above_the_app() -> io::Result<()> {
+    let root = folder(&[("backend.ts", SHOP)])?;
+    let base = r#"{ "compilerOptions": { "rootDir": "${configDir}/lib" } }"#;
+    laid(root.path(), [("node_modules/@shop/base/tsconfig.json", base), ("apps/shop/tsconfig.json", r#"{ "extends": "@shop/base" }"#)])?;
+    let output = engine(root.path(), &["emit"])?.output()?;
+    assert_eq!(ExitCode::try_from(output.status), Ok(ExitCode::Ok), "emit: {}", String::from_utf8_lossy(&output.stderr));
+    assert!(fs_err::exists(root.path().join("apps/shop/lib/zirbana/resources.ts"))?, "the file sits in the `rootDir` the package's config states");
+    Ok(())
+}
+
+#[test]
+fn definition_run_records_its_root_and_gives_each_fixture_its_structure_from_it() -> io::Result<()> {
+    let root = folder(&[("backend.ts", &SHOP.replace(r#"extensions: ["vector"]"#, r#"extensions: ["vector"], structure: "./sql""#))])?;
+    let home = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
+    fs_err::create_dir_all(root.path().join("apps/shop"))?;
+    let output = engine(root.path(), &["emit"])?.env("HOME", home.path()).output()?;
+    assert_eq!(ExitCode::try_from(output.status), Ok(ExitCode::Ok), "emit: {}", String::from_utf8_lossy(&output.stderr));
+    let file = fs_err::read_to_string(root.path().join("apps/shop/zirbana/resources.ts"))?;
+    let request = r#"{"postgres":{"extensions":["vector"],"structure":{"allow":[],"folder":"apps/shop/sql"}}}"#;
+    assert!(file.contains(request), "the request of `db` holds its `structure` folder as a path from the definition root, in {file}");
+    let listed = fs_err::read_dir(home.path().join(".zirbana/roots"))?;
+    let entries = listed.map(|entry| entry.and_then(|entry| fs_err::read(entry.path()).map(|held| (entry.file_name(), held))));
+    let entries = entries.collect::<io::Result<Vec<_>>>()?;
+    let hex = |name: &OsStr| name.len() == 12 && name.as_bytes().iter().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+    let named = entries.iter().map(|(name, held)| (hex(name), held.as_slice()));
+    let canonical = fs_err::canonicalize(root.path())?;
+    let want = [(true, canonical.as_os_str().as_bytes())];
+    assert_eq!(named.collect::<Vec<_>>(), want, "one entry named by 12 hex digits, holding the root's canonical path: {entries:?}");
+    Ok(())
+}
+
 #[rstest]
-#[case::config_extending_a_package(Some(r#"{ "extends": "@tsconfig/node26/tsconfig.json" }"#), ExitCode::DataErr, &["app `shop`", "@tsconfig/node26/tsconfig.json"])]
+#[case::config_extending_a_package_no_folder_holds(Some(r#"{ "extends": "@tsconfig/node26/tsconfig.json" }"#), ExitCode::DataErr, &["app `shop`", "@tsconfig/node26/tsconfig.json"])]
 #[case::no_folder_of_the_app(None, ExitCode::Ok, &[])]
 fn app_file_is_refused_by_its_config_and_left_out_with_no_folder(#[case] config: Option<&str>, #[case] status: ExitCode, #[case] named: &[&str]) -> io::Result<()> {
     let root = folder(&[("backend.ts", SHOP)])?;
@@ -685,8 +717,11 @@ fn definition_run_writes_the_file_its_dotnet_app_compiles_beside_its_project_fil
     ];
     let absent = named.into_iter().filter(|variable| !file.contains(&format!("\"{variable}\""))).collect::<Vec<_>>();
     assert_eq!(absent, Vec::<&str>::new(), "each variable the app's code reads, in {file}");
-    assert!(file.contains("\nnamespace Api;\n"), "the namespace its project file names, in {file}");
-    assert!(file.contains(r#"public const string Db = "{\"postgres\":{\"extensions\":[\"vector\"]}}";"#), "the request of `db` in its document form, in {file}");
+    assert!(file.contains("\nnamespace @Api;\n"), "the namespace its project file names, as a verbatim identifier, in {file}");
+    assert!(
+        file.contains(r#"(string Request, string Variable) Db = ("{\"postgres\":{\"extensions\":[\"vector\"]}}", "ZIRBANA_DB");"#),
+        "the request of `db` in its document form beside its variable name, in {file}"
+    );
     let written = fs_err::metadata(within.join("Zirbana.g.cs"))?.modified()?;
     let again = engine(root.path(), &["emit"])?.output()?;
     assert_eq!(ExitCode::try_from(again.status), Ok(ExitCode::Ok), "a second emit: {}", String::from_utf8_lossy(&again.stderr));
@@ -814,7 +849,7 @@ fn definition_run_writes_the_module_its_rust_app_builds_beside_its_library_root(
     let files = [
         ("src/lib.rs", "//! Tiles.\n#[rustfmt::skip] pub mod backend;\n"),
         ("src/main.rs", "//! Serves tiles.\nfn main() -> Result<(), tiler::backend::Unset> {\n    tiler::backend::resources().map(drop)\n}\n"),
-        ("tests/fixture.rs", "//! Reads a fixture's request.\n#[test]\nfn request() {\n    assert!(tiler::backend::fixtures::DB.contains(\"vector\"), \"`db`\");\n}\n"),
+        ("tests/fixture.rs", "//! Reads a fixture's request.\n#[test]\nfn request() {\n    assert!(tiler::backend::fixtures::DB.0.contains(\"vector\"), \"`db`\");\n}\n"),
     ];
     let root = tiler(None, "", &files)?;
     let output = engine(root.path(), &["emit"])?.output()?;
@@ -864,7 +899,7 @@ fn rust_module_sits_beside_the_root_its_package_reads_it_from(#[case] bin: Optio
 }
 
 #[rstest]
-#[case::package_named_backend("[package]\nname = \"tiler\"", "[package]\nname = \"backend\"", None, &[MAIN], &["app `tiler`", "its package takes the name `backend`"])]
+#[case::library_named_backend("[lints.rust]", "[lib]\nname = \"backend\"\n\n[lints.rust]", None, &[("src/lib.rs", ""), MAIN], &["app `tiler`", "its library takes the name `backend`"])]
 #[case::dependency_named_backend("[lints.rust]", "[dependencies]\nbackend = \"1\"\n\n[lints.rust]", None, &[MAIN], &["app `tiler`", "its dependency `backend`"])]
 #[case::dependency_renamed_backend("[lints.rust]", "[dependencies]\nbackend = { package = \"tiles\", version = \"1\" }\n\n[lints.rust]", None, &[MAIN], &["app `tiler`", "its dependency `tiles`"])]
 #[case::module_file_of_its_own("", "", None, &[("src/main.rs", "mod backend;\nfn main() {}\n"), ("src/backend.rs", "")], &["app `tiler`", "src/backend.rs`"])]
@@ -882,6 +917,16 @@ fn rust_module_is_refused_where_its_package_cannot_hold_it(#[case] from: &str, #
     for file in ["src/backend/.gitignore", "src/bin/backend/.gitignore"] {
         assert!(!fs_err::exists(root.path().join("apps/tiler").join(file))?, "no file is written, `{file}` among them");
     }
+    Ok(())
+}
+
+#[test]
+fn rust_module_name_held_by_a_file_is_refused_naming_it() -> io::Result<()> {
+    let root = tiler(None, "", &[MAIN, ("src/backend", "")])?;
+    let output = engine(root.path(), &["emit"])?.output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(ExitCode::try_from(output.status), Ok(ExitCode::DataErr), "emit: {stderr}");
+    assert_named_in_order(&stderr, &["app `tiler`", "its own module", "src/backend`"]);
     Ok(())
 }
 

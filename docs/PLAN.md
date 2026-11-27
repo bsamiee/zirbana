@@ -40,7 +40,6 @@ Phase [Q], whose `types`, `providers`, `catalog`, `document`, `resolver`, `store
 
 | [INDEX] | [SLICE]            | [REBUILDS]                                                                            | [READS]       |
 | :-----: | :----------------- | :------------------------------------------------------------------------------------ | :------------ |
-|  [03]   | `codegen`, `xtask` | Description reader, each language's builders and app file writer, `write` and `check` | `audit.md` 01 |
 |  [04]   | Declaring packages | Hand-written kernel, runner, engine start, and fixture client of each language        | `audit.md` 02 |
 |  [05]   | `cli`              | Each command, the error type and host access apart from `main`                        | `audit.md` 03 |
 |  [06]   | Tests              | Test files outside `tests/src`, fixture folders by kind, behavior no case holds       | None          |
@@ -49,36 +48,9 @@ Phase [Q], whose `types`, `providers`, `catalog`, `document`, `resolver`, `store
 |  [09]   | Second pass        | Each rebuilt crate read again whole, each fault found fixed by one writer per file    | None          |
 
 Before each slice:
-- [09] -> A reading of its files by a pair of outside readers with each claim checked against the code, as `audit.md` holds for [03] to [05]
-- [06] -> [03] and [05], whose test files it moves
+- [09] -> A reading of its files by a pair of outside readers with each claim checked against the code, as `audit.md` holds for [04] and [05]
+- [06] -> [05], whose test files it moves
 - [07] -> [05], whose behavior each case runs
-
-Faults [03] closes in `crates/codegen` and `xtask`, beside those `audit.md` section 01 holds:
-- `Object<T>` and `Word<T>` of `crates/types/src/tagged.rs` stand at 2 sites of `typescript/resources.rs`, which decodes a tsconfig outside `read`
-  - Fix: `Option::<Config>::deserialize(Strict(value))`, then both types leave `types`
-- Four maps keyed by `Key` or `Name` keep `#[schemars(with = ...)]` until `schema.rs` reads `patternProperties`
-- `cloudflare.zone`'s generated builder names its parameter `name` where the field is `id`; fix: `domain`
-- `Property::Retention`'s arm in `crates/codegen/src/lib.rs` types a stream's `retention` in every app file; fix: the arm goes
-- `Fixtures.<Key>` of the generated C# file holds the request alone, so a C# fixture cannot build the `ZIRBANA_<KEY>_` names it returns
-- `rust.rs` writes `read` over an `impl Fn` and `fixtures::<KEY>` as `&str`, so a Rust test reads a part's record apart from its fixture
-  - Fix: `read` over `&dyn Fn(&str) -> Option<String>`, and each `fixtures::<KEY>` a `Fixture<R>` pair of its request and `R::read`
-  - `pub type Fixture<R>` names the pair, and `backend/mod.rs` of `tests/fixtures/portfolio` and `tests/fixtures/app` is written again
-- `CodegenError` in `refusal.rs` mixes the config reader's variants with the generators'
-  - Fix: an error type of the config reader alone, and the file renamed `error.rs`
-- `path` in `typescript/resources.rs` reads every `tsconfig*.json` of the app folder and refuses any root outside it
-  - App projects beside a tooling project then fail with `CodegenError::Roots`
-  - Fix: count only projects whose `include` or `files` hold the app's sources, with a fixture of both checked by `tsc -p`
-- `docs` in `python/builders.rs` opens a docstring with a blank line for a builder with arguments and no doc
-- Generated TypeScript vendor modules fail `isolatedDeclarations` with TS9016 seven times, and `kernel.ts` with TS9010
-- `ruff` skips the generated Python module, whose `import a.b as b` form draws I001, PLR0402, and PYI030
-- `Role` in `schema.rs` checks none of the untyped `extend("x-zirbana" = ...)` literals in four crates
-  - Fix: `Role` in `types` implementing `schemars::transform::Transform`, the schema unchanged
-- `read` in `description/read.rs` matches maps by address (`ptr::eq`), and each generator parses the description again
-  - Fix: `xtask` parses `Description` once and hands it to every generator, keyed by `(shape, field)`
-- Generated `cache` doc says nothing of pub/sub, which the share's ACL grants under `PREFIX`
-- `main` of `crates/cli/src/main.rs` and `execute` of `xtask/src/main.rs` restate one exit form
-- `xtask` run with no subcommand, which exits `ExitCode::Usage`, has no case
-- One `#[error]` string of `xtask/src/lib.rs` calls a `fmt::from_fn` closure, where `#[error(fmt = <path>)]` calls a function
 
 Faults [04] closes in `packages`, beside those `audit.md` section 02 holds:
 - `app` in the generated TypeScript builders attaches process references once the app is built
@@ -89,10 +61,13 @@ Faults [04] closes in `packages`, beside those `audit.md` section 02 holds:
 - `pytest` builds the maturin binary only to read `metadata.version` in `_kernel.py`
   - Fix: `xtask` writes `_generated/_version.py`, and `cache-keys` on `../../../Cargo.toml` in `pyproject.toml` goes
 - `pnpm-workspace.yaml` holds `minimumReleaseAgeExclude` `@types/node@26.6.7`, which goes once `pnpm install` stops adding it back
+- `kernel.ts` and `platform.ts` fail `isolatedDeclarations` with TS9010
+- `named` in `kernel.ts` names the field `name` in its refusal, where an identity's parameter is its type's part, `domain` for `cloudflare.zone`
 
 Faults [05] closes in `crates/cli`, beside those `audit.md` section 03 holds:
 - `main.rs` holds the error type and host access; fix: `error.rs` and `host.rs`, so `session` and `tend` read neither `plan` nor `main`
 - `commands/plan.rs` holds helpers other commands read, where `commands.rs` holds its `mod` lines alone
+- `main` restates the exit form `xtask` holds: `main` returns a `Termination` value, one `match` over the parse and the run, and `exec` reports its child's status through `Termination::report`
 - No command reads `unlocked` of `crates/store/src/bucket.rs`; fix: `zirbana unlock <unit>`
 - `commands/exec.rs` builds `Connection::Stream` with a `RETENTION` no program reads; fix: the stream's record holds none
 - `emit` runs `await import("zirbana/definition")`, resolved upward from the working folder
@@ -109,7 +84,7 @@ Faults [05] closes in `crates/cli`, beside those `audit.md` section 03 holds:
 - `commands/plan.rs` reads the Cloudflare token of the state bucket from the held secrets, where the design keeps it outside the secret store
 - `commands/session/fixture.rs` labels a planned network by hand, since `Project.session` never reaches `network`
 - `commands/session/fixture.rs` reads a `structure` folder from the working folder, which pytest from the root and `dotnet test` miss
-  - Fix: `resources.rs` writes each fixture's folder from the definition root and records that root, and `attach` reads from the nearest recorded root
+  - Fix: `attach` reads from the nearest `roots/` entry above its working folder, which each command writing app files records
   - `tend` removes each `roots/` entry whose path no longer exists
 - `replicas` in `commands/up.rs` counts an app with no process as one, restating the implied `web` process the document states
 - `connected` of `commands/session.rs` tests `matches!` of a line's `LinesCodecError` before it matches that line whole; fix: the reset in the error arms
@@ -119,22 +94,17 @@ Faults [05] closes in `crates/cli`, beside those `audit.md` section 03 holds:
 - Both session waits are constants, so `crates/cli/tests/session.rs` waits on real time
 
 Faults [06] closes in the tests:
-- `crates/codegen/tests/builders.rs`, `xtask/tests/check.rs`, and `mod tests` of `xtask/src/main.rs` sit outside `tests/src`
-  - `crates/cli/tests` builds five test binaries: `emit`, `exec`, `plan`, `session`, and `tend`
+- `crates/cli/tests` sits outside `tests/src` and builds five test binaries: `emit`, `exec`, `plan`, `session`, and `tend`
 - `tests/fixtures/{app,portfolio}` name app files in mixed forms: `resources.ts` and `resources.py` beside `Zirbana.g.cs` and `backend/mod.rs`
-- `tests/fixtures` mixes case folders with flat `bases-*`, `store-*.json`, and `resources-secret.*` files
+- `tests/fixtures` mixes case folders with flat `bases-*` and `store-*.json` files
   - Fix: `definitions/<case>/`, `bases/`, `resources/<case>/`, and `store/`, with discovery in `crates/cli/tests/emit.rs` and `test_fixtures.py`
+- No fixture holds an app project beside a tooling project, its app file placed by the app's own config and checked by `tsc -p`
 - `test_fixtures.py` runs `ty` inside pytest, where TypeScript's check is a gate line; fix: `ty` as a gate line
 - `crates/cli/tests/emit.rs` holds about 50 cases of five behaviors in one test, and checks every fixture's document in one test
   - It sets `ZIRBANA_JOBS_URL` to database `/queue`, where a queue's home is its receiving app's database
   - `printed` reads undecodable stdout as `None` by `.ok()`
-- `ran` in `tests/src/resources.rs` ignores Node's exit status and prints a throw as output
-- `portfolio` in `tests/src/resources.rs` takes each need's properties from `interface(category)`, the code under test
-  - `cargo xtask write` leaves the `portfolio` fixture's app files as they were, so a changed writer is copied into them by hand
-- `tests/src/{catalog,variables,resources,apps}.rs` and the accessor snapshots of `tests/fixtures` hold a stream's `RETENTION`, which leaves
-- `tests/src/{apps,resources}.rs` and `tests/fixtures/portfolio` hold cases and fixtures of a bucket's `cors`, `Origin`, and `versions`, which leave
+- `tests/src/apps.rs` and `tests/fixtures/portfolio` hold cases and fixtures of a bucket's `cors`, `Origin`, and `versions`, which leave
   - No case holds a named bucket a second app passes, or `lock: true`
-- `tests/fixtures/portfolio` app files hold a fixture's `structure` as `./sql`, where the writer gives `apps/portfolio/sql`
   - No session case attaches from a subfolder of a recorded root, from a nested recorded root, or from a folder under none
 - `xtask/tests/check.rs` compares the schema file to `schema_for!` of the code under test, and checks builders by `.contains`
 - `tests/src/metrics.rs` tests its own helpers, runs its direction rule on the live graph alone, and leaves `flate2`, `rusty-s3`, and `tracing` off its I/O list
@@ -208,8 +178,6 @@ Faults [09] closes in the rebuilt crates and their live cases:
 - `node.rs` follows `link:` entries alone, so an injected workspace package, a `file:` folder, and a `file:` tarball leave the closure
   - Fix: entries through `packages` resolutions and `snapshots`, tarballs and folder manifests before `pnpm fetch`, folders before the install
 - `folder` of `crates/catalog/src/bases.rs` returns `None` for `Base::Dotnet`, so a .NET app's `structure` reads from the definition root; fix: the project file's folder
-- `Subfolder` of `crates/planner/src/folder.rs` names no `roots/` folder; fix: `Subfolder::Roots` and `Own::Root { key }` for each root's entry
-- `Property::Retention` of `crates/catalog/src/lib.rs` puts `RETENTION` in a stream's record; fix: `Category::Stream` lists `STORE`, `URL`, `NAME`, `APP`, `TLS`
 - `Unit` of `crates/catalog/src/lib.rs` states no `nofile`, and the PgBouncer ini of `postgres.rs` includes no limits file
   - Fix: `nofile` on `Unit`, which `crates/planner/src/docker.rs` maps to `HostConfig.Ulimits`, and the ini's last line `%include /etc/pgbouncer/limits.ini`
 - `BUILT` of `crates/catalog/src/postgres.rs` names digests neither `ghcr.io/bsamiee/zirbana-postgres:19` nor `docker.io/bsamiee/zirbana-postgres:19` holds
@@ -238,7 +206,6 @@ Faults [09] closes in the rebuilt crates and their live cases:
   - TCC refuses such a daemon's reads there with `EPERM` once launchd starts it; fix: refused at `cwd` under `Rule::WorkingDirectory` on a Mac
 - `Own::Upload` of `crates/planner/src/folder.rs` places a system daemon's program from `binary: file(...)` under `/var/lib`
   - Under SELinux enforcing, as Fedora and AlmaLinux run, systemd refuses that copy, labelled `var_lib_t`, with `Permission denied` at step `EXEC`
-- `Connection::Stream` of `crates/planner/src/variables.rs` holds a `retention` no program reads; fix: the field goes
 - Saturating conversions in `planner/src/docker.rs` and `docker/probe.rs` each hold an `expect` for a lint that refuses `unwrap_or`
 - `crates/drivers/Cargo.toml` describes a driver as one that compares, where comparing is `planner`'s
 - `classified` in `crates/drivers/src/error.rs` reads a carried `DriverError` out of bollard's `IOError` alone
@@ -313,7 +280,6 @@ Before each slice:
 - [03] -> Phase [R] slice [02], whose recorded placement holds the machine's memory
 - [05] -> Phase [W2] slice [01], the mover's program it starts
 - [06] -> [04], whose record values its queue and stream fixtures answer
-- [08] -> Each builder an `uncalled` field takes written by `crates/codegen/src/csharp.rs` as one method, since overloads convert to no `Delegate`
 - [09] -> `backend`'s `read` taking `&dyn Fn(&str) -> Option<String>` and `fixtures::<KEY>` as `Fixture<R>` pairs, written by phase [Q] slice [03]
 
 ### [02.3]-[RESHAPE]
@@ -524,6 +490,7 @@ Phases with no slice cut:
   - Azure machines take the cloud-config as `custom_data` under a stated admin user other than `root`, with `waagent` beside cloud-init
   - Google Cloud machines run its guest agent and no cloud-init, take the access key as `ssh-keys`, and publish host keys as guest attributes
   - Hosted forms state each vendor's served majors in `providers`, so a vendor refuses a `major` it does not serve
+  - C# builders write each builder an `uncalled` field takes as one method, since overloads convert to no `Delegate`
   - `clickhouse()` takes `streams` and `structure`, and the structure's diff tool is chosen before stated tables, since Atlas holds ClickHouse on its paid plan alone
   - RustFS gains a container form once its `--console-enable` default is read, since `ports` publishes its 9000 alone
 - [11] Cluster — K3s baseline, derived servers, embedded registry over kept archives, Pods under the engine's record, daemons per node
@@ -572,7 +539,6 @@ Notes:
 
 Facts no run or source has settled, each read or tried before the slice that rests on it:
 - Phase [Q] slice [09] -> `systemctl cat docker.socket` exiting 1 where no unit is installed on a host not booted under systemd
-- Phase [Q] slice [02] -> The floor at the product's own rate on an idle rented machine, at 2,000 and 5,000 sends a second
 - Phase [Q] slice [04] -> Bun honoring `ref` and `unref` of the fixture client's child stdio in `test.ts`
   - `bun test` of one `await using` fixture against the built package exits within 1 s of its last test and leaves no copy
 - Phase [Q] slice [05] -> `attach` walking to the root from `apps/api.Tests/bin/Debug/net11.0`, to a worktree nested in its checkout, and to none

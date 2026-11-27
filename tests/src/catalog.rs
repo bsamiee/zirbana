@@ -84,9 +84,9 @@ const INBOX: &str = r#"{"inbox":{"receive":{"queue":{"queue":{"name":"uploads"}}
 #[case::cache(r#""cache""#, &["HOST", "PORT", "USER", "PASSWORD", "PREFIX", "URL", "TLS"])]
 #[case::private_queue(r#""queue""#, &["STORE", "URL", "NAME", "TLS"])]
 #[case::received_queue(r#"{"receive":{"queue":{"queue":{"name":"uploads"}}}}"#, &["STORE", "URL", "NAME", "TLS"])]
-#[case::stream(r#"{"stream":{}}"#, &["STORE", "URL", "NAME", "RETENTION", "APP", "TLS"])]
+#[case::stream(r#"{"stream":{}}"#, &["STORE", "URL", "NAME", "APP", "TLS"])]
 fn request_yields_the_variable_of_each_property_of_its_category_and_of_no_other(#[case] request: &str, #[case] vocabulary: &[&str]) -> Result<(), Refusal> {
-    const PROPERTIES: [(&str, &str); 19] = [
+    const PROPERTIES: [(&str, &str); 18] = [
         ("HOST", "Host"),
         ("PORT", "Port"),
         ("USER", "User"),
@@ -104,7 +104,6 @@ fn request_yields_the_variable_of_each_property_of_its_category_and_of_no_other(
         ("ACCESS_KEY_ID", "AccessKeyId"),
         ("SECRET_ACCESS_KEY", "SecretAccessKey"),
         ("PREFIX", "Prefix"),
-        ("RETENTION", "Retention"),
         ("APP", "App"),
     ];
     let settings = PROPERTIES.iter().map(|(_, word)| format!(r#""main{word}":{{"setting":"<value>"}}"#)).collect::<Vec<_>>().join(",");

@@ -7,8 +7,8 @@ use cargo_metadata::{MetadataCommand, TargetKind};
 
 #[derive(Debug, derive_more::Display)]
 pub(crate) enum Holder {
-    #[display("its package")]
-    Package,
+    #[display("its library")]
+    Library,
     #[display("its dependency `{_0}`")]
     Dependency(String),
     #[display("its own module `{}`", _0.display())]
@@ -25,8 +25,10 @@ pub(crate) enum Unrooted {
     Unpackaged { manifest: PathBuf },
     #[error("{holder} takes the name `backend`, which the module of its resources holds")]
     Backend { holder: Holder },
-    #[error("its package holds no library and {}", bin.as_ref().map_or_else(|| "no one binary, which `bin` must name".to_owned(), |bin| format!("no binary `{bin}`")))]
-    Rootless { bin: Option<String> },
+    #[error("its package holds no library and no one binary, which `bin` must name")]
+    Rootless,
+    #[error("its package holds no library and no binary `{bin}`")]
+    Binless { bin: String },
     #[error(transparent)]
     File(#[from] std::io::Error),
 }
@@ -39,27 +41,24 @@ pub(super) fn module(folder: &Path, bin: Option<&str>) -> Result<PathBuf, Unroot
     let package = metadata.packages.into_iter().find(|package| package.manifest_path.as_std_path() == manifest);
     let package = package.ok_or_else(|| Unrooted::Unpackaged { manifest: manifest.clone() })?;
     let reached = |name: &str| name.replace('-', "_") == "backend";
-    let dependency = package.dependencies.iter().find(|dependency| reached(dependency.rename.as_deref().unwrap_or(&dependency.name)));
-    let holder = reached(&package.name).then_some(Holder::Package).or_else(|| dependency.map(|dependency| Holder::Dependency(dependency.name.clone())));
-    if let Some(holder) = holder {
-        return Err(Unrooted::Backend { holder });
-    }
     let library = package
         .targets
         .iter()
         .find(|target| target.kind.iter().any(|kind| matches!(kind, TargetKind::Lib | TargetKind::RLib | TargetKind::DyLib | TargetKind::CDyLib | TargetKind::StaticLib | TargetKind::ProcMacro)));
+    let dependency = package.dependencies.iter().find(|dependency| reached(dependency.rename.as_deref().unwrap_or(&dependency.name)));
+    let holder = library.filter(|library| reached(&library.name)).map(|_| Holder::Library).or_else(|| dependency.map(|dependency| Holder::Dependency(dependency.name.clone())));
+    holder.map_or(Ok(()), |holder| Err(Unrooted::Backend { holder }))?;
     let binaries = package.targets.iter().filter(|target| target.is_bin()).collect::<Vec<_>>();
     let root = match (library, bin.or(package.default_run.as_deref()), binaries.as_slice()) {
-        (Some(library), _, _) => Some(library),
-        (None, Some(named), binaries) => binaries.iter().find(|binary| binary.name == named).copied(),
-        (None, None, [binary]) => Some(*binary),
-        (None, None, _) => None,
-    };
-    let root = root.ok_or_else(|| Unrooted::Rootless { bin: bin.map(str::to_owned) })?;
+        (Some(library), _, _) => Ok(library),
+        (None, Some(named), binaries) => binaries.iter().find(|binary| binary.name == named).copied().ok_or_else(|| Unrooted::Binless { bin: named.to_owned() }),
+        (None, None, [binary]) => Ok(*binary),
+        (None, None, _) => Err(Unrooted::Rootless),
+    }?;
     let within = root.src_path.parent().map_or(folder, |within| within.as_std_path());
     let written = match fs_err::read(within.join("backend/.gitignore")) {
         Ok(ignored) => ignored == b"*\n",
-        Err(absent) if absent.kind() == ErrorKind::NotFound => false,
+        Err(absent) if matches!(absent.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => false,
         Err(unread) => return Err(unread.into()),
     };
     let held = match (fs_err::exists(within.join("backend.rs"))?, fs_err::exists(within.join("backend"))? && !written) {
@@ -67,8 +66,5 @@ pub(super) fn module(folder: &Path, bin: Option<&str>) -> Result<PathBuf, Unroot
         (false, true) => Some(within.join("backend")),
         (false, false) => None,
     };
-    match held {
-        Some(module) => Err(Unrooted::Backend { holder: Holder::Module(module) }),
-        None => Ok(within.join("backend/mod.rs")),
-    }
+    held.map_or_else(|| Ok(within.join("backend/mod.rs")), |module| Err(Unrooted::Backend { holder: Holder::Module(module) }))
 }

@@ -32,7 +32,7 @@ use crate::{EngineError, Host, Operation, SYSTEM, processors, runtime};
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn run(environment: &Name, json: bool, host: &Host, token: Option<&SecretString>) -> Result<(), EngineError> {
-    let (written, document) = emitted()?;
+    let (written, document) = emitted(&host.home.home)?;
     let bound = processors()?;
     let plan = if let Some(named) = named(&document, environment)? {
         let placement = placed(&document, named).map_err(|refusals| written.refused(refusals))?;

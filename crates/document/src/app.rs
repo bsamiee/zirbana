@@ -2,7 +2,7 @@ use core::iter;
 use core::num::NonZero;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use heck::AsShoutySnakeCase;
 use nonempty_collections::{NEBTreeSet, NonEmptyIterator as _, nebts};
@@ -12,9 +12,10 @@ use serde::de::{self, Error as _, IntoDeserializer as _, MapAccess, Unexpected};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use serde_with::{DeserializeAs, MapPreventDuplicates, serde_as};
-use zirbana_catalog::{Base, Crate, Dotnet, Files, Package, Postgres, Property, SOURCE, SOURCE_DATE_EPOCH, interface};
+use zirbana_catalog::{Base, Crate, Dotnet, Files, Package, Postgres, Property, SOURCE, SOURCE_DATE_EPOCH, Structure, interface};
 use zirbana_types::{
-    By, Category, Command, Days, Duration, ExternallyTagged, Field, HttpPath, Id, Key, Kind, Name, Origin, Owner, Ready, Refusal, Rule, Size, Stop, Subject, Tagged, Text, grouped, repeated, reserved,
+    By, Category, Command, Days, Duration, ExternallyTagged, Field, HttpPath, Id, Key, Kind, Name, Origin, Owner, ProcessReference, Ready, Refusal, Role, Rule, Size, Stop, Subject, Tagged, Text,
+    grouped, repeated, reserved,
 };
 
 use crate::duplicates;
@@ -58,10 +59,10 @@ pub const ROOT_KEY: &str = "ZIRBANA_ROOT_KEY";
 #[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
 #[schemars(description = "An app of a backend: its identity and source, the parts it needs, the settings it reads, and the processes it runs.")]
 #[serde(deny_unknown_fields)]
-#[schemars(extend("x-zirbana" = { "builder": { "name": "app", "module": "zirbana", "positional": ["id", "source"] } }))]
+#[schemars(transform = Role::Builder { name: "app", module: "zirbana", positional: vec!["id", "source"] })]
 pub struct App {
     #[schemars(description = "Identity of this app: `app:` and the name its writer chose.")]
-    #[schemars(extend("x-zirbana" = "identity"))]
+    #[schemars(transform = Role::Identity)]
     pub id: Id<{ Kind::App }>,
     #[schemars(description = "What the engine builds this app's image from.")]
     #[serde_as(deserialize_as = "ExternallyTagged<Source>")]
@@ -69,18 +70,16 @@ pub struct App {
     #[schemars(description = "Each share of a part this app requests, under the key its code reads it by.")]
     #[serde_as(deserialize_as = "MapPreventDuplicates<_, ExternallyTagged<Request>>")]
     #[serde(default)]
-    #[schemars(with = "BTreeMap<String, Request>")]
     pub needs: BTreeMap<Key, Request> = BTreeMap::new(),
     #[schemars(description = "Each setting this app reads, under its key.")]
     #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
     #[serde(default)]
-    #[schemars(with = "BTreeMap<String, Setting>")]
     pub settings: BTreeMap<Key, Setting> = BTreeMap::new(),
     #[schemars(description = "Each process this app runs, by its name, each of which its builder returns with a reference that a place row and a \
         route print.")]
     #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
     #[serde(default)]
-    #[schemars(with = "BTreeMap<String, Process>", extend("x-zirbana" = { "attach": "ProcessReference" }))]
+    #[schemars(transform = Role::Attach(&ProcessReference::schema_name()))]
     pub processes: BTreeMap<Name, Process> = BTreeMap::new(),
 }
 
@@ -91,10 +90,10 @@ pub struct App {
 #[schemars(rename_all = "lowercase")]
 pub enum Source {
     #[schemars(description = "A folder served as it is.")]
-    #[schemars(extend("x-zirbana" = { "builder": { "name": "files", "module": "zirbana", "positional": ["folder", "from"] } }))]
+    #[schemars(transform = Role::Builder { name: "files", module: "zirbana", positional: vec!["folder", "from"] })]
     Files(Files),
     #[schemars(description = "An image built by a consumer's own means.")]
-    #[schemars(extend("x-zirbana" = { "builder": { "name": "image", "module": "zirbana", "positional": ["reference"] } }))]
+    #[schemars(transform = Role::Builder { name: "image", module: "zirbana", positional: vec!["reference"] })]
     Image(Image),
     #[schemars(description = "A project folder the engine builds on its base.")]
     #[schemars(untagged)]
@@ -149,30 +148,30 @@ impl<'de> DeserializeAs<'de, Reference> for Pinned {
 #[schemars(rename_all = "lowercase", transform = worded)]
 pub enum Request {
     #[schemars(description = "A PostgreSQL database.")]
-    #[schemars(extend("x-zirbana" = { "builder": { "name": "postgres", "module": "zirbana", "positional": [] } }))]
+    #[schemars(transform = Role::Builder { name: "postgres", module: "zirbana", positional: vec![] })]
     Postgres(Postgres),
     #[schemars(description = "A bucket of object storage, with how its objects are served and kept.")]
-    #[schemars(extend("x-zirbana" = { "builder": { "name": "bucket", "module": "zirbana", "positional": [] } }))]
+    #[schemars(transform = Role::Builder { name: "bucket", module: "zirbana", positional: vec![] })]
     Bucket(Objects),
-    #[schemars(description = "A cache.")]
-    #[schemars(extend("x-zirbana" = { "builder": { "name": "cache", "module": "zirbana", "positional": [] } }))]
+    #[schemars(description = "Key prefix on the server every app's cache shares, its keys evicted at any time, and pub/sub on its channels.")]
+    #[schemars(transform = Role::Builder { name: "cache", module: "zirbana", positional: vec![] })]
     Cache,
     #[schemars(description = "Key-value data kept until its time passes or a client deletes it, never evicted, sessions and locks among it.")]
-    #[schemars(extend("x-zirbana" = { "builder": { "name": "kv", "module": "zirbana", "positional": [] } }))]
+    #[schemars(transform = Role::Builder { name: "kv", module: "zirbana", positional: vec![] })]
     Kv,
     #[schemars(description = "A stream, with how long it keeps an entry no group read.")]
-    #[schemars(extend("x-zirbana" = { "builder": { "name": "stream", "module": "zirbana", "positional": [] } }))]
+    #[schemars(transform = Role::Builder { name: "stream", module: "zirbana", positional: vec![] })]
     Stream(Stream),
     #[schemars(description = "A queue, which the backend owns where it states a name and every app that passes it sends to, and its app alone \
         holds and receives otherwise.")]
-    #[schemars(extend("x-zirbana" = { "builder": { "name": "queue", "module": "zirbana", "positional": ["name"] } }))]
+    #[schemars(transform = Role::Builder { name: "queue", module: "zirbana", positional: vec!["name"] })]
     Queue(Queue),
     #[schemars(description = "A queue the backend owns, which this app alone receives and works, every other app naming it sending to it.")]
-    #[schemars(extend("x-zirbana" = { "builder": { "name": "receive", "module": "zirbana", "positional": ["queue"] } }))]
+    #[schemars(transform = Role::Builder { name: "receive", module: "zirbana", positional: vec!["queue"] })]
     Receive(Receive),
     #[schemars(description = "The environment's directory, in the protocol roles this app holds: a resource server whose tokens it checks, and a \
         sign-in client where it states one.")]
-    #[schemars(extend("x-zirbana" = { "builder": { "name": "identity", "module": "zirbana", "positional": [] } }))]
+    #[schemars(transform = Role::Builder { name: "identity", module: "zirbana", positional: vec![] })]
     Identity(Identity),
 }
 
@@ -261,7 +260,7 @@ pub struct Queue {
     pub retention: Duration = Duration::from_secs(const { NonZero::new(7 * 86_400).unwrap() }),
     #[schemars(description = "The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that \
         request's value and prints as its key: a private queue's alone, since a named queue's receiver states its own.")]
-    #[schemars(with = "Key", extend("x-zirbana" = { "key": "needs" }))]
+    #[schemars(with = "Key", transform = Role::Key("needs"))]
     pub database: Option<Key> = None,
 }
 
@@ -299,7 +298,7 @@ pub struct Receive {
     pub queue: Named,
     #[schemars(description = "The PostgreSQL request of this app its work commits in, where it holds several, which a builder takes as that \
         request's value and prints as its key.")]
-    #[schemars(extend("x-zirbana" = { "key": "needs" }))]
+    #[schemars(transform = Role::Key("needs"))]
     pub database: Option<Key> = None,
 }
 
@@ -356,10 +355,10 @@ pub struct Identity {
 pub enum Setting {
     #[schemars(description = "A plain value, with its default.")]
     #[serde(rename = "setting")]
-    #[schemars(extend("x-zirbana" = { "builder": { "name": "setting", "module": "zirbana", "positional": ["setting"] } }))]
+    #[schemars(transform = Role::Builder { name: "setting", module: "zirbana", positional: vec!["setting"] })]
     Plain(#[serde_as(deserialize_as = "Text")] String),
     #[schemars(description = "A value never written in code.")]
-    #[schemars(extend("x-zirbana" = { "builder": { "name": "secret", "module": "zirbana", "positional": [] } }))]
+    #[schemars(transform = Role::Builder { name: "secret", module: "zirbana", positional: vec![] })]
     Secret,
 }
 
@@ -449,6 +448,15 @@ pub fn given(app: &App) -> impl Iterator<Item = (&Key, Category, zirbana_catalog
     })
 }
 
+#[must_use]
+pub fn fixture(app: &App, key: &Key, form: Value) -> Value {
+    let Some(Request::Postgres(Postgres { extensions, structure: Some(written) })) = app.needs.get(key) else { return form };
+    let Structure { folder: stated, allow } = written;
+    let joined = folder(&app.source).unwrap_or_else(|| Path::new("")).join(&**stated);
+    let joined = joined.components().filter(|part| *part != Component::CurDir).collect::<PathBuf>();
+    json!({ "postgres": { "extensions": extensions, "structure": { "folder": joined.display().to_string(), "allow": allow } } })
+}
+
 pub(crate) fn broken(apps: &[App]) -> impl Iterator<Item = Refusal> {
     let reserving = apps.iter().filter(|app| reserved(Kind::App).is_some_and(|word| app.id.name.as_ref() == word));
     let reserving = reserving.map(|app| Refusal::Value { rule: Rule::Identity(Kind::App), found: app.id.to_string() });
@@ -524,5 +532,11 @@ pub(crate) fn broken(apps: &[App]) -> impl Iterator<Item = Refusal> {
         };
         iter::chain(retaining.map(|by| Refusal::Duplicate { subject: queue(), by }), received)
     });
-    duplicates(apps.iter().map(|app| &app.id), Subject::Backend).chain(reserving).chain(within).chain(named)
+    let written = apps.iter().filter_map(|app| match &app.source {
+        Source::Base(base) => zirbana_catalog::folder(base).map(|place| (place, &app.id)),
+        Source::Files(_) | Source::Image(_) => None,
+    });
+    let written = written.map(|(place, app)| (place.components().filter(|part| *part != Component::CurDir).collect::<PathBuf>(), Subject::from(app)));
+    let shared = repeated(written).into_iter().map(|(place, by)| Refusal::Duplicate { subject: Subject::Folder(place), by });
+    duplicates(apps.iter().map(|app| &app.id), Subject::Backend).chain(reserving).chain(within).chain(named).chain(shared)
 }

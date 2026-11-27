@@ -33,19 +33,25 @@ pub struct Cache {
     pub tls: bool,
 }
 
+impl fmt::Debug for Cache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Cache").field("host", &self.host).field("port", &self.port).field("user", &self.user).field("prefix", &self.prefix).field("tls", &self.tls).finish_non_exhaustive()
+    }
+}
+
 impl Cache {
     /// Builds the record from `lookup`, which answers each value by its property's name, the last words of its variable (`POOL_URL` of `ZIRBANA_DB_POOL_URL`), as a fixture does.
     ///
     /// # Errors
     ///
     /// [`Unset`] names every property `lookup` lacks or holds malformed.
-    pub fn read(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, Unset> {
-        let mut read = Read { lookup: |name: &str| lookup(name).ok_or(env::VarError::NotPresent), faults: Vec::new() };
+    pub fn read(lookup: &dyn Fn(&str) -> Option<String>) -> Result<Self, Unset> {
+        let mut read = Read { lookup: &|name: &str| lookup(name).ok_or(env::VarError::NotPresent), faults: Vec::new() };
         let found = Self::of(&mut read, "");
         read.done(found)
     }
 
-    fn of(read: &mut Read<impl Fn(&str) -> Result<String, env::VarError>>, prefix: &str) -> Self {
+    fn of(read: &mut Read<'_>, prefix: &str) -> Self {
         Self {
             host: read.text(prefix, "HOST"),
             port: read.port(prefix, "PORT"),
@@ -55,12 +61,6 @@ impl Cache {
             url: read.text(prefix, "URL"),
             tls: read.flag(prefix, "TLS"),
         }
-    }
-}
-
-impl fmt::Debug for Cache {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Cache").field("host", &self.host).field("port", &self.port).field("user", &self.user).field("prefix", &self.prefix).field("tls", &self.tls).finish_non_exhaustive()
     }
 }
 
@@ -83,19 +83,25 @@ pub struct KeyValue {
     pub tls: bool,
 }
 
+impl fmt::Debug for KeyValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeyValue").field("host", &self.host).field("port", &self.port).field("user", &self.user).field("prefix", &self.prefix).field("tls", &self.tls).finish_non_exhaustive()
+    }
+}
+
 impl KeyValue {
     /// Builds the record from `lookup`, which answers each value by its property's name, the last words of its variable (`POOL_URL` of `ZIRBANA_DB_POOL_URL`), as a fixture does.
     ///
     /// # Errors
     ///
     /// [`Unset`] names every property `lookup` lacks or holds malformed.
-    pub fn read(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, Unset> {
-        let mut read = Read { lookup: |name: &str| lookup(name).ok_or(env::VarError::NotPresent), faults: Vec::new() };
+    pub fn read(lookup: &dyn Fn(&str) -> Option<String>) -> Result<Self, Unset> {
+        let mut read = Read { lookup: &|name: &str| lookup(name).ok_or(env::VarError::NotPresent), faults: Vec::new() };
         let found = Self::of(&mut read, "");
         read.done(found)
     }
 
-    fn of(read: &mut Read<impl Fn(&str) -> Result<String, env::VarError>>, prefix: &str) -> Self {
+    fn of(read: &mut Read<'_>, prefix: &str) -> Self {
         Self {
             host: read.text(prefix, "HOST"),
             port: read.port(prefix, "PORT"),
@@ -105,12 +111,6 @@ impl KeyValue {
             url: read.text(prefix, "URL"),
             tls: read.flag(prefix, "TLS"),
         }
-    }
-}
-
-impl fmt::Debug for KeyValue {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("KeyValue").field("host", &self.host).field("port", &self.port).field("user", &self.user).field("prefix", &self.prefix).field("tls", &self.tls).finish_non_exhaustive()
     }
 }
 
@@ -133,19 +133,25 @@ pub struct ObjectStorage {
     pub force_path_style: bool,
 }
 
+impl fmt::Debug for ObjectStorage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ObjectStorage").field("endpoint", &self.endpoint).field("region", &self.region).field("bucket", &self.bucket).field("access_key_id", &self.access_key_id).field("tls", &self.tls).field("force_path_style", &self.force_path_style).finish_non_exhaustive()
+    }
+}
+
 impl ObjectStorage {
     /// Builds the record from `lookup`, which answers each value by its property's name, the last words of its variable (`POOL_URL` of `ZIRBANA_DB_POOL_URL`), as a fixture does.
     ///
     /// # Errors
     ///
     /// [`Unset`] names every property `lookup` lacks or holds malformed.
-    pub fn read(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, Unset> {
-        let mut read = Read { lookup: |name: &str| lookup(name).ok_or(env::VarError::NotPresent), faults: Vec::new() };
+    pub fn read(lookup: &dyn Fn(&str) -> Option<String>) -> Result<Self, Unset> {
+        let mut read = Read { lookup: &|name: &str| lookup(name).ok_or(env::VarError::NotPresent), faults: Vec::new() };
         let found = Self::of(&mut read, "");
         read.done(found)
     }
 
-    fn of(read: &mut Read<impl Fn(&str) -> Result<String, env::VarError>>, prefix: &str) -> Self {
+    fn of(read: &mut Read<'_>, prefix: &str) -> Self {
         Self {
             endpoint: read.text(prefix, "ENDPOINT"),
             region: read.text(prefix, "REGION"),
@@ -155,12 +161,6 @@ impl ObjectStorage {
             tls: read.flag(prefix, "TLS"),
             force_path_style: true,
         }
-    }
-}
-
-impl fmt::Debug for ObjectStorage {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ObjectStorage").field("endpoint", &self.endpoint).field("region", &self.region).field("bucket", &self.bucket).field("access_key_id", &self.access_key_id).field("tls", &self.tls).field("force_path_style", &self.force_path_style).finish_non_exhaustive()
     }
 }
 
@@ -177,31 +177,31 @@ pub struct Queue {
     pub tls: bool,
 }
 
+impl fmt::Debug for Queue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Queue").field("store", &self.store).field("name", &self.name).field("tls", &self.tls).finish_non_exhaustive()
+    }
+}
+
 impl Queue {
     /// Builds the record from `lookup`, which answers each value by its property's name, the last words of its variable (`POOL_URL` of `ZIRBANA_DB_POOL_URL`), as a fixture does.
     ///
     /// # Errors
     ///
     /// [`Unset`] names every property `lookup` lacks or holds malformed.
-    pub fn read(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, Unset> {
-        let mut read = Read { lookup: |name: &str| lookup(name).ok_or(env::VarError::NotPresent), faults: Vec::new() };
+    pub fn read(lookup: &dyn Fn(&str) -> Option<String>) -> Result<Self, Unset> {
+        let mut read = Read { lookup: &|name: &str| lookup(name).ok_or(env::VarError::NotPresent), faults: Vec::new() };
         let found = Self::of(&mut read, "");
         read.done(found)
     }
 
-    fn of(read: &mut Read<impl Fn(&str) -> Result<String, env::VarError>>, prefix: &str) -> Self {
+    fn of(read: &mut Read<'_>, prefix: &str) -> Self {
         Self {
             store: read.word(prefix, "STORE"),
             url: read.text(prefix, "URL"),
             name: read.text(prefix, "NAME"),
             tls: read.flag(prefix, "TLS"),
         }
-    }
-}
-
-impl fmt::Debug for Queue {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Queue").field("store", &self.store).field("name", &self.name).field("tls", &self.tls).finish_non_exhaustive()
     }
 }
 
@@ -228,19 +228,25 @@ pub struct RelationalDatabase {
     pub tls: bool,
 }
 
+impl fmt::Debug for RelationalDatabase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RelationalDatabase").field("host", &self.host).field("port", &self.port).field("user", &self.user).field("database", &self.database).field("tls", &self.tls).finish_non_exhaustive()
+    }
+}
+
 impl RelationalDatabase {
     /// Builds the record from `lookup`, which answers each value by its property's name, the last words of its variable (`POOL_URL` of `ZIRBANA_DB_POOL_URL`), as a fixture does.
     ///
     /// # Errors
     ///
     /// [`Unset`] names every property `lookup` lacks or holds malformed.
-    pub fn read(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, Unset> {
-        let mut read = Read { lookup: |name: &str| lookup(name).ok_or(env::VarError::NotPresent), faults: Vec::new() };
+    pub fn read(lookup: &dyn Fn(&str) -> Option<String>) -> Result<Self, Unset> {
+        let mut read = Read { lookup: &|name: &str| lookup(name).ok_or(env::VarError::NotPresent), faults: Vec::new() };
         let found = Self::of(&mut read, "");
         read.done(found)
     }
 
-    fn of(read: &mut Read<impl Fn(&str) -> Result<String, env::VarError>>, prefix: &str) -> Self {
+    fn of(read: &mut Read<'_>, prefix: &str) -> Self {
         Self {
             host: read.text(prefix, "HOST"),
             port: read.port(prefix, "PORT"),
@@ -255,12 +261,6 @@ impl RelationalDatabase {
     }
 }
 
-impl fmt::Debug for RelationalDatabase {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RelationalDatabase").field("host", &self.host).field("port", &self.port).field("user", &self.user).field("database", &self.database).field("tls", &self.tls).finish_non_exhaustive()
-    }
-}
-
 /// What a key of `needs` requesting a share of `stream` gives.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Stream {
@@ -270,12 +270,16 @@ pub struct Stream {
     pub url: String,
     /// Property `NAME`.
     pub name: String,
-    /// Property `RETENTION`.
-    pub retention: String,
     /// Property `APP`.
     pub app: String,
     /// Property `TLS`.
     pub tls: bool,
+}
+
+impl fmt::Debug for Stream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Stream").field("store", &self.store).field("name", &self.name).field("app", &self.app).field("tls", &self.tls).finish_non_exhaustive()
+    }
 }
 
 impl Stream {
@@ -284,27 +288,20 @@ impl Stream {
     /// # Errors
     ///
     /// [`Unset`] names every property `lookup` lacks or holds malformed.
-    pub fn read(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, Unset> {
-        let mut read = Read { lookup: |name: &str| lookup(name).ok_or(env::VarError::NotPresent), faults: Vec::new() };
+    pub fn read(lookup: &dyn Fn(&str) -> Option<String>) -> Result<Self, Unset> {
+        let mut read = Read { lookup: &|name: &str| lookup(name).ok_or(env::VarError::NotPresent), faults: Vec::new() };
         let found = Self::of(&mut read, "");
         read.done(found)
     }
 
-    fn of(read: &mut Read<impl Fn(&str) -> Result<String, env::VarError>>, prefix: &str) -> Self {
+    fn of(read: &mut Read<'_>, prefix: &str) -> Self {
         Self {
             store: read.word(prefix, "STORE"),
             url: read.text(prefix, "URL"),
             name: read.text(prefix, "NAME"),
-            retention: read.text(prefix, "RETENTION"),
             app: read.text(prefix, "APP"),
             tls: read.flag(prefix, "TLS"),
         }
-    }
-}
-
-impl fmt::Debug for Stream {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Stream").field("store", &self.store).field("name", &self.name).field("retention", &self.retention).field("app", &self.app).field("tls", &self.tls).finish_non_exhaustive()
     }
 }
 
@@ -347,7 +344,7 @@ impl fmt::Debug for Resources {
 ///
 /// [`Unset`] names every variable missing or malformed.
 pub fn resources() -> Result<Resources, Unset> {
-    let mut read = Read { lookup: |name: &str| env::var(name), faults: Vec::new() };
+    let mut read = Read { lookup: &|name: &str| env::var(name), faults: Vec::new() };
     let found = Resources {
         cache: Cache::of(&mut read, "ZIRBANA_CACHE_"),
         db: RelationalDatabase::of(&mut read, "ZIRBANA_DB_"),
@@ -382,34 +379,33 @@ impl fmt::Debug for Unset {
 
 impl error::Error for Unset {}
 
+/// A key's request in its document form, which a fixture of crate `zirbana` starts, and its record's `read`.
+pub type Fixture<R> = (&'static str, fn(&dyn Fn(&str) -> Option<String>) -> Result<R, Unset>);
+
 /// A lookup of each value by its name, and each value it lacks or holds malformed.
-struct Read<L> {
-    lookup: L,
+struct Read<'lookup> {
+    lookup: &'lookup dyn Fn(&str) -> Result<String, env::VarError>,
     faults: Vec<String>,
 }
 
-impl<L: Fn(&str) -> Result<String, env::VarError>> Read<L> {
-    fn held(&mut self, name: &str) -> Option<String> {
-        match (self.lookup)(name) {
-            Ok(held) => Some(held),
-            Err(env::VarError::NotPresent) => {
-                self.faults.push(format!("{name} is not set"));
-                None
-            }
-            Err(env::VarError::NotUnicode(held)) => {
-                self.faults.push(format!("{name} holds \"{}\", not UTF-8 text", held.display()));
-                None
-            }
-        }
+impl Read<'_> {
+    fn held(&mut self, prefix: &str, name: &str) -> (String, Option<String>) {
+        let name = format!("{prefix}{name}");
+        let fault = match (self.lookup)(&name) {
+            Ok(held) => return (name, Some(held)),
+            Err(env::VarError::NotPresent) => format!("{name} is not set"),
+            Err(env::VarError::NotUnicode(held)) => format!("{name} holds \"{}\", not UTF-8 text", held.display()),
+        };
+        self.faults.push(fault);
+        (name, None)
     }
 
     fn text(&mut self, prefix: &str, name: &str) -> String {
-        self.held(&format!("{prefix}{name}")).unwrap_or_default()
+        self.held(prefix, name).1.unwrap_or_default()
     }
 
     fn port(&mut self, prefix: &str, name: &str) -> NonZero<u16> {
-        let name = format!("{prefix}{name}");
-        let held = self.held(&name);
+        let (name, held) = self.held(prefix, name);
         let port = held.as_deref().filter(|text| !text.starts_with(['0', '+'])).and_then(|text| text.parse().ok());
         if let (Some(text), None) = (&held, port) {
             self.faults.push(format!("{name} holds {text:?}, not a port from 1 to 65535"));
@@ -418,17 +414,16 @@ impl<L: Fn(&str) -> Result<String, env::VarError>> Read<L> {
     }
 
     fn word<Word: Default + fmt::Display>(&mut self, prefix: &str, name: &str) -> Word {
-        let name = format!("{prefix}{name}");
+        let (name, held) = self.held(prefix, name);
         let word = Word::default();
-        if let Some(text) = self.held(&name).filter(|text| *text != word.to_string()) {
+        if let Some(text) = held.filter(|text| *text != word.to_string()) {
             self.faults.push(format!("{name} holds {text:?}, not \"{word}\""));
         }
         word
     }
 
     fn flag(&mut self, prefix: &str, name: &str) -> bool {
-        let name = format!("{prefix}{name}");
-        let held = self.held(&name);
+        let (name, held) = self.held(prefix, name);
         if let Some(text) = held.as_ref().filter(|text| *text != "true" && *text != "false") {
             self.faults.push(format!("{name} holds {text:?}, not true or false"));
         }
@@ -440,22 +435,22 @@ impl<L: Fn(&str) -> Result<String, env::VarError>> Read<L> {
     }
 }
 
-/// Each key's request in its document form, which a fixture of crate `zirbana` starts.
+/// One `Fixture` per key of `needs`.
 pub mod fixtures {
     /// Key `cache` of `needs`.
-    pub const CACHE: &str = r#""cache""#;
+    pub const CACHE: super::Fixture<super::Cache> = ("\"cache\"", super::Cache::read);
     /// Key `db` of `needs`.
-    pub const DB: &str = r#"{"postgres":{"extensions":["vector"],"structure":{"allow":["<hazard>"],"folder":"./sql"}}}"#;
+    pub const DB: super::Fixture<super::RelationalDatabase> = ("{\"postgres\":{\"extensions\":[\"vector\"],\"structure\":{\"allow\":[\"<hazard>\"],\"folder\":\"apps/portfolio/sql\"}}}", super::RelationalDatabase::read);
     /// Key `events` of `needs`.
-    pub const EVENTS: &str = r#"{"stream":{"retention":"3d"}}"#;
+    pub const EVENTS: super::Fixture<super::Stream> = ("{\"stream\":{}}", super::Stream::read);
     /// Key `files` of `needs`.
-    pub const FILES: &str = r#"{"bucket":{}}"#;
+    pub const FILES: super::Fixture<super::ObjectStorage> = ("{\"bucket\":{}}", super::ObjectStorage::read);
     /// Key `jobs` of `needs`.
-    pub const JOBS: &str = r#""queue""#;
+    pub const JOBS: super::Fixture<super::Queue> = ("\"queue\"", super::Queue::read);
     /// Key `media` of `needs`.
-    pub const MEDIA: &str = r#"{"bucket":{"cors":["https://example.com","http://localhost:3000"],"expire":"30d","public":true,"versions":true}}"#;
+    pub const MEDIA: super::Fixture<super::ObjectStorage> = ("{\"bucket\":{\"cors\":[\"https://example.com\",\"http://localhost:3000\"],\"expire\":\"30d\",\"public\":true,\"versions\":true}}", super::ObjectStorage::read);
     /// Key `sessions` of `needs`.
-    pub const SESSIONS: &str = r#""kv""#;
+    pub const SESSIONS: super::Fixture<super::KeyValue> = ("\"kv\"", super::KeyValue::read);
     /// Key `uploads` of `needs`.
-    pub const UPLOADS: &str = r#"{"receive":{"queue":{"queue":{"name":"uploads"}}}}"#;
+    pub const UPLOADS: super::Fixture<super::Queue> = ("{\"receive\":{\"queue\":{\"queue\":{\"name\":\"uploads\"}}}}", super::Queue::read);
 }

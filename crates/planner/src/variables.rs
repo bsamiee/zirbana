@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use secrecy::{ExposeSecret as _, SecretString};
 use zirbana_catalog::{Base, Member, Property, REGION, ports};
 use zirbana_document::{App, Source};
-use zirbana_types::{Duration, Kind, Name, reserved};
+use zirbana_types::{Kind, Name, reserved};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -16,7 +16,7 @@ pub enum Connection<'share> {
     Prefix { spelling: &'share str, password: &'share SecretString },
     Bucket { spelling: &'share str, id: &'share SecretString, secret: &'share SecretString },
     Queue { name: &'share str, role: &'share str, database: &'share str, password: &'share SecretString },
-    Stream { spelling: &'share str, app: &'share Name, retention: Duration, password: &'share SecretString },
+    Stream { spelling: &'share str, app: &'share Name, password: &'share SecretString },
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -57,19 +57,16 @@ pub fn outputs(connection: Connection<'_>, member: Member, loopback: &BTreeMap<N
         ],
         (Connection::Queue { name, role, database, password }, &[_, pooler]) =>
             vec![(Property::Store, member.to_string()), (Property::Url, url(role, password, pooler, database)), (Property::Name, name.to_owned())],
-        (Connection::Stream { spelling, app, retention, password }, &[_, pooler]) => vec![
-            (Property::Store, member.to_string()),
-            (Property::Url, url(spelling, password, pooler, spelling)),
-            (Property::Name, spelling.to_owned()),
-            (Property::Retention, retention.to_string()),
-            (Property::App, app.to_string()),
-        ],
+        (Connection::Stream { spelling, app, password }, &[_, pooler]) => {
+            let located = (Property::Url, url(spelling, password, pooler, spelling));
+            vec![(Property::Store, member.to_string()), located, (Property::Name, spelling.to_owned()), (Property::App, app.to_string())]
+        }
         (
             Connection::Database { spelling: _, password: _ }
             | Connection::Prefix { spelling: _, password: _ }
             | Connection::Bucket { spelling: _, id: _, secret: _ }
             | Connection::Queue { name: _, role: _, database: _, password: _ }
-            | Connection::Stream { spelling: _, app: _, retention: _, password: _ },
+            | Connection::Stream { spelling: _, app: _, password: _ },
             _,
         ) => return None,
     };

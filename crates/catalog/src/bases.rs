@@ -7,7 +7,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_with::{MapPreventDuplicates, serde_as};
-use zirbana_types::{Command, Key, Text, VariableName};
+use zirbana_types::{Command, Key, Role, Text, VariableName};
 
 use self::closure::within;
 use self::recipe::{copied, quoted, recipe, repo};
@@ -29,16 +29,16 @@ const DEBIAN: &str = "public.ecr.aws/docker/library/debian:13.8-slim@sha256:8aa5
 #[serde(rename_all = "lowercase")]
 pub enum Base {
     #[schemars(description = "A package folder of a pnpm workspace.")]
-    #[schemars(extend("x-zirbana" = { "builder": { "name": "node", "module": "zirbana", "positional": ["folder"] } }))]
+    #[schemars(transform = Role::Builder { name: "node", module: "zirbana", positional: vec!["folder"] })]
     Node(Package),
     #[schemars(description = "A project folder of a uv workspace.")]
-    #[schemars(extend("x-zirbana" = { "builder": { "name": "python", "module": "zirbana", "positional": ["folder"] } }))]
+    #[schemars(transform = Role::Builder { name: "python", module: "zirbana", positional: vec!["folder"] })]
     Python(Package),
     #[schemars(description = "A .NET project file.")]
-    #[schemars(extend("x-zirbana" = { "builder": { "name": "dotnet", "module": "zirbana", "positional": ["project"] } }))]
+    #[schemars(transform = Role::Builder { name: "dotnet", module: "zirbana", positional: vec!["project"] })]
     Dotnet(Dotnet),
     #[schemars(description = "A crate folder of a Cargo workspace.")]
-    #[schemars(extend("x-zirbana" = { "builder": { "name": "rust", "module": "zirbana", "positional": ["folder"] } }))]
+    #[schemars(transform = Role::Builder { name: "rust", module: "zirbana", positional: vec!["folder"] })]
     Rust(Crate),
 }
 
@@ -62,7 +62,7 @@ pub struct Package {
         setting's key.")]
     #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
     #[serde(default)]
-    #[schemars(with = "BTreeMap<String, String>", extend("x-zirbana" = { "key": "settings" }))]
+    #[schemars(with = "BTreeMap<String, String>", transform = Role::Key("settings"))]
     pub env: BTreeMap<VariableName, Key>,
 }
 
@@ -86,7 +86,7 @@ pub struct Dotnet {
         setting's key.")]
     #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
     #[serde(default)]
-    #[schemars(with = "BTreeMap<String, String>", extend("x-zirbana" = { "key": "settings" }))]
+    #[schemars(with = "BTreeMap<String, String>", transform = Role::Key("settings"))]
     pub env: BTreeMap<VariableName, Key>,
 }
 
@@ -113,7 +113,7 @@ pub struct Crate {
         setting's key.")]
     #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
     #[serde(default)]
-    #[schemars(with = "BTreeMap<String, String>", extend("x-zirbana" = { "key": "settings" }))]
+    #[schemars(with = "BTreeMap<String, String>", transform = Role::Key("settings"))]
     pub env: BTreeMap<VariableName, Key>,
 }
 

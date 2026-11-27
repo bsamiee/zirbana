@@ -56,7 +56,7 @@ struct Arguments {
 #[command(about = "Each command of the engine", long_about = None)]
 enum Command {
     #[command(about = "Prints the document the definition in this directory produces", long_about = None)]
-    Emit,
+    Emit(Home),
     #[command(about = "Prints what an apply of an environment would change, and changes nothing: of `local`, on this computer, and of another, \
         what runs on which machine and each image with its digest and the registry that signs it", long_about = None)]
     Plan {
@@ -220,6 +220,8 @@ enum EngineError {
     #[error("could not write a value as JSON")]
     Encode(#[from] serde_json::Error),
     #[error("could not place the file app `{app}` reads its resources through")]
+    Placed { app: Name, source: zirbana_codegen::ConfigError },
+    #[error("could not write the file app `{app}` reads its resources through")]
     Resources { app: Name, source: zirbana_codegen::CodegenError },
     #[error("could not place the module app `{app}` reads its resources through")]
     Module { app: Name, source: Unrooted },
@@ -390,11 +392,13 @@ impl From<EngineError> for ExitCode {
             | EngineError::Unplaced { environment: _ }
             | EngineError::Unshared { owner: _, category: _ }
             | EngineError::Unfixed { category: _ } => Self::Unavailable,
-            EngineError::Io { operation: Operation::Memory | Operation::Process(_) | Operation::Answer | Operation::Hold, source: _ } | EngineError::Encode(_) => Self::Software,
+            EngineError::Io { operation: Operation::Memory | Operation::Process(_) | Operation::Answer | Operation::Hold, source: _ }
+            | EngineError::Encode(_)
+            | EngineError::Resources { app: _, source: _ } => Self::Software,
             EngineError::Log(_) | EngineError::Absent { environment: _, held: _ } | EngineError::Stranger { app: _, held: _ } => Self::Usage,
             EngineError::Definitions([(_, false), (_, false)]) => Self::NoInput,
             EngineError::Definitions(_) | EngineError::Failed { definition: _, source: _ } | EngineError::Unwritten(_) | EngineError::Unset(_) => Self::Config,
-            EngineError::Refused { source: _, written: _ } | EngineError::Resources { app: _, source: _ } | EngineError::Unkept { instance: _ } => Self::DataErr,
+            EngineError::Refused { source: _, written: _ } | EngineError::Placed { app: _, source: _ } | EngineError::Unkept { instance: _ } => Self::DataErr,
             EngineError::System { operation: _, source: _ } => Self::OsErr,
             EngineError::Decode { operation: _, source: _ } | EngineError::Line(_) | EngineError::Unserved { operation: _, answer: _ } | EngineError::Unheld { label: _ } | EngineError::Closed =>
                 Self::Protocol,
@@ -428,7 +432,8 @@ impl From<EngineError> for ExitCode {
                 Unrooted::Metadata { manifest: _, source: cargo_metadata::Error::CargoMetadata { stderr: _ } }
                 | Unrooted::Unpackaged { manifest: _ }
                 | Unrooted::Backend { holder: _ }
-                | Unrooted::Rootless { bin: _ } => Self::DataErr,
+                | Unrooted::Rootless
+                | Unrooted::Binless { bin: _ } => Self::DataErr,
                 Unrooted::Metadata { manifest: _, source: cargo_metadata::Error::Utf8(_) | cargo_metadata::Error::ErrUtf8(_) | cargo_metadata::Error::Json(_) | cargo_metadata::Error::NoJson } =>
                     Self::Protocol,
             },
@@ -466,7 +471,7 @@ fn main() -> process::ExitCode {
         let filter = EnvFilter::builder().with_default_directive(verbosity.tracing_level_filter().into()).parse(log.unwrap_or_default())?;
         tracing_subscriber::fmt().with_env_filter(filter).with_writer(io::stderr).init();
         match command {
-            Command::Emit => done(commands::emit::run()),
+            Command::Emit(Home { home }) => done(commands::emit::run(&home)),
             Command::Plan { environment, json, host, doppler_token } => done(commands::plan::run(&environment, json, &host, doppler_token.as_ref())),
             Command::Apply { environment, parallel, host } => done(commands::apply::run(&environment, parallel, &host)),
             Command::Up(host) => done(commands::up::run(&host)),

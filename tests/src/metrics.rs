@@ -174,7 +174,12 @@ enum Crates {
     &[],
     &[DependencyKind::Normal, DependencyKind::Build, DependencyKind::Development]
 )]
-#[case::no_crate_reaches_xtask(Crates::MembersBut(&["xtask"]), Crates::Named(&["xtask"]), &[], &[DependencyKind::Normal, DependencyKind::Build, DependencyKind::Development])]
+#[case::no_crate_but_tests_reaches_xtask(
+    Crates::MembersBut(&["xtask", "zirbana-tests"]),
+    Crates::Named(&["xtask"]),
+    &[],
+    &[DependencyKind::Normal, DependencyKind::Build, DependencyKind::Development]
+)]
 fn crates_reach_no_crate_their_direction_refuses(#[case] roots: Crates, #[case] refused: Crates, #[case] effects: &[&str], #[case] kinds: &[DependencyKind]) -> Result<(), cargo_metadata::Error> {
     const TARGETS: [&str; 3] = ["aarch64-apple-darwin", "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"];
     let metadata = MetadataCommand::new().other_options(TARGETS.into_iter().flat_map(|target| ["--filter-platform", target]).map(str::to_owned).collect::<Vec<_>>()).exec()?;
