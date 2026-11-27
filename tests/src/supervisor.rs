@@ -7,7 +7,6 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::string::FromUtf8Error;
 
-use jiff::ToSpan as _;
 use nonempty_collections::NEVec;
 use rstest::rstest;
 use zirbana_document::{CommandLine, Daemon, Document, DocumentError, Program, Scope};
@@ -958,7 +957,7 @@ fn daemon_takes_its_change_after_each_daemon_it_starts_after() -> Result<(), Fai
 #[case::unchanged(Held::Wanted, RUNNING_JOB, false)]
 fn load_and_reload_carry_the_probe_of_their_daemon(#[case] file: Held, #[case] status: Status, #[case] waits: bool) -> Result<(), Failure> {
     let (changes, _) = planned_sync(Os::Macos, r#","keep":{"ready":{"tcp":9100,"within":"30s"}}"#, &[file], status)?;
-    let probe = Ready::Tcp(TcpProbe { tcp: const { NonZero::new(9100).unwrap() }, within: Duration::try_from(30.seconds())? });
+    let probe = Ready::Tcp(TcpProbe { tcp: const { NonZero::new(9100).unwrap() }, within: "30s".parse::<Duration>()? });
     assert_eq!(changes.into_iter().map(|change| change.ready).collect::<Vec<_>>(), [waits.then(|| Box::new(probe))], "held: {file:?}, job: {status:?}");
     Ok(())
 }

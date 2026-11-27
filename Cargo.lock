@@ -6253,6 +6253,7 @@ dependencies = [
  "derive_more",
  "heck",
  "http",
+ "itertools",
  "jiff 1.0.3",
  "nonempty-collections",
  "nutype",

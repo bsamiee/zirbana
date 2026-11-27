@@ -86,7 +86,11 @@ fn first_sweep_records_the_labels_deadline_and_renews_nothing(#[case] networks: 
 #[test]
 fn renewal_fails_on_a_time_label_of_no_time_above_zero() {
     let traffic = stats(Some(&[("zirbana.tools.local", Some(17_385), 50)]));
-    assert_matches!(renewal(Some(&RECORD), LABEL, &summary("soon"), &traffic, NOW), Err(RenewalError::Jiff(_)), "`zirbana.time` of `soon`");
+    assert_matches!(
+        renewal(Some(&RECORD), LABEL, &summary("soon"), &traffic, NOW),
+        Err(RenewalError::Time(Refusal::Value { rule: Rule::Duration, found })) if found == "soon",
+        "`zirbana.time` of `soon`"
+    );
     assert_matches!(
         renewal(Some(&RECORD), LABEL, &summary("0s"), &traffic, NOW),
         Err(RenewalError::Time(Refusal::Value { rule: Rule::Duration, found })) if found == "0s",

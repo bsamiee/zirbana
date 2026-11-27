@@ -60,7 +60,7 @@ pub struct Placed {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Form {
     Machine { member: Member, on: Id<{ Kind::Machine }>, keep: Keep },
-    Vendor(zirbana_types::Form),
+    Vendor(zirbana_types::Vendor),
 }
 
 pub(crate) fn instances(document: &Document, environment: &Environment, shares: BTreeSet<(Category, Share)>) -> (Vec<Instance<Placed>>, Vec<Refusal>) {
@@ -72,7 +72,7 @@ pub(crate) fn instances(document: &Document, environment: &Environment, shares: 
             (Thing::Part(part), None) => zirbana_document::category(*part) == category,
             (Thing::Instance(_), None) | (Thing::Part(_), Some(_)) | (Thing::Process(_) | Thing::Container(_) | Thing::Daemon(_), _) => false,
         });
-        let stated_form = |forms: &[zirbana_types::Form]| forms.iter().find(|form| offered(**form) == Some(category)).copied();
+        let stated_form = |forms: &[zirbana_types::Vendor]| forms.iter().find(|form| offered(**form) == Some(category)).copied();
         let vendor = match placing {
             Some(Place { thing: _, on: Some(On::Form(form)), replicas: _ }) => Some(*form),
             Some(Place { thing: _, on: Some(On::Machines(_)), replicas: _ }) => None,
@@ -282,7 +282,7 @@ pub(crate) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>) -> (BTr
             ShareKind::Bucket | ShareKind::Prefix | ShareKind::Project => None,
         };
         let uninstallable = extensions.into_iter().flatten().filter(|extension| !creatable(extension));
-        let uninstallable = uninstallable.map(|extension| (Field::Extension(extension.clone()), By::Postgres));
+        let uninstallable = uninstallable.map(|extension| (Field::Entry(Box::new(("extensions", extension.clone()))), By::Member("postgres")));
         let stated = interface(*category);
         let past = stated.limit.filter(|limit| owner.to_string().len() > *limit).map(|limit| (Field::Name, By::Limit(limit)));
         let spelling = spelled(owner, *category);

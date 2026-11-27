@@ -595,7 +595,7 @@ Each slot of the backend takes its form from the root's values, and no resolutio
 |  [03]   | Stored state        | Bucket `<backend>-state` at the backend's object storage form          | Files under home   |
 |  [04]   | First backup target | Backend's object storage form                                          | Unused             |
 |  [05]   | Registry            | Derived per `scheduling` of each environment                           | Unused             |
-|  [06]   | Secret store        | Age records in the state bucket, or `doppler.project(name)` in `forms` | Files under home   |
+|  [06]   | Secret store        | Age records in the state bucket, or `doppler.project()` in `forms`     | Files under home   |
 |  [07]   | Private network     | `network`                                                              | Unused             |
 
 - Each slot's value is recorded at the first apply and printed by that plan, and a later change of one is a move the plan shows
@@ -732,10 +732,10 @@ Other vendor values:
 - `backblaze.b2(bucket)` and `cloudflare.r2(bucket)` take a bucket by position, which `backup` requires and `forms` refuses
 - A bucket the engine makes for stored state or backup is private and takes no field, and a share's bucket takes its request's fields
 - A B2 bucket's region is the one its key's account fixes
-- `doppler.project(name)` takes by position the slug Doppler gives a project, the identifier its API reads a project by, held as `name`, plain text
+- `doppler.project()` takes nothing: its project is named for the backend, the name Doppler's API reads it by
 - A person makes that project before a first apply, since it holds every credential, and the engine reads it and never creates it
 - Each environment reads the config of its own name in that project
-- Doppler's answer at planning is the one check of the slug, since Doppler publishes no slug grammar and no name length
+- Doppler's answer at planning is the one check of that name, since Doppler publishes no grammar and no length for a project's name
 
 ### [04.8]-[VENDOR_TRIALS]
 

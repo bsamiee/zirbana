@@ -34,13 +34,10 @@ pub(super) fn unit(program: &str, daemon: &Daemon<Keep, Scope>, after: impl Iter
     let raw = |text: &str| if text.contains(['\n', '\r']) { Err(io::Error::new(io::ErrorKind::InvalidInput, "a line break ends a line of a unit")) } else { Ok(text.replace('%', "%%")) };
     let line = iter::once(word(program, false)).chain(arguments.iter().map(|argument| word(argument, true)));
     let service = [
-        Some(
-            match ready {
-                Some(Ready::Notify) => "Type=notify\nTimeoutStartSec=60",
-                Some(Ready::Http(_) | Ready::Tcp(_) | Ready::Exec(_)) | None => "Type=exec",
-            }
-            .to_owned(),
-        ),
+        Some(match ready {
+            Some(Ready::Notify) => format!("Type=notify\nTimeoutStartSec={}", Ready::within().seconds()),
+            Some(Ready::Http(_) | Ready::Tcp(_) | Ready::Exec(_)) | None => "Type=exec".to_owned(),
+        }),
         Some(format!("ExecStart={}", line.format(" "))),
         Some(format!("EnvironmentFile={}", raw(environment)?)),
         Some(format!("WorkingDirectory={}", raw(cwd)?)),

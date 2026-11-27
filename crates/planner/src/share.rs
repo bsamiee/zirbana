@@ -137,8 +137,8 @@ pub fn planned(wanted: &[Wanted<'_>], observed: &Server) -> Result<Vec<Step>, NE
             let sql = folder.into_iter().flatten().filter(|(path, _)| path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("sql")));
             let (applied, unrun) = sql.partition_map::<Vec<_>, Vec<_>, _, _, _>(|(path, bytes)| match (path.extension() == Some(OsStr::new("sql")), path.parent() == Some(Path::new(""))) {
                 (true, true) => Either::Left((path.clone(), bytes.clone())),
-                (true, false) => Either::Right(refusal(Field::Sql(path.display().to_string()), By::Nested)),
-                (false, _) => Either::Right(refusal(Field::Sql(path.display().to_string()), By::Cased)),
+                (true, false) => Either::Right(refusal(Field::Entry(Box::new(("structure", path.display().to_string()))), By::Nested)),
+                (false, _) => Either::Right(refusal(Field::Entry(Box::new(("structure", path.display().to_string()))), By::Cased)),
             });
             let pieces = applied.iter().flat_map(|(path, bytes)| [path.as_os_str().as_encoded_bytes(), bytes.as_slice()]);
             let hash = folder.map(|_| {
@@ -185,7 +185,7 @@ pub fn planned(wanted: &[Wanted<'_>], observed: &Server) -> Result<Vec<Step>, NE
             let used = (worked && schema.is_none_or(|schema| !schema.used)).then(|| Step::Use { database: spelling.to_owned(), role: spelling.to_owned() });
             let sending = senders.iter().filter(|role| schema.is_none_or(|schema| !schema.senders.contains(*role))).map(|role| Step::Send { database: spelling.to_owned(), role: role.clone() });
             let folded = hash.filter(|_| apply).map(|hash| Step::Apply { database: spelling.to_owned(), files: applied.clone(), hash });
-            let refused = iter::chain(unrun, changed.then(|| refusal(Field::Structure, By::Changed))).collect::<Vec<_>>();
+            let refused = iter::chain(unrun, changed.then(|| refusal(Field::Option("structure"), By::Changed))).collect::<Vec<_>>();
             let steps = roles.chain(stray).chain(unmoved).chain(database).chain(bounded).chain(created).chain(installed).chain(rows).chain(used).chain(sending).chain(folded);
             (steps.collect::<Vec<_>>(), refused)
         })

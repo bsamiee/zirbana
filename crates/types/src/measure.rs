@@ -4,53 +4,51 @@ use core::str::FromStr;
 use bytesize::ByteSize;
 use jiff::{SignedDuration, Span, SpanRelativeTo};
 use schemars::JsonSchema;
-use serde::Deserialize;
 use serde_with::DeserializeFromStr;
 
 use crate::{Refusal, Rule};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, JsonSchema, derive_more::AsRef)]
+// --- [MODELS] --------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, DeserializeFromStr, JsonSchema, derive_more::AsRef, derive_more::Display)]
 #[schemars(description = "A span of time above zero, as jiff reads text: its friendly form (`'2d'`, `'30s'`, `'1h 30m'`) or ISO 8601 \
     (`'PT30S'`).\n\nA day counts 24 hours, so `'2d'` and `'48h'` are one length, and a month or a year, whose length no count of days fixes, is \
     refused.")]
-#[serde(try_from = "Span")]
 #[schemars(with = "String")]
-pub struct Duration(pub(crate) SignedDuration);
-
-impl TryFrom<Span> for Duration {
-    type Error = Refusal;
-
-    fn try_from(value: Span) -> Result<Self, Self::Error> {
-        match value.to_duration(SpanRelativeTo::days_are_24_hours()) {
-            Ok(length) if length.is_positive() => Ok(Self(length)),
-            Ok(_) | Err(_) => Err(Refusal::Value { rule: Rule::Duration, found: format!("{value:#}") }),
-        }
-    }
-}
+#[display("{_0:#}")]
+pub struct Duration(SignedDuration);
 
 impl Duration {
     #[must_use]
-    pub const fn days(count: NonZero<u16>) -> Self { Self(SignedDuration::from_hours(24 * count.get() as i64)) }
+    pub const fn from_secs(count: NonZero<u32>) -> Self { Self(SignedDuration::from_secs(count.get() as i64)) }
 
     #[must_use]
-    pub fn seconds(self) -> i64 { self.0.as_secs().saturating_add(i64::from(self.0.subsec_nanos() > 0)) }
+    pub fn seconds(self) -> i64 { self.0.as_secs() + i64::from(self.0.subsec_nanos() > 0) }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+impl FromStr for Duration {
+    type Err = Refusal;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> { length(s, Rule::Duration).map(Self) }
+}
+
+impl From<Duration> for core::time::Duration {
+    fn from(value: Duration) -> Self { value.0.unsigned_abs() }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, DeserializeFromStr, JsonSchema)]
 #[schemars(description = "A time of whole days above zero, read as a duration is and counted in days, as `expire` of a bucket holds it.")]
-#[serde(try_from = "Span")]
 #[schemars(with = "String")]
 pub struct Days(pub NonZero<u64>);
 
-impl TryFrom<Span> for Days {
-    type Error = Refusal;
+impl FromStr for Days {
+    type Err = Refusal;
 
-    fn try_from(value: Span) -> Result<Self, Self::Error> {
-        let refused = || Refusal::Value { rule: Rule::Days, found: format!("{value:#}") };
-        match value.to_duration(SpanRelativeTo::days_are_24_hours()) {
-            Ok(length) if length.is_positive() && length.subsec_nanos() == 0 && length.as_secs() % 86_400 == 0 => NonZero::new(length.as_secs().unsigned_abs() / 86_400).map(Self).ok_or_else(refused),
-            Ok(_) | Err(_) => Err(refused()),
-        }
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        const DAY: u64 = 86_400;
+        let length = length(s, Rule::Days)?.unsigned_abs();
+        let whole = (length.subsec_nanos() == 0 && length.as_secs().is_multiple_of(DAY)).then_some(length.as_secs() / DAY);
+        whole.and_then(NonZero::new).map(Self).ok_or_else(|| Refusal::Value { rule: Rule::Days, found: s.to_owned() })
     }
 }
 
@@ -64,10 +62,19 @@ impl FromStr for Size {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let refused = || Refusal::Value { rule: Rule::Size, found: s.to_owned() };
-        match s.parse::<ByteSize>().map(|size| size.as_u64()) {
-            Ok(u64::MAX) if s.trim_end_matches(['b', 'B']).trim_end().parse::<u64>() != Ok(u64::MAX) => Err(refused()),
-            Ok(bytes) => NonZero::new(bytes).map(Self).ok_or_else(refused),
+        match s.parse::<ByteSize>() {
+            Ok(ByteSize(u64::MAX)) if s.trim_end_matches(['b', 'B']).trim_end().parse::<u64>() != Ok(u64::MAX) => Err(refused()),
+            Ok(ByteSize(bytes)) => NonZero::new(bytes).map(Self).ok_or_else(refused),
             Err(_) => Err(refused()),
         }
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn length(text: &str, rule: Rule) -> Result<SignedDuration, Refusal> {
+    match text.parse::<Span>().and_then(|span| span.to_duration(SpanRelativeTo::days_are_24_hours())) {
+        Ok(length) if length.is_positive() => Ok(length),
+        Ok(_) | Err(_) => Err(Refusal::Value { rule, found: text.to_owned() }),
     }
 }

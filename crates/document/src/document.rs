@@ -7,7 +7,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_path_to_error::Error;
 use serde_with::{DeserializeFromStr, serde_as};
-use zirbana_types::{Form, Name, Object, Refusal, Rule, Subject, Word, read};
+use zirbana_types::{Name, Object, Refusal, Rule, Subject, Vendor, Word, read};
 
 use crate::{App, Environment, Local, Network, app, environment, slots};
 
@@ -39,9 +39,9 @@ pub struct Document {
     #[schemars(description = "Each category's form, and each slot's, in every environment with machines, where an environment's own `forms` states \
         one that differs:\nits object storage form holds stored state and each environment's first backup target, and a backend with machines \
         states one.")]
-    #[serde_as(deserialize_as = "Vec<Word<Form>>")]
+    #[serde_as(deserialize_as = "Vec<Word<Vendor>>")]
     #[serde(default)]
-    pub forms: Vec<Form> = Vec::new(),
+    pub forms: Vec<Vendor> = Vec::new(),
     #[schemars(description = "This computer, an environment every backend has whether or not it is stated.")]
     #[serde_as(deserialize_as = "Option<Object<Local>>")]
     #[serde(default)]

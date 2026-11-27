@@ -156,7 +156,7 @@ pub struct Objects {
 #[serde(default, deny_unknown_fields)]
 pub struct Stream {
     #[schemars(description = "How long an entry no group read is kept: 7 days unless stated.")]
-    pub retention: Duration = Duration::days(const { NonZero::new(7).unwrap() }),
+    pub retention: Duration = Duration::from_secs(const { NonZero::new(7 * 86_400).unwrap() }),
 }
 
 #[derive(Debug, Default, PartialEq, Eq, JsonSchema)]
@@ -168,7 +168,7 @@ pub struct Queue {
     #[schemars(with = "Option<String>")]
     pub name: Option<Name> = None,
     #[schemars(description = "How long finished and dead work is kept: 7 days unless stated.")]
-    pub retention: Duration = Duration::days(const { NonZero::new(7).unwrap() }),
+    pub retention: Duration = Duration::from_secs(const { NonZero::new(7 * 86_400).unwrap() }),
     #[schemars(description = "The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that \
         request's value and prints as\nits key: a private queue's alone, since a named queue's receiver states its own.")]
     #[schemars(with = "Option<String>", extend("x-zirbana" = { "key": "needs" }))]

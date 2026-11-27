@@ -122,9 +122,11 @@ fn plan_free(asks: &[Ask], observed: Vec<(&str, Observed)>, free: u64) -> Result
     Ok(planned(&wanted, &Server { free, shares: observed.into_iter().map(|(spelling, seen)| (spelling.to_owned(), seen)).collect() }))
 }
 
-fn refused(ask: Ask, by: By) -> Result<Refusal, Refusal> { Ok(Refusal::Unhonored { subject: Subject::Owner(owner(ask.app, ask.key)?), field: Field::Structure, by }) }
+fn refused(ask: Ask, by: By) -> Result<Refusal, Refusal> { Ok(Refusal::Unhonored { subject: Subject::Owner(owner(ask.app, ask.key)?), field: Field::Option("structure"), by }) }
 
-fn refused_file(ask: Ask, path: &str, by: By) -> Result<Refusal, Refusal> { Ok(Refusal::Unhonored { subject: Subject::Owner(owner(ask.app, ask.key)?), field: Field::Sql(path.to_owned()), by }) }
+fn refused_file(ask: Ask, path: &str, by: By) -> Result<Refusal, Refusal> {
+    Ok(Refusal::Unhonored { subject: Subject::Owner(owner(ask.app, ask.key)?), field: Field::Entry(Box::new(("structure", path.to_owned()))), by })
+}
 
 fn create_role(role: &str) -> Step { Step::CreateRole { role: role.to_owned() } }
 

@@ -7,7 +7,7 @@ use proptest::{prop_assert_eq, proptest};
 use rstest::rstest;
 use zirbana_document::{Bucket, Capacity, Document, DocumentError, Environment, Machine, Member, Network, Schema, Zone};
 use zirbana_providers::{backblaze, cloudflare, digitalocean};
-use zirbana_types::{Form, Name, Refusal, Rule, ZoneId};
+use zirbana_types::{Name, Refusal, Rule, Vendor, ZoneId};
 
 use crate::document::golden;
 
@@ -38,11 +38,11 @@ fn vendor_values_of_their_required_fields_alone_decode_as_written() -> Result<()
         schema: Schema,
         backend: Name::try_new("studio")?,
         network: Some(Network::Tailscale),
-        forms: vec![Form::Backblaze],
+        forms: vec![Vendor::Backblaze],
         environments: vec![Environment {
             id: "environment:production".parse()?,
             machines: vec![Machine { id: "machine:web".parse()?, capacity: Capacity::Digitalocean(digitalocean::Server { size: "<plan>".to_owned(), region: None }) }],
-            forms: vec![Form::Cloudflare],
+            forms: vec![Vendor::Cloudflare],
             members: vec![Member::Rustfs],
             backup: Some(Bucket::Backblaze(backblaze::B2 { bucket: "studio-backup".to_owned() })),
             ..
@@ -59,12 +59,12 @@ fn vendor_values_with_every_field_decode_as_written() -> Result<(), Box<dyn core
         schema: Schema,
         backend: Name::try_new("studio")?,
         network: Some(Network::Tailscale),
-        forms: vec![Form::Cloudflare, Form::Doppler],
+        forms: vec![Vendor::Cloudflare, Vendor::Doppler],
         environments: vec![Environment {
             id: "environment:production".parse()?,
             zone: Some(Zone::Cloudflare(cloudflare::Zone { id: "zone:example.com".parse()? })),
             machines: vec![Machine { id: "machine:web".parse()?, capacity: Capacity::Digitalocean(digitalocean::Server { size: "<plan>".to_owned(), region: Some("<region>".to_owned()) }) }],
-            forms: vec![Form::Backblaze],
+            forms: vec![Vendor::Backblaze],
             members: vec![Member::Rustfs],
             backup: Some(Bucket::Cloudflare(cloudflare::R2 { bucket: "studio-backup".to_owned() })),
             ..
@@ -100,7 +100,7 @@ fn empty_list_decodes_as_one_left_out(#[case] empty: &str, #[case] absent: &str)
 fn two_forms_of_one_category_decode_for_the_resolver_to_refuse() -> Result<(), DocumentError> {
     let decoded = golden(&in_environment("forms", r#"["backblaze.b2","cloudflare.r2"]"#))?;
     let forms = decoded.environments.into_iter().map(|environment| environment.forms).collect::<Vec<_>>();
-    assert_eq!(forms, [vec![Form::Backblaze, Form::Cloudflare]], "decode holds both forms of one category, which the resolver refuses");
+    assert_eq!(forms, [vec![Vendor::Backblaze, Vendor::Cloudflare]], "decode holds both forms of one category, which the resolver refuses");
     Ok(())
 }
 

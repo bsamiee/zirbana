@@ -1,11 +1,12 @@
 use core::marker::ConstParamTy;
-use core::net::{AddrParseError, IpAddr, Ipv4Addr, Ipv6Addr};
+use core::net::{AddrParseError, Ipv6Addr};
 use core::num::NonZero;
 use core::str::FromStr;
 use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
 
 use heck::{AsSnakeCase, AsUpperCamelCase};
+use itertools::Itertools as _;
 use nutype::nutype;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::value::MapAccessDeserializer;
@@ -14,6 +15,60 @@ use serde::{Deserialize, Serialize};
 use serde_with::DeserializeFromStr;
 
 use crate::{Refusal, Rule, Tagged};
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, ConstParamTy, derive_more::Display, derive_more::FromStr)]
+#[display(rename_all = "lowercase")]
+#[from_str(rename_all = "lowercase")]
+pub enum Kind {
+    App,
+    Container,
+    Daemon,
+    Machine,
+    Environment,
+    Instance,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
+#[serde(rename_all = "kebab-case")]
+#[display(rename_all = "kebab-case")]
+pub enum Generated {
+    Password,
+    AccessKeyId,
+    SecretAccessKey,
+    KeyEncryptionKey,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, JsonSchema, derive_more::Display)]
+#[schemars(description = "Part a request names by its builder's word, passed uncalled.\n\nAn instance runs one, and a place row places the \
+    instance its requests derive. A queue is none, since its share sits on PostgreSQL.")]
+#[serde(rename_all = "lowercase")]
+#[display(rename_all = "lowercase")]
+pub enum Part {
+    #[schemars(description = "PostgreSQL.")]
+    Postgres,
+    #[schemars(description = "Object storage.")]
+    Bucket,
+    #[schemars(description = "A cache.")]
+    Cache,
+    #[schemars(description = "Key-value data kept and never evicted.")]
+    Kv,
+    #[schemars(description = "A stream.")]
+    Stream,
+    #[schemars(description = "The environment's directory, which signs its users in.")]
+    Identity,
+}
+
+// --- [CONSTANTS] -----------------------------------------------------------------------
+
+const NAME: &str = "(?!.{64})[a-z](?:-?[a-z0-9])*";
+
+const DOMAIN: &str = r"(?!.{254})[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*";
+
+// --- [MODELS] --------------------------------------------------------------------------
+
+// --- [TEXT]
 
 #[nutype(validate(with = named, error = Refusal), derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, Display, FromStr), derive_unchecked(DeserializeFromStr))]
 pub struct Name(String);
@@ -25,10 +80,6 @@ fn named(name: &str) -> Result<(), Refusal> {
     }
 }
 
-fn labelled(rest: &[u8]) -> bool { rest.len() < 63 && rest.last() != Some(&b'-') && rest.iter().all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-')) }
-
-fn dotted(text: &str) -> bool { text.len() <= 253 && text.split('.').all(|label| matches!(label.as_bytes(), [b'a'..=b'z' | b'0'..=b'9', rest @ ..] if labelled(rest))) }
-
 #[nutype(validate(with = domained, error = Refusal), derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, Display, FromStr), derive_unchecked(DeserializeFromStr))]
 pub struct Domain(String);
 
@@ -38,7 +89,7 @@ fn domained(domain: &str) -> Result<(), Refusal> { dotted(domain).ok_or_else(|| 
 pub struct Host(String);
 
 fn hosted(host: &str) -> Result<(), Refusal> {
-    match host.parse::<IpAddr>() {
+    match host.parse::<Ipv6Addr>() {
         Ok(_) => Ok(()),
         Err(AddrParseError { .. }) if dotted(host) => Ok(()),
         Err(AddrParseError { .. }) => Err(Refusal::Value { rule: Rule::Host, found: host.to_owned() }),
@@ -50,10 +101,9 @@ pub struct Origin(String);
 
 fn originated(origin: &str) -> Result<(), Refusal> {
     let scheme = |scheme: &str| matches!(scheme.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z', rest @ ..] if rest.iter().all(|byte| byte.is_ascii_alphanumeric() || b"+-.".contains(byte)));
-    let host = |host: &str| match (host.strip_prefix('[').and_then(|address| address.strip_suffix(']')), host.parse::<Ipv4Addr>()) {
-        (Some(address), Ok(_) | Err(AddrParseError { .. })) => address.parse::<Ipv6Addr>().is_ok(),
-        (None, Ok(_)) => true,
-        (None, Err(AddrParseError { .. })) => dotted(host),
+    let host = |host: &str| match host.strip_prefix('[').and_then(|address| address.strip_suffix(']')) {
+        Some(address) => address.parse::<Ipv6Addr>().is_ok(),
+        None => dotted(host),
     };
     let port = |digits: &str| digits.bytes().all(|byte| byte.is_ascii_digit()) && digits.parse::<NonZero<u16>>().is_ok();
     let located = |rest: &str| match rest.rsplit_once(':') {
@@ -79,12 +129,15 @@ fn keyed(key: &str) -> Result<(), Refusal> {
         "Deconstruct",
         "EqualityContract",
         "Equals",
+        "Finalize",
         "Fixtures",
         "GetHashCode",
         "GetType",
+        "IdentityValues",
         "KeyValueValues",
         "Keywords",
         "Load",
+        "MailValues",
         "MemberwiseClone",
         "ObjectStorageValues",
         "PrintMembers",
@@ -92,6 +145,7 @@ fn keyed(key: &str) -> Result<(), Refusal> {
         "ReferenceEquals",
         "RelationalDatabaseValues",
         "Resources",
+        "ReverseProxyValues",
         "StreamValues",
         "ToString",
     ];
@@ -110,40 +164,34 @@ fn inside(folder: &Path) -> Result<(), Refusal> {
     folder.components().all(|component| matches!(component, Component::Normal(_) | Component::CurDir)).ok_or_else(refused)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, ConstParamTy, derive_more::Display, derive_more::FromStr)]
-#[display(rename_all = "lowercase")]
-#[from_str(rename_all = "lowercase")]
-pub enum Kind {
-    App,
-    Container,
-    Daemon,
-    Machine,
-    Environment,
-    Instance,
+macro_rules! text {
+    ($($text:ident $(=> $pattern:expr)?),+ $(,)?) => {$(
+        impl JsonSchema for $text {
+            fn inline_schema() -> bool { true }
+
+            fn schema_name() -> Cow<'static, str> { stringify!($text).into() }
+
+            fn json_schema(_: &mut SchemaGenerator) -> Schema { json_schema!({ "type": "string" $(, "pattern": $pattern)? }) }
+        }
+    )+};
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
-#[serde(rename_all = "kebab-case")]
-#[display(rename_all = "kebab-case")]
-pub enum Generated {
-    Password,
-    AccessKeyId,
-    SecretAccessKey,
-    KeyEncryptionKey,
+text! {
+    Name => format!("^{NAME}$"),
+    Domain => format!("^{DOMAIN}$"),
+    Key => "^[A-Za-z][A-Za-z0-9]*$",
+    Host,
+    Origin,
+    Folder,
 }
 
-pub(crate) const fn reserved(kind: Kind) -> Option<&'static str> {
-    match kind {
-        Kind::Environment => Some("local"),
-        Kind::App => Some("pg"),
-        Kind::Container | Kind::Daemon | Kind::Machine | Kind::Instance => None,
-    }
-}
+// --- [IDENTITIES]
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, DeserializeFromStr, JsonSchema, derive_more::Display)]
 #[schemars(description = "Identity of one thing of one kind, written `<kind>:<name>`: the kind is part of the type, so a daemon's identity never \
     stands where a container's is wanted.")]
 #[schemars(with = "String", rename = "Id_{KIND}", extend("x-zirbana" = { "kind": KIND.to_string() }))]
+#[schemars(extend("pattern" = format!("^{KIND}:{}{NAME}$", reserved(KIND).into_iter().format_with("", |word, write| write(&format_args!("(?!{word}$)"))))))]
 #[display("{KIND}:{name}")]
 pub struct Id<const KIND: Kind> {
     pub name: Name,
@@ -162,7 +210,7 @@ impl<const KIND: Kind> FromStr for Id<KIND> {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, DeserializeFromStr, JsonSchema, derive_more::Display)]
 #[schemars(description = "Identity of a zone, written `zone:<domain>`, its domain refused as the whole text it was read from.")]
-#[schemars(with = "String", extend("x-zirbana" = { "kind": "zone" }))]
+#[schemars(with = "String", extend("x-zirbana" = { "kind": "zone" }, "pattern" = format!("^zone:{DOMAIN}$")))]
 #[display("zone:{domain}")]
 pub struct ZoneId {
     pub domain: Domain,
@@ -188,7 +236,6 @@ pub struct ProcessReference {
     #[schemars(description = "The app that declares it.")]
     pub app: Id<{ Kind::App }>,
     #[schemars(description = "Its name under that app's `processes`.")]
-    #[schemars(with = "String")]
     pub process: Name,
 }
 
@@ -198,26 +245,6 @@ pub enum Owner {
     App { app: Id<{ Kind::App }>, key: Key },
     #[display("{name}")]
     Backend { name: Name },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, JsonSchema, derive_more::Display)]
-#[schemars(description = "Part a request names by its builder's word, passed uncalled.\n\nAn instance runs one, and a place row places the \
-    instance its requests derive. A queue is none, since its share sits on PostgreSQL.")]
-#[serde(rename_all = "lowercase")]
-#[display(rename_all = "lowercase")]
-pub enum Part {
-    #[schemars(description = "PostgreSQL.")]
-    Postgres,
-    #[schemars(description = "Object storage.")]
-    Bucket,
-    #[schemars(description = "A cache.")]
-    Cache,
-    #[schemars(description = "Key-value data kept and never evicted.")]
-    Kv,
-    #[schemars(description = "A stream.")]
-    Stream,
-    #[schemars(description = "The environment's directory, which signs its users in.")]
-    Identity,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
@@ -255,9 +282,9 @@ impl<'de> Tagged<'de> for Thing {
     fn word<E>(word: &str) -> Result<Self, E>
     where E: de::Error {
         match word.split_once(':').map(|(kind, _)| kind.parse::<Kind>()) {
-            Some(Ok(Kind::Container)) => Id::deserialize(word.into_deserializer()).map(Self::Container),
-            Some(Ok(Kind::Daemon)) => Id::deserialize(word.into_deserializer()).map(Self::Daemon),
-            Some(Ok(Kind::Instance)) => Id::deserialize(word.into_deserializer()).map(Self::Instance),
+            Some(Ok(Kind::Container)) => word.parse().map(Self::Container).map_err(E::custom),
+            Some(Ok(Kind::Daemon)) => word.parse().map(Self::Daemon).map_err(E::custom),
+            Some(Ok(Kind::Instance)) => word.parse().map(Self::Instance).map_err(E::custom),
             Some(Ok(Kind::App | Kind::Machine | Kind::Environment) | Err(_)) => Err(E::invalid_value(Unexpected::Str(word), &Self::EXPECTED)),
             None => Part::deserialize(word.into_deserializer()).map(Self::Part),
         }
@@ -268,3 +295,17 @@ impl<'de> Tagged<'de> for Thing {
         ProcessReference::deserialize(MapAccessDeserializer::new(map)).map(Self::Process)
     }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) const fn reserved(kind: Kind) -> Option<&'static str> {
+    match kind {
+        Kind::Environment => Some("local"),
+        Kind::App => Some("pg"),
+        Kind::Container | Kind::Daemon | Kind::Machine | Kind::Instance => None,
+    }
+}
+
+fn labelled(rest: &[u8]) -> bool { rest.len() < 63 && rest.last() != Some(&b'-') && rest.iter().all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-')) }
+
+fn dotted(text: &str) -> bool { text.len() <= 253 && text.split('.').all(|label| matches!(label.as_bytes(), [b'a'..=b'z' | b'0'..=b'9', rest @ ..] if labelled(rest))) }

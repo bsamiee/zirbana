@@ -1,6 +1,5 @@
 use std::collections::BTreeSet;
 
-use jiff::ToSpan as _;
 use rstest::rstest;
 use zirbana_catalog::{Category, Member};
 use zirbana_resolver::{Home, Instance, Resources, Share, ShareKind, Work, resolved};
@@ -37,7 +36,7 @@ fn database(owner: Owner, work: impl IntoIterator<Item = Work>, senders: impl In
 
 #[test]
 fn each_queue_commits_in_its_home_and_each_stream_in_a_database_of_its_own() -> Result<(), Failure> {
-    fn homed(name: Owner, days: i64) -> Result<Work, Refusal> { Ok(Work { name, stream: false, home: Home::Here(Duration::try_from(days.days())?) }) }
+    fn homed(name: Owner, days: i64) -> Result<Work, Refusal> { Ok(Work { name, stream: false, home: Home::Here(format!("{days}d").parse()?) }) }
     const fn sent(name: Owner, home: Owner) -> Work { Work { name, stream: false, home: Home::There(home) } }
     fn shares(resources: Resources) -> Result<Vec<Share>, Vec<Instance>> {
         match <[Instance; 1]>::try_from(resources.instances) {
@@ -71,7 +70,7 @@ fn each_queue_commits_in_its_home_and_each_stream_in_a_database_of_its_own() -> 
     let events = Work { name: of("api", "events")?, stream: true, home: Home::There(of("api", "events")?) };
     let mut want = vec![
         database(of("api", "db")?, [homed(named("transcoded")?, 1)?, sent(named("uploads")?, of("media", "uploads")?), events], [of("media", "transcoded")?]),
-        database(of("api", "events")?, [Work { name: of("api", "events")?, stream: true, home: Home::Here(Duration::try_from(5.days())?) }], []),
+        database(of("api", "events")?, [Work { name: of("api", "events")?, stream: true, home: Home::Here("5d".parse::<Duration>()?) }], []),
         database(of("media", "uploads")?, [homed(named("uploads")?, 3)?], []),
         database(of("media", "jobs")?, [homed(of("media", "jobs")?, 2)?], []),
         database(of("billing", "ledger")?, [homed(named("invoices")?, 7)?, sent(of("billing", "imports")?, of("billing", "warehouse")?)], [of("notify", "invoices")?]),

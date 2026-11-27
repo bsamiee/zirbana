@@ -3,7 +3,6 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use jiff::ToSpan as _;
 use nonempty_collections::{NEBTreeSet, NEVec, nebts, nev};
 use proptest::collection::vec;
 use proptest::sample::select;
@@ -86,8 +85,8 @@ fn app_with_every_field_decodes_as_written() -> Result<(), Box<dyn core::error::
                 (Key::try_new("cache")?, Request::Cache),
                 (Key::try_new("sessions")?, Request::Kv),
                 (Key::try_new("events")?, Request::Stream(Stream { .. })),
-                (Key::try_new("jobs")?, Request::Queue(Queue { name: None, retention: Duration::try_from(7.days())?, database: None })),
-                (Key::try_new("uploads")?, Request::Receive(Receive { queue: Named { name: Name::try_new("uploads")?, retention: Duration::try_from(7.days())? }, database: None })),
+                (Key::try_new("jobs")?, Request::Queue(Queue { name: None, retention: "7d".parse::<Duration>()?, database: None })),
+                (Key::try_new("uploads")?, Request::Receive(Receive { queue: Named { name: Name::try_new("uploads")?, retention: "7d".parse::<Duration>()? }, database: None })),
             ]),
             settings: BTreeMap::from([
                 (Key::try_new("apiUrl")?, Setting::Plain("<url>".to_owned())),
@@ -103,8 +102,8 @@ fn app_with_every_field_decodes_as_written() -> Result<(), Box<dyn core::error::
                         memory: Some(Size(const { NonZero::new(536_870_912).unwrap() })),
                         cpus: NonZero::new(2),
                         keep: Steady {
-                            ready: Some(Ready::Http(HttpProbe { http: Http { port: NonZero::new(3000), path: HttpPath::try_new("/health")? }, within: Duration::try_from(30.seconds())? })),
-                            stop: Stop { signal: Some(Signal::Int), within: Duration::try_from(20.seconds())? },
+                            ready: Some(Ready::Http(HttpProbe { http: Http { port: NonZero::new(3000), path: HttpPath::try_new("/health")? }, within: "30s".parse::<Duration>()? })),
+                            stop: Stop { signal: Some(Signal::Int), within: "20s".parse::<Duration>()? },
                         },
                         ..
                     },
@@ -122,7 +121,7 @@ fn app_with_every_field_decodes_as_written() -> Result<(), Box<dyn core::error::
 fn queues_with_and_without_a_retention_decode_as_written() -> Result<(), Box<dyn core::error::Error>> {
     let queue = |name: Option<&str>, retention: Duration| -> Result<Request, Refusal> { Ok(Request::Queue(Queue { name: name.map(Name::try_new).transpose()?, retention, database: None })) };
     let received = |name: &str, retention: Duration| -> Result<Request, Refusal> { Ok(Request::Receive(Receive { queue: Named { name: Name::try_new(name)?, retention }, database: None })) };
-    let (day, week, month) = (Duration::try_from(1.day())?, Duration::try_from(7.days())?, Duration::try_from(30.days())?);
+    let (day, week, month) = ("1d".parse::<Duration>()?, "7d".parse::<Duration>()?, "30d".parse::<Duration>()?);
     let needs = |entries: Vec<(&str, Request)>| entries.into_iter().map(|(key, request)| Key::try_new(key).map(|key| (key, request))).collect::<Result<BTreeMap<_, _>, _>>();
     let app = |name: &str, requests: BTreeMap<Key, Request>| -> Result<App, Refusal> {
         let source = Source::Base(Base::Node(Package { folder: format!("./apps/{name}"), build: None, cache: Vec::new(), env: BTreeMap::new() }));
@@ -291,16 +290,6 @@ fn origin_outside_the_rule_is_refused_as_written(#[case] origin: &str) {
 }
 
 #[rstest]
-#[case::hours_of_no_whole_day(36.hours(), "36h")]
-#[case::a_day_and_a_nanosecond(1.day().nanoseconds(1), "1d 1ns")]
-#[case::no_time(0.days(), "0s")]
-#[case::a_day_ago((-1).days(), "1d ago")]
-#[case::months(1.month(), "1mo")]
-fn time_of_no_whole_days_is_refused_by_its_canonical_text(#[case] span: jiff::Span, #[case] canonical: &str) {
-    assert_eq!(Days::try_from(span), Err(Refusal::Value { rule: Rule::Days, found: canonical.to_owned() }), "{canonical}");
-}
-
-#[rstest]
 #[case::stating_nothing(
     "{}",
     Process {
@@ -310,7 +299,7 @@ fn time_of_no_whole_days_is_refused_by_its_canonical_text(#[case] span: jiff::Sp
         gpus: None,
         memory: None,
         cpus: None,
-        keep: Steady { ready: None, stop: Stop { signal: None, within: Duration::try_from(10.seconds())? } },
+        keep: Steady { ready: None, stop: Stop { signal: None, within: "10s".parse::<Duration>()? } },
     }
 )]
 #[case::highest_port(r#"{"port":65535}"#, Process { port: NonZero::new(65_535), .. })]
@@ -529,7 +518,7 @@ fn one_named_queue_sent_by_one_app_and_received_by_another_is_kept_under_each_ke
         r#"[{{"id":"app:portfolio","source":{{"node":{{"folder":"./apps/portfolio"}}}},"needs":{{"uploads":{{"queue":{{"name":"uploads"}}}}}}}},
             {{"id":"app:resize","source":{{"node":{{"folder":"./apps/resize"}}}},"needs":{{"{second}":{{"receive":{{"queue":{{"queue":{{"name":"uploads"}}}}}}}}}}}}]"#
     ));
-    let (name, week) = (Name::try_new("uploads")?, Duration::try_from(7.days())?);
+    let (name, week) = (Name::try_new("uploads")?, "7d".parse::<Duration>()?);
     let sent = Request::Queue(Queue { name: Some(name.clone()), retention: week, database: None });
     let received = Request::Receive(Receive { queue: Named { name, retention: week }, database: None });
     let want = vec![BTreeMap::from([(Key::try_new("uploads")?, sent)]), BTreeMap::from([(Key::try_new(second)?, received)])];

@@ -50,7 +50,7 @@ Phase [06], whose PostgreSQL fixture and TypeScript fixture client landed:
 |  [09]   | S12 Rust client    | Rust client of the session process's fixtures                                      | `accessors-rust.md` 08   |
 
 Before each slice:
-- [01] -> `bucket-options.md` rows [new-1] to [new-9] written in place of decisions [466] and [468], and that file's SeaweedFS trials run
+- [01] -> The bucket's options decided: the owner prefers `bucket(name, { public, expire, lock })`, checked by vendor documents and a trial of `lock` on each form, torn down after
 - [02] -> [01], whose bucket form its record reads
 - [03] -> Phase [R] slice [02], whose recorded placement holds the machine's memory
 - [04] -> Owner's choice of which database's address a sender holding several names for one queue receives
@@ -286,29 +286,17 @@ Open work in built code that no owed slice holds: faults, untested behavior, unt
 
 ### [03.1]-[TYPES]
 
-- `crates/types/src/tagged.rs`: `Object<T>` and `Word<T>` stand at about 57 field sites, where one `Strict<D>` deserializer serves them all
-  - Fix: `Strict<D>` wraps the `Deserializer` in `document::read`, refusing a list for a record and `{"<word>": null}` for every type
-  - A trial kept `zirbana.schema.json` and every generated builder unchanged, and 23 of 25 moved tests saw a refused path one segment deeper
-  - `providers` then drops `serde_with`
-- `Tagged` is written by hand, since serde's derived unit variant also reads `{"<word>": null}`; a derive replaces it once serde refuses that
-- `By::Postgres` and `Field::Extension(String)` in `crates/types/src/refusal.rs` name one member and its option inside `types`
-  - Fix: `Field::Option(&'static str)` and `By::Member(&'static str)`, so option types stay with their member and bucket fields need no `types` edit
-- `types::Form` holds vendors and is imported as `Vendor` in `crates/resolver/src/secrets.rs`
-  - Fix: name it `Vendor` with `#[schemars(rename = "Form")]`, and each provider file states its builder record once
-- `Os` and `Supervisor` sit in `crates/types/src/refusal.rs`; fix: move both into a `host.rs` of `types`
-- `Duplicate.by` in `crates/types/src/refusal.rs` and `DocumentError::Rules` in `crates/document/src/document.rs` join text by hand
-  - Fix: `NonEmptyIterator::intersperse` and `Itertools::format(", ")` write each
-- `zirbana.schema.json` holds no `pattern` for `Name`, `Key`, `ZoneId`, or `Id`, so an editor accepts what decode refuses
-  - Fix: `#[schemars(regex(pattern = ...))]` on each; the description reader ignores `pattern`, so builders stay unchanged
-- `#[nutype]` string types each take `#[schemars(with = "String")]` at every field that holds one
-  - Fix: one `JsonSchema` impl per type; a `string_schema!` macro over the seven types left `zirbana.schema.json` unchanged
-- `schemars` is an unconditional dependency of `crates/{types,providers,document,catalog}`
-  - Fix: a `schema` feature that `xtask` alone enables
+- `Object<T>` and `Word<T>` stand at about 57 field sites of `document`, `catalog`, `providers`, `store`, and `codegen`, though `read` now decodes through `Strict`
+  - Each `deserialize_as` site drops, then both types leave `crates/types/src/tagged.rs`
+  - `Attempts` needs a `Deserialize` of its own first, since serde buffers its untagged variant outside `Strict`
+  - `Lifetime`, `Binary`, and `Setting` become derives once their sites drop
+- `#[schemars(with = "String")]` stands on fields of `Name`, `Domain`, `Key`, `Host`, `Origin`, and `Folder` in four crates, though each type holds its schema
+  - Four maps keyed by `Key` or `Name` keep theirs until `crates/codegen/src/schema.rs` reads `patternProperties`
+- `reserved` in `crates/types/src/identity.rs` refuses app `pg` at decode; the design refuses it at check, in `document`
+- `Id.name` is public, so code can build `environment:local`, which decode refuses
+- `Generated` sits in `crates/types/src/identity.rs` and is no identity
+- No test holds that each schema `pattern` of `Name`, `Domain`, `Id`, and `ZoneId` accepts exactly what its validator accepts
 - `schemars` enables `derive` in `[workspace.dependencies]` of `Cargo.toml`, where each member states the features it reads
-- `Form::Doppler` in `crates/types/src/refusal.rs` and `crates/cli/src/commands/plan.rs` take no slug and name the project after the backend; the design has `doppler.project(name)` take a slug by position
-- `CAMEL` in `crates/types/src/identity.rs` lacks `MailValues` and `IdentityValues`, which the C# file declares
-- `reserved` in `crates/types/src/identity.rs` refuses app `pg` at decode; the design refuses it at check
-- `Rule::Key` in `crates/types/src/refusal.rs` prints "a letter", where the key rule is ASCII letters alone
 
 ### [03.2]-[PROVIDERS]
 
@@ -372,6 +360,7 @@ Open work in built code that no owed slice holds: faults, untested behavior, unt
 
 ### [03.5]-[RESOLVER]
 
+- `crates/resolver/src/processes.rs` groups clashing addresses by hand: `repeated` of `types` drops an address one environment derives twice, since it reports a key only where two subjects state it
 - `crates/resolver/src/parts.rs` gives every part `Keep::default()`, so a self-hosted store stops within 10 s and a checkpoint can die mid-flush
   - Fix: a stop limit per member from `catalog`; a writer's `Instance.keep.ready` is neither refused nor read over the member's own probe
   - `local` returns `Resources<Option<Id<Machine>>, Member>`, where `Resources<(), Member>` holds that no machine exists there

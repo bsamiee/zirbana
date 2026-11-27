@@ -245,10 +245,7 @@ export type Files = {
     readonly from?: Base;
 };
 
-/**
- * A vendor's form a category or a slot of the backend takes, its tag alone, since the engine names each bucket and the Doppler project of a form
- * after the backend.
- */
+/** A vendor's form a category or a slot of the backend takes, its tag alone, since the engine names each bucket and the Doppler project of a form after the backend. */
 export type Form = "backblaze.b2" | "cloudflare.r2" | "doppler.project";
 
 /** Where an HTTP probe asks, written as a path with an optional port before it: `'/health'`, `':9100/metrics'`. */
@@ -297,15 +294,15 @@ export type Instance = {
     } | `app:${string}`>];
 };
 
-/** How a daemon, a container, or an app process is kept. */
+/** How a daemon or a container is kept: when it starts and starts again, how many starts its supervisor tries, when it counts as ready, and how it stops. */
 export type Keep = {
-    /** How many starts its supervisor tries. */
+    /** How many starts its supervisor tries: no limit unless stated. */
     readonly attempts?: Attempts;
     /** When a started thing counts as ready, where none makes it ready once started. */
     readonly ready?: Ready;
-    /** Whether it starts again after it exits. */
+    /** Whether it starts again after it exits: on failure for a daemon, always for a stable or expiring container, and never for an ephemeral one, unless stated. */
     readonly restart?: Restart;
-    /** When it starts. */
+    /** When it starts: at login under user scope and at boot under system scope for a daemon, at boot for a stable or expiring container, and at a stated act alone for an ephemeral one, unless stated. */
     readonly start?: Start;
     /** How it is stopped. */
     readonly stop?: Stop;

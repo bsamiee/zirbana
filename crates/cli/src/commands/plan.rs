@@ -25,7 +25,7 @@ use zirbana_planner::secrets;
 use zirbana_planner::supervisor::{Change, OWN, Status, located, own, path, prefixed, tend, timer};
 use zirbana_providers::cloudflare;
 use zirbana_resolver::{Keep, Resources, placed, resolved};
-use zirbana_types::{Form, Name, Os, Subject};
+use zirbana_types::{Name, Os, Subject, Vendor};
 
 use super::emit::emitted;
 use crate::{EngineError, Host, Operation, SYSTEM, processors, runtime};
@@ -36,7 +36,7 @@ pub(crate) fn run(environment: &Name, json: bool, host: &Host, token: Option<&Se
     let plan = if let Some(named) = named(&document, environment)? {
         let placement = placed(&document, named).map_err(|refusals| written.refused(refusals))?;
         let wanted = zirbana_resolver::secrets(&document, named, &placement);
-        let doppler = iter::chain(&named.forms, &document.forms).any(|form| *form == Form::Doppler);
+        let doppler = iter::chain(&named.forms, &document.forms).any(|form| *form == Vendor::Doppler);
         let (held, within) = if doppler && !wanted.is_empty() {
             let (project, config) = (document.backend.to_string(), &named.id.name);
             (runtime()?.block_on(downloaded(&project, config, token))?, Subject::Config { project, config: config.clone() })
@@ -44,7 +44,7 @@ pub(crate) fn run(environment: &Name, json: bool, host: &Host, token: Option<&Se
             (BTreeMap::new(), Subject::Backend)
         };
         secrets::unheld(wanted, &held, &within).map_err(|refusals| written.refused(refusals))?;
-        if document.forms.contains(&Form::Cloudflare)
+        if document.forms.contains(&Vendor::Cloudflare)
             && let Some(api) = held.get(cloudflare::TOKEN)
         {
             let store = format!("{}-state", document.backend);

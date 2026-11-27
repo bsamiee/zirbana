@@ -5,7 +5,7 @@ use nonempty_collections::{NEVec, nebts};
 use rstest::rstest;
 use serde_path_to_error::Error;
 use zirbana_document::{Document, DocumentError, Schema, decoded};
-use zirbana_types::{By, Field, Id, Key, Kind, Name, Owner, Refusal, Restart, Rule, Subject, Supervisor};
+use zirbana_types::{By, Field, Id, Key, Kind, Name, Owner, Refusal, Rule, Subject, Supervisor};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -117,16 +117,16 @@ fn variable(name: &str) -> Result<Subject, Refusal> { Ok(Subject::Variable { app
     "`container:search` holds a `keep.ready.within`, which Docker cannot honor"
 )]
 #[case::unhonored_by_an_ephemeral_lifetime(
-    || Ok(Refusal::Unhonored { subject: thing(Kind::Container, "scratch")?, field: Field::Restart(Restart::OnFailure), by: By::Ephemeral }),
-    "`container:scratch` holds `on-failure` in `keep.restart`, where an ephemeral container restarts `never`"
+    || Ok(Refusal::Unhonored { subject: thing(Kind::Container, "scratch")?, field: Field::Restart, by: By::Ephemeral }),
+    "`container:scratch` holds a `keep.restart`, where an ephemeral container restarts `never`"
 )]
 #[case::unhonored_by_a_secret(
     || Ok(Refusal::Unhonored { subject: variable("STRIPE_KEY")?, field: Field::Env(Key::try_new("stripeKey")?), by: By::Secret }),
     "`STRIPE_KEY` of `app:portfolio` holds `stripeKey` in `env`, which `settings` holds as a secret, never written in code nor baked into a build"
 )]
 #[case::unhonored_by_postgres(
-    || Ok(Refusal::Unhonored { subject: key("db")?, field: Field::Extension("timescaledb".to_owned()), by: By::Postgres }),
-    "`portfolio.db` holds `timescaledb` in `extensions`, which the member's image does not hold"
+    || Ok(Refusal::Unhonored { subject: key("db")?, field: Field::Entry(Box::new(("extensions", "timescaledb".to_owned()))), by: By::Member("postgres") }),
+    "`portfolio.db` holds `timescaledb` in `extensions`, which `postgres` does not hold"
 )]
 #[case::unhonored_by_a_members_limit(
     || Ok(Refusal::Unhonored { subject: key("files")?, field: Field::Name, by: By::Limit(63) }),

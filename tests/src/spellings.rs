@@ -207,7 +207,7 @@ fn bucket_spelling_its_member_refuses_is_refused_by_its_owner(#[case] name: &str
 #[case::the_queue_extension_the_image_no_longer_holds("pgmq")]
 fn extension_the_members_image_does_not_hold_is_refused_by_name(#[case] extension: &str) -> Result<(), Box<dyn Error>> {
     let text = document(&[app("portfolio", &format!(r#"{{"db":{{"postgres":{{"extensions":["vector",{}]}}}}}}"#, serde_json::to_string(extension)?))]);
-    let want = refused(private("portfolio", "db")?, Field::Extension(extension.to_owned()), By::Postgres);
+    let want = refused(private("portfolio", "db")?, Field::Entry(Box::new(("extensions", extension.to_owned()))), By::Member("postgres"));
     assert_eq!(held(&text, Os::Linux)?, Err(nev![want]), "extension {extension:?}");
     Ok(())
 }
@@ -220,9 +220,9 @@ fn every_spelling_extension_and_limit_refusal_is_reported_at_once(#[values(Os::M
     let ingest = app("ingest", r#"{"uploads":{"queue":{"name":"uploads"}}}"#);
     let want = [
         refused(private("lab", "s3alias")?, Field::Name, By::Spelling),
-        refused(private("lab", "db")?, Field::Extension("pg_cron".to_owned()), By::Postgres),
+        refused(private("lab", "db")?, Field::Entry(Box::new(("extensions", "pg_cron".to_owned()))), By::Member("postgres")),
         refused(private("resize", &long)?, Field::Name, By::Limit(57)),
-        refused(private("resize", &long)?, Field::Extension("postgis-3".to_owned()), By::Postgres),
+        refused(private("resize", &long)?, Field::Entry(Box::new(("extensions", "postgis-3".to_owned()))), By::Member("postgres")),
     ];
     assert_refusals(&document(&[lab, resize, ingest]), |text| planned(text, system), &want, &format!("on {system:?}"));
     Ok(())
@@ -280,8 +280,8 @@ proptest! {
 
 #[rstest]
 #[case::extension_the_image_does_not_hold(
-    || Ok(refused(private("portfolio", "db")?, Field::Extension("pg_cron".to_owned()), By::Postgres)),
-    "`portfolio.db` holds `pg_cron` in `extensions`, which the member's image does not hold"
+    || Ok(refused(private("portfolio", "db")?, Field::Entry(Box::new(("extensions", "pg_cron".to_owned()))), By::Member("postgres"))),
+    "`portfolio.db` holds `pg_cron` in `extensions`, which `postgres` does not hold"
 )]
 #[case::spelling_its_member_refuses(|| Ok(refused(private("x", "s3alias")?, Field::Name, By::Spelling)), "`x.s3alias` holds a name, which its member refuses as a spelling")]
 fn refusal_by_the_members_image_or_spelling_prints_one_sentence(#[case] refusal: fn() -> Result<Refusal, Refusal>, #[case] want: &str) -> Result<(), Refusal> {

@@ -1,5 +1,5 @@
 use bollard_stubs::models::{ContainerStatsResponse, ContainerSummary};
-use jiff::{Span, Timestamp};
+use jiff::Timestamp;
 use zirbana_types::{Duration, Refusal};
 
 use crate::docker::TIME;
@@ -27,7 +27,7 @@ pub fn renewal(record: Option<&Record>, deadline: Timestamp, container: &Contain
         Some(held) if received < held.received => Some(Record { deadline: held.deadline, received }),
         Some(held) if received - held.received <= 16 * 1024 => None,
         Some(held) => {
-            let time = Duration::try_from(time.parse::<Span>()?)?;
+            let time = time.parse::<Duration>()?;
             let later = now.checked_add(*time.as_ref())?;
             (later.duration_since(held.deadline) > *time.as_ref() / 20).then_some(Record { deadline: later, received })
         }

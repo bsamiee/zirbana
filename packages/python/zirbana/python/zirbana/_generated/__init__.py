@@ -283,9 +283,7 @@ Files = TypedDict("Files", {"folder": _FilesFolder, "from": NotRequired[_FilesFr
 """A folder of files a file server serves: one that needs no build, or the output folder of a base's build."""
 
 type Form = Literal["backblaze.b2", "cloudflare.r2", "doppler.project"]
-"""A vendor's form a category or a slot of the backend takes, its tag alone, since the engine names each bucket and the Doppler project of a form
-after the backend.
-"""
+"""A vendor's form a category or a slot of the backend takes, its tag alone, since the engine names each bucket and the Doppler project of a form after the backend."""
 
 type Http = str
 """Where an HTTP probe asks, written as a path with an optional port before it: `'/health'`, `':9100/metrics'`."""
@@ -334,16 +332,16 @@ class InstanceServesItemQueue(TypedDict):
     queue: Queue
 
 class Keep(TypedDict):
-    """How a daemon, a container, or an app process is kept."""
+    """How a daemon or a container is kept: when it starts and starts again, how many starts its supervisor tries, when it counts as ready, and how it stops."""
 
     attempts: NotRequired[Attempts | None]
-    """How many starts its supervisor tries."""
+    """How many starts its supervisor tries: no limit unless stated."""
     ready: NotRequired[Ready | None]
     """When a started thing counts as ready, where none makes it ready once started."""
     restart: NotRequired[Restart | None]
-    """Whether it starts again after it exits."""
+    """Whether it starts again after it exits: on failure for a daemon, always for a stable or expiring container, and never for an ephemeral one, unless stated."""
     start: NotRequired[Start | None]
-    """When it starts."""
+    """When it starts: at login under user scope and at boot under system scope for a daemon, at boot for a stable or expiring container, and at a stated act alone for an ephemeral one, unless stated."""
     stop: NotRequired[Stop | None]
     """How it is stopped."""
 

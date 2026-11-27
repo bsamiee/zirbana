@@ -3,7 +3,6 @@ use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use jiff::ToSpan as _;
 use nonempty_collections::{NEVec, nebts, nev};
 use proptest::collection::{btree_map, vec};
 use proptest::prelude::{Just, Strategy, prop_assert_eq, prop_oneof, proptest};
@@ -61,7 +60,7 @@ fn holding(share: Result<Share, Refusal>, rows: impl IntoIterator<Item = Result<
     Ok(Share { owner, kind })
 }
 
-fn homed(name: Result<Owner, Refusal>, stream: bool) -> Result<Work, Refusal> { Ok(Work { name: name?, stream, home: Home::Here(Duration::try_from(7.days())?) }) }
+fn homed(name: Result<Owner, Refusal>, stream: bool) -> Result<Work, Refusal> { Ok(Work { name: name?, stream, home: Home::Here("7d".parse::<Duration>()?) }) }
 
 fn sent(name: Result<Owner, Refusal>, stream: bool, home: Result<Owner, Refusal>) -> Result<Work, Refusal> { Ok(Work { name: name?, stream, home: Home::There(home?) }) }
 
@@ -286,7 +285,11 @@ fn share_whose_name_reaches_its_members_limit_is_kept(#[case] name: &str, #[case
 fn extension_the_members_image_does_not_hold_is_refused_by_name(#[case] extensions: &str, #[case] refused: &[&str]) -> Result<(), Refusal> {
     let text = document(&[app("portfolio", &format!(r#"{{"db":{{"postgres":{{"extensions":{extensions}}}}}}}"#))]);
     let owner = private("portfolio", "db")?;
-    let want = refused.iter().map(|extension| Refusal::Unhonored { subject: Subject::Owner(owner.clone()), field: Field::Extension((*extension).to_owned()), by: By::Postgres });
+    let want = refused.iter().map(|extension| Refusal::Unhonored {
+        subject: Subject::Owner(owner.clone()),
+        field: Field::Entry(Box::new(("extensions", (*extension).to_owned()))),
+        by: By::Member("postgres"),
+    });
     assert_refusals(&text, |text| planned(text, Os::Linux), &want.collect::<Vec<_>>(), extensions);
     Ok(())
 }
@@ -322,8 +325,8 @@ fn every_refusal_of_every_request_is_reported_at_once_on_either_system(#[values(
     let resize = format!(r#"{{"{database}":{{"postgres":{{"extensions":["pg_search"]}}}},"inbox":{{"receive":{{"queue":{{"queue":{{"name":"uploads"}}}},"database":"{database}"}}}}}}"#);
     let text = document(&[app("portfolio", &portfolio), app("resize", &resize)]);
     let want = [
-        Refusal::Unhonored { subject: Subject::Owner(private("portfolio", "db")?), field: Field::Extension("timescaledb".to_owned()), by: By::Postgres },
-        Refusal::Unhonored { subject: Subject::Owner(private("resize", &database)?), field: Field::Extension("pg_search".to_owned()), by: By::Postgres },
+        Refusal::Unhonored { subject: Subject::Owner(private("portfolio", "db")?), field: Field::Entry(Box::new(("extensions", "timescaledb".to_owned()))), by: By::Member("postgres") },
+        Refusal::Unhonored { subject: Subject::Owner(private("resize", &database)?), field: Field::Entry(Box::new(("extensions", "pg_search".to_owned()))), by: By::Member("postgres") },
         Refusal::Unhonored { subject: Subject::Owner(private("portfolio", &files)?), field: Field::Name, by: By::Limit(63) },
         Refusal::Unhonored { subject: Subject::Owner(private("resize", &database)?), field: Field::Name, by: By::Limit(57) },
     ];

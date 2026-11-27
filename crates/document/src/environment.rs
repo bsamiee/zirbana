@@ -13,7 +13,7 @@ use serde::{Deserialize, Deserializer};
 use serde_with::{DeserializeAs as _, MapPreventDuplicates, serde_as};
 use zirbana_catalog::Category;
 use zirbana_types::{
-    By, Domain, Duration, ExternallyTagged, Field, Form, Host, HttpPath, Id, Key, Kind, Lifetime, Name, Object, Owner, Part, ProcessReference, Refusal, Restart, Row, Subject, Tagged, Thing, Word,
+    By, Domain, Duration, ExternallyTagged, Field, Host, HttpPath, Id, Key, Kind, Lifetime, Name, Object, Owner, Part, ProcessReference, Refusal, Restart, Row, Subject, Tagged, Thing, Vendor, Word,
     ZoneId, grouped, repeated,
 };
 
@@ -42,9 +42,9 @@ pub struct Environment {
     #[serde_as(deserialize_as = "Option<Word<Scheduling>>")]
     pub scheduling: Option<Scheduling> = None,
     #[schemars(description = "Each category, and each slot of the backend, whose form here differs from the backend's `forms`.")]
-    #[serde_as(deserialize_as = "Vec<Word<Form>>")]
+    #[serde_as(deserialize_as = "Vec<Word<Vendor>>")]
     #[serde(default)]
-    pub forms: Vec<Form> = Vec::new(),
+    pub forms: Vec<Vendor> = Vec::new(),
     #[schemars(description = "Each category served by a member other than its default.")]
     #[serde_as(deserialize_as = "Vec<Word<Member>>")]
     #[serde(default)]
@@ -220,7 +220,7 @@ pub struct Place {
 #[derive(Debug, PartialEq, Eq)]
 pub enum On {
     Machines(NEVec<Id<{ Kind::Machine }>>),
-    Form(Form),
+    Form(Vendor),
 }
 
 impl JsonSchema for On {
@@ -229,7 +229,7 @@ impl JsonSchema for On {
     fn schema_name() -> Cow<'static, str> { "On".into() }
 
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        let (machine, form) = (generator.subschema_for::<Id<{ Kind::Machine }>>(), generator.subschema_for::<Form>());
+        let (machine, form) = (generator.subschema_for::<Id<{ Kind::Machine }>>(), generator.subschema_for::<Vendor>());
         json_schema!({ "anyOf": [machine, { "type": "array", "items": machine, "minItems": 1 }, form] })
     }
 }
@@ -241,7 +241,7 @@ impl<'de> Tagged<'de> for On {
     where E: de::Error {
         match word.split_once(':') {
             Some(_) => Id::deserialize(word.into_deserializer()).map(|machine| Self::Machines(NEVec::new(machine))),
-            None => Form::deserialize(word.into_deserializer()).map(Self::Form),
+            None => Vendor::deserialize(word.into_deserializer()).map(Self::Form),
         }
     }
 
@@ -356,8 +356,8 @@ pub const fn category(part: Part) -> Category {
 pub(crate) fn kept<'environment>(within: &Subject, containers: &'environment [Container], daemons: &'environment [Daemon]) -> impl Iterator<Item = Refusal> + use<'environment> {
     let repeats = duplicates(containers.iter().map(|container| &container.id), within.clone()).chain(duplicates(daemons.iter().map(|daemon| &daemon.id), within.clone()));
     let ephemeral = containers.iter().filter(|container| container.lifetime == Lifetime::Ephemeral);
-    let restarts = ephemeral.filter_map(|container| container.keep.restart.filter(|restart| *restart != Restart::Never).map(|restart| (&container.id, restart)));
-    let restarts = restarts.map(|(id, restart)| Refusal::Unhonored { subject: Subject::from(id), field: Field::Restart(restart), by: By::Ephemeral });
+    let restarts = ephemeral.filter(|container| container.keep.restart.is_some_and(|restart| restart != Restart::Never));
+    let restarts = restarts.map(|container| Refusal::Unhonored { subject: Subject::from(&container.id), field: Field::Restart, by: By::Ephemeral });
     let renamed = daemons.iter().filter_map(|daemon| match (&daemon.binary, &daemon.command.program) {
         (Binary::File(file), Program::Bare(program)) if Path::new(file).file_name().is_none_or(|name| name != program.as_str()) =>
             Some(Refusal::Unhonored { subject: Subject::from(&daemon.id), field: Field::Program(program.clone()), by: By::Upload }),

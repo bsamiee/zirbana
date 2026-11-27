@@ -83,8 +83,8 @@ async fn served<T>(case: &str, fronted: bool, run: impl AsyncFnOnce(&Docker, &st
     };
     let settled = async |ready: &Ready| -> Result<(), Error> {
         let (command, within) = match ready {
-            Ready::Exec(probe) => (probe.exec.iter().cloned().collect::<Vec<_>>(), probe.within.as_ref().unsigned_abs()),
-            Ready::Tcp(probe) => (vec!["pg_isready".to_owned(), format!("--host={pooler}"), format!("--port={}", probe.tcp)], probe.within.as_ref().unsigned_abs()),
+            Ready::Exec(probe) => (probe.exec.iter().cloned().collect::<Vec<_>>(), Duration::from(probe.within)),
+            Ready::Tcp(probe) => (vec!["pg_isready".to_owned(), format!("--host={pooler}"), format!("--port={}", probe.tcp)], Duration::from(probe.within)),
             Ready::Notify | Ready::Http(_) => return Err(io::Error::other("the catalog states a probe the image holds no program for").into()),
         };
         let deadline = Instant::now() + within;

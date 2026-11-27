@@ -1,14 +1,13 @@
 use core::num::{NonZero, TryFromIntError};
 use std::collections::{BTreeMap, BTreeSet};
 
-use jiff::ToSpan as _;
 use nonempty_collections::{NEBTreeMap, NEBTreeSet, NEVec, nebts, nev};
 use rstest::rstest;
 use zirbana_catalog::{Category, Member};
 use zirbana_document::{Binary, CommandLine, Container, Daemon, Document, Limits, Logs, Program, Route, Scope, Target};
 use zirbana_resolver::{Form, Home, Instance, Keep, Placed, Placement, Resources, Run, Share, ShareKind, Work, placed};
 use zirbana_types::{
-    Attempts, By, Domain, Duration, Field, Form as Vendor, HttpProbe, Id, Kind, Lifetime, Name, Owner, ProcessReference, Ready, Refusal, Restart, Row, Size, Start, Stop, Subject, Supervisor, ZoneId,
+    Attempts, By, Domain, Duration, Field, HttpProbe, Id, Kind, Lifetime, Name, Owner, ProcessReference, Ready, Refusal, Restart, Row, Size, Start, Stop, Subject, Supervisor, Vendor, ZoneId,
 };
 
 use crate::document::{assert_refusals, checked, thing};
@@ -67,7 +66,7 @@ fn request(app: &str, key: &str) -> Result<Subject, Refusal> { Ok(Subject::Owner
 const fn unhonored(subject: Subject, field: Field, by: By) -> Refusal { Refusal::Unhonored { subject, field, by } }
 
 fn kept(start: Start, restart: Restart) -> Result<Keep, Refusal> {
-    Ok(Keep { start, restart, attempts: Attempts::Unlimited, ready: None, stop: Stop { signal: None, within: Duration::try_from(10.seconds())? } })
+    Ok(Keep { start, restart, attempts: Attempts::Unlimited, ready: None, stop: Stop { signal: None, within: "10s".parse::<Duration>()? } })
 }
 
 fn always() -> Result<Keep, Refusal> { kept(Start::Boot, Restart::Always) }
@@ -148,7 +147,7 @@ fn production_golden_places_each_thing_its_rows_place_and_refuses_the_rest() -> 
         command: None,
         env: BTreeMap::new(),
         lifetime: Lifetime::Stable,
-        keep: Keep { ready: Some(Ready::Http(HttpProbe { http: "/health".parse()?, within: Duration::try_from(1.minute())? })), ..always()? },
+        keep: Keep { ready: Some(Ready::Http(HttpProbe { http: "/health".parse()?, within: "1m".parse::<Duration>()? })), ..always()? },
         port: NonZero::new(8080),
         on: on_box.clone(),
     };
@@ -163,7 +162,7 @@ fn production_golden_places_each_thing_its_rows_place_and_refuses_the_rest() -> 
         limits: Limits { memory: None, cpus: None, files: None },
         after: BTreeSet::new(),
         logs: Logs { max_size: Size(const { NonZero::new(50_000_000).unwrap() }) },
-        keep: Keep { start: Start::Boot, ready: Some(Ready::Http(HttpProbe { http: ":9100/metrics".parse()?, within: Duration::try_from(30.seconds())? })), ..always()? },
+        keep: Keep { start: Start::Boot, ready: Some(Ready::Http(HttpProbe { http: ":9100/metrics".parse()?, within: "30s".parse::<Duration>()? })), ..always()? },
         on: on_box.clone(),
     };
     let postgres = |on: &Id<{ Kind::Machine }>| -> Result<Form, Refusal> { Ok(Form::Machine { member: Member::Postgres, on: on.clone(), keep: always()? }) };
@@ -562,7 +561,7 @@ fn kv_derives_a_valkey_instance_and_a_stream_sits_on_postgres() -> Outcome {
                 kind: ShareKind::Database {
                     extensions: BTreeSet::new(),
                     structure: None,
-                    work: BTreeSet::from([Work { name: owner("events")?, stream: true, home: Home::Here(Duration::try_from(7.days())?) }]),
+                    work: BTreeSet::from([Work { name: owner("events")?, stream: true, home: Home::Here("7d".parse::<Duration>()?) }]),
                     senders: BTreeSet::new(),
                 },
             }],
@@ -640,7 +639,7 @@ fn share_two_instances_take_alike_is_refused_by_both() -> Outcome {
 fn named_queue_sits_in_its_home_database_wherever_that_lands(#[case] instances: &str, #[case] held: &[(Option<&str>, &[&str])]) -> Outcome {
     let (db, uploads) = (Owner::App { app: Id { name: Name::try_new("portfolio")? }, key: "db".parse()? }, Owner::Backend { name: Name::try_new("uploads")? });
     let share = |_: &&str| -> Result<Share, Refusal> {
-        let row = Work { name: uploads.clone(), stream: false, home: Home::Here(Duration::try_from(7.days())?) };
+        let row = Work { name: uploads.clone(), stream: false, home: Home::Here("7d".parse::<Duration>()?) };
         Ok(Share { owner: db.clone(), kind: ShareKind::Database { extensions: BTreeSet::new(), structure: None, work: BTreeSet::from([row]), senders: BTreeSet::new() } })
     };
     let held = held.iter().map(|(name, shares)| Ok((name.map(Name::try_new).transpose()?.map(|name| Id { name }), shares.iter().map(share).collect::<Result<Vec<_>, _>>()?)));
@@ -684,7 +683,7 @@ fn cluster_is_refused_beside_its_requests_and_its_daemons() -> Outcome {
     let db = request("portfolio", "db")?;
     let want = [
         unhonored(thing(Kind::Environment, "production")?, Field::Scheduling, By::Cluster),
-        unhonored(db, Field::Extension("timescaledb".to_owned()), By::Postgres),
+        unhonored(db, Field::Entry(Box::new(("extensions", "timescaledb".to_owned()))), By::Member("postgres")),
         unhonored(thing(Kind::Daemon, "sync")?, Field::Start, By::Supervisor(Supervisor::Systemd)),
     ];
     assert_planned_refuses(&text, &want, "`cluster` scheduling refused beside an extension its form lacks and a daemon its supervisor cannot start");

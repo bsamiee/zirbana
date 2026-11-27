@@ -14,7 +14,8 @@ bytesize.workspace = true
 derive_more = { workspace = true, features = ["as_ref", "display", "from_str"] }
 heck.workspace = true
 http.workspace = true
-jiff = { workspace = true, features = ["serde"] }
+itertools.workspace = true
+jiff.workspace = true
 nonempty-collections = { workspace = true, features = ["serde"] }
 nutype.workspace = true
 schemars.workspace = true

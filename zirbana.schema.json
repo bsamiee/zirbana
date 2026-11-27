@@ -1248,7 +1248,7 @@
       ]
     },
     "Form": {
-      "description": "A vendor's form a category or a slot of the backend takes, its tag alone, since the engine names each bucket and the Doppler project of a form\nafter the backend.",
+      "description": "A vendor's form a category or a slot of the backend takes, its tag alone, since the engine names each bucket and the Doppler project of a form after the backend.",
       "oneOf": [
         {
           "description": "Backblaze B2, for object storage.",
@@ -1313,6 +1313,7 @@
     "Id_app": {
       "description": "Identity of one thing of one kind, written `<kind>:<name>`: the kind is part of the type, so a daemon's identity never stands where a container's is wanted.",
       "type": "string",
+      "pattern": "^app:(?!pg$)(?!.{64})[a-z](?:-?[a-z0-9])*$",
       "x-zirbana": {
         "kind": "app"
       }
@@ -1320,6 +1321,7 @@
     "Id_container": {
       "description": "Identity of one thing of one kind, written `<kind>:<name>`: the kind is part of the type, so a daemon's identity never stands where a container's is wanted.",
       "type": "string",
+      "pattern": "^container:(?!.{64})[a-z](?:-?[a-z0-9])*$",
       "x-zirbana": {
         "kind": "container"
       }
@@ -1327,6 +1329,7 @@
     "Id_daemon": {
       "description": "Identity of one thing of one kind, written `<kind>:<name>`: the kind is part of the type, so a daemon's identity never stands where a container's is wanted.",
       "type": "string",
+      "pattern": "^daemon:(?!.{64})[a-z](?:-?[a-z0-9])*$",
       "x-zirbana": {
         "kind": "daemon"
       }
@@ -1334,6 +1337,7 @@
     "Id_environment": {
       "description": "Identity of one thing of one kind, written `<kind>:<name>`: the kind is part of the type, so a daemon's identity never stands where a container's is wanted.",
       "type": "string",
+      "pattern": "^environment:(?!local$)(?!.{64})[a-z](?:-?[a-z0-9])*$",
       "x-zirbana": {
         "kind": "environment"
       }
@@ -1341,6 +1345,7 @@
     "Id_instance": {
       "description": "Identity of one thing of one kind, written `<kind>:<name>`: the kind is part of the type, so a daemon's identity never stands where a container's is wanted.",
       "type": "string",
+      "pattern": "^instance:(?!.{64})[a-z](?:-?[a-z0-9])*$",
       "x-zirbana": {
         "kind": "instance"
       }
@@ -1348,6 +1353,7 @@
     "Id_machine": {
       "description": "Identity of one thing of one kind, written `<kind>:<name>`: the kind is part of the type, so a daemon's identity never stands where a container's is wanted.",
       "type": "string",
+      "pattern": "^machine:(?!.{64})[a-z](?:-?[a-z0-9])*$",
       "x-zirbana": {
         "kind": "machine"
       }
@@ -1477,11 +1483,11 @@
       }
     },
     "Keep": {
-      "description": "How a daemon, a container, or an app process is kept.",
+      "description": "How a daemon or a container is kept: when it starts and starts again, how many starts its supervisor tries, when it counts as ready, and how it stops.",
       "type": "object",
       "properties": {
         "attempts": {
-          "description": "How many starts its supervisor tries.",
+          "description": "How many starts its supervisor tries: no limit unless stated.",
           "$ref": "#/$defs/Attempts"
         },
         "ready": {
@@ -1496,7 +1502,7 @@
           ]
         },
         "restart": {
-          "description": "Whether it starts again after it exits.",
+          "description": "Whether it starts again after it exits: on failure for a daemon, always for a stable or expiring container, and never for an ephemeral one, unless stated.",
           "anyOf": [
             {
               "$ref": "#/$defs/Restart"
@@ -1507,7 +1513,7 @@
           ]
         },
         "start": {
-          "description": "When it starts.",
+          "description": "When it starts: at login under user scope and at boot under system scope for a daemon, at boot for a stable or expiring container, and at a stated act alone for an ephemeral one, unless stated.",
           "anyOf": [
             {
               "$ref": "#/$defs/Start"
@@ -2056,7 +2062,8 @@
         },
         "process": {
           "description": "Its name under that app's `processes`.",
-          "type": "string"
+          "type": "string",
+          "pattern": "^(?!.{64})[a-z](?:-?[a-z0-9])*$"
         }
       },
       "additionalProperties": false,
@@ -2748,6 +2755,7 @@
     "ZoneId": {
       "description": "Identity of a zone, written `zone:<domain>`, its domain refused as the whole text it was read from.",
       "type": "string",
+      "pattern": "^zone:(?!.{254})[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$",
       "x-zirbana": {
         "kind": "zone"
       }

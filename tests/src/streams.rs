@@ -1,6 +1,5 @@
 use core::error::Error;
 
-use jiff::{Span, ToSpan as _};
 use nonempty_collections::nebts;
 use proptest::prelude::{ProptestConfig, prop_assert_eq, proptest};
 use rstest::rstest;
@@ -15,7 +14,7 @@ fn stated_requests(needs: &str) -> Result<Vec<Request>, DocumentError> {
     golden(&portfolio(&format!(r#""needs":{needs}"#))).map(|document| document.apps.into_iter().flat_map(|app| app.needs.into_values()).collect())
 }
 
-fn stream(retention: Span) -> Result<Request, Refusal> { Ok(Request::Stream(Stream { retention: Duration::try_from(retention)? })) }
+fn stream(retention: &str) -> Result<Request, Refusal> { Ok(Request::Stream(Stream { retention: retention.parse::<Duration>()? })) }
 
 fn shared(variable: &str, keys: [&str; 2]) -> Result<Refusal, Refusal> {
     let owner = |key: &str| -> Result<Subject, Refusal> { Ok(Subject::Owner(Owner::App { app: Id { name: Name::try_new("portfolio")? }, key: Key::try_new(key)? })) };
@@ -33,7 +32,7 @@ fn stream_golden_decodes_with_its_retention(#[case] text: &str, #[case] want: &[
         let name = app.id.name;
         app.needs.into_iter().map(move |(key, request)| (name.clone(), key, request))
     });
-    let want = want.iter().map(|(app, key, hours)| Ok((Name::try_new(*app)?, Key::try_new(*key)?, stream(hours.hours())?))).collect::<Result<Vec<_>, Refusal>>()?;
+    let want = want.iter().map(|(app, key, hours)| Ok((Name::try_new(*app)?, Key::try_new(*key)?, stream(&format!("{hours}h"))?))).collect::<Result<Vec<_>, Refusal>>()?;
     assert_eq!(got.collect::<Vec<_>>(), want, "{text}");
     Ok(())
 }
@@ -41,15 +40,15 @@ fn stream_golden_decodes_with_its_retention(#[case] text: &str, #[case] want: &[
 // --- [ACCEPTED]
 
 #[rstest]
-#[case::unstated(r#"{"stream":{}}"#, 168.hours())]
-#[case::days(r#"{"stream":{"retention":"3d"}}"#, 72.hours())]
-#[case::one_second(r#"{"stream":{"retention":"1s"}}"#, 1.second())]
-#[case::hours_of_no_whole_day(r#"{"stream":{"retention":"36h"}}"#, 36.hours())]
-#[case::friendly_of_two_units(r#"{"stream":{"retention":"1d 12h"}}"#, 36.hours())]
-#[case::iso_days(r#"{"stream":{"retention":"P3D"}}"#, 72.hours())]
-#[case::weeks(r#"{"stream":{"retention":"2w"}}"#, 336.hours())]
-#[case::its_default_stated(r#"{"stream":{"retention":"7d"}}"#, 168.hours())]
-fn stated_stream_decodes_with_its_retention(#[case] request: &str, #[case] retention: Span) -> Result<(), Box<dyn Error>> {
+#[case::unstated(r#"{"stream":{}}"#, "168h")]
+#[case::days(r#"{"stream":{"retention":"3d"}}"#, "72h")]
+#[case::one_second(r#"{"stream":{"retention":"1s"}}"#, "1s")]
+#[case::hours_of_no_whole_day(r#"{"stream":{"retention":"36h"}}"#, "36h")]
+#[case::friendly_of_two_units(r#"{"stream":{"retention":"1d 12h"}}"#, "36h")]
+#[case::iso_days(r#"{"stream":{"retention":"P3D"}}"#, "72h")]
+#[case::weeks(r#"{"stream":{"retention":"2w"}}"#, "336h")]
+#[case::its_default_stated(r#"{"stream":{"retention":"7d"}}"#, "168h")]
+fn stated_stream_decodes_with_its_retention(#[case] request: &str, #[case] retention: &str) -> Result<(), Box<dyn Error>> {
     assert_eq!(stated_requests(&format!(r#"{{"events":{request}}}"#))?, [stream(retention)?], "request: {request}");
     Ok(())
 }
@@ -104,7 +103,7 @@ proptest! {
     #[test]
     fn a_retention_of_days_is_its_count_of_24_hours(days in 1..=3650_i64) {
         let decoded = |retention: String| stated_requests(&format!(r#"{{"events":{{"stream":{{"retention":"{retention}"}}}}}}"#));
-        let want = || stream((24 * days).hours()).map(|request| vec![request]);
+        let want = || stream(&format!("{}h", 24 * days)).map(|request| vec![request]);
         prop_assert_eq!(decoded(format!("{days}d"))?, want()?, "{} days", days);
         prop_assert_eq!(decoded(format!("{}h", 24 * days))?, want()?, "{} hours", 24 * days);
         prop_assert_eq!(decoded(format!("P{days}D"))?, want()?, "P{}D", days);

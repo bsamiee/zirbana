@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use heck::AsShoutySnakeCase;
 use zirbana_document::{App, Bucket, Capacity, Document, Environment, Network, Setting, Zone, variable};
 use zirbana_providers::{backblaze, cloudflare, digitalocean, tailscale};
-use zirbana_types::{Form as Vendor, Owner, Secret, Subject};
+use zirbana_types::{Owner, Secret, Subject, Vendor};
 
 use crate::{Form, Placement};
 

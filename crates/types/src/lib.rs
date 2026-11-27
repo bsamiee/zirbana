@@ -1,42 +1,19 @@
-#![feature(adt_const_params, default_field_values, deref_patterns)]
+#![feature(adt_const_params, default_field_values)]
 
-use std::collections::{BTreeMap, BTreeSet};
+// --- [COMPOSITION] ---------------------------------------------------------------------
 
-use nonempty_collections::NEBTreeSet;
-
+mod host;
 mod identity;
 mod keep;
 mod measure;
 mod refusal;
 mod tagged;
 
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub use host::{Os, Supervisor};
 pub use identity::{Domain, Folder, Generated, Host, Id, Key, Kind, Name, Origin, Owner, Part, ProcessReference, Thing, ZoneId};
 pub use keep::{Attempts, Command, ExecProbe, Http, HttpPath, HttpProbe, Keep, Lifetime, Ready, Renew, Restart, Signal, Start, Stop, TcpProbe};
 pub use measure::{Days, Duration, Size};
-pub use refusal::{By, Field, Form, Os, Refusal, Row, Rule, Secret, Subject, Supervisor};
-pub use tagged::{ExternallyTagged, Object, Tagged, Word, read};
-
-#[must_use]
-pub fn grouped<K, V, C>(pairs: impl IntoIterator<Item = (K, V)>) -> BTreeMap<K, C>
-where
-    K: Ord,
-    V: IntoIterator,
-    C: Default + Extend<V::Item>,
-{
-    pairs.into_iter().fold(BTreeMap::new(), |mut groups, (key, values)| {
-        groups.entry(key).or_default().extend(values);
-        groups
-    })
-}
-
-#[must_use]
-pub fn repeated<K, B>(pairs: impl IntoIterator<Item = (K, B)>) -> BTreeMap<K, NEBTreeSet<B>>
-where
-    K: Ord,
-    B: Ord,
-{
-    grouped::<_, _, BTreeSet<_>>(pairs.into_iter().map(|(key, by)| (key, [by])))
-        .into_iter()
-        .filter_map(|(key, by)| NEBTreeSet::try_from_set(by).filter(|by| by.len().get() > 1).map(|by| (key, by)))
-        .collect()
-}
+pub use refusal::{By, Field, Refusal, Row, Rule, Secret, Subject, Vendor, grouped, repeated};
+pub use tagged::{ExternallyTagged, Object, Strict, Tagged, Word, read};

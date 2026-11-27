@@ -31,7 +31,7 @@ use tokio::time::{self, Instant, MissedTickBehavior};
 use zirbana_document::{Binary, Daemon, Program, Scope};
 use zirbana_planner::folder::{Own, kept};
 use zirbana_planner::supervisor::{Act, Change, ParseStatusError, Status, disabled, folder, path, prefixed, status, uploaded};
-use zirbana_types::{ExecProbe, Http, HttpPath, HttpProbe, Name, Os, Ready, TcpProbe};
+use zirbana_types::{ExecProbe, Http, HttpPath, HttpProbe, Name, Os, Ready, Stop, TcpProbe};
 
 use crate::ssh::{self, Machine, MachineError, Ran};
 
@@ -108,10 +108,10 @@ pub async fn answered(on: On<'_>, os: Os, scope: Scope, name: &str, ready: &Read
         if status.as_u16() < 400 { Ok(()) } else { Err(Missed::Answered { port, status }) }
     }
     let within = match ready {
-        Ready::Tcp(TcpProbe { tcp: _, within }) | Ready::Http(HttpProbe { http: _, within }) | Ready::Exec(ExecProbe { exec: _, within }) => within.seconds(),
+        Ready::Tcp(TcpProbe { tcp: _, within }) | Ready::Http(HttpProbe { http: _, within }) | Ready::Exec(ExecProbe { exec: _, within }) => *within,
         Ready::Notify => return Ok(()),
     };
-    let ends = Instant::now() + Duration::from_secs(within.unsigned_abs());
+    let ends = Instant::now() + Duration::from(within);
     let mut ticks = time::interval(TRY);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
@@ -135,7 +135,7 @@ pub async fn answered(on: On<'_>, os: Os, scope: Scope, name: &str, ready: &Read
         };
         match missed {
             Ok(()) => return Ok(()),
-            Err(missed) if Instant::now() >= ends => return Err(JobError::Unready { name: name.to_owned(), within, source: missed }),
+            Err(missed) if Instant::now() >= ends => return Err(JobError::Unready { name: name.to_owned(), within: within.seconds(), source: missed }),
             Err(Missed::Answered { port: _, status: _ } | Missed::Unanswered { port: _, source: _ } | Missed::Command(_)) => {}
         }
     }
@@ -287,11 +287,11 @@ pub async fn changed(on: On<'_>, os: Os, home: &Path, change: &Change) -> Result
                     let (command, output) = ran(On::Here, command(On::Here, root, "plutil").args(["-extract", "ExitTimeOut", "raw", "-o", "-"]).arg(file), None).await?;
                     match (output.status.success(), String::from_utf8_lossy(&output.stdout).trim().parse::<u64>()) {
                         (true, Ok(seconds)) => seconds,
-                        (false, Ok(_) | Err(ParseIntError { .. })) => 10,
+                        (false, Ok(_) | Err(ParseIntError { .. })) => Stop::within().seconds().unsigned_abs(),
                         (true, Err(ParseIntError { .. })) => return Err(JobError::Failed { command, output }),
                     }
                 }
-                None => 10,
+                None => Stop::within().seconds().unsigned_abs(),
             };
             let until = Instant::now() + Duration::from_secs(seconds + 1);
             loop {

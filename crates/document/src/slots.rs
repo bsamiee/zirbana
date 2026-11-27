@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_with::serde_as;
 use zirbana_catalog::Category;
 use zirbana_providers::{backblaze, cloudflare, digitalocean};
-use zirbana_types::{By, Field, Form, Object, Refusal, Subject};
+use zirbana_types::{By, Field, Object, Refusal, Subject, Vendor};
 
 use crate::{Environment, Ssh};
 
@@ -67,14 +67,14 @@ pub enum Member {
 }
 
 #[must_use]
-pub const fn offered(form: Form) -> Option<Category> {
+pub const fn offered(form: Vendor) -> Option<Category> {
     match form {
-        Form::Backblaze | Form::Cloudflare => Some(Category::ObjectStorage),
-        Form::Doppler => None,
+        Vendor::Backblaze | Vendor::Cloudflare => Some(Category::ObjectStorage),
+        Vendor::Doppler => None,
     }
 }
 
-pub(crate) fn broken<'document>(network: Option<Network>, forms: &[Form], environments: &'document [Environment]) -> impl Iterator<Item = Refusal> + use<'document> {
+pub(crate) fn broken<'document>(network: Option<Network>, forms: &[Vendor], environments: &'document [Environment]) -> impl Iterator<Item = Refusal> + use<'document> {
     let stored = forms.iter().any(|form| offered(*form) == Some(Category::ObjectStorage));
     let twice = forms.iter().map(|form| offered(*form)).collect::<BTreeSet<_>>().len() < forms.len();
     let doubled = twice.then_some(Refusal::Unhonored { subject: Subject::Backend, field: Field::Forms, by: By::Twice });

@@ -1,7 +1,6 @@
 use core::num::NonZero;
 use std::collections::BTreeMap;
 
-use jiff::ToSpan as _;
 use nonempty_collections::{IntoNonEmptyIterator as _, NEVec, NonEmptyIterator as _, nebts, nev};
 use proptest::arbitrary::any;
 use proptest::collection::vec;
@@ -12,7 +11,7 @@ use zirbana_document::{
 };
 use zirbana_providers::cloudflare;
 use zirbana_types::{
-    By, Domain, Duration, Field, Form, Host, Http, HttpPath, HttpProbe, Id, Keep, Key, Kind, Name, Owner, Part, ProcessReference, Ready, Refusal, Restart, Row, Rule, Size, Subject, Thing, ZoneId,
+    By, Domain, Duration, Field, Host, Http, HttpPath, HttpProbe, Id, Keep, Key, Kind, Name, Owner, Part, ProcessReference, Ready, Refusal, Restart, Row, Rule, Size, Subject, Thing, Vendor, ZoneId,
 };
 
 use crate::document::{assert_refusals, assert_refused_at, checked, golden, thing};
@@ -125,7 +124,7 @@ fn production_environment_decodes_as_written() -> Result<(), Box<dyn core::error
             Place { thing: Thing::Container(search.clone()), on: box_()?, replicas: None },
             Place { thing: Thing::Daemon(exporter.clone()), on: box_()?, replicas: None },
             Place { thing: Thing::Instance(main), on: box_()?, replicas: None },
-            Place { thing: Thing::Part(Part::Bucket), on: Some(On::Form(Form::Backblaze)), replicas: None },
+            Place { thing: Thing::Part(Part::Bucket), on: Some(On::Form(Vendor::Backblaze)), replicas: None },
             Place { thing: Thing::Part(Part::Identity), on: None, replicas: None },
         ],
         routes: vec![
@@ -135,7 +134,7 @@ fn production_environment_decodes_as_written() -> Result<(), Box<dyn core::error
                 target: Target::Process(portfolio("web")?),
                 subdomain: Some(Domain::try_new("www.app")?),
                 path: Some(HttpPath::try_new("/portfolio")?),
-                timeout: Some(Duration::try_from(1.minute())?),
+                timeout: Some("1m".parse::<Duration>()?),
                 zone: Some(cloudflare("example.org")?),
             },
             Route { target: Target::Identity, subdomain: Some(Domain::try_new("login")?), .. },
@@ -157,7 +156,7 @@ fn production_environment_decodes_as_written() -> Result<(), Box<dyn core::error
             logs: Logs { max_size: Size(const { NonZero::new(50_000_000).unwrap() }) },
             keep: Keep {
                 restart: Some(Restart::Always),
-                ready: Some(Ready::Http(HttpProbe { http: Http { port: NonZero::new(9100), path: HttpPath::try_new("/metrics")? }, within: Duration::try_from(30.seconds())? })),
+                ready: Some(Ready::Http(HttpProbe { http: Http { port: NonZero::new(9100), path: HttpPath::try_new("/metrics")? }, within: "30s".parse::<Duration>()? })),
                 ..Keep::default()
             },
             on: (),
@@ -230,7 +229,7 @@ fn instance_part_decodes_from_its_request_word(#[case] word: &str, #[case] want:
     r#"{"thing":"daemon:exporter","on":["machine:web"]}"#,
     || Ok(Place { thing: Thing::Daemon(Id { name: Name::try_new("exporter")? }), on: Some(On::Machines(nev![machine("web")?])), replicas: None })
 )]
-#[case::form(r#"{"thing":"bucket","on":"cloudflare.r2"}"#, || Ok(Place { thing: Thing::Part(Part::Bucket), on: Some(On::Form(Form::Cloudflare)), replicas: None }))]
+#[case::form(r#"{"thing":"bucket","on":"cloudflare.r2"}"#, || Ok(Place { thing: Thing::Part(Part::Bucket), on: Some(On::Form(Vendor::Cloudflare)), replicas: None }))]
 #[case::copies_alone(r#"{"thing":{"app":"app:portfolio","process":"web"},"replicas":65535}"#, || Ok(Place { thing: Thing::Process(portfolio("web")?), on: None, replicas: NonZero::new(65_535) }))]
 fn place_row_decodes_as_written(#[case] row: &str, #[case] want: fn() -> Result<Place, Refusal>) -> Result<(), Box<dyn core::error::Error>> {
     let held = r#""machines":[@web],"instances":[{"part":"postgres","id":"instance:main"}],"daemons":[{"id":"daemon:exporter","command":["exporter"]}]"#;
@@ -510,12 +509,12 @@ fn place_row_of_a_thing_its_environment_lacks_is_refused_by_its_row(#[case] plac
 }
 
 #[rstest]
-#[case::process_at_a_vendor(r#"{"thing":{"app":"app:portfolio","process":"web"},"on":"cloudflare.r2"}"#, || Ok(Thing::Process(portfolio("web")?)), Form::Cloudflare)]
-#[case::container_at_a_vendor(r#"{"thing":"container:search","on":"backblaze.b2"}"#, || Ok(Thing::Container(Id { name: Name::try_new("search")? })), Form::Backblaze)]
-#[case::cache_at_object_storage(r#"{"thing":"instance:sessions","on":"cloudflare.r2"}"#, || Ok(Thing::Instance(Id { name: Name::try_new("sessions")? })), Form::Cloudflare)]
-#[case::postgres_at_object_storage(r#"{"thing":"postgres","on":"cloudflare.r2"}"#, || Ok(Thing::Part(Part::Postgres)), Form::Cloudflare)]
-#[case::bucket_at_the_secret_store(r#"{"thing":"bucket","on":"doppler.project"}"#, || Ok(Thing::Part(Part::Bucket)), Form::Doppler)]
-fn place_row_at_a_form_outside_its_things_category_is_refused_by_its_row(#[case] placed: &str, #[case] placing: fn() -> Result<Thing, Refusal>, #[case] form: Form) -> Result<(), Refusal> {
+#[case::process_at_a_vendor(r#"{"thing":{"app":"app:portfolio","process":"web"},"on":"cloudflare.r2"}"#, || Ok(Thing::Process(portfolio("web")?)), Vendor::Cloudflare)]
+#[case::container_at_a_vendor(r#"{"thing":"container:search","on":"backblaze.b2"}"#, || Ok(Thing::Container(Id { name: Name::try_new("search")? })), Vendor::Backblaze)]
+#[case::cache_at_object_storage(r#"{"thing":"instance:sessions","on":"cloudflare.r2"}"#, || Ok(Thing::Instance(Id { name: Name::try_new("sessions")? })), Vendor::Cloudflare)]
+#[case::postgres_at_object_storage(r#"{"thing":"postgres","on":"cloudflare.r2"}"#, || Ok(Thing::Part(Part::Postgres)), Vendor::Cloudflare)]
+#[case::bucket_at_the_secret_store(r#"{"thing":"bucket","on":"doppler.project"}"#, || Ok(Thing::Part(Part::Bucket)), Vendor::Doppler)]
+fn place_row_at_a_form_outside_its_things_category_is_refused_by_its_row(#[case] placed: &str, #[case] placing: fn() -> Result<Thing, Refusal>, #[case] form: Vendor) -> Result<(), Refusal> {
     let fields = format!(r#""containers":[{{"id":"container:search","image":"<image>"}}],"instances":[{{"part":"cache","id":"instance:sessions"}}],"place":[{placed}]"#);
     let want = Refusal::Unhonored { subject: row(placing()?), field: Field::On, by: By::Form(form) };
     assert_refusals(&document(&production(&fields)), checked, &[want], "a form outside the thing's category is refused at check");
@@ -866,7 +865,7 @@ fn every_broken_rule_of_every_environment_is_reported_together() -> Result<(), R
     "the place row of process `work` of `app:portfolio` names `machine:far`, which `environment:production` does not hold"
 )]
 #[case::place_row_of_a_part_at_another_category(
-    || Ok(Refusal::Unhonored { subject: row(Thing::Part(Part::Postgres)), field: Field::On, by: By::Form(Form::Cloudflare) }),
+    || Ok(Refusal::Unhonored { subject: row(Thing::Part(Part::Postgres)), field: Field::On, by: By::Form(Vendor::Cloudflare) }),
     "the place row of `postgres` holds an `on`, which `cloudflare.r2` does not hold"
 )]
 #[case::route_to_a_process_its_app_lacks(

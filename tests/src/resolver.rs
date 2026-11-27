@@ -2,7 +2,6 @@ use core::iter;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
-use jiff::ToSpan as _;
 use nonempty_collections::{NEBTreeSet, NEVec, nebts, nev};
 use proptest::option;
 use proptest::prelude::{Just, Strategy as _, any, prop_assert_eq, prop_oneof, proptest};
@@ -64,14 +63,14 @@ type Resolved = Daemon<Keep, Scope>;
 const fn only(containers: Vec<Container<Keep>>, daemons: Vec<Resolved>) -> Resources { Resources { containers, daemons, instances: Vec::new() } }
 
 fn kept_search() -> Result<Container<Keep>, Refusal> {
-    let stop = Stop { signal: None, within: Duration::try_from(10.seconds())? };
+    let stop = Stop { signal: None, within: "10s".parse::<Duration>()? };
     let keep = Keep { start: Start::Boot, restart: Restart::Always, attempts: Attempts::Unlimited, ready: None, stop };
     let id = Id { name: Name::try_new("search")? };
     Ok(Container { id, image: "<image>".to_owned(), command: None, env: BTreeMap::new(), lifetime: Lifetime::Stable, keep, port: None, on: () })
 }
 
 fn kept_sync() -> Result<Resolved, Refusal> {
-    let stop = Stop { signal: None, within: Duration::try_from(10.seconds())? };
+    let stop = Stop { signal: None, within: "10s".parse::<Duration>()? };
     Ok(Daemon {
         id: Id { name: Name::try_new("sync")? },
         command: CommandLine { program: Program::Bare("sync".to_owned()), arguments: Vec::new() },
@@ -105,19 +104,19 @@ fn full_document_resolves_on_linux_as_it_states() -> Outcome {
         image: "<image>".to_owned(),
         command: Some(nev!["search".to_owned(), "--serve".to_owned()]),
         env: BTreeMap::from([("LOG".to_owned(), "warn".to_owned())]),
-        lifetime: Lifetime::Expiring { time: Duration::try_from(2.days())?, renew: Some(Renew::Activity) },
+        lifetime: Lifetime::Expiring { time: "2d".parse::<Duration>()?, renew: Some(Renew::Activity) },
         keep: Keep {
             start: Start::Boot,
             restart: Restart::Always,
             attempts: Attempts::Unlimited,
-            ready: Some(Ready::Tcp(TcpProbe { tcp: const { NonZero::new(7700).unwrap() }, within: Duration::try_from(30.seconds())? })),
-            stop: Stop { signal: Some(Signal::Int), within: Duration::try_from(1.minute())? },
+            ready: Some(Ready::Tcp(TcpProbe { tcp: const { NonZero::new(7700).unwrap() }, within: "30s".parse::<Duration>()? })),
+            stop: Stop { signal: Some(Signal::Int), within: "1m".parse::<Duration>()? },
         },
         port: None,
         on: (),
     };
     let five = Attempts::Count(const { NonZero::new(5).unwrap() });
-    let stop = Stop { signal: Some(Signal::Hup), within: Duration::try_from(30.seconds())? };
+    let stop = Stop { signal: Some(Signal::Hup), within: "30s".parse::<Duration>()? };
     let sync = Daemon {
         id: Id { name: Name::try_new("sync")? },
         command: CommandLine { program: Program::Absolute("/opt/sync/sync".to_owned()), arguments: vec!["--watch".to_owned()] },
@@ -180,45 +179,45 @@ fn document_declaring_no_container_or_daemon_resolves_to_none(#[case] document: 
 )]
 #[case::ready_on_a_port(
     r#","keep":{"ready":{"tcp":7700}}"#,
-    |kept: Keep| Ok(Keep { ready: Some(Ready::Tcp(TcpProbe { tcp: const { NonZero::new(7700).unwrap() }, within: Duration::try_from(1.minute())? })), ..kept })
+    |kept: Keep| Ok(Keep { ready: Some(Ready::Tcp(TcpProbe { tcp: const { NonZero::new(7700).unwrap() }, within: "1m".parse::<Duration>()? })), ..kept })
 )]
 #[case::ready_on_a_request_to_a_stated_port(
     r#","keep":{"ready":{"http":":7700/health"}}"#,
-    |kept: Keep| Ok(Keep { ready: Some(Ready::Http(HttpProbe { http: ":7700/health".parse()?, within: Duration::try_from(1.minute())? })), ..kept })
+    |kept: Keep| Ok(Keep { ready: Some(Ready::Http(HttpProbe { http: ":7700/health".parse()?, within: "1m".parse::<Duration>()? })), ..kept })
 )]
 #[case::ready_on_a_command(
     r#","keep":{"ready":{"exec":["true"]}}"#,
-    |kept: Keep| Ok(Keep { ready: Some(Ready::Exec(ExecProbe { exec: nev!["true".to_owned()], within: Duration::try_from(1.minute())? })), ..kept })
+    |kept: Keep| Ok(Keep { ready: Some(Ready::Exec(ExecProbe { exec: nev!["true".to_owned()], within: "1m".parse::<Duration>()? })), ..kept })
 )]
 #[case::ready_on_a_command_within_a_time(
     r#","keep":{"ready":{"exec":["true"],"within":"30s"}}"#,
     |kept: Keep| {
-        let within = Duration::try_from(30.seconds())?;
+        let within = "30s".parse::<Duration>()?;
         Ok(Keep { ready: Some(Ready::Exec(ExecProbe { exec: nev!["true".to_owned()], within })), ..kept })
     }
 )]
 #[case::stop_time_alone(
     r#","keep":{"stop":{"within":"30s"}}"#,
-    |kept: Keep| Ok(Keep { stop: Stop { within: Duration::try_from(30.seconds())?, ..kept.stop }, ..kept })
+    |kept: Keep| Ok(Keep { stop: Stop { within: "30s".parse::<Duration>()?, ..kept.stop }, ..kept })
 )]
 #[case::ready_on_a_command_within_the_last_nanosecond_docker_counts(
     r#","keep":{"ready":{"exec":["true"],"within":"9007199254740991ns"}}"#,
     |kept: Keep| {
-        let within = Duration::try_from(9_007_199_254_740_991_i64.nanoseconds())?;
+        let within = "9007199254740991ns".parse::<Duration>()?;
         Ok(Keep { ready: Some(Ready::Exec(ExecProbe { exec: nev!["true".to_owned()], within })), ..kept })
     }
 )]
 #[case::ready_on_a_command_within_104_days(
     r#","keep":{"ready":{"exec":["true"],"within":"104d"}}"#,
-    |kept: Keep| Ok(Keep { ready: Some(Ready::Exec(ExecProbe { exec: nev!["true".to_owned()], within: Duration::try_from(104.days())? })), ..kept })
+    |kept: Keep| Ok(Keep { ready: Some(Ready::Exec(ExecProbe { exec: nev!["true".to_owned()], within: "104d".parse::<Duration>()? })), ..kept })
 )]
 #[case::ready_on_a_request_past_what_docker_counts_of_a_command(
     r#","keep":{"ready":{"http":":7700/health","within":"105d"}}"#,
-    |kept: Keep| Ok(Keep { ready: Some(Ready::Http(HttpProbe { http: ":7700/health".parse()?, within: Duration::try_from(105.days())? })), ..kept })
+    |kept: Keep| Ok(Keep { ready: Some(Ready::Http(HttpProbe { http: ":7700/health".parse()?, within: "105d".parse::<Duration>()? })), ..kept })
 )]
 #[case::ready_on_a_port_past_what_docker_counts(
     r#","keep":{"ready":{"tcp":7700,"within":"105d"}}"#,
-    |kept: Keep| Ok(Keep { ready: Some(Ready::Tcp(TcpProbe { tcp: const { NonZero::new(7700).unwrap() }, within: Duration::try_from(105.days())? })), ..kept })
+    |kept: Keep| Ok(Keep { ready: Some(Ready::Tcp(TcpProbe { tcp: const { NonZero::new(7700).unwrap() }, within: "105d".parse::<Duration>()? })), ..kept })
 )]
 fn container_resolves_each_keep_field_it_leaves_out_to_its_default(#[case] fields: &str, #[case(default(Ok))] stated: fn(Keep) -> Result<Keep, Refusal>) -> Outcome {
     let (local, kept) = (search(fields), kept_search()?);
@@ -232,7 +231,7 @@ fn container_resolves_each_keep_field_it_leaves_out_to_its_default(#[case] field
 #[case::renewed_by_nothing("", None)]
 fn expiring_container_keeps_its_lifetime_and_restarts_always(#[case] renewal: &str, #[case] renew: Option<Renew>) -> Outcome {
     let local = search(&format!(r#","lifetime":{{"expiring":{{"time":"2d"{renewal}}}}}"#));
-    let want = Container { lifetime: Lifetime::Expiring { time: Duration::try_from(2.days())?, renew }, ..kept_search()? };
+    let want = Container { lifetime: Lifetime::Expiring { time: "2d".parse::<Duration>()?, renew }, ..kept_search()? };
     assert_eq!(resolving(&local, Os::Linux)?, Ok(only(vec![want], Vec::new())), "local: {local}");
     Ok(())
 }
@@ -283,7 +282,7 @@ fn container_keep_docker_cannot_honor_is_refused(#[case] fields: &str, #[case] f
 #[test]
 fn container_request_that_names_no_port_goes_to_the_port_its_container_states() -> Outcome {
     let (local, kept) = (search(r#","port":8080,"keep":{"ready":{"http":"/health"}}"#), kept_search()?);
-    let ready = Ready::Http(HttpProbe { http: "/health".parse()?, within: Duration::try_from(1.minute())? });
+    let ready = Ready::Http(HttpProbe { http: "/health".parse()?, within: "1m".parse::<Duration>()? });
     let want = Container { port: NonZero::new(8080), keep: Keep { ready: Some(ready), ..kept.keep }, ..kept };
     assert_eq!(resolving(&local, Os::Linux)?, Ok(only(vec![want], Vec::new())), "local: {local}");
     Ok(())
@@ -324,28 +323,28 @@ fn container_command_probe_past_what_docker_counts_is_refused(#[case] ready: &st
 #[case::ready_on_a_port(
     r#","keep":{"ready":{"tcp":9100}}"#,
     |kept: Resolved| {
-        let ready = Ready::Tcp(TcpProbe { tcp: const { NonZero::new(9100).unwrap() }, within: Duration::try_from(1.minute())? });
+        let ready = Ready::Tcp(TcpProbe { tcp: const { NonZero::new(9100).unwrap() }, within: "1m".parse::<Duration>()? });
         Ok(Daemon { keep: Keep { ready: Some(ready), ..kept.keep }, ..kept })
     }
 )]
 #[case::ready_on_a_request_to_a_stated_port(
     r#","keep":{"ready":{"http":":9100/metrics"}}"#,
     |kept: Resolved| {
-        let ready = Ready::Http(HttpProbe { http: ":9100/metrics".parse()?, within: Duration::try_from(1.minute())? });
+        let ready = Ready::Http(HttpProbe { http: ":9100/metrics".parse()?, within: "1m".parse::<Duration>()? });
         Ok(Daemon { keep: Keep { ready: Some(ready), ..kept.keep }, ..kept })
     }
 )]
 #[case::ready_on_a_command(
     r#","keep":{"ready":{"exec":["sync","--check"]}}"#,
     |kept: Resolved| {
-        let ready = Ready::Exec(ExecProbe { exec: nev!["sync".to_owned(), "--check".to_owned()], within: Duration::try_from(1.minute())? });
+        let ready = Ready::Exec(ExecProbe { exec: nev!["sync".to_owned(), "--check".to_owned()], within: "1m".parse::<Duration>()? });
         Ok(Daemon { keep: Keep { ready: Some(ready), ..kept.keep }, ..kept })
     }
 )]
 #[case::ready_on_a_command_past_what_docker_counts(
     r#","keep":{"ready":{"exec":["sync","--check"],"within":"105d"}}"#,
     |kept: Resolved| {
-        let ready = Ready::Exec(ExecProbe { exec: nev!["sync".to_owned(), "--check".to_owned()], within: Duration::try_from(105.days())? });
+        let ready = Ready::Exec(ExecProbe { exec: nev!["sync".to_owned(), "--check".to_owned()], within: "105d".parse::<Duration>()? });
         Ok(Daemon { keep: Keep { ready: Some(ready), ..kept.keep }, ..kept })
     }
 )]
@@ -355,7 +354,7 @@ fn container_command_probe_past_what_docker_counts_is_refused(#[case] ready: &st
 )]
 #[case::stop_time_alone(
     r#","keep":{"stop":{"within":"30s"}}"#,
-    |kept: Resolved| Ok(Daemon { keep: Keep { stop: Stop { within: Duration::try_from(30.seconds())?, ..kept.keep.stop }, ..kept.keep }, ..kept })
+    |kept: Resolved| Ok(Daemon { keep: Keep { stop: Stop { within: "30s".parse::<Duration>()?, ..kept.keep.stop }, ..kept.keep }, ..kept })
 )]
 #[case::open_files_limit_alone(
     r#","limits":{"files":4096}"#,
@@ -502,7 +501,7 @@ fn refusals_of_local_and_of_the_requests_and_processes_of_apps_are_reported_at_o
     let process = |name: &str| -> Result<Subject, Refusal> { Ok(Subject::Process(ProcessReference { app: Id { name: Name::try_new("portfolio")? }, process: Name::try_new(name)? })) };
     let want = [
         Refusal::Unhonored { subject: thing(Kind::Container, "search")?, field: Field::Start, by: By::Supervisor(Supervisor::Docker) },
-        Refusal::Unhonored { subject: Subject::Owner(owner), field: Field::Extension("timescaledb".to_owned()), by: By::Postgres },
+        Refusal::Unhonored { subject: Subject::Owner(owner), field: Field::Entry(Box::new(("extensions", "timescaledb".to_owned()))), by: By::Member("postgres") },
         Refusal::Duplicate { subject: Subject::Port(const { NonZero::new(3000).unwrap() }), by: nebts![process("api")?, process("web")?] },
     ];
     assert_eq!(sorted(resolved(&document, Os::Linux)), Err(ordered(want)?), "a refused container beside a refused database and a port twice");
@@ -558,7 +557,7 @@ proptest! {
             ("HUP", Signal::Hup), ("INT", Signal::Int), ("QUIT", Signal::Quit), ("KILL", Signal::Kill),
             ("USR1", Signal::Usr1), ("USR2", Signal::Usr2), ("TERM", Signal::Term), ("WINCH", Signal::Winch),
         ][..])),
-        seconds in option::of(1_i64..=86_400),
+        seconds in option::of(1_u32..=86_400),
     ) {
         let stop_fields = [signal.map(|(word, _)| format!(r#""signal":"{word}""#)), seconds.map(|seconds| format!(r#""within":"{seconds}s""#))];
         let stop_fields = stop_fields.into_iter().flatten().collect::<Vec<_>>();
@@ -587,7 +586,7 @@ proptest! {
                 restart: restart.map_or(Restart::OnFailure, |(_, restart)| restart),
                 attempts: attempts.unwrap_or(Attempts::Unlimited),
                 ready: ready.map(|(_, ready)| ready),
-                stop: Stop { signal: signal.map(|(_, signal)| signal), within: Duration::try_from(seconds.unwrap_or(10).seconds())? },
+                stop: Stop { signal: signal.map(|(_, signal)| signal), within: seconds.map_or(Ok(Stop::within()), |seconds| NonZero::try_from(seconds).map(Duration::from_secs))? },
             },
             ..kept_sync()?
         };

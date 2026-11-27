@@ -1,27 +1,98 @@
-use core::fmt;
 use core::num::NonZero;
+use std::collections::{BTreeMap, BTreeSet};
 
+use itertools::Itertools as _;
 use nonempty_collections::NEBTreeSet;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::identity::reserved;
-use crate::{Domain, HttpPath, Id, Key, Kind, Name, Owner, ProcessReference, Restart, Thing, ZoneId};
+use crate::{Domain, HttpPath, Id, Key, Kind, Name, Owner, ProcessReference, Supervisor, Thing, ZoneId};
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum Refusal {
-    #[error("`{found}` is not {rule}")]
-    Value { rule: Rule, found: String },
-    #[error("{subject} is stated more than once, by {}", fmt::from_fn(|formatter| {
-        by.iter().enumerate().try_for_each(|(index, one)| write!(formatter, "{}{one}", if index == 0 { "" } else { ", " }))
-    }))]
-    Duplicate { subject: Subject, by: NEBTreeSet<Subject> },
-    #[error("{subject} names {names}, which {within} does not hold")]
-    Unresolved { subject: Subject, names: Subject, within: Box<Subject> },
-    #[error("{subject} holds {field}, {by}")]
-    Unhonored { subject: Subject, field: Field, by: By },
-    #[error("`{daemon}` starts after itself, through `after`")]
-    Cycle { daemon: Id<{ Kind::Daemon }> },
+// --- [MODELS] --------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema, derive_more::Display)]
+#[schemars(rename = "Form")]
+#[schemars(description = "A vendor's form a category or a slot of the backend takes, its tag alone, since the engine names each bucket and the \
+    Doppler project of a form after the backend.")]
+pub enum Vendor {
+    #[schemars(description = "Backblaze B2, for object storage.")]
+    #[serde(rename = "backblaze.b2")]
+    #[display("backblaze.b2")]
+    #[schemars(extend("x-zirbana" = { "builder": { "name": "b2", "module": "zirbana/backblaze", "positional": [] } }))]
+    Backblaze,
+    #[schemars(description = "Cloudflare R2, for object storage.")]
+    #[serde(rename = "cloudflare.r2")]
+    #[display("cloudflare.r2")]
+    #[schemars(extend("x-zirbana" = { "builder": { "name": "r2", "module": "zirbana/cloudflare", "positional": [] } }))]
+    Cloudflare,
+    #[schemars(description = "A Doppler project named for the backend, for the secret store, whose config each environment's name names.")]
+    #[serde(rename = "doppler.project")]
+    #[display("doppler.project")]
+    #[schemars(extend("x-zirbana" = { "builder": { "name": "project", "module": "zirbana/doppler", "positional": [] } }))]
+    Doppler,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
+pub enum Rule {
+    #[display("a name: a lowercase letter, then lowercase letters, digits, and inner hyphens, never two in a row, 63 characters at most")]
+    Name,
+    #[display("the schema of this engine, `{}`", env!("CARGO_PKG_VERSION"))]
+    Schema,
+    #[display("an identity written `{_0}:` and a name{}", reserved(*_0).into_iter().format_with("", |word, write| write(&format_args!(" other than `{word}`"))))]
+    Identity(Kind),
+    #[display("where an HTTP probe asks: a path from `/`, with an optional `:<port>` before it")]
+    Http,
+    #[display("a path: `/`, then no whitespace and no control character")]
+    Path,
+    #[display("a size above zero: a count of bytes, or a number and an SI or IEC unit")]
+    Size,
+    #[display("a span of time above zero, with no month or year")]
+    Duration,
+    #[display("a span of whole days above zero, with no month or year")]
+    Days,
+    #[display("an origin: `*`, or a scheme, `://`, and a host, with an optional `:<port>` after it")]
+    Origin,
+    #[display(
+        "a key: an ASCII letter, then ASCII letters and digits, and no name an app file of any language reserves: `toJSON`, a keyword of Python or \
+         Rust, `str`, `field`, or a member or record of C#'s `Resources`"
+    )]
+    Key,
+    #[display("an image by digest: a name, then `@sha256:` and 64 lowercase hexadecimal digits")]
+    Reference,
+    #[display("a zone: `zone:` and labels joined by `.`, each a lowercase letter or digit, then lowercase letters, digits, and inner hyphens, 63 characters at most, 253 in all")]
+    Zone,
+    #[display("a domain: labels joined by `.`, each a lowercase letter or digit, then lowercase letters, digits, and inner hyphens, 63 characters at most, 253 in all")]
+    Domain,
+    #[display("a host: an IP address, or labels as a domain holds them")]
+    Host,
+    #[display("a program: a name with no `/`, or a path from `/`")]
+    Program,
+    #[display("a folder inside its app's folder: a relative path with no `..` component")]
+    Folder,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
+pub enum Secret {
+    #[display("secret `{_0}`")]
+    Named(String),
+    #[display("credential {}", _0.iter().format_with(", or ", |set, write_set| write_set(&set.iter().format_with(" with ", |name, write_name| write_name(&format_args!("`{name}`"))))))]
+    Credential(&'static [&'static [&'static str]]),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
+pub enum Row {
+    #[display(
+        "the route to `{}{}{}`",
+        subdomain.iter().format_with("", |subdomain, write| write(&format_args!("{subdomain}."))),
+        zone.domain,
+        path.iter().format_with("", |path, write| write(&format_args!("{}", path.as_ref())))
+    )]
+    Route { zone: ZoneId, subdomain: Option<Domain>, path: Option<HttpPath> },
+    #[display("the place row of {thing}")]
+    Place { thing: Thing },
+    #[display("the set row of `{app}`")]
+    Set { app: Id<{ Kind::App }> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
@@ -52,33 +123,6 @@ pub enum Subject {
     Config { project: String, config: Name },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
-pub enum Secret {
-    #[display("secret `{_0}`")]
-    Named(String),
-    #[display("credential {}", fmt::from_fn(|formatter| {
-        _0.iter().enumerate().try_for_each(|(rank, set)| {
-            formatter.write_str(if rank == 0 { "" } else { ", or " })?;
-            set.iter().enumerate().try_for_each(|(place, name)| write!(formatter, "{}`{name}`", if place == 0 { "" } else { " with " }))
-        })
-    }))]
-    Credential(&'static [&'static [&'static str]]),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
-pub enum Row {
-    #[display("the route to `{}`", fmt::from_fn(|formatter| {
-        subdomain.iter().try_for_each(|subdomain| write!(formatter, "{subdomain}."))?;
-        write!(formatter, "{}", zone.domain)?;
-        path.iter().try_for_each(|path| write!(formatter, "{}", path.as_ref()))
-    }))]
-    Route { zone: ZoneId, subdomain: Option<Domain>, path: Option<HttpPath> },
-    #[display("the place row of {thing}")]
-    Place { thing: Thing },
-    #[display("the set row of `{app}`")]
-    Set { app: Id<{ Kind::App }> },
-}
-
 impl From<Row> for Subject {
     fn from(value: Row) -> Self { Self::Row(Box::new(value)) }
 }
@@ -95,8 +139,8 @@ impl From<&ZoneId> for Subject {
 pub enum Field {
     #[display("a `keep.start`")]
     Start,
-    #[display("`{_0}` in `keep.restart`")]
-    Restart(Restart),
+    #[display("a `keep.restart`")]
+    Restart,
     #[display("a `keep.attempts`")]
     Attempts,
     #[display("a `keep.ready`")]
@@ -115,8 +159,6 @@ pub enum Field {
     User,
     #[display("`{_0}` in `env`")]
     Env(Key),
-    #[display("`{_0}` in `extensions`")]
-    Extension(String),
     #[display("`{_0}` in `command`")]
     Program(String),
     #[display("a name")]
@@ -137,8 +179,6 @@ pub enum Field {
     Members,
     #[display("a `scheduling`")]
     Scheduling,
-    #[display("a `keep`")]
-    Keep,
     #[display("a `major`")]
     Major,
     #[display("`place` rows")]
@@ -147,20 +187,20 @@ pub enum Field {
     Serves,
     #[display("a `replicas`")]
     Replicas,
-    #[display("a `structure`")]
-    Structure,
     #[display("a `database`")]
     Database,
-    #[display("`{_0}` in `structure`")]
-    Sql(String),
+    #[display("`{_0}`")]
+    Option(&'static str),
+    #[display("`{}` in `{}`", _0.1, _0.0)]
+    Entry(Box<(&'static str, String)>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 pub enum By {
     #[display("which {_0} cannot honor")]
     Supervisor(Supervisor),
-    #[display("which the member's image does not hold")]
-    Postgres,
+    #[display("which `{_0}` does not hold")]
+    Member(&'static str),
     #[display("which its member refuses as a spelling")]
     Spelling,
     #[display("past {_0} characters, the limit of its member")]
@@ -173,7 +213,7 @@ pub enum By {
     NoStore,
     #[display("whose process or container states no `port`")]
     Port,
-    #[display("which no release before the cluster step runs")]
+    #[display("other than `machine`, the one value this release runs")]
     Cluster,
     #[display("left out, where `machines` holds more than one")]
     Several,
@@ -186,7 +226,7 @@ pub enum By {
     #[display("two of which serve one category")]
     Twice,
     #[display("which `{_0}` does not hold")]
-    Form(Form),
+    Form(Vendor),
     #[display("which the catalog does not name")]
     Catalog,
     #[display("left out, where it is a second instance of its member")]
@@ -209,74 +249,42 @@ pub enum By {
     Homed,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
-pub enum Rule {
-    #[display("a name: a lowercase letter, then lowercase letters, digits, and inner hyphens, never two in a row, 63 characters at most")]
-    Name,
-    #[display("the schema of this engine, `{}`", env!("CARGO_PKG_VERSION"))]
-    Schema,
-    #[display("an identity written `{_0}:` and a name{}", fmt::from_fn(|formatter| reserved(*_0).map_or(Ok(()), |word| write!(formatter, " other than `{word}`"))))]
-    Identity(Kind),
-    #[display("where an HTTP probe asks: a path from `/`, with an optional `:<port>` before it")]
-    Http,
-    #[display("a path: `/`, then no whitespace and no control character")]
-    Path,
-    #[display("a size above zero: a count of bytes, or a number and an SI or IEC unit")]
-    Size,
-    #[display("a span of time above zero, with no month or year")]
-    Duration,
-    #[display("a span of whole days above zero, with no month or year")]
-    Days,
-    #[display("an origin: `*`, or a scheme, `://`, and a host, with an optional `:<port>` after it")]
-    Origin,
-    #[display("a key: a letter, then letters and digits, that every language's file of an app spells: no `toJSON`, no keyword of Python or Rust, and no member of C#'s `Resources`")]
-    Key,
-    #[display("an image by digest: a name, then `@sha256:` and 64 lowercase hexadecimal digits")]
-    Reference,
-    #[display("a zone: `zone:` and labels joined by `.`, each a lowercase letter or digit, then lowercase letters, digits, and inner hyphens, 63 characters at most, 253 in all")]
-    Zone,
-    #[display("a domain: labels joined by `.`, each a lowercase letter or digit, then lowercase letters, digits, and inner hyphens, 63 characters at most, 253 in all")]
-    Domain,
-    #[display("a host: an IP address, or labels as a domain holds them")]
-    Host,
-    #[display("a program: a name with no `/`, or a path from `/`")]
-    Program,
-    #[display("a folder inside its app's folder: a relative path with no `..` component")]
-    Folder,
+// --- [ERRORS] --------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Refusal {
+    #[error("`{found}` is not {rule}")]
+    Value { rule: Rule, found: String },
+    #[error("{subject} is stated more than once, by {}", by.iter().format(", "))]
+    Duplicate { subject: Subject, by: NEBTreeSet<Subject> },
+    #[error("{subject} names {names}, which {within} does not hold")]
+    Unresolved { subject: Subject, names: Subject, within: Box<Subject> },
+    #[error("{subject} holds {field}, {by}")]
+    Unhonored { subject: Subject, field: Field, by: By },
+    #[error("`{daemon}` starts after itself, through `after`")]
+    Cycle { daemon: Id<{ Kind::Daemon }> },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, JsonSchema, derive_more::Display)]
-#[schemars(description = "A vendor's form a category or a slot of the backend takes, its tag alone, since the engine names each bucket and the \
-    Doppler project of a form\nafter the backend.")]
-pub enum Form {
-    #[schemars(description = "Backblaze B2, for object storage.")]
-    #[serde(rename = "backblaze.b2")]
-    #[display("backblaze.b2")]
-    #[schemars(extend("x-zirbana" = { "builder": { "name": "b2", "module": "zirbana/backblaze", "positional": [] } }))]
-    Backblaze,
-    #[schemars(description = "Cloudflare R2, for object storage.")]
-    #[serde(rename = "cloudflare.r2")]
-    #[display("cloudflare.r2")]
-    #[schemars(extend("x-zirbana" = { "builder": { "name": "r2", "module": "zirbana/cloudflare", "positional": [] } }))]
-    Cloudflare,
-    #[schemars(description = "A Doppler project named for the backend, for the secret store, whose config each environment's name names.")]
-    #[serde(rename = "doppler.project")]
-    #[display("doppler.project")]
-    #[schemars(extend("x-zirbana" = { "builder": { "name": "project", "module": "zirbana/doppler", "positional": [] } }))]
-    Doppler,
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+#[must_use]
+pub fn grouped<K, V, C>(pairs: impl IntoIterator<Item = (K, V)>) -> BTreeMap<K, C>
+where
+    K: Ord,
+    V: IntoIterator,
+    C: Default + Extend<V::Item>,
+{
+    pairs.into_iter().fold(BTreeMap::new(), |mut groups, (key, values)| {
+        groups.entry(key).or_default().extend(values);
+        groups
+    })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
-pub enum Supervisor {
-    Docker,
-    #[display("launchd")]
-    Launchd,
-    #[display("systemd")]
-    Systemd,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub enum Os {
-    Macos,
-    Linux,
+#[must_use]
+pub fn repeated<K>(pairs: impl IntoIterator<Item = (K, Subject)>) -> BTreeMap<K, NEBTreeSet<Subject>>
+where K: Ord {
+    grouped::<_, _, BTreeSet<_>>(pairs.into_iter().map(|(key, by)| (key, [by])))
+        .into_iter()
+        .filter_map(|(key, by)| NEBTreeSet::try_from_set(by).filter(|by| by.len().get() > 1).map(|by| (key, by)))
+        .collect()
 }

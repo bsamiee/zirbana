@@ -1,7 +1,7 @@
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
-use jiff::{SignedDuration, ToSpan as _};
+use jiff::SignedDuration;
 use nonempty_collections::{nebts, nev};
 use rstest::rstest;
 use zirbana_document::{Binary, CommandLine, Container, Daemon, Docker, DockerStart, Document, DocumentError, Limits, Local, Logs, Program, Schema, Scope};
@@ -21,7 +21,7 @@ fn this_computer_with_docker_a_container_and_a_daemon_decodes_as_written() -> Re
             containers: vec![Container {
                 id: Id { name: Name::try_new("scratch")? },
                 image: "<image>".to_owned(),
-                lifetime: Lifetime::Expiring { time: Duration::try_from(2.days())?, renew: Some(Renew::Activity) },
+                lifetime: Lifetime::Expiring { time: "2d".parse::<Duration>()?, renew: Some(Renew::Activity) },
                 keep: Keep::default(),
                 on: (),
                 ..
@@ -66,7 +66,7 @@ fn kept_daemon_and_container_with_probes_decode_as_written() -> Result<(), Box<d
                 scope: None,
                 keep: Keep {
                     restart: Some(Restart::Always),
-                    ready: Some(Ready::Http(HttpProbe { http: Http { port: NonZero::new(9100), path: HttpPath::try_new("/metrics")? }, within: Duration::try_from(30.seconds())? })),
+                    ready: Some(Ready::Http(HttpProbe { http: Http { port: NonZero::new(9100), path: HttpPath::try_new("/metrics")? }, within: "30s".parse::<Duration>()? })),
                     ..Keep::default()
                 },
                 on: (),
@@ -228,14 +228,6 @@ fn time_outside_the_grammar_not_above_zero_or_of_months_or_years_is_refused(#[ca
 }
 
 #[rstest]
-#[case::zero(0.seconds(), "0s")]
-#[case::months(1.month(), "1mo")]
-#[case::years(2.years(), "2y")]
-fn time_refused_is_named_by_its_canonical_text(#[case] span: jiff::Span, #[case] canonical: &str) {
-    assert_eq!(Duration::try_from(span), Err(Refusal::Value { rule: Rule::Duration, found: canonical.to_owned() }), "time: {canonical}");
-}
-
-#[rstest]
 #[case::largest_count_of_bytes("18446744073709551615", u64::MAX)]
 #[case::largest_count_of_bytes_with_its_unit("18446744073709551615 B", u64::MAX)]
 #[case::largest_count_of_bytes_with_its_unit_in_lowercase("18446744073709551615 b", u64::MAX)]
@@ -353,11 +345,11 @@ fn one_identity_declared_three_times_is_refused_once() -> Result<(), Refusal> {
 }
 
 #[rstest]
-#[case::always("always", Restart::Always)]
-#[case::on_failure("on-failure", Restart::OnFailure)]
-fn ephemeral_container_that_restarts_is_refused_by_its_identity(#[case] word: &str, #[case] restart: Restart) -> Result<(), Refusal> {
+#[case::always("always")]
+#[case::on_failure("on-failure")]
+fn ephemeral_container_that_restarts_is_refused_by_its_identity(#[case] word: &str) -> Result<(), Refusal> {
     let fields = format!(r#"{{"containers":[{{"id":"container:scratch","image":"<image>","lifetime":"ephemeral","keep":{{"restart":"{word}"}}}}]}}"#);
-    let want = Refusal::Unhonored { subject: thing(Kind::Container, "scratch")?, field: Field::Restart(restart), by: By::Ephemeral };
+    let want = Refusal::Unhonored { subject: thing(Kind::Container, "scratch")?, field: Field::Restart, by: By::Ephemeral };
     assert_refusals(&with_local(&fields), checked, &[want], "an ephemeral container never restarts");
     Ok(())
 }
@@ -433,7 +425,7 @@ fn every_broken_rule_is_reported_together() -> Result<(), Refusal> {
     let (scratch, sync, net) = (thing(Kind::Container, "scratch")?, thing(Kind::Daemon, "sync")?, thing(Kind::Daemon, "net")?);
     let want = [
         Refusal::Duplicate { subject: scratch.clone(), by: nebts![Subject::Local] },
-        Refusal::Unhonored { subject: scratch, field: Field::Restart(Restart::Always), by: By::Ephemeral },
+        Refusal::Unhonored { subject: scratch, field: Field::Restart, by: By::Ephemeral },
         Refusal::Duplicate { subject: sync.clone(), by: nebts![Subject::Local] },
         Refusal::Duplicate { subject: net.clone(), by: nebts![Subject::Local] },
         Refusal::Unresolved { subject: sync, names: thing(Kind::Daemon, "vpn")?, within: Box::new(Subject::Local) },

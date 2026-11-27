@@ -114,7 +114,7 @@ Machines:
 
 Forms and slots:
 - `network` names the tailnet its credential owns, and a backend with machines states it with its first machine
-- `forms` lists one form per category or slot: `cloudflare.r2()` and `backblaze.b2()` for object storage, `doppler.project(name)` for the secret store
+- `forms` lists one form per category or slot: `cloudflare.r2()` and `backblaze.b2()` for object storage, `doppler.project()` for the secret store
 - Categories take their form from the environment's `forms`, else the backend's, else their member's self-hosted form
 - Naming a vendor elsewhere in a definition chooses no form
 - Backends with machines state their object storage form with the first machine, and it holds stored state and each environment's first backup
@@ -125,8 +125,8 @@ Forms and slots:
 Secrets and people:
 - Secret store holds secret values, each vendor's credential, the root key of stored state, and each owned machine's SSH key
 - Self-hosted secret store is records in the state bucket encrypted by age to each operator's key in the OS keychain and to CI's own key
-- `doppler.project(name)` in `forms` names the slug of a Doppler project a person made before a first apply, one config per environment
-- Engine reads that project and never creates it, and Doppler refuses an unknown slug at planning
+- `doppler.project()` in `forms` names the Doppler project named for the backend, which a person made before a first apply, one config per environment
+- Engine reads that project and never creates it, and Doppler refuses an unknown project at planning
 - Vendor credentials sit under the variable names their provider reads (`DIGITALOCEAN_TOKEN`, `CLOUDFLARE_API_TOKEN`), and no field repeats one
 - Cloudflare zones and buckets belong to the one account the token reaches, and a token reaching more than one is refused, listing each
 - People are the repository's owners and collaborators, or its organization's members, and `access` of an environment narrows them
