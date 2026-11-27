@@ -30,7 +30,7 @@ studio = backend(
             label="live",
             machines=[web, box],
             scheduling="machine",
-            instances=[main, instance(postgres, "jobs", serves=[resize, uploads])],
+            instances=[main, instance(postgres, "jobs", serves=[resize])],
             apps=[portfolio, resize],
             place=[
                 place(portfolio["processes"]["work"], on=[web, box], replicas=3),

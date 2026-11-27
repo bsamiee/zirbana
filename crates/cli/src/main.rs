@@ -360,7 +360,7 @@ impl From<EngineError> for ExitCode {
                 Unread::Io(source) => source.into(),
             },
             EngineError::Store(error) => match error {
-                StoreError::Held { backend: _, unit: _, holder: _ } => Self::TempFail,
+                StoreError::Held { backend: _, unit: _, holder: _ } | StoreError::Changed { backend: _, unit: _ } => Self::TempFail,
                 StoreError::Cloudflare { call: _, status: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, reasons: _ }
                 | StoreError::Answered { bucket: _, method: _, object: _, status: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, body: _ } => Self::NoPerm,
                 StoreError::Unlocking { bucket: _, status: _ }
@@ -374,7 +374,10 @@ impl From<EngineError> for ExitCode {
                 | StoreError::Answered { bucket: _, method: _, object: _, status: _, body: _ }
                 | StoreError::Request(_)
                 | StoreError::Body(_) => Self::Unavailable,
-                StoreError::Unreadable { at: _, source: _ } | StoreError::Listing { bucket: _, source: _ } => Self::Protocol,
+                StoreError::Unreadable { at: _, source: _ }
+                | StoreError::Listing { bucket: _, source: _ }
+                | StoreError::Untagged { bucket: _, object: _ }
+                | StoreError::Unicode { bucket: _, source: _ } => Self::Protocol,
                 StoreError::Seal(_) | StoreError::Http(_) => Self::Software,
                 StoreError::Io(source) => source.into(),
             },

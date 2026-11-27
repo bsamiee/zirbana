@@ -181,6 +181,8 @@ pub enum Field {
     Memory,
     #[display("a `limits.cpus`")]
     Cpus,
+    #[display("a `limits.files`")]
+    Files,
     #[display("an `after`")]
     After,
     #[display("a `user`")]
@@ -263,6 +265,8 @@ pub enum By {
     Upload,
     #[display("past one copy, which this release runs of an app process alone")]
     Copies,
+    #[display("over more than one machine, where this release chooses none by capacity")]
+    Choice,
     #[display("which differs from the folder its database took, a change no command of this release makes")]
     Changed,
     #[display("inside a subfolder, which a folder's transaction never runs")]

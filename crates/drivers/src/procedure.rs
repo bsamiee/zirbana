@@ -8,7 +8,7 @@ use nonempty_collections::NEVec;
 use secrecy::{ExposeSecret as _, SecretString};
 use zirbana_catalog::{Member, ports};
 use zirbana_planner::share::{Acl, Call, Kept, Step, Wanted};
-use zirbana_store::Instance;
+use zirbana_store::{Instance, Share};
 use zirbana_types::{Generated, Refusal};
 
 use crate::{postgres, seaweedfs, valkey};
@@ -69,11 +69,18 @@ pub enum Plan {
 fn secret(held: &Instance, name: Generated) -> Result<&SecretString, ShareError> { held.secrets.get(&name).ok_or_else(|| ShareError::Unreached { word: name }) }
 
 fn ported<const COUNT: usize>(held: &Instance, member: Member) -> Result<[u16; COUNT], ShareError> {
-    let published = ports(member).iter().map(|port| held.ports.get(&port.get()).copied().ok_or(ShareError::Unported { port: port.get() })).collect::<Result<Vec<_>, _>>()?;
+    let published = ports(member).iter().map(|port| held.ports.get(port).map(|loopback| loopback.get()).ok_or(ShareError::Unported { port: port.get() })).collect::<Result<Vec<_>, _>>()?;
     published.try_into().map_err(|_: Vec<u16>| ShareError::Unshared { member })
 }
 
-fn passwords(held: &Instance) -> BTreeMap<String, SecretString> { held.shares.values().flat_map(|share| share.secrets.iter().map(|(name, text)| (name.clone(), text.clone()))).collect() }
+fn passwords(held: &Instance) -> BTreeMap<String, SecretString> {
+    let roles = held.shares.iter().flat_map(|(spelling, share)| match share {
+        Share::Login { password } => vec![(spelling.clone(), password.clone())],
+        Share::Migrated { password, migrator } => vec![(spelling.clone(), password.clone()), (zirbana_planner::share::migrator(spelling), migrator.clone())],
+        Share::Key { id: _, secret: _ } => Vec::new(),
+    });
+    roles.collect()
+}
 
 pub async fn planned(member: Member, held: &Instance, wanted: &[Wanted<'_>]) -> Result<Plan, ShareError> {
     let spellings = wanted.iter().map(|share| share.spelling).chain(held.shares.keys().map(String::as_str)).collect::<BTreeSet<_>>();

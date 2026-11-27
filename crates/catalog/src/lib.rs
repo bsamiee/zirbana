@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use nonempty_collections::NESlice;
 use secrecy::{ExposeSecret as _, SecretSlice, SecretString};
-use zirbana_types::{Category, Command, Generated, Name, Ready};
+use zirbana_types::{Category, Command, Generated, MIGRATOR, Name, Ready};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -165,7 +165,7 @@ pub const fn interface(category: Category) -> Interface {
     const CACHE: &[Property] = &[Host, Port, User, Password, Prefix, Url, Tls];
     let relational = (Category::RelationalDatabase, Member::Postgres);
     match category {
-        Category::RelationalDatabase => Interface { instance: relational, limit: Some(MAX_IDENTIFIER_LENGTH - "_owner".len()), properties: DATABASE, .. },
+        Category::RelationalDatabase => Interface { instance: relational, limit: Some(MAX_IDENTIFIER_LENGTH - MIGRATOR.len()), properties: DATABASE, .. },
         Category::ObjectStorage => Interface { instance: (category, Member::Seaweedfs), limit: Some(63), dot: '-', endings: &["-s3alias"], properties: BUCKET },
         Category::Cache | Category::KeyValue => Interface { instance: (category, Member::Valkey), properties: CACHE, .. },
         Category::Queue => Interface { instance: relational, properties: &[Store, Url, Name, Tls], .. },
@@ -280,5 +280,5 @@ mod valkey;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use bases::{Base, Build, Closure, ClosureError, Crate, Dockerfile, Dotnet, Evaluation, Files, Images, Package, Roll, closure, dockerfile, reading, rebuild};
+pub use bases::{Base, Build, Closure, ClosureError, Crate, Dockerfile, Dotnet, Evaluation, Files, Images, Package, Roll, closure, dockerfile, folder, reading, rebuild};
 pub use postgres::{EXTENSIONS, MAX_IDENTIFIER_LENGTH, Postgres, Structure, WORK, WORK_VERSION, creatable};

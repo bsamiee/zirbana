@@ -1,3 +1,4 @@
+use core::num::NonZero;
 use core::{assert_matches, iter};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -33,6 +34,8 @@ fn kept() -> BTreeMap<Generated, SecretString> {
         .collect()
 }
 
+fn loopback(pairs: &[(u16, u16)]) -> BTreeMap<NonZero<u16>, NonZero<u16>> { pairs.iter().filter_map(|(container, host)| Some((NonZero::new(*container)?, NonZero::new(*host)?))).collect() }
+
 fn amd64() -> Daemon { Daemon { platform: "linux/amd64".to_owned(), store: Store::Containerd, loopback: true } }
 
 fn built_routes(platform: &str, manifest: &str) -> NEVec<Route> {
@@ -54,14 +57,14 @@ fn planned_part(category: Category, member: Member, instance: &str, ports: &[(u1
         &instance,
         &image(member, &amd64())?,
         machine,
-        &ports.iter().copied().collect(),
+        &loopback(ports),
         containers,
         Os::Linux,
     )?)
 }
 
 fn refused_of(category: Category, member: Member, instance: &str, containers: &[Container<Keep>]) -> Result<Option<NEVec<Refusal>>, Failure> {
-    let ports = [(5432, 49153), (6432, 49154), (6379, 49155), (8333, 49160)].into_iter().collect();
+    let ports = loopback(&[(5432, 49153), (6432, 49154), (6379, 49155), (8333, 49160)]);
     let instance = Name::try_new(instance)?;
     let machine = machine(category, member, &instance, &kept()).ok_or(Failure::Unformed)?;
     match part(&Project { name: &project(&Name::try_new("tools")?), session: &project(&Name::try_new("tools")?) }, &instance, &image(member, &amd64())?, machine, &ports, containers, Os::Linux) {
@@ -353,7 +356,7 @@ fn part_on_a_mac_reaches_this_computer_through_its_guest_alone() -> Result<(), F
             &instance,
             &image(Member::Valkey, &amd64())?,
             form,
-            &BTreeMap::from([(6379, 49155)]),
+            &loopback(&[(6379, 49155)]),
             &[],
             system,
         )?
@@ -376,7 +379,7 @@ fn part_whose_body_the_canonicalizer_refuses_fails_as_a_hash() -> Result<(), Fai
         &instance,
         &image(Member::Valkey, &amd64())?,
         form,
-        &BTreeMap::from([(6379, 49155)]),
+        &loopback(&[(6379, 49155)]),
         &[],
         Os::Linux,
     );
@@ -543,6 +546,6 @@ fn ports_a_held_part_publishes_are_the_ports_the_store_keeps_free_of_a_bind() ->
     let cache = planned_part(Category::Cache, Member::Valkey, "valkey-cache", &[(6379, 49155)], &[])?;
     let pooler = postgres.pooler.as_ref().ok_or(Failure::Containers(1))?;
     let held = [holding(&postgres.server), holding(pooler), holding(&cache.server), holding(&crate::docker::search("", Os::Linux)?)];
-    assert_eq!(zirbana_planner::docker::published(&held), BTreeSet::from([49153, 49154, 49155]), "the server, its pooler, and the cache, held");
+    assert_eq!(zirbana_planner::docker::published(&held).into_iter().map(NonZero::get).collect::<BTreeSet<_>>(), BTreeSet::from([49153, 49154, 49155]), "the server, its pooler, and the cache, held");
     Ok(())
 }

@@ -22,7 +22,7 @@ use zirbana_executor::applied;
 use zirbana_planner::docker::{HeldError, PartError, Project, network, part, project, published};
 use zirbana_planner::share::{Row, Step, Wanted, mover, worked};
 use zirbana_resolver::{Instance, Resources, Share, ShareKind, resolved, spelled};
-use zirbana_store::{Asked, Holds, Part, Record, StoreError, drawn, ported, shared, updated};
+use zirbana_store::{Holds, Part, Record, StoreError, drawn, ported, shared, updated};
 use zirbana_types::{Category, Name, Os, Refusal};
 use zirbana_worker::{Disposition, transfer};
 
@@ -106,8 +106,8 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
         let Resources { containers: _, daemons: _, instances } = resolved(&document, SYSTEM).map_err(Unstarted::Refused)?;
         let shares = instances.into_iter().flat_map(|Instance { category: _, shares, placed: _ }| shares);
         let databases = shares.filter_map(|share| match &share.kind {
-            ShareKind::Database { extensions: _, structure: _, work, senders } => {
-                let (rows, senders) = worked(work, senders);
+            ShareKind::Database { extensions: _, structure: _, queues, streams, senders } => {
+                let (rows, senders) = worked(queues, streams, senders);
                 let spelling = spelled(&share.owner, Category::RelationalDatabase);
                 Some(Database { share, spelling, rows, senders })
             }
@@ -131,9 +131,9 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
             let drawn = drawn(record, &[Part { instance: owned.clone(), volume: &volume, secrets: read }], &names, UnwrapErr(SysRng)).map_err(StoreError::Lost)?;
             let secrets = drawn.instances.get(&owned).map(|drew| &drew.secrets).ok_or_else(|| io::Error::other("the store drew no record of the instance"))?;
             let Machine { server, pooler } = machine(category, member, &owned, secrets).ok_or_else(|| io::Error::other("the store drew no secret the member reads"))?;
-            let ports = [Some(server.port), pooler.map(|pooler| pooler.port)].into_iter().flatten().map(|port| (&owned, port.get())).collect::<Vec<_>>();
-            let asked = asks.iter().map(|spelling| Asked { spelling, holds: Holds::Login }).collect::<Vec<_>>();
-            Ok(shared(&ported(&drawn, ports, &publishing)?.0, &owned, &asked, UnwrapErr(SysRng)))
+            let ports = [Some(server.port), pooler.map(|pooler| pooler.port)].into_iter().flatten().map(|port| (&owned, port)).collect::<Vec<_>>();
+            let asked = asks.iter().map(|spelling| (spelling.as_str(), Holds::Login));
+            Ok(shared(&ported(&drawn, ports, &publishing)?.0, &owned, asked, UnwrapErr(SysRng)))
         })
         .await?;
         let kept = record.instances.get(&instance).ok_or_else(|| io::Error::other("the store kept no record of the instance"))?;
@@ -148,8 +148,11 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
     async fn pool(record: &Record, role: &str, database: &str) -> Result<PgPool, Unstarted> { Ok(PgPoolOptions::new().max_connections(1).connect_with(options(record, role, database)?).await?) }
     fn options(record: &Record, role: &str, database: &str) -> Result<PgConnectOptions, Unstarted> {
         let held = record.instances.values().next().ok_or_else(|| io::Error::other("no record of the instance"))?;
-        let password = held.shares.values().find_map(|share| share.secrets.get(role)).ok_or_else(|| io::Error::other(format!("no password of {role}")))?;
-        let port = held.ports.get(&5432).copied().ok_or_else(|| io::Error::other("no port kept for 5432"))?;
+        let password = match held.shares.get(role) {
+            Some(zirbana_store::Share::Login { password } | zirbana_store::Share::Migrated { password, migrator: _ }) => Ok(password),
+            Some(zirbana_store::Share::Key { id: _, secret: _ }) | None => Err(io::Error::other(format!("no password of {role}"))),
+        }?;
+        let port = held.ports.get(&const { NonZero::new(5432).unwrap() }).map(|port| port.get()).ok_or_else(|| io::Error::other("no port kept for 5432"))?;
         Ok(PgConnectOptions::new_without_pgpass().host("127.0.0.1").port(port).username(role).password(password.expose_secret()).database(database).ssl_mode(PgSslMode::Disable))
     }
     fn code<T>(outcome: Result<T, sqlx::Error>) -> Result<Option<String>, sqlx::Error> {

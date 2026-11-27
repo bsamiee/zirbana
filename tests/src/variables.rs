@@ -1,5 +1,6 @@
 use core::error::Error;
 use core::iter;
+use core::num::NonZero;
 use std::collections::BTreeMap;
 
 use rstest::rstest;
@@ -7,7 +8,7 @@ use secrecy::{ExposeSecret as _, SecretString};
 use zirbana_catalog::Member;
 use zirbana_document::DocumentError;
 use zirbana_planner::variables::{outputs, telemetry};
-use zirbana_types::{Category, Name};
+use zirbana_types::{Category, Generated, Name};
 
 use crate::document::golden;
 
@@ -15,11 +16,11 @@ const ONE: &str = "q8Lr2VxT0bNw5KcZ7mYa3HdJ9sFe1GuP";
 
 const KEY: &str = "Wn4Bt7Qe2RaK9vXc0LsM6hDy3JpZ8uGf";
 
-fn kept(ports: &[(u16, u16)]) -> BTreeMap<u16, u16> { ports.iter().copied().collect() }
+fn kept(ports: &[(u16, u16)]) -> BTreeMap<NonZero<u16>, NonZero<u16>> { ports.iter().filter_map(|(container, loopback)| Some((NonZero::new(*container)?, NonZero::new(*loopback)?))).collect() }
 
-fn secrets(named: &[(&str, &str)]) -> BTreeMap<String, SecretString> { named.iter().map(|(name, text)| ((*name).to_owned(), SecretString::from(*text))).collect() }
+fn secrets(named: &[(Generated, &str)]) -> BTreeMap<Generated, SecretString> { named.iter().map(|(word, text)| (*word, SecretString::from(*text))).collect() }
 
-fn exposed(category: Category, member: Member, spelling: &str, ports: &BTreeMap<u16, u16>, held: &BTreeMap<String, SecretString>) -> Option<Vec<(String, String)>> {
+fn exposed(category: Category, member: Member, spelling: &str, ports: &BTreeMap<NonZero<u16>, NonZero<u16>>, held: &BTreeMap<Generated, SecretString>) -> Option<Vec<(String, String)>> {
     outputs(category, member, spelling, ports, held).map(|outputs| outputs.into_iter().map(|(property, value)| (property.to_string(), value.expose_secret().to_owned())).collect())
 }
 
@@ -27,7 +28,7 @@ fn pairs(expected: &[(&str, &str)]) -> Vec<(String, String)> { expected.iter().m
 
 #[test]
 fn database_share_gives_its_role_its_database_and_both_urls_at_the_servers_and_the_poolers_loopback_ports() {
-    let outputs = exposed(Category::RelationalDatabase, Member::Postgres, "portfolio_db", &kept(&[(5432, 50001), (6432, 50002)]), &secrets(&[("portfolio_db", ONE), ("portfolio_db_owner", KEY)]));
+    let outputs = exposed(Category::RelationalDatabase, Member::Postgres, "portfolio_db", &kept(&[(5432, 50001), (6432, 50002)]), &secrets(&[(Generated::Password, ONE)]));
     let expected = pairs(&[
         ("HOST", "127.0.0.1"),
         ("PORT", "50001"),
@@ -39,17 +40,14 @@ fn database_share_gives_its_role_its_database_and_both_urls_at_the_servers_and_t
         ("READ_URL", &format!("postgresql://portfolio_db:{ONE}@127.0.0.1:50001/portfolio_db?sslmode=disable&options=-c%20default_transaction_read_only%3Don")),
         ("TLS", "false"),
     ]);
-    let why = concat!(
-        "the runtime role and its database, `URL` at the server's port, `POOL_URL` at PgBouncer's, and `READ_URL` ",
-        "read-only at the server's, each naming its TLS, the migrator's password nowhere",
-    );
+    let why = concat!("the runtime role and its database, `URL` at the server's port, `POOL_URL` at PgBouncer's, and `READ_URL` ", "read-only at the server's, each naming its TLS",);
     assert_eq!(outputs, Some(expected), "{why}");
 }
 
 #[test]
 fn bucket_share_gives_an_http_endpoint_us_east_1_and_its_two_keys() {
     const SECRET: &str = "e5Tg1NkV8wHq4YbC7zRm0XdL2fAs9PjU";
-    let outputs = exposed(Category::ObjectStorage, Member::Seaweedfs, "portfolio-files", &kept(&[(8333, 50003)]), &secrets(&[("access-key-id", KEY), ("secret-access-key", SECRET)]));
+    let outputs = exposed(Category::ObjectStorage, Member::Seaweedfs, "portfolio-files", &kept(&[(8333, 50003)]), &secrets(&[(Generated::AccessKeyId, KEY), (Generated::SecretAccessKey, SECRET)]));
     let expected = pairs(&[("ENDPOINT", "http://127.0.0.1:50003"), ("REGION", "us-east-1"), ("BUCKET", "portfolio-files"), ("ACCESS_KEY_ID", KEY), ("SECRET_ACCESS_KEY", SECRET), ("TLS", "false")]);
     assert_eq!(outputs, Some(expected), "`http://<host>:<port>`, `us-east-1`, the share's own key, and no TLS");
 }
@@ -58,7 +56,7 @@ fn bucket_share_gives_an_http_endpoint_us_east_1_and_its_two_keys() {
 #[case::cache(Category::Cache)]
 #[case::kept_data(Category::KeyValue)]
 fn valkey_share_gives_its_user_its_prefix_and_a_redis_url(#[case] category: Category) {
-    let outputs = exposed(category, Member::Valkey, "portfolio_cache", &kept(&[(6379, 50004)]), &secrets(&[("portfolio_cache", ONE)]));
+    let outputs = exposed(category, Member::Valkey, "portfolio_cache", &kept(&[(6379, 50004)]), &secrets(&[(Generated::Password, ONE)]));
     let expected = pairs(&[
         ("HOST", "127.0.0.1"),
         ("PORT", "50004"),
@@ -72,14 +70,14 @@ fn valkey_share_gives_its_user_its_prefix_and_a_redis_url(#[case] category: Cate
 }
 
 #[rstest]
-#[case::no_pooler_port(Category::RelationalDatabase, Member::Postgres, &[(5432, 50001)], &[("portfolio_db", ONE)])]
-#[case::no_password(Category::RelationalDatabase, Member::Postgres, &[(5432, 50001), (6432, 50002)], &[("portfolio_db_owner", ONE)])]
-#[case::no_secret_key(Category::ObjectStorage, Member::Seaweedfs, &[(8333, 50003)], &[("access-key-id", KEY)])]
-#[case::no_valkey_port(Category::Cache, Member::Valkey, &[(5432, 50001)], &[("portfolio_db", ONE)])]
-#[case::queue_whose_share_nothing_makes(Category::Queue, Member::Postgres, &[(5432, 50001), (6432, 50002)], &[("portfolio_db", ONE)])]
-#[case::identity_whose_share_nothing_makes(Category::Identity, Member::Zitadel, &[(8080, 50005)], &[("portfolio_db", ONE)])]
-#[case::member_of_another_category(Category::Cache, Member::Postgres, &[(5432, 50001), (6432, 50002)], &[("portfolio_db", ONE)])]
-fn share_whose_record_lacks_a_value_it_gives_gives_none(#[case] category: Category, #[case] member: Member, #[case] ports: &[(u16, u16)], #[case] held: &[(&str, &str)]) {
+#[case::no_pooler_port(Category::RelationalDatabase, Member::Postgres, &[(5432, 50001)], &[(Generated::Password, ONE)])]
+#[case::no_password(Category::RelationalDatabase, Member::Postgres, &[(5432, 50001), (6432, 50002)], &[(Generated::AccessKeyId, ONE)])]
+#[case::no_secret_key(Category::ObjectStorage, Member::Seaweedfs, &[(8333, 50003)], &[(Generated::AccessKeyId, KEY)])]
+#[case::no_valkey_port(Category::Cache, Member::Valkey, &[(5432, 50001)], &[(Generated::Password, ONE)])]
+#[case::queue_whose_share_nothing_makes(Category::Queue, Member::Postgres, &[(5432, 50001), (6432, 50002)], &[(Generated::Password, ONE)])]
+#[case::identity_whose_share_nothing_makes(Category::Identity, Member::Zitadel, &[(8080, 50005)], &[(Generated::Password, ONE)])]
+#[case::member_of_another_category(Category::Cache, Member::Postgres, &[(5432, 50001), (6432, 50002)], &[(Generated::Password, ONE)])]
+fn share_whose_record_lacks_a_value_it_gives_gives_none(#[case] category: Category, #[case] member: Member, #[case] ports: &[(u16, u16)], #[case] held: &[(Generated, &str)]) {
     assert_eq!(exposed(category, member, "portfolio_db", &kept(ports), &secrets(held)), None, "a value is read from the record alone");
 }
 

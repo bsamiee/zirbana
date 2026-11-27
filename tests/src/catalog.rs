@@ -51,18 +51,20 @@ fn database(app: &str, key: &str, extensions: &[&str]) -> Result<Share, Refusal>
     Ok(Share { owner: private(app, key)?, kind: ShareKind::Database { extensions: extensions.iter().map(|extension| (*extension).to_owned()).collect(), structure: None, .. } })
 }
 
-fn holding(share: Result<Share, Refusal>, rows: impl IntoIterator<Item = Result<Work, Refusal>>) -> Result<Share, Refusal> {
-    let (Share { owner, kind }, rows) = (share?, rows.into_iter().collect::<Result<BTreeSet<_>, _>>()?);
+fn holding(share: Result<Share, Refusal>, rows: impl IntoIterator<Item = Result<(bool, Work), Refusal>>) -> Result<Share, Refusal> {
+    let (Share { owner, kind }, rows) = (share?, rows.into_iter().collect::<Result<Vec<_>, _>>()?);
+    let (streams, queues) = rows.into_iter().partition::<Vec<_>, _>(|(stream, _)| *stream);
+    let set = |split: Vec<(bool, Work)>| split.into_iter().map(|(_, work)| work).collect::<BTreeSet<_>>();
     let kind = match kind {
-        ShareKind::Database { extensions, structure, work: _, senders } => ShareKind::Database { extensions, structure, work: rows, senders },
+        ShareKind::Database { extensions, structure, queues: _, streams: _, senders } => ShareKind::Database { extensions, structure, queues: set(queues), streams: set(streams), senders },
         other @ (ShareKind::Bucket | ShareKind::Prefix | ShareKind::Project) => other,
     };
     Ok(Share { owner, kind })
 }
 
-fn homed(name: Result<Owner, Refusal>, stream: bool) -> Result<Work, Refusal> { Ok(Work { name: name?, stream, home: Home::Here("7d".parse::<Duration>()?) }) }
+fn homed(name: Result<Owner, Refusal>, stream: bool) -> Result<(bool, Work), Refusal> { Ok((stream, Work { name: name?, home: Home::Here("7d".parse::<Duration>()?) })) }
 
-fn sent(name: Result<Owner, Refusal>, stream: bool, home: Result<Owner, Refusal>) -> Result<Work, Refusal> { Ok(Work { name: name?, stream, home: Home::There(home?) }) }
+fn sent(name: Result<Owner, Refusal>, stream: bool, receiver: &str) -> Result<(bool, Work), Refusal> { Ok((stream, Work { name: name?, home: Home::There(Id { name: Name::try_new(receiver)? }) })) }
 
 fn portfolio_db() -> Result<Share, Refusal> {
     let structure = Structure { folder: Folder::try_from(PathBuf::from("./apps/portfolio/./sql"))?, allow: vec!["<hazard>".to_owned()] };
@@ -178,10 +180,7 @@ fn full_document_derives_one_instance_per_category_and_member_holding_every_shar
             Category::RelationalDatabase,
             Member::Postgres,
             [
-                holding(
-                    portfolio_db(),
-                    [homed(private("portfolio", "jobs"), false), sent(backend("uploads"), false, private("resize", "db")), sent(private("portfolio", "events"), true, private("portfolio", "events"))],
-                )?,
+                holding(portfolio_db(), [homed(private("portfolio", "jobs"), false), sent(backend("uploads"), false, "resize"), sent(private("portfolio", "events"), true, "portfolio")])?,
                 holding(database("resize", "db", &["pg_partman", "postgis"]), [homed(backend("uploads"), false)])?,
                 holding(database("portfolio", "events", &[]), [homed(private("portfolio", "events"), true)])?,
             ],
@@ -200,7 +199,7 @@ fn portfolio_golden_derives_an_instance_of_its_own_for_kept_key_value_data(#[val
     let share = |key: &str, kind: ShareKind| -> Result<Share, Refusal> { Ok(Share { owner: private("portfolio", key)?, kind }) };
     let want = sorted(vec![
         postgres([
-            holding(portfolio_db(), [homed(private("portfolio", "jobs"), false), homed(backend("uploads"), false), sent(private("portfolio", "events"), true, private("portfolio", "events"))])?,
+            holding(portfolio_db(), [homed(private("portfolio", "jobs"), false), homed(backend("uploads"), false), sent(private("portfolio", "events"), true, "portfolio")])?,
             holding(database("portfolio", "events", &[]), [homed(private("portfolio", "events"), true)])?,
         ]),
         machine(Category::ObjectStorage, Member::Seaweedfs, [share("files", ShareKind::Bucket)?, share("media", ShareKind::Bucket)?]),
@@ -391,7 +390,7 @@ fn placed(need: &Need, app: &str, key: &str, databases: bool, receives: bool) ->
 fn unworked(resources: Resources) -> Resources {
     let unworked = |Share { owner, kind }: Share| {
         let kind = match kind {
-            ShareKind::Database { extensions, structure, work: _, senders: _ } => ShareKind::Database { extensions, structure, .. },
+            ShareKind::Database { extensions, structure, queues: _, streams: _, senders: _ } => ShareKind::Database { extensions, structure, .. },
             other @ (ShareKind::Bucket | ShareKind::Prefix | ShareKind::Project) => other,
         };
         Share { owner, kind }

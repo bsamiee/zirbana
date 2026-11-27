@@ -7,7 +7,7 @@ use rstest::rstest;
 use zirbana_document::{Binary, Capacity, CommandLine, Container, Daemon, Environment, Instance, Machine, Move, On, Place, Program, Route, Scheduling, Serve, Set, Ssh, Target, Zone};
 use zirbana_providers::cloudflare;
 use zirbana_types::{
-    By, Domain, Duration, Field, Host, Http, HttpPath, HttpProbe, Id, Keep, Key, Kind, Name, Owner, Part, ProcessReference, Ready, Refusal, Restart, Row, Rule, Subject, Thing, Vendor, ZoneId,
+    By, Domain, Duration, Field, Host, Http, HttpPath, HttpProbe, Id, Keep, Key, Kind, Name, Owner, Part, ProcessReference, Ready, Refusal, Restart, Row, Rule, Secret, Subject, Thing, Vendor, ZoneId,
 };
 
 use crate::document::{assert_refusals, assert_refused_at, checked, golden, thing};
@@ -81,7 +81,7 @@ fn production_environment_decodes_as_written() -> Result<(), Box<dyn core::error
         scheduling: Scheduling::Machine,
         instances: vec![
             Instance { part: Part::Postgres, id: main.clone(), major: NonZero::new(19), r#move: Some(Move::Logical), .. },
-            Instance { part: Part::Postgres, id: id("instance:jobs")?, serves: Some(nev![Serve::App(id("app:resize")?), Serve::Queue(name("uploads")?)]), .. },
+            Instance { part: Part::Postgres, id: id("instance:jobs")?, serves: Some(nev![Serve::App(id("app:resize")?)]), .. },
         ],
         apps: Some(nev![id("app:portfolio")?, id("app:resize")?]),
         place: vec![
@@ -224,6 +224,23 @@ fn place_row_breaking_a_rule_is_refused_by_its_row(#[case] fields: &str, #[case]
 )]
 fn reference_breaking_a_rule_is_refused_by_what_names_it(#[case] fields: &str, #[case] want: fn() -> Result<Vec<Refusal>, Refusal>) -> Result<(), Refusal> {
     assert_refusals(&production(fields), checked, &want()?, "an app, a queue, an instance, or a set row, refused once by what names it");
+    Ok(())
+}
+
+#[rstest]
+#[case::the_root_keys("rootKey", "", || Ok(vec![Refusal::Duplicate {
+    subject: Subject::Secret(Secret::Named("ZIRBANA_ROOT_KEY".to_owned())),
+    by: nebts![Subject::Backend, Subject::Owner(Owner::App { app: id("app:portfolio")?, key: Key::try_new("rootKey")? })],
+}]))]
+#[case::an_owned_machines_key("machineWeb1Key", r#","machines":[{"id":"machine:web1","capacity":{"ssh":{"host":"203.0.113.7"}}}]"#, || Ok(vec![Refusal::Duplicate {
+    subject: Subject::Secret(Secret::Named("ZIRBANA_MACHINE_WEB1_KEY".to_owned())),
+    by: nebts![thing(Kind::Machine, "web1")?, Subject::Owner(Owner::App { app: id("app:portfolio")?, key: Key::try_new("machineWeb1Key")? })],
+}]))]
+fn secret_setting_whose_variable_is_a_key_of_the_engine_is_refused_naming_both(#[case] key: &str, #[case] machines: &str, #[case] want: fn() -> Result<Vec<Refusal>, Refusal>) -> Result<(), Refusal> {
+    let app = format!(r#"{{"id":"app:portfolio","source":{{"node":{{"folder":"./apps/portfolio"}}}},"settings":{{"{key}":"secret"}}}}"#);
+    let text =
+        format!(r#"{{"schema":"<version>","backend":"tools","network":"tailscale.tailnet","forms":["cloudflare.r2"],"apps":[{app}],"environments":[{{"id":"environment:production"{machines}}}]}}"#);
+    assert_refusals(&text, checked, &want()?, "a secret the engine holds itself, stated again by an app's setting");
     Ok(())
 }
 

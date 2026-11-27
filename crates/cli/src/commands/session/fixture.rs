@@ -19,7 +19,7 @@ use zirbana_planner::docker::{Change, ENGINE, PartError, Project, SESSION, image
 use zirbana_planner::folder::{Own, kept};
 use zirbana_planner::share::Wanted;
 use zirbana_planner::variables::outputs;
-use zirbana_store::{Asked, Holds, Part, Record, StoreError, drawn, ported, shared, structure_hash};
+use zirbana_store::{Holds, Part, Record, StoreError, drawn, ported, shared, structure_hash};
 use zirbana_types::{Category, Generated, Name, Owner, Scope};
 
 use crate::{EngineError, Operation, SYSTEM};
@@ -40,13 +40,13 @@ pub(super) struct Held {
 
 #[derive(Debug, Clone)]
 struct Server {
-    ports: BTreeMap<u16, u16>,
+    ports: BTreeMap<NonZero<u16>, NonZero<u16>>,
     password: SecretString,
 }
 
 impl Server {
     fn address(&self) -> Result<Address<'_>, EngineError> {
-        let port = |container: NonZero<u16>| self.ports.get(&container.get()).copied().ok_or(ShareError::Unported { port: container.get() });
+        let port = |container: NonZero<u16>| self.ports.get(&container).map(|loopback| loopback.get()).ok_or(ShareError::Unported { port: container.get() });
         let [server, pooler] = ports(Member::Postgres) else { return Err(ShareError::Unshared { member: Member::Postgres }.into()) };
         Ok(Address { server: port(*server)?, pooler: port(*pooler)?, password: &self.password })
     }
@@ -91,7 +91,7 @@ pub(super) async fn started(docker: &Docker, home: &Path, label: &str, handle: u
         let words = secrets(category, member).ok_or(ShareError::Unshared { member })?;
         let drawn = drawn(&Record::default(), &[Part { instance: instance_name.clone(), volume: "", secrets: words }], &BTreeSet::new(), UnwrapErr(SysRng)).map_err(StoreError::Lost)?;
         let (drawn, _) =
-            ported(&drawn, ports(member).iter().map(|port| (&instance_name, port.get())), &BTreeSet::new()).map_err(|source| EngineError::Io { operation: Operation::Lock("store"), source })?;
+            ported(&drawn, ports(member).iter().map(|port| (&instance_name, *port)), &BTreeSet::new()).map_err(|source| EngineError::Io { operation: Operation::Lock("store"), source })?;
         let kept = drawn.instances.get(&instance_name).ok_or_else(unkept)?;
         let mut formed = machine(category, member, &instance_name, &kept.secrets).ok_or_else(unkept)?;
         formed.server.volume = None;
@@ -130,7 +130,7 @@ pub(super) async fn started(docker: &Docker, home: &Path, label: &str, handle: u
             let owner = Owner::Backend { name: Name::try_new("fixture").map_err(refused)? };
             let holds = if files.is_some() { Holds::Migrated } else { Holds::Login };
             let record = zirbana_store::Instance { secrets: BTreeMap::from([(Generated::Password, server.password.clone())]), ports: server.ports.clone(), shares: BTreeMap::new() };
-            let record = shared(&Record { instances: BTreeMap::from([(instance_name.clone(), record)]) }, &instance_name, &[Asked { spelling: &template, holds }], UnwrapErr(SysRng));
+            let record = shared(&Record { instances: BTreeMap::from([(instance_name.clone(), record)]) }, &instance_name, [(template.as_str(), holds)], UnwrapErr(SysRng));
             let kept = record.instances.get(&instance_name).ok_or_else(unkept)?;
             let wanted = Wanted { owner: &owner, spelling: &template, extensions: &asked.extensions, folder: files.as_ref(), replicas: 1, work: &[], senders: &[] };
             carried(kept, &planned(member, kept, &[wanted]).await?).await?;
@@ -142,7 +142,7 @@ pub(super) async fn started(docker: &Docker, home: &Path, label: &str, handle: u
     let copy = format!("{template}_{number}");
     let password = SecretString::from(Alphanumeric.sample_string(&mut UnwrapErr(SysRng), 32));
     fixed(&address, Fixture::Copy { database: &copy, template: &template, password: &password }).await?;
-    let values = outputs(category, member, &copy, &server.ports, &BTreeMap::from([(copy.clone(), password)])).ok_or_else(unkept)?;
+    let values = outputs(category, member, &copy, &server.ports, &BTreeMap::from([(Generated::Password, password)])).ok_or_else(unkept)?;
     Ok((Held { copy, server, own }, values))
 }
 

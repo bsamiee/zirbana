@@ -2,6 +2,7 @@ use core::iter;
 use core::num::NonZero;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use heck::AsShoutySnakeCase;
 use nonempty_collections::{NEBTreeSet, NonEmptyIterator as _};
@@ -43,6 +44,10 @@ enum RequestTag {
     Receive,
     Identity,
 }
+
+// --- [CONSTANTS] -----------------------------------------------------------------------
+
+pub const ROOT_KEY: &str = "ZIRBANA_ROOT_KEY";
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -402,6 +407,18 @@ pub const fn shared(request: &Request) -> Option<&Name> {
 
 #[must_use]
 pub fn variable(key: &Key) -> String { format!("ZIRBANA_{}", AsShoutySnakeCase(key.as_ref())) }
+
+#[must_use]
+pub fn machine_key(machine: &Id<{ Kind::Machine }>) -> String { format!("ZIRBANA_MACHINE_{}_KEY", AsShoutySnakeCase(machine.name.as_ref())) }
+
+#[must_use]
+pub fn folder(source: &Source) -> Option<&Path> {
+    match source {
+        Source::Base(base) | Source::Files(Files { folder: _, from: Some(base) }) => zirbana_catalog::folder(base),
+        Source::Files(Files { folder, from: None }) => Some(Path::new(folder)),
+        Source::Image(Image { reference: _ }) => None,
+    }
+}
 
 pub fn given(app: &App) -> impl Iterator<Item = (&Key, Category, zirbana_catalog::Member, Vec<(Property, String)>)> {
     app.needs.iter().map(|(key, request)| {

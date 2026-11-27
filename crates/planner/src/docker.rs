@@ -206,7 +206,7 @@ pub fn part(
     instance: &Name,
     image: &Image,
     machine: Machine,
-    ports: &BTreeMap<u16, u16>,
+    ports: &BTreeMap<NonZero<u16>, NonZero<u16>>,
     containers: &[Container<Keep>],
     system: Os,
 ) -> Result<Machine<Wanted>, PartError> {
@@ -217,7 +217,7 @@ pub fn part(
     let clashed = clashed.map(|container| Refusal::Duplicate { subject: Subject::from(&container.id), by: nebts![Subject::from(&container.id), instanced.clone()] });
     NEVec::try_from_vec(clashed.collect()).map_or(Ok(()), |refused| Err(PartError::Refused(refused)))?;
     let kept = |alias: Name, Server { command, env, user, port, volume, ready, uploads }: Server| -> Result<Wanted, PartError> {
-        let host_port = ports.get(&port.get()).ok_or_else(|| PartError::Unported { container: alias.clone(), port })?.to_string();
+        let host_port = ports.get(&port).ok_or_else(|| PartError::Unported { container: alias.clone(), port })?.to_string();
         let keep = Keep { start: Start::Manual, restart: Restart::Never, ready: Some(ready), .. };
         let row = Container { id: Id { name: alias }, image: image.name.clone(), command: Some(command), lifetime: Lifetime::Ephemeral, keep, port: Some(port), on: (), .. };
         let exposed = format!("{port}/tcp");
@@ -359,7 +359,7 @@ pub fn planned(
 }
 
 #[must_use]
-pub fn published(observed: &[ContainerInspectResponse]) -> BTreeSet<u16> {
+pub fn published(observed: &[ContainerInspectResponse]) -> BTreeSet<NonZero<u16>> {
     let bindings = observed.iter().flat_map(|held| held.host_config.iter().flat_map(|host| host.port_bindings.iter().flat_map(HashMap::values)));
     let ports = bindings.flatten().flatten().filter_map(|binding| binding.host_port.as_deref());
     #[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error, reason = "A `HostPort` that reads as no port is Docker's draw of a create the engine never sends"))]

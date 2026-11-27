@@ -47,8 +47,7 @@ pub(crate) fn run(environment: &Name, json: bool, host: &Host, token: Option<&Se
         if document.forms.contains(&Vendor::Cloudflare)
             && let Some(api) = held.get(cloudflare::TOKEN)
         {
-            let store = format!("{}-state", document.backend);
-            runtime()?.block_on(async { zirbana_store::checked(&zirbana_store::r2(&store, api).await?, &document.backend).await })?;
+            runtime()?.block_on(async { zirbana_store::checked(&zirbana_store::r2(document.backend.clone(), api).await?).await })?;
         }
         Plan::Placed(placement)
     } else {

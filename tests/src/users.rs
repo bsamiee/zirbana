@@ -3,14 +3,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use proptest::collection::btree_map;
 use proptest::option;
 use proptest::prelude::{Just, ProptestConfig, Strategy as _, any, prop_assert, prop_assert_eq, prop_oneof, proptest};
-use rand::SeedableRng as _;
-use rand::rngs::StdRng;
 use rstest::rstest;
-use secrecy::{ExposeSecret as _, SecretString};
+use secrecy::SecretString;
 use serde_json::{Value, json};
 use zirbana_planner::share::{Acl, Call, Identity, Kept, Objects, User, calls, policy, rules, users};
-use zirbana_store::{Asked, Holds, Instance, Record, shared};
-use zirbana_types::{Name, Refusal};
 
 const CACHE: &str = "Hq3Zt8Wm1Rk6Vx0Bn5Lp2Dy7Cf4Gs9Ja";
 
@@ -161,33 +157,6 @@ fn bucket_shares_wanted_and_retired_plan_together() {
         ("old-files", vec![retire("old-files", OTHER)]),
     ];
     assert!(want.iter().all(|(share, expected)| mine(share) == *expected) && got.len() == 8, "each share's calls, the bucket before its identity: {got:?}");
-}
-
-// --- [STORE]
-
-#[test]
-fn a_bucket_share_keeps_its_key_by_its_two_words_beside_a_logins_password() -> Result<(), Refusal> {
-    let instance = Name::try_new("seaweedfs-object-storage")?;
-    let asked = [Asked { spelling: "portfolio-files", holds: Holds::Key }, Asked { spelling: "portfolio_cache", holds: Holds::Login }];
-    let once = shared(&Record::default(), &instance, &asked, StdRng::seed_from_u64(537));
-    let twice = shared(&once, &instance, &asked, StdRng::seed_from_u64(538));
-    let names = |record: &Record| {
-        let held = record.instances.get(&instance).map(|held: &Instance| &held.shares);
-        held.into_iter()
-            .flatten()
-            .flat_map(|(spelling, share)| share.secrets.iter().map(move |(name, text)| (spelling.clone(), name.clone(), text.expose_secret().to_owned())))
-            .collect::<BTreeSet<_>>()
-    };
-    let drawn = names(&once);
-    let words = drawn.iter().map(|(spelling, name, _)| (spelling.as_str(), name.as_str())).collect::<Vec<_>>();
-    assert_eq!(
-        words,
-        [("portfolio-files", "access-key-id"), ("portfolio-files", "secret-access-key"), ("portfolio_cache", "portfolio_cache")],
-        "a key under `access-key-id` and `secret-access-key`, and a login's password under its role"
-    );
-    assert!(drawn.iter().all(|(_, _, text)| text.len() == 32 && text.bytes().all(|byte| byte.is_ascii_alphanumeric())), "32 characters of digits and letters: {drawn:?}");
-    assert_eq!(names(&twice), drawn, "each held secret kept");
-    Ok(())
 }
 
 // --- [PROPERTIES]

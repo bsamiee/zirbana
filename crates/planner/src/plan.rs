@@ -146,7 +146,7 @@ impl Plan {
                 let containers = containers.iter().map(|container| row(Thing::Container, container.id.name.as_ref(), Said::On(container.on.name.as_ref())));
                 let daemons = daemons.iter().map(|daemon| row(Thing::Daemon, daemon.id.name.as_ref(), Said::On(daemon.on.name.as_ref())));
                 let instances = instances.iter().map(|instance| {
-                    let Placed { id, form } = &instance.placed;
+                    let Placed { id, form, major: _, r#move: _ } = &instance.placed;
                     let name = match (id, form) {
                         (Some(id), Form::Machine { member: _, on: _, keep: _ } | Form::Vendor(_)) => Cow::Borrowed(id.name.as_ref()),
                         (None, Form::Machine { member, on: _, keep: _ }) => Cow::Owned(zirbana_catalog::instance(instance.category, *member)),
@@ -158,7 +158,7 @@ impl Plan {
                     };
                     Row { thing: Thing::Instance, name, said }
                 });
-                let processes = processes.iter().map(|Run { process, on, keep: _ }| Row {
+                let processes = processes.iter().map(|Run { process, entry: _, memory: _, cpus: _, gpus: _, on, keep: _ }| Row {
                     thing: Thing::Process,
                     name: Cow::Owned(format!("{}.{}", process.app.name, process.process)),
                     said: Said::Spread(on.iter().map(|(machine, replicas)| (machine.name.as_ref(), *replicas)).collect()),

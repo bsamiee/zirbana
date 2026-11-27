@@ -12,11 +12,11 @@ use serde::de::{self, Error as _, IntoDeserializer as _, MapAccess, SeqAccess, U
 use serde::{Deserialize, Deserializer};
 use serde_with::{DeserializeAs as _, MapPreventDuplicates, serde_as};
 use zirbana_types::{
-    By, Category, Domain, Duration, ExternallyTagged, Field, Host, HttpPath, Id, Key, Kind, Lifetime, Name, Owner, Part, ProcessReference, Refusal, Restart, Row, Subject, Tagged, Thing, Vendor,
-    ZoneId, grouped, repeated,
+    By, Category, Domain, Duration, ExternallyTagged, Field, Host, HttpPath, Id, Key, Kind, Lifetime, Name, Owner, Part, ProcessReference, Refusal, Restart, Row, Secret, Subject, Tagged, Thing,
+    Vendor, ZoneId, grouped, repeated,
 };
 
-use crate::{App, Binary, Bucket, Capacity, Container, Daemon, Document, Member, Named, Process, Program, Setting, Zone, duplicates, shared};
+use crate::{App, Binary, Bucket, Capacity, Container, Daemon, Document, Member, Named, Process, Program, ROOT_KEY, Setting, Zone, duplicates, machine_key, shared, variable};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -456,5 +456,12 @@ pub(crate) fn broken(document: &Document) -> impl Iterator<Item = Refusal> {
     let records = repeated(names.into_iter().flatten()).into_iter().map(|((zone, subdomain), by)| Refusal::Duplicate { subject: Subject::from(Row::Route { zone, subdomain, path: None }), by });
     let stated = duplicates(environments.iter().map(|environment| &environment.id), Subject::Backend);
     let machines = duplicates(environments.iter().flat_map(|environment| environment.machines.iter().map(|machine| &machine.id)), Subject::Backend);
-    stated.chain(machines).chain(records).chain(refused.into_iter().flatten())
+    let owned = environments.iter().flat_map(|environment| &environment.machines).filter(|machine| matches!(machine.capacity, Capacity::Ssh(_)));
+    let engine = iter::once((ROOT_KEY.to_owned(), Subject::Backend)).chain(owned.map(|machine| (machine_key(&machine.id), Subject::from(&machine.id)))).collect::<BTreeMap<_, _>>();
+    let secrets = apps
+        .iter()
+        .flat_map(|app| app.settings.iter().filter(|(_, setting)| **setting == Setting::Secret).map(|(key, _)| (variable(key), Subject::Owner(Owner::App { app: app.id.clone(), key: key.clone() }))));
+    let held = engine.iter().map(|(name, holder)| (name.clone(), holder.clone())).chain(secrets.filter(|(name, _)| engine.contains_key(name)));
+    let taken = repeated(held).into_iter().map(|(name, by)| Refusal::Duplicate { subject: Subject::Secret(Secret::Named(name)), by });
+    stated.chain(machines).chain(records).chain(taken).chain(refused.into_iter().flatten())
 }

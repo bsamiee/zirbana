@@ -8,15 +8,11 @@ use proptest::collection::{btree_map, btree_set, vec};
 use proptest::option;
 use proptest::prelude::{Just, ProptestConfig, Strategy as _, any, prop_assert, prop_assert_eq, prop_assert_ne, prop_oneof, proptest};
 use proptest::sample::select;
-use rand::SeedableRng as _;
-use rand::rngs::StdRng;
 use rstest::rstest;
-use secrecy::ExposeSecret as _;
 use zirbana_catalog::Structure;
 use zirbana_planner::share::{Bound, Database, Login, Observed, Server, Step, Wanted, planned};
 use zirbana_resolver::{ShareKind, resolved};
-use zirbana_store::{Asked, Holds, Instance, Record, Share, shared};
-use zirbana_types::{By, Field, Folder, Generated, Id, Key, Name, Os, Owner, Refusal, Rule, Subject};
+use zirbana_types::{By, Field, Folder, Id, Key, Name, Os, Owner, Refusal, Rule, Subject};
 
 use crate::document::checked;
 
@@ -34,17 +30,9 @@ const FRAMED: &str = "cf6771188c22859103b6aef437396cb729549646533a9bb0e2e5df1efa
 
 const OTHER: &str = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
 
-const ONE: &str = "q8Lr2VxT0bNw5KcZ7mYa3HdJ9sFe1GuP";
-
 const FREE: u64 = 12_884_901_889;
 
 const ALONE: Bound = Bound { connections: 6, temp: 1_048_576 };
-
-const TWO: &str = "Wn4Bt7Qe2RaK9vXc0LsM6hDy3JpZ8uGf";
-
-const THREE: &str = "e5Tg1NkV8wHq4YbC7zRm0XdL2fAs9PjU";
-
-const FIVE: &str = "m2Xp8Gd5Sj1Wq7Fb4Ln0Vz6Hk3Tr9YcA";
 
 #[derive(Debug, thiserror::Error)]
 enum Failure {
@@ -54,8 +42,6 @@ enum Failure {
     Every(NEVec<Refusal>),
     #[error(transparent)]
     Shape(#[from] serde_path_to_error::Error<serde_json::Error>),
-    #[error("no instance `postgres` in the record")]
-    Missing,
     #[error("the plan applies no folder")]
     Unapplied,
     #[error("a generated folder holds fewer than two files")]
@@ -175,7 +161,7 @@ fn databases(text: &str) -> Result<Vec<(BTreeSet<String>, Option<Structure>)>, F
         .into_iter()
         .flat_map(|instance| instance.shares)
         .filter_map(|share| match share.kind {
-            ShareKind::Database { extensions, structure, work: _, senders: _ } => Some((extensions, structure)),
+            ShareKind::Database { extensions, structure, queues: _, streams: _, senders: _ } => Some((extensions, structure)),
             ShareKind::Bucket | ShareKind::Prefix | ShareKind::Project => None,
         })
         .collect())
@@ -691,118 +677,5 @@ proptest! {
         }
         let second = planned(&wanted, &observe(&roles, &databases));
         prop_assert_eq!(second, Ok(Vec::new()), "after {:?}", first);
-    }
-}
-
-// --- [STORE]
-
-fn postgres() -> Result<Name, Refusal> { Name::try_new("postgres") }
-
-fn share(roles: &[(&str, &str)]) -> Share { Share { secrets: roles.iter().map(|(role, text)| ((*role).to_owned(), (*text).into())).collect() } }
-
-fn record(shares: Vec<(&str, Share)>) -> Result<Record, Refusal> {
-    let held = Instance {
-        secrets: BTreeMap::from([(Generated::Password, ONE.into())]),
-        ports: BTreeMap::from([(5432, 49153), (6432, 49154)]),
-        shares: shares.into_iter().map(|(spelling, share)| (spelling.to_owned(), share)).collect(),
-    };
-    let cache = Instance { secrets: BTreeMap::from([(Generated::Password, FIVE.into())]), ports: BTreeMap::from([(6379, 49155)]), shares: BTreeMap::new() };
-    Ok(Record { instances: BTreeMap::from([(postgres()?, held), (Name::try_new("valkey-cache")?, cache)]) })
-}
-
-type Plain = BTreeMap<String, BTreeMap<String, String>>;
-
-fn plain(instance: &Instance) -> Plain {
-    instance.shares.iter().map(|(spelling, share)| (spelling.clone(), share.secrets.iter().map(|(role, text)| (role.clone(), text.expose_secret().to_owned())).collect())).collect()
-}
-
-fn found(record: &Record) -> Result<&Instance, Failure> { record.instances.get(&postgres()?).ok_or(Failure::Missing) }
-
-fn drawn_form(text: &str) -> bool { text.len() == 32 && text.bytes().all(|byte| byte.is_ascii_alphanumeric()) }
-
-#[rstest]
-#[case::fresh_share_stating_no_structure(vec![], &[Asked { spelling: "shop_db", holds: Holds::Login }], &[], &[("shop_db", "shop_db")])]
-#[case::fresh_share_stating_structure(vec![], &[Asked { spelling: "portfolio_db", holds: Holds::Migrated }], &[], &[("portfolio_db", "portfolio_db"), ("portfolio_db", "portfolio_db_owner")])]
-#[case::held_share_keeps_both(
-    vec![("portfolio_db", share(&[("portfolio_db", TWO), ("portfolio_db_owner", THREE)]))],
-    &[Asked { spelling: "portfolio_db", holds: Holds::Migrated }],
-    &[("portfolio_db", "portfolio_db", TWO), ("portfolio_db", "portfolio_db_owner", THREE)],
-    &[]
-)]
-#[case::structure_gained_draws_its_migrator(
-    vec![("shop_db", share(&[("shop_db", TWO)]))],
-    &[Asked { spelling: "shop_db", holds: Holds::Migrated }],
-    &[("shop_db", "shop_db", TWO)],
-    &[("shop_db", "shop_db_owner")]
-)]
-#[case::structure_dropped_keeps_its_migrator(
-    vec![("portfolio_db", share(&[("portfolio_db", TWO), ("portfolio_db_owner", THREE)]))],
-    &[Asked { spelling: "portfolio_db", holds: Holds::Login }],
-    &[("portfolio_db", "portfolio_db", TWO), ("portfolio_db", "portfolio_db_owner", THREE)],
-    &[]
-)]
-#[case::share_no_request_asks_stays(
-    vec![("old_db", share(&[("old_db", THREE)]))],
-    &[Asked { spelling: "shop_db", holds: Holds::Login }],
-    &[("old_db", "old_db", THREE)],
-    &[("shop_db", "shop_db")]
-)]
-#[case::nothing_asked(vec![("old_db", share(&[("old_db", THREE)]))], &[], &[("old_db", "old_db", THREE)], &[])]
-fn a_share_keeps_each_held_password_and_draws_each_lacked(
-    #[case] held: Vec<(&str, Share)>,
-    #[case] asked: &[Asked<'_>],
-    #[case] kept: &[(&str, &str, &str)],
-    #[case] drawn: &[(&str, &str)],
-) -> Result<(), Failure> {
-    let after = shared(&record(held)?, &postgres()?, asked, StdRng::seed_from_u64(463));
-    let shares = plain(found(&after)?);
-    let want = kept.iter().map(|(spelling, role, _)| (*spelling, *role)).chain(drawn.iter().copied());
-    let got = shares.iter().flat_map(|(spelling, roles)| roles.keys().map(move |role| (spelling.as_str(), role.as_str()))).collect::<BTreeSet<_>>();
-    assert_eq!(got, want.collect::<BTreeSet<_>>(), "a password for each role of each share asked or held");
-    let lost = kept.iter().filter(|(spelling, role, text)| shares.get(*spelling).and_then(|roles| roles.get(*role)).map(String::as_str) != Some(*text)).collect::<Vec<_>>();
-    assert!(lost.is_empty(), "each held password kept: {lost:?}");
-    let fresh = drawn.iter().map(|(spelling, role)| shares.get(*spelling).and_then(|roles| roles.get(*role))).collect::<Vec<_>>();
-    assert!(fresh.iter().all(|text| text.is_some_and(|text| drawn_form(text))), "each lacked password drawn as 32 characters of digits and letters: {fresh:?}");
-    let every = shares.values().flat_map(BTreeMap::values).cloned().chain([ONE, FIVE].map(str::to_owned)).collect::<BTreeSet<_>>();
-    assert_eq!(every.len(), shares.values().map(BTreeMap::len).sum::<usize>() + 2, "each password its own: {shares:?}");
-    Ok(())
-}
-
-proptest! {
-    #![proptest_config(ProptestConfig { cases: 256, failure_persistence: None, ..ProptestConfig::default() })]
-
-    #[test]
-    fn every_share_keeps_what_is_held_and_draws_what_is_lacked(
-        wants in btree_map("[a-z][a-z0-9-]{0,5}_[a-z][a-z0-9]{0,5}", (any::<bool>(), option::of(("[A-Za-z0-9]{32}", "[A-Za-z0-9]{32}"))), 1..=4),
-        seed in any::<u64>(),
-    ) {
-        let held = wants.iter().filter_map(|(spelling, (structured, held))| {
-            held.as_ref().map(|(runtime, migrator)| {
-                let passwords = [Some((spelling.clone(), runtime.as_str())), structured.then(|| (format!("{spelling}_owner"), migrator.as_str()))].into_iter().flatten();
-                (spelling.as_str(), Share { secrets: passwords.map(|(role, text)| (role, text.into())).collect() })
-            })
-        });
-        let before = record(held.collect())?;
-        let asked = wants.iter().map(|(spelling, (structured, _))| Asked { spelling, holds: if *structured { Holds::Migrated } else { Holds::Login } }).collect::<Vec<_>>();
-        let after = shared(&before, &postgres()?, &asked, StdRng::seed_from_u64(seed));
-        let (one, other) = (found(&after)?, found(&before)?);
-        prop_assert_eq!(plain(one).keys().cloned().collect::<BTreeSet<_>>(), wants.keys().cloned().collect::<BTreeSet<_>>(), "a share of each asked spelling");
-        let mut every = BTreeSet::from([ONE.to_owned(), FIVE.to_owned()]);
-        for (spelling, (structured, stated)) in &wants {
-            let texts = plain(one).get(spelling).cloned().unwrap_or_default();
-            let roles = [Some(spelling.clone()), structured.then(|| format!("{spelling}_owner"))].into_iter().flatten().collect::<BTreeSet<_>>();
-            prop_assert_eq!(texts.keys().cloned().collect::<BTreeSet<_>>(), roles, "the roles of `{}`", spelling);
-            let kept = stated.iter().flat_map(|(runtime, migrator)| [(spelling.clone(), runtime.clone()), (format!("{spelling}_owner"), migrator.clone())]);
-            let kept = kept.filter(|(role, _)| texts.contains_key(role)).collect::<BTreeMap<_, _>>();
-            prop_assert!(kept.iter().all(|(role, text)| texts.get(role) == Some(text)), "`{}` keeps each held password: {:?}", spelling, texts);
-            prop_assert!(texts.iter().all(|(role, text)| kept.contains_key(role) || drawn_form(text)), "`{}` draws each lacked one as 32 characters of digits and letters: {:?}", spelling, texts);
-            every.extend(texts.into_values());
-        }
-        prop_assert_eq!(every.len(), 2 + wants.values().map(|(structured, _)| if *structured { 2 } else { 1 }).sum::<usize>(), "no two passwords alike");
-        let own = |instance: &Instance| (instance.ports.clone(), instance.secrets.iter().map(|(secret, text)| (*secret, text.expose_secret().to_owned())).collect::<BTreeMap<_, _>>());
-        prop_assert_eq!(own(one), own(other), "the instance's own ports and password");
-        let cache = Name::try_new("valkey-cache")?;
-        let others = |record: &Record| record.instances.get(&cache).map(|instance| (own(instance), plain(instance)));
-        prop_assert_eq!(others(&after), others(&before), "every other instance");
     }
 }

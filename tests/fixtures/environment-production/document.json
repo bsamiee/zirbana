@@ -31,7 +31,7 @@
             "scheduling": "machine",
             "instances": [
                 { "part": "postgres", "id": "instance:main", "major": 19, "move": "logical" },
-                { "part": "postgres", "id": "instance:jobs", "serves": ["app:resize", { "queue": { "name": "uploads", "retention": "7d" } }] }
+                { "part": "postgres", "id": "instance:jobs", "serves": ["app:resize"] }
             ],
             "apps": ["app:portfolio", "app:resize"],
             "place": [

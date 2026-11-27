@@ -1,4 +1,5 @@
 use core::iter;
+use core::num::NonZero;
 use std::collections::BTreeMap;
 
 use secrecy::{ExposeSecret as _, SecretString};
@@ -7,14 +8,14 @@ use zirbana_document::{App, Source};
 use zirbana_types::{Category, Generated, Name};
 
 #[must_use]
-pub fn outputs(category: Category, member: Member, spelling: &str, ports: &BTreeMap<u16, u16>, secrets: &BTreeMap<String, SecretString>) -> Option<Vec<(Property, SecretString)>> {
+pub fn outputs(category: Category, member: Member, spelling: &str, ports: &BTreeMap<NonZero<u16>, NonZero<u16>>, secrets: &BTreeMap<Generated, SecretString>) -> Option<Vec<(Property, SecretString)>> {
     const LOOPBACK: &str = "127.0.0.1";
-    let published = self::ports(member).iter().map(|port| ports.get(&port.get()).copied()).collect::<Option<Vec<_>>>()?;
-    let secret = |name: &str| secrets.get(name).map(|text| text.expose_secret().to_owned());
+    let published = self::ports(member).iter().map(|port| ports.get(port).map(|loopback| loopback.get())).collect::<Option<Vec<_>>>()?;
+    let secret = |word: Generated| secrets.get(&word).map(|text| text.expose_secret().to_owned());
     let outputs = match category {
         Category::RelationalDatabase => {
             let &[server, pooler] = &published else { return None };
-            let password = secret(spelling)?;
+            let password = secret(Generated::Password)?;
             let url = |port: u16, options: &str| format!("postgresql://{spelling}:{password}@{LOOPBACK}:{port}/{spelling}?sslmode=disable{options}");
             let (url, pool_url, read_url) = (url(server, ""), url(pooler, ""), url(server, "&options=-c%20default_transaction_read_only%3Don"));
             vec![
@@ -35,14 +36,14 @@ pub fn outputs(category: Category, member: Member, spelling: &str, ports: &BTree
                 (Property::Endpoint, format!("http://{LOOPBACK}:{port}")),
                 (Property::Region, "us-east-1".to_owned()),
                 (Property::Bucket, spelling.to_owned()),
-                (Property::AccessKeyId, secret(&Generated::AccessKeyId.to_string())?),
-                (Property::SecretAccessKey, secret(&Generated::SecretAccessKey.to_string())?),
+                (Property::AccessKeyId, secret(Generated::AccessKeyId)?),
+                (Property::SecretAccessKey, secret(Generated::SecretAccessKey)?),
                 (Property::Tls, false.to_string()),
             ]
         }
         Category::Cache | Category::KeyValue => {
             let &[port] = &published else { return None };
-            let password = secret(spelling)?;
+            let password = secret(Generated::Password)?;
             let url = format!("redis://{spelling}:{password}@{LOOPBACK}:{port}");
             vec![
                 (Property::Host, LOOPBACK.to_owned()),

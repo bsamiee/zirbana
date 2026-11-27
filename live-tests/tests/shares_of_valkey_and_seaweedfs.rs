@@ -28,7 +28,7 @@ use zirbana_drivers::procedure::{Plan, ShareError, carried, planned};
 use zirbana_executor::applied;
 use zirbana_planner::docker::{HeldError, PartError, Project, network, part, project, published};
 use zirbana_planner::share::{Acl, Call, Wanted};
-use zirbana_store::{Asked, Holds, Instance, Part, StoreError, drawn, ported, shared, updated};
+use zirbana_store::{Holds, Instance, Part, Share, StoreError, drawn, ported, shared, updated};
 use zirbana_types::{Category, Generated, Name, Os, Owner, Refusal};
 
 #[derive(Debug, thiserror::Error)]
@@ -119,9 +119,9 @@ impl Case<'_> {
             let drawn = drawn(record, &[Part { instance: owned.clone(), volume: &volume, secrets: read }], &names, UnwrapErr(SysRng)).map_err(StoreError::Lost)?;
             let secrets = drawn.instances.get(&owned).map(|drew| &drew.secrets).ok_or_else(|| io::Error::other("the store drew no record of the instance"))?;
             let Machine { server, pooler } = machine(category, member, &owned, secrets).ok_or_else(|| io::Error::other("the store drew no secret the member reads"))?;
-            let ports = [Some(server.port), pooler.map(|pooler| pooler.port)].into_iter().flatten().map(|port| (&owned, port.get())).collect::<Vec<_>>();
-            let asking = asked.iter().map(|(spelling, holds)| Asked { spelling, holds: *holds }).collect::<Vec<_>>();
-            Ok(shared(&ported(&drawn, ports, &publishing)?.0, &owned, &asking, UnwrapErr(SysRng)))
+            let ports = [Some(server.port), pooler.map(|pooler| pooler.port)].into_iter().flatten().map(|port| (&owned, port)).collect::<Vec<_>>();
+            let asking = asked.iter().map(|(spelling, holds)| (spelling.as_str(), *holds));
+            Ok(shared(&ported(&drawn, ports, &publishing)?.0, &owned, asking, UnwrapErr(SysRng)))
         })
         .await?;
         let kept = record.instances.get(instance).cloned().ok_or_else(|| io::Error::other("the store kept no record of the instance"))?;
@@ -148,11 +148,20 @@ impl Case<'_> {
     fn container(&self) -> String { format!("zirbana.{}.local.{}", self.backend, self.instance) }
 }
 
-fn port_of(held: &Instance, port: u16) -> io::Result<u16> { held.ports.get(&port).copied().ok_or_else(|| io::Error::other(format!("no port kept for {port}"))) }
+fn port_of(held: &Instance, port: u16) -> io::Result<u16> {
+    NonZero::new(port).and_then(|container| held.ports.get(&container)).map(|loopback| loopback.get()).ok_or_else(|| io::Error::other(format!("no port kept for {port}")))
+}
 
-fn kept(held: &Instance, share: &str, name: &str) -> io::Result<String> {
-    let text = held.shares.get(share).and_then(|kept| kept.secrets.get(name));
-    text.map(|text| text.expose_secret().to_owned()).ok_or_else(|| io::Error::other(format!("no secret {name} of {share}")))
+fn kept(held: &Instance, share: &str, word: Generated) -> io::Result<String> {
+    let text = match (held.shares.get(share), word) {
+        (Some(Share::Login { password } | Share::Migrated { password, migrator: _ }), Generated::Password) => Some(password),
+        (Some(Share::Key { id, secret: _ }), Generated::AccessKeyId) => Some(id),
+        (Some(Share::Key { id: _, secret }), Generated::SecretAccessKey) => Some(secret),
+        (Some(Share::Login { password: _ } | Share::Migrated { password: _, migrator: _ }), Generated::AccessKeyId | Generated::SecretAccessKey | Generated::KeyEncryptionKey)
+        | (Some(Share::Key { id: _, secret: _ }), Generated::Password | Generated::KeyEncryptionKey)
+        | (None, Generated::Password | Generated::AccessKeyId | Generated::SecretAccessKey | Generated::KeyEncryptionKey) => None,
+    };
+    text.map(|text| text.expose_secret().to_owned()).ok_or_else(|| io::Error::other(format!("no secret {word} of {share}")))
 }
 
 async fn login(port: u16, user: &str, password: &str) -> Result<MultiplexedConnection, RedisError> {
@@ -197,7 +206,7 @@ async fn cache_users_hold_their_prefix_are_saved_retired_and_set_again() -> Resu
     cleared(&docker, &backend, true).await?;
     let outcome = async {
         let held = case.started(&[("portfolio_cache", Holds::Login), ("shop_cache", Holds::Login)]).await?;
-        let (port, password) = (port_of(&held, 6379)?, kept(&held, "portfolio_cache", "portfolio_cache")?);
+        let (port, password) = (port_of(&held, 6379)?, kept(&held, "portfolio_cache", Generated::Password)?);
         let first = case.made(&held, &["portfolio_cache", "shop_cache"]).await?;
         let second = case.plan(&held, &["portfolio_cache", "shop_cache"]).await?;
         let mut user = login(port, "portfolio_cache", &password).await?;
@@ -256,7 +265,7 @@ async fn kept_datas_user_and_keys_outlive_a_restart_and_a_recreate_of_their_own_
     cleared(&docker, &backend, true).await?;
     let outcome = async {
         let held = case.started(&[("portfolio_sessions", Holds::Login)]).await?;
-        let (port, password) = (port_of(&held, 6379)?, kept(&held, "portfolio_sessions", "portfolio_sessions")?);
+        let (port, password) = (port_of(&held, 6379)?, kept(&held, "portfolio_sessions", Generated::Password)?);
         let first = case.made(&held, &["portfolio_sessions"]).await?;
         let mut user = login(port, "portfolio_sessions", &password).await?;
         code(&mut user, &["SET", "portfolio_sessions:lock", "held"]).await?;
@@ -299,7 +308,7 @@ async fn bucket_shares_reach_their_own_bucket_alone_are_retired_and_enabled_agai
         let endpoint = format!("http://127.0.0.1:{}/", port_of(&held, 8333)?).parse::<url::Url>().map_err(io::Error::other)?;
         let client = Client::builder(TokioExecutor::new()).build_http::<String>();
         let bucket = |name: &str| Bucket::new(endpoint.clone(), UrlStyle::Path, name.to_owned(), "us-east-1").map_err(io::Error::other);
-        let share = Credentials::new(kept(&held, "portfolio-files", "access-key-id")?, kept(&held, "portfolio-files", "secret-access-key")?);
+        let share = Credentials::new(kept(&held, "portfolio-files", Generated::AccessKeyId)?, kept(&held, "portfolio-files", Generated::SecretAccessKey)?);
         let put = async |name: &str, object: &str, key: &Credentials| sent(&client, Method::Put, bucket(name)?.put_object(Some(key), object).sign(EXPIRES).as_str(), &[], "kept").await;
         let unsigned = sent(&client, Method::Get, endpoint.as_str(), &[], "").await?.0;
         let first = case.made(&held, &["portfolio-files", "shop-files"]).await?;

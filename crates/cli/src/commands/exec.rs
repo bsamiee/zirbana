@@ -25,7 +25,8 @@ use zirbana_planner::docker::PartError;
 use zirbana_planner::secrets::unheld;
 use zirbana_planner::variables::{outputs, telemetry};
 use zirbana_resolver::{Resources, resolved, spelled};
-use zirbana_types::{Name, Owner, Secret, Subject};
+use zirbana_store::Share;
+use zirbana_types::{Generated, Name, Owner, Secret, Subject};
 
 use super::emit::emitted;
 use super::up::{Started, started};
@@ -72,9 +73,12 @@ pub(crate) fn run(app: &Name, command: &[OsString], host: &Host) -> Result<u8, E
             let instance = Name::try_new(zirbana_catalog::instance(interface(category).instance.0, member)).map_err(|refusal| PartError::Refused(NEVec::new(refusal)))?;
             let kept = record.and_then(|record| record.instances.get(&instance)).ok_or_else(|| unkept(&instance))?;
             let spelling = spelled(&Owner::App { app: app.id.clone(), key: key.clone() }, category);
-            let none = BTreeMap::new();
-            let held = kept.shares.get(&spelling).map_or(&none, |share| &share.secrets);
-            let outputs = outputs(category, member, &spelling, &kept.ports, held).ok_or_else(|| unkept(&instance))?;
+            let held = match kept.shares.get(&spelling) {
+                Some(Share::Login { password } | Share::Migrated { password, migrator: _ }) => BTreeMap::from([(Generated::Password, password.clone())]),
+                Some(Share::Key { id, secret }) => BTreeMap::from([(Generated::AccessKeyId, id.clone()), (Generated::SecretAccessKey, secret.clone())]),
+                None => BTreeMap::new(),
+            };
+            let outputs = outputs(category, member, &spelling, &kept.ports, &held).ok_or_else(|| unkept(&instance))?;
             Ok::<_, EngineError>(variables.into_iter().filter_map(move |(property, name)| outputs.iter().find(|(of, _)| *of == property).map(|(_, value)| (name, value.clone()))))
         });
         let shares = shares.collect::<Result<Vec<_>, _>>()?.into_iter().flatten();

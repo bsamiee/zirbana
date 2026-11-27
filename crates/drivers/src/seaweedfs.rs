@@ -16,7 +16,7 @@ use secrecy::{ExposeSecret as _, SecretString};
 use serde::Deserialize;
 use url::{Url, form_urlencoded};
 use zirbana_planner::share::{Call, Identity, Objects, policy};
-use zirbana_store::Instance;
+use zirbana_store::{Instance, Share};
 use zirbana_types::Generated;
 
 use crate::procedure::ShareError;
@@ -150,8 +150,16 @@ fn succeeded(answer: Answer, call: &'static str, share: &str) -> Result<String, 
 }
 
 pub fn kept<'held>(held: &'held Instance, share: &str, word: Generated) -> Result<&'held SecretString, ShareError> {
-    let name = word.to_string();
-    held.shares.get(share).and_then(|kept| kept.secrets.get(&name)).ok_or_else(|| ShareError::Keyless { share: share.to_owned(), word })
+    let found = match (held.shares.get(share), word) {
+        (Some(Share::Key { id, secret: _ }), Generated::AccessKeyId) => Some(id),
+        (Some(Share::Key { id: _, secret }), Generated::SecretAccessKey) => Some(secret),
+        (Some(Share::Key { id: _, secret: _ }), Generated::Password | Generated::KeyEncryptionKey)
+        | (
+            Some(Share::Login { password: _ } | Share::Migrated { password: _, migrator: _ }) | None,
+            Generated::Password | Generated::AccessKeyId | Generated::SecretAccessKey | Generated::KeyEncryptionKey,
+        ) => None,
+    };
+    found.ok_or_else(|| ShareError::Keyless { share: share.to_owned(), word })
 }
 
 pub async fn observed<'share>(address: &Address<'_>, shares: impl IntoIterator<Item = &'share str>) -> Result<BTreeMap<String, Objects>, ShareError> {

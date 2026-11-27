@@ -1,31 +1,27 @@
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use core::time::Duration;
-use core::{assert_matches, iter};
+use core::num::{NonZero, TryFromIntError};
+use core::{assert_matches, iter, slice};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::net::TcpListener;
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-use std::path::{Path, PathBuf};
-use std::sync::mpsc;
-use std::{io, thread};
 
-use nonempty_collections::{NEVec, nev};
+use nonempty_collections::NEVec;
 use proptest::collection::{btree_map, btree_set};
 use proptest::prelude::{Just, Strategy, any, prop_assert, prop_assert_eq, prop_oneof, proptest};
-use proptest::sample::subsequence;
+use proptest::sample::{select, subsequence};
 use rand::rngs::StdRng;
 use rand::{RngExt as _, SeedableRng as _};
 use rstest::rstest;
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::Value;
-use serde_json::error::Category::{Data, Syntax};
-use tokio::runtime::{Builder, Handle};
-use zirbana_catalog::{Member, machine, secrets};
-use zirbana_store::{Instance, Lost, Part, Record, Replaced, Share, StoreError, drawn, files, ported, structure_hash, updated};
-use zirbana_types::{Category, Generated, Name, Refusal, read};
+use zirbana_store::{Holds, Instance, Lost, Part, Record, Replaced, Share, drawn, ported, shared, structure_hash};
+use zirbana_types::{Generated, Name, Refusal, read};
 
-const FULL: &str = include_str!("../fixtures/store-full.json");
+// --- [TYPES] ---------------------------------------------------------------------------
 
-const UNSTARTED: &str = include_str!("../fixtures/store-unstarted.json");
+type Plain = (BTreeMap<Generated, String>, BTreeMap<NonZero<u16>, NonZero<u16>>, BTreeMap<String, (Holds, Vec<String>)>);
+
+// --- [CONSTANTS] -----------------------------------------------------------------------
 
 const ONE: &str = "q8Lr2VxT0bNw5KcZ7mYa3HdJ9sFe1GuP";
 
@@ -35,11 +31,7 @@ const THREE: &str = "e5Tg1NkV8wHq4YbC7zRm0XdL2fAs9PjU";
 
 const FIVE: &str = "m2Xp8Gd5Sj1Wq7Fb4Ln0Vz6Hk3Tr9YcA";
 
-const KEK: &str = "60d6688fb95be47cfd05eb23309d117443dcc3ae62535540e4a50876bd02eebd";
-
-const PASSWORD: &[Generated] = &[Generated::Password];
-
-const SEAWEEDFS: &[Generated] = &[Generated::AccessKeyId, Generated::SecretAccessKey, Generated::KeyEncryptionKey];
+const SECRETS: [Generated; 4] = [Generated::Password, Generated::AccessKeyId, Generated::SecretAccessKey, Generated::KeyEncryptionKey];
 
 const FORM: &[u8] = br#"{"extensions":["vector"],"structure":"db"}"#;
 
@@ -47,411 +39,269 @@ const TABLES: (&str, &[u8]) = ("001-tables.sql", b"CREATE TABLE note (id bigint 
 
 const INDEX: (&str, &[u8]) = ("002-index.sql", b"CREATE INDEX note_id ON note (id);\n");
 
+// --- [ERRORS] --------------------------------------------------------------------------
+
 #[derive(Debug, thiserror::Error)]
 enum Failure {
     #[error(transparent)]
     Refused(#[from] Refusal),
+    #[error(transparent)]
+    Zero(#[from] TryFromIntError),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
     #[error(transparent)]
     Decoded(#[from] serde_path_to_error::Error<serde_json::Error>),
     #[error("refused as lost: {0:?}")]
     Lost(NEVec<Lost>),
-    #[error("no instance `{0}` in the record")]
-    Missing(Name),
-    #[error(transparent)]
-    Store(#[from] StoreError),
     #[error(transparent)]
     Io(#[from] io::Error),
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [RECORDS]
+
 fn volume(instance: &str) -> String { format!("zirbana.tools.local.{instance}") }
 
-fn instance(secrets: &[(Generated, &str)], ports: &[(u16, u16)], shares: &[(&str, Share)]) -> Instance {
-    Instance {
-        secrets: secrets.iter().map(|(secret, text)| (*secret, (*text).into())).collect(),
-        ports: ports.iter().copied().collect(),
-        shares: shares.iter().map(|(spelling, share)| ((*spelling).to_owned(), share.clone())).collect(),
-    }
+fn instance(secrets: &[(Generated, &str)], ports: &[(u16, u16)], shares: Vec<(&str, Share)>) -> Result<Instance, TryFromIntError> {
+    let ports = ports.iter().map(|&(container, loopback)| Ok((NonZero::try_from(container)?, NonZero::try_from(loopback)?))).collect::<Result<_, TryFromIntError>>()?;
+    let shares = shares.into_iter().map(|(spelling, share)| (spelling.to_owned(), share)).collect();
+    Ok(Instance { secrets: secrets.iter().map(|&(secret, text)| (secret, text.into())).collect(), ports, shares })
 }
 
-type Plain = (BTreeMap<Generated, String>, BTreeMap<u16, u16>, BTreeMap<String, BTreeMap<String, String>>);
+fn record<const N: usize>(instances: [(&str, Instance); N]) -> Result<Record, Refusal> {
+    Ok(Record { instances: instances.into_iter().map(|(name, instance)| Ok((Name::try_new(name)?, instance))).collect::<Result<_, Refusal>>()? })
+}
+
+fn named(instances: BTreeMap<String, Instance>) -> Result<BTreeMap<Name, Instance>, Refusal> { instances.into_iter().map(|(name, instance)| Ok((Name::try_new(name)?, instance))).collect() }
+
+fn exposed(share: &Share) -> (Holds, Vec<String>) {
+    let (holds, texts) = match share {
+        Share::Login { password } => (Holds::Login, vec![password]),
+        Share::Migrated { password, migrator } => (Holds::Migrated, vec![password, migrator]),
+        Share::Key { id, secret } => (Holds::Key, vec![id, secret]),
+    };
+    (holds, texts.into_iter().map(|text| text.expose_secret().to_owned()).collect())
+}
 
 fn plain(instance: &Instance) -> Plain {
-    let shares = instance.shares.iter().map(|(spelling, share)| (spelling.clone(), share.secrets.iter().map(|(word, text)| (word.clone(), text.expose_secret().to_owned())).collect()));
-    (instance.secrets.iter().map(|(secret, text)| (*secret, text.expose_secret().to_owned())).collect(), instance.ports.clone(), shares.collect())
+    let texts = instance.secrets.iter().map(|(secret, text)| (*secret, text.expose_secret().to_owned())).collect();
+    (texts, instance.ports.clone(), instance.shares.iter().map(|(spelling, share)| (spelling.clone(), exposed(share))).collect())
 }
 
 fn plains(record: &Record) -> BTreeMap<String, Plain> { record.instances.iter().map(|(name, instance)| (name.to_string(), plain(instance))).collect() }
 
-fn record<const N: usize>(instances: [(&str, Instance); N]) -> Result<Record, Refusal> {
-    Ok(Record { instances: instances.into_iter().map(|(name, instance)| Name::try_new(name).map(|checked| (checked, instance))).collect::<Result<_, _>>()? })
-}
+// --- [FORMS]
 
-fn portfolio() -> Share { Share { secrets: [("portfolio", TWO), ("portfolio_owner", THREE)].map(|(word, text)| (word.to_owned(), text.into())).into() } }
-
-fn full() -> Result<Record, Refusal> { record([("postgres", instance(&[(Generated::Password, ONE)], &[(5432, 49153), (6432, 49154)], &[("portfolio", portfolio())]))]) }
-
-fn unstarted() -> Result<Record, Refusal> {
-    record([
-        ("postgres", instance(&[(Generated::Password, ONE)], &[], &[])),
-        ("seaweedfs", instance(&[(Generated::AccessKeyId, TWO), (Generated::SecretAccessKey, THREE), (Generated::KeyEncryptionKey, KEK)], &[], &[])),
-        ("valkey-cache", instance(&[(Generated::Password, FIVE)], &[], &[])),
-    ])
-}
-
-fn started(postgres: &[(u16, u16)], cache: &[(u16, u16)]) -> Result<Record, Refusal> {
-    record([("postgres", instance(&[(Generated::Password, ONE)], postgres, &[("portfolio", portfolio())])), ("valkey-cache", instance(&[(Generated::Password, FIVE)], cache, &[]))])
-}
-
-fn drawn_of(held: &Record, wanted: &[Part<'_>], volumes: &[&str]) -> Result<Record, Failure> {
-    drawn(held, wanted, &volumes.iter().map(|name| (*name).to_owned()).collect(), StdRng::seed_from_u64(286)).map_err(Failure::Lost)
-}
-
-fn found<'record>(record: &'record Record, name: &str) -> Result<&'record Instance, Failure> {
-    let name = Name::try_new(name)?;
-    record.instances.get(&name).ok_or(Failure::Missing(name))
-}
-
-fn follows(text: &str, secret: Generated) -> bool {
+fn alphabet(secret: Generated) -> (usize, fn(&char) -> bool, usize) {
     match secret {
-        Generated::KeyEncryptionKey => text.len() == 64 && text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
-        Generated::Password | Generated::AccessKeyId | Generated::SecretAccessKey => text.len() == 32 && text.bytes().all(|byte| byte.is_ascii_alphanumeric()),
+        Generated::Password | Generated::SecretAccessKey => (32, char::is_ascii_alphanumeric, 62),
+        Generated::AccessKeyId => (32, |character| character.is_ascii_digit() || character.is_ascii_uppercase(), 36),
+        Generated::KeyEncryptionKey => (64, |character| matches!(character, '0'..='9' | 'a'..='f'), 16),
     }
 }
 
-#[track_caller]
-fn assert_drawn(instance: &Instance, slots: &[Generated], context: &str) {
-    let texts = instance.secrets.iter().map(|(secret, text)| (*secret, text.expose_secret())).collect::<BTreeMap<_, _>>();
-    assert_eq!(texts.keys().copied().collect::<Vec<_>>(), slots, "{context}: a secret of each word its member names, and no other");
-    let unformed = texts.iter().filter(|(secret, text)| !follows(text, **secret)).collect::<Vec<_>>();
-    assert!(unformed.is_empty(), "{context}: not 32 characters of digits and letters of both cases: {unformed:?}");
-    assert_eq!(texts.values().collect::<BTreeSet<_>>().len(), slots.len(), "{context}: each secret drawn apart: {texts:?}");
-    assert!(instance.ports.is_empty() && instance.shares.is_empty(), "{context}: no port before a first start and no share: {:?}", plain(instance));
+fn formed(secret: Generated, text: &str) -> bool {
+    let (length, class, _) = alphabet(secret);
+    text.len() == length && text.chars().all(|character| class(&character))
 }
 
-#[rstest]
-#[case::user_scope("/Users/ann/.zirbana", "tools", "/Users/ann/.zirbana/store/tools.json", "/Users/ann/.zirbana/store/tools.lock")]
-#[case::hyphenated_backend("/home/ann/.zirbana", "shop-api", "/home/ann/.zirbana/store/shop-api.json", "/home/ann/.zirbana/store/shop-api.lock")]
-fn a_backend_s_record_and_its_lock_sit_in_store_of_the_engine_s_folder(#[case] folder: &str, #[case] backend: &str, #[case] file: &str, #[case] lock: &str) -> Result<(), Refusal> {
-    assert_eq!(files(Path::new(folder), &Name::try_new(backend)?), [file, lock].map(PathBuf::from), "under {folder}");
-    Ok(())
-}
+// --- [GOLDEN]
 
 #[test]
-fn a_record_is_written_whole_by_rename_at_mode_0600_and_the_next_command_reads_it() -> Result<(), Failure> {
-    let (runtime, folder, backend, next) = (Builder::new_current_thread().build()?, tempfile::tempdir()?, Name::try_new("tools")?, full()?);
-    let [file, lock] = files(folder.path(), &backend);
-    let missing = runtime.block_on(updated(folder.path(), &backend, |held| Ok(held.clone())))?;
-    let written = runtime.block_on(updated(folder.path(), &backend, move |_| Ok(next)))?;
-    let (bytes, before) = (fs_err::read(&file)?, fs_err::metadata(&file)?);
-    let again = runtime.block_on(updated(folder.path(), &backend, |held| Ok(held.clone())))?;
-    let listed = fs_err::read_dir(folder.path().join("store"))?.map(|entry| entry.map(|entry| entry.path())).collect::<io::Result<BTreeSet<_>>>()?;
-    let want = plains(&full()?);
-    assert_eq!(
-        [plains(&missing), plains(&written), plains(&read(&bytes)?), plains(&again)],
-        [BTreeMap::new(), want.clone(), want.clone(), want],
-        "a missing file read as the empty record, then the record written returned, on the disk, and read by the next command"
+fn each_golden_record_reads_as_its_value_and_is_written_as_its_text() -> Result<(), Failure> {
+    const FULL: &str = include_str!("../fixtures/store-full.json");
+    const UNSTARTED: &str = include_str!("../fixtures/store-unstarted.json");
+    const KEK: &str = "60d6688fb95be47cfd05eb23309d117443dcc3ae62535540e4a50876bd02eebd";
+    const KEYED: &str = concat!(
+        r#"{"instances":{"seaweedfs":{"secrets":{},"ports":{"8333":49160},"shares":{"portfolio-files":{"secrets":"#,
+        r#"{"access-key-id":"Q8LR2VXT0BNW5KCZ7MYA3HDJ9SFE1GUP","secret-access-key":"Wn4Bt7Qe2RaK9vXc0LsM6hDy3JpZ8uGf"}}}},"#,
+        r#""valkey-cache":{"secrets":{"password":"m2Xp8Gd5Sj1Wq7Fb4Ln0Vz6Hk3Tr9YcA"},"ports":{"6379":49155},"#,
+        r#""shares":{"portfolio_cache":{"secrets":{"portfolio_cache":"e5Tg1NkV8wHq4YbC7zRm0XdL2fAs9PjU"}}}}}}"#
     );
-    assert_eq!(before.permissions().mode() & 0o777, 0o600, "the record is its user's alone");
-    assert_ne!(before.ino(), fs_err::metadata(&file)?.ino(), "written by rename, a new file in place of the old");
-    assert_eq!(listed, BTreeSet::from([file, lock]), "the record and its lock alone, with no staged file left");
-    Ok(())
-}
-
-#[test]
-fn a_record_the_engine_cannot_read_is_refused_naming_its_file_and_is_left_as_it_was() -> Result<(), Failure> {
-    const CUT: &[u8] = br#"{"instances":"#;
-    let (runtime, folder, backend) = (Builder::new_current_thread().build()?, tempfile::tempdir()?, Name::try_new("tools")?);
-    let [file, _] = files(folder.path(), &backend);
-    fs_err::create_dir_all(folder.path().join("store"))?;
-    fs_err::write(&file, CUT)?;
-    let refused = runtime.block_on(updated(folder.path(), &backend, |held| Ok(held.clone())));
-    assert_matches!(&refused, Err(StoreError::Unread { file: named, source: _ }) if *named == file, "a record the engine would drop on its next write");
-    assert_eq!(fs_err::read(&file)?, CUT, "a refused record left as it was");
-    Ok(())
-}
-
-#[test]
-fn a_change_its_command_refuses_writes_no_record() -> Result<(), Failure> {
-    let (runtime, folder, backend) = (Builder::new_current_thread().build()?, tempfile::tempdir()?, Name::try_new("tools")?);
-    let lost = nev![Lost { instance: Name::try_new("postgres")?, volume: volume("postgres") }];
-    let refused = runtime.block_on(updated(folder.path(), &backend, move |_| Err(StoreError::Lost(lost))));
-    let [file, _] = files(folder.path(), &backend);
-    assert_matches!(refused, Err(StoreError::Lost(_)), "the change's refusal is the command's");
-    assert!(!fs_err::exists(&file)?, "a refused change writes no record");
-    Ok(())
-}
-
-#[test]
-fn a_second_command_waits_on_the_lock_and_reads_what_the_first_wrote() -> Result<(), Failure> {
-    const HELD: Duration = Duration::from_millis(500);
-    let (runtime, folder, backend, next) = (Builder::new_current_thread().build()?, tempfile::tempdir()?, Name::try_new("tools")?, full()?);
-    let (place, name, (handed, second)) = (folder.path().to_owned(), backend.clone(), mpsc::channel());
-    runtime.block_on(updated(folder.path(), &backend, move |_| {
-        let waiting = Handle::current().spawn(async move { updated(&place, &name, |held| Ok(held.clone())).await });
-        thread::sleep(HELD);
-        handed.send((waiting.is_finished(), waiting)).map_err(|mpsc::SendError(_)| io::Error::other("the case stopped reading"))?;
-        Ok(next)
-    }))?;
-    let (ended, waiting) = second.try_recv().map_err(io::Error::other)?;
-    let read = runtime.block_on(waiting).map_err(io::Error::from)??;
-    assert_eq!((ended, plains(&read)), (false, plains(&full()?)), "the second command still waited {HELD:?} into the first's hold, then read its record");
+    let keyed = record([
+        ("seaweedfs", instance(&[], &[(8333, 49160)], vec![("portfolio-files", Share::Key { id: "Q8LR2VXT0BNW5KCZ7MYA3HDJ9SFE1GUP".into(), secret: TWO.into() })])?),
+        ("valkey-cache", instance(&[(Generated::Password, FIVE)], &[(6379, 49155)], vec![("portfolio_cache", Share::Login { password: THREE.into() })])?),
+    ])?;
+    let full =
+        record([("postgres", instance(&[(Generated::Password, ONE)], &[(5432, 49153), (6432, 49154)], vec![("portfolio", Share::Migrated { password: TWO.into(), migrator: THREE.into() })])?)])?;
+    let unstarted = record([
+        ("postgres", instance(&[(Generated::Password, ONE)], &[], vec![])?),
+        ("seaweedfs", instance(&[(Generated::AccessKeyId, TWO), (Generated::SecretAccessKey, THREE), (Generated::KeyEncryptionKey, KEK)], &[], vec![])?),
+        ("valkey-cache", instance(&[(Generated::Password, FIVE)], &[], vec![])?),
+    ])?;
+    for (golden, value) in [(FULL, full), (UNSTARTED, unstarted), (KEYED, keyed)] {
+        let decoded = read::<Record>(golden.as_bytes())?;
+        assert_eq!(plains(&decoded), plains(&value), "each instance's secrets and ports, and each share's runtime and migrator passwords in place: {golden}");
+        assert_eq!(
+            serde_json::to_value(&decoded)?,
+            serde_path_to_error::deserialize::<_, Value>(&mut serde_json::Deserializer::from_str(golden))?,
+            "written back as the golden text, compared as JSON"
+        );
+    }
     Ok(())
 }
 
 #[rstest]
-#[case::full(FULL, full)]
-#[case::unstarted(UNSTARTED, unstarted)]
-fn a_golden_record_reads_as_its_value(#[case] golden: &str, #[case] value: fn() -> Result<Record, Refusal>) -> Result<(), Failure> {
-    assert_eq!(plains(&read(golden.as_bytes())?), plains(&value()?), "each instance's passwords, keys, and ports, and each share's credential");
-    Ok(())
-}
-
-#[test]
-fn a_record_printed_is_alike_whatever_secrets_it_holds() -> Result<(), Failure> {
-    const OTHER_KEK: &str = "807a17f4de925ee096f0dcfbb2b94429ec79743b42fec70dc183324506702650";
-    let held = |[password, key, secret, role, migrator]: [&str; 5], kek: &str| {
-        let share = Share { secrets: [("portfolio", role), ("portfolio_owner", migrator)].map(|(word, text)| (word.to_owned(), text.into())).into() };
-        let seaweedfs = [(Generated::AccessKeyId, key), (Generated::SecretAccessKey, secret), (Generated::KeyEncryptionKey, kek)];
-        record([("postgres", instance(&[(Generated::Password, password)], &[(5432, 49153)], &[("portfolio", share)])), ("seaweedfs", instance(&seaweedfs, &[(8333, 49156)], &[]))])
-    };
-    let printed = |texts, kek| held(texts, kek).map(|record| format!("{record:?}"));
-    assert_eq!(printed([ONE, TWO, THREE, FIVE, ONE], KEK)?, printed([TWO, THREE, FIVE, ONE, TWO], OTHER_KEK)?, "every secret of an instance and of a share apart");
-    Ok(())
-}
-
-#[test]
-fn the_full_record_is_written_as_the_full_golden_record() -> Result<(), Failure> {
-    assert_eq!(serde_json::to_value(full()?)?, serde_path_to_error::deserialize::<_, Value>(&mut serde_json::Deserializer::from_str(FULL))?, "compared as JSON");
-    Ok(())
-}
-
-#[rstest]
-#[case::unknown_field_of_the_record(r#"{"instances":{},"extra":1}"#, "extra", Data)]
-#[case::unknown_field_of_an_instance(r#"{"instances":{"postgres":{"secrets":{},"ports":{},"shares":{},"extra":1}}}"#, "instances.postgres.extra", Data)]
-#[case::unknown_field_of_a_share(r#"{"instances":{"postgres":{"secrets":{},"ports":{},"shares":{"portfolio":{"secrets":{},"extra":1}}}}}"#, "instances.postgres.shares.portfolio.extra", Data)]
-#[case::repeated_instance(r#"{"instances":{"postgres":{"secrets":{},"ports":{},"shares":{}},"postgres":{"secrets":{},"ports":{},"shares":{}}}}"#, "instances", Data)]
-#[case::repeated_secret(r#"{"instances":{"postgres":{"secrets":{"password":"one","password":"two"},"ports":{},"shares":{}}}}"#, "instances.postgres.secrets", Data)]
-#[case::repeated_port(r#"{"instances":{"postgres":{"secrets":{},"ports":{"5432":49153,"5432":49160},"shares":{}}}}"#, "instances.postgres.ports", Data)]
-#[case::repeated_share(r#"{"instances":{"postgres":{"secrets":{},"ports":{},"shares":{"portfolio":{"secrets":{}},"portfolio":{"secrets":{}}}}}}"#, "instances.postgres.shares", Data)]
-#[case::repeated_secret_of_a_share(
-    r#"{"instances":{"postgres":{"secrets":{},"ports":{},"shares":{"portfolio":{"secrets":{"portfolio":"one","portfolio":"two"}}}}}}"#,
-    "instances.postgres.shares.portfolio.secrets",
-    Data
+#[case::repeated_port(r#"{"instances":{"postgres":{"secrets":{},"ports":{"5432":49153,"5432":49160},"shares":{}}}}"#, "instances.postgres.ports")]
+#[case::container_port_zero(r#"{"instances":{"postgres":{"secrets":{},"ports":{"0":49153},"shares":{}}}}"#, "instances.postgres.ports.0")]
+#[case::loopback_port_zero(r#"{"instances":{"postgres":{"secrets":{},"ports":{"5432":0},"shares":{}}}}"#, "instances.postgres.ports.5432")]
+#[case::a_secret_no_member_reads(r#"{"instances":{"postgres":{"secrets":{"token":"one"},"ports":{},"shares":{}}}}"#, "instances.postgres.secrets.?")]
+#[case::repeated_share(
+    r#"{"instances":{"postgres":{"secrets":{},"ports":{},"shares":{"portfolio":{"secrets":{"portfolio":"one"}},"portfolio":{"secrets":{"portfolio":"two"}}}}}}"#,
+    "instances.postgres.shares"
 )]
-#[case::a_secret_no_member_reads(r#"{"instances":{"postgres":{"secrets":{"token":"one"},"ports":{},"shares":{}}}}"#, "instances.postgres.secrets.?", Data)]
-#[case::text_after_the_record(r#"{"instances":{}} {"instances":{}}"#, ".", Syntax)]
-#[case::a_list_for_the_record("[{}]", ".", Data)]
-#[case::a_list_for_an_instance(r#"{"instances":{"postgres":[{},{},{}]}}"#, "instances.postgres", Data)]
-#[case::a_list_for_a_share(r#"{"instances":{"postgres":{"secrets":{},"ports":{},"shares":{"portfolio":[{},null]}}}}"#, "instances.postgres.shares.portfolio", Data)]
-fn a_field_the_engine_would_drop_on_its_next_write_is_refused_at_its_path(#[case] text: &str, #[case] path: &str, #[case] kind: serde_json::error::Category) {
-    let decoded = &read::<Record>(text.as_bytes());
-    assert!(matches!(decoded, Err(error) if error.path().to_string() == path && error.inner().classify() == kind), "{text}\n  got:  {decoded:?}\n  want: refused at {path} as {kind:?}");
+#[case::unknown_field_of_a_share(
+    r#"{"instances":{"postgres":{"secrets":{},"ports":{},"shares":{"portfolio":{"secrets":{"portfolio":"one"},"extra":1}}}}}"#,
+    "instances.postgres.shares.portfolio.extra"
+)]
+#[case::a_migrator_of_another_share(
+    r#"{"instances":{"postgres":{"secrets":{},"ports":{},"shares":{"portfolio":{"secrets":{"portfolio":"one","shop_owner":"two"}}}}}}"#,
+    "instances.postgres.shares.portfolio"
+)]
+#[case::a_key_id_without_its_secret(r#"{"instances":{"seaweedfs":{"secrets":{},"ports":{},"shares":{"files":{"secrets":{"access-key-id":"one"}}}}}}"#, "instances.seaweedfs.shares.files")]
+fn a_record_the_engine_would_misread_is_refused_at_its_path(#[case] text: &str, #[case] path: &str) {
+    let decoded = read::<Record>(text.as_bytes());
+    assert_matches!(&decoded, Err(refused) if refused.path().to_string() == path, "{text}\n  want: refused at {path}");
 }
+
+// --- [DRAWN]
 
 #[rstest]
-#[case::one_password(PASSWORD)]
-#[case::an_admin_key_and_an_encryption_key(SEAWEEDFS)]
-fn an_instance_the_record_lacks_takes_a_secret_of_each_word_its_member_names_in_its_form(#[case] slots: &[Generated]) -> Result<(), Failure> {
-    let wanted = [Part { instance: Name::try_new("postgres")?, volume: &volume("postgres"), secrets: slots }];
-    let after = drawn_of(&Record::default(), &wanted, &[])?;
-    assert_eq!(after.instances.len(), 1, "the one wanted instance: {after:?}");
-    assert_drawn(found(&after, "postgres")?, slots, "from an empty record");
+#[case::password(Generated::Password)]
+#[case::access_key_id(Generated::AccessKeyId)]
+#[case::secret_access_key(Generated::SecretAccessKey)]
+#[case::key_encryption_key(Generated::KeyEncryptionKey)]
+fn each_drawn_secret_takes_its_word_s_length_and_whole_alphabet_and_no_other_character(#[case] word: Generated) -> Result<(), Failure> {
+    let names = (0..40).map(|index| Name::try_new(format!("part{index}"))).collect::<Result<Vec<_>, _>>()?;
+    let parts = names.iter().map(|name| Part { instance: name.clone(), volume: "", secrets: slice::from_ref(&word) }).collect::<Vec<_>>();
+    let after = drawn(&Record::default(), &parts, &BTreeSet::new(), StdRng::seed_from_u64(286)).map_err(Failure::Lost)?;
+    let texts = after.instances.values().flat_map(|held| held.secrets.values().map(|text| text.expose_secret().to_owned())).collect::<Vec<_>>();
+    let (length, class, size) = alphabet(word);
+    let (distinct, lengths) = (texts.iter().collect::<BTreeSet<_>>().len(), texts.iter().map(String::len).collect::<BTreeSet<_>>());
+    let characters = texts.iter().flat_map(|text| text.chars()).collect::<BTreeSet<_>>();
+    assert_eq!((distinct, lengths, characters.len()), (40, BTreeSet::from([length]), size), "{word}: 40 secrets apart, each {length} long, every character of its alphabet drawn: {characters:?}");
+    assert!(characters.iter().all(class), "{word}: no character outside its alphabet: {characters:?}");
     Ok(())
 }
 
 #[test]
-fn an_instance_the_record_holds_keeps_its_secrets_ports_and_shares_while_its_volume_holds_its_data() -> Result<(), Failure> {
-    let held = full()?;
-    let wanted = [Part { instance: Name::try_new("postgres")?, volume: &volume("postgres"), secrets: PASSWORD }];
-    assert_eq!(plains(&drawn_of(&held, &wanted, &[&volume("postgres")])?), plains(&held), "nothing drawn again");
-    Ok(())
-}
-
-#[test]
-fn an_instance_held_and_one_lacked_keep_and_draw_in_one_command() -> Result<(), Failure> {
-    let held = record([("postgres", instance(&[(Generated::Password, ONE)], &[(5432, 49153)], &[]))])?;
-    let wanted = [
-        Part { instance: Name::try_new("postgres")?, volume: &volume("postgres"), secrets: PASSWORD },
-        Part { instance: Name::try_new("valkey-cache")?, volume: &volume("valkey-cache"), secrets: PASSWORD },
+fn drawn_reads_nothing_from_its_random_source_where_it_draws_nothing() -> Result<(), Failure> {
+    type Case<'case> = (&'case str, &'case [(&'case str, &'case [Generated])], &'case [&'case str], Result<(), &'case [&'case str]>);
+    let held =
+        record([("postgres", instance(&[(Generated::Password, ONE)], &[], vec![])?), ("seaweedfs", instance(&[(Generated::AccessKeyId, TWO), (Generated::SecretAccessKey, THREE)], &[], vec![])?)])?;
+    let cases: [Case<'_>; 2] = [
+        ("every secret held", &[("postgres", &[Generated::Password]), ("seaweedfs", &[Generated::AccessKeyId, Generated::SecretAccessKey])], &["postgres", "seaweedfs"], Ok(())),
+        (
+            "a secret lost beside one lacked",
+            &[("valkey-cache", &[Generated::Password]), ("seaweedfs", &[Generated::AccessKeyId, Generated::SecretAccessKey, Generated::KeyEncryptionKey])],
+            &["seaweedfs"],
+            Err(&["seaweedfs"]),
+        ),
     ];
-    let after = drawn_of(&held, &wanted, &[&volume("postgres")])?;
-    assert_eq!(plain(found(&after, "postgres")?), plain(found(&held, "postgres")?), "the held instance as it was");
-    assert_drawn(found(&after, "valkey-cache")?, PASSWORD, "beside a held one");
-    assert_eq!(after.instances.len(), 2, "the two wanted instances: {after:?}");
+    for (case, wanted, observed, want) in cases {
+        let volumes = wanted.iter().map(|(name, _)| volume(name)).collect::<Vec<_>>();
+        let parts = iter::zip(wanted, &volumes).map(|(&(name, secrets), kept)| Ok(Part { instance: Name::try_new(name)?, volume: kept, secrets })).collect::<Result<Vec<_>, Refusal>>()?;
+        let observed = observed.iter().map(|name| volume(name)).collect::<BTreeSet<_>>();
+        let (mut random, mut control) = (StdRng::seed_from_u64(286), StdRng::seed_from_u64(286));
+        let got = drawn(&held, &parts, &observed, &mut random)
+            .map(|after| plains(&after))
+            .map_err(|refused| refused.into_iter().map(|Lost { instance, volume: observed_volume }| (instance.to_string(), observed_volume)).collect::<Vec<_>>());
+        let want = want.map(|()| plains(&held)).map_err(|lost| lost.iter().map(|name| ((*name).to_owned(), volume(name))).collect::<Vec<_>>());
+        assert_eq!(got, want, "{case}: the record as it was, or each instance lost with its volume");
+        assert_eq!(random.random::<u64>(), control.random::<u64>(), "{case}: nothing drawn from the random source");
+    }
     Ok(())
 }
+
+// --- [SHARED]
 
 #[test]
-fn an_instance_no_command_wants_stays_in_the_record_with_its_volume() -> Result<(), Failure> {
-    let held = unstarted()?;
-    let wanted = [Part { instance: Name::try_new("postgres")?, volume: &volume("postgres"), secrets: PASSWORD }];
-    assert_eq!(plains(&drawn_of(&held, &wanted, &[&volume("postgres"), &volume("seaweedfs")])?), plains(&held), "seaweedfs and valkey-cache kept unasked");
+fn a_share_keeps_each_secret_it_holds_and_draws_each_secret_its_ask_lacks() -> Result<(), Failure> {
+    let (postgres, cache) = (Name::try_new("postgres")?, Name::try_new("valkey-cache")?);
+    let held = record([
+        (
+            "postgres",
+            instance(
+                &[(Generated::Password, ONE)],
+                &[],
+                vec![
+                    ("blog", Share::Login { password: FIVE.into() }),
+                    ("portfolio", Share::Login { password: TWO.into() }),
+                    ("shop", Share::Migrated { password: THREE.into(), migrator: ONE.into() }),
+                ],
+            )?,
+        ),
+        ("valkey-cache", instance(&[(Generated::Password, FIVE)], &[], vec![("portfolio_cache", Share::Login { password: ONE.into() })])?),
+    ])?;
+    let asked = [("portfolio", Holds::Migrated), ("shop", Holds::Login), ("notes", Holds::Migrated), ("files", Holds::Key)];
+    let after = shared(&held, &postgres, asked, StdRng::seed_from_u64(286));
+    let shares = after.instances.get(&postgres).map_or_default(|kept| kept.shares.iter().map(|(spelling, share)| (spelling.as_str(), exposed(share))).collect::<BTreeMap<_, _>>());
+    let got = |spelling: &str| shares.get(spelling).map(|(holds, texts)| (*holds, texts.as_slice()));
+    assert_eq!(shares.keys().copied().collect::<Vec<_>>(), ["blog", "files", "notes", "portfolio", "shop"], "each share held or asked, no other");
+    assert_eq!(got("blog"), Some((Holds::Login, [FIVE.to_owned()].as_slice())), "a share no ask names kept");
+    assert_eq!(got("shop"), Some((Holds::Migrated, [THREE.to_owned(), ONE.to_owned()].as_slice())), "a migrator's password kept when its share is asked as a login alone");
+    assert_matches!(got("portfolio"), Some((Holds::Migrated, [kept, added])) if kept == TWO && formed(Generated::Password, added), "a login gaining a migrator keeps its password");
+    assert_matches!(got("notes"), Some((Holds::Migrated, [password, migrator])) if formed(Generated::Password, password) && formed(Generated::Password, migrator) && password != migrator);
+    assert_matches!(got("files"), Some((Holds::Key, [id, secret])) if formed(Generated::AccessKeyId, id) && formed(Generated::SecretAccessKey, secret), "a key's id and its secret");
+    assert_eq!(after.instances.get(&cache).map(plain), held.instances.get(&cache).map(plain), "another instance's shares untouched");
     Ok(())
 }
 
-#[test]
-fn a_held_instance_takes_each_secret_its_part_now_reads_and_keeps_every_other() -> Result<(), Failure> {
-    let held = record([("seaweedfs", instance(&[(Generated::AccessKeyId, TWO), (Generated::SecretAccessKey, THREE)], &[(8333, 49156)], &[]))])?;
-    let wanted = [Part { instance: Name::try_new("seaweedfs")?, volume: &volume("seaweedfs"), secrets: SEAWEEDFS }];
-    let (mut texts, ports, _) = plain(found(&drawn_of(&held, &wanted, &[])?, "seaweedfs")?);
-    let drawn = texts.remove(&Generated::KeyEncryptionKey);
-    assert_eq!(
-        (texts, ports),
-        (BTreeMap::from([(Generated::AccessKeyId, TWO.to_owned()), (Generated::SecretAccessKey, THREE.to_owned())]), BTreeMap::from([(8333, 49156)])),
-        "the two held, unchanged"
-    );
-    assert!(drawn.as_deref().is_some_and(|text| follows(text, Generated::KeyEncryptionKey)), "the lacked one drawn: {drawn:?}");
-    Ok(())
-}
+// --- [PORTED]
 
-#[test]
-fn a_held_instance_lacking_a_secret_while_its_volume_holds_data_is_lost() -> Result<(), Refusal> {
-    let held = record([("seaweedfs", instance(&[(Generated::AccessKeyId, TWO), (Generated::SecretAccessKey, THREE)], &[(8333, 49156)], &[]))])?;
-    let parts = [Part { instance: Name::try_new("seaweedfs")?, volume: &volume("seaweedfs"), secrets: SEAWEEDFS }];
-    let got = drawn(&held, &parts, &BTreeSet::from([volume("seaweedfs")]), StdRng::seed_from_u64(456));
-    assert_eq!(
-        got.map(|_| ()).map_err(Vec::from),
-        Err(vec![Lost { instance: Name::try_new("seaweedfs")?, volume: volume("seaweedfs") }]),
-        "the instance and the volume that may hold data under the lacked secret"
-    );
-    Ok(())
-}
-
-#[test]
-fn a_volume_of_another_backend_s_part_of_the_same_name_holds_no_password_of_this_one() -> Result<(), Failure> {
-    let wanted = [Part { instance: Name::try_new("postgres")?, volume: &volume("postgres"), secrets: PASSWORD }];
-    let after = drawn_of(&Record::default(), &wanted, &["zirbana.shop.local.postgres"])?;
-    assert_drawn(found(&after, "postgres")?, PASSWORD, "another backend's volume is no volume of this part");
-    Ok(())
-}
-
-#[rstest]
-#[case::its_volume_observed(&["postgres"], &["postgres"], &["postgres"])]
-#[case::two_volumes_observed(&["postgres", "valkey-cache"], &["postgres", "valkey-cache"], &["postgres", "valkey-cache"])]
-#[case::beside_an_instance_drawn_anew(&["postgres", "valkey-cache"], &["postgres"], &["postgres"])]
-fn a_record_lost_while_its_volume_holds_the_password_is_refused_naming_each_instance_and_volume(#[case] wanted: &[&str], #[case] volumes: &[&str], #[case] lost: &[&str]) -> Result<(), Refusal> {
-    let kept = wanted.iter().map(|name| volume(name)).collect::<Vec<_>>();
-    let parts = iter::zip(wanted, &kept).map(|(name, volume_name)| Ok(Part { instance: Name::try_new(*name)?, volume: volume_name, secrets: PASSWORD })).collect::<Result<Vec<_>, Refusal>>()?;
-    let observed = volumes.iter().map(|name| volume(name)).collect::<BTreeSet<_>>();
-    let want = lost.iter().map(|name| Ok(Lost { instance: Name::try_new(*name)?, volume: volume(name) })).collect::<Result<Vec<_>, Refusal>>()?;
-    let (mut random, mut control) = (StdRng::seed_from_u64(456), StdRng::seed_from_u64(456));
-    let got = drawn(&Record::default(), &parts, &observed, &mut random);
-    assert_matches!(&got, Err(refused) if refused.len().get() == want.len() && want.iter().all(|refusal| refused.contains(refusal)), "volumes {observed:?}, want {want:?}");
-    assert_eq!(random.random::<u64>(), control.random::<u64>(), "nothing drawn from the random source");
-    Ok(())
-}
-
-#[test]
-fn a_lost_secret_is_told_naming_each_instance_and_its_volume() -> Result<(), Refusal> {
-    let lost = nev![Lost { instance: Name::try_new("postgres")?, volume: "data-one".to_owned() }, Lost { instance: Name::try_new("seaweedfs")?, volume: "data-two".to_owned() }];
-    let told = StoreError::Lost(lost).to_string();
-    let want = "the store lacks a secret `postgres` reads, and its volume `data-one` may hold data written under it
-the store lacks a secret `seaweedfs` reads, and its volume `data-two` may hold data written under it
-";
-    assert_eq!(told, want, "one line for each instance and its volume");
-    Ok(())
-}
-
-#[test]
-fn a_record_holding_other_instances_but_not_this_one_is_lost_alike() -> Result<(), Refusal> {
-    let held = record([("seaweedfs", instance(&[(Generated::AccessKeyId, TWO), (Generated::SecretAccessKey, THREE), (Generated::KeyEncryptionKey, KEK)], &[(8333, 49156)], &[]))])?;
-    let parts = [Part { instance: Name::try_new("postgres")?, volume: &volume("postgres"), secrets: PASSWORD }];
-    let got = drawn(&held, &parts, &BTreeSet::from([volume("postgres"), volume("seaweedfs")]), StdRng::seed_from_u64(456));
-    assert_eq!(got.map(|_| ()).map_err(Vec::from), Err(vec![Lost { instance: Name::try_new("postgres")?, volume: volume("postgres") }]), "a record that lost one entry");
-    Ok(())
-}
-
-#[rstest]
-#[case::postgres(Category::RelationalDatabase, Member::Postgres)]
-#[case::cache(Category::Cache, Member::Valkey)]
-#[case::key_value(Category::KeyValue, Member::Valkey)]
-#[case::seaweedfs(Category::ObjectStorage, Member::Seaweedfs)]
-fn what_the_store_draws_for_a_part_is_what_its_containers_read(#[case] category: Category, #[case] member: Member) -> Result<(), Failure> {
-    let name = Name::try_new("main")?;
-    let wanted = [Part { instance: name.clone(), volume: &volume("main"), secrets: secrets(category, member).unwrap_or_default() }];
-    let kept = drawn_of(&Record::default(), &wanted, &[])?;
-    let formed = machine(category, member, &name, &found(&kept, "main")?.secrets);
-    assert!(formed.is_some(), "{category:?} of {member:?} under {:?}", wanted[0].secrets);
-    Ok(())
-}
-
-#[test]
-fn drawn_secrets_hold_digits_and_letters_of_both_cases() -> Result<(), Failure> {
-    let names = (0..40).map(|index| format!("part{index}")).collect::<Vec<_>>();
-    let volumes = names.iter().map(|name| volume(name)).collect::<Vec<_>>();
-    let parts =
-        iter::zip(&names, &volumes).map(|(name, volume_name)| Ok(Part { instance: Name::try_new(name.as_str())?, volume: volume_name, secrets: PASSWORD })).collect::<Result<Vec<_>, Refusal>>()?;
-    let drawn = drawn_of(&Record::default(), &parts, &[])?;
-    let characters = drawn.instances.values().flat_map(|instance| instance.secrets.values().map(ExposeSecret::expose_secret)).collect::<String>();
-    assert_eq!(characters.len(), 40 * 32, "32 characters for each of 40 instances");
-    let classes = [u8::is_ascii_digit, u8::is_ascii_uppercase, u8::is_ascii_lowercase].map(|class| characters.bytes().any(|byte| class(&byte)));
-    assert_eq!(classes, [true; 3], "1280 characters of 62: digits, upper case, and lower case each drawn: {characters}");
-    Ok(())
-}
-
-fn free(port: u16) -> bool { [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)].into_iter().all(|address| TcpListener::bind((address, port)).is_ok()) }
-
-fn unheld() -> io::Result<u16> {
+fn unheld() -> io::Result<NonZero<u16>> {
+    let free = |port: NonZero<u16>| [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)].into_iter().all(|address| TcpListener::bind((address, port.get())).is_ok());
     loop {
-        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?.port();
-        if free(port) {
+        let bound = NonZero::new(TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?.port());
+        if let Some(port) = bound
+            && free(port)
+        {
             return Ok(port);
         }
     }
 }
 
 #[test]
-fn each_wanted_port_with_none_kept_is_drawn_free_and_apart() -> Result<(), Failure> {
-    let unstarted = unstarted()?;
-    let (postgres, cache) = (Name::try_new("postgres")?, Name::try_new("valkey-cache")?);
-    let wanted = [(&postgres, 5432), (&postgres, 6432), (&cache, 6379)];
-    let (kept, named) = ported(&unstarted, wanted, &BTreeSet::new())?;
-    let drawn = wanted.map(|(instance, port)| kept.instances.get(instance).and_then(|held| held.ports.get(&port)).copied()).into_iter().collect::<Option<BTreeSet<_>>>();
-    assert_eq!(drawn.as_ref().map(|ports| (ports.len(), ports.iter().all(|port| free(*port)))), Some((3, true)), "ports drawn: {drawn:?}");
-    let unported = |record: &Record| plains(record).into_iter().map(|(name, (secrets, _, shares))| (name, secrets, shares)).collect::<Vec<_>>();
-    assert_eq!((unported(&kept), named), (unported(&unstarted), BTreeSet::new()), "every secret kept, `seaweedfs` untouched, and nothing replaced");
+fn every_wanted_port_takes_one_loopback_port_of_its_own() -> Result<(), Failure> {
+    let was = unheld()?;
+    let (first, container) = (Name::try_new("part0")?, NonZero::<u16>::MIN);
+    let held = record([("part0", instance(&[], &[(container.get(), was.get())], vec![])?)])?;
+    let names = (0..40).map(|index| Name::try_new(format!("part{index}"))).collect::<Result<Vec<_>, _>>()?;
+    let containers = (1..=10_u16).filter_map(NonZero::new).collect::<Vec<_>>();
+    let wanted = names.iter().flat_map(|name| containers.iter().map(move |&port| (name, port))).collect::<Vec<_>>();
+    let (after, replaced) = ported(&held, iter::chain(&wanted, &wanted).copied(), &BTreeSet::new())?;
+    let ports = after.instances.iter().flat_map(|(name, kept)| kept.ports.iter().map(move |(port, loopback)| ((name.clone(), *port), *loopback))).collect::<BTreeMap<_, _>>();
+    let loopbacks = ports.values().collect::<BTreeSet<_>>();
+    assert_eq!((ports.len(), loopbacks.len(), replaced.len()), (400, 400, 0), "40 instances of 10 ports, each named twice: a port apart for each, none replaced");
+    assert_eq!(ports.get(&(first, container)), Some(&was), "the kept port {was}, free, stays");
     Ok(())
 }
 
 #[rstest]
-#[case::free(None, false, true, false)]
-#[case::taken_by_another_process(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), false, true, true)]
-#[case::taken_on_the_ipv6_loopback(Some(IpAddr::V6(Ipv6Addr::LOCALHOST)), false, true, true)]
-#[case::taken_on_both_families_at_once(Some(IpAddr::V6(Ipv6Addr::UNSPECIFIED)), false, true, true)]
-#[case::taken_by_a_container_of_the_project(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), true, true, false)]
-#[case::taken_and_of_an_instance_no_command_wants(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), false, false, false)]
-fn a_kept_port_stays_unless_another_process_holds_it_and_its_instance_is_wanted(
-    #[case] holder: Option<IpAddr>,
+#[case::taken_on_the_ipv4_loopback(IpAddr::V4(Ipv4Addr::LOCALHOST), false, ("postgres", 5432), true)]
+#[case::taken_on_the_ipv6_loopback(IpAddr::V6(Ipv6Addr::LOCALHOST), false, ("postgres", 5432), true)]
+#[case::taken_by_a_container_of_the_project(IpAddr::V4(Ipv4Addr::LOCALHOST), true, ("postgres", 5432), false)]
+#[case::taken_and_of_an_instance_no_command_wants(IpAddr::V4(Ipv4Addr::LOCALHOST), false, ("valkey-cache", 6379), false)]
+fn a_kept_port_another_process_holds_is_replaced_where_its_instance_is_wanted(
+    #[case] holder: IpAddr,
     #[case] published: bool,
-    #[case] wanted: bool,
+    #[case] asking: (&str, u16),
     #[case] replaced: bool,
 ) -> Result<(), Failure> {
-    let was = unheld()?;
-    let held = holder.map(|address| TcpListener::bind((address, was))).transpose()?;
-    let (postgres, cache) = (Name::try_new("postgres")?, Name::try_new("valkey-cache")?);
-    let wanted = if wanted { (&postgres, 5432) } else { (&cache, 6379) };
-    let (kept, named) = ported(&started(&[(5432, was)], &[])?, [wanted], &published.then_some(was).into_iter().collect())?;
-    drop(held);
-    let now = kept.instances.get(&postgres).and_then(|instance| instance.ports.get(&5432)).copied().ok_or_else(|| Failure::Missing(postgres.clone()))?;
-    let want = replaced.then(|| Replaced { instance: postgres.clone(), port: 5432, was }).into_iter().collect::<BTreeSet<_>>();
-    assert_eq!((now == was, named), (!replaced, want), "kept {was}, held by {holder:?}, published {published}");
-    assert!(now == was || free(now), "the port drawn in place of {was}, {now}, is free");
+    let (was, postgres, server) = (unheld()?, Name::try_new("postgres")?, NonZero::<u16>::try_from(5432)?);
+    let taken = TcpListener::bind((holder, was.get()))?;
+    let held = record([("postgres", instance(&[], &[(server.get(), was.get())], vec![])?)])?;
+    let (asked, port) = (Name::try_new(asking.0)?, NonZero::<u16>::try_from(asking.1)?);
+    let (after, named) = ported(&held, [(&asked, port)], &published.then_some(was).into_iter().collect())?;
+    drop(taken);
+    let now = after.instances.get(&postgres).and_then(|kept| kept.ports.get(&server)).copied();
+    let want = replaced.then(|| Replaced { instance: postgres.clone(), port: server, was }).into_iter().collect::<BTreeSet<_>>();
+    assert_eq!((now == Some(was), named), (!replaced, want), "kept {was}, held on {holder}, published {published}, asked {asking:?}: now {now:?}");
     Ok(())
 }
 
-#[rstest]
-#[case::drawn(false)]
-#[case::kept(true)]
-fn a_container_port_named_twice_takes_one_port_and_replaces_none(#[case] kept: bool) -> Result<(), Failure> {
-    let postgres = Name::try_new("postgres")?;
-    let held = started(&kept.then(unheld).transpose()?.map(|was| (5432, was)).into_iter().collect::<Vec<_>>(), &[])?;
-    let (after, named) = ported(&held, [(&postgres, 5432), (&postgres, 5432)], &BTreeSet::new())?;
-    let ports = after.instances.get(&postgres).map(|instance| instance.ports.len());
-    assert_eq!((ports, named), (Some(1), BTreeSet::new()), "5432 named twice, a port kept: {kept}");
-    Ok(())
-}
+// --- [HASH]
 
 #[test]
 fn the_hash_is_sha_256_over_the_form_and_each_file_by_name_and_bytes_in_name_order() {
@@ -475,27 +325,25 @@ fn any_change_of_the_form_or_the_folder_changes_the_hash(#[case] form: &[u8], #[
     assert_ne!(structure_hash(form, files.iter().copied()), structure_hash(FORM, [TABLES, INDEX]), "against FORM, TABLES, and INDEX");
 }
 
-const SECRETS: [Generated; 4] = [Generated::Password, Generated::AccessKeyId, Generated::SecretAccessKey, Generated::KeyEncryptionKey];
+// --- [PROPERTIES]
 
 fn instances() -> impl Strategy<Value = Instance> {
-    let share = btree_map("[a-z_]{1,6}", any::<String>(), 0..3).prop_map(|secrets| Share { secrets: secrets.into_iter().map(|(word, text)| (word, text.into())).collect() });
-    let generated = prop_oneof![Just(SECRETS[0]), Just(SECRETS[1]), Just(SECRETS[2]), Just(SECRETS[3])];
-    (btree_map(generated, any::<String>(), 0..3), btree_map(any::<u16>(), 1..=u16::MAX, 0..3), btree_map("[a-z0-9_]{1,6}", share, 0..3)).prop_map(|(secrets, ports, shares)| Instance {
-        secrets: secrets.into_iter().map(|(secret, text)| (secret, text.into())).collect(),
-        ports,
-        shares,
-    })
-}
-
-fn named(instances: BTreeMap<String, Instance>) -> Result<BTreeMap<Name, Instance>, Refusal> {
-    instances.into_iter().map(|(name, instance)| Name::try_new(name.as_str()).map(|checked| (checked, instance))).collect()
+    let text = || any::<String>().prop_map(SecretString::from);
+    let share = prop_oneof![
+        text().prop_map(|password| Share::Login { password }),
+        (text(), text()).prop_map(|(password, migrator)| Share::Migrated { password, migrator }),
+        (text(), text()).prop_map(|(id, secret)| Share::Key { id, secret }),
+    ];
+    let spelling = prop_oneof!["[a-z_]{1,6}", Just(Generated::AccessKeyId.to_string()), Just(Generated::SecretAccessKey.to_string())];
+    let ports = btree_map(any::<NonZero<u16>>(), any::<NonZero<u16>>(), 0..3);
+    (btree_map(select(SECRETS.to_vec()), text(), 0..3), ports, btree_map(spelling, share, 0..3)).prop_map(|(secrets, ports, shares)| Instance { secrets, ports, shares })
 }
 
 proptest! {
     #[test]
     fn every_record_reads_back_as_written(instances in btree_map("[a-z](-?[a-z0-9]){0,6}", instances(), 0..4)) {
         let record = Record { instances: named(instances)? };
-        prop_assert_eq!(plains(&read(&serde_json::to_vec_pretty(&record)?)?), plains(&record));
+        prop_assert_eq!(plains(&read(&serde_json::to_vec(&record)?)?), plains(&record));
     }
 
     #[test]
@@ -509,7 +357,7 @@ proptest! {
         let rows = wanted.iter().map(|(name, slots)| (name, volume(name), slots)).collect::<Vec<_>>();
         let parts = rows.iter().map(|(name, volume_name, slots)| Ok(Part { instance: Name::try_new(name.as_str())?, volume: volume_name, secrets: slots })).collect::<Result<Vec<_>, Refusal>>()?;
         let volumes = observed.iter().map(|name| volume(name)).collect::<BTreeSet<_>>();
-        let lacked = |name: &String, slots: &[Generated]| slots.iter().copied().filter(|secret| held.get(name).is_none_or(|instance| !instance.secrets.contains_key(secret))).collect::<BTreeSet<_>>();
+        let lacked = |name: &String, slots: &[Generated]| slots.iter().copied().filter(|secret| held.get(name).is_none_or(|kept| !kept.secrets.contains_key(secret))).collect::<BTreeSet<_>>();
         let lost = wanted.iter().filter(|(name, slots)| !lacked(name, slots).is_empty() && observed.contains(*name)).map(|(name, _)| name.as_str()).collect::<BTreeSet<_>>();
         match drawn(&record, &parts, &volumes, StdRng::seed_from_u64(seed)) {
             Err(refused) => {
@@ -521,16 +369,16 @@ proptest! {
             }
             Ok(after) => {
                 prop_assert!(lost.is_empty(), "lost {:?}", lost);
-                for (name, instance) in held.iter().filter(|(name, _)| !wanted.contains_key(*name)) {
-                    prop_assert_eq!(after.instances.get(&Name::try_new(name.as_str())?).map(plain), Some(plain(instance)), "unwanted `{}` unchanged", name);
+                for (name, kept) in held.iter().filter(|(name, _)| !wanted.contains_key(*name)) {
+                    prop_assert_eq!(after.instances.get(&Name::try_new(name.as_str())?).map(plain), Some(plain(kept)), "unwanted `{}` unchanged", name);
                 }
                 for (name, slots) in &wanted {
-                    let before = held.get(name).cloned().unwrap_or_default();
-                    let made = after.instances.get(&Name::try_new(name.as_str())?).cloned().unwrap_or_default();
-                    let ((secrets, ports, shares), (held_secrets, held_ports, held_shares)) = (plain(&made), plain(&before));
-                    let (kept, drawn) = secrets.into_iter().partition::<BTreeMap<_, _>, _>(|(secret, _)| held_secrets.contains_key(secret));
-                    prop_assert_eq!(drawn.keys().copied().collect::<BTreeSet<_>>(), lacked(name, slots), "`{}` draws each secret it lacked alone", name);
-                    prop_assert!(drawn.iter().all(|(secret, text)| follows(text, *secret)), "`{}` draws each in its form: {:?}", name, drawn);
+                    let before = held.get(name).map_or_default(plain);
+                    let made = after.instances.get(&Name::try_new(name.as_str())?).map_or_default(plain);
+                    let ((secrets, ports, shares), (held_secrets, held_ports, held_shares)) = (made, before);
+                    let (kept, added) = secrets.into_iter().partition::<BTreeMap<_, _>, _>(|(secret, _)| held_secrets.contains_key(secret));
+                    prop_assert_eq!(added.keys().copied().collect::<BTreeSet<_>>(), lacked(name, slots), "`{}` draws each secret it lacked alone", name);
+                    prop_assert!(added.iter().all(|(secret, text)| formed(*secret, text)), "`{}` draws each in its form: {:?}", name, added);
                     prop_assert_eq!((kept, ports, shares), (held_secrets, held_ports, held_shares), "`{}` keeps each secret it held, its ports, and its shares", name);
                 }
                 let names = held.keys().chain(wanted.keys()).map(String::as_str).collect::<BTreeSet<_>>();

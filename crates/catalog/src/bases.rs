@@ -127,6 +127,16 @@ pub struct Dockerfile {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+#[must_use]
+pub fn folder(base: &Base) -> Option<&Path> {
+    match base {
+        Base::Node(Package { folder, build: _, cache: _, env: _ })
+        | Base::Python(Package { folder, build: _, cache: _, env: _ })
+        | Base::Rust(Crate { folder, bin: _, build: _, cache: _, env: _ }) => Some(Path::new(folder)),
+        Base::Dotnet(Dotnet { project: _, build: _, cache: _, env: _ }) => None,
+    }
+}
+
 pub fn dockerfile(image: &Build<'_>) -> Result<Dockerfile, QuoteError> {
     const SOURCE: &str = "FROM scratch AS src\nARG SOURCE\nADD ${SOURCE} /";
     const FILE_SERVER: &str = "ghcr.io/static-web-server/static-web-server:2.44.3@sha256:ccf2d666ffe5f8ef2ec96bc40f07757605998c04b78f7d8fdb98a584dd4f5717";
@@ -148,11 +158,12 @@ pub fn dockerfile(image: &Build<'_>) -> Result<Dockerfile, QuoteError> {
         }
         Build::Base { base, closure, file, served } => (base, closure, file, served),
     };
-    let (path, held, own, cache, env) = match base {
+    let (path, own, cache, env) = match base {
         Base::Node(Package { folder, build, cache, env }) | Base::Python(Package { folder, build, cache, env }) | Base::Rust(Crate { folder, bin: _, build, cache, env }) =>
-            (Path::new(folder), Path::new(folder), build, cache, env),
-        Base::Dotnet(Dotnet { project, build, cache, env }) => (Path::new(project), Path::new(project).parent().unwrap_or_else(|| Path::new("")), build, cache, env),
+            (Path::new(folder), build, cache, env),
+        Base::Dotnet(Dotnet { project, build, cache, env }) => (Path::new(project), build, cache, env),
     };
+    let held = folder(base).or_else(|| path.parent()).unwrap_or_else(|| Path::new(""));
     let (images, workdir) = (&closure.images, repo(&closure.root));
     let recipe = recipe(base, images, &stated(held), &within(&stated(path), &closure.root), &workdir)?;
     let listed = |paths: &BTreeSet<String>| paths.iter().map(|entry| copied("src", entry, &repo(entry))).collect::<Vec<_>>();

@@ -9,7 +9,7 @@ use jiff::SignedDuration;
 use nonempty_collections::NEVec;
 use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::{Value, json};
-use zirbana_types::{By, Category, Field, Owner, Refusal, Subject};
+use zirbana_types::{By, Category, Field, MIGRATOR, Owner, Refusal, Subject};
 
 pub const IDLE: &str = "1min";
 
@@ -100,17 +100,18 @@ pub enum Step {
 }
 
 #[must_use]
-pub fn migrator(spelling: &str) -> String { format!("{spelling}_owner") }
+pub fn migrator(spelling: &str) -> String { format!("{spelling}{MIGRATOR}") }
 
 #[must_use]
-pub fn worked(work: &BTreeSet<zirbana_resolver::Work>, senders: &BTreeSet<Owner>) -> (Vec<Row>, Vec<String>) {
-    let rows = work.iter().map(|zirbana_resolver::Work { name, stream, home }| {
-        let home = match home {
-            zirbana_resolver::Home::Here(retention) => Home::Here(*retention.as_ref()),
-            zirbana_resolver::Home::There(Owner::App { app, key: _ }) => Home::There { receiver: app.name.to_string() },
-            zirbana_resolver::Home::There(Owner::Backend { name: receiver }) => Home::There { receiver: receiver.to_string() },
-        };
-        Row { name: zirbana_resolver::spelled(name, if *stream { Category::Stream } else { Category::Queue }), stream: *stream, home }
+pub fn worked(queues: &BTreeSet<zirbana_resolver::Work>, streams: &BTreeSet<zirbana_resolver::Work>, senders: &BTreeSet<Owner>) -> (Vec<Row>, Vec<String>) {
+    let rows = [(queues, Category::Queue), (streams, Category::Stream)].into_iter().flat_map(|(work, category)| {
+        work.iter().map(move |zirbana_resolver::Work { name, home }| {
+            let home = match home {
+                zirbana_resolver::Home::Here(retention) => Home::Here(*retention.as_ref()),
+                zirbana_resolver::Home::There(app) => Home::There { receiver: app.name.to_string() },
+            };
+            Row { name: zirbana_resolver::spelled(name, category), stream: category == Category::Stream, home }
+        })
     });
     (rows.collect(), senders.iter().map(|sender| zirbana_resolver::spelled(sender, Category::RelationalDatabase)).collect())
 }

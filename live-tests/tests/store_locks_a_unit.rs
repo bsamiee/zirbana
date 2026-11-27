@@ -23,10 +23,12 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
-use zirbana_store::{Holder, Kept, Store, StoreError, Unit, checked, listed, locked, object, opened, r2, reached, released, sealed};
+use zirbana_store::{Holder, Kept, Store, StoreError, Unit, checked, listed, locked, object, opened, r2, reached, released, sealed, unlocked};
 use zirbana_types::{Name, Refusal};
 
 use crate::support::built;
+
+// --- [ERRORS] --------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
 enum Untried {
@@ -34,12 +36,16 @@ enum Untried {
     Unset { name: &'static str, source: VarError },
     #[error("`{object}` answered {status} to its removal and is left in the bucket")]
     Left { object: String, status: StatusCode },
-    #[error("Doppler answered {status} to `{method} {path}`: {body}")]
-    Doppler { method: Method, path: String, status: StatusCode, body: String },
+    #[error("of two runs at once both took the lock")]
+    Doubled,
+    #[error("`{method} {url}` answered {status}: {body}")]
+    Answered { method: Method, url: String, status: StatusCode, body: String },
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error(transparent)]
     Refused(#[from] Refusal),
+    #[error(transparent)]
+    Version(#[from] semver::Error),
     #[error(transparent)]
     Request(#[from] hyper_util::client::legacy::Error),
     #[error(transparent)]
@@ -50,11 +56,15 @@ enum Untried {
     Io(#[from] io::Error),
 }
 
+// --- [MODELS] --------------------------------------------------------------------------
+
 struct Own {
     bucket: Bucket,
     key: Credentials,
     client: Client<HttpsConnector<HttpConnector>, String>,
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[expect(clippy::disallowed_methods, reason = "A vendor's credential reaches a trial through the variables its secret stores hold, which no argument of a test carries")]
 fn variable(name: &'static str) -> Result<String, Untried> { std::env::var(name).map_err(|source| Untried::Unset { name, source }) }
@@ -65,12 +75,39 @@ fn own(endpoint: &str, bucket: String, region: String, key: Credentials) -> Resu
     Ok(Own { bucket, key, client })
 }
 
+fn state(backend: &Name) -> Result<Own, Untried> {
+    let key = Credentials::new(variable("R2_ACCESS_KEY_ID")?, variable("R2_SECRET_ACCESS_KEY")?);
+    own(&variable("R2_ENDPOINT")?, format!("{backend}-state"), "auto".to_owned(), key)
+}
+
 async fn sent<'action, A>(own: &Own, action: A) -> Result<(StatusCode, Bytes), Untried>
 where A: S3Action<'action> {
     let request = Request::builder().method(A::METHOD.to_str()).uri(action.sign(Duration::from_secs(60)).as_str()).body(String::new())?;
     let answer = own.client.request(request).await?;
     let status = answer.status();
     Ok((status, answer.into_body().collect().await?.to_bytes()))
+}
+
+async fn cloudflare(method: Method, path: &str, body: String) -> Result<(), Untried> {
+    const API: &str = "https://api.cloudflare.com/client/v4";
+    let token = variable("CLOUDFLARE_API_TOKEN")?;
+    let client = Client::builder(TokioExecutor::new()).build::<_, String>(HttpsConnectorBuilder::new().with_native_roots()?.https_only().enable_http1().build());
+    let url = format!("{API}{path}");
+    let request = Request::builder().method(method.clone()).uri(&url).header("authorization", format!("Bearer {token}")).header("content-type", "application/json");
+    let answer = client.request(request.body(body)?).await?;
+    let status = answer.status();
+    let text = String::from_utf8_lossy(&answer.into_body().collect().await?.to_bytes()).into_owned();
+    status.is_success().ok_or_else(|| Untried::Answered { method, url, status, body: text })
+}
+
+async fn made(own: &Own) -> Result<(), Untried> {
+    let path = format!("/accounts/{}/r2/buckets", variable("CLOUDFLARE_ACCOUNT_ID")?);
+    cloudflare(Method::POST, &path, json!({ "name": own.bucket.name() }).to_string()).await
+}
+
+async fn unmade(own: &Own) -> Result<(), Untried> {
+    let path = format!("/accounts/{}/r2/buckets/{}", variable("CLOUDFLARE_ACCOUNT_ID")?, own.bucket.name());
+    cloudflare(Method::DELETE, &path, String::new()).await
 }
 
 async fn removed(store: &Store, own: &Own, backend: &Name) -> Result<(), Untried> {
@@ -81,10 +118,10 @@ async fn removed(store: &Store, own: &Own, backend: &Name) -> Result<(), Untried
     Ok(())
 }
 
-fn backend() -> Result<Name, Refusal> { Name::try_new(format!("trial-{}", hex::encode(UnwrapErr(SysRng).random::<[u8; 6]>()))) }
+fn backend() -> Result<Name, Refusal> { Name::try_new(format!("zirbana-trial-{}", hex::encode(UnwrapErr(SysRng).random::<[u8; 6]>()))) }
 
-fn run(user: &str) -> Holder {
-    Holder { user: user.to_owned(), host: "zirbana-trial".to_owned(), engine: env!("CARGO_PKG_VERSION").to_owned(), command: "zirbana apply production".to_owned(), started: Timestamp::now() }
+fn run(user: &str) -> Result<Holder, semver::Error> {
+    Ok(Holder { user: user.to_owned(), host: "zirbana-trial".to_owned(), engine: env!("CARGO_PKG_VERSION").parse()?, command: "zirbana apply production".to_owned(), started: Timestamp::now() })
 }
 
 #[tokio::test]
@@ -92,15 +129,16 @@ async fn on_r2_two_runs_at_once_hold_one_lock_and_each_object_sits_sealed_to_the
     const SEALED: &[u8] = b"age-encryption.org/v1\n";
     const CREDENTIALS: &[u8] = br#"{"instances":{"postgres":{"secrets":{"password":"q8Lr2VxT0bNw5KcZ7mYa3HdJ9sFe1GuP"}}}}"#;
     const STATE: &[u8] = br#"{"version":4,"terraform_version":"1.13.10","serial":1,"resources":[]}"#;
-    let (name, token) = (variable("R2_BUCKET")?, SecretString::from(variable("CLOUDFLARE_API_TOKEN")?));
-    let own = own(&variable("R2_ENDPOINT")?, name.clone(), "auto".to_owned(), Credentials::new(variable("R2_ACCESS_KEY_ID")?, variable("R2_SECRET_ACCESS_KEY")?))?;
-    let (store, backend, unit) = (r2(&name, &token).await?, backend()?, Unit::Environment(Name::try_new("production")?));
-    let (ann, bob, carl, root) = (run("ann"), run("bob"), run("carl"), Identity::generate());
+    let (backend, token) = (backend()?, SecretString::from(variable("CLOUDFLARE_API_TOKEN")?));
+    let own = state(&backend)?;
+    made(&own).await?;
+    let (store, unit) = (r2(backend.clone(), &token).await?, Unit::Environment(Name::try_new("production")?));
+    let (ann, bob, carl, root) = (run("ann")?, run("bob")?, run("carl")?, Identity::generate());
     let [credentials, state, lock] = [Kept::Credentials, Kept::State, Kept::Lock].map(|kept| object(&backend, &unit, kept));
     let ran = async {
-        checked(&store, &backend).await?;
-        let raced = tokio::join!(locked(&store, &backend, &unit, &ann), locked(&store, &backend, &unit, &bob));
-        let late = locked(&store, &backend, &unit, &carl).await;
+        checked(&store).await?;
+        let raced = tokio::join!(locked(&store, unit.clone(), &ann), locked(&store, unit.clone(), &bob));
+        let late = locked(&store, unit.clone(), &carl).await;
         sealed(&store, &credentials, &root, CREDENTIALS).await?;
         sealed(&store, &state, &root, STATE).await?;
         let (_, at_rest) = sent(&own, own.bucket.get_object(Some(&own.key), &credentials)).await?;
@@ -108,30 +146,38 @@ async fn on_r2_two_runs_at_once_hold_one_lock_and_each_object_sits_sealed_to_the
         let foreign = opened(&store, &credentials, &Identity::generate()).await;
         let unwritten = opened(&store, &object(&backend, &unit, Kept::History(Timestamp::now())), &root).await?;
         let held = listed(&store, &format!("{backend}/{unit}/")).await?;
-        released(&store, &backend, &unit).await?;
-        let again = locked(&store, &backend, &unit, &carl).await;
-        released(&store, &backend, &unit).await?;
+        let (winner, refused) = match raced {
+            (Ok(holding), lost @ Err(_)) => (holding, (&ann, lost)),
+            (lost @ Err(_), Ok(holding)) => (holding, (&bob, lost)),
+            (Ok(one), Ok(other)) => {
+                released(&store, one).await?;
+                released(&store, other).await?;
+                return Err::<_, Untried>(Untried::Doubled);
+            }
+            (Err(one), Err(_)) => return Err(one.into()),
+        };
+        let unheld = unlocked(&store, unit.clone()).await?;
+        let next = locked(&store, unit.clone(), &carl).await?;
+        let outdated = released(&store, winner).await;
+        released(&store, next).await?;
         let left = listed(&store, &format!("{backend}/")).await?;
-        Ok::<_, Untried>((raced, late, at_rest, read, foreign, unwritten, held, again, left))
+        Ok((refused, late, at_rest, read, foreign, unwritten, held, unheld, outdated, left))
     }
     .await;
     let cleaned = removed(&store, &own, &backend).await;
-    let ((raced, late, at_rest, read, foreign, unwritten, held, again, left), ()) = (ran?, cleaned?);
+    let unbucketed = unmade(&own).await;
+    let (((winner, refused), late, at_rest, read, foreign, unwritten, held, unheld, outdated, left), (), ()) = (ran?, cleaned?, unbucketed?);
 
-    let split = match &raced {
-        (Ok(()), Err(refused)) => Some((&ann, refused)),
-        (Err(refused), Ok(())) => Some((&bob, refused)),
-        (Ok(()), Ok(())) | (Err(_), Err(_)) => None,
-    };
-    let named = |winner: &Holder, refused: &StoreError| matches!(refused, StoreError::Held { backend: of, unit: locked, holder } if *of == backend && *locked == unit && **holder == *winner);
-    assert_matches!(split, Some((winner, refused)) if named(winner, refused), "of two runs at once one holds the lock and the other is refused naming it: {raced:?}");
-    assert_matches!((split, &late), (Some((winner, _)), Err(refused)) if named(winner, refused), "a third run refused naming the same holder: {late:?}");
+    let named = |answer: &StoreError| matches!(answer, StoreError::Held { backend: of, unit: locked, holder } if *of == backend && *locked == unit && **holder == *winner);
+    assert_matches!(&refused, Err(answer) if named(answer), "of two runs at once one holds the lock and the other is refused naming it: {refused:?}");
+    assert_matches!(&late, Err(answer) if named(answer), "a third run refused naming the same holder: {late:?}");
     assert!(at_rest.starts_with(SEALED) && !at_rest.windows(CREDENTIALS.len()).any(|window| window == CREDENTIALS), "the bucket holds the credentials sealed, never their text");
     assert_eq!(read, [Some(CREDENTIALS.to_vec()), Some(STATE.to_vec())], "each object opened by the root key it was sealed to");
     assert_matches!(&foreign, Err(StoreError::Sealed { object, source: _ }) if *object == credentials, "an object another key sealed is refused, never read");
     assert_eq!(unwritten, None, "an object no run wrote reads as none");
     assert_eq!(held, [credentials.clone(), lock, state.clone()], "a listing by prefix names each object of the unit in key order");
-    assert_matches!(again, Ok(()), "a released lock is taken by the next run");
+    assert_eq!(unheld.as_ref(), Some(winner), "an unlock removes the lock it read and names its holder");
+    assert_matches!(&outdated, Err(StoreError::Changed { backend: of, unit: changed }) if *of == backend && *changed == unit, "a release under a lock another run took since is refused and leaves it: {outdated:?}");
     assert_eq!(left, [credentials, state], "a release removes the lock, and the check removes its probe");
     Ok(())
 }
@@ -142,8 +188,9 @@ async fn on_b2_the_store_is_refused_by_name_and_nothing_is_written() -> Result<(
     let region = endpoint.split('.').nth(1).ok_or_else(|| io::Error::other(format!("`{endpoint}` names no region as `s3.<region>.backblazeb2.com`")))?.to_owned();
     let key = Credentials::new(variable("BACKBLAZE_ACCESS_KEY_ID")?, variable("BACKBLAZE_SECRET_ACCESS_KEY")?);
     let own = own(&endpoint, name.clone(), region, key.clone())?;
-    let (store, backend, unit) = (reached(own.bucket.clone(), key)?, backend()?, Unit::Account);
-    let ran = async { Ok::<_, Untried>((checked(&store, &backend).await, locked(&store, &backend, &unit, &run("ann")).await, listed(&store, &format!("{backend}/")).await?)) }.await;
+    let backend = backend()?;
+    let store = reached(backend.clone(), own.bucket.clone(), key)?;
+    let ran = async { Ok::<_, Untried>((checked(&store).await, locked(&store, Unit::Account, &run("ann")?).await, listed(&store, &format!("{backend}/")).await?)) }.await;
     let cleaned = removed(&store, &own, &backend).await;
     let ((check, lock, left), ()) = (ran?, cleaned?);
 
@@ -156,57 +203,60 @@ async fn on_b2_the_store_is_refused_by_name_and_nothing_is_written() -> Result<(
 #[tokio::test]
 async fn a_named_plan_checks_its_store_on_r2_and_refuses_one_the_token_does_not_reach() -> Result<(), Untried> {
     const API: &str = "https://api.doppler.com/v3";
-    let (doppler, token, bucket) = (variable("DOPPLER_TOKEN")?, variable("CLOUDFLARE_API_TOKEN")?, variable("R2_BUCKET")?);
+    let (doppler, token, backend) = (variable("DOPPLER_TOKEN")?, variable("CLOUDFLARE_API_TOKEN")?, backend()?);
+    let own = state(&backend)?;
     let client = Client::builder(TokioExecutor::new()).build::<_, String>(HttpsConnectorBuilder::new().with_native_roots()?.https_only().enable_http1().build());
     let called = async |method: Method, path: &str, body: Value| {
-        let request = Request::builder().method(method.clone()).uri(format!("{API}{path}")).header("authorization", format!("Bearer {doppler}")).header("content-type", "application/json");
+        let url = format!("{API}{path}");
+        let request = Request::builder().method(method.clone()).uri(&url).header("authorization", format!("Bearer {doppler}")).header("content-type", "application/json");
         let answer = client.request(request.body(body.to_string())?).await?;
         let status = answer.status();
         let text = String::from_utf8_lossy(&answer.into_body().collect().await?.to_bytes()).into_owned();
-        if status == StatusCode::OK { Ok::<(), Untried>(()) } else { Err(Untried::Doppler { method, path: path.to_owned(), status, body: text }) }
+        if status == StatusCode::OK { Ok::<(), Untried>(()) } else { Err(Untried::Answered { method, url, status, body: text }) }
     };
-    let (project, absent) = (format!("zirbana-trial-{}", hex::encode(UnwrapErr(SysRng).random::<[u8; 6]>())), format!("{bucket}-absent"));
     let engine = built("zirbana", &["--package", "zirbana-cli"], []).await?;
     let root = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
-    let written = async |folder: &str, store: &str| {
-        let definition = format!(
-            concat!(
-                r#"export default {{ schema: "{version}", backend: "tools", "#,
-                r#"account: {{ secrets: {{ "doppler.project": {{ name: "{project}" }} }}, store: {{ "cloudflare.r2": {{ bucket: "{store}" }} }} }}, "#,
-                r#"environments: [{{ id: "environment:production", machines: [{{ id: "machine:web", capacity: {{ ssh: {{ host: "203.0.113.7" }} }} }}], "#,
-                r#"containers: [{{ id: "container:search", image: "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6" }}] }}] }};"#,
-            ),
-            version = env!("CARGO_PKG_VERSION"),
-            project = project,
-            store = store,
-        );
-        let folder = root.path().join(folder);
-        fs_err::tokio::create_dir_all(&folder).await?;
-        fs_err::tokio::write(folder.join("backend.ts"), definition).await?;
-        io::Result::Ok(folder)
-    };
-    let (held, unreached) = (written("held", &bucket).await?, written("unreached", &absent).await?);
+    let definition = format!(
+        concat!(
+            r#"export default {{ schema: "{version}", backend: "{backend}", "#,
+            r#"network: "tailscale.tailnet", forms: ["doppler.project", "cloudflare.r2"], "#,
+            r#"environments: [{{ id: "environment:production", machines: [{{ id: "machine:web", capacity: {{ ssh: {{ host: "203.0.113.7" }} }} }}], "#,
+            r#"containers: [{{ id: "container:search", image: "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6" }}] }}] }};"#,
+        ),
+        version = env!("CARGO_PKG_VERSION"),
+        backend = backend,
+    );
+    fs_err::tokio::write(root.path().join("backend.ts"), definition).await?;
     let planned = async |folder: &Path| {
         let output = Command::new(engine.as_std_path()).args(["plan", "production"]).current_dir(folder).env("DOPPLER_TOKEN", &doppler).env_remove("ZIRBANA_LOG").stdin(Stdio::null()).output().await?;
         let (stdout, stderr) = (String::from_utf8_lossy(&output.stdout).into_owned(), String::from_utf8_lossy(&output.stderr).into_owned());
         tokio::io::stdout().write_all(format!("zirbana plan production ended with {}\n--- stdout\n{stdout}--- stderr\n{stderr}---\n", output.status).as_bytes()).await?;
         io::Result::Ok((output.status.code(), stdout, stderr))
     };
-    called(Method::POST, "/projects", json!({ "name": project })).await?;
+    called(Method::POST, "/projects", json!({ "name": backend.to_string() })).await?;
     let ran = async {
-        called(Method::POST, &format!("/environments?project={project}"), json!({ "name": "production", "slug": "production" })).await?;
+        called(Method::POST, &format!("/environments?project={backend}"), json!({ "name": "production", "slug": "production" })).await?;
         let key = Identity::generate().to_string();
-        let secrets = json!({ "ZIRBANA_ROOT_KEY": key.expose_secret(), "CLOUDFLARE_API_TOKEN": token, "ZIRBANA_MACHINE_WEB_KEY": "-----BEGIN OPENSSH PRIVATE KEY-----" });
-        called(Method::POST, "/configs/config/secrets", json!({ "project": project, "config": "production", "secrets": secrets })).await?;
-        Ok::<_, Untried>((planned(&held).await?, planned(&unreached).await?))
+        let secrets = json!({
+            "ZIRBANA_ROOT_KEY": key.expose_secret(),
+            "TAILSCALE_API_KEY": "tskey-api-trial",
+            "CLOUDFLARE_API_TOKEN": token,
+            "ZIRBANA_MACHINE_WEB_KEY": "-----BEGIN OPENSSH PRIVATE KEY-----",
+        });
+        called(Method::POST, "/configs/config/secrets", json!({ "project": backend.to_string(), "config": "production", "secrets": secrets })).await?;
+        let refused = planned(root.path()).await?;
+        made(&own).await?;
+        let holding = planned(root.path()).await;
+        let unbucketed = unmade(&own).await;
+        Ok::<_, Untried>((refused, holding?, unbucketed?))
     }
     .await;
-    let deleted = called(Method::DELETE, "/projects/project", json!({ "project": project })).await;
-    let ((holding, refused), ()) = (ran?, deleted?);
+    let deleted = called(Method::DELETE, "/projects/project", json!({ "project": backend.to_string() })).await;
+    let ((refused, holding, ()), ()) = (ran?, deleted?);
 
-    assert_eq!(holding, (Some(0), "container search: on web\n".to_owned(), String::new()), "a store that holds a lock is planned past");
     let (status, stdout, stderr) = refused;
-    let named = format!("error: `{absent}` answered 404 Not Found to `PUT tools/check`");
-    assert_eq!((status, stdout, stderr.starts_with(&named)), (Some(65), String::new(), true), "a store the token does not reach is refused by name: {stderr}");
+    assert_eq!((status, stdout), (Some(65), String::new()), "a store whose bucket the token does not reach is refused as data: {stderr}");
+    assert!(stderr.starts_with(&format!("error: `{backend}-state` answered 404 Not Found to `PUT {backend}/check`")), "a store whose bucket the token does not reach is refused by name: {stderr}");
+    assert_eq!(holding, (Some(0), "container search: on web\n".to_owned(), String::new()), "a store that holds a lock is planned past");
     Ok(())
 }

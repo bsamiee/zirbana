@@ -24,7 +24,7 @@ use zirbana_drivers::procedure::ShareError;
 use zirbana_executor::applied;
 use zirbana_planner::docker::{HeldError, PartError, Project, network, part, planned, project, published};
 use zirbana_planner::share::{Bound, Server, Step, Wanted};
-use zirbana_store::{Asked, Holds, Part, Record, StoreError, drawn, ported, shared, updated};
+use zirbana_store::{Holds, Part, Record, StoreError, drawn, ported, shared, updated};
 use zirbana_types::{Category, Generated, Name, Os, Owner, Refusal};
 
 #[derive(Debug, thiserror::Error)]
@@ -79,12 +79,18 @@ async fn cleared(docker: &Docker, backend: &Name) -> Result<(), Unstarted> {
 }
 
 fn passwords(record: &Record, instance: &Name) -> BTreeMap<String, SecretString> {
-    record.instances.get(instance).into_iter().flat_map(|held| held.shares.values()).flat_map(|share| share.secrets.iter().map(|(role, text)| (role.clone(), text.clone()))).collect()
+    let shares = record.instances.get(instance).into_iter().flat_map(|held| &held.shares);
+    let roles = shares.flat_map(|(spelling, share)| match share {
+        zirbana_store::Share::Login { password } => vec![(spelling.clone(), password.clone())],
+        zirbana_store::Share::Migrated { password, migrator } => vec![(spelling.clone(), password.clone()), (zirbana_planner::share::migrator(spelling), migrator.clone())],
+        zirbana_store::Share::Key { id: _, secret: _ } => Vec::new(),
+    });
+    roles.collect()
 }
 
 fn address<'record>(record: &'record Record, instance: &Name) -> Result<Address<'record>, Unstarted> {
     let held = record.instances.get(instance).ok_or_else(|| io::Error::other("no record of the instance"))?;
-    let port = |port: u16| held.ports.get(&port).copied().ok_or_else(|| io::Error::other(format!("no port kept for {port}")));
+    let port = |port: u16| NonZero::new(port).and_then(|container| held.ports.get(&container)).map(|loopback| loopback.get()).ok_or_else(|| io::Error::other(format!("no port kept for {port}")));
     let password = held.secrets.get(&Generated::Password).ok_or_else(|| io::Error::other("no password kept"))?;
     Ok(Address { server: port(5432)?, pooler: port(6432)?, password })
 }
@@ -153,9 +159,9 @@ async fn begun(backend: &str, asks: &[(&'static str, Holds)]) -> Result<Started,
         let drawn = drawn(record, &[Part { instance: owned.clone(), volume: &volume, secrets: read }], &names, UnwrapErr(SysRng)).map_err(StoreError::Lost)?;
         let secrets = drawn.instances.get(&owned).map(|drew| &drew.secrets).ok_or_else(|| io::Error::other("the store drew no record of the instance"))?;
         let Machine { server, pooler } = machine(category, member, &owned, secrets).ok_or_else(|| io::Error::other("the store drew no secret the member reads"))?;
-        let ports = [Some(server.port), pooler.map(|pooler| pooler.port)].into_iter().flatten().map(|port| (&owned, port.get())).collect::<Vec<_>>();
-        let asked = asks.iter().map(|(spelling, holds)| Asked { spelling, holds: *holds }).collect::<Vec<_>>();
-        Ok(shared(&ported(&drawn, ports, &publishing)?.0, &owned, &asked, UnwrapErr(SysRng)))
+        let ports = [Some(server.port), pooler.map(|pooler| pooler.port)].into_iter().flatten().map(|port| (&owned, port)).collect::<Vec<_>>();
+        let asked = asks.iter().map(|(spelling, holds)| (*spelling, *holds));
+        Ok(shared(&ported(&drawn, ports, &publishing)?.0, &owned, asked, UnwrapErr(SysRng)))
     })
     .await?;
     let kept = record.instances.get(&instance).ok_or_else(|| io::Error::other("the store kept no record of the instance"))?;

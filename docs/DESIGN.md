@@ -626,7 +626,7 @@ A category's form for one instance follows one order, most specific winning:
 - A form value under `on` moves one instance: `place(postgres, { on: neon.postgres() })` puts one at its vendor, and `forms` keeps every other
 - A `place` row whose `on` names machines holds its instance self-hosted on them, whatever `forms` states for its category
 - A category takes its form from these values alone and never from which vendors a definition names elsewhere
-- Two forms of one category in one `forms` list are two of one category, which the resolver refuses for the backend and an environment alike
+- Two forms of one category in one `forms` list are two of one category, which the resolver refuses for the backend and an environment alike when it places an environment
 - Two members of one category in `members` are refused alike
 - A form value under `on` outside its thing's category is refused at check, naming the row and the form
 - Hosted forms ignore `scheduling`, and every self-hosted member has a form for each value of it
@@ -3950,7 +3950,8 @@ Planning probes the state bucket's conditional write before any lock rests on it
 Each unit has one lock, taken in the bucket form by a `PUT` under `If-None-Match: *`:
 - Lock object holds its holder's user, host, engine version, command, and start time as JSON, with no expiry
 - Expiring locks free themselves under a long apply, so no lock expires
-- Holders release a lock by a plain `DELETE`, since SeaweedFS and R2 refuse a stale `If-Match` on `DELETE` with 412 and a holder needs no compare
+- Holders release a lock by a `DELETE` under `If-Match` of the `ETag` its write returned, which SeaweedFS and R2 refuse with 412 once stale
+- Runs whose lock was removed and claimed again leave the next holder's in place and exit 75, naming the unit
 - Runs meeting another's lock are refused naming its holder and `zirbana unlock <unit>`, exiting 75
 - Locks released between a refused write and its read are claimed again
 - `zirbana unlock <unit>` removes a crashed run's lock and prints the holder it removed

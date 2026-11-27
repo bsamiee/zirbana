@@ -99,7 +99,7 @@ async fn twice<T>(case: &Case<'_>, reach: impl AsyncFn(&Case<'_>, &Record, &Mach
             let drawn = drawn(record, &[Part { instance: owned.clone(), volume: &volume, secrets: read }], &names, UnwrapErr(SysRng)).map_err(StoreError::Lost)?;
             let secrets = drawn.instances.get(&owned).map(|drew| &drew.secrets).ok_or_else(|| io::Error::other("the store drew no record of the instance"))?;
             let Machine { server, pooler } = machine(category, member, &owned, secrets).ok_or_else(|| io::Error::other("the store drew no secret the member reads"))?;
-            let ports = [Some(server.port), pooler.map(|pooler| pooler.port)].into_iter().flatten().map(|port| (&owned, port.get())).collect::<Vec<_>>();
+            let ports = [Some(server.port), pooler.map(|pooler| pooler.port)].into_iter().flatten().map(|port| (&owned, port)).collect::<Vec<_>>();
             Ok(ported(&drawn, ports, &publishing)?.0)
         })
         .await?;
@@ -134,7 +134,7 @@ async fn twice<T>(case: &Case<'_>, reach: impl AsyncFn(&Case<'_>, &Record, &Mach
         }
         for port in record.instances.values().flat_map(|instance| instance.ports.values()) {
             let deadline = Instant::now() + Duration::from_secs(20);
-            while let Err(taken) = TcpListener::bind((Ipv4Addr::LOCALHOST, *port)) {
+            while let Err(taken) = TcpListener::bind((Ipv4Addr::LOCALHOST, port.get())) {
                 (Instant::now() <= deadline).then_some(()).ok_or(taken)?;
                 time::sleep(Duration::from_millis(250)).await;
             }
@@ -200,7 +200,7 @@ fn steps_of(backend: &Name, instance: &str, pooled: bool) -> [Vec<String>; 2] {
 }
 
 fn port_of(record: &Record, instance: &Name, port: u16) -> io::Result<u16> {
-    record.instances.get(instance).and_then(|kept| kept.ports.get(&port)).copied().ok_or_else(|| io::Error::other(format!("no port kept for {port}")))
+    record.instances.get(instance).and_then(|kept| kept.ports.get(&NonZero::new(port)?)).map(|loopback| loopback.get()).ok_or_else(|| io::Error::other(format!("no port kept for {port}")))
 }
 
 #[tokio::test]

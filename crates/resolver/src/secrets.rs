@@ -1,46 +1,52 @@
 use core::iter;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use heck::AsShoutySnakeCase;
-use zirbana_document::{App, Bucket, Capacity, Document, Environment, Network, Setting, Zone, variable};
+use zirbana_document::{Bucket, Capacity, Document, Environment, Network, ROOT_KEY, Setting, Zone, machine_key, variable};
 use zirbana_providers::{backblaze, cloudflare, digitalocean, tailscale};
 use zirbana_types::{Owner, Secret, Subject, Vendor};
 
-use crate::{Form, Placement};
+use crate::instances::Form;
+use crate::placement::Placement;
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[must_use]
 pub fn secrets(document: &Document, environment: &Environment, placement: &Placement) -> BTreeMap<Secret, Subject> {
-    let bucket = |bucket: &Bucket| match bucket {
-        Bucket::Backblaze(_) => backblaze::CREDENTIAL,
-        Bucket::Cloudflare(_) => cloudflare::CREDENTIAL,
+    let credential = |vendor: &Vendor| match vendor {
+        Vendor::Cloudflare => Some(Secret::Credential(cloudflare::CREDENTIAL)),
+        Vendor::Doppler => None,
     };
-    let running = |app: &&App| placement.processes.iter().any(|run| run.process.app == app.id);
-    let settings = document.apps.iter().filter(running).flat_map(|app| {
+    let zone = |Zone::Cloudflare(zone): &Zone| (Secret::Credential(cloudflare::CREDENTIAL), Subject::from(&zone.id));
+    let with_machines = document.environments.iter().any(|held| !held.machines.is_empty());
+    let network = document.network.iter().map(|Network::Tailscale| Secret::Credential(tailscale::CREDENTIAL));
+    let state = document.forms.iter().filter_map(credential).chain(iter::once(Secret::Named(ROOT_KEY.into()))).filter(|_| with_machines);
+    let backend = iter::chain(network, state).map(|secret| (secret, Subject::Backend));
+    let running = placement.processes.iter().map(|run| &run.process.app).collect::<BTreeSet<_>>();
+    let settings = document.apps.iter().filter(|app| running.contains(&app.id)).flat_map(|app| {
         app.settings
             .iter()
             .filter(|(_, setting)| matches!(setting, Setting::Secret))
             .map(|(key, _)| (Secret::Named(variable(key)), Subject::Owner(Owner::App { app: app.id.clone(), key: key.clone() })))
     });
-    let network = document.network.iter().map(|Network::Tailscale| (Secret::Credential(tailscale::CREDENTIAL), Subject::Backend));
-    let zones = iter::chain(&environment.zone, environment.routes.iter().filter_map(|route| route.zone.as_ref()));
-    let zones = zones.map(|Zone::Cloudflare(zone)| (Secret::Credential(cloudflare::CREDENTIAL), Subject::from(&zone.id)));
-    let credentials = document.forms.iter().filter(|_| !environment.machines.is_empty()).filter_map(|form| match form {
-        Vendor::Cloudflare => Some(Secret::Credential(cloudflare::CREDENTIAL)),
-        Vendor::Doppler => None,
+    let machines = environment.machines.iter().map(|machine| {
+        let secret = match &machine.capacity {
+            Capacity::Ssh(_) => Secret::Named(machine_key(&machine.id)),
+            Capacity::Digitalocean(_) => Secret::Credential(digitalocean::CREDENTIAL),
+        };
+        (secret, Subject::from(&machine.id))
     });
-    let root = (!environment.machines.is_empty()).then(|| Secret::Named("ZIRBANA_ROOT_KEY".into()));
-    let state = iter::chain(root, credentials).map(|secret| (secret, Subject::Backend));
-    let backend = network.chain(zones).chain(state);
-    let machines = environment.machines.iter().map(|machine| match &machine.capacity {
-        Capacity::Ssh(_) => (Secret::Named(format!("ZIRBANA_MACHINE_{}_KEY", AsShoutySnakeCase(machine.id.name.as_ref()))), Subject::from(&machine.id)),
-        Capacity::Digitalocean(_) => (Secret::Credential(digitalocean::CREDENTIAL), Subject::from(&machine.id)),
+    let backup = environment.backup.iter().map(|bucket| match bucket {
+        Bucket::Backblaze(_) => Secret::Credential(backblaze::CREDENTIAL),
+        Bucket::Cloudflare(_) => Secret::Credential(cloudflare::CREDENTIAL),
     });
-    let forms = placement.resources.instances.iter().filter_map(|instance| match instance.placed.form {
-        Form::Vendor(Vendor::Cloudflare) => Some(cloudflare::CREDENTIAL),
-        Form::Vendor(Vendor::Doppler) | Form::Machine { member: _, on: _, keep: _ } => None,
+    let hosted = placement.resources.instances.iter().filter_map(|instance| match &instance.placed.form {
+        Form::Vendor(vendor) => credential(vendor),
+        Form::Machine { member: _, on: _, keep: _ } => None,
     });
-    let vendored = environment.backup.iter().map(bucket).chain(forms).map(|credential| (Secret::Credential(credential), Subject::from(&environment.id)));
-    settings.chain(backend).chain(machines).chain(vendored).fold(BTreeMap::new(), |mut wanted, (secret, reader)| {
+    let vendored = iter::chain(backup, hosted).map(|secret| (secret, Subject::from(&environment.id)));
+    let routed = environment.routes.iter().filter_map(|route| route.zone.as_ref()).map(zone);
+    let read = iter::chain(backend, settings).chain(environment.zone.iter().map(zone)).chain(machines).chain(vendored).chain(routed);
+    read.fold(BTreeMap::new(), |mut wanted, (secret, reader)| {
         wanted.entry(secret).or_insert(reader);
         wanted
     })

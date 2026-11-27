@@ -1,0 +1,160 @@
+use core::num::NonZero;
+use std::collections::BTreeSet;
+
+use nonempty_collections::{NEVec, nebts};
+use rstest::rstest;
+use zirbana_catalog::Member;
+use zirbana_document::Move;
+use zirbana_resolver::{Form, Instance, Keep, Placed, Placement, placed};
+use zirbana_types::{By, Category, Field, Id, Kind, Name, Owner, Refusal, Restart, Start, Subject, Vendor};
+
+use crate::document::{assert_refusals, checked, thing};
+
+// --- [ERRORS] --------------------------------------------------------------------------
+
+#[derive(Debug, thiserror::Error)]
+enum Failure {
+    #[error(transparent)]
+    Shape(#[from] serde_path_to_error::Error<serde_json::Error>),
+    #[error(transparent)]
+    Refused(#[from] Refusal),
+}
+
+// --- [CONSTANTS] -----------------------------------------------------------------------
+
+const ONE: &str = r#","machines":[{"id":"machine:web","capacity":{"ssh":{"host":"203.0.113.7"}}}]"#;
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn document(apps: &[String], fields: &str) -> String {
+    format!(
+        r#"{{"schema":"<version>","backend":"studio","network":"tailscale.tailnet","forms":["cloudflare.r2"],"apps":[{}],"environments":[{{"id":"environment:production"{fields}}}]}}"#,
+        apps.join(",")
+    )
+}
+
+fn app(name: &str, fields: &str) -> String { format!(r#"{{"id":"app:{name}","source":{{"node":{{"folder":"./apps/{name}"}}}}{fields}}}"#) }
+
+fn planned(text: &str) -> Result<Result<Vec<Placement>, NEVec<Refusal>>, serde_path_to_error::Error<serde_json::Error>> {
+    checked(text).map(|checked| checked.and_then(|document| document.environments.iter().map(|environment| placed(&document, environment)).collect()))
+}
+
+fn instances(text: &str) -> Result<Result<Vec<Instance<Placed>>, NEVec<Refusal>>, Failure> {
+    Ok(planned(text)?.map(|placements| placements.into_iter().flat_map(|placement| placement.resources.instances).collect()))
+}
+
+fn machine(member: Member, on: &str) -> Result<Form, Refusal> { Ok(Form::Machine { member, on: Id { name: Name::try_new(on)? }, keep: Keep { start: Start::Boot, restart: Restart::Always, .. } }) }
+
+#[rstest]
+#[case::derived_where_none_is_stated("", &[(None, &["portfolio.db", "resize.db"][..])])]
+#[case::stated_with_no_serves_in_place_of_the_derived(r#","instances":[{"part":"postgres","id":"instance:main"}]"#, &[(Some("main"), &["portfolio.db", "resize.db"][..])])]
+#[case::second_beside_the_derived(r#","instances":[{"part":"postgres","id":"instance:own","serves":["app:resize"]}]"#, &[(None, &["portfolio.db"][..]), (Some("own"), &["resize.db"][..])])]
+#[case::second_beside_a_stated_first(
+    r#","instances":[{"part":"postgres","id":"instance:own","serves":["app:resize"]},{"part":"postgres","id":"instance:main"}]"#,
+    &[(Some("main"), &["portfolio.db"][..]), (Some("own"), &["resize.db"][..])]
+)]
+#[case::serving_an_app_of_another_members_share(
+    r#","instances":[{"part":"cache","id":"instance:sessions","serves":["app:portfolio"]}]"#,
+    &[(None, &["portfolio.db", "resize.db"][..]), (Some("sessions"), &[][..])]
+)]
+fn share_lands_on_the_instance_whose_serves_names_its_app_else_on_its_members_first(#[case] stated: &str, #[case] want: &[(Option<&str>, &[&str])]) -> Result<(), Failure> {
+    let needs = r#","needs":{"db":{"postgres":{}}}"#;
+    let text = document(&[app("portfolio", needs), app("resize", needs)], &format!("{ONE}{stated}"));
+    let held = |instance: Instance<Placed>| (instance.placed.id.map(|id| id.name.to_string()), instance.shares.iter().map(|share| share.owner.to_string()).collect::<BTreeSet<_>>());
+    let got = instances(&text)?.map(|found| found.into_iter().map(held).collect::<BTreeSet<_>>());
+    let want = want.iter().map(|&(id, owners)| (id.map(str::to_owned), owners.iter().map(|owner| (*owner).to_owned()).collect::<BTreeSet<_>>())).collect::<BTreeSet<_>>();
+    assert_eq!(got, Ok(want), "instances: {stated}");
+    Ok(())
+}
+
+#[rstest]
+#[case::second_stating_no_serves(
+    r#"{"part":"postgres","id":"instance:main"},{"part":"postgres","id":"instance:spare"}"#,
+    || Ok(vec![Refusal::Unhonored { subject: thing(Kind::Instance, "spare")?, field: Field::Serves, by: By::Second }])
+)]
+#[case::third_stating_no_serves(
+    r#"{"part":"postgres","id":"instance:main"},{"part":"postgres","id":"instance:spare"},{"part":"postgres","id":"instance:third"}"#,
+    || Ok(vec![
+        Refusal::Unhonored { subject: thing(Kind::Instance, "spare")?, field: Field::Serves, by: By::Second },
+        Refusal::Unhonored { subject: thing(Kind::Instance, "third")?, field: Field::Serves, by: By::Second },
+    ])
+)]
+#[case::first_stating_none_after_one_serving(r#"{"part":"postgres","id":"instance:own","serves":["app:portfolio"]},{"part":"postgres","id":"instance:main"}"#, || Ok(vec![]))]
+#[case::first_of_each_of_two_members(r#"{"part":"postgres","id":"instance:main"},{"part":"cache","id":"instance:sessions"}"#, || Ok(vec![]))]
+#[case::serving_a_named_queue(
+    r#"{"part":"postgres","id":"instance:jobs","serves":[{"queue":{"name":"uploads"}}]}"#,
+    || Ok(vec![Refusal::Unhonored { subject: thing(Kind::Instance, "jobs")?, field: Field::Serves, by: By::Homed }])
+)]
+#[case::two_serving_one_app(
+    r#"{"part":"postgres","id":"instance:one","serves":["app:portfolio"]},{"part":"postgres","id":"instance:two","serves":["app:portfolio"]}"#,
+    || {
+        let db = Subject::Owner(Owner::App { app: Id { name: Name::try_new("portfolio")? }, key: "db".parse()? });
+        Ok(vec![Refusal::Duplicate { subject: db, by: nebts![thing(Kind::Instance, "one")?, thing(Kind::Instance, "two")?] }])
+    }
+)]
+fn instance_whose_serves_places_no_share_alone_is_refused(#[case] stated: &str, #[case] want: fn() -> Result<Vec<Refusal>, Refusal>) -> Result<(), Failure> {
+    let needs = r#","needs":{"db":{"postgres":{}},"inbox":{"receive":{"queue":{"queue":{"name":"uploads"}}}}}"#;
+    let text = document(&[app("portfolio", needs)], &format!(r#"{ONE},"instances":[{stated}]"#));
+    assert_refusals(&text, planned, &want()?, stated);
+    Ok(())
+}
+
+#[rstest]
+#[case::held_at_the_catalogs_on_a_machine(r#""part":"postgres","id":"instance:main","major":19,"move":"logical""#, || {
+    let placed = Placed { id: Some(Id { name: Name::try_new("main")? }), form: machine(Member::Postgres, "web")?, major: NonZero::new(19), r#move: Some(Move::Logical) };
+    Ok(Instance { category: Category::RelationalDatabase, shares: Vec::new(), placed })
+})]
+#[case::taken_by_the_vendor_form_of_its_category(r#""part":"bucket","id":"instance:files","major":4"#, || {
+    let placed = Placed { id: Some(Id { name: Name::try_new("files")? }), form: Form::Vendor(Vendor::Cloudflare), major: NonZero::new(4), r#move: None };
+    Ok(Instance { category: Category::ObjectStorage, shares: Vec::new(), placed })
+})]
+fn instance_major_and_move_reach_the_form_that_serves_it(#[case] stated: &str, #[case] want: fn() -> Result<Instance<Placed>, Refusal>) -> Result<(), Failure> {
+    let text = document(&[], &format!(r#"{ONE},"instances":[{{{stated}}}]"#));
+    assert_eq!(instances(&text)?, Ok(vec![want()?]), "instance: {stated}");
+    Ok(())
+}
+
+#[rstest]
+#[case::raised_past_the_catalogs("postgres", 20, "")]
+#[case::lowered_under_the_catalogs("postgres", 18, "")]
+#[case::the_default_members_where_members_names_another("bucket", 4, r#","members":["rustfs"]"#)]
+fn instance_major_the_catalog_lacks_for_its_member_is_refused(#[case] part: &str, #[case] major: u16, #[case] members: &str) -> Result<(), Failure> {
+    let place = r#","place":[{"thing":"instance:main","on":"machine:web"}]"#;
+    let text = document(&[], &format!(r#"{ONE}{members},"instances":[{{"part":"{part}","id":"instance:main","major":{major}}}]{place}"#));
+    let want = [Refusal::Unhonored { subject: thing(Kind::Instance, "main")?, field: Field::Major, by: By::Catalog }];
+    assert_refusals(&text, planned, &want, &format!("major {major} of {part}{members}"));
+    Ok(())
+}
+
+#[rstest]
+#[case::its_category_requested(r#","needs":{"files":{"bucket":{}}}"#, "", &[Vendor::Cloudflare])]
+#[case::its_category_unrequested("", "", &[Vendor::Cloudflare])]
+#[case::a_place_row_holding_its_instance_on_a_machine(r#","needs":{"files":{"bucket":{}}}"#, r#","place":[{"thing":"bucket","on":"machine:web"}]"#, &[])]
+fn member_a_vendor_form_serves_in_place_of_is_refused_by_its_environment(#[case] needs: &str, #[case] place: &str, #[case] vendors: &[Vendor]) -> Result<(), Failure> {
+    let text = document(&[app("portfolio", needs)], &format!(r#"{ONE},"members":["rustfs"]{place}"#));
+    let dropped = vendors.iter().map(|vendor| Ok(Refusal::Unhonored { subject: thing(Kind::Environment, "production")?, field: Field::Members, by: By::Form(*vendor) }));
+    let want = dropped.collect::<Result<Vec<_>, Refusal>>()?;
+    assert_refusals(&text, planned, &want, &format!("{needs}{place}"));
+    Ok(())
+}
+
+#[rstest]
+#[case::a_cache_and_kept_data_sharing_one_port(
+    r#","needs":{"sessions":"cache","flags":"kv"}"#,
+    r#"{"thing":"cache","on":"machine:box"},{"thing":"kv","on":"machine:box"}"#,
+    &[(Category::Cache, Member::Valkey), (Category::KeyValue, Member::Valkey)]
+)]
+#[case::the_postgresql_a_stream_sits_on(r#","needs":{"events":{"stream":{}}}"#, r#"{"thing":"stream","on":"machine:box"}"#, &[(Category::RelationalDatabase, Member::Postgres)])]
+fn part_a_place_row_names_lands_on_its_machine_for_processes_on_another(#[case] needs: &str, #[case] rows: &str, #[case] want: &[(Category, Member)]) -> Result<(), Failure> {
+    const TWO: &str = r#","machines":[{"id":"machine:web","capacity":{"ssh":{"host":"203.0.113.7"}}},{"id":"machine:box","capacity":{"ssh":{"host":"203.0.113.8"}}}]"#;
+    let web = format!(r#"{needs},"processes":{{"web":{{}}}}"#);
+    let text = document(&[app("portfolio", &web)], &format!(r#"{TWO},"place":[{{"thing":{{"app":"app:portfolio","process":"web"}},"on":"machine:web"}},{rows}]"#));
+    let got = instances(&text)?.map(|found| {
+        let mut forms = found.into_iter().map(|instance| (instance.category, instance.placed.form)).collect::<Vec<_>>();
+        forms.sort_by_key(|(category, _)| *category);
+        forms
+    });
+    let want = want.iter().map(|(category, member)| Ok((*category, machine(*member, "box")?))).collect::<Result<Vec<_>, Refusal>>()?;
+    assert_eq!(got, Ok(want), "rows: {rows}");
+    Ok(())
+}

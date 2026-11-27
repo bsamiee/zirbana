@@ -1,4 +1,3 @@
-use core::iter;
 use std::collections::BTreeSet;
 
 use schemars::JsonSchema;
@@ -69,11 +68,9 @@ pub enum Bucket {
 
 pub(crate) fn broken<'document>(network: Option<Network>, forms: &[Vendor], environments: &'document [Environment]) -> impl Iterator<Item = Refusal> + use<'document> {
     let served = forms.iter().map(|form| category(*form)).collect::<BTreeSet<_>>();
-    let doubled = (served.len() < forms.len()).then_some(Refusal::Unhonored { subject: Subject::Backend, field: Field::Forms, by: By::Twice });
     let unmet = [network.is_none().then_some(By::NoNetwork), (!served.contains(&Some(Category::ObjectStorage))).then_some(By::NoStore)];
-    let lacking = environments.iter().filter(|environment| !environment.machines.is_empty()).flat_map(move |environment| {
+    environments.iter().filter(|environment| !environment.machines.is_empty()).flat_map(move |environment| {
         let subject = Subject::from(&environment.id);
         unmet.into_iter().flatten().map(move |by| Refusal::Unhonored { subject: subject.clone(), field: Field::Machines, by })
-    });
-    iter::chain(doubled, lacking)
+    })
 }

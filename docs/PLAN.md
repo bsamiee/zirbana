@@ -62,33 +62,33 @@ Before each slice:
 
 Phase [R]:
 
-| [INDEX] | [SLICE]             | [BUILDS]                                                                                  | [READS]               |
-| :-----: | :------------------ | :---------------------------------------------------------------------------------------- | :-------------------- |
-|  [01]   | Resolver slots      | Slots, placement from recorded values, `main` as a derived instance's name, derived moves | `shape-whole.md` 08   |
-|  [02]   | Derived placement   | Placement by stated resources and recorded state, replacing `Several` and `Copies`        | `growth.md` 03.1      |
-|  [03]   | Read-only role      | Role of its own behind `READ_URL`, every transaction read-only                            | `shape-whole.md` 02.7 |
-|  [04]   | Self-hosted secrets | Records in the state bucket sealed by age to each operator's key and CI's key             | `shape-whole.md` 03.1 |
+| [INDEX] | [SLICE]             | [BUILDS]                                                                                                        | [READS]               |
+| :-----: | :------------------ | :-------------------------------------------------------------------------------------------------------------- | :-------------------- |
+|  [01]   | Resolver slots      | Slots, placement from recorded values, `main` as a derived instance's name, derived moves                       | `shape-whole.md` 08   |
+|  [02]   | Derived placement   | Placement by each process's `memory` and `cpus` and recorded state, replacing `Several`, `Copies`, and `Choice` | `growth.md` 03.1      |
+|  [03]   | Read-only role      | Role of its own behind `READ_URL`, every transaction read-only                                                  | `shape-whole.md` 02.7 |
+|  [04]   | Self-hosted secrets | Records in the state bucket sealed by age to each operator's key and CI's key                                   | `shape-whole.md` 03.1 |
 
 ### [02.3]-[ONE_MACHINE]
 
 Phase [07]:
 
-| [INDEX] | [SLICE]            | [BUILDS]                                                                              | [READS]                   |
-| :-----: | :----------------- | :------------------------------------------------------------------------------------ | :------------------------ |
-|  [01]   | S4 Capacity        | Rented machine by `tofu` from Terraform JSON, owned machine by `ssh`, DNS records     | `phase-07-plan.md` 04.4   |
-|  [02]   | S5 Units and plan  | Units of a named environment, one plan over `tofu`, Docker, and supervisors           | `phase-07-plan.md` 04.5   |
-|  [03]   | Operational values | Each part's operating limit as a stated field or a value the engine derives           | `connection-bounds.md` 07 |
-|  [04]   | S18 Tailnet join   | Machines and their container subnets on the tailnet, its grants and SSH rules         | `phase-07-plan.md` 07     |
-|  [05]   | S19 Names          | CoreDNS per machine for `<instance>.part.internal` and `<process>.<app>.internal`     | `phase-07-plan.md` 07     |
-|  [06]   | S11 Machine parts  | Each member's machine form, shares through a forwarded channel, memory settings       | `phase-07-plan.md` 04.11  |
-|  [07]   | S12 Routes         | Traefik on every machine over every replica, DNS-01 certificates, records per machine | `phase-07-plan.md` 04.12  |
-|  [08]   | S14 Structure      | `structure` diffed and applied by pgschema, a change losing data only under `allow`   | `phase-07-plan.md` 04.14  |
-|  [09]   | S15 Backups        | pgBackRest archive and timed base backups, Valkey and SeaweedFS copies, restore       | `phase-07-plan.md` 04.15  |
-|  [10]   | S13 Release        | Start beside, gate, switch, drain, and stop per process, release record, `once` tasks | `phase-07-plan.md` 04.13  |
-|  [11]   | Image removal      | Old release images removed by `tend` from `keep.json` of the last five releases       | `phase-07-plan.md` 04.10  |
-|  [12]   | S16 Acts           | `logs`, `connect`, and `exec` on a machine, a part, an app, or a daemon by name       | `phase-07-plan.md` 04.16  |
-|  [13]   | S20 Moves          | Moves between machines: PostgreSQL by physical standby, Valkey by failover            | `phase-07-plan.md` 07     |
-|  [14]   | Build memory       | Live case of each base's peak build memory on the smallest machine                    | `phase-07-plan.md` 05.1   |
+| [INDEX] | [SLICE]            | [BUILDS]                                                                                                                                          | [READS]                   |
+| :-----: | :----------------- | :------------------------------------------------------------------------------------------------------------------------------------------------ | :------------------------ |
+|  [01]   | S4 Capacity        | Rented machine by `tofu` from Terraform JSON, owned machine by `ssh`, DNS records                                                                 | `phase-07-plan.md` 04.4   |
+|  [02]   | S5 Units and plan  | Units of a named environment, one plan over `tofu`, Docker, and supervisors                                                                       | `phase-07-plan.md` 04.5   |
+|  [03]   | Operational values | Each part's operating limit as a stated field or a value the engine derives                                                                       | `connection-bounds.md` 07 |
+|  [04]   | S18 Tailnet join   | Machines and their container subnets on the tailnet, its grants and SSH rules                                                                     | `phase-07-plan.md` 07     |
+|  [05]   | S19 Names          | CoreDNS per machine for `<instance>.part.internal` and `<process>.<app>.internal`                                                                 | `phase-07-plan.md` 07     |
+|  [06]   | S11 Machine parts  | Each member's machine form, shares through a forwarded channel, memory settings                                                                   | `phase-07-plan.md` 04.11  |
+|  [07]   | S12 Routes         | Traefik on every machine over every replica, DNS-01 certificates, records per machine                                                             | `phase-07-plan.md` 04.12  |
+|  [08]   | S14 Structure      | `structure` diffed and applied by pgschema, a change losing data only under `allow`                                                               | `phase-07-plan.md` 04.14  |
+|  [09]   | S15 Backups        | pgBackRest archive and timed base backups, Valkey and SeaweedFS copies, restore                                                                   | `phase-07-plan.md` 04.15  |
+|  [10]   | S13 Release        | Each process started with its `entry`, `memory`, and `cpus`, gated, switched, drained, and stopped, `once` tasks run at a release, release record | `phase-07-plan.md` 04.13  |
+|  [11]   | Image removal      | Old release images removed by `tend` from `keep.json` of the last five releases                                                                   | `phase-07-plan.md` 04.10  |
+|  [12]   | S16 Acts           | `logs`, `connect`, and `exec` on a machine, a part, an app, or a daemon by name                                                                   | `phase-07-plan.md` 04.16  |
+|  [13]   | S20 Moves          | Moves between machines: PostgreSQL by physical standby, Valkey by failover                                                                        | `phase-07-plan.md` 07     |
+|  [14]   | Build memory       | Live case of each base's peak build memory on the smallest machine                                                                                | `phase-07-plan.md` 05.1   |
 
 Before each slice:
 - [01] -> Phase [R] slice [01], trial [05], and `phase-07-plan.md` rows [new-6] and [new-7] written
@@ -342,24 +342,17 @@ Open work in built code that no owed slice holds: faults, untested behavior, unt
 
 ### [03.5]-[RESOLVER]
 
-- `crates/resolver/src/processes.rs` groups clashing addresses by hand: `repeated` of `types` drops an address one environment derives twice, since it reports a key only where two subjects state it
-- `crates/resolver/src/parts.rs` gives every part `Keep::default()`, so a self-hosted store stops within 10 s and a checkpoint can die mid-flush
-  - Fix: a stop limit per member from `catalog`; a writer's `Instance.keep.ready` is neither refused nor read over the member's own probe
-  - `local` returns `Resources<Option<Id<Machine>>, Member>`, where `Resources<(), Member>` holds that no machine exists there
-- `forms: ["cloudflare.r2"]` with `members: ["rustfs"]` drops `rustfs` with no refusal, and no case holds it
-  - Fix: refuse a stated member whose category resolves to a vendor form as `Unhonored` of `Field::Members` by `By::Form`
-- `processes` in `crates/resolver/src/processes.rs` drops `Process.entry`, `once`, `gpus`, `memory`, and `cpus`, and no code reads `entry`
-- `resolve` of an apps-only document has no case asserting the containers and daemons it gives
-- `crates/resolver/src/environment.rs` refuses any `'cluster'` environment whole, so no test holds the cluster step's refusals
+- `instances` in `crates/resolver/src/instances.rs` gives every part a keep with the default stop, so a self-hosted store stops within 10 s
+  - Fix: each unit of a member states its stop limit in `catalog`, which `part` of `crates/planner/src/docker.rs` reads
+- `placed` in `crates/resolver/src/placement.rs` refuses any `'cluster'` environment whole, so no test holds the cluster step's refusals
   - A daemon no `place` row places, an `ephemeral` or `expiring` lifetime, and a machine in two environments, each under `'cluster'`
   - Write their tests before phase [11]'s tests close
-- `landed` in `crates/resolver/src/parts.rs` puts every `kv()` request on one Valkey server; the design gives each request its own
-- `landing` and `landed_on` in `crates/resolver/src/lib.rs` refuse several machines or copies (`By::Several`, `By::Copies`); the design places them by capacity
-- `crates/resolver/src/rules.rs` lacks the refusals of a system daemon's `limits.files`
-- `crates/resolver/src/parts.rs` refuses `major` on a hosted form (`By::Form`), where the design admits it
-- `proxies` in `crates/resolver/src/processes.rs` places a proxy on machines a routed thing lands on alone, where the design places one on every machine
-- `collided` in `crates/resolver/src/parts.rs` refuses parts that share a member port, though each container holds an address of its own
-- `unhonored_by` in `crates/resolver/src/local.rs` refuses neither an ephemeral container whose `restart` is not `'never'` nor an `{ exec }` `within` under 1 ms
+- `landed` in `crates/resolver/src/instances.rs` puts every `kv()` request on one Valkey server; the design gives each request its own
+- `landing` and `landed_on` in `crates/resolver/src/placement.rs` refuse several machines or copies; the design places them by capacity
+- A vendor refusing a `major` it does not serve needs each vendor's list of majors in `providers`, which the hosted-forms slice states
+- `resolved` reads no `forms`, so a document with no environment and two forms of one category in the backend's `forms` is refused nowhere
+- `shares.rs` writes the literal `"postgres"` in `By::Member`, since `types` cannot name catalog's `Member` and it gives no text form
+- `tests/fixtures/environment-production` is refused by `placed`: three things have no `place` row over its two machines
 
 ### [03.6]-[CODEGEN]
 
@@ -388,17 +381,15 @@ Open work in built code that no owed slice holds: faults, untested behavior, unt
 
 ### [03.7]-[STORE]
 
-- `drawn` in `crates/store/src/record.rs` draws SeaweedFS's admin access key id from mixed-case `Alphanumeric`
-  - The admin key id is 32 uppercase letters and digits; fix: draw it from `A-Z0-9`, which `crates/drivers/src/procedure.rs` then reads
-- `released` in `crates/store/src/bucket.rs` deletes a unit's lock by a plain `DELETE`, so a run that lost its lock deletes the next holder's
-  - Fix: `DELETE` under `If-Match` of the `ETag` the lock's write returned; R2 and SeaweedFS answer a stale `If-Match` on `DELETE` with 412
-- `record::Instance.ports` is `BTreeMap<u16, u16>`, admitting 0, where `catalog` uses `NonZero<u16>`
-  - `Share.secrets` is keyed by `String`, where `Instance.secrets` is keyed by `Generated`
 - `structure_hash` in `crates/store/src/record.rs` and `crates/planner/src/share.rs` each write the same length-framed hash
-  - Fix: one function in `planner`, which `store` calls
-- `store/src/file.rs`, `drivers/src/fetch.rs`, and `drivers/src/supervisor.rs` each stage by `NamedTempFile` and `persist`
-  - Fix: one atomic write serves all three
-- `StoreError::Held` in `crates/store/src/file.rs` does not name `zirbana unlock <unit>`
+  - Fix: one public function of `crates/planner/src/share.rs`, which `crates/cli/src/commands/session/fixture.rs` calls; the store's leaves
+- `written` of `crates/store/src/file.rs` is the one atomic write, and three driver files still stage their own
+  - `crates/drivers/src/fetch.rs` renames a program and its receipt with no sync, so a crash can leave a receipt matching the pin beside unwritten bytes
+  - `crates/drivers/src/supervisor.rs` and `crates/drivers/src/docker/deadline.rs` write with no sync of the file or its folder
+- `unlocked` of `crates/store/src/bucket.rs` is the store half of `zirbana unlock <unit>`, and no command reads it
+- No code makes the state bucket `<backend>-state` at a first apply, and no run takes over a lock a finished CI run left
+- SeaweedFS's listing has not been read through `rusty-s3`'s parser against a real server; R2's has
+- `tests/fixtures/store-unstarted.json` holds a mixed-case admin access key id, a form `drawn` no longer makes
 
 ### [03.8]-[PLANNER]
 
@@ -504,15 +495,14 @@ Open work in built code that no owed slice holds: faults, untested behavior, unt
 
 ### [03.11]-[SECRET_STORE]
 
-- `secrets` in `crates/resolver/src/secrets.rs` lets an app's `secret()` named `rootKey` or `machine<Name>Key` take an engine key
-  - Its variable equals `ZIRBANA_ROOT_KEY` or `ZIRBANA_MACHINE_<NAME>_KEY`, both spelled inline, and the check in `document` looks inside one app
-  - Fix: `ROOT_KEY` and `machine_key` in `document` beside `variable`, and a check refusing a secret whose variable equals either
-- `secrets` writes the bucket-to-credential map twice, in `bucket` and in `forms`
-  - Fix: `impl From<&Bucket> for zirbana_types::Form` in `document`, one closure over it, read by `parts.rs` too
-- `secrets` accepts `backblaze.b2` in the backend's `forms` and asks its credential, where B2 is a form of a `backup` bucket alone
-  - `secrets` maps `Vendor::Backblaze` in `credentials`, and `tests/src/secrets.rs` holds `backblaze.b2` in two `forms` cases
+- `crates/cli/src/commands/plan.rs` holds an empty store where the backend states no `doppler.project()`, so every wanted secret is refused
+  - A bare definition with machines then never plans, where the design says it needs no secret vendor; phase [R] slice [04] builds that store
+- The design puts the state bucket's credential outside the secret store, and `plan.rs` reads the Cloudflare token from the held secrets
+- The vendor-to-credential map of `crates/resolver/src/secrets.rs` is vendor data, which `providers` could state beside `category`
 - `Plan::Placed` has no test as JSON: `plan production --json` in `crates/cli/tests/plan.rs` asserts the token refusal alone
   - Fix: `live-tests/tests/plan_reads_the_secret_store.rs` also runs `plan production --json` with every secret held, asserting whole stderr
+- `live-tests/tests/plan_reads_the_secret_store.rs` fails: it stores a made-up Cloudflare token, and `plan` checks the store with any held token
+  - Fix: a real token and a reachable `<backend>-state` bucket, as the plan case of `store_locks_a_unit.rs` holds
 
 ### [03.12]-[WORKER]
 
@@ -541,7 +531,7 @@ Open work in built code that no owed slice holds: faults, untested behavior, unt
   - `io::Error` is fabricated in `planner/src/guest.rs`, `supervisor.rs` twice, and `supervisor/systemd.rs`
   - Fix: one enum per crate in its `error.rs`, forwarding variants gone, the exit map of `crates/cli/src/main.rs` shrunk with it
 - `#[error]` strings call `fmt::from_fn` closures where `thiserror`'s `#[error(fmt = <path>)]` calls a function with the fields
-  - `types/src/refusal.rs`, `store/src/file.rs`, `cli/src/main.rs` twice, `planner/src/docker.rs`, `xtask/src/lib.rs`
+  - `types/src/refusal.rs`, `cli/src/main.rs` twice, `planner/src/docker.rs`, `xtask/src/lib.rs`
 
 ### [03.14]-[DECLARING_PACKAGES]
 
@@ -563,9 +553,6 @@ Open work in built code that no owed slice holds: faults, untested behavior, unt
 
 ### [03.15]-[TESTS]
 
-- `tests/fixtures/environment-production` gives `instance:jobs` a `serves` naming queue `uploads`, which resolution refuses by `By::Homed`
-  - A queue's home is its receiving app's database; `tests/src/placement.rs` strips that entry from the golden by `.replace`
-  - Fix: drop the queue from the golden, and give the placement test a fixture document of its own
 - `crates/cli/tests/emit.rs` sets `ZIRBANA_JOBS_URL` to database `/queue`, where a queue's home is its receiving app's database
 - `crates/codegen/tests/builders.rs`, `xtask/tests/check.rs`, and `mod tests` of `xtask/src/main.rs` sit outside `tests/src`
   - Fix: `builders.rs` into `tests/src/builders.rs`, and `execute` into the xtask library with its tests in `tests/src/xtask.rs`
@@ -582,12 +569,7 @@ Open work in built code that no owed slice holds: faults, untested behavior, unt
   - A case whose wanted text equals a thrown message holds either way; fix: return the status and tell a throw from a return
 - `portfolio` in `tests/src/resources.rs` takes each need's properties from `interface(category)`, the code under test
   - Fix: spell each category's properties in the test, and give `portfolio/server.ts` cases for a wrong `store` literal and `Process` fields
-- `tests/src/store.rs` holds no case that `drawn` draws nothing from the random source for secrets already held
-  - Fix: compare the source after `drawn` of a full record against a control generator, as the refusal case does
 - `structure_hash` has no case moving bytes across the boundary between two files' contents, only from a name into its file
-- `ported` in `crates/store/src/record.rs` keeps its listeners bound until every port is drawn, and no case holds it
-- `every_container_resolves_alike_on_a_mac_and_on_linux` in `tests/src/resolver.rs` holds for a constant resolver
-  - Fix: check each case against an expected placement built from the decisions
 - `request_is_identified_by_its_owner` in `tests/src/catalog.rs` calls no catalog or resolver code; fix: move it beside the identity tests
 - `tests/src/catalog.rs` filters property inputs by `.prop_filter`, where generated inputs build only valid values
 - `planned_sync` in `tests/src/supervisor.rs` filters `Status::Unloaded` out, so no case hands `plan` an unloaded unit inside the loaded map
@@ -632,8 +614,6 @@ Open work in built code that no owed slice holds: faults, untested behavior, unt
   - Every manual rule under systemd, refusals of `status` and `unit_status` past one row, reordered unit lines, a missing final newline
   - `RenewalError::Time`, renamed deadline-file keys, a null at `command[2]`, coerced `env` numbers, `limits.cpus` of 0 or a fraction
 - `tests/src/lib.rs` enables no `adt_const_params`, so the `id` helper of `tests/src/environments.rs` parses identity text where a kind parameter would type it
-- `formed` of `tests/src/secrets.rs` holds a form's credential only in an environment with no machines, since R2's credential is the backend's own there
-- `live-tests/tests/plan_reads_the_secret_store.rs` was rewritten for a document whose `forms` holds R2 and has not run since
 
 ### [03.16]-[LIVE_CASES]
 
