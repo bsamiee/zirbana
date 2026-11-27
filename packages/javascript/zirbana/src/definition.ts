@@ -64,8 +64,12 @@ const ended = (): void => {
 
 const { promise: thrown, reject: threw } = Promise.withResolvers<never>();
 process.on('uncaughtException', threw);
+process.on('unhandledRejection', (reason) => {
+    say(reason);
+    process.exitCode = 1;
+});
 const reports = await Promise.race([run(process.env['ZIRBANA_OUTDIR'], process.argv.slice(1).at(-1)), thrown]).catch((error: unknown) => [error]);
 reports.forEach(say);
 if (reports.length > 0) process.exitCode = 1;
 process.off('uncaughtException', threw).on('uncaughtException', say);
-process.nextTick(ended);
+setImmediate(ended);

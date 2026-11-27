@@ -543,6 +543,7 @@ Each runner:
 - Node's runner waits until no stream handle holds a pending write, the definition's own handle on descriptor 2 included
 - It then writes its report to descriptor 2 and exits
 - Throws after the definition evaluated keep the run's status, and timers or handles the definition leaves hold no run open
+- Rejection the definition leaves unhandled is reported and fails the run with status 1, as plain Node ends on one
 - Reports it in Python as `python backend.py` does, through `sys.excepthook` from the writer's first frame
 - Reports it in Node as `console.error` prints the error
 - Node drops pending pipe writes on `process.exit` and on an uncaught throw, and its own report of one stops at 64 KiB on a macOS pipe

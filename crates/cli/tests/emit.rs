@@ -239,6 +239,11 @@ fn runner_the_launcher_names_runs_a_definition_with_no_package_above_it() -> Res
     ExitCode::Config,
     &["a writes end", "broke after its own writes", FAILED],
 )]
+#[case::leaving_a_rejection_unhandled_beside_its_document(
+    &[("backend.ts", r#"Promise.reject(new Error("rejected beside its document")); export default { schema: "<version>", backend: "tools" };"#)],
+    ExitCode::Config,
+    &["rejected beside its document", FAILED],
+)]
 #[case::exiting_with_its_own_status_after_its_document(
     &[("backend.ts", r#"export default { schema: "<version>", backend: "tools" }; process.exitCode = 3;"#)],
     ExitCode::Config,
