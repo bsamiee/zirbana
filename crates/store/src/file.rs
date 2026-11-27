@@ -9,14 +9,10 @@ use zirbana_types::{Name, read};
 
 use crate::{Record, StoreError};
 
-// --- [CONSTANTS] -----------------------------------------------------------------------
-
-const STORE: &str = "store";
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[must_use]
-pub fn files(folder: &Path, backend: &Name) -> [PathBuf; 2] { ["json", "lock"].map(|extension| folder.join(STORE).join(format!("{backend}.{extension}"))) }
+pub fn files(store: &Path, backend: &Name) -> [PathBuf; 2] { ["json", "lock"].map(|extension| store.join(format!("{backend}.{extension}"))) }
 
 pub fn written<R>(file: &Path, mode: Permissions, mut source: R) -> io::Result<()>
 where R: Read {
@@ -31,9 +27,9 @@ where R: Read {
     fs_err::File::open(folder)?.sync_all()
 }
 
-pub async fn updated<F>(folder: &Path, backend: &Name, change: F) -> Result<Record, StoreError>
+pub async fn updated<F>(store: &Path, backend: &Name, change: F) -> Result<Record, StoreError>
 where F: FnOnce(&Record) -> Result<Record, StoreError> + Send + 'static {
-    let (store, [file, lock]) = (folder.join(STORE), files(folder, backend));
+    let (store, [file, lock]) = (store.to_owned(), files(store, backend));
     let kept = task::spawn_blocking(move || {
         created(&store)?;
         let held = fs_err::OpenOptions::new().write(true).create(true).truncate(false).open(lock)?;

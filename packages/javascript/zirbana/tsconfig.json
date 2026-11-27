@@ -1,19 +1,19 @@
 {
   "compilerOptions": {
-    "strict": true,
-    "exactOptionalPropertyTypes": true,
     "composite": true,
+    "isolatedDeclarations": true,
     "rootDir": "src",
     "outDir": "dist",
     "module": "nodenext",
     "types": ["node"],
-    "resolveJsonModule": true,
     "rewriteRelativeImportExtensions": true,
     "erasableSyntaxOnly": true,
     "verbatimModuleSyntax": true,
+    "exactOptionalPropertyTypes": true,
+    "noUncheckedIndexedAccess": true,
+    "noPropertyAccessFromIndexSignature": true,
     "noFallthroughCasesInSwitch": true,
     "noImplicitOverride": true,
-    "noPropertyAccessFromIndexSignature": true
-  },
-  "include": ["src"]
+    "noUnusedLocals": true
+  }
 }

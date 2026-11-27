@@ -11,7 +11,7 @@ use zirbana_planner::PlanError;
 use zirbana_planner::docker::deadline::Record;
 use zirbana_planner::docker::{HELPER, Label};
 use zirbana_planner::supervisor::{files, prefixed, tend, timer};
-use zirbana_planner::tend::{Held, Observed, Snapshot, Sweep, Trim, renewing, swept, trimmed};
+use zirbana_planner::tend::{Entry, Held, Observed, Sweep, Trim, renewing, swept, trimmed};
 use zirbana_resolver::{Resources, resolved};
 use zirbana_types::{Lifetime, Name, Os, Refusal, Scope};
 
@@ -286,10 +286,10 @@ fn own_timer_log_past_the_default_limit_is_rotated_and_kept_while_its_list_names
 #[test]
 fn snapshot_repository_whose_walked_folder_is_gone_is_removed_and_a_staging_one_goes_once_older_than_the_previous_sweep() {
     const PREVIOUS: u64 = 1_795_520_700;
-    let staged = |seconds: u64| Snapshot::Staging { modified: SystemTime::UNIX_EPOCH + Duration::from_secs(seconds) };
+    let staged = |seconds: u64| Entry::Staging { modified: SystemTime::UNIX_EPOCH + Duration::from_secs(seconds) };
     let snapshots = BTreeMap::from([
-        ("5f1d3c9a2b7e4f60a8c1d2e3f405162738495a6b7c8d9e0f1a2b3c4d5e6f7081".to_owned(), Snapshot::Standing),
-        ("a8c1d2e3f405162738495a6b7c8d9e0f1a2b3c4d5e6f70815f1d3c9a2b7e4f60".to_owned(), Snapshot::Gone),
+        ("5f1d3c9a2b7e4f60a8c1d2e3f405162738495a6b7c8d9e0f1a2b3c4d5e6f7081".to_owned(), Entry::Standing),
+        ("a8c1d2e3f405162738495a6b7c8d9e0f1a2b3c4d5e6f70815f1d3c9a2b7e4f60".to_owned(), Entry::Gone),
         (".tmpLeft".to_owned(), staged(PREVIOUS - 1)),
         (".tmpAtThePreviousSweep".to_owned(), staged(PREVIOUS)),
         (".tmpBuilding".to_owned(), staged(PREVIOUS + 600)),

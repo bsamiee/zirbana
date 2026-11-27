@@ -18,9 +18,9 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::runtime::{Builder, Runtime};
 use tokio::time::Instant;
-use zirbana_drivers::DriverError;
-use zirbana_drivers::docker::guest::{carried, locked, observed, prepared};
+use zirbana_drivers::docker::guest::{carried, observed, prepared};
 use zirbana_drivers::docker::{Docker, reached};
+use zirbana_drivers::{DriverError, locked};
 use zirbana_planner::docker::access::RELEASE;
 use zirbana_planner::docker::guest::{Guest, NAME, file, guest};
 use zirbana_planner::folder::{Own, kept};
@@ -208,7 +208,7 @@ fn two_engine_starts_at_once_take_the_engine_s_lock_in_turn_and_leave_one_guest_
     let (runtime, home, began, script) = begun()?;
     let (path, written, sizes) = (OsStr::new(PATH), engine_file(&script), sized());
     let start = async || {
-        let lock = locked(home.0.path()).await?;
+        let lock = locked(kept(Scope::User, home.0.path(), Own::GuestLock)).await?;
         let entered = Instant::now();
         let needed = guest(&sizes, home.0.path(), observed(home.0.path(), path).await?.as_deref(), true)?;
         if let Some(changing) = &needed {

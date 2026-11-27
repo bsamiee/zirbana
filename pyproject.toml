@@ -1,5 +1,16 @@
 [tool.uv.workspace]
 members = ["packages/python/zirbana"]
 
+[tool.ty.src]
+include = ["packages/python/zirbana", "tests/fixtures"]
+
+[tool.ty.terminal]
+error-on-warning = true
+
+[tool.pyright]
+include = ["tests/fixtures/**/resources.py", "tests/fixtures/portfolio/server.py"]
+typeCheckingMode = "strict"
+reportUnnecessaryTypeIgnoreComment = "error"
+
 [tool.tombi.files]
 exclude = ["live-tests/tests/engine_binary_arrives/uv/pyproject.toml"] # A template the trial fills, holding `{version}` where a version stands

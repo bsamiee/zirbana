@@ -8,11 +8,12 @@ use nutype::nutype;
 use schemars::JsonSchema;
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, Error as _, MapAccess, Unexpected, Visitor};
-use serde::{Deserialize, Deserializer};
+use serde::ser::SerializeMap as _;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_with::de::DeserializeAsWrap;
-use serde_with::{DeserializeFromStr, serde_as};
+use serde_with::{DeserializeFromStr, SerializeDisplay, serde_as};
 
-use crate::{Duration, ExternallyTagged, Refusal, Role, Rule, Tagged, Text};
+use crate::{Duration, ExternallyTagged, Refusal, Role, Rule, Tagged, Text, read};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -118,7 +119,7 @@ fn routed(path: &str) -> Result<(), Refusal> {
     (path.starts_with('/') && !path.chars().any(|character| character.is_whitespace() || character.is_control()) && whole()).ok_or_else(|| Refusal::Value { rule: Rule::Path, found: path.to_owned() })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, JsonSchema)]
 #[schemars(description = "Where an HTTP probe asks, written as a path with an optional port before it: `'/health'`, `':9100/metrics'`.")]
 #[schemars(with = "String")]
 pub struct Http {
@@ -144,6 +145,14 @@ impl FromStr for Http {
             Ok(path) => Ok(Self { port, path }),
             Err(_) => Err(refused()),
         }
+    }
+}
+
+impl fmt::Display for Http {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { port, path } = self;
+        port.iter().try_for_each(|port| write!(f, ":{port}"))?;
+        f.write_str(path.as_ref())
     }
 }
 
@@ -198,6 +207,37 @@ pub enum Ready {
 impl Ready {
     #[must_use]
     pub const fn within() -> Duration { Duration::from_secs(const { NonZero::new(60).unwrap() }) }
+}
+
+impl FromStr for Ready {
+    type Err = serde_path_to_error::Error<serde_json::Error>;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let tagged = read::<DeserializeAsWrap<Self, ExternallyTagged<Self>>>(s.as_bytes())?;
+        Ok(tagged.into_inner())
+    }
+}
+
+impl Serialize for Ready {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where S: Serializer {
+        fn probed<S, V>(serializer: S, key: &'static str, value: &V, within: &Duration) -> Result<S::Ok, S::Error>
+        where
+            S: Serializer,
+            V: Serialize,
+        {
+            let mut map = serializer.serialize_map(Some(2))?;
+            map.serialize_entry(key, value)?;
+            map.serialize_entry("within", &format_args!("{within}"))?;
+            map.end()
+        }
+        match self {
+            Self::Notify => serializer.serialize_str("notify"),
+            Self::Http(HttpProbe { http, within }) => probed(serializer, "http", http, within),
+            Self::Tcp(TcpProbe { tcp, within }) => probed(serializer, "tcp", tcp, within),
+            Self::Exec(ExecProbe { exec, within }) => probed(serializer, "exec", exec, within),
+        }
+    }
 }
 
 #[derive(Default, Deserialize)]

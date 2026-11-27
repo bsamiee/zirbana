@@ -9,7 +9,6 @@ use futures::future::{self, OptionFuture};
 use nonempty_collections::NEVec;
 use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
-use tokio::task;
 use validated::Validated;
 use zirbana_planner::docker::access::{SCRIPT, SCRIPT_SHA256};
 use zirbana_planner::docker::guest::{Guest, LISTED, steps};
@@ -21,17 +20,6 @@ use crate::fetch::{Packed, client, installed};
 use crate::{DriverError, ssh};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub async fn locked(home: &Path) -> Result<fs_err::File, DriverError> {
-    let (lima, lock) = (kept(Scope::User, home, Own::In(Subfolder::Lima)), kept(Scope::User, home, Own::GuestLock));
-    let held = task::spawn_blocking(move || -> io::Result<fs_err::File> {
-        fs_err::create_dir_all(lima)?;
-        let file = fs_err::File::create(lock)?;
-        file.lock()?;
-        Ok(file)
-    });
-    Ok(held.await.map_err(io::Error::from)??)
-}
 
 pub async fn observed(home: &Path, path: &OsStr) -> Result<Option<Vec<u8>>, DriverError> {
     for own in [Own::Limactl, Own::Guest] {

@@ -33,6 +33,7 @@ fn ran(definition: &str, command: &[&str], variables: &[(&str, &str)]) -> io::Re
         .env("HOME", home.path())
         .env_remove("ZIRBANA_LOG")
         .env_remove(zirbana_providers::doppler::TOKEN)
+        .env_remove(zirbana_providers::cloudflare::TOKEN)
         .env_remove(zirbana_types::DOCKER_AUTH_CONFIG)
         .envs(variables.iter().copied())
         .output()?;
@@ -65,24 +66,37 @@ fn a_document_the_resolver_refuses_ends_the_command_before_it_reaches_this_compu
 }
 
 #[rstest]
+#[case::plan_of_a_named_environment_with_no_token_of_its_state_bucket(
+    &["plan", "production"],
+    &[],
+    Ok(ExitCode::Config),
+    "error: `CLOUDFLARE_API_TOKEN` is unset, where it reaches `tools-state`, the bucket of the backend's stored state\n"
+)]
 #[case::plan_of_a_named_environment_with_no_token_of_its_secret_store(
     &["plan", "production"],
+    &[("CLOUDFLARE_API_TOKEN", "zirbana-trial-token")],
     Ok(ExitCode::Config),
     "error: `DOPPLER_TOKEN` is unset, where it reads the config `production` of Doppler's project `tools`\n"
 )]
 #[case::apply_of_a_named_environment(
     &["apply", "production"],
+    &[],
     Ok(ExitCode::Unavailable),
     "error: `apply` of `production` needs the driver of its machines, which this engine does not hold yet: `plan production` prints where each thing runs\n"
 )]
-#[case::plan_of_an_absent_environment(&["plan", "staging"], Ok(ExitCode::Usage), "error: the definition holds no environment `staging`, where it holds `local`, `production`\n")]
-#[case::apply_of_an_absent_environment(&["apply", "staging"], Ok(ExitCode::Usage), "error: the definition holds no environment `staging`, where it holds `local`, `production`\n")]
+#[case::plan_of_an_absent_environment(&["plan", "staging"], &[], Ok(ExitCode::Usage), "error: the definition holds no environment `staging`, where it holds `local`, `production`\n")]
+#[case::apply_of_an_absent_environment(&["apply", "staging"], &[], Ok(ExitCode::Usage), "error: the definition holds no environment `staging`, where it holds `local`, `production`\n")]
 fn an_environment_other_than_local_is_refused_naming_what_it_lacks_and_changes_nothing(
     #[case] command: &[&str],
+    #[case] variables: &[(&str, &str)],
     #[case] status: Result<ExitCode, TryFromExitStatusError>,
     #[case] stderr: &str,
 ) -> io::Result<()> {
-    assert_eq!(ran(PLACED, command, &[])?, (status, stderr.to_owned(), String::new(), Vec::new()), "{command:?}: nothing printed as a plan and nothing made under the engine's home");
+    assert_eq!(
+        ran(PLACED, command, variables)?,
+        (status, stderr.to_owned(), String::new(), Vec::new()),
+        "{command:?} {variables:?}: nothing printed as a plan and nothing made under the engine's home"
+    );
     Ok(())
 }
 

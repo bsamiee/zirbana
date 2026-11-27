@@ -103,7 +103,7 @@ impl Serialize for Plan {
 pub struct Local<C = Option<Steps>> {
     pub guest: Option<Guest>,
     pub restarted: Vec<String>,
-    pub install: Install,
+    pub install: Vec<Install>,
     pub containers: C,
     pub daemons: Vec<supervisor::Change>,
 }
@@ -179,7 +179,7 @@ impl fmt::Display for Copies<'_> {
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 enum Rows<'plan> {
-    Local { guest: Option<Act>, restarted: Vec<Row<'plan>>, engine: [Row<'plan>; 2], containers: Option<Vec<Row<'plan>>>, daemons: Vec<Row<'plan>> },
+    Local { guest: Option<Act>, restarted: Vec<Row<'plan>>, engine: Vec<Row<'plan>>, containers: Option<Vec<Row<'plan>>>, daemons: Vec<Row<'plan>> },
     Placed { placed: Vec<Row<'plan>>, routes: Vec<Row<'plan>> },
 }
 
@@ -229,10 +229,14 @@ pub fn unheld(wanted: BTreeMap<Secret, Subject>, held: &BTreeSet<String>, within
 
 fn rows<'local, C>(local: &'local Local<C>) -> Rows<'local>
 where for<'any> &'any C: Into<Option<&'any Steps>> {
-    let Local { guest, restarted, install: Install { version, differs, timer }, containers, daemons } = local;
+    let Local { guest, restarted, install, containers, daemons } = local;
     let row = |thing, name: &'local str, said| Row { thing, name: Cow::Borrowed(name), said };
-    let copied = if *differs { Act::Write } else { Act::Unchanged };
-    let engine = [row(Thing::Engine, version, Said::Change(copied)), row(Thing::Timer, &timer.name, Said::Change((&timer.act).into()))];
+    let engine = install.iter().flat_map(|Install { version, differs, timer }| {
+        let copied = if *differs { Act::Write } else { Act::Unchanged };
+        let copy = Row { thing: Thing::Engine, name: Cow::Owned(format!("{version} {}", timer.scope)), said: Said::Change(copied) };
+        [copy, row(Thing::Timer, &timer.name, Said::Change((&timer.act).into()))]
+    });
+    let engine = engine.collect();
     let guest = guest.as_ref().map(|guest| match guest {
         Guest::Made { running: _, edits: Some(_) } => Act::Restart,
         Guest::Made { running: true, edits: None } => Act::Unchanged,

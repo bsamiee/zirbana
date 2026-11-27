@@ -1,103 +1,82 @@
-import { type ChildProcessByStdio, spawn } from 'node:child_process';
-import type { Readable, Writable } from 'node:stream';
+import { spawn } from 'node:child_process';
 import type { Socket } from 'node:net';
 import { createInterface } from 'node:readline';
+import { type RelationalDatabase, type Request, relationalDatabase } from './generated/zirbana.ts';
 import { engine } from './platform.ts';
-import type { Request } from './generated/zirbana.ts';
 
-export interface RelationalDatabase {
-    readonly host: string;
-    readonly port: number;
-    readonly user: string;
-    readonly password: string;
-    readonly database: string;
-    readonly url: string;
-    readonly poolUrl: string;
-    readonly readUrl: string;
-    readonly tls: boolean;
-}
+// --- [TYPES] ---------------------------------------------------------------------------
 
-export type Fixed<Asked extends Request> = Asked extends { readonly postgres: unknown } ? RelationalDatabase : never;
+type Fixed<Asked extends Request> = Asked extends { readonly postgres: unknown } ? RelationalDatabase : never;
 
-export interface Options {
-    readonly instance?: 'shared' | 'own';
-}
+type Answer = { readonly id: number; readonly result: unknown } | { readonly id: number | null; readonly error: { readonly message: string } };
 
-interface Answer {
-    readonly id: number | null;
-    readonly result?: unknown;
-    readonly error?: { readonly message: string };
-}
+type Ask = (method: 'fixture' | 'release', params: object) => Promise<unknown>;
 
-interface Attached {
-    readonly child: ChildProcessByStdio<Writable, Readable, null>;
-    readonly waiting: Map<number, { resolve(value: unknown): void; reject(error: Error): void }>;
-    next: number;
-}
+// --- [SERVICES] ------------------------------------------------------------------------
 
-let attached: Promise<Attached> | undefined;
+let attached: Promise<Ask> | undefined;
 
-const attach = (): Promise<Attached> =>
-    (attached ??= new Promise((resolve, reject) => {
-        const found = engine();
-        if (found === undefined) return reject(new Error('zirbana: the platform package of this computer is not installed, and its engine starts fixtures'));
-        const child = spawn(found, ['session', 'attach'], { stdio: ['pipe', 'pipe', 'inherit'] });
-        const state: Attached = { child, waiting: new Map(), next: 1 };
-        const lines = createInterface({ input: child.stdout });
-        const output = child.stdout as unknown as Socket;
-        const waited = (): void => void (state.waiting.size === 0 ? output.unref() : output.ref());
-        let held = false;
-        lines.on('line', (line) => {
-            const answer = JSON.parse(line) as Answer;
-            if (!held) {
-                held = true;
-                waited();
-                return answer.error === undefined ? resolve(state) : reject(new Error(`zirbana: the session process refused its hold: ${answer.error.message}`));
-            }
-            const waiting = answer.id === null ? undefined : state.waiting.get(answer.id);
-            if (waiting === undefined) return;
-            state.waiting.delete(answer.id as number);
-            waited();
-            if (answer.error === undefined) waiting.resolve(answer.result);
-            else waiting.reject(new Error(`zirbana: ${answer.error.message}`));
-        });
-        child.on('error', reject);
-        child.on('exit', (status) => {
-            const ended = new Error(`zirbana: the engine child ended with status ${status}`);
-            if (!held) reject(ended);
-            for (const waiting of state.waiting.values()) waiting.reject(ended);
-            state.waiting.clear();
-        });
-        child.unref();
-        (child.stdin as unknown as Socket).unref();
-    }));
-
-const asked = async (method: string, params: object): Promise<unknown> => {
-    const state = await attach();
-    const id = state.next++;
-    const answered = new Promise((resolve, reject) => state.waiting.set(id, { resolve, reject }));
-    (state.child.stdout as unknown as Socket).ref();
-    state.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
-    return answered;
-};
-
-const relational = (values: Readonly<Record<string, string>>): RelationalDatabase => {
-    const value = (property: string): string => values[property] ?? '';
-    return {
-        host: value('HOST'),
-        port: Number(value('PORT')),
-        user: value('USER'),
-        password: value('PASSWORD'),
-        database: value('DATABASE'),
-        url: value('URL'),
-        poolUrl: value('POOL_URL'),
-        readUrl: value('READ_URL'),
-        tls: value('TLS') === 'true',
+const attach = (): Promise<Ask> => {
+    const binary = engine();
+    const child = spawn(binary, ['session', 'attach'], { stdio: ['pipe', 'pipe', 'inherit'] });
+    const hold = Promise.withResolvers<unknown>();
+    const waiting = new Map([[0, hold]]);
+    const settled = (id: number, settle: (answered: PromiseWithResolvers<unknown>) => void): void => {
+        const answered = waiting.get(id);
+        waiting.delete(id);
+        if (answered !== undefined) settle(answered);
+        if (waiting.size === 0) child.unref();
     };
+    const failed = (error: Error): void => {
+        for (const id of waiting.keys()) settled(id, ({ reject }) => reject(error));
+    };
+    let next = 1;
+    const ask: Ask = (method, params) => {
+        const id = next++;
+        const line = `${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`;
+        const answered = Promise.withResolvers<unknown>();
+        waiting.set(id, answered);
+        child.ref();
+        child.stdin.write(line, (error) => {
+            if (error) settled(id, ({ reject }) => reject(new Error(`zirbana: could not write ${method} to \`session attach\``, { cause: error })));
+        });
+        return answered.promise;
+    };
+    createInterface({ input: child.stdout }).on('line', (line) => {
+        const answer = JSON.parse(line) as Answer;
+        const settle =
+            'error' in answer
+                ? ({ reject }: PromiseWithResolvers<unknown>) => reject(new Error(`zirbana: ${answer.error.message}`))
+                : ({ resolve }: PromiseWithResolvers<unknown>) => resolve(answer.result);
+        for (const id of answer.id === null ? [...waiting.keys()] : [answer.id]) settled(id, settle);
+    });
+    child.on('error', (error) => failed(new Error(`zirbana: could not start ${binary}`, { cause: error })));
+    child.stdin.on('error', (error) => failed(new Error("zirbana: the engine's `session attach` closed its input", { cause: error })));
+    child.on('close', (status, signal) => {
+        attached = undefined;
+        failed(new Error(`zirbana: the engine's \`session attach\` ended with ${signal ?? `status ${status}`}`));
+    });
+    return hold.promise.then(() => {
+        (child.stdin as Partial<Pick<Socket, 'unref'>>).unref?.();
+        (child.stdout as unknown as Socket).unref();
+        return ask;
+    });
 };
 
-export const fixture = async <const Asked extends Request>(request: Asked, options: Options = {}): Promise<Fixed<Asked> & AsyncDisposable> => {
-    const { handle, values } = (await asked('fixture', { request, instance: options.instance ?? 'shared' })) as { handle: number; values: Record<string, string> };
-    const release = async (): Promise<void> => void (await asked('release', { handle }));
-    return Object.defineProperty(relational(values), Symbol.asyncDispose, { value: release }) as Fixed<Asked> & AsyncDisposable;
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+export const fixture = async <const Asked extends Request>(
+    request: Asked,
+    options: { readonly instance?: 'shared' | 'own' } = {},
+): Promise<Fixed<Asked> & AsyncDisposable> => {
+    const ask = await (attached ??= attach());
+    const answered = await ask('fixture', { request, instance: options.instance ?? 'shared' });
+    const { handle, values } = answered as { readonly handle: number; readonly values: Readonly<Record<string, string>> };
+    const release = async (): Promise<void> => void (await ask('release', { handle }));
+    try {
+        return Object.defineProperty(relationalDatabase(values), Symbol.asyncDispose, { value: release }) as Fixed<Asked> & AsyncDisposable;
+    } catch (refused) {
+        await release();
+        throw refused;
+    }
 };

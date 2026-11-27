@@ -21,7 +21,7 @@ export function r2(bucket: string): {
 export function r2(bucket?: string): "cloudflare.r2" | {
     readonly "cloudflare.r2": CloudflareR2;
 } {
-    return _kernel.written(bucket === undefined ? "cloudflare.r2" : { "cloudflare.r2": { bucket: bucket } });
+    return bucket === undefined ? "cloudflare.r2" : _kernel.written({ "cloudflare.r2": { bucket: bucket } });
 }
 
 /**
@@ -32,7 +32,7 @@ export function r2(bucket?: string): "cloudflare.r2" | {
 export function zone(domain: string): {
     readonly "cloudflare.zone": CloudflareZone;
 } {
-    return _kernel.written({ "cloudflare.zone": { id: _kernel.named("zone", domain, "zone") } });
+    return _kernel.written({ "cloudflare.zone": { id: _kernel.named("zone", domain, "cloudflare.zone", "domain") } });
 }
 
 export const cloudflare: { readonly r2: typeof r2; readonly zone: typeof zone } = { r2, zone };

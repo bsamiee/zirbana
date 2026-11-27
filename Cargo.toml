@@ -16,7 +16,6 @@ edition = "2024"
 [workspace.dependencies]
 # --- [MEMBERS]
 
-xtask = { path = "xtask" }
 zirbana-catalog = { path = "crates/catalog" }
 zirbana-codegen = { path = "crates/codegen" }
 zirbana-document = { path = "crates/document" }

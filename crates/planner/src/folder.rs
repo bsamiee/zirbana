@@ -16,6 +16,7 @@ pub enum Subfolder {
     Deadlines,
     Session,
     Fixture,
+    Store,
     Readings,
     Snapshots,
     Roots,
@@ -29,6 +30,7 @@ pub enum Subfolder {
 #[derive(Debug, Clone, Copy)]
 pub enum Own<'name> {
     Folder,
+    TendLock,
     In(Subfolder),
     Engine { version: &'name str },
     Environment { name: &'name str },
@@ -41,6 +43,7 @@ pub enum Own<'name> {
     Session { version: &'name str },
     SessionLock { version: &'name str },
     FixtureLock { instance: &'name str },
+    ProjectLock { project: &'name str },
     Reading { key: &'name str },
     Snapshot { key: &'name str },
     Root { root: &'name Path },
@@ -61,6 +64,7 @@ pub fn kept(scope: Scope, home: &Path, own: Own<'_>) -> PathBuf {
     let joined = |subfolder: Subfolder| folder.join(subfolder.to_string());
     match own {
         Own::Folder => folder,
+        Own::TendLock => folder.join("tend.lock"),
         Own::In(subfolder) => joined(subfolder),
         Own::Engine { version } => joined(Subfolder::Engine).join(version).join("zirbana"),
         Own::Environment { name } => joined(Subfolder::Daemons).join(format!("{name}.env")),
@@ -73,6 +77,7 @@ pub fn kept(scope: Scope, home: &Path, own: Own<'_>) -> PathBuf {
         Own::Session { version } => joined(Subfolder::Session).join(format!("{version}.sock")),
         Own::SessionLock { version } => joined(Subfolder::Session).join(format!("{version}.lock")),
         Own::FixtureLock { instance } => joined(Subfolder::Fixture).join(format!("{instance}.lock")),
+        Own::ProjectLock { project } => joined(Subfolder::Store).join(format!("{project}.lock")),
         Own::Reading { key } => joined(Subfolder::Readings).join(key),
         Own::Snapshot { key } => joined(Subfolder::Snapshots).join(key),
         Own::Root { root } => joined(Subfolder::Roots).join(hex::encode(&Hash::hash(root.as_os_str().as_encoded_bytes())[..6])),

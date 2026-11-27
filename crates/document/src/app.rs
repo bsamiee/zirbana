@@ -3,6 +3,7 @@ use core::num::NonZero;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
+use std::sync::LazyLock;
 
 use heck::AsShoutySnakeCase;
 use nonempty_collections::{NEBTreeSet, NonEmptyIterator as _, nebts};
@@ -423,6 +424,13 @@ pub fn folder(source: &Source) -> Option<&Path> {
         Source::Files(Files { folder, from: None }) => Some(Path::new(folder)),
         Source::Image(Image { reference: _ }) => None,
     }
+}
+
+pub fn processes(app: &App) -> impl Iterator<Item = (&Name, &Process)> {
+    #[expect(clippy::expect_used, reason = "`web` is one label of lowercase letters, which `Name` admits")]
+    static IMPLIED: LazyLock<(Name, Process)> = LazyLock::new(|| (Name::try_new("web").expect("a name"), Process { .. }));
+    let (web, implied) = &*IMPLIED;
+    iter::chain(app.processes.is_empty().then_some((web, implied)), &app.processes)
 }
 
 pub fn given(app: &App) -> impl Iterator<Item = (&Key, Category, zirbana_catalog::Member, Vec<(Property, String)>)> {

@@ -17,9 +17,6 @@ bindings = "bin"
 manifest-path = "../../../crates/cli/Cargo.toml"
 python-source = "python"
 
-[tool.uv]
-cache-keys = [{ file = "pyproject.toml" }, { file = "../../../Cargo.toml" }] # The workspace version, which maturin builds into the package's metadata and `version` reads
-
 [tool.pytest]
 strict = true # An unknown marker, an unregistered configuration key, and an `xfail` that passes each fail the run
 

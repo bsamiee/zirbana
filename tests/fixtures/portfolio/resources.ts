@@ -82,10 +82,10 @@ export interface Resources {
 }
 
 export const resources = (): Resources => {
-    const env = (globalThis as unknown as { process: { env: Record<string, string | undefined> } }).process.env;
+    const values = (globalThis as unknown as { process: { env: Record<string, string | undefined> } }).process.env;
     const refused: string[] = [];
     const read = (name: string): string | undefined => {
-        const value = env[name];
+        const value = values[name];
         if (value === undefined) refused.push(`${name} is not set`);
         return value;
     };

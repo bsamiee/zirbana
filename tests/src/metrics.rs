@@ -174,8 +174,8 @@ enum Crates {
     &[],
     &[DependencyKind::Normal, DependencyKind::Build, DependencyKind::Development]
 )]
-#[case::no_crate_but_tests_reaches_xtask(
-    Crates::MembersBut(&["xtask", "zirbana-tests"]),
+#[case::no_crate_reaches_xtask(
+    Crates::MembersBut(&["xtask"]),
     Crates::Named(&["xtask"]),
     &[],
     &[DependencyKind::Normal, DependencyKind::Build, DependencyKind::Development]

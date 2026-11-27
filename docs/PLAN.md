@@ -40,73 +40,22 @@ Phase [Q], whose `types`, `providers`, `catalog`, `document`, `resolver`, `store
 
 | [INDEX] | [SLICE]            | [REBUILDS]                                                                            | [READS]       |
 | :-----: | :----------------- | :------------------------------------------------------------------------------------ | :------------ |
-|  [04]   | Declaring packages | Hand-written kernel, runner, engine start, and fixture client of each language        | `audit.md` 02 |
-|  [05]   | `cli`              | Each command, the error type and host access apart from `main`                        | `audit.md` 03 |
 |  [06]   | Tests              | Test files outside `tests/src`, fixture folders by kind, behavior no case holds       | None          |
 |  [07]   | Live cases         | One binary of case modules, one fixtures folder, every case run against real systems  | None          |
 |  [08]   | Gate               | Worker's stable clippy, a JavaScript lint, pin bumps, update automation               | None          |
 |  [09]   | Second pass        | Each rebuilt crate read again whole, each fault found fixed by one writer per file    | None          |
 
 Before each slice:
-- [09] -> A reading of its files by a pair of outside readers with each claim checked against the code, as `audit.md` holds for [04] and [05]
-- [06] -> [05], whose test files it moves
-- [07] -> [05], whose behavior each case runs
-
-Faults [04] closes in `packages`, beside those `audit.md` section 02 holds:
-- `app` in the generated TypeScript builders attaches process references once the app is built
-  - Modules importing each other's app fail with `ReferenceError`
-- `Row` in `_kernel.py`, a plain `dict`, drops a process row's call site, so a refusal names no line of a process row in Python
-- `definition.py` reads `sys.argv[1]` unguarded, so no file named raises `IndexError`
-- `placed` in `definition.ts` takes a frame at line `0`, and `emit` then drops the whole map
-- `pytest` builds the maturin binary only to read `metadata.version` in `_kernel.py`
-  - Fix: `xtask` writes `_generated/_version.py`, and `cache-keys` on `../../../Cargo.toml` in `pyproject.toml` goes
-- `pnpm-workspace.yaml` holds `minimumReleaseAgeExclude` `@types/node@26.6.7`, which goes once `pnpm install` stops adding it back
-- `kernel.ts` and `platform.ts` fail `isolatedDeclarations` with TS9010
-- `named` in `kernel.ts` names the field `name` in its refusal, where an identity's parameter is its type's part, `domain` for `cloudflare.zone`
-
-Faults [05] closes in `crates/cli`, beside those `audit.md` section 03 holds:
-- `main.rs` holds the error type and host access; fix: `error.rs` and `host.rs`, so `session` and `tend` read neither `plan` nor `main`
-- `commands/plan.rs` holds helpers other commands read, where `commands.rs` holds its `mod` lines alone
-- `main` restates the exit form `xtask` holds: `main` returns a `Termination` value, one `match` over the parse and the run, and `exec` reports its child's status through `Termination::report`
-- No command reads `unlocked` of `crates/store/src/bucket.rs`; fix: `zirbana unlock <unit>`
-- `commands/exec.rs` builds `Connection::Stream` with a `RETENTION` no program reads; fix: the stream's record holds none
-- `emit` runs `await import("zirbana/definition")`, resolved upward from the working folder
-  - Under `npx`, `pnpm dlx`, or a folder with no ancestor `node_modules` it fails with `ERR_MODULE_NOT_FOUND`
-  - Fix: `process.env.ZIRBANA_RUNNER ?? "zirbana/definition"`, which the npm `bin` launcher sets to its own `dist/definition.js`
-- `emit` cuts off with no document a definition that throws from a timer after its module evaluated
-- `emit` cuts off a definition that writes megabytes through a handle of its own on descriptor 2, then throws
-  - Fix: write the report past libuv, with a drain that sees pending writes on every handle
-- `emit` leaves its `zirbana-` folder in the temporary folder when an interrupt ends it, since it holds no signal handler
-- `tend` takes no lock, so concurrent sweeps rotate one log at once; fix: `File::try_lock` on `<folder>/tend.lock`
-- `tend` never rotates a system-scope daemon's log on this computer, since it runs as the user; fix: `apply` installs the system timer here
-- Daemons: `apply` waits on a daemon it loads, and nothing promises readiness after launchd or systemd restarts it
-  - Fix: a hidden `probe` command of the engine's own copy, run by a systemd `ExecStartPost=` the planner's unit writer adds
-- `commands/plan.rs` reads the Cloudflare token of the state bucket from the held secrets, where the design keeps it outside the secret store
-- `commands/session/fixture.rs` labels a planned network by hand, since `Project.session` never reaches `network`
-- `commands/session/fixture.rs` reads a `structure` folder from the working folder, which pytest from the root and `dotnet test` miss
-  - Fix: `attach` reads from the nearest `roots/` entry above its working folder, which each command writing app files records
-  - `tend` removes each `roots/` entry whose path no longer exists
-- `replicas` in `commands/up.rs` counts an app with no process as one, restating the implied `web` process the document states
-- `connected` of `commands/session.rs` tests `matches!` of a line's `LinesCodecError` before it matches that line whole; fix: the reset in the error arms
-- `Verbosity<WarnLevel>` in `main.rs` still logs errors under `-q`; the design has `-q` print nothing
-- `main.rs` holds 2 `#[error]` strings that call `fmt::from_fn` closures, where `#[error(fmt = <path>)]` calls a function with the fields
-- `located` of `crates/planner/src/supervisor.rs` names `local` as the host that lacks a program whatever host was searched
-- Both session waits are constants, so `crates/cli/tests/session.rs` waits on real time
+- [09] -> A reading of its files by a pair of outside readers with each claim checked against the code
 
 Faults [06] closes in the tests:
-- `crates/cli/tests` sits outside `tests/src` and builds five test binaries: `emit`, `exec`, `plan`, `session`, and `tend`
+- `crates/cli/tests` sits outside `tests/src` and builds six test binaries: `emit`, `exec`, `plan`, `session`, `tend`, and `unlock`
 - `tests/fixtures/{app,portfolio}` name app files in mixed forms: `resources.ts` and `resources.py` beside `Zirbana.g.cs` and `backend/mod.rs`
 - `tests/fixtures` mixes case folders with flat `bases-*` and `store-*.json` files
   - Fix: `definitions/<case>/`, `bases/`, `resources/<case>/`, and `store/`, with discovery in `crates/cli/tests/emit.rs` and `test_fixtures.py`
 - No fixture holds an app project beside a tooling project, its app file placed by the app's own config and checked by `tsc -p`
-- `test_fixtures.py` runs `ty` inside pytest, where TypeScript's check is a gate line; fix: `ty` as a gate line
-- `crates/cli/tests/emit.rs` holds about 50 cases of five behaviors in one test, and checks every fixture's document in one test
-  - It sets `ZIRBANA_JOBS_URL` to database `/queue`, where a queue's home is its receiving app's database
-  - `printed` reads undecodable stdout as `None` by `.ok()`
 - `tests/src/apps.rs` and `tests/fixtures/portfolio` hold cases and fixtures of a bucket's `cors`, `Origin`, and `versions`, which leave
   - No case holds a named bucket a second app passes, or `lock: true`
-  - No session case attaches from a subfolder of a recorded root, from a nested recorded root, or from a folder under none
-- `xtask/tests/check.rs` compares the schema file to `schema_for!` of the code under test, and checks builders by `.contains`
 - `tests/src/metrics.rs` tests its own helpers, runs its direction rule on the live graph alone, and leaves `flate2`, `rusty-s3`, and `tracing` off its I/O list
   - `MetricsError::Parse` has no case, and `counted` none for a last line with no newline
 - `proptest!` blocks hold functions the census counts nowhere; fix: `"attr-macro"` in `proptest`'s features and `#[proptest]` functions
@@ -229,11 +178,11 @@ Faults [09] closes in the rebuilt crates and their live cases:
 - `regrouped` of `crates/planner/src/docker/access.rs` reruns under `sg docker -c <line>`, and util-linux's `sg`, which Ubuntu 26.10 ships, runs the login shell `/etc/passwd` names
   - Under fish a word holding a backslash changes, and a startup file of zsh or fish can change `PATH` before the engine runs
   - Fix: the rerun hands its words to a shell it names itself, so no login shell reads them
-- `holders` of `crates/cli/src/commands/emit.rs` decodes the document again for each refusal it reports, since `zirbana_document::decoded` returns no `Document` beside a rule's refusals
+- `Written::refused` of `crates/cli/src/commands/emit.rs` decodes the document again for each refusal it reports, since `zirbana_document::decoded` returns no `Document` beside a rule's refusals
   - Fix: the document's decode gives what a reporter needs with its refusals
-- `holders` of `crates/cli/src/commands/emit.rs` spells `"local"`, where `plan.rs` reads `zirbana_types::reserved(Kind::Environment)`
-- `containers` of `crates/cli/src/commands/session/fixture.rs` and live cases spell the pooler's suffix `-pgbouncer`, which the catalog's `Unit.name` states
-  - Fix: a planner member gives a part's container names without its ports
+  - Document's `Unhonored` and `Cycle` refusals carry no environment, so their holder is looked up under `local` first
+- Launchd daemon `apply` loads is waited on once, and nothing promises its readiness after launchd restarts it, since launchd runs nothing after a start
+- `attach` answers a fixture whose `request` fails to decode with a path that starts inside `request`, not at the params
 - `snapshot` of `crates/drivers/src/git.rs` asks every submodule's remote at once and returns the first failure alone
   - Fix: `Result<Snapshot, NEVec<DriverError>>` holding each failure, with its readers `registry_reaches_a_machine.rs`, `image_builds_over_grpc.rs`, `bases_build_an_app.rs`, and `snapshot_equals_git.rs`
 - `accepted` of `served` in `crates/drivers/src/git.rs` nests four levels, and removing the last needs `drop(..spawn(..))`, which the lints refuse; fix: a form holding the task's handle
@@ -539,10 +488,6 @@ Notes:
 
 Facts no run or source has settled, each read or tried before the slice that rests on it:
 - Phase [Q] slice [09] -> `systemctl cat docker.socket` exiting 1 where no unit is installed on a host not booted under systemd
-- Phase [Q] slice [04] -> Bun honoring `ref` and `unref` of the fixture client's child stdio in `test.ts`
-  - `bun test` of one `await using` fixture against the built package exits within 1 s of its last test and leaves no copy
-- Phase [Q] slice [05] -> `attach` walking to the root from `apps/api.Tests/bin/Debug/net11.0`, to a worktree nested in its checkout, and to none
-  - Session cases over a temporary tree, one started from a linked path, where `getcwd` and `fs::canonicalize` must agree
 - Phase [Q] slice [07] -> Six overrides of `print-disabled gui/<uid>` holding `zirbana`, left by earlier live cases, which no command removes
   - Person's steps: delete those six keys of `disabled.<uid>.plist` by `PlistBuddy`, restart, and read `print-disabled` free of them
 - Phase [Q] slice [07] -> `snapshot` of `crates/drivers/src/git.rs` in a Jujutsu workspace under jj 0.36.0 or newer

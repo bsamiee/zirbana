@@ -1,5 +1,5 @@
 use core::iter;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::error::Report;
 use std::ffi::OsString;
@@ -8,7 +8,8 @@ use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::os::unix::process::ExitStatusExt as _;
 use std::process::{self, Stdio};
 
-use nonempty_collections::nev;
+use itertools::{Either, Itertools as _};
+use nonempty_collections::{NEVec, nev};
 use rustix::buffer::spare_capacity;
 use rustix::fs::{Mode, OFlags, open};
 use rustix::io::{Errno, FdFlags, fcntl_setfd, ioctl_fionbio};
@@ -23,29 +24,33 @@ use tokio::process::Command;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::sync::CancellationToken;
 use zirbana_catalog::interface;
-use zirbana_document::{Named, Queue, Receive, Request, Setting, given, variable};
+use zirbana_document::{Queue, Request, Setting, given, shared, variable};
 use zirbana_planner::PlanError;
 use zirbana_planner::plan::unheld;
 use zirbana_planner::variables::{Connection, local_telemetry, outputs};
-use zirbana_resolver::{Home, Resources, ShareKind, Work, resolved, spelled};
+use zirbana_resolver::{Home, Resources, ShareKind, resolved, spelled};
 use zirbana_store::Share;
 use zirbana_types::{Category, Name, Owner, Secret, Subject};
 
 use super::emit::emitted;
 use super::tend::tended;
-use super::up::{Started, started};
-use crate::{EngineError, Host, Operation, SYSTEM, processors, runtime};
+use super::up::started;
+use crate::error::{EngineError, Operation};
+use crate::host::{Host, SYSTEM, processors, runtime, unread};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn run(app: &Name, command: &[OsString], host: &Host) -> Result<u8, EngineError> {
-    const fn admitting(work: &Work) -> Option<&BTreeSet<Owner>> {
-        match &work.home {
-            Home::Here { retention: _, senders } => Some(senders),
+pub(crate) fn run(app: &Name, command: &[OsString], host: &Host) -> Result<process::ExitCode, EngineError> {
+    fn homed(kind: &ShareKind) -> impl Iterator<Item = (&Owner, &BTreeSet<Owner>)> {
+        let queues = match kind {
+            ShareKind::Database { extensions: _, structure: _, queues, streams: _ } => Some(queues),
+            ShareKind::Bucket | ShareKind::Prefix | ShareKind::Project => None,
+        };
+        queues.into_iter().flatten().filter_map(|work| match &work.home {
+            Home::Here { retention: _, senders } => Some((&work.name, senders)),
             Home::There(_) => None,
-        }
+        })
     }
-    fn named<'queues>(queues: &'queues BTreeSet<Work>, name: &Owner) -> Option<&'queues Work> { queues.iter().find(|work| work.name == *name) }
     async fn relayed<W>(from: &Receiver, mut to: W, exited: &CancellationToken) -> Result<io::Result<()>, EngineError>
     where W: AsyncWrite + Unpin {
         let mut buffer = Vec::with_capacity(8192);
@@ -72,44 +77,35 @@ pub(crate) fn run(app: &Name, command: &[OsString], host: &Host) -> Result<u8, E
             };
             buffer.clear();
             if last {
-                break Ok(crate::unread(written));
+                break Ok(unread(written));
             }
         }
     }
     let failed = |operation: Operation| move |source| EngineError::Io { operation, source };
     let [program, arguments @ ..] = command else { return Err(failed(Operation::Run)(ErrorKind::InvalidInput.into())) };
     let (written, document) = emitted(&host.home.home)?;
-    let apps = || document.apps.iter().map(|held| held.id.name.clone()).collect();
-    let app = document.apps.iter().find(|held| held.id.name == *app).ok_or_else(|| EngineError::Stranger { app: app.clone(), held: apps() })?;
+    let (found, names) = (document.apps.iter().find(|held| held.id.name == *app), document.apps.iter().map(|held| held.id.name.clone()));
+    let app = found.ok_or_else(|| EngineError::Stranger { app: app.clone(), held: NEVec::try_from_vec(names.collect()) })?;
+    let (settings, secrets) = app.settings.iter().partition_map::<Vec<_>, BTreeMap<_, _>, _, _, _>(|(key, setting)| match setting {
+        Setting::Plain(value) => Either::Left((variable(key), SecretString::from(value.clone()))),
+        Setting::Secret => Either::Right((Secret::Named(variable(key)), Subject::Owner(Owner::App { app: app.id.clone(), key: key.clone() }))),
+    });
     let caller = env::vars_os().filter_map(|(name, _)| name.to_str().map(str::to_owned)).collect::<BTreeSet<_>>();
-    let secrets = app.settings.iter().filter(|(_, setting)| matches!(setting, Setting::Secret));
-    let secrets = secrets.map(|(key, _)| (Secret::Named(variable(key)), Subject::Owner(Owner::App { app: app.id.clone(), key: key.clone() })));
-    unheld(secrets.collect(), &caller, &Subject::Local).map_err(EngineError::Unset)?;
-    let Resources { containers, daemons: _, instances } = resolved(&document, SYSTEM).map_err(|refusals| written.refused(refusals))?;
+    unheld(secrets, &caller, &Subject::Local).map_err(EngineError::Unset)?;
+    let Resources { containers, daemons: _, instances } = resolved(&document, SYSTEM).map_err(|refusals| written.refused(None, refusals))?;
     let own = |owner: &Owner| match owner {
         Owner::App { app: of, key: _ } => *of == app.id,
         Owner::Backend { name: _ } => false,
     };
-    let reached = |kind: &ShareKind| match kind {
-        ShareKind::Database { extensions: _, structure: _, queues, streams: _ } => queues.iter().filter_map(admitting).flatten().any(own),
-        ShareKind::Bucket | ShareKind::Prefix | ShareKind::Project => false,
-    };
-    let needed = instances.into_iter().filter(|instance| instance.shares.iter().any(|share| own(&share.owner) || reached(&share.kind))).collect::<Vec<_>>();
-    let databases = needed.iter().flat_map(|instance| instance.shares.iter()).filter_map(|share| match &share.kind {
-        ShareKind::Database { extensions: _, structure: _, queues, streams: _ } => Some((&share.owner, queues)),
-        ShareKind::Bucket | ShareKind::Prefix | ShareKind::Project => None,
+    let needed = instances.into_iter().filter(|instance| {
+        let mut shares = instance.shares.iter();
+        shares.any(|share| own(&share.owner) || homed(&share.kind).any(|(_, senders)| senders.iter().any(own)))
     });
-    let databases = databases.collect::<Vec<_>>();
-    let homed = |sender: &Owner, name: &Owner| {
-        let sending = databases.iter().find(|(owner, queues)| own(owner) && named(queues, name).is_some_and(|work| admitting(work).is_none()));
-        let home = databases.iter().find_map(|(database, queues)| named(queues, name).and_then(admitting).map(|senders| (database, senders)));
-        let (database, role) = match (sending, home) {
-            (None, Some((database, senders))) if senders.contains(sender) => (*database, sender),
-            (Some((database, _)), _) | (None, Some((database, _))) => (*database, *database),
-            (None, None) => return None,
-        };
-        Some((spelled(database, Category::RelationalDatabase), spelled(role, Category::RelationalDatabase), spelled(name, Category::Queue)))
-    };
+    let needed = needed.collect::<Vec<_>>();
+    let listed = needed.iter().flat_map(|instance| &instance.shares);
+    let homes = listed.flat_map(|share| homed(&share.kind).map(move |(queue, _)| (queue, &share.owner))).collect::<BTreeMap<_, _>>();
+    let postgres = app.needs.iter().find(|(_, request)| matches!(request, Request::Postgres(_)));
+    let first = postgres.map(|(key, _)| Owner::App { app: app.id.clone(), key: key.clone() });
     let unkept = |instance: &Name| EngineError::Unkept { instance: instance.clone() };
     let sized = |of: BorrowedFd<'_>, controller: BorrowedFd<'_>| if isatty(of) { tcsetwinsize(controller, tcgetwinsize(of)?) } else { Ok(()) };
     let terminal = |of: BorrowedFd<'_>| -> io::Result<(Receiver, OwnedFd)> {
@@ -125,29 +121,33 @@ pub(crate) fn run(app: &Name, command: &[OsString], host: &Host) -> Result<u8, E
         sized(of, controller.as_fd())?;
         Ok((Receiver::from_owned_fd_unchecked(controller)?, terminal))
     };
+    let bound = processors()?;
     runtime()?.block_on(async {
         let started = if needed.is_empty() {
-            tended(&host.home.home, processors()?).await;
+            tended(&host.home.home, bound).await;
             None
         } else {
-            Some(started(&document, host, &containers, &needed, processors()?).await?)
+            Some(started(&document, host, &containers, &needed, bound).await?)
         };
-        let record = started.as_ref().map(|Started { session: _, parts: _, record, replaced: _ }| record);
+        let record = started.as_ref().map(|holding| &holding.record);
         let shares = iter::zip(given(app), app.needs.values()).map(|((key, category, member, variables), request)| {
             let instance = Name::try_new(zirbana_catalog::instance(interface(category).instance.0, member)).map_err(|refusal| PlanError::Refused(nev![refusal]))?;
-            let kept = record.and_then(|record| record.instances.get(&instance)).ok_or_else(|| unkept(&instance))?;
+            let kept = record.and_then(|stored| stored.instances.get(&instance)).ok_or_else(|| unkept(&instance))?;
             let login = |spelling: &str| match kept.shares.get(spelling) {
                 Some(Share::Login { password } | Share::Migrated { password, migrator: _ }) => Some(password),
                 Some(Share::Key { id: _, secret: _ }) | None => None,
             };
             let owner = Owner::App { app: app.id.clone(), key: key.clone() };
             let spelling = spelled(&owner, category);
-            let queued = match request {
-                Request::Queue(Queue { name: None, retention: _, database: _ }) => homed(&owner, &owner),
-                Request::Queue(Queue { name: Some(name), retention: _, database: _ }) | Request::Receive(Receive { queue: Named { name, retention: _ }, database: _ }) =>
-                    homed(&owner, &Owner::Backend { name: name.clone() }),
-                Request::Postgres(_) | Request::Bucket(_) | Request::Cache | Request::Kv | Request::Stream(_) | Request::Identity(_) => None,
+            let queue = shared(request).map_or_else(|| owner.clone(), |name| Owner::Backend { name: name.clone() });
+            let sends = matches!(request, Request::Queue(Queue { name: Some(_), retention: _, database: _ }));
+            let routed = match (sends, &first, homes.get(&queue).copied()) {
+                (true, Some(database), _) => Some((database, database)),
+                (true, None, Some(home)) => Some((home, &owner)),
+                (false, _, Some(home)) => Some((home, home)),
+                (_, _, None) => None,
             };
+            let routed = routed.map(|(database, role)| [spelled(database, Category::RelationalDatabase), spelled(role, Category::RelationalDatabase), spelled(&queue, Category::Queue)]);
             let connection = match request {
                 Request::Postgres(_) => login(&spelling).map(|password| Connection::Database { spelling: &spelling, password }),
                 Request::Cache | Request::Kv => login(&spelling).map(|password| Connection::Prefix { spelling: &spelling, password }),
@@ -156,17 +156,14 @@ pub(crate) fn run(app: &Name, command: &[OsString], host: &Host) -> Result<u8, E
                     Some(Share::Login { password: _ } | Share::Migrated { password: _, migrator: _ }) | None => None,
                 },
                 Request::Stream(_) => login(&spelling).map(|password| Connection::Stream { spelling: &spelling, app: &app.id.name, password }),
-                Request::Queue(_) | Request::Receive(_) => queued.as_ref().and_then(|(database, role, name)| Some(Connection::Queue { name, role, database, password: login(role)? })),
+                Request::Queue(_) | Request::Receive(_) => routed.as_ref().and_then(|[database, role, name]| Some(Connection::Queue { name, role, database, password: login(role)? })),
                 Request::Identity(_) => None,
             };
-            let outputs = connection.and_then(|connection| outputs(connection, member, &kept.ports)).ok_or_else(|| unkept(&instance))?;
-            Ok::<_, EngineError>(variables.into_iter().filter_map(move |(property, name)| outputs.iter().find(|(of, _)| *of == property).map(|(_, value)| (name, value.clone()))))
+            let values = connection.and_then(|connection| outputs(connection, member, &kept.ports)).ok_or_else(|| unkept(&instance))?;
+            let mut values = values.into_iter().collect::<BTreeMap<_, _>>();
+            Ok::<_, EngineError>(variables.into_iter().filter_map(move |(property, name)| values.remove(&property).map(move |value| (name, value))))
         });
         let shares = shares.collect::<Result<Vec<_>, _>>()?.into_iter().flatten();
-        let settings = app.settings.iter().filter_map(|(key, setting)| match setting {
-            Setting::Plain(value) => Some((variable(key), SecretString::from(value.clone()))),
-            Setting::Secret => None,
-        });
         let observed = local_telemetry(&document.backend, app, process::id()).into_iter().map(|(name, value)| (name.to_owned(), SecretString::from(value)));
         let variables = iter::chain(shares, settings).chain(observed).collect::<Vec<_>>();
         let (stdout, stderr) = (io::stdout(), io::stderr());
@@ -214,6 +211,6 @@ pub(crate) fn run(app: &Name, command: &[OsString], host: &Host) -> Result<u8, E
             (None, Some(signal)) => 128 + signal,
             (None, None) => i32::from(u8::from(ExitCode::Software)),
         };
-        u8::try_from(code).map_err(|source| failed(Operation::Run)(io::Error::new(ErrorKind::InvalidData, source)))
+        u8::try_from(code).map(process::ExitCode::from).map_err(|source| failed(Operation::Run)(io::Error::new(ErrorKind::InvalidData, source)))
     })
 }

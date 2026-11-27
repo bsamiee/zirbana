@@ -1,3 +1,4 @@
+use core::str::FromStr;
 use core::time::Duration;
 use std::io;
 
@@ -18,22 +19,41 @@ use secrecy::{ExposeSecret as _, SecretString};
 use semver::Version;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use zirbana_types::{Name, read};
+use zirbana_types::{Kind, Name, Refusal, Rule, read};
 
 use crate::StoreError;
+
+// --- [CONSTANTS] -----------------------------------------------------------------------
+
+const ACCOUNT: &str = "account";
 
 // --- [MODELS] --------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
 pub enum Unit {
-    #[display("account")]
+    #[display("{ACCOUNT}")]
     Account,
-    #[display("machine/{_0}")]
+    #[display("{}/{_0}", Kind::Machine)]
     Machine(Name),
-    #[display("environment/{_0}")]
+    #[display("{}/{_0}", Kind::Environment)]
     Environment(Name),
-    #[display("app/{_0}")]
+    #[display("{}/{_0}", Kind::App)]
     App(Name),
+}
+
+impl FromStr for Unit {
+    type Err = Refusal;
+
+    fn from_str(text: &str) -> Result<Self, Refusal> {
+        let refused = Refusal::Value { rule: Rule::Unit, found: text.to_owned() };
+        match text.split_once('/').map(|(kind, name)| (kind.parse::<Kind>(), name)) {
+            None if text == ACCOUNT => Ok(Self::Account),
+            Some((Ok(Kind::Machine), name)) => Name::try_new(name).map(Self::Machine),
+            Some((Ok(Kind::Environment), name)) => Name::try_new(name).map(Self::Environment),
+            Some((Ok(Kind::App), name)) => Name::try_new(name).map(Self::App),
+            Some((Ok(Kind::Container | Kind::Daemon | Kind::Instance) | Err(_), _)) | None => Err(refused),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,12 +1,6 @@
-import { createRequire } from 'node:module';
-import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-export const platform = `@zirbana/cli-${process.platform}-${process.arch}`;
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
-export const engine = (): string | undefined => {
-    try {
-        return join(dirname(createRequire(import.meta.url).resolve(`${platform}/package.json`)), 'zirbana');
-    } catch {
-        return undefined;
-    }
-};
+export const engine = (): string =>
+    fileURLToPath(new URL('zirbana', import.meta.resolve(`@zirbana/cli-${process.platform}-${process.arch}/package.json`)));

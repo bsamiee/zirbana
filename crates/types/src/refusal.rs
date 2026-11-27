@@ -64,6 +64,8 @@ pub enum Rule {
     Schema,
     #[display("an identity written `{_0}:` and a name{}", reserved(*_0).into_iter().format_with("", |word, write| write(&format_args!(" other than `{word}`"))))]
     Identity(Kind),
+    #[display("a unit of stored state: `account`, `machine/<machine>`, `environment/<name>`, or `app/<app>`")]
+    Unit,
     #[display("where an HTTP probe asks: a path from `/`, with an optional `:<port>` before it")]
     Http,
     #[display("a path: `/`, then no whitespace and no control character")]

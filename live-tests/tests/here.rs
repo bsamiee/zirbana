@@ -21,12 +21,13 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::time;
 use zirbana_document::Docker;
-use zirbana_drivers::DriverError;
 use zirbana_drivers::docker::access::accessed;
-use zirbana_drivers::docker::guest::{carried, locked, observed};
+use zirbana_drivers::docker::guest::{carried, observed};
 use zirbana_drivers::docker::reached;
+use zirbana_drivers::{DriverError, locked};
 use zirbana_planner::docker::guest::{Guest, LISTED, file, steps};
-use zirbana_types::Size;
+use zirbana_planner::folder::{Own, kept};
+use zirbana_types::{Scope, Size};
 
 mod answered;
 mod unmanaged;
@@ -159,8 +160,9 @@ fn stood_in(home: &Path, script: &str) -> io::Result<PathBuf> {
 async fn a_second_command_waits_on_the_first_ones_lock_and_wakes_at_its_release() -> Result<(), Box<dyn core::error::Error>> {
     const HELD: Duration = Duration::from_millis(300);
     let folder = TempDir::new_in("/tmp")?;
-    let (first, place) = (locked(folder.path()).await?, folder.path().to_owned());
-    let waiting = tokio::spawn(async move { locked(&place).await });
+    let lock = kept(Scope::User, folder.path(), Own::GuestLock);
+    let (first, place) = (locked(lock.clone()).await?, lock);
+    let waiting = tokio::spawn(async move { locked(place).await });
     time::sleep(HELD).await;
     let waited = !waiting.is_finished();
     drop(first);

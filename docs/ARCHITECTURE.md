@@ -295,6 +295,7 @@ Definitions run with no host for any language inside the engine:
 
 Engine and runtimes:
 - Runners write the definition's backend value as `document.json` into a folder `ZIRBANA_OUTDIR` names, and the engine reads it after the definition exits 0
+- Engine imports the runner `ZIRBANA_RUNNER` names, else `zirbana/definition`, and npm's `bin` launcher names its own copy, so `npx` runs a definition with no `node_modules` above it
 - Nothing a definition prints reaches the engine
 - Declaring needs no live protocol: a declaration is plain data and passes no handle or callback
 - Act calls from a declaring package start the engine with arguments and read JSON back
@@ -374,7 +375,7 @@ Names follow role, as Temporal names its packages: `-sdk` names an in-app librar
 
 One version serves every package:
 - Cargo workspace version is its source
-- Builds of both Python packages read it through maturin, and locking them needs Cargo
+- Worker's Python package reads it through maturin, and `zirbana` reads `_generated/_version.py`, which `cargo xtask write` writes, so its tests build no binary
 - `cargo xtask write` writes it into `Directory.Build.props` for .NET, and `cargo xtask check` refuses each other manifest whose version differs
 - Per-platform packages publish before the packages that name them
 - Per-platform packaging is this repository's own matrix job in one workflow file written by hand, and no release tool's configuration exists
@@ -575,7 +576,8 @@ flowchart BT
     planner --> catalog
     planner --> document
     planner --> resolver
-    executor["executor"] --> planner
+    executor["executor"] --> types
+    executor --> planner
     store["store"] --> types
     drivers["drivers"] --> types
     drivers --> catalog
@@ -598,13 +600,13 @@ flowchart BT
 Edges:
 - `zirbana-cli` uses every engine crate, and the diagram draws its direct edges to the top of each chain
 - `drivers` and `store` alone reach a real system, every crate below them pure
-- `executor` names `planner` alone and calls drivers through its `Drivers` trait, which `zirbana-cli` implements over `drivers`
+- `executor` names `planner` and `types` alone and calls drivers through its `Drivers` trait, which `zirbana-cli` implements over `drivers`
 - `planner` takes the resources `resolver` gives and live state as values
 - `planner` holds Docker's request bodies through `bollard-stubs`, the models crate `bollard` re-exports, at the exact release `bollard` pins
 - `kube-core` holds `k8s-openapi` apart from `kube-client` the same way, and Omicron holds sled-agent's types apart from its client
 - `drivers` alone names `bollard` and `russh`, beside the trials of `live-tests`
 - `codegen` reads the description for builders and one record per app for each app's file, naming `catalog` for `Member` and `Property`
-- `xtask` derives the description through `codegen`, `document`, which names each crate owning option types, and `types`, and no crate but `tests` names `xtask`
+- `xtask` derives the description through `codegen`, `document`, which names each crate owning option types, and `types`, and no crate names `xtask`
 - No worker crate uses an engine crate or the reverse, `tests` can use both, and `live-tests` alone uses a worker crate with `drivers`
 - `drivers` is named by `zirbana-cli` and `live-tests` alone, so a judgment `tests` checks sits in `planner`
 - Work schema's script and version are files of `worker`, `postgres.sql` and `postgres.version`, and `catalog` includes both by path with no crate edge

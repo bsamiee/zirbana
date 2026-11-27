@@ -166,28 +166,30 @@ fn domain_answer_lists_the_loaded_labels_of_its_services_under_the_prefix_alone(
 )]
 #[case::stated_from_the_root(r#"{"id":"daemon:sync","command":["/opt/sync/syncd","600"]}"#, &[(Scope::User, "syncd", "/usr/bin/syncd")], "/opt/sync/syncd")]
 fn program_is_written_from_the_root_its_host_answered(#[case] daemon: &str, #[case] programs: &[(Scope, &str, &str)], #[case] want: &str) -> Result<(), Failure> {
-    let written = located(daemons(&local(daemon)?, Os::Linux)?, &found(programs)).map_err(Failure::Resolved)?;
+    let written = located(daemons(&local(daemon)?, Os::Linux)?, &found(programs), &Subject::Local).map_err(Failure::Resolved)?;
     let commands = written.into_iter().map(|located| located.command).collect::<Vec<_>>();
     assert_eq!(commands, [CommandLine { program: Program::Absolute(want.to_owned()), arguments: vec!["600".to_owned()] }], "{daemon}, found {programs:?}");
     Ok(())
 }
 
 #[test]
-fn each_program_its_host_lacks_or_answers_as_no_program_is_refused() -> Result<(), Failure> {
+fn each_program_its_host_lacks_or_answers_as_no_program_is_refused_naming_the_host_searched() -> Result<(), Failure> {
     let document = local(r#"{"id":"daemon:sync","command":["syncd"]},{"id":"daemon:net","command":["netd"]},{"id":"daemon:watch","command":["watchd"]}"#)?;
     let answers = found(&[(Scope::User, "netd", "/usr/bin/net*d"), (Scope::User, "watchd", "watchd")]);
+    let searched = Subject::Thing { kind: Kind::Machine, name: Name::try_new("box")? };
+    let sync = Subject::Thing { kind: Kind::Daemon, name: Name::try_new("sync")? };
     let mut want = vec![
-        Refusal::Unresolved { subject: Subject::Thing { kind: Kind::Daemon, name: Name::try_new("sync")? }, names: Subject::Program("syncd".to_owned()), within: Box::new(Subject::Local) },
+        Refusal::Unresolved { subject: sync, names: Subject::Program("syncd".to_owned()), within: Box::new(searched.clone()) },
         Refusal::Value { rule: Rule::Program, found: "/usr/bin/net*d".to_owned() },
         Refusal::Value { rule: Rule::Program, found: "watchd".to_owned() },
     ];
     want.sort_by_key(ToString::to_string);
-    let mut got = match located(daemons(&document, Os::Linux)?, &answers) {
+    let mut got = match located(daemons(&document, Os::Linux)?, &answers, &searched) {
         Err(refused) => Vec::from(refused),
         Ok(written) => return Err(Failure::Daemons(written.len())),
     };
     got.sort_by_key(ToString::to_string);
-    assert_eq!(got, want, "`syncd` found nowhere, `netd` answered with a glob, `watchd` answered from no root");
+    assert_eq!(got, want, "`syncd` found nowhere on machine `box`, `netd` answered with a glob, `watchd` answered from no root");
     Ok(())
 }
 
@@ -196,7 +198,13 @@ fn each_program_its_host_lacks_or_answers_as_no_program_is_refused() -> Result<(
 #[rstest]
 #[case::no_job_listed_and_no_file(Os::Macos, "", &[Held::Absent], None, Act::Load)]
 #[case::job_listed_unloaded_beside_its_file(Os::Macos, "", &[Held::Wanted], Some(Status::Unloaded), Act::Load)]
-#[case::signalled_job_beside_an_edited_file(Os::Macos, "", &[Held::Edited], Some(Status::Signalled { signal: const { NonZero::new(9).unwrap() } }), Act::Reload)]
+#[case::signalled_job_beside_an_edited_file(
+    Os::Macos,
+    "",
+    &[Held::Edited],
+    Some(Status::Signalled { signal: const { NonZero::new(9).unwrap() } }),
+    Act::Reload
+)]
 #[case::exited_job_with_no_file(Os::Macos, "", &[Held::Absent], Some(Status::Exited { code: 1 }), Act::Reload)]
 #[case::running_job_beside_its_file(Os::Macos, "", &[Held::Wanted], Some(RUNNING), |_| Act::Unchanged)]
 #[case::manual_unloaded_beside_an_edited_file(Os::Macos, MANUAL, &[Held::Edited], None, Act::Write)]
@@ -222,18 +230,21 @@ fn daemon_is_planned_from_the_bytes_of_its_files_and_the_status_of_its_job(
     Ok(())
 }
 
-#[test]
-fn load_carries_the_upload_and_probe_of_its_daemon_and_an_unchanged_plan_neither() -> Result<(), Failure> {
+#[rstest]
+#[case::launchd_whose_engine_waits_on_the_probe(Os::Macos, "/Users/dev/.zirbana/daemons/zirbana.tools.local.sync/syncd", true)]
+#[case::systemd_whose_unit_waits_on_the_probe(Os::Linux, "/home/dev/.zirbana/daemons/zirbana.tools.local.sync/syncd", false)]
+fn load_carries_the_upload_of_its_daemon_and_the_probe_its_supervisor_leaves_and_an_unchanged_plan_neither(#[case] os: Os, #[case] copy: &str, #[case] gated: bool) -> Result<(), Failure> {
     let document = local(r#"{"id":"daemon:sync","command":["syncd","--watch"],"binary":{"file":"./bin/syncd"},"keep":{"ready":{"tcp":9100,"within":"30s"}}}"#)?;
-    let daemon = sole(&document, Os::Linux)?;
-    let files = rendered(Os::Linux, &daemon)?;
+    let daemon = sole(&document, os)?;
+    let files = rendered(os, &daemon)?;
     let wanted = [daemon];
     let probe = Ready::Tcp(TcpProbe { tcp: const { NonZero::new(9100).unwrap() }, within: "30s".parse::<Duration>()? });
-    let upload = (PathBuf::from("/home/dev/.zirbana/daemons/zirbana.tools.local.sync/syncd"), PathBuf::from("./bin/syncd"));
-    let load = Change { name: SYNC.to_owned(), scope: Scope::User, act: Act::Load(files.clone()), upload: Some(upload), ready: Some(Box::new(probe)) };
+    let upload = (PathBuf::from(copy), PathBuf::from("./bin/syncd"));
+    let ready = gated.then_some(Box::new(probe));
+    let load = Change { name: SYNC.to_owned(), scope: Scope::User, act: Act::Load(files.clone()), upload: Some(upload), ready };
     let unchanged = Change { name: SYNC.to_owned(), scope: Scope::User, act: Act::Unchanged, upload: None, ready: None };
-    let (first, again) = (plan(Os::Linux, &wanted, &BTreeMap::new(), &[])?, plan(Os::Linux, &wanted, &files, &[(SYNC, Scope::User, RUNNING)])?);
-    assert_eq!((first, again), (vec![load], vec![unchanged]), "`binary: file('./bin/syncd')` with `ready: {{ tcp: 9100, within: '30s' }}`");
+    let (first, again) = (plan(os, &wanted, &BTreeMap::new(), &[])?, plan(os, &wanted, &files, &[(SYNC, Scope::User, RUNNING)])?);
+    assert_eq!((first, again), (vec![load], vec![unchanged]), "{os:?}: `binary: file('./bin/syncd')` with `ready: {{ tcp: 9100, within: '30s' }}`");
     Ok(())
 }
 

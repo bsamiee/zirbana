@@ -93,7 +93,7 @@ fn guest_line_names_what_the_guest_needs_first(#[case] guest: Guest, #[case] act
     let timer = Change { name: "zirbana.tend".to_owned(), scope: Scope::User, act: Act::Unchanged, upload: None, ready: None };
     let install = Install { version: "1.4.2".to_owned(), differs: false, timer };
     let containers = Some(Steps { prepared: Vec::new(), waves: Vec::new(), cleared: Vec::new() });
-    let plan = Plan::Local(Local { guest: Some(guest), restarted: Vec::new(), install, containers, daemons: Vec::new() });
+    let plan = Plan::Local(Local { guest: Some(guest), restarted: Vec::new(), install: vec![install], containers, daemons: Vec::new() });
     let Guested { guest: said } = serde_path_to_error::deserialize(serde_json::to_value(&plan)?)?;
     assert_eq!((plan.to_string().lines().next().map(str::to_owned), said), (Some(format!("guest: {act}")), act.to_owned()), "{plan:?}");
     Ok(())
@@ -132,7 +132,10 @@ fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Failur
         change("zirbana.tools.local.backfill", Scope::User, Act::Write(BTreeMap::new())),
         change("zirbana.tools.local.exporter", Scope::User, Act::Unchanged),
     ];
-    let install = Install { version: "1.4.2".to_owned(), differs: true, timer: change("zirbana.tend", Scope::User, Act::Reload(BTreeMap::new())) };
+    let install = vec![
+        Install { version: "1.4.2".to_owned(), differs: true, timer: change("zirbana.tend", Scope::User, Act::Reload(BTreeMap::new())) },
+        Install { version: "1.4.2".to_owned(), differs: true, timer: change("zirbana.tend.system", Scope::System, Act::Load(BTreeMap::new())) },
+    ];
     let guest = Guest::Made { running: true, edits: Some(nev![".param.release = \"29.10.1\"".to_owned()]) };
     let restarted = vec!["zirbana.tools.local.cache".to_owned(), "builder".to_owned()];
     let plan = Plan::Local(Local { guest: Some(guest), restarted, install, containers: Some(containers), daemons });
@@ -151,7 +154,7 @@ fn local_plan_whose_docker_does_not_answer_plans_its_containers_once_it_does() -
     let change = |name: &str, act| Change { name: name.to_owned(), scope: Scope::User, act, upload: None, ready: None };
     let install = Install { version: "1.4.2".to_owned(), differs: false, timer: change("zirbana.tend", Act::Unchanged) };
     let daemons = vec![change("zirbana.tools.local.sync", Act::Load(BTreeMap::new()))];
-    let plan = Plan::Local(Local { guest: None, restarted: Vec::new(), install, containers: None, daemons });
+    let plan = Plan::Local(Local { guest: None, restarted: Vec::new(), install: vec![install], containers: None, daemons });
     let rows = serde_json::to_string_pretty(&plan)?;
     insta::with_settings!({ prepend_module_to_snapshot => false }, {
         insta::assert_snapshot!("plan-local-unanswered", plan.to_string());

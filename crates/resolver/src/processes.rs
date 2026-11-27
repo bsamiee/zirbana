@@ -1,10 +1,9 @@
-use core::iter;
 use core::num::NonZero;
 
 use nonempty_collections::{IntoNonEmptyIterator as _, NEBTreeMap, NEBTreeSet, NonEmptyIterator as _};
 use zirbana_document::{App, Environment, Process, Steady};
 use zirbana_types::Supervisor::Docker;
-use zirbana_types::{Command, Id, Kind, Name, ProcessReference, Refusal, Restart, Size, Start, Subject, Thing};
+use zirbana_types::{Command, Id, Kind, ProcessReference, Refusal, Restart, Size, Start, Subject, Thing};
 
 use crate::keep::unhonored_by;
 use crate::placement::{landing, row};
@@ -26,12 +25,9 @@ pub struct Run {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn processes(environment: &Environment, here: &[&App]) -> (Vec<Run>, Vec<Refusal>) {
-    #[expect(clippy::expect_used, reason = "`web` is one label of lowercase letters, which `Name` admits")]
-    let web = Name::try_new("web").expect("a name");
-    let implied = Process { .. };
     let rows = here.iter().flat_map(|app| {
-        let bare = app.processes.is_empty().then_some((&web, &implied));
-        iter::chain(bare, &app.processes).map(|(process, stated)| (ProcessReference { app: app.id.clone(), process: process.clone() }, stated))
+        let declared = zirbana_document::processes(app);
+        declared.map(|(process, stated)| (ProcessReference { app: app.id.clone(), process: process.clone() }, stated))
     });
     split(rows.map(|(reference, Process { entry, port, memory, cpus, gpus, once, keep: Steady { ready, stop } })| {
         let (start, restart) = if *once { (Start::Manual, Restart::Never) } else { (Start::Boot, Restart::Always) };

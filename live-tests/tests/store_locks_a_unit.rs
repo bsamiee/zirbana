@@ -28,6 +28,14 @@ use zirbana_types::{Name, Refusal};
 
 use crate::support::built;
 
+// --- [MODELS] --------------------------------------------------------------------------
+
+struct Own {
+    bucket: Bucket,
+    key: Credentials,
+    client: Client<HttpsConnector<HttpConnector>, String>,
+}
+
 // --- [ERRORS] --------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
@@ -54,14 +62,6 @@ enum Untried {
     Http(#[from] hyper::http::Error),
     #[error(transparent)]
     Io(#[from] io::Error),
-}
-
-// --- [MODELS] --------------------------------------------------------------------------
-
-struct Own {
-    bucket: Bucket,
-    key: Credentials,
-    client: Client<HttpsConnector<HttpConnector>, String>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -179,6 +179,54 @@ async fn on_r2_two_runs_at_once_hold_one_lock_and_each_object_sits_sealed_to_the
     assert_eq!(unheld.as_ref(), Some(winner), "an unlock removes the lock it read and names its holder");
     assert_matches!(&outdated, Err(StoreError::Changed { backend: of, unit: changed }) if *of == backend && *changed == unit, "a release under a lock another run took since is refused and leaves it: {outdated:?}");
     assert_eq!(left, [credentials, state], "a release removes the lock, and the check removes its probe");
+    Ok(())
+}
+
+#[tokio::test]
+async fn unlock_removes_a_crashed_run_s_lock_on_r2_and_prints_its_holder_then_finds_none() -> Result<(), Untried> {
+    let (backend, token) = (backend()?, variable("CLOUDFLARE_API_TOKEN")?);
+    let own = state(&backend)?;
+    let engine = built("zirbana", &["--package", "zirbana-cli"], []).await?;
+    let root = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let definition = format!(r#"export default {{ schema: "{}", backend: "{backend}", forms: ["cloudflare.r2"] }};"#, env!("CARGO_PKG_VERSION"));
+    fs_err::tokio::write(root.path().join("backend.ts"), definition).await?;
+    let unlocking = async || {
+        let mut unlock = Command::new(engine.as_std_path());
+        unlock.args(["unlock", "environment/production"]).current_dir(root.path()).env("CLOUDFLARE_API_TOKEN", &token).env_remove("ZIRBANA_LOG");
+        let output = unlock.stdin(Stdio::null()).output().await?;
+        let (stdout, stderr) = (String::from_utf8_lossy(&output.stdout).into_owned(), String::from_utf8_lossy(&output.stderr).into_owned());
+        io::Result::Ok((output.status.code(), stdout, stderr))
+    };
+    let crashed = Holder {
+        user: "ann".to_owned(),
+        host: "zirbana-trial".to_owned(),
+        engine: env!("CARGO_PKG_VERSION").parse()?,
+        command: "zirbana apply production".to_owned(),
+        started: Timestamp::constant(1_795_772_400, 0),
+    };
+    made(&own).await?;
+    let store = r2(backend.clone(), &SecretString::from(token.clone())).await?;
+    let unit = Unit::Environment(Name::try_new("production")?);
+    let ran = async {
+        let left = locked(&store, unit.clone(), &crashed).await?;
+        let cleared = unlocking().await?;
+        let absent = unlocking().await?;
+        released(&store, locked(&store, unit.clone(), &run("bob")?).await?).await?;
+        Ok::<_, Untried>((left, cleared, absent))
+    }
+    .await;
+    let emptied = removed(&store, &own, &backend).await;
+    let unbucketed = unmade(&own).await;
+    let ((_left, cleared, absent), (), ()) = (ran?, emptied?, unbucketed?);
+
+    let report = format!(
+        "lock environment/production: removed\n  user: ann\n  host: zirbana-trial\n  engine: {}\n  \
+         command: zirbana apply production\n  started: 2026-11-27T09:40:00Z\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    assert_eq!(cleared, (Some(0), report, String::new()), "an unlock removes the lock a crashed run left and prints its holder");
+    let none = "lock environment/production: absent\n".to_owned();
+    assert_eq!(absent, (Some(0), none, String::new()), "a second unlock finds no lock, and the next run takes the unit's lock");
     Ok(())
 }
 

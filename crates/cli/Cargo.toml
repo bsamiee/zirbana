@@ -20,22 +20,24 @@ zirbana-providers.workspace = true
 zirbana-resolver.workspace = true
 zirbana-store.workspace = true
 zirbana-types.workspace = true
+bollard-stubs.workspace = true
 cargo_metadata.workspace = true
 clap = { workspace = true, features = ["env", "suggestions"] }
 clap-verbosity-flag.workspace = true
 derive_more = { workspace = true, features = ["from_str"] }
-itertools.workspace = true
 fs-err = { workspace = true, features = ["tokio"] }
 futures = { workspace = true, features = ["alloc"] }
 hyper.workspace = true
+itertools.workspace = true
 jiff = { workspace = true, features = ["std"] }
 jsonrpsee-types.workspace = true
-nonempty-collections = { workspace = true, features = ["serde"] }
+nonempty-collections.workspace = true
 oci-spec.workspace = true
 rand = { workspace = true, features = ["sys_rng"] }
 rustix = { workspace = true, features = ["pty", "termios"] }
 secrecy.workspace = true
 serde.workspace = true
+serde_jcs.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 serde_path_to_error.workspace = true
 serde_with.workspace = true

@@ -48,6 +48,7 @@ const folder = mkdtempSync(join(tmpdir(), "zirbana-"));
 const compilerOptions = {
     noEmit: true, strict: true, exactOptionalPropertyTypes: true, module: "nodenext", resolveJsonModule: true, rewriteRelativeImportExtensions: true,
     erasableSyntaxOnly: true, verbatimModuleSyntax: true, noFallthroughCasesInSwitch: true, noImplicitOverride: true, noPropertyAccessFromIndexSignature: true,
+    types: ["node"], typeRoots: [join(process.cwd(), "node_modules/@types")],
 };
 try {
     const written = files.flatMap((name, index) => (index % 2 ? [] : [[name, files[index + 1]]]));
@@ -89,7 +90,8 @@ with tempfile.TemporaryDirectory() as root:
         path = pathlib.Path(root, name)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(source)
-    shutil.copy("python/zirbana/_kernel.py", pathlib.Path(root, "python/zirbana/_kernel.py"))
+    for kept in ("_kernel.py", "_generated/_version.py"):
+        shutil.copy(pathlib.Path("python/zirbana", kept), pathlib.Path(root, "python/zirbana", kept))
     command = (sys.executable, "-m", "ty", "check", "--error-on-warning", "--output-format", "concise", "python", "check.py", "wrong.py")
     checked = subprocess.run(command, cwd=root, capture_output=True, text=True, check=False)
     print(checked.stdout, end="", file=sys.stderr)
@@ -97,7 +99,7 @@ with tempfile.TemporaryDirectory() as root:
     from zirbana._kernel import stated
     namespace = {}
     exec(compile(check, "check.py", "exec"), namespace)
-    print(json.dumps(stated(namespace["document"])), end="")
+    print(json.dumps(stated(namespace["document"])[0]), end="")
     sys.exit(2 if checked.returncode else 0)
 "#,
     ],
@@ -478,10 +480,10 @@ export const document = [
     refused(() => container("search", { on: container("other") as never })), refused(() => instance("cache" as never)), container("found", { on: host("box") }),
 ];
 "#, &[
-    "TypeError: container(): `on` takes a host a builder returned, and was given \"box\"",
-    "TypeError: container(): `on` takes a host a builder returned, and was given {\"id\":\"host:box\"}",
-    "TypeError: container(): `on` takes a host a builder returned, and was given {\"id\":\"container:other\"}",
-    "TypeError: instance(): `part` takes one of the builders cache, bucket, uncalled, and was given \"cache\"",
+    "TypeError: container(): `on` takes host as a builder returned it, and was given 'box'",
+    "TypeError: container(): `on` takes host as a builder returned it, and was given { id: 'host:box' }",
+    "TypeError: container(): `on` takes host as a builder returned it, and was given { id: 'container:other' }",
+    "TypeError: instance(): `part` takes cache or bucket uncalled, and was given 'cache'",
 ])]
 #[case::python(PYTHON, r#"
 from collections.abc import Callable
@@ -497,10 +499,10 @@ document = [
     refused(lambda: g.container("search", on=cast(g.Host, g.container("other")))), refused(lambda: g.instance(cast(g.Callable, "cache"))), g.container("found", on=g.host("box")),
 ]
 "#, &[
-    "container(): `on` takes a host a builder returned, and was given 'box'",
-    "container(): `on` takes a host a builder returned, and was given {'id': 'host:box'}",
-    "container(): `on` takes a host a builder returned, and was given {'id': 'container:other', 'on': None}",
-    "instance(): `part` takes one of the builders cache, bucket, uncalled, and was given 'cache'",
+    "container(): `on` takes host as a builder returned it, and was given 'box'",
+    "container(): `on` takes host as a builder returned it, and was given {'id': 'host:box'}",
+    "container(): `on` takes host as a builder returned it, and was given {'id': 'container:other', 'on': None}",
+    "instance(): `part` takes cache or bucket uncalled, and was given 'cache'",
 ])]
 fn step_refuses_at_the_call_a_value_no_builder_of_its_kind_returned_naming_builder_and_field(#[case] runner: Runner, #[case] calls: &str, #[case] refusals: &[&str]) -> Result<(), Unran> {
     let built = |name: &str, positional: Value| json!({ "builder": { "name": name, "module": "zirbana", "positional": positional } });
@@ -535,6 +537,112 @@ fn step_refuses_at_the_call_a_value_no_builder_of_its_kind_returned_naming_build
         (Value::Array(printed), Vec::new()),
         "text, a record no builder returned, and a thing of another kind where a host is wanted, and text where a builder is taken uncalled, each refused \
          at the call naming its builder and field, beside a host a builder returned, printed as its identity"
+    );
+    Ok(())
+}
+
+#[test]
+fn union_step_takes_a_plain_member_and_a_list_of_its_members_and_refuses_any_other_value_naming_each_it_takes() -> Result<(), Unran> {
+    let built = |name: &str, positional: Value| json!({ "builder": { "name": name, "module": "zirbana", "positional": positional } });
+    let tagged = json!({ "type": "object", "properties": { "queue": { "$ref": "#/$defs/Queue" } }, "required": ["queue"] });
+    let description = rooted(
+        &json!({ "backend": { "type": "string" } }),
+        &json!(["backend"]),
+        &json!({
+            "Form": { "enum": ["r2"], "type": "string" },
+            "Id_machine": { "type": "string", "x-zirbana": { "kind": { "word": "machine", "part": "name" } } },
+            "Machine": {
+                "type": "object",
+                "properties": { "id": { "$ref": "#/$defs/Id_machine", "x-zirbana": "identity" } },
+                "required": ["id"],
+                "x-zirbana": built("machine", json!(["id"])),
+            },
+            "Place": {
+                "type": "object",
+                "properties": {
+                    "on": {
+                        "anyOf": [
+                            { "$ref": "#/$defs/Id_machine" },
+                            { "type": "array", "items": { "$ref": "#/$defs/Id_machine" } },
+                            { "$ref": "#/$defs/Form" },
+                        ],
+                    },
+                    "serves": { "type": "array", "items": { "anyOf": [{ "$ref": "#/$defs/Id_machine" }, tagged] }, "minItems": 1 },
+                },
+                "required": ["on"],
+                "x-zirbana": built("place", json!(["on"])),
+            },
+            "Queue": { "type": "object", "properties": { "name": { "type": "string" } }, "required": ["name"] },
+            "Request": {
+                "oneOf": [{
+                    "type": "object",
+                    "properties": { "queue": { "$ref": "#/$defs/Queue" } },
+                    "required": ["queue"],
+                    "x-zirbana": built("queue", json!(["name"])),
+                }],
+            },
+        }),
+    );
+    let calls = r#"
+import { machine, place, queue } from "./generated/zirbana.ts";
+const refused = (call: () => unknown): string => { try { call(); return "accepted"; } catch (error) { return String(error); } };
+const box = machine("box");
+export const document = [
+    place(box), place([box]), place("r2"), place(box, { serves: [queue("jobs"), box] }), place(box, { serves: [] as never }),
+    refused(() => place("machine:box" as never)), refused(() => place(box, { serves: [{ queue: { name: "jobs" } }] })),
+];
+"#;
+    assert_eq!(
+        ran(TYPESCRIPT, &description, calls, "")?,
+        (
+            json!([
+                { "on": "machine:box" },
+                { "on": ["machine:box"] },
+                { "on": "r2" },
+                { "on": "machine:box", "serves": [{ "queue": { "name": "jobs" } }, "machine:box"] },
+                { "on": "machine:box", "serves": [] },
+                "TypeError: place(): `on` takes machine as a builder returned it, `r2`, or a list, each machine as a builder returned it or `r2`, \
+                 and was given 'machine:box'",
+                "TypeError: place(): `serves` takes machine as a builder returned it or a record under `queue` as a builder returned it, \
+                 and was given { queue: { name: 'jobs' } }",
+            ]),
+            Vec::new()
+        ),
+        "a thing, a list of things, a word of the union, and a tagged record a builder returned each taken, an empty list of at least one left \
+         for the document to refuse at its path, and an identity as text and a tagged record no builder returned each refused at the call \
+         naming what the field takes"
+    );
+    let python = r#"
+from collections.abc import Callable
+from typing import cast
+def refused(call: Callable[[], object]) -> str:
+    try:
+        call()
+    except TypeError as error:
+        return str(error)
+    return "accepted"
+box = g.machine("box")
+document = [
+    g.place(box), g.place([box]), g.place("r2"),
+    refused(lambda: g.place(cast(g.Machine, "machine:box"))), refused(lambda: g.place(box, serves=[cast(g.Machine, [box])])),
+]
+"#;
+    assert_eq!(
+        ran(PYTHON, &description, python, "")?,
+        (
+            json!([
+                { "on": "machine:box" },
+                { "on": ["machine:box"] },
+                { "on": "r2" },
+                "place(): `on` takes machine as a builder returned it, `r2`, or a list, each machine as a builder returned it or `r2`, \
+                 and was given 'machine:box'",
+                "place(): `serves` takes machine as a builder returned it or a record under `queue` as a builder returned it, \
+                 and was given [{'id': 'machine:box'}]",
+            ]),
+            Vec::new()
+        ),
+        "a list of the union's members taken where the union holds a list, and a list refused where it holds none, \
+         naming the list clause alone where it applies"
     );
     Ok(())
 }
@@ -942,7 +1050,7 @@ crons = g.app("crons", tasks={"nightly": {"entry": "n.js"}})
 try:
     g.place({"port": 1}, "box")
 except TypeError as error:
-    assert str(error) == "place(): `process` takes a row a builder returned, and was given {'port': 1}", error
+    assert str(error) == "place(): `process` takes a row as a builder returned it, and was given {'port': 1}", error
 else:
     raise AssertionError("a row no app returned is refused at the call")
 document = [
@@ -1011,8 +1119,9 @@ fn builder_attaches_a_reference_to_each_row_of_a_map_and_a_field_taking_one_prin
 
 #[rstest]
 #[case::typescript(TYPESCRIPT, r#"
-import { app, node, postgres, receive, setting, type Package } from "./generated/zirbana.ts";
+import { app, node, postgres, receive, secret, setting, type Package } from "./generated/zirbana.ts";
 const [apiUrl, twice] = [setting("https://api.example.com"), setting("info")];
+const [key, token] = [secret(), secret()];
 const [ledger, warehouse] = [postgres(), postgres()];
 const ingest: Package = { folder: "./apps/ingest", env: { API_URL: apiUrl, NAMED: "apiUrl" } };
 const shared = node("./apps/portfolio", { env: { API_URL: apiUrl, COPY: setting("https://api.example.com"), LEVEL: twice, LOOSE: setting("loose") } });
@@ -1022,10 +1131,12 @@ export const document = [
     }),
     app("mirror", shared, { settings: { url: apiUrl }, needs: { invoices: receive({ database: postgres() }) } }),
     app("ingest", { python: ingest }),
+    app("vault", node("./apps/vault", { env: { KEY: key, INLINE: secret() } }), { settings: { key, token } }),
 ];
 "#, "import { node, receive } from \"./generated/zirbana.ts\";\nnode(\"./apps/docs\", { env: { API_URL: \"apiUrl\" } });\nreceive({ database: \"ledger\" });\n", &[(2, "TS2322"), (3, "TS2322")])]
 #[case::python(PYTHON, r#"
 api_url, twice = g.setting("https://api.example.com"), g.setting("info")
+key, token = g.secret(), g.secret()
 ledger, warehouse = g.postgres(), g.postgres()
 ingest: g.Package = {"folder": "./apps/ingest", "env": {"API_URL": api_url, "NAMED": "apiUrl"}}
 shared = g.node("./apps/portfolio", env={"API_URL": api_url, "COPY": g.setting("https://api.example.com"), "LEVEL": twice, "LOOSE": g.setting("loose")})
@@ -1036,6 +1147,7 @@ document = [
     ),
     g.app("mirror", shared, settings={"url": api_url}, needs={"invoices": g.receive(database=g.postgres())}),
     g.app("ingest", {"python": ingest}),
+    g.app("vault", g.node("./apps/vault", env={"KEY": key, "INLINE": g.secret()}), settings={"key": key, "token": token}),
 ]
 "#, "\ng.node(\"./apps/docs\", env={\"API_URL\": \"apiUrl\"})\ng.receive(database=\"ledger\")\n", &[(2, "invalid-argument-type"), (3, "invalid-argument-type")])]
 fn builder_prints_the_key_of_the_one_value_of_its_map_that_is_the_object_a_keyed_field_holds(
@@ -1076,12 +1188,15 @@ fn builder_prints_the_key_of_the_one_value_of_its_map_that_is_the_object_a_keyed
             },
             "Request": { "oneOf": [form("postgres", json!([]), json!({})), form("receive", json!([]), json!({ "database": { "type": "string", "x-zirbana": { "key": "needs" } } }))] },
             "Setting": {
-                "oneOf": [{
-                    "type": "object",
-                    "properties": { "setting": { "type": "string" } },
-                    "required": ["setting"],
-                    "x-zirbana": { "builder": { "name": "setting", "module": "zirbana", "positional": ["setting"] } },
-                }],
+                "oneOf": [
+                    {
+                        "type": "object",
+                        "properties": { "setting": { "type": "string" } },
+                        "required": ["setting"],
+                        "x-zirbana": { "builder": { "name": "setting", "module": "zirbana", "positional": ["setting"] } },
+                    },
+                    { "const": "secret", "type": "string", "x-zirbana": { "builder": { "name": "secret", "module": "zirbana", "positional": [] } } },
+                ],
             },
             "Source": {
                 "oneOf": [
@@ -1113,13 +1228,67 @@ fn builder_prints_the_key_of_the_one_value_of_its_map_that_is_the_object_a_keyed
                     "needs": { "invoices": { "receive": { "database": { "postgres": {} } } } },
                     "source": { "node": { "folder": "./apps/portfolio", "env": env("url") } },
                 },
-                { "id": "app:ingest", "source": { "python": { "folder": "./apps/ingest", "env": { "API_URL": { "setting": "https://api.example.com" }, "NAMED": "apiUrl" } } } },
+                {
+                    "id": "app:ingest",
+                    "source": {
+                        "python": { "folder": "./apps/ingest", "env": { "API_URL": { "setting": "https://api.example.com" }, "NAMED": "apiUrl" } },
+                    },
+                },
+                {
+                    "id": "app:vault",
+                    "settings": { "key": "secret", "token": "secret" },
+                    "source": { "node": { "folder": "./apps/vault", "env": { "KEY": "key", "INLINE": "secret" } } },
+                },
             ]),
             owned(refused)
         ),
-        "the key of the one setting or need that is the same object, the value as passed where two keys, none, or only an equal object hold it, each app \
-         keying its own copy of one source, a source a writer states whole typed to hold a key or a value, and of the wrong calls, a key as text where the \
-         value is wanted, each refused"
+        "the key of the one setting or need that is the same object, the value as passed where two keys, none, or only an equal object hold it, \
+         each app keying its own copy of one source, a source a writer states whole typed to hold a key or a value, each call of a word's builder \
+         its own value printed as that word, and of the wrong calls, a key as text where the value is wanted, each refused"
+    );
+    Ok(())
+}
+
+// --- [RECORDS]
+
+#[test]
+fn relational_database_reads_each_property_of_its_values_and_refuses_one_missing_or_malformed_by_name() -> Result<(), Unran> {
+    let calls = r#"
+import { relationalDatabase } from "./generated/zirbana.ts";
+const refused = (call: () => unknown): string => { try { call(); return "accepted"; } catch (error) { return String(error); } };
+const values = {
+    HOST: "db.internal", PORT: "6432", USER: "shop", PASSWORD: "p4ss", DATABASE: "orders",
+    URL: "postgres://url", POOL_URL: "postgres://pool", READ_URL: "postgres://read", TLS: "true",
+};
+const read = relationalDatabase(values);
+const { HOST: _, ...hostless } = values;
+export const document = [
+    read, [read.password, read.url, read.poolUrl, read.readUrl],
+    [relationalDatabase({ ...values, PORT: "1" }).port, relationalDatabase({ ...values, PORT: "65535", TLS: "false" }).tls],
+    refused(() => relationalDatabase({ ...values, PORT: "0", TLS: "yes" })), refused(() => relationalDatabase({ ...values, PORT: "65536" })),
+    refused(() => relationalDatabase(hostless)),
+];
+"#;
+    assert_eq!(
+        ran(TYPESCRIPT, &rooted(&json!({ "backend": { "type": "string" } }), &json!(["backend"]), &json!({})), calls, "")?,
+        (
+            json!([
+                {
+                    "host": "db.internal", "port": 6432, "user": "shop", "database": "orders", "tls": true,
+                    "password": "<hidden>", "url": "<hidden>", "poolUrl": "<hidden>", "readUrl": "<hidden>",
+                },
+                ["p4ss", "postgres://url", "postgres://pool", "postgres://read"],
+                [1, false],
+                "Error: relational-database values cannot be read: PORT holds \"0\", not a port from 1 to 65535, \
+                 TLS holds \"yes\", not true or false",
+                "Error: relational-database values cannot be read: PORT holds \"65536\", not a port from 1 to 65535",
+                "Error: relational-database values cannot be read: HOST is not set",
+            ]),
+            Vec::new()
+        ),
+        "each property read as its kind, a secret one read whole and printed hidden, ports 1 and 65535 and TLS `false` taken, \
+         and ports 0 and 65536, TLS other than `true` or `false`, and a missing property each refused by its property, \
+         every refusal of one read in one error"
     );
     Ok(())
 }

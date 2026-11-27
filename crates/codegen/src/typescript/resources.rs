@@ -12,6 +12,7 @@ use jsonc_parser::ParseOptions;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_with::{OneOrMany, serde_as};
+use zirbana_catalog::{Interface, interface};
 use zirbana_types::{Category, Strict};
 
 use crate::{App, ConfigError, Need, Read, Unplaced, Valued, header, record, records, valued};
@@ -23,6 +24,17 @@ enum Usage {
     Files,
     Exclude,
 }
+
+// --- [CONSTANTS] -----------------------------------------------------------------------
+
+const SEALED: &str = r#"const hiding = Object.defineProperty({}, "toJSON", {
+    value(this: object): object {
+        return Object.fromEntries(Object.entries(Object.getOwnPropertyDescriptors(this)).map(([key, field]) => [key, field.get === undefined ? field.value : "<hidden>"]));
+    },
+});
+
+const sealed = <const Open extends object, const Secret extends object>(open: Open, secret: Secret): Open & Secret =>
+    Object.setPrototypeOf(Object.defineProperties(open, Object.fromEntries(Object.entries(secret).map(([key, value]) => [key, { get: () => value, enumerable: true }]))), hiding);"#;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -131,19 +143,53 @@ struct Project {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub fn written(app: &App) -> Result<String, fmt::Error> {
-    const SEALED: &str = r#"const hiding = Object.defineProperty({}, "toJSON", {
-    value(this: object): object {
-        return Object.fromEntries(Object.entries(Object.getOwnPropertyDescriptors(this)).map(([key, field]) => [key, field.get === undefined ? field.value : "<hidden>"]));
-    },
-});
+fn block(lines: impl IntoIterator<Item = js::Tokens>) -> js::Tokens {
+    match &lines.into_iter().collect::<Vec<_>>() {
+        [] => quote!({}),
+        lines => quote! {
+            {
+                $(for line in lines => $line$['\r'])
+            }
+        },
+    }
+}
 
-const sealed = <const Open extends object, const Secret extends object>(open: Open, secret: Secret): Open & Secret =>
-    Object.setPrototypeOf(Object.defineProperties(open, Object.fromEntries(Object.entries(secret).map(([key, value]) => [key, { get: () => value, enumerable: true }]))), hiding);"#;
-    const READ: &str = "const env = (globalThis as unknown as { process: { env: Record<string, string | undefined> } }).process.env;
-    const refused: string[] = [];
+fn literal<'name>(entries: impl IntoIterator<Item = (&'name str, js::Tokens, bool)>, lined: bool) -> js::Tokens {
+    let object = |listed: &[(&str, js::Tokens, bool)], apart: bool| match listed {
+        [] => quote!({}),
+        listed if apart => block(listed.iter().map(|(name, read, _)| quote!($(*name): $read,))),
+        listed => quote!({ $(for (name, read, _) in listed join (, ) => $(*name): $read) }),
+    };
+    let (hidden, open) = entries.into_iter().partition::<Vec<_>, _>(|(_, _, hidden)| *hidden);
+    let open = object(&open, lined);
+    match &hidden {
+        [] => open,
+        hidden => quote!(sealed($open, $(object(hidden, false)))),
+    }
+}
+
+fn fields(need: &Need) -> Vec<Field> {
+    let literal = |name: &str, literal: &'static str| Field { name: name.to_owned(), typed: quote!($literal), read: quote!($literal), hidden: false };
+    let addressed = match need.category {
+        Category::ObjectStorage => vec![literal("forcePathStyle", "true"), literal("requestChecksumCalculation", r#""WHEN_REQUIRED""#)],
+        Category::RelationalDatabase | Category::Cache | Category::KeyValue | Category::Queue | Category::Stream | Category::Identity | Category::Mail | Category::ReverseProxy => Vec::new(),
+    };
+    let read = valued(need).map(|Valued { property, variable, read, hidden }| {
+        let (typed, read) = match read {
+            Read::Text => (quote!(string), quote!(text($(quoted(variable))))),
+            Read::Port => (quote!(number), quote!(port($(quoted(variable))))),
+            Read::Word(member) => (quote!($(quoted(member.to_string()))), quote!(word($(quoted(variable)), $(quoted(member.to_string()))))),
+            Read::Flag => (quote!(boolean), quote!(flag($(quoted(variable))))),
+        };
+        Field { name: AsLowerCamelCase(property.to_string()).to_string(), typed, read, hidden }
+    });
+    read.chain(addressed).collect()
+}
+
+fn body(source: Option<&str>, typed: &str, found: &js::Tokens, reads: impl IntoIterator<Item = Read>, refused: &str) -> js::Tokens {
+    const READ: &str = "const refused: string[] = [];
     const read = (name: string): string | undefined => {
-        const value = env[name];
+        const value = values[name];
         if (value === undefined) refused.push(`${name} is not set`);
         return value;
     };";
@@ -163,51 +209,8 @@ const sealed = <const Open extends object, const Secret extends object>(open: Op
         if (value !== undefined && value !== "true" && value !== "false") refused.push(`${name} holds ${JSON.stringify(value)}, not true or false`);
         return value === "true";
     };"#;
-    fn block(lines: impl IntoIterator<Item = js::Tokens>) -> js::Tokens {
-        match &lines.into_iter().collect::<Vec<_>>() {
-            [] => quote!({}),
-            lines => quote! {
-                {
-                    $(for line in lines => $line$['\r'])
-                }
-            },
-        }
-    }
-    fn literal<'name>(entries: impl IntoIterator<Item = (&'name str, js::Tokens, bool)>, lined: bool) -> js::Tokens {
-        let object = |listed: &[(&str, js::Tokens, bool)], apart: bool| match listed {
-            [] => quote!({}),
-            listed if apart => block(listed.iter().map(|(name, read, _)| quote!($(*name): $read,))),
-            listed => quote!({ $(for (name, read, _) in listed join (, ) => $(*name): $read) }),
-        };
-        let (hidden, open) = entries.into_iter().partition::<Vec<_>, _>(|(_, _, hidden)| *hidden);
-        let open = object(&open, lined);
-        match &hidden {
-            [] => open,
-            hidden => quote!(sealed($open, $(object(hidden, false)))),
-        }
-    }
-    let fields = |need: &Need| -> Vec<Field> {
-        let literal = |name: &str, literal: &'static str| Field { name: name.to_owned(), typed: quote!($literal), read: quote!($literal), hidden: false };
-        let addressed = match need.category {
-            Category::ObjectStorage => vec![literal("forcePathStyle", "true"), literal("requestChecksumCalculation", r#""WHEN_REQUIRED""#)],
-            Category::RelationalDatabase | Category::Cache | Category::KeyValue | Category::Queue | Category::Stream | Category::Identity | Category::Mail | Category::ReverseProxy => Vec::new(),
-        };
-        let read = valued(need).map(|Valued { property, variable, read, hidden }| {
-            let (typed, read) = match read {
-                Read::Text => (quote!(string), quote!(text($(quoted(variable))))),
-                Read::Port => (quote!(number), quote!(port($(quoted(variable))))),
-                Read::Word(member) => (quote!($(quoted(member.to_string()))), quote!(word($(quoted(variable)), $(quoted(member.to_string()))))),
-                Read::Flag => (quote!(boolean), quote!(flag($(quoted(variable))))),
-            };
-            Field { name: AsLowerCamelCase(property.to_string()).to_string(), typed, read, hidden }
-        });
-        read.chain(addressed).collect()
-    };
-    let needs = app.needs.iter().map(|(key, need)| (key.as_ref(), record(need), fields(need))).collect::<Vec<_>>();
-    let settings = app.settings.iter().map(|(key, setting)| Field { name: key.to_string(), typed: quote!(string), read: quote!(text($(quoted(&setting.variable)))), hidden: setting.secret });
-    let settings = settings.collect::<Vec<_>>();
-    let reads = app.needs.values().flat_map(valued).map(|valued| valued.read).chain(settings.first().map(|_| Read::Text));
     let used = reads
+        .into_iter()
         .map(|read| match read {
             Read::Text => TEXT,
             Read::Port => PORT,
@@ -216,24 +219,33 @@ const sealed = <const Open extends object, const Secret extends object>(open: Op
         })
         .collect::<BTreeSet<_>>();
     let helpers = [TEXT, PORT, WORD, FLAG].into_iter().filter(|helper| used.contains(helper));
+    quote! {
+        {
+            $(if let Some(source) = source => $source$['\r'])
+            $READ
+            $(for helper in helpers => $helper$['\r'])
+            const found: $typed = $(found);
+            if (refused.length > 0) $refused
+            return found;
+        }
+    }
+}
+
+pub fn written(app: &App) -> Result<String, fmt::Error> {
+    const SOURCE: &str = "const values = (globalThis as unknown as { process: { env: Record<string, string | undefined> } }).process.env;";
+    let needs = app.needs.iter().map(|(key, need)| (key.as_ref(), record(need), fields(need))).collect::<Vec<_>>();
+    let settings = app.settings.iter().map(|(key, setting)| Field { name: key.to_string(), typed: quote!(string), read: quote!(text($(quoted(&setting.variable)))), hidden: setting.secret });
+    let settings = settings.collect::<Vec<_>>();
+    let reads = app.needs.values().flat_map(valued).map(|valued| valued.read).chain(settings.first().map(|_| Read::Text));
     let hidden = needs.iter().flat_map(|(_, _, held)| held).chain(&settings).any(|field| field.hidden);
     let typed = needs.iter().map(|(key, interface, _)| quote!(readonly $(*key): $interface;)).chain(settings.iter().map(|field| quote!(readonly $(&field.name): $(&field.typed);)));
     let found = needs.iter().map(|(key, _, held)| (*key, literal(held.iter().map(|field| (field.name.as_str(), field.read.clone(), field.hidden)), false), false));
     let found = literal(found.chain(settings.iter().map(|field| (field.name.as_str(), field.read.clone(), field.hidden))), true);
     let name = &app.name;
     let refused = format!("throw new Error(`app {name} cannot read its resources: ${{refused.join(\", \")}}: start it with \\`zirbana exec {name} -- <command>\\``);");
-    let body = if needs.is_empty() && settings.is_empty() {
-        quote!(({});)
-    } else {
-        quote! {
-            {
-                $READ
-                $(for helper in helpers => $helper$['\r'])
-                const found: Resources = $found;
-                if (refused.length > 0) $refused
-                return found;
-            };
-        }
+    let read = match (needs.is_empty(), settings.is_empty()) {
+        (true, true) => quote!(({})),
+        (false, _) | (_, false) => body(Some(SOURCE), "Resources", &found, reads, &refused),
     };
     let fixtures = app.needs.iter().map(|(key, need)| quote!($(key.as_ref()): $(need.request.to_string()),));
     let tokens: js::Tokens = quote! {
@@ -245,11 +257,30 @@ const sealed = <const Open extends object, const Secret extends object>(open: Op
         $['\n']
         export interface Resources $(block(typed))
         $['\n']
-        export const resources = (): Resources => $body
+        export const resources = (): Resources => $read;
         $['\n']
         export const fixtures = $(block(fixtures)) as const;
     };
     tokens.to_file_string()
+}
+
+pub(crate) fn category(category: Category) -> ([String; 2], js::Tokens) {
+    let Interface { instance: (_, member), limit: _, dot: _, endings: _, properties } = interface(category);
+    let variables = properties.iter().map(|property| (*property, property.to_string())).collect();
+    let need = Need { category, member, request: Value::Null, variable: String::new(), variables };
+    let named = record(&need);
+    let reader = AsLowerCamelCase(&named).to_string();
+    let held = fields(&need);
+    let found = literal(held.iter().map(|field| (field.name.as_str(), field.read.clone(), field.hidden)), true);
+    let refused = format!("throw new Error(`{category} values cannot be read: ${{refused.join(\", \")}}`);");
+    let read = body(None, &named, &found, valued(&need).map(|valued| valued.read), &refused);
+    let tokens = quote! {
+        $(if held.iter().any(|field| field.hidden) => $SEALED$['\n'])
+        export interface $(&named) $(block(held.iter().map(|field| quote!(readonly $(&field.name): $(&field.typed);))))
+        $['\n']
+        export const $(&reader) = (values: { readonly [key: string]: string }): $(&named) => $read;
+    };
+    ([named, reader], tokens)
 }
 
 pub fn path(folder: &Path, configs: &BTreeMap<PathBuf, Config>) -> Result<PathBuf, ConfigError> {

@@ -10,11 +10,11 @@ use serde_json::Value;
 use zirbana_catalog::Base;
 use zirbana_codegen::typescript::resources::Config;
 use zirbana_codegen::{App, CodegenError, ConfigError, Need, Setting, Unplaced, csharp, python, rust, typescript};
-use zirbana_document::{Document, Source, fixture, given, variable};
+use zirbana_document::{Document, DocumentError, Source, fixture, given, variable};
 use zirbana_planner::folder::Own;
 use zirbana_types::{Key, Name, Scope};
 
-use crate::{EngineError, Operation};
+use crate::error::EngineError;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -123,7 +123,7 @@ pub(crate) fn kept(document: &Document, bytes: &[u8], home: &Path) -> Result<Vec
         staged.write_all(wanted)?;
         staged.persist(place).map(drop).map_err(|kept| kept.error)
     }
-    let Written { apps } = zirbana_types::read(bytes).map_err(|source| EngineError::Decode { operation: Operation::Read, source })?;
+    let Written { apps } = zirbana_types::read(bytes).map_err(|source| EngineError::Refused { source: DocumentError::Shape(source), written: None })?;
     let placed = iter::zip(&document.apps, apps).map(|(app, Requests { needs })| placed(app, &record(app, needs))).collect::<Result<Vec<_>, _>>()?;
     let files = placed.into_iter().flatten().map(|(file, text)| {
         written(&file.parent().unwrap_or_else(|| Path::new("")).join(".gitignore"), b"*\n")?;

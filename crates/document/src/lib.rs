@@ -49,6 +49,14 @@ pub struct Document {
     pub environments: Vec<Environment> = Vec::new(),
 }
 
+impl Document {
+    #[must_use]
+    pub fn environment(&self, name: &Name) -> Option<&Environment> { self.environments.iter().find(|held| held.id.name == *name) }
+
+    #[must_use]
+    pub fn bucketed(&self) -> bool { self.forms.contains(&Vendor::Cloudflare) && self.environments.iter().any(|held| !held.machines.is_empty()) }
+}
+
 // --- [ERRORS] --------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
@@ -90,7 +98,7 @@ mod slots;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use app::{App, Identity, Image, Named, Objects, Process, Queue, ROOT_KEY, Receive, Request, Setting, Source, Steady, Stream, fixture, folder, given, machine_key, shared, variable};
+pub use app::{App, Identity, Image, Named, Objects, Process, Queue, ROOT_KEY, Receive, Request, Setting, Source, Steady, Stream, fixture, folder, given, machine_key, processes, shared, variable};
 pub use environment::{Environment, Instance, Machine, Move, On, Place, Route, Scheduling, Serve, Set, Ssh, Target, answered};
 pub use local::{Binary, CommandLine, Container, ContainerLogs, Daemon, Docker, DockerStart, Limits, Local, Logs, Program, UserName, WorkingDirectory};
 pub use slots::{Bucket, Capacity, Member, Network, Zone};

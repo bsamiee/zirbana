@@ -1,38 +1,41 @@
-use core::fmt::{self, Write as _};
 use core::iter;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
+use std::path::Path;
+use std::sync::Arc;
 
-use futures::{StreamExt as _, TryStreamExt as _, stream};
-use nonempty_collections::nev;
+use futures::future::OptionFuture;
+use futures::{StreamExt as _, stream};
+use itertools::Itertools as _;
+use nonempty_collections::{NEVec, nev};
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use tokio::net::UnixStream;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::oneshot;
 use tokio_util::codec::{Framed, LinesCodec};
-use zirbana_catalog::{Member, machine, ports, secrets};
-use zirbana_document::{Container, Document};
-use zirbana_drivers::DriverError;
-use zirbana_drivers::docker::{Docker, changed, daemon, observed};
+use zirbana_catalog::{machine, ports, secrets};
+use zirbana_document::{Container, Document, processes};
+use zirbana_drivers::docker::{Docker, changed, observed};
 use zirbana_drivers::share::postgres::read;
 use zirbana_drivers::share::{carried, planned};
-use zirbana_executor::applied;
+use zirbana_drivers::{DriverError, locked};
+use zirbana_executor::{Drivers as _, applied};
 use zirbana_planner::PlanError;
-use zirbana_planner::docker::{Project, Steps, name, part, project, published};
-use zirbana_planner::folder::{Own, kept};
-use zirbana_planner::share::{Wanted, mover, senders, worked};
+use zirbana_planner::docker::{Project, Steps, endpoint, name, part, project, published};
+use zirbana_planner::folder::{Own, Subfolder, kept};
+use zirbana_planner::share::{Row, Wanted, mover, senders, worked};
 use zirbana_resolver::{Instance, Keep, Resources, ShareKind, resolved, spelled};
-use zirbana_store::{Holds, Part, Record, Replaced, StoreError, drawn, files, ported, shared, updated};
-use zirbana_types::{Category, Generated, Name, Owner, Scope};
+use zirbana_store::{Holds, Part, Record, Replaced, StoreError, drawn, ported, shared, updated};
+use zirbana_types::{Generated, Name, Owner, Scope};
 
 use super::apply::{Here, guested};
 use super::emit::emitted;
-use super::plan::{docker, install, steps};
 use super::session::held;
 use super::tend::tended;
-use crate::{EngineError, Host, Operation, SYSTEM, processors, runtime};
+use crate::error::{EngineError, Operation};
+use crate::host::{Host, SYSTEM, printed, processors, runtime};
+use crate::local::{agent, docker, install, steps};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -43,10 +46,18 @@ pub(crate) struct Started {
     pub(crate) replaced: BTreeMap<(Name, NonZero<u16>), NonZero<u16>>,
 }
 
-#[derive(Clone)]
+struct Asked<'resolved> {
+    owner: &'resolved Owner,
+    spelling: String,
+    work: Vec<Row>,
+    holds: Holds,
+    extensions: &'resolved BTreeSet<String>,
+    folder: Option<&'resolved Path>,
+}
+
 struct Wanting {
     instance: Name,
-    member: Member,
+    ports: &'static [NonZero<u16>],
     volume: String,
     secrets: &'static [Generated],
     asked: Vec<(String, Holds)>,
@@ -74,53 +85,61 @@ pub(crate) async fn redrawn(
 }
 
 pub(crate) async fn started(document: &Document, host: &Host, containers: &[Container<Keep>], instances: &[Instance], bound: NonZero<usize>) -> Result<Started, EngineError> {
-    let (backend, home) = (&document.backend, &host.home.home);
-    let unshared = instances.iter().flat_map(|instance| &instance.shares).find_map(|share| matches!(share.kind, ShareKind::Project).then(|| share.owner.clone()));
-    if let Some(owner) = unshared {
-        return Err(EngineError::Unshared { owner, category: Category::Identity });
-    }
-    let work = |kind: &ShareKind| match kind {
-        ShareKind::Database { extensions: _, structure: _, queues, streams } => worked(queues, streams),
-        ShareKind::Bucket | ShareKind::Prefix | ShareKind::Project => Vec::new(),
-    };
-    let holding = |kind: &ShareKind| match kind {
-        ShareKind::Database { extensions: _, structure: Some(_), queues: _, streams: _ } => Holds::Migrated,
-        ShareKind::Database { extensions: _, structure: None, queues: _, streams: _ } | ShareKind::Prefix | ShareKind::Project => Holds::Login,
-        ShareKind::Bucket => Holds::Key,
-    };
-    let wanting = instances
-        .iter()
-        .map(|Instance { category, shares, placed: member }| {
-            let instance = Name::try_new(zirbana_catalog::instance(*category, *member)).map_err(|refusal| PlanError::Refused(nev![refusal]))?;
-            let secrets = secrets(*category, *member).ok_or(DriverError::Unshared { member: *member })?;
-            let asked = shares.iter().flat_map(|share| {
-                let (spelling, rows) = (spelled(&share.owner, *category), work(&share.kind));
-                let logins = iter::chain((!rows.is_empty()).then(|| mover(&spelling)), senders(&rows).into_iter().map(str::to_owned)).map(|role| (role, Holds::Login));
-                iter::once((spelling, holding(&share.kind))).chain(logins).collect::<Vec<_>>()
-            });
-            let asked = asked.collect();
-            let volume = name(&project(backend), &instance);
-            Ok::<_, EngineError>(Wanting { instance, member: *member, volume, secrets, asked })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let parts = wanting.iter().map(|asking| asking.instance.clone()).collect::<Vec<_>>();
+    let (backend, home, project, none) = (&document.backend, &host.home.home, project(&document.backend), BTreeSet::new());
     let unkept = |instance: &Name| EngineError::Unkept { instance: instance.clone() };
+    let asks = instances.iter().map(|instance| {
+        let asked = instance.shares.iter().map(|share| {
+            let (work, holds, extensions, folder) = match &share.kind {
+                ShareKind::Database { extensions, structure: Some(structure), queues, streams } => (worked(queues, streams), Holds::Migrated, extensions, Some(structure.folder.as_path())),
+                ShareKind::Database { extensions, structure: None, queues, streams } => (worked(queues, streams), Holds::Login, extensions, None),
+                ShareKind::Bucket => (Vec::new(), Holds::Key, &none, None),
+                ShareKind::Prefix | ShareKind::Project => (Vec::new(), Holds::Login, &none, None),
+            };
+            Asked { owner: &share.owner, spelling: spelled(&share.owner, instance.category), work, holds, extensions, folder }
+        });
+        asked.collect::<Vec<_>>()
+    });
+    let asks = asks.collect::<Vec<_>>();
+    let wanting = iter::zip(instances, &asks).map(|(Instance { category, shares, placed: member }, asked)| {
+        if let Some(share) = shares.iter().find(|share| matches!(share.kind, ShareKind::Project)) {
+            return Err(EngineError::Unshared { owner: share.owner.clone(), category: *category });
+        }
+        let instance = Name::try_new(zirbana_catalog::instance(*category, *member)).map_err(|refusal| PlanError::Refused(nev![refusal]))?;
+        let secrets = secrets(*category, *member).ok_or(DriverError::Unshared { member: *member })?;
+        let logins = asked.iter().flat_map(|Asked { owner: _, spelling, work, holds, extensions: _, folder: _ }| {
+            let roles = iter::chain((!work.is_empty()).then(|| mover(spelling)), senders(work).into_iter().map(str::to_owned));
+            iter::chain([(spelling.clone(), *holds)], roles.map(|role| (role, Holds::Login)))
+        });
+        let volume = name(&project, &instance);
+        Ok(Wanting { instance, ports: ports(*member), volume, secrets, asked: logins.collect() })
+    });
+    let wanting = wanting.collect::<Result<Arc<[_]>, EngineError>>()?;
+    let parts = wanting.iter().map(|asking| asking.instance.clone()).collect::<Vec<_>>();
+    let needs = !containers.is_empty() || !instances.is_empty();
     tended(home, bound).await;
-    let (_guest, _restarted, _lock) = guested(document, host, true).await?;
-    let docker = docker(host).await?;
-    let (session, _) = held(home, &project(backend)).await?;
-    let daemon = daemon(&docker).await?;
-    let engine = kept(Scope::User, home, Own::Folder);
-    let [_, lock] = files(&engine, backend);
+    let (_guest, _restarted, guarding) = guested(document, host, needs).await?;
+    drop(guarding);
+    let here = Here { host, sizes: document.local.docker, docker: None };
+    for change in &agent(host, document).await? {
+        here.supervised(change).await?;
+    }
+    let (session, _) = held(home, &project).await?;
+    if !needs {
+        return Ok(Started { session, parts, record: Record::default(), replaced: BTreeMap::new() });
+    }
+    let (docker, daemon) = docker(host).await?.ok_or_else(|| DriverError::Stopped { socket: endpoint(SYSTEM, home) })?;
+    let _holding = locked(kept(Scope::User, home, Own::ProjectLock { project: &project })).await?;
+    let (engine, named) = (kept(Scope::User, home, Own::In(Subfolder::Store)), Project { name: &project, session: &project });
     let mut replaced = BTreeMap::new();
     let record = redrawn(&docker, &parts, bound, async |refused: &BTreeSet<NonZero<u16>>| {
-        let (running, _, _, volumes) = observed(&docker, backend, bound).await?;
-        let (names, publishing) = (volumes.into_iter().map(|volume| volume.name).collect::<BTreeSet<_>>(), published(&running));
-        let (drawing, refusing, (tell, told)) = (wanting.clone(), refused.clone(), oneshot::channel());
+        let observed = observed(&docker, backend, bound).await?;
+        let (running, _, _, volumes) = &observed;
+        let (claimed, publishing) = (volumes.iter().map(|volume| volume.name.clone()).collect::<BTreeSet<_>>(), published(running));
+        let (drawing, refusing, (tell, mut told)) = (Arc::clone(&wanting), refused.clone(), oneshot::channel());
         let record = updated(&engine, backend, move |before| {
-            let members = drawing.iter().map(|asking| Part { instance: asking.instance.clone(), volume: &asking.volume, secrets: asking.secrets }).collect::<Vec<_>>();
-            let drawn = drawn(before, &members, &names, UnwrapErr(SysRng)).map_err(StoreError::Lost)?;
-            let wanted = drawing.iter().flat_map(|asking| ports(asking.member).iter().map(|port| (&asking.instance, *port)));
+            let members = drawing.iter().map(|asking| Part { instance: asking.instance.clone(), volume: &asking.volume, secrets: asking.secrets });
+            let drawn = drawn(before, &members.collect::<Vec<_>>(), &claimed, UnwrapErr(SysRng)).map_err(StoreError::Lost)?;
+            let wanted = drawing.iter().flat_map(|asking| asking.ports.iter().map(|port| (&asking.instance, *port)));
             let (ported, moved) = ported(&drawn, wanted, &publishing, &refusing)?;
             let after = drawing.iter().fold(ported, |record, asking| {
                 let asked = asking.asked.iter().map(|(spelling, holds)| (spelling.as_str(), *holds));
@@ -131,87 +150,87 @@ pub(crate) async fn started(document: &Document, host: &Host, containers: &[Cont
             }
         })
         .await?;
-        let moved = told.await.map_err(|source| EngineError::Io { operation: Operation::Lock(lock.clone()), source: io::Error::other(source) })?;
+        #[expect(clippy::expect_used, reason = "`updated` returns a record once its change sent the moved ports")]
+        let moved = told.try_recv().expect("the moved ports of a change that ran");
         for Replaced { instance, port, was } in moved {
             replaced.entry((instance, port)).or_insert(was);
         }
-        let machines = iter::zip(instances, &parts)
-            .map(|(Instance { category, shares: _, placed: member }, instance)| {
-                let stored = record.instances.get(instance).ok_or_else(|| unkept(instance))?;
-                let formed = machine(*category, *member, instance, &stored.secrets).ok_or_else(|| unkept(instance))?;
-                Ok::<_, EngineError>(part(&Project { name: &project(backend), session: &project(backend) }, instance, *member, formed, &stored.ports, containers, &daemon)?)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok((record, steps(&docker, host, backend, containers, &machines, bound).await?))
+        let machines = iter::zip(instances, &*wanting).map(|(stated, asking)| {
+            let stored = record.instances.get(&asking.instance).ok_or_else(|| unkept(&asking.instance))?;
+            let formed = machine(stated.category, stated.placed, &asking.instance, &stored.secrets).ok_or_else(|| unkept(&asking.instance))?;
+            Ok::<_, EngineError>(part(&named, &asking.instance, stated.placed, formed, &stored.ports, containers, &daemon)?)
+        });
+        let machines = machines.collect::<Result<Vec<_>, _>>()?;
+        Ok((record, steps(host, backend, containers, &machines, &observed, daemon.gateway, bound).await?))
     })
     .await?;
-    let none = BTreeSet::new();
-    #[expect(clippy::expect_used, reason = "`clamp` holds each count within `u16`")]
+    let counts = document.apps.iter().map(|app| (&app.id, processes(app).count().min(usize::from(u16::MAX)))).collect::<BTreeMap<_, _>>();
+    #[expect(clippy::expect_used, reason = "`min` holds each count within `u16`")]
     let replicas = |owner: &Owner| match owner {
-        Owner::App { app, key: _ } => {
-            let processes = document.apps.iter().find(|declared| declared.id == *app).map_or(0, |declared| declared.processes.len());
-            u16::try_from(processes.clamp(1, usize::from(u16::MAX))).expect("a count clamped to `u16`")
-        }
+        Owner::App { app, key: _ } => counts.get(app).map_or(0, |count| u16::try_from(*count).expect("a count within `u16`")),
         Owner::Backend { name: _ } => 1,
     };
-    for (stated, instance) in iter::zip(instances, &parts) {
-        let stored = record.instances.get(instance).ok_or_else(|| unkept(instance))?;
-        let spellings = stated.shares.iter().map(|share| spelled(&share.owner, stated.category)).collect::<Vec<_>>();
-        let folders = stream::iter(&stated.shares)
-            .map(async |share| match &share.kind {
-                ShareKind::Database { extensions: _, structure: Some(structure), queues: _, streams: _ } => read(&structure.folder).await.map(Some),
-                ShareKind::Database { extensions: _, structure: None, queues: _, streams: _ } | ShareKind::Bucket | ShareKind::Prefix | ShareKind::Project => Ok(None),
-            })
-            .buffered(bound.get())
-            .try_collect::<Vec<_>>()
-            .await?;
-        let works = stated.shares.iter().map(|share| work(&share.kind)).collect::<Vec<_>>();
-        let wanted = iter::zip(&stated.shares, iter::zip(&spellings, iter::zip(&folders, &works))).map(|(share, (spelling, (folder, rows)))| {
-            let extensions = match &share.kind {
-                ShareKind::Database { extensions, structure: _, queues: _, streams: _ } => extensions,
-                ShareKind::Bucket | ShareKind::Prefix | ShareKind::Project => &none,
-            };
-            Wanted { owner: &share.owner, spelling, extensions, folder: folder.as_ref(), replicas: replicas(&share.owner), work: rows }
-        });
-        let plan = planned(stated.placed, instance, stored, &wanted.collect::<Vec<_>>()).await?;
-        carried(instance, stored, &plan).await?;
-    }
+    let stores = parts.iter().map(|instance| record.instances.get(instance).ok_or_else(|| unkept(instance))).collect::<Result<Vec<_>, _>>()?;
+    let outcomes = stream::iter(iter::zip(instances, iter::zip(&asks, iter::zip(&parts, stores))))
+        .map(async |(stated, (asked, (instance, stored)))| -> Result<(), NEVec<DriverError>> {
+            let reading = stream::iter(asked).map(async |asking| OptionFuture::from(asking.folder.map(read)).await.transpose());
+            let (folders, unread): (Vec<_>, Vec<_>) = reading.buffered(bound.get()).collect::<Vec<_>>().await.into_iter().partition_result();
+            NEVec::try_from_vec(unread).map_or(Ok(()), Err)?;
+            let wanted = iter::zip(asked, &folders).map(|(asking, folder)| Wanted {
+                owner: asking.owner,
+                spelling: &asking.spelling,
+                extensions: asking.extensions,
+                folder: folder.as_ref(),
+                replicas: replicas(asking.owner),
+                work: &asking.work,
+            });
+            let plan = planned(stated.placed, instance, stored, &wanted.collect::<Vec<_>>()).await?;
+            carried(instance, stored, &plan).await
+        })
+        .buffer_unordered(bound.get())
+        .collect::<Vec<_>>()
+        .await;
+    let failed = outcomes.into_iter().filter_map(Result::err).flatten().collect::<Vec<_>>();
+    NEVec::try_from_vec(failed).map_or(Ok(()), Err)?;
     Ok(Started { session, parts, record, replaced })
 }
 
 pub(crate) fn run(host: &Host) -> Result<(), EngineError> {
     let (written, document) = emitted(&host.home.home)?;
-    let Resources { containers, daemons: _, instances } = resolved(&document, SYSTEM).map_err(|refusals| written.refused(refusals))?;
+    let Resources { containers, daemons: _, instances } = resolved(&document, SYSTEM).map_err(|refusals| written.refused(None, refusals))?;
     let bound = processors()?;
-    let printed = |Started { session: _, parts, record, replaced }: &Started| -> Result<String, fmt::Error> {
-        let mut text = String::new();
-        for instance in parts {
-            let addresses = record.instances.get(instance).into_iter().flat_map(|stored| &stored.ports).map(|(port, loopback)| format!("127.0.0.1:{loopback} for port {port}"));
-            writeln!(text, "part {instance}: {}", addresses.collect::<Vec<_>>().join(", "))?;
-        }
-        for ((instance, port), was) in replaced {
-            match record.instances.get(instance).and_then(|stored| stored.ports.get(port)) {
-                Some(now) => writeln!(text, "port {port} of part {instance} moved from {was}, which another process holds, to {now}")?,
-                None => writeln!(text, "port {port} of part {instance} moved from {was}, which another process holds")?,
-            }
-        }
-        for file in &written.files {
-            writeln!(text, "file {}", file.display())?;
-        }
-        Ok(text)
+    let printing = |Started { session: _, parts, record, replaced }: &Started| -> Result<String, EngineError> {
+        let unkept = |instance: &Name| EngineError::Unkept { instance: instance.clone() };
+        let stored = |instance: &Name| record.instances.get(instance).map(|found| &found.ports).ok_or_else(|| unkept(instance));
+        let ported = parts.iter().map(|instance| Ok((instance, stored(instance)?))).collect::<Result<Vec<_>, EngineError>>()?;
+        let current = |instance: &Name, port: &NonZero<u16>| stored(instance)?.get(port).ok_or_else(|| unkept(instance));
+        let moved = replaced.iter().map(|((instance, port), was)| Ok((instance, port, was, current(instance, port)?)));
+        let moved = moved.collect::<Result<Vec<_>, EngineError>>()?;
+        let listed = ported.iter().format_with("", |(instance, ports), line| {
+            let entries = ports.iter().format_with(", ", |(port, loopback), entry| entry(&format_args!("127.0.0.1:{loopback} for port {port}")));
+            line(&format_args!("part {instance}: {entries}\n"))
+        });
+        let shifted = moved.iter().format_with("", |(instance, port, was, now), line| line(&format_args!("port {port} of part {instance} moved from {was}, which another process holds, to {now}\n")));
+        let filed = written.files.iter().format_with("", |file, line| line(&format_args!("file {}\n", file.display())));
+        Ok(format!("{listed}{shifted}{filed}"))
     };
     runtime()?.block_on(async {
-        let listening = |source| EngineError::Io { operation: Operation::Signal, source };
-        let (mut interrupted, mut terminated) = (signal(SignalKind::interrupt()).map_err(listening)?, signal(SignalKind::terminate()).map_err(listening)?);
-        let installing = install(host).await?;
-        zirbana_executor::carried(&Here { host, sizes: document.local.docker, docker: None }, bound, installing, Steps::default(), &[]).await?;
-        let mut started = started(&document, host, &containers, &instances, bound).await?;
-        let text = printed(&started).map_err(|source| EngineError::Io { operation: Operation::Print("the parts"), source: io::Error::other(source) })?;
-        crate::printed("the parts", text.as_bytes())?;
+        let listened = |kind| signal(kind).map_err(|source| EngineError::Io { operation: Operation::Signal, source });
+        let (mut interrupted, mut terminated) = (listened(SignalKind::interrupt())?, listened(SignalKind::terminate())?);
+        let holding = async {
+            let installing = install(host, &[]).await?;
+            zirbana_executor::carried(&Here { host, sizes: document.local.docker, docker: None }, bound, installing, Steps::default(), &[]).await?;
+            let mut started = started(&document, host, &containers, &instances, bound).await?;
+            printed("the parts", printing(&started)?.as_bytes())?;
+            Err::<(), _>(match started.session.next().await {
+                Some(Err(failure)) => EngineError::from(failure),
+                Some(Ok(_)) | None => EngineError::Closed,
+            })
+        };
         tokio::select! {
+            ended = holding => ended,
             Some(()) = interrupted.recv() => Ok(()),
             Some(()) = terminated.recv() => Ok(()),
-            Some(_) | None = started.session.next() => Err(EngineError::Closed),
         }
     })
 }

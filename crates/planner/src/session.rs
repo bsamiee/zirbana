@@ -12,13 +12,15 @@ pub struct Counts {
     labels: BTreeMap<String, Hold>,
     removing: BTreeSet<String>,
     free: Instant,
+    due: Duration,
+    idle: Duration,
 }
 
 impl Counts {
     // --- [HOLDS]
 
     #[must_use]
-    pub const fn new(started: Instant) -> Self { Self { labels: BTreeMap::new(), removing: BTreeSet::new(), free: started } }
+    pub const fn new(started: Instant, due: Duration, idle: Duration) -> Self { Self { labels: BTreeMap::new(), removing: BTreeSet::new(), free: started, due, idle } }
 
     #[must_use]
     pub fn held(mut self, label: &str) -> Self {
@@ -44,7 +46,7 @@ impl Counts {
 
     #[must_use]
     pub fn due(mut self, now: Instant) -> (Self, BTreeSet<String>) {
-        let due = self.labels.extract_if(.., |label, hold| waits(&self.removing, (label, hold)).is_some_and(|at| at <= now));
+        let due = self.labels.extract_if(.., |label, hold| waits(&self.removing, self.due, (label, hold)).is_some_and(|at| at <= now));
         let due = due.map(|(label, _)| label).collect::<BTreeSet<_>>();
         self.removing.extend(due.iter().cloned());
         (self, due)
@@ -64,15 +66,15 @@ impl Counts {
     // --- [WAITS]
 
     #[must_use]
-    pub fn next(&self) -> Option<Instant> { self.quiet().or_else(|| self.labels.iter().filter_map(|entry| waits(&self.removing, entry)).min()) }
+    pub fn next(&self) -> Option<Instant> {
+        let waiting = self.labels.iter().filter_map(|entry| waits(&self.removing, self.due, entry));
+        self.quiet().or_else(|| waiting.min())
+    }
 
     #[must_use]
     pub fn idle(&self, now: Instant) -> bool { self.quiet().is_some_and(|at| at <= now) }
 
-    fn quiet(&self) -> Option<Instant> {
-        const IDLE: Duration = Duration::from_mins(1);
-        (self.labels.is_empty() && self.removing.is_empty()).then(|| self.free + IDLE)
-    }
+    fn quiet(&self) -> Option<Instant> { (self.labels.is_empty() && self.removing.is_empty()).then(|| self.free + self.idle) }
 }
 
 #[derive(Debug)]
@@ -86,10 +88,9 @@ enum Hold {
 #[must_use]
 pub fn label(pid: u32, start: u64, group: u32) -> String { hex::encode(Hash::hash(format!("{pid}:{start}:{group}").as_bytes())) }
 
-fn waits(removing: &BTreeSet<String>, (label, hold): (&String, &Hold)) -> Option<Instant> {
-    const DUE: Duration = Duration::from_secs(10);
+fn waits(removing: &BTreeSet<String>, due: Duration, (label, hold): (&String, &Hold)) -> Option<Instant> {
     match hold {
-        Hold::Closed(at) if !removing.contains(label) => Some(*at + DUE),
+        Hold::Closed(at) if !removing.contains(label) => Some(*at + due),
         Hold::Closed(_) | Hold::Open(_) => None,
     }
 }

@@ -43,7 +43,9 @@ run = [
     "pnpm install --frozen-lockfile",
     "pnpm exec tsc --build tests/fixtures", # Type-checks the fixtures and builds the declaring package they import, which the fixture tests run
     "uv run --directory packages/python/zirbana ruff check",
-    "uv run --directory packages/python/zirbana pytest", # Runs the Python runner's tests, and ty over the package and every definition
+    "uv run --directory packages/python/zirbana pytest", # Runs the Python runner's tests
+    "uv run --directory packages/python/zirbana ty check --project ../../..", # ty over the package, its tests, and every fixture's Python file, where an unused `ty: ignore` fails, so each refused declaration is refused by its rule
+    "uv run --directory packages/python/zirbana pyright --project ../../..", # Each app file and the app code over it in strict mode, an unneeded ignore failing
     "RUSTFLAGS= cargo +stable nextest run -p zirbana-worker --config 'build.fingerprint=\"mtime\"'", # A consumer's app builds and runs the worker on stable Rust, here without `postgres`; RUSTFLAGS= drops the nightly -Zthreads of .cargo/config.toml, and the fingerprint setting silences stable's warnings on the unstable key, where stable still names the nightly `resolver.feature-unification` it ignores
     "RUSTFLAGS= cargo +stable nextest run -p zirbana-worker --all-features --config 'build.fingerprint=\"mtime\"'", # The same run with the PostgreSQL store built in
     "cargo insta test --workspace --test-runner nextest --check --unreferenced reject --disable-nextest-doctest", # A changed, pending, or orphaned snapshot fails, and `--check` holds `INSTA_UPDATE` at `no`; doctests stay out, as under nextest alone

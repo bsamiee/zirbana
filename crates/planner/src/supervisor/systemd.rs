@@ -10,6 +10,7 @@ use zirbana_types::{Attempts, Os, Ready, Restart, Scope, Size, Start, Stop};
 
 use super::{folder, path, text};
 use crate::PlanError;
+use crate::folder::{Own, kept};
 use crate::tend::MINUTES;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -28,32 +29,45 @@ const KEY: &str = "LogsMaxSize";
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn unit(program: &Program, daemon: &Daemon<Keep, Scope>, after: impl Iterator<Item = String>, variables: &str, log: &str, cwd: &str) -> Result<String, PlanError> {
+pub(super) fn files(prefix: &str, name: &str, program: &Program, daemon: &Daemon<Keep, Scope>, home: &Path, log: &str, cwd: &str) -> Result<BTreeMap<PathBuf, Vec<u8>>, PlanError> {
     let Daemon {
         id: _,
         command: CommandLine { program: _, arguments },
         binary: _,
         scope,
-        env: _,
+        env,
         cwd: _,
         user,
         limits: Limits { memory, cpus, files },
-        after: _,
+        after,
         logs: Logs { max_size: Size(rotated) },
         keep: Keep { start, restart, attempts, ready, stop: Stop { signal, within } },
         on: (),
     } = daemon;
+    let held = kept(*scope, home, Own::Environment { name });
+    let copy = text(kept(*scope, home, Own::Engine { version: env!("CARGO_PKG_VERSION") }))?;
     let directive = |value: &str| (!continued(value) && !value.contains(['\n', '\r', '\0'])).then(|| value.replace('%', "%%")).ok_or_else(|| PlanError::Broken { value: value.to_owned() });
-    let (variables, log, cwd, user) = (directive(variables)?, directive(log)?, directive(cwd)?, user.as_ref().map(|user| directive(user.as_ref())).transpose()?);
+    let (environment, log, cwd, user) = (directive(&text(held.clone())?)?, directive(log)?, directive(cwd)?, user.as_ref().map(|user| directive(user.as_ref())).transpose()?);
     let line = iter::chain([word(program.as_ref(), Position::Program)], arguments.iter().map(|argument| word(argument, Position::Argument))).format(" ");
-    let ordered = after.flat_map(|before| [format!("After={before}.service"), format!("Wants={before}.service")]);
+    let ordered = after.iter().flat_map(|before| ["After", "Wants"].map(|key| format!("{key}={prefix}{}.service", before.name)));
     let attempted = match attempts {
         Attempts::Unlimited => "StartLimitIntervalSec=0".to_owned(),
         Attempts::Count(count) => format!("StartLimitBurst={count}\nStartLimitIntervalSec=infinity"),
     };
-    let kind = match ready {
-        Some(Ready::Notify) => format!("Type=notify\nTimeoutStartSec={}", Ready::within().seconds()),
-        Some(Ready::Http(_) | Ready::Tcp(_) | Ready::Exec(_)) | None => "Type=exec".to_owned(),
+    let (kind, gate) = match ready {
+        Some(Ready::Notify) => (format!("Type=notify\nTimeoutStartSec={}", Ready::within().seconds()), None),
+        Some(probe @ (Ready::Http(_) | Ready::Tcp(_) | Ready::Exec(_))) => {
+            #[expect(clippy::expect_used, reason = "A probe writes text keys over numbers, text, and lists of text, which JSON always holds")]
+            let written = serde_json::to_string(probe).expect("a probe as JSON");
+            let system = match scope {
+                Scope::User => None,
+                Scope::System => Some("--system"),
+            };
+            let words = iter::chain(["probe"], system).chain([name, written.as_str()]).map(|argument| word(argument, Position::Argument));
+            let probed = iter::chain([word(&copy, Position::Program)], words).format(" ");
+            ("Type=exec".to_owned(), Some(format!("ExecStartPost=+:{probed}\nTimeoutStartSec=infinity")))
+        }
+        None => ("Type=exec".to_owned(), None),
     };
     let restarted = match restart {
         Restart::Never => "Restart=no".to_owned(),
@@ -62,7 +76,8 @@ pub(super) fn unit(program: &Program, daemon: &Daemon<Keep, Scope>, after: impl 
     let service = [
         Some(kind),
         Some(format!("ExecStart=:{line}")),
-        Some(format!("EnvironmentFile={variables}")),
+        gate,
+        Some(format!("EnvironmentFile={environment}")),
         Some(format!("WorkingDirectory={cwd}")),
         user.map(|user| format!("User={user}")),
         memory.map(|Size(bytes)| format!("MemoryMax={bytes}")),
@@ -84,7 +99,11 @@ pub(super) fn unit(program: &Program, daemon: &Daemon<Keep, Scope>, after: impl 
         installed,
         Some(format!("[{SECTION}]\n{KEY}={rotated}\n")),
     ];
-    Ok(sections.into_iter().flatten().join("\n"))
+    let stated = env.iter().map(|(key, value)| (key.as_ref(), value.as_str()));
+    let variables = iter::chain([("PATH", path(Os::Linux))], stated).collect::<BTreeMap<_, _>>();
+    let variables = variables.into_iter().format_with("", |(key, value), emit| emit(&format_args!("{key}={}\n", word(value, Position::Variable))));
+    let unit = folder(Os::Linux, *scope, home).join(format!("{name}.service"));
+    Ok(BTreeMap::from([(unit, sections.into_iter().flatten().join("\n").into_bytes()), (held, variables.to_string().into_bytes())]))
 }
 
 pub(super) fn limit(unit: &str) -> Option<Size> {
@@ -110,11 +129,6 @@ pub(super) fn limit(unit: &str) -> Option<Size> {
         Some(Ok(bytes)) => Some(Size(bytes)),
         Some(Err(ParseIntError { .. })) | None => None,
     }
-}
-
-pub(super) fn environment(daemon: &Daemon<Keep, Scope>) -> String {
-    let variables = iter::chain([("PATH", path(Os::Linux))], daemon.env.iter().map(|(key, value)| (key.as_ref(), value.as_str()))).collect::<BTreeMap<_, _>>();
-    variables.into_iter().format_with("", |(key, value), line| line(&format_args!("{key}={}\n", word(value, Position::Variable)))).to_string()
 }
 
 pub(super) fn link(os: Os, scope: Scope, home: &Path, name: &str) -> Option<PathBuf> {

@@ -1,89 +1,188 @@
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tomllib
 from pathlib import Path
-from typing import Any
 import pytest
 
-ROOT = Path(__file__).resolve().parents[4]
-FIXTURES = ROOT / "tests" / "fixtures"
-PACKAGE = Path(__file__).resolve().parents[1]
-RELEASE = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
-FOLDERS = sorted(folder for folder in FIXTURES.iterdir() if (folder / "document.json").is_file())
+# --- [CONSTANTS] ------------------------------------------------------------------------
+
+RELEASE = tomllib.loads((Path(__file__).resolve().parents[4] / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+
+# --- [OPERATIONS] -----------------------------------------------------------------------
 
 
-def _defined(folder: Path, /) -> tuple[int, str, str, Any, Any]:
-    written = folder / "written"
-    written.mkdir()
-    run = subprocess.run((sys.executable, "-m", "zirbana.definition", "backend.py"), cwd=folder, capture_output=True, text=True, env={**os.environ, "ZIRBANA_OUTDIR": str(written)}, check=False)
-    return run.returncode, run.stdout, run.stderr, json.loads((written / "document.json").read_text()), json.loads((written / "written.json").read_text())
-
-
-def _checked(*paths: Path) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        (str(Path(sys.executable).with_name("ty")), "check", "--error-on-warning", "--output-format", "concise", *map(str, paths)), cwd=PACKAGE, capture_output=True, text=True, check=False
-    )
-
-
-def test_runner_writes_where_each_record_a_builder_returned_was_built_by_its_path_beside_the_document(tmp_path: Path) -> None:
-    definition = [
-        "from zirbana import app, backend, container, daemon, ephemeral, files, node",
-        'first = daemon("first", command=("first",))',
-        'cache = container("cache", image="<image>", lifetime=ephemeral())',
-        'build = node("./apps/web")',
-        'web = app("web", files("dist", build))',
-        'tools = backend("tools", apps=[web], local={"containers": [cache], "daemons": [first, daemon("second", command=("second",), after=[first])]})',
-    ]
-    (tmp_path / "backend.py").write_text("\n".join(definition) + "\n")
-    assert _defined(tmp_path) == (
-        0,
-        "",
-        "",
-        {
-            "schema": RELEASE,
-            "backend": "tools",
-            "apps": [{"id": "app:web", "source": {"files": {"folder": "dist", "from": {"node": {"folder": "./apps/web"}}}}}],
-            "local": {
-                "containers": [{"id": "container:cache", "image": "<image>", "lifetime": "ephemeral"}],
-                "daemons": [{"id": "daemon:first", "command": ["first"]}, {"id": "daemon:second", "command": ["second"], "after": ["daemon:first"]}],
-            },
-        },
-        [
-            [[], "backend.py", 6],
-            [["apps", 0], "backend.py", 5],
-            [["apps", 0, "source"], "backend.py", 5],
-            [["apps", 0, "source", "files", "from"], "backend.py", 4],
-            [["local", "containers", 0], "backend.py", 3],
-            [["local", "daemons", 0], "backend.py", 2],
-            [["local", "daemons", 1], "backend.py", 6],
-        ],
-    ), "status, no output, the document, and each record a builder returned by its path, at the line of the call that built it, an app's copy of its source included"
+@pytest.fixture
+def folder(request: pytest.FixtureRequest, tmp_path: Path) -> Path:
+    for name, text in request.param.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(text)
+    return tmp_path
 
 
 @pytest.mark.parametrize(
-    "files",
+    ("folder", "document", "sites"),
     [
-        pytest.param({"backend.py": 'from zirbana import backend\ntools = backend("tools")\nshops = tools\n'}, id="under_two_module_level_names"),
-        pytest.param({"backend.py": 'from zirbana import backend\ntools = backend("tools")\n', "backend/__init__.py": "tools = None\n"}, id="beside_a_package_of_its_name"),
-        pytest.param({"backend.py": "lazy from part import tools\n", "part.py": 'from zirbana import backend\ntools = backend("tools")\n'}, id="through_a_lazy_import"),
+        pytest.param(
+            {
+                "backend.py": (
+                    "from zirbana import app, backend, container, daemon, ephemeral, files, node\n"
+                    'first = daemon("first", command=("first",))\n'
+                    'cache = container("cache", image="<image>", lifetime=ephemeral())\n'
+                    'build = node("./apps/web")\n'
+                    'web = app("web", files("dist", build))\n'
+                    'tools = backend("tools", apps=[web], local={"containers": [cache], "daemons": [first, daemon("second", command=("second",), after=[first])]})\n'
+                ),
+            },
+            {
+                "schema": RELEASE,
+                "backend": "tools",
+                "apps": [{"id": "app:web", "source": {"files": {"folder": "dist", "from": {"node": {"folder": "./apps/web"}}}}}],
+                "local": {
+                    "containers": [{"id": "container:cache", "image": "<image>", "lifetime": "ephemeral"}],
+                    "daemons": [{"id": "daemon:first", "command": ["first"]}, {"id": "daemon:second", "command": ["second"], "after": ["daemon:first"]}],
+                },
+            },
+            [
+                [[], "backend.py", 6],
+                [["apps", 0], "backend.py", 5],
+                [["apps", 0, "source"], "backend.py", 5],
+                [["apps", 0, "source", "files", "from"], "backend.py", 4],
+                [["local", "containers", 0], "backend.py", 3],
+                [["local", "daemons", 0], "backend.py", 2],
+                [["local", "daemons", 1], "backend.py", 6],
+            ],
+            id="records_of_builders_with_the_copy_an_app_makes_of_its_source",
+        ),
+        pytest.param(
+            {
+                "backend.py": (
+                    "from collections import UserList\n"
+                    "from types import MappingProxyType\n"
+                    "from zirbana import backend, container, daemon\n"
+                    'first = daemon("first", command=("first",), env={})\n'
+                    'keep = MappingProxyType({"attempts": 0, "restart": None})\n'
+                    'containers = UserList([container("cache", image="<image>", command=(), env=MappingProxyType({"MODE": ""}), keep=keep)])\n'
+                    'tools = backend("tools", local=MappingProxyType({"containers": containers, "daemons": UserList([first, daemon("second", command=("second",), after=UserList([first]))])}))\n'
+                ),
+            },
+            {
+                "schema": RELEASE,
+                "backend": "tools",
+                "local": {
+                    "containers": [{"id": "container:cache", "image": "<image>", "command": [], "env": {"MODE": ""}, "keep": {"attempts": 0}}],
+                    "daemons": [{"id": "daemon:first", "command": ["first"], "env": {}}, {"id": "daemon:second", "command": ["second"], "after": ["daemon:first"]}],
+                },
+            },
+            [[[], "backend.py", 7], [["local", "containers", 0], "backend.py", 6], [["local", "daemons", 0], "backend.py", 4], [["local", "daemons", 1], "backend.py", 7]],
+            id="any_sequence_and_mapping_with_none_alone_left_out",
+        ),
+        pytest.param(
+            {"backend.py": 'from zirbana import app, backend, node\nweb = app(\n    "web",\n    node("."),\n    processes={"web": {"entry": ["x"]}},\n)\ntools = backend("tools", apps=[web])\n'},
+            {"schema": RELEASE, "backend": "tools", "apps": [{"id": "app:web", "source": {"node": {"folder": "."}}, "processes": {"web": {"entry": ["x"]}}}]},
+            [[[], "backend.py", 7], [["apps", 0], "backend.py", 2], [["apps", 0, "processes", "web"], "backend.py", 2], [["apps", 0, "source"], "backend.py", 4]],
+            id="process_row_at_the_line_of_the_app_call_that_attached_it",
+        ),
+        pytest.param(
+            {"backend.py": 'from zirbana import backend, container\ncache = eval(\'container("cache", image="<image>")\')\ntools = backend("tools", local={"containers": [cache]})\n'},
+            {"schema": RELEASE, "backend": "tools", "local": {"containers": [{"id": "container:cache", "image": "<image>"}]}},
+            [[[], "backend.py", 3], [["local", "containers", 0], "backend.py", 2]],
+            id="builder_called_from_text_with_no_file_at_the_line_that_ran_the_text",
+        ),
+        pytest.param(
+            {
+                "backend.py": (
+                    "from zirbana import app, backend, node, secret\n"
+                    "token, key = secret(), secret()\n"
+                    'web = app("web", node(".", env={"TOKEN": token, "KEY": key, "INLINE": secret()}), settings={"token": token, "key": key})\n'
+                    'tools = backend("tools", apps=[web])\n'
+                ),
+            },
+            {
+                "schema": RELEASE,
+                "backend": "tools",
+                "apps": [{"id": "app:web", "source": {"node": {"folder": ".", "env": {"TOKEN": "token", "KEY": "key", "INLINE": "secret"}}}, "settings": {"token": "secret", "key": "secret"}}],
+            },
+            [[[], "backend.py", 4], [["apps", 0], "backend.py", 3], [["apps", 0, "source"], "backend.py", 3]],
+            id="each_secret_by_the_key_holding_that_call_and_an_inline_one_as_written",
+        ),
+        pytest.param(
+            {"backend.py": 'from zirbana import backend\ntools = backend("tools")\nshops = tools\n'},
+            {"schema": RELEASE, "backend": "tools"},
+            [[[], "backend.py", 2]],
+            id="one_backend_under_two_module_level_names",
+        ),
+        pytest.param(
+            {"backend.py": 'from zirbana import backend\ntools = backend("tools")\n', "backend/__init__.py": "tools = None\n"},
+            {"schema": RELEASE, "backend": "tools"},
+            [[[], "backend.py", 2]],
+            id="beside_a_package_of_its_name",
+        ),
+        pytest.param(
+            {"backend.py": "lazy from part import tools\n", "part.py": 'from zirbana import backend\ntools = backend("tools")\n'},
+            {"schema": RELEASE, "backend": "tools"},
+            [[[], "part.py", 2]],
+            id="through_a_lazy_import",
+        ),
         pytest.param(
             {"backend.py": 'import enum, pickle\nfrom zirbana import backend\n\n\nclass Name(enum.Enum):\n    TOOLS = "tools"\n\n\ntools = backend(pickle.loads(pickle.dumps(Name.TOOLS)).value)\n'},
+            {"schema": RELEASE, "backend": "tools"},
+            [[[], "backend.py", 9]],
             id="as_the_module_its_classes_name",
         ),
     ],
+    indirect=["folder"],
 )
-def test_runner_writes_the_one_backend_the_named_file_holds(files: dict[str, str], tmp_path: Path) -> None:
-    for name, text in files.items():
-        (tmp_path / name).parent.mkdir(exist_ok=True)
-        (tmp_path / name).write_text(text)
-    assert _defined(tmp_path)[:4] == (0, "", "", {"schema": RELEASE, "backend": "tools"}), "status, no output, and the one document"
+def test_runner_writes_the_one_backend_of_the_named_file_and_the_line_that_built_each_record(folder: Path, document: object, sites: list[object]) -> None:
+    written = folder / "written"
+    written.mkdir()
+    run = subprocess.run((sys.executable, "-m", "zirbana.definition", "backend.py"), cwd=folder, capture_output=True, text=True, env={**os.environ, "ZIRBANA_OUTDIR": str(written)}, check=False)
+    assert (run.returncode, run.stdout, run.stderr) == (0, "", ""), "status, and no output"
+    assert (json.loads((written / "document.json").read_text()), sorted(json.loads((written / "written.json").read_text()))) == (document, sites), "the document, and each record by its path"
 
 
 @pytest.mark.parametrize(
-    "files",
+    ("folder", "arguments", "printed"),
+    [
+        pytest.param(
+            {"backend.py": 'from zirbana import backend\ntools = backend("tools")\n'},
+            (),
+            "no definition named: the engine starts this runner with the file it runs as its last argument\n",
+            id="no_file_named",
+        ),
+        pytest.param(
+            {"backend.py": 'print("before its refusal")\nfrom zirbana import daemon\nfirst = daemon("first", command=("first",))\n'},
+            ("backend.py",),
+            "before its refusal\n`backend.py` declares no backend: no module-level value is one `backend(...)` returned\n",
+            id="no_backend_after_a_print_stdout_holds",
+        ),
+        pytest.param(
+            {"backend.py": 'from zirbana import backend\ntools = backend("tools")\ntools["apps"] = [tools]\n'},
+            ("backend.py",),
+            "`backend.py` declares a backend JSON cannot hold: the value at `['apps'][0]` holds itself\n",
+            id="backend_holding_itself",
+        ),
+        pytest.param(
+            {"backend.py": 'from zirbana import place\ntry:\n    place({"entry": ["x"]})\nexcept TypeError as error:\n    print(error)\n'},
+            ("backend.py",),
+            "place(): `thing` takes container, daemon, or instance as a builder returned it, a row as a builder returned it, or postgres, bucket, cache, kv, stream, "
+            "or identity uncalled, and was given {'entry': ['x']}\n`backend.py` declares no backend: no module-level value is one `backend(...)` returned\n",
+            id="row_no_app_returned_refused_at_its_call",
+        ),
+    ],
+    indirect=["folder"],
+)
+def test_runner_refusing_a_run_prints_what_the_definition_printed_then_its_refusal_and_writes_nothing(folder: Path, arguments: tuple[str, ...], printed: str) -> None:
+    written = folder / "written"
+    written.mkdir()
+    env = {**os.environ, "ZIRBANA_OUTDIR": str(written)}
+    run = subprocess.run((sys.executable, "-m", "zirbana.definition", *arguments), cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env, check=False)
+    assert (run.returncode, run.stdout, sorted(written.iterdir())) == (1, printed, []), "status, the output in order, and no file written"
+
+
+@pytest.mark.parametrize(
+    "folder",
     [
         pytest.param({"backend.py": 'def broke():\n    raise RuntimeError("broke")\n\n\nbroke()\n'}, id="throw_in_a_function_of_the_definition"),
         pytest.param({"backend.py": "from part import broke\n\nbroke()\n", "part.py": 'def broke():\n    raise RuntimeError("broke")\n'}, id="throw_in_another_module"),
@@ -95,89 +194,12 @@ def test_runner_writes_the_one_backend_the_named_file_holds(files: dict[str, str
             id="throw_under_a_hook_of_the_writer",
         ),
     ],
+    indirect=True,
 )
-def test_definition_that_throws_reports_as_python_running_the_file_reports_it(files: dict[str, str], tmp_path: Path) -> None:
-    for name, text in files.items():
-        (tmp_path / name).write_text(text)
-    commands = (("-m", "zirbana.definition", "backend.py"), ("backend.py",))
-    env = {**os.environ, "ZIRBANA_OUTDIR": str(tmp_path)}
-    ran, alone = [subprocess.run((sys.executable, *command), cwd=tmp_path, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env, check=False) for command in commands]
-    assert (alone.returncode, ran.returncode, ran.stdout) == (1, 1, alone.stdout), "status of `python backend.py`, then the runner's run as it"
-
-
-def test_package_and_every_definition_pass_ty() -> None:
-    assert FOLDERS, f"a fixture folder holding `document.json` under {FIXTURES}"
-    checked = _checked(PACKAGE / "python", *(folder / "backend.py" for folder in FOLDERS))
-    assert checked.returncode == 0, f"{checked.stdout}{checked.stderr}"
-
-
-def test_runner_writes_any_sequence_and_mapping_and_leaves_out_none_alone(tmp_path: Path) -> None:
-    definition = [
-        "from collections import UserList",
-        "from types import MappingProxyType",
-        "from zirbana import backend, container, daemon",
-        'first = daemon("first", command=("first",), env={})',
-        'keep = MappingProxyType({"attempts": 0, "restart": None})',
-        'containers = UserList([container("cache", image="<image>", command=(), env=MappingProxyType({"MODE": ""}), keep=keep)])',
-        'tools = backend("tools", local=MappingProxyType({"containers": containers, "daemons": UserList([first, daemon("second", command=("second",), after=UserList([first]))])}))',
-    ]
-    (tmp_path / "backend.py").write_text("\n".join(definition) + "\n")
-    assert _defined(tmp_path) == (
-        0,
-        "",
-        "",
-        {
-            "schema": RELEASE,
-            "backend": "tools",
-            "local": {
-                "containers": [{"id": "container:cache", "image": "<image>", "command": [], "env": {"MODE": ""}, "keep": {"attempts": 0}}],
-                "daemons": [{"id": "daemon:first", "command": ["first"], "env": {}}, {"id": "daemon:second", "command": ["second"], "after": ["daemon:first"]}],
-            },
-        },
-        [[[], "backend.py", 7], [["local", "containers", 0], "backend.py", 6], [["local", "daemons", 0], "backend.py", 4], [["local", "daemons", 1], "backend.py", 7]],
-    ), "status, nothing on stdout or stderr, the document, and the sites of the records each sequence and mapping holds"
-
-
-REFUSED = {
-    "reference_of_another_kind": 'from zirbana import container, daemon\nd = daemon("b", command=("x",), after=[container("a", image="img")])\n',
-    "reference_as_text": 'from zirbana import daemon\nd = daemon("b", command=("x",), after=["daemon:a"])\n',
-    "word_outside_its_set": 'from zirbana import container\nc = container("a", image="img", keep={"restart": "sometimes"})\n',
-    "keyword_by_position": 'from zirbana import container\nc = container("a", "img")\n',
-    "positional_by_keyword": 'from zirbana import backend\nb = backend(backend="tools")\n',
-    "key_of_no_field": 'from zirbana import container\nc = container("a", image="img", keep={"backoff": "10s"})\n',
-    "required_positional_left_out": 'from zirbana import daemon\nd = daemon(command=("x",))\n',
-    "required_keyword_left_out": 'from zirbana import container\nc = container("a")\n',
-    "keyword_of_no_field": 'from zirbana import container\nc = container("a", image="img", bogus=1)\n',
-    "required_key_of_a_record_left_out": 'from zirbana import app\na = app("docs", {"files": {}})\n',
-    "key_python_spells_not_of_the_wrong_type": 'from zirbana import app\na = app("docs", {"files": {"folder": "dist", "from": "bad"}})\n',
-    "identity_as_text": 'from zirbana import Container\nc: Container = {"id": "container:a", "image": "img"}\n',
-    "identity_of_another_kind": 'from zirbana import Container, DaemonId\nc: Container = {"id": DaemonId("daemon:a"), "image": "img"}\n',
-}
-
-
-def test_ty_refuses_each_declaration_the_shapes_refuse_at_its_line(tmp_path: Path) -> None:
-    for name, declaration in REFUSED.items():
-        (tmp_path / f"{name}.py").write_text(declaration)
-    checked = _checked(*(tmp_path / f"{name}.py" for name in REFUSED))
-    found: dict[str, set[tuple[str, str]]] = {name: set() for name in REFUSED}
-    for line in checked.stdout.splitlines():
-        if ": error[" in line:
-            file, at, *_ = line.split(":")
-            found.setdefault(Path(file).stem, set()).add((at, line.split("error[")[1].split("]")[0]))
-    held = {name: ({at for at, _ in rules}, any(rule.startswith("unresolved-") for _, rule in rules)) for name, rules in found.items()}
-    assert (checked.returncode, checked.stderr, held) == (1, "", dict.fromkeys(REFUSED, ({"2"}, False))), checked.stdout
-
-
-def test_each_app_file_and_the_app_code_over_it_pass_ty_and_pyright_in_strict_mode(tmp_path: Path) -> None:
-    files = sorted({*FIXTURES.glob("**/resources*.py"), FIXTURES / "portfolio" / "server.py"})
-    assert len(files) > 1, f"each app's Python file under {FIXTURES}"
-    for file in files:
-        (tmp_path / file.relative_to(FIXTURES)).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(file, tmp_path / file.relative_to(FIXTURES))
-    (tmp_path / "pyrightconfig.json").write_text(json.dumps({"typeCheckingMode": "strict", "reportUnnecessaryTypeIgnoreComment": "error"}))
-    tools = Path(sys.executable).parent
-    ty = subprocess.run(
-        (str(tools / "ty"), "check", "--error-on-warning", "--no-respect-ignore-files", "--output-format", "concise", "--project", str(tmp_path)), capture_output=True, text=True, check=False
+def test_definition_that_throws_reports_as_python_running_the_file_reports_it(folder: Path) -> None:
+    env = {**os.environ, "ZIRBANA_OUTDIR": str(folder)}
+    ran, alone = (
+        subprocess.run((sys.executable, *command), cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env, check=False)
+        for command in (("-m", "zirbana.definition", "backend.py"), ("backend.py",))
     )
-    pyright = subprocess.run((str(tools / "pyright"), "--pythonpath", sys.executable, "--project", str(tmp_path)), capture_output=True, text=True, check=False)
-    assert (ty.returncode, pyright.returncode) == (0, 0), f"{ty.stdout}{ty.stderr}{pyright.stdout}{pyright.stderr}"
+    assert (alone.returncode, ran.returncode, ran.stdout) == (1, 1, alone.stdout), "status of `python backend.py`, then the runner's run as it"

@@ -1535,7 +1535,8 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "default": null
         },
         "restart": {
           "description": "Whether it starts again after it exits: on failure for a daemon, always for a stable or expiring container, and never for an ephemeral one, unless stated.",
@@ -2696,7 +2697,8 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "default": null
         },
         "stop": {
           "description": "How it is stopped.",

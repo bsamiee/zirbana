@@ -1,15 +1,20 @@
-import json
 import os
 import sys
 import types
 from pathlib import Path
+lazy import json
 from zirbana import _kernel
 
+# --- [COMPOSITION] ----------------------------------------------------------------------
+
 if __name__ == "__main__":
-    folder = os.environ.get("ZIRBANA_OUTDIR")
-    if folder is None:
-        sys.exit("ZIRBANA_OUTDIR names no folder: the engine starts this runner and names the folder it reads")
-    definition = Path(sys.argv[1])
+    match sys.argv[1:], os.environ.get("ZIRBANA_OUTDIR"):
+        case _, None:
+            sys.exit("ZIRBANA_OUTDIR names no folder: the engine starts this runner and names the folder it reads")
+        case [*_, named], str(folder):
+            definition = Path(named)
+        case _:
+            sys.exit("no definition named: the engine starts this runner with the file it runs as its last argument")
     sys.dont_write_bytecode = True
     module = sys.modules[definition.stem] = types.ModuleType(definition.stem)
     module.__file__ = str(definition.resolve())
@@ -20,17 +25,20 @@ if __name__ == "__main__":
         sys.stdout.flush()
         writers = error.__traceback__ and error.__traceback__.tb_next
         sys.excepthook(type(error), error.with_traceback(writers), writers)
-        raise SystemExit(1) from None
+        sys.exit(1)
+    sys.stdout.flush()
     match tuple(declared.values()):
-        case ((_, document),):
-            try:
-                texts = json.dumps(_kernel.stated(document), allow_nan=False), json.dumps(tuple(_kernel.placed(document)))
-            except (TypeError, ValueError) as error:
-                sys.exit(f"`{definition}` declares a backend JSON cannot hold: {error}")
-            for name, text in zip(("document.json", "written.json"), texts, strict=True):
-                with (Path(folder) / name).open("x") as file:
-                    file.write(text)
-        case ():
+        case [(_, backend)]:
+            pass
+        case []:
             sys.exit(f"`{definition}` declares no backend: no module-level value is one `backend(...)` returned")
         case held:
             sys.exit(f"`{definition}` declares {len(held)} backends, {', '.join(f'`{name}`' for name, _ in held)}, where a definition declares one")
+    try:
+        document, sites = _kernel.stated(backend)
+        texts = {"document.json": json.dumps(document, allow_nan=False), "written.json": json.dumps(sites)}
+    except (TypeError, ValueError) as error:
+        sys.exit(f"`{definition}` declares a backend JSON cannot hold: {error}")
+    for name, text in texts.items():
+        with Path(folder, name).open("x") as file:
+            file.write(text)

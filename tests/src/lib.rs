@@ -14,7 +14,6 @@ mod environments;
 mod executor;
 mod files;
 mod folder;
-mod generated;
 mod guest;
 mod homes;
 mod instances;

@@ -18,9 +18,10 @@ pub enum Supervisor {
     Systemd,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, JsonSchema, derive_more::Display)]
 #[schemars(description = "Whose supervisor runs a daemon.")]
 #[serde(rename_all = "lowercase")]
+#[display(rename_all = "lowercase")]
 pub enum Scope {
     #[schemars(description = "Its user's, as that user.")]
     User,

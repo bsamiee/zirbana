@@ -28,7 +28,7 @@ use zirbana_planner::folder::{Own, Subfolder, kept};
 use zirbana_planner::machine::{Docker, Login, Step, baseline};
 use zirbana_planner::plan::{Install, installed};
 use zirbana_planner::supervisor::{Act, Change, Status, folder, located, path, planned, prefixed, tend, timer};
-use zirbana_types::{Host, Name, Os, Refusal, Scope, Size};
+use zirbana_types::{Host, Kind, Name, Os, Refusal, Scope, Size, Subject};
 
 use crate::support::{daemons, musl};
 
@@ -227,7 +227,7 @@ async fn on_a_stand_in_one_path_brings_a_bare_machine_to_its_baseline_and_its_da
     let applied = async |rows: &Value| -> Result<Vec<(String, Scope, String)>, Untried> {
         let stated = daemons(Os::Linux, backend, rows)?;
         let programs = found(on, path(Os::Linux), &stated).await?;
-        let wanted = located(stated, &programs).map_err(Untried::Refused)?;
+        let wanted = located(stated, &programs, &Subject::Thing { kind: Kind::Machine, name: Name::try_new(GUEST)? }).map_err(Untried::Refused)?;
         let Observed { held, loaded, nofile } = observed(on, &home, &named, &local, &wanted).await?;
         let plan = planned(Os::Linux, &prefixed(&named, &local), &home, nofile, &wanted, &held, &loaded)?;
         for change in &plan {
@@ -248,6 +248,9 @@ async fn on_a_stand_in_one_path_brings_a_bare_machine_to_its_baseline_and_its_da
     ]);
     let [napper, web] = ["napper", "web"].map(|daemon| format!("zirbana.{backend}.local.{daemon}"));
     let plan = |acts: [&str; 2]| vec![(napper.clone(), Scope::User, acts[0].to_owned()), (web.clone(), Scope::System, acts[1].to_owned())];
+    for scope in [Scope::User, Scope::System] {
+        placed(on, scope, &(kept(scope, &home, Own::Engine { version: env!("CARGO_PKG_VERSION") }), engine.clone().into_std_path_buf())).await?;
+    }
     assert_eq!(applied(&rows).await?, plan(["Load", "Load"]), "a first plan loads both, each once its probe passed");
     for (daemon, scope) in [(&napper, Scope::User), (&web, Scope::System)] {
         assert_matches!(observed_status(on, scope, daemon).await?, Status::Running { pid: _ }, "{daemon} runs");

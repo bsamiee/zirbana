@@ -1,13 +1,15 @@
 use core::{fmt, iter};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use genco::lang::js;
 use genco::quote;
-use genco::tokens::{display, quoted, static_literal};
+use genco::tokens::{quoted, static_literal};
 use heck::AsUpperCamelCase;
+use zirbana_types::Category;
 
-use crate::description::{self, Builder, Count, Description, Held, Kind, Made, ParameterKind, Stand, Step, Tag, Uncalled};
+use super::resources;
+use crate::description::{self, Builder, Count, Description, Held, Made, ParameterKind, Plain, Stand, Step, Tag, Uncalled};
 use crate::error::{CodegenError, Fault, Named};
 use crate::schema::{Field, Node, Shape};
 
@@ -25,10 +27,28 @@ pub fn modules(read: &Description<'_>) -> Result<Vec<(PathBuf, String)>, Codegen
             Shape::Null | Shape::String | Shape::Integer | Shape::Boolean | Shape::Word(_) | Shape::Map(_) | Shape::Record(_) | Shape::Named { name: _, required: _ } => Vec::new(),
         }
     }
+    let keyed = read.modules.values().flatten().flat_map(|built| built.keyed.iter().map(move |(_, by, _)| (built, *by)));
+    let maps = keyed.filter_map(|(built, by)| description::placing(&built.made).iter().find(|(field, _, _)| *field == by));
+    let distinct = maps
+        .flat_map(|(_, map, _)| match &map.node.shape {
+            Shape::Map(item) => description::words(read, item),
+            Shape::Null
+            | Shape::String
+            | Shape::Integer
+            | Shape::Boolean
+            | Shape::Word(_)
+            | Shape::List { item: _, non_empty: _ }
+            | Shape::Record(_)
+            | Shape::Union(_)
+            | Shape::Named { name: _, required: _ } => Vec::new(),
+        })
+        .collect::<BTreeSet<_>>();
     read.modules
         .iter()
         .map(|(module, builders)| {
             let vendor = module.rsplit_once('/').map(|(_, vendor)| vendor);
+            let category = vendor.is_none().then(|| resources::category(Category::RelationalDatabase));
+            let shapes = read.shapes.iter().filter(|(_, (home, _))| home == module).collect::<Vec<_>>();
             let imported = builders
                 .iter()
                 .flat_map(|built| description::placing(&built.made))
@@ -36,7 +56,8 @@ pub fn modules(read: &Description<'_>) -> Result<Vec<(PathBuf, String)>, Codegen
                 .filter(|(_, home, _)| home != module)
                 .map(|(_, home, other)| (home, home.rsplit_once('/').map_or(other.name, |(_, segment)| segment)))
                 .collect::<BTreeSet<_>>();
-            let bound = builders.iter().map(|built| built.name).chain(vendor).chain(imported.iter().map(|(_, name)| *name));
+            let declared = category.iter().flat_map(|(names, _)| names.iter().map(String::as_str)).chain(shapes.iter().map(|(name, _)| **name));
+            let bound = builders.iter().map(|built| built.name).chain(vendor).chain(imported.iter().map(|(_, name)| *name)).chain(declared);
             if let Some(name) = description::repeated(bound.map(|name| (name, name.to_owned()))) {
                 return Err(CodegenError::Name { name: name.to_owned(), fault: Named::Twice });
             }
@@ -53,14 +74,17 @@ pub fn modules(read: &Description<'_>) -> Result<Vec<(PathBuf, String)>, Codegen
             if let Some(refusal) = collided {
                 return Err(refusal);
             }
-            let shapes = read.shapes.iter().filter(|(_, (home, _))| home == module);
             let tokens: js::Tokens = quote! {
                 $(for (name, (_, node)) in shapes join ($['\n']) =>
                     $(comment(node.doc.into_iter().flat_map(str::lines)))
                     export type $(*name) = $(typed(read, module, node, false));
                 )
                 $['\n']
-                $(for built in builders join ($['\n']) => $(function(read, module, built)))
+                $(for built in builders join ($['\n']) => $(function(read, module, vendor, &distinct, built)))
+                $(if let Some((_, reader)) = &category =>
+                    $['\n']
+                    $reader
+                )
                 $(if let Some(vendor) = vendor =>
                     $['\n']
                     export const $vendor: { $(for built in builders join (; ) => readonly $(built.name): typeof $(built.name)) } = { $(for built in builders join (, ) => $(built.name)) };
@@ -183,48 +207,63 @@ fn record<'field>(fields: impl IntoIterator<Item = (&'field str, Option<&'field 
     }
 }
 
-fn function(read: &Description<'_>, module: &str, built: &Builder<'_>) -> js::Tokens {
+fn function(read: &Description<'_>, module: &str, vendor: Option<&str>, distinct: &BTreeSet<&str>, built: &Builder<'_>) -> js::Tokens {
     let Builder { name, doc, shape, form, made, keyed, attached: attaching } = built;
     let fields = description::placing(made);
     let kernel = kernel(module);
+    let caller = quote!($(quoted(vendor.map_or_else(|| (*name).to_owned(), |vendor| format!("{vendor}.{name}")))));
+    let spoken = |word: &str| if distinct.contains(word) { quote!($(&kernel).distinct($(quoted(word)))) } else { quote!($(quoted(word))) };
     let stepped = |field: &str, placed: &Field<'_>, value: &js::Tokens| {
-        let at = quote!($(quoted(*name)), $(quoted(field)));
-        let kind = |kind: &Kind<'_>| quote!([$(quoted(kind.word)), $(quoted(kind.field)), [$(for tag in &kind.tags join (, ) => $(quoted(*tag)))]]);
-        Some(match description::step(read, &placed.node)? {
-            Step::Uncalled(builders) => quote!($(&kernel).word($value, [$(for (word, home, other) in builders join (, ) => [$(builder(module, home, other.name)), $(quoted(word))])], $at)),
-            Step::Refer(held, count) => {
-                let each = match &placed.node.shape {
-                    Shape::List { item, non_empty: _ } => &**item,
-                    Shape::Null | Shape::String | Shape::Integer | Shape::Boolean | Shape::Word(_) | Shape::Map(_) | Shape::Record(_) | Shape::Union(_) | Shape::Named { name: _, required: _ } =>
-                        &placed.node,
-                };
-                let pick = |item: &js::Tokens| match &held {
-                    Held::Alone(Stand::Thing(thing)) => quote!($(&kernel).thing($item, $(kind(thing)), $(&at))),
-                    Held::Alone(Stand::Row) => quote!($(&kernel).row($item, $(&at))),
-                    Held::Among(stands, words) => {
-                        let rows = display(stands.iter().any(|stand| matches!(stand, Stand::Row)));
-                        let kinds = stands.iter().filter_map(|stand| match stand {
-                            Stand::Thing(thing) => Some(kind(thing)),
-                            Stand::Row => None,
-                        });
-                        let words = (!words.is_empty()).then(|| quote!(, [$(for (word, home, other) in words join (, ) => [$(builder(module, home, other.name)), $(quoted(*word))])]));
-                        quote!($(&kernel).among<$(typed(read, module, each, false))>($item, [$(for listed in kinds join (, ) => $listed)], $rows$words))
-                    }
-                };
-                match count {
-                    Count::One => pick(value),
-                    Count::List => quote!($value.map((value) => $(pick(&quote!(value))))),
-                    Count::NonEmpty => quote!($(&kernel).some($value, (value) => $(pick(&quote!(value))))),
-                }
-            }
-        })
+        let (stands, builders, plain, count) = match description::step(read, &placed.node)? {
+            Step::Uncalled(builders) => (Vec::new(), builders, Vec::new(), Count::One),
+            Step::Refer(Held::Alone(stand), count) => (vec![stand], Vec::new(), Vec::new(), count),
+            Step::Refer(Held::Among(stands, builders, plain), count) => (stands, builders, plain, count),
+        };
+        let each = match &placed.node.shape {
+            Shape::List { item, non_empty: _ } => &**item,
+            Shape::Null | Shape::String | Shape::Integer | Shape::Boolean | Shape::Word(_) | Shape::Map(_) | Shape::Record(_) | Shape::Union(_) | Shape::Named { name: _, required: _ } => &placed.node,
+        };
+        let list = |member: &Node<'_>| matches!(member.shape, Shape::List { item: _, non_empty: _ });
+        let listed = matches!(&each.shape, Shape::Union(members) if members.iter().any(list));
+        let kinds = stands.iter().filter_map(|stand| match stand {
+            Stand::Thing(kind) => Some((kind.word, *kind)),
+            Stand::Row => None,
+        });
+        let kinds = kinds.collect::<BTreeMap<_, _>>();
+        let (words, tags): (Vec<_>, Vec<_>) = plain.iter().partition(|member| matches!(member, Plain::Word(_)));
+        let listing = |held: &[&Plain<'_>]| {
+            let items = held.iter().map(|member| match member {
+                Plain::Word(spelled) | Plain::Tag(spelled) => quoted(*spelled),
+            });
+            quote!([$(for item in items join (, ) => $item)])
+        };
+        let things = kinds.values().map(|kind| {
+            let under = quote!([$(for tag in &kind.tags join (, ) => $(quoted(*tag)))]);
+            quote!([$(quoted(kind.word)), $(quoted(kind.field)), $under])
+        });
+        let uncalled = builders.iter().map(|(word, home, other)| quote!([$(builder(module, home, other.name)), $(quoted(*word))]));
+        let parts = [
+            (!kinds.is_empty()).then(|| quote!(kinds: [$(for thing in things join (, ) => $thing)])),
+            stands.iter().any(|stand| matches!(stand, Stand::Row)).then_some(quote!(rows: true)),
+            (!builders.is_empty()).then(|| quote!(builders: [$(for taken in uncalled join (, ) => $taken)])),
+            (!words.is_empty()).then(|| quote!(words: $(listing(&words)))),
+            (!tags.is_empty()).then(|| quote!(tags: $(listing(&tags)))),
+        ];
+        let parts = parts.into_iter().flatten().collect::<Vec<_>>();
+        let inner = quote!({ $(for part in &parts join (, ) => $part) });
+        let accepts = if listed { quote!({ $(for part in &parts => $part,$[' ']) each: $(&inner) }) } else { inner };
+        let accepts = match count {
+            Count::One => accepts,
+            Count::List | Count::NonEmpty => quote!({ each: $accepts }),
+        };
+        Some(quote!($(&kernel).refer<$(typed(read, module, &placed.node, false))>($value, $accepts, $(&caller), $(quoted(field)))))
     };
     let option = |field: &str| if description::identifier(field) { quote!(options.$field) } else { quote!(options[$(quoted(field))]) };
     let given = |field: &str| match fields.iter().find(|(placed, _, _)| *placed == field) {
         Some((_, _, ParameterKind::Argument)) => quote!($field),
         Some((_, _, ParameterKind::Name { word: _, part: _ } | ParameterKind::Option | ParameterKind::Kernel(_))) | None => option(field),
     };
-    let own = description::naming(made).map(|(_, _, word, part)| quote!($(&kernel).named($(quoted(word)), $part, $(quoted(*name)))));
+    let own = description::naming(made).map(|(_, _, word, part)| quote!($(&kernel).named($(quoted(word)), $part, $(&caller), $(quoted(part)))));
     let printed = |field: &str, placed: &Field<'_>, value: &js::Tokens| {
         let runs = |paths: &[Vec<Option<&str>>]| quote!([$(for path in paths join (, ) => [$(for step in path join (, ) => $(match step { Some(step) => $(quoted(*step)), None => null }))])]);
         let through = keyed
@@ -233,7 +272,8 @@ fn function(read: &Description<'_>, module: &str, built: &Builder<'_>) -> js::To
             .fold(stepped(field, placed, value), |printed, (_, by, paths)| Some(quote!($(&kernel).keyed($(printed.unwrap_or_else(|| value.clone())), $(given(by)), $(runs(paths))))));
         let Some((_, attach)) = attaching.iter().find(|(attached, _)| *attached == field) else { return through };
         let reference = quote!({ $(key(attach.identity)): $(own.clone()), $(key(attach.name)): key });
-        Some(quote!($(&kernel).attach($(through.unwrap_or_else(|| value.clone())), (key): $(named(read, module, attach.shape)) => ($reference))))
+        let attached = through.unwrap_or_else(|| value.clone());
+        Some(quote!($(&kernel).attach($attached, (key): $(named(read, module, attach.shape)) => ($reference), $(&caller), $(quoted(field)))))
     };
     let entry = |field: &str, placed: &Field<'_>, value: js::Tokens| {
         let held = printed(field, placed, &value).unwrap_or_else(|| value.clone());
@@ -249,7 +289,7 @@ fn function(read: &Description<'_>, module: &str, built: &Builder<'_>) -> js::To
     let local = |field: &str| changed.iter().position(|changed| *changed == field).map(|index| format!("_{index}"));
     let rest = if changed.is_empty() { "options" } else { "_options" };
     let value = match made {
-        Made::Word(word) => quote!(return $(quoted(*word));),
+        Made::Word(word) => quote!(return $(spoken(word));),
         Made::Record { tag, fields: _ } => {
             let entries = fields.iter().map(|(field, placed, place)| match place {
                 ParameterKind::Name { word: _, part: _ } => quote!($(key(field)): $(own.clone())),
@@ -258,19 +298,20 @@ fn function(read: &Description<'_>, module: &str, built: &Builder<'_>) -> js::To
                 ParameterKind::Kernel(fill) => quote!($(key(field)): $(&kernel).$(fill.to_string())),
             });
             let record = quote!({ $(for held in iter::chain(options.first().map(|_| quote!(...$rest)), entries.filter(|held| !held.is_empty())) join (, ) => $held) });
+            let written = |object: &js::Tokens| quote!($(&kernel).written($object));
             let tagged = match (tag, arguments.first()) {
                 (Some(Tag { key: tag, word: Some(_) }), Some((argument, _, _))) => {
                     let absent = iter::once(quote!($(*argument))).chain(options.iter().map(|(field, _, _)| option(field)));
-                    quote!($(for value in absent join ($[' ']&&$[' ']) => $value === undefined) ? $(quoted(*tag)) : { $(key(tag)): $record })
+                    quote!($(for value in absent join ($[' ']&&$[' ']) => $value === undefined) ? $(spoken(tag)) : $(written(&quote!({ $(key(tag)): $record }))))
                 }
-                (Some(Tag { key: tag, word: _ }), _) => quote!({ $(key(tag)): $record }),
-                (None, _) => record,
+                (Some(Tag { key: tag, word: _ }), _) => written(&quote!({ $(key(tag)): $record })),
+                (None, _) => written(&record),
             };
             quote! {
                 $(if !changed.is_empty() {
                     const { $(for (index, field) in changed.iter().enumerate() join (, ) => $(key(field)): _$index), ..._options } = options;
                 })
-                return $(&kernel).written($tagged);
+                return $tagged;
             }
         }
     };

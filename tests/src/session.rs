@@ -21,7 +21,7 @@ const TOOLS: &str = "tools.local";
 
 fn after(milliseconds: u64) -> Instant { *STARTED + Duration::from_millis(milliseconds) }
 
-fn fresh() -> Counts { Counts::new(*STARTED) }
+fn fresh() -> Counts { Counts::new(*STARTED, Duration::from_secs(10), Duration::from_mins(1)) }
 
 // --- [LABEL]
 

@@ -67,7 +67,7 @@ fn rendered(stated: &str, home: &str) -> Result<BTreeMap<PathBuf, String>, Failu
     "systemd-unit-manual"
 )]
 fn each_daemon_renders_its_unit_and_environment_file(#[case] stated: &str, #[case] snapshot: &str) -> Outcome {
-    let written = printed(&rendered(stated, "/home/dev")?);
+    let written = printed(&rendered(stated, "/home/dev")?).replace(concat!("/engine/", env!("CARGO_PKG_VERSION"), "/"), "/engine/<version>/");
     insta::with_settings!({ prepend_module_to_snapshot => false }, { insta::assert_snapshot!(snapshot, written) });
     Ok(())
 }
@@ -81,7 +81,13 @@ fn each_daemon_renders_its_unit_and_environment_file(#[case] stated: &str, #[cas
 #[case::program_of_a_space_a_dollar_and_a_percent(r#""command":["/opt/my $dir/sync%1","--watch"]"#, "/home/dev", r#"ExecStart=:"/opt/my $dir/sync%%1" --watch"#)]
 #[case::folder_of_a_percent_ending_in_an_escaped_backslash(r#""command":["/opt/sync/sync"],"cwd":"/srv/100% a\\\\""#, "/home/dev", r"WorkingDirectory=/srv/100%% a\\")]
 #[case::home_of_a_percent(r#""command":["/opt/sync/sync"]"#, "/home/ops%1", "EnvironmentFile=/home/ops%%1/.zirbana/daemons/zirbana.tools.local.sync.env")]
+#[case::probe_of_a_system_daemon_run_by_the_engine_s_own_copy(
+    r#""command":["/opt/sync/sync"],"scope":"system","keep":{"ready":{"exec":["test","-e","/run/100% $up"],"within":"1m 30s"}}"#,
+    "/home/dev",
+    r#"ExecStartPost=+:/var/lib/zirbana/engine/<version>/zirbana probe --system zirbana.tools.local.sync "{\"exec\":[\"test\",\"-e\",\"/run/100%% $up\"],\"within\":\"1m 30s\"}""#
+)]
 fn each_value_is_written_as_systemd_reads_it(#[case] fields: &str, #[case] home: &str, #[case] want: &str) -> Outcome {
+    let want = want.replace("<version>", env!("CARGO_PKG_VERSION"));
     let written = rendered(&format!(r#"{{"id":"daemon:sync",{fields}}}"#), home)?;
     assert!(written.values().any(|text| text.lines().any(|line| line == want)), "{fields} under {home} writes the line {want}, in:\n{}", printed(&written));
     Ok(())

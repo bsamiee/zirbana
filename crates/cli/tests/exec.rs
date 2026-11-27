@@ -10,6 +10,10 @@ use sysexits::ExitCode;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt as _, BufReader};
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [FIXTURES]
+
 fn folder() -> io::Result<TempDir> {
     const DEFINITION: &str = concat!(
         r#"export default { schema: "<version>", backend: "tools", apps: [{ id: "app:web", source: { node: { folder: "./web" } }, "#,
@@ -20,18 +24,23 @@ fn folder() -> io::Result<TempDir> {
     Ok(root)
 }
 
-fn exec(root: &Path, app: &str, script: &str, secret: Option<&OsStr>) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_zirbana"));
-    command.args(["exec", app, "--", "sh", "-c", script]).current_dir(root).env("HOME", root).env_remove("ZIRBANA_STRIPE_KEY").stdin(Stdio::null());
+fn engine(root: &Path, app: &str, command: &[&str], secret: Option<&OsStr>) -> Command {
+    let mut launched = Command::new(env!("CARGO_BIN_EXE_zirbana"));
+    launched.args(["exec", app, "--"]).args(command).current_dir(root).env("HOME", root).stdin(Stdio::null());
+    launched.env_remove("ZIRBANA_LOG").env_remove("ZIRBANA_STRIPE_KEY");
     if let Some(secret) = secret {
-        command.env("ZIRBANA_STRIPE_KEY", secret);
+        launched.env("ZIRBANA_STRIPE_KEY", secret);
     }
-    command
+    launched
 }
+
+fn exec(root: &Path, app: &str, script: &str, secret: Option<&OsStr>) -> Command { engine(root, app, &["sh", "-c", script], secret) }
 
 fn status(code: ExitCode) -> i32 { i32::from(u8::from(code)) }
 
 fn read(output: &Output) -> (Option<i32>, String, String) { (output.status.code(), String::from_utf8_lossy(&output.stdout).into_owned(), String::from_utf8_lossy(&output.stderr).into_owned()) }
+
+// --- [STATUS]
 
 #[rstest]
 #[case::exits_zero("exit 0", 0)]
@@ -41,6 +50,53 @@ fn exec_exits_with_its_commands_status(#[case] script: &str, #[case] status: i32
     let root = folder()?;
     let (code, _, stderr) = read(&exec(root.path(), "web", script, Some(OsStr::new("sk_test"))).output()?);
     assert_eq!(code, Some(status), "its command's status, 128 and the signal's number where a signal ended it: {stderr}");
+    Ok(())
+}
+
+#[test]
+fn exec_of_a_program_this_computer_lacks_exits_with_the_engines_status() -> io::Result<()> {
+    let root = folder()?;
+    let (code, stdout, stderr) = read(&engine(root.path(), "web", &["zirbana-absent-program"], Some(OsStr::new("sk_test"))).output()?);
+    assert_eq!(
+        (code, stdout.as_str(), stderr.starts_with("error:")),
+        (Some(status(ExitCode::NoInput)), "", true),
+        "no command started, so the engine's own status of a file not found, where a shell gives 127: {stderr}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn exec_passes_on_an_interrupt_its_terminal_did_not_send() -> io::Result<()> {
+    let root = folder()?;
+    let script = "trap 'exit 9' INT; printf 'ready\\n'; while :; do sleep 1; done";
+    let mut command = tokio::process::Command::from(exec(root.path(), "web", script, Some(OsStr::new("sk_test"))));
+    let mut child = command.process_group(0).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true).spawn()?;
+    let Some((id, stdout)) = child.id().zip(child.stdout.take()) else { return Err(ErrorKind::NotFound.into()) };
+    let ready = tokio::time::timeout(Duration::from_secs(60), BufReader::new(stdout).lines().next_line()).await??;
+    let sent = tokio::process::Command::new("kill").args(["-INT", &id.to_string()]).status().await?;
+    let ended = tokio::time::timeout(Duration::from_secs(10), child.wait()).await??;
+    assert_eq!(
+        (ready.as_deref(), sent.success(), ended.code()),
+        (Some("ready"), true, Some(9)),
+        "an `INT` sent to `exec` alone, in a process group no terminal holds in front, reaches its command, whose trap exits 9"
+    );
+    Ok(())
+}
+
+// --- [OUTPUT]
+
+#[test]
+fn exec_gives_each_output_stream_a_raw_terminal_of_its_own_in_the_engines_process_group() -> io::Result<()> {
+    let root = folder()?;
+    let script = "test -t 1 && test -t 2 && printf 'terminals\\n'; printf 'apart\\n' >&2; ps -o pgid= -p $$; ps -o pgid= -p $PPID";
+    let (code, stdout, stderr) = read(&exec(root.path(), "web", script, Some(OsStr::new("sk_test"))).output()?);
+    let lines = stdout.split_inclusive('\n').collect::<Vec<_>>();
+    let groups = lines.iter().skip(1).map(|line| line.trim().to_owned()).collect::<Vec<_>>();
+    assert_eq!(
+        (code, lines.first().copied(), stderr.as_str(), groups.len(), groups.iter().all(|group| Some(group) == groups.first())),
+        (Some(0), Some("terminals\n"), "apart\n", 2, true),
+        "both streams terminals kept apart, a newline unchanged as output processing is off, and one process group"
+    );
     Ok(())
 }
 
@@ -79,7 +135,11 @@ async fn exec_keeps_its_commands_status_and_reports_the_output_it_could_not_writ
     let zirbana = exec(root.path(), "web", "yes line | head -n 300000; exit 3", Some(OsStr::new("sk_test")));
     let mut capped = tokio::process::Command::new("sh");
     capped.args(["-c", r#"trap '' XFSZ; ulimit -f 64; exec "$0" "$@""#]).arg(zirbana.get_program()).args(zirbana.get_args());
-    capped.envs(zirbana.get_envs().filter_map(|(name, value)| Some((name, value?)))).current_dir(root.path()).stdin(Stdio::null());
+    let carried = zirbana.get_envs().fold(&mut capped, |command, (name, value)| match value {
+        Some(value) => command.env(name, value),
+        None => command.env_remove(name),
+    });
+    carried.current_dir(root.path()).stdin(Stdio::null());
     let file = fs_err::tokio::File::create(root.path().join("capped")).await?.into_std().await.into_file();
     let output = tokio::time::timeout(Duration::from_secs(60), capped.stdout(file).stderr(Stdio::piped()).kill_on_drop(true).spawn()?.wait_with_output()).await??;
     let (code, _, stderr) = read(&output);
@@ -91,23 +151,7 @@ async fn exec_keeps_its_commands_status_and_reports_the_output_it_could_not_writ
     Ok(())
 }
 
-#[tokio::test]
-async fn exec_passes_on_an_interrupt_its_terminal_did_not_send() -> io::Result<()> {
-    let root = folder()?;
-    let script = "trap 'exit 9' INT; printf 'ready\\n'; while :; do sleep 1; done";
-    let mut command = tokio::process::Command::from(exec(root.path(), "web", script, Some(OsStr::new("sk_test"))));
-    let mut child = command.process_group(0).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true).spawn()?;
-    let Some((id, stdout)) = child.id().zip(child.stdout.take()) else { return Err(ErrorKind::NotFound.into()) };
-    let ready = tokio::time::timeout(Duration::from_secs(60), BufReader::new(stdout).lines().next_line()).await??;
-    let sent = tokio::process::Command::new("kill").args(["-INT", &id.to_string()]).status().await?;
-    let ended = tokio::time::timeout(Duration::from_secs(10), child.wait()).await??;
-    assert_eq!(
-        (ready.as_deref(), sent.success(), ended.code()),
-        (Some("ready"), true, Some(9)),
-        "an `INT` sent to `exec` alone, in a process group no terminal holds in front, reaches its command, whose trap exits 9"
-    );
-    Ok(())
-}
+// --- [VALUES]
 
 #[rstest]
 #[case::text(b"sk_test".as_slice())]
@@ -143,20 +187,5 @@ fn exec_of_an_app_the_definition_lacks_names_each_app_it_holds() -> io::Result<(
     let root = folder()?;
     let (code, _, stderr) = read(&exec(root.path(), "ghost", "exit 0", Some(OsStr::new("sk_test"))).output()?);
     assert_eq!((code, stderr.contains("`ghost`") && stderr.contains("`web`")), (Some(status(ExitCode::Usage)), true), "`exec` takes an app of the definition: {stderr}");
-    Ok(())
-}
-
-#[test]
-fn exec_gives_each_output_stream_a_raw_terminal_of_its_own_in_the_engines_process_group() -> io::Result<()> {
-    let root = folder()?;
-    let script = "test -t 1 && test -t 2 && printf 'terminals\\n'; printf 'apart\\n' >&2; ps -o pgid= -p $$; ps -o pgid= -p $PPID";
-    let (code, stdout, stderr) = read(&exec(root.path(), "web", script, Some(OsStr::new("sk_test"))).output()?);
-    let lines = stdout.split_inclusive('\n').collect::<Vec<_>>();
-    let groups = lines.iter().skip(1).map(|line| line.trim().to_owned()).collect::<Vec<_>>();
-    assert_eq!(
-        (code, lines.first().copied(), stderr.as_str(), groups.len(), groups.iter().all(|group| Some(group) == groups.first())),
-        (Some(0), Some("terminals\n"), "apart\n", 2, true),
-        "both streams terminals kept apart, a newline unchanged as output processing is off, and one process group"
-    );
     Ok(())
 }

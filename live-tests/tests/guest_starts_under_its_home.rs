@@ -14,14 +14,14 @@ use nonempty_collections::{NEVec, nev};
 use tempfile::TempDir;
 use tokio::time::{self, Instant};
 use zirbana_document::Docker;
-use zirbana_drivers::DriverError;
-use zirbana_drivers::docker::guest::{carried, locked, observed, prepared};
+use zirbana_drivers::docker::guest::{carried, observed, prepared};
 use zirbana_drivers::docker::reached;
+use zirbana_drivers::{DriverError, locked};
 use zirbana_planner::PlanError;
 use zirbana_planner::docker::access::RELEASE;
 use zirbana_planner::docker::endpoint;
 use zirbana_planner::docker::guest::{Guest, file, guest};
-use zirbana_planner::folder::Own;
+use zirbana_planner::folder::{Own, kept};
 use zirbana_types::{Os, Scope, Size};
 
 use crate::support::awaited;
@@ -54,7 +54,7 @@ impl From<NEVec<DriverError>> for Unseen {
 async fn a_program_is_fetched_again_where_its_receipt_names_another_pin_or_it_is_gone() -> Result<(), Unseen> {
     const HELD: &[u8] = b"#!/bin/sh\necho held\n";
     let home = TempDir::new_in("/tmp")?;
-    let program = zirbana_planner::folder::kept(Scope::User, home.path(), Own::Limactl);
+    let program = kept(Scope::User, home.path(), Own::Limactl);
     let version = async || tokio::process::Command::new(&program).arg("--version").stdin(Stdio::null()).output().await.map(|ran| ran.stdout);
     prepared(home.path()).await?;
     fs_err::tokio::write(&program, HELD).await?;
@@ -124,7 +124,7 @@ fn the_guest_is_made_restarted_and_started_under_its_home() -> Result<(), Unseen
     let printed = |arguments: &[&str]| home.ran(arguments).map(|output| String::from_utf8_lossy(&output.stdout).trim_end().to_owned());
     let listed = || printed(&["list", "--format", "{{.Status}} {{.CPUs}} {{.Memory}}", "zirbana"]);
     let run = |words: &[&str]| home.limactl(iter::chain(["shell", "--workdir", "/", "zirbana", "docker", "run", "--rm"], words.iter().copied()));
-    let _lock = runtime.block_on(locked(home.0.path()))?;
+    let _lock = runtime.block_on(locked(kept(Scope::User, home.0.path(), Own::GuestLock)))?;
 
     assert_eq!(planned(&small)?, Some(Guest::Make), "no guest was made under a new home");
     let script = runtime.block_on(prepared(home.0.path()))?;

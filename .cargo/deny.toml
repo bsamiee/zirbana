@@ -16,7 +16,7 @@ ignore       = [ # One row per advisory a crate the ledger names brings by its o
 # --- [BANS] -----------------------------------------------------------------------------
 # Rows of `deny` state which crates may name each crate of the workspace: `wrappers` lists each crate that names the
 # row's crate in its manifest, and the gate denies a wrapper no edge meets, so a new edge enters this file with its manifest row. A crate
-# no other may name, `zirbana-worker`, `xtask` past the tests that read it, and what the pure crates link through every edge, direct or not, are tests in
+# no other may name, `xtask` and `zirbana-worker`, and what the pure crates link through every edge, direct or not, are tests in
 # `tests/src/metrics.rs`, since `wrappers` reads direct edges alone and an empty list refuses the crate outright.
 
 [bans]
@@ -49,7 +49,7 @@ workspace-dependencies        = { unused = "allow", duplicates = "deny", include
 std-replacements              = {}
 deny                          = [
     # --- [DIRECTIONS]
-    { crate = "zirbana-types", wrappers = ["zirbana-cli", "zirbana-catalog", "zirbana-codegen", "zirbana-document", "zirbana-drivers", "zirbana-planner", "zirbana-providers", "zirbana-resolver", "zirbana-store", "zirbana-tests", "zirbana-live-tests", "xtask"] },
+    { crate = "zirbana-types", wrappers = ["zirbana-cli", "zirbana-catalog", "zirbana-codegen", "zirbana-document", "zirbana-drivers", "zirbana-executor", "zirbana-planner", "zirbana-providers", "zirbana-resolver", "zirbana-store", "zirbana-tests", "zirbana-live-tests", "xtask"] },
     { crate = "zirbana-catalog", wrappers = ["zirbana-cli", "zirbana-codegen", "zirbana-document", "zirbana-drivers", "zirbana-planner", "zirbana-resolver", "zirbana-tests", "zirbana-live-tests"] },
     { crate = "zirbana-providers", wrappers = ["zirbana-cli", "zirbana-document", "zirbana-resolver"] },
     { crate = "zirbana-document", wrappers = ["zirbana-cli", "zirbana-drivers", "zirbana-planner", "zirbana-resolver", "zirbana-tests", "zirbana-live-tests", "xtask"] },
@@ -59,7 +59,6 @@ deny                          = [
     { crate = "zirbana-store", wrappers = ["zirbana-cli", "zirbana-drivers", "zirbana-tests", "zirbana-live-tests"] },
     { crate = "zirbana-drivers", wrappers = ["zirbana-cli", "zirbana-live-tests"] },
     { crate = "zirbana-codegen", wrappers = ["zirbana-cli", "zirbana-tests", "xtask"] },
-    { crate = "xtask", wrappers = ["zirbana-tests"] },
     { crate = "bollard", wrappers = ["zirbana-drivers", "zirbana-live-tests"], reason = "Only a driver reaches Docker, a trial reaches it beside the driver it tries, and a pure crate holds Docker's models through bollard-stubs" },
     { crate = "russh", wrappers = ["zirbana-drivers", "zirbana-live-tests"], reason = "Only the SSH driver reaches a machine, and a trial reads an SSH server beside the driver it tries" },
     # --- [REFUSED]

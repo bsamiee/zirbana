@@ -9,6 +9,8 @@ StartLimitIntervalSec=0
 [Service]
 Type=exec
 ExecStart=:/opt/sync/sync
+ExecStartPost=+:/home/dev/.zirbana/engine/<version>/zirbana probe zirbana.tools.local.sync "{\"tcp\":9100,\"within\":\"30s\"}"
+TimeoutStartSec=infinity
 EnvironmentFile=/home/dev/.zirbana/daemons/zirbana.tools.local.sync.env
 WorkingDirectory=/home/dev/.zirbana
 StandardOutput=append:/home/dev/.zirbana/logs/zirbana.tools.local.sync.log

@@ -6194,11 +6194,13 @@ dependencies = [
  "fs-err",
  "ignore",
  "nonempty-collections",
+ "rstest",
  "schemars",
  "serde",
  "serde_json",
  "serde_path_to_error",
  "sysexits",
+ "tempfile",
  "thiserror 2.0.21",
  "validated",
  "zirbana-codegen",
@@ -6340,6 +6342,7 @@ dependencies = [
 name = "zirbana-cli"
 version = "0.0.0"
 dependencies = [
+ "bollard-stubs",
  "cargo_metadata",
  "clap",
  "clap-verbosity-flag",
@@ -6357,6 +6360,7 @@ dependencies = [
  "rustix",
  "secrecy",
  "serde",
+ "serde_jcs",
  "serde_json",
  "serde_path_to_error",
  "serde_with",
@@ -6482,6 +6486,7 @@ dependencies = [
  "nonempty-collections",
  "tracing",
  "zirbana-planner",
+ "zirbana-types",
 ]
 
 [[package]]
@@ -6636,12 +6641,10 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "syn 3.0.10",
- "sysexits",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "url",
- "xtask",
  "zirbana-catalog",
  "zirbana-codegen",
  "zirbana-document",

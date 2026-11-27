@@ -2,7 +2,7 @@ use nonempty_collections::NEVec;
 use rstest::rstest;
 use zirbana_document::{Document, DocumentError};
 use zirbana_resolver::{Keep, Placement, Resources, placed, resolved};
-use zirbana_types::{Attempts, By, Duration, Field, Id, Kind, Name, Os, Refusal, Restart, Scope, Start, Stop, Supervisor};
+use zirbana_types::{Attempts, By, Duration, Field, Id, Kind, Name, Os, Ready, Refusal, Restart, Scope, Start, Stop, Supervisor};
 
 use crate::document::{decode, thing};
 
@@ -164,5 +164,17 @@ fn machine_refuses_a_container_by_docker_and_a_daemon_by_systemd() -> Outcome {
     let mut want = [unhonored(Kind::Container, "search", &[Field::Start], Supervisor::Docker)?, unhonored(Kind::Daemon, "sync", &[Field::Start], Supervisor::Systemd)?].concat();
     want.sort_by_key(ToString::to_string);
     assert_eq!(refusals(placed_alone(&machine(things)?)?), failing(want), "a container starting at login and a system daemon at login, its memory limit honored");
+    Ok(())
+}
+
+#[rstest]
+#[case::notify("\"notify\"", "\"notify\"")]
+#[case::tcp_within_a_stated_time(r#"{"tcp":9100,"within":"30s"}"#, r#"{"tcp":9100,"within":"30s"}"#)]
+#[case::http_within_its_default_minute(r#"{"http":":8765/health"}"#, r#"{"http":":8765/health","within":"1m"}"#)]
+#[case::exec_within_a_microsecond_past_a_second(r#"{"exec":["test","-e","/run/a b"],"within":"1s 1us"}"#, r#"{"exec":["test","-e","/run/a b"],"within":"1s 1µs"}"#)]
+fn probe_written_for_its_unit_reads_back_as_the_probe_stated(#[case] stated: &str, #[case] want: &str) -> Result<(), Box<dyn core::error::Error>> {
+    let ready = stated.parse::<Ready>()?;
+    let written = serde_json::to_string(&ready)?;
+    assert_eq!((written.as_str(), written.parse::<Ready>()?), (want, ready), "ready {stated}");
     Ok(())
 }

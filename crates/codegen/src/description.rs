@@ -71,9 +71,15 @@ pub(crate) enum Stand<'read> {
     Row,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Plain<'description> {
+    Word(&'description str),
+    Tag(&'description str),
+}
+
 pub(crate) enum Held<'read, 'description> {
     Alone(Stand<'read>),
-    Among(Vec<Stand<'read>>, Vec<Uncalled<'read, 'description>>),
+    Among(Vec<Stand<'read>>, Vec<Uncalled<'read, 'description>>, Vec<Plain<'description>>),
 }
 
 pub(crate) enum Step<'read, 'description> {
@@ -120,7 +126,7 @@ pub(crate) fn step<'read, 'description>(read: &'read Description<'description>, 
     let held = match each {
         Shape::Union(members) => {
             let listed = members.iter().map(|member| match &member.shape {
-                Shape::List { item, non_empty: _ } => &item.shape,
+                Shape::List { item, non_empty: _ } => (member, &item.shape),
                 shape @ (Shape::Null
                 | Shape::String
                 | Shape::Integer
@@ -129,12 +135,15 @@ pub(crate) fn step<'read, 'description>(read: &'read Description<'description>, 
                 | Shape::Map(_)
                 | Shape::Record(_)
                 | Shape::Union(_)
-                | Shape::Named { name: _, required: _ }) => shape,
+                | Shape::Named { name: _, required: _ }) => (member, shape),
             });
-            let (rows, things): (Vec<_>, Vec<_>) = listed.filter_map(stand).partition(|stand| matches!(stand, Stand::Row));
+            let stood = listed.clone().filter_map(|(_, shape)| stand(shape));
+            let (rows, things): (Vec<_>, Vec<_>) = stood.partition(|held| matches!(held, Stand::Row));
             let words = members.iter().filter_map(|member| uncalled(read, member)).flatten().collect::<Vec<_>>();
+            let unheld = listed.filter(|(member, shape)| stand(shape).is_none() && uncalled(read, member).is_none());
+            let taken = unheld.flat_map(|(_, shape)| plain(read, shape)).collect::<Vec<_>>();
             let stands = iter::chain(rows, things).collect::<Vec<_>>();
-            (!stands.is_empty() || !words.is_empty()).then_some(Held::Among(stands, words))
+            (!stands.is_empty() || !words.is_empty()).then_some(Held::Among(stands, words, taken))
         }
         Shape::Null
         | Shape::String
@@ -149,13 +158,22 @@ pub(crate) fn step<'read, 'description>(read: &'read Description<'description>, 
     uncalled(read, node).map(Step::Uncalled).or_else(|| held.map(|held| Step::Refer(held, count)))
 }
 
-fn words<'description>(read: &Description<'description>, node: &Node<'description>) -> Vec<&'description str> {
-    match &node.shape {
-        Shape::Word(word) => vec![*word],
-        Shape::Union(members) => members.iter().flat_map(|member| words(read, member)).collect(),
-        Shape::Named { name, required: _ } => read.shapes.get(name).map_or_else(Vec::new, |(_, named)| words(read, named)),
-        Shape::Null | Shape::String | Shape::Integer | Shape::Boolean | Shape::List { item: _, non_empty: _ } | Shape::Map(_) | Shape::Record(_) => Vec::new(),
+fn plain<'description>(read: &Description<'description>, shape: &Shape<'description>) -> Vec<Plain<'description>> {
+    match shape {
+        Shape::Word(word) => vec![Plain::Word(word)],
+        Shape::Record(fields) => fields.keys().next().filter(|_| fields.len() == 1).copied().map(Plain::Tag).into_iter().collect(),
+        Shape::Union(members) => members.iter().flat_map(|member| plain(read, &member.shape)).collect(),
+        Shape::Named { name, required: _ } => read.shapes.get(name).map_or_else(Vec::new, |(_, named)| plain(read, &named.shape)),
+        Shape::Null | Shape::String | Shape::Integer | Shape::Boolean | Shape::List { item: _, non_empty: _ } | Shape::Map(_) => Vec::new(),
     }
+}
+
+pub(crate) fn words<'description>(read: &Description<'description>, node: &Node<'description>) -> Vec<&'description str> {
+    let said = plain(read, &node.shape).into_iter().filter_map(|member| match member {
+        Plain::Word(word) => Some(word),
+        Plain::Tag(_) => None,
+    });
+    said.collect()
 }
 
 pub(crate) fn uncalled<'read, 'description>(read: &'read Description<'description>, node: &Node<'description>) -> Option<Vec<Uncalled<'read, 'description>>> {

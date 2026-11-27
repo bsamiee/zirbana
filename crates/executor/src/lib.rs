@@ -7,6 +7,7 @@ use zirbana_planner::docker::guest::Guest;
 use zirbana_planner::docker::{Change, Steps};
 use zirbana_planner::plan::Install;
 use zirbana_planner::supervisor::{self, Act};
+use zirbana_types::Scope;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -14,7 +15,7 @@ pub trait Drivers {
     type Fault;
     type Error: From<NEVec<Self::Fault>>;
     fn guest(&self, guest: &Guest) -> impl Future<Output = Result<(), Self::Error>>;
-    fn copied(&self, version: &str) -> impl Future<Output = Result<(), Self::Error>>;
+    fn copied(&self, version: &str, scope: Scope) -> impl Future<Output = Result<(), Self::Error>>;
     fn supervised(&self, change: &supervisor::Change) -> impl Future<Output = Result<(), Self::Error>>;
     fn contained(&self, change: Change) -> impl Future<Output = Result<(), NEVec<Self::Fault>>>;
 }
@@ -54,9 +55,8 @@ where D: Drivers {
     drivers.guest(guest).await
 }
 
-pub async fn carried<D>(drivers: &D, bound: NonZero<usize>, install: Install, containers: Steps, daemons: &[supervisor::Change]) -> Result<(), D::Error>
+pub async fn carried<D>(drivers: &D, bound: NonZero<usize>, install: Vec<Install>, containers: Steps, daemons: &[supervisor::Change]) -> Result<(), D::Error>
 where D: Drivers {
-    let Install { version, differs, timer } = install;
     let supervised = async |changes: &[supervisor::Change]| -> Result<(), D::Error> {
         let changing = changes.iter().filter(|change| match change.act {
             Act::Load(_) | Act::Reload(_) | Act::Write(_) | Act::Remove(_) => true,
@@ -68,11 +68,13 @@ where D: Drivers {
         }
         Ok(())
     };
-    if differs {
-        drivers.copied(&version).await?;
-        tracing::info!(version, "wrote the engine's own copy");
+    for Install { version, differs, timer } in install {
+        if differs {
+            drivers.copied(&version, timer.scope).await?;
+            tracing::info!(version, scope = ?timer.scope, "wrote the engine's own copy");
+        }
+        supervised(slice::from_ref(&timer)).await?;
     }
-    supervised(slice::from_ref(&timer)).await?;
     applied(async |change| drivers.contained(change).await, bound, containers).await?;
     supervised(daemons).await
 }

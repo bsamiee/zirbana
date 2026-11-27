@@ -8,7 +8,7 @@ use genco::tokens::quoted;
 use zirbana_types::Role;
 
 use super::types::{child, docstring, dotted, home, identity, named, narrowed, returned, spelled, spoken, typed, variant};
-use crate::description::{self, Builder, Count, Description, Held, Kind, Made, ParameterKind, Stand, Step, Tag};
+use crate::description::{self, Builder, Count, Description, Held, Kind, Made, ParameterKind, Plain, Stand, Step, Tag};
 use crate::error::{CodegenError, Fault, Named, Unbuilt};
 use crate::schema::{Field, Node, Shape};
 
@@ -22,6 +22,7 @@ fn function<'description>(read: &Description<'description>, module: &str, built:
     }
     let refused = |field: &str, fault| CodegenError::Field { builder: (*name).to_owned(), field: field.to_owned(), fault };
     let fields = description::placing(made);
+    let qualified = module.rsplit_once('/').map_or_else(|| called.clone(), |(_, vendor)| format!("{vendor}.{called}"));
     let truth = |value: bool| if value { "True" } else { "False" };
     let tuple = |items: Vec<python::Tokens>| match &items {
         [] => quote!(()),
@@ -57,7 +58,7 @@ fn function<'description>(read: &Description<'description>, module: &str, built:
     let kernel = |item: &str| quote!($(python::import(module.split_once('/').map_or(module, |(package, _)| package), "_kernel")).$item);
     let cast = python::import("typing", "cast");
     let stepped = |field: &str, placed: &Field<'description>, parameter: &str| {
-        let at = quote!($(quoted(&called)), $(quoted(spelled(field))));
+        let at = quote!($(quoted(&qualified)), $(quoted(spelled(field))));
         let (each, suffix) = match &placed.node.shape {
             Shape::List { item, non_empty: _ } => (&**item, "Item"),
             Shape::Null | Shape::String | Shape::Integer | Shape::Boolean | Shape::Word(_) | Shape::Map(_) | Shape::Record(_) | Shape::Union(_) | Shape::Named { name: _, required: _ } =>
@@ -77,14 +78,24 @@ fn function<'description>(read: &Description<'description>, module: &str, built:
                 let picked = match &held {
                     Held::Alone(Stand::Thing(thing)) => quote!($printed($(kernel("thing"))($item, $(kind(thing)), $at))),
                     Held::Alone(Stand::Row) => quote!($(&cast)($printed, $(kernel("row"))($item, $at))),
-                    Held::Among(stands, uncalled) => {
+                    Held::Among(stands, uncalled, taken) => {
                         let rows = truth(stands.iter().any(|stand| matches!(stand, Stand::Row)));
                         let kinds = stands.iter().filter_map(|stand| match stand {
                             Stand::Thing(thing) => Some(kind(thing)),
                             Stand::Row => None,
                         });
-                        let builders = (!uncalled.is_empty()).then(|| quote!(, $(words(uncalled))));
-                        quote!($(&cast)($printed, $(kernel("among"))($item, $(tuple(kinds.collect())), $rows$builders)))
+                        let said = taken.iter().filter_map(|plain| match plain {
+                            Plain::Word(word) => Some(quote!($(quoted(*word)))),
+                            Plain::Tag(_) => None,
+                        });
+                        let tags = taken.iter().filter_map(|plain| match plain {
+                            Plain::Tag(tag) => Some(quote!($(quoted(*tag)))),
+                            Plain::Word(_) => None,
+                        });
+                        let list = |member: &Node<'_>| matches!(member.shape, Shape::List { item: _, non_empty: _ });
+                        let listed = truth(matches!(&each.shape, Shape::Union(members) if members.iter().any(list)));
+                        let plain = quote!($(tuple(said.collect())), $(tuple(tags.collect())), $listed);
+                        quote!($(&cast)($printed, $(kernel("among"))($item, $(tuple(kinds.collect())), $rows, $(words(uncalled)), $plain, $at)))
                     }
                 };
                 (picked, count)
@@ -96,7 +107,8 @@ fn function<'description>(read: &Description<'description>, module: &str, built:
         };
         Some(if placed.required { stepped } else { quote!(None if $parameter is None else $stepped) })
     };
-    let own = description::naming(made).map(|(field, placed, word, part)| quote!($(accepted(&placed.node, false, field))($(kernel("named"))($(quoted(word)), $(spelled(part)), $(quoted(&called))))));
+    let own = description::naming(made)
+        .map(|(field, placed, word, part)| quote!($(accepted(&placed.node, false, field))($(kernel("named"))($(quoted(word)), $(spelled(part)), $(quoted(&qualified)), $(quoted(spelled(part)))))));
     let printed = |field: &str, placed: &Field<'description>, parameter: &str| {
         let through = keyed.iter().filter(|(above, _, _)| *above == field).fold(stepped(field, placed, parameter), |printed, (_, by, paths)| {
             let paths = quote!([$(for path in paths join (, ) => [$(for step in path join (, ) => $(match step { Some(step) => $(quoted(*step)), None => None }))])]);
@@ -147,7 +159,7 @@ fn function<'description>(read: &Description<'description>, module: &str, built:
         doc.into_iter().flat_map(move |summary| iter::chain(summary.lines(), entries.clone().into_iter().flatten()))
     };
     let value = match made {
-        Made::Word(word) => quote!($(quoted(*word))),
+        Made::Word(word) => quote!($(kernel("written"))($(quoted(*word)))),
         Made::Record { tag, fields: _ } => {
             let entries = fields.iter().map(|(field, placed, place)| {
                 let value = match place {

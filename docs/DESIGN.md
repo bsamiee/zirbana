@@ -506,6 +506,8 @@ Every definition is a module whose backend value its declaring package's runner 
 - Engine starts a TypeScript or Python definition in its folder with its file as the last argument, the runtime found on `PATH`
 - Scripts of npm and `uv run` each put that runtime first on `PATH`
 - Runner is a file of the declaring package, which each runtime resolves from the consumer's environment as the definition resolves `zirbana`
+- Eval imports the runner `ZIRBANA_RUNNER` names before `zirbana/definition`, and npm's `bin` launcher names its own copy's there
+- Launcher's runner lets `npx`, `pnpm dlx`, and a folder with no `node_modules` above it run a definition
 - Eval form runs alike in Node, Bun, and Deno, where a preload does not
 - Engine removes `NODE_OPTIONS` for Node, which can turn type stripping off
 - Engine removes `PYTHONSAFEPATH`, which takes the definition's folder off the module path, for Python
@@ -525,6 +527,7 @@ Files:
 - `written.json` maps each record's path in the document to the file and line of the writer's source where its builder was called
 - Engine reads both after the definition exits 0 and neither after any other status
 - Run folder goes, with whatever the definition wrote into it, once the run ends, a definition killed after writing included
+- Run folders are named `zirbana-<pid>-`, and each run first removes those of its user whose engine no longer runs, so an interrupted run's folder goes at the next
 - Folders hold in Node, Bun, Deno, and Python with nothing to drain while the engine waits
 - No descriptor in a folder is one a spawn on another thread inherits, and a pipe or a socket needs the engine to read while it waits
 - Descriptors past 2 failed in Deno and stayed open across another thread's spawn
@@ -537,6 +540,9 @@ Each runner:
 - Finds its backend among module-level values, a lazy import's included, each read by `getattr`
 - Refuses a backend JSON cannot hold before writing either file
 - Reports a throw while the definition evaluates after stdout and stderr drain, stdout flushed first, and ends with status 1
+- Node's runner waits until no stream handle holds a pending write, the definition's own handle on descriptor 2 included
+- It then writes its report to descriptor 2 and exits
+- Throws after the definition evaluated keep the run's status, and timers or handles the definition leaves hold no run open
 - Reports it in Python as `python backend.py` does, through `sys.excepthook` from the writer's first frame
 - Reports it in Node as `console.error` prints the error
 - Node drops pending pipe writes on `process.exit` and on an uncaught throw, and its own report of one stops at 64 KiB on a macOS pipe
@@ -547,7 +553,8 @@ Positions of records:
 - Kernel holds each record's stack behind a function, and the runner reads its frames under one swap of `Error.prepareStackTrace`
 - Writers' logs of a record format no stack
 - Tail calls drop the builder's frame in Bun, so a fixed index names the wrong frame there, and Pulumi's Node SDK takes the first user frame
-- Python's kernel holds each record as a `dict` subclass with its site, the first frame outside the package
+- Python's kernel holds each record as a `dict` subclass with its site, the first frame outside the package whose file is a path
+- Process row's site is the line where its `app(` call starts, since a `dict` literal holds no site of its own
 - Python's `keyed` copies a builder's record with `copy.copy`, keeping its type and site
 
 Exit statuses tell failures of a definition apart, and the definition's own stdout reaches the engine's stderr:
@@ -3275,7 +3282,9 @@ Docker objects are their own record, by the model Docker Compose proves, and no 
 - `tend` reads no definition, so a renewal takes its time from `zirbana.time`
 - `zirbana.lifetime` marks every container, a stable one among them, so a stable container differs from one an older engine made by one value
 - `zirbana.uploads` hashes the RFC 8785 array of each uploaded file's path, uid, gid, and bytes in hex
-- Volume holds `zirbana.project` and `zirbana.name`, a network `zirbana.project` alone, and neither holds a config hash
+- Volume holds `zirbana.project` and `zirbana.name`, a network `zirbana.project`, and neither holds a config hash
+- Network also holds `zirbana.session` and `zirbana.engine` where every container of its plan carries one session label
+- Fixture's network and a session-held `up`'s then end with their session
 - Absent labels differ from every wanted value
 
 Names:
@@ -3545,7 +3554,13 @@ Daemon runs on its host, outside Docker, and the engine probes it itself on that
 - Tries start each second, or at once after a try that outlasted one, until one succeeds or `within` ends
 - Each try is bounded by what remains of `within`, and by at least a second
 - Daemon that closes once it answered still reads as answered
-- `apply` waits so on each daemon it loads or reloads, as part of the change that loads it
+- `apply` waits so on each daemon it loads or reloads under launchd, as part of the change that loads it
+- Under systemd a probed daemon's unit runs `ExecStartPost=+:<copy> probe [--system] <name> "<ready JSON>"` with `TimeoutStartSec=infinity`
+- That probe is the engine's hidden command, bounded by `within`, so every start systemd makes, a restart by its policy included, waits on it
+- Failed probe fails the start and systemd's restart policy runs, and `apply` adds no wait of its own on systemd
+- `+` runs a system daemon's probe as root, so an `{ exec }` probe naming a `user` runs as `apply`'s `sudo` ran it
+- Engine upgrades rewrite every probed unit, since its line names the copy of its version, so each such daemon reloads once
+- Daemons launchd restarts are not probed again, since launchd runs nothing after a start
 - `'notify'` takes no wait of the engine, since systemd waits on it
 
 Start gate that fails leaves its thing as it is and fails `apply`, since Docker restarts no unhealthy container and a removed container leaves no logs to read:
@@ -3633,6 +3648,8 @@ Engine files sit in `~/.zirbana` under user scope and in `/var/lib/zirbana` unde
 |  [13]   | `readings/<key>`                        | Reading of a base's closure, under the key of its files and image |
 |  [14]   | `roots/<digest>`                        | Path of a definition root that app files were written from        |
 |  [15]   | `snapshots/<digest>`                    | Git repository of a walked folder that is no repository           |
+|  [16]   | `store/<backend>.local.lock`            | Lock `up` holds from its first Docker read through its shares     |
+|  [17]   | `tend.lock`                             | Lock one sweep holds, which a second sweep leaves to it           |
 
 Lima's home sets a limit on the user's home:
 - Planning refuses a Mac home whose resolved path passes 55 bytes, where a command acts on the guest
@@ -3844,6 +3861,7 @@ Each log limit is written into its daemon's own supervisor file and read there a
 Where it runs:
 - User agent on a Mac and a user timer on a Linux developer computer, installed by `apply` of `local` and by `up`
 - System timer in the baseline of each machine, running `tend --system` over `/var/lib/zirbana` and the system's supervisor folders
+- System timer on a developer computer too, installed by `apply` of `local` where a daemon of the definition is of system scope, so a user-only apply needs no `sudo`
 - User timer runs `tend --home <home>` over that home's engine folder, and only while its user's manager runs
 - `Persistent=true` catches up a run missed while a computer was off, and launchd one missed while it slept
 - `session serve` installs neither the copy nor the timer
@@ -3876,7 +3894,7 @@ Its files:
 
 Install by `apply` of `local` and by `up`:
 - Each writes the engine's own copy and the timer's files wherever either differs from what it writes, the copy before the timer
-- `plan` names them after the guest as `engine <version>: write|unchanged` and `timer <name>: load|reload|write|unchanged`
+- `plan` names them after the guest as `engine <version> <scope>: write|unchanged` and `timer <name>: load|reload|write|unchanged`, one copy and one timer per scope
 - Copy is written by rename at mode 0755 where its bytes differ from the running engine's, so a run reads the old bytes or the new
 - Timer loads where unloaded, and reloads where loaded with a file of other bytes or none
 - Where no supervisor of its scope runs, as on a Linux computer with no user manager, its files are written and nothing is loaded
@@ -3888,6 +3906,8 @@ Install by `apply` of `local` and by `up`:
 
 On systemd the driver loads a change whose files hold a `.timer` by `daemon-reload` and `enable --now` of the timer, reloads it by `daemon-reload` and `restart` of the timer, and removes it by `disable --now` of the timer. It never enables or restarts the `.service` a timer starts, since `systemctl enable` of a unit with no `[Install]` exits 0 with a notice, so steps on the service run one sweep and leave the timer inactive.
 
+Each sweep takes `tend.lock` of the engine folder by `File::try_lock`, and a sweep that finds it held logs it and exits 0, so no log is rotated by sweeps at once.
+
 Each sweep trims the engine folder first, whatever Docker answers:
 - It removes each `engine/<version>` whose copy no file under `zirbana.` in the supervisor folder or the `daemons` folder names
 - List names a copy by any word of its `ProgramArguments`, and a unit by any word of its `ExecStart=`
@@ -3895,6 +3915,7 @@ Each sweep trims the engine folder first, whatever Docker answers:
 - It rotates each daemon's `logs/<name>.log` past the limit its supervisor file holds
 - It removes `logs/<name>.log` and its `.1` to `.4` once no file of its scope's supervisor folders names `<name>`
 - It removes each `roots/` entry whose path no longer exists
+- Entry of `roots/` whose name starts with `.` is a staging file, removed once last modified before the previous sweep
 - It removes each `snapshots/` repository whose `core.worktree` folder no longer exists
 - Entry with no `config` or no `core.worktree` is a staging folder, removed once last modified before the previous sweep, so a snapshot being made stays
 - Removal of a daemon deletes only supervisor files and no peer removes a log, so the sweep is the one reader of both
@@ -4080,6 +4101,8 @@ Waits:
 - Process removes a label's objects 10 seconds after that label's last connection closes
 - It exits 60 seconds after it holds no label and runs no removal, counted from its start where it never held one
 - Both waits are Ryuk's, and a test runner that restarts a worker between files keeps its server
+- `serve` takes them as its hidden `--due` and `--idle`, `10s` and `1m` by default, which a test of the process sets to `0s`
+- `attach` reads its input under a 1 MiB line limit, answering a longer line `-32007` and a line that is no UTF-8 `-32700`
 - Label falls due once: `serve` starts a removal for each label `Counts::due` lists, and the label stays listed as removing until it ends
 - `due` lists a label again only after a later close, as Ryuk prunes once, and a removal can run past one wait of `serve`
 - Hold of a label whose removal runs raises its count at once and is answered only when that removal ends
@@ -4178,20 +4201,23 @@ Every PostgreSQL fixture is by default a fresh database per test, copied from a 
 Server:
 - Shared server of a run is the container `zirbana.fixture.<label>.<instance>` of the Docker project `fixture.<label>`, beside its PgBouncer
 - It is made once under the lock `fixture/<instance>.lock` of the engine's folder, and a second test process finds it by that name
-- Server found without its PgBouncer is made again whole, the pooler, server, and network a prior start left removed before the creates
+- Lock serves the shared server alone, since an `own` server's project is its process's own
+- Server found without each of its containers running is made again whole
+- Pooler, server, and network a prior start left are removed before the creates
+- Container names come from the planner's names of a part's units, so no suffix is spelled beside the catalog's
 - It runs on a bridge network of its project, labelled with the run's session label and the engine's version
 - Docker's default bridge resolves no container name, and PgBouncer reaches its server by name
 - Its ports are loopback ports drawn and checked at each start as a part's are, and never kept, so only a test process on this computer reaches it
 - No store record finds it, since a fixture keeps no record
 - `session attach` reaches Docker at the engine's endpoint and starts no guest
-- `own` fixture is the same server in the project `fixture.<label>.<handle>`, removed with its PgBouncer and network at the end of its block
+- `own` fixture is the same server in the project `fixture.<label>.<attach pid>.<handle>`, removed with its PgBouncer and network at the end of its block
 - Fixture servers, shared or own, run with `fsync=off`, `synchronous_commit=off`, and `full_page_writes=off`
 - Those settings change durability and no SQL behavior, and a fixture outlives no test
 - It runs on its container's anonymous volume and on no tmpfs, since tmpfs spends the guest's memory
 - It keeps PostgreSQL 19.0's own memory settings, and its `max_connections` takes the whole `MemTotal` of its Docker endpoint as budget
 
 Template:
-- Templates are named `t_<16 hex digits>`, the first digits of a SHA-256 over the request's document form and each file of its structure folder
+- Templates are named `t_<16 hex digits>`, the first digits of a SHA-256 over the request's RFC 8785 bytes and each file of its structure folder
 - Files enter the hash by name and bytes in name order, each piece prefixed by its length
 - Servers outlive their run by 10 seconds, and a document form holds a structure folder's path and not its content
 - Names from the request alone then serve old structure to a later run
@@ -4334,7 +4360,9 @@ Each unit has one lock, taken in the bucket form by a `PUT` under `If-None-Match
 - Runs whose lock was removed and claimed again leave the next holder's in place and exit 75, naming the unit
 - Runs meeting another's lock are refused naming its holder and `zirbana unlock <unit>`, exiting 75
 - Locks released between a refused write and its read are claimed again
-- `zirbana unlock <unit>` removes a crashed run's lock and prints the holder it removed
+- `zirbana unlock <unit>` removes a crashed run's lock and prints the holder it removed, or `lock <unit>: absent` where none is held
+- `<unit>` is `account`, `machine/<name>`, `environment/<name>`, or `app/<name>`, the form a lock's object path takes
+- Backend whose stored state sits in files holds no lock of a unit, so `unlock` of it exits 64, and an unset `CLOUDFLARE_API_TOKEN` exits 78
 - Locks a CI run holds that the code host reports finished are taken over, and the takeover is recorded
 
 One lock per unit guards no reconciliation spanning units:
@@ -5299,7 +5327,7 @@ Each text row is `<thing> <name>: <said>`, and each JSON row holds `thing`, `nam
 Plans of `local` print each change as its act: `start`, `restart`, `unchanged`, `pull`, `create`, `recreate`, `update`, `remove`, `load`, `reload`, or `write`:
 - On a Mac its first line is `guest: <act>`, the Linux guest started, restarted for an edit, or unchanged
 - Containers a guest restart stops are rows of `restart` before every other row
-- `engine <version>` is `write` or `unchanged`, and `timer <name>` is `load`, `reload`, `write`, or `unchanged`
+- `engine <version> <scope>` is `write` or `unchanged`, and `timer <name>` is `load`, `reload`, `write`, or `unchanged`, one of each per scope
 - JSON holds `guest`, `restarted`, `engine`, `containers`, and `daemons`, `containers` null where Docker does not answer
 
 Plans of a named environment print where each thing runs as placement places it, sorted by thing and then name:

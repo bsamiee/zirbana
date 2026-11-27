@@ -30,7 +30,7 @@ use tokio_util::either::Either;
 use zirbana_document::{Binary, Daemon, Program};
 use zirbana_planner::folder::{Own, Subfolder, kept};
 use zirbana_planner::supervisor::{Change, OWN, Status, folder, path, prefixed, uploaded};
-use zirbana_planner::tend::{Held, ROTATED, Snapshot, Trim};
+use zirbana_planner::tend::{Entry, Held, ROTATED, Trim};
 use zirbana_store::written;
 use zirbana_types::{ExecProbe, Http, HttpPath, HttpProbe, Name, Os, Ready, Refusal, Scope, TcpProbe};
 
@@ -268,19 +268,33 @@ pub async fn contents(on: On<'_>, paths: impl IntoIterator<Item = &Path>) -> Res
 }
 
 pub async fn held(os: Os, scope: Scope, home: &Path) -> Result<Held, DriverError> {
-    let walked = |config: PathBuf, metadata: Metadata| -> Result<Snapshot, DriverError> {
-        let staging = move || Ok(Snapshot::Staging { modified: metadata.modified()? });
+    let standing = |exists: bool| if exists { Entry::Standing } else { Entry::Gone };
+    let walked = move |config: PathBuf, metadata: Metadata| -> Result<Entry, DriverError> {
+        let staging = move || Ok(Entry::Staging { modified: metadata.modified()? });
         if !fs_err::exists(&config)? {
             return staging();
         }
         let file = gix::config::File::from_path_no_includes(config, gix::config::Source::Local)?;
         let Some(worktree) = file.string(&Core::WORKTREE) else { return staging() };
-        Ok(if fs_err::exists(gix::path::from_bstring(worktree)?)? { Snapshot::Standing } else { Snapshot::Gone })
+        Ok(standing(fs_err::exists(gix::path::from_bstring(worktree)?)?))
     };
-    let repositories = entries(&kept(scope, home, Own::In(Subfolder::Snapshots))).await?.into_iter().filter(|(_, metadata)| metadata.is_dir());
-    let repositories = repositories.filter_map(|(path, metadata)| Some((path.file_name()?.to_str()?.to_owned(), path.join("config"), metadata))).collect::<Vec<_>>();
-    let read = task::spawn_blocking(move || repositories.into_iter().map(move |(name, config, metadata)| Ok((name, walked(config, metadata)?))).collect::<Result<BTreeMap<_, _>, DriverError>>());
-    let snapshots = read.await.map_err(io::Error::from)??;
+    let rooted = move |entry: PathBuf, metadata: Metadata| -> Result<Entry, DriverError> {
+        if entry.file_name().is_some_and(|name| name.as_bytes().starts_with(b".")) {
+            return Ok(Entry::Staging { modified: metadata.modified()? });
+        }
+        Ok(standing(fs_err::exists(OsStr::from_bytes(&fs_err::read(entry)?))?))
+    };
+    let listed = async |subfolder: Subfolder, kind: fn(&Metadata) -> bool| {
+        let found = entries(&kept(scope, home, Own::In(subfolder))).await?.into_iter().filter(move |(_, metadata)| kind(metadata));
+        Ok::<_, DriverError>(found.filter_map(|(path, metadata)| Some((path.file_name()?.to_str()?.to_owned(), path, metadata))).collect::<Vec<_>>())
+    };
+    let (repositories, recorded) = (listed(Subfolder::Snapshots, Metadata::is_dir).await?, listed(Subfolder::Roots, Metadata::is_file).await?);
+    let read = task::spawn_blocking(move || {
+        let snapshots = repositories.into_iter().map(|(key, path, metadata)| Ok((key, walked(path.join("config"), metadata)?))).collect::<Result<BTreeMap<_, _>, DriverError>>()?;
+        let roots = recorded.into_iter().map(|(key, path, metadata)| Ok((key, rooted(path, metadata)?))).collect::<Result<BTreeMap<_, _>, DriverError>>()?;
+        Ok::<_, DriverError>((snapshots, roots))
+    });
+    let (snapshots, roots) = read.await.map_err(io::Error::from)??;
     let copies = entries(&kept(scope, home, Own::In(Subfolder::Engine)))
         .await?
         .into_iter()
@@ -288,9 +302,8 @@ pub async fn held(os: Os, scope: Scope, home: &Path) -> Result<Held, DriverError
     let copies = copies.filter_map(|(path, _)| path.file_name()?.to_str().map(|version| (version.to_owned(), kept(scope, home, Own::Engine { version })))).collect();
     let mut jobs = named(On::Here(os), &folder(os, scope, home), OWN).await?;
     jobs.append(&mut named(On::Here(os), &kept(scope, home, Own::In(Subfolder::Daemons)), OWN).await?);
-    let logs = entries(&kept(scope, home, Own::In(Subfolder::Logs))).await?.into_iter().filter(|(_, metadata)| metadata.is_file());
-    let logs = logs.filter_map(|(path, metadata)| Some((path.file_name()?.to_str()?.to_owned(), metadata.len()))).collect();
-    Ok(Held { copies, jobs, logs, snapshots })
+    let logs = listed(Subfolder::Logs, Metadata::is_file).await?.into_iter().map(|(file, _, metadata)| (file, metadata.len())).collect();
+    Ok(Held { copies, jobs, logs, snapshots, roots })
 }
 
 pub async fn tidied(scope: Scope, home: &Path, trim: Trim, bound: NonZero<usize>) -> Result<(), NEVec<DriverError>> {
@@ -298,11 +311,13 @@ pub async fn tidied(scope: Scope, home: &Path, trim: Trim, bound: NonZero<usize>
         Err(absent) if absent.kind() == io::ErrorKind::NotFound => Ok(()),
         removal => Ok::<_, DriverError>(removal?),
     };
-    let Trim { copies, rotated, removed: files, snapshots } = trim;
+    let Trim { copies, rotated, removed, snapshots, roots } = trim;
     let engines = copies.iter().map(|version| kept(scope, home, Own::In(Subfolder::Engine)).join(version));
     let folders = iter::chain(engines, snapshots.iter().map(|key| kept(scope, home, Own::Snapshot { key })));
     let folders = stream::iter(folders).map(async |folder| gone(fs_err::tokio::remove_dir_all(folder).await));
-    let logs = stream::iter(files).map(async |file| gone(fs_err::tokio::remove_file(kept(scope, home, Own::In(Subfolder::Logs)).join(file)).await));
+    let within = |subfolder: Subfolder| move |file: String| kept(scope, home, Own::In(subfolder)).join(file);
+    let files = iter::chain(removed.into_iter().map(within(Subfolder::Logs)), roots.into_iter().map(within(Subfolder::Roots)));
+    let files = stream::iter(files).map(async |file| gone(fs_err::tokio::remove_file(file).await));
     let rotations = stream::iter(rotated).map(async |name| {
         let log = kept(scope, home, Own::Log { name: &name });
         for number in (1..ROTATED).rev() {
@@ -317,7 +332,7 @@ pub async fn tidied(scope: Scope, home: &Path, trim: Trim, bound: NonZero<usize>
         Ok::<_, DriverError>(truncated.await.map_err(io::Error::from)??)
     });
     let bounded = bound.get();
-    let tidying = stream::select(folders.buffer_unordered(bounded), stream::select(logs.buffer_unordered(bounded), rotations.buffer_unordered(bounded)));
+    let tidying = stream::select(folders.buffer_unordered(bounded), stream::select(files.buffer_unordered(bounded), rotations.buffer_unordered(bounded)));
     let failed = tidying.filter_map(async |tidied| tidied.err()).collect().await;
     NEVec::try_from_vec(failed).map_or(Ok(()), Err)
 }

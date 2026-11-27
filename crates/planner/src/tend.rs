@@ -18,7 +18,7 @@ use crate::supervisor::{OWN, folder, limit, names};
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Snapshot {
+pub enum Entry {
     Standing,
     Gone,
     Staging { modified: SystemTime },
@@ -58,7 +58,8 @@ pub struct Held {
     pub copies: BTreeMap<String, PathBuf>,
     pub jobs: BTreeMap<PathBuf, Vec<u8>>,
     pub logs: BTreeMap<String, u64>,
-    pub snapshots: BTreeMap<String, Snapshot>,
+    pub snapshots: BTreeMap<String, Entry>,
+    pub roots: BTreeMap<String, Entry>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -67,6 +68,7 @@ pub struct Trim {
     pub rotated: BTreeSet<String>,
     pub removed: BTreeSet<String>,
     pub snapshots: BTreeSet<String>,
+    pub roots: BTreeSet<String>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -131,7 +133,7 @@ pub fn trimmed(os: Os, scope: Scope, home: &Path, held: &Held, now: Timestamp) -
         };
         (name.starts_with(OWN) && (copy.is_empty() || rotated)).then_some((name, copy.is_empty()))
     }
-    let Held { copies, jobs, logs, snapshots } = held;
+    let Held { copies, jobs, logs, snapshots, roots } = held;
     let supervisor = folder(os, scope, home);
     let filed = jobs.iter().filter_map(|(path, bytes)| {
         let name = path.file_stem()?.to_str()?;
@@ -146,10 +148,13 @@ pub fn trimmed(os: Os, scope: Scope, home: &Path, held: &Held, now: Timestamp) -
     #[expect(clippy::expect_used, reason = "A Unix `SystemTime` holds every instant of jiff's range, the years -9999 to 9999")]
     let instant = SystemTime::try_from(now).expect("an instant a Unix clock holds");
     let previous = instant.checked_sub(Duration::from_mins(MINUTES.into()));
-    let ended = |snapshot: &Snapshot| match snapshot {
-        Snapshot::Standing => false,
-        Snapshot::Gone => true,
-        Snapshot::Staging { modified } => previous.is_some_and(|previous| *modified < previous),
+    let ended = |entries: &BTreeMap<String, Entry>| {
+        let gone = entries.iter().filter(|(_, entry)| match entry {
+            Entry::Standing => false,
+            Entry::Gone => true,
+            Entry::Staging { modified } => Some(*modified) < previous,
+        });
+        gone.map(|(key, _)| key.clone()).collect()
     };
     Trim {
         copies: copies.iter().filter(|(_, copy)| !named(copy)).map(|(version, _)| version.clone()).collect(),
@@ -161,6 +166,7 @@ pub fn trimmed(os: Os, scope: Scope, home: &Path, held: &Held, now: Timestamp) -
             })
             .collect(),
         removed: logs.keys().filter(|file| daemon(file).is_some_and(|(name, _)| !carried.contains_key(name))).cloned().collect(),
-        snapshots: snapshots.iter().filter(|(_, snapshot)| ended(snapshot)).map(|(key, _)| key.clone()).collect(),
+        snapshots: ended(snapshots),
+        roots: ended(roots),
     }
 }

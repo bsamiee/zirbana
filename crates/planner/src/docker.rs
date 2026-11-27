@@ -9,7 +9,7 @@ use bollard_stubs::models::{
     NetworkingConfig, PortBinding, RestartPolicy, RestartPolicyNameEnum, Volume, VolumeCreateRequest,
 };
 use hmac_sha256::Hash;
-use itertools::{Either, Itertools as _};
+use itertools::{AllEqualValueError, Either, Itertools as _};
 use jiff::Timestamp;
 use nonempty_collections::{IntoNonEmptyIterator as _, NEVec, NonEmptyIterator as _, nebts, nev};
 use oci_spec::distribution::Reference;
@@ -241,7 +241,7 @@ pub fn part(
     daemon: &Daemon,
 ) -> Result<Machine<Wanted>, PlanError> {
     let image = image(member, daemon)?;
-    let aliased = machine.units.into_nonempty_iter().map(|unit| unit.name.map_or_else(|| Ok(instance.clone()), |name| Name::try_new(format!("{instance}-{name}"))).map(move |alias| (alias, unit)));
+    let aliased = machine.units.into_nonempty_iter().map(|unit| alias(instance, &unit).map(move |called| (called, unit)));
     let aliased = aliased.collect::<Result<NEVec<_>, Refusal>>().map_err(|refusal| PlanError::Refused(nev![refusal]))?;
     let instanced = Subject::Thing { kind: Kind::Instance, name: instance.clone() };
     let clashed = containers.iter().filter(|container| aliased.iter().any(move |(alias, _)| container.id.name == *alias));
@@ -268,6 +268,11 @@ pub fn part(
         Ok(Wanted { started: true, uploads, ..created(project, &row, base, daemon.gateway, &image, None)? })
     };
     Ok(Machine { units: aliased.into_nonempty_iter().map(made).collect::<Result<_, _>>()? })
+}
+
+pub fn containers(project: &str, instance: &Name, machine: &Machine) -> Result<NEVec<String>, PlanError> {
+    let names = machine.units.nonempty_iter().map(|unit| alias(instance, unit).map(|called| name(project, &called)));
+    names.collect::<Result<NEVec<_>, Refusal>>().map_err(|refusal| PlanError::Refused(nev![refusal]))
 }
 
 pub fn image(member: Member, daemon: &Daemon) -> Result<Image, PlanError> {
@@ -347,8 +352,16 @@ pub fn planned(
     listed: &[ContainerSummary],
     volumes: &[Volume],
 ) -> Result<Steps, PlanError> {
-    let network = network(project);
     let staged = iter::chain(wanted.iter().map(|row| (0, row)), parts.iter().flat_map(|part| part.units.iter().enumerate())).collect::<Vec<_>>();
+    let (base, sessions) = (network(project), staged.iter().map(|(_, row)| labelled(row.body.labels.as_ref(), Label::Session)).all_equal_value());
+    let network = match sessions {
+        Ok(Some(session)) => {
+            let sessioned = [(Label::Session, session), (Label::Engine, env!("CARGO_PKG_VERSION"))];
+            let labels = iter::chain(base.labels.into_iter().flatten(), sessioned.map(|(key, value)| (key.to_string(), value.to_owned())));
+            NetworkCreateRequest { labels: Some(labels.collect()), ..base }
+        }
+        Ok(None) | Err(AllEqualValueError(None | Some([_, _]))) => base,
+    };
     let names = staged.iter().map(|(_, row)| row.name.as_str()).collect::<BTreeSet<_>>();
     let foreign = |labels: Option<&HashMap<String, String>>| labelled(labels, Label::Project) != Some(project);
     let short = |id: Option<&String>| id.map(|held| held.get(..12).unwrap_or(held).to_owned());
@@ -467,6 +480,8 @@ fn created<I>(project: &str, container: &Container<Keep, (), I>, base: Container
     };
     Ok(Wanted { name, body: ContainerCreateBody { labels: Some(body.labels.into_iter().flatten().chain(labels).collect()), ..body }, started, gate, routes: image.routes.clone(), uploads: Vec::new() })
 }
+
+fn alias(instance: &Name, unit: &Unit) -> Result<Name, Refusal> { unit.name.map_or_else(|| Ok(instance.clone()), |suffix| Name::try_new(format!("{instance}-{suffix}"))) }
 
 fn pulled(reference: &str, digest: &str) -> Image { Image { name: reference.to_owned(), digest: digest.to_owned(), routes: nev![Route::Registry { reference: reference.to_owned(), signer: None }] } }
 

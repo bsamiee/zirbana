@@ -101,16 +101,11 @@ pub fn files(os: Os, prefix: &str, daemon: &Daemon<Keep, Scope>, home: &Path) ->
             };
             BTreeMap::from([(path, launchd::job(&name, program.as_ref(), daemon, &log, &cwd))])
         }
-        Os::Linux => {
-            let variables = kept(daemon.scope, home, Own::Environment { name: &name });
-            let after = daemon.after.iter().map(|before| format!("{prefix}{}", before.name));
-            let unit = systemd::unit(&program, daemon, after, &text(variables.clone())?, &log, &cwd)?;
-            BTreeMap::from([(folder(os, daemon.scope, home).join(format!("{name}.service")), unit.into_bytes()), (variables, systemd::environment(daemon).into_bytes())])
-        }
+        Os::Linux => systemd::files(prefix, &name, &program, daemon, home, &log, &cwd)?,
     })
 }
 
-pub fn located(daemons: Vec<Daemon<Keep, Scope>>, found: &BTreeMap<(Scope, String), String>) -> Result<Vec<Daemon<Keep, Scope>>, NEVec<Refusal>> {
+pub fn located(daemons: Vec<Daemon<Keep, Scope>>, found: &BTreeMap<(Scope, String), String>, within: &Subject) -> Result<Vec<Daemon<Keep, Scope>>, NEVec<Refusal>> {
     let (located, refused): (Vec<_>, Vec<_>) = daemons
         .into_iter()
         .map(|daemon| match (&daemon.command.program, &daemon.binary) {
@@ -118,7 +113,7 @@ pub fn located(daemons: Vec<Daemon<Keep, Scope>>, found: &BTreeMap<(Scope, Strin
                 Some(Ok(absolute @ Program::Absolute(_))) => Ok(Daemon { command: CommandLine { program: absolute, ..daemon.command }, ..daemon }),
                 Some(Ok(Program::Bare(answer))) => Err(Refusal::Value { rule: Rule::Program, found: answer }),
                 Some(Err(refused)) => Err(refused),
-                None => Err(Refusal::Unresolved { subject: (&daemon.id).into(), names: Subject::Program(program.clone()), within: Box::new(Subject::Local) }),
+                None => Err(Refusal::Unresolved { subject: (&daemon.id).into(), names: Subject::Program(program.clone()), within: Box::new(within.clone()) }),
             },
             (Program::Absolute(_), Binary::Present | Binary::File(_)) | (Program::Bare(_), Binary::File(_)) => Ok(daemon),
         })
@@ -270,8 +265,12 @@ pub fn planned(
             (false, true, true) => Act::Write(files),
             (true, false, _) | (false, false, true) => Act::Unchanged,
         };
+        let gated = match os {
+            Os::Macos => daemon.keep.ready.clone().map(Box::new),
+            Os::Linux => None,
+        };
         let (upload, ready) = match &act {
-            Act::Load(_) | Act::Reload(_) => (uploaded(prefix, daemon, home), daemon.keep.ready.clone().map(Box::new)),
+            Act::Load(_) | Act::Reload(_) => (uploaded(prefix, daemon, home), gated),
             Act::Write(_) => (uploaded(prefix, daemon, home), None),
             Act::Unchanged | Act::Remove(_) => (None, None),
         };

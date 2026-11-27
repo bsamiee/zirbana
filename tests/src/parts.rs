@@ -8,7 +8,7 @@ use nonempty_collections::{NEVec, nebts, nev};
 use secrecy::SecretString;
 use zirbana_catalog::{Machine, Member, Unit, Upload};
 use zirbana_document::Container;
-use zirbana_planner::docker::{Change, Daemon, Gateway, Image, Project, Route, Steps, Store, Wanted, config_hash, image, part, planned, published};
+use zirbana_planner::docker::{Change, Daemon, Gateway, Image, Project, Route, Steps, Store, Wanted, config_hash, containers, image, part, planned, published};
 use zirbana_planner::{Held, Holder, PlanError};
 use zirbana_resolver::Keep;
 use zirbana_types::{Duration, Kind, Name, Os, Ready, Refusal, Rule, Signal, Stop, Subject, TcpProbe};
@@ -150,6 +150,17 @@ fn part_is_refused_where_a_unit_has_no_kept_port_a_declared_name_or_too_long_a_n
 }
 
 #[test]
+fn part_containers_take_the_names_its_units_reach_docker_under_with_no_port_kept() -> Result<(), Failure> {
+    let machine = Machine { units: nev![server(), pooler()] };
+    let want = nev!["zirbana.tools.local.cache".to_owned(), "zirbana.tools.local.cache-pooler".to_owned()];
+    assert_eq!(containers(PROJECT, &Name::try_new("cache")?, &machine)?, want, "the server under its instance, the pooler under `<instance>-pooler`");
+    let long = nev![Refusal::Value { rule: Rule::Name, found: format!("{}-pooler", "c".repeat(57)) }];
+    let named = containers(PROJECT, &Name::try_new("c".repeat(57))?, &machine);
+    assert_matches!(named, Err(PlanError::Refused(refused)) if refused == long, "an instance whose pooler's name holds 64");
+    Ok(())
+}
+
+#[test]
 fn part_printed_for_debugging_names_its_variables_and_shows_none_of_their_secrets() -> Result<(), Failure> {
     #[cfg_attr(dylint_lib = "rasm_lints", expect(stringified_error, reason = "What its `Debug` prints is the behavior under test, which shows no secret"))]
     let printed = format!("{:?}", parted("cache", nev![server()], &[(SERVED, 49155)], &[])?);
@@ -199,6 +210,25 @@ fn part_volume_is_kept_where_its_project_holds_it_and_refuses_the_plan_where_ano
     assert_eq!(planned(PROJECT, &[], slice::from_ref(&cache), &[], &[owned()], &[], &[own])?.prepared, pulls, "the volume its project holds takes no create");
     let want = nev![Held { name: "zirbana.tools.local.cache".to_owned(), holder: Holder::Volume }];
     assert_matches!(planned(PROJECT, &[], slice::from_ref(&cache), &[], &[owned()], &[], &[held(HashMap::new())]), Err(PlanError::Held(refused)) if refused == want, "an unlabelled volume");
+    Ok(())
+}
+
+#[test]
+fn network_of_parts_alone_is_held_by_their_session_and_one_a_row_joins_by_its_project_alone() -> Result<(), Failure> {
+    let cache = Machine { units: parted("cache", nev![server()], &[(SERVED, 49155)], &[])? };
+    let created = |steps: Steps| {
+        let labelled = steps.prepared.into_iter().filter_map(|change| {
+            let Change::CreateNetwork(network) = change else { return None };
+            network.labels
+        });
+        labelled.collect::<Vec<_>>()
+    };
+    let sessioned = labels([("zirbana.project", PROJECT), ("zirbana.session", "laptop"), ("zirbana.engine", env!("CARGO_PKG_VERSION"))]);
+    let alone = planned(PROJECT, &[], slice::from_ref(&cache), &[], &[], &[], &[])?;
+    assert_eq!(created(alone), [sessioned], "a project of one part, which a session holds");
+    let row = search("", Os::Linux)?;
+    let joined = planned(PROJECT, slice::from_ref(&row), slice::from_ref(&cache), &[], &[], &[], &[])?;
+    assert_eq!(created(joined), [labels([("zirbana.project", PROJECT)])], "a project a row joins beside its part");
     Ok(())
 }
 

@@ -20,7 +20,7 @@ pub enum Member {
     Zitadel,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
 #[display(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Property {
     Host,

@@ -5,8 +5,10 @@ expression: text
 guest: restart
 container zirbana.tools.local.cache: restart
 container builder: restart
-engine 1.4.2: write
+engine 1.4.2 user: write
 timer zirbana.tend: reload
+engine 1.4.2 system: write
+timer zirbana.tend.system: load
 image ghcr.io/bsamiee/zirbana-postgres:19@sha256:5dc9978190a960d97093daa31428391acc282501de334a24f7b73d58063d901e, docker.io/bsamiee/zirbana-postgres:19@sha256:5dc9978190a960d97093daa31428391acc282501de334a24f7b73d58063d901e: pull
 image ghcr.io/bsamiee/app:1 signed by ghcr.io: pull
 network zirbana.tools.local: create

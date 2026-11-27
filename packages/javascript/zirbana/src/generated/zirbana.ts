@@ -623,7 +623,7 @@ export function app(name: string, source: Source, options: {
     readonly settings?: { readonly [key: string]: Setting };
 } = {}): App {
     const { needs: _0, processes: _1, ..._options } = options;
-    return _kernel.written({ ..._options, id: _kernel.named("app", name, "app"), source: _kernel.keyed(source, options.settings, [["files", "from", "node", "env", null], ["files", "from", "python", "env", null], ["files", "from", "dotnet", "env", null], ["files", "from", "rust", "env", null], ["node", "env", null], ["python", "env", null], ["dotnet", "env", null], ["rust", "env", null]]), ...(_0 !== undefined && { needs: _kernel.keyed(_0, options.needs, [[null, "queue", "database"], [null, "receive", "database"], [null, "receive", "queue", "queue", "database"]]) }), ...(_1 !== undefined && { processes: _kernel.attach(_1, (key): ProcessReference => ({ app: _kernel.named("app", name, "app"), process: key })) }) });
+    return _kernel.written({ ..._options, id: _kernel.named("app", name, "app", "name"), source: _kernel.keyed(source, options.settings, [["files", "from", "node", "env", null], ["files", "from", "python", "env", null], ["files", "from", "dotnet", "env", null], ["files", "from", "rust", "env", null], ["node", "env", null], ["python", "env", null], ["dotnet", "env", null], ["rust", "env", null]]), ...(_0 !== undefined && { needs: _kernel.keyed(_0, options.needs, [[null, "queue", "database"], [null, "receive", "database"], [null, "receive", "queue", "queue", "database"]]) }), ...(_1 !== undefined && { processes: _kernel.attach(_1, (key): ProcessReference => ({ app: _kernel.named("app", name, "app", "name"), process: key }), "app", "processes") }) });
 }
 
 /**
@@ -740,7 +740,7 @@ export function container(name: string, options: {
     /** Port it listens on, which a route to it and a `ready` probe naming no port reach. */
     readonly port?: number;
 }): Container {
-    return _kernel.written({ ...options, id: _kernel.named("container", name, "container") });
+    return _kernel.written({ ...options, id: _kernel.named("container", name, "container", "name") });
 }
 
 /**
@@ -771,7 +771,7 @@ export function daemon(name: string, options: {
     readonly user?: UserName;
 }): Daemon {
     const { after: _0, ..._options } = options;
-    return _kernel.written({ ..._options, id: _kernel.named("daemon", name, "daemon"), ...(_0 !== undefined && { after: _0.map((value) => _kernel.thing(value, ["daemon", "id", []], "daemon", "after")) }) });
+    return _kernel.written({ ..._options, id: _kernel.named("daemon", name, "daemon", "name"), ...(_0 !== undefined && { after: _kernel.refer<ReadonlyArray<`daemon:${string}`>>(_0, { each: { kinds: [["daemon", "id", []]] } }, "daemon", "after") }) });
 }
 
 /**
@@ -834,7 +834,7 @@ export function environment(name: string, options: {
     readonly zone?: Zone;
 } = {}): Environment {
     const { apps: _0, ..._options } = options;
-    return _kernel.written({ ..._options, id: _kernel.named("environment", name, "environment"), ...(_0 !== undefined && { apps: _kernel.some(_0, (value) => _kernel.thing(value, ["app", "id", []], "environment", "apps")) }) });
+    return _kernel.written({ ..._options, id: _kernel.named("environment", name, "environment", "name"), ...(_0 !== undefined && { apps: _kernel.refer<readonly [`app:${string}`, ...ReadonlyArray<`app:${string}`>]>(_0, { each: { kinds: [["app", "id", []]] } }, "environment", "apps") }) });
 }
 
 /**
@@ -856,9 +856,11 @@ export function instance(part: typeof postgres | typeof bucket | typeof cache | 
     } | App>];
 } = {}): Instance {
     const { serves: _0, ..._options } = options;
-    return _kernel.written({ ..._options, part: _kernel.word(part, [[postgres, "postgres"], [bucket, "bucket"], [cache, "cache"], [kv, "kv"], [stream, "stream"], [identity, "identity"]], "instance", "part"), id: _kernel.named("instance", name, "instance"), ...(_0 !== undefined && { serves: _kernel.some(_0, (value) => _kernel.among<{
+    return _kernel.written({ ..._options, part: _kernel.refer<Part>(part, { builders: [[postgres, "postgres"], [bucket, "bucket"], [cache, "cache"], [kv, "kv"], [stream, "stream"], [identity, "identity"]] }, "instance", "part"), id: _kernel.named("instance", name, "instance", "name"), ...(_0 !== undefined && { serves: _kernel.refer<readonly [{
         readonly queue: Queue & Required<Pick<Queue, "name">>;
-    } | `app:${string}`>(value, [["app", "id", []]], false)) }) });
+    } | `app:${string}`, ...ReadonlyArray<{
+        readonly queue: Queue & Required<Pick<Queue, "name">>;
+    } | `app:${string}`>]>(_0, { each: { kinds: [["app", "id", []]], tags: ["queue"] } }, "instance", "serves") }) });
 }
 
 /** Removed when it stops, or when its session's last connection closes. */
@@ -897,7 +899,7 @@ export function stable(): "stable" {
  * @param capacity What it runs on: a server a vendor rents, or a machine a project owns.
  */
 export function machine(name: string, capacity: Capacity): Machine {
-    return _kernel.written({ id: _kernel.named("machine", name, "machine"), capacity: capacity });
+    return _kernel.written({ id: _kernel.named("machine", name, "machine", "name"), capacity: capacity });
 }
 
 /** The member `rustfs`, for object storage. */
@@ -917,7 +919,7 @@ export function place(thing: Process & { readonly [_kernel.reference]: ProcessRe
     readonly replicas?: number;
 } = {}): Place {
     const { on: _0, ..._options } = options;
-    return _kernel.written({ ..._options, thing: _kernel.among<ProcessReference | `container:${string}` | `daemon:${string}` | `instance:${string}` | Part>(thing, [["container", "id", []], ["daemon", "id", []], ["instance", "id", []]], true, [[postgres, "postgres"], [bucket, "bucket"], [cache, "cache"], [kv, "kv"], [stream, "stream"], [identity, "identity"]]), ...(_0 !== undefined && { on: _kernel.among<`machine:${string}` | readonly [`machine:${string}`, ...ReadonlyArray<`machine:${string}`>] | Form>(_0, [["machine", "id", []], ["machine", "id", []]], false) }) });
+    return _kernel.written({ ..._options, thing: _kernel.refer<ProcessReference | `container:${string}` | `daemon:${string}` | `instance:${string}` | Part>(thing, { kinds: [["container", "id", []], ["daemon", "id", []], ["instance", "id", []]], rows: true, builders: [[postgres, "postgres"], [bucket, "bucket"], [cache, "cache"], [kv, "kv"], [stream, "stream"], [identity, "identity"]] }, "place", "thing"), ...(_0 !== undefined && { on: _kernel.refer<`machine:${string}` | readonly [`machine:${string}`, ...ReadonlyArray<`machine:${string}`>] | Form>(_0, { kinds: [["machine", "id", []]], words: ["cloudflare.r2", "doppler.project"], each: { kinds: [["machine", "id", []]], words: ["cloudflare.r2", "doppler.project"] } }, "place", "on") }) });
 }
 
 /** A PostgreSQL database. */
@@ -950,12 +952,12 @@ export function bucket(options: {
 
 /** Key prefix on the server every app's cache shares, its keys evicted at any time, and pub/sub on its channels. */
 export function cache(): "cache" {
-    return "cache";
+    return _kernel.distinct("cache");
 }
 
 /** Key-value data kept until its time passes or a client deletes it, never evicted, sessions and locks among it. */
 export function kv(): "kv" {
-    return "kv";
+    return _kernel.distinct("kv");
 }
 
 /** A stream, with how long it keeps an entry no group read. */
@@ -1019,7 +1021,7 @@ export function queue(name?: string | {
     readonly queue: Queue;
 } {
     if (typeof name === "object") [name, options] = [undefined, name];
-    return _kernel.written(name === undefined && options.database === undefined && options.retention === undefined ? "queue" : { queue: { ...options, ...(name !== undefined && { name: name }) } });
+    return name === undefined && options.database === undefined && options.retention === undefined ? _kernel.distinct("queue") : _kernel.written({ queue: { ...options, ...(name !== undefined && { name: name }) } });
 }
 
 /**
@@ -1065,7 +1067,7 @@ export function route(target: Process & { readonly [_kernel.reference]: ProcessR
     /** Zone it answers under, where it is another than its environment's. */
     readonly zone?: Zone;
 } = {}): Route {
-    return _kernel.written({ ...options, target: _kernel.among<ProcessReference | `container:${string}` | "identity">(target, [["container", "id", []]], true, [[identity, "identity"]]) });
+    return _kernel.written({ ...options, target: _kernel.refer<ProcessReference | `container:${string}` | "identity">(target, { kinds: [["container", "id", []]], rows: true, builders: [[identity, "identity"]] }, "route", "target") });
 }
 
 /**
@@ -1075,7 +1077,7 @@ export function route(target: Process & { readonly [_kernel.reference]: ProcessR
  * @param values Text of each plain setting it sets, by the setting's key.
  */
 export function set(app: App, values: { readonly [key: string]: string }): Set {
-    return _kernel.written({ app: _kernel.thing(app, ["app", "id", []], "set", "app"), values: values });
+    return _kernel.written({ app: _kernel.refer<`app:${string}`>(app, { kinds: [["app", "id", []]] }, "set", "app"), values: values });
 }
 
 /** A plain value, with its default. */
@@ -1087,7 +1089,7 @@ export function setting(setting: string): {
 
 /** A value never written in code. */
 export function secret(): "secret" {
-    return "secret";
+    return _kernel.distinct("secret");
 }
 
 /**
@@ -1112,3 +1114,53 @@ export function image(reference: string): {
 } {
     return _kernel.written({ image: { reference: reference } });
 }
+
+const hiding = Object.defineProperty({}, "toJSON", {
+    value(this: object): object {
+        return Object.fromEntries(Object.entries(Object.getOwnPropertyDescriptors(this)).map(([key, field]) => [key, field.get === undefined ? field.value : "<hidden>"]));
+    },
+});
+
+const sealed = <const Open extends object, const Secret extends object>(open: Open, secret: Secret): Open & Secret =>
+    Object.setPrototypeOf(Object.defineProperties(open, Object.fromEntries(Object.entries(secret).map(([key, value]) => [key, { get: () => value, enumerable: true }]))), hiding);
+
+export interface RelationalDatabase {
+    readonly host: string;
+    readonly port: number;
+    readonly user: string;
+    readonly password: string;
+    readonly database: string;
+    readonly url: string;
+    readonly poolUrl: string;
+    readonly readUrl: string;
+    readonly tls: boolean;
+}
+
+export const relationalDatabase = (values: { readonly [key: string]: string }): RelationalDatabase => {
+    const refused: string[] = [];
+    const read = (name: string): string | undefined => {
+        const value = values[name];
+        if (value === undefined) refused.push(`${name} is not set`);
+        return value;
+    };
+    const text = (name: string): string => read(name) ?? "";
+    const port = (name: string): number => {
+        const value = read(name);
+        if (value !== undefined && !(/^[1-9][0-9]{0,4}$/.test(value) && Number(value) <= 65535)) refused.push(`${name} holds ${JSON.stringify(value)}, not a port from 1 to 65535`);
+        return Number(value);
+    };
+    const flag = (name: string): boolean => {
+        const value = read(name);
+        if (value !== undefined && value !== "true" && value !== "false") refused.push(`${name} holds ${JSON.stringify(value)}, not true or false`);
+        return value === "true";
+    };
+    const found: RelationalDatabase = sealed({
+        host: text("HOST"),
+        port: port("PORT"),
+        user: text("USER"),
+        database: text("DATABASE"),
+        tls: flag("TLS"),
+    }, { password: text("PASSWORD"), url: text("URL"), poolUrl: text("POOL_URL"), readUrl: text("READ_URL") });
+    if (refused.length > 0) throw new Error(`relational-database values cannot be read: ${refused.join(", ")}`);
+    return found;
+};

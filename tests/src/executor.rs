@@ -28,11 +28,13 @@ enum Kind {
 
 const TIMER: &str = "zirbana.tend.43e915c1557a";
 
+const SYSTEM_TIMER: &str = "zirbana.tend.44fc6530d01d";
+
 // --- [MODELS] --------------------------------------------------------------------------
 
 #[derive(Debug, PartialEq)]
 enum Mark {
-    Copied(String),
+    Copied(String, Scope),
     Supervised(String),
     Contained(Box<Change>),
     Guest(Guest),
@@ -82,7 +84,7 @@ impl Drivers for Marked {
 
     async fn guest(&self, guest: &Guest) -> Result<(), NEVec<Failed>> { self.marked(Mark::Guest(guest.clone())).await }
 
-    async fn copied(&self, version: &str) -> Result<(), NEVec<Failed>> { self.marked(Mark::Copied(version.to_owned())).await }
+    async fn copied(&self, version: &str, scope: Scope) -> Result<(), NEVec<Failed>> { self.marked(Mark::Copied(version.to_owned(), scope)).await }
 
     async fn supervised(&self, change: &supervisor::Change) -> Result<(), NEVec<Failed>> { self.marked(Mark::Supervised(change.name.clone())).await }
 
@@ -140,6 +142,10 @@ fn walked(bound: NonZero<usize>, plan: &[Vec<Kind>]) -> Result<Walked, io::Error
 
 fn job(name: &str, act: Act) -> supervisor::Change { supervisor::Change { name: name.to_owned(), scope: Scope::User, act, upload: None, ready: None } }
 
+fn install(scope: Scope, timer: &str, differs: bool, act: Act) -> Install {
+    Install { version: "1.4.2".to_owned(), differs, timer: supervisor::Change { name: timer.to_owned(), scope, act, upload: None, ready: None } }
+}
+
 // --- [ORDER]
 
 #[rstest]
@@ -153,41 +159,55 @@ async fn guest_takes_its_step_after_its_agent_is_booted_out(#[case] agent: Optio
 }
 
 #[rstest]
-#[case::copy_and_timer_changed(true, Act::Load(BTreeMap::new()), None, vec![
-    Mark::Copied("1.4.2".to_owned()),
+#[case::copy_and_timer_changed(vec![install(Scope::User, TIMER, true, Act::Load(BTreeMap::new()))], None, vec![
+    Mark::Copied("1.4.2".to_owned(), Scope::User),
     Mark::Supervised(TIMER.to_owned()),
     Mark::Contained(Box::new(Change::Remove { name: "orphan".to_owned() })),
     Mark::Contained(Box::new(Change::Remove { name: "search".to_owned() })),
     Mark::Supervised("db".to_owned()),
     Mark::Supervised("web".to_owned()),
 ])]
-#[case::copy_and_timer_held(false, Act::Unchanged, None, vec![
+#[case::system_copy_and_timer_after_the_user_s(
+    vec![install(Scope::User, TIMER, false, Act::Unchanged), install(Scope::System, SYSTEM_TIMER, true, Act::Load(BTreeMap::new()))],
+    None,
+    vec![
+        Mark::Copied("1.4.2".to_owned(), Scope::System),
+        Mark::Supervised(SYSTEM_TIMER.to_owned()),
+        Mark::Contained(Box::new(Change::Remove { name: "orphan".to_owned() })),
+        Mark::Contained(Box::new(Change::Remove { name: "search".to_owned() })),
+        Mark::Supervised("db".to_owned()),
+        Mark::Supervised("web".to_owned()),
+    ]
+)]
+#[case::copy_and_timer_held(vec![install(Scope::User, TIMER, false, Act::Unchanged)], None, vec![
     Mark::Contained(Box::new(Change::Remove { name: "orphan".to_owned() })),
     Mark::Contained(Box::new(Change::Remove { name: "search".to_owned() })),
     Mark::Supervised("db".to_owned()),
     Mark::Supervised("web".to_owned()),
 ])]
-#[case::container_failing(false, Act::Unchanged, Some(0), vec![Mark::Contained(Box::new(Change::Remove { name: "orphan".to_owned() }))])]
-#[case::daemon_failing(false, Act::Unchanged, Some(2), vec![
+#[case::container_failing(vec![install(Scope::User, TIMER, false, Act::Unchanged)], Some(0), vec![
+    Mark::Contained(Box::new(Change::Remove { name: "orphan".to_owned() })),
+])]
+#[case::daemon_failing(vec![install(Scope::User, TIMER, false, Act::Unchanged)], Some(2), vec![
     Mark::Contained(Box::new(Change::Remove { name: "orphan".to_owned() })),
     Mark::Contained(Box::new(Change::Remove { name: "search".to_owned() })),
     Mark::Supervised("db".to_owned()),
 ])]
 #[tokio::test]
-async fn local_plan_carries_its_copy_its_timer_its_containers_and_its_daemons_in_turn_skipping_each_unchanged(
-    #[case] differs: bool,
-    #[case] timer: Act,
+async fn local_plan_carries_each_copy_and_timer_then_its_containers_and_its_daemons_in_turn_skipping_each_unchanged(
+    #[case] install: Vec<Install>,
     #[case] failing: Option<usize>,
     #[case] want: Vec<Mark>,
 ) {
     let drivers = Marked { marks: RefCell::new(Vec::new()), failing };
-    let install = Install { version: "1.4.2".to_owned(), differs, timer: job(TIMER, timer) };
+    let scopes = install.iter().map(|held| (held.timer.scope, held.differs)).collect::<Vec<_>>();
     let (orphan, cache, search) = (Change::Remove { name: "orphan".to_owned() }, Change::Unchanged { name: "cache".to_owned() }, Change::Remove { name: "search".to_owned() });
     let steps = Steps { prepared: vec![orphan], waves: vec![vec![cache], vec![search]], cleared: vec![] };
     let daemons = [job("db", Act::Remove(BTreeSet::new())), job("api", Act::Unchanged), job("web", Act::Load(BTreeMap::new()))];
     let outcome = carried(&drivers, const { NonZero::new(2).unwrap() }, install, steps, &daemons).await;
     let failed = failing.map_or(Ok(()), |call| Err(NEVec::new(Failed { call })));
-    assert_eq!((outcome, drivers.marks.into_inner()), (failed, want), "copy differing: {differs}, failing call: {failing:?}");
+    let marks = drivers.marks.into_inner();
+    assert_eq!((outcome, marks), (failed, want), "installs by scope and whether each copy differs: {scopes:?}, failing call: {failing:?}");
 }
 
 // --- [PROPERTIES]

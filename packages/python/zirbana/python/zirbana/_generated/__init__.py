@@ -675,7 +675,7 @@ def app(name: str, source: Source, /, *, needs: Mapping[str, Request] | None = N
         processes: Each process this app runs, by its name, each of which its builder returns with a reference that a place row and a route print.
         settings: Each setting this app reads, under its key.
     """
-    return _kernel.written({"id": AppId(_kernel.named("app", name, "app")), "source": _kernel.keyed(source, settings, [["files", "from", "node", "env", None], ["files", "from", "python", "env", None], ["files", "from", "dotnet", "env", None], ["files", "from", "rust", "env", None], ["node", "env", None], ["python", "env", None], ["dotnet", "env", None], ["rust", "env", None]]), "needs": _kernel.keyed(needs, needs, [[None, "queue", "database"], [None, "receive", "database"], [None, "receive", "queue", "queue", "database"]]), "processes": None if processes is None else {key: cast(Process, _kernel.Row(row, {"app": AppId(_kernel.named("app", name, "app")), "process": key})) for key, row in processes.items()}, "settings": settings})
+    return _kernel.written({"id": AppId(_kernel.named("app", name, "app", "name")), "source": _kernel.keyed(source, settings, [["files", "from", "node", "env", None], ["files", "from", "python", "env", None], ["files", "from", "dotnet", "env", None], ["files", "from", "rust", "env", None], ["node", "env", None], ["python", "env", None], ["dotnet", "env", None], ["rust", "env", None]]), "needs": _kernel.keyed(needs, needs, [[None, "queue", "database"], [None, "receive", "database"], [None, "receive", "queue", "queue", "database"]]), "processes": None if processes is None else {key: cast(Process, _kernel.Row(row, {"app": AppId(_kernel.named("app", name, "app", "name")), "process": key})) for key, row in processes.items()}, "settings": settings})
 
 def node(folder: str, /, *, build: Sequence[str] | None = None, cache: Sequence[str] | None = None, env: Mapping[str, Setting] | None = None) -> BaseNode:
     """A package folder of a pnpm workspace.
@@ -748,7 +748,7 @@ def container(name: str, /, *, command: Sequence[str] | None = None, env: Mappin
         logs: Its output, which Docker writes and rotates.
         port: Port it listens on, which a route to it and a `ready` probe naming no port reach.
     """
-    return _kernel.written({"id": ContainerId(_kernel.named("container", name, "container")), "command": command, "env": env, "image": image, "keep": keep, "lifetime": lifetime, "logs": logs, "port": port})
+    return _kernel.written({"id": ContainerId(_kernel.named("container", name, "container", "name")), "command": command, "env": env, "image": image, "keep": keep, "lifetime": lifetime, "logs": logs, "port": port})
 
 def daemon(name: str, /, *, after: Sequence[Daemon] | None = None, binary: Binary | None = None, command: Sequence[str], cwd: WorkingDirectory | None = None, env: Mapping[str, str] | None = None, keep: Keep | None = None, limits: Limits | None = None, logs: Logs | None = None, scope: Scope | None = None, user: UserName | None = None) -> Daemon:
     """A program the supervisor of its host runs directly: launchd on a Mac, systemd on Linux.
@@ -766,7 +766,7 @@ def daemon(name: str, /, *, after: Sequence[Daemon] | None = None, binary: Binar
         scope: Whose supervisor runs it, where its environment decides otherwise: its user's in `local`, and the system's on a machine.
         user: User it runs as, under system scope: root unless stated.
     """
-    return _kernel.written({"id": DaemonId(_kernel.named("daemon", name, "daemon")), "after": None if after is None else [DaemonId(_kernel.thing(value, ("daemon", "id", ()), "daemon", "after")) for value in after], "binary": binary, "command": command, "cwd": cwd, "env": env, "keep": keep, "limits": limits, "logs": logs, "scope": scope, "user": user})
+    return _kernel.written({"id": DaemonId(_kernel.named("daemon", name, "daemon", "name")), "after": None if after is None else [DaemonId(_kernel.thing(value, ("daemon", "id", ()), "daemon", "after")) for value in after], "binary": binary, "command": command, "cwd": cwd, "env": env, "keep": keep, "limits": limits, "logs": logs, "scope": scope, "user": user})
 
 def backend(backend: str, /, *, apps: Sequence[App] | None = None, environments: Sequence[Environment] | None = None, forms: Sequence[Form] | None = None, local: Local | None = None, network: tailscale.Network | None = None) -> Document:
     """One backend as its definition printed it, holding what its writer stated and nothing else.
@@ -803,7 +803,7 @@ def environment(name: str, /, *, apps: Sequence[App] | None = None, backup: Buck
         settings: Values of an app's plain settings here, one row per app.
         zone: Zone its routes, its directory, and its mail answer under, where a route names no zone of its own.
     """
-    return _kernel.written({"id": EnvironmentId(_kernel.named("environment", name, "environment")), "apps": None if apps is None else [AppId(_kernel.thing(value, ("app", "id", ()), "environment", "apps")) for value in apps], "backup": backup, "containers": containers, "daemons": daemons, "forms": forms, "instances": instances, "label": label, "machines": machines, "members": members, "place": place, "routes": routes, "scheduling": scheduling, "settings": settings, "zone": zone})
+    return _kernel.written({"id": EnvironmentId(_kernel.named("environment", name, "environment", "name")), "apps": None if apps is None else [AppId(_kernel.thing(value, ("app", "id", ()), "environment", "apps")) for value in apps], "backup": backup, "containers": containers, "daemons": daemons, "forms": forms, "instances": instances, "label": label, "machines": machines, "members": members, "place": place, "routes": routes, "scheduling": scheduling, "settings": settings, "zone": zone})
 
 def instance(part: Callable[..., RequestPostgres] | Callable[..., RequestBucket] | Callable[..., Literal["cache"]] | Callable[..., Literal["kv"]] | Callable[..., RequestStream] | Callable[..., RequestIdentity], name: str, /, *, major: int | None = None, move: Move | None = None, serves: Sequence[InstanceServesItemQueue | App] | None = None) -> Instance:
     """An instance a writer names, for a part that needs its own values.
@@ -815,11 +815,11 @@ def instance(part: Callable[..., RequestPostgres] | Callable[..., RequestBucket]
         move: Method of the move a change of its machine or form takes, in place of the method the plan derives.
         serves: Apps and named queues whose shares sit on it, taken from the first instance of its member: every app unless stated.
     """
-    return _kernel.written({"part": cast(Part, _kernel.word(part, ((postgres, "postgres"), (bucket, "bucket"), (cache, "cache"), (kv, "kv"), (stream, "stream"), (identity, "identity")), "instance", "part")), "id": InstanceId(_kernel.named("instance", name, "instance")), "major": major, "move": move, "serves": None if serves is None else [cast(InstanceServesItemQueue | AppId, _kernel.among(value, (("app", "id", ()),), False)) for value in serves]})
+    return _kernel.written({"part": cast(Part, _kernel.word(part, ((postgres, "postgres"), (bucket, "bucket"), (cache, "cache"), (kv, "kv"), (stream, "stream"), (identity, "identity")), "instance", "part")), "id": InstanceId(_kernel.named("instance", name, "instance", "name")), "major": major, "move": move, "serves": None if serves is None else [cast(InstanceServesItemQueue | AppId, _kernel.among(value, (("app", "id", ()),), False, (), (), ("queue",), False, "instance", "serves")) for value in serves]})
 
 def ephemeral() -> Literal["ephemeral"]:
     """Removed when it stops, or when its session's last connection closes."""
-    return "ephemeral"
+    return _kernel.written("ephemeral")
 
 def expiring(time: Duration, /, *, renew: Renew | None = None) -> LifetimeExpiring:
     """Removed once a time passes, which a stated condition renews.
@@ -832,7 +832,7 @@ def expiring(time: Duration, /, *, renew: Renew | None = None) -> LifetimeExpiri
 
 def stable() -> Literal["stable"]:
     """Removed by a stated act of a person alone."""
-    return "stable"
+    return _kernel.written("stable")
 
 def machine(name: str, capacity: Capacity, /) -> Machine:
     """A machine of an environment, and what it runs on.
@@ -841,11 +841,11 @@ def machine(name: str, capacity: Capacity, /) -> Machine:
         name: Identity of this machine: `machine:` and the name its writer chose.
         capacity: What it runs on: a server a vendor rents, or a machine a project owns.
     """
-    return _kernel.written({"id": MachineId(_kernel.named("machine", name, "machine")), "capacity": capacity})
+    return _kernel.written({"id": MachineId(_kernel.named("machine", name, "machine", "name")), "capacity": capacity})
 
 def rustfs() -> Literal["rustfs"]:
     """The member `rustfs`, for object storage."""
-    return "rustfs"
+    return _kernel.written("rustfs")
 
 def place(thing: Process | Container | Daemon | Instance | Callable[..., RequestPostgres] | Callable[..., RequestBucket] | Callable[..., Literal["cache"]] | Callable[..., Literal["kv"]] | Callable[..., RequestStream] | Callable[..., RequestIdentity], /, *, on: Machine | Sequence[Machine] | Form | None = None, replicas: int | None = None) -> Place:
     """Where a thing of an environment runs, and how many copies run.
@@ -855,7 +855,7 @@ def place(thing: Process | Container | Daemon | Instance | Callable[..., Request
         on: Where it runs, a hard constraint: a machine of its environment, a list of them, or a hosted form of the thing's category, every machine of its environment unless stated.
         replicas: How many copies run in all, a stateful instance's primary and its standbys: one on each machine `on` counts unless stated.
     """
-    return _kernel.written({"thing": cast(ProcessReference | ContainerId | DaemonId | InstanceId | Part, _kernel.among(thing, (("container", "id", ()), ("daemon", "id", ()), ("instance", "id", ())), True, ((postgres, "postgres"), (bucket, "bucket"), (cache, "cache"), (kv, "kv"), (stream, "stream"), (identity, "identity")))), "on": None if on is None else cast(MachineId | Sequence[MachineId] | Form, _kernel.among(on, (("machine", "id", ()), ("machine", "id", ())), False)), "replicas": replicas})
+    return _kernel.written({"thing": cast(ProcessReference | ContainerId | DaemonId | InstanceId | Part, _kernel.among(thing, (("container", "id", ()), ("daemon", "id", ()), ("instance", "id", ())), True, ((postgres, "postgres"), (bucket, "bucket"), (cache, "cache"), (kv, "kv"), (stream, "stream"), (identity, "identity")), (), (), False, "place", "thing")), "on": None if on is None else cast(MachineId | Sequence[MachineId] | Form, _kernel.among(on, (("machine", "id", ()), ("machine", "id", ())), False, (), ("cloudflare.r2", "doppler.project"), (), True, "place", "on")), "replicas": replicas})
 
 def postgres(*, extensions: Sequence[str] | None = None, structure: str | Structure | None = None) -> RequestPostgres:
     """A PostgreSQL database.
@@ -879,11 +879,11 @@ def bucket(*, cors: Sequence[str] | None = None, expire: Days | None = None, pub
 
 def cache() -> Literal["cache"]:
     """Key prefix on the server every app's cache shares, its keys evicted at any time, and pub/sub on its channels."""
-    return "cache"
+    return _kernel.written("cache")
 
 def kv() -> Literal["kv"]:
     """Key-value data kept until its time passes or a client deletes it, never evicted, sessions and locks among it."""
-    return "kv"
+    return _kernel.written("kv")
 
 def stream(*, retention: Duration | None = None) -> RequestStream:
     """A stream, with how long it keeps an entry no group read.
@@ -955,7 +955,7 @@ def route(target: Process | Container | Callable[..., RequestIdentity], /, *, pa
         timeout: How long the reverse proxy waits for an answer: its member's own unless stated.
         zone: Zone it answers under, where it is another than its environment's.
     """
-    return _kernel.written({"target": cast(ProcessReference | ContainerId | Literal["identity"], _kernel.among(target, (("container", "id", ()),), True, ((identity, "identity"),))), "path": path, "subdomain": subdomain, "timeout": timeout, "zone": zone})
+    return _kernel.written({"target": cast(ProcessReference | ContainerId | Literal["identity"], _kernel.among(target, (("container", "id", ()),), True, ((identity, "identity"),), (), (), False, "route", "target")), "path": path, "subdomain": subdomain, "timeout": timeout, "zone": zone})
 
 def set(app: App, values: Mapping[str, str], /) -> Set:
     """Values of one app's plain settings in an environment.
@@ -972,7 +972,7 @@ def setting(setting: str, /) -> SettingSetting:
 
 def secret() -> Literal["secret"]:
     """A value never written in code."""
-    return "secret"
+    return _kernel.written("secret")
 
 def files(folder: str, from_: Base | None = None, /) -> SourceFiles:
     """A folder served as it is.

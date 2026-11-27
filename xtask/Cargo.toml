@@ -6,7 +6,7 @@ description = "Codegen and checks that need the Rust types"
 publish = false
 
 [lib]
-test    = false # Every test reads the crate from `tests` as a consumer does, so the library's own harness would build no test
+test    = false # Every test reads the crate from its `tests` folder as a consumer does, so the library's own harness would build no test
 doctest = false # No doc comment holds an example to run
 
 [dependencies]
@@ -24,6 +24,10 @@ validated.workspace = true
 zirbana-codegen.workspace = true
 zirbana-document.workspace = true
 zirbana-types.workspace = true
+
+[dev-dependencies]
+rstest.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true
