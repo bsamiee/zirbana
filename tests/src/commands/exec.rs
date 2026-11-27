@@ -19,13 +19,13 @@ fn folder() -> io::Result<TempDir> {
         r#"export default { schema: "<version>", backend: "tools", apps: [{ id: "app:web", source: { node: { folder: "./web" } }, "#,
         r#"settings: { logLevel: { setting: "info" }, stripeKey: "secret" } }] };"#,
     );
-    let root = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let root = TempDir::new_in(env!("CARGO_MANIFEST_DIR"))?;
     fs_err::write(root.path().join("backend.ts"), DEFINITION.replace("<version>", env!("CARGO_PKG_VERSION")))?;
     Ok(root)
 }
 
 fn engine(root: &Path, app: &str, command: &[&str], secret: Option<&OsStr>) -> Command {
-    let mut launched = Command::new(env!("CARGO_BIN_EXE_zirbana"));
+    let mut launched = Command::new(env!("CARGO_BIN_FILE_ZIRBANA_CLI_zirbana"));
     launched.args(["exec", app, "--"]).args(command).current_dir(root).env("HOME", root).stdin(Stdio::null());
     launched.env_remove("ZIRBANA_LOG").env_remove("ZIRBANA_STRIPE_KEY");
     if let Some(secret) = secret {

@@ -63,15 +63,15 @@ fn uv(command: &str) -> Option<&'static str> {
     const MEMBERS: &str = "/repo/services\n/repo/services/apps/ingest\n/repo/services/apps/web\n/repo/services/packages/lib\n/repo/services/packages/other\n";
     match command.split_whitespace().collect::<Vec<_>>() {
         ["uv", "workspace", "list", "--paths"] => Some(MEMBERS),
-        ["uv", "export", "--package", "ingest" | "web", ..] => Some(include_str!("../fixtures/bases-uv-ingest.pylock.toml")),
+        ["uv", "export", "--package", "ingest" | "web", ..] => Some(include_str!("../fixtures/bases/uv-ingest.pylock.toml")),
         _ => None,
     }
 }
 
 fn sdk(command: &str) -> Option<&'static str> {
     match command {
-        restore if restore.contains("-target:GenerateRestoreGraphFile") => Some(include_str!("../fixtures/bases-dotnet-graph.json")),
-        preprocess if preprocess.contains("-preprocess") => Some(include_str!("../fixtures/bases-dotnet-preprocessed.xml")),
+        restore if restore.contains("-target:GenerateRestoreGraphFile") => Some(include_str!("../fixtures/bases/dotnet-graph.json")),
+        preprocess if preprocess.contains("-preprocess") => Some(include_str!("../fixtures/bases/dotnet-preprocessed.xml")),
         _ => None,
     }
 }

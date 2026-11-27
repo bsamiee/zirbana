@@ -16,7 +16,7 @@ use zirbana_types::{Name, Refusal, read};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
-const FULL: &str = include_str!("../fixtures/store-full.json");
+const FULL: &str = include_str!("../fixtures/store/full.json");
 
 // --- [ERRORS] --------------------------------------------------------------------------
 

@@ -53,7 +53,7 @@ enum Failure {
 // --- [FIXTURES]
 
 fn folder(files: &[(&str, &str)]) -> io::Result<TempDir> {
-    let root = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let root = TempDir::new_in(env!("CARGO_MANIFEST_DIR"))?;
     files.iter().try_for_each(|(file, text)| {
         let path = root.path().join(file);
         fs_err::create_dir_all(path.parent().unwrap_or_else(|| root.path()))?;
@@ -64,13 +64,13 @@ fn folder(files: &[(&str, &str)]) -> io::Result<TempDir> {
 
 #[expect(clippy::disallowed_methods, reason = "The child's `PATH` extends the test's own, which no argument of a test harness parses")]
 fn path() -> io::Result<OsString> {
-    let python = fs_err::canonicalize(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.venv/bin"))?;
+    let python = fs_err::canonicalize(concat!(env!("CARGO_MANIFEST_DIR"), "/../.venv/bin"))?;
     let caller = env::var_os("PATH");
     env::join_paths(iter::chain([python], caller.iter().flat_map(env::split_paths))).map_err(io::Error::other)
 }
 
 fn engine(root: &Path, arguments: &[&str]) -> io::Result<Command> {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_zirbana"));
+    let mut command = Command::new(env!("CARGO_BIN_FILE_ZIRBANA_CLI_zirbana"));
     command.args(arguments).current_dir(root).env("PATH", path()?).env("HOME", root).env_remove("ZIRBANA_LOG");
     Ok(command)
 }
@@ -115,7 +115,7 @@ fn assert_failed(output: &Output, status: ExitCode, parts: &[&str]) {
 // --- [DOCUMENT]
 
 #[rstest]
-fn each_fixture_definition_prints_the_document_beside_it(#[files("../../tests/fixtures/*/backend.*")] definition: PathBuf) -> Result<(), Failure> {
+fn each_fixture_definition_prints_the_document_beside_it(#[files("fixtures/definitions/*/backend.*")] definition: PathBuf) -> Result<(), Failure> {
     let want = read::<Value>(fs_err::read_to_string(definition.with_file_name("document.json"))?.replace("<version>", VERSION).as_bytes())?;
     let root = folder(&[])?;
     fs_err::copy(&definition, root.path().join(definition.file_name().ok_or_else(|| io::Error::from(ErrorKind::InvalidInput))?))?;
@@ -209,7 +209,7 @@ fn definition_prints_the_backend_its_module_evaluates_to(#[case] definition: (&s
 
 #[test]
 fn runner_the_launcher_names_runs_a_definition_with_no_package_above_it() -> Result<(), Failure> {
-    let runner = fs_err::canonicalize(concat!(env!("CARGO_MANIFEST_DIR"), "/../../packages/javascript/zirbana/dist/definition.js"))?;
+    let runner = fs_err::canonicalize(concat!(env!("CARGO_MANIFEST_DIR"), "/../packages/javascript/zirbana/dist/definition.js"))?;
     let root = TempDir::new()?;
     fs_err::write(root.path().join("backend.ts"), DOCUMENT.replace("<version>", VERSION))?;
     let output = engine(root.path(), &["emit"])?.env("ZIRBANA_RUNNER", format!("file://{}", runner.display())).output()?;
@@ -417,7 +417,7 @@ fn python_definition_failing_under_inspect_reports_its_throw_alone() -> io::Resu
     ExitCode::Config,
 )]
 fn run_leaves_no_file_behind(#[case] files: &[(&str, &str)], #[case] status: ExitCode) -> io::Result<()> {
-    let (root, temporary) = (folder(files)?, TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?);
+    let (root, temporary) = (folder(files)?, TempDir::new_in(env!("CARGO_MANIFEST_DIR"))?);
     let before = listed(root.path())?;
     let output = engine(root.path(), &["emit"])?.env("TMPDIR", temporary.path()).output()?;
     assert_eq!(
@@ -432,7 +432,7 @@ fn run_leaves_no_file_behind(#[case] files: &[(&str, &str)], #[case] status: Exi
 #[test]
 fn run_folder_of_an_engine_that_ended_mid_run_is_removed_by_the_next_run() -> io::Result<()> {
     let hanging = r#"process.stdout.write("started\n"); setInterval(() => process.stdout.write("."), 100); await new Promise(() => {});"#;
-    let (root, temporary) = (folder(&[("backend.ts", hanging)])?, TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?);
+    let (root, temporary) = (folder(&[("backend.ts", hanging)])?, TempDir::new_in(env!("CARGO_MANIFEST_DIR"))?);
     let kept = [format!("zirbana-{}-running", std::process::id()), "zirbana-unnumbered".to_owned()].map(|name| temporary.path().join(name));
     kept.iter().try_for_each(fs_err::create_dir)?;
     let mut interrupted = engine(root.path(), &["emit"])?.env("TMPDIR", temporary.path()).stderr(Stdio::piped()).spawn()?;
@@ -472,7 +472,7 @@ fn reader_that_closed_stdout_ends_a_document_past_the_pipe_buffer_as_success() -
 fn stdout_the_engine_cannot_write_exits_io_err() -> io::Result<()> {
     let root = folder(&[("backend.ts", DOCUMENT)])?;
     let mut command = Command::new("sh");
-    command.args(["-c", r#"exec "$0" emit 1< backend.ts"#, env!("CARGO_BIN_EXE_zirbana")]).current_dir(&root).env("PATH", path()?).env("HOME", root.path()).env_remove("ZIRBANA_LOG");
+    command.args(["-c", r#"exec "$0" emit 1< backend.ts"#, env!("CARGO_BIN_FILE_ZIRBANA_CLI_zirbana")]).current_dir(&root).env("PATH", path()?).env("HOME", root.path()).env_remove("ZIRBANA_LOG");
     let output = command.output()?;
     assert_failed(&output, ExitCode::IoErr, &["could not print the document: "]);
     Ok(())
@@ -492,7 +492,7 @@ fn report_on_a_closed_stderr_exits_by_its_io_error() -> io::Result<()> {
 fn report_into_a_file_past_its_size_limit_exits_io_err() -> io::Result<()> {
     let root = folder(&[])?;
     let mut command = Command::new("sh");
-    command.args(["-c", r#"trap "" XFSZ; ulimit -f 0; exec "$0" emit 2> out"#, env!("CARGO_BIN_EXE_zirbana")]).current_dir(&root).env("HOME", root.path()).env_remove("ZIRBANA_LOG");
+    command.args(["-c", r#"trap "" XFSZ; ulimit -f 0; exec "$0" emit 2> out"#, env!("CARGO_BIN_FILE_ZIRBANA_CLI_zirbana")]).current_dir(&root).env("HOME", root.path()).env_remove("ZIRBANA_LOG");
     let output = command.output()?;
     assert_eq!(
         (ExitCode::try_from(output.status), output.stdout.as_slice(), output.stderr.as_slice()),

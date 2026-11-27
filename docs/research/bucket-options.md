@@ -422,7 +422,7 @@ Landed code and tests:
 - `crates/types/src/refusal.rs`: decision [543]'s bucket variants of `Field` leave unbuilt, and `public` with no zone and `expire` shorter than `lock` are refused at check at their paths
 - Decision [281]'s policy drops `s3:GetObjectTagging` and `s3:PutObjectTagging`, and under `lock` `s3:DeleteObject`, where `crates` writes it
 - `tests/src/apps.rs:90`, `:300`, `:303`, `:304`, `:316-340`, `:517`: cases of `cors`, `Origin`, and `versions` leave; cases of a named bucket, of two apps passing it, of `lock` in whole days, of `lock` of `null`, and of `expire` shorter than `lock` join
-- `tests/fixtures/portfolio/backend.ts`, `backend.py`, `resources.ts`, `document.json`: `cors` and `versions` leave
+- `tests/fixtures/definitions/portfolio/backend.ts`, `backend.py`, `document.json`, and `tests/fixtures/resources/portfolio/resources.ts`: `cors` and `versions` leave
 - `packages/javascript/zirbana/src/generated/zirbana.ts` and `packages/python/zirbana/python/zirbana/_generated/__init__.py`: regenerated
 
 ## [08]-[PHASE]

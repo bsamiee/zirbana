@@ -17,6 +17,7 @@ edition = "2024"
 # --- [MEMBERS]
 
 zirbana-catalog = { path = "crates/catalog" }
+zirbana-cli = { path = "crates/cli", artifact = "bin" }
 zirbana-codegen = { path = "crates/codegen" }
 zirbana-document = { path = "crates/document" }
 zirbana-drivers = { path = "crates/drivers" }

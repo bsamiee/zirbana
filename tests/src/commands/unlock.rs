@@ -18,9 +18,9 @@ const BUCKETED: &str = concat!(
 // --- [FIXTURES]
 
 fn unlocked(definition: &str, unit: &str) -> io::Result<(Result<ExitCode, TryFromExitStatusError>, String, String)> {
-    let (root, home) = (TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?, TempDir::new()?);
+    let (root, home) = (TempDir::new_in(env!("CARGO_MANIFEST_DIR"))?, TempDir::new()?);
     fs_err::write(root.path().join("backend.ts"), definition.replace("<version>", env!("CARGO_PKG_VERSION")))?;
-    let output = Command::new(env!("CARGO_BIN_EXE_zirbana"))
+    let output = Command::new(env!("CARGO_BIN_FILE_ZIRBANA_CLI_zirbana"))
         .args(["unlock", unit])
         .current_dir(root.path())
         .env("HOME", home.path())

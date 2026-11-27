@@ -25,9 +25,9 @@ const PLACED: &str = concat!(
 // --- [FIXTURES]
 
 fn ran(definition: &str, command: &[&str], variables: &[(&str, &str)]) -> io::Result<(Result<ExitCode, TryFromExitStatusError>, String, String, Vec<OsString>)> {
-    let (root, home) = (TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?, tempfile::Builder::new().prefix("zirbana-trial-").tempdir_in("/tmp")?);
+    let (root, home) = (TempDir::new_in(env!("CARGO_MANIFEST_DIR"))?, tempfile::Builder::new().prefix("zirbana-trial-").tempdir_in("/tmp")?);
     fs_err::write(root.path().join("backend.ts"), definition.replace("<version>", env!("CARGO_PKG_VERSION")))?;
-    let output = Command::new(env!("CARGO_BIN_EXE_zirbana"))
+    let output = Command::new(env!("CARGO_BIN_FILE_ZIRBANA_CLI_zirbana"))
         .args(command)
         .current_dir(root.path())
         .env("HOME", home.path())
@@ -132,10 +132,10 @@ fn arguments_and_a_filter_the_engine_cannot_read_exit_usage_naming_them(#[case] 
 #[test]
 fn a_run_again_under_the_docker_group_hands_exec_s_command_its_own_words_alone() -> io::Result<()> {
     const APP: &str = r#"export default { schema: "<version>", backend: "tools", apps: [{ id: "app:web", source: { node: { folder: "./web" } } }] };"#;
-    let root = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let root = TempDir::new_in(env!("CARGO_MANIFEST_DIR"))?;
     fs_err::write(root.path().join("backend.ts"), APP.replace("<version>", env!("CARGO_PKG_VERSION")))?;
     let login = Login { name: "zirbana-trial".parse().map_err(io::Error::other)?, uid: 1000 };
-    let invocation = iter::chain([env!("CARGO_BIN_EXE_zirbana"), "exec", "web", "--", "printf", "%s|"], ["--home", "/var/empty", "it's", "two words", "--path"]);
+    let invocation = iter::chain([env!("CARGO_BIN_FILE_ZIRBANA_CLI_zirbana"), "exec", "web", "--", "printf", "%s|"], ["--home", "/var/empty", "it's", "two words", "--path"]);
     let [_, _, _, line] = regrouped("docker:x:989:zirbana-trial\n", &login, &[1000], invocation).map_err(io::Error::other)?;
     let output = Command::new("/bin/sh").arg("-c").arg(&line).current_dir(root.path()).env("HOME", root.path()).stdin(Stdio::null()).output()?;
     assert_eq!(

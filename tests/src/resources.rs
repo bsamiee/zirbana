@@ -169,7 +169,7 @@ except LookupError as error:
     }
 }
 
-fn portfolio(file: &str) -> PathBuf { Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/portfolio").join(file) }
+fn portfolio(file: &str) -> PathBuf { Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/resources/portfolio").join(file) }
 
 fn identity() -> Result<App, Refusal> {
     let shared = [Property::Issuer, Property::DiscoveryUrl, Property::JwksUrl, Property::Audience, Property::Tls];
@@ -564,5 +564,5 @@ fn csharp_file_sits_beside_a_csharp_project_in_the_namespace_dotnet_new_writes(#
     dylint_lib = "rasm_lints",
     expect(discarded_error, empty_string_default, manual_error_impl, single_reader, stringified_error, reason = "Rasm's lints, which an app's `std` alone does not meet, its fixtures an app's to read")
 )]
-#[path = "../fixtures/portfolio/backend/mod.rs"]
+#[path = "../fixtures/resources/portfolio/backend/mod.rs"]
 mod backend;

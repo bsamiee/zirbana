@@ -7,6 +7,7 @@ mod bases;
 mod bucket;
 mod builders;
 mod catalog;
+mod commands;
 mod deadline;
 mod docker;
 mod document;

@@ -8,7 +8,7 @@ include = ["packages/python/zirbana", "tests/fixtures"]
 error-on-warning = true
 
 [tool.pyright]
-include = ["tests/fixtures/**/resources.py", "tests/fixtures/portfolio/server.py"]
+include = ["tests/fixtures/resources"]
 typeCheckingMode = "strict"
 reportUnnecessaryTypeIgnoreComment = "error"
 

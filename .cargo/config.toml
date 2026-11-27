@@ -17,3 +17,4 @@ checksum-freshness  = true
 feature-unification = true
 fine-grain-locking  = true # Agents share one checkout, and a build locks its own units in place of the whole build folder
 gc                  = true
+bindeps             = true

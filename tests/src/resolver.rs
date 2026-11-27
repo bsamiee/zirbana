@@ -116,14 +116,14 @@ fn kept_sync() -> Result<Resolved, Refusal> {
 
 #[rstest]
 fn bare_document_resolves_with_every_default(#[values(Os::Macos, Os::Linux)] system: Os) -> Outcome {
-    let document = decode(include_str!("../fixtures/local-bare/document.json"))?;
+    let document = decode(include_str!("../fixtures/definitions/local-bare/document.json"))?;
     assert_eq!(sorted(resolved(&document, system)), Ok(only(vec![kept_search()?], vec![kept_sync()?])), "the bare fixture on {system:?}");
     Ok(())
 }
 
 #[test]
 fn full_document_resolves_on_linux_as_it_states() -> Outcome {
-    let document = decode(include_str!("../fixtures/local-full/document.json"))?;
+    let document = decode(include_str!("../fixtures/definitions/local-full/document.json"))?;
     let search = Container {
         id: Id { name: Name::try_new("search")? },
         image: Reference::with_tag("docker.io".to_owned(), "library/busybox".to_owned(), "1.37.0".to_owned()),

@@ -280,7 +280,7 @@ Every language declares alike:
 - Every document holds a schema version field, and no engine meets a document it cannot date
 - Fixtures, definition to document, are the test contract, and each language writes every one through its own test runner
 - No function or generic trick carries meaning in a document, and no shape is one only TypeScript can state
-- Fixture documents are plain JSON a person wrote under `tests/fixtures`, one folder per case with a definition per language and its document
+- Fixture documents are plain JSON a person wrote under `tests/fixtures/definitions`, one folder per case with a definition per language and its document
 
 ### [04.2]-[DEFINITION]
 

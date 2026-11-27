@@ -222,7 +222,7 @@ fn environment_daemon_is_a_system_unit_of_systemd(#[case] keep: &str, #[case] fi
 }
 
 #[rstest]
-#[case::fleet_fixture(include_str!("../fixtures/environment-fleet/document.json"), || Ok(vec![unhonored(thing(Kind::Environment, "fleet")?, Field::Scheduling, By::Cluster)]))]
+#[case::fleet_fixture(include_str!("../fixtures/definitions/environment-fleet/document.json"), || Ok(vec![unhonored(thing(Kind::Environment, "fleet")?, Field::Scheduling, By::Cluster)]))]
 #[case::beside_an_extension_and_a_daemon_refused_under_any_scheduling(
     &document(
         &portfolio(r#","needs":{"db":{"postgres":{"extensions":["timescaledb"]}}}"#),

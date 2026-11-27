@@ -49,12 +49,9 @@ Before each slice:
 - [09] -> A reading of its files by a pair of outside readers with each claim checked against the code
 
 Faults [06] closes in the tests:
-- `crates/cli/tests` sits outside `tests/src` and builds six test binaries: `emit`, `exec`, `plan`, `session`, `tend`, and `unlock`
-- `tests/fixtures/{app,portfolio}` name app files in mixed forms: `resources.ts` and `resources.py` beside `Zirbana.g.cs` and `backend/mod.rs`
-- `tests/fixtures` mixes case folders with flat `bases-*` and `store-*.json` files
-  - Fix: `definitions/<case>/`, `bases/`, `resources/<case>/`, and `store/`, with discovery in `crates/cli/tests/emit.rs` and `test_fixtures.py`
+- `tests/fixtures/resources/{app,portfolio}` name app files in mixed forms: `resources.ts` and `resources.py` beside `Zirbana.g.cs` and `backend/mod.rs`
 - No fixture holds an app project beside a tooling project, its app file placed by the app's own config and checked by `tsc -p`
-- `tests/src/apps.rs` and `tests/fixtures/portfolio` hold cases and fixtures of a bucket's `cors`, `Origin`, and `versions`, which leave
+- `tests/src/apps.rs` and `tests/fixtures/{definitions,resources}/portfolio` hold cases and fixtures of a bucket's `cors`, `Origin`, and `versions`, which leave
   - No case holds a named bucket a second app passes, or `lock: true`
 - `tests/src/metrics.rs` tests its own helpers, runs its direction rule on the live graph alone, and leaves `flate2`, `rusty-s3`, and `tracing` off its I/O list
   - `MetricsError::Parse` has no case, and `counted` none for a last line with no newline
@@ -246,7 +243,7 @@ Phase [R]:
 
 Before each slice:
 - [02] -> PostgreSQL's commit rate on a store filesystem project against a plain volume, and a `local` PersistentVolume over a project, on Debian 13
-- [02] -> `tests/fixtures/environment-production` then plans: 3 of its things have no `place` row over its 2 machines
+- [02] -> `tests/fixtures/definitions/environment-production` then plans: 3 of its things have no `place` row over its 2 machines
 - [04] -> Until it lands, a definition with machines and no `doppler.project()` holds an empty store and never plans
 
 [02] also builds the store filesystem and `tend`'s limits and replaces `Several`, `Copies`, and `Choice`. [06]'s `port: { tcp }` stands on a process and a container.

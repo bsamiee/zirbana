@@ -51,7 +51,7 @@ deny                          = [
     # --- [DIRECTIONS]
     { crate = "zirbana-types", wrappers = ["zirbana-cli", "zirbana-catalog", "zirbana-codegen", "zirbana-document", "zirbana-drivers", "zirbana-executor", "zirbana-planner", "zirbana-providers", "zirbana-resolver", "zirbana-store", "zirbana-tests", "zirbana-live-tests", "xtask"] },
     { crate = "zirbana-catalog", wrappers = ["zirbana-cli", "zirbana-codegen", "zirbana-document", "zirbana-drivers", "zirbana-planner", "zirbana-resolver", "zirbana-tests", "zirbana-live-tests"] },
-    { crate = "zirbana-providers", wrappers = ["zirbana-cli", "zirbana-document", "zirbana-resolver"] },
+    { crate = "zirbana-providers", wrappers = ["zirbana-cli", "zirbana-document", "zirbana-resolver", "zirbana-tests"] },
     { crate = "zirbana-document", wrappers = ["zirbana-cli", "zirbana-drivers", "zirbana-planner", "zirbana-resolver", "zirbana-tests", "zirbana-live-tests", "xtask"] },
     { crate = "zirbana-resolver", wrappers = ["zirbana-cli", "zirbana-planner", "zirbana-tests", "zirbana-live-tests"] },
     { crate = "zirbana-planner", wrappers = ["zirbana-cli", "zirbana-drivers", "zirbana-executor", "zirbana-tests", "zirbana-live-tests"] },

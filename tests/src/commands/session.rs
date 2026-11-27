@@ -67,7 +67,7 @@ struct Held {
 fn session(home: &Path, extension: &str) -> PathBuf { home.join(format!(".zirbana/session/{}.{extension}", env!("CARGO_PKG_VERSION"))) }
 
 fn engine(home: &Path, role: &str) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_zirbana"));
+    let mut command = Command::new(env!("CARGO_BIN_FILE_ZIRBANA_CLI_zirbana"));
     command.args(["session", role]).env("HOME", home).env_remove("ZIRBANA_LOG").stdin(Stdio::null()).stdout(Stdio::null());
     command
 }
@@ -224,7 +224,7 @@ fn hold_of_a_label_whose_removal_runs_is_answered_once_it_ends() -> io::Result<(
 #[case::zirbana_log_in_place_of_v(&["-v"], &[("ZIRBANA_LOG", "warn")], false)]
 fn serve_logs_each_label_it_holds_at_information(#[case] flags: &[&str], #[case] variables: &[(&str, &str)], #[case] logged: bool) -> io::Result<()> {
     let home = TempDir::new()?;
-    let mut serve = Command::new(env!("CARGO_BIN_EXE_zirbana"))
+    let mut serve = Command::new(env!("CARGO_BIN_FILE_ZIRBANA_CLI_zirbana"))
         .args(flags)
         .args(["session", "serve"])
         .env("HOME", home.path())

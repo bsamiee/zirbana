@@ -55,7 +55,7 @@ fn unresolved(subject: Subject, names: Subject, within: Subject) -> Refusal { Re
 
 #[test]
 fn environment_of_identity_alone_takes_every_default() -> Result<(), Box<dyn core::error::Error>> {
-    let environments = decode(include_str!("../fixtures/environment-bare/document.json"))?.environments;
+    let environments = decode(include_str!("../fixtures/definitions/environment-bare/document.json"))?.environments;
     assert_eq!(environments, vec![Environment { id: id("environment:production")?, scheduling: Scheduling::Machine, apps: None, place: Vec::new(), .. }], "`'machine'`, every app, nothing placed");
     Ok(())
 }

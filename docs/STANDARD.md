@@ -22,7 +22,7 @@ Checks, rules, and crates particular to this repository's Rust.
 |  [12]   | `tsc --build`           | Fixtures' TypeScript definitions against the built package            | `tests/fixtures`              |
 |  [13]   | `ruff check`            | Python package and tests under default rules, generated module out    | `pyproject.toml` of `zirbana` |
 |  [14]   | `pytest`                | Python runner's documents and sites, `ty`, and Pyright                | `packages/python/zirbana`     |
-|  [15]   | `cargo +stable nextest` | `zirbana-worker`'s tests on stable Rust, without and with `postgres`  | `.config/mise.toml`           |
+|  [15]   | `nextest`, stable rustc | `zirbana-worker`'s tests on stable Rust, without and with `postgres`  | `.config/mise.toml`           |
 |  [16]   | `cargo insta test`      | Every test under nextest with leak and slow limits, every snapshot    | `.config/nextest.toml`        |
 |  [17]   | Metrics test            | Per-crate files, lines, wide lines, types, functions, `pub`, edges    | `tests/src/snapshots`         |
 
@@ -46,7 +46,7 @@ Checks, rules, and crates particular to this repository's Rust.
 - Tool files sit where their tool reads them with no flag: `.config` for mise and nextest, `.cargo` for `cargo deny`, `[tool.tombi]` of the root `pyproject.toml`
 - `rustfmt.toml` and `clippy.toml` stay at the root, the one project path each tool reads with no flag or variable
 - `CLIPPY_CONF_DIR` in Cargo's `[env]` reaches every process a test starts, so a consumer's app a test lints would take this repository's bans
-- `tests/fixtures/<case>` holds a definition in each language beside the document both print, and no test restates a fixture as a value
+- `tests/fixtures/definitions/<case>` holds a definition in each language beside the document both print, and no test restates a fixture as a value
 - Text the engine renders is an `insta` snapshot under `tests/src/snapshots`, which a person accepts after reading it
 - Lines past 150 columns are a metric a change does not raise, under the formatter's one width of 200
 - Rasm's `single_reader` exempts a helper in another module whose signature names a type that module declares

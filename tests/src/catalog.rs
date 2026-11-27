@@ -170,7 +170,7 @@ fn member_publishes_the_ports_its_servers_listen_on(#[case] member: Member, #[ca
 #[rstest]
 fn bare_document_derives_one_postgres_instance_holding_its_database(#[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Box<dyn Error>> {
     let want = alone(vec![postgres([database("portfolio", "db", &[])?])]);
-    assert_eq!(derived(include_str!("../fixtures/needs-bare/document.json"), system)?, Ok(want), "the bare fixture on {system:?}");
+    assert_eq!(derived(include_str!("../fixtures/definitions/needs-bare/document.json"), system)?, Ok(want), "the bare fixture on {system:?}");
     Ok(())
 }
 
@@ -191,7 +191,7 @@ fn full_document_derives_one_instance_per_category_and_member_holding_every_shar
         machine(Category::ObjectStorage, Member::Seaweedfs, buckets),
         machine(Category::Cache, Member::Valkey, prefixes),
     ]);
-    let planned = derived(include_str!("../fixtures/needs-full/document.json"), system)?;
+    let planned = derived(include_str!("../fixtures/definitions/needs-full/document.json"), system)?;
     let held = planned.map(|resources| (resources.containers.into_iter().map(|container| container.id).collect::<Vec<_>>(), resources.daemons.len(), resources.instances));
     assert_eq!(held, Ok((vec![Id { name: Name::try_new("search")? }], 0, want)), "`local` keeps its container beside derived instances on {system:?}");
     Ok(())
@@ -209,7 +209,8 @@ fn portfolio_fixture_derives_an_instance_of_its_own_for_kept_key_value_data(#[va
         machine(Category::Cache, Member::Valkey, [share("cache", ShareKind::Prefix)?]),
         machine(Category::KeyValue, Member::Valkey, [share("sessions", ShareKind::Prefix)?]),
     ]);
-    assert_eq!(derived(include_str!("../fixtures/portfolio/document.json"), system)?, Ok(alone(want)), "the portfolio fixture on {system:?}");
+    let planned = derived(include_str!("../fixtures/definitions/portfolio/document.json"), system)?;
+    assert_eq!(planned, Ok(alone(want)), "the portfolio fixture on {system:?}");
     Ok(())
 }
 

@@ -40,7 +40,7 @@ fn each_unit_keeps_its_objects_under_its_backend_and_its_history_apart_by_utc_se
 
 #[test]
 fn a_lock_is_its_holder_as_json_read_back_whatever_field_a_later_engine_adds() -> Result<(), Failure> {
-    const LOCK: &str = include_str!("../fixtures/store-lock.json");
+    const LOCK: &str = include_str!("../fixtures/store/lock.json");
     let (holder, later) = (ann()?, LOCK.trim_end().replace('}', r#","pid":4242}"#));
     assert_eq!(serde_json::to_string(&holder)?, LOCK.trim_end(), "user, host, engine version, command, and start, and no expiry");
     assert_eq!(zirbana_types::read::<Holder>(later.as_bytes())?, holder, "a refusal names the holder of a lock a later engine wrote");

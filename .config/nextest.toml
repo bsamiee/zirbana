@@ -8,11 +8,11 @@ leak-timeout   = { period = "200ms", result = "fail" }
 slow-timeout   = { period = "60s", terminate-after = 3 }
 
 [[profile.default.overrides]]
-filter       = "binary_id(zirbana-cli::emit)"
+filter       = "test(/^commands::emit::/)"
 slow-timeout = { period = "15s", terminate-after = 2 } # Each case of `emit` ends in under a second, so a definition the runner leaves running fails in 30 s, where it held the run 180
 
 [[profile.default.overrides]]
-filter       = "binary_id(zirbana-cli::session)"
+filter       = "test(/^commands::session::/)"
 slow-timeout = { period = "15s", terminate-after = 2 } # The longest case waits on a removal that falls due 10 s after a close and ends in about 12 s, so an `attach` that holds on past an answer it refuses fails in 30 s, where it held the run 180
 
 [profile.live] # Each setting of the default profile but its filter, and the overrides below

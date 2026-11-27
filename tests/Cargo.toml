@@ -6,7 +6,7 @@ description = "One Cargo package; fixtures holds each definition beside the docu
 publish = false
 
 [package.metadata.cargo-shear]
-ignored = ["proc-macro2"] # Read by no code, named for the `span-locations` feature the metrics test reads through `syn`
+ignored = ["proc-macro2", "zirbana-cli"] # Read by no code: `proc-macro2` named for the `span-locations` feature the metrics test reads through `syn`, `zirbana-cli` an artifact edge whose binary the command cases run through `CARGO_BIN_FILE_ZIRBANA_CLI_zirbana`
 
 [lib]
 doctest = false # No doc comment holds an example to run
@@ -14,11 +14,12 @@ doctest = false # No doc comment holds an example to run
 [dev-dependencies]
 bollard-stubs.workspace = true
 cargo_metadata.workspace = true
-fs-err.workspace = true
+fs-err = { workspace = true, features = ["tokio"] }
 http.workspace = true
 ignore.workspace = true
 insta.workspace = true
 jiff.workspace = true
+jsonrpsee-types.workspace = true
 nodejs-semver.workspace = true
 nonempty-collections.workspace = true
 oci-spec.workspace = true
@@ -26,21 +27,26 @@ proc-macro2.workspace = true
 proptest.workspace = true
 rand = { workspace = true, features = ["std_rng"] }
 rstest.workspace = true
+rustix.workspace = true
 secrecy.workspace = true
 semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
 syn.workspace = true
+sysexits.workspace = true
+sysinfo.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "time"] }
 url.workspace = true
 zirbana-catalog.workspace = true
+zirbana-cli.workspace = true
 zirbana-codegen.workspace = true
 zirbana-document.workspace = true
 zirbana-executor.workspace = true
 zirbana-planner.workspace = true
+zirbana-providers.workspace = true
 zirbana-resolver.workspace = true
 zirbana-store.workspace = true
 zirbana-types.workspace = true
