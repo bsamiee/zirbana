@@ -3,6 +3,7 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use nonempty_collections::{nebts, nev};
+use oci_spec::distribution::Reference;
 use rstest::rstest;
 use zirbana_document::{Binary, CommandLine, Container, ContainerLogs, Daemon, Docker, DockerStart, DocumentError, Limits, Local, Logs, Program};
 use zirbana_types::{Attempts, By, Field, Id, Keep, Kind, Lifetime, Name, Ready, Refusal, Restart, Rule, Scope, Signal, Size, Start, Stop, Subject, TcpProbe};
@@ -16,7 +17,7 @@ fn with_keep(keep: &str) -> String { with_local(&format!(r#"{{"daemons":[{{"id":
 #[rstest]
 #[case::every_field_stated(
     r#"{"docker":{"cpus":2,"memory":"18446744073709551615 B","start":"login"},
-        "containers":[{"id":"container:search","image":"<image>","command":["serve","--port","8080"],"env":{"MODE":"a"},"lifetime":"ephemeral",
+        "containers":[{"id":"container:search","image":"getmeili/meilisearch:v1.13","command":["serve","--port","8080"],"env":{"MODE":"a"},"lifetime":"ephemeral",
                        "keep":{"start":"manual","restart":"never","attempts":"unlimited","ready":{"tcp":8080},"stop":{"signal":"QUIT","within":"1m"}},
                        "port":8080,"logs":{"maxSize":"20 MB","maxFiles":3}}],
         "daemons":[{"id":"daemon:sync","command":["sync","--watch"],"binary":{"file":"./bin/sync"},"scope":"system","env":{"PATH":"/opt/bin","_LOG9":"x"},"cwd":"/srv/sync",
@@ -27,7 +28,7 @@ fn with_keep(keep: &str) -> String { with_local(&format!(r#"{{"daemons":[{{"id":
         docker: Docker { cpus: NonZero::new(2), memory: Some(Size(NonZero::<u64>::MAX)), start: Some(DockerStart::Login) },
         containers: vec![Container {
             id: Id { name: Name::try_new("search")? },
-            image: "<image>".to_owned(),
+            image: Reference::with_tag("docker.io".to_owned(), "getmeili/meilisearch".to_owned(), "v1.13".to_owned()),
             command: Some(nev!["serve".to_owned(), "--port".to_owned(), "8080".to_owned()]),
             env: BTreeMap::from([("MODE".to_owned(), "a".to_owned())]),
             lifetime: Lifetime::Ephemeral,
@@ -75,12 +76,16 @@ fn with_keep(keep: &str) -> String { with_local(&format!(r#"{{"daemons":[{{"id":
     })
 )]
 #[case::every_field_left_out(
-    r#"{"containers":[{"id":"container:search","image":"<image>"}],"daemons":[{"id":"daemon:sync","command":["sync"]}]}"#,
+    r#"{"containers":[{"id":"container:search","image":"busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6"}],"daemons":[{"id":"daemon:sync","command":["sync"]}]}"#,
     || Ok(Local {
         docker: Docker { cpus: None, memory: None, start: None },
         containers: vec![Container {
             id: Id { name: Name::try_new("search")? },
-            image: "<image>".to_owned(),
+            image: Reference::with_digest(
+                "docker.io".to_owned(),
+                "library/busybox".to_owned(),
+                "sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6".to_owned(),
+            ),
             command: None,
             env: BTreeMap::new(),
             lifetime: Lifetime::Stable,
@@ -119,22 +124,23 @@ fn local_decodes_each_field_as_written_and_each_left_out_as_its_default(#[case] 
 #[case::memory_of_no_bytes(r#"{"docker":{"memory":"0"}}"#, "local.docker.memory")]
 #[case::memory_past_the_largest_count_in_a_unit(r#"{"docker":{"memory":"100 EiB"}}"#, "local.docker.memory")]
 #[case::memory_past_the_largest_count_in_a_fraction(r#"{"docker":{"memory":"16.5 EiB"}}"#, "local.docker.memory")]
-#[case::container_as_a_list(r#"{"containers":[["container:search","<image>"]]}"#, "local.containers[0]")]
-#[case::container_field_it_does_not_hold(r#"{"containers":[{"id":"container:search","image":"<image>","restart":"always"}]}"#, "local.containers[0].restart")]
-#[case::container_variable_twice(r#"{"containers":[{"id":"container:search","image":"<image>","env":{"MODE":"a","MODE":"b"}}]}"#, "local.containers[0].env")]
-#[case::container_variable_of_no_name(r#"{"containers":[{"id":"container:search","image":"<image>","env":{"":"a"}}]}"#, "local.containers[0].env.")]
-#[case::container_variable_holding_an_equals_sign(r#"{"containers":[{"id":"container:search","image":"<image>","env":{"MODE=x":"a"}}]}"#, "local.containers[0].env.MODE=x")]
-#[case::container_variable_holding_a_nul(r#"{"containers":[{"id":"container:search","image":"<image>","env":{"MO\u0000DE":"a"}}]}"#, "local.containers[0].env.MO\0DE")]
-#[case::container_value_holding_a_nul(r#"{"containers":[{"id":"container:search","image":"<image>","env":{"MODE":"a\u0000b"}}]}"#, "local.containers[0].env.MODE")]
-#[case::container_argument_holding_a_nul(r#"{"containers":[{"id":"container:search","image":"<image>","command":["serve","a\u0000b"]}]}"#, "local.containers[0].command[1]")]
-#[case::lifetime_outside_its_words(r#"{"containers":[{"id":"container:search","image":"<image>","lifetime":"forever"}]}"#, "local.containers[0].lifetime")]
-#[case::ephemeral_as_a_tagged_word(r#"{"containers":[{"id":"container:search","image":"<image>","lifetime":{"ephemeral":null}}]}"#, "local.containers[0].lifetime.ephemeral")]
-#[case::expiring_as_a_list(r#"{"containers":[{"id":"container:search","image":"<image>","lifetime":{"expiring":["2d","activity"]}}]}"#, "local.containers[0].lifetime.expiring")]
+#[case::container_as_a_list(r#"{"containers":[["container:search","busybox:1.37.0"]]}"#, "local.containers[0]")]
+#[case::container_image_that_is_no_reference(r#"{"containers":[{"id":"container:search","image":"Search:1"}]}"#, "local.containers[0].image")]
+#[case::container_field_it_does_not_hold(r#"{"containers":[{"id":"container:search","image":"busybox:1.37.0","restart":"always"}]}"#, "local.containers[0].restart")]
+#[case::container_variable_twice(r#"{"containers":[{"id":"container:search","image":"busybox:1.37.0","env":{"MODE":"a","MODE":"b"}}]}"#, "local.containers[0].env")]
+#[case::container_variable_of_no_name(r#"{"containers":[{"id":"container:search","image":"busybox:1.37.0","env":{"":"a"}}]}"#, "local.containers[0].env.")]
+#[case::container_variable_holding_an_equals_sign(r#"{"containers":[{"id":"container:search","image":"busybox:1.37.0","env":{"MODE=x":"a"}}]}"#, "local.containers[0].env.MODE=x")]
+#[case::container_variable_holding_a_nul(r#"{"containers":[{"id":"container:search","image":"busybox:1.37.0","env":{"MO\u0000DE":"a"}}]}"#, "local.containers[0].env.MO\0DE")]
+#[case::container_value_holding_a_nul(r#"{"containers":[{"id":"container:search","image":"busybox:1.37.0","env":{"MODE":"a\u0000b"}}]}"#, "local.containers[0].env.MODE")]
+#[case::container_argument_holding_a_nul(r#"{"containers":[{"id":"container:search","image":"busybox:1.37.0","command":["serve","a\u0000b"]}]}"#, "local.containers[0].command[1]")]
+#[case::lifetime_outside_its_words(r#"{"containers":[{"id":"container:search","image":"busybox:1.37.0","lifetime":"forever"}]}"#, "local.containers[0].lifetime")]
+#[case::ephemeral_as_a_tagged_word(r#"{"containers":[{"id":"container:search","image":"busybox:1.37.0","lifetime":{"ephemeral":null}}]}"#, "local.containers[0].lifetime.ephemeral")]
+#[case::expiring_as_a_list(r#"{"containers":[{"id":"container:search","image":"busybox:1.37.0","lifetime":{"expiring":["2d","activity"]}}]}"#, "local.containers[0].lifetime.expiring")]
 #[case::renew_as_a_tagged_word(
-    r#"{"containers":[{"id":"container:search","image":"<image>","lifetime":{"expiring":{"time":"2d","renew":{"activity":null}}}}]}"#,
+    r#"{"containers":[{"id":"container:search","image":"busybox:1.37.0","lifetime":{"expiring":{"time":"2d","renew":{"activity":null}}}}]}"#,
     "local.containers[0].lifetime.expiring.renew.activity"
 )]
-#[case::container_logs_field_it_does_not_hold(r#"{"containers":[{"id":"container:search","image":"<image>","logs":{"compress":true}}]}"#, "local.containers[0].logs.compress")]
+#[case::container_logs_field_it_does_not_hold(r#"{"containers":[{"id":"container:search","image":"busybox:1.37.0","logs":{"compress":true}}]}"#, "local.containers[0].logs.compress")]
 #[case::daemon_with_a_lifetime(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"lifetime":"stable"}]}"#, "local.daemons[0].lifetime")]
 #[case::command_as_text(r#"{"daemons":[{"id":"daemon:sync","command":"sync"}]}"#, "local.daemons[0].command")]
 #[case::command_of_no_program(r#"{"daemons":[{"id":"daemon:sync","command":[]}]}"#, "local.daemons[0].command")]
@@ -148,6 +154,7 @@ fn local_decodes_each_field_as_written_and_each_left_out_as_its_default(#[case] 
 #[case::binary_file_as_a_word(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"binary":"file"}]}"#, "local.daemons[0].binary.file")]
 #[case::binary_present_as_a_tagged_word(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"binary":{"present":null}}]}"#, "local.daemons[0].binary.present")]
 #[case::binary_of_no_form(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"binary":{}}]}"#, "local.daemons[0].binary")]
+#[case::binary_file_holding_a_nul(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"binary":{"file":"./bin/sy\u0000nc"}}]}"#, "local.daemons[0].binary.file")]
 #[case::binary_file_beside_another_key(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"binary":{"file":"./sync","mode":"0755"}}]}"#, "local.daemons[0].binary")]
 #[case::scope_as_a_tagged_word(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"scope":{"system":null}}]}"#, "local.daemons[0].scope.system")]
 #[case::after_one_daemon_twice(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"after":["daemon:vpn","daemon:vpn"]}]}"#, "local.daemons[0].after")]
@@ -195,6 +202,8 @@ fn refused_field_is_named_by_its_path(#[case] fields: &str, #[case] path: &str) 
 #[case::time_of_zero(r#"{"stop":{"within":"0s"}}"#, "local.daemons[0].keep.stop.within")]
 #[case::time_below_zero(r#"{"stop":{"within":"-30s"}}"#, "local.daemons[0].keep.stop.within")]
 #[case::time_outside_the_grammar(r#"{"stop":{"within":"soon"}}"#, "local.daemons[0].keep.stop.within")]
+#[case::time_finer_than_a_microsecond(r#"{"stop":{"within":"1s 1ns"}}"#, "local.daemons[0].keep.stop.within")]
+#[case::exec_word_holding_a_nul(r#"{"ready":{"exec":["check","a\u0000b"]}}"#, "local.daemons[0].keep.ready.exec[1]")]
 fn refused_keep_field_is_named_by_its_path(#[case] keep: &str, #[case] path: &str) { assert_refused_at(&with_keep(keep), decode, path, "keep"); }
 
 #[rstest]
@@ -243,9 +252,9 @@ fn program_within_every_limit_decodes_to_its_form(#[case] text: String, #[case] 
 
 #[rstest]
 #[case::whole_second("1s", 1)]
-#[case::a_nanosecond_past_a_second("1s 1ns", 2)]
-#[case::a_nanosecond_short_of_a_second("999999999ns", 1)]
-#[case::largest("1043497w 7304484d 175307616h 10518456960m 631107417600s 631107417600000ms 631107417600000000us 9223372036854775807ns", 4_426_974_863_237)]
+#[case::a_microsecond_past_a_second("1s 1us", 2)]
+#[case::a_microsecond_short_of_a_second("999999us", 1)]
+#[case::largest("1043497w 7304484d 175307616h 10518456960m 631107417600s 631107417600000ms 631107417600000000us 9223372036854775000ns", 4_426_974_863_237)]
 fn stop_time_counts_whole_seconds_rounded_up(#[case] text: &str, #[case] want: i64) -> Result<(), DocumentError> {
     let daemon = decode(&with_keep(&format!(r#"{{"stop":{{"within":"{text}"}}}}"#)))?.local.daemons.into_iter().next();
     assert_eq!(daemon.map(|daemon| daemon.keep.stop.within.seconds()), Some(want), "within: {text}");
@@ -254,7 +263,7 @@ fn stop_time_counts_whole_seconds_rounded_up(#[case] text: &str, #[case] want: i
 
 #[rstest]
 #[case::every_rule_broken(
-    r#"{"containers":[{"id":"container:scratch","image":"<image>"},{"id":"container:scratch","image":"<image>","lifetime":"ephemeral","keep":{"restart":"always"}}],
+    r#"{"containers":[{"id":"container:scratch","image":"busybox:1.37.0"},{"id":"container:scratch","image":"busybox:1.37.0","lifetime":"ephemeral","keep":{"restart":"always"}}],
         "daemons":[{"id":"daemon:sync","command":["sync"],"after":["daemon:vpn"]},{"id":"daemon:sync","command":["sync"]},
                    {"id":"daemon:exporter","command":["exporter"],"binary":{"file":"./bin/export"}},
                    {"id":"daemon:a","command":["a"],"after":["daemon:b"]},{"id":"daemon:b","command":["b"],"after":["daemon:a"]}]}"#,
@@ -269,10 +278,10 @@ fn stop_time_counts_whole_seconds_rounded_up(#[case] text: &str, #[case] want: i
     ])
 )]
 #[case::each_rule_met_at_its_nearest(
-    r#"{"containers":[{"id":"container:never","image":"<image>","lifetime":"ephemeral","keep":{"restart":"never"}},
-                      {"id":"container:unstated","image":"<image>","lifetime":"ephemeral","keep":{"start":"manual"}},
-                      {"id":"container:stable","image":"<image>","lifetime":"stable","keep":{"restart":"always"}},
-                      {"id":"container:expiring","image":"<image>","lifetime":{"expiring":{"time":"2d"}},"keep":{"restart":"always"}}],
+    r#"{"containers":[{"id":"container:never","image":"busybox:1.37.0","lifetime":"ephemeral","keep":{"restart":"never"}},
+                      {"id":"container:unstated","image":"busybox:1.37.0","lifetime":"ephemeral","keep":{"start":"manual"}},
+                      {"id":"container:stable","image":"busybox:1.37.0","lifetime":"stable","keep":{"restart":"always"}},
+                      {"id":"container:expiring","image":"busybox:1.37.0","lifetime":{"expiring":{"time":"2d"}},"keep":{"restart":"always"}}],
         "daemons":[{"id":"daemon:a","command":["a"],"after":["daemon:b","daemon:c"]},{"id":"daemon:b","command":["b"],"after":["daemon:d"]},
                    {"id":"daemon:c","command":["c"],"after":["daemon:d"]},{"id":"daemon:d","command":["d"]},
                    {"id":"daemon:exporter","command":["exporter","--port","9100"],"binary":{"file":"./bin/exporter"}},

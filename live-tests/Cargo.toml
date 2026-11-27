@@ -60,6 +60,7 @@ zirbana-store.workspace = true
 zirbana-types.workspace = true
 zirbana-worker = { workspace = true, features = ["postgres"] }
 age.workspace = true
+base64.workspace = true
 bollard.workspace = true
 cargo_metadata.workspace = true
 fs-err = { workspace = true, features = ["tokio"] }
@@ -71,6 +72,7 @@ hyper-rustls.workspace = true
 hyper-util = { workspace = true, features = ["client-legacy", "http1"] }
 jiff = { workspace = true, features = ["std"] }
 nonempty-collections.workspace = true
+oci-spec.workspace = true
 rand = { workspace = true, features = ["sys_rng"] }
 redis.workspace = true
 rstest.workspace = true
@@ -82,7 +84,6 @@ semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
-shlex.workspace = true
 sqlx.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true

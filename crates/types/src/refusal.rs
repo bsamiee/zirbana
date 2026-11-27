@@ -7,7 +7,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::identity::reserved;
-use crate::{Domain, HttpPath, Id, Key, Kind, Name, Owner, Part, ProcessReference, Supervisor, Thing, ZoneId};
+use crate::{Domain, HttpPath, Id, Key, Kind, Name, Owner, Part, ProcessReference, Registry, Supervisor, Thing, ZoneId};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -69,7 +69,7 @@ pub enum Rule {
     Path,
     #[display("a size above zero: a count of bytes, or a number and an SI or IEC unit")]
     Size,
-    #[display("a span of time above zero, with no month or year")]
+    #[display("a span of time above zero in whole microseconds, with no month or year")]
     Duration,
     #[display("a span of whole days above zero, with no month or year")]
     Days,
@@ -82,6 +82,13 @@ pub enum Rule {
     Key,
     #[display("an image by digest: a name, then `@sha256:` and 64 lowercase hexadecimal digits")]
     Reference,
+    #[display(
+        "an image reference: an optional registry host, then a repository of lowercase components joined by `/`, then an optional `:<tag>` and an \
+         optional `@<algorithm>:<digest>`"
+    )]
+    Image,
+    #[display("a registry host: a domain, `localhost`, or an address, with an optional `:<port>`, keyed `https://index.docker.io/v1/` for Docker Hub")]
+    Registry,
     #[display("a zone: `zone:` and labels joined by `.`, each a lowercase letter or digit, then lowercase letters, digits, and inner hyphens, 63 characters at most, 253 in all")]
     Zone,
     #[display("a domain: labels joined by `.`, each a lowercase letter or digit, then lowercase letters, digits, and inner hyphens, 63 characters at most, 253 in all")]
@@ -157,6 +164,10 @@ pub enum Subject {
     Port(NonZero<u16>),
     #[display("program `{_0}`")]
     Program(String),
+    #[display("image `{_0}`")]
+    Image(String),
+    #[display("registry `{_0}`")]
+    Registry(Registry),
     #[display("{_0}")]
     Row(Box<Row>),
     #[display("{_0}")]

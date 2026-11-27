@@ -338,7 +338,10 @@ fn definition_runs_as_a_module_imported_under_its_file_name(#[case] file: &str, 
     &["`backend.py` declares no backend", FAILED_PYTHON],
 )]
 #[case::python_declaring_a_backend_json_cannot_hold(
-    &[("backend.py", "from zirbana import backend, container\n\ntools = backend(\"tools\", local={\"containers\": [container(\"a\", image=\"<image>\", keep={\"attempts\": float(\"nan\")})]})\n")],
+    &[("backend.py", concat!(
+        "from zirbana import backend, container\n\n",
+        "tools = backend(\"tools\", local={\"containers\": [container(\"a\", image=\"busybox:1.37.0\", keep={\"attempts\": float(\"nan\")})]})\n",
+    ))],
     ExitCode::Config,
     &["`backend.py` declares a backend JSON cannot hold: ", FAILED_PYTHON],
 )]

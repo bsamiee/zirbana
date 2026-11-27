@@ -1,7 +1,7 @@
 {
     "schema": "<version>",
     "backend": "studio",
-    "local": { "containers": [{ "id": "container:search", "image": "<image>" }] },
+    "local": { "containers": [{ "id": "container:search", "image": "busybox:1.37.0" }] },
     "apps": [
         {
             "id": "app:portfolio",

@@ -32,6 +32,14 @@ pub enum User {
     Off,
 }
 
+// --- [SEAWEEDFS]
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, derive_more::Display)]
+pub enum Status {
+    Active,
+    Inactive,
+}
+
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
 pub const IDLE: &str = "1min";
@@ -111,7 +119,7 @@ pub enum Step {
     Retire { role: String },
     CreateDatabase { name: String, owner: String },
     Own { database: String, owner: String },
-    Grant { database: String, owner: String },
+    Grant { database: String, structured: bool },
     Bound { database: String, bound: Bound },
     CreateExtension { database: String, name: String },
     Install { database: String, mover: String },
@@ -123,11 +131,16 @@ pub enum Step {
 
 // --- [VALKEY]
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    Set,
+    Off,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Acl {
-    Set { user: String },
-    Off { user: String },
-    Save,
+pub struct Acl {
+    pub user: String,
+    pub access: Access,
 }
 
 // --- [SEAWEEDFS]
@@ -146,18 +159,17 @@ pub struct Objects {
 
 #[derive(Debug, Clone, Default)]
 pub struct Identity {
-    pub keys: BTreeMap<String, bool>,
+    pub keys: BTreeMap<String, Status>,
     pub policy: Option<Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, strum::IntoStaticStr)]
 pub enum Call {
     CreateBucket { bucket: String },
     CreateUser { user: String },
     CreateAccessKey { user: String },
-    Enable { user: String, key: String },
+    UpdateAccessKey { user: String, key: String, status: Status },
     PutUserPolicy { user: String },
-    Retire { user: String, key: String },
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -184,6 +196,9 @@ pub fn worked(queues: &BTreeSet<zirbana_resolver::Work>, streams: &BTreeSet<zirb
     });
     (rows.collect(), senders.iter().map(|sender| spelled(sender, Category::RelationalDatabase)).collect())
 }
+
+#[must_use]
+pub fn sql(path: &Path) -> bool { path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("sql")) }
 
 #[must_use]
 pub fn structure_hash<'piece>(pieces: impl IntoIterator<Item = &'piece [u8]>) -> String {
@@ -219,8 +234,8 @@ pub fn planned(wanted: &[Wanted<'_>], observed: &Server) -> Result<Vec<Step>, NE
     let reconciled = wanted.iter().map(|&Wanted { owner, spelling, extensions, folder, replicas, work, senders }| {
         let found = shares.get(spelling).and_then(|seen| seen.database.as_ref());
         let refusal = move |field: Field, by: By| Refusal::Unhonored { subject: Subject::Owner(owner.clone()), field, by };
-        let sql = folder.into_iter().flatten().filter(|(path, _)| path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("sql")));
-        let (applied, unrun) = sql.partition_map::<Vec<_>, Vec<_>, _, _, _>(move |(path, bytes)| match (path.extension() == Some(OsStr::new("sql")), path.parent() == Some(Path::new(""))) {
+        let read = folder.into_iter().flatten().filter(|(path, _)| sql(path));
+        let (applied, unrun) = read.partition_map::<Vec<_>, Vec<_>, _, _, _>(move |(path, bytes)| match (path.extension() == Some(OsStr::new("sql")), path.parent() == Some(Path::new(""))) {
             (true, true) => Either::Left((path.clone(), bytes.clone())),
             (true, false) => Either::Right(refusal(Field::Entry(Box::new(("structure", path.display().to_string()))), By::Nested)),
             (false, _) => Either::Right(refusal(Field::Entry(Box::new(("structure", path.display().to_string()))), By::Cased)),
@@ -240,7 +255,7 @@ pub fn planned(wanted: &[Wanted<'_>], observed: &Server) -> Result<Vec<Step>, NE
         let bound = Bound { connections: limit(replicas), temp };
         let created = found.is_none().then(move || Step::CreateDatabase { name: spelling.to_owned(), owner: owning.to_owned() });
         let owned = found.filter(move |held| fresh && held.owner != owning).map(move |_| Step::Own { database: spelling.to_owned(), owner: owning.to_owned() });
-        let granted = found.is_none_or(move |held| held.public || (folder.is_some() && !held.granted)).then(move || Step::Grant { database: spelling.to_owned(), owner: owning.to_owned() });
+        let granted = found.is_none_or(move |held| held.public || (folder.is_some() && !held.granted)).then(move || Step::Grant { database: spelling.to_owned(), structured: folder.is_some() });
         let bounded = (found.and_then(|held| held.bound) != Some(bound)).then(move || Step::Bound { database: spelling.to_owned(), bound });
         let missing = extensions.iter().filter(move |name| found.is_none_or(move |held| !held.extensions.contains(*name)));
         let extended = missing.map(move |name| Step::CreateExtension { database: spelling.to_owned(), name: name.clone() });
@@ -272,14 +287,14 @@ pub fn rules(user: &str, password: &SecretString) -> Vec<String> {
 #[must_use]
 pub fn users(wanted: &[&str], observed: &BTreeMap<String, User>) -> Vec<Acl> {
     let asked = wanted.iter().copied().collect::<BTreeSet<_>>();
-    let changed = asked.into_iter().merge_join_by(observed, |user, &(held, _)| (*user).cmp(held.as_str())).filter_map(|joined| match joined {
-        EitherOrBoth::Left(user) | EitherOrBoth::Both(user, (_, User::Stale | User::Off)) => Some(Acl::Set { user: user.to_owned() }),
-        EitherOrBoth::Right((user, User::Current | User::Stale)) => Some(Acl::Off { user: user.clone() }),
-        EitherOrBoth::Both(_, (_, User::Current)) | EitherOrBoth::Right((_, User::Off)) => None,
-    });
-    let changed = changed.collect::<Vec<_>>();
-    let save = (!changed.is_empty()).then_some(Acl::Save);
-    iter::chain(changed, save).collect()
+    let joined = asked.into_iter().merge_join_by(observed, |user, &(held, _)| (*user).cmp(held.as_str()));
+    joined
+        .filter_map(|pair| match pair {
+            EitherOrBoth::Left(user) | EitherOrBoth::Both(user, (_, User::Stale | User::Off)) => Some(Acl { user: user.to_owned(), access: Access::Set }),
+            EitherOrBoth::Right((user, User::Current | User::Stale)) => Some(Acl { user: user.clone(), access: Access::Off }),
+            EitherOrBoth::Both(_, (_, User::Current)) | EitherOrBoth::Right((_, User::Off)) => None,
+        })
+        .collect()
 }
 
 // --- [SEAWEEDFS]
@@ -293,8 +308,11 @@ pub fn policy(bucket: &str) -> Value {
 #[must_use]
 pub fn calls(wanted: &[Kept<'_>], observed: &BTreeMap<String, Objects>) -> Vec<Call> {
     let retired = |user: &str, identity: &Identity, kept: Option<&str>| {
-        let active = identity.keys.iter().filter(move |&(key, on)| *on && Some(key.as_str()) != kept);
-        active.map(move |(key, _)| Call::Retire { user: user.to_owned(), key: key.clone() }).collect::<Vec<_>>()
+        let active = identity.keys.iter().filter(move |&(key, status)| match status {
+            Status::Active => Some(key.as_str()) != kept,
+            Status::Inactive => false,
+        });
+        active.map(move |(key, _)| Call::UpdateAccessKey { user: user.to_owned(), key: key.clone(), status: Status::Inactive }).collect::<Vec<_>>()
     };
     let made = |user: &str, key: &str, seen: &Objects| {
         let identity = seen.user.as_ref();
@@ -302,8 +320,8 @@ pub fn calls(wanted: &[Kept<'_>], observed: &BTreeMap<String, Objects>) -> Vec<C
         let created = identity.is_none().then(move || [Call::CreateUser { user: user.to_owned() }, Call::CreateAccessKey { user: user.to_owned() }, Call::PutUserPolicy { user: user.to_owned() }]);
         let keyed = match identity.map(move |held| held.keys.get(key)) {
             Some(None) => Some(Call::CreateAccessKey { user: user.to_owned() }),
-            Some(Some(false)) => Some(Call::Enable { user: user.to_owned(), key: key.to_owned() }),
-            Some(Some(true)) | None => None,
+            Some(Some(Status::Inactive)) => Some(Call::UpdateAccessKey { user: user.to_owned(), key: key.to_owned(), status: Status::Active }),
+            Some(Some(Status::Active)) | None => None,
         };
         let policed = identity.filter(move |held| held.policy.as_ref() != Some(&policy(user))).map(move |_| Call::PutUserPolicy { user: user.to_owned() });
         let others = identity.into_iter().flat_map(move |held| retired(user, held, Some(key)));

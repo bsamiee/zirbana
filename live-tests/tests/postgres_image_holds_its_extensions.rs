@@ -50,7 +50,7 @@ async fn served<T>(case: &str, fronted: bool, run: impl AsyncFnOnce(&Docker, &st
     let output = Command::new("docker").args(["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]).output().await?;
     output.status.success().ok_or_else(|| io::Error::other(format!("docker context inspect ended with {}: {}", output.status, String::from_utf8_lossy(&output.stderr))))?;
     let host = str::from_utf8(&output.stdout)?.trim_end();
-    let docker = reached(Path::new(host.strip_prefix("unix://").ok_or_else(|| io::Error::other(format!("the current context names {host}, which is no Unix socket")))?))?;
+    let docker = reached(Path::new(host.strip_prefix("unix://").ok_or_else(|| io::Error::other(format!("the current context names {host}, which is no Unix socket")))?)).map_err(io::Error::other)?;
     let wanted = image(Member::Postgres, &daemon(&docker).await.map_err(io::Error::other)?).map_err(io::Error::other)?;
     let instance = format!("zirbana-trial-image-{case}").parse::<Name>().map_err(io::Error::other)?;
     let (server, pooler) = (instance.to_string(), format!("{instance}-pooler"));
@@ -76,7 +76,7 @@ async fn served<T>(case: &str, fronted: bool, run: impl AsyncFnOnce(&Docker, &st
             host_config: Some(HostConfig { network_mode: Some(server.clone()), ..HostConfig::default() }),
             ..ContainerCreateBody::default()
         };
-        let made = Wanted { name: name.to_owned(), body, started: false, helper: None, routes: wanted.routes.clone(), uploads: container.uploads.clone() };
+        let made = Wanted { name: name.to_owned(), body, started: false, gate: None, routes: wanted.routes.clone(), uploads: container.uploads.clone() };
         Box::pin(changed(&docker, Change::Create(made))).await.map_err(|failures| io::Error::other(failures.into_nonempty_iter().reduce(|_, last| last)))?;
         docker.start_container(name, None).await
     };

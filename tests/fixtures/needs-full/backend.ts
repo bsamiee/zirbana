@@ -3,7 +3,7 @@ import { app, backend, bucket, cache, container, node, postgres, queue, receive,
 const uploads = queue('uploads');
 
 export default backend('studio', {
-    local: { containers: [container('search', { image: '<image>' })] },
+    local: { containers: [container('search', { image: 'busybox:1.37.0' })] },
     apps: [
         app('portfolio', node('./apps/portfolio'), {
             needs: {

@@ -1,8 +1,8 @@
 # --- [WORKSPACE] ------------------------------------------------------------------------
 
 [workspace]
-resolver        = "3"
-members         = ["crates/*", "tests", "live-tests", "xtask"]
+resolver = "3"
+members = ["crates/*", "live-tests", "tests", "xtask"]
 default-members = ["crates/*", "tests", "xtask"]
 
 [workspace.package]
@@ -16,383 +16,377 @@ edition = "2024"
 [workspace.dependencies]
 # --- [MEMBERS]
 
-zirbana-catalog   = { path = "crates/catalog" }
-zirbana-codegen   = { path = "crates/codegen" }
-zirbana-document  = { path = "crates/document" }
-zirbana-drivers   = { path = "crates/drivers" }
-zirbana-executor  = { path = "crates/executor" }
-zirbana-planner   = { path = "crates/planner" }
+zirbana-catalog = { path = "crates/catalog" }
+zirbana-codegen = { path = "crates/codegen" }
+zirbana-document = { path = "crates/document" }
+zirbana-drivers = { path = "crates/drivers" }
+zirbana-executor = { path = "crates/executor" }
+zirbana-planner = { path = "crates/planner" }
 zirbana-providers = { path = "crates/providers" }
-zirbana-resolver  = { path = "crates/resolver" }
-zirbana-store     = { path = "crates/store" }
-zirbana-types     = { path = "crates/types" }
-zirbana-worker    = { path = "crates/worker" }
+zirbana-resolver = { path = "crates/resolver" }
+zirbana-store = { path = "crates/store" }
+zirbana-types = { path = "crates/types" }
+zirbana-worker = { path = "crates/worker" }
 
 # --- [ERRORS]
 
-thiserror = { version = "2.0.21", default-features = false } # One error enum per crate, typed sources and subjects
-sysexits  = { version = "0.13.0", default-features = false, features = ["std"] } # Exit status of the engine, each error variant converting into its code
+sysexits = { version = "0.13.0", default-features = false, features = ["std"] }  # Exit status of the engine, each error variant converting into its code
+thiserror = { version = "2.0.21", default-features = false }  # One error enum per crate, typed sources and subjects
 
 # --- [COMMAND_LINE]
 
-clap = { version = "4.6.10", default-features = false, features = ["derive", "error-context", "help", "std", "usage"] } # Arguments of the engine: commands as an enum, help, usage, and the context of a refused argument
-clap-verbosity-flag = { version = "3.0.4", default-features = false, features = ["tracing"] }                          # `-v` and `-q` of every command, global and exclusive, as the level of `tracing`
+clap = { version = "4.6.10", default-features = false, features = ["derive", "error-context", "help", "std", "usage"] }  # Arguments of the engine: commands as an enum, help, usage, and the context of a refused argument
+clap-verbosity-flag = { version = "3.0.4", default-features = false, features = ["tracing"] }  # `-v` and `-q` of every command, global and exclusive, as the level of `tracing`
 
 # --- [DERIVES]
 
-derive_more = { version = "2.1.1", default-features = false, features = ["display"] } # The words of a fieldless enum, printed
-heck        = { version = "0.5.0", default-features = false }                                    # Variable names from keys: upper case with an underscore at each word boundary
+derive_more = { version = "2.1.1", default-features = false, features = ["display"] }  # The words of a fieldless enum, printed
+heck = { version = "0.5.0", default-features = false }  # Variable names from keys: upper case with an underscore at each word boundary
+strum = { version = "0.28.0", default-features = false, features = ["derive"] }  # The name of an enum's variant as static text, as the action a share call names on the wire
 
 # --- [SECRETS]
 
-secrecy = { version = "0.10.3", default-features = false } # A kept password or key that no `Debug` shows, read through `expose_secret` where it is sent
+secrecy = { version = "0.10.3", default-features = false }  # A kept password or key that no `Debug` shows, read through `expose_secret` where it is sent
 
 # --- [SERIALIZATION]
 
-serde               = { version = "1.0.229", default-features = false, features = ["derive", "std"] } # Wire encode and decode of every document shape
-serde_json          = { version = "1.0.154", default-features = false, features = ["std"] }           # JSON, the one form a document takes
-serde_path_to_error = { version = "0.1.20", default-features = false }                                # The field path of each decode failure
-schemars            = { version = "1.2.3", default-features = false }                                # JSON Schema of the document shapes, with the `extend` annotations a generator reads
-serde_with          = { version = "3.25.0", default-features = false, features = ["alloc", "macros"] } # Field conversions: each map of a document refuses a repeated key, where serde keeps the last
-jsonc-parser        = { version = "0.34.0", default-features = false, features = ["serde"] }           # A `tsconfig.json` with its comments and trailing commas, which `serde_json` refuses, decoded into the options that place an app's file
+jsonc-parser = { version = "0.34.0", default-features = false, features = ["serde"] }  # A `tsconfig.json` with its comments and trailing commas, which `serde_json` refuses, decoded into the options that place an app's file
+schemars = { version = "1.2.3", default-features = false }  # JSON Schema of the document shapes, with the `extend` annotations a generator reads
+serde = { version = "1.0.229", default-features = false, features = ["derive", "std"] }  # Wire encode and decode of every document shape
+serde_json = { version = "1.0.154", default-features = false, features = ["std"] }  # JSON, the one form a document takes
+serde_path_to_error = { version = "0.1.20", default-features = false }  # The field path of each decode failure
+serde_with = { version = "3.25.0", default-features = false, features = ["alloc", "macros"] }  # Field conversions: each map of a document refuses a repeated key, where serde keeps the last
 
 # --- [SOURCE_TEXT]
 
-genco = { version = "0.20.1", default-features = false, features = ["alloc"] } # Source text of each declaring package's language: imports, quoting, and indentation
+genco = { version = "0.20.1", default-features = false, features = ["alloc"] }  # Source text of each declaring package's language: imports, quoting, and indentation
 
 # --- [NEWTYPES]
 
-nutype = { version = "0.8.0", default-features = false, features = ["derive_unchecked"] } # Checked values whose constructor is their one way in, decoded through their own `FromStr` where nutype appends text
+nutype = { version = "0.8.0", default-features = false, features = ["derive_unchecked"] }  # Checked values whose constructor is their one way in, decoded through their own `FromStr` where nutype appends text
 
 # --- [COLLECTIONS]
 
-itertools = { version = "0.15.0", default-features = false } # Iterator members std lacks: an iterator written with a separator, and results split into their successes and failures
+itertools = { version = "0.15.0", default-features = false }  # Iterator members std lacks: an iterator written with a separator, and results split into their successes and failures
 
-nonempty-collections = { version = "1.4.0", default-features = false } # Lists that hold at least one item: an argument list, and the refusals of one document
+nonempty-collections = { version = "1.4.0", default-features = false }  # Lists that hold at least one item: an argument list, and the refusals of one document
+validated = { version = "1.0.0", default-features = false }  # Results of independent steps joined with every failure kept, as each lookup and observation of a share procedure
 
 # --- [TIME_AND_SIZE]
 
-bytesize = { version = "2.7.0", default-features = false }                              # Sizes a document writes as text with a unit, SI and IEC
-croner   = { version = "5.0.0", default-features = false, features = ["jiff"] }         # Five-field cron expressions and their slots in UTC, over jiff in place of chrono
-jiff     = { version = "1.0.3", default-features = false, features = ["alloc"] }        # Spans of time a document writes as text, in jiff's friendly or ISO 8601 form
+bytesize = { version = "2.7.0", default-features = false }  # Sizes a document writes as text with a unit, SI and IEC
+croner = { version = "5.0.0", default-features = false, features = ["jiff"] }  # Five-field cron expressions and their slots in UTC, over jiff in place of chrono
+jiff = { version = "1.0.3", default-features = false, features = ["alloc"] }  # Spans of time a document writes as text, in jiff's friendly or ISO 8601 form
 
 # --- [FILES]
 
-fs-err = { version = "3.3.2", default-features = false }   # File calls whose `io::Error` names operation and path
+fs-err = { version = "3.3.2", default-features = false }  # File calls whose `io::Error` names operation and path
 ignore = { version = "0.4.35", default-features = false }  # Walks of a folder under its ignore files, outside a build's snapshot
 
 # --- [GIT]
 
-gix = { version = "0.91.0", default-features = false, features = ["status", "sha1"] } # A build's snapshot in process: status of HEAD, index, and disk, the clean filters, the tree editor, a commit, and its ref
+gix = { version = "0.91.0", default-features = false, features = ["sha1", "status"] }  # A build's snapshot in process: status of HEAD, index, and disk, the clean filters, the tree editor, a commit, and its ref
 
 # --- [BUILD]
 
-cargo_metadata = { version = "0.23.1", default-features = false }                                        # Workspace members and their dependencies as Cargo resolves them
-proc-macro2    = { version = "1.0.107", default-features = false, features = ["span-locations"] }        # The line where each span of a parsed file starts and ends, which a function's length reads
-syn            = { version = "3.0.10", default-features = false, features = ["full", "parsing", "visit"] } # Rust source as a syntax tree a visitor walks
+cargo_metadata = { version = "0.23.1", default-features = false }  # Workspace members and their dependencies as Cargo resolves them
+proc-macro2 = { version = "1.0.107", default-features = false, features = ["span-locations"] }  # The line where each span of a parsed file starts and ends, which a function's length reads
+syn = { version = "3.0.10", default-features = false, features = ["full", "parsing", "visit"] }  # Rust source as a syntax tree a visitor walks
 
 # --- [DOCKER]
 
-bollard       = { version = "=0.21.1", default-features = false }           # Docker Engine API through a custom transport, which needs no feature, and `buildkit_providerless` off so `bollard-stubs` reaches no crate doing I/O
-bollard-stubs = { version = "=1.53.1-rc.29.3.1", default-features = false } # Docker's request and inspect models, at the release `bollard` pins, which the planner fills and reads with no client
+bollard = { version = "=0.21.1", default-features = false }  # Docker Engine API through a custom transport, which needs no feature, and `buildkit_providerless` off so `bollard-stubs` reaches no crate doing I/O
+bollard-stubs = { version = "=1.53.1-rc.29.3.1", default-features = false }  # Docker's request and inspect models, at the release `bollard` pins, which the planner fills and reads with no client
+http-auth = { version = "0.1.10", default-features = false, features = ["basic-scheme"] }  # Challenges of a registry's `WWW-Authenticate` parsed into their scheme, realm, service, and scope, and a host's credential written as Basic
+oci-spec = { version = "0.10.0", default-features = false, features = ["distribution", "image"] }  # An image reference parsed into registry, repository, and tag or digest, and a pushed manifest decoded, as the OCI specifications state them
 
 # --- [BUILDKIT]
 
 bollard-buildkit-proto = { version = "0.9.2", default-features = false }  # BuildKit's messages alone, since its `grpc` feature turns on `tonic`'s defaults, `axum` and `tower` among them
-prost                  = { version = "0.14.6", default-features = false } # The bytes of each LLB operation a definition holds, whose digest names it
-tonic                  = { version = "0.14.9", default-features = false } # A unary gRPC call of `Control.Solve` over any `tower` service, its status read from the answer's trailers
-tonic-prost            = { version = "0.14.9", default-features = false } # The codec of that call's messages
-tower-service          = { version = "0.3.3", default-features = false }  # The service `tonic`'s client sends through, which an HTTP/2 connection of `hyper` meets
+prost = { version = "0.14.6", default-features = false }  # The bytes of each LLB operation a definition holds, whose digest names it
+tonic = { version = "0.14.9", default-features = false }  # A unary gRPC call of `Control.Solve` over any `tower` service, its status read from the answer's trailers
+tonic-prost = { version = "0.14.9", default-features = false }  # The codec of that call's messages
+tower-service = { version = "0.3.3", default-features = false }  # The service `tonic`'s client sends through, which an HTTP/2 connection of `hyper` meets
 
 # --- [SSH]
 
-russh = { version = "0.65.4", default-features = false, features = ["aws-lc-rs"] } # One SSH connection per machine: its host key checked, commands on exec channels, Docker's API through `docker system dial-stdio`, and remote forwards
+russh = { version = "0.65.4", default-features = false, features = ["aws-lc-rs"] }  # One SSH connection per machine: its host key checked, commands on exec channels, Docker's API through `docker system dial-stdio`, and remote forwards
 
 # --- [VALKEY]
 
-redis = { version = "2.0.0-rc.4", default-features = false, features = ["acl", "tokio-comp"] } # Valkey's share users through `ACL SETUSER`, `ACL GETUSER`, and `ACL SAVE` at a part's loopback port, where `connection-manager` pulls `backon`, which the bans refuse
+redis = { version = "2.0.0-rc.4", default-features = false, features = ["acl", "tokio-comp"] }  # Valkey's share users through `ACL SETUSER`, `ACL GETUSER`, and `ACL SAVE` at a part's loopback port, where `connection-manager` pulls `backon`, which the bans refuse
 
 # --- [POSTGRESQL]
 
-jiff-sqlx = { version = "1.0.0", default-features = false, features = ["postgres"] } # `timestamptz` as jiff's `Timestamp` in a worker's leases and slots
-sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio"] } # PostgreSQL sessions of a share procedure at a part's loopback ports, each statement written by the server's `format`
+jiff-sqlx = { version = "1.0.0", default-features = false, features = ["postgres"] }  # `timestamptz` as jiff's `Timestamp` in a worker's leases and slots
+sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio"] }  # PostgreSQL sessions of a share procedure at a part's loopback ports, each statement written by the server's `format`
 
 # --- [HTTP]
 
-http       = { version = "1.5.0", default-features = false, features = ["std"] }               # A request target read as a request line holds it, which an HTTP probe's path must be whole
-hyper      = { version = "1.13.0", default-features = false, features = ["client", "http1"] } # HTTP/1 over one stream per request, the Docker transport's own connection
-hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }           # A tokio stream read and written as hyper's I/O
-http-body-util = { version = "0.1.5", default-features = false }                                # Frames of a response body read one at a time, as a fetch streams a program to its file
-hyper-rustls = { version = "0.27.10", default-features = false, features = ["http1", "native-tokio", "aws-lc-rs"] } # HTTPS of each fetch over rustls with aws-lc-rs and this computer's roots, TLS 1.3 alone
-rusty-s3 = { version = "0.12.0", default-features = false, features = ["aws-lc-rs"] } # SigV4 presigning of each bucket call a `hyper` client sends, its signed headers the request carries, and its own reader of a listing's XML, with no client of its own
-instant-xml = { version = "0.7.9", default-features = false } # The error `rusty-s3`'s reader of a listing returns, which the store's refusal holds as its source
-base64   = { version = "0.22.1", default-features = false, features = ["alloc"] }    # `Content-MD5` of an IAM or option call's body as S3 reads it, at `bollard`'s release, where `rusty-s3`'s own takes a second `base64`
-md-5     = { version = "0.11.0", default-features = false }                        # MD5 of that body, which SeaweedFS checks after the signature that names it
-url      = { version = "2.5.9", default-features = false, features = ["std"] }     # The endpoint `rusty-s3` signs each call over
-serde_urlencoded = { version = "0.7.1", default-features = false } # Query text of a value `bollard-stubs` types no field for, written as `bollard` writes every query
+base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }  # `Content-MD5` of an IAM or option call's body as S3 reads it and a registry entry's `auth` decoded, at `bollard`'s release, where `rusty-s3`'s own takes a second `base64`
+http = { version = "1.5.0", default-features = false, features = ["std"] }  # Requests, answers, status codes, and headers of every HTTP call a driver sends and the planner judges, and the request target an HTTP probe's path must be
+http-body-util = { version = "0.1.5", default-features = false }  # Frames of a response body read one at a time, so a fetch bounds the wait for each
+hyper = { version = "1.13.0", default-features = false, features = ["client", "http1"] }  # HTTP/1 over one stream per request, the Docker transport's own connection
+hyper-rustls = { version = "0.27.10", default-features = false, features = ["aws-lc-rs", "http1", "native-tokio"] }  # HTTPS of each fetch over rustls with aws-lc-rs and this computer's roots, TLS 1.3 alone
+hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }  # A tokio stream read and written as hyper's I/O
+instant-xml = { version = "0.7.9", default-features = false }  # The error `rusty-s3`'s reader of a listing returns, which the store's refusal holds as its source
+md-5 = { version = "0.11.0", default-features = false }  # MD5 of that body, which SeaweedFS checks after the signature that names it
+rusty-s3 = { version = "0.12.0", default-features = false, features = ["aws-lc-rs"] }  # SigV4 presigning of each bucket call a `hyper` client sends, its signed headers the request carries, and its own reader of a listing's XML, with no client of its own
+url = { version = "2.5.9", default-features = false, features = ["std"] }  # The endpoint `rusty-s3` signs each call over
 
 # --- [ARCHIVES]
 
-flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] } # Gzip of a fetched archive, inflated in Rust with no C library
-tar    = { version = "0.4.46", default-features = false }                              # Members of a fetched archive, unpacked inside the engine's folder
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }  # Gzip of a fetched archive, inflated in Rust with no C library
+tar = { version = "0.4.46", default-features = false }  # Members of a fetched archive, unpacked inside the engine's folder
 
 # --- [HOST]
 
-rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "process"] } # Ids and groups of this process, and whether it may run a file, and the store's bind of `[::1]` with `IPV6_V6ONLY`, which `std` states no member for
+rustix = { version = "1.1.6", default-features = false, features = ["fs", "process", "std"] }  # Ids and groups of this process, and whether it may run a file, and the store's bind of `[::1]` with `IPV6_V6ONLY`, which `std` states no member for
 
 # --- [RANDOM]
 
-rand = { version = "0.10.4", default-features = false, features = ["alloc"] } # Passwords and keys drawn from a random source the caller passes: 32 letters and digits, or 32 bytes
+rand = { version = "0.10.4", default-features = false, features = ["alloc"] }  # Passwords and keys drawn from a random source the caller passes: 32 letters and digits, or 32 bytes
 
 # --- [ENCRYPTION]
 
-age = { git = "https://github.com/str4d/rage", rev = "eaa85530ba78734924ccf41b16dd55daa29b7cfd", default-features = false } # Each object of the bucket form sealed to the root key's X25519 recipient, at `main`'s commit on `rand` 0.10 and `sha2` 0.11, where release 0.12.1 doubles 41 crates and holds RUSTSEC-2026-0387
+age = { git = "https://github.com/str4d/rage", rev = "eaa85530ba78734924ccf41b16dd55daa29b7cfd", default-features = false }  # Each object of the bucket form sealed to the root key's X25519 recipient, at `main`'s commit on `rand` 0.10 and `sha2` 0.11, where release 0.12.1 doubles 41 crates and holds RUSTSEC-2026-0387
 
 # --- [MANIFESTS]
 
-cargo-util-schemas = { version = "0.15.0", default-features = false } # Cargo's own schema of `Cargo.toml` and `Cargo.lock`, so a Rust closure is the members and edges Cargo resolved
-nodejs-semver = { version = "7.0.0", default-features = false, features = ["serde"] } # `engines.node` of a `package.json` as npm reads a range, and the version of each pin it admits
-serde-saphyr = { version = "3.0.0-rc.1", default-features = false, features = ["deserialize"] } # `pnpm-lock.yaml` and its two documents, decoded into the importers it links
-toml         = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] } # Cargo manifests and lockfiles, and `uv`'s pylock export, decoded through serde
+cargo-util-schemas = { version = "0.15.0", default-features = false }  # Cargo's own schema of `Cargo.toml` and `Cargo.lock`, so a Rust closure is the members and edges Cargo resolved
+nodejs-semver = { version = "7.0.0", default-features = false, features = ["serde"] }  # `engines.node` of a `package.json` as npm reads a range, and the version of each pin it admits
+serde-saphyr = { version = "3.0.0-rc.1", default-features = false, features = ["deserialize"] }  # `pnpm-lock.yaml` and its two documents, decoded into the importers it links
+toml = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] }  # Cargo manifests and lockfiles, and `uv`'s pylock export, decoded through serde
 
 # --- [HASH]
 
-hex         = { version = "0.4.3", default-features = false, features = ["alloc"] } # Lowercase hex text of a config hash
-hmac-sha256 = { version = "1.1.15", default-features = false }                    # SHA-256 of those bytes with no dependency, where `sha2`'s `crypto-common` takes the `getrandom` feature `russh`'s curves turn on
-serde_jcs   = { version = "0.4.0", default-features = false }                     # RFC 8785 bytes of a create body, refusing an integer a double changes
+hex = { version = "0.4.3", default-features = false, features = ["alloc"] }  # Lowercase hex text of a config hash
+hmac-sha256 = { version = "1.1.15", default-features = false }  # SHA-256 of those bytes with no dependency, where `sha2`'s `crypto-common` takes the `getrandom` feature `russh`'s curves turn on
+serde_jcs = { version = "0.4.0", default-features = false }  # RFC 8785 bytes of a create body, refusing an integer a double changes
 
 # --- [PROPERTY_LISTS]
 
-quick-xml = { version = "0.42.0", default-features = false } # Property lists of launchd through its writer and its escaping of text, as `plutil` writes them, and the limit a list holds through its reader, in place of `plist`, which requires `time`
+quick-xml = { version = "0.42.0", default-features = false }  # Property lists of launchd through its writer and its escaping of text, as `plutil` writes them, and the limit a list holds through its reader, in place of `plist`, which requires `time`
 
 # --- [ASYNC]
 
 futures = { version = "0.3.34", default-features = false }  # Combinators over the streams a Docker call answers
-tokio      = { version = "1.54.1", default-features = false }                      # Runtime of every call that waits on a machine
-tokio-util = { version = "0.7.20", default-features = false, features = ["codec"] } # Lines of the session process's socket, each one JSON-RPC message under a limit
+tokio = { version = "1.54.1", default-features = false }  # Runtime of every call that waits on a machine
+tokio-util = { version = "0.7.20", default-features = false, features = ["codec"] }  # Lines of the session process's socket, each one JSON-RPC message under a limit
 
 # --- [SESSION]
 
-jsonrpsee-types = { version = "0.26.2", default-features = false }                   # JSON-RPC 2.0 requests, answers, and error codes of the session process
-sysinfo         = { version = "0.40.4", default-features = false, features = ["system"] } # The parent and start time of a process, which a session label hashes
+jsonrpsee-types = { version = "0.26.2", default-features = false }  # JSON-RPC 2.0 requests, answers, and error codes of the session process
+sysinfo = { version = "0.40.4", default-features = false, features = ["system"] }  # The parent and start time of a process, which a session label hashes
 
 # --- [EVENTS]
 
-tracing            = { version = "0.1.44", default-features = false }                                   # Events of the engine's commands and drivers, each with its level and fields
-tracing-subscriber = { version = "0.3.23", default-features = false, features = ["env-filter", "fmt"] } # Events written to stderr past the level of `-v` and `-q`, or the directives of `ZIRBANA_LOG`
+tracing = { version = "0.1.44", default-features = false }  # Events of the engine's commands and drivers, each with its level and fields
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["env-filter", "fmt"] }  # Events written to stderr past the level of `-v` and `-q`, or the directives of `ZIRBANA_LOG`
 
 # --- [VERSIONS]
 
-semver = { version = "1.0.28", default-features = false } # Order of Docker's releases, so a machine's newer release stays where the baseline installs an older one at its pin, and .NET SDK versions as hostfxr parses them
+semver = { version = "1.0.28", default-features = false }  # Order of Docker's releases, so a machine's newer release stays where the baseline installs an older one at its pin, and .NET SDK versions as hostfxr parses them
 
 # --- [SHELL]
-shlex = { version = "2.0.1", default-features = false, features = ["std"] } # Words quoted for a POSIX shell, the line `sg -c` hands to `/bin/sh -c`
+shlex = { version = "2.0.1", default-features = false, features = ["std"] }  # Words quoted for a POSIX shell, the line `sg -c` hands to `/bin/sh -c`
 
 # --- [TESTING]
 
-insta  = { version = "1.49.0", default-features = false, features = ["json"] } # The metrics and each text the engine renders, as snapshots a person accepts
-proptest = { version = "1.12.0", default-features = false, features = ["std"] } # Generated cases of a rule that holds for every value
-rstest = { version = "0.29.0", default-features = false }                      # Cases of one behavior as rows, each a test of its own
-tempfile = { version = "3.27.0", default-features = false } # Temporary folders, removed when dropped: a test's, and the folder each definition run writes its document into
+insta = { version = "1.49.0", default-features = false, features = ["json"] }  # The metrics and each text the engine renders, as snapshots a person accepts
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }  # Generated cases of a rule that holds for every value
+rstest = { version = "0.29.0", default-features = false }  # Cases of one behavior as rows, each a test of its own
+tempfile = { version = "3.27.0", default-features = false }  # Temporary folders, removed when dropped: a test's, and the folder each definition run writes its document into
 
 # --- [PATCHES] --------------------------------------------------------------------------
 # `sqlx` at the commit that holds one `hashbrown` and builds on every target, until the first release past 0.9.1, before a first publish.
 
-[patch.crates-io]
-sqlx          = { git = "https://github.com/launchbadge/sqlx", rev = "c7f014b897" }
-sqlx-core     = { git = "https://github.com/launchbadge/sqlx", rev = "c7f014b897" }
-sqlx-postgres = { git = "https://github.com/launchbadge/sqlx", rev = "c7f014b897" }
-
-# --- [LINTS] ----------------------------------------------------------------------------
-
-# --- [RUST]
-
-[workspace.lints.rust]
-ambiguous_negative_literals   = "deny"                                                             # `-1.abs()` negating method result in place of literal
-closure_returning_async_block = "deny"                                                             # Closures returning `async` block, async closure is the direct form
-dead_code_pub_in_binary       = "deny"                                                             # `pub` items of binary crates nothing reads, removals delete every mention
-deprecated_in_future          = "deny"                                                             # Items marked deprecated from future release
-deref_into_dyn_supertrait     = "deny"                                                             # `Deref` impls from `dyn` subtrait to supertrait object, trait upcasting shadows each
-impl_trait_redundant_captures = "deny"                                                             # `use<..>` listing every in-scope parameter, edition 2024 `impl Trait` captures each by default
-let_underscore_drop           = "deny"                                                             # `let _ =` dropping values with destructors at once, acquisition and release pair in one resource scope
-macro_use_extern_crate        = "deny"                                                             # `#[macro_use] extern crate`, `use` paths import each macro from its owner
-missing_debug_implementations = "deny"                                                             # Public types without `Debug`, boundary tracing records values with `?`
-non_ascii_idents              = "deny"                                                             # Non-ASCII identifiers
-redundant_imports             = "deny"                                                             # Imports that prelude or earlier `use` items provide
-redundant_lifetimes           = "deny"                                                             # Lifetime parameters that bounds make equal to another named lifetime
-rust_2018_idioms              = { level = "deny", priority = -1 }                                  # Hidden path lifetimes, inferable outlives bounds, and unused `extern crate` items
-single_use_lifetimes          = "deny"                                                             # Named lifetimes used once, `'_` states lifetime no second position shares
-unexpected_cfgs               = { level = "deny", check-cfg = ["cfg(dylint_lib, values(any()))"] } # `cfg` names and values no build states, Dylint's `dylint_lib` declared as its documented `cfg_attr` key
-unnameable_types              = "deny"                                                             # Types and traits public signatures expose but consumers cannot name
-unreachable_pub               = "deny"                                                             # `pub` items unreachable from the crate root, visibility states the reach consumers have
-unsafe_code                   = "deny"                                                             # Unsafe code and unsafe attributes, each FFI member an `-Aunsafe_code` profile `rustflags` row naming its foreign call
-unused_import_braces          = "deny"                                                             # `use a::{b}` braces around one import, code keeps the direct form
-unused_lifetimes              = "deny"                                                             # Lifetime parameters nothing reads, removals delete every mention
-unused_macro_rules            = "deny"                                                             # `macro_rules!` rules nothing invokes, removals delete every mention
-unused_qualifications         = "deny"                                                             # Qualified paths to names in scope, code calls owning APIs directly
-warnings                      = { level = "deny", priority = -1 }                                  # Every lint rustc reports at warn by default, no finding passes as a warning
-
-# --- [GROUPS]
-
-[workspace.lints.clippy]
-all      = { level = "deny", priority = -1 } # Default style, complexity, performance, suspicious, and correctness groups, every finding fails `check`
-cargo    = { level = "deny", priority = -1 } # Missing package metadata, negative or redundant feature names, and wildcard requirements
-nursery  = { level = "deny", priority = -1 } # Lints under development, code smells are fixed as found
-pedantic = { level = "deny", priority = -1 } # Strict lints with occasional false positives, code smells are fixed as found
-
-# --- [PARTIALITY]
-
-exit                          = "deny" # `process::exit` outside `main`, boundary translates results into exit codes
-expect_used                   = "deny" # `expect` on `Option` and `Result`, consumers compose without unwrapping
-indexing_slicing              = "deny" # `slice[i]` and `slice[a..b]` panicking out of bounds, `get` returns absence
-infinite_loop                 = "deny" # Endless loops in functions not returning `!`, signatures state divergence
-missing_assert_message        = "deny" # Assertions without message outside test code, each failure names its broken invariant
-multiple_unsafe_ops_per_block = "deny" # Unsafe operations sharing one `unsafe` block in a crate allowing `unsafe_code`, each operation states its own invariant
-panic                         = "deny" # `panic!` calls, expected failures use the result type
-todo                          = "deny" # `todo!` placeholders, work runs to completion
-undocumented_unsafe_blocks    = "deny" # `unsafe` blocks without a `// SAFETY:` comment in a crate allowing `unsafe_code`
-unnecessary_safety_comment    = "deny" # `// SAFETY:` comments on safe code, each one stands over an `unsafe` block
-unimplemented                 = "deny" # `unimplemented!` placeholders, work runs to completion
-unreachable                   = "deny" # `unreachable!` calls, invalid states stay unrepresentable at construction
-unwrap_used                   = "deny" # `unwrap` on `Option` and `Result`, consumers compose without unwrapping
-
-# --- [OUTPUT]
-
-dbg_macro      = "deny" # `dbg!` calls, telemetry goes through tracing at boundaries
-pointer_format = "deny" # `{:p}` and `Debug` output holding raw or function pointers, addresses vary per run and expose memory layout
-print_stderr   = "deny" # `eprint!` and `eprintln!`, domain functions write only their return value
-print_stdout   = "deny" # `print!` and `println!`, domain functions write only their return value
-use_debug      = "deny" # `{:?}` in format strings, text people read renders through `Display`
-
-# --- [ATTRIBUTES]
-
-allow_attributes                   = "deny" # `#[allow]` on lints, `#[expect]` reports once the suppressed lint stops firing
-allow_attributes_without_reason    = "deny" # `#[expect]` and `#[allow]` without `reason`, each suppression names the fact excusing it
-cfg_not_test                       = "deny" # `#[cfg(not(test))]` code, tests run what product runs
-deprecated_attributes_without_note = "deny" # `#[deprecated]` without `note`, each deprecation names its replacement
-redundant_test_prefix              = "deny" # `test_` prefixes on `#[test]` functions, each fact is stated once
-
-# --- [RESULTS]
-
-assertions_on_result_states = "deny" # `assert!(r.is_ok())` and `assert!(r.is_err())`, failures print no `Result` contents
-let_underscore_must_use     = "deny" # `let _ =` on must-use values, control flow matches every result case
-let_underscore_untyped      = "deny" # `let _ =` without type, each discard names dropped type
-try_err                     = "deny" # `Err(x)?` in place of `return Err(x)` outside `try` blocks, `?` marks a call that can fail
-unused_result_ok            = "deny" # `.ok()` calls discarding `Result`, control flow matches every result case
-
-# --- [EXPRESSIONS]
-
-deref_by_slicing                     = "deny" # `&v[..]` full-range slices, deref is the direct form
-if_then_some_else_none               = "deny" # `if` choosing `Some` or `None`, `bool::then` states it as one expression
-iter_over_hash_type                  = "deny" # `for` loops over `HashMap` or `HashSet`, result order stays deterministic
-map_with_unused_argument_over_ranges = "deny" # `(0..n).map(|_| x)`, `repeat_n` states count directly
-mixed_read_write_in_expression       = "deny" # Reads and writes of one variable ordered by operand evaluation order
-pathbuf_init_then_push               = "deny" # `PathBuf` creation followed by `push`, paths build in one expression
-redundant_type_annotations           = "deny" # Annotations restating initializer's type, inferred types stand
-semicolon_outside_block              = "deny" # `{ f(); }` block statements, `{ f() };` is the direct form
-verbose_file_reads                   = "deny" # `File::open` then `read_to_end` or `read_to_string`, `fs::read` and `fs::read_to_string` state the read directly
-
-# --- [PATTERNS]
-
-ref_patterns             = "deny" # `ref` bindings, matching on borrowed scrutinee is the direct form
-unnecessary_rest_pattern = "deny" # `..` capturing no field, patterns state exactly fields they bind
-
-# --- [NUMERICS]
-
-float_cmp_const            = "deny" # `==` and `!=` against nonzero float constants, comparisons state their tolerance
-host_endian_bytes          = "deny" # `to_ne_bytes` and `from_ne_bytes`, encodings name their endianness
-lossy_float_literal        = "deny" # Whole-number float literals their type cannot hold exactly
-modulo_arithmetic          = "deny" # `%` over signed or float operands taking dividend's sign, `rem_euclid` states sign rule
-non_zero_suggestions       = "deny" # `NonZero` values widened through plain integer, `NonZero::from` keeps invariant
-precedence_bits            = "deny" # Shifts mixed with `&`, `|`, or `^` without parentheses
-suspicious_xor_used_as_pow = "deny" # `2 ^ 8` read as power, `pow` states exponentiation
-unseparated_literal_suffix = "deny" # `1u32` suffixes, `1_u32` is the one spelling Clippy's suggestions write
-
-# --- [CASTS]
-
-as_pointer_underscore  = "deny" # `ptr as *const _` casts, the cast names the pointee it produces
-as_underscore          = "deny" # `x as _` casts, the cast names the type it produces
-fn_to_numeric_cast_any = "deny" # Function items cast to integers, an address varies per build and states no value
-
-# --- [STRINGS]
-
-needless_raw_strings = "deny" # `r"..."` literals with nothing to escape, code keeps the direct form
-str_to_string        = "deny" # `str::to_string` calls, `to_owned` names conversion directly
-string_add           = "deny" # `String + &str`, asymmetric `Add` that `push_str` replaces
-string_lit_chars_any = "deny" # `"abc".chars().any(..)` membership tests, `matches!` states set directly
-string_slice         = "deny" # `&text[a..b]` byte-index slices panicking off a char boundary, `str::get` returns absence
-
-# --- [OWNERSHIP]
-
-clone_on_ref_ptr = "deny" # `.clone()` on `Rc`, `Arc`, and `Weak`, `Arc::clone(&x)` names the shared handle it copies
-empty_drop       = "deny" # Empty `Drop` impls, removals delete every mention
-mem_forget       = "deny" # `mem::forget` on values with destructors, release runs on every path
-rc_buffer        = "deny" # `Rc` or `Arc` over growable buffers, shared values publish as immutable `str` or slices
-rc_mutex         = "deny" # `Rc<Mutex<_>>`, a value one thread owns takes `RefCell`
-
-# --- [CONCURRENCY]
-
-mutex_atomic  = "deny" # `Mutex<bool>` and `Mutex<pointer>`, an atomic holds a lone flag or pointer
-mutex_integer = "deny" # `Mutex<integer>`, an atomic holds a lone counter
-
-# --- [DECLARATIONS]
-
-empty_enum_variants_with_brackets = "deny" # `Variant()` and `Variant {}` with no fields, `Variant` is the direct form
-empty_structs_with_brackets       = "deny" # `struct S {}` and `struct S();`, `struct S;` is the direct form
-inline_trait_bounds               = "deny" # Bounds inside function `<..>`, every bound sits in `where` clause
-multiple_inherent_impl            = "deny" # Inherent `impl` blocks split across crate, members stay in their type's section
-same_name_method                  = "deny" # Inherent methods sharing trait method names, each call site names one member
-
-# --- [VISIBILITY]
-
-partial_pub_fields    = "deny" # Structs mixing public and private fields, types are plain data or guard their invariant whole
-pub_without_shorthand = "deny" # `pub(in super)` visibility paths, `pub(super)` is the direct form
-
-# --- [MODULES]
-
-alloc_instead_of_core    = "deny" # Paths through `alloc` to items `core` owns, `core` names owner
-std_instead_of_core      = "deny" # Paths through `std` to items `core` owns, `core` names owner
-inline_modules           = "deny" # Inline `mod` blocks outside tests, each module takes its own file
-mod_module_files         = "deny" # `mod.rs` files, each module file takes its module's name
-unnecessary_self_imports = "deny" # `use m::{self}` imports, code keeps the direct form
-unused_trait_names       = "deny" # `use Trait` imported for its methods alone, `as _` states import serves method resolution
-
-# --- [NAMING]
-
-error_impl_error           = "deny" # Error types named `Error`, each names raising package
-min_ident_chars            = "deny" # Single-character identifiers, every binding names what it holds
-module_name_repetitions    = "deny" # Item names repeating their module's name, paths state module once
-renamed_function_params    = "deny" # Trait impls renaming trait parameters, trait owns each parameter name
-shadow_unrelated           = "deny" # Bindings reusing a name for an unrelated value, each name states one value
-single_char_lifetime_names = "deny" # Single-character lifetime names, each lifetime names its purpose
-
-# --- [ALLOWED]
-
-future_not_send             = "allow" # Demands `Sync` on generic parameters an async fn borrows, return-type notation binds `Send` at spawning use site
-manual_assert               = "allow" # Rewrites flagged `panic!` calls into run-time assertions, expected failures use the result type
-missing_errors_doc          = "allow" # Names and types state each contract in place of doc comments
-missing_panics_doc          = "allow" # Names and types state each contract in place of doc comments
-multiple_crate_versions     = "allow" # Resolves the whole dependency graph once per crate checked, for splits upstream releases own
-option_if_let_else          = "allow" # Rewrites `match` and `if let` over `Option` into `map_or` or `map_or_else`, control flow selects by pattern matching result cases
-redundant_field_names       = "allow" # Flags `field: field` literals, rustfmt `use_field_init_shorthand` rewrites each
-redundant_pub_crate         = "allow" # Demands `pub` on items in private modules where rustc `unreachable_pub` demands `pub(crate)`
-significant_drop_tightening = "allow" # Demands `drop` of lock guards before scope end, acquisition and release pair in one resource scope
-too_many_lines              = "allow" # Caps functions at 100 lines, data dependency decides composition in place of line count
-type_complexity             = "allow" # Scores nested generic types and asks for an alias or struct naming one instantiation, a signature states its type in place
-
-# --- [CARGO]
-
 [workspace.lints.cargo]
-default                 = { level = "deny", priority = -1 } # Correctness, suspicious, and style lints Cargo warns on by default, an unused `[workspace.dependencies]` row among them, every finding fails check
-pedantic                = { level = "deny", priority = -1 } # Binary names off kebab case and `readme` keys restating inferred file, each fact is stated once
-non_kebab_case_features = "deny"                            # Feature names off kebab case, one spelling beside kebab-case package and binary names
-non_kebab_case_packages = "deny"                            # Package names off kebab case, package and installed binary share one spelling
+default = { level = "deny", priority = -1 }  # Correctness, suspicious, and style lints Cargo warns on by default, an unused `[workspace.dependencies]` row among them, every finding fails check
+non_kebab_case_features = "deny"  # Feature names off kebab case, one spelling beside kebab-case package and binary names
+non_kebab_case_packages = "deny"  # Package names off kebab case, package and installed binary share one spelling
+pedantic = { level = "deny", priority = -1 }  # Binary names off kebab case and `readme` keys restating inferred file, each fact is stated once
 
 # --- [RUSTDOC]
 
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }  # Default style, complexity, performance, suspicious, and correctness groups, every finding fails `check`
+cargo = { level = "deny", priority = -1 }  # Missing package metadata, negative or redundant feature names, and wildcard requirements
+nursery = { level = "deny", priority = -1 }  # Lints under development, code smells are fixed as found
+pedantic = { level = "deny", priority = -1 }  # Strict lints with occasional false positives, code smells are fixed as found
+
+# --- [PARTIALITY]
+
+exit = "deny"  # `process::exit` outside `main`, boundary translates results into exit codes
+expect_used = "deny"  # `expect` on `Option` and `Result`, consumers compose without unwrapping
+indexing_slicing = "deny"  # `slice[i]` and `slice[a..b]` panicking out of bounds, `get` returns absence
+infinite_loop = "deny"  # Endless loops in functions not returning `!`, signatures state divergence
+missing_assert_message = "deny"  # Assertions without message outside test code, each failure names its broken invariant
+multiple_unsafe_ops_per_block = "deny"  # Unsafe operations sharing one `unsafe` block in a crate allowing `unsafe_code`, each operation states its own invariant
+panic = "deny"  # `panic!` calls, expected failures use the result type
+todo = "deny"  # `todo!` placeholders, work runs to completion
+undocumented_unsafe_blocks = "deny"  # `unsafe` blocks without a `// SAFETY:` comment in a crate allowing `unsafe_code`
+unimplemented = "deny"  # `unimplemented!` placeholders, work runs to completion
+unnecessary_safety_comment = "deny"  # `// SAFETY:` comments on safe code, each one stands over an `unsafe` block
+unreachable = "deny"  # `unreachable!` calls, invalid states stay unrepresentable at construction
+unwrap_used = "deny"  # `unwrap` on `Option` and `Result`, consumers compose without unwrapping
+
+# --- [OUTPUT]
+
+dbg_macro = "deny"  # `dbg!` calls, telemetry goes through tracing at boundaries
+pointer_format = "deny"  # `{:p}` and `Debug` output holding raw or function pointers, addresses vary per run and expose memory layout
+print_stderr = "deny"  # `eprint!` and `eprintln!`, domain functions write only their return value
+print_stdout = "deny"  # `print!` and `println!`, domain functions write only their return value
+use_debug = "deny"  # `{:?}` in format strings, text people read renders through `Display`
+
+# --- [ATTRIBUTES]
+
+allow_attributes = "deny"  # `#[allow]` on lints, `#[expect]` reports once the suppressed lint stops firing
+allow_attributes_without_reason = "deny"  # `#[expect]` and `#[allow]` without `reason`, each suppression names the fact excusing it
+cfg_not_test = "deny"  # `#[cfg(not(test))]` code, tests run what product runs
+deprecated_attributes_without_note = "deny"  # `#[deprecated]` without `note`, each deprecation names its replacement
+redundant_test_prefix = "deny"  # `test_` prefixes on `#[test]` functions, each fact is stated once
+
+# --- [RESULTS]
+
+assertions_on_result_states = "deny"  # `assert!(r.is_ok())` and `assert!(r.is_err())`, failures print no `Result` contents
+let_underscore_must_use = "deny"  # `let _ =` on must-use values, control flow matches every result case
+let_underscore_untyped = "deny"  # `let _ =` without type, each discard names dropped type
+try_err = "deny"  # `Err(x)?` in place of `return Err(x)` outside `try` blocks, `?` marks a call that can fail
+unused_result_ok = "deny"  # `.ok()` calls discarding `Result`, control flow matches every result case
+
+# --- [EXPRESSIONS]
+
+deref_by_slicing = "deny"  # `&v[..]` full-range slices, deref is the direct form
+if_then_some_else_none = "deny"  # `if` choosing `Some` or `None`, `bool::then` states it as one expression
+iter_over_hash_type = "deny"  # `for` loops over `HashMap` or `HashSet`, result order stays deterministic
+map_with_unused_argument_over_ranges = "deny"  # `(0..n).map(|_| x)`, `repeat_n` states count directly
+mixed_read_write_in_expression = "deny"  # Reads and writes of one variable ordered by operand evaluation order
+pathbuf_init_then_push = "deny"  # `PathBuf` creation followed by `push`, paths build in one expression
+redundant_type_annotations = "deny"  # Annotations restating initializer's type, inferred types stand
+semicolon_outside_block = "deny"  # `{ f(); }` block statements, `{ f() };` is the direct form
+verbose_file_reads = "deny"  # `File::open` then `read_to_end` or `read_to_string`, `fs::read` and `fs::read_to_string` state the read directly
+
+# --- [PATTERNS]
+
+ref_patterns = "deny"  # `ref` bindings, matching on borrowed scrutinee is the direct form
+unnecessary_rest_pattern = "deny"  # `..` capturing no field, patterns state exactly fields they bind
+
+# --- [NUMERICS]
+
+float_cmp_const = "deny"  # `==` and `!=` against nonzero float constants, comparisons state their tolerance
+host_endian_bytes = "deny"  # `to_ne_bytes` and `from_ne_bytes`, encodings name their endianness
+lossy_float_literal = "deny"  # Whole-number float literals their type cannot hold exactly
+modulo_arithmetic = "deny"  # `%` over signed or float operands taking dividend's sign, `rem_euclid` states sign rule
+non_zero_suggestions = "deny"  # `NonZero` values widened through plain integer, `NonZero::from` keeps invariant
+precedence_bits = "deny"  # Shifts mixed with `&`, `|`, or `^` without parentheses
+suspicious_xor_used_as_pow = "deny"  # `2 ^ 8` read as power, `pow` states exponentiation
+unseparated_literal_suffix = "deny"  # `1u32` suffixes, `1_u32` is the one spelling Clippy's suggestions write
+
+# --- [CASTS]
+
+as_pointer_underscore = "deny"  # `ptr as *const _` casts, the cast names the pointee it produces
+as_underscore = "deny"  # `x as _` casts, the cast names the type it produces
+fn_to_numeric_cast_any = "deny"  # Function items cast to integers, an address varies per build and states no value
+
+# --- [STRINGS]
+
+needless_raw_strings = "deny"  # `r"..."` literals with nothing to escape, code keeps the direct form
+str_to_string = "deny"  # `str::to_string` calls, `to_owned` names conversion directly
+string_add = "deny"  # `String + &str`, asymmetric `Add` that `push_str` replaces
+string_lit_chars_any = "deny"  # `"abc".chars().any(..)` membership tests, `matches!` states set directly
+string_slice = "deny"  # `&text[a..b]` byte-index slices panicking off a char boundary, `str::get` returns absence
+
+# --- [OWNERSHIP]
+
+clone_on_ref_ptr = "deny"  # `.clone()` on `Rc`, `Arc`, and `Weak`, `Arc::clone(&x)` names the shared handle it copies
+empty_drop = "deny"  # Empty `Drop` impls, removals delete every mention
+mem_forget = "deny"  # `mem::forget` on values with destructors, release runs on every path
+rc_buffer = "deny"  # `Rc` or `Arc` over growable buffers, shared values publish as immutable `str` or slices
+rc_mutex = "deny"  # `Rc<Mutex<_>>`, a value one thread owns takes `RefCell`
+
+# --- [CONCURRENCY]
+
+mutex_atomic = "deny"  # `Mutex<bool>` and `Mutex<pointer>`, an atomic holds a lone flag or pointer
+mutex_integer = "deny"  # `Mutex<integer>`, an atomic holds a lone counter
+
+# --- [DECLARATIONS]
+
+empty_enum_variants_with_brackets = "deny"  # `Variant()` and `Variant {}` with no fields, `Variant` is the direct form
+empty_structs_with_brackets = "deny"  # `struct S {}` and `struct S();`, `struct S;` is the direct form
+inline_trait_bounds = "deny"  # Bounds inside function `<..>`, every bound sits in `where` clause
+multiple_inherent_impl = "deny"  # Inherent `impl` blocks split across crate, members stay in their type's section
+same_name_method = "deny"  # Inherent methods sharing trait method names, each call site names one member
+
+# --- [VISIBILITY]
+
+partial_pub_fields = "deny"  # Structs mixing public and private fields, types are plain data or guard their invariant whole
+pub_without_shorthand = "deny"  # `pub(in super)` visibility paths, `pub(super)` is the direct form
+
+# --- [MODULES]
+
+alloc_instead_of_core = "deny"  # Paths through `alloc` to items `core` owns, `core` names owner
+inline_modules = "deny"  # Inline `mod` blocks outside tests, each module takes its own file
+mod_module_files = "deny"  # `mod.rs` files, each module file takes its module's name
+std_instead_of_core = "deny"  # Paths through `std` to items `core` owns, `core` names owner
+unnecessary_self_imports = "deny"  # `use m::{self}` imports, code keeps the direct form
+unused_trait_names = "deny"  # `use Trait` imported for its methods alone, `as _` states import serves method resolution
+
+# --- [NAMING]
+
+error_impl_error = "deny"  # Error types named `Error`, each names raising package
+min_ident_chars = "deny"  # Single-character identifiers, every binding names what it holds
+module_name_repetitions = "deny"  # Item names repeating their module's name, paths state module once
+renamed_function_params = "deny"  # Trait impls renaming trait parameters, trait owns each parameter name
+shadow_unrelated = "deny"  # Bindings reusing a name for an unrelated value, each name states one value
+single_char_lifetime_names = "deny"  # Single-character lifetime names, each lifetime names its purpose
+
+# --- [ALLOWED]
+
+future_not_send = "allow"  # Demands `Sync` on generic parameters an async fn borrows, return-type notation binds `Send` at spawning use site
+manual_assert = "allow"  # Rewrites flagged `panic!` calls into run-time assertions, expected failures use the result type
+missing_errors_doc = "allow"  # Names and types state each contract in place of doc comments
+missing_panics_doc = "allow"  # Names and types state each contract in place of doc comments
+multiple_crate_versions = "allow"  # Resolves the whole dependency graph once per crate checked, for splits upstream releases own
+option_if_let_else = "allow"  # Rewrites `match` and `if let` over `Option` into `map_or` or `map_or_else`, control flow selects by pattern matching result cases
+redundant_field_names = "allow"  # Flags `field: field` literals, rustfmt `use_field_init_shorthand` rewrites each
+redundant_pub_crate = "allow"  # Demands `pub` on items in private modules where rustc `unreachable_pub` demands `pub(crate)`
+significant_drop_tightening = "allow"  # Demands `drop` of lock guards before scope end, acquisition and release pair in one resource scope
+too_many_lines = "allow"  # Caps functions at 100 lines, data dependency decides composition in place of line count
+type_complexity = "allow"  # Scores nested generic types and asks for an alias or struct naming one instantiation, a signature states its type in place
+
+# --- [CARGO]
+
+[workspace.lints.rust]
+ambiguous_negative_literals = "deny"  # `-1.abs()` negating method result in place of literal
+closure_returning_async_block = "deny"  # Closures returning `async` block, async closure is the direct form
+dead_code_pub_in_binary = "deny"  # `pub` items of binary crates nothing reads, removals delete every mention
+deprecated_in_future = "deny"  # Items marked deprecated from future release
+deref_into_dyn_supertrait = "deny"  # `Deref` impls from `dyn` subtrait to supertrait object, trait upcasting shadows each
+impl_trait_redundant_captures = "deny"  # `use<..>` listing every in-scope parameter, edition 2024 `impl Trait` captures each by default
+let_underscore_drop = "deny"  # `let _ =` dropping values with destructors at once, acquisition and release pair in one resource scope
+macro_use_extern_crate = "deny"  # `#[macro_use] extern crate`, `use` paths import each macro from its owner
+missing_debug_implementations = "deny"  # Public types without `Debug`, boundary tracing records values with `?`
+non_ascii_idents = "deny"  # Non-ASCII identifiers
+redundant_imports = "deny"  # Imports that prelude or earlier `use` items provide
+redundant_lifetimes = "deny"  # Lifetime parameters that bounds make equal to another named lifetime
+rust_2018_idioms = { level = "deny", priority = -1 }  # Hidden path lifetimes, inferable outlives bounds, and unused `extern crate` items
+single_use_lifetimes = "deny"  # Named lifetimes used once, `'_` states lifetime no second position shares
+unexpected_cfgs = { level = "deny", check-cfg = ["cfg(dylint_lib, values(any()))"] }  # `cfg` names and values no build states, Dylint's `dylint_lib` declared as its documented `cfg_attr` key
+unnameable_types = "deny"  # Types and traits public signatures expose but consumers cannot name
+unreachable_pub = "deny"  # `pub` items unreachable from the crate root, visibility states the reach consumers have
+unsafe_code = "deny"  # Unsafe code and unsafe attributes, each FFI member an `-Aunsafe_code` profile `rustflags` row naming its foreign call
+unused_import_braces = "deny"  # `use a::{b}` braces around one import, code keeps the direct form
+unused_lifetimes = "deny"  # Lifetime parameters nothing reads, removals delete every mention
+unused_macro_rules = "deny"  # `macro_rules!` rules nothing invokes, removals delete every mention
+unused_qualifications = "deny"  # Qualified paths to names in scope, code calls owning APIs directly
+warnings = { level = "deny", priority = -1 }  # Every lint rustc reports at warn by default, no finding passes as a warning
+
+# --- [GROUPS]
+
 [workspace.lints.rustdoc]
-all                      = { level = "deny", priority = -1 } # Broken and private intra-doc links, invalid code blocks, HTML, and URLs, every rustdoc finding fails `cargo doc`
-missing_crate_level_docs = "allow"                           # Asks for `//!` docs atop every crate, names and types state each contract in place of doc comments
+all = { level = "deny", priority = -1 }  # Broken and private intra-doc links, invalid code blocks, HTML, and URLs, every rustdoc finding fails `cargo doc`
+missing_crate_level_docs = "allow"  # Asks for `//!` docs atop every crate, names and types state each contract in place of doc comments
 
 # --- [DYLINT]
 
@@ -407,11 +401,20 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
-[profile.release] # Bindings loaded into a consumer's process build here, a panic unwinding into that runtime's own error
+[profile.release]  # Bindings loaded into a consumer's process build here, a panic unwinding into that runtime's own error
+strip = "symbols"
+lto = "fat"
 codegen-units = 1
-lto           = "fat"
-strip         = "symbols"
 
-[profile.dist] # The engine binary each registry package holds
+[profile.dist]  # The engine binary each registry package holds
 inherits = "release"
-panic    = "abort"
+panic = "abort"
+
+[patch.crates-io]
+sqlx = { git = "https://github.com/launchbadge/sqlx", rev = "c7f014b897" }
+sqlx-core = { git = "https://github.com/launchbadge/sqlx", rev = "c7f014b897" }
+sqlx-postgres = { git = "https://github.com/launchbadge/sqlx", rev = "c7f014b897" }
+
+# --- [LINTS] ----------------------------------------------------------------------------
+
+# --- [RUST]

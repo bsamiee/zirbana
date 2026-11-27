@@ -1,6 +1,7 @@
 #![feature(deref_patterns, error_reporter, exit_status_error)]
 
 mod apply_brings_docker_to_local;
+#[cfg(target_os = "macos")]
 mod baseline_converges;
 mod bases_build_an_app;
 mod bucket_lock_refuses_a_second_holder;
@@ -16,8 +17,11 @@ mod plan_reads_the_secret_store;
 mod plan_sees_a_hand_change;
 mod ready_holds_until_the_probe_passes;
 mod registry_reaches_a_machine;
+mod registry_read_answers_a_pull;
 mod session_outlives_its_caller;
+mod signed_pull_reaches_the_daemon;
 mod snapshot_equals_git;
+#[cfg(target_os = "macos")]
 mod ssh_holds_a_bare_machine;
 mod ssh_reaches_docker_on_a_machine;
 mod store_locks_a_unit;

@@ -6,7 +6,7 @@ const one = machine('one', ssh({ host: '10.0.0.1' }));
 const two = machine('two', ssh({ host: 'two.fleet.example', user: 'ops' }));
 const three = machine('three', ssh({ host: '2001:db8::3' }));
 const sessions = instance(cache, 'sessions');
-const search = container('search', { image: '<image>', port: 7700, lifetime: stable() });
+const search = container('search', { image: 'busybox:1.37.0', port: 7700, lifetime: stable() });
 const exporter = daemon('exporter', { command: ['exporter'] });
 
 export default backend('studio', {

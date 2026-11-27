@@ -5,7 +5,8 @@ use std::env;
 use nonempty_collections::NEVec;
 use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 use zirbana_document::{DockerStart, Document};
-use zirbana_drivers::docker::{Docker, DriverError, changed, guest};
+use zirbana_drivers::DriverError;
+use zirbana_drivers::docker::{Docker, changed, guest};
 use zirbana_drivers::supervisor::{self, On};
 use zirbana_executor::{Drivers, carried};
 use zirbana_planner::docker::guest::{Guest, agent, file};
@@ -18,12 +19,15 @@ use zirbana_types::{Name, Os, Scope};
 
 use super::emit::emitted;
 use super::plan::{changes, docker, install, named, needed, steps};
+use super::tend::tended;
 use crate::{EngineError, Host, Operation, SYSTEM, processors, runtime};
 
-struct Here<'apply> {
-    host: &'apply Host,
-    sizes: zirbana_document::Docker,
-    docker: Option<Docker>,
+// --- [MODELS] --------------------------------------------------------------------------
+
+pub(crate) struct Here<'apply> {
+    pub(crate) host: &'apply Host,
+    pub(crate) sizes: zirbana_document::Docker,
+    pub(crate) docker: Option<Docker>,
 }
 
 impl Drivers for Here<'_> {
@@ -41,10 +45,10 @@ impl Drivers for Here<'_> {
 
     async fn copied(&self, version: &str) -> Result<(), EngineError> {
         let copy = kept(Scope::User, &self.host.home.home, Own::Engine { version });
-        Ok(supervisor::placed(On::Here, false, Some(&(copy, env::current_exe()?))).await?)
+        Ok(supervisor::placed(On::Here(SYSTEM), Scope::User, &(copy, env::current_exe()?)).await?)
     }
 
-    async fn supervised(&self, change: &Change) -> Result<(), EngineError> { Ok(supervisor::changed(On::Here, SYSTEM, &self.host.home.home, change).await?) }
+    async fn supervised(&self, change: &Change) -> Result<(), EngineError> { Ok(supervisor::changed(On::Here(SYSTEM), &self.host.home.home, change).await?) }
 
     async fn contained(&self, change: docker::Change) -> Result<(), NEVec<DriverError>> {
         match &self.docker {
@@ -54,12 +58,14 @@ impl Drivers for Here<'_> {
     }
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 pub(crate) async fn guested(document: &Document, host: &Host, needs: bool) -> Result<(Option<Guest>, Vec<String>, Option<fs_err::File>), EngineError> {
     if matches!(SYSTEM, Os::Linux) {
         return Ok((None, Vec::new(), None));
     }
     let here = Here { host, sizes: document.local.docker, docker: None };
-    let lock = guest::locked(&host.home.home).await.map_err(|source| EngineError::Io { operation: Operation::Lock(kept(Scope::User, &host.home.home, Own::GuestLock)), source })?;
+    let lock = guest::locked(&host.home.home).await?;
     let needed = needed(document, host, needs).await?;
     let restarted = match &needed {
         Some(Guest::Made { running: true, edits: Some(_) }) => guest::running(&docker(host).await?).await?,
@@ -81,8 +87,10 @@ pub(crate) fn run(environment: &Name, parallel: Option<NonZero<usize>>, host: &H
     let Resources { containers: resolved, daemons: stated, instances: _ } = resolved(&document, SYSTEM).map_err(|refusals| written.refused(refusals))?;
     let bound = parallel.map_or_else(processors, Ok)?;
     runtime()?.block_on(async {
-        let found = supervisor::found(On::Here, path(SYSTEM), &stated).await?;
+        let found = supervisor::found(On::Here(SYSTEM), path(SYSTEM), &stated).await?;
         let supervised = located(stated, &found).map_err(|refusals| written.refused(refusals))?;
+        let install = install(host).await?;
+        tended(&host.home.home, bound).await;
         let (guest, restarted, _lock) = guested(&document, host, !resolved.is_empty()).await?;
         let reach = match SYSTEM {
             Os::Macos => guest.is_some(),
@@ -90,10 +98,10 @@ pub(crate) fn run(environment: &Name, parallel: Option<NonZero<usize>>, host: &H
         };
         let docker = if reach { Some(docker(host).await?) } else { None };
         let containers = match &docker {
-            Some(docker) => steps(docker, &host.home.home, &document.backend, &resolved, &[], bound).await?,
+            Some(docker) => steps(docker, host, &document.backend, &resolved, &[], bound).await?,
             None => Steps::default(),
         };
-        let (install, daemons) = (install(host).await?, changes(host, &document, environment, &supervised).await?);
+        let daemons = changes(host, &document, environment, &supervised).await?;
         let local = Local { guest, restarted, install, containers, daemons };
         crate::printed("the plan", local.to_string().as_bytes())?;
         let Local { guest: _, restarted: _, install: installing, containers: stepped, daemons: changing } = local;

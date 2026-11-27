@@ -68,6 +68,24 @@ fn backend_name_within_the_rule_is_kept_as_written(#[case] name: &str) -> Result
 #[case::underscore(r#"{"schema":"<version>","backend":"to_ols"}"#, "backend", Rule::Name, "to_ols")]
 #[case::non_ascii(r#"{"schema":"<version>","backend":"töols"}"#, "backend", Rule::Name, "töols")]
 #[case::another_release(r#"{"schema":"9.9.9","backend":"tools"}"#, "schema", Rule::Schema, "9.9.9")]
+#[case::container_image_of_a_capital(
+    r#"{"schema":"<version>","backend":"tools","local":{"containers":[{"id":"container:search","image":"Search:1"}]}}"#,
+    "local.containers[0].image",
+    Rule::Image,
+    "Search:1"
+)]
+#[case::app_image_by_tag(
+    r#"{"schema":"<version>","backend":"tools","apps":[{"id":"app:legacy","source":{"image":{"reference":"legacy:1.4"}}}]}"#,
+    "apps[0].source.image.reference",
+    Rule::Reference,
+    "legacy:1.4"
+)]
+#[case::app_image_that_is_no_reference(
+    r#"{"schema":"<version>","backend":"tools","apps":[{"id":"app:legacy","source":{"image":{"reference":"Legacy@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}}}]}"#,
+    "apps[0].source.image.reference",
+    Rule::Image,
+    "Legacy@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+)]
 fn refused_value_prints_its_path_and_its_refusal(#[case] text: &str, #[case] path: &str, #[case] rule: Rule, #[case] found: &str) {
     let want = format!("{path}: {} at line ", Refusal::Value { rule, found: found.to_owned() });
     let got = &decode(text);

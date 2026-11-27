@@ -215,8 +215,13 @@ where R: CryptoRng {
     Record { instances }
 }
 
-pub fn ported<'wanted>(record: &Record, wanted: impl IntoIterator<Item = (&'wanted Name, NonZero<u16>)>, published: &BTreeSet<NonZero<u16>>) -> io::Result<(Record, BTreeSet<Replaced>)> {
-    let kept = record.instances.values().flat_map(|instance| instance.ports.values().copied()).collect::<BTreeSet<_>>();
+pub fn ported<'wanted>(
+    record: &Record,
+    wanted: impl IntoIterator<Item = (&'wanted Name, NonZero<u16>)>,
+    published: &BTreeSet<NonZero<u16>>,
+    refused: &BTreeSet<NonZero<u16>>,
+) -> io::Result<(Record, BTreeSet<Replaced>)> {
+    let kept = &record.instances.values().flat_map(|instance| instance.ports.values().copied()).collect::<BTreeSet<_>>() | refused;
     let six = |port: NonZero<u16>| -> rustix::io::Result<Option<OwnedFd>> {
         let socket = match socket(AddressFamily::INET6, SocketType::STREAM, None) {
             Err(Errno::AFNOSUPPORT) => return Ok(None),
@@ -247,18 +252,18 @@ pub fn ported<'wanted>(record: &Record, wanted: impl IntoIterator<Item = (&'want
     let wanted = wanted.into_iter().collect::<BTreeSet<_>>();
     let (ported, replaced, _listeners) = wanted.into_iter().try_fold(start, |(mut ported, mut replaced, mut listeners), (instance, port)| {
         let loopback = record.instances.get(instance).and_then(|held| held.ports.get(&port)).copied();
-        let rebound = loopback.filter(|kept_port| !published.contains(kept_port)).map(rebind);
+        let rebound = loopback.filter(|kept_port| !published.contains(kept_port) && !refused.contains(kept_port)).map(rebind);
         let now = match (loopback, rebound) {
-            (Some(was), None) => was,
+            (Some(was), None) if !refused.contains(&was) => was,
             (Some(was), Some(Ok(bound))) => {
                 listeners.push(bound);
                 was
             }
-            (Some(was), Some(Err(taken))) if taken.kind() == io::ErrorKind::AddrInUse => {
+            (Some(_), Some(Err(source))) if source.kind() != io::ErrorKind::AddrInUse => return Err(source),
+            (Some(was), None | Some(Err(io::Error { .. }))) => {
                 replaced.insert(Replaced { instance: instance.clone(), port, was });
                 free(&mut listeners)?
             }
-            (_, Some(Err(source))) => return Err(source),
             (None, _) => free(&mut listeners)?,
         };
         ported.instances.entry(instance.clone()).or_default().ports.insert(port, now);

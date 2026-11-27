@@ -83,6 +83,10 @@ success-output = "immediate"                               # The cases write eac
 test-group     = "image"
 
 [[profile.live.overrides]]
+filter           = "test(/^registry_read_answers_a_pull::a_public_image_at_docker_hub_is_read_anonymously_and_counts_against_no_pull_limit$/)"
+threads-required = "num-test-threads" # The case reads Docker Hub's anonymous pull count before and after its own read, so no other case pulls from Docker Hub between the two
+
+[[profile.live.overrides]]
 filter         = "test(/^plan_reads_the_secret_store::/)"
 success-output = "immediate" # The case writes each plan's status, stdout, and stderr
 

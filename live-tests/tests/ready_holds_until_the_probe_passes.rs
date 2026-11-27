@@ -4,7 +4,7 @@ use core::time::Duration;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 
-use bollard::models::{ContainerCreateBody, HostConfig};
+use bollard::models::{ContainerCreateBody, HostConfig, RestartPolicy, RestartPolicyNameEnum};
 use bollard::query_parameters::{CreateContainerOptions, CreateImageOptions, ListContainersOptions, RemoveContainerOptions};
 use futures::TryStreamExt as _;
 use jiff::Timestamp;
@@ -12,12 +12,12 @@ use nonempty_collections::{IntoNonEmptyIterator as _, NEVec, NonEmptyIterator as
 use rstest::rstest;
 use tokio::time;
 use zirbana_document::{DocumentError, decoded};
-use zirbana_drivers::docker::probe::{Unready, ready};
-use zirbana_drivers::docker::{Docker, DriverError, daemon, reached};
+use zirbana_drivers::docker::{Docker, changed, daemon, reached};
+use zirbana_drivers::{DriverError, Unready};
 use zirbana_planner::PlanError;
-use zirbana_planner::docker::{network, project, wanted};
+use zirbana_planner::docker::{Change, HELPER, Label, Pull, Wanted, images, network, project, wanted};
 use zirbana_resolver::resolved;
-use zirbana_types::Os;
+use zirbana_types::{AuthConfig, Os};
 
 use crate::support::socket;
 
@@ -28,8 +28,7 @@ const PORTS: &str = "alpine/socat@sha256:5aa280c6fc5bee94dbd2bbdf2a58d30f50396ea
 enum Gate {
     Ready,
     Failed(i64),
-    Exited,
-    Unhealthy,
+    Unready(Unready),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -37,6 +36,7 @@ enum Stop {
     Never,
     Before,
     During,
+    Restarts,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -53,6 +53,8 @@ enum Ungated {
     Io(#[from] io::Error),
     #[error("the gate failed more than once: {0:?}")]
     Several(NEVec<DriverError>),
+    #[error("`images` gave no image of `{0}`")]
+    Imageless(oci_spec::distribution::Reference),
 }
 
 async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<(Gate, usize), Ungated> {
@@ -62,8 +64,32 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<
     let document = decoded(document.as_bytes())?;
     let resources = resolved(&document, Os::Linux).map_err(|refusals| io::Error::other(format!("{refusals:?}")))?;
     let [container] = <[_; 1]>::try_from(resources.containers).map_err(|containers| io::Error::other(format!("{} containers where one is declared", containers.len())))?;
-    let wanted = wanted(&project(&document.backend), &container, daemon(docker).await?.gateway, "unread", Timestamp::now(), &[], &BTreeMap::new())?;
-    if let Some(pin) = wanted.helper.as_ref().and_then(|helper| helper.image.clone()) {
+    let unread = Pull::Anonymous { digest: "unread".to_owned() };
+    let answered = images([(&container.image, &unread)], Ok(&AuthConfig::default()))?;
+    let declared = wanted(
+        &project(&document.backend),
+        &container,
+        daemon(docker).await?.gateway,
+        answered.get(&container.image).ok_or_else(|| Ungated::Imageless(container.image.clone()))?,
+        Timestamp::now(),
+        &[],
+        &BTreeMap::new(),
+    )?;
+    let wanted = match stop {
+        Stop::Before => {
+            let never = RestartPolicy { name: Some(RestartPolicyNameEnum::NO), maximum_retry_count: None };
+            let host_config = HostConfig { restart_policy: Some(never), ..declared.body.host_config.clone().unwrap_or_default() };
+            let body = ContainerCreateBody { cmd: Some(vec!["--refused".to_owned()]), host_config: Some(host_config), ..declared.body.clone() };
+            Wanted { body, ..declared }
+        }
+        Stop::Restarts => {
+            let script = "[ -e /tmp/ran ] && exec nc -lk -p 9010 -e true; touch /tmp/ran; sleep 2; exit 1";
+            let entrypoint = Some(["sh", "-c", script].map(str::to_owned).to_vec());
+            Wanted { body: ContainerCreateBody { image: Some(PORTS.to_owned()), entrypoint, cmd: None, ..declared.body.clone() }, ..declared }
+        }
+        Stop::Never | Stop::During => declared,
+    };
+    if let Some(pin) = wanted.gate.as_ref().and_then(|gate| gate.helper.as_ref()).and_then(|helper| helper.image.clone()) {
         docker.create_image(Some(CreateImageOptions { from_image: Some(pin), ..CreateImageOptions::default() }), None, None).try_collect::<Vec<_>>().await?;
     }
     let ports = format!("{backend}-ports");
@@ -77,27 +103,32 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<
         host_config: Some(HostConfig { network_mode: Some(format!("container:{}", wanted.name)), ..HostConfig::default() }),
         ..ContainerCreateBody::default()
     };
+    let held = async |running: bool| loop {
+        match docker.inspect_container(&wanted.name, None).await {
+            Ok(inspected) if !running || inspected.state.as_ref().and_then(|state| state.running) == Some(true) => break Ok::<_, bollard::errors::Error>(()),
+            Ok(_) | Err(bollard::errors::Error::DockerResponseServerError { status_code: 404, message: _ }) => time::sleep(Duration::from_millis(100)).await,
+            Err(error) => break Err(error),
+        }
+    };
+    let serving = async {
+        time::timeout(Duration::from_secs(30), held(!matches!(stop, Stop::Before))).await.map_err(io::Error::from)??;
+        docker.create_container(Some(CreateContainerOptions { name: Some(ports.clone()), ..CreateContainerOptions::default() }), server).await?;
+        if matches!(stop, Stop::Before) {
+            return Ok(());
+        }
+        docker.start_container(&ports, None).await?;
+        if matches!(stop, Stop::During) {
+            time::sleep(Duration::from_secs(2)).await;
+            docker.stop_container(&wanted.name, None).await?;
+        }
+        Ok::<_, Ungated>(())
+    };
     let made = async {
         docker.create_network(network(&project(&document.backend))).await?;
-        docker.create_container(Some(CreateContainerOptions { name: Some(wanted.name.clone()), ..CreateContainerOptions::default() }), wanted.body.clone()).await?;
-        docker.start_container(&wanted.name, None).await?;
-        docker.create_container(Some(CreateContainerOptions { name: Some(ports.clone()), ..CreateContainerOptions::default() }), server).await?;
-        docker.start_container(&ports, None).await?;
-        let stopped = || docker.stop_container(&wanted.name, None);
-        if matches!(stop, Stop::Before) {
-            stopped().await?;
-        }
-        let stopping = async {
-            if matches!(stop, Stop::During) {
-                time::sleep(Duration::from_secs(2)).await;
-                stopped().await?;
-            }
-            Ok::<_, bollard::errors::Error>(())
-        };
-        let (gate, halted) = tokio::join!(ready(docker, &wanted), stopping);
-        halted?;
+        let (gate, listening) = tokio::join!(Box::pin(changed(docker, Change::Create(wanted.clone()))), serving);
+        listening?;
         let namespace = format!("container:{}", docker.inspect_container(&wanted.name, None).await?.id.ok_or_else(|| io::Error::other("Docker named no id"))?);
-        let probes = HashMap::from([("label".to_owned(), vec!["zirbana.project=probe".to_owned()])]);
+        let probes = HashMap::from([("label".to_owned(), vec![format!("{}={HELPER}", Label::Project)])]);
         let helpers = docker.list_containers(Some(ListContainersOptions { all: true, filters: Some(probes), ..ListContainersOptions::default() })).await?;
         let left = helpers.iter().filter(|helper| helper.host_config.as_ref().and_then(|host| host.network_mode.as_deref()) == Some(namespace.as_str())).count();
         Ok::<_, Ungated>((gate, left))
@@ -114,32 +145,11 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<
         Err(failures) if failures.len() > NonZero::<usize>::MIN => return Err(Ungated::Several(failures)),
         Err(failures) => failures.into_nonempty_iter().next().0,
     };
-    match failure {
-        DriverError::Unready { name: _, reason: Unready::Failed { code } } => Ok((Gate::Failed(code), left)),
-        DriverError::Unready { name: _, reason: Unready::Exited } => Ok((Gate::Exited, left)),
-        DriverError::Unready { name: _, reason: Unready::Unhealthy } => Ok((Gate::Unhealthy, left)),
-        error @ (DriverError::Outdated { message: _ }
-        | DriverError::Moved { image: _, digest: _ }
-        | DriverError::Unreproduced { built: _, pinned: _ }
-        | DriverError::Registry { image: _, source: _ }
-        | DriverError::Unanswered { subject: _ }
-        | DriverError::Record { file: _, source: _ }
-        | DriverError::Plan(_)
-        | DriverError::Fetch(_)
-        | DriverError::Ended { command: _, status: _ }
-        | DriverError::Unreached { socket: _, source: _ }
-        | DriverError::Stopped { socket: _ }
-        | DriverError::Refused { socket: _, source: _ }
-        | DriverError::Bridgeless
-        | DriverError::Gateway(_)
-        | DriverError::Nameless { uid: _ }
-        | DriverError::Evaluated { image: _, command: _, code: _, said: _ }
-        | DriverError::Io(_)
-        | DriverError::Machine(_)
-        | DriverError::Built { name: _, source: _ }
-        | DriverError::Connection(_)
-        | DriverError::Docker(_)) => Err(error.into()),
+    if let DriverError::Probed { name: _, code } = failure {
+        return Ok((Gate::Failed(code), left));
     }
+    let DriverError::Unready { name: _, reason } = failure else { return Err(failure.into()) };
+    Ok((Gate::Unready(reason), left))
 }
 
 #[rstest]
@@ -152,11 +162,12 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<
 #[case::http_refused("ready-http-refused", r#"{"http":":9009/health","within":"3s"}"#, Stop::Never, Gate::Failed(7))]
 #[case::http_unavailable("ready-http-unavailable", r#"{"http":":9005/health","within":"3s"}"#, Stop::Never, Gate::Failed(22))]
 #[case::http_unanswered("ready-http-unanswered", r#"{"http":":9002/health","within":"3s"}"#, Stop::Never, Gate::Failed(56))]
-#[case::probed_stopped_first("ready-probed-stopped", r#"{"tcp":80,"within":"10s"}"#, Stop::Before, Gate::Exited)]
-#[case::probed_exits("ready-probed-exits", r#"{"tcp":9009,"within":"60s"}"#, Stop::During, Gate::Exited)]
+#[case::probed_stopped_first("ready-probed-stopped", r#"{"tcp":80,"within":"10s"}"#, Stop::Before, Gate::Unready(Unready::Exited))]
+#[case::probed_restarts("ready-probed-restarts", r#"{"tcp":9010,"within":"20s"}"#, Stop::Restarts, Gate::Ready)]
+#[case::probed_exits("ready-probed-exits", r#"{"tcp":9009,"within":"60s"}"#, Stop::During, Gate::Unready(Unready::Exited))]
 #[case::exec_healthy("ready-exec-healthy", r#"{"exec":["/whoami","-h"],"within":"10s"}"#, Stop::Never, Gate::Ready)]
-#[case::exec_unhealthy("ready-exec-unhealthy", r#"{"exec":["/whoami","--refused"],"within":"3s"}"#, Stop::Never, Gate::Unhealthy)]
-#[case::exec_exited("ready-exec-exited", r#"{"exec":["/whoami","-h"],"within":"60s"}"#, Stop::Before, Gate::Exited)]
+#[case::exec_unhealthy("ready-exec-unhealthy", r#"{"exec":["/whoami","--refused"],"within":"3s"}"#, Stop::Never, Gate::Unready(Unready::Unhealthy))]
+#[case::exec_exited("ready-exec-exited", r#"{"exec":["/whoami","-h"],"within":"60s"}"#, Stop::Before, Gate::Unready(Unready::Exited))]
 #[tokio::test]
 async fn a_started_container_is_ready_once_its_probe_passes(#[case] case: &str, #[case] stated: &str, #[case] stop: Stop, #[case] gate: Gate) -> Result<(), Box<dyn Error>> {
     let docker = reached(&socket().await?)?;

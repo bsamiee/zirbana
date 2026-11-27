@@ -11,7 +11,7 @@ use zirbana_planner::docker::{self, Image, Steps, Wanted};
 use zirbana_planner::plan::{Install, Local, Plan, installed, unheld};
 use zirbana_planner::supervisor::{Act, Change};
 use zirbana_resolver::placed;
-use zirbana_types::{Refusal, Scope, Secret, Subject};
+use zirbana_types::{Credential, Refusal, Registry, Scope, Secret, Subject};
 
 use crate::document::decode;
 
@@ -27,11 +27,22 @@ enum Failure {
     Decode(#[from] serde_path_to_error::Error<serde_json::Error>),
     #[error("placement refused the case, first {}", .0.first())]
     Refused(NEVec<Refusal>),
+    #[error(transparent)]
+    Value(#[from] Refusal),
     #[error("the document holds no environment")]
     Absent,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [FIXTURES]
+
+fn signed(reference: &str, host: &str) -> Result<docker::Route, Refusal> {
+    let credential = Credential { user: "Aladdin".to_owned(), token: SecretString::from("open sesame") };
+    Ok(docker::Route::Registry { reference: reference.to_owned(), signer: Some(docker::Signer { host: Registry::try_new(host)?, credential }) })
+}
+
+fn unsigned(reference: String) -> docker::Route { docker::Route::Registry { reference, signer: None } }
 
 // --- [SECRETS]
 
@@ -43,7 +54,7 @@ enum Failure {
 #[case::each_unheld_secret_refused(&[], vec![Secret::Named("ROOT_KEY".to_owned()), Secret::Credential(&[&["API_KEY"], &["CLIENT_ID", "CLIENT_SECRET"]])])]
 fn credential_is_held_where_every_variable_of_one_of_its_sets_is(#[case] held: &[&str], #[case] refused: Vec<Secret>) {
     let wanted = BTreeMap::from([(Secret::Credential(&[&["API_KEY"], &["CLIENT_ID", "CLIENT_SECRET"]]), Subject::Backend), (Secret::Named("ROOT_KEY".to_owned()), Subject::Backend)]);
-    let holding = held.iter().map(|name| ((*name).to_owned(), SecretString::from("held"))).collect::<BTreeMap<_, _>>();
+    let holding = held.iter().map(|name| (*name).to_owned()).collect::<BTreeSet<_>>();
     let want = refused.into_iter().map(|secret| Refusal::Unresolved { subject: Subject::Backend, names: Subject::Secret(secret), within: Box::new(Subject::Local) }).collect();
     assert_eq!(unheld(wanted, &holding, &Subject::Local), NEVec::try_from_vec(want).map_or(Ok(()), Err), "held {held:?}");
 }
@@ -91,13 +102,14 @@ fn guest_line_names_what_the_guest_needs_first(#[case] guest: Guest, #[case] act
 #[test]
 fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Failure> {
     let change = |name: &str, scope, act| Change { name: name.to_owned(), scope, act, upload: None, ready: None };
-    let wanted =
-        |name: &str| Wanted { name: name.to_owned(), body: ContainerCreateBody::default(), started: true, helper: None, uploads: Vec::new(), routes: nev![docker::Route::Registry(String::new())] };
+    let wanted = |name: &str| Wanted { name: name.to_owned(), body: ContainerCreateBody::default(), started: true, gate: None, uploads: Vec::new(), routes: nev![unsigned(String::new())] };
     let member = "sha256:5dc9978190a960d97093daa31428391acc282501de334a24f7b73d58063d901e";
-    let routes = nev![docker::Route::Registry(format!("ghcr.io/bsamiee/zirbana-postgres:19@{member}")), docker::Route::Registry(format!("docker.io/bsamiee/zirbana-postgres:19@{member}"))];
+    let routes = nev![unsigned(format!("ghcr.io/bsamiee/zirbana-postgres:19@{member}")), unsigned(format!("docker.io/bsamiee/zirbana-postgres:19@{member}"))];
+    let app = "sha256:9a8b7c6d5e4f30211f2e3d4c5b6a79880f1e2d3c4b5a69788796a5b4c3d2e1f0";
     let containers = Steps {
         prepared: vec![
             docker::Change::Pull(Image { name: member.to_owned(), digest: member.to_owned(), routes }),
+            docker::Change::Pull(Image { name: "ghcr.io/bsamiee/app:1".to_owned(), digest: app.to_owned(), routes: nev![signed("ghcr.io/bsamiee/app:1", "ghcr.io")?] }),
             docker::Change::CreateNetwork(NetworkCreateRequest { name: "zirbana.tools.local".to_owned(), ..NetworkCreateRequest::default() }),
             docker::Change::CreateVolume { name: "zirbana.tools.local.postgres".to_owned(), body: VolumeCreateRequest::default() },
             docker::Change::Remove { name: "zirbana.tools.local.old".to_owned() },
@@ -124,9 +136,11 @@ fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Failur
     let guest = Guest::Made { running: true, edits: Some(nev![".param.release = \"29.10.1\"".to_owned()]) };
     let restarted = vec!["zirbana.tools.local.cache".to_owned(), "builder".to_owned()];
     let plan = Plan::Local(Local { guest: Some(guest), restarted, install, containers: Some(containers), daemons });
-    let rows = serde_json::to_string_pretty(&plan)?;
+    let (text, rows) = (plan.to_string(), serde_json::to_string_pretty(&plan)?);
+    let shown = [&text, &rows].iter().any(|printed| printed.contains("Aladdin") || printed.contains("open sesame"));
+    assert!(!shown, "a pull signed by `ghcr.io` as `Aladdin` with `open sesame` printed {text}{rows}");
     insta::with_settings!({ prepend_module_to_snapshot => false }, {
-        insta::assert_snapshot!("plan-local", plan.to_string());
+        insta::assert_snapshot!("plan-local", text);
         insta::assert_snapshot!("plan-local-json", rows);
     });
     Ok(())
@@ -149,7 +163,7 @@ fn local_plan_whose_docker_does_not_answer_plans_its_containers_once_it_does() -
 // --- [PLACED]
 
 #[test]
-fn named_environment_prints_where_each_thing_runs_what_each_process_needs_and_each_route() -> Result<(), Failure> {
+fn named_environment_prints_each_image_and_its_signer_where_each_thing_runs_what_each_process_needs_and_each_route() -> Result<(), Failure> {
     let document = decode(&format!(
         r#"{{"schema":"<version>","backend":"studio","network":"tailscale.tailnet","forms":["doppler.project","cloudflare.r2"],
         "apps":[{{"id":"app:portfolio","source":{{"node":{{"folder":"./apps/portfolio"}}}},"needs":{{"db":{{"postgres":{{}}}},"files":{{"bucket":{{}}}}}},
@@ -157,20 +171,28 @@ fn named_environment_prints_where_each_thing_runs_what_each_process_needs_and_ea
         "environments":[{{"id":"environment:production","label":"prod","zone":{{"cloudflare.zone":{{"id":"zone:example.com"}}}},"forms":["cloudflare.r2"],
             "machines":[{{"id":"machine:web","capacity":{{"ssh":{{"host":"203.0.113.7"}}}}}},{{"id":"machine:box","capacity":{{"ssh":{{"host":"203.0.113.8"}}}}}}],
             "instances":[{{"part":"postgres","id":"instance:main"}}],
-            "containers":[{{"id":"container:search","image":"busybox@sha256:{}","port":8080}}],
+            "containers":[{{"id":"container:search","image":"busybox@sha256:{}","port":8080}},{{"id":"container:index","image":"ghcr.io/bsamiee/index:2"}}],
             "routes":[{{"target":"container:search","subdomain":"search"}},{{"target":{{"app":"app:portfolio","process":"web"}},"subdomain":"api","path":"/v1"}}],
             "daemons":[{{"id":"daemon:sync","command":["sync"]}}],
             "place":[{{"thing":{{"app":"app:portfolio","process":"web"}},"on":["machine:web","machine:box"],"replicas":3}},{{"thing":{{"app":"app:portfolio","process":"work"}},"on":"machine:box"}},
-                     {{"thing":"instance:main","on":"machine:box"}},{{"thing":"container:search","on":"machine:box"}},{{"thing":"daemon:sync","on":"machine:web"}}]}}]}}"#,
+                     {{"thing":"instance:main","on":"machine:box"}},{{"thing":"container:search","on":"machine:box"}},{{"thing":"container:index","on":"machine:web"}},
+                     {{"thing":"daemon:sync","on":"machine:web"}}]}}]}}"#,
         "8".repeat(64),
     ))?;
     let environment = document.environments.first().ok_or(Failure::Absent)?;
     let mut placement = placed(&document, environment).map_err(Failure::Refused)?;
     placement.resources.instances.reverse();
-    let plan = Plan::Placed(placement);
-    let rows = serde_json::to_string_pretty(&plan)?;
+    let (busybox, index) = (format!("docker.io/library/busybox@sha256:{}", "8".repeat(64)), "ghcr.io/bsamiee/index:2");
+    let images = vec![
+        Image { name: index.to_owned(), digest: format!("sha256:{}", "9".repeat(64)), routes: nev![signed(index, "ghcr.io")?] },
+        Image { name: busybox.clone(), digest: format!("sha256:{}", "8".repeat(64)), routes: nev![unsigned(busybox)] },
+    ];
+    let plan = Plan::Placed { placement, images };
+    let (text, rows) = (plan.to_string(), serde_json::to_string_pretty(&plan)?);
+    let shown = [&text, &rows].iter().any(|printed| printed.contains("Aladdin") || printed.contains("open sesame"));
+    assert!(!shown, "an image signed by `ghcr.io` as `Aladdin` with `open sesame` printed {text}{rows}");
     insta::with_settings!({ prepend_module_to_snapshot => false }, {
-        insta::assert_snapshot!("plan-placed", plan.to_string());
+        insta::assert_snapshot!("plan-placed", text);
         insta::assert_snapshot!("plan-placed-json", rows);
     });
     Ok(())

@@ -16,8 +16,9 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use sqlx::{Connection as _, PgConnection, PgPool};
 use tokio::process::Command;
 use zirbana_catalog::{Machine, Member, machine, secrets};
-use zirbana_drivers::docker::{Docker, DriverError, changed, daemon, observed, reached};
-use zirbana_drivers::procedure::{Plan, ShareError, carried, planned};
+use zirbana_drivers::DriverError;
+use zirbana_drivers::docker::{Docker, changed, daemon, observed, reached};
+use zirbana_drivers::share::{Steps, carried, planned};
 use zirbana_executor::applied;
 use zirbana_planner::PlanError;
 use zirbana_planner::docker::{Project, network, part, project, published};
@@ -29,8 +30,8 @@ use zirbana_worker::{Disposition, transfer};
 
 #[derive(Debug, thiserror::Error)]
 enum Unstarted {
-    #[error("apply failed: {0:?}")]
-    Applied(NEVec<DriverError>),
+    #[error("drivers failed: {0:?}")]
+    Drivers(NEVec<DriverError>),
     #[error("refused: {0:?}")]
     Refused(NEVec<Refusal>),
     #[error(transparent)]
@@ -41,8 +42,6 @@ enum Unstarted {
     Store(#[from] StoreError),
     #[error(transparent)]
     Driver(#[from] DriverError),
-    #[error(transparent)]
-    Share(#[from] ShareError),
     #[error(transparent)]
     Refusal(#[from] Refusal),
     #[error(transparent)]
@@ -55,6 +54,10 @@ enum Unstarted {
     Io(#[from] io::Error),
 }
 
+impl From<NEVec<DriverError>> for Unstarted {
+    fn from(value: NEVec<DriverError>) -> Self { Self::Drivers(value) }
+}
+
 async fn cleared(docker: &Docker, backend: &Name) -> Result<(), Unstarted> {
     fn gone<T>(call: Result<T, bollard::errors::Error>) -> Result<(), bollard::errors::Error> {
         match call {
@@ -62,7 +65,7 @@ async fn cleared(docker: &Docker, backend: &Name) -> Result<(), Unstarted> {
             Err(error) => Err(error),
         }
     }
-    let (held, networks, listed, volumes) = observed(docker, backend).await?;
+    let (held, networks, listed, volumes) = observed(docker, backend, NonZero::<usize>::MIN).await?;
     let forced = || Some(RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() });
     let named = held.iter().filter_map(|container| container.name.clone()).chain(listed.into_iter().flat_map(|listed| listed.names.into_iter().flatten()));
     for name in named {
@@ -120,7 +123,7 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
         let (docker, store) = (reached(Path::new(socket))?, tempfile::Builder::new().prefix("zirbana-trial-front-06-s9-").tempdir()?);
         let (backend, instance, (category, member)) = (Name::try_new(backend)?, Name::try_new("postgres")?, (Category::RelationalDatabase, Member::Postgres));
         cleared(&docker, &backend).await?;
-        let (held, networks, listed, volumes) = observed(&docker, &backend).await?;
+        let (held, networks, listed, volumes) = observed(&docker, &backend, CHANGES).await?;
         let (names, publishing) = (volumes.iter().map(|volume| volume.name.clone()).collect::<BTreeSet<_>>(), published(&held));
         let read = secrets(category, member).ok_or_else(|| io::Error::other("the catalog gives PostgreSQL no machine form"))?;
         let (owned, volume) = (instance.clone(), format!("zirbana.{backend}.local.{instance}"));
@@ -130,14 +133,14 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
             let Machine { units } = machine(category, member, &owned, secrets).ok_or_else(|| io::Error::other("the store drew no secret the member reads"))?;
             let ports = units.iter().map(|unit| (&owned, unit.port)).collect::<Vec<_>>();
             let asked = asks.iter().map(|spelling| (spelling.as_str(), Holds::Login));
-            Ok(shared(&ported(&drawn, ports, &publishing)?.0, &owned, asked, UnwrapErr(SysRng)))
+            Ok(shared(&ported(&drawn, ports, &publishing, &BTreeSet::new())?.0, &owned, asked, UnwrapErr(SysRng)))
         })
         .await?;
         let kept = record.instances.get(&instance).ok_or_else(|| io::Error::other("the store kept no record of the instance"))?;
         let formed = machine(category, member, &instance, &kept.secrets).ok_or_else(|| io::Error::other("the store kept no secret the member reads"))?;
         let part = part(&Project { name: &project(&backend), session: &project(&backend) }, &instance, member, formed, &kept.ports, &[], &daemon(&docker).await?)?;
         let steps = zirbana_planner::docker::planned(&project(&backend), &[], slice::from_ref(&part), &held, &networks, &listed, &volumes)?;
-        Box::pin(applied(async |change| Box::pin(changed(&docker, change)).await, CHANGES, steps)).await.map_err(Unstarted::Applied)?;
+        Box::pin(applied(async |change| Box::pin(changed(&docker, change)).await, CHANGES, steps)).await?;
         Ok(Started { docker, backend, record, _store: store })
     }
     async fn login(record: &Record, role: &str, database: &str) -> Result<PgConnection, Unstarted> { Ok(PgConnection::connect_with(&options(record, role, database)?).await?) }
@@ -169,15 +172,16 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
     });
     let case = begun("zirbana-trial-front-06-s9-sends", asks.collect()).await?;
     let outcome = async {
-        let held = case.record.instances.get(&Name::try_new("postgres")?).ok_or_else(|| io::Error::other("no record of the instance"))?;
+        let instance = Name::try_new("postgres")?;
+        let held = case.record.instances.get(&instance).ok_or_else(|| io::Error::other("no record of the instance"))?;
         let none = BTreeSet::new();
         let wanted = databases
             .iter()
             .map(|database| Wanted { owner: &database.share.owner, spelling: &database.spelling, extensions: &none, folder: None, replicas: 1, work: &database.rows, senders: &database.senders })
             .collect::<Vec<_>>();
-        let first = planned(Member::Postgres, held, &wanted).await?;
-        carried(held, &first).await?;
-        let second = planned(Member::Postgres, held, &wanted).await?;
+        let first = planned(Member::Postgres, &instance, held, &wanted).await?;
+        carried(&instance, held, &first).await?;
+        let second = planned(Member::Postgres, &instance, held, &wanted).await?;
         let mut api = login(&case.record, "api_db", "api_db").await?;
         sqlx::raw_sql("CREATE TABLE upload (id int)").execute(&mut api).await?;
         let mut together = api.begin().await?;
@@ -225,8 +229,8 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
     swept?;
     let spellings = databases.iter().map(|database| database.spelling.as_str()).collect::<Vec<_>>();
     assert_eq!(spellings, ["api_db", "api_events", "media_inbox"], "`api`'s database, the stream's, and the received queue's own");
-    let steps = |plan: &Plan| match plan {
-        Plan::Databases(steps) => steps
+    let steps = |taken: &Steps| match taken {
+        Steps::Databases(listed) => listed
             .iter()
             .filter(|step| match step {
                 Step::Install { database: _, mover: _ } | Step::Queue { database: _, row: _ } | Step::Use { database: _, role: _ } | Step::Send { database: _, role: _ } => true,
@@ -236,15 +240,15 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
                 | Step::Retire { role: _ }
                 | Step::CreateDatabase { name: _, owner: _ }
                 | Step::Own { database: _, owner: _ }
-                | Step::Grant { database: _, owner: _ }
+                | Step::Grant { database: _, structured: _ }
                 | Step::Bound { database: _, bound: _ }
                 | Step::CreateExtension { database: _, name: _ }
                 | Step::Apply { database: _, files: _, hash: _ } => false,
             })
             .count(),
-        Plan::Users(_) | Plan::Buckets(_) => usize::MAX,
+        Steps::Users(_) | Steps::Buckets(_) => usize::MAX,
     };
-    assert_eq!((steps(&first), second), (3 + 4 + 3 + 1, Plan::Databases(Vec::new())), "the work schema planned whole, and a second plan takes nothing");
+    assert_eq!((steps(&first), second), (3 + 4 + 3 + 1, Steps::Databases(Vec::new())), "the work schema planned whole, and a second plan takes nothing");
     assert_eq!(notified, (None, Some("42501".to_owned()), Some("42501".to_owned())), "a sender's role calls `send` and reaches no table and no other function, not even a pure one");
     let (moved, again, retaken, logged) = transfers;
     assert_eq!(

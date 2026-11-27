@@ -18,7 +18,7 @@ const ONE: &str = r#","machines":[{"id":"machine:web","capacity":{"ssh":{"host":
 
 const TWO: &str = r#","machines":[{"id":"machine:web","capacity":{"ssh":{"host":"203.0.113.7"}}},{"id":"machine:box","capacity":{"ssh":{"host":"203.0.113.8"}}}]"#;
 
-const CONTAINER: &str = r#","containers":[{"id":"container:search","image":"<image>"}]"#;
+const CONTAINER: &str = r#","containers":[{"id":"container:search","image":"busybox:1.37.0"}]"#;
 
 const DAEMON: &str = r#","daemons":[{"id":"daemon:sync","command":["sync"]}]"#;
 

@@ -1,44 +1,92 @@
+use core::iter;
+use core::num::NonZero;
+use std::error::Report;
+use std::io::ErrorKind;
 use std::path::Path;
 
 use futures::{StreamExt as _, stream};
 use itertools::Itertools as _;
 use jiff::Timestamp;
 use nonempty_collections::NEVec;
-use zirbana_drivers::docker::deadline::renewed;
-use zirbana_drivers::docker::{DriverError, reached};
-use zirbana_drivers::tend::{cleared, held, observed, tidied};
+use tokio::net::UnixStream;
+use zirbana_drivers::DriverError;
+use zirbana_drivers::docker::sweep::{cleared, observed, renewed};
+use zirbana_drivers::docker::{Docker, reached};
+use zirbana_drivers::supervisor::{On, held, tidied, timed};
 use zirbana_planner::docker::endpoint;
 use zirbana_planner::folder::{Own, kept};
+use zirbana_planner::supervisor::tend;
 use zirbana_planner::tend::{renewing, swept, trimmed};
 use zirbana_types::Scope;
 
 use crate::{EngineError, SYSTEM, processors, runtime};
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 pub(crate) fn run(scope: Scope, home: &Path) -> Result<(), EngineError> {
-    let (now, bound) = (Timestamp::now(), processors()?);
+    let bound = processors()?;
     runtime()?.block_on(async {
-        let trimming = async {
-            let trim = trimmed(SYSTEM, scope, home, &held(SYSTEM, scope, home).await.map_err(|failed| NEVec::new(failed.into()))?);
-            tracing::info!(copies = trim.copies.len(), rotated = trim.rotated.len(), removed = trim.removed.len(), "trimming the engine's folder");
-            tidied(scope, home, trim, bound).await
+        let (docker, unreached) = match running(home).await {
+            Ok(docker) => (docker, None),
+            Err(unreached) => (None, Some(unreached)),
         };
-        let sweeping = async {
-            let docker = reached(&endpoint(SYSTEM, home)).map_err(|failed| NEVec::new(failed.into()))?;
-            let mut observed = observed(&docker, scope, home, bound).await.map_err(NEVec::new)?;
-            let outcomes = stream::iter(renewing(&observed.containers))
-                .map(async |(container, id)| Ok::<_, DriverError>(renewed(&docker, &kept(scope, home, Own::Deadline { id }), container, now).await?.map(|record| (id.to_owned(), record))))
-                .buffer_unordered(bound.get())
-                .collect::<Vec<_>>()
-                .await;
-            let (renewals, failed): (Vec<_>, _) = outcomes.into_iter().partition_result();
-            NEVec::try_from_vec(failed).map_or(Ok(()), Err)?;
-            observed.deadlines.extend(renewals.into_iter().flatten());
-            tracing::info!(deadlines = observed.deadlines.len(), "renewed expiring containers by their traffic");
-            let sweep = swept(&observed, now);
-            tracing::info!(containers = sweep.containers.len(), networks = sweep.networks.len(), volumes = sweep.volumes.len(), deadlines = sweep.deadlines.len(), "sweeping");
-            cleared(&docker, scope, home, sweep, bound).await
-        };
-        let failed = [trimming.await, sweeping.await].into_iter().filter_map(Result::err).flatten().collect::<Vec<_>>();
-        NEVec::try_from_vec(failed).map_or(Ok(()), |failed| Err(EngineError::Docker(failed)))
+        let outcome = sweep(docker.as_ref(), scope, home, bound).await;
+        let failed = iter::chain(outcome.err().into_iter().flatten(), unreached).collect::<Vec<_>>();
+        NEVec::try_from_vec(failed).map_or(Ok(()), |failed| Err(EngineError::Driver(failed)))
     })
+}
+
+pub(crate) async fn tended(home: &Path, bound: NonZero<usize>) {
+    match timed(On::Here(SYSTEM), Scope::User, &tend(Scope::User, home)).await {
+        Ok(Some(_)) => return,
+        Ok(None) => (),
+        Err(unread) => tracing::warn!(error = %Report::new(unread), "no supervisor answered whether it runs the timer, so this command sweeps in its place"),
+    }
+    let docker = running(home).await.unwrap_or_else(|unreached| {
+        tracing::warn!(error = %Report::new(unreached), "the sweep before this command leaves Docker's objects to the next one");
+        None
+    });
+    if let Err(failed) = sweep(docker.as_ref(), Scope::User, home, bound).await {
+        failed.iter().for_each(|failure| tracing::warn!(error = %Report::new(failure), "the sweep before this command leaves this to the next one, and the command acts"));
+    }
+}
+
+async fn running(home: &Path) -> Result<Option<Docker>, DriverError> {
+    let socket = endpoint(SYSTEM, home);
+    match UnixStream::connect(&socket).await {
+        Ok(_) => Ok(Some(reached(&socket)?)),
+        Err(stopped) if matches!(stopped.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
+            tracing::info!(socket = %socket.display(), "Docker does not run, so its objects wait for a sweep that finds it running");
+            Ok(None)
+        }
+        Err(source) => Err(DriverError::Unreached { socket, source }),
+    }
+}
+
+async fn sweep(docker: Option<&Docker>, scope: Scope, home: &Path, bound: NonZero<usize>) -> Result<(), NEVec<DriverError>> {
+    let now = Timestamp::now();
+    let trimming = async {
+        let trim = trimmed(SYSTEM, scope, home, &held(SYSTEM, scope, home).await?, now);
+        tracing::info!(copies = trim.copies.len(), rotated = trim.rotated.len(), removed = trim.removed.len(), snapshots = trim.snapshots.len(), "trimming the engine's folder");
+        tidied(scope, home, trim, bound).await
+    };
+    let sweeping = async {
+        let Some(docker) = docker else { return Ok(()) };
+        let (mut observed, unread) = observed(docker, scope, home, bound).await?;
+        let renewals = stream::iter(renewing(&observed.containers))
+            .map(async |(container, id)| Ok::<_, NEVec<DriverError>>(renewed(docker, &kept(scope, home, Own::Deadline { id }), container, now).await?.map(|record| (id.to_owned(), record))))
+            .buffer_unordered(bound.get())
+            .collect::<Vec<_>>()
+            .await;
+        let (records, unrenewed): (Vec<_>, Vec<_>) = renewals.into_iter().partition_result();
+        observed.deadlines.extend(records.into_iter().flatten());
+        tracing::info!(deadlines = observed.deadlines.len(), unrenewed = unrenewed.len(), "renewed expiring containers by their traffic");
+        let removing = swept(&observed, now);
+        tracing::info!(containers = removing.containers.len(), networks = removing.networks.len(), volumes = removing.volumes.len(), deadlines = removing.deadlines.len(), "sweeping");
+        let removals = cleared(docker, scope, home, removing, bound).await;
+        let failed = unread.into_iter().chain(unrenewed.into_iter().flatten()).chain(removals.err().into_iter().flatten()).collect::<Vec<_>>();
+        NEVec::try_from_vec(failed).map_or(Ok(()), Err)
+    };
+    let failed = [trimming.await, sweeping.await].into_iter().filter_map(Result::err).flatten().collect::<Vec<_>>();
+    NEVec::try_from_vec(failed).map_or(Ok(()), Err)
 }

@@ -1,11 +1,14 @@
 use core::fmt;
 use core::marker::PhantomData;
 
+use nonempty_collections::NEVec;
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, DeserializeSeed, Error as _, IgnoredAny, IntoDeserializer as _, MapAccess, SeqAccess, Unexpected, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_path_to_error::{Error, Track};
 use serde_with::DeserializeAs;
+
+use crate::{Command, Refusal, Rule};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -131,6 +134,27 @@ where T: Deserialize<'de>
     fn deserialize_as<D>(deserializer: D) -> Result<T, D::Error>
     where D: Deserializer<'de> {
         deserializer.deserialize_any(Self(PhantomData))
+    }
+}
+
+// --- [TEXT]
+
+#[derive(Debug)]
+pub struct Text;
+
+impl<'de> DeserializeAs<'de, String> for Text {
+    fn deserialize_as<D>(deserializer: D) -> Result<String, D::Error>
+    where D: Deserializer<'de> {
+        let text = String::deserialize(deserializer)?;
+        if text.contains('\0') { Err(D::Error::custom(Refusal::Value { rule: Rule::Text, found: text })) } else { Ok(text) }
+    }
+}
+
+impl<'de> DeserializeAs<'de, Command> for Text {
+    fn deserialize_as<D>(deserializer: D) -> Result<Command, D::Error>
+    where D: Deserializer<'de> {
+        let words = <Vec<Self> as DeserializeAs<'de, Vec<String>>>::deserialize_as(deserializer)?;
+        NEVec::try_from_vec(words).ok_or_else(|| D::Error::invalid_length(0, &"a command of one word at least"))
     }
 }
 

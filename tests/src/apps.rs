@@ -41,11 +41,11 @@ fn process_stating_no_field_runs_continuously_ready_once_started_and_stops_withi
 
 #[rstest]
 #[case::source_of_two_forms(r#""source":{"node":{"folder":"./web"},"python":{"folder":"./web"}}"#, "apps[0].source")]
-#[case::image_by_tag(r#""source":{"image":{"reference":"legacy:1.4"}}"#, "apps[0].source.image.reference")]
-#[case::image_digest_of_no_name(r#""source":{"image":{"reference":"@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}}"#, "apps[0].source.image.reference")]
-#[case::image_digest_one_digit_short(r#""source":{"image":{"reference":"legacy@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a0"}}"#, "apps[0].source.image.reference")]
 #[case::image_digest_in_capitals(r#""source":{"image":{"reference":"legacy@sha256:9F86D081884C7D659A2FEAA0C55AD015A3BF4F1B2B0B822CD15D6C15B0F00A08"}}"#, "apps[0].source.image.reference")]
-#[case::image_digest_of_another_algorithm(r#""source":{"image":{"reference":"legacy@sha512:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}}"#, "apps[0].source.image.reference")]
+#[case::image_digest_of_another_algorithm(
+    r#""source":{"image":{"reference":"legacy@sha512:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a089f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}}"#,
+    "apps[0].source.image.reference"
+)]
 #[case::word_of_a_request_of_fields(r#""source":{"node":{"folder":"./web"}},"needs":{"db":"postgres"}"#, "apps[0].needs.db")]
 #[case::request_of_no_field_holding_fields(r#""source":{"node":{"folder":"./web"}},"needs":{"db":{"cache":{}}}"#, "apps[0].needs.db")]
 #[case::queue_stating_nothing(r#""source":{"node":{"folder":"./web"}},"needs":{"jobs":{"queue":{}}}"#, "apps[0].needs.jobs.queue")]
@@ -55,9 +55,13 @@ fn process_stating_no_field_runs_continuously_ready_once_started_and_stops_withi
 #[case::named_queue_stating_a_database(r#""source":{"node":{"folder":"./web"}},"needs":{"uploads":{"queue":{"name":"uploads","database":"db"}}}"#, "apps[0].needs.uploads.queue")]
 #[case::receive_of_a_private_queue(r#""source":{"node":{"folder":"./web"}},"needs":{"jobs":{"receive":{"queue":{"queue":{"retention":"1d"}}}}}"#, "apps[0].needs.jobs.receive.queue")]
 #[case::setting_of_no_default(r#""source":{"node":{"folder":"./web"}},"settings":{"logLevel":"setting"}"#, "apps[0].settings.logLevel.setting")]
+#[case::setting_value_holding_a_nul(r#""source":{"node":{"folder":"./web"}},"settings":{"logLevel":{"setting":"in\u0000fo"}}"#, "apps[0].settings.logLevel.setting")]
 #[case::secret_holding_a_value(r#""source":{"node":{"folder":"./web"}},"settings":{"logLevel":{"secret":null}}"#, "apps[0].settings.logLevel.secret")]
+#[case::process_entry_word_holding_a_nul(r#""source":{"node":{"folder":"./web"}},"processes":{"web":{"entry":["serve","a\u0000b"]}}"#, "apps[0].processes.web.entry[1]")]
 #[case::process_keep_of_a_start(r#""source":{"node":{"folder":"./web"}},"processes":{"web":{"keep":{"start":"manual"}}}"#, "apps[0].processes.web.keep.start")]
 #[case::process_keep_as_a_list(r#""source":{"node":{"folder":"./web"}},"processes":{"web":{"keep":[null,{}]}}"#, "apps[0].processes.web.keep")]
+#[case::base_folder_holding_a_nul(r#""source":{"node":{"folder":"./w\u0000eb"}}"#, "apps[0].source.node.folder")]
+#[case::base_variable_name_holding_a_line_break(r#""source":{"node":{"folder":"./web","env":{"API\nURL":"apiUrl"}}}"#, "apps[0].source.node.env.API\nURL")]
 fn refused_app_field_is_named_by_its_path(#[case] fields: &str, #[case] path: &str) {
     assert_refused_at(&document(&format!(r#"[{{"id":"app:portfolio",{fields}}}]"#)), decode, path, "an app's field outside what its schema holds");
 }
@@ -84,12 +88,13 @@ fn every_broken_rule_of_every_app_is_reported_together() -> Result<(), Refusal> 
         {"id":"app:docs","source":{"files":{"folder":"./apps/docs/public"}}},
         {"id":"app:docs","source":{"files":{"folder":"./apps/docs/manual"}}},
         {"id":"app:pg","source":{"files":{"folder":"./apps/pg"}}},
-        {"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio","env":{"API_URL":"apiUrl","STRIPE_KEY":"stripeKey"}}},
+        {"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio","env":{"API_URL":"apiUrl","STRIPE_KEY":"stripeKey","SOURCE":"eventsRetention"}}},
          "needs":{"db":{"postgres":{}},"ledger":{"postgres":{}},"events":{"stream":{}},"cache":"cache","jobs":"queue",
                   "imports":{"queue":{"database":"warehouse"}},"uploads":{"queue":{"name":"uploads","retention":"3d"}}},
          "settings":{"db":{"setting":"main"},"eventsRetention":{"setting":"3d"},"Cache":{"setting":"on"},"stripeKey":"secret"}},
-        {"id":"app:resize","source":{"node":{"folder":"./apps/resize"}},
-         "needs":{"inbox":{"receive":{"queue":{"queue":{"name":"uploads"}}}},"thumbs":{"receive":{"queue":{"queue":{"name":"thumbs"}}}}}},
+        {"id":"app:resize","source":{"files":{"folder":"dist","from":{"node":{"folder":"./apps/resize","env":{"SOURCE_DATE_EPOCH":"epoch"}}}}},
+         "needs":{"inbox":{"receive":{"queue":{"queue":{"name":"uploads"}}}},"thumbs":{"receive":{"queue":{"queue":{"name":"thumbs"}}}}},
+         "settings":{"epoch":{"setting":"0"}}},
         {"id":"app:tiler","source":{"rust":{"folder":"./apps/tiler"}},
          "needs":{"thumbs":{"receive":{"queue":{"queue":{"name":"thumbs"}}}},"orders":{"queue":{"name":"orders"}}}}
     ]"#,
@@ -105,6 +110,8 @@ fn every_broken_rule_of_every_app_is_reported_together() -> Result<(), Refusal> 
         Refusal::Duplicate { subject: owner("portfolio", "Cache")?, by: nebts![owner("portfolio", "Cache")?, owner("portfolio", "cache")?] },
         Refusal::Unresolved { subject: variable("portfolio", "API_URL")?, names: owner("portfolio", "apiUrl")?, within: Box::new(portfolio.clone()) },
         Refusal::Unhonored { subject: variable("portfolio", "STRIPE_KEY")?, field: Field::Env(Key::try_new("stripeKey")?), by: By::Secret },
+        Refusal::Duplicate { subject: variable("portfolio", "SOURCE")?, by: nebts![Subject::Backend, owner("portfolio", "eventsRetention")?] },
+        Refusal::Duplicate { subject: variable("resize", zirbana_catalog::SOURCE_DATE_EPOCH)?, by: nebts![Subject::Backend, owner("resize", "epoch")?] },
         Refusal::Unhonored { subject: owner("portfolio", "jobs")?, field: Field::Database, by: By::Databases },
         Refusal::Unresolved { subject: owner("portfolio", "imports")?, names: owner("portfolio", "warehouse")?, within: Box::new(portfolio) },
         Refusal::Duplicate { subject: queue("uploads")?, by: nebts![owner("portfolio", "uploads")?, owner("resize", "inbox")?] },
@@ -119,7 +126,7 @@ fn every_broken_rule_of_every_app_is_reported_together() -> Result<(), Refusal> 
 fn apps_nearest_each_rule_are_kept() {
     let apps = r#"[
         {"id":"app:pg-admin","source":{"files":{"folder":"./apps/pg-admin"}}},
-        {"id":"app:pooled","source":{"node":{"folder":"./apps/pooled","env":{"API_URL":"apiUrl"}}},
+        {"id":"app:pooled","source":{"node":{"folder":"./apps/pooled","env":{"API_URL":"apiUrl","source":"apiUrl","SOURCE_DATE":"apiUrl"}}},
          "needs":{"db":{"postgres":{}},"inbox":{"receive":{"queue":{"queue":{"name":"uploads","retention":"7d"}}}},"thumbs":{"queue":{"name":"thumbs","retention":"7d"}}},
          "settings":{"dbPool":{"setting":"8"},"uploadsUrl":{"setting":"<url>"},"apiUrl":{"setting":"<url>"}}},
         {"id":"app:resize","source":{"dotnet":{"project":"./apps/resize/Resize.csproj","env":{"API_URL":"apiUrl"}}},

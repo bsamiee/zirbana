@@ -22,6 +22,7 @@ use zirbana_types::Scope;
 #[case::session_lock(Own::SessionLock { version: "1.5.0" }, "session/1.5.0.lock")]
 #[case::fixture_lock(Own::FixtureLock { instance: "shared" }, "fixture/shared.lock")]
 #[case::reading(Own::Reading { key: "9b1e07c4d2a85f36" }, "readings/9b1e07c4d2a85f36")]
+#[case::snapshot_repository(Own::Snapshot { key: "c41d7a0be93f5826" }, "snapshots/c41d7a0be93f5826")]
 #[case::guest(Own::Guest, "lima/zirbana")]
 #[case::guest_lock(Own::GuestLock, "lima/start.lock")]
 #[case::limactl(Own::Limactl, "bin/limactl")]

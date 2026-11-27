@@ -1,12 +1,16 @@
+use core::iter;
 use core::net::{AddrParseError, IpAddr, Ipv4Addr};
+use core::num::{NonZero, ParseIntError};
 use core::time::Duration;
 use std::collections::HashMap;
 use std::error::Report;
 use std::io;
-use std::path::{Path, PathBuf};
-use std::process::ExitStatus;
+use std::path::Path;
 use std::sync::Arc;
 
+use base64::Engine as _;
+use base64::prelude::{BASE64_STANDARD, BASE64_URL_SAFE};
+use bollard::auth::DockerCredentials;
 use bollard::errors::Error;
 use bollard::models::{
     ContainerCreateResponse, ContainerInspectResponse, ContainerSummary, ImageInspect, Network, NetworkCreateRequest, NetworkCreateResponse, SystemInfo, SystemVersion, Volume, VolumeCreateRequest,
@@ -17,107 +21,41 @@ use bollard::query_parameters::{
     WaitContainerOptions,
 };
 use bollard::{API_DEFAULT_VERSION, BollardRequest, body_full};
-use futures::{TryStreamExt as _, future, stream};
+use futures::{StreamExt as _, TryStreamExt as _, future, stream};
 use hyper::client::conn::http1;
 use hyper::header::{HOST, HeaderValue};
 use hyper::http::uri::PathAndQuery;
 use hyper::{Request, Uri};
 use hyper_util::rt::TokioIo;
+use itertools::Itertools as _;
 use nonempty_collections::{NEVec, nev};
 use secrecy::ExposeSecret as _;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixStream;
 use tokio_util::either::Either;
-use zirbana_planner::PlanError;
-use zirbana_planner::docker::access::{RELEASE, SCRIPT, SCRIPT_SHA256};
-use zirbana_planner::docker::{Change, Daemon, Gateway, Image, Route, Store, Wanted, network, outdated, project};
+use validated::Validated;
+use zirbana_catalog::{SOURCE_DATE_EPOCH, Upload};
+use zirbana_planner::docker::{Change, Daemon, Gateway, Image, Route, Signer, Store, Wanted, network, project};
 use zirbana_types::Name;
 
-use self::probe::{Unready, ready};
+use self::probe::ready;
 use self::solve::solved;
-use crate::fetch::Unfetched;
-use crate::ssh::{self, Machine, MachineError};
+use crate::DriverError;
+use crate::ssh::{self, Machine};
 
-pub mod access;
-pub mod context;
-pub mod deadline;
-pub mod guest;
-pub mod probe;
-pub mod registry;
-pub mod removal;
-pub mod solve;
+// --- [CONSTANTS] -----------------------------------------------------------------------
 
-#[derive(Debug, thiserror::Error)]
-pub enum DriverError {
-    #[error(
-        "{message}, and `curl -fsSL {SCRIPT} -o install.sh && echo '{SCRIPT_SHA256}  install.sh' | sha256sum -c && \
-         sudo sh install.sh --version {RELEASE}` installs Docker {RELEASE}, the release the engine pins"
-    )]
-    Outdated { message: String },
-    #[error("`{image}` is no longer at {digest}, the digest `plan` read for it")]
-    Moved { image: String, digest: String },
-    #[error("the build reached {built}, where the catalog's pin names {pinned}")]
-    Unreproduced { built: String, pinned: String },
-    #[error("Docker could not read `{image}` from its registry")]
-    Registry { image: String, source: Error },
-    #[error("Docker answered of `{subject}` with no value its API requires")]
-    Unanswered { subject: String },
-    #[error("`{name}` is not ready by its `keep.ready`: {reason}")]
-    Unready { name: String, reason: Unready },
-    #[error("the deadline file `{}`", file.display())]
-    Record { file: PathBuf, source: io::Error },
-    #[error(transparent)]
-    Plan(Box<PlanError>),
-    #[error("could not fetch Docker's install script")]
-    Fetch(#[from] Unfetched),
-    #[error("{command} ended with {status}")]
-    Ended { command: String, status: ExitStatus },
-    #[error("could not reach `{}`", socket.display())]
-    Unreached { socket: PathBuf, source: io::Error },
-    #[error("no daemon answers `{}`: `sudo systemctl enable --now docker.socket` starts Docker", socket.display())]
-    Stopped { socket: PathBuf },
-    #[error("`{}` refuses this process", socket.display())]
-    Refused { socket: PathBuf, source: Box<PlanError> },
-    #[error("Docker holds no network `bridge` with an IPv4 gateway, the address each container names as `host.docker.internal`")]
-    Bridgeless,
-    #[error("Docker names a gateway of its network `bridge` that is no IP address")]
-    Gateway(AddrParseError),
-    #[error("user id {uid} of this process names no user of `/etc/passwd`")]
-    Nameless { uid: u32 },
-    #[error("`{command}` ended with status {code} in a container of `{image}`: {said}")]
-    Evaluated { image: String, command: String, code: i64, said: String },
-    #[error(transparent)]
-    Io(#[from] io::Error),
-    #[error(transparent)]
-    Machine(Box<MachineError>),
-    #[error("BuildKit failed the build of `{name}`")]
-    Built { name: String, source: Box<tonic::Status> },
-    #[error(transparent)]
-    Connection(#[from] hyper::Error),
-    #[error(transparent)]
-    Docker(Error),
+const HOST_NAME: &str = "api.moby.localhost";
+
+// --- [MODELS] --------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+enum Reach {
+    Socket(Arc<Path>),
+    Machine(Machine),
 }
 
-impl From<MachineError> for DriverError {
-    fn from(value: MachineError) -> Self { Self::Machine(Box::new(value)) }
-}
-
-impl From<PlanError> for DriverError {
-    fn from(value: PlanError) -> Self { Self::Plan(Box::new(value)) }
-}
-
-impl From<Error> for DriverError {
-    fn from(value: Error) -> Self {
-        match value {
-            Error::DockerResponseServerError { status_code, message } if outdated(status_code, &message) => Self::Outdated { message },
-            source => Self::Docker(source),
-        }
-    }
-}
-
-impl From<DriverError> for NEVec<DriverError> {
-    fn from(value: DriverError) -> Self { Self::new(value) }
-}
+// --- [SERVICES] ------------------------------------------------------------------------
 
 #[derive(Debug, Clone, derive_more::Deref)]
 pub struct Docker {
@@ -131,25 +69,21 @@ impl Docker {
     pub fn with_timeout(self, timeout: Duration) -> Self { Self { api: self.api.with_timeout(timeout), ..self } }
 }
 
-#[derive(Debug, Clone)]
-enum Reach {
-    Socket(Arc<Path>),
-    Machine(Machine),
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub fn reached(socket: &Path) -> Result<Docker, Error> { transported(Reach::Socket(socket.into())) }
+pub fn reached(socket: &Path) -> Result<Docker, DriverError> { transported(Reach::Socket(socket.into())) }
 
-pub fn dialed(machine: &Machine) -> Result<Docker, Error> { transported(Reach::Machine(machine.clone())) }
+pub fn dialed(machine: &Machine) -> Result<Docker, DriverError> { transported(Reach::Machine(machine.clone())) }
 
 async fn opened(reach: &Reach) -> Result<impl AsyncRead + AsyncWrite + Unpin + Send + use<>, DriverError> {
     match reach {
         Reach::Socket(socket) => UnixStream::connect(socket).await.map(Either::Left).map_err(|source| DriverError::Unreached { socket: socket.to_path_buf(), source }),
-        Reach::Machine(machine) => Ok(Either::Right(ssh::dial_stdio(machine).await.map_err(MachineError::from)?)),
+        Reach::Machine(machine) => Ok(Either::Right(ssh::dial_stdio(machine).await?)),
     }
 }
 
-fn transported(reach: Reach) -> Result<Docker, Error> {
-    const HOST_NAME: &str = "api.moby.localhost";
+fn transported(reach: Reach) -> Result<Docker, DriverError> {
+    const AUTH: &str = "X-Registry-Auth";
     let dialing = reach.clone();
     let transport = move |request: BollardRequest| {
         let dialed = dialing.clone();
@@ -157,8 +91,12 @@ fn transported(reach: Reach) -> Result<Docker, Error> {
             let (mut head, body) = request.into_parts();
             head.uri = Uri::try_from(format!("/v{API_DEFAULT_VERSION}{}", head.uri.path_and_query().map_or("/", PathAndQuery::as_str)))?;
             head.headers.insert(HOST, HeaderValue::from_static(HOST_NAME));
+            if let Some(sent) = head.headers.get(AUTH) {
+                let encoded = BASE64_URL_SAFE.encode(BASE64_STANDARD.decode(sent.as_bytes())?);
+                head.headers.insert(AUTH, HeaderValue::try_from(encoded).map_err(http::Error::from)?);
+            }
             let (mut sender, connection) = http1::handshake(TokioIo::new(opened(&dialed).await.map_err(io::Error::other)?)).await?;
-            #[cfg_attr(dylint_lib = "rasm_lints", expect(detached_task, reason = "It ends once its sender and the body bollard reads both drop"))]
+            #[cfg_attr(dylint_lib = "rasm_lints", expect(detached_task, reason = "It ends once its sender and the body bollard reads both drop, and hyper hands its failure to that request or body"))]
             tokio::spawn(connection.with_upgrades());
             Ok(sender.send_request(Request::from_parts(head, body)).await?)
         }
@@ -167,49 +105,97 @@ fn transported(reach: Reach) -> Result<Docker, Error> {
     Ok(Docker { api, reach })
 }
 
-pub async fn observed(docker: &Docker, backend: &Name) -> Result<(Vec<ContainerInspectResponse>, Vec<Network>, Vec<ContainerSummary>, Vec<Volume>), DriverError> {
-    let NetworkCreateRequest { name, labels, .. } = network(&project(backend));
-    let listed = async |filter: &str, values: Vec<String>| {
-        let filters = Some(HashMap::from([(filter.to_owned(), values)]));
-        docker.list_containers(Some(ListContainersOptions { all: true, filters, ..ListContainersOptions::default() })).await
-    };
-    let inspected = async {
-        let labelled = listed("label", labels.into_iter().flatten().map(|(key, value)| format!("{key}={value}")).collect()).await?;
-        let ids = labelled.into_iter().map(|held| held.id.ok_or_else(|| DriverError::Unanswered { subject: held.names.unwrap_or_default().join(", ") }));
-        stream::iter(ids).try_filter_map(async |id| Ok(gone(docker.inspect_container(&id, None).await)?)).try_collect().await
-    };
-    let volumes = docker.list_volumes(Some(ListVolumesOptions { filters: Some(HashMap::from([("name".to_owned(), vec![format!("{name}.")])])) }));
-    let (containers, named, networks, volumes) = future::join4(inspected, listed("name", vec![format!("^/{name}.")]), docker.list_networks(None::<ListNetworksOptions>), volumes).await;
-    let VolumeListResponse { volumes, warnings: _ } = volumes?;
-    Ok((containers?, networks?, named?, volumes.unwrap_or_default()))
-}
-
-pub async fn digest(docker: &Docker, image: &str) -> Result<String, DriverError> {
-    match zirbana_catalog::digest(image) {
-        Some(digest) => Ok(digest.to_owned()),
-        None => match docker.inspect_registry_image(image, None).await {
-            Ok(inspected) => inspected.descriptor.digest.ok_or_else(|| DriverError::Unanswered { subject: image.to_owned() }),
-            Err(Error::DockerResponseServerError { status_code, message }) if outdated(status_code, &message) => Err(DriverError::Outdated { message }),
-            Err(source) => Err(DriverError::Registry { image: image.to_owned(), source }),
-        },
+pub(crate) fn gone<T>(call: Result<T, Error>) -> Result<Option<T>, DriverError> {
+    match call {
+        Err(Error::DockerResponseServerError { status_code: 404, message: _ }) => Ok(None),
+        call => Ok(call.map(Some)?),
     }
 }
 
-pub async fn daemon(docker: &Docker) -> Result<Daemon, DriverError> {
-    let (version, info) = future::join(docker.version(), docker.info()).await;
-    let SystemVersion { os, arch, .. } = version?;
-    #[cfg_attr(
-        dylint_lib = "rasm_lints",
-        expect(empty_string_default, reason = "Moby sets both from Go's runtime on every daemon, and a platform of empty text is one the pin builds no image of, which `image` refuses")
-    )]
-    let platform = format!("{}/{}", os.unwrap_or_default(), arch.unwrap_or_default());
-    let SystemInfo { driver_status, registry_config, .. } = info?;
-    let snapshotted = driver_status.iter().flatten().any(|pair| matches!(pair, [key, value] if key == "driver-type" && value == "io.containerd.snapshotter.v1"));
-    let insecure = registry_config.and_then(|config| config.insecure_registry_cidrs).unwrap_or_default();
-    let loopback = insecure.iter().filter_map(|cidr| cidr.split_once('/')).any(|(network, prefix)| match (network.parse::<Ipv4Addr>(), prefix.parse::<u32>()) {
-        (Ok(network), Ok(prefix @ 0..=32)) => (u32::from(network) ^ u32::from(Ipv4Addr::LOCALHOST)).checked_shr(32 - prefix).is_none_or(|differing| differing == 0),
-        (_, _) => false,
+fn filters(key: &str, values: Vec<String>) -> HashMap<String, Vec<String>> { HashMap::from([(key.to_owned(), values)]) }
+
+fn identified(container: &ContainerSummary) -> Result<&str, DriverError> {
+    container.id.as_deref().ok_or_else(|| DriverError::Unanswered { subject: container.names.as_deref().unwrap_or_default().join(", ") })
+}
+
+fn archived<'bytes, P>(entries: impl IntoIterator<Item = (P, u32, u32, u32, &'bytes [u8])>) -> io::Result<Vec<u8>>
+where P: AsRef<Path> {
+    let archive = entries.into_iter().try_fold(tar::Builder::new(Vec::new()), |mut archive, (path, mode, uid, gid, bytes)| {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(u64::try_from(bytes.len()).map_err(io::Error::other)?);
+        header.set_mode(mode);
+        header.set_uid(uid.into());
+        header.set_gid(gid.into());
+        archive.append_data(&mut header, path, bytes)?;
+        Ok::<_, io::Error>(archive)
+    })?;
+    archive.into_inner()
+}
+
+fn warned(subject: &str, warnings: impl IntoIterator<Item = String>) {
+    for warning in warnings.into_iter().filter(|warning| !warning.is_empty()) {
+        tracing::warn!(subject, warning, "Docker answered with a warning");
+    }
+}
+
+async fn listed_volumes(docker: &Docker, filters: HashMap<String, Vec<String>>) -> Result<Vec<Volume>, DriverError> {
+    let VolumeListResponse { volumes, warnings } = docker.list_volumes(Some(ListVolumesOptions { filters: Some(filters) })).await?;
+    warned("volumes", warnings.into_iter().flatten());
+    Ok(volumes.unwrap_or_default())
+}
+
+pub async fn inspected(docker: &Docker, container: &str) -> Result<Option<ContainerInspectResponse>, DriverError> { gone(docker.inspect_container(container, None).await) }
+
+pub(crate) async fn discarded(docker: &Docker, container: &str) -> Result<(), DriverError> {
+    let forced = RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() };
+    match docker.remove_container(container, Some(forced.clone())).await {
+        Err(Error::DockerResponseServerError { status_code: 409, message: _ }) => {
+            let ended = docker.wait_container(container, Some(WaitContainerOptions { condition: "removed".to_owned() })).try_for_each(async |_| Ok(())).await;
+            gone(ended.or_else(|refusal| match refusal {
+                Error::DockerContainerWaitError { error: _, code: _ } => Ok(()),
+                other => Err(other),
+            }))?;
+            gone(docker.remove_container(container, Some(forced)).await).map(drop)
+        }
+        removal => gone(removal).map(drop),
+    }
+}
+
+pub(crate) async fn pulled(docker: &Docker, reference: &str, platform: Option<&str>, signer: Option<&Signer>) -> Result<(), DriverError> {
+    let options = CreateImageOptions { from_image: Some(reference.to_owned()), ..CreateImageOptions::default() };
+    let options = match platform {
+        Some(platform) => CreateImageOptions { platform: platform.to_owned(), ..options },
+        None => options,
+    };
+    let credentials = signer.map(|Signer { host: _, credential }| DockerCredentials {
+        username: Some(credential.user.clone()),
+        password: Some(credential.token.expose_secret().to_owned()),
+        ..DockerCredentials::default()
     });
+    let pulling = docker.create_image(Some(options), None, credentials);
+    pulling.try_for_each(async |_| Ok(())).await.map_err(|source| DriverError::registry(reference.to_owned(), source))
+}
+
+pub async fn observed(docker: &Docker, backend: &Name, bound: NonZero<usize>) -> Result<(Vec<ContainerInspectResponse>, Vec<Network>, Vec<ContainerSummary>, Vec<Volume>), NEVec<DriverError>> {
+    let NetworkCreateRequest { name, labels, .. } = network(&project(backend));
+    let listed = async |key: &str, values: Vec<String>| {
+        let options = ListContainersOptions { all: true, filters: Some(filters(key, values)), ..ListContainersOptions::default() };
+        docker.list_containers(Some(options)).await.map_err(DriverError::from)
+    };
+    let inspections = async {
+        let labelled = listed("label", labels.into_iter().flatten().map(|(key, value)| format!("{key}={value}")).collect()).await;
+        let ids = iter::once(labelled).flatten_ok().map(|held| identified(&held?).map(str::to_owned));
+        let outcomes = stream::iter(ids).map(async |id| inspected(docker, &id?).await).buffer_unordered(bound.get()).filter_map(async |outcome| outcome.transpose());
+        outcomes.collect::<Vec<_>>().await.into_iter().collect::<Validated<Vec<_>, _>>()
+    };
+    let networks = docker.list_networks(None::<ListNetworksOptions>);
+    let (inspections, named, networks, present) =
+        future::join4(inspections, listed("name", vec![format!("^/{name}.")]), networks, listed_volumes(docker, filters("name", vec![format!("{name}.")]))).await;
+    let networks = Validated::from(networks.map_err(DriverError::from));
+    inspections.map4(Validated::from(named), networks, Validated::from(present), |containers, summaries, held, volumes| (containers, held, summaries, volumes)).ok()
+}
+
+pub async fn daemon(docker: &Docker) -> Result<Daemon, DriverError> {
     let guest = match &docker.reach {
         Reach::Socket(_) => cfg_select! {
             target_os = "macos" => true,
@@ -217,156 +203,137 @@ pub async fn daemon(docker: &Docker) -> Result<Daemon, DriverError> {
         },
         Reach::Machine(_) => false,
     };
-    let gateway = if guest {
-        Gateway::Lima
-    } else {
+    let gateway = async {
+        if guest {
+            return Ok(Gateway::Lima);
+        }
         let ipam = gone(docker.inspect_network("bridge", None).await)?.and_then(|bridge| bridge.ipam);
         let configs = ipam.and_then(|ipam| ipam.config).into_iter().flatten();
-        let address = configs.filter_map(|config| config.gateway).find_map(|gateway| match gateway.parse::<IpAddr>() {
+        let address = configs.filter_map(|config| config.gateway).find_map(|stated| match stated.parse::<IpAddr>() {
             Ok(IpAddr::V4(address)) => Some(Ok(address)),
             Ok(IpAddr::V6(_)) => None,
             Err(source) => Some(Err(DriverError::Gateway(source))),
         });
-        Gateway::Bridge(address.transpose()?.ok_or(DriverError::Bridgeless)?)
+        Ok::<_, DriverError>(Gateway::Bridge(address.transpose()?.ok_or(DriverError::Bridgeless)?))
     };
-    Ok(Daemon { platform, store: if snapshotted { Store::Containerd } else { Store::Graph }, loopback, gateway })
-}
-
-pub(crate) async fn pulled(docker: &Docker, reference: &str, platform: Option<&str>) -> Result<(), DriverError> {
-    let tag = (!reference.rsplit_once('/').map_or(reference, |(_, last)| last).contains([':', '@'])).then(|| "latest".to_owned());
-    let options = CreateImageOptions { from_image: Some(reference.to_owned()), tag, ..CreateImageOptions::default() };
-    let options = match platform {
-        Some(platform) => CreateImageOptions { platform: platform.to_owned(), ..options },
-        None => options,
-    };
-    docker.create_image(Some(options), None, None).try_for_each(async |_| Ok(())).await.map_err(|source| match source {
-        Error::DockerResponseServerError { status_code, message } if outdated(status_code, &message) => DriverError::Outdated { message },
-        source => DriverError::Registry { image: reference.to_owned(), source },
-    })
-}
-
-pub async fn inspected(docker: &Docker, name: &str) -> Result<Option<ContainerInspectResponse>, DriverError> { Ok(gone(docker.inspect_container(name, None).await)?) }
-
-pub(crate) fn gone<T>(call: Result<T, Error>) -> Result<Option<T>, Error> {
-    match call {
-        Err(Error::DockerResponseServerError { status_code: 404, message: _ }) => Ok(None),
-        call => call.map(Some),
-    }
-}
-
-fn warned(name: &str, warnings: impl IntoIterator<Item = String>) {
-    for warning in warnings.into_iter().filter(|warning| !warning.is_empty()) {
-        tracing::warn!(name, warning, "Docker warned of a create");
-    }
+    let (version, info, gateway) = future::join3(docker.version(), docker.info(), gateway).await;
+    let SystemVersion { os, arch, .. } = version?;
+    let platform = os.zip(arch).map(|(system, architecture)| format!("{system}/{architecture}")).ok_or(DriverError::Platformless)?;
+    let SystemInfo { driver_status, registry_config, .. } = info?;
+    let snapshotted = driver_status.iter().flatten().any(|pair| matches!(pair, [key, value] if key == "driver-type" && value == "io.containerd.snapshotter.v1"));
+    let insecure = registry_config.and_then(|config| config.insecure_registry_cidrs).unwrap_or_default();
+    let loopback = insecure.iter().filter_map(|cidr| cidr.split_once('/')).any(|(block, length)| match (block.parse::<Ipv4Addr>(), length.parse::<u32>()) {
+        (Ok(start), Ok(prefix @ 0..=32)) => (u32::from(start) ^ u32::from(Ipv4Addr::LOCALHOST)).checked_shr(32 - prefix).is_none_or(|differing| differing == 0),
+        (Ok(_), Ok(33..)) | (Err(AddrParseError { .. }), _) | (_, Err(ParseIntError { .. })) => false,
+    });
+    Ok(Daemon { platform, store: if snapshotted { Store::Containerd } else { Store::Graph }, loopback, gateway: gateway? })
 }
 
 pub async fn changed(docker: &Docker, change: Change) -> Result<(), NEVec<DriverError>> {
-    let removed = async |name: &str| -> Result<(), DriverError> {
-        let Some(held) = gone(docker.inspect_container(name, None).await)? else { return Ok(()) };
-        let automatic = held.host_config.is_some_and(|host| host.auto_remove == Some(true)) && held.state.is_some_and(|state| state.running == Some(true));
-        let stop = held.config.and_then(|config| config.stop_timeout).map_or(0, |seconds| seconds.max(0).cast_unsigned());
-        gone(docker.clone().with_timeout(docker.timeout() + Duration::from_secs(stop)).stop_container(name, None).await)?;
-        if automatic {
-            let wait = Some(WaitContainerOptions { condition: "removed".to_owned() });
-            gone(docker.wait_container(name, wait).try_for_each(async |_| Ok(())).await.or_else(|error| match error {
-                Error::DockerContainerWaitError { .. } => Ok(()),
-                error => Err(error),
-            }))?;
-        } else {
-            gone(docker.remove_container(name, Some(RemoveContainerOptions { v: true, ..RemoveContainerOptions::default() })).await)?;
-        }
-        Ok(())
+    let undone = async |container: &str, outcome: Result<(), DriverError>| match outcome {
+        Ok(()) => Ok(()),
+        Err(failure) => Validated::<(), _>::fail(failure).map2(Validated::from(discarded(docker, container).await), |(), ()| ()).ok(),
     };
-    let created = async |name: &str, wanted: &Wanted| -> Result<(), DriverError> {
-        let options = CreateContainerOptions { name: Some(name.to_owned()), ..CreateContainerOptions::default() };
-        let ContainerCreateResponse { id: _, warnings } = docker.create_container(Some(options), wanted.body.clone()).await?;
-        warned(name, warnings);
-        if !wanted.uploads.is_empty() {
-            let mut archive = tar::Builder::new(Vec::new());
-            wanted.uploads.iter().try_for_each(|upload| {
-                let mut header = tar::Header::new_gnu();
-                header.set_size(u64::try_from(upload.bytes.expose_secret().len()).map_err(io::Error::other)?);
-                header.set_mode(0o600);
-                header.set_uid(upload.uid.into());
-                header.set_gid(upload.gid.into());
-                archive.append_data(&mut header, upload.path.trim_start_matches('/'), upload.bytes.expose_secret())
-            })?;
+    let made = async |container: &str, wanted: &Wanted| -> Result<(), NEVec<DriverError>> {
+        let options = CreateContainerOptions { name: Some(container.to_owned()), ..CreateContainerOptions::default() };
+        let ContainerCreateResponse { id: _, warnings } = docker.create_container(Some(options), wanted.body.clone()).await.map_err(DriverError::from)?;
+        warned(container, warnings);
+        let uploaded = async {
+            if wanted.uploads.is_empty() {
+                return Ok(());
+            }
+            let archive = archived(wanted.uploads.iter().map(|Upload { path, uid, gid, bytes }| (path.trim_start_matches('/'), 0o600, *uid, *gid, bytes.expose_secret())))?;
             let root = UploadToContainerOptions { path: "/".to_owned(), ..UploadToContainerOptions::default() };
-            docker.upload_to_container(name, Some(root), body_full(archive.into_inner()?.into())).await?;
-        }
-        Ok(())
+            Ok::<_, DriverError>(docker.upload_to_container(container, Some(root), body_full(archive.into())).await?)
+        };
+        undone(container, uploaded.await).await
     };
-    let started = async |wanted: &Wanted| -> Result<(), NEVec<DriverError>> {
-        if wanted.started {
-            docker.start_container(&wanted.name, None).await.map_err(DriverError::from)?;
-            ready(docker, wanted).await?;
+    let removed = async |container: &str| -> Result<(), DriverError> {
+        let Some(held) = inspected(docker, container).await? else { return Ok(()) };
+        let stop = held.config.and_then(|config| config.stop_timeout).map_or(0, |seconds| seconds.max(0).cast_unsigned());
+        gone(docker.clone().with_timeout(docker.timeout() + Duration::from_secs(stop)).stop_container(container, None).await)?;
+        discarded(docker, container).await
+    };
+    let swapped = async |beside: &str, wanted: &Wanted| -> Result<(), DriverError> {
+        removed(&wanted.name).await?;
+        Ok(docker.rename_container(beside, RenameContainerOptions { name: wanted.name.clone() }).await?)
+    };
+    let begun = async |wanted: &Wanted| -> Result<(), NEVec<DriverError>> {
+        if !wanted.started {
+            return Ok(());
         }
-        Ok(())
+        undone(&wanted.name, docker.start_container(&wanted.name, None).await.map_err(DriverError::from)).await?;
+        ready(docker, wanted).await
     };
     match change {
         Change::Pull(Image { name, digest, routes }) => {
-            let at = |inspected: ImageInspect| inspected.id.as_ref() == Some(&digest) || inspected.repo_digests.iter().flatten().any(|held| zirbana_catalog::digest(held) == Some(digest.as_str()));
-            let held = async || Ok::<_, DriverError>(gone(docker.inspect_image(&name).await)?.is_some_and(at));
+            let at = |image: ImageInspect| image.id.as_ref() == Some(&digest) || image.repo_digests.iter().flatten().any(|named| zirbana_catalog::digest(named) == Some(digest.as_str()));
+            let held = async || Ok::<_, NEVec<DriverError>>(gone(docker.inspect_image(&name).await)?.is_some_and(at));
             let brought = async |route: &Route| match route {
-                Route::Registry(reference) => pulled(docker, reference, None).await,
+                Route::Registry { reference, signer } => pulled(docker, reference, None, signer.as_ref()).await,
                 Route::Build { dockerfile, base, platform, epoch, tag } => {
-                    let attributes = [("build-arg:BASE", (*base).to_owned()), ("build-arg:SOURCE_DATE_EPOCH", epoch.to_string()), ("platform", platform.clone())];
-                    let made = solved(docker, dockerfile, [*base], attributes.map(|(key, value)| (key.to_owned(), value)), tag).await?;
-                    (made == digest).ok_or(DriverError::Unreproduced { built: made, pinned: digest.clone() })
+                    let attributes = [("build-arg:BASE".to_owned(), (*base).to_owned()), (format!("build-arg:{SOURCE_DATE_EPOCH}"), epoch.to_string())];
+                    let produced = solved(docker, dockerfile, [*base], platform, attributes, tag).await?;
+                    (produced == digest).ok_or(DriverError::Unreproduced { built: produced, pinned: digest.clone() })
                 }
+            };
+            let moved = |route: Route| match route {
+                Route::Registry { reference, signer: _ } => DriverError::Moved { image: reference, digest: digest.clone() },
+                Route::Build { dockerfile: _, base: _, platform: _, epoch: _, tag } => DriverError::Moved { image: tag.to_owned(), digest: digest.clone() },
             };
             if held().await? {
                 return Ok(());
             }
             let mut failed = Vec::new();
             for route in routes {
-                match brought(&route).await {
-                    Ok(()) if held().await? => return Ok(()),
-                    Ok(()) => {
-                        let image = match route {
-                            Route::Registry(reference) => reference,
-                            Route::Build { dockerfile: _, base: _, platform: _, epoch: _, tag } => tag.to_owned(),
-                        };
-                        return Err(nev![DriverError::Moved { image, digest }]);
-                    }
-                    Err(error) => {
-                        tracing::warn!(%route, error = %Report::new(&error), "a route brought no image, and the next is tried");
-                        failed.push(error);
-                    }
-                }
+                let Err(failure) = brought(&route).await else {
+                    failed.iter().map(Report::new).for_each(|earlier| tracing::warn!(%route, error = %earlier, "a route before this one brought no image"));
+                    return held().await?.ok_or_else(|| nev![moved(route)]);
+                };
+                failed.push(failure);
             }
             NEVec::try_from_vec(failed).map_or(Ok(()), Err)
         }
-        Change::CreateNetwork(network) => {
-            let name = network.name.clone();
-            let NetworkCreateResponse { id: _, warning } = docker.create_network(network).await.map_err(DriverError::from)?;
+        Change::CreateNetwork(request) => {
+            let name = request.name.clone();
+            let NetworkCreateResponse { id: _, warning } = docker.create_network(request).await.map_err(DriverError::from)?;
             warned(&name, [warning]);
             Ok(())
         }
-        Change::RemoveNetwork { name } => Ok(docker.remove_network(&name).await.map_err(DriverError::from)?),
+        Change::RemoveNetwork { name } => Ok(gone(docker.remove_network(&name).await).map(drop)?),
         Change::CreateVolume { name, body } => {
             docker.create_volume(VolumeCreateRequest { name: Some(name), ..body }).await.map_err(DriverError::from)?;
             Ok(())
         }
         Change::Create(wanted) => {
-            created(&wanted.name, &wanted).await?;
-            started(&wanted).await
+            made(&wanted.name, &wanted).await?;
+            begun(&wanted).await
         }
         Change::Recreate(wanted) => {
-            match gone(docker.inspect_container(&wanted.name, None).await).map_err(DriverError::from)? {
-                None => created(&wanted.name, &wanted).await?,
-                Some(held) => {
-                    let id = held.id.ok_or_else(|| DriverError::Unanswered { subject: wanted.name.clone() })?;
-                    let beside = format!("{}_{}", id.get(..12).unwrap_or(&id), wanted.name);
-                    created(&beside, &wanted).await?;
-                    removed(&wanted.name).await?;
-                    docker.rename_container(&beside, RenameContainerOptions { name: wanted.name.clone() }).await.map_err(DriverError::from)?;
-                }
-            }
-            started(&wanted).await
+            let held = inspected(docker, &wanted.name).await?;
+            let id = held.map(|container| container.id.ok_or_else(|| DriverError::Unanswered { subject: wanted.name.clone() })).transpose()?;
+            let Some(id) = id else {
+                made(&wanted.name, &wanted).await?;
+                return begun(&wanted).await;
+            };
+            let beside = format!("{}_{}", id.get(..12).unwrap_or(&id), wanted.name);
+            discarded(docker, &beside).await?;
+            made(&beside, &wanted).await?;
+            undone(&beside, swapped(&beside, &wanted).await).await?;
+            begun(&wanted).await
         }
         Change::Update { name, body } => Ok(docker.update_container(&name, body).await.map_err(DriverError::from)?),
         Change::Unchanged { name: _ } => Ok(()),
         Change::Remove { name } => Ok(removed(&name).await?),
     }
 }
+
+// --- [COMPOSITION] ---------------------------------------------------------------------
+
+pub mod access;
+pub mod context;
+pub mod guest;
+pub mod probe;
+pub mod registry;
+pub mod solve;
+pub mod sweep;

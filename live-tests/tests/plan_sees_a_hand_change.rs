@@ -1,4 +1,5 @@
 use core::error::Error;
+use core::num::NonZero;
 use core::{iter, slice};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -11,15 +12,18 @@ use jiff::Timestamp;
 use nonempty_collections::{NEVec, nev};
 use tokio::process::Command;
 use zirbana_document::{Container, DocumentError, decoded};
-use zirbana_drivers::docker::{Docker, DriverError, daemon, observed, reached};
-use zirbana_planner::docker::{Change, Image, Route, Steps, Wanted, network, planned, project, wanted};
+use zirbana_drivers::DriverError;
+use zirbana_drivers::docker::{Docker, daemon, observed, reached};
+use zirbana_planner::docker::{Change, Image, Pull, Route, Steps, Wanted, images, network, planned, project, wanted};
 use zirbana_planner::{Held, Holder, PlanError};
 use zirbana_resolver::{Keep, resolved};
-use zirbana_types::{Name, Os, Refusal};
+use zirbana_types::{AuthConfig, Name, Os, Refusal};
 
 use crate::support::{inner, socket};
 
 const BASE: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
+
+const PULLED: &str = "docker.io/library/busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
 
 const DIGEST: &str = "sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
 
@@ -37,10 +41,14 @@ enum Unplanned {
     Plan(#[from] PlanError),
     #[error(transparent)]
     Driver(#[from] DriverError),
+    #[error("Docker could not be read: {0:?}")]
+    Read(NEVec<DriverError>),
     #[error(transparent)]
     Docker(#[from] bollard::errors::Error),
     #[error(transparent)]
     Io(#[from] io::Error),
+    #[error("`images` gave no image of `{0}`")]
+    Imageless(oci_spec::distribution::Reference),
 }
 
 async fn cli(arguments: &[&str]) -> io::Result<String> {
@@ -60,11 +68,24 @@ async fn search(docker: &Docker, case: &str) -> Result<(Name, Wanted), Unplanned
     let resources = resolved(&document, system).map_err(Unplanned::Resolved)?;
     let [container] = <[Container<Keep>; 1]>::try_from(resources.containers).map_err(|containers| Unplanned::Containers(containers.len()))?;
     let gateway = daemon(docker).await?.gateway;
-    Ok((document.backend.clone(), wanted(&project(&document.backend), &container, gateway, DIGEST, Timestamp::now(), &[], &BTreeMap::new())?))
+    let pinned = Pull::Anonymous { digest: DIGEST.to_owned() };
+    let answered = images([(&container.image, &pinned)], Ok(&AuthConfig::default()))?;
+    Ok((
+        document.backend.clone(),
+        wanted(
+            &project(&document.backend),
+            &container,
+            gateway,
+            answered.get(&container.image).ok_or_else(|| Unplanned::Imageless(container.image.clone()))?,
+            Timestamp::now(),
+            &[],
+            &BTreeMap::new(),
+        )?,
+    ))
 }
 
 async fn plan(docker: &Docker, backend: &Name, search: &Wanted) -> Result<Planned, Unplanned> {
-    let (containers, networks, listed, volumes) = observed(docker, backend).await?;
+    let (containers, networks, listed, volumes) = observed(docker, backend, NonZero::<usize>::MIN).await.map_err(Unplanned::Read)?;
     let planned = planned(&project(backend), slice::from_ref(search), &[], &containers, &networks, &listed, &volumes);
     if let Err(PlanError::Held(held)) = planned {
         return Ok(Err(held));
@@ -135,8 +156,10 @@ async fn restart_policy_changed_by_hand_is_planned_as_an_update() -> Result<(), 
 async fn memory_limit_set_by_hand_is_planned_as_a_recreate() -> Result<(), Box<dyn Error>> {
     let (_, [before, after]) = around("hand-limit", async |search| cli(&["update", "--memory", "64m", "--memory-swap", "64m", &search.name]).await).await?;
     assert_eq!(before, Ok(kept("hand-limit")), "the container as the engine creates it is planned unchanged");
-    let ((_, search), pull) =
-        (search(&reached(&socket().await?)?, "hand-limit").await?, Change::Pull(Image { name: BASE.to_owned(), digest: DIGEST.to_owned(), routes: nev![Route::Registry(BASE.to_owned())] }));
+    let ((_, search), pull) = (
+        search(&reached(&socket().await?)?, "hand-limit").await?,
+        Change::Pull(Image { name: PULLED.to_owned(), digest: DIGEST.to_owned(), routes: nev![Route::Registry { reference: PULLED.to_owned(), signer: None }] }),
+    );
     assert_eq!(
         after,
         Ok(Steps { prepared: vec![pull], waves: vec![vec![Change::Recreate(search)]], ..Steps::default() }),
@@ -149,8 +172,10 @@ async fn memory_limit_set_by_hand_is_planned_as_a_recreate() -> Result<(), Box<d
 async fn container_made_again_by_hand_under_its_project_label_alone_is_planned_as_a_recreate() -> Result<(), Box<dyn Error>> {
     let (_, [before, after]) = recreated("hand-owned", &["zirbana.project", "zirbana.name"]).await?;
     assert_eq!(before, Ok(kept("hand-owned")), "the container as the engine creates it is planned unchanged");
-    let ((_, search), pull) =
-        (search(&reached(&socket().await?)?, "hand-owned").await?, Change::Pull(Image { name: BASE.to_owned(), digest: DIGEST.to_owned(), routes: nev![Route::Registry(BASE.to_owned())] }));
+    let ((_, search), pull) = (
+        search(&reached(&socket().await?)?, "hand-owned").await?,
+        Change::Pull(Image { name: PULLED.to_owned(), digest: DIGEST.to_owned(), routes: nev![Route::Registry { reference: PULLED.to_owned(), signer: None }] }),
+    );
     assert_eq!(
         after,
         Ok(Steps { prepared: vec![pull], waves: vec![vec![Change::Recreate(search)]], ..Steps::default() }),

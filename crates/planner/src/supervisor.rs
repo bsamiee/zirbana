@@ -90,7 +90,7 @@ pub fn files(os: Os, prefix: &str, daemon: &Daemon<Keep, Scope>, home: &Path) ->
         None => text(kept(daemon.scope, home, Own::Folder))?,
     };
     let program = match uploaded(prefix, daemon, home) {
-        Some((copy, _)) => program(copy)?,
+        Some((copy, _)) => text(copy)?.parse::<Program>().map_err(|refusal| PlanError::Refused(NEVec::new(refusal)))?,
         None => daemon.command.program.clone(),
     };
     Ok(match os {
@@ -191,6 +191,13 @@ pub fn disabled(printed: &str, label: &str) -> bool {
     printed.lines().any(|line| line.trim().strip_prefix('"').and_then(|line| line.strip_prefix(label)).and_then(|line| line.strip_prefix('"')) == Some(" => disabled"))
 }
 
+#[must_use]
+pub fn labels(printed: &str, prefix: &str) -> BTreeSet<String> {
+    let section = printed.lines().map(str::trim).skip_while(|line| line.strip_suffix(" = {") != Some("services")).skip(1);
+    let listed = section.take_while(|line| line.strip_prefix('}').is_none()).filter_map(|line| line.rsplit_once(char::is_whitespace));
+    listed.map(|(_, label)| label).filter(|label| label.starts_with(prefix)).map(str::to_owned).collect()
+}
+
 pub fn planned(
     os: Os,
     prefix: &str,
@@ -286,11 +293,17 @@ pub fn timer(os: Os, scope: Scope, home: &Path, version: &str) -> Result<BTreeMa
         Scope::User => vec!["--home".to_owned(), text(home.to_owned())?],
         Scope::System => vec!["--system".to_owned()],
     };
-    let copy = program(kept(scope, home, Own::Engine { version }))?;
+    let copy = text(kept(scope, home, Own::Engine { version }))?;
+    let tended = iter::chain([copy.as_str(), "tend"], swept.iter().map(String::as_str));
     let folder = folder(os, scope, home);
     Ok(match os {
-        Os::Macos => BTreeMap::from([(folder.join(format!("{name}.plist")), launchd::timer(&name, scope, copy.as_ref(), &swept, &text(kept(scope, home, Own::Log { name: &name }))?))]),
-        Os::Linux => systemd::timer(&copy, &swept).map(|(extension, unit)| (folder.join(format!("{name}.{extension}")), unit.into_bytes())).into(),
+        Os::Macos => {
+            let job = folder.join(format!("{name}.plist"));
+            let log = text(kept(scope, home, Own::Log { name: &name }))?;
+            let removed = [text(job.clone())?, log.clone(), text(kept(scope, home, Own::In(Subfolder::Logs)))?, text(kept(scope, home, Own::Folder))?];
+            BTreeMap::from([(job, launchd::timer(&name, scope, &removed, tended, &log))])
+        }
+        Os::Linux => systemd::timer(&folder, &name, scope, tended)?,
     })
 }
 
@@ -313,9 +326,11 @@ pub(crate) fn names(os: Os, bytes: &[u8], program: &str) -> bool {
 
 fn text(path: PathBuf) -> Result<String, PlanError> { path.into_os_string().into_string().map_err(|path| PlanError::Path { path: PathBuf::from(path) }) }
 
-fn program(path: PathBuf) -> Result<Program, PlanError> { text(path)?.parse::<Program>().map_err(|refusal| PlanError::Refused(NEVec::new(refusal))) }
-
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
 mod launchd;
 mod systemd;
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub use launchd::exit_timeout;

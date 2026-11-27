@@ -3,6 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde::Deserialize;
+use serde_with::serde_as;
+use zirbana_types::Text;
 
 use super::DEBIAN;
 use super::closure::{Closure, ClosureError, Evaluation, Images, inside, joined, present, rooted, within};
@@ -15,8 +17,10 @@ struct Pyproject {
     project: Project,
 }
 
+#[serde_as]
 #[derive(Deserialize)]
 struct Project {
+    #[serde_as(deserialize_as = "Text")]
     name: String,
 }
 

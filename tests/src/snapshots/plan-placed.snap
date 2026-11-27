@@ -1,7 +1,10 @@
 ---
 source: tests/src/plan.rs
-expression: plan.to_string()
+expression: text
 ---
+image docker.io/library/busybox@sha256:8888888888888888888888888888888888888888888888888888888888888888: at sha256:8888888888888888888888888888888888888888888888888888888888888888
+image ghcr.io/bsamiee/index:2 signed by ghcr.io: at sha256:9999999999999999999999999999999999999999999999999999999999999999
+container index: on web
 container search: on box
 daemon sync: on web
 instance main: on box

@@ -249,7 +249,7 @@ fn every_wanted_port_takes_one_loopback_port_of_its_own() -> Result<(), Failure>
     let names = (0..40).map(|index| Name::try_new(format!("part{index}"))).collect::<Result<Vec<_>, _>>()?;
     let containers = (1..=10_u16).filter_map(NonZero::new).collect::<Vec<_>>();
     let wanted = names.iter().flat_map(|name| containers.iter().map(move |&port| (name, port))).collect::<Vec<_>>();
-    let (after, replaced) = ported(&held, iter::chain(&wanted, &wanted).copied(), &BTreeSet::new())?;
+    let (after, replaced) = ported(&held, iter::chain(&wanted, &wanted).copied(), &BTreeSet::new(), &BTreeSet::new())?;
     let ports = after.instances.iter().flat_map(|(name, kept)| kept.ports.iter().map(move |(port, loopback)| ((name.clone(), *port), *loopback))).collect::<BTreeMap<_, _>>();
     let loopbacks = ports.values().collect::<BTreeSet<_>>();
     assert_eq!((ports.len(), loopbacks.len(), replaced.len()), (400, 400, 0), "40 instances of 10 ports, each named twice: a port apart for each, none replaced");
@@ -272,11 +272,21 @@ fn a_kept_port_another_process_holds_is_replaced_where_its_instance_is_wanted(
     let taken = TcpListener::bind((holder, was.get()))?;
     let held = record([("postgres", instance(&[], &[(server.get(), was.get())], vec![])?)])?;
     let (asked, port) = (Name::try_new(asking.0)?, NonZero::<u16>::try_from(asking.1)?);
-    let (after, named) = ported(&held, [(&asked, port)], &published.then_some(was).into_iter().collect())?;
+    let (after, named) = ported(&held, [(&asked, port)], &published.then_some(was).into_iter().collect(), &BTreeSet::new())?;
     drop(taken);
     let now = after.instances.get(&postgres).and_then(|kept| kept.ports.get(&server)).copied();
     let want = replaced.then(|| Replaced { instance: postgres.clone(), port: server, was }).into_iter().collect::<BTreeSet<_>>();
     assert_eq!((now == Some(was), named), (!replaced, want), "kept {was}, held on {holder}, published {published}, asked {asking:?}: now {now:?}");
+    Ok(())
+}
+
+#[test]
+fn a_kept_port_docker_refused_is_replaced_though_its_bind_would_pass() -> Result<(), Failure> {
+    let (was, postgres, server) = (unheld()?, Name::try_new("postgres")?, NonZero::<u16>::try_from(5432)?);
+    let held = record([("postgres", instance(&[], &[(server.get(), was.get())], vec![])?)])?;
+    let (after, replaced) = ported(&held, [(&postgres, server)], &BTreeSet::new(), &BTreeSet::from([was]))?;
+    let now = after.instances.get(&postgres).and_then(|kept| kept.ports.get(&server)).copied();
+    assert_eq!((replaced, now == Some(was)), (BTreeSet::from([Replaced { instance: postgres, port: server, was }]), false), "kept {was}, free on this computer and refused by Docker: now {now:?}");
     Ok(())
 }
 

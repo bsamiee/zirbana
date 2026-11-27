@@ -35,7 +35,7 @@ fn a_fresh_database_naming_queues_takes_its_mover_its_schema_its_rows_and_its_gr
     let mut want = ["api_db", "api_db_mover", "media_transcoded"].map(|role| Step::CreateRole { role: role.to_owned() }).to_vec();
     want.extend([
         Step::CreateDatabase { name: database(), owner: database() },
-        Step::Grant { database: database(), owner: database() },
+        Step::Grant { database: database(), structured: false },
         Step::Bound { database: database(), bound: ALONE },
         Step::Install { database: database(), mover: "api_db_mover".to_owned() },
     ]);

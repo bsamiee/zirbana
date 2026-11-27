@@ -85,7 +85,7 @@ async fn a_plan_changes_nothing_and_a_second_apply_of_one_definition_changes_not
     };
     let held = async || {
         let inspected = reached(&socket).map_err(io::Error::other)?.inspect_container(CONTAINER, None).await.map_err(io::Error::other)?;
-        let status = observed_status(On::Here, Os::Macos, Scope::User, DAEMON).await.map_err(io::Error::other)?;
+        let status = observed_status(On::Here(Os::Macos), Scope::User, DAEMON).await.map_err(io::Error::other)?;
         io::Result::Ok((inspected.id, inspected.state.and_then(|state| state.running), status))
     };
 
@@ -104,7 +104,8 @@ async fn a_plan_changes_nothing_and_a_second_apply_of_one_definition_changes_not
         "a first plan starts the guest, installs the engine's copy and its timer, plans its containers once it runs, and loads the daemon"
     );
     assert_eq!(planned_nothing, (false, false), "a plan starts no guest and writes no daemon's file");
-    let applied = format!("guest: start\nengine {VERSION}: write\ntimer {timer}: load\nimage {BASE}: pull\nnetwork {NETWORK}: create\ncontainer {CONTAINER}: create\ndaemon {DAEMON}: load\n");
+    let applied =
+        format!("guest: start\nengine {VERSION}: write\ntimer {timer}: load\nimage docker.io/library/{BASE}: pull\nnetwork {NETWORK}: create\ncontainer {CONTAINER}: create\ndaemon {DAEMON}: load\n");
     assert_eq!((first_apply.0, first_apply.1), (Some(0), applied), "the guest, the engine's copy and its timer, then the pull, the network, the container, and the daemon");
     assert_eq!(running, Some(true), "a container whose `start` is `'boot'` runs once applied");
     assert!(matches!(loaded, Status::Running { pid: _ }), "the loaded daemon runs its program, where its status is {loaded:?}");

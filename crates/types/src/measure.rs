@@ -11,9 +11,9 @@ use crate::{Refusal, Rule};
 // --- [MODELS] --------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, DeserializeFromStr, JsonSchema, derive_more::AsRef, derive_more::Display)]
-#[schemars(description = "A span of time above zero, as jiff reads text: its friendly form (`'2d'`, `'30s'`, `'1h 30m'`) or ISO 8601 \
-    (`'PT30S'`).\n\nA day counts 24 hours, so `'2d'` and `'48h'` are one length, and a month or a year, whose length no count of days fixes, is \
-    refused.")]
+#[schemars(description = "A span of time above zero in whole microseconds, as jiff reads text: its friendly form (`'2d'`, `'30s'`, \
+    `'1h 30m'`) or ISO 8601 (`'PT30S'`).\n\nA day counts 24 hours, so `'2d'` and `'48h'` are one length, a month or a year, whose length no count \
+    of days fixes, is refused, and so is a part of a microsecond, which PostgreSQL's `interval` and systemd's times cannot hold.")]
 #[schemars(with = "String")]
 #[display("{_0:#}")]
 pub struct Duration(SignedDuration);
@@ -74,7 +74,7 @@ impl FromStr for Size {
 
 fn length(text: &str, rule: Rule) -> Result<SignedDuration, Refusal> {
     match text.parse::<Span>().and_then(|span| span.to_duration(SpanRelativeTo::days_are_24_hours())) {
-        Ok(length) if length.is_positive() => Ok(length),
+        Ok(length) if length.is_positive() && length.subsec_nanos() % 1_000 == 0 => Ok(length),
         Ok(_) | Err(_) => Err(Refusal::Value { rule, found: text.to_owned() }),
     }
 }

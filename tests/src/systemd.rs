@@ -63,7 +63,7 @@ fn rendered(stated: &str, home: &str) -> Result<BTreeMap<PathBuf, String>, Failu
     "systemd-unit-every-field"
 )]
 #[case::manual_daemon_that_never_restarts(
-    r#"{"id":"daemon:sync","command":["/opt/sync/sync"],"keep":{"start":"manual","restart":"never","ready":{"tcp":9100,"within":"30s"},"stop":{"within":"1s 1ns"}}}"#,
+    r#"{"id":"daemon:sync","command":["/opt/sync/sync"],"keep":{"start":"manual","restart":"never","ready":{"tcp":9100,"within":"30s"},"stop":{"within":"1s 1us"}}}"#,
     "systemd-unit-manual"
 )]
 fn each_daemon_renders_its_unit_and_environment_file(#[case] stated: &str, #[case] snapshot: &str) -> Outcome {

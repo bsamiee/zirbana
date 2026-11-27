@@ -1,13 +1,12 @@
 use core::num::NonZero;
 use core::{fmt, iter};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use bytesize::ByteSize;
 use itertools::Itertools as _;
 use nonempty_collections::NEVec;
-use secrecy::SecretString;
 use serde::{Serialize, Serializer};
 use shlex::{QuoteError, Quoter};
 use zirbana_document::Target;
@@ -15,7 +14,7 @@ use zirbana_resolver::{Form, Placed, Placement, Resources, Routed, Run};
 use zirbana_types::{Command, ProcessReference, Refusal, Restart, Scope, Secret, Size, Subject};
 
 use crate::docker::guest::Guest;
-use crate::docker::{self, Steps};
+use crate::docker::{self, Image, Steps};
 use crate::supervisor;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -78,14 +77,14 @@ enum Runs {
 #[derive(Debug)]
 pub enum Plan {
     Local(Local),
-    Placed(Placement),
+    Placed { placement: Placement, images: Vec<Image> },
 }
 
 impl fmt::Display for Plan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Local(local) => fmt::Display::fmt(&rows(local), f),
-            Self::Placed(placement) => fmt::Display::fmt(&placed(placement), f),
+            Self::Placed { placement, images } => fmt::Display::fmt(&placed(placement, images), f),
         }
     }
 }
@@ -95,7 +94,7 @@ impl Serialize for Plan {
     where S: Serializer {
         match self {
             Self::Local(local) => rows(local).serialize(serializer),
-            Self::Placed(placement) => placed(placement).serialize(serializer),
+            Self::Placed { placement, images } => placed(placement, images).serialize(serializer),
         }
     }
 }
@@ -218,10 +217,10 @@ pub fn installed(version: &str, differs: bool, scope: Scope, name: String, timer
     Install { version: version.to_owned(), differs, timer: supervisor::Change { name, scope, act, upload: None, ready: None } }
 }
 
-pub fn unheld(wanted: BTreeMap<Secret, Subject>, held: &BTreeMap<String, SecretString>, within: &Subject) -> Result<(), NEVec<Refusal>> {
+pub fn unheld(wanted: BTreeMap<Secret, Subject>, held: &BTreeSet<String>, within: &Subject) -> Result<(), NEVec<Refusal>> {
     let holds = |secret: &Secret| match secret {
-        Secret::Named(name) => held.contains_key(name),
-        Secret::Credential(sets) => sets.iter().any(|set| set.iter().all(|name| held.contains_key(*name))),
+        Secret::Named(name) => held.contains(name),
+        Secret::Credential(sets) => sets.iter().any(|set| set.iter().all(|name| held.contains(*name))),
     };
     let refused = wanted.into_iter().filter(|(secret, _)| !holds(secret));
     let refused = refused.map(|(secret, reader)| Refusal::Unresolved { subject: reader, names: Subject::Secret(secret), within: Box::new(within.clone()) });
@@ -260,7 +259,7 @@ where for<'any> &'any C: Into<Option<&'any Steps>> {
     Rows::Local { guest, restarted, engine, containers: planned, daemons }
 }
 
-fn placed(placement: &Placement) -> Rows<'_> {
+fn placed<'plan>(placement: &'plan Placement, images: &'plan [Image]) -> Rows<'plan> {
     let Placement { resources: Resources { containers, daemons, instances }, processes, routes } = placement;
     let dotted = |ProcessReference { app, process }: &ProcessReference| format!("{}.{process}", app.name);
     let containers = containers.iter().map(|container| (Thing::Container, Cow::Borrowed(container.id.name.as_ref()), Said::On(container.on.name.as_ref())));
@@ -297,6 +296,7 @@ fn placed(placement: &Placement) -> Rows<'_> {
         };
         Row { thing: Thing::Route, name: Cow::Owned(address), said: Said::To(to) }
     });
-    let placed = containers.chain(daemons).chain(instances).chain(processes).map(|(thing, name, said)| Row { thing, name, said });
+    let images = images.iter().map(|image| (Thing::Image, Cow::Owned(image.routes.iter().format(", ").to_string()), Said::At(image.digest.clone())));
+    let placed = images.chain(containers).chain(daemons).chain(instances).chain(processes).map(|(thing, name, said)| Row { thing, name, said });
     Rows::Placed { placed: placed.sorted_unstable().collect(), routes: routes.sorted_unstable().collect() }
 }

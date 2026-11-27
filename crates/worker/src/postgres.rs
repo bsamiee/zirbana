@@ -39,7 +39,7 @@ pub enum Disposition {
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
-pub(crate) const VERSION: i32 = 1;
+pub(crate) const VERSION: i32 = include!("postgres.version");
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -259,6 +259,7 @@ pub async fn install(pool: &PgPool, homes: impl IntoIterator<Item = Home<'_>>) -
         let installed = sqlx::query_scalar::<_, i32>("SELECT version FROM zirbana.self").fetch_one(&mut *transaction).await?;
         (installed == VERSION).ok_or(WorkerError::Version { installed })?;
     } else {
+        sqlx::query("SELECT set_config('zirbana.version', $1::text, true)").bind(VERSION).execute(&mut *transaction).await?;
         sqlx::raw_sql(include_str!("postgres.sql")).execute(&mut *transaction).await?;
     }
     sqlx::query(

@@ -342,6 +342,7 @@ fn attach_answers_each_line_of_its_input_and_refuses_what_no_fixture_serves() ->
         line(json!({ "jsonrpc": "2.0", "id": 4, "method": "fixture", "params": { "request": { "stream": {} }, "instance": "shared" } }).to_string()),
         line(json!({ "jsonrpc": "2.0", "id": 5, "method": "fixture", "params": { "request": "queue", "instance": "own" } }).to_string()),
         line(json!({ "jsonrpc": "2.0", "id": 6, "method": "release", "params": { "handle": 7 } }).to_string()),
+        line(json!({ "jsonrpc": "2.0", "id": 7, "method": "hold", "params": { "label": label } }).to_string()),
     ];
     let mut input = attach.stdin.take().ok_or_else(|| io::Error::other("no input"))?;
     lines.iter().try_for_each(|line| input.write_all(line))?;
@@ -350,7 +351,7 @@ fn attach_answers_each_line_of_its_input_and_refuses_what_no_fixture_serves() ->
     drop(connection);
     let mut answers = ended.stdout.lines().skip(1).map(|answer| decoded::<Refused>(&answer?).map(|Refused { id, error: Fault { code } }| (id, code))).collect::<io::Result<Vec<_>>>()?;
     answers.sort_unstable();
-    let expected = vec![(None, -32700), (Some(1), -32601), (Some(2), -32602), (Some(3), -32602), (Some(4), -32603), (Some(5), -32603), (Some(6), -32602)];
+    let expected = vec![(None, -32700), (Some(1), -32601), (Some(2), -32602), (Some(3), -32602), (Some(4), -32603), (Some(5), -32603), (Some(6), -32602), (Some(7), -32601)];
     assert_eq!((answers, ExitCode::try_from(ended.status)), (expected, Ok(ExitCode::Ok)), "{}", String::from_utf8_lossy(&ended.stderr));
     Ok(())
 }

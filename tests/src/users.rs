@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use rstest::rstest;
 use secrecy::SecretString;
 use serde_json::{Value, json};
-use zirbana_planner::share::{Acl, Call, Identity, Kept, Objects, User, calls, policy, rules, users};
+use zirbana_planner::share::{Access, Acl, Call, Identity, Kept, Objects, Status, User, calls, policy, rules, users};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -13,8 +13,8 @@ const OTHER: &str = "B9xT2kQ7wM4nZ1cV8rH5dL0pS6gF3jYa";
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn listing(bucket: bool, keys: &[(&str, bool)], stated: Option<Value>) -> Objects {
-    Objects { bucket, user: Some(Identity { keys: keys.iter().map(|(key, active)| ((*key).to_owned(), *active)).collect(), policy: stated }) }
+fn listing(bucket: bool, keys: &[(&str, Status)], stated: Option<Value>) -> Objects {
+    Objects { bucket, user: Some(Identity { keys: keys.iter().map(|(key, status)| ((*key).to_owned(), *status)).collect(), policy: stated }) }
 }
 
 // --- [VALKEY]
@@ -30,24 +30,17 @@ fn a_users_rules_grant_its_prefix_over_the_sha_256_of_its_password() {
     &["blog_cache", "shop_cache", "portfolio_cache", "cart_cache", "blog_cache"],
     &[("shop_cache", User::Off), ("portfolio_cache", User::Current), ("cart_cache", User::Stale), ("old_cache", User::Stale), ("idle_cache", User::Current), ("gone_cache", User::Off)],
     &[
-        Acl::Set { user: "blog_cache".to_owned() },
-        Acl::Set { user: "shop_cache".to_owned() },
-        Acl::Set { user: "cart_cache".to_owned() },
-        Acl::Off { user: "old_cache".to_owned() },
-        Acl::Off { user: "idle_cache".to_owned() },
+        Acl { user: "blog_cache".to_owned(), access: Access::Set },
+        Acl { user: "shop_cache".to_owned(), access: Access::Set },
+        Acl { user: "cart_cache".to_owned(), access: Access::Set },
+        Acl { user: "old_cache".to_owned(), access: Access::Off },
+        Acl { user: "idle_cache".to_owned(), access: Access::Off },
     ]
 )]
 #[case::nothing_to_change(&["portfolio_cache"], &[("portfolio_cache", User::Current), ("gone_cache", User::Off)], &[])]
-fn each_user_not_current_is_set_each_unasked_user_is_set_off_and_a_change_ends_in_one_save(#[case] wanted: &[&str], #[case] observed: &[(&str, User)], #[case] want: &[Acl]) {
-    let saving = |step: &&Acl| match step {
-        Acl::Save => true,
-        Acl::Set { user: _ } | Acl::Off { user: _ } => false,
-    };
+fn each_user_not_current_is_set_and_each_unasked_user_is_set_off(#[case] wanted: &[&str], #[case] observed: &[(&str, User)], #[case] want: &[Acl]) {
     let got = users(wanted, &observed.iter().map(|(user, state)| ((*user).to_owned(), *state)).collect());
-    let (saves, changes): (Vec<&Acl>, Vec<&Acl>) = got.iter().partition(saving);
-    let each = changes.len() == want.len() && want.iter().all(|step| changes.contains(&step));
-    let ended = saves.len() == usize::from(!want.is_empty()) && got.last().is_none_or(|step| saving(&step));
-    assert!(each && ended, "{wanted:?} over {observed:?}\n  got:  {got:?}\n  want: {want:?} then one `ACL SAVE`");
+    assert!(got.len() == want.len() && want.iter().all(|step| got.contains(step)), "{wanted:?} over {observed:?}\n  got:  {got:?}\n  want: {want:?} in any order");
 }
 
 // --- [SEAWEEDFS]
@@ -80,11 +73,14 @@ fn a_bucket_shares_policy_reaches_its_own_bucket_alone() {
     vec![Call::CreateUser { user: "portfolio-files".to_owned() }, Call::CreateAccessKey { user: "portfolio-files".to_owned() }, Call::PutUserPolicy { user: "portfolio-files".to_owned() }]
 )]
 #[case::its_key_absent(Some(listing(true, &[], Some(policy("portfolio-files")))), vec![Call::CreateAccessKey { user: "portfolio-files".to_owned() }])]
-#[case::its_key_inactive(Some(listing(true, &[(KEY, false)], Some(policy("portfolio-files")))), vec![Call::Enable { user: "portfolio-files".to_owned(), key: KEY.to_owned() }])]
-#[case::policy_of_another_bucket(Some(listing(true, &[(KEY, true)], Some(policy("old-files")))), vec![Call::PutUserPolicy { user: "portfolio-files".to_owned() }])]
+#[case::its_key_inactive(
+    Some(listing(true, &[(KEY, Status::Inactive)], Some(policy("portfolio-files")))),
+    vec![Call::UpdateAccessKey { user: "portfolio-files".to_owned(), key: KEY.to_owned(), status: Status::Active }]
+)]
+#[case::policy_of_another_bucket(Some(listing(true, &[(KEY, Status::Active)], Some(policy("old-files")))), vec![Call::PutUserPolicy { user: "portfolio-files".to_owned() }])]
 #[case::another_key_active_beside_an_inactive_one(
-    Some(listing(true, &[(KEY, true), (OTHER, true), ("Q1wE2rT3yU4iO5pA6sD7fG8hJ9kL0zXc", false)], Some(policy("portfolio-files")))),
-    vec![Call::Retire { user: "portfolio-files".to_owned(), key: OTHER.to_owned() }]
+    Some(listing(true, &[(KEY, Status::Active), (OTHER, Status::Active), ("Q1wE2rT3yU4iO5pA6sD7fG8hJ9kL0zXc", Status::Inactive)], Some(policy("portfolio-files")))),
+    vec![Call::UpdateAccessKey { user: "portfolio-files".to_owned(), key: OTHER.to_owned(), status: Status::Inactive }]
 )]
 fn a_wanted_bucket_share_takes_what_was_observed_missing_in_order(#[case] observed: Option<Objects>, #[case] want: Vec<Call>) {
     let context = format!("`portfolio-files` over {observed:?}");
@@ -94,6 +90,6 @@ fn a_wanted_bucket_share_takes_what_was_observed_missing_in_order(#[case] observ
 
 #[test]
 fn a_bucket_share_no_request_asks_retires_its_active_keys_and_keeps_its_bucket() {
-    let observed = BTreeMap::from([("old-files".to_owned(), listing(true, &[(KEY, true), (OTHER, false)], Some(policy("old-files"))))]);
-    assert_eq!(calls(&[], &observed), vec![Call::Retire { user: "old-files".to_owned(), key: KEY.to_owned() }], "the active key alone, and no bucket call");
+    let observed = BTreeMap::from([("old-files".to_owned(), listing(true, &[(KEY, Status::Active), (OTHER, Status::Inactive)], Some(policy("old-files"))))]);
+    assert_eq!(calls(&[], &observed), vec![Call::UpdateAccessKey { user: "old-files".to_owned(), key: KEY.to_owned(), status: Status::Inactive }], "the active key alone, and no bucket call");
 }

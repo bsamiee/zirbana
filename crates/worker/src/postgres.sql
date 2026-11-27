@@ -772,5 +772,5 @@ create index intake_order on zirbana.intake (stream, at, id);
 
 -- --- [ROWS]
 
-insert into zirbana.self (version) values (1);
+insert into zirbana.self (version) values (current_setting('zirbana.version')::int);
 insert into zirbana.high default values;

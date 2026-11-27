@@ -1,12 +1,12 @@
 use core::assert_matches;
-use core::num::TryFromIntError;
+use core::num::{NonZero, TryFromIntError};
 use core::time::Duration;
 use std::io;
 use std::path::Path;
 use std::process::Stdio;
 
 use bollard::Docker;
-use bollard::query_parameters::ListContainersOptions;
+use bollard::query_parameters::{ListContainersOptions, RemoveContainerOptions};
 use cargo_metadata::camino::Utf8PathBuf;
 use futures::future;
 use nonempty_collections::NEVec;
@@ -19,8 +19,9 @@ use sqlx::postgres::PgConnection;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::time::{self, Instant};
-use zirbana_drivers::docker::removal::removed;
-use zirbana_drivers::docker::{DriverError, reached};
+use zirbana_drivers::DriverError;
+use zirbana_drivers::docker::reached;
+use zirbana_drivers::docker::sweep::removed;
 use zirbana_planner::docker::{Label, endpoint};
 use zirbana_types::Os;
 
@@ -37,6 +38,8 @@ enum Untried {
     Io(#[from] io::Error),
     #[error(transparent)]
     Docker(#[from] bollard::errors::Error),
+    #[error(transparent)]
+    Driver(#[from] DriverError),
     #[error(transparent)]
     Postgres(#[from] sqlx::Error),
     #[error(transparent)]
@@ -222,7 +225,7 @@ async fn fixture_gives_each_test_a_database_from_one_template_and_a_killed_run_l
         Ok::<_, Untried>((joined, one, two, servers, counts, pooled, template, owned, unowned, released, gone, killed.elapsed()))
     }
     .await;
-    let cleared = removed(&docker, &label).await;
+    let cleared = removed(&docker, &label, NonZero::<usize>::MIN).await;
     let idle = listening(&folder).await;
     drop(home);
     let (joined, one, two, servers, counts, pooled, template, owned, unowned, released, gone, after) = run?;
@@ -306,7 +309,8 @@ await lines.next();
     .await;
     let cleared = async {
         let held = listed(&docker, None).await?;
-        let failed = future::join_all(held.iter().filter_map(|(_, label)| label.as_deref()).map(|label| removed(&docker, label))).await.into_iter().filter_map(Result::err).flatten();
+        let failed =
+            future::join_all(held.iter().filter_map(|(_, label)| label.as_deref()).map(|label| removed(&docker, label, NonZero::<usize>::MIN))).await.into_iter().filter_map(Result::err).flatten();
         NEVec::try_from_vec(failed.collect()).map_or(Ok(()), |failures| Err(Untried::Removed(failures)))
     }
     .await;
@@ -318,6 +322,38 @@ await lines.next();
     assert_matches!(during, Ok(1), "the fixture's URL logs in");
     assert_eq!((said.as_deref(), status.success()), (Some("released"), true), "the test ends its scope and exits 0");
     assert_matches!(after, Err(sqlx::Error::Database(_)), "the end of an `await using` scope releases the fixture");
+    assert!(!idle?, "the session process ends idle");
+    Ok(())
+}
+
+#[tokio::test]
+async fn shared_server_found_without_its_pooler_is_made_again_whole() -> Result<(), Untried> {
+    let (engine, socket) = (built("zirbana", &["--package", "zirbana-cli"], []).await?, socket().await?);
+    let (home, folder) = home(&socket).await?;
+    let docker = reached(&endpoint(SYSTEM, home.path()))?;
+    let app = tempfile::tempdir()?;
+    let request = json!({ "postgres": {} });
+    let (mut attached, label) = Attached::started(&engine, home.path(), app.path(), 0).await?;
+    let server = format!("zirbana.fixture.{label}.postgres");
+    let run = async {
+        let first = attached.fixture(&request, "shared").await?;
+        attached.release(first.handle).await?;
+        docker.remove_container(&format!("{server}-pgbouncer"), Some(RemoveContainerOptions { force: true, ..RemoveContainerOptions::default() })).await?;
+        let second = attached.fixture(&request, "shared").await?;
+        let servers = listed(&docker, Some(&label)).await?.into_iter().map(|(name, _)| name).collect::<Vec<_>>();
+        let pooled = logged(&second.values.pool_url).await;
+        attached.release(second.handle).await?;
+        Ok::<_, Untried>((servers, pooled))
+    }
+    .await;
+    drop(attached);
+    let cleared = removed(&docker, &label, NonZero::<usize>::MIN).await;
+    let idle = listening(&folder).await;
+    drop(home);
+    let (servers, pooled) = run?;
+    cleared.map_err(Untried::Removed)?;
+    assert_eq!(servers, [server.clone(), format!("{server}-pgbouncer")], "a server whose pooler is gone is removed and made again with its pooler");
+    assert_matches!(pooled, Ok(1), "the server made again logs in through its pooler");
     assert!(!idle?, "the session process ends idle");
     Ok(())
 }

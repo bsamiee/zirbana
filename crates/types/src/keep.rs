@@ -9,9 +9,10 @@ use schemars::JsonSchema;
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, Error as _, MapAccess, Unexpected, Visitor};
 use serde::{Deserialize, Deserializer};
+use serde_with::de::DeserializeAsWrap;
 use serde_with::{DeserializeFromStr, serde_as};
 
-use crate::{Duration, ExternallyTagged, Refusal, Rule, Tagged};
+use crate::{Duration, ExternallyTagged, Refusal, Rule, Tagged, Text};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -207,7 +208,7 @@ struct Probe {
     #[serde(deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize")]
     tcp: Option<NonZero<u16>>,
     #[serde(deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize")]
-    exec: Option<Command>,
+    exec: Option<DeserializeAsWrap<Command, Text>>,
     within: Duration = Ready::within(),
 }
 
@@ -224,7 +225,7 @@ impl<'de> Tagged<'de> for Ready {
         match Probe::deserialize(MapAccessDeserializer::new(map))? {
             Probe { http: Some(http), tcp: None, exec: None, within } => Ok(Self::Http(HttpProbe { http, within })),
             Probe { http: None, tcp: Some(tcp), exec: None, within } => Ok(Self::Tcp(TcpProbe { tcp, within })),
-            Probe { http: None, tcp: None, exec: Some(exec), within } => Ok(Self::Exec(ExecProbe { exec, within })),
+            Probe { http: None, tcp: None, exec: Some(exec), within } => Ok(Self::Exec(ExecProbe { exec: exec.into_inner(), within })),
             Probe { http: _, tcp: _, exec: _, within: _ } => Err(A::Error::invalid_value(Unexpected::Map, &Self::EXPECTED)),
         }
     }

@@ -5,6 +5,7 @@ use std::path::Path;
 
 use nonempty_collections::{NEVec, nev};
 use semver::Version;
+use zirbana_document::UserName;
 
 use crate::PlanError;
 
@@ -22,7 +23,7 @@ pub const GROUP: &str = "docker";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Login {
-    pub name: String,
+    pub name: UserName,
     pub uid: u32,
 }
 
@@ -31,7 +32,8 @@ pub struct Login {
 #[must_use]
 pub fn login(passwd: &str, uid: u32) -> Option<Login> {
     passwd.lines().find_map(|line| match line.split(':').next_chunk().ok()? {
-        [name, _, id] if id.parse() == Ok(uid) => Some(Login { name: name.to_owned(), uid }),
+        #[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error, reason = "A name `UserName` refuses is no login `usermod` can be handed, so it answers as a user id with no entry"))]
+        [name, _, id] if id.parse() == Ok(uid) => name.parse::<UserName>().ok().map(|name| Login { name, uid }),
         [_, _, _] => None,
     })
 }
@@ -39,7 +41,7 @@ pub fn login(passwd: &str, uid: u32) -> Option<Login> {
 #[must_use]
 pub fn installing(script: &Path, login: &Login, terminal: bool) -> NEVec<NEVec<OsString>> {
     let install = nev![OsString::from("sh"), script.as_os_str().to_owned(), OsString::from("--version"), OsString::from(RELEASE.to_string())];
-    let join = nev![OsString::from("usermod"), OsString::from("-aG"), OsString::from(GROUP), OsString::from(&login.name)];
+    let join = nev![OsString::from("usermod"), OsString::from("-aG"), OsString::from(GROUP), OsString::from(login.name.as_ref())];
     let prompt = (!terminal).then_some(OsStr::new("-n"));
     let escalated = |step: NEVec<OsString>| NEVec::from((OsString::from("sudo"), iter::chain(prompt.map(OsStr::to_owned), step).collect()));
     if login.uid == 0 { nev![install] } else { nev![escalated(install), escalated(join)] }
@@ -47,11 +49,11 @@ pub fn installing(script: &Path, login: &Login, terminal: bool) -> NEVec<NEVec<O
 
 pub fn regrouped(groups: &str, login: &Login, held: &[u32], invocation: impl IntoIterator<Item: AsRef<OsStr>>) -> Result<[OsString; 4], PlanError> {
     let listed = groups.lines().find_map(|line| match line.split(':').next_chunk().ok()? {
-        [GROUP, _, id, members] if members.split(',').any(|member| member == login.name) => Some(id.parse::<u32>()),
+        [GROUP, _, id, members] if members.split(',').any(|member| member == login.name.as_ref()) => Some(id.parse::<u32>()),
         [_, _, _, _] => None,
     });
     match listed.transpose()? {
-        None => Err(PlanError::Unlisted { user: login.name.clone() }),
+        None => Err(PlanError::Unlisted { user: login.name.as_ref().to_owned() }),
         Some(id) if held.contains(&id) => Err(PlanError::Grouped),
         Some(_) => {
             let words = invocation.into_iter().collect::<Vec<_>>();

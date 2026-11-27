@@ -1,8 +1,8 @@
 #![feature(deref_patterns)]
 
+use core::future;
 use core::pin::pin;
 use core::time::Duration;
-use core::{future, iter};
 use std::io::{self, ErrorKind};
 use std::path::Path;
 
@@ -18,8 +18,9 @@ use tokio::net::TcpStream;
 use tokio::process::Command;
 use tokio::time::{self, Instant};
 use zirbana_catalog::{Built, Digests, Member, Pin, pin};
+use zirbana_drivers::DriverError;
 use zirbana_drivers::docker::solve::solved;
-use zirbana_drivers::docker::{Docker, DriverError, changed, daemon, digest, reached};
+use zirbana_drivers::docker::{Docker, changed, daemon, reached};
 use zirbana_planner::docker::{Change, Daemon, Gateway, Image, Route, Store, image};
 
 const REPOSITORY: &str = "zirbana-trial-image-postgres";
@@ -38,7 +39,7 @@ async fn docker() -> Result<Docker, Error> {
     let output = Command::new("docker").args(["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]).output().await?;
     output.status.success().ok_or_else(|| io::Error::other(format!("docker context inspect ended with {}: {}", output.status, String::from_utf8_lossy(&output.stderr))))?;
     let host = str::from_utf8(&output.stdout)?.trim_end();
-    reached(Path::new(host.strip_prefix("unix://").ok_or_else(|| io::Error::other(format!("the current context names {host}, which is no Unix socket")))?))
+    Ok(reached(Path::new(host.strip_prefix("unix://").ok_or_else(|| io::Error::other(format!("the current context names {host}, which is no Unix socket")))?)).map_err(io::Error::other)?)
 }
 
 fn built_pin() -> Result<Built, Error> {
@@ -56,12 +57,10 @@ async fn part_image(docker: &Docker) -> Result<(Daemon, Image), Error> {
 
 async fn build(docker: &Docker, tag: &str, platform: &str, epoch: u64) -> Result<String, Error> {
     let Built { repositories: _, base, epoch: _, platforms: _, dockerfile } = built_pin()?;
-    let stated = [("build-arg:BASE", base), ("build-arg:SOURCE_DATE_EPOCH", &epoch.to_string()), ("no-cache", "")].map(|(key, value)| (key.to_owned(), value.to_owned()));
-    let attributes = iter::chain(stated, (!platform.is_empty()).then(|| ("platform".to_owned(), platform.to_owned())));
+    let attributes = [("build-arg:BASE", base), ("build-arg:SOURCE_DATE_EPOCH", &epoch.to_string()), ("no-cache", "")].map(|(key, value)| (key.to_owned(), value.to_owned()));
     let began = Instant::now();
-    let id = solved(docker, dockerfile, [base], attributes, tag).await.map_err(io::Error::other)?;
-    let named = if platform.is_empty() { "the daemon's platform" } else { platform };
-    tokio::io::stdout().write_all(format!("{tag} for {named} under {epoch}: {id} in {:.1} s\n", began.elapsed().as_secs_f64()).as_bytes()).await?;
+    let id = solved(docker, dockerfile, [base], platform, attributes, tag).await.map_err(io::Error::other)?;
+    tokio::io::stdout().write_all(format!("{tag} for {platform} under {epoch}: {id} in {:.1} s\n", began.elapsed().as_secs_f64()).as_bytes()).await?;
     Ok(id)
 }
 
@@ -215,9 +214,9 @@ async fn one_index_in_two_registries_is_pulled_from_the_second_where_the_first_i
         Ok(()) | Err(Error::DockerResponseServerError { status_code: 404, message: _ }) => {}
         Err(error) => return Err(error),
     }
-    let (_, wanted) = part_image(&docker).await?;
+    let (Daemon { platform, store: _, loopback: _, gateway: _ }, wanted) = part_image(&docker).await?;
     unpulled(&docker, &wanted.name).await?;
-    let id = build(&docker, &tag, "", built_pin()?.epoch).await?;
+    let id = build(&docker, &tag, &platform, built_pin()?.epoch).await?;
     let outcome = async {
         docker.create_network(NetworkCreateRequest { name: NETWORK.to_owned(), ..NetworkCreateRequest::default() }).await?;
         let (one, two) = (registry(&docker, first, NETWORK).await?, registry(&docker, second, NETWORK).await?);
@@ -227,13 +226,17 @@ async fn one_index_in_two_registries_is_pulled_from_the_second_where_the_first_i
             .output()
             .await?;
         merged.status.success().ok_or_else(|| io::Error::other(format!("imagetools create ended with {}: {}", merged.status, String::from_utf8_lossy(&merged.stderr))))?;
-        let index = async |address: &str| digest(&docker, &format!("{address}/{REPOSITORY}:index")).await.map_err(io::Error::other);
+        let index = async |address: &str| {
+            let reference = format!("{address}/{REPOSITORY}:index");
+            let descriptor = docker.inspect_registry_image(&reference, None).await?.descriptor;
+            descriptor.digest.ok_or_else(|| Error::from(io::Error::other(format!("Docker read no digest of {reference}"))))
+        };
         let indexes = (index(&one).await?, index(&two).await?);
         let raw = Command::new("docker").args(["buildx", "imagetools", "inspect", "--raw", &format!("{one}/{REPOSITORY}@{id}")]).output().await?;
         let Manifest { layers } = serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(&raw.stdout)).map_err(io::Error::other)?;
         docker.stop_container(first, None).await?;
         unpulled(&docker, &id).await?;
-        let routes = nev![Route::Registry(format!("{one}/{REPOSITORY}@{id}")), Route::Registry(format!("{two}/{REPOSITORY}@{id}"))];
+        let routes = nev![Route::Registry { reference: format!("{one}/{REPOSITORY}@{id}"), signer: None }, Route::Registry { reference: format!("{two}/{REPOSITORY}@{id}"), signer: None }];
         Box::pin(changed(&docker, Change::Pull(Image { routes, ..wanted.clone() }))).await.map_err(|failures| io::Error::other(failures.into_nonempty_iter().reduce(|_, last| last)))?;
         let held = docker.inspect_image(&wanted.name).await?.repo_digests.unwrap_or_default();
         let compressed = layers.iter().map(|Layer { size }| size).sum::<u64>();
@@ -275,9 +278,9 @@ async fn the_older_image_store_names_a_pulled_image_by_the_pins_config_digest_an
         Err(error) => return Err(error),
     }
     docker.create_image(Some(CreateImageOptions { from_image: Some(OLDER.to_owned()), ..CreateImageOptions::default() }), None, None).try_collect::<Vec<_>>().await?;
-    let (_, wanted) = part_image(&docker).await?;
-    let graph = image(Member::Postgres, &Daemon { store: Store::Graph, ..daemon(&docker).await.map_err(io::Error::other)? }).map_err(io::Error::other)?;
-    let id = build(&docker, &tag, "", built_pin()?.epoch).await?;
+    let (read, wanted) = part_image(&docker).await?;
+    let id = build(&docker, &tag, &read.platform, built_pin()?.epoch).await?;
+    let graph = image(Member::Postgres, &Daemon { store: Store::Graph, ..read }).map_err(io::Error::other)?;
     let outcome = async {
         docker.create_network(NetworkCreateRequest { name: NETWORK.to_owned(), ..NetworkCreateRequest::default() }).await?;
         pushed(&docker, &id, &registry(&docker, HELD, NETWORK).await?, "older").await?;

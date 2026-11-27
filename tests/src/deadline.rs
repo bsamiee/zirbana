@@ -122,7 +122,7 @@ proptest! {
         (second, nanosecond, nanoseconds, moved) in (
             -1_000_000_000_i64..=2_000_000_000,
             0_i32..1_000_000_000,
-            prop_oneof![1_i128..=999_999_999, 1_000_000_000_i128..=2_592_000_000_000_000, 17_280_000_000_000_000_i128..=34_560_000_000_000_000],
+            prop_oneof![1_i128..=999_999, 1_000_000_i128..=2_592_000_000_000, 17_280_000_000_000_i128..=34_560_000_000_000].prop_map(|microseconds| microseconds * 1_000),
         )
             .prop_flat_map(|(second, nanosecond, time)| {
                 let twentieth = time / 20;

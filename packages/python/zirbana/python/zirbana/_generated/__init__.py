@@ -238,9 +238,9 @@ class Dotnet(TypedDict):
     """Project file, from the repository's root."""
 
 type Duration = str
-"""A span of time above zero, as jiff reads text: its friendly form (`'2d'`, `'30s'`, `'1h 30m'`) or ISO 8601 (`'PT30S'`).
+"""A span of time above zero in whole microseconds, as jiff reads text: its friendly form (`'2d'`, `'30s'`, `'1h 30m'`) or ISO 8601 (`'PT30S'`).
 
-A day counts 24 hours, so `'2d'` and `'48h'` are one length, and a month or a year, whose length no count of days fixes, is refused.
+A day counts 24 hours, so `'2d'` and `'48h'` are one length, a month or a year, whose length no count of days fixes, is refused, and so is a part of a microsecond, which PostgreSQL's `interval` and systemd's times cannot hold.
 """
 
 class Environment(TypedDict):
@@ -604,7 +604,7 @@ class Ssh(TypedDict):
 
     host: str
     """Its IP address or host name."""
-    user: NotRequired[str | None]
+    user: NotRequired[UserName | None]
     """User it is reached as: `root` unless stated."""
 
 type Start = Literal["boot", "login", "manual"]
@@ -652,7 +652,7 @@ class TcpProbe(TypedDict):
     """How long a start may take to accept: 60 seconds unless stated."""
 
 type UserName = str
-"""Name of the user a daemon runs as."""
+"""Name of a user of a host: one a daemon runs as, or one a machine is reached as."""
 
 type WorkingDirectory = str
 """A folder a daemon runs in: a path from `/` with no `..` name, no NUL character, and no whitespace at its end."""
@@ -727,7 +727,7 @@ def file(file: str, /) -> BinaryFile:
     """A file the engine uploads, by its path."""
     return _kernel.written({"file": file})
 
-def ssh(*, host: str, user: str | None = None) -> CapacitySsh:
+def ssh(*, host: str, user: UserName | None = None) -> CapacitySsh:
     """A machine a project owns, reached over SSH.
 
     Args:

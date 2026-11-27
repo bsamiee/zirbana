@@ -1,6 +1,8 @@
 use core::num::ParseIntError;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use core::time::Duration;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use bollard_stubs::models::{ContainerSummary, Network, Volume};
 use jiff::{SignedDuration, Timestamp};
@@ -9,9 +11,18 @@ use serde::de::value::{self, StrDeserializer};
 use zirbana_types::{Lifetime, Os, Renew, Scope, Size};
 
 use crate::docker::deadline::Record;
-use crate::docker::{Label, PROBE};
+use crate::docker::{HELPER, Label, labelled};
 use crate::folder::{Own, kept};
 use crate::supervisor::{OWN, folder, limit, names};
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Snapshot {
+    Standing,
+    Gone,
+    Staging { modified: SystemTime },
+}
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -47,6 +58,7 @@ pub struct Held {
     pub copies: BTreeMap<String, PathBuf>,
     pub jobs: BTreeMap<PathBuf, Vec<u8>>,
     pub logs: BTreeMap<String, u64>,
+    pub snapshots: BTreeMap<String, Snapshot>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -54,6 +66,7 @@ pub struct Trim {
     pub copies: BTreeSet<String>,
     pub rotated: BTreeSet<String>,
     pub removed: BTreeSet<String>,
+    pub snapshots: BTreeSet<String>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -61,7 +74,7 @@ pub struct Trim {
 // --- [SWEEP]
 
 #[must_use]
-pub fn listed() -> [String; 3] { [format!("{}={}", Label::Lifetime, Lifetime::EXPIRING), Label::Session.to_string(), format!("{}={PROBE}", Label::Project)] }
+pub fn listed() -> [String; 3] { [format!("{}={}", Label::Lifetime, Lifetime::EXPIRING), Label::Session.to_string(), format!("{}={HELPER}", Label::Project)] }
 
 pub fn renewing(containers: &[ContainerSummary]) -> impl Iterator<Item = (&ContainerSummary, &str)> {
     containers.iter().filter_map(|container| {
@@ -89,7 +102,11 @@ pub fn swept(observed: &Observed, now: Timestamp) -> Sweep {
             (None, Some(Err(jiff::Error { .. })) | None) => None,
         };
         let expired = expiring && deadline.is_none_or(|instant| instant < now);
-        let stale = label(Label::Project) == Some(PROBE) && container.created.is_some_and(|created| created < previous);
+        let lasts = match label(Label::Time).map(str::parse::<SignedDuration>) {
+            Some(Ok(span)) => span.as_secs(),
+            Some(Err(jiff::Error { .. })) | None => 0,
+        };
+        let stale = label(Label::Project) == Some(HELPER) && container.created.is_some_and(|created| created.saturating_add(lasts) < previous);
         Some((id, expiring, expired || stale || dead(container.labels.as_ref())))
     });
     let (removed, staying): (Vec<_>, Vec<_>) = judged.partition(|(_, _, gone)| *gone);
@@ -102,12 +119,10 @@ pub fn swept(observed: &Observed, now: Timestamp) -> Sweep {
     }
 }
 
-fn labelled(labels: Option<&HashMap<String, String>>, label: Label) -> Option<&str> { labels?.get(&label.to_string()).map(String::as_str) }
-
 // --- [TRIM]
 
 #[must_use]
-pub fn trimmed(os: Os, scope: Scope, home: &Path, held: &Held) -> Trim {
+pub fn trimmed(os: Os, scope: Scope, home: &Path, held: &Held, now: Timestamp) -> Trim {
     fn daemon(file: &str) -> Option<(&str, bool)> {
         let (name, copy) = file.rsplit_once(".log")?;
         let rotated = match copy.strip_prefix('.').map(|digits| (digits.as_bytes().first().copied(), digits.parse::<u8>())) {
@@ -116,7 +131,7 @@ pub fn trimmed(os: Os, scope: Scope, home: &Path, held: &Held) -> Trim {
         };
         (name.starts_with(OWN) && (copy.is_empty() || rotated)).then_some((name, copy.is_empty()))
     }
-    let Held { copies, jobs, logs } = held;
+    let Held { copies, jobs, logs, snapshots } = held;
     let supervisor = folder(os, scope, home);
     let filed = jobs.iter().filter_map(|(path, bytes)| {
         let name = path.file_stem()?.to_str()?;
@@ -128,6 +143,14 @@ pub fn trimmed(os: Os, scope: Scope, home: &Path, held: &Held) -> Trim {
         carried
     });
     let named = |copy: &PathBuf| copy.to_str().is_none_or(|program| jobs.values().any(|bytes| names(os, bytes, program)));
+    #[expect(clippy::expect_used, reason = "A Unix `SystemTime` holds every instant of jiff's range, the years -9999 to 9999")]
+    let instant = SystemTime::try_from(now).expect("an instant a Unix clock holds");
+    let previous = instant.checked_sub(Duration::from_mins(MINUTES.into()));
+    let ended = |snapshot: &Snapshot| match snapshot {
+        Snapshot::Standing => false,
+        Snapshot::Gone => true,
+        Snapshot::Staging { modified } => previous.is_some_and(|previous| *modified < previous),
+    };
     Trim {
         copies: copies.iter().filter(|(_, copy)| !named(copy)).map(|(version, _)| version.clone()).collect(),
         rotated: logs
@@ -138,5 +161,6 @@ pub fn trimmed(os: Os, scope: Scope, home: &Path, held: &Held) -> Trim {
             })
             .collect(),
         removed: logs.keys().filter(|file| daemon(file).is_some_and(|(name, _)| !carried.contains_key(name))).cloned().collect(),
+        snapshots: snapshots.iter().filter(|(_, snapshot)| ended(snapshot)).map(|(key, _)| key.clone()).collect(),
     }
 }

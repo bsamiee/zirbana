@@ -2,10 +2,15 @@ use core::mem::DropGuard;
 use core::net::SocketAddr;
 use core::pin::pin;
 use core::time::Duration;
-use core::{fmt, future};
+use core::{fmt, future, iter};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::error::Report;
+use std::ffi::{OsStr, OsString};
+use std::fs::Permissions;
+use std::os::unix::ffi::OsStringExt as _;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::nonpoison::Mutex;
 use std::{io, panic};
@@ -13,57 +18,39 @@ use std::{io, panic};
 use futures::future::{Either, select};
 use futures::stream;
 use russh::client::{self, AuthResult, ChannelOpenHandle, Handle, Msg, Session};
-use russh::keys::ssh_key::Fingerprint;
 use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
-use russh::{Channel, ChannelMsg, ChannelOpenFailure, ChannelStream, Preferred, Sig};
+use russh::{Channel, ChannelMsg, ChannelOpenFailure, ChannelStream, Preferred};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::task::JoinSet;
-use tokio::time;
+use tokio::time::error::Elapsed;
+use tokio::time::{self, Instant};
 use tokio_util::io::StreamReader;
 use zirbana_document::Ssh;
+use zirbana_types::Scope;
 
-#[derive(Debug, thiserror::Error)]
-pub enum MachineError {
-    #[error("`{host}` presented the host key {presented}, where the store keeps {kept}")]
-    HostKey { host: String, kept: Box<Fingerprint>, presented: Box<Fingerprint> },
-    #[error("`{host}` {step}")]
-    Refused { host: String, step: Step },
-    #[error("`{command}` on `{host}` {failed}")]
-    Command { host: String, command: String, failed: Failed },
-    #[error(transparent)]
-    Quote(#[from] shlex::QuoteError),
-    #[error(transparent)]
-    Ssh(#[from] russh::Error),
+use crate::{Call, DriverError, Unended, Unforwarded};
+
+// --- [CONSTANTS] -----------------------------------------------------------------------
+
+pub(crate) const RAISED: [&str; 4] = ["sh", "-c", r#"test "$(id -u)" -eq 0 && exec "$@"; exec sudo -n "$@""#, "sh"];
+pub(crate) const STAGED: &str = "mkdir -p \"${1%/*}\" && staged=$(mktemp \"${1%/*}/.${1##*/}.XXXXXX\") && trap 'rm -f \"$staged\"' EXIT && cat > \"$staged\" && \
+    test \"$(wc -c < \"$staged\")\" -eq \"$3\" && chmod \"$2\" \"$staged\" && sync && mv -f \"$staged\" \"$1\" && sync";
+
+// --- [MODELS] --------------------------------------------------------------------------
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Ran {
+    pub out: Vec<u8>,
+    pub err: Vec<u8>,
+    pub status: u32,
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum Step {
-    #[error("answered and authenticated no SSH connection within {} seconds", CONNECT.as_secs())]
-    Connect,
-    #[error("refused `{user}` by the key the secret store holds for it")]
-    Key { user: String },
-    #[error("refused a remote forward of its loopback port {port}: its SSH server needs `AllowTcpForwarding yes`")]
-    Forward { port: u32 },
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum Failed {
-    #[error("exited {status}: {err}")]
-    Exited { status: u32, err: String },
-    #[error("ended by the signal {signal:?}")]
-    Signalled { signal: Sig },
-    #[error("ended with no exit status")]
-    Unended,
-    #[error("was refused by the SSH server")]
-    Unrun,
-}
-
-const CONNECT: Duration = Duration::from_secs(30);
+// --- [SERVICES] ------------------------------------------------------------------------
 
 #[derive(Clone)]
 pub struct Machine {
-    pub(crate) host: Arc<str>,
+    host: Arc<str>,
     pub(crate) user: Arc<str>,
     key: Arc<PrivateKey>,
     kept: PublicKey,
@@ -83,14 +70,14 @@ struct Remote {
 }
 
 impl client::Handler for Remote {
-    type Error = MachineError;
+    type Error = DriverError;
 
-    fn check_server_key(&mut self, server_public_key: &PublicKeyOrCertificate) -> impl Future<Output = Result<bool, MachineError>> + Send {
+    fn check_server_key(&mut self, server_public_key: &PublicKeyOrCertificate) -> impl Future<Output = Result<bool, DriverError>> + Send {
         let presented = match server_public_key {
             PublicKeyOrCertificate::PublicKey { key, hash_alg: _ } => key.key_data(),
             PublicKeyOrCertificate::Certificate(certificate) => certificate.public_key(),
         };
-        let refused = || MachineError::HostKey { host: self.host.to_string(), kept: Box::new(self.kept.fingerprint(HashAlg::Sha256)), presented: Box::new(presented.fingerprint(HashAlg::Sha256)) };
+        let refused = || DriverError::HostKey { host: self.host.to_string(), kept: Box::new(self.kept.fingerprint(HashAlg::Sha256)), presented: Box::new(presented.fingerprint(HashAlg::Sha256)) };
         future::ready((presented == self.kept.key_data()).ok_or_else(refused).map(|()| true))
     }
 
@@ -103,7 +90,7 @@ impl client::Handler for Remote {
         _originator_port: u32,
         reply: ChannelOpenHandle,
         _session: &mut Session,
-    ) -> impl Future<Output = Result<(), MachineError>> + Send {
+    ) -> impl Future<Output = Result<(), DriverError>> + Send {
         let Some(local) = self.forwards.lock().get(&connected_port).copied() else { return future::ready(Ok(())) };
         while let Some(joined) = self.relays.try_join_next() {
             if let Err(failed) = joined
@@ -129,13 +116,16 @@ impl client::Handler for Remote {
     }
 }
 
-pub async fn connected(ssh: &Ssh, key: Arc<PrivateKey>, host_key: PublicKey) -> Result<Machine, MachineError> {
-    connecting(ssh.host.as_ref().into(), ssh.user.as_deref().unwrap_or("root").into(), key, host_key).await
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub async fn connected(ssh: &Ssh, key: Arc<PrivateKey>, host_key: PublicKey) -> Result<Machine, DriverError> {
+    connecting(ssh.host.as_ref().into(), ssh.user.as_ref().map_or("root", AsRef::as_ref).into(), key, host_key).await
 }
 
-pub async fn again(machine: &Machine) -> Result<Machine, MachineError> { connecting(Arc::clone(&machine.host), Arc::clone(&machine.user), Arc::clone(&machine.key), machine.kept.clone()).await }
+pub async fn again(machine: &Machine) -> Result<Machine, DriverError> { connecting(Arc::clone(&machine.host), Arc::clone(&machine.user), Arc::clone(&machine.key), machine.kept.clone()).await }
 
-async fn connecting(host: Arc<str>, user: Arc<str>, key: Arc<PrivateKey>, kept: PublicKey) -> Result<Machine, MachineError> {
+async fn connecting(host: Arc<str>, user: Arc<str>, key: Arc<PrivateKey>, kept: PublicKey) -> Result<Machine, DriverError> {
+    const CONNECT: Duration = Duration::from_secs(30);
     let preferred = Preferred { key: Cow::Owned(vec![kept.algorithm()]), ..Preferred::default() };
     let config = client::Config { keepalive_interval: Some(Duration::from_secs(15)), keepalive_max: 3, nodelay: true, preferred, ..client::Config::default() };
     let forwards = Arc::<Mutex<BTreeMap<u32, SocketAddr>>>::default();
@@ -143,26 +133,23 @@ async fn connecting(host: Arc<str>, user: Arc<str>, key: Arc<PrivateKey>, kept: 
     let authenticated = async {
         let mut handle = client::connect(Arc::new(config), (&*host, 22), remote).await?;
         let answer = handle.authenticate_publickey(&*user, PrivateKeyWithHashAlg::new(Arc::clone(&key), None)).await?;
-        Ok::<_, MachineError>((handle, answer))
+        Ok::<_, DriverError>((handle, answer))
     };
-    match time::timeout(CONNECT, authenticated).await.map_err(|_elapsed| MachineError::Refused { host: host.to_string(), step: Step::Connect })?? {
-        (handle, AuthResult::Success) => Ok(Machine { host, user, key, kept, handle: Arc::new(handle), forwards }),
-        (_, AuthResult::Failure { remaining_methods: _, partial_success: _ }) => Err(MachineError::Refused { host: host.to_string(), step: Step::Key { user: user.to_string() } }),
+    let (handle, answer) = match time::timeout(CONNECT, authenticated).await {
+        Ok(authenticated) => authenticated?,
+        Err(Elapsed { .. }) => return Err(DriverError::Stalled { call: Call::Ssh { host: host.to_string() }, within: CONNECT }),
+    };
+    match answer {
+        AuthResult::Success => Ok(Machine { host, user, key, kept, handle: Arc::new(handle), forwards }),
+        AuthResult::Failure { remaining_methods: _, partial_success: _ } => Err(DriverError::Login { host: host.to_string(), user: user.to_string() }),
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Ran {
-    pub out: Vec<u8>,
-    pub err: Vec<u8>,
-    pub status: u32,
-}
-
-pub async fn ran(machine: &Machine, command: &str, input: impl AsyncRead + Unpin) -> Result<Ran, MachineError> {
+pub async fn ran(machine: &Machine, command: &[u8], input: &[u8]) -> Result<Ran, DriverError> {
     let channel = machine.handle.channel_open_session().await?;
     channel.exec(true, command).await?;
     let (mut read, write) = channel.split();
-    let failed = |failed| MachineError::Command { host: machine.host.to_string(), command: command.to_owned(), failed };
+    let (host, line) = (|| machine.host.to_string(), || String::from_utf8_lossy(command).into_owned());
     let sending = async {
         write.data(input).await?;
         write.eof().await
@@ -175,67 +162,82 @@ pub async fn ran(machine: &Machine, command: &str, input: impl AsyncRead + Unpin
                 ChannelMsg::ExtendedData { data, ext: 1 } => err.extend_from_slice(&data),
                 ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
                 ChannelMsg::ExitSignal { signal_name, core_dumped: _, error_message: _, lang_tag: _ } => signal = Some(signal_name),
-                ChannelMsg::Failure => return Err(failed(Failed::Unrun)),
+                ChannelMsg::Failure => return Err(DriverError::Unended { host: host(), command: line(), reason: Unended::Refused }),
                 _ => {}
             }
         }
         match (status, signal) {
             (Some(status), _) => Ok(Ran { out, err, status }),
-            (None, Some(signal)) => Err(failed(Failed::Signalled { signal })),
-            (None, None) => Err(failed(Failed::Unended)),
+            (None, Some(signal)) => Err(DriverError::Signalled { host: host(), command: line(), signal }),
+            (None, None) => Err(DriverError::Unended { host: host(), command: line(), reason: Unended::Statusless }),
         }
     };
     match select(pin!(receiving), pin!(sending)).await {
-        Either::Left((ran, _unsent)) => ran,
-        Either::Right((sent, receiving)) => {
-            let ran = receiving.await;
-            sent?;
-            ran
+        Either::Left((answered, _unsent)) => answered,
+        Either::Right((Ok(()), receiving)) => receiving.await,
+        Either::Right((Err(unsent), _unreceived)) => {
+            write.close().await.unwrap_or_else(|error| tracing::debug!(error = %Report::new(&error), "a channel whose input failed closed in failure"));
+            Err(unsent.into())
         }
     }
 }
 
-pub async fn written(machine: &Machine, path: &str, mode: u32, root: bool, bytes: impl AsyncRead + Unpin) -> Result<(), MachineError> {
-    let (staged, sudo) = (format!("{path}.tmp"), if root { ["sudo", "-n"].as_slice() } else { &[] });
-    let install = shlex::try_join(sudo.iter().copied().chain(["install", "-D", "-m", &format!("{mode:04o}"), "/dev/stdin", &staged]))?;
-    let command = format!("{install} && {}", shlex::try_join(sudo.iter().copied().chain(["mv", "-f", &staged, path]))?);
-    succeeded(machine, &command, ran(machine, &command, bytes).await?).map(drop)
-}
-
-pub(crate) fn succeeded(machine: &Machine, command: &str, ran: Ran) -> Result<Ran, MachineError> {
-    if ran.status == 0 {
-        return Ok(ran);
+pub async fn succeeded(machine: &Machine, command: &[u8], input: &[u8]) -> Result<Vec<u8>, DriverError> {
+    match ran(machine, command, input).await? {
+        Ran { out, err: _, status: 0 } => Ok(out),
+        Ran { out: _, err, status } =>
+            Err(DriverError::Exited { host: machine.host.to_string(), command: String::from_utf8_lossy(command).into_owned(), status, said: String::from_utf8_lossy_owned(err) }),
     }
-    let failed = Failed::Exited { status: ran.status, err: String::from_utf8_lossy(&ran.err).into_owned() };
-    Err(MachineError::Command { host: machine.host.to_string(), command: command.to_owned(), failed })
 }
 
-pub async fn forwarded(machine: &Machine, port: u32, local: SocketAddr) -> Result<u32, MachineError> {
+#[expect(clippy::expect_used, reason = "A word holds no NUL: a definition's text holding one is refused at its decode, the engine's own words hold none, and no path a host names can hold one")]
+pub(crate) fn spoken<'word, W>(words: W) -> OsString
+where W: IntoIterator<Item = &'word OsStr> {
+    let line = shlex::bytes::try_join(words.into_iter().map(OsStr::as_encoded_bytes));
+    OsString::from_vec(line.expect("a command line joins words that hold no NUL"))
+}
+
+pub async fn written(machine: &Machine, path: &Path, mode: &Permissions, scope: Scope, bytes: &[u8]) -> Result<(), DriverError> {
+    let (octal, size) = (format!("{:o}", mode.mode() & 0o7777), bytes.len().to_string());
+    let raise: &[&str] = match scope {
+        Scope::User => &[],
+        Scope::System => &RAISED,
+    };
+    let words = [OsStr::new("sh"), OsStr::new("-c"), OsStr::new(STAGED), OsStr::new("sh"), path.as_os_str(), OsStr::new(&octal), OsStr::new(&size)];
+    let line = spoken(iter::chain(raise.iter().map(OsStr::new), words));
+    succeeded(machine, line.as_encoded_bytes(), bytes).await.map(drop)
+}
+
+pub async fn forwarded(machine: &Machine, port: u32, local: SocketAddr) -> Result<u32, DriverError> {
+    const HELD: Duration = Duration::from_secs(30);
     if machine.forwards.lock().get(&port) == Some(&local) {
         return Ok(port);
     }
-    let refused = || MachineError::Refused { host: machine.host.to_string(), step: Step::Forward { port } };
+    let (deadline, refused) = (Instant::now() + HELD, |reason| DriverError::Forward { host: machine.host.to_string(), port, reason });
     loop {
-        match (machine.handle.tcpip_forward("127.0.0.1", port).await, port) {
+        let probed = match (machine.handle.tcpip_forward("127.0.0.1", port).await, port) {
             (Ok(bound), 0) | (Ok(_), bound) => {
                 machine.forwards.lock().insert(bound, local);
                 return Ok(bound);
             }
-            (Err(russh::Error::RequestDenied), 1..) => match machine.handle.channel_open_direct_tcpip("127.0.0.1", port, "127.0.0.1", 0).await {
-                Ok(held) => {
-                    held.close().await?;
-                    time::sleep(Duration::from_secs(1)).await;
-                }
-                Err(russh::Error::ChannelOpenFailure(_)) => return Err(refused()),
-                Err(error) => return Err(error.into()),
-            },
-            (Err(russh::Error::RequestDenied), 0) => return Err(refused()),
+            (Err(russh::Error::RequestDenied), 1..) => machine.handle.channel_open_direct_tcpip("127.0.0.1", port, "127.0.0.1", 0).await,
+            (Err(russh::Error::RequestDenied), 0) => return Err(refused(Unforwarded::Disallowed)),
             (Err(error), _) => return Err(error.into()),
+        };
+        let held = match probed {
+            Ok(held) => held,
+            Err(russh::Error::ChannelOpenFailure(_)) => return Err(refused(Unforwarded::Disallowed)),
+            Err(error) => return Err(error.into()),
+        };
+        held.close().await?;
+        if Instant::now() >= deadline {
+            return Err(refused(Unforwarded::Held));
         }
+        time::sleep(Duration::from_secs(1)).await;
     }
 }
 
-pub(crate) async fn dial_stdio(machine: &Machine) -> Result<impl AsyncRead + AsyncWrite + Unpin + Send + use<>, russh::Error> {
+pub(crate) async fn dial_stdio(machine: &Machine) -> Result<impl AsyncRead + AsyncWrite + Unpin + Send + use<>, DriverError> {
     const DIAL: &str = "docker system dial-stdio";
     let channel = machine.handle.channel_open_session().await?;
     channel.exec(true, DIAL).await?;
@@ -250,14 +252,17 @@ pub(crate) async fn dial_stdio(machine: &Machine) -> Result<impl AsyncRead + Asy
             match read.wait().await? {
                 ChannelMsg::Data { data } => return Some((Ok(data), (read, err, host, closing))),
                 ChannelMsg::ExtendedData { data, ext: 1 } => err.extend_from_slice(&data),
-                ChannelMsg::ExitStatus { exit_status: status @ 1.. } => break Failed::Exited { status, err: String::from_utf8_lossy(&err).into_owned() },
-                ChannelMsg::ExitSignal { signal_name, core_dumped: _, error_message: _, lang_tag: _ } => break Failed::Signalled { signal: signal_name },
-                ChannelMsg::Failure => break Failed::Unrun,
+                ChannelMsg::ExitStatus { exit_status: status @ 1.. } => {
+                    break DriverError::Exited { host: host.to_string(), command: DIAL.to_owned(), status, said: String::from_utf8_lossy(&err).into_owned() };
+                }
+                ChannelMsg::ExitSignal { signal_name, core_dumped: _, error_message: _, lang_tag: _ } => {
+                    break DriverError::Signalled { host: host.to_string(), command: DIAL.to_owned(), signal: signal_name };
+                }
+                ChannelMsg::Failure => break DriverError::Unended { host: host.to_string(), command: DIAL.to_owned(), reason: Unended::Refused },
                 _ => {}
             }
         };
-        let failed = io::Error::other(MachineError::Command { host: host.to_string(), command: DIAL.to_owned(), failed });
-        Some((Err(failed), (read, err, host, closing)))
+        Some((Err(io::Error::other(failed)), (read, err, host, closing)))
     });
     Ok(tokio::io::join(StreamReader::new(Box::pin(output)), writer))
 }

@@ -8,7 +8,8 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::TcpListener;
 use tokio::time::{self, Instant};
-use zirbana_drivers::supervisor::{JobError, Missed, On, answered};
+use zirbana_drivers::supervisor::{On, answered};
+use zirbana_drivers::{Call, DriverError};
 use zirbana_types::{Os, Ready, Scope};
 
 use crate::support::daemon;
@@ -20,7 +21,7 @@ fn probe(ready: &Value) -> io::Result<Ready> {
     daemon.keep.ready.ok_or_else(|| io::Error::other("the row states a probe"))
 }
 
-async fn tried(ready: &Ready) -> Result<(), JobError> { answered(On::Here, Os::Macos, Scope::User, NAME, ready).await }
+async fn tried(ready: &Ready) -> Result<(), DriverError> { answered(On::Here(Os::Macos), Scope::User, NAME, ready).await }
 
 async fn unheld() -> io::Result<u16> { Ok(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?.local_addr()?.port()) }
 
@@ -47,14 +48,15 @@ async fn tcp_probe_of_a_port_nothing_holds_fails_once_within_ends() -> io::Resul
     let outcome = tried(&ready).await;
     assert_matches!(
         &outcome,
-        Err(JobError::Unready { name, within: 1, source: Missed::Unanswered { port: probed, source: _ } }) if name == NAME && probed.get() == port,
+        Err(DriverError::Missed { name, within, source: DriverError::Connect { call: Call::Probe { port: probed }, source: _ } })
+            if name == NAME && *within == Duration::from_secs(1) && probed.get() == port,
         "the daemon, its port, and its one second"
     );
     assert!(started.elapsed() >= Duration::from_secs(1), "the probe is tried until `within` ends: {:?}", started.elapsed());
     Ok(())
 }
 
-async fn http(answer: &str) -> io::Result<Result<(), JobError>> {
+async fn http(answer: &str) -> io::Result<Result<(), DriverError>> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let ready = probe(&json!({ "http": format!(":{}/health", listener.local_addr()?.port()), "within": "1s" }))?;
     let serving = async {
@@ -90,7 +92,12 @@ async fn http_probe_passes_below_400(#[case] answer: &str) -> io::Result<()> {
 #[tokio::test]
 async fn http_probe_names_an_answer_at_or_past_400(#[case] answer: &str, #[case] refused: u16) -> io::Result<()> {
     let outcome = http(answer).await?;
-    assert_matches!(&outcome, Err(JobError::Unready { name: _, within: 1, source: Missed::Answered { port: _, status } }) if status.as_u16() == refused, "{outcome:?}");
+    assert_matches!(
+        &outcome,
+        Err(DriverError::Missed { name: _, within, source: DriverError::Answered { call: Call::Probe { port: _ }, status, body: _ } })
+            if *within == Duration::from_secs(1) && status.as_u16() == refused,
+        "{outcome:?}"
+    );
     Ok(())
 }
 
@@ -114,16 +121,20 @@ async fn probe_passes_once_a_late_listener_holds_the_port() -> io::Result<()> {
 }
 
 #[tokio::test]
-async fn http_probe_of_a_listener_that_never_answers_is_tried_each_second() -> io::Result<()> {
+async fn http_probe_of_a_listener_that_never_answers_stalls_once_within_ends() -> io::Result<()> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-    let ready = probe(&json!({ "http": format!(":{}/health", listener.local_addr()?.port()), "within": "4s" }))?;
+    let ready = probe(&json!({ "http": format!(":{}/health", listener.local_addr()?.port()), "within": "2s" }))?;
+    #[expect(clippy::collection_is_never_read, reason = "Each accepted connection is held open, unanswered, until the try ends")]
     let mut held = Vec::new();
     let outcome = tokio::select! {
         outcome = tried(&ready) => outcome,
         accepted = async { loop { held.push(listener.accept().await?.0) } } => return accepted,
     };
-    assert_matches!(outcome, Err(JobError::Unready { name: _, within: 4, source: Missed::Unanswered { port: _, source: _ } }), "no answer came");
-    assert!(held.len() >= 4, "a try at each second of four: {} tries", held.len());
+    assert_matches!(
+        &outcome,
+        Err(DriverError::Missed { name: _, within, source: DriverError::Stalled { call: Call::Probe { port: _ }, within: _ } }) if *within == Duration::from_secs(2),
+        "a try that holds its connection open with no answer ends at `within`"
+    );
     Ok(())
 }
 
@@ -134,12 +145,18 @@ async fn exec_probe_passes_on_exit_0() -> io::Result<()> {
 }
 
 #[tokio::test]
+async fn exec_probe_slower_than_a_second_passes() -> io::Result<()> {
+    assert_matches!(tried(&probe(&json!({ "exec": ["sleep", "2"], "within": "5s" }))?).await, Ok(()), "a try runs for what remains of `within`, not a second");
+    Ok(())
+}
+
+#[tokio::test]
 async fn exec_probe_that_exits_1_fails_naming_its_command() -> io::Result<()> {
     let outcome = tried(&probe(&json!({ "exec": ["false"], "within": "1s" }))?).await;
     assert_matches!(
         &outcome,
-        Err(JobError::Unready { name: _, within: 1, source: Missed::Command(JobError::Failed { command, output }) })
-            if command == "env PATH=/usr/bin:/bin:/usr/sbin:/sbin false" && output.status.code() == Some(1),
+        Err(DriverError::Missed { name: _, within, source: DriverError::Failed { command, output } })
+            if *within == Duration::from_secs(1) && command == "env 'PATH=/usr/bin:/bin:/usr/sbin:/sbin' false" && output.status.code() == Some(1),
         "{outcome:?}"
     );
     Ok(())

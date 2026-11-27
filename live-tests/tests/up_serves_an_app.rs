@@ -33,7 +33,7 @@ async fn up_starts_each_part_an_exec_beside_it_reaches_and_its_end_removes_them(
     const DEFINITION: &str = concat!(
         r#"export default { schema: "<version>", backend: "zirbana-trial-front-06-s11", apps: [{ id: "app:portfolio", source: { node: { folder: "./portfolio" } }, "#,
         r#"needs: { db: { postgres: { extensions: ["vector"] } }, files: { bucket: {} }, cache: "cache", sessions: "kv" }, settings: { logLevel: { setting: "info" } }, "#,
-        r#"processes: { web: { replicas: 2 } } }] };"#,
+        r#"processes: { web: {}, work: {} } }] };"#,
     );
     async fn awaited<T, E>(seconds: u64, read: impl AsyncFn() -> Result<T, E>, holds: impl Fn(&T) -> bool) -> Result<T, E> {
         let deadline = Instant::now() + Duration::from_secs(seconds);
@@ -166,7 +166,7 @@ async fn up_starts_each_part_an_exec_beside_it_reaches_and_its_end_removes_them(
     assert_eq!(
         (status, database, pooled, cache.as_str(), sessions.as_str(), put, got),
         (Some(0), (role.clone(), role.clone(), 2 * 4 + 2), (role,), "yes", "yes", StatusCode::OK, (StatusCode::OK, "kept".to_owned())),
-        "the app's values reach each share from this computer, its database directly and through PgBouncer, and its role's limit of its process's two replicas"
+        "the app's values reach each share from this computer, its database directly and through PgBouncer, and its role's limit of one copy of each of its two processes"
     );
     let ids = |listed: &BTreeMap<String, ContainerSummary>| listed.values().map(|summary| summary.id.clone()).collect::<Vec<_>>();
     assert_eq!(ids(&beside), ids(&held), "an `exec` beside `up` joins its parts and starts no second");

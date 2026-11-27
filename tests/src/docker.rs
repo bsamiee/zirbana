@@ -1,31 +1,39 @@
 use core::assert_matches;
 use core::convert::identity;
 use core::net::Ipv4Addr;
+use core::num::NonZero;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::slice;
 
 use bollard_stubs::models::{
-    ContainerConfig, ContainerCreateBody, ContainerInspectResponse, ContainerSummary, ContainerUpdateBody, EndpointSettings, HostConfig, HostConfigLogConfig, Network, NetworkCreateRequest,
-    NetworkingConfig, RestartPolicy, RestartPolicyNameEnum,
+    ContainerConfig, ContainerCreateBody, ContainerInspectResponse, ContainerSummary, ContainerUpdateBody, EndpointSettings, HostConfig, HostConfigLogConfig, Mount, MountType, Network,
+    NetworkCreateRequest, NetworkingConfig, PortBinding, RestartPolicy, RestartPolicyNameEnum,
 };
 use jiff::{Timestamp, ToSpan as _};
 use nonempty_collections::nev;
+use oci_spec::distribution::{ParseError, Reference};
 use rstest::rstest;
+use secrecy::SecretString;
+use serde_json::error::Category;
 use serde_json::{Value, json};
 use zirbana_catalog::{Digests, Member};
 use zirbana_document::{Container, DocumentError};
 use zirbana_planner::docker::deadline::Record;
-use zirbana_planner::docker::{Change, Daemon, Gateway, Image, Route, Steps, Store, Wanted, config_hash, endpoint, image, outdated, planned, tunnelled, wanted};
+use zirbana_planner::docker::{
+    Change, Daemon, Gateway, Image, Pull, Route, Signer, Steps, Store, Wanted, allocated, config_hash, endpoint, image, images, outdated, planned, registry, tunnelled, wanted,
+};
 use zirbana_planner::{Held, Holder, PlanError};
 use zirbana_resolver::{Keep, resolved};
-use zirbana_types::{Name, Os, Refusal};
+use zirbana_types::{AuthConfig, AuthConfigError, Credential, Name, Os, Refusal, Registry};
 
 use crate::document::decode;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
 pub(crate) const PIN: &str = "quay.io/curl/curl:8.23.0@sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93";
+
+pub(crate) const IMAGE: &str = "docker.io/library/busybox:1.37.0";
 
 pub(crate) const DIGEST: &str = "sha256:5f1d3c9a2b7e4f60a8c1d2e3f405162738495a6b7c8d9e0f1a2b3c4d5e6f7081";
 
@@ -53,8 +61,12 @@ pub(crate) enum Failure {
     Time(#[from] jiff::Error),
     #[error(transparent)]
     Decoded(#[from] serde_path_to_error::Error<serde_json::Error>),
+    #[error(transparent)]
+    Reference(#[from] ParseError),
     #[error("{0} containers where the document declares one")]
     Containers(usize),
+    #[error("`images` gave no image of `{0}`")]
+    Imageless(Reference),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -69,7 +81,7 @@ pub(crate) fn logs() -> HostConfigLogConfig {
 }
 
 pub(crate) fn row(name: &str, fields: &str, system: Os) -> Result<Container<Keep>, Failure> {
-    let document = decode(&format!(r#"{{"schema":"<version>","backend":"tools","local":{{"containers":[{{"id":"container:{name}","image":"<image>"{fields}}}]}}}}"#))?;
+    let document = decode(&format!(r#"{{"schema":"<version>","backend":"tools","local":{{"containers":[{{"id":"container:{name}","image":"busybox:1.37.0"{fields}}}]}}}}"#))?;
     let resources = resolved(&document, system).map_err(DocumentError::Rules)?;
     let [container] = <[Container<Keep>; 1]>::try_from(resources.containers).map_err(|containers| Failure::Containers(containers.len()))?;
     Ok(container)
@@ -80,7 +92,8 @@ fn wanted_of(container: &Container<Keep>, system: Os, observed: &[ContainerInspe
         Os::Linux => Gateway::Bridge(BRIDGE),
         Os::Macos => Gateway::Lima,
     };
-    Ok(wanted(PROJECT, container, gateway, DIGEST, NOW, observed, records)?)
+    let read = images([(&container.image, &Pull::Anonymous { digest: DIGEST.to_owned() })], Ok(&AuthConfig::default()))?;
+    Ok(wanted(PROJECT, container, gateway, read.get(&container.image).ok_or_else(|| Failure::Imageless(container.image.clone()))?, NOW, observed, records)?)
 }
 
 pub(crate) fn search(fields: &str, system: Os) -> Result<Wanted, Failure> { wanted_of(&row("search", fields, system)?, system, &[], &BTreeMap::new()) }
@@ -110,14 +123,14 @@ fn restarting(name: RestartPolicyNameEnum, retries: i64) -> RestartPolicy { Rest
 // --- [BODIES]
 
 #[rstest]
-#[case::linux(Os::Linux, Some(vec!["host.docker.internal:172.17.0.1".to_owned()]), "c77cdf44c56d6bd33e2c4b9d6d07e23119a743185abf01693091d34e7c80ccdd")]
-#[case::mac(Os::Macos, None, "f414c7b3b05883895eda43d525c0c6f206ef9d1866282b8204512a93a0e50374")]
+#[case::linux(Os::Linux, Some(vec!["host.docker.internal:172.17.0.1".to_owned()]), "f58408f811bcc56a1e6f12371cc6c4b33462693b52ee01baa235d9b510e2c308")]
+#[case::mac(Os::Macos, None, "02e3bb21ab99acaabd7cf1240668c0e50125e88cb0d7cae70d0958159395663f")]
 fn bare_container_reaches_docker_named_labelled_and_kept_by_the_defaults_of_this_product(#[case] system: Os, #[case] extra_hosts: Option<Vec<String>>, #[case] hash: &str) -> Result<(), Failure> {
     let alias = EndpointSettings { aliases: Some(vec!["search".to_owned()]), ..EndpointSettings::default() };
     let want = Wanted {
         name: SEARCH.to_owned(),
         body: ContainerCreateBody {
-            image: Some("<image>".to_owned()),
+            image: Some(IMAGE.to_owned()),
             stop_timeout: Some(10),
             labels: Some(labels([("zirbana.project", PROJECT), ("zirbana.name", "container:search"), ("zirbana.config-hash", hash), ("zirbana.image", DIGEST), ("zirbana.lifetime", "stable")])),
             networking_config: Some(NetworkingConfig { endpoints_config: Some(HashMap::from([("zirbana.tools.local".to_owned(), alias)])) }),
@@ -131,25 +144,25 @@ fn bare_container_reaches_docker_named_labelled_and_kept_by_the_defaults_of_this
             ..ContainerCreateBody::default()
         },
         started: true,
-        helper: None,
-        routes: nev![Route::Registry("<image>".to_owned())],
+        gate: None,
+        routes: nev![Route::Registry { reference: IMAGE.to_owned(), signer: None }],
         uploads: Vec::new(),
     };
-    assert_eq!(search("", system)?, want, "a bare container on {system:?}");
+    assert_eq!(search("", system)?, want, "a bare container of `busybox:1.37.0` on {system:?}");
     Ok(())
 }
 
 #[rstest]
 #[case::boot_and_always_by_default("", Some(restarting(RestartPolicyNameEnum::UNLESS_STOPPED, 0)), None, true, 10, None)]
 #[case::manual_and_never_stopped_by_int(
-    r#","keep":{"start":"manual","restart":"never","stop":{"signal":"INT","within":"1s 1ns"}}"#,
+    r#","keep":{"start":"manual","restart":"never","stop":{"signal":"INT","within":"1s 1us"}}"#,
     Some(restarting(RestartPolicyNameEnum::NO, 0)),
     None,
     false,
     2,
     Some("SIGINT")
 )]
-#[case::on_failure_thrice(r#","keep":{"start":"manual","restart":"on-failure","attempts":3,"stop":{"within":"1ns"}}"#, Some(restarting(RestartPolicyNameEnum::ON_FAILURE, 3)), None, false, 1, None)]
+#[case::on_failure_thrice(r#","keep":{"start":"manual","restart":"on-failure","attempts":3,"stop":{"within":"1us"}}"#, Some(restarting(RestartPolicyNameEnum::ON_FAILURE, 3)), None, false, 1, None)]
 #[case::ephemeral_removed_at_its_stop(r#","lifetime":"ephemeral","keep":{"stop":{"within":"1s"}}"#, Some(restarting(RestartPolicyNameEnum::NO, 0)), Some(true), false, 1, None)]
 fn keep_and_lifetime_reach_docker_as_its_restart_policy_removal_start_and_stop(
     #[case] fields: &str,
@@ -209,7 +222,7 @@ fn lifetime_and_its_renewal_reach_docker_as_labels(#[case] fields: &str, #[case]
 #[case::io_maximum_iops(json!({ "IOMaximumIOps": 1000 }), false)]
 #[case::io_maximum_bandwidth(json!({ "IOMaximumBandwidth": 1_048_576 }), false)]
 fn setting_docker_changes_in_place_leaves_the_config_hash_and_one_it_fixes_at_create_enters_it(#[case] stated: Value, #[case] in_place: bool) -> Result<(), Failure> {
-    let bare = ContainerCreateBody { image: Some("<image>".to_owned()), host_config: Some(HostConfig::default()), ..ContainerCreateBody::default() };
+    let bare = ContainerCreateBody { image: Some(IMAGE.to_owned()), host_config: Some(HostConfig::default()), ..ContainerCreateBody::default() };
     let set = ContainerCreateBody { host_config: Some(serde_path_to_error::deserialize(stated.clone())?), ..bare.clone() };
     assert_eq!(config_hash(&set)? == config_hash(&bare)?, in_place, "host config {stated}");
     Ok(())
@@ -218,7 +231,7 @@ fn setting_docker_changes_in_place_leaves_the_config_hash_and_one_it_fixes_at_cr
 #[test]
 fn config_hash_refuses_an_integer_a_double_cannot_hold() {
     let body = ContainerCreateBody { stop_timeout: Some(9_007_199_254_740_993), ..ContainerCreateBody::default() };
-    assert_matches!(config_hash(&body), Err(PlanError::Hash(error)) if error.classify() == serde_json::error::Category::Data, "a stop time of 2^53 + 1 seconds");
+    assert_matches!(config_hash(&body), Err(PlanError::Hash(error)) if error.classify() == Category::Data, "a stop time of 2^53 + 1 seconds");
 }
 
 // --- [PLANS]
@@ -231,7 +244,7 @@ fn config_hash_refuses_an_integer_a_double_cannot_hold() {
 #[case::deadline_alone_differs(identity, |held| relabelled(held, "zirbana.deadline", "2026-11-30T00:00:00Z"), |row: Wanted| Change::Unchanged { name: row.name })]
 #[case::inspected_past_its_labels(identity, |held| {
     let held = relabelled(held, "com.example.owner", "ops");
-    ContainerInspectResponse { config: held.config.map(|config| ContainerConfig { image: Some("<other>".to_owned()), cmd: Some(vec!["other".to_owned()]), ..config }), ..held }
+    ContainerInspectResponse { config: held.config.map(|config| ContainerConfig { image: Some("docker.io/library/busybox:1.36.1".to_owned()), cmd: Some(vec!["other".to_owned()]), ..config }), ..held }
 }, |row: Wanted| Change::Unchanged { name: row.name })]
 #[case::restart_policy_differs(
     identity,
@@ -280,12 +293,14 @@ fn held_container_is_planned_from_its_labels_and_the_settings_docker_changes_in_
 }
 
 #[rstest]
-#[case::started_and_probed_by_its_helper(r#","keep":{"ready":{"tcp":8080}}"#, &[("<image>", DIGEST), (PIN, "sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93")])]
-#[case::left_stopped(r#","keep":{"start":"manual","ready":{"tcp":8080}}"#, &[("<image>", DIGEST)])]
-#[case::probed_by_its_health_check(r#","keep":{"ready":{"exec":["true"]}}"#, &[("<image>", DIGEST)])]
+#[case::started_and_probed_by_its_helper(r#","keep":{"ready":{"tcp":8080}}"#, &[(IMAGE, DIGEST), (PIN, "sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93")])]
+#[case::left_stopped(r#","keep":{"start":"manual","ready":{"tcp":8080}}"#, &[(IMAGE, DIGEST)])]
+#[case::probed_by_its_health_check(r#","keep":{"ready":{"exec":["true"]}}"#, &[(IMAGE, DIGEST)])]
 fn first_container_of_a_project_takes_its_pulls_and_network_before_it(#[case] fields: &str, #[case] pulls: &[(&str, &str)]) -> Result<(), Failure> {
     let search = search(fields, Os::Linux)?;
-    let pulled = pulls.iter().map(|(name, digest)| Change::Pull(Image { name: (*name).to_owned(), digest: (*digest).to_owned(), routes: nev![Route::Registry((*name).to_owned())] }));
+    let pulled = pulls
+        .iter()
+        .map(|(name, digest)| Change::Pull(Image { name: (*name).to_owned(), digest: (*digest).to_owned(), routes: nev![Route::Registry { reference: (*name).to_owned(), signer: None }] }));
     let bridge =
         NetworkCreateRequest { name: "zirbana.tools.local".to_owned(), driver: Some("bridge".to_owned()), labels: Some(labels([("zirbana.project", PROJECT)])), ..NetworkCreateRequest::default() };
     let want = Steps { prepared: pulled.chain([Change::CreateNetwork(bridge)]).collect(), waves: vec![vec![Change::Create(search.clone())]], cleared: Vec::new() };
@@ -399,7 +414,9 @@ fn expiring_container_takes_the_deadline_in_force_of_the_one_it_replaces_and_no_
 #[test]
 fn deadline_past_the_last_instant_fails() -> Result<(), Failure> {
     let now = Timestamp::MAX.checked_sub(1.hour())?;
-    let refused = wanted(PROJECT, &row("search", EXPIRING, Os::Linux)?, Gateway::Lima, DIGEST, now, &[], &BTreeMap::new());
+    let (container, pulled) = (row("search", EXPIRING, Os::Linux)?, Pull::Anonymous { digest: DIGEST.to_owned() });
+    let read = images([(&container.image, &pulled)], Ok(&AuthConfig::default()))?;
+    let refused = wanted(PROJECT, &container, Gateway::Lima, read.get(&container.image).ok_or_else(|| Failure::Imageless(container.image.clone()))?, now, &[], &BTreeMap::new());
     assert_matches!(refused, Err(PlanError::Instant(error)) if error.is_range(), "two days after {now}");
     Ok(())
 }
@@ -416,7 +433,7 @@ fn app_image_is_pulled_through_the_tunnel_at_its_manifest_and_held_under_its_sto
     };
     let daemon = Daemon { platform: "linux/amd64".to_owned(), store, loopback: true, gateway: Gateway::Lima };
     let reference = "127.0.0.1:43901/tools/web@sha256:1111111111111111111111111111111111111111111111111111111111111111".to_owned();
-    let want = Image { name: held.to_owned(), digest: held.to_owned(), routes: nev![Route::Registry(reference)] };
+    let want = Image { name: held.to_owned(), digest: held.to_owned(), routes: nev![Route::Registry { reference, signer: None }] };
     assert_eq!(tunnelled(&Name::try_new("tools")?, &Name::try_new("web")?, 43901, &digests, &daemon)?, want, "the image of `web` on {store:?}");
     let untunnelled = Daemon { loopback: false, ..daemon };
     assert_matches!(tunnelled(&Name::try_new("tools")?, &Name::try_new("web")?, 43901, &digests, &untunnelled), Err(PlanError::Untunnelled), "a Docker that pulls no plain HTTP from loopback");
@@ -435,6 +452,87 @@ fn member_built_here_is_pulled_from_each_registry_at_its_manifest_then_built_and
     Ok(())
 }
 
+#[test]
+fn engines_registry_is_pulled_at_its_pin_and_publishes_on_loopback_alone_over_its_own_volume_with_bounded_logs() {
+    const DISTRIBUTION: &str = "ghcr.io/distribution/distribution:3.1.2@sha256:d106962e6fe3fa69c178cec77eeeee5edb626b8df6535b7bd6b95e658a0a5ca9";
+    let routes = nev![Route::Registry { reference: DISTRIBUTION.to_owned(), signer: None }];
+    let image = Image { name: DISTRIBUTION.to_owned(), digest: "sha256:d106962e6fe3fa69c178cec77eeeee5edb626b8df6535b7bd6b95e658a0a5ca9".to_owned(), routes: routes.clone() };
+    let loopback = PortBinding { host_ip: Some("127.0.0.1".to_owned()), host_port: None };
+    let volume = Mount { target: Some("/var/lib/registry".to_owned()), source: Some("zirbana.registry".to_owned()), typ: Some(MountType::VOLUME), ..Mount::default() };
+    let host_config = HostConfig { port_bindings: Some(HashMap::from([("5000/tcp".to_owned(), Some(vec![loopback]))])), mounts: Some(vec![volume]), log_config: Some(logs()), ..HostConfig::default() };
+    let body = ContainerCreateBody { image: Some(DISTRIBUTION.to_owned()), labels: Some(labels([("zirbana.project", "registry")])), host_config: Some(host_config), ..ContainerCreateBody::default() };
+    let want = Wanted { name: "zirbana.registry".to_owned(), body, started: true, gate: None, routes, uploads: Vec::new() };
+    assert_eq!(registry(), (image, want), "`zirbana.registry`, outside every backend's project");
+}
+
+fn pulled_at_three_registries(decoded: Result<&AuthConfig, &AuthConfigError>) -> Result<Result<(), PlanError>, Failure> {
+    let [public, hub, ghcr] = ["busybox:1.37.0", "docker.io/bsamiee/zirbana-trial-private:1", "ghcr.io/bsamiee/zirbana-trial-private:1"].map(str::parse::<Reference>);
+    let (public, hub, ghcr) = (public?, hub?, ghcr?);
+    let (anonymous, at_hub, at_ghcr) =
+        (Pull::Anonymous { digest: DIGEST.to_owned() }, Pull::Unauthorized { host: Registry::try_new("docker.io")? }, Pull::Unauthorized { host: Registry::try_new("ghcr.io")? });
+    Ok(images([(&ghcr, &at_ghcr), (&public, &anonymous), (&hub, &at_hub)], decoded).map(drop))
+}
+
+#[test]
+fn a_pull_a_registry_signs_with_no_credential_held_is_refused_naming_each_image_and_its_registry() -> Result<(), Failure> {
+    let refused = pulled_at_three_registries(Ok(&AuthConfig::default()))?;
+    assert_matches!(
+        &refused,
+        Err(PlanError::Refused(refusals)) if refusals.iter().map(Refusal::to_string).eq([
+            "image `docker.io/bsamiee/zirbana-trial-private:1` names registry `docker.io`, which secret `DOCKER_AUTH_CONFIG` does not hold",
+            "image `ghcr.io/bsamiee/zirbana-trial-private:1` names registry `ghcr.io`, which secret `DOCKER_AUTH_CONFIG` does not hold",
+        ]),
+        "one anonymous pull and one at each registry, each signed pull refused in the order of its reference"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_pull_a_registry_signs_beside_a_held_value_that_does_not_decode_is_refused_naming_each_image_and_the_decode() -> Result<(), Failure> {
+    let undecoded = r#"{"auths":{"ghcr.io":"Aladdin:open sesame"}}"#.parse::<AuthConfig>();
+    let refused = pulled_at_three_registries(undecoded.as_ref())?;
+    assert_matches!(
+        &refused,
+        Err(unsigned @ PlanError::Unsigned { pulls: _, source: AuthConfigError::Unread { path, category: Category::Data } })
+            if path.to_string() == "auths.ghcr.io"
+                && unsigned.to_string()
+                    == "image `docker.io/bsamiee/zirbana-trial-private:1` is signed by registry `docker.io`, image `ghcr.io/bsamiee/zirbana-trial-private:1` is signed by \
+                        registry `ghcr.io`, where the credentials held to sign each do not decode",
+        "one anonymous pull and one at each registry, refused together beside the value's own decode at `auths.ghcr.io`"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_held_value_that_does_not_decode_leaves_a_plan_that_signs_nothing_to_run() -> Result<(), Failure> {
+    let undecoded = r#"{"auths":{"ghcr.io":"Aladdin:open sesame"}}"#.parse::<AuthConfig>();
+    let public = "busybox:1.37.0".parse::<Reference>()?;
+    let read = images([(&public, &Pull::Anonymous { digest: DIGEST.to_owned() })], undecoded.as_ref())?;
+    let want = Image { name: IMAGE.to_owned(), digest: DIGEST.to_owned(), routes: nev![Route::Registry { reference: IMAGE.to_owned(), signer: None }] };
+    assert_eq!(read.get(&public), Some(&want), "`busybox:1.37.0` read anonymously beside a value refused at `auths.ghcr.io`");
+    Ok(())
+}
+
+#[test]
+fn a_signed_pull_carries_its_signer_into_the_pull_and_prints_only_its_host() -> Result<(), Failure> {
+    fn signer(host: &str) -> Result<Signer, Refusal> { Ok(Signer { host: Registry::try_new(host)?, credential: Credential { user: "Aladdin".to_owned(), token: SecretString::from("open sesame") } }) }
+    let container = row("search", "", Os::Linux)?;
+    let pulled = Pull::Signed { digest: DIGEST.to_owned(), signer: signer("docker.io")? };
+    let read = images([(&container.image, &pulled)], Ok(&AuthConfig::default()))?;
+    let search = wanted(PROJECT, &container, Gateway::Bridge(BRIDGE), read.get(&container.image).ok_or_else(|| Failure::Imageless(container.image.clone()))?, NOW, &[], &BTreeMap::new())?;
+    let steps = planned(PROJECT, slice::from_ref(&search), &[], &[], &[], &[], &[])?;
+    let route = Route::Registry { reference: IMAGE.to_owned(), signer: Some(signer("docker.io")?) };
+    #[cfg_attr(dylint_lib = "rasm_lints", expect(stringified_error, reason = "What its `Debug` prints is the behavior under test, which shows no credential"))]
+    let shown = format!("{steps:?}");
+    assert_eq!(steps.prepared.first(), Some(&Change::Pull(Image { name: IMAGE.to_owned(), digest: DIGEST.to_owned(), routes: nev![route.clone()] })), "steps {shown}");
+    assert_eq!(
+        (route.to_string(), shown.contains("Aladdin") || shown.contains("open sesame")),
+        (format!("{IMAGE} signed by docker.io"), false),
+        "a route signed by `docker.io` as `Aladdin` with `open sesame`"
+    );
+    Ok(())
+}
+
 // --- [DOCKER]
 
 #[rstest]
@@ -450,4 +548,22 @@ fn docker_of_this_computer_answers_at_the_socket_its_system_holds(#[case] os: Os
 #[case::another_status(500, "client version 1.53 is too new. Maximum supported API version is 1.47", false)]
 fn docker_older_than_the_api_the_engine_names_is_known_by_its_refusal(#[case] status: u16, #[case] message: &str, #[case] older: bool) {
     assert_eq!(outdated(status, message), older, "{status}: {message}");
+}
+
+#[rstest]
+#[case::held_loopback_port(
+    500,
+    "driver failed programming external connectivity on endpoint zirbana.shop.local.postgres (8d3f0e5a7c1b2d4e6f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6): \
+     Bind for 127.0.0.1:54321 failed: port is already allocated",
+    NonZero::new(54_321)
+)]
+#[case::another_status(
+    400,
+    "driver failed programming external connectivity on endpoint zirbana.shop.local.postgres (8d3f0e5a7c1b2d4e6f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6): \
+     Bind for 127.0.0.1:54321 failed: port is already allocated",
+    None
+)]
+#[case::an_older_daemon(500, "client version 1.53 is too new. Maximum supported API version is 1.47", None)]
+fn loopback_port_another_container_holds_is_named_by_dockers_refused_start(#[case] status: u16, #[case] message: &str, #[case] port: Option<NonZero<u16>>) {
+    assert_eq!(allocated(status, message), port, "{status}: {message}");
 }

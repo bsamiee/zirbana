@@ -2,6 +2,7 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use nonempty_collections::{NEVec, nebts, nev};
+use oci_spec::distribution::Reference;
 use proptest::option;
 use proptest::prelude::{Just, Strategy as _, any, prop_assert_eq, prop_assume, prop_oneof, proptest};
 use proptest::sample::select;
@@ -89,7 +90,8 @@ fn kept_search() -> Result<Container<Keep>, Refusal> {
     let stop = Stop { signal: None, within: "10s".parse::<Duration>()? };
     let keep = Keep { start: Start::Boot, restart: Restart::Always, attempts: Attempts::Unlimited, ready: None, stop };
     let id = Id { name: Name::try_new("search")? };
-    Ok(Container { id, image: "<image>".to_owned(), command: None, env: BTreeMap::new(), lifetime: Lifetime::Stable, keep, port: None, logs: ContainerLogs::default(), on: () })
+    let image = Reference::with_tag("docker.io".to_owned(), "library/busybox".to_owned(), "1.37.0".to_owned());
+    Ok(Container { id, image, command: None, env: BTreeMap::new(), lifetime: Lifetime::Stable, keep, port: None, logs: ContainerLogs::default(), on: () })
 }
 
 fn kept_sync() -> Result<Resolved, Refusal> {
@@ -124,7 +126,7 @@ fn full_document_resolves_on_linux_as_it_states() -> Outcome {
     let document = decode(include_str!("../fixtures/local-full/document.json"))?;
     let search = Container {
         id: Id { name: Name::try_new("search")? },
-        image: "<image>".to_owned(),
+        image: Reference::with_tag("docker.io".to_owned(), "library/busybox".to_owned(), "1.37.0".to_owned()),
         command: Some(nev!["search".to_owned(), "--serve".to_owned()]),
         env: BTreeMap::from([("LOG".to_owned(), "warn".to_owned())]),
         lifetime: Lifetime::Expiring { time: "2d".parse::<Duration>()?, renew: Some(Renew::Activity) },
@@ -202,7 +204,7 @@ fn processes_of_local_stating_one_port_are_refused_by_it(#[case] api: u16, #[cas
 #[test]
 fn refusals_of_local_and_of_the_requests_and_processes_of_apps_are_reported_at_once() -> Outcome {
     let document = decode(concat!(
-        r#"{"schema":"<version>","backend":"tools","local":{"containers":[{"id":"container:search","image":"<image>","keep":{"start":"login"}}]},"#,
+        r#"{"schema":"<version>","backend":"tools","local":{"containers":[{"id":"container:search","image":"busybox:1.37.0","keep":{"start":"login"}}]},"#,
         r#""apps":[{"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio"}},"needs":{"db":{"postgres":{"extensions":["timescaledb"]}}},"#,
         r#""processes":{"web":{"port":3000},"api":{"port":3000}}}]}"#
     ))?;
@@ -260,7 +262,7 @@ proptest! {
         let restarted = restart.unwrap_or(unstated.1);
         prop_assume!(restarted == Restart::OnFailure || !matches!(attempts, Some(Attempts::Count(_))));
         let keep_text = stated(start.map(|(word, _)| word), restart, attempts, ready.as_ref().map(|(text, _)| *text), signal, seconds);
-        let local = format!(r#"{{"containers":[{{"id":"container:search","image":"<image>"{lifetime_text}{keep_text}}}]}}"#);
+        let local = format!(r#"{{"containers":[{{"id":"container:search","image":"busybox:1.37.0"{lifetime_text}{keep_text}}}]}}"#);
         let within = seconds.map_or(Ok(Stop::within()), |whole| NonZero::try_from(whole).map(Duration::from_secs))?;
         let keep = Keep {
             start: start.map_or(unstated.0, |(_, stated_start)| stated_start),

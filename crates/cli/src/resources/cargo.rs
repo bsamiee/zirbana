@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 
 use cargo_metadata::{MetadataCommand, TargetKind};
 
+// --- [MODELS] --------------------------------------------------------------------------
+
 #[derive(Debug, derive_more::Display)]
 pub(crate) enum Holder {
     #[display("its package")]
@@ -12,6 +14,8 @@ pub(crate) enum Holder {
     #[display("its own module `{}`", _0.display())]
     Module(PathBuf),
 }
+
+// --- [ERRORS] --------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Unrooted {
@@ -26,6 +30,8 @@ pub(crate) enum Unrooted {
     #[error(transparent)]
     File(#[from] std::io::Error),
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) fn module(folder: &Path, bin: Option<&str>) -> Result<PathBuf, Unrooted> {
     let manifest = fs_err::canonicalize(folder.join("Cargo.toml"))?;

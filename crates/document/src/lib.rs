@@ -90,7 +90,7 @@ mod slots;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use app::{App, Identity, Image, Named, Objects, Process, Queue, ROOT_KEY, Receive, Reference, Request, Setting, Source, Steady, Stream, folder, given, machine_key, shared, variable};
+pub use app::{App, Identity, Image, Named, Objects, Process, Queue, ROOT_KEY, Receive, Request, Setting, Source, Steady, Stream, folder, given, machine_key, shared, variable};
 pub use environment::{Environment, Instance, Machine, Move, On, Place, Route, Scheduling, Serve, Set, Ssh, Target, answered};
-pub use local::{Binary, CommandLine, Container, ContainerLogs, Daemon, Docker, DockerStart, Limits, Local, Logs, Program, UserName, VariableName, WorkingDirectory};
+pub use local::{Binary, CommandLine, Container, ContainerLogs, Daemon, Docker, DockerStart, Limits, Local, Logs, Program, UserName, WorkingDirectory};
 pub use slots::{Bucket, Capacity, Member, Network, Zone};

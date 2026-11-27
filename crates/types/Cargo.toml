@@ -10,6 +10,7 @@ test    = false # Every test reads the crate from `tests` as a consumer does, so
 doctest = false # No doc comment holds an example to run
 
 [dependencies]
+base64.workspace = true
 bytesize.workspace = true
 derive_more = { workspace = true, features = ["as_ref", "display", "from_str"] }
 heck.workspace = true
@@ -18,7 +19,9 @@ itertools.workspace = true
 jiff.workspace = true
 nonempty-collections = { workspace = true, features = ["serde"] }
 nutype.workspace = true
+oci-spec.workspace = true
 schemars = { workspace = true, features = ["derive"] }
+secrecy = { workspace = true, features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true

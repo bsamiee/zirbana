@@ -7,9 +7,12 @@ use std::io;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
+use base64::Engine as _;
+use base64::prelude::{BASE64_STANDARD, BASE64_URL_SAFE};
+use bollard::auth::DockerCredentials;
 use bollard::errors::Error;
 use bollard::exec::StartExecResults;
-use bollard::query_parameters::InspectContainerOptions;
+use bollard::query_parameters::{CreateImageOptions, InspectContainerOptions};
 use futures::TryStreamExt as _;
 use nonempty_collections::nev;
 use rstest::rstest;
@@ -18,9 +21,10 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::time;
 use zirbana_document::Docker;
+use zirbana_drivers::DriverError;
 use zirbana_drivers::docker::access::accessed;
-use zirbana_drivers::docker::guest::{Unmet, carried, locked, observed};
-use zirbana_drivers::docker::{DriverError, digest, reached};
+use zirbana_drivers::docker::guest::{carried, locked, observed};
+use zirbana_drivers::docker::reached;
 use zirbana_planner::docker::guest::{Guest, LISTED, file, steps};
 use zirbana_types::Size;
 
@@ -45,7 +49,7 @@ async fn every_request_names_the_version_and_the_host_over_a_connection_of_its_o
     const EMPTY: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
     let folder = TempDir::new()?;
     let listener = UnixListener::bind(folder.path().join("docker.sock"))?;
-    let docker = reached(&folder.path().join("docker.sock"))?;
+    let docker = reached(&folder.path().join("docker.sock")).map_err(io::Error::other)?;
     let answering = async {
         let (first, _open) = answered(&listener, EMPTY).await?;
         let (second, _) = answered(&listener, EMPTY).await?;
@@ -72,16 +76,21 @@ async fn every_request_names_the_version_and_the_host_over_a_connection_of_its_o
 }
 
 #[tokio::test]
-async fn a_registry_that_answers_no_digest_fails_naming_the_reference() -> Result<(), Error> {
+async fn a_pulls_credential_reaches_docker_in_the_url_safe_base64_docker_decodes() -> Result<(), Error> {
+    const EMPTY: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 0\r\n\r\n";
     let folder = TempDir::new()?;
     let listener = UnixListener::bind(folder.path().join("docker.sock"))?;
-    let docker = reached(&folder.path().join("docker.sock"))?;
-    let descriptor = r#"{"Descriptor":{"mediaType":"application/vnd.oci.image.index.v1+json","size":10229},"Platforms":[]}"#;
-    let answer = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{descriptor}", descriptor.len());
-    let (answering, asked) =
-        time::timeout(Duration::from_secs(10), async { tokio::join!(answered(&listener, answer.as_bytes()), digest(&docker, "busybox:1.37.0")) }).await.map_err(io::Error::from)?;
-    answering?;
-    assert_matches!(asked, Err(DriverError::Unanswered { subject }) if subject == "busybox:1.37.0", "a tag's digest is the registry's, and an answer with none names the tag");
+    let docker = reached(&folder.path().join("docker.sock")).map_err(io::Error::other)?;
+    let credentials = DockerCredentials { username: Some("zirbana".to_owned()), password: Some("???>>>~~~".to_owned()), ..DockerCredentials::default() };
+    let written = serde_json::to_string(&credentials)?;
+    assert_ne!(BASE64_URL_SAFE.encode(&written), BASE64_STANDARD.encode(&written), "a credential whose standard base64 holds `+` or `/`, which Docker's URL-safe decoder refuses");
+    let options = CreateImageOptions { from_image: Some("busybox:1.37.0".to_owned()), ..CreateImageOptions::default() };
+    let pulling = docker.create_image(Some(options), None, Some(credentials)).try_collect::<Vec<_>>();
+    let (head, pulled) = time::timeout(Duration::from_secs(10), async { tokio::join!(answered(&listener, EMPTY), pulling) }).await.map_err(io::Error::from)?;
+    pulled?;
+    let (head, _open) = head?;
+    let sent = head.iter().filter_map(|line| line.split_once(':')).filter(|(name, _)| name.eq_ignore_ascii_case("x-registry-auth")).map(|(_, value)| value.trim()).collect::<Vec<_>>();
+    assert_eq!(sent, [BASE64_URL_SAFE.encode(&written)], "one `X-Registry-Auth`, the credential's JSON in padded URL-safe base64");
     Ok(())
 }
 
@@ -89,7 +98,7 @@ async fn a_registry_that_answers_no_digest_fails_naming_the_reference() -> Resul
 async fn an_upgraded_call_carries_its_stream_through_the_transport() -> Result<(), Error> {
     let folder = TempDir::new()?;
     let listener = UnixListener::bind(folder.path().join("docker.sock"))?;
-    let docker = reached(&folder.path().join("docker.sock"))?;
+    let docker = reached(&folder.path().join("docker.sock")).map_err(io::Error::other)?;
     let answer = b"HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n\x01\x00\x00\x00\x00\x00\x00\x02ok";
     let attaching = async {
         match docker.start_exec("zirbana-trial-exec", None).await? {
@@ -107,7 +116,7 @@ async fn an_upgraded_call_carries_its_stream_through_the_transport() -> Result<(
 async fn a_daemon_that_never_answers_ends_at_the_limit() -> Result<(), Error> {
     let folder = TempDir::new()?;
     let listener = UnixListener::bind(folder.path().join("silent.sock"))?;
-    let docker = reached(&folder.path().join("silent.sock"))?.with_timeout(Duration::from_secs(2));
+    let docker = reached(&folder.path().join("silent.sock")).map_err(io::Error::other)?.with_timeout(Duration::from_secs(2));
     let silent = async {
         let held = listener.accept().await?;
         time::sleep(Duration::from_secs(10)).await;
@@ -128,7 +137,7 @@ async fn a_daemon_that_never_answers_ends_at_the_limit() -> Result<(), Error> {
 async fn a_socket_with_no_daemon_names_the_command_that_starts_docker() -> io::Result<()> {
     let folder = TempDir::new()?;
     drop(UnixListener::bind(folder.path().join("docker.sock"))?);
-    let reached = accessed(&folder.path().join("docker.sock"), ["apply"]).await;
+    let reached = accessed(folder.path(), &folder.path().join("docker.sock"), ["apply"]).await;
     assert_matches!(
         reached,
         Err(DriverError::Stopped { socket }) if socket == folder.path().join("docker.sock"),
@@ -207,11 +216,12 @@ async fn a_guest_is_seen_from_its_listing_under_lima_s_home_of_the_engine_s_fold
 #[tokio::test]
 async fn a_listing_that_ends_other_than_0_is_refused() -> Result<(), Box<dyn core::error::Error>> {
     let home = TempDir::new_in("/tmp")?;
-    stood_in(home.path(), "exit 1")?;
+    let folder = stood_in(home.path(), "exit 1")?;
     let observation = observed(home.path(), OsStr::new(PATH)).await;
+    let line = format!("{} {}", folder.join("bin/limactl").display(), LISTED.join(" "));
     assert_matches!(
         observation,
-        Err(Unmet::Ended { command, status }) if command == LISTED.join(" ") && status.code() == Some(1),
+        Err(DriverError::Ended { command, status }) if command == line && status.code() == Some(1),
         "Lima lists a made guest running or stopped, so another exit is Lima's own failure"
     );
     Ok(())
@@ -239,13 +249,22 @@ async fn each_step_runs_in_turn_and_a_guest_made_reads_the_engine_s_file(#[case]
     Ok(())
 }
 
+#[rstest]
+#[case::a_stop(Guest::Made { running: true, edits: Some(nev![".cpus = 1".to_owned()]) }, 0, "stop zirbana")]
+#[case::a_start_that_reads_none_of_its_file(Guest::Make, 1 << 20, "start --name zirbana '--tty=false' -")]
 #[tokio::test]
-async fn a_refused_step_ends_the_rest() -> Result<(), Box<dyn core::error::Error>> {
+async fn a_refused_step_ends_the_rest(#[case] needed: Guest, #[case] bytes: usize, #[case] spoken: &str) -> Result<(), Box<dyn core::error::Error>> {
     let home = TempDir::new_in("/tmp")?;
     let seen = home.path().join("seen");
-    stood_in(home.path(), &format!("printf '%s\\n' \"$*\" >> '{}'\nexit 3", seen.display()))?;
-    let outcome = carried(&Guest::Made { running: true, edits: Some(nev![".cpus = 1".to_owned()]) }, "", home.path(), OsStr::new(PATH)).await;
-    assert_matches!(outcome, Err(Unmet::Ended { command, status }) if command == "stop zirbana" && status.code() == Some(3), "the stop's own exit");
-    assert_eq!(fs_err::tokio::read_to_string(&seen).await?, "stop zirbana\n", "no step after the refused one");
+    let folder = stood_in(home.path(), &format!("printf '%s\\n' \"$*\" >> '{}'\nexit 3", seen.display()))?;
+    let first = steps(&needed).into_iter().next().ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?.join(" ");
+    let outcome = carried(&needed, &"#".repeat(bytes), home.path(), OsStr::new(PATH)).await;
+    let line = format!("{} {spoken}", folder.join("bin/limactl").display());
+    assert_matches!(
+        outcome,
+        Err(DriverError::Ended { command, status }) if command == line && status.code() == Some(3),
+        "{needed:?}: the refused step's own exit, its line quoted as a shell reads it, where Lima closed its input before a file past the pipe's buffer was written"
+    );
+    assert_eq!(fs_err::tokio::read_to_string(&seen).await?, format!("{first}\n"), "{needed:?}: no step after the refused one");
     Ok(())
 }

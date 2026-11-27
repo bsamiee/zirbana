@@ -29,7 +29,7 @@ enum Failure {
 // --- [FIXTURES]
 
 fn search(fields: &str) -> Result<Document, DocumentError> {
-    decode(&format!(r#"{{"schema":"<version>","backend":"tools","local":{{"containers":[{{"id":"container:search","image":"<image>"{fields}}}]}}}}"#))
+    decode(&format!(r#"{{"schema":"<version>","backend":"tools","local":{{"containers":[{{"id":"container:search","image":"busybox:1.37.0"{fields}}}]}}}}"#))
 }
 
 fn sync(fields: &str) -> Result<Document, DocumentError> {
@@ -80,8 +80,8 @@ fn kept(start: Start, restart: Restart) -> Result<Keep, Refusal> {
 #[case::request_naming_no_port_of_a_container_stating_one(r#","port":8080,"keep":{"ready":{"http":"/health"}}"#, &[])]
 #[case::command_probe_within_under_a_millisecond(r#","keep":{"ready":{"exec":["true"],"within":"999us"}}"#, &[Field::Within])]
 #[case::command_probe_within_a_millisecond(r#","keep":{"ready":{"exec":["true"],"within":"1ms"}}"#, &[])]
-#[case::command_probe_within_the_last_nanosecond_docker_counts(r#","keep":{"ready":{"exec":["true"],"within":"9007199254740991ns"}}"#, &[])]
-#[case::command_probe_within_one_nanosecond_past(r#","keep":{"ready":{"exec":["true"],"within":"9007199254740992ns"}}"#, &[Field::Within])]
+#[case::command_probe_within_the_last_microsecond_docker_counts(r#","keep":{"ready":{"exec":["true"],"within":"9007199254740us"}}"#, &[])]
+#[case::command_probe_within_one_microsecond_past(r#","keep":{"ready":{"exec":["true"],"within":"9007199254741us"}}"#, &[Field::Within])]
 #[case::port_probe_within_past_what_a_command_probe_counts(r#","keep":{"ready":{"tcp":7700,"within":"105d"}}"#, &[])]
 #[case::signal_other_than_term(r#","keep":{"stop":{"signal":"INT"}}"#, &[])]
 fn docker_refuses_of_a_container_on_either_host_what_it_cannot_honor(#[case] fields: &str, #[case] faults: &[Field], #[values(Os::Macos, Os::Linux)] system: Os) -> Outcome {
@@ -158,7 +158,7 @@ fn each_supervisor_refuses_of_a_daemon_what_it_cannot_honor(#[case] fields: &str
 #[test]
 fn machine_refuses_a_container_by_docker_and_a_daemon_by_systemd() -> Outcome {
     let things = concat!(
-        r#","containers":[{"id":"container:search","image":"<image>","keep":{"start":"login"}}],"#,
+        r#","containers":[{"id":"container:search","image":"busybox:1.37.0","keep":{"start":"login"}}],"#,
         r#""daemons":[{"id":"daemon:sync","command":["sync"],"limits":{"memory":"1GiB"},"keep":{"start":"login"}}]"#
     );
     let mut want = [unhonored(Kind::Container, "search", &[Field::Start], Supervisor::Docker)?, unhonored(Kind::Daemon, "sync", &[Field::Start], Supervisor::Systemd)?].concat();

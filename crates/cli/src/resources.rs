@@ -14,7 +14,7 @@ use zirbana_types::Key;
 
 use crate::{EngineError, Operation};
 
-pub(crate) mod cargo;
+// --- [MODELS] --------------------------------------------------------------------------
 
 #[derive(Deserialize)]
 struct Written {
@@ -27,6 +27,8 @@ struct Requests {
     #[serde(default)]
     needs: BTreeMap<Key, Value>,
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn kept(document: &Document, bytes: &[u8]) -> Result<Vec<PathBuf>, EngineError> {
     let written = serde_path_to_error::deserialize::<_, Written>(&mut serde_json::Deserializer::from_slice(bytes)).map_err(|source| EngineError::Decode { operation: Operation::Read, source })?;
@@ -86,3 +88,7 @@ pub(crate) fn kept(document: &Document, bytes: &[u8]) -> Result<Vec<PathBuf>, En
     }
     Ok(files)
 }
+
+// --- [COMPOSITION] ---------------------------------------------------------------------
+
+pub(crate) mod cargo;

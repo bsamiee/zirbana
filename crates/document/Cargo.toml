@@ -13,7 +13,7 @@ doctest = false # No doc comment holds an example to run
 heck.workspace = true
 itertools.workspace = true
 nonempty-collections = { workspace = true, features = ["serde"] }
-nutype.workspace = true
+oci-spec.workspace = true
 schemars = { workspace = true, features = ["derive"] }
 serde.workspace = true
 serde_json.workspace = true

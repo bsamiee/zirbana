@@ -7,9 +7,9 @@ use nonempty_collections::{IntoIteratorExt as _, NEVec, NonEmptyIterator, nev};
 use semver::Version;
 use serde::Deserialize;
 use serde_json::json;
-use zirbana_document::{CommandLine, Daemon, Docker, Program, VariableName};
+use zirbana_document::{CommandLine, Daemon, Docker, Program};
 use zirbana_resolver::Keep;
-use zirbana_types::{Id, Name, Os, Restart, Scope, Size, Start, read};
+use zirbana_types::{Id, Name, Os, Restart, Scope, Size, Start, VariableName, read};
 
 use crate::PlanError;
 use crate::docker::access::RELEASE;
@@ -138,15 +138,15 @@ pub fn steps(guest: &Guest) -> Vec<Vec<&str>> {
 
 pub fn agent(home: &Path) -> Result<Daemon<Keep, Scope>, PlanError> {
     let text = |own| kept(Scope::User, home, own).into_os_string().into_string().map_err(|unread| PlanError::Path { path: PathBuf::from(unread) });
-    let (limactl, lima, bin) = (text(Own::Limactl)?, text(Own::In(Subfolder::Lima))?, text(Own::In(Subfolder::Bin))?);
+    let (limactl, lima, bin, lock) = (text(Own::Limactl)?, text(Own::In(Subfolder::Lima))?, text(Own::In(Subfolder::Bin))?, text(Own::GuestLock)?);
     let refused = |refusal| PlanError::Refused(nev![refusal]);
-    let program = limactl.parse::<Program>().map_err(refused)?;
+    let program = "/usr/bin/lockf".parse::<Program>().map_err(refused)?;
     let (lima_home, search_path) = ("LIMA_HOME".parse::<VariableName>().map_err(refused)?, "PATH".parse::<VariableName>().map_err(refused)?);
     #[expect(clippy::expect_used, reason = "`lima` is one label of lowercase letters, which `Name` admits")]
     let name = Name::try_new("lima").expect("a name");
     Ok(Daemon {
         id: Id { name },
-        command: CommandLine { program, arguments: START.map(str::to_owned).into() },
+        command: CommandLine { program, arguments: iter::chain(["-k".to_owned(), lock, limactl], START.map(str::to_owned)).collect() },
         scope: Scope::User,
         env: BTreeMap::from([(lima_home, lima), (search_path, format!("{bin}:{}", path(Os::Macos)))]),
         keep: Keep { start: Start::Login, restart: Restart::Always, .. },

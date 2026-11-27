@@ -1,7 +1,7 @@
 #![feature(closure_lifetime_binder, deref_patterns, error_reporter, exit_status_error, try_blocks)]
 
-use core::fmt;
 use core::num::NonZero;
+use core::{fmt, iter};
 use std::error::Report;
 use std::ffi::OsString;
 use std::io::{self, ErrorKind, Write as _};
@@ -22,24 +22,26 @@ use tokio::runtime::{Builder, Runtime};
 use tokio_util::codec::LinesCodecError;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::ParseError;
-use zirbana_drivers::docker::DriverError;
-use zirbana_drivers::docker::guest::Unmet;
-use zirbana_drivers::procedure::ShareError;
-use zirbana_drivers::secrets::Unread;
-use zirbana_drivers::ssh::{MachineError, Step};
-use zirbana_drivers::supervisor::JobError;
+use zirbana_drivers::{Call, DriverError};
 use zirbana_planner::PlanError;
+use zirbana_planner::docker::access::GROUP;
 use zirbana_store::StoreError;
-use zirbana_types::{Category, Name, Os, Owner, Refusal, Scope};
+use zirbana_types::{Category, Kind, Name, Os, Owner, Refusal, Scope, reserved};
 
 use crate::resources::cargo::Unrooted;
 
-mod commands;
-mod resources;
+// --- [CONSTANTS] -----------------------------------------------------------------------
+
+pub(crate) const SYSTEM: Os = cfg_select! {
+    target_os = "macos" => Os::Macos,
+    _ => Os::Linux,
+};
+
+// --- [MODELS] --------------------------------------------------------------------------
 
 #[derive(Debug, Parser)]
 #[command(about = "Makes real systems match a backend's definition, and keeps them matched", long_about = None)]
-#[command(name = env!("CARGO_BIN_NAME"), version, args_override_self = true)]
+#[command(name = env!("CARGO_BIN_NAME"), version)]
 struct Arguments {
     #[command(subcommand)]
     command: Command,
@@ -56,10 +58,10 @@ enum Command {
     #[command(about = "Prints the document the definition in this directory produces", long_about = None)]
     Emit,
     #[command(about = "Prints what an apply of an environment would change, and changes nothing: of `local`, on this computer, and of another, \
-        what runs on which machine", long_about = None)]
+        what runs on which machine and each image with its digest and the registry that signs it", long_about = None)]
     Plan {
-        #[arg(help = "The environment, `local` where none is named", long_help = None)]
-        #[arg(default_value = "local")]
+        #[arg(help = "The environment", long_help = None)]
+        #[arg(default_value = reserved(Kind::Environment))]
         environment: Name,
         #[arg(help = "Prints the plan as JSON, for a program to read", long_help = None)]
         #[arg(long)]
@@ -68,13 +70,13 @@ enum Command {
         host: Host,
         #[arg(help = "The token a named environment's secrets are read from Doppler with, from `DOPPLER_TOKEN` alone", long_help = None)]
         #[arg(long, env = zirbana_providers::doppler::TOKEN, hide = true)]
-        doppler_token: Option<String>,
+        doppler_token: Option<SecretString>,
     },
     #[command(about = "Makes an environment match the definition in this directory, printing its plan first: `local` on this \
         computer", long_about = None)]
     Apply {
-        #[arg(help = "The environment, `local` where none is named", long_help = None)]
-        #[arg(default_value = "local")]
+        #[arg(help = "The environment", long_help = None)]
+        #[arg(default_value = reserved(Kind::Environment))]
         environment: Name,
         #[arg(help = "How many changes it makes at once, this computer's processors where none is stated", long_help = None)]
         #[arg(long)]
@@ -82,8 +84,9 @@ enum Command {
         #[command(flatten)]
         host: Host,
     },
-    #[command(about = "Starts the parts this directory's apps need on this computer and makes their shares, prints each part's ports and each \
-        app's file, and holds them until `INT` or `TERM`, their volumes kept once they end", long_about = None)]
+    #[command(about = "Starts the parts this directory's apps need on this computer and makes their shares, installs the engine's own copy and \
+        the `tend` timer, prints each part's ports and each app's file, and holds them until `INT` or `TERM`, their volumes kept once they \
+        end", long_about = None)]
     Up(Host),
     #[command(about = "Runs a command on this computer with an app's values and settings set, starting the parts it needs for its life where no \
         `up` holds them, and exits with its status", long_about = None)]
@@ -100,9 +103,9 @@ enum Command {
         it", long_about = None)]
     #[command(subcommand)]
     Session(commands::session::Session),
-    #[command(about = "Sweeps this computer once: rotates daemons' logs and removes the logs and own copies no job names, renews expiring \
-        containers by traffic, and removes what expired, what a dead session left, old probe helpers, and deadline files no container \
-        holds", long_about = None)]
+    #[command(about = "Sweeps this computer once: rotates daemons' logs, removes the logs and own copies no job names and each snapshot \
+        repository whose folder is gone, renews expiring containers by traffic, removes what expired, what a dead session left, helpers past \
+        their own end, and deadline files no container holds", long_about = None)]
     Tend(Swept),
 }
 
@@ -125,16 +128,17 @@ struct Swept {
     home: PathBuf,
 }
 
-fn normal() -> ValueParser { ValueParser::new(PathBufValueParser::new().map(|path: PathBuf| path.components().collect::<PathBuf>())) }
-
 #[derive(Debug, clap::Args)]
-#[command(about = "What a command of `local` reads of this computer: its user's home, and the `PATH` the engine's helpers run \
-    under", long_about = None)]
+#[command(about = "What a command of `local` reads of this computer: its user's home, the `PATH` the engine's helpers run under, and \
+    `DOCKER_AUTH_CONFIG`, Docker's own form of the credential each registry that signs a pull takes", long_about = None)]
 struct Host {
     #[command(flatten)]
     home: Home,
     #[arg(long, env = "PATH", hide = true)]
     path: OsString,
+    #[arg(help = "The credentials of the registries that sign a pull, in Docker's own form, from `DOCKER_AUTH_CONFIG` alone", long_help = None)]
+    #[arg(long, env = zirbana_types::DOCKER_AUTH_CONFIG, hide = true)]
+    auth_config: Option<SecretString>,
 }
 
 #[derive(Debug, derive_more::Display)]
@@ -153,7 +157,7 @@ enum Operation {
     Process(u32),
     #[display("lock `{}`", _0.display())]
     Lock(PathBuf),
-    #[display("run again under group `docker`")]
+    #[display("run again under group `{}`", GROUP)]
     Regroup,
     #[display("start a session of its own")]
     Detach,
@@ -169,6 +173,8 @@ enum Operation {
     Hold,
     #[display("relay between the caller and the session process")]
     Relay,
+    #[display("relay the command's output to the caller")]
+    Output,
     #[display("listen for signals")]
     Signal,
     #[display("open a pseudo-terminal")]
@@ -176,6 +182,8 @@ enum Operation {
     #[display("run the command")]
     Run,
 }
+
+// --- [ERRORS] --------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
 enum EngineError {
@@ -196,7 +204,8 @@ enum EngineError {
     Unwritten(&'static str),
     #[error("the definition printed a document this engine refuses{}", fmt::from_fn(|out| written.iter().try_for_each(|(file, line)| write!(out, ", written at {}:{line}", file.display()))))]
     Refused { source: zirbana_document::DocumentError, written: Option<(PathBuf, NonZero<u32>)> },
-    #[error("the definition holds no environment `{environment}`, where it holds `local`{}", held.iter().format_with("", |name, out| out(&format_args!(", `{name}`"))))]
+    #[error("the definition holds no environment `{environment}`, where it holds {}",
+        iter::chain(reserved(Kind::Environment), held.iter().map(AsRef::<str>::as_ref)).format_with(", ", |name, out| out(&format_args!("`{name}`"))))]
     Absent { environment: Name, held: Vec<Name> },
     #[error("`apply` of `{environment}` needs the driver of its machines, which this engine does not hold yet: `plan {environment}` prints where each thing runs")]
     Unplaced { environment: Name },
@@ -206,12 +215,8 @@ enum EngineError {
     Decode { operation: Operation, source: serde_path_to_error::Error<serde_json::Error> },
     #[error(transparent)]
     Plan(Box<PlanError>),
-    #[error(transparent)]
-    Guest(#[from] Unmet),
     #[error("{}", _0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]
-    Docker(NEVec<DriverError>),
-    #[error(transparent)]
-    Job(#[from] JobError),
+    Driver(NEVec<DriverError>),
     #[error("could not write a value as JSON")]
     Encode(#[from] serde_json::Error),
     #[error("could not place the file app `{app}` reads its resources through")]
@@ -229,11 +234,7 @@ enum EngineError {
     #[error("the session process closed the connection")]
     Closed,
     #[error(transparent)]
-    Secrets(#[from] Unread),
-    #[error(transparent)]
     Store(#[from] StoreError),
-    #[error(transparent)]
-    Share(#[from] ShareError),
     #[error("this engine makes no fixture of a {category} yet")]
     Unfixed { category: Category },
     #[error("`{owner}` requests a {category}, whose share this engine does not make yet")]
@@ -251,20 +252,15 @@ impl From<PlanError> for EngineError {
 }
 
 impl From<DriverError> for EngineError {
-    fn from(value: DriverError) -> Self { Self::Docker(value.into()) }
+    fn from(value: DriverError) -> Self { Self::Driver(value.into()) }
 }
 
 impl From<NEVec<DriverError>> for EngineError {
-    fn from(value: NEVec<DriverError>) -> Self { Self::Docker(value) }
+    fn from(value: NEVec<DriverError>) -> Self { Self::Driver(value) }
 }
 
 impl From<EngineError> for ExitCode {
     fn from(value: EngineError) -> Self {
-        let machine = |error: &MachineError| match error {
-            MachineError::HostKey { host: _, kept: _, presented: _ } | MachineError::Refused { host: _, step: Step::Key { user: _ } } => Self::NoPerm,
-            MachineError::Refused { host: _, step: Step::Connect | Step::Forward { port: _ } } | MachineError::Command { host: _, command: _, failed: _ } | MachineError::Ssh(_) => Self::Unavailable,
-            MachineError::Quote(_) => Self::Software,
-        };
         let plan = |error: &PlanError| match error {
             PlanError::Home { home: _, bytes: _, longest: _ } | PlanError::Untunnelled => Self::Config,
             PlanError::Listed(_) | PlanError::Status { command: _, exit: _, output: _ } => Self::Protocol,
@@ -273,26 +269,102 @@ impl From<EngineError> for ExitCode {
             PlanError::Nul(_) | PlanError::Hash(_) => Self::Software,
             PlanError::Held(_) => Self::CantCreat,
             PlanError::Unbuilt { platform: _ } => Self::Unavailable,
-            PlanError::Refused(_) | PlanError::Unported { container: _, port: _ } | PlanError::Time(_) | PlanError::Instant(_) | PlanError::Path { path: _ } | PlanError::Broken { value: _ } =>
-                Self::DataErr,
+            PlanError::Refused(_)
+            | PlanError::Unsigned { pulls: _, source: _ }
+            | PlanError::Unported { container: _, port: _ }
+            | PlanError::Time(_)
+            | PlanError::Instant(_)
+            | PlanError::Path { path: _ }
+            | PlanError::Broken { value: _ } => Self::DataErr,
         };
-        let docker = |error: &DriverError| match error {
-            DriverError::Outdated { message: _ }
+        let driver = |error: &DriverError| match error {
+            DriverError::Answered { call: Call::Doppler { project: _, config: _ } | Call::Manifest { reference: _ }, status: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, body: _ }
+            | DriverError::HostKey { host: _, kept: _, presented: _ }
+            | DriverError::Login { host: _, user: _ } => Self::NoPerm,
+            DriverError::Answered { call: Call::Doppler { project: _, config: _ } | Call::Manifest { reference: _ }, status: StatusCode::NOT_FOUND, body: _ }
+            | DriverError::Request { call: Call::Probe { port: _ }, source: _ }
+            | DriverError::Unreproduced { built: _, pinned: _ }
+            | DriverError::Unsolved { name: _, source: _ }
+            | DriverError::Evaluated { image: _, command: _, code: _, said: _ }
+            | DriverError::Unkept { instance: _, word: _ }
+            | DriverError::Keyless { instance: _, share: _, word: _ }
+            | DriverError::Version { database: _, installed: _ }
+            | DriverError::Bucket { share: _, source: _ }
+            | DriverError::Unsnapped { refused: _ }
+            | DriverError::Git(_)
+            | DriverError::Unread { file: _, source: _ }
+            | DriverError::Text { file: _, source: _ }
+            | DriverError::Folder { folder: _, source: _ } => Self::DataErr,
+            DriverError::Docker(_)
+            | DriverError::Outdated { source: _ }
             | DriverError::Registry { image: _, source: _ }
-            | DriverError::Unready { name: _, reason: _ }
-            | DriverError::Fetch(_)
-            | DriverError::Ended { command: _, status: _ }
             | DriverError::Stopped { socket: _ }
-            | DriverError::Connection(_)
-            | DriverError::Docker(_) => Self::Unavailable,
-            DriverError::Refused { socket: _, source } | DriverError::Plan(source) => plan(source),
-            DriverError::Moved { image: _, digest: _ } => Self::TempFail,
-            DriverError::Unanswered { subject: _ } | DriverError::Gateway(_) => Self::Protocol,
-            DriverError::Unreached { socket: _, source } | DriverError::Record { file: _, source } | DriverError::Io(source) => source.kind().into(),
-            DriverError::Unreproduced { built: _, pinned: _ } | DriverError::Built { name: _, source: _ } | DriverError::Evaluated { image: _, command: _, code: _, said: _ } => Self::DataErr,
+            | DriverError::Unready { name: _, reason: _ }
+            | DriverError::Probed { name: _, code: _ }
+            | DriverError::Missed { name: _, within: _, source: _ }
+            | DriverError::Ended { command: _, status: _ }
+            | DriverError::Failed { command: _, output: _ }
+            | DriverError::Forward { host: _, port: _, reason: _ }
+            | DriverError::Exited { host: _, command: _, status: _, said: _ }
+            | DriverError::Signalled { host: _, command: _, signal: _ }
+            | DriverError::Unended { host: _, command: _, reason: _ }
+            | DriverError::Ssh(_)
+            | DriverError::Channel { call: _, source: _ }
+            | DriverError::Sent { call: _, source: _ }
+            | DriverError::Exchange { call: _, source: _ }
+            | DriverError::Answered {
+                call:
+                    Call::Fetch { url: _ }
+                    | Call::Doppler { project: _, config: _ }
+                    | Call::Seaweedfs { action: _, share: _ }
+                    | Call::Registry { path: _ }
+                    | Call::Manifest { reference: _ }
+                    | Call::Probe { port: _ }
+                    | Call::Solve { name: _ }
+                    | Call::Postgres { role: _, database: _ }
+                    | Call::Valkey { user: _, command: _ }
+                    | Call::Evaluation { image: _ }
+                    | Call::Command { command: _ }
+                    | Call::Ssh { host: _ }
+                    | Call::Stop { job: _ },
+                status: _,
+                body: _,
+            }
+            | DriverError::Stalled { call: _, within: _ }
+            | DriverError::Mismatch { url: _, pinned: _, found: _ }
+            | DriverError::Unpacked { url: _, member: _ }
+            | DriverError::Postgres { role: _, database: _, source: _ }
+            | DriverError::Valkey { user: _, command: _, source: _ } => Self::Unavailable,
+            DriverError::Allocated { port: _, source: _ } | DriverError::Moved { image: _, digest: _ } => Self::TempFail,
+            DriverError::Unanswered { subject: _ }
+            | DriverError::Platformless
+            | DriverError::Ported { container: _, source: _ }
+            | DriverError::Gateway(_)
+            | DriverError::Request { call: Call::Fetch { url: _ } | Call::Manifest { reference: _ }, source: _ }
+            | DriverError::Undecoded { call: _, source: _ }
+            | DriverError::Headerless { call: _, header: _ }
+            | DriverError::Unparsed { call: _, source: _ }
+            | DriverError::Redirected { url: _, source: _ } => Self::Protocol,
+            DriverError::Bridgeless | DriverError::Unset { project: _, config: _ } | DriverError::Token { project: _, config: _, source: _ } | DriverError::Options | DriverError::Path(_) =>
+                Self::Config,
             DriverError::Nameless { uid: _ } => Self::NoUser,
-            DriverError::Bridgeless => Self::Config,
-            DriverError::Machine(error) => machine(error),
+            DriverError::Unshared { member: _ }
+            | DriverError::Request {
+                call:
+                    Call::Doppler { project: _, config: _ }
+                    | Call::Seaweedfs { action: _, share: _ }
+                    | Call::Registry { path: _ }
+                    | Call::Solve { name: _ }
+                    | Call::Postgres { role: _, database: _ }
+                    | Call::Valkey { user: _, command: _ }
+                    | Call::Evaluation { image: _ }
+                    | Call::Command { command: _ }
+                    | Call::Ssh { host: _ }
+                    | Call::Stop { job: _ },
+                source: _,
+            } => Self::Software,
+            DriverError::Unreached { socket: _, source } | DriverError::Connect { call: _, source } | DriverError::Unrun { command: _, source } | DriverError::Io(source) => source.kind().into(),
+            DriverError::Denied { socket: _, source } | DriverError::Plan(source) => plan(source),
         };
         match value {
             EngineError::Io {
@@ -307,6 +379,7 @@ impl From<EngineError> for ExitCode {
                     | Operation::Accept
                     | Operation::Connect(_)
                     | Operation::Relay
+                    | Operation::Output
                     | Operation::Signal
                     | Operation::Terminal
                     | Operation::Run,
@@ -325,28 +398,8 @@ impl From<EngineError> for ExitCode {
             EngineError::System { operation: _, source: _ } => Self::OsErr,
             EngineError::Decode { operation: _, source: _ } | EngineError::Line(_) | EngineError::Unserved { operation: _, answer: _ } | EngineError::Unheld { label: _ } | EngineError::Closed =>
                 Self::Protocol,
-            EngineError::Guest(error) => match error {
-                Unmet::Path(_) => Self::Config,
-                Unmet::Fetch(_) | Unmet::Ended { command: _, status: _ } => Self::Unavailable,
-                Unmet::Io(source) => source.into(),
-            },
-            EngineError::Docker(errors) => docker(errors.first()),
-            EngineError::Job(error) => match error {
-                JobError::Run { command: _, source } | JobError::File(source) => source.into(),
-                JobError::Failed { command: _, output: _ } | JobError::Unready { name: _, within: _, source: _ } => Self::Unavailable,
-                JobError::Status(source) => plan(&source),
-                JobError::Machine(error) => machine(&error),
-            },
+            EngineError::Driver(errors) => driver(errors.first()),
             EngineError::Plan(error) => plan(&error),
-            EngineError::Secrets(error) => match error {
-                Unread::Token { project: _, config: _ } => Self::Config,
-                Unread::Refused { project: _, config: _, status: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, reason: _ } => Self::NoPerm,
-                Unread::Refused { project: _, config: _, status: StatusCode::NOT_FOUND, reason: _ } => Self::DataErr,
-                Unread::Refused { project: _, config: _, status: _, reason: _ } | Unread::Request(_) | Unread::Body(_) => Self::Unavailable,
-                Unread::Answer { project: _, config: _, source: _ } => Self::Protocol,
-                Unread::Query(_) | Unread::Http(_) => Self::Software,
-                Unread::Io(source) => source.into(),
-            },
             EngineError::Store(error) => match error {
                 StoreError::Held { backend: _, unit: _, holder: _ } | StoreError::Changed { backend: _, unit: _ } => Self::TempFail,
                 StoreError::Cloudflare { call: _, status: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, reasons: _ }
@@ -370,26 +423,6 @@ impl From<EngineError> for ExitCode {
                 StoreError::Io(source) => source.into(),
             },
             EngineError::Locked { lock: _ } => Self::TempFail,
-            EngineError::Share(error) => match error {
-                ShareError::Options => Self::Config,
-                ShareError::Unkept { name: _ }
-                | ShareError::Unreached { word: _ }
-                | ShareError::Keyless { share: _, word: _ }
-                | ShareError::Unported { port: _ }
-                | ShareError::Refused(_)
-                | ShareError::Text { file: _, source: _ }
-                | ShareError::Folder { folder: _, source: _ }
-                | ShareError::Version { database: _, installed: _ }
-                | ShareError::Bucket { share: _, source: _ } => Self::DataErr,
-                ShareError::Postgres { role: _, database: _, source: _ }
-                | ShareError::Valkey { user: _, command: _, source: _ }
-                | ShareError::Sent { call: _, share: _, source: _ }
-                | ShareError::Read { call: _, share: _, source: _ }
-                | ShareError::Answered { call: _, share: _, status: _, body: _ } => Self::Unavailable,
-                ShareError::Reply { call: _, share: _, source: _ } | ShareError::Policy { share: _, source: _ } => Self::Protocol,
-                ShareError::Unshared { member: _ } | ShareError::Endpoint(_) | ShareError::Request(_) => Self::Software,
-                ShareError::File(source) => source.into(),
-            },
             EngineError::Module { app: _, source } => match source {
                 Unrooted::Metadata { manifest: _, source: cargo_metadata::Error::Io(source) } | Unrooted::File(source) => source.into(),
                 Unrooted::Metadata { manifest: _, source: cargo_metadata::Error::CargoMetadata { stderr: _ } }
@@ -403,10 +436,9 @@ impl From<EngineError> for ExitCode {
     }
 }
 
-pub(crate) const SYSTEM: Os = cfg_select! {
-    target_os = "macos" => Os::Macos,
-    _ => Os::Linux,
-};
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn normal() -> ValueParser { ValueParser::new(PathBufValueParser::new().map(|path: PathBuf| path.components().collect::<PathBuf>())) }
 
 pub(crate) fn runtime() -> Result<Runtime, EngineError> { Builder::new_current_thread().enable_all().build().map_err(|source| EngineError::Io { operation: Operation::Start("a runtime"), source }) }
 
@@ -423,6 +455,11 @@ fn printed(what: &'static str, bytes: &[u8]) -> Result<(), EngineError> {
     .map_err(|source| EngineError::Io { operation: Operation::Print(what), source })
 }
 
+// --- [COMPOSITION] ---------------------------------------------------------------------
+
+mod commands;
+mod resources;
+
 fn main() -> process::ExitCode {
     let done = |ran: Result<(), EngineError>| ran.map(|()| u8::from(ExitCode::Ok));
     let ran = Arguments::try_parse().map(|Arguments { command, verbosity, log }| {
@@ -430,7 +467,7 @@ fn main() -> process::ExitCode {
         tracing_subscriber::fmt().with_env_filter(filter).with_writer(io::stderr).init();
         match command {
             Command::Emit => done(commands::emit::run()),
-            Command::Plan { environment, json, host, doppler_token } => done(commands::plan::run(&environment, json, &host, doppler_token.map(SecretString::from).as_ref())),
+            Command::Plan { environment, json, host, doppler_token } => done(commands::plan::run(&environment, json, &host, doppler_token.as_ref())),
             Command::Apply { environment, parallel, host } => done(commands::apply::run(&environment, parallel, &host)),
             Command::Up(host) => done(commands::up::run(&host)),
             Command::Exec { app, command, host } => commands::exec::run(&app, &command, &host),

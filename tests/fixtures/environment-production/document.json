@@ -56,7 +56,7 @@
             ],
             "settings": [{ "app": "app:portfolio", "values": { "logLevel": "warn" } }],
             "containers": [
-                { "id": "container:search", "image": "<image>", "port": 8080, "keep": { "restart": "always", "ready": { "http": "/health" } } }
+                { "id": "container:search", "image": "busybox:1.37.0", "port": 8080, "keep": { "restart": "always", "ready": { "http": "/health" } } }
             ],
             "daemons": [
                 {

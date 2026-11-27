@@ -1,55 +1,38 @@
+use core::time::Duration;
 use std::collections::BTreeMap;
-use std::io;
 
-use http_body_util::BodyExt as _;
-use hyper::header::{AUTHORIZATION, HeaderValue};
-use hyper::{Request, StatusCode};
+use http::header::{AUTHORIZATION, HeaderValue};
+use http::{Request, StatusCode};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::Deserialize;
+use url::form_urlencoded::Serializer;
 use zirbana_types::Name;
 
-use crate::fetch::client;
+use crate::fetch::{client, requested};
+use crate::{Call, DriverError};
 
-#[derive(Debug, thiserror::Error)]
-pub enum Unread {
-    #[error("`DOPPLER_TOKEN` is unset, where it reads the config `{config}` of Doppler's project `{project}`")]
-    Token { project: String, config: Name },
-    #[error("Doppler answered {status} to a read of the config `{config}` of its project `{project}`: {reason}")]
-    Refused { project: String, config: Name, status: StatusCode, reason: String },
-    #[error("Doppler answered a read of the config `{config}` of its project `{project}` with no object of text values")]
-    Answer { project: String, config: Name, source: serde_path_to_error::Error<serde_json::Error> },
-    #[error(transparent)]
-    Query(#[from] serde_urlencoded::ser::Error),
-    #[error(transparent)]
-    Http(#[from] hyper::http::Error),
-    #[error(transparent)]
-    Request(#[from] hyper_util::client::legacy::Error),
-    #[error(transparent)]
-    Body(#[from] hyper::Error),
-    #[error(transparent)]
-    Io(#[from] io::Error),
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[derive(Deserialize)]
-struct Reasons {
-    messages: Vec<String>,
-}
-
-pub async fn downloaded(project: &str, config: &Name, token: Option<&SecretString>) -> Result<BTreeMap<String, SecretString>, Unread> {
-    const DOWNLOAD: &str = "https://api.doppler.com/v3/configs/config/secrets/download";
-    let token = token.ok_or_else(|| Unread::Token { project: project.to_owned(), config: config.clone() })?;
-    let query = serde_urlencoded::to_string([("project", project), ("config", config.as_ref()), ("format", "json")])?;
-    let mut bearer = HeaderValue::try_from(format!("Bearer {}", token.expose_secret())).map_err(hyper::http::Error::from)?;
-    bearer.set_sensitive(true);
-    let answer = client()?.request(Request::get(format!("{DOWNLOAD}?{query}")).header(AUTHORIZATION, bearer).body(String::new())?).await?;
-    let status = answer.status();
-    let body = answer.into_body().collect().await?.to_bytes();
-    if status != StatusCode::OK {
-        let reason = match serde_path_to_error::deserialize::<_, Reasons>(&mut serde_json::Deserializer::from_slice(&body)) {
-            Ok(Reasons { messages }) => messages.join("; "),
-            Err(_) => String::from_utf8_lossy(&body).into_owned(),
-        };
-        return Err(Unread::Refused { project: project.to_owned(), config: config.clone(), status, reason });
+pub async fn downloaded(project: &str, config: &Name, token: Option<&SecretString>) -> Result<BTreeMap<String, SecretString>, DriverError> {
+    #[derive(Deserialize)]
+    struct Reasons {
+        messages: Vec<String>,
     }
-    serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(&body)).map_err(|source| Unread::Answer { project: project.to_owned(), config: config.clone(), source })
+    const DOWNLOAD: &str = "https://api.doppler.com/v3/configs/config/secrets/download";
+    const SILENCE: Duration = Duration::from_secs(10);
+    let token = token.ok_or_else(|| DriverError::Unset { project: project.to_owned(), config: config.clone() })?;
+    let mut bearer = HeaderValue::try_from(format!("Bearer {}", token.expose_secret())).map_err(|source| DriverError::Token { project: project.to_owned(), config: config.clone(), source })?;
+    bearer.set_sensitive(true);
+    let query = Serializer::new(String::new()).append_pair("project", project).append_pair("config", config.as_ref()).finish();
+    let call = Call::Doppler { project: project.to_owned(), config: config.clone() };
+    let request = Request::get(format!("{DOWNLOAD}?{query}")).header(AUTHORIZATION, bearer).body(String::new()).map_err(|source| DriverError::Request { call: call.clone(), source })?;
+    let answer = requested(&client()?, &call, SILENCE, request).await?;
+    if answer.status() != StatusCode::OK {
+        let said = match serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(answer.body())) {
+            Ok(Reasons { messages }) => messages.join("; "),
+            Err(serde_path_to_error::Error { .. }) => String::from_utf8_lossy(answer.body()).into_owned(),
+        };
+        return Err(DriverError::Answered { call, status: answer.status(), body: said });
+    }
+    serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(answer.body())).map_err(|source| DriverError::Undecoded { call, source })
 }

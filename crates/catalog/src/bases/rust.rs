@@ -5,6 +5,8 @@ use std::path::Path;
 
 use cargo_util_schemas::lockfile::{TomlLockfile, TomlLockfileDependency, TomlLockfilePackageId};
 use cargo_util_schemas::manifest::{TomlManifest, TomlTarget};
+use serde::de::Error as _;
+use zirbana_types::{Refusal, Rule};
 
 use super::DEBIAN;
 use super::closure::{Closure, ClosureError, Images, inside, present, reached, rooted};
@@ -38,7 +40,16 @@ pub(super) fn read(folder: &str, snapshot: &BTreeMap<String, Vec<u8>>) -> Result
         edges.entry(name.clone()).or_default().extend(dependencies.iter().flatten().filter_map(resolved));
     }
     let found = snapshot.iter().filter(|(path, _)| Path::new(path).file_name() == Some(OsStr::new("Cargo.toml")));
-    let found = found.map(|(path, bytes)| toml::from_slice::<TomlManifest>(bytes).map(|manifest| (path, manifest)).map_err(|source| ClosureError::Toml { path: path.clone(), source }));
+    let found = found.map(|(path, bytes)| {
+        let refused = |source| ClosureError::Toml { path: path.clone(), source };
+        let manifest = toml::from_slice::<TomlManifest>(bytes).map_err(refused)?;
+        let targets = iter::chain(&manifest.lib, [&manifest.bin, &manifest.example, &manifest.test, &manifest.bench].into_iter().flatten().flatten());
+        let held = targets.filter_map(|target| target.name.as_deref()).find(|name| name.contains('\0')).map(str::to_owned);
+        match held {
+            Some(text) => Err(refused(toml::de::Error::custom(Refusal::Value { rule: Rule::Text, found: text }))),
+            None => Ok((path, manifest)),
+        }
+    });
     let crates = found.collect::<Result<Vec<_>, _>>()?.into_iter().filter_map(|(path, manifest)| {
         let name = manifest.package.as_ref()?.name.as_deref()?.to_owned();
         edges.contains_key(&name).then_some((Path::new(path).parent()?.display().to_string(), name, manifest))

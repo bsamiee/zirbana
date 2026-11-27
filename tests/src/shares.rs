@@ -1,11 +1,11 @@
 use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use jiff::SignedDuration;
 use nonempty_collections::NEVec;
 use rstest::rstest;
-use zirbana_planner::share::{Bound, Database, Home, Login, Observed, Row, Server, Step, Wanted, planned, structure_hash};
+use zirbana_planner::share::{Bound, Database, Home, Login, Observed, Row, Server, Step, Wanted, planned, sql, structure_hash};
 use zirbana_types::{By, Field, Id, Name, Owner, Refusal, Subject};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
@@ -97,7 +97,7 @@ fn a_fresh_database_runs_its_sql_files_in_byte_order_under_the_hash_of_their_nam
             | Step::Retire { role: _ }
             | Step::CreateDatabase { name: _, owner: _ }
             | Step::Own { database: _, owner: _ }
-            | Step::Grant { database: _, owner: _ }
+            | Step::Grant { database: _, structured: _ }
             | Step::Bound { database: _, bound: _ }
             | Step::CreateExtension { database: _, name: _ }
             | Step::Install { database: _, mover: _ }
@@ -119,6 +119,17 @@ fn a_fresh_database_runs_its_sql_files_in_byte_order_under_the_hash_of_their_nam
 fn bytes_moved_across_the_boundary_of_two_pieces_change_the_hash(#[case] moved: [&str; 4]) {
     let kept = ["a.sql", "select 1;", "b.sql", "select 2;"];
     assert_ne!(structure_hash(moved.map(str::as_bytes)), structure_hash(kept.map(str::as_bytes)), "{moved:?} against {kept:?}, each piece behind its length");
+}
+
+#[rstest]
+#[case::sql_directly_inside("001_init.sql", true)]
+#[case::sql_in_another_case("002_index.SQL", true)]
+#[case::sql_in_a_subfolder("old/000_seed.sQl", true)]
+#[case::notes("README.md", false)]
+#[case::a_name_ending_in_sql_with_no_dot("mysql", false)]
+#[case::sql_then_another_extension("001_init.sql.bak", false)]
+fn a_structure_folder_s_file_is_read_where_its_name_ends_sql_in_any_case(#[case] path: &str, #[case] read: bool) {
+    assert_eq!(sql(Path::new(path)), read, "`{path}`, where a file read and not applied is refused by its name");
 }
 
 #[test]
@@ -163,7 +174,7 @@ fn every_folder_the_plan_cannot_honor_is_refused_together_by_its_owner_and_path(
     None,
     vec![
         Step::CreateDatabase { name: "portfolio_db".to_owned(), owner: "portfolio_db_owner".to_owned() },
-        Step::Grant { database: "portfolio_db".to_owned(), owner: "portfolio_db_owner".to_owned() },
+        Step::Grant { database: "portfolio_db".to_owned(), structured: true },
         Step::Bound { database: "portfolio_db".to_owned(), bound: ALONE },
         Step::CreateExtension { database: "portfolio_db".to_owned(), name: "vector".to_owned() },
         Step::Apply { database: "portfolio_db".to_owned(), files: folder(&SAMPLE).into_iter().collect(), hash: SAMPLE_HASH.to_owned() },
@@ -174,7 +185,7 @@ fn every_folder_the_plan_cannot_honor_is_refused_together_by_its_owner_and_path(
     Some(Database { granted: false, ..held("portfolio_db", None, false, &[]) }),
     vec![
         Step::Own { database: "portfolio_db".to_owned(), owner: "portfolio_db_owner".to_owned() },
-        Step::Grant { database: "portfolio_db".to_owned(), owner: "portfolio_db_owner".to_owned() },
+        Step::Grant { database: "portfolio_db".to_owned(), structured: true },
         Step::CreateExtension { database: "portfolio_db".to_owned(), name: "vector".to_owned() },
         Step::Apply { database: "portfolio_db".to_owned(), files: folder(&SAMPLE).into_iter().collect(), hash: SAMPLE_HASH.to_owned() },
     ]
@@ -187,14 +198,14 @@ fn every_folder_the_plan_cannot_honor_is_refused_together_by_its_owner_and_path(
 #[case::structured_with_its_runtime_role_lacking_its_grants(
     PORTFOLIO,
     Some(Database { granted: false, ..held("portfolio_db_owner", Some(SAMPLE_HASH), true, &["vector"]) }),
-    vec![Step::Grant { database: "portfolio_db".to_owned(), owner: "portfolio_db_owner".to_owned() }]
+    vec![Step::Grant { database: "portfolio_db".to_owned(), structured: true }]
 )]
 #[case::unstructured_and_missing(
     SHOP,
     None,
     vec![
         Step::CreateDatabase { name: "shop_db".to_owned(), owner: "shop_db".to_owned() },
-        Step::Grant { database: "shop_db".to_owned(), owner: "shop_db".to_owned() },
+        Step::Grant { database: "shop_db".to_owned(), structured: false },
         Step::Bound { database: "shop_db".to_owned(), bound: ALONE },
     ]
 )]
@@ -206,7 +217,7 @@ fn every_folder_the_plan_cannot_honor_is_refused_together_by_its_owner_and_path(
 #[case::unstructured_with_public_holding_a_privilege(
     SHOP,
     Some(Database { public: true, ..held("shop_db", None, true, &[]) }),
-    vec![Step::Grant { database: "shop_db".to_owned(), owner: "shop_db".to_owned() }]
+    vec![Step::Grant { database: "shop_db".to_owned(), structured: false }]
 )]
 fn a_share_takes_what_its_database_lacks_in_order(#[case] ask: Ask, #[case] found: Option<Database>, #[case] want: Vec<Step>) -> Result<(), Refusal> {
     let context = format!("`{}_db` over {found:?}", ask.app);
@@ -225,7 +236,7 @@ fn each_role_is_made_once_before_any_database_and_each_role_no_share_asks_is_ret
             Step::CreateRole { role: _ } | Step::ResetPassword { role: _ } | Step::EnableLogin { role: _ } | Step::Retire { role: _ } => true,
             Step::CreateDatabase { name: _, owner: _ }
             | Step::Own { database: _, owner: _ }
-            | Step::Grant { database: _, owner: _ }
+            | Step::Grant { database: _, structured: _ }
             | Step::Bound { database: _, bound: _ }
             | Step::CreateExtension { database: _, name: _ }
             | Step::Install { database: _, mover: _ }

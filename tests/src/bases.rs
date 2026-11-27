@@ -241,7 +241,7 @@ fn named(text: &str) -> BTreeSet<&str> {
         folder: "./apps/portfolio".to_owned(),
         build: Some(nev!["pnpm".to_owned(), "run".to_owned(), "bundle".to_owned()]),
         cache: vec![".cache".to_owned(), "./apps/portfolio/.next/cache".to_owned()],
-        env: BTreeMap::from([("ASSET_HOST".to_owned(), assets), ("API_URL".to_owned(), Key::try_new("apiUrl")?)]),
+        env: BTreeMap::from([("ASSET_HOST".parse()?, assets), ("API_URL".parse()?, Key::try_new("apiUrl")?)]),
     }))),
     portfolio(),
     ("apps/portfolio/zirbana/resources.ts", "// A line the delimiter would end:\nZIRBANA\n"),
@@ -337,22 +337,21 @@ fn each_base_generates_its_dockerfile_and_pulls_each_image_it_names(
     #[case] served: Option<&str>,
     #[case] snapshot: &str,
 ) -> Result<(), Box<dyn Error>> {
-    let generated = dockerfile(&Build::Base { base: &base?, closure: &read, file, served })?;
+    let generated = dockerfile(&Build::Base { base: &base?, closure: &read, file, served });
     insta::with_settings!({ prepend_module_to_snapshot => false }, { insta::assert_snapshot!(snapshot, &generated.text) });
     assert_eq!(generated.bases, named(&generated.text), "each image a FROM line names is pulled before the solve");
     Ok(())
 }
 
 #[test]
-fn a_folder_of_files_is_copied_onto_the_file_server() -> Result<(), Box<dyn Error>> {
-    let generated = dockerfile(&Build::Files { folder: "./apps/docs/public" })?;
+fn a_folder_of_files_is_copied_onto_the_file_server() {
+    let generated = dockerfile(&Build::Files { folder: "./apps/docs/public" });
     insta::with_settings!({ prepend_module_to_snapshot => false }, { insta::assert_snapshot!("bases-files", &generated.text) });
     assert_eq!(generated.bases, named(&generated.text), "each image a FROM line names is pulled before the solve");
-    Ok(())
 }
 
 #[test]
-fn rebuild_hash_is_the_sha256_of_its_inputs_canonical_json() -> Result<(), serde_json::Error> {
+fn rebuild_hash_is_the_sha256_of_its_inputs_canonical_json() {
     const CANONICAL: &str = concat!(
         r#"{"dockerfile":"FROM scratch\n","env":{"API_URL":"https://api.example"},"#,
         r#""trees":{"apps/portfolio":"4b825dc642cb6eb9a060e54bf8d69288fbee4904","pnpm-lock.yaml":"e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"}}"#,
@@ -360,8 +359,7 @@ fn rebuild_hash_is_the_sha256_of_its_inputs_canonical_json() -> Result<(), serde
     let env = BTreeMap::from([("API_URL".to_owned(), "https://api.example".to_owned())]);
     let trees =
         BTreeMap::from([("pnpm-lock.yaml".to_owned(), "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391".to_owned()), ("apps/portfolio".to_owned(), "4b825dc642cb6eb9a060e54bf8d69288fbee4904".to_owned())]);
-    assert_eq!(rebuild("FROM scratch\n", &env, &trees)?, "0473a9ab3b3660cb1fae7e71acfca630f01cbd760801b997962896802d6f277f", "SHA-256 of {CANONICAL}");
-    Ok(())
+    assert_eq!(rebuild("FROM scratch\n", &env, &trees), "0473a9ab3b3660cb1fae7e71acfca630f01cbd760801b997962896802d6f277f", "SHA-256 of {CANONICAL}");
 }
 
 #[rstest]
@@ -572,6 +570,12 @@ fn cargo_closure_is_what_cargo_resolves_and_its_paths_with_their_stubs_load_alon
     ran,
     |refused: &ClosureError| matches!(refused, ClosureError::Unlocked { folder, lockfile: "Cargo.lock" } if folder == "apps/tiler")
 )]
+#[case::cargo_target_name_holding_a_nul(
+    crate_("./apps/tiler", None),
+    stated(crates(), &[("apps/tiler/Cargo.toml", "[package]\nname = \"tiler\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[[bin]]\nname = \"ti\\u0000ler\"\n")]),
+    ran,
+    |refused: &ClosureError| matches!(refused, ClosureError::Toml { path, source: _ } if path == "apps/tiler/Cargo.toml")
+)]
 #[case::uv_folder_no_member_holds(
     Base::Python(package("./services/apps/blog")),
     services(),
@@ -583,6 +587,12 @@ fn cargo_closure_is_what_cargo_resolves_and_its_paths_with_their_stubs_load_alon
     services(),
     uv,
     |refused: &ClosureError| matches!(refused, ClosureError::Virtual { folder } if folder == "services/apps/web")
+)]
+#[case::uv_project_name_holding_a_nul(
+    Base::Python(package("./services/apps/ingest")),
+    stated(services(), &[("services/apps/ingest/pyproject.toml", "[project]\nname = \"in\\u0000gest\"\n")]),
+    uv,
+    |refused: &ClosureError| matches!(refused, ClosureError::Toml { path, source: _ } if path == "services/apps/ingest/pyproject.toml")
 )]
 fn closure_no_workspace_reads_is_refused_naming_its_cause(
     #[case] base: Base,
@@ -646,9 +656,8 @@ fn dotnet_sdk_no_pin_satisfies_is_refused_with_its_version_and_roll(#[case] glob
 #[case::the_image(evaluation(DEBIAN, ("services/uv.lock", "version = 1\n"), "/repo/services", &["uv", "workspace", "list", "--paths"]))]
 #[case::the_workdir(evaluation(uv_pin().build, ("services/uv.lock", "version = 1\n"), "/repo", &["uv", "workspace", "list", "--paths"]))]
 #[case::the_command(evaluation(uv_pin().build, ("services/uv.lock", "version = 1\n"), "/repo/services", &["uv", "workspace", "list"]))]
-fn a_reading_is_kept_under_a_key_each_input_it_holds_changes(#[case] changed: Evaluation<'static>) -> Result<(), serde_json::Error> {
+fn a_reading_is_kept_under_a_key_each_input_it_holds_changes(#[case] changed: Evaluation<'static>) {
     let listing = || evaluation(uv_pin().build, ("services/uv.lock", "version = 1\n"), "/repo/services", &["uv", "workspace", "list", "--paths"]);
-    assert_eq!(reading(&listing())?, reading(&listing())?, "two evaluations built apart from equal parts share one key");
-    assert_ne!(reading(&changed)?, reading(&listing())?, "{changed:?} is read again");
-    Ok(())
+    assert_eq!(reading(&listing()), reading(&listing()), "two evaluations built apart from equal parts share one key");
+    assert_ne!(reading(&changed), reading(&listing()), "{changed:?} is read again");
 }

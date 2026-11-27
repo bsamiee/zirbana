@@ -1,10 +1,10 @@
 use core::iter;
+use std::borrow::Cow;
 use std::path::Path;
 
 use serde_json::Value;
-use shlex::QuoteError;
 
-use super::{Base, Crate, Dotnet, Images};
+use super::{Base, Crate, Dotnet, Images, REPO};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -22,20 +22,23 @@ pub(super) struct Recipe {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn repo(path: &str) -> String { if path.is_empty() { "/repo".to_owned() } else { format!("/repo/{path}") } }
+pub(super) fn repo(path: &str) -> String { if path.is_empty() { format!("/{REPO}") } else { format!("/{REPO}/{path}") } }
 
 pub(super) fn copied(stage: &str, from: &str, to: &str) -> String { format!("COPY --from={stage} [{}, {}]", Value::from(if from.is_empty() { "." } else { from }), Value::from(to)) }
 
-pub(super) fn recipe(base: &Base, images: &Images, folder: &str, app: &str, workdir: &str) -> Result<Recipe, QuoteError> {
+#[expect(clippy::expect_used, reason = "A word holds no NUL: a definition's text and a manifest's name holding one are refused where read, and engine words and paths hold none")]
+pub(super) fn quoted(word: &str) -> Cow<'_, str> { shlex::try_quote(word).expect("a word of a Dockerfile line holds no NUL") }
+
+pub(super) fn recipe(base: &Base, images: &Images, folder: &str, app: &str, workdir: &str) -> Recipe {
     const OUT: &str = "/out";
     let cached =
         |mounts: &[&str], command: String| iter::once("RUN".to_owned()).chain(mounts.iter().map(|mount| format!("--mount=type=cache,target={mount}"))).chain([command]).collect::<Vec<_>>().join(" ");
     let packaged = |from: &str| format!("WORKDIR /app\n{}", copied("build", from, "."));
     let none = Recipe { platform: "", prelude: None, fetch: None, install: None, mounts: &[], build: None, package: None, output: repo(folder), run: String::new() };
-    Ok(match base {
+    match base {
         Base::Node(_) => {
             const STORE: &str = "/store";
-            let filter = shlex::try_quote(&format!("./{app}"))?.into_owned();
+            let filter = quoted(&format!("./{app}")).into_owned();
             let package = if app.is_empty() { "pnpm prune --prod".to_owned() } else { format!("pnpm --filter {filter} --prod deploy {OUT}") };
             Recipe {
                 prelude: images.manager.as_ref().map(|manager| format!("RUN npm install --global pnpm@{manager}")),
@@ -50,7 +53,7 @@ pub(super) fn recipe(base: &Base, images: &Images, folder: &str, app: &str, work
         Base::Python(_) => {
             const PYTHON: &str = "/python";
             const CACHE: &[&str] = &["/root/.cache/uv"];
-            let project = shlex::try_quote(if app.is_empty() { "." } else { app })?;
+            let project = quoted(if app.is_empty() { "." } else { app });
             let venv = format!("{workdir}/.venv");
             Recipe {
                 prelude: Some(format!("ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_INSTALL_DIR={PYTHON} UV_PYTHON_PREFERENCE=only-managed")),
@@ -64,7 +67,7 @@ pub(super) fn recipe(base: &Base, images: &Images, folder: &str, app: &str, work
         Base::Dotnet(Dotnet { project: _, build, cache: _, env: _ }) => {
             const PACKAGES: &[&str] = &["/root/.nuget/packages"];
             let output = if build.is_some() { repo(folder) } else { OUT.to_owned() };
-            let (app, run) = (shlex::try_quote(app)?, packaged(&output));
+            let (app, run) = (quoted(app), packaged(&output));
             Recipe {
                 platform: "--platform=$BUILDPLATFORM ",
                 prelude: Some("ARG TARGETARCH".to_owned()),
@@ -79,10 +82,10 @@ pub(super) fn recipe(base: &Base, images: &Images, folder: &str, app: &str, work
         Base::Rust(Crate { folder: _, bin, build, cache: _, env: _ }) => {
             const BUILD_DIR: &str = "/target";
             let selected = match bin {
-                Some(named) => format!("--bin {}", shlex::try_quote(named)?),
+                Some(named) => format!("--bin {}", quoted(named)),
                 None => "--bins".to_owned(),
             };
-            let manifest = shlex::try_quote(&Path::new(app).join("Cargo.toml").display().to_string())?.into_owned();
+            let manifest = quoted(&Path::new(app).join("Cargo.toml").display().to_string()).into_owned();
             Recipe {
                 prelude: Some(format!("ENV CARGO_BUILD_BUILD_DIR={BUILD_DIR}")),
                 mounts: &["/usr/local/cargo/registry", "/usr/local/cargo/git", BUILD_DIR],
@@ -92,5 +95,5 @@ pub(super) fn recipe(base: &Base, images: &Images, folder: &str, app: &str, work
                 ..none
             }
         }
-    })
+    }
 }

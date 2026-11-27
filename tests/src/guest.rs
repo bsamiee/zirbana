@@ -12,7 +12,7 @@ use serde_json::json;
 use zirbana_document::Docker;
 use zirbana_planner::PlanError;
 use zirbana_planner::docker::guest::{Guest, agent, file, guest, steps};
-use zirbana_types::{Refusal, Restart, Rule, Scope, Size, Start};
+use zirbana_types::{Restart, Scope, Size, Start};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -207,17 +207,18 @@ fn agent_starts_the_guest_at_login_and_always_again_under_lima_s_home() -> Resul
     let daemon = agent(Path::new(HOME))?;
     let env = BTreeMap::from([("LIMA_HOME", "/Users/dev/.zirbana/lima"), ("PATH", "/Users/dev/.zirbana/bin:/usr/bin:/bin:/usr/sbin:/sbin")]);
     let held = daemon.env.iter().map(|(key, value)| (key.as_ref(), value.as_str())).collect::<BTreeMap<_, _>>();
-    assert_eq!((daemon.id.name.as_ref(), daemon.command.program.as_ref()), ("lima", "/Users/dev/.zirbana/bin/limactl"), "{daemon:?}");
-    assert_eq!(daemon.command.arguments, ["start", "--tty=false", "zirbana"], "no `--foreground`, so a run that finds the guest running exits 0");
+    assert_eq!((daemon.id.name.as_ref(), daemon.command.program.as_ref()), ("lima", "/usr/bin/lockf"), "{daemon:?}");
+    assert_eq!(
+        daemon.command.arguments,
+        ["-k", "/Users/dev/.zirbana/lima/start.lock", "/Users/dev/.zirbana/bin/limactl", "start", "--tty=false", "zirbana"],
+        "under the engine's own start lock, kept for its next holder, and no `--foreground`, so a run that finds the guest running exits 0"
+    );
     assert_eq!((daemon.scope, daemon.keep.start, daemon.keep.restart, held), (Scope::User, Start::Login, Restart::Always, env), "{daemon:?}");
     Ok(())
 }
 
 #[test]
-fn agent_refuses_a_home_its_program_cannot_be_named_under() {
-    let quoted = agent(Path::new("/Users/o'neil"));
-    let want = nev![Refusal::Value { rule: Rule::Program, found: "/Users/o'neil/.zirbana/bin/limactl".to_owned() }];
-    assert_matches!(quoted, Err(PlanError::Refused(refusals)) if refusals == want, "a quote, which `Program` refuses");
+fn agent_refuses_a_home_that_reads_as_no_utf_8() {
     let unread = agent(Path::new(OsStr::from_bytes(b"/Users/d\xffv")));
     assert_matches!(unread, Err(PlanError::Path { path }) if path.as_os_str().as_bytes() == b"/Users/d\xffv/.zirbana/bin/limactl");
 }

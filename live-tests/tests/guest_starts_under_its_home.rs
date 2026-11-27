@@ -1,7 +1,7 @@
+use core::iter;
 use core::net::{IpAddr, Ipv4Addr};
 use core::num::NonZero;
 use core::time::Duration;
-use core::{assert_matches, iter};
 use std::ffi::OsStr;
 use std::io::{self, ErrorKind, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream, UdpSocket};
@@ -10,18 +10,19 @@ use std::process::{Command, ExitStatusError, Output, Stdio};
 use std::thread;
 
 use bollard::models::VolumeCreateRequest;
-use nonempty_collections::nev;
+use nonempty_collections::{NEVec, nev};
 use tempfile::TempDir;
 use tokio::time::{self, Instant};
 use zirbana_document::Docker;
-use zirbana_drivers::docker::guest::{LIMA, Unmet, carried, locked, observed, prepared};
+use zirbana_drivers::DriverError;
+use zirbana_drivers::docker::guest::{carried, locked, observed, prepared};
 use zirbana_drivers::docker::reached;
-use zirbana_drivers::fetch::{Packed, Unfetched, installed};
 use zirbana_planner::PlanError;
 use zirbana_planner::docker::access::RELEASE;
 use zirbana_planner::docker::endpoint;
 use zirbana_planner::docker::guest::{Guest, file, guest};
-use zirbana_types::{Os, Size};
+use zirbana_planner::folder::Own;
+use zirbana_types::{Os, Scope, Size};
 
 use crate::support::awaited;
 
@@ -30,9 +31,9 @@ const PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 #[derive(Debug, thiserror::Error)]
 enum Unseen {
     #[error(transparent)]
-    Guest(#[from] Unmet),
-    #[error(transparent)]
-    Fetch(#[from] Unfetched),
+    Driver(#[from] DriverError),
+    #[error("the guest's programs were not installed: {0:?}")]
+    Prepared(NEVec<DriverError>),
     #[error(transparent)]
     Planned(#[from] PlanError),
     #[error(transparent)]
@@ -45,34 +46,29 @@ enum Unseen {
     Io(#[from] io::Error),
 }
 
-#[tokio::test]
-async fn an_archive_of_another_hash_leaves_nothing_in_the_folder() -> Result<(), Unseen> {
-    const PINNED: &str = "0000000000000000000000000000000000000000000000000000000000000000";
-    let (url, sha256) = LIMA;
-    let folder = TempDir::new_in("/tmp")?;
-    let fetch = installed(url, PINNED, &folder.path().join("bin/limactl"), Packed::Whole { member: "./bin/limactl", root: folder.path() }).await;
-    assert_matches!(fetch, Err(Unfetched::Mismatch { url: _, pinned: PINNED, found }) if found == sha256, "the SHA-256 of Lima's `SHA256SUMS`, against a pin it differs from");
-    let mut left = fs_err::tokio::read_dir(folder.path().join("bin")).await?;
-    assert_matches!(left.next_entry().await?.map(|entry| entry.file_name()), None, "nothing unpacked, and no partial file or receipt kept");
-    Ok(())
+impl From<NEVec<DriverError>> for Unseen {
+    fn from(value: NEVec<DriverError>) -> Self { Self::Prepared(value) }
 }
 
 #[tokio::test]
-async fn a_program_at_its_pin_is_fetched_again_once_its_pin_changes() -> Result<(), Unseen> {
-    const NOWHERE: &str = "https://zirbana.invalid/lima.tar.gz";
-    const CHANGED: &str = "1111111111111111111111111111111111111111111111111111111111111111";
-    let (url, pin) = LIMA;
-    let folder = TempDir::new_in("/tmp")?;
-    let install = async |from, sha256| installed(from, sha256, &folder.path().join("bin/limactl"), Packed::Whole { member: "./bin/limactl", root: folder.path() }).await;
-    install(url, pin).await?;
-    let (unchanged, changed) = (install(NOWHERE, pin).await, install(NOWHERE, CHANGED).await);
-    let program = tokio::process::Command::new(folder.path().join("bin/limactl")).arg("--version").stdin(Stdio::null()).output().await?;
-    fs_err::tokio::remove_file(folder.path().join("bin/limactl")).await?;
-    let removed = install(NOWHERE, pin).await;
-    assert_matches!(unchanged, Ok(()), "the program present is at its pin, so nothing is asked of {NOWHERE}");
-    assert_matches!(changed, Err(Unfetched::Request(_)), "a program of another pin is fetched again, here from {NOWHERE}");
-    assert_eq!(program.stdout, b"limactl version 2.3.0\n", "the program fetched first stays where a fetch fails");
-    assert_matches!(removed, Err(Unfetched::Request(_)), "a program removed beside its receipt is fetched again, here from {NOWHERE}");
+async fn a_program_is_fetched_again_where_its_receipt_names_another_pin_or_it_is_gone() -> Result<(), Unseen> {
+    const HELD: &[u8] = b"#!/bin/sh\necho held\n";
+    let home = TempDir::new_in("/tmp")?;
+    let program = zirbana_planner::folder::kept(Scope::User, home.path(), Own::Limactl);
+    let version = async || tokio::process::Command::new(&program).arg("--version").stdin(Stdio::null()).output().await.map(|ran| ran.stdout);
+    prepared(home.path()).await?;
+    fs_err::tokio::write(&program, HELD).await?;
+    prepared(home.path()).await?;
+    let untouched = fs_err::tokio::read(&program).await?;
+    fs_err::tokio::write(program.with_added_extension("sha256"), "1111111111111111111111111111111111111111111111111111111111111111").await?;
+    prepared(home.path()).await?;
+    let raised = version().await?;
+    fs_err::tokio::remove_file(&program).await?;
+    prepared(home.path()).await?;
+    let restored = version().await?;
+    assert_eq!(untouched, HELD, "a program beside the receipt of its pin is kept as it stands, so nothing is fetched");
+    assert_eq!(raised, b"limactl version 2.3.0\n", "a receipt naming another pin fetches the program again");
+    assert_eq!(restored, b"limactl version 2.3.0\n", "a program removed beside its receipt is fetched again");
     Ok(())
 }
 

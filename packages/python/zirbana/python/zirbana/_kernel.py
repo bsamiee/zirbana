@@ -14,7 +14,6 @@ _own = os.path.join(os.path.dirname(__file__), "")
 
 
 class Row[R](dict[str, object]):
-
     __slots__ = ("reference",)
     reference: R
 
@@ -24,7 +23,6 @@ class Row[R](dict[str, object]):
 
 
 class _Written(dict[str, object]):
-
     __slots__ = ("site",)
     site: tuple[str, int]
 
@@ -34,7 +32,6 @@ class _Written(dict[str, object]):
 
 
 class Declared(_Written):
-
     __slots__ = ()
 
 
@@ -142,5 +139,5 @@ def among(value: object, kinds: Sequence[_Kind], rows: bool, words: Sequence[tup
 def word(value: object, words: Sequence[tuple[Callable[..., object], str]], builder: str, field: str, /) -> str:
     found = next((said for taken, said in words if taken is value), None)
     if found is None:
-        raise _refused(builder, field, f"one of the builders {', '.join(str(getattr(taken, "__name__", taken)) for taken, _ in words)}, uncalled", value)
+        raise _refused(builder, field, f"one of the builders {', '.join(str(getattr(taken, '__name__', taken)) for taken, _ in words)}, uncalled", value)
     return found

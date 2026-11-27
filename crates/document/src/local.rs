@@ -3,13 +3,13 @@ use core::str::FromStr;
 use core::{fmt, iter};
 use std::collections::{BTreeMap, BTreeSet};
 
-use nonempty_collections::NEVec;
+use oci_spec::distribution::{ParseError, Reference};
 use schemars::JsonSchema;
 use serde::de::{Error as _, SeqAccess, Visitor};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_with::de::DeserializeAsWrap;
 use serde_with::{DeserializeAs, DeserializeFromStr, MapPreventDuplicates, SetPreventDuplicates, serde_as};
-use zirbana_types::{Command, Id, Keep, Kind, Lifetime, Refusal, Rule, Scope, Size};
+use zirbana_types::{Command, Id, Keep, Kind, Lifetime, Refusal, Rule, Scope, Size, Text, VariableName};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -50,16 +50,18 @@ pub struct Docker {
 #[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[schemars(description = "A Docker container for any purpose, with a lifetime.")]
-#[serde(deny_unknown_fields, bound(deserialize = "K: Deserialize<'de> + Default, O: Default"))]
+#[serde(deny_unknown_fields, bound(deserialize = "K: Deserialize<'de> + Default, O: Default, I: From<Reference>"))]
 #[schemars(rename = "Container", bound = "K: JsonSchema + Default")]
 #[schemars(extend("x-zirbana" = { "builder": { "name": "container", "module": "zirbana", "positional": ["id"] } }))]
 #[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, so every instance evaluates it alike")]
-pub struct Container<K = Keep, O = ()> {
+pub struct Container<K = Keep, O = (), I = Reference> {
     #[schemars(description = "Identity of this container: `container:` and the name its writer chose.")]
     #[schemars(extend("x-zirbana" = "identity"))]
     pub id: Id<{ Kind::Container }>,
     #[schemars(description = "Image it runs.")]
-    pub image: String,
+    #[schemars(with = "String")]
+    #[serde_as(deserialize_as = "Pulled")]
+    pub image: I,
     #[schemars(description = "Arguments that replace its image's command, run through its image's entrypoint.")]
     #[schemars(with = "Option<Vec<String>>", length(min = 1))]
     #[serde_as(deserialize_as = "Option<Text>")]
@@ -218,26 +220,8 @@ impl AsRef<str> for WorkingDirectory {
     fn as_ref(&self) -> &str { &self.0 }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, DeserializeFromStr, Serialize, JsonSchema)]
-#[schemars(description = "Name of a variable a daemon reads: an ASCII letter or `_`, then ASCII letters, digits, and `_`.")]
-#[serde(transparent)]
-pub struct VariableName(String);
-
-impl FromStr for VariableName {
-    type Err = Refusal;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let named = matches!(s.as_bytes(), [first, rest @ ..] if (first.is_ascii_alphabetic() || *first == b'_') && rest.iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_'));
-        named.then(|| Self(s.to_owned())).ok_or_else(|| Refusal::Value { rule: Rule::VariableName, found: s.to_owned() })
-    }
-}
-
-impl AsRef<str> for VariableName {
-    fn as_ref(&self) -> &str { &self.0 }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, JsonSchema)]
-#[schemars(description = "Name of the user a daemon runs as.")]
+#[schemars(description = "Name of a user of a host: one a daemon runs as, or one a machine is reached as.")]
 pub struct UserName(String);
 
 impl FromStr for UserName {
@@ -255,6 +239,7 @@ impl AsRef<str> for UserName {
     fn as_ref(&self) -> &str { &self.0 }
 }
 
+#[serde_as]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[schemars(description = "Where a daemon's program comes from.")]
 #[serde(rename_all = "lowercase")]
@@ -264,7 +249,7 @@ pub enum Binary {
     Present,
     #[schemars(description = "A file the engine uploads, by its path.")]
     #[schemars(extend("x-zirbana" = { "builder": { "name": "file", "module": "zirbana", "positional": ["file"] } }))]
-    File(String),
+    File(#[serde_as(deserialize_as = "Text")] String),
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -293,21 +278,15 @@ impl Logs {
 
 // --- [DECODERS] ------------------------------------------------------------------------
 
-struct Text;
+struct Pulled;
 
-impl<'de> DeserializeAs<'de, String> for Text {
-    fn deserialize_as<D>(deserializer: D) -> Result<String, D::Error>
+impl<'de, I> DeserializeAs<'de, I> for Pulled
+where I: From<Reference>
+{
+    fn deserialize_as<D>(deserializer: D) -> Result<I, D::Error>
     where D: Deserializer<'de> {
         let text = String::deserialize(deserializer)?;
-        if held(&text) { Ok(text) } else { Err(D::Error::custom(Refusal::Value { rule: Rule::Text, found: text })) }
-    }
-}
-
-impl<'de> DeserializeAs<'de, Command> for Text {
-    fn deserialize_as<D>(deserializer: D) -> Result<Command, D::Error>
-    where D: Deserializer<'de> {
-        let words = <Vec<Self> as DeserializeAs<'de, Vec<String>>>::deserialize_as(deserializer)?;
-        NEVec::try_from_vec(words).ok_or_else(|| D::Error::invalid_length(0, &"a command of one word at least"))
+        referenced(&text).map(I::from).map_err(D::Error::custom)
     }
 }
 
@@ -326,3 +305,16 @@ impl<'de> DeserializeAs<'de, String> for Variable {
 fn rooted(path: &str) -> bool { path.starts_with('/') && path.len() <= 1023 && path.split('/').all(|name| name.len() <= 255) }
 
 fn held(text: &str) -> bool { !text.contains('\0') }
+
+pub(crate) fn referenced(text: &str) -> Result<Reference, Refusal> {
+    text.parse::<Reference>().map_err(|error| match error {
+        ParseError::DigestInvalidFormat
+        | ParseError::DigestInvalidLength
+        | ParseError::DigestUnsupported
+        | ParseError::NameContainsUppercase
+        | ParseError::NameEmpty
+        | ParseError::NameTooLong
+        | ParseError::ReferenceInvalidFormat
+        | ParseError::TagInvalidFormat => Refusal::Value { rule: Rule::Image, found: text.to_owned() },
+    })
+}

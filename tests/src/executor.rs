@@ -1,9 +1,13 @@
 use core::cell::{Cell, RefCell};
 use core::num::NonZero;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 
 use nonempty_collections::NEVec;
+use proptest::collection::vec;
+use proptest::prelude::{Just, prop_assert_eq, prop_oneof, proptest};
 use rstest::rstest;
+use tokio::runtime::Builder;
 use zirbana_executor::{Drivers, applied, carried, guested};
 use zirbana_planner::docker::guest::Guest;
 use zirbana_planner::docker::{Change, Steps};
@@ -11,179 +15,228 @@ use zirbana_planner::plan::Install;
 use zirbana_planner::supervisor::{self, Act};
 use zirbana_types::Scope;
 
-struct Applied {
-    failures: Vec<String>,
-    ended: Vec<String>,
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+enum Kind {
+    Unchanged,
+    Made,
+    Failing,
+}
+
+// --- [CONSTANTS] -----------------------------------------------------------------------
+
+const TIMER: &str = "zirbana.tend.43e915c1557a";
+
+// --- [MODELS] --------------------------------------------------------------------------
+
+#[derive(Debug, PartialEq)]
+enum Mark {
+    Copied(String),
+    Supervised(String),
+    Contained(Box<Change>),
+    Guest(Guest),
+}
+
+struct Walked {
+    steps: Vec<(Step, Kind)>,
+    outcome: Result<(), NEVec<Step>>,
+    ended: Vec<Step>,
+    stages: Vec<usize>,
     peak: usize,
-    marks: Vec<String>,
 }
 
-fn removals(names: &[&str]) -> Vec<Change> { names.iter().map(|name| Change::Remove { name: (*name).to_owned() }).collect() }
+// --- [ERRORS] --------------------------------------------------------------------------
 
-async fn applying(bound: NonZero<usize>, steps: Steps, faults: &[(&str, &str)]) -> Applied {
-    let (open, peak, marks, ended) = (Cell::new(0_usize), Cell::new(0_usize), RefCell::new(Vec::new()), RefCell::new(Vec::new()));
-    let changed = async |change: Change| {
-        let Change::Remove { name } = change else { return Err(NEVec::new(format!("{change:?} is no removal"))) };
-        open.set(open.get() + 1);
-        peak.set(peak.get().max(open.get()));
-        marks.borrow_mut().push(name.clone());
-        tokio::task::yield_now().await;
-        open.set(open.get() - 1);
-        marks.borrow_mut().push(name.clone());
-        let failures = faults.iter().filter(|(failing, _)| *failing == name).map(|(_, failure)| (*failure).to_owned()).collect();
-        ended.borrow_mut().push(name);
-        NEVec::try_from_vec(failures).map_or(Ok(()), Err)
-    };
-    let mut failures = applied(changed, bound, steps).await.err().into_iter().flatten().collect::<Vec<_>>();
-    let mut ended = ended.into_inner();
-    failures.sort_unstable();
-    ended.sort_unstable();
-    Applied { failures, ended, peak: peak.get(), marks: marks.into_inner() }
-}
-
-#[rstest]
-#[case::one_at_a_time(const { NonZero::new(1).unwrap() }, &["a", "b", "c"], 1)]
-#[case::two_of_five(const { NonZero::new(2).unwrap() }, &["a", "b", "c", "d", "e"], 2)]
-#[case::bound_reached_exactly(const { NonZero::new(3).unwrap() }, &["a", "b", "c"], 3)]
-#[case::bound_past_the_step(const { NonZero::new(4).unwrap() }, &["a", "b"], 2)]
-#[case::empty_step(const { NonZero::new(2).unwrap() }, &[], 0)]
-#[tokio::test]
-async fn changes_of_each_step_run_at_once_up_to_the_bound_and_never_past_it(#[case] bound: NonZero<usize>, #[case] names: &[&str], #[case] peak: usize) {
-    let steps = Steps { prepared: removals(names), waves: vec![removals(names), removals(names)], cleared: removals(names) };
-    let Applied { failures, ended, peak: most, marks: _ } = applying(bound, steps, &[]).await;
-    let mut each = [names; 4].concat().into_iter().map(str::to_owned).collect::<Vec<_>>();
-    each.sort_unstable();
-    assert_eq!((most, failures, ended), (peak, Vec::<String>::new(), each), "the most changes at once, failures, and changes ended, {} changes in each step under a bound of {bound}", names.len());
-}
-
-#[tokio::test]
-async fn each_step_starts_once_the_one_before_it_ends() {
-    let order @ [prepared, first, second, cleared] = [["pull", "orphan"].as_slice(), &["search", "cache"], &["pooler"], &["bridge"]];
-    let steps = Steps { prepared: removals(prepared), waves: vec![removals(first), removals(second)], cleared: removals(cleared) };
-    let Applied { failures, ended: _, peak: _, marks } = applying(const { NonZero::new(4).unwrap() }, steps, &[]).await;
-    let step = marks.iter().map(|name| order.iter().position(|names| names.contains(&name.as_str()))).collect::<Vec<_>>();
-    assert_eq!((failures, step), (Vec::<String>::new(), [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3].map(Some).to_vec()), "no failure, and the step of each mark");
-}
-
-#[rstest]
-#[case::first_step_one_at_a_time(
-    const { NonZero::new(1).unwrap() },
-    Steps { prepared: removals(&["pull", "network", "orphan"]), waves: vec![removals(&["search"]), removals(&["pooler"])], cleared: removals(&["bridge"]) },
-    &[("pull", "pull"), ("orphan", "orphan")],
-    &["orphan", "pull"],
-    &["network", "orphan", "pull"]
-)]
-#[case::first_step_at_once(
-    const { NonZero::new(3).unwrap() },
-    Steps { prepared: removals(&["pull", "network", "orphan"]), waves: vec![removals(&["search"]), removals(&["pooler"])], cleared: removals(&["bridge"]) },
-    &[("pull", "pull"), ("orphan", "orphan")],
-    &["orphan", "pull"],
-    &["network", "orphan", "pull"]
-)]
-#[case::second_step(
-    const { NonZero::new(2).unwrap() },
-    Steps { prepared: removals(&["network"]), waves: vec![removals(&["search", "cache"]), removals(&["pooler"])], cleared: removals(&["bridge"]) },
-    &[("cache", "cache")],
-    &["cache"],
-    &["cache", "network", "search"]
-)]
-#[case::last_step_after_an_empty_one(
-    const { NonZero::new(2).unwrap() },
-    Steps { prepared: removals(&["network"]), waves: vec![vec![], vec![]], cleared: removals(&["old", "bridge"]) },
-    &[("old", "old")],
-    &["old"],
-    &["bridge", "network", "old"]
-)]
-#[case::change_failing_twice(
-    const { NonZero::new(2).unwrap() },
-    Steps { prepared: removals(&["probe", "network"]), waves: vec![removals(&["search"]), removals(&["pooler"])], cleared: removals(&["bridge"]) },
-    &[("probe", "probe"), ("probe", "helper")],
-    &["helper", "probe"],
-    &["network", "probe"]
-)]
-#[tokio::test]
-async fn failed_step_ends_the_apply_with_each_of_its_failures_and_no_later_step_runs(
-    #[case] bound: NonZero<usize>,
-    #[case] steps: Steps,
-    #[case] faults: &[(&str, &str)],
-    #[case] failed: &[&str],
-    #[case] ran: &[&str],
-) {
-    let Applied { failures, ended, peak: _, marks: _ } = applying(bound, steps, faults).await;
-    assert_eq!(
-        (failures, ended),
-        (failed.iter().map(|name| (*name).to_owned()).collect(), ran.iter().map(|name| (*name).to_owned()).collect()),
-        "each failure of the failed step and each change ended, under a bound of {bound}"
-    );
-}
-
-// --- [ORDER]
-
-struct Marked {
-    marks: RefCell<Vec<String>>,
-    failing: &'static str,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Step {
+    stage: usize,
+    change: usize,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct Failed(Vec<String>);
+struct Failed {
+    call: usize,
+}
 
-impl From<NEVec<Self>> for Failed {
-    fn from(value: NEVec<Self>) -> Self { Self(value.into_iter().flat_map(|Self(names)| names).collect()) }
+// --- [SERVICES] ------------------------------------------------------------------------
+
+struct Marked {
+    marks: RefCell<Vec<Mark>>,
+    failing: Option<usize>,
 }
 
 impl Marked {
-    async fn marked(&self, name: &str) -> Result<(), Failed> {
+    async fn marked(&self, mark: Mark) -> Result<(), NEVec<Failed>> {
         tokio::task::yield_now().await;
-        self.marks.borrow_mut().push(name.to_owned());
-        if name == self.failing { Err(Failed(vec![name.to_owned()])) } else { Ok(()) }
+        let mut marks = self.marks.borrow_mut();
+        let call = marks.len();
+        marks.push(mark);
+        if self.failing == Some(call) { Err(NEVec::new(Failed { call })) } else { Ok(()) }
     }
 }
 
 impl Drivers for Marked {
-    type Error = Failed;
+    type Error = NEVec<Failed>;
     type Fault = Failed;
 
-    async fn guest(&self, _: &Guest) -> Result<(), Failed> { self.marked("guest").await }
+    async fn guest(&self, guest: &Guest) -> Result<(), NEVec<Failed>> { self.marked(Mark::Guest(guest.clone())).await }
 
-    async fn copied(&self, version: &str) -> Result<(), Failed> { self.marked(&format!("copy {version}")).await }
+    async fn copied(&self, version: &str) -> Result<(), NEVec<Failed>> { self.marked(Mark::Copied(version.to_owned())).await }
 
-    async fn supervised(&self, change: &supervisor::Change) -> Result<(), Failed> { self.marked(&change.name).await }
+    async fn supervised(&self, change: &supervisor::Change) -> Result<(), NEVec<Failed>> { self.marked(Mark::Supervised(change.name.clone())).await }
 
-    async fn contained(&self, change: Change) -> Result<(), NEVec<Failed>> {
-        let Change::Remove { name } = change else { return Err(NEVec::new(Failed(vec![format!("{change:?} is no removal")]))) };
-        self.marked(&name).await.map_err(NEVec::new)
-    }
+    async fn contained(&self, change: Change) -> Result<(), NEVec<Failed>> { self.marked(Mark::Contained(Box::new(change))).await }
 }
 
-fn job(name: &str) -> supervisor::Change { supervisor::Change { name: name.to_owned(), scope: Scope::User, act: Act::Remove(BTreeSet::new()), upload: None, ready: None } }
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [FIXTURES]
+
+fn walked(bound: NonZero<usize>, plan: &[Vec<Kind>]) -> Result<Walked, io::Error> {
+    let named = |Step { stage, change }: Step| format!("{stage}.{change}");
+    let steps = plan.iter().enumerate().flat_map(|(stage, kinds)| kinds.iter().enumerate().map(move |(change, kind)| (Step { stage, change }, *kind)));
+    let steps = steps.collect::<Vec<_>>();
+    let planned = steps.iter().map(|&(step, kind)| (named(step), (step, kind))).collect::<BTreeMap<_, _>>();
+    let mut built = plan.iter().enumerate().map(|(stage, kinds)| {
+        let stage_changes = kinds.iter().enumerate().map(move |(change, kind)| match kind {
+            Kind::Unchanged => Change::Unchanged { name: named(Step { stage, change }) },
+            Kind::Made | Kind::Failing => Change::Remove { name: named(Step { stage, change }) },
+        });
+        stage_changes.collect::<Vec<_>>()
+    });
+    let stepped = Steps { prepared: built.next().unwrap_or_default(), cleared: built.next_back().unwrap_or_default(), waves: built.collect() };
+    let (open, peak, stages, ended) = (Cell::new(0_usize), Cell::new(0_usize), RefCell::new(Vec::new()), RefCell::new(Vec::new()));
+    let changed = async |change: Change| {
+        let marked = match change {
+            Change::Unchanged { name } | Change::Remove { name } => Some(name),
+            Change::Pull(_)
+            | Change::CreateNetwork(_)
+            | Change::RemoveNetwork { name: _ }
+            | Change::CreateVolume { name: _, body: _ }
+            | Change::Create(_)
+            | Change::Recreate(_)
+            | Change::Update { name: _, body: _ } => None,
+        };
+        let Some(name) = marked else { return Ok(()) };
+        let Some(&(step, kind)) = planned.get(&name) else { return Ok(()) };
+        open.set(open.get() + 1);
+        peak.set(peak.get().max(open.get()));
+        stages.borrow_mut().push(step.stage);
+        tokio::task::yield_now().await;
+        open.set(open.get() - 1);
+        stages.borrow_mut().push(step.stage);
+        ended.borrow_mut().push(step);
+        match kind {
+            Kind::Failing => Err(NEVec::new(step)),
+            Kind::Unchanged | Kind::Made => Ok(()),
+        }
+    };
+    let outcome = Builder::new_current_thread().build()?.block_on(applied(changed, bound, stepped));
+    let mut ended = ended.into_inner();
+    ended.sort_unstable();
+    Ok(Walked { steps, outcome, ended, stages: stages.into_inner(), peak: peak.get() })
+}
+
+fn job(name: &str, act: Act) -> supervisor::Change { supervisor::Change { name: name.to_owned(), scope: Scope::User, act, upload: None, ready: None } }
+
+// --- [ORDER]
 
 #[rstest]
-#[case::agent_of_a_login_start(Some(job("zirbana.lima")), &["zirbana.lima", "guest"])]
-#[case::no_agent(None, &["guest"])]
+#[case::agent_of_a_login_start(Some(job("zirbana.lima", Act::Remove(BTreeSet::new()))), vec![Mark::Supervised("zirbana.lima".to_owned()), Mark::Guest(Guest::Make)])]
+#[case::no_agent(None, vec![Mark::Guest(Guest::Make)])]
 #[tokio::test]
-async fn guest_takes_its_step_after_its_agent_is_booted_out(#[case] agent: Option<supervisor::Change>, #[case] want: &[&str]) {
-    let drivers = Marked { marks: RefCell::new(Vec::new()), failing: "" };
+async fn guest_takes_its_step_after_its_agent_is_booted_out(#[case] agent: Option<supervisor::Change>, #[case] want: Vec<Mark>) {
+    let drivers = Marked { marks: RefCell::new(Vec::new()), failing: None };
     let outcome = guested(&drivers, agent.as_ref(), &Guest::Make).await;
-    assert_eq!((outcome, drivers.marks.into_inner()), (Ok(()), want.iter().map(|name| (*name).to_owned()).collect()), "agent {agent:?}");
+    assert_eq!((outcome, drivers.marks.into_inner()), (Ok(()), want), "agent {agent:?}");
 }
 
 #[rstest]
-#[case::copy_differing(true, "", &["copy 1.4.2", "zirbana.tend.43e915c1557a", "pull", "search", "zirbana.tools.local.db", "zirbana.tools.local.api"], None)]
-#[case::copy_held(false, "", &["zirbana.tend.43e915c1557a", "pull", "search", "zirbana.tools.local.db", "zirbana.tools.local.api"], None)]
-#[case::timer_failing(true, "zirbana.tend.43e915c1557a", &["copy 1.4.2", "zirbana.tend.43e915c1557a"], Some("zirbana.tend.43e915c1557a"))]
-#[case::container_failing(false, "pull", &["zirbana.tend.43e915c1557a", "pull"], Some("pull"))]
-#[case::daemon_failing(false, "zirbana.tools.local.db", &["zirbana.tend.43e915c1557a", "pull", "search", "zirbana.tools.local.db"], Some("zirbana.tools.local.db"))]
+#[case::copy_and_timer_changed(true, Act::Load(BTreeMap::new()), None, vec![
+    Mark::Copied("1.4.2".to_owned()),
+    Mark::Supervised(TIMER.to_owned()),
+    Mark::Contained(Box::new(Change::Remove { name: "orphan".to_owned() })),
+    Mark::Contained(Box::new(Change::Remove { name: "search".to_owned() })),
+    Mark::Supervised("db".to_owned()),
+    Mark::Supervised("web".to_owned()),
+])]
+#[case::copy_and_timer_held(false, Act::Unchanged, None, vec![
+    Mark::Contained(Box::new(Change::Remove { name: "orphan".to_owned() })),
+    Mark::Contained(Box::new(Change::Remove { name: "search".to_owned() })),
+    Mark::Supervised("db".to_owned()),
+    Mark::Supervised("web".to_owned()),
+])]
+#[case::container_failing(false, Act::Unchanged, Some(0), vec![Mark::Contained(Box::new(Change::Remove { name: "orphan".to_owned() }))])]
+#[case::daemon_failing(false, Act::Unchanged, Some(2), vec![
+    Mark::Contained(Box::new(Change::Remove { name: "orphan".to_owned() })),
+    Mark::Contained(Box::new(Change::Remove { name: "search".to_owned() })),
+    Mark::Supervised("db".to_owned()),
+])]
 #[tokio::test]
-async fn plan_of_local_carries_out_its_copy_its_timer_its_containers_and_its_daemons_in_turn(
+async fn local_plan_carries_its_copy_its_timer_its_containers_and_its_daemons_in_turn_skipping_each_unchanged(
     #[case] differs: bool,
-    #[case] failing: &'static str,
-    #[case] want: &[&str],
-    #[case] failed: Option<&str>,
+    #[case] timer: Act,
+    #[case] failing: Option<usize>,
+    #[case] want: Vec<Mark>,
 ) {
     let drivers = Marked { marks: RefCell::new(Vec::new()), failing };
-    let install = Install { version: "1.4.2".to_owned(), differs, timer: job("zirbana.tend.43e915c1557a") };
-    let steps = Steps { prepared: removals(&["pull"]), waves: vec![removals(&["search"]), vec![]], cleared: vec![] };
-    let outcome = carried(&drivers, const { NonZero::new(2).unwrap() }, install, steps, &[job("zirbana.tools.local.db"), job("zirbana.tools.local.api")]).await;
-    let want = (failed.map_or(Ok(()), |name| Err(Failed(vec![name.to_owned()]))), want.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>());
-    assert_eq!((outcome, drivers.marks.into_inner()), want, "copy differing: {differs}, failing: {failing:?}");
+    let install = Install { version: "1.4.2".to_owned(), differs, timer: job(TIMER, timer) };
+    let (orphan, cache, search) = (Change::Remove { name: "orphan".to_owned() }, Change::Unchanged { name: "cache".to_owned() }, Change::Remove { name: "search".to_owned() });
+    let steps = Steps { prepared: vec![orphan], waves: vec![vec![cache], vec![search]], cleared: vec![] };
+    let daemons = [job("db", Act::Remove(BTreeSet::new())), job("api", Act::Unchanged), job("web", Act::Load(BTreeMap::new()))];
+    let outcome = carried(&drivers, const { NonZero::new(2).unwrap() }, install, steps, &daemons).await;
+    let failed = failing.map_or(Ok(()), |call| Err(NEVec::new(Failed { call })));
+    assert_eq!((outcome, drivers.marks.into_inner()), (failed, want), "copy differing: {differs}, failing call: {failing:?}");
+}
+
+// --- [PROPERTIES]
+
+proptest! {
+    #[test]
+    fn stages_run_in_turn_each_with_its_changes_at_once_up_to_the_bound(
+        extra in 0_usize..4,
+        plan in vec(vec(prop_oneof![Just(Kind::Unchanged), Just(Kind::Made)], 0..5), 2..6),
+    ) {
+        let bound = NonZero::<usize>::MIN.saturating_add(extra);
+        let Walked { steps, outcome, ended, stages, peak } = walked(bound, &plan)?;
+        let made = steps.into_iter().filter_map(|(step, kind)| match kind {
+            Kind::Made | Kind::Failing => Some(step),
+            Kind::Unchanged => None,
+        });
+        let made = made.collect::<Vec<_>>();
+        let widest = made.chunk_by(|before, after| before.stage == after.stage).map(<[Step]>::len).max().unwrap_or(0);
+        prop_assert_eq!(
+            (outcome, ended, peak, stages.is_sorted()),
+            (Ok(()), made, bound.get().min(widest), true),
+            "outcome, changes carried out, most at once, and stages in turn, under a bound of {} over {:?}", bound, plan
+        );
+    }
+
+    #[test]
+    fn failed_stage_ends_the_walk_with_every_failure_of_that_stage(
+        extra in 0_usize..4,
+        plan in vec(vec(prop_oneof![3 => Just(Kind::Made), 1 => Just(Kind::Unchanged), 1 => Just(Kind::Failing)], 0..5), 2..6),
+    ) {
+        let bound = NonZero::<usize>::MIN.saturating_add(extra);
+        let Walked { steps, outcome, ended, stages: _, peak: _ } = walked(bound, &plan)?;
+        let first = steps.iter().find_map(|(step, kind)| match kind {
+            Kind::Failing => Some(step.stage),
+            Kind::Made | Kind::Unchanged => None,
+        });
+        let ran = steps.iter().filter(|(step, _)| first.is_none_or(|stage| step.stage <= stage));
+        let carried = ran.clone().filter_map(|(step, kind)| match kind {
+            Kind::Made | Kind::Failing => Some(*step),
+            Kind::Unchanged => None,
+        });
+        let failures = ran.filter_map(|(step, kind)| match kind {
+            Kind::Failing => Some(*step),
+            Kind::Made | Kind::Unchanged => None,
+        });
+        prop_assert_eq!(
+            (outcome.map_err(|refused| refused.into_iter().collect::<BTreeSet<_>>()), ended),
+            (first.map_or(Ok(()), |_| Err(failures.collect::<BTreeSet<_>>())), carried.collect::<Vec<_>>()),
+            "failures of the failed stage and changes carried out, under a bound of {} over {:?}", bound, plan
+        );
+    }
 }

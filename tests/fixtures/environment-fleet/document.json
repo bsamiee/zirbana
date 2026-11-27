@@ -18,7 +18,7 @@
                 { "thing": "container:search", "on": ["machine:two", "machine:three"], "replicas": 2 },
                 { "thing": "daemon:exporter" }
             ],
-            "containers": [{ "id": "container:search", "image": "<image>", "port": 7700, "lifetime": "stable" }],
+            "containers": [{ "id": "container:search", "image": "busybox:1.37.0", "port": 7700, "lifetime": "stable" }],
             "daemons": [{ "id": "daemon:exporter", "command": ["exporter"] }]
         }
     ]

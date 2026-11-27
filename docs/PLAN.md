@@ -36,83 +36,23 @@ Each open phase's owed slices in build order. A `[READS]` cell names a file of `
 
 ### [02.1]-[REBUILD]
 
-Phase [Q], whose `types`, `providers`, `catalog`, `document`, `resolver`, `store`, `planner`, and `worker` are rebuilt. Each slice rebuilds every file it names once, with the tests of that file's subject, and closes each fault listed for it:
+Phase [Q], whose `types`, `providers`, `catalog`, `document`, `resolver`, `store`, `planner`, `worker`, `drivers`, and `executor` are rebuilt. Each slice rebuilds every file it names once, with the tests of that file's subject, and closes each fault listed for it:
 
-| [INDEX] | [SLICE]               | [REBUILDS]                                                                            | [READS]       |
-| :-----: | :-------------------- | :------------------------------------------------------------------------------------ | :------------ |
-|  [01]   | `drivers`, `executor` | Each driver file, supervisors and share procedures split by subject, one error type   | `audit.md` 03 |
-|  [02]   | Senders of a queue    | `zirbana.send` checking its session role against each queue's resolved senders        | None          |
-|  [03]   | `codegen`, `xtask`    | Description reader, each language's builders and app file writer, `write` and `check` | `audit.md` 01 |
-|  [04]   | Declaring packages    | Hand-written kernel, runner, engine start, and fixture client of each language        | `audit.md` 02 |
-|  [05]   | `cli`                 | Each command, the error type and host access apart from `main`                        | `audit.md` 04 |
-|  [06]   | Tests                 | Test files outside `tests/src`, fixture folders by kind, behavior no case holds       | None          |
-|  [07]   | Live cases            | One binary of case modules, one fixtures folder, every case run against real systems  | None          |
-|  [08]   | Gate                  | Worker's stable clippy, a JavaScript lint, pin bumps, update automation               | None          |
-|  [09]   | Second pass           | Each rebuilt crate read again whole, each fault found fixed by one writer per file    | None          |
+| [INDEX] | [SLICE]            | [REBUILDS]                                                                            | [READS]       |
+| :-----: | :----------------- | :------------------------------------------------------------------------------------ | :------------ |
+|  [02]   | Senders of a queue | `zirbana.send` checking its session role against each queue's resolved senders        | None          |
+|  [03]   | `codegen`, `xtask` | Description reader, each language's builders and app file writer, `write` and `check` | `audit.md` 01 |
+|  [04]   | Declaring packages | Hand-written kernel, runner, engine start, and fixture client of each language        | `audit.md` 02 |
+|  [05]   | `cli`              | Each command, the error type and host access apart from `main`                        | `audit.md` 03 |
+|  [06]   | Tests              | Test files outside `tests/src`, fixture folders by kind, behavior no case holds       | None          |
+|  [07]   | Live cases         | One binary of case modules, one fixtures folder, every case run against real systems  | None          |
+|  [08]   | Gate               | Worker's stable clippy, a JavaScript lint, pin bumps, update automation               | None          |
+|  [09]   | Second pass        | Each rebuilt crate read again whole, each fault found fixed by one writer per file    | None          |
 
 Before each slice:
-- [09] -> A reading of its files by a pair of outside readers with each claim checked against the code, as `audit.md` holds for [01] and [03] to [05]
-- [02] -> [01], whose PostgreSQL share procedure installs the work schema
-- [05] -> [01], whose contracts each command calls
+- [09] -> A reading of its files by a pair of outside readers with each claim checked against the code, as `audit.md` holds for [03] to [05]
 - [06] -> [03] and [05], whose test files it moves
-- [07] -> [01] and [05], whose behavior each case runs
-
-Faults [01] closes in `crates/drivers` and `crates/executor`, beside those `audit.md` section 03 holds:
-- `drivers` holds ten error types: `DriverError`, `Unread`, `MachineError`, `ShareError`, `Unbuilt`, `Unsnapped`, `Unmet`, `JobError`, `Unfetched`, `Unready`
-  - Fix: one enum in `error.rs`, forwarding variants gone, the exit map of `crates/cli/src/main.rs` shrunk with it
-- `supervisor.rs` holds both supervisors in 605 lines; fix: `supervisor/{launchd,systemd}.rs`, as `planner/src/supervisor/` holds
-- `{procedure,postgres,valkey,seaweedfs}.rs` hold one share procedure under 3 names for one role
-  - Fix: `share.rs` with `share/{postgres,valkey,seaweedfs}.rs`, each with `Observed`, `planned`, and `carried`
-- `tend.rs`, named after a command, holds the Docker sweep and the log trim
-- `fetch` and `probe` are public in `lib.rs` and `docker.rs` for five cases of `live-tests/tests` alone, and those cases move when both go private
-- `docker/deadline.rs` and `docker/removal.rs` each hold code one reader calls
-- `written` of `crates/store/src/file.rs` is the one atomic write, and `fetch.rs`, `supervisor.rs`, and `docker/deadline.rs` stage their own
-  - `fetch.rs` renames a program and its receipt with no sync, so a crash can leave a receipt matching the pin beside unwritten bytes
-  - `supervisor.rs` and `docker/deadline.rs` write with no sync of the file or its folder
-- `tend` fails every sweep once a crash leaves a staging file in `deadlines/`, which `held` refuses as `InvalidData`
-  - `held` of `docker/deadline.rs` also wraps a decode error as an `io::Error`, so one unreadable deadline file ends the sweep
-- `fetched` in `fetch.rs` sets no bound, so a stalled TCP or TLS exchange hangs the fetch
-  - Fix: `tokio::time::timeout` around the request and each `body.frame()`
-  - `Uri::try_from(location)` refuses a relative `Location`; fix: join it onto the current URL with `url`
-  - `fetched` builds a new HTTPS client on each call, 2 per `prepared` of the guest; fix: build one and hand it to each fetch
-- `digest` in `docker.rs` reads a tag through the daemon's `/distribution`, a manifest `GET` Docker Hub counts, and `pulled` sends no credential
-  - Fix: `registry.rs` beside `fetch.rs`, an anonymous `HEAD` and the token exchange on `fetch`'s client, `http-auth` parsing each challenge
-  - It answers the digest and whether the pull is anonymous or signed by its host, and `pulled` hands `create_image` its `DockerCredentials`
-  - `http-auth` with no default feature and `oci-spec` join `crates/drivers/Cargo.toml` and the root `Cargo.toml`
-- `supervisor.rs` and `docker/access.rs` prepend `sudo` for a root process, so a root machine with no `sudo` fails
-- `ssh.rs` stages a machine's file at the fixed `{path}.tmp`, so a crashed write leaves it and concurrent writers race
-- `carried` in `docker/guest.rs` writes the guest's file to stdin with `?` before `child.wait()`, losing Lima's exit status on a broken pipe
-- `downloaded` in `secrets.rs` maps a `DOPPLER_TOKEN` no header holds through `hyper::http::Error`, exiting 70
-  - Fix: a variant naming the variable with `project` and `config`, mapped to exit `Config`, and every other variant holding both
-  - `Query` goes once the query is built by `form_urlencoded`'s infallible `Serializer::finish`
-- `observed` in `docker.rs` inspects each labelled container in sequence; fix: `buffer_unordered` under a bound its caller hands in
-- `supervisor.rs` spawns `plutil -extract ExitTimeOut` at each macOS reload or removal, where the planner's reader gives the key
-- `spoken` in `supervisor.rs` joins unquoted `display()` text; `shlex::bytes::try_join` writes it
-- `supervisor.rs` reads loaded units from `list-units --plain` split on whitespace; fix: `--output=json` decoded by field
-- No driver reads the hard open-files limit of a user's systemd manager, so `supervisor::planned` takes `None` and refuses no `limits.files`
-- No driver keeps a closure's reading at `<engine folder>/readings/<key>`, so `closure` reads a base's closure on every build
-- `PgConnectOptions` in `postgres.rs` sets no `application_name`
-- `postgres.rs` reads no server capacity and no pooler `nofile`, and writes no PgBouncer limits file
-  - Fix: `SHOW` of `max_connections` and both reserves, the hard `nofile` read in the server's container
-  - It writes `/etc/pgbouncer/limits.ini` and runs `RELOAD` where the file differs
-- `us-east-1` is stated in `seaweedfs.rs` and in `outputs` of `crates/planner/src/variables.rs`, a fact of the member
-- `docker/solve.rs` and `docker/registry.rs` spell 3 `zirbana.` label names by hand, beside `Label` of `crates/planner/src/docker.rs`
-- `snapshot` in `git.rs` serves no Jujutsu workspace and no folder outside a Git repository, which the documents promise
-  - It checks no nested submodule for a remote the builder reaches
-  - `https` submodules whose host asks a credential pass it and fail the solve, since no session's token reaches a submodule
-- No code handles the guest's answer `port is already allocated`: remove the container left created, draw a new port, name the replaced one
-- `tend.rs` lacks: a run that finds its folder gone boots out its job, and every command sweeps where no supervisor runs
-  - Fix: the sweep's `bootout` of its own job as its last act, since launchd ends it by `SIGTERM` before `launchctl bootout` returns
-- `accessed` in `docker/access.rs` reruns Docker's install script when the socket is absent though the `docker.socket` unit is installed
-- `ready` in `docker/probe.rs`: a probed container that restarts during its gate reads as exited, where the design probes again
-- `crates/drivers/Cargo.toml` describes a driver as one that compares, where comparing is `planner`'s
-- Daemons: `apply` waits on a daemon it loads, and nothing promises readiness after launchd or systemd restarts it
-  - Fix: a systemd `ExecStartPost=` that runs a hidden `probe` command of the engine's own copy
-- Daemons: the engine's `daemons` folder keeps an uploaded copy after its daemon moves from `file(...)` to a present binary
-- Daemons: a launchd system job whose file a person deleted after its row moved to user scope shows in no listing
-- Daemons: `tend` never rotates a system-scope daemon's log on this computer, since it runs as the user; fix: the system timer rotates it
-- Daemons: under SELinux enforcing, as Fedora and AlmaLinux run, systemd refuses a system daemon's program uploaded by `binary: file(...)`
-  - Its copy in `daemons/<name>/` under `/var/lib` fails with `Permission denied` at step `EXEC`, while its environment file and log there pass
+- [07] -> [05], whose behavior each case runs
 
 Faults [02] closes in `crates/worker`, `crates/resolver`, and the PostgreSQL share procedure:
 - `zirbana.send` in `postgres.sql` checks no session role, so a send-only role at a receiver's database enqueues into its private queues
@@ -156,14 +96,10 @@ Faults [04] closes in `packages`, beside those `audit.md` section 02 holds:
   - Fix: `xtask` writes `_generated/_version.py`, and `cache-keys` on `../../../Cargo.toml` in `pyproject.toml` goes
 - `pnpm-workspace.yaml` holds `minimumReleaseAgeExclude` `@types/node@26.6.7`, which goes once `pnpm install` stops adding it back
 
-Faults [05] closes in `crates/cli`, beside those `audit.md` section 04 holds:
+Faults [05] closes in `crates/cli`, beside those `audit.md` section 03 holds:
 - `main.rs` holds the error type and host access; fix: `error.rs` and `host.rs`, so `session` and `tend` read neither `plan` nor `main`
-- `commands/plan.rs` holds helpers other commands read, where `commands.rs` holds 7 lines
+- `commands/plan.rs` holds helpers other commands read, where `commands.rs` holds its `mod` lines alone
 - No command reads `unlocked` of `crates/store/src/bucket.rs`; fix: `zirbana unlock <unit>`
-- `docker` in `commands/plan.rs` appends `--home` and `--path` after the given arguments in its `sg` rerun
-  - `exec` takes its command as `last = true`, so on Linux the rerun hands both flags to the user's command
-- `commands/plan.rs` reads a tag's digest by `digest` of `drivers`; fix: the registry read
-  - Pulls a registry signs with no credential of its host held are `Unresolved`, naming the reference, the host, and `DOCKER_AUTH_CONFIG`
 - `commands/exec.rs` builds `Connection::Stream` with a `RETENTION` no program reads; fix: the stream's record holds none
 - `emit` runs `await import("zirbana/definition")`, resolved upward from the working folder
   - Under `npx`, `pnpm dlx`, or a folder with no ancestor `node_modules` it fails with `ERR_MODULE_NOT_FOUND`
@@ -173,14 +109,16 @@ Faults [05] closes in `crates/cli`, beside those `audit.md` section 04 holds:
   - Fix: write the report past libuv, with a drain that sees pending writes on every handle
 - `emit` leaves its `zirbana-` folder in the temporary folder when an interrupt ends it, since it holds no signal handler
 - `tend` takes no lock, so concurrent sweeps rotate one log at once; fix: `File::try_lock` on `<folder>/tend.lock`
-- `commands/tend.rs` returns on any failed renewal before it sweeps, so one bad label stops every removal
-- `doppler_token` in `main.rs` is `Option<String>`; fix: `Option<SecretString>`
+- `tend` never rotates a system-scope daemon's log on this computer, since it runs as the user; fix: `apply` installs the system timer here
+- Daemons: `apply` waits on a daemon it loads, and nothing promises readiness after launchd or systemd restarts it
+  - Fix: a hidden `probe` command of the engine's own copy, run by a systemd `ExecStartPost=` the planner's unit writer adds
 - `commands/plan.rs` reads the Cloudflare token of the state bucket from the held secrets, where the design keeps it outside the secret store
 - `commands/session/fixture.rs` labels a planned network by hand, since `Project.session` never reaches `network`
 - `commands/session/fixture.rs` reads a `structure` folder from the working folder, which pytest from the root and `dotnet test` miss
   - Fix: `resources.rs` writes each fixture's folder from the definition root and records that root, and `attach` reads from the nearest recorded root
   - `tend` removes each `roots/` entry whose path no longer exists
-- `commands/up.rs` installs neither the engine's own copy nor the `tend` timer, and repeats the implied `web` process
+- `replicas` in `commands/up.rs` counts an app with no process as one, restating the implied `web` process the document states
+- `connected` of `commands/session.rs` tests `matches!` of a line's `LinesCodecError` before it matches that line whole; fix: the reset in the error arms
 - `Verbosity<WarnLevel>` in `main.rs` still logs errors under `-q`; the design has `-q` print nothing
 - `main.rs` holds 2 `#[error]` strings that call `fmt::from_fn` closures, where `#[error(fmt = <path>)]` calls a function with the fields
 - `located` of `crates/planner/src/supervisor.rs` names `local` as the host that lacks a program whatever host was searched
@@ -231,11 +169,13 @@ Faults [07] closes in `live-tests`:
 - `support.rs` builds the engine with `cargo build` and parses `cargo_metadata::Message` for 3 cases
   - Cargo's nightly `bindeps` gives `CARGO_BIN_FILE_ZIRBANA_CLI_zirbana`; `cargo shear` and `cargo dylint` have not run under it
 - `apply_brings_docker_to_local.rs`, `plan_sees_a_hand_change.rs`, and `traffic_renews_a_deadline.rs` compose the CLI's plan by hand
-- About twenty cases changed with the rebuilt contracts of `document` and `planner` and have not run since
-- `plan_reads_the_secret_store.rs` fails: it stores a made-up Cloudflare token, and `plan` checks the store with any held token
-  - Fix: a real token and a reachable `<backend>-state` bucket, and one run of `plan production --json` with every secret held
 - `local_runs_unchanged.rs` is ignored: its `apply` loads a job in the user's own launchd domain, and its plans predate the daemons rows
-- `lima_alone_runs_docker.rs`: `two_starts_at_once_…` and `an_agent_of_plain_starts_…` fail now and then, cause unknown
+- `an_agent_of_plain_starts_…` of `lima_alone_runs_docker.rs` fails now and then, its 120 s waits probably lost to a guest's boot under load
+  - One failure came at load averages 28 to 42 after an unclean end, and a pass took 136.7 s whole under its group's serial load near 7
+  - Fix: the guest's own start bound
+- No case runs `plan` over an image whose registry signs it and no `DOCKER_AUTH_CONFIG` entry of its host holds a credential
+  - Its refusal exits 65 naming the reference, the host, and the variable
+- No case writes a system file or runs a raised command on a machine whose login is root and that holds no `sudo`
 - `engine_binary_arrives.rs`: a break renaming `os` and `cpu` in the per-platform manifests leaves the pnpm half green
 - `systemd_keeps_a_unit.rs` builds for this Mac's architecture alone, and its trial user holds `NOPASSWD: ALL`
 - No case runs the daemons side on a Linux host without systemd
@@ -253,8 +193,10 @@ Faults [08] closes in the gate:
 - Gate hands no `--locked` to `cargo` or `uv run`
 - `.github` and the repository configure no dependency update bot and no Git hook manager
 - `xtask` holds no command that bumps a catalog pin from both platforms' digests at each registry the pin names
+- Gate checks no Linux target, so the Linux-only inference failure of `Host` in `crates/drivers/src/docker/solve.rs` and the `live` binary's unused imports passed it
+  - Fix: a gate line of `cargo check --target <arch>-unknown-linux-musl` with zig as `CC`, as `musl` of `live-tests/tests/support.rs` sets
 
-Faults [09] closes in the rebuilt crates:
+Faults [09] closes in the rebuilt crates and their live cases:
 - `pooled` in `crates/worker/src/postgres.rs` keeps the pool of an ended tokio runtime for the life of its process
 - `renewed` in `crates/worker/src/postgres.rs` records a renewal one round trip before the server's clock set it
 - `Id.name` of `crates/types/src/identity.rs` is public, so code can build `environment:local`, which decode refuses
@@ -265,7 +207,6 @@ Faults [09] closes in the rebuilt crates:
   - Its field variant joins `crates/types/src/refusal.rs`, its fixtures under `tests/fixtures` first, and the generated builders take it
 - `HttpPath` has no constructor a constant can use, so `seaweedfs.rs` and `environment.rs` each build one under an `expect`
 - `Attempts` in `crates/types/src/keep.rs` states the word `unlimited` in its schema attribute and again in its decoder
-- `#[error]` strings of `types/src/refusal.rs` and `planner/src/docker.rs` call `fmt::from_fn` closures, where `#[error(fmt = <path>)]` calls a function
 - `crates/catalog/src/bases/python.rs` refuses a virtual uv project, one with no `[build-system]`, which `uv init --app` writes
   - Building it takes its folder in the closure's sources, a run-stage copy of that folder, `WORKDIR` there, and a stated process command
 - `crates/catalog/src/bases/node.rs` reads `packageManager` alone and stands its own pnpm 12.23.0 in for a root that pins none
@@ -288,24 +229,72 @@ Faults [09] closes in the rebuilt crates:
 - `Objects` of `crates/document/src/app.rs` holds `cors` and `versions`, which leave, and holds no `lock` and no name
   - Fix: `lock: bool = false` and `name: Option<Name> = None`, the `bucket` builder's `positional` `["name"]`, and `shared` naming a bucket as a queue
 - `Origin` of `crates/types/src/identity.rs`, its validator, its export in `lib.rs`, and `Rule::Origin` of `refusal.rs` leave with every reader
-- `pinned` in `crates/document/src/app.rs` checks an image reference by hand; fix: a parse by `oci_spec::distribution::Reference`
-  - Plan's registry read takes its host, name, and reference from that parsed value
 - `resolved` reads no `forms`, so a document with no environment and 2 forms of one category in the backend's `forms` is refused nowhere
 - `shares.rs` writes the literal `"postgres"` in `By::Member`, since `types` cannot name the catalog's `Member`
 - Vendor-to-credential map of `crates/resolver/src/secrets.rs` is vendor data, which `providers` can state beside `category`
-- `crates/resolver/src/secrets.rs` and `crates/store` want no `DOCKER_AUTH_CONFIG`, so no pull is signed
-  - Fix: wanted where the plan signed a pull, decoded once into host, user, and token, under `local` and `sandbox` from the invoking environment
-  - Unknown fields and an entry for a host a vendor's credential serves are refused
 - `Wanted` of `crates/planner/src/share.rs` admits senders with no work, a state no caller builds
 - `share.rs` grants every bucket's share delete and tagging; fix: `s3:GetObject`, `s3:PutObject`, and `s3:ListBucket` alone under `lock`
 - `share.rs` gives each role `replicas * 4 + 2` connections, an engine constant
   - Fix: a share of `Server`'s read capacity less the engine's roles, weighted by the replicas reaching each request, and `temp` over the shares
   - `Bound` takes the pool cap and the client cap, and a share under its replicas and one is refused by name
-- `Route::Registry` of `crates/planner/src/docker.rs` holds no host whose credential signs it; fix: that host, catalog routes anonymous
+- `crates/drivers/src/share/postgres.rs` reads no server capacity and no pooler `nofile`, and writes no PgBouncer limits file
+  - Fix: `SHOW` of `max_connections` and both reserves, the hard `nofile` read in the server's container
+  - It writes `/etc/pgbouncer/limits.ini` and runs `RELOAD` where the file differs
 - `crates/planner/src/supervisor.rs` accepts a `cwd` under `~/Documents`, `~/Desktop`, or `~/Downloads`
   - TCC refuses such a daemon's reads there with `EPERM` once launchd starts it; fix: refused at `cwd` under `Rule::WorkingDirectory` on a Mac
+- `Own::Upload` of `crates/planner/src/folder.rs` places a system daemon's program from `binary: file(...)` under `/var/lib`
+  - Under SELinux enforcing, as Fedora and AlmaLinux run, systemd refuses that copy, labelled `var_lib_t`, with `Permission denied` at step `EXEC`
 - `Connection::Stream` of `crates/planner/src/variables.rs` holds a `retention` no program reads; fix: the field goes
-- Saturating conversions in `planner/src/docker.rs`, `docker/probe.rs`, and `tend.rs` each hold an `expect` for a lint that refuses `unwrap_or`
+- Saturating conversions in `planner/src/docker.rs` and `docker/probe.rs` each hold an `expect` for a lint that refuses `unwrap_or`
+- `crates/drivers/Cargo.toml` describes a driver as one that compares, where comparing is `planner`'s
+- `classified` in `crates/drivers/src/error.rs` reads a carried `DriverError` out of bollard's `IOError` alone
+  - Failures of a machine's `dial-stdio` stream that hyper wraps in a `hyper::Error` reach the caller as `DriverError::Docker`
+  - Fix: that request fails with the stream's own `DriverError`, as a failed `opened` does through `IOError`
+- `connected` of `crates/drivers/src/share/valkey.rs` names every failure of its connection `AUTH` of user `default`
+  - Ports that refuse or are absent then read as a refused login; fix: the connect's failure by its `RedisError` kind apart from the login's
+- `laid` of `crates/drivers/src/supervisor.rs`, `observed` and `changed` of `supervisor/systemd.rs`, and `changed` of `supervisor/launchd.rs` read a file's kind from its extension
+  - `limit` of `crates/planner/src/supervisor.rs` reads `plist` and `service` the same way, since the maps of `Act` hold no kind
+  - Fix: `Act`'s maps hold each file's kind (launchd list, systemd service and timer, environment file), parsed where the planner reads held files
+- `connected` of `crates/drivers/src/ssh.rs` restates the default `root` of `Ssh.user`, an `Option<UserName>` of `crates/document/src/environment.rs`
+  - Fix: `user: UserName` holding `root` by default, and readers take the value
+- `ready` of `crates/drivers/src/docker/probe.rs` makes the helper of a container its restart policy brings back late with the gate's whole `within`
+  - That helper's `sh -c` words loop a full `within` from its own start, so the gate runs to nearly twice `within`, since `Gate.helper` of `crates/planner/src/docker.rs` is one create body
+  - Fix: `Gate` holds the probed container's name and the probe's words, and the planner writes each helper for the time left, rounded up to seconds
+  - Helper labels keep the gate's `within`, and the driver asks for a helper with what is left and writes no words
+- `accessed` of `docker/access.rs`, `ended` of `docker/guest.rs`, `spelled` of `git.rs`, and `answered` and `ran` of `supervisor.rs` in `crates/drivers/src` each spell a command's line
+  - Each writes `ssh::spoken(iter::chain([std.get_program()], std.get_args())).display().to_string()`; fix: one `pub(crate)` member of `ssh.rs` taking a `std::process::Command`
+- `accessed` of `crates/drivers/src/docker/access.rs` takes the rerun's arguments from its caller, and `here.rs` of `live-tests` passes `apply`, a word no path reads
+  - Fix: `accessed` reads `env::args_os().skip(1)` itself, as it reads `env::current_exe()`, so no caller adds a word to the rerun
+- `regrouped` of `crates/planner/src/docker/access.rs` reruns under `sg docker -c <line>`, and util-linux's `sg`, which Ubuntu 26.10 ships, runs the login shell `/etc/passwd` names
+  - Under fish a word holding a backslash changes, and a startup file of zsh or fish can change `PATH` before the engine runs
+  - Fix: the rerun hands its words to a shell it names itself, so no login shell reads them
+- `holders` of `crates/cli/src/commands/emit.rs` decodes the document again for each refusal it reports, since `zirbana_document::decoded` returns no `Document` beside a rule's refusals
+  - Fix: the document's decode gives what a reporter needs with its refusals
+- `holders` of `crates/cli/src/commands/emit.rs` spells `"local"`, where `plan.rs` reads `zirbana_types::reserved(Kind::Environment)`
+- `containers` of `crates/cli/src/commands/session/fixture.rs` and live cases spell the pooler's suffix `-pgbouncer`, which the catalog's `Unit.name` states
+  - Fix: a planner member gives a part's container names without its ports
+- `snapshot` of `crates/drivers/src/git.rs` asks every submodule's remote at once and returns the first failure alone
+  - Fix: `Result<Snapshot, NEVec<DriverError>>` holding each failure, with its readers `registry_reaches_a_machine.rs`, `image_builds_over_grpc.rs`, `bases_build_an_app.rs`, and `snapshot_equals_git.rs`
+- `accepted` of `served` in `crates/drivers/src/git.rs` nests four levels, and removing the last needs `drop(..spawn(..))`, which the lints refuse; fix: a form holding the task's handle
+- `served` of `crates/drivers/src/git.rs` on a Mac: a program listening on `0.0.0.0` from between the engine's connect and its bind loses its loopback connections to the engine for that build
+- `ready` of `crates/drivers/src/docker/probe.rs` and `probe` of `docker.rs` are `pub` only for a lint refusing a private function of one reader, and no live case reads them
+  - Fix: the gate's wait as a member of `changed` in `docker.rs`, or `probe.rs` declaring a type its signature names
+- `run` of `crates/cli/src/commands/plan.rs` reads `cloudflare::TOKEN` and `DOCKER_AUTH_CONFIG` from Doppler's download by key, under a `stringly_typed_value` expectation
+  - Fix: `downloaded` of `crates/drivers/src/secrets.rs` decodes a record holding both vendor fields beside the other names
+- `reachable` and `challenging` of `live-tests/tests/snapshot_equals_git.rs` hold the served daemon and the listener's task by `Box::leak` under an expectation
+  - Fix: each returns its holder to the case, which drops it at the case's end
+- `ceiling` of `crates/drivers/src/supervisor/systemd.rs` reads any `LimitNOFILE` failing a number parse as no limit, under a `discarded_error` expectation for `infinity`
+  - Fix: a typed decode of `LimitNOFILE` naming `infinity`, refusing any other text
+- `linked` of `crates/drivers/src/git.rs` refuses a submodule URL holding a NUL after gix parses it, and gix writes that byte of an `http`, `https`, or `git` URL as `%00`
+  - Its refusal meets the scp form alone, which runs no command; fix: the refusal at the `.gitmodules` value before gix parses it
+- `shared_server_found_without_its_pooler_is_made_again_whole` of `live-tests/tests/fixture_gives_each_test_a_database.rs` removes the pooler with no `v`
+  - Its anonymous volume of `/var/lib/postgresql`, which the member image declares, outlives it; fix: `v: true`, as `discarded` of `docker.rs` passes
+- `up_serves_an_app.rs` left its `home` under `/tmp` behind once, empty, though `TempDir` removes it at the case's end
+  - Its session process, which the case awaits by its socket alone, probably still wrote there; fix: `home` drops once that process exits
+- `the_driver_carries_out_each_change_of_a_user_and_a_system_unit` of `systemd_keeps_a_unit.rs` builds the musl `live` binary in each of its six cases at once
+  - One run read an artifact a concurrent build had not written; fix: one build before the cases, which each reads
+- `recipe` of `crates/catalog/src/bases/recipe.rs` installs pnpm by `npm install --global`, which crashed once with exit 139 in `node:26.13.1-slim`
+  - Fix: pnpm from its pinned release tarball, since Node 26 images hold no Corepack
 
 ### [02.2]-[PARTS]
 
@@ -398,7 +387,7 @@ Before each slice:
   - Each step runs at the apply until phase [O] slice [04] records writes and phase [I] slice [02]'s relay starts a step at its hour
 - [14] -> [01], whose smallest machine it runs on
 
-[03]'s file limit is its runtime's. [07] builds the self-hosted edge with DNS-01 certificates and its edge check, `cloudflare.tunnel()`, each host's fall to the self-hosted edge, and the moves between forms. [10] starts each process with its `entry`, `memory`, and `cpus`, and runs `once` tasks at a release. [13]'s moves run between machines.
+[03]'s file limit is its runtime's. [06] pulls through a machine's daemon and signs a vendor's registry by that vendor's own credential, refusing a `DOCKER_AUTH_CONFIG` entry for a host such a credential serves. [07] builds the self-hosted edge with DNS-01 certificates and its edge check, `cloudflare.tunnel()`, each host's fall to the self-hosted edge, and the moves between forms. [10] starts each process with its `entry`, `memory`, and `cpus`, and runs `once` tasks at a release. [10]'s builds are the CLI's first call of `snapshot` of `crates/drivers/src/git.rs`, whose tree and paths are relative to the repository's root, so each closure path and the Dockerfile's `/repo/<root>` work folder join `Snapshot.prefix` before a path the definition names. [13]'s moves run between machines.
 
 ### [02.5]-[OBSERVATION]
 
@@ -589,13 +578,7 @@ Notes:
   - [20] -> Calendar job loaded in `user/<uid>` over SSH, the Mac shut down across its hour, its run read over SSH with no login
 
 Facts no run or source has settled, each read or tried before the slice that rests on it:
-- Phase [Q] slice [01] -> A unit that exits 0 and that systemd collects between the listing and the change, failing the `reset-failed` of a reload
-- Phase [Q] slice [01] -> What `bootstrap` exits with for an agent a person turned off under Login Items, a toggle only a person makes
-  - Person's steps: load a `RunAtLoad` agent from `~/Library/LaunchAgents`, turn its program off under Allow in the Background
-  - Then read `launchctl list`, `print-disabled`, and `sfltool dumpbtm`, boot it out, bootstrap it, and read the exit and a PID
-- Phase [Q] slice [01] -> Docker Hub's anonymous answer for a private repository, expected to match an absent one's `insufficient_scope`
-- Phase [Q] slice [01] -> PgBouncer holding a role's server sessions at a `pool_size` above 20 from the included limits file
-  - Run trial T2a of `connection-bounds.md` section 03 with `pool_size=40 max_user_connections=40` there and 300 pooled clients
+- Phase [Q] slice [09] -> `systemctl cat docker.socket` exiting 1 where no unit is installed on a host not booted under systemd
 - Phase [Q] slice [02] -> The floor at the product's own rate on an idle rented machine, at 2,000 and 5,000 sends a second
 - Phase [Q] slice [02] -> `pg_column_size` of a pass's rows against its `json` bytes for a 100 KB message of one repeated character
 - Phase [Q] slice [04] -> Bun honoring `ref` and `unref` of the fixture client's child stdio in `test.ts`
@@ -604,6 +587,16 @@ Facts no run or source has settled, each read or tried before the slice that res
   - Session cases over a temporary tree, one started from a linked path, where `getcwd` and `fs::canonicalize` must agree
 - Phase [Q] slice [07] -> Six overrides of `print-disabled gui/<uid>` holding `zirbana`, left by earlier live cases, which no command removes
   - Person's steps: delete those six keys of `disabled.<uid>.plist` by `PlistBuddy`, restart, and read `print-disabled` free of them
+- Phase [Q] slice [07] -> `snapshot` of `crates/drivers/src/git.rs` in a Jujutsu workspace under jj 0.36.0 or newer
+  - Its working-copy commit read as the tree, and a conflict refused by path
+- Phase [Q] slice [07] -> System `tend` timer removing its own job once `/var/lib/zirbana` is gone, from `/Library/LaunchDaemons` and as a system unit
+  - No live case deletes a folder a computer may hold, and a hand run on a Mac alone tried the launchd half
+- Phase [Q] slice [07] -> Sweep of `zirbana exec` by a Linux user with no user manager, beside an unwritable log past its limit, exiting 0 with one warning
+- Phase [Q] slice [09] -> A unit that exits 0 and that systemd collects between the listing and the change, failing the `reset-failed` of a reload
+- Phase [Q] slice [09] -> Whether launchd starts at the next login an agent turned off under Login Items that a later `bootstrap` loaded
+  - Person's steps: load a `RunAtLoad` agent, turn its program off under Allow in the Background, bootstrap it, restart, and read its PID
+- Phase [Q] slice [09] -> PgBouncer holding a role's server sessions at a `pool_size` above 20 from the included limits file
+  - Run trial T2a of `connection-bounds.md` section 03 with `pool_size=40 max_user_connections=40` there and 300 pooled clients
 - Phase [06] slice [02] -> R2's custom domain attached over a host that already holds a record, and how long its `status.ssl` takes to read `active`
 - Phase [06] slice [09] -> `#[tokio::test]` functions of one binary, each taking `fixture(backend::fixtures::DB)`
   - Each passes under `--test-threads=1` and `--test-threads=2`, and `pg_database` holds no copy once the binary exits

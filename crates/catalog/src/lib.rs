@@ -283,5 +283,8 @@ mod valkey;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use bases::{Base, Build, Closure, ClosureError, Crate, Dockerfile, Dotnet, Evaluation, Files, Images, Package, Roll, closure, dockerfile, folder, reading, rebuild};
+pub use bases::{
+    Base, Build, Closure, ClosureError, Crate, Dockerfile, Dotnet, Evaluation, Files, Images, Package, REPO, Roll, SOURCE, SOURCE_DATE_EPOCH, closure, dockerfile, folder, reading, rebuild,
+};
 pub use postgres::{EXTENSIONS, MAX_IDENTIFIER_LENGTH, Postgres, Structure, WORK, WORK_VERSION, creatable};
+pub use seaweedfs::REGION;

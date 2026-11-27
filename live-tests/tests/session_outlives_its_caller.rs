@@ -33,6 +33,8 @@ enum Untried {
     #[error(transparent)]
     Docker(#[from] Error),
     #[error(transparent)]
+    Driver(#[from] zirbana_drivers::DriverError),
+    #[error(transparent)]
     Io(#[from] io::Error),
     #[error(transparent)]
     Answer(#[from] serde_path_to_error::Error<serde_json::Error>),

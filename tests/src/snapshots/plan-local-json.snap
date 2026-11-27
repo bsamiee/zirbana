@@ -35,6 +35,11 @@ expression: rows
       "change": "pull"
     },
     {
+      "thing": "image",
+      "name": "ghcr.io/bsamiee/app:1 signed by ghcr.io",
+      "change": "pull"
+    },
+    {
       "thing": "network",
       "name": "zirbana.tools.local",
       "change": "create"

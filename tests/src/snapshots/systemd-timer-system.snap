@@ -5,7 +5,7 @@ expression: written
 /etc/systemd/system/zirbana.tend.44fc6530d01d.service
 [Service]
 Type=oneshot
-ExecStart=:/var/lib/zirbana/engine/1.4.2/zirbana tend --system
+ExecStart=:/bin/sh -c "test -e \"$5\" || { rm -f \"$2\" \"$3\" \"$4\"; systemctl \"$1\" stop \"$0\"; exec systemctl \"$1\" daemon-reload; }; shift 4; exec \"$@\"" zirbana.tend.44fc6530d01d.timer --system /etc/systemd/system/zirbana.tend.44fc6530d01d.timer /etc/systemd/system/zirbana.tend.44fc6530d01d.service /etc/systemd/system/timers.target.wants/zirbana.tend.44fc6530d01d.timer /var/lib/zirbana/engine/1.4.2/zirbana tend --system
 Nice=1
 IOSchedulingClass=idle
 

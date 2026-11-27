@@ -76,7 +76,7 @@ pub const EXTENSIONS: &[&str] = &[
 
 pub const WORK: &str = include_str!("../../worker/src/postgres.sql");
 
-pub const WORK_VERSION: i32 = 1;
+pub const WORK_VERSION: i32 = include!("../../worker/src/postgres.version");
 
 pub(crate) const PORTS: [NonZero<u16>; 2] = [NonZero::new(5432).unwrap(), NonZero::new(6432).unwrap()];
 

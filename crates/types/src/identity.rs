@@ -1,3 +1,4 @@
+use core::borrow::Borrow;
 use core::marker::ConstParamTy;
 use core::net::{AddrParseError, Ipv6Addr};
 use core::num::NonZero;
@@ -165,6 +166,28 @@ pub struct Folder(PathBuf);
 fn inside(folder: &Path) -> Result<(), Refusal> {
     let refused = || Refusal::Value { rule: Rule::Folder, found: folder.display().to_string() };
     folder.components().all(|component| matches!(component, Component::Normal(_) | Component::CurDir)).ok_or_else(refused)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, DeserializeFromStr, Serialize, JsonSchema, derive_more::Display)]
+#[schemars(description = "Name of a variable a program reads: an ASCII letter or `_`, then ASCII letters, digits, and `_`.")]
+#[serde(transparent)]
+pub struct VariableName(String);
+
+impl FromStr for VariableName {
+    type Err = Refusal;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let named = matches!(s.as_bytes(), [first, rest @ ..] if (first.is_ascii_alphabetic() || *first == b'_') && rest.iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_'));
+        named.then(|| Self(s.to_owned())).ok_or_else(|| Refusal::Value { rule: Rule::VariableName, found: s.to_owned() })
+    }
+}
+
+impl AsRef<str> for VariableName {
+    fn as_ref(&self) -> &str { &self.0 }
+}
+
+impl Borrow<str> for VariableName {
+    fn borrow(&self) -> &str { &self.0 }
 }
 
 macro_rules! text {

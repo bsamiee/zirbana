@@ -10,6 +10,6 @@
                 "keep": { "restart": "always", "ready": { "http": ":9100/metrics", "within": "30s" } }
             }
         ],
-        "containers": [{ "id": "container:search", "image": "<image>", "keep": { "restart": "always", "ready": { "http": ":8080/health" } } }]
+        "containers": [{ "id": "container:search", "image": "busybox:1.37.0", "keep": { "restart": "always", "ready": { "http": ":8080/health" } } }]
     }
 }

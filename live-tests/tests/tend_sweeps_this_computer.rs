@@ -5,8 +5,9 @@ use core::{assert_matches, iter};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::os::unix::fs::MetadataExt as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Output;
+use std::time::SystemTime;
 
 use bollard::errors::Error;
 use bollard::models::ContainerCreateBody;
@@ -21,7 +22,7 @@ use zirbana_drivers::docker::reached;
 use zirbana_drivers::supervisor::{On, changed, contents, placed, same, timed};
 use zirbana_planner::PlanError;
 use zirbana_planner::docker::deadline::Record;
-use zirbana_planner::docker::{Label, PROBE, endpoint};
+use zirbana_planner::docker::{HELPER, Label, endpoint};
 use zirbana_planner::folder::{Own, Subfolder, kept};
 use zirbana_planner::plan::installed;
 use zirbana_planner::supervisor::{Act, Change, Status, status, tend, timer};
@@ -39,13 +40,13 @@ enum Untried {
     #[error(transparent)]
     Docker(#[from] Error),
     #[error(transparent)]
+    Driver(#[from] zirbana_drivers::DriverError),
+    #[error(transparent)]
     Io(#[from] io::Error),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
     #[error(transparent)]
     Time(#[from] jiff::Error),
-    #[error(transparent)]
-    Job(#[from] zirbana_drivers::supervisor::JobError),
     #[error(transparent)]
     Plan(#[from] PlanError),
     #[error("Docker holds objects a sweep reads that are not this case's, which `tend` would judge: {0:?}")]
@@ -117,6 +118,7 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
     let engine = built("zirbana", &["--package", "zirbana-cli"], []).await?;
     let home = tempfile::tempdir()?;
     let path = home.path();
+    let timer_log = format!("{}.log", tend(Scope::User, path));
     let (copy, other) = (kept(Scope::User, path, Own::Engine { version: VERSION }), kept(Scope::User, path, Own::Engine { version: "0.0.1-trial" }));
     let endpoint = endpoint(Os::Macos, path);
     let logs = kept(Scope::User, path, Own::Log { name: WRITER }).parent().map(PathBuf::from).ok_or_else(|| io::Error::other("a log with no folder"))?;
@@ -133,8 +135,21 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
     let deadlines = kept(Scope::User, path, Own::In(Subfolder::Deadlines));
     fs_err::tokio::create_dir_all(&deadlines).await?;
     fs_err::tokio::write(other.parent().and_then(|version| version.parent()).ok_or_else(|| io::Error::other("a copy with no folder"))?.join(".DS_Store"), b"").await?;
+    let snapshots = kept(Scope::User, path, Own::In(Subfolder::Snapshots));
+    let worktree = |folder: &Path| format!("[core]\n\tbare = false\n\tworktree = {}\n", folder.display());
+    let staging = || Some("[core]\n\tbare = true\n".to_owned());
+    for (entry, config) in [("walked", Some(worktree(path))), ("moved", Some(worktree(&path.join("moved")))), (".tmpstaged", staging()), (".tmpempty", None), (".tmpbuilding", staging())] {
+        fs_err::tokio::create_dir_all(snapshots.join(entry)).await?;
+        if let Some(config) = config {
+            fs_err::tokio::write(snapshots.join(entry).join("config"), config).await?;
+        }
+    }
+    let stale = SystemTime::try_from(Timestamp::now().checked_sub(1.hour()).map_err(io::Error::other)?).map_err(io::Error::other)?;
+    for entry in [".tmpstaged", ".tmpempty"] {
+        fs_err::tokio::File::open(snapshots.join(entry)).await?.file().set_modified(stale).await?;
+    }
     let active = [expiring(&ahead), vec![(Label::Renew, "activity"), (Label::Time, "1h")]].concat();
-    let labels = [expiring(&past), expiring(&past), expiring(&ahead), vec![(Label::Lifetime, "stable"), (Label::Deadline, &past)], vec![(Label::Project, PROBE)], vec![], active];
+    let labels = [expiring(&past), expiring(&past), expiring(&ahead), vec![(Label::Lifetime, "stable"), (Label::Deadline, &past)], vec![(Label::Project, HELPER)], vec![], active];
     let uid = rustix::process::getuid().as_raw();
     let jobs = Jobs { domain: format!("{}/{uid}", if fs_err::tokio::metadata("/dev/console").await?.uid() == uid { "gui" } else { "user" }) };
     let run = Box::pin(async {
@@ -154,13 +169,13 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
         docker.start_container(&names[6], None).await?;
         let files = timer(Os::Macos, Scope::User, path, VERSION)?;
         let install = async || {
-            let differs = !same(On::Here, engine.as_std_path(), &copy).await?;
+            let differs = !same(On::Here(Os::Macos), engine.as_std_path(), &copy).await?;
             let name = tend(Scope::User, path);
-            let loaded = timed(On::Here, Os::Macos, Scope::User, &name).await?;
-            Ok::<_, Untried>(installed(VERSION, differs, Scope::User, name, files.clone(), &contents(On::Here, files.keys().map(PathBuf::as_path)).await?, loaded))
+            let loaded = timed(On::Here(Os::Macos), Scope::User, &name).await?;
+            Ok::<_, Untried>(installed(VERSION, differs, Scope::User, name, files.clone(), &contents(On::Here(Os::Macos), files.keys().map(PathBuf::as_path)).await?, loaded))
         };
         let first = install().await?;
-        placed(On::Here, false, Some(&(copy.clone(), engine.as_std_path().to_owned()))).await?;
+        placed(On::Here(Os::Macos), Scope::User, &(copy.clone(), engine.as_std_path().to_owned())).await?;
         for (file, bytes) in &files {
             fs_err::tokio::create_dir_all(file.parent().ok_or_else(|| io::Error::other("a timer with no folder"))?).await?;
             fs_err::tokio::write(file, bytes).await?;
@@ -178,7 +193,8 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
             daemon,
             path,
         )?;
-        changed(On::Here, Os::Macos, path, &Change { name: WRITER.to_owned(), scope: Scope::User, act: Act::Load(rendered), upload: None, ready: None }).await?;
+        changed(On::Here(Os::Macos), path, &Change { name: WRITER.to_owned(), scope: Scope::User, act: Act::Load(rendered), upload: None, ready: None }).await?;
+        ran("launchctl", &["kickstart", &format!("{}/{WRITER}", jobs.domain)]).await?;
         let log = kept(Scope::User, path, Own::Log { name: WRITER });
         let started = Instant::now();
         while match fs_err::tokio::metadata(&log).await {
@@ -192,7 +208,7 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
         let bytes = files.values().next().ok_or_else(|| io::Error::other("the timer gave no file"))?;
         let trial = String::from_utf8(bytes.clone()).map_err(io::Error::other)?.replace(&format!("<string>{}</string>", tend(Scope::User, path)), &format!("<string>{LABEL}</string>"));
         let job = BTreeMap::from([(kept(Scope::User, path, Own::Job { name: LABEL }), trial.into_bytes())]);
-        changed(On::Here, Os::Macos, path, &Change { name: LABEL.to_owned(), scope: Scope::User, act: Act::Load(job), upload: None, ready: None }).await?;
+        changed(On::Here(Os::Macos), path, &Change { name: LABEL.to_owned(), scope: Scope::User, act: Act::Load(job), upload: None, ready: None }).await?;
         let kicked = Instant::now();
         ran("launchctl", &["kickstart", &format!("{}/{LABEL}", jobs.domain)]).await?;
         let ended = loop {
@@ -216,11 +232,15 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
         let swept = (entries(&deadlines).await?, owned);
         let written = [fs_err::tokio::read(log.with_added_extension("1")).await?, fs_err::tokio::read(&log).await?];
         let other = other.parent().ok_or_else(|| io::Error::other("a copy with no folder"))?;
-        Ok::<_, Untried>((first, second, ended, left, swept, written, entries(&logs).await?, same(On::Here, engine.as_std_path(), &copy).await?, fs_err::tokio::try_exists(other).await?))
+        let crashed = fs_err::tokio::try_exists(snapshots.join(".tmpstaged")).await? || fs_err::tokio::try_exists(snapshots.join(".tmpempty")).await?;
+        let staged = (crashed, fs_err::tokio::try_exists(snapshots.join(".tmpbuilding")).await?);
+        let repositories = (entries(&snapshots).await?, staged);
+        let copies = (same(On::Here(Os::Macos), engine.as_std_path(), &copy).await?, fs_err::tokio::try_exists(other).await?);
+        Ok::<_, Untried>((first, second, ended, left, swept, written, entries(&logs).await?, copies, repositories))
     })
     .await;
     let removed = cleared().await;
-    let (first, second, ended, left, (recorded, owned), [rotated, live], kept_logs, copy_kept, other_kept) = run?;
+    let (first, second, ended, left, (recorded, owned), [rotated, live], kept_logs, (copy_kept, other_kept), (walked, staged)) = run?;
     drop(jobs);
     removed?;
     drop(home);
@@ -231,10 +251,12 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
     assert_eq!(recorded, owned, "a first sweep records the active container's file by its ID, the renewed one's stays, and the file of no container goes");
     assert!(copy_kept, "the copy the timer's file names stays, holding this engine");
     assert!(!other_kept, "the copy no job names goes");
+    assert_eq!(walked, ["walked"], "a snapshot whose `core.worktree` folder exists stays, and one whose folder moved goes");
+    assert_eq!(staged, (false, true), "a staging folder with no `core.worktree` or no `config` goes once an hour old, and one staged this run stays");
     assert_eq!(
         kept_logs,
-        ["session.log", "zirbana.zirbana-trial-tend.local.writer.log", "zirbana.zirbana-trial-tend.local.writer.log.1"],
-        "the logs of a daemon no file names go, the session's stays, and the writer's log rotated once"
+        ["session.log", timer_log.as_str(), "zirbana.zirbana-trial-tend.local.writer.log", "zirbana.zirbana-trial-tend.local.writer.log.1"],
+        "the logs of a daemon no file names go, the session's and the timer's own stay, and the writer's log rotated once"
     );
     let numbers = [&rotated, &live].map(|bytes| String::from_utf8_lossy(bytes).lines().map(str::parse::<u64>).collect::<Result<Vec<_>, _>>());
     let [Ok(before), Ok(after)] = numbers else { return Err(io::Error::other(format!("a line that is no number, a byte of a hole among them: {numbers:?}")).into()) };

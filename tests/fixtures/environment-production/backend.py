@@ -14,7 +14,7 @@ docs = app("docs", files("./apps/docs/public"))
 
 web = machine("web", ssh(host="203.0.113.7", user="deploy"))
 box = machine("box", ssh(host="box.example.com", user="ops"))
-search = container("search", image="<image>", port=8080, keep={"restart": "always", "ready": {"http": "/health"}})
+search = container("search", image="busybox:1.37.0", port=8080, keep={"restart": "always", "ready": {"http": "/health"}})
 exporter = daemon("exporter", command=["exporter"], binary=file("./bin/exporter"), keep={"restart": "always", "ready": {"http": ":9100/metrics", "within": "30s"}})
 main = instance(postgres, "main", major=19, move="logical")
 

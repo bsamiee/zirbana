@@ -1,11 +1,15 @@
+use core::iter;
 use std::ffi::OsString;
 use std::io;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use rstest::rstest;
 use sysexits::ExitCode;
 use sysexits::error::TryFromExitStatusError;
 use tempfile::TempDir;
+use zirbana_planner::docker::access::{Login, regrouped};
+
+// --- [CONSTANTS] -----------------------------------------------------------------------
 
 const PLACED: &str = concat!(
     r#"export default { schema: "<version>", backend: "tools", "#,
@@ -16,6 +20,10 @@ const PLACED: &str = concat!(
     r#"80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6" }] }] };"#,
 );
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [FIXTURES]
+
 fn ran(definition: &str, command: &[&str], variables: &[(&str, &str)]) -> io::Result<(Result<ExitCode, TryFromExitStatusError>, String, String, Vec<OsString>)> {
     let (root, home) = (TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?, tempfile::Builder::new().prefix("zirbana-trial-").tempdir_in("/tmp")?);
     fs_err::write(root.path().join("backend.ts"), definition.replace("<version>", env!("CARGO_PKG_VERSION")))?;
@@ -24,17 +32,19 @@ fn ran(definition: &str, command: &[&str], variables: &[(&str, &str)]) -> io::Re
         .current_dir(root.path())
         .env("HOME", home.path())
         .env_remove("ZIRBANA_LOG")
-        .env_remove("DOPPLER_TOKEN")
+        .env_remove(zirbana_providers::doppler::TOKEN)
+        .env_remove(zirbana_types::DOCKER_AUTH_CONFIG)
         .envs(variables.iter().copied())
         .output()?;
     let left = fs_err::read_dir(home.path())?.map(|entry| entry.map(|entry| entry.file_name())).collect::<io::Result<Vec<_>>>()?;
     Ok((ExitCode::try_from(output.status), String::from_utf8_lossy(&output.stderr).into_owned(), String::from_utf8_lossy(&output.stdout).into_owned(), left))
 }
 
+// --- [REFUSALS]
+
 #[rstest]
 #[case::plan(&["plan"])]
 #[case::apply_of_local_by_name_and_bound(&["apply", "local", "--parallel", "2"])]
-#[case::apply_run_again_with_its_home_named_twice(&["apply", "-q", "--home", "/var/empty", "--path", "/usr/bin", "--home", "/var/empty", "--path", "/usr/bin"])]
 fn a_document_the_resolver_refuses_ends_the_command_before_it_reaches_this_computer(#[case] command: &[&str]) -> io::Result<()> {
     const REFUSED: &str = concat!(
         "import { backend, container } from \"zirbana\";\n",
@@ -55,33 +65,24 @@ fn a_document_the_resolver_refuses_ends_the_command_before_it_reaches_this_compu
 }
 
 #[rstest]
-#[case::plan_of_a_named_environment(
+#[case::plan_of_a_named_environment_with_no_token_of_its_secret_store(
     &["plan", "production"],
     Ok(ExitCode::Config),
-    "error: `DOPPLER_TOKEN` is unset, where it reads the config `production` of Doppler's project `tools`\n",
-    ""
-)]
-#[case::plan_of_a_named_environment_as_json(
-    &["plan", "production", "--json"],
-    Ok(ExitCode::Config),
-    "error: `DOPPLER_TOKEN` is unset, where it reads the config `production` of Doppler's project `tools`\n",
-    ""
+    "error: `DOPPLER_TOKEN` is unset, where it reads the config `production` of Doppler's project `tools`\n"
 )]
 #[case::apply_of_a_named_environment(
     &["apply", "production"],
     Ok(ExitCode::Unavailable),
-    "error: `apply` of `production` needs the driver of its machines, which this engine does not hold yet: `plan production` prints where each thing runs\n",
-    ""
+    "error: `apply` of `production` needs the driver of its machines, which this engine does not hold yet: `plan production` prints where each thing runs\n"
 )]
-#[case::plan_of_an_absent_environment(&["plan", "staging"], Ok(ExitCode::Usage), "error: the definition holds no environment `staging`, where it holds `local`, `production`\n", "")]
-#[case::apply_of_an_absent_environment(&["apply", "staging"], Ok(ExitCode::Usage), "error: the definition holds no environment `staging`, where it holds `local`, `production`\n", "")]
-fn an_environment_named_is_planned_from_its_secret_store_and_refused_by_apply(
+#[case::plan_of_an_absent_environment(&["plan", "staging"], Ok(ExitCode::Usage), "error: the definition holds no environment `staging`, where it holds `local`, `production`\n")]
+#[case::apply_of_an_absent_environment(&["apply", "staging"], Ok(ExitCode::Usage), "error: the definition holds no environment `staging`, where it holds `local`, `production`\n")]
+fn an_environment_other_than_local_is_refused_naming_what_it_lacks_and_changes_nothing(
     #[case] command: &[&str],
     #[case] status: Result<ExitCode, TryFromExitStatusError>,
     #[case] stderr: &str,
-    #[case] stdout: &str,
 ) -> io::Result<()> {
-    assert_eq!(ran(PLACED, command, &[])?, (status, stderr.to_owned(), stdout.to_owned(), Vec::new()), "{command:?}: nothing made under the engine's home");
+    assert_eq!(ran(PLACED, command, &[])?, (status, stderr.to_owned(), String::new(), Vec::new()), "{command:?}: nothing printed as a plan and nothing made under the engine's home");
     Ok(())
 }
 
@@ -109,5 +110,25 @@ fn a_daemon_whose_program_this_computer_lacks_is_refused_at_planning(
 fn arguments_and_a_filter_the_engine_cannot_read_exit_usage_naming_them(#[case] command: &[&str], #[case] variables: &[(&str, &str)], #[case] named: &str) -> io::Result<()> {
     let (status, stderr, stdout, left) = ran(PLACED, command, variables)?;
     assert_eq!((status, stderr.contains(named), stdout, left), (Ok(ExitCode::Usage), true, String::new(), Vec::new()), "{command:?} {variables:?}: {stderr}");
+    Ok(())
+}
+
+// --- [REGROUP]
+
+#[test]
+fn a_run_again_under_the_docker_group_hands_exec_s_command_its_own_words_alone() -> io::Result<()> {
+    const APP: &str = r#"export default { schema: "<version>", backend: "tools", apps: [{ id: "app:web", source: { node: { folder: "./web" } } }] };"#;
+    let root = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
+    fs_err::write(root.path().join("backend.ts"), APP.replace("<version>", env!("CARGO_PKG_VERSION")))?;
+    let login = Login { name: "zirbana-trial".parse().map_err(io::Error::other)?, uid: 1000 };
+    let invocation = iter::chain([env!("CARGO_BIN_EXE_zirbana"), "exec", "web", "--", "printf", "%s|"], ["--home", "/var/empty", "it's", "two words", "--path"]);
+    let [_, _, _, line] = regrouped("docker:x:989:zirbana-trial\n", &login, &[1000], invocation).map_err(io::Error::other)?;
+    let output = Command::new("/bin/sh").arg("-c").arg(&line).current_dir(root.path()).env("HOME", root.path()).stdin(Stdio::null()).output()?;
+    assert_eq!(
+        (output.status.code(), String::from_utf8_lossy(&output.stdout).into_owned()),
+        (Some(0), "--home|/var/empty|it's|two words|--path|".to_owned()),
+        "`/bin/sh -c {line:?}`, the line `sg docker -c` hands its shell, with the home in `HOME` alone: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     Ok(())
 }

@@ -61,6 +61,7 @@ Rules every declaring package, command, and app file follows:
 - Base is what an app's source names: `node`, `python`, `dotnet`, `rust`, or `files`
 - `queue` is one concept: declaring requests one, and the worker library reads from it and sends to it
 - `machine` is a kind and a value of `scheduling`, the one word with a double use
+- Durations are text above zero in whole microseconds (`'2d'`, `'1h 30m'`, `'PT30S'`), a day 24 hours, and a month, a year, or a part of a microsecond is refused
 
 ## [03]-[DECLARE]
 
@@ -131,7 +132,11 @@ Secrets and people:
 - `doppler.project()` in `forms` names the Doppler project named for the backend, which a person made before a first apply, one config per environment
 - Engine reads that project and never creates it, and Doppler refuses an unknown project at planning
 - Vendor credentials sit under the variable names their provider reads (`DIGITALOCEAN_TOKEN`, `CLOUDFLARE_API_TOKEN`), and no field repeats one
-- Registry credentials sit in `DOCKER_AUTH_CONFIG`, the variable Docker reads, one entry per registry host, held only where a project's image needs one
+- Registry credentials sit in `DOCKER_AUTH_CONFIG`, the variable Docker reads: `{ "auths": { "<host>": { "auth": "<base64 of user:token>" } } }`
+- `DOCKER_AUTH_CONFIG` holds one entry per registry host, each holding `auth` alone, and is read only for a pull its registry refuses unsigned
+- Docker Hub's entry takes the key `https://index.docker.io/v1/`, and another spelling of Docker Hub is refused naming that key
+- Values of another form fail only a plan holding a pull its registry refuses unsigned, naming each refused entry or the path that breaks the form
+- Pulls a registry refuses unsigned with no entry for its host are refused, naming the image and the host
 - Registries of a vendor whose credential the store holds, as `registry.digitalocean.com`, take that credential, and an entry for one in `DOCKER_AUTH_CONFIG` is refused
 - Cloudflare zones and buckets belong to the one account the token reaches, and a token reaching more than one is refused, listing each
 - People are the repository's owners and collaborators, or its organization's members, and `access` of an environment narrows them
@@ -260,9 +265,11 @@ Sources:
 - Node apps build with the pnpm their workspace root pins in `devEngines.packageManager` or `packageManager`, as `pnpm init` writes them
 - Pinned ranges build at the version the lockfile records, and a root pinning no pnpm version is refused
 - `env` maps each variable a build reads to a setting of that app, since a bundler bakes such values into its output
+- `SOURCE` and `SOURCE_DATE_EPOCH` are refused as names in a build's `env`, since the engine sets both
 - Secrets are refused in a build's `env` by name, since what a bundler bakes in is public
 - `files(folder)` serves a folder that needs no build, and `files(folder, base)` the named output folder of that base's build
-- `image(reference)` names an image by digest for anything bases cannot build, and no Dockerfile field exists
+- `image(reference)` names an image for anything bases cannot build, and no Dockerfile field exists
+- App image references hold `@sha256:` and 64 lowercase hexadecimal digits, and one without them is refused at check
 - Images pull with no credential, and one its registry refuses to an anonymous read pulls with that registry's credential
 
 Requests under `needs`, each under a key app code reads it by:
@@ -445,6 +452,10 @@ Fields of `container(name, {...})`:
 |  [06]   | `lifetime` | `ephemeral()`, `expiring(time, { renew })`, `stable()`         | `stable()`                           |
 |  [07]   | `logs`     | `{ maxSize, maxFiles }`                                        | 50 MB and 5 files, rotated by Docker |
 
+Images:
+- Image references hold an optional registry host, a repository, an optional `:<tag>`, and an optional `@<algorithm>:<digest>`, and other text is refused at check
+- References with no host name Docker Hub, and with neither tag nor digest `latest`, and a plan prints each whole (`docker.io/library/busybox:1.37.0`)
+
 Fields of `daemon(name, {...})`:
 
 | [INDEX] | [FIELD]   | [VALUES]                  | [DEFAULT]                                                      |
@@ -624,6 +635,7 @@ Definition and files:
 - Each line reads `<thing> <name>: <change>`, and where Docker does not answer it prints `containers: planned once Docker answers`
 - `plan` of a named environment prints where each thing runs, and each process's machines with replicas per machine
 - It prints each stateful instance's use, limit, and days left at its measured growth, and each machine's days left
+- It prints each image its containers and apps pull with the digest its registry answers, and the host whose credential signs it where one does
 - `plan` and `apply` state the revision and each uncommitted and untracked file that enters a build, with its size
 - Nothing is refused for being uncommitted or for its size, and nothing is left out in silence
 - `plan` states for each app what rebuilds it: a change in its own paths, or any change where it states `build`
@@ -632,6 +644,7 @@ Definition and files:
 
 ```text
 window production: derived, no writes recorded yet, so each step runs at the apply
+image <image> signed by <registry>: at sha256:<digest>
 container search: on box
 daemon exporter: on box
 instance main: on box, 3.1 GiB of 9.4 GiB, 41 days at its growth
@@ -645,10 +658,11 @@ process portfolio.work: on box (2)
 - `up` starts the parts the apps need, makes their shares, writes each app's file, and runs no app
 - People run each app through `exec` with its own command, and images are built at apply
 - `up` prints each part with its loopback ports, each port it moved because another process held it, and each app file it wrote
-- Loopback ports are drawn at a part's first start and kept while free
+- Loopback ports are drawn at a part's first start and kept while free, and a kept port another process holds, a container among them, is drawn again
 - Parts end 10 seconds after the last `up` or `exec` of their backend closes, and their volumes stay
 - `exec` starts each part its app needs for its command's life where no `up` holds it, and shares an `up`'s parts
 - `exec` sets no `.env` file, refuses a secret its shell lacks before any part starts, and exits with its command's status
+- `exec` ends when its command ends, whatever a background process of the command still holds open, and keeps that status when its caller stops reading
 - `exec` keeps its command's output and error on a pseudo-terminal each, writes each line unchanged, and exports each line as a log record
 - `up` and `exec` start the telemetry of `local` beside the parts, and Grafana starts at `connect telemetry`
 - Processes of `local` stating one `port` are refused, since each runs on this computer

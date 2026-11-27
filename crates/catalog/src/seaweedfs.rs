@@ -13,6 +13,8 @@ pub(crate) const PIN: &str = "ghcr.io/chrislusf/seaweedfs:4.55@sha256:7ca46aeae2
 
 pub(crate) const PORT: NonZero<u16> = NonZero::new(8333).unwrap();
 
+pub const REGION: &str = "us-east-1";
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn machine(_: &Name, secrets: &BTreeMap<Generated, SecretString>) -> Option<Machine> {

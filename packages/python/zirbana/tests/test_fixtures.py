@@ -24,7 +24,9 @@ def _defined(folder: Path, /) -> tuple[int, str, str, Any, Any]:
 
 
 def _checked(*paths: Path) -> subprocess.CompletedProcess[str]:
-    return subprocess.run((str(Path(sys.executable).with_name("ty")), "check", "--error-on-warning", "--output-format", "concise", *map(str, paths)), cwd=PACKAGE, capture_output=True, text=True, check=False)
+    return subprocess.run(
+        (str(Path(sys.executable).with_name("ty")), "check", "--error-on-warning", "--output-format", "concise", *map(str, paths)), cwd=PACKAGE, capture_output=True, text=True, check=False
+    )
 
 
 def test_runner_writes_where_each_record_a_builder_returned_was_built_by_its_path_beside_the_document(tmp_path: Path) -> None:
@@ -175,6 +177,8 @@ def test_each_app_file_and_the_app_code_over_it_pass_ty_and_pyright_in_strict_mo
         shutil.copyfile(file, tmp_path / file.relative_to(FIXTURES))
     (tmp_path / "pyrightconfig.json").write_text(json.dumps({"typeCheckingMode": "strict", "reportUnnecessaryTypeIgnoreComment": "error"}))
     tools = Path(sys.executable).parent
-    ty = subprocess.run((str(tools / "ty"), "check", "--error-on-warning", "--no-respect-ignore-files", "--output-format", "concise", "--project", str(tmp_path)), capture_output=True, text=True, check=False)
+    ty = subprocess.run(
+        (str(tools / "ty"), "check", "--error-on-warning", "--no-respect-ignore-files", "--output-format", "concise", "--project", str(tmp_path)), capture_output=True, text=True, check=False
+    )
     pyright = subprocess.run((str(tools / "pyright"), "--pythonpath", sys.executable, "--project", str(tmp_path)), capture_output=True, text=True, check=False)
     assert (ty.returncode, pyright.returncode) == (0, 0), f"{ty.stdout}{ty.stderr}{pyright.stdout}{pyright.stderr}"

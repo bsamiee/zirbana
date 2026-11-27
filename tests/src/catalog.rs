@@ -4,12 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use nonempty_collections::{NEVec, nebts, nev};
+use oci_spec::distribution::Reference;
 use proptest::collection::{btree_map, vec};
 use proptest::prelude::{Just, Strategy, prop_assert_eq, prop_oneof, proptest};
 use proptest::sample::{select, subsequence};
 use rstest::rstest;
 use zirbana_catalog::{Built, Digests, Member, Pin, Structure, major, pin, ports};
-use zirbana_document::Reference;
 use zirbana_resolver::{Home, Instance, Resources, Share, ShareKind, Work, resolved};
 use zirbana_types::{By, Category, Duration, Field, Folder, Id, Key, Name, Os, Owner, Refusal, Subject};
 
@@ -133,9 +133,10 @@ fn request_is_identified_by_its_owner(#[case] owner: fn() -> Result<Owner, Refus
 #[case::traefik(Member::Traefik, "ghcr.io/traefik/traefik", 3)]
 #[case::zitadel(Member::Zitadel, "ghcr.io/zitadel/zitadel", 4)]
 fn member_runs_its_projects_image_by_digest_at_the_major_its_tag_names(#[case] member: Member, #[case] repository: &str, #[case] want: u16) -> Result<(), Box<dyn Error>> {
-    let Pin::Published { reference, digest: _ } = pin(member) else { return Err(format!("{repository}: a pin of an image this repository builds").into()) };
-    Reference::try_new(reference)?;
-    assert_eq!((reference.split_once(':').map(|(name, _)| name), major(member).get()), (Some(repository), want), "{repository}: {reference}");
+    let Pin::Published { reference, digest } = pin(member) else { return Err(format!("{repository}: a pin of an image this repository builds").into()) };
+    let parsed = reference.parse::<Reference>()?;
+    let named = (format!("{}/{}", parsed.registry(), parsed.repository()), parsed.digest().filter(|held| held.starts_with("sha256:")), major(member).get());
+    assert_eq!(named, (repository.to_owned(), Some(digest), want), "{repository}: {reference}");
     Ok(())
 }
 
@@ -222,7 +223,7 @@ fn portfolio_fixture_derives_an_instance_of_its_own_for_kept_key_value_data(#[va
     r#"{"schema":"<version>","backend":"studio","apps":[{"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio"}},
         "settings":{"logLevel":{"setting":"info"},"stripeKey":"secret"},"processes":{"web":{"port":3000}}}]}"#
 )]
-#[case::local_container_alone(r#"{"schema":"<version>","backend":"studio","local":{"containers":[{"id":"container:search","image":"<image>"}]}}"#)]
+#[case::local_container_alone(r#"{"schema":"<version>","backend":"studio","local":{"containers":[{"id":"container:search","image":"busybox:1.37.0"}]}}"#)]
 fn document_requesting_no_share_derives_no_instance(#[case] text: &str) -> Result<(), serde_path_to_error::Error<serde_json::Error>> {
     assert_eq!(derived(text, Os::Linux)?.map(|resources| resources.instances), Ok(Vec::new()), "document: {text}");
     Ok(())

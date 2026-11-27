@@ -1,4 +1,5 @@
 use core::cell::{Cell, RefCell};
+use core::num::NonZero;
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::env;
@@ -30,18 +31,28 @@ use tokio::sync::oneshot::error::RecvError;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{self, Instant};
 use tokio_util::codec::{Framed, LinesCodec, LinesCodecError};
-use zirbana_drivers::docker::removal::removed;
-use zirbana_drivers::docker::{Docker, DriverError, reached};
+use zirbana_drivers::DriverError;
+use zirbana_drivers::docker::sweep::removed;
+use zirbana_drivers::docker::{Docker, reached};
 use zirbana_planner::docker::endpoint;
 use zirbana_planner::folder::{Own, Subfolder, kept};
 use zirbana_planner::session::{Counts, label};
 use zirbana_types::{ExternallyTagged, Scope, read};
 
-use crate::{EngineError, Home, Operation, SYSTEM, runtime};
+use crate::{EngineError, Home, Operation, SYSTEM, processors, runtime};
 
-const HOLD: &str = "hold";
+// --- [TYPES] ---------------------------------------------------------------------------
 
-mod fixture;
+#[derive(Debug, Clone, Copy, derive_more::Display, derive_more::FromStr)]
+#[display(rename_all = "lowercase")]
+#[from_str(rename_all = "lowercase")]
+enum Method {
+    Hold,
+    Fixture,
+    Release,
+}
+
+// --- [MODELS] --------------------------------------------------------------------------
 
 #[derive(Debug, clap::Subcommand)]
 #[command(about = "`zirbana session`, each in the engine's folder of user scope", long_about = None)]
@@ -59,13 +70,6 @@ pub(crate) enum Session {
 #[serde(deny_unknown_fields)]
 struct Hold {
     label: String,
-}
-
-#[derive(Debug, Clone, Copy, derive_more::FromStr)]
-#[from_str(rename_all = "lowercase")]
-enum Method {
-    Fixture,
-    Release,
 }
 
 #[serde_as]
@@ -88,11 +92,7 @@ struct Release {
     handle: u64,
 }
 
-#[derive(Debug)]
-enum Told {
-    Hold(String, oneshot::Sender<()>),
-    Closed(Vec<String>),
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn located(home: &Path) -> PathBuf { kept(Scope::User, home, Own::Session { version: env!("CARGO_PKG_VERSION") }) }
 
@@ -122,38 +122,38 @@ pub(crate) fn serve(home: &Path) -> Result<(), EngineError> {
         TryLockError::WouldBlock => EngineError::Locked { lock },
         TryLockError::Error(source) => failed(EngineError::Io { operation: Operation::Lock(lock.clone()), source }),
     })?;
-    let runtime = runtime().map_err(failed)?;
+    let (runtime, bound) = (runtime().map_err(failed)?, processors().map_err(failed)?);
     let listening: Result<_, EngineError> = try {
         match fs_err::remove_file(&socket) {
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
             removal => removal,
         }
         .map_err(EngineError::File)?;
-        let listener = {
+        {
             let _entered = runtime.enter();
             UnixListener::bind(&socket)
         }
-        .map_err(|source| EngineError::Io { operation: Operation::Listen(socket.clone()), source })?;
-        (listener, reached(&endpoint(SYSTEM, home)).map_err(|source| EngineError::from(DriverError::from(source)))?)
+        .map_err(|source| EngineError::Io { operation: Operation::Listen(socket.clone()), source })?
     };
-    let (listener, docker) = listening.map_err(failed)?;
+    let listener = listening.map_err(failed)?;
+    let docker = reached(&endpoint(SYSTEM, home)).map_err(|source| failed(source.into()))?;
     reported(ResponsePayload::success("listening"))?;
-    runtime.block_on(served(listener, &docker, &socket))
+    runtime.block_on(served(listener, &docker, &socket, bound))
 }
 
-async fn served(listener: UnixListener, docker: &Docker, socket: &Path) -> Result<(), EngineError> {
+async fn served(listener: UnixListener, docker: &Docker, socket: &Path, bound: NonZero<usize>) -> Result<(), EngineError> {
     let answer = |reply: oneshot::Sender<()>| match reply.send(()) {
         Ok(()) | Err(()) => (),
     };
-    let (tell, mut told) = mpsc::unbounded_channel();
-    let asked = |line: &str| match read::<Request<'_>>(line.as_bytes()).map_err(serde_path_to_error::Error::into_inner) {
-        Ok(request) if request.method_name() == HOLD => (
+    let ((hold, mut holds), (close, mut closes)) = (mpsc::unbounded_channel(), mpsc::unbounded_channel());
+    let asked = |line: &str| match read::<Request<'_>>(line.as_bytes()).map_err(serde_path_to_error::Error::into_inner).map(|request| (request.method_name().parse::<Method>(), request)) {
+        Ok((Ok(Method::Hold), request)) => (
             request.id().into_owned(),
             read::<Hold>(request.params.as_deref().map_or("null", RawValue::get).as_bytes())
                 .map_err(|refused| ErrorObject::owned(ErrorCode::InvalidParams.code(), ErrorCode::InvalidParams.message(), Some(refused.path().to_string())))
                 .and_then(|Hold { label }| (!label.is_empty()).then_some(label).ok_or_else(|| ErrorCode::InvalidParams.into())),
         ),
-        Ok(request) => (request.id().into_owned(), Err(ErrorCode::MethodNotFound.into())),
+        Ok((Ok(Method::Fixture | Method::Release) | Err(FromStrError { .. }), request)) => (request.id().into_owned(), Err(ErrorCode::MethodNotFound.into())),
         Err(error) => match error.classify() {
             Category::Data => (Id::Null, Err(ErrorObjectOwned::from(ErrorCode::InvalidRequest))),
             Category::Io | Category::Syntax | Category::Eof => (Id::Null, Err(ErrorCode::ParseError.into())),
@@ -163,7 +163,7 @@ async fn served(listener: UnixListener, docker: &Docker, socket: &Path) -> Resul
         let (mut lines, mut labels) = (Framed::new(connection, codec()), Vec::new());
         loop {
             let line = lines.next().await;
-            if matches!(line, Some(Err(_))) {
+            if matches!(line, Some(Err(LinesCodecError::MaxLineLengthExceeded | LinesCodecError::Io(_)))) {
                 lines = Framed::from_parts(lines.into_parts());
             }
             let (id, asked) = match line {
@@ -180,9 +180,12 @@ async fn served(listener: UnixListener, docker: &Docker, socket: &Path) -> Resul
                 Ok(label) => {
                     let (reply, replied) = oneshot::channel();
                     labels.push(label.clone());
-                    match (tell.send(Told::Hold(label.clone(), reply)), replied.await) {
-                        (Ok(()), Ok(())) => Ok(label),
-                        (Err(SendError(_)), _) | (_, Err(RecvError { .. })) => break,
+                    match hold.send((label.clone(), reply)) {
+                        Ok(()) | Err(SendError(_)) => (),
+                    }
+                    match replied.await {
+                        Ok(()) => Ok(label),
+                        Err(RecvError { .. }) => break,
                     }
                 }
                 Err(refusal) => Err(refusal),
@@ -192,7 +195,7 @@ async fn served(listener: UnixListener, docker: &Docker, socket: &Path) -> Resul
                 break;
             }
         }
-        match tell.send(Told::Closed(labels)) {
+        match close.send(labels) {
             Ok(()) | Err(SendError(_)) => (),
         }
     };
@@ -201,38 +204,29 @@ async fn served(listener: UnixListener, docker: &Docker, socket: &Path) -> Resul
         tokio::select! {
             accepted = listener.accept() => connections.push(connected(accepted.map_err(|source| EngineError::Io { operation: Operation::Accept, source })?.0)),
             Some(()) = connections.next() => {}
-            Some(heard) = told.recv() => match heard {
-                Told::Hold(label, reply) => {
-                    counts = counts.held(&label);
-                    tracing::info!(label, "held");
-                    if counts.removing(&label) {
-                        waiting.push((label, reply));
-                    } else {
-                        answer(reply);
-                    }
-                }
-                Told::Closed(labels) => {
-                    let now = Instant::now().into_std();
-                    counts = labels.iter().fold(counts, |counts, label| counts.closed(label, now));
-                }
-            },
-            Some((label, outcome)) = removals.next() => {
-                counts = counts.removed(String::as_str(&label), Instant::now().into_std());
-                match outcome {
-                    Ok(()) => tracing::info!(label, "removed its objects"),
-                    Err(failures) => NEVec::<DriverError>::iter(&failures).for_each(|failure| tracing::error!(label, failure = %Report::new(failure), "could not remove an object")),
-                }
-                waiting.extract_if(.., |(held, _)| *held == label).for_each(|(_, reply)| answer(reply));
+            Some((label, reply)) = holds.recv() => {
+                tracing::info!(label, "held");
+                counts = counts.held(&label);
+                waiting.push((label, reply));
             }
+            Some(labels) = closes.recv() => {
+                let now = Instant::now().into_std();
+                counts = labels.iter().fold(counts, |open, label| open.closed(label, now));
+            }
+            Some(label) = removals.next() => counts = counts.removed(String::as_str(&label), Instant::now().into_std()),
             Some(()) = OptionFuture::from(counts.next().map(|at| time::sleep_until(Instant::from_std(at)))) => {}
         }
         let now = Instant::now().into_std();
         let due;
         (counts, due) = counts.due(now);
         removals.extend(due.into_iter().map(async |label| {
-            let outcome = removed(docker, &label).await;
-            (label, outcome)
+            match removed(docker, &label, bound).await {
+                Ok(()) => tracing::info!(label, "removed its objects"),
+                Err(failures) => NEVec::<DriverError>::iter(&failures).for_each(|failure| tracing::error!(label, failure = %Report::new(failure), "could not remove an object")),
+            }
+            label
         }));
+        waiting.extract_if(.., |(label, _)| !counts.removing(label)).for_each(|(_, reply)| answer(reply));
         if counts.idle(now) {
             fs_err::tokio::remove_file(socket).await?;
             break Ok(());
@@ -270,7 +264,7 @@ pub(crate) async fn held(home: &Path, label: &str) -> Result<(Framed<UnixStream,
     let hold = async || {
         let mut framed = Framed::new(reached().await?, codec());
         let params = serde_json::value::to_raw_value(&Hold { label: label.to_owned() })?;
-        let answer = match framed.send(serde_json::to_string(&Request::borrowed(HOLD, Some(&params), Id::Number(0)))?).await {
+        let answer = match framed.send(serde_json::to_string(&Request::borrowed(&Method::Hold.to_string(), Some(&params), Id::Number(0)))?).await {
             Ok(()) => framed.next().await.transpose(),
             Err(error) => Err(error),
         };
@@ -305,7 +299,7 @@ pub(crate) fn attach(home: &Path) -> Result<(), EngineError> {
     let runtime = runtime()?;
     let outcome = runtime.block_on(async {
         let (mut framed, hold) = held(home, &mine).await?;
-        let docker = reached(&endpoint(SYSTEM, home)).map_err(|source| EngineError::from(DriverError::from(source)))?;
+        let docker = reached(&endpoint(SYSTEM, home))?;
         let mut stdout = tokio::io::stdout();
         let mut written = async |line: String| {
             crate::unread(try {
@@ -348,7 +342,7 @@ pub(crate) fn attach(home: &Path) -> Result<(), EngineError> {
             let outcome = match method.parse::<Method>() {
                 Ok(Method::Fixture) => fixed(&params).await,
                 Ok(Method::Release) => released(&params).await,
-                Err(FromStrError { .. }) => Err(ErrorCode::MethodNotFound.into()),
+                Ok(Method::Hold) | Err(FromStrError { .. }) => Err(ErrorCode::MethodNotFound.into()),
             };
             Response::new(outcome.map_or_else(ResponsePayload::error, ResponsePayload::success), id).to_string()
         };
@@ -370,3 +364,7 @@ pub(crate) fn attach(home: &Path) -> Result<(), EngineError> {
     runtime.shutdown_background();
     outcome
 }
+
+// --- [COMPOSITION] ---------------------------------------------------------------------
+
+mod fixture;

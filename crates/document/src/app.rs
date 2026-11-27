@@ -5,19 +5,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use heck::AsShoutySnakeCase;
-use nonempty_collections::{NEBTreeSet, NonEmptyIterator as _};
-use nutype::nutype;
+use nonempty_collections::{NEBTreeSet, NonEmptyIterator as _, nebts};
+use oci_spec::distribution::Reference;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::{self, Error as _, IntoDeserializer as _, MapAccess, Unexpected};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
-use serde_with::{DeserializeFromStr, MapPreventDuplicates, serde_as};
-use zirbana_catalog::{Base, Crate, Dotnet, Files, Package, Postgres, Property, digest, interface};
+use serde_with::{DeserializeAs, MapPreventDuplicates, serde_as};
+use zirbana_catalog::{Base, Crate, Dotnet, Files, Package, Postgres, Property, SOURCE, SOURCE_DATE_EPOCH, interface};
 use zirbana_types::{
-    By, Category, Command, Days, Duration, ExternallyTagged, Field, HttpPath, Id, Key, Kind, Name, Origin, Owner, Ready, Refusal, Rule, Size, Stop, Subject, Tagged, grouped, repeated, reserved,
+    By, Category, Command, Days, Duration, ExternallyTagged, Field, HttpPath, Id, Key, Kind, Name, Origin, Owner, Ready, Refusal, Rule, Size, Stop, Subject, Tagged, Text, grouped, repeated, reserved,
 };
 
 use crate::duplicates;
+use crate::local::referenced;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -117,25 +118,27 @@ impl<'de> Tagged<'de> for Source {
     }
 }
 
+#[serde_as]
 #[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
 #[schemars(description = "An image a consumer builds by its own means, the one escape from the bases.")]
 #[serde(deny_unknown_fields)]
 pub struct Image {
     #[schemars(description = "The image, named by digest.")]
     #[schemars(with = "String")]
+    #[serde_as(deserialize_as = "Pinned")]
     pub reference: Reference,
 }
 
-#[nutype(validate(with = pinned, error = Refusal), derive(Debug, PartialEq, Eq, AsRef, FromStr), derive_unchecked(DeserializeFromStr))]
-pub struct Reference(String);
+struct Pinned;
 
-fn pinned(reference: &str) -> Result<(), Refusal> {
-    let split = digest(reference).and_then(|addressed| Some((reference.strip_suffix(addressed)?.strip_suffix('@')?, addressed.strip_prefix("sha256:")?)));
-    match split {
-        Some((name, hexadecimal))
-            if !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_graphic()) && hexadecimal.len() == 64 && hexadecimal.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) =>
-            Ok(()),
-        Some(_) | None => Err(Refusal::Value { rule: Rule::Reference, found: reference.to_owned() }),
+impl<'de> DeserializeAs<'de, Reference> for Pinned {
+    fn deserialize_as<D>(deserializer: D) -> Result<Reference, D::Error>
+    where D: Deserializer<'de> {
+        let text = String::deserialize(deserializer)?;
+        let reference = referenced(&text).map_err(D::Error::custom)?;
+        let hexadecimal = reference.digest().and_then(|digest| digest.strip_prefix("sha256:"));
+        let pinned = hexadecimal.is_some_and(|hexadecimal| hexadecimal.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')));
+        if pinned { Ok(reference) } else { Err(D::Error::custom(Refusal::Value { rule: Rule::Reference, found: text })) }
     }
 }
 
@@ -346,6 +349,7 @@ pub struct Identity {
 
 // --- [SETTINGS]
 
+#[serde_as]
 #[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
 #[schemars(description = "A setting an app reads: a plain value with its default, or a secret the secret store holds.")]
 #[serde(rename_all = "lowercase")]
@@ -353,7 +357,7 @@ pub enum Setting {
     #[schemars(description = "A plain value, with its default.")]
     #[serde(rename = "setting")]
     #[schemars(extend("x-zirbana" = { "builder": { "name": "setting", "module": "zirbana", "positional": ["setting"] } }))]
-    Plain(String),
+    Plain(#[serde_as(deserialize_as = "Text")] String),
     #[schemars(description = "A value never written in code.")]
     #[schemars(extend("x-zirbana" = { "builder": { "name": "secret", "module": "zirbana", "positional": [] } }))]
     Secret,
@@ -361,12 +365,14 @@ pub enum Setting {
 
 // --- [PROCESSES]
 
+#[serde_as]
 #[derive(Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[schemars(description = "A process of an app, as its writer departs from a run of its base's entry with no port, which restarts whenever it exits.")]
 #[serde(default, deny_unknown_fields)]
 pub struct Process {
     #[schemars(description = "Arguments it runs, the first a program or a file of app code inside the built app: its base's entry unless stated.")]
     #[schemars(with = "Option<Vec<String>>", length(min = 1))]
+    #[serde_as(deserialize_as = "Option<Text>")]
     pub entry: Option<Command> = None,
     #[schemars(description = "Port it listens on, which a route reaches: none unless stated, so no route reaches it.")]
     pub port: Option<NonZero<u16>> = None,
@@ -460,15 +466,17 @@ pub(crate) fn broken(apps: &[App]) -> impl Iterator<Item = Refusal> {
             Source::Base(base) | Source::Files(Files { folder: _, from: Some(base) }) => Some(base),
             Source::Files(Files { folder: _, from: None }) | Source::Image(_) => None,
         };
-        let env = built.into_iter().flat_map(|base| match base {
+        let env = built.map(|base| match base {
             Base::Node(Package { folder: _, build: _, cache: _, env })
             | Base::Python(Package { folder: _, build: _, cache: _, env })
             | Base::Dotnet(Dotnet { project: _, build: _, cache: _, env })
             | Base::Rust(Crate { folder: _, bin: _, build: _, cache: _, env }) => env,
         });
-        let unbuilt = env.filter_map(move |(name, setting)| match app.settings.get(setting) {
-            None => Some(Refusal::Unresolved { subject: variable_named(name.clone()), names: owner(setting), within: Box::new(thing()) }),
-            Some(Setting::Secret) => Some(Refusal::Unhonored { subject: variable_named(name.clone()), field: Field::Env(setting.clone()), by: By::Secret }),
+        let argued = env.into_iter().flat_map(|stated| [SOURCE, SOURCE_DATE_EPOCH].into_iter().filter_map(move |name| stated.get_key_value(name)));
+        let argued = argued.map(move |(name, setting)| Refusal::Duplicate { subject: variable_named(name.as_ref().to_owned()), by: nebts![Subject::Backend, owner(setting)] });
+        let unbuilt = env.into_iter().flatten().filter_map(move |(name, setting)| match app.settings.get(setting) {
+            None => Some(Refusal::Unresolved { subject: variable_named(name.as_ref().to_owned()), names: owner(setting), within: Box::new(thing()) }),
+            Some(Setting::Secret) => Some(Refusal::Unhonored { subject: variable_named(name.as_ref().to_owned()), field: Field::Env(setting.clone()), by: By::Secret }),
             Some(Setting::Plain(_)) => None,
         });
         let databases = app.needs.iter().filter(|(_, request)| matches!(request, Request::Postgres(_))).map(|(key, _)| key).collect::<BTreeSet<_>>();
@@ -486,7 +494,7 @@ pub(crate) fn broken(apps: &[App]) -> impl Iterator<Item = Refusal> {
             | Request::Stream(_)
             | Request::Identity(_) => None,
         });
-        shared.chain(both).chain(cased).chain(unbuilt).chain(homed)
+        shared.chain(both).chain(cased).chain(argued).chain(unbuilt).chain(homed)
     });
     let queues = apps.iter().flat_map(|app| {
         app.needs.iter().filter_map(move |(key, request)| {

@@ -14,18 +14,18 @@ use rand::rngs::SysRng;
 use russh::keys::{Algorithm, PrivateKey, PublicKey, load_secret_key};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use zirbana_document::Ssh;
-use zirbana_drivers::docker::guest::LIMA;
-use zirbana_drivers::docker::{DriverError, dialed};
-use zirbana_drivers::fetch::{Packed, Unfetched, installed as fetched};
+use zirbana_document::{Ssh, UserName};
+use zirbana_drivers::DriverError;
+use zirbana_drivers::docker::dialed;
+use zirbana_drivers::docker::guest::prepared;
 use zirbana_drivers::machine::{converged, held};
-use zirbana_drivers::ssh::{Machine, MachineError, Ran, connected, ran};
-use zirbana_drivers::supervisor::{JobError, On, changed, contents, found, observed, observed_status, placed, same, timed};
+use zirbana_drivers::ssh::{Machine, connected, succeeded};
+use zirbana_drivers::supervisor::{Observed, On, changed, contents, found, observed, observed_status, placed, same, timed};
 use zirbana_planner::PlanError;
 use zirbana_planner::docker::access::RELEASE;
 use zirbana_planner::docker::guest::file;
-use zirbana_planner::folder::{Own, kept};
-use zirbana_planner::machine::{Login, Step, baseline};
+use zirbana_planner::folder::{Own, Subfolder, kept};
+use zirbana_planner::machine::{Docker, Login, Step, baseline};
 use zirbana_planner::plan::{Install, installed};
 use zirbana_planner::supervisor::{Act, Change, Status, folder, located, path, planned, prefixed, tend, timer};
 use zirbana_types::{Host, Name, Os, Refusal, Scope, Size};
@@ -42,14 +42,10 @@ enum Untried {
     Unset { name: &'static str, source: VarError },
     #[error("the owned machine needs {steps:?} of its baseline, which this case leaves to its owner")]
     Owned { steps: Vec<Step> },
-    #[error("`{command}` exited {status} on the machine: {err}")]
-    Exited { command: String, status: u32, err: String },
     #[error("`limactl` exited {status}: {err}")]
     Lima { status: ExitStatus, err: String },
     #[error("the guest holds no address on `lima0`")]
     Unaddressed,
-    #[error(transparent)]
-    Fetch(#[from] Unfetched),
     #[error(transparent)]
     Json(#[from] serde_path_to_error::Error<serde_json::Error>),
     #[error(transparent)]
@@ -59,11 +55,9 @@ enum Untried {
     #[error(transparent)]
     SshKey(#[from] russh::keys::ssh_key::Error),
     #[error(transparent)]
-    Machine(#[from] MachineError),
-    #[error(transparent)]
     Driver(#[from] DriverError),
-    #[error(transparent)]
-    Job(#[from] JobError),
+    #[error("drivers failed: {0:?}")]
+    Drivers(NEVec<DriverError>),
     #[error(transparent)]
     Docker(#[from] bollard::errors::Error),
     #[error("refused: {0:?}")]
@@ -78,10 +72,11 @@ impl From<PlanError> for Untried {
     fn from(value: PlanError) -> Self { Self::Plan(Box::new(value)) }
 }
 
-async fn printed(machine: &Machine, command: &str) -> Result<String, Untried> {
-    let Ran { out, err, status } = ran(machine, command, &b""[..]).await?;
-    (status == 0).then(|| String::from_utf8_lossy(&out).trim_end().to_owned()).ok_or_else(|| Untried::Exited { command: command.to_owned(), status, err: String::from_utf8_lossy(&err).into_owned() })
+impl From<NEVec<DriverError>> for Untried {
+    fn from(value: NEVec<DriverError>) -> Self { Self::Drivers(value) }
 }
+
+async fn printed(machine: &Machine, command: &str) -> Result<String, Untried> { Ok(String::from_utf8_lossy(&succeeded(machine, command.as_bytes(), b"").await?).trim_end().to_owned()) }
 
 async fn installed_and_edited(machine: &Machine, engine: &Path) -> Result<(), Untried> {
     let (on, home) = (On::Machine(machine), Path::new(ROOT));
@@ -89,13 +84,13 @@ async fn installed_and_edited(machine: &Machine, engine: &Path) -> Result<(), Un
     let install = async || -> Result<Install, Untried> {
         let differs = !same(on, engine, &copy).await?;
         let held = contents(on, wanted.keys().map(PathBuf::as_path)).await?;
-        Ok(installed(VERSION, differs, Scope::System, name.clone(), wanted.clone(), &held, timed(on, Os::Linux, Scope::System, &name).await?))
+        Ok(installed(VERSION, differs, Scope::System, name.clone(), wanted.clone(), &held, timed(on, Scope::System, &name).await?))
     };
     let installing = async |planned: &Install| -> Result<(), Untried> {
         if planned.differs {
-            placed(on, true, Some(&(copy.clone(), engine.to_owned()))).await?;
+            placed(on, Scope::System, &(copy.clone(), engine.to_owned())).await?;
         }
-        Ok(changed(on, Os::Linux, home, &planned.timer).await?)
+        Ok(changed(on, home, &planned.timer).await?)
     };
     let first = install().await?;
     assert_eq!(first, Install { version: VERSION.to_owned(), differs: true, timer: change(&name, Act::Load(wanted.clone())) }, "a first plan writes the copy and loads the timer");
@@ -121,8 +116,8 @@ struct Stand(TempDir);
 impl Stand {
     fn limactl<I>(&self, arguments: I) -> Command
     where I: IntoIterator<Item: AsRef<OsStr>> {
-        let mut command = Command::new(self.0.path().join("bin/limactl"));
-        command.args(arguments).env("LIMA_HOME", self.0.path().join("lima")).env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin").stdin(Stdio::null());
+        let mut command = Command::new(kept(Scope::User, self.0.path(), Own::Limactl));
+        command.args(arguments).env("LIMA_HOME", kept(Scope::User, self.0.path(), Own::In(Subfolder::Lima))).env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin").stdin(Stdio::null());
         command
     }
 
@@ -141,7 +136,8 @@ impl Stand {
 
 impl Drop for Stand {
     fn drop(&mut self) {
-        let deleted = fs_err::exists(self.0.path().join("bin/limactl")).map_err(Untried::from).and_then(|fetched| if fetched { self.ran(["delete", "--force", GUEST]).map(drop) } else { Ok(()) });
+        let deleted =
+            fs_err::exists(kept(Scope::User, self.0.path(), Own::Limactl)).map_err(Untried::from).and_then(|fetched| if fetched { self.ran(["delete", "--force", GUEST]).map(drop) } else { Ok(()) });
         assert!(thread::panicking() || deleted.is_ok(), "the case deletes {GUEST}: {deleted:?}");
     }
 }
@@ -151,14 +147,12 @@ struct Guest {
     base: String,
 }
 
-#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn on_a_stand_in_one_path_brings_a_bare_machine_to_its_baseline_and_its_daemons_and_sweep_run_there() -> Result<(), Untried> {
     let engine = tokio::task::spawn_blocking(|| musl("zirbana", &["--package", "zirbana-cli"])).await.unwrap_or_else(|failed| panic::resume_unwind(failed.into_panic()))?;
     let stand = Stand(tempfile::Builder::new().prefix("zirbana-trial-s6-").tempdir_in("/tmp")?);
     let logged = |step: &str| writeln!(io::stdout(), "{step}");
-    let (url, sha256) = LIMA;
-    fetched(url, sha256, &stand.0.path().join("bin/limactl"), Packed::Whole { member: "./bin/limactl", root: stand.0.path() }).await?;
+    prepared(stand.0.path()).await.map_err(Untried::Drivers)?;
     let sized = zirbana_document::Docker { cpus: NonZero::new(2), memory: NonZero::new(2 << 30).map(Size), start: None };
     let guest = file(&sized, NonZero::<usize>::MIN, NonZero::<u64>::MIN, "");
     let Guest { base } = serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(&guest))?;
@@ -181,21 +175,30 @@ async fn on_a_stand_in_one_path_brings_a_bare_machine_to_its_baseline_and_its_da
     let host = Host::try_new(address.ok_or(Untried::Unaddressed)?)?;
     let user = stand.shell(&["id", "-un"])?;
     let host_key = PublicKey::from_openssh(&stand.shell(&["cat", "/etc/ssh/ssh_host_ed25519_key.pub"])?)?;
-    let key = Arc::new(load_secret_key(stand.0.path().join("lima/_config/user"), None)?);
+    let key = Arc::new(load_secret_key(kept(Scope::User, stand.0.path(), Own::In(Subfolder::Lima)).join("_config/user"), None)?);
     stand.shell(&["sh", "-c", r#"sudo install -D -m 0600 "$HOME/.ssh/authorized_keys" /root/.ssh/authorized_keys"#])?;
-    let reach = async |login: &str| connected(&Ssh { host: host.clone(), user: Some(login.to_owned()) }, Arc::clone(&key), host_key.clone()).await;
+    let reach = async |login: &str| -> Result<Machine, Untried> { Ok(connected(&Ssh { host: host.clone(), user: Some(login.parse::<UserName>()?) }, Arc::clone(&key), host_key.clone()).await?) };
 
     let root = reach("root").await?;
     let bare = held(&root).await?;
-    assert_eq!((bare.docker.as_deref(), bare.login), (None, Login::Root), "the stand-in holds no Docker, and root logs in");
+    assert_eq!((&bare.docker, bare.login), (&None, Login::Root), "the stand-in holds no Docker, and root logs in");
     let steps = baseline(&bare);
     assert_eq!(steps.first(), Some(&Step::Docker), "Docker first, and root joins no group");
     assert!(!steps.contains(&Step::Group), "root reaches Docker's socket with no group: {steps:?}");
     let root = converged(root, &steps).await?;
     logged("baseline converged as root")?;
     let now = held(&root).await?;
-    assert_eq!((now.docker.clone(), now.git), (Some(RELEASE.to_string()), true), "Docker at the pin and Git found");
     assert_eq!(baseline(&now), vec![], "a second plan of the baseline as root has nothing to do");
+    let pinned = Docker { release: RELEASE.to_string(), running: true };
+    assert_eq!((now.docker, now.git), (Some(pinned.clone()), true), "Docker at the pin, its daemon running, and Git found");
+    printed(&root, "systemctl stop docker.service").await?;
+    assert_eq!(baseline(&held(&root).await?), vec![], "an idle daemon its socket still starts needs no start");
+    printed(&root, "systemctl stop docker.socket docker.service").await?;
+    let stopped = held(&root).await?;
+    assert_eq!(stopped.docker, Some(Docker { running: false, ..pinned.clone() }), "a stopped daemon keeps its release");
+    assert_eq!(baseline(&stopped), vec![Step::Start], "a stopped daemon at the pin is started, never installed again");
+    let root = converged(root, &[Step::Start]).await?;
+    assert_eq!(held(&root).await?.docker, Some(pinned), "the start leaves the daemon running at the pin");
 
     let machine = reach(&user).await?;
     assert_eq!(baseline(&held(&machine).await?), vec![Step::Group], "the user joins `docker` where root's converge left nothing else");
@@ -225,10 +228,10 @@ async fn on_a_stand_in_one_path_brings_a_bare_machine_to_its_baseline_and_its_da
         let stated = daemons(Os::Linux, backend, rows)?;
         let programs = found(on, path(Os::Linux), &stated).await?;
         let wanted = located(stated, &programs).map_err(Untried::Refused)?;
-        let (held, loaded) = observed(on, Os::Linux, &home, &named, &local, &wanted).await?;
-        let plan = planned(Os::Linux, &prefixed(&named, &local), &home, None, &wanted, &held, &loaded)?;
+        let Observed { held, loaded, nofile } = observed(on, &home, &named, &local, &wanted).await?;
+        let plan = planned(Os::Linux, &prefixed(&named, &local), &home, nofile, &wanted, &held, &loaded)?;
         for change in &plan {
-            changed(on, Os::Linux, &home, change).await?;
+            changed(on, &home, change).await?;
         }
         let word = |act: &Act| match act {
             Act::Load(_) => "Load",
@@ -247,7 +250,7 @@ async fn on_a_stand_in_one_path_brings_a_bare_machine_to_its_baseline_and_its_da
     let plan = |acts: [&str; 2]| vec![(napper.clone(), Scope::User, acts[0].to_owned()), (web.clone(), Scope::System, acts[1].to_owned())];
     assert_eq!(applied(&rows).await?, plan(["Load", "Load"]), "a first plan loads both, each once its probe passed");
     for (daemon, scope) in [(&napper, Scope::User), (&web, Scope::System)] {
-        assert_matches!(observed_status(on, Os::Linux, scope, daemon).await?, Status::Running { pid: _ }, "{daemon} runs");
+        assert_matches!(observed_status(on, scope, daemon).await?, Status::Running { pid: _ }, "{daemon} runs");
     }
     let unit = printed(&machine, &format!("cat /etc/systemd/system/{web}.service")).await?;
     assert!(unit.contains("ExecStart=:/usr/bin/python3 -m http.server --bind ::1 8765"), "the program as the machine holds it from `/`: {unit}");
@@ -256,6 +259,12 @@ async fn on_a_stand_in_one_path_brings_a_bare_machine_to_its_baseline_and_its_da
     assert_eq!(applied(&rows).await?, plan(["Unchanged", "Reload"]), "a hand edit of a daemon's unit is seen and reloaded");
     assert_eq!(applied(&json!([])).await?, plan(["Remove", "Remove"]), "units no row wants are removed");
     assert_eq!(printed(&machine, &format!("ls /etc/systemd/system {}/.config/systemd/user | grep -c '^zirbana.{backend}' || true", home.display())).await?, "0", "their files are gone");
+
+    printed(&root, "useradd -m zirbana-trial-plain && install -D -m 0600 -o zirbana-trial-plain /root/.ssh/authorized_keys /home/zirbana-trial-plain/.ssh/authorized_keys").await?;
+    let unraised = reach("zirbana-trial-plain").await?;
+    let system = daemons(Os::Linux, backend, &json!([{ "id": "daemon:web", "command": ["python3"], "scope": "system" }]))?;
+    let refused = found(On::Machine(&unraised), path(Os::Linux), &system).await;
+    assert_matches!(&refused, Err(DriverError::Failed { command: _, output }) if output.status.code() == Some(1), "a login `sudo -n` refuses fails its search, never reads its program as absent");
     Ok(())
 }
 
@@ -280,7 +289,7 @@ async fn on_an_owned_machine_the_baseline_is_read_and_the_engines_own_install_is
     let name = tend(Scope::System, Path::new(ROOT));
     let removal = change(&name, Act::Remove(timer(Os::Linux, Scope::System, Path::new(ROOT), VERSION)?.into_keys().collect()));
     let removed = async {
-        changed(On::Machine(&machine), Os::Linux, Path::new(ROOT), &removal).await?;
+        changed(On::Machine(&machine), Path::new(ROOT), &removal).await?;
         printed(&machine, "sudo -n rm -rf /var/lib/zirbana").await
     };
     let removed = removed.await;

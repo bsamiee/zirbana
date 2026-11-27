@@ -2,7 +2,9 @@
 
 use core::num::NonZero;
 use core::{assert_matches, iter};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::{io, thread};
@@ -12,7 +14,7 @@ use serde_json::json;
 use tempfile::TempDir;
 use zirbana_document::Daemon;
 use zirbana_planner::folder::{Own, kept};
-use zirbana_planner::supervisor::{Status, files, prefixed, status};
+use zirbana_planner::supervisor::{Status, files, prefixed, status, tend, timer};
 use zirbana_resolver::Keep;
 use zirbana_types::{Name, Os, Scope};
 
@@ -123,5 +125,43 @@ fn a_job_kept_on_failure_restarts_after_a_signal_or_a_code_and_never_after_succe
     let ran = awaited(20, counted, |ran| *ran > 1)?;
     let reading = awaited(5, || listed(false, &label), |status| !matches!(status, Status::Running { pid: _ }))?;
     assert_eq!((ran.min(2), reading), (runs, last), "{label} running `{script}` ran {ran} times by its log, and `launchctl list` printed its last end");
+    Ok(())
+}
+
+#[rstest]
+#[case::the_console_user_s_login_session("gui")]
+#[case::a_user_with_no_login_session_at_the_console("user")]
+fn the_timer_runs_its_copy_and_once_its_engine_folder_is_gone_removes_itself_at_its_next_start(#[case] domain: &str) -> io::Result<()> {
+    const VERSION: &str = env!("CARGO_PKG_VERSION");
+    let here = here()?;
+    let home = here.own.path();
+    let (label, target) = (tend(Scope::User, home), format!("{domain}/{}", here.uid));
+    let rendered = timer(Os::Macos, Scope::User, home, VERSION).map_err(io::Error::other)?;
+    let [(file, bytes)] = <[_; 1]>::try_from(rendered.into_iter().collect::<Vec<_>>()).map_err(|files| io::Error::other(format!("one property list, not {files:?}")))?;
+    let (copy, said) = (kept(Scope::User, home, Own::Engine { version: VERSION }), home.join("said"));
+    for folder in [copy.parent(), file.parent()] {
+        fs_err::create_dir_all(folder.ok_or(io::ErrorKind::NotFound)?)?;
+    }
+    fs_err::write(&copy, format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", said.display()))?;
+    fs_err::set_permissions(&copy, Permissions::from_mode(0o755))?;
+    fs_err::write(&file, bytes)?;
+    let _guard = Loaded { target: format!("{target}/{label}"), root: false, files: vec![file.clone()], folders: Vec::new() };
+    succeeded(run(false, "launchctl", [OsStr::new("bootstrap"), OsStr::new(&target), file.as_os_str()])?)?;
+    let fired = || succeeded(run(false, "launchctl", ["kickstart", &format!("{target}/{label}")])?);
+    fired()?;
+    let read = || fs_err::read_to_string(&said).or_else(|error| if error.kind() == io::ErrorKind::NotFound { Ok(String::new()) } else { Err(error) });
+    let printed = awaited(10, read, |text| !text.is_empty())?;
+    fs_err::remove_dir_all(kept(Scope::User, home, Own::Folder))?;
+    fired()?;
+    let printing = || Ok(run(false, "launchctl", ["print", &format!("{target}/{label}")])?.status.code());
+    let loaded = awaited(10, printing, |code| *code != Some(0))?;
+    let mut left = fs_err::read_dir(home)?.map(|entry| entry.map(|entry| entry.file_name())).collect::<io::Result<Vec<_>>>()?;
+    left.sort();
+    assert_eq!(printed, format!("tend\n--home\n{}\n", home.display()), "with its copy present {label} in {target} runs it as `tend --home <home>`");
+    assert_eq!(
+        (loaded, fs_err::exists(&file)?, left),
+        (Some(113), false, ["Library", "said"].map(OsString::from).to_vec()),
+        "with its engine folder gone one start of {label} in {target} leaves no loaded job, no list, and no folder launchd made for its log"
+    );
     Ok(())
 }

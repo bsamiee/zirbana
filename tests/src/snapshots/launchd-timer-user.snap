@@ -19,6 +19,14 @@ expression: text
 	<integer>1</integer>
 	<key>ProgramArguments</key>
 	<array>
+		<string>/bin/sh</string>
+		<string>-c</string>
+		<string>test -e "$5" || { rm -f "$1" "$2"; rmdir "$3" "$4"; exec launchctl remove "$0"; }; shift 4; exec "$@"</string>
+		<string>zirbana.tend.785167436a92</string>
+		<string>/Users/dev/Library/LaunchAgents/zirbana.tend.785167436a92.plist</string>
+		<string>/Users/dev/.zirbana/logs/zirbana.tend.785167436a92.log</string>
+		<string>/Users/dev/.zirbana/logs</string>
+		<string>/Users/dev/.zirbana</string>
 		<string>/Users/dev/.zirbana/engine/1.4.2/zirbana</string>
 		<string>tend</string>
 		<string>--home</string>

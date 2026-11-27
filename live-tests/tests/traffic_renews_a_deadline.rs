@@ -9,15 +9,17 @@ use jiff::{Timestamp, ToSpan as _};
 use nonempty_collections::NEVec;
 use tokio::process::Command;
 use zirbana_document::{Document, DocumentError, decoded};
-use zirbana_drivers::docker::deadline::renewed;
-use zirbana_drivers::docker::{DriverError, changed, daemon, digest, observed, reached};
+use zirbana_drivers::DriverError;
+use zirbana_drivers::docker::sweep::renewed;
+use zirbana_drivers::docker::{changed, daemon, observed, reached};
+use zirbana_drivers::registry::read;
 use zirbana_executor::applied;
 use zirbana_planner::PlanError;
 use zirbana_planner::docker::deadline::Record;
-use zirbana_planner::docker::{planned, project, wanted};
+use zirbana_planner::docker::{images, planned, project, wanted};
 use zirbana_planner::folder::{Own, kept};
 use zirbana_resolver::resolved;
-use zirbana_types::{Os, Refusal, Scope};
+use zirbana_types::{AuthConfig, Os, Refusal, Scope};
 
 use crate::support::socket;
 
@@ -31,8 +33,8 @@ enum Unrenewed {
     Time(#[from] jiff::Error),
     #[error(transparent)]
     Plan(#[from] PlanError),
-    #[error("apply failed: {0:?}")]
-    Applied(NEVec<DriverError>),
+    #[error("drivers failed: {0:?}")]
+    Drivers(NEVec<DriverError>),
     #[error(transparent)]
     Driver(#[from] DriverError),
     #[error(transparent)]
@@ -45,6 +47,8 @@ enum Unrenewed {
     Record(#[from] serde_path_to_error::Error<serde_json::Error>),
     #[error(transparent)]
     Io(#[from] io::Error),
+    #[error("`images` gave no image of `{0}`")]
+    Imageless(oci_spec::distribution::Reference),
 }
 
 #[tokio::test]
@@ -67,12 +71,18 @@ async fn traffic_past_the_floor_renews_the_deadline_of_an_expiring_container_and
             target_os = "macos" => Os::Macos,
             _ => Os::Linux,
         };
-        let ((held, networks, listed, volumes), gateway) = (observed(&docker, &document.backend).await?, daemon(&docker).await?.gateway);
-        let pulled = digest(&docker, BASE).await?;
+        let ((held, networks, listed, volumes), gateway) =
+            (observed(&docker, &document.backend, const { NonZero::new(1).unwrap() }).await.map_err(Unrenewed::Drivers)?, daemon(&docker).await?.gateway);
         let containers = resolved(document, system).map_err(Unrenewed::Resolved)?.containers;
-        let wanted = containers.iter().map(|container| Ok(wanted(&project(&document.backend), container, gateway, &pulled, now, &held, &BTreeMap::new())?)).collect::<Result<Vec<_>, Unrenewed>>()?;
+        let pulls = read(containers.iter().map(|container| &container.image), &AuthConfig::default(), NonZero::<usize>::MIN).await.map_err(Unrenewed::Drivers)?;
+        let answered = images(pulls.iter().map(|(reference, pull)| (*reference, pull)), Ok(&AuthConfig::default()))?;
+        let wanting = containers.iter().map(|container| {
+            let image = answered.get(&container.image).ok_or_else(|| Unrenewed::Imageless(container.image.clone()))?;
+            Ok::<_, Unrenewed>(wanted(&project(&document.backend), container, gateway, image, now, &held, &BTreeMap::new())?)
+        });
+        let wanted = wanting.collect::<Result<Vec<_>, _>>()?;
         let steps = planned(&project(&document.backend), &wanted, &[], &held, &networks, &listed, &volumes)?;
-        applied(|change| changed(&docker, change), const { NonZero::new(1).unwrap() }, steps).await.map_err(Unrenewed::Applied)
+        applied(|change| changed(&docker, change), const { NonZero::new(1).unwrap() }, steps).await.map_err(Unrenewed::Drivers)
     };
     let labelled = async || {
         let labels = docker.inspect_container(NAME, None).await?.config.and_then(|config| config.labels).unwrap_or_default();
@@ -107,15 +117,15 @@ async fn traffic_past_the_floor_renews_the_deadline_of_an_expiring_container_and
         let made = labelled().await?;
         apply(&local(r#""EXTRA":"1""#)?, created.checked_add(10.minutes())?).await?;
         let relabelled = labelled().await?;
-        let (_, _, listed, _) = observed(&docker, &local("")?.backend).await?;
+        let (_, _, listed, _) = observed(&docker, &local("")?.backend, const { NonZero::new(1).unwrap() }).await.map_err(Unrenewed::Drivers)?;
         let container = listed.into_iter().find(|held| held.names.iter().flatten().any(|name| name == &format!("/{NAME}"))).ok_or(Unrenewed::Unlisted)?;
         let file = kept(Scope::User, home.path(), Own::Deadline { id: container.id.as_deref().ok_or(Unrenewed::Unlisted)? });
-        let first = renewed(&docker, &file, &container, created.checked_add(20.minutes())?).await?;
+        let first = renewed(&docker, &file, &container, created.checked_add(20.minutes())?).await.map_err(Unrenewed::Drivers)?;
         pinged("24", "1400").await?;
-        let past = renewed(&docker, &file, &container, created.checked_add(30.minutes())?).await?;
+        let past = renewed(&docker, &file, &container, created.checked_add(30.minutes())?).await.map_err(Unrenewed::Drivers)?;
         let past_file = recorded(&file).await?;
         pinged("1", "56").await?;
-        let below = renewed(&docker, &file, &container, created.checked_add(40.minutes())?).await?;
+        let below = renewed(&docker, &file, &container, created.checked_add(40.minutes())?).await.map_err(Unrenewed::Drivers)?;
         Ok::<_, Unrenewed>((made, relabelled, first, past, past_file, below, recorded(&file).await?))
     })
     .await;

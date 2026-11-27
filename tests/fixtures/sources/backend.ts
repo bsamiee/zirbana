@@ -13,6 +13,6 @@ export default backend('studio', {
             settings: { tileSize },
         }),
         app('docs', files('dist', node('./apps/docs', { build: ['pnpm', 'run', 'docs'], cache: ['.astro'], env: { SITE_URL: siteUrl } })), { settings: { siteUrl } }),
-        app('legacy', image('<registry>/legacy@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08')),
+        app('legacy', image('ghcr.io/studio/legacy@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08')),
     ],
 });

@@ -13,7 +13,7 @@ use zirbana_planner::{Held, Holder, PlanError};
 use zirbana_resolver::Keep;
 use zirbana_types::{Duration, Kind, Name, Os, Ready, Refusal, Rule, Signal, Stop, Subject, TcpProbe};
 
-use crate::docker::{BRIDGE, Failure, PIN, PROJECT, holding, labels, logs, owned, row, search};
+use crate::docker::{BRIDGE, Failure, IMAGE, PIN, PROJECT, holding, labels, logs, owned, row, search};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -115,12 +115,12 @@ fn each_unit_reaches_docker_under_its_alias_with_its_kept_port_its_stop_and_its_
     let uploads = iter::chain(kept("cache-pooler"), [("zirbana.uploads".to_owned(), "1a4cad76502b602e1b896ef65aca6ff89741f8ea0dba4e6525bbd366a6b267a1".to_owned())]).collect();
     let files = vec![Upload { path: "/etc/pooler/users.txt", uid: 70, gid: 71, bytes: b"ab".to_vec().into() }];
     let want = vec![
-        Wanted { name: "zirbana.tools.local.cache".to_owned(), body: hashed(served, kept("cache"))?, started: true, helper: None, routes: valkey.routes.clone(), uploads: Vec::new() },
-        Wanted { name: "zirbana.tools.local.cache-pooler".to_owned(), body: hashed(pooled, uploads)?, started: true, helper: None, routes: valkey.routes.clone(), uploads: files },
+        Wanted { name: "zirbana.tools.local.cache".to_owned(), body: hashed(served, kept("cache"))?, started: true, gate: None, routes: valkey.routes.clone(), uploads: Vec::new() },
+        Wanted { name: "zirbana.tools.local.cache-pooler".to_owned(), body: hashed(pooled, uploads)?, started: true, gate: None, routes: valkey.routes.clone(), uploads: files },
     ];
     let units = parted("cache", nev![server(), pooler()], &[(SERVED, 49155), (POOLED, 49156)], &[])?;
-    let probed = units.iter().map(|unit| unit.helper.as_ref().and_then(|helper| helper.host_config.as_ref()?.network_mode.clone())).collect::<Vec<_>>();
-    assert_eq!(units.iter().map(|unit| Wanted { helper: None, ..unit.clone() }).collect::<Vec<_>>(), want, "the units of `cache`");
+    let probed = units.iter().map(|unit| unit.gate.as_ref()?.helper.as_ref()?.host_config.as_ref()?.network_mode.clone()).collect::<Vec<_>>();
+    assert_eq!(units.iter().map(|unit| Wanted { gate: None, ..unit.clone() }).collect::<Vec<_>>(), want, "the units of `cache`");
     assert_eq!(probed, [Some("container:zirbana.tools.local.cache".to_owned()), Some("container:zirbana.tools.local.cache-pooler".to_owned())], "each unit's probe in its own namespace");
     Ok(())
 }
@@ -172,8 +172,8 @@ fn parts_start_unit_by_unit_once_every_container_and_first_unit_is_ready() -> Re
             body: VolumeCreateRequest { labels: Some(labels([("zirbana.project", PROJECT), ("zirbana.name", identity.as_str())])), ..VolumeCreateRequest::default() },
         }
     };
-    let pulls = [("<image>", "sha256:5f1d3c9a2b7e4f60a8c1d2e3f405162738495a6b7c8d9e0f1a2b3c4d5e6f7081"), (PIN, "sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93")]
-        .map(|(name, digest)| Change::Pull(Image { name: name.to_owned(), digest: digest.to_owned(), routes: nev![Route::Registry(name.to_owned())] }));
+    let pulls = [(IMAGE, "sha256:5f1d3c9a2b7e4f60a8c1d2e3f405162738495a6b7c8d9e0f1a2b3c4d5e6f7081"), (PIN, "sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93")]
+        .map(|(name, digest)| Change::Pull(Image { name: name.to_owned(), digest: digest.to_owned(), routes: nev![Route::Registry { reference: name.to_owned(), signer: None }] }));
     let [first, helper] = pulls;
     let want = Steps {
         prepared: vec![first, Change::Pull(valkey), helper, volume("cache"), volume("queue")],
@@ -190,7 +190,11 @@ fn part_volume_is_kept_where_its_project_holds_it_and_refuses_the_plan_where_ano
     let cache = Machine { units: parted("cache", nev![server()], &[(SERVED, 49155)], &[])? };
     let held = |pairs: HashMap<String, String>| Volume { name: "zirbana.tools.local.cache".to_owned(), labels: pairs, ..Volume::default() };
     let own = held(labels([("zirbana.project", PROJECT), ("zirbana.name", "container:cache")]));
-    let helper = Image { name: PIN.to_owned(), digest: "sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93".to_owned(), routes: nev![Route::Registry(PIN.to_owned())] };
+    let helper = Image {
+        name: PIN.to_owned(),
+        digest: "sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93".to_owned(),
+        routes: nev![Route::Registry { reference: PIN.to_owned(), signer: None }],
+    };
     let pulls = vec![Change::Pull(image(Member::Valkey, &daemon())?), Change::Pull(helper)];
     assert_eq!(planned(PROJECT, &[], slice::from_ref(&cache), &[], &[owned()], &[], &[own])?.prepared, pulls, "the volume its project holds takes no create");
     let want = nev![Held { name: "zirbana.tools.local.cache".to_owned(), holder: Holder::Volume }];

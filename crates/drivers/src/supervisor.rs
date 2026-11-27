@@ -1,605 +1,448 @@
+use core::iter;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use core::num::{NonZero, ParseIntError};
-use core::pin::pin;
+use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::fs::Permissions;
-use std::io::{self, IsTerminal as _, Write as _};
+use std::fs::{Metadata, Permissions};
+use std::io::{self, IsTerminal as _};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Output, Stdio};
 
-use futures::future::{self, Either};
+use futures::{StreamExt as _, future, stream};
+use gix::config::tree::Core;
 use hmac_sha256::Hash;
-use http_body_util::Empty;
-use hyper::body::Bytes;
-use hyper::client::conn::http1;
-use hyper::header::HOST;
-use hyper::{Request, StatusCode};
-use hyper_util::rt::TokioIo;
+use http::header::HOST;
+use http::{Request, StatusCode};
+use nonempty_collections::NEVec;
 use rustix::fs::Access;
 use rustix::io::Errno;
-use tempfile::NamedTempFile;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
+use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpStream;
 use tokio::process::Command;
+use tokio::task;
 use tokio::time::error::Elapsed;
 use tokio::time::{self, Instant, MissedTickBehavior};
+use tokio_util::either::Either;
 use zirbana_document::{Binary, Daemon, Program};
-use zirbana_planner::PlanError;
 use zirbana_planner::folder::{Own, Subfolder, kept};
-use zirbana_planner::supervisor::{Act, Change, Status, disabled, folder, path, prefixed, status, uploaded};
-use zirbana_types::{ExecProbe, Http, HttpPath, HttpProbe, Name, Os, Ready, Scope, Stop, TcpProbe};
+use zirbana_planner::supervisor::{Change, OWN, Status, folder, path, prefixed, uploaded};
+use zirbana_planner::tend::{Held, ROTATED, Snapshot, Trim};
+use zirbana_store::written;
+use zirbana_types::{ExecProbe, Http, HttpPath, HttpProbe, Name, Os, Ready, Refusal, Scope, TcpProbe};
 
-use crate::ssh::{self, Machine, MachineError, Ran};
+use crate::ssh::{self, Machine, Ran};
+use crate::{Call, DriverError, fetch};
 
-#[derive(Debug, thiserror::Error)]
-pub enum JobError {
-    #[error("`{command}` could not run")]
-    Run { command: String, source: io::Error },
-    #[error(transparent)]
-    File(io::Error),
-    #[error("`{command}` exited {}: {}{}", output.status, String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr))]
-    Failed { command: String, output: Output },
-    #[error(transparent)]
-    Status(Box<PlanError>),
-    #[error(transparent)]
-    Machine(#[from] MachineError),
-    #[error("daemon `{name}` did not pass its probe within {within} s")]
-    Unready { name: String, within: i64, source: Missed },
-}
-
-impl From<PlanError> for JobError {
-    fn from(value: PlanError) -> Self { Self::Status(Box::new(value)) }
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum Missed {
-    #[error("its port {port} answered {status}")]
-    Answered { port: NonZero<u16>, status: StatusCode },
-    #[error("its port {port} gave no answer")]
-    Unanswered { port: NonZero<u16>, source: io::Error },
-    #[error(transparent)]
-    Command(Box<JobError>),
-}
+// --- [MODELS] --------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
 pub enum On<'machine> {
-    Here,
+    Here(Os),
     Machine(&'machine Machine),
 }
 
-pub async fn answered(on: On<'_>, os: Os, scope: Scope, name: &str, ready: &Ready) -> Result<(), JobError> {
+#[derive(Debug)]
+pub struct Observed {
+    pub held: BTreeMap<PathBuf, Vec<u8>>,
+    pub loaded: BTreeMap<(String, Scope), Status>,
+    pub nofile: Option<u64>,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub async fn answered(on: On<'_>, scope: Scope, name: &str, ready: &Ready) -> Result<(), DriverError> {
     const TRY: Duration = Duration::from_secs(1);
-    async fn reached(on: On<'_>, port: NonZero<u16>, path: Option<&HttpPath>) -> Result<(), Missed> {
-        let unanswered = |source| Missed::Unanswered { port, source };
+    async fn reached(on: On<'_>, port: NonZero<u16>, path: Option<&HttpPath>, within: Duration) -> Result<(), DriverError> {
+        let call = || Call::Probe { port };
         let [v4, v6] = [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)].map(|address| SocketAddr::new(address, port.get()));
         let tried = async {
-            match on {
-                On::Here => {
-                    let stream = TcpStream::connect(&[v4, v6][..]).await.map_err(unanswered)?;
-                    let at = stream.peer_addr().map_err(unanswered)?;
-                    exchanged(stream, at, port, path).await
+            let (stream, at) = match on {
+                On::Here(_) => {
+                    let stream = TcpStream::connect(&[v4, v6][..]).await.map_err(|source| DriverError::Connect { call: call(), source })?;
+                    let at = stream.peer_addr().map_err(|source| DriverError::Connect { call: call(), source })?;
+                    (Either::Left(stream), at)
                 }
                 On::Machine(machine) => {
                     let opened = match ssh::direct(machine, v4).await {
                         Err(russh::Error::ChannelOpenFailure(_)) => ssh::direct(machine, v6).await.map(|stream| (stream, v6)),
                         opened => opened.map(|stream| (stream, v4)),
                     };
-                    let (stream, at) = opened.map_err(|source| unanswered(io::Error::other(source)))?;
-                    exchanged(stream, at, port, path).await
+                    let (stream, at) = opened.map_err(|source| DriverError::Channel { call: call(), source: Box::new(source) })?;
+                    (Either::Right(stream), at)
                 }
-            }
+            };
+            let Some(path) = path else { return Ok::<_, DriverError>(()) };
+            let request = Request::get(path.as_ref()).header(HOST, at.to_string()).body(String::new()).map_err(|source| DriverError::Request { call: call(), source })?;
+            let answer = fetch::exchanged(stream, &call(), request).await?;
+            (answer.status() < StatusCode::BAD_REQUEST).ok_or_else(|| DriverError::Answered { call: call(), status: answer.status(), body: String::from_utf8_lossy(answer.body()).into_owned() })
         };
-        match time::timeout(TRY, tried).await {
-            Ok(tried) => tried,
-            Err(Elapsed { .. }) => Err(unanswered(io::ErrorKind::TimedOut.into())),
-        }
-    }
-    async fn exchanged<S>(stream: S, at: SocketAddr, port: NonZero<u16>, path: Option<&HttpPath>) -> Result<(), Missed>
-    where S: AsyncRead + AsyncWrite + Unpin + Send + 'static {
-        let failed = |source: hyper::Error| Missed::Unanswered { port, source: io::Error::other(source) };
-        let Some(path) = path else { return Ok(()) };
-        let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await.map_err(failed)?;
-        let request = Request::get(path.as_ref()).header(HOST, at.to_string()).body(Empty::<Bytes>::new()).map_err(|source| Missed::Unanswered { port, source: io::Error::other(source) })?;
-        let answer = match future::select(pin!(sender.send_request(request)), pin!(connection)).await {
-            Either::Left((answer, _)) => answer,
-            Either::Right((closed, answer)) => answer.await.map_err(|unanswered| closed.err().unwrap_or(unanswered)),
-        };
-        let status = answer.map_err(failed)?.status();
-        if status.as_u16() < 400 { Ok(()) } else { Err(Missed::Answered { port, status }) }
+        time::timeout(within, tried).await.map_err(|Elapsed { .. }| DriverError::Stalled { call: call(), within }).flatten()
     }
     let within = match ready {
-        Ready::Tcp(TcpProbe { tcp: _, within }) | Ready::Http(HttpProbe { http: _, within }) | Ready::Exec(ExecProbe { exec: _, within }) => *within,
+        Ready::Tcp(TcpProbe { tcp: _, within }) | Ready::Http(HttpProbe { http: _, within }) | Ready::Exec(ExecProbe { exec: _, within }) => Duration::from(*within),
         Ready::Notify => return Ok(()),
     };
-    let ends = Instant::now() + Duration::from(within);
+    let ends = Instant::now() + within;
     let mut ticks = time::interval(TRY);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         ticks.tick().await;
-        let missed = match ready {
-            Ready::Tcp(TcpProbe { tcp, within: _ }) => reached(on, *tcp, None).await,
-            Ready::Http(HttpProbe { http: Http { port: Some(port), path }, within: _ }) => reached(on, *port, Some(path)).await,
+        let left = ends.saturating_duration_since(Instant::now()).max(TRY);
+        let tried = match ready {
+            Ready::Tcp(TcpProbe { tcp, within: _ }) => reached(on, *tcp, None, left).await,
+            Ready::Http(HttpProbe { http: Http { port: Some(port), path }, within: _ }) => reached(on, *port, Some(path), left).await,
             Ready::Exec(ExecProbe { exec, within: _ }) => {
-                let mut command = command(on, scope == Scope::System, "env");
-                command.arg(format!("PATH={}", path(os))).args(exec.iter());
-                let spoken = spoken(&command);
-                let failed = |failed| Err(Missed::Command(Box::new(failed)));
-                match time::timeout_at(ends.max(Instant::now() + TRY), ran(on, &mut command, None)).await {
-                    Ok(Ok((_, output))) if output.status.success() => Ok(()),
-                    Ok(Ok((command, output))) => failed(JobError::Failed { command, output }),
-                    Ok(Err(unrun)) => failed(unrun),
-                    Err(Elapsed { .. }) => failed(JobError::Run { command: spoken, source: io::ErrorKind::TimedOut.into() }),
-                }
+                let mut probe = command(on, scope, "env");
+                probe.arg(format!("PATH={}", path(os(on)))).args(exec.iter());
+                let std = probe.as_std();
+                let stalled = DriverError::Stalled { call: Call::Command { command: ssh::spoken(iter::chain([std.get_program()], std.get_args())).display().to_string() }, within: left };
+                time::timeout(left, ran(on, &mut probe, &[])).await.map_err(|Elapsed { .. }| stalled).flatten().and_then(succeeded).map(drop)
             }
             Ready::Http(HttpProbe { http: Http { port: None, path: _ }, within: _ }) | Ready::Notify => Ok(()),
         };
-        match missed {
-            Ok(()) => return Ok(()),
-            Err(missed) if Instant::now() >= ends => return Err(JobError::Unready { name: name.to_owned(), within: within.seconds(), source: missed }),
-            Err(Missed::Answered { port: _, status: _ } | Missed::Unanswered { port: _, source: _ } | Missed::Command(_)) => {}
+        let Err(last) = tried else { return Ok(()) };
+        if Instant::now() >= ends {
+            return Err(DriverError::Missed { name: name.to_owned(), within, source: Box::new(last) });
         }
     }
 }
 
-pub async fn observed<K>(
-    on: On<'_>,
-    os: Os,
-    home: &Path,
-    backend: &Name,
-    environment: &Name,
-    wanted: &[Daemon<K, Scope>],
-) -> Result<(BTreeMap<PathBuf, Vec<u8>>, BTreeMap<(String, Scope), Status>), JobError> {
+pub async fn observed<K>(on: On<'_>, home: &Path, backend: &Name, environment: &Name, wanted: &[Daemon<K, Scope>]) -> Result<Observed, DriverError> {
     let prefix = prefixed(backend, environment);
-    let mut held = BTreeMap::new();
-    for place in [Scope::User, Scope::System].into_iter().flat_map(|scope| [folder(os, scope, home), kept(scope, home, Own::In(Subfolder::Daemons))]) {
-        held.append(&mut named(on, &place, &prefix).await?);
+    let mut filed = BTreeMap::new();
+    for place in [Scope::User, Scope::System].into_iter().flat_map(|scope| [folder(os(on), scope, home), kept(scope, home, Own::In(Subfolder::Daemons))]) {
+        filed.append(&mut named(on, &place, &prefix).await?);
     }
-    let mut loaded = BTreeMap::new();
-    for scope in [Scope::User, Scope::System] {
-        let read = match (os, scope) {
-            (Os::Macos, Scope::User) => true,
-            (Os::Macos, Scope::System) => held.keys().any(|path| !path.starts_with(home)) || wanted.iter().any(|daemon| daemon.scope == Scope::System),
-            (Os::Linux, Scope::User | Scope::System) => managed(on, scope).await?,
-        };
-        if !read {
-            continue;
-        }
-        let listing = match os {
-            Os::Macos => ran(on, command(on, scope == Scope::System, "launchctl").arg("list"), None).await?,
-            Os::Linux => ran(on, systemctl(on, scope).args(["list-units", "--type=service", "--all", "--plain", "--no-legend", "--full", &format!("{prefix}*")]), None).await?,
-        };
-        let listed = String::from_utf8_lossy(&succeeded(listing)?.stdout)
-            .lines()
-            .filter_map(|line| line.split_whitespace().find(|word| word.starts_with(&prefix)))
-            .map(|name| name.strip_suffix(".service").unwrap_or(name).to_owned())
-            .collect::<BTreeSet<_>>();
-        let mine = folder(os, scope, home);
-        let units = match os {
-            Os::Linux => held.keys().filter_map(|path| path.strip_prefix(&mine).ok()?.to_str()?.strip_suffix(".service").map(str::to_owned)).collect(),
-            Os::Macos => BTreeSet::new(),
-        };
-        for name in listed.union(&units) {
-            let (exit, output) = reading(on, os, scope, name).await?;
-            if listed.contains(name) {
-                loaded.insert((name.clone(), scope), status(os, name, exit, &output)?);
-            }
-            let drop_ins = output.lines().filter_map(|line| line.strip_prefix("DropInPaths=")).flat_map(str::split_whitespace);
-            if output.lines().any(|line| line == "NeedDaemonReload=yes") || drop_ins.map(Path::new).any(|path| path.starts_with(&mine)) {
-                held.remove(&mine.join(format!("{name}.service")));
-            }
-        }
-    }
+    let Observed { mut held, loaded, nofile } = match on {
+        On::Here(Os::Macos) => launchd::observed(&prefix, filed).await?,
+        On::Here(Os::Linux) | On::Machine(_) => systemd::observed(on, home, &prefix, filed).await?,
+    };
+    let mut stale = BTreeSet::new();
     for daemon in wanted {
         if let Some((copy, source)) = uploaded(&prefix, daemon, home)
             && !same(on, &source, &copy).await?
         {
-            let carried = |path: &PathBuf| path.file_name().and_then(OsStr::to_str).and_then(|file| file.strip_prefix(&prefix)?.split_once('.')).map(|(word, _)| Name::try_new(word));
-            held.retain(|path, _| !carried(path).is_some_and(|name| name.is_ok_and(|name| name == daemon.id.name)));
+            stale.insert(&daemon.id.name);
         }
     }
-    Ok((held, loaded))
+    let owner = |path: &Path| path.file_name()?.to_str()?.strip_prefix(&prefix)?.split_once('.').map(|(word, _)| Name::try_new(word));
+    held.retain(|path, _| match owner(path) {
+        Some(Ok(name)) => !stale.contains(&name),
+        Some(Err(
+            Refusal::Value { rule: _, found: _ }
+            | Refusal::Duplicate { subject: _, by: _ }
+            | Refusal::Unresolved { subject: _, names: _, within: _ }
+            | Refusal::Unhonored { subject: _, field: _, by: _ }
+            | Refusal::Cycle { daemon: _ },
+        ))
+        | None => true,
+    });
+    Ok(Observed { held, loaded, nofile })
 }
 
-pub async fn observed_status(on: On<'_>, os: Os, scope: Scope, name: &str) -> Result<Status, JobError> {
-    let (exit, output) = reading(on, os, scope, name).await?;
-    Ok(status(os, name, exit, &output)?)
-}
-
-pub async fn timed(on: On<'_>, os: Os, scope: Scope, name: &str) -> Result<Option<bool>, JobError> {
-    match os {
-        Os::Macos => Ok(Some(observed_status(on, os, scope, name).await? != Status::Unloaded)),
-        Os::Linux if !managed(on, scope).await? => Ok(None),
-        Os::Linux => {
-            let (command, output) = ran(on, systemctl(on, scope).args(["is-active", "--quiet", &format!("{name}.timer")]), None).await?;
-            match output.status.code() {
-                Some(0) => Ok(Some(true)),
-                Some(3 | 4) => Ok(Some(false)),
-                _ => Err(JobError::Failed { command, output }),
-            }
-        }
+pub async fn observed_status(on: On<'_>, scope: Scope, name: &str) -> Result<Status, DriverError> {
+    match on {
+        On::Here(Os::Macos) => launchd::status(scope, name).await,
+        On::Here(Os::Linux) | On::Machine(_) => systemd::status(on, scope, name).await,
     }
 }
 
-pub async fn found<K>(on: On<'_>, folders: &str, daemons: &[Daemon<K, Scope>]) -> Result<BTreeMap<(Scope, String), String>, JobError> {
-    async fn searched(bare: BTreeSet<(Scope, String)>, folders: String) -> Result<BTreeMap<(Scope, String), String>, JobError> {
-        let searched = tokio::task::spawn_blocking(move || {
-            let runs = |scope, file: &str| match (scope, fs_err::metadata(file)) {
-                (Scope::User | Scope::System, Ok(held)) if !held.is_file() => Ok(false),
-                (Scope::User, Ok(_)) => match rustix::fs::access(file, Access::EXEC_OK) {
-                    Ok(()) => Ok(true),
-                    Err(Errno::ACCESS) => Ok(false),
-                    Err(error) => Err(io::Error::from(error)),
-                },
-                (Scope::System, Ok(held)) => Ok(held.mode() & 0o111 != 0),
-                (Scope::User | Scope::System, Err(absent)) if matches!(absent.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory | io::ErrorKind::PermissionDenied) => Ok(false),
-                (Scope::User | Scope::System, Err(error)) => Err(error),
-            };
-            let mut found = BTreeMap::new();
-            for (scope, program) in bare {
-                let mut files = folders.split(':').map(|folder| format!("{folder}/{program}"));
-                let file = files.find_map(|file| runs(scope, &file).map(|ran| ran.then_some(file)).transpose()).transpose()?;
-                found.extend(file.map(|file| ((scope, program), file)));
-            }
-            Ok(found)
-        });
-        searched.await.map_err(io::Error::from).flatten().map_err(JobError::File)
+pub async fn timed(on: On<'_>, scope: Scope, name: &str) -> Result<Option<bool>, DriverError> {
+    match on {
+        On::Here(Os::Macos) => match launchd::status(scope, name).await? {
+            Status::Unloaded => Ok(Some(false)),
+            Status::Running { pid: _ } | Status::Exited { code: _ } | Status::Signalled { signal: _ } => Ok(Some(true)),
+        },
+        On::Here(Os::Linux) | On::Machine(_) => systemd::timed(on, scope, name).await,
     }
+}
+
+pub async fn found<K>(on: On<'_>, folders: &str, daemons: &[Daemon<K, Scope>]) -> Result<BTreeMap<(Scope, String), String>, DriverError> {
+    const SEARCH: &str = r#"program=$1; shift; for folder do test -f "$folder/$program" && test -x "$folder/$program" && { printf %s "$folder/$program"; exit 0; }; done; exit 3"#;
     let bare = daemons.iter().filter_map(|daemon| match (&daemon.command.program, &daemon.binary) {
         (Program::Bare(program), Binary::Present) => Some((daemon.scope, program.clone())),
         (Program::Bare(_), Binary::File(_)) | (Program::Absolute(_), Binary::Present | Binary::File(_)) => None,
     });
     let bare = bare.collect::<BTreeSet<_>>();
-    let On::Machine(_) = on else { return searched(bare, folders.to_owned()).await };
-    let script = r#"program=$1; shift; for folder do test -f "$folder/$program" && test -x "$folder/$program" && { printf %s "$folder/$program"; exit 0; }; done; exit 1"#;
+    let On::Machine(_) = on else {
+        let folders = folders.to_owned();
+        let searched = task::spawn_blocking(move || {
+            let runs = |scope: Scope, file: &str| match (scope, fs_err::metadata(file), rustix::fs::access(file, Access::EXEC_OK)) {
+                (Scope::User | Scope::System, Ok(held), _) if !held.is_file() => Ok(false),
+                (Scope::User, Ok(_), Ok(())) => Ok(true),
+                (Scope::User, Ok(_), Err(Errno::ACCESS)) => Ok(false),
+                (Scope::User, Ok(_), Err(refused)) => Err(io::Error::from(refused)),
+                (Scope::System, Ok(held), _) => Ok(held.mode() & 0o111 != 0),
+                (Scope::User | Scope::System, Err(absent), _) if matches!(absent.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory | io::ErrorKind::PermissionDenied) => Ok(false),
+                (Scope::User | Scope::System, Err(failed), _) => Err(failed),
+            };
+            let first =
+                |scope: Scope, program: &str| folders.split(':').map(|folder| format!("{folder}/{program}")).find_map(|file| runs(scope, &file).map(|runnable| runnable.then_some(file)).transpose());
+            bare.into_iter().filter_map(|(scope, program)| first(scope, &program).map(|located| located.map(|path| ((scope, program), path)))).collect::<io::Result<BTreeMap<_, _>>>()
+        });
+        return Ok(searched.await.map_err(io::Error::from)??);
+    };
     let mut found = BTreeMap::new();
     for (scope, program) in bare {
-        let mut search = command(on, scope == Scope::System, "sh");
-        search.args(["-c", script, "sh", &program]).args(folders.split(':'));
-        match ran(on, &mut search, None).await? {
-            (_, output) if output.status.code() == Some(1) => {}
-            searched => drop(found.insert((scope, program), String::from_utf8_lossy(&succeeded(searched)?.stdout).into_owned())),
+        let (command, output) = ran(on, command(on, scope, "sh").args(["-c", SEARCH, "sh", &program]).args(folders.split(':')), &[]).await?;
+        if output.status.code() != Some(3) {
+            found.insert((scope, program), String::from_utf8_lossy(&succeeded((command, output))?.stdout).into_owned());
         }
     }
     Ok(found)
 }
 
-pub async fn changed(on: On<'_>, os: Os, home: &Path, change: &Change) -> Result<(), JobError> {
-    async fn launchd(home: &Path, Change { name, scope, act, upload, ready: _ }: &Change) -> Result<(), JobError> {
-        let root = *scope == Scope::System;
-        let (files, removed) = match act {
-            Act::Load(files) | Act::Reload(files) | Act::Write(files) => (Some(files), None),
-            Act::Remove(removed) => (None, Some(removed)),
-            Act::Unchanged => return Ok(()),
-        };
-        let domain = match scope {
-            Scope::System => "system".to_owned(),
-            Scope::User => {
-                let uid = rustix::process::getuid().as_raw();
-                let console = fs_err::tokio::metadata("/dev/console").await.map_err(JobError::File)?.uid();
-                format!("{}/{uid}", if console == uid { "gui" } else { "user" })
-            }
-        };
-        let target = format!("{domain}/{name}");
-        let job = files.into_iter().flat_map(BTreeMap::keys).chain(removed.into_iter().flatten()).find(|path| path.extension().is_some_and(|extension| extension == "plist"));
-        if let Act::Reload(_) | Act::Remove(_) = act {
-            let seconds = match job {
-                Some(file) => {
-                    let (command, output) = ran(On::Here, command(On::Here, root, "plutil").args(["-extract", "ExitTimeOut", "raw", "-o", "-"]).arg(file), None).await?;
-                    match (output.status.success(), String::from_utf8_lossy(&output.stdout).trim().parse::<u64>()) {
-                        (true, Ok(seconds)) => seconds,
-                        (false, Ok(_) | Err(ParseIntError { .. })) => Stop::within().seconds().unsigned_abs(),
-                        (true, Err(ParseIntError { .. })) => return Err(JobError::Failed { command, output }),
-                    }
-                }
-                None => Stop::within().seconds().unsigned_abs(),
-            };
-            let until = Instant::now() + Duration::from_secs(seconds + 1);
-            loop {
-                let (command, output) = ran(On::Here, command(On::Here, root, "launchctl").args(["bootout", &target]), None).await?;
-                match output.status.code() {
-                    Some(3 | 113) => break,
-                    Some(0 | 36) if Instant::now() < until => time::sleep(Duration::from_millis(100)).await,
-                    _ => return Err(JobError::Failed { command, output }),
-                }
-            }
-        }
-        if let Some(files) = files {
-            placed(On::Here, root, upload.as_ref()).await?;
-            written(On::Here, root, &kept(*scope, home, Own::In(Subfolder::Logs)), files).await?;
-        }
-        if let (Some(file), Act::Load(_) | Act::Reload(_)) = (job, act) {
-            if file.starts_with(folder(Os::Macos, *scope, home))
-                && disabled(&String::from_utf8_lossy(&succeeded(ran(On::Here, command(On::Here, root, "launchctl").args(["print-disabled", &domain]), None).await?)?.stdout), name)
-            {
-                succeeded(ran(On::Here, command(On::Here, root, "launchctl").args(["enable", &target]), None).await?)?;
-            }
-            succeeded(ran(On::Here, command(On::Here, root, "launchctl").args([OsStr::new("bootstrap"), OsStr::new(&domain), file.as_os_str()]), None).await?)?;
-        }
-        if let Some(removed) = removed {
-            succeeded(ran(On::Here, command(On::Here, root, "rm").arg("-rf").args(removed).arg(kept(*scope, home, Own::Uploads { name })), None).await?)?;
-        }
-        Ok(())
-    }
-
-    async fn systemd(on: On<'_>, home: &Path, Change { name, scope, act, upload, ready: _ }: &Change) -> Result<(), JobError> {
-        let root = *scope == Scope::System;
-        let timers = |path: &PathBuf| path.extension().is_some_and(|extension| extension == "timer");
-        let timer = match act {
-            Act::Load(files) | Act::Reload(files) | Act::Write(files) => files.keys().any(timers),
-            Act::Remove(files) => files.iter().any(timers),
-            Act::Unchanged => return Ok(()),
-        };
-        let kind = if timer { "timer" } else { "service" };
-        let unit = format!("{name}.{kind}");
-        let running = match act {
-            Act::Load(_) | Act::Reload(_) => true,
-            Act::Write(_) | Act::Remove(_) | Act::Unchanged => managed(on, *scope).await?,
-        };
-        let steps: &[&[&str]] = match (act, timer) {
-            (Act::Write(_) | Act::Remove(_), _) if !running => &[],
-            (Act::Load(_), false) => &[&["revert", &unit], &["daemon-reload"], &["reenable", &unit], &["restart", &unit]],
-            (Act::Reload(_), false) => &[&["revert", &unit], &["daemon-reload"], &["reenable", &unit], &["reset-failed", &unit], &["restart", &unit]],
-            (Act::Write(_), false) => &[&["revert", &unit], &["daemon-reload"], &["reenable", &unit]],
-            (Act::Remove(_), false) => &[&["stop", &unit]],
-            (Act::Load(_), true) => &[&["daemon-reload"], &["enable", "--now", &unit]],
-            (Act::Reload(_), true) => &[&["daemon-reload"], &["restart", &unit]],
-            (Act::Write(_), true) | (Act::Unchanged, _) => &[],
-            (Act::Remove(_), true) => &[&["disable", "--now", &unit]],
-        };
-        if let Act::Load(files) | Act::Reload(files) | Act::Write(files) = act {
-            placed(on, root, upload.as_ref()).await?;
-            written(on, root, &kept(*scope, home, Own::In(Subfolder::Logs)), files).await?;
-        }
-        for arguments in steps {
-            let (command, output) = ran(on, systemctl(on, *scope).args(*arguments), None).await?;
-            if !(output.status.success() || matches!((*arguments, output.status.code()), (["stop", _], Some(5)))) {
-                return Err(JobError::Failed { command, output });
-            }
-        }
-        let Act::Remove(files) = act else { return Ok(()) };
-        succeeded(ran(on, command(on, root, "rm").arg("-rf").args(files).arg(kept(*scope, home, Own::Uploads { name })), None).await?)?;
-        if !running {
-            return Ok(());
-        }
-        succeeded(ran(on, systemctl(on, *scope).arg("daemon-reload"), None).await?)?;
-        let listed = succeeded(ran(on, systemctl(on, *scope).args(["list-units", &format!("--type={kind}"), "--all", "--plain", "--no-legend", "--full", &unit]), None).await?)?;
-        if listed.stdout.split(u8::is_ascii_whitespace).any(|word| word == unit.as_bytes()) {
-            succeeded(ran(on, systemctl(on, *scope).args(["reset-failed", &unit]), None).await?)?;
-        }
-        Ok(())
-    }
-    match os {
-        Os::Macos => launchd(home, change).await?,
-        Os::Linux => systemd(on, home, change).await?,
+pub async fn changed(on: On<'_>, home: &Path, change: &Change) -> Result<(), DriverError> {
+    match on {
+        On::Here(Os::Macos) => launchd::changed(home, change).await?,
+        On::Here(Os::Linux) | On::Machine(_) => systemd::changed(on, home, change).await?,
     }
     match &change.ready {
-        Some(ready) => answered(on, os, change.scope, &change.name, ready).await,
+        Some(ready) => answered(on, change.scope, &change.name, ready).await,
         None => Ok(()),
     }
 }
 
-pub async fn placed(on: On<'_>, root: bool, upload: Option<&(PathBuf, PathBuf)>) -> Result<(), JobError> {
-    let Some((copy, source)) = upload else { return Ok(()) };
-    match (on, root) {
-        (On::Machine(machine), _) => {
-            let file = fs_err::tokio::File::open(source).await.map_err(JobError::File)?;
-            ssh::written(machine, &text(copy)?, 0o755, root, file).await?;
-            Ok(())
-        }
-        (On::Here, true) => {
-            let script = r#"mkdir -p "${2%/*}" && staged=$(mktemp "${2%/*}/.tmpXXXXXX") && cp "$1" "$staged" && chmod 0755 "$staged" && mv -f "$staged" "$2""#;
-            succeeded(ran(on, command(on, root, "sh").args([OsStr::new("-c"), OsStr::new(script), OsStr::new("sh"), source.as_os_str(), copy.as_os_str()]), None).await?).map(drop)
-        }
-        (On::Here, false) => {
-            let (source, copy) = (source.clone(), copy.clone());
-            let written = tokio::task::spawn_blocking(move || {
-                let place = copy.parent().unwrap_or_else(|| Path::new("."));
-                fs_err::create_dir_all(place)?;
-                let mut staged = NamedTempFile::new_in(place)?;
-                io::copy(&mut fs_err::File::open(&source)?, &mut staged)?;
-                staged.as_file().set_permissions(Permissions::from_mode(0o755))?;
-                staged.persist(&copy).map(drop).map_err(io::Error::from)
-            });
-            written.await.map_err(io::Error::from).flatten().map_err(JobError::File)
-        }
-    }
+pub async fn placed(on: On<'_>, scope: Scope, (copy, source): &(PathBuf, PathBuf)) -> Result<(), DriverError> {
+    let bytes = fs_err::tokio::read(source).await?;
+    wrote(on, scope, copy, Permissions::from_mode(0o755), bytes).await
 }
 
-pub async fn same(on: On<'_>, source: &Path, copy: &Path) -> Result<bool, JobError> {
-    let hashed = async |path: &Path, absent: bool| {
+pub async fn same(on: On<'_>, source: &Path, copy: &Path) -> Result<bool, DriverError> {
+    const HELD: &str = r#"test -e "$1" || exit 3; held=$(sha256sum < "$1") || exit; test "${held%% *}" = "$2" || exit 3"#;
+    let hashed = async |path: &Path| {
         let path = path.to_owned();
-        let read = tokio::task::spawn_blocking(move || {
-            let mut file = match fs_err::File::open(&path) {
-                Err(gone) if absent && gone.kind() == io::ErrorKind::NotFound => return Ok(None),
-                file => file?,
-            };
-            let (mut digest, mut chunk) = (Hash::new(), vec![0; 1 << 16]);
-            loop {
-                match io::Read::read(&mut file, &mut chunk)? {
-                    0 => return Ok(Some(hex::encode(digest.finalize()))),
-                    read => digest.update(chunk.get(..read).unwrap_or_default()),
-                }
-            }
+        let read = task::spawn_blocking(move || match fs_err::read(&path) {
+            Ok(bytes) => Ok(Some(Hash::hash(&bytes))),
+            Err(absent) if absent.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(failed) => Err(failed),
         });
-        read.await.map_err(io::Error::from).flatten().map_err(JobError::File)
+        Ok::<_, DriverError>(read.await.map_err(io::Error::from)??)
     };
-    let wanted = hashed(source, false).await?;
-    let held = match on {
-        On::Here => hashed(copy, true).await?,
-        On::Machine(_) => match ran(on, command(on, true, "sha256sum").arg(copy), None).await? {
-            (_, output) if output.status.success() => output.stdout.split(u8::is_ascii_whitespace).next().map(|digest| String::from_utf8_lossy(digest).into_owned()),
-            (_, _) => None,
-        },
-    };
-    Ok(held.is_some() && held == wanted)
-}
-
-pub async fn contents(on: On<'_>, paths: impl IntoIterator<Item = &Path>) -> Result<BTreeMap<PathBuf, Vec<u8>>, JobError> {
-    let mut held = BTreeMap::new();
-    for path in paths {
-        let bytes = match on {
-            On::Here => match fs_err::tokio::read(path).await {
-                Err(absent) if absent.kind() == io::ErrorKind::NotFound => None,
-                bytes => Some(bytes.map_err(JobError::File)?),
-            },
-            On::Machine(_) =>
-                match ran(on, command(on, true, "sh").args([OsStr::new("-c"), OsStr::new(r#"test -e "$1" || exit 3; exec cat "$1""#), OsStr::new("sh"), path.as_os_str()]), None).await? {
-                    (_, output) if output.status.code() == Some(3) => None,
-                    read => Some(succeeded(read)?.stdout),
-                },
-        };
-        held.extend(bytes.map(|bytes| (path.to_owned(), bytes)));
-    }
-    Ok(held)
-}
-
-async fn named(on: On<'_>, place: &Path, prefix: &str) -> Result<BTreeMap<PathBuf, Vec<u8>>, JobError> {
-    let paths = match on {
-        On::Here => {
-            let mut entries = match fs_err::tokio::read_dir(place).await {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-                entries => entries.map_err(JobError::File)?,
-            };
-            let mut paths = Vec::new();
-            while let Some(entry) = entries.next_entry().await.map_err(JobError::File)? {
-                if entry.file_type().await.map_err(JobError::File)?.is_file() && entry.file_name().to_str().is_some_and(|name| name.starts_with(prefix)) {
-                    paths.push(entry.path());
-                }
-            }
-            paths
-        }
+    let Some(wanted) = hashed(source).await? else { return Ok(false) };
+    match on {
+        On::Here(_) => Ok(hashed(copy).await? == Some(wanted)),
         On::Machine(_) => {
-            let script = r#"test ! -d "$1" || exec find "$1" -mindepth 1 -maxdepth 1 -type f -name "$2*" -print0"#;
-            let found = ran(on, command(on, true, "sh").args([OsStr::new("-c"), OsStr::new(script), OsStr::new("sh"), place.as_os_str(), OsStr::new(prefix)]), None).await?;
-            succeeded(found)?.stdout.split(|byte| *byte == 0).filter(|path| !path.is_empty()).map(|path| PathBuf::from(OsStr::from_bytes(path))).collect()
+            let digest = hex::encode(wanted);
+            let arguments = [OsStr::new("-c"), OsStr::new(HELD), OsStr::new("sh"), copy.as_os_str(), OsStr::new(&digest)];
+            let (command, output) = ran(on, command(on, Scope::System, "sh").args(arguments), &[]).await?;
+            match output.status.code() {
+                Some(3) => Ok(false),
+                Some(_) | None => succeeded((command, output)).map(|_: Output| true),
+            }
         }
-    };
+    }
+}
+
+pub async fn contents(on: On<'_>, paths: impl IntoIterator<Item = &Path>) -> Result<BTreeMap<PathBuf, Vec<u8>>, DriverError> {
+    async fn catted(on: On<'_>, path: &Path) -> Result<Option<Vec<u8>>, DriverError> {
+        const CAT: &str = r#"test -e "$1" || exit 3; exec cat "$1""#;
+        let (command, output) = ran(on, command(on, Scope::System, "sh").args([OsStr::new("-c"), OsStr::new(CAT), OsStr::new("sh"), path.as_os_str()]), &[]).await?;
+        if output.status.code() == Some(3) {
+            return Ok(None);
+        }
+        Ok(Some(succeeded((command, output))?.stdout))
+    }
     let mut held = BTreeMap::new();
     for path in paths {
         let read = match on {
-            On::Here => fs_err::tokio::read(&path).await,
-            On::Machine(_) => Err(io::ErrorKind::PermissionDenied.into()),
+            On::Here(_) => match fs_err::tokio::read(path).await {
+                Ok(bytes) => Some(Some(bytes)),
+                Err(absent) if absent.kind() == io::ErrorKind::NotFound => Some(None),
+                Err(denied) if denied.kind() == io::ErrorKind::PermissionDenied => None,
+                Err(failed) => return Err(failed.into()),
+            },
+            On::Machine(_) => None,
         };
-        let bytes = match read {
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => succeeded(ran(on, command(on, true, "cat").arg(&path), None).await?)?.stdout,
-            bytes => bytes.map_err(JobError::File)?,
+        let answer = match read {
+            Some(local) => local,
+            None => catted(on, path).await?,
         };
-        held.insert(path, bytes);
+        held.extend(answer.map(|bytes| (path.to_owned(), bytes)));
     }
     Ok(held)
 }
 
-async fn written(on: On<'_>, root: bool, logs: &Path, files: &BTreeMap<PathBuf, Vec<u8>>) -> Result<(), JobError> {
-    let mode = |path: &Path| if path.extension().is_some_and(|extension| extension == "service" || extension == "timer") { 0o644 } else { 0o600 };
-    match (on, root) {
-        (On::Machine(machine), _) => {
-            succeeded(ran(on, command(on, root, "install").arg("-d").arg(logs), None).await?)?;
-            for (path, bytes) in files {
-                ssh::written(machine, &text(path)?, mode(path), root, bytes.as_slice()).await?;
-            }
-            Ok(())
+pub async fn held(os: Os, scope: Scope, home: &Path) -> Result<Held, DriverError> {
+    let walked = |config: PathBuf, metadata: Metadata| -> Result<Snapshot, DriverError> {
+        let staging = move || Ok(Snapshot::Staging { modified: metadata.modified()? });
+        if !fs_err::exists(&config)? {
+            return staging();
         }
-        (On::Here, true) => {
-            let script = r#"mkdir -p "${1%/*}" "$3" && umask 077 && staged=$(mktemp "${1%/*}/.tmpXXXXXX") && cat > "$staged" && chmod "$2" "$staged" && mv -f "$staged" "$1""#;
-            for (path, bytes) in files {
-                let octal = format!("{:o}", mode(path));
-                let arguments = [OsStr::new("-c"), OsStr::new(script), OsStr::new("sh"), path.as_os_str(), OsStr::new(&octal), logs.as_os_str()];
-                succeeded(ran(on, command(on, root, "sh").args(arguments), Some(bytes)).await?)?;
-            }
-            Ok(())
-        }
-        (On::Here, false) => {
-            let (logs, files) = (logs.to_owned(), files.clone());
-            let staged = tokio::task::spawn_blocking(move || {
-                fs_err::create_dir_all(&logs)?;
-                files.into_iter().try_for_each(|(path, bytes)| {
-                    let place = path.parent().unwrap_or_else(|| Path::new("/"));
-                    fs_err::create_dir_all(place)?;
-                    let mut staged = NamedTempFile::new_in(place)?;
-                    staged.write_all(&bytes)?;
-                    staged.as_file().set_permissions(Permissions::from_mode(mode(&path)))?;
-                    staged.persist(&path).map(drop).map_err(io::Error::from)
-                })
-            });
-            staged.await.map_err(io::Error::from).flatten().map_err(JobError::File)
-        }
-    }
+        let file = gix::config::File::from_path_no_includes(config, gix::config::Source::Local)?;
+        let Some(worktree) = file.string(&Core::WORKTREE) else { return staging() };
+        Ok(if fs_err::exists(gix::path::from_bstring(worktree)?)? { Snapshot::Standing } else { Snapshot::Gone })
+    };
+    let repositories = entries(&kept(scope, home, Own::In(Subfolder::Snapshots))).await?.into_iter().filter(|(_, metadata)| metadata.is_dir());
+    let repositories = repositories.filter_map(|(path, metadata)| Some((path.file_name()?.to_str()?.to_owned(), path.join("config"), metadata))).collect::<Vec<_>>();
+    let read = task::spawn_blocking(move || repositories.into_iter().map(move |(name, config, metadata)| Ok((name, walked(config, metadata)?))).collect::<Result<BTreeMap<_, _>, DriverError>>());
+    let snapshots = read.await.map_err(io::Error::from)??;
+    let copies = entries(&kept(scope, home, Own::In(Subfolder::Engine)))
+        .await?
+        .into_iter()
+        .filter(|(path, metadata)| metadata.is_dir() && path.file_name().is_some_and(|name| !name.as_bytes().starts_with(b".")));
+    let copies = copies.filter_map(|(path, _)| path.file_name()?.to_str().map(|version| (version.to_owned(), kept(scope, home, Own::Engine { version })))).collect();
+    let mut jobs = named(On::Here(os), &folder(os, scope, home), OWN).await?;
+    jobs.append(&mut named(On::Here(os), &kept(scope, home, Own::In(Subfolder::Daemons)), OWN).await?);
+    let logs = entries(&kept(scope, home, Own::In(Subfolder::Logs))).await?.into_iter().filter(|(_, metadata)| metadata.is_file());
+    let logs = logs.filter_map(|(path, metadata)| Some((path.file_name()?.to_str()?.to_owned(), metadata.len()))).collect();
+    Ok(Held { copies, jobs, logs, snapshots })
 }
 
-async fn managed(on: On<'_>, scope: Scope) -> Result<bool, JobError> {
-    let socket = match (on, scope) {
-        (On::Here | On::Machine(_), Scope::System) => "/run/systemd/system".to_owned(),
-        (On::Here, Scope::User) => runtime().join("systemd/private").display().to_string(),
-        (On::Machine(_), Scope::User) => r#""/run/user/$(id -u)/systemd/private""#.to_owned(),
+pub async fn tidied(scope: Scope, home: &Path, trim: Trim, bound: NonZero<usize>) -> Result<(), NEVec<DriverError>> {
+    let gone = |removal: io::Result<()>| match removal {
+        Err(absent) if absent.kind() == io::ErrorKind::NotFound => Ok(()),
+        removal => Ok::<_, DriverError>(removal?),
     };
+    let Trim { copies, rotated, removed: files, snapshots } = trim;
+    let engines = copies.iter().map(|version| kept(scope, home, Own::In(Subfolder::Engine)).join(version));
+    let folders = iter::chain(engines, snapshots.iter().map(|key| kept(scope, home, Own::Snapshot { key })));
+    let folders = stream::iter(folders).map(async |folder| gone(fs_err::tokio::remove_dir_all(folder).await));
+    let logs = stream::iter(files).map(async |file| gone(fs_err::tokio::remove_file(kept(scope, home, Own::In(Subfolder::Logs)).join(file)).await));
+    let rotations = stream::iter(rotated).map(async |name| {
+        let log = kept(scope, home, Own::Log { name: &name });
+        for number in (1..ROTATED).rev() {
+            gone(fs_err::tokio::rename(log.with_added_extension(number.to_string()), log.with_added_extension((number + 1).to_string())).await)?;
+        }
+        let truncated = task::spawn_blocking(move || {
+            let mut live = fs_err::OpenOptions::new().read(true).write(true).open(&log)?;
+            let mode = live.metadata()?.permissions();
+            written(&log.with_added_extension("1"), mode, &mut live)?;
+            live.set_len(0)
+        });
+        Ok::<_, DriverError>(truncated.await.map_err(io::Error::from)??)
+    });
+    let bounded = bound.get();
+    let tidying = stream::select(folders.buffer_unordered(bounded), stream::select(logs.buffer_unordered(bounded), rotations.buffer_unordered(bounded)));
+    let failed = tidying.filter_map(async |tidied| tidied.err()).collect().await;
+    NEVec::try_from_vec(failed).map_or(Ok(()), Err)
+}
+
+const fn os(on: On<'_>) -> Os {
     match on {
-        On::Here => fs_err::tokio::try_exists(socket).await.map_err(JobError::File),
-        On::Machine(_) => Ok(ran(on, command(on, false, "sh").args(["-c", &format!("test -e {socket}")]), None).await?.1.status.success()),
+        On::Here(os) => os,
+        On::Machine(_) => Os::Linux,
     }
 }
 
-async fn reading(on: On<'_>, os: Os, scope: Scope, name: &str) -> Result<(i32, String), JobError> {
-    let (_, output) = match os {
-        Os::Macos => ran(on, command(on, scope == Scope::System, "launchctl").args(["list", name]), None).await?,
-        Os::Linux => {
-            let properties = ["MainPID", "ExecMainCode", "ExecMainStatus", "NeedDaemonReload", "DropInPaths"].map(|property| format!("--property={property}"));
-            ran(on, systemctl(on, scope).arg("show").args(properties).arg(format!("{name}.service")), None).await?
+async fn named(on: On<'_>, place: &Path, prefix: &str) -> Result<BTreeMap<PathBuf, Vec<u8>>, DriverError> {
+    const FIND: &str = r#"test ! -d "$1" || exec find "$1" -mindepth 1 -maxdepth 1 -type f -name "$2*" -print0"#;
+    let paths = match on {
+        On::Here(_) => {
+            let filed = entries(place).await?.into_iter().filter(|(path, metadata)| metadata.is_file() && path.file_name().is_some_and(|file| file.as_bytes().starts_with(prefix.as_bytes())));
+            filed.map(|(path, _)| path).collect::<Vec<_>>()
+        }
+        On::Machine(_) => {
+            let arguments = [OsStr::new("-c"), OsStr::new(FIND), OsStr::new("sh"), place.as_os_str(), OsStr::new(prefix)];
+            let listed = succeeded(ran(on, command(on, Scope::System, "sh").args(arguments), &[]).await?)?;
+            listed.stdout.split(|byte| *byte == 0).filter(|path| !path.is_empty()).map(|path| PathBuf::from(OsStr::from_bytes(path))).collect()
         }
     };
-    Ok((output.status.code().unwrap_or(-1), String::from_utf8_lossy(&output.stdout).into_owned()))
+    contents(on, paths.iter().map(PathBuf::as_path)).await
 }
 
-fn runtime() -> PathBuf { PathBuf::from(format!("/run/user/{}", rustix::process::getuid().as_raw())) }
+async fn entries(place: &Path) -> Result<Vec<(PathBuf, Metadata)>, DriverError> {
+    let place = place.to_owned();
+    let listed = task::spawn_blocking(move || match fs_err::read_dir(&place) {
+        Err(absent) if absent.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        listing => listing?.map(|read| read.and_then(|entry| Ok((entry.path(), entry.metadata()?)))).collect::<io::Result<Vec<_>>>(),
+    });
+    Ok(listed.await.map_err(io::Error::from)??)
+}
 
-fn command(on: On<'_>, root: bool, program: &str) -> Command {
-    let mut command = Command::new(if root { "sudo" } else { program });
-    if root {
-        if matches!(on, On::Machine(_)) || !io::stdin().is_terminal() {
-            command.arg("-n");
+async fn laid(on: On<'_>, home: &Path, change: &Change, files: &BTreeMap<PathBuf, Vec<u8>>) -> Result<(), DriverError> {
+    let Change { name, scope, act: _, upload, ready: _ } = change;
+    let (service, timer) = (OsStr::new("service"), OsStr::new("timer"));
+    removed(on, *scope, [kept(*scope, home, Own::Uploads { name })]).await?;
+    if let Some(upload) = upload {
+        placed(on, *scope, upload).await?;
+    }
+    succeeded(ran(on, command(on, *scope, "mkdir").arg("-p").arg(kept(*scope, home, Own::In(Subfolder::Logs))), &[]).await?)?;
+    for (path, bytes) in files {
+        let mode = if path.extension().is_some_and(|extension| extension == service || extension == timer) { 0o644 } else { 0o600 };
+        wrote(on, *scope, path, Permissions::from_mode(mode), bytes.clone()).await?;
+    }
+    Ok(())
+}
+
+async fn wrote(on: On<'_>, scope: Scope, path: &Path, mode: Permissions, bytes: Vec<u8>) -> Result<(), DriverError> {
+    let raised = || !rustix::process::geteuid().is_root();
+    match (on, scope) {
+        (On::Machine(machine), Scope::User | Scope::System) => ssh::written(machine, path, &mode, scope, &bytes).await,
+        (On::Here(_), Scope::System) if raised() => {
+            let (octal, size) = (format!("{:o}", mode.mode() & 0o7777), bytes.len().to_string());
+            let arguments = [OsStr::new("-c"), OsStr::new(ssh::STAGED), OsStr::new("sh"), path.as_os_str(), OsStr::new(&octal), OsStr::new(&size)];
+            succeeded(ran(on, command(on, scope, "sh").args(arguments), &bytes).await?).map(drop)
         }
-        command.arg(program);
+        (On::Here(_), Scope::User | Scope::System) => {
+            let path = path.to_owned();
+            Ok(task::spawn_blocking(move || written(&path, mode, bytes.as_slice())).await.map_err(io::Error::from)??)
+        }
     }
-    command
 }
 
-fn systemctl(on: On<'_>, scope: Scope) -> Command {
-    let mut command = command(on, scope == Scope::System, "systemctl");
-    if scope == Scope::User {
-        command.arg("--user").env("XDG_RUNTIME_DIR", runtime());
-    }
-    command
+async fn removed(on: On<'_>, scope: Scope, paths: impl IntoIterator<Item = PathBuf>) -> Result<(), DriverError> {
+    succeeded(ran(on, command(on, scope, "rm").arg("-rf").args(paths), &[]).await?).map(drop)
 }
 
-async fn ran(on: On<'_>, command: &mut Command, input: Option<&[u8]>) -> Result<(String, Output), JobError> {
+fn command(on: On<'_>, scope: Scope, program: &str) -> Command {
+    match (on, scope) {
+        (On::Here(_), Scope::System) if !rustix::process::geteuid().is_root() => {
+            let mut sudo = Command::new("sudo");
+            if !io::stdin().is_terminal() {
+                sudo.arg("-n");
+            }
+            sudo.arg(program);
+            sudo
+        }
+        (On::Machine(_), Scope::System) => {
+            let [shell, raise @ ..] = ssh::RAISED;
+            let mut raised = Command::new(shell);
+            raised.args(raise).arg(program);
+            raised
+        }
+        (On::Here(_) | On::Machine(_), Scope::User) | (On::Here(_), Scope::System) => Command::new(program),
+    }
+}
+
+async fn ran(on: On<'_>, command: &mut Command, input: &[u8]) -> Result<(String, Output), DriverError> {
     let std = command.as_std();
-    let words = || core::iter::once(std.get_program()).chain(std.get_args());
-    let text = spoken(command);
-    let spawn = |source| JobError::Run { command: text.clone(), source };
-    let On::Machine(machine) = on else {
-        command.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
-        let mut child = command.spawn().map_err(spawn)?;
-        if let (Some(bytes), Some(mut stdin)) = (input, child.stdin.take()) {
-            stdin.write_all(bytes).await.map_err(spawn)?;
+    let line = ssh::spoken(iter::chain([std.get_program()], std.get_args()));
+    let text = line.display().to_string();
+    match on {
+        On::Machine(machine) => {
+            let Ran { out, err, status } = ssh::ran(machine, line.as_encoded_bytes(), input).await?;
+            let [code, ..] = status.min(u32::from(u8::MAX)).to_le_bytes();
+            Ok((text, Output { status: ExitStatus::from_raw(i32::from(code) << 8), stdout: out, stderr: err }))
         }
-        let output = child.wait_with_output().await.map_err(spawn)?;
-        return Ok((text, output));
-    };
-    let unicode = words().map(|word| word.to_str().ok_or_else(|| spawn(io::Error::new(io::ErrorKind::InvalidInput, "a word sent to a machine is no UTF-8")))).collect::<Result<Vec<_>, _>>()?;
-    let line = shlex::try_join(unicode).map_err(MachineError::from)?;
-    let Ran { out, err, status } = ssh::ran(machine, &line, input.unwrap_or_default()).await?;
-    let [code, ..] = status.min(u32::from(u8::MAX)).to_le_bytes();
-    Ok((text, Output { status: ExitStatus::from_raw(i32::from(code) << 8), stdout: out, stderr: err }))
+        On::Here(_) => {
+            let unrun = |source| DriverError::Unrun { command: text.clone(), source };
+            let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn().map_err(unrun)?;
+            let mut stdin = child.stdin.take();
+            let feeding = async move {
+                match &mut stdin {
+                    Some(pipe) => pipe.write_all(input).await,
+                    None => Ok(()),
+                }
+            };
+            let (fed, output) = future::join(feeding, child.wait_with_output()).await;
+            let output = output.map_err(unrun)?;
+            match fed {
+                Err(closed) if closed.kind() == io::ErrorKind::BrokenPipe => {}
+                sent => sent.map_err(unrun)?,
+            }
+            Ok((text, output))
+        }
+    }
 }
 
-fn spoken(command: &Command) -> String { command.as_std().get_args().fold(command.as_std().get_program().display().to_string(), |line, word| format!("{line} {}", word.display())) }
+fn succeeded((command, output): (String, Output)) -> Result<Output, DriverError> { if output.status.success() { Ok(output) } else { Err(DriverError::Failed { command, output }) } }
 
-fn text(path: &Path) -> Result<String, JobError> {
-    path.to_str().map(str::to_owned).ok_or_else(|| JobError::File(io::Error::new(io::ErrorKind::InvalidInput, "a path of a machine's file is no UTF-8")))
-}
+// --- [COMPOSITION] ---------------------------------------------------------------------
 
-fn succeeded((command, output): (String, Output)) -> Result<Output, JobError> { if output.status.success() { Ok(output) } else { Err(JobError::Failed { command, output }) } }
+mod launchd;
+mod systemd;

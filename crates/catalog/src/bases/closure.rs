@@ -74,11 +74,13 @@ where E: From<ClosureError> {
     }
 }
 
-pub fn reading(evaluation: &Evaluation<'_>) -> Result<String, serde_json::Error> {
+#[must_use]
+#[expect(clippy::expect_used, reason = "RFC 8785 bytes of text alone under keys a map holds once: `serde_jcs` refuses only a number it cannot write and a repeated key")]
+pub fn reading(evaluation: &Evaluation<'_>) -> String {
     let Evaluation { image, files, workdir, command } = evaluation;
     let files = files.iter().map(|(path, bytes)| (*path, hex::encode(Hash::hash(bytes)))).collect::<BTreeMap<_, _>>();
     let hashed = serde_json::json!({ "image": image, "files": files, "workdir": workdir, "command": command });
-    serde_jcs::to_vec(&hashed).map(|bytes| hex::encode(Hash::hash(&bytes)))
+    hex::encode(Hash::hash(&serde_jcs::to_vec(&hashed).expect("an evaluation's key over text alone")))
 }
 
 pub(super) fn joined(from: &str, relative: &str) -> Result<String, ClosureError> {

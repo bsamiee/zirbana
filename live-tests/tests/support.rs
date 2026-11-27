@@ -89,7 +89,7 @@ pub(crate) async fn inner<T>(docker: &Docker, name: &str, image: &str, arguments
         let refused = |tried: &io::Result<TcpStream>| future::ready(matches!(tried, Err(refusal) if matches!(refusal.kind(), ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset)));
         time::timeout(Duration::from_secs(30), pin!(tries.skip_while(refused)).next()).await.map_err(io::Error::from)?.ok_or_else(|| io::Error::other("the published port took no connection"))??;
         let folder = tempfile::tempdir()?;
-        let (listener, reached) = (UnixListener::bind(folder.path().join("docker.sock"))?, reached(&folder.path().join("docker.sock"))?);
+        let (listener, reached) = (UnixListener::bind(folder.path().join("docker.sock"))?, reached(&folder.path().join("docker.sock")).map_err(io::Error::other)?);
         let relay = async |mut unix: UnixStream, mut tcp: TcpStream| tokio::io::copy_bidirectional(&mut unix, &mut tcp).await;
         let relayed = async || -> io::Result<()> {
             let mut relays = JoinSet::new();
@@ -125,13 +125,13 @@ pub(crate) fn daemon(system: Os, backend: &str, rows: &Value) -> io::Result<Daem
 }
 
 pub(crate) async fn settled(system: Os, scope: Scope, name: &str, holds: impl Fn(&Status) -> bool) -> io::Result<Status> {
-    let mut last = observed_status(On::Here, system, scope, name).await.map_err(io::Error::other)?;
+    let mut last = observed_status(On::Here(system), scope, name).await.map_err(io::Error::other)?;
     for _ in 0..10 {
         if holds(&last) {
             return Ok(last);
         }
         time::sleep(Duration::from_secs(1)).await;
-        last = observed_status(On::Here, system, scope, name).await.map_err(io::Error::other)?;
+        last = observed_status(On::Here(system), scope, name).await.map_err(io::Error::other)?;
     }
     if holds(&last) { Ok(last) } else { Err(io::Error::new(ErrorKind::TimedOut, format!("{name} under {scope:?} reached no awaited status in ten seconds, last {last:?}"))) }
 }

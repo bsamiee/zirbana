@@ -12,11 +12,11 @@ use serde::de::{self, Error as _, IntoDeserializer as _, MapAccess, SeqAccess, U
 use serde::{Deserialize, Deserializer};
 use serde_with::{DeserializeAs as _, MapPreventDuplicates, serde_as};
 use zirbana_types::{
-    By, Category, Domain, Duration, ExternallyTagged, Field, Host, HttpPath, Id, Key, Kind, Lifetime, Name, Owner, Part, ProcessReference, Refusal, Restart, Row, Secret, Subject, Tagged, Thing,
+    By, Category, Domain, Duration, ExternallyTagged, Field, Host, HttpPath, Id, Key, Kind, Lifetime, Name, Owner, Part, ProcessReference, Refusal, Restart, Row, Secret, Subject, Tagged, Text, Thing,
     Vendor, ZoneId, grouped, repeated,
 };
 
-use crate::{App, Binary, Bucket, Capacity, Container, Daemon, Document, Member, Named, Process, Program, ROOT_KEY, Setting, Zone, duplicates, machine_key, shared, variable};
+use crate::{App, Binary, Bucket, Capacity, Container, Daemon, Document, Member, Named, Process, Program, ROOT_KEY, Setting, UserName, Zone, duplicates, machine_key, shared, variable};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -120,7 +120,7 @@ pub struct Ssh {
     #[schemars(description = "Its IP address or host name.")]
     pub host: Host,
     #[schemars(description = "User it is reached as: `root` unless stated.")]
-    pub user: Option<String> = None,
+    pub user: Option<UserName> = None,
 }
 
 // --- [INSTANCES]
@@ -310,7 +310,7 @@ pub struct Set {
     #[schemars(description = "The app whose settings it sets.")]
     pub app: Id<{ Kind::App }>,
     #[schemars(description = "Text of each plain setting it sets, by the setting's key.")]
-    #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
+    #[serde_as(deserialize_as = "MapPreventDuplicates<_, Text>")]
     #[schemars(with = "BTreeMap<String, String>")]
     pub values: BTreeMap<Key, String>,
 }

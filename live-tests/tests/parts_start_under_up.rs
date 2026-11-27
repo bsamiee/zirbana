@@ -22,7 +22,8 @@ use tokio::net::TcpStream;
 use tokio::process::Command;
 use tokio::time::{self, Instant};
 use zirbana_catalog::{Machine, Member, machine, secrets};
-use zirbana_drivers::docker::{Docker, DriverError, changed, daemon, observed, reached};
+use zirbana_drivers::DriverError;
+use zirbana_drivers::docker::{Docker, changed, daemon, observed, reached};
 use zirbana_executor::applied;
 use zirbana_planner::PlanError;
 use zirbana_planner::docker::{Change, Image, Project, Steps, Wanted, network, part, planned, project, published};
@@ -31,8 +32,8 @@ use zirbana_types::{Category, Generated, Name};
 
 #[derive(Debug, thiserror::Error)]
 enum Unstarted {
-    #[error("apply failed: {0:?}")]
-    Applied(NEVec<DriverError>),
+    #[error("drivers failed: {0:?}")]
+    Drivers(NEVec<DriverError>),
     #[error(transparent)]
     Plan(#[from] PlanError),
     #[error(transparent)]
@@ -85,7 +86,7 @@ async fn twice<T>(case: &Case<'_>, reach: impl AsyncFn(&Case<'_>, &Record, &Mach
 
     async fn plan(case: &Case<'_>) -> Result<(Record, Machine<Wanted>, Steps), Unstarted> {
         let Case { docker, folder, backend, instance, category, member } = case;
-        let (held, networks, listed, volumes) = observed(docker, backend).await?;
+        let (held, networks, listed, volumes) = observed(docker, backend, BOUND).await.map_err(Unstarted::Drivers)?;
         let (names, publishing) = (volumes.iter().map(|volume| volume.name.clone()).collect::<BTreeSet<_>>(), published(&held));
         let (owned, (category, member)) = (instance.clone(), (*category, *member));
         let read = secrets(category, member).ok_or_else(|| io::Error::other("the catalog gives this member no machine form"))?;
@@ -95,7 +96,7 @@ async fn twice<T>(case: &Case<'_>, reach: impl AsyncFn(&Case<'_>, &Record, &Mach
             let secrets = drawn.instances.get(&owned).map(|drew| &drew.secrets).ok_or_else(|| io::Error::other("the store drew no record of the instance"))?;
             let Machine { units } = machine(category, member, &owned, secrets).ok_or_else(|| io::Error::other("the store drew no secret the member reads"))?;
             let ports = units.iter().map(|unit| (&owned, unit.port)).collect::<Vec<_>>();
-            Ok(ported(&drawn, ports, &publishing)?.0)
+            Ok(ported(&drawn, ports, &publishing, &BTreeSet::new())?.0)
         })
         .await?;
         let kept = record.instances.get(instance).ok_or_else(|| io::Error::other("the store kept no record of the instance"))?;
@@ -122,9 +123,9 @@ async fn twice<T>(case: &Case<'_>, reach: impl AsyncFn(&Case<'_>, &Record, &Mach
     }
 
     async fn ended(case: &Case<'_>, record: &Record) -> Result<(), Unstarted> {
-        let (held, _, _, _) = observed(case.docker, &case.backend).await?;
+        let (held, _, _, _) = observed(case.docker, &case.backend, BOUND).await.map_err(Unstarted::Drivers)?;
         for name in held.iter().filter_map(|held| held.name.as_deref()) {
-            Box::pin(changed(case.docker, Change::Remove { name: name.trim_start_matches('/').to_owned() })).await.map_err(Unstarted::Applied)?;
+            Box::pin(changed(case.docker, Change::Remove { name: name.trim_start_matches('/').to_owned() })).await.map_err(Unstarted::Drivers)?;
         }
         for port in record.instances.values().flat_map(|instance| instance.ports.values()) {
             let deadline = Instant::now() + Duration::from_secs(20);
@@ -143,7 +144,7 @@ async fn twice<T>(case: &Case<'_>, reach: impl AsyncFn(&Case<'_>, &Record, &Mach
                 Err(error) => Err(error),
             }
         }
-        let (held, networks, listed, volumes) = observed(docker, backend).await?;
+        let (held, networks, listed, volumes) = observed(docker, backend, BOUND).await.map_err(Unstarted::Drivers)?;
         let forced = || Some(RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() });
         let named = held.iter().filter_map(|container| container.name.clone()).chain(listed.into_iter().flat_map(|listed| listed.names.into_iter().flatten()));
         for name in named {
@@ -163,7 +164,7 @@ async fn twice<T>(case: &Case<'_>, reach: impl AsyncFn(&Case<'_>, &Record, &Mach
     let run = async || {
         let (record, part, steps) = plan(case).await?;
         let planned = acts(&steps);
-        Box::pin(applied(async |change| Box::pin(changed(case.docker, change)).await, BOUND, steps)).await.map_err(Unstarted::Applied)?;
+        Box::pin(applied(async |change| Box::pin(changed(case.docker, change)).await, BOUND, steps)).await.map_err(Unstarted::Drivers)?;
         let answered = reach(case, &record, &part).await?;
         Ok::<_, Unstarted>((planned, record, answered))
     };

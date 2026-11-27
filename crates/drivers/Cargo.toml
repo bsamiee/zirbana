@@ -20,38 +20,42 @@ futures = { workspace = true, features = ["alloc"] }
 gix.workspace = true
 hex.workspace = true
 hmac-sha256.workspace = true
+http.workspace = true
+http-auth.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["http2"] }
 hyper-rustls.workspace = true
 hyper-util = { workspace = true, features = ["client-legacy", "http1"] }
 ignore.workspace = true
+itertools = { workspace = true, features = ["use_std"] }
 jiff.workspace = true
 md-5.workspace = true
 nonempty-collections.workspace = true
+oci-spec.workspace = true
 prost.workspace = true
 quick-xml = { workspace = true, features = ["serialize"] }
 rand = { workspace = true, features = ["sys_rng"] }
 redis.workspace = true
 russh.workspace = true
 rustix.workspace = true
-rusty-s3.workspace = true
+rusty-s3 = { workspace = true, features = ["xml"] }
 secrecy = { workspace = true, features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
-serde_urlencoded.workspace = true
 shlex.workspace = true
 sqlx.workspace = true
 tar.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "process", "rt", "time"] }
-tokio-util = { workspace = true, features = ["io"] }
+tokio-util = { workspace = true, features = ["io", "rt"] }
 tonic.workspace = true
 tonic-prost.workspace = true
 tower-service.workspace = true
 tracing.workspace = true
 url.workspace = true
+validated.workspace = true
 zirbana-catalog.workspace = true
 zirbana-document.workspace = true
 zirbana-planner.workspace = true

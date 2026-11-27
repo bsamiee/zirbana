@@ -77,6 +77,8 @@ fn environment_of_identity_alone_takes_every_default() -> Result<(), Box<dyn cor
 #[case::on_a_whole_machine(r#""place":[{"thing":"bucket","on":@web}]"#, "environments[0].place[0].on")]
 #[case::on_backblaze(r#""place":[{"thing":"bucket","on":"backblaze.b2"}]"#, "environments[0].place[0].on")]
 #[case::target_a_part_other_than_identity(r#""routes":[{"target":"postgres"}]"#, "environments[0].routes[0].target")]
+#[case::set_value_holding_a_nul(r#""settings":[{"app":"app:portfolio","values":{"logLevel":"wa\u0000rn"}}]"#, "environments[0].settings[0].values.logLevel")]
+#[case::ssh_user_holding_a_nul(r#""machines":[{"id":"machine:web","capacity":{"ssh":{"host":"203.0.113.7","user":"de\u0000ploy"}}}]"#, "environments[0].machines[0].capacity.ssh.user")]
 #[case::set_key_repeated(r#""settings":[{"app":"app:portfolio","values":{"logLevel":"warn","logLevel":"error"}}]"#, "environments[0].settings[0].values")]
 fn value_outside_its_shape_is_refused_at_its_path(#[case] fields: &str, #[case] path: &str) { assert_refused_at(&production(fields), decode, path, "refused at decode, at its path"); }
 
@@ -195,7 +197,7 @@ fn secret_setting_whose_variable_is_a_key_of_the_engine_is_refused_naming_both(#
     || Ok(vec![Refusal::Value { rule: Rule::Domain, found: format!("live-{}", "a".repeat(60)) }])
 )]
 fn route_breaking_a_rule_is_refused_by_its_address(#[case] routes: &str, #[case] want: fn() -> Result<Vec<Refusal>, Refusal>) -> Result<(), Refusal> {
-    let fields = format!(r#""containers":[{{"id":"container:search","image":"<image>","port":7700}}],{routes}"#);
+    let fields = format!(r#""containers":[{{"id":"container:search","image":"busybox:1.37.0","port":7700}}],{routes}"#);
     assert_refusals(&production(&fields), checked, &want()?, "a route, named by its zone, its host, and its path");
     Ok(())
 }
@@ -240,8 +242,8 @@ fn scope_breaking_a_rule_is_refused_by_that_scope(#[case] local: Option<&str>, #
 
 #[test]
 fn containers_and_daemons_breaking_their_rules_are_refused_each() -> Result<(), Refusal> {
-    let fields = r#""containers":[{"id":"container:search","image":"<image>"},{"id":"container:search","image":"<other>"},
-            {"id":"container:scratch","image":"<image>","lifetime":"ephemeral","keep":{"restart":"always"}}],
+    let fields = r#""containers":[{"id":"container:search","image":"busybox:1.37.0"},{"id":"container:search","image":"busybox:1.36.1"},
+            {"id":"container:scratch","image":"busybox:1.37.0","lifetime":"ephemeral","keep":{"restart":"always"}}],
         "daemons":[{"id":"daemon:a","command":["a"],"after":["daemon:b","daemon:vpn"]},{"id":"daemon:b","command":["b"],"after":["daemon:c"]},
             {"id":"daemon:c","command":["c"],"after":["daemon:a"]},{"id":"daemon:exporter","command":["exporter"],"binary":{"file":"./bin/node-exporter"}}]"#;
     let cycle = |named: &str| id(&format!("daemon:{named}")).map(|daemon| Refusal::Cycle { daemon });
@@ -263,7 +265,7 @@ fn environments_at_the_edge_of_each_rule_are_kept() {
     let environments = r#"[
         {"id":"environment:production","zone":@com,"machines":[@web,@box],
          "instances":[{"part":"postgres","id":"instance:main"},{"part":"postgres","id":"instance:jobs","serves":["app:portfolio",{"queue":{"name":"uploads","retention":"3d"}}]}],
-         "containers":[{"id":"container:search","image":"<image>","port":7700},{"id":"container:scratch","image":"<image>","lifetime":"ephemeral","keep":{"restart":"never"}}],
+         "containers":[{"id":"container:search","image":"busybox:1.37.0","port":7700},{"id":"container:scratch","image":"busybox:1.37.0","lifetime":"ephemeral","keep":{"restart":"never"}}],
          "daemons":[{"id":"daemon:net","command":["net"]},{"id":"daemon:sync","command":["sync"],"after":["daemon:net"]},
                     {"id":"daemon:exporter","command":["exporter"],"binary":{"file":"./bin/exporter"}}],
          "place":[{"thing":{"app":"app:portfolio","process":"work"},"on":["machine:web","machine:box"],"replicas":3},{"thing":"instance:main","on":"machine:box"},
@@ -273,9 +275,9 @@ fn environments_at_the_edge_of_each_rule_are_kept() {
                    {"target":"identity","subdomain":"login"},{"target":"container:search","subdomain":"auth"}],
          "settings":[{"app":"app:portfolio","values":{"logLevel":"warn"}}]},
         {"id":"environment:staging","zone":@com,"label":"staging","machines":[@far],
-         "containers":[{"id":"container:search","image":"<image>","port":7700}],"daemons":[{"id":"daemon:net","command":["net"]}],
+         "containers":[{"id":"container:search","image":"busybox:1.37.0","port":7700}],"daemons":[{"id":"daemon:net","command":["net"]}],
          "routes":[{"target":{"app":"app:portfolio","process":"web"},"path":"/"},{"target":"identity"},{"target":"container:search","subdomain":"auth"}],
          "settings":[{"app":"app:portfolio","values":{"logLevel":"debug"}}]}
     ]"#;
-    assert_refusals(&backend(Some(r#"{"containers":[{"id":"container:search","image":"<image>"}]}"#), environments), checked, &[], "no rule broken");
+    assert_refusals(&backend(Some(r#"{"containers":[{"id":"container:search","image":"busybox:1.37.0"}]}"#), environments), checked, &[], "no rule broken");
 }

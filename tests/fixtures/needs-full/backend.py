@@ -4,7 +4,7 @@ uploads = queue("uploads")
 
 studio = backend(
     "studio",
-    local={"containers": [container("search", image="<image>")]},
+    local={"containers": [container("search", image="busybox:1.37.0")]},
     apps=[
         app(
             "portfolio",

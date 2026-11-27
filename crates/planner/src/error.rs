@@ -4,8 +4,9 @@ use std::path::PathBuf;
 
 use itertools::Itertools as _;
 use nonempty_collections::NEVec;
+use oci_spec::distribution::Reference;
 use shlex::QuoteError;
-use zirbana_types::{Name, Refusal};
+use zirbana_types::{AuthConfigError, Name, Refusal, Registry};
 
 use crate::docker::access::GROUP;
 
@@ -52,6 +53,11 @@ pub enum PlanError {
     Unbuilt { platform: String },
     #[error("a container's configuration holds a value canonical JSON cannot write, so it has no hash")]
     Hash(#[from] serde_json::Error),
+    #[error(
+        "{}, where the credentials held to sign each do not decode",
+        pulls.iter().format_with(", ", |(reference, host), line| line(&format_args!("image `{reference}` is signed by registry `{host}`")))
+    )]
+    Unsigned { pulls: NEVec<(Reference, Registry)>, source: AuthConfigError },
     #[error("Docker lists `insecure-registries` without `127.0.0.0/8`, so it pulls no image from the tunnelled registry on its loopback: add `127.0.0.0/8` to that list and reload Docker")]
     Untunnelled,
     #[error("the time an expiring container states is refused: {0}")]

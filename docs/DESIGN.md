@@ -242,6 +242,7 @@ Sources, requests, and settings are tagged values under the same rule:
 Times, sizes, and lists:
 - Times are text jiff reads, their friendly form (`'2d'`, `'1h 30m'`) or ISO 8601 (`'PT30S'`), above zero, each day counted as 24 hours
 - Times refuse a month or a year, whose length no count of days fixes, and a time in whole days refuses any other length
+- Times hold whole microseconds, and a part of a microsecond is refused, since PostgreSQL's `interval` and systemd's times hold none
 - Sizes are text bytesize reads, a count of bytes or a number with an SI (`'50 MB'`) or IEC (`'8GiB'`) unit, above zero
 - One crate owns each grammar, and no field has a meaning for zero
 - Empty lists equal lists left out where both mean none
@@ -252,18 +253,19 @@ Times, sizes, and lists:
 
 Each text a document holds meets one rule, refused at decode as `Value` with the rule's words:
 
-| [INDEX] | [RULE]   | [TEXT]                                                                                              |
-| :-----: | :------- | :-------------------------------------------------------------------------------------------------- |
-|  [01]   | Name     | Lowercase letter, then lowercase letters, digits, and inner hyphens, no `--`, 63 characters at most |
-|  [02]   | Domain   | Labels joined by `.`, each a lowercase letter or digit, then a name's characters, 63 each, 253 all  |
-|  [03]   | Host     | IP address, or a domain                                                                             |
-|  [04]   | Key      | ASCII letter, then ASCII letters and digits, no name any language's app file reserves               |
-|  [05]   | Identity | `<kind>:` and a name, other than a name its kind reserves                                           |
-|  [06]   | Zone     | `zone:` and a domain                                                                                |
-|  [07]   | Path     | `/`, then no whitespace and no control character                                                    |
-|  [08]   | Image    | Name, `@sha256:`, and 64 lowercase hexadecimal digits                                               |
-|  [09]   | Program  | Name with no `/`, or a path from `/`                                                                |
-|  [10]   | Folder   | Relative path inside its app's folder with no `..` component                                        |
+| [INDEX] | [RULE]    | [TEXT]                                                                                              |
+| :-----: | :-------- | :-------------------------------------------------------------------------------------------------- |
+|  [01]   | Name      | Lowercase letter, then lowercase letters, digits, and inner hyphens, no `--`, 63 characters at most |
+|  [02]   | Domain    | Labels joined by `.`, each a lowercase letter or digit, then a name's characters, 63 each, 253 all  |
+|  [03]   | Host      | IP address, or a domain                                                                             |
+|  [04]   | Key       | ASCII letter, then ASCII letters and digits, no name any language's app file reserves               |
+|  [05]   | Identity  | `<kind>:` and a name, other than a name its kind reserves                                           |
+|  [06]   | Zone      | `zone:` and a domain                                                                                |
+|  [07]   | Path      | `/`, then no whitespace and no control character                                                    |
+|  [08]   | Image     | Optional registry host, a repository of lowercase components, optional `:<tag>` and `@<digest>`     |
+|  [09]   | Reference | Image, holding `@sha256:` and 64 lowercase hexadecimal digits                                       |
+|  [10]   | Program   | Name with no `/`, or a path from `/`                                                                |
+|  [11]   | Folder    | Relative path inside its app's folder with no `..` component                                        |
 
 - Names a writer chooses become a route's host name, a unit name, and a label, and the name rule is the one each of those accepts
 - Let's Encrypt's Boulder refuses a label with `--` at positions 3 and 4 that is no valid punycode, so a name holds no `--` anywhere
@@ -275,6 +277,8 @@ Each text a document holds meets one rule, refused at decode as `Value` with the
 - Keys whose snake case is a keyword of Python 3.15 or of Rust's 2024 edition, `str`, or `field` are reserved
 - Keys whose upper camel case names a member or a record of C#'s `Resources` are reserved
 - Keys of `processes` are names, since a process becomes a container name
+- Container's `image` meets the image rule and an app's `image(reference)` the reference rule, each read by `oci-spec`'s grammar
+- Each text reaching a command line, a process's arguments or variables, or a path refuses a NUL at decode, since no process argument holds one
 
 ### [02.3]-[IDENTITIES]
 
@@ -1183,7 +1187,7 @@ Each limit is its member's own, measured on owner text:
 
 ### [06.6]-[PROCEDURE]
 
-`planned` and `carried` of `drivers::procedure` are the share procedure, each a `match` over `catalog::Member` that takes the store's record of the instance and calls that member's own `observed` and `created` in `drivers`, with no trait: no crate but `drivers` implements the procedure, and only a driver reaches a server. `planned` observes each share the request wants and each share the record holds, and the planner turns what it observed into steps; `carried` runs the steps in order. A share the server holds and no request wants is retired.
+`planned` and `carried` of `drivers::share` are the share procedure, each a `match` over `catalog::Member` that takes the store's record of the instance and calls that member's own `observed` and `created` in `drivers`, with no trait: no crate but `drivers` implements the procedure, and only a driver reaches a server. `planned` observes each share the request wants and each share the record holds, and the planner turns what it observed into steps; `carried` runs the steps in order. A share the server holds and no request wants is retired.
 
 Each member is reached at the loopback port the record holds for each container port `catalog` states:
 
@@ -1195,6 +1199,8 @@ Each member is reached at the loopback port the record holds for each container 
 
 - Each client runs inside the engine, so a database per test starts no process
 - IAM calls are one HTTP request each, where `weed shell` starts a process for each call
+- Each member looks up every port, admin secret, and share key of the record before its first request to the server
+- Every missing port, secret, and key, and every share a member cannot read, is reported together, each naming the instance
 
 Database shares are observed and made again as follows:
 - `observed` reads each role's presence and `rolcanlogin` from `pg_roles`
@@ -1204,6 +1210,7 @@ Database shares are observed and made again as follows:
 - Role with no `rolcanlogin` whose share is wanted again -> `ALTER ROLE … LOGIN PASSWORD` with its record's password
 - Login that passes -> nothing
 - `Grant` is a step of its own after `CreateDatabase`, run connected to that database, since a grant acts in the database it connects to
+- `Grant` states whether its database takes a structure folder, which decides the runtime role's grants with no comparison of role names
 - `created` carries out each step, so a share the record lacks has its password drawn and then set
 
 Each step answers a fact of PostgreSQL 19.0 and PgBouncer 1.26.1:
@@ -1455,7 +1462,7 @@ Folder:
 - Subfolder holding a `.sql` file is refused at planning, since a hash over the files passed would skip it in silence
 - File whose name ends `.sql` in another case (`a.SQL`) is refused at planning by its name
 - Migration source of sqlx matches `.sql` by bytes and skips every other name, so no SQL file is skipped in silence
-- Files of other names are no SQL and are not read
+- Files of other names are no SQL, and the planner's hash and the driver's read take `.sql` files alone by one rule, so a `README` changes no hash
 
 Fresh database (a development database at its first creation, a fixture template) takes the folder directly:
 - Its files run in one transaction as its migrator, an empty database diffing to the folder itself
@@ -1605,7 +1612,7 @@ Each category's server runs its own settings:
 
 ### [08.3]-[SHARES]
 
-Each share of either category is an ACL user named by its spelling `n`, with key prefix `n:`, and its rules are `on #<sha256 of its password> ~n:* &n:* +@all -@admin -@dangerous +info`, saved by `ACL SAVE`. The driver connects at the instance's loopback port as `default` and reads each user by `ACL GETUSER`: a user is current where the rules read back equal its stated rules exactly, off where it is `off`, and stale otherwise. A wanted user not current is set by `ACL SETUSER <user> reset` followed by its rules, a user no request wants is set `off`, and any change ends with `ACL SAVE`.
+Each share of either category is an ACL user named by its spelling `n`, with key prefix `n:`, and its rules are `on #<sha256 of its password> ~n:* &n:* +@all -@admin -@dangerous +info`, saved by `ACL SAVE`. The driver connects at the instance's loopback port as `default` and reads each user by `ACL GETUSER`: a user is current where the rules read back equal its stated rules exactly, off where it is `off`, and stale otherwise. A wanted user not current is set by `ACL SETUSER <user> reset` followed by its rules, a user no request wants is set `off`, and every carry of the instance ends with `ACL SAVE`, one with no change included.
 
 - Separator `:` keeps `~n:*` from matching another share whose spelling begins with `n`
 - `+@all` less admin and dangerous commands serves transactions and scripts, which a list of `+@read +@write` fails
@@ -1615,9 +1622,11 @@ Each share of either category is an ACL user named by its spelling `n`, with key
 - `INFO` also shows each database's count of keys, and no key name, value, or credential
 - Shares publish and subscribe on channels under their prefix, as `&n:*` grants, which the generated doc comment of `cache` states
 - In Valkey 9.2.0 `#` adds a password beside those a user holds and `reset` alone flushes them, so a user set again keeps no old password
-- `ACL SETUSER` alone is lost when Docker's restart policy restarts the server, so each change ends with `ACL SAVE`
+- `ACL SETUSER` alone is lost when Docker's restart policy restarts the server, and a plan reads users from memory and plans no save
+- Save that failed is made by the next `up` with nothing to change, since every carry ends with one
 - `catalog` writes no share user: `drivers` writes each one after the server's gate
 - Recreates upload the ACL file over the saved one, and the share procedure then makes each user again from the store's record
+- Each call is bounded by 30 seconds, a timeout failing as stalled and a refusal as refused, both naming the whole command (`ACL SETUSER`) and its user
 
 ## [09]-[OBJECT_STORAGE]
 
@@ -1697,6 +1706,7 @@ Observed state maps to calls:
 - Share no request wants -> `UpdateAccessKey` with `Status=Inactive` for each active key
 
 Retiring sets a key's status and never the user's:
+- Each `UpdateAccessKey` step states the status it sets, and one value reads `ListAccessKeys`' `Status` and writes it
 - SeaweedFS 4.55's IAM API on the S3 port serves `SetUserStatus`, `UpdateAccessKey`, `GetUser`, and `ListAccessKeys`
 - `GetUser` returns the name alone, and `ListAccessKeys` reports each key's `Status` and never the `Disabled` that `SetUserStatus` sets
 - Users retired by `SetUserStatus` read as active, and one asked for again is never enabled
@@ -1814,14 +1824,19 @@ Refusals of a home, each naming the queue or the app:
 
 ### [10.3]-[WORK_SCHEMA]
 
-Work schema SQL is one file, `crates/worker/src/postgres.sql`, which the catalog's PostgreSQL form reads with `include_str!` and holds as `WORK`, with `WORK_VERSION` 1. No crate edge joins an engine crate and the worker crate, the published worker crate must hold the file, and the engine and `install` install one text.
+Work schema SQL is one file, `crates/worker/src/postgres.sql`, which the catalog's PostgreSQL form reads with `include_str!` and holds as `WORK`. No crate edge joins an engine crate and the worker crate, the published worker crate must hold the file, and the engine and `install` install one text.
+
+Schema's version is stated once, in `postgres.version` beside that script:
+- Worker's `VERSION` and the catalog's `WORK_VERSION` each `include!` that file, so neither crate restates the number
+- Each installer sets `zirbana.version` to it by `set_config` for the install's transaction, before the script runs
+- Script writes `zirbana.self`'s version from `current_setting('zirbana.version')`, so an installer that sets none fails the install
 
 Engines install it in every PostgreSQL database of every app that names a queue or a stream, and in each stream's database. In a program with no backend, the worker library's `install` installs it, given each home's name, whether it is a stream, and its retention.
 
 Installing a database:
 1. Engines grant the database's mover `CONNECT, CREATE`
 2. Movers run the SQL under an advisory transaction lock, so the mover owns every object
-3. Databases holding another version of the schema are refused by `ShareError::Version`
+3. Databases holding another version of the schema are refused by `DriverError::Version`, naming the version held
 4. Engines revoke `EXECUTE` of `PUBLIC` on the schema's functions
 5. Runtime roles of the database's name take `USAGE` and every right on the schema's tables, sequences, and functions
 6. Each database takes one `zirbana.queue` row per queue and stream its app names, through `zirbana.home` where it is the home
@@ -2971,7 +2986,8 @@ Rented machine runs Debian 13 and is reached as `root`, or as a named user on Az
 
 Owned machines are reached as their stated `user`, `root` where absent:
 - That user holds passwordless sudo, since the baseline writes system units
-- Every root step and every file runs through `sudo -n` on an exec channel, for `root` and a sudo user alike
+- Every root step and every system file runs on an exec channel under `sh -c 'test "$(id -u)" -eq 0 && exec "$@"; exec sudo -n "$@"'`
+- That wrapper runs the step directly for `root` and through `sudo -n` for a sudo user, so a root machine with no `sudo` takes system files
 - Its SSH key sits in the secret store by machine name
 
 Host keys are kept in the store's record of each machine:
@@ -2984,8 +3000,10 @@ Host keys are kept in the store's record of each machine:
 One SSH connection per machine holds everything the engine does there:
 - It holds the baseline, supervisor files, the registry tunnel, the Git endpoint, and each build
 - Docker's API runs through `docker system dial-stdio` on an exec channel per request
-- Each file reaches a machine on an exec channel's standard input, by `install -D -m <mode> /dev/stdin <path>.tmp` and `Channel::eof` after its bytes
-- That file is renamed into place by `mv -f`, each step through `sudo -n` where the file needs root, and `russh-sftp` does not enter
+- Each file reaches a machine on an exec channel's standard input, staged under a `mktemp` name beside its path, with `Channel::eof` after its bytes
+- Staged file whose byte count differs from the count sent, or whose write fails, is removed, and a whole one takes its mode and then its name by `mv -f`
+- Mode sent is the permission bits alone, so a mode read from a local file's metadata holds no file type
+- `russh-sftp` does not enter
 
 ### [16.3]-[BASELINE]
 
@@ -2997,8 +3015,10 @@ Every machine holds a fixed baseline, and nothing else is managed on its host:
 
 Each step of the baseline:
 - Docker Engine is installed by Docker's own convenience script, fetched at a pinned commit with its hash checked, run at the pinned Engine release
+- Deploying computer fetches that script and the machine runs it from standard input, as `sh -s -- --version <release>`, keeping no file of it
 - Kamal, Coolify, Dokploy, and Uncloud install Docker by the same script
 - Docker step runs only where Docker is absent, its release unread, or older than the pin, so a newer Docker stays
+- Docker at or past the pin with neither `docker.service` nor `docker.socket` active is started by `systemctl enable --now docker.service`
 - Users other than `root` join group `docker`, and the engine opens a new SSH connection after it, since a session keeps the groups it began with
 - Git comes from the machine's own `apt-get` or `dnf`, which Docker's script serves, since Docker's builder fetches a build's input with Git
 - Store filesystem's unit attaches its file to a loop device and mounts it before Docker or K3s starts
@@ -3129,12 +3149,13 @@ On a Linux computer with no Docker the engine installs it, as Kamal, Coolify, Do
 - Distributions Docker's script does not support are refused with the command to run
 - `plan` reads Docker only where its socket exists and installs nothing, and `apply` installs it where a container is wanted
 - Docker's script runs only where no unit is installed
-- Socket present with its daemon stopped, or absent where `systemctl cat docker.socket` finds the unit, is refused
+- `systemctl cat docker.socket` exiting 1, as it does for every unit it cannot read, or a computer with no `systemctl`, reads as no unit
+- Socket present with its daemon stopped, absent where `systemctl cat docker.socket` finds the unit, or still absent after the script, is refused
 - That refusal names `sudo systemctl enable --now docker.socket`, since that daemon belongs to the computer's owner
-- Process whose user id names no user of `/etc/passwd` is refused
+- Process whose user id names no user of `/etc/passwd`, or a name the user name rule refuses, is refused
 - Machine's baseline takes the same install, and the engine opens that machine's SSH connection again after it
 
-Socket refused with `EACCES` while `/etc/group` lists the user in `docker` makes the engine run itself again once, as `sg docker -c 'exec <engine> <arguments> --home <home> --path <PATH>'`, each word quoted for a POSIX shell by `shlex::bytes::try_join`. Processes keep the groups their login gave them, `sg` serves the group until the next login, and `sg -c` hands one string to `/bin/sh -c`. That join passes hostile words through macOS `/bin/sh`, dash, and BusyBox ash byte for byte and refuses NUL.
+Socket refused with `EACCES` while `/etc/group` lists the user in `docker` makes the engine run itself again once, as `sg docker -c 'exec <engine> <arguments>'`, each word quoted for a POSIX shell by `shlex::bytes::try_join`, with `HOME` and `PATH` reaching it through the environment `sg` keeps. Processes keep the groups their login gave them, and `sg` serves the group until the next login. Shadow's `sg -c` hands one string to `/bin/sh -c`, and util-linux's to the login shell `/etc/passwd` names. That join passes hostile words through macOS `/bin/sh`, dash, and BusyBox ash byte for byte and refuses NUL.
 
 - User `/etc/group` does not list in `docker` is refused, naming `sudo usermod -aG docker <user>`
 - Process that already holds `docker` and is still refused fails, naming the socket
@@ -3145,6 +3166,10 @@ Lima alone runs the Mac's guest `zirbana`, with no `docker` client on the Mac an
 - `limactl` 2.3.0 is pinned by version and published SHA-256, one archive per Mac architecture, as `LIMA` of `crates/drivers/src/docker/guest.rs`
 - Its archive is unpacked whole into the engine's folder beside `bin`, since `limactl` reads its sibling folders
 - Docker's install script is fetched to `lib/install.sh` of the engine's folder at the commit and SHA-256 Linux uses
+- Each fetch holds its bytes until their SHA-256 equals the pin, and follows at most 10 redirects
+- Redirect whose `Location` is no text fails naming that header
+- Fetch fails after 30 seconds with no answer or no body frame
+- Each fetched file is written by the store's atomic write, then `<program>.sha256` naming the pin last, so a held receipt beside its program skips the fetch
 - `limactl` runs with `LIMA_HOME` at `lima/` of the engine's folder, created before the first call, and with the engine's `bin/` first on `PATH`
 - Each `limactl` step reads no terminal, takes an empty standard input but for a new guest's file, and writes to the engine's stderr
 - Lima reads `LIMA_HOME` for every guest, so a user's own guests and `~/.docker` stay as they are
@@ -3185,7 +3210,9 @@ With no `start` in `docker` of `local`, the first command of each boot that need
 - Second command waits on that lock and wakes at its release, since `limactl start` run twice at once on one guest fails one start and stalls the other
 
 `start: 'login'` writes the launchd agent `zirbana.lima` in `gui/<uid>`:
-- It runs `<folder>/bin/limactl start --tty=false zirbana` with no `--foreground`, and a run that finds the guest running exits 0
+- It runs `/usr/bin/lockf -k <folder>/lima/start.lock <folder>/bin/limactl start --tty=false zirbana` with no `--foreground`, and a run that finds the guest running exits 0
+- `lockf` takes the BSD `flock` that `File::lock` takes, so the agent and a command wait on each other's start
+- `-k` keeps the file, whose removal would let a later holder lock a new file beside one still held
 - Lima's host agent holds the guest in a process group of its own, so a kill of the job or a `bootout` leaves the guest running
 - It sets `RunAtLoad`, `KeepAlive` true, `LIMA_HOME`, and `PATH` of `<folder>/bin:/usr/bin:/bin:/usr/sbin:/sbin`
 - It writes no `ProcessType`, since `Background` throttles a guest that builds
@@ -3213,7 +3240,7 @@ Docker on a machine is reached through `docker system dial-stdio` on an exec cha
 - It compares the presented host key's key data with the store's, refusing another by both SHA-256 fingerprints, since Tailscale SSH accepts any key
 - Remote forward binds port 0 on the machine's `127.0.0.1`, the one bind Tailscale SSH allows
 - `git daemon`'s forward alone keeps its repository's port
-- Stated forward port is the port bound, and one another connection holds is waited for
+- Stated forward port is the port bound, and one another process holds is waited for 30 seconds, then refused naming the port
 - Forward's refusal is named when it is attempted, never at planning, since no setting can be named there
 - Failed `dial-stdio` ends its stream, naming its stderr
 
@@ -3221,22 +3248,22 @@ Docker on a machine is reached through `docker system dial-stdio` on an exec cha
 
 Docker objects are their own record, by the model Docker Compose proves, and no state file holds one. Labels sit under `zirbana.`, the identity prefix:
 
-| [INDEX] | [LABEL]               | [ON]                       | [VALUE]                                                                     |
-| :-----: | :-------------------- | :------------------------- | :-------------------------------------------------------------------------- |
-|  [01]   | `zirbana.project`     | Container, volume, network | `<backend>.<environment>`, `fixture.<label>`, `sandbox`, `session`, `probe` |
-|  [02]   | `zirbana.name`        | Container, volume          | Identity, `<kind>:<name>`                                                   |
-|  [03]   | `zirbana.config-hash` | Container                  | Config hash                                                                 |
-|  [04]   | `zirbana.image`       | Container                  | Image digest as pulled                                                      |
-|  [05]   | `zirbana.lifetime`    | Container                  | `ephemeral`, `expiring`, or `stable`                                        |
-|  [06]   | `zirbana.renew`       | Expiring, renewed          | `activity`                                                                  |
-|  [07]   | `zirbana.time`        | Expiring, renewed          | Its time in jiff's friendly form                                            |
-|  [08]   | `zirbana.deadline`    | Expiring                   | First deadline, an RFC 3339 instant in UTC                                  |
-|  [09]   | `zirbana.session`     | Session-held               | Session label                                                               |
-|  [10]   | `zirbana.engine`      | Session-held               | Engine version                                                              |
-|  [11]   | `zirbana.uploads`     | Part taking files          | SHA-256 in lowercase hex of its uploads                                     |
+| [INDEX] | [LABEL]               | [ON]                       | [VALUE]                                                                      |
+| :-----: | :-------------------- | :------------------------- | :--------------------------------------------------------------------------- |
+|  [01]   | `zirbana.project`     | Container, volume, network | `<backend>.<environment>`, `fixture.<label>`, `sandbox`, `session`, `helper` |
+|  [02]   | `zirbana.name`        | Container, volume          | Identity, `<kind>:<name>`                                                    |
+|  [03]   | `zirbana.config-hash` | Container                  | Config hash                                                                  |
+|  [04]   | `zirbana.image`       | Container                  | Image digest as pulled                                                       |
+|  [05]   | `zirbana.lifetime`    | Container                  | `ephemeral`, `expiring`, or `stable`                                         |
+|  [06]   | `zirbana.renew`       | Expiring, renewed          | `activity`                                                                   |
+|  [07]   | `zirbana.time`        | Expiring, renewed, helper  | Its time in jiff's friendly form                                             |
+|  [08]   | `zirbana.deadline`    | Expiring                   | First deadline, an RFC 3339 instant in UTC                                   |
+|  [09]   | `zirbana.session`     | Session-held               | Session label                                                                |
+|  [10]   | `zirbana.engine`      | Session-held               | Engine version                                                               |
+|  [11]   | `zirbana.uploads`     | Part taking files          | SHA-256 in lowercase hex of its uploads                                      |
 
 - `zirbana.renew` and `zirbana.time` mark an expiring container that states `renew`, and session-held ones a development part's
-- `sandbox`, `session`, and `probe` hold no dot, so none equals a backend's project
+- `sandbox`, `session`, and `helper` hold no dot, so none equals a backend's project
 - `tend` reads no definition, so a renewal takes its time from `zirbana.time`
 - `zirbana.lifetime` marks every container, a stable one among them, so a stable container differs from one an older engine made by one value
 - `zirbana.uploads` hashes the RFC 8785 array of each uploaded file's path, uid, gid, and bytes in hex
@@ -3292,7 +3319,7 @@ Fields Docker fixes at create stay in the hash:
 - `CpuCount`, `CpuPercent`, `IOMaximumIOps`, and `IOMaximumBandwidth`
 
 Images in the hash:
-- Row's image is hashed as its row writes it
+- Row's image is hashed as its normalized reference, `busybox:1.37.0` as `docker.io/library/busybox:1.37.0`
 - Member image is hashed as the `sha256:<digest>` text it is created from, naming no repository
 - App image is hashed as the `sha256:<digest>` its store names it by, naming no registry or port
 - One image pulled from either repository or built here so hashes alike, where a repository in the text gives it a separate hash per repository
@@ -3302,19 +3329,31 @@ Images in the hash:
 `plan`, `tend`, and the session process read Docker by listing and watch no event stream, since the engine is no resident watcher and each reader runs at a moment of its own:
 - `plan` lists and inspects every container labelled with its project's `zirbana.project`
 - It lists every container named under `zirbana.<backend>.<environment>.` with no label filter, the volumes under that prefix, and every network
-- Wanted digest is a pin's own digest, or for a reference by tag the `Docker-Content-Digest` its registry read answers at `plan`
+- Container's `image` and an app's `image(reference)` decode through `oci-spec`'s `Reference`, so each reader takes its registry, repository, tag, and digest
+- Reference with neither tag nor digest takes tag `latest` at decode, and each image's text is its normalized reference
+- Wanted digest is a reference's own digest, or for a reference by tag the `Docker-Content-Digest` its registry read answers at `plan`
 - Catalog pin needs no registry call, and a tag moves with its name unchanged
-- Each other reference a create needs pulled takes one registry read at `plan`, on the engine's own `hyper` client
+- Each container's reference takes one registry read at `plan`, on the engine's own `hyper` client
+- Plan of a named environment reads each placed container's reference and each placed app's `image(reference)` the same way
 - Read opens with an anonymous `HEAD /v2/<name>/manifests/<reference>`, accepting the OCI and Docker index and manifest types
+- Planner judges each answer of a read, the token request's included, and names the next request or the pull, and the driver sends what it names
+- Each request of a read fails after 30 seconds with no answer or no body frame
 - Answer 200 ends it, as Quay and MCR answer a public image
 - Answer 401 under a `Bearer` challenge sends a `GET` of its `realm` with its own `service` and `scope`
 - That token request answers a `token` or `access_token`, and the `HEAD` is sent again with it
+- Token answer holding neither fails `plan` as JSON the engine cannot read, naming the reference
 - Docker Hub, GHCR, and ECR Public so answer a public image in 3 requests, and Docker Hub counts no `HEAD`
 - Answer 401 or 403 to that token request or to the `HEAD`, or 401 under a `Basic` challenge, makes the read signed by its host
+- Signed read follows a refused anonymous one alone, so a public image of a held host reads anonymously
+- Signed read finds its credential by the reference's registry, Docker Hub's as `docker.io`
 - Signed read sends the host's credential as Basic to the token request, or to the `HEAD` itself under a `Basic` challenge
 - Its 200 plans the pull signed by that host, and the plan line names the host
 - Signed pull with no credential of its host held is `Unresolved`, naming the reference, the host, and `DOCKER_AUTH_CONFIG`
-- Signed read still refused, or a manifest answered 404, fails `plan` naming the reference and its registry
+- Every such pull of one plan is refused together, in the order of its reference's text
+- Held `DOCKER_AUTH_CONFIG` that does not decode reads every image anonymously
+- Signed read still refused, or an answer no credential changes, fails `plan` with the registry's status and body, naming the reference
+- Answer 200 to a reference by tag with no `Docker-Content-Digest` text fails `plan` naming that header
+- Answer 401 with no challenge the read can parse fails `plan` naming `WWW-Authenticate`, and logs each challenge that failed to parse
 - `http-auth` parses each challenge, and the read keeps no token past the plan
 - Tag whose registry `plan` cannot reach fails `plan` with the driver's error naming the reference, and with no `Refusal`
 - `Refusal` belongs to a relation a document breaks, and an unreachable registry breaks none
@@ -3336,7 +3375,7 @@ Changes `plan` names beside each container's:
 - Merge that deletes a row is the stated act that ends a stable container, and delivery is one merge
 - Creation of the project's network, and the removal of a network of its project that no wanted or session-held container joins
 - One `Pull` per image a create or a recreate needs, the probe helper's at its pin's digest for each container `apply` creates and starts
-- Reference with neither tag nor digest pulls `latest` alone, since Docker pulls every tag of a repository whose reference names neither
+- Pull of a reference by tag names its tag, `latest` where its text named none, since Docker pulls every tag of a repository whose reference names neither
 
 ### [17.9]-[APPLY]
 
@@ -3359,7 +3398,8 @@ Removed container frees its name before a create takes it, and a volume exists b
 - Create sends the wanted body under its name and uploads its files, then starts it where `start` is `'boot'` and holds it to its start gate
 - Recreate follows Compose's order: create as `<id12>_<name>` with its uploads, stop the old, remove it, rename the new, then start and gate
 - Stop sends no `t`, so Docker waits the container's own `StopTimeout`, which Moby's stop reads where a request sends none
-- Removal stops a container and removes it with its anonymous volumes, and waits for Docker to remove a running `AutoRemove` one
+- Removal stops a container within its own `StopTimeout`, then removes it by force with its anonymous volumes
+- Every forced removal Docker answers 409, a removal another holder already runs, waits until Docker removed it and then removes once more
 
 ## [18]-[KEEP_READINESS_LIFETIMES]
 
@@ -3468,7 +3508,8 @@ Values a supervisor cannot honor are refused at planning as `Unhonored`, naming 
 `{ http }` and `{ tcp }` of a container are probed by one helper container the engine runs in the probed container's network namespace, `NetworkMode` `container:<name>`. Probes through a published port pass with nothing listening, since Docker's port proxy accepts a connection before it reaches the container. Helper needs nothing of the image, changes nothing of the probed container, reaches an image with no shell and a server bound to loopback, and reads a closed port as closed.
 
 - Helper's image is `quay.io/curl/curl` 8.23.0, pinned by digest in `planner`'s probe module, the digest Docker Hub also holds
-- Helper is labelled `zirbana.project=probe` and logs as every container does
+- Helper is labelled `zirbana.project=helper`, as every short-lived helper container of the engine is, and logs as every container does
+- Helper states its own end as `zirbana.time` of its gate's `within`, so `tend` removes it only once that end has passed, whatever `within` states
 - `plan` names a `Pull` of its image at that digest for each container `apply` creates and starts
 - `{ http }` runs `curl --globoff --fail --silent --output /dev/null --max-time 1 http://127.0.0.1:<port><path>`
 - `curl` reads `[`, `]`, `{`, and `}` of a path as a glob unless `--globoff` is passed
@@ -3493,7 +3534,8 @@ Daemon runs on its host, outside Docker, and the engine probes it itself on that
 - It tries `127.0.0.1` then `[::1]`, on a machine through a channel of the machine's connection
 - `{ tcp }` is a TCP connect, and `{ http }` an HTTP/1 `GET` through `hyper` under the rule of a container's `{ http }`
 - `{ exec }` runs under the daemon's scope along its default `PATH`, ready on exit 0
-- Tries start each second with a limit of one second each, until one succeeds or `within` ends
+- Tries start each second, or at once after a try that outlasted one, until one succeeds or `within` ends
+- Each try is bounded by what remains of `within`, and by at least a second
 - Daemon that closes once it answered still reads as answered
 - `apply` waits so on each daemon it loads or reloads, as part of the change that loads it
 - `'notify'` takes no wait of the engine, since systemd waits on it
@@ -3582,6 +3624,7 @@ Engine files sit in `~/.zirbana` under user scope and in `/var/lib/zirbana` unde
 |  [12]   | `lib/install.sh`                        | Docker's pinned install script, which the guest's file provisions |
 |  [13]   | `readings/<key>`                        | Reading of a base's closure, under the key of its files and image |
 |  [14]   | `roots/<digest>`                        | Path of a definition root that app files were written from        |
+|  [15]   | `snapshots/<digest>`                    | Git repository of a walked folder that is no repository           |
 
 Lima's home sets a limit on the user's home:
 - Planning refuses a Mac home whose resolved path passes 55 bytes, where a command acts on the guest
@@ -3619,7 +3662,8 @@ Folders and domains:
 - `start: 'boot'` of a user-scope daemon is refused on Linux as on a Mac, and the engine turns on no lingering
 - Lingering starts every user unit under `default.target` at boot with no session open, which makes each `'login'` daemon a boot daemon
 - Each scope's systemd is read only where its manager runs: `/run/systemd/system` and `/run/user/<uid>/systemd/private` mark each
-- `system` domain of launchd is read only where a system-scope file is held or a system-scope daemon is wanted
+- Both launchd domains are listed by `launchctl print <domain>` with no `sudo`, each label under the prefix read from its `services` section
+- `sudo` reads the status of a listed system label alone, and every read of systemd (`show`, `list-units`, `is-active`, `is-enabled`) runs with none
 
 ### [19.3]-[DAEMON_FILES]
 
@@ -3641,6 +3685,7 @@ Refusals, each naming the daemon, the field, and the supervisor or the rule:
 - `memory` and `cpus` of `limits` on a Mac, `after` on a Mac, and `user` under user scope are `Unhonored` by the supervisor
 - `files` of a system daemon on a Mac is refused, since launchd then sets `kern.maxfiles` and `kern.maxfilesperproc` for every process
 - `files` above the user manager's hard limit under user scope on systemd is refused, since such a unit fails at start
+  - That limit is `LimitNOFILE` of `user@<uid>.service` read where the user manager runs, and `infinity` states none
 - Cycle of `after` is refused at check
 - Program a supervisor would refuse or read as another is refused at `command[0]` as `Refusal::Value` under `Rule::Program`
   - Names with no `/` open with none of `-`, `@`, `:`, `|`, `+`, and `!`, which systemd strips as prefixes, and are none of `.`, `..`, and `;`
@@ -3736,18 +3781,22 @@ What the daemons plan holds for each name:
 - Each change carries its scope, and a driver hands the planner the files of both scopes' folders under one name
 - Removal in the wanted daemon's own scope comes before its change, which then plans from an unloaded job
 - Loaded name under the prefix that no wanted daemon has and no held file holds is a `remove` in the scope listing it
-- `launchctl list` and `systemctl list-units --all` list a job whose file is gone, which a listing of files never sees
+- `launchctl print <domain>` and `systemctl list-units --all --output=json` list a job whose file is gone, which a listing of files never sees
 - Removal on systemd takes the link `enable` made, since `disable` of a unit whose file is gone exits 1 and leaves the link
 - Removals come first, then each daemon loads after those its `after` names
+- `load`, `reload`, and `write` remove `daemons/<name>` before they place an upload, so a daemon moved to a present program keeps no copy
 
 Steps on launchd:
-- `reload` and `remove` run `bootout` again while it exits 0 or 36, for at most the list's `ExitTimeOut` and a second more
-- Exits 3 and 113 mean gone, and a list whose `ExitTimeOut` `plutil -extract` cannot read takes 10 seconds
+- `reload` and `remove` run `bootout` again while it exits 0 or 36, for at most the `ExitTimeOut` of the list held before the change and a second more
+- Exits 3 and 113 mean gone, and a list holding no `ExitTimeOut` above zero takes the default stop time of 10 seconds
 - Job leaves its domain only after `bootout` returns, and launchd kills a job the `ExitTimeOut` of its list after asking it to stop
 - `load` and `reload` then write the files and run `bootstrap` of the list's path in its domain
 - `enable` runs first only for a list in the supervisor's folder whose label `launchctl print-disabled` holds as disabled
 - `enable` writes an override entry no command removes, and a fresh label's load leaves none
-- `remove` deletes its files and `daemons/<name>` after `bootout`
+- Agent a person turns off under Login Items leaves its domain at once with no `print-disabled` entry, so its plan reads it unloaded
+- `load` of such an agent runs `bootstrap`, which exits 0 and starts it while Background Task Management still holds it `disallowed`
+- `remove` deletes its files and `daemons/<name>` first and runs `bootout` by label last, since launchd holds a loaded job in memory
+- Job that boots out its own label is ended by `SIGTERM` before `launchctl bootout` returns, so a later deletion would never run
 
 Steps on systemd:
 
@@ -3760,14 +3809,14 @@ Steps on systemd:
 
 - `stop` exiting 5 reads as a unit not loaded
 - `reenable` links a unit under `WantedBy=`, and a `'manual'` unit has no `[Install]` section, so it stays unlinked
-- Every file is written to a staged file in its own folder at its mode and renamed into place, through `sudo` under system scope
+- Every file is written to a staged file in its own folder at its mode and renamed into place, through `sudo` under system scope unless run as root
 
 ### [19.5]-[LOGS]
 
 - Job's standard output and error both go to `logs/<name>.log` of its scope's engine folder, `<name>` being the job's name
 - `tend` rotates the file once its length passes the limit `logs: { maxSize }` states, on Linux as on a Mac
 - Rotation moves `.3` to `.1` each up one, copies the file to `.1`, and truncates it in place, keeping four rotated files
-- What a daemon writes between the copy's end and the truncation is lost, as `logrotate` states of `copytruncate`
+- Rotation keeps each line once and in order, losing only what a daemon writes between the copy's end and the truncation, as `logrotate` states of `copytruncate`
 - Both launchd and systemd open the file once, before exec and with `O_APPEND`, so a rename would leave the daemon writing to the old file
 - Truncated file takes the next write at its start
 - Caps of journald cover a whole journal and no single unit, so a per-daemon limit holds on both supervisors only as a file
@@ -3801,7 +3850,18 @@ Its files:
 
 - `<name>` is `zirbana.tend.` and the first twelve hex digits of the SHA-256 of the engine folder's path
 - Engine folders of one user each hold a timer of their own, where one label per user would make each reload the other's
-- Its program is the engine's own copy, `engine/<version>/zirbana tend`, and its service is `Type=oneshot` with no `[Install]`
+- Its program is `/bin/sh -c` of a fixed line that runs the engine's own copy, `engine/<version>/zirbana tend`, where that copy exists, and its service is `Type=oneshot` with no `[Install]`
+- Where the copy is gone, as once a person deletes the engine folder, the line deletes the timer's files first and unloads its job last
+- Engine folder a person deletes then leaves no job, no file in the supervisor's folder, and no folder, with no command run
+- Words after the line are the paths and names the engine writes, passed as the shell's positional parameters, so no path is quoted for a shell
+- On launchd they are the label, the list, the log, the `logs` folder, the engine folder, and the copy
+- On systemd they are the timer unit, `--user` or `--system`, the timer, the service, its `timers.target.wants` link, and the copy
+- On launchd the line deletes the list and the log, runs `rmdir` of the `logs` folder and the engine folder, and ends with `launchctl remove <label>`
+- Launchd makes the `logs` folder for the log before the exec, so `rmdir` removes each folder only where empty
+- `launchctl remove` acts on the domain its caller runs in, `gui/<uid>`, `user/<uid>`, or `system` as root, so the line names no domain
+- On systemd the line deletes both files and the link, then stops the timer and runs `daemon-reload`
+- Line stopped midway on systemd leaves the timer running, and its next start finishes the removal
+- No supervisor key removes a job's own file: `PathState`, `WatchPaths`, and `QueueDirectories` start a job, and `ConditionPathExists=` and `ExecCondition=` skip a start while the timer stays enabled and its files stay
 - On a Mac its output goes to `logs/<name>.log` through both output keys, and its list states the default log limit, so a sweep rotates its own log
 - Sweeps every 15 minutes keep a one-hour lifetime from running for 2 hours, as an hourly sweep would let it
 - Apple's own periodic sweep `com.apple.newsyslog` states `LowPriorityIO` and `Nice` beside its `StartCalendarInterval`
@@ -3812,19 +3872,28 @@ Install by `apply` of `local` and by `up`:
 - Copy is written by rename at mode 0755 where its bytes differ from the running engine's, so a run reads the old bytes or the new
 - Timer loads where unloaded, and reloads where loaded with a file of other bytes or none
 - Where no supervisor of its scope runs, as on a Linux computer with no user manager, its files are written and nothing is loaded
-- Where no supervisor runs, every command sweeps its folder before it acts
-- Sweep that finds its engine folder gone boots out its own job as its last act, since launchd ends it by `SIGTERM` before `launchctl bootout` returns
+- Where no supervisor of the user's scope runs, `apply`, `up`, and `exec` sweep the user's engine folder before they act
+- `plan` changes nothing and `emit` reads no engine folder, so neither sweeps
+- `session serve` answers its start within its caller's bound, and `session attach` runs once per test process, so neither sweeps
+- Command's sweep logs each of its failures and the command acts, since it stands in for a timer whose failure stops no command
 - Machine's baseline installs the system timer the same way
 
 On systemd the driver loads a change whose files hold a `.timer` by `daemon-reload` and `enable --now` of the timer, reloads it by `daemon-reload` and `restart` of the timer, and removes it by `disable --now` of the timer. It never enables or restarts the `.service` a timer starts, since `systemctl enable` of a unit with no `[Install]` exits 0 with a notice, so steps on the service run one sweep and leave the timer inactive.
 
 Each sweep trims the engine folder first, whatever Docker answers:
 - It removes each `engine/<version>` whose copy no file under `zirbana.` in the supervisor folder or the `daemons` folder names
+- List names a copy by any word of its `ProgramArguments`, and a unit by any word of its `ExecStart=`
+- Entries of `engine` whose name starts with `.` are no copies, so a staging folder there stays
 - It rotates each daemon's `logs/<name>.log` past the limit its supervisor file holds
 - It removes `logs/<name>.log` and its `.1` to `.4` once no file of its scope's supervisor folders names `<name>`
 - It removes each `roots/` entry whose path no longer exists
+- It removes each `snapshots/` repository whose `core.worktree` folder no longer exists
+- Entry with no `config` or no `core.worktree` is a staging folder, removed once last modified before the previous sweep, so a snapshot being made stays
 - Removal of a daemon deletes only supervisor files and no peer removes a log, so the sweep is the one reader of both
 - Computer whose Docker does not run still has its logs rotated and its old copies removed
+- Socket that is absent or refuses a connect is a Docker that does not run, logged and no failure, and its objects wait for a later sweep
+- Socket that exists and cannot be used fails `zirbana tend` after the trim, while a command's sweep before it acts logs it and trims alone
+- That command then regroups under `sg docker` or installs Docker, and its next run sweeps Docker again
 
 It then reads Docker at the engine's endpoint:
 - It renews each expiring container that renews by activity from the bytes it received
@@ -3833,9 +3902,12 @@ It then reads Docker at the engine's endpoint:
 - It removes each object labelled `zirbana.session` whose engine's socket refuses a connect or answers nothing within one second
 - Object labelled `zirbana.session` with no `zirbana.engine` is kept, since the engine writes both labels on every session object
 - Object's `zirbana.engine` names the one socket that owns it, `session/<version>.sock`, so no label of a creator process is needed
-- It removes each probe helper created before the previous sweep, since a helper of a running gate is younger than one sweep
+- It removes each container labelled `zirbana.project=helper` whose creation plus its `zirbana.time` falls before the previous sweep
+- Helper with no readable `zirbana.time` ends at its creation
 - Containers go by force with their anonymous volumes, then networks, then volumes
-- Every failure of both halves is reported, and the run exits with the first one's status
+- Failed renewal ends no sweep: every container is still judged and removed, and each renewal's failure joins the report
+- Deadline file that does not decode is reported, and its container falls back to its label
+- Every failure is reported in order (the trim, the Docker half, an unusable socket), and the run exits with the first one's status
 
 After its removals a sweep removes each file of `deadlines/` whose container ID no expiring container it keeps holds:
 - File of a container this sweep removes goes in the same sweep
@@ -3850,7 +3922,7 @@ On this computer, `up` and `exec` run an app's parts as development parts, a per
 
 `zirbana up` starts the parts the apps need, makes their shares, writes each app's file, and runs no app process. A person runs each app through `exec` with that app's own command, since no other command runs an app outside its image:
 - `up` and `exec` plan `local`'s declared containers beside the parts, so the plan removes none of them as no row's
-- `up` installs the engine's own copy and the `tend` timer as `apply` of `local` does
+- `up` installs the engine's own copy and the `tend` timer as `apply` of `local` does, before it starts any part
 - `up` runs in the foreground until `INT` or `TERM`, holding one connection to the session process under the label `<backend>.local`
 - Its development parts end 10 seconds after the last `up` or `exec` of that label closes, their volumes kept
 - `exec` shares an `up`'s parts, and no act removes parts a background `up` leaves, so `up` stays in the foreground
@@ -3880,6 +3952,7 @@ People reach a part by its port, and a saved client fails on a replaced port unt
 - `zirbana exec portfolio -- pnpm test` works alone, paying part start-up once per command where no `up` runs
 - Secret its environment lacks is refused by its variable before any part starts
 - It runs its command in the engine's process group, so a terminal's `INT` reaches both, and it passes `TERM` on to the command
+- `INT` a terminal did not send reaches the command through `exec`, as `TERM` does
 - It waits on the command before it releases its hold
 - It exits with its command's status, 128 and the signal's number for a command a signal ends, and the engine's own where no command started
 - It ends when its command ends, as `ssh` and a shell do, whatever a background descendant of the command still holds
@@ -3895,6 +3968,9 @@ People reach a part by its port, and a saved client fails on a replaced port unt
 - Process under `exec` writes to a terminal no Collector reads, so `exec` is the one reader that can export its lines
 - One pseudo-terminal for all streams merges them and echoes typed input, where one each keeps them apart
 - Both relays end when the command ends, so a background descendant holding a pseudo-terminal keeps no `exec` open
+- Each relay reads its pseudo-terminal without blocking, and at the command's end reads what is still queued, so no output the command wrote is lost
+- Relays of a caller that stops reading keep reading and drop the output, so the command never blocks and `exec` keeps its status
+- Output a caller cannot take for a reason other than a closed reader is reported after the command ends, and `exec` keeps the command's status
 
 ### [20.3]-[DEVELOPMENT_PARTS]
 
@@ -3927,7 +4003,10 @@ Before a create the store checks each kept port no container of the project publ
 - Computer with no IPv6 loopback holds nothing at `[::1]`
 - Recreate takes its running part's port unchecked, since the running part's forward holds its own port and the new container starts beside the old
 - Where either bind fails, the engine draws a new port, rewrites the record, and `up` names the replaced port
-- Where the guest answers `port is already allocated` and leaves the container created, the engine removes that container and draws a new port
+- Start Docker refuses with status 500 and `Bind for <address>:<port> failed: port is already allocated` names that loopback port
+- Engine removes the container that refused start left created, and where every failure of a start is such a port the record keeps, draws again
+- Each port so refused is never drawn again in that start, even where its bind then passes, so the draws end
+- `up` names each replaced port once, from the port its part held before that start to the one it holds now
 - Docker in the guest accepts a published port another process of the Mac holds, and the Mac's own listener then answers it
 - `std`'s bind on `127.0.0.1` misses a `[::1]` holder that `localhost` reaches first
 - Guest's forwarder leaves one warning in `ha.stderr.log` as the only trace of a held port, and retries no forward
@@ -3996,6 +4075,7 @@ Waits:
 - Label falls due once: `serve` starts a removal for each label `Counts::due` lists, and the label stays listed as removing until it ends
 - `due` lists a label again only after a later close, as Ryuk prunes once, and a removal can run past one wait of `serve`
 - Hold of a label whose removal runs raises its count at once and is answered only when that removal ends
+- Connection sends its close only after each of its holds was answered, so no close passes its own hold
 - `attach` creates objects only after its answer, so no object made under the new hold is listed by the old removal
 - Ryuk instead refuses the connection and filters objects by creation time, and a refused hold outlasts the 5 seconds `attach` retries
 - Waits run on the monotonic clock: `Counts` takes `std::time::Instant`, and `serve` sleeps until `tokio::time::Instant::from_std` of it
@@ -4008,7 +4088,8 @@ Waits:
 Removal:
 - Process creates nothing and removes by its session label and its engine's version label
 - Containers go by force with their anonymous volumes, then networks, then volumes, each object tried whatever another answered
-- Whole removal is tried up to 10 times one second apart, an older daemon's refusal ends the tries at once, and `tend` takes what is left
+- Each object is removed once, a container whose removal Docker already runs is awaited until removed and removed again, and `tend` takes what is left
+- Network or volume a container still held is free once that container's removal ends, so no removal is tried again
 - `attach`, `up`, and `exec` create each object with `zirbana.session` and `zirbana.engine`, after they hold their connection
 - Caller that holds its connection before it creates leaves no object outside a count
 - Version label keeps one engine's session process from removing what another engine's holds under one session label
@@ -4089,6 +4170,7 @@ Every PostgreSQL fixture is by default a fresh database per test, copied from a 
 Server:
 - Shared server of a run is the container `zirbana.fixture.<label>.<instance>` of the Docker project `fixture.<label>`, beside its PgBouncer
 - It is made once under the lock `fixture/<instance>.lock` of the engine's folder, and a second test process finds it by that name
+- Server found without its PgBouncer is made again whole, the pooler, server, and network a prior start left removed before the creates
 - It runs on a bridge network of its project, labelled with the run's session label and the engine's version
 - Docker's default bridge resolves no container name, and PgBouncer reaches its server by name
 - Its ports are loopback ports drawn and checked at each start as a part's are, and never kept, so only a test process on this computer reaches it
@@ -4288,6 +4370,8 @@ Secret store holds what a person or a vendor issued:
 - Each app's `secret()` values, as `ZIRBANA_<SETTING>`
 - Each vendor's credential, under the variable names its provider reads
 - `DOCKER_AUTH_CONFIG`, where a planned pull is signed by a host no vendor's credential serves
+- `DOCKER_AUTH_CONFIG` is wanted by the plan's registry read alone, which refuses a signed pull where neither the variable nor its host's entry is held
+- Under `local` it comes from the invoking environment as Docker reads it, and under a named environment from its secret store
 - Root key `ZIRBANA_ROOT_KEY`, wherever a backend has machines
 - Each owned machine's key, `ZIRBANA_MACHINE_<NAME>_KEY` with its name in upper snake case
 - K3s's server token under `'cluster'`, and the GitHub App's key
@@ -4333,6 +4417,7 @@ Each answer of a secret read maps to one exit status:
 |  [04]   | Token refused                         |   77   |
 |  [05]   | Any other refusal or failed call      |   69   |
 |  [06]   | Answer holding no object of text      |   76   |
+|  [07]   | `DOCKER_AUTH_CONFIG` of another form  |   65   |
 
 Each vendor's credential is held under the variable names its provider reads, with no second name to keep:
 
@@ -4351,7 +4436,12 @@ Each vendor's credential is held under the variable names its provider reads, wi
 - That App holds the repository's settings, contents, Actions secrets and variables, and issues, and the relay makes installation tokens from it
 - Every credential but CI's own is read from the secret store by name
 - `DOCKER_AUTH_CONFIG` holds Docker's own form, an `auths` entry per host with `auth` the base64 of user and token, refused with any other field
-- Its entries are keyed as Docker keys them: Docker Hub's as `https://index.docker.io/v1/`, every other registry by host name
+- `auths` can be left out, and a host keyed more than once is refused
+- Its entries are keyed as Docker keys them: Docker Hub's as `https://index.docker.io/v1/` alone, every other registry by host name
+- Key `docker.io` is refused naming `https://index.docker.io/v1/`, and a key holding a scheme, a path, or no registry host is refused as written
+- Each refused entry of one value is named together by its key, with its reason: a key, or an `auth` that is no base64, no UTF-8, or no user and token
+- Value that does not decode fails only a plan holding a signed pull, since a person's own Docker value can hold fields the engine reads none of
+- That failure names each such reference, its host, and the path and kind of the decode's failure, and a plan signing nothing runs
 - GHCR's entry holds a classic personal access token with `read:packages`, since GHCR takes no other token outside a workflow
 - Workflow's `GITHUB_TOKEN` signs no pull, since it expires with its job and a cluster pulls after it
 - `registry.digitalocean.com` takes `DIGITALOCEAN_TOKEN` as user and password, and an ECR host a 12-hour token `GetAuthorizationToken` issues from AWS's credential
@@ -4375,7 +4465,7 @@ Source values:
 |  [04]   | `rust(folder, { bin })` | Crate folder and its binary        | Nearest `Cargo.lock`     | `cargo build --release --locked`      |
 |  [05]   | `files(folder)`         | Folder that needs no build         | None                     | None, copied onto the file server     |
 |  [06]   | `files(folder, base)`   | Output folder of a base's build    | That base's              | That base's, its output folder served |
-|  [07]   | `image(reference)`      | Image by digest                    | None                     | None, built by a consumer's own means |
+|  [07]   | `image(reference)`      | Image pinned by a `sha256:` digest | None                     | None, built by a consumer's own means |
 
 How each base installs, packages, and runs, by its package manager's published recipe:
 
@@ -4434,6 +4524,10 @@ Settings of a source value are plain configuration a project states:
 - Values under no key or under more than one key are printed as passed, and the document refuses them at their path
 - Secrets are refused in a build's `env`, by name: what a bundler bakes in is public
 - Each `env` variable is an `ARG` of the build stage, its setting's value passed as a build argument
+- `env` names meet the variable name rule, an ASCII letter or `_` then ASCII letters, digits, and `_`, so no name splits or ends an `ARG` line
+- `SOURCE` and `SOURCE_DATE_EPOCH`, the build arguments the engine sets, are refused as an `env` name as `Duplicate` by the backend and the setting
+- That refusal reads the base of `files(folder, base)` too, so a definition never replaces a build's snapshot URL or release epoch
+- `folder`, `project`, `bin`, `build`, and `cache` refuse a NUL at decode, since each reaches a quoted word of a build line
 
 Routes refused as the main way to build:
 
@@ -4464,17 +4558,26 @@ Before a build the engine writes that input as one Git tree object, the snapshot
 - Unmerged paths outside the pathspecs are refused, since Git writes no tree of an index holding one
 - Tree id names the input and is content-addressed, so equal content gives an equal id on any computer
 - In a clean CI checkout that id equals the tree of `HEAD`, shallow or not
+- Definition folder below a repository's root is snapshotted in that repository, as a monorepo holds its definition
+- Its paths are taken under its prefix by `:(top)` pathspecs, so the folder a command runs from changes no snapshot
 - In a Jujutsu workspace the snapshot is the tree of its working-copy commit, which keeps that user's own tracking settings
+- Nearest folder above the definition holding `.jj` is its Jujutsu workspace, read by `jj log` of `@` and `jj git root`
 - Git pathspecs limit the snapshot to the paths builds need: one status pass over root files and workspace manifests, then one over each app's paths
 - Files outside every app's paths are never read, hashed, or stored
 - Folders that are no Git repository are walked under their ignore files into a repository the engine keeps, and their image holds no revision
+- That repository is `snapshots/<digest>` of the engine folder, keyed by the folder's path, its `core.worktree` naming the folder
+- Repository with no work tree, or one whose work tree holds no definition folder, is walked the same way, since Git commits nothing of it
 
 Refused inside an app's paths, by name:
 - Files under large-file storage, tracked or untracked, since BuildKit's Git source checks out their pointer file
 - Submodules holding uncommitted work, since their commit leaves that work out
 - Submodules whose remote fetches over a scheme other than `http`, `https`, or `git` with no credential, since a builder fetches each from that remote
+- Submodules nested in a submodule, each read the same way, a relative URL taken against its parent's remote
+- Submodules whose relative URL resolves to no URL, or whose scp-form URL holds a NUL, since gix writes the NUL of an `http`, `https`, or `git` URL as `%00`
+- Submodules whose remote asks a credential of an anonymous `git ls-remote`, since a builder fetches with none
+- Paths a Jujutsu working-copy commit holds as a conflict, which jj stores as folders a builder would check out as files
 
-Submodules build only where their remote answers an anonymous fetch, and one asking a credential fails its build with Git's refusal of a terminal prompt, whatever session the solve opens.
+Submodules build only where their remote answers an anonymous fetch, so the snapshot asks each distinct remote as a builder would and refuses one asking a credential before any build, whatever session the solve opens. Remote `git ls-remote` cannot reach fails the snapshot with Git's own words, and one that answers nothing within 30 seconds fails it naming the command, since the network failing is no fault of the remote. Every refusal of one snapshot is reported together, and a refused snapshot writes no ref and no commit.
 
 Ref and commit of a snapshot:
 - Engine writes the ref `refs/zirbana/snapshots/<tree>`, which for a clean tree points at `HEAD`
@@ -4523,6 +4626,9 @@ Root files and closures per base:
 - `uv workspace list --paths` runs for every member, virtual ones among them, then `uv export --package <app> --only-emit-local`
 - .NET runs `dotnet msbuild` with `-target:GenerateRestoreGraphFile` for project references, then `-preprocess` for imported files
 - That container holds the snapshot's manifests and root files alone, its reading kept under a hash of its image, command, and files' bytes
+- Reading is kept at `readings/<key>` of the engine folder, and a held one is served with no container
+- Evaluation runs as a helper container labelled `zirbana.project=helper` with `zirbana.time` of 10 minutes, its upload, run, and wait bounded by them
+- Its files go under `repo/` of a tar uploaded at `/`, and its container is removed on every path out of its create
 - No tool of an app is needed on the deploying computer or on a CI runner, which hold Docker and Git alone
 - One reading per base serves every computer, so a laptop and CI name the same paths
 - Cargo members outside the closure take an empty file at each target their manifest infers, so Cargo loads the workspace without their source
@@ -4590,11 +4696,17 @@ Sessions enter only where a build needs one:
 - Tunnelled registry asks no credential, so a push to it takes no session
 
 Builder fetches the snapshot with Git, which BuildKit does natively, so what is built is exactly what is named and no file is read again:
-- `SOURCE` is `git://<host>:<port>/<repository>?ref=refs/zirbana/snapshots/<tree>&checksum=<commit>`
+- `SOURCE` is `git://<host>:<port>/<digest>?ref=refs/zirbana/snapshots/<tree>&checksum=<commit>`, `<digest>` the SHA-256 of the repository's path in hex
 - Named refs with their commit as checksum, never a bare commit, let the builder's kept repository offer what it has
 - `&submodules=false` ends the URL where no gitlink lies inside the paths, so such a build fetches no submodule
 - Engine serves the repository by `git daemon --inetd --export-all --strict-paths`, one process per connection, since `gix` has no server side
+- Its `--interpolated-path` names the repository, so the daemon serves it whatever path a fetch asks
 - Its loopback port is drawn from the repository's path between 28,672 and 32,767, so one repository keeps one port across commands
+- Each command binds its drawn port alone under `SO_REUSEADDR` and never `SO_REUSEPORT`, so no listeners share a port
+- Connection left in `TIME_WAIT` keeps no repository off its own port, since `SO_REUSEADDR` binds past it
+- Drawn port that accepts a connect, stalls one for 5 seconds, or that a bind or listen finds held passes to the next port, wrapping at 32,767
+- Second command of one repository at once serves on the next port, since a command's daemon ends with that command
+- BuildKit then keeps a second repository for that URL, whose first fetch starts empty
 - BuildKit finds its kept repository by the remote URL, port included, so a port drawn per command would force a full fetch at every build
 - Machine daemons reach that port through an SSH remote forward of the same port, on the connection that carries the tunnelled registry
 - Local daemons reach it on loopback on Linux and at `host.lima.internal` from the engine's guest on a Mac
@@ -4609,7 +4721,9 @@ Platform:
 - Stages with portable output (a Node bundle, .NET) run on the building daemon's own platform
 - Stages that produce architecture-specific files run on a daemon of the target's architecture, this computer's where it matches
 - Else they run on the target machine's own daemon, over the SSH connection the engine holds, as Kamal's `remote` builder does
-- Before a solve the driver pulls each base image the daemon lacks, for the build's platform and for its own
+- Before a solve the driver pulls each base image the daemon lacks, for its own platform and then the build's, with no credential
+- Each base is checked for one exact platform: the platform manifests a containerd store lists available, else a graph store's image `os/architecture`
+- Inspect with no platform answers any platform the daemon holds, so a cross build would otherwise pull its base again at every build
 - BuildKit with no session resolves no `FROM` image from any registry, ECR Public among them, and refuses it with `no active sessions`
 - Generated workflows pick a runner of the machine's architecture
 
@@ -4648,6 +4762,7 @@ Every app image a machine runs is one its own daemon built, or a registry refere
 - Tunnelled registry is container `zirbana.registry` of a pinned `distribution` image, its volume of the same name holding its store
 - Its port 5000 is published on the deploying computer's loopback alone
 - Pushes tag an image `<registry>/<backend>/<app>:<digest>`, push it, remove the tag, and read its manifest back for both digests
+- Tag is removed whether or not the push passed, and a failed push and a failed removal are reported together
 - Machines pull `127.0.0.1:<port>/<backend>/<app>@<manifest digest>` through their remote forward, over plain HTTP, which Docker allows on loopback
 - Docker of a machine whose `/info` `InsecureRegistryCIDRs` lacks `127.0.0.0/8` is refused at planning as untunnelled, naming `insecure-registries`
 - Image ids are the manifest digest under Docker's containerd image store and the config digest under a graph driver
@@ -5165,7 +5280,7 @@ Each text row is `<thing> <name>: <said>`, and each JSON row holds `thing`, `nam
 | :-----: | :---------- | :---------------------------------------------------------- |
 |  [01]   | `engine`    | This engine's version and its copy in the engine's folder   |
 |  [02]   | `timer`     | Timer that runs `tend`                                      |
-|  [03]   | `image`     | Image a container pulls, named by its routes                |
+|  [03]   | `image`     | Image a container or app pulls, named by its routes         |
 |  [04]   | `network`   | Docker network                                              |
 |  [05]   | `volume`    | Docker volume                                               |
 |  [06]   | `container` | Docker container                                            |
@@ -5183,6 +5298,8 @@ Plans of a named environment print where each thing runs as placement places it,
 - Processes name each machine with their replica count, as `on box (2), web (1)` and in JSON `"on": {"box": 2, "web": 1}`
 - Processes print what they run where they state an `entry`, `once` where they run to completion, and each of `memory`, `cpus`, and `gpus` they state
 - Every other thing names its one machine, `on web` and `"on": "web"`, or its vendor, `at <vendor>` and `"at": "<vendor>"`
+- Each image a placed container or a placed app pulls prints its routes and digest, as `image ghcr.io/<owner>/<name>:1 signed by ghcr.io: at sha256:<digest>`
+- Signed image names its signing host alone, in text, JSON, and `Debug` alike, and never its credential
 - Each route, stated or derived, prints by its host, as `route search.example.com/api: to portfolio.web`, and in JSON under `routes`
 - JSON holds those rows under `placed`
 
@@ -5209,13 +5326,13 @@ Commands that succeed exit 0, as do `--help` and `--version`. A failed command e
 | [INDEX] | [CODE] | [NAME]        | [CAUSE]                                                                               |
 | :-----: | :----- | :------------ | :------------------------------------------------------------------------------------ |
 |  [01]   | 64     | `USAGE`       | Argument the parser refuses, an environment or app the definition lacks, a filter     |
-|  [02]   | 65     | `DATAERR`     | Document the engine refuses, a failed build, a share or record it cannot read         |
+|  [02]   | 65     | `DATAERR`     | Document refused, a failed build, an unread share or record, an undecoded credential  |
 |  [03]   | 66     | `NOINPUT`     | No definition in this directory                                                       |
 |  [04]   | 69     | `UNAVAILABLE` | Docker, a machine, a vendor, or the secret store not answering, or a step not reached |
 |  [05]   | 70     | `SOFTWARE`    | Fault of the engine itself                                                            |
 |  [06]   | 71     | `OSERR`       | This computer's facts unread                                                          |
 |  [07]   | 73     | `CANTCREAT`   | Docker object another project holds under a wanted name                               |
-|  [08]   | 75     | `TEMPFAIL`    | Lock another run holds, or an image moved under its pin                               |
+|  [08]   | 75     | `TEMPFAIL`    | Lock another run holds, an image moved under its pin, a loopback port Docker holds    |
 |  [09]   | 76     | `PROTOCOL`    | Answer the engine cannot read                                                         |
 |  [10]   | 77     | `NOPERM`      | Key, token, or host key refused                                                       |
 |  [11]   | 78     | `CONFIG`      | Both definition files, a failed definition, a missing secret, an untunnelled Docker   |

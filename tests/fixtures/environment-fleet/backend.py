@@ -4,7 +4,7 @@ one = machine("one", ssh(host="10.0.0.1"))
 two = machine("two", ssh(host="two.fleet.example", user="ops"))
 three = machine("three", ssh(host="2001:db8::3"))
 sessions = instance(cache, "sessions")
-search = container("search", image="<image>", port=7700, lifetime=stable())
+search = container("search", image="busybox:1.37.0", port=7700, lifetime=stable())
 exporter = daemon("exporter", command=["exporter"])
 
 studio = backend(

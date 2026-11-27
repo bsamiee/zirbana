@@ -5,24 +5,24 @@ use core::num::NonZero;
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::io::{self, ErrorKind, Read as _, Write as _};
+use std::io::{self, ErrorKind, Write as _};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::thread;
 
 use bollard::models::{SystemVersion, VolumeCreateRequest};
 use bollard::query_parameters::CreateImageOptions;
-use futures::TryStreamExt as _;
+use futures::{TryStreamExt as _, future};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tempfile::{NamedTempFile, TempDir};
+use tempfile::TempDir;
 use tokio::runtime::{Builder, Runtime};
 use tokio::time::Instant;
-use zirbana_drivers::docker::guest::LIMA;
+use zirbana_drivers::DriverError;
+use zirbana_drivers::docker::guest::{carried, locked, observed, prepared};
 use zirbana_drivers::docker::{Docker, reached};
-use zirbana_drivers::fetch::{Packed, fetched, installed};
-use zirbana_planner::docker::access::{RELEASE, SCRIPT, SCRIPT_SHA256};
-use zirbana_planner::docker::guest::file;
+use zirbana_planner::docker::access::RELEASE;
+use zirbana_planner::docker::guest::{Guest, NAME, file, guest};
 use zirbana_planner::folder::{Own, kept};
 use zirbana_planner::supervisor::{Status, files, prefixed, status};
 use zirbana_types::{Name, Os, Scope, Size};
@@ -66,18 +66,6 @@ impl Home {
         serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(&printed)).map_err(io::Error::other)
     }
 
-    fn prepared(&self, runtime: &Runtime) -> io::Result<String> {
-        let (url, sha256) = LIMA;
-        let script = NamedTempFile::new_in(self.0.path())?;
-        runtime
-            .block_on(async {
-                installed(url, sha256, &kept(Scope::User, self.0.path(), Own::Limactl), Packed::Whole { member: "./bin/limactl", root: &self.folder() }).await?;
-                fetched(SCRIPT, SCRIPT_SHA256, &mut fs_err::tokio::File::from_std(fs_err::File::from_parts(script.reopen()?, script.path()))).await
-            })
-            .map_err(io::Error::other)?;
-        fs_err::read_to_string(script.path())
-    }
-
     fn made(&self, script: &str) -> io::Result<()> {
         let file = self.0.path().join(format!("{GUEST}.yaml"));
         fs_err::write(&file, engine_file(script))?;
@@ -98,8 +86,8 @@ impl Home {
 impl Drop for Home {
     fn drop(&mut self) {
         let deleted = fs_err::exists(self.folder().join("bin/limactl"))
-            .and_then(|fetched| if fetched && self.ran(["list", "--quiet"])?.lines().any(|line| line == GUEST) { self.ran(["delete", "--force", GUEST]).map(drop) } else { Ok(()) });
-        assert!(thread::panicking() || deleted.is_ok(), "the case deletes {GUEST}: {deleted:?}");
+            .and_then(|fetched| if fetched { self.ran(["list", "--quiet"])?.lines().try_for_each(|made| self.ran(["delete", "--force", made]).map(drop)) } else { Ok(()) });
+        assert!(thread::panicking() || deleted.is_ok(), "the case deletes each guest of its home: {deleted:?}");
     }
 }
 
@@ -155,25 +143,25 @@ fn printed(command: &mut Command) -> io::Result<String> {
     }
 }
 
-fn begun() -> io::Result<(Runtime, Home, Instant)> {
-    let home = tempfile::Builder::new().prefix("zirbana-trial-lima-").tempdir_in("/tmp")?;
-    Ok((Builder::new_current_thread().enable_all().build()?, Home(home), Instant::now()))
+fn begun() -> io::Result<(Runtime, Home, Instant, String)> {
+    let (home, began) = (Home(tempfile::Builder::new().prefix("zirbana-trial-lima-").tempdir_in("/tmp")?), Instant::now());
+    let runtime = Builder::new_current_thread().enable_all().build()?;
+    let script = runtime.block_on(prepared(home.0.path())).map_err(|failed| io::Error::other(format!("{failed:?}")))?;
+    Ok((runtime, home, began, script))
 }
 
 fn logged(began: Instant, step: &str) -> io::Result<()> { writeln!(io::stdout(), "{step} by {:.1} s", began.elapsed().as_secs_f64()) }
 
-fn engine_file(script: &str) -> String {
-    let sized = zirbana_document::Docker { cpus: NonZero::new(2), memory: NonZero::new(2 << 30).map(Size), start: None };
-    file(&sized, NonZero::<usize>::MIN, NonZero::<u64>::MIN, script)
-}
+fn sized() -> zirbana_document::Docker { zirbana_document::Docker { cpus: NonZero::new(2), memory: NonZero::new(2 << 30).map(Size), start: None } }
+
+fn engine_file(script: &str) -> String { file(&sized(), NonZero::<usize>::MIN, NonZero::<u64>::MIN, script) }
 
 #[test]
 fn a_guest_resized_and_raised_by_its_file_keeps_its_volume_and_image() -> io::Result<()> {
     const OLDER: &str = "29.9.3";
     const KEPT: &str = "zirbana-trial-lima-kept";
     const IMAGE: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
-    let (runtime, home, began) = begun()?;
-    let script = home.prepared(&runtime)?;
+    let (runtime, home, began, script) = begun()?;
     home.made(&script)?;
     home.ran(["edit", "--tty=false", "--set", &format!(".param.release = \"{OLDER}\""), GUEST])?;
     home.ran(["start", "--tty=false", GUEST])?;
@@ -216,43 +204,41 @@ fn a_guest_resized_and_raised_by_its_file_keeps_its_volume_and_image() -> io::Re
 }
 
 #[test]
-fn two_starts_at_once_leave_one_host_agent_and_one_start_that_does_not_end_well() -> io::Result<()> {
-    let (runtime, home, began) = begun()?;
-    let script = home.prepared(&runtime)?;
-    home.made(&script)?;
-    let starting = || home.limactl(["start", "--tty=false", GUEST]).stdout(Stdio::null()).stderr(Stdio::piped()).spawn();
-    let mut starts: [Child; 2] = [starting()?, starting()?];
-    let running = awaited(600, || home.listed(), |listed| listed.status == "Running")?;
-    home.answered(&runtime, 600)?;
-    logged(began, "the guest answers")?;
-    let ended = |child: &mut Child| awaited(120, || child.try_wait(), Option::is_some);
-    let [first, second] = &mut starts;
-    let exits = [ended(first)?, ended(second)?];
-    let mut said = String::new();
-    for start in &mut starts {
-        if start.try_wait()?.is_none() {
-            start.kill()?;
+fn two_engine_starts_at_once_take_the_engine_s_lock_in_turn_and_leave_one_guest_running() -> io::Result<()> {
+    let (runtime, home, began, script) = begun()?;
+    let (path, written, sizes) = (OsStr::new(PATH), engine_file(&script), sized());
+    let start = async || {
+        let lock = locked(home.0.path()).await?;
+        let entered = Instant::now();
+        let needed = guest(&sizes, home.0.path(), observed(home.0.path(), path).await?.as_deref(), true)?;
+        if let Some(changing) = &needed {
+            carried(changing, &written, home.0.path(), path).await?;
         }
-        start.wait()?;
-        start.stderr.take().map_or(Ok(0), |mut stderr| stderr.read_to_string(&mut said))?;
-    }
-    let pid_file = fs_err::canonicalize(home.folder())?.join(format!("lima/{GUEST}/ha.pid"));
+        let left = Instant::now();
+        drop(lock);
+        Ok::<_, DriverError>((entered, needed, left))
+    };
+    let (one, two) = runtime.block_on(future::join(start(), start()));
+    let mut starts = [one.map_err(io::Error::other)?, two.map_err(io::Error::other)?];
+    starts.sort_by_key(|outcome| outcome.0);
+    let [(_, first, held), (waited, second, _)] = starts;
+    logged(began, &format!("the first start held the lock until {:.1} s, the second entered at {:.1} s", (held - began).as_secs_f64(), (waited - began).as_secs_f64()))?;
+    let after = runtime.block_on(observed(home.0.path(), path)).map_err(io::Error::other)?;
+    let pid_file = fs_err::canonicalize(home.folder())?.join(format!("lima/{NAME}/ha.pid"));
     let agents = Command::new("pgrep").arg("-f").arg(format!("hostagent --pidfile {}", pid_file.display())).output()?;
-    let shown = exits.map(|exit| exit.map_or_else(|| "still waiting".to_owned(), |status| status.to_string()));
-    writeln!(io::stdout(), "starts {}, host agents {}, what the starts said:\n{said}", shown.join(" and "), String::from_utf8_lossy(&agents.stdout).lines().count())?;
-    assert_eq!((running.host_agent.is_some(), String::from_utf8_lossy(&agents.stdout).lines().count()), (true, 1), "Lima's pid file of the host agent keeps one guest of one name");
-    assert!(
-        exits.iter().any(|exit| exit.is_none_or(|status| !status.success())),
-        "Lima still holds no lock a second start waits on, so one start fails or is still waiting, where they ended {}",
-        shown.join(" and ")
+    let running = Guest::Made { running: true, edits: None };
+    assert!(held <= waited, "the second start entered `lima/start.lock` only once the first had left it");
+    assert_eq!(
+        (first, second, guest(&sizes, home.0.path(), after.as_deref(), true).map_err(io::Error::other)?, String::from_utf8_lossy(&agents.stdout).lines().count()),
+        (Some(Guest::Make), Some(running.clone()), Some(running), 1),
+        "the first start makes the guest, the second finds it running and carries out no step, and one host agent runs it"
     );
     Ok(())
 }
 
 #[test]
 fn a_killed_agent_s_guest_is_booted_again_by_its_relaunch() -> io::Result<()> {
-    let (runtime, home, began) = begun()?;
-    let script = home.prepared(&runtime)?;
+    let (runtime, home, began, script) = begun()?;
     home.made(&script)?;
     let agent = Agent::new(&home)?;
     logged(began, "fetched and created")?;
@@ -294,8 +280,7 @@ fn a_killed_agent_s_guest_is_booted_again_by_its_relaunch() -> io::Result<()> {
 
 #[test]
 fn an_agent_of_plain_starts_leaves_its_guest_to_its_own_host_agent_and_a_planned_stop_shuts_it_down_in_order() -> io::Result<()> {
-    let (runtime, home, began) = begun()?;
-    let script = home.prepared(&runtime)?;
+    let (runtime, home, began, script) = begun()?;
     home.made(&script)?;
     let agent = Agent::new(&home)?;
     let bootstrapped = || agent.bootstrapped(&home, &["start", "--tty=false", GUEST], &json!({ "restart": "always" }));
@@ -376,8 +361,7 @@ fn a_home_passes_lima_s_socket_check_by_the_length_of_its_guest_s_folder() -> io
         Own,
         Linked,
     }
-    let (runtime, tools, _) = begun()?;
-    let script = tools.prepared(&runtime)?;
+    let (_, tools, _, script) = begun()?;
     let file = tools.0.path().join("guest.yaml");
     fs_err::write(&file, engine_file(&script))?;
     let room = tempfile::Builder::new().prefix("zl").tempdir_in("/private/tmp")?;

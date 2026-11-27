@@ -18,7 +18,7 @@ type Outcome = Result<(), Failure>;
 
 const ZONE: &str = r#","zone":{"cloudflare.zone":{"id":"zone:example.com"}}"#;
 
-const SEARCH: &str = r#","containers":[{"id":"container:search","image":"<image>","port":8080}]"#;
+const SEARCH: &str = r#","containers":[{"id":"container:search","image":"busybox:1.37.0","port":8080}]"#;
 
 // --- [ERRORS] --------------------------------------------------------------------------
 

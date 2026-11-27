@@ -14,9 +14,11 @@ use serde_json::Value;
 use serde_path_to_error::Segment;
 use tempfile::TempDir;
 use zirbana_document::{Document, DocumentError};
-use zirbana_types::{Owner, ProcessReference, Refusal, Row, Subject, Thing};
+use zirbana_types::{Id, Kind, Owner, ProcessReference, Refusal, Row, Subject, Thing, ZoneId};
 
 use crate::{EngineError, Operation};
+
+// --- [MODELS] --------------------------------------------------------------------------
 
 pub(crate) struct Written {
     pub(crate) bytes: Vec<u8>,
@@ -36,29 +38,31 @@ impl Written {
     }
 
     fn holders(&self, subject: &Subject) -> Vec<Vec<Value>> {
-        let identity = match subject {
+        let holder = match subject {
             Subject::Local => return vec![vec![Value::from("local")]],
-            Subject::Thing { kind, name } => format!("{kind}:{name}"),
-            Subject::Zone(zone) | Subject::Row(Row::Route { zone, subdomain: _, path: _ }) => zone.to_string(),
+            Subject::Thing { kind: _, name: _ } => subject.clone(),
+            Subject::Zone(zone) | Subject::Row(Row::Route { zone, subdomain: _, path: _ }) => Subject::from(zone),
             Subject::Owner(Owner::App { app, key: _ })
             | Subject::Variable { app, name: _ }
             | Subject::Process(ProcessReference { app, process: _ })
-            | Subject::Row(Row::Place { thing: Thing::Process(ProcessReference { app, process: _ }) } | Row::Set { app }) => app.to_string(),
-            Subject::Row(Row::Place { thing: Thing::Container(id) }) => id.to_string(),
-            Subject::Row(Row::Place { thing: Thing::Daemon(id) }) => id.to_string(),
-            Subject::Row(Row::Place { thing: Thing::Instance(id) }) => id.to_string(),
+            | Subject::Row(Row::Place { thing: Thing::Process(ProcessReference { app, process: _ }) } | Row::Set { app }) => Subject::from(app),
+            Subject::Row(Row::Place { thing: Thing::Container(id) }) => Subject::from(id),
+            Subject::Row(Row::Place { thing: Thing::Daemon(id) }) => Subject::from(id),
+            Subject::Row(Row::Place { thing: Thing::Instance(id) }) => Subject::from(id),
             Subject::Backend
             | Subject::Owner(Owner::Backend { name: _ })
             | Subject::Port(_)
             | Subject::Program(_)
+            | Subject::Image(_)
+            | Subject::Registry(_)
             | Subject::Secret(_)
             | Subject::Config { project: _, config: _ }
             | Subject::Row(Row::Place { thing: Thing::Part(_) }) => return Vec::new(),
         };
         match serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(&self.bytes)) {
-            Ok(document) => Node::found(&document, &identity),
+            Ok(document) => Node::found(&document, &holder),
             Err(unread) => {
-                tracing::debug!(error = %Report::new(unread), %identity, "the document read as no records to find an identity in");
+                tracing::debug!(error = %Report::new(unread), %holder, "the document read as no records to find an identity in");
                 Vec::new()
             }
         }
@@ -72,24 +76,55 @@ impl Written {
 
 #[derive(Deserialize)]
 #[serde(untagged)]
+enum Identity {
+    App(Id<{ Kind::App }>),
+    Container(Id<{ Kind::Container }>),
+    Daemon(Id<{ Kind::Daemon }>),
+    Machine(Id<{ Kind::Machine }>),
+    Environment(Id<{ Kind::Environment }>),
+    Instance(Id<{ Kind::Instance }>),
+    Zone(ZoneId),
+}
+
+impl From<&Identity> for Subject {
+    fn from(value: &Identity) -> Self {
+        match value {
+            Identity::App(id) => Self::from(id),
+            Identity::Container(id) => Self::from(id),
+            Identity::Daemon(id) => Self::from(id),
+            Identity::Machine(id) => Self::from(id),
+            Identity::Environment(id) => Self::from(id),
+            Identity::Instance(id) => Self::from(id),
+            Identity::Zone(zone) => Self::from(zone),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
 enum Node {
-    Text(String),
     List(Vec<Self>),
-    Record(BTreeMap<String, Self>),
+    Record {
+        id: Option<Identity>,
+        #[serde(flatten)]
+        fields: BTreeMap<String, Self>,
+    },
     Other(IgnoredAny),
 }
 
 impl Node {
-    fn found(&self, identity: &str) -> Vec<Vec<Value>> {
+    fn found(&self, holder: &Subject) -> Vec<Vec<Value>> {
         let children = match self {
-            Self::Record(fields) if matches!(fields.get("id"), Some(Self::Text(id)) if id == identity) => return vec![Vec::new()],
-            Self::Record(fields) => Either::Left(fields.iter().map(|(key, item)| (Value::from(key.as_str()), item))),
+            Self::Record { id: Some(id), fields: _ } if Subject::from(id) == *holder => return vec![Vec::new()],
+            Self::Record { id: _, fields } => Either::Left(fields.iter().map(|(key, item)| (Value::from(key.as_str()), item))),
             Self::List(items) => Either::Right(items.iter().enumerate().map(|(index, item)| (Value::from(index), item))),
-            Self::Text(_) | Self::Other(_) => return Vec::new(),
+            Self::Other(IgnoredAny) => return Vec::new(),
         };
-        children.flat_map(|(step, item)| item.found(identity).into_iter().map(move |path| iter::once(step.clone()).chain(path).collect())).collect()
+        children.flat_map(|(step, item)| item.found(holder).into_iter().map(move |path| iter::once(step.clone()).chain(path).collect())).collect()
     }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn emitted() -> Result<(Written, Document), EngineError> {
     const LANGUAGES: [(&str, &str, &[&str], &[&str]); 2] = [

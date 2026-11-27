@@ -1,7 +1,10 @@
 use core::time::Duration;
 use core::{assert_matches, future};
 use std::env::VarError;
+use std::fs::Permissions;
 use std::io;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::Path;
 use std::sync::Arc;
 
 use bollard::errors::Error;
@@ -13,9 +16,10 @@ use russh::{ChannelOpenFailure, Error as RusshError};
 use tokio::io::AsyncWriteExt as _;
 use tokio::time::{self, Instant};
 use zirbana_document::Ssh;
-use zirbana_drivers::docker::{DriverError, daemon, dialed};
-use zirbana_drivers::ssh::{Machine, MachineError, Ran, connected, ran, written};
-use zirbana_types::{Host, Refusal};
+use zirbana_drivers::DriverError;
+use zirbana_drivers::docker::{daemon, dialed};
+use zirbana_drivers::ssh::{Machine, Ran, connected, ran, written};
+use zirbana_types::{Host, Refusal, Scope};
 
 const USER: &str = "root";
 
@@ -29,8 +33,6 @@ pub(crate) enum Untried {
     Host(#[from] Refusal),
     #[error(transparent)]
     Key(#[from] russh::keys::ssh_key::Error),
-    #[error(transparent)]
-    Machine(#[from] MachineError),
     #[error(transparent)]
     Ssh(#[from] RusshError),
     #[error(transparent)]
@@ -84,7 +86,7 @@ async fn a_host_key_other_than_the_machines_is_refused_naming_both() -> Result<(
     let expected = (variable("ZIRBANA_TRIAL_MACHINE")?, other.fingerprint(HashAlg::Sha256), machines.fingerprint(HashAlg::Sha256));
     assert_matches!(
         &refused,
-        Err(MachineError::HostKey { host, kept, presented }) if (host, &**kept, &**presented) == (&expected.0, &expected.1, &expected.2),
+        Err(DriverError::HostKey { host, kept, presented }) if (host, &**kept, &**presented) == (&expected.0, &expected.1, &expected.2),
         "the connection ends at a host key the store does not keep, naming the kept {} and the presented {}",
         expected.1,
         expected.2
@@ -108,7 +110,7 @@ async fn tailscale_ssh_admits_a_key_it_never_saw_and_no_key_at_all() -> Result<(
 async fn a_command_answers_both_streams_and_its_exit_status() -> Result<(), Untried> {
     let machine = machine().await?;
     let started = Instant::now();
-    let answered = ran(&machine, "read line; echo \"$line\"; echo err >&2; exit 7", &b"in\n"[..]).await?;
+    let answered = ran(&machine, b"read line; echo \"$line\"; echo err >&2; exit 7", b"in\n").await?;
     written_out(format!("one exec channel took {:?}", started.elapsed())).await?;
     let expected = Ran { out: b"in\n".to_vec(), err: b"err\n".to_vec(), status: 7 };
     assert_eq!(answered, expected, "an exec channel carries its standard input in, and stdout, stderr, and the status out apart");
@@ -119,12 +121,12 @@ async fn a_command_answers_both_streams_and_its_exit_status() -> Result<(), Untr
 async fn a_file_lands_whole_at_its_mode_as_root_and_a_second_write_replaces_it() -> Result<(), Untried> {
     const FOLDER: &str = "/tmp/zirbana-trial-06-files";
     let (machine, path) = (machine().await?, format!("{FOLDER}/nested/unit.service"));
-    let removed = async || ran(&machine, &format!("rm -rf {FOLDER}"), &b""[..]).await;
+    let removed = async || ran(&machine, format!("rm -rf {FOLDER}").as_bytes(), b"").await;
     removed().await?;
     let outcome = async {
-        written(&machine, &path, 0o640, true, &b"[Unit]\nDescription=first\n"[..]).await?;
-        written(&machine, &path, 0o640, true, &b"[Unit]\nDescription=second\n"[..]).await?;
-        let read = ran(&machine, &format!("stat -c '%a %U' {path} {FOLDER}/nested; cat {path}; ls -A {FOLDER}/nested"), &b""[..]).await?;
+        written(&machine, Path::new(&path), &Permissions::from_mode(0o640), Scope::System, b"[Unit]\nDescription=first\n").await?;
+        written(&machine, Path::new(&path), &Permissions::from_mode(0o640), Scope::System, b"[Unit]\nDescription=second\n").await?;
+        let read = ran(&machine, format!("stat -c '%a %U' {path} {FOLDER}/nested; cat {path}; ls -A {FOLDER}/nested").as_bytes(), b"").await?;
         Ok::<_, Untried>(String::from_utf8(read.out).map_err(io::Error::other)?)
     }
     .await;

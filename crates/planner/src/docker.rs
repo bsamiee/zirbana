@@ -1,5 +1,5 @@
 use core::net::Ipv4Addr;
-use core::num::NonZero;
+use core::num::{NonZero, ParseIntError};
 use core::{fmt, iter};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -9,14 +9,17 @@ use bollard_stubs::models::{
     NetworkingConfig, PortBinding, RestartPolicy, RestartPolicyNameEnum, Volume, VolumeCreateRequest,
 };
 use hmac_sha256::Hash;
-use itertools::Itertools as _;
+use itertools::{Either, Itertools as _};
 use jiff::Timestamp;
 use nonempty_collections::{IntoNonEmptyIterator as _, NEVec, NonEmptyIterator as _, nebts, nev};
+use oci_spec::distribution::Reference;
 use secrecy::ExposeSecret as _;
 use zirbana_catalog::{Built, Digests, Machine, Member, Pin, Unit, Upload, pin};
 use zirbana_document::{Container, ContainerLogs};
 use zirbana_resolver::Keep;
-use zirbana_types::{Attempts, Id, Kind, Lifetime, Name, Os, Refusal, Restart, Scope, Size, Start, Stop, Subject};
+use zirbana_types::{
+    Attempts, AuthConfig, AuthConfigError, Credential, DOCKER_AUTH_CONFIG, Duration, Id, Kind, Lifetime, Name, Os, Refusal, Registry, Restart, Scope, Secret, Size, Start, Stop, Subject,
+};
 
 use self::deadline::Record;
 use crate::PlanError;
@@ -41,6 +44,8 @@ pub enum Label {
     Session,
     Engine,
     Uploads,
+    Tree,
+    Build,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,26 +56,34 @@ pub enum Store {
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
-pub const PROBE: &str = "probe";
+pub const HELPER: &str = "helper";
+
+pub const HELPER_WITHIN: Duration = Duration::from_secs(NonZero::new(600).unwrap());
 
 // --- [MODELS] --------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Gate {
+    pub within: Duration,
+    pub helper: Option<ContainerCreateBody>,
+}
 
 #[derive(Clone, PartialEq)]
 pub struct Wanted {
     pub name: String,
     pub body: ContainerCreateBody,
     pub started: bool,
-    pub helper: Option<ContainerCreateBody>,
+    pub gate: Option<Gate>,
     pub routes: NEVec<Route>,
     pub uploads: Vec<Upload>,
 }
 
 impl fmt::Debug for Wanted {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { name, body, started, helper, routes, uploads } = self;
+        let Self { name, body, started, gate, routes, uploads } = self;
         let env = body.env.as_ref().map(|env| env.iter().map(|pair| format!("{}=[REDACTED]", pair.split_once('=').map_or(pair.as_str(), |(variable, _)| variable))).collect());
         let body = ContainerCreateBody { env, ..body.clone() };
-        f.debug_struct("Wanted").field("name", name).field("body", &body).field("started", started).field("helper", helper).field("routes", routes).field("uploads", uploads).finish()
+        f.debug_struct("Wanted").field("name", name).field("body", &body).field("started", started).field("gate", gate).field("routes", routes).field("uploads", uploads).finish()
     }
 }
 
@@ -81,10 +94,30 @@ pub struct Image {
     pub routes: NEVec<Route>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub struct Signer {
+    pub host: Registry,
+    pub credential: Credential,
+}
+
+impl fmt::Debug for Signer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { host, credential: _ } = self;
+        f.debug_struct("Signer").field("host", host).finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pull {
+    Anonymous { digest: String },
+    Signed { digest: String, signer: Signer },
+    Unauthorized { host: Registry },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
 pub enum Route {
-    #[display("{_0}")]
-    Registry(String),
+    #[display("{reference}{}", signer.iter().format_with("", |Signer { host, credential: _ }, write| write(&format_args!(" signed by {host}"))))]
+    Registry { reference: String, signer: Option<Signer> },
     #[display("a build of {tag} for {platform}")]
     Build { dockerfile: &'static str, base: &'static str, platform: String, epoch: u64, tag: &'static str },
 }
@@ -140,6 +173,17 @@ pub fn endpoint(os: Os, home: &Path) -> PathBuf {
 }
 
 #[must_use]
+pub fn allocated(status: u16, message: &str) -> Option<NonZero<u16>> {
+    let bound = message.strip_suffix(" failed: port is already allocated")?;
+    let (_, address) = bound.rsplit_once("Bind for ")?;
+    let (_, digits) = address.rsplit_once(':')?;
+    match (status, digits.parse::<NonZero<u16>>()) {
+        (500, Ok(port)) => Some(port),
+        (_, Ok(_) | Err(ParseIntError { .. })) => None,
+    }
+}
+
+#[must_use]
 pub fn outdated(status: u16, message: &str) -> bool { status == 400 && message.strip_prefix("client version ").is_some_and(|rest| rest.contains(" is too new")) }
 
 #[must_use]
@@ -154,6 +198,9 @@ pub fn network(project: &str) -> NetworkCreateRequest {
     NetworkCreateRequest { name: format!("{OWN}{project}"), driver: Some("bridge".to_owned()), labels, ..NetworkCreateRequest::default() }
 }
 
+#[must_use]
+pub fn helper(within: Duration) -> HashMap<String, String> { HashMap::from([(Label::Project.to_string(), HELPER.to_owned()), (Label::Time.to_string(), within.to_string())]) }
+
 pub(crate) fn log_config(ContainerLogs { max_size: Size(size), max_files }: ContainerLogs) -> HostConfigLogConfig {
     let options = [("max-size", size.to_string()), ("max-file", max_files.to_string()), ("tag", "{{.Name}}".to_owned()), ("labels", format!("{},{}", Label::Project, Label::Name))];
     let config = options.into_iter().map(|(option, value)| (option.to_owned(), value)).collect();
@@ -164,7 +211,7 @@ pub fn wanted(
     project: &str,
     container: &Container<Keep>,
     gateway: Gateway,
-    digest: &str,
+    image: &Image,
     now: Timestamp,
     observed: &[ContainerInspectResponse],
     records: &BTreeMap<String, Record>,
@@ -181,7 +228,7 @@ pub fn wanted(
         Lifetime::Expiring { time, renew: _ } => Some(held.map_or_else(|| now.checked_add(*time.as_ref()), Ok)?),
         Lifetime::Ephemeral | Lifetime::Stable => None,
     };
-    created(project, container, ContainerCreateBody::default(), gateway, digest, deadline)
+    created(project, container, ContainerCreateBody::default(), gateway, image, deadline)
 }
 
 pub fn part(
@@ -217,20 +264,20 @@ pub fn part(
             ..ContainerCreateBody::default()
         };
         let keep = Keep { start: Start::Manual, restart: Restart::Never, ready: Some(ready), stop, .. };
-        let row = Container { id: Id { name: alias }, image: image.name.clone(), command: Some(command), lifetime: Lifetime::Ephemeral, keep, port: Some(port), on: (), .. };
-        Ok(Wanted { started: true, routes: image.routes.clone(), uploads, ..created(project, &row, base, daemon.gateway, &image.digest, None)? })
+        let row = Container { id: Id { name: alias }, image: (), command: Some(command), lifetime: Lifetime::Ephemeral, keep, port: Some(port), on: (), .. };
+        Ok(Wanted { started: true, uploads, ..created(project, &row, base, daemon.gateway, &image, None)? })
     };
     Ok(Machine { units: aliased.into_nonempty_iter().map(made).collect::<Result<_, _>>()? })
 }
 
 pub fn image(member: Member, daemon: &Daemon) -> Result<Image, PlanError> {
     match pin(member) {
-        Pin::Published { reference, digest: _ } => Ok(pulled(reference)),
+        Pin::Published { reference, digest } => Ok(pulled(reference, digest)),
         Pin::Built(Built { repositories, base, epoch, platforms, dockerfile }) => {
             let (_, digests) = platforms.iter().find(|(platform, _)| *platform == daemon.platform).ok_or_else(|| PlanError::Unbuilt { platform: daemon.platform.clone() })?;
             let held = stored(digests, daemon.store);
             let built = Route::Build { dockerfile, base, platform: daemon.platform.clone(), epoch, tag: repositories.first() };
-            let routes = repositories.nonempty_iter().map(|repository| Route::Registry(format!("{repository}@{}", digests.manifest))).chain([built]).collect();
+            let routes = repositories.nonempty_iter().map(|repository| Route::Registry { reference: format!("{repository}@{}", digests.manifest), signer: None }).chain([built]).collect();
             Ok(Image { name: (*held).to_owned(), digest: (*held).to_owned(), routes })
         }
     }
@@ -239,7 +286,50 @@ pub fn image(member: Member, daemon: &Daemon) -> Result<Image, PlanError> {
 pub fn tunnelled(backend: &Name, app: &Name, port: u16, digests: &Digests<String>, daemon: &Daemon) -> Result<Image, PlanError> {
     let held = stored(digests, daemon.store);
     let reference = format!("{}:{port}/{backend}/{app}@{}", Ipv4Addr::LOCALHOST, digests.manifest);
-    daemon.loopback.ok_or(PlanError::Untunnelled).map(|()| Image { name: held.clone(), digest: held.clone(), routes: nev![Route::Registry(reference)] })
+    daemon.loopback.ok_or(PlanError::Untunnelled).map(|()| Image { name: held.clone(), digest: held.clone(), routes: nev![Route::Registry { reference, signer: None }] })
+}
+
+pub fn images<'reference, 'pull, R>(reads: R, decoded: Result<&AuthConfig, &AuthConfigError>) -> Result<HashMap<&'reference Reference, Image>, PlanError>
+where R: IntoIterator<Item = (&'reference Reference, &'pull Pull)> {
+    let read = |reference: &Reference, digest: &str, signer: Option<&Signer>| Image {
+        name: reference.to_string(),
+        digest: digest.to_owned(),
+        routes: nev![Route::Registry { reference: reference.to_string(), signer: signer.cloned() }],
+    };
+    let (images, unsigned) = reads.into_iter().partition_map::<HashMap<_, _>, Vec<_>, _, _, _>(|(reference, pull)| match pull {
+        Pull::Anonymous { digest } => Either::Left((reference, read(reference, digest, None))),
+        Pull::Signed { digest, signer } => Either::Left((reference, read(reference, digest, Some(signer)))),
+        Pull::Unauthorized { host } => Either::Right((reference.clone(), host.clone())),
+    });
+    let Some(unsigned) = NEVec::try_from_vec(unsigned.into_iter().sorted_by_cached_key(|(reference, _)| reference.whole()).collect()) else { return Ok(images) };
+    let unheld = |(reference, host): (Reference, Registry)| {
+        let within = Box::new(Subject::Secret(Secret::Named(DOCKER_AUTH_CONFIG.to_owned())));
+        Refusal::Unresolved { subject: Subject::Image(reference.to_string()), names: Subject::Registry(host), within }
+    };
+    Err(match decoded {
+        Ok(AuthConfig { auths: _ }) => PlanError::Refused(unsigned.into_nonempty_iter().map(unheld).collect()),
+        Err(error) => PlanError::Unsigned { pulls: unsigned, source: error.clone() },
+    })
+}
+
+#[must_use]
+pub fn registry() -> (Image, Wanted) {
+    const PIN: &str = "ghcr.io/distribution/distribution:3.1.2@sha256:d106962e6fe3fa69c178cec77eeeee5edb626b8df6535b7bd6b95e658a0a5ca9";
+    const DIGEST: &str = zirbana_catalog::digest(PIN).unwrap();
+    const REGISTRY: &str = "registry";
+    let (image, name) = (pulled(PIN, DIGEST), format!("{OWN}{REGISTRY}"));
+    let binding = PortBinding { host_ip: Some(Ipv4Addr::LOCALHOST.to_string()), host_port: None };
+    let kept = Mount { target: Some("/var/lib/registry".to_owned()), source: Some(name.clone()), typ: Some(MountType::VOLUME), ..Mount::default() };
+    let host_config = HostConfig {
+        port_bindings: Some(HashMap::from([("5000/tcp".to_owned(), Some(vec![binding]))])),
+        mounts: Some(vec![kept]),
+        log_config: Some(log_config(ContainerLogs::default())),
+        ..HostConfig::default()
+    };
+    let labels = Some(HashMap::from([(Label::Project.to_string(), REGISTRY.to_owned())]));
+    let body = ContainerCreateBody { image: Some(image.name.clone()), labels, host_config: Some(host_config), ..ContainerCreateBody::default() };
+    let wanted = Wanted { name, body, started: true, gate: None, routes: image.routes.clone(), uploads: Vec::new() };
+    (image, wanted)
 }
 
 pub fn config_hash(body: &ContainerCreateBody) -> Result<String, PlanError> {
@@ -297,7 +387,11 @@ pub fn planned(
         | Change::Remove { name: _ } => None,
     });
     let own = |row: &Wanted| Some(Image { name: row.body.image.clone()?, digest: labelled(row.body.labels.as_ref(), Label::Image)?.to_owned(), routes: row.routes.clone() });
-    let helped = |row: &Wanted| row.helper.as_ref().filter(move |_| row.started).and_then(|helper| helper.image.as_deref()).map(pulled);
+    #[expect(clippy::expect_used, reason = "Every helper's body names the probe's pin, which holds its digest")]
+    let helped = |row: &Wanted| {
+        let reference = row.gate.as_ref().filter(move |_| row.started).and_then(|gate| gate.helper.as_ref()?.image.as_deref())?;
+        Some(pulled(reference, zirbana_catalog::digest(reference).expect("a digest of the probe's pin")))
+    };
     let pulls = creates.flat_map(|row| iter::chain(own(row), helped(row))).map(|image| ((image.name.clone(), image.digest.clone()), image)).collect::<BTreeMap<_, _>>();
     let waves = ordered.into_iter().chunk_by(|((wave, _), _)| *wave).into_iter().map(|(_, wave)| wave.map(|(_, change)| change).collect()).collect();
     let identified = |identity: &str| Some(HashMap::from([(Label::Project.to_string(), project.to_owned()), (Label::Name.to_string(), identity.to_owned())]));
@@ -320,15 +414,15 @@ pub fn published(observed: &[ContainerInspectResponse]) -> BTreeSet<NonZero<u16>
     ports.filter_map(|port| port.parse().ok()).collect()
 }
 
-fn created(project: &str, container: &Container<Keep>, base: ContainerCreateBody, gateway: Gateway, digest: &str, deadline: Option<Timestamp>) -> Result<Wanted, PlanError> {
-    let Container { id, image, command, env, lifetime, keep: Keep { start, restart, attempts, ready, stop: Stop { signal, within: stop } }, port, logs, on: () } = container;
+fn created<I>(project: &str, container: &Container<Keep, (), I>, base: ContainerCreateBody, gateway: Gateway, image: &Image, deadline: Option<Timestamp>) -> Result<Wanted, PlanError> {
+    let Container { id, image: _, command, env, lifetime, keep: Keep { start, restart, attempts, ready, stop: Stop { signal, within: stop } }, port, logs, on: () } = container;
     let (network, name) = (network(project).name, name(project, &id.name));
     let (renewal, auto_remove) = match lifetime {
         Lifetime::Ephemeral => (None, Some(true)),
         Lifetime::Expiring { time, renew } => (renew.map(|renew| (renew, time)), None),
         Lifetime::Stable => (None, None),
     };
-    let (healthcheck, helper) = probe::gated(&name, ready.as_ref(), *port);
+    let (healthcheck, gate) = probe::gated(&name, ready.as_ref(), *port);
     let env = base.env.into_iter().flatten().chain(env.iter().map(|(key, value)| format!("{key}={value}"))).collect::<Vec<_>>();
     let extra_hosts = match gateway {
         Gateway::Bridge(address) => Some(vec![format!("host.docker.internal:{address}")]),
@@ -344,7 +438,7 @@ fn created(project: &str, container: &Container<Keep>, base: ContainerCreateBody
         Attempts::Unlimited => 0,
     };
     let body = ContainerCreateBody {
-        image: Some(image.clone()),
+        image: Some(image.name.clone()),
         env: (!env.is_empty()).then_some(env),
         cmd: command.as_ref().map(|command| command.iter().cloned().collect()),
         healthcheck,
@@ -364,27 +458,17 @@ fn created(project: &str, container: &Container<Keep>, base: ContainerCreateBody
         ..base
     };
     let marked =
-        [(Label::Project, project.to_owned()), (Label::Name, id.to_string()), (Label::ConfigHash, config_hash(&body)?), (Label::Image, digest.to_owned()), (Label::Lifetime, lifetime.to_string())];
+        [(Label::Project, project.to_owned()), (Label::Name, id.to_string()), (Label::ConfigHash, config_hash(&body)?), (Label::Image, image.digest.clone()), (Label::Lifetime, lifetime.to_string())];
     let renewed = renewal.into_iter().flat_map(|(renew, time)| [(Label::Renew, renew.to_string()), (Label::Time, time.to_string())]);
     let labels = iter::chain(marked, renewed).chain(deadline.map(|instant| (Label::Deadline, instant.to_string()))).map(|(key, value)| (key.to_string(), value));
     let started = match start {
         Start::Boot => true,
         Start::Login | Start::Manual => false,
     };
-    Ok(Wanted {
-        name,
-        body: ContainerCreateBody { labels: Some(body.labels.into_iter().flatten().chain(labels).collect()), ..body },
-        started,
-        helper,
-        routes: nev![Route::Registry(image.clone())],
-        uploads: Vec::new(),
-    })
+    Ok(Wanted { name, body: ContainerCreateBody { labels: Some(body.labels.into_iter().flatten().chain(labels).collect()), ..body }, started, gate, routes: image.routes.clone(), uploads: Vec::new() })
 }
 
-fn pulled(reference: &str) -> Image {
-    let digest = zirbana_catalog::digest(reference).unwrap_or(reference);
-    Image { name: reference.to_owned(), digest: digest.to_owned(), routes: nev![Route::Registry(reference.to_owned())] }
-}
+fn pulled(reference: &str, digest: &str) -> Image { Image { name: reference.to_owned(), digest: digest.to_owned(), routes: nev![Route::Registry { reference: reference.to_owned(), signer: None }] } }
 
 const fn stored<D>(Digests { manifest, config }: &Digests<D>, store: Store) -> &D {
     match store {
@@ -397,7 +481,7 @@ fn named(held: &ContainerInspectResponse) -> Option<&str> { held.name.as_deref()
 
 fn inspected(held: &ContainerInspectResponse) -> Option<&HashMap<String, String>> { held.config.as_ref()?.labels.as_ref() }
 
-fn labelled(labels: Option<&HashMap<String, String>>, key: Label) -> Option<&str> { labels?.get(key.to_string().as_str()).map(String::as_str) }
+pub(crate) fn labelled(labels: Option<&HashMap<String, String>>, key: Label) -> Option<&str> { labels?.get(key.to_string().as_str()).map(String::as_str) }
 
 macro_rules! resources {
     (updated: $($updated:ident),+; fixed: $($fixed:ident),+) => {
@@ -433,3 +517,4 @@ pub mod access;
 pub mod deadline;
 pub mod guest;
 mod probe;
+pub mod registry;

@@ -25,8 +25,8 @@ fn escaped(words: impl IntoIterator<Item: AsRef<str>>) -> String { words.into_it
 fn docker_answers_inside_a_guest() -> io::Result<()> {
     let (arguments, runtime) = (env::args_os().skip(1).collect::<Vec<_>>(), Builder::new_current_thread().enable_all().build()?);
     writeln!(io::stdout(), "ran with {}", escaped(arguments.iter().map(|word| word.to_string_lossy())))?;
-    let socket = endpoint(Os::Linux, Path::new("/"));
-    if let Some(mut again) = runtime.block_on(accessed(&socket, &arguments)).map_err(io::Error::other)? {
+    let (home, socket) = (env::home_dir().ok_or(io::ErrorKind::NotFound)?, endpoint(Os::Linux, Path::new("/")));
+    if let Some(mut again) = runtime.block_on(accessed(&home, &socket, &arguments)).map_err(io::Error::other)? {
         return Err(again.exec());
     }
     let version = runtime.block_on(reached(&socket).map_err(io::Error::other)?.version()).map_err(io::Error::other)?.version;
@@ -71,7 +71,7 @@ fn docker_installs_on_a_fresh_linux_guest() -> io::Result<()> {
         (Some(0), vec![invocation.as_str(), invocation.as_str(), reached.as_str()]),
         "one run that installs Docker {RELEASE} and joins the group, and one under `sg docker -c` with the same words that reaches it\n{stdout}\n{stderr}"
     );
-    let kept = guest.limactl(["shell", "--workdir", "/", GUEST, "test", "-s", "/etc/apt/sources.list.d/docker.list"])?.status;
-    assert!(kept.success(), "Docker's repository stays, where `test -s` of its list exited {kept}");
+    let kept = guest.limactl(["shell", "--workdir", "/", GUEST, "sh", "-c", r#"test -s /etc/apt/sources.list.d/docker.list && test -s "$HOME/.zirbana/lib/install.sh""#])?.status;
+    assert!(kept.success(), "Docker's repository stays and its pinned script is kept at `lib/install.sh` of the engine's folder, where `test -s` of both exited {kept}");
     Ok(())
 }

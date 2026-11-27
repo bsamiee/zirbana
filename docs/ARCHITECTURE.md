@@ -87,13 +87,15 @@ Check and resolve:
 
 Plan and apply:
 - Units belong to `planner`: a unit is what one plan can change, and `resolver` returns resources per environment
-- `planner` takes live state as a value a driver read and names each change as data, a procedure among them
+- `planner` takes live state as a value a driver read and names each change as data, a share step among them
+- `planner` judges what a driver read: a registry's answer, Docker's untyped refusals, `launchctl` text, and what `tend` removes
+- `drivers` sends each request and returns what it read, and judges none of it
 - Planning sits apart from execution, as Omicron and Polars keep them
 - `planner` holds each container's create body, config hash, and network, each daemon's property list or unit, and the plan
 - `executor` orders a plan's changes, bounds how many run at once, and calls each through its `Drivers` trait, which the binary implements over `drivers`
+- `executor` carries the engine's own copy, the `tend` timer, each stage of container changes, then each daemon, and a login agent before its guest
+- `executor` looks up no procedure: the binary carries a share's steps through `share` of `drivers`
 - `drivers` carries out one change from the planner's own `Change`, whose Docker bodies are `bollard`'s models by re-export, with no conversion
-- `catalog` and `resolver` hold data alone: a plan names a procedure as data, and `executor` looks it up
-- Traits of procedures sit in `types`, the low crate, as `uv-types` and OpenDAL's core hold theirs: `drivers` implements them, and `executor` calls them
 
 Engine keeps no copy of a document between commands. Each command that starts from a definition emits again, and an act by name finds its backend and store by running the definition again; `sandbox`, a bare fixture, and `tend` run without a definition.
 
@@ -111,8 +113,15 @@ Drivers make resources real: each reads a live system and changes it, and `plann
 |  [06]   | `ssh`        | Every machine                         | One `russh` client for drivers [01] to [03]   | None                             |
 |  [07]   | `git`        | Consuming repository's working tree   | `gix`, and `git daemon` serving a snapshot    | Snapshot ref                     |
 |  [08]   | `secrets`    | Secret store of an environment        | HTTPS download of its config                  | Secret store                     |
-|  [09]   | `procedure`  | Shares inside a running part          | SQL, Valkey ACL, signed S3 calls, at loopback | Part itself                      |
-|  [10]   | `cluster`    | K3s                                   | Kubernetes API by `kube`, no controller loop  | Cluster objects                  |
+|  [09]   | `share`      | Shares inside a running part          | SQL, Valkey ACL, signed S3 calls, at loopback | Part itself                      |
+|  [10]   | `registry`   | Image manifests at their registry     | HTTPS `HEAD` with Basic or Bearer             | None                             |
+|  [11]   | `cluster`    | K3s                                   | Kubernetes API by `kube`, no controller loop  | Cluster objects                  |
+
+Modules:
+- `docker` holds `access`, `context`, `guest`, `probe`, `registry`, `solve`, and `sweep`, which removes what has ended
+- `supervisor` holds `launchd` and `systemd`, and reads and removes the files its daemons leave
+- `share` holds `postgres`, `valkey`, and `seaweedfs`, one file per member
+- `error` holds the crate's one `DriverError`, and `fetch` the one bounded request and read each HTTP call of `drivers` makes
 
 Reading live systems:
 - `docker`, `machine`, and `supervisor` keep no second copy of reality: a live system is asked what exists, and labels and marked files say what the product owns
@@ -121,6 +130,8 @@ Reading live systems:
 - `planner` builds each create body, takes its config hash, and compares both with labels `docker` read, and `docker` sends that body
 - `vendor` keeps a record, since no vendor API is certain to say which resources a backend owns, and OpenTofu keeps it
 - `cluster` plans over the objects it reads as every driver's observed state, and no controller loop runs inside the engine
+- `tend` reads through `docker::sweep` and `supervisor::held`, `planner`'s `tend` decides each removal, and `sweep::cleared` and `supervisor::tidied` carry it out
+- Helper containers of the engine, a probe's and a closure reading's, state their own end in a label, and `tend` removes each past that end
 
 Machines:
 - Machine baselines under `scheduling: 'machine'` are fixed: Docker Engine, Git, `tailscaled`, the engine's `tend` timer, and daemon units the engine writes
@@ -131,13 +142,13 @@ Machines:
 - Vendor machine resources hold their first-boot fields (`user_data`, `ssh_keys`) under `ignore_changes`, and a later key is a marked file of the baseline
 - Machines join the tailnet with their container subnets through their auth key
 - Deploying computer and CI join the tailnet and reach a machine by its Tailscale SSH rules
-- Files reach a machine on an exec channel's standard input through `install -D -m <mode> /dev/stdin <path>.tmp`, then `mv -f` into place
-- Writes needing root run each step through `sudo -n`, for `root` and a sudo user alike, and no SFTP client enters
+- Files reach a machine on an exec channel's standard input, staged by `mktemp` beside their path, checked for their byte count, then moved into place by `mv -f`
+- Steps needing root run through one wrapper of `ssh`: as written under `root`, through `sudo -n` under any other user, and no SFTP client enters
 - `ssh` is one client for everything: `bollard`'s own SSH route starts the system `ssh` program
 - Engine hands `bollard` a custom transport, a local Unix stream or `docker system dial-stdio` on a `russh` exec channel per request, naming the API version on each path
 - `supervisor` writes property lists and units itself: `service-manager` runs on the local host alone, loads through the legacy `launchctl load`, and reads no drift
 - `planner` gives the bytes of each property list and unit, property lists through `quick-xml`'s writer since `plist` requires `time`, and `supervisor` writes the files
-- `supervisor` writes the `tend` timer and the backup timer of each stateful instance
+- `supervisor` writes the `tend` timer
 
 Builds:
 - `docker` builds each image from a multi-stage Dockerfile the engine generates in memory, and no consumer writes a build file
@@ -145,16 +156,17 @@ Builds:
 - `git` writes a working tree's snapshot as one Git tree object limited by pathspecs to the paths builds need
 - Snapshots touch no index, branch, or stash of a user
 - `git` writes ref `refs/zirbana/snapshots/<tree>` and serves the repository on a loopback port with `git daemon`, and a machine's daemon reaches it by an SSH remote forward
-- `gix` writes that snapshot: `git2` runs no external filter, and the `ignore` crate drops tracked files that match an ignore pattern
-- `docker/context.rs` reads an app's paths, context being Docker's word, and a build request holds the Dockerfile alone, the builder fetching the snapshot with Git
+- `gix` writes that snapshot through its own filter pipeline, where `git2` runs no external filter
+- Folders inside a Git repository are snapshotted within it, a Jujutsu workspace through `jj`, and other folders under their ignore files
+- Build requests hold the Dockerfile alone, and the builder fetches the snapshot with Git from the `git://` URL of build argument `SOURCE`
 - Closures of pnpm and Cargo are read from the snapshot's manifests and lockfile, of uv and .NET by that tool's command in a container of its base
+- `docker/context.rs` runs that command in a helper container with the files it reads uploaded under `repo/`, `REPO` of `catalog`
 - Container readings of a closure are kept under a hash of the image, the command, and the bytes of each file read
 - Under `'machine'` an app image reaches a machine through a registry on the deploying computer, tunnelled by an SSH remote forward
 
-Procedures:
-- Backup, restore, and upgrade of each form are implementations in `drivers` of the procedure traits of `types`
-- Share procedures take no trait: `drivers` chooses each form's by a `match` over its member form
-- `postgres`, `valkey`, and `seaweedfs` of `drivers` hold each member's share steps, and `procedure` runs the steps `planner` names
+Shares:
+- Share procedures take no trait: `share` of `drivers` chooses each member's by a `match` over its member
+- `share` reads each share a running part holds, hands it to `planner`, and runs the steps `planner` names
 
 ### [02.3]-[STORE]
 
@@ -179,7 +191,7 @@ Locks and reconciliation:
 - Reconciliations hold the lock of each unit they change until they publish one release outcome of their environment
 - Interrupted reconciliations record their unfinished generation, which a later reconciliation resumes before advancing it
 
-Docker objects, daemons, shares, and cluster objects are read from the systems that hold them, and vendor resources and secrets are stored. A container's expiry is a label on it, never a record of the store.
+Docker objects, daemons, shares, and cluster objects are read from the systems that hold them, and vendor resources and secrets are stored. A container's expiry is a label on it and its renewed deadline a file of the engine's folder, never a record of the store.
 
 ### [02.4]-[OPENTOFU]
 
@@ -237,6 +249,8 @@ flowchart LR
 
 Types and their homes:
 - Shapes that `catalog` or `providers` must name sit in `types`, with a daemon's scope, which `drivers` reads: names, identities, categories, `keep`, lifetimes, measures, refusals
+- `types` holds `Text`, the decoder refusing a NUL in text a shell line takes, and `VariableName`, the name a base's `env` holds
+- `types` holds registry hosts and the credentials `DOCKER_AUTH_CONFIG` decodes to, since a refusal names a registry
 - Each vendor and member owns its option types in its own file of `providers` or `catalog`, and `document`, above both, holds the document type that names them
 - `document` holds every other shape of the document, each slot a plain enum of its forms
 - Engine and schema cannot disagree: they are the same types
@@ -446,12 +460,12 @@ One repository, `github.com/bsamiee/zirbana`, private under the MIT license of i
 ```text
 zirbana
 ├── crates
-│   ├── types           # names, identities, keep, lifetimes, measures, refusals, traits of procedures
+│   ├── types           # names, identities, keep, lifetimes, measures, refusals, text, registry credentials
 │   ├── document        # document type, its slots over catalog and providers, decode, rules across fields
 │   ├── resolver        # model to resources of each environment: defaults, forms, placement, refusals; pure
-│   ├── planner         # units, ordering, wanted against live: bodies, hashes, units, share steps, sessions
+│   ├── planner         # units, ordering, wanted against live: bodies, hashes, share steps, sessions, judgments
 │   ├── executor        # apply: orders and bounds a plan's changes through its Drivers trait
-│   ├── drivers         # docker, machine, supervisor, vendor, network, ssh, git, secrets, cluster, shares, fetch
+│   ├── drivers         # docker, machine, supervisor, ssh, git, secrets, share, registry, fetch, error
 │   ├── catalog         # a file per member until its second form, bases, pins
 │   ├── providers       # a file per vendor: typed vendor values to provider resources
 │   ├── store           # everything stored: record, OpenTofu state, history, locks
@@ -483,12 +497,12 @@ Crates, what each holds, and whose name and boundary it follows:
 
 | [INDEX] | [CRATE]     | [HOLDS]                                                         | [PRECEDENT]                                             |
 | :-----: | :---------- | :-------------------------------------------------------------- | :------------------------------------------------------ |
-|  [01]   | `types`     | What `catalog` and `providers` name, `Tagged`, procedure traits | `uv-types`, `restate-types`, Omicron `nexus-types`      |
+|  [01]   | `types`     | What `catalog` and `providers` name, `Tagged`, `Text`           | `uv-types`, `restate-types`, Omicron `nexus-types`      |
 |  [02]   | `document`  | Document type, slot enums, `decoded` failing at each field      | `biome_configuration`, `rspack_binding_api`             |
 |  [03]   | `resolver`  | Model to resources, pure                                        | `uv-resolver`, `biome_resolver`, `rolldown_resolver`    |
-|  [04]   | `planner`   | Units, ordering, wanted against live                            | Omicron's reconfigurator planning, `polars-plan`        |
+|  [04]   | `planner`   | Units, ordering, wanted against live, judgments of reads        | Omicron's reconfigurator planning, `polars-plan`        |
 |  [05]   | `executor`  | Order and bound of a plan's changes, its `Drivers` trait        | Omicron's reconfigurator execution, `polars-mem-engine` |
-|  [06]   | `drivers`   | Driver modules with their programs, share steps, `fetch`        | Vector `sinks`, `restate-metadata-providers`, diesel    |
+|  [06]   | `drivers`   | Driver modules with their programs, share steps, `fetch`, error | Vector `sinks`, `restate-metadata-providers`, diesel    |
 |  [07]   | `catalog`   | Member files, `bases`, pins                                     | Biome and oxc rules, testcontainers-modules             |
 |  [08]   | `providers` | File per vendor, with its provider's version and lock hashes    | `restate-metadata-providers`, nixpacks `providers`      |
 |  [09]   | `store`     | Everything stored                                               | `restate-metadata-store`, `uv-state`, Omicron `ledger`  |
@@ -512,12 +526,14 @@ Catalog and providers:
 - Vector keeps `kafka.rs` beside `sources/kafka` and `sinks/kafka` the same way
 - Categories are values of `Category` in `types`, `queue` and `stream` among them, and no module stands for one
 - Each base (`node`, `python`, `dotnet`, `rust`, `files`) owns its option types in `catalog/src/bases.rs`, and a base with a Dockerfile generator is a module of `bases`
+- `bases` states names its builds share with `document` and `drivers`: build arguments `SOURCE` and `SOURCE_DATE_EPOCH`, and `REPO`, the folder a closure reading uploads into
+- `catalog/src/seaweedfs.rs` states `REGION`, the region each SeaweedFS call is signed in and an app's variable holds
 - Each member's pin is a typed constant of its file in `catalog/src`, read at compile time, and the PostgreSQL image's Dockerfile sits beside its file
 - Vendor option types sit in `providers/src/<vendor>.rs`, each with a Rust name like `cloudflare::Zone` and a schema name like `CloudflareZone`
 - Schema names join vendor and type through `#[schemars(rename)]`, since schemars numbers a repeated name and `module_name_repetitions` refuses `cloudflare::CloudflareZone`
 
 Tests:
-- `tests` is one Cargo package that reads every engine crate as a consumer does, each library's own harness off
+- `tests` is one Cargo package that reads every engine crate but `drivers` as a consumer does, each library's own harness off
 - `tests/fixtures` holds the fixtures, and `tests/src/snapshots` the `insta` snapshots
 - `live-tests` sits apart and outside the default build, as Omicron keeps its own, each case a trial of a real system that stays
 - Gate runs the `here::` cases of `live-tests` alone, which reach nothing outside their process
@@ -590,6 +606,8 @@ Edges:
 - `codegen` reads the description for builders and one record per app for each app's file, naming `catalog` for `Member` and `Property`
 - `xtask` derives the description through `codegen`, `document`, which names each crate owning option types, and `types`, and no crate names `xtask`
 - No worker crate uses an engine crate or the reverse, `tests` can use both, and `live-tests` alone uses a worker crate with `drivers`
+- `drivers` is named by `zirbana-cli` and `live-tests` alone, so a judgment `tests` checks sits in `planner`
+- Work schema's script and version are files of `worker`, `postgres.sql` and `postgres.version`, and `catalog` includes both by path with no crate edge
 - `zirbana` names no engine crate and reaches the engine as a binary, building on stable Rust as a consumer's app does
 
 ### [06.5]-[RULES]

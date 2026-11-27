@@ -1,6 +1,6 @@
 use core::num::NonZero;
 use core::{assert_matches, iter};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
@@ -9,7 +9,7 @@ use nonempty_collections::NEVec;
 use rstest::rstest;
 use zirbana_document::{CommandLine, Daemon, Document, DocumentError, Program};
 use zirbana_planner::PlanError;
-use zirbana_planner::supervisor::{Act, Change, Status, disabled, files, located, planned, prefixed, status, timer};
+use zirbana_planner::supervisor::{Act, Change, Status, disabled, files, labels, located, planned, prefixed, status, timer};
 use zirbana_resolver::{Keep, Resources, resolved};
 use zirbana_types::{By, Duration, Field, Kind, Name, Os, Ready, Refusal, Rule, Scope, Subject, Supervisor, TcpProbe};
 
@@ -123,6 +123,37 @@ fn unreadable_answer_fails_naming_its_command_exit_and_output(#[case] os: Os, #[
 fn override_database_holds_a_label_disabled_alone(#[case] label: &str, #[case] want: bool) {
     let printed = "\tdisabled services = {\n\t\t\"zirbana.tools.local.idler\" => disabled\n\t\t\"zirbana.tools.local.stray\" => enabled\n\t}\n";
     assert_eq!(disabled(printed, label), want, "`launchctl print-disabled` holding {label}");
+}
+
+#[test]
+fn domain_answer_lists_the_loaded_labels_of_its_services_under_the_prefix_alone() -> Result<(), Refusal> {
+    let printed = [
+        "gui/501 = {",
+        "\ttype = login",
+        "\tendpoint destination = com.apple.xpc.launchd.domain.user.501",
+        "\tservices = {",
+        "\t\t   17473      1 \tapp.rasm.atelier.server",
+        "\t\t       0      - \tzirbana.tools.local.sync",
+        "\t\t   20474     -1 \tzirbana.tools.local.idler",
+        "\t\t       0      0 \tzirbana.tools.production.sync",
+        "\t}",
+        "",
+        "\texternally-hosted endpoints = {",
+        "\t\t0x100263    M   A   zirbana.tools.local.relay",
+        "\t}",
+        "",
+        "\tdisabled services = {",
+        "\t\t\"zirbana.tools.local.stray\" => enabled",
+        "\t\t\"zirbana.tools.local.idler\" => disabled",
+        "\t}",
+        "",
+        "\tproperties = gui | gui login",
+        "}",
+    ]
+    .join("\n");
+    let want = BTreeSet::from(["zirbana.tools.local.idler", "zirbana.tools.local.sync"].map(str::to_owned));
+    assert_eq!(labels(&printed, &prefix()?), want, "the services of `launchctl print gui/501` under `zirbana.tools.local.`, and no endpoint or override");
+    Ok(())
 }
 
 // --- [PROGRAMS]

@@ -3,7 +3,7 @@
     "backend": "tools",
     "local": {
         "docker": { "cpus": 4, "memory": "8GiB", "start": "login" },
-        "containers": [{ "id": "container:scratch", "image": "<image>", "lifetime": { "expiring": { "time": "2d", "renew": "activity" } } }],
+        "containers": [{ "id": "container:scratch", "image": "busybox:1.37.0", "lifetime": { "expiring": { "time": "2d", "renew": "activity" } } }],
         "daemons": [{ "id": "daemon:sync", "command": ["/opt/sync/sync", "--watch"], "keep": { "start": "login", "restart": "on-failure" } }]
     }
 }

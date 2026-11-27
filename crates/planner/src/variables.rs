@@ -4,7 +4,7 @@ use core::num::NonZero;
 use std::collections::BTreeMap;
 
 use secrecy::{ExposeSecret as _, SecretString};
-use zirbana_catalog::{Base, Member, Property, ports};
+use zirbana_catalog::{Base, Member, Property, REGION, ports};
 use zirbana_document::{App, Source};
 use zirbana_types::{Duration, Kind, Name, reserved};
 
@@ -24,7 +24,6 @@ pub enum Connection<'share> {
 #[must_use]
 pub fn outputs(connection: Connection<'_>, member: Member, loopback: &BTreeMap<NonZero<u16>, NonZero<u16>>) -> Option<Vec<(Property, SecretString)>> {
     const HOST: Ipv4Addr = Ipv4Addr::LOCALHOST;
-    const REGION: &str = "us-east-1";
     let published = ports(member).iter().map(|port| loopback.get(port).copied()).collect::<Option<Vec<_>>>()?;
     let url = |role: &str, password: &SecretString, port: NonZero<u16>, database: &str| format!("postgresql://{role}:{}@{HOST}:{port}/{database}?sslmode=disable", password.expose_secret());
     let given = match (connection, &published) {

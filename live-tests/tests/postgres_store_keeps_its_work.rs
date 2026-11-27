@@ -16,10 +16,10 @@ use serde::de::DeserializeOwned;
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use tokio::process::Command;
-use tokio::time::error::Elapsed;
 use tokio::time::{self, Instant};
-use zirbana_catalog::{Member, machine};
-use zirbana_drivers::docker::{Docker, DriverError, changed, daemon, reached};
+use zirbana_catalog::{Member, WORK_VERSION, machine};
+use zirbana_drivers::DriverError;
+use zirbana_drivers::docker::{Docker, changed, daemon, reached};
 use zirbana_planner::PlanError;
 use zirbana_planner::docker::{Change, image};
 use zirbana_types::{Category, Generated, Name, Refusal};
@@ -463,11 +463,11 @@ async fn stored<T>(case: &str, run: impl AsyncFnOnce(&PgPool, &str) -> Result<T,
 async fn install_again_changes_nothing_and_another_version_is_refused_by_its_number() -> Result<(), Failed> {
     let refused = stored("install", async |pool, _| {
         install(pool, [UPLOADS]).await?;
-        sqlx::query("UPDATE zirbana.self SET version = 2").execute(pool).await?;
+        sqlx::query("UPDATE zirbana.self SET version = version + 1").execute(pool).await?;
         Ok(install(pool, [UPLOADS]).await)
     })
     .await?;
-    assert_matches!(refused, Err(WorkerError::Version { installed: 2 }), "a schema of another version is refused by its number");
+    assert_matches!(refused, Err(WorkerError::Version { installed }) if installed == WORK_VERSION + 1, "a schema one version past the stated one is refused by its number");
     Ok(())
 }
 
@@ -611,7 +611,7 @@ async fn store_renews_a_running_lease_on_the_real_clock_past_its_length() -> Res
 fn opening(url: &str) -> Result<Open, serde_path_to_error::Error<serde_json::Error>> { decoded(&format!(r#"{{"source":{{"queue":{{"store":"postgres","url":"{url}","name":"uploads"}}}}}}"#)) }
 
 #[tokio::test]
-async fn task_renews_a_lease_no_poll_asks_for_past_a_failed_renewal_and_no_rival_reads_its_job() -> Result<(), Failed> {
+async fn task_renews_a_lease_past_a_failed_renewal_then_hears_its_next_job_first_and_no_rival_reads_its_job() -> Result<(), Failed> {
     let (mine, rivals, held) = on("task", async |server| {
         let pool = server.database("store", &[UPLOADS], &[]).await?;
         sqlx::query("ALTER SYSTEM SET track_functions = 'pl'").execute(&pool).await?;
@@ -644,19 +644,21 @@ async fn task_renews_a_lease_no_poll_asks_for_past_a_failed_renewal_and_no_rival
         };
         let (dropped, rival, second) = tokio::join!(window, answers(&rival), answers(&second));
         dropped?;
-        let mine = time::timeout(Duration::from_secs(2), worker.poll(false)).await;
         let held = sqlx::query_scalar::<_, bool>("SELECT lease_until > clock_timestamp() + interval '10 s' AND attempt = 1 AND delivery = $2::uuid FROM zirbana.job WHERE id = $1::uuid")
             .bind(&id)
             .bind(&delivery)
             .fetch_one(&pool)
             .await?;
         let reads = sqlx::query_scalar::<_, i64>("SELECT coalesce(sum(calls), 0)::bigint FROM pg_stat_user_functions WHERE schemaname = 'zirbana' AND funcname = 'lease'").fetch_one(&pool).await?;
+        let next = Sender::new(pool.clone())?.send("uploads", decoded(r#"{"payload":{}}"#)?).await?;
+        let (heard, following, _, _) = work(Some(worker.poll(true).await?))?;
         worker.complete(taken, delivery, Outcome::Completed).await?;
+        worker.complete(heard.clone(), following, Outcome::Completed).await?;
         let done = sqlx::query_scalar::<_, String>("SELECT state::text FROM zirbana.job WHERE id = $1::uuid").bind(&id).fetch_one(&pool).await?;
-        Ok((mine, ([coded(rival)?, coded(second)?].concat(), (60..=83).contains(&reads)), (held, done)))
+        Ok(((heard, next), ([coded(rival)?, coded(second)?].concat(), (60..=83).contains(&reads)), (held, done)))
     })
     .await?;
-    assert_matches!(mine, Err(Elapsed { .. }), "a poll once the store recovered hears neither the renewal failures it outlasted nor a cancel");
+    assert_eq!(mine.0, mine.1, "the first answer its task hears once the store recovered is the next job, ahead of which sits no renewal failure it outlasted and no cancel");
     assert_eq!(rivals, (Vec::new(), true), "no rival reads the job its task kept renewing, and each reads once a second, no more and no less");
     assert_eq!(held, (true, "done".to_owned()), "the lease holds at its first attempt under its first delivery, and its holder completes it");
     Ok(())

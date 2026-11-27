@@ -1,41 +1,64 @@
+use core::time::Duration;
+use std::ffi::OsStr;
+use std::fs::Permissions;
+use std::io;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::Path;
+
 use bollard::body_full;
-use bollard::container::LogOutput;
+use bollard::container::{AttachContainerResults, LogOutput};
 use bollard::errors::Error;
-use bollard::models::{ContainerCreateBody, ContainerCreateResponse};
-use bollard::query_parameters::{LogsOptions, RemoveContainerOptions, UploadToContainerOptions};
+use bollard::models::{ContainerCreateBody, ContainerCreateResponse, ContainerWaitResponse, HostConfig, HostConfigLogConfig};
+use bollard::query_parameters::{AttachContainerOptions, UploadToContainerOptions};
 use futures::TryStreamExt as _;
-use zirbana_catalog::Evaluation;
+use nonempty_collections::NEVec;
+use tokio::time::error::Elapsed;
+use tokio::{task, time};
+use validated::Validated;
+use zirbana_catalog::{Evaluation, REPO, reading};
+use zirbana_planner::docker::{HELPER_WITHIN, helper};
+use zirbana_planner::folder::{Own, kept};
+use zirbana_store::written;
+use zirbana_types::Scope;
 
-use super::{Docker, DriverError, gone, pulled, warned};
+use super::{Docker, archived, discarded, gone, pulled, warned};
+use crate::{Call, DriverError, ssh};
 
-pub async fn evaluated(docker: &Docker, evaluation: Evaluation<'_>) -> Result<Vec<u8>, DriverError> {
-    let Evaluation { image, files, workdir, command } = evaluation;
-    if gone(docker.inspect_image(image).await)?.is_none() {
-        pulled(docker, image, None).await?;
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub async fn evaluated(docker: &Docker, scope: Scope, home: &Path, evaluation: Evaluation<'_>) -> Result<Vec<u8>, NEVec<DriverError>> {
+    let key = reading(&evaluation);
+    let stored = kept(scope, home, Own::Reading { key: &key });
+    match fs_err::tokio::read(&stored).await {
+        Ok(held) => return Ok(held),
+        Err(absent) if absent.kind() == io::ErrorKind::NotFound => {}
+        Err(failed) => return Err(DriverError::from(failed).into()),
     }
-    let body = ContainerCreateBody { image: Some(image.to_owned()), cmd: Some(command.clone()), working_dir: Some(workdir), ..ContainerCreateBody::default() };
-    let ContainerCreateResponse { id, warnings } = docker.create_container(None, body).await?;
+    let Evaluation { image, files, workdir, command } = evaluation;
+    let archive = archived(files.into_iter().map(|(path, bytes)| (Path::new(REPO).join(path), 0o644, 0, 0, bytes))).map_err(DriverError::from)?;
+    if gone(docker.inspect_image(image).await)?.is_none() {
+        pulled(docker, image, None, None).await?;
+    }
+    let host_config = HostConfig { log_config: Some(HostConfigLogConfig { typ: Some("none".to_owned()), config: None }), ..HostConfig::default() };
+    let body = ContainerCreateBody {
+        image: Some(image.to_owned()),
+        cmd: Some(command.clone()),
+        working_dir: Some(workdir),
+        labels: Some(helper(HELPER_WITHIN)),
+        host_config: Some(host_config),
+        ..ContainerCreateBody::default()
+    };
+    let ContainerCreateResponse { id, warnings } = docker.create_container(None, body).await.map_err(DriverError::from)?;
     warned(&id, warnings);
-    let ran = async {
-        let mut archive = tar::Builder::new(Vec::new());
-        for (path, bytes) in files {
-            let mut header = tar::Header::new_gnu();
-            header.set_size(u64::try_from(bytes.len()).map_err(std::io::Error::other)?);
-            header.set_mode(0o644);
-            archive.append_data(&mut header, format!("repo/{path}"), bytes)?;
-        }
+    let contained = async {
         let root = UploadToContainerOptions { path: "/".to_owned(), ..UploadToContainerOptions::default() };
-        docker.upload_to_container(&id, Some(root), body_full(archive.into_inner()?.into())).await?;
+        docker.upload_to_container(&id, Some(root), body_full(archive.into())).await?;
+        let attached = AttachContainerOptions { stream: true, stdout: true, stderr: true, ..AttachContainerOptions::default() };
+        let AttachContainerResults { output, input: _ } = docker.attach_container(&id, Some(attached)).await?;
         docker.start_container(&id, None).await?;
-        let ended = docker.wait_container(&id, None).try_fold(0, async |_, answer| Ok(answer.status_code)).await;
-        let code = ended.or_else(|error| match error {
-            Error::DockerContainerWaitError { error: _, code } => Ok(code),
-            error => Err(error),
-        })?;
-        let logs = docker.logs(&id, Some(LogsOptions { stdout: true, stderr: true, ..LogsOptions::default() }));
-        let (printed, said) = logs
-            .try_fold((Vec::new(), Vec::new()), async |(mut printed, mut said), output| {
-                match output {
+        let (printed, said) = output
+            .try_fold((Vec::new(), Vec::new()), async |(mut printed, mut said), part| {
+                match part {
                     LogOutput::StdOut { message } => printed.extend_from_slice(&message),
                     LogOutput::StdErr { message } => said.extend_from_slice(&message),
                     LogOutput::StdIn { message: _ } | LogOutput::Console { message: _ } => {}
@@ -43,11 +66,24 @@ pub async fn evaluated(docker: &Docker, evaluation: Evaluation<'_>) -> Result<Ve
                 Ok((printed, said))
             })
             .await?;
-        (code == 0).then_some(printed).ok_or_else(|| DriverError::Evaluated { image: image.to_owned(), command: command.join(" "), code, said: String::from_utf8_lossy(&said).into_owned() })
+        let code = match docker.wait_container(&id, None).try_next().await {
+            Ok(Some(ContainerWaitResponse { status_code, error: _ })) => status_code,
+            Err(Error::DockerContainerWaitError { error: _, code }) => code,
+            Ok(None) => return Err(DriverError::Unanswered { subject: id.clone() }),
+            Err(failed) => return Err(failed.into()),
+        };
+        if code == 0 {
+            return Ok(printed);
+        }
+        let line = ssh::spoken(command.iter().map(OsStr::new)).display().to_string();
+        Err(DriverError::Evaluated { image: image.to_owned(), command: line, code, said: String::from_utf8_lossy_owned(said) })
     };
-    let printed = ran.await;
-    let removed = docker.remove_container(&id, Some(RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() })).await;
-    let printed = printed?;
-    removed?;
-    Ok(printed)
+    let within = Duration::from(HELPER_WITHIN);
+    let ran = time::timeout(within, contained).await.map_err(|Elapsed { .. }| DriverError::Stalled { call: Call::Evaluation { image: image.to_owned() }, within }).flatten();
+    let printed = Validated::from(ran).map2(Validated::from(discarded(docker, &id).await), |stdout, ()| stdout).ok()?;
+    let writing = task::spawn_blocking(move || -> Result<Vec<u8>, DriverError> {
+        written(&stored, Permissions::from_mode(0o644), printed.as_slice())?;
+        Ok(printed)
+    });
+    Ok(writing.await.map_err(io::Error::from).map_err(DriverError::from)??)
 }

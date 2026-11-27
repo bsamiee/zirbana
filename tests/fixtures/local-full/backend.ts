@@ -6,7 +6,7 @@ export default backend('tools', {
     local: {
         containers: [
             container('search', {
-                image: '<image>',
+                image: 'busybox:1.37.0',
                 command: ['search', '--serve'],
                 env: { LOG: 'warn' },
                 lifetime: expiring('2d', { renew: 'activity' }),

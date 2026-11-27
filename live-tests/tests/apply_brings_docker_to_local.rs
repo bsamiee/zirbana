@@ -7,17 +7,19 @@ use std::process::Stdio;
 
 use bollard::models::{ContainerInspectResponse, RestartPolicyNameEnum};
 use bollard::query_parameters::{RemoveImageOptions, WaitContainerOptions};
-use futures::{StreamExt as _, TryStreamExt as _, stream};
+use futures::TryStreamExt as _;
 use jiff::Timestamp;
 use nonempty_collections::{NEVec, nev};
 use tokio::process::Command;
 use zirbana_document::{Document, DocumentError, decoded};
-use zirbana_drivers::docker::{Docker, DriverError, changed, daemon, digest, observed, reached};
+use zirbana_drivers::DriverError;
+use zirbana_drivers::docker::{Docker, changed, daemon, observed, reached};
+use zirbana_drivers::registry::read;
 use zirbana_executor::applied;
 use zirbana_planner::PlanError;
-use zirbana_planner::docker::{Change, Image, Route, Steps, planned, project, wanted};
+use zirbana_planner::docker::{Change, Image, Route, Steps, images, planned, project, wanted};
 use zirbana_resolver::resolved;
-use zirbana_types::{Os, Refusal};
+use zirbana_types::{AuthConfig, Os, Refusal};
 
 use crate::support::socket;
 
@@ -33,8 +35,8 @@ enum Unapplied {
     Resolved(NEVec<Refusal>),
     #[error(transparent)]
     Plan(#[from] PlanError),
-    #[error("apply failed: {0:?}")]
-    Applied(NEVec<DriverError>),
+    #[error("drivers failed: {0:?}")]
+    Drivers(NEVec<DriverError>),
     #[error("the first plan pulls no image")]
     Unpulled,
     #[error(transparent)]
@@ -43,6 +45,8 @@ enum Unapplied {
     Docker(#[from] bollard::errors::Error),
     #[error(transparent)]
     Io(#[from] io::Error),
+    #[error("`images` gave no image of `{0}`")]
+    Imageless(oci_spec::distribution::Reference),
 }
 
 async fn cli(arguments: &[&str]) -> io::Result<String> {
@@ -61,11 +65,14 @@ async fn plan(docker: &Docker, document: &Document) -> Result<Steps, Unapplied> 
         _ => Os::Linux,
     };
     let containers = resolved(document, system).map_err(Unapplied::Resolved)?.containers;
-    let ((held, networks, listed, volumes), gateway, now) = (observed(docker, &document.backend).await?, daemon(docker).await?.gateway, Timestamp::now());
-    let wanted = stream::iter(containers)
-        .then(async |container| Ok::<_, Unapplied>(wanted(&project(&document.backend), &container, gateway, &digest(docker, &container.image).await?, now, &held, &BTreeMap::new())?))
-        .try_collect::<Vec<_>>()
-        .await?;
+    let ((held, networks, listed, volumes), gateway, now) = (observed(docker, &document.backend, BOUND).await.map_err(Unapplied::Drivers)?, daemon(docker).await?.gateway, Timestamp::now());
+    let pulls = read(containers.iter().map(|container| &container.image), &AuthConfig::default(), BOUND).await.map_err(Unapplied::Drivers)?;
+    let answered = images(pulls.iter().map(|(reference, pull)| (*reference, pull)), Ok(&AuthConfig::default()))?;
+    let wanting = containers.iter().map(|container| {
+        let image = answered.get(&container.image).ok_or_else(|| Unapplied::Imageless(container.image.clone()))?;
+        Ok::<_, Unapplied>(wanted(&project(&document.backend), container, gateway, image, now, &held, &BTreeMap::new())?)
+    });
+    let wanted = wanting.collect::<Result<Vec<_>, _>>()?;
     let sorted = |mut step: Vec<Change>| {
         step.sort_by_cached_key(|change| match change {
             Change::CreateNetwork(created) => created.name.clone(),
@@ -126,7 +133,7 @@ async fn apply_creates_recreates_updates_and_removes_until_its_plan_is_empty() -
     let name = |container: &str| format!("zirbana.zirbana-trial-{CASE}.local.{container}");
     let unchanged = |containers: &[&str]| Steps { waves: vec![containers.iter().map(|container| Change::Unchanged { name: name(container) }).collect()], ..Steps::default() };
     let inspected = async |container: &str| docker.inspect_container(&name(container), None).await;
-    let apply = async |document: &Document| applied(|change| changed(&docker, change), BOUND, plan(&docker, document).await?).await.map_err(Unapplied::Applied);
+    let apply = async |document: &Document| applied(|change| changed(&docker, change), BOUND, plan(&docker, document).await?).await.map_err(Unapplied::Drivers);
     let run = Box::pin(async {
         let steps = plan(&docker, &first).await?;
         let read = steps.prepared.iter().find_map(|change| match change {
@@ -141,17 +148,17 @@ async fn apply_creates_recreates_updates_and_removes_until_its_plan_is_empty() -
             | Change::Remove { name: _ } => None,
         });
         let read = read.ok_or(Unapplied::Unpulled)?;
-        applied(|change| changed(&docker, change), BOUND, steps).await.map_err(Unapplied::Applied)?;
+        applied(|change| changed(&docker, change), BOUND, steps).await.map_err(Unapplied::Drivers)?;
         let pulled = docker.inspect_image(TAG).await?.repo_digests.unwrap_or_default();
         let made = (inspected("search").await?, inspected("cache").await?, inspected("temp").await?);
         let after_first = plan(&docker, &first).await?;
         cli(&["start", &name("temp")]).await?;
         apply(&second).await?;
         let (search, cache) = (inspected("search").await?, inspected("cache").await?);
-        let (held_second, _, _, _) = observed(&docker, &first.backend).await?;
+        let (held_second, _, _, _) = observed(&docker, &first.backend, BOUND).await.map_err(Unapplied::Drivers)?;
         let after_second = (plan(&docker, &second).await?, search, cache, held_second.into_iter().filter_map(|held| held.name).collect::<Vec<_>>());
         apply(&last).await?;
-        let (containers, networks, _, _) = observed(&docker, &first.backend).await?;
+        let (containers, networks, _, _) = observed(&docker, &first.backend, BOUND).await.map_err(Unapplied::Drivers)?;
         let networks = networks.iter().filter(|held| held.labels.as_ref().and_then(|labels| labels.get("zirbana.project")).is_some_and(|project| *project == format!("zirbana-trial-{CASE}.local")));
         Ok::<_, Unapplied>((read, pulled, made, after_first, after_second, plan(&docker, &last).await?, containers.len(), networks.count()))
     })
@@ -205,7 +212,7 @@ async fn apply_fails_naming_a_started_container_that_is_not_ready_and_leaves_it(
 async fn pull_that_finds_another_digest_than_the_plans_fails_naming_its_image_and_that_digest() -> Result<(), Box<dyn Error>> {
     let docker = reached(&socket().await?)?;
     let moved = format!("sha256:{}", "0".repeat(64));
-    let failures = Box::pin(changed(&docker, Change::Pull(Image { name: BASE.to_owned(), digest: moved.clone(), routes: nev![Route::Registry(BASE.to_owned())] })))
+    let failures = Box::pin(changed(&docker, Change::Pull(Image { name: BASE.to_owned(), digest: moved.clone(), routes: nev![Route::Registry { reference: BASE.to_owned(), signer: None }] })))
         .await
         .err()
         .ok_or("a pull Docker holds at no such digest passed")?;
@@ -232,7 +239,7 @@ async fn image_written_with_no_tag_is_pulled_at_latest_alone() -> Result<(), Box
     cleared(CASE).await?;
     let document = local(CASE, &format!(r#"{{"id":"container:search","image":"{REPOSITORY}","keep":{{"start":"manual","restart":"never"}}}}"#))?;
     let run = async {
-        applied(|change| changed(&docker, change), BOUND, plan(&docker, &document).await?).await.map_err(Unapplied::Applied)?;
+        applied(|change| changed(&docker, change), BOUND, plan(&docker, &document).await?).await.map_err(Unapplied::Drivers)?;
         Ok::<_, Unapplied>(cli(&["images", "--format", "{{.Repository}}:{{.Tag}}", "--filter", &reference]).await?)
     }
     .await;
@@ -260,12 +267,12 @@ async fn plan_whose_containers_removed_themselves_since_is_carried_out() -> Resu
         }
     };
     let run = async {
-        applied(|change| changed(&docker, change), BOUND, plan(&docker, &first).await?).await.map_err(Unapplied::Applied)?;
+        applied(|change| changed(&docker, change), BOUND, plan(&docker, &first).await?).await.map_err(Unapplied::Drivers)?;
         let steps = plan(&docker, &second).await?;
         exited("changed").await?;
         exited("dropped").await?;
-        applied(|change| changed(&docker, change), BOUND, steps).await.map_err(Unapplied::Applied)?;
-        let (held, _, _, _) = observed(&docker, &first.backend).await?;
+        applied(|change| changed(&docker, change), BOUND, steps).await.map_err(Unapplied::Drivers)?;
+        let (held, _, _, _) = observed(&docker, &first.backend, BOUND).await.map_err(Unapplied::Drivers)?;
         Ok::<_, Unapplied>(held.into_iter().map(|held| (held.name, held.config.and_then(|config| config.env).unwrap_or_default().contains(&"EXTRA=1".to_owned()))).collect::<Vec<_>>())
     }
     .await;
@@ -283,9 +290,9 @@ async fn removal_waits_out_a_stop_past_the_clients_timeout() -> Result<(), Box<d
     cleared(CASE).await?;
     let slow = local(CASE, &format!(r#"{{"id":"container:slow","image":"{BASE}","command":["sleep","60"],"keep":{{"stop":{{"within":"4s"}}}}}}"#))?;
     let run = async {
-        applied(|change| changed(&docker, change), BOUND, plan(&docker, &slow).await?).await.map_err(Unapplied::Applied)?;
-        applied(|change| changed(&docker, change), BOUND, plan(&docker, &local(CASE, "")?).await?).await.map_err(Unapplied::Applied)?;
-        let (held, _, _, _) = observed(&docker, &slow.backend).await?;
+        applied(|change| changed(&docker, change), BOUND, plan(&docker, &slow).await?).await.map_err(Unapplied::Drivers)?;
+        applied(|change| changed(&docker, change), BOUND, plan(&docker, &local(CASE, "")?).await?).await.map_err(Unapplied::Drivers)?;
+        let (held, _, _, _) = observed(&docker, &slow.backend, BOUND).await.map_err(Unapplied::Drivers)?;
         Ok::<_, Unapplied>(held.into_iter().map(|held| held.name).collect::<Vec<_>>())
     }
     .await;

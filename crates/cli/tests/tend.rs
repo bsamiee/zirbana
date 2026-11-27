@@ -5,46 +5,16 @@ use std::ffi::OsString;
 use std::fs::Permissions;
 use std::io::{self, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::process::{Command, Output};
 
 use sysexits::ExitCode;
 use tempfile::TempDir;
+use zirbana_planner::docker::endpoint;
+use zirbana_types::Os;
 
 fn tended(home: &Path) -> io::Result<Output> { Command::new(env!("CARGO_BIN_EXE_zirbana")).arg("tend").env("HOME", home).env_remove("ZIRBANA_LOG").output() }
-
-fn listed(folder: &Path) -> io::Result<Vec<OsString>> {
-    let mut names = fs_err::read_dir(folder)?.map(|entry| entry.map(|entry| entry.file_name())).collect::<io::Result<Vec<_>>>()?;
-    names.sort();
-    Ok(names)
-}
-
-#[test]
-fn a_sweep_whose_docker_does_not_answer_exits_unavailable_and_changes_nothing() -> io::Result<()> {
-    let home = TempDir::new()?;
-    let output = tended(home.path())?;
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(
-        (ExitCode::try_from(output.status), output.stdout.is_empty(), stderr.starts_with("error: ") && stderr.lines().count() == 1, listed(home.path())?),
-        (Ok(ExitCode::Unavailable), true, true, Vec::new()),
-        "the status of an unavailable service, no output, one error line, and an empty home: {stderr}"
-    );
-    Ok(())
-}
-
-#[test]
-fn a_system_sweep_needs_no_home_where_a_user_sweep_needs_one() -> io::Result<()> {
-    let swept = |arguments: &[&str]| Command::new(env!("CARGO_BIN_EXE_zirbana")).args(arguments).env_remove("HOME").env_remove("ZIRBANA_LOG").output();
-    let (system, user) = (swept(&["tend", "--system"])?, swept(&["tend"])?);
-    assert_eq!(
-        (ExitCode::try_from(system.status), ExitCode::try_from(user.status)),
-        (Ok(ExitCode::Unavailable), Ok(ExitCode::Usage)),
-        "`--system`: {}, no home: {}",
-        String::from_utf8_lossy(&system.stderr),
-        String::from_utf8_lossy(&user.stderr)
-    );
-    Ok(())
-}
 
 fn plist(label: &str, keys: &str) -> String {
     format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n\t<key>Label</key>\n\t<string>{label}</string>\n{keys}</dict>\n</plist>\n")
@@ -53,7 +23,12 @@ fn plist(label: &str, keys: &str) -> String {
 const EIGHT_BYTES: &str = "\t<key>ZirbanaLogsMaxSize</key>\n\t<integer>8</integer>\n";
 
 #[test]
-fn a_sweep_whose_docker_does_not_answer_still_rotates_and_removes_logs_and_copies() -> io::Result<()> {
+fn a_sweep_where_docker_does_not_run_rotates_and_removes_logs_and_copies_and_exits_zero() -> io::Result<()> {
+    let listed = |folder: &Path| -> io::Result<Vec<OsString>> {
+        let mut names = fs_err::read_dir(folder)?.map(|entry| entry.map(|found| found.file_name())).collect::<io::Result<Vec<_>>>()?;
+        names.sort();
+        Ok(names)
+    };
     let home = TempDir::new()?;
     let (agents, folder) = (home.path().join("Library/LaunchAgents"), home.path().join(".zirbana"));
     let (logs, engine) = (folder.join("logs"), folder.join("engine"));
@@ -90,7 +65,7 @@ fn a_sweep_whose_docker_does_not_answer_still_rotates_and_removes_logs_and_copie
     let writer_logs = ["", ".1", ".2", ".3", ".4"].map(|number| format!("zirbana.zirbana-trial-cli.local.writer.log{number}"));
     let rotated = writer_logs.iter().map(|file| fs_err::read_to_string(logs.join(file))).collect::<io::Result<Vec<_>>>()?;
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!((ExitCode::try_from(output.status), output.stdout.is_empty(), stderr.lines().count()), (Ok(ExitCode::Unavailable), true, 1), "Docker's failure alone: {stderr}");
+    assert_eq!((ExitCode::try_from(output.status), output.stdout.is_empty(), stderr.is_empty()), (Ok(ExitCode::Ok), true, true), "a Docker that does not run is no failure: {stderr}");
     assert_eq!(rotated, ["after\n", "0123456789\n", "one\n", "two\n", "three\n"], "copied to `.1` and truncated in place under the open handle, `.1` to `.3` moved up");
     assert_eq!(fs_err::read_to_string(logs.join("zirbana.zirbana-trial-cli.local.manual.log"))?, "12345678", "a log at its limit stays as it is");
     let left = iter::chain(["session.log", "zirbana.zirbana-trial-cli.local.manual.log"].map(str::to_owned), writer_logs).map(OsString::from).collect::<Vec<_>>();
@@ -100,22 +75,30 @@ fn a_sweep_whose_docker_does_not_answer_still_rotates_and_removes_logs_and_copie
 }
 
 #[test]
-fn a_sweep_reports_the_failure_of_its_trim_beside_docker_s() -> io::Result<()> {
+fn a_docker_socket_refusing_its_user_fails_naming_it_after_the_trims_own_failure() -> io::Result<()> {
     let home = TempDir::new()?;
-    let (agents, logs) = (home.path().join("Library/LaunchAgents"), home.path().join(".zirbana/logs"));
-    for place in [&agents, &logs] {
+    let (agents, logs, socket) = (home.path().join("Library/LaunchAgents"), home.path().join(".zirbana/logs"), endpoint(Os::Macos, home.path()));
+    for place in [agents.as_path(), logs.as_path(), socket.parent().unwrap_or_else(|| home.path())] {
         fs_err::create_dir_all(place)?;
     }
     fs_err::write(agents.join("zirbana.zirbana-trial-cli.local.locked.plist"), plist("zirbana.zirbana-trial-cli.local.locked", EIGHT_BYTES))?;
     let log = logs.join("zirbana.zirbana-trial-cli.local.locked.log");
     fs_err::write(&log, "0123456789\n")?;
     fs_err::set_permissions(&log, Permissions::from_mode(0o444))?;
-    let output = tended(home.path());
-    fs_err::set_permissions(&log, Permissions::from_mode(0o644))?;
-    let output = output?;
+    let _listening = UnixListener::bind(&socket)?;
+    fs_err::set_permissions(&socket, Permissions::from_mode(0o000))?;
+    let output = tended(home.path())?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     let lines = stderr.lines().collect::<Vec<_>>();
-    assert_eq!((output.stdout.is_empty(), lines.len()), (true, 2), "both failures, each on a line of its own: {stderr}");
+    assert_eq!((ExitCode::try_from(output.status), output.stdout.is_empty(), lines.len()), (Ok(ExitCode::NoPerm), true, 2), "both failures, each on a line of its own: {stderr}");
     assert!(lines.first().is_some_and(|line| line.starts_with("error: ") && line.contains("zirbana.zirbana-trial-cli.local.locked.log")), "the trim's failure first, naming its log: {stderr}");
+    assert!(lines.last().is_some_and(|line| line.contains("could not reach") && socket.to_str().is_some_and(|path| line.contains(path))), "the socket's refusal after it, naming the socket: {stderr}");
+    Ok(())
+}
+
+#[test]
+fn a_user_sweep_with_no_home_is_refused_as_usage() -> io::Result<()> {
+    let output = Command::new(env!("CARGO_BIN_EXE_zirbana")).arg("tend").env_remove("HOME").env_remove("ZIRBANA_LOG").output()?;
+    assert_eq!(ExitCode::try_from(output.status), Ok(ExitCode::Usage), "a user sweep names the home it sweeps: {}", String::from_utf8_lossy(&output.stderr));
     Ok(())
 }

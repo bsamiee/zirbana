@@ -1,5 +1,6 @@
 use core::iter;
 use core::num::{NonZero, ParseIntError};
+use core::time::Duration;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io;
@@ -17,6 +18,8 @@ use super::path;
 use crate::tend::MINUTES;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
+
+const EXIT_TIMEOUT: &str = "ExitTimeOut";
 
 const LIMIT: &str = "ZirbanaLogsMaxSize";
 
@@ -58,7 +61,7 @@ pub(super) fn job(name: &str, program: &str, daemon: &Daemon<Keep, Scope>, log: 
     };
     let keys = [
         ("EnvironmentVariables", Some(Value::Dict(variables.map(|(key, value)| (key.into(), Value::String(value.into()))).collect()))),
-        ("ExitTimeOut", Some(Value::Integer(within.seconds().unsigned_abs()))),
+        (EXIT_TIMEOUT, Some(Value::Integer(within.seconds().unsigned_abs()))),
         ("HardResourceLimits", files()),
         ("KeepAlive", alive),
         ("RunAtLoad", Some(Value::Bool(true))),
@@ -70,11 +73,21 @@ pub(super) fn job(name: &str, program: &str, daemon: &Daemon<Keep, Scope>, log: 
     plist(name, *scope, arguments, log, *max_size, keys.into_iter().filter_map(|(key, value)| Some((key, value?))))
 }
 
-pub(super) fn timer(name: &str, scope: Scope, program: &str, swept: &[String], log: &str) -> Vec<u8> {
+pub(super) fn timer<'list>(name: &'list str, scope: Scope, removed: &'list [String; 4], tended: impl Iterator<Item = &'list str>, log: &'list str) -> Vec<u8> {
+    const WRAPPER: &str = r#"test -e "$5" || { rm -f "$1" "$2"; rmdir "$3" "$4"; exec launchctl remove "$0"; }; shift 4; exec "$@""#;
     let Logs { max_size } = Logs::default();
     let minutes = (0..60).step_by(MINUTES.into()).map(|minute| Value::Dict(BTreeMap::from([("Minute".into(), Value::Integer(minute))])));
     let keys = [("LowPriorityIO", Value::Bool(true)), ("Nice", Value::Integer(1)), ("StartCalendarInterval", Value::Array(minutes.collect()))];
-    plist(name, scope, iter::chain([program, "tend"], swept.iter().map(String::as_str)), log, max_size, keys)
+    let words = iter::chain(["/bin/sh", "-c", WRAPPER, name], removed.iter().map(String::as_str)).chain(tended);
+    plist(name, scope, words, log, max_size, keys)
+}
+
+#[must_use]
+pub fn exit_timeout(bytes: &[u8]) -> Option<Duration> {
+    match read(bytes, EXIT_TIMEOUT)? {
+        Value::Integer(seconds) => NonZero::new(seconds).map(|seconds| Duration::from_secs(seconds.get())),
+        Value::String(_) | Value::Bool(_) | Value::Array(_) | Value::Dict(_) => None,
+    }
 }
 
 pub(super) fn limit(bytes: &[u8]) -> Option<Size> {
@@ -86,8 +99,11 @@ pub(super) fn limit(bytes: &[u8]) -> Option<Size> {
 
 pub(super) fn names(text: &str, program: &str) -> bool {
     match &read(text.as_bytes(), PROGRAM) {
-        Some(Value::Array([Value::String(first), ..])) => first == program,
-        Some(Value::Array([Value::Integer(_) | Value::Bool(_) | Value::Array(_) | Value::Dict(_), ..] | []) | Value::String(_) | Value::Integer(_) | Value::Bool(_) | Value::Dict(_)) | None => false,
+        Some(Value::Array(items)) => items.iter().any(|item| match item {
+            Value::String(word) => word == program,
+            Value::Integer(_) | Value::Bool(_) | Value::Array(_) | Value::Dict(_) => false,
+        }),
+        Some(Value::String(_) | Value::Integer(_) | Value::Bool(_) | Value::Dict(_)) | None => false,
     }
 }
 

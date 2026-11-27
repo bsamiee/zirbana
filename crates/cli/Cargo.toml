@@ -31,6 +31,7 @@ hyper.workspace = true
 jiff = { workspace = true, features = ["std"] }
 jsonrpsee-types.workspace = true
 nonempty-collections = { workspace = true, features = ["serde"] }
+oci-spec.workspace = true
 rand = { workspace = true, features = ["sys_rng"] }
 rustix = { workspace = true, features = ["pty", "termios"] }
 secrecy.workspace = true

@@ -2,7 +2,7 @@
     "schema": "<version>",
     "backend": "tools",
     "local": {
-        "containers": [{ "id": "container:search", "image": "<image>" }],
+        "containers": [{ "id": "container:search", "image": "busybox:1.37.0" }],
         "daemons": [{ "id": "daemon:sync", "command": ["sync"] }]
     }
 }

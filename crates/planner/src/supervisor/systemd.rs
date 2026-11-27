@@ -8,7 +8,7 @@ use zirbana_document::{CommandLine, Daemon, Limits, Logs, Program};
 use zirbana_resolver::Keep;
 use zirbana_types::{Attempts, Os, Ready, Restart, Scope, Size, Start, Stop};
 
-use super::{folder, path};
+use super::{folder, path, text};
 use crate::PlanError;
 use crate::tend::MINUTES;
 
@@ -124,12 +124,22 @@ pub(super) fn link(os: Os, scope: Scope, home: &Path, name: &str) -> Option<Path
     }
 }
 
-pub(super) fn timer(program: &Program, swept: &[String]) -> [(&'static str, String); 2] {
-    let line = iter::chain([word(program.as_ref(), Position::Program), "tend".to_owned()], swept.iter().map(|argument| word(argument, Position::Argument))).format(" ");
-    [
-        ("timer", format!("[Timer]\nOnCalendar=*:0/{MINUTES}\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n")),
-        ("service", format!("[Service]\nType=oneshot\nExecStart=:{line}\nNice=1\nIOSchedulingClass=idle\n")),
-    ]
+pub(super) fn timer<'line>(folder: &Path, name: &str, scope: Scope, tended: impl Iterator<Item = &'line str>) -> Result<BTreeMap<PathBuf, Vec<u8>>, PlanError> {
+    const WRAPPER: &str = r#"test -e "$5" || { rm -f "$2" "$3" "$4"; systemctl "$1" stop "$0"; exec systemctl "$1" daemon-reload; }; shift 4; exec "$@""#;
+    const TIMERS: &str = "timers.target";
+    let unit = format!("{name}.timer");
+    let [timer, service] = ["timer", "service"].map(|extension| folder.join(format!("{name}.{extension}")));
+    let manager = match scope {
+        Scope::User => "--user",
+        Scope::System => "--system",
+    };
+    let removed = [text(timer.clone())?, text(service.clone())?, text(folder.join(format!("{TIMERS}.wants")).join(&unit))?];
+    let wrapped = iter::chain(["-c", WRAPPER, &unit, manager], removed.iter().map(String::as_str)).map(|argument| word(argument, Position::Argument));
+    let line = iter::chain([word("/bin/sh", Position::Program)], wrapped).chain(tended.map(|argument| word(argument, Position::Argument))).format(" ");
+    Ok(BTreeMap::from([
+        (timer, format!("[Timer]\nOnCalendar=*:0/{MINUTES}\nPersistent=true\n\n[Install]\nWantedBy={TIMERS}\n").into_bytes()),
+        (service, format!("[Service]\nType=oneshot\nExecStart=:{line}\nNice=1\nIOSchedulingClass=idle\n").into_bytes()),
+    ]))
 }
 
 pub(super) fn names(unit: &str, program: &str) -> bool { unit.contains(&word(program, Position::Program)) }

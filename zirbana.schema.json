@@ -497,7 +497,8 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "default": null
         },
         "build": {
           "description": "Argument list run after the fetch, in place of building the binary.",
@@ -505,6 +506,7 @@
             "array",
             "null"
           ],
+          "default": null,
           "items": {
             "type": "string"
           },
@@ -1050,6 +1052,7 @@
             "array",
             "null"
           ],
+          "default": null,
           "items": {
             "type": "string"
           },
@@ -1084,7 +1087,7 @@
       ]
     },
     "Duration": {
-      "description": "A span of time above zero, as jiff reads text: its friendly form (`'2d'`, `'30s'`, `'1h 30m'`) or ISO 8601 (`'PT30S'`).\n\nA day counts 24 hours, so `'2d'` and `'48h'` are one length, and a month or a year, whose length no count of days fixes, is refused.",
+      "description": "A span of time above zero in whole microseconds, as jiff reads text: its friendly form (`'2d'`, `'30s'`, `'1h 30m'`) or ISO 8601 (`'PT30S'`).\n\nA day counts 24 hours, so `'2d'` and `'48h'` are one length, a month or a year, whose length no count of days fixes, is refused, and so is a part of a microsecond, which PostgreSQL's `interval` and systemd's times cannot hold.",
       "type": "string"
     },
     "Environment": {
@@ -1815,6 +1818,7 @@
             "array",
             "null"
           ],
+          "default": null,
           "items": {
             "type": "string"
           },
@@ -2614,9 +2618,13 @@
         },
         "user": {
           "description": "User it is reached as: `root` unless stated.",
-          "type": [
-            "string",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UserName"
+            },
+            {
+              "type": "null"
+            }
           ]
         }
       },
@@ -2744,7 +2752,7 @@
       ]
     },
     "UserName": {
-      "description": "Name of the user a daemon runs as.",
+      "description": "Name of a user of a host: one a daemon runs as, or one a machine is reached as.",
       "type": "string"
     },
     "WorkingDirectory": {

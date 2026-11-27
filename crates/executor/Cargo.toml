@@ -2,7 +2,7 @@
 name = "zirbana-executor"
 version.workspace = true
 edition.workspace = true
-description = "Apply: carries out a plan through drivers, looks up procedures"
+description = "Apply: carries out a plan's changes in order through the drivers its caller hands it"
 publish = false
 
 [lib]
