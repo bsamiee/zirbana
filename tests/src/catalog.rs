@@ -162,12 +162,12 @@ fn member_publishes_the_ports_its_servers_listen_on(#[case] member: Member, #[ca
     assert_eq!(ports(member).iter().map(|port| port.get()).collect::<Vec<_>>(), want, "{member:?}");
 }
 
-// --- [GOLDEN]
+// --- [FIXTURES]
 
 #[rstest]
 fn bare_document_derives_one_postgres_instance_holding_its_database(#[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Box<dyn Error>> {
     let want = alone(vec![postgres([database("portfolio", "db", &[])?])]);
-    assert_eq!(derived(include_str!("../fixtures/needs-bare/document.json"), system)?, Ok(want), "the bare golden document on {system:?}");
+    assert_eq!(derived(include_str!("../fixtures/needs-bare/document.json"), system)?, Ok(want), "the bare fixture on {system:?}");
     Ok(())
 }
 
@@ -195,7 +195,7 @@ fn full_document_derives_one_instance_per_category_and_member_holding_every_shar
 }
 
 #[rstest]
-fn portfolio_golden_derives_an_instance_of_its_own_for_kept_key_value_data(#[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Box<dyn Error>> {
+fn portfolio_fixture_derives_an_instance_of_its_own_for_kept_key_value_data(#[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Box<dyn Error>> {
     let share = |key: &str, kind: ShareKind| -> Result<Share, Refusal> { Ok(Share { owner: private("portfolio", key)?, kind }) };
     let want = sorted(vec![
         postgres([
@@ -206,7 +206,7 @@ fn portfolio_golden_derives_an_instance_of_its_own_for_kept_key_value_data(#[val
         machine(Category::Cache, Member::Valkey, [share("cache", ShareKind::Prefix)?]),
         machine(Category::KeyValue, Member::Valkey, [share("sessions", ShareKind::Prefix)?]),
     ]);
-    assert_eq!(derived(include_str!("../fixtures/portfolio/document.json"), system)?, Ok(alone(want)), "the portfolio golden on {system:?}");
+    assert_eq!(derived(include_str!("../fixtures/portfolio/document.json"), system)?, Ok(alone(want)), "the portfolio fixture on {system:?}");
     Ok(())
 }
 

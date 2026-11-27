@@ -57,7 +57,7 @@ fn assert_named_in_order(stream: &str, parts: &[&str]) {
 
 #[test]
 #[expect(clippy::disallowed_methods, reason = "Any JSON decodes into a `Value`, so its decode fails only at a line and column, with no field path to name")]
-fn each_fixture_definition_prints_its_golden_document_alone() -> io::Result<()> {
+fn each_fixture_definition_prints_its_document_alone() -> io::Result<()> {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
     let cases = fs_err::read_dir(&fixtures)?.map(|entry| entry.and_then(|entry| entry.file_type().map(|kind| kind.is_dir().then(|| entry.path())))).try_collect::<Vec<_>>()?;
     let started = cases
@@ -66,14 +66,14 @@ fn each_fixture_definition_prints_its_golden_document_alone() -> io::Result<()> 
         .flat_map(|case| ["backend.ts", "backend.py"].map(|file| (case.clone(), file)))
         .map(|(case, file)| -> io::Result<_> {
             let root = folder(&[(file, &fs_err::read_to_string(case.join(file))?)])?;
-            let golden = serde_json::from_str::<Value>(&fs_err::read_to_string(case.join("document.json"))?.replace("<version>", VERSION))?;
+            let document = serde_json::from_str::<Value>(&fs_err::read_to_string(case.join("document.json"))?.replace("<version>", VERSION))?;
             let run = engine(root.path(), &["emit"])?.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
-            Ok((case, file, golden, root, run))
+            Ok((case, file, document, root, run))
         })
         .try_collect::<Vec<_>>()?;
     let (got, want): (Vec<_>, Vec<_>) = started
         .into_iter()
-        .map(|(case, file, golden, _root, run)| run.wait_with_output().map(|output| ((case.clone(), file, printed(&output)), (case, file, (Ok(ExitCode::Ok), String::new(), Some(golden))))))
+        .map(|(case, file, document, _root, run)| run.wait_with_output().map(|output| ((case.clone(), file, printed(&output)), (case, file, (Ok(ExitCode::Ok), String::new(), Some(document))))))
         .try_collect::<Vec<_>>()?
         .into_iter()
         .unzip();

@@ -15,7 +15,7 @@ use zirbana_planner::supervisor::{Act, Change, ParseStatusError, Status, disable
 use zirbana_resolver::{Keep, Resources, resolved};
 use zirbana_types::{Duration, Kind, Name, Os, Ready, Refusal, Scope, Subject, TcpProbe};
 
-use crate::document::golden;
+use crate::document::decode;
 
 #[derive(Debug, thiserror::Error)]
 enum Failure {
@@ -49,7 +49,7 @@ const LINUX_BARE: &str = include_str!("../fixtures/daemon-user-bare/systemd.serv
 
 const LINUX_BARE_ENVIRONMENT: &str = include_str!("../fixtures/daemon-user-bare/systemd.env");
 
-fn local(daemons: &str) -> Result<Document, DocumentError> { golden(&format!(r#"{{"schema":"<version>","backend":"tools","local":{{"daemons":[{daemons}]}}}}"#)) }
+fn local(daemons: &str) -> Result<Document, DocumentError> { decode(&format!(r#"{{"schema":"<version>","backend":"tools","local":{{"daemons":[{daemons}]}}}}"#)) }
 
 fn sync(fields: &str) -> Result<Document, DocumentError> { local(&format!(r#"{{"id":"daemon:sync","command":["/opt/sync/sync","--watch"]{fields}}}"#)) }
 
@@ -82,8 +82,8 @@ fn unit_of(document: &Document) -> Result<[String; 2], Failure> {
     }
 }
 
-fn edited(golden: &str, edits: &[(&str, &str)]) -> Result<String, Failure> {
-    edits.iter().try_fold(golden.to_owned(), |text, (old, new)| match text.matches(old).count() {
+fn edited(file: &str, edits: &[(&str, &str)]) -> Result<String, Failure> {
+    edits.iter().try_fold(file.to_owned(), |text, (old, new)| match text.matches(old).count() {
         1 => Ok(text.replacen(old, new, 1)),
         found => Err(Failure::Fragment { fragment: (*old).to_owned(), found }),
     })
@@ -106,18 +106,18 @@ fn sections(text: &str) -> BTreeMap<String, Vec<String>> {
     sections
 }
 
-// --- [GOLDEN]
+// --- [FIXTURES]
 
 #[rstest]
-fn golden_document_renders_its_golden_property_list(#[files("fixtures/daemon-*/launchd.plist")] plist: PathBuf) -> Result<(), Failure> {
-    let document = golden(&fs_err::read_to_string(plist.with_file_name("document.json"))?)?;
+fn fixture_document_renders_its_property_list(#[files("fixtures/daemon-*/launchd.plist")] plist: PathBuf) -> Result<(), Failure> {
+    let document = decode(&fs_err::read_to_string(plist.with_file_name("document.json"))?)?;
     assert_eq!(plist_of(&document)?, fs_err::read_to_string(&plist)?, "property list {}", plist.display());
     Ok(())
 }
 
 #[rstest]
-fn golden_document_renders_its_golden_unit_and_environment_file(#[files("fixtures/daemon-*/systemd.service")] service: PathBuf) -> Result<(), Failure> {
-    let document = golden(&fs_err::read_to_string(service.with_file_name("document.json"))?)?;
+fn fixture_document_renders_its_unit_and_environment_file(#[files("fixtures/daemon-*/systemd.service")] service: PathBuf) -> Result<(), Failure> {
+    let document = decode(&fs_err::read_to_string(service.with_file_name("document.json"))?)?;
     let want = [fs_err::read_to_string(&service)?, fs_err::read_to_string(service.with_file_name("systemd.env"))?];
     assert_eq!(unit_of(&document)?, want, "unit {} and its environment file", service.display());
     Ok(())
@@ -191,7 +191,7 @@ fn command_becomes_program_arguments_in_its_order(#[case] command: &str, #[case]
 
 #[test]
 fn property_list_names_the_backend_the_environment_and_the_daemon_under_its_home() -> Result<(), Failure> {
-    let document = golden(r#"{"schema":"<version>","backend":"search-tools","local":{"daemons":[{"id":"daemon:indexer","command":["/opt/sync/sync","--watch"]}]}}"#)?;
+    let document = decode(r#"{"schema":"<version>","backend":"search-tools","local":{"daemons":[{"id":"daemon:indexer","command":["/opt/sync/sync","--watch"]}]}}"#)?;
     let want = edited(
         MAC_BARE,
         &[
@@ -286,7 +286,7 @@ fn daemon_after_others_orders_and_wants_each_unit(#[case] after: &str, #[case] o
 
 #[test]
 fn unit_names_the_backend_the_environment_and_the_daemon_under_its_home() -> Result<(), Failure> {
-    let document = golden(
+    let document = decode(
         r#"{"schema":"<version>","backend":"search-tools","local":{"daemons":[
             {"id":"daemon:exporter","command":["/opt/sync/sync","--watch"],"after":["daemon:net"]},
             {"id":"daemon:net","command":["/opt/net/net"]}
@@ -562,11 +562,11 @@ fn program_of_an_uploaded_binary_is_its_file_in_the_engine_s_folder(#[case] syst
     let daemons = located(resolved_daemons(&document, system)?, &found(&[(Scope::User, "syncd", "/usr/bin/syncd")])).map_err(Failure::Resolved)?;
     let [daemon] = <[_; 1]>::try_from(daemons).map_err(|daemons| Failure::Count(daemons.len()))?;
     let service = rendered(system, &daemon)?.into_values().next().ok_or(Failure::Count(0))?;
-    let golden = match system {
+    let file = match system {
         Os::Macos => MAC_BARE,
         Os::Linux => LINUX_BARE,
     };
-    assert_eq!(String::from_utf8(service)?, edited(golden, &[(stated, uploaded)])?, "the uploaded file in the engine's folder on {system:?}: `binary: {{ file: './bin/syncd' }}`");
+    assert_eq!(String::from_utf8(service)?, edited(file, &[(stated, uploaded)])?, "the uploaded file in the engine's folder on {system:?}: `binary: {{ file: './bin/syncd' }}`");
     Ok(())
 }
 

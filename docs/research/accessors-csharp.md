@@ -306,12 +306,12 @@ Lines of the plan and the decisions that C# contradicts:
 |  [03]   | Decision [297], "every other property text"                                | Npgsql needs a keyword string the file composes, and `POOL_URL`'s host and port exist in no other variable                                     |
 |  [04]   | Decision [292] and S12, "the record of `resources()` returned"             | `Zirbana` compiles against no app's record; a map of variable names serves `UseSetting` and `Load` (section 06 row [06])                       |
 |  [05]   | SHAPE section 07.2, `Queue<Upload>(r.Uploads)`                             | Holds only where the binding takes a type the file can convert to; a tuple through an implicit operator compiled and ran (section 04 row [03]) |
-|  [06]   | Plan gap [04.10][06], C# golden waits on phase [08]                        | Golden compiles with the SDK alone under `latest-all`, since analyzers skip the file (section 04 row [01]); `mise.toml` already holds .NET     |
+|  [06]   | Plan gap [04.10][06], C# kept file waits on phase [08]                     | Kept file compiles with the SDK alone under `latest-all`, since analyzers skip the file (section 04 row [01]); `mise.toml` already holds .NET  |
 |  [07]   | `ARCHITECTURE.md` section 07 row [10], ".NET 11 released 2026-11-10"       | Holds; `accessor-shapes.md` section 01 row [07] dates SDK 11.0.100 2026-10-21                                                                  |
 
 Choices that are the owner's:
 1. What the file hands over: values alone (section 09); values with `builder.AddResources()`, a C# 14 extension that registers the record for injection and needs no package (trial 08[10]); an options class needing `Microsoft.Extensions.Configuration.Binder` in a console project; or ready clients registered by the file, which needs the engine to read each app's package references and writes a different file per reference set
-2. Which Valkey client the docs and goldens show: GLIDE (Valkey's own, Valkey 9 commands, client-side caching, 14.9 MB native library, no musl) or SE.Redis (managed, Aspire and `HybridCache` build on it)
+2. Which Valkey client the docs and kept files show: GLIDE (Valkey's own, Valkey 9 commands, client-side caching, 14.9 MB native library, no musl) or SE.Redis (managed, Aspire and `HybridCache` build on it)
 3. Whether the file derives Npgsql's keyword form, a computed member beyond decision [297]'s plain data, or each app parses `URL` itself
 4. Whether `Load` names the first missing variable (decision [297]) or every missing one, as `OptionsValidationException` does
 5. How a fixture hands a C# test its values: a map of `ZIRBANA_` names, or a record the test project's own compilation declares, which `research/csharp-app-file.md` decides with its namespace

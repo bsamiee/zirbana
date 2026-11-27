@@ -525,7 +525,7 @@ A phase [I], Integrations, after phase [07] and beside phase [08], since it read
 
 | [INDEX] | [SLICE]                                                                                                    | [WAITS_ON]                                                  |
 | :-----: | :--------------------------------------------------------------------------------------------------------- | :---------------------------------------------------------- |
-|  [01]   | Request types, `events`, record property lists, and golden documents in TypeScript, Python, and C#         | `shape-whole.md` phase [R] slices [01] to [03]              |
+|  [01]   | Request types, `events`, record property lists, and fixtures in TypeScript, Python, and C#                 | `shape-whole.md` phase [R] slices [01] to [03]              |
 |  [02]   | Relay: its instance, worker of send queues and source of event queues, dead record, its live case's memory | `work-model.md` slices [01] and [03], phase [06] PostgreSQL |
 |  [03]   | Inbound: the five schemes against each vendor's own test vectors, dedup by event id, `deliver`             | [I2]                                                        |
 |  [04]   | Mail capture: Mailpit as default member, the relay's submission over its send API, `sent`                  | [I2], phase [06] fixtures                                   |

@@ -1,3 +1,7 @@
+---
+source: tests/src/bases.rs
+expression: "&generated.text"
+---
 FROM scratch AS src
 ARG SOURCE
 ADD ${SOURCE} /

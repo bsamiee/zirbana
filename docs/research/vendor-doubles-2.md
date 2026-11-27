@@ -92,7 +92,7 @@ Each stage is placed where the peers of section 01 place it:
 
 | [INDEX] | [WHEN]                    | [WHAT_RUNS]                                                                                                   | [NEEDS]                           |
 | :-----: | :------------------------ | :------------------------------------------------------------------------------------------------------------ | :-------------------------------- |
-|  [01]   | Every edit and commit     | Golden JSON, `tofu validate`, `tofu plan -refresh=false` first-boot rules, vendor values against catalog data | Cached providers, no network      |
+|  [01]   | Every edit and commit     | JSON snapshots, `tofu validate`, `tofu plan -refresh=false` first-boot rules, vendor values by catalog data   | Cached providers, no network      |
 |  [02]   | Every commit, CI on Linux | Incus system containers for every machine case; AWS Emulator for the AWS module                               | Hosted runner, no KVM, no account |
 |  [03]   | Every commit, on a Mac    | Same as row [02] inside a Lima guest of the test run's own                                                    | Any Apple silicon, no nesting     |
 |  [04]   | Daily                     | Each catalog of section 04 read again and diffed against the data                                             | Network, no account               |

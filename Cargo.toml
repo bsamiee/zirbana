@@ -190,7 +190,7 @@ shlex = { version = "2.0.1", default-features = false, features = ["std"] } # Wo
 
 # --- [TESTING]
 
-insta  = { version = "1.49.0", default-features = false, features = ["json"] } # The census as a committed snapshot, where golden documents are JSON a person wrote
+insta  = { version = "1.49.0", default-features = false, features = ["json"] } # The metrics and each text the engine renders, as snapshots a person accepts
 proptest = { version = "1.12.0", default-features = false, features = ["std"] } # Generated cases of a rule that holds for every value
 rstest = { version = "0.29.0", default-features = false }                      # Cases of one behavior as rows, each a test of its own
 tempfile = { version = "3.27.0", default-features = false } # Temporary folders, removed when dropped: a test's, and the folder each definition run writes its document into

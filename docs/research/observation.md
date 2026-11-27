@@ -614,7 +614,7 @@ Decision [71] builds observation with the first machine, so it enters as its own
 |  [12]   | Hosted form               | `grafana.cloud()` implementing decision [591], in phase [10]                                                 | O3 reading, and [U3]                                                    |
 
 - O1 runs beside phase [07]'s early slices, O2 lands before phase [07] closes so the first app on a machine reports, and O3 follows the relay
-- Tests are golden documents of each renderer (Collector configuration, the rule file in PromQL from an `alerts` record, Grafana's files, `OTEL_*` per process) and live cases on Docker: [V1]'s outage and kill, [V5]'s groups, and [V6]'s restart each stay as a case of `live-tests` (decision [65])
+- Tests are snapshots of each renderer (Collector configuration, the rule file in PromQL from an `alerts` record, Grafana's files, `OTEL_*` per process) and live cases on Docker: [V1]'s outage and kill, [V5]'s groups, and [V6]'s restart each stay as a case of `live-tests` (decision [65])
 - Phase [06]'s plan section 02.2 row [13], the log export `exec` owed with no passing tree, is closed by slice O1 records
 
 ## [09]-[SECOND_ROUND]

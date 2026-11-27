@@ -14,7 +14,7 @@ use zirbana_types::{
     Supervisor, TcpProbe,
 };
 
-use crate::document::{golden, thing};
+use crate::document::{decode, thing};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -52,7 +52,7 @@ fn sorted(outcome: Result<Resources, NEVec<Refusal>>) -> Result<Resources, NEVec
 }
 
 fn resolving(local: &str, system: Os) -> Result<Result<Resources, NEVec<Refusal>>, DocumentError> {
-    let document = golden(&format!(r#"{{"schema":"<version>","backend":"tools","local":{local}}}"#))?;
+    let document = decode(&format!(r#"{{"schema":"<version>","backend":"tools","local":{local}}}"#))?;
     Ok(sorted(resolved(&document, system)))
 }
 
@@ -74,7 +74,7 @@ fn stated(start: Option<&str>, restart: Option<Restart>, attempts: Option<Attemp
 }
 
 fn ported(api: u16, more: &str) -> Result<Document, DocumentError> {
-    golden(&format!(
+    decode(&format!(
         r#"{{"schema":"<version>","backend":"tools","apps":[
         {{"id":"app:portfolio","source":{{"node":{{"folder":"./apps/portfolio"}}}},"needs":{{"db":{{"postgres":{{}}}},"cache":"cache"}},
             "processes":{{"web":{{"port":3000}},"work":{{}}{more}}}}},
@@ -110,18 +110,18 @@ fn kept_sync() -> Result<Resolved, Refusal> {
     })
 }
 
-// --- [GOLDEN]
+// --- [FIXTURES]
 
 #[rstest]
 fn bare_document_resolves_with_every_default(#[values(Os::Macos, Os::Linux)] system: Os) -> Outcome {
-    let document = golden(include_str!("../fixtures/local-bare/document.json"))?;
-    assert_eq!(sorted(resolved(&document, system)), Ok(only(vec![kept_search()?], vec![kept_sync()?])), "the bare golden document on {system:?}");
+    let document = decode(include_str!("../fixtures/local-bare/document.json"))?;
+    assert_eq!(sorted(resolved(&document, system)), Ok(only(vec![kept_search()?], vec![kept_sync()?])), "the bare fixture on {system:?}");
     Ok(())
 }
 
 #[test]
 fn full_document_resolves_on_linux_as_it_states() -> Outcome {
-    let document = golden(include_str!("../fixtures/local-full/document.json"))?;
+    let document = decode(include_str!("../fixtures/local-full/document.json"))?;
     let search = Container {
         id: Id { name: Name::try_new("search")? },
         image: "<image>".to_owned(),
@@ -156,7 +156,7 @@ fn full_document_resolves_on_linux_as_it_states() -> Outcome {
         on: (),
     };
     let net = Daemon { id: Id { name: Name::try_new("net")? }, command: CommandLine { program: Program::Bare("net".to_owned()), arguments: Vec::new() }, ..kept_sync()? };
-    assert_eq!(sorted(resolved(&document, Os::Linux)), Ok(only(vec![search], vec![net, sync])), "the full golden document under systemd");
+    assert_eq!(sorted(resolved(&document, Os::Linux)), Ok(only(vec![search], vec![net, sync])), "the full fixture under systemd");
     Ok(())
 }
 
@@ -201,7 +201,7 @@ fn processes_of_local_stating_one_port_are_refused_by_it(#[case] api: u16, #[cas
 
 #[test]
 fn refusals_of_local_and_of_the_requests_and_processes_of_apps_are_reported_at_once() -> Outcome {
-    let document = golden(concat!(
+    let document = decode(concat!(
         r#"{"schema":"<version>","backend":"tools","local":{"containers":[{"id":"container:search","image":"<image>","keep":{"start":"login"}}]},"#,
         r#""apps":[{"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio"}},"needs":{"db":{"postgres":{"extensions":["timescaledb"]}}},"#,
         r#""processes":{"web":{"port":3000},"api":{"port":3000}}}]}"#

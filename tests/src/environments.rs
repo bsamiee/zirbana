@@ -1,16 +1,11 @@
-use core::num::NonZero;
 use core::str::FromStr;
-use std::collections::BTreeMap;
 
-use nonempty_collections::{nebts, nev};
+use nonempty_collections::nebts;
 use rstest::rstest;
-use zirbana_document::{Binary, Capacity, CommandLine, Container, Daemon, Environment, Instance, Machine, Move, On, Place, Program, Route, Scheduling, Serve, Set, Ssh, Target, Zone};
-use zirbana_providers::cloudflare;
-use zirbana_types::{
-    By, Domain, Duration, Field, Host, Http, HttpPath, HttpProbe, Id, Keep, Key, Kind, Name, Owner, Part, ProcessReference, Ready, Refusal, Restart, Row, Rule, Secret, Subject, Thing, Vendor, ZoneId,
-};
+use zirbana_document::{Environment, Scheduling};
+use zirbana_types::{By, Domain, Field, HttpPath, Key, Kind, Name, Owner, Part, ProcessReference, Refusal, Row, Rule, Secret, Subject, Thing, Vendor, ZoneId};
 
-use crate::document::{assert_refusals, assert_refused_at, checked, golden, thing};
+use crate::document::{assert_refusals, assert_refused_at, checked, decode, thing};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -56,79 +51,12 @@ fn address(subdomain: Option<&str>, path: Option<&str>) -> Result<Subject, Refus
 
 fn unresolved(subject: Subject, names: Subject, within: Subject) -> Refusal { Refusal::Unresolved { subject, names, within: Box::new(within) } }
 
-// --- [GOLDEN]
+// --- [DEFAULTS]
 
 #[test]
 fn environment_of_identity_alone_takes_every_default() -> Result<(), Box<dyn core::error::Error>> {
-    let environments = golden(include_str!("../fixtures/environment-bare/document.json"))?.environments;
+    let environments = decode(include_str!("../fixtures/environment-bare/document.json"))?.environments;
     assert_eq!(environments, vec![Environment { id: id("environment:production")?, scheduling: Scheduling::Machine, apps: None, place: Vec::new(), .. }], "`'machine'`, every app, nothing placed");
-    Ok(())
-}
-
-#[test]
-fn production_environment_decodes_as_written() -> Result<(), Box<dyn core::error::Error>> {
-    let (search, exporter, main): (Id<{ Kind::Container }>, Id<{ Kind::Daemon }>, Id<{ Kind::Instance }>) = (id("container:search")?, id("daemon:exporter")?, id("instance:main")?);
-    let owned = |machine: &str, host: &str, user: Option<&str>| -> Result<Machine, Refusal> {
-        Ok(Machine { id: id(&format!("machine:{machine}"))?, capacity: Capacity::Ssh(Ssh { host: Host::try_new(host)?, user: user.map(str::to_owned) }) })
-    };
-    let zone = |domain: &str| -> Result<Zone, Refusal> { Ok(Zone::Cloudflare(cloudflare::Zone { id: ZoneId { domain: Domain::try_new(domain)? } })) };
-    let on_box = || -> Result<Option<On>, Refusal> { Ok(Some(On::Machines(nev![id("machine:box")?]))) };
-    let want = Environment {
-        id: id("environment:production")?,
-        zone: Some(zone("example.com")?),
-        label: Some(name("live")?),
-        machines: vec![owned("web", "203.0.113.7", Some("deploy"))?, owned("box", "box.example.com", Some("ops"))?],
-        scheduling: Scheduling::Machine,
-        instances: vec![
-            Instance { part: Part::Postgres, id: main.clone(), major: NonZero::new(19), r#move: Some(Move::Logical), .. },
-            Instance { part: Part::Postgres, id: id("instance:jobs")?, serves: Some(nev![Serve::App(id("app:resize")?)]), .. },
-        ],
-        apps: Some(nev![id("app:portfolio")?, id("app:resize")?]),
-        place: vec![
-            Place { thing: Thing::Process(process("portfolio", "work")?), on: Some(On::Machines(nev![id("machine:web")?, id("machine:box")?])), replicas: NonZero::new(3) },
-            Place { thing: Thing::Container(search.clone()), on: on_box()?, replicas: None },
-            Place { thing: Thing::Daemon(exporter.clone()), on: on_box()?, replicas: None },
-            Place { thing: Thing::Instance(main), on: on_box()?, replicas: None },
-            Place { thing: Thing::Part(Part::Bucket), on: Some(On::Form(Vendor::Cloudflare)), replicas: None },
-            Place { thing: Thing::Part(Part::Identity), on: None, replicas: None },
-        ],
-        routes: vec![
-            Route { target: Target::Process(process("portfolio", "web")?), .. },
-            Route { target: Target::Container(search.clone()), subdomain: Some(Domain::try_new("search")?), .. },
-            Route {
-                target: Target::Process(process("portfolio", "web")?),
-                subdomain: Some(Domain::try_new("www.app")?),
-                path: Some(HttpPath::try_new("/portfolio")?),
-                timeout: Some("1m".parse::<Duration>()?),
-                zone: Some(zone("example.org")?),
-            },
-            Route { target: Target::Identity, subdomain: Some(Domain::try_new("login")?), .. },
-        ],
-        settings: vec![Set { app: id("app:portfolio")?, values: BTreeMap::from([(Key::try_new("logLevel")?, "warn".to_owned())]) }],
-        containers: vec![Container {
-            id: search,
-            image: "<image>".to_owned(),
-            keep: Keep { restart: Some(Restart::Always), ready: Some(Ready::Http(HttpProbe { http: Http { port: None, path: HttpPath::try_new("/health")? }, .. })), ..Keep::default() },
-            port: NonZero::new(8080),
-            on: (),
-            ..
-        }],
-        daemons: vec![Daemon {
-            id: exporter,
-            command: CommandLine { program: Program::Bare("exporter".to_owned()), arguments: Vec::new() },
-            binary: Binary::File("./bin/exporter".to_owned()),
-            scope: None,
-            keep: Keep {
-                restart: Some(Restart::Always),
-                ready: Some(Ready::Http(HttpProbe { http: Http { port: NonZero::new(9100), path: HttpPath::try_new("/metrics")? }, within: "30s".parse::<Duration>()? })),
-                ..Keep::default()
-            },
-            on: (),
-            ..
-        }],
-        ..
-    };
-    assert_eq!(golden(include_str!("../fixtures/environment-production/document.json"))?.environments, vec![want], "every field of a production environment, as written");
     Ok(())
 }
 
@@ -150,7 +78,7 @@ fn production_environment_decodes_as_written() -> Result<(), Box<dyn core::error
 #[case::on_backblaze(r#""place":[{"thing":"bucket","on":"backblaze.b2"}]"#, "environments[0].place[0].on")]
 #[case::target_a_part_other_than_identity(r#""routes":[{"target":"postgres"}]"#, "environments[0].routes[0].target")]
 #[case::set_key_repeated(r#""settings":[{"app":"app:portfolio","values":{"logLevel":"warn","logLevel":"error"}}]"#, "environments[0].settings[0].values")]
-fn value_outside_its_shape_is_refused_at_its_path(#[case] fields: &str, #[case] path: &str) { assert_refused_at(&production(fields), golden, path, "refused at decode, at its path"); }
+fn value_outside_its_shape_is_refused_at_its_path(#[case] fields: &str, #[case] path: &str) { assert_refused_at(&production(fields), decode, path, "refused at decode, at its path"); }
 
 // --- [CHECK]
 

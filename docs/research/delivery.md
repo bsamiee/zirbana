@@ -601,7 +601,7 @@ Landed code each row reaches, read at `BASE`:
 - `crates/document/src/app.rs:186-197`: `Process.entry` becomes an argument list, `Process` gains `once`, refused beside `port`, and each source value gains `test`
 - `crates/types/src/refusal.rs`: a `Field` variant for each new field a refusal names
 - `crates/store/src/record.rs`: the bucket form of phase [07] S1 gains the record kinds of section 03.1, each under its own prefix
-- Golden documents under `tests/fixtures` for each new field and for `entry` as a list, written before the decoders
+- Fixtures under `tests/fixtures` for each new field and for `entry` as a list, written before the decoders
 
 ## [08]-[PHASE]
 

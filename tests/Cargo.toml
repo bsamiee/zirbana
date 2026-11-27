@@ -2,7 +2,7 @@
 name = "zirbana-tests"
 version.workspace = true
 edition.workspace = true
-description = "One Cargo package; fixtures holds golden documents"
+description = "One Cargo package; fixtures holds each definition beside the document it prints"
 publish = false
 
 [package.metadata.cargo-shear]
@@ -38,7 +38,6 @@ zirbana-codegen.workspace = true
 zirbana-document.workspace = true
 zirbana-executor.workspace = true
 zirbana-planner.workspace = true
-zirbana-providers.workspace = true
 zirbana-resolver.workspace = true
 zirbana-store.workspace = true
 zirbana-types.workspace = true

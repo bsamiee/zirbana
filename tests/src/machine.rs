@@ -31,11 +31,11 @@ fn a_machine_installs_its_own_copy_and_a_system_timer_that_runs_it() -> std::io:
     let files = timer(Os::Linux, Scope::System, home, "1.4.2")?;
     let name = "zirbana.tend.44fc6530d01d";
     let service = "[Service]\nType=oneshot\nExecStart=/var/lib/zirbana/engine/1.4.2/zirbana tend --system\nNice=1\nIOSchedulingClass=idle\n";
-    let golden = BTreeMap::from([
+    let expected = BTreeMap::from([
         (PathBuf::from(format!("/etc/systemd/system/{name}.service")), service.as_bytes().to_vec()),
         (PathBuf::from(format!("/etc/systemd/system/{name}.timer")), b"[Timer]\nOnCalendar=*:0/15\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n".to_vec()),
     ]);
-    assert_eq!(files, golden, "a system timer every 15 minutes at low priority, running the copy under /var/lib/zirbana");
+    assert_eq!(files, expected, "a system timer every 15 minutes at low priority, running the copy under /var/lib/zirbana");
     let install = installed("1.4.2", true, Scope::System, tend(Scope::System, home), files.clone(), &BTreeMap::new(), Some(false));
     let want = Install { version: "1.4.2".to_owned(), differs: true, timer: Change { name: name.to_owned(), scope: Scope::System, act: Act::Load(files), upload: None, ready: None } };
     assert_eq!(install, want, "a machine with neither writes the copy and loads the timer under system scope");

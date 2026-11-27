@@ -35,14 +35,14 @@ const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-
 #[case::retry_with_no_delay(include_str!("messages/retry-with-no-delay.json"), Outcome::Retry { delay: None })]
 #[case::failed(include_str!("messages/failed.json"), Outcome::Failed)]
 #[case::diverged(include_str!("messages/diverged.json"), Outcome::Diverged)]
-fn handler_answer_decodes_from_its_golden_message(#[case] message: &str, #[case] want: Outcome) -> Result<(), Box<dyn Error>> {
+fn handler_answer_decodes_from_its_message(#[case] message: &str, #[case] want: Outcome) -> Result<(), Box<dyn Error>> {
     assert_eq!(decoded::<Outcome>(message)?, want, "message: {message}");
     Ok(())
 }
 
 #[rstest]
-#[case::bare_golden(include_str!("messages/send-bare.json"), r#"{ "id": "<id>" }"#, None, None, &[])]
-#[case::full_golden(include_str!("messages/send-full.json"), r#"{ "id": "<id>" }"#, Some("<id>"), Some(Duration::from_secs(10)), &[("traceparent", TRACEPARENT)])]
+#[case::bare(include_str!("messages/send-bare.json"), r#"{ "id": "<id>" }"#, None, None, &[])]
+#[case::full(include_str!("messages/send-full.json"), r#"{ "id": "<id>" }"#, Some("<id>"), Some(Duration::from_secs(10)), &[("traceparent", TRACEPARENT)])]
 #[case::payload_of_null(r#"{"payload":null}"#, "null", None, None, &[])]
 #[case::payload_of_text(r#"{"payload":"hello"}"#, r#""hello""#, None, None, &[])]
 #[case::payload_of_numbers_a_double_would_change(r#"{"payload":[9007199254740993,1.00]}"#, "[9007199254740993,1.00]", None, None, &[])]
@@ -123,9 +123,9 @@ fn send_outside_its_form_is_refused_at_its_field(#[case] message: &str, #[case] 
 }
 
 #[rstest]
-#[case::bare_golden(include_str!("messages/open-bare.json"), None, None, 5, Duration::from_mins(5))]
-#[case::full_golden(include_str!("messages/open-full.json"), None, Some(Duration::from_mins(2)), 3, Duration::from_secs(90))]
-#[case::postgres_golden(include_str!("messages/open-postgres.json"), Some(("postgres://media@db:5432/media", "uploads")), None, 5, Duration::from_mins(5))]
+#[case::bare(include_str!("messages/open-bare.json"), None, None, 5, Duration::from_mins(5))]
+#[case::full(include_str!("messages/open-full.json"), None, Some(Duration::from_mins(2)), 3, Duration::from_secs(90))]
+#[case::postgres(include_str!("messages/open-postgres.json"), Some(("postgres://media@db:5432/media", "uploads")), None, 5, Duration::from_mins(5))]
 fn worker_opens_from_its_message_with_the_defaults_of_what_it_leaves_out(
     #[case] message: &str,
     #[case] link: Option<(&str, &str)>,
@@ -143,7 +143,7 @@ fn worker_opens_from_its_message_with_the_defaults_of_what_it_leaves_out(
 }
 
 #[rstest]
-#[case::golden(include_str!("messages/shutdown-asked.json"), Duration::from_secs(30))]
+#[case::asked(include_str!("messages/shutdown-asked.json"), Duration::from_secs(30))]
 #[case::no_grace("{}", Duration::from_secs(8))]
 fn shutdown_asked_decodes_into_its_grace(#[case] message: &str, #[case] grace: Duration) -> Result<(), Box<dyn Error>> {
     assert_eq!(decoded::<Shutdown>(message)?.grace, grace, "message: {message}");
@@ -226,7 +226,7 @@ fn work_writes_its_payload_as_sent_beside_no_header_and_an_instant_to_the_nanose
 #[case::cancel_by_shutdown(Poll::Cancel { id: "9007199254740993".to_owned(), reason: Reason::Shutdown }, include_str!("messages/cancel-by-shutdown.json"))]
 #[case::cancel_by_timeout(Poll::Cancel { id: "1732406400000-0".to_owned(), reason: Reason::Timeout }, include_str!("messages/cancel-by-timeout.json"))]
 #[case::shutdown(Poll::Shutdown, include_str!("messages/shutdown.json"))]
-fn poll_result_encodes_as_its_golden_message(#[case] poll: Poll, #[case] message: &str) -> Result<(), Box<dyn Error>> {
+fn poll_result_encodes_as_its_message(#[case] poll: Poll, #[case] message: &str) -> Result<(), Box<dyn Error>> {
     assert_eq!(serde_json::to_value(&poll)?, decoded::<Value>(message)?, "message: {message}");
     Ok(())
 }

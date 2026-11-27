@@ -82,7 +82,7 @@ proptest! {
 }
 
 #[test]
-fn full_golden_names_each_instance_and_spells_each_share_inside_it() -> Result<(), Shape> {
+fn full_fixture_names_each_instance_and_spells_each_share_inside_it() -> Result<(), Shape> {
     let want = pairs([
         ("postgres", "photo-desk_maindb"),
         ("postgres", "ingest2_db"),
@@ -92,7 +92,7 @@ fn full_golden_names_each_instance_and_spells_each_share_inside_it() -> Result<(
         ("valkey-key-value", "photo-desk_loginstate"),
         ("postgres", "photo-desk_orderevents"),
     ]);
-    assert_eq!(kept(include_str!("../fixtures/spellings-full/document.json"), spelled)?, Ok(want), "each share of the full golden, in the member that holds it");
+    assert_eq!(kept(include_str!("../fixtures/spellings-full/document.json"), spelled)?, Ok(want), "each share of the full fixture, in the member that holds it");
     Ok(())
 }
 

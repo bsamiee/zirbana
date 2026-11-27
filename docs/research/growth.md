@@ -492,7 +492,7 @@ Work enters phases of `STANDARD.md` section 06 and `shape-whole.md`'s reshape ph
 | [INDEX] | [PHASE] | [SLICE]                                                                                                              | [WAITS_ON]                                           |
 | :-----: | :------ | :------------------------------------------------------------------------------------------------------------------- | :--------------------------------------------------- |
 |  [01]   | [R]     | `place` with `on` of a machine, machines, or a form, and `replicas`; `on`, `servers`, and the refusals leave         | Rows [new-1], [new-12] accepted                      |
-|  [02]   | [R]     | Placement filtered by stated resources and read back from recorded state, golden tables                              | Slice [01], `shape-whole.md` row [new-17]            |
+|  [02]   | [R]     | Placement filtered by stated resources and read back from recorded state, table snapshots                            | Slice [01], `shape-whole.md` row [new-17]            |
 |  [03]   | [07]    | Range allocation through the policy API, tags, grants, SSH rules                                                     | S3, S6, open question [01]                           |
 |  [04]   | [07]    | Network options and the `Before=docker.service` unit, before S11 creates a part                                      | Slice [03], open question [09]                       |
 |  [05]   | [07]    | CoreDNS per machine, the proxy on every machine over every replica, calls between apps                               | Slice [04], S12                                      |

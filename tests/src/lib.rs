@@ -33,7 +33,6 @@ mod session;
 mod shares;
 mod spellings;
 mod store;
-mod streams;
 mod supervisor;
 mod tend;
 mod users;

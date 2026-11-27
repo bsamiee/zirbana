@@ -384,7 +384,7 @@ Topics that need deeper research before the phase's decisions can be drafted, ra
 
 ## [08]-[PURE_AND_PARALLEL]
 
-Pieces with no machine, which take bytes or values in and give values out, and are tested with golden values:
+Pieces with no machine, which take bytes or values in and give values out, and are tested with expected values:
 - The planner, given wanted resources and observed state as values (STANDARD:43)
 - `providers`: each vendor value to Terraform JSON, and the `TF_ENCRYPTION` JSON
 - Traefik's dynamic configuration from route values, and the route and DNS record derivation in `resolver`

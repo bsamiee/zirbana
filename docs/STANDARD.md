@@ -18,9 +18,9 @@ Checks, rules, and crates particular to this repository's Rust.
 |  [08]   | `cargo xtask check`   | Schema, generated builders, and manifest versions match the types   | `xtask`                       |
 |  [09]   | `tombi lint`          | TOML keys no reader reads, values of a wrong type, table order      | `tombi.toml`                  |
 |  [10]   | `pnpm install`        | Workspace installs from its lockfile unchanged                      | `pnpm-lock.yaml`              |
-|  [11]   | `tsc --build`         | Golden documents' TypeScript definitions against the built package  | `tests/fixtures`              |
+|  [11]   | `tsc --build`         | Fixtures' TypeScript definitions against the built package          | `tests/fixtures`              |
 |  [12]   | `ruff check`          | Python package and tests under default rules, generated module out  | `pyproject.toml` of `zirbana` |
-|  [13]   | `pytest`              | Each Python definition against its golden document, and `ty`        | `packages/python/zirbana`     |
+|  [13]   | `pytest`              | Python runner's documents and sites, `ty`, and Pyright              | `packages/python/zirbana`     |
 |  [14]   | `cargo +stable check` | `zirbana-worker` and its tests on stable Rust                       | `mise.toml`                   |
 |  [15]   | `cargo insta test`    | Every test under nextest with leak and slow limits, every snapshot  | `.config/nextest.toml`        |
 |  [16]   | Metrics test          | Per-crate files, lines, wide lines, types, functions, `pub`, edges  | `tests/src/snapshots`         |
@@ -42,6 +42,8 @@ Checks, rules, and crates particular to this repository's Rust.
 - Engine crates build on the dated nightly of `rust-toolchain.toml`, the date Rasm's lint library builds on, which moves in Rasm first
 - Crates a consumer's app builds (`zirbana-worker`) build on newest stable Rust with no feature gate and no dependency that enables one
 - Each rule is a lint level, a `clippy.toml` row, a `deny.toml` row, or a test
+- `tests/fixtures/<case>` holds a definition in each language beside the document both print, and no test restates a fixture as a value
+- Text the engine renders is an `insta` snapshot under `tests/src/snapshots`, which a person accepts after reading it
 - Lines past 150 columns are a metric a change does not raise, under the formatter's one width of 200
 - Rasm's `single_reader` exempts a helper in another module whose signature names a type that module declares
 - `single_reader` also exempts a function a `const` table names, as `Rasm/tools/dylint/items/modules.rs` states

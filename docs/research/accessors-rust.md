@@ -243,7 +243,7 @@ Each case below ran on 1.100.0 and on `nightly-2026-11-23` alike, under `warning
 |  [07]   | DESIGN [292]                                    | Nominal types: a record of crate `zirbana` is not `backend::Db` (section 08)                                                                          |
 |  [08]   | DESIGN [297]: fails naming the variable         | Returned from `main`, `Unset` prints its derived `Debug`, not a sentence (section 06 row [12])                                                        |
 |  [09]   | SHAPE:434, DESIGN section 05: bucket properties | Path-style addressing is a client setting `aws-sdk-s3` needs at any host name, and no property states it (section 04 rows [13], [14])                 |
-|  [10]   | `research/phase-06-plan.md` S10 tests           | "The Rust golden compiles as a module of a test of `tests`", where a consumer's `cargo fmt --check` also reads the file (section 06 row [08])         |
+|  [10]   | `research/phase-06-plan.md` S10 tests           | "The Rust file compiles as a module of a test of `tests`", where a consumer's `cargo fmt --check` also reads the file (section 06 row [08])           |
 
 ## [10]-[UNVERIFIED]
 

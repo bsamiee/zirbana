@@ -263,9 +263,9 @@ Declaring packages and app files:
 
 Every language declares alike:
 - Every document holds a schema version field, and no engine meets a document it cannot date
-- Golden documents, definition to document, are the test contract, and each language writes every one through its own test runner
+- Fixtures, definition to document, are the test contract, and each language writes every one through its own test runner
 - No function or generic trick carries meaning in a document, and no shape is one only TypeScript can state
-- Golden documents are plain JSON a person wrote under `tests/fixtures`, one folder per case with a definition per language and its document
+- Fixture documents are plain JSON a person wrote under `tests/fixtures`, one folder per case with a definition per language and its document
 
 ### [04.2]-[DEFINITION]
 
@@ -461,7 +461,7 @@ zirbana
 │   ├── javascript      # zirbana, worker (with its Node-API binding crate: Cargo.toml, src, src-js)
 │   ├── python          # zirbana, worker (with its PyO3 binding crate: Cargo.toml, src, python)
 │   └── dotnet          # Zirbana, Zirbana.Worker
-├── tests               # one Cargo package; fixtures holds golden documents
+├── tests               # one Cargo package; fixtures holds each definition beside the document it prints
 ├── live-tests          # one Cargo package against real Docker and real machines
 ├── xtask               # write and check: schema, generated source, versions
 ├── docs
@@ -514,7 +514,7 @@ Catalog and providers:
 
 Tests:
 - `tests` is one Cargo package that reads every engine crate as a consumer does, each library's own harness off
-- `tests/fixtures` holds golden documents, and `insta` holds the metrics a person approved, never a golden document
+- `tests/fixtures` holds the fixtures, and `tests/src/snapshots` the `insta` snapshots
 - `live-tests` sits apart and outside the default build, as Omicron keeps its own, each case a trial of a real system that stays
 - Gate runs the `here::` cases of `live-tests` alone, which reach nothing outside their process
 

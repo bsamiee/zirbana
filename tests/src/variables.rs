@@ -10,7 +10,7 @@ use zirbana_document::DocumentError;
 use zirbana_planner::variables::{outputs, telemetry};
 use zirbana_types::{Category, Generated, Name};
 
-use crate::document::golden;
+use crate::document::decode;
 
 const ONE: &str = "q8Lr2VxT0bNw5KcZ7mYa3HdJ9sFe1GuP";
 
@@ -82,7 +82,7 @@ fn share_whose_record_lacks_a_value_it_gives_gives_none(#[case] category: Catego
 }
 
 fn telemetry_of(backend: &Name, source: &str) -> Result<BTreeMap<String, String>, DocumentError> {
-    let document = golden(&format!(r#"{{"schema":"<version>","backend":"{backend}","apps":[{{"id":"app:portfolio","source":{source}}}]}}"#))?;
+    let document = decode(&format!(r#"{{"schema":"<version>","backend":"{backend}","apps":[{{"id":"app:portfolio","source":{source}}}]}}"#))?;
     Ok(document.apps.iter().flat_map(|app| telemetry(backend, app, "portfolio.4242")).map(|(name, value)| (name.to_owned(), value)).collect())
 }
 

@@ -4,7 +4,7 @@ use zirbana_document::{Document, DocumentError};
 use zirbana_resolver::{Keep, Placement, Resources, placed, resolved};
 use zirbana_types::{Attempts, By, Duration, Field, Id, Kind, Name, Os, Refusal, Restart, Scope, Start, Stop, Supervisor};
 
-use crate::document::{golden, thing};
+use crate::document::{decode, thing};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -29,15 +29,15 @@ enum Failure {
 // --- [FIXTURES]
 
 fn search(fields: &str) -> Result<Document, DocumentError> {
-    golden(&format!(r#"{{"schema":"<version>","backend":"tools","local":{{"containers":[{{"id":"container:search","image":"<image>"{fields}}}]}}}}"#))
+    decode(&format!(r#"{{"schema":"<version>","backend":"tools","local":{{"containers":[{{"id":"container:search","image":"<image>"{fields}}}]}}}}"#))
 }
 
 fn sync(fields: &str) -> Result<Document, DocumentError> {
-    golden(&format!(r#"{{"schema":"<version>","backend":"tools","local":{{"daemons":[{{"id":"daemon:sync","command":["sync"]{fields}}},{{"id":"daemon:net","command":["net"]}}]}}}}"#))
+    decode(&format!(r#"{{"schema":"<version>","backend":"tools","local":{{"daemons":[{{"id":"daemon:sync","command":["sync"]{fields}}},{{"id":"daemon:net","command":["net"]}}]}}}}"#))
 }
 
 fn machine(fields: &str) -> Result<Document, DocumentError> {
-    golden(&format!(
+    decode(&format!(
         r#"{{"schema":"<version>","backend":"studio","network":"tailscale.tailnet","forms":["cloudflare.r2","doppler.project"],"environments":[{{"id":"environment:production",
         "machines":[{{"id":"machine:web","capacity":{{"ssh":{{"host":"203.0.113.7"}}}}}}]{fields}}}]}}"#
     ))

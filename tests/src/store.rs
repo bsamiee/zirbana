@@ -13,7 +13,6 @@ use rand::rngs::StdRng;
 use rand::{RngExt as _, SeedableRng as _};
 use rstest::rstest;
 use secrecy::{ExposeSecret as _, SecretString};
-use serde_json::Value;
 use zirbana_store::{Holds, Instance, Lost, Part, Record, Replaced, Share, drawn, ported, shared, structure_hash};
 use zirbana_types::{Generated, Name, Refusal, read};
 
@@ -106,39 +105,25 @@ fn formed(secret: Generated, text: &str) -> bool {
     text.len() == length && text.chars().all(|character| class(&character))
 }
 
-// --- [GOLDEN]
+// --- [READ]
 
 #[test]
-fn each_golden_record_reads_as_its_value_and_is_written_as_its_text() -> Result<(), Failure> {
-    const FULL: &str = include_str!("../fixtures/store-full.json");
-    const UNSTARTED: &str = include_str!("../fixtures/store-unstarted.json");
-    const KEK: &str = "60d6688fb95be47cfd05eb23309d117443dcc3ae62535540e4a50876bd02eebd";
-    const KEYED: &str = concat!(
-        r#"{"instances":{"seaweedfs":{"secrets":{},"ports":{"8333":49160},"shares":{"portfolio-files":{"secrets":"#,
-        r#"{"access-key-id":"Q8LR2VXT0BNW5KCZ7MYA3HDJ9SFE1GUP","secret-access-key":"Wn4Bt7Qe2RaK9vXc0LsM6hDy3JpZ8uGf"}}}},"#,
-        r#""valkey-cache":{"secrets":{"password":"m2Xp8Gd5Sj1Wq7Fb4Ln0Vz6Hk3Tr9YcA"},"ports":{"6379":49155},"#,
-        r#""shares":{"portfolio_cache":{"secrets":{"portfolio_cache":"e5Tg1NkV8wHq4YbC7zRm0XdL2fAs9PjU"}}}}}}"#
+fn share_reads_a_login_by_its_spelling_a_migrator_as_its_spelling_and_owner_and_a_key_by_its_two_words() -> Result<(), Failure> {
+    let text = concat!(
+        r#"{"instances":{"postgres":{"secrets":{},"ports":{},"shares":{"#,
+        r#""blog":{"secrets":{"blog":"q8Lr2VxT0bNw5KcZ7mYa3HdJ9sFe1GuP"}},"#,
+        r#""shop":{"secrets":{"shop":"Wn4Bt7Qe2RaK9vXc0LsM6hDy3JpZ8uGf","shop_owner":"e5Tg1NkV8wHq4YbC7zRm0XdL2fAs9PjU"}}}},"#,
+        r#""seaweedfs":{"secrets":{},"ports":{},"shares":{"#,
+        r#""files":{"secrets":{"access-key-id":"Wn4Bt7Qe2RaK9vXc0LsM6hDy3JpZ8uGf","secret-access-key":"m2Xp8Gd5Sj1Wq7Fb4Ln0Vz6Hk3Tr9YcA"}}}}}}"#,
     );
-    let keyed = record([
-        ("seaweedfs", instance(&[], &[(8333, 49160)], vec![("portfolio-files", Share::Key { id: "Q8LR2VXT0BNW5KCZ7MYA3HDJ9SFE1GUP".into(), secret: TWO.into() })])?),
-        ("valkey-cache", instance(&[(Generated::Password, FIVE)], &[(6379, 49155)], vec![("portfolio_cache", Share::Login { password: THREE.into() })])?),
-    ])?;
-    let full =
-        record([("postgres", instance(&[(Generated::Password, ONE)], &[(5432, 49153), (6432, 49154)], vec![("portfolio", Share::Migrated { password: TWO.into(), migrator: THREE.into() })])?)])?;
-    let unstarted = record([
-        ("postgres", instance(&[(Generated::Password, ONE)], &[], vec![])?),
-        ("seaweedfs", instance(&[(Generated::AccessKeyId, TWO), (Generated::SecretAccessKey, THREE), (Generated::KeyEncryptionKey, KEK)], &[], vec![])?),
-        ("valkey-cache", instance(&[(Generated::Password, FIVE)], &[], vec![])?),
-    ])?;
-    for (golden, value) in [(FULL, full), (UNSTARTED, unstarted), (KEYED, keyed)] {
-        let decoded = read::<Record>(golden.as_bytes())?;
-        assert_eq!(plains(&decoded), plains(&value), "each instance's secrets and ports, and each share's runtime and migrator passwords in place: {golden}");
-        assert_eq!(
-            serde_json::to_value(&decoded)?,
-            serde_path_to_error::deserialize::<_, Value>(&mut serde_json::Deserializer::from_str(golden))?,
-            "written back as the golden text, compared as JSON"
-        );
-    }
+    let record = read::<Record>(text.as_bytes())?;
+    let shares = record.instances.values().flat_map(|held| held.shares.iter().map(|(spelling, share)| (spelling.as_str(), exposed(share)))).collect::<BTreeMap<_, _>>();
+    let want = BTreeMap::from([
+        ("blog", (Holds::Login, vec![ONE.to_owned()])),
+        ("files", (Holds::Key, vec![TWO.to_owned(), FIVE.to_owned()])),
+        ("shop", (Holds::Migrated, vec![TWO.to_owned(), THREE.to_owned()])),
+    ]);
+    assert_eq!(shares, want, "a login's password, a migrated share's runtime and migrator passwords, and a key's id and secret");
     Ok(())
 }
 

@@ -101,7 +101,7 @@ flowchart LR
 | [INDEX] | [SLICE] | [READS]                                      | [TESTS]                                                                                                                                                                                                              | [WAITS_ON]                |
 | :-----: | :------ | :------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------ |
 |  [01]   | R1      | `Memory`, `Postgres`, `renewals`, `shutdown` | Rows of `crates/worker/tests` on a paused current-thread runtime: a handler past 30 s keeps its lease under a full `concurrency`, a cancel reaches a poll that leases nothing, two workers on one URL share one pool | Decision [639]            |
-|  [02]   | R1      | `postgres.sql:271-366`, decision [565]       | Golden messages of each call; `crates/worker/tests/memory.rs` rows of W7 and W8's promises on the memory store; `live-tests` running the same rows on both stores                                                    | Decisions [640] and [641] |
+|  [02]   | R1      | `postgres.sql:271-366`, decision [565]       | Message fixtures of each call; `crates/worker/tests/memory.rs` rows of W7 and W8's promises on the memory store; `live-tests` running the same rows on both stores                                                   | Decisions [640] and [641] |
 |  [03]   | R1, R2  | SHAPE 05.2, 07.2                             | The sketch of SHAPE:491-507 as a test over `memory()`: four workers, a schedule into a memory queue, a step replayed after a sleep                                                                                   | R2                        |
 |  [04]   | R1      | R1's messages                                | `cargo xtask check` comparing `Native.g.cs`; the C# tests of R7                                                                                                                                                      | Decision [642]            |
 |  [05]   | R1, R2  | ARCH 04.3, 05                                | `node:test` over the built module: one handler, a cancel by timeout, shutdown under grace, `ctx.step` returned on replay                                                                                             | Gate row of gap 04.4 [01] |
@@ -112,7 +112,7 @@ flowchart LR
 Slices that run beside each other with no shared file:
 - R1 lands first, since every other slice reads its messages
 - R2 and R4 then run beside each other, R2 in `crates/worker` and R4 in `crates/worker-c` and `xtask`
-- R5, R6, and R7 run beside each other once R2's messages are golden, and R3 beside them in `crates/worker/src/run.rs`
+- R5, R6, and R7 run beside each other once R2's message fixtures stand, and R3 beside them in `crates/worker/src/run.rs`
 - R8 follows the three bindings
 
 Memory store against PostgreSQL store, the question of the dispatch:
@@ -201,7 +201,7 @@ Marks: `fact` (a named source or a run settles it), `default` (this product choo
 - Phase [08] publishes the five native packages per language that R8 builds
 
 Suites that can be written ahead now, every input settled by a decision or a run:
-- R2's golden messages of `step`, `sleep`, `wait`, `emit`, and `key`, from `postgres.sql:137` to `:366` and decision [565], under decisions [640] and [641]
+- R2's message fixtures of `step`, `sleep`, `wait`, `emit`, and `key`, from `postgres.sql:137` to `:366` and decision [565], under decisions [640] and [641]
 - R2's memory rows of W7 and W8, from `work-model.md` section 05.2
 - R8's case, from section 05.2 rows [01] to [05]
 

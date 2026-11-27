@@ -742,7 +742,7 @@ Other vendor values:
 ### [04.8]-[VENDOR_TRIALS]
 
 A vendor module is tried in layers, each with no account until the last:
-1. Its golden Terraform JSON is checked by `tofu validate` with that vendor's real provider
+1. Its Terraform JSON snapshot is checked by `tofu validate` with that vendor's real provider
 2. Each first-boot rule is checked by `tofu plan -refresh=false` over a written state with a fake credential, offline once providers are cached
 3. An Incus system container from `images:debian/13/cloud` with `openssh-server` added stands for the machine in every live case
 4. AWS's emulator serves the AWS module's create, read-back, drift, correction, delete, and lock
@@ -863,7 +863,7 @@ Fields fixed by the file:
 - A cache's key prefix is the field `prefix` of its record in its language's spelling, and the file holds no function applying it
 - App code passes `prefix` to a client that takes one (`keyPrefix` of `redis` and `ioredis`) or writes it before each key
 - No Python client applies a prefix to commands, and a function applying one calls a client
-- A queue's and a stream's record types `store` as its member's word, and each writer's golden passes the record to that language's worker binding
+- A queue's and a stream's record types `store` as its member's word, and each writer's output passes the record to that language's worker binding
 
 Secrets:
 - A record printed or logged through its language's default text form shows no password, URL, key, or secret
@@ -2040,7 +2040,7 @@ Envelope:
 - Ids are text, since a `bigint` can pass the largest whole number a JavaScript number holds exactly
 
 Cores read messages by serde's derive:
-- Records refuse no list in their place, since serde holds no attribute that refuses one and each binding's golden messages fix its form
+- Records refuse no list in their place, since serde holds no attribute that refuses one and each binding's message fixtures fix its form
 - Unit variants written as one key holding `null` read as that variant, as serde's derive reads them
 - Internally tagged variants with no field read past every key beside their tag, `"memory"` of an opening message among them
 - Braced variants, which would refuse those keys, trip `clippy::empty_enums` in generated code no attribute reaches
@@ -4395,7 +4395,7 @@ One generated GitHub Actions file, `.github/workflows/zirbana.yml`, holds a job 
 - Each action's tag, commit, `owner_id`, and `repo_id` sit in `crates/catalog/src/actions.pin`
 - Hosted jobs name `ubuntu-26.04`, or `ubuntu-26.04-arm` where every machine is arm64, and never `ubuntu-latest`, which moves
 - `ubuntu-24.04` holds Docker 28.0.4, which refuses API 1.53
-- Gate reads each golden workflow file with `@actions/workflow-parser`
+- Gate reads each workflow file snapshot with `@actions/workflow-parser`
 
 `plan` prints each environment's committed cost and modeled cost apart. Each modeled line names its volume, and each included allowance is subtracted once per account. Prices come from a vendor's price API with the plan's own token where one answers, else from dated prices in that vendor's module, and the plan prints the hourly price of the last tried restore's machine.
 

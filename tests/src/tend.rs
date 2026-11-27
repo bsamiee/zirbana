@@ -13,7 +13,7 @@ use zirbana_planner::tend::{Held, Observed, Sweep, Trim, listed, renewing, swept
 use zirbana_resolver::{Resources, resolved};
 use zirbana_types::{Lifetime, Name, Os, Scope};
 
-use crate::document::golden;
+use crate::document::decode;
 
 const NOW: Timestamp = Timestamp::constant(1_795_521_600, 0);
 
@@ -314,7 +314,7 @@ fn log_past_the_limit_its_supervisor_file_holds_is_rotated(#[case] os: Os, #[cas
 #[rstest]
 fn log_past_the_limit_its_rendered_file_states_is_rotated(#[values((Os::Macos, "/Users/dev"), (Os::Linux, "/home/dev"))] host: (Os, &str)) -> Result<(), Box<dyn Error>> {
     let (os, home) = host;
-    let document = golden(r#"{"schema":"<version>","backend":"tools","local":{"daemons":[{"id":"daemon:sync","command":["/opt/sync/sync"],"logs":{"maxSize":"1MiB"}}]}}"#)?;
+    let document = decode(r#"{"schema":"<version>","backend":"tools","local":{"daemons":[{"id":"daemon:sync","command":["/opt/sync/sync"],"logs":{"maxSize":"1MiB"}}]}}"#)?;
     let Resources { containers: _, daemons, instances: _ } = resolved(&document, os).map_err(|refusals| refusals.first().clone())?;
     let prefix = prefixed(&document.backend, &Name::try_new("local")?);
     let jobs = daemons.iter().map(|daemon| files(os, &prefix, daemon, home.as_ref())).collect::<Result<Vec<_>, _>>()?.into_iter().flatten().collect::<BTreeMap<_, _>>();

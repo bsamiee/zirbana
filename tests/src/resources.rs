@@ -57,7 +57,7 @@ fn app_without_needs_or_settings_reads_no_variable() -> Result<(), Box<dyn core:
     Ok(())
 }
 
-fn ran(golden: &str, variables: &[(&str, &str)], read: &str) -> io::Result<String> {
+fn ran(fixture: &str, variables: &[(&str, &str)], read: &str) -> io::Result<String> {
     const RUN: &str = r#"
 const [file, read] = process.argv.slice(1);
 const [{ resources }, { inspect }] = await Promise.all([import(file), import("node:util")]);
@@ -68,7 +68,7 @@ try {
     process.stdout.write(error.message);
 }
 "#;
-    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures").join(golden);
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures").join(fixture);
     let inherited = std::env::vars_os().filter(|(name, _)| !name.as_encoded_bytes().starts_with(b"ZIRBANA_"));
     let output = Command::new("node").env_clear().envs(inherited).envs(variables.iter().copied()).args(["--input-type=module", "--eval", RUN]).arg(file).arg(read).output()?;
     String::from_utf8(output.stdout).map_err(io::Error::other)
@@ -371,8 +371,8 @@ fn configs_extending_each_other_are_refused_at_the_first_read_twice() {
 #[case::every_category_and_setting(portfolio(), "Portfolio", include_str!("../fixtures/portfolio/Zirbana.g.cs"))]
 #[case::secret_setting_alone(billing(), "Billing", include_str!("../fixtures/resources-secret.g.cs"))]
 #[case::no_need_or_setting(bare(), "Portfolio", include_str!("../fixtures/app/Zirbana.g.cs"))]
-fn csharp_file_of_each_app_is_its_golden(#[case] app: Result<App, Refusal>, #[case] namespace: &str, #[case] golden: &str) -> Result<(), Box<dyn core::error::Error>> {
-    assert_eq!(csharp::written(&app?, namespace)?, golden, "in namespace `{namespace}`");
+fn csharp_file_of_each_app_is_its_fixture(#[case] app: Result<App, Refusal>, #[case] namespace: &str, #[case] fixture: &str) -> Result<(), Box<dyn core::error::Error>> {
+    assert_eq!(csharp::written(&app?, namespace)?, fixture, "in namespace `{namespace}`");
     Ok(())
 }
 
@@ -406,8 +406,8 @@ fn csharp_file_has_no_place_beside_a_project_of_another_language_or_none(#[case]
 #[rstest]
 #[case::every_category_and_setting(portfolio(), include_str!("../fixtures/portfolio/backend/mod.rs"))]
 #[case::no_need_or_setting(bare(), include_str!("../fixtures/app/backend/mod.rs"))]
-fn rust_file_of_each_app_is_its_golden(#[case] app: Result<App, Refusal>, #[case] golden: &str) -> Result<(), Box<dyn core::error::Error>> {
-    assert_eq!(zirbana_codegen::rust::written(&app?)?, golden, "the Rust file of each app");
+fn rust_file_of_each_app_is_its_fixture(#[case] app: Result<App, Refusal>, #[case] fixture: &str) -> Result<(), Box<dyn core::error::Error>> {
+    assert_eq!(zirbana_codegen::rust::written(&app?)?, fixture, "the Rust file of each app");
     Ok(())
 }
 
@@ -612,16 +612,16 @@ fn rust_resources_with_no_variable_set_name_every_one_in_one_failure() {
 #[case::every_category_and_setting(portfolio(), include_str!("../fixtures/portfolio/resources.py"))]
 #[case::secret_setting_alone(billing(), include_str!("../fixtures/resources-secret.py"))]
 #[case::no_need_or_setting(bare(), include_str!("../fixtures/app/resources.py"))]
-fn python_file_of_each_app_is_its_golden(#[case] app: Result<App, Refusal>, #[case] golden: &str) -> Result<(), Box<dyn core::error::Error>> {
-    assert_eq!(python::resources::written(&app?)?, golden, "the Python file of each app");
+fn python_file_of_each_app_is_its_fixture(#[case] app: Result<App, Refusal>, #[case] fixture: &str) -> Result<(), Box<dyn core::error::Error>> {
+    assert_eq!(python::resources::written(&app?)?, fixture, "the Python file of each app");
     Ok(())
 }
 
-fn evaluated(golden: &str, variables: &[(&str, &str)], read: &str) -> io::Result<String> {
+fn evaluated(fixture: &str, variables: &[(&str, &str)], read: &str) -> io::Result<String> {
     const RUN: &str = r#"
 import dataclasses, importlib.util, json, os, sys
-golden, read = sys.argv[1:]
-spec = importlib.util.spec_from_file_location("resources", golden)
+path, read = sys.argv[1:]
+spec = importlib.util.spec_from_file_location("resources", path)
 file = sys.modules["resources"] = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(file)
 try:
@@ -632,7 +632,7 @@ except LookupError as error:
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let inherited = std::env::vars_os().filter(|(name, _)| !name.as_encoded_bytes().starts_with(b"ZIRBANA_"));
     let mut command = Command::new(root.join("../.venv/bin/python"));
-    command.env_clear().envs(inherited).envs(variables.iter().copied()).args(["-I", "-B", "-c", RUN]).arg(root.join("fixtures").join(golden)).arg(read);
+    command.env_clear().envs(inherited).envs(variables.iter().copied()).args(["-I", "-B", "-c", RUN]).arg(root.join("fixtures").join(fixture)).arg(read);
     let output = command.output()?;
     String::from_utf8(output.stdout).map_err(io::Error::other)
 }
@@ -714,9 +714,9 @@ fn python_queue_whose_store_is_another_member_is_refused() -> io::Result<()> {
     "uploads": [{ "receive": { "queue": { "queue": { "name": "uploads" } } } }, "Queue"],
 }))]
 #[case::no_share("resources-secret.py", json!({}))]
-fn python_fixture_holds_each_share_request_and_the_record_class_it_builds(#[case] golden: &str, #[case] want: Value) -> Result<(), Box<dyn core::error::Error>> {
+fn python_fixture_holds_each_share_request_and_the_record_class_it_builds(#[case] fixture: &str, #[case] want: Value) -> Result<(), Box<dyn core::error::Error>> {
     let read = "json.dumps({entry.name: [json.loads(getattr(file.fixtures, entry.name).request), getattr(file.fixtures, entry.name).record.__name__] for entry in dataclasses.fields(file.fixtures)})";
-    let found: Value = serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(&evaluated(golden, &[], read)?))?;
+    let found: Value = serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(&evaluated(fixture, &[], read)?))?;
     assert_eq!(found, want, "each share's request in its document form, beside the class of its category's record");
     Ok(())
 }

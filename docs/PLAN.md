@@ -178,7 +178,7 @@ Phase [I], whose `identity` request and identity and mail records landed with ph
 
 | [INDEX] | [SLICE]             | [BUILDS]                                                                                | [READS]                |
 | :-----: | :------------------ | :-------------------------------------------------------------------------------------- | :--------------------- |
-|  [01]   | I1 Requests         | `mail`, `webhooks`, `push`, and vendor events requests with `events`, golden documents  | `integrations.md` 02.2 |
+|  [01]   | I1 Requests         | `mail`, `webhooks`, `push`, and vendor events requests with `events`, fixtures          | `integrations.md` 02.2 |
 |  [02]   | I2 Relay            | Relay instance, worker of send queues, source of event queues, dead record              | `integrations.md` 03.1 |
 |  [03]   | I3 Inbound          | Five signature schemes against each vendor's test vectors, dedup by event id, `deliver` | `integrations.md` 04.3 |
 |  [04]   | I4 Mail capture     | Mailpit as default member, relay's submission through its send API, `sent`              | `integrations.md` 04.2 |
@@ -389,7 +389,6 @@ Open work in built code that no owed slice holds: faults, untested behavior, unt
 - `unlocked` of `crates/store/src/bucket.rs` is the store half of `zirbana unlock <unit>`, and no command reads it
 - No code makes the state bucket `<backend>-state` at a first apply, and no run takes over a lock a finished CI run left
 - SeaweedFS's listing has not been read through `rusty-s3`'s parser against a real server; R2's has
-- `tests/fixtures/store-unstarted.json` holds a mixed-case admin access key id, a form `drawn` no longer makes
 
 ### [03.8]-[PLANNER]
 
@@ -563,7 +562,6 @@ Open work in built code that no owed slice holds: faults, untested behavior, unt
   - Fix: `definitions/<case>/`, `bases/`, `resources/<case>/`, and `store/`, with discovery in `crates/cli/tests/emit.rs` and `test_fixtures.py`
 - `packages/python/zirbana/tests/test_fixtures.py` runs `ty` inside pytest, where TypeScript's check is a gate line
   - Fix: `ty` as a gate line configured through `[tool.ty.src]`, and that test deleted
-  - `mise.toml`'s comment says pytest runs each fixture definition against its golden; `crates/cli/tests/emit.rs` does that
   - `crates/codegen/tests/builders.rs` starts Python through `uv run` and `python -m ty`, where `test_fixtures.py` calls the `ty` binary
 - `ran` in `tests/src/resources.rs` ignores Node's exit status and prints a throw as output
   - A case whose wanted text equals a thrown message holds either way; fix: return the status and tell a throw from a return
@@ -589,9 +587,9 @@ Open work in built code that no owed slice holds: faults, untested behavior, unt
 - `docker` in `tests/src/guest.rs` maps `Some(0)` to `None` by `NonZero::new`
   - Fix: the helper takes `Option<NonZero<_>>`, so a zero is a value the case writes or a compile error
 - `xtask/tests/check.rs` compares the schema file to `schema_for!` of the code under test, and checks builders by `.contains`
-  - Fix: goldens for both files
+  - Fix: `insta` snapshots of both files
 - `xtask` run with no subcommand, which exits `ExitCode::Usage`, has no case
-- `crates/cli/tests/emit.rs` holds about 50 cases of five behaviors in one test, and checks every fixture's golden in one test
+- `crates/cli/tests/emit.rs` holds about 50 cases of five behaviors in one test, and checks every fixture's document in one test
   - Fix: one function per behavior, and one case per fixture folder through rstest `#[files]`
   - `printed` reads undecodable stdout as `None` by `.ok()`
 - `crates/cli/tests/session.rs` waits on real time: a 200 ms sleep, and waits of 2 s and 10 s

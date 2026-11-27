@@ -207,5 +207,5 @@ Biome commits its per-platform packages (`packages/@biomejs/cli-*`); Restate gen
 ## [09]-[UNVERIFIED]
 
 - Unverified: that compile time is why uv split its `uv-*-commands` crates out of `crates/uv`
-- Unverified: absence of a Rust project whose golden documents are read by the test runner of each other language, where none was found
+- Unverified: absence of a Rust project whose fixture documents are read by the test runner of each other language, where none was found
 - Firecracker was read and held nothing relevant to these tables

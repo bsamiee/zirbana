@@ -167,12 +167,12 @@ def test_ty_refuses_each_declaration_the_shapes_refuse_at_its_line(tmp_path: Pat
     assert (checked.returncode, checked.stderr, held) == (1, "", dict.fromkeys(REFUSED, ({"2"}, False))), checked.stdout
 
 
-def test_each_app_file_golden_and_the_app_code_over_it_pass_ty_and_pyright_in_strict_mode(tmp_path: Path) -> None:
-    goldens = sorted({*FIXTURES.glob("**/resources*.py"), FIXTURES / "portfolio" / "server.py"})
-    assert len(goldens) > 1, f"each golden of an app's Python file under {FIXTURES}"
-    for golden in goldens:
-        (tmp_path / golden.relative_to(FIXTURES)).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(golden, tmp_path / golden.relative_to(FIXTURES))
+def test_each_app_file_and_the_app_code_over_it_pass_ty_and_pyright_in_strict_mode(tmp_path: Path) -> None:
+    files = sorted({*FIXTURES.glob("**/resources*.py"), FIXTURES / "portfolio" / "server.py"})
+    assert len(files) > 1, f"each app's Python file under {FIXTURES}"
+    for file in files:
+        (tmp_path / file.relative_to(FIXTURES)).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(file, tmp_path / file.relative_to(FIXTURES))
     (tmp_path / "pyrightconfig.json").write_text(json.dumps({"typeCheckingMode": "strict", "reportUnnecessaryTypeIgnoreComment": "error"}))
     tools = Path(sys.executable).parent
     ty = subprocess.run((str(tools / "ty"), "check", "--error-on-warning", "--no-respect-ignore-files", "--output-format", "concise", "--project", str(tmp_path)), capture_output=True, text=True, check=False)

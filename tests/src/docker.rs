@@ -21,7 +21,7 @@ use zirbana_planner::docker::{Change, HeldError, Holder, Image, PartError, Route
 use zirbana_resolver::{Keep, resolved};
 use zirbana_types::{Name, Os, Refusal};
 
-use crate::document::golden;
+use crate::document::decode;
 
 pub(crate) const PIN: &str = "quay.io/curl/curl@sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93";
 
@@ -64,7 +64,7 @@ pub(crate) enum Failure {
 }
 
 pub(crate) fn document(backend: &str, container: &str) -> Result<Document, DocumentError> {
-    golden(&format!(r#"{{"schema":"<version>","backend":"{backend}","local":{{"containers":[{container}]}}}}"#))
+    decode(&format!(r#"{{"schema":"<version>","backend":"{backend}","local":{{"containers":[{container}]}}}}"#))
 }
 
 pub(crate) fn resolved_of(document: &Document, system: Os) -> Result<Container<Keep>, Failure> {
@@ -215,7 +215,7 @@ fn aliased(network: &str, alias: &str) -> NetworkingConfig {
     NetworkingConfig { endpoints_config: Some(HashMap::from([(network.to_owned(), endpoint)])) }
 }
 
-// --- [GOLDEN_HASH]
+// --- [HASH]
 
 #[rstest]
 #[case::empty(ContainerCreateBody::default(), "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a")]
@@ -418,7 +418,7 @@ fn bare_container_is_named_labelled_and_kept_by_the_defaults_of_this_product(#[v
         uploads: Vec::new(),
         routes: nev![Route::Registry("<image>".to_owned())],
     };
-    assert_eq!(wanted_of(&golden(include_str!("../fixtures/local-bare/document.json"))?, system, DIGEST, None)?, want, "on {system:?}");
+    assert_eq!(wanted_of(&decode(include_str!("../fixtures/local-bare/document.json"))?, system, DIGEST, None)?, want, "on {system:?}");
     Ok(())
 }
 
@@ -450,7 +450,7 @@ fn full_container_reaches_docker_as_it_states() -> Result<(), Failure> {
         uploads: Vec::new(),
         routes: nev![Route::Registry("<image>".to_owned())],
     };
-    assert_eq!(wanted_of(&golden(include_str!("../fixtures/container-full/document.json"))?, Os::Linux, DIGEST, None)?, want, "the full golden document");
+    assert_eq!(wanted_of(&decode(include_str!("../fixtures/container-full/document.json"))?, Os::Linux, DIGEST, None)?, want, "the full container fixture");
     Ok(())
 }
 
@@ -471,7 +471,7 @@ fn backend_names_each_container_its_project_label_its_network_and_its_plan() -> 
 
 #[test]
 fn digest_of_a_pull_moves_the_image_label_alone() -> Result<(), Failure> {
-    let document = golden(include_str!("../fixtures/local-bare/document.json"))?;
+    let document = decode(include_str!("../fixtures/local-bare/document.json"))?;
     let (pulled, moved) = (wanted_of(&document, Os::Linux, DIGEST, None)?, wanted_of(&document, Os::Linux, MOVED, None)?);
     let labels = iter::chain(pulled.body.labels.clone().unwrap_or_default(), [("zirbana.image".to_owned(), MOVED.to_owned())]).collect();
     assert_eq!(moved, Wanted { body: ContainerCreateBody { labels: Some(labels), ..pulled.body.clone() }, ..pulled }, "pulled at {DIGEST}, then at {MOVED}");

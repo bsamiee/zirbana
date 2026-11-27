@@ -214,8 +214,8 @@ fn at_package_manager(refused: &ClosureError) -> bool {
     matches!(refused, ClosureError::Json { path, source } if path == "package.json" && matches!(source.path().iter().collect::<Vec<_>>(), [Segment::Map { key }] if key == "packageManager"))
 }
 
-fn named(golden: &str) -> BTreeSet<&str> {
-    let images = golden.lines().filter_map(|line| line.strip_prefix("FROM ")).filter_map(|from| from.split_whitespace().find(|word| !word.starts_with("--")));
+fn named(text: &str) -> BTreeSet<&str> {
+    let images = text.lines().filter_map(|line| line.strip_prefix("FROM ")).filter_map(|from| from.split_whitespace().find(|word| !word.starts_with("--")));
     images.filter(|image| *image != "scratch").collect()
 }
 
@@ -227,14 +227,14 @@ fn named(golden: &str) -> BTreeSet<&str> {
     portfolio(),
     ("apps/portfolio/zirbana/resources.ts", "export const resources = (): string => \"portfolio\";\n"),
     None,
-    include_str!("../fixtures/bases-node.Dockerfile")
+    "bases-node"
 )]
 #[case::node_at_its_workspace_root(
     Ok(node("./")),
     closure_of("", [&["package.json", "pnpm-lock.yaml"], &[], &[""], &[]], node26()),
     ("zirbana/resources.ts", "export const resources = (): string => \"solo\";\n"),
     None,
-    include_str!("../fixtures/bases-node-root.Dockerfile")
+    "bases-node-root"
 )]
 #[case::node_with_a_stated_build(
     Key::try_new("assets").and_then(|assets| Ok(Base::Node(Package {
@@ -246,14 +246,14 @@ fn named(golden: &str) -> BTreeSet<&str> {
     portfolio(),
     ("apps/portfolio/zirbana/resources.ts", "// A line the delimiter would end:\nZIRBANA\n"),
     None,
-    include_str!("../fixtures/bases-node-stated.Dockerfile")
+    "bases-node-stated"
 )]
 #[case::node_output_served_as_files(
     Ok(node("./apps/docs")),
     closure_of("", [&["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"], &["apps/docs/package.json"], &["apps/docs"], &[]], node26()),
     ("apps/docs/zirbana/resources.ts", "export const resources = (): string => \"docs\";\n"),
     Some("dist"),
-    include_str!("../fixtures/bases-files-node.Dockerfile")
+    "bases-files-node"
 )]
 #[case::python_below_the_repository_root(
     Ok(Base::Python(package("./services/apps/ingest"))),
@@ -269,7 +269,7 @@ fn named(golden: &str) -> BTreeSet<&str> {
     ),
     ("services/apps/ingest/src/ingest/zirbana/__init__.py", "proof = 1\n"),
     None,
-    include_str!("../fixtures/bases-python.Dockerfile")
+    "bases-python"
 )]
 #[case::python_in_folders_holding_a_space(
     Ok(Base::Python(package("./my services/apps/my ingest"))),
@@ -285,7 +285,7 @@ fn named(golden: &str) -> BTreeSet<&str> {
     ),
     ("my services/apps/my ingest/src/ingest/zirbana/__init__.py", "proof = 1\n"),
     None,
-    include_str!("../fixtures/bases-python-spaced.Dockerfile")
+    "bases-python-spaced"
 )]
 #[case::dotnet(
     Ok(project("./apps/api/Api.csproj")),
@@ -297,7 +297,7 @@ fn named(golden: &str) -> BTreeSet<&str> {
     }),
     ("apps/api/zirbana/Zirbana.g.cs", "namespace Zirbana; public static class Proof { public const int Value = 1; }\n"),
     None,
-    include_str!("../fixtures/bases-dotnet.Dockerfile")
+    "bases-dotnet"
 )]
 #[case::rust_with_a_member_outside_its_closure(
     Ok(crate_("./apps/tiler", Some("tiler"))),
@@ -308,14 +308,14 @@ fn named(golden: &str) -> BTreeSet<&str> {
     ),
     ("apps/tiler/src/backend/mod.rs", "pub const PROOF: u8 = 7;\n"),
     None,
-    include_str!("../fixtures/bases-rust.Dockerfile")
+    "bases-rust"
 )]
 #[case::rust_root_package_with_no_bin(
     Ok(crate_("./", None)),
     closure_of("", [&["Cargo.lock", "Cargo.toml"], &[], &[""], &[]], rust_pin()),
     ("src/backend/mod.rs", "pub const PROOF: u8 = 7;\n"),
     None,
-    include_str!("../fixtures/bases-rust-root.Dockerfile")
+    "bases-rust-root"
 )]
 #[case::rust_with_a_stated_build(
     Ok(Base::Rust(Crate {
@@ -328,26 +328,26 @@ fn named(golden: &str) -> BTreeSet<&str> {
     closure_of("", [&["Cargo.lock", "Cargo.toml"], &["apps/viewer/Cargo.toml"], &["apps/viewer"], &[]], rust_pin()),
     ("apps/viewer/src/backend/mod.rs", "pub const PROOF: u8 = 7;\n"),
     None,
-    include_str!("../fixtures/bases-rust-stated.Dockerfile")
+    "bases-rust-stated"
 )]
-fn each_base_generates_its_golden_dockerfile_and_pulls_each_image_it_names(
+fn each_base_generates_its_dockerfile_and_pulls_each_image_it_names(
     #[case] base: Result<Base, Refusal>,
     #[case] read: Closure,
     #[case] file: (&str, &str),
     #[case] served: Option<&str>,
-    #[case] golden: &'static str,
+    #[case] snapshot: &str,
 ) -> Result<(), Box<dyn Error>> {
     let generated = dockerfile(&Build::Base { base: &base?, closure: &read, file, served })?;
-    assert_eq!(generated.text, golden, "the stages and instructions of the base's recipe, in the design's order");
-    assert_eq!(generated.bases, named(golden), "each image a FROM line names is pulled before the solve");
+    insta::with_settings!({ prepend_module_to_snapshot => false }, { insta::assert_snapshot!(snapshot, &generated.text) });
+    assert_eq!(generated.bases, named(&generated.text), "each image a FROM line names is pulled before the solve");
     Ok(())
 }
 
 #[test]
 fn a_folder_of_files_is_copied_onto_the_file_server() -> Result<(), Box<dyn Error>> {
-    let golden = include_str!("../fixtures/bases-files.Dockerfile");
     let generated = dockerfile(&Build::Files { folder: "./apps/docs/public" })?;
-    assert_eq!((generated.text.as_str(), generated.bases), (golden, named(golden)), "the folder, from the snapshot, at the file server's `/public`");
+    insta::with_settings!({ prepend_module_to_snapshot => false }, { insta::assert_snapshot!("bases-files", &generated.text) });
+    assert_eq!(generated.bases, named(&generated.text), "each image a FROM line names is pulled before the solve");
     Ok(())
 }
 

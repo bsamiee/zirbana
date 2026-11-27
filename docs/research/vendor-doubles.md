@@ -148,7 +148,7 @@ ARCH:615 states "no driver is replaced by a fake". Every stand-in above keeps th
 ## [09]-[RECOMMENDATION]
 
 Phase [07] builds and tries every vendor module with no account in layers, and one vendor takes one live case against itself:
-1. Each vendor module's golden Terraform JSON checked by `tofu validate` with that vendor's real provider, and each first-boot rule checked by `tofu plan -refresh=false` over a written state with a fake credential, as rows of `tests/src/providers.rs` with no network once the providers are cached
+1. Each vendor module's Terraform JSON snapshot checked by `tofu validate` with that vendor's real provider, and each first-boot rule checked by `tofu plan -refresh=false` over a written state with a fake credential, as rows of `tests/src/providers.rs` with no network once the providers are cached
 2. Incus as the machine stand-in of every live case that needs a Linux machine with systemd (S3, S4's trial [05], S6's trial [21], S10 to S16): the engine's cloud-config on Debian's genericcloud image through `lxc/incus` 1.2.1, in a Lima guest on a Mac and directly on Linux, replacing the `docker:dind` stand-in of `phase-07-plan.md` 05.1
 3. AWS Emulator for the AWS module's create, read-back, drift, correction, delete, and lock, floci-gcp for Google's machine and firewall once tried, and floci-az for Azure's records
 4. DigitalOcean as the one vendor tried against itself, where the owner asked for it and no stand-in exists

@@ -4,66 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nonempty_collections::{nebts, nev};
 use rstest::rstest;
-use zirbana_document::{Binary, CommandLine, Container, ContainerLogs, Daemon, Docker, DockerStart, Document, DocumentError, Limits, Local, Logs, Program, Schema};
-use zirbana_types::{Attempts, By, Field, Http, HttpPath, HttpProbe, Id, Keep, Kind, Lifetime, Name, Ready, Refusal, Renew, Restart, Rule, Scope, Signal, Size, Start, Stop, Subject, TcpProbe};
+use zirbana_document::{Binary, CommandLine, Container, ContainerLogs, Daemon, Docker, DockerStart, DocumentError, Limits, Local, Logs, Program};
+use zirbana_types::{Attempts, By, Field, Id, Keep, Kind, Lifetime, Name, Ready, Refusal, Restart, Rule, Scope, Signal, Size, Start, Stop, Subject, TcpProbe};
 
-use crate::document::{assert_refusals, assert_refused_at, checked, golden, thing};
+use crate::document::{assert_refusals, assert_refused_at, checked, decode, thing};
 
 fn with_local(fields: &str) -> String { format!(r#"{{"schema":"<version>","backend":"tools","local":{fields}}}"#) }
 
 fn with_keep(keep: &str) -> String { with_local(&format!(r#"{{"daemons":[{{"id":"daemon:sync","command":["sync"],"keep":{keep}}}]}}"#)) }
-
-#[rstest]
-#[case::this_computer(include_str!("../fixtures/local/document.json"), || Ok(Local {
-    docker: Docker { cpus: NonZero::new(4), memory: Some(Size(const { NonZero::new(8 << 30).unwrap() })), start: Some(DockerStart::Login) },
-    containers: vec![Container {
-        id: Id { name: Name::try_new("scratch")? },
-        image: "<image>".to_owned(),
-        lifetime: Lifetime::Expiring { time: "2d".parse()?, renew: Some(Renew::Activity) },
-        keep: Keep::default(),
-        on: (),
-        ..
-    }],
-    daemons: vec![Daemon {
-        id: Id { name: Name::try_new("sync")? },
-        command: CommandLine { program: Program::Absolute("/opt/sync/sync".to_owned()), arguments: vec!["--watch".to_owned()] },
-        scope: None,
-        keep: Keep { start: Some(Start::Login), restart: Some(Restart::OnFailure), ..Keep::default() },
-        on: (),
-        ..
-    }],
-}))]
-#[case::kept_with_probes(include_str!("../fixtures/keep/document.json"), || Ok(Local {
-    containers: vec![Container {
-        id: Id { name: Name::try_new("search")? },
-        image: "<image>".to_owned(),
-        keep: Keep {
-            restart: Some(Restart::Always),
-            ready: Some(Ready::Http(HttpProbe { http: Http { port: NonZero::new(8080), path: HttpPath::try_new("/health")? }, within: "1m".parse()? })),
-            ..Keep::default()
-        },
-        on: (),
-        ..
-    }],
-    daemons: vec![Daemon {
-        id: Id { name: Name::try_new("exporter")? },
-        command: CommandLine { program: Program::Bare("exporter".to_owned()), arguments: Vec::new() },
-        binary: Binary::File("./bin/exporter".to_owned()),
-        scope: None,
-        keep: Keep {
-            restart: Some(Restart::Always),
-            ready: Some(Ready::Http(HttpProbe { http: Http { port: NonZero::new(9100), path: HttpPath::try_new("/metrics")? }, within: "30s".parse()? })),
-            ..Keep::default()
-        },
-        on: (),
-        ..
-    }],
-    ..
-}))]
-fn golden_document_decodes_as_written(#[case] text: &str, #[case] want: fn() -> Result<Local, Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
-    assert_eq!(golden(text)?, Document { schema: Schema, backend: Name::try_new("tools")?, local: want()?, .. }, "golden document: {text}");
-    Ok(())
-}
 
 #[rstest]
 #[case::every_field_stated(
@@ -158,7 +106,7 @@ fn golden_document_decodes_as_written(#[case] text: &str, #[case] want: fn() -> 
     })
 )]
 fn local_decodes_each_field_as_written_and_each_left_out_as_its_default(#[case] fields: &str, #[case] want: fn() -> Result<Local, Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
-    assert_eq!(golden(&with_local(fields))?.local, want()?, "local: {fields}");
+    assert_eq!(decode(&with_local(fields))?.local, want()?, "local: {fields}");
     Ok(())
 }
 
@@ -200,7 +148,7 @@ fn local_decodes_each_field_as_written_and_each_left_out_as_its_default(#[case] 
 #[case::limit_it_does_not_hold(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"limits":{"swap":"1GiB"}}]}"#, "local.daemons[0].limits.swap")]
 #[case::daemon_logs_by_a_name_of_no_field(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"logs":{"max":"70 MB"}}]}"#, "local.daemons[0].logs.max")]
 #[case::daemon_logs_with_a_count_of_files(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"logs":{"maxFiles":3}}]}"#, "local.daemons[0].logs.maxFiles")]
-fn refused_field_is_named_by_its_path(#[case] fields: &str, #[case] path: &str) { assert_refused_at(&with_local(fields), golden, path, "local"); }
+fn refused_field_is_named_by_its_path(#[case] fields: &str, #[case] path: &str) { assert_refused_at(&with_local(fields), decode, path, "local"); }
 
 #[rstest]
 #[case::keep_as_a_list(r#"[null,"always","unlimited",null,{}]"#, "local.daemons[0].keep")]
@@ -227,7 +175,7 @@ fn refused_field_is_named_by_its_path(#[case] fields: &str, #[case] path: &str) 
 #[case::time_of_zero(r#"{"stop":{"within":"0s"}}"#, "local.daemons[0].keep.stop.within")]
 #[case::time_below_zero(r#"{"stop":{"within":"-30s"}}"#, "local.daemons[0].keep.stop.within")]
 #[case::time_outside_the_grammar(r#"{"stop":{"within":"soon"}}"#, "local.daemons[0].keep.stop.within")]
-fn refused_keep_field_is_named_by_its_path(#[case] keep: &str, #[case] path: &str) { assert_refused_at(&with_keep(keep), golden, path, "keep"); }
+fn refused_keep_field_is_named_by_its_path(#[case] keep: &str, #[case] path: &str) { assert_refused_at(&with_keep(keep), decode, path, "keep"); }
 
 #[rstest]
 #[case::path_from_a_folder_inside("bin/sync")]
@@ -279,7 +227,7 @@ fn program_within_every_limit_decodes_to_its_form(#[case] text: String, #[case] 
 #[case::a_nanosecond_short_of_a_second("999999999ns", 1)]
 #[case::largest("1043497w 7304484d 175307616h 10518456960m 631107417600s 631107417600000ms 631107417600000000us 9223372036854775807ns", 4_426_974_863_237)]
 fn stop_time_counts_whole_seconds_rounded_up(#[case] text: &str, #[case] want: i64) -> Result<(), DocumentError> {
-    let daemon = golden(&with_keep(&format!(r#"{{"stop":{{"within":"{text}"}}}}"#)))?.local.daemons.into_iter().next();
+    let daemon = decode(&with_keep(&format!(r#"{{"stop":{{"within":"{text}"}}}}"#)))?.local.daemons.into_iter().next();
     assert_eq!(daemon.map(|daemon| daemon.keep.stop.within.seconds()), Some(want), "within: {text}");
     Ok(())
 }

@@ -7,10 +7,10 @@ use serde_path_to_error::Error;
 use zirbana_document::{Document, DocumentError, Schema, decoded};
 use zirbana_types::{Kind, Name, Refusal, Rule, Subject};
 
-pub(crate) fn golden(text: &str) -> Result<Document, DocumentError> { decoded(text.replace("<version>", env!("CARGO_PKG_VERSION")).as_bytes()) }
+pub(crate) fn decode(text: &str) -> Result<Document, DocumentError> { decoded(text.replace("<version>", env!("CARGO_PKG_VERSION")).as_bytes()) }
 
 pub(crate) fn checked(text: &str) -> Result<Result<Document, NEVec<Refusal>>, Error<serde_json::Error>> {
-    match golden(text) {
+    match decode(text) {
         Ok(document) => Ok(Ok(document)),
         Err(DocumentError::Rules(refusals)) => Ok(Err(refusals)),
         Err(DocumentError::Shape(source)) => Err(source),
@@ -26,10 +26,10 @@ where T: Debug {
 }
 
 #[track_caller]
-pub(crate) fn assert_refused_at<T>(text: &str, decode: impl FnOnce(&str) -> Result<T, DocumentError>, path: &str, context: &str)
+pub(crate) fn assert_refused_at<T>(text: &str, decoder: impl FnOnce(&str) -> Result<T, DocumentError>, path: &str, context: &str)
 where T: Debug {
-    let decoded = &decode(text);
-    assert_matches!(decoded, Err(DocumentError::Shape(error)) if error.path().to_string() == path, "{context}: {text}\n  got:  {decoded:?}\n  want: refused at {path}");
+    let got = &decoder(text);
+    assert_matches!(got, Err(DocumentError::Shape(error)) if error.path().to_string() == path, "{context}: {text}\n  got:  {got:?}\n  want: refused at {path}");
 }
 
 pub(crate) fn thing(kind: Kind, name: &str) -> Result<Subject, Refusal> { Name::try_new(name).map(|name| Subject::Thing { kind, name }) }
@@ -39,7 +39,7 @@ pub(crate) fn thing(kind: Kind, name: &str) -> Result<Subject, Refusal> { Name::
 #[case::every_list_empty_and_local_empty(r#"{"schema":"<version>","backend":"tools","forms":[],"local":{},"apps":[],"environments":[]}"#)]
 fn smallest_document_decodes_to_its_release_and_backend_name(#[case] text: &str) -> Result<(), Box<dyn core::error::Error>> {
     let want = Document { schema: Schema, backend: Name::try_new("tools")?, .. };
-    assert_eq!(golden(text)?, want, "an empty list and an empty `local` equal each left out: {text}");
+    assert_eq!(decode(text)?, want, "an empty list and an empty `local` equal each left out: {text}");
     Ok(())
 }
 
@@ -48,7 +48,7 @@ fn smallest_document_decodes_to_its_release_and_backend_name(#[case] text: &str)
 #[case::digits_and_hyphens_apart_inside("to-ol-s1")]
 #[case::sixty_three_characters("a23456789012345678901234567890123456789012345678901234567890123")]
 fn backend_name_within_the_rule_is_kept_as_written(#[case] name: &str) -> Result<(), DocumentError> {
-    let document = golden(&format!(r#"{{"schema":"<version>","backend":"{name}"}}"#))?;
+    let document = decode(&format!(r#"{{"schema":"<version>","backend":"{name}"}}"#))?;
     assert_eq!(document.backend.as_ref(), name, "a name the rule admits is held as written");
     Ok(())
 }
@@ -70,7 +70,7 @@ fn backend_name_within_the_rule_is_kept_as_written(#[case] name: &str) -> Result
 #[case::another_release(r#"{"schema":"9.9.9","backend":"tools"}"#, "schema", Rule::Schema, "9.9.9")]
 fn refused_value_prints_its_path_and_its_refusal(#[case] text: &str, #[case] path: &str, #[case] rule: Rule, #[case] found: &str) {
     let want = format!("{path}: {} at line ", Refusal::Value { rule, found: found.to_owned() });
-    let got = &golden(text);
+    let got = &decode(text);
     assert_matches!(got, Err(error @ DocumentError::Shape(_)) if error.to_string().starts_with(&want), "{text}\n  got: {got:?}\n  want: {want}");
 }
 
@@ -82,7 +82,7 @@ fn refused_value_prints_its_path_and_its_refusal(#[case] text: &str, #[case] pat
 #[case::document_as_a_list(r#"["<version>","tools"]"#, ".")]
 #[case::local_as_a_list(r#"{"schema":"<version>","backend":"tools","local":[null,[],[]]}"#, "local")]
 #[case::network_word_as_a_record(r#"{"schema":"<version>","backend":"tools","network":{"tailscale.tailnet":null}}"#, "network.tailscale.tailnet")]
-fn refused_document_names_the_path_of_its_fault(#[case] document: &str, #[case] path: &str) { assert_refused_at(document, golden, path, "document"); }
+fn refused_document_names_the_path_of_its_fault(#[case] document: &str, #[case] path: &str) { assert_refused_at(document, decode, path, "document"); }
 
 #[test]
 fn check_prints_every_refusal_of_one_pass_once_a_line_each() {
@@ -96,7 +96,7 @@ fn check_prints_every_refusal_of_one_pass_once_a_line_each() {
                 {"id":"daemon:loop","command":["loop"],"after":["daemon:loop"]}]},
         "apps":[{"id":"app:portal","source":{"files":{"folder":"public"}}},{"id":"app:portal","source":{"files":{"folder":"manual"}}}],
         "environments":[{"id":"environment:production","machines":[{"id":"machine:edge","capacity":{"ssh":{"host":"10.0.0.7"}}}]}]}"#;
-    let printed = golden(document).err().map(|refused| {
+    let printed = decode(document).err().map(|refused| {
         let mut lines = refused.to_string().lines().map(str::to_owned).collect::<Vec<_>>();
         lines.sort_unstable();
         lines

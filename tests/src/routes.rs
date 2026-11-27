@@ -8,7 +8,7 @@ use zirbana_document::{Document, DocumentError, Route, Target};
 use zirbana_resolver::{Form, Instance, Keep, Placed, Placement, Run, placed};
 use zirbana_types::{Category, Domain, HttpPath, Id, Kind, Name, ProcessReference, Refusal, Restart, Row, Size, Start, Subject, ZoneId};
 
-use crate::document::{golden, thing};
+use crate::document::{decode, thing};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -41,7 +41,7 @@ enum Failure {
 // --- [FIXTURES]
 
 fn backend(apps: &[String], environments: &[String]) -> Result<Document, DocumentError> {
-    golden(&format!(
+    decode(&format!(
         r#"{{"schema":"<version>","backend":"studio","network":"tailscale.tailnet","forms":["cloudflare.r2","doppler.project"],"apps":[{}],"environments":[{}]}}"#,
         apps.join(","),
         environments.join(",")
