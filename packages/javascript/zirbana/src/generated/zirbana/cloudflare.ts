@@ -13,7 +13,7 @@ export function r2(): "cloudflare.r2";
 /**
  * A bucket of Cloudflare R2.
  *
- * @param bucket Name of the bucket.
+ * @param bucket Name of the bucket: 3 to 63 lowercase letters, digits, and hyphens, with no hyphen at either end, unique within its account.
  */
 export function r2(bucket: string): {
     readonly "cloudflare.r2": CloudflareR2;

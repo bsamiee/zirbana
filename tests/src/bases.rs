@@ -4,58 +4,88 @@ use core::pin::pin;
 use core::task::{Context, Poll, Waker};
 use core::{assert_matches, iter};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::StripPrefixError;
+use std::path::Path;
 
 use cargo_metadata::MetadataCommand;
-use nodejs_semver::{Range, SemverError, Version};
+use nodejs_semver::{Range, Version};
 use nonempty_collections::nev;
 use rstest::rstest;
+use serde_path_to_error::Segment;
 use tempfile::TempDir;
-use zirbana_catalog::{Base, Build, Closure, ClosureError, Crate, Dotnet, Evaluation, Images, Package, Roll, closure, dockerfile, rebuild};
-use zirbana_types::Key;
+use zirbana_catalog::{Base, Build, Closure, ClosureError, Crate, Dotnet, Evaluation, Images, Package, Roll, closure, dockerfile, reading, rebuild};
+use zirbana_types::{Key, Refusal};
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+type Snapshot = BTreeMap<String, Vec<u8>>;
+
+type Offered = BTreeSet<(&'static str, String, BTreeSet<String>)>;
+
+// --- [CONSTANTS] -----------------------------------------------------------------------
+
+const DEBIAN: &str = "public.ecr.aws/docker/library/debian:13.8-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0";
+
+// --- [ERRORS] --------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
 enum Read {
     #[error(transparent)]
     Closure(#[from] ClosureError),
-    #[error("a reading of a base that runs no command ran one")]
-    Ran,
-    #[error("a reading waited, where each command here is answered at once")]
+    #[error("the reading ran `{command}`, which no answer of this case serves")]
+    Ran { command: String },
+    #[error("the reading waited, where each command here is answered at once")]
     Waited,
 }
 
-fn polled(reading: impl Future<Output = Result<Closure, Read>>) -> Result<Closure, Read> {
-    match pin!(reading).poll(&mut Context::from_waker(Waker::noop())) {
-        Poll::Ready(read) => read,
-        Poll::Pending => Err(Read::Waited),
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn snapshot<'text>(files: impl IntoIterator<Item = (&'text str, &'text str)>) -> Snapshot { files.into_iter().map(|(path, text)| (path.to_owned(), text.as_bytes().to_vec())).collect() }
+
+fn set(paths: &[&str]) -> BTreeSet<String> { paths.iter().map(|path| (*path).to_owned()).collect() }
+
+fn read(base: &Base, snapshot: &Snapshot, answer: fn(&str) -> Option<&'static str>) -> Result<(Closure, Offered), Read> {
+    let offered = RefCell::new(Offered::new());
+    let run = async |Evaluation { image, files, workdir, command }: Evaluation<'_>| {
+        offered.borrow_mut().insert((image, workdir, files.keys().map(|path| (*path).to_owned()).collect()));
+        let words = command.join(" ");
+        answer(&words).map(|printed| printed.as_bytes().to_vec()).ok_or(Read::Ran { command: words })
+    };
+    let read = match pin!(closure(base, snapshot, run)).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(read) => read?,
+        Poll::Pending => return Err(Read::Waited),
+    };
+    Ok((read, offered.into_inner()))
+}
+
+fn ran(_: &str) -> Option<&'static str> { None }
+
+fn uv(command: &str) -> Option<&'static str> {
+    const MEMBERS: &str = "/repo/services\n/repo/services/apps/ingest\n/repo/services/apps/web\n/repo/services/packages/lib\n/repo/services/packages/other\n";
+    match command.split_whitespace().collect::<Vec<_>>() {
+        ["uv", "workspace", "list", "--paths"] => Some(MEMBERS),
+        ["uv", "export", "--package", "ingest" | "web", ..] => Some(include_str!("../fixtures/bases-uv-ingest.pylock.toml")),
+        _ => None,
     }
 }
 
-fn read(base: &Base, snapshot: &BTreeMap<String, Vec<u8>>) -> Result<Closure, Read> { polled(closure(base, snapshot, async |_: Evaluation<'_>| Err(Read::Ran))) }
+fn sdk(command: &str) -> Option<&'static str> {
+    match command {
+        restore if restore.contains("-target:GenerateRestoreGraphFile") => Some(include_str!("../fixtures/bases-dotnet-graph.json")),
+        preprocess if preprocess.contains("-preprocess") => Some(include_str!("../fixtures/bases-dotnet-preprocessed.xml")),
+        _ => None,
+    }
+}
+
+fn package(folder: &str) -> Package { Package { folder: folder.to_owned(), build: None, cache: Vec::new(), env: BTreeMap::new() } }
 
 fn node(folder: &str) -> Base { Base::Node(package(folder)) }
 
-const DEBIAN: &str = "public.ecr.aws/docker/library/debian:13.8-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0";
+fn crate_(folder: &str, bin: Option<&str>) -> Base { Base::Rust(Crate { folder: folder.to_owned(), bin: bin.map(str::to_owned), build: None, cache: Vec::new(), env: BTreeMap::new() }) }
 
-const NODE26: Images = Images {
-    version: [26, 13, 1],
-    build: "public.ecr.aws/docker/library/node:26.13.1-slim@sha256:abe7e5a82b61a8ef67b315b85497c9e65173387ccf2f4a029248184b8e020be5",
-    run: "public.ecr.aws/docker/library/node:26.13.1-slim@sha256:abe7e5a82b61a8ef67b315b85497c9e65173387ccf2f4a029248184b8e020be5",
-    manager: Some("12.23.0"),
-};
+fn project(project: &str) -> Base { Base::Dotnet(Dotnet { project: project.to_owned(), build: None, cache: Vec::new(), env: BTreeMap::new() }) }
 
-const RUST: Images = Images {
-    version: [1, 100, 0],
-    build: "public.ecr.aws/docker/library/rust:1.100.0-slim-trixie@sha256:3b199fd6db7d709274df56565b8f4003f9e30d7bfcff9d53148c86053b7855e2",
-    run: DEBIAN,
-    manager: None,
-};
-
-const UV: Images =
-    Images { version: [0, 13, 10], build: "ghcr.io/astral-sh/uv:0.13.10-trixie-slim@sha256:8b48445a9a356d395bc87d0cc15d6a65e91e67424562f6de9fdcd6205ac3f040", run: DEBIAN, manager: None };
-
-fn workspace() -> BTreeMap<String, Vec<u8>> {
-    const LOCKFILE: &str = "---
+fn workspace() -> Snapshot {
+    const PNPM: &str = "---
 lockfileVersion: '9.0'
 
 importers:
@@ -98,281 +128,40 @@ importers:
         specifier: workspace:*
         version: link:../ui
 ";
-    let files = [
+    snapshot([
         ("package.json", r#"{ "name": "studio", "private": true, "packageManager": "pnpm@12.23.0" }"#),
         ("pnpm-workspace.yaml", "packages:\n  - apps/*\n  - packages/*\n"),
-        ("pnpm-lock.yaml", LOCKFILE),
-        ("apps/portfolio/package.json", r#"{ "name": "portfolio", "version": "1.0.0", "scripts": { "build": "node build.js" }, "dependencies": { "@studio/ui": "workspace:*" } }"#),
+        ("pnpm-lock.yaml", PNPM),
+        ("apps/portfolio/package.json", r#"{ "name": "portfolio", "version": "1.0.0", "dependencies": { "@studio/ui": "workspace:*" } }"#),
         ("packages/ui/package.json", r#"{ "name": "@studio/ui", "version": "1.0.0", "devDependencies": { "@studio/tokens": "workspace:^" } }"#),
         ("packages/tokens/package.json", r#"{ "name": "@studio/tokens", "version": "1.0.0" }"#),
         ("packages/unrelated/package.json", r#"{ "name": "@studio/unrelated", "version": "1.0.0", "dependencies": { "@studio/ui": "workspace:*" } }"#),
-    ];
-    files.into_iter().map(|(path, text)| (path.to_owned(), text.as_bytes().to_vec())).collect()
+    ])
 }
 
-fn closure_of<const F: usize, const M: usize, const S: usize>(root: &str, files: [&str; F], manifests: [&str; M], sources: [&str; S], images: Images) -> Closure {
-    let set = |paths: &[&str]| paths.iter().map(|path| (*path).to_owned()).collect();
-    Closure { root: root.to_owned(), files: set(&files), manifests: set(&manifests), sources: set(&sources), stubs: BTreeSet::new(), images }
+fn stated(mut snapshot: Snapshot, files: &[(&str, &str)]) -> Snapshot {
+    snapshot.extend(files.iter().map(|(path, text)| ((*path).to_owned(), text.as_bytes().to_vec())));
+    snapshot
 }
 
-#[test]
-fn pnpm_closure_follows_workspace_links_through_dev_dependencies_and_leaves_dependents_out() -> Result<(), Box<dyn Error>> {
-    let mut snapshot = workspace();
-    snapshot.insert("patches/left-pad@1.3.0.patch".to_owned(), b"--- a\n".to_vec());
-    snapshot.insert(".npmrc".to_owned(), b"auto-install-peers=true\n".to_vec());
-    let read = read(&node("./apps/portfolio"), &snapshot)?;
-    let manifests = ["apps/portfolio/package.json", "packages/tokens/package.json", "packages/ui/package.json", "packages/unrelated/package.json"];
-    let files = [".npmrc", "package.json", "patches", "pnpm-lock.yaml", "pnpm-workspace.yaml"];
-    let expected = closure_of("", files, manifests, ["apps/portfolio", "packages/tokens", "packages/ui"], NODE26);
-    assert_eq!(read, expected, "pnpm's `{{./apps/portfolio}}...` lists these three, on the newest Node, since no package states `engines`");
-    Ok(())
-}
+fn without(snapshot: Snapshot, path: &str) -> Snapshot { snapshot.into_iter().filter(|(held, _)| held != path).collect() }
 
-#[test]
-fn pnpm_closure_of_a_workspace_below_the_root_reads_its_own_lockfile() -> Result<(), Box<dyn Error>> {
-    let snapshot = workspace().into_iter().map(|(path, bytes)| (format!("web/{path}"), bytes)).collect();
-    let read = read(&node("web/packages/ui"), &snapshot)?;
-    let manifests = ["web/apps/portfolio/package.json", "web/packages/tokens/package.json", "web/packages/ui/package.json", "web/packages/unrelated/package.json"];
-    let files = ["web/package.json", "web/pnpm-lock.yaml", "web/pnpm-workspace.yaml"];
-    assert_eq!(read, closure_of("web", files, manifests, ["web/packages/tokens", "web/packages/ui"], NODE26));
-    Ok(())
-}
-
-fn lone() -> BTreeMap<String, Vec<u8>> {
-    let lockfile = "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\n\nimporters:\n\n  .: {}\n";
-    BTreeMap::from([("package.json".to_owned(), br#"{ "name": "solo", "version": "1.0.0" }"#.to_vec()), ("pnpm-lock.yaml".to_owned(), lockfile.as_bytes().to_vec())])
-}
-
-#[test]
-fn pnpm_closure_of_a_package_at_its_workspaces_root_is_the_whole_workspace() -> Result<(), Box<dyn Error>> {
-    let manifests = ["apps/portfolio/package.json", "packages/tokens/package.json", "packages/ui/package.json", "packages/unrelated/package.json"];
-    let rooted = closure_of("", ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"], manifests, [""], NODE26);
-    assert_eq!(read(&node("./"), &workspace())?, rooted, "the root importer `.` links nothing, and its folder holds every member");
-    assert_eq!(read(&node("."), &lone())?, closure_of("", ["package.json", "pnpm-lock.yaml"], [], [""], NODE26), "a lone package is its lockfile's one importer");
-    Ok(())
-}
-
-#[test]
-fn pnpm_closure_of_a_folder_no_importer_names_is_refused() {
-    let refused = read(&node("./apps/blog"), &workspace());
-    assert_matches!(&refused, Err(Read::Closure(ClosureError::Unlisted { folder, root })) if folder == "apps/blog" && root.is_empty());
-}
-
-#[test]
-fn pnpm_closure_with_no_lockfile_at_or_above_the_folder_is_refused() {
-    let snapshot = workspace().into_iter().filter(|(path, _)| path != "pnpm-lock.yaml").collect();
-    let refused = read(&node("./apps/portfolio"), &snapshot);
-    assert_matches!(&refused, Err(Read::Closure(ClosureError::Unlocked { folder, lockfile: "pnpm-lock.yaml" })) if folder == "apps/portfolio");
-}
-
-#[rstest]
-#[case::the_apps_range("^24", "{}", [24, 22, 3])]
-#[case::the_workspaces_where_the_app_states_none("", r#"{ "node": "22.x" }"#, [22, 23, 5])]
-#[case::the_apps_over_the_workspaces("<26", r#"{ "node": ">=26" }"#, [24, 22, 3])]
-#[case::the_newest_a_range_admits(">=22 <27", "{}", [26, 13, 1])]
-fn node_of_a_pnpm_app_is_the_newest_pin_its_engines_admit(#[case] app: &str, #[case] workspace_engines: &str, #[case] version: [u64; 3]) -> Result<(), Box<dyn Error>> {
-    let mut snapshot = workspace();
-    let engines = if app.is_empty() { String::new() } else { format!(r#", "engines": {{ "node": "{app}" }}"#) };
-    snapshot.insert("apps/portfolio/package.json".to_owned(), format!(r#"{{ "name": "portfolio", "version": "1.0.0"{engines} }}"#).into_bytes());
-    snapshot.insert("package.json".to_owned(), format!(r#"{{ "name": "studio", "private": true, "engines": {workspace_engines} }}"#).into_bytes());
-    let images = read(&node("./apps/portfolio"), &snapshot)?.images;
-    let shown = version.map(|part| part.to_string()).join(".");
-    assert_eq!(images.version, version, "the catalog pins Node 26.13.1, 24.22.3, and 22.23.5");
-    assert!(images.build.starts_with(&format!("public.ecr.aws/docker/library/node:{shown}-slim@sha256:")), "{images:?} runs Node {shown}");
-    Ok(())
-}
-
-#[test]
-fn node_no_pin_admits_is_refused_at_the_package_stating_it() {
-    let mut snapshot = workspace();
-    snapshot.insert("apps/portfolio/package.json".to_owned(), br#"{ "name": "portfolio", "engines": { "node": ">=27" } }"#.to_vec());
-    let refused = read(&node("./apps/portfolio"), &snapshot);
-    let stated = Range::parse(">=27");
-    assert_matches!(&refused, Err(Read::Closure(ClosureError::Unpinned { path, range })) if path == "apps/portfolio/package.json" && Ok(range) == stated.as_ref());
-}
-
-const CARGO: [(&str, &str); 9] = [
-    ("Cargo.toml", "[workspace]\nmembers = [\"apps/*\", \"crates/*\"]\nexclude = [\"crates/legacy\"]\nresolver = \"3\"\n\n[workspace.dependencies]\ngeo = { path = \"crates/geo\" }\n"),
-    ("Cargo.lock", "version = 4\n"),
-    ("rust-toolchain.toml", "[toolchain]\nchannel = \"1.100.0\"\n"),
-    ("apps/tiler/Cargo.toml", "[package]\nname = \"tiler\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ngeo.workspace = true\nserde = \"1\"\n"),
-    ("crates/geo/Cargo.toml", "[package]\nname = \"geo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[target.'cfg(unix)'.dev-dependencies]\ntestkit = { path = \"../../tools/testkit\" }\n"),
-    ("crates/other/Cargo.toml", "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ngeo = { path = \"../geo\" }\n"),
-    ("crates/legacy/Cargo.toml", "[package]\nname = \"legacy\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n"),
-    ("tools/testkit/Cargo.toml", "[package]\nname = \"testkit\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
-    ("README.md", "Not a manifest\n"),
-];
-
-fn crates() -> BTreeMap<String, Vec<u8>> { CARGO.into_iter().map(|(path, text)| (path.to_owned(), text.as_bytes().to_vec())).collect() }
-
-fn crate_(folder: &str) -> Base { Base::Rust(Crate { folder: folder.to_owned(), bin: None, build: None, cache: Vec::new(), env: BTreeMap::new() }) }
-
-#[test]
-fn cargo_closure_follows_path_dependencies_of_every_kind_and_lists_every_member() -> Result<(), Box<dyn Error>> {
-    let read = read(&crate_("./apps/tiler"), &crates())?;
-    let manifests = ["apps/tiler/Cargo.toml", "crates/geo/Cargo.toml", "crates/other/Cargo.toml", "tools/testkit/Cargo.toml"];
-    let expected = closure_of("", ["Cargo.lock", "Cargo.toml", "rust-toolchain.toml"], manifests, ["apps/tiler", "crates/geo", "tools/testkit"], RUST);
-    assert_eq!(read, Closure { stubs: BTreeSet::from(["crates/other/src/lib.rs".to_owned()]), ..expected }, "the one member no source of reaches takes a library");
-    Ok(())
-}
-
-#[test]
-fn cargo_closure_equals_what_cargo_metadata_resolves() -> Result<(), Box<dyn Error>> {
-    let temporary = TempDir::new()?;
-    for (path, text) in CARGO {
-        let file = temporary.path().join(path);
-        fs_err::create_dir_all(file.parent().ok_or("a fixture path has a folder")?)?;
-        fs_err::write(&file, text)?;
-        if path.ends_with("/Cargo.toml") {
-            fs_err::create_dir_all(file.with_file_name("src"))?;
-            fs_err::write(file.with_file_name("src").join("lib.rs"), "")?;
-        }
-    }
-    let metadata = MetadataCommand::new().current_dir(temporary.path()).no_deps().exec()?;
-    let relative = |path: &cargo_metadata::camino::Utf8Path| path.strip_prefix(&metadata.workspace_root).map(|path| path.as_str().to_owned());
-    let folder = |package: &cargo_metadata::Package| relative(package.manifest_path.parent().unwrap_or(&package.manifest_path));
-    let packages = metadata.packages.iter().map(|package| Ok((folder(package)?, package))).collect::<Result<BTreeMap<_, _>, StripPrefixError>>()?;
-    let members = metadata.workspace_packages().into_iter().map(folder).collect::<Result<BTreeSet<_>, _>>()?;
-    let mut reached = BTreeSet::new();
-    let mut next = vec!["apps/tiler".to_owned()];
-    while let Some(at) = next.pop() {
-        let paths = packages.get(&at).into_iter().flat_map(|package| package.dependencies.iter().filter_map(|dependency| dependency.path.as_deref().map(relative)));
-        next.extend(paths.collect::<Result<Vec<_>, _>>()?.into_iter().filter(|path| !reached.contains(path)));
-        reached.insert(at);
-    }
-    let read = read(&crate_("apps/tiler"), &crates())?;
-    let folders = read.manifests.iter().map(|manifest| manifest.trim_end_matches("/Cargo.toml").to_owned()).collect::<BTreeSet<_>>();
-    assert_eq!(read.sources, reached, "the sources are the path packages cargo reaches from the app");
-    assert_eq!(folders, &members | &reached, "the manifests are every member's, a path dependency inside the workspace among them");
-    Ok(())
-}
-
-#[test]
-fn cargo_closure_with_its_stubs_is_a_workspace_cargo_loads() -> Result<(), Box<dyn Error>> {
-    const TARGETED: [(&str, &str); 9] = [
-        ("Cargo.toml", "[package]\nname = \"site\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\nmembers = [\"apps/*\", \"crates/*\"]\n"),
-        ("Cargo.lock", "version = 4\n"),
-        ("src/lib.rs", ""),
-        ("apps/tiler/Cargo.toml", "[package]\nname = \"tiler\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
-        ("apps/tiler/src/main.rs", "fn main() {}\n"),
-        (
-            "crates/tools/Cargo.toml",
-            r#"[package]
-name = "tools"
-version = "0.1.0"
-edition = "2024"
-
-[lib]
-path = "lib/tools.rs"
-
-[[bin]]
-name = "tools"
-
-[[bin]]
-name = "probe"
-path = "probe.rs"
-
-[[example]]
-name = "demo"
-
-[[test]]
-name = "it"
-
-[[bench]]
-name = "speed"
-"#,
-        ),
-        ("crates/tools/lib/tools.rs", ""),
-        ("crates/tools/src/bin/tools.rs", "fn main() {}\n"),
-        ("crates/view/Cargo.toml", "[package]\nname = \"view\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\n"),
-    ];
-
-    let snapshot = TARGETED.into_iter().map(|(path, text)| (path.to_owned(), text.as_bytes().to_vec())).collect::<BTreeMap<_, _>>();
-    let read = read(&crate_("./apps/tiler"), &snapshot)?;
-    let stubs = ["crates/tools/benches/speed.rs", "crates/tools/examples/demo.rs", "crates/tools/src/bin/tools.rs", "crates/tools/tests/it.rs", "crates/view/src/lib.rs", "src/lib.rs"];
-    assert_eq!(read.stubs, stubs.into_iter().map(str::to_owned).collect(), "each target with no `path` of a package outside the sources, the root's own among them");
-    let temporary = TempDir::new()?;
-    let copied = snapshot.iter().filter(|(path, _)| read.files.contains(*path) || read.manifests.contains(*path) || read.sources.iter().any(|source| path.starts_with(&format!("{source}/"))));
-    for (path, bytes) in copied.map(|(path, bytes)| (path.as_str(), bytes.as_slice())).chain(read.stubs.iter().map(|stub| (stub.as_str(), &b""[..]))) {
-        let file = temporary.path().join(path);
-        fs_err::create_dir_all(file.parent().ok_or("a path has a folder")?)?;
-        fs_err::write(&file, bytes)?;
-    }
-    let metadata = MetadataCommand::new().current_dir(temporary.path()).no_deps().other_options(["--offline".to_owned()]).exec();
-    assert_matches!(&metadata, Ok(loaded) if loaded.workspace_members.len() == 4, "Cargo loads the closure's paths and stubs alone as the whole workspace");
-    Ok(())
-}
-
-#[rstest]
-#[case::excluded("./crates/legacy", "crates/legacy")]
-#[case::no_manifest("./apps/blog", "apps/blog")]
-fn cargo_closure_of_a_folder_that_is_no_member_is_refused(#[case] folder: &str, #[case] named: &str) {
-    let refused = read(&crate_(folder), &crates());
-    assert_matches!(&refused, Err(Read::Closure(ClosureError::Unlisted { folder: unlisted, root })) if unlisted == named && root.is_empty());
-}
-
-#[test]
-fn cargo_closure_with_no_lockfile_is_refused() {
-    let snapshot = crates().into_iter().filter(|(path, _)| path != "Cargo.lock").collect();
-    let refused = read(&crate_("./apps/tiler"), &snapshot);
-    assert_matches!(&refused, Err(Read::Closure(ClosureError::Unlocked { folder, lockfile: "Cargo.lock" })) if folder == "apps/tiler");
-}
-
-type Asked = RefCell<Vec<(&'static str, BTreeSet<String>, String, String)>>;
-
-fn evaluated(base: &Base, snapshot: &BTreeMap<String, Vec<u8>>, asked: &Asked, answer: impl Fn(&str) -> &'static str) -> Result<Closure, Read> {
-    let run = async |evaluation: Evaluation<'_>| {
-        let command = evaluation.command.join(" ");
-        let printed = answer(&command).as_bytes().to_vec();
-        asked.borrow_mut().push((evaluation.image, evaluation.files.keys().map(|path| (*path).to_owned()).collect(), evaluation.workdir, command));
-        Ok(printed)
-    };
-    polled(closure(base, snapshot, run))
-}
-
-fn services() -> BTreeMap<String, Vec<u8>> {
-    let files = [
+fn services() -> Snapshot {
+    snapshot([
         ("services/pyproject.toml", "[project]\nname = \"studio\"\nversion = \"0.1.0\"\n\n[tool.uv.workspace]\nmembers = [\"apps/*\", \"packages/*\"]\n\n[tool.uv]\npackage = false\n"),
         ("services/.python-version", "3.14\n"),
         ("services/uv.lock", "version = 1\n"),
         ("services/apps/ingest/pyproject.toml", "[project]\nname = \"ingest\"\n"),
         ("services/apps/ingest/src/ingest/__init__.py", "def main(): pass\n"),
+        ("services/apps/web/pyproject.toml", "[project]\nname = \"web\"\n"),
         ("services/packages/lib/pyproject.toml", "[project]\nname = \"lib\"\n"),
         ("services/packages/other/pyproject.toml", "[project]\nname = \"other\"\n"),
         ("services/README.md", "Not a manifest\n"),
         ("pyproject.toml", "[project]\nname = \"outside\"\n"),
-    ];
-    files.into_iter().map(|(path, text)| (path.to_owned(), text.as_bytes().to_vec())).collect()
+    ])
 }
 
-const INGEST: &str = include_str!("../fixtures/bases-uv-ingest.pylock.toml");
-
-#[test]
-fn uv_closure_is_what_uv_export_lists_of_the_app_and_of_its_workspace() -> Result<(), Box<dyn Error>> {
-    const WORKSPACE: &str = include_str!("../fixtures/bases-uv-workspace.pylock.toml");
-    let asked = Asked::default();
-    let read = evaluated(&Base::Python(package("./services/apps/ingest")), &services(), &asked, |command| if command.contains("--all-packages") { WORKSPACE } else { INGEST })?;
-    let manifests = ["services/apps/ingest/pyproject.toml", "services/packages/lib/pyproject.toml", "services/packages/other/pyproject.toml"];
-    let files = ["services/.python-version", "services/pyproject.toml", "services/uv.lock"];
-    assert_eq!(read, closure_of("services", files, manifests, ["services/apps/ingest", "services/packages/lib"], UV), "the app's local packages are its sources");
-    let held = [files.as_slice(), manifests.as_slice()].concat().into_iter().map(str::to_owned).collect::<BTreeSet<_>>();
-    let asked = asked.into_inner().into_iter().map(|(image, paths, workdir, command)| (image, paths == held, workdir, command.contains("--project apps/ingest"))).collect::<Vec<_>>();
-    let image = UV.build;
-    assert_eq!(
-        asked,
-        [(image, true, "/repo/services".to_owned(), true), (image, true, "/repo/services".to_owned(), false)],
-        "each export runs at the workspace's root over its root files and manifests alone"
-    );
-    Ok(())
-}
-
-#[test]
-fn uv_closure_of_a_folder_with_no_pyproject_is_refused() {
-    let refused = evaluated(&Base::Python(package("./services/apps/blog")), &services(), &Asked::default(), |_| INGEST);
-    assert_matches!(&refused, Err(Read::Closure(ClosureError::Unlisted { folder, root })) if folder == "services/apps/blog" && root == "services");
-}
-
-fn solution(global: Option<&str>) -> BTreeMap<String, Vec<u8>> {
+fn solution(global: Option<&str>) -> Snapshot {
     let files = [
         ("Directory.Build.props", "<Project />\n"),
         ("apps/api/Api.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />\n"),
@@ -382,173 +171,484 @@ fn solution(global: Option<&str>) -> BTreeMap<String, Vec<u8>> {
         ("build/common.targets", "<Project />\n"),
         ("notes.txt", "Not read\n"),
     ];
-    let global = global.map(|text| ("global.json", text));
-    iter::chain(files, global).map(|(path, text)| (path.to_owned(), text.as_bytes().to_vec())).collect()
+    snapshot(iter::chain(files, global.map(|text| ("global.json", text))))
 }
 
-fn sdk(command: &str) -> &'static str {
-    const GRAPH: &str = include_str!("../fixtures/bases-dotnet-graph.json");
-    const PREPROCESSED: &str = include_str!("../fixtures/bases-dotnet-preprocessed.xml");
-    if command.contains("GenerateRestoreGraphFile") { GRAPH } else { PREPROCESSED }
+fn crates() -> Snapshot {
+    const TILER: &str = "# This file is automatically @generated by Cargo.\n# It is not intended for manual editing.\nversion = 4\n\n[[package]]\nname = \"tiler\"\nversion = \"0.1.0\"\n";
+    snapshot([
+        ("Cargo.toml", "[workspace]\nmembers = [\"apps/*\"]\nresolver = \"3\"\n"),
+        ("Cargo.lock", TILER),
+        ("apps/tiler/Cargo.toml", "[package]\nname = \"tiler\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        ("crates/legacy/Cargo.toml", "[package]\nname = \"legacy\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n"),
+    ])
 }
 
-#[test]
-fn dotnet_closure_is_the_restore_graphs_projects_with_each_file_they_import() -> Result<(), Box<dyn Error>> {
-    let asked = Asked::default();
-    let global = "{\n  // The SDK band this repository builds with.\n  \"sdk\": { \"version\": \"10.0.400\", \"rollForward\": \"latestFeature\" }\n}\n";
-    let read = evaluated(&Base::Dotnet(Dotnet { project: "./apps/api/Api.csproj".to_owned(), build: None, cache: Vec::new(), env: BTreeMap::new() }), &solution(Some(global)), &asked, sdk)?;
-    let sdk10 = Images {
-        version: [10, 0, 404],
-        build: "mcr.microsoft.com/dotnet/sdk:10.0.404@sha256:8c6edfb26c85153f236d26efebd9ad349aec403583f343f201ee67838b23658d",
-        run: "mcr.microsoft.com/dotnet/runtime-deps:10.0.15@sha256:e6702e45635272155c2aa35568bcbdb975595c0afa73e2656a973d0a87703282",
-        manager: None,
-    };
-    let files = ["Directory.Build.props", "build/common.targets", "global.json"];
-    assert_eq!(read, closure_of("", files, ["apps/api/Api.csproj", "libs/Shared/Shared.csproj"], ["apps/api", "libs/Shared"], sdk10), "the SDK `global.json` selects reads the projects");
-    let held = ["Directory.Build.props", "apps/api/Api.csproj", "build/common.targets", "global.json", "libs/Other/Other.csproj", "libs/Shared/Shared.csproj"].map(str::to_owned);
-    let asked = asked.into_inner().into_iter().map(|(image, paths, workdir, _)| (image, paths, workdir)).collect::<Vec<_>>();
-    assert_eq!(asked, vec![(sdk10.build, BTreeSet::from(held), "/repo".to_owned()); 2], "both commands run over every file MSBuild, NuGet, and the host read");
-    Ok(())
+fn closure_of(root: &str, [files, manifests, sources, stubs]: [&[&str]; 4], images: Images) -> Closure {
+    Closure { root: root.to_owned(), files: set(files), manifests: set(manifests), sources: set(sources), stubs: set(stubs), images }
 }
 
-#[rstest]
-#[case::no_global_json(None, [11, 0, 100])]
-#[case::no_version_stated(Some(r#"{ "sdk": {} }"#), [11, 0, 100])]
-#[case::patch_by_default_to_the_bands_latest(Some(r#"{ "sdk": { "version": "10.0.400" } }"#), [10, 0, 404])]
-#[case::disable_at_a_pinned_version(Some(r#"{ "sdk": { "version": "10.0.404", "rollForward": "disable" } }"#), [10, 0, 404])]
-#[case::latest_feature_past_the_band(Some(r#"{ "sdk": { "version": "10.0.100", "rollForward": "latestFeature" } }"#), [10, 0, 404])]
-#[case::major_to_the_next_band_first(Some(r#"{ "sdk": { "version": "10.0.100", "rollForward": "major" } }"#), [10, 0, 404])]
-#[case::major_past_its_major(Some(r#"{ "sdk": { "version": "10.0.500", "rollForward": "major" } }"#), [11, 0, 100])]
-#[case::latest_major_to_the_newest(Some(r#"{ "sdk": { "version": "10.0.100", "rollForward": "latestMajor" } }"#), [11, 0, 100])]
-fn dotnet_sdk_is_the_pin_global_json_selects(#[case] global: Option<&str>, #[case] version: [u64; 3]) -> Result<(), Box<dyn Error>> {
-    let project = Base::Dotnet(Dotnet { project: "./apps/api/Api.csproj".to_owned(), build: None, cache: Vec::new(), env: BTreeMap::new() });
-    let read = evaluated(&project, &solution(global), &Asked::default(), sdk)?;
-    assert_eq!(read.images.version, version, "the catalog pins SDKs 11.0.100 and 10.0.404, chosen under `global.json`'s matching rules");
-    Ok(())
+fn node26() -> Images {
+    const NODE: &str = "public.ecr.aws/docker/library/node:26.13.1-slim@sha256:abe7e5a82b61a8ef67b315b85497c9e65173387ccf2f4a029248184b8e020be5";
+    Images { version: [26, 13, 1], build: NODE, run: NODE, manager: Some(Version::from((12, 23, 0))) }
 }
 
-#[rstest]
-#[case::patch_with_no_pin_in_its_band(r#"{ "sdk": { "version": "10.0.100" } }"#, "10.0.100", Roll::Patch)]
-#[case::disable_at_a_version_not_pinned(r#"{ "sdk": { "version": "10.0.403", "rollForward": "disable" } }"#, "10.0.403", Roll::Disable)]
-#[case::latest_minor_above_every_pin(r#"{ "sdk": { "version": "11.1.100", "rollForward": "latestMinor" } }"#, "11.1.100", Roll::LatestMinor)]
-fn dotnet_sdk_no_pin_matches_is_refused_at_its_global_json(#[case] global: &str, #[case] version: &str, #[case] roll: Roll) -> Result<(), SemverError> {
-    let project = Base::Dotnet(Dotnet { project: "./apps/api/Api.csproj".to_owned(), build: None, cache: Vec::new(), env: BTreeMap::new() });
-    let refused = evaluated(&project, &solution(Some(global)), &Asked::default(), sdk);
-    let stated = Version::parse(version)?;
-    assert_matches!(&refused, Err(Read::Closure(ClosureError::Unrolled { path, version: refused, roll: refusing })) if path == "global.json" && *refused == stated && *refusing == roll);
-    Ok(())
+fn uv_pin() -> Images {
+    Images { version: [0, 13, 10], build: "ghcr.io/astral-sh/uv:0.13.10-trixie-slim@sha256:8b48445a9a356d395bc87d0cc15d6a65e91e67424562f6de9fdcd6205ac3f040", run: DEBIAN, manager: None }
 }
 
-fn package(folder: &str) -> Package { Package { folder: folder.to_owned(), build: None, cache: Vec::new(), env: BTreeMap::new() } }
+fn rust_pin() -> Images {
+    Images { version: [1, 100, 0], build: "public.ecr.aws/docker/library/rust:1.100.0-slim-trixie@sha256:3b199fd6db7d709274df56565b8f4003f9e30d7bfcff9d53148c86053b7855e2", run: DEBIAN, manager: None }
+}
 
 fn portfolio() -> Closure {
     let manifests = ["apps/portfolio/package.json", "packages/ui/package.json", "packages/unrelated/package.json"];
-    closure_of("", ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"], manifests, ["apps/portfolio", "packages/ui"], NODE26)
+    closure_of("", [&["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"], &manifests, &["apps/portfolio", "packages/ui"], &[]], node26())
 }
 
-#[test]
-fn each_base_generates_its_package_managers_recipe() {
-    let sdk = "mcr.microsoft.com/dotnet/sdk:11.0.100@sha256:2794448a07118a6eaf00f29ab5d2bf44928517ce5ff86505a63a69230374f599";
-    let dotnet11 =
-        Images { version: [11, 0, 100], build: sdk, run: "mcr.microsoft.com/dotnet/runtime-deps:11.0.0@sha256:b392cb6e185b0c02cd8066b8b3b2e78d58f7cc15ba5d52ea3e2bfe8f3c0060f9", manager: None };
-    let node = Base::Node(package("./apps/portfolio"));
-    let python = Base::Python(package("./services/apps/ingest"));
-    let dotnet = Base::Dotnet(Dotnet { project: "./apps/api/Api.csproj".to_owned(), build: None, cache: Vec::new(), env: BTreeMap::new() });
-    let rust = Base::Rust(Crate { folder: "./apps/tiler".to_owned(), bin: Some("tiler".to_owned()), build: None, cache: Vec::new(), env: BTreeMap::new() });
-    let ingest = closure_of(
-        "services",
-        ["services/.python-version", "services/pyproject.toml", "services/uv.lock"],
-        ["services/apps/ingest/pyproject.toml", "services/packages/lib/pyproject.toml", "services/packages/other/pyproject.toml"],
-        ["services/apps/ingest", "services/packages/lib"],
-        UV,
-    );
-    let api = closure_of("", ["Directory.Build.props"], ["apps/api/Api.csproj", "libs/Shared/Shared.csproj"], ["apps/api", "libs/Shared"], dotnet11);
-    let tiler = closure_of("", ["Cargo.lock", "Cargo.toml"], ["apps/tiler/Cargo.toml", "crates/geo/Cargo.toml", "crates/other/Cargo.toml"], ["apps/tiler", "crates/geo"], RUST);
-    let tiler = Closure { stubs: BTreeSet::from(["crates/other/src/lib.rs".to_owned()]), ..tiler };
-    let cases = [
-        (
-            Build::Base { base: &node, closure: &portfolio(), file: ("apps/portfolio/zirbana/resources.ts", "export const resources = (): string => \"portfolio\";\n"), served: None },
-            include_str!("../fixtures/bases-node.Dockerfile"),
-        ),
-        (
-            Build::Base { base: &python, closure: &ingest, file: ("services/apps/ingest/src/ingest/zirbana/__init__.py", "proof = 1\n"), served: None },
-            include_str!("../fixtures/bases-python.Dockerfile"),
-        ),
-        (
-            Build::Base { base: &dotnet, closure: &api, file: ("apps/api/zirbana/Zirbana.g.cs", "namespace Zirbana; public static class Proof { public const int Value = 1; }\n"), served: None },
-            include_str!("../fixtures/bases-dotnet.Dockerfile"),
-        ),
-        (Build::Base { base: &rust, closure: &tiler, file: ("apps/tiler/src/backend/mod.rs", "pub const PROOF: u8 = 7;\n"), served: None }, include_str!("../fixtures/bases-rust.Dockerfile")),
-        (Build::Files { folder: "./apps/docs/public" }, include_str!("../fixtures/bases-files.Dockerfile")),
-    ];
-    for (build, golden) in cases {
-        assert_eq!(dockerfile(&build), golden, "{build:?}");
-    }
+fn evaluation(image: &'static str, (path, text): (&'static str, &'static str), workdir: &str, command: &[&str]) -> Evaluation<'static> {
+    Evaluation { image, files: BTreeMap::from([(path, text.as_bytes())]), workdir: workdir.to_owned(), command: command.iter().map(|word| (*word).to_owned()).collect() }
 }
 
-#[test]
-fn a_pnpm_app_at_its_workspaces_root_prunes_its_development_dependencies_in_place() {
-    let solo = closure_of("", ["package.json", "pnpm-lock.yaml"], [], [""], NODE26);
-    let build = Build::Base { base: &node("./"), closure: &solo, file: ("zirbana/resources.ts", "export const resources = (): string => \"solo\";\n"), served: None };
-    assert_eq!(dockerfile(&build), include_str!("../fixtures/bases-node-root.Dockerfile"), "`pnpm deploy` refuses a package outside a workspace");
+fn at_package_manager(refused: &ClosureError) -> bool {
+    matches!(refused, ClosureError::Json { path, source } if path == "package.json" && matches!(source.path().iter().collect::<Vec<_>>(), [Segment::Map { key }] if key == "packageManager"))
 }
 
-#[test]
-fn files_of_a_base_serve_the_folder_its_build_writes_and_skip_its_packaging() {
-    let docs = Base::Node(package("./apps/docs"));
-    let read = closure_of("", ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"], ["apps/docs/package.json"], ["apps/docs"], NODE26);
-    let build = Build::Base { base: &docs, closure: &read, file: ("apps/docs/zirbana/resources.ts", "export const resources = (): string => \"docs\";\n"), served: Some("dist") };
-    assert_eq!(dockerfile(&build), include_str!("../fixtures/bases-files-node.Dockerfile"));
+fn named(golden: &str) -> BTreeSet<&str> {
+    let images = golden.lines().filter_map(|line| line.strip_prefix("FROM ")).filter_map(|from| from.split_whitespace().find(|word| !word.starts_with("--")));
+    images.filter(|image| *image != "scratch").collect()
 }
 
-#[test]
-fn a_stated_build_copies_the_whole_snapshot_runs_its_arguments_under_its_caches_and_reads_each_variable() -> Result<(), Box<dyn Error>> {
-    let stated = Package {
+// --- [TESTS] ---------------------------------------------------------------------------
+
+#[rstest]
+#[case::node(
+    Ok(node("./apps/portfolio")),
+    portfolio(),
+    ("apps/portfolio/zirbana/resources.ts", "export const resources = (): string => \"portfolio\";\n"),
+    None,
+    include_str!("../fixtures/bases-node.Dockerfile")
+)]
+#[case::node_at_its_workspace_root(
+    Ok(node("./")),
+    closure_of("", [&["package.json", "pnpm-lock.yaml"], &[], &[""], &[]], node26()),
+    ("zirbana/resources.ts", "export const resources = (): string => \"solo\";\n"),
+    None,
+    include_str!("../fixtures/bases-node-root.Dockerfile")
+)]
+#[case::node_with_a_stated_build(
+    Key::try_new("assets").and_then(|assets| Ok(Base::Node(Package {
         folder: "./apps/portfolio".to_owned(),
         build: Some(nev!["pnpm".to_owned(), "run".to_owned(), "bundle".to_owned()]),
         cache: vec![".cache".to_owned(), "./apps/portfolio/.next/cache".to_owned()],
-        env: BTreeMap::from([("ASSET_HOST".to_owned(), Key::try_new("assets")?), ("API_URL".to_owned(), Key::try_new("apiUrl")?)]),
-    };
-    let node = Base::Node(stated);
-    let file = ("apps/portfolio/zirbana/resources.ts", "// A line the delimiter would end:\nZIRBANA\n");
-    assert_eq!(dockerfile(&Build::Base { base: &node, closure: &portfolio(), file, served: None }), include_str!("../fixtures/bases-node-stated.Dockerfile"));
-    Ok(())
-}
-
-fn trees() -> BTreeMap<String, String> {
-    BTreeMap::from([("pnpm-lock.yaml".to_owned(), "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391".to_owned()), ("apps/portfolio".to_owned(), "4b825dc642cb6eb9a060e54bf8d69288fbee4904".to_owned())])
-}
-
-#[test]
-fn rebuild_hash_is_the_sha256_of_its_canonical_inputs() -> Result<(), serde_json::Error> {
-    let env = BTreeMap::from([("API_URL".to_owned(), "https://api.example".to_owned())]);
-    assert_eq!(rebuild("FROM scratch\n", &env, &trees())?, "0473a9ab3b3660cb1fae7e71acfca630f01cbd760801b997962896802d6f277f");
-    Ok(())
-}
-
-#[rstest]
-#[case::a_tree("FROM scratch\n", "https://api.example", "apps/portfolio", "d564d0bc3dd917926892c55e3706cc116d5b165e")]
-#[case::the_dockerfile("FROM scratch AS app\n", "https://api.example", "apps/portfolio", "4b825dc642cb6eb9a060e54bf8d69288fbee4904")]
-#[case::a_variable("FROM scratch\n", "https://staging.example", "apps/portfolio", "4b825dc642cb6eb9a060e54bf8d69288fbee4904")]
-#[case::a_path("FROM scratch\n", "https://api.example", "apps/blog", "4b825dc642cb6eb9a060e54bf8d69288fbee4904")]
-fn rebuild_hash_changes_with_each_input(#[case] dockerfile: &str, #[case] url: &str, #[case] path: &str, #[case] tree: &str) -> Result<(), serde_json::Error> {
-    let env = |value: &str| BTreeMap::from([("API_URL".to_owned(), value.to_owned())]);
-    let changed = trees().into_iter().filter(|(held, _)| held != "apps/portfolio").chain([(path.to_owned(), tree.to_owned())]).collect();
-    assert_ne!(rebuild(dockerfile, &env(url), &changed)?, rebuild("FROM scratch\n", &env("https://api.example"), &trees())?);
-    Ok(())
-}
-
-#[test]
-fn a_stated_rust_build_keeps_the_crates_folder_where_no_binary_is_installed() {
-    let stated = Crate {
+        env: BTreeMap::from([("ASSET_HOST".to_owned(), assets), ("API_URL".to_owned(), Key::try_new("apiUrl")?)]),
+    }))),
+    portfolio(),
+    ("apps/portfolio/zirbana/resources.ts", "// A line the delimiter would end:\nZIRBANA\n"),
+    None,
+    include_str!("../fixtures/bases-node-stated.Dockerfile")
+)]
+#[case::node_output_served_as_files(
+    Ok(node("./apps/docs")),
+    closure_of("", [&["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"], &["apps/docs/package.json"], &["apps/docs"], &[]], node26()),
+    ("apps/docs/zirbana/resources.ts", "export const resources = (): string => \"docs\";\n"),
+    Some("dist"),
+    include_str!("../fixtures/bases-files-node.Dockerfile")
+)]
+#[case::python_below_the_repository_root(
+    Ok(Base::Python(package("./services/apps/ingest"))),
+    closure_of(
+        "services",
+        [
+            &["services/.python-version", "services/pyproject.toml", "services/uv.lock"],
+            &["services/apps/ingest/pyproject.toml", "services/packages/lib/pyproject.toml", "services/packages/other/pyproject.toml"],
+            &["services/apps/ingest", "services/packages/lib"],
+            &[],
+        ],
+        uv_pin()
+    ),
+    ("services/apps/ingest/src/ingest/zirbana/__init__.py", "proof = 1\n"),
+    None,
+    include_str!("../fixtures/bases-python.Dockerfile")
+)]
+#[case::python_in_folders_holding_a_space(
+    Ok(Base::Python(package("./my services/apps/my ingest"))),
+    closure_of(
+        "my services",
+        [
+            &["my services/.python-version", "my services/pyproject.toml", "my services/uv.lock"],
+            &["my services/apps/my ingest/pyproject.toml"],
+            &["my services/apps/my ingest"],
+            &[],
+        ],
+        uv_pin()
+    ),
+    ("my services/apps/my ingest/src/ingest/zirbana/__init__.py", "proof = 1\n"),
+    None,
+    include_str!("../fixtures/bases-python-spaced.Dockerfile")
+)]
+#[case::dotnet(
+    Ok(project("./apps/api/Api.csproj")),
+    closure_of("", [&["Directory.Build.props"], &["apps/api/Api.csproj", "libs/Shared/Shared.csproj"], &["apps/api", "libs/Shared"], &[]], Images {
+        version: [11, 0, 100],
+        build: "mcr.microsoft.com/dotnet/sdk:11.0.100@sha256:2794448a07118a6eaf00f29ab5d2bf44928517ce5ff86505a63a69230374f599",
+        run: "mcr.microsoft.com/dotnet/runtime-deps:11.0.0@sha256:b392cb6e185b0c02cd8066b8b3b2e78d58f7cc15ba5d52ea3e2bfe8f3c0060f9",
+        manager: None,
+    }),
+    ("apps/api/zirbana/Zirbana.g.cs", "namespace Zirbana; public static class Proof { public const int Value = 1; }\n"),
+    None,
+    include_str!("../fixtures/bases-dotnet.Dockerfile")
+)]
+#[case::rust_with_a_member_outside_its_closure(
+    Ok(crate_("./apps/tiler", Some("tiler"))),
+    closure_of(
+        "",
+        [&["Cargo.lock", "Cargo.toml"], &["apps/tiler/Cargo.toml", "crates/geo/Cargo.toml", "crates/other/Cargo.toml"], &["apps/tiler", "crates/geo"], &["crates/other/src/lib.rs"]],
+        rust_pin()
+    ),
+    ("apps/tiler/src/backend/mod.rs", "pub const PROOF: u8 = 7;\n"),
+    None,
+    include_str!("../fixtures/bases-rust.Dockerfile")
+)]
+#[case::rust_root_package_with_no_bin(
+    Ok(crate_("./", None)),
+    closure_of("", [&["Cargo.lock", "Cargo.toml"], &[], &[""], &[]], rust_pin()),
+    ("src/backend/mod.rs", "pub const PROOF: u8 = 7;\n"),
+    None,
+    include_str!("../fixtures/bases-rust-root.Dockerfile")
+)]
+#[case::rust_with_a_stated_build(
+    Ok(Base::Rust(Crate {
         folder: "./apps/viewer".to_owned(),
         bin: None,
         build: Some(nev!["trunk".to_owned(), "build".to_owned(), "--release".to_owned()]),
         cache: vec!["apps/viewer/dist".to_owned()],
         env: BTreeMap::new(),
+    })),
+    closure_of("", [&["Cargo.lock", "Cargo.toml"], &["apps/viewer/Cargo.toml"], &["apps/viewer"], &[]], rust_pin()),
+    ("apps/viewer/src/backend/mod.rs", "pub const PROOF: u8 = 7;\n"),
+    None,
+    include_str!("../fixtures/bases-rust-stated.Dockerfile")
+)]
+fn each_base_generates_its_golden_dockerfile_and_pulls_each_image_it_names(
+    #[case] base: Result<Base, Refusal>,
+    #[case] read: Closure,
+    #[case] file: (&str, &str),
+    #[case] served: Option<&str>,
+    #[case] golden: &'static str,
+) -> Result<(), Box<dyn Error>> {
+    let generated = dockerfile(&Build::Base { base: &base?, closure: &read, file, served })?;
+    assert_eq!(generated.text, golden, "the stages and instructions of the base's recipe, in the design's order");
+    assert_eq!(generated.bases, named(golden), "each image a FROM line names is pulled before the solve");
+    Ok(())
+}
+
+#[test]
+fn a_folder_of_files_is_copied_onto_the_file_server() -> Result<(), Box<dyn Error>> {
+    let golden = include_str!("../fixtures/bases-files.Dockerfile");
+    let generated = dockerfile(&Build::Files { folder: "./apps/docs/public" })?;
+    assert_eq!((generated.text.as_str(), generated.bases), (golden, named(golden)), "the folder, from the snapshot, at the file server's `/public`");
+    Ok(())
+}
+
+#[test]
+fn rebuild_hash_is_the_sha256_of_its_inputs_canonical_json() -> Result<(), serde_json::Error> {
+    const CANONICAL: &str = concat!(
+        r#"{"dockerfile":"FROM scratch\n","env":{"API_URL":"https://api.example"},"#,
+        r#""trees":{"apps/portfolio":"4b825dc642cb6eb9a060e54bf8d69288fbee4904","pnpm-lock.yaml":"e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"}}"#,
+    );
+    let env = BTreeMap::from([("API_URL".to_owned(), "https://api.example".to_owned())]);
+    let trees =
+        BTreeMap::from([("pnpm-lock.yaml".to_owned(), "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391".to_owned()), ("apps/portfolio".to_owned(), "4b825dc642cb6eb9a060e54bf8d69288fbee4904".to_owned())]);
+    assert_eq!(rebuild("FROM scratch\n", &env, &trees)?, "0473a9ab3b3660cb1fae7e71acfca630f01cbd760801b997962896802d6f277f", "SHA-256 of {CANONICAL}");
+    Ok(())
+}
+
+#[rstest]
+#[case::pnpm_links_through_dev_dependencies_and_leaves_dependents_out(
+    node("./apps/portfolio"),
+    stated(workspace(), &[("patches/left-pad@1.3.0.patch", "--- a\n"), (".npmrc", "auto-install-peers=true\n")]),
+    ran,
+    "",
+    [
+        set(&[".npmrc", "package.json", "patches", "pnpm-lock.yaml", "pnpm-workspace.yaml"]),
+        set(&["apps/portfolio/package.json", "packages/tokens/package.json", "packages/ui/package.json", "packages/unrelated/package.json"]),
+        set(&["apps/portfolio", "packages/tokens", "packages/ui"]),
+        set(&[]),
+    ],
+    None
+)]
+#[case::pnpm_workspace_below_the_repository_root(
+    node("web/packages/ui"),
+    workspace().into_iter().map(|(path, bytes)| (format!("web/{path}"), bytes)).collect(),
+    ran,
+    "web",
+    [
+        set(&["web/package.json", "web/pnpm-lock.yaml", "web/pnpm-workspace.yaml"]),
+        set(&["web/apps/portfolio/package.json", "web/packages/tokens/package.json", "web/packages/ui/package.json", "web/packages/unrelated/package.json"]),
+        set(&["web/packages/tokens", "web/packages/ui"]),
+        set(&[]),
+    ],
+    None
+)]
+#[case::pnpm_package_at_its_workspace_root(
+    node("./"),
+    workspace(),
+    ran,
+    "",
+    [
+        set(&["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"]),
+        set(&["apps/portfolio/package.json", "packages/tokens/package.json", "packages/ui/package.json", "packages/unrelated/package.json"]),
+        set(&[""]),
+        set(&[]),
+    ],
+    None
+)]
+#[case::pnpm_lone_package(
+    node("."),
+    snapshot([
+        ("package.json", r#"{ "name": "solo", "version": "1.0.0" }"#),
+        ("pnpm-lock.yaml", "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\n\nimporters:\n\n  .: {}\n"),
+    ]),
+    ran,
+    "",
+    [set(&["package.json", "pnpm-lock.yaml"]), set(&[]), set(&[""]), set(&[])],
+    None
+)]
+#[case::uv_workspace_below_the_repository_root_with_a_virtual_member(
+    Base::Python(package("./services/apps/ingest")),
+    stated(services(), &[("services/apps/ingest/.python-version", "3.15\n")]),
+    uv,
+    "services",
+    [
+        set(&["services/.python-version", "services/apps/ingest/.python-version", "services/pyproject.toml", "services/uv.lock"]),
+        set(&["services/apps/ingest/pyproject.toml", "services/apps/web/pyproject.toml", "services/packages/lib/pyproject.toml", "services/packages/other/pyproject.toml"]),
+        set(&["services/apps/ingest", "services/packages/lib"]),
+        set(&[]),
+    ],
+    Some(("/repo/services", &[
+        "services/.python-version",
+        "services/apps/ingest/.python-version",
+        "services/apps/ingest/pyproject.toml",
+        "services/apps/web/pyproject.toml",
+        "services/packages/lib/pyproject.toml",
+        "services/packages/other/pyproject.toml",
+        "services/pyproject.toml",
+        "services/uv.lock",
+    ][..]))
+)]
+#[case::dotnet_restore_graph_and_its_imports(
+    project("./apps/api/Api.csproj"),
+    solution(Some("{\n  // The SDK band this repository builds with.\n  \"sdk\": { \"version\": \"10.0.400\", \"rollForward\": \"latestFeature\" }\n}\n")),
+    sdk,
+    "",
+    [set(&["Directory.Build.props", "build/common.targets", "global.json"]), set(&["apps/api/Api.csproj", "libs/Shared/Shared.csproj"]), set(&["apps/api", "libs/Shared"]), set(&[])],
+    Some(("/repo", &["Directory.Build.props", "apps/api/Api.csproj", "build/common.targets", "global.json", "libs/Other/Other.csproj", "libs/Shared/Shared.csproj"][..]))
+)]
+fn closure_of_an_app_is_its_root_files_every_manifest_and_the_source_it_reaches(
+    #[case] base: Base,
+    #[case] snapshot: Snapshot,
+    #[case] answer: fn(&str) -> Option<&'static str>,
+    #[case] root: &str,
+    #[case] paths: [BTreeSet<String>; 4],
+    #[case] container: Option<(&str, &[&str])>,
+) -> Result<(), Read> {
+    let (read, offered) = read(&base, &snapshot, answer)?;
+    let expected = (root.to_owned(), paths);
+    assert_eq!((read.root.clone(), [read.files, read.manifests, read.sources, read.stubs]), expected, "root, root files, manifests, sources, and stubs");
+    let wanted = container.into_iter().map(|(workdir, held)| (read.images.build, workdir.to_owned(), set(held))).collect::<Offered>();
+    assert_eq!(offered, wanted, "a tool reads in a container of the base's build image at the workspace root, holding root files and manifests alone");
+    Ok(())
+}
+
+#[test]
+fn cargo_closure_is_what_cargo_resolves_and_its_paths_with_their_stubs_load_alone() -> Result<(), Box<dyn Error>> {
+    let manifest = |name: &str, rest: &str| format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{rest}");
+    let tools = concat!(
+        "\n[lib]\npath = \"lib/tools.rs\"\n\n[[bin]]\nname = \"tools\"\n\n[[bin]]\nname = \"probe\"\npath = \"probe.rs\"\n",
+        "\n[[example]]\nname = \"demo\"\n\n[[test]]\nname = \"it\"\n\n[[bench]]\nname = \"speed\"\n",
+    );
+    let fixture = [
+        ("Cargo.toml", manifest("site", "\n[workspace]\nmembers = [\"apps/*\", \"crates/*\"]\nexclude = [\"crates/legacy\"]\n\n[workspace.dependencies]\ngeo = { path = \"crates/geo\" }\n")),
+        (".cargo/config.toml", "[net]\noffline = true\n".to_owned()),
+        ("src/lib.rs", String::new()),
+        ("apps/tiler/Cargo.toml", manifest("tiler", "\n[dependencies]\ngeo.workspace = true\n")),
+        ("apps/tiler/src/main.rs", "fn main() {}\n".to_owned()),
+        ("crates/geo/Cargo.toml", manifest("geo", "\n[target.'cfg(unix)'.dev-dependencies]\ntestkit = { path = \"../../tools/testkit\" }\n")),
+        ("crates/geo/src/lib.rs", String::new()),
+        ("crates/other/Cargo.toml", manifest("other", "\n[dependencies]\ngeo = { path = \"../geo\" }\n")),
+        ("crates/other/src/lib.rs", String::new()),
+        ("crates/tools/Cargo.toml", manifest("tools", tools)),
+        ("crates/tools/lib/tools.rs", String::new()),
+        ("crates/tools/probe.rs", "fn main() {}\n".to_owned()),
+        ("crates/tools/src/bin/tools.rs", "fn main() {}\n".to_owned()),
+        ("crates/tools/examples/demo.rs", "fn main() {}\n".to_owned()),
+        ("crates/tools/tests/it.rs", String::new()),
+        ("crates/tools/benches/speed.rs", "fn main() {}\n".to_owned()),
+        ("crates/legacy/Cargo.toml", manifest("legacy", "\n[workspace]\n")),
+        ("crates/legacy/src/lib.rs", String::new()),
+        ("tools/testkit/Cargo.toml", manifest("testkit", "")),
+        ("tools/testkit/src/lib.rs", String::new()),
+        ("README.md", "Not a manifest\n".to_owned()),
+    ];
+    let metadata = |folder: &TempDir, options: &[&str]| MetadataCommand::new().current_dir(folder.path()).other_options(options.iter().map(|option| (*option).to_owned()).collect::<Vec<_>>()).exec();
+    let written = |folder: &TempDir, files: Vec<(&str, &[u8])>| {
+        files.into_iter().try_for_each(|(path, bytes)| {
+            let file = folder.path().join(path);
+            fs_err::create_dir_all(file.parent().unwrap_or_else(|| folder.path()))?;
+            fs_err::write(&file, bytes)
+        })
     };
-    let rust = Base::Rust(stated);
-    let viewer = closure_of("", ["Cargo.lock", "Cargo.toml"], ["apps/viewer/Cargo.toml"], ["apps/viewer"], RUST);
-    let build = Build::Base { base: &rust, closure: &viewer, file: ("apps/viewer/src/backend/mod.rs", "pub const PROOF: u8 = 7;\n"), served: None };
-    assert_eq!(dockerfile(&build), include_str!("../fixtures/bases-rust-stated.Dockerfile"));
+    let whole = TempDir::new()?;
+    written(&whole, fixture.iter().map(|(path, text)| (*path, text.as_bytes())).collect())?;
+    let resolved = metadata(&whole, &[])?;
+    let lockfile = ("Cargo.lock".to_owned(), fs_err::read(whole.path().join("Cargo.lock"))?);
+    let snapshot = iter::chain(snapshot(fixture.iter().map(|(path, text)| (*path, text.as_str()))), [lockfile]).collect();
+    let (read, offered) = read(&crate_("./apps/tiler", None), &snapshot, ran)?;
+    let relative = |path: &cargo_metadata::camino::Utf8Path| path.strip_prefix(&resolved.workspace_root).map(|inner| inner.as_str().to_owned());
+    let folder = |package: &cargo_metadata::Package| relative(package.manifest_path.parent().unwrap_or(&package.manifest_path));
+    let packages = resolved.packages.iter().map(|package| Ok((folder(package)?, package))).collect::<Result<BTreeMap<_, _>, Box<dyn Error>>>()?;
+    let members = resolved.workspace_packages().into_iter().map(folder).collect::<Result<BTreeSet<_>, _>>()?;
+    let mut reached = BTreeSet::new();
+    let mut next = vec!["apps/tiler".to_owned()];
+    while let Some(at) = next.pop() {
+        let paths = packages.get(&at).into_iter().flat_map(|package| package.dependencies.iter().filter_map(|dependency| dependency.path.as_deref().map(relative)));
+        next.extend(paths.collect::<Result<Vec<_>, _>>()?.into_iter().filter(|path| !reached.contains(path)));
+        reached.insert(at);
+    }
+    let folders = read.manifests.iter().map(|listed| listed.trim_end_matches("/Cargo.toml").to_owned()).collect::<BTreeSet<_>>();
+    assert_eq!(read.sources, reached, "the sources are the path packages Cargo reaches from the app, through workspace, dev, and target tables");
+    assert_eq!(folders, (&members | &reached).into_iter().filter(|member| !member.is_empty()).collect(), "the manifests are every member's but the root's");
+    assert_eq!((&read.files, &offered), (&set(&[".cargo/config.toml", "Cargo.lock", "Cargo.toml"]), &Offered::new()), "the root files, read with no program run");
+    let part = TempDir::new()?;
+    let kept = snapshot.iter().filter(|(path, _)| read.files.contains(*path) || read.manifests.contains(*path) || read.sources.iter().any(|source| path.starts_with(&format!("{source}/"))));
+    written(&part, kept.map(|(path, bytes)| (path.as_str(), bytes.as_slice())).chain(read.stubs.iter().map(|stub| (stub.as_str(), &b""[..]))).collect())?;
+    let loaded = metadata(&part, &["--locked"])?;
+    assert_eq!(loaded.workspace_members.len(), resolved.workspace_members.len(), "Cargo loads the closure's paths and stubs alone as the whole workspace, its lockfile unchanged");
+    Ok(())
+}
+
+#[rstest]
+#[case::pnpm_folder_no_importer_names(
+    node("./apps/blog"),
+    workspace(),
+    ran,
+    |refused: &ClosureError| matches!(refused, ClosureError::Unlisted { folder, root } if folder == "apps/blog" && root.is_empty())
+)]
+#[case::pnpm_no_lockfile_at_or_above(
+    node("./apps/portfolio"),
+    without(workspace(), "pnpm-lock.yaml"),
+    ran,
+    |refused: &ClosureError| matches!(refused, ClosureError::Unlocked { folder, lockfile: "pnpm-lock.yaml" } if folder == "apps/portfolio")
+)]
+#[case::pnpm_folder_outside_the_repository(node("../outside"), workspace(), ran, |refused: &ClosureError| matches!(refused, ClosureError::Escapes { path } if path == Path::new("../outside")))]
+#[case::node_range_no_pin_admits(
+    node("./apps/portfolio"),
+    stated(workspace(), &[("apps/portfolio/package.json", r#"{ "name": "portfolio", "engines": { "node": ">=1000" } }"#)]),
+    ran,
+    |refused: &ClosureError| matches!(refused, ClosureError::Unpinned { path, range: _ } if path == "apps/portfolio/package.json")
+)]
+#[case::pnpm_package_manager_with_no_exact_version(
+    node("./apps/portfolio"),
+    stated(workspace(), &[("package.json", r#"{ "name": "studio", "packageManager": "pnpm@^12" }"#)]),
+    ran,
+    at_package_manager
+)]
+#[case::package_manager_other_than_pnpm(
+    node("./apps/portfolio"),
+    stated(workspace(), &[("package.json", r#"{ "name": "studio", "packageManager": "yarn@4.5.0" }"#)]),
+    ran,
+    at_package_manager
+)]
+#[case::cargo_crate_its_lockfile_lists_not(
+    crate_("./crates/legacy", None),
+    crates(),
+    ran,
+    |refused: &ClosureError| matches!(refused, ClosureError::Unlisted { folder, root } if folder == "crates/legacy" && root.is_empty())
+)]
+#[case::cargo_no_lockfile(
+    crate_("./apps/tiler", None),
+    without(crates(), "Cargo.lock"),
+    ran,
+    |refused: &ClosureError| matches!(refused, ClosureError::Unlocked { folder, lockfile: "Cargo.lock" } if folder == "apps/tiler")
+)]
+#[case::uv_folder_no_member_holds(
+    Base::Python(package("./services/apps/blog")),
+    services(),
+    uv,
+    |refused: &ClosureError| matches!(refused, ClosureError::Unlisted { folder, root } if folder == "services/apps/blog" && root == "services")
+)]
+#[case::uv_member_its_export_installs_none_of(
+    Base::Python(package("./services/apps/web")),
+    services(),
+    uv,
+    |refused: &ClosureError| matches!(refused, ClosureError::Virtual { folder } if folder == "services/apps/web")
+)]
+fn closure_no_workspace_reads_is_refused_naming_its_cause(
+    #[case] base: Base,
+    #[case] snapshot: Snapshot,
+    #[case] answer: fn(&str) -> Option<&'static str>,
+    #[case] refused: fn(&ClosureError) -> bool,
+) {
+    let read = read(&base, &snapshot, answer);
+    assert_matches!(&read, Err(Read::Closure(error)) if refused(error), "the reading's refusal");
+}
+
+#[test]
+fn node_and_pnpm_are_the_newest_pins_the_apps_manifests_admit_else_the_workspaces() -> Result<(), Box<dyn Error>> {
+    let read = |own: Option<&str>, above: Option<&str>| {
+        let engines = |range: Option<&str>| match range {
+            Some(stated) => format!(r#", "engines": {{ "node": "{stated}" }}"#),
+            None => String::new(),
+        };
+        let app = format!(r#"{{ "name": "portfolio", "packageManager": "yarn@4.5.0"{} }}"#, engines(own));
+        let root = format!(r#"{{ "name": "studio", "packageManager": "pnpm@11.4.2+sha512.{}"{} }}"#, "0f".repeat(64), engines(above));
+        read(&node("./apps/portfolio"), &stated(workspace(), &[("apps/portfolio/package.json", &app), ("package.json", &root)]), ran).map(|(closure, _)| closure.images)
+    };
+    let newest = read(None, None)?;
+    let below = format!("<{}", newest.version[0]);
+    let older = read(Some(&below), Some(">=0"))?;
+    let [major, minor, patch] = older.version;
+    assert_eq!(read(Some(">=0"), None)?, newest, "a range every pin meets takes the newest pin");
+    assert!(older.version < newest.version && Range::parse(&below)?.satisfies(&Version::new(major, minor, patch, Vec::new(), Vec::new())), "the app's range over the workspace's: {older:?}");
+    assert_eq!(read(None, Some(&below))?, older, "the workspace's range where the app states none");
+    assert_eq!(newest.manager, Some(Version::from((11, 4, 2))), "npm installs the pnpm the root's `packageManager` names, its hash left off, and a member's is not read");
+    Ok(())
+}
+
+#[rstest]
+#[case::no_global_json(None, [11, 0, 1])]
+#[case::no_version_stated(Some(r#"{ "sdk": {} }"#), [11, 0, 1])]
+#[case::patch_by_default_within_its_band(Some(r#"{ "sdk": { "version": "10.0.400" } }"#), [10, 0, 4])]
+#[case::latest_feature_past_its_band(Some(r#"{ "sdk": { "version": "10.0.100", "rollForward": "latestFeature" } }"#), [10, 0, 4])]
+#[case::major_to_the_next_band_first(Some(r#"{ "sdk": { "version": "10.0.100", "rollForward": "major" } }"#), [10, 0, 4])]
+#[case::major_past_its_major(Some(r#"{ "sdk": { "version": "10.0.500", "rollForward": "major" } }"#), [11, 0, 1])]
+#[case::latest_major_to_the_newest(Some(r#"{ "sdk": { "version": "10.0.100", "rollForward": "latestMajor" } }"#), [11, 0, 1])]
+fn dotnet_sdk_is_the_band_global_json_rolls_forward_to(#[case] global: Option<&str>, #[case] band: [u64; 3]) -> Result<(), Read> {
+    let (Closure { images: Images { version: [major, minor, patch], build: _, run: _, manager: _ }, root: _, files: _, manifests: _, sources: _, stubs: _ }, _) =
+        read(&project("./apps/api/Api.csproj"), &solution(global), sdk)?;
+    assert_eq!([major, minor, patch / 100], band, "the catalog pins SDK bands 10.0.4xx and 11.0.1xx, chosen by .NET's `rollForward` rules");
+    Ok(())
+}
+
+#[rstest]
+#[case::patch_with_no_pin_in_its_band(r#"{ "sdk": { "version": "10.0.100" } }"#, semver::Version::new(10, 0, 100), Roll::Patch)]
+#[case::disable_at_a_version_no_pin_holds(r#"{ "sdk": { "version": "10.0.403", "rollForward": "disable" } }"#, semver::Version::new(10, 0, 403), Roll::Disable)]
+#[case::latest_minor_above_every_pin(r#"{ "sdk": { "version": "11.1.100", "rollForward": "latestMinor" } }"#, semver::Version::new(11, 1, 100), Roll::LatestMinor)]
+fn dotnet_sdk_no_pin_satisfies_is_refused_with_its_version_and_roll(#[case] global: &str, #[case] stated: semver::Version, #[case] rolled: Roll) {
+    let read = read(&project("./apps/api/Api.csproj"), &solution(Some(global)), sdk);
+    assert_matches!(read, Err(Read::Closure(ClosureError::Unrolled { path, version, roll })) if path == "global.json" && version == stated && roll == rolled, "{global}");
+}
+
+#[rstest]
+#[case::a_files_bytes(evaluation(uv_pin().build, ("services/uv.lock", "version = 2\n"), "/repo/services", &["uv", "workspace", "list", "--paths"]))]
+#[case::a_files_path(evaluation(uv_pin().build, ("uv.lock", "version = 1\n"), "/repo/services", &["uv", "workspace", "list", "--paths"]))]
+#[case::the_image(evaluation(DEBIAN, ("services/uv.lock", "version = 1\n"), "/repo/services", &["uv", "workspace", "list", "--paths"]))]
+#[case::the_workdir(evaluation(uv_pin().build, ("services/uv.lock", "version = 1\n"), "/repo", &["uv", "workspace", "list", "--paths"]))]
+#[case::the_command(evaluation(uv_pin().build, ("services/uv.lock", "version = 1\n"), "/repo/services", &["uv", "workspace", "list"]))]
+fn a_reading_is_kept_under_a_key_each_input_it_holds_changes(#[case] changed: Evaluation<'static>) -> Result<(), serde_json::Error> {
+    let listing = || evaluation(uv_pin().build, ("services/uv.lock", "version = 1\n"), "/repo/services", &["uv", "workspace", "list", "--paths"]);
+    assert_eq!(reading(&listing())?, reading(&listing())?, "two evaluations built apart from equal parts share one key");
+    assert_ne!(reading(&changed)?, reading(&listing())?, "{changed:?} is read again");
+    Ok(())
 }

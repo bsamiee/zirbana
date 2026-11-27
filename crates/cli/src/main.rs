@@ -71,7 +71,7 @@ enum Command {
         #[command(flatten)]
         host: Host,
         #[arg(help = "The token a named environment's secrets are read from Doppler with, from `DOPPLER_TOKEN` alone", long_help = None)]
-        #[arg(long, env = "DOPPLER_TOKEN", hide = true)]
+        #[arg(long, env = zirbana_providers::doppler::TOKEN, hide = true)]
         doppler_token: Option<String>,
     },
     #[command(about = "Makes an environment match the definition in this directory, printing its plan first: `local` on this \
@@ -384,7 +384,7 @@ impl From<EngineError> for ExitCode {
             EngineError::Part(error) => match error {
                 PartError::Refused(_) | PartError::Unported { container: _, port: _ } => Self::DataErr,
                 PartError::Unbuilt { platform: _ } => Self::Unavailable,
-                PartError::Pin(_) | PartError::Hash(_) => Self::Software,
+                PartError::Hash(_) => Self::Software,
             },
             EngineError::Share(error) => match error {
                 ShareError::Options => Self::Config,

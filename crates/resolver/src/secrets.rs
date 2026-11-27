@@ -26,7 +26,7 @@ pub fn secrets(document: &Document, environment: &Environment, placement: &Place
     let zones = zones.map(|Zone::Cloudflare(zone)| (Secret::Credential(cloudflare::CREDENTIAL), Subject::from(&zone.id)));
     let credentials = document.forms.iter().filter(|_| !environment.machines.is_empty()).filter_map(|form| match form {
         Vendor::Backblaze => Some(Secret::Credential(backblaze::CREDENTIAL)),
-        Vendor::Cloudflare => Some(Secret::Named(cloudflare::TOKEN.into())),
+        Vendor::Cloudflare => Some(Secret::Credential(cloudflare::CREDENTIAL)),
         Vendor::Doppler => None,
     });
     let root = (!environment.machines.is_empty()).then(|| Secret::Named("ZIRBANA_ROOT_KEY".into()));

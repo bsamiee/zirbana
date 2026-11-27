@@ -22,7 +22,7 @@ ignore       = [ # One row per advisory a crate the ledger names brings by its o
 [bans]
 multiple-versions             = "deny"
 multiple-versions-include-dev = true
-skip                          = [ # One row per older release a dependency's macros still pin, or that gix's own graph holds, each leaving when its owner moves
+skip                          = [ # One row per older release a dependency's macros still pin, or that the own graph of gix or cargo-util-schemas holds, each leaving when its owner moves
     { crate = "syn@2", reason = "Derive macros of derive_more and nutype, kinded's through nutype, parse with it, beside the syn 3 of every other macro and the census" },
     { crate = "convert_case@0.10", reason = "derive_more's macros pin it, beside the 0.11 nutype's macros read" },
     { crate = "relative-path@1.9", reason = "rstest's macros pin it, beside the 2.0 genco reads" },
@@ -33,6 +33,8 @@ skip                          = [ # One row per older release a dependency's mac
     { crate = "parking_lot_core@0.9", reason = "parking_lot 0.12's, beside the 0.10 of parking_lot 0.13" },
     { crate = "thiserror@1", reason = "i18n-embed 0.16.0 and i18n-config 0.4.8 name it for age's messages at str4d/rage eaa85530ba, where release 0.12.1 doubles 41 crates and holds RUSTSEC-2026-0387" },
     { crate = "thiserror-impl@1", reason = "thiserror 1's derive, beside the 2 of every crate of the workspace" },
+    { crate = "jiff@0.2", reason = "cargo-util-schemas 0.15.0, the newest release, names it for Cargo's manifest schema, beside the 1 of the workspace; Cargo's own main holds jiff 1 for its next release" },
+    { crate = "jiff-core@0.1", reason = "jiff 0.2's, beside the jiff-core of jiff 1" },
     { crate = "toml@0.5", reason = "find-crate 0.6.3 reads it inside i18n-embed-fl's macro for age's messages at str4d/rage eaa85530ba, beside the 1 of the bases' manifests" },
 ]
 wildcards                     = "deny"

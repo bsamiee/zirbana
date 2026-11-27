@@ -130,19 +130,19 @@ fn request_is_identified_by_its_owner(#[case] owner: fn() -> Result<Owner, Refus
 #[case::traefik(Member::Traefik, "ghcr.io/traefik/traefik", 3)]
 #[case::zitadel(Member::Zitadel, "ghcr.io/zitadel/zitadel", 4)]
 fn member_runs_its_projects_image_by_digest_at_the_major_its_tag_names(#[case] member: Member, #[case] repository: &str, #[case] want: u16) -> Result<(), Box<dyn Error>> {
-    let Pin::Published(reference) = pin(member)? else { return Err(format!("{repository}: a pin of an image this repository builds").into()) };
+    let Pin::Published { reference, digest: _ } = pin(member) else { return Err(format!("{repository}: a pin of an image this repository builds").into()) };
     Reference::try_new(reference)?;
-    assert_eq!((reference.split_once(':').map(|(name, _)| name), major(member)?.get()), (Some(repository), want), "{repository}: {reference}");
+    assert_eq!((reference.split_once(':').map(|(name, _)| name), major(member).get()), (Some(repository), want), "{repository}: {reference}");
     Ok(())
 }
 
 #[test]
 fn postgresql_runs_this_repositorys_image_for_both_architectures_by_each_digest() -> Result<(), Box<dyn Error>> {
-    let Pin::Built(Built { repositories, base, epoch: _, platforms, dockerfile }) = pin(Member::Postgres)? else { return Err("PostgreSQL's pin names its project's image".into()) };
+    let Pin::Built(Built { repositories, base, epoch: _, platforms, dockerfile }) = pin(Member::Postgres) else { return Err("PostgreSQL's pin names its project's image".into()) };
     let digested = |digest: &str| digest.strip_prefix("sha256:").is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()));
     let shapes = platforms.iter().map(|(platform, Digests { manifest, config })| (*platform, digested(manifest), digested(config), manifest != config)).collect::<Vec<_>>();
-    assert_eq!(repositories, nev!["ghcr.io/bsamiee/zirbana-postgres:19", "docker.io/bsamiee/zirbana-postgres:19"], "GHCR, then Docker Hub");
-    assert_eq!(major(Member::Postgres)?.get(), 19, "the major its tag names");
+    assert_eq!(repositories.as_ref(), ["ghcr.io/bsamiee/zirbana-postgres:19", "docker.io/bsamiee/zirbana-postgres:19"], "GHCR, then Docker Hub");
+    assert_eq!(major(Member::Postgres).get(), 19, "the major its tag names");
     assert_eq!(shapes, [("linux/amd64", true, true, true), ("linux/arm64", true, true, true)], "both architectures, each by two digests that differ");
     let library = "public.ecr.aws/docker/library/postgres:19@";
     assert!(base.starts_with(library) && digested(base.trim_start_matches(library)), "built on the `19` tag by digest from ECR Public: {base}");

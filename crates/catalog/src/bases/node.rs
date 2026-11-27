@@ -1,9 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use nodejs_semver::{Range, Version};
-use serde::Deserialize;
+use nodejs_semver::{Range, SemverError, Version, VersionParts};
+use serde::de::{DeserializeOwned, Error as _, IgnoredAny, Unexpected};
+use serde::{Deserialize, Deserializer};
 
 use super::closure::{Closure, ClosureError, Images, inside, joined, present, reached, rooted};
+
+// --- [MODELS] --------------------------------------------------------------------------
 
 #[derive(Deserialize)]
 struct Lock {
@@ -11,14 +14,11 @@ struct Lock {
     importers: BTreeMap<String, Importer>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 struct Importer {
-    #[serde(default)]
     dependencies: BTreeMap<String, Resolved>,
-    #[serde(default)]
     dev_dependencies: BTreeMap<String, Resolved>,
-    #[serde(default)]
     optional_dependencies: BTreeMap<String, Resolved>,
 }
 
@@ -28,9 +28,11 @@ struct Resolved {
 }
 
 #[derive(Deserialize)]
-struct Stated {
+#[serde(rename_all = "camelCase")]
+struct Manifest<M> {
     #[serde(default)]
     engines: Engines,
+    package_manager: Option<M>,
 }
 
 #[derive(Default, Deserialize)]
@@ -38,31 +40,43 @@ struct Engines {
     node: Option<Range>,
 }
 
+struct Pnpm(Version);
+
+impl<'de> Deserialize<'de> for Pnpm {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where D: Deserializer<'de> {
+        let stated = String::deserialize(deserializer)?;
+        match stated.strip_prefix("pnpm@").map(Version::parse) {
+            Some(Ok(version)) => {
+                let VersionParts { major, minor, patch, pre_release, build: _ } = version.into_parts();
+                Ok(Self(Version::new(major, minor, patch, pre_release, Vec::new())))
+            }
+            Some(Err(SemverError)) | None => Err(D::Error::invalid_value(Unexpected::Str(&stated), &"`pnpm@` and an exact version")),
+        }
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 pub(super) fn read(folder: &str, snapshot: &BTreeMap<String, Vec<u8>>) -> Result<Closure, ClosureError> {
-    const PINS: [Images; 3] = [
-        Images {
-            version: [26, 13, 1],
-            build: "public.ecr.aws/docker/library/node:26.13.1-slim@sha256:abe7e5a82b61a8ef67b315b85497c9e65173387ccf2f4a029248184b8e020be5",
-            run: "public.ecr.aws/docker/library/node:26.13.1-slim@sha256:abe7e5a82b61a8ef67b315b85497c9e65173387ccf2f4a029248184b8e020be5",
-            manager: Some("12.23.0"),
-        },
-        Images {
-            version: [24, 22, 3],
-            build: "public.ecr.aws/docker/library/node:24.22.3-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530",
-            run: "public.ecr.aws/docker/library/node:24.22.3-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530",
-            manager: Some("12.23.0"),
-        },
-        Images {
-            version: [22, 23, 5],
-            build: "public.ecr.aws/docker/library/node:22.23.5-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb",
-            run: "public.ecr.aws/docker/library/node:22.23.5-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb",
-            manager: Some("12.23.0"),
-        },
+    const NODE: [([u64; 3], &str); 3] = [
+        ([26, 13, 1], "public.ecr.aws/docker/library/node:26.13.1-slim@sha256:abe7e5a82b61a8ef67b315b85497c9e65173387ccf2f4a029248184b8e020be5"),
+        ([24, 22, 3], "public.ecr.aws/docker/library/node:24.22.3-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530"),
+        ([22, 23, 5], "public.ecr.aws/docker/library/node:22.23.5-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb"),
     ];
-    const PNPM: [&str; 9] = ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", ".npmrc", ".pnpmfile.cjs", ".pnpmfile.mjs", "patches", "tsconfig.json", "tsconfig.base.json"];
+    const PNPM: (u64, u64, u64) = (12, 23, 0);
+    const FILES: [&str; 9] = ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", ".npmrc", ".pnpmfile.cjs", ".pnpmfile.mjs", "patches", "tsconfig.json", "tsconfig.base.json"];
+    fn manifest<M>(path: String, snapshot: &BTreeMap<String, Vec<u8>>) -> Result<Option<(String, Manifest<M>)>, ClosureError>
+    where M: DeserializeOwned {
+        match snapshot.get(&path).map(|bytes| serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(bytes))) {
+            Some(Ok(manifest)) => Ok(Some((path, manifest))),
+            Some(Err(source)) => Err(ClosureError::Json { path, source }),
+            None => Ok(None),
+        }
+    }
     let (root, folder) = rooted(folder, "pnpm-lock.yaml", snapshot)?;
-    let path = inside(&root, "pnpm-lock.yaml");
-    let documents = serde_saphyr::from_slice_multiple::<Lock>(&snapshot[&path]).map_err(|source| ClosureError::Yaml { path, source: Box::new(source) })?;
+    let lockfile = inside(&root, "pnpm-lock.yaml");
+    let documents = serde_saphyr::from_slice_multiple::<Lock>(&snapshot[&lockfile]).map_err(|source| ClosureError::Yaml { path: lockfile, source: Box::new(source) })?;
     let mut edges = BTreeMap::<String, BTreeSet<String>>::new();
     for (importer, Importer { dependencies, dev_dependencies, optional_dependencies }) in documents.into_iter().flat_map(|lock| lock.importers) {
         let at = joined(&root, &importer)?;
@@ -71,19 +85,24 @@ pub(super) fn read(folder: &str, snapshot: &BTreeMap<String, Vec<u8>>) -> Result
         edges.entry(at).or_default().extend(links);
     }
     edges.contains_key(&folder).then_some(()).ok_or_else(|| ClosureError::Unlisted { folder: folder.clone(), root: root.clone() })?;
-    let engines = |manifest: String| match snapshot.get(&manifest).map(|bytes| serde_path_to_error::deserialize::<_, Stated>(&mut serde_json::Deserializer::from_slice(bytes))) {
-        Some(Ok(Stated { engines: Engines { node } })) => Ok(node.map(|range| (manifest, range))),
-        Some(Err(source)) => Err(ClosureError::Json { path: manifest, source }),
-        None => Ok(None),
+    let own = manifest::<IgnoredAny>(inside(&folder, "package.json"), snapshot)?;
+    let (stated, manager) = match manifest::<Pnpm>(inside(&root, "package.json"), snapshot)? {
+        Some((path, Manifest { engines: Engines { node }, package_manager })) => (node.map(|range| (path, range)), package_manager),
+        None => (None, None),
     };
-    let stated = [inside(&folder, "package.json"), inside(&root, "package.json")].into_iter().map(engines).find_map(Result::transpose).transpose()?;
-    let [newest, ..] = PINS;
-    let admits = |range: &Range, Images { version: [major, minor, patch], build: _, run: _, manager: _ }: &Images| range.satisfies(&Version::new(*major, *minor, *patch, Vec::new(), Vec::new()));
-    let images = match stated {
-        Some((manifest, range)) => PINS.into_iter().filter(|pin| admits(&range, pin)).max_by_key(|pin| pin.version).ok_or(ClosureError::Unpinned { path: manifest, range })?,
+    let stated = own.and_then(|(path, Manifest { engines: Engines { node }, package_manager: _ })| node.map(|range| (path, range))).or(stated);
+    let [newest, ..] = NODE;
+    let (version, image) = match stated {
+        Some((path, range)) => NODE
+            .into_iter()
+            .filter(|([major, minor, patch], _)| range.satisfies(&Version::from((*major, *minor, *patch))))
+            .max_by_key(|(version, _)| *version)
+            .ok_or(ClosureError::Unpinned { path, range })?,
         None => newest,
     };
+    let manager = manager.map_or_else(|| Version::from(PNPM), |Pnpm(named)| named);
+    let images = Images { version, build: image, run: image, manager: Some(manager) };
     let manifests = edges.keys().filter(|member| **member != root).map(|member| inside(member, "package.json")).collect();
-    let (files, sources) = (present(&root, &PNPM, snapshot), reached(folder, &edges));
+    let (files, sources) = (present(&root, &FILES, snapshot), reached(folder, &edges));
     Ok(Closure { root, files, manifests, sources, stubs: BTreeSet::new(), images })
 }

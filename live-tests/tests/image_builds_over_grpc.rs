@@ -16,7 +16,7 @@ use rstest::rstest;
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::{TcpListener, TcpStream};
-use zirbana_catalog::{Base, Build, bases, dockerfile};
+use zirbana_catalog::{Base, Build, Dockerfile, dockerfile};
 use zirbana_drivers::docker::solve::{App, built, solved};
 use zirbana_drivers::docker::{Docker, DriverError, daemon, dialed, reached};
 use zirbana_drivers::git::{Served, Snapshot, served, snapshot};
@@ -43,7 +43,7 @@ async fn committed() -> Result<(TempDir, Snapshot), Trial> {
 
 async fn filed(taken: &Snapshot, name: &str) -> Result<String, Trial> {
     let files = Build::Files { folder: "./apps/docs/public" };
-    let (dockerfile, bases, held) = (dockerfile(&files), bases(&files), served(&taken.repository).await?);
+    let (Dockerfile { text: dockerfile, bases }, held) = (dockerfile(&files)?, served(&taken.repository).await?);
     let docker = reached(&socket().await?)?;
     let platform = daemon(&docker).await?.platform;
     let app = App { dockerfile: &dockerfile, bases: &bases, platform: &platform, snapshot: taken, served: &held, env: &BTreeMap::new(), rebuild: "0", name };
@@ -115,7 +115,7 @@ async fn an_app_builds_on_a_machine_s_docker_from_this_computer_s_snapshot_throu
     let (tag, wanted) = crate::bases_build_an_app::served(&docker, "node", NODE, async |snapshot| {
         let base = Base::Node(package("./apps/portfolio"));
         let read = read(&docker, &base, snapshot).await?;
-        Ok(generated(&Build::Base { base: &base, closure: &read, file: ("apps/portfolio/zirbana/resources.js", "const proof = 1;\n"), served: None }, paths(&read)))
+        generated(&Build::Base { base: &base, closure: &read, file: ("apps/portfolio/zirbana/resources.js", "const proof = 1;\n"), served: None }, paths(&read))
     })
     .await?;
     let ran = async {
@@ -207,7 +207,7 @@ async fn a_second_fetch_through_the_forward_after_one_changed_file_is_small() ->
     });
     let counted = Served { port, path: ".git".to_owned(), accepting };
     let files = Build::Files { folder: "./apps/docs/public" };
-    let (dockerfile, bases, platform) = (dockerfile(&files), bases(&files), daemon(&docker).await?.platform);
+    let (Dockerfile { text: dockerfile, bases }, platform) = (dockerfile(&files)?, daemon(&docker).await?.platform);
     let measured = async |name: &str| {
         let taken = snapshot(home.path().to_owned(), Vec::new()).await?;
         let app = App { dockerfile: &dockerfile, bases: &bases, platform: &platform, snapshot: &taken, served: &counted, env: &BTreeMap::new(), rebuild: "0", name };

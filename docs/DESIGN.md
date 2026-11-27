@@ -1263,7 +1263,7 @@ Extensions act at levels Pigsty keeps apart:
 - Install: the member's image holds every extension an instance can use, and no instance installs a list of its own
 - Preload: each instance preloads the libraries of its server's start, and a changed preload takes effect at a restart
 - Create: each database creates the extensions its request lists, from those the image holds
-- Request that lists an extension the image lacks, or lists one name twice, is refused at planning by name
+- Request that lists an extension the image lacks is refused at planning by name, and one that lists a name twice is refused at decode
 - Database keeps every extension it created, and one leaving its request is never dropped
 
 Image holds, beside the server's own contrib extensions:
@@ -1614,7 +1614,7 @@ SeaweedFS 4.55 runs its image's `server` command with these flags:
 |  [06]   | `-s3.autoCreateBucket=false`        | A bucket exists only where a share creates it                                                 |
 |  [07]   | `-s3.iam.readOnly=false`            | The S3 port takes IAM writes only under it                                                    |
 |  [08]   | `-s3.allowedOrigins=`               | A bucket answers a browser's preflight by its own `cors` rule alone                           |
-|  [09]   | `-metricsPort`                      | The machine's Collector scrapes it, and it publishes no host port                             |
+|  [09]   | `-metricsPort=9327`                 | The machine's Collector scrapes it, and it publishes no host port                             |
 
 - SeaweedFS reads a bucket's CORS rule first and falls back to the server's, whose `*` answered every origin's preflight with credentials allowed
 - An empty `-s3.allowedOrigins` refuses a preflight on a bucket with no rule with 403, while a bucket's own rule still serves its origin
@@ -4076,7 +4076,7 @@ How each base installs, packages, and runs, by its package manager's published r
 | [INDEX] | [BASE]   | [INSTALL]                                                | [PACKAGE]                                 | [RUN_IMAGE]         |
 | :-----: | :------- | :------------------------------------------------------- | :---------------------------------------- | :------------------ |
 |  [01]   | `node`   | `pnpm fetch`, `pnpm install --offline --frozen-lockfile` | `pnpm --filter ./<app> --prod deploy`     | Node slim, as built |
-|  [02]   | `python` | `uv sync --frozen --no-install-workspace`                | `uv sync --locked --no-editable --no-dev` | Debian slim         |
+|  [02]   | `python` | `uv sync --frozen --no-install-local`                    | `uv sync --locked --no-editable --no-dev` | Debian slim         |
 |  [03]   | `dotnet` | `dotnet restore -a $TARGETARCH`                          | Self-contained publish output             | .NET `runtime-deps` |
 |  [04]   | `rust`   | None, Cargo fetches in its build                         | Cargo's binary in `/usr/local/bin`        | Debian slim         |
 
@@ -4192,13 +4192,14 @@ Root files and closures per base:
 |  [04]   | `rust`   | `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/config.toml`      | Path dependencies, members of `Cargo.lock`  |
 
 - Node's root files include `.pnpmfile.cjs`, `.pnpmfile.mjs`, `tsconfig.json`, and `tsconfig.base.json`
-- Rust's root files include `rust-toolchain` and `.cargo/config`
+- Rust's root files include `rust-toolchain` and `.cargo/config`, read in the workspace root and every folder above it, as Cargo and rustup read them
+- pnpm's version is the one the workspace root's `packageManager` names, and uv reads the nearest `.python-version` or `.python-versions` from the app up to its root
 - .NET's root files are those of each project folder of the closure and every folder above it, and each MSBuild file a project imports
 - pnpm and Cargo closures are read from the snapshot's manifests and lockfile, where they are stated literally, and no program runs
 - uv and .NET closures are exact only as their own tool evaluates them, so the engine runs that tool in a container of that base's build image
-- uv runs `uv export --package <app> --only-emit-local`, and again with `--all-packages` for every manifest
+- uv runs `uv workspace list --paths` for every member, virtual ones among them, then `uv export --package <app> --only-emit-local`
 - .NET runs `dotnet msbuild` with `-target:GenerateRestoreGraphFile` for project references, then `-preprocess` for imported files
-- That container holds the snapshot's manifests and root files alone, its reading kept under their tree ids, rerun only when one changes
+- That container holds the snapshot's manifests and root files alone, its reading kept under a hash of its image, command, and files' bytes
 - No tool of an app is needed on the deploying computer or on a CI runner, which hold Docker and Git alone
 - One reading per base serves every computer, so a laptop and CI name the same paths
 - A Cargo member outside the closure takes an empty file at each target its manifest infers, so Cargo loads the workspace without its source
@@ -4213,7 +4214,8 @@ A generated Dockerfile opens with a `src` stage that adds the snapshot by Git, a
 - For a default build the closure chooses the `COPY --from=src` lines, so an unrelated change keeps an app's layers
 - One manifest line exists per member of the workspace, and one source line per workspace package of the closure
 - Where an app states `build`, one line copies the whole `src` stage after the install, and its command stands where the default build does
-- The file an app reads its resources through is written by a heredoc, since Git ignores it and no snapshot holds it
+- The file an app reads its resources through is written by a `RUN install` heredoc, since Git ignores it and no snapshot holds it
+- Each path a line names is quoted for its shell or written in a `COPY`'s JSON form, so a folder holding a space builds
 - That heredoc's delimiter is `ZIRBANA` with underscores, longer than any line of the file that could close it
 
 Form of a generated Dockerfile for `node('./apps/portfolio')`, whose exact text is the engine's:
@@ -4224,7 +4226,7 @@ ARG SOURCE
 ADD ${SOURCE} /
 FROM <node-image>@sha256:<pin> AS build
 RUN npm install --global pnpm@<version>
-WORKDIR /repo
+WORKDIR /repo/<root>
 COPY --from=src ["package.json", "/repo/package.json"]
 COPY --from=src ["pnpm-lock.yaml", "/repo/pnpm-lock.yaml"]
 COPY --from=src ["pnpm-workspace.yaml", "/repo/pnpm-workspace.yaml"]
@@ -4234,14 +4236,14 @@ COPY --from=src ["packages/<package>/package.json", "/repo/packages/<package>/pa
 RUN --mount=type=cache,target=/store pnpm install --offline --frozen-lockfile --store-dir /store
 COPY --from=src ["apps/portfolio", "/repo/apps/portfolio"]
 COPY --from=src ["packages/<package>", "/repo/packages/<package>"]
-COPY <<'ZIRBANA' /repo/apps/portfolio/<resources-file>
+RUN install -D -m 0644 /dev/stdin /repo/apps/portfolio/<resources-file> <<'ZIRBANA'
 <resources>
 ZIRBANA
 RUN pnpm --filter ./apps/portfolio run --if-present build
-RUN pnpm --filter ./apps/portfolio --prod deploy /out
+RUN --mount=type=cache,target=/store pnpm --filter ./apps/portfolio --prod deploy /out --offline --store-dir /store
 FROM <node-image>@sha256:<pin>
 WORKDIR /app
-COPY --from=build /out .
+COPY --from=build ["/out", "."]
 ```
 
 ### [23.5]-[SOLVE]

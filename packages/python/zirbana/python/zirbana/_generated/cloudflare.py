@@ -23,13 +23,13 @@ def r2(bucket: str, /) -> _generated.BucketCloudflareR2:
     """A bucket of Cloudflare R2.
 
     Args:
-        bucket: Name of the bucket.
+        bucket: Name of the bucket: 3 to 63 lowercase letters, digits, and hyphens, with no hyphen at either end, unique within its account.
     """
 def r2(bucket: str | None = None, /) -> Literal["cloudflare.r2"] | _generated.BucketCloudflareR2:
     """A bucket of Cloudflare R2.
 
     Args:
-        bucket: Name of the bucket.
+        bucket: Name of the bucket: 3 to 63 lowercase letters, digits, and hyphens, with no hyphen at either end, unique within its account.
     """
     return _kernel.written("cloudflare.r2" if bucket is None else {"cloudflare.r2": {"bucket": bucket}})
 

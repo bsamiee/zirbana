@@ -162,7 +162,7 @@ fn spelling_its_member_takes_is_kept(#[case] name: &str, #[case] needs: &str, #[
 
 #[test]
 fn database_creating_every_extension_the_members_image_holds_is_kept() -> Result<(), Box<dyn Error>> {
-    let listed = include_str!("../../crates/catalog/src/postgres.extensions").lines().collect::<BTreeSet<_>>();
+    let listed = zirbana_catalog::EXTENSIONS.iter().copied().collect::<BTreeSet<_>>();
     assert_eq!((listed.len(), listed.contains("pgmq"), listed.contains("pg_partman")), (54, false, true), "54 names, pgmq gone and pg_partman kept");
     let text = document(&[app("portfolio", &format!(r#"{{"db":{{"postgres":{{"extensions":{}}}}}}}"#, serde_json::to_string(&listed)?))]);
     let created = planned(&text, Os::Linux)?.map(|Resources { containers: _, daemons: _, instances }| {

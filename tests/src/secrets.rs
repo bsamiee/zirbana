@@ -113,21 +113,20 @@ const BARE: &str = r#"{"DOPPLER_CONFIG":"production","DOPPLER_ENVIRONMENT":"prod
     ]
 )]
 #[case::every_vendor_with_nothing_held(VENDORS, BARE, &[
-    "`zone:example.com` names credential `CLOUDFLARE_API_TOKEN`, or `CLOUDFLARE_API_KEY` with `CLOUDFLARE_EMAIL`, or `CLOUDFLARE_API_USER_SERVICE_KEY`",
+    "`zone:example.com` names credential `CLOUDFLARE_API_TOKEN`",
     "the backend names credential `TAILSCALE_API_KEY`, or `TAILSCALE_OAUTH_CLIENT_ID` with `TAILSCALE_OAUTH_CLIENT_SECRET`",
     "the backend names secret `ZIRBANA_ROOT_KEY`",
-    "the backend names secret `CLOUDFLARE_API_TOKEN`",
     "`machine:web` names credential `DIGITALOCEAN_TOKEN`, or `DIGITALOCEAN_ACCESS_TOKEN`",
     "`environment:production` names credential `B2_APPLICATION_KEY_ID` with `B2_APPLICATION_KEY`",
 ])]
-#[case::every_vendor_by_its_second_set(
+#[case::cloudflare_global_key_with_its_email_is_no_credential(
     VENDORS,
     concat!(
         r#"{"B2_APPLICATION_KEY":"K005key","B2_APPLICATION_KEY_ID":"005id","CLOUDFLARE_API_KEY":"key","CLOUDFLARE_EMAIL":"ops@example.com","#,
         r#""DIGITALOCEAN_ACCESS_TOKEN":"dop_v1_x","#,
         r#""TAILSCALE_OAUTH_CLIENT_ID":"id","TAILSCALE_OAUTH_CLIENT_SECRET":"tskey-client-x","ZIRBANA_ROOT_KEY":"AGE-SECRET-KEY-1TRIAL"}"#
     ),
-    &["the backend names secret `CLOUDFLARE_API_TOKEN`"]
+    &["`zone:example.com` names credential `CLOUDFLARE_API_TOKEN`"]
 )]
 #[case::sets_each_short_of_one(
     VENDORS,
@@ -136,15 +135,14 @@ const BARE: &str = r#"{"DOPPLER_CONFIG":"production","DOPPLER_ENVIRONMENT":"prod
         r#""TAILSCALE_OAUTH_CLIENT_ID":"id","ZIRBANA_ROOT_KEY":"AGE-SECRET-KEY-1TRIAL"}"#
     ),
     &[
-        "`zone:example.com` names credential `CLOUDFLARE_API_TOKEN`, or `CLOUDFLARE_API_KEY` with `CLOUDFLARE_EMAIL`, or `CLOUDFLARE_API_USER_SERVICE_KEY`",
+        "`zone:example.com` names credential `CLOUDFLARE_API_TOKEN`",
         "the backend names credential `TAILSCALE_API_KEY`, or `TAILSCALE_OAUTH_CLIENT_ID` with `TAILSCALE_OAUTH_CLIENT_SECRET`",
-        "the backend names secret `CLOUDFLARE_API_TOKEN`",
     ]
 )]
 #[case::a_form_an_instance_takes(
     &formed(r#"{ "files": { "bucket": {} } }"#),
     r#"{"B2_APPLICATION_KEY":"K005key","B2_APPLICATION_KEY_ID":"005id","TAILSCALE_API_KEY":"tskey-api-x","ZIRBANA_MACHINE_WEB_KEY":"key","ZIRBANA_ROOT_KEY":"AGE-SECRET-KEY-1TRIAL"}"#,
-    &["`environment:production` names credential `CLOUDFLARE_API_TOKEN`, or `CLOUDFLARE_API_KEY` with `CLOUDFLARE_EMAIL`, or `CLOUDFLARE_API_USER_SERVICE_KEY`"]
+    &["`environment:production` names credential `CLOUDFLARE_API_TOKEN`"]
 )]
 #[case::a_form_no_instance_takes(
     &formed("{}"),

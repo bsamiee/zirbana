@@ -67,7 +67,7 @@ fn refused_of(category: Category, member: Member, instance: &str, containers: &[
     match part(&Project { name: &project(&Name::try_new("tools")?), session: &project(&Name::try_new("tools")?) }, &instance, &image(member, &amd64())?, machine, &ports, containers, Os::Linux) {
         Ok(Machine { server: _, pooler: _ }) => Ok(None),
         Err(PartError::Refused(refused)) => Ok(Some(refused)),
-        Err(failed @ (PartError::Unported { container: _, port: _ } | PartError::Unbuilt { platform: _ } | PartError::Pin(_) | PartError::Hash(_))) => Err(failed.into()),
+        Err(failed @ (PartError::Unported { container: _, port: _ } | PartError::Unbuilt { platform: _ } | PartError::Hash(_))) => Err(failed.into()),
     }
 }
 
@@ -121,7 +121,7 @@ fn aliased(alias: &str) -> NetworkingConfig {
     NetworkingConfig { endpoints_config: Some(HashMap::from([("zirbana.tools.local".to_owned(), endpoint)])) }
 }
 
-fn digest(pin: &str) -> &str { pin.rsplit_once('@').map_or(pin, |(_, digest)| digest) }
+fn digest(pin: &str) -> &str { zirbana_catalog::digest(pin).unwrap_or(pin) }
 
 fn holding(wanted: &Wanted) -> ContainerInspectResponse {
     ContainerInspectResponse {
@@ -252,18 +252,19 @@ fn valkey_cache_reaches_docker_with_its_acl_file_and_its_kept_port() -> Result<(
 #[test]
 fn seaweedfs_reaches_docker_with_its_keys_and_takes_the_helper_its_image_holds_no_client_for() -> Result<(), Failure> {
     const SEAWEEDFS: &str = "ghcr.io/chrislusf/seaweedfs:4.55@sha256:7ca46aeae2f223b37e5d91593c17ab37738eec6df6ab69b48a0487f7643342b9";
-    let hash = "2975a539c54a7649d96006bfdde0a6086d19c9741ce9999f452765cd97783d57";
+    let hash = "31a29094f0c87f582515f66b71dab8f6ccf2ad674bb5bd8331f705a1a73e5adb";
     let cmd = [
         "server",
+        "-s3",
         "-ip=127.0.0.1",
         "-ip.bind=0.0.0.0",
-        "-s3",
+        "-s3.port=8333",
         "-volume.preStopSeconds=1",
         "-master.telemetry=false",
         "-s3.autoCreateBucket=false",
         "-s3.iam.readOnly=false",
         "-s3.allowedOrigins=",
-        "-s3.port=8333",
+        "-metricsPort=9327",
     ];
     let env = [format!("AWS_ACCESS_KEY_ID={ACCESS_KEY_ID}"), format!("AWS_SECRET_ACCESS_KEY={SECRET_ACCESS_KEY}"), format!("WEED_S3_SSE_KEK={KEY_ENCRYPTION_KEY}")];
     let body = ContainerCreateBody {

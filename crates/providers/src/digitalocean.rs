@@ -1,19 +1,24 @@
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::Deserialize;
 
+// --- [CONSTANTS] -----------------------------------------------------------------------
+
 pub const CREDENTIAL: &[&[&str]] = &[&["DIGITALOCEAN_TOKEN"], &["DIGITALOCEAN_ACCESS_TOKEN"]];
 
+// --- [MODELS] --------------------------------------------------------------------------
+
 #[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
-#[schemars(description = "A server DigitalOcean rents, a Droplet, by its plan and its region.\n\nEach is a known name of DigitalOcean's lists or \
-    any text, held as written for DigitalOcean to refuse at planning.")]
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "DigitaloceanServer")]
+#[schemars(description = "A Droplet DigitalOcean rents by its size and region, each a known name of DigitalOcean's lists or any text, \
+    held as written for DigitalOcean to refuse at planning.")]
 pub struct Server {
-    #[schemars(description = "Plan of the server, DigitalOcean's size.")]
     #[schemars(schema_with = "sizes")]
+    #[schemars(description = "Size of the Droplet, its plan, whose memory and CPUs less the machine's baseline are what placement fills, \
+        every size x86-64.")]
     pub size: String,
-    #[schemars(description = "Region of the server, which DigitalOcean picks where it is left out.")]
     #[schemars(default, schema_with = "regions")]
+    #[schemars(description = "Region of the Droplet, its machine's location, which DigitalOcean picks where it is left out.")]
     pub region: Option<String>,
 }
 

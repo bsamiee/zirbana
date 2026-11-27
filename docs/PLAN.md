@@ -300,41 +300,31 @@ Open work in built code that no owed slice holds: faults, untested behavior, unt
 
 ### [03.2]-[PROVIDERS]
 
-- `CREDENTIAL` in `crates/providers/src/cloudflare.rs` accepts a global key with its email or a user service key, from which no R2 key derives
-  - `r2` in `crates/store/src/bucket.rs` derives its S3 key from an API token alone, so a plan with such a set never reaches its store
-  - Fix: `CREDENTIAL` is `CLOUDFLARE_API_TOKEN` alone, and the Cloudflare rows of `tests/src/secrets.rs` change with it
 - `SIZES` in `crates/providers/src/digitalocean.rs` came from the public slug page `slugs.do-api.dev`, not from DigitalOcean's API
   - The list leaves out 14 GPU sizes that name no regions; once a DigitalOcean token exists, read `GET /v2/sizes?per_page=200` and rewrite it
 
 ### [03.3]-[CATALOG]
 
-- `extensions: Vec<String>` in `crates/catalog/src/relational_database/postgres.rs` accepts a name listed twice, which the design refuses
-- `Built.dockerfile` in `crates/catalog/src/lib.rs` takes `#[serde(skip, default = "postgres_dockerfile")]`, PostgreSQL's file, for any built member
-  - Fix: the PostgreSQL module fills the field, or `Pin::Built` holds the decoded pin apart from its member's Dockerfile
-- `major` in `crates/catalog/src/lib.rs` turns the catalog's own pin failure, `MajorError`, into a writer's `By::Catalog` refusal at resolution
+- `closure` of `crates/catalog/src/bases/closure.rs` gives the key of a reading (`reading`), and no driver keeps readings under it yet
+  - A driver keeps each at `<engine folder>/readings/<key>` inside the `run` it passes to `closure`, a miss on not-found
+- `seaweedfs_reaches_docker` of `tests/src/parts.rs` holds a config hash copied from the code's output, where a hash worked by hand would hold it
+- `crates/catalog/src/bases/python.rs` refuses a virtual uv project, one with no `[build-system]`, which `uv init --app` writes
+  - Building it takes its folder in the closure's sources, a run-stage copy of that folder, `WORKDIR` there, and a process command the consumer states
+- pnpm 12 also reads `devEngines.packageManager`, which the design decides nothing for: a root stating only that gets the pinned pnpm
+- Injected workspace dependencies of pnpm are recorded as `file:`, so a closure may miss them; one pnpm run settles it
+- `HttpPath` has no constructor a constant can use, so SeaweedFS's `/healthz` is built at run time under one `expect`
+- `SIZES` of `crates/providers/src/digitalocean.rs` holds names alone: memory, CPUs, and disk per size need one `GET /v2/sizes` with an API token
 - `Machine { server, pooler }` in `crates/catalog/src/lib.rs` builds PostgreSQL's two containers into the member interface
   - `Steps::pooled` and `<instance>-pgbouncer` in `crates/planner/src/docker.rs` follow it
   - A second member of several units (`pgbouncer_exporter`, Valkey Sentinel) then edits engine code where a member's data is enough
-- `crates/catalog/src`: PostgreSQL's files and items sit at the crate root (`postgres.*`, `creatable`, `MAX_IDENTIFIER_LENGTH`)
-  - Fix: into `relational_database/`, `seaweedfs.pin` and `rustfs.pin` into `object_storage/`, and `traefik.pin` into a `reverse_proxy/`
-- `include_str!` reads six member pins (`crates/catalog/src/*.pin`) and `crates/planner/src/probe.pin`, where every other pin is a typed constant
-  - Fix: each becomes a typed constant of the member or probe module that reads it
 - `crates/catalog/src/zitadel.pin` pins Zitadel's server alone; the login UI's image has no pin, needed before phase [I] slice I7
-- `folder_or_structure` in `crates/catalog/src/relational_database/postgres.rs` omits `{"type":"null"}`, though decode takes a null
 - `closure` in `crates/catalog/src/bases/closure.rs` reads a base's closure on every build, with no cache under its manifests' tree ids
   - `docs/ARCHITECTURE.md` and `docs/DESIGN.md` state that cache
-- `rolled` in `crates/catalog/src/bases/dotnet.rs` takes the newest pinned SDK under `rollForward: patch`
-  - `dotnet` uses the stated version where it is present, so a feature band with two pins builds the newer
-- `crates/catalog/src/bases/node.rs`: no case holds pnpm switching itself to the version `packageManager` states, and no bases case runs on a machine
 - `ports` in `crates/catalog/src/lib.rs` publishes RustFS's 9000 alone, and no row of `tests/src/catalog.rs` holds RustFS's port
   - Before RustFS gains a container form, read RustFS's `--console-enable` default to learn whether its console on 9001 needs publishing
 - `crates/catalog/src/key_value/valkey.rs` fixes `--maxmemory 1gb`; the design draws it from the machine's memory under a container limit
-- `crates/catalog/src/object_storage/seaweedfs.rs` holds no `-metricsPort` flag
 - `instance` in `crates/catalog/src/lib.rs` names the derived PostgreSQL instance `postgres`; two decisions and SHAPE say `main` (owner choice still open)
 - The PgBouncer ini in `crates/catalog/src/relational_database/postgres.rs` holds no `[users]` rows and no `max_client_conn`
-- `crates/catalog/src/bases/node.rs`: the pnpm version is a pinned constant, where the design reads it from `packageManager`
-- `crates/catalog/src/bases/recipe.rs`: Rust builds by `cargo install --path`, where the design builds by `cargo build --release --locked`
-- `crates/catalog/src/bases/rust.rs`: Cargo members come from `members` globs of `Cargo.toml`, where the design reads `Cargo.lock`
 
 ### [03.4]-[DOCUMENT]
 
@@ -440,8 +430,6 @@ Open work in built code that no owed slice holds: faults, untested behavior, unt
 - `Plan::Local` in `crates/planner/src/plan.rs` is a struct variant, so `crates/cli/src/commands/apply.rs` holds a dead `else`
 - `start_period` in `crates/planner/src/probe.rs` is built by hand from seconds and nanoseconds
   - Fix: `i64::try_from(within.as_nanos()).unwrap_or(i64::MAX)`
-- `split_once('@')` splits a digest off by hand at five sites; one `split_digest` serves them
-  - `catalog/src/lib.rs` `major`, `drivers/src/docker.rs` twice, `drivers/src/docker/registry.rs`, `planner/src/docker.rs`
 - `"zirbana."` is spelled in `planner/src/tend.rs` and `drivers/src/tend.rs` beside `OWN` of `planner/src/supervisor.rs`
 - `access`, `deadline`, `guest`, and `probe` sit at the `planner` root, apart from `drivers/src/docker/`; fix: move them into `planner/src/docker/`
 - `planner/src/deadline.rs`, `drivers/src/docker/deadline.rs`, and `drivers/src/docker/removal.rs` each hold code one reader calls

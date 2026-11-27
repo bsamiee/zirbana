@@ -7,18 +7,17 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_with::{MapPreventDuplicates, serde_as};
+use shlex::QuoteError;
 use zirbana_types::{Command, Key, Object};
 
-mod closure;
-mod dotnet;
-mod node;
-mod python;
-mod recipe;
-mod rust;
+use self::closure::within;
+use self::recipe::{copied, recipe, repo};
 
-pub use closure::{Closure, ClosureError, Evaluation, Images, closure};
-pub use dotnet::Roll;
-use recipe::{recipe, repo};
+// --- [CONSTANTS] -----------------------------------------------------------------------
+
+const DEBIAN: &str = "public.ecr.aws/docker/library/debian:13.8-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0";
+
+// --- [MODELS] --------------------------------------------------------------------------
 
 #[serde_as]
 #[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -49,7 +48,7 @@ pub struct Package {
     #[schemars(description = "Argument list run after the install at the workspace root, in place of the base's own build.")]
     #[schemars(with = "Option<Vec<String>>", length(min = 1))]
     pub build: Option<Command>,
-    #[schemars(description = "Folders kept between builds.")]
+    #[schemars(description = "Folders kept between builds, each from the repository's root.")]
     #[serde(default)]
     pub cache: Vec<String>,
     #[schemars(description = "Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that \
@@ -70,7 +69,7 @@ pub struct Dotnet {
     #[schemars(description = "Argument list run after the restore, in place of `dotnet publish`.")]
     #[schemars(with = "Option<Vec<String>>", length(min = 1))]
     pub build: Option<Command>,
-    #[schemars(description = "Folders kept between builds.")]
+    #[schemars(description = "Folders kept between builds, each from the repository's root.")]
     #[serde(default)]
     pub cache: Vec<String>,
     #[schemars(description = "Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that \
@@ -93,7 +92,7 @@ pub struct Crate {
     #[schemars(description = "Argument list run after the fetch, in place of building the binary.")]
     #[schemars(with = "Option<Vec<String>>", length(min = 1))]
     pub build: Option<Command>,
-    #[schemars(description = "Folders kept between builds.")]
+    #[schemars(description = "Folders kept between builds, each from the repository's root.")]
     #[serde(default)]
     pub cache: Vec<String>,
     #[schemars(description = "Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that \
@@ -120,68 +119,83 @@ pub enum Build<'build> {
     Files { folder: &'build str },
 }
 
-const FILE_SERVER: &str = "ghcr.io/static-web-server/static-web-server:2.44.3@sha256:ccf2d666ffe5f8ef2ec96bc40f07757605998c04b78f7d8fdb98a584dd4f5717";
-
-#[must_use]
-pub fn bases(image: &Build<'_>) -> BTreeSet<&'static str> {
-    match *image {
-        Build::Files { folder: _ } => BTreeSet::from([FILE_SERVER]),
-        Build::Base { base: _, closure, file: _, served } => BTreeSet::from([closure.images.build, served.map_or(closure.images.run, |_| FILE_SERVER)]),
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dockerfile {
+    pub text: String,
+    pub bases: BTreeSet<&'static str>,
 }
 
-#[must_use]
-pub fn dockerfile(image: &Build<'_>) -> String {
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub fn dockerfile(image: &Build<'_>) -> Result<Dockerfile, QuoteError> {
     const SOURCE: &str = "FROM scratch AS src\nARG SOURCE\nADD ${SOURCE} /";
-    let stated = |path: &str| Path::new(path).components().filter(|part| *part != Component::CurDir).collect::<PathBuf>().display().to_string();
-    let copied = |stage: &str, from: &str, to: &str| format!("COPY --from={stage} [{}, {}]", Value::from(if from.is_empty() { "." } else { from }), Value::from(to));
+    const FILE_SERVER: &str = "ghcr.io/static-web-server/static-web-server:2.44.3@sha256:ccf2d666ffe5f8ef2ec96bc40f07757605998c04b78f7d8fdb98a584dd4f5717";
+    let stated = |path: &Path| path.components().filter(|part| *part != Component::CurDir).collect::<PathBuf>().display().to_string();
     let written = |path: &str, text: &str| {
         let longest = text.lines().filter_map(|line| line.strip_prefix("ZIRBANA")).filter(|rest| rest.bytes().all(|byte| byte == b'_')).map(|rest| rest.len() + 1).max();
         let delimiter = format!("ZIRBANA{}", "_".repeat(longest.unwrap_or(0)));
-        format!("COPY <<'{delimiter}' {path}\n{text}{}{delimiter}", if text.is_empty() || text.ends_with('\n') { "" } else { "\n" })
+        let ending = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
+        shlex::try_quote(path).map(|path| format!("RUN install -D -m 0644 /dev/stdin {path} <<'{delimiter}'\n{text}{ending}{delimiter}"))
+    };
+    let assembled = |stage: Vec<String>, run: &str, last: String| {
+        let lines = iter::once(SOURCE.to_owned()).chain(stage).chain([format!("FROM {run}"), last]).collect::<Vec<_>>();
+        format!("{}\n", lines.join("\n"))
     };
     let (base, closure, (file, text), served) = match *image {
-        Build::Files { folder } => return format!("{SOURCE}\nFROM {FILE_SERVER}\n{}\n", copied("src", &stated(folder), "/public")),
+        Build::Files { folder } => {
+            let text = assembled(Vec::new(), FILE_SERVER, copied("src", &stated(Path::new(folder)), "/public"));
+            return Ok(Dockerfile { text, bases: BTreeSet::from([FILE_SERVER]) });
+        }
         Build::Base { base, closure, file, served } => (base, closure, file, served),
     };
-    let (named, own, cache, env) = match base {
+    let (path, held, own, cache, env) = match base {
         Base::Node(Package { folder, build, cache, env }) | Base::Python(Package { folder, build, cache, env }) | Base::Rust(Crate { folder, bin: _, build, cache, env }) =>
-            (stated(folder), build, cache, env),
-        Base::Dotnet(Dotnet { project, build, cache, env }) => (stated(project), build, cache, env),
+            (Path::new(folder), Path::new(folder), build, cache, env),
+        Base::Dotnet(Dotnet { project, build, cache, env }) => (Path::new(project), Path::new(project).parent().unwrap_or_else(|| Path::new("")), build, cache, env),
     };
-    let images = &closure.images;
-    let app = Path::new(&named).components().skip(Path::new(&closure.root).components().count()).collect::<PathBuf>().display().to_string();
-    let folder = match base {
-        Base::Dotnet(_) => Path::new(&named).parent().unwrap_or_else(|| Path::new("")).display().to_string(),
-        Base::Node(_) | Base::Python(_) | Base::Rust(_) => named,
-    };
-    let workdir = repo(&closure.root);
-    let recipe = recipe(base, images, &folder, &app, &workdir);
-    let listed = |paths: &BTreeSet<String>| paths.iter().map(|path| copied("src", path, &repo(path))).collect::<Vec<_>>();
-    let stubs = closure.stubs.iter().map(|stub| written(&repo(stub), ""));
+    let (images, workdir) = (&closure.images, repo(&closure.root));
+    let recipe = recipe(base, images, &stated(held), &within(&stated(path), &closure.root), &workdir)?;
+    let listed = |paths: &BTreeSet<String>| paths.iter().map(|entry| copied("src", entry, &repo(entry))).collect::<Vec<_>>();
     let sources = if own.is_some() { vec![copied("src", ".", "/repo")] } else { listed(&closure.sources) };
-    let mounts = recipe.mounts.iter().map(|mount| (*mount).to_owned()).chain(cache.iter().map(|cache| repo(&stated(cache))));
-    let mounts = mounts.map(|mount| format!("--mount=type=cache,target={mount}"));
+    let mounts = recipe.mounts.iter().map(|mount| (*mount).to_owned()).chain(cache.iter().map(|cache| repo(&stated(Path::new(cache)))));
+    let mounts = mounts.map(|mount| shlex::try_quote(&mount).map(|mount| format!("--mount=type=cache,target={mount}"))).collect::<Result<Vec<_>, _>>()?;
+    let stubs = closure.stubs.iter().map(|stub| written(&repo(stub), "")).collect::<Result<Vec<_>, _>>()?;
     let command = own.as_ref().map(|own| Value::from(own.iter().map(String::as_str).collect::<Vec<_>>()).to_string()).or(recipe.build);
+    let (run, last) = match served {
+        Some(served) => (FILE_SERVER, copied("build", &stated(Path::new(&format!("{}/{served}", recipe.output))), "/public")),
+        None => (images.run, recipe.run),
+    };
     let stage = iter::once(format!("FROM {}{} AS build", recipe.platform, images.build))
         .chain(recipe.prelude)
         .chain([format!("WORKDIR {workdir}")])
         .chain(listed(&closure.files))
-        .chain(recipe.fetch.map(str::to_owned))
+        .chain(recipe.fetch)
         .chain(listed(&closure.manifests))
         .chain(stubs)
         .chain(recipe.install)
         .chain(sources)
-        .chain([written(&repo(&stated(file)), text)])
+        .chain([written(&repo(&stated(Path::new(file))), text)?])
         .chain(env.keys().map(|name| format!("ARG {name}")))
         .chain(command.map(|command| iter::once("RUN".to_owned()).chain(mounts).chain([command]).collect::<Vec<_>>().join(" ")))
         .chain(recipe.package.filter(|_| served.is_none()));
-    let last = served.map_or_else(|| format!("FROM {}\n{}", images.run, recipe.run), |served| format!("FROM {FILE_SERVER}\n{}", copied("build", &format!("{}/{served}", recipe.output), "/public")));
-    let lines = iter::once(SOURCE.to_owned()).chain(stage).chain([last]).collect::<Vec<_>>();
-    format!("{}\n", lines.join("\n"))
+    Ok(Dockerfile { text: assembled(stage.collect(), run, last), bases: BTreeSet::from([images.build, run]) })
 }
 
 pub fn rebuild(dockerfile: &str, env: &BTreeMap<String, String>, trees: &BTreeMap<String, String>) -> Result<String, serde_json::Error> {
     let hashed = serde_json::json!({ "dockerfile": dockerfile, "env": env, "trees": trees });
     serde_jcs::to_vec(&hashed).map(|bytes| hex::encode(Hash::hash(&bytes)))
 }
+
+// --- [COMPOSITION] ---------------------------------------------------------------------
+
+mod closure;
+mod dotnet;
+mod node;
+mod python;
+mod recipe;
+mod rust;
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub use closure::{Closure, ClosureError, Evaluation, Images, closure, reading};
+pub use dotnet::Roll;

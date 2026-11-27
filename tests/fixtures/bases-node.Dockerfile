@@ -14,11 +14,11 @@ COPY --from=src ["packages/unrelated/package.json", "/repo/packages/unrelated/pa
 RUN --mount=type=cache,target=/store pnpm install --offline --frozen-lockfile --store-dir /store
 COPY --from=src ["apps/portfolio", "/repo/apps/portfolio"]
 COPY --from=src ["packages/ui", "/repo/packages/ui"]
-COPY <<'ZIRBANA' /repo/apps/portfolio/zirbana/resources.ts
+RUN install -D -m 0644 /dev/stdin /repo/apps/portfolio/zirbana/resources.ts <<'ZIRBANA'
 export const resources = (): string => "portfolio";
 ZIRBANA
 RUN pnpm --filter ./apps/portfolio run --if-present build
-RUN pnpm --filter ./apps/portfolio --prod deploy /out
+RUN --mount=type=cache,target=/store pnpm --filter ./apps/portfolio --prod deploy /out --offline --store-dir /store
 FROM public.ecr.aws/docker/library/node:26.13.1-slim@sha256:abe7e5a82b61a8ef67b315b85497c9e65173387ccf2f4a029248184b8e020be5
 WORKDIR /app
-COPY --from=build /out .
+COPY --from=build ["/out", "."]

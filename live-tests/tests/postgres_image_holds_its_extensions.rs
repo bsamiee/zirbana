@@ -14,12 +14,11 @@ use nonempty_collections::{IntoNonEmptyIterator as _, NonEmptyIterator as _};
 use secrecy::{ExposeSecret as _, SecretString};
 use tokio::process::Command;
 use tokio::time::{self, Instant};
-use zirbana_catalog::{Category, Machine, Member, Server, machine};
+use zirbana_catalog::{Category, EXTENSIONS, Machine, Member, Server, machine};
 use zirbana_drivers::docker::{changed, daemon, reached};
 use zirbana_planner::docker::{Change, Wanted, image};
 use zirbana_types::{Generated, Name, Ready};
 
-const EXTENSIONS: &str = include_str!("../../crates/catalog/src/postgres.extensions");
 const PASSWORD: &str = "zirbana\"trial";
 
 async fn ran(docker: &Docker, container: &str, command: &[impl AsRef<str>]) -> Result<(Option<i64>, String), Error> {
@@ -129,25 +128,25 @@ async fn served<T>(case: &str, fronted: bool, run: impl AsyncFnOnce(&Docker, &st
 #[tokio::test]
 async fn the_image_offers_the_extensions_the_catalog_lists() -> Result<(), Error> {
     let offered = served("offered", false, async |docker, server, _| psql(docker, server, "postgres", &["select distinct name from pg_available_extension_versions"]).await).await?;
-    let (offered, listed) = (offered.lines().collect::<BTreeSet<_>>(), EXTENSIONS.lines().collect::<BTreeSet<_>>());
+    let (offered, listed) = (offered.lines().collect::<BTreeSet<_>>(), EXTENSIONS.iter().copied().collect::<BTreeSet<_>>());
     assert_eq!(
         (&offered - &listed, &listed - &offered),
         (BTreeSet::new(), BTreeSet::new()),
-        "the image offers each name `postgres.extensions` lists and no other, read as (offered and unlisted, listed and not offered)"
+        "the image offers each name the catalog lists and no other, read as (offered and unlisted, listed and not offered)"
     );
     Ok(())
 }
 
 #[tokio::test]
 async fn every_listed_extension_is_created_in_one_database() -> Result<(), Error> {
-    let statements = EXTENSIONS.lines().map(|name| format!("create extension if not exists \"{name}\" cascade")).collect::<Vec<_>>();
+    let statements = EXTENSIONS.iter().map(|name| format!("create extension if not exists \"{name}\" cascade")).collect::<Vec<_>>();
     let created = served("created", false, async |docker, server, _| {
         psql(docker, server, "postgres", &["create database extensions"]).await?;
         psql(docker, server, "extensions", &statements.iter().map(String::as_str).collect::<Vec<_>>()).await?;
         psql(docker, server, "extensions", &["select extname from pg_extension"]).await
     })
     .await?;
-    assert_eq!(created.lines().collect::<BTreeSet<_>>(), EXTENSIONS.lines().collect::<BTreeSet<_>>(), "one database holds every extension `postgres.extensions` lists");
+    assert_eq!(created.lines().collect::<BTreeSet<_>>(), EXTENSIONS.iter().copied().collect::<BTreeSet<_>>(), "one database holds every extension the catalog lists");
     Ok(())
 }
 

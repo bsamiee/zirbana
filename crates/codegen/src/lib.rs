@@ -81,7 +81,8 @@ pub(crate) fn valued(need: &Need) -> impl Iterator<Item = Valued<'_>> {
             | Property::Audience
             | Property::ClientId
             | Property::ClientSecret
-            | Property::Callback => Read::Text,
+            | Property::Callback
+            | Property::Scopes => Read::Text,
         };
         Valued { property: *property, variable, read, hidden: secret(*property) }
     })

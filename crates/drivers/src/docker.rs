@@ -179,8 +179,8 @@ pub async fn observed(docker: &Docker, backend: &Name) -> Result<(Vec<ContainerI
 }
 
 pub async fn digest(docker: &Docker, image: &str) -> Result<String, DriverError> {
-    match image.rsplit_once('@') {
-        Some((_, digest)) => Ok(digest.to_owned()),
+    match zirbana_catalog::digest(image) {
+        Some(digest) => Ok(digest.to_owned()),
         None => match docker.inspect_registry_image(image, None).await {
             Ok(inspected) => inspected.descriptor.digest.ok_or_else(|| DriverError::Unanswered { subject: image.to_owned() }),
             Err(Error::DockerResponseServerError { status_code, message }) if outdated(status_code, &message) => Err(DriverError::Outdated { message }),
@@ -280,8 +280,7 @@ pub async fn changed(docker: &Docker, change: Change) -> Result<(), NEVec<Driver
     };
     match change {
         Change::Pull(Image { name, digest, routes }) => {
-            let at =
-                |inspected: ImageInspect| inspected.id.as_ref() == Some(&digest) || inspected.repo_digests.iter().flatten().any(|held| held.rsplit_once('@').is_some_and(|(_, held)| *held == *digest));
+            let at = |inspected: ImageInspect| inspected.id.as_ref() == Some(&digest) || inspected.repo_digests.iter().flatten().any(|held| zirbana_catalog::digest(held) == Some(digest.as_str()));
             let held = async || Ok::<_, DriverError>(gone(docker.inspect_image(&name).await)?.is_some_and(at));
             let brought = async |route: &Route| match route {
                 Route::Registry(reference) => pulled(docker, reference, None).await,

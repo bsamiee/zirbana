@@ -2,25 +2,26 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use zirbana_types::ZoneId;
 
+// --- [CONSTANTS] -----------------------------------------------------------------------
+
 pub const TOKEN: &str = "CLOUDFLARE_API_TOKEN";
 
-pub const CREDENTIAL: &[&[&str]] = &[&[TOKEN], &["CLOUDFLARE_API_KEY", "CLOUDFLARE_EMAIL"], &["CLOUDFLARE_API_USER_SERVICE_KEY"]];
+pub const CREDENTIAL: &[&[&str]] = &[&[TOKEN]];
+
+// --- [MODELS] --------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
-#[schemars(description = "A zone of Cloudflare, by its domain, which Cloudflare refuses at planning where its own grammar does.")]
 #[serde(deny_unknown_fields)]
-#[schemars(rename = "CloudflareZone")]
+#[schemars(rename = "CloudflareZone", description = "A zone of Cloudflare by its domain, in the one account its token reaches, refused at planning where Cloudflare's grammar refuses that domain.")]
 pub struct Zone {
-    #[schemars(description = "Identity of this zone: `zone:` and its domain.")]
-    #[schemars(extend("x-zirbana" = "identity"))]
+    #[schemars(description = "Identity of this zone: `zone:` and its domain.", extend("x-zirbana" = "identity"))]
     pub id: ZoneId,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
-#[schemars(description = "A bucket of R2 a person named, held as written for Cloudflare to refuse.")]
 #[serde(deny_unknown_fields)]
-#[schemars(rename = "CloudflareR2")]
+#[schemars(rename = "CloudflareR2", description = "A bucket of Cloudflare R2 a person named, in the one account its token reaches, held as written for Cloudflare to refuse.")]
 pub struct R2 {
-    #[schemars(description = "Name of the bucket.")]
+    #[schemars(description = "Name of the bucket: 3 to 63 lowercase letters, digits, and hyphens, with no hyphen at either end, unique within its account.")]
     pub bucket: String,
 }

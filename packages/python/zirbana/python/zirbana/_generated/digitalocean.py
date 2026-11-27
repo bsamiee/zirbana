@@ -10,7 +10,7 @@ def server(*, region: Literal["nyc1", "nyc2", "sgp1", "lon1", "nyc3", "ams3", "f
     """A server DigitalOcean rents.
 
     Args:
-        region: Region of the server, which DigitalOcean picks where it is left out.
-        size: Plan of the server, DigitalOcean's size.
+        region: Region of the Droplet, its machine's location, which DigitalOcean picks where it is left out.
+        size: Size of the Droplet, its plan, whose memory and CPUs less the machine's baseline are what placement fills, every size x86-64.
     """
     return _kernel.written({"digitalocean.server": {"region": region, "size": size}})

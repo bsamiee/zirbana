@@ -132,8 +132,7 @@ pub(super) async fn started(docker: &Docker, home: &Path, label: &str, handle: u
             let record = zirbana_store::Instance { secrets: BTreeMap::from([(Generated::Password, server.password.clone())]), ports: server.ports.clone(), shares: BTreeMap::new() };
             let record = shared(&Record { instances: BTreeMap::from([(instance_name.clone(), record)]) }, &instance_name, &[Asked { spelling: &template, holds }], UnwrapErr(SysRng));
             let kept = record.instances.get(&instance_name).ok_or_else(unkept)?;
-            let extensions = asked.extensions.iter().cloned().collect::<BTreeSet<_>>();
-            let wanted = Wanted { owner: &owner, spelling: &template, extensions: &extensions, folder: files.as_ref(), replicas: 1, work: &[], senders: &[] };
+            let wanted = Wanted { owner: &owner, spelling: &template, extensions: &asked.extensions, folder: files.as_ref(), replicas: 1, work: &[], senders: &[] };
             carried(kept, &planned(member, kept, &[wanted]).await?).await?;
             fixed(&address, Fixture::Template { database: &template }).await?;
         }

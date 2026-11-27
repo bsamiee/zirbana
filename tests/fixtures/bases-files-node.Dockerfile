@@ -11,7 +11,7 @@ RUN --mount=type=cache,target=/store pnpm fetch --store-dir /store
 COPY --from=src ["apps/docs/package.json", "/repo/apps/docs/package.json"]
 RUN --mount=type=cache,target=/store pnpm install --offline --frozen-lockfile --store-dir /store
 COPY --from=src ["apps/docs", "/repo/apps/docs"]
-COPY <<'ZIRBANA' /repo/apps/docs/zirbana/resources.ts
+RUN install -D -m 0644 /dev/stdin /repo/apps/docs/zirbana/resources.ts <<'ZIRBANA'
 export const resources = (): string => "docs";
 ZIRBANA
 RUN pnpm --filter ./apps/docs run --if-present build

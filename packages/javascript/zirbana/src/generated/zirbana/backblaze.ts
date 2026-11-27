@@ -8,7 +8,7 @@ export function b2(): "backblaze.b2";
 /**
  * A bucket of Backblaze B2.
  *
- * @param bucket Name of the bucket.
+ * @param bucket Name of the bucket: 6 to 63 lowercase letters, digits, and hyphens, with no hyphen at either end, never starting `b2-`, unique across every account.
  */
 export function b2(bucket: string): {
     readonly "backblaze.b2": BackblazeB2;

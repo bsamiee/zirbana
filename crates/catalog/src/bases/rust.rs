@@ -1,128 +1,69 @@
 use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::path::Path;
 
-use glob::{MatchOptions, Pattern};
-use serde::{Deserialize, de};
+use cargo_util_schemas::lockfile::{TomlLockfile, TomlLockfileDependency, TomlLockfilePackageId};
+use cargo_util_schemas::manifest::{TomlManifest, TomlTarget};
 
-use super::closure::{Closure, ClosureError, Images, inside, joined, present, reached, rooted};
+use super::DEBIAN;
+use super::closure::{Closure, ClosureError, Images, inside, present, reached, rooted};
 
-#[derive(Deserialize)]
-#[serde(rename_all = "kebab-case")]
-struct Manifest {
-    package: Option<de::IgnoredAny>,
-    workspace: Option<Workspace>,
-    #[serde(flatten)]
-    depends: Depends,
-    #[serde(default)]
-    target: BTreeMap<String, Depends>,
-    lib: Option<Target>,
-    #[serde(default)]
-    bin: Vec<Target>,
-    #[serde(default)]
-    example: Vec<Target>,
-    #[serde(default)]
-    test: Vec<Target>,
-    #[serde(default)]
-    bench: Vec<Target>,
-}
-
-#[derive(Deserialize)]
-struct Target {
-    name: Option<String>,
-    path: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct Workspace {
-    #[serde(default)]
-    members: Vec<String>,
-    #[serde(default)]
-    exclude: Vec<String>,
-    #[serde(default)]
-    dependencies: BTreeMap<String, Dependency>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "kebab-case")]
-struct Depends {
-    #[serde(default)]
-    dependencies: BTreeMap<String, Dependency>,
-    #[serde(default)]
-    dev_dependencies: BTreeMap<String, Dependency>,
-    #[serde(default)]
-    build_dependencies: BTreeMap<String, Dependency>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Dependency {
-    Version(#[expect(dead_code, reason = "A version names no folder, and the variant decodes the form alone")] String),
-    Table {
-        path: Option<String>,
-        #[serde(default)]
-        workspace: bool,
-    },
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) fn read(folder: &str, snapshot: &BTreeMap<String, Vec<u8>>) -> Result<Closure, ClosureError> {
     const PIN: Images = Images {
         version: [1, 100, 0],
         build: "public.ecr.aws/docker/library/rust:1.100.0-slim-trixie@sha256:3b199fd6db7d709274df56565b8f4003f9e30d7bfcff9d53148c86053b7855e2",
-        run: "public.ecr.aws/docker/library/debian:13.8-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0",
+        run: DEBIAN,
         manager: None,
     };
-    const CARGO: [&str; 6] = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "rust-toolchain", ".cargo/config.toml", ".cargo/config"];
-    let manifest = |crate_: &str| {
-        let path = inside(crate_, "Cargo.toml");
-        snapshot.get(&path).map(|bytes| toml::from_slice::<Manifest>(bytes).map_err(|source| ClosureError::Toml { path, source }))
-    };
+    const LOCKED: [&str; 2] = ["Cargo.toml", "Cargo.lock"];
+    const ABOVE: [&str; 4] = ["rust-toolchain.toml", "rust-toolchain", ".cargo/config.toml", ".cargo/config"];
     let (root, folder) = rooted(folder, "Cargo.lock", snapshot)?;
-    let listed = inside(&root, "Cargo.toml");
-    let top = manifest(&root).transpose()?;
-    let packaged = top.as_ref().is_some_and(|top| top.package.is_some());
-    let (members, exclude, shared) = top.and_then(|top| top.workspace).map_or_else(Default::default, |Workspace { members, exclude, dependencies }| (members, exclude, dependencies));
-    let patterns = members.iter().map(|member| Pattern::new(&joined(&root, member)?).map_err(|source| ClosureError::Pattern { path: listed.clone(), pattern: member.clone(), source }));
-    let patterns = patterns.collect::<Result<Vec<_>, _>>()?;
-    let excluded = exclude.iter().map(|excluded| joined(&root, excluded)).collect::<Result<Vec<_>, _>>()?;
-    let options = MatchOptions { require_literal_separator: true, ..MatchOptions::new() };
-    let globbed = snapshot.keys().filter_map(|key| key.strip_suffix("/Cargo.toml")).filter(|crate_| patterns.iter().any(|pattern| pattern.matches_with(crate_, options)));
-    let kept = globbed.filter(|crate_| !excluded.iter().any(|excluded| Path::new(crate_).starts_with(excluded))).map(str::to_owned);
-    let shared = |name: &str| {
-        shared.get(name).and_then(|dependency| match dependency {
-            Dependency::Table { path: Some(path), workspace: _ } => Some(joined(&root, path)),
-            Dependency::Table { path: None, workspace: _ } | Dependency::Version(_) => None,
-        })
+    let lockfile = inside(&root, "Cargo.lock");
+    let lock = toml::from_slice::<TomlLockfile>(&snapshot[&lockfile]).map_err(|source| ClosureError::Toml { path: lockfile, source })?;
+    let local = lock.package.iter().flatten().filter(|package| package.source.is_none());
+    let versions = local.clone().map(|package| (package.name.as_str(), package.version.as_str())).collect::<BTreeSet<_>>();
+    let resolved = |TomlLockfilePackageId { name, version, source }: &TomlLockfilePackageId| {
+        let held = match (version, source) {
+            (None, None) => versions.range((name.as_str(), "")..).next().is_some_and(|&(locked, _)| locked == *name),
+            (Some(stated), None) => versions.contains(&(name.as_str(), stated.as_str())),
+            (None | Some(_), Some(_)) => false,
+        };
+        held.then(|| name.clone())
     };
     let mut edges = BTreeMap::<String, BTreeSet<String>>::new();
-    let mut inferred = BTreeMap::<String, Vec<String>>::new();
-    let mut next = kept.chain(packaged.then(|| root.clone())).collect::<Vec<_>>();
-    while let Some(crate_) = next.pop() {
-        let Some(read) = manifest(&crate_).transpose()? else { continue };
-        let library = match (&read.lib, read.bin.is_empty()) {
-            (Some(Target { name: _, path: None }), _) | (None, true) => Some("src/lib.rs".to_owned()),
-            (Some(Target { name: _, path: Some(_) }), _) | (None, false) => None,
-        };
-        let declared = [("src/bin", &read.bin), ("examples", &read.example), ("tests", &read.test), ("benches", &read.bench)];
-        let declared =
-            declared.into_iter().flat_map(|(kind, targets)| targets.iter().filter(|target| target.path.is_none()).filter_map(move |target| Some(format!("{kind}/{}.rs", target.name.as_ref()?))));
-        let targets = iter::chain(library, declared).map(|file| inside(&crate_, &file));
-        inferred.insert(crate_.clone(), read.package.as_ref().map_or_default(|_| targets.collect()));
-        let tables =
-            iter::once(read.depends).chain(read.target.into_values()).flat_map(|Depends { dependencies, dev_dependencies, build_dependencies }| [dependencies, dev_dependencies, build_dependencies]);
-        let paths = tables.flatten().filter_map(|(name, dependency)| match dependency {
-            Dependency::Table { path: Some(path), workspace: _ } => Some(joined(&crate_, &path)),
-            Dependency::Table { path: None, workspace: true } => shared(&name),
-            Dependency::Table { path: None, workspace: false } | Dependency::Version(_) => None,
-        });
-        let paths = paths.collect::<Result<BTreeSet<_>, _>>()?;
-        next.extend(paths.iter().filter(|path| !edges.contains_key(*path) && **path != crate_).cloned());
-        edges.insert(crate_, paths);
+    for TomlLockfileDependency { name, dependencies, .. } in local {
+        edges.entry(name.clone()).or_default().extend(dependencies.iter().flatten().filter_map(resolved));
     }
-    let member = edges.contains_key(&folder) && Path::new(&folder).starts_with(&root);
-    member.then_some(()).ok_or_else(|| ClosureError::Unlisted { folder: folder.clone(), root: root.clone() })?;
-    let manifests = edges.keys().filter(|crate_| **crate_ != root).map(|crate_| inside(crate_, "Cargo.toml")).collect();
-    let (files, sources) = (present(&root, &CARGO, snapshot), reached(folder, &edges));
-    let stubs = inferred.into_iter().filter(|(crate_, _)| !sources.contains(crate_)).flat_map(|(_, targets)| targets).collect();
+    let found = snapshot.iter().filter(|(path, _)| Path::new(path).file_name() == Some(OsStr::new("Cargo.toml")));
+    let found = found.map(|(path, bytes)| toml::from_slice::<TomlManifest>(bytes).map(|manifest| (path, manifest)).map_err(|source| ClosureError::Toml { path: path.clone(), source }));
+    let crates = found.collect::<Result<Vec<_>, _>>()?.into_iter().filter_map(|(path, manifest)| {
+        let name = manifest.package.as_ref()?.name.as_deref()?.to_owned();
+        edges.contains_key(&name).then_some((Path::new(path).parent()?.display().to_string(), name, manifest))
+    });
+    let crates = crates.collect::<Vec<_>>();
+    let app = crates.iter().find(|(at, _, _)| *at == folder && Path::new(at).starts_with(&root)).map(|(_, name, _)| name.clone());
+    let linked = reached(app.ok_or_else(|| ClosureError::Unlisted { folder, root: root.clone() })?, &edges);
+    let (sources, outside) = crates.into_iter().partition::<Vec<_>, _>(|(_, name, _)| linked.contains(name));
+    let manifests = iter::chain(&sources, &outside).filter(|(at, _, _)| *at != root).map(|(at, _, _)| inside(at, "Cargo.toml")).collect();
+    let stubs = outside.into_iter().flat_map(|(at, _, TomlManifest { lib, bin, example, test, bench, .. })| {
+        let library = match (lib, bin.as_ref().is_none_or(Vec::is_empty)) {
+            (Some(TomlTarget { path: None, .. }), _) | (None, true) => Some("src/lib.rs".to_owned()),
+            (Some(TomlTarget { path: Some(_), .. }), _) | (None, false) => None,
+        };
+        let declared = [("src/bin", bin), ("examples", example), ("tests", test), ("benches", bench)];
+        let declared = declared.into_iter().flat_map(|(kind, targets)| targets.into_iter().flatten().map(move |target| (kind, target)));
+        let declared = declared.filter_map(|(kind, target)| match target {
+            TomlTarget { name: Some(named), path: None, .. } => Some(format!("{kind}/{named}.rs")),
+            TomlTarget { name: _, path: Some(_), .. } | TomlTarget { name: None, path: None, .. } => None,
+        });
+        iter::chain(library, declared).map(move |file| inside(&at, &file))
+    });
+    let stubs = stubs.collect();
+    let tools = Path::new(&root).ancestors().flat_map(|above| present(&above.display().to_string(), &ABOVE, snapshot));
+    let files = iter::chain(present(&root, &LOCKED, snapshot), tools).collect();
+    let sources = sources.into_iter().map(|(at, _, _)| at).collect();
     Ok(Closure { root, files, manifests, sources, stubs, images: PIN })
 }

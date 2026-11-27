@@ -114,8 +114,6 @@ pub enum PartError {
     Unported { container: Name, port: NonZero<u16> },
     #[error("the catalog builds no image of `{platform}`")]
     Unbuilt { platform: String },
-    #[error("the catalog's pin is unreadable")]
-    Pin(#[source] serde_path_to_error::Error<serde_json::Error>),
     #[error(transparent)]
     Hash(#[from] serde_json::Error),
 }
@@ -242,10 +240,10 @@ pub fn part(
 }
 
 pub fn image(member: Member, daemon: &Daemon) -> Result<Image, PartError> {
-    match pin(member).map_err(PartError::Pin)? {
-        Pin::Published(reference) => Ok(pulled(reference)),
+    match pin(member) {
+        Pin::Published { reference, digest: _ } => Ok(pulled(reference)),
         Pin::Built(Built { repositories, base, epoch, platforms, dockerfile }) => {
-            let Digests { manifest, config } = platforms.get(daemon.platform.as_str()).ok_or_else(|| PartError::Unbuilt { platform: daemon.platform.clone() })?;
+            let (_, Digests { manifest, config }) = platforms.iter().find(|(platform, _)| *platform == daemon.platform).ok_or_else(|| PartError::Unbuilt { platform: daemon.platform.clone() })?;
             let id = match daemon.store {
                 Store::Containerd => manifest,
                 Store::Graph => config,
@@ -268,7 +266,7 @@ pub fn tunnelled(backend: &Name, app: &Name, port: u16, digests: &Digests<String
 }
 
 fn pulled(reference: &str) -> Image {
-    let digest = reference.rsplit_once('@').map_or(reference, |(_, digest)| digest);
+    let digest = zirbana_catalog::digest(reference).unwrap_or(reference);
     Image { name: reference.to_owned(), digest: digest.to_owned(), routes: nev![Route::Registry(reference.to_owned())] }
 }
 

@@ -28,7 +28,7 @@ pub async fn served(docker: &Docker) -> Result<SocketAddr, NEVec<DriverError>> {
     const SERVED: &str = "5000/tcp";
     const IMAGE: &str = "ghcr.io/distribution/distribution:3.1.2@sha256:d106962e6fe3fa69c178cec77eeeee5edb626b8df6535b7bd6b95e658a0a5ca9";
     const READY: Duration = Duration::from_secs(30);
-    let digest = IMAGE.rsplit_once('@').map_or(IMAGE, |(_, digest)| digest);
+    let digest = const { zirbana_catalog::digest(IMAGE).unwrap() };
     Box::pin(changed(docker, Change::Pull(Image { name: IMAGE.to_owned(), digest: digest.to_owned(), routes: nev![Route::Registry(IMAGE.to_owned())] }))).await?;
     let held = gone(docker.inspect_container(NAME, None).await).map_err(DriverError::from)?;
     let pinned = held.as_ref().and_then(|held| held.config.as_ref()?.image.as_deref()) == Some(IMAGE);

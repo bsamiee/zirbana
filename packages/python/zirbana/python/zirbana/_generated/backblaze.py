@@ -14,12 +14,12 @@ def b2(bucket: str, /) -> _generated.BucketBackblazeB2:
     """A bucket of Backblaze B2.
 
     Args:
-        bucket: Name of the bucket.
+        bucket: Name of the bucket: 6 to 63 lowercase letters, digits, and hyphens, with no hyphen at either end, never starting `b2-`, unique across every account.
     """
 def b2(bucket: str | None = None, /) -> Literal["backblaze.b2"] | _generated.BucketBackblazeB2:
     """A bucket of Backblaze B2.
 
     Args:
-        bucket: Name of the bucket.
+        bucket: Name of the bucket: 6 to 63 lowercase letters, digits, and hyphens, with no hyphen at either end, never starting `b2-`, unique across every account.
     """
     return _kernel.written("backblaze.b2" if bucket is None else {"backblaze.b2": {"bucket": bucket}})

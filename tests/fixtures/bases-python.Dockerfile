@@ -10,14 +10,14 @@ COPY --from=src ["services/uv.lock", "/repo/services/uv.lock"]
 COPY --from=src ["services/apps/ingest/pyproject.toml", "/repo/services/apps/ingest/pyproject.toml"]
 COPY --from=src ["services/packages/lib/pyproject.toml", "/repo/services/packages/lib/pyproject.toml"]
 COPY --from=src ["services/packages/other/pyproject.toml", "/repo/services/packages/other/pyproject.toml"]
-RUN --mount=type=cache,target=/root/.cache/uv uv sync --project apps/ingest --frozen --no-install-workspace
+RUN --mount=type=cache,target=/root/.cache/uv uv sync --project apps/ingest --frozen --no-install-local
 COPY --from=src ["services/apps/ingest", "/repo/services/apps/ingest"]
 COPY --from=src ["services/packages/lib", "/repo/services/packages/lib"]
-COPY <<'ZIRBANA' /repo/services/apps/ingest/src/ingest/zirbana/__init__.py
+RUN install -D -m 0644 /dev/stdin /repo/services/apps/ingest/src/ingest/zirbana/__init__.py <<'ZIRBANA'
 proof = 1
 ZIRBANA
 RUN --mount=type=cache,target=/root/.cache/uv uv sync --project apps/ingest --locked --no-editable --no-dev
 FROM public.ecr.aws/docker/library/debian:13.8-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
-COPY --from=build /python /python
-COPY --from=build /repo/services/.venv /repo/services/.venv
-ENV PATH=/repo/services/.venv/bin:$PATH
+COPY --from=build ["/python", "/python"]
+COPY --from=build ["/repo/services/.venv", "/repo/services/.venv"]
+ENV PATH="/repo/services/.venv/bin:$PATH"

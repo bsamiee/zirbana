@@ -42,9 +42,9 @@ async fn docker() -> Result<Docker, Error> {
 }
 
 fn built_pin() -> Result<Built, Error> {
-    match pin(Member::Postgres).map_err(io::Error::other)? {
+    match pin(Member::Postgres) {
         Pin::Built(built) => Ok(built),
-        Pin::Published(reference) => Err(io::Error::other(format!("PostgreSQL's pin names {reference}, which this repository does not build")).into()),
+        Pin::Published { reference, digest: _ } => Err(io::Error::other(format!("PostgreSQL's pin names {reference}, which this repository does not build")).into()),
     }
 }
 
@@ -137,7 +137,8 @@ async fn two_builds_from_nothing_reach_the_pins_digests_of_their_platform(#[case
         unpulled(&docker, tag).await?;
     }
     let (first, (media, config), second) = outcome?;
-    let Digests { manifest, config: pinned_config } = pinned.platforms.get(platform).copied().ok_or_else(|| io::Error::other(format!("the pin names no image of {platform}")))?;
+    let (_, Digests { manifest, config: pinned_config }) =
+        pinned.platforms.iter().find(|(held, _)| *held == platform).copied().ok_or_else(|| io::Error::other(format!("the pin names no image of {platform}")))?;
     assert_eq!(first, manifest, "a build from nothing on the pin's base under its epoch reaches its manifest digest of {platform}");
     assert_eq!(second, first, "a second build from nothing under the same inputs reaches the first build's digest");
     assert_eq!(

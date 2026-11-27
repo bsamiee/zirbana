@@ -84,7 +84,7 @@ pub(crate) fn instances(document: &Document, environment: &Environment, shares: 
         } else {
             let keep = keep(zirbana_types::Keep::default(), Start::Boot, Restart::Always);
             let (landed, unplaced) = landed_on(environment, placing).map_or_else(|fault| (None, fault), |on| (Some(on), None));
-            let older = raised.filter(|raised| !major(member).is_ok_and(|major| major == *raised)).map(|_| (Field::Major, By::Catalog));
+            let older = raised.filter(|raised| major(member) != *raised).map(|_| (Field::Major, By::Catalog));
             let faults = iter::chain(older, unhonored_by(Docker, &keep, None)).chain(unplaced).collect::<Vec<_>>();
             (landed.map(|on| Form::Machine { member, on, keep }), faults)
         };
@@ -256,8 +256,7 @@ pub(crate) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>) -> (BTr
                 Request::Postgres(Postgres { extensions, structure }) => {
                     let structure = structure.as_ref().map(|stated| Folder::try_from(based.join(&*stated.folder)).map(|folder| Structure { folder, allow: stated.allow.clone() }));
                     let (work, admits) = (rows(app, &owner), admitted(&owner));
-                    let extensions = extensions.iter().cloned().collect();
-                    structure.transpose().map(|structure| Some((relational, ShareKind::Database { extensions, structure, work, senders: admits })))
+                    structure.transpose().map(|structure| Some((relational, ShareKind::Database { extensions: extensions.clone(), structure, work, senders: admits })))
                 }
                 Request::Bucket(_) => Ok(Some((Category::from(request), ShareKind::Bucket))),
                 Request::Cache | Request::Kv => Ok(Some((Category::from(request), ShareKind::Prefix))),

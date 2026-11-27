@@ -144,11 +144,11 @@
       ]
     },
     "BackblazeB2": {
-      "description": "A bucket of B2 a person named, held as written for Backblaze to refuse.",
+      "description": "A bucket of Backblaze B2 a person named, in the region its key's account fixes, held as written for Backblaze to refuse.",
       "type": "object",
       "properties": {
         "bucket": {
-          "description": "Name of the bucket.",
+          "description": "Name of the bucket: 6 to 63 lowercase letters, digits, and hyphens, with no hyphen at either end, never starting `b2-`, unique across every account.",
           "type": "string"
         }
       },
@@ -377,11 +377,11 @@
       ]
     },
     "CloudflareR2": {
-      "description": "A bucket of R2 a person named, held as written for Cloudflare to refuse.",
+      "description": "A bucket of Cloudflare R2 a person named, in the one account its token reaches, held as written for Cloudflare to refuse.",
       "type": "object",
       "properties": {
         "bucket": {
-          "description": "Name of the bucket.",
+          "description": "Name of the bucket: 3 to 63 lowercase letters, digits, and hyphens, with no hyphen at either end, unique within its account.",
           "type": "string"
         }
       },
@@ -391,7 +391,7 @@
       ]
     },
     "CloudflareZone": {
-      "description": "A zone of Cloudflare, by its domain, which Cloudflare refuses at planning where its own grammar does.",
+      "description": "A zone of Cloudflare by its domain, in the one account its token reaches, refused at planning where Cloudflare's grammar refuses that domain.",
       "type": "object",
       "properties": {
         "id": {
@@ -494,7 +494,7 @@
           "minItems": 1
         },
         "cache": {
-          "description": "Folders kept between builds.",
+          "description": "Folders kept between builds, each from the repository's root.",
           "type": "array",
           "default": [],
           "items": {
@@ -616,11 +616,11 @@
       "type": "string"
     },
     "DigitaloceanServer": {
-      "description": "A server DigitalOcean rents, a Droplet, by its plan and its region.\n\nEach is a known name of DigitalOcean's lists or any text, held as written for DigitalOcean to refuse at planning.",
+      "description": "A Droplet DigitalOcean rents by its size and region, each a known name of DigitalOcean's lists or any text, held as written for DigitalOcean to refuse at planning.",
       "type": "object",
       "properties": {
         "region": {
-          "description": "Region of the server, which DigitalOcean picks where it is left out.",
+          "description": "Region of the Droplet, its machine's location, which DigitalOcean picks where it is left out.",
           "anyOf": [
             {
               "enum": [
@@ -652,7 +652,7 @@
           "default": null
         },
         "size": {
-          "description": "Plan of the server, DigitalOcean's size.",
+          "description": "Size of the Droplet, its plan, whose memory and CPUs less the machine's baseline are what placement fills, every size x86-64.",
           "anyOf": [
             {
               "enum": [
@@ -1031,7 +1031,7 @@
           "minItems": 1
         },
         "cache": {
-          "description": "Folders kept between builds.",
+          "description": "Folders kept between builds, each from the repository's root.",
           "type": "array",
           "default": [],
           "items": {
@@ -1819,7 +1819,7 @@
           "minItems": 1
         },
         "cache": {
-          "description": "Folders kept between builds.",
+          "description": "Folders kept between builds, each from the repository's root.",
           "type": "array",
           "default": [],
           "items": {
@@ -1963,12 +1963,13 @@
       "type": "object",
       "properties": {
         "extensions": {
-          "description": "Extensions the database installs.",
+          "description": "Extensions the database creates, each named once, from those the member's image holds.",
           "type": "array",
           "default": [],
           "items": {
             "type": "string"
-          }
+          },
+          "uniqueItems": true
         },
         "structure": {
           "description": "Wanted structure of the database, written as its folder alone or with the hazards a change may carry.",
@@ -1978,6 +1979,9 @@
             },
             {
               "$ref": "#/$defs/Structure"
+            },
+            {
+              "type": "null"
             }
           ]
         }

@@ -827,7 +827,7 @@ fn create_of_a_container_its_helper_probes_pulls_the_helper_at_its_pin(
     #[case] helped: bool,
 ) -> Result<(), Failure> {
     let search = search(fields, Os::Linux)?;
-    let pin = pulled(PIN, PIN.rsplit_once('@').map_or(PIN, |(_, digest)| digest));
+    let pin = pulled(PIN, zirbana_catalog::digest(PIN).unwrap_or(PIN));
     let Steps { prepared, wanted, pooled, cleared } = planned(&search);
     let want = Steps { prepared: sorted(iter::chain(prepared, helped.then_some(pin)).collect()), wanted, pooled, cleared };
     assert_eq!(steps(slice::from_ref(&search), &observed(holding(&search)), &[listed_network()])?, want, "fields: {fields}");

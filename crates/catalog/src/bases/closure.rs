@@ -1,13 +1,16 @@
-use core::ops::ControlFlow;
+use core::ops::Bound;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, NormalizeError, Path, PathBuf};
 
+use hmac_sha256::Hash;
 use nodejs_semver::{Range, Version};
 
 use super::dotnet::Roll;
 use super::{Base, Crate, Dotnet, Package, dotnet, node, python, rust};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+// --- [MODELS] --------------------------------------------------------------------------
+
+#[derive(Debug, PartialEq, Eq)]
 pub struct Closure {
     pub root: String,
     pub files: BTreeSet<String>,
@@ -17,15 +20,15 @@ pub struct Closure {
     pub images: Images,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Images {
     pub version: [u64; 3],
     pub build: &'static str,
     pub run: &'static str,
-    pub manager: Option<&'static str>,
+    pub manager: Option<Version>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct Evaluation<'snapshot> {
     pub image: &'static str,
     pub files: BTreeMap<&'snapshot str, &'snapshot [u8]>,
@@ -33,14 +36,18 @@ pub struct Evaluation<'snapshot> {
     pub command: Vec<String>,
 }
 
+// --- [ERRORS] --------------------------------------------------------------------------
+
 #[derive(Debug, thiserror::Error)]
 pub enum ClosureError {
     #[error("no {lockfile} sits at or above {folder}")]
     Unlocked { folder: String, lockfile: &'static str },
     #[error("{folder} is no member of the workspace at `{root}`")]
     Unlisted { folder: String, root: String },
-    #[error("{path} names a path outside the repository")]
-    Escapes { path: String, source: NormalizeError },
+    #[error("{folder} is a virtual project, so uv installs none of its source")]
+    Virtual { folder: String },
+    #[error("{} names a path outside the repository", path.display())]
+    Escapes { path: PathBuf },
     #[error("{path} is no lockfile pnpm writes")]
     Yaml { path: String, source: Box<serde_saphyr::Error> },
     #[error("{path} is no TOML its tool reads")]
@@ -49,13 +56,13 @@ pub enum ClosureError {
     Json { path: String, source: serde_path_to_error::Error<serde_json::Error> },
     #[error("{path} is no `global.json` .NET reads")]
     Global { path: String, source: jsonc_parser::errors::ParseError },
-    #[error("{pattern} of {path} is no member pattern Cargo reads")]
-    Pattern { path: String, pattern: String, source: glob::PatternError },
     #[error("{path} states Node {range}, which no image the catalog pins holds")]
     Unpinned { path: String, range: Range },
     #[error("{path} states SDK {version} under `rollForward` {roll}, which no SDK the catalog pins satisfies")]
-    Unrolled { path: String, version: Version, roll: Roll },
+    Unrolled { path: String, version: semver::Version, roll: Roll },
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn closure<E>(base: &Base, snapshot: &BTreeMap<String, Vec<u8>>, run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<Closure, E>
 where E: From<ClosureError> {
@@ -67,30 +74,39 @@ where E: From<ClosureError> {
     }
 }
 
+pub fn reading(evaluation: &Evaluation<'_>) -> Result<String, serde_json::Error> {
+    let Evaluation { image, files, workdir, command } = evaluation;
+    let files = files.iter().map(|(path, bytes)| (*path, hex::encode(Hash::hash(bytes)))).collect::<BTreeMap<_, _>>();
+    let hashed = serde_json::json!({ "image": image, "files": files, "workdir": workdir, "command": command });
+    serde_jcs::to_vec(&hashed).map(|bytes| hex::encode(Hash::hash(&bytes)))
+}
+
 pub(super) fn joined(from: &str, relative: &str) -> Result<String, ClosureError> {
     let path = Path::new(from).join(relative).components().filter(|part| *part != Component::CurDir).collect::<PathBuf>();
-    let normal = path.normalize_lexically().map_err(|source| ClosureError::Escapes { path: path.display().to_string(), source })?;
-    Ok(normal.display().to_string())
+    match path.normalize_lexically() {
+        Ok(normal) if normal.is_relative() => Ok(normal.display().to_string()),
+        Ok(_) | Err(NormalizeError { .. }) => Err(ClosureError::Escapes { path }),
+    }
 }
 
 pub(super) fn inside(folder: &str, name: &str) -> String { Path::new(folder).join(name).display().to_string() }
 
-pub(super) fn nearest(folder: &str, file: &str, snapshot: &BTreeMap<String, Vec<u8>>) -> String {
-    let found = Path::new(folder)
-        .ancestors()
-        .try_fold(Path::new(""), |root, above| if snapshot.contains_key(&inside(&above.display().to_string(), file)) { ControlFlow::Break(above) } else { ControlFlow::Continue(root) });
-    found.into_value().display().to_string()
+pub(super) fn nearest(folder: &str, file: &str, snapshot: &BTreeMap<String, Vec<u8>>) -> Option<String> {
+    Path::new(folder).ancestors().map(|above| above.display().to_string()).find(|above| snapshot.contains_key(&inside(above, file)))
 }
 
 pub(super) fn rooted(folder: &str, lockfile: &'static str, snapshot: &BTreeMap<String, Vec<u8>>) -> Result<(String, String), ClosureError> {
     let folder = joined("", folder)?;
-    let root = nearest(&folder, lockfile, snapshot);
-    snapshot.contains_key(&inside(&root, lockfile)).then_some(()).ok_or_else(|| ClosureError::Unlocked { folder: folder.clone(), lockfile })?;
+    let root = nearest(&folder, lockfile, snapshot).ok_or_else(|| ClosureError::Unlocked { folder: folder.clone(), lockfile })?;
     Ok((root, folder))
 }
 
 pub(super) fn present(root: &str, names: &[&str], snapshot: &BTreeMap<String, Vec<u8>>) -> BTreeSet<String> {
-    let held = |path: &String| snapshot.contains_key(path) || snapshot.keys().any(|key| Path::new(key).starts_with(path) && key != path);
+    let held = |path: &String| {
+        let below = format!("{path}/");
+        let first = snapshot.range::<str, _>((Bound::Included(below.as_str()), Bound::Unbounded)).next();
+        snapshot.contains_key(path) || first.is_some_and(|(key, _)| key.starts_with(&below))
+    };
     names.iter().map(|name| inside(root, name)).filter(held).collect()
 }
 

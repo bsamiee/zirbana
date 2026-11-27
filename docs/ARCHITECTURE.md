@@ -147,7 +147,7 @@ Builds:
 - `gix` writes that snapshot: `git2` runs no external filter, and the `ignore` crate drops tracked files that match an ignore pattern
 - `docker/context.rs` reads an app's paths, context being Docker's word, and a build request holds the Dockerfile alone, the builder fetching the snapshot with Git
 - Closures of pnpm and Cargo are read from the snapshot's manifests and lockfile, of uv and .NET by that tool's command in a container of its base
-- Closures are kept under the tree ids of the manifests they read
+- A closure's container reading is kept under a hash of the image, the command, and the bytes of each file it read
 - Under `'machine'` an app image reaches a machine through a registry on the deploying computer, tunnelled by an SSH remote forward
 
 Procedures:
@@ -508,7 +508,7 @@ Catalog and providers:
 - Vector keeps `kafka.rs` beside `sources/kafka` and `sinks/kafka` the same way
 - Category modules take the catalog's category names, `queue` and `stream` being categories of their own
 - Each base (`node`, `python`, `dotnet`, `rust`, `files`) owns its option types in `catalog/src/bases.rs`, and a base with a Dockerfile generator is a module of `bases`
-- Each member's pin is a `<member>.pin` file of `catalog/src`, and the PostgreSQL image's Dockerfile and extension list sit beside it
+- Each member's pin is a typed constant of its file in `catalog/src`, read at compile time, and the PostgreSQL image's Dockerfile sits beside its file
 - Vendor option types sit in `providers/src/<vendor>.rs`, each with a Rust name like `cloudflare::Zone` and a schema name like `CloudflareZone`
 - Schema names join vendor and type through `#[schemars(rename)]`, since schemars numbers a repeated name and `module_name_repetitions` refuses `cloudflare::CloudflareZone`
 

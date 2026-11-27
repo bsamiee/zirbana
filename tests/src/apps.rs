@@ -73,7 +73,7 @@ fn app_with_every_field_decodes_as_written() -> Result<(), Box<dyn core::error::
                 (
                     Key::try_new("db")?,
                     Request::Postgres(Postgres {
-                        extensions: vec!["vector".to_owned()],
+                        extensions: BTreeSet::from(["vector".to_owned()]),
                         structure: Some(Structure { folder: Folder::try_from(PathBuf::from("./sql"))?, allow: vec!["<hazard>".to_owned()] }),
                     }),
                 ),
@@ -239,18 +239,18 @@ fn key_repeated_in_one_map_of_an_app_is_refused_at_that_map(#[case] map: &str, #
 fn variable_repeated_in_a_builds_env_is_refused_at_that_env(#[case] source: &str, #[case] path: &str) { assert_refused_at(source, stated_sources, path, "`env` refuses a repeated variable"); }
 
 #[rstest]
-#[case::postgres_stating_nothing(r#"{"postgres":{}}"#, Request::Postgres(Postgres { extensions: Vec::new(), structure: None }))]
+#[case::postgres_stating_nothing(r#"{"postgres":{}}"#, Request::Postgres(Postgres { extensions: BTreeSet::new(), structure: None }))]
 #[case::structure_as_a_folder(
     r#"{"postgres":{"structure":"./sql"}}"#,
-    Request::Postgres(Postgres { extensions: Vec::new(), structure: Some(Structure { folder: Folder::try_from(PathBuf::from("./sql"))?, allow: Vec::new() }) })
+    Request::Postgres(Postgres { extensions: BTreeSet::new(), structure: Some(Structure { folder: Folder::try_from(PathBuf::from("./sql"))?, allow: Vec::new() }) })
 )]
 #[case::structure_of_its_folder_field_alone(
     r#"{"postgres":{"structure":{"folder":"./sql"}}}"#,
-    Request::Postgres(Postgres { extensions: Vec::new(), structure: Some(Structure { folder: Folder::try_from(PathBuf::from("./sql"))?, allow: Vec::new() }) })
+    Request::Postgres(Postgres { extensions: BTreeSet::new(), structure: Some(Structure { folder: Folder::try_from(PathBuf::from("./sql"))?, allow: Vec::new() }) })
 )]
 #[case::structure_two_folders_down(
     r#"{"postgres":{"structure":"db/./schema"}}"#,
-    Request::Postgres(Postgres { extensions: Vec::new(), structure: Some(Structure { folder: Folder::try_from(PathBuf::from("db/./schema"))?, allow: Vec::new() }) })
+    Request::Postgres(Postgres { extensions: BTreeSet::new(), structure: Some(Structure { folder: Folder::try_from(PathBuf::from("db/./schema"))?, allow: Vec::new() }) })
 )]
 #[case::bucket_of_no_option(r#"{"bucket":{}}"#, Request::Bucket(Objects { public: false, cors: None, expire: None, versions: false }))]
 #[case::bucket_kept_a_day(r#"{"bucket":{"expire":"1d"}}"#, Request::Bucket(Objects { expire: Some(Days(NonZero::<u64>::MIN)), .. }))]

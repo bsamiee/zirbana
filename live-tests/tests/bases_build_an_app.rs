@@ -6,7 +6,7 @@ use bollard::query_parameters::RemoveImageOptions;
 use rstest::rstest;
 use tempfile::TempDir;
 use tokio::process::Command;
-use zirbana_catalog::{Base, Build, Closure, ClosureError, Crate, Dotnet, Evaluation, Package, bases, closure, dockerfile, rebuild};
+use zirbana_catalog::{Base, Build, Closure, ClosureError, Crate, Dockerfile, Dotnet, Evaluation, Package, closure, dockerfile, rebuild};
 use zirbana_drivers::docker::context::evaluated;
 use zirbana_drivers::docker::solve::{App, built};
 use zirbana_drivers::docker::{Docker, DriverError, daemon, reached};
@@ -32,6 +32,8 @@ pub(crate) enum Trial {
     Snapshot(#[from] Unsnapped),
     #[error(transparent)]
     Hash(#[from] serde_json::Error),
+    #[error(transparent)]
+    Quote(#[from] shlex::QuoteError),
 }
 
 pub(crate) const NODE: &[&str] = &[
@@ -76,7 +78,10 @@ pub(crate) async fn read(docker: &Docker, base: &Base, snapshot: &BTreeMap<Strin
     closure(base, snapshot, async |evaluation: Evaluation<'_>| Ok::<_, Trial>(evaluated(docker, evaluation).await?)).await
 }
 
-pub(crate) fn generated(build: &Build<'_>, paths: Vec<String>) -> (String, BTreeSet<&'static str>, Vec<String>) { (dockerfile(build), bases(build), paths) }
+pub(crate) fn generated(build: &Build<'_>, paths: Vec<String>) -> Result<(String, BTreeSet<&'static str>, Vec<String>), Trial> {
+    let Dockerfile { text, bases } = dockerfile(build)?;
+    Ok((text, bases, paths))
+}
 
 pub(crate) async fn ran(program: &str, folder: &std::path::Path, arguments: &[&str]) -> Result<String, Trial> {
     let output = Command::new(program).current_dir(folder).args(arguments).output().await?;
@@ -216,7 +221,7 @@ async fn each_base_builds_its_app_from_the_closure_alone_and_the_image_runs_it(
     let docker = reached(&socket().await?)?;
     let (tag, wanted) = served(&docker, case, files, async |snapshot| {
         let read = read(&docker, &base, snapshot).await?;
-        Ok(generated(&Build::Base { base: &base, closure: &read, file, served: None }, paths(&read)))
+        generated(&Build::Base { base: &base, closure: &read, file, served: None }, paths(&read))
     })
     .await?;
     assert_eq!(stated(&docker, &tag).await?, wanted, "the {case} image holds the id its solve answered, HEAD as its revision, its snapshot's tree, its rebuild hash, and HEAD's committer time");
@@ -227,7 +232,7 @@ async fn each_base_builds_its_app_from_the_closure_alone_and_the_image_runs_it(
 #[tokio::test]
 async fn a_folder_of_files_is_served_by_the_file_server() -> Result<(), Failure> {
     let (tag, expected) = served(&reached(&socket().await?)?, "files", &["apps/docs/public/index.html", "notes.txt"], async |_| {
-        Ok(generated(&Build::Files { folder: "./apps/docs/public" }, vec!["apps/docs/public".to_owned()]))
+        generated(&Build::Files { folder: "./apps/docs/public" }, vec!["apps/docs/public".to_owned()])
     })
     .await?;
     assert_eq!(stated(&reached(&socket().await?)?, &tag).await?, expected, "the file server's image holds the engine's labels over its base's own, and HEAD's committer time");
