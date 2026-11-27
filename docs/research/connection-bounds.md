@@ -99,7 +99,7 @@ Sources: `neon.com/docs/reference/compatibility` and `/docs/connect/connection-p
 - Neon's 450.61 per CU is 4 GiB over 9531392 bytes, the divisor of RDS's formula, so two vendors size a connection at 9.09 MiB of memory
 - Neon fixes its pooler, so a role's `CONNECTION LIMIT` is the one bound of an app there, and Neon's PgBouncer answers it as section 02 states, where its version matches
 - `neon_superuser` holds `CREATEROLE` and sets a role's parameters by `ALTER ROLE … SET`, and no Neon page names `CONNECTION LIMIT`
-- Neon alone offers major 19, so every other vendor is refused under the held major today
+- Of this table's vendors Neon alone offers 19, and RDS in preview, so every other vendor is refused under the held major
 
 ## [06]-[PEERS]
 

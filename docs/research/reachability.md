@@ -74,6 +74,7 @@ Each trial on one container with no published port unless a row says otherwise:
 |  [23]   | Container                   | Mac process on `127.0.0.1` and on `0.0.0.0`, by `host.docker.internal` | 200 for both, with no `--add-host`                               | run       |
 |  [24]   | Container                   | Linux host process on `127.0.0.1`, by bridge gateway                   | Timeout; on `0.0.0.0`, 200                                       | run-guest |
 |  [25]   | Published port              | `docker network disconnect bridge <c>`                                 | Port stops answering; reconnecting restores it                   | run       |
+|  [26]   | Container, IPv6 network     | Linux host process on `0.0.0.0`, by `host-gateway`                     | Both families in `/etc/hosts`; a first-address client fails      | run-guest |
 
 - A TCP connect through a published port proves the forwarder alone, on a Mac and on Linux alike (rows [13], [14]); the container's own address and its namespace refuse a port nothing holds (rows [15] to [17])
 - A process that binds loopback inside its container answers a namespace helper alone (row [19])

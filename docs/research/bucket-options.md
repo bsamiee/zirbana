@@ -111,6 +111,10 @@ Each option by form, as the engine sets it and as an app reads it, B2's column s
 - Under `'cluster'` SeaweedFS runs as a StatefulSet, each host is an `HTTPRoute` of the environment's Gateway, the public host's prefix a `URLRewrite` filter of `ReplacePrefixMatch`, and the lifecycle pass a `CronJob` running `weed shell` with `-master` at the master's Service and `-s3` at the S3 gRPC port of the same Service, which the command requires (`weed/shell/command_s3_lifecycle_run_shard.go:56-57` at `4.55`), its cursors kept under the filer's `/etc/s3/lifecycle/daily-cursors/`, so a pass a pod loses resumes
 - A StatefulSet keeps a pod's name and volume and copies no data, so a bucket's recovery under a cluster is its backup alone (`research/delivery.md` section 05), as on one machine
 - RustFS takes SeaweedFS's column with no pass of its own (`research/behind/stores.md` O3), its enforcement in one container unverified
+- RustFS 1.0.6 gave SeaweedFS 4.55's answers on presign, policy, ACL, versioning, lifecycle storage, CORS, conditional writes, tagging, and lock
+- RustFS 1.0.6 also answers `PutBucketWebsite` and sends S3 notifications, where SeaweedFS answers `NotImplemented` and holds filer webhooks
+- RustFS 1.0.6 refuses ACL authorization by design and fetches `version.rustfs.com/latest.json` unless `RUSTFS_CHECK_UPDATE=false`
+- RustFS 1.0.6 serves SSE-S3 only with `RUSTFS_SSE_S3_MASTER_KEY` set, and refuses it as `InvalidRequest` before
 
 Trial on SeaweedFS 4.55 under decisions [265] and [266], an app key of decision [281] per bucket, boto3 signing:
 
@@ -224,6 +228,7 @@ Every bucket on every form, `local` included, takes one rule written at its crea
 |  [05]   | Move: source, target, phase, and manifest          | Store's record             | Apply after the merge    | Each pass, until the source retires        |
 
 - B2 names are global with 6 to 63 characters and R2's per account with 3 to 63 (`docs/cloud-storage-buckets`, `r2/buckets/create-buckets/`), so the engine names a vendor bucket `<backend>-<environment>-<key>` cut to 56 characters, lowercase letters, digits, and hyphens, then `-` and 6 random hexadecimal digits, and records it, so a long name or a name another account holds never fails an apply
+- B2 refuses a bucket name that starts with `b2-`, a prefix it reserves, so a backend named `b2` or `b2-<word>` names no B2 bucket
 - The CORS rule is a constant of section 03.3 and no derived fact
 
 ### [03.6]-[MOVES]
@@ -265,13 +270,17 @@ Against `research/queue-model.md` section 05:
 
 | [INDEX] | [SHARING]                                         | [BOUND]                                                                                                                                                      | [HOLDS]  |
 | :-----: | :------------------------------------------------ | :----------------------------------------------------------------------------------------------------------------------------------------------------------- | :------- |
-|  [01]   | Every bucket of an environment on one SeaweedFS   | Disk: `s3.bucket.quota` needs a size no row states (`research/work-model.md` section 05.9)                                                                   | No       |
+|  [01]   | Every bucket of an environment on one SeaweedFS   | Disk: `s3.bucket.quota` needs a size no row states and holds only once `s3.bucket.quota.enforce -apply` runs                                                 | No       |
 |  [02]   | SeaweedFS and PostgreSQL on one machine's disk    | `-volume.minFreeSpace` turns every volume read-only below its floor, 1% by default (`weed/command/server.go:73-74`, `:545`)                                  | Yes      |
 |  [03]   | Every bucket's memory, volumes, and restore point | None per bucket: one process, one `filer.backup`                                                                                                             | No       |
 |  [04]   | Every public host and the S3 host on a proxy      | One proxy per machine, as every route already shares                                                                                                         | Accepted |
 |  [05]   | Buckets at one vendor account                     | A key per need bounds access alone; B2's caps and R2's API limits are per account (`cloud-storage-create-and-manage-caps-and-alerts`, `r2/platform/limits/`) | In part  |
 
-- Rows [01] and [03] bite: one app's uploads can fill the disk every bucket writes to, which observation's disk alert reports, and `instance(bucket, '<name>', { serves })` splits an app's buckets onto a server of its own; SeaweedFS's `s3.bucket.quota` would bound it, and needs a size no row states (`research/work-model.md` section 05.9)
+- Rows [01] and [03] bite: one app's uploads can fill the disk every bucket writes to, which observation's disk alert reports, and `instance(bucket, '<name>', { serves })` splits an app's buckets onto a server of its own; SeaweedFS's `s3.bucket.quota` would bound it, and needs a size no row states
+- SeaweedFS 4.55 enforces a quota only when `s3.bucket.quota.enforce -apply` runs, which its default `master.maintenance` scripts omit
+- Those scripts run every `sleep_minutes = 17` and are skipped while an admin server is connected
+- Enforce also turns a bucket under its quota back to writable
+- A bucket can therefore run past its quota for up to one maintenance interval
 - Row [02] bounds one direction alone: the engine raises `-volume.minFreeSpace` from 1% to the machine's reserve, so SeaweedFS turns read-only before PostgreSQL's WAL meets a full disk, while PostgreSQL can still fill the disk SeaweedFS needs, and the reserve allots no bucket a share
 - Row [05] bites where an owner sets a B2 cap, which stops every bucket of the account at once; the engine sets none, and the plan names the account's buckets as one failure domain
 
@@ -318,6 +327,8 @@ The second assumption is that governance retention is the lock a company needs. 
 
 - `research/delivery.md` section 04 measured `weed server` at 368 to 547 MiB under its own load; SeaweedFS grows seven volumes per bucket on its first write (`/data` held `1` to `7` and `api-files_10` onward), so memory rises with buckets and objects
 - RustFS's figure holds no bucket and no object, and is no comparison under load
+- `weed server -s3` serves an Iceberg REST catalog on 8181 by default (`-s3.port.iceberg`), where its wiki says it stays off
+- SeaweedFS's image exposes no 8181
 
 Cost to the shop with no money:
 - R2, the day-one form: $0 to 10 GB-month, 1 million writes, and 10 million reads a month, egress free (`r2/pricing/`, 2026-10-30), no memory on the machine, and the one step a person already takes for the backend's state, buying R2 in the dashboard before any token exists

@@ -258,6 +258,7 @@ Git's own means:
 - `git stash create` writes a commit and no ref, and it has no option for untracked files — <https://github.com/git/git/blob/master/Documentation/git-stash.adoc>
 - `git write-tree` builds a tree from the index, and `--prefix=<dir>/` writes the tree of one subdirectory — <https://github.com/git/git/blob/master/Documentation/git-write-tree.adoc>
 - `git status` rewrites the index unless `--no-optional-locks` is given — <https://git-scm.com/docs/git-status#_background_refresh>
+- `git add -A` follows `ignore = all` of `.gitmodules` and disregards `diff.ignoreSubmodules`, and `git write-tree` refuses an unmerged index
 - `git ls-files --recurse-submodules` works with `--cached` alone, and `-c` lists an index entry whose file is deleted on disk — <https://git-scm.com/docs/git-ls-files>
 - `git archive` of a tree id stamps the current time on every entry, runs checkout filters, and writes a submodule as an empty directory — <https://github.com/git/git/blob/master/Documentation/git-archive.adoc>, <https://github.com/git/git/blob/master/archive.c>
 - git-autofixup copies the real index to a temporary file and sets `GIT_INDEX_FILE`, as "the fastest way" to build one — <https://github.com/torbiak/git-autofixup/blob/master/git-autofixup>
@@ -407,21 +408,24 @@ Every claim above that no page or test confirmed, in one place:
 
 How a snapshot reaches a builder. Run on 2026-11-14 on Colima with Docker 29.9.3, whose embedded BuildKit is v0.34.2, and on `moby/buildkit:v0.35.0` containers, with buildx v0.39.0 and Git 2.56.1. The test repository holds 36 MB of incompressible files and one small app, and a proxy that counts bytes measured every transfer:
 
-| [INDEX] | [ROUTE]                                                                                                                            | [FIRST_BUILD]                                             | [NEXT_BUILD_AFTER_ONE_CHANGED_FILE]                                            |
-| :-----: | :--------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------- | :----------------------------------------------------------------------------- |
-|  [01]   | Git context `git://host:9419/mono#refs/zirbana/snapshots/<tree>`, a ref that is no branch, served by `git daemon`                  | 36,146,789 B                                              | 797 B                                                                          |
-|  [02]   | That route as `?ref=refs/zirbana/snapshots/<tree>&checksum=<commit>`, three builds in a row                                        | 36,146,801 B                                              | 791 B, then 842 B                                                              |
-|  [03]   | `?commit=<sha>&fetch-by-commit=true` against a fresh URL                                                                           | 36,146,688 B                                              | 36,146,686 B, the whole tree again                                             |
-|  [04]   | One commit built a second time                                                                                                     | `ls-remote` alone, 392 B                                  | Not run                                                                        |
-|  [05]   | One snapshot under a second URL                                                                                                    | Cached, since the cache key is the commit and not the URL | A new snapshot on the new URL fetched all 36 MB: one shared repository per URL |
-|  [06]   | A commit no ref names, fetched from `git daemon` with `allowAnySHA1InWant=false`                                                   | Works over protocol version 2                             | Not run                                                                        |
-|  [07]   | Classic `/build` through curl with `version=2`, a Dockerfile as the whole archive, and `ADD --checksum=<c> git://…?subdir=apps/a`  | Works, 732 B                                              | After an unrelated change every `ADD` layer and `RUN` was `CACHED`             |
-|  [08]   | `FROM scratch AS src`, `ARG SOURCE`, `ADD ${SOURCE} /`, then `COPY --from=src apps/a …` and a read-only bind mount                 | Works, with the Dockerfile's text constant                | After an unrelated change every `COPY` and `RUN` was `CACHED`, 1,000 B         |
-|  [09]   | A context image of one layer per folder, pushed to a registry, as `--build-context src=docker-image://…` on a fresh second builder | 36,150,024 B                                              | 4,756 B                                                                        |
-|  [10]   | Local file sync through buildx, `COPY apps/a` beside a folder of 78 MB                                                             | 99 B, since the copied paths alone are requested          | Not run                                                                        |
-|  [11]   | Local file sync, `COPY . /src`                                                                                                     | 78.72 MB                                                  | 10.67 kB                                                                       |
-|  [12]   | File sync after an edit of equal size with its modification time held                                                              | Not run                                                   | Not sent again: 86 B, `COPY` and `RUN` `CACHED`, and stale output              |
-|  [13]   | A thin bundle of `HEAD~1..HEAD` fetched into an empty repository                                                                   | "Repository lacks these prerequisite commits"             | Not run                                                                        |
+| [INDEX] | [ROUTE]                                                                                                                            | [FIRST_BUILD]                                                        | [NEXT_BUILD_AFTER_ONE_CHANGED_FILE]                                            |
+| :-----: | :--------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------- | :----------------------------------------------------------------------------- |
+|  [01]   | Git context `git://host:9419/mono#refs/zirbana/snapshots/<tree>`, a ref that is no branch, served by `git daemon`                  | 36,146,789 B                                                         | 797 B                                                                          |
+|  [02]   | That route as `?ref=refs/zirbana/snapshots/<tree>&checksum=<commit>`, three builds in a row                                        | 36,146,801 B                                                         | 791 B, then 842 B                                                              |
+|  [03]   | `?commit=<sha>&fetch-by-commit=true` against a fresh URL                                                                           | 36,146,688 B                                                         | 36,146,686 B, the whole tree again                                             |
+|  [04]   | One commit built a second time                                                                                                     | `ls-remote` alone, 392 B                                             | Not run                                                                        |
+|  [05]   | One snapshot under a second URL                                                                                                    | Cached, since the cache key is the commit and not the URL            | A new snapshot on the new URL fetched all 36 MB: one shared repository per URL |
+|  [06]   | A commit no ref names, fetched from `git daemon` with `allowAnySHA1InWant=false`                                                   | Works over protocol version 2                                        | Not run                                                                        |
+|  [07]   | Classic `/build` through curl with `version=2`, a Dockerfile as the whole archive, and `ADD --checksum=<c> git://…?subdir=apps/a`  | Works, 732 B                                                         | After an unrelated change every `ADD` layer and `RUN` was `CACHED`             |
+|  [08]   | `FROM scratch AS src`, `ARG SOURCE`, `ADD ${SOURCE} /`, then `COPY --from=src apps/a …` and a read-only bind mount                 | Works, with the Dockerfile's text constant                           | After an unrelated change every `COPY` and `RUN` was `CACHED`, 1,000 B         |
+|  [09]   | A context image of one layer per folder, pushed to a registry, as `--build-context src=docker-image://…` on a fresh second builder | 36,150,024 B                                                         | 4,756 B                                                                        |
+|  [10]   | Local file sync through buildx, `COPY apps/a` beside a folder of 78 MB                                                             | 99 B, since the copied paths alone are requested                     | Not run                                                                        |
+|  [11]   | Local file sync, `COPY . /src`                                                                                                     | 78.72 MB                                                             | 10.67 kB                                                                       |
+|  [12]   | File sync after an edit of equal size with its modification time held                                                              | Not run                                                              | Not sent again: 86 B, `COPY` and `RUN` `CACHED`, and stale output              |
+|  [13]   | A thin bundle of `HEAD~1..HEAD` fetched into an empty repository                                                                   | "Repository lacks these prerequisite commits"                        | Not run                                                                        |
+|  [14]   | Snapshot commit keyed by its tree: no parent, `zirbana <zirbana@invalid>`, time `@0 +0000`, the tree id as message                 | One id on two computers' settings, so a cold builder skips its fetch | 687 B, where two commits with parent `HEAD` took 725 B                         |
+
+Row [14]'s commit holds no link to `HEAD`, and its id changes where a computer sets `i18n.commitEncoding`.
 
 BuildKit's Git source, v0.35.0:
 - It accepts `http`, `https`, `ssh`, `git`, and scp-style URLs alone, with no `file://` and no local path — <https://github.com/moby/buildkit/blob/v0.35.0/util/gitutil/git_url.go>
@@ -677,7 +681,7 @@ What a stray untracked file costs, in tests:
 
 ## [17]-[BUILD_ROUTE]
 
-Which route an image build takes with no session. Run on 2026-11-24 on Colima with Docker 29.5.2 and its embedded BuildKit v0.30.0, with `bollard` 0.21.1 at features `http` and `pipe` alone, and with buildx v0.39.0. The trial stays as a case of `live-tests`, `live-tests/tests/image_builds_without_session.rs`, over `zirbana_drivers::docker::built`.
+Which route an image build takes with no session, run on Colima with Docker 29.5.2 and its embedded BuildKit v0.30.0, with `bollard` 0.21.1 at features `http` and `pipe` alone, and with buildx v0.39.0. The engine builds by none of these rows: `zirbana_drivers::docker::solve::built` sends one `Control.Solve` of BuildKit over gRPC on the daemon's own socket with no session, and `bollard` stands at no feature over a custom transport.
 
 Docker's `/build` under BuildKit (`version=2`) with no session, one case per row:
 
@@ -702,6 +706,7 @@ Docker's `/build` under BuildKit (`version=2`) with no session, one case per row
 - With `time` added in a scratch crate, `buildkit_providerless` pulled through its session and failed on a secret with `only one connection allowed`
 - `docker buildx` v0.39.0, driven as a helper program, served a build secret, two platforms as one index, and a registry cache with `mode=max`
 - Secret values enter no `RUN` cache key
+- A `Control.Solve` with no session builds a `FROM` digest only once the daemon holds it, else `no active sessions`, ECR Public alike
 
 Untried, each a case for a later trial:
 - `cachefrom` import with no session

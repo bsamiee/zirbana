@@ -106,6 +106,8 @@ What each registry gives and limits for a public image pulled with no account, f
 |  [10]   | Outages         | Docker's status page not read                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | Packages degraded on 2025-11-17, 2026-04-27, 2026-05-04, and for data-resident Enterprise Cloud on 2026-07-08 (GitHub availability reports)                                                                                             |
 
 - Engine's own pulls through the Engine API carry no credentials and count against the daemon's address: a full run of the live cases pulled about 6 with every image held and about 16 with none (run)
+- GitHub's limits page states hosted runners pulling public images meet no Docker Hub limit, though public reports show 429s there
+- Job signed in by `docker/login-action` pulls against the account's 200, shared with every other signed-in pull, so a workflow signs in to push alone
 
 Who can own the image's name, from `github/docs@fa03f00d` (`content/packages/learn-github-packages/`), `docker/docs@b0482daf`, Docker's pricing page, and the accounts signed in on this Mac, read 2026-11-24:
 

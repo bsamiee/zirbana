@@ -65,6 +65,7 @@ What the server provides for each concern of the member, read from the 19 refere
 |  [38]   | Pooling                | None in core                                                                                                                                                                                                                                                                                                                                                                                            | None      | Release notes; first reading                                                                                 |
 |  [39]   | Checksums              | On by default in `initdb` since 18, and on in the official image; AVX2 computation in 19                                                                                                                                                                                                                                                                                                                | 18, 19    | Image setting `data_checksums=on`; release notes E.1.3.9                                                     |
 |  [40]   | Extension paths        | `extension_control_path` since 18; `location` column in `pg_available_extensions` and `pg_available_extension_versions` in 19                                                                                                                                                                                                                                                                           | 18, 19    | Release notes E.1.3.1.3                                                                                      |
+|  [41]   | Privilege checks       | `has_sequence_privilege` on a relation that is no sequence raises `42809` (`wrong_object_type`), so a check over every relation of a schema tests a sequence privilege inside a `CASE` on `relkind`                                                                                                                                                                                                     | 19        | None                                                                                                         |
 
 ## [03]-[SETTINGS]
 
@@ -115,6 +116,12 @@ What 19 breaks for a cluster, an image, or an extension, from release notes sect
 - `pg_stat_subscription_stats.sync_error_count` becomes `sync_table_error_count`; wait event type `BUFFERPIN` becomes `BUFFER`, `BufferPin` becomes `BufferCleanup`, and `BufferContent` splits into `BufferShared`, `BufferShareExclusive`, `BufferExclusive`
 - Extensions in C: static `IndexAmRoutine`, `get_relation_info_hook` removed for `build_simple_rel_hook`, C11 required, 64-bit multixact members, `ShmemRequestStruct()` added
 - Libpq protocol grease parameters were sent during the betas alone and are no longer sent by 19.0
+
+Logical replication across `pg_upgrade` on 19:
+- Logical slots migrate only from an old cluster of 17.0 or later, and slots of an older cluster are dropped with no message
+- New cluster needs each slot's output plugin installed and listed in `output_plugin_libraries`, and every slot at `conflicting = false`
+- `output_plugin_libraries` is new in 19, defaults to `'pgoutput, test_decoding'`, and refuses a plugin it does not list
+- Subscriptions migrate from 17.0 on as well, with `max_active_replication_origins` at least the number of subscriptions
 
 ## [05]-[CONTRIB]
 

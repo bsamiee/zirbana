@@ -282,7 +282,7 @@ Newest release of each program and crate the phase stands on, read on 2026-11-24
 
 ## [04]-[GAPS]
 
-Values or behaviors code must fix that no line states. Gaps already open in another file are cited and not restated: `research/reachability.md` 07 [06], [09], [10], [11]; `research/environment.md` 02.2 and 03 (machine shape, `ssh` port and host key, account fields, zone and route identities, `size` against `server_type`); `research/docker-access.md` 09 and 11; `research/this-computer.md` 11 [18] to [23], [30], [31]; `research/parts.md` 09 [21], [22], [24].
+Values or behaviors code must fix that no line states. Gaps already open in another file are cited and not restated: `research/reachability.md` 07 [06], [09], [10], [11]; `research/environment.md` 02.2 and 03 (machine shape, `ssh` port and host key, account fields, zone and route identities, `size` against `server_type`); `research/docker-access.md` 09 and 11; `research/parts.md` 09 [21], [22], [24].
 
 | [INDEX] | [GAP]                                                                                                                                                                                                 | [TOUCHED_AT]                         | [EARLIER_RESEARCH_FOUND]                                                                               |
 | :-----: | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :----------------------------------- | :----------------------------------------------------------------------------------------------------- |

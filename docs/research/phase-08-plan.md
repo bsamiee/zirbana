@@ -20,6 +20,7 @@ Each governing line a fact read or run today makes false or stale, with replacem
 |  [08]   | STANDARD:219 open row [151], `delivery.md:199`, `:245` | `actions/runner-images` maps `ubuntu-latest` to 26.04 since commit `e015a08e76` of 2026-11-24 while GitHub's runners page still lists it under 24.04; `ubuntu26/20261122.9` holds Docker 29.4.2 and Buildx 0.39.1, and `ubuntu-24.04` and `ubuntu-24.04-arm` hold 28.0.4, which refuses API 1.53 (`Ubuntu2604-Readme.md:71-74`, `Ubuntu2404-Arm64-Readme.md:70-73`)                               | "Hosted jobs name `ubuntu-26.04`, and `ubuntu-26.04-arm` where every machine is arm64, never `ubuntu-latest`, whose image moves under a label"; open row [151] closes                                                                                                                                                 |
 |  [09]   | STANDARD section 03                                    | `serde-saphyr` 3.0.0-rc.1 is in use at `BASE` in `catalog` for `pnpm-lock.yaml` (`Cargo.toml:131`, `crates/catalog/src/bases/closure.rs:113`) with no ledger row, and phase [08] writes YAML with it                                                                                                                                                                                              | Row "YAML: `serde-saphyr` at its release candidate", section 02.1 [01]                                                                                                                                                                                                                                                |
 |  [10]   | ARCH:640 trial [17], open row [89]                     | Maturin 1.16.0 built the source distribution from `manifest-path = "../../../crates/cli/Cargo.toml"`, and it holds `Cargo.toml`, `Cargo.lock`, ten crates, and every `include_str!` pin, and leaves out `rust-toolchain.toml` and `.cargo/config.toml`, while `crates/cli/src/main.rs:3` and `crates/drivers/src/lib.rs:2` enable nightly feature gates (run 05.2 [05])                           | Gap 04.11 [02]: the trial's claim holds, and what an installer builds from that archive does not                                                                                                                                                                                                                      |
+|  [11]   | DESIGN decision [505]                                  | Engines measure 6,836,064 bytes on `aarch64-apple-darwin`, 7,128,992 on `aarch64-unknown-linux-musl`, and 9,313,392 on `x86_64-unknown-linux-musl`, 93% of crates.io's 10 MB, where [505] gives 2.2 and 2.9 MB; of the macOS engine's 5.2 MiB of text, TLS takes about 0.9 MiB and `regex` under `tracing-subscriber`'s `env-filter` 195 KiB                                                      | [505]'s reason gives the three sizes and the x64 musl engine's margin under crates.io's limit                                                                                                                                                                                                                         |
 
 Lines of research files that delivery reads, each made stale by a decision or a reading of the same day:
 
@@ -97,6 +98,18 @@ Read on 2026-11-25 through `gh api repos/<repository>/releases` and each vendor'
 |  [11]   | Self-hosted runner registration | `generate-jitconfig` needs administration of the repository and serves one job; GitHub states a self-hosted runner "should almost never be used for public repositories"                                                                                                                | D13               |
 |  [12]   | GitHub App manifest flow        | Form posted to `https://github.com/settings/apps/new`, a redirect with `code`, and `POST /app-manifests/{code}/conversions` within an hour returning `id`, `pem`, and `webhook_secret`; a person clicks Create in a browser                                                             | Integrations [I2] |
 |  [13]   | GitHub's provider               | `terraform-provider-github` v6.13.0 (2026-07-08)                                                                                                                                                                                                                                        | D3                |
+
+Which vendor takes a GitHub OIDC token in place of a stored credential, for D3:
+- AWS takes one through `configure-aws-credentials` v6.3.0, and Google Cloud through Workload Identity Federation and `google-github-actions/auth` v3
+- 1Password takes one in public preview through `load-secrets-action` v5's Workload Identity, and `OP_INTEGRATION_KEY` stays a secret
+- Docker Hub takes one for organization accounts alone, through `docker/login-action` 4.5.0 or later and `DOCKERHUB_OIDC_CONNECTIONID`
+- Backblaze B2 takes one in Early Access through 2027-01-31, by request to its sales team, issuing S3-compatible credentials alone
+- Cloudflare has no OIDC exchange for API tokens, and the `cloudflare/oidc-auth-action` a blog names answers 404
+- Stripe's OIDC login is a private preview for AWS and Google Cloud alone, and Hetzner, Fly.io, Resend, and Postmark take no OIDC token
+- `secrets: inherit` passes secrets to a reusable workflow only within one organization or enterprise
+- `actions.lock` pins no reusable workflow called at `jobs.<id>.uses`, which a full SHA pins, and locks no container image
+- A composite action cannot carry a lockfile of its own yet
+- `github_actions_secret` keeps its value out of OpenTofu state through `value_encrypted`, sealed to the repository's public key
 
 ## [03]-[SLICES]
 
@@ -261,6 +274,12 @@ Each behavior a slice's tests need that no decision states, with the pick this f
 |  [02]   | Whether `zirbana` publishes a source distribution | None; one holding `rust-toolchain.toml` and `.cargo/config.toml` | None: the engine is a static binary per platform (ARCH:276-278), and the archive maturin writes builds only on the dated nightly it leaves out, so an installer on another platform meets a failed build in place of PyPI's "no matching distribution"; trial [17]'s case holds that maturin writes it | `default`                     |
 |  [03]   | Where the platform builds run                     | One Mac; a matrix of hosted runners                              | Matrix of hosted runners per target, the musl builds with zig as ledger row [39] states, macOS arm64 on a macOS runner, and the member image's amd64 half on a native amd64 runner (open row [174])                                                                                                    | `default`                     |
 
+Package managers as D14 meets them:
+- NuGet extracts a zip entry of mode 0644 as 0744, owner-execute alone, so the engine in `Zirbana` starts for the user who restored it
+- `pnpm add <tgz>` writes an absolute `file:` path into `package.json`, where npm writes a relative one
+- pnpm takes a registry document with no `time` field and no `integrity` and refuses neither
+- pnpm resolves `optionalDependencies` from the registry on each install not frozen, excluding one no registry holds as `could not be resolved`
+
 ## [05]-[TRIALS]
 
 ### [05.1]-[OWED]
@@ -312,6 +331,7 @@ What phase [08] needs from work landed or owed before it, and what it gives late
 - Unverified: a `type=gha` export from `Control.Solve` with only `url_v2`, settled by one job running the probe of `research/behind/plan-07-build.md` row 5 with the cache attributes
 - Unverified: the error a bearer registry answers to an anonymous push with no session, settled by one `Control.Solve` with `push=true` to a private GHCR repository
 - Unverified: a build of `zirbana`'s source distribution, settled by `uv build` of the archive under a stable default toolchain
+- Unverified: why a one-file restore with a local `Zirbana` takes 8.7 to 22.7 s beside nuget.org, settled by one restore with NuGet audit off
 - Unverified: whether a hosted runner's daemon uses the containerd image store, settled by `docker info --format '{{.DriverStatus}}'` in one job
 - Unverified: the runner user's access to `/run/docker.sock` with no `sudo` on `ubuntu-26.04`, settled by `id; docker info` in one job
 - Unverified: the form of `actions.lock`, settled by `gh actions-lock` v0.5.1 on a workflow of `delivery 05.1` before D2's golden file

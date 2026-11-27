@@ -118,11 +118,17 @@ Machines of every environment join `network`'s tailnet in kernel TUN mode with t
 - Engine changes only `tagOwners`, `grants`, `autoApprovers`, and `ssh` entries naming its own tags, keeps every other entry, and refuses at plan a person's rule that grants its tags
 - `tailscale_acl` of the Terraform provider does not enter, since it owns the whole policy file (`terraform-provider-tailscale@v0.30.0:docs/resources/acl.md`), which two backends cannot each own
 - Grants name the environment's tag and its ranges in both `src` and `dst`; Tailscale SSH rules give CI's tag `accept` and a person `check`; `WhoIs` of a node is a process's machine identity (`behind/product.md` F12)
+- Headscale, a self-hosted control plane, lacks Serve, Funnel, Tailscale Services, and workload identity federation
+- Under Headscale CI holds a stored pre-auth key, and no Terraform provider serves Headscale
+- NetBird joins CI by a stored setup key with no OIDC workload join, and its identity is groups on peers with no `WhoIs`-like API
+- Nebula has no API, so the engine would hold its CA key
+- Idle memory: `tailscaled` 8.0 MiB, NetBird client 32.4 MiB, Nebula lighthouse 3.5 MiB, Headscale 26.1 MiB
 
 Each machine's Docker network for the environment holds every rule a packet between machines needs before Docker restores a container at boot:
 - Bridge takes `com.docker.network.bridge.enable_ip_masquerade=false`, `com.docker.network.bridge.trusted_host_interfaces=tailscale0`, and `com.docker.network.driver.mtu=1280`, each kept by Docker with the network and applied at its own start
 - Baseline unit `zirbana-network`, ordered `Before=docker.service`, writes a `DOCKER-USER` accept from `tailscale0` to the bridge and a masquerade chain of the engine's own that returns for `10.192.0.0/10` and masquerades the rest
 - Docker never writes `DOCKER-USER` or that chain, so their order against Docker's rules holds through a daemon restart and a reboot alike
+- Docker 29's nftables firewall backend is experimental and holds no `DOCKER-USER` chain, so these rules hold on its iptables backend alone
 - MTU 1280 is set because Tailscale clamps the MSS of TCP alone (`util/linuxfw/iptables_runner.go:335-346` at v1.104.7)
 
 Trial of 2026-11-25, two Docker 29.10.1 machines routing each other's container `/24`, the outer interface `eth0` standing for `tailscale0`, and a `restart: always` `traefik/whoami` on the second:
@@ -152,6 +158,16 @@ Each `needs` key keeps one identity and one property list under every form; its 
 - Every container takes `--dns` of its machine's CoreDNS, search `internal`, and `ndots:1` from its first create, since DNS settings are fixed at create and a later machine would otherwise recreate every container
 - Calls between apps pass through the caller's machine's proxy, which routes by host over every ready replica of its location with the checks of section 03.4 and fails over to every replica, since preferring a machine's own replica sends that machine's whole load to one copy (Kubernetes `types.go:5236-5241` at v1.37.2 warns the same of `PreferSameNode`)
 - DNS order balances nothing: glibc sorts answers by RFC 6724 and musl does not, and a peer offline on the tailnet says nothing of a service's readiness (second round F9)
+- CoreDNS `hosts` answered two private IPv4 addresses in file order, which neither glibc nor musl reordered
+- CoreDNS `loadbalance round_robin` gave 6 of 8 lookups the local address first
+- libpq 19 tries every address in order, `connect_timeout` applying per address and waiting forever by default
+- Node's `autoSelectFamily`, on by default, tries every address and starts the next at once on a failure or after 500 ms
+- Python's `create_connection` and .NET try each address in turn, with no Happy Eyeballs and no timeout per attempt
+- .NET on Unix stops after one failed address where the socket handle was exposed
+- All four clients move on at once when a port refuses; when packets drop silently, only Node moves on quickly by default
+- Machine whose tailnet port was dropped took a client 134 s to pass, the kernel's `tcp_syn_retries` of 6, the default case for Python and .NET
+- Frozen machine (`docker pause`) completed the TCP handshake, then the client hung past 200 s with no reply
+- Stopped replica on a live machine failed over in 4.13 s under glibc, a host-unreachable error once ARP failed
 - Uncloud answers names with healthy containers alone, from a store its daemon on each machine keeps (`internal/machine/dns/resolver.go:104`); the engine holds no resident agent on a machine (`DESIGN.md` section 13), and the proxy is the resident health checker each machine already runs
 - Under a hosted form `HOST` is the vendor's host, since PostgreSQL's `verify-full` compares the requested host with the server certificate, so an engine alias in front of a vendor fails it
 - Changed value (a move, a hosted form, a TLS mode) releases each process holding it, and `plan` names each
@@ -178,6 +194,8 @@ A hostname takes one edge form for every replica behind it, chosen by the zone's
 - Machines without a public address serve through the proxies that have one, over the tailnet, so a private machine adds no edge form; under row [01] an environment with no public machine is refused naming `proxy: true` of its zone, and a zone whose vendor holds no proxy form refuses `proxy`
 - Tunnel CNAMEs cannot share their name with address records (Cloudflare DNS documentation, second round F10), so the form is the hostname's, never a machine's
 - Under row [02] ports 80 and 443 close at the machine vendor's firewall, and a connector beside each proxy dials out
+- Under row [01] Firefox tries a hostname's next address after 250 ms, and Chrome's 250 ms fallback is off by default
+- Chrome on a silently dead address can stall a first connection for the OS connect timeout, 20 to 190 s
 - Proxied address record retries another origin with no health state, and a Tunnel gives health of connectors and the nearest one for free, so the proxied record leaves and decision [530] with it
 - Under row [01] the engine orders each name once, holds it in the store, writes it to every proxy, and renews on schedule: two Traefik instances under HTTP-01 got one certificate and one 403 in the second draft's Pebble run, and Let's Encrypt allows 5 per exact set of names a week
 - Open row [165] closes with no trial: no record the engine writes is proxied in front of an origin that holds its own certificate
@@ -225,6 +243,11 @@ Each hosted form serves one category and holds that category's contract, or the 
 - Upstash replicates asynchronously from a leader per key, reads from any replica, repairs a partition by last writer wins, and gives only eventual consistency, with read-your-writes on one connection (`upstash.com/docs/redis/features/consistency`), so a lock or a lease can be lost
 - Aiven for Valkey writes RDB snapshots at most every 10 minutes and no append-only file (`aiven.io/docs/products/valkey/reference/advanced-params`), so a restart loses up to 10 minutes of kept keys
 - Builder names one category, so `upstash.redis()` serving three leaves (decisions [164] and [169], second round F2)
+- Neon's 19.0 carries no GA label, and on 19 Neon lacks its Data API, Realtime, and `anon`
+- Aiven serves 19 from 2026-11-19, Ubicloud's CLI lists it, and Azure serves it in preview in East Asia alone
+- Aurora and Cloud SQL stop at 18.6, AlloyDB at 18, and PlanetScale at 18.7, and Xata offers 14 to 18
+- Prisma's PostgreSQL offers 17 and Nile 15; no 19 service ships pgmq, and no vendor ships pg_partman 5.5.1
+- ElastiCache Serverless fixes `volatile-lru`, evicting only keys with a TTL, so a cache there fills with keys set without one
 - Each PostgreSQL instance is a Neon project of its own, so `main`, `identity`, and `relay` keep the restore boundaries they had on a machine, and a database restore at Neon takes its whole branch (`work-model.md` section 04)
 - Option a form lacks is refused by name, naming the form and the vendors that hold it, and a held `major` the vendor does not serve is refused as a conflict of fact
 
@@ -260,6 +283,13 @@ Every move takes the same phases, each recorded in the store with source and tar
 - Large objects never replicate logically, so row [02] refuses a source holding one, and zero lag proves nothing of a copy until step 2 (second round F1)
 - Sippy can return an object deleted at the source and keeps not every metadata field (Cloudflare's Sippy page), so row [04] copies and never reads through
 - Second draft's Valkey trial got `READONLY` 25 times of 25 on one held connection after `FAILOVER`, so writes failed rather than landed, and killing the source's clients ends it
+- Valkey refuses `FAILOVER TO <container name>` as "not a replica" and takes only the address the primary lists in `INFO replication`
+- With that address `FAILOVER` held writes 0.94 s, partial resync worked both ways, and both servers held the same state
+- `REPLICAOF` took 5.64 s, 4.3 s of it the default 5 s `repl-diskless-sync-delay`, which 0 removes
+- PgBouncer caches DNS for 15 s whatever the record's TTL (`dns_max_ttl`) and hides server terminations from its clients
+- Behind step 3's `NOLOGIN` fence, an old PgBouncer reconnects to the fenced source for up to 15 s and app pools stay attached to it
+- Parallel dumps write a directory, so `pg_dump -Fd -j` cannot pipe into a restore, and a dump from 19 is not promised to load into an older major
+- Small database's `pg_dump -Fd -j4` took 0.34 s and `pg_restore -j4` 1.66 s, so a move by dump held writes 2.0 s at that size
 - Second draft measured row [02] holding writes 0.82 s under 200 transactions a second behind an overridable read-only setting, which the server fence of step 3 replaces; the outage of step 4 and rows [01] and [04] are unmeasured
 - Once the target takes writes the source is no rollback target, so step 6 keeps it for recovery alone
 - Moves between scheduling values are the same moves: a StatefulSet's volume is a new target on a node

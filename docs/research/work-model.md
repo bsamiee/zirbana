@@ -176,13 +176,41 @@ Crash recovery keeps every committed transfer. A restore of one database rolls b
 
 ### [04.2]-[HOSTED]
 
-The vendor table of the second round stands (Neon, Supabase, RDS, Cloud SQL, Crunchy Bridge, PlanetScale), with these corrections:
+Hosted PostgreSQL vendors:
+
+| [INDEX] | [VENDOR]       | [MAJOR_19]               | [PG_PARTMAN]     | [SUBSCRIBER]               | [INACTIVE_SLOT]                |
+| :-----: | :------------- | :----------------------- | :--------------- | :------------------------- | :----------------------------- |
+|  [01]   | Neon           | Yes, from 2026-11-19     | 5.5.0, not on 19 | Yes, not within one branch | Removed after about 40 h       |
+|  [02]   | Supabase       | No: 15 and 17            | 5.3.1            | Unverified                 | Kept                           |
+|  [03]   | RDS            | Preview alone            | 5.4.3            | Yes                        | Kept, dropped by hand          |
+|  [04]   | Cloud SQL      | No, within 90 days of GA | 5.4.3, no worker | Yes, not on HA             | A major upgrade deletes all    |
+|  [05]   | Crunchy Bridge | No: 15 to 18             | Offered          | Yes, customer is superuser | Unverified                     |
+|  [06]   | PlanetScale    | No: 17 and 18            | 5.5.0 on 17, 18  | Yes                        | Notice, then lost after 3 days |
+
+- Neon gives 500 databases per branch with `CREATE DATABASE`
+- Supabase keeps one `postgres` database per project, where `CREATE DATABASE` runs and its tooling ignores the rest
+- RDS Proxy pins a session that runs `LISTEN`, and each vendor offers a direct endpoint beside its pooler
+- PlanetScale documents `ALTER ROLE … SET` of `statement_timeout`, `idle_in_transaction_session_timeout`, and `transaction_timeout`
+- Supabase documents `ALTER ROLE … SET` of `statement_timeout`
+- Point-in-time restore takes a whole branch, instance, or cluster at every vendor, to the millisecond at Neon and the minute at Crunchy Bridge
 - Every vendor installs the work schema as plain SQL: functions in `plpgsql` and `sql` over tables, `uuidv7()` and `md5()` of the core server, and no extension
 - A vendor offering no major 19 is refused under the held major; Neon offers 19 (`neon.com/blog/postgres-19-is-out-try-it-on-neon`)
 - Neon bills compute, not databases (WM2 F11): the databases of one project share one compute, and any poll shorter than five minutes keeps it awake, 0.25 CU for 30 days being 180 CU-hours against the free plan's 100 per project; the free plan holds 1 GB of storage per project, which outboxes, receipts, and logs count against, and the plan states both
 - LISTEN fails through every vendor's transaction-mode pooler, and no part of this form uses it
 - NATS's one hosted form is Synadia Cloud, whose Personal plan reads as $0 with 10 connections, 5 GiB of storage, and 10 GiB of traffic, in secondary listings (`docs.synadia.com/cloud/pricing` did not render its table); no machine or database vendor of this product offers it
 - `ALTER ROLE … SET` and `SET ON PARAMETER temp_file_limit` stay unverified at each vendor (section 07)
+
+### [04.3]-[CLUSTER]
+
+CloudNativePG `v1.30.2`:
+- `Database` declares `owner`, `schemas` with owners, and `extensions` with a version and a schema
+- Managed roles take `connectionLimit` and role flags, and no field sets `ALTER ROLE … SET`
+- Role reconciler emits `ALTER ROLE <name>` with options and a password alone
+- Per-role `transaction_timeout`, the other timeouts, and `temp_file_limit` therefore need SQL the engine runs outside the operator
+- Defaults are `wal_level=logical`, `max_replication_slots=32`, `wal_keep_size=512MB`, and `max_slot_wal_keep_size` -1
+- `Subscription` requires `externalClusterName` and has no slot step, so one inside a cluster needs a slot made by hand and `create_slot: 'false'`
+- In-place major upgrade by `pg_upgrade --link` sets `max_slot_wal_keep_size=-1` and, on 18 and later, `idle_replication_slot_timeout=0` while it runs
+- `Pooler` runs PgBouncer in session or transaction mode
 
 ## [05]-[QUESTIONS]
 
@@ -328,6 +356,9 @@ Where two requests share a server, a limit, or a failure under this form, agains
 - `transaction_timeout` stays off every runtime role, since round three's R2 ended a long read's session
 - `temp_file_limit` holds per process and leaves explicit temporary tables out, so each role takes the limit that keeps its connections' sum under half the instance's free volume at apply, beside the streams' quarter
 - `CONNECTION LIMIT` is approximate under a race (`CREATE ROLE`), so `max_connections` sits above the sum of every role's limit with the superuser reserve
+- Polling empty queues every 50 ms, 8 receivers over 1 database made 149 polls a second on 8 connections at 11% of a core
+- Same 8 receivers over 5 databases made 779 polls a second on 40 connections at 16% of a core
+- At decision [306]'s 4 connections per URL, 8 receivers over 5 databases hold 160, past 19.0's default `max_connections` of 100
 
 ### [05.7]-[COMPANIES]
 
@@ -394,24 +425,24 @@ Landed code:
 
 ## [09]-[PHASES]
 
-| [INDEX] | [SLICE]                                                                                    | [PHASE]                          | [WAITS_ON]                            |
-| :-----: | :----------------------------------------------------------------------------------------- | :------------------------------- | :------------------------------------ |
-|  [01]   | Work schema SQL, `install`, its versions                                                   | [W2], PostgreSQL store           | Decisions [560], [561], and [563]     |
-|  [02]   | Lease, token, deadline, retry, kill                                                        | [W2]                             | Slice [01]                            |
-|  [03]   | Mover: admission, acknowledgment, retirement, high-water                                   | [W2]                             | Slice [01], decision [562]            |
-|  [04]   | Steps, sleeps, waits, events, operations                                                   | [W2]                             | Slice [02], decision [565]            |
-|  [05]   | Stream log, head, groups, partitions, allocation                                           | [W2], in place of Valkey's       | Slice [03], decisions [572] and [574] |
-|  [06]   | Retention by the mover                                                                     | [W2]                             | Slices [03], [05], decision [571]     |
-|  [07]   | `ctx.step`, `ctx.sleep`, `ctx.wait`, `ctx.key` in bindings                                 | [W3]                             | Slice [04]                            |
-|  [08]   | `receive` and `database` in `document`                                                     | [06] S2                          | Decision [559]                        |
-|  [09]   | Image without pgmq and pg_partman's preload                                                | [06] S1, reopened                | Decision [560]                        |
-|  [10]   | Queue and stream shares, the mover's roles                                                 | [06] S9                          | Slices [01], [08], S7                 |
-|  [11]   | Role bounds                                                                                | [06] S7                          | Decision [566]                        |
-|  [12]   | Records, Valkey per `kv()`, a stream's record                                              | [06] S8 and S10                  | Decisions [564] and [568]             |
-|  [13]   | Fixture copy per scope                                                                     | [06] S12                         | Slice [10], decision [570]            |
-|  [14]   | The mover as a derived process of `up` and of a machine                                    | [06] beside `up`, then [07]      | Slice [03]                            |
-|  [15]   | Restore of one database, its reopening and its list, the backup-age metrics and their rule | [08] D9                          | Slice [03], decisions [569] and [651] |
-|  [16]   | Home move                                                                                  | [09], with decision [624]'s move | Slice [03], decision [575]            |
+| [INDEX] | [SLICE]                                                                                    | [PHASE]                     | [WAITS_ON]                            |
+| :-----: | :----------------------------------------------------------------------------------------- | :-------------------------- | :------------------------------------ |
+|  [01]   | Work schema SQL, `install`, its versions                                                   | [W2], PostgreSQL store      | Decisions [560], [561], and [563]     |
+|  [02]   | Lease, token, deadline, retry, kill                                                        | [W2]                        | Slice [01]                            |
+|  [03]   | Mover: admission, acknowledgment, retirement, high-water                                   | [W2]                        | Slice [01], decision [562]            |
+|  [04]   | Steps, sleeps, waits, events, operations                                                   | [W2]                        | Slice [02], decision [565]            |
+|  [05]   | Stream log, head, groups, partitions, allocation                                           | [W2], in place of Valkey's  | Slice [03], decisions [572] and [574] |
+|  [06]   | Retention by the mover                                                                     | [W2]                        | Slices [03], [05], decision [571]     |
+|  [07]   | `ctx.step`, `ctx.sleep`, `ctx.wait`, `ctx.key` in bindings                                 | [W3]                        | Slice [04]                            |
+|  [08]   | `receive` and `database` in `document`                                                     | [06] S2                     | Decision [559]                        |
+|  [09]   | Image without pgmq and pg_partman's preload                                                | [06] S1, reopened           | Decision [560]                        |
+|  [10]   | Queue and stream shares, the mover's roles                                                 | [06] S9                     | Slices [01], [08], S7                 |
+|  [11]   | Role bounds                                                                                | [06] S7                     | Decision [566]                        |
+|  [12]   | Records, Valkey per `kv()`, a stream's record                                              | [06] S8 and S10             | Decisions [564] and [568]             |
+|  [13]   | Fixture copy per scope                                                                     | [06] S12                    | Slice [10], decision [570]            |
+|  [14]   | The mover as a derived process of `up` and of a machine                                    | [06] beside `up`, then [07] | Slice [03]                            |
+|  [15]   | Restore of one database, its reopening and its list, the backup-age metrics and their rule | [08] D9                     | Slice [03], decisions [569] and [651] |
+|  [16]   | Home move                                                                                  | [07] S20, [10], and [11]    | Slice [03], decision [575]            |
 
 - Phase [W4] of round three leaves: steps are functions of the same schema and land in [W2], and their surfaces in [W3]
 - Slice [01]'s first test is section 05.2's cases W1 to W8 as a live case of `live-tests` over the worker's `postgres` store, and slice [05]'s is section 05.4's PostgreSQL run

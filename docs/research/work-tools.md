@@ -304,7 +304,12 @@ Paced at 2,000 a second for 120 s with and without one session holding a `REPEAT
 
 - Reads are batches of up to 16; with the snapshot held, batches a second fell at every sample (410, 194, 107, 80, 54, 50 for pgmq) while sends held 2,000, and the backlog grew from the third sample on
 - Without it, autovacuum cleared dead rows between samples (pgmq 42,000 to 200,000), and the backlog stayed under 100
-- Both tables fell alike, so neither pgmq's move into an archive nor an update in place escapes a held horizon; `research/queue-model.md` section 03.4 measured the same horizon on one read, and PgQue's rotation by `TRUNCATE` (`research/queue-alternatives.md` section 05) removes dead rows with no vacuum
+- Both tables fell alike, so neither pgmq's move into an archive nor an update in place escapes a held horizon while its read scans from the oldest row; `research/queue-model.md` section 03.4 measured the same horizon on one read, and PgQue's rotation by `TRUNCATE` (`research/queue-alternatives.md` section 05) removes dead rows with no vacuum
+- Under a 140 s held snapshot plain pgmq fell to 35 batches a second with 135,293 waiting and a p99 wait of 52.3 s
+- Same table read with `msg_id >= <floor>` held 279 to 294 batches a second, a backlog of 5 to 76, and a p99 wait of 48.4 ms, every message archived
+- Floor sits in a sequence, and a ticker advances it to the first live id once every transaction older than its tick has ended
+- Dead rows still grew to 561,053 under the floor
+- Cursor over an insert-only log, PgQ's form, held 201 to 204 batches a second with 0 dead rows
 
 ### [12.4]-[VALKEY_STREAM]
 

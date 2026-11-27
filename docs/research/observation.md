@@ -235,6 +235,8 @@ Facts behind those rows that this round adds or corrects:
 - contrib v0.166.0 holds no rate-limiting processor among its 44 (`processor/` at the tag), so no Collector component bounds one producer's rate
 - The `exceptions` connector's default dimensions are `exception.type` and `exception.message` (`connector/exceptionsconnector/factory.go#L31-L37`), and it writes each counter into a new resource with no attribute of the producing one (`connector_metrics.go#L153`), so two replicas merge into one series and a message holding an id makes a series per occurrence [V5]
 - The `count` connector copies each producer's resource onto its counts (`connector/countconnector/connector.go#L84`) and counts span events by condition and attribute, writing delta sums (`counter.go#L139`)
+- Semantic conventions v1.45.0 deprecate exceptions as span events for exceptions in logs, which are stable
+- Instrumentations move under `OTEL_SEMCONV_EXCEPTION_SIGNAL_OPT_IN=logs` or `logs/dup`, and span events stay the default until that switch
 - Mimir rejects delta metrics unless `otel_native_delta_ingestion` is set, experimental (`mimir@mimir-3.2.6:pkg/util/validation/limits.go#L397`), and VictoriaMetrics stores deltas as they arrive and recommends converting them, so every metric reaches a store cumulative
 
 ### [04.3]-[MEASURED]
@@ -301,6 +303,19 @@ Grafana Cloud, read on 2026-11-25 (`grafana.com/docs/grafana-cloud/send-data/otl
 - It promotes `service.instance.id`, `service.name`, `service.namespace`, `service.version`, `deployment.environment.name`, `container.name`, `cloud.*`, and `k8s.*` names to labels, puts other resource attributes in `target_info`, and names the promoted list as a `MimirOTLPConfiguration` resource a stack can change, so `zirbana.process` needs that setting where the engine writes join [03]
 - It writes `service.namespace/service.name` as `job` and `service.instance.id` as `instance`, labels no portable rule reads
 - Its free tier is the one that holds a team of three at production use, so `grafana.cloud()` is the first hosted form; every other vendor takes its own dashboard and alert model, a module each with its own renderer of the read plane of join [17]
+
+Sentry 26.11.0, a hosted or self-hosted error tracker:
+- Self-hosted install refuses under 14,000 MB of RAM and 4 CPUs, and under `COMPOSE_PROFILES=errors-only` under 7,000 MB and 2 CPUs
+- Its ClickHouse 26.6 and later needs x86-64-v3 (AVX2)
+- It ingests OTLP traces and logs at `/api/{project_id}/integration/otlp/v1/{traces,logs}` under `x-sentry-auth`, and no metrics
+- Every SDK still needs a DSN, and errors reach it as Sentry envelopes alone
+- Node SDK 11.17.0 renamed `otlpIntegration` to `openTelemetryIntegration`, which sends nothing over OTLP
+
+Grafana provisioning:
+- `[plugins] preinstall` installs after startup, and `preinstall_sync` (`GF_PLUGINS_PREINSTALL_SYNC`) before it
+- Git Sync is generally available in 13.0, and syncing a whole instance stays experimental
+- `victoriametrics-logs-datasource` 0.34.0 carries signature `commercial`, a signed partner plugin
+- VictoriaTraces serves Grafana's built-in Jaeger datasource at `/select/jaeger`
 
 ## [05]-[QUESTIONS]
 
@@ -372,6 +387,8 @@ The store is three servers, one per signal, with vmalert and Alertmanager beside
 - Each takes OTLP over HTTP at a path per signal (`/opentelemetry/v1/metrics`, `/insert/opentelemetry/v1/logs`, `/insert/opentelemetry/v1/traces`), so one exporter per signal writes each
 - VictoriaMetrics serves the Prometheus query API that every rule and metric panel reads, and that Mimir under Grafana Cloud also serves [V6], with one difference at a threshold: `increase` over a series whose first sample already holds a count returned 6 on VictoriaMetrics and 0 on Mimir 3.2.6, and 6 against 6.5 over a counter grown from 0, until Mimir's `otel_created_timestamp_zero_ingestion_enabled` (experimental, `limits.go#L330`) brought it to 6.43 (second round, trial A), so the hosted form sets it, `count` is exact on VictoriaMetrics and extrapolated on Mimir, and [U3] holds burst and boundary cases; VictoriaLogs serves LogsQL with live tailing; VictoriaTraces serves Jaeger's and Tempo's query APIs
 - The three idle at 14 to 81 MiB together and held about 155 MiB under load [T2], where one ClickHouse idles at 721 [T3] and ClickStack at 1,352 [T7]
+- Victoria memory flags bound caches alone, "Allowed percent of system memory VictoriaMetrics caches may occupy", and no flag caps a whole process
+- vmalert with alerting rules refuses to start without one of `-notifier.url`, `-notifier.config`, or `-notifier.blackhole`
 - Each store runs with `-httpAuth.username` and `-httpAuth.password` from the secret store, VictoriaMetrics with `-deleteAuthKey`, and VictoriaLogs with `-delete.enable=false`, its default (each binary's `-help`)
 - Profiles take no store: OTLP profiles are Development, and none of the ten companies needs them in a first year (`coverage.md` section 02 row [58])
 
@@ -469,6 +486,7 @@ How a route is probed (F10):
 - The 10 subrequests left take one change of state: an installation token minted from the App's key, the issue found, and the issue opened or closed, further changes waiting for the next minute; state sits in one Workers KV key read each minute and written on a change alone, inside the free plan's 1,000 writes a day
 - The Worker fetches one known address of Cloudflare's own before its routes, so a failure of its own network is no failure of a route
 - A sixth backend on one Cloudflare account is refused at planning, naming the account's five triggers
+- Cron triggers run in UTC each minute at most, and a trigger change takes up to 15 minutes to reach every location, missing runs meanwhile
 - Outside, where the zone is elsewhere: a scheduled job of the generated workflow on the `ubuntu-slim` runner, every 5 minutes on a public repository and every 30 on a private one, where 1,440 jobs a month at $0.002 a minute take $2.88 of the Free plan's $12 of compute, reporting only on a change of state; the plan prints the minutes it spends, and since GitHub delays or drops scheduled jobs under load and disables a public repository's schedules after 60 days with no activity, the daily drift job enables the probe's workflow again and the plan states the delay
 - A backend with no zone has no route to probe
 
@@ -568,7 +586,6 @@ Lines of the specs that change:
 - `SHAPE:403-405` gain that `exec` exports its process's output and `up` starts the telemetry instance of `local` with its parts, Grafana excepted
 - `SHAPE:437` section 05.1 gains a line that every process also receives OpenTelemetry's own variables
 - `SHAPE:817` the absent list gains a collector file, dashboard JSON, alert rules, and a probe list
-- `shape-whole.md:150` has `grafana.cloud()`'s ruler and alert manager evaluate and route the rules, where vmalert and Alertmanager stay on the environment's machine under every form here, so that line changes
 - `shape-whole.md` section 02.2's `alerts: [pagerduty.service(...)]` becomes `oncall`, section 02.7 row [14] loses `instance(telemetry, 'main', { retention })`, and its rows [new-10] and [new-11] stand as decisions [586] and [587] amend them
 
 Landed code these change, read at `BASE`:

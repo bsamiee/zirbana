@@ -170,6 +170,9 @@ A sender's outbox in `app_a` on container `a`, forwarded into pgmq on container 
 - Exactly-once forwarding in cases [07] and [08] follows from apply committing its replication origin's progress with the trigger's send in one transaction
 - Subscriptions to a database of their own instance need their slot made apart and `create_slot = false`, or `CREATE SUBSCRIPTION` waits on itself
 - Both clocks are one guest's, so case [06] measures forwarding and no clock skew
+- Apply runs with `session_replication_role=replica`, so a `BEFORE INSERT` trigger fires only as `ENABLE ALWAYS` or `ENABLE REPLICA`
+- Under apply row triggers fire and statement triggers do not
+- Subscription's initial table copy fires row and statement triggers for `INSERT`, so one made over a non-empty outbox forwards each held row again
 - Publication row filters carry one home's queues, so a sender instance publishing to two homes holds two publications and two slots
 - Slots left unread hold WAL with no bound while `max_slot_wal_keep_size` is -1
 
@@ -283,7 +286,7 @@ What the drafted rows change in code at `HEAD`, each row standing only as far as
 ## [10]-[UNVERIFIED]
 
 - Unverified: whether a timeout per role (`transaction_timeout`, `idle_in_transaction_session_timeout`) bounds section 03.4's case [02] without ending a consumer's long reads, settled by the churn of section 03.4 under each setting
-- Unverified: Prisma, Drizzle, EF Core with Npgsql, SQLAlchemy, Django, and `sqlx` against a role whose tables sit in a schema of its `search_path`, settled by each one's migration and query against such a role; Prisma qualifies names with its own schema setting
+- Unverified: Django and `sqlx` against a role whose tables sit in a schema of its `search_path`, settled by each one's migration and query against such a role; Prisma 8, Drizzle 1.0, SQLAlchemy, and EF Core ran on 19.0, and Prisma and Drizzle failed to migrate as a role owning its schema alone
 - Unverified: a keyed send forwarded by section 04.2's trigger, its `ON CONFLICT … DO SELECT` under apply, settled by two forwarded sends of one key
 - Unverified: a receiver down past a bounded `max_slot_wal_keep_size`, whose slot is invalidated and whose unsent outbox rows are lost, settled by the case [07] run with a small bound
 - Unverified: logical replication publisher and subscriber at Neon, Supabase, and RDS, with `pg_create_subscription` and pgmq present, settled by each vendor's extension and replication pages and one subscription each

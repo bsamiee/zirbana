@@ -185,5 +185,4 @@ Where peers keep binding crates, schema files, and tasks. `rust-architecture.md`
 - Unverified: Restate's crash recovery by server replay, and Temporal's tracing living in language interceptors
 - Unverified: the exact Docker error for remove-on-stop with a restart policy, and that Docker never restarts an unhealthy container, where no page read states it
 - Unverified: that `newsyslog` cannot rotate a log file launchd holds
-- Unverified: that maturin builds a source distribution when `Cargo.toml` is outside the folder of `pyproject.toml`
 - Unverified: the pages behind section 07, which its readers did not record

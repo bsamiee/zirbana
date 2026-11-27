@@ -46,6 +46,7 @@ Each row of `STANDARD.md` section 03 against its crate's newest release:
 - Every crate a manifest names is at its newest release on 2026-11-24
 - `syn` 2.0.119 compiles for `derive_more-impl`, `kinded_macros`, and `nutype_macros`, by `cargo tree -i syn@2.0.119`; `serde_derive`, `thiserror-impl`, `schemars_derive`, `clap_derive`, and `genco-macros` read `syn` 3
 - `convert_case` 0.10 compiles for `derive_more-impl`, and 0.11 for `kinded_macros` under `nutype_macros`; `derive_more` main moved to 0.11 (`impl/Cargo.toml:29`), unreleased
+- [25]: `csbindgen` 1.9.8 writes `[DllImport]` and no `LibraryImport`; `interoptopus_csharp` 0.16.6 writes `[LibraryImport]` and needs Rust 1.93
 
 ## [02]-[MEMBERS_IN_USE_CRATES]
 
@@ -71,7 +72,7 @@ Members of a crate a manifest names that replace a hand-written form in the code
 - `nutype` 0.8.0 refuses a `#[schemars(..)]` attribute inside `#[nutype]` (`src/common/parse/meta.rs:178`), and its own comment there says it "hand-writes JsonSchema" where the derive is transparent (`src/string/generate/traits/mod.rs:127`)
 - `nutype` 0.8.0 appends `Expected valid <Type>` to every refusal it decodes (`src/common/generate/traits.rs:528`), `STANDARD.md` open question [09]
 - `genco` 0.20.1 offers `block_comment` and `comment` for Java and C# alone (`src/lang/csharp/mod.rs:281`, `:312`), so a JSDoc block in TypeScript stays hand-built with `static_literal`
-- `clap` returns exit code 2 for a usage error (`clap_builder-4.6.7/src/util/mod.rs:32`, `src/error/mod.rs:233`), where `sysexits::ExitCode::Usage` is 64, so `main.rs:64` and `xtask/src/main.rs:15` map it by hand
+- `clap` returns exit code 2 for a usage error (`clap_builder-4.6.7/src/util/mod.rs:32`, `src/error/mod.rs:233`), where `sysexits::ExitCode::Usage` is 64, so `main` of `crates/cli/src/main.rs` and `execute` of `xtask/src/main.rs` map a parse error to it by hand
 - `schemars` 1.2.3 integrates `jiff` 0.2 alone (`Cargo.toml:153`), and no `bytesize`, `nonempty-collections`, or `nutype` type, so `with = "String"` and `with = "Vec<String>"` with `length(min = 1)` stay at `measure.rs:15`, `:34`, `keep.rs:107`, `local.rs:47`, `:66`
 - `nonempty-collections` 1.4.0 has optional `either`, `indexmap`, `itertools`, `rand`, and `serde` alone (`Cargo.toml:47` to `:67`), and no `schemars` feature
 - `fs-err` 3.3.2 has a `debug` feature that adds path facts to an error, and the workspace enables none
@@ -79,6 +80,15 @@ Members of a crate a manifest names that replace a hand-written form in the code
 - `serde_derive` 1.0.229 gives every struct a `visit_seq` but an untagged struct variant and a struct with a `flatten` field, and no attribute turns it off, so `serde_json` reads a record from `[` as from `{` (`src/de/struct_.rs:70-96`, `serde_json src/de.rs:1820-1858`)
 - Issue serde-rs/serde#1587 on that decode is open since 2019, pull request #2639 adding an attribute is unmerged since 2023, and `serde_with` 3.25.0 has no adapter that reads a struct from a map alone
 - `Object` of `types` refused every one of 213 lists put in place of the golden documents' objects, where the worker's `Message` and `Outcome`, `planner::colima`'s status record, and `codegen`'s and `xtask`'s records decode one
+- A plain derive with `Object` and `Word` removed accepts a list for a record and `{"<word>": null}` for a unit variant, refusing neither
+- Validation by `jsonschema` or `boon` before decode loses each refusal's line and column, and `jsonschema` fails the bans on a second `getrandom`
+- `garde`, `validator`, and `serde_valid` reduce each rule to text per field, and none types a subject or reads the whole document
+- `miniserde`'s error holds no path, and `merde` reads external tags alone
+- `musli` 0.2.1 refuses a list for a record and a null unit variant, and refuses `"ephemeral"` for a unit variant of a mixed enum
+- `musli` 0.2.1 accepts an unknown field, names no field path, and holds no `rename_all` of lowercase words
+- `facet` 0.50.0-rc.7 accepts `{"docker": null}` as the default, `{"login": {}}` for a unit variant, and a repeated key's last value
+- `facet` 0.50.0-rc.7 compiles no `default_field_values` field, and its JSON Schema holds no extension key, `$defs`, or `minItems`
+- `#[serde(untagged)]` buffers into `Content` and loses the exact field path, so a union of forms keeps a hand-written `Tagged` decoder
 
 ## [03]-[CONCERNS_WITHOUT_A_ROW]
 
@@ -135,6 +145,8 @@ What the text crates in use accept, read from source:
 |  [05]   | `bytesize` 2.7.0 | Its `Deserialize` reads an integer or a string through `deserialize_any`                                         | `src/serde.rs:22` to `:50`         |
 |  [06]   | `jiff` 1.0.2     | `Span` serde helpers in `fmt::serde::span::friendly::compact`, and `unsigned_duration` for `std::time::Duration` | `src/fmt/serde.rs:381`, `:1589`    |
 
+- [06]: `unsigned_duration` refuses `2d` as a calendar unit and accepts `PT0s`, where the worker's durations take days and refuse zero
+
 ## [05]-[CANONICAL_JSON]
 
 RFC 8785 canonicalizers on crates.io, searched by `canonical json`, `jcs`, and `rfc 8785`:
@@ -172,6 +184,12 @@ What derives a description of the Rust types, and what writes source text of ano
 - `schemars` includes transforms `RecursiveTransform`, `ReplaceBoolSchemas`, `RemoveRefSiblings`, `SetSingleExample`, `ReplaceConstValue`, `ReplacePrefixItems`, `AddNullable`, `ReplaceUnevaluatedProperties`, and `RestrictFormats` (`src/transform.rs:262` to `:601`)
 - None of rows [02] to [06] writes builder functions from a per-type annotation, by each crate's description on crates.io; `BRIEF.md:249` refuses a general client generator
 - `cargo xtask check` on the working tree of this reading fails with `$defs.Attempts: missing field properties`, since `description.rs:41` reads every `$defs` entry as a builder shape
+- `specta` exports no const generic, so no `Id<{ Kind::… }>`, and `#[specta]` takes no free key
+- `ts-rs` and `tsify` return text with no model, and `typeshare`'s decorators are closed to Swift and Kotlin
+- `typeshare-core` 1.13.4 reads Rust's syntax tree, writes types with no builders, and pulls `convert_case` 0.8 and `itertools` 0.14
+- `oxc_codegen` and `swc_ecma_codegen` copy comments from source text by span, so a built tree needs each comment's position planted
+- `oxc_syntax` 0.160.0 pulls seven `oxc_*` crates and `phf`, and its keywords omit strict mode's `arguments` and `eval`
+- `ruff_python_codegen` and `ruff_python_ast` 0.0.23 are internal crates with no stable API, the tree holds no comment, and neither holds a `kwlist`
 
 ## [07]-[TESTS]
 
@@ -547,6 +565,9 @@ HTTPS fetch, from a scratch binary over `hyper` 1.13.0, `hyper-util` 0.1.21, `hy
 - Zig 0.17.1 as `CC_<target>` builds both, through a wrapper per target that drops Rust's `--target=` for `-target <arch>-linux-musl`, which zig parses, and passes `-fno-sanitize=undefined`, since zig turns on UBSan for files aws-lc builds at `-O0` and `rust-lld` then fails on `__ubsan_handle_type_mismatch_v1`; `AR_<target>` is `zig ar`
 - Both binaries fetched over HTTPS in `gcr.io/distroless/static-debian13:nonroot`, the amd64 one under emulation, at 3.7 MB and 5.0 MB stripped, and `cargo deny check` passed the graph
 - `rustls-graviola` 0.4.0 over `graviola` 0.4.5 builds both targets with no C compiler and passes `cargo deny`, and its amd64 binary panics on a CPU without `adx`, `aes`, `avx`, `avx2`, `bmi1`, and `pclmulqdq` (`graviola-0.4.5/src/low/x86_64/cpu.rs:229`)
+- `url` 2.5.9, locked through `bollard`, joins a relative `Location` onto the request's URL, where `hyper`'s client takes an absolute URI alone
+- `hyper-timeout` 0.5.2 adds one lockfile row over crates already locked and sets connect, read, and write timeouts apart
+- `tower-http`'s `follow-redirect` adds `tower`, `tower-layer`, and `tower-http`
 
 Colima:
 - Colima's newest release is v0.10.3 of 2026-06-04, the release `DESIGN.md` cites
@@ -569,6 +590,14 @@ Supervisor:
 - `service-manager` and `launchctl` each run `launchctl` and `systemctl` as programs on the local host; `launchctl` uses `bootstrap` and `bootout`, and `service-manager` uses `load` and `unload`
 - `zbus_systemd` with `systemd1` types systemd's manager and unit interfaces over D-Bus with no second version
 - No crate writes systemd unit files apart from `service-manager`: searched crates.io for "systemd unit", "launchd", and "property list", and the manifests of rows [02], [03], [05], [07], and [08] of section 03; `freedesktop_entry_parser` 2.0.1 of 2025-10-17 parses unit files and writes none
+- `zbus` 6.5.0 with `zbus_systemd` passes the bans in 11 crates, and a non-root `StartUnit` on the system bus answers `Access denied`
+- `zbus_systemd` writes no unit file, and `rust-ini` and `serde_ini` hold no systemd `%` or `$` escaping and no repeated key
+- `xmlwriter` 0.1.0 has no reader, and `xmltree` 0.12.0 restates `quick-xml`
+- `logrotate` 1.0.1 pulls `anyhow` and `chrono`, both refused by the bans
+- `file_diff` 1.0.0 reads an I/O error as unequal, and `same-file` compares inodes, never the bytes of two copies
+- `atomic-write-file` 0.3.1 pulls `nix` 0.31 beside `rustix`, and `uv` and Cargo each write a file by `NamedTempFile::persist`
+- `systemctl list-units --all --output=json '<pattern>'` prints `unit`, `load`, `active`, `sub`, and `description` per unit at 255 and 262
+- `systemctl show --output=json` still prints `key=value` lines, so `show` is read as text
 
 Session:
 - `jsonrpsee` 0.26.2 offers dispatch (`RpcModule`), a server over any stream as HTTP or WebSocket, and a WebSocket client over any stream, and no transport that frames JSON-RPC directly on a socket

@@ -141,6 +141,10 @@ The form: one generated workflow file per code host with a job per kind of effec
 - GitHub keeps at most 100 pending runs of one concurrency group, cancels any past that, and starts them by when each began waiting, stating that ordering is not guaranteed (concurrency page, read 2026-11-25), so the code host's queue decides no order (codex 2)
 - A `merge_group` run checks a candidate revision and changes nothing, and a preview's reconcile changes a copy, so their jobs differ from a release's (codex 8)
 - GitHub runs a workflow only from a file in the repository, except a ruleset's required workflow, which runs on no `push` or `schedule`, and a reusable workflow's caller names a SHA each release of the callee changes (`run-1` facts `ci` 1.4 to 1.7)
+- GitLab runs a pipeline with no CI file in the repository two ways: Auto DevOps where it holds a Dockerfile, and a project CI path on every tier
+- GitLab's CI path names `.gitlab-ci.yml@<group>/<project>` or an external URL, so it is the one host where the product owns a repository's pipeline
+- Forgejo Actions are not designed to be compatible with GitHub's: `permissions` is ignored, and OIDC needs `enable-openid-connect: true` (v15.0)
+- Forgejo runs a reusable workflow of another repository only where that repository is public, and has no route with no CI file
 
 The file for section 02.2, every line written by `generate`:
 
@@ -339,6 +343,14 @@ Framework tools, each run as its own command:
 |  [07]   | Django      | 6.1.3                           | None                                    | `django_migrations`            |
 
 - Tools with no lock of their own run safely, since one task runs per release under the environment unit's lock
+- Alembic and EF Core migrate and query as a role that owns its schema alone; Prisma 8 and Drizzle 1.0 cannot migrate as that role
+- Prisma and Drizzle run `CREATE SCHEMA IF NOT EXISTS` on every migration, and 19 checks the database's `CREATE` before the schema exists
+- That statement fails with `permission denied for database` even where the schema exists and the role owns it, and no Drizzle option skips it
+- A migrator that owns its database, as each database share's `<spelling>_owner` does, passes all four
+- Prisma 8 keeps one database-wide marker in schema `prisma_contract`, so a second app's `db update` in one database overwrites the first's
+- Alembic with `include_schemas=True` fails with `permission denied for schema` on another app's schema
+- `drizzle-kit push` with `schemaFilter: ["a"]` and a plain `pgTable` planned `DROP TABLE "a"."orders"; DROP SCHEMA "a"`
+- EF Core needs `HasDefaultSchema` and `MigrationsHistoryTable(<table>, <schema>)`, with no `search_path` set on the role
 - pgroll v0.16.3 is refused: its backfill fails on a table keyed `GENERATED ALWAYS AS IDENTITY` (xataio/pgroll#1035 open), and a declarative diff during its migration planned `DROP SCHEMA "pgroll" CASCADE`
 - Atlas in place of pgschema is refused: its free tier leaves views, functions, triggers, and extensions out of a diff
 
@@ -579,7 +591,8 @@ Row [new-15] became decision [624] of `DESIGN.md` section 16 on 2026-11-25.
 Contradictions this file meets and leaves to their owner:
 - `shape-whole.md` [new-2] has CI reach machines by Tailscale SSH, and `phase-07-plan.md` [new-8] has CI reach them by SSH at their public address; delivery reads either
 - `shape-whole.md` [new-13] puts the first backup target at the state vendor under a bucket lock, which R2's locks refuse to pgBackRest (section 05.5); [new-7] here replaces it
-- `shape-whole.md` [new-1] keeps the state store's own locator inside the store it moves (whole 2), a fault of the state slot and no delivery's
+- Decision [620] records the state slot's choice inside the store it moves, a fault of the state slot and no delivery's
+- `growth.md` [new-15] keeps the state store's locator outside the store
 
 ### [07.2]-[CODE]
 
@@ -640,7 +653,7 @@ Faults of the two codex reports, each landed or refused with its fact:
 |  [13]   | codex 13: x64 minutes at the arm64 rate              | Landed: committed and modeled cost, x64 throughout, [new-13]                                                                                      |
 |  [14]   | codex 14: delivery restates derived values           | Landed: delivery states `backup` alone, where the state vendor cannot hold generations                                                            |
 |  [15]   | whole 1: bucket locks refuse overwrite               | Landed: versioned bucket under a governance lock in place of R2's lock, [new-7]                                                                   |
-|  [16]   | whole 2: the state store's locator                   | Refused here: a fault of the state slot of `shape-whole.md` [new-1], which no delivery row moves                                                  |
+|  [16]   | whole 2: the state store's locator                   | Refused here: a fault of the state slot of decision [620], which `growth.md` [new-15] answers and no delivery row moves                           |
 |  [17]   | whole 3: rollback and the code host's queue          | Landed as codex 1 and 2                                                                                                                           |
 |  [18]   | whole 4: one database restored breaks the queue      | Landed: reconciliation from the sender's archive and kept origin ids, [new-8], [new-9], replaced by decision [651]'s reconciliation by high-water |
 |  [19]   | whole 7: recovery capacity                           | Landed: a machine made for a restore that a runner's 14 GB cannot hold, [new-10]                                                                  |
@@ -684,5 +697,5 @@ What stood under all three: one generated workflow and one engine entry, member-
 - Unverified: whether an `expire` racing a backup on a second host loses its `backup.info` write, settled by `expire` in a loop on a second container through 20 backups
 - Unverified: that B2's refusal of a `PUT` with no checksum comes from the lock, inferred from trial-04's plain `PUT` on an unlocked bucket, settled by the probe on two buckets of one account
 - Unverified: a registered runner's idle memory, settled by one runner daemon on a throwaway repository
-- Unverified: Prisma, Drizzle, Alembic, and Flyway against a 19.0 server, settled by each one's migrate command against `postgres:19`
+- Unverified: Flyway against a 19.0 server, settled by its migrate command against `postgres:19`, where Prisma, Drizzle, Alembic, and EF Core ran
 - Unverified: a reconciling restore across two databases, settled by section 08 slice S8's trial over decision [569]'s reopening by high-water

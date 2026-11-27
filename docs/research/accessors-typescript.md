@@ -157,10 +157,13 @@ How the file of decision [344] behaves in TypeScript, tried with the sketch of s
 |  [09]   | App code importing `@aws-sdk/client-s3` under `--allow-env='ZIRBANA_*'`                                                                                                                                    | `NotCapable: Requires env access to "AWS_LAMBDA_NODEJS_NO_GLOBAL_AWSLAMBDA"` |
 |  [10]   | File alone under `node --permission --allow-fs-read='*'`                                                                                                                                                   | Runs: Node 26's permission model gates no variable                           |
 |  [11]   | Generated function with `await import('pg')`, in an app without `pg`                                                                                                                                       | `tsc` TS2307, and Node runs every other export                               |
+|  [12]   | `tsc --showConfig` of a config whose `extends` names a file that does not exist                                                                                                                            | Exit 0, where `tsc -p` refuses the config (TS5083)                           |
 
 - Decision [293]'s `globalThis` cast reads `process.env` on Node, Bun, and Deno, which expose `process` as a global
 - Nitro reads its runtime configuration through the same `globalThis.process?.env` and caches it once per process (`nitro@3.0.261103-rc:dist/runtime/internal/runtime-config.mjs:3-7`)
 - Row [11] means a file that builds a client imports that client's package, and an app without it fails its type check at that file
+- Row [12] means `rootDir` read through `--showConfig` alone misses a broken `extends` chain, so a reader takes the config's diagnostics too
+- A project's `include` picks its sources and `rootDir` only bounds them, so two projects of one folder can hold disjoint roots
 - Vitest's `vi.stubEnv` sets a variable for one test (`vitest@5.1.1:dist/index.d.ts:809`), and a `resources()` that reads at its call (decision [297]) sees it
 
 ## [08]-[TESTS]

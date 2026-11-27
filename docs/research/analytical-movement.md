@@ -26,6 +26,14 @@ Settings of v26.11.1.2942 that decide an awaited insert, each a default of the s
 - Engines that read a queue are Kafka, NATS, RabbitMQ, and the object storage queues (`src/Storages` at the tag), and none reads a PostgreSQL log; the `PostgreSQL` engine reads a table at query time and keeps no position
 - Kafka's engine commits after it writes a whole block unless `kafka_commit_every_batch` (`KafkaSettings.cpp:33`), at least once
 
+Bounds between two requests on one ClickHouse server:
+- Memory per user is a firm cap, and a reservation per workload is experimental and leaves merges out
+- `max_table_size_bytes_compressed`, new in 26.9, refuses an `INSERT` past a table's cap, and nothing bounds a database's disk
+- System logs grow without limit unless each takes a TTL, and every system log's `<ttl>` in the shipped `config.xml` is commented out
+- `max_server_memory_usage_to_ram_ratio` defaults to 0.9 of the host's memory, so the server's limit shrinks as other processes grow
+- ClickHouse's low-memory guide puts a server at 8 GB at least, a mark cache of about 500 MB, and turns off `asynchronous_metric_log`
+- The same guide turns off `metric_log`, `text_log`, and `trace_log`
+
 ## [02]-[AWAITED_INSERTS]
 
 `rates.py` inserts 10 s per cell over HTTP keep-alive from one client, as a stream group's one holder would, into a `MergeTree` table (`rates.out`):

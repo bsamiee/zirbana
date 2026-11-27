@@ -187,6 +187,8 @@ After a restore of the relay's instance, each integration recovers what the rest
 |  [05]   | Received mail    | Lost where the vendor's webhook already answered; Resend's receiving list is not filtered by time, so the plan states the gap   |
 
 - A handler can see a recovered event twice, as every queue allows (`SHAPE.md:562`)
+- Stripe states two separate Event objects can describe one change, so row [02]'s check by event id alone accepts it twice
+- Keying acceptance on `data.object.id` and `type` beside the event id closes it
 - A restore of an app's own database rolls back its sends' completions with the orders that caused them, so a send completed after the restore point goes again, past Resend's 24 hours and with no dedup at APNs or FCM, which that restore's plan states
 - Under `local` the relay reads its sandbox's event list each few seconds, so a checkout on a laptop fills `payments` with no public host, by the same list call that row [02] uses; each person's `local` holds a sandbox of its own, since a shared one hands every laptop every other laptop's events, and past an account's five sandboxes the plan states that sharing
 
@@ -235,6 +237,10 @@ Each place two services must agree, the statement that makes them agree, and wha
 |  [09]   | Svix application per `to`                       | Svix                                         | First send to that `to`       | Never by the engine: a customer's endpoints belong to the app              |
 |  [10]   | VAPID pair, each token's APNs host, gone tokens | Secret store; relay's database               | First need; first send        | Never for the pair; a token's host on its first `BadDeviceToken`           |
 
+- OpenTofu 1.11's write-only attributes carry input alone and its ephemeral resources only read, so neither creates an object
+- Secret a vendor returns at creation therefore stays in state: `stripe_webhook_endpoint.secret` of provider v0.3.1 is computed and stored there
+- Row [06]'s secret stays out of state only where the engine creates that destination through the vendor's API itself
+
 ### [03.4]-[SHARING]
 
 Where two requests share a server, a limit, or a failure, against `queue-model.md` section 05:
@@ -275,6 +281,10 @@ Facts that select and bound the form, each in `notes-identity.md` with its line:
 - The HTTP mail provider posts `contextInfo`, `templateData` with its subject, and `args`, never the rendered HTML, signed by `ZITADEL-Signature: t=<unix>,v1=<hex HMAC-SHA256>`, and retries a non-2xx up to ten times in its default mode (`internal/notification/types/user_email.go:48-71`, `cmd/defaults.yaml:568,594`)
 - Its HTTP client refuses every private range by default, `ZITADEL_HTTPCLIENT_DENYLIST` (`cmd/defaults.yaml:1128-1143`)
 - SCIM 2.0 is a preview at `/scim/v2/{orgId}`, users without groups, under a bearer token (`apis/scim2.mdx:2,15`)
+- Test user's token takes no browser: `POST /v2/users/human`, `/v2/sessions`, `/v2/oidc/auth_requests/V2_<id>`, then the token endpoint
+- Finishing that login takes the login client's token, set by `ZITADEL_FIRSTINSTANCE_LOGINCLIENTPATPATH`
+- Admin token finishing that login is refused with `No matching permissions found`
+- Casdoor (Apache-2.0, v4.30.0) holds OIDC, SAML, SCIM, WebAuthn, and organizations with a Terraform provider of its own, and Ory Polis serves SAML
 - Zitadel's documents support PostgreSQL 14 to 18 (`self-hosting/manage/database/index.mdx:23`), and it migrated and served on 19.0 here
 
 ### [04.2]-[MAIL]
@@ -334,6 +344,7 @@ Push (`notes-mail-push.md` items 9 to 11):
 - FCM holds 600,000 messages a minute per project, answers `429 RESOURCE_EXHAUSTED` with a `retry-after` it may omit, and a gone token `404 UNREGISTERED`
 - RFC 8292 section 4.2 has a push service refuse a message signed by a key other than its subscription's, so a new VAPID pair orphans every subscription, and RFC 8030 section 7.3 answers 404 for an expired one
 - `apns-h2` 0.11.0, `web-push-native` 0.5.0, and FCM's one `POST` beside a token from `gcp_auth` 0.13.0 are the round-two picks, not read again this round
+- Gorush (MIT, v1.22.0) is a server that delivers to APNs and FCM
 
 ### [04.5]-[TRIALS]
 
