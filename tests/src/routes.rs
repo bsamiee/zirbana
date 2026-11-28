@@ -5,7 +5,7 @@ use nonempty_collections::{NEBTreeMap, NEBTreeSet, NEVec, nev};
 use rstest::rstest;
 use zirbana_catalog::Member;
 use zirbana_document::{Document, DocumentError, Route, Target};
-use zirbana_resolver::{Form, Instance, Keep, Placed, Placement, Routed, Run, placed};
+use zirbana_resolver::{Hosting, Instance, Keep, Placed, Placement, Routed, Run, placed};
 use zirbana_types::{Category, Domain, HttpPath, Id, Kind, Name, ProcessReference, Refusal, Restart, Row, Size, Start, Subject, ZoneId};
 
 use crate::document::{decode, thing};
@@ -210,7 +210,7 @@ fn reverse_proxy_runs_on_every_machine_of_an_environment_that_routes(#[case] zon
     let instances = placements(&document).map_err(Failure::Resolved)?.into_iter().flat_map(|placement| placement.resources.instances);
     let proxies = instances.filter(|instance| instance.category == Category::ReverseProxy).collect::<Vec<_>>();
     let proxy = |name: &&str| -> Result<Instance<Placed>, Refusal> {
-        let form = Form::Machine { member: Member::Traefik, on: machine(name)?, keep: Keep { start: Start::Boot, restart: Restart::Always, .. } };
+        let form = Hosting::Machine { member: Member::Traefik, on: machine(name)?, keep: Keep { start: Start::Boot, restart: Restart::Always, .. } };
         Ok(Instance { category: Category::ReverseProxy, shares: Vec::new(), placed: Placed { id: None, form, .. } })
     };
     let wanted = want.iter().map(proxy).collect::<Result<Vec<_>, _>>()?;

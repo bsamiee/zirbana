@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use nonempty_collections::NEVec;
 use rstest::rstest;
 use zirbana_catalog::Member;
-use zirbana_resolver::{Form, Instance, Placed, Placement, Resources, placed};
-use zirbana_types::{By, Category, Field, Id, Kind, Name, Owner, ProcessReference, Refusal, Subject, Supervisor, Vendor, grouped};
+use zirbana_resolver::{Hosting, Instance, Placed, Placement, Resources, placed};
+use zirbana_types::{By, Category, Field, Form, Id, Kind, Name, Owner, ProcessReference, Refusal, Subject, Supervisor, grouped};
 
 use crate::document::{assert_refusals, checked, thing};
 
@@ -34,7 +34,7 @@ enum Held {
 enum At {
     Machines(BTreeMap<Name, usize>),
     Member(Member, Name),
-    Vendor(Vendor),
+    Vendor(Form),
 }
 
 // --- [ERRORS] --------------------------------------------------------------------------
@@ -61,8 +61,8 @@ fn landed(placements: &[Placement]) -> BTreeMap<Held, Vec<At>> {
         let runs = processes.iter().map(|run| (Held::Stated(Subject::Process(run.process.clone())), At::Machines(run.on.iter().map(|(on, count)| (on.name.clone(), count.get())).collect())));
         let parts = instances.iter().map(|Instance { category, shares: _, placed: Placed { id, form, major: _, r#move: _ } }| {
             let at = match form {
-                Form::Machine { member, on, keep: _ } => At::Member(*member, on.name.clone()),
-                Form::Vendor(vendor) => At::Vendor(*vendor),
+                Hosting::Machine { member, on, keep: _ } => At::Member(*member, on.name.clone()),
+                Hosting::Vendor(vendor) => At::Vendor(*vendor),
             };
             (id.as_ref().map_or(Held::Derived(*category), |stated| Held::Stated(Subject::from(stated))), at)
         });
@@ -113,7 +113,7 @@ fn each_thing_lands_where_its_row_places_it_and_an_app_left_out_lands_nowhere() 
         (Held::Stated(thing(Kind::Instance, "main")?), vec![At::Member(Member::Postgres, on_box.clone())]),
         (Held::Stated(thing(Kind::Instance, "jobs")?), vec![At::Member(Member::Postgres, web.clone())]),
         (Held::Derived(Category::Cache), vec![At::Member(Member::Valkey, web.clone())]),
-        (Held::Derived(Category::ObjectStorage), vec![At::Vendor(Vendor::Cloudflare)]),
+        (Held::Derived(Category::ObjectStorage), vec![At::Vendor(Form::CloudflareR2)]),
         (Held::Stated(process("portfolio", "web")?), vec![copies(&[(&web, 1), (&on_box, 1)])]),
         (Held::Stated(process("portfolio", "work")?), vec![copies(&[(&on_box, 1)])]),
         (Held::Stated(process("resize", "work")?), vec![copies(&[(&web, 2)])]),
@@ -166,7 +166,7 @@ fn thing_is_refused_by_name_unless_one_machine_holds_it(#[case] apps: &str, #[ca
 // --- [FORMS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::bucket_at_the_backends_form(r#""files":{"bucket":{}}"#, "", Category::ObjectStorage, || Ok(At::Vendor(Vendor::Cloudflare)))]
+#[case::bucket_at_the_backends_form(r#""files":{"bucket":{}}"#, "", Category::ObjectStorage, || Ok(At::Vendor(Form::CloudflareR2)))]
 #[case::bucket_self_hosted_where_its_row_names_a_machine(
     r#""files":{"bucket":{}}"#,
     r#","place":[{"thing":"bucket","on":"machine:web"}]"#,

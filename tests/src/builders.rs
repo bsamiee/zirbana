@@ -847,7 +847,7 @@ fn builder_passed_uncalled_where_a_field_takes_the_word_it_makes_prints_that_wor
                     "part": { "$ref": "#/$defs/Part", "x-zirbana": { "uncalled": "Request" } },
                     "spare": { "anyOf": [{ "$ref": "#/$defs/Part" }, { "type": "null" }], "x-zirbana": { "uncalled": "Request" } },
                     "standby": { "anyOf": [{ "const": "cache", "type": "string", "x-zirbana": { "uncalled": "Request" } }, { "const": "none", "type": "string" }, { "type": "null" }] },
-                    "vendor": { "anyOf": [{ "$ref": "#/$defs/Vendor" }, { "type": "null" }], "x-zirbana": { "uncalled": "Server" } },
+                    "vendor": { "anyOf": [{ "$ref": "#/$defs/Form" }, { "type": "null" }], "x-zirbana": { "uncalled": "Server" } },
                 },
                 "required": ["id", "part"],
                 "x-zirbana": built("instance", "zirbana", json!(["part", "id"])),
@@ -868,7 +868,7 @@ fn builder_passed_uncalled_where_a_field_takes_the_word_it_makes_prints_that_wor
                 ],
             },
             "Server": { "oneOf": [word("aws.server", "server", "zirbana/aws"), word("digitalocean.server", "server", "zirbana/digitalocean")] },
-            "Vendor": { "enum": ["aws.server", "digitalocean.server"], "type": "string" },
+            "Form": { "enum": ["aws.server", "digitalocean.server"], "type": "string" },
         }),
     );
     assert_eq!(

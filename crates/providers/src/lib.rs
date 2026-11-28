@@ -1,12 +1,12 @@
-use zirbana_types::{Category, Vendor};
+use zirbana_types::{Category, Form};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[must_use]
-pub const fn category(vendor: Vendor) -> Option<Category> {
+pub const fn category(vendor: Form) -> Option<Category> {
     match vendor {
-        Vendor::Cloudflare => Some(Category::ObjectStorage),
-        Vendor::Doppler => None,
+        Form::CloudflareR2 => Some(Category::ObjectStorage),
+        Form::DopplerProject => None,
     }
 }
 

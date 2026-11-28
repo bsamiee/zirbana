@@ -5,8 +5,8 @@ use nonempty_collections::{NEVec, nebts};
 use rstest::rstest;
 use zirbana_catalog::Member;
 use zirbana_document::Move;
-use zirbana_resolver::{Form, Instance, Keep, Placed, Placement, placed};
-use zirbana_types::{By, Category, Field, Id, Kind, Name, Owner, Refusal, Restart, Start, Subject, Vendor};
+use zirbana_resolver::{Hosting, Instance, Keep, Placed, Placement, placed};
+use zirbana_types::{By, Category, Field, Form, Id, Kind, Name, Owner, Refusal, Restart, Start, Subject};
 
 use crate::document::{assert_refusals, checked, thing};
 
@@ -43,7 +43,9 @@ fn instances(text: &str) -> Result<Result<Vec<Instance<Placed>>, NEVec<Refusal>>
     Ok(planned(text)?.map(|placements| placements.into_iter().flat_map(|placement| placement.resources.instances).collect()))
 }
 
-fn machine(member: Member, on: &str) -> Result<Form, Refusal> { Ok(Form::Machine { member, on: Id { name: Name::try_new(on)? }, keep: Keep { start: Start::Boot, restart: Restart::Always, .. } }) }
+fn machine(member: Member, on: &str) -> Result<Hosting, Refusal> {
+    Ok(Hosting::Machine { member, on: Id { name: Name::try_new(on)? }, keep: Keep { start: Start::Boot, restart: Restart::Always, .. } })
+}
 
 #[rstest]
 #[case::derived_where_none_is_stated("", &[(None, &["portfolio.db", "resize.db"][..])])]
@@ -105,7 +107,7 @@ fn instance_whose_serves_places_no_share_alone_is_refused(#[case] stated: &str, 
     Ok(Instance { category: Category::RelationalDatabase, shares: Vec::new(), placed })
 })]
 #[case::taken_by_the_vendor_form_of_its_category(r#""part":"bucket","id":"instance:files","major":4"#, || {
-    let placed = Placed { id: Some(Id { name: Name::try_new("files")? }), form: Form::Vendor(Vendor::Cloudflare), major: NonZero::new(4), r#move: None };
+    let placed = Placed { id: Some(Id { name: Name::try_new("files")? }), form: Hosting::Vendor(Form::CloudflareR2), major: NonZero::new(4), r#move: None };
     Ok(Instance { category: Category::ObjectStorage, shares: Vec::new(), placed })
 })]
 fn instance_major_and_move_reach_the_form_that_serves_it(#[case] stated: &str, #[case] want: fn() -> Result<Instance<Placed>, Refusal>) -> Result<(), Failure> {
@@ -127,10 +129,10 @@ fn instance_major_the_catalog_lacks_for_its_member_is_refused(#[case] part: &str
 }
 
 #[rstest]
-#[case::its_category_requested(r#","needs":{"files":{"bucket":{}}}"#, "", &[Vendor::Cloudflare])]
-#[case::its_category_unrequested("", "", &[Vendor::Cloudflare])]
+#[case::its_category_requested(r#","needs":{"files":{"bucket":{}}}"#, "", &[Form::CloudflareR2])]
+#[case::its_category_unrequested("", "", &[Form::CloudflareR2])]
 #[case::a_place_row_holding_its_instance_on_a_machine(r#","needs":{"files":{"bucket":{}}}"#, r#","place":[{"thing":"bucket","on":"machine:web"}]"#, &[])]
-fn member_a_vendor_form_serves_in_place_of_is_refused_by_its_environment(#[case] needs: &str, #[case] place: &str, #[case] vendors: &[Vendor]) -> Result<(), Failure> {
+fn member_a_vendor_form_serves_in_place_of_is_refused_by_its_environment(#[case] needs: &str, #[case] place: &str, #[case] vendors: &[Form]) -> Result<(), Failure> {
     let text = document(&[app("portfolio", needs)], &format!(r#"{ONE},"members":["rustfs"]{place}"#));
     let dropped = vendors.iter().map(|vendor| Ok(Refusal::Unhonored { subject: thing(Kind::Environment, "production")?, field: Field::Members, by: By::Form(*vendor) }));
     let want = dropped.collect::<Result<Vec<_>, Refusal>>()?;

@@ -11,7 +11,7 @@ use zirbana_planner::docker::{Steps, endpoint};
 use zirbana_planner::plan::{Local, Plan, unheld};
 use zirbana_planner::supervisor::{located, path};
 use zirbana_resolver::{Resources, resolved};
-use zirbana_types::{DOCKER_AUTH_CONFIG, Kind, Name, Os, Subject, Vendor, reserved};
+use zirbana_types::{DOCKER_AUTH_CONFIG, Form, Kind, Name, Os, Subject, reserved};
 
 use super::emit::{Written, emitted};
 use crate::error::{EngineError, Unbucketed};
@@ -57,7 +57,7 @@ pub(crate) fn run(environment: &Name, json: bool, host: &Host) -> Result<(), Eng
             (false, _) => None,
         };
         let wanted = zirbana_resolver::secrets(document, named, &placement);
-        let doppler = iter::chain(&named.forms, &document.forms).any(|form| *form == Vendor::Doppler);
+        let doppler = iter::chain(&named.forms, &document.forms).any(|form| *form == Form::DopplerProject);
         let (held, within) = if doppler && !wanted.is_empty() {
             let (project, config) = (document.backend.to_string(), &named.id.name);
             (downloaded(&project, config, host.doppler_token.as_ref()).await?, Subject::Config { project, config: config.clone() })

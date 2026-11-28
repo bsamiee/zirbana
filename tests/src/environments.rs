@@ -3,7 +3,7 @@ use core::str::FromStr;
 use nonempty_collections::nebts;
 use rstest::rstest;
 use zirbana_document::{Environment, Scheduling};
-use zirbana_types::{By, Domain, Field, HttpPath, Key, Kind, Name, Owner, Part, ProcessReference, Refusal, Row, Rule, Secret, Subject, Thing, Vendor, ZoneId};
+use zirbana_types::{By, Domain, Field, Form, HttpPath, Key, Kind, Name, Owner, Part, ProcessReference, Refusal, Row, Rule, Secret, Subject, Thing, ZoneId};
 
 use crate::document::{assert_refusals, assert_refused_at, checked, decode, thing};
 
@@ -103,15 +103,15 @@ fn value_outside_its_shape_is_refused_at_its_path(#[case] fields: &str, #[case] 
 )]
 #[case::postgres_at_object_storage(
     r#""place":[{"thing":"postgres","on":"cloudflare.r2"}]"#,
-    || Ok(vec![Refusal::Unhonored { subject: row(Thing::Part(Part::Postgres)), field: Field::On, by: By::Form(Vendor::Cloudflare) }])
+    || Ok(vec![Refusal::Unhonored { subject: row(Thing::Part(Part::Postgres)), field: Field::On, by: By::Form(Form::CloudflareR2) }])
 )]
 #[case::cache_instance_at_object_storage(
     r#""instances":[{"part":"cache","id":"instance:sessions"}],"place":[{"thing":"instance:sessions","on":"cloudflare.r2"}]"#,
-    || Ok(vec![Refusal::Unhonored { subject: row(Thing::Instance(id("instance:sessions")?)), field: Field::On, by: By::Form(Vendor::Cloudflare) }])
+    || Ok(vec![Refusal::Unhonored { subject: row(Thing::Instance(id("instance:sessions")?)), field: Field::On, by: By::Form(Form::CloudflareR2) }])
 )]
 #[case::bucket_at_the_secret_store(
     r#""place":[{"thing":"bucket","on":"doppler.project"}]"#,
-    || Ok(vec![Refusal::Unhonored { subject: row(Thing::Part(Part::Bucket)), field: Field::On, by: By::Form(Vendor::Doppler) }])
+    || Ok(vec![Refusal::Unhonored { subject: row(Thing::Part(Part::Bucket)), field: Field::On, by: By::Form(Form::DopplerProject) }])
 )]
 #[case::one_thing_of_two_rows(
     r#""machines":[@web,@box],"place":[{"thing":"postgres","on":"machine:web"},{"thing":"bucket"},{"thing":"postgres","on":"machine:box"}]"#,

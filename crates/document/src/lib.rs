@@ -9,7 +9,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_path_to_error::Error;
 use serde_with::DeserializeFromStr;
-use zirbana_types::{Fill, Name, Refusal, Role, Rule, Subject, Vendor, read};
+use zirbana_types::{Fill, Form, Name, Refusal, Role, Rule, Subject, read};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -37,7 +37,7 @@ pub struct Document {
     #[schemars(description = "Form values, one per category or slot at most, each serving every environment with machines whose own `forms` states \
         no other.\n\nIts object storage form holds stored state and each environment's first backup target, so a backend with machines states one.")]
     #[serde(default)]
-    pub forms: Vec<Vendor> = Vec::new(),
+    pub forms: Vec<Form> = Vec::new(),
     #[schemars(description = "This computer, an environment every backend has whether or not it is stated.")]
     #[serde(default)]
     pub local: Local = Local { .. },
@@ -54,7 +54,7 @@ impl Document {
     pub fn environment(&self, name: &Name) -> Option<&Environment> { self.environments.iter().find(|held| held.id.name == *name) }
 
     #[must_use]
-    pub fn bucketed(&self) -> bool { self.forms.contains(&Vendor::Cloudflare) && self.environments.iter().any(|held| !held.machines.is_empty()) }
+    pub fn bucketed(&self) -> bool { self.forms.contains(&Form::CloudflareR2) && self.environments.iter().any(|held| !held.machines.is_empty()) }
 }
 
 // --- [ERRORS] --------------------------------------------------------------------------

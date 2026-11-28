@@ -18,7 +18,7 @@ use zirbana_planner::PlanError;
 use zirbana_planner::docker::access::GROUP;
 use zirbana_providers::cloudflare;
 use zirbana_store::StoreError;
-use zirbana_types::{Category, Kind, Name, Owner, Refusal, Vendor, reserved};
+use zirbana_types::{Category, Form, Kind, Name, Owner, Refusal, reserved};
 
 use crate::resources::cargo::Unrooted;
 
@@ -357,7 +357,7 @@ fn bucket(backend: &Name, fault: &Unbucketed, out: &mut fmt::Formatter<'_>) -> f
             out,
             "backend `{backend}` keeps its stored state in files under this home, which hold no lock of a unit, since a bucket holds it only where \
              `forms` hold `{}` and an environment holds machines",
-            Vendor::Cloudflare
+            Form::CloudflareR2
         ),
     }
 }

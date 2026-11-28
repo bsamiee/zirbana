@@ -10,7 +10,7 @@ use nonempty_collections::NEVec;
 use serde::{Serialize, Serializer};
 use shlex::{QuoteError, Quoter};
 use zirbana_document::Target;
-use zirbana_resolver::{Form, Placed, Placement, Resources, Routed, Run};
+use zirbana_resolver::{Hosting, Placed, Placement, Resources, Routed, Run};
 use zirbana_types::{Command, ProcessReference, Refusal, Restart, Scope, Secret, Size, Subject};
 
 use crate::docker::guest::Guest;
@@ -271,13 +271,13 @@ fn placed<'plan>(placement: &'plan Placement, images: &'plan [Image]) -> Rows<'p
     let instances = instances.iter().map(|instance| {
         let Placed { id, form, major: _, r#move: _ } = &instance.placed;
         let name = match (id, form) {
-            (Some(id), Form::Machine { member: _, on: _, keep: _ } | Form::Vendor(_)) => Cow::Borrowed(id.name.as_ref()),
-            (None, Form::Machine { member, on: _, keep: _ }) => Cow::Owned(zirbana_catalog::instance(instance.category, *member)),
-            (None, Form::Vendor(_)) => Cow::Owned(instance.category.to_string()),
+            (Some(id), Hosting::Machine { member: _, on: _, keep: _ } | Hosting::Vendor(_)) => Cow::Borrowed(id.name.as_ref()),
+            (None, Hosting::Machine { member, on: _, keep: _ }) => Cow::Owned(zirbana_catalog::instance(instance.category, *member)),
+            (None, Hosting::Vendor(_)) => Cow::Owned(instance.category.to_string()),
         };
         let said = match form {
-            Form::Machine { member: _, on, keep: _ } => Said::On(on.name.as_ref()),
-            Form::Vendor(vendor) => Said::At(vendor.to_string()),
+            Hosting::Machine { member: _, on, keep: _ } => Said::On(on.name.as_ref()),
+            Hosting::Vendor(vendor) => Said::At(vendor.to_string()),
         };
         (Thing::Instance, name, said)
     });

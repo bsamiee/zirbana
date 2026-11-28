@@ -40,7 +40,7 @@ enum Untried {
 type Https = Client<HttpsConnector<HttpConnector>, String>;
 
 #[derive(Debug, Clone, Copy)]
-enum Vendor {
+enum Form {
     B2,
     R2,
 }
@@ -67,16 +67,16 @@ struct Held {
 }
 
 #[expect(clippy::disallowed_methods, reason = "A vendor's credential reaches a trial through the variables its secret stores hold, which no argument of a test carries")]
-fn reached(vendor: Vendor) -> Result<(Bucket, Credentials), Untried> {
+fn reached(vendor: Form) -> Result<(Bucket, Credentials), Untried> {
     let [key, secret, endpoint, bucket] = match vendor {
-        Vendor::B2 => ["BACKBLAZE_ACCESS_KEY_ID", "BACKBLAZE_SECRET_ACCESS_KEY", "BACKBLAZE_S3_ENDPOINT", "BACKBLAZE_BUCKET"],
-        Vendor::R2 => ["R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_ENDPOINT", "R2_BUCKET"],
+        Form::B2 => ["BACKBLAZE_ACCESS_KEY_ID", "BACKBLAZE_SECRET_ACCESS_KEY", "BACKBLAZE_S3_ENDPOINT", "BACKBLAZE_BUCKET"],
+        Form::R2 => ["R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_ENDPOINT", "R2_BUCKET"],
     }
     .map(|name| std::env::var(name).map_err(|source| Untried::Unset { name, source }));
     let endpoint = endpoint?;
     let region = match vendor {
-        Vendor::B2 => endpoint.split('.').nth(1).ok_or_else(|| io::Error::other(format!("`{endpoint}` names no region as `s3.<region>.backblazeb2.com`")))?,
-        Vendor::R2 => "auto",
+        Form::B2 => endpoint.split('.').nth(1).ok_or_else(|| io::Error::other(format!("`{endpoint}` names no region as `s3.<region>.backblazeb2.com`")))?,
+        Form::R2 => "auto",
     }
     .to_owned();
     let bucket = Bucket::new(endpoint.parse().map_err(io::Error::other)?, UrlStyle::Path, bucket?, region).map_err(io::Error::other)?;
@@ -172,7 +172,7 @@ async fn removed(client: &Https, (bucket, key): &(Bucket, Credentials), written:
 }
 
 #[rstest]
-#[case::r2(Vendor::R2, Held {
+#[case::r2(Form::R2, Held {
     rounds: vec![[StatusCode::OK, StatusCode::PRECONDITION_FAILED]; ROUNDS],
     kept: ROUNDS,
     late: StatusCode::PRECONDITION_FAILED,
@@ -183,7 +183,7 @@ async fn removed(client: &Https, (bucket, key): &(Bucket, Credentials), written:
     released: StatusCode::NO_CONTENT,
     after_release: StatusCode::NOT_FOUND,
 })]
-#[case::b2(Vendor::B2, Held {
+#[case::b2(Form::B2, Held {
     rounds: vec![[StatusCode::NOT_IMPLEMENTED, StatusCode::NOT_IMPLEMENTED]; ROUNDS],
     kept: ROUNDS,
     late: StatusCode::NOT_IMPLEMENTED,
@@ -195,7 +195,7 @@ async fn removed(client: &Https, (bucket, key): &(Bucket, Credentials), written:
     after_release: StatusCode::NOT_FOUND,
 })]
 #[tokio::test]
-async fn a_second_writer_of_a_held_lock_is_refused(#[case] vendor: Vendor, #[case] want: Held) -> Result<(), Untried> {
+async fn a_second_writer_of_a_held_lock_is_refused(#[case] vendor: Form, #[case] want: Held) -> Result<(), Untried> {
     let began = Instant::now();
     let client: Https = Client::builder(TokioExecutor::new()).build(HttpsConnectorBuilder::new().with_native_roots()?.https_only().enable_http1().build());
     let store = reached(vendor)?;

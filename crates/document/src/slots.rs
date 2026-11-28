@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use zirbana_providers::{backblaze, category, cloudflare, digitalocean};
-use zirbana_types::{By, Category, Field, Refusal, Role, Subject, Vendor};
+use zirbana_types::{By, Category, Field, Form, Refusal, Role, Subject};
 
 use crate::{Environment, Ssh};
 
@@ -66,7 +66,7 @@ pub enum Bucket {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn broken<'document>(network: Option<Network>, forms: &[Vendor], environments: &'document [Environment]) -> impl Iterator<Item = Refusal> + use<'document> {
+pub(crate) fn broken<'document>(network: Option<Network>, forms: &[Form], environments: &'document [Environment]) -> impl Iterator<Item = Refusal> + use<'document> {
     let served = forms.iter().map(|form| category(*form)).collect::<BTreeSet<_>>();
     let unmet = [network.is_none().then_some(By::NoNetwork), (!served.contains(&Some(Category::ObjectStorage))).then_some(By::NoStore)];
     environments.iter().filter(|environment| !environment.machines.is_empty()).flat_map(move |environment| {

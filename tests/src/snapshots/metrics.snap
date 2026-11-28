@@ -201,8 +201,8 @@ expression: members
   "zirbana-tests": {
     "dependencies": 38,
     "files": 50,
-    "lines": 12622,
-    "wide_lines": 779,
+    "lines": 12624,
+    "wide_lines": 778,
     "structs": 17,
     "enums": 34,
     "variants": 141,
@@ -216,7 +216,7 @@ expression: members
   "zirbana-types": {
     "dependencies": 17,
     "files": 9,
-    "lines": 1632,
+    "lines": 1631,
     "wide_lines": 29,
     "structs": 31,
     "enums": 29,

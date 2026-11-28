@@ -40,20 +40,19 @@ impl From<Part> for Category {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema, derive_more::Display)]
-#[schemars(rename = "Form")]
 #[schemars(description = "A vendor's form a category or a slot of the backend takes, its tag alone, since the engine names each bucket and the \
     Doppler project of a form after the backend.")]
-pub enum Vendor {
+pub enum Form {
     #[schemars(description = "Cloudflare R2, for object storage.")]
     #[serde(rename = "cloudflare.r2")]
     #[display("cloudflare.r2")]
     #[schemars(transform = Role::Builder { name: "r2", module: "zirbana/cloudflare", positional: vec![] })]
-    Cloudflare,
+    CloudflareR2,
     #[schemars(description = "A Doppler project named for the backend, for the secret store, whose config each environment's name names.")]
     #[serde(rename = "doppler.project")]
     #[display("doppler.project")]
     #[schemars(transform = Role::Builder { name: "project", module: "zirbana/doppler", positional: vec![] })]
-    Doppler,
+    DopplerProject,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
@@ -286,7 +285,7 @@ pub enum By {
     #[display("two of which serve one category")]
     Twice,
     #[display("which `{_0}` does not hold")]
-    Form(Vendor),
+    Form(Form),
     #[display("which the catalog does not name")]
     Catalog,
     #[display("left out, where it is a second instance of its member")]

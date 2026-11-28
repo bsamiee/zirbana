@@ -7,7 +7,7 @@ use zirbana_catalog::{Member, interface};
 use zirbana_document::{App, Document, Environment, On, Place, Route, Scheduling, Target, answered};
 use zirbana_types::{By, Category, Domain, Field, Id, Kind, Os, ProcessReference, Refusal, Restart, Row, Scope, Start, Subject, Thing, ZoneId, grouped};
 
-use crate::instances::{Form, Instance, Placed, instances};
+use crate::instances::{Hosting, Instance, Placed, instances};
 use crate::keep::kept;
 use crate::processes::{Run, processes};
 use crate::shares::requested;
@@ -70,7 +70,7 @@ pub fn placed(document: &Document, environment: &Environment) -> Result<Placemen
         let (category, member) = serving(&environment.members, Category::ReverseProxy);
         let served = environment.machines.iter().filter(|_| !routes.is_empty());
         served.map(move |machine| {
-            let form = Form::Machine { member, on: machine.id.clone(), keep: Keep { start: Start::Boot, restart: Restart::Always, .. } };
+            let form = Hosting::Machine { member, on: machine.id.clone(), keep: Keep { start: Start::Boot, restart: Restart::Always, .. } };
             Instance { category, shares: Vec::new(), placed: Placed { id: None, form, .. } }
         })
     }

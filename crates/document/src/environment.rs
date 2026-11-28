@@ -13,8 +13,8 @@ use serde::de::{self, Error as _, IntoDeserializer as _, MapAccess, SeqAccess, U
 use serde::{Deserialize, Deserializer};
 use serde_with::{DeserializeAs as _, MapPreventDuplicates, serde_as};
 use zirbana_types::{
-    By, Category, Domain, Duration, ExternallyTagged, Field, Host, HttpPath, Id, Key, Kind, Lifetime, Name, Owner, Part, ProcessReference, Refusal, Restart, Role, Row, Secret, Subject, Tagged, Text,
-    Thing, Vendor, ZoneId, grouped, repeated,
+    By, Category, Domain, Duration, ExternallyTagged, Field, Form, Host, HttpPath, Id, Key, Kind, Lifetime, Name, Owner, Part, ProcessReference, Refusal, Restart, Role, Row, Secret, Subject, Tagged,
+    Text, Thing, ZoneId, grouped, repeated,
 };
 
 use crate::{App, Binary, Bucket, Capacity, Container, Daemon, Document, Member, Named, Process, Program, ROOT_KEY, Request, Setting, UserName, Zone, duplicates, machine_key, shared, variable};
@@ -71,7 +71,7 @@ pub struct Environment {
     pub scheduling: Scheduling = Scheduling::Machine,
     #[schemars(description = "Form of each category, and of each slot of the backend, where it differs here from the backend's `forms`.")]
     #[serde(default)]
-    pub forms: Vec<Vendor> = Vec::new(),
+    pub forms: Vec<Form> = Vec::new(),
     #[schemars(description = "Member serving each category in place of the catalog's default.")]
     #[serde(default)]
     pub members: Vec<Member> = Vec::new(),
@@ -206,7 +206,7 @@ pub struct Place {
 #[derive(Debug, PartialEq, Eq)]
 pub enum On {
     Machines(NEVec<Id<{ Kind::Machine }>>),
-    Form(Vendor),
+    Form(Form),
 }
 
 impl JsonSchema for On {
@@ -215,7 +215,7 @@ impl JsonSchema for On {
     fn schema_name() -> Cow<'static, str> { "On".into() }
 
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        let (machine, form) = (generator.subschema_for::<Id<{ Kind::Machine }>>(), generator.subschema_for::<Vendor>());
+        let (machine, form) = (generator.subschema_for::<Id<{ Kind::Machine }>>(), generator.subschema_for::<Form>());
         json_schema!({ "anyOf": [machine, { "type": "array", "items": machine, "minItems": 1 }, form] })
     }
 }
@@ -227,7 +227,7 @@ impl<'de> Tagged<'de> for On {
     where E: de::Error {
         match word.split_once(':') {
             Some(_) => Id::deserialize(word.into_deserializer()).map(|machine| Self::Machines(NEVec::new(machine))),
-            None => Vendor::deserialize(word.into_deserializer()).map(Self::Form),
+            None => Form::deserialize(word.into_deserializer()).map(Self::Form),
         }
     }
 

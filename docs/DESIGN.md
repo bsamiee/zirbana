@@ -353,7 +353,7 @@ Apps with no `processes` run one implied `web` process, which no place row or ro
 - Kubernetes' field errors hold a dozen kinds that every rule of its API shares, and a variant per rule splits one relation into many
 - `Field` holds `Replicas` and no option of `bucket`, since every object storage form holds every bucket option
 - `By::Form(<form>)` prints which form does not hold a field ("which `<form>` does not hold")
-- `Vendor` and `Category` sit in `types` beside `By`, which `document` and `providers` depend on
+- `Form` and `Category` sit in `types` beside `By`, which `document` and `providers` depend on, a variant of `Form` per hosted form (`CloudflareR2`, `DopplerProject`)
 - `By::Postgres` reads as an extension the member's image does not hold
 - PGDG builds `pg_cron` for PostgreSQL 19, so words saying PostgreSQL cannot install an extension are false
 - No `By` word names a name PostgreSQL holds or reserves, since equal names within one instance and a reserved word cannot arise

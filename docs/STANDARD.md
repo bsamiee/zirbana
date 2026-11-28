@@ -21,10 +21,12 @@ Checks, rules, and crates particular to this repository's Rust.
 |  [11]   | `pnpm install`          | Workspace installs from its lockfile unchanged                        | `pnpm-lock.yaml`              |
 |  [12]   | `tsc --build`           | Fixtures' TypeScript definitions against the built package            | `tests/fixtures`              |
 |  [13]   | `ruff check`            | Python package and tests under default rules, generated module out    | `pyproject.toml` of `zirbana` |
-|  [14]   | `pytest`                | Python runner's documents and sites, `ty`, and Pyright                | `packages/python/zirbana`     |
-|  [15]   | `nextest`, stable rustc | `zirbana-worker`'s tests on stable Rust, without and with `postgres`  | `.config/mise.toml`           |
-|  [16]   | `cargo insta test`      | Every test under nextest with leak and slow limits, every snapshot    | `.config/nextest.toml`        |
-|  [17]   | Metrics test            | Per-crate files, lines, wide lines, types, functions, `pub`, edges    | `tests/src/snapshots`         |
+|  [14]   | `pytest`                | Python runner's documents, sites, and refusals                        | `packages/python/zirbana`     |
+|  [15]   | `ty check`              | Package, tests, and fixtures' Python, each refused declaration named  | `[tool.ty]` of root manifest  |
+|  [16]   | `pyright`               | App files and the app code over them in strict mode                   | `[tool.pyright]`              |
+|  [17]   | `nextest`, stable rustc | `zirbana-worker`'s tests on stable Rust, without and with `postgres`  | `.config/mise.toml`           |
+|  [18]   | `cargo insta test`      | Every test under nextest with leak and slow limits, every snapshot    | `.config/nextest.toml`        |
+|  [19]   | Metrics test            | Per-crate files, lines, wide lines, types, functions, `pub`, edges    | `tests/src/snapshots`         |
 
 [FLAGS]:
 - `cargo dylint --fail-on-no-libraries` — without it dylint exits 0 when no library loads, and every lint passes unrun
@@ -34,7 +36,8 @@ Checks, rules, and crates particular to this repository's Rust.
 - `cargo shear --deny-warnings --check-test-targets` — also refuses a library harness that holds no test or hides one
 - `pnpm install --frozen-lockfile` — a lockfile the manifests would change fails
 - `RUSTFLAGS=` on the stable runs — drops the nightly `-Zthreads` of `.cargo/config.toml`
-- `--config 'build.fingerprint="mtime"'` on the stable runs — silences stable's warnings on the nightly key of `.cargo/config.toml`
+- `RUSTC=<stable rustc>` on the stable runs — nightly Cargo reads the workspace, whose artifact edge stable Cargo refuses, and stable `rustc` refuses every nightly feature
+- `--config 'build.fingerprint="mtime"'` on the stable runs — turns off checksum freshness, which hands `rustc` a `-Z` option stable refuses
 - `--all-features` on the second stable run — builds the PostgreSQL store, which the first run leaves out as a consumer's default build does
 - `cargo insta test --check --unreferenced reject` — holds `INSTA_UPDATE` at `no`, and fails a changed, pending, or orphaned snapshot
 - `--test-runner nextest --disable-nextest-doctest` — runs tests under nextest, doctests left out as nextest alone leaves them
@@ -120,64 +123,64 @@ Rules of this repository's crates:
 
 One crate owns each concern, `None` where no crate enters:
 
-| [INDEX] | [CONCERN]                                                   | [OWNER]                                                 |
-| :-----: | :---------------------------------------------------------- | :------------------------------------------------------ |
-|  [01]   | Errors                                                      | `thiserror`                                             |
-|  [02]   | Arguments and exit status                                   | `clap`, `sysexits`                                      |
-|  [03]   | Wire encode and decode, with field paths                    | `serde`, `serde_json`, `serde_path_to_error`            |
-|  [04]   | Field conversions, maps refusing a repeated key             | `serde_with`                                            |
-|  [05]   | Schema of the interface description                         | `schemars`                                              |
-|  [06]   | Words of a fieldless enum                                   | `derive_more`                                           |
-|  [07]   | Static name of a variant that holds fields                  | `strum`                                                 |
-|  [08]   | Checked names and identifiers                               | `nutype`                                                |
-|  [09]   | Variable names from keys                                    | `heck`                                                  |
-|  [10]   | Lists of at least one item, refusals of one document        | `nonempty-collections`                                  |
-|  [11]   | Results of independent steps with every failure kept        | `validated`                                             |
-|  [12]   | Rendering and splitting of an iterator's items              | `itertools`                                             |
-|  [13]   | Time, durations, cron, sizes                                | `jiff`, `croner`, `bytesize`                            |
-|  [14]   | Source text of each generated language                      | `genco`                                                 |
-|  [15]   | Snapshots, and cases as rows                                | `insta`, `rstest`                                       |
-|  [16]   | Generated cases                                             | `proptest`                                              |
-|  [17]   | Rust source as a syntax tree, and a span's lines            | `syn`, `proc-macro2`                                    |
-|  [18]   | Workspace members as Cargo resolves them                    | `cargo_metadata`                                        |
-|  [19]   | Running the built engine in tests                           | None: `CARGO_BIN_EXE_<name>`, or `cargo build`'s output |
-|  [20]   | File calls, and walks under ignore files                    | `fs-err`, `ignore`                                      |
-|  [21]   | File locks                                                  | None: std's `File::lock` through `fs-err`               |
-|  [22]   | Temporary folders, and files replaced by rename             | `tempfile`                                              |
-|  [23]   | Async runtime, tasks, streams                               | `tokio`, `tokio-util`, `futures`                        |
-|  [24]   | Events, levels, and verbosity of the engine                 | `tracing`, `tracing-subscriber`, `clap-verbosity-flag`  |
-|  [25]   | Session process on a Unix socket                            | `jsonrpsee-types` over a `tokio-util` codec             |
-|  [26]   | Processes and memory of this computer                       | `sysinfo`                                               |
-|  [27]   | Ids, groups, sessions, terminals, sockets of a host         | `rustix`                                                |
-|  [28]   | Kept passwords and keys that no `Debug` shows               | `secrecy`                                               |
-|  [29]   | Generated passwords and keys                                | `rand`                                                  |
-|  [30]   | RFC 8785 bytes of a hashed body                             | `serde_jcs`                                             |
-|  [31]   | Digest of hashed bytes, and its hex text                    | `hmac-sha256`, `hex`                                    |
-|  [32]   | Docker Engine API, and its models with no client            | `bollard`, `bollard-stubs`                              |
-|  [33]   | Image references, and pushed manifests                      | `oci-spec`                                              |
-|  [34]   | BuildKit messages, and bytes of each LLB operation          | `bollard-buildkit-proto`, `prost`                       |
-|  [35]   | Unary gRPC call of BuildKit's `Control.Solve`               | `tonic`, `tonic-prost`, `tower-service`                 |
-|  [36]   | HTTP/1 and HTTP/2 client, and a body's frames               | `hyper`, `hyper-util`, `http-body-util`                 |
-|  [37]   | Requests, answers, and headers of an HTTP call              | `http`                                                  |
-|  [38]   | Registry challenges, and a credential written as Basic      | `http-auth`                                             |
-|  [39]   | HTTPS of each fetch                                         | `hyper-rustls` with `aws-lc-rs`                         |
-|  [40]   | Archives of fetched programs and uploaded files             | `flate2`, `tar`                                         |
-|  [41]   | Property lists of launchd, XML answers of IAM               | `quick-xml`                                             |
-|  [42]   | SSH                                                         | `russh`                                                 |
-|  [43]   | SigV4 presigning of each S3 and IAM call, S3 listings       | `rusty-s3` with `xml`, `url`, `instant-xml`             |
-|  [44]   | `Content-MD5` of an IAM call, base64 of a registry's `auth` | `md-5`, `base64`                                        |
-|  [45]   | Objects of the bucket form sealed to the root key           | `age`                                                   |
-|  [46]   | Git snapshot                                                | `gix`                                                   |
-|  [47]   | Shell words of a command line                               | `shlex`                                                 |
-|  [48]   | Order of Docker's releases, a lock holder's engine          | `semver`                                                |
-|  [49]   | Versions and ranges of a base's pins, as npm reads          | `nodejs-semver`                                         |
-|  [50]   | `tsconfig.json` with comments and trailing commas           | `jsonc-parser`                                          |
-|  [51]   | Cargo manifests, and member patterns of a workspace         | `toml`, `glob`                                          |
-|  [52]   | `pnpm-lock.yaml` of a pnpm workspace                        | `serde-saphyr`                                          |
-|  [53]   | PostgreSQL sessions, the worker's queue and streams         | `sqlx`, `jiff-sqlx`                                     |
-|  [54]   | Identifier and literal quoting of PostgreSQL                | None: the server's `format('%I')` and `format('%L')`    |
-|  [55]   | Valkey share users                                          | `redis`                                                 |
-|  [56]   | Retry schedules                                             | None: a closed form in `zirbana-worker`                 |
+| [INDEX] | [CONCERN]                                                   | [OWNER]                                                |
+| :-----: | :---------------------------------------------------------- | :----------------------------------------------------- |
+|  [01]   | Errors                                                      | `thiserror`                                            |
+|  [02]   | Arguments and exit status                                   | `clap`, `sysexits`                                     |
+|  [03]   | Wire encode and decode, with field paths                    | `serde`, `serde_json`, `serde_path_to_error`           |
+|  [04]   | Field conversions, maps refusing a repeated key             | `serde_with`                                           |
+|  [05]   | Schema of the interface description                         | `schemars`                                             |
+|  [06]   | Words of a fieldless enum                                   | `derive_more`                                          |
+|  [07]   | Static name of a variant that holds fields                  | `strum`                                                |
+|  [08]   | Checked names and identifiers                               | `nutype`                                               |
+|  [09]   | Variable names from keys                                    | `heck`                                                 |
+|  [10]   | Lists of at least one item, refusals of one document        | `nonempty-collections`                                 |
+|  [11]   | Results of independent steps with every failure kept        | `validated`                                            |
+|  [12]   | Rendering and splitting of an iterator's items              | `itertools`                                            |
+|  [13]   | Time, durations, cron, sizes                                | `jiff`, `croner`, `bytesize`                           |
+|  [14]   | Source text of each generated language                      | `genco`                                                |
+|  [15]   | Snapshots, and cases as rows                                | `insta`, `rstest`                                      |
+|  [16]   | Generated cases                                             | `proptest`                                             |
+|  [17]   | Rust source as a syntax tree, and a span's lines            | `syn`, `proc-macro2`                                   |
+|  [18]   | Workspace members as Cargo resolves them                    | `cargo_metadata`                                       |
+|  [19]   | Running the built engine in tests                           | None: an artifact edge, or `cargo build`'s output      |
+|  [20]   | File calls, and walks under ignore files                    | `fs-err`, `ignore`                                     |
+|  [21]   | File locks                                                  | None: std's `File::lock` through `fs-err`              |
+|  [22]   | Temporary folders, and files replaced by rename             | `tempfile`                                             |
+|  [23]   | Async runtime, tasks, streams                               | `tokio`, `tokio-util`, `futures`                       |
+|  [24]   | Events, levels, and verbosity of the engine                 | `tracing`, `tracing-subscriber`, `clap-verbosity-flag` |
+|  [25]   | Session process on a Unix socket                            | `jsonrpsee-types` over a `tokio-util` codec            |
+|  [26]   | Processes and memory of this computer                       | `sysinfo`                                              |
+|  [27]   | Ids, groups, sessions, terminals, sockets of a host         | `rustix`                                               |
+|  [28]   | Kept passwords and keys that no `Debug` shows               | `secrecy`                                              |
+|  [29]   | Generated passwords and keys                                | `rand`                                                 |
+|  [30]   | RFC 8785 bytes of a hashed body                             | `serde_jcs`                                            |
+|  [31]   | Digest of hashed bytes, and its hex text                    | `hmac-sha256`, `hex`                                   |
+|  [32]   | Docker Engine API, and its models with no client            | `bollard`, `bollard-stubs`                             |
+|  [33]   | Image references, and pushed manifests                      | `oci-spec`                                             |
+|  [34]   | BuildKit messages, and bytes of each LLB operation          | `bollard-buildkit-proto`, `prost`                      |
+|  [35]   | Unary gRPC call of BuildKit's `Control.Solve`               | `tonic`, `tonic-prost`, `tower-service`                |
+|  [36]   | HTTP/1 and HTTP/2 client, and a body's frames               | `hyper`, `hyper-util`, `http-body-util`                |
+|  [37]   | Requests, answers, and headers of an HTTP call              | `http`                                                 |
+|  [38]   | Registry challenges, and a credential written as Basic      | `http-auth`                                            |
+|  [39]   | HTTPS of each fetch                                         | `hyper-rustls` with `aws-lc-rs`                        |
+|  [40]   | Archives of fetched programs and uploaded files             | `flate2`, `tar`                                        |
+|  [41]   | Property lists of launchd, XML answers of IAM               | `quick-xml`                                            |
+|  [42]   | SSH                                                         | `russh`                                                |
+|  [43]   | SigV4 presigning of each S3 and IAM call, S3 listings       | `rusty-s3` with `xml`, `url`, `instant-xml`            |
+|  [44]   | `Content-MD5` of an IAM call, base64 of a registry's `auth` | `md-5`, `base64`                                       |
+|  [45]   | Objects of the bucket form sealed to the root key           | `age`                                                  |
+|  [46]   | Git snapshot                                                | `gix`                                                  |
+|  [47]   | Shell words of a command line                               | `shlex`                                                |
+|  [48]   | Order of Docker's releases, a lock holder's engine          | `semver`                                               |
+|  [49]   | Versions and ranges of a base's pins, as npm reads          | `nodejs-semver`                                        |
+|  [50]   | `tsconfig.json` with comments and trailing commas           | `jsonc-parser`                                         |
+|  [51]   | Cargo manifests, and member patterns of a workspace         | `toml`, `glob`                                         |
+|  [52]   | `pnpm-lock.yaml` of a pnpm workspace                        | `serde-saphyr`                                         |
+|  [53]   | PostgreSQL sessions, the worker's queue and streams         | `sqlx`, `jiff-sqlx`                                    |
+|  [54]   | Identifier and literal quoting of PostgreSQL                | None: the server's `format('%I')` and `format('%L')`   |
+|  [55]   | Valkey share users                                          | `redis`                                                |
+|  [56]   | Retry schedules                                             | None: a closed form in `zirbana-worker`                |
 
 [RULES]:
 - Each `[workspace.dependencies]` row states `default-features = false` and each feature every member reads

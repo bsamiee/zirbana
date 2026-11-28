@@ -3,18 +3,18 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use zirbana_document::{Bucket, Capacity, Document, Environment, Network, ROOT_KEY, Setting, Zone, machine_key, variable};
 use zirbana_providers::{backblaze, cloudflare, digitalocean, tailscale};
-use zirbana_types::{Owner, Secret, Subject, Vendor};
+use zirbana_types::{Form, Owner, Secret, Subject};
 
-use crate::instances::Form;
+use crate::instances::Hosting;
 use crate::placement::Placement;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[must_use]
 pub fn secrets(document: &Document, environment: &Environment, placement: &Placement) -> BTreeMap<Secret, Subject> {
-    let credential = |vendor: &Vendor| match vendor {
-        Vendor::Cloudflare => Some(Secret::Credential(cloudflare::CREDENTIAL)),
-        Vendor::Doppler => None,
+    let credential = |vendor: &Form| match vendor {
+        Form::CloudflareR2 => Some(Secret::Credential(cloudflare::CREDENTIAL)),
+        Form::DopplerProject => None,
     };
     let zone = |Zone::Cloudflare(zone): &Zone| (Secret::Credential(cloudflare::CREDENTIAL), Subject::from(&zone.id));
     let with_machines = document.environments.iter().any(|held| !held.machines.is_empty());
@@ -40,8 +40,8 @@ pub fn secrets(document: &Document, environment: &Environment, placement: &Place
         Bucket::Cloudflare(_) => Secret::Credential(cloudflare::CREDENTIAL),
     });
     let hosted = placement.resources.instances.iter().filter_map(|instance| match &instance.placed.form {
-        Form::Vendor(vendor) => credential(vendor),
-        Form::Machine { member: _, on: _, keep: _ } => None,
+        Hosting::Vendor(vendor) => credential(vendor),
+        Hosting::Machine { member: _, on: _, keep: _ } => None,
     });
     let vendored = iter::chain(backup, hosted).map(|secret| (secret, Subject::from(&environment.id)));
     let routed = environment.routes.iter().filter_map(|route| route.zone.as_ref()).map(zone);

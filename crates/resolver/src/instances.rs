@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use nonempty_collections::NEBTreeSet;
 use zirbana_catalog::{Member, interface};
 use zirbana_document::{Document, Environment, Move, On, Place, Serve};
-use zirbana_types::{By, Category, Field, Id, Kind, Owner, Refusal, Restart, Start, Subject, Thing, Vendor, grouped};
+use zirbana_types::{By, Category, Field, Form, Id, Kind, Owner, Refusal, Restart, Start, Subject, Thing, grouped};
 
 use crate::placement::{landed_on, membered, row, serving};
 use crate::shares::Share;
@@ -23,15 +23,15 @@ pub struct Instance<P = Member> {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Placed {
     pub id: Option<Id<{ Kind::Instance }>>,
-    pub form: Form,
+    pub form: Hosting,
     pub major: Option<NonZero<u16>> = None,
     pub r#move: Option<Move> = None,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Form {
+pub enum Hosting {
     Machine { member: Member, on: Id<{ Kind::Machine }>, keep: Keep },
-    Vendor(Vendor),
+    Vendor(Form),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -95,8 +95,8 @@ pub(crate) fn instances(document: &Document, environment: &Environment, shares: 
         let (major, r#move) = stated.map_or((None, None), |instance| (instance.major, instance.r#move));
         let uncataloged = major.filter(|holding| hosted.is_none() && *holding != zirbana_catalog::major(member)).map(|_| (Field::Major, By::Catalog));
         let landing = match hosted {
-            Some(vendor) => Ok(Form::Vendor(vendor)),
-            None => landed_on(environment, placing).map(|on| Form::Machine { member, on, keep: Keep { start: Start::Boot, restart: Restart::Always, .. } }),
+            Some(vendor) => Ok(Hosting::Vendor(vendor)),
+            None => landed_on(environment, placing).map(|on| Hosting::Machine { member, on, keep: Keep { start: Start::Boot, restart: Restart::Always, .. } }),
         };
         let (form, unplaced) = landing.map_or_else(|fault| (None, fault), |form| (Some(form), None));
         let faults = iter::chain(uncataloged, unplaced).collect::<Vec<_>>();
@@ -106,12 +106,12 @@ pub(crate) fn instances(document: &Document, environment: &Environment, shares: 
     let (instances, placing) = split(placed);
     let within = Subject::from(&environment.id);
     let members = environment.members.iter().map(|member| membered(*member)).collect::<BTreeSet<_>>();
-    let unrun = members.into_iter().filter(|(_, member)| !instances.iter().any(|instance| matches!(&instance.placed.form, Form::Machine { member: running, on: _, keep: _ } if running == member)));
+    let unrun = members.into_iter().filter(|(_, member)| !instances.iter().any(|instance| matches!(&instance.placed.form, Hosting::Machine { member: running, on: _, keep: _ } if running == member)));
     let dropped = unrun.filter_map(|(category, _)| {
         let of = instances.iter().filter(|instance| instance.category == category);
         let hosted = of.filter_map(|instance| match &instance.placed.form {
-            Form::Vendor(vendor) => Some(*vendor),
-            Form::Machine { member: _, on: _, keep: _ } => None,
+            Hosting::Vendor(vendor) => Some(*vendor),
+            Hosting::Machine { member: _, on: _, keep: _ } => None,
         });
         hosted.chain(stated_form(category)).next().map(|vendor| Refusal::Unhonored { subject: within.clone(), field: Field::Members, by: By::Form(vendor) })
     });
