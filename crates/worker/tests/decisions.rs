@@ -8,7 +8,7 @@ use jiff::tz::Offset;
 use jiff::{Span, Timestamp};
 use proptest::prelude::{Strategy as _, prop, prop_assert_eq, prop_assert_ne, proptest};
 use rstest::rstest;
-use zirbana_worker::{Attempts, Cause, Cron, Next, Outcome, Poll, Reason, Retry, Time, WorkerError, next, renewals, shutdown, slot};
+use zirbana_worker::{Attempts, Cause, Cron, Ending, Next, Outcome, Retry, Time, WorkerError, next, renewals, shutdown, slot};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -115,25 +115,11 @@ fn cron_expression_no_date_holds_is_refused_with_its_text() {
 // --- [SHUTDOWN]
 
 #[rstest]
-#[case::nothing_running(Duration::from_secs(30), Duration::ZERO, &[], 0, &[None])]
-#[case::running_a_nanosecond_before_its_grace_ends(Duration::from_secs(30), Duration::new(29, 999_999_999), &["17"], 0, &[])]
-#[case::running_as_its_grace_ends(Duration::from_secs(30), Duration::from_secs(30), &["17", "18"], 0, &[Some("17"), Some("18"), None])]
-#[case::answered_beside_one_running_as_its_grace_ends(Duration::from_secs(30), Duration::from_secs(30), &["17"], 1, &[Some("17")])]
-fn shutdown_cancels_what_runs_once_its_grace_ends_and_ends_once_no_completion_is_owed(
-    #[case] grace: Duration,
-    #[case] elapsed: Duration,
-    #[case] running: &[&str],
-    #[case] owed: usize,
-    #[case] want: &[Option<&str>],
-) {
-    let got = shutdown(grace, elapsed, running.iter().copied().map(String::from), owed).collect::<Vec<_>>();
-    let answers = got
-        .iter()
-        .map(|poll| match poll {
-            Poll::Cancel { id, reason: Reason::Shutdown } => Some(Some(id.as_str())),
-            Poll::Shutdown => Some(None),
-            Poll::Cancel { id: _, reason: Reason::Timeout } | Poll::Work(_) => None,
-        })
-        .collect::<Option<Vec<_>>>();
-    assert_eq!(answers.as_deref(), Some(want), "{running:?} with {owed} owed at {elapsed:?} of {grace:?}: {got:?}");
+#[case::nothing_running_or_owed(Duration::ZERO, false, 0, Ending::End)]
+#[case::running_a_nanosecond_before_its_grace_ends(Duration::new(29, 999_999_999), true, 0, Ending::Wait)]
+#[case::running_as_its_grace_ends(Duration::from_secs(30), true, 0, Ending::Cancel)]
+#[case::running_beside_an_owed_completion_as_its_grace_ends(Duration::from_secs(30), true, 1, Ending::Cancel)]
+#[case::owed_completion_past_its_grace(Duration::from_secs(31), false, 1, Ending::Wait)]
+fn shutdown_cancels_what_runs_once_its_grace_ends_and_ends_once_no_completion_is_owed(#[case] elapsed: Duration, #[case] running: bool, #[case] owed: usize, #[case] want: Ending) {
+    assert_eq!(shutdown(Duration::from_secs(30), elapsed, running, owed), want, "running: {running}, {owed} owed at {elapsed:?} of a grace of 30 s");
 }

@@ -5,7 +5,7 @@ use zirbana_document::{App, Environment, Process, Steady};
 use zirbana_types::Supervisor::Docker;
 use zirbana_types::{Command, Id, Kind, ProcessReference, Refusal, Restart, Size, Start, Subject, Thing};
 
-use crate::keep::unhonored_by;
+use crate::keep::supervised;
 use crate::placement::{landing, row};
 use crate::{Keep, split};
 
@@ -29,11 +29,14 @@ pub(crate) fn processes(environment: &Environment, here: &[&App]) -> (Vec<Run>, 
         let declared = zirbana_document::processes(app);
         declared.map(|(process, stated)| (ProcessReference { app: app.id.clone(), process: process.clone() }, stated))
     });
+    let within = Subject::from(&environment.id);
     split(rows.map(|(reference, Process { entry, port, memory, cpus, gpus, once, keep: Steady { ready, stop } })| {
         let (start, restart) = if *once { (Start::Manual, Restart::Never) } else { (Start::Boot, Restart::Always) };
-        let keep = Keep { start, restart, ready: ready.clone(), stop: *stop, .. };
-        let thing = Thing::Process(reference.clone());
-        let (on, unplaced) = landing(environment, row(environment, |placed| *placed == thing)).map_or_else(|fault| (None, fault), |on| (Some(on), None));
+        let (keep, faults) = supervised(Docker, zirbana_types::Keep { start, restart, ready: ready.clone(), stop: *stop, .. }, *port);
+        let subject = Subject::Process(reference.clone());
+        let unhonored = |field, by| Refusal::Unhonored { subject: subject.clone().into(), field, by, within: within.clone().into() };
+        let landed = landing(environment, row(environment, &Thing::Process(reference.clone())), unhonored);
+        let (on, unplaced) = landed.map_or_else(|refused| (None, Some(refused)), |on| (Some(on), None));
         let spread = on.and_then(|(machines, replicas)| {
             let over = machines.into_nonempty_iter().collect::<NEBTreeSet<_>>();
             let total = replicas.map_or(over.len(), NonZero::<usize>::from).get();
@@ -41,8 +44,7 @@ pub(crate) fn processes(environment: &Environment, here: &[&App]) -> (Vec<Run>, 
             let counts = over.into_iter().enumerate().filter_map(|(index, at)| NonZero::new(each + usize::from(index < more)).map(|count| (at, count)));
             NEBTreeMap::try_from_map(counts.collect())
         });
-        let subject = Subject::Process(reference.clone());
-        let refused = unhonored_by(Docker, &keep, *port).chain(unplaced).map(|(field, by)| Refusal::Unhonored { subject: subject.clone(), field, by }).collect();
-        (spread.map(|counts| Run { process: reference, entry: entry.clone(), memory: *memory, cpus: *cpus, gpus: *gpus, on: counts, keep }), refused)
+        let refused = faults.map(|(field, by)| unhonored(field, by)).chain(unplaced).collect();
+        (spread.zip(keep).map(|(counts, keep)| Run { process: reference, entry: entry.clone(), memory: *memory, cpus: *cpus, gpus: *gpus, on: counts, keep }), refused)
     }))
 }

@@ -1,11 +1,10 @@
 use core::net::{Ipv4Addr, SocketAddr};
+use core::num::NonZero;
 use core::time::Duration;
+use core::{iter, slice};
 
-use bollard::errors::Error;
-use bollard::models::ContainerCreateResponse;
-use bollard::query_parameters::{CreateContainerOptions, PushImageOptions, RemoveImageOptions, TagImageOptions};
+use bollard::query_parameters::{PushImageOptions, RemoveImageOptions, TagImageOptions};
 use futures::TryStreamExt as _;
-use hmac_sha256::Hash;
 use http::header::{ACCEPT, HOST};
 use http::{Request, StatusCode};
 use hyper::body::Bytes;
@@ -16,11 +15,11 @@ use tokio::time;
 use tokio::time::error::Elapsed;
 use validated::Validated;
 use zirbana_catalog::Digests;
-use zirbana_planner::PlanError;
-use zirbana_planner::docker::{Change, registry};
+use zirbana_planner::docker::{Change, Gateway, Project, Steps, planned, registry};
 use zirbana_types::Name;
 
-use super::{Docker, changed, daemon, discarded, inspected, warned};
+use super::probe::ready;
+use super::{Docker, changed, hashed, inspected, observed};
 use crate::fetch::exchanged;
 use crate::{Call, DriverError};
 
@@ -30,46 +29,28 @@ const WITHIN: Duration = Duration::from_secs(30);
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn served(docker: &Docker) -> Result<SocketAddr, NEVec<DriverError>> {
-    const PROBED: &str = "/v2/";
-    const PAUSE: Duration = Duration::from_millis(200);
-    let (image, wanted) = registry();
+pub async fn served(docker: &Docker, gateway: Gateway, bound: NonZero<usize>) -> Result<SocketAddr, NEVec<DriverError>> {
+    let wanted = registry(gateway).map_err(DriverError::from)?;
     let name = wanted.name.as_str();
-    Box::pin(changed(docker, Change::Pull(image))).await?;
-    let held = inspected(docker, name).await?;
-    let pinned = held.as_ref().and_then(|container| container.config.as_ref()?.image.as_ref()) == wanted.body.image.as_ref();
-    if !pinned {
-        let stale = held.map(|container| container.id.ok_or_else(|| DriverError::Unanswered { subject: name.to_owned() })).transpose()?;
-        if let Some(id) = stale {
-            discarded(docker, &id).await?;
+    let held = observed(docker, &Project::Registry, bound).await?;
+    let Steps { prepared, waves, cleared } = planned(&Project::Registry, slice::from_ref(&wanted), &[], &held).map_err(DriverError::from)?;
+    for change in iter::chain(prepared, waves.into_iter().flatten()).chain(cleared) {
+        match change {
+            Change::Unchanged { name: _ } => {
+                docker.start_container(name, None).await.map_err(DriverError::from)?;
+                ready(docker, &wanted).await?;
+            }
+            change => Box::pin(changed(docker, change)).await?,
         }
-        let options = CreateContainerOptions { name: Some(name.to_owned()), ..CreateContainerOptions::default() };
-        let created = docker.create_container(Some(options), wanted.body).await.map(|ContainerCreateResponse { id: _, warnings }| warned(name, warnings));
-        match created {
-            Err(Error::DockerResponseServerError { status_code: 409, message: _ }) => Ok(()),
-            created => created.map_err(DriverError::from),
-        }?;
     }
-    docker.start_container(name, None).await.map_err(DriverError::from)?;
     let ports = inspected(docker, name).await?.and_then(|container| container.network_settings?.ports);
     let published = ports.into_iter().flatten().flat_map(|(_, bindings)| bindings.into_iter().flatten()).find_map(|binding| binding.host_port);
     let published = published.ok_or_else(|| DriverError::Unanswered { subject: name.to_owned() })?;
     let port = published.parse::<u16>().map_err(|source| DriverError::Ported { container: name.to_owned(), source })?;
-    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let mut last = None;
-    let polled = time::timeout(WITHIN, async {
-        loop {
-            let Err(failed) = got(address, PROBED).await else { return };
-            last = Some(failed);
-            time::sleep(PAUSE).await;
-        }
-    });
-    polled.await.map_err(|Elapsed { .. }| last.unwrap_or_else(|| DriverError::Stalled { call: Call::Registry { path: PROBED.to_owned() }, within: WITHIN }))?;
-    Ok(address)
+    Ok(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
 }
 
-pub async fn pushed(docker: &Docker, registry: SocketAddr, image: &Digest, backend: &Name, app: &Name) -> Result<Digests<String>, NEVec<DriverError>> {
-    daemon(docker).await?.loopback.ok_or(PlanError::Untunnelled).map_err(DriverError::from)?;
+pub async fn pushed(docker: &Docker, registry: SocketAddr, image: &Digest, backend: &Name, app: &Name) -> Result<Digests<Digest>, NEVec<DriverError>> {
     let (repository, tag) = (format!("{registry}/{backend}/{app}"), image.digest());
     let tagged = format!("{repository}:{tag}");
     docker.tag_image(image.as_ref(), Some(TagImageOptions { repo: Some(repository.clone()), tag: Some(tag.to_owned()) })).await.map_err(DriverError::from)?;
@@ -82,7 +63,7 @@ pub async fn pushed(docker: &Docker, registry: SocketAddr, image: &Digest, backe
     let manifest = time::timeout(WITHIN, got(registry, &path)).await.map_err(|Elapsed { .. }| DriverError::Stalled { call: call(), within: WITHIN })??;
     let decoded = serde_path_to_error::deserialize::<_, ImageManifest>(&mut serde_json::Deserializer::from_slice(&manifest));
     let decoded = decoded.map_err(|source| DriverError::Undecoded { call: call(), source })?;
-    Ok(Digests { manifest: format!("sha256:{}", hex::encode(Hash::hash(&manifest))), config: decoded.config().digest().to_string() })
+    Ok(Digests { manifest: hashed(&manifest), config: decoded.config().digest().clone() })
 }
 
 async fn got(address: SocketAddr, path: &str) -> Result<Bytes, DriverError> {

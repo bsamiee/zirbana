@@ -7,12 +7,12 @@ use bollard::errors::Error;
 use bollard::query_parameters::RemoveImageOptions;
 use nonempty_collections::{NEVec, nev};
 use oci_spec::distribution::{ParseError, Reference};
-use secrecy::SecretString;
+use oci_spec::image::Digest;
 use zirbana_drivers::DriverError;
 use zirbana_drivers::docker::{Docker, changed, reached};
 use zirbana_drivers::registry::read;
 use zirbana_planner::docker::{Change, Image, Pull, Route, Signer};
-use zirbana_types::{AuthConfig, AuthConfigError, Credential, DOCKER_AUTH_CONFIG};
+use zirbana_types::{AuthConfig, AuthConfigError, DOCKER_AUTH_CONFIG};
 
 use crate::support::socket;
 
@@ -40,12 +40,14 @@ enum Unpulled {
     Docker(#[from] Error),
     #[error(transparent)]
     Io(#[from] io::Error),
+    #[error("the refused auth config holds no credential")]
+    Unheld,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[expect(clippy::disallowed_methods, reason = "A registry's credential reaches a trial through `DOCKER_AUTH_CONFIG`, the variable the engine reads it from, which no argument of a test carries")]
-async fn signed() -> Result<(Docker, String, String, Signer), Unpulled> {
+async fn signed() -> Result<(Docker, String, Digest, Signer), Unpulled> {
     let config = env::var(DOCKER_AUTH_CONFIG).map_err(|source| Unpulled::Unset { source })?.parse::<AuthConfig>()?;
     let reference = REFERENCE.parse::<Reference>()?;
     let repository = format!("{}/{}", reference.registry(), reference.repository());
@@ -77,8 +79,9 @@ async fn a_signed_route_brings_a_private_image_at_its_digest() -> Result<(), Unp
 #[tokio::test]
 async fn a_signed_route_whose_token_is_refused_fails_naming_the_image() -> Result<(), Unpulled> {
     const UNHELD: &str = "ghcr.io/bsamiee/zirbana-trial-private:unheld";
-    let (docker, _, digest, Signer { host, credential }) = signed().await?;
-    let refused = Signer { host, credential: Credential { user: credential.user, token: SecretString::from("refused") } };
+    let (docker, _, digest, Signer { host, credential: _ }) = signed().await?;
+    let held = r#"{"auths":{"ghcr.io":{"auth":"YnNhbWllZTpyZWZ1c2Vk"}}}"#.parse::<AuthConfig>()?;
+    let refused = Signer { host, credential: held.auths.into_values().next().ok_or(Unpulled::Unheld)? };
     let route = Route::Registry { reference: REFERENCE.to_owned(), signer: Some(refused) };
     let failed = Box::pin(changed(&docker, Change::Pull(Image { name: UNHELD.to_owned(), digest, routes: nev![route] }))).await;
     assert_matches!(

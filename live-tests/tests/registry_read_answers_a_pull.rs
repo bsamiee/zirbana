@@ -1,6 +1,5 @@
 use core::assert_matches;
 use core::num::NonZero;
-use std::collections::BTreeMap;
 use std::env::{self, VarError};
 use std::io;
 
@@ -12,15 +11,17 @@ use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use nonempty_collections::NEVec;
+use oci_spec::OciSpecError;
 use oci_spec::distribution::{ParseError, Reference};
+use oci_spec::image::Digest;
 use rstest::rstest;
-use secrecy::{ExposeSecret as _, SecretString};
+use secrecy::ExposeSecret as _;
 use serde::Deserialize;
 use zirbana_drivers::docker::reached;
 use zirbana_drivers::registry::read;
 use zirbana_drivers::{Call, DriverError};
 use zirbana_planner::docker::{Pull, Signer};
-use zirbana_types::{AuthConfig, AuthConfigError, Credential, DOCKER_AUTH_CONFIG, Refusal, Registry};
+use zirbana_types::{AuthConfig, AuthConfigError, DOCKER_AUTH_CONFIG, Refusal, Registry};
 
 use crate::support::socket;
 
@@ -46,6 +47,8 @@ enum Unread {
     Docker(#[from] bollard::errors::Error),
     #[error("Docker read no digest of `{reference}`")]
     Undigested { reference: Reference },
+    #[error(transparent)]
+    Digest(#[from] OciSpecError),
     #[error(transparent)]
     Request(#[from] hyper::http::Error),
     #[error(transparent)]
@@ -92,10 +95,10 @@ async fn a_public_image_at_docker_hub_is_read_anonymously_and_counts_against_no_
         Ok::<_, Unread>((stated("ratelimit-remaining")?, stated("docker-content-digest")?))
     };
     let reference = "ratelimitpreview/test:latest".parse::<Reference>()?;
-    let (before, digest) = limited().await?;
+    let (before, answered) = limited().await?;
     let pulls = read([&reference], &AuthConfig::default(), NonZero::<usize>::MIN).await.map_err(Unread::Read)?;
     let (after, _) = limited().await?;
-    assert_eq!(pulls.get(&reference), Some(&Pull::Anonymous { digest }), "the digest Docker Hub answers a `HEAD` under an anonymous token, sent apart from the engine");
+    assert_eq!(pulls.get(&reference), Some(&Pull::Anonymous { digest: answered.parse::<Digest>()? }), "the digest Docker Hub answers a `HEAD` under an anonymous token, sent apart from the engine");
     assert_eq!(after, before, "a read of `HEAD`s and one token leaves Docker Hub's anonymous pull count where it stood");
     Ok(())
 }
@@ -108,7 +111,7 @@ async fn a_public_image_is_read_anonymously_at_the_digest_docker_reads(#[case] w
     let reference = written.parse::<Reference>()?;
     let pulls = read([&reference], &AuthConfig::default(), NonZero::<usize>::MIN).await.map_err(Unread::Read)?;
     let docker = reached(&socket().await?).map_err(io::Error::other)?;
-    let digest = docker.inspect_registry_image(written, None).await?.descriptor.digest.ok_or_else(|| Unread::Undigested { reference: reference.clone() })?;
+    let digest = docker.inspect_registry_image(written, None).await?.descriptor.digest.ok_or_else(|| Unread::Undigested { reference: reference.clone() })?.parse::<Digest>()?;
     assert_eq!(pulls.get(&reference), Some(&Pull::Anonymous { digest }), "{written}: the digest Docker's own read of its registry names");
     Ok(())
 }
@@ -134,8 +137,8 @@ async fn a_private_repository_is_read_signed_by_its_host(#[case] written: &str, 
     let credential = config.auths.get(&registry).cloned().ok_or_else(|| Unread::Uncredentialed { host: registry.clone() })?;
     let pulls = read([&reference], &config, NonZero::<usize>::MIN).await.map_err(Unread::Read)?;
     let docker = reached(&socket().await?).map_err(io::Error::other)?;
-    let signed = DockerCredentials { username: Some(credential.user.clone()), password: Some(credential.token.expose_secret().to_owned()), ..DockerCredentials::default() };
-    let digest = docker.inspect_registry_image(written, Some(signed)).await?.descriptor.digest.ok_or_else(|| Unread::Undigested { reference: reference.clone() })?;
+    let signed = DockerCredentials { username: Some(credential.user().to_owned()), password: Some(credential.token().expose_secret().to_owned()), ..DockerCredentials::default() };
+    let digest = docker.inspect_registry_image(written, Some(signed)).await?.descriptor.digest.ok_or_else(|| Unread::Undigested { reference: reference.clone() })?.parse::<Digest>()?;
     assert_eq!(
         pulls.get(&reference),
         Some(&Pull::Signed { digest, signer: Signer { host: registry, credential } }),
@@ -151,7 +154,7 @@ async fn a_public_image_stays_anonymous_where_its_host_s_credential_is_held() ->
     config.auths.contains_key(&registry).ok_or(Unread::Uncredentialed { host: registry })?;
     let pulls = read([&reference], &config, NonZero::<usize>::MIN).await.map_err(Unread::Read)?;
     let docker = reached(&socket().await?).map_err(io::Error::other)?;
-    let digest = docker.inspect_registry_image(PUBLIC, None).await?.descriptor.digest.ok_or_else(|| Unread::Undigested { reference: reference.clone() })?;
+    let digest = docker.inspect_registry_image(PUBLIC, None).await?.descriptor.digest.ok_or_else(|| Unread::Undigested { reference: reference.clone() })?.parse::<Digest>()?;
     assert_eq!(pulls.get(&reference), Some(&Pull::Anonymous { digest }), "{PUBLIC}: read with no credential, though `DOCKER_AUTH_CONFIG` holds one of its host");
     Ok(())
 }
@@ -160,8 +163,7 @@ async fn a_public_image_stays_anonymous_where_its_host_s_credential_is_held() ->
 async fn a_credential_its_registry_refuses_fails_the_read_as_the_registry_s_own_answer() -> Result<(), Unread> {
     const PRIVATE: &str = "ghcr.io/bsamiee/zirbana-trial-private:1";
     let reference = PRIVATE.parse::<Reference>()?;
-    let refused = Credential { user: "bsamiee".to_owned(), token: SecretString::from("zirbana-trial-refused") };
-    let config = AuthConfig { auths: BTreeMap::from([(Registry::try_new("ghcr.io")?, refused)]) };
+    let config = r#"{"auths":{"ghcr.io":{"auth":"YnNhbWllZTp6aXJiYW5hLXRyaWFsLXJlZnVzZWQ="}}}"#.parse::<AuthConfig>()?;
     let failures = Vec::from(read([&reference], &config, NonZero::<usize>::MIN).await.err().ok_or(Unread::Passed)?);
     assert_matches!(
         &failures,

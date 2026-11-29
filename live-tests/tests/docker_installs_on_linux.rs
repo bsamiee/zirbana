@@ -1,7 +1,6 @@
 use std::ffi::OsStr;
 use std::io::{self, BufRead as _, Write as _};
 use std::os::unix::process::CommandExt as _;
-use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::{env, thread};
 
@@ -11,6 +10,7 @@ use zirbana_drivers::docker::access::accessed;
 use zirbana_drivers::docker::reached;
 use zirbana_planner::docker::access::RELEASE;
 use zirbana_planner::docker::endpoint;
+use zirbana_planner::folder::Home;
 use zirbana_types::Os;
 
 use crate::support::{musl, succeeded};
@@ -25,8 +25,8 @@ fn escaped(words: impl IntoIterator<Item: AsRef<str>>) -> String { words.into_it
 fn docker_answers_inside_a_guest() -> io::Result<()> {
     let (arguments, runtime) = (env::args_os().skip(1).collect::<Vec<_>>(), Builder::new_current_thread().enable_all().build()?);
     writeln!(io::stdout(), "ran with {}", escaped(arguments.iter().map(|word| word.to_string_lossy())))?;
-    let (home, socket) = (env::home_dir().ok_or(io::ErrorKind::NotFound)?, endpoint(Os::Linux, Path::new("/")));
-    if let Some(mut again) = runtime.block_on(accessed(&home, &socket, &arguments)).map_err(io::Error::other)? {
+    let (home, socket) = (env::home_dir().ok_or(io::ErrorKind::NotFound)?, endpoint(Os::Linux, Home::System));
+    if let Some(mut again) = runtime.block_on(accessed(&home, &socket)).map_err(io::Error::other)? {
         return Err(again.exec());
     }
     let version = runtime.block_on(reached(&socket).map_err(io::Error::other)?.version()).map_err(io::Error::other)?.version;

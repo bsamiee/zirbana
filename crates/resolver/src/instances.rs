@@ -5,11 +5,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use nonempty_collections::NEBTreeSet;
 use zirbana_catalog::{Member, interface};
 use zirbana_document::{Document, Environment, Move, On, Place, Serve};
-use zirbana_types::{By, Category, Field, Form, Id, Kind, Owner, Refusal, Restart, Start, Subject, Thing, grouped};
+use zirbana_types::{By, Category, Field, Form, Id, Kind, Owner, Refusal, Served, Subject, Thing, grouped};
 
-use crate::placement::{landed_on, membered, row, serving};
+use crate::placement::{landed_on, membered, serving};
 use crate::shares::Share;
-use crate::{Keep, split};
+use crate::split;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -30,16 +30,22 @@ pub struct Placed {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Hosting {
-    Machine { member: Member, on: Id<{ Kind::Machine }>, keep: Keep },
+    Machine { member: Member, on: Id<{ Kind::Machine }> },
     Vendor(Form),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+#[must_use]
+pub fn form(document: &Document, environment: &Environment, served: Served) -> Option<Form> {
+    iter::chain(&environment.forms, &document.forms).find(|stated| zirbana_providers::serves(**stated) == served).copied()
+}
+
 pub(crate) fn landed<'environment>(
     shares: BTreeSet<(Category, Share)>,
     members: &[zirbana_document::Member],
     written: &'environment [zirbana_document::Instance],
+    within: &Subject,
 ) -> (impl Iterator<Item = ((Category, Member), Option<&'environment zirbana_document::Instance>, Vec<Share>)>, Vec<Refusal>) {
     let keyed = |category: Category| serving(members, interface(category).instance.0);
     let written = written.iter().map(|instance| (keyed(Category::from(instance.part)), instance)).collect::<Vec<_>>();
@@ -47,7 +53,7 @@ pub(crate) fn landed<'environment>(
     let second = unserving.values().flat_map(|held| held.iter().skip(1)).map(|instance| (Subject::from(&instance.id), By::Second));
     let queued = written.iter().filter(|(_, instance)| instance.serves.iter().flatten().any(|serve| matches!(serve, Serve::Queue(_))));
     let queued = queued.map(|(_, instance)| (Subject::from(&instance.id), By::Homed));
-    let unhonored = iter::chain(second, queued).map(|(subject, by)| Refusal::Unhonored { subject, field: Field::Serves, by });
+    let unhonored = iter::chain(second, queued).map(|(subject, by)| Refusal::Unhonored { subject: subject.into(), field: Field::Serves, by, within: within.clone().into() });
     let names = |instance: &zirbana_document::Instance, owner: &Owner| {
         instance.serves.iter().flatten().any(|serve| match (serve, owner) {
             (Serve::App(app), Owner::App { app: of, key: _ }) => app == of,
@@ -78,42 +84,45 @@ pub(crate) fn landed<'environment>(
 }
 
 pub(crate) fn instances(document: &Document, environment: &Environment, shares: BTreeSet<(Category, Share)>) -> (Vec<Instance<Placed>>, Vec<Refusal>) {
-    let stated_form = |category: Category| iter::chain(&environment.forms, &document.forms).find(|form| zirbana_providers::category(**form) == Some(category)).copied();
-    let (found, served) = landed(shares, &environment.members, &environment.instances);
+    let stated_form = |category: Category| form(document, environment, Served::Category(category));
+    let within = Subject::from(&environment.id);
+    let (found, served) = landed(shares, &environment.members, &environment.instances, &within);
     let placed = found.map(|((category, member), stated, held)| {
         let subjects = stated.map_or_else(|| held.iter().map(|share| Subject::Owner(share.owner.clone())).collect(), |instance| vec![Subject::from(&instance.id)]);
-        let placing = row(environment, |thing| match (thing, stated) {
+        let refuse =
+            |field: Field, by| subjects.iter().map(|subject| Refusal::Unhonored { subject: subject.clone().into(), field: field.clone(), by, within: within.clone().into() }).collect::<Vec<_>>();
+        let placing = environment.place.iter().find(|row| match (&row.thing, stated) {
             (Thing::Instance(id), Some(instance)) => *id == instance.id,
-            (Thing::Part(part), None) => interface(Category::from(*part)).instance.0 == category,
-            (Thing::Instance(_), None) | (Thing::Part(_), Some(_)) | (Thing::Process(_) | Thing::Container(_) | Thing::Daemon(_), _) => false,
+            (Thing::Part(part), _) => interface(Category::from(*part)).instance.0 == category && stated.is_none_or(|instance| instance.serves.is_none()),
+            (Thing::Instance(_), None) | (Thing::Process(_) | Thing::Container(_) | Thing::Daemon(_), _) => false,
         });
-        let hosted = match placing {
-            Some(Place { thing: _, on: Some(On::Form(form)), replicas: _ }) => Some(*form),
-            Some(Place { thing: _, on: Some(On::Machines(_)), replicas: _ }) => None,
-            Some(Place { thing: _, on: None, replicas: _ }) | None => stated_form(category),
+        let (hosted, machined) = match placing {
+            Some(Place { thing: _, on: Some(On::Form(form)), replicas: _ }) => (Some(*form), None),
+            Some(Place { thing: _, on: Some(On::Machines(on)), replicas }) => (None, Some((Some(on), *replicas))),
+            Some(Place { thing: _, on: None, replicas }) => (stated_form(category), Some((None, *replicas))),
+            None => (stated_form(category), None),
         };
         let (major, r#move) = stated.map_or((None, None), |instance| (instance.major, instance.r#move));
-        let uncataloged = major.filter(|holding| hosted.is_none() && *holding != zirbana_catalog::major(member)).map(|_| (Field::Major, By::Catalog));
+        let uncataloged = major.filter(|holding| hosted.is_none() && *holding != zirbana_catalog::major(member)).map(|_| refuse(Field::Major, By::Catalog));
+        let unformed = (hosted.is_none() && zirbana_catalog::form(category, member).is_none()).then(|| refuse(Field::Forms, By::Unformed(member.into())));
         let landing = match hosted {
             Some(vendor) => Ok(Hosting::Vendor(vendor)),
-            None => landed_on(environment, placing).map(|on| Hosting::Machine { member, on, keep: Keep { start: Start::Boot, restart: Restart::Always, .. } }),
+            None => landed_on(environment, machined, refuse).map(|on| Hosting::Machine { member, on }),
         };
-        let (form, unplaced) = landing.map_or_else(|fault| (None, fault), |form| (Some(form), None));
-        let faults = iter::chain(uncataloged, unplaced).collect::<Vec<_>>();
-        let refused = subjects.iter().flat_map(|subject| faults.iter().map(|(field, by)| Refusal::Unhonored { subject: subject.clone(), field: field.clone(), by: *by })).collect();
+        let (form, unplaced) = landing.map_or_else(|refused| (None, refused), |form| (Some(form), Vec::new()));
+        let refused = iter::chain(uncataloged, unformed).flatten().chain(unplaced).collect();
         (form.map(|form| Instance { category, shares: held, placed: Placed { id: stated.map(|instance| instance.id.clone()), form, major, r#move } }), refused)
     });
     let (instances, placing) = split(placed);
-    let within = Subject::from(&environment.id);
     let members = environment.members.iter().map(|member| membered(*member)).collect::<BTreeSet<_>>();
-    let unrun = members.into_iter().filter(|(_, member)| !instances.iter().any(|instance| matches!(&instance.placed.form, Hosting::Machine { member: running, on: _, keep: _ } if running == member)));
+    let unrun = members.into_iter().filter(|(_, member)| !instances.iter().any(|instance| matches!(&instance.placed.form, Hosting::Machine { member: running, on: _ } if running == member)));
     let dropped = unrun.filter_map(|(category, _)| {
         let of = instances.iter().filter(|instance| instance.category == category);
         let hosted = of.filter_map(|instance| match &instance.placed.form {
             Hosting::Vendor(vendor) => Some(*vendor),
-            Hosting::Machine { member: _, on: _, keep: _ } => None,
+            Hosting::Machine { member: _, on: _ } => None,
         });
-        hosted.chain(stated_form(category)).next().map(|vendor| Refusal::Unhonored { subject: within.clone(), field: Field::Members, by: By::Form(vendor) })
+        hosted.chain(stated_form(category)).next().map(|vendor| Refusal::Unhonored { subject: within.clone().into(), field: Field::Members, by: By::Form(vendor), within: Subject::Backend.into() })
     });
     let refused = iter::chain(served, placing).chain(dropped).collect();
     (instances, refused)

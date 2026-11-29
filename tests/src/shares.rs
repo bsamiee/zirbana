@@ -5,14 +5,22 @@ use std::path::{Path, PathBuf};
 use jiff::SignedDuration;
 use nonempty_collections::NEVec;
 use rstest::rstest;
-use zirbana_planner::share::{Bound, Database, Home, Login, Observed, Row, Server, Step, Wanted, planned, sql, structure_hash};
+use zirbana_catalog::Extension;
+use zirbana_planner::share::{Bound, Capacity, Database, Home, Login, Observed, Row, Server, Step, Wanted, planned, sql, structure_hash};
 use zirbana_types::{By, Field, Id, Name, Owner, Refusal, Subject};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
 const FREE: u64 = 12_884_901_889;
 
+const CAPACITY: Capacity = Capacity { max_connections: 9, superuser_reserved_connections: 2, reserved_connections: 1, nofile: 1_000 };
+
 const ALONE: Bound = Bound { connections: 6, temp: 1_048_576 };
+
+const STRUCTURED: Bound = Bound { connections: 5, temp: 1_048_576 };
+
+const LIMITS: &str = "max_client_conn = 985\n\n[users]\nblog_db = pool_size=2 max_user_connections=2 max_user_client_connections=328\nshop_db = pool_size=3 max_user_connections=3 \
+                      max_user_client_connections=656\n";
 
 const SAMPLE: [(&str, &str); 1] = [("001_init.sql", "create table note (body text);\n")];
 
@@ -23,14 +31,14 @@ const SAMPLE_HASH: &str = "c8025ef1162aa14157a2ef843fd5fb01b94fdb618ac3c42fde3f9
 #[derive(Debug, Clone, Copy)]
 struct Ask {
     app: &'static str,
-    extensions: &'static [&'static str],
+    extensions: &'static [Extension],
     folder: Option<&'static [(&'static str, &'static str)]>,
-    replicas: u16,
+    replicas: usize,
 }
 
 const SHOP: Ask = Ask { app: "shop", extensions: &[], folder: None, replicas: 1 };
 
-const PORTFOLIO: Ask = Ask { app: "portfolio", extensions: &["vector"], folder: Some(&SAMPLE), replicas: 1 };
+const PORTFOLIO: Ask = Ask { app: "portfolio", extensions: &[Extension::Vector], folder: Some(&SAMPLE), replicas: 1 };
 
 // --- [ERRORS] --------------------------------------------------------------------------
 
@@ -44,7 +52,7 @@ enum Failure {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn owner(app: &str) -> Result<Owner, Refusal> { Ok(Owner::App { app: Id { name: Name::try_new(app)? }, key: "db".parse()? }) }
+fn owner(app: &str) -> Result<Owner, Refusal> { Ok(Owner::App { app: Id::try_from(Name::try_new(app)?)?, key: "db".parse()? }) }
 
 fn folder(files: &[(&str, &str)]) -> BTreeMap<PathBuf, Vec<u8>> { files.iter().map(|(path, text)| (PathBuf::from(path), text.as_bytes().to_vec())).collect() }
 
@@ -61,9 +69,21 @@ fn passed(ask: Ask, database: Option<Database>) -> Observed {
 }
 
 fn plan(asks: &[Ask], observed: Vec<(String, Observed)>, free: u64) -> Result<Result<Vec<Step>, NEVec<Refusal>>, Refusal> {
-    let stated = asks.iter().map(|ask| Ok((owner(ask.app)?, format!("{}_db", ask.app), names(ask.extensions), ask.folder.map(folder)))).collect::<Result<Vec<_>, Refusal>>()?;
-    let wanted = iter::zip(asks, &stated).map(|(ask, (owned, spelling, extensions, files))| Wanted { owner: owned, spelling, extensions, folder: files.as_ref(), replicas: ask.replicas, work: &[] });
-    Ok(planned(&wanted.collect::<Vec<_>>(), &Server { free, shares: observed.into_iter().collect() }))
+    let stated = asks
+        .iter()
+        .map(|ask| Ok((owner(ask.app)?, format!("{}_db", ask.app), ask.extensions.iter().copied().collect::<BTreeSet<_>>(), ask.folder.map(folder))))
+        .collect::<Result<Vec<_>, Refusal>>()?;
+    let wanted = iter::zip(asks, &stated).map(|(ask, (owned, spelling, extensions, files))| Wanted {
+        owner: owned,
+        spelling,
+        extensions,
+        folder: files.as_ref(),
+        replicas: ask.replicas,
+        work: &[],
+        lock: false,
+    });
+    let server = Server { free, capacity: CAPACITY, limits: None, shares: observed.into_iter().collect() };
+    Ok(planned(&wanted.collect::<Vec<_>>(), &server).map(|steps| steps.into_iter().filter(|step| !matches!(step, Step::Limits { file: _ })).collect()))
 }
 
 // --- [STRUCTURE]
@@ -95,7 +115,8 @@ fn a_fresh_database_runs_its_sql_files_in_byte_order_under_the_hash_of_their_nam
             | Step::Install { database: _, mover: _ }
             | Step::Queue { database: _, row: _ }
             | Step::Use { database: _, role: _ }
-            | Step::Send { database: _, role: _ } => None,
+            | Step::Send { database: _, role: _ }
+            | Step::Limits { file: _ } => None,
         }
     }
     let ask = Ask { folder: Some(files), ..PORTFOLIO };
@@ -127,8 +148,9 @@ fn a_structure_folder_s_file_is_read_where_its_name_ends_sql_in_any_case(#[case]
 #[test]
 fn every_folder_the_plan_cannot_honor_is_refused_together_by_its_owner_and_path() -> Result<(), Refusal> {
     const OTHER_HASH: &str = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
-    let refused = |app: &str, field: Field, by: By| -> Result<Refusal, Refusal> { Ok(Refusal::Unhonored { subject: Subject::Owner(owner(app)?), field, by }) };
-    let entry = |path: &str| Field::Entry(Box::new(("structure", path.to_owned())));
+    let refused =
+        |app: &str, field: Field, by: By| -> Result<Refusal, Refusal> { Ok(Refusal::Unhonored { subject: Box::new(Subject::Owner(owner(app)?)), field, by, within: Box::new(Subject::Local) }) };
+    let entry = |path: &str| Field::StructureFile(PathBuf::from(path));
     let (commented, related, dropped) = (Ask { app: "commented", ..PORTFOLIO }, Ask { app: "related", ..PORTFOLIO }, Ask { app: "dropped", ..SHOP });
     let asks = [
         commented,
@@ -145,9 +167,9 @@ fn every_folder_the_plan_cannot_honor_is_refused_together_by_its_owner_and_path(
         ("dropped_db".to_owned(), passed(dropped, Some(held("dropped_db", Some(SAMPLE_HASH), true, &[])))),
     ];
     let want = [
-        refused("commented", Field::Option("structure"), By::Changed)?,
-        refused("related", Field::Option("structure"), By::Changed)?,
-        refused("dropped", Field::Option("structure"), By::Changed)?,
+        refused("commented", Field::Structure, By::Changed)?,
+        refused("related", Field::Structure, By::Changed)?,
+        refused("dropped", Field::Structure, By::Changed)?,
         refused("nested", entry("old/000_seed.sql"), By::Nested)?,
         refused("cased", entry("002_index.SQL"), By::Cased)?,
         refused("mixed", entry("old/000_seed.sQL"), By::Cased)?,
@@ -167,29 +189,29 @@ fn every_folder_the_plan_cannot_honor_is_refused_together_by_its_owner_and_path(
     vec![
         Step::CreateDatabase { name: "portfolio_db".to_owned(), owner: "portfolio_db_owner".to_owned() },
         Step::Grant { database: "portfolio_db".to_owned(), structured: true },
-        Step::Bound { database: "portfolio_db".to_owned(), bound: ALONE },
-        Step::CreateExtension { database: "portfolio_db".to_owned(), name: "vector".to_owned() },
+        Step::Bound { database: "portfolio_db".to_owned(), bound: STRUCTURED },
+        Step::CreateExtension { database: "portfolio_db".to_owned(), name: Extension::Vector },
         Step::Apply { database: "portfolio_db".to_owned(), files: folder(&SAMPLE).into_iter().collect(), hash: SAMPLE_HASH.to_owned() },
     ]
 )]
 #[case::fresh_and_owned_by_its_runtime_role_on_gaining_structure(
     PORTFOLIO,
-    Some(Database { granted: false, ..held("portfolio_db", None, false, &[]) }),
+    Some(Database { granted: false, bound: Some(STRUCTURED), ..held("portfolio_db", None, false, &[]) }),
     vec![
         Step::Own { database: "portfolio_db".to_owned(), owner: "portfolio_db_owner".to_owned() },
         Step::Grant { database: "portfolio_db".to_owned(), structured: true },
-        Step::CreateExtension { database: "portfolio_db".to_owned(), name: "vector".to_owned() },
+        Step::CreateExtension { database: "portfolio_db".to_owned(), name: Extension::Vector },
         Step::Apply { database: "portfolio_db".to_owned(), files: folder(&SAMPLE).into_iter().collect(), hash: SAMPLE_HASH.to_owned() },
     ]
 )]
 #[case::applied_and_lacking_an_extension_asked_since(
     PORTFOLIO,
-    Some(held("portfolio_db_owner", Some(SAMPLE_HASH), true, &[])),
-    vec![Step::CreateExtension { database: "portfolio_db".to_owned(), name: "vector".to_owned() }]
+    Some(Database { bound: Some(STRUCTURED), ..held("portfolio_db_owner", Some(SAMPLE_HASH), true, &[]) }),
+    vec![Step::CreateExtension { database: "portfolio_db".to_owned(), name: Extension::Vector }]
 )]
 #[case::structured_with_its_runtime_role_lacking_its_grants(
     PORTFOLIO,
-    Some(Database { granted: false, ..held("portfolio_db_owner", Some(SAMPLE_HASH), true, &["vector"]) }),
+    Some(Database { granted: false, bound: Some(STRUCTURED), ..held("portfolio_db_owner", Some(SAMPLE_HASH), true, &["vector"]) }),
     vec![Step::Grant { database: "portfolio_db".to_owned(), structured: true }]
 )]
 #[case::unstructured_and_missing(
@@ -235,7 +257,8 @@ fn each_role_is_made_once_before_any_database_and_each_role_no_share_asks_is_ret
             | Step::Queue { database: _, row: _ }
             | Step::Use { database: _, role: _ }
             | Step::Send { database: _, role: _ }
-            | Step::Apply { database: _, files: _, hash: _ } => false,
+            | Step::Apply { database: _, files: _, hash: _ }
+            | Step::Limits { file: _ } => false,
         }
     }
     let (extensions, files) = (BTreeSet::new(), folder(&SAMPLE));
@@ -245,11 +268,11 @@ fn each_role_is_made_once_before_any_database_and_each_role_no_share_asks_is_ret
     let [shop, portfolio, blog, api_owner, inbox_owner] = ["shop", "portfolio", "blog", "api", "inbox"].map(owner);
     let (shop, portfolio, blog, api_owner, inbox_owner) = (shop?, portfolio?, blog?, api_owner?, inbox_owner?);
     let wanted = [
-        Wanted { owner: &shop, spelling: "shop_db", extensions: &extensions, folder: None, replicas: 1, work: &[] },
-        Wanted { owner: &portfolio, spelling: "portfolio_db", extensions: &extensions, folder: Some(&files), replicas: 1, work: &[] },
-        Wanted { owner: &blog, spelling: "blog_db", extensions: &extensions, folder: None, replicas: 1, work: &[] },
-        Wanted { owner: &api_owner, spelling: "api_db", extensions: &extensions, folder: None, replicas: 1, work: &api },
-        Wanted { owner: &inbox_owner, spelling: "inbox_db", extensions: &extensions, folder: None, replicas: 1, work: &inbox },
+        Wanted { owner: &shop, spelling: "shop_db", extensions: &extensions, folder: None, replicas: 1, work: &[], lock: false },
+        Wanted { owner: &portfolio, spelling: "portfolio_db", extensions: &extensions, folder: Some(&files), replicas: 1, work: &[], lock: false },
+        Wanted { owner: &blog, spelling: "blog_db", extensions: &extensions, folder: None, replicas: 1, work: &[], lock: false },
+        Wanted { owner: &api_owner, spelling: "api_db", extensions: &extensions, folder: None, replicas: 1, work: &api, lock: false },
+        Wanted { owner: &inbox_owner, spelling: "inbox_db", extensions: &extensions, folder: None, replicas: 1, work: &inbox, lock: false },
     ];
     let observed = [
         ("shop_db", seen(&[("shop_db", Login::Retired), ("shop_db_owner", Login::Passed), ("shop_db_mover", Login::Refused)], None)),
@@ -258,7 +281,9 @@ fn each_role_is_made_once_before_any_database_and_each_role_no_share_asks_is_ret
         ("api_db", seen(&[("api_db", Login::Passed)], None)),
         ("inbox_db", seen(&[("inbox_db", Login::Passed), ("inbox_db_mover", Login::Retired)], None)),
     ];
-    let got = planned(&wanted, &Server { free: FREE, shares: observed.into_iter().map(|(spelling, roles)| (spelling.to_owned(), roles)).collect() }).map_err(Failure::Planned)?;
+    let capacity = Capacity { max_connections: 100, ..CAPACITY };
+    let server = Server { free: FREE, capacity, limits: None, shares: observed.into_iter().map(|(spelling, roles)| (spelling.to_owned(), roles)).collect() };
+    let got = planned(&wanted, &server).map_err(Failure::Planned)?;
     let want = [
         Step::CreateRole { role: "api_db_mover".to_owned() },
         Step::CreateRole { role: "blog_db".to_owned() },
@@ -283,10 +308,11 @@ fn each_role_is_made_once_before_any_database_and_each_role_no_share_asks_is_ret
 #[case::one_byte_past_half(&[1], FREE, None, &[(6, 1_048_576)])]
 #[case::exactly_half(&[1], FREE - 1, None, &[(6, 524_288)])]
 #[case::past_what_temp_file_limit_holds(&[1], u64::MAX, None, &[(6, 1_073_741_824)])]
-#[case::replicas_of_each_share(&[3, 0], FREE, None, &[(14, 262_144), (2, 262_144)])]
+#[case::weighted_by_one_more_than_its_replicas(&[3, 0], FREE, None, &[(4, 1_048_576), (1, 1_048_576)])]
+#[case::replicas_and_one_filling_the_rest(&[5], FREE, None, &[(6, 1_048_576)])]
 #[case::its_own_held(&[1], FREE, Some(ALONE), &[])]
-fn a_runtime_role_takes_its_connections_and_a_power_of_two_their_sum_keeps_under_half_the_free_volume(
-    #[case] replicas: &[u16],
+fn a_runtime_role_takes_its_share_of_the_rest_by_weight_and_a_power_of_two_their_sum_keeps_under_half_the_free_volume(
+    #[case] replicas: &[usize],
     #[case] free: u64,
     #[case] found: Option<Bound>,
     #[case] want: &[(i32, i32)],
@@ -296,6 +322,73 @@ fn a_runtime_role_takes_its_connections_and_a_power_of_two_their_sum_keeps_under
     let observed = asks.iter().map(|ask| (format!("{}_db", ask.app), passed(*ask, Some(Database { bound: found, ..held(&format!("{}_db", ask.app), None, true, &[]) })))).collect();
     let got = plan(&asks, observed, free)?;
     let want = iter::zip(apps, want).map(|(app, (connections, temp))| Step::Bound { database: format!("{app}_db"), bound: Bound { connections: *connections, temp: *temp } }).collect::<Vec<_>>();
-    assert_eq!(got, Ok(want), "replicas {replicas:?} over {free} bytes free, holding {found:?}");
+    assert_eq!(got, Ok(want), "replicas {replicas:?} over 6 connections left of 9, {free} bytes free, holding {found:?}");
+    Ok(())
+}
+
+#[rstest]
+#[case::one_share_past_the_rest(&[6], &["shop"])]
+#[case::both_of_two_under_their_weight(&[3, 3], &["shop", "blog"])]
+fn a_share_under_its_replicas_and_one_is_refused_by_its_owner_naming_the_rest(#[case] replicas: &[usize], #[case] starved: &[&str]) -> Result<(), Refusal> {
+    let apps = ["shop", "blog"];
+    let asks = iter::zip(apps, replicas).map(|(app, copies)| Ask { app, replicas: *copies, ..SHOP }).collect::<Vec<_>>();
+    let got = plan(&asks, Vec::new(), FREE)?;
+    let refused = |app: &str| -> Result<Refusal, Refusal> {
+        Ok(Refusal::Unhonored { subject: Box::new(Subject::Owner(owner(app)?)), field: Field::Replicas, by: By::Capacity(6), within: Box::new(Subject::Local) })
+    };
+    let want = starved.iter().map(|app| refused(app)).collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(got.map_err(Vec::from), Err(want), "replicas {replicas:?} over 6 connections left of 9");
+    Ok(())
+}
+
+#[test]
+fn engine_roles_take_their_connections_off_the_capacity_before_any_share() -> Result<(), Failure> {
+    let (extensions, files) = (BTreeSet::new(), folder(&SAMPLE));
+    let work = [Row { name: "api_jobs".to_owned(), stream: false, home: Home::Here { retention: SignedDuration::from_hours(24), senders: BTreeSet::new() } }];
+    let (portfolio, api) = (owner("portfolio")?, owner("api")?);
+    let wanted = [
+        Wanted { owner: &portfolio, spelling: "portfolio_db", extensions: &extensions, folder: Some(&files), replicas: 1, work: &[], lock: false },
+        Wanted { owner: &api, spelling: "api_db", extensions: &extensions, folder: None, replicas: 1, work: &work, lock: false },
+    ];
+    let capacity = Capacity { max_connections: 15, ..CAPACITY };
+    let steps = planned(&wanted, &Server { free: FREE, capacity, limits: None, shares: BTreeMap::new() }).map_err(Failure::Planned)?;
+    let bounds = steps.into_iter().filter_map(|step| match step {
+        Step::Bound { database, bound: Bound { connections, temp: _ } } => Some((database, connections)),
+        Step::CreateRole { role: _ }
+        | Step::ResetPassword { role: _ }
+        | Step::EnableLogin { role: _ }
+        | Step::Retire { role: _ }
+        | Step::CreateDatabase { name: _, owner: _ }
+        | Step::Own { database: _, owner: _ }
+        | Step::Grant { database: _, structured: _ }
+        | Step::CreateExtension { database: _, name: _ }
+        | Step::Install { database: _, mover: _ }
+        | Step::Queue { database: _, row: _ }
+        | Step::Use { database: _, role: _ }
+        | Step::Send { database: _, role: _ }
+        | Step::Apply { database: _, files: _, hash: _ }
+        | Step::Limits { file: _ } => None,
+    });
+    let want = vec![("portfolio_db".to_owned(), 4), ("api_db".to_owned(), 4)];
+    assert_eq!(bounds.collect::<Vec<_>>(), want, "15 less 3 reserved, 1 for the migrator, and 3 for the mover of one replica, halved");
+    Ok(())
+}
+
+#[rstest]
+#[case::absent(None, true)]
+#[case::held_as_rendered(Some(LIMITS), false)]
+#[case::held_otherwise(Some("max_client_conn = 985\n"), true)]
+fn pooler_limits_file_holds_each_roles_pool_and_clients_and_is_written_where_its_bytes_differ(#[case] limits: Option<&str>, #[case] written: bool) -> Result<(), Refusal> {
+    let apps = [Ask { app: "shop", ..SHOP }, Ask { app: "blog", replicas: 0, ..SHOP }];
+    let stated = apps.iter().map(|ask| owner(ask.app)).collect::<Result<Vec<_>, _>>()?;
+    let extensions = BTreeSet::new();
+    let spellings = ["shop_db", "blog_db"];
+    let wanted = iter::zip(&apps, iter::zip(&stated, spellings))
+        .map(|(ask, (owned, spelling))| Wanted { owner: owned, spelling, extensions: &extensions, folder: None, replicas: ask.replicas, work: &[], lock: false })
+        .collect::<Vec<_>>();
+    let server = Server { free: FREE, capacity: CAPACITY, limits: limits.map(|file| file.as_bytes().to_vec()), shares: BTreeMap::new() };
+    let got = planned(&wanted, &server).map(|steps| steps.into_iter().filter(|step| matches!(step, Step::Limits { file: _ })).collect::<Vec<_>>());
+    let want = written.then(|| Step::Limits { file: LIMITS.as_bytes().to_vec() });
+    assert_eq!(got, Ok(Vec::from_iter(want)), "replicas 1 and 0 over 6 connections left of 9 and a pooler of 1000 files, holding {limits:?}");
     Ok(())
 }

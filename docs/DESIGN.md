@@ -257,7 +257,7 @@ Each text a document holds meets one rule, refused at decode as `Value` with the
 | :-----: | :-------- | :-------------------------------------------------------------------------------------------------- |
 |  [01]   | Name      | Lowercase letter, then lowercase letters, digits, and inner hyphens, no `--`, 63 characters at most |
 |  [02]   | Domain    | Labels joined by `.`, each a lowercase letter or digit, then a name's characters, 63 each, 253 all  |
-|  [03]   | Host      | IP address, or a domain                                                                             |
+|  [03]   | Host      | IP address, or a domain whose last label is no number                                               |
 |  [04]   | Key       | ASCII letter, then ASCII letters and digits, no name any language's app file reserves               |
 |  [05]   | Identity  | `<kind>:` and a name, other than a name its kind reserves                                           |
 |  [06]   | Zone      | `zone:` and a domain                                                                                |
@@ -265,7 +265,9 @@ Each text a document holds meets one rule, refused at decode as `Value` with the
 |  [08]   | Image     | Optional registry host, a repository of lowercase components, optional `:<tag>` and `@<digest>`     |
 |  [09]   | Reference | Image, holding `@sha256:` and 64 lowercase hexadecimal digits                                       |
 |  [10]   | Program   | Name with no `/`, or a path from `/`                                                                |
-|  [11]   | Folder    | Relative path inside its app's folder with no `..` component                                        |
+|  [11]   | Folder    | Relative path of UTF-8 text inside its app's folder with no `..` component and no NUL               |
+|  [12]   | Redirect  | Absolute URI, whose `http` form names `localhost` or a loopback address                             |
+|  [13]   | Window    | One weekday or more of `mon` to `sun`, and unequal whole UTC hours `start` and `end` from 0 to 23   |
 
 - Names a writer chooses become a route's host name, a unit name, and a label, and the name rule is the one each of those accepts
 - Let's Encrypt's Boulder refuses a label with `--` at positions 3 and 4 that is no valid punycode, so a name holds no `--` anywhere
@@ -275,7 +277,7 @@ Each text a document holds meets one rule, refused at decode as `Value` with the
 - Keys are refused for every app in any language where any language's app file reserves the name it spells the key by
 - `toJSON` is reserved, since a record's own `toJSON` would shadow the one that hides each secret
 - Keys whose snake case is a keyword of Python 3.15 or of Rust's 2024 edition, `str`, or `field` are reserved
-- Keys whose upper camel case names a member or a record of C#'s `Resources` are reserved
+- Keys whose upper camel case names a member of C#'s `Resources`, or opens with a category's name and ends `Values` as each of its records does, are reserved
 - Keys of `processes` are names, since a process becomes a container name
 - Container's `image` meets the image rule and an app's `image(reference)` the reference rule, each read by `oci-spec`'s grammar
 - Each text reaching a command line, a process's arguments or variables, or a path refuses a NUL at decode, since no process argument holds one
@@ -299,11 +301,11 @@ Identities are `<kind>:<name>` for each thing a writer names, and an identity's 
 - Rules that read one value refuse at decode, where its path is kept
 - Environment name `local` is refused at decode at `environments[<i>].id`, by an identity rule that leaves out this computer's name
 - Daemons of such an environment would take the labels that daemons of `local` hold
-- App name `pg` is refused at check by its identity rule, as `local` is, since PostgreSQL reserves role names beginning `pg_`
+- App name `pg` is refused at decode at `apps[<i>].id` by its identity rule, as `local` is, since PostgreSQL reserves role names beginning `pg_`
 - Roles of unnamed requests are `<app>_<key>` with one `_`, and a migrator's `<spelling>_owner` takes 2
 - Spellings of named requests name a pgmq queue alone, so every name of one instance is distinct
 - No name of an instance is `postgres`, `queue`, `template0`, `template1`, `public`, or `none`
-- Refused at planning, app `pg` holding `kv()` would need a rename once it adds `postgres()`, changing its `pg_state:` prefix and losing its sessions
+- Accepted while it holds `kv()` alone, app `pg` would need a rename once it adds `postgres()`, changing its `pg_state:` prefix and losing its sessions
 - Requests state a name only where they are shared, and a named request (`queue('uploads')`) belongs to the backend under its name
 - Unnamed requests are private to their app and found by their app and key, `<app>.<key>`
 - Routes, place rows, and set rows hold no identity, since a writer names none of them
@@ -332,6 +334,10 @@ Check refuses as `Unresolved`, naming what refers, what it names, and the scope 
 - Named queues in `serves` that no app requests
 - Unresolved entries repeated within one instance's `serves` once, while a valid one repeated is read once, as a repeated app of `apps` is
 
+Check refuses a name of the backend as `Duplicate` of it by each app stating it, where a named bucket and a named queue share it or its statements differ in options.
+
+Check returns the decoded document beside its refusals, and each `Unhonored` and `Cycle` refusal names the environment holding its subject, so a reporter finds each refusal's record with no second decode.
+
 Apps with no `processes` run one implied `web` process, which no place row or route names: check refuses either as `Unresolved`, naming the row, the process, and its app, since no builder makes a reference to a row its writer never wrote.
 
 ### [02.5]-[REFUSALS]
@@ -348,12 +354,15 @@ Apps with no `processes` run one implied `web` process, which no place row or ro
 
 - `Duplicate` names its scope or each subject that yields the name, as a nonempty set, since a duplicate by no subject names nothing
 - `Unhonored` names the field and what refuses it, never the refused value
+- `Unhonored` and `Cycle` hold what holds their subject's record, as `Unresolved` holds its scope, and neither sentence prints it
+- That holder is `local` or an environment for a thing it holds, and the backend for an app's own field, an environment's field, and a backend field
 - Supervisors, PostgreSQL, a member's limit, or another statement refuse an `Unhonored` field
 - New rules take a variant only for a relation none states, since nothing branches on a refusal but tests
 - Kubernetes' field errors hold a dozen kinds that every rule of its API shares, and a variant per rule splits one relation into many
 - `Field` holds `Replicas` and no option of `bucket`, since every object storage form holds every bucket option
 - `By::Form(<form>)` prints which form does not hold a field ("which `<form>` does not hold")
 - `Form` and `Category` sit in `types` beside `By`, which `document` and `providers` depend on, a variant of `Form` per hosted form (`CloudflareR2`, `DopplerProject`)
+- `Served` names what a form serves, a category or a slot (`SecretStore`), and `By::Twice` prints the one that more than one form of a list serves
 - `By::Postgres` reads as an extension the member's image does not hold
 - PGDG builds `pg_cron` for PostgreSQL 19, so words saying PostgreSQL cannot install an extension are false
 - No `By` word names a name PostgreSQL holds or reserves, since equal names within one instance and a reserved word cannot arise
@@ -396,30 +405,33 @@ Every declaring package turns a definition in its language into one document: a 
 |  [04]   | `key`      | Field of a builder             | Field printed as the key under which that builder's map holds the value |
 |  [05]   | `attach`   | Shape                          | Map whose rows its builder returns with a reference of that shape       |
 |  [06]   | `uncalled` | Shape                          | Field taking a builder of that shape passed uncalled, printed as a word |
-|  [07]   | `fill`     | `version`                      | Field the kernel fills, `schema` with its package's version             |
+|  [07]   | `fill`     | `version`                      | Field its builder fills, `schema` with its package's version            |
 |  [08]   | `forms`    | Words of `forms`               | Option of a category a vendor's form serves, with each form holding it  |
 
 - Each option of a category a vendor's form serves takes `{ "forms": [<word>, ...] }`, listing each word whose form holds it
 - Options no form holds take `[]`, and every self-hosted member holds every option
-- One exhaustive `const fn holds(form: Form) -> Held` in `document`, one `bool` per option, feeds both the role and the resolver's refusal
-- Each generated doc comment names the list of forms after the field's own
+- One exhaustive `const fn holds(form: Form) -> &'static [BucketOption]` of `document` feeds both the role and the resolver's refusal
+- Each generated doc comment ends its field's text with one sentence, as "Held by every self-hosted form, and by `cloudflare.r2`."
+- Lists of `[]` end it with "Held by every self-hosted form alone."
 - Lists per option whose silence meant every form would let a new form claim each option unread
 - Exhaustive functions fail to compile until they answer a new form
 
 Description reader refuses, naming the builder and the field:
 - Modules that declare one builder twice, since TypeScript refuses a second function of one name, and one name for more than one thing of one module
-- Positional fields the shape lacks, the kernel fills, or names twice, and required fields after a positional one that can be left out
+- Positional fields the shape lacks, its builder fills, or names twice, and required fields after a positional one that can be left out
 - Identities the builder does not take by position, and an identity on a shape that holds no kind
 - Tags with a word and a record whose record holds other than one plain positional field and options after it
 - Builders no JavaScript identifier names or strict JavaScript reserves
 - Parameters some language cannot spell, and parameters some language spells alike
-- Kinds no builder makes, and kinds whose builders disagree on the shape, field, or tag holding their identity
+- Kinds no builder makes, and kinds whose builders make different shapes
+- Kinds a field refers to whose builder holds the identity elsewhere than field `id` of an untagged record, where each kernel reads it
 - Modules whose last segment no JavaScript identifier spells, and two modules of one last segment, the name each language exports a module by
 - References whose sibling `required` names a field the shape holds as no optional field, or one under a tag key Python spells no class field by
 - Attached maps whose builder tags what it makes or cannot make the reference of its own identity and a key, as `Unattached`
 - Attached maps their builder can leave out under a key Python spells no class field by, as `Unattached`
 - `key` fields that no builder holds as a map, or that more than one builder holds as maps of different values
 - Uncalled words no builder of that shape makes, and unions holding themselves with no record, list, or map between
+- Every refusal of one description in one run, and a check that reads what an earlier check built runs once that check passes
 
 ### [03.3]-[BUILDERS]
 
@@ -490,6 +502,7 @@ References:
 Keyed values:
 - `env` of a source holds `"x-zirbana": { "key": "settings" }`, naming `settings` of the `app` builder, whose record holds it and `env` below it
 - `app` prints the key whose value is the same object (`===`, `is`, `ReferenceEquals`)
+- Words a key holds (`secret()`) are a `String` object per call in TypeScript, typed `Distinct<word>`, which `tsc` refuses to compare to a word
 - Where no key or more than one holds that object, `app` prints the value as passed, which the document refuses at its path
 - `database` of a queue or a `receive` holds `{ "key": "needs" }` and prints the key of the PostgreSQL request passed the same way
 
@@ -526,6 +539,7 @@ Files:
 - Runner creates `document.json` and `written.json` in that folder, each once and exclusively
 - `written.json` maps each record's path in the document to the file and line of the writer's source where its builder was called
 - Engine reads both after the definition exits 0 and neither after any other status
+- Run exiting 0 with its map absent or undecodable fails with status 78, naming the definition and its map of records' sites
 - Run folder goes, with whatever the definition wrote into it, once the run ends, a definition killed after writing included
 - Run folders are named `zirbana-<pid>-`, and each run first removes those of its user whose engine no longer runs, so an interrupted run's folder goes at the next
 - Folders hold in Node, Bun, Deno, and Python with nothing to drain while the engine waits
@@ -560,14 +574,14 @@ Positions of records:
 
 Exit statuses tell failures of a definition apart, and the definition's own stdout reaches the engine's stderr:
 
-| [INDEX] | [STATUS] | [MEANS]                                                   |
-| :-----: | :------: | :-------------------------------------------------------- |
-|  [01]   |    66    | Folder holds no definition                                |
-|  [02]   |    77    | Definition cannot be read                                 |
-|  [03]   |    74    | Folder in the definition's place                          |
-|  [04]   |    69    | Runtime cannot start, named                               |
-|  [05]   |    78    | Both definitions, a definition that fails, or no document |
-|  [06]   |    65    | Document refused                                          |
+| [INDEX] | [STATUS] | [MEANS]                                                          |
+| :-----: | :------: | :--------------------------------------------------------------- |
+|  [01]   |    66    | Folder holds no definition                                       |
+|  [02]   |    77    | Definition cannot be read                                        |
+|  [03]   |    74    | Folder in the definition's place                                 |
+|  [04]   |    69    | Runtime cannot start, named                                      |
+|  [05]   |    78    | Both definitions, a definition that fails, or no document or map |
+|  [06]   |    65    | Document refused                                                 |
 
 ## [04]-[BACKEND_AND_ENVIRONMENT]
 
@@ -642,7 +656,7 @@ Form of a category for one instance follows one order, most specific winning:
 - Form values under `on` move one instance: `place(postgres, { on: neon.postgres() })` puts one at its vendor, and `forms` keeps every other
 - `place` rows whose `on` names machines hold their instance self-hosted on them, whatever `forms` states for its category
 - Categories take their form from these values alone and never from which vendors a definition names elsewhere
-- Resolver refuses more than one form of one category in one `forms` list, for the backend and an environment alike, when it places an environment
+- Resolver refuses a second form of one category in one `forms` list, backend or environment, as it resolves `local` or places an environment
 - More than one member of one category in `members` is refused alike
 - Form values under `on` outside their thing's category are refused at check, naming the row and the form
 - Hosted forms ignore `scheduling`, and every self-hosted member has a form for each value of it
@@ -670,12 +684,14 @@ Fields of an environment, each holding what its writer stated:
 |  [13]   | `containers` | Container values                                        | None                                          |
 |  [14]   | `daemons`    | Daemon values                                           | None                                          |
 |  [15]   | `oncall`     | Destination values                                      | Repository's issues                           |
+|  [16]   | `window`     | `weekdays`, and whole UTC hours `start` and `end`       | Derived and recorded                          |
 
 - `machines` holds each machine value whole, its one home, and `on` of a `place` row and every other field naming a machine holds its identity
 - Machines sit in one environment each, so no code collects machine values across fields
 - `apps` is a list of at least one, and an empty list is refused at its path, since an empty list equals one left out and would mean every app
 - Every app of a backend runs in every environment unless `apps` narrows it
 - Entries of `apps` naming no app of the backend are refused at check
+- `window` holds at least one weekday, and whole hours `start` and `end` from 0 to 23 that differ, `end` excluded, and any other is refused at its path
 
 ### [04.5]-[SCHEDULING]
 
@@ -867,6 +883,7 @@ Place and lifetime:
 Contents in every language:
 - One record per category its app requests, one `Resources` with a field per `needs` key and setting, `resources()`, and `fixtures`
 - `fixtures` holds each key's request in its document form, which a fixture starts, its `structure` folder joined to its app's folder as a path from the definition root
+- Check refuses a `structure` folder whose join to its app's folder leaves the definition root, under the folder rule
 - Records hold typed values alone, and the file imports no package of this product or of a store's client
 - Files naming a client fail their compiler in an app without that client, so app code builds each client it chooses from the values
 - App code owns each client it builds and closes it, in every language
@@ -932,7 +949,10 @@ TypeScript:
 - `${configDir}` reads as the app folder, and the file sits in the deepest root inside it, at `<app>/zirbana/resources.ts` where none states one
 - Files inside `rootDir` are emitted to `outDir` with the app's code, where one beside `src` fails TS6059
 - Configs whose root does not hold the file's folder are refused, naming that config
-- `extends` naming a package, a chain extending itself, and a path rising above the tree's root are refused at their config
+- `extends` naming a package resolves as `tsc` resolves it, up each ancestor's `node_modules`
+- Packages holding `exports` resolve through it alone: subpath keys, `*` patterns, arrays, and conditions `node`, `require`, `types`, `default`
+- Packages without `exports` resolve to `<spec>.json`, then their `tsconfig` field, then `<spec>/tsconfig.json`
+- Chains extending themselves, and paths rising above the tree's root, are refused at their config
 - Configs that are no JSON with comments holding an object of compiler options are refused at their path
 - Each record is an `interface` with every field `readonly`, named as a client's option names that value (`accessKeyId`, `forcePathStyle`)
 - `Resources` keeps each key's and setting's spelling, and `fixtures` is an object `as const`
@@ -1025,13 +1045,18 @@ Rust:
 
 ### [05.6]-[WRITERS]
 
-- Each writer of an app's file takes one record per app in `codegen`, selected at dispatch by the app's resolved base
-- Records hold each `needs` key with its category, member word, its own variable name, properties with their variable names, and request in document form
-- Record types are named by category and property list, so an `identity()` and an `identity({ callback })` of one app are `Identity` and `IdentityClient`
-- It holds each setting with its variable name and whether it is secret, and no base, which no writer reads
-- `document` computes every variable name once, the same name its check forms, and the binary builds each record from the decoded document
+- Each writer of an app's file takes an app of the decoded document, selected at dispatch by its source's base
+- `given` of `document` yields each `needs` key's category, member word, widening, variable name, and properties with their names
+- It yields each key's request too, its `structure` folder joined to its app's folder
+- Each widening of `catalog` adds properties to its category's list, as `identity({ callback })` adds a sign-in client's
+- That client is OAuth's public client, holding no secret, in a `files` app, and its confidential client in any other
+- Record types are named by category and widening, so `identity()` and `identity({ callback })` are `Identity` and `IdentityConfidentialClient`
+- Client record of a `files` app is `IdentityPublicClient`
+- Settings reach each writer as their app states them, each variable from `variable` of `document`
+- `document` computes every variable name once, the same name its check forms, and the binary, `xtask`, and `tests` pass each writer the decoded app alone
+- No writer reads a resolved value, since one file serves its app in every environment and under every `scheduling` value
 - Each category's share sits on one member, which the record names
-- `codegen` reads no document, and names `types` and `catalog`, whose `Category`, `Member`, and `Property` it branches on
+- `codegen` names `document` for the app and its records, and `types` and `catalog`, whose `Category`, `Member`, `Property`, and `Widening` it branches on, and its builders read the description alone
 
 ## [06]-[CATALOG]
 
@@ -1098,6 +1123,7 @@ Categories, members, and forms each state their own part of one interface, and e
 |  [11]   | Form     | Upgrade            | How a new release is taken, and how stored data is converted                        |
 
 - Each level is data the resolver reads: `interface` of `catalog` gives a category its default member, limit, `.` character, endings, and properties
+- `interface` also gives its reach, direct or through its environment's proxy
 - `document` holds no list of properties: its variable rule reads each category's list from `catalog`
 - Backup, restore, and upgrade belong to a form, never to a member, since a vendor database has no exec and an operator runs its own upgrade
 - Forms write backup, restore, and upgrade as code against traits of `types` that drivers implement, and the share procedure takes no trait
@@ -1133,9 +1159,10 @@ Members enter a category by one rule, which keeps each default replaceable:
 
 ### [06.3]-[FORMS]
 
-- Which category each form value serves is data of `providers`, each member value's data of `catalog`, and `forms` has no default
-- Resolver refuses a second form or a second member of one category in one `forms` or `members`
+- Category or slot each form value serves, and its credential, are data of `providers`, each member value's of `catalog`, and `forms` has no default
+- Resolver refuses a second form or a second member of one category or slot in one `forms` or `members`, naming that category or slot
 - Resolver refuses a form or member whose category neither the backend's vendors nor the catalog serve
+- Instances a machine would run whose member holds no machine form of their category are refused at planning, naming the member
 - Vendor forms serve one category under that category's interface in place of its member, so any vendor service speaking its protocol fits
 - Options of the member that a form lacks are refused at planning, naming the part, the option, the form, and the vendors that hold it
 - Self-hosted forms hold every option the product integrates, and a hosted form holds its vendor's service alone, passing no raw provider setting
@@ -1180,8 +1207,8 @@ Each member retires a share by its own mechanism:
 Inside its member a share's spelling is its owner text in lower case with each `.` written as its category's character, `_` in every category and `-` in a bucket: `portfolio.uploadQueue` is `portfolio_uploadqueue`, and bucket `portfolio-files`. A bucket name holds no `_` and no upper case, and no name or key holds a `_`, so each spelling keeps the length of its owner text, and a limit measured on owner text holds for the spelling.
 
 - Each category's rule, its `.` character, limit, and refused endings, is data of that category in `catalog`, refusing what any member refuses
-- Changes of member therefore refuse no share: RustFS 1.0.6 accepts `a-s3alias`, which SeaweedFS 4.55 refuses
-- `spelled(owner, category)` of `resolver` is the one function that reads the rule, with no branch per category
+- Changes of member therefore refuse no share: RustFS 1.0.7 accepts `a-s3alias`, which SeaweedFS 4.55 refuses
+- `spelled(owner, category)` of `resolver` is the one function that reads the rule, with no branch per category, and each share carries its spelling
 - Spellings their category refuses, a bucket ending `-s3alias`, are `Unhonored` at `Field::Name` of their owner by `By::Spelling`
 - Names hold no `--`, so a bucket's `xn--` never arises
 - Owner text past its category's limit is `Unhonored` at `Field::Name` by `By::Limit`, naming the limit
@@ -1199,7 +1226,7 @@ Each limit is its member's own, measured on owner text:
 
 ### [06.6]-[PROCEDURE]
 
-`planned` and `carried` of `drivers::share` are the share procedure, each a `match` over `catalog::Member` that takes the store's record of the instance and calls that member's own `observed` and `created` in `drivers`, with no trait: no crate but `drivers` implements the procedure, and only a driver reaches a server. `planned` observes each share the request wants and each share the record holds, and the planner turns what it observed into steps; `carried` runs the steps in order. A share the server holds and no request wants is retired.
+`planned` and `carried` of `drivers::share` are the share procedure, each a `match` over `Procedure`, the members serving a share, that takes the store's record of the instance and calls that member's own `observed` and `created` in `drivers`, with no trait: no crate but `drivers` implements the procedure, and only a driver reaches a server. `planned` observes each share the request wants and each share the record holds, and the planner turns what it observed into steps; `carried` runs the steps in order. A share the server holds and no request wants is retired.
 
 Each member is reached at the loopback port the record holds for each container port `catalog` states:
 
@@ -1305,7 +1332,7 @@ Extensions act at levels Pigsty keeps apart:
 - Install: the member's image holds every extension an instance can use, and no instance installs a list of its own
 - Preload: each instance preloads the libraries of its server's start, and a changed preload takes effect at a restart
 - Create: each database creates the extensions its request lists, from those the image holds
-- Request that lists an extension the image lacks is refused at planning by name, and one that lists a name twice is refused at decode
+- Request that lists an extension the image lacks, or a name twice, is refused at decode at that entry's path
 - Database keeps every extension it created, and one leaving its request is never dropped
 
 Image holds, beside the server's own contrib extensions:
@@ -1322,7 +1349,7 @@ Rules of the list:
 - It leaves out `postgis-3`, `postgis_raster-3`, `postgis_sfcgal-3`, and `postgis_topology-3`, which no database creates
 - Live test compares the list with the built image and fails on a difference, since `xtask` runs no Docker
 - List written by hand refused names the image holds and passed others it lacks
-- List is a typed constant of the member's module, beside its pin
+- List is an enum of the member's module, beside its pin, whose words a request decodes
 
 Search:
 - `postgres({ extensions: ['pg_textsearch'] })` gives BM25 search, and search takes no category of its own
@@ -1346,11 +1373,13 @@ Container:
 - Named `<instance>-pgbouncer` in its project, `zirbana.<backend>.local.<instance>-pgbouncer` under `local`
 - Runs as user `postgres`, since `pgbouncer` as root exits `FATAL PgBouncer should not run as root`
 - Image's entrypoint runs any command but `postgres` as root, so the container states its user
-- Command `pgbouncer /etc/pgbouncer/pgbouncer.ini`, ready by `{ tcp: 6432 }`, which `POOL_URL` names
-- Its `nofile` is set soft and hard to the hard limit its runtime gives a container, read from `/proc/self/limits` in its server's container
+- Command `sh -c 'ulimit -n "$(ulimit -Hn)" && exec pgbouncer /etc/pgbouncer/pgbouncer.ini'`, ready by `{ tcp: 6432 }`, which `POOL_URL` names
+- Its command raises its soft `nofile` to the hard limit its runtime gives a container, `ulimit -n "$(ulimit -Hn)"` before it runs PgBouncer, which user `postgres` may do
 - PgBouncer raises no limit of its own, and Docker 29 gives a container 1024 soft and 524288 hard
-- Under `'machine'` `HostConfig.Ulimits` sets it, and under `'cluster'` K3s gives every container 1048576 for both, so the pod states none
-- Its files are written into the container at create, owned by `postgres`, mode `0600`
+- No `HostConfig.Ulimits` sets it, since that hard limit is read in a running container after the pooler's create body is planned
+- One command serves every `scheduling` value, and under `'cluster'` K3s gives every container 1048576 for both
+- Its files are written into the container at create, owned by `postgres`, mode `0600`, `limits.ini` among them empty
+- PgBouncer 1.26.1 starts on an empty included file, and its log then reads `kernel file descriptor limit: 524288 (hard: 524288)`
 - Debian's `pgbouncer` package holds both paths
 
 Part's changes run in order, since PgBouncer's `auth_query` needs its server:
@@ -1377,7 +1406,7 @@ Part's changes run in order, since PgBouncer's `auth_query` needs its server:
 
 Fallback routes each database a share or a fixture's template copy makes. `/etc/pgbouncer/userlist.txt` is the one line `"postgres" "<password>"`, the instance's password in plain text with each `"` written twice, as the auth file escapes a quote inside a quoted field: a SCRAM secret logs in only for a client that authenticated by SCRAM with a secret of equal salt and iterations, which PgBouncer's own query lacks.
 
-`/etc/pgbouncer/limits.ini` holds `max_client_conn`, the pooler's `nofile` less 10 and each `pool_size`, then a `[users]` row per runtime role of `pool_size`, `max_user_connections`, and `max_user_client_connections`. It opens with no `[pgbouncer]` header, since an included file that opened with one dropped every key above it. The share procedure writes it at the pooler's create and again where a value changes, then runs `RELOAD`, and the catalog's ini never changes. A missing include fails PgBouncer's start.
+`/etc/pgbouncer/limits.ini` holds `max_client_conn`, the pooler's `nofile` less 10 and each `pool_size`, then a `[users]` row per runtime role of `pool_size`, `max_user_connections`, and `max_user_client_connections`. It opens with no `[pgbouncer]` header, since an included file that opened with one dropped every key above it. The plan compares the file it renders with the bytes the pooler holds, which the share procedure reads through Docker's archive API, and the share procedure writes it where they differ, then sends the pooler `SIGHUP`, PgBouncer's signal for `RELOAD`, and the catalog's ini never changes. A missing include fails PgBouncer's start.
 
 ### [07.5]-[SHARES]
 
@@ -1431,11 +1460,13 @@ Bounds:
 - Each runtime role takes a `temp_file_limit` in its database, since `temp_file_limit` holds per process
 - `temp_file_limit` is the largest power of 2 in kB, at most 2^30, whose product with the limits' sum stays under half the free volume
 - Free volume is read at apply by `stat --file-system` of `$PGDATA` inside the server
-- Capacity is `max_connections` less `superuser_reserved_connections` and `reserved_connections`, read by `SHOW` at apply
-- Engine's own roles take their limits off the capacity first: the migrator during apply, and the mover's role in each database
+- Capacity is `max_connections` less `superuser_reserved_connections` and `reserved_connections`, read through `current_setting` at apply
+- Engine's own roles take their limits off the capacity first: one connection for each migrator during apply, and the mover's role in each database
 - Mover's role takes 2 connections per mover replica and one more, since the mover replaces each receiver's connection to each source
 - Each runtime role takes `CONNECTION LIMIT` of its share of the rest, in proportion to the replicas of processes reaching its request
-- Weight of a role is the sum of `replicas` over every process of every app reaching its request, `once` processes included
+- Weight of a role is one more than the sum of `replicas` over every process of every app reaching its request, `once` processes included
+- That one more is the session `exec` of its app holds, so a request no process reaches keeps one session
+- Shares are refused only where the rest holds less than the sum of the weights
 - Replica rows, machine rows, and budgets move each share at the next apply, and no row states a count
 - PgBouncer's `[users]` row of each runtime role takes `pool_size` and `max_user_connections`, each its share less one session per replica
 - `pool_size` unset holds each role's pool at `default_pool_size` 20, since `max_user_connections` caps a user's sum of pools and never a pool
@@ -1467,7 +1498,6 @@ Request's `structure` names a folder of SQL that states the whole wanted structu
 Folder:
 - Relative path with no `..` component, refused at check as `Value` at its decode path otherwise
 - Joined to its app's folder, a .NET app's being its project file's folder, and a folder outside it is refused at resolve
-- App folder holding `..` takes a folder outside itself, which that refusal covers
 - App whose source names no folder, as `image(...)`, reads a relative folder from the folder of the definition file stating it
 - That folder is read as `file(...)` reads one, so a definition reads the same folder from any working folder
 - Its `.sql` files directly inside are applied, in byte order of their names, links followed
@@ -1500,6 +1530,7 @@ Diff tool:
 - Apache-2.0 pgschema, built from its newest tag with major 19 added to `mapToEmbeddedPostgresVersion`
 - Release 2.0.0 refuses a 19 server at that map before any plan, and with 19 added it planned, applied, and named a dropped column and table on 19.0
 - Pgschema release that maps 19 replaces the patch
+- Built from tag `v2.0.0` at its commit by Go 1.27.4 for the image's platform, and copied into it as `/usr/local/bin/pgschema`
 - Built into the member's image and run as a one-off container of the instance's image on the instance's network
 - `plan` and `apply` take `--plan-host` at the instance and a plan database there, since embedded mode downloads a server at plan time
 - Plan host runs the folder's SQL as written, so its shared-object statements change the instance during `plan` and print no plan line
@@ -1519,7 +1550,7 @@ One image per release serves every instance, so a first `up` pulls one image and
 |  [04]   | `postgresql-19-pg-textsearch` | 1.6.0              |
 |  [05]   | `pgbouncer`                   | 1.26.1             |
 |  [06]   | `pgbackrest`                  | 2.60.1             |
-|  [07]   | `pgschema`                    | Built from its tag |
+|  [07]   | `pgschema`                    | 2.0.0, built from its tag |
 
 Build and publish:
 - Built at each release once per platform, `linux/amd64` and `linux/arm64`, by one BuildKit solve each
@@ -1540,16 +1571,17 @@ Pin, a typed constant of the member's module:
 | :-----: | :------------- | :--------------------------------------------------------------------------- |
 |  [01]   | `repositories` | Both repository names at `:19`, in pull order                                |
 |  [02]   | `base`         | `<reference>@<digest>` the local build passes as `BASE` and pulls first      |
-|  [03]   | `epoch`        | Seconds of the release's `SOURCE_DATE_EPOCH`                                 |
-|  [04]   | `platforms`    | Each platform as Docker writes one, with its `manifest` and `config` digests |
-|  [05]   | Index digest   | Digest of the index a release merges                                         |
+|  [03]   | `toolchain`    | Go image by digest that builds pgschema, passed as `TOOLCHAIN` and pulled    |
+|  [04]   | `epoch`        | Seconds of the release's `SOURCE_DATE_EPOCH`                                 |
+|  [05]   | `platforms`    | Each platform as Docker writes one, with its `manifest` and `config` digests |
+|  [06]   | Index digest   | Digest of the index a release merges                                         |
 
 Build with its attestations reaches a different index each time, so the pin holds an index digest only once a release merges one, and a local build reaches the published platform digests under its release's epoch alone.
 
 Pull and create:
 1. Engine pulls its platform's manifest digest from each repository in turn
 2. It builds the catalog's Dockerfile by one BuildKit solve where neither answers, or where `--build` is given to `up`, `exec`, or `apply`
-3. Solve with no session fails `no active sessions` where its base is not held, so the driver pulls the base first
+3. Solve with no session fails `no active sessions` where an image it names is not held, so the driver pulls the base and the toolchain first
 4. Pulled or built image whose id differs from the pinned digest its image store names is refused, naming both
 5. Every container of the member is created from `sha256:<that digest>`, its body naming no repository
 
@@ -1624,7 +1656,7 @@ Each category's server runs its own settings:
 
 ### [08.3]-[SHARES]
 
-Each share of either category is an ACL user named by its spelling `n`, with key prefix `n:`, and its rules are `on #<sha256 of its password> ~n:* &n:* +@all -@admin -@dangerous +info`, saved by `ACL SAVE`. The driver connects at the instance's loopback port as `default` and reads each user by `ACL GETUSER`: a user is current where the rules read back equal its stated rules exactly, off where it is `off`, and stale otherwise. A wanted user not current is set by `ACL SETUSER <user> reset` followed by its rules, a user no request wants is set `off`, and every carry of the instance ends with `ACL SAVE`, one with no change included.
+Each share of either category is an ACL user named by its spelling `n`, with key prefix `n:`, and its rules are `on #<sha256 of its password> ~n:* &n:* +@all -@admin -@dangerous +info`, saved by `ACL SAVE`. The driver connects at the instance's loopback port as `default`, a port that refuses or answers nothing failing apart from a refused login, and reads each user by `ACL GETUSER`: `planner` takes the rules read back as typed values, and a user is current where they hold exactly its stated rules, off where it is `off`, and stale otherwise. A wanted user not current is set by `ACL SETUSER <user> reset` followed by its rules, a user no request wants is set `off`, and every carry of the instance ends with `ACL SAVE`, one with no change included.
 
 - Separator `:` keeps `~n:*` from matching another share whose spelling begins with `n`
 - `+@all` less admin and dangerous commands serves transactions and scripts, which a list of `+@read +@write` fails
@@ -1651,7 +1683,7 @@ Object storage shows why the entry rule exists, and each product stands by what 
 | [INDEX] | [PRODUCT] | [STANDING] | [LICENSE]  | [REASON]                                                                                          |
 | :-----: | :-------- | :--------- | :--------- | :------------------------------------------------------------------------------------------------ |
 |  [01]   | SeaweedFS | Default    | Apache-2.0 | One binary serving S3, POSIX files, and S3 Tables, with a lifecycle pass, IAM, and an SSE key     |
-|  [02]   | RustFS    | Member     | Apache-2.0 | Answers as SeaweedFS does at 1.0.6, and fetches an update check by default                        |
+|  [02]   | RustFS    | Member     | Apache-2.0 | Answers as SeaweedFS does at 1.0.7, and fetches an update check by default                        |
 |  [03]   | Garage    | No member  | AGPL-3.0   | Release v2.6.0 overwrote an object under `If-None-Match: *`, refused bucket policy and versioning |
 |  [04]   | MinIO     | No member  | AGPL-3.0   | Repository archived, and its README states it is no longer maintained                             |
 
@@ -1671,12 +1703,11 @@ SeaweedFS 4.55 runs its image's `server` command with these flags:
 |  [05]   | `-master.telemetry=false`           | No request leaves for SeaweedFS's telemetry                                                   |
 |  [06]   | `-s3.autoCreateBucket=false`        | Buckets exist only where a share creates them                                                 |
 |  [07]   | `-s3.iam.readOnly=false`            | S3 port takes IAM writes only under it                                                        |
-|  [08]   | `-s3.allowedOrigins=`               | Bucket answers a browser's preflight by its own rule alone                                    |
-|  [09]   | `-metricsPort=9327`                 | Machine's Collector scrapes it, and it publishes no host port                                 |
+|  [08]   | `-metricsPort=9327`                 | Machine's Collector scrapes it, and it publishes no host port                                 |
 
-- SeaweedFS reads a bucket's CORS rule first and falls back to the server's, whose `*` answered every origin's preflight with credentials allowed
-- Empty `-s3.allowedOrigins` refuses a preflight on a bucket with no rule with 403, while a bucket's own rule still serves its origin
-- Preflight with an `Origin` to `/` or a health path ends its connection with no answer, which a browser reads as a failed preflight, and logs a panic stack
+- `-s3.allowedOrigins` keeps its default `*`, since each bucket answers a preflight by its own CORS rule and the server's serves the rest
+- Under any other list SeaweedFS 4.55 hands 403 on as an error code at a preflight to `/` or a health path from an origin outside it
+- That preflight ends its connection with no answer and logs a panic stack, which an empty list showed on each request while `*` answered 200
 - Entrypoint of the image prefixes `weed` to a first word it has no case for
 - Its `server` case adds `-dir=/data`, `-master.volumeSizeLimitMB=1024`, and `-volume.max=0` where the command holds none, so it names none
 - Each bucket is a collection of its own, and SeaweedFS 4.55 grows 7 volumes for a collection at its first write
@@ -1736,7 +1767,7 @@ Every call of the engine on a self-hosted object storage member is a presigned U
 - SeaweedFS reads IAM parameters from the form alone and checks `Content-MD5` after every signature
 - Default `full` feature of `rusty-s3` brings a second `base64`, which the bans refuse
 - `reqsign-core` 3.3.4 needs `anyhow`, and `aws-sigv4` 1.6.6 needs `time`
-- SeaweedFS 4.55 and RustFS 1.0.6 take every call presigned, read each back, and refuse a `content-md5` of another body
+- SeaweedFS 4.55 and RustFS 1.0.7 take every call presigned, read each back, and refuse a `content-md5` of another body
 - R2 answers 400 to a presigned `CreateBucket` and presigned `?versioning`, `?cors`, and `?lifecycle`, and B2 501 to a presigned `CreateBucket`
 - R2 takes no bucket call through S3, so its options go through Cloudflare's API with a bearer token, set and read back
 - `cloudflare_r2_bucket_cors`, `cloudflare_r2_bucket_lifecycle`, `cloudflare_r2_bucket_lock`, and `cloudflare_r2_custom_domain` call that API
@@ -1766,7 +1797,7 @@ Every call of the engine on a self-hosted object storage member is a presigned U
 - `lock: true` lets no app key delete, hide, or replace what a key shows, from its first write until `expire` removes it, on every form
 - R2 holds `lock` by a lock rule of prefix `""` and condition `Age` of `expire`'s days, or `Indefinite` with no `expire`
 - R2's rule refuses an overwrite, a delete, and a multipart completion over a present key with 409
-- Self-hosted members hold `lock` through the environment's reverse proxy, which sets `If-None-Match: *` on every `PUT` and `POST` but those under an unlocked bucket's prefix
+- Self-hosted members hold `lock` through the environment's reverse proxy, which sets `If-None-Match: *` on every `PUT` and `POST` but one to an unlocked bucket's path, `/<bucket>` or under `/<bucket>/`
 - SeaweedFS and RustFS answer such a write over a present key with 412 and take one of racing writes to a new key
 - SeaweedFS reads no `s3:if-none-match` condition, and RustFS reads it only where a client sends the header, so neither server requires the header itself
 - Shares of a locked bucket hold no delete and no tagging, so an app's delete answers 403 and its rename is refused
@@ -1856,22 +1887,23 @@ Installing a database:
 
 Relations of the schema:
 
-| [INDEX] | [RELATION]         | [HOLDS]                                                                                    |
-| :-----: | :----------------- | :----------------------------------------------------------------------------------------- |
-|  [01]   | `zirbana.self`     | One row: schema version, database's origin id, restore window, last lift and its writers   |
-|  [02]   | `zirbana.queue`    | Per queue: home or not, stream or not, receiver, retention, home's window, floor, senders  |
-|  [03]   | `zirbana.job`      | Jobs of every queue homed in the database, state `waiting`, `done`, or `dead`              |
-|  [04]   | `zirbana.outbox`   | Sends and emissions bound for another home, ordered by a sequence, with digests            |
-|  [05]   | `zirbana.received` | Receipt per admitted id: origin, digest, job, disposition, acceptance number               |
-|  [06]   | `zirbana.high`     | Highest acceptance number the home admitted                                                |
-|  [07]   | `zirbana.slot`     | Schedule slots per queue                                                                   |
-|  [08]   | `zirbana.op`       | Steps, sleeps, and waits of a run by ordinal, with outcomes                                |
-|  [09]   | `zirbana.wait`     | Open waits by job and name, with deadlines                                                 |
-|  [10]   | `zirbana.event`    | First emission per queue and name                                                          |
-|  [11]   | `zirbana.intake`   | Stream sends waiting for a position                                                        |
-|  [12]   | `zirbana.head`     | Per stream: next position, range width, allocation, dropped count                          |
-|  [13]   | `zirbana.log`      | Stream entries, partitioned by `(stream, position)`                                        |
-|  [14]   | `zirbana.reader`   | Per stream and group: position, token, deadline                                            |
+| [INDEX] | [RELATION]          | [HOLDS]                                                                                            |
+| :-----: | :------------------ | :------------------------------------------------------------------------------------------------- |
+|  [01]   | `zirbana.self`      | One row: schema version, database's origin id, restore window, last lift and its writers           |
+|  [02]   | `zirbana.queue`     | Per queue: stream or not, receiver where homed elsewhere, retention, home's window, floor, senders |
+|  [03]   | `zirbana.job`       | Jobs of every queue homed in the database, state `waiting`, `done`, or `dead`                      |
+|  [04]   | `zirbana.outbox`    | Sends and emissions bound for another home, ordered by a sequence, with digests                    |
+|  [05]   | `zirbana.received`  | Receipt per admitted id: origin, digest, job, disposition, acceptance number                       |
+|  [06]   | `zirbana.high`      | Highest acceptance number the home admitted                                                        |
+|  [07]   | `zirbana.slot`      | Schedule slots per queue                                                                           |
+|  [08]   | `zirbana.op`        | Steps, sleeps, and waits of a run by ordinal, with outcomes                                        |
+|  [09]   | `zirbana.wait`      | Open waits by job and name, with deadlines                                                         |
+|  [10]   | `zirbana.event`     | First emission per queue and name                                                                  |
+|  [11]   | `zirbana.intake`    | Stream sends waiting for a position                                                                |
+|  [12]   | `zirbana.head`      | Per stream: next position, range width, allocation, dropped count                                  |
+|  [13]   | `zirbana.log`       | Stream entries, partitioned by `(stream, position)`                                                |
+|  [14]   | `zirbana.partition` | Per log partition: its stream, its lowest position, and its table                                  |
+|  [15]   | `zirbana.reader`    | Per stream and group: position, token, deadline                                                    |
 
 - Keys take a unique index over waiting jobs alone, so a key is free once no waiting job of its queue holds it
 - Jobs, outbox rows, intake entries, slots, heads, and readers name their queue by the text the writing function checked, under no foreign key, since a key on `zirbana.queue` holds every concurrent writer on that one row's lock
@@ -1888,7 +1920,7 @@ Errors the schema raises, each inside its caller's transaction, aborting that tr
 |  [05]   | `ZW005` | Call outside a name's home, naming its receiving app, or a lease on a stream and a group read on a queue |
 |  [06]   | `22004` | Wait stating no timeout                                                                                  |
 |  [07]   | `23514` | Headers that are no object of text values                                                                |
-|  [08]   | `42P01` | `zirbana.dropped` naming a table that is no log table of its stream                                      |
+|  [08]   | `42P01` | `zirbana.dropped` naming a position at which no log partition of its stream begins                       |
 |  [09]   | `42501` | Send or emission by a role with no table right of the schema and absent from the name's home row         |
 
 ### [10.4]-[ROLES]
@@ -1921,7 +1953,7 @@ Where a send goes:
 - In a stream's database, a send enters the stream's intake
 - Elsewhere a send commits an outbox row with a digest of its message, which the mover admits into the home
 - Stream sends refuse `key` and `delay` by name
-- Cores gather one process's concurrent sends into one statement, and send each alone where the server refuses that statement
+- Cores gather one process's concurrent sends into statements of payloads within `work_mem`, at least one each, and send each alone where one is refused
 
 `zirbana.emit(queue, name, payload)` records an event for waiting runs. In the queue's home it keeps the first emission per queue and name and wakes each run waiting on it, and elsewhere it commits an outbox row the mover admits as an event.
 
@@ -1929,7 +1961,7 @@ Schedules enqueue a slot by one statement, `zirbana.schedule(name, due)`. It ins
 
 ### [10.6]-[LEASES]
 
-`zirbana.lease(name, attempts, lease)` takes the earliest visible waiting job of its queue `FOR UPDATE SKIP LOCKED`, counts one attempt, and sets its `delivery` to a new `uuidv7()` and its `lease_until` and visibility to the lease's end. Jobs whose attempt passes `attempts` go dead in that statement with header `dead: attempts`, and the next job is taken.
+`zirbana.lease(name, attempts, lease, cause, wanted)` takes up to `wanted` of the earliest visible waiting jobs of its queue `FOR UPDATE SKIP LOCKED`, counts one attempt of each, and sets each one's `delivery` to a new `uuidv7()` and its `lease_until` and visibility to the lease's end. Jobs whose attempt passes `attempts` go dead in that statement with header `dead` holding `cause`, the core's word `attempts`, and further jobs are taken in their place, so one statement fills every free slot of a worker.
 
 Floors:
 - `zirbana.lease` reads its queue at or past the queue row's `floor`, the earliest instant a waiting job of that queue can still be visible
@@ -2148,21 +2180,21 @@ Native packages:
 
 Each message between the core and a binding is one JSON value, tagged as serde tags an enum's variants, with a payload inside as JSON the core never reads. Each runtime the core reaches holds a JSON codec, and only a binding this product generates writes a message.
 
-| [INDEX] | [MESSAGE] | [FORM]                                                                                  |
-| :-----: | :-------- | :-------------------------------------------------------------------------------------- |
-|  [01]   | Open      | `name`, `source`, `timeout` as stated text, `retry` as `{ attempts, cap }`              |
-|  [02]   | Poll      | `{ "lease": <bool> }`                                                                   |
-|  [03]   | Work      | `{ "work": <envelope> }`, answered only to a poll that leases                           |
-|  [04]   | Cancel    | `{ "cancel": { id, reason } }`, `reason` being `timeout` or `shutdown`                  |
-|  [05]   | Shutdown  | `"shutdown"`, the last answer a poll returns                                            |
-|  [06]   | Complete  | Id, delivery, and `"completed"`, `{ "retry": { delay? } }`, `"failed"`, or `"diverged"` |
-|  [07]   | Send      | `payload`, `key`, `delay`, and `headers` as text by name, no header written twice       |
-|  [08]   | Stop      | `{ "grace": <text> }`, asking for shutdown                                              |
-|  [09]   | Step      | `{ "step": { id, delivery, name, result? } }`                                           |
-|  [10]   | Sleep     | `{ "sleep": { id, delivery, duration } }`                                               |
-|  [11]   | Wait      | `{ "wait": { id, delivery, name, timeout } }`                                           |
-|  [12]   | Emit      | `{ "emit": { queue, name, payload } }`                                                  |
-|  [13]   | Key       | `{ "key": { id, name } }`                                                               |
+| [INDEX] | [MESSAGE] | [FORM]                                                                                                             |
+| :-----: | :-------- | :----------------------------------------------------------------------------------------------------------------- |
+|  [01]   | Open      | `source`, `timeout` as stated text, `retry` as `{ attempts, cap }`                                                 |
+|  [02]   | Poll      | `{ "lease": <bool> }`                                                                                              |
+|  [03]   | Work      | `{ "work": <envelope> }`, answered only to a poll that leases                                                      |
+|  [04]   | Cancel    | `{ "cancel": { id, reason } }`, `reason` being `timeout` or `shutdown`                                             |
+|  [05]   | Shutdown  | `"shutdown"`, the last answer a poll returns                                                                       |
+|  [06]   | Complete  | `{ id, delivery, outcome }`, `outcome` being `"completed"`, `{ "retry": { delay? } }`, `"failed"`, or `"diverged"` |
+|  [07]   | Send      | `payload`, `key`, `delay`, and `headers` as text by name, no header written twice                                  |
+|  [08]   | Stop      | `{ "grace": <text> }`, asking for shutdown                                                                         |
+|  [09]   | Step      | `{ "step": { id, delivery, name, result? } }`                                                                      |
+|  [10]   | Sleep     | `{ "sleep": { id, delivery, duration } }`                                                                          |
+|  [11]   | Wait      | `{ "wait": { id, delivery, name, timeout } }`                                                                      |
+|  [12]   | Emit      | `{ "emit": { queue, name, payload } }`                                                                             |
+|  [13]   | Key       | `{ "key": { id, name } }`                                                                                          |
 
 Opening:
 - `source` is one key naming its kind: `{ "queue": <link> }`, `{ "stream": { "store", "url", "name", "app", "from" } }`, or `{ "schedule": { "cron", "into": <link> } }`
@@ -2173,12 +2205,12 @@ Opening:
 - Absent `retry` fields take 5 attempts and a `cap` of 5 minutes, an absent `from` takes `start`, and an absent `grace` takes 8 seconds
 - `retry` refuses `dead` and `backoff`, and a bare worker is valid
 - `attempts` of `retry` runs from 1 to 2,147,483,646
-- `Memory::new` takes the decoded message by reference, and `shutdown` and each store take decoded messages in place of durations
+- `Worker::open` takes the decoded opening by value, each store the fields of its own link, and `shutdown` takes a decoded message in place of a duration
 
 Times:
 - Every time in a message (`timeout`, `cap`, `grace`, `delay`, `duration`) is the text its writer stated
 - Cores read each time with the document's grammar for a time, so no binding parses one and every language shares one grammar
-- Times above zero are a type that decodes itself, refusing a time not above zero or with no fixed length
+- Times above zero are a type that decodes itself, refusing a time not above zero, with no fixed length, or holding a part of a microsecond
 
 Envelope:
 - Envelopes hold their id as text the store issued, the delivery their lease holds, their attempt, and their enqueued time
@@ -2210,7 +2242,9 @@ Reading:
 - No worker listens, since `LISTEN` adds a trigger per queue and a held connection per worker
 
 Connections:
-- Each tokio runtime of a process holds one pool of at most four connections per store URL, shared by every worker on that URL
+- Each tokio runtime of a process holds one pool of at most four connections per store URL, shared by every worker and `Sender` on that URL
+- Sends on one URL share one gathering task, which its first send starts
+- Cores read the schema's version in `zirbana.self` before their first lease, slot, or send on a pool, and refuse a database holding another version by `Version`
 - Every call is one short statement and a poll holds no connection, where a connection per piece of work multiplies against `max_connections`
 - Cores open each pool from the URL a binding sends, over TLS through sqlx's `tls-rustls-aws-lc-rs` where the URL's `sslmode` asks
 - Rust apps build aws-lc-sys's C, which needs a C compiler and no CMake on a stable toolchain
@@ -2219,9 +2253,11 @@ Store failures:
 - After a store error the core rests one second before it reads again, and a failed renewal is retried then
 - Polls return nothing meanwhile, running handlers continue, and a renewal failing past its lease loses that lease
 - Crashed stores return their work as a crashed process does, where ending `run` would turn a store restart into a process restart
+- Each task waits on one store call until the store answers it, and answers timeouts and cancels from its leases meanwhile
+- No call is dropped for a due instant or a shutdown, since a dropped lease call hides its work for one lease and spends an attempt
 
 Shutdown:
-1. Cores hand out no new work from the moment shutdown is asked
+1. Cores hand out no new work from the moment shutdown is asked, and release at once each leased piece no poll took
 2. Each running lease is renewed through the grace period, 8 seconds unless `run` states another
 3. Each handler still running is cancelled, reason `shutdown`, and its lease released, so another reader takes that work at once
 4. Polls answer `"shutdown"`, their last result
@@ -2286,7 +2322,7 @@ Sleeps that did not pass, and waits answering none, released the lease. Bindings
 - `complete` names its work by id and delivery in every store, and in `memory()` a lapsed delivery's completion leaves the work waiting
 - Cores' tasks own their memory queue, and a send is an ask on that task's channel
 - Idle `memory()` workers wake on their send and at the instant their next work grows visible
-- `Worker::send` serves a memory worker alone, and a PostgreSQL worker refuses it as `Shared`, its database's `Sender` sending
+- Opening a memory worker returns its `MemoryQueue` beside it, which sends and reads dead work, and a PostgreSQL worker holds no send, its database's `Sender` sending
 
 ## [12]-[IDENTITY_AND_INTEGRATIONS]
 
@@ -2367,6 +2403,7 @@ Identity is a category an app asks for, served by Zitadel, its image pinned by d
 - `SCOPES` holds `openid`, `profile`, `email`, and `urn:zitadel:iam:org:project:id:<id>:aud` of each identity-holding app whose process it names
 - User tokens from one app hold no audience of another project without that scope
 - Apps that sign no one in take a project for their audience and no client, since a client with no served redirect is a second meaning
+- `native` redirects meet the redirect rule, as Zitadel refuses a native client's `http` redirect to a host other than `localhost` or a loopback
 - Client kinds are protocol roles, and public clients hold no secret, so a `files` app is the one case where a base decides
 - Directory values sit on `instance(identity, 'main', { logins, organizations, of })`, `logins` defaulting to `passkey` and `password`
 - Directory hosts are routes whose target is `identity` passed uncalled
@@ -2579,21 +2616,20 @@ Apps request a share of an instance (a database on a server, a bucket in a store
 - `kv()` requests take a Valkey server of their own, which no other request shares, while every app's `cache()` shares one server
 - Queue homes and stream logs are databases on the environment's PostgreSQL instance, and neither has a server of its own
 - Queues where no app requests a database still derive that PostgreSQL instance, their home a database of the queue's own
-- Beside the instance serving apps' requests, the directory and the relay each hold a PostgreSQL instance of their own, `identity` and `relay`
+- Beside the instance serving apps' requests, the directory and the relay each hold a PostgreSQL instance of their own, each named `<holder>-<derived name>`, as `identity-main` and `relay-main`
 
-Derived instances are named by their member's word, with their category's word appended where one member serves more than one category, and PostgreSQL's is `main`:
+Derived instances are named by their category alone, so a member or form the catalog adds renames no running instance or volume, and PostgreSQL's is `main`:
 
-| [INDEX] | [CATEGORY]          | [MEMBER]   | [INSTANCE]                                 |
-| :-----: | :------------------ | :--------- | :----------------------------------------- |
-|  [01]   | Relational database | PostgreSQL | `main`, homes and logs among its databases |
-|  [02]   | Object storage      | SeaweedFS  | `seaweedfs`                                |
-|  [03]   | Object storage      | RustFS     | `rustfs`                                   |
-|  [04]   | Cache               | Valkey     | `valkey-cache`                             |
-|  [05]   | Key-value           | Valkey     | `valkey-key-value`, a server per `kv()`    |
-|  [06]   | Reverse proxy       | Traefik    | `traefik`                                  |
-|  [07]   | Identity            | Zitadel    | `zitadel`                                  |
+| [INDEX] | [CATEGORY]          | [INSTANCE]                                 |
+| :-----: | :------------------ | :----------------------------------------- |
+|  [01]   | Relational database | `main`, homes and logs among its databases |
+|  [02]   | Object storage      | `object-storage`                           |
+|  [03]   | Cache               | `cache`                                    |
+|  [04]   | Key-value           | `key-value`, a server per `kv()`           |
+|  [05]   | Reverse proxy       | `reverse-proxy`                            |
+|  [06]   | Identity            | `identity`                                 |
 
-- Every other instance takes its member's word, the product a person reads in `docker ps`, since a category's word alone names none
+- Every other category's instance takes its category's word, since one environment holds one member of a category
 - Under `local` an instance's kept volume takes its container's name, `zirbana.<backend>.local.<instance>`, which a second `up` finds again
 
 Instances a writer states replace the derived one for their member in that environment:
@@ -2617,7 +2653,7 @@ Only a second instance of one member states `serves`, which takes the shares it 
 
 `place(thing, { on, replicas })` is the one placement word, for every thing an environment runs:
 - `thing` is a process, a container, a daemon, an instance value, or a part's builder passed uncalled for the environment's derived instance
-- `postgres` passed uncalled places `main`, the instance serving apps, and the directory's `identity` and the relay's `relay` take their own rows
+- `postgres` passed uncalled places `main`, the instance serving apps, and the directory's `identity-main` and the relay's `relay-main` take their own rows
 - `on` is a hard constraint: a machine, a list of machines, or a hosted form value of the thing's category
 - `replicas` is the total copies of its thing, placed over the machines `on` names, or over every machine of its environment where it names none
 - `replicas` of a stateful instance is its primary and its standbys
@@ -2809,6 +2845,7 @@ Calls to another app's process pass through the caller's machine's proxy:
 Reverse proxy members are Traefik, the default and built first, and nginx:
 - Instances take public traffic, end TLS, and forward each request to an app
 - Under `'machine'` every machine of an environment runs one instance over every replica of each process it serves
+- Environments holding no route and no self-hosted object storage instance run no instance
 - Each instance serves each route landing on its machine and each process another app names
 - Under `'cluster'` one Gateway API implementation serves an environment: Traefik's Kubernetes Gateway provider, or NGINX Gateway Fabric
 - Sites are shares of an instance, as databases are shares of a server
@@ -2823,6 +2860,17 @@ Engine configures each proxy through files it writes, never through container la
 - Label providers see no process placed on another machine
 - Traefik reads the engine's files through its file provider with no restart, and nginx reloads a generated `server` block
 - Each environment's reverse proxy fronts its object storage instance, `local` included, and sets `If-None-Match: *` on every write to a locked bucket
+- Each front takes an entry point at its container port, with `sanitizePath` off and no read timeout
+- Traefik's path sanitizing rewrote keys holding `//`, `/./`, or `/../`, and its 60 s read timeout ends a longer upload
+- `fronts.toml` holds per front a router of every path, and above it a router of every `PUT` and `POST` that sets the header
+- Each front's service is one server at its alias and port
+- It is uploaded before the proxy's first start, since a provider folder absent at start is never read again
+- Traefik's form is one unit ready by `{ http: ':8080/ping' }`, reading `/etc/traefik/dynamic` with no provider throttle and no release check, both on by default
+- `buckets.toml` holds one router per unlocked bucket, at `/<bucket>` and under `/<bucket>/`, above both
+- Routers of a front are `<front>` and `<front>_writes`, and a bucket's `<front>_bucket_<bucket>`, so no bucket's spelling names another router
+- Files after a proxy's first start are staged beside their path, then moved into place by an exec of `mv -f`
+- Docker's archive upload removes a file before writing it, and Traefik reloads on each event
+- In place, 607 of 15,327 overwrites of an unlocked bucket failed, and none by rename
 
 Each process is one service of a proxy over every replica, by container address:
 
@@ -3146,11 +3194,12 @@ Each call waits for the head of its answer, and `bollard` bounds the transport's
 |  [01]   | Any call                        | 120 seconds, `bollard`'s default                        |
 |  [02]   | Wait on an exit or on `healthy` | Its `within` alone, since Docker sends the head at once |
 |  [03]   | Stop                            | 120 seconds and the container's `StopTimeout`           |
-|  [04]   | Image build                     | 30 minutes for a solve's answer                         |
+|  [04]   | Image build                     | 30 minutes with no status of its solve                  |
 
 - One limit serves every call until one needs its own, and a socket that never answers ends at it
 - Docker answers a stop once the container stopped, its `StopTimeout` after the signal at most
 - Builds from nothing outlast 120 seconds under emulation, and the head of a build's answer arrives when it ends
+- BuildKit's `Control.Status` streams each step's progress beside the solve, so a build still working never meets that limit
 
 ### [17.3]-[LINUX]
 
@@ -3168,10 +3217,11 @@ On a Linux computer with no Docker the engine installs it, as Kamal, Coolify, Do
 - `systemctl cat docker.socket` exiting 1, as it does for every unit it cannot read, or a computer with no `systemctl`, reads as no unit
 - Socket present with its daemon stopped, absent where `systemctl cat docker.socket` finds the unit, or still absent after the script, is refused
 - That refusal names `sudo systemctl enable --now docker.socket`, since that daemon belongs to the computer's owner
+- On a Mac a guest's socket that answers no daemon is refused naming `zirbana up`, which starts the engine's guest
 - Process whose user id names no user of `/etc/passwd`, or a name the user name rule refuses, is refused
 - Machine's baseline takes the same install, and the engine opens that machine's SSH connection again after it
 
-Socket refused with `EACCES` while `/etc/group` lists the user in `docker` makes the engine run itself again once, as `sg docker -c 'exec <engine> <arguments>'`, each word quoted for a POSIX shell by `shlex::bytes::try_join`, with `HOME` and `PATH` reaching it through the environment `sg` keeps. Processes keep the groups their login gave them, and `sg` serves the group until the next login. Shadow's `sg -c` hands one string to `/bin/sh -c`, and util-linux's to the login shell `/etc/passwd` names. That join passes hostile words through macOS `/bin/sh`, dash, and BusyBox ash byte for byte and refuses NUL.
+Socket refused with `EACCES` while `/etc/group` lists the user in `docker` makes the engine run itself again once, as `sg docker -c <line>`, `<line>` being `exec /bin/sh -c 'eval "$ZIRBANA_RERUN"'`. Processes keep the groups their login gave them, and `sg` serves the group until the next login. Shadow's `sg -c` hands one string to `/bin/sh -c`, and util-linux's to the login shell `/etc/passwd` names, whose startup files run first and can change `PATH`. That `<line>` is fixed and holds no backslash, so `/bin/sh`, bash, zsh, tcsh, and fish read it alike and no word of the engine's passes through the login shell. `ZIRBANA_RERUN`, in the environment `sg` keeps, holds `unset ZIRBANA_RERUN; PATH=<path> exec <engine> <arguments>`, which `/bin/sh` alone reads. `<path>` is the engine's own `PATH`, which the line sets back over the startup files' and unsets where the engine held none, and `HOME` reaches it unchanged. Each word is quoted for a POSIX shell by `shlex::bytes::try_join`, which passes hostile words through macOS `/bin/sh`, dash, and BusyBox ash byte for byte and refuses NUL.
 
 - User `/etc/group` does not list in `docker` is refused, naming `sudo usermod -aG docker <user>`
 - Process that already holds `docker` and is still refused fails, naming the socket
@@ -3185,7 +3235,7 @@ Lima alone runs the Mac's guest `zirbana`, with no `docker` client on the Mac an
 - Each fetch holds its bytes until their SHA-256 equals the pin, and follows at most 10 redirects
 - Redirect whose `Location` is no text fails naming that header
 - Fetch fails after 30 seconds with no answer or no body frame
-- Each fetched file is written by the store's atomic write, then `<program>.sha256` naming the pin last, so a held receipt beside its program skips the fetch
+- Fetched files are written by the store's atomic write, then `<program>.sha256` holding the pin's bytes, so a held receipt beside its program skips the fetch
 - `limactl` runs with `LIMA_HOME` at `lima/` of the engine's folder, created before the first call, and with the engine's `bin/` first on `PATH`
 - Each `limactl` step reads no terminal, takes an empty standard input but for a new guest's file, and writes to the engine's stderr
 - Lima reads `LIMA_HOME` for every guest, so a user's own guests and `~/.docker` stay as they are
@@ -3256,36 +3306,38 @@ Docker on a machine is reached through `docker system dial-stdio` on an exec cha
 - It compares the presented host key's key data with the store's, refusing another by both SHA-256 fingerprints, since Tailscale SSH accepts any key
 - Remote forward binds port 0 on the machine's `127.0.0.1`, the one bind Tailscale SSH allows
 - `git daemon`'s forward alone keeps its repository's port
-- Stated forward port is the port bound, and one another process holds is waited for 30 seconds, then refused naming the port
+- Stated forward port is the port bound, and one another connection holds is refused at once, naming the port
+- Connection's forwards end once its last handle drops, an open forwarded connection included, so a later connection binds the port at once
 - Forward's refusal is named when it is attempted, never at planning, since no setting can be named there
-- Failed `dial-stdio` ends its stream, naming its stderr
+- Failed `dial-stdio` ends its stream, naming its stderr, and the request reading it fails with that failure
 
 ### [17.6]-[OBJECTS]
 
 Docker objects are their own record, by the model Docker Compose proves, and no state file holds one. Labels sit under `zirbana.`, the identity prefix:
 
-| [INDEX] | [LABEL]               | [ON]                       | [VALUE]                                                                      |
-| :-----: | :-------------------- | :------------------------- | :--------------------------------------------------------------------------- |
-|  [01]   | `zirbana.project`     | Container, volume, network | `<backend>.<environment>`, `fixture.<label>`, `sandbox`, `session`, `helper` |
-|  [02]   | `zirbana.name`        | Container, volume          | Identity, `<kind>:<name>`                                                    |
-|  [03]   | `zirbana.config-hash` | Container                  | Config hash                                                                  |
-|  [04]   | `zirbana.image`       | Container                  | Image digest as pulled                                                       |
-|  [05]   | `zirbana.lifetime`    | Container                  | `ephemeral`, `expiring`, or `stable`                                         |
-|  [06]   | `zirbana.renew`       | Expiring, renewed          | `activity`                                                                   |
-|  [07]   | `zirbana.time`        | Expiring, renewed, helper  | Its time in jiff's friendly form                                             |
-|  [08]   | `zirbana.deadline`    | Expiring                   | First deadline, an RFC 3339 instant in UTC                                   |
-|  [09]   | `zirbana.session`     | Session-held               | Session label                                                                |
-|  [10]   | `zirbana.engine`      | Session-held               | Engine version                                                               |
-|  [11]   | `zirbana.uploads`     | Part taking files          | SHA-256 in lowercase hex of its uploads                                      |
+| [INDEX] | [LABEL]               | [ON]                       | [VALUE]                                                                 |
+| :-----: | :-------------------- | :------------------------- | :---------------------------------------------------------------------- |
+|  [01]   | `zirbana.project`     | Container, volume, network | `<backend>.<environment>`, `fixture.<label>`, or a word of the engine's |
+|  [02]   | `zirbana.name`        | Container, volume          | Identity, `<kind>:<name>`                                               |
+|  [03]   | `zirbana.config-hash` | Container                  | Config hash                                                             |
+|  [04]   | `zirbana.image`       | Container                  | Image digest as pulled                                                  |
+|  [05]   | `zirbana.lifetime`    | Container                  | `ephemeral`, `expiring`, or `stable`                                    |
+|  [06]   | `zirbana.renew`       | Expiring, renewed          | `activity`                                                              |
+|  [07]   | `zirbana.time`        | Expiring, renewed, helper  | Its time in jiff's friendly form                                        |
+|  [08]   | `zirbana.deadline`    | Expiring                   | First deadline, an RFC 3339 instant in UTC                              |
+|  [09]   | `zirbana.session`     | Session-held               | Session label                                                           |
+|  [10]   | `zirbana.engine`      | Session-held               | Engine version                                                          |
+|  [11]   | `zirbana.uploads`     | Part taking files          | SHA-256 in lowercase hex of its uploads                                 |
 
 - `zirbana.renew` and `zirbana.time` mark an expiring container that states `renew`, and session-held ones a development part's
-- `sandbox`, `session`, and `helper` hold no dot, so none equals a backend's project
+- Words of the engine are `sandbox`, `session`, `helper`, and `registry`, which hold no dot, so none equals a backend's project
 - `tend` reads no definition, so a renewal takes its time from `zirbana.time`
 - `zirbana.lifetime` marks every container, a stable one among them, so a stable container differs from one an older engine made by one value
 - `zirbana.uploads` hashes the RFC 8785 array of each uploaded file's path, uid, gid, and bytes in hex
 - Volume holds `zirbana.project` and `zirbana.name`, a network `zirbana.project`, and neither holds a config hash
-- Network also holds `zirbana.session` and `zirbana.engine` where every container of its plan carries one session label
-- Fixture's network and a session-held `up`'s then end with their session
+- Fixture's network also holds `zirbana.session` and `zirbana.engine`, since every container joining it is its session's, and ends with that session
+- Backend's network holds neither, since Docker fixes a network's labels and a declared container may join it after an `up`
+- Backend's network that no container joins once its session ends is removed by the next `plan` and `apply` of its backend
 - Absent labels differ from every wanted value
 
 Names:
@@ -3294,9 +3346,12 @@ Names:
 - It joins the bridge network `zirbana.<backend>.<environment>` under its row name as alias, both in its body as `NetworkMode` and `EndpointsConfig`
 - Project holds one network, wanted while one wanted container joins it, so an empty backend leaves nothing in Docker
 - Telemetry's instance holds a network of its own beside its project's
+- Object storage's instance holds a network of its own, `zirbana.<backend>.<environment>.<instance>`, and publishes no port
+- Reverse proxy joins its project's network and each such network, under its row name as alias on each
+- Network of an instance takes the session and engine labels every container joining it holds, so it ends with its session
 - Part's volume takes its container's name
 - Derived instance whose container name equals a declared container's, its PgBouncer's `<instance>-pgbouncer` among them, is refused at planning
-- That refusal is `Duplicate` of that name, naming the container and the instance, as a declared `postgres` or `valkey-cache` takes a derived name
+- That refusal is `Duplicate` of that name, naming the container and the instance, as a declared `main` or `cache` takes a derived name
 - Part's volume is a `local` volume binding its project's folder, so its data outlives the volume and leaves with the folder at `zirbana delete`
 - Engine never recreates a volume, and a network's configuration is its name and driver, which the engine fixes
 
@@ -3347,6 +3402,7 @@ Images in the hash:
 `plan`, `tend`, and the session process read Docker by listing and watch no event stream, since the engine is no resident watcher and each reader runs at a moment of its own:
 - `plan` lists and inspects every container labelled with its project's `zirbana.project`
 - It lists every container named under `zirbana.<backend>.<environment>.` with no label filter, the volumes under that prefix, and every network
+- Docker reads a `name` filter as a regular expression, so that prefix reaches it anchored and escaped
 - Container's `image` and an app's `image(reference)` decode through `oci-spec`'s `Reference`, so each reader takes its registry, repository, tag, and digest
 - Reference with neither tag nor digest takes tag `latest` at decode, and each image's text is its normalized reference
 - Wanted digest is a reference's own digest, or for a reference by tag the `Docker-Content-Digest` its registry read answers at `plan`
@@ -3377,7 +3433,7 @@ Images in the hash:
 - `Refusal` belongs to a relation a document breaks, and an unreachable registry breaks none
 
 Container holding the engine's labels is planned as its labels state, reading from `inspect_container` only its restart policy and resources:
-- `config-hash`, `image`, `lifetime`, `renew`, `time`, or `uploads` label that differs from the wanted one is a recreate
+- `config-hash`, `image`, `lifetime`, `renew`, `time`, `session`, `engine`, or `uploads` label that differs from the wanted one is a recreate
 - Resource Docker holds that its row leaves unset is a recreate, since no update clears one
 - Differing restart policy, or a resource its row states that Docker holds otherwise, is an update in place
 - Unset wanted resource or retry count reads as Docker's reported zero, empty text, or `false`
@@ -3391,7 +3447,7 @@ Changes `plan` names beside each container's:
 - Removal of each container of its project that no row wants, except one holding `zirbana.session`
 - Each development part an `up` holds is so no orphan
 - Merge that deletes a row is the stated act that ends a stable container, and delivery is one merge
-- Creation of the project's network, and the removal of a network of its project that no wanted or session-held container joins
+- Creation of each network a wanted container joins, and the removal of a network of its project that no wanted or session-held container joins
 - One `Pull` per image a create or a recreate needs, the probe helper's at its pin's digest for each container `apply` creates and starts
 - Pull of a reference by tag names its tag, `latest` where its text named none, since Docker pulls every tag of a repository whose reference names neither
 
@@ -3406,6 +3462,7 @@ One `apply` carries the plan out in stages, each running its changes at once up 
 Removed container frees its name before a create takes it, and a volume exists before its container.
 
 - Pull is skipped where the local image's id or `RepoDigests` holds the wanted digest
+- Id or `RepoDigests` entry that reads as no digest fails the pull, naming the image and that text
 - Else each route is tried in order, each registry of the image, then for a member image a local build
 - Signed route sends its host's credential as `X-Registry-Auth` in base64url with padding, since Docker reads unpadded text as no credential
 - Docker's API takes registry authentication from its client on each call, so no credential is written on a machine
@@ -3522,6 +3579,7 @@ Values a supervisor cannot honor are refused at planning as `Unhonored`, naming 
 - `start_period` is `within`, `start_interval` 1 second, `interval` 30 seconds, `timeout` 5 seconds, and `retries` 3
 - Start interval decides how soon a start is seen
 - `apply` waits on `healthy` until `within` ends, and fails at once as exited where the container stops with no restart under way
+- Its wait reads the container's `start`, `die`, and `health_status` events from its `StartedAt` and inspects it at each, polling nothing
 
 `{ http }` and `{ tcp }` of a container are probed by one helper container the engine runs in the probed container's network namespace, `NetworkMode` `container:<name>`. Probes through a published port pass with nothing listening, since Docker's port proxy accepts a connection before it reaches the container. Helper needs nothing of the image, changes nothing of the probed container, reaches an image with no shell and a server bound to loopback, and reads a closed port as closed.
 
@@ -3535,8 +3593,9 @@ Values a supervisor cannot honor are refused at planning as `Unhonored`, naming 
 - `{ http }` passes on an answer below 400 with no redirect followed, and `{ tcp }` on a connection the probed container's own socket accepts
 - `{ http }` probes over HTTP alone, since its value holds a port and a path and no scheme
 - `{ http }` naming no port uses the `port` of its container or app process
+- Resolved `ready` holds that port in its `{ http }`, so no probe after resolution lacks one
 
-Every helper runs `sh -c 'end=$(($(date +%s)+$0)); until "$@"; do code=$?; [ $(date +%s) -lt $end ] || exit $code; sleep 1; done' <seconds> <probe>...`, `<seconds>` being `within` in whole seconds rounded up, and passes on exit 0. It exits with its probe's last code, 22 on an answer of 400 or more, 7 on a refused port, and 1 where `nc` finds nothing listening. Neither curl's own retries nor BusyBox's `timeout` serve: curl counts the timeout by which `telnet://` passes as transient, curl exits 0 on a 503 whose `Retry-After` outlasts `--retry-max-time`, and `timeout` cannot end a loop it runs as PID 1.
+Every helper runs `sh -c 'end=$(($(date +%s)+$0)); until "$@"; do code=$?; [ $(date +%s) -lt $end ] || exit $code; sleep 1; done' <seconds> <probe>...`, `<seconds>` being what is left of its gate's `within` in whole seconds rounded up, and passes on exit 0. Engine writes each helper as it starts one, so a helper made again late in a gate loops no longer than the gate. It exits with its probe's last code, 22 on an answer of 400 or more, 7 on a refused port, and 1 where `nc` finds nothing listening. Neither curl's own retries nor BusyBox's `timeout` serve: curl counts the timeout by which `telnet://` passes as transient, curl exits 0 on a 503 whose `Retry-After` outlasts `--retry-max-time`, and `timeout` cannot end a loop it runs as PID 1.
 
 Engine starts the helper, waits on it with `condition=not-running`, reads its exit alone, and removes it by one call on every path out of its start, a failed start and a probed container that exits first among them:
 - It watches the probed container through `wait_container` beside the helper
@@ -3546,7 +3605,7 @@ Engine starts the helper, waits on it with `condition=not-running`, reads its ex
 - Helper keeps retrying in the namespace of a removed container, so the probed container's exit ends the gate
 - Helper start Docker refuses with 409 finds the probed container exited
 - Probed container its restart policy brings back during its gate is still starting
-- Its helper is then made again in the namespace of its new run, until `within` ends
+- Its helper is then made again in the namespace of its new run for what remains of `within`, so the gate ends at `within`
 
 Daemon runs on its host, outside Docker, and the engine probes it itself on that host's loopback:
 - It tries `127.0.0.1` then `[::1]`, on a machine through a channel of the machine's connection
@@ -3630,27 +3689,27 @@ Daemons are programs a host's own supervisor runs directly: launchd on a Mac, sy
 
 ### [19.1]-[ENGINE_FOLDER]
 
-Engine files sit in `~/.zirbana` under user scope and in `/var/lib/zirbana` under system scope, on a Mac and on Linux alike. macOS holds `/var/lib` for root, and Lima's home and the session socket sit inside the folder, so one folder holds every file the engine owns:
+Engine files sit in `~/.zirbana` under user scope and in `/var/lib/zirbana` under system scope, on a Mac and on Linux alike. macOS holds `/var/lib` for root, and Lima's home and the session socket sit inside the folder, so one folder holds every file the engine owns but the programs a system supervisor runs, rows [01] and [04], which sit in `/usr/local/sbin/zirbana` under system scope:
 
-| [INDEX] | [PATH]                                  | [HOLDS]                                                           |
-| :-----: | :-------------------------------------- | :---------------------------------------------------------------- |
-|  [01]   | `engine/<version>/zirbana`              | Engine's own copy, which every own job runs                       |
-|  [02]   | `daemons/<name>.env`                    | Variables of a systemd daemon, mode 0600                          |
-|  [03]   | `daemons/<name>.plist`                  | Property list of a launchd daemon whose `start` is `'manual'`     |
-|  [04]   | `daemons/<name>/<file>`                 | Uploaded `binary` of a daemon, mode 0755                          |
-|  [05]   | `logs/<name>.log`, `.1` to `.4`         | Output of a job, and its rotated copies                           |
-|  [06]   | `logs/session.log`                      | Report of the session process                                     |
-|  [07]   | `deadlines/<container ID>`              | Renewed deadline of an expiring container                         |
-|  [08]   | `session/<version>.sock`, `.lock`       | Socket and lock of the session process                            |
-|  [09]   | `fixture/<instance>.lock`               | Lock under which a test run's fixture server is made              |
-|  [10]   | `store/<backend>.json`, `.lock`         | Store record of the file form, and its lock                       |
-|  [11]   | `lima/`, guest `zirbana`, `bin/limactl` | Lima's home and program on a Mac                                  |
-|  [12]   | `lib/install.sh`                        | Docker's pinned install script, which the guest's file provisions |
-|  [13]   | `readings/<key>`                        | Reading of a base's closure, under the key of its files and image |
-|  [14]   | `roots/<digest>`                        | Path of a definition root that app files were written from        |
-|  [15]   | `snapshots/<digest>`                    | Git repository of a walked folder that is no repository           |
-|  [16]   | `store/<backend>.local.lock`            | Lock `up` holds from its first Docker read through its shares     |
-|  [17]   | `tend.lock`                             | Lock one sweep holds, which a second sweep leaves to it           |
+| [INDEX] | [PATH]                                          | [HOLDS]                                                           |
+| :-----: | :---------------------------------------------- | :---------------------------------------------------------------- |
+|  [01]   | `engine/<version>/zirbana`                      | Engine's own copy, which every own job runs                       |
+|  [02]   | `daemons/<name>.env`                            | Variables of a systemd daemon, mode 0600                          |
+|  [03]   | `daemons/<name>.plist`                          | Property list of a launchd daemon whose `start` is `'manual'`     |
+|  [04]   | `daemons/<name>/<file>`                         | Uploaded `binary` of a daemon, mode 0755                          |
+|  [05]   | `logs/<name>.log`, `.1` and on                  | Output of a job, and its rotated copies                           |
+|  [06]   | `logs/session.log`                              | Report of the session process                                     |
+|  [07]   | `deadlines/<container ID>`                      | Renewed deadline of an expiring container                         |
+|  [08]   | `session/<version>.sock`, `.lock`, `.sock.lock` | Socket of the session process, its lock, and its socket's lock    |
+|  [09]   | `fixture/<instance>.lock`                       | Lock under which a test run's fixture server is made              |
+|  [10]   | `store/<backend>.json`, `.lock`                 | Store record of the file form, and its lock                       |
+|  [11]   | `lima/`, guest `zirbana`, `bin/limactl`         | Lima's home and program on a Mac                                  |
+|  [12]   | `lib/install.sh`                                | Docker's pinned install script, which the guest's file provisions |
+|  [13]   | `readings/<key>`                                | Reading of a base's closure, under the key of its files and image |
+|  [14]   | `roots/<digest>`                                | Path of a definition root that app files were written from        |
+|  [15]   | `snapshots/<digest>`                            | Git repository of a walked folder that is no repository           |
+|  [16]   | `store/<backend>.local.lock`                    | Lock `up` holds from its first Docker read through its shares     |
+|  [17]   | `tend.lock`                                     | Lock one sweep holds, which a second sweep leaves to it           |
 
 Lima's home sets a limit on the user's home:
 - Planning refuses a Mac home whose resolved path passes 55 bytes, where a command acts on the guest
@@ -3695,23 +3754,23 @@ Folders and domains:
 
 Consumers state values of these fields and never name a supervisor, a unit file, or a property list, and a daemon declared with `command` alone is complete. Fields of a daemon beside `keep`, and what each becomes:
 
-| [INDEX] | [FIELD]   | [DEFAULT]                              | [LAUNCHD]                          | [SYSTEMD]                                 |
-| :-----: | :-------- | :------------------------------------- | :--------------------------------- | :---------------------------------------- |
-|  [01]   | `command` | Required                               | `ProgramArguments`                 | `ExecStart=`                              |
-|  [02]   | `binary`  | Present on its host                    | Copy in `daemons/<name>/`          | Copy in `daemons/<name>/`                 |
-|  [03]   | `scope`   | `'user'` on `local`, else `'system'`   | Domain and folder                  | Manager and folder                        |
-|  [04]   | `env`     | `PATH` alone                           | `EnvironmentVariables`             | `EnvironmentFile=`                        |
-|  [05]   | `cwd`     | Scope's engine folder                  | `WorkingDirectory`                 | `WorkingDirectory=`                       |
-|  [06]   | `user`    | Root under system scope, else the user | `UserName`                         | `User=`                                   |
-|  [07]   | `limits`  | None                                   | `NumberOfFiles`, soft and hard     | `MemoryMax=`, `CPUQuota=`, `LimitNOFILE=` |
-|  [08]   | `after`   | None                                   | None                               | `After=`, `Wants=`                        |
-|  [09]   | `logs`    | `{ maxSize }` of 50 MB                 | Output paths, `ZirbanaLogsMaxSize` | `append:` paths, `LogsMaxSize=`           |
+| [INDEX] | [FIELD]   | [DEFAULT]                              | [LAUNCHD]                        | [SYSTEMD]                                 |
+| :-----: | :-------- | :------------------------------------- | :------------------------------- | :---------------------------------------- |
+|  [01]   | `command` | Required                               | `ProgramArguments`               | `ExecStart=`                              |
+|  [02]   | `binary`  | Present on its host                    | Copy in `daemons/<name>/`        | Copy in `daemons/<name>/`                 |
+|  [03]   | `scope`   | `'user'` on `local`, else `'system'`   | Domain and folder                | Manager and folder                        |
+|  [04]   | `env`     | `PATH` alone                           | `EnvironmentVariables`           | `EnvironmentFile=`                        |
+|  [05]   | `cwd`     | Scope's engine folder                  | `WorkingDirectory`               | `WorkingDirectory=`                       |
+|  [06]   | `user`    | Root under system scope, else the user | `UserName`                       | `User=`                                   |
+|  [07]   | `limits`  | None                                   | `NumberOfFiles`, soft and hard   | `MemoryMax=`, `CPUQuota=`, `LimitNOFILE=` |
+|  [08]   | `after`   | None                                   | None                             | `After=`, `Wants=`                        |
+|  [09]   | `logs`    | `{ maxSize, maxFiles }`, 50 MB, 5      | Output paths, `ZirbanaLogs` keys | `append:` paths, `[X-Zirbana]` keys       |
 
 Refusals, each naming the daemon, the field, and the supervisor or the rule:
 - `memory` and `cpus` of `limits` on a Mac, `after` on a Mac, and `user` under user scope are `Unhonored` by the supervisor
 - `files` of a system daemon on a Mac is refused, since launchd then sets `kern.maxfiles` and `kern.maxfilesperproc` for every process
 - `files` above the user manager's hard limit under user scope on systemd is refused, since such a unit fails at start
-  - That limit is `LimitNOFILE` of `user@<uid>.service` read where the user manager runs, and `infinity` states none
+  - That limit is `LimitNOFILE` of `user@<uid>.service` read where the user manager runs, `infinity` stating none and any other word refused
 - Cycle of `after` is refused at check
 - Program a supervisor would refuse or read as another is refused at `command[0]` as `Refusal::Value` under `Rule::Program`
   - Names with no `/` open with none of `-`, `@`, `:`, `|`, `+`, and `!`, which systemd strips as prefixes, and are none of `.`, `..`, and `;`
@@ -3724,7 +3783,7 @@ Refusals, each naming the daemon, the field, and the supervisor or the rule:
 - Unqualified program that differs from its uploaded file's base name is refused at check as `Unhonored`, naming the program and `binary`
 - Unqualified program its host holds nowhere along the daemon `PATH` is refused at planning as `Refusal::Unresolved`, naming daemon, program, and host
 
-Each daemon's `command` decodes into one typed program and its arguments, the schema keeping a list of strings. The program's form decides the uploaded name it must match, the lookup along `PATH`, and the path from `/` the plan writes.
+Each daemon's `command` decodes into one typed program and its arguments, the schema keeping a list of strings. The program's form decides the uploaded name it must match, the lookup along `PATH`, and the path from `/` the plan writes. A program enters only through that rule, since no crate but `document` builds either form, and every other crate matches it.
 
 Programs and their path:
 - Every daemon states `PATH` as `/usr/bin:/bin:/usr/sbin:/sbin` on a Mac and `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin` on Linux
@@ -3733,7 +3792,8 @@ Programs and their path:
 - Plan writes it as the first folder of that `PATH` holding an executable file of its name
 - Uploaded `binary` keeps its file's base name, and its program is written as `daemons/<name>/<file>` of its scope's engine folder
 - `binary: file(...)` is copied there at mode 0755, since a unit cannot point into a project's packages, and a removal takes `daemons/<name>`
-- With SELinux enforcing, as on Fedora and AlmaLinux, systemd refuses a system unit that program, labelled `var_lib_t`, at step `EXEC` with `Permission denied`
+- With SELinux enforcing, as on Fedora and AlmaLinux, systemd refused a system unit that program under `/var/lib`, labelled `var_lib_t`, at step `EXEC` with `Permission denied`
+- System scope's copies sit under `/usr/local/sbin/zirbana`, since a folder made there takes `bin_t` from its parent, the type `init_t` runs, and `/usr/local` stays writable where `/usr` is read-only
 - Uploaded copy whose SHA-256 differs from its source is stale, and a stale copy reloads its daemon
 
 Variables and defaults:
@@ -3791,7 +3851,7 @@ Status of a job:
 - Main process is running, code 1 an exit of `ExecMainStatus`, codes 2 and 3 a signal of it, and code 0 with no process not loaded
 - Unreferenced units that exited 0 are collected by systemd into the state of one never started
 - `LoadState`, `ActiveState`, `SubState`, and `Result` decide nothing those properties do not
-- Any other exit, code, or output with neither key fails the reading, naming the label, the exit, and the output
+- Any other exit, code, or output with neither key fails the reading, naming the supervisor, the label, the exit, and the output
 
 What the daemons plan holds for each name:
 
@@ -3810,6 +3870,7 @@ What the daemons plan holds for each name:
 - `launchctl print <domain>` and `systemctl list-units --all --output=json` list a job whose file is gone, which a listing of files never sees
 - Removal on systemd takes the link `enable` made, since `disable` of a unit whose file is gone exits 1 and leaves the link
 - Removals come first, then each daemon loads after those its `after` names
+- Removals are one stage and each `after` rank one more: every change of a stage runs, and a failed stage reports each failure and stops the rest
 - `load`, `reload`, and `write` remove `daemons/<name>` before they place an upload, so a daemon moved to a present program keeps no copy
 
 Steps on launchd:
@@ -3826,14 +3887,15 @@ Steps on launchd:
 
 Steps on systemd:
 
-| [INDEX] | [ACT]    | [COMMANDS]                                                                |
-| :-----: | :------- | :------------------------------------------------------------------------ |
-|  [01]   | `load`   | `revert`, `daemon-reload`, `reenable`, `restart`                          |
-|  [02]   | `reload` | `revert`, `daemon-reload`, `reenable`, `reset-failed`, `restart`          |
-|  [03]   | `write`  | `revert`, `daemon-reload`, `reenable`, where its manager runs             |
-|  [04]   | `remove` | `stop`, files and link deleted, `daemon-reload`, `reset-failed` if listed |
+| [INDEX] | [ACT]    | [COMMANDS]                                                                 |
+| :-----: | :------- | :------------------------------------------------------------------------- |
+|  [01]   | `load`   | `revert`, `daemon-reload`, `reenable`, `restart`                           |
+|  [02]   | `reload` | `reset-failed` if failed, `revert`, `daemon-reload`, `reenable`, `restart` |
+|  [03]   | `write`  | `revert`, `daemon-reload`, `reenable`, where its manager runs              |
+|  [04]   | `remove` | `stop`, files and link deleted, `daemon-reload`, `reset-failed` if failed  |
 
 - `stop` exiting 5 reads as a unit not loaded
+- `reset-failed` runs on a unit `list-units` shows failed alone, since systemd 257 collects a unit that exits 0 at once and `reset-failed` of a collected unit exits 1
 - `reenable` links a unit under `WantedBy=`, and a `'manual'` unit has no `[Install]` section, so it stays unlinked
 - Every file is written to a staged file in its own folder at its mode and renamed into place, through `sudo` under system scope unless run as root
 
@@ -3841,7 +3903,8 @@ Steps on systemd:
 
 - Job's standard output and error both go to `logs/<name>.log` of its scope's engine folder, `<name>` being the job's name
 - `tend` rotates the file once its length passes the limit `logs: { maxSize }` states, on Linux as on a Mac
-- Rotation moves `.3` to `.1` each up one, copies the file to `.1`, and truncates it in place, keeping four rotated files
+- Rotation moves each rotated copy up one, copies the file to `.1`, and truncates it in place, keeping `maxFiles` less one rotated copies
+- `logs/session.log` rotates the same way at the default `logs`, and no sweep removes it
 - Rotation keeps each line once and in order, losing only what a daemon writes between the copy's end and the truncation, as `logrotate` states of `copytruncate`
 - Both launchd and systemd open the file once, before exec and with `O_APPEND`, so a rename would leave the daemon writing to the old file
 - Truncated file takes the next write at its start
@@ -3849,8 +3912,8 @@ Steps on systemd:
 - Document holding `logs: { max }` is refused as an unknown field
 
 Each log limit is written into its daemon's own supervisor file and read there alone:
-- Unit holds `LogsMaxSize=<bytes>` in a section `[X-Zirbana]`, which systemd ignores as an `X-` section
-- Property list holds the integer key `ZirbanaLogsMaxSize` in its root dictionary, and launchd loads and runs a list holding an unknown key
+- Unit holds `LogsMaxSize=<bytes>` and `LogsMaxFiles=<count>` in a section `[X-Zirbana]`, which systemd ignores as an `X-` section
+- Property list holds the integer keys `ZirbanaLogsMaxSize` and `ZirbanaLogsMaxFiles` in its root dictionary, and launchd loads and runs a list holding an unknown key
 - Value that reads as no count above zero states no limit, and a key under `EnvironmentVariables` or held as text states none
 - Changed limit is drift that `apply` rewrites, since the file is compared byte for byte
 - `tend` reads no definition and reads those files already, as logrotate and newsyslog read a limit from a file installed beside the job
@@ -3911,10 +3974,10 @@ Each sweep takes `tend.lock` of the engine folder by `File::try_lock`, and a swe
 
 Each sweep trims the engine folder first, whatever Docker answers:
 - It removes each `engine/<version>` whose copy no file under `zirbana.` in the supervisor folder or the `daemons` folder names
-- List names a copy by any word of its `ProgramArguments`, and a unit by any word of its `ExecStart=`
+- List names a copy by any word of its `ProgramArguments`, and a unit by any word of its `ExecStart=` or `ExecStartPost=`
 - Entries of `engine` whose name starts with `.` are no copies, so a staging folder there stays
 - It rotates each daemon's `logs/<name>.log` past the limit its supervisor file holds
-- It removes `logs/<name>.log` and its `.1` to `.4` once no file of its scope's supervisor folders names `<name>`
+- It removes `logs/<name>.log` and each rotated copy once no file of its scope's supervisor folders names `<name>`
 - It removes each `roots/` entry whose path no longer exists
 - Entry of `roots/` whose name starts with `.` is a staging file, removed once last modified before the previous sweep
 - It removes each `snapshots/` repository whose `core.worktree` folder no longer exists
@@ -3929,7 +3992,8 @@ It then reads Docker at the engine's endpoint:
 - It renews each expiring container that renews by activity from the bytes it received
 - It reads every container labelled `zirbana.lifetime=expiring`, whatever its backend, and removes each past its deadline
 - Container's deadline is its file in `deadlines/` where one is held, else its label, and a container with neither is past
-- It removes each object labelled `zirbana.session` whose engine's socket refuses a connect or answers nothing within one second
+- It removes each object labelled `zirbana.session` whose engine holds neither `session/<version>.sock.lock` nor `session/<version>.lock`, each tried shared and released at once
+- Session process holds its socket's lock from start to bind and from idle to exit, its own lock between, so one starting or ending is live
 - Object labelled `zirbana.session` with no `zirbana.engine` is kept, since the engine writes both labels on every session object
 - Object's `zirbana.engine` names the one socket that owns it, `session/<version>.sock`, so no label of a creator process is needed
 - It removes each container labelled `zirbana.project=helper` whose creation plus its `zirbana.time` falls before the previous sweep
@@ -3966,11 +4030,11 @@ Each `up` and `exec` retires a development share its store record holds and no a
 
 `up` prints, once its parts run:
 
-| [INDEX] | [LINE]                                                                                   | [FOR]              |
-| :-----: | :--------------------------------------------------------------------------------------- | :----------------- |
-|  [01]   | `part <instance>: 127.0.0.1:<loopback> for port <port>`, one per port                    | Part and its ports |
-|  [02]   | `port <port> of part <instance> moved from <was>, which another process holds, to <now>` | Replaced port      |
-|  [03]   | `file <path>`                                                                            | App file it wrote  |
+| [INDEX] | [LINE]                                                                                   | [FOR]                  |
+| :-----: | :--------------------------------------------------------------------------------------- | :--------------------- |
+|  [01]   | `part <instance>: 127.0.0.1:<loopback> for port <port>`, each port joined by `, `        | Part publishing a port |
+|  [02]   | `port <port> of part <instance> moved from <was>, which another process holds, to <now>` | Replaced port          |
+|  [03]   | `file <path>`                                                                            | App file it wrote      |
 
 People reach a part by its port, and a saved client fails on a replaced port until it is changed.
 
@@ -4078,15 +4142,21 @@ Only the engine connects to the process:
 Start:
 - `attach` starts the process by running its own binary again as `zirbana session serve`, with null standard input and its output a pipe
 - `serve` calls `rustix::process::setsid` before anything else, a safe function that needs no `unsafe` code and no unstable feature
+- `serve` then raises its soft limit of open files to its hard limit, since it inherits its starter's, 256 on a Mac, and a refused accept ends it
 - `serve` appends its report to `logs/session.log` of the engine folder, since a process with null streams reports to a file alone
 - Null streams keep a caller's pipe from waiting on the process
 - `serve` takes an exclusive lock on `session/<engine version>.lock` through std's `File::try_lock`, which takes `flock` with no crate
-- It then removes a stale socket file, binds, reaches Docker at the engine's endpoint, and writes one JSON-RPC line to its pipe
-- That line is `listening` once it binds, or the error that stopped it, and a second `serve` that fails the lock writes no line and exits
-- `attach` reads that line within 5 seconds and connects, starting `serve` again where no line came and no socket answers within those 5 seconds
-- Connection closed before its answer takes one more try
+- It then reaches Docker at the engine's endpoint, removes a stale socket file, binds, and writes one JSON-RPC line to its pipe
+- Ryuk pings Docker before it listens, so a socket that binds always serves
+- That line is `listening` once it binds, or the error that stopped it, a lock another `serve` holds among them
+- `attach` holds `session/<engine version>.sock.lock` shared through std's `File::lock_shared` from its connect until its hold's answer
+- Socket absent or refusing, `attach` takes that lock exclusive, connects again, and else starts `serve`, reading its one line within 5 seconds
+- Connection closed before its answer fails `attach`, `up`, and `exec`, since no `serve` exits while a caller holds the socket's lock
+- Idle, `serve` waits on that lock exclusive through `File::lock`, and exits once it holds it while still idle
+- So no `serve` exits while a caller is between its connect and its answer, and a refused wait asks no second try
+- Connection the kernel queued and `serve` never accepted would close unanswered at an exit, and macOS shuts down no listening socket
 - `serve` removes its socket file before it exits idle, since a killed process leaves its file and dropping a listener unlinks nothing
-- Test processes of one run start at once, and the lock keeps one `serve` per version
+- Test processes of one run start at once, the socket's lock lets one of them start `serve`, and the process lock keeps one `serve` per version
 
 Session labels:
 - Fixture's label is the SHA-256 in hex of `<pid>:<start>:<pgid>` in decimal
@@ -4100,7 +4170,7 @@ Session labels:
 
 Waits:
 - Process removes a label's objects 10 seconds after that label's last connection closes
-- It exits 60 seconds after it holds no label and runs no removal, counted from its start where it never held one
+- It exits 60 seconds after it holds no label and runs no removal, counted from its start where it never held one, once it holds its socket's lock
 - Both waits are Ryuk's, and a test runner that restarts a worker between files keeps its server
 - `serve` takes them as its hidden `--due` and `--idle`, `10s` and `1m` by default, which a test of the process sets to `0s`
 - `attach` reads its input under a 1 MiB line limit, answering a longer line `-32007` and a line that is no UTF-8 `-32700`
@@ -4109,7 +4179,9 @@ Waits:
 - Hold of a label whose removal runs raises its count at once and is answered only when that removal ends
 - Connection sends its close only after each of its holds was answered, so no close passes its own hold
 - `attach` creates objects only after its answer, so no object made under the new hold is listed by the old removal
-- Ryuk instead refuses the connection and filters objects by creation time, and a refused hold outlasts the 5 seconds `attach` retries
+- Ryuk instead closes a connection reaching it once its prune starts with no `ACK`, and leaves the next try to its client
+- Ryuk's prune filters objects by creation time, where `serve` answers a hold during a removal once it ends
+- `serve` and `attach` share one folder, so a lock orders an exit after every connect where Ryuk, reached over TCP, needs its client's retry
 - Waits run on the monotonic clock: `Counts` takes `std::time::Instant`, and `serve` sleeps until `tokio::time::Instant::from_std` of it
 - That clock is `CLOCK_UPTIME_RAW` on a Mac and `CLOCK_MONOTONIC` on Linux, and both stop while the computer sleeps, so neither wait counts time asleep
 - Wall clock that steps would end or stretch the waits, and jiff's `Timestamp::now` reads `SystemTime`, which is not monotonic
@@ -4258,6 +4330,8 @@ Copy per scope:
 - `fixture` starts the fixture's containers, and each language's package turns `values` into its form
 - `attach` inherits its caller's working folder and walks upward from it once, at its first request stating `structure`, reading each ancestor's entry by its path
 - `attach` holds the label, reaches Docker, and answers its caller, while `serve` counts connections and removes a label's objects alone
+- Params that fail to decode are answered `-32602` with the path of the refusal from the params, as `request.postgres.bogus`
+- Session process that closes the held connection ends `attach` with an error, as it ends `up`
 - Killed test processes leave nothing: the session process, outside the test's process tree, removes a run's fixtures after its last connection
 
 ## [22]-[STORE_AND_SECRETS]
@@ -4317,6 +4391,7 @@ Units each own their state, generated credentials, and lock:
 
 File form keeps one JSON record per backend, `store/<backend>.json` in the engine's folder:
 - Record holds each instance's generated secrets by word, its loopback ports, and each share's credentials by name
+- Each share's credentials sit under its kind: `login` holds a password, `migrated` a password and a migrator's, `key` an id and a secret
 - Each instance's ports map a container port to the loopback port it answers on, kept across commands
 - Kept ports another program took are replaced by a new draw, which the command reports
 - Commands hold `File::lock` on `store/<backend>.lock` on a blocking task while they write, and a second command wakes at its release
@@ -4343,10 +4418,11 @@ Bucket form keeps each unit's objects apart, so runs holding locks of separate u
 - Under R2 that credential is a Cloudflare API token reaching exactly one account, and a token reaching more is refused naming the count
 - Engine verifies the token and signs S3 calls with its id as key id and the SHA-256 hex of the token as secret
 - Its endpoint is `https://<account>.r2.cloudflarestorage.com`, path-style, region `auto`
+- Each call to the bucket or to Cloudflare's API fails, naming the call, once its answer's head or a frame of its body takes over 30 s
 
 Planning probes the state bucket's conditional write before any lock rests on it:
 - Probe is a `PUT` of `<backend>/check` under `If-None-Match: *`, then a `DELETE` of it
-- Buckets answering with neither 200 nor 412 are refused at planning by name
+- Buckets answering with neither 200 nor 412 are refused at planning by name: 501 as holding no lock, any other answer by its status and body
 - R2 gave one writer 200 and the other 412 in every race of 2, and 412 to a third write on a held lock
 - B2 answers 501 `NotImplemented` to every conditional write, so B2 holds no store and no app's bucket
 - `backup` buckets take no lock, and stay any vendor's, B2 among them
@@ -4362,6 +4438,7 @@ Each unit has one lock, taken in the bucket form by a `PUT` under `If-None-Match
 - Runs meeting another's lock are refused naming its holder and `zirbana unlock <unit>`, exiting 75
 - Locks released between a refused write and its read are claimed again
 - `zirbana unlock <unit>` removes a crashed run's lock and prints the holder it removed, or `lock <unit>: absent` where none is held
+- Locks whose holder this engine cannot read are removed all the same, the read's failure printed in place of the holder
 - `<unit>` is `account`, `machine/<name>`, `environment/<name>`, or `app/<name>`, the form a lock's object path takes
 - Backend whose stored state sits in files holds no lock of a unit, so `unlock` of it exits 64, and an unset `CLOUDFLARE_API_TOKEN` exits 78
 - Locks a CI run holds that the code host reports finished are taken over, and the takeover is recorded
@@ -4515,6 +4592,8 @@ How each base installs, packages, and runs, by its package manager's published r
 
 - Node apps at their workspace root package by `pnpm prune --prod` in place of `pnpm deploy`
 - Python images take uv's managed Python and the app's virtual environment from the build stage, its `bin` first on `PATH`
+- Virtual project, one no `[build-system]` builds, joins its closure's sources, since uv installs none of its source
+- Its folder is copied whole to `/app`, its run image's working folder, and each of its processes states its `entry`
 - .NET restores and publishes on `$BUILDPLATFORM` for `$TARGETARCH`, since its output is portable
 
 Toolchains come from each ecosystem's own files, else the newest image a base pins:
@@ -4527,7 +4606,9 @@ Toolchains come from each ecosystem's own files, else the newest image a base pi
 |  [04]   | `rust`   | `rust-toolchain.toml`, through rustup in the image  | No such toolchain is installed by rustup       |
 
 - Node takes the newest pinned image `engines.node` admits
-- `npm install --global` installs the pnpm that pnpm itself switches to for the workspace, and no pnpm of the product's own stands in
+- Build stage unpacks pnpm's release tarball for its platform, of the release pnpm itself switches to for the workspace
+- No pnpm of the product's own stands in
+- Node 26 images hold no Corepack, and `npm install --global pnpm` once crashed with exit 139 in `node:26.13.1-slim`
 - That pin is the workspace root's `devEngines.packageManager`, its `pnpm` entry where it lists more than one, else `packageManager`
 - Where both are stated `devEngines.packageManager` governs and `packageManager` is not read, as pnpm reads them
 - Entry pnpm ignores, by `onFail: 'ignore'` or by its place in a list, is no pin
@@ -4565,6 +4646,7 @@ Settings of a source value are plain configuration a project states:
 - `SOURCE` and `SOURCE_DATE_EPOCH`, the build arguments the engine sets, are refused as an `env` name as `Duplicate` by the backend and the setting
 - That refusal reads the base of `files(folder, base)` too, so a definition never replaces a build's snapshot URL or release epoch
 - `folder`, `project`, `bin`, `build`, and `cache` refuse a NUL at decode, since each reaches a quoted word of a build line
+- `folder`, `project`, and `cache` refuse an absolute path and a `..` component at decode, so no build reads a path outside the repository
 
 Routes refused as the main way to build:
 
@@ -4610,11 +4692,11 @@ Refused inside an app's paths, by name:
 - Submodules holding uncommitted work, since their commit leaves that work out
 - Submodules whose remote fetches over a scheme other than `http`, `https`, or `git` with no credential, since a builder fetches each from that remote
 - Submodules nested in a submodule, each read the same way, a relative URL taken against its parent's remote
-- Submodules whose relative URL resolves to no URL, or whose scp-form URL holds a NUL, since gix writes the NUL of an `http`, `https`, or `git` URL as `%00`
+- Submodules whose relative URL resolves to no URL, or whose `.gitmodules` URL holds a NUL before gix parses it, which writes it as `%00`
 - Submodules whose remote asks a credential of an anonymous `git ls-remote`, since a builder fetches with none
 - Paths a Jujutsu working-copy commit holds as a conflict, which jj stores as folders a builder would check out as files
 
-Submodules build only where their remote answers an anonymous fetch, so the snapshot asks each distinct remote as a builder would and refuses one asking a credential before any build, whatever session the solve opens. Remote `git ls-remote` cannot reach fails the snapshot with Git's own words, and one that answers nothing within 30 seconds fails it naming the command, since the network failing is no fault of the remote. Every refusal of one snapshot is reported together, and a refused snapshot writes no ref and no commit.
+Submodules build only where their remote answers an anonymous fetch, so the snapshot asks each distinct remote as a builder would and refuses one asking a credential before any build, whatever session the solve opens. Remote `git ls-remote` cannot reach fails the snapshot with Git's own words, and one that answers nothing within 30 seconds fails it naming the command, since the network failing is no fault of the remote. Every refusal and every failed ask of one snapshot is reported together, and a refused snapshot writes no ref and no commit.
 
 Ref and commit of a snapshot:
 - Engine writes the ref `refs/zirbana/snapshots/<tree>`, which for a clean tree points at `HEAD`
@@ -4693,7 +4775,9 @@ FROM scratch AS src
 ARG SOURCE
 ADD ${SOURCE} /
 FROM <node-image>@sha256:<pin> AS build
-RUN npm install --global pnpm@<version>
+ARG TARGETARCH
+ADD --unpack=true https://github.com/pnpm/pnpm/releases/download/v<version>/pnpm-linux-${TARGETARCH/amd64/x64}.tar.gz /usr/local/lib/pnpm/
+RUN ln -s /usr/local/lib/pnpm/pnpm /usr/local/bin/pnpm
 WORKDIR /repo/<root>
 COPY --from=src ["package.json", "/repo/package.json"]
 COPY --from=src ["pnpm-lock.yaml", "/repo/pnpm-lock.yaml"]
@@ -4722,7 +4806,7 @@ Each image build, an app's or a catalog member's, is one `Control.Solve` of Buil
 - Build arguments are `SOURCE`, `SOURCE_DATE_EPOCH`, and each `env` variable, beside the image's labels and its one `platform`
 - `moby` exporter writes the image into the daemon's store with `rewrite-timestamp`, `oci-mediatypes`, and `unpack=false`
 - `containerimage.digest` of the answer names the built image
-- Each solve builds one platform and opens no session, and the driver waits up to 30 minutes for its answer
+- Each solve builds one platform and opens no session, and the driver fails it after 30 minutes with no status of its `Control.Status`
 - `SOURCE_DATE_EPOCH` is the committer time of `HEAD`, or of the snapshot commit where no `HEAD` exists
 - No helper program runs a build, since one solve serves every build route Docker's `/build` endpoint and `docker buildx` offer
 
@@ -4741,7 +4825,10 @@ Builder fetches the snapshot with Git, which BuildKit does natively, so what is 
 - Its loopback port is drawn from the repository's path between 28,672 and 32,767, so one repository keeps one port across commands
 - Each command binds its drawn port alone under `SO_REUSEADDR` and never `SO_REUSEPORT`, so no listeners share a port
 - Connection left in `TIME_WAIT` keeps no repository off its own port, since `SO_REUSEADDR` binds past it
-- Drawn port that accepts a connect, stalls one for 5 seconds, or that a bind or listen finds held passes to the next port, wrapping at 32,767
+- Drawn port that a bind or listen finds held passes to the next port, wrapping at 32,767
+- On a Mac `SO_REUSEADDR` binds `127.0.0.1` beside another program's `0.0.0.0` or `[::]` listener, taking its loopback connections
+- So a Mac passes to the next port where a bind of `0.0.0.0` under `SO_REUSEADDR` is then refused
+- Linux refuses the loopback bind itself beside such a listener
 - Second command of one repository at once serves on the next port, since a command's daemon ends with that command
 - BuildKit then keeps a second repository for that URL, whose first fetch starts empty
 - BuildKit finds its kept repository by the remote URL, port included, so a port drawn per command would force a full fetch at every build
@@ -4796,8 +4883,9 @@ Labels of an app image:
 Every app image a machine runs is one its own daemon built, or a registry reference by digest:
 - Under `'machine'` the registry is tunnelled: a registry on the deploying computer, reached from each machine by an SSH remote forward
 - That is Kamal's mechanism, and a tunnelled registry needs no vendor resource
-- Tunnelled registry is container `zirbana.registry` of a pinned `distribution` image, its volume of the same name holding its store
-- Its port 5000 is published on the deploying computer's loopback alone
+- Tunnelled registry is container `zirbana.registry.distribution` of project `registry`, a pinned `distribution` image, its volume of the same name holding its store
+- Its port 5000 is published on the deploying computer's loopback alone, and its start is gated by `{ http: '/v2/' }`
+- `planner` builds and plans it as every container, its labels deciding a recreate
 - Pushes tag an image `<registry>/<backend>/<app>:<digest>`, push it, remove the tag, and read its manifest back for both digests
 - Tag is removed whether or not the push passed, and a failed push and a failed removal are reported together
 - Machines pull `127.0.0.1:<port>/<backend>/<app>@<manifest digest>` through their remote forward, over plain HTTP, which Docker allows on loopback
@@ -5026,7 +5114,7 @@ Majors:
 - Company holding 19 so moves to `neon.postgres()` with its hold kept, since Neon serves 19
 
 Pins:
-- Each member pins its image by digest as a typed constant of its member module, which an updater bumps
+- Each member pins its image by digest as a typed constant of its member module, which `cargo xtask bump` rewrites
 - Pin, a member's or a base's, names the first registry where the project publishes the same `linux/amd64` and `linux/arm64` manifests
 - Bump reads both platforms' digests from each registry and refuses a pin where they differ
 - Index can differ while its platform manifests match: Traefik's on Docker Hub alone adds riscv64

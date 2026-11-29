@@ -10,11 +10,13 @@ use bollard::query_parameters::{CreateContainerOptions, CreateImageOptions, Remo
 use futures::TryStreamExt as _;
 use jiff::Timestamp;
 use nonempty_collections::{NEVec, nev};
+use oci_spec::OciSpecError;
+use oci_spec::image::Digest;
 use tokio::process::Command;
 use zirbana_document::{Container, DocumentError, decoded};
 use zirbana_drivers::DriverError;
 use zirbana_drivers::docker::{Docker, daemon, observed, reached};
-use zirbana_planner::docker::{Change, Image, Pull, Route, Steps, Wanted, images, network, planned, project, wanted};
+use zirbana_planner::docker::{Change, Image, Project, Pull, Route, Steps, Wanted, images, network, planned, project, wanted};
 use zirbana_planner::{Held, Holder, PlanError};
 use zirbana_resolver::{Keep, resolved};
 use zirbana_types::{AuthConfig, Name, Os, Refusal};
@@ -49,7 +51,11 @@ enum Unplanned {
     Io(#[from] io::Error),
     #[error("`images` gave no image of `{0}`")]
     Imageless(oci_spec::distribution::Reference),
+    #[error(transparent)]
+    Digest(#[from] OciSpecError),
 }
+
+fn local(backend: &Name) -> io::Result<Project> { Ok(project(backend, &Name::try_new("local").map_err(io::Error::other)?)) }
 
 async fn cli(arguments: &[&str]) -> io::Result<String> {
     let output = Command::new("docker").args(arguments).stderr(Stdio::inherit()).output().await?;
@@ -68,25 +74,18 @@ async fn search(docker: &Docker, case: &str) -> Result<(Name, Wanted), Unplanned
     let resources = resolved(&document, system).map_err(Unplanned::Resolved)?;
     let [container] = <[Container<Keep>; 1]>::try_from(resources.containers).map_err(|containers| Unplanned::Containers(containers.len()))?;
     let gateway = daemon(docker).await?.gateway;
-    let pinned = Pull::Anonymous { digest: DIGEST.to_owned() };
+    let pinned = Pull::Anonymous { digest: DIGEST.parse()? };
     let answered = images([(&container.image, &pinned)], Ok(&AuthConfig::default()))?;
     Ok((
         document.backend.clone(),
-        wanted(
-            &project(&document.backend),
-            &container,
-            gateway,
-            answered.get(&container.image).ok_or_else(|| Unplanned::Imageless(container.image.clone()))?,
-            Timestamp::now(),
-            &[],
-            &BTreeMap::new(),
-        )?,
+        wanted(&local(&document.backend)?, &container, gateway, answered.get(&container.image).ok_or_else(|| Unplanned::Imageless(container.image.clone()))?, Timestamp::now(), &[], &BTreeMap::new())?,
     ))
 }
 
 async fn plan(docker: &Docker, backend: &Name, search: &Wanted) -> Result<Planned, Unplanned> {
-    let (containers, networks, listed, volumes) = observed(docker, backend, NonZero::<usize>::MIN).await.map_err(Unplanned::Read)?;
-    let planned = planned(&project(backend), slice::from_ref(search), &[], &containers, &networks, &listed, &volumes);
+    let project = local(backend)?;
+    let seen = observed(docker, &project, NonZero::<usize>::MIN).await.map_err(Unplanned::Read)?;
+    let planned = planned(&project, slice::from_ref(search), &[], &seen);
     if let Err(PlanError::Held(held)) = planned {
         return Ok(Err(held));
     }
@@ -95,7 +94,7 @@ async fn plan(docker: &Docker, backend: &Name, search: &Wanted) -> Result<Planne
 
 async fn created(docker: &Docker, backend: &Name, search: &Wanted) -> Result<(), Unplanned> {
     docker.create_image(Some(CreateImageOptions { from_image: Some(BASE.to_owned()), ..CreateImageOptions::default() }), None, None).try_for_each(async |_| Ok(())).await?;
-    docker.create_network(network(&project(backend))).await?;
+    docker.create_network(network(&local(backend)?)).await?;
     docker.create_container(Some(CreateContainerOptions { name: Some(search.name.clone()), ..CreateContainerOptions::default() }), search.body.clone()).await?;
     Ok(())
 }
@@ -103,7 +102,7 @@ async fn created(docker: &Docker, backend: &Name, search: &Wanted) -> Result<(),
 async fn around(case: &str, change: impl AsyncFnOnce(&Wanted) -> io::Result<String>) -> Result<(String, [Planned; 2]), Unplanned> {
     let docker = reached(&socket().await?)?;
     let (backend, search) = search(&docker, case).await?;
-    let name = network(&project(&backend)).name;
+    let name = network(&local(&backend)?).name;
     let planned = async {
         created(&docker, &backend, &search).await?;
         let before = plan(&docker, &backend, &search).await?;
@@ -158,7 +157,7 @@ async fn memory_limit_set_by_hand_is_planned_as_a_recreate() -> Result<(), Box<d
     assert_eq!(before, Ok(kept("hand-limit")), "the container as the engine creates it is planned unchanged");
     let ((_, search), pull) = (
         search(&reached(&socket().await?)?, "hand-limit").await?,
-        Change::Pull(Image { name: PULLED.to_owned(), digest: DIGEST.to_owned(), routes: nev![Route::Registry { reference: PULLED.to_owned(), signer: None }] }),
+        Change::Pull(Image { name: PULLED.to_owned(), digest: DIGEST.parse::<Digest>()?, routes: nev![Route::Registry { reference: PULLED.to_owned(), signer: None }] }),
     );
     assert_eq!(
         after,
@@ -174,7 +173,7 @@ async fn container_made_again_by_hand_under_its_project_label_alone_is_planned_a
     assert_eq!(before, Ok(kept("hand-owned")), "the container as the engine creates it is planned unchanged");
     let ((_, search), pull) = (
         search(&reached(&socket().await?)?, "hand-owned").await?,
-        Change::Pull(Image { name: PULLED.to_owned(), digest: DIGEST.to_owned(), routes: nev![Route::Registry { reference: PULLED.to_owned(), signer: None }] }),
+        Change::Pull(Image { name: PULLED.to_owned(), digest: DIGEST.parse::<Digest>()?, routes: nev![Route::Registry { reference: PULLED.to_owned(), signer: None }] }),
     );
     assert_eq!(
         after,
@@ -209,7 +208,7 @@ async fn name_made_again_by_hand_with_no_label_fails_the_plan_naming_its_holder(
 async fn network_name_made_by_hand_with_no_label_fails_the_plan_naming_its_holder() -> Result<(), Box<dyn Error>> {
     let docker = reached(&socket().await?)?;
     let (backend, search) = search(&docker, "hand-network").await?;
-    let name = network(&project(&backend)).name;
+    let name = network(&local(&backend)?).name;
     let id = cli(&["network", "create", &name]).await?;
     let planned = plan(&docker, &backend, &search).await;
     let removed = cli(&["network", "rm", &name]).await;

@@ -34,7 +34,7 @@ const SCRIPTS: [(&str, &str); 3] = [
     (
         "/tmp/lease.sql",
         "SELECT coalesce(l.id, '') AS id, coalesce(l.delivery, '') AS delivery, (l.id IS NULL)::int AS empty \
-         FROM (SELECT) AS one LEFT JOIN zirbana.lease('jobs', 5, '30 seconds') AS l ON true \\gset\n\
+         FROM (SELECT) AS one LEFT JOIN zirbana.lease('jobs', 5, '30 seconds', 'attempts', 1) AS l ON true \\gset\n\
          \\if :empty\n\\sleep 50 ms\n\\else\nSELECT zirbana.complete(:id::uuid, :delivery::uuid);\n\\endif\n",
     ),
     ("/tmp/lift.sql", "SELECT zirbana.lift();\n\\sleep 1 s\n"),

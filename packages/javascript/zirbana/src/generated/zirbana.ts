@@ -83,18 +83,10 @@ export type Container = {
     readonly keep?: Keep;
     /** When it stops existing: stable unless stated. */
     readonly lifetime?: Lifetime;
-    /** Its output, which Docker writes and rotates. */
-    readonly logs?: ContainerLogs;
+    /** Its output, which Docker's `json-file` driver writes and rotates. */
+    readonly logs?: Logs;
     /** Port it listens on, which a route to it and a `ready` probe naming no port reach. */
     readonly port?: number;
-};
-
-/** Output of a container, which Docker's `json-file` driver writes to files it rotates. */
-export type ContainerLogs = {
-    /** Files Docker keeps, the one it writes among them: 5 unless stated. */
-    readonly maxFiles?: number;
-    /** Size at which a file rotates: 50 MB unless stated. */
-    readonly maxSize?: Size;
 };
 
 /** A crate folder and the binary its image runs, and how its build departs from building that binary. */
@@ -129,7 +121,7 @@ export type Daemon = {
     readonly keep?: Keep;
     /** Resources it may hold. */
     readonly limits?: Limits;
-    /** Its output. */
+    /** Its output, which `tend` rotates. */
     readonly logs?: Logs;
     /** Whose supervisor runs it, where its environment decides otherwise: its user's in `local`, and the system's on a machine. */
     readonly scope?: Scope;
@@ -232,17 +224,14 @@ export type Environment = {
     readonly scheduling?: Scheduling;
     /** Values of an app's plain settings here, one row per app. */
     readonly settings?: ReadonlyArray<Set>;
+    /** Hours in UTC when a step that pauses an instance's writes runs: the daily hour its instances took fewest writes, recorded and printed by every plan, unless stated. */
+    readonly window?: Window;
     /** Zone its routes, its directory, and its mail answer under, where a route names no zone of its own. */
     readonly zone?: Zone;
 };
 
-/** Ready once a command exits with success. */
-export type ExecProbe = {
-    /** Command that succeeds. */
-    readonly exec: readonly [string, ...ReadonlyArray<string>];
-    /** How long a start may take to succeed: 60 seconds unless stated. */
-    readonly within?: Duration;
-};
+/** An extension a database creates, from those the member's image holds. */
+export type Extension = "amcheck" | "autoinc" | "bloom" | "btree_gin" | "btree_gist" | "citext" | "cube" | "dblink" | "dict_int" | "dict_xsyn" | "earthdistance" | "file_fdw" | "fuzzystrmatch" | "hstore" | "insert_username" | "intagg" | "intarray" | "isn" | "lo" | "ltree" | "moddatetime" | "pageinspect" | "pg_buffercache" | "pg_freespacemap" | "pg_logicalinspect" | "pg_partman" | "pg_prewarm" | "pg_stash_advice" | "pg_stat_statements" | "pg_surgery" | "pg_textsearch" | "pg_trgm" | "pg_visibility" | "pg_walinspect" | "pgcrypto" | "pgrowlocks" | "pgstattuple" | "plpgsql" | "postgis" | "postgis_raster" | "postgis_sfcgal" | "postgis_topology" | "postgres_fdw" | "refint" | "seg" | "sslinfo" | "tablefunc" | "tcn" | "tsm_system_rows" | "tsm_system_time" | "unaccent" | "uuid-ossp" | "vector" | "xml2";
 
 /** A folder of files a file server serves: one that needs no build, or the output folder of a base's build. */
 export type Files = {
@@ -258,20 +247,12 @@ export type Form = "cloudflare.r2" | "doppler.project";
 /** Where an HTTP probe asks, written as a path with an optional port before it: `'/health'`, `':9100/metrics'`. */
 export type Http = string;
 
-/** Ready once an HTTP request answers. */
-export type HttpProbe = {
-    /** Where the request goes. */
-    readonly http: Http;
-    /** How long a start may take to answer: 60 seconds unless stated. */
-    readonly within?: Duration;
-};
-
 /** The roles an app holds at its environment's directory beside a resource server's, each stated by its field. */
 export type Identity = {
     /** Path of the app's sign-in callback, which makes it a sign-in client, confidential on an app with a process and public with PKCE on a `files` app. */
     readonly callback?: string;
     /** Redirects of a native client, given a client of its own where it lists one: none unless stated. */
-    readonly native?: ReadonlyArray<string>;
+    readonly native?: ReadonlyArray<Redirect>;
 };
 
 /** An image a consumer builds by its own means, the one escape from the bases. */
@@ -342,9 +323,11 @@ export type Local = {
     readonly docker?: Docker;
 };
 
-/** Output of a daemon, written to a file `tend` rotates, keeping four rotated copies. */
+/** Output of a container or a daemon, written to files that rotate at a size, the one written among those kept. */
 export type Logs = {
-    /** Size at which the file rotates: 50 MB unless stated. */
+    /** Files kept, the one written among them: 5 unless stated. */
+    readonly maxFiles?: number;
+    /** Size at which a file rotates: 50 MB unless stated. */
     readonly maxSize?: Size;
 };
 
@@ -362,16 +345,25 @@ export type Member = "rustfs";
 /** How a stateful instance moves to another machine or form, from the closed set a writer states one from. */
 export type Move = "physical" | "logical" | "copy" | "import";
 
-/** How a bucket's objects are served and kept, each set with the engine's admin key and refused at planning by a form that cannot honor it. */
+/** A bucket an app requests by its name, or by how its objects are served and kept, each option set with the engine's admin key and held by every form of object storage. */
 export type Objects = {
-    /** Origins a browser reads and uploads from, each sent as one rule of `GET`, `HEAD`, `PUT`, and `POST`, where none refuses every preflight: none unless stated. */
-    readonly cors?: ReadonlyArray<string>;
-    /** Time in whole days after which an object, and a noncurrent version, expires: never unless stated. */
+    /**
+     * Time in whole days after which an object expires: never unless stated.
+     * Held by every self-hosted form, and by `cloudflare.r2`.
+     */
     readonly expire?: Days;
-    /** Whether anyone reads each object without signing, a listing and every write staying signed: `false` unless stated. */
+    /**
+     * Whether no app key deletes, hides, or replaces what a key shows, from its first write until `expire` removes it: `false` unless stated.
+     * Held by every self-hosted form, and by `cloudflare.r2`.
+     */
+    readonly lock?: boolean;
+    /** Name of the bucket, under which the backend owns it. */
+    readonly name?: string;
+    /**
+     * Whether anyone reads each object without signing, a listing and every write staying signed: `false` unless stated.
+     * Held by every self-hosted form, and by `cloudflare.r2`.
+     */
     readonly public?: boolean;
-    /** Whether the bucket keeps each version of an object, which once on stays on: `false` unless stated. */
-    readonly versions?: boolean;
 };
 
 /** A package or project folder of a Node or Python workspace, and how its build departs from its base's own. */
@@ -405,8 +397,8 @@ export type Place = {
 
 /** A request of a PostgreSQL database. */
 export type Postgres = {
-    /** Extensions the database creates, each named once, from those the member's image holds. */
-    readonly extensions?: ReadonlyArray<string>;
+    /** Extensions the database creates, each named once. */
+    readonly extensions?: ReadonlyArray<Extension>;
     /** Wanted structure of the database, written as its folder alone or with the hazards a change may carry. */
     readonly structure?: string | Structure;
 };
@@ -448,7 +440,22 @@ export type Queue = {
 };
 
 /** When a started thing counts as ready: on the word of systemd's notify protocol, or once a probe answers. */
-export type Ready = "notify" | HttpProbe | TcpProbe | ExecProbe;
+export type Ready = "notify" | {
+    /** Where the request goes. */
+    readonly http: Http;
+    /** How long a start may take to pass its probe: 60 seconds unless stated. */
+    readonly within?: Duration;
+} | {
+    /** Port that accepts. */
+    readonly tcp: number;
+    /** How long a start may take to pass its probe: 60 seconds unless stated. */
+    readonly within?: Duration;
+} | {
+    /** Command that succeeds. */
+    readonly exec: readonly [string, ...ReadonlyArray<string>];
+    /** How long a start may take to pass its probe: 60 seconds unless stated. */
+    readonly within?: Duration;
+};
 
 /** A named queue an app receives, as the backend's queue value prints it, and the PostgreSQL request of its own its work commits in. */
 export type Receive = {
@@ -460,15 +467,18 @@ export type Receive = {
     };
 };
 
+/** A redirect of a native client: an absolute URI of its own scheme or of `https`, or of `http` to `localhost` or a loopback address. */
+export type Redirect = string;
+
 /** What renews an expiring container's time. */
 export type Renew = "activity";
 
-/** A share of a part an app requests: unnamed, it is private to its app, and a named queue belongs to the backend. */
+/** A share of a part an app requests: unnamed, it is private to its app, and a named bucket or queue belongs to the backend. */
 export type Request = {
     readonly postgres: Postgres;
 } | {
     readonly bucket: Objects;
-} | "cache" | "kv" | {
+} | _kernel.Distinct<"cache"> | _kernel.Distinct<"kv"> | {
     readonly stream: Stream;
 } | {
     readonly queue: Queue;
@@ -476,7 +486,7 @@ export type Request = {
     readonly receive: Receive;
 } | {
     readonly identity: Identity;
-} | "queue";
+} | _kernel.Distinct<"queue">;
 
 /** Whether a kept thing starts again after it exits. */
 export type Restart = "never" | "on-failure" | "always";
@@ -512,7 +522,7 @@ export type Set = {
 /** A setting an app reads: a plain value with its default, or a secret the secret store holds. */
 export type Setting = {
     readonly setting: string;
-} | "secret";
+} | _kernel.Distinct<"secret">;
 
 /** A signal that asks a program to stop, by its name without `SIG`. */
 export type Signal = "HUP" | "INT" | "QUIT" | "KILL" | "USR1" | "USR2" | "TERM" | "WINCH";
@@ -572,16 +582,21 @@ export type Structure = {
     readonly folder: string;
 };
 
-/** Ready once a port accepts a connection. */
-export type TcpProbe = {
-    /** Port that accepts. */
-    readonly tcp: number;
-    /** How long a start may take to accept: 60 seconds unless stated. */
-    readonly within?: Duration;
-};
-
 /** Name of a user of a host: one a daemon runs as, or one a machine is reached as. */
 export type UserName = string;
+
+/** A day of the week, by its first three letters. */
+export type Weekday = "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun";
+
+/** Whole hours in UTC, on each of its weekdays, inside which a step that pauses an instance's writes runs. */
+export type Window = {
+    /** Whole UTC hour it closes at, excluded, from 0 to 23 and other than `start`, below `start` where it closes past midnight. */
+    readonly end: number;
+    /** Whole UTC hour it opens at, from 0 to 23. */
+    readonly start: number;
+    /** Weekdays it opens on, at least one. */
+    readonly weekdays: readonly [Weekday, ...ReadonlyArray<Weekday>];
+};
 
 /** A folder a daemon runs in: a path from `/` with no `..` name, no NUL character, and no whitespace at its end. */
 export type WorkingDirectory = string;
@@ -735,8 +750,8 @@ export function container(name: string, options: {
     readonly keep?: Keep;
     /** When it stops existing: stable unless stated. */
     readonly lifetime?: Lifetime;
-    /** Its output, which Docker writes and rotates. */
-    readonly logs?: ContainerLogs;
+    /** Its output, which Docker's `json-file` driver writes and rotates. */
+    readonly logs?: Logs;
     /** Port it listens on, which a route to it and a `ready` probe naming no port reach. */
     readonly port?: number;
 }): Container {
@@ -763,7 +778,7 @@ export function daemon(name: string, options: {
     readonly keep?: Keep;
     /** Resources it may hold. */
     readonly limits?: Limits;
-    /** Its output. */
+    /** Its output, which `tend` rotates. */
     readonly logs?: Logs;
     /** Whose supervisor runs it, where its environment decides otherwise: its user's in `local`, and the system's on a machine. */
     readonly scope?: Scope;
@@ -771,7 +786,7 @@ export function daemon(name: string, options: {
     readonly user?: UserName;
 }): Daemon {
     const { after: _0, ..._options } = options;
-    return _kernel.written({ ..._options, id: _kernel.named("daemon", name, "daemon", "name"), ...(_0 !== undefined && { after: _kernel.refer<ReadonlyArray<`daemon:${string}`>>(_0, { each: { kinds: [["daemon", "id", []]] } }, "daemon", "after") }) });
+    return _kernel.written({ ..._options, id: _kernel.named("daemon", name, "daemon", "name"), ...(_0 !== undefined && { after: _kernel.refer<ReadonlyArray<`daemon:${string}`>>(_0, { each: { kinds: ["daemon"] } }, "daemon", "after") }) });
 }
 
 /**
@@ -830,11 +845,13 @@ export function environment(name: string, options: {
     readonly scheduling?: Scheduling;
     /** Values of an app's plain settings here, one row per app. */
     readonly settings?: ReadonlyArray<Set>;
+    /** Hours in UTC when a step that pauses an instance's writes runs: the daily hour its instances took fewest writes, recorded and printed by every plan, unless stated. */
+    readonly window?: Window;
     /** Zone its routes, its directory, and its mail answer under, where a route names no zone of its own. */
     readonly zone?: Zone;
 } = {}): Environment {
     const { apps: _0, ..._options } = options;
-    return _kernel.written({ ..._options, id: _kernel.named("environment", name, "environment", "name"), ...(_0 !== undefined && { apps: _kernel.refer<readonly [`app:${string}`, ...ReadonlyArray<`app:${string}`>]>(_0, { each: { kinds: [["app", "id", []]] } }, "environment", "apps") }) });
+    return _kernel.written({ ..._options, id: _kernel.named("environment", name, "environment", "name"), ...(_0 !== undefined && { apps: _kernel.refer<readonly [`app:${string}`, ...ReadonlyArray<`app:${string}`>]>(_0, { each: { kinds: ["app"] } }, "environment", "apps") }) });
 }
 
 /**
@@ -860,7 +877,7 @@ export function instance(part: typeof postgres | typeof bucket | typeof cache | 
         readonly queue: Queue & Required<Pick<Queue, "name">>;
     } | `app:${string}`, ...ReadonlyArray<{
         readonly queue: Queue & Required<Pick<Queue, "name">>;
-    } | `app:${string}`>]>(_0, { each: { kinds: [["app", "id", []]], tags: ["queue"] } }, "instance", "serves") }) });
+    } | `app:${string}`>]>(_0, { each: { kinds: ["app"], tags: ["queue"] } }, "instance", "serves") }) });
 }
 
 /** Removed when it stops, or when its session's last connection closes. */
@@ -919,13 +936,13 @@ export function place(thing: Process & { readonly [_kernel.reference]: ProcessRe
     readonly replicas?: number;
 } = {}): Place {
     const { on: _0, ..._options } = options;
-    return _kernel.written({ ..._options, thing: _kernel.refer<ProcessReference | `container:${string}` | `daemon:${string}` | `instance:${string}` | Part>(thing, { kinds: [["container", "id", []], ["daemon", "id", []], ["instance", "id", []]], rows: true, builders: [[postgres, "postgres"], [bucket, "bucket"], [cache, "cache"], [kv, "kv"], [stream, "stream"], [identity, "identity"]] }, "place", "thing"), ...(_0 !== undefined && { on: _kernel.refer<`machine:${string}` | readonly [`machine:${string}`, ...ReadonlyArray<`machine:${string}`>] | Form>(_0, { kinds: [["machine", "id", []]], words: ["cloudflare.r2", "doppler.project"], each: { kinds: [["machine", "id", []]], words: ["cloudflare.r2", "doppler.project"] } }, "place", "on") }) });
+    return _kernel.written({ ..._options, thing: _kernel.refer<ProcessReference | `container:${string}` | `daemon:${string}` | `instance:${string}` | Part>(thing, { kinds: ["container", "daemon", "instance"], rows: true, builders: [[postgres, "postgres"], [bucket, "bucket"], [cache, "cache"], [kv, "kv"], [stream, "stream"], [identity, "identity"]] }, "place", "thing"), ...(_0 !== undefined && { on: _kernel.refer<`machine:${string}` | readonly [`machine:${string}`, ...ReadonlyArray<`machine:${string}`>] | Form>(_0, { kinds: ["machine"], words: ["cloudflare.r2", "doppler.project"], each: { kinds: ["machine"] } }, "place", "on") }) });
 }
 
 /** A PostgreSQL database. */
 export function postgres(options: {
-    /** Extensions the database creates, each named once, from those the member's image holds. */
-    readonly extensions?: ReadonlyArray<string>;
+    /** Extensions the database creates, each named once. */
+    readonly extensions?: ReadonlyArray<Extension>;
     /** Wanted structure of the database, written as its folder alone or with the hazards a change may carry. */
     readonly structure?: string | Structure;
 } = {}): {
@@ -934,29 +951,40 @@ export function postgres(options: {
     return _kernel.written({ postgres: { ...options } });
 }
 
-/** A bucket of object storage, with how its objects are served and kept. */
-export function bucket(options: {
-    /** Origins a browser reads and uploads from, each sent as one rule of `GET`, `HEAD`, `PUT`, and `POST`, where none refuses every preflight: none unless stated. */
-    readonly cors?: ReadonlyArray<string>;
-    /** Time in whole days after which an object, and a noncurrent version, expires: never unless stated. */
+/**
+ * A bucket of object storage, with how its objects are served and kept, which the backend owns where it states a name and every app that passes it shares, and its app alone holds otherwise.
+ *
+ * @param name Name of the bucket, under which the backend owns it.
+ */
+export function bucket(name?: string, options: {
+    /**
+     * Time in whole days after which an object expires: never unless stated.
+     * Held by every self-hosted form, and by `cloudflare.r2`.
+     */
     readonly expire?: Days;
-    /** Whether anyone reads each object without signing, a listing and every write staying signed: `false` unless stated. */
+    /**
+     * Whether no app key deletes, hides, or replaces what a key shows, from its first write until `expire` removes it: `false` unless stated.
+     * Held by every self-hosted form, and by `cloudflare.r2`.
+     */
+    readonly lock?: boolean;
+    /**
+     * Whether anyone reads each object without signing, a listing and every write staying signed: `false` unless stated.
+     * Held by every self-hosted form, and by `cloudflare.r2`.
+     */
     readonly public?: boolean;
-    /** Whether the bucket keeps each version of an object, which once on stays on: `false` unless stated. */
-    readonly versions?: boolean;
 } = {}): {
     readonly bucket: Objects;
 } {
-    return _kernel.written({ bucket: { ...options } });
+    return _kernel.written({ bucket: { ...options, ...(name !== undefined && { name: name }) } });
 }
 
 /** Key prefix on the server every app's cache shares, its keys evicted at any time, and pub/sub on its channels. */
-export function cache(): "cache" {
+export function cache(): _kernel.Distinct<"cache"> {
     return _kernel.distinct("cache");
 }
 
 /** Key-value data kept until its time passes or a client deletes it, never evicted, sessions and locks among it. */
-export function kv(): "kv" {
+export function kv(): _kernel.Distinct<"kv"> {
     return _kernel.distinct("kv");
 }
 
@@ -971,7 +999,7 @@ export function stream(options: {
 }
 
 /** A queue its app alone holds, kept at its default retention. */
-export function queue(): "queue";
+export function queue(): _kernel.Distinct<"queue">;
 /**
  * A queue, which the backend owns where it states a name and every app that passes it sends to, and its app alone holds and receives otherwise.
  *
@@ -1004,7 +1032,7 @@ export function queue(options: {
     readonly database?: Request;
     /** How long finished and dead work is kept: 7 days unless stated. */
     readonly retention?: Duration;
-}): "queue" | {
+}): _kernel.Distinct<"queue"> | {
     readonly queue: Queue;
 };
 export function queue(name?: string | {
@@ -1017,7 +1045,7 @@ export function queue(name?: string | {
     readonly database?: Request;
     /** How long finished and dead work is kept: 7 days unless stated. */
     readonly retention?: Duration;
-} = {}): "queue" | {
+} = {}): _kernel.Distinct<"queue"> | {
     readonly queue: Queue;
 } {
     if (typeof name === "object") [name, options] = [undefined, name];
@@ -1045,7 +1073,7 @@ export function identity(options: {
     /** Path of the app's sign-in callback, which makes it a sign-in client, confidential on an app with a process and public with PKCE on a `files` app. */
     readonly callback?: string;
     /** Redirects of a native client, given a client of its own where it lists one: none unless stated. */
-    readonly native?: ReadonlyArray<string>;
+    readonly native?: ReadonlyArray<Redirect>;
 } = {}): {
     readonly identity: Identity;
 } {
@@ -1067,7 +1095,7 @@ export function route(target: Process & { readonly [_kernel.reference]: ProcessR
     /** Zone it answers under, where it is another than its environment's. */
     readonly zone?: Zone;
 } = {}): Route {
-    return _kernel.written({ ...options, target: _kernel.refer<ProcessReference | `container:${string}` | "identity">(target, { kinds: [["container", "id", []]], rows: true, builders: [[identity, "identity"]] }, "route", "target") });
+    return _kernel.written({ ...options, target: _kernel.refer<ProcessReference | `container:${string}` | "identity">(target, { kinds: ["container"], rows: true, builders: [[identity, "identity"]] }, "route", "target") });
 }
 
 /**
@@ -1077,7 +1105,7 @@ export function route(target: Process & { readonly [_kernel.reference]: ProcessR
  * @param values Text of each plain setting it sets, by the setting's key.
  */
 export function set(app: App, values: { readonly [key: string]: string }): Set {
-    return _kernel.written({ app: _kernel.refer<`app:${string}`>(app, { kinds: [["app", "id", []]] }, "set", "app"), values: values });
+    return _kernel.written({ app: _kernel.refer<`app:${string}`>(app, { kinds: ["app"] }, "set", "app"), values: values });
 }
 
 /** A plain value, with its default. */
@@ -1088,7 +1116,7 @@ export function setting(setting: string): {
 }
 
 /** A value never written in code. */
-export function secret(): "secret" {
+export function secret(): _kernel.Distinct<"secret"> {
     return _kernel.distinct("secret");
 }
 

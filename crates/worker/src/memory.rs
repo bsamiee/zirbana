@@ -1,15 +1,13 @@
-use core::iter;
 use core::num::NonZero;
 use core::ops::Bound;
 use core::time::Duration;
 use std::collections::BTreeMap;
 
-use jiff::{SignedDuration, Timestamp};
-use serde_json::value::RawValue;
+use jiff::{RoundMode, SignedDuration, Timestamp, TimestampRound, Unit};
+use serde_json::value::{RawValue, to_raw_value};
 
-use crate::decisions::{Cause, Leases, Lessor, Next, Step, next};
-use crate::error::WorkerError;
-use crate::messages::{Envelope, Message, Open, Outcome, Poll, Queue, Reason, Retry, Shutdown, Source, Time};
+use crate::decisions::{Cause, Next};
+use crate::messages::{Attempts, Envelope, Message, Time};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -26,28 +24,23 @@ struct Job {
 // --- [SERVICES] ------------------------------------------------------------------------
 
 #[derive(Debug)]
-pub struct Memory {
-    retry: Retry,
+pub(crate) struct Memory {
+    attempts: Attempts,
     issued: u64,
     jobs: BTreeMap<String, Job>,
     visible: BTreeMap<(Timestamp, u64), String>,
     keys: BTreeMap<String, String>,
-    leases: Leases,
     dead: BTreeMap<(Timestamp, u64), Envelope>,
 }
 
 impl Memory {
     // --- [OPEN]
 
-    pub fn new(open: &Open) -> Result<Self, WorkerError> {
-        let Open { source: Source::Queue(Queue::Memory), timeout, retry } = *open else { return Err(WorkerError::Opened { store: open.source.store() }) };
-        let (jobs, visible, keys, dead) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
-        Ok(Self { retry, issued: 0, jobs, visible, keys, leases: Leases::new(timeout.map(Time::get), Lessor::Core), dead })
-    }
+    pub(crate) const fn new(attempts: Attempts) -> Self { Self { attempts, issued: 0, jobs: BTreeMap::new(), visible: BTreeMap::new(), keys: BTreeMap::new(), dead: BTreeMap::new() } }
 
     // --- [WORK]
 
-    pub fn send(&mut self, message: Message, now: Timestamp) -> String {
+    pub(crate) fn send(&mut self, message: Message, now: Timestamp) -> String {
         let Message { payload, key, delay, headers } = message;
         if let Some(held) = key.as_ref().and_then(|key| self.keys.get(key)) {
             return held.clone();
@@ -58,67 +51,49 @@ impl Memory {
             self.keys.insert(key.clone(), id.clone());
         }
         self.visible.insert((visible(now, delay.map_or(Duration::ZERO, Time::get)), issued), id.clone());
-        let enqueued = Timestamp::UNIX_EPOCH + SignedDuration::from_micros(now.as_microsecond());
+        #[expect(clippy::expect_used, reason = "Truncation to a microsecond moves no instant past the range of a timestamp")]
+        let enqueued = now.round(TimestampRound::new().smallest(Unit::Microsecond).mode(RoundMode::Trunc)).expect("an instant truncated to its microsecond");
         self.jobs.insert(id.clone(), Job { issued, key, enqueued, headers, payload, read: 0 });
         id
     }
 
-    pub fn poll(&mut self, now: Timestamp, lease: bool) -> Option<Poll> {
-        if let Some(cancel) = self.leases.timed_out(now) {
-            return Some(cancel);
-        }
-        let released = match self.leases.stop(now) {
-            Step::Answer(answer) => return answer,
-            Step::Release { id, delivery } => {
-                self.leases.take(&id, &delivery);
-                Some(id)
-            }
-            Step::Lease => None,
-        };
-        let jobs = &self.jobs;
-        self.visible.extend(self.leases.lapsed(now).chain(released.clone()).filter_map(|id| Some(((now, jobs.get(&id)?.issued), id))));
-        if let Some(id) = released {
-            return Some(Poll::Cancel { id, reason: Reason::Shutdown });
-        }
-        if !lease {
-            return None;
-        }
+    pub(crate) fn fire(&mut self, due: Timestamp, now: Timestamp) -> String {
+        #[expect(clippy::expect_used, reason = "A timestamp serializes as JSON text for every value")]
+        let payload = to_raw_value(&due).expect("a timestamp written as JSON text");
+        self.send(Message { payload, key: None, delay: None, headers: BTreeMap::new() }, now)
+    }
+
+    pub(crate) fn lease(&mut self, now: Timestamp) -> Option<Envelope> {
         loop {
             let id = self.visible.first_entry().filter(|first| first.key().0 <= now)?.remove();
-            let Some(job) = self.jobs.get_mut(&id) else { continue };
-            let attempt = NonZero::<u32>::MIN.saturating_add(job.read);
-            job.read = attempt.get();
             self.issued += 1;
             let delivery = self.issued.to_string();
-            if attempt.get() > self.retry.attempts.get() {
+            #[expect(clippy::expect_used, reason = "An id grows visible only while its job waits, and a job ends only once its lease leaves it")]
+            let job = self.jobs.get_mut(&id).expect("a job for each visible id");
+            let attempt = NonZero::<u32>::MIN.saturating_add(job.read);
+            job.read = attempt.get();
+            if attempt.get() > self.attempts.get() {
                 self.ended(&id, delivery, attempt, Next::Dead(Cause::Attempts), now);
                 continue;
             }
             let Job { issued: _, key: _, enqueued, headers, payload, read: _ } = job;
-            let work = Envelope { id, delivery, attempt, enqueued: *enqueued, headers: headers.clone(), payload: payload.clone() };
-            self.leases.hand(work.id.clone(), work.delivery.clone(), attempt, now);
-            break Some(Poll::Work(work));
+            break Some(Envelope { id, delivery, attempt, enqueued: *enqueued, headers: headers.clone(), payload: payload.clone() });
         }
     }
 
-    pub fn complete(&mut self, id: &str, delivery: &str, outcome: Outcome, now: Timestamp) {
-        let Some(lease) = self.leases.take(id, delivery) else { return };
-        let decided = if self.leases.lapsed_by(&lease, now) { Next::Delayed(Duration::ZERO) } else { next(&self.retry, lease.attempt, outcome) };
-        self.ended(id, lease.delivery, lease.attempt, decided, now);
-    }
-
-    pub fn shutdown(&mut self, asked: Shutdown, now: Timestamp) { self.leases.shutdown(asked, now); }
-
-    fn ended(&mut self, id: &str, delivery: String, attempt: NonZero<u32>, decided: Next, now: Timestamp) {
+    pub(crate) fn ended(&mut self, id: &str, delivery: String, attempt: NonZero<u32>, decided: Next, now: Timestamp) {
         let cause = match decided {
             Next::Delayed(wait) => {
-                self.visible.extend(self.jobs.get(id).map(|job| ((visible(now, wait), job.issued), id.to_owned())));
+                #[expect(clippy::expect_used, reason = "A lease the core still holds names a job that waits")]
+                let job = self.jobs.get(id).expect("a job for each held lease");
+                self.visible.insert((visible(now, wait), job.issued), id.to_owned());
                 return;
             }
             Next::Removed => None,
             Next::Dead(cause) => Some(cause),
         };
-        let Some((id, Job { issued, key, enqueued, mut headers, payload, read: _ })) = self.jobs.remove_entry(id) else { return };
+        #[expect(clippy::expect_used, reason = "A lease the core still holds names a job that waits")]
+        let (id, Job { issued, key, enqueued, mut headers, payload, read: _ }) = self.jobs.remove_entry(id).expect("a job for each held lease");
         if let Some(key) = key {
             self.keys.remove(&key);
         }
@@ -131,12 +106,9 @@ impl Memory {
 
     // --- [READ]
 
-    pub(crate) fn due(&self, now: Timestamp) -> Option<Duration> {
-        let first = self.visible.first_key_value().map(|((at, _), _)| at.duration_since(now)).filter(SignedDuration::is_positive).map(SignedDuration::unsigned_abs);
-        iter::chain(self.leases.due(now), first).min()
-    }
+    pub(crate) fn ready(&self, now: Timestamp) -> Option<Duration> { self.visible.first_key_value().map(|((at, _), _)| at.duration_since(now).max(SignedDuration::ZERO).unsigned_abs()) }
 
-    pub fn dead(&self, now: Timestamp) -> impl Iterator<Item = &Envelope> { self.dead.range((Bound::Excluded(expired(now)), Bound::Unbounded)).map(|(_, envelope)| envelope) }
+    pub(crate) fn dead(&self, now: Timestamp) -> impl Iterator<Item = &Envelope> { self.dead.range((Bound::Excluded(expired(now)), Bound::Unbounded)).map(|(_, envelope)| envelope) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

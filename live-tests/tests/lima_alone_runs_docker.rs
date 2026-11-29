@@ -23,9 +23,9 @@ use zirbana_drivers::docker::{Docker, reached};
 use zirbana_drivers::{DriverError, locked};
 use zirbana_planner::docker::access::RELEASE;
 use zirbana_planner::docker::guest::{Guest, NAME, file, guest};
-use zirbana_planner::folder::{Own, kept};
-use zirbana_planner::supervisor::{Status, files, prefixed, status};
-use zirbana_types::{Name, Os, Scope, Size};
+use zirbana_planner::folder::{self, Own, kept};
+use zirbana_planner::supervisor::{Status, files, prefixed, shown};
+use zirbana_types::{Name, Os, Size};
 
 use crate::support::{awaited, daemon};
 
@@ -100,7 +100,7 @@ struct Agent {
 impl Agent {
     fn new(home: &Home) -> io::Result<Self> {
         let label = format!("zirbana.{GUEST}.local.lima");
-        fs_err::create_dir_all(kept(Scope::User, home.0.path(), Own::Log { name: &label }).parent().unwrap_or_else(|| home.0.path()))?;
+        fs_err::create_dir_all(kept(folder::Home::User(home.0.path()), Own::Log { name: &label }).parent().unwrap_or_else(|| home.0.path()))?;
         let domain = format!("gui/{}", printed(Command::new("id").arg("-u"))?.trim_end());
         let file = home.0.path().join(format!("{label}.plist"));
         Ok(Self { domain, label, file })
@@ -114,14 +114,15 @@ impl Agent {
         let daemon = daemon(Os::Macos, GUEST, &json!([{ "id": "daemon:lima", "command": command, "env": variables, "scope": "user", "keep": keep }]))?;
         let prefix = prefixed(&Name::try_new(GUEST).map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?);
         let rendered = files(Os::Macos, &prefix, &daemon, home.0.path()).map_err(io::Error::other)?;
-        fs_err::write(&self.file, rendered.into_values().next().ok_or(ErrorKind::NotFound)?)?;
+        fs_err::write(&self.file, rendered.into_values().next().ok_or(ErrorKind::NotFound)?.bytes)?;
         printed(Command::new("launchctl").args([OsStr::new("bootstrap"), OsStr::new(&self.domain), self.file.as_os_str()])).map(drop)
     }
 
     fn supervised(&self) -> io::Result<Status> {
         let printed = Command::new("launchctl").args(["list", &self.label]).stdin(Stdio::null()).output()?;
         let exit = printed.status.code().ok_or_else(|| io::Error::other(format!("`launchctl list {}` ended by a signal", self.label)))?;
-        status(Os::Macos, &self.label, exit, str::from_utf8(&printed.stdout).map_err(io::Error::other)?).map_err(io::Error::other)
+        let listed = str::from_utf8(&printed.stdout).map_err(io::Error::other)?;
+        Ok(shown(Os::Macos, &self.label, exit.cast_unsigned(), listed).map_err(io::Error::other)?.status)
     }
 
     fn booted_out(&self) -> io::Result<()> { printed(Command::new("launchctl").args(["bootout", &self.job()])).map(drop) }
@@ -208,7 +209,7 @@ fn two_engine_starts_at_once_take_the_engine_s_lock_in_turn_and_leave_one_guest_
     let (runtime, home, began, script) = begun()?;
     let (path, written, sizes) = (OsStr::new(PATH), engine_file(&script), sized());
     let start = async || {
-        let lock = locked(kept(Scope::User, home.0.path(), Own::GuestLock)).await?;
+        let lock = locked(kept(folder::Home::User(home.0.path()), Own::GuestLock), fs_err::File::lock).await?;
         let entered = Instant::now();
         let needed = guest(&sizes, home.0.path(), observed(home.0.path(), path).await?.as_deref(), true)?;
         if let Some(changing) = &needed {

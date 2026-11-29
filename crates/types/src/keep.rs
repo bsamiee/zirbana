@@ -1,23 +1,41 @@
+use core::cmp::Ordering;
 use core::fmt;
 use core::num::{NonZero, TryFromIntError};
 use core::str::FromStr;
+use std::borrow::Cow;
 
-use http::uri::PathAndQuery;
+use http::uri::{InvalidUri, PathAndQuery};
 use nonempty_collections::NEVec;
-use nutype::nutype;
-use schemars::JsonSchema;
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, Error as _, MapAccess, Unexpected, Visitor};
-use serde::ser::SerializeMap as _;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_with::de::DeserializeAsWrap;
-use serde_with::{DeserializeFromStr, SerializeDisplay, serde_as};
+use serde_with::{DeserializeFromStr, DisplayFromStr, SerializeDisplay, serde_as};
 
 use crate::{Duration, ExternallyTagged, Refusal, Role, Rule, Tagged, Text, read};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 pub type Command = NEVec<String>;
+
+pub trait Port: Copy + Into<Option<NonZero<u16>>> {
+    const RULE: Rule;
+
+    fn stated(port: Option<NonZero<u16>>) -> Option<Self>;
+}
+
+impl Port for Option<NonZero<u16>> {
+    const RULE: Rule = Rule::Http;
+
+    fn stated(port: Option<NonZero<u16>>) -> Option<Self> { Some(port) }
+}
+
+impl Port for NonZero<u16> {
+    const RULE: Rule = Rule::HttpPort;
+
+    fn stated(port: Option<NonZero<u16>>) -> Option<Self> { port }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
 #[schemars(description = "When a kept thing starts.")]
@@ -70,13 +88,15 @@ pub enum Renew {
 
 // --- [MODELS] --------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, JsonSchema, strum::EnumString, strum::AsRefStr)]
 #[schemars(description = "How many starts a supervisor tries: a count, or no limit.")]
 #[schemars(rename_all = "lowercase")]
+#[strum(serialize_all = "lowercase")]
 pub enum Attempts {
     #[schemars(description = "No limit.")]
     Unlimited,
     #[schemars(untagged)]
+    #[strum(disabled)]
     Count(NonZero<u32>),
 }
 
@@ -88,14 +108,11 @@ impl<'de> Deserialize<'de> for Attempts {
         impl Visitor<'_> for Counted {
             type Value = Attempts;
 
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { formatter.write_str("`unlimited`, or a count above zero") }
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { write!(formatter, "`{}`, or a count above zero", Attempts::Unlimited.as_ref()) }
 
             fn visit_str<E>(self, v: &str) -> Result<Attempts, E>
             where E: de::Error {
-                match v {
-                    "unlimited" => Ok(Attempts::Unlimited),
-                    word => Err(E::invalid_value(Unexpected::Str(word), &self)),
-                }
+                v.parse().map_err(|strum::ParseError::VariantNotFound| E::invalid_value(Unexpected::Str(v), &self))
             }
 
             fn visit_u64<E>(self, v: u64) -> Result<Attempts, E>
@@ -111,28 +128,57 @@ impl<'de> Deserialize<'de> for Attempts {
     }
 }
 
-#[nutype(validate(with = routed, error = Refusal), derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, FromStr), derive_unchecked(DeserializeFromStr))]
-pub struct HttpPath(String);
+#[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, derive_more::Display)]
+pub struct HttpPath(PathAndQuery);
 
-fn routed(path: &str) -> Result<(), Refusal> {
-    let whole = || PathAndQuery::from_str(path).is_ok_and(|target| target.as_str() == path);
-    (path.starts_with('/') && !path.chars().any(|character| character.is_whitespace() || character.is_control()) && whole()).ok_or_else(|| Refusal::Value { rule: Rule::Path, found: path.to_owned() })
+impl HttpPath {
+    #[must_use]
+    pub const fn from_static(path: &'static str) -> Self {
+        assert!(matches!(path.as_bytes(), [b'/', ..]), "a path from `/`");
+        Self(PathAndQuery::from_static(path))
+    }
+}
+
+impl FromStr for HttpPath {
+    type Err = Refusal;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let spoken = s.starts_with('/') && !s.chars().any(|character| character.is_whitespace() || character.is_control());
+        match PathAndQuery::from_str(s) {
+            Ok(target) if spoken && target.as_str() == s => Ok(Self(target)),
+            Ok(_) | Err(InvalidUri { .. }) => Err(Refusal::Value { rule: Rule::Path, found: s.to_owned() }),
+        }
+    }
+}
+
+impl AsRef<str> for HttpPath {
+    fn as_ref(&self) -> &str { self.0.as_str() }
+}
+
+impl PartialOrd for HttpPath {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) }
+}
+
+impl Ord for HttpPath {
+    fn cmp(&self, other: &Self) -> Ordering { self.0.as_str().cmp(other.0.as_str()) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, JsonSchema)]
 #[schemars(description = "Where an HTTP probe asks, written as a path with an optional port before it: `'/health'`, `':9100/metrics'`.")]
-#[schemars(with = "String")]
-pub struct Http {
-    pub port: Option<NonZero<u16>>,
+#[schemars(with = "String", rename = "Http")]
+pub struct Http<P = Option<NonZero<u16>>> {
+    pub port: P,
     pub path: HttpPath,
 }
 
-impl FromStr for Http {
+impl<P> FromStr for Http<P>
+where P: Port
+{
     type Err = Refusal;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let refused = || Refusal::Value { rule: Rule::Http, found: s.to_owned() };
-        let (head, path) = s.split_at(s.find('/').unwrap_or(s.len()));
+        let refused = || Refusal::Value { rule: P::RULE, found: s.to_owned() };
+        let (head, path) = s.split_at(s.find('/').ok_or_else(refused)?);
         let port = match head.strip_prefix(':') {
             None if head.is_empty() => None,
             Some(digits)
@@ -141,67 +187,41 @@ impl FromStr for Http {
                 Some(port),
             None | Some(_) => return Err(refused()),
         };
-        match HttpPath::try_new(path) {
-            Ok(path) => Ok(Self { port, path }),
-            Err(_) => Err(refused()),
-        }
+        Ok(Self { port: P::stated(port).ok_or_else(refused)?, path: path.parse()? })
     }
 }
 
-impl fmt::Display for Http {
+impl<P> fmt::Display for Http<P>
+where P: Port
+{
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { port, path } = self;
-        port.iter().try_for_each(|port| write!(f, ":{port}"))?;
-        f.write_str(path.as_ref())
+        Into::<Option<NonZero<u16>>>::into(*port).iter().try_for_each(|port| write!(f, ":{port}"))?;
+        write!(f, "{path}")
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, JsonSchema)]
-#[schemars(description = "Ready once an HTTP request answers.")]
-#[schemars(deny_unknown_fields)]
-pub struct HttpProbe {
-    #[schemars(description = "Where the request goes.")]
-    pub http: Http,
-    #[schemars(description = "How long a start may take to answer: 60 seconds unless stated.")]
-    #[schemars(default = "Ready::within")]
-    pub within: Duration = Ready::within(),
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase", bound = "Http<P>: Serialize")]
+pub enum Probe<P = Option<NonZero<u16>>> {
+    Http(Http<P>),
+    Tcp(NonZero<u16>),
+    Exec(Command),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, JsonSchema)]
-#[schemars(description = "Ready once a port accepts a connection.")]
-#[schemars(deny_unknown_fields)]
-pub struct TcpProbe {
-    #[schemars(description = "Port that accepts.")]
-    pub tcp: NonZero<u16>,
-    #[schemars(description = "How long a start may take to accept: 60 seconds unless stated.")]
-    #[schemars(default = "Ready::within")]
-    pub within: Duration = Ready::within(),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, JsonSchema)]
-#[schemars(description = "Ready once a command exits with success.")]
-#[schemars(deny_unknown_fields)]
-pub struct ExecProbe {
-    #[schemars(description = "Command that succeeds.")]
-    #[schemars(with = "Vec<String>", length(min = 1))]
-    pub exec: Command,
-    #[schemars(description = "How long a start may take to succeed: 60 seconds unless stated.")]
-    #[schemars(default = "Ready::within")]
-    pub within: Duration = Ready::within(),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, JsonSchema)]
-#[schemars(description = "When a started thing counts as ready: on the word of systemd's notify protocol, or once a probe answers.")]
-#[schemars(rename_all = "lowercase")]
-pub enum Ready {
-    #[schemars(description = "The program tells systemd itself.")]
+#[serde_as]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase", bound = "Probe<P>: Serialize")]
+#[expect(unevaluated_default_field_value, reason = "The default names no type parameter, so every instance evaluates it alike")]
+pub enum Ready<P = Option<NonZero<u16>>> {
     Notify,
-    #[schemars(untagged)]
-    Http(HttpProbe),
-    #[schemars(untagged)]
-    Tcp(TcpProbe),
-    #[schemars(untagged)]
-    Exec(ExecProbe),
+    #[serde(untagged)]
+    Probe {
+        #[serde(flatten)]
+        probe: Probe<P>,
+        #[serde_as(as = "DisplayFromStr")]
+        within: Duration = Ready::within(),
+    },
 }
 
 impl Ready {
@@ -209,7 +229,9 @@ impl Ready {
     pub const fn within() -> Duration { Duration::from_secs(const { NonZero::new(60).unwrap() }) }
 }
 
-impl FromStr for Ready {
+impl<P> FromStr for Ready<P>
+where P: Port
+{
     type Err = serde_path_to_error::Error<serde_json::Error>;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
@@ -218,41 +240,33 @@ impl FromStr for Ready {
     }
 }
 
-impl Serialize for Ready {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where S: Serializer {
-        fn probed<S, V>(serializer: S, key: &'static str, value: &V, within: &Duration) -> Result<S::Ok, S::Error>
-        where
-            S: Serializer,
-            V: Serialize,
-        {
-            let mut map = serializer.serialize_map(Some(2))?;
-            map.serialize_entry(key, value)?;
-            map.serialize_entry("within", &format_args!("{within}"))?;
-            map.end()
-        }
-        match self {
-            Self::Notify => serializer.serialize_str("notify"),
-            Self::Http(HttpProbe { http, within }) => probed(serializer, "http", http, within),
-            Self::Tcp(TcpProbe { tcp, within }) => probed(serializer, "tcp", tcp, within),
-            Self::Exec(ExecProbe { exec, within }) => probed(serializer, "exec", exec, within),
-        }
+impl JsonSchema for Ready {
+    fn schema_name() -> Cow<'static, str> { "Ready".into() }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let mut within = generator.subschema_for::<Duration>();
+        within.insert("description".to_owned(), "How long a start may take to pass its probe: 60 seconds unless stated.".into());
+        let probe = |key: &str, description: &str, mut asked: Schema, field: &str| {
+            asked.insert("description".to_owned(), field.into());
+            json_schema!({ "description": description, "type": "object", "properties": { key: asked, "within": within }, "additionalProperties": false, "required": [key] })
+        };
+        let (http, tcp) = (generator.subschema_for::<Http>(), generator.subschema_for::<NonZero<u16>>());
+        let exec = json_schema!({ "type": "array", "items": { "type": "string" }, "minItems": 1 });
+        json_schema!({
+            "description": "When a started thing counts as ready: on the word of systemd's notify protocol, or once a probe answers.",
+            "anyOf": [
+                { "description": "The program tells systemd itself.", "type": "string", "const": "notify" },
+                probe("http", "Ready once an HTTP request answers.", http, "Where the request goes."),
+                probe("tcp", "Ready once a port accepts a connection.", tcp, "Port that accepts."),
+                probe("exec", "Ready once a command exits with success.", exec, "Command that succeeds."),
+            ],
+        })
     }
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct Probe {
-    #[serde(deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize")]
-    http: Option<Http>,
-    #[serde(deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize")]
-    tcp: Option<NonZero<u16>>,
-    #[serde(deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize")]
-    exec: Option<DeserializeAsWrap<Command, Text>>,
-    within: Duration = Ready::within(),
-}
-
-impl<'de> Tagged<'de> for Ready {
+impl<'de, P> Tagged<'de> for Ready<P>
+where P: Port
+{
     const EXPECTED: &'static str = "`notify`, or one probe of `http`, `tcp`, or `exec` beside an optional `within`";
 
     fn word<E>(word: &str) -> Result<Self, E>
@@ -262,12 +276,26 @@ impl<'de> Tagged<'de> for Ready {
 
     fn entries<A>(map: A) -> Result<Self, A::Error>
     where A: MapAccess<'de> {
-        match Probe::deserialize(MapAccessDeserializer::new(map))? {
-            Probe { http: Some(http), tcp: None, exec: None, within } => Ok(Self::Http(HttpProbe { http, within })),
-            Probe { http: None, tcp: Some(tcp), exec: None, within } => Ok(Self::Tcp(TcpProbe { tcp, within })),
-            Probe { http: None, tcp: None, exec: Some(exec), within } => Ok(Self::Exec(ExecProbe { exec: exec.into_inner(), within })),
-            Probe { http: _, tcp: _, exec: _, within: _ } => Err(A::Error::invalid_value(Unexpected::Map, &Self::EXPECTED)),
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields, bound = "Http<P>: Deserialize<'de>")]
+        struct Stated<P> {
+            #[serde(default, deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize")]
+            http: Option<Http<P>>,
+            #[serde(default, deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize")]
+            tcp: Option<NonZero<u16>>,
+            #[serde(default, deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize")]
+            exec: Option<DeserializeAsWrap<Command, Text>>,
+            #[serde(default = "Ready::within")]
+            within: Duration,
         }
+        let Stated { http, tcp, exec, within } = Stated::<P>::deserialize(MapAccessDeserializer::new(map))?;
+        let probe = match (http, tcp, exec) {
+            (Some(http), None, None) => Probe::Http(http),
+            (None, Some(tcp), None) => Probe::Tcp(tcp),
+            (None, None, Some(exec)) => Probe::Exec(exec.into_inner()),
+            (_, _, _) => return Err(A::Error::invalid_value(Unexpected::Map, &Self::EXPECTED)),
+        };
+        Ok(Self::Probe { probe, within })
     }
 }
 
@@ -291,9 +319,10 @@ impl Stop {
 #[schemars(description = "How a daemon or a container is kept: when it starts and starts again, how many starts its supervisor tries, when it counts \
     as ready, and how it stops.")]
 #[serde(default, deny_unknown_fields)]
-#[schemars(rename = "Keep", bound = "S: JsonSchema + Default, R: JsonSchema + Default")]
+#[serde(bound(deserialize = "S: Deserialize<'de>, R: Deserialize<'de>, Keep<S, R, P>: Default, Ready<P>: Tagged<'de>"))]
+#[schemars(rename = "Keep", bound = "S: JsonSchema + Default, R: JsonSchema + Default, P: Default, Ready<P>: JsonSchema")]
 #[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, so every instance evaluates it alike")]
-pub struct Keep<S = Option<Start>, R = Option<Restart>> {
+pub struct Keep<S = Option<Start>, R = Option<Restart>, P = Option<NonZero<u16>>> {
     #[schemars(description = "When it starts: at login under user scope and at boot under system scope for a daemon, at boot for a stable or \
         expiring container, and at a stated act alone for an ephemeral one, unless stated.")]
     pub start: S,
@@ -303,23 +332,22 @@ pub struct Keep<S = Option<Start>, R = Option<Restart>> {
     #[schemars(description = "How many starts its supervisor tries: no limit unless stated.")]
     pub attempts: Attempts = Attempts::Unlimited,
     #[schemars(description = "When a started thing counts as ready, where none makes it ready once started.")]
-    #[serde_as(deserialize_as = "Option<ExternallyTagged<Ready>>")]
-    pub ready: Option<Ready> = None,
+    #[serde_as(deserialize_as = "Option<ExternallyTagged<Ready<P>>>")]
+    pub ready: Option<Ready<P>> = None,
     #[schemars(description = "How it is stopped.")]
     pub stop: Stop = Stop { .. },
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema, derive_more::Display)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema, strum::EnumDiscriminants)]
 #[schemars(description = "When a container stops existing.")]
 #[serde(rename_all = "lowercase", deny_unknown_fields)]
-#[display(rename_all = "lowercase")]
+#[strum_discriminants(derive(Deserialize, derive_more::Display), serde(rename_all = "lowercase"), display(rename_all = "lowercase"))]
 pub enum Lifetime {
     #[schemars(description = "Removed when it stops, or when its session's last connection closes.")]
     #[schemars(transform = Role::Builder { name: "ephemeral", module: "zirbana", positional: vec![] })]
     Ephemeral,
     #[schemars(description = "Removed once a time passes, which a stated condition renews.")]
     #[schemars(transform = Role::Builder { name: "expiring", module: "zirbana", positional: vec!["time"] })]
-    #[display("{}", Self::EXPIRING)]
     Expiring {
         #[schemars(description = "Time until it is removed.")]
         time: Duration,
@@ -330,8 +358,4 @@ pub enum Lifetime {
     #[schemars(transform = Role::Builder { name: "stable", module: "zirbana", positional: vec![] })]
     #[default]
     Stable,
-}
-
-impl Lifetime {
-    pub const EXPIRING: &'static str = "expiring";
 }

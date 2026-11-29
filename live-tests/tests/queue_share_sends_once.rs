@@ -15,13 +15,13 @@ use secrecy::ExposeSecret as _;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use sqlx::{Connection as _, PgConnection, PgPool};
 use tokio::process::Command;
-use zirbana_catalog::{Machine, Member, machine, secrets};
+use zirbana_catalog::{Machine, Member, Use, form};
 use zirbana_drivers::DriverError;
 use zirbana_drivers::docker::{Docker, changed, daemon, observed, reached};
-use zirbana_drivers::share::{Steps, carried, planned};
+use zirbana_drivers::share::{Procedure, Steps, carried, planned};
 use zirbana_executor::applied;
 use zirbana_planner::PlanError;
-use zirbana_planner::docker::{Project, network, part, project, published};
+use zirbana_planner::docker::{Formed, Observed, Project, network, parts, project, published};
 use zirbana_planner::share::{Row, Step, Wanted, mover, senders, worked};
 use zirbana_resolver::{Instance, Resources, Share, ShareKind, resolved, spelled};
 use zirbana_store::{Holds, Part, Record, StoreError, drawn, ported, shared, updated};
@@ -32,6 +32,8 @@ use zirbana_worker::{Disposition, transfer};
 enum Unstarted {
     #[error("drivers failed: {0:?}")]
     Drivers(NEVec<DriverError>),
+    #[error("planning failed: {0:?}")]
+    Plans(NEVec<PlanError>),
     #[error("refused: {0:?}")]
     Refused(NEVec<Refusal>),
     #[error(transparent)]
@@ -58,6 +60,10 @@ impl From<NEVec<DriverError>> for Unstarted {
     fn from(value: NEVec<DriverError>) -> Self { Self::Drivers(value) }
 }
 
+impl From<NEVec<PlanError>> for Unstarted {
+    fn from(value: NEVec<PlanError>) -> Self { Self::Plans(value) }
+}
+
 async fn cleared(docker: &Docker, backend: &Name) -> Result<(), Unstarted> {
     fn gone<T>(call: Result<T, bollard::errors::Error>) -> Result<(), bollard::errors::Error> {
         match call {
@@ -65,13 +71,14 @@ async fn cleared(docker: &Docker, backend: &Name) -> Result<(), Unstarted> {
             Err(error) => Err(error),
         }
     }
-    let (held, networks, listed, volumes) = observed(docker, backend, NonZero::<usize>::MIN).await?;
+    let project = project(backend, &Name::try_new("local").map_err(io::Error::other)?);
+    let Observed { containers: held, networks, listed, volumes } = observed(docker, &project, NonZero::<usize>::MIN).await?;
     let forced = || Some(RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() });
     let named = held.iter().filter_map(|container| container.name.clone()).chain(listed.into_iter().flat_map(|listed| listed.names.into_iter().flatten()));
     for name in named {
         gone(docker.remove_container(name.trim_start_matches('/'), forced()).await)?;
     }
-    let project = network(&project(backend)).name;
+    let project = network(&project).name;
     for name in networks.iter().filter_map(|bridge| bridge.name.as_deref()).filter(|name| *name == project) {
         gone(docker.remove_network(name).await)?;
     }
@@ -89,6 +96,7 @@ struct Database {
 
 struct Started {
     docker: Docker,
+    project: Project,
     backend: Name,
     record: Record,
     _store: tempfile::TempDir,
@@ -110,7 +118,7 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
                 let spelling = spelled(&share.owner, Category::RelationalDatabase);
                 Some(Database { share, spelling, rows })
             }
-            ShareKind::Bucket | ShareKind::Prefix | ShareKind::Project => None,
+            ShareKind::Bucket { lock: _ } | ShareKind::Prefix | ShareKind::Project => None,
         });
         Ok(databases.collect())
     }
@@ -122,25 +130,26 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
         let (docker, store) = (reached(Path::new(socket))?, tempfile::Builder::new().prefix("zirbana-trial-front-06-s9-").tempdir()?);
         let (backend, instance, (category, member)) = (Name::try_new(backend)?, Name::try_new("postgres")?, (Category::RelationalDatabase, Member::Postgres));
         cleared(&docker, &backend).await?;
-        let (held, networks, listed, volumes) = observed(&docker, &backend, CHANGES).await?;
-        let (names, publishing) = (volumes.iter().map(|volume| volume.name.clone()).collect::<BTreeSet<_>>(), published(&held));
-        let read = secrets(category, member).ok_or_else(|| io::Error::other("the catalog gives PostgreSQL no machine form"))?;
+        let project = project(&backend, &Name::try_new("local").map_err(io::Error::other)?);
+        let seen = observed(&docker, &project, CHANGES).await?;
+        let (names, publishing) = (seen.volumes.iter().map(|volume| volume.name.clone()).collect::<BTreeSet<_>>(), published(&seen.containers));
+        let stated = form(category, member).ok_or_else(|| io::Error::other("the catalog gives PostgreSQL no machine form"))?;
         let (owned, volume) = (instance.clone(), format!("zirbana.{backend}.local.{instance}"));
-        let record = updated(store.path(), &backend, move |record| {
-            let drawn = drawn(record, &[Part { instance: owned.clone(), volume: &volume, secrets: read }], &names, UnwrapErr(SysRng)).map_err(StoreError::Lost)?;
+        let (record, ()) = updated(store.path(), &backend, move |record| {
+            let drawn = drawn(record, &[Part { instance: owned.clone(), volume: Some(volume.as_str()), secrets: stated.secrets() }], &names, UnwrapErr(SysRng)).map_err(StoreError::Lost)?;
             let secrets = drawn.instances.get(&owned).map(|drew| &drew.secrets).ok_or_else(|| io::Error::other("the store drew no record of the instance"))?;
-            let Machine { units } = machine(category, member, &owned, secrets).ok_or_else(|| io::Error::other("the store drew no secret the member reads"))?;
+            let Machine { units } = stated.machine(&owned, Use::Deployed, secrets).map_err(|missing| io::Error::other(format!("the store drew no secret the member reads: {missing:?}")))?;
             let ports = units.iter().map(|unit| (&owned, unit.port)).collect::<Vec<_>>();
             let asked = asks.iter().map(|spelling| (spelling.as_str(), Holds::Login));
-            Ok(shared(&ported(&drawn, ports, &publishing, &BTreeSet::new())?.0, &owned, asked, UnwrapErr(SysRng)))
+            Ok((shared(&ported(&drawn, ports, &publishing, &BTreeSet::new())?.0, &owned, asked, UnwrapErr(SysRng)), ()))
         })
         .await?;
         let kept = record.instances.get(&instance).ok_or_else(|| io::Error::other("the store kept no record of the instance"))?;
-        let formed = machine(category, member, &instance, &kept.secrets).ok_or_else(|| io::Error::other("the store kept no secret the member reads"))?;
-        let part = part(&Project { name: &project(&backend), session: &project(&backend) }, &instance, member, formed, &kept.ports, &[], &daemon(&docker).await?)?;
-        let steps = zirbana_planner::docker::planned(&project(&backend), &[], slice::from_ref(&part), &held, &networks, &listed, &volumes)?;
+        let formed = stated.machine(&instance, Use::Deployed, &kept.secrets).map_err(|missing| io::Error::other(format!("the store kept no secret the member reads: {missing:?}")))?;
+        let part = parts(&project, vec![Formed { instance: instance.clone(), category: category, member, machine: formed, ports: &kept.ports }], &[], &daemon(&docker).await?)?.into_iter().next().ok_or_else(|| io::Error::other("`parts` gave no machine of the one part"))?;
+        let steps = zirbana_planner::docker::planned(&project, &[], slice::from_ref(&part), &seen)?;
         Box::pin(applied(async |change| Box::pin(changed(&docker, change)).await, CHANGES, steps)).await?;
-        Ok(Started { docker, backend, record, _store: store })
+        Ok(Started { docker, project, backend, record, _store: store })
     }
     async fn login(record: &Record, role: &str, database: &str) -> Result<PgConnection, Unstarted> { Ok(PgConnection::connect_with(&options(record, role, database)?).await?) }
     async fn pool(record: &Record, role: &str, database: &str) -> Result<PgPool, Unstarted> { Ok(PgPoolOptions::new().max_connections(1).connect_with(options(record, role, database)?).await?) }
@@ -176,11 +185,11 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
         let none = BTreeSet::new();
         let wanted = databases
             .iter()
-            .map(|database| Wanted { owner: &database.share.owner, spelling: &database.spelling, extensions: &none, folder: None, replicas: 1, work: &database.rows })
+            .map(|database| Wanted { owner: &database.share.owner, spelling: &database.spelling, extensions: &none, folder: None, replicas: 1, work: &database.rows, lock: false })
             .collect::<Vec<_>>();
-        let first = planned(Member::Postgres, &instance, held, &wanted).await?;
-        carried(&instance, held, &first).await?;
-        let second = planned(Member::Postgres, &instance, held, &wanted).await?;
+        let first = planned(&Procedure::Postgres, &case.docker, &case.project, &instance, held, &wanted, NonZero::<usize>::MIN).await?;
+        carried(&case.docker, &case.project, &instance, held, &first).await?;
+        let second = planned(&Procedure::Postgres, &case.docker, &case.project, &instance, held, &wanted, NonZero::<usize>::MIN).await?;
         let mut api = login(&case.record, "api_db", "api_db").await?;
         sqlx::raw_sql("CREATE TABLE upload (id int)").execute(&mut api).await?;
         let mut together = api.begin().await?;
@@ -203,9 +212,9 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
         let again = transfer(&source, &home).await?;
         sqlx::raw_sql("UPDATE zirbana.outbox SET acked_at = NULL, accepted = NULL").execute(&source).await?;
         let retaken = transfer(&source, &home).await?;
-        let logged = zirbana_worker::log(&log, "api_events").await?;
+        let logged = zirbana_worker::append(&log, "api_events").await?;
         let mut media = login(&case.record, "media_inbox", "media_inbox").await?;
-        let lease = "SELECT message FROM zirbana.lease('uploads', 5, '30 seconds')";
+        let lease = "SELECT message::text FROM zirbana.lease('uploads', 5, '30 seconds', 'attempts', 1)";
         let mut messages = Vec::new();
         while let Some(message) = sqlx::query_scalar::<_, String>(lease).fetch_optional(&mut media).await? {
             messages.push(message);
@@ -216,7 +225,7 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
         let entries = sqlx::query_scalar::<_, String>("SELECT payload::text FROM zirbana.log").fetch_all(&mut events).await?;
         events.close().await?;
         let mut admin = login(&case.record, "api_db", "api_db").await?;
-        let rows = sqlx::query_as::<_, (String, bool, bool, Option<String>)>("SELECT name, home, stream, receiver FROM zirbana.queue ORDER BY name").fetch_all(&mut admin).await?;
+        let rows = sqlx::query_as::<_, (String, bool, bool, Option<String>)>("SELECT name, receiver IS NULL, stream, receiver FROM zirbana.queue ORDER BY name").fetch_all(&mut admin).await?;
         admin.close().await?;
         for pool in [source, home, log] {
             pool.close().await;
@@ -243,10 +252,11 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
                 | Step::Grant { database: _, structured: _ }
                 | Step::Bound { database: _, bound: _ }
                 | Step::CreateExtension { database: _, name: _ }
+                | Step::Limits { file: _ }
                 | Step::Apply { database: _, files: _, hash: _ } => false,
             })
             .count(),
-        Steps::Users(_) | Steps::Buckets(_) => usize::MAX,
+        Steps::Users(_) | Steps::Buckets(_) | Steps::Routers(_) => usize::MAX,
     };
     assert_eq!((steps(&first), second), (3 + 4 + 3 + 1, Steps::Databases(Vec::new())), "the work schema planned whole, and a second plan takes nothing");
     assert_eq!(notified, (None, Some("42501".to_owned()), Some("42501".to_owned())), "a sender's role calls `send` and reaches no table and no other function, not even a pure one");

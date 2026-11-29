@@ -1,15 +1,18 @@
 use core::num::NonZero;
+use core::ops::Deref;
 use core::str::FromStr;
 use core::{fmt, iter};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
+use nutype::nutype;
 use oci_spec::distribution::{ParseError, Reference};
 use schemars::JsonSchema;
 use serde::de::{Error as _, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_with::de::DeserializeAsWrap;
 use serde_with::{DeserializeAs, DeserializeFromStr, MapPreventDuplicates, SetPreventDuplicates, serde_as};
-use zirbana_types::{Command, Id, Keep, Kind, Lifetime, Refusal, Role, Rule, Scope, Size, Text, VariableName};
+use zirbana_types::{Command, ContainerVariable, FILE_NAME_LENGTH, Id, Keep, Kind, Lifetime, PATH_LENGTH, Refusal, Role, Rule, Scope, Size, Text, VariableName};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -67,9 +70,9 @@ pub struct Container<K = Keep, O = (), I = Reference> {
     #[serde_as(deserialize_as = "Option<Text>")]
     pub command: Option<Command> = None,
     #[schemars(description = "Each variable its image reads, with its value.")]
-    #[serde_as(deserialize_as = "MapPreventDuplicates<Variable, Text>")]
+    #[serde_as(deserialize_as = "MapPreventDuplicates<_, Text>")]
     #[serde(default)]
-    pub env: BTreeMap<String, String> = BTreeMap::new(),
+    pub env: BTreeMap<ContainerVariable, String> = BTreeMap::new(),
     #[schemars(description = "When it stops existing: stable unless stated.")]
     #[serde(default)]
     pub lifetime: Lifetime = Lifetime::Stable,
@@ -78,24 +81,13 @@ pub struct Container<K = Keep, O = (), I = Reference> {
     pub keep: K,
     #[schemars(description = "Port it listens on, which a route to it and a `ready` probe naming no port reach.")]
     pub port: Option<NonZero<u16>> = None,
-    #[schemars(description = "Its output, which Docker writes and rotates.")]
+    #[schemars(description = "Its output, which Docker's `json-file` driver writes and rotates.")]
     #[serde(default)]
-    pub logs: ContainerLogs = ContainerLogs { .. },
+    pub logs: Logs = Logs { .. },
     #[schemars(description = "Machine it runs on, which the resolver decides.")]
     #[serde(skip)]
     #[schemars(skip)]
     pub on: O,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
-#[schemars(description = "Output of a container, which Docker's `json-file` driver writes to files it rotates.")]
-#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
-#[expect(clippy::struct_field_names, reason = "Each field is the key of the `json-file` option it sets, `max-size` and `max-file`, as the daemon's `Logs` names its size")]
-pub struct ContainerLogs {
-    #[schemars(description = "Size at which a file rotates: 50 MB unless stated.")]
-    pub max_size: Size = Logs::SIZE,
-    #[schemars(description = "Files Docker keeps, the one it writes among them: 5 unless stated.")]
-    pub max_files: NonZero<u32> = NonZero::new(5).unwrap(),
 }
 
 #[serde_as]
@@ -124,6 +116,7 @@ pub struct Daemon<K = Keep, S = Option<Scope>, O = ()> {
     #[serde(default)]
     pub env: BTreeMap<VariableName, String> = BTreeMap::new(),
     #[schemars(description = "Folder it runs in: its scope's engine folder unless stated.")]
+    #[serde_as(deserialize_as = "Option<Text>")]
     pub cwd: Option<WorkingDirectory> = None,
     #[schemars(description = "User it runs as, under system scope: root unless stated.")]
     pub user: Option<UserName> = None,
@@ -134,7 +127,7 @@ pub struct Daemon<K = Keep, S = Option<Scope>, O = ()> {
     #[serde_as(deserialize_as = "SetPreventDuplicates<_>")]
     #[serde(default)]
     pub after: BTreeSet<Id<{ Kind::Daemon }>> = BTreeSet::new(),
-    #[schemars(description = "Its output.")]
+    #[schemars(description = "Its output, which `tend` rotates.")]
     #[serde(default)]
     pub logs: Logs = Logs { .. },
     #[schemars(description = "How it is kept running.")]
@@ -176,67 +169,71 @@ impl<'de> Deserialize<'de> for CommandLine {
 
 #[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr)]
 pub enum Program {
-    Bare(String),
-    Absolute(String),
+    Bare(Bare),
+    Absolute(Absolute),
+}
+
+impl Program {
+    #[must_use]
+    pub const fn absolute(path: &'static str) -> Self {
+        assert!(plain(path.as_bytes()) && rooted(path.as_bytes()) && ended(path.as_bytes()), "a path from `/` that `Rule::Program` holds");
+        Self::Absolute(Absolute(Cow::Borrowed(path)))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bare(Cow<'static, str>);
+
+impl Deref for Bare {
+    type Target = str;
+
+    fn deref(&self) -> &str { &self.0 }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Absolute(Cow<'static, str>);
+
+impl Deref for Absolute {
+    type Target = str;
+
+    fn deref(&self) -> &str { &self.0 }
 }
 
 impl FromStr for Program {
     type Err = Refusal;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let plain = !s.contains(|character: char| character.is_ascii_control() || matches!(character, '"' | '\'' | '\\' | '*' | '?' | '['));
-        let program = match (plain, s.rsplit_once('/')) {
-            (false, _) | (true, Some((_, "" | "." | ".."))) => None,
-            (true, Some(_)) if rooted(s) => Some(Self::Absolute(s.to_owned())),
-            (true, None) if s.len() <= 255 && !matches!(s, "" | "." | ".." | ";") && !s.starts_with(['-', '@', ':', '|', '+', '!']) => Some(Self::Bare(s.to_owned())),
-            (true, Some(_) | None) => None,
-        };
-        program.ok_or_else(|| Refusal::Value { rule: Rule::Program, found: s.to_owned() })
+        let text = s.as_bytes();
+        match (plain(text), bare(text), rooted(text) && ended(text)) {
+            (true, true, _) => Ok(Self::Bare(Bare(Cow::Owned(s.to_owned())))),
+            (true, false, true) => Ok(Self::Absolute(Absolute(Cow::Owned(s.to_owned())))),
+            (false, _, _) | (true, false, false) => Err(Refusal::Value { rule: Rule::Program, found: s.to_owned() }),
+        }
     }
 }
 
 impl AsRef<str> for Program {
     fn as_ref(&self) -> &str {
         match self {
-            Self::Bare(text) | Self::Absolute(text) => text,
+            Self::Bare(Bare(text)) | Self::Absolute(Absolute(text)) => text,
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, JsonSchema)]
-#[schemars(description = "A folder a daemon runs in: a path from `/` with no `..` name, no NUL character, and no whitespace at its end.")]
+#[nutype(validate(with = directory, error = Refusal), constructor(visibility = pub(crate)), derive(Debug, Clone, PartialEq, Eq, AsRef))]
 pub struct WorkingDirectory(String);
 
-impl FromStr for WorkingDirectory {
-    type Err = Refusal;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let kept = rooted(s) && held(s) && !s.ends_with([' ', '\t', '\n', '\r']) && !s.split('/').any(|name| matches!(name, ".."));
-        kept.then(|| Self(s.to_owned())).ok_or_else(|| Refusal::Value { rule: Rule::WorkingDirectory, found: s.to_owned() })
-    }
-}
-
-impl AsRef<str> for WorkingDirectory {
-    fn as_ref(&self) -> &str { &self.0 }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, JsonSchema)]
-#[schemars(description = "Name of a user of a host: one a daemon runs as, or one a machine is reached as.")]
+#[nutype(
+    validate(with = user, error = Refusal),
+    default = "root",
+    derive(Debug, Clone, PartialEq, Eq, AsRef, Default, FromStr),
+    derive_unchecked(DeserializeFromStr)
+)]
 pub struct UserName(String);
 
-impl FromStr for UserName {
-    type Err = Refusal;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let numeric = s.strip_prefix('-').unwrap_or(s).bytes().all(|byte| byte.is_ascii_digit());
-        let marked = s.contains(|character: char| character.is_ascii_control() || matches!(character, ':' | '/'));
-        let kept = !numeric && !marked && !matches!(s, "." | "..") && !s.starts_with(' ') && !s.ends_with(' ');
-        kept.then(|| Self(s.to_owned())).ok_or_else(|| Refusal::Value { rule: Rule::UserName, found: s.to_owned() })
-    }
-}
-
-impl AsRef<str> for UserName {
-    fn as_ref(&self) -> &str { &self.0 }
+described! {
+    WorkingDirectory => "A folder a daemon runs in: a path from `/` with no `..` name, no NUL character, and no whitespace at its end.",
+    UserName => "Name of a user of a host: one a daemon runs as, or one a machine is reached as.",
 }
 
 #[serde_as]
@@ -265,18 +262,17 @@ pub struct Limits {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
-#[schemars(description = "Output of a daemon, written to a file `tend` rotates, keeping four rotated copies.")]
+#[schemars(description = "Output of a container or a daemon, written to files that rotate at a size, the one written among those kept.")]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+#[expect(clippy::struct_field_names, reason = "Each field is the key of the `json-file` option it sets, `max-size` and `max-file`")]
 pub struct Logs {
-    #[schemars(description = "Size at which the file rotates: 50 MB unless stated.")]
-    pub max_size: Size = Self::SIZE,
+    #[schemars(description = "Size at which a file rotates: 50 MB unless stated.")]
+    pub max_size: Size = Size(NonZero::new(50_000_000).unwrap()),
+    #[schemars(description = "Files kept, the one written among them: 5 unless stated.")]
+    pub max_files: NonZero<u32> = NonZero::new(5).unwrap(),
 }
 
-impl Logs {
-    const SIZE: Size = Size(NonZero::new(50_000_000).unwrap());
-}
-
-// --- [DECODERS] ------------------------------------------------------------------------
+// --- [CODECS] --------------------------------------------------------------------------
 
 struct Pulled;
 
@@ -290,21 +286,70 @@ where I: From<Reference>
     }
 }
 
-struct Variable;
-
-impl<'de> DeserializeAs<'de, String> for Variable {
-    fn deserialize_as<D>(deserializer: D) -> Result<String, D::Error>
+impl<'de> DeserializeAs<'de, WorkingDirectory> for Text {
+    fn deserialize_as<D>(deserializer: D) -> Result<WorkingDirectory, D::Error>
     where D: Deserializer<'de> {
-        let name = String::deserialize(deserializer)?;
-        if !name.is_empty() && !name.contains('=') && held(&name) { Ok(name) } else { Err(D::Error::custom(Refusal::Value { rule: Rule::ContainerVariable, found: name })) }
+        let text = <Self as DeserializeAs<'de, String>>::deserialize_as(deserializer)?;
+        WorkingDirectory::try_new(text).map_err(D::Error::custom)
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn rooted(path: &str) -> bool { path.starts_with('/') && path.len() <= 1023 && path.split('/').all(|name| name.len() <= 255) }
+fn directory(path: &str) -> Result<(), Refusal> {
+    let kept = rooted(path.as_bytes()) && !path.ends_with([' ', '\t', '\n', '\r']) && !path.split('/').any(|name| name == "..");
+    kept.ok_or_else(|| Refusal::Value { rule: Rule::WorkingDirectory, found: path.to_owned() })
+}
 
-fn held(text: &str) -> bool { !text.contains('\0') }
+fn user(name: &str) -> Result<(), Refusal> {
+    let numeric = name.strip_prefix('-').unwrap_or(name).bytes().all(|byte| byte.is_ascii_digit());
+    let marked = name.contains(|character: char| character.is_ascii_control() || matches!(character, ':' | '/'));
+    let kept = !numeric && !marked && !matches!(name, "." | "..") && !name.starts_with(' ') && !name.ends_with(' ');
+    kept.ok_or_else(|| Refusal::Value { rule: Rule::UserName, found: name.to_owned() })
+}
+
+const fn plain(text: &[u8]) -> bool {
+    let mut rest = text;
+    while let [byte, others @ ..] = rest {
+        if byte.is_ascii_control() || matches!(byte, b'"' | b'\'' | b'\\' | b'*' | b'?' | b'[') {
+            return false;
+        }
+        rest = others;
+    }
+    true
+}
+
+const fn bare(text: &[u8]) -> bool {
+    let mut rest = text;
+    while let [byte, others @ ..] = rest {
+        if *byte == b'/' {
+            return false;
+        }
+        rest = others;
+    }
+    text.len() <= FILE_NAME_LENGTH && !matches!(text, [] | [b'.' | b';'] | [b'.', b'.'] | [b'-' | b'@' | b':' | b'|' | b'+' | b'!', ..])
+}
+
+const fn rooted(text: &[u8]) -> bool {
+    let (mut rest, mut length) = (text, 0);
+    while let [byte, others @ ..] = rest {
+        length = if *byte == b'/' { 0 } else { length + 1 };
+        if length > FILE_NAME_LENGTH {
+            return false;
+        }
+        rest = others;
+    }
+    matches!(text, [b'/', ..]) && text.len() <= PATH_LENGTH
+}
+
+const fn ended(text: &[u8]) -> bool {
+    let (mut rest, mut last) = (text, text);
+    while let [byte, others @ ..] = rest {
+        last = if *byte == b'/' { others } else { last };
+        rest = others;
+    }
+    !matches!(last, [] | [b'.'] | [b'.', b'.'])
+}
 
 pub(crate) fn referenced(text: &str) -> Result<Reference, Refusal> {
     text.parse::<Reference>().map_err(|error| match error {

@@ -1,5 +1,7 @@
 use std::path::{NormalizeError, PathBuf};
 
+use nonempty_collections::NEVec;
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
@@ -33,14 +35,6 @@ pub enum Fault {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
-pub enum Unplaced {
-    #[display("is absent, the project file the app's base reads its package from")]
-    Absent,
-    #[display("extends itself through the configs it extends")]
-    Circular,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 pub enum Unbuilt {
     #[display("makes a shape that is neither a record nor a word")]
     Shape,
@@ -54,7 +48,9 @@ pub enum Unbuilt {
 pub enum Unmade {
     #[display("no builder makes a thing of that kind")]
     Absent,
-    #[display("its builders disagree on the shape, the field, or the tag that holds its identity")]
+    #[display("a field refers to it, and a builder holds its identity elsewhere than field `id` of the untagged record it makes, the one place each kernel reads a reference")]
+    Misplaced,
+    #[display("its builders make things of different shapes")]
     Split,
 }
 
@@ -72,6 +68,8 @@ pub enum Named {
     Shared,
     #[display("is referred to as requiring a field it holds as no optional field")]
     Narrowed,
+    #[display("is the name each generated module binds its kernel under")]
+    Kernel,
 }
 
 // --- [ERRORS] --------------------------------------------------------------------------
@@ -95,6 +93,10 @@ pub enum CodegenError {
     Format { file: PathBuf },
 }
 
+impl From<CodegenError> for NEVec<CodegenError> {
+    fn from(value: CodegenError) -> Self { Self::new(value) }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("`{}` is no JSON with comments and trailing commas, as TypeScript reads a config", config.display())]
@@ -109,6 +111,6 @@ pub enum ConfigError {
     Above { config: PathBuf, path: PathBuf, source: NormalizeError },
     #[error("`{}` states `rootDir` `{}`, which holds no `{}`, the folder the app's file must sit in", config.display(), root.display(), place.display())]
     Roots { config: PathBuf, root: PathBuf, place: PathBuf },
-    #[error("`{}` {fault}", config.display())]
-    Unplaced { config: PathBuf, fault: Unplaced },
+    #[error("`{}` extends itself through the configs it extends", config.display())]
+    Circular { config: PathBuf },
 }

@@ -1,5 +1,5 @@
 use core::iter;
-use core::num::{NonZero, ParseIntError};
+use core::num::{NonZero, ParseIntError, TryFromIntError};
 use core::time::Duration;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -14,7 +14,7 @@ use zirbana_document::{CommandLine, Daemon, Limits, Logs};
 use zirbana_resolver::Keep;
 use zirbana_types::{Os, Restart, Scope, Size, Stop};
 
-use super::path;
+use super::{Filed, path};
 use crate::tend::MINUTES;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
@@ -22,6 +22,8 @@ use crate::tend::MINUTES;
 const EXIT_TIMEOUT: &str = "ExitTimeOut";
 
 const LIMIT: &str = "ZirbanaLogsMaxSize";
+
+const KEPT: &str = "ZirbanaLogsMaxFiles";
 
 const PROGRAM: &str = "ProgramArguments";
 
@@ -48,7 +50,7 @@ pub(super) fn job(name: &str, program: &str, daemon: &Daemon<Keep, Scope>, log: 
         user,
         limits: Limits { memory: _, cpus: _, files },
         after: _,
-        logs: Logs { max_size },
+        logs,
         keep: Keep { start: _, restart, attempts: _, ready: _, stop: Stop { signal: _, within } },
         on: (),
     } = daemon;
@@ -70,41 +72,37 @@ pub(super) fn job(name: &str, program: &str, daemon: &Daemon<Keep, Scope>, log: 
         ("WorkingDirectory", Some(Value::String(cwd.into()))),
     ];
     let arguments = iter::once(program).chain(arguments.iter().map(String::as_str));
-    plist(name, *scope, arguments, log, *max_size, keys.into_iter().filter_map(|(key, value)| Some((key, value?))))
+    plist(name, *scope, arguments, log, *logs, keys.into_iter().filter_map(|(key, value)| Some((key, value?))))
 }
 
 pub(super) fn timer<'list>(name: &'list str, scope: Scope, removed: &'list [String; 4], tended: impl Iterator<Item = &'list str>, log: &'list str) -> Vec<u8> {
     const WRAPPER: &str = r#"test -e "$5" || { rm -f "$1" "$2"; rmdir "$3" "$4"; exec launchctl remove "$0"; }; shift 4; exec "$@""#;
-    let Logs { max_size } = Logs::default();
     let minutes = (0..60).step_by(MINUTES.into()).map(|minute| Value::Dict(BTreeMap::from([("Minute".into(), Value::Integer(minute))])));
     let keys = [("LowPriorityIO", Value::Bool(true)), ("Nice", Value::Integer(1)), ("StartCalendarInterval", Value::Array(minutes.collect()))];
     let words = iter::chain(["/bin/sh", "-c", WRAPPER, name], removed.iter().map(String::as_str)).chain(tended);
-    plist(name, scope, words, log, max_size, keys)
+    plist(name, scope, words, log, Logs::default(), keys)
 }
 
-#[must_use]
-pub fn exit_timeout(bytes: &[u8]) -> Option<Duration> {
-    match read(bytes, EXIT_TIMEOUT)? {
-        Value::Integer(seconds) => NonZero::new(seconds).map(|seconds| Duration::from_secs(seconds.get())),
-        Value::String(_) | Value::Bool(_) | Value::Array(_) | Value::Dict(_) => None,
-    }
-}
-
-pub(super) fn limit(bytes: &[u8]) -> Option<Size> {
-    match read(bytes, LIMIT)? {
-        Value::Integer(count) => NonZero::new(count).map(Size),
-        Value::String(_) | Value::Bool(_) | Value::Array(_) | Value::Dict(_) => None,
-    }
-}
-
-pub(super) fn names(text: &str, program: &str) -> bool {
-    match &read(text.as_bytes(), PROGRAM) {
-        Some(Value::Array(items)) => items.iter().any(|item| match item {
-            Value::String(word) => word == program,
-            Value::Integer(_) | Value::Bool(_) | Value::Array(_) | Value::Dict(_) => false,
-        }),
-        Some(Value::String(_) | Value::Integer(_) | Value::Bool(_) | Value::Dict(_)) | None => false,
-    }
+pub(super) fn parsed(bytes: &[u8]) -> Filed {
+    let Some(mut job) = dict(bytes) else { return Filed::default() };
+    let mut counted = |key: &str| match job.remove(key) {
+        Some(Value::Integer(count)) => NonZero::new(count),
+        Some(Value::String(_) | Value::Bool(_) | Value::Array(_) | Value::Dict(_)) | None => None,
+    };
+    let (limit, files, stop) = (counted(LIMIT), counted(KEPT), counted(EXIT_TIMEOUT));
+    let files = match files.map(NonZero::<u32>::try_from) {
+        Some(Ok(kept)) => Some(kept),
+        Some(Err(TryFromIntError { .. })) | None => None,
+    };
+    let items = match job.remove(PROGRAM) {
+        Some(Value::Array(items)) => items,
+        Some(Value::String(_) | Value::Integer(_) | Value::Bool(_) | Value::Dict(_)) | None => Vec::new(),
+    };
+    let words = items.into_iter().filter_map(|item| match item {
+        Value::String(word) => Some(word.into_owned()),
+        Value::Integer(_) | Value::Bool(_) | Value::Array(_) | Value::Dict(_) => None,
+    });
+    Filed { limit: limit.map(Size), files, words: words.collect(), stop: stop.map(|seconds| Duration::from_secs(seconds.get())) }
 }
 
 #[expect(clippy::expect_used, reason = "`quick-xml`'s writer states each write as an `io::Result`, and a write into a `Vec<u8>` meets no I/O")]
@@ -113,22 +111,22 @@ fn plist<'list>(
     scope: Scope,
     program: impl Iterator<Item = &'list str>,
     log: &'list str,
-    Size(limit): Size,
+    Logs { max_size: Size(limit), max_files }: Logs,
     keys: impl IntoIterator<Item = (&'static str, Value<'list>)>,
 ) -> Vec<u8> {
-    fn escaped(text: &str) -> String {
-        text.chars().fold(String::with_capacity(text.len()), |mut escaped, character| {
-            match character {
-                '&' => escaped.push_str("&amp;"),
-                '<' => escaped.push_str("&lt;"),
-                '>' => escaped.push_str("&gt;"),
-                _ => escaped.push(character),
-            }
-            escaped
-        })
-    }
     fn written<W>(writer: &mut Writer<W>, value: &Value<'_>) -> io::Result<()>
     where W: io::Write {
+        let escaped = |text: &str| {
+            text.chars().fold(String::with_capacity(text.len()), |mut escaped, character| {
+                match character {
+                    '&' => escaped.push_str("&amp;"),
+                    '<' => escaped.push_str("&lt;"),
+                    '>' => escaped.push_str("&gt;"),
+                    _ => escaped.push(character),
+                }
+                escaped
+            })
+        };
         match value {
             Value::String(string) => writer.create_element("string").write_text_content(BytesText::from_escaped(escaped(string)))?,
             Value::Integer(integer) => writer.create_element("integer").write_text_content(BytesText::from_escaped(integer.to_string()))?,
@@ -143,7 +141,7 @@ fn plist<'list>(
         };
         Ok(())
     }
-    fn document(job: &Value<'_>) -> io::Result<Vec<u8>> {
+    let document = |job: &Value<'_>| -> io::Result<Vec<u8>> {
         let mut header = Writer::new_with_indent(Vec::new(), b'\t', 1);
         header.write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), None)))?;
         header.write_event(Event::DocType(BytesText::from_escaped(r#"plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd""#)))?;
@@ -154,7 +152,7 @@ fn plist<'list>(
         writer.write_event(Event::End(BytesEnd::new("plist")))?;
         writer.write_indent()?;
         Ok(writer.into_inner())
-    }
+    };
     let sessions = match scope {
         Scope::User => ["Aqua", "Background"].as_slice(),
         Scope::System => ["System"].as_slice(),
@@ -166,13 +164,14 @@ fn plist<'list>(
         ("StandardErrorPath", Value::String(log.into())),
         ("StandardOutPath", Value::String(log.into())),
         (LIMIT, Value::Integer(limit.get())),
+        (KEPT, Value::Integer(max_files.get().into())),
     ];
     let job = iter::chain(shared, keys).map(|(key, value)| (Cow::Borrowed(key), value)).collect();
     document(&Value::Dict(job)).expect("a write into memory meets no I/O")
 }
 
 #[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error, reason = "A list `quick-xml` cannot read states no entry, as launchd loads no list it cannot read"))]
-fn read(bytes: &[u8], key: &str) -> Option<Value<'static>> {
+fn dict(bytes: &[u8]) -> Option<BTreeMap<Cow<'static, str>, Value<'static>>> {
     fn content(reader: &mut Reader<&[u8]>, element: &BytesStart<'_>) -> Option<String> {
         let text = reader.read_text(element.name()).ok()?;
         Some(unescape(&text).ok()?.into_owned())
@@ -216,7 +215,7 @@ fn read(bytes: &[u8], key: &str) -> Option<Value<'static>> {
     reader.config_mut().trim_text(true);
     reader.config_mut().expand_empty_elements = true;
     match children(&mut reader)?.into_iter().exactly_one().ok()? {
-        Value::Dict(mut job) => job.remove(key),
+        Value::Dict(job) => Some(job),
         Value::String(_) | Value::Integer(_) | Value::Bool(_) | Value::Array(_) => None,
     }
 }

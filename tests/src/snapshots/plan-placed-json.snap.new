@@ -1,0 +1,101 @@
+---
+source: tests/src/plan.rs
+assertion_line: 213
+expression: rows
+---
+{
+  "placed": [
+    {
+      "thing": "image",
+      "name": "docker.io/library/busybox@sha256:8888888888888888888888888888888888888888888888888888888888888888",
+      "at": "sha256:8888888888888888888888888888888888888888888888888888888888888888"
+    },
+    {
+      "thing": "image",
+      "name": "ghcr.io/bsamiee/index:2 signed by ghcr.io",
+      "at": "sha256:9999999999999999999999999999999999999999999999999999999999999999"
+    },
+    {
+      "thing": "container",
+      "name": "index",
+      "on": "web"
+    },
+    {
+      "thing": "container",
+      "name": "search",
+      "on": "box"
+    },
+    {
+      "thing": "daemon",
+      "name": "sync",
+      "on": "web"
+    },
+    {
+      "thing": "instance",
+      "name": "main",
+      "on": "box"
+    },
+    {
+      "thing": "instance",
+      "name": "object-storage",
+      "at": "cloudflare.r2"
+    },
+    {
+      "thing": "instance",
+      "name": "reverse-proxy",
+      "on": "box"
+    },
+    {
+      "thing": "instance",
+      "name": "reverse-proxy",
+      "on": "web"
+    },
+    {
+      "thing": "process",
+      "name": "portfolio.web",
+      "on": {
+        "box": 2,
+        "web": 1
+      },
+      "entry": null,
+      "runs": "continuously",
+      "memory": 536870912,
+      "cpus": 2,
+      "gpus": null
+    },
+    {
+      "thing": "process",
+      "name": "portfolio.work",
+      "on": {
+        "box": 1
+      },
+      "entry": [
+        "node",
+        "dist/work.js",
+        "--queue",
+        "mail jobs"
+      ],
+      "runs": "once",
+      "memory": null,
+      "cpus": null,
+      "gpus": 1
+    }
+  ],
+  "routes": [
+    {
+      "thing": "route",
+      "name": "prod-api.example.com/v1",
+      "to": "portfolio.web"
+    },
+    {
+      "thing": "route",
+      "name": "prod-search.example.com",
+      "to": "container:search"
+    },
+    {
+      "thing": "route",
+      "name": "prod.example.com",
+      "to": "portfolio.web"
+    }
+  ]
+}

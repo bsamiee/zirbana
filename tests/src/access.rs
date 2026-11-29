@@ -8,7 +8,7 @@ use std::process::Command;
 
 use rstest::rstest;
 use zirbana_planner::PlanError;
-use zirbana_planner::docker::access::{Login, installing, login, regrouped};
+use zirbana_planner::docker::access::{Account, installing, login, regrouped};
 use zirbana_types::Refusal;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
@@ -19,7 +19,7 @@ const GROUPS: &str = "root:x:0:\nsudo:x:27:zirbana-trial\ndocker-users:x:990:zir
 
 // --- [FIXTURES]
 
-fn account(name: &str, uid: u32) -> Result<Login, Refusal> { Ok(Login { name: name.parse()?, uid }) }
+fn account(name: &str, uid: u32) -> Result<Account, Refusal> { Ok(Account { name: name.parse()?, uid }) }
 
 // --- [LOGINS]
 
@@ -62,35 +62,41 @@ fn the_script_runs_at_the_pinned_release_and_a_login_other_than_id_0_joins_docke
 // --- [GROUP]
 
 #[test]
-fn a_listed_user_whose_process_lacks_the_group_runs_again_under_sg_with_each_word_whole() -> io::Result<()> {
+fn a_listed_user_whose_process_lacks_the_group_runs_again_under_sg_with_each_word_and_its_own_path_whole() -> io::Result<()> {
     let words: [&[u8]; 9] = [b"it's", b"two words", b"line\nbreak", b"", b"$HOME", b"`id`", b"a\\b", b"*", b"\xFF\x01\x7F"];
-    let invocation = iter::chain([b"printf".as_slice(), b"%s\\0"], words).map(OsStr::from_bytes);
+    let invocation = iter::chain([b"/bin/sh".as_slice(), b"-c", br#"printf '%s\0' "$PATH" "${ZIRBANA_RERUN-unset}" "$@""#, b"sh"], words).map(OsStr::from_bytes);
     let trial = account("zirbana-trial", 1000).map_err(io::Error::other)?;
-    let [sg, group, command, line] = regrouped(GROUPS, &trial, &[1000, 27], invocation).map_err(io::Error::other)?;
-    assert_eq!([sg, group, command], ["sg", "docker", "-c"].map(OsStr::new), "`sg docker -c` and one line");
-    let printed = Command::new("/bin/sh").arg("-c").arg(&line).output()?;
-    let want = words.iter().flat_map(|word| [*word, b"\0"]).flatten().copied().collect::<Vec<_>>();
-    assert_eq!((printed.status.code(), printed.stdout), (Some(0), want), "`/bin/sh -c {line:?}`");
+    let rerun = regrouped(GROUPS, &trial, &[1000, 27], Some(OsStr::new("/usr/bin:/bin")), invocation).map_err(io::Error::other)?;
+    let arguments = rerun.get_args().map(OsStr::to_owned).collect::<Vec<_>>();
+    let [group, flag, handed] = <[OsString; 3]>::try_from(arguments).map_err(|arguments| io::Error::other(format!("`sg` takes {} words", arguments.len())))?;
+    let carried = rerun.get_envs().filter_map(|(name, value)| Some((name, value?)));
+    let printed = Command::new("/bin/sh").arg("-c").arg(&handed).env_clear().env("PATH", "/var/empty").envs(carried).output()?;
+    let want = iter::chain([b"/usr/bin:/bin".as_slice(), b"unset"], words).flat_map(|word| [word, b"\0"]).flatten().copied().collect::<Vec<_>>();
+    assert_eq!(
+        ((rerun.get_program(), group.as_os_str(), flag.as_os_str()), printed.status.code(), printed.stdout),
+        ((OsStr::new("sg"), OsStr::new("docker"), OsStr::new("-c")), Some(0), want),
+        "`/bin/sh -c {handed:?}` under a login shell whose start set `PATH=/var/empty`"
+    );
     Ok(())
 }
 
 #[test]
 fn a_process_already_holding_docker_s_id_is_refused_and_never_run_again() -> Result<(), Refusal> {
-    let again = regrouped(GROUPS, &account("zirbana-trial", 1000)?, &[1000, 27, 989], ["/usr/local/bin/zirbana", "apply"]);
+    let again = regrouped(GROUPS, &account("zirbana-trial", 1000)?, &[1000, 27, 989], None, ["/usr/local/bin/zirbana", "apply"]);
     assert_matches!(again, Err(PlanError::Grouped), "group `docker` is 989 in `/etc/group`, and the process holds 989");
     Ok(())
 }
 
 #[test]
 fn a_user_listed_only_in_a_group_whose_name_starts_with_docker_is_unlisted() -> Result<(), Refusal> {
-    let again = regrouped(GROUPS, &account("zirbana", 1001)?, &[1001], ["/usr/local/bin/zirbana", "apply"]);
+    let again = regrouped(GROUPS, &account("zirbana", 1001)?, &[1001], None, ["/usr/local/bin/zirbana", "apply"]);
     assert_matches!(again, Err(PlanError::Unlisted { user }) if user == "zirbana", "`docker-users` lists `zirbana`, and `docker` does not");
     Ok(())
 }
 
 #[test]
 fn a_docker_group_id_that_is_no_number_is_refused() -> Result<(), Refusal> {
-    let again = regrouped("docker:x:9x9:zirbana-trial\n", &account("zirbana-trial", 1000)?, &[1000], ["zirbana"]);
+    let again = regrouped("docker:x:9x9:zirbana-trial\n", &account("zirbana-trial", 1000)?, &[1000], None, ["zirbana"]);
     assert_matches!(again, Err(PlanError::Group(ParseIntError { .. })), "`/etc/group` naming group `docker` by `9x9`");
     Ok(())
 }

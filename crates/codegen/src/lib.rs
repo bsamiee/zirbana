@@ -1,11 +1,11 @@
 #![feature(deref_patterns, iterator_try_collect, normalize_lexically)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use heck::AsUpperCamelCase;
-use serde_json::Value;
-use zirbana_catalog::{Member, Property, interface, secret};
-use zirbana_types::{Category, Key, Name};
+use zirbana_catalog::{Property, Widening, secret};
+use zirbana_document::{App, Need, Setting, variable};
+use zirbana_types::{Category, Key, Name, VariableName};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -13,87 +13,101 @@ use zirbana_types::{Category, Key, Name};
 pub(crate) enum Read {
     Text,
     Port,
-    Word(Member),
+    Word,
     Flag,
 }
 
+// --- [CONSTANTS] -----------------------------------------------------------------------
+
+pub const IGNORE_FILE: &str = ".gitignore";
+
+pub const IGNORE_TEXT: &[u8] = b"*\n";
+
 // --- [MODELS] --------------------------------------------------------------------------
-
-#[derive(Debug)]
-pub struct App {
-    pub name: Name,
-    pub needs: BTreeMap<Key, Need>,
-    pub settings: BTreeMap<Key, Setting>,
-}
-
-#[derive(Debug)]
-pub struct Need {
-    pub category: Category,
-    pub member: Member,
-    pub request: Value,
-    pub variable: String,
-    pub variables: Vec<(Property, String)>,
-}
-
-#[derive(Debug)]
-pub struct Setting {
-    pub variable: String,
-    pub secret: bool,
-}
 
 pub(crate) struct Valued<'app> {
     pub(crate) property: Property,
-    pub(crate) variable: &'app str,
+    pub(crate) variable: &'app VariableName,
     pub(crate) read: Read,
     pub(crate) hidden: bool,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn valued(need: &Need) -> impl Iterator<Item = Valued<'_>> {
-    need.variables.iter().map(|(property, variable)| {
-        let read = match property {
-            Property::Port => Read::Port,
-            Property::Store => Read::Word(need.member),
-            Property::Tls => Read::Flag,
-            Property::Host
-            | Property::User
-            | Property::Password
-            | Property::Database
-            | Property::Url
-            | Property::PoolUrl
-            | Property::Endpoint
-            | Property::Region
-            | Property::Bucket
-            | Property::AccessKeyId
-            | Property::SecretAccessKey
-            | Property::Prefix
-            | Property::Name
-            | Property::App
-            | Property::ReadUrl
-            | Property::From
-            | Property::Issuer
-            | Property::DiscoveryUrl
-            | Property::JwksUrl
-            | Property::Audience
-            | Property::ClientId
-            | Property::ClientSecret
-            | Property::Callback
-            | Property::Scopes => Read::Text,
-        };
-        Valued { property: *property, variable, read, hidden: secret(*property) }
-    })
+pub(crate) const fn read(property: Property) -> Read {
+    match property {
+        Property::Port => Read::Port,
+        Property::Store => Read::Word,
+        Property::Tls => Read::Flag,
+        Property::Host
+        | Property::User
+        | Property::Password
+        | Property::Database
+        | Property::Url
+        | Property::PoolUrl
+        | Property::Endpoint
+        | Property::Region
+        | Property::Bucket
+        | Property::AccessKeyId
+        | Property::SecretAccessKey
+        | Property::Prefix
+        | Property::Name
+        | Property::App
+        | Property::ReadUrl
+        | Property::From
+        | Property::Issuer
+        | Property::DiscoveryUrl
+        | Property::JwksUrl
+        | Property::Audience
+        | Property::ClientId
+        | Property::ClientSecret
+        | Property::Callback
+        | Property::Scopes => Read::Text,
+    }
 }
 
-pub(crate) fn record(need: &Need) -> String {
-    let named = AsUpperCamelCase(need.category.to_string());
-    if need.variables.len() > interface(need.category).properties.len() { format!("{named}Client") } else { named.to_string() }
+pub(crate) fn valued<'need>(need: &'need Need<'_>) -> impl Iterator<Item = Valued<'need>> {
+    need.variables.iter().map(|(property, variable)| Valued { property: *property, variable, read: read(*property), hidden: secret(*property) })
 }
 
-pub(crate) fn records(app: &App) -> BTreeMap<String, &Need> { app.needs.values().map(|need| (record(need), need)).collect() }
+pub(crate) fn reads(app: &App, needs: &[(&Key, Need<'_>)]) -> BTreeSet<Read> {
+    let needed = needs.iter().flat_map(|(_, need)| valued(need)).map(|valued| valued.read);
+    needed.chain(app.settings.values().map(|_| Read::Text)).collect()
+}
+
+pub(crate) fn settings(app: &App) -> impl Iterator<Item = (&Key, VariableName, bool)> { app.settings.iter().map(|(key, setting)| (key, variable(key), matches!(setting, Setting::Secret))) }
+
+#[expect(clippy::expect_used, reason = "A request holds text, numbers, words, and UTF-8 folders alone, each of which JSON writes")]
+pub(crate) fn request(need: &Need<'_>) -> String { serde_json::to_string(&*need.request).expect("a request in its document form") }
+
+pub(crate) fn record(category: Category, widening: Option<Widening>) -> String {
+    let named = AsUpperCamelCase(category.to_string());
+    match widening {
+        Some(widening) => format!("{named}{}", AsUpperCamelCase(widening.to_string())),
+        None => named.to_string(),
+    }
+}
+
+pub(crate) fn records<'needs, 'app>(needs: &'needs [(&Key, Need<'app>)]) -> BTreeMap<String, &'needs Need<'app>> {
+    needs.iter().map(|(_, need)| (record(need.category, need.widening), need)).collect()
+}
 
 pub(crate) fn header(app: &App) -> String {
-    format!("Generated by zirbana from the declaration of app `{}` at each command that starts from the definition: change the declaration, never this file.", app.name)
+    format!("Generated by zirbana from the declaration of app `{}` at each command that starts from the definition: change the declaration, never this file.", app.id.name())
+}
+
+pub(crate) fn unread(app: &Name, faults: &str) -> String { format!("app {app} cannot read its resources: {faults}: start it with `zirbana exec {app} -- <command>`") }
+
+pub(crate) fn unset(variable: &str) -> String { format!("{variable} is not set") }
+
+pub(crate) fn malformed(variable: &str, value: &str, form: &str) -> String { format!("{variable} holds {value}, not {form}") }
+
+pub(crate) const fn form(read: Read) -> Option<&'static str> {
+    match read {
+        Read::Port => Some("a port from 1 to 65535"),
+        Read::Flag => Some("true or false"),
+        Read::Text | Read::Word => None,
+    }
 }
 
 // --- [COMPOSITION] ---------------------------------------------------------------------
@@ -109,4 +123,4 @@ pub mod typescript;
 // --- [EXPORTS] -------------------------------------------------------------------------
 
 pub use description::Description;
-pub use error::{CodegenError, ConfigError, Fault, Named, Unbuilt, Unmade, Unplaced};
+pub use error::{CodegenError, ConfigError, Fault, Named, Unbuilt, Unmade};

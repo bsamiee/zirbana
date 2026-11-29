@@ -3,9 +3,9 @@ use std::collections::BTreeMap;
 
 use nonempty_collections::{NEVec, NonEmptyArrayExt as _};
 use secrecy::SecretString;
-use zirbana_types::{Generated, Http, HttpPath, HttpProbe, Name, Ready, Stop};
+use zirbana_types::{Generated, Http, HttpPath, Name, Probe, Ready, Stop};
 
-use crate::{Machine, Unit};
+use crate::{Machine, Unit, Use};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -13,11 +13,16 @@ pub(crate) const PIN: &str = "ghcr.io/chrislusf/seaweedfs:4.55@sha256:7ca46aeae2
 
 pub(crate) const PORT: NonZero<u16> = NonZero::new(8333).unwrap();
 
+pub(crate) const SECRETS: &[Generated] = &[Generated::AccessKeyId, Generated::SecretAccessKey, Generated::KeyEncryptionKey];
+
+pub(crate) const VOLUME: &str = "/data";
+
 pub const REGION: &str = "us-east-1";
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn machine(_: &Name, secrets: &BTreeMap<Generated, SecretString>) -> Option<Machine> {
+pub(crate) fn machine(_: &Name, _: Use, secrets: &BTreeMap<Generated, SecretString>) -> Machine {
+    const HEALTHZ: HttpPath = HttpPath::from_static("/healthz");
     let port = format!("-s3.port={PORT}");
     let command = [
         "server",
@@ -29,21 +34,19 @@ pub(crate) fn machine(_: &Name, secrets: &BTreeMap<Generated, SecretString>) -> 
         "-master.telemetry=false",
         "-s3.autoCreateBucket=false",
         "-s3.iam.readOnly=false",
-        "-s3.allowedOrigins=",
         "-metricsPort=9327",
     ];
-    let env = [("AWS_ACCESS_KEY_ID", Generated::AccessKeyId), ("AWS_SECRET_ACCESS_KEY", Generated::SecretAccessKey), ("WEED_S3_SSE_KEK", Generated::KeyEncryptionKey)];
-    #[expect(clippy::expect_used, reason = "`/healthz` opens with `/` and holds no whitespace or control character, all `HttpPath` refuses")]
-    let healthz = HttpPath::try_new("/healthz").expect("a path");
-    Some(Machine {
+    let env = [(Generated::AccessKeyId, "AWS_ACCESS_KEY_ID"), (Generated::SecretAccessKey, "AWS_SECRET_ACCESS_KEY"), (Generated::KeyEncryptionKey, "WEED_S3_SSE_KEK")];
+    Machine {
         units: NEVec::new(Unit {
             command: command.map(str::to_owned).into_nonempty_vec(),
-            env: env.into_iter().map(|(variable, secret)| Some((variable, secrets.get(&secret)?.clone()))).collect::<Option<_>>()?,
+            env: env.into_iter().map(|(word, variable)| (word, (variable, secrets[&word].clone()))).collect(),
+            variables: &[("WEED_MASTER_VOLUME_GROWTH_COPY_1", "1")],
             port: PORT,
-            volume: Some("/data"),
-            ready: Ready::Http(HttpProbe { http: Http { port: Some(PORT), path: healthz }, .. }),
+            volume: Some(VOLUME),
+            ready: Ready::Probe { probe: Probe::Http(Http { port: PORT, path: HEALTHZ }), .. },
             stop: Stop { .. },
             ..
         }),
-    })
+    }
 }

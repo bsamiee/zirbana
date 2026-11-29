@@ -19,7 +19,8 @@ use tokio::process::{Child, Command};
 use tokio::time::{self, Instant};
 use zirbana_drivers::docker::reached;
 use zirbana_planner::docker::Label;
-use zirbana_planner::tend::listed;
+use zirbana_planner::folder::{Home, Own, kept};
+use zirbana_planner::tend::filters;
 
 use crate::support::{built, home, socket};
 
@@ -129,14 +130,16 @@ async fn session_removes_a_killed_callers_objects_and_then_exits() -> Result<(),
         let killed = Instant::now();
         let status = attach.wait().await?;
         let gone = first(killed, Duration::from_millis(250), Duration::from_secs(20), async || Ok(held(&docker, NAME).await? == [false; 3])).await?;
-        let lock = folder.join(format!("session/{}.lock", env!("CARGO_PKG_VERSION")));
-        let free = async || match fs_err::tokio::File::open(&lock).await?.into_std().await.try_lock() {
+        let (version, owner) = (env!("CARGO_PKG_VERSION"), Home::User(home.path()));
+        let [starting, serving] = [Own::SocketLock { version }, Own::SessionLock { version }].map(|own| kept(owner, own));
+        let shared = async |lock: &Path| match fs_err::tokio::File::open(lock).await?.into_std().await.try_lock_shared() {
             Ok(()) => Ok(true),
             Err(TryLockError::WouldBlock) => Ok(false),
             Err(TryLockError::Error(error)) => Err(Untried::Io(error)),
         };
+        let free = async || Ok::<_, Untried>(shared(&starting).await? && shared(&serving).await?);
         let exited = first(killed, Duration::from_secs(1), Duration::from_secs(100), free).await?;
-        let listening = fs_err::tokio::try_exists(folder.join(format!("session/{}.sock", env!("CARGO_PKG_VERSION")))).await?;
+        let listening = fs_err::tokio::try_exists(kept(owner, Own::Socket { version })).await?;
         let unmounted = match anonymous {
             Some(volume) => match docker.inspect_volume(&volume).await {
                 Ok(_) => false,
@@ -175,7 +178,7 @@ async fn tend_removes_what_a_killed_session_process_left() -> Result<(), Untried
     let docker = reached(&socket)?;
     cleared(&docker, NAME).await?;
     let mut foreign = Vec::new();
-    for filter in listed() {
+    for filter in filters() {
         let containers =
             docker.list_containers(Some(ListContainersOptions { all: true, filters: Some(HashMap::from([("label".to_owned(), vec![filter])])), ..ListContainersOptions::default() })).await?;
         foreign.extend(containers.into_iter().flat_map(|container| container.names.unwrap_or_default()));

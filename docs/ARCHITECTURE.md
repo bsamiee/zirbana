@@ -83,17 +83,20 @@ Check and resolve:
 - `resolver` takes this computer's OS as a value, and returns an apply-time value (a password, an address) as a typed reference, never as text
 - Stages declare only the fields they decide, a default needing no context being the stated type's own
 - Absences a later owner fills stay absent (a stop signal, which each supervisor sends itself)
-- Resolved containers and daemons are the document's types with each field `resolver` decides as a type parameter: `keep` as `Keep<Start, Restart>`, `scope`, and machine
+- Resolved containers and daemons are the document's types with each field `resolver` decides as a type parameter: `keep`, `scope`, and machine
+- Resolved `keep` is `Keep<Start, Restart, NonZero<u16>>`, its last parameter the port of an `{ http }` probe
 
 Plan and apply:
 - Units belong to `planner`: a unit is what one plan can change, and `resolver` returns resources per environment
 - `planner` takes live state as a value a driver read and names each change as data, a share step among them
-- `planner` judges what a driver read: a registry's answer, Docker's untyped refusals, `launchctl` text, and what `tend` removes
+- `planner` judges what a driver read: a registry's answer, Docker's version, info, and untyped refusals, `launchctl` text, and what `tend` removes
 - `drivers` sends each request and returns what it read, and judges none of it
 - Planning sits apart from execution, as Omicron and Polars keep them
-- `planner` holds each container's create body, config hash, and network, each daemon's property list or unit, and the plan
+- `planner` holds each container's create body, config hash, and networks, each daemon's property list or unit, and the plan
+- `planner` holds the proxy's files, and the pooler's limits file compared by its bytes with the one a driver read
 - `executor` orders a plan's changes, bounds how many run at once, and calls each through its `Drivers` trait, which the binary implements over `drivers`
-- `executor` carries the engine's own copy, the `tend` timer, each stage of container changes, then each daemon, and a login agent before its guest
+- `applied` of `executor` takes the one container call its stages make, so a caller reaching Docker alone hands it that call
+- `executor` carries the engine's own copy, the `tend` timer, each container stage, then each daemon stage, and a login agent before its guest
 - `executor` looks up no procedure: the binary carries a share's steps through `share` of `drivers`
 - `drivers` carries out one change from the planner's own `Change`, whose Docker bodies are `bollard`'s models by re-export, with no conversion
 
@@ -120,14 +123,15 @@ Drivers make resources real: each reads a live system and changes it, and `plann
 Modules:
 - `docker` holds `access`, `context`, `guest`, `probe`, `registry`, `solve`, and `sweep`, which removes what has ended
 - `supervisor` holds `launchd` and `systemd`, and reads and removes the files its daemons leave
-- `share` holds `postgres`, `valkey`, and `seaweedfs`, one file per member
-- `error` holds the crate's one `DriverError`, and `fetch` the one bounded request and read each HTTP call of `drivers` makes
+- `share` holds `postgres`, `valkey`, `seaweedfs`, and `traefik`, one file per member
+- `error` holds the crate's one `DriverError`, and `fetch` the download of each pinned program, each HTTP call taking `store`'s one bounded request and read
 
 Reading live systems:
 - `docker`, `machine`, and `supervisor` keep no second copy of reality: a live system is asked what exists, and labels and marked files say what the product owns
 - Docker objects hold a project label, a config-hash label, and an image-digest label, which is Docker Compose's model
 - Config hashes are taken over RFC 8785 bytes of the create request in place of Compose's Go encoding
 - `planner` builds each create body, takes its config hash, and compares both with labels `docker` read, and `docker` sends that body
+- `docker` reads a running container's file through Docker's archive API, and writes one staged beside its path, then moved into place by an exec of `mv -f`
 - `vendor` keeps a record, since no vendor API is certain to say which resources a backend owns, and OpenTofu keeps it
 - `cluster` plans over the objects it reads as every driver's observed state, and no controller loop runs inside the engine
 - `tend` reads through `docker::sweep` and `supervisor::held`, `planner`'s `tend` decides each removal, and `sweep::cleared` and `supervisor::tidied` carry it out
@@ -165,8 +169,9 @@ Builds:
 - Under `'machine'` an app image reaches a machine through a registry on the deploying computer, tunnelled by an SSH remote forward
 
 Shares:
-- Share procedures take no trait: `share` of `drivers` chooses each member's by a `match` over its member
+- Share procedures take no trait: `share` of `drivers` chooses each member's by a `match` over `Procedure`, which a member serving no share fails to convert into
 - `share` reads each share a running part holds, hands it to `planner`, and runs the steps `planner` names
+- PgBouncer's limits file and the proxy's routers file are read and written in their running containers through Docker's archive API
 
 ### [02.3]-[STORE]
 
@@ -244,12 +249,12 @@ flowchart LR
     kernel["Kernel per language, written by hand"] --> package["Declaring package"]
     builders --> package
     core -->|same types| engine["Engine reads documents with them"]
-    engine -->|app file writers of codegen| generated["File each app reads, never committed"]
+    core -->|each decoded app, through the app file writers of codegen| generated["File each app reads, never committed"]
 ```
 
 Types and their homes:
-- Shapes that `catalog` or `providers` must name sit in `types`, with a daemon's scope, which `drivers` reads: names, identities, categories, `keep`, lifetimes, measures, refusals
-- `types` holds `Text`, the decoder refusing a NUL in text a shell line takes, and `VariableName`, the name a base's `env` holds
+- Shapes that `catalog` or `providers` must name sit in `types`, with a daemon's scope, which `drivers` reads: names, identities, categories, `keep`, lifetimes, measures, refusals, secrets
+- `types` holds `Text`, the decoder refusing a NUL in text a shell line takes, `VariableName`, the name a base's `env` holds, and `ContainerVariable`, the name a container's `env` holds
 - `types` holds registry hosts and the credentials `DOCKER_AUTH_CONFIG` decodes to, since a refusal names a registry
 - Each vendor and member owns its option types in its own file of `providers` or `catalog`, and `document`, above both, holds the document type that names them
 - `document` holds every other shape of the document, each slot a plain enum of its forms
@@ -273,7 +278,7 @@ Declaring packages and app files:
 - Generated TypeScript and Python files open with a header comment naming `cargo xtask write`
 - `.gitattributes` marks every generated file `linguist-generated`, `zirbana.schema.json` among them
 - No template holds logic, and no general client generator is used: a consumer writes builders (`postgres({...})`), which no such generator writes
-- App file writers cover TypeScript, Python, C#, and Rust, each taking one record per app the binary builds from a resolved document
+- App file writers cover TypeScript, Python, C#, and Rust, each taking one decoded app of `document`, whose `given` yields each key's record
 - No build of an app runs the definition
 
 Every language declares alike:
@@ -461,7 +466,7 @@ One repository, `github.com/bsamiee/zirbana`, private under the MIT license of i
 ```text
 zirbana
 ├── crates
-│   ├── types           # names, identities, keep, lifetimes, measures, refusals, text, registry credentials
+│   ├── types           # names, identities, keep, lifetimes, measures, refusals, secrets, text, registry credentials
 │   ├── document        # document type, its slots over catalog and providers, decode, rules across fields
 │   ├── resolver        # model to resources of each environment: defaults, forms, placement, refusals; pure
 │   ├── planner         # units, ordering, wanted against live: bodies, hashes, share steps, sessions, judgments
@@ -481,7 +486,7 @@ zirbana
 │   └── dotnet          # Zirbana, Zirbana.Worker
 ├── tests               # one Cargo package; fixtures holds each definition beside the document it prints
 ├── live-tests          # one Cargo package against real Docker and real machines
-├── xtask               # write and check: schema, generated source, versions
+├── xtask               # write, check, and bump: schema, generated source, versions, image pins
 ├── docs
 ├── zirbana.schema.json # generated, committed, checked
 ├── Cargo.toml  Cargo.lock  rust-toolchain.toml  rustfmt.toml  clippy.toml
@@ -545,12 +550,14 @@ Workspace and tasks:
 - Root manifest is virtual, with `resolver = "3"`, `[workspace.package]`, and each internal crate in `[workspace.dependencies]`
 - `default-members` leaves out `live-tests` and each binding crate, and a root `cargo check` needs no Python
 - `rust-toolchain.toml` holds an exact Rust channel, its components, and the release targets
-- `.config/mise.toml` holds Node, pnpm, Python, uv, .NET, zig as the C compiler of each musl build, and the Cargo tools the gate runs
+- `.config/mise.toml` holds Node, pnpm, Python, uv, .NET, zig as the C compiler of each musl build, the Cargo tools the gate runs, and hk
+- Git's hooks run through hk from `.config/hk.pkl`, as Rasm's do, and Renovate opens each update from `.github/renovate.json`
 - `.config/mise.toml` pins no OpenTofu: tests use the engine's fetched copy
 - Toolchain files pin this repository's own tools, and no consumer meets either
 - `cargo xtask` does the work that needs the Rust types: `write` writes the schema, generated source, and versions, and `check` fails each one stale or orphaned
+- `cargo xtask bump` rewrites each image pin of the engine's crates from `regctl`'s reads of each registry the pin names, and `regctl` sits in `.config/mise.toml`
 - Biome runs `xtask` crates for codegen, and Restate's `xtask` writes its config schema and docs
-- `mise` tasks drive pnpm, uv, maturin, and dotnet, as Temporal's sdk-dotnet does, and `mise run gate` runs every check
+- `mise` tasks drive pnpm, uv, maturin, and dotnet, as Temporal's sdk-dotnet does, and `mise run gate` runs every check as one `depends` graph
 - Workspaces of pnpm and uv sit at the root beside their lockfiles, as Biome and Rspack keep pnpm's and Turso and pydantic keep uv's
 - Both Python packages build with maturin: `bindings = "bin"` for `zirbana`, and `bindings = "pyo3"` for the worker
 - Each tool's own lockfile is committed, since this repository builds a binary: `Cargo.lock`, `pnpm-lock.yaml`, and `uv.lock`
@@ -579,6 +586,7 @@ flowchart BT
     executor["executor"] --> types
     executor --> planner
     store["store"] --> types
+    store --> providers
     drivers["drivers"] --> types
     drivers --> catalog
     drivers --> document
@@ -586,6 +594,7 @@ flowchart BT
     drivers --> store
     codegen["codegen"] --> types
     codegen --> catalog
+    codegen --> document
     cli["zirbana-cli, the binary"] --> resolver
     cli --> executor
     cli --> drivers
@@ -605,7 +614,7 @@ Edges:
 - `planner` holds Docker's request bodies through `bollard-stubs`, the models crate `bollard` re-exports, at the exact release `bollard` pins
 - `kube-core` holds `k8s-openapi` apart from `kube-client` the same way, and Omicron holds sled-agent's types apart from its client
 - `drivers` alone names `bollard` and `russh`, beside the trials of `live-tests`
-- `codegen` reads the description for builders and one record per app for each app's file, naming `catalog` for `Member` and `Property`
+- `codegen` reads the description for builders and each decoded app for its file, naming `document` for the app and its records, and `catalog` for `Member`, `Property`, and `Widening`
 - `xtask` derives the description through `codegen`, `document`, which names each crate owning option types, and `types`, and no crate names `xtask`
 - No worker crate uses an engine crate or the reverse, `tests` can use both, and `live-tests` alone uses a worker crate with `drivers`
 - `drivers` is named by `zirbana-cli` and `live-tests` alone, so a judgment `tests` checks sits in `planner`

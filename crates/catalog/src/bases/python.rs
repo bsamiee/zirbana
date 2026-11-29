@@ -1,13 +1,13 @@
 use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf, StripPrefixError};
 
 use serde::Deserialize;
 use serde_with::serde_as;
 use zirbana_types::Text;
 
 use super::DEBIAN;
-use super::closure::{Closure, ClosureError, Evaluation, Images, inside, joined, present, rooted, within};
+use super::closure::{Closure, ClosureError, Evaluation, Images, Input, inside, joined, present, rooted};
 use super::recipe::repo;
 
 // --- [MODELS] --------------------------------------------------------------------------
@@ -43,14 +43,13 @@ struct Located {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) async fn read<E>(folder: &str, snapshot: &BTreeMap<String, Vec<u8>>, run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<Closure, E>
+pub(super) async fn read<E>(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>, run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<Closure, E>
 where E: From<ClosureError> {
-    const PIN: Images =
-        Images { version: [0, 13, 10], build: "ghcr.io/astral-sh/uv:0.13.10-trixie-slim@sha256:8b48445a9a356d395bc87d0cc15d6a65e91e67424562f6de9fdcd6205ac3f040", run: DEBIAN, manager: None };
+    const PIN: Images = Images { build: "ghcr.io/astral-sh/uv:0.13.10-trixie-slim@sha256:8b48445a9a356d395bc87d0cc15d6a65e91e67424562f6de9fdcd6205ac3f040", run: DEBIAN, manager: None };
     const FILES: [&str; 4] = ["pyproject.toml", "uv.lock", ".python-version", "uv.toml"];
     const VERSIONS: [&str; 2] = [".python-version", ".python-versions"];
     let (root, folder) = rooted(folder, "uv.lock", snapshot)?;
-    let unlisted = || ClosureError::Unlisted { folder: folder.clone(), root: root.clone() };
+    let unlisted = || ClosureError::Unlisted { folder: PathBuf::from(&folder), root: PathBuf::from(&root) };
     let ancestors = Path::new(&folder).ancestors().take_while(|above| above.starts_with(&root)).map(|above| above.display().to_string());
     let version = ancestors.flat_map(|above| VERSIONS.map(|name| inside(&above, name))).find(|path| snapshot.contains_key(path));
     let files = iter::chain(present(&root, &FILES, snapshot), version).collect::<BTreeSet<_>>();
@@ -58,15 +57,22 @@ where E: From<ClosureError> {
     let read = snapshot.iter().filter(|(path, _)| files.contains(*path) || manifest(Path::new(path))).map(|(path, bytes)| (path.as_str(), bytes.as_slice())).collect::<BTreeMap<_, _>>();
     let evaluated = async |command: &[&str]| run(Evaluation { image: PIN.build, files: read.clone(), workdir: repo(&root), command: command.iter().map(|word| (*word).to_owned()).collect() }).await;
     let listed = evaluated(&["uv", "workspace", "list", "--paths"]).await?;
-    let members = String::from_utf8_lossy(&listed).lines().map(|member| within(member, &repo(""))).collect::<BTreeSet<_>>();
+    let listing = str::from_utf8(&listed).map_err(|source| ClosureError::Text { input: Input::Members(PathBuf::from(&root)), source })?;
+    let held = |line: &str| match Path::new(line).strip_prefix(repo("")) {
+        Ok(relative) => Ok(relative.display().to_string()),
+        Err(StripPrefixError { .. }) => Err(ClosureError::Escapes { path: PathBuf::from(line) }),
+    };
+    let members = listing.lines().map(held).collect::<Result<BTreeSet<_>, _>>()?;
     let pyproject = inside(&folder, "pyproject.toml");
     let stated = snapshot.get(&pyproject).filter(|_| members.contains(&folder)).ok_or_else(unlisted)?;
-    let Pyproject { project: Project { name } } = toml::from_slice(stated).map_err(|source| ClosureError::Toml { path: pyproject, source })?;
-    let exported = evaluated(&["uv", "export", "--package", &name, "--frozen", "--no-hashes", "--only-emit-local", "--format", "pylock.toml"]).await?;
-    let export = format!("`uv export --package {name}` in {}", repo(&root));
-    let Pylock { packages } = toml::from_slice(&exported).map_err(|source| ClosureError::Toml { path: export, source })?;
-    let sources = packages.into_iter().map(|Locked { local: Located { path } }| joined(&root, &path)).collect::<Result<BTreeSet<_>, _>>()?;
-    sources.contains(&folder).then_some(()).ok_or_else(|| ClosureError::Virtual { folder: folder.clone() })?;
+    let decoded = toml::from_slice(stated).map_err(|source| ClosureError::Toml { input: Input::File(pyproject.into()), source: Box::new(source) });
+    let Pyproject { project: Project { name } } = decoded?;
+    let pylock = evaluated(&["uv", "export", "--package", &name, "--frozen", "--no-hashes", "--only-emit-local", "--format", "pylock.toml"]).await?;
+    let export = Input::Export { package: name, root: PathBuf::from(&root) };
+    let Pylock { packages } = toml::from_slice(&pylock).map_err(|source| ClosureError::Toml { input: export, source: Box::new(source) })?;
+    let exported = packages.into_iter().map(|Locked { local: Located { path } }| joined(&root, &path)).collect::<Result<BTreeSet<_>, _>>()?;
+    let installed = exported.contains(&folder);
     let manifests = members.iter().filter(|member| **member != root).map(|member| inside(member, "pyproject.toml")).collect();
-    Ok(Closure { root, files, manifests, sources, stubs: BTreeSet::new(), images: PIN })
+    let sources = iter::chain(exported, [folder]).collect();
+    Ok(Closure { root, files, manifests, sources, stubs: BTreeSet::new(), installed, images: PIN })
 }

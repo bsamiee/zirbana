@@ -11,6 +11,7 @@ doctest = false # No doc comment holds an example to run
 
 [dependencies]
 nonempty-collections.workspace = true
+serde_jcs.workspace = true
 zirbana-catalog.workspace = true
 zirbana-document.workspace = true
 zirbana-providers.workspace = true

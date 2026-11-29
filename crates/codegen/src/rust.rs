@@ -5,9 +5,14 @@ use genco::lang::rust;
 use genco::quote;
 use genco::tokens::quoted;
 use heck::{AsShoutySnakeCase, AsSnakeCase, AsUpperCamelCase};
+use zirbana_document::{App, Need, given};
 use zirbana_types::Category;
 
-use crate::{App, Need, Read, Valued, header, record, records, valued};
+use crate::{Read, Valued, form, header, malformed, record, records, request, settings, unread, unset, valued};
+
+// --- [CONSTANTS] -----------------------------------------------------------------------
+
+pub const MODULE: &str = "backend";
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -19,7 +24,28 @@ struct Field {
     hidden: bool,
 }
 
+struct Reading {
+    name: String,
+    read: rust::Tokens,
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn found(readings: &[Reading], fields: &[Field]) -> rust::Tokens {
+    let names = readings.iter().map(|reading| reading.name.as_str()).collect::<Vec<_>>();
+    let single = readings.len() == 1;
+    quote! {
+        $(if !readings.is_empty() =>
+            let ($(for name in &names join (, ) => $(*name))$(if single => ,)) = (
+                $(for reading in readings => $(&reading.read),$['\r'])
+            );$['\r'])
+        Some(Self $(if fields.is_empty() { {} } else {
+            {
+                $(for field in fields => $(&field.name): $(&field.built),$['\r'])
+            }
+        }))
+    }
+}
 
 fn structure(doc: &str, name: &str, fields: &[Field]) -> rust::Tokens {
     let hidden = fields.iter().any(|field| field.hidden);
@@ -45,17 +71,19 @@ fn structure(doc: &str, name: &str, fields: &[Field]) -> rust::Tokens {
 
 #[expect(clippy::literal_string_with_formatting_args, reason = "Each such literal is a `format!` call of the module this writes, which genco prints as its tokens")]
 pub fn written(app: &App) -> Result<String, fmt::Error> {
-    fn declared(name: &str, need: &Need) -> rust::Tokens {
+    fn declared(name: &str, need: &Need<'_>) -> rust::Tokens {
         let read = valued(need).map(|Valued { property, variable: _, read, hidden }| {
-            let named = quoted(property.to_string());
-            let (typed, built) = match read {
-                Read::Text => (quote!(String), quote!(read.text(prefix, $named))),
-                Read::Port => (quote!(NonZero<u16>), quote!(read.port(prefix, $named))),
-                Read::Word(member) => (quote!($(AsUpperCamelCase(member.to_string()).to_string())), quote!(read.word(prefix, $named))),
-                Read::Flag => (quote!(bool), quote!(read.flag(prefix, $named))),
+            let field = AsSnakeCase(property.to_string()).to_string();
+            let (typed, reading) = match read {
+                Read::Text => (quote!(String), quote!(read.text($(&field)))),
+                Read::Port => (quote!(NonZero<u16>), quote!(read.port($(&field)))),
+                Read::Word => (quote!($(AsUpperCamelCase(need.member.to_string()).to_string())), quote!(read.word($(&field)))),
+                Read::Flag => (quote!(bool), quote!(read.flag($(&field)))),
             };
-            Field { doc: format!("/// Property `{property}`."), name: AsSnakeCase(property.to_string()).to_string(), typed, built, hidden }
+            let held = Field { doc: format!("/// Property `{property}`."), name: field.clone(), typed, built: quote!($(&field)?), hidden };
+            (held, Reading { name: field, read: reading })
         });
+        let (read, readings): (Vec<_>, Vec<_>) = read.unzip();
         let addressed = matches!(need.category, Category::ObjectStorage).then(|| Field {
             doc: "/// Path-style addressing, which an S3 client takes at any host name.".to_owned(),
             name: "force_path_style".to_owned(),
@@ -63,7 +91,9 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
             built: quote!(true),
             hidden: false,
         });
-        let fields = read.chain(addressed).collect::<Vec<_>>();
+        let fields = iter::chain(read, addressed).collect::<Vec<_>>();
+        let names = valued(need).map(|valued| quoted(valued.property.to_string()));
+        let count = readings.len().to_string();
         quote! {
             $(structure(&format!("/// What a key of `needs` requesting a share of `{}` gives.", need.category), name, &fields))
 
@@ -75,48 +105,48 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
                 $("/// [`Unset`] names every property `lookup` lacks or holds malformed.")
                 pub fn read(lookup: &dyn Fn(&str) -> Option<String>) -> Result<Self, Unset> {
                     let mut read = Read { lookup: &|name: &str| lookup(name).ok_or(env::VarError::NotPresent), faults: Vec::new() };
-                    let found = Self::of(&mut read, "");
+                    let found = Self::of(&mut read, [$(for property in names join (, ) => $property)]);
                     read.done(found)
                 }
 
-                fn of(read: &mut Read<'_>, prefix: &str) -> Self {
-                    Self {
-                        $(for field in &fields => $(&field.name): $(&field.built),$['\r'])
-                    }
+                fn of(read: &mut Read<'_>, [$(for reading in &readings join (, ) => $(&reading.name))]: [&str; $count]) -> Option<Self> {
+                    $(found(&readings, &fields))
                 }
             }
         }
     }
-    let name = &app.name;
-    let (needs, fixtures): (Vec<_>, Vec<_>) = app
-        .needs
+    let name = app.id.name();
+    let given = given(app).collect::<Vec<_>>();
+    let ((needs, readings), fixtures): ((Vec<_>, Vec<_>), Vec<_>) = given
         .iter()
         .map(|(key, need)| {
-            let typed = record(need);
-            let built = quote!($(&typed)::of(&mut read, $(quoted(format!("{}_", need.variable)))));
+            let typed = record(need.category, need.widening);
+            let field = AsSnakeCase(key.as_ref()).to_string();
+            let read = quote!($(&typed)::of(read, [$(for valued in valued(need) join (, ) => $(quoted(valued.variable.to_string())))]));
             let doc = format!("/// Key `{key}` of `needs`.");
-            let (constant, request) = (AsShoutySnakeCase(key.as_ref()).to_string(), quoted(need.request.to_string()));
+            let (constant, printed) = (AsShoutySnakeCase(key.as_ref()).to_string(), quoted(request(need)));
             let fixture = quote! {
                 $(&doc)
-                pub const $constant: super::Fixture<super::$(&typed)> = ($request, super::$(&typed)::read);
+                pub const $constant: super::Fixture<super::$(&typed)> = ($printed, super::$(&typed)::read);
             };
-            let field = Field { doc, name: AsSnakeCase(key.as_ref()).to_string(), typed: quote!($typed), built, hidden: false };
-            (field, fixture)
+            let held = Field { doc, name: field.clone(), typed: quote!($typed), built: quote!($(&field)?), hidden: false };
+            ((held, Reading { name: field, read }), fixture)
         })
         .unzip();
-    let settings = app.settings.iter().map(|(key, setting)| Field {
-        doc: format!("/// Setting `{key}`, read from `{}`.", setting.variable),
-        name: AsSnakeCase(key.as_ref()).to_string(),
-        typed: quote!(String),
-        built: quote!(read.text("", $(quoted(&setting.variable)))),
-        hidden: setting.secret,
+    let set = settings(app).map(|(key, variable, hidden)| {
+        let field = AsSnakeCase(key.as_ref()).to_string();
+        let held = Field { doc: format!("/// Setting `{key}`, read from `{variable}`."), name: field.clone(), typed: quote!(String), built: quote!($(&field)?), hidden };
+        (held, Reading { name: field, read: quote!(read.text($(quoted(variable.to_string())))) })
     });
-    let entries = iter::chain(needs, settings).collect::<Vec<_>>();
-    let words = app.needs.values().flat_map(valued).filter_map(|Valued { property: _, variable: _, read, hidden: _ }| match read {
-        Read::Word(member) => Some((AsUpperCamelCase(member.to_string()).to_string(), member)),
+    let (set, settings): (Vec<_>, Vec<_>) = set.unzip();
+    let entries = iter::chain(needs, set).collect::<Vec<_>>();
+    let readings = iter::chain(readings, settings).collect::<Vec<_>>();
+    let words = given.iter().flat_map(|(_, need)| valued(need).map(|valued| (valued.read, need.member))).filter_map(|(read, member)| match read {
+        Read::Word => Some((AsUpperCamelCase(member.to_string()).to_string(), member)),
         Read::Text | Read::Port | Read::Flag => None,
     });
     let words = words.collect::<BTreeSet<_>>();
+    let shown = |read: Read| malformed("{name}", "{text:?}", form(read).unwrap_or("\"{word}\""));
     let tokens: rust::Tokens = quote! {
         $(format!("// {}", header(app)))
         $(format!("//! What app `{name}` requested in its declaration, read from the variables the engine sets."))
@@ -135,9 +165,15 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
                 }
             }
         )
-        $(for (typed, need) in records(app) => $['\n']$(declared(&typed, need)))
+        $(for (typed, need) in records(&given) => $['\n']$(declared(&typed, need)))
 
         $(structure(&format!("/// What app `{name}` requested, one field per key of its `needs` and per setting."), "Resources", &entries))
+
+        impl Resources {
+            fn of($(if readings.is_empty() { _read } else { read }): &mut Read<'_>) -> Option<Self> {
+                $(found(&readings, &entries))
+            }
+        }
 
         $(format!("/// Reads every variable of app `{name}` as it stands at this call."))
         $("///")
@@ -145,12 +181,8 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
         $("///")
         $("/// [`Unset`] names every variable missing or malformed.")
         pub fn resources() -> Result<Resources, Unset> {
-            let $(if !entries.is_empty() => mut$[' '])read = Read { lookup: &|name: &str| env::var(name), faults: Vec::new() };
-            let found = Resources $(if entries.is_empty() { {} } else {
-                {
-                    $(for entry in &entries => $(&entry.name): $(&entry.built),$['\r'])
-                }
-            });
+            let mut read = Read { lookup: &|name: &str| env::var(name), faults: Vec::new() };
+            let found = Resources::of(&mut read);
             read.done(found)
         }
 
@@ -159,7 +191,7 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
 
         impl fmt::Display for Unset {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(f, $(quoted(format!("app {name} cannot read its resources: {{}}: start it with `zirbana exec {name} -- <command>`"))), self.0.join(", "))
+                write!(f, $(quoted(unread(name, "{}"))), self.0.join(", "))
             }
         }
 
@@ -175,56 +207,55 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
         $("/// A key's request in its document form, which a fixture of crate `zirbana` starts, and its record's `read`.")
         pub type Fixture<R> = (&'static str, fn(&dyn Fn(&str) -> Option<String>) -> Result<R, Unset>);
 
-        $("/// A lookup of each value by its name, and each value it lacks or holds malformed.")
+        $("/// A lookup of each value by its name, and each value it lacks or holds malformed, each read yielding its value or, with its fault kept, none.")
         struct Read<'lookup> {
             lookup: &'lookup dyn Fn(&str) -> Result<String, env::VarError>,
             faults: Vec<String>,
         }
 
         impl Read<'_> {
-            fn held(&mut self, prefix: &str, name: &str) -> (String, Option<String>) {
-                let name = format!("{prefix}{name}");
-                let fault = match (self.lookup)(&name) {
-                    Ok(held) => return (name, Some(held)),
-                    Err(env::VarError::NotPresent) => format!("{name} is not set"),
-                    Err(env::VarError::NotUnicode(held)) => format!("{name} holds \"{}\", not UTF-8 text", held.display()),
+            fn text(&mut self, name: &str) -> Option<String> {
+                let fault = match (self.lookup)(name) {
+                    Ok(text) => return Some(text),
+                    Err(env::VarError::NotPresent) => format!($(quoted(unset("{name}")))),
+                    Err(env::VarError::NotUnicode(held)) => format!($(quoted(malformed("{name}", "\"{}\"", "UTF-8 text"))), held.display()),
                 };
                 self.faults.push(fault);
-                (name, None)
+                None
             }
 
-            fn text(&mut self, prefix: &str, name: &str) -> String {
-                self.held(prefix, name).1.unwrap_or_default()
+            fn port(&mut self, name: &str) -> Option<NonZero<u16>> {
+                let text = self.text(name)?;
+                let port = Some(&text).filter(|text| !text.starts_with(['0', '+'])).and_then(|text| text.parse().ok());
+                port.or_else(|| {
+                    self.faults.push(format!($(quoted(shown(Read::Port)))));
+                    None
+                })
             }
 
-            fn port(&mut self, prefix: &str, name: &str) -> NonZero<u16> {
-                let (name, held) = self.held(prefix, name);
-                let port = held.as_deref().filter(|text| !text.starts_with(['0', '+'])).and_then(|text| text.parse().ok());
-                if let (Some(text), None) = (&held, port) {
-                    self.faults.push(format!("{name} holds {text:?}, not a port from 1 to 65535"));
+            fn word<Word: Default + fmt::Display>(&mut self, name: &str) -> Option<Word> {
+                let (text, word) = (self.text(name)?, Word::default());
+                if text == word.to_string() {
+                    return Some(word);
                 }
-                port.unwrap_or(NonZero::<u16>::MIN)
+                self.faults.push(format!($(quoted(shown(Read::Word)))));
+                None
             }
 
-            fn word<Word: Default + fmt::Display>(&mut self, prefix: &str, name: &str) -> Word {
-                let (name, held) = self.held(prefix, name);
-                let word = Word::default();
-                if let Some(text) = held.filter(|text| *text != word.to_string()) {
-                    self.faults.push(format!("{name} holds {text:?}, not \"{word}\""));
+            fn flag(&mut self, name: &str) -> Option<bool> {
+                let text = self.text(name)?;
+                match text.as_str() {
+                    "true" => Some(true),
+                    "false" => Some(false),
+                    _ => {
+                        self.faults.push(format!($(quoted(shown(Read::Flag)))));
+                        None
+                    }
                 }
-                word
             }
 
-            fn flag(&mut self, prefix: &str, name: &str) -> bool {
-                let (name, held) = self.held(prefix, name);
-                if let Some(text) = held.as_ref().filter(|text| *text != "true" && *text != "false") {
-                    self.faults.push(format!("{name} holds {text:?}, not true or false"));
-                }
-                held.is_some_and(|text| text == "true")
-            }
-
-            fn done<T>(self, found: T) -> Result<T, Unset> {
-                if self.faults.is_empty() { Ok(found) } else { Err(Unset(self.faults)) }
+            fn done<T>(self, found: Option<T>) -> Result<T, Unset> {
+                found.ok_or(Unset(self.faults))
             }
         }
 

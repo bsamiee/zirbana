@@ -7,7 +7,8 @@ use nonempty_collections::NEVec;
 use rstest::rstest;
 use zirbana_document::DocumentError;
 use zirbana_planner::PlanError;
-use zirbana_planner::supervisor::{files, prefixed, timer};
+use zirbana_planner::folder::Home;
+use zirbana_planner::supervisor::{File, files, prefixed, timer};
 use zirbana_resolver::{Resources, resolved};
 use zirbana_types::{Name, Os, Refusal, Scope};
 
@@ -39,7 +40,7 @@ enum Failure {
 
 // --- [FIXTURES]
 
-fn texts(written: BTreeMap<PathBuf, Vec<u8>>) -> Result<BTreeMap<PathBuf, String>, FromUtf8Error> { written.into_iter().map(|(path, bytes)| Ok((path, String::from_utf8(bytes)?))).collect() }
+fn texts(written: BTreeMap<PathBuf, File>) -> Result<BTreeMap<PathBuf, String>, FromUtf8Error> { written.into_iter().map(|(path, file)| Ok((path, String::from_utf8(file.bytes)?))).collect() }
 
 fn printed(written: &BTreeMap<PathBuf, String>) -> String { written.iter().map(|(path, text)| format!("{}\n{text}", path.display())).collect::<Vec<_>>().join("\n") }
 
@@ -47,7 +48,7 @@ fn rendered(stated: &str, home: &str) -> Result<BTreeMap<PathBuf, String>, Failu
     let document = decode(&format!(r#"{{"schema":"<version>","backend":"tools","local":{{"daemons":[{stated}]}}}}"#))?;
     let Resources { containers: _, daemons, instances: _ } = resolved(&document, Os::Linux).map_err(Failure::Resolved)?;
     let wanted = Name::try_new("sync")?;
-    let sync = daemons.iter().find(|candidate| candidate.id.name == wanted).ok_or(Failure::Unstated)?;
+    let sync = daemons.iter().find(|candidate| *candidate.id.name() == wanted).ok_or(Failure::Unstated)?;
     Ok(texts(files(Os::Linux, &prefixed(&document.backend, &Name::try_new("local")?), sync, Path::new(home))?)?)
 }
 
@@ -118,7 +119,7 @@ fn each_variable_is_a_line_of_its_environment_file_in_byte_order_of_names() -> O
 #[case::user_timer_of_a_home_needing_quotes(Scope::User, "/home/d $v%1", "systemd-timer-user")]
 #[case::system_timer(Scope::System, "/home/dev", "systemd-timer-system")]
 fn tend_on_linux_is_a_persistent_timer_running_the_own_copy(#[case] scope: Scope, #[case] home: &str, #[case] snapshot: &str) -> Outcome {
-    let written = printed(&texts(timer(Os::Linux, scope, Path::new(home), "1.4.2")?)?);
+    let written = printed(&texts(timer(Os::Linux, Home::new(scope, Path::new(home)))?)?).replace(concat!("/engine/", env!("CARGO_PKG_VERSION"), "/"), "/engine/<version>/");
     insta::with_settings!({ prepend_module_to_snapshot => false }, { insta::assert_snapshot!(snapshot, written) });
     Ok(())
 }

@@ -1,12 +1,11 @@
-use core::iter;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use nonempty_collections::NEVec;
 use rstest::rstest;
-use zirbana_catalog::{Member, Structure};
+use zirbana_catalog::{Extension, Member, Structure};
 use zirbana_resolver::{Home, Instance, Resources, Share, ShareKind, Work, resolved};
-use zirbana_types::{By, Category, Field, Folder, Id, Name, Os, Owner, Refusal, Rule, Subject};
+use zirbana_types::{By, Category, Field, Folder, Id, Name, Os, Owner, Refusal, Subject};
 
 use crate::document::{assert_refusals, checked};
 
@@ -33,7 +32,7 @@ fn planned(text: &str) -> Result<Result<Resources, NEVec<Refusal>>, serde_path_t
     checked(text).map(|checked| checked.and_then(|document| resolved(&document, Os::Linux)))
 }
 
-fn of(app: &str, key: &str) -> Result<Owner, Refusal> { Ok(Owner::App { app: Id { name: Name::try_new(app)? }, key: key.parse()? }) }
+fn of(app: &str, key: &str) -> Result<Owner, Refusal> { Ok(Owner::App { app: Id::try_from(Name::try_new(app)?)?, key: key.parse()? }) }
 
 // --- [HOMES]
 
@@ -43,10 +42,10 @@ fn each_queue_commits_in_its_home_and_each_stream_in_a_database_of_its_own() -> 
     fn here<const S: usize>(name: Owner, retention: &str, senders: [Owner; S]) -> Result<Work, Refusal> {
         Ok(Work { name, home: Home::Here { retention: retention.parse()?, senders: senders.into() } })
     }
-    fn there(name: Owner, receiver: &str) -> Result<Work, Refusal> { Ok(Work { name, home: Home::There(Id { name: Name::try_new(receiver)? }) }) }
-    fn database<const Q: usize, const T: usize>(owner: Owner, queues: [Result<Work, Refusal>; Q], streams: [Result<Work, Refusal>; T]) -> Result<Share, Refusal> {
+    fn there(name: Owner, receiver: &str) -> Result<Work, Refusal> { Ok(Work { name, home: Home::There(Id::try_from(Name::try_new(receiver)?)?) }) }
+    fn database<const Q: usize, const T: usize>(owner: Owner, spelling: &str, queues: [Result<Work, Refusal>; Q], streams: [Result<Work, Refusal>; T]) -> Result<Share, Refusal> {
         let (queues, streams) = (queues.into_iter().collect::<Result<_, _>>()?, streams.into_iter().collect::<Result<_, _>>()?);
-        Ok(Share { owner, kind: ShareKind::Database { extensions: BTreeSet::new(), structure: None, queues, streams } })
+        Ok(Share { owner, kind: ShareKind::Database { extensions: BTreeSet::new(), structure: None, queues, streams }, spelling: spelling.to_owned(), replicas: 1 })
     }
     let text = document(&[
         (
@@ -68,13 +67,13 @@ fn each_queue_commits_in_its_home_and_each_stream_in_a_database_of_its_own() -> 
         ("notify", r#"{"invoices":{"queue":{"name":"invoices"}}}"#),
     ]);
     let want = BTreeSet::from([
-        database(of("api", "db")?, [here(named("transcoded")?, "1d", [of("media", "transcoded")?]), there(named("uploads")?, "media")], [there(of("api", "events")?, "api")])?,
-        database(of("api", "events")?, [], [here(of("api", "events")?, "5d", [])])?,
-        database(of("media", "uploads")?, [here(named("uploads")?, "3d", [])], [])?,
-        database(of("media", "jobs")?, [here(of("media", "jobs")?, "2d", [])], [])?,
-        database(of("billing", "ledger")?, [here(named("invoices")?, "7d", [of("notify", "invoices")?]), there(of("billing", "imports")?, "billing")], [])?,
-        database(of("billing", "warehouse")?, [there(named("invoices")?, "billing"), here(of("billing", "imports")?, "9d", [])], [])?,
-        database(of("shop", "db")?, [there(named("invoices")?, "billing")], [])?,
+        database(of("api", "db")?, "api_db", [here(named("transcoded")?, "1d", [of("media", "transcoded")?]), there(named("uploads")?, "media")], [there(of("api", "events")?, "api")])?,
+        database(of("api", "events")?, "api_events", [], [here(of("api", "events")?, "5d", [])])?,
+        database(of("media", "uploads")?, "media_uploads", [here(named("uploads")?, "3d", [])], [])?,
+        database(of("media", "jobs")?, "media_jobs", [here(of("media", "jobs")?, "2d", [])], [])?,
+        database(of("billing", "ledger")?, "billing_ledger", [here(named("invoices")?, "7d", [of("notify", "invoices")?]), there(of("billing", "imports")?, "billing")], [])?,
+        database(of("billing", "warehouse")?, "billing_warehouse", [there(named("invoices")?, "billing"), here(of("billing", "imports")?, "9d", [])], [])?,
+        database(of("shop", "db")?, "shop_db", [there(named("invoices")?, "billing")], [])?,
     ]);
     let Resources { containers: _, daemons: _, instances } = planned(&text)?.map_err(Failure::Planned)?;
     let got = instances.into_iter().map(|Instance { category, shares, placed }| (category, placed, shares.into_iter().collect::<BTreeSet<_>>())).collect::<Vec<_>>();
@@ -115,8 +114,10 @@ fn each_queue_commits_in_its_home_and_each_stream_in_a_database_of_its_own() -> 
     vec![]
 )]
 fn name_past_the_limit_of_its_database_or_its_role_is_refused(#[case] apps: Vec<(String, String)>, #[case] refused: Vec<(String, String, usize)>) -> Result<(), Refusal> {
-    let want =
-        refused.iter().map(|(app, key, limit)| Ok(Refusal::Unhonored { subject: Subject::Owner(of(app, key)?), field: Field::Name, by: By::Limit(*limit) })).collect::<Result<Vec<_>, Refusal>>()?;
+    let want = refused
+        .iter()
+        .map(|(app, key, limit)| Ok(Refusal::Unhonored { subject: Box::new(Subject::Owner(of(app, key)?)), field: Field::Name, by: By::Limit(*limit), within: Box::new(Subject::Local) }))
+        .collect::<Result<Vec<_>, Refusal>>()?;
     let apps = apps.iter().map(|(name, needs)| (name.as_str(), needs.as_str())).collect::<Vec<_>>();
     assert_refusals(&document(&apps), planned, &want, "a queue's or stream's own database past 57, or a sender's role past 63, refused by its owner");
     Ok(())
@@ -142,32 +143,19 @@ fn name_past_the_limit_of_its_database_or_its_role_is_refused(#[case] apps: Vec<
     Some("./db/legacy"),
     &[]
 )]
-#[case::no_structure_beside_its_extensions(r#"{"node":{"folder":"./apps/portfolio"}}"#, r#"{"extensions":["vector"]}"#, &["vector"], None, &[])]
+#[case::no_structure_beside_its_extensions(r#"{"node":{"folder":"./apps/portfolio"}}"#, r#"{"extensions":["vector"]}"#, &[Extension::Vector], None, &[])]
 fn structure_folder_is_read_from_its_apps_folder_or_from_the_definitions_where_its_source_names_none(
     #[case] source: &str,
     #[case] postgres: &str,
-    #[case] extensions: &[&str],
+    #[case] extensions: &[Extension],
     #[case] folder: Option<&str>,
     #[case] allow: &[&str],
 ) -> Result<(), Failure> {
     let text = format!(r#"{{"schema":"<version>","backend":"studio","apps":[{{"id":"app:portfolio","source":{source},"needs":{{"db":{{"postgres":{postgres}}}}}}}]}}"#);
     let structure = folder.map(|folder| Folder::try_from(PathBuf::from(folder))).transpose()?.map(|folder| Structure { folder, allow: allow.iter().map(|hazard| (*hazard).to_owned()).collect() });
-    let want = Share { owner: of("portfolio", "db")?, kind: ShareKind::Database { extensions: extensions.iter().map(|extension| (*extension).to_owned()).collect(), structure, .. } };
+    let kind = ShareKind::Database { extensions: extensions.iter().copied().collect(), structure, .. };
+    let want = Share { owner: of("portfolio", "db")?, kind, spelling: "portfolio_db".to_owned(), replicas: 1 };
     let Resources { containers: _, daemons: _, instances } = planned(&text)?.map_err(Failure::Planned)?;
     assert_eq!(instances.into_iter().flat_map(|Instance { category: _, shares, placed: _ }| shares).collect::<Vec<_>>(), vec![want], "{text}");
-    Ok(())
-}
-
-#[rstest]
-#[case::folder_alone(r#"{"structure":"./sql"}"#, &[])]
-#[case::beside_an_extension_the_image_lacks(r#"{"extensions":["pg_cron"],"structure":"./sql"}"#, &["pg_cron"])]
-fn structure_folder_leaving_its_apps_folder_is_refused_beside_every_other_refusal_of_its_database(#[case] postgres: &str, #[case] uncreated: &[&str]) -> Result<(), Refusal> {
-    let text = format!(r#"{{"schema":"<version>","backend":"studio","apps":[{{"id":"app:portfolio","source":{{"node":{{"folder":"../outside"}}}},"needs":{{"db":{{"postgres":{postgres}}}}}}}]}}"#);
-    let escaped = Refusal::Value { rule: Rule::Folder, found: "../outside/./sql".to_owned() };
-    let uncreated = uncreated.iter().map(|extension| {
-        Ok(Refusal::Unhonored { subject: Subject::Owner(of("portfolio", "db")?), field: Field::Entry(Box::new(("extensions", (*extension).to_owned()))), by: By::Member("postgres") })
-    });
-    let want = iter::once(Ok(escaped)).chain(uncreated).collect::<Result<Vec<_>, Refusal>>()?;
-    assert_refusals(&text, planned, &want, "a folder its app's folder takes outside itself, named as joined, and the database kept for its other refusals");
     Ok(())
 }

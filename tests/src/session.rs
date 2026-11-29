@@ -4,16 +4,12 @@ use std::sync::LazyLock;
 use std::time::Instant;
 
 use rstest::rstest;
-use zirbana_planner::session::{Counts, label};
+use zirbana_planner::session::{Counts, Label, label};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
 #[expect(clippy::disallowed_methods, reason = "The planner takes each instant from its caller, and these tests run no runtime")]
 static STARTED: LazyLock<Instant> = LazyLock::new(Instant::now);
-
-const RUNNER: &str = "d6e7e4ce723c596ff700fed073c2f5c3d97030316279b62f2fde2de8eb7ded7c";
-
-const TOOLS: &str = "tools.local";
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -21,26 +17,30 @@ const TOOLS: &str = "tools.local";
 
 fn after(milliseconds: u64) -> Instant { *STARTED + Duration::from_millis(milliseconds) }
 
+fn runner() -> Label { label(71_692, 1_764_000_000, 4242) }
+
+fn tools() -> Label { label(71_693, 1_764_000_000, 4242) }
+
 fn fresh() -> Counts { Counts::new(*STARTED, Duration::from_secs(10), Duration::from_mins(1)) }
 
 // --- [LABEL]
 
 #[test]
 fn caller_label_is_the_sha256_of_its_process_id_start_and_group_in_decimal() {
-    assert_eq!(label(71_692, 1_764_000_000, 4242), "37ce72412d54753578f0a288dd1c77b5bc7885fc50b103d3d5903b4d8471b206", "`71692:1764000000:4242`");
+    assert_eq!(label(71_692, 1_764_000_000, 4242).into_inner(), "37ce72412d54753578f0a288dd1c77b5bc7885fc50b103d3d5903b4d8471b206", "`71692:1764000000:4242`");
 }
 
 // --- [DUE]
 
 #[rstest]
-#[case::one_hold_beside_a_held_label(fresh().held(TOOLS).held(RUNNER).closed(RUNNER, after(1_000)), 11_000)]
-#[case::two_holds_closed_in_turn(fresh().held(RUNNER).held(RUNNER).closed(RUNNER, after(1_000)).closed(RUNNER, after(6_000)), 16_000)]
-#[case::held_again_inside_the_wait(fresh().held(RUNNER).closed(RUNNER, after(1_000)).held(RUNNER).closed(RUNNER, after(8_000)), 18_000)]
+#[case::one_hold_beside_a_held_label(fresh().held(&tools()).held(&runner()).closed(&runner(), after(1_000)), 11_000)]
+#[case::two_holds_closed_in_turn(fresh().held(&runner()).held(&runner()).closed(&runner(), after(1_000)).closed(&runner(), after(6_000)), 16_000)]
+#[case::held_again_inside_the_wait(fresh().held(&runner()).closed(&runner(), after(1_000)).held(&runner()).closed(&runner(), after(8_000)), 18_000)]
 fn label_falls_due_ten_seconds_after_its_last_hold_closes(#[case] counts: Counts, #[case] milliseconds: u64) {
     let at = after(milliseconds);
     let (counts, early) = counts.due(*STARTED + Duration::from_nanos(milliseconds * 1_000_000 - 1));
     let (counts, due) = counts.due(at);
-    let want = (BTreeSet::new(), BTreeSet::from([RUNNER.to_owned()]));
+    let want = (BTreeSet::new(), BTreeSet::from([runner()]));
     assert_eq!((early, due), want, "a nanosecond before and at {:?} after the start, counts then {counts:?}", at.duration_since(*STARTED));
 }
 
@@ -48,14 +48,14 @@ fn label_falls_due_ten_seconds_after_its_last_hold_closes(#[case] counts: Counts
 
 #[test]
 fn removal_of_a_label_runs_once_and_answers_a_hold_made_during_it_at_its_end() {
-    let (counts, first) = fresh().held(RUNNER).closed(RUNNER, after(1_000)).due(after(11_000));
-    let counts = counts.held(RUNNER);
-    let waiting = counts.removing(RUNNER);
-    let (counts, during) = counts.closed(RUNNER, after(12_000)).due(after(30_000));
-    let counts = counts.removed(RUNNER, after(31_000));
-    let ended = !counts.removing(RUNNER);
+    let (counts, first) = fresh().held(&runner()).closed(&runner(), after(1_000)).due(after(11_000));
+    let counts = counts.held(&runner());
+    let waiting = counts.removing(&runner());
+    let (counts, during) = counts.closed(&runner(), after(12_000)).due(after(30_000));
+    let counts = counts.removed(&runner(), after(31_000));
+    let ended = !counts.removing(&runner());
     let (counts, later) = counts.due(after(31_000));
-    let once = BTreeSet::from([RUNNER.to_owned()]);
+    let once = BTreeSet::from([runner()]);
     assert_eq!((first, waiting, during, ended, later), (once.clone(), true, BTreeSet::new(), true, once), "counts then {counts:?}");
 }
 
@@ -63,12 +63,12 @@ fn removal_of_a_label_runs_once_and_answers_a_hold_made_during_it_at_its_end() {
 
 #[rstest]
 #[case::never_held(fresh(), Some(after(60_000)))]
-#[case::held(fresh().held(RUNNER), None)]
+#[case::held(fresh().held(&runner()), None)]
 #[case::the_earliest_close_of_a_later_label(
-    fresh().held(RUNNER).held(TOOLS).closed(RUNNER, after(2_000)).closed(TOOLS, after(1_000)),
+    fresh().held(&runner()).held(&tools()).closed(&runner(), after(2_000)).closed(&tools(), after(1_000)),
     Some(after(11_000))
 )]
-#[case::removing_alone(fresh().held(RUNNER).closed(RUNNER, after(1_000)).due(after(11_000)).0, None)]
+#[case::removing_alone(fresh().held(&runner()).closed(&runner(), after(1_000)).due(after(11_000)).0, None)]
 fn serve_next_wakes_when_a_label_falls_due_or_the_process_falls_idle(#[case] counts: Counts, #[case] want: Option<Instant>) {
     assert_eq!(counts.next(), want, "counts {counts:?}, from the start {:?}", want.map(|at| at.duration_since(*STARTED)));
 }
@@ -78,7 +78,7 @@ fn serve_next_wakes_when_a_label_falls_due_or_the_process_falls_idle(#[case] cou
 #[rstest]
 #[case::never_held(fresh(), 60_000)]
 #[case::removed_twice(
-    fresh().held(RUNNER).closed(RUNNER, after(1_000)).due(after(11_000)).0.removed(RUNNER, after(11_500)).removed(RUNNER, after(30_000)),
+    fresh().held(&runner()).closed(&runner(), after(1_000)).due(after(11_000)).0.removed(&runner(), after(11_500)).removed(&runner(), after(30_000)),
     71_500
 )]
 fn process_is_idle_from_a_minute_after_it_holds_no_label_and_runs_no_removal(#[case] counts: Counts, #[case] milliseconds: u64) {

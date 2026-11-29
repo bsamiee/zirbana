@@ -1,17 +1,17 @@
 use core::iter;
 use core::num::NonZero;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nonempty_collections::{NEBTreeSet, NEVec, nev};
-use zirbana_catalog::{Member, interface};
+use zirbana_catalog::{Member, Reach, interface};
 use zirbana_document::{App, Document, Environment, On, Place, Route, Scheduling, Target, answered};
-use zirbana_types::{By, Category, Domain, Field, Id, Kind, Os, ProcessReference, Refusal, Restart, Row, Scope, Start, Subject, Thing, ZoneId, grouped};
+use zirbana_types::{By, Category, Domain, Field, Id, Kind, Os, ProcessReference, Refusal, Row, Scope, Served, Subject, Thing, ZoneId, grouped};
 
 use crate::instances::{Hosting, Instance, Placed, instances};
 use crate::keep::kept;
 use crate::processes::{Run, processes};
 use crate::shares::requested;
-use crate::{Keep, Resources, split};
+use crate::{Resources, split, twice};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -32,11 +32,6 @@ pub struct Placement {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub fn placed(document: &Document, environment: &Environment) -> Result<Placement, NEVec<Refusal>> {
-    fn twice<T>(stated: impl ExactSizeIterator<Item = T>) -> bool
-    where T: Ord {
-        let count = stated.len();
-        stated.collect::<BTreeSet<_>>().len() < count
-    }
     fn routes<'document>(document: &'document Document, environment: &'document Environment) -> (Vec<Routed>, impl Iterator<Item = Refusal>) {
         let Document { schema: _, backend: _, network: _, forms: _, local: _, apps, environments } = document;
         let key = |stated: &Routed| Subject::from(Row::Route { zone: stated.zone.clone(), subdomain: stated.subdomain.clone(), path: None });
@@ -66,61 +61,83 @@ pub fn placed(document: &Document, environment: &Environment) -> Result<Placemen
         let clashes = crowded.filter_map(|(subject, holding)| NEBTreeSet::try_from_set(holding.into_iter().collect()).map(|by| Refusal::Duplicate { subject, by }));
         (routes, iter::chain(refused, clashes))
     }
-    fn proxies<'environment>(environment: &'environment Environment, routes: &'environment [Routed]) -> impl Iterator<Item = Instance<Placed>> {
+    fn proxies<'environment>(environment: &'environment Environment, routes: &[Routed], instances: &[Instance<Placed>]) -> impl Iterator<Item = Instance<Placed>> + use<'environment> {
         let (category, member) = serving(&environment.members, Category::ReverseProxy);
-        let served = environment.machines.iter().filter(|_| !routes.is_empty());
-        served.map(move |machine| {
-            let form = Hosting::Machine { member, on: machine.id.clone(), keep: Keep { start: Start::Boot, restart: Restart::Always, .. } };
+        let fronted = instances.iter().any(|instance| match (interface(instance.category).reach, &instance.placed.form) {
+            (Reach::Proxied, Hosting::Machine { member: _, on: _ }) => true,
+            (Reach::Direct, Hosting::Machine { member: _, on: _ } | Hosting::Vendor(_)) | (Reach::Proxied, Hosting::Vendor(_)) => false,
+        });
+        let served = if fronted || !routes.is_empty() { environment.machines.as_slice() } else { &[] };
+        served.iter().map(move |machine| {
+            let form = Hosting::Machine { member, on: machine.id.clone() };
             Instance { category, shares: Vec::new(), placed: Placed { id: None, form, .. } }
         })
     }
     let within = Subject::from(&environment.id);
-    let doubled = [
-        (Subject::Backend, Field::Forms, twice(document.forms.iter().map(|form| zirbana_providers::category(*form)))),
-        (within.clone(), Field::Forms, twice(environment.forms.iter().map(|form| zirbana_providers::category(*form)))),
-        (within.clone(), Field::Members, twice(environment.members.iter().map(|stated| membered(*stated).0))),
-    ];
-    let doubled = doubled.into_iter().filter_map(|(subject, field, repeated)| repeated.then_some(Refusal::Unhonored { subject, field, by: By::Twice }));
+    let backend = twice(Subject::Backend, Field::Forms, document.forms.iter().map(|form| zirbana_providers::serves(*form)));
+    let forms = twice(within.clone(), Field::Forms, environment.forms.iter().map(|form| zirbana_providers::serves(*form)));
+    let members = twice(within.clone(), Field::Members, environment.members.iter().map(|stated| Served::Category(membered(*stated).0)));
+    let doubled = iter::chain(backend, forms).chain(members);
     let here = runs(&document.apps, environment);
-    let (shares, requested) = requested(here.iter().copied());
+    let (processes, running) = processes(environment, &here);
+    let copies = processes.iter().fold(BTreeMap::<_, usize>::new(), |mut copies, run| {
+        *copies.entry(&run.process.app).or_default() += run.on.iter().map(|(_, count)| count.get()).sum::<usize>();
+        copies
+    });
+    let (shares, requested) = requested(here.iter().copied(), &within, |app| copies.get(&app.id).copied().unwrap_or_default());
     match environment.scheduling {
         Scheduling::Cluster => {
-            let (_, _, daemons) = kept(&[], &environment.daemons, Os::Linux, Scope::System, |_| Ok(()));
-            Err(NEVec::from((Refusal::Unhonored { subject: within, field: Field::Scheduling, by: By::Cluster }, doubled.chain(requested).chain(daemons).collect())))
+            let (_, _, daemons) = kept(&[], &environment.daemons, Os::Linux, Scope::System, &within, |_, _| Ok(()));
+            let clustered = Refusal::Unhonored { subject: within.into(), field: Field::Scheduling, by: By::Cluster, within: Subject::Backend.into() };
+            Err(NEVec::from((clustered, doubled.chain(requested).chain(daemons).collect())))
         }
         Scheduling::Machine => {
-            let machine = |thing: &Thing| landed_on(environment, row(environment, |stated| stated == thing));
-            let (containers, daemons, held) = kept(&environment.containers, &environment.daemons, Os::Linux, Scope::System, machine);
+            let machine = |thing: &Thing, subject: &Subject| {
+                landed_on(environment, row(environment, thing), |field, by| Refusal::Unhonored { subject: subject.clone().into(), field, by, within: within.clone().into() })
+            };
+            let (containers, daemons, held) = kept(&environment.containers, &environment.daemons, Os::Linux, Scope::System, &within, machine);
             let (instances, placing) = instances(document, environment, shares);
             let (routes, clashes) = routes(document, environment);
-            let (processes, running) = processes(environment, &here);
             let refused = doubled.chain(held).chain(requested).chain(placing).chain(clashes).chain(running).collect();
-            let instances = iter::chain(instances, proxies(environment, &routes)).collect();
+            let fronting = proxies(environment, &routes, &instances);
+            let instances = iter::chain(instances, fronting).collect();
             NEVec::try_from_vec(refused).map_or(Ok(Placement { resources: Resources { containers, daemons, instances }, processes, routes }), Err)
         }
     }
 }
 
-pub(crate) fn row(environment: &Environment, placed: impl Fn(&Thing) -> bool) -> Option<&Place> { environment.place.iter().find(|row| placed(&row.thing)) }
+pub(crate) fn row<'environment>(environment: &'environment Environment, thing: &Thing) -> Option<(Option<&'environment NEVec<Id<{ Kind::Machine }>>>, Option<NonZero<u16>>)> {
+    environment.place.iter().filter(|place| place.thing == *thing).find_map(|Place { thing: _, on, replicas }| match on {
+        Some(On::Machines(on)) => Some((Some(on), *replicas)),
+        None => Some((None, *replicas)),
+        Some(On::Form(_)) => None,
+    })
+}
 
-pub(crate) fn landing(environment: &Environment, row: Option<&Place>) -> Result<(NEVec<Id<{ Kind::Machine }>>, Option<NonZero<u16>>), Option<(Field, By)>> {
-    let stated = row.map(|Place { thing: _, on, replicas }| (on.as_ref(), *replicas));
-    match (stated, environment.machines.as_slice()) {
-        (Some((Some(On::Machines(on)), replicas)), _) => Ok((on.clone(), replicas)),
-        (Some((Some(On::Form(_)), _)), _) => Err(None),
-        (Some((None, _)) | None, []) => Err(Some((Field::Machines, By::NoMachine))),
-        (None, [_, _, ..]) => Err(Some((Field::Place, By::Several))),
+pub(crate) fn landing<R>(
+    environment: &Environment,
+    row: Option<(Option<&NEVec<Id<{ Kind::Machine }>>>, Option<NonZero<u16>>)>,
+    refused: impl Fn(Field, By) -> R,
+) -> Result<(NEVec<Id<{ Kind::Machine }>>, Option<NonZero<u16>>), R> {
+    match (row, environment.machines.as_slice()) {
+        (Some((Some(on), replicas)), _) => Ok((on.clone(), replicas)),
+        (Some((None, _)) | None, []) => Err(refused(Field::Machines, By::NoMachine)),
+        (None, [_, _, ..]) => Err(refused(Field::Place, By::Several)),
         (Some((None, replicas)), [first, rest @ ..]) => Ok((NEVec::from((first.id.clone(), rest.iter().map(|machine| machine.id.clone()).collect())), replicas)),
         (None, [only]) => Ok((nev![only.id.clone()], None)),
     }
 }
 
-pub(crate) fn landed_on(environment: &Environment, row: Option<&Place>) -> Result<Id<{ Kind::Machine }>, Option<(Field, By)>> {
-    let (on, replicas) = landing(environment, row)?;
+pub(crate) fn landed_on<R>(
+    environment: &Environment,
+    row: Option<(Option<&NEVec<Id<{ Kind::Machine }>>>, Option<NonZero<u16>>)>,
+    refused: impl Fn(Field, By) -> R,
+) -> Result<Id<{ Kind::Machine }>, R> {
+    let (on, replicas) = landing(environment, row, &refused)?;
     match (on.split_first(), replicas.map(NonZero::get)) {
-        (_, Some(2..)) => Err(Some((Field::Replicas, By::Copies))),
+        (_, Some(2..)) => Err(refused(Field::Replicas, By::Copies)),
         ((only, []), _) => Ok(only.clone()),
-        ((_, [_, ..]), _) => Err(Some((Field::On, By::Choice))),
+        ((_, [_, ..]), _) => Err(refused(Field::On, By::Choice)),
     }
 }
 

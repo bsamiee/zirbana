@@ -1,5 +1,4 @@
 use core::assert_matches;
-use std::collections::BTreeMap;
 
 use http::{Response, StatusCode};
 use oci_spec::distribution::{ParseError, Reference};
@@ -7,7 +6,7 @@ use rstest::rstest;
 use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::error::Category;
 use url::Url;
-use zirbana_planner::docker::registry::{Ask, Authorization, Step, Unread, answered};
+use zirbana_planner::docker::registry::{Ask, Authorization, Next, Unread, answered};
 use zirbana_planner::docker::{Pull, Signer};
 use zirbana_types::{AuthConfig, AuthConfigError, Credential, Refusal, Registry, Rule, Unpaired};
 
@@ -33,6 +32,10 @@ enum Failure {
     Answer(#[from] http::Error),
     #[error(transparent)]
     Url(#[from] url::ParseError),
+    #[error(transparent)]
+    Digest(#[from] oci_spec::OciSpecError),
+    #[error("the auth config holds no credential")]
+    Unheld,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -55,13 +58,9 @@ fn a_reference_s_registry_is_the_host_it_names(#[case] text: &str, #[case] want:
 #[test]
 fn docker_s_own_form_gives_each_host_its_user_and_token() -> Result<(), Failure> {
     let text = r#"{"auths":{"https://index.docker.io/v1/":{"auth":"QWxhZGRpbjpvcGVuIHNlc2FtZQ=="},"ghcr.io":{"auth":"QWxhZGRpbjpvcGVuOnNlc2FtZQ=="}}}"#;
-    let want = AuthConfig {
-        auths: BTreeMap::from([
-            (Registry::try_new("docker.io")?, Credential { user: "Aladdin".to_owned(), token: SecretString::from("open sesame") }),
-            (Registry::try_new("ghcr.io")?, Credential { user: "Aladdin".to_owned(), token: SecretString::from("open:sesame") }),
-        ]),
-    };
-    assert_eq!(text.parse::<AuthConfig>()?, want, "Docker Hub under its v1 URL, and a token holding a `:` split at the first: {text}");
+    let (held, hub, ghcr) = (text.parse::<AuthConfig>()?, Registry::try_new("docker.io")?, Registry::try_new("ghcr.io")?);
+    let read = held.auths.iter().map(|(host, credential)| (host, credential.user(), credential.token().expose_secret())).collect::<Vec<_>>();
+    assert_eq!(read, [(&hub, "Aladdin", "open sesame"), (&ghcr, "Aladdin", "open:sesame")], "Docker Hub under its v1 URL, and a token holding a `:` split at the first: {text}");
     Ok(())
 }
 
@@ -115,9 +114,9 @@ fn a_refused_value_is_never_quoted(#[case] text: &str) {
 
 // --- [ANSWERS]
 
-fn aladdin() -> Credential { Credential { user: "Aladdin".to_owned(), token: SecretString::from("open sesame") } }
+fn held() -> Result<AuthConfig, Failure> { Ok(r#"{"auths":{"ghcr.io":{"auth":"QWxhZGRpbjpvcGVuIHNlc2FtZQ=="}}}"#.parse::<AuthConfig>()?) }
 
-fn held() -> Result<AuthConfig, Failure> { Ok(AuthConfig { auths: BTreeMap::from([(Registry::try_new("ghcr.io")?, aladdin())]) }) }
+fn aladdin() -> Result<Credential, Failure> { held()?.auths.into_values().next().ok_or(Failure::Unheld) }
 
 fn answer(status: StatusCode, headers: &[(&str, &str)], body: &'static str) -> Result<Response<&'static str>, Failure> {
     Ok(headers.iter().fold(Response::builder().status(status), |built, (name, value)| built.header(*name, *value)).body(body)?)
@@ -140,7 +139,7 @@ fn anonymous_bearer(url: Url) -> Ask<'static> { Ask::Manifest { authorization: S
 fn a_manifest_answered_anonymously_is_read_at_one_digest(#[case] asked: fn(Url) -> Ask<'static>, #[case] text: &str, #[case] want: &str) -> Result<(), Failure> {
     let (config, stated) = (held()?, answer(StatusCode::OK, &[("docker-content-digest", DIGEST)], "")?);
     let read = answered(&text.parse::<Reference>()?, &config, &asked(Url::parse(TOKEN)?), &stated);
-    assert_matches!(read, Ok(Step::Pull(Pull::Anonymous { digest })) if digest == want, "{text}: a tag at the digest its registry states, a digest at its own, and no credential though one is held");
+    assert_matches!(read, Ok(Next::Pull(Pull::Anonymous { digest })) if digest.as_ref() == want, "{text}: a tag at the digest its registry states, a digest at its own, and no credential though one is held");
     Ok(())
 }
 
@@ -172,7 +171,7 @@ fn a_manifest_answered_with_no_readable_digest_names_its_header(#[case] stated: 
 fn a_bearer_challenge_asks_its_realm_for_an_anonymous_token_of_its_service_and_scope(#[case] headers: &[(&str, &str)], #[case] want: &str) -> Result<(), Failure> {
     let (config, challenged) = (held()?, answer(StatusCode::UNAUTHORIZED, headers, "")?);
     let read = answered(&TAGGED.parse::<Reference>()?, &config, &Ask::Manifest { authorization: None }, &challenged);
-    assert_matches!(read, Ok(Step::Ask(Ask::Token { url, credential: None })) if url.as_str() == want, "{headers:?}, with a credential of `ghcr.io` held");
+    assert_matches!(read, Ok(Next::Ask(Ask::Token { url, credential: None })) if url.as_str() == want, "{headers:?}, with a credential of `ghcr.io` held");
     Ok(())
 }
 
@@ -182,7 +181,7 @@ fn a_bearer_challenge_asks_its_realm_for_an_anonymous_token_of_its_service_and_s
 fn a_manifest_refused_under_no_bearer_challenge_is_asked_again_under_the_held_credential(#[case] status: StatusCode, #[case] headers: &[(&str, &str)]) -> Result<(), Failure> {
     let (config, refused) = (held()?, answer(status, headers, "")?);
     let read = answered(&TAGGED.parse::<Reference>()?, &config, &Ask::Manifest { authorization: None }, &refused);
-    assert_matches!(read, Ok(Step::Ask(Ask::Manifest { authorization: Some(Authorization::Basic { credential }) })) if *credential == aladdin(), "{status} under {headers:?}");
+    assert_matches!(read, Ok(Next::Ask(Ask::Manifest { authorization: Some(Authorization::Basic { credential }) })) if *credential == aladdin()?, "{status} under {headers:?}");
     Ok(())
 }
 
@@ -207,7 +206,7 @@ fn a_granted_token_asks_for_the_manifest_again_bearing_it(#[case] body: &'static
     let read = answered(&TAGGED.parse::<Reference>()?, &config, &anonymous_token(Url::parse(TOKEN)?), &granted);
     assert_matches!(
         read,
-        Ok(Step::Ask(Ask::Manifest { authorization: Some(Authorization::Bearer { token, url, credential: None }) })) if token.expose_secret() == "abc" && url.as_str() == TOKEN,
+        Ok(Next::Ask(Ask::Manifest { authorization: Some(Authorization::Bearer { token, url, credential: None }) })) if token.expose_secret() == "abc" && url.as_str() == TOKEN,
         "{body}"
     );
     Ok(())
@@ -231,7 +230,7 @@ fn a_token_answer_holding_no_token_is_refused_as_undecoded(#[case] body: &'stati
 fn an_anonymous_token_refused_asks_for_one_under_the_held_credential(#[case] asked: fn(Url) -> Ask<'static>, #[case] status: StatusCode) -> Result<(), Failure> {
     let (config, refused) = (held()?, answer(status, &[], "")?);
     let read = answered(&TAGGED.parse::<Reference>()?, &config, &asked(Url::parse(TOKEN)?), &refused);
-    assert_matches!(read, Ok(Step::Ask(Ask::Token { url, credential: Some(credential) })) if url.as_str() == TOKEN && *credential == aladdin(), "{status}, with no `WWW-Authenticate`");
+    assert_matches!(read, Ok(Next::Ask(Ask::Token { url, credential: Some(credential) })) if url.as_str() == TOKEN && *credential == aladdin()?, "{status}, with no `WWW-Authenticate`");
     Ok(())
 }
 
@@ -248,17 +247,17 @@ fn an_anonymous_refusal_with_no_credential_of_its_host_held_is_a_pull_that_host_
 ) -> Result<(), Failure> {
     let (config, refused, ghcr) = (AuthConfig::default(), answer(status, headers, "")?, Registry::try_new("ghcr.io")?);
     let read = answered(&TAGGED.parse::<Reference>()?, &config, &asked(Url::parse(TOKEN)?), &refused);
-    assert_matches!(read, Ok(Step::Pull(Pull::Unauthorized { host })) if host == ghcr, "{status} under {headers:?}");
+    assert_matches!(read, Ok(Next::Pull(Pull::Unauthorized { host })) if host == ghcr, "{status} under {headers:?}");
     Ok(())
 }
 
 #[test]
 fn a_token_granted_to_the_held_credential_is_borne_under_that_credential() -> Result<(), Failure> {
-    let (config, credential, granted) = (held()?, aladdin(), answer(StatusCode::OK, &[], r#"{"token":"abc"}"#)?);
+    let (config, credential, granted) = (held()?, aladdin()?, answer(StatusCode::OK, &[], r#"{"token":"abc"}"#)?);
     let read = answered(&TAGGED.parse::<Reference>()?, &config, &Ask::Token { url: Url::parse(TOKEN)?, credential: Some(&credential) }, &granted);
     assert_matches!(
         read,
-        Ok(Step::Ask(Ask::Manifest { authorization: Some(Authorization::Bearer { token, url: _, credential: Some(signer) }) })) if token.expose_secret() == "abc" && *signer == aladdin(),
+        Ok(Next::Ask(Ask::Manifest { authorization: Some(Authorization::Bearer { token, url: _, credential: Some(signer) }) })) if token.expose_secret() == "abc" && *signer == aladdin()?,
         "a token the credential of `ghcr.io` was granted"
     );
     Ok(())
@@ -266,13 +265,13 @@ fn a_token_granted_to_the_held_credential_is_borne_under_that_credential() -> Re
 
 #[test]
 fn a_manifest_read_under_the_held_credential_is_a_pull_signed_by_its_host() -> Result<(), Failure> {
-    let (config, credential, reference) = (held()?, aladdin(), TAGGED.parse::<Reference>()?);
+    let (config, credential, reference) = (held()?, aladdin()?, TAGGED.parse::<Reference>()?);
     let stated = answer(StatusCode::OK, &[("docker-content-digest", DIGEST)], "")?;
-    let want = Pull::Signed { digest: DIGEST.to_owned(), signer: Signer { host: Registry::try_new("ghcr.io")?, credential: aladdin() } };
+    let want = Pull::Signed { digest: DIGEST.parse()?, signer: Signer { host: Registry::try_new("ghcr.io")?, credential: aladdin()? } };
     let bearer = Authorization::Bearer { token: SecretString::from("abc"), url: Url::parse(TOKEN)?, credential: Some(&credential) };
     let signed = [Ask::Manifest { authorization: Some(Authorization::Basic { credential: &credential }) }, Ask::Manifest { authorization: Some(bearer) }];
     for asked in &signed {
-        assert_matches!(answered(&reference, &config, asked, &stated), Ok(Step::Pull(pull)) if pull == want, "{asked:?}");
+        assert_matches!(answered(&reference, &config, asked, &stated), Ok(Next::Pull(pull)) if pull == want, "{asked:?}");
     }
     Ok(())
 }
@@ -281,7 +280,7 @@ fn a_manifest_read_under_the_held_credential_is_a_pull_signed_by_its_host() -> R
 #[case::unauthorized(StatusCode::UNAUTHORIZED)]
 #[case::forbidden(StatusCode::FORBIDDEN)]
 fn a_held_credential_refused_ends_the_read_as_the_registry_s_own_answer(#[case] status: StatusCode) -> Result<(), Failure> {
-    let (config, credential, reference) = (held()?, aladdin(), TAGGED.parse::<Reference>()?);
+    let (config, credential, reference) = (held()?, aladdin()?, TAGGED.parse::<Reference>()?);
     let refused = answer(status, &[("www-authenticate", r#"Basic realm="ghcr.io""#)], "")?;
     let bearer = Authorization::Bearer { token: SecretString::from("abc"), url: Url::parse(TOKEN)?, credential: Some(&credential) };
     let signed = [

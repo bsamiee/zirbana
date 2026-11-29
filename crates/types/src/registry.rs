@@ -12,13 +12,14 @@ use secrecy::{ExposeSecret as _, SecretString};
 use serde::Deserialize;
 use serde_json::error::Category;
 use serde_path_to_error::Path;
-use serde_with::{MapPreventDuplicates, serde_as};
+use serde_with::{DeserializeFromStr, MapPreventDuplicates, serde_as};
 
 use crate::{Refusal, Rule};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
 pub const DOCKER_AUTH_CONFIG: &str = "DOCKER_AUTH_CONFIG";
+pub(crate) const HUB_KEY: &str = "https://index.docker.io/v1/";
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -49,8 +50,16 @@ impl From<&Reference> for Registry {
 
 #[derive(Debug, Clone)]
 pub struct Credential {
-    pub user: String,
-    pub token: SecretString,
+    user: String,
+    token: SecretString,
+}
+
+impl Credential {
+    #[must_use]
+    pub fn user(&self) -> &str { &self.user }
+
+    #[must_use]
+    pub const fn token(&self) -> &SecretString { &self.token }
 }
 
 impl PartialEq for Credential {
@@ -69,17 +78,25 @@ impl FromStr for AuthConfig {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         const HUB: &str = "docker.io";
-        #[derive(Deserialize, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
+        #[derive(DeserializeFromStr, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
         enum Key {
-            #[serde(rename = "https://index.docker.io/v1/")]
-            #[display("https://index.docker.io/v1/")]
+            #[display("{HUB_KEY}")]
             Hub,
-            #[serde(rename = "docker.io")]
-            #[display("docker.io")]
+            #[display("{HUB}")]
             Bare,
-            #[serde(untagged)]
             #[display("{_0}")]
             Host(String),
+        }
+        impl FromStr for Key {
+            type Err = !;
+
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                Ok(match s {
+                    HUB_KEY => Self::Hub,
+                    HUB => Self::Bare,
+                    host => Self::Host(host.to_owned()),
+                })
+            }
         }
         #[serde_as]
         #[derive(Deserialize)]
@@ -138,7 +155,8 @@ pub enum Unpaired {
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum AuthConfigError {
     #[error(
-        "`DOCKER_AUTH_CONFIG` holds no Docker auth config: {} at `{path}`",
+        "`{}` holds no Docker auth config: {} at `{path}`",
+        DOCKER_AUTH_CONFIG,
         match category {
             Category::Io => "an unread byte",
             Category::Syntax => "text that is no JSON",
@@ -147,6 +165,6 @@ pub enum AuthConfigError {
         }
     )]
     Unread { path: Path, category: Category },
-    #[error("`DOCKER_AUTH_CONFIG` holds no Docker auth config: {}", _0.iter().format_with("; ", |(key, reason), write| write(&format_args!("{reason} at `auths.{key}`"))))]
+    #[error("`{}` holds no Docker auth config: {}", DOCKER_AUTH_CONFIG, _0.iter().format_with("; ", |(key, reason), write| write(&format_args!("{reason} at `auths.{key}`"))))]
     Refused(NEVec<(String, Unpaired)>),
 }

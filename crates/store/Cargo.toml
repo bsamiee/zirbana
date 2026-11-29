@@ -31,9 +31,11 @@ serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
 serde_with.workspace = true
+strum.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["rt", "time"] }
+zirbana-providers.workspace = true
 zirbana-types.workspace = true
 
 [lints]

@@ -1,17 +1,17 @@
 use core::cmp::Reverse;
 use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::{Path, PathBuf, StripPrefixError};
 
 use jsonc_parser::ParseOptions;
-use jsonc_parser::errors::ParseError;
 use semver::Version;
 use serde::Deserialize;
-use serde::de::{Error as _, IgnoredAny};
+use serde::de::IgnoredAny;
 use serde_with::{DefaultOnNull, DisplayFromStr, serde_as};
 
-use super::closure::{Closure, ClosureError, Evaluation, Images, inside, joined, nearest};
+use super::closure::{Closure, ClosureError, Evaluation, Images, Input, inside, nearest, stated};
 use super::recipe::repo;
+use crate::tagged;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -27,6 +27,22 @@ pub enum Roll {
     LatestFeature,
     LatestMinor,
     LatestMajor,
+}
+
+#[derive(Clone, Copy)]
+enum Kept {
+    Sdk,
+    Band,
+    Minor,
+    Major,
+    Nothing,
+}
+
+#[derive(Clone, Copy)]
+enum Pick {
+    Stated,
+    Lowest,
+    Latest,
 }
 
 // --- [MODELS] --------------------------------------------------------------------------
@@ -57,17 +73,15 @@ struct Graph {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) async fn read<E>(project: &str, snapshot: &BTreeMap<String, Vec<u8>>, run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<Closure, E>
+pub(super) async fn read<E>(project: &Path, snapshot: &BTreeMap<String, Vec<u8>>, run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<Closure, E>
 where E: From<ClosureError> {
     const SDKS: [Images; 2] = [
         Images {
-            version: [11, 0, 100],
             build: "mcr.microsoft.com/dotnet/sdk:11.0.100@sha256:2794448a07118a6eaf00f29ab5d2bf44928517ce5ff86505a63a69230374f599",
             run: "mcr.microsoft.com/dotnet/runtime-deps:11.0.0@sha256:b392cb6e185b0c02cd8066b8b3b2e78d58f7cc15ba5d52ea3e2bfe8f3c0060f9",
             manager: None,
         },
         Images {
-            version: [10, 0, 404],
             build: "mcr.microsoft.com/dotnet/sdk:10.0.404@sha256:8c6edfb26c85153f236d26efebd9ad349aec403583f343f201ee67838b23658d",
             run: "mcr.microsoft.com/dotnet/runtime-deps:10.0.15@sha256:e6702e45635272155c2aa35568bcbdb975595c0afa73e2656a973d0a87703282",
             manager: None,
@@ -88,37 +102,49 @@ where E: From<ClosureError> {
         allow_extended_string_escapes: false,
     };
     let folder = |path: &str| Path::new(path).parent().into_iter().collect::<PathBuf>().display().to_string();
-    let project = joined("", project)?;
+    let project = stated(project);
     let (root, global) = match nearest(&folder(&project), "global.json", snapshot) {
         Some(root) => {
             let path = inside(&root, "global.json");
-            let text = String::from_utf8_lossy(&snapshot[&path]);
-            let decoded = jsonc_parser::parse_to_serde_value::<Global>(text.strip_prefix('\u{feff}').unwrap_or(&text), &STRICT);
-            let Global { sdk } = decoded.map_err(|source| ClosureError::Global { path: path.clone(), source })?;
-            (root, Some((path, sdk)))
+            let text = str::from_utf8(&snapshot[&path]).map_err(|source| ClosureError::Text { input: Input::File(PathBuf::from(&path)), source })?;
+            let decoded = jsonc_parser::parse_to_serde_value::<Global>(text.strip_prefix('\u{feff}').unwrap_or(text), &STRICT);
+            let Global { sdk } = decoded.map_err(|source| ClosureError::Global { path: PathBuf::from(&path), source })?;
+            (root, Some((PathBuf::from(path), sdk)))
         }
         None => (String::new(), None),
     };
-    snapshot.contains_key(&project).then_some(()).ok_or_else(|| ClosureError::Unlisted { folder: project.clone(), root: root.clone() })?;
-    let rolled = |path: String, stated: Version, roll: Roll| {
-        let pinned = |Images { version: [major, minor, patch], build: _, run: _, manager: _ }: &Images| Version::new(*major, *minor, *patch);
-        let banded = |version: &Version| [version.major, version.minor, version.patch / 100];
-        let (shared, preferred, lowest) = match roll {
-            Roll::Disable => (None, true, false),
-            Roll::Patch => (Some(3), true, false),
-            Roll::LatestPatch => (Some(3), false, false),
-            Roll::Feature => (Some(2), false, true),
-            Roll::LatestFeature => (Some(2), false, false),
-            Roll::Minor => (Some(1), false, true),
-            Roll::LatestMinor => (Some(1), false, false),
-            Roll::Major => (Some(0), false, true),
-            Roll::LatestMajor => (Some(0), false, false),
+    snapshot.contains_key(&project).ok_or_else(|| ClosureError::Unlisted { folder: PathBuf::from(&project), root: PathBuf::from(&root) })?;
+    let pinned = |images: &Images| {
+        let [major, minor, patch] = tagged(images.build).map(u64::from);
+        Version::new(major, minor, patch)
+    };
+    let rolled = |path: PathBuf, wanted: Version, roll: Roll| {
+        let banded = |version: &Version| (version.major, version.minor, version.patch / 100);
+        let (kept, pick) = match roll {
+            Roll::Disable => (Kept::Sdk, Pick::Stated),
+            Roll::Patch => (Kept::Band, Pick::Stated),
+            Roll::LatestPatch => (Kept::Band, Pick::Latest),
+            Roll::Feature => (Kept::Minor, Pick::Lowest),
+            Roll::LatestFeature => (Kept::Minor, Pick::Latest),
+            Roll::Minor => (Kept::Major, Pick::Lowest),
+            Roll::LatestMinor => (Kept::Major, Pick::Latest),
+            Roll::Major => (Kept::Nothing, Pick::Lowest),
+            Roll::LatestMajor => (Kept::Nothing, Pick::Latest),
         };
-        let scoped = |pin: &Version| shared.is_some_and(|kept| banded(pin).into_iter().take(kept).eq(banded(&stated).into_iter().take(kept)));
-        let exact = SDKS.into_iter().find(|images| pinned(images) == stated).filter(|_| preferred);
-        let admitted = SDKS.into_iter().filter(|images| scoped(&pinned(images)) && pinned(images).cmp_precedence(&stated).is_ge());
-        let best = admitted.max_by_key(|images| (lowest.then(|| Reverse(banded(&pinned(images)))), images.version));
-        exact.or(best).ok_or(ClosureError::Unrolled { path, version: stated, roll })
+        let holds = |pin: &Version| match kept {
+            Kept::Sdk => *pin == wanted,
+            Kept::Band => banded(pin) == banded(&wanted),
+            Kept::Minor => (pin.major, pin.minor) == (wanted.major, wanted.minor),
+            Kept::Major => pin.major == wanted.major,
+            Kept::Nothing => true,
+        };
+        let admitted = SDKS.into_iter().filter(|images| holds(&pinned(images)) && pinned(images).cmp_precedence(&wanted).is_ge());
+        let chosen = match pick {
+            Pick::Stated => SDKS.into_iter().find(|images| pinned(images) == wanted).or_else(|| admitted.max_by_key(pinned)),
+            Pick::Lowest => admitted.max_by_key(|images| (Reverse(banded(&pinned(images))), pinned(images))),
+            Pick::Latest => admitted.max_by_key(pinned),
+        };
+        chosen.ok_or(ClosureError::Unrolled { path, version: wanted, roll })
     };
     let [newest, ..] = SDKS;
     let images = match global {
@@ -126,8 +152,8 @@ where E: From<ClosureError> {
         Some((path, Sdk { version: Some(version), roll_forward })) => rolled(path, version, roll_forward.unwrap_or(Roll::Patch))?,
         Some((path, Sdk { version: None, roll_forward })) => match roll_forward.unwrap_or(Roll::LatestMajor) {
             Roll::LatestMajor => newest,
-            Roll::Disable | Roll::Patch | Roll::LatestPatch | Roll::Feature | Roll::LatestFeature | Roll::Minor | Roll::LatestMinor | Roll::Major =>
-                return Err(ClosureError::Global { path, source: ParseError::missing_field("version") }.into()),
+            roll @ (Roll::Disable | Roll::Patch | Roll::LatestPatch | Roll::Feature | Roll::LatestFeature | Roll::Minor | Roll::LatestMinor | Roll::Major) =>
+                return Err(ClosureError::Unversioned { path, roll }.into()),
         },
     };
     let msbuild = |path: &Path| {
@@ -144,15 +170,20 @@ where E: From<ClosureError> {
     let script = "dotnet msbuild \"$1\" -target:GenerateRestoreGraphFile -property:RestoreGraphOutputPath=/tmp/graph.json -nologo -verbosity:quiet >&2 && cat /tmp/graph.json";
     let printed = run(evaluation(script, vec![repo(&project)])).await?;
     let graph = serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(&printed));
-    let Graph { restore } = graph.map_err(|source| ClosureError::Json { path: format!("the restore graph of {project}"), source })?;
-    let held = |text: &str| text.strip_prefix(&repo("")).and_then(|rest| rest.strip_prefix('/')).map(str::to_owned);
-    let projects = restore.into_keys().map(|key| held(&key).ok_or_else(|| ClosureError::Unlisted { folder: key, root: root.clone() })).collect::<Result<BTreeSet<_>, _>>()?;
+    let Graph { restore } = graph.map_err(|source| ClosureError::Json { input: Input::Graph(PathBuf::from(&project)), source })?;
+    let held = |text: &str| Path::new(text).strip_prefix(repo("")).map(|path| path.display().to_string());
+    let unlisted = |key: String| ClosureError::Unlisted { folder: PathBuf::from(key), root: PathBuf::from(&root) };
+    let projects = restore.into_keys().map(|key| held(&key).map_err(|StripPrefixError { .. }| unlisted(key))).collect::<Result<BTreeSet<_>, _>>()?;
     let each = projects.iter().map(|member| repo(member)).collect();
     let preprocessed = run(evaluation("for project; do dotnet msbuild \"$project\" -preprocess -nologo || exit; done", each)).await?;
-    let preprocessed = String::from_utf8_lossy(&preprocessed);
-    let imported = preprocessed.lines().filter_map(|line| held(line.trim())).filter(|path| evaluated.contains_key(path.as_str()) && !projects.contains(path));
+    let preprocessed = str::from_utf8(&preprocessed).map_err(|source| ClosureError::Text { input: Input::Preprocessed((&root).into()), source });
+    let preprocessed = preprocessed?;
+    let imported = preprocessed.lines().filter_map(|line| match held(line.trim()) {
+        Ok(path) if evaluated.contains_key(path.as_str()) && !projects.contains(&path) => Some(path),
+        Ok(_) | Err(StripPrefixError { .. }) => None,
+    });
     let folders = projects.iter().map(|member| folder(member)).collect::<BTreeSet<_>>();
     let hosted = folders.iter().flat_map(|at| Path::new(at).ancestors()).flat_map(|above| HOST.map(|name| above.join(name).display().to_string()));
     let files = imported.chain(hosted.filter(|host| snapshot.contains_key(host))).collect();
-    Ok(Closure { root, files, manifests: projects, sources: folders, stubs: BTreeSet::new(), images })
+    Ok(Closure { root, files, manifests: projects, sources: folders, stubs: BTreeSet::new(), installed: true, images })
 }

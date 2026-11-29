@@ -13,16 +13,15 @@ use http::{Request, Response, StatusCode};
 use http_body_util::BodyExt as _;
 use hyper::body::Bytes;
 use hyper::client::conn::http1;
-use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
+use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::{Connect, HttpConnector};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::TokioIo;
 use tar::{Archive, EntryType};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::time::error::Elapsed;
-use tokio::{task, time};
+use tokio::task;
 use url::Url;
-use zirbana_store::written;
+use zirbana_store::{requested, written};
 
 use crate::{Call, DriverError};
 
@@ -35,25 +34,6 @@ pub(crate) enum Packed {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(crate) fn client() -> io::Result<Client<HttpsConnector<HttpConnector>, String>> {
-    Ok(Client::builder(TokioExecutor::new()).build(HttpsConnectorBuilder::new().with_native_roots()?.https_only().enable_http1().build()))
-}
-
-pub(crate) async fn requested<C>(client: &Client<C, String>, call: &Call, within: Duration, request: Request<String>) -> Result<Response<Bytes>, DriverError>
-where C: Connect + Clone + Send + Sync + 'static {
-    let stalled = |Elapsed { .. }| DriverError::Stalled { call: call.clone(), within };
-    let answer = time::timeout(within, client.request(request)).await.map_err(stalled)?;
-    let (head, mut body) = answer.map_err(|source| DriverError::Sent { call: call.clone(), source: Box::new(source) })?.into_parts();
-    let mut bytes = Vec::new();
-    while let Some(frame) = time::timeout(within, body.frame()).await.map_err(stalled)? {
-        let read = frame.map_err(|source| DriverError::Exchange { call: call.clone(), source })?;
-        if let Some(data) = read.data_ref() {
-            bytes.extend_from_slice(data);
-        }
-    }
-    Ok(Response::from_parts(head, Bytes::from(bytes)))
-}
 
 pub(crate) async fn exchanged<S>(stream: S, call: &Call, request: Request<String>) -> Result<Response<Bytes>, DriverError>
 where S: AsyncRead + AsyncWrite + Unpin {
@@ -71,12 +51,12 @@ where S: AsyncRead + AsyncWrite + Unpin {
     answer.map_err(broken)
 }
 
-pub(crate) async fn fetched(client: &Client<HttpsConnector<HttpConnector>, String>, url: &'static str, sha256: &'static str) -> Result<Vec<u8>, DriverError> {
+pub(crate) async fn fetched(client: &Client<HttpsConnector<HttpConnector>, String>, url: &'static str, sha256: [u8; 32]) -> Result<Vec<u8>, DriverError> {
     const SILENCE: Duration = Duration::from_secs(30);
     let call = Call::Fetch { url };
     let got = async |at: &Url| -> Result<Response<Bytes>, DriverError> {
         let request = Request::get(at.as_str()).body(String::new()).map_err(|source| DriverError::Request { call: call.clone(), source })?;
-        requested(client, &call, SILENCE, request).await
+        requested(client, SILENCE, request).await.map_err(|source| DriverError::Sent { call: call.clone(), source })
     };
     #[expect(clippy::expect_used, reason = "Each URL `fetched` reads is a pin of the engine's own, an absolute `https` URL")]
     let mut at = Url::parse(url).expect("an absolute URL");
@@ -91,11 +71,11 @@ pub(crate) async fn fetched(client: &Client<HttpsConnector<HttpConnector>, Strin
         return Err(DriverError::Answered { call, status: answer.status(), body: String::from_utf8_lossy(answer.body()).into_owned() });
     }
     let bytes = Vec::from(answer.into_body());
-    let found = hex::encode(Hash::hash(&bytes));
+    let found = Hash::hash(&bytes);
     if found == sha256 { Ok(bytes) } else { Err(DriverError::Mismatch { url, pinned: sha256, found }) }
 }
 
-pub(crate) async fn installed(client: &Client<HttpsConnector<HttpConnector>, String>, url: &'static str, sha256: &'static str, packed: Packed) -> Result<(), DriverError> {
+pub(crate) async fn installed(client: &Client<HttpsConnector<HttpConnector>, String>, url: &'static str, sha256: [u8; 32], packed: Packed) -> Result<(), DriverError> {
     fn unpacked<R>(source: R, root: &Path, member: &Path) -> io::Result<bool>
     where R: Read {
         Archive::new(GzDecoder::new(source)).entries()?.try_fold(false, |held, entry| {
@@ -118,7 +98,7 @@ pub(crate) async fn installed(client: &Client<HttpsConnector<HttpConnector>, Str
         Err(absent) if absent.kind() == io::ErrorKind::NotFound => Vec::new(),
         read => read?,
     };
-    if received == sha256.as_bytes() && fs_err::tokio::try_exists(&program).await? {
+    if received == sha256 && fs_err::tokio::try_exists(&program).await? {
         return Ok(());
     }
     let bytes = fetched(client, url, sha256).await?;
@@ -127,7 +107,7 @@ pub(crate) async fn installed(client: &Client<HttpsConnector<HttpConnector>, Str
             Packed::File { program: _ } => written(&program, Permissions::from_mode(0o755), bytes.as_slice())?,
             Packed::Tarball { root, member } => unpacked(bytes.as_slice(), &root, Path::new(member))?.ok_or(DriverError::Unpacked { url, member })?,
         }
-        Ok(written(&receipt, Permissions::from_mode(0o644), sha256.as_bytes())?)
+        Ok(written(&receipt, Permissions::from_mode(0o644), sha256.as_slice())?)
     });
     stamped.await.map_err(io::Error::from)?
 }

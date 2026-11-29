@@ -3,15 +3,40 @@ use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
-use nonempty_collections::NEVec;
+use nonempty_collections::{NEVec, nev};
 use secrecy::SecretString;
 use zirbana_catalog::Member;
 use zirbana_planner::PlanError;
-use zirbana_planner::share::{Acl, Call, Step, Wanted, migrator};
+use zirbana_planner::docker::Project;
+use zirbana_planner::share::{Acl, Action, Step, Wanted, migrator};
 use zirbana_store::Share;
 use zirbana_types::{Generated, Name};
 
 use crate::DriverError;
+use crate::docker::Docker;
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Procedure {
+    Postgres,
+    Valkey,
+    Seaweedfs,
+    Traefik { unlocked: Vec<(Name, String)> },
+}
+
+impl TryFrom<Member> for Procedure {
+    type Error = DriverError;
+
+    fn try_from(value: Member) -> Result<Self, Self::Error> {
+        match value {
+            Member::Postgres => Ok(Self::Postgres),
+            Member::Valkey => Ok(Self::Valkey),
+            Member::Seaweedfs => Ok(Self::Seaweedfs),
+            Member::Rustfs | Member::Traefik | Member::Zitadel => Err(DriverError::Unshared { member: value }),
+        }
+    }
+}
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -23,7 +48,8 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 pub enum Steps {
     Databases(Vec<Step>),
     Users(Vec<Acl>),
-    Buckets(Vec<Call>),
+    Buckets(Vec<Action>),
+    Routers(Option<Vec<u8>>),
 }
 
 struct Instance<'record> {
@@ -43,9 +69,8 @@ impl<'record> Instance<'record> {
         Self { name, record, secrets: held.collect() }
     }
 
-    fn port(&self, container: NonZero<u16>) -> Result<u16, DriverError> {
-        let loopback = self.record.ports.get(&container).copied().map(NonZero::get);
-        loopback.ok_or_else(|| PlanError::Unported { container: self.name.clone(), port: container }.into())
+    fn port(&self, container: NonZero<u16>) -> Result<NonZero<u16>, DriverError> {
+        self.record.ports.get(&container).copied().ok_or_else(|| PlanError::Unported { ports: nev![(self.name.clone(), container)] }.into())
     }
 
     fn secret(&self, word: Generated) -> Result<&'record SecretString, DriverError> { self.record.secrets.get(&word).ok_or_else(|| DriverError::Unkept { instance: self.name.clone(), word }) }
@@ -62,27 +87,41 @@ impl<'record> Instance<'record> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn planned(member: Member, instance: &Name, record: &zirbana_store::Instance, wanted: &[Wanted<'_>]) -> Result<Steps, NEVec<DriverError>> {
+pub async fn planned(
+    procedure: &Procedure,
+    docker: &Docker,
+    project: &Project,
+    instance: &Name,
+    record: &zirbana_store::Instance,
+    wanted: &[Wanted<'_>],
+    bound: NonZero<usize>,
+) -> Result<Steps, NEVec<DriverError>> {
     let held = Instance::new(instance, record);
-    match member {
-        Member::Postgres => postgres::planned(&held, wanted).await.map(Steps::Databases),
-        Member::Valkey => valkey::planned(&held, wanted).await.map(Steps::Users),
-        Member::Seaweedfs => seaweedfs::planned(&held, wanted).await.map(Steps::Buckets),
-        Member::Rustfs | Member::Traefik | Member::Zitadel => Err(DriverError::Unshared { member }.into()),
+    match procedure {
+        Procedure::Postgres => postgres::planned(docker, project, &held, wanted, bound).await.map(Steps::Databases),
+        Procedure::Valkey => valkey::planned(&held, wanted, bound).await.map(Steps::Users),
+        Procedure::Seaweedfs => seaweedfs::planned(&held, wanted, bound).await.map(Steps::Buckets),
+        Procedure::Traefik { unlocked } => traefik::planned(docker, project, instance, unlocked).await.map(Steps::Routers),
     }
 }
 
-pub async fn carried(instance: &Name, record: &zirbana_store::Instance, steps: &Steps) -> Result<(), NEVec<DriverError>> {
+pub async fn carried(docker: &Docker, project: &Project, instance: &Name, record: &zirbana_store::Instance, steps: &Steps) -> Result<(), NEVec<DriverError>> {
     let held = Instance::new(instance, record);
     match steps {
-        Steps::Databases(databases) => postgres::carried(&held, databases).await,
+        Steps::Databases(databases) => postgres::carried(docker, project, &held, databases).await,
         Steps::Users(users) => valkey::carried(&held, users).await,
         Steps::Buckets(buckets) => seaweedfs::carried(&held, buckets).await,
+        Steps::Routers(routers) => traefik::carried(docker, project, instance, routers.as_deref()).await,
     }
+}
+
+fn container(project: &Project, instance: &Name, unit: Option<&str>) -> Result<String, DriverError> {
+    zirbana_planner::docker::unit(project, instance, unit).map_err(|refusal| PlanError::Refused(NEVec::new(refusal)).into())
 }
 
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
 pub mod postgres;
 mod seaweedfs;
+mod traefik;
 mod valkey;

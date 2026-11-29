@@ -156,7 +156,7 @@ async fn on_r2_two_runs_at_once_hold_one_lock_and_each_object_sits_sealed_to_the
             }
             (Err(one), Err(_)) => return Err(one.into()),
         };
-        let unheld = unlocked(&store, unit.clone()).await?;
+        let unheld = unlocked(&store, unit.clone()).await?.transpose()?;
         let next = locked(&store, unit.clone(), &carl).await?;
         let outdated = released(&store, winner).await;
         released(&store, next).await?;
@@ -242,8 +242,8 @@ async fn on_b2_the_store_is_refused_by_name_and_nothing_is_written() -> Result<(
     let cleaned = removed(&store, &own, &backend).await;
     let ((check, lock, left), ()) = (ran?, cleaned?);
 
-    assert_matches!(&check, Err(StoreError::Unlocking { bucket, status: StatusCode::NOT_IMPLEMENTED }) if *bucket == name, "refused at the first plan by name");
-    assert_matches!(&lock, Err(StoreError::Unlocking { bucket, status: StatusCode::NOT_IMPLEMENTED }) if *bucket == name, "no lock is taken on a bucket that holds none");
+    assert_matches!(&check, Err(StoreError::Unconditional { bucket }) if *bucket == name, "refused at the first plan by name");
+    assert_matches!(&lock, Err(StoreError::Unconditional { bucket }) if *bucket == name, "no lock is taken on a bucket that holds none");
     assert_eq!(left, Vec::<String>::new(), "a refused write leaves nothing");
     Ok(())
 }

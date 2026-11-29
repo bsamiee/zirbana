@@ -21,12 +21,12 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio::process::Command;
 use tokio::time::{self, Instant};
-use zirbana_catalog::{Machine, Member, machine, secrets};
+use zirbana_catalog::{Machine, Member, Use, form};
 use zirbana_drivers::DriverError;
 use zirbana_drivers::docker::{Docker, changed, daemon, observed, reached};
 use zirbana_executor::applied;
 use zirbana_planner::PlanError;
-use zirbana_planner::docker::{Change, Image, Project, Steps, Wanted, network, part, planned, project, published};
+use zirbana_planner::docker::{Change, Formed, Image, Observed, Steps, Wanted, network, parts, planned, project, published};
 use zirbana_store::{Part, Record, StoreError, drawn, ported, updated};
 use zirbana_types::{Category, Generated, Name};
 
@@ -34,6 +34,8 @@ use zirbana_types::{Category, Generated, Name};
 enum Unstarted {
     #[error("drivers failed: {0:?}")]
     Drivers(NEVec<DriverError>),
+    #[error("planning failed: {0:?}")]
+    Plans(NEVec<PlanError>),
     #[error(transparent)]
     Plan(#[from] PlanError),
     #[error(transparent)]
@@ -44,6 +46,10 @@ enum Unstarted {
     Docker(#[from] bollard::errors::Error),
     #[error(transparent)]
     Io(#[from] io::Error),
+}
+
+impl From<NEVec<PlanError>> for Unstarted {
+    fn from(value: NEVec<PlanError>) -> Self { Self::Plans(value) }
 }
 
 async fn socket() -> io::Result<PathBuf> {
@@ -86,23 +92,24 @@ async fn twice<T>(case: &Case<'_>, reach: impl AsyncFn(&Case<'_>, &Record, &Mach
 
     async fn plan(case: &Case<'_>) -> Result<(Record, Machine<Wanted>, Steps), Unstarted> {
         let Case { docker, folder, backend, instance, category, member } = case;
-        let (held, networks, listed, volumes) = observed(docker, backend, BOUND).await.map_err(Unstarted::Drivers)?;
-        let (names, publishing) = (volumes.iter().map(|volume| volume.name.clone()).collect::<BTreeSet<_>>(), published(&held));
+        let project = project(backend, &Name::try_new("local").map_err(io::Error::other)?);
+        let seen = observed(docker, &project, BOUND).await.map_err(Unstarted::Drivers)?;
+        let (names, publishing) = (seen.volumes.iter().map(|volume| volume.name.clone()).collect::<BTreeSet<_>>(), published(&seen.containers));
         let (owned, (category, member)) = (instance.clone(), (*category, *member));
-        let read = secrets(category, member).ok_or_else(|| io::Error::other("the catalog gives this member no machine form"))?;
+        let stated = form(category, member).ok_or_else(|| io::Error::other("the catalog gives this member no machine form"))?;
         let volume = format!("zirbana.{backend}.local.{instance}");
-        let record = updated(folder, backend, move |record| {
-            let drawn = drawn(record, &[Part { instance: owned.clone(), volume: &volume, secrets: read }], &names, UnwrapErr(SysRng)).map_err(StoreError::Lost)?;
+        let (record, ()) = updated(folder, backend, move |record| {
+            let drawn = drawn(record, &[Part { instance: owned.clone(), volume: Some(volume.as_str()), secrets: stated.secrets() }], &names, UnwrapErr(SysRng)).map_err(StoreError::Lost)?;
             let secrets = drawn.instances.get(&owned).map(|drew| &drew.secrets).ok_or_else(|| io::Error::other("the store drew no record of the instance"))?;
-            let Machine { units } = machine(category, member, &owned, secrets).ok_or_else(|| io::Error::other("the store drew no secret the member reads"))?;
+            let Machine { units } = stated.machine(&owned, Use::Deployed, secrets).map_err(|missing| io::Error::other(format!("the store drew no secret the member reads: {missing:?}")))?;
             let ports = units.iter().map(|unit| (&owned, unit.port)).collect::<Vec<_>>();
-            Ok(ported(&drawn, ports, &publishing, &BTreeSet::new())?.0)
+            Ok((ported(&drawn, ports, &publishing, &BTreeSet::new())?.0, ()))
         })
         .await?;
         let kept = record.instances.get(instance).ok_or_else(|| io::Error::other("the store kept no record of the instance"))?;
-        let formed = machine(category, member, instance, &kept.secrets).ok_or_else(|| io::Error::other("the store kept no secret the member reads"))?;
-        let part = part(&Project { name: &project(backend), session: &project(backend) }, instance, member, formed, &kept.ports, &[], &daemon(docker).await?)?;
-        let steps = planned(&project(backend), &[], slice::from_ref(&part), &held, &networks, &listed, &volumes)?;
+        let formed = stated.machine(instance, Use::Deployed, &kept.secrets).map_err(|missing| io::Error::other(format!("the store kept no secret the member reads: {missing:?}")))?;
+        let part = parts(&project, vec![Formed { instance: instance.clone(), category: category, member, machine: formed, ports: &kept.ports }], &[], &daemon(docker).await?)?.into_iter().next().ok_or_else(|| io::Error::other("`parts` gave no machine of the one part"))?;
+        let steps = planned(&project, &[], slice::from_ref(&part), &seen)?;
         Ok((record, part, steps))
     }
 
@@ -123,7 +130,8 @@ async fn twice<T>(case: &Case<'_>, reach: impl AsyncFn(&Case<'_>, &Record, &Mach
     }
 
     async fn ended(case: &Case<'_>, record: &Record) -> Result<(), Unstarted> {
-        let (held, _, _, _) = observed(case.docker, &case.backend, BOUND).await.map_err(Unstarted::Drivers)?;
+        let Observed { containers: held, networks: _, listed: _, volumes: _ } =
+            observed(case.docker, &project(&case.backend, &Name::try_new("local").map_err(io::Error::other)?), BOUND).await.map_err(Unstarted::Drivers)?;
         for name in held.iter().filter_map(|held| held.name.as_deref()) {
             Box::pin(changed(case.docker, Change::Remove { name: name.trim_start_matches('/').to_owned() })).await.map_err(Unstarted::Drivers)?;
         }
@@ -144,13 +152,14 @@ async fn twice<T>(case: &Case<'_>, reach: impl AsyncFn(&Case<'_>, &Record, &Mach
                 Err(error) => Err(error),
             }
         }
-        let (held, networks, listed, volumes) = observed(docker, backend, BOUND).await.map_err(Unstarted::Drivers)?;
+        let project = project(backend, &Name::try_new("local").map_err(io::Error::other)?);
+        let Observed { containers: held, networks, listed, volumes } = observed(docker, &project, BOUND).await.map_err(Unstarted::Drivers)?;
         let forced = || Some(RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() });
         let named = held.iter().filter_map(|container| container.name.clone()).chain(listed.into_iter().flat_map(|listed| listed.names.into_iter().flatten()));
         for name in named {
             gone(docker.remove_container(name.trim_start_matches('/'), forced()).await)?;
         }
-        let project = network(&project(backend)).name;
+        let project = network(&project).name;
         for name in networks.iter().filter_map(|bridge| bridge.name.as_deref()).filter(|name| *name == project) {
             gone(docker.remove_network(name).await)?;
         }

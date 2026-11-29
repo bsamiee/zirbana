@@ -8,10 +8,11 @@ use std::string::FromUtf8Error;
 use rstest::rstest;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use zirbana_catalog::{Member, Property};
-use zirbana_codegen::typescript::resources::Config;
-use zirbana_codegen::{App, ConfigError, Need, Unplaced, csharp, python, rust, typescript};
-use zirbana_types::{Category, Key, Name, Refusal};
+use zirbana_codegen::typescript::tsconfig::Config;
+use zirbana_codegen::{ConfigError, csharp, python, rust, typescript};
+use zirbana_document::{App, DocumentError};
+
+use crate::document::decode;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -116,7 +117,9 @@ enum Failure {
     #[error("the file threw: {message}")]
     Thrown { message: String },
     #[error(transparent)]
-    Named(#[from] Refusal),
+    Document(#[from] DocumentError),
+    #[error("the identity case holds no app `{app}`")]
+    Absent { app: String },
     #[error(transparent)]
     Written(#[from] fmt::Error),
     #[error(transparent)]
@@ -169,18 +172,11 @@ except LookupError as error:
     }
 }
 
-fn portfolio(file: &str) -> PathBuf { Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/resources/portfolio").join(file) }
+fn portfolio(file: &str) -> PathBuf { Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/resources/portfolio/portfolio").join(file) }
 
-fn identity() -> Result<App, Refusal> {
-    let shared = [Property::Issuer, Property::DiscoveryUrl, Property::JwksUrl, Property::Audience, Property::Tls];
-    let client = [shared.as_slice(), [Property::ClientId, Property::ClientSecret, Property::Callback, Property::Scopes].as_slice()].concat();
-    let need = |key: &str, request: Value, properties: &[Property]| -> Result<(Key, Need), Refusal> {
-        let variable = format!("ZIRBANA_{}", key.to_uppercase());
-        let variables = properties.iter().map(|property| (*property, format!("{variable}_{property}"))).collect();
-        Ok((Key::try_new(key)?, Need { category: Category::Identity, member: Member::Zitadel, request, variable, variables }))
-    };
-    let needs = BTreeMap::from_iter([need("auth", json!({ "identity": {} }), &shared)?, need("login", json!({ "identity": { "callback": "/auth/callback" } }), &client)?]);
-    Ok(App { name: Name::try_new("web")?, needs, settings: BTreeMap::new() })
+fn identity(app: &str) -> Result<App, Failure> {
+    let document = decode(include_str!("../fixtures/definitions/identity/document.json"))?;
+    document.apps.into_iter().find(|stated| stated.id.name().as_ref() == app).ok_or_else(|| Failure::Absent { app: app.to_owned() })
 }
 
 fn passed(command: &mut Command) -> Result<(), Failure> {
@@ -193,7 +189,7 @@ fn lookup<'values>(values: &'values [(&str, &str)]) -> impl Fn(&str) -> Option<S
 
 fn placed(files: &[(&str, &str)]) -> Result<PathBuf, ConfigError> {
     let configs = files.iter().map(|(path, text)| Config::read(PathBuf::from(path), text).map(|config| (PathBuf::from(path), config))).collect::<Result<BTreeMap<_, _>, _>>()?;
-    typescript::resources::path(Path::new(FOLDER), &configs)
+    typescript::tsconfig::path(Path::new(FOLDER), &configs, &BTreeMap::new())
 }
 
 fn packaged(pyproject: &str, held: &[&str]) -> Result<PathBuf, ConfigError> {
@@ -319,11 +315,12 @@ fn fixtures_hold_each_request_in_its_document_form(#[case] language: Language, #
 
 #[test]
 fn typescript_identity_and_its_client_form_are_two_interfaces_tsc_passes() -> Result<(), Failure> {
-    const CHECK: &str = "import type { Identity, IdentityClient, Resources } from './resources.ts';
+    const CHECK: &str = "import type { Identity, Resources as Api } from './api.ts';
+import type { IdentityConfidentialClient, Resources as Web } from './web.ts';
 
-export const auth = (found: Resources): Identity => found.auth;
-export const login = (found: Resources): IdentityClient => found.login;
-export const callback = (client: IdentityClient): string => client.callback;
+export const auth = (found: Api): Identity => found.auth;
+export const login = (found: Web): IdentityConfidentialClient => found.auth;
+export const callback = (client: IdentityConfidentialClient): string => client.callback;
 ";
     const TSCONFIG: &str = r#"{
     "compilerOptions": {
@@ -341,7 +338,8 @@ export const callback = (client: IdentityClient): string => client.callback;
 }
 "#;
     let project = TempDir::new()?;
-    fs_err::write(project.path().join("resources.ts"), typescript::resources::written(&identity()?)?)?;
+    fs_err::write(project.path().join("api.ts"), typescript::resources::written(&identity("api")?)?)?;
+    fs_err::write(project.path().join("web.ts"), typescript::resources::written(&identity("web")?)?)?;
     fs_err::write(project.path().join("check.ts"), CHECK)?;
     fs_err::write(project.path().join("tsconfig.json"), TSCONFIG)?;
     passed(Command::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("../node_modules/.bin/tsc")).arg("-p").arg(project.path()))
@@ -349,41 +347,41 @@ export const callback = (client: IdentityClient): string => client.callback;
 
 #[test]
 fn python_identity_and_its_client_form_are_two_record_classes() -> Result<(), Failure> {
-    const IDENTITY: [(&str, &str); 14] = [
+    const IDENTITY: [(&str, &str); 9] = [
         ("ZIRBANA_AUTH_AUDIENCE", "301"),
+        ("ZIRBANA_AUTH_CALLBACK", "https://web.example.com/auth/callback"),
+        ("ZIRBANA_AUTH_CLIENT_ID", "web-client"),
+        ("ZIRBANA_AUTH_CLIENT_SECRET", "hush-client"),
         ("ZIRBANA_AUTH_DISCOVERY_URL", "https://auth.example.com/.well-known/openid-configuration"),
         ("ZIRBANA_AUTH_ISSUER", "https://auth.example.com"),
         ("ZIRBANA_AUTH_JWKS_URL", "https://auth.example.com/oauth/v2/keys"),
+        ("ZIRBANA_AUTH_SCOPES", "openid profile"),
         ("ZIRBANA_AUTH_TLS", "true"),
-        ("ZIRBANA_LOGIN_AUDIENCE", "302"),
-        ("ZIRBANA_LOGIN_CALLBACK", "https://web.example.com/auth/callback"),
-        ("ZIRBANA_LOGIN_CLIENT_ID", "web-client"),
-        ("ZIRBANA_LOGIN_CLIENT_SECRET", "hush-client"),
-        ("ZIRBANA_LOGIN_DISCOVERY_URL", "https://auth.example.com/.well-known/openid-configuration"),
-        ("ZIRBANA_LOGIN_ISSUER", "https://auth.example.com"),
-        ("ZIRBANA_LOGIN_JWKS_URL", "https://auth.example.com/oauth/v2/keys"),
-        ("ZIRBANA_LOGIN_SCOPES", "openid profile"),
-        ("ZIRBANA_LOGIN_TLS", "true"),
     ];
     let folder = TempDir::new()?;
-    let file = folder.path().join("resources.py");
-    fs_err::write(&file, python::resources::written(&identity()?)?)?;
-    let read = "(lambda found: ' '.join((type(found.auth).__name__, type(found.login).__name__, found.login.callback)))(file.resources())";
-    assert_eq!(ran(Language::Python, &file, &IDENTITY, read)?, "Identity IdentityClient https://web.example.com/auth/callback", "the record class of each form, each built");
+    let (api, web) = (folder.path().join("api.py"), folder.path().join("web.py"));
+    fs_err::write(&api, python::resources::written(&identity("api")?)?)?;
+    fs_err::write(&web, python::resources::written(&identity("web")?)?)?;
+    let read = "(lambda found: ' '.join((type(found.auth).__name__, getattr(found.auth, 'callback', '-'))))(file.resources())";
+    let found = (ran(Language::Python, &api, &IDENTITY, read)?, ran(Language::Python, &web, &IDENTITY, read)?);
+    assert_eq!(found, ("Identity -".to_owned(), "IdentityConfidentialClient https://web.example.com/auth/callback".to_owned()), "the record class of each form, each built");
     Ok(())
 }
 
 #[test]
 fn rust_identity_and_its_client_form_are_two_structs_rustc_passes() -> Result<(), Failure> {
-    const CHECK: &str = "pub mod backend;
+    const CHECK: &str = "pub mod api;
+pub mod web;
 
-pub fn auth(found: backend::Resources) -> backend::Identity { found.auth }
-pub fn login(found: backend::Resources) -> backend::IdentityClient { found.login }
-pub fn callback(client: &backend::IdentityClient) -> &str { &client.callback }
+pub fn auth(found: api::Resources) -> api::Identity { found.auth }
+pub fn login(found: web::Resources) -> web::IdentityConfidentialClient { found.auth }
+pub fn callback(client: &web::IdentityConfidentialClient) -> &str { &client.callback }
 ";
     let root = TempDir::new()?;
-    fs_err::create_dir_all(root.path().join("backend"))?;
-    fs_err::write(root.path().join("backend/mod.rs"), rust::written(&identity()?)?)?;
+    for app in ["api", "web"] {
+        fs_err::create_dir_all(root.path().join(app))?;
+        fs_err::write(root.path().join(app).join("mod.rs"), rust::written(&identity(app)?)?)?;
+    }
     fs_err::write(root.path().join("lib.rs"), CHECK)?;
     let mut rustc = Command::new("rustc");
     rustc.args(["--edition", "2024", "--crate-type", "lib", "--crate-name", "check", "--emit", "metadata", "-D", "warnings", "--out-dir"]).arg(root.path()).arg(root.path().join("lib.rs"));
@@ -396,9 +394,9 @@ fn csharp_identity_and_its_client_form_are_two_records_dotnet_builds() -> Result
 
 public static class Check
 {
-    public static Resources.IdentityValues Auth(Resources found) => found.Auth;
-    public static Resources.IdentityClientValues Login(Resources found) => found.Login;
-    public static string Callback(Resources.IdentityClientValues client) => client.Callback;
+    public static Api.Resources.IdentityValues Auth(Api.Resources found) => found.Auth;
+    public static Resources.IdentityConfidentialClientValues Login(Resources found) => found.Auth;
+    public static string Callback(Resources.IdentityConfidentialClientValues client) => client.Callback;
 }
 ";
     let folder = TempDir::new()?;
@@ -406,7 +404,8 @@ public static class Check
     let project = folder.path().join("Web.csproj");
     let (file, namespace) = csharp::placed(&project).ok_or(Failure::Unplaced { project })?;
     fs_err::create_dir_all(file.with_file_name(""))?;
-    fs_err::write(&file, csharp::written(&identity()?, &namespace)?)?;
+    fs_err::write(&file, csharp::written(&identity("web")?, &namespace)?)?;
+    fs_err::write(file.with_file_name("Api.g.cs"), csharp::written(&identity("api")?, &csharp::namespace("Api"))?)?;
     fs_err::write(folder.path().join("Check.cs"), CHECK)?;
     passed(Command::new("dotnet").args(["build", "-warnaserror"]).arg(folder.path()).env("DOTNET_NOLOGO", "1").env("DOTNET_CLI_TELEMETRY_OPTOUT", "1"))
 }
@@ -499,7 +498,7 @@ fn typescript_file_sits_in_the_deepest_root_of_the_projects_holding_it(#[case] f
 )]
 #[case::configs_extending_each_other(
     &[(PROJECT, r#"{ "extends": "./a.json" }"#), ("/repo/apps/portfolio/a.json", r#"{ "extends": "./tsconfig.json" }"#)],
-    |error: &ConfigError| matches!(error, ConfigError::Unplaced { config, fault: Unplaced::Circular } if config == Path::new(PROJECT))
+    |error: &ConfigError| matches!(error, ConfigError::Circular { config } if config == Path::new(PROJECT))
 )]
 #[case::root_above_the_tree(
     &[(PROJECT, r#"{ "compilerOptions": { "rootDir": "../../../../out" } }"#)],
@@ -562,7 +561,7 @@ fn csharp_file_sits_beside_a_csharp_project_in_the_namespace_dotnet_new_writes(#
 #[expect(clippy::disallowed_methods, clippy::inline_trait_bounds, clippy::std_instead_of_core, unreachable_pub, reason = "Lints of this repository alone, which an app does not run")]
 #[cfg_attr(
     dylint_lib = "rasm_lints",
-    expect(discarded_error, empty_string_default, manual_error_impl, single_reader, stringified_error, reason = "Rasm's lints, which an app's `std` alone does not meet, its fixtures an app's to read")
+    expect(discarded_error, manual_error_impl, single_reader, stringified_error, reason = "Rasm's lints, which an app's `std` alone does not meet, its fixtures an app's to read")
 )]
-#[path = "../fixtures/resources/portfolio/backend/mod.rs"]
+#[path = "../fixtures/resources/portfolio/portfolio/backend/mod.rs"]
 mod backend;

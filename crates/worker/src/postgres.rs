@@ -1,31 +1,30 @@
 use core::num::NonZero;
 use core::time::Duration;
 use core::{iter, mem, slice};
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
-use std::sync::{Arc, LazyLock, PoisonError};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, LazyLock, OnceLock, PoisonError, Weak};
 
 use futures::future::join_all;
 use jiff::Timestamp;
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
-use sqlx::PgPool;
-use sqlx::postgres::types::PgInterval;
+use serde_json::value::RawValue;
 use sqlx::postgres::{PgArguments, PgPoolOptions};
-use sqlx::query::QueryScalar;
+use sqlx::query::{Query, QueryScalar};
 use sqlx::types::Json;
+use sqlx::{FromRow, PgPool};
 use tokio::runtime::{Handle, Id};
 use tokio::sync::mpsc::error::SendError;
-use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinHandle;
+use tokio::sync::oneshot::error::RecvError;
+use tokio::sync::{OnceCell, mpsc, oneshot};
 
-use crate::decisions::{Cron, LEASE, Leases, Lessor, Next, Step, next, slot};
-use crate::error::WorkerError;
-use crate::messages::{Envelope, Message, Open, Outcome, Poll, Queue, Reason, Retry, Shutdown, Source, StoreKind, Time};
+use crate::decisions::{Cause, LEASE, Next};
+use crate::error::{WorkerError, transient};
+use crate::messages::{Attempts, Envelope, Message, Time};
+use crate::task::{Spawned, runtime};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-type Gathered = ((String, Option<PgInterval>, Message), oneshot::Sender<Result<String, WorkerError>>);
+type Gathered = ((String, Message), oneshot::Sender<Result<String, WorkerError>>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -37,6 +36,12 @@ pub enum Disposition {
     Conflict,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Category {
+    Queue,
+    Stream,
+}
+
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
 pub(crate) const VERSION: i32 = include!("postgres.version");
@@ -46,212 +51,171 @@ pub(crate) const VERSION: i32 = include!("postgres.version");
 #[derive(Debug, Clone, Copy)]
 pub struct Home<'name> {
     pub name: &'name str,
-    pub stream: bool,
-    pub retention: Duration,
+    pub category: Category,
+    pub retention: Time,
     pub senders: &'name [&'name str],
 }
 
-#[derive(Debug, Clone, Copy)]
-enum Call {
-    Renew,
-    End(Next),
+#[derive(Debug, Clone, Copy, PartialEq, Eq, FromRow)]
+pub struct Swept {
+    pub jobs: i32,
+    pub events: i32,
+    pub outbox: i32,
+    pub log: i32,
+}
+
+#[derive(Debug, FromRow)]
+struct Leased {
+    id: String,
+    delivery: String,
+    attempt: i32,
+    enqueued_at: jiff_sqlx::Timestamp,
+    headers: Json<BTreeMap<String, String>>,
+    message: Box<RawValue>,
 }
 
 // --- [SERVICES] ------------------------------------------------------------------------
 
 #[derive(Debug)]
-pub struct Postgres {
+struct Gathering {
+    asks: mpsc::UnboundedSender<Gathered>,
+    task: Spawned,
+}
+
+#[derive(Debug)]
+struct Database {
+    runtime: Handle,
     pool: PgPool,
-    name: String,
-    retry: Retry,
-    leases: Leases,
+    budget: OnceCell<u64>,
+    gathering: OnceLock<Gathering>,
+}
+
+impl Database {
+    fn opened(url: &str) -> Result<Arc<Self>, WorkerError> {
+        #[cfg_attr(dylint_lib = "rasm_lints", expect(interior_mutable_static, reason = "One pool per runtime and URL is a fact of the process"))]
+        #[expect(clippy::disallowed_types, reason = "The `nonpoison` lock is a nightly feature, and no insert panics while it holds the lock")]
+        static OPENED: LazyLock<std::sync::Mutex<HashMap<(Id, String), Weak<Database>>>> = LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+        let runtime = runtime()?;
+        let mut opened = OPENED.lock().unwrap_or_else(PoisonError::into_inner);
+        opened.retain(|_, held| held.strong_count() > 0);
+        let key = (runtime.id(), url.to_owned());
+        if let Some(held) = opened.get(&key).and_then(Weak::upgrade) {
+            return Ok(held);
+        }
+        let entered = runtime.enter();
+        let pool = PgPoolOptions::new().max_connections(4).connect_lazy_with(url.parse()?);
+        drop(entered);
+        let database = Arc::new(Self { runtime, pool, budget: OnceCell::new(), gathering: OnceLock::new() });
+        opened.insert(key, Arc::downgrade(&database));
+        Ok(database)
+    }
+
+    async fn checked(&self) -> Result<u64, WorkerError> {
+        let read = async || {
+            let held = sqlx::query_as::<_, (i32, i64)>("SELECT version, pg_size_bytes(current_setting('work_mem')) FROM zirbana.self");
+            let (installed, budget) = held.fetch_one(&self.pool).await?;
+            (installed == VERSION).ok_or(WorkerError::Version { installed })?;
+            Ok::<_, WorkerError>(budget.cast_unsigned())
+        };
+        self.budget.get_or_try_init(read).await.copied()
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Postgres {
+    database: Arc<Database>,
+    name: Arc<str>,
+    attempts: Attempts,
 }
 
 impl Postgres {
     // --- [OPEN]
 
-    pub fn new(open: &Open) -> Result<Self, WorkerError> {
-        fn pooled(url: &str) -> Result<PgPool, WorkerError> {
-            #[cfg_attr(dylint_lib = "rasm_lints", expect(interior_mutable_static, reason = "One pool per runtime and URL is a fact of the process"))]
-            #[expect(clippy::disallowed_types, reason = "The `nonpoison` lock is a nightly feature, and no insert panics while it holds the lock")]
-            static POOLS: LazyLock<std::sync::Mutex<HashMap<(Id, String), PgPool>>> = LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
-            let runtime = Handle::try_current()?.id();
-            let mut pools = POOLS.lock().unwrap_or_else(PoisonError::into_inner);
-            match pools.entry((runtime, url.to_owned())) {
-                Entry::Occupied(held) => Ok(held.get().clone()),
-                Entry::Vacant(first) => Ok(first.insert(PgPoolOptions::new().max_connections(4).connect_lazy_with(url.parse()?)).clone()),
-            }
-        }
-        let Open { source: Source::Queue(queue), timeout, retry } = open;
-        let Queue::Postgres { url, name } = queue else { return Err(WorkerError::Opened { store: StoreKind::Memory }) };
-        Ok(Self { pool: pooled(url)?, name: name.clone(), retry: *retry, leases: Leases::new(timeout.map(Time::get), Lessor::Database) })
+    pub(crate) fn new(url: &str, name: String, attempts: Attempts) -> Result<Self, WorkerError> {
+        let database = Database::opened(url)?;
+        Ok(Self { database, name: name.into(), attempts })
     }
-
-    // --- [WORK]
-
-    pub async fn schedule(&self, cron: &Cron, now: Timestamp) -> Result<Option<String>, WorkerError> {
-        let Some(due) = slot(cron, now, croner::Direction::Backward) else { return Ok(None) };
-        let sent = sqlx::query_scalar::<_, Option<String>>("SELECT zirbana.schedule($1, $2)::text").bind(&self.name).bind(jiff_sqlx::Timestamp::from(due));
-        Ok(sent.fetch_one(&self.pool).await?)
-    }
-
-    pub async fn poll(&mut self, now: Timestamp, lease: bool) -> Result<Option<Poll>, WorkerError> {
-        if let Some(cancel) = self.leases.timed_out(now) {
-            return Ok(Some(cancel));
-        }
-        self.leases.lapsed(now).for_each(drop);
-        let leasing = match self.leases.stop(now) {
-            Step::Answer(Some(answer)) => return Ok(Some(answer)),
-            Step::Release { id, delivery } => {
-                self.ended(&id, &delivery, Next::Delayed(Duration::ZERO)).await?;
-                return Ok(Some(Poll::Cancel { id, reason: Reason::Shutdown }));
-            }
-            Step::Answer(None) => false,
-            Step::Lease => lease,
-        };
-        self.renewed(now).await?;
-        if !leasing {
-            return Ok(None);
-        }
-        let leased = sqlx::query_as::<_, (String, String, i32, jiff_sqlx::Timestamp, String, String)>(
-            "SELECT id, delivery, attempt, enqueued_at, headers::text, message \
-             FROM zirbana.lease($1, $2, $3)",
-        )
-        .bind(&self.name)
-        .bind(self.retry.attempts.get().cast_signed())
-        .bind(interval(LEASE)?)
-        .fetch_optional(&self.pool)
-        .await?;
-        let Some((id, delivery, attempt, enqueued, headers, payload)) = leased else { return Ok(None) };
-        let counted = u32::try_from(attempt).and_then(NonZero::<u32>::try_from).map_err(|source| WorkerError::Attempt { attempt, source })?;
-        let envelope = Envelope { id, delivery, attempt: counted, enqueued: enqueued.to_jiff(), headers: decoded(&headers)?, payload: decoded(&payload)? };
-        self.leases.hand(envelope.id.clone(), envelope.delivery.clone(), envelope.attempt, now);
-        Ok(Some(Poll::Work(envelope)))
-    }
-
-    pub async fn complete(&mut self, id: &str, delivery: &str, outcome: Outcome) -> Result<(), WorkerError> {
-        let Some(lease) = self.leases.answered(id, delivery) else { return Ok(()) };
-        let ended = next(&self.retry, lease.attempt, outcome);
-        self.ended(id, delivery, ended).await
-    }
-
-    pub fn shutdown(&mut self, asked: Shutdown, now: Timestamp) { self.leases.shutdown(asked, now); }
-
-    // --- [READ]
-
-    pub(crate) fn due(&self, now: Timestamp) -> Option<Duration> { self.leases.due(now) }
 
     // --- [CALLS]
 
-    async fn renewed(&mut self, now: Timestamp) -> Result<(), WorkerError> {
-        let pool = &self.pool;
-        let answers = join_all(self.leases.renewing(now).into_iter().map(async move |(id, delivery, made)| {
-            let held = called(pool, &id, &delivery, Call::Renew).await;
-            (id, delivery, made, held)
-        }))
-        .await;
-        let failures = answers.into_iter().filter_map(|(id, delivery, made, held)| match held {
-            Ok(true) => {
-                self.leases.renewed(&id, made, now);
-                None
-            }
-            Ok(false) => {
-                self.leases.take(&id, &delivery);
-                None
-            }
-            Err(failure) => Some(failure),
-        });
-        failures.reduce(|first, _later| first).map_or(Ok(()), Err)
+    pub(crate) fn lease(&self, wanted: NonZero<usize>) -> impl Future<Output = Result<Vec<Envelope>, WorkerError>> + Send + 'static {
+        fn enveloped(leased: Leased) -> Result<Envelope, WorkerError> {
+            let Leased { id, delivery, attempt, enqueued_at, headers: Json(headers), message } = leased;
+            let counted = u32::try_from(attempt).and_then(NonZero::<u32>::try_from).map_err(|source| WorkerError::Attempt { attempt, source })?;
+            Ok(Envelope { id, delivery, attempt: counted, enqueued: enqueued_at.to_jiff(), headers, payload: message })
+        }
+        let (database, name, attempts) = (Arc::clone(&self.database), Arc::clone(&self.name), self.attempts);
+        #[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error, reason = "Polls past 2^31 - 1 lease that many rows"))]
+        let owed = i32::try_from(wanted.get()).unwrap_or(i32::MAX);
+        async move {
+            database.checked().await?;
+            let statement = "SELECT id, delivery, attempt, enqueued_at, headers, message FROM zirbana.lease($1, $2, $3, $4, $5)";
+            let leased =
+                sqlx::query_as::<_, Leased>(statement).bind(&*name).bind(attempts.get().cast_signed()).bind(LEASE).bind(Cause::Attempts.to_string()).bind(owed).fetch_all(&database.pool).await?;
+            leased.into_iter().map(enveloped).collect()
+        }
     }
 
-    async fn ended(&mut self, id: &str, delivery: &str, ended: Next) -> Result<(), WorkerError> {
-        called(&self.pool, id, delivery, Call::End(ended)).await?;
-        self.leases.take(id, delivery);
-        Ok(())
+    pub(crate) fn renew(&self, leases: Vec<(String, String)>) -> impl Future<Output = Vec<Result<bool, WorkerError>>> + Send + 'static {
+        let database = Arc::clone(&self.database);
+        async move {
+            let pool = &database.pool;
+            let statements = leases.iter().map(|(id, delivery)| sqlx::query("SELECT zirbana.renew($1::uuid, $2::uuid, $3)").bind(id).bind(delivery).bind(LEASE));
+            join_all(statements.map(|statement| held(pool, statement))).await
+        }
+    }
+
+    pub(crate) fn end(&self, id: String, delivery: String, next: Next) -> impl Future<Output = Result<bool, WorkerError>> + Send + 'static {
+        let database = Arc::clone(&self.database);
+        async move {
+            let failed = sqlx::query("SELECT zirbana.fail($1::uuid, $2::uuid, $3, $4)").bind(&id).bind(&delivery);
+            let statement = match next {
+                Next::Removed => sqlx::query("SELECT zirbana.complete($1::uuid, $2::uuid)").bind(&id).bind(&delivery),
+                Next::Delayed(wait) => failed.bind(Some(wait)).bind(None::<String>),
+                Next::Dead(cause) => failed.bind(None::<Duration>).bind(Some(cause.to_string())),
+            };
+            held(&database.pool, statement).await
+        }
+    }
+
+    pub(crate) fn schedule(&self, due: Timestamp) -> impl Future<Output = Result<Option<String>, WorkerError>> + Send + 'static {
+        let (database, name) = (Arc::clone(&self.database), Arc::clone(&self.name));
+        async move {
+            database.checked().await?;
+            let slot = jiff_sqlx::Timestamp::from(due);
+            let sent = sqlx::query_scalar::<_, Option<String>>("SELECT zirbana.schedule($1, $2)::text").bind(&*name).bind(slot);
+            Ok(sent.fetch_one(&database.pool).await?)
+        }
     }
 }
 
 #[derive(Debug)]
-pub struct Sender {
-    asks: mpsc::UnboundedSender<Gathered>,
-    task: JoinHandle<()>,
-}
-
-impl Drop for Sender {
-    fn drop(&mut self) { self.task.abort(); }
-}
+pub struct Sender(Arc<Database>);
 
 impl Sender {
-    pub fn new(pool: PgPool) -> Result<Self, WorkerError> {
-        async fn gathered(pool: PgPool, mut asked: mpsc::UnboundedReceiver<Gathered>) {
-            fn carried(rows: &[(String, Option<PgInterval>, Message)]) -> QueryScalar<'_, sqlx::Postgres, String, PgArguments> {
-                let (names, payloads, keys, delays, headers) = rows
-                    .iter()
-                    .map(|(name, delay, Message { payload, key, delay: _, headers })| (name.as_str(), payload.get(), key.as_deref(), *delay, Json(headers)))
-                    .collect::<(Vec<_>, Vec<_>, Vec<_>, Vec<_>, Vec<_>)>();
-                sqlx::query_scalar(
-                    "SELECT zirbana.send(s.name, s.message::json, s.key, s.delay, s.headers)::text \
-                     FROM unnest($1::text[], $2::text[], $3::text[], $4::interval[], $5::jsonb[]) \
-                     WITH ORDINALITY AS s (name, message, key, delay, headers, n) ORDER BY s.n",
-                )
-                .bind(names)
-                .bind(payloads)
-                .bind(keys)
-                .bind(delays)
-                .bind(headers)
-            }
-            let mut taken = Vec::new();
-            while asked.recv_many(&mut taken, usize::MAX).await > 0 {
-                let (rows, replies) = mem::take(&mut taken).into_iter().unzip::<_, _, Vec<_>, Vec<_>>();
-                let answers: Vec<Result<String, WorkerError>> = match carried(&rows).fetch_all(&pool).await.map_err(WorkerError::from) {
-                    Ok(ids) => ids.into_iter().map(Ok).collect(),
-                    Err(WorkerError::Refused(_)) if rows.len() > 1 =>
-                        join_all(rows.iter().map(|row| carried(slice::from_ref(row)).fetch_one(&pool))).await.into_iter().map(|sent| sent.map_err(WorkerError::from)).collect(),
-                    Err(WorkerError::Store(failure)) if rows.len() > 1 =>
-                        iter::repeat_n(Arc::new(failure), rows.len()).map(|source| Err(WorkerError::Gathered { sends: rows.len(), source })).collect(),
-                    Err(
-                        failure @ (WorkerError::Fields { expression: _, count: _ }
-                        | WorkerError::Element { expression: _ }
-                        | WorkerError::Cron { expression: _, source: _ }
-                        | WorkerError::Opened { store: _ }
-                        | WorkerError::Runtime { source: _ }
-                        | WorkerError::Unentered(_)
-                        | WorkerError::Version { installed: _ }
-                        | WorkerError::Store(_)
-                        | WorkerError::Refused(_)
-                        | WorkerError::Stalled { deadline: _ }
-                        | WorkerError::Answer(_)
-                        | WorkerError::Attempt { attempt: _, source: _ }
-                        | WorkerError::Length { length: _, source: _ }
-                        | WorkerError::Gathered { sends: _, source: _ }
-                        | WorkerError::Unanswered(_)
-                        | WorkerError::Shared
-                        | WorkerError::Task { source: _ }
-                        | WorkerError::Ended),
-                    ) => vec![Err(failure)],
-                };
-                iter::zip(replies, answers).for_each(|(reply, answer)| drop(reply.send(answer)));
-            }
-        }
-        let (asks, asked) = mpsc::unbounded_channel();
-        let task = Handle::try_current()?.spawn(gathered(pool, asked));
-        Ok(Self { asks, task })
-    }
+    pub fn new(url: &str) -> Result<Self, WorkerError> { Database::opened(url).map(Self) }
 
     pub async fn send(&self, name: &str, message: Message) -> Result<String, WorkerError> {
-        let delay = message.delay.map(Time::get).map(interval).transpose()?;
+        let Self(database) = self;
+        let budget = database.checked().await?;
+        let gathering = database.gathering.get_or_init(|| {
+            let (asks, asked) = mpsc::unbounded_channel();
+            Gathering { asks, task: Spawned::new(database.runtime.spawn(gathered(database.pool.clone(), budget, asked))) }
+        });
         let (reply, answer) = oneshot::channel();
-        if let Err(SendError(unsent)) = self.asks.send(((name.to_owned(), delay, message), reply)) {
+        if let Err(SendError(unsent)) = gathering.asks.send(((name.to_owned(), message), reply)) {
             drop(unsent);
         }
-        answer.await?
+        match answer.await {
+            Ok(answered) => answered,
+            Err(ended @ RecvError { .. }) => gathering.task.ended(Err(WorkerError::Unanswered(ended))).await,
+        }
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn install(pool: &PgPool, homes: impl IntoIterator<Item = Home<'_>>) -> Result<(), WorkerError> {
-    let rows = homes.into_iter().map(|home| Ok((home, interval(home.retention)?))).collect::<Result<Vec<_>, WorkerError>>()?;
     let mut transaction = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('zirbana.install', 0))").execute(&mut *transaction).await?;
     let present = sqlx::query_scalar::<_, bool>("SELECT to_regclass('zirbana.self') IS NOT NULL").fetch_one(&mut *transaction).await?;
@@ -262,8 +226,10 @@ pub async fn install(pool: &PgPool, homes: impl IntoIterator<Item = Home<'_>>) -
         sqlx::query("SELECT set_config('zirbana.version', $1::text, true)").bind(VERSION).execute(&mut *transaction).await?;
         sqlx::raw_sql(include_str!("postgres.sql")).execute(&mut *transaction).await?;
     }
-    for (Home { name, stream, retention: _, senders }, retention) in rows {
-        sqlx::query("SELECT zirbana.home($1, $2, $3, $4)").bind(name).bind(stream).bind(retention).bind(senders).execute(&mut *transaction).await?;
+    for Home { name, category, retention, senders } in homes {
+        let stream = matches!(category, Category::Stream);
+        let statement = sqlx::query("SELECT zirbana.home($1, $2, $3, $4)").bind(name).bind(stream).bind(retention.get()).bind(senders);
+        statement.execute(&mut *transaction).await?;
     }
     transaction.commit().await?;
     Ok(())
@@ -278,7 +244,8 @@ pub async fn transfer(source: &PgPool, home: &PgPool) -> Result<Vec<Disposition>
     let taken = sqlx::query_scalar::<_, String>("SELECT zirbana.take($1::json)::text").bind(homed).fetch_one(source).await?;
     let answers = sqlx::query_scalar::<_, String>("SELECT zirbana.admit($1::json)::text").bind(taken).fetch_one(home).await?;
     sqlx::query("SELECT zirbana.ack($1::json)").bind(&answers).execute(source).await?;
-    Ok(decoded::<Vec<Admitted>>(&answers)?.into_iter().map(|Admitted { disposition }| disposition).collect())
+    let admitted: Vec<Admitted> = serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(&answers))?;
+    Ok(admitted.into_iter().map(|Admitted { disposition }| disposition).collect())
 }
 
 pub async fn retire(source: &PgPool, home: &PgPool) -> Result<i64, WorkerError> {
@@ -299,41 +266,72 @@ pub async fn reopen(source: &PgPool, home: &PgPool) -> Result<i32, WorkerError> 
     Ok(sqlx::query_scalar::<_, i32>("SELECT zirbana.reopen($1::json)").bind(homed).fetch_one(source).await?)
 }
 
-pub async fn sweep(pool: &PgPool) -> Result<i32, WorkerError> { Ok(sqlx::query_scalar::<_, i32>("SELECT zirbana.swept()").fetch_one(pool).await?) }
+pub async fn sweep(pool: &PgPool) -> Result<Swept, WorkerError> {
+    let swept = sqlx::query_as::<_, Swept>("SELECT jobs, events, outbox, log FROM zirbana.sweep()");
+    Ok(swept.fetch_one(pool).await?)
+}
 
 pub async fn lift(pool: &PgPool) -> Result<bool, WorkerError> { Ok(sqlx::query_scalar::<_, bool>("SELECT zirbana.lift()").fetch_one(pool).await?) }
 
-pub async fn log(pool: &PgPool, stream: &str) -> Result<i32, WorkerError> { Ok(sqlx::query_scalar::<_, i32>("SELECT zirbana.moved($1)").bind(stream).fetch_one(pool).await?) }
+pub async fn append(pool: &PgPool, stream: &str) -> Result<i32, WorkerError> {
+    let appended = sqlx::query_scalar::<_, i32>("SELECT zirbana.append($1)").bind(stream);
+    Ok(appended.fetch_one(pool).await?)
+}
 
 pub async fn trim(pool: &PgPool) -> Result<i64, WorkerError> {
-    let doomed = sqlx::query_as::<_, (String, String, Option<String>)>("SELECT stream, part, detach FROM zirbana.doomed()").fetch_all(pool).await?;
+    let doomed = sqlx::query_as::<_, (String, i64, Option<String>)>("SELECT stream, low, detach FROM zirbana.doomed()").fetch_all(pool).await?;
     let mut unread = 0;
-    for (stream, part, detach) in doomed {
+    for (stream, low, detach) in doomed {
         if let Some(statement) = detach {
             sqlx::raw_sql(sqlx::AssertSqlSafe(statement)).execute(pool).await?;
         }
-        unread += sqlx::query_scalar::<_, i64>("SELECT zirbana.dropped($1, $2)").bind(stream).bind(part).fetch_one(pool).await?;
+        unread += sqlx::query_scalar::<_, i64>("SELECT zirbana.dropped($1, $2)").bind(stream).bind(low).fetch_one(pool).await?;
     }
     Ok(unread)
 }
 
-fn interval(length: Duration) -> Result<PgInterval, WorkerError> {
-    let microseconds = i64::try_from(length.as_nanos().div_ceil(1000)).map_err(|source| WorkerError::Length { length, source })?;
-    Ok(PgInterval { months: 0, days: 0, microseconds })
+async fn gathered(pool: PgPool, budget: u64, mut asked: mpsc::UnboundedReceiver<Gathered>) {
+    fn carried(rows: &[(String, Message)]) -> QueryScalar<'_, sqlx::Postgres, String, PgArguments> {
+        let (names, payloads, keys, delays, headers) = rows
+            .iter()
+            .map(|(name, Message { payload, key, delay, headers })| (name.as_str(), payload.get(), key.as_deref(), delay.map(Time::get), Json(headers)))
+            .collect::<(Vec<_>, Vec<_>, Vec<_>, Vec<_>, Vec<_>)>();
+        sqlx::query_scalar(
+            "SELECT zirbana.send(s.name, s.message::json, s.key, s.delay, s.headers)::text \
+             FROM unnest($1::text[], $2::text[], $3::text[], $4::interval[], $5::jsonb[]) \
+             WITH ORDINALITY AS s (name, message, key, delay, headers, n) ORDER BY s.n",
+        )
+        .bind(names)
+        .bind(payloads)
+        .bind(keys)
+        .bind(delays)
+        .bind(headers)
+    }
+    async fn sent(pool: &PgPool, batch: Vec<Gathered>) {
+        let (rows, replies) = batch.into_iter().unzip::<_, _, Vec<_>, Vec<_>>();
+        let answers: Vec<Result<String, WorkerError>> = match carried(&rows).fetch_all(pool).await {
+            Ok(ids) => ids.into_iter().map(Ok).collect(),
+            Err(failure) if rows.len() == 1 => vec![Err(failure.into())],
+            Err(failure) if transient(&failure) => iter::repeat_n(Arc::new(failure), rows.len()).map(|source| Err(WorkerError::Gathered { sends: rows.len(), source })).collect(),
+            Err(_refused) => join_all(rows.iter().map(|row| carried(slice::from_ref(row)).fetch_one(pool))).await.into_iter().map(|sent| sent.map_err(WorkerError::from)).collect(),
+        };
+        iter::zip(replies, answers).for_each(|(reply, answer)| drop(reply.send(answer)));
+    }
+    let mut taken = Vec::new();
+    while asked.recv_many(&mut taken, usize::MAX).await > 0 {
+        while !taken.is_empty() {
+            let totals = taken.iter().scan(0_u64, |spent, ((_, message), _): &Gathered| {
+                *spent = spent.saturating_add(message.payload.get().len() as u64);
+                Some(*spent)
+            });
+            let fits = totals.take_while(|spent| *spent <= budget).count().max(1);
+            let rest = taken.split_off(fits);
+            sent(&pool, mem::replace(&mut taken, rest)).await;
+        }
+    }
 }
 
-fn decoded<T>(text: &str) -> Result<T, serde_path_to_error::Error<serde_json::Error>>
-where T: DeserializeOwned {
-    serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(text))
-}
-
-async fn called(pool: &PgPool, id: &str, delivery: &str, call: Call) -> Result<bool, WorkerError> {
-    let statement = match call {
-        Call::Renew => sqlx::query("SELECT zirbana.renew($1::uuid, $2::uuid, $3)").bind(id).bind(delivery).bind(interval(LEASE)?),
-        Call::End(Next::Removed) => sqlx::query("SELECT zirbana.complete($1::uuid, $2::uuid)").bind(id).bind(delivery),
-        Call::End(Next::Delayed(wait)) => sqlx::query("SELECT zirbana.fail($1::uuid, $2::uuid, $3, NULL)").bind(id).bind(delivery).bind(interval(wait)?),
-        Call::End(Next::Dead(cause)) => sqlx::query("SELECT zirbana.fail($1::uuid, $2::uuid, NULL, $3)").bind(id).bind(delivery).bind(cause.to_string()),
-    };
+async fn held(pool: &PgPool, statement: Query<'_, sqlx::Postgres, PgArguments>) -> Result<bool, WorkerError> {
     match statement.execute(pool).await {
         Ok(_) => Ok(true),
         Err(sqlx::Error::Database(answer)) if answer.code().as_deref() == Some("ZW001") => Ok(false),

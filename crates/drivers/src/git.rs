@@ -12,7 +12,8 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf, StripPrefixError};
 use std::process::{Output, Stdio};
 
-use futures::future;
+use futures::stream::FuturesUnordered;
+use futures::{StreamExt as _, future};
 use gix::bstr::{BStr, BString, ByteSlice as _};
 use gix::config::tree::Core;
 use gix::date::parse::TimeBuf;
@@ -32,17 +33,17 @@ use gix::url::Scheme;
 use gix::worktree::stack::state::attributes::Source;
 use gix::{ObjectId, Repository};
 use hmac_sha256::Hash;
+use itertools::Itertools as _;
+use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use tokio::net::{TcpListener, TcpSocket};
 use tokio::process::Command;
 use tokio::runtime::Handle;
-use tokio::task::{self, JoinSet};
-use tokio::time;
 use tokio::time::error::Elapsed;
+use tokio::{task, time};
 use tokio_util::task::AbortOnDropHandle;
-use zirbana_planner::folder::{Own, kept};
+use zirbana_planner::folder::{Home, Own, kept};
 use zirbana_store::written;
-use zirbana_types::Scope;
 
 use crate::{Call, DriverError, Unbuilt, ssh};
 
@@ -57,7 +58,7 @@ pub struct Snapshot {
     pub tree: ObjectId,
     pub commit: ObjectId,
     pub revision: Option<ObjectId>,
-    pub epoch: i64,
+    pub epoch: Timestamp,
     pub entered: BTreeMap<BString, Entered>,
     pub submodules: bool,
     pub prefix: PathBuf,
@@ -79,7 +80,7 @@ pub struct Served {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Result<Snapshot, DriverError> {
+pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Result<Snapshot, NEVec<DriverError>> {
     fn mapped(repo: &Repository) -> Result<BTreeMap<BString, gix::Submodule<'_>>, gix::Error> { repo.submodules()?.into_iter().flatten().map(|module| Ok((module.path()?, module))).collect() }
     fn stated(repo: &Repository, kind: EntryKind, id: ObjectId) -> Result<Entered, gix::Error> {
         match kind {
@@ -90,7 +91,7 @@ pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Res
     async fn jujutsu(root: &Path) -> Result<(ObjectId, Vec<(BString, Unbuilt)>, PathBuf), DriverError> {
         let said = async |arguments: &[&str]| {
             let (command, output) = ran(Command::new("jj").arg("--repository").arg(root).args(arguments)).await?;
-            if output.status.success() { Ok(output.stdout) } else { Err(DriverError::Failed { command, output }) }
+            if output.status.success() { Ok(output.stdout) } else { Err(DriverError::ended(command, output.status, &output.stderr)) }
         };
         let working = said(&["log", "--revisions", "@", "--no-graph", "--template", r#"commit_id ++ conflicted_files().map(|file| "\0" ++ file.path()).join("")"#]).await?;
         let store = said(&["--ignore-working-copy", "git", "root"]).await?;
@@ -204,12 +205,15 @@ pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Res
                     entry,
                     entry_index: _,
                     rela_path,
-                    status: EntryStatus::Change(Change::Removed | Change::Modification { .. } | Change::Type { .. }) | EntryStatus::IntentToAdd | EntryStatus::Conflict { .. },
+                    status:
+                        EntryStatus::Change(Change::Removed | Change::Modification { executable_bit_changed: _, content_change: _, set_entry_stat_size_zero: _ } | Change::Type { worktree_mode: _ })
+                        | EntryStatus::IntentToAdd
+                        | EntryStatus::Conflict { summary: _, entries: _ },
                 } => (rela_path, Some(entry.mode)),
                 Item::DirectoryContents { entry, collapsed_directory_status: _ } if entry.status == gix::dir::entry::Status::Untracked => (entry.rela_path, None),
                 Item::Modification { entry: _, entry_index: _, rela_path: _, status: EntryStatus::NeedsUpdate(_) | EntryStatus::Change(Change::SubmoduleModification(_)) }
                 | Item::DirectoryContents { entry: _, collapsed_directory_status: _ }
-                | Item::Rewrite { .. } => continue,
+                | Item::Rewrite { source: _, dirwalk_entry: _, dirwalk_entry_collapsed_directory_status: _, dirwalk_entry_id: _, similarity: _, copy: _ } => continue,
             };
             if entry.is_none() && stored(path.as_bstr())? {
                 refused.push((path, Unbuilt::Stored));
@@ -231,7 +235,8 @@ pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Res
         let entered = changes.into_iter().filter_map(|change| match change {
             ChangeDetached::Addition { location, relation: _, entry_mode, id } | ChangeDetached::Modification { location, previous_entry_mode: _, previous_id: _, entry_mode, id } =>
                 entry_mode.is_no_tree().then(|| stated(repo, entry_mode.kind(), id).map(|taken| (location, taken))),
-            ChangeDetached::Deletion { .. } | ChangeDetached::Rewrite { .. } => None,
+            ChangeDetached::Deletion { location: _, relation: _, entry_mode: _, id: _ }
+            | ChangeDetached::Rewrite { source_location: _, source_entry_mode: _, source_relation: _, source_id: _, similarity: _, entry_mode: _, id: _, location: _, relation: _, copy: _ } => None,
         });
         Ok((tree, entered.collect::<Result<_, gix::Error>>()?))
     }
@@ -241,16 +246,24 @@ pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Res
         pathspec: &mut gix::Pathspec<'_>,
         modules: &BTreeMap<BString, gix::Submodule<'_>>,
     ) -> Result<(bool, Vec<(BString, Unbuilt)>, BTreeMap<BString, Vec<BString>>), DriverError> {
-        fn children(repository: &Repository, tree: ObjectId, modules: &BTreeMap<BString, gix::Submodule<'_>>) -> Result<Vec<(BString, gix::Url, Option<Repository>, ObjectId)>, gix::Error> {
+        fn children(
+            repository: &Repository,
+            tree: ObjectId,
+            modules: &BTreeMap<BString, gix::Submodule<'_>>,
+        ) -> Result<Vec<(BString, Result<gix::Url, Unbuilt>, Option<Repository>, ObjectId)>, gix::Error> {
             let held = repository.find_tree(tree)?;
             let Some(object) = held.find_entry(".gitmodules").map(|entry| entry.object()).transpose()? else {
                 return Ok(Vec::new());
             };
             let file = gix::submodule::File::from_bytes(&object.data, None::<PathBuf>, &gix::config::File::default())?;
+            let located = |name: &BStr| match file.config().string_by("submodule", Some(name), "url") {
+                Some(written) if written.contains(&0) => Ok(Err(Unbuilt::Nul)),
+                Some(_) | None => file.url(name).map(Ok),
+            };
             let gitlinks = file.names().map(|name| {
                 let path = file.path(name)?;
                 let gitlink = held.lookup_entry(path.split(|&byte| byte == b'/'))?.filter(|entry| entry.mode().is_commit());
-                gitlink.map(|entry| Ok::<_, gix::Error>((path.clone(), file.url(name)?, modules.get(&path).map(gix::Submodule::open).transpose()?.flatten(), entry.object_id()))).transpose()
+                gitlink.map(|entry| Ok::<_, gix::Error>((path.clone(), located(name)?, modules.get(&path).map(gix::Submodule::open).transpose()?.flatten(), entry.object_id()))).transpose()
             });
             gitlinks.filter_map(Result::transpose).collect()
         }
@@ -259,16 +272,16 @@ pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Res
         let submodules = !pending.is_empty();
         let (mut refused, mut remotes, mut seen) = (Vec::new(), BTreeMap::<BString, Vec<BString>>::new(), HashSet::new());
         while let Some((path, address, opened, gitlink, base)) = pending.pop_front() {
-            let relative = matches!(address.scheme, Scheme::File) && Path::new(OsStr::from_bytes(&address.path)).is_relative();
-            let resolved = base.filter(|_| relative).map(|superproject: gix::Url| {
-                url::Url::parse(&format!("{}/", superproject.to_bstring().to_str_lossy().trim_end_matches('/'))).and_then(|parent| parent.join(&address.path.to_str_lossy()))
+            let relative = address.as_ref().ok().filter(|url| matches!(url.scheme, Scheme::File) && Path::new(OsStr::from_bytes(&url.path)).is_relative());
+            let resolved = base.zip(relative).map(|(superproject, url): (gix::Url, _)| {
+                url::Url::parse(&format!("{}/", superproject.to_bstring().to_str_lossy().trim_end_matches('/'))).and_then(|parent| parent.join(&url.path.to_str_lossy()))
             });
-            let reached = match (&address.scheme, resolved) {
-                (_, _) if address.to_bstring().contains(&0) => Err(Unbuilt::Nul),
-                (Scheme::Http | Scheme::Https | Scheme::Git, _) => Ok(address),
-                (_, Some(Ok(joined))) => Ok(gix::url::parse(joined.as_str())?),
-                (_, Some(Err(source))) => Err(Unbuilt::Unresolved(source)),
-                (Scheme::File | Scheme::Ssh | Scheme::Ext | Scheme::Helper(_) | Scheme::HelperUrl(_), None) => Err(Unbuilt::Unreached),
+            let reached = match (address, resolved) {
+                (Err(reason), _) => Err(reason),
+                (Ok(address), _) if matches!(address.scheme, Scheme::Http | Scheme::Https | Scheme::Git) => Ok(address),
+                (Ok(_), Some(Ok(joined))) => Ok(gix::url::parse(joined.as_str())?),
+                (Ok(_), Some(Err(source))) => Err(Unbuilt::Unresolved(source)),
+                (Ok(_), None) => Err(Unbuilt::Unreached),
             };
             let remote = match reached {
                 Ok(remote) => remote,
@@ -303,12 +316,12 @@ pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Res
         let answered = time::timeout(ASKED, ran(&mut command)).await;
         let (line, output) = match answered {
             Ok(finished) => finished?,
-            Err(Elapsed { .. }) => return Err(DriverError::Stalled { call: Call::Command { command: spelled(&command) }, within: ASKED }),
+            Err(Elapsed { .. }) => return Err(DriverError::Stalled { call: Call::Command { command: ssh::spelled(command.as_std()) }, within: ASKED }),
         };
         match (output.status.success(), fs_err::tokio::try_exists(&asked).await?) {
             (true, _) => Ok(true),
             (false, true) => Ok(false),
-            (false, false) => Err(DriverError::Failed { command: line, output }),
+            (false, false) => Err(DriverError::ended(line, output.status, &output.stderr)),
         }
     }
     fn named(repo: &mut Repository, tree: ObjectId, head: ObjectId, revision: Option<ObjectId>, working: Option<ObjectId>) -> Result<ObjectId, DriverError> {
@@ -328,10 +341,7 @@ pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Res
         repo.reference(name.as_str(), commit, PreviousValue::Any, "zirbana snapshot")?;
         Ok(commit)
     }
-    let folder = fs_err::tokio::canonicalize(folder).await?;
-    let keeping = kept(Scope::User, home, Own::Snapshot { key: &hex::encode(Hash::hash(folder.as_os_str().as_bytes())) });
-    let handle = Handle::current();
-    task::spawn_blocking(move || -> Result<Snapshot, DriverError> {
+    fn taken(folder: &Path, keeping: &Path, pathspecs: &[String], handle: &Handle) -> Result<Result<Snapshot, NEVec<DriverError>>, DriverError> {
         let workspace = folder.ancestors().find_map(|root| match (fs_err::metadata(root.join(".jj")), folder.strip_prefix(root)) {
             (Ok(found), Ok(within)) if found.is_dir() => Some(Ok((root, within))),
             (Err(absent), _) if absent.kind() == io::ErrorKind::NotFound => None,
@@ -341,7 +351,7 @@ pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Res
         let said = workspace.transpose()?.map(|(root, within)| handle.block_on(jujutsu(root)).map(|answer| (within, answer))).transpose()?;
         let (mut repo, within, working, conflicted) = match said {
             Some((within, (working, conflicted, store))) => (gix::open(store)?, within.to_owned(), Some(working), conflicted),
-            None => discovered(&folder, &keeping).map(|(repo, within)| (repo, within, None, Vec::new()))?,
+            None => discovered(folder, keeping).map(|(repo, within)| (repo, within, None, Vec::new()))?,
         };
         let revision = match working {
             Some(working) => repo.find_commit(working)?.parent_ids().next().map(gix::Id::detach),
@@ -354,29 +364,31 @@ pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Res
         let patterns = scoped.map(|path| BString::from([b":(top)".as_slice(), path.as_os_str().as_bytes()].concat())).collect::<Vec<_>>();
         let mut pathspec = repo.pathspec(false, &patterns, true, &index, Source::WorktreeThenIdMapping)?;
         let modules = mapped(&repo)?;
-        let (tree, entered, mut refused) = match working {
+        let (tree, entered, refused) = match working {
             Some(working) => worked(&repo, head, working).map(|(tree, entered)| (tree, entered, conflicted))?,
             None => edited(&repo, &index, &mut pathspec, patterns, head, &modules)?,
         };
         let (submodules, unreached, remotes) = linked(&repo, tree, &mut pathspec, &modules)?;
         let answers = handle.block_on(future::join_all(remotes.keys().map(|remote| reached(remote.as_bstr()))));
-        let answered = iter::zip(remotes.into_values(), answers).map(|(paths, answer)| answer.map(|reaches| (paths, reaches))).collect::<Result<Vec<_>, _>>()?;
+        let (answered, failed) = iter::zip(remotes.into_values(), answers).map(|(paths, answer)| answer.map(|reaches| (paths, reaches))).partition_result::<Vec<_>, Vec<_>, _, _>();
         let unanswered = answered.into_iter().filter(|&(_, reaches)| !reaches).flat_map(|(paths, _)| paths).map(|path| (path, Unbuilt::Unreached));
-        refused.extend(iter::chain(unreached, unanswered));
-        if let Some(refused) = NEVec::try_from_vec(refused) {
-            return Err(DriverError::Unsnapped { refused });
+        let unsnapped = NEVec::try_from_vec(iter::chain(refused, unreached).chain(unanswered).collect()).map(|held| DriverError::Unsnapped { refused: held });
+        if let Some(failures) = NEVec::try_from_vec(iter::chain(unsnapped, failed).collect()) {
+            return Ok(Err(failures));
         }
         let commit = named(&mut repo, tree, head, revision, working)?;
-        let epoch = repo.find_commit(revision.unwrap_or(commit))?.time()?.seconds;
-        Ok(Snapshot { tree, commit, revision, epoch, entered, submodules, prefix: within, repository: repo.common_dir().to_owned() })
-    })
-    .await
-    .map_err(io::Error::from)?
+        let dated = revision.unwrap_or(commit);
+        let epoch = Timestamp::from_second(repo.find_commit(dated)?.time()?.seconds).map_err(|source| DriverError::Dated { commit: dated, source })?;
+        Ok(Ok(Snapshot { tree, commit, revision, epoch, entered, submodules, prefix: within, repository: repo.common_dir().to_owned() }))
+    }
+    let folder = fs_err::tokio::canonicalize(folder).await.map_err(DriverError::from)?;
+    let keeping = kept(Home::User(home), Own::Snapshot { key: &hex::encode(Hash::hash(folder.as_os_str().as_bytes())) });
+    let handle = Handle::current();
+    task::spawn_blocking(move || taken(&folder, &keeping, &pathspecs, &handle)?).await.map_err(io::Error::from).map_err(DriverError::from)?
 }
 
 pub async fn served(snapshot: &Snapshot) -> Result<Served, DriverError> {
     const PORTS: Range<u16> = 28_672..32_768;
-    const ASKED: Duration = Duration::from_secs(5);
     async fn accepted(listener: TcpListener, repository: PathBuf) {
         let mut interpolated = OsString::from("--interpolated-path=");
         interpolated.push(OsStr::from_bytes(&repository.as_os_str().as_bytes().replace("%", "%%")));
@@ -386,18 +398,15 @@ pub async fn served(snapshot: &Snapshot) -> Result<Served, DriverError> {
             let daemon = ["daemon", "--inetd", "--export-all", "--strict-paths"];
             Command::new("git").args(daemon).arg(&interpolated).arg(&repository).stdin(OwnedFd::from(stream)).stdout(output).stderr(Stdio::null()).kill_on_drop(true).spawn()
         };
-        let mut sessions = JoinSet::new();
+        let mut sessions = FuturesUnordered::new();
         loop {
             tokio::select! {
                 connection = listener.accept() => match connection.and_then(|(stream, _)| session(stream.into_std()?)) {
-                    Ok(mut daemon) => {
-                        sessions.spawn(async move { daemon.wait().await });
-                    }
+                    Ok(mut daemon) => sessions.push(async move { daemon.wait().await }),
                     Err(error) => tracing::warn!(error = %Report::new(&error), "git daemon took no connection"),
                 },
-                Some(ended) = sessions.join_next() => match ended.map_err(io::Error::from).flatten() {
-                    Ok(_) => {}
-                    Err(error) => tracing::warn!(error = %Report::new(&error), "git daemon ended"),
+                Some(ended) = sessions.next() => if let Err(error) = ended {
+                    tracing::warn!(error = %Report::new(&error), "git daemon ended");
                 },
             }
         }
@@ -407,36 +416,36 @@ pub async fn served(snapshot: &Snapshot) -> Result<Served, DriverError> {
     let drawn = usize::from(u16::from_be_bytes([digest[0], digest[1]])) % PORTS.len();
     let path = hex::encode(digest);
     for port in PORTS.cycle().skip(drawn).take(PORTS.len()) {
-        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-        #[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error, reason = "A port whose connect hangs past `ASKED` is held by a listener that answers no one, so the daemon takes the next port"))]
-        let held = match time::timeout(ASKED, tokio::net::TcpStream::connect(address)).await {
-            Ok(Err(error)) if error.kind() == io::ErrorKind::ConnectionRefused => false,
-            Ok(Ok(_)) | Err(Elapsed { .. }) => true,
-            Ok(Err(error)) => return Err(error.into()),
-        };
-        if held {
-            continue;
-        }
         let socket = TcpSocket::new_v4()?;
         socket.set_reuseaddr(true)?;
-        let listener = match socket.bind(address).and_then(|()| socket.listen(1_024)) {
+        let listener = match socket.bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).and_then(|()| socket.listen(1_024)) {
             Ok(listener) => listener,
             Err(error) if error.kind() == io::ErrorKind::AddrInUse => continue,
             Err(error) => return Err(error.into()),
         };
+        let shared = cfg_select! {
+            target_os = "macos" => {{
+                let wildcard = TcpSocket::new_v4()?;
+                wildcard.set_reuseaddr(true)?;
+                match wildcard.bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))) {
+                    Ok(()) => false,
+                    Err(error) if error.kind() == io::ErrorKind::AddrInUse => true,
+                    Err(error) => return Err(error.into()),
+                }
+            }}
+            _ => false,
+        };
+        if shared {
+            continue;
+        }
         let accepting = AbortOnDropHandle::new(tokio::spawn(accepted(listener, repository)));
         return Ok(Served { port, path, accepting });
     }
     Err(io::Error::from(io::ErrorKind::AddrInUse).into())
 }
 
-fn spelled(command: &Command) -> String {
-    let invoked = command.as_std();
-    ssh::spoken(iter::chain([invoked.get_program()], invoked.get_args())).display().to_string()
-}
-
 async fn ran(command: &mut Command) -> Result<(String, Output), DriverError> {
-    let line = spelled(command);
+    let line = ssh::spelled(command.as_std());
     match command.stdin(Stdio::null()).kill_on_drop(true).output().await {
         Ok(output) => Ok((line, output)),
         Err(source) => Err(DriverError::Unrun { command: line, source }),

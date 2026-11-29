@@ -4,41 +4,53 @@ Checks, rules, and crates particular to this repository's Rust.
 
 ## [01]-[GATE]
 
-`mise run gate` runs each check in this order, and a change is done when every one passes:
+`mise run gate` runs each check below as a task of one `depends` graph, at once where no check reads another's output (each Cargo step waits on `cargo fetch`, `tsc` on `pnpm install`, `oxlint` on `tsc`), and a change is done when every one passes:
 
 | [INDEX] | [CHECK]                 | [HOLDS]                                                               | [CONFIG]                      |
 | :-----: | :---------------------- | :-------------------------------------------------------------------- | :---------------------------- |
 |  [01]   | `cargo fmt`             | One layout at width 200, style edition 2027                           | `rustfmt.toml`                |
-|  [02]   | `cargo clippy`          | Lint groups and named restriction lints at deny                       | `[workspace.lints]`           |
-|  [03]   | Same run                | Calls, macros, and types refused by path, each with its replacement   | `clippy.toml`                 |
-|  [04]   | `cargo clippy -p`       | `zirbana-worker` without `postgres`, which the workspace run turns on | `.config/mise.toml`           |
-|  [05]   | `cargo dylint`          | Duplicate bodies and types, lost errors, detached tasks, blocking     | `[workspace.metadata.dylint]` |
-|  [06]   | `cargo doc`             | Broken and private intra-doc links, invalid code blocks and HTML      | `[workspace.lints.rustdoc]`   |
-|  [07]   | `cargo deny`            | Advisories, edges between crates, refused crates, licenses            | `.cargo/deny.toml`            |
-|  [08]   | `cargo shear`           | Dependencies no target reads, `[dev-dependencies]` included           | Each crate's `Cargo.toml`     |
-|  [09]   | `cargo xtask check`     | Schema, generated builders, and manifest versions match the types     | `xtask`                       |
-|  [10]   | `tombi lint`            | TOML keys no reader reads, values of a wrong type, table order        | `[tool.tombi]`                |
-|  [11]   | `pnpm install`          | Workspace installs from its lockfile unchanged                        | `pnpm-lock.yaml`              |
-|  [12]   | `tsc --build`           | Fixtures' TypeScript definitions against the built package            | `tests/fixtures`              |
-|  [13]   | `ruff check`            | Python package and tests under default rules, generated module out    | `pyproject.toml` of `zirbana` |
-|  [14]   | `pytest`                | Python runner's documents, sites, and refusals                        | `packages/python/zirbana`     |
-|  [15]   | `ty check`              | Package, tests, and fixtures' Python, each refused declaration named  | `[tool.ty]` of root manifest  |
-|  [16]   | `pyright`               | App files and the app code over them in strict mode                   | `[tool.pyright]`              |
-|  [17]   | `nextest`, stable rustc | `zirbana-worker`'s tests on stable Rust, without and with `postgres`  | `.config/mise.toml`           |
-|  [18]   | `cargo insta test`      | Every test under nextest with leak and slow limits, every snapshot    | `.config/nextest.toml`        |
-|  [19]   | Metrics test            | Per-crate files, lines, wide lines, types, functions, `pub`, edges    | `tests/src/snapshots`         |
+|  [02]   | `cargo fetch`           | `Cargo.lock` unchanged by the manifests, every crate fetched once     | `Cargo.lock`                  |
+|  [03]   | `cargo clippy`          | Lint groups and named restriction lints at deny                       | `[workspace.lints]`           |
+|  [04]   | Same run                | Calls, macros, and types refused by path, each with its replacement   | `clippy.toml`                 |
+|  [05]   | `cargo clippy -p`       | `zirbana-worker` without `postgres`, which the workspace run turns on | `.config/mise.toml`           |
+|  [06]   | `clippy-driver`, stable | `zirbana-worker` under stable clippy, without and with `postgres`     | `.config/mise.toml`           |
+|  [07]   | `cargo dylint`          | Duplicate bodies and types, lost errors, detached tasks, blocking     | `[workspace.metadata.dylint]` |
+|  [08]   | `cargo doc`             | Broken and private intra-doc links, invalid code blocks and HTML      | `[workspace.lints.rustdoc]`   |
+|  [09]   | `cargo deny`            | Advisories, edges between crates, refused crates, licenses            | `.cargo/deny.toml`            |
+|  [10]   | `cargo shear`           | Dependencies no target reads, `[dev-dependencies]` included           | Each crate's `Cargo.toml`     |
+|  [11]   | `cargo xtask check`     | Schema, generated builders, and manifest versions match the types     | `xtask`                       |
+|  [12]   | `cargo-zigbuild check`  | Every target on both Linux musl platforms, zig as their C compiler    | `.config/mise.toml`           |
+|  [13]   | `tombi lint`            | TOML keys no reader reads, values of a wrong type, table order        | `[tool.tombi]`                |
+|  [14]   | `pnpm install`          | Workspace installs from its lockfile unchanged                        | `pnpm-lock.yaml`              |
+|  [15]   | `tsc --build`           | Fixtures' TypeScript definitions against the built package            | `tests/fixtures`              |
+|  [16]   | `oxlint`                | Every script under four rule groups, typed rules on TypeScript 7      | `.config/mise.toml`           |
+|  [17]   | `ruff check`            | Python package, its generated modules, and tests under default rules  | `pyproject.toml` of `zirbana` |
+|  [18]   | `pytest`                | Python runner's documents, sites, and refusals                        | `packages/python/zirbana`     |
+|  [19]   | `ty check`              | Package, tests, and fixtures' Python, each refused declaration named  | `[tool.ty]` of root manifest  |
+|  [20]   | `pyright`               | App files and the app code over them in strict mode                   | `[tool.pyright]`              |
+|  [21]   | `nextest`, stable rustc | `zirbana-worker`'s tests on stable Rust, without and with `postgres`  | `.config/mise.toml`           |
+|  [22]   | `cargo insta test`      | Every test under nextest with leak and slow limits, every snapshot    | `.config/nextest.toml`        |
+|  [23]   | Metrics test            | Per-crate files, lines, wide lines, types, functions, `pub`, edges    | `tests/src/snapshots`         |
 
 [FLAGS]:
+- `cargo fetch --locked` ahead of each Cargo step — a lockfile the manifests would change fails, and no later step resolves anew
+- `cargo insta test` takes no `--locked`, since what follows its `--` reaches the test binaries, so the fetch alone holds its lockfile
+- `uv run --locked` on each Python step — a `uv.lock` the manifests would change fails
 - `cargo dylint --fail-on-no-libraries` — without it dylint exits 0 when no library loads, and every lint passes unrun
 - `cargo dylint -- --lib --bins --tests` — `--all-targets` would check each library harness that `test = false` leaves unbuilt
-- `cargo clippy -p zirbana-worker --config 'resolver.feature-unification="package"'` — builds the worker with its own features alone, where `.cargo/config.toml` unifies the workspace's
+- `CARGO_RESOLVER_FEATURE_UNIFICATION=package` on the worker's clippy runs — builds the worker with its own features alone, where `.cargo/config.toml` unifies the workspace's
 - `cargo deny check -D warnings` — a wrapper naming no edge and a license no crate meets are warnings, so each row states what the graph holds
 - `cargo shear --deny-warnings --check-test-targets` — also refuses a library harness that holds no test or hides one
 - `pnpm install --frozen-lockfile` — a lockfile the manifests would change fails
+- `RUSTC_WORKSPACE_WRAPPER=<stable clippy-driver>` on the stable clippy run — nightly Cargo hands each unit to stable clippy, where `cargo +stable clippy` refuses the artifact edge
 - `RUSTFLAGS=` on the stable runs — drops the nightly `-Zthreads` of `.cargo/config.toml`
 - `RUSTC=<stable rustc>` on the stable runs — nightly Cargo reads the workspace, whose artifact edge stable Cargo refuses, and stable `rustc` refuses every nightly feature
-- `--config 'build.fingerprint="mtime"'` on the stable runs — turns off checksum freshness, which hands `rustc` a `-Z` option stable refuses
-- `--all-features` on the second stable run — builds the PostgreSQL store, which the first run leaves out as a consumer's default build does
+- `CARGO_BUILD_FINGERPRINT=mtime` on the stable runs — turns off checksum freshness, which hands `rustc` a `-Z` option stable refuses
+- `--all-features` on the second run of each stable pair — builds the PostgreSQL store, which the first run leaves out as a consumer's default build does
+- `cargo-zigbuild check --target <arch>-unknown-linux-musl` — hands cc-rs zig as compiler and archiver, the target spelled as zig reads it
+- `oxlint --type-aware` — typed rules read the package's built declarations, so the check waits on `tsc --build`
+- `oxlint -A max-lines` — a generated module's length is the schema's
+- `oxlint --deny-warnings --report-unused-disable-directives` — a warning and an unneeded disable comment each fail
 - `cargo insta test --check --unreferenced reject` — holds `INSTA_UPDATE` at `no`, and fails a changed, pending, or orphaned snapshot
 - `--test-runner nextest --disable-nextest-doctest` — runs tests under nextest, doctests left out as nextest alone leaves them
 
@@ -46,7 +58,10 @@ Checks, rules, and crates particular to this repository's Rust.
 - Engine crates build on the dated nightly of `rust-toolchain.toml`, the date Rasm's lint library builds on, which moves in Rasm first
 - Crates a consumer's app builds (`zirbana-worker`) build on newest stable Rust with no feature gate and no dependency that enables one
 - Each rule is a lint level, a `clippy.toml` row, a `deny.toml` row, or a test
-- Tool files sit where their tool reads them with no flag: `.config` for mise and nextest, `.cargo` for `cargo deny`, `[tool.tombi]` of the root `pyproject.toml`
+- Each lint `[workspace.lints]` names is one the newest stable clippy knows, since stable clippy lints the worker under the same table
+- Tool files sit where their tool reads them with no flag: `.config` for mise, nextest, and hk, `.cargo` for `cargo deny`, `.github` for Renovate, `[tool.tombi]` of the root `pyproject.toml`
+- Git's pre-commit hook runs the checks of `.config/hk.pkl`, fixing nothing: `cargo fmt` once a Rust file is staged, and tombi, ruff, and oxlint over the files staged
+- Renovate opens each update of a manifest, lockfile, mise tool, and image, and leaves the dated nightly to move with Rasm's lint library
 - `rustfmt.toml` and `clippy.toml` stay at the root, the one project path each tool reads with no flag or variable
 - `CLIPPY_CONF_DIR` in Cargo's `[env]` reaches every process a test starts, so a consumer's app a test lints would take this repository's bans
 - `tests/fixtures/definitions/<case>` holds a definition in each language beside the document both print, and no test restates a fixture as a value
@@ -175,7 +190,7 @@ One crate owns each concern, `None` where no crate enters:
 |  [48]   | Order of Docker's releases, a lock holder's engine          | `semver`                                               |
 |  [49]   | Versions and ranges of a base's pins, as npm reads          | `nodejs-semver`                                        |
 |  [50]   | `tsconfig.json` with comments and trailing commas           | `jsonc-parser`                                         |
-|  [51]   | Cargo manifests, and member patterns of a workspace         | `toml`, `glob`                                         |
+|  [51]   | Cargo manifests, workspace members, Traefik's files         | `toml`, `glob`                                         |
 |  [52]   | `pnpm-lock.yaml` of a pnpm workspace                        | `serde-saphyr`                                         |
 |  [53]   | PostgreSQL sessions, the worker's queue and streams         | `sqlx`, `jiff-sqlx`                                    |
 |  [54]   | Identifier and literal quoting of PostgreSQL                | None: the server's `format('%I')` and `format('%L')`   |
@@ -190,11 +205,13 @@ One crate owns each concern, `None` where no crate enters:
 [FINDINGS]:
 - `serde` — engine records decode through `Object` of `types`, which refuses a record written as a JSON list
 - `serde_path_to_error` — `Path` keeps its segments private and offers `iter` alone, so a second decode stage starts a new path
+- `serde_path_to_error` — a map key decoded through `deserialize_enum` records `?`, so each tag enum decodes as `#[serde(variant_identifier)]`
 - `rstest` — `#[files]` expands its glob at compile time and tracks only files it found, so a new file runs once its test file recompiles
 - `proc-macro2` — `tests` names it for `span-locations` alone, which gives `syn`'s spans the lines a function's length reads
 - `assert_cmd` — refused: Cargo sets `CARGO_BIN_EXE_<name>` for the binary's own package alone, and its `Command` holds no process group
 - `cargo_metadata` — a live case runs `cargo build --message-format json-render-diagnostics` and reads the engine's path from its messages
 - `fs-err` — `File::lock` blocks until the lock is free, so a second command wakes at release, and `try_lock` fails a second holder at once
+- `fs-err` — `lock_shared` holds beside every other shared holder and waits on an exclusive one, which waits on each shared holder
 - `tempfile` — `NamedTempFile::persist` replaces a file by rename, and the binary's `TempDir` is the folder `ZIRBANA_OUTDIR` names per run
 - `jiff` — `Timestamp::now` reads `SystemTime`, so a wait measures on `tokio::time::Instant`
 - `jsonrpsee-types` — with no feature it turns on `raw_value` of the one `serde_json`, and `jsonrpsee` holds no Unix socket transport
@@ -225,7 +242,7 @@ One crate owns each concern, `None` where no crate enters:
 - `rusty-s3` — SeaweedFS and RustFS take every call presigned, so no call of the engine signs a header
 - `age` — taken from `str4d/rage` at `eaa85530ba` until a release past 0.12.1, which doubles 41 crates and holds RUSTSEC-2026-0387
 - `gix` — its second `hashbrown` and `parking_lot` are `skip` rows of `deny.toml` until a release drops them
-- `shlex` — `bytes::try_join` round-trips every word but NUL through macOS `/bin/sh`, dash, and busybox ash, for the `sg docker -c` line
+- `shlex` — `bytes::try_join` round-trips every word but NUL through macOS `/bin/sh`, dash, and busybox ash, for the line `ZIRBANA_RERUN` hands `/bin/sh` under `sg docker`
 - `sqlx` — taken from `launchbadge/sqlx` at `c7f014b897`, which holds one `hashbrown` and builds on every target, until a release past 0.9.1
 - `sqlx` — the worker's `tls-rustls-aws-lc-rs` takes its roots from `webpki-roots` under CDLA-Permissive-2.0, a URL's `sslmode` deciding
 - `redis` — `connection-manager` and `token-based-authentication` pull `backon`, which the bans refuse

@@ -65,7 +65,8 @@
                     "binary": { "file": "./bin/exporter" },
                     "keep": { "restart": "always", "ready": { "http": ":9100/metrics", "within": "30s" } }
                 }
-            ]
+            ],
+            "window": { "weekdays": ["sat", "sun"], "start": 22, "end": 4 }
         }
     ]
 }

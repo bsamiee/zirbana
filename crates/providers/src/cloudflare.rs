@@ -8,6 +8,10 @@ pub const TOKEN: &str = "CLOUDFLARE_API_TOKEN";
 
 pub const CREDENTIAL: &[&[&str]] = &[&[TOKEN]];
 
+pub const API: &str = "https://api.cloudflare.com/client/v4";
+
+pub const REGION: &str = "auto";
+
 // --- [MODELS] --------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -25,3 +29,8 @@ pub struct R2 {
     #[schemars(description = "Name of the bucket: 3 to 63 lowercase letters, digits, and hyphens, with no hyphen at either end, unique within its account.")]
     pub bucket: String,
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+#[must_use]
+pub fn endpoint(account: &str) -> String { format!("https://{account}.r2.cloudflarestorage.com") }

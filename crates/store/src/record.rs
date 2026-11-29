@@ -1,30 +1,20 @@
 use core::net::{Ipv4Addr, Ipv6Addr, SocketAddrV6};
 use core::num::NonZero;
-use core::{fmt, iter};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::TcpListener;
 use std::os::fd::OwnedFd;
 
 use nonempty_collections::NEVec;
+use rand::distr::slice::Choose;
 use rand::distr::{Alphanumeric, SampleString as _};
 use rand::{CryptoRng, RngExt as _};
 use rustix::io::{Errno, FdFlags, fcntl_setfd};
 use rustix::net::{AddressFamily, SocketType, bind, socket, sockopt};
 use secrecy::{ExposeSecret as _, SecretString};
-use serde::de::{DeserializeSeed, Error as _, MapAccess, Visitor};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_with::{DeserializeAs, DisplayFromStr, MapPreventDuplicates, SerializeAs, serde_as};
-use zirbana_types::{Generated, MIGRATOR, Name};
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Holds {
-    Login,
-    Migrated,
-    Key,
-}
+use serde::{Deserialize, Serialize, Serializer};
+use serde_with::{DisplayFromStr, MapPreventDuplicates, SerializeAs, serde_as};
+use zirbana_types::{Generated, Name};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -44,21 +34,37 @@ pub struct Instance {
     pub secrets: BTreeMap<Generated, SecretString>,
     #[serde_as(as = "MapPreventDuplicates<_, _>")]
     pub ports: BTreeMap<NonZero<u16>, NonZero<u16>>,
-    #[serde_as(as = "Spelled")]
+    #[serde_as(as = "MapPreventDuplicates<_, _>")]
     pub shares: BTreeMap<String, Share>,
 }
 
-#[derive(Debug, Clone)]
+#[serde_as]
+#[derive(Debug, Clone, Serialize, Deserialize, strum::EnumDiscriminants)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+#[strum_discriminants(name(Holds))]
 pub enum Share {
-    Login { password: SecretString },
-    Migrated { password: SecretString, migrator: SecretString },
-    Key { id: SecretString, secret: SecretString },
+    Login {
+        #[serde_as(serialize_as = "Exposed")]
+        password: SecretString,
+    },
+    Migrated {
+        #[serde_as(serialize_as = "Exposed")]
+        password: SecretString,
+        #[serde_as(serialize_as = "Exposed")]
+        migrator: SecretString,
+    },
+    Key {
+        #[serde_as(serialize_as = "Exposed")]
+        id: SecretString,
+        #[serde_as(serialize_as = "Exposed")]
+        secret: SecretString,
+    },
 }
 
 #[derive(Debug)]
 pub struct Part<'part> {
     pub instance: Name,
-    pub volume: &'part str,
+    pub volume: Option<&'part str>,
     pub secrets: &'part [Generated],
 }
 
@@ -86,82 +92,6 @@ impl SerializeAs<SecretString> for Exposed {
     }
 }
 
-#[serde_as]
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Written {
-    #[serde_as(serialize_as = "MapPreventDuplicates<_, Exposed>", deserialize_as = "MapPreventDuplicates<_, _>")]
-    secrets: BTreeMap<String, SecretString>,
-}
-
-struct Spelled;
-
-impl SerializeAs<BTreeMap<String, Share>> for Spelled {
-    fn serialize_as<S>(source: &BTreeMap<String, Share>, serializer: S) -> Result<S::Ok, S::Error>
-    where S: Serializer {
-        let written = |spelling: &String, share: &Share| {
-            let named = match share {
-                Share::Login { password } => vec![(spelling.clone(), password)],
-                Share::Migrated { password, migrator: owner } => vec![(spelling.clone(), password), (migrator(spelling), owner)],
-                Share::Key { id, secret } => vec![(Generated::AccessKeyId.to_string(), id), (Generated::SecretAccessKey.to_string(), secret)],
-            };
-            Written { secrets: named.into_iter().map(|(name, text)| (name, text.clone())).collect() }
-        };
-        serializer.collect_map(source.iter().map(|(spelling, share)| (spelling, written(spelling, share))))
-    }
-}
-
-impl<'de> DeserializeAs<'de, BTreeMap<String, Share>> for Spelled {
-    fn deserialize_as<D>(deserializer: D) -> Result<BTreeMap<String, Share>, D::Error>
-    where D: Deserializer<'de> {
-        deserializer.deserialize_map(Self)
-    }
-}
-
-impl<'de> Visitor<'de> for Spelled {
-    type Value = BTreeMap<String, Share>;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { formatter.write_str("a map of each share's spelling to its secrets") }
-
-    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-    where A: MapAccess<'de> {
-        let mut shares = BTreeMap::new();
-        while let Some(spelling) = map.next_key::<String>()? {
-            let decoded = map.next_value_seed(Spelling(&spelling))?;
-            if shares.insert(spelling, decoded).is_some() {
-                return Err(A::Error::custom("invalid entry: found duplicate key"));
-            }
-        }
-        Ok(shares)
-    }
-}
-
-struct Spelling<'spelling>(&'spelling str);
-
-impl<'de> DeserializeSeed<'de> for Spelling<'_> {
-    type Value = Share;
-
-    fn deserialize<D>(self, deserializer: D) -> Result<Share, D::Error>
-    where D: Deserializer<'de> {
-        let (Self(spelling), Written { secrets: texts }) = (self, Written::deserialize(deserializer)?);
-        let held = |name: &str| texts.get(name).cloned();
-        let [key, hidden] = [Generated::AccessKeyId, Generated::SecretAccessKey].map(|word| held(&word.to_string()));
-        match (texts.len(), held(spelling), held(&migrator(spelling)), key, hidden) {
-            (1, Some(password), _, _, _) => Ok(Share::Login { password }),
-            (2, Some(password), Some(owner), _, _) => Ok(Share::Migrated { password, migrator: owner }),
-            (2, _, _, Some(id), Some(secret)) => Ok(Share::Key { id, secret }),
-            _ => Err(D::Error::custom(format_args!(
-                "share `{spelling}` holds no secrets but `{spelling}`, `{spelling}` and `{}`, or `{}` and `{}`",
-                migrator(spelling),
-                Generated::AccessKeyId,
-                Generated::SecretAccessKey
-            ))),
-        }
-    }
-}
-
-fn migrator(spelling: &str) -> String { format!("{spelling}{MIGRATOR}") }
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn draw<R>(secret: Generated, random: &mut R) -> SecretString
@@ -170,11 +100,9 @@ where R: CryptoRng {
         Generated::KeyEncryptionKey => hex::encode(random.random::<[u8; 32]>()).into(),
         Generated::Password | Generated::SecretAccessKey => Alphanumeric.sample_string(random, 32).into(),
         Generated::AccessKeyId => {
-            let character = |drawn: u8| match drawn {
-                digit @ 0..10 => char::from(b'0' + digit),
-                letter => char::from(b'A' + letter - 10),
-            };
-            iter::repeat_with(|| character(random.random_range(0..36))).take(32).collect::<String>().into()
+            #[expect(clippy::expect_used, reason = "The alphabet holds 36 characters")]
+            let upper = Choose::new(b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ").expect("an alphabet of 36 characters");
+            random.sample_iter(upper).take(32).map(|&drawn| char::from(drawn)).collect::<String>().into()
         }
     }
 }
@@ -182,7 +110,7 @@ where R: CryptoRng {
 pub fn drawn<R>(record: &Record, wanted: &[Part<'_>], volumes: &BTreeSet<String>, mut random: R) -> Result<Record, NEVec<Lost>>
 where R: CryptoRng {
     let lacks = |part: &&Part<'_>| part.secrets.iter().any(|secret| record.instances.get(&part.instance).is_none_or(|held| !held.secrets.contains_key(secret)));
-    let lost = wanted.iter().filter(|part| volumes.contains(part.volume)).filter(lacks).map(|part| Lost { instance: part.instance.clone(), volume: part.volume.to_owned() });
+    let lost = wanted.iter().filter(lacks).filter_map(|part| part.volume.filter(|volume| volumes.contains(*volume)).map(|volume| Lost { instance: part.instance.clone(), volume: volume.to_owned() }));
     NEVec::try_from_vec(lost.collect()).map_or(Ok(()), Err)?;
     let instances = wanted.iter().fold(record.instances.clone(), |mut instances, part| {
         let held = &mut instances.entry(part.instance.clone()).or_default().secrets;

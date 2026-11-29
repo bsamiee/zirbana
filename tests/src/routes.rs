@@ -63,9 +63,9 @@ fn placements(document: &Document) -> Result<Vec<Placement>, NEVec<Refusal>> {
     NEVec::try_from_vec(refused).map_or_else(|| outcomes.into_iter().collect(), Err)
 }
 
-fn reference(app: &str, process: &str) -> Result<ProcessReference, Refusal> { Ok(ProcessReference { app: Id { name: Name::try_new(app)? }, process: Name::try_new(process)? }) }
+fn reference(app: &str, process: &str) -> Result<ProcessReference, Refusal> { Ok(ProcessReference { app: Id::try_from(Name::try_new(app)?)?, process: Name::try_new(process)? }) }
 
-fn machine(name: &str) -> Result<Id<{ Kind::Machine }>, Refusal> { Ok(Id { name: Name::try_new(name)? }) }
+fn machine(name: &str) -> Result<Id<{ Kind::Machine }>, Refusal> { Ok(Id::try_from(Name::try_new(name)?)?) }
 
 // --- [ROUTES]
 
@@ -96,10 +96,10 @@ fn environment_answers_its_stated_routes_and_one_derived_for_an_app_of_one_porte
     let document = backend(&[app("portfolio", &format!(r#","processes":{processes}"#))], &[production])?;
     let expected = |(container, subdomain, path, host): &(Option<&str>, Option<&str>, Option<&str>, Option<&str>)| -> Result<Routed, Refusal> {
         let target = match container {
-            Some(name) => Target::Container(Id { name: Name::try_new(*name)? }),
+            Some(name) => Target::Container(Id::try_from(Name::try_new(*name)?)?),
             None => Target::Process(reference("portfolio", "web")?),
         };
-        let route = Route { target, subdomain: subdomain.map(Domain::try_new).transpose()?, path: path.map(HttpPath::try_new).transpose()?, timeout: None, zone: None };
+        let route = Route { target, subdomain: subdomain.map(Domain::try_new).transpose()?, path: path.map(str::parse::<HttpPath>).transpose()?, timeout: None, zone: None };
         Ok(Routed { zone: ZoneId { domain: Domain::try_new("example.com")? }, subdomain: host.map(Domain::try_new).transpose()?, route })
     };
     let address = |routed: &Routed| (routed.subdomain.clone(), routed.route.path.clone());
@@ -210,7 +210,7 @@ fn reverse_proxy_runs_on_every_machine_of_an_environment_that_routes(#[case] zon
     let instances = placements(&document).map_err(Failure::Resolved)?.into_iter().flat_map(|placement| placement.resources.instances);
     let proxies = instances.filter(|instance| instance.category == Category::ReverseProxy).collect::<Vec<_>>();
     let proxy = |name: &&str| -> Result<Instance<Placed>, Refusal> {
-        let form = Hosting::Machine { member: Member::Traefik, on: machine(name)?, keep: Keep { start: Start::Boot, restart: Restart::Always, .. } };
+        let form = Hosting::Machine { member: Member::Traefik, on: machine(name)? };
         Ok(Instance { category: Category::ReverseProxy, shares: Vec::new(), placed: Placed { id: None, form, .. } })
     };
     let wanted = want.iter().map(proxy).collect::<Result<Vec<_>, _>>()?;

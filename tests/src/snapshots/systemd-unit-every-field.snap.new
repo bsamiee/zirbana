@@ -1,0 +1,41 @@
+---
+source: tests/src/systemd.rs
+assertion_line: 71
+expression: written
+---
+/etc/systemd/system/zirbana.tools.local.sync.service
+[Unit]
+After=zirbana.tools.local.net.service
+Wants=zirbana.tools.local.net.service
+StartLimitBurst=5
+StartLimitIntervalSec=infinity
+
+[Service]
+Type=notify
+TimeoutStartSec=60
+ExecStart=:/opt/sync/sync --watch
+EnvironmentFile=/var/lib/zirbana/daemons/zirbana.tools.local.sync.env
+WorkingDirectory=/srv/sync
+User=backup
+MemoryMax=1073741824
+CPUQuota=200%
+LimitNOFILE=4096
+StandardOutput=append:/var/lib/zirbana/logs/zirbana.tools.local.sync.log
+StandardError=append:/var/lib/zirbana/logs/zirbana.tools.local.sync.log
+Restart=always
+RestartSec=100ms
+RestartSteps=10
+RestartMaxDelaySec=1min
+KillSignal=SIGHUP
+TimeoutStopSec=45
+
+[Install]
+WantedBy=multi-user.target
+
+[X-Zirbana]
+LogsMaxSize=100000000
+LogsMaxFiles=5
+
+/var/lib/zirbana/daemons/zirbana.tools.local.sync.env
+LOG=warn
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin

@@ -14,12 +14,14 @@ bollard-stubs.workspace = true
 bytesize.workspace = true
 derive_more.workspace = true
 hex.workspace = true
+hex-literal.workspace = true
 hmac-sha256.workspace = true
 http.workspace = true
 http-auth.workspace = true
 itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["serde", "std"] }
 nonempty-collections = { workspace = true, features = ["serde"] }
+nutype.workspace = true
 oci-spec.workspace = true
 quick-xml.workspace = true
 secrecy.workspace = true
@@ -28,9 +30,11 @@ serde.workspace = true
 serde_jcs.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
+serde_with.workspace = true
 shlex.workspace = true
 strum.workspace = true
 thiserror.workspace = true
+toml = { workspace = true, features = ["display"] }
 url.workspace = true
 zirbana-catalog.workspace = true
 zirbana-document.workspace = true

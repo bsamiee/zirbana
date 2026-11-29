@@ -10,7 +10,7 @@ use serde_json::Value;
 use serde_json::error::Category;
 use serde_json::value::RawValue;
 use serde_path_to_error::{Path, Segment};
-use zirbana_worker::{Envelope, Message, Open, Outcome, Poll, Queue, Reason, Retry, Shutdown, Source, StoreKind, Time};
+use zirbana_worker::{Envelope, Message, Open, Outcome, Poll, Queue, Reason, Retry, Shutdown, Source, Time};
 
 use crate::decoded;
 
@@ -35,7 +35,7 @@ enum Failure {
 #[rstest]
 #[case::iso_8601(r#""PT10S""#, Duration::from_secs(10))]
 #[case::units_together(r#""1h 30m""#, Duration::from_mins(90))]
-#[case::one_nanosecond(r#""1ns""#, Duration::from_nanos(1))]
+#[case::one_microsecond(r#""1us""#, Duration::from_micros(1))]
 #[case::days_of_24_hours(r#""2d""#, Duration::from_hours(48))]
 fn time_reads_the_document_grammar_of_a_length_above_zero(#[case] text: &str, #[case] want: Duration) -> Result<(), serde_path_to_error::Error<serde_json::Error>> {
     assert_eq!(decoded::<Time>(text)?.get(), want, "time: {text}");
@@ -43,19 +43,19 @@ fn time_reads_the_document_grammar_of_a_length_above_zero(#[case] text: &str, #[
 }
 
 #[test]
-fn time_built_in_rust_holds_no_zero() {
+fn time_built_in_rust_holds_no_zero_and_no_part_of_a_microsecond() {
     assert_matches!(Time::new(Duration::ZERO), None);
-    assert_eq!(Time::new(Duration::from_nanos(1)).map(Time::get), Some(Duration::from_nanos(1)));
+    assert_matches!(Time::new(Duration::new(1, 1)), None);
+    assert_eq!(Time::new(Duration::from_micros(1)).map(Time::get), Some(Duration::from_micros(1)));
 }
 
 #[rstest]
-#[case::bare(include_str!("messages/open-bare.json"), StoreKind::Memory, None, None, 5, Duration::from_mins(5))]
-#[case::full(include_str!("messages/open-full.json"), StoreKind::Memory, None, Some(Duration::from_mins(2)), 3, Duration::from_secs(90))]
-#[case::postgres(include_str!("messages/open-postgres.json"), StoreKind::Postgres, Some(("postgres://media@db:5432/media", "uploads")), None, 5, Duration::from_mins(5))]
-#[case::most_attempts_with_no_cap(r#"{"source":{"queue":{"store":"memory"}},"retry":{"attempts":2147483646}}"#, StoreKind::Memory, None, None, 2_147_483_646, Duration::from_mins(5))]
+#[case::bare(include_str!("messages/open-bare.json"), None, None, 5, Duration::from_mins(5))]
+#[case::full(include_str!("messages/open-full.json"), None, Some(Duration::from_mins(2)), 3, Duration::from_secs(90))]
+#[case::postgres(include_str!("messages/open-postgres.json"), Some(("postgres://media@db:5432/media", "uploads")), None, 5, Duration::from_mins(5))]
+#[case::most_attempts_with_no_cap(r#"{"source":{"queue":{"store":"memory"}},"retry":{"attempts":2147483646}}"#, None, None, 2_147_483_646, Duration::from_mins(5))]
 fn worker_opens_from_its_message_with_the_defaults_of_what_it_leaves_out(
     #[case] message: &str,
-    #[case] store: StoreKind,
     #[case] link: Option<(&str, &str)>,
     #[case] timeout: Option<Duration>,
     #[case] attempts: u32,
@@ -63,10 +63,10 @@ fn worker_opens_from_its_message_with_the_defaults_of_what_it_leaves_out(
 ) -> Result<(), serde_path_to_error::Error<serde_json::Error>> {
     let Open { source, timeout: stated, retry: Retry { attempts: tried, cap: capped } } = decoded::<Open>(message)?;
     let linked = match &source {
-        Source::Queue(Queue::Memory) => None,
-        Source::Queue(Queue::Postgres { url, name }) => Some((url.as_str(), name.as_str())),
+        Source::Queue(Queue::Memory) | Source::Schedule { cron: _, into: Queue::Memory } => None,
+        Source::Queue(Queue::Postgres { url, name }) | Source::Schedule { cron: _, into: Queue::Postgres { url, name } } => Some((url.as_str(), name.as_str())),
     };
-    assert_eq!((source.store(), linked, stated.map(Time::get), tried.get(), capped.get()), (store, link, timeout, attempts, cap), "message: {message}");
+    assert_eq!((linked, stated.map(Time::get), tried.get(), capped.get()), (link, timeout, attempts, cap), "message: {message}");
     Ok(())
 }
 
@@ -140,6 +140,7 @@ fn shutdown_asked_decodes_into_its_grace(#[case] message: &str, #[case] grace: D
 )]
 #[case::opening_timed_out_after_no_time(r#"{"source":{"queue":{"store":"memory"}},"timeout":"0s"}"#, |text: &str| decoded::<Open>(text).map(drop), &["timeout"])]
 #[case::opening_timed_out_below_zero(r#"{"source":{"queue":{"store":"memory"}},"timeout":"-1ns"}"#, |text: &str| decoded::<Open>(text).map(drop), &["timeout"])]
+#[case::opening_timed_out_by_a_part_of_a_microsecond(r#"{"source":{"queue":{"store":"memory"}},"timeout":"1ns"}"#, |text: &str| decoded::<Open>(text).map(drop), &["timeout"])]
 #[case::opening_timed_out_in_months(r#"{"source":{"queue":{"store":"memory"}},"timeout":"1mo"}"#, |text: &str| decoded::<Open>(text).map(drop), &["timeout"])]
 #[case::opening_timed_out_with_no_unit(r#"{"source":{"queue":{"store":"memory"}},"timeout":"10"}"#, |text: &str| decoded::<Open>(text).map(drop), &["timeout"])]
 #[case::shutdown_with_a_field_it_lacks(r#"{"grace":"30s","timeout":"1m"}"#, |text: &str| decoded::<Shutdown>(text).map(drop), &["timeout"])]

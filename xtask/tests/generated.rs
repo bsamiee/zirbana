@@ -56,7 +56,7 @@ fn check_names_every_drift_at_once_and_write_clears_each_stale_file() -> Result<
     const DESCRIPTION: &str = "zirbana.schema.json";
     const PYTHON: &str = "packages/python/zirbana/python/zirbana/_generated/__init__.py";
     const RELEASED: &str = "packages/python/zirbana/python/zirbana/_generated/_version.py";
-    const APP_FILE: &str = "tests/fixtures/resources/portfolio/resources.ts";
+    const APP_FILE: &str = "tests/fixtures/resources/portfolio/portfolio/resources.ts";
     const ORPHAN: &str = "packages/javascript/zirbana/src/generated/gone.ts";
     let (folder, root) = written()?;
     fs_err::write(root.join(MANIFEST), "{ \"version\": \"9.9.9\" }\n")?;
@@ -75,7 +75,8 @@ fn check_names_every_drift_at_once_and_write_clears_each_stale_file() -> Result<
                 Drift::Stale { path } => (path, None),
             })
             .collect()),
-        Err(refused @ (XtaskError::Io(_) | XtaskError::Walk(_) | XtaskError::Description(_) | XtaskError::Unwritten(_) | XtaskError::Manifest { path: _, source: _ })) => Err(refused),
+        Err(refused @ (XtaskError::Io(_) | XtaskError::Walk(_) | XtaskError::Description(_) | XtaskError::Unwritten(_) | XtaskError::Manifest { path: _, source: _ } | XtaskError::Unbumped(_))) =>
+            Err(refused),
     };
     let version = (PathBuf::from(MANIFEST), Some("9.9.9".to_owned()));
     let stale = [DESCRIPTION, PYTHON, RELEASED, APP_FILE, ORPHAN].map(|path| (PathBuf::from(path), None));

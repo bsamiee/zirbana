@@ -18,12 +18,18 @@ use tokio::process::Command;
 use tokio::task::JoinSet;
 use tokio::time;
 use zirbana_document::{Daemon, decoded};
-use zirbana_drivers::docker::{Docker, reached};
-use zirbana_drivers::supervisor::{On, observed_status};
+use zirbana_drivers::docker::{Docker, local, reached};
+use zirbana_drivers::supervisor::{On, shown};
 use zirbana_planner::docker::endpoint;
+use zirbana_planner::folder::Home;
 use zirbana_planner::supervisor::Status;
 use zirbana_resolver::{Keep, Resources, resolved};
 use zirbana_types::{Os, Scope};
+
+const SYSTEM: Os = cfg_select! {
+    target_os = "macos" => Os::Macos,
+    _ => Os::Linux,
+};
 
 pub(crate) fn succeeded(output: Output) -> io::Result<Output> {
     if output.status.success() {
@@ -36,16 +42,18 @@ pub(crate) fn succeeded(output: Output) -> io::Result<Output> {
 pub(crate) async fn home(socket: &Path) -> io::Result<(TempDir, PathBuf)> {
     let home = TempDir::new()?;
     let folder = home.path().join(".zirbana");
-    let system = cfg_select! {
-        target_os = "macos" => Os::Macos,
-        _ => Os::Linux,
-    };
-    let endpoint = endpoint(system, home.path());
+    let endpoint = endpoint(SYSTEM, Home::User(home.path()));
     if let Some(parent) = endpoint.parent().filter(|_| endpoint.starts_with(&folder)) {
         fs_err::tokio::create_dir_all(parent).await?;
         fs_err::tokio::symlink(socket, &endpoint).await?;
     }
     Ok((home, folder))
+}
+
+pub(crate) async fn local_docker() -> io::Result<(TempDir, Docker)> {
+    let (home, _) = home(&socket().await?).await?;
+    let docker = local(SYSTEM, Home::User(home.path())).await.map_err(io::Error::other)?;
+    Ok((home, docker.ok_or_else(|| io::Error::other("no Docker answers the current context"))?))
 }
 
 pub(crate) async fn socket() -> io::Result<PathBuf> {
@@ -125,13 +133,13 @@ pub(crate) fn daemon(system: Os, backend: &str, rows: &Value) -> io::Result<Daem
 }
 
 pub(crate) async fn settled(system: Os, scope: Scope, name: &str, holds: impl Fn(&Status) -> bool) -> io::Result<Status> {
-    let mut last = observed_status(On::Here(system), scope, name).await.map_err(io::Error::other)?;
+    let mut last = shown(On::Here(system), scope, name).await.map_err(io::Error::other)?.status;
     for _ in 0..10 {
         if holds(&last) {
             return Ok(last);
         }
         time::sleep(Duration::from_secs(1)).await;
-        last = observed_status(On::Here(system), scope, name).await.map_err(io::Error::other)?;
+        last = shown(On::Here(system), scope, name).await.map_err(io::Error::other)?.status;
     }
     if holds(&last) { Ok(last) } else { Err(io::Error::new(ErrorKind::TimedOut, format!("{name} under {scope:?} reached no awaited status in ten seconds, last {last:?}"))) }
 }

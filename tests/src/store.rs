@@ -102,13 +102,13 @@ fn formed(secret: Generated, text: &str) -> bool {
 // --- [READ]
 
 #[test]
-fn share_reads_a_login_by_its_spelling_a_migrator_as_its_spelling_and_owner_and_a_key_by_its_two_words() -> Result<(), Failure> {
+fn share_reads_a_login_a_migrated_database_and_a_key_each_under_its_own_tag() -> Result<(), Failure> {
     let text = concat!(
         r#"{"instances":{"postgres":{"secrets":{},"ports":{},"shares":{"#,
-        r#""blog":{"secrets":{"blog":"q8Lr2VxT0bNw5KcZ7mYa3HdJ9sFe1GuP"}},"#,
-        r#""shop":{"secrets":{"shop":"Wn4Bt7Qe2RaK9vXc0LsM6hDy3JpZ8uGf","shop_owner":"e5Tg1NkV8wHq4YbC7zRm0XdL2fAs9PjU"}}}},"#,
+        r#""blog":{"login":{"password":"q8Lr2VxT0bNw5KcZ7mYa3HdJ9sFe1GuP"}},"#,
+        r#""shop":{"migrated":{"password":"Wn4Bt7Qe2RaK9vXc0LsM6hDy3JpZ8uGf","migrator":"e5Tg1NkV8wHq4YbC7zRm0XdL2fAs9PjU"}}}},"#,
         r#""seaweedfs":{"secrets":{},"ports":{},"shares":{"#,
-        r#""files":{"secrets":{"access-key-id":"Wn4Bt7Qe2RaK9vXc0LsM6hDy3JpZ8uGf","secret-access-key":"m2Xp8Gd5Sj1Wq7Fb4Ln0Vz6Hk3Tr9YcA"}}}}}}"#,
+        r#""files":{"key":{"id":"Wn4Bt7Qe2RaK9vXc0LsM6hDy3JpZ8uGf","secret":"m2Xp8Gd5Sj1Wq7Fb4Ln0Vz6Hk3Tr9YcA"}}}}}}"#,
     );
     let record = read::<Record>(text.as_bytes())?;
     let shares = record.instances.values().flat_map(|held| held.shares.iter().map(|(spelling, share)| (spelling.as_str(), exposed(share)))).collect::<BTreeMap<_, _>>();
@@ -127,18 +127,18 @@ fn share_reads_a_login_by_its_spelling_a_migrator_as_its_spelling_and_owner_and_
 #[case::loopback_port_zero(r#"{"instances":{"postgres":{"secrets":{},"ports":{"5432":0},"shares":{}}}}"#, "instances.postgres.ports.5432")]
 #[case::a_secret_no_member_reads(r#"{"instances":{"postgres":{"secrets":{"token":"one"},"ports":{},"shares":{}}}}"#, "instances.postgres.secrets.?")]
 #[case::repeated_share(
-    r#"{"instances":{"postgres":{"secrets":{},"ports":{},"shares":{"portfolio":{"secrets":{"portfolio":"one"}},"portfolio":{"secrets":{"portfolio":"two"}}}}}}"#,
+    r#"{"instances":{"postgres":{"secrets":{},"ports":{},"shares":{"portfolio":{"login":{"password":"one"}},"portfolio":{"login":{"password":"two"}}}}}}"#,
     "instances.postgres.shares"
 )]
 #[case::unknown_field_of_a_share(
-    r#"{"instances":{"postgres":{"secrets":{},"ports":{},"shares":{"portfolio":{"secrets":{"portfolio":"one"},"extra":1}}}}}"#,
-    "instances.postgres.shares.portfolio.extra"
+    r#"{"instances":{"postgres":{"secrets":{},"ports":{},"shares":{"portfolio":{"login":{"password":"one","extra":1}}}}}}"#,
+    "instances.postgres.shares.portfolio.login.extra"
 )]
-#[case::a_migrator_of_another_share(
-    r#"{"instances":{"postgres":{"secrets":{},"ports":{},"shares":{"portfolio":{"secrets":{"portfolio":"one","shop_owner":"two"}}}}}}"#,
-    "instances.postgres.shares.portfolio"
+#[case::a_migrated_share_without_its_migrator(
+    r#"{"instances":{"postgres":{"secrets":{},"ports":{},"shares":{"portfolio":{"migrated":{"password":"one"}}}}}}"#,
+    "instances.postgres.shares.portfolio.migrated"
 )]
-#[case::a_key_id_without_its_secret(r#"{"instances":{"seaweedfs":{"secrets":{},"ports":{},"shares":{"files":{"secrets":{"access-key-id":"one"}}}}}}"#, "instances.seaweedfs.shares.files")]
+#[case::a_key_id_without_its_secret(r#"{"instances":{"seaweedfs":{"secrets":{},"ports":{},"shares":{"files":{"key":{"id":"one"}}}}}}"#, "instances.seaweedfs.shares.files.key")]
 fn a_record_the_engine_would_misread_is_refused_at_its_path(#[case] text: &str, #[case] path: &str) {
     let decoded = read::<Record>(text.as_bytes());
     assert_matches!(&decoded, Err(refused) if refused.path().to_string() == path, "{text}\n  want: refused at {path}");
@@ -153,7 +153,7 @@ fn a_record_the_engine_would_misread_is_refused_at_its_path(#[case] text: &str, 
 #[case::key_encryption_key(Generated::KeyEncryptionKey)]
 fn each_drawn_secret_takes_its_word_s_length_and_whole_alphabet_and_no_other_character(#[case] word: Generated) -> Result<(), Failure> {
     let names = (0..40).map(|index| Name::try_new(format!("part{index}"))).collect::<Result<Vec<_>, _>>()?;
-    let parts = names.iter().map(|name| Part { instance: name.clone(), volume: "", secrets: slice::from_ref(&word) }).collect::<Vec<_>>();
+    let parts = names.iter().map(|name| Part { instance: name.clone(), volume: None, secrets: slice::from_ref(&word) }).collect::<Vec<_>>();
     let after = drawn(&Record::default(), &parts, &BTreeSet::new(), StdRng::seed_from_u64(286)).map_err(Failure::Lost)?;
     let texts = after.instances.values().flat_map(|held| held.secrets.values().map(|text| text.expose_secret().to_owned())).collect::<Vec<_>>();
     let (length, class, size) = alphabet(word);
@@ -180,7 +180,8 @@ fn drawn_reads_nothing_from_its_random_source_where_it_draws_nothing() -> Result
     ];
     for (case, wanted, observed, want) in cases {
         let volumes = wanted.iter().map(|(name, _)| volume(name)).collect::<Vec<_>>();
-        let parts = iter::zip(wanted, &volumes).map(|(&(name, secrets), kept)| Ok(Part { instance: Name::try_new(name)?, volume: kept, secrets })).collect::<Result<Vec<_>, Refusal>>()?;
+        let parts =
+            iter::zip(wanted, &volumes).map(|(&(name, secrets), kept)| Ok(Part { instance: Name::try_new(name)?, volume: Some(kept.as_str()), secrets })).collect::<Result<Vec<_>, Refusal>>()?;
         let observed = observed.iter().map(|name| volume(name)).collect::<BTreeSet<_>>();
         let (mut random, mut control) = (StdRng::seed_from_u64(286), StdRng::seed_from_u64(286));
         let got = drawn(&held, &parts, &observed, &mut random)
@@ -320,7 +321,7 @@ proptest! {
     ) {
         let record = Record { instances: named(held.clone())? };
         let rows = wanted.iter().map(|(name, slots)| (name, volume(name), slots)).collect::<Vec<_>>();
-        let parts = rows.iter().map(|(name, volume_name, slots)| Ok(Part { instance: Name::try_new(name.as_str())?, volume: volume_name, secrets: slots })).collect::<Result<Vec<_>, Refusal>>()?;
+        let parts = rows.iter().map(|(name, placed, slots)| Ok(Part { instance: Name::try_new(*name)?, volume: Some(placed.as_str()), secrets: slots })).collect::<Result<Vec<_>, Refusal>>()?;
         let volumes = observed.iter().map(|name| volume(name)).collect::<BTreeSet<_>>();
         let lacked = |name: &String, slots: &[Generated]| slots.iter().copied().filter(|secret| held.get(name).is_none_or(|kept| !kept.secrets.contains_key(secret))).collect::<BTreeSet<_>>();
         let lost = wanted.iter().filter(|(name, slots)| !lacked(name, slots).is_empty() && observed.contains(*name)).map(|(name, _)| name.as_str()).collect::<BTreeSet<_>>();

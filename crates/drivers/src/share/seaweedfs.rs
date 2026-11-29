@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use futures::future;
+use futures::{StreamExt as _, future, stream};
 use hyper::{Request, StatusCode};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
@@ -22,12 +22,12 @@ use serde::de::{DeserializeOwned, IgnoredAny};
 use url::{Url, form_urlencoded};
 use validated::Validated;
 use zirbana_catalog::{Member, REGION, ports};
-use zirbana_planner::share::{Call, Identity, Kept, Objects, Status, Wanted, calls, policy};
+use zirbana_planner::share::{Action, Identity, Kept, Objects, Status, Wanted, actions};
+use zirbana_store::requested;
 use zirbana_types::Generated;
 
 use super::{Instance, TIMEOUT};
-use crate::DriverError;
-use crate::fetch::requested;
+use crate::{Call, DriverError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -97,7 +97,7 @@ struct PolicyResult {
 
 #[derive(Debug)]
 struct Answer {
-    call: crate::Call,
+    call: Call,
     status: StatusCode,
     body: String,
 }
@@ -146,8 +146,8 @@ impl Server {
 
     // --- [SENT]
 
-    async fn sent(&self, call: crate::Call, request: Request<String>) -> Result<Answer, DriverError> {
-        let answer = requested(&self.client, &call, TIMEOUT, request).await?;
+    async fn sent(&self, call: Call, request: Request<String>) -> Result<Answer, DriverError> {
+        let answer = requested(&self.client, TIMEOUT, request).await.map_err(|source| DriverError::Sent { call: call.clone(), source })?;
         Ok(Answer { call, status: answer.status(), body: String::from_utf8_lossy(answer.body()).into_owned() })
     }
 
@@ -159,7 +159,7 @@ impl Server {
         let headers = [("content-md5", digest.as_str()), ("content-type", "application/x-www-form-urlencoded")];
         let (key, secret) = (self.admin.key(), self.admin.secret());
         let url = signing::sign(&Timestamp::now(), Method::Post, self.endpoint.clone(), key, secret, None, REGION, EXPIRES.as_secs(), iter::empty(), headers.into_iter());
-        let call = crate::Call::Seaweedfs { action, share: share.to_owned() };
+        let call = Call::Seaweedfs { action, share: share.to_owned() };
         let request = headers.iter().fold(Request::post(url.as_str()), |request, &(name, value)| request.header(name, value));
         let request = request.body(body).map_err(|source| DriverError::Request { call: call.clone(), source })?;
         self.sent(call, request).await
@@ -170,7 +170,7 @@ impl Server {
     async fn observed(&self, share: &str) -> Validated<(String, Objects), DriverError> {
         let found = async || -> Result<bool, DriverError> {
             let bucket = self.bucket(share)?;
-            let call = crate::Call::Seaweedfs { action: "HeadBucket", share: share.to_owned() };
+            let call = Call::Seaweedfs { action: "HeadBucket", share: share.to_owned() };
             let request = signed(&bucket.head_bucket(Some(&self.admin)), &call, String::new())?;
             let head = self.sent(call, request).await?;
             match head.status {
@@ -212,32 +212,32 @@ impl Server {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn signed<'action, A>(action: &A, call: &crate::Call, body: String) -> Result<Request<String>, DriverError>
+fn signed<'action, A>(action: &A, call: &Call, body: String) -> Result<Request<String>, DriverError>
 where A: S3Action<'action> {
     Request::builder().method(A::METHOD.to_str()).uri(action.sign(EXPIRES).as_str()).body(body).map_err(|source| DriverError::Request { call: call.clone(), source })
 }
 
-pub(super) async fn planned(instance: &Instance<'_>, wanted: &[Wanted<'_>]) -> Result<Vec<Call>, NEVec<DriverError>> {
-    let keys = wanted.iter().map(|share| instance.kept(share.spelling, Generated::AccessKeyId).map(|key| Kept { spelling: share.spelling, key: key.expose_secret() }));
+pub(super) async fn planned(instance: &Instance<'_>, wanted: &[Wanted<'_>], bound: NonZero<usize>) -> Result<Vec<Action>, NEVec<DriverError>> {
+    let keys = wanted.iter().map(|share| instance.kept(share.spelling, Generated::AccessKeyId).map(|key| Kept { spelling: share.spelling, key: key.expose_secret(), lock: share.lock }));
     let (server, kept) = Server::reached(instance).map2(keys.collect::<Validated<Vec<_>, _>>(), |server, kept| (server, kept)).ok()?;
-    let observed = future::join_all(instance.spellings(wanted).into_iter().map(|share| server.observed(share))).await;
-    Ok(calls(&kept, &observed.into_iter().collect::<Validated<BTreeMap<_, _>, _>>().ok()?))
+    let observed = stream::iter(instance.spellings(wanted)).map(|share| server.observed(share)).buffer_unordered(bound.get()).collect::<Vec<_>>().await;
+    Ok(actions(&kept, &observed.into_iter().collect::<Validated<BTreeMap<_, _>, _>>().ok()?))
 }
 
-pub(super) async fn carried(instance: &Instance<'_>, steps: &[Call]) -> Result<(), NEVec<DriverError>> {
+pub(super) async fn carried(instance: &Instance<'_>, steps: &[Action]) -> Result<(), NEVec<DriverError>> {
     let prepared = steps.iter().map(|step| {
         let action = <&'static str>::from(step);
         let iam = match step {
-            Call::CreateBucket { bucket } => return Validated::Good(Prepared::Bucket { action, bucket }),
-            Call::CreateUser { user } => Validated::Good((user, vec![("UserName", user.into())])),
-            Call::CreateAccessKey { user } => {
+            Action::CreateBucket { bucket } => return Validated::Good(Prepared::Bucket { action, bucket }),
+            Action::CreateUser { user } => Validated::Good((user, vec![("UserName", user.into())])),
+            Action::CreateAccessKey { user } => {
                 let kept = |word| Validated::from(instance.kept(user, word));
                 kept(Generated::AccessKeyId).map2(kept(Generated::SecretAccessKey), |id, secret| {
                     (user, vec![("UserName", user.into()), ("AccessKeyId", id.expose_secret().into()), ("SecretAccessKey", secret.expose_secret().into())])
                 })
             }
-            Call::UpdateAccessKey { user, key, status } => Validated::Good((user, vec![("UserName", user.into()), ("AccessKeyId", key.into()), ("Status", status.to_string().into())])),
-            Call::PutUserPolicy { user } => Validated::Good((user, vec![("UserName", user.into()), ("PolicyName", user.into()), ("PolicyDocument", policy(user).to_string().into())])),
+            Action::UpdateAccessKey { user, key, status } => Validated::Good((user, vec![("UserName", user.into()), ("AccessKeyId", key.into()), ("Status", status.to_string().into())])),
+            Action::PutUserPolicy { user, policy } => Validated::Good((user, vec![("UserName", user.into()), ("PolicyName", user.into()), ("PolicyDocument", policy.to_string().into())])),
         };
         iam.map(|(user, form)| Prepared::Iam { action, user, form })
     });
@@ -247,7 +247,7 @@ pub(super) async fn carried(instance: &Instance<'_>, steps: &[Call]) -> Result<(
             Prepared::Bucket { action, bucket } => {
                 let made = server.bucket(bucket)?;
                 let create = made.create_bucket(&server.admin);
-                let call = crate::Call::Seaweedfs { action, share: bucket.to_owned() };
+                let call = Call::Seaweedfs { action, share: bucket.to_owned() };
                 let request = signed(&create, &call, create.body())?;
                 server.sent(call, request).await?
             }

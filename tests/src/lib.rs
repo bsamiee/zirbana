@@ -1,5 +1,5 @@
 #![cfg(test)]
-#![feature(default_field_values, deref_patterns)]
+#![feature(default_field_values, deref_patterns, nonpoison_mutex, sync_nonpoison)]
 
 mod access;
 mod apps;
@@ -17,6 +17,7 @@ mod files;
 mod folder;
 mod guest;
 mod homes;
+mod identity;
 mod instances;
 mod keep;
 mod launchd;
@@ -28,6 +29,7 @@ mod parts;
 mod placement;
 mod plan;
 mod probe;
+mod proxy;
 mod registry;
 mod resolver;
 mod resources;

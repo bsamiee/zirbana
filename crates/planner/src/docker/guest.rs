@@ -9,11 +9,12 @@ use serde::Deserialize;
 use serde_json::json;
 use zirbana_document::{CommandLine, Daemon, Docker, Program};
 use zirbana_resolver::Keep;
-use zirbana_types::{Id, Name, Os, Restart, Scope, Size, Start, VariableName, read};
+use zirbana_types::{Id, Os, Restart, Scope, Size, Start, literal, read};
 
 use crate::PlanError;
 use crate::docker::access::RELEASE;
-use crate::folder::{Own, Subfolder, kept};
+use crate::docker::{FORWARDED, SOCKET};
+use crate::folder::{Home, Own, Subfolder, kept};
 use crate::supervisor::path;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
@@ -62,7 +63,7 @@ pub fn file(docker: &Docker, processors: NonZero<usize>, memory: NonZero<u64>, s
             },
         ],
         "hostResolver": { "hosts": { "host.docker.internal": "host.lima.internal" } },
-        "portForwards": [{ "guestSocket": "/var/run/docker.sock", "hostSocket": "{{.Dir}}/sock/docker.sock" }],
+        "portForwards": [{ "guestSocket": SOCKET, "hostSocket": format!("{{{{.Dir}}}}/{FORWARDED}") }],
     });
     format!("{file:#}\n")
 }
@@ -117,7 +118,7 @@ pub fn guest(docker: &Docker, home: &Path, listing: Option<&[u8]>, needs: bool) 
     if !acts {
         return Ok(None);
     }
-    let (socket, bytes) = (kept(Scope::User, home, Own::Guest).join(LONGEST_SOCK), home.as_os_str().len());
+    let (socket, bytes) = (kept(Home::User(home), Own::Guest).join(LONGEST_SOCK), home.as_os_str().len());
     let tail = socket.as_os_str().len() - bytes;
     (socket.as_os_str().len() < UNIX_PATH_MAX).ok_or_else(|| PlanError::Home { home: home.to_owned(), bytes, longest: UNIX_PATH_MAX - 1 - tail })?;
     Ok(Some(guest))
@@ -137,18 +138,15 @@ pub fn steps(guest: &Guest) -> Vec<Vec<&str>> {
 }
 
 pub fn agent(home: &Path) -> Result<Daemon<Keep, Scope>, PlanError> {
-    let text = |own| kept(Scope::User, home, own).into_os_string().into_string().map_err(|unread| PlanError::Path { path: PathBuf::from(unread) });
+    const LOCKF: Program = Program::absolute("/usr/bin/lockf");
+    let text = |own| kept(Home::User(home), own).into_os_string().into_string().map_err(|unread| PlanError::Path { path: PathBuf::from(unread) });
     let (limactl, lima, bin, lock) = (text(Own::Limactl)?, text(Own::In(Subfolder::Lima))?, text(Own::In(Subfolder::Bin))?, text(Own::GuestLock)?);
-    let refused = |refusal| PlanError::Refused(nev![refusal]);
-    let program = "/usr/bin/lockf".parse::<Program>().map_err(refused)?;
-    let (lima_home, search_path) = ("LIMA_HOME".parse::<VariableName>().map_err(refused)?, "PATH".parse::<VariableName>().map_err(refused)?);
-    #[expect(clippy::expect_used, reason = "`lima` is one label of lowercase letters, which `Name` admits")]
-    let name = Name::try_new("lima").expect("a name");
+    let id = Id::try_from(literal!(Name, "lima")).map_err(|refusal| PlanError::Refused(nev![refusal]))?;
     Ok(Daemon {
-        id: Id { name },
-        command: CommandLine { program, arguments: iter::chain(["-k".to_owned(), lock, limactl], START.map(str::to_owned)).collect() },
+        id,
+        command: CommandLine { program: LOCKF, arguments: iter::chain(["-k".to_owned(), lock, limactl], START.map(str::to_owned)).collect() },
         scope: Scope::User,
-        env: BTreeMap::from([(lima_home, lima), (search_path, format!("{bin}:{}", path(Os::Macos)))]),
+        env: BTreeMap::from([(literal!(VariableName, "LIMA_HOME"), lima), (literal!(VariableName, "PATH"), format!("{bin}:{}", path(Os::Macos)))]),
         keep: Keep { start: Start::Login, restart: Restart::Always, .. },
         on: (),
         ..

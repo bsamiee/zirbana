@@ -9,6 +9,7 @@ use std::process::Stdio;
 
 use fs_err::tokio::symlink;
 use futures::future::Either;
+use nonempty_collections::NEVec;
 use rstest::rstest;
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt as _;
@@ -16,7 +17,9 @@ use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::process::Command;
 use tokio::time::Instant;
 use zirbana_drivers::git::{Entered, SNAPSHOTS, served, snapshot};
-use zirbana_drivers::{Call, DriverError, Unbuilt};
+use zirbana_drivers::{At, Call, DriverError, Unbuilt};
+
+use crate::bases_build_an_app::Trial;
 
 type Failure = Box<dyn core::error::Error>;
 
@@ -130,7 +133,7 @@ async fn link_without_symlinks(folder: &Path) -> io::Result<()> {
 
 #[expect(clippy::disallowed_methods, reason = "The daemon serves the origin to every snapshot the case takes after this returns, so it lives as long as the case's runtime, which ends it")]
 async fn reachable(origin: &Path) -> io::Result<String> {
-    let taken = snapshot(origin, origin, Vec::new()).await.map_err(io::Error::other)?;
+    let taken = snapshot(origin, origin, Vec::new()).await.map_err(Trial::from).map_err(io::Error::other)?;
     let held = Box::leak(Box::new(served(&taken).await.map_err(io::Error::other)?));
     Ok(format!("git://127.0.0.1:{}/{}", held.port, held.path))
 }
@@ -265,7 +268,7 @@ async fn a_snapshot_is_the_tree_git_writes_from_a_copy_of_the_index(#[case] chan
     changed(&folder).await?;
     let (before, want) = (index(&folder).await?, oracle(&folder, pathspecs).await?);
     let head = git(&folder, &["rev-parse", "HEAD"]).await?;
-    let taken = snapshot(home.path(), &folder, pathspecs.iter().map(|&pathspec| pathspec.to_owned()).collect()).await?;
+    let taken = snapshot(home.path(), &folder, pathspecs.iter().map(|&pathspec| pathspec.to_owned()).collect()).await.map_err(Trial::from)?;
     assert_eq!(taken.tree.to_string(), want, "the tree of `git add -A -- {pathspecs:?}` from a copied index");
     assert_eq!(index(&folder).await?, before, "the user's index is untouched");
     assert_ne!(want, git(&folder, &["rev-parse", "HEAD:"]).await?, "the case changed what a build reads");
@@ -286,9 +289,9 @@ async fn a_second_snapshot_of_one_tree_names_the_first_commit() -> Result<(), Fa
     let home = TempDir::new()?;
     committed(home.path()).await?;
     staged_and_on_disk(home.path()).await?;
-    let first = snapshot(home.path(), home.path(), vec!["apps".to_owned()]).await?;
+    let first = snapshot(home.path(), home.path(), vec!["apps".to_owned()]).await.map_err(Trial::from)?;
     tokio::time::sleep(Duration::from_millis(1100)).await;
-    let second = snapshot(home.path(), home.path(), vec!["apps".to_owned()]).await?;
+    let second = snapshot(home.path(), home.path(), vec!["apps".to_owned()]).await.map_err(Trial::from)?;
     assert_eq!((second.tree, second.commit), (first.tree, first.commit), "BuildKit keys a Git source by its commit, so one tree keeps one commit while HEAD stays");
     Ok(())
 }
@@ -298,10 +301,10 @@ async fn a_snapshot_states_head_and_each_path_it_takes_from_the_index_or_the_dis
     let home = TempDir::new()?;
     committed(home.path()).await?;
     staged_and_on_disk(home.path()).await?;
-    let taken = snapshot(home.path(), home.path(), vec!["apps".to_owned()]).await?;
+    let taken = snapshot(home.path(), home.path(), vec!["apps".to_owned()]).await.map_err(Trial::from)?;
     let entered = taken.entered.iter().map(|(path, &entered)| (path.to_string(), entered)).collect::<Vec<_>>();
     assert_eq!(
-        (taken.revision.map(|revision| revision.to_string()), taken.epoch.to_string(), entered),
+        (taken.revision.map(|revision| revision.to_string()), taken.epoch.as_second().to_string(), entered),
         (
             Some(git(home.path(), &["rev-parse", "HEAD"]).await?),
             git(home.path(), &["log", "-1", "--format=%ct", "HEAD"]).await?,
@@ -323,7 +326,7 @@ async fn a_snapshot_states_a_moved_submodule_by_the_commit_it_takes(#[case] move
     fs_err::tokio::create_dir_all(&folder).await?;
     committed(&folder).await?;
     moved(&folder).await?;
-    let taken = snapshot(home.path(), &folder, vec!["apps".to_owned()]).await?;
+    let taken = snapshot(home.path(), &folder, vec!["apps".to_owned()]).await.map_err(Trial::from)?;
     let checked_out = git(&folder.join("apps/sub"), &["rev-parse", "HEAD"]).await?;
     assert_eq!(
         taken.entered.iter().map(|(path, entered)| (path.to_string(), *entered)).collect::<Vec<_>>(),
@@ -353,7 +356,7 @@ async fn a_clean_tree_names_head() -> Result<(), Failure> {
     let home = TempDir::new()?;
     committed(home.path()).await?;
     wrote(home.path(), "notes/outside.txt", b"outside every path\n").await?;
-    let taken = snapshot(home.path(), home.path(), vec!["apps".to_owned()]).await?;
+    let taken = snapshot(home.path(), home.path(), vec!["apps".to_owned()]).await.map_err(Trial::from)?;
     let (head, tree) = (git(home.path(), &["rev-parse", "HEAD"]).await?, git(home.path(), &["rev-parse", "HEAD:"]).await?);
     let named = git(home.path(), &["rev-parse", &format!("{SNAPSHOTS}{tree}")]).await?;
     assert_eq!((taken.tree.to_string(), taken.commit.to_string(), named), (tree, head.clone(), head), "a clean tree's ref points at HEAD, and a file outside every path is never read");
@@ -370,7 +373,7 @@ async fn a_laptop_s_uncommitted_work_and_a_shallow_clone_of_it_committed_give_on
     git(&laptop, &["commit", "-q", "-am", "second"]).await?;
     git(home.path(), &["clone", "-q", "--bare", "laptop", "origin.git"]).await?;
     staged_and_on_disk(&laptop).await?;
-    let work = snapshot(home.path(), &laptop, Vec::new()).await?;
+    let work = snapshot(home.path(), &laptop, Vec::new()).await.map_err(Trial::from)?;
     git(home.path(), &["clone", "-q", "origin.git", "pushed"]).await?;
     for path in ["apps/web/index.js", "apps/web/new.js", "apps/web/package.json", "root.txt", "libs/x/lib.js"] {
         fs_err::tokio::copy(laptop.join(path), pushed.join(path)).await?;
@@ -379,7 +382,7 @@ async fn a_laptop_s_uncommitted_work_and_a_shallow_clone_of_it_committed_give_on
     git(&pushed, &["-c", "user.name=CI", "-c", "user.email=ci@example.com", "commit", "-q", "-m", "work"]).await?;
     git(&pushed, &["push", "-q", "origin", "main"]).await?;
     git(home.path(), &["clone", "-q", "--no-local", "--depth", "1", "origin.git", "ci"]).await?;
-    let clean = snapshot(home.path(), &ci, Vec::new()).await?;
+    let clean = snapshot(home.path(), &ci, Vec::new()).await.map_err(Trial::from)?;
     assert_eq!(git(&ci, &["rev-parse", "--is-shallow-repository"]).await?, "true", "the CI clone is shallow");
     assert_eq!(work.tree, clean.tree, "uncommitted work on a laptop and that work committed in a shallow clone give one tree id");
     assert_eq!(clean.commit.to_string(), git(&ci, &["rev-parse", "HEAD"]).await?, "a clean clone's snapshot is its HEAD");
@@ -400,9 +403,9 @@ async fn a_snapshot_limited_by_pathspecs_gives_each_app_s_paths_the_subtrees_a_f
     staged_and_on_disk(home.path()).await?;
     wrote(home.path(), "notes/large.txt", &vec![b'n'; 1 << 20]).await?;
     let started = Instant::now();
-    let limited = snapshot(home.path(), home.path(), PATHS.map(str::to_owned).to_vec()).await?;
+    let limited = snapshot(home.path(), home.path(), PATHS.map(str::to_owned).to_vec()).await.map_err(Trial::from)?;
     let (limited_time, started) = (started.elapsed(), Instant::now());
-    let full = snapshot(home.path(), home.path(), Vec::new()).await?;
+    let full = snapshot(home.path(), home.path(), Vec::new()).await.map_err(Trial::from)?;
     let took = format!("a snapshot over {FILES} files: limited to {} in {:.3} s, whole in {:.3} s\n", PATHS.join(", "), limited_time.as_secs_f64(), started.elapsed().as_secs_f64());
     tokio::io::stdout().write_all(took.as_bytes()).await?;
     for path in PATHS {
@@ -465,8 +468,8 @@ async fn a_path_no_builder_can_take_is_refused_by_name(#[case] changed: impl Asy
     changed(&folder).await?;
     let taken = snapshot(home.path(), &folder, vec!["apps".to_owned()]).await;
     assert_matches!(
-        taken,
-        Err(DriverError::Unsnapped { refused }) if refused.iter().map(|(path, refusal)| (path.to_string(), *refusal)).eq([(named.to_owned(), reason)]),
+        taken.as_ref().map_err(NEVec::split_first),
+        Err((DriverError::Unsnapped { refused }, [])) if refused.iter().map(|(path, refusal)| (path.to_string(), *refusal)).eq([(named.to_owned(), reason)]),
         "`{named}` alone is refused, as {reason:?}"
     );
     Ok(())
@@ -484,8 +487,8 @@ async fn a_submodule_remote_no_connection_reaches_fails_the_snapshot_with_the_co
     submodule_from(&folder, Some(&url)).await?;
     let taken = snapshot(home.path(), &folder, vec!["apps".to_owned()]).await;
     assert_matches!(
-        taken,
-        Err(DriverError::Failed { command, output: _ }) if command.ends_with(&format!("ls-remote {url} HEAD")),
+        taken.as_ref().map_err(NEVec::split_first),
+        Err((DriverError::Exited { at: At::Here, command, status: _, said: _ }, [])) if command.ends_with(&format!("ls-remote {url} HEAD")),
         "a remote whose port refuses the connection fails the snapshot with `git ls-remote {url} HEAD` and what Git said, never a refusal that blames the remote"
     );
     Ok(())
@@ -502,8 +505,8 @@ async fn a_submodule_remote_that_never_answers_fails_the_snapshot_after_30_secon
     submodule_from(&folder, Some(&url)).await?;
     let taken = snapshot(home.path(), &folder, vec!["apps".to_owned()]).await;
     assert_matches!(
-        taken,
-        Err(DriverError::Stalled { call: Call::Command { command }, within }) if within == Duration::from_secs(30) && command.ends_with(&format!("ls-remote {url} HEAD")),
+        taken.as_ref().map_err(NEVec::split_first),
+        Err((DriverError::Stalled { call: Call::Command { command }, within }, [])) if *within == Duration::from_secs(30) && command.ends_with(&format!("ls-remote {url} HEAD")),
         "a remote that takes the connection and answers nothing fails the snapshot as stalled after 30 seconds, never a refusal that blames the remote"
     );
     Ok(())
@@ -516,7 +519,7 @@ async fn git_daemon_serves_the_snapshot_s_ref_on_loopback_while_held() -> Result
     fs_err::tokio::create_dir_all(&folder).await?;
     committed(&folder).await?;
     staged_and_on_disk(&folder).await?;
-    let taken = snapshot(home.path(), &folder, vec!["apps".to_owned()]).await?;
+    let taken = snapshot(home.path(), &folder, vec!["apps".to_owned()]).await.map_err(Trial::from)?;
     let builder = home.path().join("builder");
     fs_err::tokio::create_dir_all(&builder).await?;
     git(&builder, &["init", "-q", "--bare"]).await?;
@@ -541,7 +544,7 @@ async fn git_daemon_serves_the_snapshot_s_ref_on_loopback_while_held() -> Result
 async fn one_repository_keeps_one_port_across_commands_and_a_second_command_at_once_takes_the_next() -> Result<(), Failure> {
     let home = TempDir::new()?;
     committed(home.path()).await?;
-    let taken = snapshot(home.path(), home.path(), Vec::new()).await?;
+    let taken = snapshot(home.path(), home.path(), Vec::new()).await.map_err(Trial::from)?;
     let first = served(&taken).await?.port;
     tokio::time::sleep(Duration::from_millis(100)).await;
     let (again, beside) = (served(&taken).await?, served(&taken).await?);
@@ -560,7 +563,7 @@ async fn a_file_taken_from_the_disk_states_the_size_of_the_blob_git_stores() -> 
     let home = TempDir::new()?;
     committed(home.path()).await?;
     crlf_under_autocrlf(home.path()).await?;
-    let taken = snapshot(home.path(), home.path(), vec!["apps".to_owned()]).await?;
+    let taken = snapshot(home.path(), home.path(), vec!["apps".to_owned()]).await.map_err(Trial::from)?;
     let entered = taken.entered.iter().map(|(path, &entered)| (path.to_string(), entered)).collect::<Vec<_>>();
     assert_eq!(
         entered,
@@ -582,7 +585,7 @@ async fn a_folder_outside_git_is_taken_under_its_ignore_files_into_a_repository_
     git(&copy, &["init", "-q"]).await?;
     git(&copy, &["add", "-A"]).await?;
     let want = git(&copy, &["write-tree"]).await?;
-    let taken = snapshot(engine.path(), &folder, Vec::new()).await?;
+    let taken = snapshot(engine.path(), &folder, Vec::new()).await.map_err(Trial::from)?;
     let walked = git(&taken.repository, &["config", "core.worktree"]).await?;
     assert_eq!(
         (taken.tree.to_string(), taken.revision, fs_err::tokio::try_exists(folder.join(".git")).await?, walked),
@@ -603,7 +606,7 @@ async fn a_folder_below_a_repository_s_root_takes_its_paths_inside_that_reposito
     committed(&folder).await?;
     staged_and_on_disk(&folder).await?;
     let want = oracle(&folder, inside).await?;
-    let taken = snapshot(home.path(), &folder.join("apps"), pathspecs.iter().map(|&pathspec| pathspec.to_owned()).collect()).await?;
+    let taken = snapshot(home.path(), &folder.join("apps"), pathspecs.iter().map(|&pathspec| pathspec.to_owned()).collect()).await.map_err(Trial::from)?;
     assert_eq!(
         (taken.tree.to_string(), taken.revision.map(|revision| revision.to_string()), taken.prefix.display().to_string()),
         (want, Some(git(&folder, &["rev-parse", "HEAD"]).await?), "apps".to_owned()),
@@ -620,7 +623,7 @@ async fn a_folder_below_a_repository_s_root_takes_its_paths_inside_that_reposito
 async fn a_port_another_socket_holds_under_so_reuseport_passes_the_repository_to_the_next_port_of_the_range(#[case] address: Ipv4Addr, #[case] listening: bool) -> Result<(), Failure> {
     let home = TempDir::new()?;
     committed(home.path()).await?;
-    let taken = snapshot(home.path(), home.path(), Vec::new()).await?;
+    let taken = snapshot(home.path(), home.path(), Vec::new()).await.map_err(Trial::from)?;
     let drawn = served(&taken).await?.port;
     tokio::time::sleep(Duration::from_millis(100)).await;
     let socket = TcpSocket::new_v4()?;

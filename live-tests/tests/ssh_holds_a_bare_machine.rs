@@ -1,4 +1,4 @@
-use core::net::{Ipv4Addr, SocketAddr};
+use core::net::Ipv4Addr;
 use core::num::NonZero;
 use core::pin::pin;
 use core::time::Duration;
@@ -15,15 +15,15 @@ use serde_json::json;
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpListener;
-use tokio::time::{self, Instant};
-use zirbana_document::Ssh;
+use tokio::time;
+use zirbana_document::{Ssh, UserName};
 use zirbana_drivers::docker::dialed;
 use zirbana_drivers::docker::guest::prepared;
 use zirbana_drivers::ssh::{Ran, connected, forwarded, ran};
 use zirbana_drivers::{DriverError, Unforwarded};
 use zirbana_planner::docker::guest::file;
-use zirbana_planner::folder::{Own, Subfolder, kept};
-use zirbana_types::{Host, Scope};
+use zirbana_planner::folder::{self, Own, Subfolder, kept};
+use zirbana_types::Host;
 
 type Failure = Box<dyn core::error::Error>;
 
@@ -34,8 +34,8 @@ struct Home(TempDir);
 impl Home {
     fn limactl<I>(&self, arguments: I) -> io::Result<String>
     where I: IntoIterator<Item: AsRef<OsStr>> {
-        let mut command = Command::new(kept(Scope::User, self.0.path(), Own::Limactl));
-        command.args(arguments).env("LIMA_HOME", kept(Scope::User, self.0.path(), Own::In(Subfolder::Lima))).env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin").stdin(Stdio::null());
+        let mut command = Command::new(kept(folder::Home::User(self.0.path()), Own::Limactl));
+        command.args(arguments).env("LIMA_HOME", kept(folder::Home::User(self.0.path()), Own::In(Subfolder::Lima))).env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin").stdin(Stdio::null());
         let Output { status, stdout, stderr } = command.output()?;
         status.success().then(|| String::from_utf8_lossy(&stdout).trim_end().to_owned()).ok_or_else(|| io::Error::other(format!("limactl {status}: {}", String::from_utf8_lossy(&stderr))))
     }
@@ -43,7 +43,7 @@ impl Home {
 
 impl Drop for Home {
     fn drop(&mut self) {
-        let deleted = fs_err::exists(kept(Scope::User, self.0.path(), Own::Limactl)).and_then(|fetched| if fetched { self.limactl(["delete", "--force", GUEST]).map(drop) } else { Ok(()) });
+        let deleted = fs_err::exists(kept(folder::Home::User(self.0.path()), Own::Limactl)).and_then(|fetched| if fetched { self.limactl(["delete", "--force", GUEST]).map(drop) } else { Ok(()) });
         assert!(thread::panicking() || deleted.is_ok(), "the case deletes {GUEST}: {deleted:?}");
     }
 }
@@ -70,8 +70,8 @@ async fn a_bare_machine_holds_its_connection_its_commands_its_docker_s_absence_a
     let host = Host::try_new(address.ok_or("the guest holds no address on `lima0`")?)?;
     let ecdsa = PublicKey::from_openssh(&shell(&["cat", "/etc/ssh/ssh_host_ecdsa_key.pub"])?)?;
     shell(&["sh", "-c", r#"sudo install -D -m 0600 "$HOME/.ssh/authorized_keys" /root/.ssh/authorized_keys"#])?;
-    let key = Arc::new(load_secret_key(kept(Scope::User, home.0.path(), Own::In(Subfolder::Lima)).join("_config/user"), None)?);
-    let reach = async || connected(&Ssh { host: host.clone(), user: None }, Arc::clone(&key), ecdsa.clone()).await;
+    let key = Arc::new(load_secret_key(kept(folder::Home::User(home.0.path()), Own::In(Subfolder::Lima)).join("_config/user"), None)?);
+    let reach = async || connected(&Ssh { host: host.clone(), user: UserName::default() }, Arc::clone(&key), ecdsa.clone()).await;
     let machine = reach().await?;
 
     let early = time::timeout(Duration::from_secs(30), ran(&machine, b"exit 3", &vec![b'x'; 4 << 20])).await?;
@@ -96,22 +96,17 @@ async fn a_bare_machine_holds_its_connection_its_commands_its_docker_s_absence_a
     assert_eq!((carried.status, carried.out.as_slice()), (0, &b"served\n"[..]), "the machine's loopback port carries a connection to this computer's: {carried:?}");
 
     let other = reach().await?;
-    let waiting = Instant::now();
-    let held = tokio::spawn(async move { forwarded(&other, PORT.into(), SocketAddr::from((Ipv4Addr::LOCALHOST, local.port()))).await.map(|bound| (bound, other)) });
-    time::sleep(Duration::from_secs(3)).await;
-    assert!(!held.is_finished(), "a second connection's forward of a port the first holds waits");
-    drop(machine);
-    let (bound, second) = time::timeout(Duration::from_secs(30), held).await???;
-    let again = ran(&second, read.as_bytes(), b"").await?;
-    let (third, holding) = (reach().await?, Instant::now());
-    let refused = time::timeout(Duration::from_mins(1), forwarded(&third, PORT.into(), local)).await?;
+    let refused = forwarded(&other, PORT.into(), local).await;
     assert_matches!(
         refused,
-        Err(DriverError::Forward { host: _, port, reason: Unforwarded::Held }) if port == u32::from(PORT) && holding.elapsed() >= Duration::from_secs(30),
-        "a port another connection holds past the wait of 30 seconds is refused as held, naming the port"
+        Err(DriverError::Forward { host: _, port, reason: Unforwarded::Held }) if port == u32::from(PORT),
+        "a port another connection holds is refused at once as held, naming the port"
     );
+    drop(machine);
+    let second = reach().await?;
+    let bound = forwarded(&second, PORT.into(), local).await?;
+    let again = ran(&second, read.as_bytes(), b"").await?;
     serving.abort();
-    tokio::io::stdout().write_all(format!("the second forward bound {bound} after {:?}\n", waiting.elapsed()).as_bytes()).await?;
-    assert_eq!((bound, again.out.as_slice()), (u32::from(PORT), &b"served\n"[..]), "once the first connection ends, the second binds the port and carries it");
+    assert_eq!((bound, again.out.as_slice()), (u32::from(PORT), &b"served\n"[..]), "once the first connection's last handle drops, a later connection binds the port and carries it");
     Ok(())
 }

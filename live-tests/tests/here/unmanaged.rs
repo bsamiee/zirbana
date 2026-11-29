@@ -1,6 +1,8 @@
 #![cfg(target_os = "macos")]
 
 use core::iter;
+use core::num::NonZero;
+use core::time::Duration;
 use std::collections::BTreeMap;
 use std::fs::Permissions;
 use std::io;
@@ -9,6 +11,7 @@ use std::path::PathBuf;
 
 use serde_json::json;
 use zirbana_drivers::supervisor::{On, changed, found};
+use zirbana_planner::folder::Home;
 use zirbana_planner::supervisor::{Act, Change, files, prefixed, tend, timer};
 use zirbana_types::{Name, Os, Scope};
 
@@ -35,9 +38,9 @@ async fn each_unqualified_program_is_the_first_file_its_scope_runs() -> io::Resu
         { "id": "daemon:uploaded", "command": ["syncd"], "binary": { "file": "./bin/syncd" } },
         { "id": "daemon:stated", "command": [at("bin/syncd")] },
     ]);
-    let searched = found(On::Here(Os::Macos), &folders, &daemons(Os::Macos, "zirbana-trial-path", &rows)?).await.map_err(io::Error::other);
+    let searched = found(On::Here(Os::Macos), &folders, &daemons(Os::Macos, "zirbana-trial-path", &rows)?, NonZero::<usize>::MIN).await.map_err(|failed| io::Error::other(format!("{failed:?}")));
     fs_err::tokio::set_permissions(at("locked"), Permissions::from_mode(0o755)).await?;
-    let want = BTreeMap::from([((Scope::User, "syncd".to_owned()), at("bin/syncd").display().to_string()), ((Scope::System, "syncd".to_owned()), at("others/syncd").display().to_string())]);
+    let want = BTreeMap::from([((Scope::User, "syncd".to_owned()), at("bin/syncd")), ((Scope::System, "syncd".to_owned()), at("others/syncd"))]);
     assert_eq!(searched?, want, "`PATH` {folders}");
     Ok(())
 }
@@ -48,9 +51,9 @@ async fn a_write_and_a_removal_with_no_manager_change_the_files_alone() -> io::R
     let path = home.path();
     let manual = daemon(Os::Linux, "zirbana-trial-path", &json!([{ "id": "daemon:sync", "command": ["/bin/sleep", "600"], "keep": { "start": "manual" } }]))?;
     let prefix = prefixed(&Name::try_new("zirbana-trial-path").map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?);
-    let timed = tend(Scope::User, path);
+    let timed = tend(Home::User(path));
     let writes = [
-        (timed.as_str(), timer(Os::Linux, Scope::User, path, "1.4.2").map_err(io::Error::other)?),
+        (timed.as_str(), timer(Os::Linux, Home::User(path)).map_err(io::Error::other)?),
         ("zirbana.zirbana-trial-path.local.sync", files(Os::Linux, &prefix, &manual, path).map_err(io::Error::other)?),
     ];
     for (name, files) in &writes {
@@ -65,13 +68,17 @@ async fn a_write_and_a_removal_with_no_manager_change_the_files_alone() -> io::R
     let want = iter::chain(units.map(|(file, mode)| (path.join(".config/systemd/user").join(file), mode)), [(path.join(".zirbana/daemons/zirbana.zirbana-trial-path.local.sync.env"), 0o600)]);
     let written = tokio::task::spawn_blocking(listed.clone()).await.map_err(io::Error::from)??;
     assert_eq!(written, want.collect(), "each file at its mode, the `logs` folder made, and no staged file left");
-    for (file, bytes) in writes.iter().flat_map(|(_, files)| files) {
-        assert_eq!(&fs_err::tokio::read(file).await?, bytes, "the written bytes of {}", file.display());
+    for (file, held) in writes.iter().flat_map(|(_, files)| files) {
+        assert_eq!(fs_err::tokio::read(file).await?, held.bytes, "the written bytes of {}", file.display());
     }
     for (name, files) in &writes {
-        changed(On::Here(Os::Linux), path, &Change { name: (*name).to_owned(), scope: Scope::User, act: Act::Remove(files.keys().cloned().collect()), upload: None, ready: None })
-            .await
-            .map_err(io::Error::other)?;
+        changed(
+            On::Here(Os::Linux),
+            path,
+            &Change { name: (*name).to_owned(), scope: Scope::User, act: Act::Remove { paths: files.keys().cloned().collect(), within: Duration::from_secs(11) }, upload: None, ready: None },
+        )
+        .await
+        .map_err(io::Error::other)?;
     }
     assert_eq!(tokio::task::spawn_blocking(listed).await.map_err(io::Error::from)??, BTreeMap::new(), "a removal removes each file it names");
     Ok(())

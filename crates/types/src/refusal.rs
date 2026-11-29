@@ -4,60 +4,21 @@ use std::path::PathBuf;
 
 use itertools::Itertools as _;
 use nonempty_collections::NEBTreeSet;
-use schemars::JsonSchema;
-use serde::Deserialize;
 
-use crate::identity::reserved;
-use crate::{Domain, HttpPath, Id, Key, Kind, Name, Owner, Part, ProcessReference, Registry, Role, Supervisor, Thing, ZoneId};
+use crate::identity::{DOMAIN_LENGTH, LABEL_LENGTH, reserved};
+use crate::registry::HUB_KEY;
+use crate::{Domain, Form, HttpPath, Id, Key, Kind, Name, Owner, ProcessReference, Registry, Secret, Served, Supervisor, Thing, ZoneId};
+
+// --- [CONSTANTS] -----------------------------------------------------------------------
+
+pub const FILE_NAME_LENGTH: usize = 255;
+pub const PATH_LENGTH: usize = 1023;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
-#[display(rename_all = "kebab-case")]
-pub enum Category {
-    RelationalDatabase,
-    ObjectStorage,
-    Cache,
-    KeyValue,
-    Queue,
-    Stream,
-    Identity,
-    Mail,
-    ReverseProxy,
-}
-
-impl From<Part> for Category {
-    fn from(value: Part) -> Self {
-        match value {
-            Part::Postgres => Self::RelationalDatabase,
-            Part::Bucket => Self::ObjectStorage,
-            Part::Cache => Self::Cache,
-            Part::Kv => Self::KeyValue,
-            Part::Stream => Self::Stream,
-            Part::Identity => Self::Identity,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema, derive_more::Display)]
-#[schemars(description = "A vendor's form a category or a slot of the backend takes, its tag alone, since the engine names each bucket and the \
-    Doppler project of a form after the backend.")]
-pub enum Form {
-    #[schemars(description = "Cloudflare R2, for object storage.")]
-    #[serde(rename = "cloudflare.r2")]
-    #[display("cloudflare.r2")]
-    #[schemars(transform = Role::Builder { name: "r2", module: "zirbana/cloudflare", positional: vec![] })]
-    CloudflareR2,
-    #[schemars(description = "A Doppler project named for the backend, for the secret store, whose config each environment's name names.")]
-    #[serde(rename = "doppler.project")]
-    #[display("doppler.project")]
-    #[schemars(transform = Role::Builder { name: "project", module: "zirbana/doppler", positional: vec![] })]
-    DopplerProject,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 pub enum Rule {
-    #[display("a name: a lowercase letter, then lowercase letters, digits, and inner hyphens, never two in a row, 63 characters at most")]
+    #[display("a name: a lowercase letter, then lowercase letters, digits, and inner hyphens, never two in a row, {LABEL_LENGTH} characters at most")]
     Name,
     #[display("the schema of this engine, `{}`", env!("CARGO_PKG_VERSION"))]
     Schema,
@@ -67,6 +28,8 @@ pub enum Rule {
     Unit,
     #[display("where an HTTP probe asks: a path from `/`, with an optional `:<port>` before it")]
     Http,
+    #[display("where a resolved HTTP probe asks: `:<port>`, then a path from `/`")]
+    HttpPort,
     #[display("a path: `/`, then no whitespace and no control character")]
     Path,
     #[display("a size above zero: a count of bytes, or a number and an SI or IEC unit")]
@@ -75,8 +38,6 @@ pub enum Rule {
     Duration,
     #[display("a span of whole days above zero, with no month or year")]
     Days,
-    #[display("an origin: `*`, or a scheme, `://`, and a host, with an optional `:<port>` after it")]
-    Origin,
     #[display(
         "a key: an ASCII letter, then ASCII letters and digits, and no name an app file of any language reserves: `toJSON`, a keyword of Python or \
          Rust, `str`, `field`, or a member or record of C#'s `Resources`"
@@ -89,23 +50,26 @@ pub enum Rule {
          optional `@<algorithm>:<digest>`"
     )]
     Image,
-    #[display("a registry host: a domain, `localhost`, or an address, with an optional `:<port>`, keyed `https://index.docker.io/v1/` for Docker Hub")]
+    #[display("a registry host: a domain, `localhost`, or an address, with an optional `:<port>`, keyed `{HUB_KEY}` for Docker Hub")]
     Registry,
-    #[display("a zone: `zone:` and labels joined by `.`, each a lowercase letter or digit, then lowercase letters, digits, and inner hyphens, 63 characters at most, 253 in all")]
+    #[display("a zone: `zone:` and {}", Rule::Domain)]
     Zone,
-    #[display("a domain: labels joined by `.`, each a lowercase letter or digit, then lowercase letters, digits, and inner hyphens, 63 characters at most, 253 in all")]
+    #[display(
+        "a domain: labels joined by `.`, each a lowercase letter or digit, then lowercase letters, digits, and inner hyphens, {LABEL_LENGTH} \
+         characters at most, {DOMAIN_LENGTH} in all"
+    )]
     Domain,
     #[display("a host: an IP address, or labels as a domain holds them")]
     Host,
     #[display(
         "a program: a name with no `/` that starts with none of `-`, `@`, `:`, `|`, `+`, and `!` and is none of `.`, `..`, and `;`, or a path from \
-         `/` that ends in none of `/`, `/.`, and `/..`, holding no control character, quote, `\\`, `*`, `?`, or `[`, no name past 255 bytes, and \
-         1023 bytes at most"
+         `/` that ends in none of `/`, `/.`, and `/..`, holding no control character, quote, `\\`, `*`, `?`, or `[`, no name past {FILE_NAME_LENGTH} \
+         bytes, and {PATH_LENGTH} bytes at most"
     )]
     Program,
     #[display(
-        "a folder to run in: a path from `/` with no `..` name and no NUL character, ending in no whitespace, no name past 255 bytes, and 1023 bytes \
-         at most"
+        "a folder to run in: a path from `/` with no `..` name and no NUL character, ending in no whitespace, no name past {FILE_NAME_LENGTH} bytes, \
+         and {PATH_LENGTH} bytes at most"
     )]
     WorkingDirectory,
     #[display("a variable name: an ASCII letter or `_`, then ASCII letters, digits, and `_`")]
@@ -119,16 +83,17 @@ pub enum Rule {
     Text,
     #[display("a container's variable name: not empty, with no `=` and no NUL character")]
     ContainerVariable,
-    #[display("a folder inside its app's folder: a relative path with no `..` component")]
+    #[display("a folder inside its app's folder: a relative path of UTF-8 text with no `..` component and no NUL character")]
     Folder,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
-pub enum Secret {
-    #[display("secret `{_0}`")]
-    Named(String),
-    #[display("credential {}", _0.iter().format_with(", or ", |set, write_set| write_set(&set.iter().format_with(" with ", |name, write_name| write_name(&format_args!("`{name}`"))))))]
-    Credential(&'static [&'static [&'static str]]),
+    #[display("a native redirect: an absolute URI, whose `http` form names `localhost` or a loopback address")]
+    Redirect,
+    #[display(
+        "a queue: a `name`, a `retention`, or a `database`, and no `database` beside a `name`, since a named queue's database is its \
+         receiver's"
+    )]
+    Queue,
+    #[display("a window: at least one weekday from `mon` to `sun`, and whole UTC hours `start` and `end` from 0 to 23 that differ, `end` excluded")]
+    Window,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
@@ -177,7 +142,7 @@ pub enum Subject {
     #[display("{_0}")]
     Secret(Secret),
     #[display("the config `{config}` of Doppler's project `{project}`")]
-    Config { project: String, config: Name },
+    Config { project: Name, config: Name },
 }
 
 impl From<Row> for Subject {
@@ -185,7 +150,7 @@ impl From<Row> for Subject {
 }
 
 impl<const KIND: Kind> From<&Id<KIND>> for Subject {
-    fn from(value: &Id<KIND>) -> Self { Self::Thing { kind: KIND, name: value.name.clone() } }
+    fn from(value: &Id<KIND>) -> Self { Self::Thing { kind: KIND, name: value.name().clone() } }
 }
 
 impl From<&ZoneId> for Subject {
@@ -248,18 +213,18 @@ pub enum Field {
     Replicas,
     #[display("a `database`")]
     Database,
-    #[display("`{_0}`")]
-    Option(&'static str),
-    #[display("`{}` in `{}`", _0.1, _0.0)]
-    Entry(Box<(&'static str, String)>),
+    #[display("`structure`")]
+    Structure,
+    #[display("`{}` in `structure`", _0.display())]
+    StructureFile(PathBuf),
+    #[display("a `window`")]
+    Window,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 pub enum By {
     #[display("which {_0} cannot honor")]
     Supervisor(Supervisor),
-    #[display("which `{_0}` does not hold")]
-    Member(&'static str),
     #[display("which its member refuses as a spelling")]
     Spelling,
     #[display("past {_0} characters, the limit of its member")]
@@ -282,8 +247,8 @@ pub enum By {
     NoNetwork,
     #[display("with no `zone` to answer under")]
     NoZone,
-    #[display("two of which serve one category")]
-    Twice,
+    #[display("two of which serve {_0}")]
+    Twice(Served),
     #[display("which `{_0}` does not hold")]
     Form(Form),
     #[display("which the catalog does not name")]
@@ -308,6 +273,10 @@ pub enum By {
     Databases,
     #[display("naming a queue, whose home is its receiving app's database")]
     Homed,
+    #[display("where `{_0}` has no form that runs on a machine")]
+    Unformed(&'static str),
+    #[display("under its replicas and one, where its instance gives {_0} connections to every share")]
+    Capacity(i32),
 }
 
 // --- [ERRORS] --------------------------------------------------------------------------
@@ -321,9 +290,9 @@ pub enum Refusal {
     #[error("{subject} names {names}, which {within} does not hold")]
     Unresolved { subject: Subject, names: Subject, within: Box<Subject> },
     #[error("{subject} holds {field}, {by}")]
-    Unhonored { subject: Subject, field: Field, by: By },
+    Unhonored { subject: Box<Subject>, field: Field, by: By, within: Box<Subject> },
     #[error("`{daemon}` starts after itself, through `after`")]
-    Cycle { daemon: Id<{ Kind::Daemon }> },
+    Cycle { daemon: Id<{ Kind::Daemon }>, within: Box<Subject> },
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

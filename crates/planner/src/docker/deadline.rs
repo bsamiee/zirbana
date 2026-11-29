@@ -1,9 +1,12 @@
+use core::hash::BuildHasher;
+use std::collections::HashMap;
+
 use bollard_stubs::models::{ContainerStatsResponse, ContainerSummary};
 use jiff::Timestamp;
 use zirbana_types::Duration;
 
 use crate::PlanError;
-use crate::docker::Label;
+use crate::docker::{Label, labelled};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -15,18 +18,29 @@ pub struct Record {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+#[must_use]
+pub fn due<S>(record: Option<&Record>, labels: Option<&HashMap<String, String, S>>) -> Option<Timestamp>
+where S: BuildHasher {
+    match (record.map(|held| held.deadline), labelled(labels, Label::Deadline).map(str::parse::<Timestamp>)) {
+        (Some(deadline), _) | (None, Some(Ok(deadline))) => Some(deadline),
+        (None, Some(Err(jiff::Error { .. })) | None) => None,
+    }
+}
+
+pub fn timed<S>(labels: Option<&HashMap<String, String, S>>) -> Result<Option<Duration>, PlanError>
+where S: BuildHasher {
+    let time = labelled(labels, Label::Time).map(str::parse::<Duration>);
+    time.transpose().map_err(|refusal| PlanError::Time(Box::new(refusal)))
+}
+
 pub fn renewal(record: Option<&Record>, container: &ContainerSummary, stats: &ContainerStatsResponse, now: Timestamp) -> Result<Option<Record>, PlanError> {
-    const TRAFFIC: u64 = 16 * 1024;
+    const TRAFFIC: u64 = 16 * bytesize::KIB;
     const SHARE: i32 = 20;
-    let label = |key: Label| container.labels.as_ref()?.get(&key.to_string()).map(String::as_str);
-    let time = label(Label::Time).map(str::parse::<Duration>).transpose().map_err(PlanError::Time)?;
+    let labels = container.labels.as_ref();
     let received = stats.networks.iter().flatten().map(|(_, network)| network.rx_bytes).reduce(|sum, bytes| Some(sum?.saturating_add(bytes?))).flatten();
-    let (Some(time), Some(received)) = (time, received) else { return Ok(None) };
+    let (Some(time), Some(received)) = (timed(labels)?, received) else { return Ok(None) };
     match record {
-        None => match label(Label::Deadline).map(str::parse::<Timestamp>) {
-            Some(Ok(deadline)) => Ok(Some(Record { deadline, received })),
-            Some(Err(jiff::Error { .. })) | None => Ok(None),
-        },
+        None => Ok(due(None, labels).map(|deadline| Record { deadline, received })),
         Some(held) if received < held.received => Ok(Some(Record { deadline: held.deadline, received })),
         Some(held) if received - held.received <= TRAFFIC => Ok(None),
         Some(held) => {

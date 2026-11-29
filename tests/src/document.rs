@@ -3,8 +3,9 @@ use core::fmt::Debug;
 
 use nonempty_collections::NEVec;
 use rstest::rstest;
+use serde_json::json;
 use serde_path_to_error::Error;
-use zirbana_document::{Document, DocumentError, Schema, decoded};
+use zirbana_document::{Daemon, Document, DocumentError, Schema, WorkingDirectory, decoded};
 use zirbana_types::{Kind, Name, Refusal, Rule, Subject};
 
 pub(crate) fn decode(text: &str) -> Result<Document, DocumentError> { decoded(text.replace("<version>", env!("CARGO_PKG_VERSION")).as_bytes()) }
@@ -12,7 +13,7 @@ pub(crate) fn decode(text: &str) -> Result<Document, DocumentError> { decoded(te
 pub(crate) fn checked(text: &str) -> Result<Result<Document, NEVec<Refusal>>, Error<serde_json::Error>> {
     match decode(text) {
         Ok(document) => Ok(Ok(document)),
-        Err(DocumentError::Rules(refusals)) => Ok(Err(refusals)),
+        Err(DocumentError::Rules { document: _, refusals }) => Ok(Err(refusals)),
         Err(DocumentError::Shape(source)) => Err(source),
     }
 }
@@ -30,6 +31,10 @@ pub(crate) fn assert_refused_at<T>(text: &str, decoder: impl FnOnce(&str) -> Res
 where T: Debug {
     let got = &decoder(text);
     assert_matches!(got, Err(DocumentError::Shape(error)) if error.path().to_string() == path, "{context}: {text}\n  got:  {got:?}\n  want: refused at {path}");
+}
+
+pub(crate) fn directory(path: &str) -> Result<Option<WorkingDirectory>, Error<serde_json::Error>> {
+    serde_path_to_error::deserialize(json!({ "id": "daemon:cwd", "command": ["cwd"], "cwd": path })).map(|daemon: Daemon| daemon.cwd)
 }
 
 pub(crate) fn thing(kind: Kind, name: &str) -> Result<Subject, Refusal> { Name::try_new(name).map(|name| Subject::Thing { kind, name }) }

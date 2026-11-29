@@ -318,7 +318,7 @@ fn managed(place: &Place<'_>, label: &str, platform: Facts) -> io::Result<Vec<St
     let mut failures = MANAGERS.iter().try_fold(Vec::new(), |mut failures, Manager { project, install, run, prints }| {
         let folder = format!("projects/{project}");
         let (installed, started) = (ran(command(place, &folder, *install))?, ran(command(place, &folder, *run)));
-        if let (Place::Here { .. }, Some(runfile)) = (place, runfile(&installed.stdout)) {
+        if let (Place::Here { root: _, path: _ }, Some(runfile)) = (place, runfile(&installed.stdout)) {
             fs_err::remove_dir_all(runfile)?;
         }
         let started = started?;

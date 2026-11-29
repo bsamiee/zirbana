@@ -1,6 +1,6 @@
 use semver::Version;
 
-use crate::docker::access::RELEASE;
+use crate::docker::access::{GROUP, RELEASE};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -22,6 +22,14 @@ pub enum Step {
 // --- [MODELS] --------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Read {
+    pub login: Vec<u8>,
+    pub release: Vec<u8>,
+    pub running: u32,
+    pub git: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Docker {
     pub release: String,
     pub running: bool,
@@ -35,6 +43,20 @@ pub struct Held {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+#[must_use]
+pub fn held(read: &Read) -> Held {
+    let Read { login: printed, release, running, git } = read;
+    let mut lines = printed.split(|byte| *byte == b'\n');
+    let login = match (lines.next(), lines.next()) {
+        (Some(b"0"), _) => Login::Root,
+        (_, Some(groups)) if groups.split(u8::is_ascii_whitespace).any(|group| group == GROUP.as_bytes()) => Login::Grouped,
+        (_, _) => Login::Ungrouped,
+    };
+    let release = String::from_utf8_lossy(release.trim_ascii()).into_owned();
+    let docker = (!release.is_empty()).then_some(Docker { release, running: *running == 0 });
+    Held { docker, login, git: *git == 0 }
+}
 
 #[must_use]
 pub fn baseline(held: &Held) -> Vec<Step> {

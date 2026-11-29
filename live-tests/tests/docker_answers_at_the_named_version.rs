@@ -19,7 +19,8 @@ async fn an_older_daemon_refuses_the_version_and_the_refusal_names_the_install_c
     let docker = reached(&socket().await?).map_err(io::Error::other)?;
     let answered = inner(&docker, "zirbana-trial-outdated", "docker:28.0.4-dind", &[], async |older| older.version().await.map(|version| version.version).map_err(DriverError::from)).await?;
     let refusal = answered.err().ok_or_else(|| io::Error::other("Docker 28.0.4 answered a request at API 1.53"))?;
-    let command = format!("curl -fsSL {SCRIPT} -o install.sh && echo '{SCRIPT_SHA256}  install.sh' | sha256sum -c && sudo sh install.sh --version {RELEASE}");
+    let hash = hex::encode(SCRIPT_SHA256);
+    let command = format!("curl -fsSL {SCRIPT} -o install.sh && echo '{hash}  install.sh' | sha256sum -c && sudo sh install.sh --version {RELEASE}");
     assert_eq!(
         Report::new(&refusal).to_string(),
         format!(

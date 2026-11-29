@@ -26,6 +26,7 @@
     "forms": {
       "description": "Form values, one per category or slot at most, each serving every environment with machines whose own `forms` states no other.\n\nIts object storage form holds stored state and each environment's first backup target, so a backend with machines states one.",
       "type": "array",
+      "default": [],
       "items": {
         "$ref": "#/$defs/Form"
       }
@@ -81,6 +82,7 @@
           "description": "Each share of a part this app requests, under the key its code reads it by.",
           "type": "object",
           "additionalProperties": false,
+          "default": {},
           "patternProperties": {
             "^[A-Za-z][A-Za-z0-9]*$": {
               "$ref": "#/$defs/Request"
@@ -427,10 +429,13 @@
         "env": {
           "description": "Each variable its image reads, with its value.",
           "type": "object",
-          "additionalProperties": {
-            "type": "string"
-          },
-          "default": {}
+          "additionalProperties": false,
+          "default": {},
+          "patternProperties": {
+            "^[^=\\u0000]+$": {
+              "type": "string"
+            }
+          }
         },
         "id": {
           "description": "Identity of this container: `container:` and the name its writer chose.",
@@ -450,8 +455,8 @@
           "$ref": "#/$defs/Lifetime"
         },
         "logs": {
-          "description": "Its output, which Docker writes and rotates.",
-          "$ref": "#/$defs/ContainerLogs"
+          "description": "Its output, which Docker's `json-file` driver writes and rotates.",
+          "$ref": "#/$defs/Logs"
         },
         "port": {
           "description": "Port it listens on, which a route to it and a `ready` probe naming no port reach.",
@@ -478,24 +483,6 @@
           ]
         }
       }
-    },
-    "ContainerLogs": {
-      "description": "Output of a container, which Docker's `json-file` driver writes to files it rotates.",
-      "type": "object",
-      "properties": {
-        "maxFiles": {
-          "description": "Files Docker keeps, the one it writes among them: 5 unless stated.",
-          "type": "integer",
-          "format": "uint32",
-          "default": 5,
-          "minimum": 1
-        },
-        "maxSize": {
-          "description": "Size at which a file rotates: 50 MB unless stated.",
-          "$ref": "#/$defs/Size"
-        }
-      },
-      "additionalProperties": false
     },
     "Crate": {
       "description": "A crate folder and the binary its image runs, and how its build departs from building that binary.",
@@ -535,6 +522,7 @@
           "additionalProperties": {
             "type": "string"
           },
+          "default": {},
           "x-zirbana": {
             "key": "settings"
           }
@@ -587,10 +575,13 @@
         "env": {
           "description": "Each variable it reads, with its value: `PATH` alone unless stated, which a stated `PATH` replaces.",
           "type": "object",
-          "additionalProperties": {
-            "type": "string"
-          },
-          "default": {}
+          "additionalProperties": false,
+          "default": {},
+          "patternProperties": {
+            "^[A-Za-z_][A-Za-z0-9_]*$": {
+              "type": "string"
+            }
+          }
         },
         "id": {
           "description": "Identity of this daemon: `daemon:` and the name its writer chose.",
@@ -606,7 +597,7 @@
           "$ref": "#/$defs/Limits"
         },
         "logs": {
-          "description": "Its output.",
+          "description": "Its output, which `tend` rotates.",
           "$ref": "#/$defs/Logs"
         },
         "scope": {
@@ -1081,6 +1072,7 @@
           "additionalProperties": {
             "type": "string"
           },
+          "default": {},
           "x-zirbana": {
             "key": "settings"
           }
@@ -1142,6 +1134,7 @@
         "forms": {
           "description": "Form of each category, and of each slot of the backend, where it differs here from the backend's `forms`.",
           "type": "array",
+          "default": [],
           "items": {
             "$ref": "#/$defs/Form"
           }
@@ -1205,6 +1198,17 @@
             "$ref": "#/$defs/Set"
           }
         },
+        "window": {
+          "description": "Hours in UTC when a step that pauses an instance's writes runs: the daily hour its instances took fewest writes, recorded and printed by every plan, unless stated.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Window"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "zone": {
           "description": "Zone its routes, its directory, and its mail answer under, where a route names no zone of its own.",
           "anyOf": [
@@ -1231,26 +1235,64 @@
         }
       }
     },
-    "ExecProbe": {
-      "description": "Ready once a command exits with success.",
-      "type": "object",
-      "properties": {
-        "exec": {
-          "description": "Command that succeeds.",
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "minItems": 1
-        },
-        "within": {
-          "description": "How long a start may take to succeed: 60 seconds unless stated.",
-          "$ref": "#/$defs/Duration"
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "exec"
+    "Extension": {
+      "description": "An extension a database creates, from those the member's image holds.",
+      "type": "string",
+      "enum": [
+        "amcheck",
+        "autoinc",
+        "bloom",
+        "btree_gin",
+        "btree_gist",
+        "citext",
+        "cube",
+        "dblink",
+        "dict_int",
+        "dict_xsyn",
+        "earthdistance",
+        "file_fdw",
+        "fuzzystrmatch",
+        "hstore",
+        "insert_username",
+        "intagg",
+        "intarray",
+        "isn",
+        "lo",
+        "ltree",
+        "moddatetime",
+        "pageinspect",
+        "pg_buffercache",
+        "pg_freespacemap",
+        "pg_logicalinspect",
+        "pg_partman",
+        "pg_prewarm",
+        "pg_stash_advice",
+        "pg_stat_statements",
+        "pg_surgery",
+        "pg_textsearch",
+        "pg_trgm",
+        "pg_visibility",
+        "pg_walinspect",
+        "pgcrypto",
+        "pgrowlocks",
+        "pgstattuple",
+        "plpgsql",
+        "postgis",
+        "postgis_raster",
+        "postgis_sfcgal",
+        "postgis_topology",
+        "postgres_fdw",
+        "refint",
+        "seg",
+        "sslinfo",
+        "tablefunc",
+        "tcn",
+        "tsm_system_rows",
+        "tsm_system_time",
+        "unaccent",
+        "uuid-ossp",
+        "vector",
+        "xml2"
       ]
     },
     "Files": {
@@ -1310,24 +1352,6 @@
     "Http": {
       "description": "Where an HTTP probe asks, written as a path with an optional port before it: `'/health'`, `':9100/metrics'`.",
       "type": "string"
-    },
-    "HttpProbe": {
-      "description": "Ready once an HTTP request answers.",
-      "type": "object",
-      "properties": {
-        "http": {
-          "description": "Where the request goes.",
-          "$ref": "#/$defs/Http"
-        },
-        "within": {
-          "description": "How long a start may take to answer: 60 seconds unless stated.",
-          "$ref": "#/$defs/Duration"
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "http"
-      ]
     },
     "Id_app": {
       "description": "Identity of one thing of one kind, written `<kind>:<name>`: the kind is part of the type, so a daemon's identity never stands where a container's is wanted.",
@@ -1409,9 +1433,8 @@
         "native": {
           "description": "Redirects of a native client, given a client of its own where it lists one: none unless stated.",
           "type": "array",
-          "default": [],
           "items": {
-            "type": "string"
+            "$ref": "#/$defs/Redirect"
           }
         }
       },
@@ -1535,8 +1558,7 @@
             {
               "type": "null"
             }
-          ],
-          "default": null
+          ]
         },
         "restart": {
           "description": "Whether it starts again after it exits: on failure for a daemon, always for a stable or expiring container, and never for an ephemeral one, unless stated.",
@@ -1702,11 +1724,18 @@
       "additionalProperties": false
     },
     "Logs": {
-      "description": "Output of a daemon, written to a file `tend` rotates, keeping four rotated copies.",
+      "description": "Output of a container or a daemon, written to files that rotate at a size, the one written among those kept.",
       "type": "object",
       "properties": {
+        "maxFiles": {
+          "description": "Files kept, the one written among them: 5 unless stated.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 5,
+          "minimum": 1
+        },
         "maxSize": {
-          "description": "Size at which the file rotates: 50 MB unless stated.",
+          "description": "Size at which a file rotates: 50 MB unless stated.",
           "$ref": "#/$defs/Size"
         }
       },
@@ -1802,18 +1831,11 @@
       ]
     },
     "Objects": {
-      "description": "How a bucket's objects are served and kept, each set with the engine's admin key and refused at planning by a form that cannot honor it.",
+      "description": "A bucket an app requests by its name, or by how its objects are served and kept, each option set with the engine's admin key and held by every form of object storage.",
       "type": "object",
       "properties": {
-        "cors": {
-          "description": "Origins a browser reads and uploads from, each sent as one rule of `GET`, `HEAD`, `PUT`, and `POST`, where none refuses every preflight: none unless stated.",
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
         "expire": {
-          "description": "Time in whole days after which an object, and a noncurrent version, expires: never unless stated.",
+          "description": "Time in whole days after which an object expires: never unless stated.",
           "anyOf": [
             {
               "$ref": "#/$defs/Days"
@@ -1821,17 +1843,35 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "x-zirbana": {
+            "forms": [
+              "cloudflare.r2"
+            ]
+          }
+        },
+        "lock": {
+          "description": "Whether no app key deletes, hides, or replaces what a key shows, from its first write until `expire` removes it: `false` unless stated.",
+          "type": "boolean",
+          "x-zirbana": {
+            "forms": [
+              "cloudflare.r2"
+            ]
+          }
+        },
+        "name": {
+          "description": "Name of the bucket, under which the backend owns it.",
+          "type": "string",
+          "pattern": "^(?!.{64})[a-z](?:-?[a-z0-9])*$"
         },
         "public": {
           "description": "Whether anyone reads each object without signing, a listing and every write staying signed: `false` unless stated.",
           "type": "boolean",
-          "default": false
-        },
-        "versions": {
-          "description": "Whether the bucket keeps each version of an object, which once on stays on: `false` unless stated.",
-          "type": "boolean",
-          "default": false
+          "x-zirbana": {
+            "forms": [
+              "cloudflare.r2"
+            ]
+          }
         }
       },
       "additionalProperties": false
@@ -1866,6 +1906,7 @@
           "additionalProperties": {
             "type": "string"
           },
+          "default": {},
           "x-zirbana": {
             "key": "settings"
           }
@@ -1997,11 +2038,10 @@
       "type": "object",
       "properties": {
         "extensions": {
-          "description": "Extensions the database creates, each named once, from those the member's image holds.",
+          "description": "Extensions the database creates, each named once.",
           "type": "array",
-          "default": [],
           "items": {
-            "type": "string"
+            "$ref": "#/$defs/Extension"
           },
           "uniqueItems": true
         },
@@ -2154,13 +2194,65 @@
           "const": "notify"
         },
         {
-          "$ref": "#/$defs/HttpProbe"
+          "description": "Ready once an HTTP request answers.",
+          "type": "object",
+          "properties": {
+            "http": {
+              "description": "Where the request goes.",
+              "$ref": "#/$defs/Http"
+            },
+            "within": {
+              "description": "How long a start may take to pass its probe: 60 seconds unless stated.",
+              "$ref": "#/$defs/Duration"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "http"
+          ]
         },
         {
-          "$ref": "#/$defs/TcpProbe"
+          "description": "Ready once a port accepts a connection.",
+          "type": "object",
+          "properties": {
+            "tcp": {
+              "description": "Port that accepts.",
+              "type": "integer",
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 1
+            },
+            "within": {
+              "description": "How long a start may take to pass its probe: 60 seconds unless stated.",
+              "$ref": "#/$defs/Duration"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "tcp"
+          ]
         },
         {
-          "$ref": "#/$defs/ExecProbe"
+          "description": "Ready once a command exits with success.",
+          "type": "object",
+          "properties": {
+            "exec": {
+              "description": "Command that succeeds.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1
+            },
+            "within": {
+              "description": "How long a start may take to pass its probe: 60 seconds unless stated.",
+              "$ref": "#/$defs/Duration"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "exec"
+          ]
         }
       ]
     },
@@ -2201,6 +2293,10 @@
         "queue"
       ]
     },
+    "Redirect": {
+      "description": "A redirect of a native client: an absolute URI of its own scheme or of `https`, or of `http` to `localhost` or a loopback address.",
+      "type": "string"
+    },
     "Renew": {
       "description": "What renews an expiring container's time.",
       "oneOf": [
@@ -2212,7 +2308,7 @@
       ]
     },
     "Request": {
-      "description": "A share of a part an app requests: unnamed, it is private to its app, and a named queue belongs to the backend.",
+      "description": "A share of a part an app requests: unnamed, it is private to its app, and a named bucket or queue belongs to the backend.",
       "oneOf": [
         {
           "description": "A PostgreSQL database.",
@@ -2235,7 +2331,7 @@
           }
         },
         {
-          "description": "A bucket of object storage, with how its objects are served and kept.",
+          "description": "A bucket of object storage, with how its objects are served and kept, which the backend owns where it states a name and every app that passes it shares, and its app alone holds otherwise.",
           "type": "object",
           "properties": {
             "bucket": {
@@ -2250,7 +2346,9 @@
             "builder": {
               "module": "zirbana",
               "name": "bucket",
-              "positional": []
+              "positional": [
+                "name"
+              ]
             }
           }
         },
@@ -2649,14 +2747,7 @@
         },
         "user": {
           "description": "User it is reached as: `root` unless stated.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/UserName"
-            },
-            {
-              "type": "null"
-            }
-          ]
+          "$ref": "#/$defs/UserName"
         }
       },
       "additionalProperties": false,
@@ -2724,7 +2815,8 @@
         },
         "within": {
           "description": "How long it may take to exit before it is killed: 10 seconds unless stated.",
-          "$ref": "#/$defs/Duration"
+          "$ref": "#/$defs/Duration",
+          "default": "10s"
         }
       },
       "additionalProperties": false
@@ -2762,30 +2854,84 @@
         "folder"
       ]
     },
-    "TcpProbe": {
-      "description": "Ready once a port accepts a connection.",
+    "UserName": {
+      "description": "Name of a user of a host: one a daemon runs as, or one a machine is reached as.",
+      "type": "string"
+    },
+    "Weekday": {
+      "description": "A day of the week, by its first three letters.",
+      "oneOf": [
+        {
+          "description": "Monday.",
+          "type": "string",
+          "const": "mon"
+        },
+        {
+          "description": "Tuesday.",
+          "type": "string",
+          "const": "tue"
+        },
+        {
+          "description": "Wednesday.",
+          "type": "string",
+          "const": "wed"
+        },
+        {
+          "description": "Thursday.",
+          "type": "string",
+          "const": "thu"
+        },
+        {
+          "description": "Friday.",
+          "type": "string",
+          "const": "fri"
+        },
+        {
+          "description": "Saturday.",
+          "type": "string",
+          "const": "sat"
+        },
+        {
+          "description": "Sunday.",
+          "type": "string",
+          "const": "sun"
+        }
+      ]
+    },
+    "Window": {
+      "description": "Whole hours in UTC, on each of its weekdays, inside which a step that pauses an instance's writes runs.",
       "type": "object",
       "properties": {
-        "tcp": {
-          "description": "Port that accepts.",
+        "end": {
+          "description": "Whole UTC hour it closes at, excluded, from 0 to 23 and other than `start`, below `start` where it closes past midnight.",
           "type": "integer",
-          "format": "uint16",
-          "maximum": 65535,
-          "minimum": 1
+          "format": "uint8",
+          "maximum": 23,
+          "minimum": 0
         },
-        "within": {
-          "description": "How long a start may take to accept: 60 seconds unless stated.",
-          "$ref": "#/$defs/Duration"
+        "start": {
+          "description": "Whole UTC hour it opens at, from 0 to 23.",
+          "type": "integer",
+          "format": "uint8",
+          "maximum": 23,
+          "minimum": 0
+        },
+        "weekdays": {
+          "description": "Weekdays it opens on, at least one.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Weekday"
+          },
+          "minItems": 1,
+          "uniqueItems": true
         }
       },
       "additionalProperties": false,
       "required": [
-        "tcp"
+        "weekdays",
+        "start",
+        "end"
       ]
-    },
-    "UserName": {
-      "description": "Name of a user of a host: one a daemon runs as, or one a machine is reached as.",
-      "type": "string"
     },
     "WorkingDirectory": {
       "description": "A folder a daemon runs in: a path from `/` with no `..` name, no NUL character, and no whitespace at its end.",

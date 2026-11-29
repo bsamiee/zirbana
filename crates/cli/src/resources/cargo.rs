@@ -2,6 +2,8 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use cargo_metadata::{MetadataCommand, TargetKind};
+use zirbana_codegen::rust::MODULE;
+use zirbana_codegen::{IGNORE_FILE, IGNORE_TEXT};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -23,7 +25,7 @@ pub(crate) enum Unrooted {
     Metadata { manifest: PathBuf, source: cargo_metadata::Error },
     #[error("`{}` declares no package of its own folder", manifest.display())]
     Unpackaged { manifest: PathBuf },
-    #[error("{holder} takes the name `backend`, which the module of its resources holds")]
+    #[error("{holder} takes the name `{module}`, which the module of its resources holds", module = MODULE)]
     Backend { holder: Holder },
     #[error("its package holds no library and no one binary, which `bin` must name")]
     Rootless,
@@ -35,12 +37,16 @@ pub(crate) enum Unrooted {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn module(folder: &Path, bin: Option<&str>) -> Result<PathBuf, Unrooted> {
-    let manifest = fs_err::canonicalize(folder.join("Cargo.toml"))?;
+pub(super) fn module(folder: &Path, bin: Option<&str>) -> Result<Option<PathBuf>, Unrooted> {
+    let manifest = match fs_err::canonicalize(folder.join("Cargo.toml")) {
+        Ok(manifest) => manifest,
+        Err(absent) if matches!(absent.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => return Ok(None),
+        Err(unread) => return Err(unread.into()),
+    };
     let metadata = MetadataCommand::new().manifest_path(&manifest).no_deps().exec().map_err(|source| Unrooted::Metadata { manifest: manifest.clone(), source })?;
     let package = metadata.packages.into_iter().find(|package| package.manifest_path.as_std_path() == manifest);
     let package = package.ok_or_else(|| Unrooted::Unpackaged { manifest: manifest.clone() })?;
-    let reached = |name: &str| name.replace('-', "_") == "backend";
+    let reached = |name: &str| name.replace('-', "_") == MODULE;
     let library = package
         .targets
         .iter()
@@ -56,15 +62,15 @@ pub(super) fn module(folder: &Path, bin: Option<&str>) -> Result<PathBuf, Unroot
         (None, None, _) => Err(Unrooted::Rootless),
     }?;
     let within = root.src_path.parent().map_or(folder, |within| within.as_std_path());
-    let written = match fs_err::read(within.join("backend/.gitignore")) {
-        Ok(ignored) => ignored == b"*\n",
+    let (file, module) = (within.join(format!("{MODULE}.rs")), within.join(MODULE));
+    let written = match fs_err::read(module.join(IGNORE_FILE)) {
+        Ok(ignored) => ignored == IGNORE_TEXT,
         Err(absent) if matches!(absent.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => false,
         Err(unread) => return Err(unread.into()),
     };
-    let held = match (fs_err::exists(within.join("backend.rs"))?, fs_err::exists(within.join("backend"))? && !written) {
-        (true, _) => Some(within.join("backend.rs")),
-        (false, true) => Some(within.join("backend")),
-        (false, false) => None,
-    };
-    held.map_or_else(|| Ok(within.join("backend/mod.rs")), |module| Err(Unrooted::Backend { holder: Holder::Module(module) }))
+    match (fs_err::exists(&file)?, fs_err::exists(&module)? && !written) {
+        (true, _) => Err(Unrooted::Backend { holder: Holder::Module(file) }),
+        (false, true) => Err(Unrooted::Backend { holder: Holder::Module(module) }),
+        (false, false) => Ok(Some(module.join("mod.rs"))),
+    }
 }

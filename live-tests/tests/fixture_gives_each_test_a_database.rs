@@ -23,6 +23,7 @@ use zirbana_drivers::DriverError;
 use zirbana_drivers::docker::reached;
 use zirbana_drivers::docker::sweep::removed;
 use zirbana_planner::docker::{Label, endpoint};
+use zirbana_planner::folder::Home;
 use zirbana_types::Os;
 
 use crate::support::{built, home, socket};
@@ -191,7 +192,7 @@ async fn fixture_gives_each_test_a_database_from_one_template_and_a_killed_run_l
     const STRUCTURE: &str = "CREATE TABLE notes (id bigint PRIMARY KEY, body text NOT NULL, embedding vector(3));\n";
     let (engine, socket) = (built("zirbana", &["--package", "zirbana-cli"], []).await?, socket().await?);
     let (home, folder) = home(&socket).await?;
-    let docker = reached(&endpoint(SYSTEM, home.path()))?;
+    let docker = reached(&endpoint(SYSTEM, Home::User(home.path())))?;
     let app = tempfile::tempdir()?;
     fs_err::tokio::create_dir_all(app.path().join("sql")).await?;
     fs_err::tokio::write(app.path().join("sql/1.sql"), STRUCTURE).await?;
@@ -271,7 +272,7 @@ await lines.next();
     };
     let (engine, socket) = (built("zirbana", &["--package", "zirbana-cli"], []).await?, socket().await?);
     let (home, folder) = home(&socket).await?;
-    let docker = reached(&endpoint(SYSTEM, home.path()))?;
+    let docker = reached(&endpoint(SYSTEM, Home::User(home.path())))?;
     let project = tempfile::tempdir()?;
     let package = Path::new(env!("CARGO_MANIFEST_DIR")).join("../packages/javascript/zirbana");
     let installed = project.path().join("node_modules/zirbana");
@@ -330,7 +331,7 @@ await lines.next();
 async fn shared_server_found_without_its_pooler_is_made_again_whole() -> Result<(), Untried> {
     let (engine, socket) = (built("zirbana", &["--package", "zirbana-cli"], []).await?, socket().await?);
     let (home, folder) = home(&socket).await?;
-    let docker = reached(&endpoint(SYSTEM, home.path()))?;
+    let docker = reached(&endpoint(SYSTEM, Home::User(home.path())))?;
     let app = tempfile::tempdir()?;
     let request = json!({ "postgres": {} });
     let (mut attached, label) = Attached::started(&engine, home.path(), app.path(), 0).await?;

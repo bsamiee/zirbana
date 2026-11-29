@@ -2,7 +2,7 @@
 name = "zirbana-drivers"
 version.workspace = true
 edition.workspace = true
-description = "Drivers make resources real: each one reads a live system, compares, and changes it"
+description = "Drivers make resources real: each one reads a live system and changes it"
 publish = false
 
 [lib]
@@ -19,6 +19,7 @@ fs-err = { workspace = true, features = ["tokio"] }
 futures = { workspace = true, features = ["alloc"] }
 gix.workspace = true
 hex.workspace = true
+hex-literal.workspace = true
 hmac-sha256.workspace = true
 http.workspace = true
 http-auth.workspace = true
@@ -36,6 +37,7 @@ prost.workspace = true
 quick-xml = { workspace = true, features = ["serialize"] }
 rand = { workspace = true, features = ["sys_rng"] }
 redis.workspace = true
+regex-syntax.workspace = true
 russh.workspace = true
 rustix.workspace = true
 rusty-s3 = { workspace = true, features = ["xml"] }

@@ -6,10 +6,26 @@ use rstest::rstest;
 use secrecy::{ExposeSecret as _, SecretString};
 use zirbana_catalog::{Member, Property, interface};
 use zirbana_document::DocumentError;
-use zirbana_planner::variables::{Connection, local_telemetry, outputs};
-use zirbana_types::{Category, Name, Refusal};
+use zirbana_planner::PlanError;
+use zirbana_planner::variables::{Connection, local_telemetry, needed, outputs};
+use zirbana_resolver::{Instance, Share, ShareKind};
+use zirbana_types::{Category, Id, Name, Owner, Refusal};
 
 use crate::document::decode;
+
+// --- [ERRORS] --------------------------------------------------------------------------
+
+#[derive(Debug, thiserror::Error)]
+enum Failure {
+    #[error(transparent)]
+    Refused(#[from] Refusal),
+    #[error(transparent)]
+    Plan(#[from] PlanError),
+    #[error(transparent)]
+    Document(DocumentError),
+    #[error("a case states no app")]
+    Unstated,
+}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -18,8 +34,8 @@ fn loopback(ports: &[(u16, u16)]) -> BTreeMap<NonZero<u16>, NonZero<u16>> { port
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[test]
-fn each_connection_gives_every_property_of_its_category_in_its_order() -> Result<(), Refusal> {
-    let (password, secret, app) = (SecretString::from("q8Lr2VxT"), SecretString::from("e5Tg1NkV"), Name::try_new("shop")?);
+fn each_connection_gives_every_property_of_its_category_in_its_order() -> Result<(), Failure> {
+    let (password, secret, app, instance) = (SecretString::from("q8Lr2VxT"), SecretString::from("e5Tg1NkV"), Name::try_new("shop")?, Name::try_new("main")?);
     let (postgres, valkey, seaweedfs) = (loopback(&[(5432, 50001), (6432, 50002)]), loopback(&[(6379, 50004)]), loopback(&[(8333, 50003)]));
     let prefix = Connection::Prefix { spelling: "shop_cache", password: &password };
     let connections = [
@@ -31,15 +47,15 @@ fn each_connection_gives_every_property_of_its_category_in_its_order() -> Result
         (Category::Stream, Connection::Stream { spelling: "shop_events", app: &app, password: &password }, Member::Postgres, &postgres),
     ];
     for (category, connection, member, ports) in connections {
-        let given = outputs(connection, member, ports).map(|values| values.into_iter().map(|(property, _)| property).collect::<Vec<_>>());
-        assert_eq!(given.as_deref(), Some(interface(category).properties), "{category} gives its interface's list, ending in `TLS`");
+        let given = outputs(connection, &instance, member, ports)?.into_iter().map(|(property, _)| property).collect::<Vec<_>>();
+        assert_eq!(given, interface(category).properties, "{category} gives its interface's list, ending in `TLS`");
     }
     Ok(())
 }
 
 #[test]
-fn each_connection_reaches_its_part_at_the_loopback_port_of_the_unit_it_names() -> Result<(), Refusal> {
-    let (password, secret, app) = (SecretString::from("q8Lr2VxT"), SecretString::from("e5Tg1NkV"), Name::try_new("shop")?);
+fn each_connection_reaches_its_part_at_the_loopback_port_of_the_unit_it_names() -> Result<(), Failure> {
+    let (password, secret, app, instance) = (SecretString::from("q8Lr2VxT"), SecretString::from("e5Tg1NkV"), Name::try_new("shop")?, Name::try_new("main")?);
     let (postgres, valkey, seaweedfs) = (loopback(&[(5432, 50001), (6432, 50002)]), loopback(&[(6379, 50004)]), loopback(&[(8333, 50003)]));
     let cases = [
         (
@@ -105,18 +121,54 @@ fn each_connection_reaches_its_part_at_the_loopback_port_of_the_unit_it_names() 
         ),
     ];
     for (connection, member, ports, expected) in cases {
-        let given = outputs(connection, member, ports).map(|values| values.into_iter().map(|(property, value)| (property, value.expose_secret().to_owned())).collect::<Vec<_>>());
+        let given = outputs(connection, &instance, member, ports)?.into_iter().map(|(property, value)| (property, value.expose_secret().to_owned())).collect::<Vec<_>>();
         let expected = expected.into_iter().map(|(property, value)| (property, value.to_owned())).collect::<Vec<_>>();
-        assert_eq!(given, Some(expected), "{member}: a host process reads `127.0.0.1`, a URL at the unit its category names, and no TLS");
+        assert_eq!(given, expected, "{member}: a host process reads `127.0.0.1`, a URL at the unit its category names, and no TLS");
     }
     Ok(())
 }
 
+#[rstest]
+#[case::pooler_alone_missing(&[(5432, 50001)], &[6432])]
+#[case::both_units_missing(&[], &[5432, 6432])]
+fn connection_whose_record_holds_no_loopback_port_for_a_unit_is_refused_naming_every_missing_port(#[case] kept: &[(u16, u16)], #[case] missing: &[u16]) -> Result<(), Refusal> {
+    let (password, instance) = (SecretString::from("q8Lr2VxT"), Name::try_new("main")?);
+    let unported = outputs(Connection::Database { spelling: "shop_db", password: &password }, &instance, Member::Postgres, &loopback(kept));
+    let want = missing.iter().map(|port| (instance.clone(), *port)).collect::<Vec<_>>();
+    assert_matches!(&unported, Err(PlanError::Unported { ports }) if ports.iter().map(|(container, port)| (container.clone(), port.get())).eq(want.iter().cloned()), "a database whose record keeps {kept:?}");
+    Ok(())
+}
+
 #[test]
-fn connection_whose_record_holds_no_loopback_port_for_a_unit_gives_nothing() {
-    let password = SecretString::from("q8Lr2VxT");
-    let unpooled = outputs(Connection::Database { spelling: "shop_db", password: &password }, Member::Postgres, &loopback(&[(5432, 50001)]));
-    assert_matches!(unpooled, None, "a database whose record keeps no port for PgBouncer's 6432 has no `POOL_URL` to give");
+fn app_needs_the_reverse_proxy_beside_an_instance_it_reaches_behind_it() -> Result<(), Failure> {
+    let document =
+        decode(r#"{"schema":"<version>","backend":"studio","apps":[{"id":"app:shop","source":{"node":{"folder":"./apps/shop"}},"needs":{"files":{"bucket":{}}}}]}"#).map_err(Failure::Document)?;
+    let app = document.apps.first().ok_or(Failure::Unstated)?;
+    let share = |owner: Owner, kind| Share { spelling: "shop-files".to_owned(), owner, kind, replicas: 1 };
+    let own = Owner::App { app: app.id.clone(), key: "files".parse()? };
+    let other = Owner::App { app: Id::try_from(Name::try_new("blog")?)?, key: "cache".parse()? };
+    let instances = vec![
+        Instance { category: Category::ObjectStorage, shares: vec![share(own, ShareKind::Bucket { lock: false })], placed: Member::Seaweedfs },
+        Instance { category: Category::Cache, shares: vec![share(other, ShareKind::Prefix)], placed: Member::Valkey },
+        Instance { category: Category::ReverseProxy, shares: Vec::new(), placed: Member::Traefik },
+    ];
+    let got = needed(app, instances).into_iter().map(|instance| instance.category).collect::<Vec<_>>();
+    assert_eq!(got, vec![Category::ObjectStorage, Category::ReverseProxy], "`shop` holds a bucket of object storage, which sits behind the proxy, and no cache");
+    Ok(())
+}
+
+#[test]
+fn app_reaching_no_instance_behind_the_proxy_needs_no_proxy() -> Result<(), Failure> {
+    let document = decode(r#"{"schema":"<version>","backend":"studio","apps":[{"id":"app:shop","source":{"node":{"folder":"./apps/shop"}},"needs":{"cache":"cache"}}]}"#).map_err(Failure::Document)?;
+    let app = document.apps.first().ok_or(Failure::Unstated)?;
+    let own = Owner::App { app: app.id.clone(), key: "cache".parse()? };
+    let instances = vec![
+        Instance { category: Category::Cache, shares: vec![Share { spelling: "shop_cache".to_owned(), owner: own, kind: ShareKind::Prefix, replicas: 1 }], placed: Member::Valkey },
+        Instance { category: Category::ReverseProxy, shares: Vec::new(), placed: Member::Traefik },
+    ];
+    let got = needed(app, instances).into_iter().map(|instance| instance.category).collect::<Vec<_>>();
+    assert_eq!(got, vec![Category::Cache], "`shop` holds a cache alone");
+    Ok(())
 }
 
 #[rstest]

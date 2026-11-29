@@ -8,6 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use bollard::errors::Error;
+use oci_spec::image::{Arch, Os, PlatformBuilder};
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use russh::client::{self, AuthResult};
@@ -15,7 +16,7 @@ use russh::keys::{Algorithm, HashAlg, PrivateKey, PublicKey, PublicKeyOrCertific
 use russh::{ChannelOpenFailure, Error as RusshError};
 use tokio::io::AsyncWriteExt as _;
 use tokio::time::{self, Instant};
-use zirbana_document::Ssh;
+use zirbana_document::{Ssh, UserName};
 use zirbana_drivers::DriverError;
 use zirbana_drivers::docker::{daemon, dialed};
 use zirbana_drivers::ssh::{Machine, Ran, connected, ran, written};
@@ -52,7 +53,7 @@ pub(crate) enum Untried {
 #[expect(clippy::disallowed_methods, reason = "A machine reaches a trial through the variables its person set, which no argument of a test carries")]
 fn variable(name: &'static str) -> Result<String, Untried> { std::env::var(name).map_err(|source| Untried::Unset { name, source }) }
 
-fn ssh() -> Result<Ssh, Untried> { Ok(Ssh { host: Host::try_new(variable("ZIRBANA_TRIAL_MACHINE")?)?, user: None }) }
+fn ssh() -> Result<Ssh, Untried> { Ok(Ssh { host: Host::try_new(variable("ZIRBANA_TRIAL_MACHINE")?)?, user: UserName::default() }) }
 
 fn host_key() -> Result<PublicKey, Untried> {
     let mut key = PublicKey::from_openssh(&variable("ZIRBANA_TRIAL_HOST_KEY")?)?;
@@ -154,13 +155,13 @@ async fn dockers_socket_is_refused_as_a_forwarded_stream_where_tmp_is_dialed() -
 
 #[tokio::test]
 async fn the_machines_docker_answers_the_driver_over_dial_stdio() -> Result<(), Untried> {
-    const PLATFORM: &str = "linux/amd64";
+    let platform = PlatformBuilder::default().os(Os::Linux).architecture(Arch::Amd64).build().map_err(io::Error::other)?;
     let docker = dialed(&machine().await?)?;
     let started = Instant::now();
     let ping = docker.ping().await?;
     let pinged = started.elapsed();
     let reached = daemon(&docker).await?;
     written_out(format!("a ping over dial-stdio took {pinged:?}, the driver's read of the daemon found {:?}", reached.store)).await?;
-    assert_eq!((ping.as_str(), reached.platform.as_str()), ("OK", PLATFORM), "Docker answers its ping and the driver reads the machine's platform");
+    assert_eq!((ping.as_str(), &reached.platform), ("OK", &platform), "Docker answers its ping and the driver reads the machine's platform");
     Ok(())
 }

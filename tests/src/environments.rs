@@ -2,8 +2,8 @@ use core::str::FromStr;
 
 use nonempty_collections::nebts;
 use rstest::rstest;
-use zirbana_document::{Environment, Scheduling};
-use zirbana_types::{By, Domain, Field, Form, HttpPath, Key, Kind, Name, Owner, Part, ProcessReference, Refusal, Row, Rule, Secret, Subject, Thing, ZoneId};
+use zirbana_document::{Capacity, Environment, Machine, Scheduling, Weekday};
+use zirbana_types::{By, Domain, Field, Form, HttpPath, Key, Kind, Name, Owner, Part, ProcessReference, Refusal, Row, Rule, Secret, Subject, Thing, VariableName, ZoneId};
 
 use crate::document::{assert_refusals, assert_refused_at, checked, decode, thing};
 
@@ -46,7 +46,7 @@ fn set_row(app: &str) -> Result<Subject, Refusal> { Ok(Subject::from(Row::Set { 
 
 fn address(subdomain: Option<&str>, path: Option<&str>) -> Result<Subject, Refusal> {
     let zone = ZoneId { domain: Domain::try_new("example.com")? };
-    Ok(Subject::from(Row::Route { zone, subdomain: subdomain.map(Domain::try_new).transpose()?, path: path.map(HttpPath::try_new).transpose()? }))
+    Ok(Subject::from(Row::Route { zone, subdomain: subdomain.map(Domain::try_new).transpose()?, path: path.map(str::parse::<HttpPath>).transpose()? }))
 }
 
 fn unresolved(subject: Subject, names: Subject, within: Subject) -> Refusal { Refusal::Unresolved { subject, names, within: Box::new(within) } }
@@ -80,7 +80,25 @@ fn environment_of_identity_alone_takes_every_default() -> Result<(), Box<dyn cor
 #[case::set_value_holding_a_nul(r#""settings":[{"app":"app:portfolio","values":{"logLevel":"wa\u0000rn"}}]"#, "environments[0].settings[0].values.logLevel")]
 #[case::ssh_user_holding_a_nul(r#""machines":[{"id":"machine:web","capacity":{"ssh":{"host":"203.0.113.7","user":"de\u0000ploy"}}}]"#, "environments[0].machines[0].capacity.ssh.user")]
 #[case::set_key_repeated(r#""settings":[{"app":"app:portfolio","values":{"logLevel":"warn","logLevel":"error"}}]"#, "environments[0].settings[0].values")]
+#[case::window_of_equal_hours(r#""window":{"weekdays":["mon"],"start":3,"end":3}"#, "environments[0].window")]
+#[case::window_past_the_last_hour(r#""window":{"weekdays":["mon"],"start":23,"end":24}"#, "environments[0].window")]
+#[case::window_of_no_weekday(r#""window":{"weekdays":[],"start":2,"end":4}"#, "environments[0].window")]
+#[case::window_weekday_repeated(r#""window":{"weekdays":["sat","sat"],"start":2,"end":4}"#, "environments[0].window.weekdays")]
+#[case::window_weekday_spelled_whole(r#""window":{"weekdays":["monday"],"start":2,"end":4}"#, "environments[0].window.weekdays[0]")]
 fn value_outside_its_shape_is_refused_at_its_path(#[case] fields: &str, #[case] path: &str) { assert_refused_at(&production(fields), decode, path, "refused at decode, at its path"); }
+
+#[test]
+fn window_closing_past_midnight_and_a_machine_of_no_user_keep_what_was_stated() -> Result<(), Box<dyn core::error::Error>> {
+    let environment = decode(&production(r#""machines":[@web],"window":{"weekdays":["sun","sat"],"start":22,"end":4}"#))?.environments.into_iter().next().ok_or("one environment")?;
+    let Some(Machine { id: _, capacity: Capacity::Ssh(ssh) }) = environment.machines.first() else { return Err("one owned machine".into()) };
+    let window = environment.window.as_ref().ok_or("a window")?;
+    assert_eq!(
+        (window.weekdays.iter().copied().collect::<Vec<_>>(), window.start, window.end, ssh.user.as_ref()),
+        (vec![Weekday::Sat, Weekday::Sun], 22, 4, "root"),
+        "a window from 22:00 to 04:00 UTC on Saturday and Sunday, and a machine reached as `root`"
+    );
+    Ok(())
+}
 
 // --- [CHECK]
 
@@ -103,15 +121,15 @@ fn value_outside_its_shape_is_refused_at_its_path(#[case] fields: &str, #[case] 
 )]
 #[case::postgres_at_object_storage(
     r#""place":[{"thing":"postgres","on":"cloudflare.r2"}]"#,
-    || Ok(vec![Refusal::Unhonored { subject: row(Thing::Part(Part::Postgres)), field: Field::On, by: By::Form(Form::CloudflareR2) }])
+    || Ok(vec![Refusal::Unhonored { subject: Box::new(row(Thing::Part(Part::Postgres))), field: Field::On, by: By::Form(Form::CloudflareR2), within: Box::new(production_id()?) }])
 )]
 #[case::cache_instance_at_object_storage(
     r#""instances":[{"part":"cache","id":"instance:sessions"}],"place":[{"thing":"instance:sessions","on":"cloudflare.r2"}]"#,
-    || Ok(vec![Refusal::Unhonored { subject: row(Thing::Instance(id("instance:sessions")?)), field: Field::On, by: By::Form(Form::CloudflareR2) }])
+    || Ok(vec![Refusal::Unhonored { subject: Box::new(row(Thing::Instance(id("instance:sessions")?))), field: Field::On, by: By::Form(Form::CloudflareR2), within: Box::new(production_id()?) }])
 )]
 #[case::bucket_at_the_secret_store(
     r#""place":[{"thing":"bucket","on":"doppler.project"}]"#,
-    || Ok(vec![Refusal::Unhonored { subject: row(Thing::Part(Part::Bucket)), field: Field::On, by: By::Form(Form::DopplerProject) }])
+    || Ok(vec![Refusal::Unhonored { subject: Box::new(row(Thing::Part(Part::Bucket))), field: Field::On, by: By::Form(Form::DopplerProject), within: Box::new(production_id()?) }])
 )]
 #[case::one_thing_of_two_rows(
     r#""machines":[@web,@box],"place":[{"thing":"postgres","on":"machine:web"},{"thing":"bucket"},{"thing":"postgres","on":"machine:box"}]"#,
@@ -145,7 +163,7 @@ fn place_row_breaking_a_rule_is_refused_by_its_row(#[case] fields: &str, #[case]
     r#""settings":[{"app":"app:portfolio","values":{"logLevel":"warn","stripeKey":"sk_live","theme":"dark"}}]"#,
     || Ok(vec![
         unresolved(set_row("portfolio")?, Subject::Owner(Owner::App { app: id("app:portfolio")?, key: Key::try_new("theme")? }), thing(Kind::App, "portfolio")?),
-        Refusal::Unhonored { subject: set_row("portfolio")?, field: Field::Value(Key::try_new("stripeKey")?), by: By::Secret },
+        Refusal::Unhonored { subject: Box::new(set_row("portfolio")?), field: Field::Value(Key::try_new("stripeKey")?), by: By::Secret, within: Box::new(production_id()?) },
     ])
 )]
 #[case::second_set_row_the_first_of_no_value(
@@ -159,11 +177,11 @@ fn reference_breaking_a_rule_is_refused_by_what_names_it(#[case] fields: &str, #
 
 #[rstest]
 #[case::the_root_keys("rootKey", "", || Ok(vec![Refusal::Duplicate {
-    subject: Subject::Secret(Secret::Named("ZIRBANA_ROOT_KEY".to_owned())),
+    subject: Subject::Secret(Secret::Named(VariableName::try_new("ZIRBANA_ROOT_KEY")?)),
     by: nebts![Subject::Backend, Subject::Owner(Owner::App { app: id("app:portfolio")?, key: Key::try_new("rootKey")? })],
 }]))]
 #[case::an_owned_machines_key("machineWeb1Key", r#","machines":[{"id":"machine:web1","capacity":{"ssh":{"host":"203.0.113.7"}}}]"#, || Ok(vec![Refusal::Duplicate {
-    subject: Subject::Secret(Secret::Named("ZIRBANA_MACHINE_WEB1_KEY".to_owned())),
+    subject: Subject::Secret(Secret::Named(VariableName::try_new("ZIRBANA_MACHINE_WEB1_KEY")?)),
     by: nebts![thing(Kind::Machine, "web1")?, Subject::Owner(Owner::App { app: id("app:portfolio")?, key: Key::try_new("machineWeb1Key")? })],
 }]))]
 fn secret_setting_whose_variable_is_a_key_of_the_engine_is_refused_naming_both(#[case] key: &str, #[case] machines: &str, #[case] want: fn() -> Result<Vec<Refusal>, Refusal>) -> Result<(), Refusal> {
@@ -185,7 +203,7 @@ fn secret_setting_whose_variable_is_a_key_of_the_engine_is_refused_naming_both(#
 )]
 #[case::process_of_no_port(
     r#""routes":[{"target":{"app":"app:portfolio","process":"work"},"path":"/work"}]"#,
-    || Ok(vec![Refusal::Unhonored { subject: address(None, Some("/work"))?, field: Field::Target, by: By::Port }])
+    || Ok(vec![Refusal::Unhonored { subject: Box::new(address(None, Some("/work"))?), field: Field::Target, by: By::Port, within: Box::new(production_id()?) }])
 )]
 #[case::container_the_environment_lacks(r#""routes":[{"target":"container:index"}]"#, || Ok(vec![unresolved(address(None, None)?, thing(Kind::Container, "index")?, production_id()?)]))]
 #[case::process_of_an_app_apps_leaves_out(
@@ -206,7 +224,7 @@ fn route_breaking_a_rule_is_refused_by_its_address(#[case] routes: &str, #[case]
 #[case::routes_of_no_zone(
     None,
     r#"[{"id":"environment:production","routes":[{"target":{"app":"app:portfolio","process":"web"}},{"target":"identity"}]}]"#,
-    || Ok(vec![Refusal::Unhonored { subject: production_id()?, field: Field::Routes, by: By::NoZone }])
+    || Ok(vec![Refusal::Unhonored { subject: Box::new(production_id()?), field: Field::Routes, by: By::NoZone, within: Box::new(Subject::Backend) }])
 )]
 #[case::subdomain_of_two_environments(
     None,
@@ -246,11 +264,11 @@ fn containers_and_daemons_breaking_their_rules_are_refused_each() -> Result<(), 
             {"id":"container:scratch","image":"busybox:1.37.0","lifetime":"ephemeral","keep":{"restart":"always"}}],
         "daemons":[{"id":"daemon:a","command":["a"],"after":["daemon:b","daemon:vpn"]},{"id":"daemon:b","command":["b"],"after":["daemon:c"]},
             {"id":"daemon:c","command":["c"],"after":["daemon:a"]},{"id":"daemon:exporter","command":["exporter"],"binary":{"file":"./bin/node-exporter"}}]"#;
-    let cycle = |named: &str| id(&format!("daemon:{named}")).map(|daemon| Refusal::Cycle { daemon });
+    let cycle = |named: &str| Ok::<_, Refusal>(Refusal::Cycle { daemon: id(&format!("daemon:{named}"))?, within: Box::new(production_id()?) });
     let want = [
         Refusal::Duplicate { subject: thing(Kind::Container, "search")?, by: nebts![production_id()?] },
-        Refusal::Unhonored { subject: thing(Kind::Container, "scratch")?, field: Field::Restart, by: By::Ephemeral },
-        Refusal::Unhonored { subject: thing(Kind::Daemon, "exporter")?, field: Field::Program("exporter".to_owned()), by: By::Upload },
+        Refusal::Unhonored { subject: Box::new(thing(Kind::Container, "scratch")?), field: Field::Restart, by: By::Ephemeral, within: Box::new(production_id()?) },
+        Refusal::Unhonored { subject: Box::new(thing(Kind::Daemon, "exporter")?), field: Field::Program("exporter".to_owned()), by: By::Upload, within: Box::new(production_id()?) },
         unresolved(thing(Kind::Daemon, "a")?, thing(Kind::Daemon, "vpn")?, production_id()?),
         cycle("a")?,
         cycle("b")?,

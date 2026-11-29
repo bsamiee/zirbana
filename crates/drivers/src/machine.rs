@@ -5,15 +5,16 @@ use futures::future;
 use nonempty_collections::NEVec;
 use validated::Validated;
 use zirbana_planner::docker::access::{GROUP, RELEASE, SCRIPT, SCRIPT_SHA256};
-use zirbana_planner::machine::{Docker, Held, Login, Step};
+use zirbana_planner::machine::{Read, Step};
+use zirbana_store::client;
 
 use crate::DriverError;
-use crate::fetch::{client, fetched};
+use crate::fetch::fetched;
 use crate::ssh::{self, Machine};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn held(machine: &Machine) -> Result<Held, NEVec<DriverError>> {
+pub async fn read(machine: &Machine) -> Result<Read, NEVec<DriverError>> {
     let (id, cli, systemd, command) = future::join4(
         ssh::succeeded(machine, b"id -u && id -nG", b""),
         ssh::ran(machine, b"docker version --format '{{.Client.Version}}'", b""),
@@ -21,18 +22,13 @@ pub async fn held(machine: &Machine) -> Result<Held, NEVec<DriverError>> {
         ssh::ran(machine, b"command -v git", b""),
     )
     .await;
-    let read = Validated::from(id).map4(Validated::from(cli), Validated::from(systemd), Validated::from(command), |user, version, active, found| {
-        let mut lines = user.split(|byte| *byte == b'\n');
-        let login = match (lines.next(), lines.next()) {
-            (Some(b"0"), _) => Login::Root,
-            (_, Some(groups)) if groups.split(u8::is_ascii_whitespace).any(|group| group == GROUP.as_bytes()) => Login::Grouped,
-            (_, _) => Login::Ungrouped,
-        };
-        let release = String::from_utf8_lossy(version.out.trim_ascii()).into_owned();
-        let docker = (!release.is_empty()).then_some(Docker { release, running: active.status == 0 });
-        Held { docker, login, git: found.status == 0 }
+    let held = Validated::from(id).map4(Validated::from(cli), Validated::from(systemd), Validated::from(command), |login, docker, running, git| Read {
+        login,
+        release: docker.out,
+        running: running.status,
+        git: git.status,
     });
-    read.ok()
+    held.ok()
 }
 
 pub async fn converged(machine: Machine, steps: &[Step]) -> Result<Machine, DriverError> {

@@ -6,24 +6,25 @@ use std::{env, io};
 
 use bollard::query_parameters::ListContainersOptions;
 use futures::future::{self, OptionFuture};
+use hex_literal::hex;
 use nonempty_collections::NEVec;
 use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
 use validated::Validated;
 use zirbana_planner::docker::access::{SCRIPT, SCRIPT_SHA256};
 use zirbana_planner::docker::guest::{Guest, LISTED, steps};
-use zirbana_planner::folder::{Own, Subfolder, kept};
-use zirbana_types::Scope;
+use zirbana_planner::folder::{Home, Own, Subfolder, kept};
+use zirbana_store::client;
 
 use super::Docker;
-use crate::fetch::{Packed, client, installed};
+use crate::fetch::{Packed, installed};
 use crate::{DriverError, ssh};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn observed(home: &Path, path: &OsStr) -> Result<Option<Vec<u8>>, DriverError> {
     for own in [Own::Limactl, Own::Guest] {
-        if !fs_err::tokio::try_exists(kept(Scope::User, home, own)).await? {
+        if !fs_err::tokio::try_exists(kept(Home::User(home), own)).await? {
             return Ok(None);
         }
     }
@@ -39,14 +40,16 @@ pub async fn running(docker: &Docker) -> Result<Vec<String>, DriverError> {
 }
 
 pub async fn prepared(home: &Path) -> Result<String, NEVec<DriverError>> {
-    const LIMA: (&str, &str) = cfg_select! {
-        target_arch = "aarch64" => ("https://github.com/lima-vm/lima/releases/download/v2.3.0/lima-2.3.0-Darwin-arm64.tar.gz", "b7af444bd8f91d3c307477e562f2cf3bd7595d62b9429185e4fa841563578cfc"),
-        target_arch = "x86_64" => ("https://github.com/lima-vm/lima/releases/download/v2.3.0/lima-2.3.0-Darwin-x86_64.tar.gz", "d58bc7d6b8158d638720d8c8fdb17eb58527dfead6a29a5b60f48a35ee4a65a6"),
+    const LIMA: (&str, [u8; 32]) = cfg_select! {
+        target_arch = "aarch64" =>
+            ("https://github.com/lima-vm/lima/releases/download/v2.3.0/lima-2.3.0-Darwin-arm64.tar.gz", hex!("b7af444bd8f91d3c307477e562f2cf3bd7595d62b9429185e4fa841563578cfc")),
+        target_arch = "x86_64" =>
+            ("https://github.com/lima-vm/lima/releases/download/v2.3.0/lima-2.3.0-Darwin-x86_64.tar.gz", hex!("d58bc7d6b8158d638720d8c8fdb17eb58527dfead6a29a5b60f48a35ee4a65a6")),
     };
-    let ((url, sha256), script) = (LIMA, kept(Scope::User, home, Own::Install));
-    fs_err::tokio::create_dir_all(kept(Scope::User, home, Own::In(Subfolder::Lima))).await.map_err(DriverError::from)?;
+    let ((url, sha256), script) = (LIMA, kept(Home::User(home), Own::Install));
+    fs_err::tokio::create_dir_all(kept(Home::User(home), Own::In(Subfolder::Lima))).await.map_err(DriverError::from)?;
     let client = client().map_err(DriverError::from)?;
-    let unpacked = installed(&client, url, sha256, Packed::Tarball { root: kept(Scope::User, home, Own::Folder), member: "./bin/limactl" });
+    let unpacked = installed(&client, url, sha256, Packed::Tarball { root: kept(Home::User(home), Own::Folder), member: "./bin/limactl" });
     let placed = installed(&client, SCRIPT, SCRIPT_SHA256, Packed::File { program: script.clone() });
     let (lima, install) = future::join(unpacked, placed).await;
     Validated::from(lima).map2(Validated::from(install), |(), ()| ()).ok()?;
@@ -70,13 +73,10 @@ pub async fn carried(guest: &Guest, file: &str, home: &Path, path: &OsStr) -> Re
 }
 
 fn limactl(home: &Path, path: &OsStr) -> Result<Command, DriverError> {
-    let bin = kept(Scope::User, home, Own::In(Subfolder::Bin));
-    let mut command = Command::new(kept(Scope::User, home, Own::Limactl));
-    command.env("LIMA_HOME", kept(Scope::User, home, Own::In(Subfolder::Lima))).env("PATH", env::join_paths(iter::chain([bin], env::split_paths(path)))?).stdin(Stdio::null());
+    let bin = kept(Home::User(home), Own::In(Subfolder::Bin));
+    let mut command = Command::new(kept(Home::User(home), Own::Limactl));
+    command.env("LIMA_HOME", kept(Home::User(home), Own::In(Subfolder::Lima))).env("PATH", env::join_paths(iter::chain([bin], env::split_paths(path)))?).stdin(Stdio::null());
     Ok(command)
 }
 
-fn ended(command: &Command, status: ExitStatus) -> Result<(), DriverError> {
-    let std = command.as_std();
-    status.success().ok_or_else(|| DriverError::Ended { command: ssh::spoken(iter::chain([std.get_program()], std.get_args())).display().to_string(), status })
-}
+fn ended(command: &Command, status: ExitStatus) -> Result<(), DriverError> { status.success().ok_or_else(|| DriverError::ended(ssh::spelled(command.as_std()), status, &[])) }

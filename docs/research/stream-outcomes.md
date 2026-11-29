@@ -45,7 +45,7 @@ What the work schema and core hold for a stream at `BASE`:
 
 ## [03]-[TRIALS]
 
-`setup.sql` installs the schema of `BASE`, homes stream `activity`, and gives 400,000 entries of about 220 bytes their positions through `zirbana.moved`; `hand.sql` adds `trial.hand`, the form of section 04; each run is `pgbench -c 1` over the container's Unix socket on a fresh group from `'start'` (`rates.out`, `lapse.out`, `gap.out`):
+`setup.sql` installs the schema of `BASE`, homes stream `activity`, and gives 400,000 entries of about 220 bytes their positions through `zirbana.append`; `hand.sql` adds `trial.hand`, the form of section 04; each run is `pgbench -c 1` over the container's Unix socket on a fresh group from `'start'` (`rates.out`, `lapse.out`, `gap.out`):
 
 | [INDEX] | [RUN]                                                         | [ENTRIES_PER_S]           | [WAL_FSYNCS]     |
 | :-----: | :------------------------------------------------------------ | :------------------------ | :--------------- |
@@ -76,7 +76,7 @@ Entries read in windows and handled one at a time, each delivery counted in the 
 |  [08]   | Entries dropped before read | Moves to the first kept entry                | Counted for the group by `skipped`, its `dropped` metric      |
 
 - Order holds for the one holder: no handler starts an entry while an earlier one waits, and a retry's delay, bounded by `cap` where the handler states none, holds the group for its length, which the group's lag shows
-- Dead entries are `zirbana.job` rows of the stream's `zirbana.queue` row in the stream's database, `state` `dead`, its message and headers the entry's with `dead`, `group`, and `position` added, kept for the stream's `retention` by `zirbana.swept` as it keeps any queue's dead work; `zirbana.lease` refuses a stream (`postgres.sql:202`), so no queue worker takes it, and redrive stays planned (`SHAPE.md:541`)
+- Dead entries are `zirbana.job` rows of the stream's `zirbana.queue` row in the stream's database, `state` `dead`, its message and headers the entry's with `dead`, `group`, and `position` added, kept for the stream's `retention` by `zirbana.sweep` as it keeps any queue's dead work; `zirbana.lease` refuses a stream (`postgres.sql:202`), so no queue worker takes it, and redrive stays planned (`SHAPE.md:541`)
 - `attempt` counts deliveries the group's row recorded, so an entry that kills its process reaches its dead place after `attempts` crashes, where Spring's count in memory loops (section 01); section 07's outcome trial ran that path under windows
 - A crash inside a window replays every entry from `position` to `reach` alone, at most `size` round trips, and entries completed since the last `renew` run again, as delivery at least once allows
 - Host crashes of the stream's instance can lose up to three `wal_writer_delay` of `hand` commits (600 ms, `research/work-model.md` section 05.4 row [03]), which replays completed entries and never skips one; `park` commits durably, since its loss would hand a dead entry again

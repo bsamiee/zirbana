@@ -321,6 +321,14 @@ fn definition_at_fault_exits_its_status_and_names_the_fault(#[case] files: &[(&s
     ))],
     &["refuses, written at backend.ts:4: ", "`container:web` is stated more than once, by `environment:production`"],
 )]
+#[case::cycle_in_an_environment_whose_daemon_local_also_holds(
+    &[("backend.ts", concat!(
+        "import { backend, daemon, environment } from \"zirbana\";\nconst here = daemon(\"api\", { command: [\"a\"] });\n",
+        "const there = { id: \"daemon:api\", command: [\"b\"], after: [\"daemon:api\"] };\n",
+        "export default backend(\"tools\", { local: { daemons: [here] }, environments: [environment(\"production\", { daemons: [there] })] });\n",
+    ))],
+    &["refuses, written at backend.ts:4: ", "`daemon:api` starts after itself, through `after`"],
+)]
 #[case::python_field_of_a_record_a_builder_returned(
     &[("backend.py", concat!(
         "from zirbana import backend, daemon\nfirst = daemon(\"first\", command=[\"first\"])\nsecond = daemon(\"Second\", command=[\"second\"])\n",
@@ -358,8 +366,8 @@ fn definition_the_engine_cannot_read_exits_by_its_io_error(#[case] made: fn(&Pat
         "#!/bin/sh\nprintf '%s' '{\"schema\":\"<version>\",\"backend\":\"Tools\"}' > \"$ZIRBANA_OUTDIR/document.json\"\n",
         "printf '%s' '[[[], \"backend.ts\", 3]] []' > \"$ZIRBANA_OUTDIR/written.json\"\n",
     )),
-    ExitCode::DataErr,
-    &["this engine refuses: backend: "],
+    ExitCode::Config,
+    &["definition `backend.ts`", "map of its records' sites"],
 )]
 fn runtime_on_path_exits_its_status_and_names_the_fault(#[case] file: &str, #[case] node: Option<&str>, #[case] status: ExitCode, #[case] named: &[&str]) -> io::Result<()> {
     let root = folder(&[(file, DOCUMENT)])?;
@@ -598,7 +606,7 @@ fn run_writing_app_files_records_its_root_and_gives_each_fixture_its_structure_f
 #[case::typescript_app_with_no_folder(NODE, &[], ExitCode::Ok, &[])]
 #[case::dotnet_app_with_no_project_file(DOTNET, &[("apps/api/.keep", "")], ExitCode::Ok, &[])]
 #[case::dotnet_app_of_an_fsharp_project(r#"{ dotnet: { project: "./apps/api/Api.fsproj" } }"#, &[("apps/api/Api.fsproj", r#"<Project Sdk="Microsoft.NET.Sdk" />"#)], ExitCode::Ok, &[])]
-#[case::python_app_with_no_project_file(PYTHON_APP, &[("apps/ingest/.keep", "")], ExitCode::DataErr, &["app `shop`", "apps/ingest/pyproject.toml"])]
+#[case::python_app_with_no_project_file(PYTHON_APP, &[("apps/ingest/.keep", "")], ExitCode::Ok, &[])]
 #[case::rust_library_named_backend(
     RUST,
     &[("apps/tiler/Cargo.toml", cargo!("\n[lib]\nname = \"backend\"\n")), ("apps/tiler/src/lib.rs", ""), MAIN],
@@ -616,7 +624,7 @@ fn run_writing_app_files_records_its_root_and_gives_each_fixture_its_structure_f
 #[case::rust_module_name_held_by_a_file(RUST, &[("apps/tiler/Cargo.toml", cargo!("")), MAIN, ("apps/tiler/src/backend", "")], ExitCode::DataErr, &["app `shop`", "its own module", "src/backend`"])]
 #[case::rust_binaries_and_none_named(RUST, &[("apps/tiler/Cargo.toml", cargo!("")), MAIN, IMPORT], ExitCode::DataErr, &["app `shop`", "no one binary, which `bin` must name"])]
 #[case::rust_bin_naming_no_binary(r#"{ rust: { folder: "./apps/tiler", bin: "tiles" } }"#, &[("apps/tiler/Cargo.toml", cargo!("")), MAIN], ExitCode::DataErr, &["app `shop`", "no binary `tiles`"])]
-#[case::rust_folder_with_no_manifest(RUST, &[MAIN], ExitCode::NoInput, &["apps/tiler/Cargo.toml"])]
+#[case::rust_folder_with_no_manifest(RUST, &[MAIN], ExitCode::Ok, &[])]
 fn app_file_refused_or_left_out_writes_nothing(#[case] source: &str, #[case] files: &[(&str, &str)], #[case] status: ExitCode, #[case] parts: &[&str]) -> io::Result<()> {
     let definition = app(source);
     let root = folder(&[files, &[("backend.ts", definition.as_str())]].concat())?;

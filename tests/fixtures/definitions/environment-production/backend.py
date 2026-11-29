@@ -49,6 +49,7 @@ studio = backend(
             settings=[set(portfolio, {"logLevel": "warn"})],
             containers=[search],
             daemons=[exporter],
+            window={"weekdays": ["sat", "sun"], "start": 22, "end": 4},
         )
     ],
 )

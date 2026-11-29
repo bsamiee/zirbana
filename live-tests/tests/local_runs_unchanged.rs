@@ -12,8 +12,9 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
 use tokio::time::Instant;
 use zirbana_drivers::docker::reached;
-use zirbana_drivers::supervisor::{On, observed_status};
+use zirbana_drivers::supervisor::{On, shown};
 use zirbana_planner::docker::endpoint;
+use zirbana_planner::folder;
 use zirbana_planner::supervisor::Status;
 use zirbana_types::{Os, Scope};
 
@@ -73,8 +74,8 @@ async fn a_plan_changes_nothing_and_a_second_apply_of_one_definition_changes_not
     let definition = format!(r#"export default {{ schema: "{VERSION}", backend: "{BACKEND}", local: {{ containers: [{container}], daemons: [{daemon}] }} }};"#);
     fs_err::tokio::write(root.path().join("backend.ts"), definition).await?;
     let path = home.0.path();
-    let timer = zirbana_planner::supervisor::tend(Scope::User, path);
-    let (socket, file) = (endpoint(Os::Macos, path), path.join(format!("Library/LaunchAgents/{DAEMON}.plist")));
+    let timer = zirbana_planner::supervisor::tend(folder::Home::User(path));
+    let (socket, file) = (endpoint(Os::Macos, folder::Home::User(path)), path.join(format!("Library/LaunchAgents/{DAEMON}.plist")));
     let run = async |arguments: &[&str]| {
         let began = Instant::now();
         let output = Command::new(engine.as_std_path()).args(arguments).current_dir(root.path()).env("HOME", path).stdin(Stdio::null()).output().await?;
@@ -85,7 +86,7 @@ async fn a_plan_changes_nothing_and_a_second_apply_of_one_definition_changes_not
     };
     let held = async || {
         let inspected = reached(&socket).map_err(io::Error::other)?.inspect_container(CONTAINER, None).await.map_err(io::Error::other)?;
-        let status = observed_status(On::Here(Os::Macos), Scope::User, DAEMON).await.map_err(io::Error::other)?;
+        let status = shown(On::Here(Os::Macos), Scope::User, DAEMON).await.map_err(io::Error::other)?.status;
         io::Result::Ok((inspected.id, inspected.state.and_then(|state| state.running), status))
     };
 

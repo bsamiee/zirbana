@@ -1,16 +1,17 @@
-#![feature(const_cmp, const_trait_impl, default_field_values, normalize_lexically)]
+#![feature(default_field_values, normalize_lexically)]
 
 use core::num::NonZero;
 use std::collections::BTreeMap;
 
-use nonempty_collections::{NESlice, NEVec};
+use nonempty_collections::{IntoNonEmptyIterator as _, NESlice, NEVec, NonEmptyIterator as _};
 use secrecy::{ExposeSecret as _, SecretSlice, SecretString};
-use zirbana_types::{Category, Command, Generated, MIGRATOR, MOVER, Name, Ready, Stop};
+use zirbana_types::{Category, Command, ENGINE_ROLE_SUFFIX, Generated, Name, Ready, Stop};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, derive_more::Display, strum::IntoStaticStr)]
 #[display(rename_all = "lowercase")]
+#[strum(serialize_all = "lowercase")]
 pub enum Member {
     Postgres,
     Valkey,
@@ -52,11 +53,39 @@ pub enum Property {
     Scopes,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
+#[display(rename_all = "kebab-case")]
+#[expect(clippy::enum_variant_names, reason = "OAuth's own client types, RFC 6749 2.1, each a client whose word ends in `client`")]
+pub enum Widening {
+    PublicClient,
+    ConfidentialClient,
+}
+
+impl Widening {
+    #[must_use]
+    pub const fn properties(self) -> &'static [Property] {
+        match self {
+            Self::PublicClient => &[Property::ClientId, Property::Callback],
+            Self::ConfidentialClient => &[Property::ClientId, Property::ClientSecret, Property::Callback, Property::Scopes],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Use {
+    Deployed,
+    Fixture,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach {
+    Direct,
+    Proxied,
+}
+
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
-const RUSTFS: &str = "ghcr.io/rustfs/rustfs:1.0.6@sha256:ee717072290bec9b11abfc0365f8310b00df1cd9b3639943edae47bdef05044a";
-
-const TRAEFIK: &str = "ghcr.io/traefik/traefik:v3.8.0@sha256:cd3078e07dfe0c551b1df6fca2697c52f35da0a18c7bd81da4d3b1f012405098";
+const RUSTFS: &str = "ghcr.io/rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c";
 
 const ZITADEL: &str = "ghcr.io/zitadel/zitadel:v4.20.6@sha256:169179455987c52d89c6c719bcd2871d6797e8a8df7c44396cd96d34eec56363";
 
@@ -68,6 +97,7 @@ pub struct Interface {
     pub limit: Option<usize> = None,
     pub dot: char = '_',
     pub endings: &'static [&'static str] = &[],
+    pub reach: Reach = Reach::Direct,
     pub properties: &'static [Property],
 }
 
@@ -81,6 +111,7 @@ pub enum Pin {
 pub struct Built {
     pub repositories: NESlice<'static, &'static str>,
     pub base: &'static str,
+    pub toolchain: &'static str,
     pub epoch: u64,
     pub platforms: &'static [(&'static str, Digests)],
     pub dockerfile: &'static str,
@@ -101,13 +132,40 @@ pub struct Machine<U = Unit> {
 pub struct Unit {
     pub name: Option<&'static str> = None,
     pub command: Command,
-    pub env: BTreeMap<&'static str, SecretString> = BTreeMap::new(),
+    pub env: BTreeMap<Generated, (&'static str, SecretString)> = BTreeMap::new(),
+    pub variables: &'static [(&'static str, &'static str)] = &[],
     pub user: Option<&'static str> = None,
     pub port: NonZero<u16>,
     pub volume: Option<&'static str> = None,
-    pub ready: Ready,
+    pub ready: Ready<NonZero<u16>>,
     pub stop: Stop,
     pub uploads: Vec<Upload> = Vec::new(),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MachineForm {
+    secrets: &'static [Generated],
+    volume: Option<&'static str>,
+    built: fn(&Name, Use, &BTreeMap<Generated, SecretString>) -> Machine,
+}
+
+impl MachineForm {
+    #[must_use]
+    pub const fn secrets(&self) -> &'static [Generated] { self.secrets }
+
+    #[must_use]
+    pub const fn volume(&self) -> Option<&'static str> { self.volume }
+
+    pub fn machine(&self, instance: &Name, serving: Use, secrets: &BTreeMap<Generated, SecretString>) -> Result<Machine, NEVec<Generated>> {
+        let missing = self.secrets.iter().filter(|word| !secrets.contains_key(word)).copied().collect();
+        NEVec::try_from_vec(missing).map_or(Ok(()), Err)?;
+        let Machine { units } = (self.built)(instance, serving, secrets);
+        let held = units.into_nonempty_iter().map(|unit| match serving {
+            Use::Deployed => unit,
+            Use::Fixture => Unit { volume: None, ..unit },
+        });
+        Ok(Machine { units: held.collect() })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -166,8 +224,8 @@ pub const fn interface(category: Category) -> Interface {
     const CACHE: &[Property] = &[Host, Port, User, Password, Prefix, Url, Tls];
     let relational = (Category::RelationalDatabase, Member::Postgres);
     match category {
-        Category::RelationalDatabase => Interface { instance: relational, limit: Some(MAX_IDENTIFIER_LENGTH - MIGRATOR.len().max(MOVER.len())), properties: DATABASE, .. },
-        Category::ObjectStorage => Interface { instance: (category, Member::Seaweedfs), limit: Some(63), dot: '-', endings: &["-s3alias"], properties: BUCKET },
+        Category::RelationalDatabase => Interface { instance: relational, limit: Some(MAX_IDENTIFIER_LENGTH - ENGINE_ROLE_SUFFIX), properties: DATABASE, .. },
+        Category::ObjectStorage => Interface { instance: (category, Member::Seaweedfs), limit: Some(63), dot: '-', endings: &["-s3alias"], reach: Reach::Proxied, properties: BUCKET },
         Category::Cache | Category::KeyValue => Interface { instance: (category, Member::Valkey), properties: CACHE, .. },
         Category::Queue => Interface { instance: relational, properties: &[Store, Url, Name, Tls], .. },
         Category::Stream => Interface { instance: relational, properties: &[Store, Url, Name, App, Tls], .. },
@@ -184,7 +242,7 @@ pub const fn ports(member: Member) -> &'static [NonZero<u16>] {
         Member::Valkey => &[valkey::PORT],
         Member::Seaweedfs => &[seaweedfs::PORT],
         Member::Rustfs => const { &[NonZero::new(9000).unwrap()] },
-        Member::Traefik => const { &[NonZero::new(80).unwrap(), NonZero::new(443).unwrap()] },
+        Member::Traefik => &[],
         Member::Zitadel => const { &[NonZero::new(8080).unwrap()] },
     }
 }
@@ -216,60 +274,71 @@ pub const fn pin(member: Member) -> Pin {
         Member::Valkey => const { published(valkey::PIN).unwrap() },
         Member::Seaweedfs => const { published(seaweedfs::PIN).unwrap() },
         Member::Rustfs => const { published(RUSTFS).unwrap() },
-        Member::Traefik => const { published(TRAEFIK).unwrap() },
+        Member::Traefik => const { published(traefik::PIN).unwrap() },
         Member::Zitadel => const { published(ZITADEL).unwrap() },
     }
 }
 
 #[must_use]
 pub const fn major(member: Member) -> NonZero<u16> {
-    const fn tagged(reference: &str) -> Option<NonZero<u16>> {
-        let (mut rest, mut major, mut leading) = (reference.as_bytes(), 0_u16, false);
-        while let [byte, after @ ..] = rest
-            && *byte != b'@'
-        {
-            (major, leading) = match (*byte, leading) {
-                (b':', _) => (0, true),
-                (b'v', true) if major == 0 => (0, true),
-                (b'0'..=b'9', true) => (major * 10 + (*byte - b'0') as u16, true),
-                (b'/', _) => (0, false),
-                _ => (major, false),
-            };
-            rest = after;
-        }
+    const fn majored(reference: &str) -> Option<NonZero<u16>> {
+        let [major, _, _] = tagged(reference);
         NonZero::new(major)
     }
     match member {
-        Member::Postgres => const { tagged(postgres::BUILT.repositories.first()).unwrap() },
-        Member::Valkey => const { tagged(valkey::PIN).unwrap() },
-        Member::Seaweedfs => const { tagged(seaweedfs::PIN).unwrap() },
-        Member::Rustfs => const { tagged(RUSTFS).unwrap() },
-        Member::Traefik => const { tagged(TRAEFIK).unwrap() },
-        Member::Zitadel => const { tagged(ZITADEL).unwrap() },
+        Member::Postgres => const { majored(postgres::BUILT.repositories.first()).unwrap() },
+        Member::Valkey => const { majored(valkey::PIN).unwrap() },
+        Member::Seaweedfs => const { majored(seaweedfs::PIN).unwrap() },
+        Member::Rustfs => const { majored(RUSTFS).unwrap() },
+        Member::Traefik => const { majored(traefik::PIN).unwrap() },
+        Member::Zitadel => const { majored(ZITADEL).unwrap() },
     }
 }
 
-const FORMS: [(Category, Member, &[Generated], fn(&Name, &BTreeMap<Generated, SecretString>) -> Option<Machine>); 4] = [
-    (Category::RelationalDatabase, Member::Postgres, &[Generated::Password], postgres::machine),
-    (Category::Cache, Member::Valkey, &[Generated::Password], valkey::cache),
-    (Category::KeyValue, Member::Valkey, &[Generated::Password], valkey::key_value),
-    (Category::ObjectStorage, Member::Seaweedfs, &[Generated::AccessKeyId, Generated::SecretAccessKey, Generated::KeyEncryptionKey], seaweedfs::machine),
-];
-
-#[must_use]
-pub fn instance(category: Category, member: Member) -> String {
-    match FORMS.iter().filter(|(_, by, ..)| *by == member).count() {
-        0 | 1 => member.to_string(),
-        _ => format!("{member}-{category}"),
+pub(crate) const fn tagged(reference: &str) -> [u16; 3] {
+    let (mut rest, mut version, mut part) = (reference.as_bytes(), [0_u16; 3], None);
+    while let [byte, after @ ..] = rest
+        && *byte != b'@'
+    {
+        let digit = (*byte).wrapping_sub(b'0') as u16;
+        (version, part) = match (*byte, part, version) {
+            (b':', _, _) => ([0; 3], Some(0)),
+            (b'v', Some(0), [0, 0, 0]) => (version, Some(0)),
+            (b'0'..=b'9', Some(0), [major, minor, patch]) => ([major * 10 + digit, minor, patch], part),
+            (b'0'..=b'9', Some(1), [major, minor, patch]) => ([major, minor * 10 + digit, patch], part),
+            (b'0'..=b'9', Some(2), [major, minor, patch]) => ([major, minor, patch * 10 + digit], part),
+            (b'.', Some(0), _) => (version, Some(1)),
+            (b'.', Some(1), _) => (version, Some(2)),
+            (b'/', _, _) => ([0; 3], None),
+            _ => (version, None),
+        };
+        rest = after;
     }
+    version
 }
 
 #[must_use]
-pub fn secrets(category: Category, member: Member) -> Option<&'static [Generated]> { FORMS.iter().find(|(served, by, ..)| (*served, *by) == (category, member)).map(|(_, _, secrets, _)| *secrets) }
+#[expect(clippy::expect_used, reason = "`main` and each category's kebab-case word are lowercase words joined by one `-`, all `Name` admits")]
+pub fn instance(category: Category) -> Name {
+    let word = match category {
+        Category::RelationalDatabase => "main".to_owned(),
+        Category::ObjectStorage | Category::Cache | Category::KeyValue | Category::Queue | Category::Stream | Category::Identity | Category::Mail | Category::ReverseProxy => category.to_string(),
+    };
+    Name::try_new(word).expect("a category's word")
+}
 
 #[must_use]
-pub fn machine(category: Category, member: Member, instance: &Name, secrets: &BTreeMap<Generated, SecretString>) -> Option<Machine> {
-    FORMS.iter().find(|(served, by, ..)| (*served, *by) == (category, member)).and_then(|(.., form)| form(instance, secrets))
+pub const fn form(category: Category, member: Member) -> Option<MachineForm> {
+    use Category::{Cache, Identity, KeyValue, Mail, ObjectStorage, Queue, RelationalDatabase, ReverseProxy, Stream};
+    use Member::{Postgres, Rustfs, Seaweedfs, Traefik, Valkey, Zitadel};
+    match (category, member) {
+        (RelationalDatabase, Postgres) => Some(MachineForm { secrets: postgres::SECRETS, volume: Some(postgres::VOLUME), built: postgres::machine }),
+        (Cache, Valkey) => Some(MachineForm { secrets: valkey::SECRETS, volume: Some(valkey::VOLUME), built: valkey::cache }),
+        (KeyValue, Valkey) => Some(MachineForm { secrets: valkey::SECRETS, volume: Some(valkey::VOLUME), built: valkey::key_value }),
+        (ObjectStorage, Seaweedfs) => Some(MachineForm { secrets: seaweedfs::SECRETS, volume: Some(seaweedfs::VOLUME), built: seaweedfs::machine }),
+        (ReverseProxy, Traefik) => Some(MachineForm { secrets: &[], volume: None, built: traefik::machine }),
+        (RelationalDatabase | ObjectStorage | Cache | KeyValue | Queue | Stream | Identity | Mail | ReverseProxy, Postgres | Valkey | Seaweedfs | Rustfs | Traefik | Zitadel) => None,
+    }
 }
 
 // --- [COMPOSITION] ---------------------------------------------------------------------
@@ -277,12 +346,15 @@ pub fn machine(category: Category, member: Member, instance: &Name, secrets: &BT
 mod bases;
 mod postgres;
 mod seaweedfs;
+mod traefik;
 mod valkey;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
 pub use bases::{
-    Base, Build, Closure, ClosureError, Crate, Dockerfile, Dotnet, Evaluation, Files, Images, Package, REPO, Roll, SOURCE, SOURCE_DATE_EPOCH, closure, dockerfile, folder, reading, rebuild,
+    Base, Build, Closure, ClosureError, Crate, Dockerfile, Dotnet, Evaluation, Files, Images, Input, Package, Pinned, REPO, Roll, SOURCE, SOURCE_DATE_EPOCH, closure, dockerfile, folder, reading,
+    rebuild,
 };
-pub use postgres::{EXTENSIONS, MAX_IDENTIFIER_LENGTH, Postgres, Structure, WORK, WORK_VERSION, creatable};
+pub use postgres::{Extension, LIMITS, MAX_IDENTIFIER_LENGTH, POOLER, Postgres, Structure, WORK, WORK_VERSION};
 pub use seaweedfs::REGION;
+pub use traefik::{BUCKETS, FRONTS};

@@ -5,10 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use nonempty_collections::{nebts, nev};
 use oci_spec::distribution::Reference;
 use rstest::rstest;
-use zirbana_document::{Binary, CommandLine, Container, ContainerLogs, Daemon, Docker, DockerStart, DocumentError, Limits, Local, Logs, Program};
-use zirbana_types::{Attempts, By, Field, Id, Keep, Kind, Lifetime, Name, Ready, Refusal, Restart, Rule, Scope, Signal, Size, Start, Stop, Subject, TcpProbe};
+use zirbana_document::{Binary, CommandLine, Container, Daemon, Docker, DockerStart, DocumentError, Limits, Local, Logs, Program};
+use zirbana_types::{Attempts, By, Field, Id, Keep, Kind, Lifetime, Name, Probe, Ready, Refusal, Restart, Rule, Scope, Signal, Size, Start, Stop, Subject};
 
-use crate::document::{assert_refusals, assert_refused_at, checked, decode, thing};
+use crate::document::{assert_refusals, assert_refused_at, checked, decode, directory, thing};
 
 fn with_local(fields: &str) -> String { format!(r#"{{"schema":"<version>","backend":"tools","local":{fields}}}"#) }
 
@@ -27,34 +27,34 @@ fn with_keep(keep: &str) -> String { with_local(&format!(r#"{{"daemons":[{{"id":
     || Ok(Local {
         docker: Docker { cpus: NonZero::new(2), memory: Some(Size(NonZero::<u64>::MAX)), start: Some(DockerStart::Login) },
         containers: vec![Container {
-            id: Id { name: Name::try_new("search")? },
+            id: Id::try_from(Name::try_new("search")?)?,
             image: Reference::with_tag("docker.io".to_owned(), "getmeili/meilisearch".to_owned(), "v1.13".to_owned()),
             command: Some(nev!["serve".to_owned(), "--port".to_owned(), "8080".to_owned()]),
-            env: BTreeMap::from([("MODE".to_owned(), "a".to_owned())]),
+            env: BTreeMap::from([("MODE".parse()?, "a".to_owned())]),
             lifetime: Lifetime::Ephemeral,
             keep: Keep {
                 start: Some(Start::Manual),
                 restart: Some(Restart::Never),
                 attempts: Attempts::Unlimited,
-                ready: Some(Ready::Tcp(TcpProbe { tcp: const { NonZero::new(8080).unwrap() }, within: "60s".parse()? })),
+                ready: Some(Ready::Probe { probe: Probe::Tcp(const { NonZero::new(8080).unwrap() }), within: "60s".parse()? }),
                 stop: Stop { signal: Some(Signal::Quit), within: "60s".parse()? },
             },
             port: NonZero::new(8080),
-            logs: ContainerLogs { max_size: Size(const { NonZero::new(20_000_000).unwrap() }), max_files: const { NonZero::new(3).unwrap() } },
+            logs: Logs { max_size: Size(const { NonZero::new(20_000_000).unwrap() }), max_files: const { NonZero::new(3).unwrap() } },
             on: (),
         }],
         daemons: vec![
             Daemon {
-                id: Id { name: Name::try_new("sync")? },
-                command: CommandLine { program: Program::Bare("sync".to_owned()), arguments: vec!["--watch".to_owned()] },
+                id: Id::try_from(Name::try_new("sync")?)?,
+                command: CommandLine { program: "sync".parse::<Program>()?, arguments: vec!["--watch".to_owned()] },
                 binary: Binary::File("./bin/sync".to_owned()),
                 scope: Some(Scope::System),
                 env: BTreeMap::from([("PATH".parse()?, "/opt/bin".to_owned()), ("_LOG9".parse()?, "x".to_owned())]),
-                cwd: Some("/srv/sync".parse()?),
+                cwd: directory("/srv/sync")?,
                 user: Some("_sync".parse()?),
                 limits: Limits { memory: Some(Size(const { NonZero::new(1 << 30).unwrap() })), cpus: NonZero::new(2), files: NonZero::new(4096) },
-                after: BTreeSet::from([Id { name: Name::try_new("net")? }]),
-                logs: Logs { max_size: Size(const { NonZero::new(70_000_000).unwrap() }) },
+                after: BTreeSet::from([Id::try_from(Name::try_new("net")?)?]),
+                logs: Logs { max_size: Size(const { NonZero::new(70_000_000).unwrap() }), .. },
                 keep: Keep {
                     start: Some(Start::Boot),
                     restart: Some(Restart::Always),
@@ -65,8 +65,8 @@ fn with_keep(keep: &str) -> String { with_local(&format!(r#"{{"daemons":[{{"id":
                 on: (),
             },
             Daemon {
-                id: Id { name: Name::try_new("net")? },
-                command: CommandLine { program: Program::Absolute("/usr/sbin/net".to_owned()), arguments: Vec::new() },
+                id: Id::try_from(Name::try_new("net")?)?,
+                command: CommandLine { program: "/usr/sbin/net".parse::<Program>()?, arguments: Vec::new() },
                 scope: None,
                 keep: Keep::default(),
                 on: (),
@@ -80,7 +80,7 @@ fn with_keep(keep: &str) -> String { with_local(&format!(r#"{{"daemons":[{{"id":
     || Ok(Local {
         docker: Docker { cpus: None, memory: None, start: None },
         containers: vec![Container {
-            id: Id { name: Name::try_new("search")? },
+            id: Id::try_from(Name::try_new("search")?)?,
             image: Reference::with_digest(
                 "docker.io".to_owned(),
                 "library/busybox".to_owned(),
@@ -91,12 +91,12 @@ fn with_keep(keep: &str) -> String { with_local(&format!(r#"{{"daemons":[{{"id":
             lifetime: Lifetime::Stable,
             keep: Keep { start: None, restart: None, attempts: Attempts::Unlimited, ready: None, stop: Stop { signal: None, within: "10s".parse()? } },
             port: None,
-            logs: ContainerLogs { max_size: Size(const { NonZero::new(50_000_000).unwrap() }), max_files: const { NonZero::new(5).unwrap() } },
+            logs: Logs { max_size: Size(const { NonZero::new(50_000_000).unwrap() }), max_files: const { NonZero::new(5).unwrap() } },
             on: (),
         }],
         daemons: vec![Daemon {
-            id: Id { name: Name::try_new("sync")? },
-            command: CommandLine { program: Program::Bare("sync".to_owned()), arguments: Vec::new() },
+            id: Id::try_from(Name::try_new("sync")?)?,
+            command: CommandLine { program: "sync".parse::<Program>()?, arguments: Vec::new() },
             binary: Binary::Present,
             scope: None,
             env: BTreeMap::new(),
@@ -104,7 +104,7 @@ fn with_keep(keep: &str) -> String { with_local(&format!(r#"{{"daemons":[{{"id":
             user: None,
             limits: Limits { memory: None, cpus: None, files: None },
             after: BTreeSet::new(),
-            logs: Logs { max_size: Size(const { NonZero::new(50_000_000).unwrap() }) },
+            logs: Logs { max_size: Size(const { NonZero::new(50_000_000).unwrap() }), .. },
             keep: Keep { start: None, restart: None, attempts: Attempts::Unlimited, ready: None, stop: Stop { signal: None, within: "10s".parse()? } },
             on: (),
         }],
@@ -174,7 +174,6 @@ fn local_decodes_each_field_as_written_and_each_left_out_as_its_default(#[case] 
 #[case::user_of_two_dots(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"user":".."}]}"#, "local.daemons[0].user")]
 #[case::limit_it_does_not_hold(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"limits":{"swap":"1GiB"}}]}"#, "local.daemons[0].limits.swap")]
 #[case::daemon_logs_by_a_name_of_no_field(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"logs":{"max":"70 MB"}}]}"#, "local.daemons[0].logs.max")]
-#[case::daemon_logs_with_a_count_of_files(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"logs":{"maxFiles":3}}]}"#, "local.daemons[0].logs.maxFiles")]
 fn refused_field_is_named_by_its_path(#[case] fields: &str, #[case] path: &str) { assert_refused_at(&with_local(fields), decode, path, "local"); }
 
 #[rstest]
@@ -241,13 +240,15 @@ fn program_a_supervisor_refuses_is_refused_as_written(#[case] text: String) {
 }
 
 #[rstest]
-#[case::name_of_255_bytes("a".repeat(255), Program::Bare)]
-#[case::name_with_a_space_a_percent_a_dollar_and_inner_marks("my sync%$x-y@z", Program::Bare)]
-#[case::name_holding_a_c1_control("sy\u{85}nc", Program::Bare)]
-#[case::path_of_1023_bytes(format!("/{0}/{0}/{0}/{1}", "a".repeat(255), "a".repeat(254)), Program::Absolute)]
-#[case::path_through_a_parent_to_a_name_after_a_dash("/opt/my app/../bin/-sync", Program::Absolute)]
-fn program_within_every_limit_decodes_to_its_form(#[case] text: String, #[case] form: fn(String) -> Program) {
-    assert_eq!(text.parse::<Program>(), Ok(form(text.clone())), "program {text:?}");
+#[case::name_of_255_bytes("a".repeat(255), |program: &Program| matches!(program, Program::Bare(_)))]
+#[case::name_with_a_space_a_percent_a_dollar_and_inner_marks("my sync%$x-y@z", |program: &Program| matches!(program, Program::Bare(_)))]
+#[case::name_holding_a_c1_control("sy\u{85}nc", |program: &Program| matches!(program, Program::Bare(_)))]
+#[case::path_of_1023_bytes(format!("/{0}/{0}/{0}/{1}", "a".repeat(255), "a".repeat(254)), |program: &Program| matches!(program, Program::Absolute(_)))]
+#[case::path_through_a_parent_to_a_name_after_a_dash("/opt/my app/../bin/-sync", |program: &Program| matches!(program, Program::Absolute(_)))]
+fn program_within_every_limit_decodes_to_its_form(#[case] text: String, #[case] form: fn(&Program) -> bool) -> Result<(), Refusal> {
+    let program = text.parse::<Program>()?;
+    assert_eq!((form(&program), program.as_ref()), (true, text.as_str()), "program {text:?}");
+    Ok(())
 }
 
 #[rstest]
@@ -269,12 +270,12 @@ fn stop_time_counts_whole_seconds_rounded_up(#[case] text: &str, #[case] want: i
                    {"id":"daemon:a","command":["a"],"after":["daemon:b"]},{"id":"daemon:b","command":["b"],"after":["daemon:a"]}]}"#,
     || Ok(vec![
         Refusal::Duplicate { subject: thing(Kind::Container, "scratch")?, by: nebts![Subject::Local] },
-        Refusal::Unhonored { subject: thing(Kind::Container, "scratch")?, field: Field::Restart, by: By::Ephemeral },
+        Refusal::Unhonored { subject: Box::new(thing(Kind::Container, "scratch")?), field: Field::Restart, by: By::Ephemeral, within: Box::new(Subject::Local) },
         Refusal::Duplicate { subject: thing(Kind::Daemon, "sync")?, by: nebts![Subject::Local] },
         Refusal::Unresolved { subject: thing(Kind::Daemon, "sync")?, names: thing(Kind::Daemon, "vpn")?, within: Box::new(Subject::Local) },
-        Refusal::Unhonored { subject: thing(Kind::Daemon, "exporter")?, field: Field::Program("exporter".to_owned()), by: By::Upload },
-        Refusal::Cycle { daemon: Id { name: Name::try_new("a")? } },
-        Refusal::Cycle { daemon: Id { name: Name::try_new("b")? } },
+        Refusal::Unhonored { subject: Box::new(thing(Kind::Daemon, "exporter")?), field: Field::Program("exporter".to_owned()), by: By::Upload, within: Box::new(Subject::Local) },
+        Refusal::Cycle { daemon: Id::try_from(Name::try_new("a")?)?, within: Box::new(Subject::Local) },
+        Refusal::Cycle { daemon: Id::try_from(Name::try_new("b")?)?, within: Box::new(Subject::Local) },
     ])
 )]
 #[case::each_rule_met_at_its_nearest(

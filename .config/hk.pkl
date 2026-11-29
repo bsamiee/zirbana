@@ -1,0 +1,28 @@
+amends "package://github.com/jdx/hk/releases/download/v2.14.0/hk@2.14.0#/Config.pkl"
+
+import "package://github.com/jdx/hk/releases/download/v2.14.0/hk@2.14.0#/Builtins.pkl"
+
+// --- [SETTINGS] -------------------------------------------------------------------------
+
+fail_fast = false
+
+// --- [STEPS] ----------------------------------------------------------------------------
+
+steps {
+  ["cargo-fmt"] = Builtins.cargo_fmt
+  ["tombi"] = Builtins.tombi
+  ["ruff"] {
+    glob = "packages/python/**/*.py"
+    check = new CommandSpec {
+      command = new Command { argv = List("uv", "run", "--locked", "--package", "zirbana", "ruff", "check", "--force-exclude", "{{files}}") }
+      effect = "read"
+    }
+  }
+  ["oxlint"] {
+    glob = "**/*.{js,mjs,cjs,ts,mts,cts}"
+    check = new CommandSpec {
+      command = new Command { argv = List("mise", "run", "--skip-deps", "gate:oxlint", "{{files}}") }
+      effect = "read"
+    }
+  }
+}

@@ -1,10 +1,12 @@
 use core::iter;
+use core::num::NonZero;
 use core::time::Duration;
 use std::collections::HashMap;
 
 use bollard_stubs::models::{ContainerCreateBody, HealthConfig, HostConfig};
+use nonempty_collections::{IntoNonEmptyIterator as _, NEVec, NonEmptyIterator as _, nev};
 use rstest::rstest;
-use zirbana_planner::docker::{Gate, Label};
+use zirbana_planner::docker::{Gate, Label, helper};
 use zirbana_types::Os;
 
 use crate::docker::{Failure, PIN, logs, search};
@@ -13,7 +15,7 @@ use crate::docker::{Failure, PIN, logs, search};
 
 // --- [FIXTURES]
 
-fn helper(seconds: &str, lasts: &str, probe: &[&str]) -> ContainerCreateBody {
+fn looped(seconds: &str, lasts: &str, probe: &[&str]) -> ContainerCreateBody {
     const LOOP: &str = "end=$(($(date +%s)+$0)); until \"$@\"; do code=$?; [ $(date +%s) -lt $end ] || exit $code; sleep 1; done";
     ContainerCreateBody {
         image: Some(PIN.to_owned()),
@@ -24,7 +26,9 @@ fn helper(seconds: &str, lasts: &str, probe: &[&str]) -> ContainerCreateBody {
     }
 }
 
-fn gate(Gate { within, helper }: Gate) -> (Duration, Option<ContainerCreateBody>) { (within.into(), helper) }
+fn gate(Gate { within, probe }: Gate) -> (Duration, Option<Vec<String>>) { (within.into(), probe.map(Vec::from)) }
+
+fn words(probe: &[&str]) -> Option<Vec<String>> { Some(probe.iter().copied().map(str::to_owned).collect()) }
 
 // --- [GATES]
 
@@ -45,40 +49,32 @@ fn exec_probe_is_a_health_check_whose_start_period_is_its_within_and_gates_on_it
 }
 
 #[rstest]
-#[case::within_left_out(r#","keep":{"ready":{"tcp":8080}}"#, Duration::from_secs(60), "60", "1m", "8080")]
-#[case::part_of_a_second_rounded_up(r#","keep":{"ready":{"tcp":7700,"within":"1500ms"}}"#, Duration::from_millis(1500), "2", "1s 500ms", "7700")]
-fn tcp_probe_gates_on_a_helper_looping_nc_on_its_port_for_its_within_in_whole_seconds_labelled_to_last_its_within(
-    #[case] fields: &str,
-    #[case] within: Duration,
-    #[case] seconds: &str,
-    #[case] lasts: &str,
-    #[case] port: &str,
-) -> Result<(), Failure> {
+#[case::within_left_out(r#","keep":{"ready":{"tcp":8080}}"#, Duration::from_secs(60), "8080")]
+#[case::part_of_a_second(r#","keep":{"ready":{"tcp":7700,"within":"1500ms"}}"#, Duration::from_millis(1500), "7700")]
+fn tcp_probe_gates_on_nc_at_its_port_for_its_within(#[case] fields: &str, #[case] within: Duration, #[case] port: &str) -> Result<(), Failure> {
     let wanted = search(fields, Os::Linux)?;
-    let probe = helper(seconds, lasts, &["nc", "-z", "-w", "1", "127.0.0.1", port]);
-    assert_eq!((wanted.body.healthcheck, wanted.gate.map(gate)), (None, Some((within, Some(probe)))), "fields: {fields}");
+    assert_eq!((wanted.body.healthcheck, wanted.gate.map(gate)), (None, Some((within, words(&["nc", "-z", "-w", "1", "127.0.0.1", port])))), "fields: {fields}");
     Ok(())
 }
 
 #[rstest]
-#[case::port_of_its_probe_over_its_container(r#","port":8080,"keep":{"ready":{"http":":9090/health"}}"#, Duration::from_secs(60), "60", "1m", "http://127.0.0.1:9090/health")]
-#[case::port_of_its_container(r#","port":8080,"keep":{"ready":{"http":"/health"}}"#, Duration::from_secs(60), "60", "1m", "http://127.0.0.1:8080/health")]
-#[case::query_and_a_microsecond_past_a_day(
-    r#","keep":{"ready":{"http":":7700/live?full=1","within":"1d 1us"}}"#,
-    Duration::new(86_400, 1_000),
-    "86401",
-    "24h 1µs",
-    "http://127.0.0.1:7700/live?full=1"
-)]
-fn http_probe_gates_on_a_helper_looping_curl_on_its_address_for_its_within_in_whole_seconds_labelled_to_last_its_within(
-    #[case] fields: &str,
-    #[case] within: Duration,
-    #[case] seconds: &str,
-    #[case] lasts: &str,
-    #[case] url: &str,
-) -> Result<(), Failure> {
+#[case::port_of_its_probe_over_its_container(r#","port":8080,"keep":{"ready":{"http":":9090/health"}}"#, Duration::from_secs(60), "http://127.0.0.1:9090/health")]
+#[case::port_of_its_container(r#","port":8080,"keep":{"ready":{"http":"/health"}}"#, Duration::from_secs(60), "http://127.0.0.1:8080/health")]
+#[case::query_and_a_microsecond_past_a_day(r#","keep":{"ready":{"http":":7700/live?full=1","within":"1d 1us"}}"#, Duration::new(86_400, 1_000), "http://127.0.0.1:7700/live?full=1")]
+fn http_probe_gates_on_curl_at_its_address_for_its_within(#[case] fields: &str, #[case] within: Duration, #[case] url: &str) -> Result<(), Failure> {
     let wanted = search(fields, Os::Linux)?;
-    let probe = helper(seconds, lasts, &["curl", "--globoff", "--fail", "--silent", "--output", "/dev/null", "--max-time", "1", url]);
-    assert_eq!((wanted.body.healthcheck, wanted.gate.map(gate)), (None, Some((within, Some(probe)))), "fields: {fields}");
+    let probe = words(&["curl", "--globoff", "--fail", "--silent", "--output", "/dev/null", "--max-time", "1", url]);
+    assert_eq!((wanted.body.healthcheck, wanted.gate.map(gate)), (None, Some((within, probe))), "fields: {fields}");
     Ok(())
+}
+
+#[rstest]
+#[case::part_of_a_second_rounded_up(Duration::from_millis(1500), "2")]
+#[case::one_nanosecond_past_whole_seconds(Duration::new(59, 1), "60")]
+#[case::whole_seconds(Duration::from_secs(7), "7")]
+fn helper_loops_its_probe_for_the_time_left_in_whole_seconds_and_is_labelled_to_last_its_gates_within(#[case] left: Duration, #[case] seconds: &str) {
+    let probe = nev!["nc", "-z", "-w", "1", "127.0.0.1", "8080"].into_nonempty_iter().map(str::to_owned).collect::<NEVec<_>>();
+    let within = zirbana_types::Duration::from_secs(const { NonZero::new(60).unwrap() });
+    let want = looped(seconds, "1m", &["nc", "-z", "-w", "1", "127.0.0.1", "8080"]);
+    assert_eq!(helper("zirbana.tools.local.search", within, &probe, left), want, "{left:?} left of a gate of 1 minute");
 }

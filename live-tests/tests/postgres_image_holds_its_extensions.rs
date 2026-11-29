@@ -1,4 +1,5 @@
 use core::iter;
+use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -12,12 +13,13 @@ use bollard::query_parameters::{LogsOptions, RemoveContainerOptions, RemoveImage
 use futures::TryStreamExt as _;
 use nonempty_collections::{IntoNonEmptyIterator as _, NonEmptyIterator as _};
 use secrecy::{ExposeSecret as _, SecretString};
+use strum::VariantArray as _;
 use tokio::process::Command;
 use tokio::time::{self, Instant};
-use zirbana_catalog::{EXTENSIONS, Machine, Member, Unit, machine};
+use zirbana_catalog::{Extension, Machine, Member, Unit, Use, form};
 use zirbana_drivers::docker::{changed, daemon, reached};
 use zirbana_planner::docker::{Change, Wanted, image};
-use zirbana_types::{Category, Generated, Name, Ready};
+use zirbana_types::{Category, Generated, Name, Probe, Ready};
 
 const PASSWORD: &str = "zirbana\"trial";
 
@@ -71,20 +73,20 @@ async fn served<T>(case: &str, fronted: bool, run: impl AsyncFnOnce(&Docker, &st
         let body = ContainerCreateBody {
             image: Some(wanted.name.clone()),
             cmd: Some(container.command.iter().cloned().collect()),
-            env: Some(container.env.iter().map(|(variable, value)| format!("{variable}={}", value.expose_secret())).collect()),
+            env: Some(container.env.values().map(|(variable, value)| format!("{variable}={}", value.expose_secret())).collect()),
             user: container.user.map(str::to_owned),
             host_config: Some(HostConfig { network_mode: Some(server.clone()), ..HostConfig::default() }),
             ..ContainerCreateBody::default()
         };
-        let made = Wanted { name: name.to_owned(), body, started: false, gate: None, routes: wanted.routes.clone(), uploads: container.uploads.clone() };
+        let made = Wanted { name: name.to_owned(), body, started: false, gate: None, image: wanted.clone(), uploads: container.uploads.clone() };
         Box::pin(changed(&docker, Change::Create(made))).await.map_err(|failures| io::Error::other(failures.into_nonempty_iter().reduce(|_, last| last)))?;
         docker.start_container(name, None).await
     };
-    let settled = async |ready: &Ready| -> Result<(), Error> {
+    let settled = async |ready: &Ready<NonZero<u16>>| -> Result<(), Error> {
         let (command, within) = match ready {
-            Ready::Exec(probe) => (probe.exec.iter().cloned().collect::<Vec<_>>(), Duration::from(probe.within)),
-            Ready::Tcp(probe) => (vec!["pg_isready".to_owned(), format!("--host={pooler}"), format!("--port={}", probe.tcp)], Duration::from(probe.within)),
-            Ready::Notify | Ready::Http(_) => return Err(io::Error::other("the catalog states a probe the image holds no program for").into()),
+            Ready::Probe { probe: Probe::Exec(exec), within } => (exec.iter().cloned().collect::<Vec<_>>(), Duration::from(*within)),
+            Ready::Probe { probe: Probe::Tcp(tcp), within } => (vec!["pg_isready".to_owned(), format!("--host={pooler}"), format!("--port={tcp}")], Duration::from(*within)),
+            Ready::Notify | Ready::Probe { probe: Probe::Http(_), within: _ } => return Err(io::Error::other("the catalog states a probe the image holds no program for").into()),
         };
         let deadline = Instant::now() + within;
         loop {
@@ -106,8 +108,9 @@ async fn served<T>(case: &str, fronted: bool, run: impl AsyncFnOnce(&Docker, &st
         Box::pin(changed(&docker, Change::Pull(wanted.clone()))).await.map_err(|failures| io::Error::other(failures.into_nonempty_iter().reduce(|_, last| last)))?;
         docker.create_network(NetworkCreateRequest { name: server.clone(), ..NetworkCreateRequest::default() }).await?;
         let secrets = BTreeMap::from([(Generated::Password, SecretString::from(PASSWORD))]);
-        let Machine { units } = machine(Category::RelationalDatabase, Member::Postgres, &instance, &secrets).ok_or_else(|| io::Error::other("the catalog gives PostgreSQL no machine form"))?;
-        let (database, pool) = (units.first(), units.get(1));
+        let member = form(Category::RelationalDatabase, Member::Postgres).ok_or_else(|| io::Error::other("the catalog gives PostgreSQL no machine form"))?;
+        let Machine { units: laid } = member.machine(&instance, Use::Deployed, &secrets).map_err(|missing| io::Error::other(format!("the form lacks {missing:?}")))?;
+        let (database, pool) = (laid.first(), laid.get(1));
         started(&server, database).await?;
         settled(&database.ready).await?;
         if let Some(pool) = pool.filter(|_| fronted) {
@@ -128,7 +131,7 @@ async fn served<T>(case: &str, fronted: bool, run: impl AsyncFnOnce(&Docker, &st
 #[tokio::test]
 async fn the_image_offers_the_extensions_the_catalog_lists() -> Result<(), Error> {
     let offered = served("offered", false, async |docker, server, _| psql(docker, server, "postgres", &["select distinct name from pg_available_extension_versions"]).await).await?;
-    let (offered, listed) = (offered.lines().collect::<BTreeSet<_>>(), EXTENSIONS.iter().copied().collect::<BTreeSet<_>>());
+    let (offered, listed) = (offered.lines().collect::<BTreeSet<_>>(), Extension::VARIANTS.iter().map(<&'static str>::from).collect::<BTreeSet<_>>());
     assert_eq!(
         (&offered - &listed, &listed - &offered),
         (BTreeSet::new(), BTreeSet::new()),
@@ -139,14 +142,14 @@ async fn the_image_offers_the_extensions_the_catalog_lists() -> Result<(), Error
 
 #[tokio::test]
 async fn every_listed_extension_is_created_in_one_database() -> Result<(), Error> {
-    let statements = EXTENSIONS.iter().map(|name| format!("create extension if not exists \"{name}\" cascade")).collect::<Vec<_>>();
+    let statements = Extension::VARIANTS.iter().map(|name| format!("create extension if not exists \"{name}\" cascade")).collect::<Vec<_>>();
     let created = served("created", false, async |docker, server, _| {
         psql(docker, server, "postgres", &["create database extensions"]).await?;
         psql(docker, server, "extensions", &statements.iter().map(String::as_str).collect::<Vec<_>>()).await?;
         psql(docker, server, "extensions", &["select extname from pg_extension"]).await
     })
     .await?;
-    assert_eq!(created.lines().collect::<BTreeSet<_>>(), EXTENSIONS.iter().copied().collect::<BTreeSet<_>>(), "one database holds every extension the catalog lists");
+    assert_eq!(created.lines().collect::<BTreeSet<_>>(), Extension::VARIANTS.iter().map(<&'static str>::from).collect::<BTreeSet<_>>(), "one database holds every extension the catalog lists");
     Ok(())
 }
 

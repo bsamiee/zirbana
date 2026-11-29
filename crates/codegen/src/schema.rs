@@ -69,7 +69,7 @@ impl<'description> TryFrom<Raw<'description>> for Node<'description> {
             title: _,
             shapes,
             dialect,
-            default,
+            default: _,
             format,
             pattern,
             minimum,
@@ -101,7 +101,7 @@ impl<'description> TryFrom<Raw<'description>> for Node<'description> {
         };
         let unkind = matches!(&role, Some(Role::Kind { word: kind, part: _ })
             if kind.is_empty() || kind.contains(|letter: char| !matches!(letter, 'a'..='z' | '0'..='9' | '.' | '_' | '-')));
-        let checks = [dialect, default, format, pattern, minimum, maximum, min_properties, unique_items, not];
+        let checks = [dialect, format, pattern, minimum, maximum, min_properties, unique_items, not];
         let stray = (!required.is_empty() && properties.is_none() && reference.is_none()) || shapes.is_some();
         let mut texts = iter::chain(word, words.iter().flatten().copied()).chain(properties.iter().flat_map(BTreeMap::keys).copied());
         if unkind || stray || texts.any(|text| text.contains(char::is_control)) {
@@ -200,6 +200,7 @@ struct Raw<'description> {
     shapes: Option<BTreeMap<&'description str, Node<'description>>>,
     #[serde(rename = "$schema")]
     dialect: Option<IgnoredAny>,
+    #[expect(dead_code, reason = "JSON Schema's `default` annotates a value and narrows no shape, so the reader takes it beside any shape and reads none of it")]
     default: Option<IgnoredAny>,
     format: Option<IgnoredAny>,
     pattern: Option<IgnoredAny>,

@@ -30,16 +30,16 @@ fn document(apps: &[String]) -> String { format!(r#"{{"schema":"<version>","back
 
 fn app(name: &str, needs: &str) -> String { format!(r#"{{"id":"app:{name}","source":{{"node":{{"folder":"./apps/{name}"}}}},"needs":{needs}}}"#) }
 
-fn private(app: &str, key: &str) -> Result<Owner, Refusal> { Ok(Owner::App { app: Id { name: Name::try_new(app)? }, key: Key::try_new(key)? }) }
+fn private(app: &str, key: &str) -> Result<Owner, Refusal> { Ok(Owner::App { app: Id::try_from(Name::try_new(app)?)?, key: Key::try_new(key)? }) }
 
-fn refused(owner: Owner, field: Field, by: By) -> Refusal { Refusal::Unhonored { subject: Subject::Owner(owner), field, by } }
+fn refused(owner: Owner, field: Field, by: By) -> Refusal { Refusal::Unhonored { subject: Box::new(Subject::Owner(owner)), field, by, within: Box::new(Subject::Local) } }
 
 fn planned(text: &str) -> Result<Result<Resources, NEVec<Refusal>>, Shape> { checked(text).map(|checked| checked.and_then(|document| resolved(&document, Os::Linux))) }
 
 fn kept(text: &str, spell: impl Fn(&Owner, Category) -> String) -> Result<Result<BTreeSet<(String, String)>, NEVec<Refusal>>, Shape> {
     planned(text).map(|planned| {
         planned.map(|Resources { containers: _, daemons: _, instances }| {
-            instances.iter().flat_map(|Instance { category, shares, placed }| shares.iter().map(|share| (instance(*category, *placed), spell(&share.owner, *category)))).collect()
+            instances.iter().flat_map(|Instance { category, shares, placed: _ }| shares.iter().map(|share| (instance(*category).to_string(), spell(&share.owner, *category)))).collect()
         })
     })
 }
@@ -84,13 +84,13 @@ proptest! {
 #[test]
 fn full_fixture_names_each_instance_and_spells_each_share_inside_it() -> Result<(), Shape> {
     let want = pairs([
-        ("postgres", "photo-desk_maindb"),
-        ("postgres", "ingest2_db"),
-        ("seaweedfs", "photo-desk-files"),
-        ("seaweedfs", "ingest2-thumbs"),
-        ("valkey-cache", "photo-desk_sessioncache"),
-        ("valkey-key-value", "photo-desk_loginstate"),
-        ("postgres", "photo-desk_orderevents"),
+        ("main", "photo-desk_maindb"),
+        ("main", "ingest2_db"),
+        ("object-storage", "photo-desk-files"),
+        ("object-storage", "ingest2-thumbs"),
+        ("cache", "photo-desk_sessioncache"),
+        ("key-value", "photo-desk_loginstate"),
+        ("main", "photo-desk_orderevents"),
     ]);
     assert_eq!(kept(include_str!("../fixtures/definitions/spellings-full/document.json"), spelled)?, Ok(want), "each share of the full fixture, in the member that holds it");
     Ok(())
@@ -109,12 +109,12 @@ proptest! {
         need in select(&[Need::Bucket, Need::Queue, Need::Database, Need::Cache, Need::Kv, Need::Stream][..]),
     ) {
         let (needs, member) = match need {
-            Need::Bucket => (format!(r#"{{"{key}":{{"bucket":{{}}}}}}"#), "seaweedfs"),
-            Need::Queue => (format!(r#"{{"{key}":"queue"}}"#), "postgres"),
-            Need::Database => (format!(r#"{{"{key}":{{"postgres":{{}}}}}}"#), "postgres"),
-            Need::Cache => (format!(r#"{{"{key}":"cache"}}"#), "valkey-cache"),
-            Need::Kv => (format!(r#"{{"{key}":"kv"}}"#), "valkey-key-value"),
-            Need::Stream => (format!(r#"{{"{key}":{{"stream":{{}}}}}}"#), "postgres"),
+            Need::Bucket => (format!(r#"{{"{key}":{{"bucket":{{}}}}}}"#), "object-storage"),
+            Need::Queue => (format!(r#"{{"{key}":"queue"}}"#), "main"),
+            Need::Database => (format!(r#"{{"{key}":{{"postgres":{{}}}}}}"#), "main"),
+            Need::Cache => (format!(r#"{{"{key}":"cache"}}"#), "cache"),
+            Need::Kv => (format!(r#"{{"{key}":"kv"}}"#), "key-value"),
+            Need::Stream => (format!(r#"{{"{key}":{{"stream":{{}}}}}}"#), "main"),
         };
         let owner = private(&name, &key)?;
         let refusing = matches!(need, Need::Bucket) && format!("{name}-{key}").to_ascii_lowercase().ends_with("-s3alias");
@@ -124,17 +124,12 @@ proptest! {
 }
 
 #[test]
-fn every_spelling_extension_and_limit_refusal_is_reported_at_once() -> Result<(), Refusal> {
+fn every_spelling_and_limit_refusal_is_reported_at_once() -> Result<(), Refusal> {
     let long = "d".repeat(51);
-    let lab = app("lab", r#"{"s3alias":{"bucket":{}},"jobs":"queue","db":{"postgres":{"extensions":["pg_cron","vector"]}},"cache":"cache"}"#);
-    let resize = app("resize", &format!(r#"{{"inbox":{{"receive":{{"queue":{{"queue":{{"name":"uploads"}}}}}}}},"{long}":{{"postgres":{{"extensions":["postgis-3"]}}}}}}"#));
+    let lab = app("lab", r#"{"s3alias":{"bucket":{}},"jobs":"queue","db":{"postgres":{"extensions":["vector"]}},"cache":"cache"}"#);
+    let resize = app("resize", &format!(r#"{{"inbox":{{"receive":{{"queue":{{"queue":{{"name":"uploads"}}}}}}}},"{long}":{{"postgres":{{}}}}}}"#));
     let ingest = app("ingest", r#"{"uploads":{"queue":{"name":"uploads"}}}"#);
-    let want = [
-        refused(private("lab", "s3alias")?, Field::Name, By::Spelling),
-        refused(private("lab", "db")?, Field::Entry(Box::new(("extensions", "pg_cron".to_owned()))), By::Member("postgres")),
-        refused(private("resize", &long)?, Field::Name, By::Limit(57)),
-        refused(private("resize", &long)?, Field::Entry(Box::new(("extensions", "postgis-3".to_owned()))), By::Member("postgres")),
-    ];
-    assert_refusals(&document(&[lab, resize, ingest]), planned, &want, "a bucket's spelling, an extension the image lacks, and a database past 57, at once");
+    let want = [refused(private("lab", "s3alias")?, Field::Name, By::Spelling), refused(private("resize", &long)?, Field::Name, By::Limit(57))];
+    assert_refusals(&document(&[lab, resize, ingest]), planned, &want, "a bucket's spelling and a database past 57, at once");
     Ok(())
 }

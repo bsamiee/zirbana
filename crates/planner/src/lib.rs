@@ -7,6 +7,7 @@ mod error;
 pub mod folder;
 pub mod machine;
 pub mod plan;
+pub mod proxy;
 pub mod session;
 pub mod share;
 pub mod supervisor;

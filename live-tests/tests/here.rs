@@ -24,10 +24,10 @@ use zirbana_document::Docker;
 use zirbana_drivers::docker::access::accessed;
 use zirbana_drivers::docker::guest::{carried, observed};
 use zirbana_drivers::docker::reached;
-use zirbana_drivers::{DriverError, locked};
+use zirbana_drivers::{At, DriverError, locked};
 use zirbana_planner::docker::guest::{Guest, LISTED, file, steps};
-use zirbana_planner::folder::{Own, kept};
-use zirbana_types::{Scope, Size};
+use zirbana_planner::folder::{Home, Own, kept};
+use zirbana_types::Size;
 
 mod answered;
 mod unmanaged;
@@ -138,7 +138,7 @@ async fn a_daemon_that_never_answers_ends_at_the_limit() -> Result<(), Error> {
 async fn a_socket_with_no_daemon_names_the_command_that_starts_docker() -> io::Result<()> {
     let folder = TempDir::new()?;
     drop(UnixListener::bind(folder.path().join("docker.sock"))?);
-    let reached = accessed(folder.path(), &folder.path().join("docker.sock"), ["apply"]).await;
+    let reached = accessed(folder.path(), &folder.path().join("docker.sock")).await;
     assert_matches!(
         reached,
         Err(DriverError::Stopped { socket }) if socket == folder.path().join("docker.sock"),
@@ -160,9 +160,9 @@ fn stood_in(home: &Path, script: &str) -> io::Result<PathBuf> {
 async fn a_second_command_waits_on_the_first_ones_lock_and_wakes_at_its_release() -> Result<(), Box<dyn core::error::Error>> {
     const HELD: Duration = Duration::from_millis(300);
     let folder = TempDir::new_in("/tmp")?;
-    let lock = kept(Scope::User, folder.path(), Own::GuestLock);
-    let (first, place) = (locked(lock.clone()).await?, lock);
-    let waiting = tokio::spawn(async move { locked(place).await });
+    let lock = kept(Home::User(folder.path()), Own::GuestLock);
+    let (first, place) = (locked(lock.clone(), fs_err::File::lock).await?, lock);
+    let waiting = tokio::spawn(async move { locked(place, fs_err::File::lock).await });
     time::sleep(HELD).await;
     let waited = !waiting.is_finished();
     drop(first);
@@ -223,7 +223,7 @@ async fn a_listing_that_ends_other_than_0_is_refused() -> Result<(), Box<dyn cor
     let line = format!("{} {}", folder.join("bin/limactl").display(), LISTED.join(" "));
     assert_matches!(
         observation,
-        Err(DriverError::Ended { command, status }) if command == line && status.code() == Some(1),
+        Err(DriverError::Exited { at: At::Here, command, status: 1, said }) if command == line && said.is_empty(),
         "Lima lists a made guest running or stopped, so another exit is Lima's own failure"
     );
     Ok(())
@@ -264,7 +264,7 @@ async fn a_refused_step_ends_the_rest(#[case] needed: Guest, #[case] bytes: usiz
     let line = format!("{} {spoken}", folder.join("bin/limactl").display());
     assert_matches!(
         outcome,
-        Err(DriverError::Ended { command, status }) if command == line && status.code() == Some(3),
+        Err(DriverError::Exited { at: At::Here, command, status: 3, said }) if command == line && said.is_empty(),
         "{needed:?}: the refused step's own exit, its line quoted as a shell reads it, where Lima closed its input before a file past the pipe's buffer was written"
     );
     assert_eq!(fs_err::tokio::read_to_string(&seen).await?, format!("{first}\n"), "{needed:?}: no step after the refused one");

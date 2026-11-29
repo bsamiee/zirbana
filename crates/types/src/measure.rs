@@ -2,15 +2,15 @@ use core::num::NonZero;
 use core::str::FromStr;
 
 use bytesize::ByteSize;
-use jiff::{SignedDuration, Span, SpanRelativeTo};
+use jiff::{RoundMode, SignedDuration, SignedDurationRound, Span, SpanRelativeTo, Unit};
 use schemars::JsonSchema;
-use serde_with::DeserializeFromStr;
+use serde_with::{DeserializeFromStr, SerializeDisplay};
 
 use crate::{Refusal, Rule};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, DeserializeFromStr, JsonSchema, derive_more::AsRef, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::AsRef, derive_more::Display)]
 #[schemars(description = "A span of time above zero in whole microseconds, as jiff reads text: its friendly form (`'2d'`, `'30s'`, \
     `'1h 30m'`) or ISO 8601 (`'PT30S'`).\n\nA day counts 24 hours, so `'2d'` and `'48h'` are one length, a month or a year, whose length no count \
     of days fixes, is refused, and so is a part of a microsecond, which PostgreSQL's `interval` and systemd's times cannot hold.")]
@@ -23,7 +23,8 @@ impl Duration {
     pub const fn from_secs(count: NonZero<u32>) -> Self { Self(SignedDuration::from_secs(count.get() as i64)) }
 
     #[must_use]
-    pub fn seconds(self) -> i64 { self.0.as_secs() + i64::from(self.0.subsec_nanos() > 0) }
+    #[expect(clippy::expect_used, reason = "A duration jiff read from a span lies far inside the seconds an `i64` counts, so its ceiling stays in range")]
+    pub fn seconds(self) -> i64 { self.0.round(SignedDurationRound::new().smallest(Unit::Second).mode(RoundMode::Ceil)).expect("a span's whole seconds").as_secs() }
 }
 
 impl FromStr for Duration {
@@ -36,9 +37,10 @@ impl From<Duration> for core::time::Duration {
     fn from(value: Duration) -> Self { value.0.unsigned_abs() }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, DeserializeFromStr, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]
 #[schemars(description = "A time of whole days above zero, read as a duration is and counted in days, as `expire` of a bucket holds it.")]
 #[schemars(with = "String")]
+#[display("{_0}d")]
 pub struct Days(pub NonZero<u64>);
 
 impl FromStr for Days {

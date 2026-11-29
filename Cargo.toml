@@ -71,6 +71,7 @@ nutype = { version = "0.8.0", default-features = false, features = ["derive_unch
 itertools = { version = "0.15.0", default-features = false }  # Iterator members std lacks: an iterator written with a separator, and results split into their successes and failures
 
 nonempty-collections = { version = "1.4.0", default-features = false }  # Lists that hold at least one item: an argument list, and the refusals of one document
+petgraph = { version = "0.8.3", default-features = false }  # Strongly connected parts of the daemon graph, a cycle each in one walk
 validated = { version = "1.0.0", default-features = false }  # Results of independent steps joined with every failure kept, as each lookup and observation of a share procedure
 
 # --- [TIME_AND_SIZE]
@@ -100,6 +101,7 @@ bollard = { version = "=0.21.1", default-features = false }  # Docker Engine API
 bollard-stubs = { version = "=1.53.1-rc.29.3.1", default-features = false }  # Docker's request and inspect models, at the release `bollard` pins, which the planner fills and reads with no client
 http-auth = { version = "0.1.10", default-features = false, features = ["basic-scheme"] }  # Challenges of a registry's `WWW-Authenticate` parsed into their scheme, realm, service, and scope, and a host's credential written as Basic
 oci-spec = { version = "0.10.0", default-features = false, features = ["distribution", "image"] }  # An image reference parsed into registry, repository, and tag or digest, and a pushed manifest decoded, as the OCI specifications state them
+regex-syntax = { version = "0.8.12", default-features = false }  # Docker's `name` filters, a Go regular expression, built from an object's literal prefix
 
 # --- [BUILDKIT]
 
@@ -120,7 +122,7 @@ redis = { version = "2.0.0-rc.4", default-features = false, features = ["acl", "
 # --- [POSTGRESQL]
 
 jiff-sqlx = { version = "1.0.0", default-features = false, features = ["postgres"] }  # `timestamptz` as jiff's `Timestamp` in a worker's leases and slots
-sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio"] }  # PostgreSQL sessions of a share procedure at a part's loopback ports, each statement written by the server's `format`
+sqlx = { version = "0.9.1", default-features = false, features = ["derive", "postgres", "runtime-tokio"] }  # PostgreSQL sessions of a share procedure at a part's loopback ports, each statement written by the server's `format`
 
 # --- [HTTP]
 
@@ -162,6 +164,7 @@ toml = { version = "1.2.3", default-features = false, features = ["parse", "serd
 # --- [HASH]
 
 hex = { version = "0.4.3", default-features = false, features = ["alloc"] }  # Lowercase hex text of a config hash
+hex-literal = { version = "1.1.0", default-features = false }  # Pinned SHA-256 digests written as hex and checked at build into bytes
 hmac-sha256 = { version = "1.1.15", default-features = false }  # SHA-256 of those bytes with no dependency, where `sha2`'s `crypto-common` takes the `getrandom` feature `russh`'s curves turn on
 serde_jcs = { version = "0.4.0", default-features = false }  # RFC 8785 bytes of a create body, refusing an integer a double changes
 
@@ -199,8 +202,9 @@ proptest = { version = "1.12.0", default-features = false, features = ["std"] } 
 rstest = { version = "0.29.0", default-features = false }  # Cases of one behavior as rows, each a test of its own
 tempfile = { version = "3.27.0", default-features = false }  # Temporary folders, removed when dropped: a test's, and the folder each definition run writes its document into
 
-# --- [PATCHES] --------------------------------------------------------------------------
-# `sqlx` at the commit that holds one `hashbrown` and builds on every target, until the first release past 0.9.1, before a first publish.
+# --- [LINTS] ----------------------------------------------------------------------------
+
+# --- [CARGO]
 
 [workspace.lints.cargo]
 default = { level = "deny", priority = -1 }  # Correctness, suspicious, and style lints Cargo warns on by default, an unused `[workspace.dependencies]` row among them, every finding fails check
@@ -208,7 +212,7 @@ non_kebab_case_features = "deny"  # Feature names off kebab case, one spelling b
 non_kebab_case_packages = "deny"  # Package names off kebab case, package and installed binary share one spelling
 pedantic = { level = "deny", priority = -1 }  # Binary names off kebab case and `readme` keys restating inferred file, each fact is stated once
 
-# --- [RUSTDOC]
+# --- [GROUPS]
 
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }  # Default style, complexity, performance, suspicious, and correctness groups, every finding fails `check`
@@ -245,7 +249,6 @@ use_debug = "deny"  # `{:?}` in format strings, text people read renders through
 allow_attributes = "deny"  # `#[allow]` on lints, `#[expect]` reports once the suppressed lint stops firing
 allow_attributes_without_reason = "deny"  # `#[expect]` and `#[allow]` without `reason`, each suppression names the fact excusing it
 cfg_not_test = "deny"  # `#[cfg(not(test))]` code, tests run what product runs
-deprecated_attributes_without_note = "deny"  # `#[deprecated]` without `note`, each deprecation names its replacement
 redundant_test_prefix = "deny"  # `test_` prefixes on `#[test]` functions, each fact is stated once
 
 # --- [RESULTS]
@@ -259,6 +262,7 @@ unused_result_ok = "deny"  # `.ok()` calls discarding `Result`, control flow mat
 # --- [EXPRESSIONS]
 
 deref_by_slicing = "deny"  # `&v[..]` full-range slices, deref is the direct form
+filetype_is_file = "deny"  # `FileType::is_file`, false for a symlink, socket, or device, `!is_dir()` states a readable entry
 if_then_some_else_none = "deny"  # `if` choosing `Some` or `None`, `bool::then` states it as one expression
 iter_over_hash_type = "deny"  # `for` loops over `HashMap` or `HashSet`, result order stays deterministic
 map_with_unused_argument_over_ranges = "deny"  # `(0..n).map(|_| x)`, `repeat_n` states count directly
@@ -271,6 +275,7 @@ verbose_file_reads = "deny"  # `File::open` then `read_to_end` or `read_to_strin
 # --- [PATTERNS]
 
 ref_patterns = "deny"  # `ref` bindings, matching on borrowed scrutinee is the direct form
+rest_pattern_accessible_field = "deny"  # `..` over fields the pattern can name, each field a struct change adds reaches the pattern
 unnecessary_rest_pattern = "deny"  # `..` capturing no field, patterns state exactly fields they bind
 
 # --- [NUMERICS]
@@ -356,7 +361,7 @@ significant_drop_tightening = "allow"  # Demands `drop` of lock guards before sc
 too_many_lines = "allow"  # Caps functions at 100 lines, data dependency decides composition in place of line count
 type_complexity = "allow"  # Scores nested generic types and asks for an alias or struct naming one instantiation, a signature states its type in place
 
-# --- [CARGO]
+# --- [RUST]
 
 [workspace.lints.rust]
 ambiguous_negative_literals = "deny"  # `-1.abs()` negating method result in place of literal
@@ -383,7 +388,7 @@ unused_macro_rules = "deny"  # `macro_rules!` rules nothing invokes, removals de
 unused_qualifications = "deny"  # Qualified paths to names in scope, code calls owning APIs directly
 warnings = { level = "deny", priority = -1 }  # Every lint rustc reports at warn by default, no finding passes as a warning
 
-# --- [GROUPS]
+# --- [RUSTDOC]
 
 [workspace.lints.rustdoc]
 all = { level = "deny", priority = -1 }  # Broken and private intra-doc links, invalid code blocks, HTML, and URLs, every rustdoc finding fails `cargo doc`
@@ -392,7 +397,7 @@ missing_crate_level_docs = "allow"  # Asks for `//!` docs atop every crate, name
 # --- [DYLINT]
 
 [workspace.metadata.dylint]
-libraries = [{ git = "https://github.com/bsamiee/Rasm", rev = "804eb3ecb3251669e0792daef3d76d6eca4a9969", pattern = "tools/dylint" }]
+libraries = [{ git = "https://github.com/bsamiee/Rasm", rev = "1d50a48ff990bffcd67bc611dbf6e77405648206", pattern = "tools/dylint" }]
 
 # --- [PROFILES] -------------------------------------------------------------------------
 
@@ -411,11 +416,10 @@ codegen-units = 1
 inherits = "release"
 panic = "abort"
 
+# --- [PATCHES] --------------------------------------------------------------------------
+# `sqlx` at the commit that holds one `hashbrown` and builds on every target, until the first release past 0.9.1, before a first publish.
+
 [patch.crates-io]
 sqlx = { git = "https://github.com/launchbadge/sqlx", rev = "c7f014b897" }
 sqlx-core = { git = "https://github.com/launchbadge/sqlx", rev = "c7f014b897" }
 sqlx-postgres = { git = "https://github.com/launchbadge/sqlx", rev = "c7f014b897" }
-
-# --- [LINTS] ----------------------------------------------------------------------------
-
-# --- [RUST]

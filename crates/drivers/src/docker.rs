@@ -1,10 +1,10 @@
 use core::iter;
-use core::net::{AddrParseError, IpAddr, Ipv4Addr};
-use core::num::{NonZero, ParseIntError};
+use core::num::NonZero;
 use core::time::Duration;
 use std::collections::HashMap;
 use std::error::Report;
-use std::io;
+use std::ffi::OsStr;
+use std::io::{self, ErrorKind, Read as _};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -12,16 +12,16 @@ use base64::Engine as _;
 use base64::prelude::{BASE64_STANDARD, BASE64_URL_SAFE};
 use bollard::auth::DockerCredentials;
 use bollard::errors::Error;
-use bollard::models::{
-    ContainerCreateResponse, ContainerInspectResponse, ContainerSummary, ImageInspect, Network, NetworkCreateRequest, NetworkCreateResponse, SystemInfo, SystemVersion, Volume, VolumeCreateRequest,
-    VolumeListResponse,
-};
+use bollard::exec::{CreateExecResults, StartExecResults};
+use bollard::models::{ContainerCreateResponse, ContainerInspectResponse, ContainerSummary, ExecConfig, NetworkCreateResponse, Volume, VolumeCreateRequest, VolumeListResponse};
 use bollard::query_parameters::{
-    CreateContainerOptions, CreateImageOptions, ListContainersOptions, ListNetworksOptions, ListVolumesOptions, RemoveContainerOptions, RenameContainerOptions, UploadToContainerOptions,
-    WaitContainerOptions,
+    CreateContainerOptions, CreateImageOptions, DownloadFromContainerOptions, ListContainersOptions, ListNetworksOptions, ListVolumesOptions, RemoveContainerOptions, RenameContainerOptions,
+    UploadToContainerOptions, WaitContainerOptions,
 };
 use bollard::{API_DEFAULT_VERSION, BollardRequest, body_full};
+use futures::channel::oneshot::{self, Canceled};
 use futures::{StreamExt as _, TryStreamExt as _, future, stream};
+use hmac_sha256::Hash;
 use hyper::client::conn::http1;
 use hyper::header::{HOST, HeaderValue};
 use hyper::http::uri::PathAndQuery;
@@ -29,19 +29,21 @@ use hyper::{Request, Uri};
 use hyper_util::rt::TokioIo;
 use itertools::Itertools as _;
 use nonempty_collections::{NEVec, nev};
+use oci_spec::image::{Digest, Platform, Sha256Digest};
 use secrecy::ExposeSecret as _;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixStream;
 use tokio_util::either::Either;
 use validated::Validated;
-use zirbana_catalog::{SOURCE_DATE_EPOCH, Upload};
-use zirbana_planner::docker::{Change, Daemon, Gateway, Image, Route, Signer, Store, Wanted, network, project};
-use zirbana_types::Name;
+use zirbana_catalog::{Built, SOURCE_DATE_EPOCH, Upload};
+use zirbana_planner::docker::{Change, Daemon, Gateway, Image, Observed, Project, Route, Signer, Wanted, carries, endpoint, network};
+use zirbana_planner::folder::Home;
+use zirbana_types::Os;
 
 use self::probe::ready;
 use self::solve::solved;
-use crate::DriverError;
 use crate::ssh::{self, Machine};
+use crate::{At, DriverError};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -52,6 +54,7 @@ const HOST_NAME: &str = "api.moby.localhost";
 #[derive(Debug, Clone)]
 enum Reach {
     Socket(Arc<Path>),
+    Guest(Arc<Path>),
     Machine(Machine),
 }
 
@@ -75,10 +78,29 @@ pub fn reached(socket: &Path) -> Result<Docker, DriverError> { transported(Reach
 
 pub fn dialed(machine: &Machine) -> Result<Docker, DriverError> { transported(Reach::Machine(machine.clone())) }
 
-async fn opened(reach: &Reach) -> Result<impl AsyncRead + AsyncWrite + Unpin + Send + use<>, DriverError> {
+pub async fn local(os: Os, home: Home<'_>) -> Result<Option<Docker>, DriverError> {
+    let socket = Arc::<Path>::from(endpoint(os, home));
+    let reach = match os {
+        Os::Macos => Reach::Guest(Arc::clone(&socket)),
+        Os::Linux => Reach::Socket(Arc::clone(&socket)),
+    };
+    match UnixStream::connect(&socket).await {
+        Ok(_) => Ok(Some(transported(reach)?)),
+        Err(stopped) if matches!(stopped.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => Ok(None),
+        Err(source) => Err(DriverError::Unreached { socket: socket.to_path_buf(), source }),
+    }
+}
+
+async fn opened(reach: &Reach) -> Result<(impl AsyncRead + AsyncWrite + Unpin + Send + use<>, Option<oneshot::Receiver<DriverError>>), DriverError> {
     match reach {
-        Reach::Socket(socket) => UnixStream::connect(socket).await.map(Either::Left).map_err(|source| DriverError::Unreached { socket: socket.to_path_buf(), source }),
-        Reach::Machine(machine) => Ok(Either::Right(ssh::dial_stdio(machine).await?)),
+        Reach::Socket(socket) | Reach::Guest(socket) => {
+            let stream = UnixStream::connect(socket).await.map_err(|source| DriverError::Unreached { socket: socket.to_path_buf(), source })?;
+            Ok((Either::Left(stream), None))
+        }
+        Reach::Machine(machine) => {
+            let (stream, ended) = ssh::dial_stdio(machine).await?;
+            Ok((Either::Right(stream), Some(ended)))
+        }
     }
 }
 
@@ -95,10 +117,23 @@ fn transported(reach: Reach) -> Result<Docker, DriverError> {
                 let encoded = BASE64_URL_SAFE.encode(BASE64_STANDARD.decode(sent.as_bytes())?);
                 head.headers.insert(AUTH, HeaderValue::try_from(encoded).map_err(http::Error::from)?);
             }
-            let (mut sender, connection) = http1::handshake(TokioIo::new(opened(&dialed).await.map_err(io::Error::other)?)).await?;
-            #[cfg_attr(dylint_lib = "rasm_lints", expect(detached_task, reason = "It ends once its sender and the body bollard reads both drop, and hyper hands its failure to that request or body"))]
-            tokio::spawn(connection.with_upgrades());
-            Ok(sender.send_request(Request::from_parts(head, body)).await?)
+            let (stream, mut ended) = opened(&dialed).await.map_err(io::Error::other)?;
+            let sent = async {
+                let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
+                #[cfg_attr(
+                    dylint_lib = "rasm_lints",
+                    expect(detached_task, reason = "It ends once its sender and the body bollard reads both drop, and hyper hands its failure to that request or body")
+                )]
+                tokio::spawn(connection.with_upgrades());
+                sender.send_request(Request::from_parts(head, body)).await
+            };
+            let sent = sent.await;
+            let stated = ended.as_mut().map(oneshot::Receiver::try_recv);
+            match (sent, stated) {
+                (Ok(answer), _) => Ok(answer),
+                (Err(hyper::Error { .. }), Some(Ok(Some(failed)))) => Err(Error::from(io::Error::other(failed))),
+                (Err(failure), Some(Ok(None) | Err(Canceled)) | None) => Err(Error::from(failure)),
+            }
         }
     };
     let api = bollard::Docker::connect_with_custom_transport(transport, Some(format!("http://{HOST_NAME}")), 120, API_DEFAULT_VERSION)?;
@@ -113,6 +148,14 @@ pub(crate) fn gone<T>(call: Result<T, Error>) -> Result<Option<T>, DriverError> 
 }
 
 fn filters(key: &str, values: Vec<String>) -> HashMap<String, Vec<String>> { HashMap::from([(key.to_owned(), values)]) }
+
+fn spelled(platform: &Platform) -> String { format!("{}/{}", platform.os(), platform.architecture()) }
+
+fn hashed(bytes: &[u8]) -> Digest {
+    #[expect(clippy::expect_used, reason = "`hex::encode` of a SHA-256 writes the 64 lowercase hex digits a `Sha256Digest` holds")]
+    let digest = hex::encode(Hash::hash(bytes)).parse::<Sha256Digest>().expect("a SHA-256 digest");
+    Digest::from(digest)
+}
 
 fn identified(container: &ContainerSummary) -> Result<&str, DriverError> {
     container.id.as_deref().ok_or_else(|| DriverError::Unanswered { subject: container.names.as_deref().unwrap_or_default().join(", ") })
@@ -161,72 +204,76 @@ pub(crate) async fn discarded(docker: &Docker, container: &str) -> Result<(), Dr
     }
 }
 
-pub(crate) async fn pulled(docker: &Docker, reference: &str, platform: Option<&str>, signer: Option<&Signer>) -> Result<(), DriverError> {
-    let options = CreateImageOptions { from_image: Some(reference.to_owned()), ..CreateImageOptions::default() };
-    let options = match platform {
-        Some(platform) => CreateImageOptions { platform: platform.to_owned(), ..options },
-        None => options,
-    };
+pub(crate) async fn pulled(docker: &Docker, reference: &str, platform: Option<&Platform>, signer: Option<&Signer>) -> Result<(), DriverError> {
+    let options = CreateImageOptions { from_image: Some(reference.to_owned()), platform: platform.map_or_default(spelled), ..CreateImageOptions::default() };
     let credentials = signer.map(|Signer { host: _, credential }| DockerCredentials {
-        username: Some(credential.user.clone()),
-        password: Some(credential.token.expose_secret().to_owned()),
+        username: Some(credential.user().to_owned()),
+        password: Some(credential.token().expose_secret().to_owned()),
         ..DockerCredentials::default()
     });
     let pulling = docker.create_image(Some(options), None, credentials);
     pulling.try_for_each(async |_| Ok(())).await.map_err(|source| DriverError::registry(reference.to_owned(), source))
 }
 
-pub async fn observed(docker: &Docker, backend: &Name, bound: NonZero<usize>) -> Result<(Vec<ContainerInspectResponse>, Vec<Network>, Vec<ContainerSummary>, Vec<Volume>), NEVec<DriverError>> {
-    let NetworkCreateRequest { name, labels, .. } = network(&project(backend));
-    let listed = async |key: &str, values: Vec<String>| {
+pub(crate) async fn read(docker: &Docker, container: &str, path: &str) -> Result<Option<Vec<u8>>, DriverError> {
+    let options = DownloadFromContainerOptions { path: path.to_owned() };
+    let Some(archive) = gone(docker.download_from_container(container, Some(options)).map_ok(|chunk| chunk.to_vec()).try_concat().await)? else { return Ok(None) };
+    let mut archive = tar::Archive::new(archive.as_slice());
+    let mut entry = archive.entries()?.next().ok_or_else(|| DriverError::Unanswered { subject: format!("{container}:{path}") })??;
+    let mut bytes = Vec::new();
+    entry.read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+pub(crate) async fn written(docker: &Docker, container: &str, path: &str, (uid, gid): (u32, u32), bytes: &[u8]) -> Result<(), DriverError> {
+    async fn executed(docker: &Docker, container: &str, command: &[&str]) -> Result<(), DriverError> {
+        let config = ExecConfig { attach_stderr: Some(true), cmd: Some(command.iter().map(|&word| word.to_owned()).collect()), ..ExecConfig::default() };
+        let CreateExecResults { id } = docker.create_exec(container, config).await?;
+        let StartExecResults::Attached { output, input: _ } = docker.start_exec(&id, None).await? else { return Err(DriverError::Unanswered { subject: id }) };
+        let said = output.map_ok(|logged| logged.into_bytes().to_vec()).try_concat().await?;
+        let line = || ssh::spoken(command.iter().map(OsStr::new)).display().to_string();
+        match docker.inspect_exec(&id).await?.exit_code {
+            Some(0) => Ok(()),
+            Some(status) => Err(DriverError::Exited { at: At::Container(container.to_owned()), command: line(), status, said: String::from_utf8_lossy(&said).into_owned() }),
+            None => Err(DriverError::Unanswered { subject: line() }),
+        }
+    }
+    let staged = format!("{path}.staged");
+    let archive = archived([(staged.trim_start_matches('/'), 0o600, uid, gid, bytes)])?;
+    let root = UploadToContainerOptions { path: "/".to_owned(), ..UploadToContainerOptions::default() };
+    docker.upload_to_container(container, Some(root), body_full(archive.into())).await?;
+    executed(docker, container, &["mv", "-f", &staged, path]).await
+}
+
+pub async fn observed(docker: &Docker, project: &Project, bound: NonZero<usize>) -> Result<Observed, NEVec<DriverError>> {
+    let request = network(project);
+    let prefix = regex_syntax::escape(&format!("{}.", request.name));
+    let listing = async |key: &str, values: Vec<String>| {
         let options = ListContainersOptions { all: true, filters: Some(filters(key, values)), ..ListContainersOptions::default() };
         docker.list_containers(Some(options)).await.map_err(DriverError::from)
     };
     let inspections = async {
-        let labelled = listed("label", labels.into_iter().flatten().map(|(key, value)| format!("{key}={value}")).collect()).await;
+        let labelled = listing("label", request.labels.into_iter().flatten().map(|(key, value)| format!("{key}={value}")).collect()).await;
         let ids = iter::once(labelled).flatten_ok().map(|held| identified(&held?).map(str::to_owned));
         let outcomes = stream::iter(ids).map(async |id| inspected(docker, &id?).await).buffer_unordered(bound.get()).filter_map(async |outcome| outcome.transpose());
         outcomes.collect::<Vec<_>>().await.into_iter().collect::<Validated<Vec<_>, _>>()
     };
-    let networks = docker.list_networks(None::<ListNetworksOptions>);
-    let (inspections, named, networks, present) =
-        future::join4(inspections, listed("name", vec![format!("^/{name}.")]), networks, listed_volumes(docker, filters("name", vec![format!("{name}.")]))).await;
+    let (named, volumes) = (listing("name", vec![format!("^/{prefix}")]), listed_volumes(docker, filters("name", vec![format!("^{prefix}")])));
+    let (inspections, named, networks, volumes) = future::join4(inspections, named, docker.list_networks(None::<ListNetworksOptions>), volumes).await;
     let networks = Validated::from(networks.map_err(DriverError::from));
-    inspections.map4(Validated::from(named), networks, Validated::from(present), |containers, summaries, held, volumes| (containers, held, summaries, volumes)).ok()
+    let observed = inspections.map4(Validated::from(named), networks, Validated::from(volumes), |containers, listed, networks, volumes| Observed { containers, networks, listed, volumes });
+    observed.ok()
 }
 
 pub async fn daemon(docker: &Docker) -> Result<Daemon, DriverError> {
-    let guest = match &docker.reach {
-        Reach::Socket(_) => cfg_select! {
-            target_os = "macos" => true,
-            _ => false,
-        },
-        Reach::Machine(_) => false,
-    };
-    let gateway = async {
-        if guest {
-            return Ok(Gateway::Lima);
+    let bridging = async {
+        match &docker.reach {
+            Reach::Guest(_) => Ok(Gateway::Lima),
+            Reach::Socket(_) | Reach::Machine(_) => Ok::<_, DriverError>(zirbana_planner::docker::gateway(gone(docker.inspect_network("bridge", None).await)?)?),
         }
-        let ipam = gone(docker.inspect_network("bridge", None).await)?.and_then(|bridge| bridge.ipam);
-        let configs = ipam.and_then(|ipam| ipam.config).into_iter().flatten();
-        let address = configs.filter_map(|config| config.gateway).find_map(|stated| match stated.parse::<IpAddr>() {
-            Ok(IpAddr::V4(address)) => Some(Ok(address)),
-            Ok(IpAddr::V6(_)) => None,
-            Err(source) => Some(Err(DriverError::Gateway(source))),
-        });
-        Ok::<_, DriverError>(Gateway::Bridge(address.transpose()?.ok_or(DriverError::Bridgeless)?))
     };
-    let (version, info, gateway) = future::join3(docker.version(), docker.info(), gateway).await;
-    let SystemVersion { os, arch, .. } = version?;
-    let platform = os.zip(arch).map(|(system, architecture)| format!("{system}/{architecture}")).ok_or(DriverError::Platformless)?;
-    let SystemInfo { driver_status, registry_config, .. } = info?;
-    let snapshotted = driver_status.iter().flatten().any(|pair| matches!(pair, [key, value] if key == "driver-type" && value == "io.containerd.snapshotter.v1"));
-    let insecure = registry_config.and_then(|config| config.insecure_registry_cidrs).unwrap_or_default();
-    let loopback = insecure.iter().filter_map(|cidr| cidr.split_once('/')).any(|(block, length)| match (block.parse::<Ipv4Addr>(), length.parse::<u32>()) {
-        (Ok(start), Ok(prefix @ 0..=32)) => (u32::from(start) ^ u32::from(Ipv4Addr::LOCALHOST)).checked_shr(32 - prefix).is_none_or(|differing| differing == 0),
-        (Ok(_), Ok(33..)) | (Err(AddrParseError { .. }), _) | (_, Err(ParseIntError { .. })) => false,
-    });
-    Ok(Daemon { platform, store: if snapshotted { Store::Containerd } else { Store::Graph }, loopback, gateway: gateway? })
+    let (version, info, gateway) = future::join3(docker.version(), docker.info(), bridging).await;
+    Ok(zirbana_planner::docker::daemon(version?, info?, gateway?)?)
 }
 
 pub async fn changed(docker: &Docker, change: Change) -> Result<(), NEVec<DriverError>> {
@@ -266,29 +313,30 @@ pub async fn changed(docker: &Docker, change: Change) -> Result<(), NEVec<Driver
         ready(docker, wanted).await
     };
     match change {
-        Change::Pull(Image { name, digest, routes }) => {
-            let at = |image: ImageInspect| image.id.as_ref() == Some(&digest) || image.repo_digests.iter().flatten().any(|named| zirbana_catalog::digest(named) == Some(digest.as_str()));
-            let held = async || Ok::<_, NEVec<DriverError>>(gone(docker.inspect_image(&name).await)?.is_some_and(at));
+        Change::Pull(image) => {
+            let Image { name, digest, routes } = &image;
+            let holding = async || Ok::<_, DriverError>(gone(docker.inspect_image(name).await)?.map(|held| carries(&held, &image)).transpose()?.unwrap_or(false));
             let brought = async |route: &Route| match route {
                 Route::Registry { reference, signer } => pulled(docker, reference, None, signer.as_ref()).await,
-                Route::Build { dockerfile, base, platform, epoch, tag } => {
-                    let attributes = [("build-arg:BASE".to_owned(), (*base).to_owned()), (format!("build-arg:{SOURCE_DATE_EPOCH}"), epoch.to_string())];
-                    let produced = solved(docker, dockerfile, [*base], platform, attributes, tag).await?;
-                    (produced == digest).ok_or(DriverError::Unreproduced { built: produced, pinned: digest.clone() })
+                Route::Build { built: Built { repositories, base, toolchain, epoch, platforms: _, dockerfile }, platform } => {
+                    let arguments = [("BASE", (*base).to_owned()), ("TOOLCHAIN", (*toolchain).to_owned()), (SOURCE_DATE_EPOCH, epoch.to_string())];
+                    let attributes = arguments.map(|(argument, value)| (format!("build-arg:{argument}"), value));
+                    let produced = solved(docker, dockerfile, [*base, *toolchain], platform, platform, attributes, repositories.first()).await?;
+                    (produced == *digest).ok_or(DriverError::Unreproduced { built: produced, pinned: digest.clone() })
                 }
             };
-            let moved = |route: Route| match route {
-                Route::Registry { reference, signer: _ } => DriverError::Moved { image: reference, digest: digest.clone() },
-                Route::Build { dockerfile: _, base: _, platform: _, epoch: _, tag } => DriverError::Moved { image: tag.to_owned(), digest: digest.clone() },
+            let moved = |route: &Route| match route {
+                Route::Registry { reference, signer: _ } => DriverError::Moved { image: reference.clone(), digest: digest.clone() },
+                Route::Build { built, platform: _ } => DriverError::Moved { image: (*built.repositories.first()).to_owned(), digest: digest.clone() },
             };
-            if held().await? {
+            if holding().await? {
                 return Ok(());
             }
             let mut failed = Vec::new();
             for route in routes {
-                let Err(failure) = brought(&route).await else {
+                let Err(failure) = brought(route).await else {
                     failed.iter().map(Report::new).for_each(|earlier| tracing::warn!(%route, error = %earlier, "a route before this one brought no image"));
-                    return held().await?.ok_or_else(|| nev![moved(route)]);
+                    return holding().await?.ok_or_else(|| nev![moved(route)]);
                 };
                 failed.push(failure);
             }
@@ -333,7 +381,7 @@ pub async fn changed(docker: &Docker, change: Change) -> Result<(), NEVec<Driver
 pub mod access;
 pub mod context;
 pub mod guest;
-pub mod probe;
+mod probe;
 pub mod registry;
 pub mod solve;
 pub mod sweep;

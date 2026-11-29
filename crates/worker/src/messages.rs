@@ -6,16 +6,11 @@ use jiff::{Span, SpanRelativeTo, Timestamp};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
-use serde_with::{MapPreventDuplicates, serde_as};
+use serde_with::{DisplayFromStr, MapPreventDuplicates, serde_as};
+
+use crate::decisions::Cron;
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
-#[display(rename_all = "lowercase")]
-pub enum StoreKind {
-    Memory,
-    Postgres,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -34,7 +29,8 @@ impl Time {
     pub const fn new(length: Duration) -> Option<Self> {
         match length {
             Duration::ZERO => None,
-            _ => Some(Self(length)),
+            _ if length.subsec_nanos().is_multiple_of(1_000) => Some(Self(length)),
+            _ => None,
         }
     }
 
@@ -47,7 +43,7 @@ impl<'de> Deserialize<'de> for Time {
     where D: Deserializer<'de> {
         let span = Span::deserialize(deserializer)?;
         match span.to_duration(SpanRelativeTo::days_are_24_hours()) {
-            Ok(length) if length.is_positive() => Ok(Self(length.unsigned_abs())),
+            Ok(length) if length.is_positive() => Self::new(length.unsigned_abs()).ok_or_else(|| D::Error::custom(format_args!("`{span:#}` holds a part of a microsecond"))),
             Ok(_) => Err(D::Error::custom(format_args!("`{span:#}` is not above zero"))),
             Err(source) => Err(D::Error::custom(format_args!("`{span:#}` has no fixed length: {source}"))),
         }
@@ -87,20 +83,16 @@ pub enum Queue {
     Postgres { url: String, name: String },
 }
 
+#[serde_as]
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "lowercase", deny_unknown_fields)]
 pub enum Source {
     Queue(Queue),
-}
-
-impl Source {
-    #[must_use]
-    pub const fn store(&self) -> StoreKind {
-        match self {
-            Self::Queue(Queue::Memory) => StoreKind::Memory,
-            Self::Queue(Queue::Postgres { url: _, name: _ }) => StoreKind::Postgres,
-        }
-    }
+    Schedule {
+        #[serde_as(deserialize_as = "DisplayFromStr")]
+        cron: Cron,
+        into: Queue,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -110,7 +102,6 @@ pub struct Retry {
     pub cap: Time,
 }
 
-#[cfg_attr(dylint_lib = "rasm_lints", expect(manual_default_field_values, reason = "Field defaults are a nightly feature"))]
 impl Default for Retry {
     fn default() -> Self { Self { attempts: const { Attempts::new(5).unwrap() }, cap: const { Time::new(Duration::from_mins(5)).unwrap() } } }
 }
@@ -124,7 +115,13 @@ pub struct Open {
     pub retry: Retry,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Polling {
+    pub lease: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct Envelope {
     pub id: String,
     pub delivery: String,
@@ -151,6 +148,14 @@ pub enum Outcome {
     Diverged,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Completion {
+    pub id: String,
+    pub delivery: String,
+    pub outcome: Outcome,
+}
+
 #[serde_as]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -169,7 +174,6 @@ pub struct Shutdown {
     pub grace: Time,
 }
 
-#[cfg_attr(dylint_lib = "rasm_lints", expect(manual_default_field_values, reason = "Field defaults are a nightly feature"))]
 impl Default for Shutdown {
     fn default() -> Self { Self { grace: const { Time::new(Duration::from_secs(8)).unwrap() } } }
 }

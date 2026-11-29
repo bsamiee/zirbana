@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use jiff::SignedDuration;
 use nonempty_collections::NEVec;
 use rstest::rstest;
-use zirbana_planner::share::{Bound, Database, Home, Login, Observed, Row, Server, Step, Wanted, Work, planned, worked};
+use zirbana_planner::share::{Bound, Capacity, Database, Home, Login, Observed, Row, Server, Step, Wanted, Work, planned, worked};
 use zirbana_types::{Id, Name, Owner, Refusal};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
@@ -26,9 +26,11 @@ fn rows() -> [Row; 3] {
 
 fn plan(shares: BTreeMap<String, Observed>) -> Result<Result<Vec<Step>, NEVec<Refusal>>, Refusal> {
     const FREE: u64 = 12_884_901_889;
-    let (owner, extensions, work) = (Owner::App { app: Id { name: Name::try_new("api")? }, key: "db".parse()? }, BTreeSet::new(), rows());
-    let wanted = [Wanted { owner: &owner, spelling: "api_db", extensions: &extensions, folder: None, replicas: 1, work: &work }];
-    Ok(planned(&wanted, &Server { free: FREE, shares }))
+    let (owner, extensions, work) = (Owner::App { app: Id::try_from(Name::try_new("api")?)?, key: "db".parse()? }, BTreeSet::new(), rows());
+    const CAPACITY: Capacity = Capacity { max_connections: 12, superuser_reserved_connections: 2, reserved_connections: 1, nofile: 1_000 };
+    let wanted = [Wanted { owner: &owner, spelling: "api_db", extensions: &extensions, folder: None, replicas: 1, work: &work, lock: false }];
+    let steps = planned(&wanted, &Server { free: FREE, capacity: CAPACITY, limits: None, shares });
+    Ok(steps.map(|planned_steps| planned_steps.into_iter().filter(|step| !matches!(step, Step::Limits { file: _ })).collect()))
 }
 
 // --- [WORK]
@@ -87,10 +89,10 @@ fn a_piece_of_the_work_schema_left_out_takes_its_step_alone(#[case] edit: fn(&mu
 
 #[test]
 fn work_is_spelled_as_its_database_holds_it() -> Result<(), Refusal> {
-    let sender = Owner::App { app: Id { name: Name::try_new("shop")? }, key: "uploadQueue".parse()? };
+    let sender = Owner::App { app: Id::try_from(Name::try_new("shop")?)?, key: "uploadQueue".parse()? };
     let home = zirbana_resolver::Home::Here { retention: "7d".parse()?, senders: BTreeSet::from([sender]) };
-    let queue = zirbana_resolver::Work { name: Owner::App { app: Id { name: Name::try_new("portfolio")? }, key: "uploadQueue".parse()? }, home };
-    let stream = zirbana_resolver::Work { name: Owner::Backend { name: Name::try_new("events")? }, home: zirbana_resolver::Home::There(Id { name: Name::try_new("media")? }) };
+    let queue = zirbana_resolver::Work { name: Owner::App { app: Id::try_from(Name::try_new("portfolio")?)?, key: "uploadQueue".parse()? }, home };
+    let stream = zirbana_resolver::Work { name: Owner::Backend { name: Name::try_new("events")? }, home: zirbana_resolver::Home::There(Id::try_from(Name::try_new("media")?)?) };
     let want = vec![
         Row { name: "portfolio_uploadqueue".to_owned(), stream: false, home: Home::Here { retention: SignedDuration::from_hours(168), senders: BTreeSet::from(["shop_uploadqueue".to_owned()]) } },
         Row { name: "events".to_owned(), stream: true, home: Home::There { receiver: "media".to_owned() } },

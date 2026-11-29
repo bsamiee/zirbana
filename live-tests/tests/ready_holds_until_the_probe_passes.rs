@@ -13,11 +13,11 @@ use rstest::rstest;
 use tokio::time;
 use zirbana_document::{DocumentError, decoded};
 use zirbana_drivers::docker::{Docker, changed, daemon, reached};
-use zirbana_drivers::{DriverError, Unready};
+use zirbana_drivers::{At, DriverError, Unready};
 use zirbana_planner::PlanError;
-use zirbana_planner::docker::{Change, HELPER, Label, Pull, Wanted, images, network, project, wanted};
+use zirbana_planner::docker::{Change, Label, Project, Pull, Wanted, helper, images, network, project, wanted};
 use zirbana_resolver::resolved;
-use zirbana_types::{AuthConfig, Os};
+use zirbana_types::{AuthConfig, Name, Os};
 
 use crate::support::socket;
 
@@ -64,10 +64,12 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<
     let document = decoded(document.as_bytes())?;
     let resources = resolved(&document, Os::Linux).map_err(|refusals| io::Error::other(format!("{refusals:?}")))?;
     let [container] = <[_; 1]>::try_from(resources.containers).map_err(|containers| io::Error::other(format!("{} containers where one is declared", containers.len())))?;
-    let unread = Pull::Anonymous { digest: "unread".to_owned() };
+    let project = project(&document.backend, &Name::try_new("local").map_err(io::Error::other)?);
+    let pinned = container.image.digest().ok_or_else(|| io::Error::other("the declared image names no digest"))?;
+    let unread = Pull::Anonymous { digest: pinned.parse().map_err(io::Error::other)? };
     let answered = images([(&container.image, &unread)], Ok(&AuthConfig::default()))?;
     let declared = wanted(
-        &project(&document.backend),
+        &project,
         &container,
         daemon(docker).await?.gateway,
         answered.get(&container.image).ok_or_else(|| Ungated::Imageless(container.image.clone()))?,
@@ -89,7 +91,8 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<
         }
         Stop::Never | Stop::During => declared,
     };
-    if let Some(pin) = wanted.gate.as_ref().and_then(|gate| gate.helper.as_ref()).and_then(|helper| helper.image.clone()) {
+    let helped = wanted.gate.as_ref().and_then(|gate| Some(helper(&wanted.name, gate.within, gate.probe.as_ref()?, Duration::ZERO)));
+    if let Some(pin) = helped.and_then(|body| body.image) {
         docker.create_image(Some(CreateImageOptions { from_image: Some(pin), ..CreateImageOptions::default() }), None, None).try_collect::<Vec<_>>().await?;
     }
     let ports = format!("{backend}-ports");
@@ -124,18 +127,18 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<
         Ok::<_, Ungated>(())
     };
     let made = async {
-        docker.create_network(network(&project(&document.backend))).await?;
+        docker.create_network(network(&project)).await?;
         let (gate, listening) = tokio::join!(Box::pin(changed(docker, Change::Create(wanted.clone()))), serving);
         listening?;
         let namespace = format!("container:{}", docker.inspect_container(&wanted.name, None).await?.id.ok_or_else(|| io::Error::other("Docker named no id"))?);
-        let probes = HashMap::from([("label".to_owned(), vec![format!("{}={HELPER}", Label::Project)])]);
+        let probes = HashMap::from([("label".to_owned(), vec![format!("{}={}", Label::Project, Project::Helper)])]);
         let helpers = docker.list_containers(Some(ListContainersOptions { all: true, filters: Some(probes), ..ListContainersOptions::default() })).await?;
         let left = helpers.iter().filter(|helper| helper.host_config.as_ref().and_then(|host| host.network_mode.as_deref()) == Some(namespace.as_str())).count();
         Ok::<_, Ungated>((gate, left))
     };
     let gate = made.await;
     let forced = || Some(RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() });
-    let removed = (docker.remove_container(&ports, forced()).await, docker.remove_container(&wanted.name, forced()).await, docker.remove_network(&network(&project(&document.backend)).name).await);
+    let removed = (docker.remove_container(&ports, forced()).await, docker.remove_container(&wanted.name, forced()).await, docker.remove_network(&network(&project).name).await);
     let (gate, left) = gate?;
     removed.0?;
     removed.1?;
@@ -145,8 +148,8 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<
         Err(failures) if failures.len() > NonZero::<usize>::MIN => return Err(Ungated::Several(failures)),
         Err(failures) => failures.into_nonempty_iter().next().0,
     };
-    if let DriverError::Probed { name: _, code } = failure {
-        return Ok((Gate::Failed(code), left));
+    if let DriverError::Exited { at: At::Container(_), command: _, status, said: _ } = failure {
+        return Ok((Gate::Failed(status), left));
     }
     let DriverError::Unready { name: _, reason } = failure else { return Err(failure.into()) };
     Ok((Gate::Unready(reason), left))

@@ -180,7 +180,7 @@ environment('staging', {
 
 Instances:
 - Instances are derived: a first PostgreSQL request in an environment makes one shared server there, `main`, and no row states it
-- Each `kv()` request takes a server of its own, every app's cache shares one, and the directory and the relay take instances `identity` and `relay`
+- Each `kv()` request takes a server of its own, every app's cache shares one, and the directory and the relay take PostgreSQL instances `identity-main` and `relay-main`
 - `instances` holds an instance that needs its own values, and it replaces the derived one of its member in that environment
 - `instance` names its part by a request builder passed uncalled: `postgres`, `bucket`, `cache`, `kv`, `stream`, or `identity`
 - `major` is a whole number from 1 to 65535 and the one place a writer names a version, holding or raising the major of a part that stores data
@@ -468,7 +468,7 @@ Fields of `daemon(name, {...})`:
 |  [06]   | `user`    | Name, under system scope  | Session's user, or root under system scope                     |
 |  [07]   | `limits`  | `{ memory, cpus, files }` | None                                                           |
 |  [08]   | `after`   | Daemon values             | None                                                           |
-|  [09]   | `logs`    | `{ maxSize }`             | 50 MB, rotated by the engine                                   |
+|  [09]   | `logs`    | `{ maxSize, maxFiles }`   | 50 MB and 5 files, rotated by the engine                       |
 |  [10]   | `keep`    | Keep value                | Start at login or boot by scope, restart on failure            |
 
 Fields of `keep`, one value for a daemon, a container, and an app process's `ready` and `stop`:
@@ -669,7 +669,7 @@ process portfolio.work: on box (2)
 
 ```text
 part main: 127.0.0.1:54012 for port 5432, 127.0.0.1:54013 for port 6432
-part valkey-cache: 127.0.0.1:54014 for port 6379
+part cache: 127.0.0.1:54014 for port 6379
 port 5432 of part main moved from 54010, which another process holds, to 54012
 file apps/portfolio/src/zirbana/resources.ts
 ```

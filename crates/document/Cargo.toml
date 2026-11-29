@@ -13,15 +13,19 @@ doctest = false # No doc comment holds an example to run
 heck.workspace = true
 itertools.workspace = true
 nonempty-collections = { workspace = true, features = ["serde"] }
+nutype.workspace = true
 oci-spec.workspace = true
+petgraph.workspace = true
 schemars = { workspace = true, features = ["derive"] }
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
 serde_with.workspace = true
+strum.workspace = true
 thiserror.workspace = true
 zirbana-catalog.workspace = true
 zirbana-providers.workspace = true
+url.workspace = true
 zirbana-types.workspace = true
 
 [lints]

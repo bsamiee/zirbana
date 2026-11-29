@@ -16,19 +16,18 @@ use tokio::time::error::Elapsed;
 use tokio::{task, time};
 use validated::Validated;
 use zirbana_catalog::{Evaluation, REPO, reading};
-use zirbana_planner::docker::{HELPER_WITHIN, helper};
-use zirbana_planner::folder::{Own, kept};
+use zirbana_planner::docker::{HELPER_WITHIN, helper_labels};
+use zirbana_planner::folder::{Home, Own, kept};
 use zirbana_store::written;
-use zirbana_types::Scope;
 
 use super::{Docker, archived, discarded, gone, pulled, warned};
-use crate::{Call, DriverError, ssh};
+use crate::{At, Call, DriverError, ssh};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn evaluated(docker: &Docker, scope: Scope, home: &Path, evaluation: Evaluation<'_>) -> Result<Vec<u8>, NEVec<DriverError>> {
+pub async fn evaluated(docker: &Docker, home: Home<'_>, evaluation: Evaluation<'_>) -> Result<Vec<u8>, NEVec<DriverError>> {
     let key = reading(&evaluation);
-    let stored = kept(scope, home, Own::Reading { key: &key });
+    let stored = kept(home, Own::Reading { key: &key });
     match fs_err::tokio::read(&stored).await {
         Ok(held) => return Ok(held),
         Err(absent) if absent.kind() == io::ErrorKind::NotFound => {}
@@ -44,7 +43,7 @@ pub async fn evaluated(docker: &Docker, scope: Scope, home: &Path, evaluation: E
         image: Some(image.to_owned()),
         cmd: Some(command.clone()),
         working_dir: Some(workdir),
-        labels: Some(helper(HELPER_WITHIN)),
+        labels: Some(helper_labels(HELPER_WITHIN)),
         host_config: Some(host_config),
         ..ContainerCreateBody::default()
     };
@@ -76,7 +75,7 @@ pub async fn evaluated(docker: &Docker, scope: Scope, home: &Path, evaluation: E
             return Ok(printed);
         }
         let line = ssh::spoken(command.iter().map(OsStr::new)).display().to_string();
-        Err(DriverError::Evaluated { image: image.to_owned(), command: line, code, said: String::from_utf8_lossy_owned(said) })
+        Err(DriverError::Exited { at: At::Container(image.to_owned()), command: line, status: code, said: String::from_utf8_lossy_owned(said) })
     };
     let within = Duration::from(HELPER_WITHIN);
     let ran = time::timeout(within, contained).await.map_err(|Elapsed { .. }| DriverError::Stalled { call: Call::Evaluation { image: image.to_owned() }, within }).flatten();

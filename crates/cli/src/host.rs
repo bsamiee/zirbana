@@ -5,12 +5,12 @@ use std::path::PathBuf;
 use std::thread;
 
 use clap::ArgAction;
-use clap::builder::{ArgPredicate, BoolValueParser, PathBufValueParser, TypedValueParser as _, ValueParser};
+use clap::builder::{BoolValueParser, PathBufValueParser, TypedValueParser as _, ValueParser};
 use secrecy::SecretString;
 use tokio::runtime::{Builder, Runtime};
 use zirbana_types::{Os, Scope};
 
-use crate::error::{EngineError, Operation};
+use crate::error::{EngineError, Operation, Printed, Program};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -49,29 +49,36 @@ pub(crate) struct Host {
 }
 
 #[derive(Debug, clap::Args)]
+#[command(about = "The scope a command acts in: the user's unless `--system` states the system's", long_about = None)]
+pub(crate) struct Scoped {
+    #[arg(help = "Acts in system scope in place of user scope, as a machine's timer and a daemon of system scope run as root", long_help = None)]
+    #[arg(id = "system", long = "system", action = ArgAction::SetTrue, value_parser = ValueParser::new(BoolValueParser::new().map(|system| if system { Scope::System } else { Scope::User })))]
+    pub(crate) scope: Scope,
+}
+
+#[derive(Debug, clap::Args)]
 #[command(about = "The engine's folder one sweep reads: the user's under its home, or the system's, `/var/lib/zirbana`, which names no home", long_about = None)]
 pub(crate) struct Swept {
-    #[arg(help = "Sweeps the system's folder in place of the user's, as a machine's timer runs it as root", long_help = None)]
-    #[arg(id = "system", long = "system", action = ArgAction::SetTrue, value_parser = scoped())]
-    pub(crate) scope: Scope,
-    #[arg(help = "The home of user scope, `/` under `--system`, whose folder names no home", long_help = None)]
-    #[arg(long, env = "HOME", hide = true, value_parser = normal(), required = false, required_unless_present = "system", default_value_if("system", ArgPredicate::IsPresent, "/"))]
-    pub(crate) home: PathBuf,
+    #[command(flatten)]
+    pub(crate) scoped: Scoped,
+    #[arg(help = "The home of user scope, which `--system` reads none of", long_help = None)]
+    #[arg(long, env = "HOME", hide = true, value_parser = normal(), required_unless_present = "system")]
+    pub(crate) home: Option<PathBuf>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn normal() -> ValueParser { ValueParser::new(PathBufValueParser::new().map(|path: PathBuf| path.components().collect::<PathBuf>())) }
 
-pub(crate) fn scoped() -> ValueParser { ValueParser::new(BoolValueParser::new().map(|system| if system { Scope::System } else { Scope::User })) }
-
-pub(crate) fn runtime() -> Result<Runtime, EngineError> { Builder::new_current_thread().enable_all().build().map_err(|source| EngineError::Io { operation: Operation::Start("a runtime"), source }) }
+pub(crate) fn runtime() -> Result<Runtime, EngineError> {
+    Builder::new_current_thread().enable_all().build().map_err(|source| EngineError::Io { operation: Operation::Start(Program::Runtime), source })
+}
 
 pub(crate) fn processors() -> Result<NonZero<usize>, EngineError> { thread::available_parallelism().map_err(|source| EngineError::Io { operation: Operation::Count, source }) }
 
 pub(crate) fn unread(written: io::Result<()>) -> io::Result<()> { written.or_else(|source| (source.kind() == ErrorKind::BrokenPipe).ok_or(source)) }
 
-pub(crate) fn printed(what: &'static str, bytes: &[u8]) -> Result<(), EngineError> {
+pub(crate) fn printed(what: Printed, bytes: &[u8]) -> Result<(), EngineError> {
     let mut stdout = io::stdout().lock();
     unread(try {
         stdout.write_all(bytes)?;

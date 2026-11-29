@@ -12,14 +12,16 @@ use nonempty_collections::NEVec;
 use sysexits::ExitCode;
 use tokio_util::codec::LinesCodecError;
 use tracing_subscriber::filter::ParseError;
-use zirbana_document::DocumentError;
-use zirbana_drivers::{Call, DriverError};
+use zirbana_catalog::Member;
+use zirbana_drivers::{At, Call, DriverError};
 use zirbana_planner::PlanError;
 use zirbana_planner::docker::access::GROUP;
-use zirbana_providers::cloudflare;
+use zirbana_planner::session::Label;
+use zirbana_providers::{cloudflare, doppler};
 use zirbana_store::StoreError;
-use zirbana_types::{Category, Form, Kind, Name, Owner, Refusal, reserved};
+use zirbana_types::{Category, Form, Generated, Kind, Name, Owner, Refusal, reserved};
 
+use crate::commands::emit::{Language, Output};
 use crate::resources::cargo::Unrooted;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -37,6 +39,20 @@ pub(crate) enum Found {
 }
 
 #[derive(Debug, Clone, Copy, derive_more::Display)]
+pub(crate) enum Printed {
+    #[display("the document")]
+    Document,
+    #[display("the plan")]
+    Plan,
+    #[display("the lock")]
+    Lock,
+    #[display("the parts")]
+    Parts,
+    #[display("the answer to its start")]
+    Start,
+}
+
+#[derive(Debug, Clone, Copy, derive_more::Display)]
 pub(crate) enum Exchange {
     #[display("start")]
     Start,
@@ -46,14 +62,24 @@ pub(crate) enum Exchange {
 
 // --- [MODELS] --------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, derive_more::Display)]
+pub(crate) enum Program {
+    #[display("a runtime")]
+    Runtime,
+    #[display("the session process")]
+    Session,
+    #[display("{}", _0.program())]
+    Definition(Language),
+}
+
 #[derive(Debug, derive_more::Display)]
 pub(crate) enum Operation {
     #[display("read the definition")]
     Read,
     #[display("start {_0}")]
-    Start(&'static str),
+    Start(Program),
     #[display("print {_0}")]
-    Print(&'static str),
+    Print(Printed),
     #[display("count this computer's processors")]
     Count,
     #[display("lock `{}`", _0.display())]
@@ -62,6 +88,8 @@ pub(crate) enum Operation {
     Regroup,
     #[display("start a session of its own")]
     Detach,
+    #[display("raise its limit of open files")]
+    Files,
     #[display("listen on `{}`", _0.display())]
     Listen(PathBuf),
     #[display("accept a connection")]
@@ -99,13 +127,17 @@ pub(crate) enum EngineError {
     #[error("`ZIRBANA_LOG` holds no filter of events")]
     Log(#[from] ParseError),
     #[error(fmt = definitions)]
-    Definitions { found: Found, typescript: &'static str, python: &'static str },
-    #[error("definition `{definition}` failed")]
-    Failed { definition: &'static str, source: ExitStatusError },
-    #[error("definition `{0}` ended before its document was written")]
-    Unwritten(&'static str),
-    #[error(fmt = refused)]
-    Refused { source: DocumentError, written: Option<(PathBuf, NonZero<u32>)> },
+    Definitions { found: Found },
+    #[error("definition `{}` failed", language.file())]
+    Failed { language: Language, source: ExitStatusError },
+    #[error("definition `{}` ended before {output} was written", language.file())]
+    Unwritten { language: Language, output: Output },
+    #[error("definition `{}` wrote a map of its records' sites this engine cannot read", language.file())]
+    Unmapped { language: Language, source: serde_path_to_error::Error<serde_json::Error> },
+    #[error("{}", fmt::from_fn(|out| site(written, out)))]
+    Shaped { source: serde_path_to_error::Error<serde_json::Error>, written: Option<(PathBuf, NonZero<u32>)> },
+    #[error("{}: {}", fmt::from_fn(|out| site(written, out)), refusals.iter().format("\n"))]
+    Refused { refusals: NEVec<Refusal>, written: Option<(PathBuf, NonZero<u32>)> },
     #[error("the definition holds no environment `{environment}`, where it holds {}",
         iter::chain(reserved(Kind::Environment), held.iter().map(AsRef::<str>::as_ref)).format_with(", ", |name, out| out(&format_args!("`{name}`"))))]
     Absent { environment: Name, held: Vec<Name> },
@@ -115,8 +147,8 @@ pub(crate) enum EngineError {
     System { fact: Fact, source: Option<sysinfo::Error> },
     #[error("could not read the session process's answer to its {exchange}")]
     Decode { exchange: Exchange, source: serde_path_to_error::Error<serde_json::Error> },
-    #[error(transparent)]
-    Plan(Box<PlanError>),
+    #[error("{}", _0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]
+    Plan(NEVec<PlanError>),
     #[error("{}", _0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]
     Driver(NEVec<DriverError>),
     #[error("could not write a value as JSON")]
@@ -134,13 +166,15 @@ pub(crate) enum EngineError {
     #[error("the session process refused its {exchange}: {}", answer.message())]
     Unserved { exchange: Exchange, answer: ErrorObjectOwned },
     #[error("the session process answered with no hold of `{label}`")]
-    Unheld { label: String },
-    #[error("the session process closed the connection")]
-    Closed,
-    #[error(transparent)]
-    Store(#[from] StoreError),
+    Unheld { label: Label },
+    #[error("the session process closed its {exchange}")]
+    Closed { exchange: Exchange },
+    #[error(fmt = stored)]
+    Store(StoreError),
     #[error(fmt = bucket)]
     Bucket { backend: Name, fault: Unbucketed },
+    #[error("`{}` is unset, where it reads the config `{config}` of Doppler project `{project}`", doppler::TOKEN)]
+    Secretless { project: Name, config: Name },
     #[error("this engine makes no fixture of a {category} yet")]
     Unfixed { category: Category },
     #[error("`{owner}` requests a {category}, whose share this engine does not make yet")]
@@ -149,12 +183,24 @@ pub(crate) enum EngineError {
     Stranger { app: Name, held: Option<NEVec<Name>> },
     #[error("{}", _0.iter().format("\n"))]
     Unset(NEVec<Refusal>),
-    #[error("the store's record of `{instance}` holds no value a container or an app reads")]
-    Unkept { instance: Name },
+    #[error("the catalog holds no form of member `{member}` on a machine for a {category}")]
+    Formless { category: Category, member: Member },
+    #[error("the store's record of `{instance}` holds no {}, which its form draws", secrets.iter().format(", "))]
+    Undrawn { instance: Name, secrets: NEVec<Generated> },
+    #[error("no running container of `{instance}` holds its {secret}")]
+    Unexposed { instance: Name, secret: Generated },
 }
 
 impl From<PlanError> for EngineError {
-    fn from(value: PlanError) -> Self { Self::Plan(Box::new(value)) }
+    fn from(value: PlanError) -> Self { Self::Plan(NEVec::new(value)) }
+}
+
+impl From<NEVec<PlanError>> for EngineError {
+    fn from(value: NEVec<PlanError>) -> Self { Self::Plan(value) }
+}
+
+impl From<StoreError> for EngineError {
+    fn from(value: StoreError) -> Self { Self::Store(value) }
 }
 
 impl From<DriverError> for EngineError {
@@ -168,16 +214,24 @@ impl From<NEVec<DriverError>> for EngineError {
 impl From<EngineError> for ExitCode {
     fn from(value: EngineError) -> Self {
         let plan = |error: &PlanError| match error {
-            PlanError::Home { home: _, bytes: _, longest: _ } | PlanError::Untunnelled => Self::Config,
-            PlanError::Listed(_) | PlanError::Status { command: _, exit: _, output: _ } => Self::Protocol,
+            PlanError::Home { home: _, bytes: _, longest: _ } | PlanError::Untunnelled | PlanError::Bridgeless => Self::Config,
+            PlanError::Listed(_)
+            | PlanError::Status { supervisor: _, label: _, exit: _, output: _ }
+            | PlanError::Platformless
+            | PlanError::Gateway(_)
+            | PlanError::Undigested { image: _, found: _, source: _ } => Self::Protocol,
             PlanError::Unlisted { user: _ } | PlanError::Grouped => Self::NoPerm,
             PlanError::Group(_) => Self::OsFile,
-            PlanError::Nul(_) | PlanError::Hash(_) => Self::Software,
+            PlanError::Nul(_) | PlanError::Hash(_) | PlanError::Toml(_) => Self::Software,
             PlanError::Held(_) => Self::CantCreat,
             PlanError::Unbuilt { platform: _ } => Self::Unavailable,
             PlanError::Refused(_)
             | PlanError::Unsigned { pulls: _, source: _ }
-            | PlanError::Unported { container: _, port: _ }
+            | PlanError::Unported { ports: _ }
+            | PlanError::Unrecorded { instance: _ }
+            | PlanError::Unlogged { instance: _, spelling: _ }
+            | PlanError::Unvalued { instance: _, category: _ }
+            | PlanError::Unhomed { queue: _ }
             | PlanError::Time(_)
             | PlanError::Instant(_)
             | PlanError::Path { path: _ }
@@ -189,30 +243,29 @@ impl From<EngineError> for ExitCode {
             | DriverError::Login { host: _, user: _ } => Self::NoPerm,
             DriverError::Answered { call: Call::Doppler { project: _, config: _ } | Call::Manifest { reference: _ }, status: StatusCode::NOT_FOUND, body: _ }
             | DriverError::Request { call: Call::Probe { port: _ }, source: _ }
+            | DriverError::Exited { at: At::Container(_), command: _, status: _, said: _ }
             | DriverError::Unreproduced { built: _, pinned: _ }
             | DriverError::Unsolved { name: _, source: _ }
-            | DriverError::Evaluated { image: _, command: _, code: _, said: _ }
             | DriverError::Unkept { instance: _, word: _ }
             | DriverError::Keyless { instance: _, share: _, word: _ }
             | DriverError::Version { database: _, installed: _ }
             | DriverError::Bucket { share: _, source: _ }
             | DriverError::Unsnapped { refused: _ }
             | DriverError::Git(_)
+            | DriverError::Dated { commit: _, source: _ }
             | DriverError::Unread { file: _, source: _ }
             | DriverError::Text { file: _, source: _ }
-            | DriverError::Folder { folder: _, source: _ } => Self::DataErr,
+            | DriverError::Folder { folder: _, source: _ }
+            | DriverError::Modified { file: _, source: _ } => Self::DataErr,
             DriverError::Docker(_)
             | DriverError::Outdated { source: _ }
             | DriverError::Registry { image: _, source: _ }
             | DriverError::Stopped { socket: _ }
             | DriverError::Unready { name: _, reason: _ }
-            | DriverError::Probed { name: _, code: _ }
             | DriverError::Missed { name: _, within: _, source: _ }
-            | DriverError::Ended { command: _, status: _ }
-            | DriverError::Failed { command: _, output: _ }
+            | DriverError::Exited { at: At::Here | At::Host(_), command: _, status: _, said: _ }
+            | DriverError::Signalled { at: _, command: _, signal: _ }
             | DriverError::Forward { host: _, port: _, reason: _ }
-            | DriverError::Exited { host: _, command: _, status: _, said: _ }
-            | DriverError::Signalled { host: _, command: _, signal: _ }
             | DriverError::Unended { host: _, command: _, reason: _ }
             | DriverError::Ssh(_)
             | DriverError::Channel { call: _, source: _ }
@@ -239,20 +292,19 @@ impl From<EngineError> for ExitCode {
             | DriverError::Stalled { call: _, within: _ }
             | DriverError::Mismatch { url: _, pinned: _, found: _ }
             | DriverError::Unpacked { url: _, member: _ }
-            | DriverError::Postgres { role: _, database: _, source: _ }
-            | DriverError::Valkey { user: _, command: _, source: _ } => Self::Unavailable,
+            | DriverError::Postgres { call: _, source: _ }
+            | DriverError::Valkey { call: _, source: _ } => Self::Unavailable,
             DriverError::Allocated { port: _, source: _ } | DriverError::Moved { image: _, digest: _ } => Self::TempFail,
             DriverError::Unanswered { subject: _ }
-            | DriverError::Platformless
             | DriverError::Ported { container: _, source: _ }
-            | DriverError::Gateway(_)
             | DriverError::Request { call: Call::Fetch { url: _ } | Call::Manifest { reference: _ }, source: _ }
             | DriverError::Undecoded { call: _, source: _ }
             | DriverError::Headerless { call: _, header: _ }
             | DriverError::Unparsed { call: _, source: _ }
-            | DriverError::Redirected { url: _, source: _ } => Self::Protocol,
-            DriverError::Bridgeless | DriverError::Unset { project: _, config: _ } | DriverError::Token { project: _, config: _, source: _ } | DriverError::Options | DriverError::Path(_) =>
-                Self::Config,
+            | DriverError::Redirected { url: _, source: _ }
+            | DriverError::Misdigested { call: _, found: _, source: _ }
+            | DriverError::Undigested { at: _, command: _, source: _ } => Self::Protocol,
+            DriverError::Token { call: _, source: _ } | DriverError::Options | DriverError::Path(_) => Self::Config,
             DriverError::Nameless { uid: _ } => Self::NoUser,
             DriverError::Unshared { member: _ }
             | DriverError::Request {
@@ -280,6 +332,7 @@ impl From<EngineError> for ExitCode {
                     | Operation::Lock(_)
                     | Operation::Regroup
                     | Operation::Detach
+                    | Operation::Files
                     | Operation::Listen(_)
                     | Operation::Accept
                     | Operation::Connect(_)
@@ -294,42 +347,59 @@ impl From<EngineError> for ExitCode {
             EngineError::Io { operation: Operation::Start(_), source: _ }
             | EngineError::Unplaced { environment: _ }
             | EngineError::Unshared { owner: _, category: _ }
-            | EngineError::Unfixed { category: _ } => Self::Unavailable,
+            | EngineError::Unfixed { category: _ }
+            | EngineError::Formless { category: _, member: _ } => Self::Unavailable,
             EngineError::Io { operation: Operation::Count, source: _ } | EngineError::System { fact: _, source: _ } => Self::OsErr,
-            EngineError::Encode(_) | EngineError::Resources { app: _, source: _ } => Self::Software,
+            EngineError::Encode(_) | EngineError::Resources { app: _, source: _ } | EngineError::Undrawn { instance: _, secrets: _ } => Self::Software,
             EngineError::Log(_) | EngineError::Absent { environment: _, held: _ } | EngineError::Stranger { app: _, held: _ } | EngineError::Bucket { backend: _, fault: Unbucketed::Filed } =>
                 Self::Usage,
-            EngineError::Definitions { found: Found::Neither, typescript: _, python: _ } => Self::NoInput,
-            EngineError::Definitions { found: Found::Both, typescript: _, python: _ }
-            | EngineError::Failed { definition: _, source: _ }
-            | EngineError::Unwritten(_)
+            EngineError::Definitions { found: Found::Neither } => Self::NoInput,
+            EngineError::Definitions { found: Found::Both }
+            | EngineError::Failed { language: _, source: _ }
+            | EngineError::Unwritten { language: _, output: _ }
+            | EngineError::Unmapped { language: _, source: _ }
             | EngineError::Unset(_)
-            | EngineError::Bucket { backend: _, fault: Unbucketed::Tokenless } => Self::Config,
-            EngineError::Refused { source: _, written: _ } | EngineError::Placed { app: _, source: _ } | EngineError::Unkept { instance: _ } => Self::DataErr,
-            EngineError::Decode { exchange: _, source: _ } | EngineError::Line(_) | EngineError::Unserved { exchange: _, answer: _ } | EngineError::Unheld { label: _ } | EngineError::Closed =>
-                Self::Protocol,
+            | EngineError::Bucket { backend: _, fault: Unbucketed::Tokenless }
+            | EngineError::Secretless { project: _, config: _ } => Self::Config,
+            EngineError::Shaped { source: _, written: _ }
+            | EngineError::Refused { refusals: _, written: _ }
+            | EngineError::Placed { app: _, source: _ }
+            | EngineError::Unexposed { instance: _, secret: _ } => Self::DataErr,
+            EngineError::Decode { exchange: _, source: _ }
+            | EngineError::Line(_)
+            | EngineError::Unserved { exchange: _, answer: _ }
+            | EngineError::Unheld { label: _ }
+            | EngineError::Closed { exchange: _ } => Self::Protocol,
             EngineError::Driver(errors) => driver(errors.first()),
-            EngineError::Plan(error) => plan(&error),
+            EngineError::Plan(errors) => plan(errors.first()),
             EngineError::Store(error) => match error {
                 StoreError::Held { backend: _, unit: _, holder: _ } | StoreError::Changed { backend: _, unit: _ } => Self::TempFail,
                 StoreError::Cloudflare { call: _, status: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, reasons: _ }
                 | StoreError::Answered { bucket: _, method: _, object: _, status: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, body: _ } => Self::NoPerm,
-                StoreError::Unlocking { bucket: _, status: _ }
-                | StoreError::Answered { bucket: _, method: _, object: _, status: StatusCode::NOT_FOUND, body: _ }
+                StoreError::Answered { bucket: _, method: _, object: _, status: StatusCode::NOT_FOUND, body: _ }
                 | StoreError::Accounts { count: _ }
                 | StoreError::Bucket { bucket: _, source: _ }
                 | StoreError::Lost(_)
-                | StoreError::Unread { file: _, source: _ }
+                | StoreError::Unread { at: _, source: _ }
+                | StoreError::Unconditional { bucket: _ }
+                | StoreError::Token(_)
                 | StoreError::Sealed { object: _, source: _ } => Self::DataErr,
                 StoreError::Cloudflare { call: _, status: _, reasons: _ }
                 | StoreError::Answered { bucket: _, method: _, object: _, status: _, body: _ }
-                | StoreError::Request(_)
-                | StoreError::Body(_) => Self::Unavailable,
-                StoreError::Unreadable { at: _, source: _ }
-                | StoreError::Listing { bucket: _, source: _ }
+                | StoreError::Exchanged {
+                    bucket: _,
+                    method: _,
+                    object: _,
+                    source: zirbana_store::Exchange::Sent(_) | zirbana_store::Exchange::Broken(_) | zirbana_store::Exchange::Stalled { within: _ },
+                }
+                | StoreError::Called { call: _, source: zirbana_store::Exchange::Sent(_) | zirbana_store::Exchange::Broken(_) | zirbana_store::Exchange::Stalled { within: _ } } => Self::Unavailable,
+                StoreError::Listing { bucket: _, source: _ }
                 | StoreError::Untagged { bucket: _, object: _ }
-                | StoreError::Unicode { bucket: _, source: _ } => Self::Protocol,
-                StoreError::Seal(_) | StoreError::Http(_) => Self::Software,
+                | StoreError::Unicode { bucket: _, source: _ }
+                | StoreError::Undecoded { call: _, source: _ } => Self::Protocol,
+                StoreError::Seal(_)
+                | StoreError::Exchanged { bucket: _, method: _, object: _, source: zirbana_store::Exchange::Request(_) }
+                | StoreError::Called { call: _, source: zirbana_store::Exchange::Request(_) } => Self::Software,
                 StoreError::Io(source) => source.into(),
             },
             EngineError::Locked { lock: _ } => Self::TempFail,
@@ -352,7 +422,7 @@ impl From<EngineError> for ExitCode {
 #[expect(clippy::trivially_copy_pass_by_ref, reason = "`thiserror` hands each field of a variant to its `fmt` function by reference")]
 fn bucket(backend: &Name, fault: &Unbucketed, out: &mut fmt::Formatter<'_>) -> fmt::Result {
     match fault {
-        Unbucketed::Tokenless => write!(out, "`{}` is unset, where it reaches `{backend}-state`, the bucket of the backend's stored state", cloudflare::TOKEN),
+        Unbucketed::Tokenless => write!(out, "`{}` is unset, where it reaches `{}`, the bucket of the backend's stored state", cloudflare::TOKEN, zirbana_store::bucket(backend)),
         Unbucketed::Filed => write!(
             out,
             "backend `{backend}` keeps its stored state in files under this home, which hold no lock of a unit, since a bucket holds it only where \
@@ -363,7 +433,8 @@ fn bucket(backend: &Name, fault: &Unbucketed, out: &mut fmt::Formatter<'_>) -> f
 }
 
 #[expect(clippy::trivially_copy_pass_by_ref, reason = "`thiserror` hands each field of a variant to its `fmt` function by reference")]
-fn definitions(found: &Found, typescript: &&str, python: &&str, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+fn definitions(found: &Found, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let (typescript, python) = (Language::TypeScript.file(), Language::Python.file());
     match found {
         Found::Neither => write!(out, "this directory holds no definition, `{typescript}` or `{python}`"),
         Found::Both => write!(out, "this directory holds both `{typescript}` and `{python}`, where a definition is one file"),
@@ -371,11 +442,19 @@ fn definitions(found: &Found, typescript: &&str, python: &&str, out: &mut fmt::F
 }
 
 #[expect(clippy::ref_option, reason = "`thiserror` hands each field of a variant to its `fmt` function by reference")]
-fn refused(_: &DocumentError, written: &Option<(PathBuf, NonZero<u32>)>, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+fn site(written: &Option<(PathBuf, NonZero<u32>)>, out: &mut fmt::Formatter<'_>) -> fmt::Result {
     match written {
         Some((file, line)) => write!(out, "the definition printed a document this engine refuses, written at {}:{line}", file.display()),
         None => out.write_str("the definition printed a document this engine refuses"),
     }
+}
+
+fn stored(error: &StoreError, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(out, "{}", Report::new(error))?;
+    if let StoreError::Held { backend: _, unit, holder: _ } = error {
+        return write!(out, "\nnext: {} unlock {unit}", env!("CARGO_BIN_NAME"));
+    }
+    Ok(())
 }
 
 #[expect(clippy::ref_option, reason = "`thiserror` hands each field of a variant to its `fmt` function by reference")]

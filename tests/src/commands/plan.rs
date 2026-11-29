@@ -1,13 +1,11 @@
-use core::iter;
 use std::ffi::OsString;
 use std::io;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use rstest::rstest;
 use sysexits::ExitCode;
 use sysexits::error::TryFromExitStatusError;
 use tempfile::TempDir;
-use zirbana_planner::docker::access::{Login, regrouped};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -76,7 +74,7 @@ fn a_document_the_resolver_refuses_ends_the_command_before_it_reaches_this_compu
     &["plan", "production"],
     &[("CLOUDFLARE_API_TOKEN", "zirbana-trial-token")],
     Ok(ExitCode::Config),
-    "error: `DOPPLER_TOKEN` is unset, where it reads the config `production` of Doppler's project `tools`\n"
+    "error: `DOPPLER_TOKEN` is unset, where it reads the config `production` of Doppler project `tools`\n"
 )]
 #[case::apply_of_a_named_environment(
     &["apply", "production"],
@@ -124,25 +122,5 @@ fn a_daemon_whose_program_this_computer_lacks_is_refused_at_planning(
 fn arguments_and_a_filter_the_engine_cannot_read_exit_usage_naming_them(#[case] command: &[&str], #[case] variables: &[(&str, &str)], #[case] named: &str) -> io::Result<()> {
     let (status, stderr, stdout, left) = ran(PLACED, command, variables)?;
     assert_eq!((status, stderr.contains(named), stdout, left), (Ok(ExitCode::Usage), true, String::new(), Vec::new()), "{command:?} {variables:?}: {stderr}");
-    Ok(())
-}
-
-// --- [REGROUP]
-
-#[test]
-fn a_run_again_under_the_docker_group_hands_exec_s_command_its_own_words_alone() -> io::Result<()> {
-    const APP: &str = r#"export default { schema: "<version>", backend: "tools", apps: [{ id: "app:web", source: { node: { folder: "./web" } } }] };"#;
-    let root = TempDir::new_in(env!("CARGO_MANIFEST_DIR"))?;
-    fs_err::write(root.path().join("backend.ts"), APP.replace("<version>", env!("CARGO_PKG_VERSION")))?;
-    let login = Login { name: "zirbana-trial".parse().map_err(io::Error::other)?, uid: 1000 };
-    let invocation = iter::chain([env!("CARGO_BIN_FILE_ZIRBANA_CLI_zirbana"), "exec", "web", "--", "printf", "%s|"], ["--home", "/var/empty", "it's", "two words", "--path"]);
-    let [_, _, _, line] = regrouped("docker:x:989:zirbana-trial\n", &login, &[1000], invocation).map_err(io::Error::other)?;
-    let output = Command::new("/bin/sh").arg("-c").arg(&line).current_dir(root.path()).env("HOME", root.path()).stdin(Stdio::null()).output()?;
-    assert_eq!(
-        (output.status.code(), String::from_utf8_lossy(&output.stdout).into_owned()),
-        (Some(0), "--home|/var/empty|it's|two words|--path|".to_owned()),
-        "`/bin/sh -c {line:?}`, the line `sg docker -c` hands its shell, with the home in `HOME` alone: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
     Ok(())
 }

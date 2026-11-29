@@ -7,7 +7,7 @@ use tempfile::NamedTempFile;
 use tokio::task;
 use zirbana_types::{Name, read};
 
-use crate::{Record, StoreError};
+use crate::{Record, StoreError, Stored};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -27,22 +27,25 @@ where R: Read {
     fs_err::File::open(folder)?.sync_all()
 }
 
-pub async fn updated<F>(store: &Path, backend: &Name, change: F) -> Result<Record, StoreError>
-where F: FnOnce(&Record) -> Result<Record, StoreError> + Send + 'static {
+pub async fn updated<F, T>(store: &Path, backend: &Name, change: F) -> Result<(Record, T), StoreError>
+where
+    F: FnOnce(&Record) -> Result<(Record, T), StoreError> + Send + 'static,
+    T: Send + 'static,
+{
     let (store, [file, lock]) = (store.to_owned(), files(store, backend));
     let kept = task::spawn_blocking(move || {
         created(&store)?;
         let held = fs_err::OpenOptions::new().write(true).create(true).truncate(false).open(lock)?;
         held.lock()?;
         let record = match fs_err::read(&file) {
-            Ok(bytes) => read(&bytes).map_err(|source| StoreError::Unread { file: file.clone(), source })?,
+            Ok(bytes) => read(&bytes).map_err(|source| StoreError::Unread { at: Stored::File(file.clone()), source })?,
             Err(absent) if absent.kind() == io::ErrorKind::NotFound => Record::default(),
             Err(source) => return Err(source.into()),
         };
-        let next = change(&record)?;
+        let (next, told) = change(&record)?;
         let bytes = serde_json::to_vec_pretty(&next).map_err(io::Error::from)?;
         written(&file, Permissions::from_mode(0o600), bytes.as_slice())?;
-        Ok(next)
+        Ok((next, told))
     });
     kept.await.map_err(io::Error::from)?
 }

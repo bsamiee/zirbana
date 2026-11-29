@@ -8,24 +8,27 @@ use std::slice;
 
 use bollard_stubs::models::{
     ContainerConfig, ContainerCreateBody, ContainerInspectResponse, ContainerSummary, ContainerUpdateBody, EndpointSettings, HostConfig, HostConfigLogConfig, Mount, MountType, Network,
-    NetworkCreateRequest, NetworkingConfig, PortBinding, RestartPolicy, RestartPolicyNameEnum,
+    NetworkCreateRequest, NetworkSettings, NetworkingConfig, PortBinding, RestartPolicy, RestartPolicyNameEnum,
 };
 use jiff::{Timestamp, ToSpan as _};
-use nonempty_collections::nev;
+use nonempty_collections::{NEVec, nev};
+use oci_spec::OciSpecError;
 use oci_spec::distribution::{ParseError, Reference};
+use oci_spec::image::{Digest, Platform, PlatformBuilder};
 use rstest::rstest;
-use secrecy::SecretString;
 use serde_json::error::Category;
 use serde_json::{Value, json};
 use zirbana_catalog::{Digests, Member};
 use zirbana_document::{Container, DocumentError};
 use zirbana_planner::docker::deadline::Record;
 use zirbana_planner::docker::{
-    Change, Daemon, Gateway, Image, Pull, Route, Signer, Steps, Store, Wanted, allocated, config_hash, endpoint, image, images, outdated, planned, registry, tunnelled, wanted,
+    Change, Daemon, Gateway, Image, Observed, Project, Pull, Route, Signer, Steps, Store, Wanted, allocated, config_hash, endpoint, image, images, outdated, planned, project, registry, tunnelled,
+    wanted,
 };
+use zirbana_planner::folder::Home;
 use zirbana_planner::{Held, Holder, PlanError};
 use zirbana_resolver::{Keep, resolved};
-use zirbana_types::{AuthConfig, AuthConfigError, Credential, Name, Os, Refusal, Registry};
+use zirbana_types::{AuthConfig, AuthConfigError, Name, Os, Refusal, Registry};
 
 use crate::document::decode;
 
@@ -55,6 +58,8 @@ pub(crate) enum Failure {
     Document(#[from] DocumentError),
     #[error(transparent)]
     Refused(#[from] Refusal),
+    #[error("{}", _0.first())]
+    Resolved(NEVec<Refusal>),
     #[error(transparent)]
     Plan(#[from] PlanError),
     #[error(transparent)]
@@ -63,15 +68,35 @@ pub(crate) enum Failure {
     Decoded(#[from] serde_path_to_error::Error<serde_json::Error>),
     #[error(transparent)]
     Reference(#[from] ParseError),
+    #[error(transparent)]
+    Oci(#[from] OciSpecError),
     #[error("{0} containers where the document declares one")]
     Containers(usize),
     #[error("`images` gave no image of `{0}`")]
     Imageless(Reference),
+    #[error(transparent)]
+    Auth(#[from] AuthConfigError),
+    #[error("the auth config holds no credential")]
+    Unheld,
+    #[error("{}", _0.first())]
+    Plans(NEVec<PlanError>),
+    #[error("the reverse proxy holds no fronts file")]
+    Unfronted,
+    #[error("`parts` gave no machine of the one part it was handed")]
+    Machineless,
+}
+
+impl From<NEVec<PlanError>> for Failure {
+    fn from(value: NEVec<PlanError>) -> Self { Self::Plans(value) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [FIXTURES]
+
+pub(crate) fn tools() -> Result<Project, Failure> { Ok(project(&Name::try_new("tools")?, &Name::try_new("local")?)) }
+
+pub(crate) fn platform(arch: &str) -> Result<Platform, Failure> { Ok(PlatformBuilder::default().os("linux").architecture(arch).build()?) }
 
 pub(crate) fn labels<const N: usize>(pairs: [(&str, &str); N]) -> HashMap<String, String> { pairs.into_iter().map(|(key, value)| (key.to_owned(), value.to_owned())).collect() }
 
@@ -82,7 +107,7 @@ pub(crate) fn logs() -> HostConfigLogConfig {
 
 pub(crate) fn row(name: &str, fields: &str, system: Os) -> Result<Container<Keep>, Failure> {
     let document = decode(&format!(r#"{{"schema":"<version>","backend":"tools","local":{{"containers":[{{"id":"container:{name}","image":"busybox:1.37.0"{fields}}}]}}}}"#))?;
-    let resources = resolved(&document, system).map_err(DocumentError::Rules)?;
+    let resources = resolved(&document, system).map_err(Failure::Resolved)?;
     let [container] = <[Container<Keep>; 1]>::try_from(resources.containers).map_err(|containers| Failure::Containers(containers.len()))?;
     Ok(container)
 }
@@ -92,8 +117,8 @@ fn wanted_of(container: &Container<Keep>, system: Os, observed: &[ContainerInspe
         Os::Linux => Gateway::Bridge(BRIDGE),
         Os::Macos => Gateway::Lima,
     };
-    let read = images([(&container.image, &Pull::Anonymous { digest: DIGEST.to_owned() })], Ok(&AuthConfig::default()))?;
-    Ok(wanted(PROJECT, container, gateway, read.get(&container.image).ok_or_else(|| Failure::Imageless(container.image.clone()))?, NOW, observed, records)?)
+    let read = images([(&container.image, &Pull::Anonymous { digest: DIGEST.parse()? })], Ok(&AuthConfig::default()))?;
+    Ok(wanted(&tools()?, container, gateway, read.get(&container.image).ok_or_else(|| Failure::Imageless(container.image.clone()))?, NOW, observed, records)?)
 }
 
 pub(crate) fn search(fields: &str, system: Os) -> Result<Wanted, Failure> { wanted_of(&row("search", fields, system)?, system, &[], &BTreeMap::new()) }
@@ -104,6 +129,7 @@ pub(crate) fn holding(wanted: &Wanted) -> ContainerInspectResponse {
         name: Some(format!("/{}", wanted.name)),
         config: Some(ContainerConfig { image: wanted.body.image.clone(), labels: wanted.body.labels.clone(), ..ContainerConfig::default() }),
         host_config: wanted.body.host_config.clone(),
+        network_settings: Some(NetworkSettings { networks: wanted.body.networking_config.as_ref().and_then(|config| config.endpoints_config.clone()), ..NetworkSettings::default() }),
         ..ContainerInspectResponse::default()
     }
 }
@@ -145,7 +171,7 @@ fn bare_container_reaches_docker_named_labelled_and_kept_by_the_defaults_of_this
         },
         started: true,
         gate: None,
-        routes: nev![Route::Registry { reference: IMAGE.to_owned(), signer: None }],
+        image: Image { name: IMAGE.to_owned(), digest: DIGEST.parse()?, routes: nev![Route::Registry { reference: IMAGE.to_owned(), signer: None }] },
         uploads: Vec::new(),
     };
     assert_eq!(search("", system)?, want, "a bare container of `busybox:1.37.0` on {system:?}");
@@ -287,7 +313,7 @@ fn held_container_is_planned_from_its_labels_and_the_settings_docker_changes_in_
 ) -> Result<(), Failure> {
     let bare = search("", Os::Linux)?;
     let (held, stated) = (observed(holding(&bare)), stated(bare));
-    let steps = planned(PROJECT, slice::from_ref(&stated), &[], slice::from_ref(&held), &[owned()], &[], &[])?;
+    let steps = planned(&tools()?, slice::from_ref(&stated), &[], &Observed { containers: vec![held.clone()], networks: vec![owned()], ..Observed::default() })?;
     assert_eq!(steps.waves, vec![vec![want(stated)]], "held as {held:?}");
     Ok(())
 }
@@ -298,13 +324,13 @@ fn held_container_is_planned_from_its_labels_and_the_settings_docker_changes_in_
 #[case::probed_by_its_health_check(r#","keep":{"ready":{"exec":["true"]}}"#, &[(IMAGE, DIGEST)])]
 fn first_container_of_a_project_takes_its_pulls_and_network_before_it(#[case] fields: &str, #[case] pulls: &[(&str, &str)]) -> Result<(), Failure> {
     let search = search(fields, Os::Linux)?;
-    let pulled = pulls
-        .iter()
-        .map(|(name, digest)| Change::Pull(Image { name: (*name).to_owned(), digest: (*digest).to_owned(), routes: nev![Route::Registry { reference: (*name).to_owned(), signer: None }] }));
+    let pulled =
+        pulls.iter().map(|(name, digest)| Ok(Change::Pull(Image { name: (*name).to_owned(), digest: digest.parse()?, routes: nev![Route::Registry { reference: (*name).to_owned(), signer: None }] })));
+    let pulled = pulled.collect::<Result<Vec<_>, Failure>>()?;
     let bridge =
         NetworkCreateRequest { name: "zirbana.tools.local".to_owned(), driver: Some("bridge".to_owned()), labels: Some(labels([("zirbana.project", PROJECT)])), ..NetworkCreateRequest::default() };
-    let want = Steps { prepared: pulled.chain([Change::CreateNetwork(bridge)]).collect(), waves: vec![vec![Change::Create(search.clone())]], cleared: Vec::new() };
-    assert_eq!(planned(PROJECT, slice::from_ref(&search), &[], &[], &[], &[], &[])?, want, "fields: {fields}");
+    let want = Steps { prepared: pulled.into_iter().chain([Change::CreateNetwork(bridge)]).collect(), waves: vec![vec![Change::Create(search.clone())]], cleared: Vec::new() };
+    assert_eq!(planned(&tools()?, slice::from_ref(&search), &[], &Observed::default())?, want, "fields: {fields}");
     Ok(())
 }
 
@@ -331,7 +357,7 @@ fn objects_of_its_project_no_row_wants_are_removed_and_every_other_is_left() -> 
         waves: vec![vec![Change::Unchanged { name: SEARCH.to_owned() }]],
         cleared: vec![Change::RemoveNetwork { name: "zirbana.tools.local.old".to_owned() }],
     };
-    assert_eq!(planned(PROJECT, slice::from_ref(&search), &[], &observed, &networks, &[], &[])?, want, "observed {observed:?}");
+    assert_eq!(planned(&tools()?, slice::from_ref(&search), &[], &Observed { containers: observed.clone(), networks: networks.to_vec(), ..Observed::default() })?, want, "observed {observed:?}");
     Ok(())
 }
 
@@ -347,7 +373,7 @@ fn backend_with_no_row_leaves_nothing_in_docker_but_what_a_session_holds(
     #[case] want: fn() -> Steps,
 ) -> Result<(), Failure> {
     let held = observed(holding(&search("", Os::Linux)?));
-    assert_eq!(planned(PROJECT, &[], &[], slice::from_ref(&held), &[owned()], &[], &[])?, want(), "held {held:?}");
+    assert_eq!(planned(&tools()?, &[], &[], &Observed { containers: vec![held.clone()], networks: vec![owned()], ..Observed::default() })?, want(), "held {held:?}");
     Ok(())
 }
 
@@ -371,7 +397,8 @@ fn name_held_outside_its_project_fails_the_plan_naming_each_holder() -> Result<(
         Held { name: SEARCH.to_owned(), holder: Holder::Container(Some("ab23456789ab".to_owned())) },
         Held { name: "zirbana.tools.local".to_owned(), holder: Holder::Network(None) }
     ];
-    assert_matches!(planned(PROJECT, &rows, &[], &[], &networks, &listed, &[]), Err(PlanError::Held(held)) if held == want, "`search`, `cache`, and the network held, `indexer` listed");
+    let observed = Observed { networks: networks.to_vec(), listed: listed.to_vec(), ..Observed::default() };
+    assert_matches!(planned(&tools()?, &rows, &[], &observed), Err(PlanError::Held(held)) if held == want, "`search`, `cache`, and the network held, `indexer` listed");
     Ok(())
 }
 
@@ -414,9 +441,9 @@ fn expiring_container_takes_the_deadline_in_force_of_the_one_it_replaces_and_no_
 #[test]
 fn deadline_past_the_last_instant_fails() -> Result<(), Failure> {
     let now = Timestamp::MAX.checked_sub(1.hour())?;
-    let (container, pulled) = (row("search", EXPIRING, Os::Linux)?, Pull::Anonymous { digest: DIGEST.to_owned() });
+    let (container, pulled) = (row("search", EXPIRING, Os::Linux)?, Pull::Anonymous { digest: DIGEST.parse()? });
     let read = images([(&container.image, &pulled)], Ok(&AuthConfig::default()))?;
-    let refused = wanted(PROJECT, &container, Gateway::Lima, read.get(&container.image).ok_or_else(|| Failure::Imageless(container.image.clone()))?, now, &[], &BTreeMap::new());
+    let refused = wanted(&tools()?, &container, Gateway::Lima, read.get(&container.image).ok_or_else(|| Failure::Imageless(container.image.clone()))?, now, &[], &BTreeMap::new());
     assert_matches!(refused, Err(PlanError::Instant(error)) if error.is_range(), "two days after {now}");
     Ok(())
 }
@@ -428,12 +455,12 @@ fn deadline_past_the_last_instant_fails() -> Result<(), Failure> {
 #[case::graph_driver(Store::Graph, "sha256:2222222222222222222222222222222222222222222222222222222222222222")]
 fn app_image_is_pulled_through_the_tunnel_at_its_manifest_and_held_under_its_stores_digest(#[case] store: Store, #[case] held: &str) -> Result<(), Failure> {
     let digests = Digests {
-        manifest: "sha256:1111111111111111111111111111111111111111111111111111111111111111".to_owned(),
-        config: "sha256:2222222222222222222222222222222222222222222222222222222222222222".to_owned(),
+        manifest: "sha256:1111111111111111111111111111111111111111111111111111111111111111".parse::<Digest>()?,
+        config: "sha256:2222222222222222222222222222222222222222222222222222222222222222".parse::<Digest>()?,
     };
-    let daemon = Daemon { platform: "linux/amd64".to_owned(), store, loopback: true, gateway: Gateway::Lima };
+    let daemon = Daemon { platform: platform("amd64")?, store, loopback: true, gateway: Gateway::Lima };
     let reference = "127.0.0.1:43901/tools/web@sha256:1111111111111111111111111111111111111111111111111111111111111111".to_owned();
-    let want = Image { name: held.to_owned(), digest: held.to_owned(), routes: nev![Route::Registry { reference, signer: None }] };
+    let want = Image { name: held.to_owned(), digest: held.parse()?, routes: nev![Route::Registry { reference, signer: None }] };
     assert_eq!(tunnelled(&Name::try_new("tools")?, &Name::try_new("web")?, 43901, &digests, &daemon)?, want, "the image of `web` on {store:?}");
     let untunnelled = Daemon { loopback: false, ..daemon };
     assert_matches!(tunnelled(&Name::try_new("tools")?, &Name::try_new("web")?, 43901, &digests, &untunnelled), Err(PlanError::Untunnelled), "a Docker that pulls no plain HTTP from loopback");
@@ -442,34 +469,53 @@ fn app_image_is_pulled_through_the_tunnel_at_its_manifest_and_held_under_its_sto
 
 #[test]
 fn member_built_here_is_pulled_from_each_registry_at_its_manifest_then_built_and_held_under_its_stores_digest() -> Result<(), Failure> {
-    let on = |platform: &str, store| image(Member::Postgres, &Daemon { platform: platform.to_owned(), store, loopback: true, gateway: Gateway::Lima });
-    let (containerd, graph) = (on("linux/arm64", Store::Containerd)?, on("linux/arm64", Store::Graph)?);
+    let on = |arch: &str, store| Ok::<_, Failure>(image(Member::Postgres, &Daemon { platform: platform(arch)?, store, loopback: true, gateway: Gateway::Lima }));
+    let (containerd, graph) = (on("arm64", Store::Containerd)??, on("arm64", Store::Graph)??);
     let routes = containerd.routes.iter().map(Route::to_string).collect::<Vec<_>>();
     let [ghcr, docker] = ["ghcr.io/bsamiee/zirbana-postgres:19", "docker.io/bsamiee/zirbana-postgres:19"].map(|repository| format!("{repository}@{}", containerd.name));
     assert_eq!(routes, [ghcr, docker, "a build of ghcr.io/bsamiee/zirbana-postgres:19 for linux/arm64".to_owned()], "routes on containerd");
-    assert_eq!((graph.routes == containerd.routes, graph.name == graph.digest, graph.name != containerd.name), (true, true, true), "graph {graph:?}, containerd {containerd:?}");
-    assert_matches!(on("linux/riscv64", Store::Containerd), Err(PlanError::Unbuilt { platform }) if platform == "linux/riscv64", "a platform the pin builds no image of");
+    assert_eq!((graph.routes == containerd.routes, graph.name == graph.digest.to_string(), graph.name != containerd.name), (true, true, true), "graph {graph:?}, containerd {containerd:?}");
+    let riscv = platform("riscv64")?;
+    assert_matches!(on("riscv64", Store::Containerd)?, Err(PlanError::Unbuilt { platform }) if *platform == riscv, "a platform the pin builds no image of");
     Ok(())
 }
 
 #[test]
-fn engines_registry_is_pulled_at_its_pin_and_publishes_on_loopback_alone_over_its_own_volume_with_bounded_logs() {
+fn engines_registry_is_pulled_at_its_pin_and_publishes_on_loopback_alone_over_its_own_volume_with_bounded_logs() -> Result<(), Failure> {
     const DISTRIBUTION: &str = "ghcr.io/distribution/distribution:3.1.2@sha256:d106962e6fe3fa69c178cec77eeeee5edb626b8df6535b7bd6b95e658a0a5ca9";
-    let routes = nev![Route::Registry { reference: DISTRIBUTION.to_owned(), signer: None }];
-    let image = Image { name: DISTRIBUTION.to_owned(), digest: "sha256:d106962e6fe3fa69c178cec77eeeee5edb626b8df6535b7bd6b95e658a0a5ca9".to_owned(), routes: routes.clone() };
+    let wanted = registry(Gateway::Bridge(BRIDGE))?;
+    let image = Image {
+        name: DISTRIBUTION.to_owned(),
+        digest: "sha256:d106962e6fe3fa69c178cec77eeeee5edb626b8df6535b7bd6b95e658a0a5ca9".parse()?,
+        routes: nev![Route::Registry { reference: DISTRIBUTION.to_owned(), signer: None }],
+    };
     let loopback = PortBinding { host_ip: Some("127.0.0.1".to_owned()), host_port: None };
-    let volume = Mount { target: Some("/var/lib/registry".to_owned()), source: Some("zirbana.registry".to_owned()), typ: Some(MountType::VOLUME), ..Mount::default() };
-    let host_config = HostConfig { port_bindings: Some(HashMap::from([("5000/tcp".to_owned(), Some(vec![loopback]))])), mounts: Some(vec![volume]), log_config: Some(logs()), ..HostConfig::default() };
-    let body = ContainerCreateBody { image: Some(DISTRIBUTION.to_owned()), labels: Some(labels([("zirbana.project", "registry")])), host_config: Some(host_config), ..ContainerCreateBody::default() };
-    let want = Wanted { name: "zirbana.registry".to_owned(), body, started: true, gate: None, routes, uploads: Vec::new() };
-    assert_eq!(registry(), (image, want), "`zirbana.registry`, outside every backend's project");
+    let volume = Mount { target: Some("/var/lib/registry".to_owned()), source: Some("zirbana.registry.distribution".to_owned()), typ: Some(MountType::VOLUME), ..Mount::default() };
+    let host = wanted.body.host_config.clone().unwrap_or_default();
+    let labelled = |key: &str| wanted.body.labels.as_ref().and_then(|labels| labels.get(key)).cloned();
+    let probed = wanted.gate.as_ref().and_then(|gate| gate.probe.as_ref()).map(|probe| probe.last().clone());
+    assert_eq!(
+        (wanted.name.as_str(), &wanted.image, wanted.started, host.port_bindings, host.mounts, host.log_config, labelled("zirbana.project"), probed),
+        (
+            "zirbana.registry.distribution",
+            &image,
+            true,
+            Some(HashMap::from([("5000/tcp".to_owned(), Some(vec![loopback]))])),
+            Some(vec![volume]),
+            Some(logs()),
+            Some("registry".to_owned()),
+            Some("http://127.0.0.1:5000/v2/".to_owned())
+        ),
+        "`zirbana.registry.distribution` of project `registry`, outside every backend's project"
+    );
+    Ok(())
 }
 
 fn pulled_at_three_registries(decoded: Result<&AuthConfig, &AuthConfigError>) -> Result<Result<(), PlanError>, Failure> {
     let [public, hub, ghcr] = ["busybox:1.37.0", "docker.io/bsamiee/zirbana-trial-private:1", "ghcr.io/bsamiee/zirbana-trial-private:1"].map(str::parse::<Reference>);
     let (public, hub, ghcr) = (public?, hub?, ghcr?);
     let (anonymous, at_hub, at_ghcr) =
-        (Pull::Anonymous { digest: DIGEST.to_owned() }, Pull::Unauthorized { host: Registry::try_new("docker.io")? }, Pull::Unauthorized { host: Registry::try_new("ghcr.io")? });
+        (Pull::Anonymous { digest: DIGEST.parse()? }, Pull::Unauthorized { host: Registry::try_new("docker.io")? }, Pull::Unauthorized { host: Registry::try_new("ghcr.io")? });
     Ok(images([(&ghcr, &at_ghcr), (&public, &anonymous), (&hub, &at_hub)], decoded).map(drop))
 }
 
@@ -507,24 +553,28 @@ fn a_pull_a_registry_signs_beside_a_held_value_that_does_not_decode_is_refused_n
 fn a_held_value_that_does_not_decode_leaves_a_plan_that_signs_nothing_to_run() -> Result<(), Failure> {
     let undecoded = r#"{"auths":{"ghcr.io":"Aladdin:open sesame"}}"#.parse::<AuthConfig>();
     let public = "busybox:1.37.0".parse::<Reference>()?;
-    let read = images([(&public, &Pull::Anonymous { digest: DIGEST.to_owned() })], undecoded.as_ref())?;
-    let want = Image { name: IMAGE.to_owned(), digest: DIGEST.to_owned(), routes: nev![Route::Registry { reference: IMAGE.to_owned(), signer: None }] };
+    let read = images([(&public, &Pull::Anonymous { digest: DIGEST.parse()? })], undecoded.as_ref())?;
+    let want = Image { name: IMAGE.to_owned(), digest: DIGEST.parse()?, routes: nev![Route::Registry { reference: IMAGE.to_owned(), signer: None }] };
     assert_eq!(read.get(&public), Some(&want), "`busybox:1.37.0` read anonymously beside a value refused at `auths.ghcr.io`");
     Ok(())
 }
 
 #[test]
 fn a_signed_pull_carries_its_signer_into_the_pull_and_prints_only_its_host() -> Result<(), Failure> {
-    fn signer(host: &str) -> Result<Signer, Refusal> { Ok(Signer { host: Registry::try_new(host)?, credential: Credential { user: "Aladdin".to_owned(), token: SecretString::from("open sesame") } }) }
+    fn signer() -> Result<Signer, Failure> {
+        let held = r#"{"auths":{"https://index.docker.io/v1/":{"auth":"QWxhZGRpbjpvcGVuIHNlc2FtZQ=="}}}"#.parse::<AuthConfig>()?;
+        let credential = held.auths.into_values().next().ok_or(Failure::Unheld)?;
+        Ok(Signer { host: Registry::try_new("docker.io")?, credential })
+    }
     let container = row("search", "", Os::Linux)?;
-    let pulled = Pull::Signed { digest: DIGEST.to_owned(), signer: signer("docker.io")? };
+    let pulled = Pull::Signed { digest: DIGEST.parse()?, signer: signer()? };
     let read = images([(&container.image, &pulled)], Ok(&AuthConfig::default()))?;
-    let search = wanted(PROJECT, &container, Gateway::Bridge(BRIDGE), read.get(&container.image).ok_or_else(|| Failure::Imageless(container.image.clone()))?, NOW, &[], &BTreeMap::new())?;
-    let steps = planned(PROJECT, slice::from_ref(&search), &[], &[], &[], &[], &[])?;
-    let route = Route::Registry { reference: IMAGE.to_owned(), signer: Some(signer("docker.io")?) };
+    let search = wanted(&tools()?, &container, Gateway::Bridge(BRIDGE), read.get(&container.image).ok_or_else(|| Failure::Imageless(container.image.clone()))?, NOW, &[], &BTreeMap::new())?;
+    let steps = planned(&tools()?, slice::from_ref(&search), &[], &Observed::default())?;
+    let route = Route::Registry { reference: IMAGE.to_owned(), signer: Some(signer()?) };
     #[cfg_attr(dylint_lib = "rasm_lints", expect(stringified_error, reason = "What its `Debug` prints is the behavior under test, which shows no credential"))]
     let shown = format!("{steps:?}");
-    assert_eq!(steps.prepared.first(), Some(&Change::Pull(Image { name: IMAGE.to_owned(), digest: DIGEST.to_owned(), routes: nev![route.clone()] })), "steps {shown}");
+    assert_eq!(steps.prepared.first(), Some(&Change::Pull(Image { name: IMAGE.to_owned(), digest: DIGEST.parse()?, routes: nev![route.clone()] })), "steps {shown}");
     assert_eq!(
         (route.to_string(), shown.contains("Aladdin") || shown.contains("open sesame")),
         (format!("{IMAGE} signed by docker.io"), false),
@@ -539,7 +589,7 @@ fn a_signed_pull_carries_its_signer_into_the_pull_and_prints_only_its_host() -> 
 #[case::mac(Os::Macos, "/Users/ada/.zirbana/lima/zirbana/sock/docker.sock")]
 #[case::linux(Os::Linux, "/var/run/docker.sock")]
 fn docker_of_this_computer_answers_at_the_socket_its_system_holds(#[case] os: Os, #[case] socket: &str) {
-    assert_eq!(endpoint(os, Path::new("/Users/ada")), PathBuf::from(socket), "on {os:?}");
+    assert_eq!(endpoint(os, Home::User(Path::new("/Users/ada"))), PathBuf::from(socket), "on {os:?}");
 }
 
 #[rstest]

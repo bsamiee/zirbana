@@ -1,5 +1,5 @@
 use core::num::NonZero;
-use core::{assert_matches, iter};
+use core::{assert_matches, iter, time};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt as _;
@@ -9,9 +9,10 @@ use nonempty_collections::NEVec;
 use rstest::rstest;
 use zirbana_document::{CommandLine, Daemon, Document, DocumentError, Program};
 use zirbana_planner::PlanError;
-use zirbana_planner::supervisor::{Act, Change, Status, disabled, files, labels, located, planned, prefixed, status, timer};
+use zirbana_planner::folder::Home;
+use zirbana_planner::supervisor::{Act, Change, File, Observed, Shown, Status, disabled, files, labels, located, planned, prefixed, shown, timer};
 use zirbana_resolver::{Keep, Resources, resolved};
-use zirbana_types::{By, Duration, Field, Kind, Name, Os, Ready, Refusal, Rule, Scope, Subject, Supervisor, TcpProbe};
+use zirbana_types::{By, Duration, Field, Kind, Name, Os, Probe, Ready, Refusal, Rule, Scope, Subject, Supervisor};
 
 use crate::document::decode;
 
@@ -32,6 +33,8 @@ const MANUAL: &str = r#","keep":{"start":"manual"}"#;
 
 const RUNNING: Status = Status::Running { pid: NonZero::new(4_242).unwrap() };
 
+const STOP: time::Duration = time::Duration::from_secs(11);
+
 // --- [ERRORS] --------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
@@ -44,6 +47,8 @@ enum Failure {
     Resolved(NEVec<Refusal>),
     #[error(transparent)]
     Plan(#[from] PlanError),
+    #[error("a case meant to plan fails, first {}", .0.first())]
+    Planned(NEVec<PlanError>),
     #[error("a case resolves {0} daemons, where it states another count")]
     Daemons(usize),
 }
@@ -75,18 +80,29 @@ fn home(os: Os) -> &'static Path {
     })
 }
 
-fn rendered(os: Os, daemon: &Daemon<Keep, Scope>) -> Result<BTreeMap<PathBuf, Vec<u8>>, Failure> { Ok(files(os, &prefix()?, daemon, home(os))?) }
+fn rendered(os: Os, daemon: &Daemon<Keep, Scope>) -> Result<BTreeMap<PathBuf, File>, Failure> { Ok(files(os, &prefix()?, daemon, home(os))?) }
+
+fn bytes(files: &BTreeMap<PathBuf, File>) -> BTreeMap<PathBuf, Vec<u8>> { files.iter().map(|(path, file)| (path.clone(), file.bytes.clone())).collect() }
 
 fn held(paths: &[&str]) -> BTreeMap<PathBuf, Vec<u8>> { paths.iter().map(|path| (PathBuf::from(path), b"<held>".to_vec())).collect() }
 
-fn plan(os: Os, wanted: &[Daemon<Keep, Scope>], files: &BTreeMap<PathBuf, Vec<u8>>, loaded: &[(&str, Scope, Status)]) -> Result<Vec<Change>, Failure> {
-    let listed = loaded.iter().map(|(name, scope, status)| (((*name).to_owned(), *scope), *status)).collect();
-    Ok(planned(os, &prefix()?, home(os), None, wanted, files, &listed)?)
+fn staged(os: Os, wanted: &[Daemon<Keep, Scope>], files: &BTreeMap<PathBuf, Vec<u8>>, loaded: &[(&str, Scope, Status)]) -> Result<Vec<Vec<Change>>, Failure> {
+    let listed = loaded.iter().map(|(name, scope, status)| (((*name).to_owned(), *scope), Shown { status: *status, reload: false, drop_ins: Vec::new() })).collect();
+    let observed = Observed { held: files.clone(), loaded: listed, ..Observed::default() };
+    planned(os, &prefix()?, home(os), wanted, &observed, &Subject::Local).map_err(Failure::Planned)
 }
 
-fn removal(name: &str, scope: Scope, paths: &[&str]) -> Change { Change { name: name.to_owned(), scope, act: Act::Remove(paths.iter().map(PathBuf::from).collect()), upload: None, ready: None } }
+fn plan(os: Os, wanted: &[Daemon<Keep, Scope>], files: &BTreeMap<PathBuf, Vec<u8>>, loaded: &[(&str, Scope, Status)]) -> Result<Vec<Change>, Failure> {
+    Ok(staged(os, wanted, files, loaded)?.into_iter().flatten().collect())
+}
 
-fn found(programs: &[(Scope, &str, &str)]) -> BTreeMap<(Scope, String), String> { programs.iter().map(|(scope, program, path)| ((*scope, (*program).to_owned()), (*path).to_owned())).collect() }
+fn removal(name: &str, scope: Scope, paths: &[&str]) -> Change {
+    Change { name: name.to_owned(), scope, act: Act::Remove { paths: paths.iter().map(PathBuf::from).collect(), within: STOP }, upload: None, ready: None }
+}
+
+const fn reloaded(files: BTreeMap<PathBuf, File>) -> Act { Act::Reload { files, within: STOP } }
+
+fn found(programs: &[(Scope, &str, &str)]) -> BTreeMap<(Scope, String), PathBuf> { programs.iter().map(|(scope, program, path)| ((*scope, (*program).to_owned()), PathBuf::from(path))).collect() }
 
 // --- [STATUS]
 
@@ -103,18 +119,22 @@ fn found(programs: &[(Scope, &str, &str)]) -> BTreeMap<(Scope, String), String> 
 #[case::unit_exited_two(Os::Linux, 0, "MainPID=0\nExecMainCode=1\nExecMainStatus=2\n", Status::Exited { code: 2 })]
 #[case::unit_dumped_by_abort_in_another_order(Os::Linux, 0, "ExecMainStatus=6\nNeedDaemonReload=no\nExecMainCode=3\nMainPID=0\n", Status::Signalled { signal: const { NonZero::new(6).unwrap() } })]
 #[case::unit_never_loaded(Os::Linux, 0, "MainPID=0\nExecMainCode=0\nExecMainStatus=0\n", Status::Unloaded)]
-fn supervisor_answer_reads_as_the_status_of_its_job(#[case] os: Os, #[case] exit: i32, #[case] output: &str, #[case] want: Status) -> Result<(), PlanError> {
-    assert_eq!(status(os, SYNC, exit, output)?, want, "{os:?}, exit {exit}, output: {output}");
+fn supervisor_answer_reads_as_the_status_of_its_job(#[case] os: Os, #[case] exit: u32, #[case] output: &str, #[case] want: Status) -> Result<(), PlanError> {
+    assert_eq!(shown(os, SYNC, exit, output)?.status, want, "{os:?}, exit {exit}, output: {output}");
     Ok(())
 }
 
 #[rstest]
-#[case::launchctl_exit_of_neither_list_nor_absence(Os::Macos, 5, "{\n\t\"PID\" = 42;\n};\n", "launchctl list zirbana.tools.local.sync")]
-#[case::job_stopped_by_a_signal(Os::Macos, 0, "{\n\t\"LastExitStatus\" = 4991;\n};\n", "launchctl list zirbana.tools.local.sync")]
-#[case::unit_trapped(Os::Linux, 0, "MainPID=0\nExecMainCode=4\nExecMainStatus=5\n", "systemctl show zirbana.tools.local.sync.service")]
-#[case::unit_with_no_code(Os::Linux, 0, "MainPID=0\nExecMainStatus=0\n", "systemctl show zirbana.tools.local.sync.service")]
-fn unreadable_answer_fails_naming_its_command_exit_and_output(#[case] os: Os, #[case] exit: i32, #[case] output: &str, #[case] command: &str) {
-    assert_matches!(status(os, SYNC, exit, output), Err(PlanError::Status { command: ran, exit: ended, output: printed }) if ran == command && ended == exit && printed == output, "{command}, exit {exit}, output: {output}");
+#[case::launchctl_exit_of_neither_list_nor_absence(Os::Macos, 5, "{\n\t\"PID\" = 42;\n};\n", Supervisor::Launchd)]
+#[case::job_stopped_by_a_signal(Os::Macos, 0, "{\n\t\"LastExitStatus\" = 4991;\n};\n", Supervisor::Launchd)]
+#[case::unit_trapped(Os::Linux, 0, "MainPID=0\nExecMainCode=4\nExecMainStatus=5\n", Supervisor::Systemd)]
+#[case::unit_with_no_code(Os::Linux, 0, "MainPID=0\nExecMainStatus=0\n", Supervisor::Systemd)]
+fn unreadable_answer_fails_naming_its_supervisor_label_exit_and_output(#[case] os: Os, #[case] exit: u32, #[case] output: &str, #[case] by: Supervisor) {
+    assert_matches!(
+        shown(os, SYNC, exit, output),
+        Err(PlanError::Status { supervisor, label, exit: ended, output: printed }) if supervisor == by && label == SYNC && ended == exit && printed == output,
+        "{by}, exit {exit}, output: {output}"
+    );
 }
 
 #[rstest]
@@ -168,7 +188,7 @@ fn domain_answer_lists_the_loaded_labels_of_its_services_under_the_prefix_alone(
 fn program_is_written_from_the_root_its_host_answered(#[case] daemon: &str, #[case] programs: &[(Scope, &str, &str)], #[case] want: &str) -> Result<(), Failure> {
     let written = located(daemons(&local(daemon)?, Os::Linux)?, &found(programs), &Subject::Local).map_err(Failure::Resolved)?;
     let commands = written.into_iter().map(|located| located.command).collect::<Vec<_>>();
-    assert_eq!(commands, [CommandLine { program: Program::Absolute(want.to_owned()), arguments: vec!["600".to_owned()] }], "{daemon}, found {programs:?}");
+    assert_eq!(commands, [CommandLine { program: want.parse::<Program>()?, arguments: vec!["600".to_owned()] }], "{daemon}, found {programs:?}");
     Ok(())
 }
 
@@ -203,27 +223,27 @@ fn each_program_its_host_lacks_or_answers_as_no_program_is_refused_naming_the_ho
     "",
     &[Held::Edited],
     Some(Status::Signalled { signal: const { NonZero::new(9).unwrap() } }),
-    Act::Reload
+    reloaded
 )]
-#[case::exited_job_with_no_file(Os::Macos, "", &[Held::Absent], Some(Status::Exited { code: 1 }), Act::Reload)]
+#[case::exited_job_with_no_file(Os::Macos, "", &[Held::Absent], Some(Status::Exited { code: 1 }), reloaded)]
 #[case::running_job_beside_its_file(Os::Macos, "", &[Held::Wanted], Some(RUNNING), |_| Act::Unchanged)]
 #[case::manual_unloaded_beside_an_edited_file(Os::Macos, MANUAL, &[Held::Edited], None, Act::Write)]
 #[case::manual_unloaded_beside_its_file(Os::Macos, MANUAL, &[Held::Wanted], None, |_| Act::Unchanged)]
-#[case::manual_started_by_hand_beside_an_edited_file(Os::Macos, MANUAL, &[Held::Edited], Some(RUNNING), Act::Reload)]
-#[case::running_unit_beside_its_unit_and_an_edited_environment_file(Os::Linux, "", &[Held::Wanted, Held::Edited], Some(RUNNING), Act::Reload)]
+#[case::manual_started_by_hand_beside_an_edited_file(Os::Macos, MANUAL, &[Held::Edited], Some(RUNNING), reloaded)]
+#[case::running_unit_beside_its_unit_and_an_edited_environment_file(Os::Linux, "", &[Held::Wanted, Held::Edited], Some(RUNNING), reloaded)]
 fn daemon_is_planned_from_the_bytes_of_its_files_and_the_status_of_its_job(
     #[case] os: Os,
     #[case] fields: &str,
     #[case] disk: &[Held],
     #[case] job: Option<Status>,
-    #[case] want: fn(BTreeMap<PathBuf, Vec<u8>>) -> Act,
+    #[case] want: fn(BTreeMap<PathBuf, File>) -> Act,
 ) -> Result<(), Failure> {
     let daemon = sole(&sync(fields)?, os)?;
     let wanted = rendered(os, &daemon)?;
-    let on_disk = iter::zip(&wanted, disk).filter_map(|((path, bytes), state)| match state {
+    let on_disk = iter::zip(&wanted, disk).filter_map(|((path, file), state)| match state {
         Held::Absent => None,
-        Held::Wanted => Some((path.clone(), bytes.clone())),
-        Held::Edited => Some((path.clone(), bytes.iter().map(|byte| byte ^ 0x20).collect())),
+        Held::Wanted => Some((path.clone(), file.bytes.clone())),
+        Held::Edited => Some((path.clone(), file.bytes.iter().map(|byte| byte ^ 0x20).collect())),
     });
     let changes = plan(os, &[daemon], &on_disk.collect(), job.map(|status| (SYNC, Scope::User, status)).as_slice())?;
     assert_eq!(changes, [Change { name: SYNC.to_owned(), scope: Scope::User, act: want(wanted), upload: None, ready: None }], "{os:?}, fields `{fields}`, files {disk:?}, job {job:?}");
@@ -238,13 +258,17 @@ fn load_carries_the_upload_of_its_daemon_and_the_probe_its_supervisor_leaves_and
     let daemon = sole(&document, os)?;
     let files = rendered(os, &daemon)?;
     let wanted = [daemon];
-    let probe = Ready::Tcp(TcpProbe { tcp: const { NonZero::new(9100).unwrap() }, within: "30s".parse::<Duration>()? });
+    let probe = Ready::Probe { probe: Probe::Tcp(const { NonZero::new(9100).unwrap() }), within: "30s".parse::<Duration>()? };
     let upload = (PathBuf::from(copy), PathBuf::from("./bin/syncd"));
+    let copied = BTreeMap::from([(upload.0.clone(), [0x5A; 32]), (upload.1.clone(), [0x5A; 32])]);
     let ready = gated.then_some(Box::new(probe));
     let load = Change { name: SYNC.to_owned(), scope: Scope::User, act: Act::Load(files.clone()), upload: Some(upload), ready };
     let unchanged = Change { name: SYNC.to_owned(), scope: Scope::User, act: Act::Unchanged, upload: None, ready: None };
-    let (first, again) = (plan(os, &wanted, &BTreeMap::new(), &[])?, plan(os, &wanted, &files, &[(SYNC, Scope::User, RUNNING)])?);
-    assert_eq!((first, again), (vec![load], vec![unchanged]), "{os:?}: `binary: file('./bin/syncd')` with `ready: {{ tcp: 9100, within: '30s' }}`");
+    let running = BTreeMap::from([((SYNC.to_owned(), Scope::User), Shown { status: RUNNING, reload: false, drop_ins: Vec::new() })]);
+    let current = Observed { held: bytes(&files), loaded: running, digests: copied, nofile: None };
+    let first = plan(os, &wanted, &BTreeMap::new(), &[])?;
+    let again = planned(os, &prefix()?, home(os), &wanted, &current, &Subject::Local).map_err(Failure::Planned)?.into_iter().flatten().collect::<Vec<_>>();
+    assert_eq!((first, again), (vec![load], vec![unchanged]), "{os:?}: `binary: file('./bin/syncd')` with `ready: {{ tcp: 9100, within: '30s' }}`, then its files and its copy as written");
     Ok(())
 }
 
@@ -309,7 +333,7 @@ fn daemon_leaves_the_files_it_no_longer_wants_before_its_own_change(
     #[case] fields: &str,
     #[case] paths: &[&str],
     #[case] removed: Change,
-    #[case] act: fn(BTreeMap<PathBuf, Vec<u8>>) -> Act,
+    #[case] act: fn(BTreeMap<PathBuf, File>) -> Act,
 ) -> Result<(), Failure> {
     let daemon = sole(&sync(fields)?, os)?;
     let (scope, wanted) = (daemon.scope, rendered(os, &daemon)?);
@@ -327,8 +351,10 @@ fn removals_come_first_then_each_daemon_after_those_it_starts_after() -> Result<
            {"id":"daemon:web","command":["/opt/web/web"]}"#,
     )?;
     let stray = held(&["/home/dev/.config/systemd/user/zirbana.tools.local.old.service"]);
-    let order = plan(Os::Linux, &daemons(&document, Os::Linux)?, &stray, &[])?.into_iter().map(|change| change.name).collect::<Vec<_>>();
-    assert_eq!(order, ["old", "db", "web", "api", "cache"].map(|name| format!("zirbana.tools.local.{name}")), "the stray `old`, then cache after api after db, web after nothing");
+    let stages = staged(Os::Linux, &daemons(&document, Os::Linux)?, &stray, &[])?;
+    let order = stages.into_iter().map(|stage| stage.into_iter().map(|change| change.name).collect::<Vec<_>>()).collect::<Vec<_>>();
+    let named = |names: &[&str]| names.iter().map(|name| format!("zirbana.tools.local.{name}")).collect::<Vec<_>>();
+    assert_eq!(order, [named(&["old"]), named(&["db", "web"]), named(&["api"]), named(&["cache"])], "the stray `old`, then db and web, api after db, cache after api");
     Ok(())
 }
 
@@ -340,11 +366,42 @@ fn each_user_daemon_past_its_manager_s_open_files_limit_is_refused() -> Result<(
            {"id":"daemon:watch","command":["/opt/watch/watch"],"limits":{"files":524288}},
            {"id":"daemon:log","command":["/opt/log/log"],"scope":"system","limits":{"files":1048576}}"#,
     )?;
-    let refused =
-        |name| Ok::<_, Refusal>(Refusal::Unhonored { subject: Subject::Thing { kind: Kind::Daemon, name: Name::try_new(name)? }, field: Field::Files, by: By::Supervisor(Supervisor::Systemd) });
+    let refused = |name| {
+        Ok::<_, Refusal>(Refusal::Unhonored {
+            subject: Box::new(Subject::Thing { kind: Kind::Daemon, name: Name::try_new(name)? }),
+            field: Field::Files,
+            by: By::Supervisor(Supervisor::Systemd),
+            within: Box::new(Subject::Local),
+        })
+    };
     let want = [refused("net")?, refused("sync")?];
-    let got = planned(Os::Linux, &prefix()?, home(Os::Linux), Some(524_288), &daemons(&document, Os::Linux)?, &BTreeMap::new(), &BTreeMap::new());
-    assert_matches!(got, Err(PlanError::Refused(refusals)) if refusals.iter().eq(&want), "a user manager whose hard limit is 524288 open files");
+    let observed = Observed { nofile: Some(524_288), ..Observed::default() };
+    let got = planned(Os::Linux, &prefix()?, home(Os::Linux), &daemons(&document, Os::Linux)?, &observed, &Subject::Local).map_err(Vec::from);
+    assert_matches!(got.as_ref().map_err(Vec::as_slice), Err([PlanError::Refused(refusals)]) if refusals.iter().eq(&want), "a user manager whose hard limit is 524288 open files");
+    Ok(())
+}
+
+#[rstest]
+#[case::documents("/Users/dev/Documents/sync")]
+#[case::below_the_desktop("/Users/dev/Desktop/tools/sync")]
+#[case::downloads_itself("/Users/dev/Downloads")]
+fn cwd_under_a_folder_tcc_guards_is_refused_on_a_mac(#[case] cwd: &str) -> Result<(), Failure> {
+    let daemon = sole(&sync(&format!(r#","cwd":"{cwd}""#))?, Os::Macos)?;
+    let got = planned(Os::Macos, &prefix()?, home(Os::Macos), &[daemon], &Observed::default(), &Subject::Local).map_err(Vec::from);
+    let want = Refusal::Value { rule: Rule::WorkingDirectory, found: cwd.to_owned() };
+    assert_matches!(got.as_ref().map_err(Vec::as_slice), Err([PlanError::Refused(refusals)]) if refusals.iter().eq([&want]), "`cwd: '{cwd}'` under home `/Users/dev`");
+    Ok(())
+}
+
+#[rstest]
+#[case::mac_name_extending_a_guarded_one(Os::Macos, "/Users/dev/Documentsync")]
+#[case::mac_library(Os::Macos, "/Users/dev/Library/sync")]
+#[case::mac_another_users_documents(Os::Macos, "/Users/ops/Documents/sync")]
+#[case::linux_documents(Os::Linux, "/home/dev/Documents/sync")]
+fn cwd_outside_the_folders_tcc_guards_on_a_mac_is_planned(#[case] os: Os, #[case] cwd: &str) -> Result<(), Failure> {
+    let daemon = sole(&sync(&format!(r#","cwd":"{cwd}""#))?, os)?;
+    let got = planned(os, &prefix()?, home(os), &[daemon], &Observed::default(), &Subject::Local).map_err(Vec::from);
+    assert_matches!(got, Ok(_), "{os:?}, `cwd: '{cwd}'` under home {}", home(os).display());
     Ok(())
 }
 
@@ -355,7 +412,7 @@ fn each_user_daemon_past_its_manager_s_open_files_limit_is_refused() -> Result<(
 #[case::system_daemon(Os::Macos, Scope::System, &["/Library/LaunchDaemons/zirbana.tend.44fc6530d01d.plist"])]
 #[case::user_timer(Os::Linux, Scope::User, &["/home/dev/.config/systemd/user/zirbana.tend.43e915c1557a.service", "/home/dev/.config/systemd/user/zirbana.tend.43e915c1557a.timer"])]
 fn tend_sits_in_its_supervisor_folder_named_for_its_engine_folder(#[case] os: Os, #[case] scope: Scope, #[case] want: &[&str]) -> Result<(), PlanError> {
-    let paths = timer(os, scope, home(os), "1.4.2")?.into_keys().collect::<Vec<_>>();
+    let paths = timer(os, Home::new(scope, home(os)))?.into_keys().collect::<Vec<_>>();
     assert_eq!(paths, want.iter().map(PathBuf::from).collect::<Vec<_>>(), "{os:?} under {scope:?} of {}", home(os).display());
     Ok(())
 }
@@ -365,6 +422,6 @@ fn home_of_no_utf_8_fails_naming_its_path(#[values(Os::Macos, Os::Linux)] os: Os
     let unread = Path::new(OsStr::from_bytes(b"/home/\xFF"));
     let daemon = sole(&sync("")?, os)?;
     assert_matches!(files(os, &prefix()?, &daemon, unread), Err(PlanError::Path { path }) if path.starts_with(unread), "{os:?}: the daemon's files");
-    assert_matches!(timer(os, Scope::User, unread, "1.4.2"), Err(PlanError::Path { path }) if path.starts_with(unread), "{os:?}: the timer's files");
+    assert_matches!(timer(os, Home::User(unread)), Err(PlanError::Path { path }) if path.starts_with(unread), "{os:?}: the timer's files");
     Ok(())
 }

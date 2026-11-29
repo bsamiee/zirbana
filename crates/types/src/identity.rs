@@ -1,22 +1,22 @@
-use core::borrow::Borrow;
+use core::iter;
 use core::marker::ConstParamTy;
-use core::net::{AddrParseError, Ipv6Addr};
-use core::num::NonZero;
+use core::net::{AddrParseError, IpAddr};
 use core::str::FromStr;
 use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
 
-use heck::{AsSnakeCase, AsUpperCamelCase};
+use heck::{AsShoutySnakeCase, AsSnakeCase, AsUpperCamelCase};
 use itertools::Itertools as _;
 use nutype::nutype;
 use schemars::transform::Transform as _;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
+use serde::Deserialize;
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, IntoDeserializer as _, MapAccess, Unexpected};
-use serde::{Deserialize, Serialize};
-use serde_with::DeserializeFromStr;
+use serde_with::{DeserializeFromStr, SerializeDisplay};
+use strum::VariantArray as _;
 
-use crate::{Refusal, Role, Rule, Tagged};
+use crate::{Category, Refusal, Role, Rule, Tagged};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -30,16 +30,6 @@ pub enum Kind {
     Machine,
     Environment,
     Instance,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
-#[serde(rename_all = "kebab-case")]
-#[display(rename_all = "kebab-case")]
-pub enum Generated {
-    Password,
-    AccessKeyId,
-    SecretAccessKey,
-    KeyEncryptionKey,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, JsonSchema, derive_more::Display)]
@@ -62,74 +52,92 @@ pub enum Part {
     Identity,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::VariantArray)]
+pub enum EngineRole {
+    Migrator,
+    Mover,
+}
+
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
-pub const MIGRATOR: &str = "_owner";
-pub const MOVER: &str = "_mover";
+pub const LOCAL: &str = "local";
 
-const NAME: &str = "(?!.{64})[a-z](?:-?[a-z0-9])*";
+pub(crate) const LABEL_LENGTH: usize = 63;
+pub(crate) const DOMAIN_LENGTH: usize = 253;
 
-const DOMAIN: &str = r"(?!.{254})[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*";
+pub const PYTHON_KEYWORDS: &[&str] = &[
+    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in",
+    "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield",
+];
+
+pub const ENGINE_ROLE_SUFFIX: usize = {
+    let (mut longest, mut rest) = (0, EngineRole::VARIANTS);
+    while let [role, others @ ..] = rest {
+        longest = if suffix(*role).len() > longest { suffix(*role).len() } else { longest };
+        rest = others;
+    }
+    longest
+};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
 // --- [TEXT]
 
-#[nutype(validate(with = named, error = Refusal), derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, Display, FromStr), derive_unchecked(DeserializeFromStr))]
+#[nutype(
+    validate(with = named, error = Refusal),
+    derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, Display, FromStr),
+    derive_unchecked(DeserializeFromStr, SerializeDisplay)
+)]
 pub struct Name(String);
 
-fn named(name: &str) -> Result<(), Refusal> {
-    match name.as_bytes() {
-        [b'a'..=b'z', rest @ ..] if labelled(rest) && !name.contains("--") => Ok(()),
-        [] | [_, ..] => Err(Refusal::Value { rule: Rule::Name, found: name.to_owned() }),
+impl Name {
+    #[must_use]
+    pub const fn holds(text: &str) -> bool {
+        match text.as_bytes() {
+            [b'a'..=b'z', rest @ ..] => labelled(rest) && !doubled(rest),
+            [] | [_, ..] => false,
+        }
     }
 }
+
+fn named(name: &str) -> Result<(), Refusal> { Name::holds(name).ok_or_else(|| Refusal::Value { rule: Rule::Name, found: name.to_owned() }) }
 
 #[nutype(validate(with = domained, error = Refusal), derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, Display, FromStr), derive_unchecked(DeserializeFromStr))]
 pub struct Domain(String);
 
-fn domained(domain: &str) -> Result<(), Refusal> { dotted(domain).ok_or_else(|| Refusal::Value { rule: Rule::Domain, found: domain.to_owned() }) }
+impl Domain {
+    #[must_use]
+    pub const fn holds(text: &str) -> bool { dotted(text.as_bytes()) }
+}
+
+fn domained(domain: &str) -> Result<(), Refusal> { Domain::holds(domain).ok_or_else(|| Refusal::Value { rule: Rule::Domain, found: domain.to_owned() }) }
 
 #[nutype(validate(with = hosted, error = Refusal), derive(Debug, Clone, PartialEq, Eq, AsRef, FromStr), derive_unchecked(DeserializeFromStr))]
 pub struct Host(String);
 
 fn hosted(host: &str) -> Result<(), Refusal> {
-    match host.parse::<Ipv6Addr>() {
+    let numbered = host.rsplit('.').next().is_some_and(|label| label.bytes().all(|byte| byte.is_ascii_digit()));
+    match host.parse::<IpAddr>() {
         Ok(_) => Ok(()),
-        Err(AddrParseError { .. }) if dotted(host) => Ok(()),
+        Err(AddrParseError { .. }) if !numbered && dotted(host.as_bytes()) => Ok(()),
         Err(AddrParseError { .. }) => Err(Refusal::Value { rule: Rule::Host, found: host.to_owned() }),
     }
 }
 
-#[nutype(validate(with = originated, error = Refusal), derive(Debug, Clone, PartialEq, Eq, AsRef, FromStr), derive_unchecked(DeserializeFromStr))]
-pub struct Origin(String);
-
-fn originated(origin: &str) -> Result<(), Refusal> {
-    let scheme = |scheme: &str| matches!(scheme.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z', rest @ ..] if rest.iter().all(|byte| byte.is_ascii_alphanumeric() || b"+-.".contains(byte)));
-    let host = |host: &str| match host.strip_prefix('[').and_then(|address| address.strip_suffix(']')) {
-        Some(address) => address.parse::<Ipv6Addr>().is_ok(),
-        None => dotted(host),
-    };
-    let port = |digits: &str| digits.bytes().all(|byte| byte.is_ascii_digit()) && digits.parse::<NonZero<u16>>().is_ok();
-    let located = |rest: &str| match rest.rsplit_once(':') {
-        Some((named, digits)) if port(digits) => host(named),
-        Some(_) | None => host(rest),
-    };
-    (origin == "*" || origin.split_once("://").is_some_and(|(named, rest)| scheme(named) && located(rest))).ok_or_else(|| Refusal::Value { rule: Rule::Origin, found: origin.to_owned() })
-}
-
-#[nutype(validate(with = keyed, error = Refusal), derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, Display, FromStr), derive_unchecked(DeserializeFromStr))]
+#[nutype(
+    validate(with = keyed, error = Refusal),
+    derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, Display, FromStr),
+    derive_unchecked(DeserializeFromStr, SerializeDisplay)
+)]
 pub struct Key(String);
 
 fn keyed(key: &str) -> Result<(), Refusal> {
     const SNAKE: &[&str] = &[
-        "abstract", "and", "as", "assert", "async", "await", "become", "box", "break", "class", "const", "continue", "crate", "def", "del", "do", "dyn", "elif", "else", "enum", "except", "extern",
-        "false", "field", "final", "finally", "fn", "for", "from", "gen", "global", "if", "impl", "import", "in", "is", "lambda", "let", "loop", "macro", "match", "mod", "move", "mut", "nonlocal",
-        "not", "or", "override", "pass", "priv", "pub", "raise", "ref", "return", "self", "static", "str", "struct", "super", "trait", "true", "try", "type", "typeof", "unsafe", "unsized", "use",
-        "virtual", "where", "while", "with", "yield",
+        "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "crate", "do", "dyn", "else", "enum", "extern", "false", "field", "final", "fn", "for", "gen", "if", "impl",
+        "in", "let", "loop", "macro", "match", "mod", "move", "mut", "override", "priv", "pub", "ref", "return", "self", "static", "str", "struct", "super", "trait", "true", "try", "type", "typeof",
+        "unsafe", "unsized", "use", "virtual", "where", "while", "yield",
     ];
-    const CAMEL: &[&str] = &[
-        "CacheValues",
+    const MEMBERS: &[&str] = &[
         "Clone",
         "Deconstruct",
         "EqualityContract",
@@ -138,59 +146,84 @@ fn keyed(key: &str) -> Result<(), Refusal> {
         "Fixtures",
         "GetHashCode",
         "GetType",
-        "IdentityClientValues",
-        "IdentityValues",
-        "KeyValueValues",
-        "Keywords",
         "Load",
-        "MailValues",
         "MemberwiseClone",
-        "ObjectStorageValues",
         "PrintMembers",
-        "QueueValues",
         "ReferenceEquals",
-        "RelationalDatabaseValues",
         "Resources",
-        "ReverseProxyValues",
-        "StreamValues",
         "ToString",
     ];
-    let spelled = || key != "toJSON" && SNAKE.binary_search(&AsSnakeCase(key).to_string().as_str()).is_err() && CAMEL.binary_search(&AsUpperCamelCase(key).to_string().as_str()).is_err();
+    let spelled = || {
+        let (snake, camel) = (AsSnakeCase(key).to_string(), AsUpperCamelCase(key).to_string());
+        let spoken = [PYTHON_KEYWORDS, SNAKE].iter().any(|words| words.binary_search(&snake.as_str()).is_ok());
+        let recorded = camel.strip_suffix("Values").is_some_and(|stem| Category::VARIANTS.iter().any(|category| stem.starts_with(&AsUpperCamelCase(category.to_string()).to_string())));
+        key != "toJSON" && !spoken && !recorded && MEMBERS.binary_search(&camel.as_str()).is_err()
+    };
     match key.as_bytes() {
         [first, rest @ ..] if first.is_ascii_alphabetic() && rest.iter().all(u8::is_ascii_alphanumeric) && spelled() => Ok(()),
         [] | [_, ..] => Err(Refusal::Value { rule: Rule::Key, found: key.to_owned() }),
     }
 }
 
-#[nutype(validate(with = inside, error = Refusal), derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deref, TryFrom))]
+#[nutype(validate(with = inside, error = Refusal), derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deref, TryFrom), derive_unchecked(serde::Serialize))]
 pub struct Folder(PathBuf);
 
-fn inside(folder: &Path) -> Result<(), Refusal> {
-    let refused = || Refusal::Value { rule: Rule::Folder, found: folder.display().to_string() };
-    folder.components().all(|component| matches!(component, Component::Normal(_) | Component::CurDir)).ok_or_else(refused)
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, DeserializeFromStr, Serialize, JsonSchema, derive_more::Display)]
-#[schemars(description = "Name of a variable a program reads: an ASCII letter or `_`, then ASCII letters, digits, and `_`.")]
-#[serde(transparent)]
-pub struct VariableName(String);
-
-impl FromStr for VariableName {
-    type Err = Refusal;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let named = matches!(s.as_bytes(), [first, rest @ ..] if (first.is_ascii_alphabetic() || *first == b'_') && rest.iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_'));
-        named.then(|| Self(s.to_owned())).ok_or_else(|| Refusal::Value { rule: Rule::VariableName, found: s.to_owned() })
+impl Folder {
+    #[must_use]
+    #[expect(clippy::expect_used, reason = "Normal components of two folders hold UTF-8 text with no root, parent, or NUL, all a folder admits")]
+    pub fn join(&self, inner: &Self) -> Self {
+        let joined = iter::chain(self.components(), inner.components()).filter(|component| matches!(component, Component::Normal(_))).collect::<PathBuf>();
+        Self::try_new(joined).expect("a folder of two folders' components")
     }
 }
 
-impl AsRef<str> for VariableName {
-    fn as_ref(&self) -> &str { &self.0 }
+fn inside(folder: &Path) -> Result<(), Refusal> {
+    let relative = folder.components().all(|component| matches!(component, Component::Normal(_) | Component::CurDir));
+    match folder.to_str() {
+        Some(text) if relative && !text.contains('\0') => Ok(()),
+        Some(_) | None => Err(Refusal::Value { rule: Rule::Folder, found: folder.display().to_string() }),
+    }
 }
 
-impl Borrow<str> for VariableName {
-    fn borrow(&self) -> &str { &self.0 }
+#[nutype(
+    validate(with = variable, error = Refusal),
+    derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, Borrow, Display, FromStr),
+    derive_unchecked(DeserializeFromStr, SerializeDisplay)
+)]
+pub struct VariableName(String);
+
+impl VariableName {
+    #[must_use]
+    pub const fn holds(text: &str) -> bool {
+        let mut rest = match text.as_bytes() {
+            [first, rest @ ..] if first.is_ascii_alphabetic() || *first == b'_' => rest,
+            [] | [_, ..] => return false,
+        };
+        while let [byte, others @ ..] = rest {
+            if !(byte.is_ascii_alphanumeric() || *byte == b'_') {
+                return false;
+            }
+            rest = others;
+        }
+        true
+    }
 }
+
+impl From<&Key> for VariableName {
+    #[expect(clippy::expect_used, reason = "`ZIRBANA_` and a key's ASCII letters and digits in upper snake case hold ASCII letters, digits, and `_` alone")]
+    fn from(value: &Key) -> Self { Self::try_new(format!("ZIRBANA_{}", AsShoutySnakeCase(value.as_ref()))).expect("a variable of a key") }
+}
+
+fn variable(name: &str) -> Result<(), Refusal> { VariableName::holds(name).ok_or_else(|| Refusal::Value { rule: Rule::VariableName, found: name.to_owned() }) }
+
+#[nutype(
+    validate(with = contained, error = Refusal),
+    derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, Borrow, Display, FromStr),
+    derive_unchecked(DeserializeFromStr, SerializeDisplay)
+)]
+pub struct ContainerVariable(String);
+
+fn contained(name: &str) -> Result<(), Refusal> { (!name.is_empty() && !name.contains(['=', '\0'])).ok_or_else(|| Refusal::Value { rule: Rule::ContainerVariable, found: name.to_owned() }) }
 
 macro_rules! text {
     ($($text:ident $(=> $pattern:expr)?),+ $(,)?) => {$(
@@ -205,24 +238,48 @@ macro_rules! text {
 }
 
 text! {
-    Name => format!("^{NAME}$"),
-    Domain => format!("^{DOMAIN}$"),
+    Name => format!("^{}$", name_pattern()),
+    Domain => format!("^{}$", domain_pattern()),
     Key => "^[A-Za-z][A-Za-z0-9]*$",
+    VariableName => "^[A-Za-z_][A-Za-z0-9_]*$",
+    ContainerVariable => "^[^=\\u0000]+$",
     Host,
-    Origin,
     Folder,
 }
 
 // --- [IDENTITIES]
 
+macro_rules! field {
+    ($type:ty, $field:ident) => {{
+        let _: usize = core::mem::offset_of!($type, $field);
+        stringify!($field)
+    }};
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, DeserializeFromStr, JsonSchema, derive_more::Display)]
 #[schemars(description = "Identity of one thing of one kind, written `<kind>:<name>`: the kind is part of the type, so a daemon's identity never \
     stands where a container's is wanted.")]
-#[schemars(with = "String", rename = "Id_{KIND}", transform = Role::Kind { word: &KIND.to_string(), part: "name" })]
-#[schemars(extend("pattern" = format!("^{KIND}:{}{NAME}$", reserved(KIND).into_iter().format_with("", |word, write| write(&format_args!("(?!{word}$)"))))))]
+#[schemars(with = "String", rename = "Id_{KIND}", transform = Role::Kind { word: &KIND.to_string(), part: field!(Self, name) })]
+#[schemars(extend("pattern" = format!("^{KIND}:{}{}$", reserved(KIND).into_iter().format_with("", |word, write| write(&format_args!("(?!{word}$)"))), name_pattern())))]
 #[display("{KIND}:{name}")]
 pub struct Id<const KIND: Kind> {
-    pub name: Name,
+    name: Name,
+}
+
+impl<const KIND: Kind> Id<KIND> {
+    #[must_use]
+    pub const fn name(&self) -> &Name { &self.name }
+}
+
+impl<const KIND: Kind> TryFrom<Name> for Id<KIND> {
+    type Error = Refusal;
+
+    fn try_from(value: Name) -> Result<Self, Self::Error> {
+        match reserved(KIND) {
+            Some(word) if value.as_ref() == word => Err(Refusal::Value { rule: Rule::Identity(KIND), found: format!("{KIND}:{value}") }),
+            Some(_) | None => Ok(Self { name: value }),
+        }
+    }
 }
 
 impl<const KIND: Kind> FromStr for Id<KIND> {
@@ -230,7 +287,7 @@ impl<const KIND: Kind> FromStr for Id<KIND> {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.split_once(':').map(|(kind, name)| (kind.parse::<Kind>(), name)) {
-            Some((Ok(kind), name)) if kind == KIND && (KIND != Kind::Environment || reserved(KIND).is_none_or(|word| word != name)) => Name::try_new(name).map(|name| Self { name }),
+            Some((Ok(kind), name)) if kind == KIND => Name::try_new(name).and_then(Self::try_from),
             Some((Ok(_) | Err(_), _)) | None => Err(Refusal::Value { rule: Rule::Identity(KIND), found: s.to_owned() }),
         }
     }
@@ -238,7 +295,7 @@ impl<const KIND: Kind> FromStr for Id<KIND> {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, DeserializeFromStr, JsonSchema, derive_more::Display)]
 #[schemars(description = "Identity of a zone, written `zone:<domain>`, its domain refused as the whole text it was read from.")]
-#[schemars(with = "String", extend("pattern" = format!("^zone:{DOMAIN}$")), transform = Role::Kind { word: "zone", part: "domain" })]
+#[schemars(with = "String", extend("pattern" = format!("^zone:{}$", domain_pattern())), transform = Role::Kind { word: "zone", part: field!(Self, domain) })]
 #[display("zone:{domain}")]
 pub struct ZoneId {
     pub domain: Domain,
@@ -250,7 +307,14 @@ impl FromStr for ZoneId {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.strip_prefix("zone:").map(Domain::try_new) {
             Some(Ok(domain)) => Ok(Self { domain }),
-            Some(Err(_)) | None => Err(Refusal::Value { rule: Rule::Zone, found: s.to_owned() }),
+            Some(Err(
+                Refusal::Value { rule: _, found: _ }
+                | Refusal::Duplicate { subject: _, by: _ }
+                | Refusal::Unresolved { subject: _, names: _, within: _ }
+                | Refusal::Unhonored { subject: _, field: _, by: _, within: _ }
+                | Refusal::Cycle { daemon: _, within: _ },
+            ))
+            | None => Err(Refusal::Value { rule: Rule::Zone, found: s.to_owned() }),
         }
     }
 }
@@ -329,12 +393,72 @@ impl<'de> Tagged<'de> for Thing {
 #[must_use]
 pub const fn reserved(kind: Kind) -> Option<&'static str> {
     match kind {
-        Kind::Environment => Some("local"),
+        Kind::Environment => Some(LOCAL),
         Kind::App => Some("pg"),
         Kind::Container | Kind::Daemon | Kind::Machine | Kind::Instance => None,
     }
 }
 
-fn labelled(rest: &[u8]) -> bool { rest.len() < 63 && rest.last() != Some(&b'-') && rest.iter().all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-')) }
+#[must_use]
+pub fn engine_role(spelling: &str, role: EngineRole) -> String { format!("{spelling}{}", suffix(role)) }
 
-fn dotted(text: &str) -> bool { text.len() <= 253 && text.split('.').all(|label| matches!(label.as_bytes(), [b'a'..=b'z' | b'0'..=b'9', rest @ ..] if labelled(rest))) }
+const fn suffix(role: EngineRole) -> &'static str {
+    match role {
+        EngineRole::Migrator => "_owner",
+        EngineRole::Mover => "_mover",
+    }
+}
+
+const fn labelled(rest: &[u8]) -> bool {
+    let mut bytes = rest;
+    while let [byte, others @ ..] = bytes {
+        if !matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-') {
+            return false;
+        }
+        bytes = others;
+    }
+    rest.len() < LABEL_LENGTH && !matches!(rest, [.., b'-'])
+}
+
+const fn doubled(text: &[u8]) -> bool {
+    let mut bytes = text;
+    while let [byte, others @ ..] = bytes {
+        if *byte == b'-' && matches!(others, [b'-', ..]) {
+            return true;
+        }
+        bytes = others;
+    }
+    false
+}
+
+const fn dotted(text: &[u8]) -> bool {
+    let (mut bytes, mut length, mut last) = (text, 0, b'.');
+    while let [byte, others @ ..] = bytes {
+        let held = matches!((*byte, last), (b'.' | b'-', b'a'..=b'z' | b'0'..=b'9') | (b'-', b'-') | (b'a'..=b'z' | b'0'..=b'9', _));
+        length = if *byte == b'.' { 0 } else { length + 1 };
+        if !held || length > LABEL_LENGTH {
+            return false;
+        }
+        (bytes, last) = (others, *byte);
+    }
+    text.len() <= DOMAIN_LENGTH && matches!(last, b'a'..=b'z' | b'0'..=b'9')
+}
+
+fn name_pattern() -> String { format!("(?!.{{{}}})[a-z](?:-?[a-z0-9])*", LABEL_LENGTH + 1) }
+
+fn domain_pattern() -> String {
+    let label = format!("[a-z0-9](?:[a-z0-9-]{{0,{}}}[a-z0-9])?", LABEL_LENGTH - 2);
+    format!("(?!.{{{}}}){label}(?:\\.{label})*", DOMAIN_LENGTH + 1)
+}
+
+// --- [COMPOSITION] ---------------------------------------------------------------------
+
+#[macro_export]
+macro_rules! literal {
+    ($type:ident, $text:expr) => {{
+        const { assert!($crate::$type::holds($text), "a literal its type's rule holds") };
+        #[expect(clippy::expect_used, reason = "A literal its type's rule held at compile time")]
+        let literal = $crate::$type::try_new($text).expect("a literal its type's rule holds");
+        literal
+    }};
+}

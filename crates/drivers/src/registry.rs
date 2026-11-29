@@ -14,10 +14,10 @@ use oci_spec::distribution::Reference;
 use oci_spec::image::{MediaType, ToDockerV2S2 as _};
 use secrecy::ExposeSecret as _;
 use zirbana_planner::docker::Pull;
-use zirbana_planner::docker::registry::{Ask, Authorization, Step, Unread, answered};
+use zirbana_planner::docker::registry::{Ask, Authorization, Next, Unread, answered};
+use zirbana_store::{client, requested};
 use zirbana_types::{AuthConfig, Credential};
 
-use crate::fetch::{client, requested};
 use crate::{Call, DriverError};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -29,7 +29,7 @@ where R: IntoIterator<Item = &'reference Reference> {
     let kinds = [MediaType::ImageIndex, MediaType::ImageManifest];
     #[expect(clippy::expect_used, reason = "An OCI image index and an OCI image manifest each have a Docker v2 schema 2 media type")]
     let accepted = kinds.each_ref().map(|media| [media.as_ref(), media.to_docker_v2s2().expect("a Docker type of an index or a manifest")]);
-    let basic = |credential: &Credential| encode_credentials(&credential.user, credential.token.expose_secret());
+    let basic = |credential: &Credential| encode_credentials(credential.user(), credential.token().expose_secret());
     let reads = stream::iter(images.into_iter().unique())
         .map(async |reference: &'reference Reference| -> Result<(&'reference Reference, Pull), DriverError> {
             let call = Call::Manifest { reference: reference.whole() };
@@ -54,6 +54,7 @@ where R: IntoIterator<Item = &'reference Reference> {
             };
             let failed = |answer: &Response<Bytes>, unread: Unread<'_>| match unread {
                 Unread::Digestless { header } => DriverError::Headerless { call: call.clone(), header },
+                Unread::Undigested { found, source } => DriverError::Misdigested { call: call.clone(), found, source },
                 Unread::Unchallenged { broken } => {
                     for error in broken {
                         tracing::warn!(error = %Report::new(&error), "a registry's `WWW-Authenticate` holds a challenge this engine cannot parse");
@@ -65,10 +66,10 @@ where R: IntoIterator<Item = &'reference Reference> {
             };
             let mut ask = Ask::Manifest { authorization: None };
             let pull = loop {
-                let answer = requested(&client, &call, SILENCE, request(&ask)?).await?;
+                let answer = requested(&client, SILENCE, request(&ask)?).await.map_err(|source| DriverError::Sent { call: call.clone(), source })?;
                 ask = match answered(reference, config, &ask, &answer).map_err(|unread| failed(&answer, unread))? {
-                    Step::Ask(next) => next,
-                    Step::Pull(planned) => break planned,
+                    Next::Ask(next) => next,
+                    Next::Pull(planned) => break planned,
                 };
             };
             Ok((reference, pull))

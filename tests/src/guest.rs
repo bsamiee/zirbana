@@ -207,7 +207,7 @@ fn agent_starts_the_guest_at_login_and_always_again_under_lima_s_home() -> Resul
     let daemon = agent(Path::new(HOME))?;
     let env = BTreeMap::from([("LIMA_HOME", "/Users/dev/.zirbana/lima"), ("PATH", "/Users/dev/.zirbana/bin:/usr/bin:/bin:/usr/sbin:/sbin")]);
     let held = daemon.env.iter().map(|(key, value)| (key.as_ref(), value.as_str())).collect::<BTreeMap<_, _>>();
-    assert_eq!((daemon.id.name.as_ref(), daemon.command.program.as_ref()), ("lima", "/usr/bin/lockf"), "{daemon:?}");
+    assert_eq!((daemon.id.name().as_ref(), daemon.command.program.as_ref()), ("lima", "/usr/bin/lockf"), "{daemon:?}");
     assert_eq!(
         daemon.command.arguments,
         ["-k", "/Users/dev/.zirbana/lima/start.lock", "/Users/dev/.zirbana/bin/limactl", "start", "--tty=false", "zirbana"],

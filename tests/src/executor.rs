@@ -1,7 +1,9 @@
-use core::cell::{Cell, RefCell};
 use core::num::NonZero;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::sync::nonpoison::Mutex;
 
 use nonempty_collections::NEVec;
 use proptest::collection::vec;
@@ -64,31 +66,68 @@ struct Failed {
 // --- [SERVICES] ------------------------------------------------------------------------
 
 struct Marked {
-    marks: RefCell<Vec<Mark>>,
+    marks: Mutex<Vec<Mark>>,
     failing: Option<usize>,
 }
 
 impl Marked {
-    async fn marked(&self, mark: Mark) -> Result<(), NEVec<Failed>> {
+    async fn marked(&self, mark: Mark) -> Result<(), Failed> {
         tokio::task::yield_now().await;
-        let mut marks = self.marks.borrow_mut();
+        let mut marks = self.marks.lock();
         let call = marks.len();
         marks.push(mark);
-        if self.failing == Some(call) { Err(NEVec::new(Failed { call })) } else { Ok(()) }
+        if self.failing == Some(call) { Err(Failed { call }) } else { Ok(()) }
     }
 }
 
 impl Drivers for Marked {
+    type Docker = Self;
     type Error = NEVec<Failed>;
     type Fault = Failed;
 
-    async fn guest(&self, guest: &Guest) -> Result<(), NEVec<Failed>> { self.marked(Mark::Guest(guest.clone())).await }
+    async fn guest(&self, guest: &Guest) -> Result<(), NEVec<Failed>> { self.marked(Mark::Guest(guest.clone())).await.map_err(NEVec::new) }
 
-    async fn copied(&self, version: &str, scope: Scope) -> Result<(), NEVec<Failed>> { self.marked(Mark::Copied(version.to_owned(), scope)).await }
+    async fn copied(&self, version: &str, scope: Scope) -> Result<(), NEVec<Failed>> { self.marked(Mark::Copied(version.to_owned(), scope)).await.map_err(NEVec::new) }
 
-    async fn supervised(&self, change: &supervisor::Change) -> Result<(), NEVec<Failed>> { self.marked(Mark::Supervised(change.name.clone())).await }
+    async fn supervised(&self, change: &supervisor::Change) -> Result<(), Failed> { self.marked(Mark::Supervised(change.name.clone())).await }
 
-    async fn contained(&self, change: Change) -> Result<(), NEVec<Failed>> { self.marked(Mark::Contained(Box::new(change))).await }
+    async fn contained(docker: &Self, change: Change) -> Result<(), NEVec<Failed>> { docker.marked(Mark::Contained(Box::new(change))).await.map_err(NEVec::new) }
+}
+
+struct Walk {
+    planned: BTreeMap<String, (Step, Kind)>,
+    open: AtomicUsize,
+    peak: AtomicUsize,
+    stages: Mutex<Vec<usize>>,
+    ended: Mutex<Vec<Step>>,
+}
+
+impl Walk {
+    async fn contained(&self, change: Change) -> Result<(), NEVec<Step>> {
+        let marked = match change {
+            Change::Unchanged { name } | Change::Remove { name } => Some(name),
+            Change::Pull(_)
+            | Change::CreateNetwork(_)
+            | Change::RemoveNetwork { name: _ }
+            | Change::CreateVolume { name: _, body: _ }
+            | Change::Create(_)
+            | Change::Recreate(_)
+            | Change::Update { name: _, body: _ } => None,
+        };
+        let Some(name) = marked else { return Ok(()) };
+        let Some(&(step, kind)) = self.planned.get(&name) else { return Ok(()) };
+        let open = self.open.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(open, Ordering::SeqCst);
+        self.stages.lock().push(step.stage);
+        tokio::task::yield_now().await;
+        self.open.fetch_sub(1, Ordering::SeqCst);
+        self.stages.lock().push(step.stage);
+        self.ended.lock().push(step);
+        match kind {
+            Kind::Failing => Err(NEVec::new(step)),
+            Kind::Unchanged | Kind::Made => Ok(()),
+        }
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -108,37 +147,15 @@ fn walked(bound: NonZero<usize>, plan: &[Vec<Kind>]) -> Result<Walked, io::Error
         stage_changes.collect::<Vec<_>>()
     });
     let stepped = Steps { prepared: built.next().unwrap_or_default(), cleared: built.next_back().unwrap_or_default(), waves: built.collect() };
-    let (open, peak, stages, ended) = (Cell::new(0_usize), Cell::new(0_usize), RefCell::new(Vec::new()), RefCell::new(Vec::new()));
-    let changed = async |change: Change| {
-        let marked = match change {
-            Change::Unchanged { name } | Change::Remove { name } => Some(name),
-            Change::Pull(_)
-            | Change::CreateNetwork(_)
-            | Change::RemoveNetwork { name: _ }
-            | Change::CreateVolume { name: _, body: _ }
-            | Change::Create(_)
-            | Change::Recreate(_)
-            | Change::Update { name: _, body: _ } => None,
-        };
-        let Some(name) = marked else { return Ok(()) };
-        let Some(&(step, kind)) = planned.get(&name) else { return Ok(()) };
-        open.set(open.get() + 1);
-        peak.set(peak.get().max(open.get()));
-        stages.borrow_mut().push(step.stage);
-        tokio::task::yield_now().await;
-        open.set(open.get() - 1);
-        stages.borrow_mut().push(step.stage);
-        ended.borrow_mut().push(step);
-        match kind {
-            Kind::Failing => Err(NEVec::new(step)),
-            Kind::Unchanged | Kind::Made => Ok(()),
-        }
-    };
-    let outcome = Builder::new_current_thread().build()?.block_on(applied(changed, bound, stepped));
+    let walk = Walk { planned, open: AtomicUsize::new(0), peak: AtomicUsize::new(0), stages: Mutex::new(Vec::new()), ended: Mutex::new(Vec::new()) };
+    let outcome = Builder::new_current_thread().build()?.block_on(applied(async |change| walk.contained(change).await, bound, stepped));
+    let Walk { planned: _, open: _, peak, stages, ended } = walk;
     let mut ended = ended.into_inner();
     ended.sort_unstable();
-    Ok(Walked { steps, outcome, ended, stages: stages.into_inner(), peak: peak.get() })
+    Ok(Walked { steps, outcome, ended, stages: stages.into_inner(), peak: peak.into_inner() })
 }
+
+const fn removed() -> Act { Act::Remove { paths: BTreeSet::new(), within: Duration::from_secs(11) } }
 
 fn job(name: &str, act: Act) -> supervisor::Change { supervisor::Change { name: name.to_owned(), scope: Scope::User, act, upload: None, ready: None } }
 
@@ -149,11 +166,11 @@ fn install(scope: Scope, timer: &str, differs: bool, act: Act) -> Install {
 // --- [ORDER]
 
 #[rstest]
-#[case::agent_of_a_login_start(Some(job("zirbana.lima", Act::Remove(BTreeSet::new()))), vec![Mark::Supervised("zirbana.lima".to_owned()), Mark::Guest(Guest::Make)])]
+#[case::agent_of_a_login_start(Some(job("zirbana.lima", removed())), vec![Mark::Supervised("zirbana.lima".to_owned()), Mark::Guest(Guest::Make)])]
 #[case::no_agent(None, vec![Mark::Guest(Guest::Make)])]
 #[tokio::test]
 async fn guest_takes_its_step_after_its_agent_is_booted_out(#[case] agent: Option<supervisor::Change>, #[case] want: Vec<Mark>) {
-    let drivers = Marked { marks: RefCell::new(Vec::new()), failing: None };
+    let drivers = Marked { marks: Mutex::new(Vec::new()), failing: None };
     let outcome = guested(&drivers, agent.as_ref(), &Guest::Make).await;
     assert_eq!((outcome, drivers.marks.into_inner()), (Ok(()), want), "agent {agent:?}");
 }
@@ -165,6 +182,7 @@ async fn guest_takes_its_step_after_its_agent_is_booted_out(#[case] agent: Optio
     Mark::Contained(Box::new(Change::Remove { name: "orphan".to_owned() })),
     Mark::Contained(Box::new(Change::Remove { name: "search".to_owned() })),
     Mark::Supervised("db".to_owned()),
+    Mark::Supervised("cron".to_owned()),
     Mark::Supervised("web".to_owned()),
 ])]
 #[case::system_copy_and_timer_after_the_user_s(
@@ -176,6 +194,7 @@ async fn guest_takes_its_step_after_its_agent_is_booted_out(#[case] agent: Optio
         Mark::Contained(Box::new(Change::Remove { name: "orphan".to_owned() })),
         Mark::Contained(Box::new(Change::Remove { name: "search".to_owned() })),
         Mark::Supervised("db".to_owned()),
+        Mark::Supervised("cron".to_owned()),
         Mark::Supervised("web".to_owned()),
     ]
 )]
@@ -183,15 +202,17 @@ async fn guest_takes_its_step_after_its_agent_is_booted_out(#[case] agent: Optio
     Mark::Contained(Box::new(Change::Remove { name: "orphan".to_owned() })),
     Mark::Contained(Box::new(Change::Remove { name: "search".to_owned() })),
     Mark::Supervised("db".to_owned()),
+    Mark::Supervised("cron".to_owned()),
     Mark::Supervised("web".to_owned()),
 ])]
 #[case::container_failing(vec![install(Scope::User, TIMER, false, Act::Unchanged)], Some(0), vec![
     Mark::Contained(Box::new(Change::Remove { name: "orphan".to_owned() })),
 ])]
-#[case::daemon_failing(vec![install(Scope::User, TIMER, false, Act::Unchanged)], Some(2), vec![
+#[case::daemon_failing_ends_after_its_stage(vec![install(Scope::User, TIMER, false, Act::Unchanged)], Some(2), vec![
     Mark::Contained(Box::new(Change::Remove { name: "orphan".to_owned() })),
     Mark::Contained(Box::new(Change::Remove { name: "search".to_owned() })),
     Mark::Supervised("db".to_owned()),
+    Mark::Supervised("cron".to_owned()),
 ])]
 #[tokio::test]
 async fn local_plan_carries_each_copy_and_timer_then_its_containers_and_its_daemons_in_turn_skipping_each_unchanged(
@@ -199,12 +220,12 @@ async fn local_plan_carries_each_copy_and_timer_then_its_containers_and_its_daem
     #[case] failing: Option<usize>,
     #[case] want: Vec<Mark>,
 ) {
-    let drivers = Marked { marks: RefCell::new(Vec::new()), failing };
+    let drivers = Marked { marks: Mutex::new(Vec::new()), failing };
     let scopes = install.iter().map(|held| (held.timer.scope, held.differs)).collect::<Vec<_>>();
     let (orphan, cache, search) = (Change::Remove { name: "orphan".to_owned() }, Change::Unchanged { name: "cache".to_owned() }, Change::Remove { name: "search".to_owned() });
     let steps = Steps { prepared: vec![orphan], waves: vec![vec![cache], vec![search]], cleared: vec![] };
-    let daemons = [job("db", Act::Remove(BTreeSet::new())), job("api", Act::Unchanged), job("web", Act::Load(BTreeMap::new()))];
-    let outcome = carried(&drivers, const { NonZero::new(2).unwrap() }, install, steps, &daemons).await;
+    let daemons = [vec![job("db", removed()), job("cron", removed())], vec![job("api", Act::Unchanged), job("web", Act::Load(BTreeMap::new()))]];
+    let outcome = carried(&drivers, const { NonZero::new(2).unwrap() }, install, Some((&drivers, steps)), &daemons).await;
     let failed = failing.map_or(Ok(()), |call| Err(NEVec::new(Failed { call })));
     let marks = drivers.marks.into_inner();
     assert_eq!((outcome, marks), (failed, want), "installs by scope and whether each copy differs: {scopes:?}, failing call: {failing:?}");

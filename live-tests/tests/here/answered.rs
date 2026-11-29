@@ -1,5 +1,6 @@
 use core::assert_matches;
 use core::net::{Ipv4Addr, Ipv6Addr};
+use core::num::NonZero;
 use core::time::Duration;
 use std::io;
 
@@ -9,19 +10,19 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::TcpListener;
 use tokio::time::{self, Instant};
 use zirbana_drivers::supervisor::{On, answered};
-use zirbana_drivers::{Call, DriverError};
+use zirbana_drivers::{At, Call, DriverError};
 use zirbana_types::{Os, Ready, Scope};
 
 use crate::support::daemon;
 
 const NAME: &str = "zirbana.zirbana-trial-ready.local.web";
 
-fn probe(ready: &Value) -> io::Result<Ready> {
+fn probe(ready: &Value) -> io::Result<Ready<NonZero<u16>>> {
     let daemon = daemon(Os::Linux, "zirbana-trial-ready", &json!([{ "id": "daemon:web", "command": ["/bin/sleep", "600"], "keep": { "ready": ready } }]))?;
     daemon.keep.ready.ok_or_else(|| io::Error::other("the row states a probe"))
 }
 
-async fn tried(ready: &Ready) -> Result<(), DriverError> { answered(On::Here(Os::Macos), Scope::User, NAME, ready).await }
+async fn tried(ready: &Ready<NonZero<u16>>) -> Result<(), DriverError> { answered(On::Here(Os::Macos), Scope::User, NAME, ready).await }
 
 async fn unheld() -> io::Result<u16> { Ok(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?.local_addr()?.port()) }
 
@@ -155,8 +156,8 @@ async fn exec_probe_that_exits_1_fails_naming_its_command() -> io::Result<()> {
     let outcome = tried(&probe(&json!({ "exec": ["false"], "within": "1s" }))?).await;
     assert_matches!(
         &outcome,
-        Err(DriverError::Missed { name: _, within, source: DriverError::Failed { command, output } })
-            if *within == Duration::from_secs(1) && command == "env 'PATH=/usr/bin:/bin:/usr/sbin:/sbin' false" && output.status.code() == Some(1),
+        Err(DriverError::Missed { name: _, within, source: DriverError::Exited { at: At::Here, command, status: 1, said: _ } })
+            if *within == Duration::from_secs(1) && command == "env 'PATH=/usr/bin:/bin:/usr/sbin:/sbin' false",
         "{outcome:?}"
     );
     Ok(())

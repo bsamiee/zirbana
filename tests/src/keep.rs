@@ -2,7 +2,7 @@ use nonempty_collections::NEVec;
 use rstest::rstest;
 use zirbana_document::{Document, DocumentError};
 use zirbana_resolver::{Keep, Placement, Resources, placed, resolved};
-use zirbana_types::{Attempts, By, Duration, Field, Id, Kind, Name, Os, Ready, Refusal, Restart, Scope, Start, Stop, Supervisor};
+use zirbana_types::{Attempts, By, Duration, Field, Id, Kind, Name, Os, Ready, Refusal, Restart, Scope, Start, Stop, Subject, Supervisor};
 
 use crate::document::{decode, thing};
 
@@ -57,9 +57,10 @@ fn refusals<T>(outcome: Result<T, NEVec<Refusal>>) -> Result<(), NEVec<Refusal>>
 
 fn failing(want: Vec<Refusal>) -> Result<(), NEVec<Refusal>> { NEVec::try_from_vec(want).map_or(Ok(()), Err) }
 
-fn unhonored(kind: Kind, name: &str, fields: &[Field], supervisor: Supervisor) -> Result<Vec<Refusal>, Refusal> {
-    let subject = thing(kind, name)?;
-    let mut want = fields.iter().map(|field| Refusal::Unhonored { subject: subject.clone(), field: field.clone(), by: By::Supervisor(supervisor) }).collect::<Vec<_>>();
+fn unhonored(kind: Kind, name: &str, fields: &[Field], supervisor: Supervisor, within: &Subject) -> Result<Vec<Refusal>, Refusal> {
+    let subject = Box::new(thing(kind, name)?);
+    let mut want =
+        fields.iter().map(|field| Refusal::Unhonored { subject: subject.clone(), field: field.clone(), by: By::Supervisor(supervisor), within: Box::new(within.clone()) }).collect::<Vec<_>>();
     want.sort_by_key(ToString::to_string);
     Ok(want)
 }
@@ -85,7 +86,7 @@ fn kept(start: Start, restart: Restart) -> Result<Keep, Refusal> {
 #[case::port_probe_within_past_what_a_command_probe_counts(r#","keep":{"ready":{"tcp":7700,"within":"105d"}}"#, &[])]
 #[case::signal_other_than_term(r#","keep":{"stop":{"signal":"INT"}}"#, &[])]
 fn docker_refuses_of_a_container_on_either_host_what_it_cannot_honor(#[case] fields: &str, #[case] faults: &[Field], #[values(Os::Macos, Os::Linux)] system: Os) -> Outcome {
-    let want = unhonored(Kind::Container, "search", faults, Supervisor::Docker)?;
+    let want = unhonored(Kind::Container, "search", faults, Supervisor::Docker, &Subject::Local)?;
     assert_eq!(refusals(resolved(&search(fields)?, system)), failing(want), "container fields {fields} on {system:?}");
     Ok(())
 }
@@ -109,7 +110,7 @@ fn container_starts_and_restarts_by_its_lifetime_unless_it_states_otherwise(#[ca
 #[case::manual_start_stated(r#","keep":{"start":"manual"}"#, Scope::User, Start::Manual)]
 fn daemon_of_this_computer_runs_as_its_user_from_login_and_restarts_on_failure(#[case] fields: &str, #[case] scope: Scope, #[case] start: Start) -> Outcome {
     let Resources { containers: _, daemons, instances: _ } = resolved(&sync(fields)?, Os::Linux).map_err(Failure::Resolved)?;
-    let id = Id { name: Name::try_new("sync")? };
+    let id = Id::try_from(Name::try_new("sync")?)?;
     let got = daemons.into_iter().find(|daemon| daemon.id == id).map(|daemon| (daemon.scope, daemon.keep));
     assert_eq!(got, Some((scope, kept(start, Restart::OnFailure)?)), "daemon fields {fields}");
     Ok(())
@@ -150,7 +151,7 @@ fn daemon_of_a_machine_runs_under_system_scope_from_boot_unless_it_states_its_us
 fn each_supervisor_refuses_of_a_daemon_what_it_cannot_honor(#[case] fields: &str, #[case] launchd: &[Field], #[case] systemd: &[Field]) -> Outcome {
     let document = sync(fields)?;
     for (system, supervisor, faults) in [(Os::Macos, Supervisor::Launchd, launchd), (Os::Linux, Supervisor::Systemd, systemd)] {
-        assert_eq!(refusals(resolved(&document, system)), failing(unhonored(Kind::Daemon, "sync", faults, supervisor)?), "daemon fields {fields} under {supervisor}");
+        assert_eq!(refusals(resolved(&document, system)), failing(unhonored(Kind::Daemon, "sync", faults, supervisor, &Subject::Local)?), "daemon fields {fields} under {supervisor}");
     }
     Ok(())
 }
@@ -161,7 +162,9 @@ fn machine_refuses_a_container_by_docker_and_a_daemon_by_systemd() -> Outcome {
         r#","containers":[{"id":"container:search","image":"busybox:1.37.0","keep":{"start":"login"}}],"#,
         r#""daemons":[{"id":"daemon:sync","command":["sync"],"limits":{"memory":"1GiB"},"keep":{"start":"login"}}]"#
     );
-    let mut want = [unhonored(Kind::Container, "search", &[Field::Start], Supervisor::Docker)?, unhonored(Kind::Daemon, "sync", &[Field::Start], Supervisor::Systemd)?].concat();
+    let production = thing(Kind::Environment, "production")?;
+    let mut want =
+        [unhonored(Kind::Container, "search", &[Field::Start], Supervisor::Docker, &production)?, unhonored(Kind::Daemon, "sync", &[Field::Start], Supervisor::Systemd, &production)?].concat();
     want.sort_by_key(ToString::to_string);
     assert_eq!(refusals(placed_alone(&machine(things)?)?), failing(want), "a container starting at login and a system daemon at login, its memory limit honored");
     Ok(())

@@ -1,27 +1,29 @@
 use core::fmt;
-use core::net::AddrParseError;
 use core::num::{NonZero, ParseIntError};
 use core::time::Duration;
 use std::env::JoinPathsError;
 use std::io;
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::PathBuf;
-use std::process::{ExitStatus, Output};
+use std::process::ExitStatus;
 use std::string::FromUtf8Error;
 
 use bollard::errors::Error;
+use gix::ObjectId;
 use gix::bstr::BString;
 use http::StatusCode;
 use http::header::{HeaderName, InvalidHeaderValue};
 use itertools::Itertools as _;
 use jiff::fmt::friendly::SpanPrinter;
 use nonempty_collections::NEVec;
-use russh::Sig;
+use oci_spec::image::Digest;
 use russh::keys::ssh_key::Fingerprint;
 use url::ParseError;
 use zirbana_catalog::{Member, WORK_VERSION};
 use zirbana_planner::PlanError;
 use zirbana_planner::docker::access::{RELEASE, SCRIPT, SCRIPT_SHA256};
 use zirbana_planner::docker::{allocated, outdated};
+use zirbana_store::Exchange;
 use zirbana_types::{Generated, Name};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -50,24 +52,23 @@ pub enum Unforwarded {
     Held,
 }
 
+// --- [CONSTANTS] -----------------------------------------------------------------------
+
+const STARTS: &str = cfg_select! {
+    target_os = "macos" => "`zirbana up` starts the engine's Linux guest, which runs Docker",
+    _ => "`sudo systemctl enable --now docker.socket` starts Docker",
+};
+
 // --- [MODELS] --------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum Unbuilt {
-    #[error("is under large-file storage, which a builder checks out as its pointer file")]
-    Stored,
-    #[error("is a submodule holding uncommitted work, which its commit leaves out")]
-    Unclean,
-    #[error("is a submodule of a remote no builder reaches, which fetches over `http`, `https`, or `git` with no credential")]
-    Unreached,
-    #[error("is a submodule whose relative URL resolves to no URL against its superproject's remote: {0}")]
-    Unresolved(ParseError),
-    #[error("is a submodule whose URL holds a NUL character, which no command line carries")]
-    Nul,
-    #[error("is unmerged outside the paths, and Git writes no tree of an index holding it")]
-    Unmerged,
-    #[error("is conflicted in Jujutsu's working-copy commit, which holds each side under a `.jjconflict-*` folder a builder checks out as files")]
-    Conflicted,
+#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
+pub enum At {
+    #[display("here")]
+    Here,
+    #[display("on `{_0}`")]
+    Host(String),
+    #[display("in a container of `{_0}`")]
+    Container(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
@@ -75,7 +76,7 @@ pub enum Call {
     #[display("`{url}`")]
     Fetch { url: &'static str },
     #[display("Doppler's read of the config `{config}` of its project `{project}`")]
-    Doppler { project: String, config: Name },
+    Doppler { project: Name, config: Name },
     #[display("SeaweedFS's `{action}` of `{share}`")]
     Seaweedfs { action: &'static str, share: String },
     #[display("the tunnelled registry's `GET {path}`")]
@@ -102,14 +103,33 @@ pub enum Call {
 
 // --- [ERRORS] --------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum Unbuilt {
+    #[error("is under large-file storage, which a builder checks out as its pointer file")]
+    Stored,
+    #[error("is a submodule holding uncommitted work, which its commit leaves out")]
+    Unclean,
+    #[error("is a submodule of a remote no builder reaches, which fetches over `http`, `https`, or `git` with no credential")]
+    Unreached,
+    #[error("is a submodule whose relative URL resolves to no URL against its superproject's remote: {0}")]
+    Unresolved(ParseError),
+    #[error("is a submodule whose URL holds a NUL character, which no command line carries")]
+    Nul,
+    #[error("is unmerged outside the paths, and Git writes no tree of an index holding it")]
+    Unmerged,
+    #[error("is conflicted in Jujutsu's working-copy commit, which holds each side under a `.jjconflict-*` folder a builder checks out as files")]
+    Conflicted,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum DriverError {
     #[error(transparent)]
     Docker(Error),
     #[error(
         "Docker answers an older API than this engine speaks, and `curl -fsSL {SCRIPT} -o install.sh && \
-         echo '{SCRIPT_SHA256}  install.sh' | sha256sum -c && sudo sh install.sh --version {RELEASE}` installs Docker {RELEASE}, \
-         the release the engine pins"
+         echo '{}  install.sh' | sha256sum -c && sudo sh install.sh --version {RELEASE}` installs Docker {RELEASE}, \
+         the release the engine pins",
+        hex::encode(SCRIPT_SHA256)
     )]
     Outdated { source: Error },
     #[error("Docker holds loopback port {port} for another container, so it published none of this container's ports")]
@@ -118,52 +138,42 @@ pub enum DriverError {
     Registry { image: String, source: Error },
     #[error("Docker answered of `{subject}` with no value its API requires")]
     Unanswered { subject: String },
-    #[error("Docker's `/version` answered no `Os` and `Arch`, the platform each pull and build names")]
-    Platformless,
     #[error("`{image}` is no longer at {digest}, the digest `plan` read for it")]
-    Moved { image: String, digest: String },
+    Moved { image: String, digest: Digest },
     #[error("the build reached {built}, where the catalog's pin names {pinned}")]
-    Unreproduced { built: String, pinned: String },
+    Unreproduced { built: Digest, pinned: Digest },
+    #[error("{call} answered the digest `{found}`, which this engine cannot read")]
+    Misdigested { call: Call, found: String, source: oci_spec::OciSpecError },
     #[error("BuildKit failed the build of `{name}`")]
     Unsolved { name: String, source: Box<tonic::Status> },
     #[error("Docker published a port of `{container}` that is no number")]
     Ported { container: String, source: ParseIntError },
-    #[error("Docker names a gateway of its network `bridge` that is no IP address")]
-    Gateway(#[source] AddrParseError),
-    #[error("Docker holds no network `bridge` with an IPv4 gateway, the address each container names as `host.docker.internal`")]
-    Bridgeless,
     #[error("user id {uid} of this process names no user of `/etc/passwd`")]
     Nameless { uid: u32 },
     #[error("could not reach `{}`", socket.display())]
     Unreached { socket: PathBuf, source: io::Error },
-    #[error("no daemon answers `{}`: `sudo systemctl enable --now docker.socket` starts Docker", socket.display())]
+    #[error("no daemon answers `{}`: {STARTS}", socket.display())]
     Stopped { socket: PathBuf },
     #[error("`{}` refuses this process", socket.display())]
     Denied { socket: PathBuf, source: Box<PlanError> },
     #[error("`{name}` is not ready by its `keep.ready`: {reason}")]
     Unready { name: String, reason: Unready },
-    #[error("`{name}` is not ready by its `keep.ready`: its probe exited with {code}")]
-    Probed { name: String, code: i64 },
     #[error("daemon `{name}` passed no probe within {}", SpanPrinter::new().unsigned_duration_to_string(.within))]
     Missed { name: String, within: Duration, source: Box<Self> },
     #[error("`{command}` could not run")]
     Unrun { command: String, source: io::Error },
-    #[error("`{command}` ended with {status}")]
-    Ended { command: String, status: ExitStatus },
-    #[error("`{command}` exited {}: {}{}", output.status, String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr))]
-    Failed { command: String, output: Output },
-    #[error("`{command}` ended with status {code} in a container of `{image}`: {said}")]
-    Evaluated { image: String, command: String, code: i64, said: String },
+    #[error(fmt = exited)]
+    Exited { at: At, command: String, status: i64, said: String },
     #[error("`{host}` presented the host key {presented}, where the store keeps {kept}")]
     HostKey { host: String, kept: Box<Fingerprint>, presented: Box<Fingerprint> },
     #[error("`{host}` refused `{user}` by the key the secret store holds for it")]
     Login { host: String, user: String },
     #[error("`{host}` refused a remote forward of its loopback port {port}: {reason}")]
     Forward { host: String, port: u32, reason: Unforwarded },
-    #[error("`{command}` on `{host}` exited {status}: {said}")]
-    Exited { host: String, command: String, status: u32, said: String },
-    #[error("`{command}` on `{host}` ended by the signal {signal:?}")]
-    Signalled { host: String, command: String, signal: Sig },
+    #[error("`{command}` {at} ended by the signal {signal}")]
+    Signalled { at: At, command: String, signal: String },
+    #[error("`{command}` {at} printed no SHA-256 digest")]
+    Undigested { at: At, command: String, source: hex::FromHexError },
     #[error("`{command}` on `{host}` {reason}")]
     Unended { host: String, command: String, reason: Unended },
     #[error("an SSH connection failed")]
@@ -174,8 +184,8 @@ pub enum DriverError {
     Channel { call: Call, source: Box<russh::Error> },
     #[error("{call} is a request HTTP cannot state")]
     Request { call: Call, source: http::Error },
-    #[error("{call} was not answered")]
-    Sent { call: Call, source: Box<hyper_util::client::legacy::Error> },
+    #[error("{call} got no whole answer")]
+    Sent { call: Call, source: Exchange },
     #[error("{call} broke off before its answer ended")]
     Exchange { call: Call, source: hyper::Error },
     #[error(fmt = answered)]
@@ -190,14 +200,12 @@ pub enum DriverError {
     Unparsed { call: Call, source: Box<quick_xml::DeError> },
     #[error("`{url}` redirected to no URL")]
     Redirected { url: &'static str, source: ParseError },
-    #[error("`{url}` answered bytes of SHA-256 {found}, where the engine pins {pinned}")]
-    Mismatch { url: &'static str, pinned: &'static str, found: String },
+    #[error("`{url}` answered bytes of SHA-256 {}, where the engine pins {}", hex::encode(.found), hex::encode(.pinned))]
+    Mismatch { url: &'static str, pinned: [u8; 32], found: [u8; 32] },
     #[error("`{url}` holds no `{member}`")]
     Unpacked { url: &'static str, member: &'static str },
-    #[error("`DOPPLER_TOKEN` is unset, where it reads the config `{config}` of Doppler's project `{project}`")]
-    Unset { project: String, config: Name },
-    #[error("`DOPPLER_TOKEN` holds a byte no HTTP header carries, where it reads the config `{config}` of Doppler's project `{project}`")]
-    Token { project: String, config: Name, source: InvalidHeaderValue },
+    #[error("{call} cannot send `DOPPLER_TOKEN`, which holds a byte no HTTP header carries")]
+    Token { call: Call, source: InvalidHeaderValue },
     #[error("`PGOPTIONS` is set, whose settings every connection of a share procedure would send")]
     Options,
     #[error("the store's record of `{instance}` holds no {word}")]
@@ -208,18 +216,22 @@ pub enum DriverError {
     Unshared { member: Member },
     #[error("database `{database}` holds version {installed} of the work schema, where this engine installs version {WORK_VERSION}")]
     Version { database: String, installed: i32 },
-    #[error("PostgreSQL refused `{role}` on database `{database}`")]
-    Postgres { role: String, database: String, source: Box<sqlx::Error> },
-    #[error("Valkey refused `{command}` of user `{user}`")]
-    Valkey { user: String, command: &'static str, source: redis::RedisError },
+    #[error("{call} failed")]
+    Postgres { call: Call, source: Box<sqlx::Error> },
+    #[error("{call} failed")]
+    Valkey { call: Call, source: redis::RedisError },
     #[error("`{share}` names no bucket")]
     Bucket { share: String, source: rusty_s3::BucketError },
     #[error(fmt = unsnapped)]
     Unsnapped { refused: NEVec<(BString, Unbuilt)> },
     #[error(transparent)]
     Git(#[from] gix::Error),
+    #[error("commit {commit} holds a time no timestamp holds")]
+    Dated { commit: ObjectId, source: jiff::Error },
     #[error("`{}` holds no record this engine reads", file.display())]
     Unread { file: PathBuf, source: serde_path_to_error::Error<serde_json::Error> },
+    #[error("`{}` holds a modification time no timestamp holds", file.display())]
+    Modified { file: PathBuf, source: jiff::Error },
     #[error("`{}` holds no UTF-8 text", file.display())]
     Text { file: PathBuf, source: FromUtf8Error },
     #[error("could not walk the folder `{}`", folder.display())]
@@ -234,6 +246,13 @@ pub enum DriverError {
 
 impl DriverError {
     pub(crate) fn registry(image: String, source: Error) -> Self { classified(source, |unread| Self::Registry { image, source: unread }) }
+
+    pub(crate) fn ended(command: String, status: ExitStatus, said: &[u8]) -> Self {
+        match (status.code(), status.signal()) {
+            (Some(code), _) => Self::Exited { at: At::Here, command, status: i64::from(code), said: String::from_utf8_lossy(said).into_owned() },
+            (None, signal) => Self::Signalled { at: At::Here, command, signal: signal.map_or_else(|| status.to_string(), |number| number.to_string()) },
+        }
+    }
 }
 
 impl From<Error> for DriverError {
@@ -273,6 +292,11 @@ fn classified(source: Error, unclassified: impl FnOnce(Error) -> DriverError) ->
 #[expect(clippy::trivially_copy_pass_by_ref, reason = "`thiserror` hands each field of a variant to its `fmt` function by reference")]
 fn answered(call: &Call, status: &StatusCode, body: &str, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
     if body.is_empty() { write!(formatter, "{call} answered {status}") } else { write!(formatter, "{call} answered {status}: {body}") }
+}
+
+#[expect(clippy::trivially_copy_pass_by_ref, reason = "`thiserror` hands each field of a variant to its `fmt` function by reference")]
+fn exited(at: &At, command: &str, status: &i64, said: &str, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    if said.is_empty() { write!(formatter, "`{command}` {at} exited {status}") } else { write!(formatter, "`{command}` {at} exited {status}: {said}") }
 }
 
 fn unsnapped(refused: &NEVec<(BString, Unbuilt)>, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {

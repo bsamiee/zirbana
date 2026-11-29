@@ -1,3 +1,4 @@
+use core::iter;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -5,84 +6,102 @@ use std::path::PathBuf;
 use nonempty_collections::{NESlice, NEVec, nev};
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use secrecy::{ExposeSecret as _, SecretString};
-use serde::Deserialize;
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, MapAccess};
+use serde::{Deserialize, Serialize};
 use serde_with::{SetPreventDuplicates, TryFromInto, serde_as};
-use zirbana_types::{Duration, ExecProbe, ExternallyTagged, Folder, Generated, Name, Ready, Signal, Stop, Tagged, TcpProbe};
+use strum::{IntoStaticStr, VariantArray};
+use zirbana_types::{Duration, ExternallyTagged, Folder, Generated, Name, Probe, Ready, Signal, Stop, Tagged};
 
-use crate::{Built, Digests, Machine, Unit, Upload};
+use crate::{Built, Digests, Machine, Unit, Upload, Use};
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema, strum::Display, IntoStaticStr, VariantArray)]
+#[schemars(description = "An extension a database creates, from those the member's image holds.")]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum Extension {
+    Amcheck,
+    Autoinc,
+    Bloom,
+    BtreeGin,
+    BtreeGist,
+    Citext,
+    Cube,
+    Dblink,
+    DictInt,
+    DictXsyn,
+    Earthdistance,
+    FileFdw,
+    Fuzzystrmatch,
+    Hstore,
+    InsertUsername,
+    Intagg,
+    Intarray,
+    Isn,
+    Lo,
+    Ltree,
+    Moddatetime,
+    Pageinspect,
+    PgBuffercache,
+    PgFreespacemap,
+    PgLogicalinspect,
+    PgPartman,
+    PgPrewarm,
+    PgStashAdvice,
+    PgStatStatements,
+    PgSurgery,
+    PgTextsearch,
+    PgTrgm,
+    PgVisibility,
+    PgWalinspect,
+    Pgcrypto,
+    Pgrowlocks,
+    Pgstattuple,
+    Plpgsql,
+    Postgis,
+    PostgisRaster,
+    PostgisSfcgal,
+    PostgisTopology,
+    PostgresFdw,
+    Refint,
+    Seg,
+    Sslinfo,
+    Tablefunc,
+    Tcn,
+    TsmSystemRows,
+    TsmSystemTime,
+    Unaccent,
+    #[serde(rename = "uuid-ossp")]
+    #[strum(serialize = "uuid-ossp")]
+    UuidOssp,
+    Vector,
+    Xml2,
+}
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
 pub const MAX_IDENTIFIER_LENGTH: usize = 63;
 
-pub const EXTENSIONS: &[&str] = &[
-    "amcheck",
-    "autoinc",
-    "bloom",
-    "btree_gin",
-    "btree_gist",
-    "citext",
-    "cube",
-    "dblink",
-    "dict_int",
-    "dict_xsyn",
-    "earthdistance",
-    "file_fdw",
-    "fuzzystrmatch",
-    "hstore",
-    "insert_username",
-    "intagg",
-    "intarray",
-    "isn",
-    "lo",
-    "ltree",
-    "moddatetime",
-    "pageinspect",
-    "pg_buffercache",
-    "pg_freespacemap",
-    "pg_logicalinspect",
-    "pg_partman",
-    "pg_prewarm",
-    "pg_stash_advice",
-    "pg_stat_statements",
-    "pg_surgery",
-    "pg_textsearch",
-    "pg_trgm",
-    "pg_visibility",
-    "pg_walinspect",
-    "pgcrypto",
-    "pgrowlocks",
-    "pgstattuple",
-    "plpgsql",
-    "postgis",
-    "postgis_raster",
-    "postgis_sfcgal",
-    "postgis_topology",
-    "postgres_fdw",
-    "refint",
-    "seg",
-    "sslinfo",
-    "tablefunc",
-    "tcn",
-    "tsm_system_rows",
-    "tsm_system_time",
-    "unaccent",
-    "uuid-ossp",
-    "vector",
-    "xml2",
-];
-
 pub const WORK: &str = include_str!("../../worker/src/postgres.sql");
 
 pub const WORK_VERSION: i32 = include!("../../worker/src/postgres.version");
+
+pub const LIMITS: &str = "/etc/pgbouncer/limits.ini";
+
+pub const POOLER: &str = "pgbouncer";
+
+pub(crate) const SECRETS: &[Generated] = &[Generated::Password];
+
+pub(crate) const VOLUME: &str = "/var/lib/postgresql";
 
 pub(crate) const PORTS: [NonZero<u16>; 2] = [NonZero::new(5432).unwrap(), NonZero::new(6432).unwrap()];
 
 pub(crate) const BUILT: Built = Built {
     repositories: NESlice::try_from_slice(&["ghcr.io/bsamiee/zirbana-postgres:19", "docker.io/bsamiee/zirbana-postgres:19"]).unwrap(),
-    base: "public.ecr.aws/docker/library/postgres:19@sha256:aaa10f7ba7328b4a221a6c3184d83eef885bd16bf1f6de864757863156b0a4d1",
+    base: "public.ecr.aws/docker/library/postgres:19@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e",
+    toolchain: "public.ecr.aws/docker/library/golang:1.27.4-trixie@sha256:430985542100b871e108ccc00e8dcc5eef08ca14ee5825e98ebf563d8ffec4ee",
     epoch: 1_795_573_162,
     platforms: &[
         (
@@ -91,7 +110,7 @@ pub(crate) const BUILT: Built = Built {
         ),
         (
             "linux/arm64",
-            Digests { manifest: "sha256:5dc9978190a960d97093daa31428391acc282501de334a24f7b73d58063d901e", config: "sha256:5e5d54b9ac26392d794171bbdb925fe095e926adf9a174b754381bacc3283e7d" },
+            Digests { manifest: "sha256:755d520751736ab91b11267775e410f24948bbe988d299516cb9a14459d8dee3", config: "sha256:88bec614e6fed81446f601e5f73de9c6608b919cb53c5706b93b46850407e11a" },
         ),
     ],
     dockerfile: include_str!("postgres.Dockerfile"),
@@ -100,17 +119,18 @@ pub(crate) const BUILT: Built = Built {
 // --- [MODELS] --------------------------------------------------------------------------
 
 #[serde_as]
-#[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[schemars(description = "A request of a PostgreSQL database.")]
 #[serde(deny_unknown_fields)]
 pub struct Postgres {
-    #[schemars(description = "Extensions the database creates, each named once, from those the member's image holds.")]
+    #[schemars(description = "Extensions the database creates, each named once.")]
     #[serde_as(deserialize_as = "SetPreventDuplicates<_>")]
-    #[serde(default)]
-    pub extensions: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub extensions: BTreeSet<Extension>,
     #[schemars(description = "Wanted structure of the database, written as its folder alone or with the hazards a change may carry.")]
     #[serde_as(deserialize_as = "Option<ExternallyTagged<Structure>>")]
     #[schemars(schema_with = "folder_or_structure")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub structure: Option<Structure>,
 }
 
@@ -120,7 +140,7 @@ fn folder_or_structure(generator: &mut SchemaGenerator) -> Schema {
 }
 
 #[serde_as]
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
 #[schemars(description = "Wanted structure of a database: a folder of SQL in its app's folder, and the hazards a change of it may carry.")]
 #[serde(deny_unknown_fields)]
 pub struct Structure {
@@ -148,15 +168,17 @@ impl<'de> Tagged<'de> for Structure {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[must_use]
-pub fn creatable(name: &str) -> bool { EXTENSIONS.binary_search(&name).is_ok() }
-
-pub(crate) fn machine(instance: &Name, secrets: &BTreeMap<Generated, SecretString>) -> Option<Machine> {
+pub(crate) fn machine(instance: &Name, serving: Use, secrets: &BTreeMap<Generated, SecretString>) -> Machine {
     const SETTINGS: [&str; 2] = ["shared_preload_libraries=pg_stat_statements,auto_explain,pg_textsearch", "auto_explain.log_min_duration=1s"];
+    const UNKEPT: [&str; 3] = ["fsync=off", "synchronous_commit=off", "full_page_writes=off"];
     const INI: &str = "/etc/pgbouncer/pgbouncer.ini";
     const USERLIST: &str = "/etc/pgbouncer/userlist.txt";
     let [port, pooler] = PORTS;
-    let password = secrets.get(&Generated::Password)?;
+    let password = &secrets[&Generated::Password];
+    let unkept: &[&str] = match serving {
+        Use::Deployed => &[],
+        Use::Fixture => &UNKEPT,
+    };
     let upload = |path, text: String| Upload { path, uid: 999, gid: 999, bytes: text.into_bytes().into() };
     let ini = format!(
         "[databases]
@@ -169,27 +191,29 @@ auth_file = {USERLIST}
 auth_user = postgres
 pool_mode = transaction
 ignore_startup_parameters = extra_float_digits
+%include {LIMITS}
 "
     );
+    let settings = iter::chain(SETTINGS, unkept.iter().copied()).flat_map(|setting| ["-c", setting]).map(str::to_owned);
     let userlist = format!("\"postgres\" \"{}\"\n", password.expose_secret().replace('"', "\"\""));
     let server = Unit {
-        command: NEVec::from(("postgres".to_owned(), SETTINGS.into_iter().flat_map(|setting| ["-c", setting]).map(str::to_owned).collect())),
-        env: BTreeMap::from([("POSTGRES_PASSWORD", password.clone())]),
+        command: NEVec::from(("postgres".to_owned(), settings.collect())),
+        env: BTreeMap::from([(Generated::Password, ("POSTGRES_PASSWORD", password.clone()))]),
         port,
-        volume: Some("/var/lib/postgresql"),
-        ready: Ready::Exec(ExecProbe { exec: nev!["pg_isready".to_owned(), "--host=127.0.0.1".to_owned(), format!("--port={port}")], .. }),
+        volume: Some(VOLUME),
+        ready: Ready::Probe { probe: Probe::Exec(nev!["pg_isready".to_owned(), "--host=127.0.0.1".to_owned(), format!("--port={port}")]), .. },
         stop: Stop { within: Duration::from_secs(const { NonZero::new(60).unwrap() }), .. },
         ..
     };
     let pgbouncer = Unit {
-        name: Some("pgbouncer"),
-        command: nev!["pgbouncer".to_owned(), INI.to_owned()],
+        name: Some(POOLER),
+        command: nev!["sh".to_owned(), "-c".to_owned(), format!("ulimit -n \"$(ulimit -Hn)\" && exec pgbouncer {INI}")],
         user: Some("postgres"),
         port: pooler,
-        ready: Ready::Tcp(TcpProbe { tcp: pooler, .. }),
+        ready: Ready::Probe { probe: Probe::Tcp(pooler), .. },
         stop: Stop { signal: Some(Signal::Int), within: Duration::from_secs(const { NonZero::new(90).unwrap() }) },
-        uploads: vec![upload(INI, ini), upload(USERLIST, userlist)],
+        uploads: vec![upload(INI, ini), upload(USERLIST, userlist), upload(LIMITS, String::new())],
         ..
     };
-    Some(Machine { units: nev![server, pgbouncer] })
+    Machine { units: nev![server, pgbouncer] }
 }

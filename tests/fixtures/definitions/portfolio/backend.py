@@ -12,7 +12,7 @@ studio = backend(
             needs={
                 "db": postgres(extensions=["vector"], structure={"folder": "./sql", "allow": ["<hazard>"]}),
                 "files": bucket(),
-                "media": bucket(public=True, cors=["https://example.com", "http://localhost:3000"], expire="30d", versions=True),
+                "media": bucket(public=True, expire="30d", lock=True),
                 "cache": cache(),
                 "sessions": kv(),
                 "events": stream(),

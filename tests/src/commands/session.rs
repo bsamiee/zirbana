@@ -15,13 +15,21 @@ use serde_json::{Value, json};
 use sysexits::ExitCode;
 use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use tempfile::TempDir;
-use zirbana_planner::folder::{Own, kept};
+use zirbana_planner::docker::endpoint;
+use zirbana_planner::folder::{Home, Own, Subfolder, kept};
 use zirbana_planner::session::label;
-use zirbana_types::{Scope, read};
+use zirbana_types::{Os, read};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 const LABEL: &str = "d6e7e4ce723c596ff700fed073c2f5c3d97030316279b62f2fde2de8eb7ded7c";
+
+const SYSTEM: Os = cfg_select! {
+    target_os = "macos" => Os::Macos,
+    _ => Os::Linux,
+};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -48,6 +56,7 @@ struct Refused {
 struct Stated {
     code: i64,
     message: String,
+    data: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -64,7 +73,18 @@ struct Held {
 
 // --- [FIXTURES]
 
-fn session(home: &Path, extension: &str) -> PathBuf { home.join(format!(".zirbana/session/{}.{extension}", env!("CARGO_PKG_VERSION"))) }
+fn daemon(home: &Path) -> io::Result<Option<UnixListener>> {
+    match SYSTEM {
+        Os::Macos => {
+            let socket = endpoint(SYSTEM, Home::User(home));
+            fs_err::create_dir_all(socket.parent().ok_or(io::ErrorKind::NotFound)?)?;
+            UnixListener::bind(socket).map(Some)
+        }
+        Os::Linux => Ok(None),
+    }
+}
+
+fn socket(home: &Path) -> PathBuf { kept(Home::User(home), Own::Socket { version: VERSION }) }
 
 fn engine(home: &Path, role: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_FILE_ZIRBANA_CLI_zirbana"));
@@ -76,12 +96,12 @@ fn served(home: &Path, waits: &[&str]) -> io::Result<(Child, UnixStream)> {
     let mut serve = engine(home, "serve").args(waits).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
     let mut line = String::new();
     serve.stdout.take().map(|stdout| BufReader::new(stdout).read_line(&mut line)).transpose()?;
-    Ok((serve, UnixStream::connect(session(home, "sock"))?))
+    Ok((serve, UnixStream::connect(socket(home))?))
 }
 
 fn attached(home: &Path, folder: &Path) -> io::Result<(Child, UnixStream)> {
-    fs_err::create_dir_all(home.join(".zirbana/session"))?;
-    let listener = UnixListener::bind(session(home, "sock"))?;
+    fs_err::create_dir_all(kept(Home::User(home), Own::In(Subfolder::Session)))?;
+    let listener = UnixListener::bind(socket(home))?;
     let attach = engine(home, "attach").current_dir(folder).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let (connection, _) = listener.accept()?;
     let mut request = String::new();
@@ -117,8 +137,9 @@ fn refused(id: impl Into<Value>, code: i64) -> Answer { Answer { jsonrpc: TwoPoi
 #[test]
 fn serve_answers_each_line_of_one_connection_as_json_rpc_two() -> io::Result<()> {
     let home = TempDir::new()?;
-    let socket = session(home.path(), "sock");
-    fs_err::create_dir_all(home.path().join(".zirbana/session"))?;
+    let _docker = daemon(home.path())?;
+    let socket = socket(home.path());
+    fs_err::create_dir_all(kept(Home::User(home.path()), Own::In(Subfolder::Session)))?;
     drop(UnixListener::bind(&socket)?);
     assert!(fs_err::exists(&socket)?, "dropping a listener leaves its socket file");
     let (mut serve, connection) = served(home.path(), &[])?;
@@ -163,6 +184,7 @@ fn serve_answers_each_line_of_one_connection_as_json_rpc_two() -> io::Result<()>
 #[test]
 fn second_serve_exits_while_the_first_holds_the_lock() -> io::Result<()> {
     let home = TempDir::new()?;
+    let _docker = daemon(home.path())?;
     let (mut first, _connection) = served(home.path(), &[])?;
     let second = engine(home.path(), "serve").output();
     first.kill()?;
@@ -170,7 +192,27 @@ fn second_serve_exits_while_the_first_holds_the_lock() -> io::Result<()> {
     let second = second?;
     let stderr = String::from_utf8_lossy(&second.stderr);
     assert_eq!(ExitCode::try_from(second.status), Ok(ExitCode::TempFail), "a second `serve` exits: {stderr}");
-    assert!(stderr.contains(&session(home.path(), "lock").display().to_string()), "stderr names the lock the first holds: {stderr}");
+    let lock = kept(Home::User(home.path()), Own::SessionLock { version: VERSION });
+    assert!(lock.to_str().is_some_and(|named| stderr.contains(named)), "stderr names the lock the first holds: {stderr}");
+    Ok(())
+}
+
+#[test]
+fn serve_exits_idle_only_once_no_caller_holds_its_socket_lock() -> io::Result<()> {
+    let home = TempDir::new()?;
+    let _docker = daemon(home.path())?;
+    fs_err::create_dir_all(kept(Home::User(home.path()), Own::In(Subfolder::Session)))?;
+    let holding = fs_err::File::create(kept(Home::User(home.path()), Own::SocketLock { version: VERSION }))?;
+    holding.lock_shared()?;
+    let (mut serve, connection) = served(home.path(), &["--idle", "0s"])?;
+    let answer = answered(&connection, &line("hold me"));
+    drop((connection, holding));
+    let ended = serve.wait()?;
+    assert_eq!(
+        (answer?, ExitCode::try_from(ended), fs_err::exists(socket(home.path()))?),
+        (refused(Value::Null, -32700), Ok(ExitCode::Ok), false),
+        "`serve --idle 0s` answers while a caller holds its socket's lock, then exits and removes its socket once it is released"
+    );
     Ok(())
 }
 
@@ -178,16 +220,15 @@ fn second_serve_exits_while_the_first_holds_the_lock() -> io::Result<()> {
 #[test]
 fn hold_of_a_label_whose_removal_runs_is_answered_once_it_ends() -> io::Result<()> {
     let home = TempDir::new()?;
-    let docker = home.path().join(".zirbana/lima/zirbana/sock/docker.sock");
-    fs_err::create_dir_all(docker.parent().ok_or(io::ErrorKind::NotFound)?)?;
-    let docker = UnixListener::bind(docker)?;
+    let docker = daemon(home.path())?.ok_or(io::ErrorKind::NotFound)?;
     let (mut serve, first) = served(home.path(), &["--due", "0s"])?;
+    drop(docker.accept()?);
     let holding = answered(&first, &hold(1))?;
     drop(first);
     let (listing, _) = docker.accept()?;
-    let second = UnixStream::connect(session(home.path(), "sock"))?;
+    let second = UnixStream::connect(socket(home.path()))?;
     (&second).write_all(&hold(2))?;
-    let third = UnixStream::connect(session(home.path(), "sock"))?;
+    let third = UnixStream::connect(socket(home.path()))?;
     let other = answered(&third, &line(json!({ "jsonrpc": "2.0", "id": 3, "method": "hold", "params": { "label": "another" } }).to_string()))?;
     second.set_nonblocking(true)?;
     let mut early = String::new();
@@ -224,6 +265,7 @@ fn hold_of_a_label_whose_removal_runs_is_answered_once_it_ends() -> io::Result<(
 #[case::zirbana_log_in_place_of_v(&["-v"], &[("ZIRBANA_LOG", "warn")], false)]
 fn serve_logs_each_label_it_holds_at_information(#[case] flags: &[&str], #[case] variables: &[(&str, &str)], #[case] logged: bool) -> io::Result<()> {
     let home = TempDir::new()?;
+    let _docker = daemon(home.path())?;
     let mut serve = Command::new(env!("CARGO_BIN_FILE_ZIRBANA_CLI_zirbana"))
         .args(flags)
         .args(["session", "serve"])
@@ -236,7 +278,7 @@ fn serve_logs_each_label_it_holds_at_information(#[case] flags: &[&str], #[case]
         .spawn()?;
     let mut line = String::new();
     serve.stdout.take().map(|stdout| BufReader::new(stdout).read_line(&mut line)).transpose()?;
-    let answer = UnixStream::connect(session(home.path(), "sock")).and_then(|connection| answered(&connection, &hold(1)));
+    let answer = UnixStream::connect(socket(home.path())).and_then(|connection| answered(&connection, &hold(1)));
     serve.kill()?;
     let ended = serve.wait_with_output()?;
     let stderr = String::from_utf8_lossy(&ended.stderr);
@@ -256,6 +298,7 @@ fn attach_holds_its_runners_label_and_serves_until_its_input_closes() -> io::Res
         Ok::<_, io::Error>(label(parent_id(), start, rustix::process::getpgrp().as_raw_pid().cast_unsigned()))
     };
     let home = TempDir::new()?;
+    let _docker = daemon(home.path())?;
     let (mut serve, _connection) = served(home.path(), &[])?;
     let mut attach = engine(home.path(), "attach").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let mut output = attach.stdout.take().map(BufReader::new).ok_or_else(|| io::Error::other("no output"))?;
@@ -270,7 +313,7 @@ fn attach_holds_its_runners_label_and_serves_until_its_input_closes() -> io::Res
     let ended = ended?;
     assert_eq!(
         (decoded::<Answer>(&first)?, decoded::<Answer>(&second)?, ExitCode::try_from(ended.status)),
-        (Answer { result: Some(runner()?), ..held(0) }, refused(1, -32601), Ok(ExitCode::Ok)),
+        (Answer { result: Some(runner()?.into_inner()), ..held(0) }, refused(1, -32601), Ok(ExitCode::Ok)),
         "`attach` prints the hold of this test's runner, answers a line while it holds, and ends once its input closes: {}",
         String::from_utf8_lossy(&ended.stderr)
     );
@@ -278,13 +321,22 @@ fn attach_holds_its_runners_label_and_serves_until_its_input_closes() -> io::Res
 }
 
 #[rstest]
-#[case::started(false)]
-#[case::failed_at_its_lock(true)]
-fn attach_starts_serve_and_reads_its_one_line(#[case] locked: bool) -> io::Result<()> {
+#[case::started(|_: &Path| Ok(None), false)]
+#[case::failed_at_its_lock(|lock: &Path| fs_err::create_dir_all(lock).map(|()| None), true)]
+#[case::refused_the_lock_another_serve_holds(
+    |lock: &Path| {
+        let held = fs_err::File::create(lock)?;
+        held.try_lock()?;
+        Ok(Some(held))
+    },
+    true
+)]
+fn attach_starts_serve_and_reads_its_one_line(#[case] arranged: fn(&Path) -> io::Result<Option<fs_err::File>>, #[case] refused: bool) -> io::Result<()> {
     let home = TempDir::new()?;
-    if locked {
-        fs_err::create_dir_all(session(home.path(), "lock"))?;
-    }
+    let _docker = daemon(home.path())?;
+    let lock = kept(Home::User(home.path()), Own::SessionLock { version: VERSION });
+    fs_err::create_dir_all(kept(Home::User(home.path()), Own::In(Subfolder::Session)))?;
+    let _holding = arranged(&lock)?;
     let mut attach = engine(home.path(), "attach").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let mut line = String::new();
     let read = attach.stdout.take().map(|stdout| BufReader::new(stdout).read_line(&mut line)).transpose();
@@ -295,68 +347,43 @@ fn attach_starts_serve_and_reads_its_one_line(#[case] locked: bool) -> io::Resul
     let ended_serve = system.processes().values().filter(|process| process.cmd().iter().any(|word| *word == home.path().as_os_str())).map(Process::kill).collect::<Vec<_>>();
     let stderr = String::from_utf8_lossy(&ended.stderr).into_owned();
     read?;
-    let lock = session(home.path(), "lock");
     let outcome = (ExitCode::try_from(ended.status), line.contains(r#""result":""#), lock.to_str().is_some_and(|named| stderr.contains(named)), ended_serve);
-    let want = if locked { (Ok(ExitCode::Protocol), false, true, Vec::new()) } else { (Ok(ExitCode::Ok), true, false, vec![true]) };
+    let want = if refused { (Ok(ExitCode::Protocol), false, true, Vec::new()) } else { (Ok(ExitCode::Ok), true, false, vec![true]) };
     assert_eq!(outcome, want, "the exit, a printed hold, the lock its start names, and the `serve` it left: {line}{stderr}");
     Ok(())
 }
 
-#[test]
-fn attach_tries_again_once_a_connection_closes_unanswered() -> io::Result<()> {
-    let home = TempDir::new()?;
-    fs_err::create_dir_all(home.path().join(".zirbana/session"))?;
-    let listener = UnixListener::bind(session(home.path(), "sock"))?;
-    let mut attach = engine(home.path(), "attach").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
-    let answering = thread::spawn(move || {
-        drop(listener.accept()?);
-        let (second, _) = listener.accept()?;
-        let mut request = String::new();
-        BufReader::new(&second).read_line(&mut request)?;
-        let Asked { params: Held { label: asked } } = decoded(&request)?;
-        (&second).write_all(&line(json!({ "jsonrpc": "2.0", "id": 0, "result": asked }).to_string()))?;
-        io::Result::Ok((second, asked))
-    });
-    let mut line = String::new();
-    let read = attach.stdout.take().map(|stdout| BufReader::new(stdout).read_line(&mut line)).transpose();
-    drop(attach.stdin.take());
-    let ended = attach.wait_with_output()?;
-    read?;
-    let stderr = String::from_utf8_lossy(&ended.stderr);
-    let answer = decoded::<Answer>(&line).map(|answer| answer.result).map_err(|error| error.kind());
-    let (_, asked) = answering.join().map_err(|_| io::Error::other("the answering thread panicked"))??;
-    assert_eq!((ExitCode::try_from(ended.status), answer), (Ok(ExitCode::Ok), Ok(Some(asked))), "the second try holds the label: {stderr}");
-    Ok(())
-}
-
 #[rstest]
-#[case::refused(r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32603,"message":"no"}}"#, true)]
-#[case::another_label(r#"{"jsonrpc":"2.0","id":0,"result":"another"}"#, true)]
-#[case::another_id(r#"{"jsonrpc":"2.0","id":1,"result":"<label>"}"#, true)]
-#[case::no_version(r#"{"id":0,"result":"<label>"}"#, true)]
-#[case::text_after_its_answer(r#"{"jsonrpc":"2.0","id":0,"result":"<label>"} and more"#, true)]
-#[case::closed_after_its_answer(r#"{"jsonrpc":"2.0","id":0,"result":"<label>"}"#, false)]
-fn attach_refuses_an_answer_that_holds_nothing_and_a_close_while_it_holds(#[case] answer: &str, #[case] holding: bool) -> io::Result<()> {
+#[case::refused(Some(r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32603,"message":"no"}}"#), true)]
+#[case::another_label(Some(r#"{"jsonrpc":"2.0","id":0,"result":"another"}"#), true)]
+#[case::another_id(Some(r#"{"jsonrpc":"2.0","id":1,"result":"<label>"}"#), true)]
+#[case::no_version(Some(r#"{"id":0,"result":"<label>"}"#), true)]
+#[case::text_after_its_answer(Some(r#"{"jsonrpc":"2.0","id":0,"result":"<label>"} and more"#), true)]
+#[case::closed_after_its_answer(Some(r#"{"jsonrpc":"2.0","id":0,"result":"<label>"}"#), false)]
+#[case::closed_before_its_answer(None, false)]
+fn attach_refuses_an_answer_that_holds_nothing_and_a_close_while_it_holds(#[case] answer: Option<&str>, #[case] holding: bool) -> io::Result<()> {
     let home = TempDir::new()?;
-    fs_err::create_dir_all(home.path().join(".zirbana/session"))?;
-    let listener = UnixListener::bind(session(home.path(), "sock"))?;
+    let _docker = daemon(home.path())?;
+    fs_err::create_dir_all(kept(Home::User(home.path()), Own::In(Subfolder::Session)))?;
+    let listener = UnixListener::bind(socket(home.path()))?;
     let mut attach = engine(home.path(), "attach").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?;
     let (connection, _) = listener.accept()?;
     let mut request = String::new();
     BufReader::new(&connection).read_line(&mut request)?;
     let Asked { params: Held { label: asked } } = decoded(&request)?;
-    (&connection).write_all(&line(answer.replace("<label>", &asked)))?;
+    answer.map(|answered| (&connection).write_all(&line(answered.replace("<label>", &asked)))).transpose()?;
     let open = holding.then_some(connection);
     let input = attach.stdin.take();
     let ended = attach.wait_with_output()?;
     drop((input, open));
-    assert_eq!(ExitCode::try_from(ended.status), Ok(ExitCode::Protocol), "{answer}: {}", String::from_utf8_lossy(&ended.stderr));
+    assert_eq!(ExitCode::try_from(ended.status), Ok(ExitCode::Protocol), "{answer:?}: {}", String::from_utf8_lossy(&ended.stderr));
     Ok(())
 }
 
 #[test]
 fn attach_answers_each_line_of_its_input_and_refuses_what_no_fixture_serves() -> io::Result<()> {
     let home = TempDir::new()?;
+    let _docker = daemon(home.path())?;
     let (mut attach, connection) = attached(home.path(), home.path())?;
     let lines = [
         line("not json"),
@@ -376,10 +403,21 @@ fn attach_answers_each_line_of_its_input_and_refuses_what_no_fixture_serves() ->
     let ended = attach.wait_with_output()?;
     drop(connection);
     let refusals = ended.stdout.lines().skip(1).map(|answer| decoded::<Refused>(&answer?)).collect::<io::Result<Vec<_>>>()?;
-    let mut answers = refusals.into_iter().map(|Refused { id, error: Stated { code, message: _ } }| (id, code)).collect::<Vec<_>>();
+    let mut answers = refusals.into_iter().map(|Refused { id, error: Stated { code, message: _, data } }| (id, code, data)).collect::<Vec<_>>();
     answers.sort_unstable();
-    let expected =
-        vec![(None, -32700), (None, -32700), (None, -32007), (Some(1), -32601), (Some(2), -32602), (Some(3), -32602), (Some(4), -32603), (Some(5), -32603), (Some(6), -32602), (Some(7), -32601)];
+    let at = |path: &str| Some(path.to_owned());
+    let expected = vec![
+        (None, -32700, None),
+        (None, -32700, None),
+        (None, -32007, None),
+        (Some(1), -32601, None),
+        (Some(2), -32602, at("request.postgres.bogus")),
+        (Some(3), -32602, at("instance")),
+        (Some(4), -32603, None),
+        (Some(5), -32603, None),
+        (Some(6), -32602, at("handle")),
+        (Some(7), -32601, None),
+    ];
     assert_eq!((answers, ExitCode::try_from(ended.status)), (expected, Ok(ExitCode::Ok)), "{}", String::from_utf8_lossy(&ended.stderr));
     Ok(())
 }
@@ -391,12 +429,13 @@ fn attach_answers_each_line_of_its_input_and_refuses_what_no_fixture_serves() ->
 #[case::under_no_root(&[], "repo/apps/api", "repo/apps/api")]
 fn attach_reads_a_structure_folder_from_the_deepest_recorded_root_above_its_folder(#[case] roots: &[&str], #[case] working: &str, #[case] read_from: &str) -> io::Result<()> {
     let (home, made) = (TempDir::new()?, TempDir::new()?);
+    let _docker = daemon(home.path())?;
     let tree = fs_err::canonicalize(made.path())?;
     let folders = ["repo/apps/api.Tests/bin/Debug/net11.0", "repo/apps/api", "repo/.worktrees/w/apps/api", "repo/.worktrees/v/apps/api"];
     folders.iter().try_for_each(|within| fs_err::create_dir_all(tree.join(within)))?;
     fs_err::os::unix::fs::symlink(tree.join("repo"), tree.join("link"))?;
     roots.iter().map(|root| tree.join(root)).try_for_each(|root| {
-        let entry = kept(Scope::User, home.path(), Own::Root { root: &root });
+        let entry = kept(Home::User(home.path()), Own::Root { root: &root });
         fs_err::create_dir_all(entry.parent().ok_or(io::ErrorKind::NotFound)?)?;
         fs_err::write(entry, root.as_os_str().as_encoded_bytes())
     })?;
@@ -408,7 +447,7 @@ fn attach_reads_a_structure_folder_from_the_deepest_recorded_root_above_its_fold
     let ended = attach.wait_with_output()?;
     drop(connection);
     let answer = ended.stdout.lines().nth(1).ok_or(io::ErrorKind::UnexpectedEof)??;
-    let Refused { id, error: Stated { code, message } } = decoded(&answer)?;
+    let Refused { id, error: Stated { code, message, data: _ } } = decoded(&answer)?;
     let folder = tree.join(read_from).join("db");
     let named = folder.to_str().is_some_and(|spelled| message.contains(&format!("`{spelled}`")));
     assert_eq!((id, code, named), (Some(1), -32603, true), "from `{working}`, the walk reads `{}`: {message}", folder.display());

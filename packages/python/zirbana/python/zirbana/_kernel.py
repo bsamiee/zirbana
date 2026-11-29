@@ -3,16 +3,22 @@ import os
 import traceback
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from functools import reduce
 from itertools import chain
 from pathlib import PurePath
-from typing import cast
-from zirbana._generated._version import version
+from typing import Any, Protocol, cast
 
 # --- [TYPES] ----------------------------------------------------------------------------
 
-type _Kind = tuple[str, str, tuple[str, ...]]
-type _Words = Sequence[tuple[Callable[..., object], str]]
+type _Site = tuple[tuple[str | int, ...], str, int]
+
+
+class _Builder(Protocol):
+    __name__: str
+
+    def __call__(self, *args: Any, **kwargs: Any) -> object: ...
+
 
 # --- [CONSTANTS] ------------------------------------------------------------------------
 
@@ -35,7 +41,7 @@ class Declared(_Written):
     __slots__ = ()
 
 
-class Row[R](_Written):
+class _Row[R](_Written):
     __slots__ = ("reference",)
     reference: R
 
@@ -43,12 +49,55 @@ class Row[R](_Written):
         super().__init__(row)
         self.reference = reference
 
+    @staticmethod
+    def of[S](row: object, reference: S, builder: str, field: str, /) -> _Row[S]:
+        match row:
+            case Mapping():
+                return _Row(row, reference)
+            case _:
+                raise _refused(builder, field, "a row", row)
+
 
 class _Word(str):
     __slots__ = ()
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Accepted:
+    kinds: tuple[str, ...] = ()
+    rows: bool = False
+    builders: tuple[tuple[_Builder, str], ...] = ()
+    words: tuple[str, ...] = ()
+    tags: tuple[str, ...] = ()
+    each: Accepted | None = None
+
+    @property
+    def wanted(self) -> str:
+        return _listed(
+            (
+                *((f"{_listed(self.kinds)} as a builder returned it",) if self.kinds else ()),
+                *(("a row as a builder returned it",) if self.rows else ()),
+                *((f"{_listed(tuple(taken.__name__ for taken, _ in self.builders))} uncalled",) if self.builders else ()),
+                *(f"`{word}`" for word in self.words),
+                *(f"a record under `{tag}` as a builder returned it" for tag in self.tags),
+                *((f"a list, each {self.each.wanted}",) if self.each is not None else ()),
+            )
+        )
+
+
 # --- [OPERATIONS] -----------------------------------------------------------------------
+
+
+def _refused(builder: str, field: str, wanted: str, value: object, /) -> TypeError:
+    return TypeError(f"{builder}(): `{field}` takes {wanted}, and was given {value!r}")
+
+
+def _listed(items: Sequence[str], /) -> str:
+    match items:
+        case [*rest, last] if rest:
+            return f"{', '.join(rest)}{',' if len(rest) > 1 else ''} or {last}"
+        case _:
+            return "".join(items)
 
 
 def written[V](value: V, kind: type[_Written] = _Written, /) -> V:
@@ -59,6 +108,38 @@ def written[V](value: V, kind: type[_Written] = _Written, /) -> V:
             return cast(V, _Word(value))
         case _:
             return value
+
+
+def named(word: str, name: object, builder: str, part: str, /) -> str:
+    if not isinstance(name, str):
+        raise _refused(builder, part, "text", name)
+    return f"{word}:{name}"
+
+
+def attach[R](rows: object, of: Callable[[str], R], builder: str, field: str, /) -> frozendict[str, _Row[R]]:
+    match rows:
+        case Mapping():
+            return frozendict((key, _Row.of(row, of(key), builder, f"{field}.{key}")) for key, row in rows.items())
+        case _:
+            raise _refused(builder, field, "a map of rows", rows)
+
+
+def refer(value: object, accepted: Accepted, builder: str, field: str, /) -> object:
+    match value:
+        case [*items] if accepted.each is not None:
+            return tuple(refer(item, accepted.each, builder, field) for item in items)
+        case _Row() if accepted.rows:
+            return value.reference
+        case {"id": str(identity)} if isinstance(value, _Written) and any(identity.startswith(f"{kind}:") for kind in accepted.kinds):
+            return identity
+        case _ if (word := next((word for taken, word in accepted.builders if taken is value), None)) is not None:
+            return word
+        case str() if value in accepted.words:
+            return value
+        case _Written() if any(tag in value for tag in accepted.tags):
+            return value
+        case _:
+            raise _refused(builder, field, accepted.wanted, value)
 
 
 def keyed[V](value: V, keys: Mapping[str, object] | None, paths: Sequence[Sequence[str | None]], /) -> V:
@@ -84,105 +165,21 @@ def keyed[V](value: V, keys: Mapping[str, object] | None, paths: Sequence[Sequen
     return cast(V, reduce(at, paths, value))
 
 
-def stated(value: object, /) -> tuple[object, tuple[tuple[tuple[str | int, ...], str, int], ...]]:
-    sites: list[tuple[tuple[str | int, ...], str, int]] = []
-
-    def walked(held: object, path: tuple[str | int, ...], above: frozenset[int]) -> object:
-        if isinstance(held, _Written) and held.site is not None:
-            sites.append((path, os.path.relpath(held.site[0]), held.site[1]))
-        match held:
-            case Mapping() | [*_] if id(held) in above:
-                raise ValueError(f"the value at `{''.join(f'[{step!r}]' for step in path)}` holds itself")
-            case Mapping():
-                holding = above | {id(held)}
-                return frozendict((key, walked(item, (*path, key), holding)) for key, item in held.items() if item is not None)
-            case [*items]:
-                holding = above | {id(held)}
-                return tuple(walked(item, (*path, index), holding) for index, item in enumerate(items))
-            case _:
-                return held
-
-    return walked(value, (), frozenset()), tuple(sites)
-
-
-def _refused(builder: str, field: str, wanted: str, value: object, /) -> TypeError:
-    return TypeError(f"{builder}(): `{field}` takes {wanted}, and was given {value!r}")
-
-
-def _listed(items: Sequence[str], /) -> str:
-    match items:
-        case [*rest, last] if rest:
-            return f"{', '.join(rest)}{',' if len(rest) > 1 else ''} or {last}"
-        case _:
-            return "".join(items)
-
-
-def _uncalled(words: _Words, /) -> str:
-    return f"{_listed([str(getattr(taken, '__name__', taken)) for taken, _ in words])} uncalled"
-
-
-def _identity(value: object, kind: _Kind, /) -> str | None:
-    word, field, tags = kind
-    if not isinstance(value, _Written):
-        return None
-    held = next((value[tag] for tag in tags if tag in value), None) if tags else value
-    found = held.get(field) if isinstance(held, Mapping) else None
-    return found if isinstance(found, str) and found.startswith(f"{word}:") else None
-
-
-def named(word: str, name: object, builder: str, part: str, /) -> str:
-    if not isinstance(name, str):
-        raise _refused(builder, part, "text", name)
-    return f"{word}:{name}"
-
-
-def thing(value: object, kind: _Kind, builder: str, field: str, /) -> str:
-    found = _identity(value, kind)
-    if found is None:
-        raise _refused(builder, field, f"{kind[0]} as a builder returned it", value)
-    return found
-
-
-def row(value: object, builder: str, field: str, /) -> object:
-    if not isinstance(value, Row):
-        raise _refused(builder, field, "a row as a builder returned it", value)
-    return cast(Row[object], value).reference
-
-
-def among(value: object, kinds: Sequence[_Kind], rows: bool, words: _Words, said: Sequence[str], tags: Sequence[str], listed: bool, builder: str, field: str, /) -> object:
-    identities = (found for kind in kinds if (found := _identity(value, kind)) is not None)
-    uncalled = (spoken for taken, spoken in words if taken is value)
+def stated(value: object, path: tuple[str | int, ...] = (), above: frozenset[int] = frozenset(), /) -> tuple[object, tuple[_Site, ...]]:
+    own = ((path, os.path.relpath(value.site[0]), value.site[1]),) if isinstance(value, _Written) and value.site is not None else ()
     match value:
-        case Row() if rows:
-            return cast(Row[object], value).reference
-        case [*items] if listed:
-            return [among(item, kinds, rows, words, said, tags, False, builder, field) for item in items]
-        case _ if (found := next(chain(identities, uncalled), None)) is not None:
-            return found
-        case str() if value in said:
-            return value
-        case Mapping() if len(value) == 1 and next(iter(value)) in tags:
-            return value
+        case Mapping() | [*_] if id(value) in above:
+            raise ValueError(f"the value at `{''.join(f'[{step!r}]' for step in path)}` holds itself")
+        case Mapping():
+            held = tuple((key, *stated(item, (*path, key), above | {id(value)})) for key, item in value.items() if item is not None)
+            return frozendict((key, document) for key, document, _ in held), (*own, *chain.from_iterable(sites for *_, sites in held))
+        case [*items]:
+            walked = tuple(stated(item, (*path, index), above | {id(value)}) for index, item in enumerate(items))
+            return tuple(document for document, _ in walked), (*own, *chain.from_iterable(sites for _, sites in walked))
         case _:
-            things = tuple(dict.fromkeys(kind[0] for kind in kinds))
-            wanted = (
-                *((f"{_listed(things)} as a builder returned it",) if things else ()),
-                *(("a row as a builder returned it",) if rows else ()),
-                *((_uncalled(words),) if words else ()),
-                *(f"`{spoken}`" for spoken in said),
-                *(f"a record under `{tag}` as a builder returned it" for tag in tags),
-            )
-            alone = _listed(wanted)
-            raise _refused(builder, field, _listed((*wanted, f"a list, each {alone}")) if listed else alone, value)
-
-
-def word(value: object, words: _Words, builder: str, field: str, /) -> str:
-    found = next((said for taken, said in words if taken is value), None)
-    if found is None:
-        raise _refused(builder, field, _uncalled(words), value)
-    return found
+            return value, own
 
 
 # --- [EXPORTS] --------------------------------------------------------------------------
 
-__all__ = ["Declared", "Row", "among", "keyed", "named", "row", "stated", "thing", "version", "word", "written"]
+__all__ = ["Accepted", "Declared", "attach", "keyed", "named", "refer", "stated", "written"]

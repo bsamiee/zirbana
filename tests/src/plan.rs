@@ -1,17 +1,19 @@
+use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use bollard_stubs::models::{ContainerCreateBody, ContainerUpdateBody, NetworkCreateRequest, VolumeCreateRequest};
 use nonempty_collections::{NEVec, nev};
+use oci_spec::OciSpecError;
 use rstest::rstest;
-use secrecy::SecretString;
 use zirbana_document::DocumentError;
 use zirbana_planner::docker::guest::Guest;
 use zirbana_planner::docker::{self, Image, Steps, Wanted};
+use zirbana_planner::folder::Home;
 use zirbana_planner::plan::{Install, Local, Plan, installed, unheld};
-use zirbana_planner::supervisor::{Act, Change};
+use zirbana_planner::supervisor::{Act, Change, File, Kind, State, tend};
 use zirbana_resolver::placed;
-use zirbana_types::{Credential, Refusal, Registry, Scope, Secret, Subject};
+use zirbana_types::{AuthConfig, AuthConfigError, Refusal, Registry, Scope, Secret, Subject, literal};
 
 use crate::document::decode;
 
@@ -29,16 +31,23 @@ enum Failure {
     Refused(NEVec<Refusal>),
     #[error(transparent)]
     Value(#[from] Refusal),
+    #[error(transparent)]
+    Digest(#[from] OciSpecError),
+    #[error(transparent)]
+    Auth(#[from] AuthConfigError),
     #[error("the document holds no environment")]
     Absent,
+    #[error("the auth config holds no credential")]
+    Unheld,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [FIXTURES]
 
-fn signed(reference: &str, host: &str) -> Result<docker::Route, Refusal> {
-    let credential = Credential { user: "Aladdin".to_owned(), token: SecretString::from("open sesame") };
+fn signed(reference: &str, host: &str) -> Result<docker::Route, Failure> {
+    let held = r#"{"auths":{"ghcr.io":{"auth":"QWxhZGRpbjpvcGVuIHNlc2FtZQ=="}}}"#.parse::<AuthConfig>()?;
+    let credential = held.auths.into_values().next().ok_or(Failure::Unheld)?;
     Ok(docker::Route::Registry { reference: reference.to_owned(), signer: Some(docker::Signer { host: Registry::try_new(host)?, credential }) })
 }
 
@@ -51,9 +60,9 @@ fn unsigned(reference: String) -> docker::Route { docker::Route::Registry { refe
 #[case::second_set_held_whole(&["CLIENT_ID", "CLIENT_SECRET", "ROOT_KEY"], vec![])]
 #[case::half_of_a_set(&["CLIENT_SECRET", "ROOT_KEY"], vec![Secret::Credential(&[&["API_KEY"], &["CLIENT_ID", "CLIENT_SECRET"]])])]
 #[case::names_that_are_no_set_s_variables(&["API", "CLIENT", "ROOT_KEY"], vec![Secret::Credential(&[&["API_KEY"], &["CLIENT_ID", "CLIENT_SECRET"]])])]
-#[case::each_unheld_secret_refused(&[], vec![Secret::Named("ROOT_KEY".to_owned()), Secret::Credential(&[&["API_KEY"], &["CLIENT_ID", "CLIENT_SECRET"]])])]
+#[case::each_unheld_secret_refused(&[], vec![Secret::Named(literal!(VariableName, "ROOT_KEY")), Secret::Credential(&[&["API_KEY"], &["CLIENT_ID", "CLIENT_SECRET"]])])]
 fn credential_is_held_where_every_variable_of_one_of_its_sets_is(#[case] held: &[&str], #[case] refused: Vec<Secret>) {
-    let wanted = BTreeMap::from([(Secret::Credential(&[&["API_KEY"], &["CLIENT_ID", "CLIENT_SECRET"]]), Subject::Backend), (Secret::Named("ROOT_KEY".to_owned()), Subject::Backend)]);
+    let wanted = BTreeMap::from([(Secret::Credential(&[&["API_KEY"], &["CLIENT_ID", "CLIENT_SECRET"]]), Subject::Backend), (Secret::Named(literal!(VariableName, "ROOT_KEY")), Subject::Backend)]);
     let holding = held.iter().map(|name| (*name).to_owned()).collect::<BTreeSet<_>>();
     let want = refused.into_iter().map(|secret| Refusal::Unresolved { subject: Subject::Backend, names: Subject::Secret(secret), within: Box::new(Subject::Local) }).collect();
     assert_eq!(unheld(wanted, &holding, &Subject::Local), NEVec::try_from_vec(want).map_or(Ok(()), Err), "held {held:?}");
@@ -62,21 +71,26 @@ fn credential_is_held_where_every_variable_of_one_of_its_sets_is(#[case] held: &
 // --- [INSTALL]
 
 #[rstest]
-#[case::unloaded_with_its_files_written(&[("zirbana.tend.service", "[Service]\n"), ("zirbana.tend.timer", "[Timer]\n")], Some(false), Some(Act::Load as fn(_) -> _))]
-#[case::loaded_with_a_file_of_other_bytes(&[("zirbana.tend.service", "[Service]\n"), ("zirbana.tend.timer", "[Timer]\nOnCalendar=hourly\n")], Some(true), Some(Act::Reload as fn(_) -> _))]
-#[case::loaded_with_a_file_absent(&[("zirbana.tend.timer", "[Timer]\n")], Some(true), Some(Act::Reload as fn(_) -> _))]
-#[case::loaded_with_its_files_written(&[("zirbana.tend.service", "[Service]\n"), ("zirbana.tend.timer", "[Timer]\n")], Some(true), None)]
+#[case::unloaded_with_its_files_written(&[("zirbana.tend.service", "[Service]\n"), ("zirbana.tend.timer", "[Timer]\n")], Some(State::Unloaded), Some(Act::Load as fn(_) -> _))]
+#[case::loaded_with_a_file_of_other_bytes(&[("zirbana.tend.service", "[Service]\n"), ("zirbana.tend.timer", "[Timer]\nOnCalendar=hourly\n")], Some(State::Loaded), Some(reloaded as fn(_) -> _))]
+#[case::loaded_with_a_file_absent(&[("zirbana.tend.timer", "[Timer]\n")], Some(State::Loaded), Some(reloaded as fn(_) -> _))]
+#[case::loaded_with_its_files_written(&[("zirbana.tend.service", "[Service]\n"), ("zirbana.tend.timer", "[Timer]\n")], Some(State::Loaded), None)]
 #[case::no_supervisor_and_no_files(&[], None, Some(Act::Write as fn(_) -> _))]
 #[case::no_supervisor_and_its_files_written(&[("zirbana.tend.service", "[Service]\n"), ("zirbana.tend.timer", "[Timer]\n")], None, None)]
-fn timer_is_loaded_where_unloaded_and_rewritten_where_a_file_differs(#[case] held: &[(&str, &str)], #[case] loaded: Option<bool>, #[case] act: Option<fn(BTreeMap<PathBuf, Vec<u8>>) -> Act>) {
-    let folder = PathBuf::from("/home/dev/.config/systemd/user");
+fn timer_is_loaded_where_unloaded_and_rewritten_where_a_file_differs(#[case] held: &[(&str, &str)], #[case] state: Option<State>, #[case] act: Option<fn(BTreeMap<PathBuf, File>) -> Act>) {
+    let (home, folder) = (Path::new("/home/dev"), PathBuf::from("/home/dev/.config/systemd/user"));
     let files = |pairs: &[(&str, &str)]| pairs.iter().map(|(name, text)| (folder.join(name), text.as_bytes().to_vec())).collect::<BTreeMap<_, _>>();
-    let written = files(&[("zirbana.tend.service", "[Service]\n"), ("zirbana.tend.timer", "[Timer]\n")]);
+    let written = BTreeMap::from([
+        (folder.join("zirbana.tend.service"), File { kind: Kind::Service, bytes: b"[Service]\n".to_vec() }),
+        (folder.join("zirbana.tend.timer"), File { kind: Kind::Timer, bytes: b"[Timer]\n".to_vec() }),
+    ]);
     let want = act.map_or(Act::Unchanged, |made| made(written.clone()));
-    let install = installed("1.4.2", true, Scope::User, "zirbana.tend".to_owned(), written, &files(held), loaded);
-    let timer = Change { name: "zirbana.tend".to_owned(), scope: Scope::User, act: want, upload: None, ready: None };
-    assert_eq!(install, Install { version: "1.4.2".to_owned(), differs: true, timer }, "held {held:?}, loaded {loaded:?}");
+    let install = installed(Home::User(home), true, written, &files(held), state);
+    let timer = Change { name: tend(Home::User(home)), scope: Scope::User, act: want, upload: None, ready: None };
+    assert_eq!(install, Install { version: env!("CARGO_PKG_VERSION").to_owned(), differs: true, timer }, "held {held:?}, state {state:?}");
 }
+
+const fn reloaded(files: BTreeMap<PathBuf, File>) -> Act { Act::Reload { files, within: Duration::from_secs(11) } }
 
 // --- [LOCAL]
 
@@ -102,14 +116,15 @@ fn guest_line_names_what_the_guest_needs_first(#[case] guest: Guest, #[case] act
 #[test]
 fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Failure> {
     let change = |name: &str, scope, act| Change { name: name.to_owned(), scope, act, upload: None, ready: None };
-    let wanted = |name: &str| Wanted { name: name.to_owned(), body: ContainerCreateBody::default(), started: true, gate: None, uploads: Vec::new(), routes: nev![unsigned(String::new())] };
     let member = "sha256:5dc9978190a960d97093daa31428391acc282501de334a24f7b73d58063d901e";
+    let blank = Image { name: String::new(), digest: member.parse()?, routes: nev![unsigned(String::new())] };
+    let wanted = |name: &str| Wanted { name: name.to_owned(), body: ContainerCreateBody::default(), started: true, gate: None, image: blank.clone(), uploads: Vec::new() };
     let routes = nev![unsigned(format!("ghcr.io/bsamiee/zirbana-postgres:19@{member}")), unsigned(format!("docker.io/bsamiee/zirbana-postgres:19@{member}"))];
     let app = "sha256:9a8b7c6d5e4f30211f2e3d4c5b6a79880f1e2d3c4b5a69788796a5b4c3d2e1f0";
     let containers = Steps {
         prepared: vec![
-            docker::Change::Pull(Image { name: member.to_owned(), digest: member.to_owned(), routes }),
-            docker::Change::Pull(Image { name: "ghcr.io/bsamiee/app:1".to_owned(), digest: app.to_owned(), routes: nev![signed("ghcr.io/bsamiee/app:1", "ghcr.io")?] }),
+            docker::Change::Pull(Image { name: member.to_owned(), digest: member.parse()?, routes }),
+            docker::Change::Pull(Image { name: "ghcr.io/bsamiee/app:1".to_owned(), digest: app.parse()?, routes: nev![signed("ghcr.io/bsamiee/app:1", "ghcr.io")?] }),
             docker::Change::CreateNetwork(NetworkCreateRequest { name: "zirbana.tools.local".to_owned(), ..NetworkCreateRequest::default() }),
             docker::Change::CreateVolume { name: "zirbana.tools.local.postgres".to_owned(), body: VolumeCreateRequest::default() },
             docker::Change::Remove { name: "zirbana.tools.local.old".to_owned() },
@@ -125,15 +140,18 @@ fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Failur
         ],
         cleared: vec![docker::Change::RemoveNetwork { name: "zirbana.tools.other".to_owned() }],
     };
+    let removed = BTreeSet::from([PathBuf::from("/etc/systemd/system/zirbana.tools.local.sync.service")]);
     let daemons = vec![
-        change("zirbana.tools.local.sync", Scope::System, Act::Remove(BTreeSet::from([PathBuf::from("/etc/systemd/system/zirbana.tools.local.sync.service")]))),
-        change("zirbana.tools.local.sync", Scope::User, Act::Load(BTreeMap::new())),
-        change("zirbana.tools.local.relay", Scope::User, Act::Reload(BTreeMap::new())),
-        change("zirbana.tools.local.backfill", Scope::User, Act::Write(BTreeMap::new())),
-        change("zirbana.tools.local.exporter", Scope::User, Act::Unchanged),
+        vec![change("zirbana.tools.local.sync", Scope::System, Act::Remove { paths: removed, within: Duration::from_secs(11) })],
+        vec![
+            change("zirbana.tools.local.sync", Scope::User, Act::Load(BTreeMap::new())),
+            change("zirbana.tools.local.relay", Scope::User, reloaded(BTreeMap::new())),
+            change("zirbana.tools.local.backfill", Scope::User, Act::Write(BTreeMap::new())),
+            change("zirbana.tools.local.exporter", Scope::User, Act::Unchanged),
+        ],
     ];
     let install = vec![
-        Install { version: "1.4.2".to_owned(), differs: true, timer: change("zirbana.tend", Scope::User, Act::Reload(BTreeMap::new())) },
+        Install { version: "1.4.2".to_owned(), differs: true, timer: change("zirbana.tend", Scope::User, reloaded(BTreeMap::new())) },
         Install { version: "1.4.2".to_owned(), differs: true, timer: change("zirbana.tend.system", Scope::System, Act::Load(BTreeMap::new())) },
     ];
     let guest = Guest::Made { running: true, edits: Some(nev![".param.release = \"29.10.1\"".to_owned()]) };
@@ -153,7 +171,7 @@ fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Failur
 fn local_plan_whose_docker_does_not_answer_plans_its_containers_once_it_does() -> Result<(), Failure> {
     let change = |name: &str, act| Change { name: name.to_owned(), scope: Scope::User, act, upload: None, ready: None };
     let install = Install { version: "1.4.2".to_owned(), differs: false, timer: change("zirbana.tend", Act::Unchanged) };
-    let daemons = vec![change("zirbana.tools.local.sync", Act::Load(BTreeMap::new()))];
+    let daemons = vec![vec![change("zirbana.tools.local.sync", Act::Load(BTreeMap::new()))]];
     let plan = Plan::Local(Local { guest: None, restarted: Vec::new(), install: vec![install], containers: None, daemons });
     let rows = serde_json::to_string_pretty(&plan)?;
     insta::with_settings!({ prepend_module_to_snapshot => false }, {
@@ -187,8 +205,8 @@ fn named_environment_prints_each_image_and_its_signer_where_each_thing_runs_what
     placement.resources.instances.reverse();
     let (busybox, index) = (format!("docker.io/library/busybox@sha256:{}", "8".repeat(64)), "ghcr.io/bsamiee/index:2");
     let images = vec![
-        Image { name: index.to_owned(), digest: format!("sha256:{}", "9".repeat(64)), routes: nev![signed(index, "ghcr.io")?] },
-        Image { name: busybox.clone(), digest: format!("sha256:{}", "8".repeat(64)), routes: nev![unsigned(busybox)] },
+        Image { name: index.to_owned(), digest: format!("sha256:{}", "9".repeat(64)).parse()?, routes: nev![signed(index, "ghcr.io")?] },
+        Image { name: busybox.clone(), digest: format!("sha256:{}", "8".repeat(64)).parse()?, routes: nev![unsigned(busybox)] },
     ];
     let plan = Plan::Placed { placement, images };
     let (text, rows) = (plan.to_string(), serde_json::to_string_pretty(&plan)?);

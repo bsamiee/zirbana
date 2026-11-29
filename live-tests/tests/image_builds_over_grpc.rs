@@ -1,5 +1,6 @@
 use core::assert_matches;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
 
 use bollard::errors::Error;
 use bollard::models::ContainerCreateBody;
@@ -15,7 +16,7 @@ use zirbana_drivers::git::{Snapshot, served, snapshot};
 
 use crate::bases_build_an_app::{NODE, Trial, package, paths, ran, read, stated};
 use crate::ssh_reaches_docker_on_a_machine::machine;
-use crate::support::socket;
+use crate::support::{local_docker, socket};
 
 type Failure = Box<dyn core::error::Error>;
 
@@ -34,12 +35,12 @@ async fn committed() -> Result<(TempDir, Snapshot), Trial> {
 }
 
 async fn filed(taken: &Snapshot, name: &str) -> Result<String, Trial> {
-    let files = Build::Files { folder: "./apps/docs/public" };
+    let files = Build::Files { folder: Path::new("./apps/docs/public") };
     let (file, held) = (dockerfile(&files), served(taken).await?);
-    let docker = reached(&socket().await?)?;
+    let (_home, docker) = local_docker().await?;
     let platform = daemon(&docker).await?.platform;
-    let app = App { dockerfile: &file, platform: &platform, snapshot: taken, served: &held, env: &BTreeMap::new(), rebuild: "0", name };
-    Ok(built(&docker, &app).await?)
+    let app = App { dockerfile: &file, builder: &platform, platform: &platform, snapshot: taken, served: &held, env: &BTreeMap::new(), rebuild: "0", name };
+    Ok(built(&docker, &app).await?.to_string())
 }
 
 async fn removed(docker: &Docker, image: &str) -> Result<(), Error> {
@@ -64,7 +65,7 @@ async fn a_snapshot_whose_commit_is_not_its_checksum_is_refused_naming_both_comm
 
 #[tokio::test]
 async fn two_builds_of_one_tree_give_one_image_id() -> Result<(), Failure> {
-    let (_home, taken) = committed().await?;
+    let (_committed, taken) = committed().await?;
     let first = filed(&taken, "zirbana-trial-bases:once").await?;
     let second = filed(&taken, "zirbana-trial-bases:twice").await?;
     let docker = reached(&socket().await?)?;
@@ -79,21 +80,21 @@ async fn two_builds_of_one_tree_give_one_image_id() -> Result<(), Failure> {
 async fn a_base_image_the_daemon_holds_no_image_of_is_pulled_before_the_solve() -> Result<(), Failure> {
     const BASE: &str = "public.ecr.aws/docker/library/hello-world@sha256:1e4c05b897a751332ce85c7e9449da2d93514ea2dea6dbb0e2753c9e949b2bfa";
     const NAME: &str = "zirbana-trial-bases:resolved";
-    let docker = reached(&socket().await?)?;
+    let (_home, docker) = local_docker().await?;
     let unheld = docker.inspect_image(BASE).await.map(drop);
     assert_matches!(unheld, Err(Error::DockerResponseServerError { status_code: 404, message: _ }), "the daemon holds no image of `{BASE}` before the build");
-    let (_home, taken) = committed().await?;
+    let (_committed, taken) = committed().await?;
     let file = Dockerfile { text: format!("FROM scratch AS src\nARG {SOURCE}\nADD ${{{SOURCE}}} /\nFROM {BASE}\nCOPY --from=src notes.txt /\n"), bases: BTreeSet::from([BASE]) };
     let served = served(&taken).await?;
     let platform = daemon(&docker).await?.platform;
-    let app = App { dockerfile: &file, platform: &platform, snapshot: &taken, served: &served, env: &BTreeMap::new(), rebuild: "0", name: NAME };
+    let app = App { dockerfile: &file, builder: &platform, platform: &platform, snapshot: &taken, served: &served, env: &BTreeMap::new(), rebuild: "0", name: NAME };
     let made = built(&docker, &app).await;
     let held = (docker.inspect_image(NAME).await.map(|inspected| inspected.id), docker.inspect_image(BASE).await.map(drop));
     removed(&docker, NAME).await?;
     removed(&docker, BASE).await?;
     assert_matches!(
         (made, held),
-        (Ok(made), (Ok(Some(id)), Ok(()))) if made == id,
+        (Ok(made), (Ok(Some(id)), Ok(()))) if made.to_string() == id,
         "a solve with no session takes no registry's token, so the driver pulls a base the daemon lacks first"
     );
     Ok(())
@@ -104,11 +105,11 @@ async fn an_app_builds_on_a_machine_s_docker_from_this_computer_s_snapshot_throu
     const RUN: &str = "zirbana-trial-s9-run";
     let machine = machine().await?;
     let docker = dialed(&machine)?;
-    let (tag, wanted) = crate::bases_build_an_app::served(&docker, "node", NODE, async |snapshot| {
+    let (tag, wanted) = Box::pin(crate::bases_build_an_app::served(&docker, "node", NODE, async |snapshot| {
         let base = Base::Node(package("./apps/portfolio"));
         let read = read(&docker, &base, snapshot).await?;
         Ok((dockerfile(&Build::Base { base: &base, closure: &read, file: ("apps/portfolio/zirbana/resources.js", "const proof = 1;\n"), served: None }), paths(&read)))
-    })
+    }))
     .await?;
     let ran = async {
         let held = stated(&docker, &tag).await?;
@@ -141,7 +142,7 @@ async fn a_build_refused_answers_its_refusal_and_names_no_image(#[case] step: &s
     const NAME: &str = "zirbana-trial-bases:refused-step";
     let docker = reached(&socket().await?)?;
     let platform = daemon(&docker).await?.platform;
-    let refused = solved(&docker, &format!("FROM {BUSYBOX}\n{step}\n"), [BUSYBOX], &platform, HashMap::new(), NAME).await;
+    let refused = solved(&docker, &format!("FROM {BUSYBOX}\n{step}\n"), [BUSYBOX], &platform, &platform, HashMap::new(), NAME).await;
     let named = docker.inspect_image(NAME).await.map(drop);
     removed(&docker, NAME).await?;
     assert_matches!(
@@ -159,8 +160,8 @@ async fn a_cache_mount_keeps_what_an_earlier_build_wrote() -> Result<(), Failure
     let mounted = |step: &str| format!("FROM {BUSYBOX}\nARG NONCE\nRUN --mount=type=cache,id=zirbana-trial-cache,target=/cache {step}\n");
     let platform = daemon(&docker).await?.platform;
     let arguments = HashMap::from([("build-arg:NONCE".to_owned(), nonce.clone())]);
-    let wrote = solved(&docker, &mounted(WRITE), [BUSYBOX], &platform, arguments, "zirbana-trial-bases:cache-write").await;
-    let read = solved(&docker, &mounted(&format!("test \"$(cat /cache/seen)\" = {nonce}")), [BUSYBOX], &platform, HashMap::new(), "zirbana-trial-bases:cache-read").await;
+    let wrote = solved(&docker, &mounted(WRITE), [BUSYBOX], &platform, &platform, arguments, "zirbana-trial-bases:cache-write").await;
+    let read = solved(&docker, &mounted(&format!("test \"$(cat /cache/seen)\" = {nonce}")), [BUSYBOX], &platform, &platform, HashMap::new(), "zirbana-trial-bases:cache-read").await;
     for name in ["zirbana-trial-bases:cache-write", "zirbana-trial-bases:cache-read"] {
         removed(&docker, name).await?;
     }

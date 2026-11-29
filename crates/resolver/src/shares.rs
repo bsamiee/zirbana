@@ -1,9 +1,9 @@
 use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 
-use zirbana_catalog::{MAX_IDENTIFIER_LENGTH, Postgres, Structure, creatable, interface};
-use zirbana_document::{App, Named, Queue, Receive, Request, Stream, folder};
-use zirbana_types::{By, Category, Duration, Field, Folder, Id, Key, Kind, Owner, Refusal, Subject, grouped};
+use zirbana_catalog::{Extension, MAX_IDENTIFIER_LENGTH, Postgres, Structure, interface};
+use zirbana_document::{App, Named, Objects, Queue, Receive, Request, Stream, folder};
+use zirbana_types::{By, Category, Duration, Field, Id, Key, Kind, Owner, Refusal, Subject, grouped};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -11,17 +11,21 @@ use zirbana_types::{By, Category, Duration, Field, Folder, Id, Key, Kind, Owner,
 pub struct Share {
     pub owner: Owner,
     pub kind: ShareKind,
+    pub spelling: String,
+    pub replicas: usize,
 }
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ShareKind {
     Database {
-        extensions: BTreeSet<String>,
+        extensions: BTreeSet<Extension>,
         structure: Option<Structure>,
         queues: BTreeSet<Work> = BTreeSet::new(),
         streams: BTreeSet<Work> = BTreeSet::new(),
     },
-    Bucket,
+    Bucket {
+        lock: bool,
+    },
     Prefix,
     Project,
 }
@@ -46,7 +50,7 @@ pub fn spelled(owner: &Owner, category: Category) -> String {
     owner.to_string().chars().map(|character| if character == '.' { dot } else { character.to_ascii_lowercase() }).collect()
 }
 
-pub(crate) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>) -> (BTreeSet<(Category, Share)>, Vec<Refusal>) {
+pub(crate) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>, within: &Subject, weight: impl Fn(&App) -> usize) -> (BTreeSet<(Category, Share)>, Vec<Refusal>) {
     #[derive(Clone, Copy)]
     enum Homing<'need> {
         Own { retention: Duration },
@@ -55,14 +59,16 @@ pub(crate) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>) -> (BTr
     }
     struct Held<'need> {
         owner: Owner,
-        extensions: &'need BTreeSet<String>,
+        extensions: &'need BTreeSet<Extension>,
         structure: Option<Structure>,
+        replicas: usize,
     }
     struct Entry<'need> {
         owner: Owner,
         name: Owner,
         category: Category,
         homing: Homing<'need>,
+        replicas: usize,
     }
     struct Sender<'need> {
         app: &'need Id<{ Kind::App }>,
@@ -74,46 +80,54 @@ pub(crate) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>) -> (BTr
         receiver: &'need Id<{ Kind::App }>,
         retention: Duration,
         category: Category,
+        replicas: usize,
     }
     #[derive(Default)]
     struct Walked<'need> {
         databases: BTreeMap<&'need Id<{ Kind::App }>, Vec<Held<'need>>>,
         entries: BTreeMap<&'need Id<{ Kind::App }>, Vec<Entry<'need>>>,
         sends: BTreeMap<Owner, Vec<Sender<'need>>>,
-        direct: Vec<(Category, Share)>,
-        unjoined: Vec<Refusal>,
+        direct: BTreeMap<(Category, Owner), (ShareKind, usize)>,
     }
+    let share = |category, owner: Owner, kind, replicas| {
+        let spelling = spelled(&owner, category);
+        (category, Share { owner, kind, spelling, replicas })
+    };
     let needs = apps.into_iter().flat_map(|app| app.needs.iter().map(move |(key, request)| (app, key, request)));
     let walked = needs.fold(Walked::default(), |mut walked, (app, key, request)| {
-        let (owner, category, listed) = (Owner::App { app: app.id.clone(), key: key.clone() }, Category::from(request), walked.entries.entry(&app.id).or_default());
+        let (owner, category, replicas) = (Owner::App { app: app.id.clone(), key: key.clone() }, Category::from(request), weight(app));
+        let listed = walked.entries.entry(&app.id).or_default();
         match request {
             Request::Postgres(Postgres { extensions, structure: stated }) => {
-                let within = stated.as_ref().map(|written| (folder(&app.source).map_or_else(|| written.folder.to_path_buf(), |root| root.join(&*written.folder)), &written.allow));
-                let joined = within.map(|(path, allow)| Folder::try_from(path).map(|inside| Structure { folder: inside, allow: allow.clone() }));
-                let (structure, refused) = joined.transpose().map_or_else(|refused| (None, Some(refused)), |structure| (structure, None));
-                walked.unjoined.extend(refused);
-                walked.databases.entry(&app.id).or_default().push(Held { owner, extensions, structure });
+                let structure = stated.as_ref().map(|Structure { folder: written, allow }| {
+                    let inside = folder(&app.source).map_or_else(|| written.clone(), |root| root.join(written));
+                    Structure { folder: inside, allow: allow.clone() }
+                });
+                walked.databases.entry(&app.id).or_default().push(Held { owner, extensions, structure, replicas });
             }
-            Request::Bucket(_) => walked.direct.push((category, Share { owner, kind: ShareKind::Bucket })),
-            Request::Cache | Request::Kv => walked.direct.push((category, Share { owner, kind: ShareKind::Prefix })),
-            Request::Identity(_) => walked.direct.push((category, Share { owner, kind: ShareKind::Project })),
-            Request::Stream(Stream { retention }) => listed.push(Entry { owner: owner.clone(), name: owner, category, homing: Homing::Own { retention: *retention } }),
+            Request::Bucket(Objects { name, public: _, expire: _, lock }) => {
+                let holding = name.as_ref().map_or(owner, |shared| Owner::Backend { name: shared.clone() });
+                walked.direct.entry((category, holding)).or_insert((ShareKind::Bucket { lock: *lock }, 0)).1 += replicas;
+            }
+            Request::Cache | Request::Kv => walked.direct.entry((category, owner)).or_insert((ShareKind::Prefix, 0)).1 += replicas,
+            Request::Identity(_) => walked.direct.entry((category, owner)).or_insert((ShareKind::Project, 0)).1 += replicas,
+            Request::Stream(Stream { retention }) => listed.push(Entry { owner: owner.clone(), name: owner, category, homing: Homing::Own { retention: *retention }, replicas }),
             Request::Queue(Queue { name: None, retention, database }) => {
                 let homing = Homing::Received { database: database.as_ref(), retention: *retention };
-                listed.push(Entry { owner: owner.clone(), name: owner, category, homing });
+                listed.push(Entry { owner: owner.clone(), name: owner, category, homing, replicas });
             }
             Request::Receive(Receive { queue: Named { name, retention }, database }) => {
                 let homing = Homing::Received { database: database.as_ref(), retention: *retention };
-                listed.push(Entry { owner, name: Owner::Backend { name: name.clone() }, category, homing });
+                listed.push(Entry { owner, name: Owner::Backend { name: name.clone() }, category, homing, replicas });
             }
             Request::Queue(Queue { name: Some(name), retention: _, database: _ }) => {
                 walked.sends.entry(Owner::Backend { name: name.clone() }).or_default().push(Sender { app: &app.id, owner: owner.clone() });
-                listed.push(Entry { owner, name: Owner::Backend { name: name.clone() }, category, homing: Homing::Sent });
+                listed.push(Entry { owner, name: Owner::Backend { name: name.clone() }, category, homing: Homing::Sent, replicas });
             }
         }
         walked
     });
-    let Walked { databases, entries, sends, direct, unjoined } = walked;
+    let Walked { databases, entries, sends, direct } = walked;
     let homes = entries.iter().flat_map(|(app, listed)| {
         let held = databases.get(app).map_or_default(Vec::as_slice);
         listed.iter().filter_map(move |entry| {
@@ -123,7 +137,7 @@ pub(crate) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>) -> (BTr
                 (Homing::Received { database: None, retention }, [only]) => (only.owner.clone(), retention),
                 (Homing::Received { database: Some(key), retention }, _) => (Owner::App { app: Id::clone(app), key: key.clone() }, retention),
             };
-            Some((&entry.name, Homed { own: entry.owner == home, home, receiver: app, retention, category: entry.category }))
+            Some((&entry.name, Homed { own: entry.owner == home, home, receiver: app, retention, category: entry.category, replicas: entry.replicas }))
         })
     });
     let homes = &homes.collect::<BTreeMap<_, _>>();
@@ -133,11 +147,11 @@ pub(crate) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>) -> (BTr
     let alone = homes.iter().filter(|(_, homed)| homed.own).map(|(name, homed)| {
         let mut work = grouped::<_, _, BTreeSet<_>>([(homed.category, [Work { name: Owner::clone(name), home: here(name, homed.retention) }])]);
         let (queues, streams) = (work.remove(&Category::Queue).unwrap_or_default(), work.remove(&Category::Stream).unwrap_or_default());
-        (Category::RelationalDatabase, Share { owner: homed.home.clone(), kind: ShareKind::Database { extensions: BTreeSet::new(), structure: None, queues, streams } })
+        share(Category::RelationalDatabase, homed.home.clone(), ShareKind::Database { extensions: BTreeSet::new(), structure: None, queues, streams }, homed.replicas)
     });
     let postgres = databases.into_iter().flat_map(|(app, held)| {
         let listed = entries.get(app).map_or_default(Vec::as_slice);
-        held.into_iter().map(move |Held { owner, extensions, structure }| {
+        held.into_iter().map(move |Held { owner, extensions, structure, replicas }| {
             let reached = listed.iter().filter_map(|entry| homes.get(&entry.name).map(|homed| (entry, homed)));
             let work = reached.map(|(entry, homed)| {
                 let home = (homed.home != owner).then(|| Id::clone(homed.receiver)).map_or_else(|| here(&entry.name, homed.retention), Home::There);
@@ -145,28 +159,27 @@ pub(crate) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>) -> (BTr
             });
             let mut work = grouped::<_, _, BTreeSet<_>>(work);
             let (queues, streams) = (work.remove(&Category::Queue).unwrap_or_default(), work.remove(&Category::Stream).unwrap_or_default());
-            (Category::RelationalDatabase, Share { owner, kind: ShareKind::Database { extensions: extensions.clone(), structure, queues, streams } })
+            share(Category::RelationalDatabase, owner, ShareKind::Database { extensions: extensions.clone(), structure, queues, streams }, replicas)
         })
     });
+    let direct = direct.into_iter().map(|((category, owner), (kind, replicas))| share(category, owner, kind, replicas));
     let shares = iter::chain(direct, alone).chain(postgres).collect::<BTreeSet<_>>();
-    let forced = shares.iter().flat_map(|(category, Share { owner, kind })| {
-        let (extensions, queues) = match kind {
-            ShareKind::Database { extensions, structure: _, queues, streams: _ } => (Some(extensions), Some(queues)),
-            ShareKind::Bucket | ShareKind::Prefix | ShareKind::Project => (None, None),
+    let forced = shares.iter().flat_map(|(category, Share { owner, kind, spelling, replicas: _ })| {
+        let queues = match kind {
+            ShareKind::Database { extensions: _, structure: _, queues, streams: _ } => Some(queues),
+            ShareKind::Bucket { lock: _ } | ShareKind::Prefix | ShareKind::Project => None,
         };
         let senders = queues.into_iter().flatten().filter_map(|queue| match &queue.home {
             Home::Here { retention: _, senders } => Some(senders),
             Home::There(_) => None,
         });
         let senders = senders.flatten();
-        let (stated, spelling) = (interface(*category), spelled(owner, *category));
-        let uninstallable = extensions.into_iter().flatten().filter(|extension| !creatable(extension));
-        let uninstallable = uninstallable.map(move |extension| (owner, Field::Entry(Box::new(("extensions", extension.clone()))), By::Member("postgres")));
-        let past = stated.limit.filter(|limit| owner.to_string().len() > *limit).map(|limit| (owner, Field::Name, By::Limit(limit)));
+        let stated = interface(*category);
+        let past = stated.limit.filter(|limit| spelling.len() > *limit).map(|limit| (owner, Field::Name, By::Limit(limit)));
         let unspelled = stated.endings.iter().any(|ending| spelling.ends_with(ending)).then_some((owner, Field::Name, By::Spelling));
         let roles = senders.filter(|sender| sender.to_string().len() > MAX_IDENTIFIER_LENGTH).map(|sender| (sender, Field::Name, By::Limit(MAX_IDENTIFIER_LENGTH)));
-        uninstallable.chain(past).chain(unspelled).chain(roles).map(|(subject, field, by)| Refusal::Unhonored { subject: Subject::Owner(subject.clone()), field, by })
+        iter::chain(past, unspelled).chain(roles).map(|(subject, field, by)| Refusal::Unhonored { subject: Subject::Owner(subject.clone()).into(), field, by, within: within.clone().into() })
     });
-    let refused = iter::chain(unjoined, forced).collect();
+    let refused = forced.collect();
     (shares, refused)
 }

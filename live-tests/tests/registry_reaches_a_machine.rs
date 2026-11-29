@@ -1,3 +1,4 @@
+use core::num::NonZero;
 use core::{assert_matches, iter};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -23,7 +24,7 @@ use zirbana_planner::PlanError;
 use zirbana_planner::docker::{Change, tunnelled};
 use zirbana_types::Name;
 
-use crate::bases_build_an_app::ran;
+use crate::bases_build_an_app::{Trial, ran};
 use crate::ssh_reaches_docker_on_a_machine::machine;
 use crate::support::{inner, socket};
 
@@ -54,7 +55,8 @@ async fn removed(docker: &Docker) -> Result<(), Error> {
 async fn an_image_built_here_runs_on_a_machine_that_pulled_it_by_digest_through_the_tunnel() -> Result<(), Failure> {
     const BASE: &str = "public.ecr.aws/docker/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec";
     const PIN: &str = "ghcr.io/distribution/distribution:3.1.2@sha256:d106962e6fe3fa69c178cec77eeeee5edb626b8df6535b7bd6b95e658a0a5ca9";
-    const REGISTRY: &str = "zirbana.registry";
+    const REGISTRY: &str = "zirbana.registry.distribution";
+    const NETWORK: &str = "zirbana.registry";
     const BUILT: &str = "zirbana-trial-s10:proof";
     let local = reached(&socket().await?)?;
     let kept = [held(local.inspect_container(REGISTRY, None).await)?, held(local.inspect_image(PIN).await)?, held(local.inspect_image(BASE).await)?];
@@ -64,7 +66,7 @@ async fn an_image_built_here_runs_on_a_machine_that_pulled_it_by_digest_through_
     ran("git", home.path(), &["init", "--quiet"]).await?;
     ran("git", home.path(), &["add", "--all"]).await?;
     ran("git", home.path(), &["-c", "user.name=zirbana-trial", "-c", "user.email=trial@zirbana.invalid", "commit", "--quiet", "--message", "proof"]).await?;
-    let taken = snapshot(home.path(), home.path(), Vec::new()).await?;
+    let taken = snapshot(home.path(), home.path(), Vec::new()).await.map_err(Trial::from)?;
     let repository = git::served(&taken).await?;
     let file = Dockerfile { text: format!("FROM scratch AS src\nARG {SOURCE}\nADD ${{{SOURCE}}} /\nFROM {BASE}\nCOPY --from=src proof.txt /\n"), bases: BTreeSet::from([BASE]) };
     let (backend, app) = (Name::try_new(BACKEND)?, Name::try_new("proof")?);
@@ -72,15 +74,14 @@ async fn an_image_built_here_runs_on_a_machine_that_pulled_it_by_digest_through_
     let docker = dialed(&machine)?;
     removed(&docker).await?;
     let outcome = async {
-        let machined = daemon(&docker).await?;
-        let built = App { dockerfile: &file, platform: &machined.platform, snapshot: &taken, served: &repository, env: &BTreeMap::new(), rebuild: "0", name: BUILT };
-        let id = solve::built(&reached(&socket().await?)?, &built).await?;
+        let (machined, own) = (daemon(&docker).await?, daemon(&local).await?);
+        let built = App { dockerfile: &file, builder: &own.platform, platform: &machined.platform, snapshot: &taken, served: &repository, env: &BTreeMap::new(), rebuild: "0", name: BUILT };
+        let id = solve::built(&local, &built).await?;
         let every = |failed| io::Error::other(format!("{failed:?}"));
-        let registry = served(&local).await.map_err(every)?;
-        let again = served(&local).await.map_err(every)?;
-        let digest = id.parse::<Digest>()?;
-        let digests = pushed(&local, registry, &digest, &backend, &app).await.map_err(every)?;
-        let repushed = pushed(&local, registry, &digest, &backend, &app).await.map_err(every)?;
+        let registry = served(&local, own.gateway, NonZero::<usize>::MIN).await.map_err(every)?;
+        let again = served(&local, own.gateway, NonZero::<usize>::MIN).await.map_err(every)?;
+        let digests = pushed(&local, registry, &id, &backend, &app).await.map_err(every)?;
+        let repushed = pushed(&local, registry, &id, &backend, &app).await.map_err(every)?;
         let port = u16::try_from(forwarded(&machine, 0, registry).await?)?;
         let image = tunnelled(&backend, &app, port, &digests, &machined)?;
         let present = held(docker.inspect_image(&image.name).await)?;
@@ -101,6 +102,7 @@ async fn an_image_built_here_runs_on_a_machine_that_pulled_it_by_digest_through_
     if !kept[0] {
         held(local.remove_container(REGISTRY, Some(RemoveContainerOptions { force: true, ..RemoveContainerOptions::default() })).await)?;
         held(local.remove_volume(REGISTRY, None::<RemoveVolumeOptions>).await)?;
+        held(local.remove_network(NETWORK).await)?;
     }
     for (image, held_before) in [(PIN, kept[1]), (BASE, kept[2])] {
         if !held_before {
@@ -121,7 +123,7 @@ async fn a_docker_listing_insecure_registries_without_loopback_is_refused_where_
     const DIND: &str = "docker:29.10.0-dind";
     let local = reached(&socket().await?)?;
     let (manifest, config) = ("sha256:1111111111111111111111111111111111111111111111111111111111111111", "sha256:2222222222222222222222222222222222222222222222222222222222222222");
-    let digests = Digests { manifest: manifest.to_owned(), config: config.to_owned() };
+    let digests = Digests { manifest: manifest.parse::<Digest>()?, config: config.parse::<Digest>()? };
     let unset = inner(&local, "zirbana-trial-s10-default", DIND, &[], async |docker: &Docker| daemon(docker).await).await??;
     let insecure = ["--insecure-registry", "zirbana-trial-s10.invalid:5000"];
     let listing = inner(&local, "zirbana-trial-s10-insecure", DIND, &insecure, async |docker: &Docker| daemon(docker).await).await??;

@@ -1,12 +1,24 @@
 use core::ops::Bound;
+use core::str::Utf8Error;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, NormalizeError, Path, PathBuf};
 
 use hmac_sha256::Hash;
 use nodejs_semver::{Range, Version};
+use zirbana_types::Refusal;
 
 use super::dotnet::Roll;
 use super::{Base, Crate, Dotnet, Package, dotnet, node, python, rust};
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
+pub enum Pinned {
+    #[display("devEngines.packageManager")]
+    DevEngines,
+    #[display("packageManager")]
+    PackageManager,
+}
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -17,12 +29,12 @@ pub struct Closure {
     pub manifests: BTreeSet<String>,
     pub sources: BTreeSet<String>,
     pub stubs: BTreeSet<String>,
+    pub installed: bool,
     pub images: Images,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Images {
-    pub version: [u64; 3],
     pub build: &'static str,
     pub run: &'static str,
     pub manager: Option<Version>,
@@ -36,30 +48,52 @@ pub struct Evaluation<'snapshot> {
     pub command: Vec<String>,
 }
 
+#[derive(Debug, derive_more::Display)]
+pub enum Input {
+    #[display("{}", _0.display())]
+    File(PathBuf),
+    #[display("`uv workspace list` of the workspace at `{}`", _0.display())]
+    Members(PathBuf),
+    #[display("`uv export --package {package}` of the workspace at `{}`", root.display())]
+    Export { package: String, root: PathBuf },
+    #[display("the restore graph of {}", _0.display())]
+    Graph(PathBuf),
+    #[display("`msbuild -preprocess` of the projects under `{}`", _0.display())]
+    Preprocessed(PathBuf),
+}
+
 // --- [ERRORS] --------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClosureError {
-    #[error("no {lockfile} sits at or above {folder}")]
-    Unlocked { folder: String, lockfile: &'static str },
-    #[error("{folder} is no member of the workspace at `{root}`")]
-    Unlisted { folder: String, root: String },
-    #[error("{folder} is a virtual project, so uv installs none of its source")]
-    Virtual { folder: String },
+    #[error("no {lockfile} sits at or above {}", folder.display())]
+    Unlocked { folder: PathBuf, lockfile: &'static str },
+    #[error("{} is no member of the workspace at `{}`", folder.display(), root.display())]
+    Unlisted { folder: PathBuf, root: PathBuf },
     #[error("{} names a path outside the repository", path.display())]
     Escapes { path: PathBuf },
-    #[error("{path} is no lockfile pnpm writes")]
-    Yaml { path: String, source: Box<serde_saphyr::Error> },
-    #[error("{path} is no TOML its tool reads")]
-    Toml { path: String, source: toml::de::Error },
-    #[error("{path} is no JSON its tool reads")]
-    Json { path: String, source: serde_path_to_error::Error<serde_json::Error> },
-    #[error("{path} is no `global.json` .NET reads")]
-    Global { path: String, source: jsonc_parser::errors::ParseError },
-    #[error("{path} states Node {range}, which no image the catalog pins holds")]
-    Unpinned { path: String, range: Range },
-    #[error("{path} states SDK {version} under `rollForward` {roll}, which no SDK the catalog pins satisfies")]
-    Unrolled { path: String, version: semver::Version, roll: Roll },
+    #[error("{} is no lockfile pnpm writes", path.display())]
+    Yaml { path: PathBuf, source: Box<serde_saphyr::Error> },
+    #[error("{input} is no TOML its tool reads")]
+    Toml { input: Input, source: Box<toml::de::Error> },
+    #[error("{input} is no JSON its tool reads")]
+    Json { input: Input, source: serde_path_to_error::Error<serde_json::Error> },
+    #[error("{input} is no UTF-8 text")]
+    Text { input: Input, source: Utf8Error },
+    #[error("{} holds a target name the engine refuses", path.display())]
+    Named { path: PathBuf, source: Box<Refusal> },
+    #[error("{} is no `global.json` .NET reads", path.display())]
+    Global { path: PathBuf, source: jsonc_parser::errors::ParseError },
+    #[error("{} states `rollForward` {roll} with no SDK version", path.display())]
+    Unversioned { path: PathBuf, roll: Roll },
+    #[error("{} states Node {range}, which no image the catalog pins holds", path.display())]
+    Unpinned { path: PathBuf, range: Range },
+    #[error("{} pins no pnpm release at `{field}`", path.display())]
+    Unmanaged { path: PathBuf, field: Pinned },
+    #[error("{} states pnpm {range}, which no version its lockfile records satisfies", path.display())]
+    Unrecorded { path: PathBuf, range: Range },
+    #[error("{} states SDK {version} under `rollForward` {roll}, which no SDK the catalog pins satisfies", path.display())]
+    Unrolled { path: PathBuf, version: semver::Version, roll: Roll },
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -83,6 +117,8 @@ pub fn reading(evaluation: &Evaluation<'_>) -> String {
     hex::encode(Hash::hash(&serde_jcs::to_vec(&hashed).expect("an evaluation's key over text alone")))
 }
 
+pub(super) fn stated(path: &Path) -> String { path.components().filter(|part| *part != Component::CurDir).collect::<PathBuf>().display().to_string() }
+
 pub(super) fn joined(from: &str, relative: &str) -> Result<String, ClosureError> {
     let path = Path::new(from).join(relative).components().filter(|part| *part != Component::CurDir).collect::<PathBuf>();
     match path.normalize_lexically() {
@@ -97,9 +133,9 @@ pub(super) fn nearest(folder: &str, file: &str, snapshot: &BTreeMap<String, Vec<
     Path::new(folder).ancestors().map(|above| above.display().to_string()).find(|above| snapshot.contains_key(&inside(above, file)))
 }
 
-pub(super) fn rooted(folder: &str, lockfile: &'static str, snapshot: &BTreeMap<String, Vec<u8>>) -> Result<(String, String), ClosureError> {
-    let folder = joined("", folder)?;
-    let root = nearest(&folder, lockfile, snapshot).ok_or_else(|| ClosureError::Unlocked { folder: folder.clone(), lockfile })?;
+pub(super) fn rooted(folder: &Path, lockfile: &'static str, snapshot: &BTreeMap<String, Vec<u8>>) -> Result<(String, String), ClosureError> {
+    let folder = stated(folder);
+    let root = nearest(&folder, lockfile, snapshot).ok_or_else(|| ClosureError::Unlocked { folder: PathBuf::from(&folder), lockfile })?;
     Ok((root, folder))
 }
 
@@ -112,7 +148,8 @@ pub(super) fn present(root: &str, names: &[&str], snapshot: &BTreeMap<String, Ve
     names.iter().map(|name| inside(root, name)).filter(held).collect()
 }
 
-pub(super) fn reached(start: String, edges: &BTreeMap<String, BTreeSet<String>>) -> BTreeSet<String> {
+pub(super) fn reached<N>(start: N, edges: &BTreeMap<N, BTreeSet<N>>) -> BTreeSet<N>
+where N: Ord + Clone {
     let mut reached = BTreeSet::new();
     let mut next = vec![start];
     while let Some(folder) = next.pop() {
@@ -121,5 +158,3 @@ pub(super) fn reached(start: String, edges: &BTreeMap<String, BTreeSet<String>>)
     }
     reached
 }
-
-pub(super) fn within(path: &str, root: &str) -> String { Path::new(path).components().skip(Path::new(root).components().count()).collect::<PathBuf>().display().to_string() }

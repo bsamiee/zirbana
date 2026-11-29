@@ -1,7 +1,6 @@
 #![feature(default_field_values, deref_patterns, iterator_try_collect)]
 
 use core::str::FromStr;
-use std::collections::BTreeMap;
 
 use itertools::Itertools as _;
 use nonempty_collections::{NEBTreeSet, NEVec};
@@ -9,7 +8,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_path_to_error::Error;
 use serde_with::DeserializeFromStr;
-use zirbana_types::{Fill, Form, Name, Refusal, Role, Rule, Subject, read};
+use zirbana_types::{By, Field, Fill, Form, Name, Refusal, Role, Rule, Subject, read};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -51,10 +50,10 @@ pub struct Document {
 
 impl Document {
     #[must_use]
-    pub fn environment(&self, name: &Name) -> Option<&Environment> { self.environments.iter().find(|held| held.id.name == *name) }
+    pub fn environment(&self, name: &Name) -> Option<&Environment> { self.environments.iter().find(|held| held.id.name() == name) }
 
     #[must_use]
-    pub fn bucketed(&self) -> bool { self.forms.contains(&Form::CloudflareR2) && self.environments.iter().any(|held| !held.machines.is_empty()) }
+    pub fn bucketed(&self) -> bool { slots::stored(&self.forms) && self.environments.iter().any(|held| !held.machines.is_empty()) }
 }
 
 // --- [ERRORS] --------------------------------------------------------------------------
@@ -63,18 +62,22 @@ impl Document {
 pub enum DocumentError {
     #[error(transparent)]
     Shape(#[from] Error<serde_json::Error>),
-    #[error("{}", _0.iter().format("\n"))]
-    Rules(NEVec<Refusal>),
+    #[error("{}", refusals.iter().format("\n"))]
+    Rules { document: Box<Document>, refusals: NEVec<Refusal> },
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub fn decoded(text: &[u8]) -> Result<Document, DocumentError> {
     let document = read::<Document>(text)?;
-    let local = environment::kept(&Subject::Local, &document.local.containers, &document.local.daemons);
+    let scope = Subject::Local;
+    let local = environment::kept(&scope, &document.local.containers, &document.local.daemons);
     let vendors = slots::broken(document.network, &document.forms, &document.environments);
     let refusals = local.chain(app::broken(&document.apps)).chain(vendors).chain(environment::broken(&document)).collect();
-    NEVec::try_from_vec(refusals).map(DocumentError::Rules).map_or(Ok(document), Err)
+    match NEVec::try_from_vec(refusals) {
+        Some(refusals) => Err(DocumentError::Rules { document: Box::new(document), refusals }),
+        None => Ok(document),
+    }
 }
 
 pub(crate) fn duplicates<T>(ids: impl IntoIterator<Item = T>, by: Subject) -> impl Iterator<Item = Refusal>
@@ -82,23 +85,37 @@ where
     T: Ord,
     Subject: From<T>,
 {
-    let stated = ids.into_iter().fold(BTreeMap::<T, bool>::new(), |mut seen, id| {
-        seen.entry(id).and_modify(|again| *again = true).or_default();
-        seen
-    });
-    stated.into_iter().filter_map(move |(id, again)| again.then(|| Refusal::Duplicate { subject: id.into(), by: NEBTreeSet::new(by.clone()) }))
+    let repeated = ids.into_iter().sorted().dedup_with_count().filter(|(count, _)| *count > 1);
+    repeated.map(move |(_, id)| Refusal::Duplicate { subject: id.into(), by: NEBTreeSet::new(by.clone()) })
+}
+
+pub(crate) fn unhonored(subject: Subject, field: Field, by: By, within: &Subject) -> Refusal {
+    let scope = Box::new(within.clone());
+    Refusal::Unhonored { subject: Box::new(subject), field, by, within: scope }
 }
 
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
+macro_rules! described {
+    ($($text:ident => $description:literal),+ $(,)?) => {$(
+        impl schemars::JsonSchema for $text {
+            fn schema_name() -> std::borrow::Cow<'static, str> { stringify!($text).into() }
+
+            fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema { schemars::json_schema!({ "description": $description, "type": "string" }) }
+        }
+    )+};
+}
+
 mod app;
 mod environment;
 mod local;
+mod request;
 mod slots;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use app::{App, Identity, Image, Named, Objects, Process, Queue, ROOT_KEY, Receive, Request, Setting, Source, Steady, Stream, fixture, folder, given, machine_key, processes, shared, variable};
-pub use environment::{Environment, Instance, Machine, Move, On, Place, Route, Scheduling, Serve, Set, Ssh, Target, answered};
-pub use local::{Binary, CommandLine, Container, ContainerLogs, Daemon, Docker, DockerStart, Limits, Local, Logs, Program, UserName, WorkingDirectory};
+pub use app::{App, Image, Need, Process, ROOT_KEY, Setting, Source, Steady, folder, given, machine_key, processes, variable};
+pub use environment::{Environment, Instance, Machine, Move, On, Place, Route, Scheduling, Serve, Set, Ssh, Target, Weekday, Window, answered};
+pub use local::{Absolute, Bare, Binary, CommandLine, Container, Daemon, Docker, DockerStart, Limits, Local, Logs, Program, UserName, WorkingDirectory};
+pub use request::{BucketOption, Identity, Named, Objects, Queue, Receive, Redirect, Request, Stream, holds, shared};
 pub use slots::{Bucket, Capacity, Member, Network, Zone};

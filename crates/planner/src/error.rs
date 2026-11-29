@@ -1,12 +1,14 @@
 use core::fmt;
+use core::net::AddrParseError;
 use core::num::{NonZero, ParseIntError};
 use std::path::PathBuf;
 
 use itertools::Itertools as _;
 use nonempty_collections::NEVec;
 use oci_spec::distribution::Reference;
+use oci_spec::image::Platform;
 use shlex::QuoteError;
-use zirbana_types::{AuthConfigError, Name, Refusal, Registry};
+use zirbana_types::{AuthConfigError, Category, Name, Owner, Refusal, Registry, Supervisor};
 
 use crate::docker::access::GROUP;
 
@@ -43,16 +45,37 @@ pub enum PlanError {
     Group(#[from] ParseIntError),
     #[error("a word of the command run again under `sg {GROUP}` holds a NUL byte, which no word of a shell holds")]
     Nul(#[from] QuoteError),
-    #[error("`{command}` exited {exit} with no status of its job: {output}")]
-    Status { command: String, exit: i32, output: String },
+    #[error("{supervisor} answered exit {exit} and no status of job `{label}`: {output}")]
+    Status { supervisor: Supervisor, label: String, exit: u32, output: String },
     #[error(fmt = held)]
     Held(NEVec<Held>),
-    #[error("the store keeps no loopback port for port {port} of `{container}`")]
-    Unported { container: Name, port: NonZero<u16> },
-    #[error("the catalog builds no image of `{platform}`")]
-    Unbuilt { platform: String },
+    #[error(
+        "the store keeps no loopback port for {}",
+        ports.iter().format_with(", ", |(container, port), line| line(&format_args!("port {port} of `{container}`")))
+    )]
+    Unported { ports: NEVec<(Name, NonZero<u16>)> },
+    #[error("the store holds no record of instance `{instance}`")]
+    Unrecorded { instance: Name },
+    #[error("the store's record of instance `{instance}` holds no login of `{spelling}`")]
+    Unlogged { instance: Name, spelling: String },
+    #[error("instance `{instance}` gives no value of a `{category}` on this computer")]
+    Unvalued { instance: Name, category: Category },
+    #[error("queue `{queue}` has no home among the instances this computer runs")]
+    Unhomed { queue: Owner },
+    #[error("the catalog builds no image of `{}/{}`", platform.os(), platform.architecture())]
+    Unbuilt { platform: Box<Platform> },
+    #[error("Docker names image `{image}` by `{found}`, which reads as no digest")]
+    Undigested { image: String, found: String, source: crate::docker::Undigest },
+    #[error("Docker's `/version` answered no `Os` and `Arch`, the platform each pull and build names")]
+    Platformless,
+    #[error("Docker names a gateway of its network `bridge` that is no IP address")]
+    Gateway(#[source] AddrParseError),
+    #[error("Docker holds no network `bridge` with an IPv4 gateway, the address each container names as `host.docker.internal`")]
+    Bridgeless,
     #[error("a container's configuration holds a value canonical JSON cannot write, so it has no hash")]
     Hash(#[from] serde_json::Error),
+    #[error("the reverse proxy's routers cannot be written as TOML")]
+    Toml(#[from] toml::ser::Error),
     #[error(
         "{}, where the credentials held to sign each do not decode",
         pulls.iter().format_with(", ", |(reference, host), line| line(&format_args!("image `{reference}` is signed by registry `{host}`")))
@@ -61,7 +84,7 @@ pub enum PlanError {
     #[error("Docker lists `insecure-registries` without `127.0.0.0/8`, so it pulls no image from the tunnelled registry on its loopback: add `127.0.0.0/8` to that list and reload Docker")]
     Untunnelled,
     #[error("the time an expiring container states is refused: {0}")]
-    Time(Refusal),
+    Time(Box<Refusal>),
     #[error("a container's deadline falls past the last instant a timestamp holds")]
     Instant(#[from] jiff::Error),
     #[error("`{}` is no UTF-8, where a supervisor's file holds each path as text", path.display())]

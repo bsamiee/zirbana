@@ -1,12 +1,15 @@
+import { fileURLToPath } from 'node:url';
 import { inspect } from 'node:util';
 import manifest from '../package.json' with { type: 'json' };
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-type Kind = readonly [word: string, field: string, tags: ReadonlyArray<string>];
+declare const spoken: unique symbol;
+
+export type Distinct<Word extends string> = String & { readonly [spoken]: Word };
 
 type Accepted = {
-    readonly kinds?: ReadonlyArray<Kind>;
+    readonly kinds?: ReadonlyArray<string>;
     readonly rows?: boolean;
     readonly builders?: ReadonlyArray<readonly [builder: (...taken: never) => unknown, word: string]>;
     readonly words?: ReadonlyArray<string>;
@@ -26,14 +29,14 @@ const alternatives = new Intl.ListFormat('en', { type: 'disjunction' });
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-const held = (value: unknown): value is object => typeof value === 'object' && value !== null;
+export const held = (value: unknown): value is { readonly [key: string]: unknown } => typeof value === 'object' && value !== null;
 
 const refused = (builder: string, field: string, wanted: string, value: unknown): TypeError => new TypeError(`${builder}(): \`${field}\` takes ${wanted}, and was given ${inspect(value)}`);
 
 const wanted = ({ kinds = [], rows = false, builders = [], words = [], tags = [], each }: Accepted): string => {
     const grouped = (listed: ReadonlyArray<string>, how: string): ReadonlyArray<string> => (listed.length === 0 ? [] : [`${alternatives.format(listed)} ${how}`]);
     return alternatives.format([
-        ...grouped(kinds.map(([word]) => word), 'as a builder returned it'),
+        ...grouped(kinds, 'as a builder returned it'),
         ...(rows ? ['a row as a builder returned it'] : []),
         ...grouped(builders.map(([taken]) => taken.name), 'uncalled'),
         ...words.map((word) => `\`${word}\``),
@@ -42,12 +45,13 @@ const wanted = ({ kinds = [], rows = false, builders = [], words = [], tags = []
     ]);
 };
 
-const identity = (value: unknown, [word, field, tags]: Kind): string | undefined => {
-    if (!held(value) || !(called in value)) return undefined;
-    const tagged: unknown = tags.length === 0 ? value : tags.values().filter((tag) => tag in value).map((tag) => Reflect.get(value, tag)).next().value;
-    const id: unknown = held(tagged) ? Reflect.get(tagged, field) : undefined;
+const identity = (value: unknown, word: string): string | undefined => {
+    const id: unknown = held(value) && called in value ? Reflect.get(value, 'id') : undefined;
     return typeof id === 'string' && id.startsWith(`${word}:`) ? id : undefined;
 };
+
+export const executable = (): string =>
+    fileURLToPath(new URL('zirbana', import.meta.resolve(`@zirbana/cli-${process.platform}-${process.arch}/package.json`)));
 
 export function written<Value>(value: Value): Value {
     if (!held(value)) return value;
@@ -55,7 +59,7 @@ export function written<Value>(value: Value): Value {
     return Object.defineProperty(value, called, { value: () => stack });
 }
 
-export function distinct<Word extends string>(word: Word): Word {
+export function distinct<Word extends string>(word: Word): Distinct<Word> {
     return Object(word);
 }
 
@@ -99,7 +103,7 @@ export function refer<Printed>(value: unknown, accepted: Accepted, builder: stri
     const { kinds = [], rows = false, builders = [], words = [], tags = [], each } = accepted;
     if (Array.isArray(value) && each !== undefined) return value.map((item: unknown) => refer<unknown>(item, each, builder, field)) as Printed;
     const attached: unknown = rows && held(value) && reference in value ? Reflect.get(value, reference) : undefined;
-    const identified = kinds.values().map((kind) => identity(value, kind)).find((id) => id !== undefined);
+    const identified = kinds.values().map((word) => identity(value, word)).find((id) => id !== undefined);
     const uncalled = builders.find(([taken]) => taken === value)?.[1];
     const worded = typeof value === 'string' && words.includes(value) ? value : undefined;
     const tagged = held(value) && called in value && tags.some((tag) => tag in value) ? value : undefined;

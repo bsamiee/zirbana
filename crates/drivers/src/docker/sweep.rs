@@ -1,8 +1,7 @@
 use core::iter;
 use core::num::NonZero;
-use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{FileType, Permissions};
+use std::fs::{FileType, Permissions, TryLockError};
 use std::io;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::PermissionsExt as _;
@@ -14,16 +13,14 @@ use futures::{StreamExt as _, TryStreamExt as _, future, stream};
 use itertools::Itertools as _;
 use jiff::Timestamp;
 use nonempty_collections::NEVec;
-use tokio::net::UnixStream;
-use tokio::time::error::Elapsed;
-use tokio::{task, time};
+use tokio::task;
 use validated::Validated;
 use zirbana_planner::docker::Label;
 use zirbana_planner::docker::deadline::{Record, renewal};
-use zirbana_planner::folder::{Own, Subfolder, kept};
-use zirbana_planner::tend::{Observed, Sweep, listed};
+use zirbana_planner::folder::{Home, Own, Subfolder, kept};
+use zirbana_planner::tend::{self, Observed, Sweep};
 use zirbana_store::written;
-use zirbana_types::{Scope, read};
+use zirbana_types::read;
 
 use super::{Docker, discarded, filters, gone, identified, listed_volumes};
 use crate::DriverError;
@@ -54,7 +51,18 @@ pub async fn renewed(docker: &Docker, file: &Path, container: &ContainerSummary,
     Ok(Some(next))
 }
 
-pub async fn observed(docker: &Docker, scope: Scope, home: &Path, bound: NonZero<usize>) -> Result<(Observed, Vec<DriverError>), NEVec<DriverError>> {
+pub async fn observed(docker: &Docker, home: Home<'_>, bound: NonZero<usize>) -> Result<(Observed, Vec<DriverError>), NEVec<DriverError>> {
+    fn taken(lock: &Path) -> Result<bool, DriverError> {
+        let file = match fs_err::File::open(lock) {
+            Err(absent) if absent.kind() == io::ErrorKind::NotFound => return Ok(false),
+            opened => opened?,
+        };
+        match file.try_lock_shared() {
+            Ok(()) => Ok(false),
+            Err(TryLockError::WouldBlock) => Ok(true),
+            Err(TryLockError::Error(source)) => Err(source.into()),
+        }
+    }
     let entries = async |folder: PathBuf| {
         let listing = task::spawn_blocking(move || match fs_err::read_dir(&folder) {
             Err(absent) if absent.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
@@ -64,7 +72,7 @@ pub async fn observed(docker: &Docker, scope: Scope, home: &Path, bound: NonZero
     };
     let containers = async {
         let listings = future::join_all(
-            listed().map(|filter| docker.list_containers(Some(ListContainersOptions { all: true, filters: Some(filters("label", vec![filter])), ..ListContainersOptions::default() }))),
+            tend::filters().map(|filter| docker.list_containers(Some(ListContainersOptions { all: true, filters: Some(filters("label", vec![filter])), ..ListContainersOptions::default() }))),
         );
         Ok::<_, DriverError>(
             listings
@@ -82,7 +90,7 @@ pub async fn observed(docker: &Docker, scope: Scope, home: &Path, bound: NonZero
     let networks = docker.list_networks(Some(ListNetworksOptions { filters: Some(filters("label", vec![Label::Session.to_string()])) }));
     let volumes = listed_volumes(docker, filters("label", vec![Label::Session.to_string()]));
     let deadlines = async {
-        let found = entries(kept(scope, home, Own::In(Subfolder::Deadlines))).await?;
+        let found = entries(kept(home, Own::In(Subfolder::Deadlines))).await?;
         let regular = found.into_iter().filter(|(file, kind)| kind.is_file() && file.file_name().is_some_and(|name| !name.as_bytes().starts_with(b".")));
         let ids = regular.filter_map(|(file, _)| Some((file.file_name()?.to_str()?.to_owned(), file)));
         let outcomes = stream::iter(ids).map(async |(id, file)| Ok::<_, DriverError>(held(&file).await?.map(|record| (id, record)))).buffer_unordered(bound.get()).collect::<Vec<_>>().await;
@@ -90,19 +98,19 @@ pub async fn observed(docker: &Docker, scope: Scope, home: &Path, bound: NonZero
         Ok::<_, DriverError>((records.into_iter().flatten().collect::<BTreeMap<_, _>>(), unread))
     };
     let answered = async {
-        let found = entries(kept(scope, home, Own::In(Subfolder::Session))).await?;
-        let sockets = found.into_iter().filter_map(|(socket, _)| {
+        let found = entries(kept(home, Own::In(Subfolder::Session))).await?;
+        let sessions = found.into_iter().filter_map(|(socket, _)| {
             let version = socket.file_stem()?.to_str()?.to_owned();
-            (kept(scope, home, Own::Session { version: &version }) == socket).then_some((version, socket))
+            let locks = [Own::SocketLock { version: &version }, Own::SessionLock { version: &version }].map(|own| kept(home, own));
+            (kept(home, Own::Socket { version: &version }) == socket).then_some((version, locks))
         });
-        #[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error, reason = "A session socket that accepts no connection within a second serves no live session"))]
-        let probes = stream::iter(sockets).map(async |(version, socket)| match time::timeout(Duration::from_secs(1), UnixStream::connect(&socket)).await {
-            Ok(Ok(_)) => Ok(Some(version)),
-            Ok(Err(refused)) if matches!(refused.kind(), io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound) => Ok(None),
-            Err(Elapsed { .. }) => Ok(None),
-            Ok(Err(source)) => Err(DriverError::Unreached { socket, source }),
+        let sessions = sessions.collect::<Vec<_>>();
+        let read = task::spawn_blocking(move || {
+            let occupied = |locks: [PathBuf; 2]| locks.iter().map(PathBuf::as_path).map(taken).process_results(|mut each| each.any(|locked| locked));
+            let live = sessions.into_iter().map(|(version, locks)| occupied(locks).map(|locked| locked.then_some(version)));
+            live.process_results(|versions| versions.flatten().collect::<BTreeSet<_>>())
         });
-        probes.buffer_unordered(bound.get()).try_filter_map(async |version| Ok(version)).try_collect::<BTreeSet<_>>().await
+        read.await.map_err(io::Error::from).map_err(DriverError::from)?
     };
     let (containers, networks, volumes, deadlines, answered) = future::join5(containers, networks, volumes, deadlines, answered).await;
     let read = Validated::from(deadlines).map2(Validated::from(answered), |(records, unread), live| (records, unread, live));
@@ -113,10 +121,10 @@ pub async fn observed(docker: &Docker, scope: Scope, home: &Path, bound: NonZero
     observed.ok()
 }
 
-pub async fn cleared(docker: &Docker, scope: Scope, home: &Path, sweep: Sweep, bound: NonZero<usize>) -> Result<(), NEVec<DriverError>> {
+pub async fn cleared(docker: &Docker, home: Home<'_>, sweep: Sweep, bound: NonZero<usize>) -> Result<(), NEVec<DriverError>> {
     let Sweep { containers, networks, volumes, deadlines } = sweep;
     let removals = emptied(docker, containers.into_iter().map(Ok), networks.into_iter().map(Ok), volumes.into_iter().map(Ok), bound).await;
-    let files = each(deadlines.into_iter().map(Ok), bound, async |id| match fs_err::tokio::remove_file(kept(scope, home, Own::Deadline { id: &id })).await {
+    let files = each(deadlines.into_iter().map(Ok), bound, async |id| match fs_err::tokio::remove_file(kept(home, Own::Deadline { id: &id })).await {
         Err(absent) if absent.kind() == io::ErrorKind::NotFound => Ok(()),
         removal => Ok(removal?),
     })

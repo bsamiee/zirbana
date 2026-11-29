@@ -1,13 +1,17 @@
 import { writeFileSync, writeSync } from 'node:fs';
+import { constants } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { format } from 'node:util';
-import { called } from './kernel.ts';
+import { format, inspect } from 'node:util';
+import { called, held } from './kernel.ts';
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+type Path = ReadonlyArray<string | number>;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-const placed = (value: unknown, path: ReadonlyArray<string | number>): ReadonlyArray<readonly [ReadonlyArray<string | number>, string, number]> => {
-    if (typeof value !== 'object' || value === null) return [];
+const sited = (value: object, path: Path): ReadonlyArray<readonly [Path, string, number]> => {
     const { [called]: stack }: { readonly [called]?: () => Error } = value;
     const frames: unknown = stack?.().stack;
     const [kernel, ...outer] = (Array.isArray(frames) ? frames : []).flatMap((frame: NodeJS.CallSite) => {
@@ -15,31 +19,50 @@ const placed = (value: unknown, path: ReadonlyArray<string | number>): ReadonlyA
         const file = name?.startsWith('file:') ? fileURLToPath(name) : name;
         return typeof file === 'string' && isAbsolute(file) && line !== null && line > 0 ? [[file, line] as const] : [];
     });
-    const site = outer.find(([file]) => kernel !== undefined && !file.startsWith(`${dirname(kernel[0])}${sep}`));
-    const children = Object.entries(value).flatMap(([key, item]) => placed(item, [...path, Array.isArray(value) ? Number(key) : key]));
-    return site === undefined ? children : [[path, relative('.', site[0]), site[1]], ...children];
+    const writer = outer.find(([file]) => kernel !== undefined && !file.startsWith(`${dirname(kernel[0])}${sep}`));
+    return writer === undefined ? [] : [[path, relative('.', writer[0]), writer[1]]];
+};
+
+const stated = (backend: unknown) => {
+    const placed = new Map<object, { readonly holder: object; readonly path: Path }>();
+    const sites: Array<readonly [Path, string, number]> = [];
+    const refused: string[] = [];
+    const holds = (holder: object | undefined, value: object): boolean =>
+        holder !== undefined && (holder === value || holds(placed.get(holder)?.holder, value));
+    const walked = function (this: object, key: string, value: unknown): unknown {
+        const above = placed.get(this);
+        const path: Path = above === undefined ? [] : [...above.path, Array.isArray(this) ? Number(key) : key];
+        const unheld =
+            (typeof value === 'number' && !Number.isFinite(value)) || typeof value === 'bigint' ? inspect(value)
+            : held(value) && holds(this, value) ? 'itself'
+            : undefined;
+        if (unheld !== undefined) {
+            refused.push(`the value at \`${path.map((step) => `[${JSON.stringify(step)}]`).join('')}\` holds ${unheld}`);
+            return undefined;
+        }
+        if (!held(value)) return value;
+        placed.set(value, { holder: this, path });
+        sites.push(...sited(value, path));
+        return value;
+    };
+    const kept = Error.prepareStackTrace;
+    Error.prepareStackTrace = (_, frames) => frames;
+    try {
+        return { document: JSON.stringify(backend, walked), sites, refused };
+    } finally {
+        Error.prepareStackTrace = kept;
+    }
 };
 
 const run = async (folder: string | undefined, definition: string | undefined): Promise<ReadonlyArray<string>> => {
     if (folder === undefined) return ['ZIRBANA_OUTDIR names no folder: the engine starts this runner and names the folder it reads'];
     if (definition === undefined) return ['no definition named: the engine starts this runner with the file it runs as its last argument'];
     const declared: { readonly default?: unknown; readonly 'module.exports'?: unknown } = await import(pathToFileURL(resolve(definition)).href);
-    const document = Object.is(declared['module.exports'], declared.default)
-        ? undefined
-        : JSON.stringify(declared.default, (key, value: unknown) => {
-              if (typeof value === 'number' && !Number.isFinite(value)) throw new TypeError(`${JSON.stringify(key)} holds ${value}, a number JSON cannot hold`);
-              return value;
-          });
+    const { document, sites, refused } = stated(Object.is(declared['module.exports'], declared.default) ? undefined : declared.default);
+    if (refused.length > 0) return refused.map((refusal) => `\`${definition}\` declares a backend JSON cannot hold: ${refusal}`);
     if (document === undefined) return [`\`${definition}\` declares no backend: it has no default export, or one JSON cannot hold`];
-    const kept = Error.prepareStackTrace;
-    Error.prepareStackTrace = (_, frames) => frames;
-    try {
-        const sites = JSON.stringify(placed(declared.default, []));
-        writeFileSync(join(folder, 'document.json'), document, { flag: 'wx' });
-        writeFileSync(join(folder, 'written.json'), sites, { flag: 'wx' });
-    } finally {
-        Error.prepareStackTrace = kept;
-    }
+    writeFileSync(join(folder, 'document.json'), document, { flag: 'wx' });
+    writeFileSync(join(folder, 'written.json'), JSON.stringify(sites), { flag: 'wx' });
     return [];
 };
 
@@ -56,7 +79,7 @@ const ended = (): void => {
     try {
         report = pending ? report : report.subarray(writeSync(2, report));
     } catch (error) {
-        report = error instanceof Error && 'code' in error && error.code === 'EAGAIN' ? report : Buffer.alloc(0);
+        report = error instanceof Error && 'errno' in error && error.errno === -constants.errno.EAGAIN ? report : Buffer.alloc(0);
     }
     if (pending || report.length > 0) setTimeout(ended);
     else process.exit();

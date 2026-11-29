@@ -1,4 +1,17 @@
 ARG BASE
+ARG TOOLCHAIN
+
+FROM --platform=$BUILDPLATFORM ${TOOLCHAIN} AS pgschema
+ARG TARGETOS
+ARG TARGETARCH
+ADD --checksum=1b7eaf2827c84bb3e20679c6bab0c1116bf4e962 https://github.com/pgplex/pgschema.git#v2.0.0 /src
+WORKDIR /src
+RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build set -eux; \
+    sed -i 's/^\tcase 18:$/\tcase 19:\n\t\treturn "19.0.0", nil\n\tcase 18:/' internal/postgres/embedded.go; \
+    grep -q 'case 19:' internal/postgres/embedded.go; \
+    CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" GOTOOLCHAIN=local GOFLAGS=-buildvcs=false \
+        go build -trimpath -ldflags='-s -w -X github.com/pgplex/pgschema/cmd.GitCommit=1b7eaf2827c84bb3e20679c6bab0c1116bf4e962' -o /pgschema .
+
 FROM ${BASE}
 
 RUN set -eux; \
@@ -26,3 +39,4 @@ RUN set -eux; \
         libsfcgal2=2.3.0-1.pgdg13+1; \
     rm -rf /var/lib/apt/lists/* /var/log/apt/* /var/log/dpkg.log /var/log/alternatives.log /var/cache/ldconfig/aux-cache
 
+COPY --from=pgschema /pgschema /usr/local/bin/pgschema

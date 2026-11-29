@@ -4,7 +4,7 @@ use nonempty_collections::NEVec;
 use rstest::rstest;
 use zirbana_catalog::Member;
 use zirbana_resolver::{Hosting, Instance, Placed, Placement, Resources, placed};
-use zirbana_types::{By, Category, Field, Form, Id, Kind, Name, Owner, ProcessReference, Refusal, Subject, Supervisor, grouped};
+use zirbana_types::{By, Category, Field, Form, Id, Key, Kind, Name, Owner, ProcessReference, Refusal, Served, Subject, Supervisor, grouped};
 
 use crate::document::{assert_refusals, checked, thing};
 
@@ -54,14 +54,14 @@ fn planned(text: &str) -> Result<Result<Vec<Placement>, NEVec<Refusal>>, serde_p
 }
 
 fn landed(placements: &[Placement]) -> BTreeMap<Held, Vec<At>> {
-    let single = |on: &Id<{ Kind::Machine }>| At::Machines(BTreeMap::from([(on.name.clone(), 1)]));
+    let single = |on: &Id<{ Kind::Machine }>| At::Machines(BTreeMap::from([(on.name().clone(), 1)]));
     let each = placements.iter().flat_map(|Placement { resources: Resources { containers, daemons, instances }, processes, routes: _ }| {
         let boxed = containers.iter().map(|container| (Held::Stated(Subject::from(&container.id)), single(&container.on)));
         let units = daemons.iter().map(|daemon| (Held::Stated(Subject::from(&daemon.id)), single(&daemon.on)));
-        let runs = processes.iter().map(|run| (Held::Stated(Subject::Process(run.process.clone())), At::Machines(run.on.iter().map(|(on, count)| (on.name.clone(), count.get())).collect())));
+        let runs = processes.iter().map(|run| (Held::Stated(Subject::Process(run.process.clone())), At::Machines(run.on.iter().map(|(on, count)| (on.name().clone(), count.get())).collect())));
         let parts = instances.iter().map(|Instance { category, shares: _, placed: Placed { id, form, major: _, r#move: _ } }| {
             let at = match form {
-                Hosting::Machine { member, on, keep: _ } => At::Member(*member, on.name.clone()),
+                Hosting::Machine { member, on } => At::Member(*member, on.name().clone()),
                 Hosting::Vendor(vendor) => At::Vendor(*vendor),
             };
             (id.as_ref().map_or(Held::Derived(*category), |stated| Held::Stated(Subject::from(stated))), at)
@@ -80,9 +80,11 @@ fn document(apps: &str, fields: &str) -> String {
 
 fn portfolio(fields: &str) -> String { format!(r#"{{"id":"app:portfolio","source":{{"node":{{"folder":"./apps/portfolio"}}}}{fields}}}"#) }
 
-fn process(app: &str, name: &str) -> Result<Subject, Refusal> { Ok(Subject::Process(ProcessReference { app: Id { name: Name::try_new(app)? }, process: Name::try_new(name)? })) }
+fn process(app: &str, name: &str) -> Result<Subject, Refusal> { Ok(Subject::Process(ProcessReference { app: Id::try_from(Name::try_new(app)?)?, process: Name::try_new(name)? })) }
 
-const fn unhonored(subject: Subject, field: Field, by: By) -> Refusal { Refusal::Unhonored { subject, field, by } }
+fn production() -> Result<Subject, Refusal> { thing(Kind::Environment, "production") }
+
+fn unhonored(subject: Subject, field: Field, by: By, within: Subject) -> Refusal { Refusal::Unhonored { subject: Box::new(subject), field, by, within: Box::new(within) } }
 
 // --- [LANDING] -------------------------------------------------------------------------
 
@@ -124,40 +126,46 @@ fn each_thing_lands_where_its_row_places_it_and_an_app_left_out_lands_nowhere() 
 }
 
 #[rstest]
-#[case::implied_process_of_no_machine(&portfolio(""), "", || Ok(vec![unhonored(process("portfolio", "web")?, Field::Machines, By::NoMachine)]))]
+#[case::implied_process_of_no_machine(&portfolio(""), "", || Ok(vec![unhonored(process("portfolio", "web")?, Field::Machines, By::NoMachine, production()?)]))]
 #[case::derived_database_of_no_machine_beside_a_bucket_at_its_vendor(&portfolio(r#","needs":{"db":{"postgres":{}},"files":{"bucket":{}}}"#), "", || {
-    let db = Subject::Owner(Owner::App { app: Id { name: Name::try_new("portfolio")? }, key: "db".parse()? });
-    Ok(vec![unhonored(db, Field::Machines, By::NoMachine), unhonored(process("portfolio", "web")?, Field::Machines, By::NoMachine)])
+    let db = Subject::Owner(Owner::App { app: Id::try_from(Name::try_new("portfolio")?)?, key: "db".parse()? });
+    Ok(vec![unhonored(db, Field::Machines, By::NoMachine, production()?), unhonored(process("portfolio", "web")?, Field::Machines, By::NoMachine, production()?)])
 })]
-#[case::container_of_no_machine("", CONTAINER, || Ok(vec![unhonored(thing(Kind::Container, "search")?, Field::Machines, By::NoMachine)]))]
-#[case::process_no_row_places_over_two_machines(&portfolio(""), TWO, || Ok(vec![unhonored(process("portfolio", "web")?, Field::Place, By::Several)]))]
+#[case::container_of_no_machine("", CONTAINER, || Ok(vec![unhonored(thing(Kind::Container, "search")?, Field::Machines, By::NoMachine, production()?)]))]
+#[case::process_no_row_places_over_two_machines(&portfolio(""), TWO, || Ok(vec![unhonored(process("portfolio", "web")?, Field::Place, By::Several, production()?)]))]
 #[case::instance_no_row_places_over_two_machines(
     "",
     &format!(r#"{TWO},"instances":[{{"part":"cache","id":"instance:sessions"}}]"#),
-    || Ok(vec![unhonored(thing(Kind::Instance, "sessions")?, Field::Place, By::Several)])
+    || Ok(vec![unhonored(thing(Kind::Instance, "sessions")?, Field::Place, By::Several, production()?)])
 )]
 #[case::container_on_two_machines(
     "",
     &format!(r#"{TWO}{CONTAINER},"place":[{{"thing":"container:search","on":["machine:web","machine:box"]}}]"#),
-    || Ok(vec![unhonored(thing(Kind::Container, "search")?, Field::On, By::Choice)])
+    || Ok(vec![unhonored(thing(Kind::Container, "search")?, Field::On, By::Choice, production()?)])
 )]
 #[case::one_copy_over_two_machines(
     "",
     &format!(r#"{TWO}{CONTAINER},"place":[{{"thing":"container:search","on":["machine:web","machine:box"],"replicas":1}}]"#),
-    || Ok(vec![unhonored(thing(Kind::Container, "search")?, Field::On, By::Choice)])
+    || Ok(vec![unhonored(thing(Kind::Container, "search")?, Field::On, By::Choice, production()?)])
 )]
 #[case::daemon_row_of_no_on_over_two_machines(
     "",
     &format!(r#"{TWO}{DAEMON},"place":[{{"thing":"daemon:sync"}}]"#),
-    || Ok(vec![unhonored(thing(Kind::Daemon, "sync")?, Field::On, By::Choice)])
+    || Ok(vec![unhonored(thing(Kind::Daemon, "sync")?, Field::On, By::Choice, production()?)])
 )]
 #[case::daemon_row_of_no_on_over_one_machine("", &format!(r#"{ONE}{DAEMON},"place":[{{"thing":"daemon:sync"}}]"#), || Ok(vec![]))]
 #[case::instance_of_two_copies_on_one_machine(
     "",
     &format!(r#"{ONE},"instances":[{{"part":"cache","id":"instance:sessions"}}],"place":[{{"thing":"instance:sessions","on":"machine:web","replicas":2}}]"#),
-    || Ok(vec![unhonored(thing(Kind::Instance, "sessions")?, Field::Replicas, By::Copies)])
+    || Ok(vec![unhonored(thing(Kind::Instance, "sessions")?, Field::Replicas, By::Copies, production()?)])
 )]
 #[case::container_of_one_copy_on_one_machine("", &format!(r#"{ONE}{CONTAINER},"place":[{{"thing":"container:search","on":"machine:web","replicas":1}}]"#), || Ok(vec![]))]
+#[case::stated_instance_placed_by_its_parts_row("", &format!(r#"{TWO},"instances":[{{"part":"postgres","id":"instance:main"}}],"place":[{{"thing":"postgres","on":"machine:box"}}]"#), || Ok(vec![]))]
+#[case::member_of_no_machine_form(
+    &portfolio(r#","needs":{"files":{"bucket":{}}}"#),
+    &format!(r#"{ONE},"members":["rustfs"],"place":[{{"thing":"bucket","on":"machine:web"}}]"#),
+    || Ok(vec![unhonored(Subject::Owner(Owner::App { app: Id::try_from(Name::try_new("portfolio")?)?, key: "files".parse()? }), Field::Forms, By::Unformed("rustfs"), production()?)])
+)]
 fn thing_is_refused_by_name_unless_one_machine_holds_it(#[case] apps: &str, #[case] fields: &str, #[case] want: fn() -> Result<Vec<Refusal>, Refusal>) -> Outcome {
     assert_refusals(&document(apps, fields), planned, &want()?, fields);
     Ok(())
@@ -173,12 +181,6 @@ fn thing_is_refused_by_name_unless_one_machine_holds_it(#[case] apps: &str, #[ca
     Category::ObjectStorage,
     || Ok(At::Member(Member::Seaweedfs, Name::try_new("web")?))
 )]
-#[case::rustfs_where_members_names_it(
-    r#""files":{"bucket":{}}"#,
-    r#","members":["rustfs"],"place":[{"thing":"bucket","on":"machine:web"}]"#,
-    Category::ObjectStorage,
-    || Ok(At::Member(Member::Rustfs, Name::try_new("web")?))
-)]
 #[case::database(r#""db":{"postgres":{}}"#, "", Category::RelationalDatabase, || Ok(At::Member(Member::Postgres, Name::try_new("web")?)))]
 #[case::stream_in_a_database(r#""events":{"stream":{}}"#, "", Category::RelationalDatabase, || Ok(At::Member(Member::Postgres, Name::try_new("web")?)))]
 #[case::cache(r#""sessions":"cache""#, "", Category::Cache, || Ok(At::Member(Member::Valkey, Name::try_new("web")?)))]
@@ -193,16 +195,22 @@ fn request_derives_the_form_and_member_its_environment_gives(#[case] needs: &str
 #[rstest]
 #[case::one_form_of_each_category(&document("", ONE), || Ok(vec![]))]
 #[case::environment_forms_of_one_category(&document("", &format!(r#"{ONE},"forms":["cloudflare.r2","cloudflare.r2"]"#)), || {
-    Ok(vec![unhonored(thing(Kind::Environment, "production")?, Field::Forms, By::Twice)])
+    Ok(vec![unhonored(thing(Kind::Environment, "production")?, Field::Forms, By::Twice(Served::Category(Category::ObjectStorage)), Subject::Backend)])
 })]
 #[case::backend_forms_of_one_category(
     r#"{"schema":"<version>","backend":"studio","network":"tailscale.tailnet","forms":["cloudflare.r2","cloudflare.r2"],
     "environments":[{"id":"environment:production","machines":[{"id":"machine:web","capacity":{"ssh":{"host":"203.0.113.7"}}}]}]}"#,
-    || Ok(vec![unhonored(Subject::Backend, Field::Forms, By::Twice)])
+    || Ok(vec![unhonored(Subject::Backend, Field::Forms, By::Twice(Served::Category(Category::ObjectStorage)), Subject::Backend)])
 )]
 #[case::members_of_one_category(
     &document(&portfolio(r#","needs":{"files":{"bucket":{}}}"#), &format!(r#"{ONE},"members":["rustfs","rustfs"],"place":[{{"thing":"bucket","on":"machine:web"}}]"#)),
-    || Ok(vec![unhonored(thing(Kind::Environment, "production")?, Field::Members, By::Twice)])
+    || {
+        let files = Subject::Owner(Owner::App { app: Id::try_from(Name::try_new("portfolio")?)?, key: Key::try_new("files")? });
+        Ok(vec![
+            unhonored(thing(Kind::Environment, "production")?, Field::Members, By::Twice(Served::Category(Category::ObjectStorage)), Subject::Backend),
+            unhonored(files, Field::Forms, By::Unformed("rustfs"), production()?),
+        ])
+    }
 )]
 fn two_forms_or_members_of_one_category_are_refused(#[case] text: &str, #[case] want: fn() -> Result<Vec<Refusal>, Refusal>) -> Outcome {
     assert_refusals(text, planned, &want()?, "two forms or members of one category");
@@ -216,24 +224,27 @@ fn two_forms_or_members_of_one_category_are_refused(#[case] text: &str, #[case] 
 #[case::ready_on_notice(r#","keep":{"ready":"notify"}"#, &[])]
 fn environment_daemon_is_a_system_unit_of_systemd(#[case] keep: &str, #[case] fields: &[Field]) -> Outcome {
     let text = document("", &format!(r#"{ONE},"daemons":[{{"id":"daemon:sync","command":["sync"]{keep}}}]"#));
-    let want = fields.iter().map(|field| Ok(unhonored(thing(Kind::Daemon, "sync")?, field.clone(), By::Supervisor(Supervisor::Systemd)))).collect::<Result<Vec<_>, Refusal>>()?;
+    let want = fields.iter().map(|field| Ok(unhonored(thing(Kind::Daemon, "sync")?, field.clone(), By::Supervisor(Supervisor::Systemd), production()?))).collect::<Result<Vec<_>, Refusal>>()?;
     assert_refusals(&text, planned, &want, keep);
     Ok(())
 }
 
 #[rstest]
-#[case::fleet_fixture(include_str!("../fixtures/definitions/environment-fleet/document.json"), || Ok(vec![unhonored(thing(Kind::Environment, "fleet")?, Field::Scheduling, By::Cluster)]))]
-#[case::beside_an_extension_and_a_daemon_refused_under_any_scheduling(
+#[case::fleet_fixture(
+    include_str!("../fixtures/definitions/environment-fleet/document.json"),
+    || Ok(vec![unhonored(thing(Kind::Environment, "fleet")?, Field::Scheduling, By::Cluster, Subject::Backend)])
+)]
+#[case::beside_a_database_name_past_its_limit_and_a_daemon_refused_under_any_scheduling(
     &document(
-        &portfolio(r#","needs":{"db":{"postgres":{"extensions":["timescaledb"]}}}"#),
+        &portfolio(&format!(r#","needs":{{"{}":{{"postgres":{{}}}}}}"#, "d".repeat(48))),
         &format!(r#"{ONE},"scheduling":"cluster","daemons":[{{"id":"daemon:sync","command":["sync"],"keep":{{"start":"login"}}}}]"#)
     ),
     || {
-        let db = Subject::Owner(Owner::App { app: Id { name: Name::try_new("portfolio")? }, key: "db".parse()? });
+        let db = Subject::Owner(Owner::App { app: Id::try_from(Name::try_new("portfolio")?)?, key: "d".repeat(48).parse()? });
         Ok(vec![
-            unhonored(thing(Kind::Environment, "production")?, Field::Scheduling, By::Cluster),
-            unhonored(db, Field::Entry(Box::new(("extensions", "timescaledb".to_owned()))), By::Member("postgres")),
-            unhonored(thing(Kind::Daemon, "sync")?, Field::Start, By::Supervisor(Supervisor::Systemd)),
+            unhonored(thing(Kind::Environment, "production")?, Field::Scheduling, By::Cluster, Subject::Backend),
+            unhonored(db, Field::Name, By::Limit(57), production()?),
+            unhonored(thing(Kind::Daemon, "sync")?, Field::Start, By::Supervisor(Supervisor::Systemd), production()?),
         ])
     }
 )]

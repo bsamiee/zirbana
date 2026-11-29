@@ -1,11 +1,9 @@
-use std::collections::BTreeSet;
-
 use schemars::JsonSchema;
 use serde::Deserialize;
-use zirbana_providers::{backblaze, category, cloudflare, digitalocean};
-use zirbana_types::{By, Category, Field, Form, Refusal, Role, Subject};
+use zirbana_providers::{backblaze, cloudflare, digitalocean, serves};
+use zirbana_types::{By, Category, Field, Form, Refusal, Role, Served, Subject};
 
-use crate::{Environment, Ssh};
+use crate::{Environment, Ssh, unhonored};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -66,11 +64,12 @@ pub enum Bucket {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+pub(crate) fn stored(forms: &[Form]) -> bool { forms.iter().any(|form| serves(*form) == Served::Category(Category::ObjectStorage)) }
+
 pub(crate) fn broken<'document>(network: Option<Network>, forms: &[Form], environments: &'document [Environment]) -> impl Iterator<Item = Refusal> + use<'document> {
-    let served = forms.iter().map(|form| category(*form)).collect::<BTreeSet<_>>();
-    let unmet = [network.is_none().then_some(By::NoNetwork), (!served.contains(&Some(Category::ObjectStorage))).then_some(By::NoStore)];
+    let unmet = [network.is_none().then_some(By::NoNetwork), (!stored(forms)).then_some(By::NoStore)];
     environments.iter().filter(|environment| !environment.machines.is_empty()).flat_map(move |environment| {
         let subject = Subject::from(&environment.id);
-        unmet.into_iter().flatten().map(move |by| Refusal::Unhonored { subject: subject.clone(), field: Field::Machines, by })
+        unmet.into_iter().flatten().map(move |by| unhonored(subject.clone(), Field::Machines, by, &Subject::Backend))
     })
 }

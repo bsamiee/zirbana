@@ -116,7 +116,7 @@ disallowed-methods          = [
     { path = "std::os::unix::fs::mkfifo", reason = "`io::Error` names no path, and `fs_err` holds no `mkfifo`" },
     { path = "std::fs::set_times", reason = "`io::Error` names no path, use `fs_err::File::set_times`" },
     { path = "std::fs::set_times_nofollow", reason = "`io::Error` names no path, and `fs_err` holds no `set_times_nofollow`" },
-    { path = "std::fs::rename_noreplace", reason = "`io::Error` names no path, and `fs_err` holds no `rename_noreplace`" },
+    { path = "std::fs::rename_noreplace", allow-invalid = true, reason = "`io::Error` names no path, and `fs_err` holds no `rename_noreplace`" },
     { path = "std::fs::set_permissions_nofollow", reason = "`io::Error` names no path, and `fs_err` holds no `set_permissions_nofollow`" },
     { path = "std::fs::canonicalize", replacement = "fs_err::canonicalize", reason = "`io::Error` names no path" },
     { path = "std::path::Path::canonicalize", reason = "`io::Error` names no path, use `fs_err::canonicalize`" },

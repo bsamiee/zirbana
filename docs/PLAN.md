@@ -49,7 +49,7 @@ Before each slice:
 - [09] -> A reading of its files by a pair of outside readers with each claim checked against the code
 
 Faults [06] closes in the tests:
-- `tests/fixtures/resources/{app,portfolio}` name app files in mixed forms: `resources.ts` and `resources.py` beside `Zirbana.g.cs` and `backend/mod.rs`
+- `tests/fixtures/resources/<case>/<app>` name app files in mixed forms: `resources.ts` and `resources.py` beside `Zirbana.g.cs` and `backend/mod.rs`
 - No fixture holds an app project beside a tooling project, its app file placed by the app's own config and checked by `tsc -p`
 - `tests/src/apps.rs` and `tests/fixtures/{definitions,resources}/portfolio` hold cases and fixtures of a bucket's `cors`, `Origin`, and `versions`, which leave
   - No case holds a named bucket a second app passes, or `lock: true`
@@ -92,116 +92,19 @@ Faults [07] closes in `live-tests`:
 - `store` tests never ran on a Linux host with IPv6 off, and no case holds that `updated` syncs its file, which LazyFS shows by a cleared cache
   - LazyFS writes every name change straight through and syncs no folder, so the folder syncs stand on the rename contract alone
 
-Faults [08] closes in the gate:
-- `cargo +stable clippy` of `zirbana-worker` stays blocked while the workspace lints name `deprecated_attributes_without_note`
-- `std::fs::rename_noreplace` in the clippy bans lacks `allow-invalid`, so stable warns on it
-- `messages.rs` of `crates/worker` holds 2 `expect` attributes answering a lint of the shared library that prescribes a nightly feature on a stable crate
-  - Fix: `manual_default_field_values` in its own repository reads the crate's `rust-version` and stays silent on a stable crate
-- `noUncheckedIndexedAccess` is set in `tests/fixtures/tsconfig.json` alone, and no JavaScript linter runs
-- Clippy's `filetype_is_file` and `rest_pattern_accessible_field` are off in `Cargo.toml`
-- Gate holds one serial `run` array, where a `depends` graph runs its steps at once, its speedup unmeasured
-- Gate hands no `--locked` to `cargo` or `uv run`
-- `.github` and the repository configure no dependency update bot and no Git hook manager
-- `xtask` holds no command that bumps a catalog pin from both platforms' digests at each registry the pin names
-- Gate checks no Linux target, so the Linux-only inference failure of `Host` in `crates/drivers/src/docker/solve.rs` and the `live` binary's unused imports passed it
-  - Fix: a gate line of `cargo check --target <arch>-unknown-linux-musl` with zig as `CC`, as `musl` of `live-tests/tests/support.rs` sets
-
 Faults [09] closes in the rebuilt crates and their live cases:
-- `pooled` in `crates/worker/src/postgres.rs` keeps the pool of an ended tokio runtime for the life of its process
-- `renewed` in `crates/worker/src/postgres.rs` records a renewal one round trip before the server's clock set it
-- `Id.name` of `crates/types/src/identity.rs` is public, so code can build `environment:local`, which decode refuses
-- `Generated` sits in `crates/types/src/identity.rs` and is no identity
-- `Program`'s variants in `crates/document/src/local.rs` are public, so a crate can build a program past its rule, though none does
-- `Environment` of `crates/document/src/environment.rs` holds no `window`, so every step that pauses writes runs at its apply
-  - Fix: `window` of `weekdays` and whole UTC hours `start` and `end`, equal hours refused at its path, unstated meaning derived
-  - Its field variant joins `crates/types/src/refusal.rs`, its fixtures under `tests/fixtures` first, and the generated builders take it
-- `HttpPath` has no constructor a constant can use, so `seaweedfs.rs` and `environment.rs` each build one under an `expect`
-- `Attempts` in `crates/types/src/keep.rs` states the word `unlimited` in its schema attribute and again in its decoder
-- `crates/catalog/src/bases/python.rs` refuses a virtual uv project, one with no `[build-system]`, which `uv init --app` writes
-  - Building it takes its folder in the closure's sources, a run-stage copy of that folder, `WORKDIR` there, and a stated process command
-- `crates/catalog/src/bases/node.rs` reads `packageManager` alone and stands its own pnpm 12.23.0 in for a root that pins none
-  - Fix: pnpm's own switch target, from `devEngines.packageManager` else `packageManager` and the lockfile's `packageManagerDependencies`
-- `node.rs` follows `link:` entries alone, so an injected workspace package, a `file:` folder, and a `file:` tarball leave the closure
-  - Fix: entries through `packages` resolutions and `snapshots`, tarballs and folder manifests before `pnpm fetch`, folders before the install
-- `folder` of `crates/catalog/src/bases.rs` returns `None` for `Base::Dotnet`, so a .NET app's `structure` reads from the definition root; fix: the project file's folder
-- `Unit` of `crates/catalog/src/lib.rs` states no `nofile`, and the PgBouncer ini of `postgres.rs` includes no limits file
-  - Fix: `nofile` on `Unit`, which `crates/planner/src/docker.rs` maps to `HostConfig.Ulimits`, and the ini's last line `%include /etc/pgbouncer/limits.ini`
+- Processes of a virtual uv app, whose closure holds `installed: false`, state no `entry` and are refused nowhere, since no engine path reads a closure yet
 - `BUILT` of `crates/catalog/src/postgres.rs` names digests neither `ghcr.io/bsamiee/zirbana-postgres:19` nor `docker.io/bsamiee/zirbana-postgres:19` holds
-  - Every pull of the member falls to a local build; fix: digests of the image once pushed to both
-- `crates/catalog/src/postgres.Dockerfile` builds no pgschema, which the member image holds by design
-  - Fix: pgschema from its newest tag with 19 added to `mapToEmbeddedPostgresVersion`, copied into the image
-- `env` of `crates/catalog/src/seaweedfs.rs` sets no `WEED_MASTER_VOLUME_GROWTH_COPY_1`, so each bucket's first write claims 7 volume slots; fix: 1
-- SeaweedFS under `seaweedfs.rs`'s empty `-s3.allowedOrigins=` panics on a preflight to `/` or a health path carrying `Origin`
-  - It closes that connection with no answer and logs a panic stack per request, since its CORS check hands 403 on as an error code
-- `crates/catalog/src/valkey.rs` pins Valkey 9.2.0, where 9.2.1 is newest
-- `Objects` of `crates/document/src/app.rs` holds `cors` and `versions`, which leave, and holds no `lock` and no name
-  - Fix: `lock: bool = false` and `name: Option<Name> = None`, the `bucket` builder's `positional` `["name"]`, and `shared` naming a bucket as a queue
-- `Origin` of `crates/types/src/identity.rs`, its validator, its export in `lib.rs`, and `Rule::Origin` of `refusal.rs` leave with every reader
-- `resolved` reads no `forms`, so a document with no environment and 2 forms of one category in the backend's `forms` is refused nowhere
-- `shares.rs` writes the literal `"postgres"` in `By::Member`, since `types` cannot name the catalog's `Member`
-- Vendor-to-credential map of `crates/resolver/src/secrets.rs` is vendor data, which `providers` can state beside `category`
-- `Wanted` of `crates/planner/src/share.rs` admits senders with no work, a state no caller builds
-- `share.rs` grants every bucket's share delete and tagging; fix: `s3:GetObject`, `s3:PutObject`, and `s3:ListBucket` alone under `lock`
-- `share.rs` gives each role `replicas * 4 + 2` connections, an engine constant
-  - Fix: a share of `Server`'s read capacity less the engine's roles, weighted by the replicas reaching each request, and `temp` over the shares
-  - `Bound` takes the pool cap and the client cap, and a share under its replicas and one is refused by name
-- `crates/drivers/src/share/postgres.rs` reads no server capacity and no pooler `nofile`, and writes no PgBouncer limits file
-  - Fix: `SHOW` of `max_connections` and both reserves, the hard `nofile` read in the server's container
-  - It writes `/etc/pgbouncer/limits.ini` and runs `RELOAD` where the file differs
-- `crates/planner/src/supervisor.rs` accepts a `cwd` under `~/Documents`, `~/Desktop`, or `~/Downloads`
-  - TCC refuses such a daemon's reads there with `EPERM` once launchd starts it; fix: refused at `cwd` under `Rule::WorkingDirectory` on a Mac
-- `Own::Upload` of `crates/planner/src/folder.rs` places a system daemon's program from `binary: file(...)` under `/var/lib`
-  - Under SELinux enforcing, as Fedora and AlmaLinux run, systemd refuses that copy, labelled `var_lib_t`, with `Permission denied` at step `EXEC`
-- Saturating conversions in `planner/src/docker.rs` and `docker/probe.rs` each hold an `expect` for a lint that refuses `unwrap_or`
-- `crates/drivers/Cargo.toml` describes a driver as one that compares, where comparing is `planner`'s
-- `classified` in `crates/drivers/src/error.rs` reads a carried `DriverError` out of bollard's `IOError` alone
-  - Failures of a machine's `dial-stdio` stream that hyper wraps in a `hyper::Error` reach the caller as `DriverError::Docker`
-  - Fix: that request fails with the stream's own `DriverError`, as a failed `opened` does through `IOError`
-- `connected` of `crates/drivers/src/share/valkey.rs` names every failure of its connection `AUTH` of user `default`
-  - Ports that refuse or are absent then read as a refused login; fix: the connect's failure by its `RedisError` kind apart from the login's
-- `laid` of `crates/drivers/src/supervisor.rs`, `observed` and `changed` of `supervisor/systemd.rs`, and `changed` of `supervisor/launchd.rs` read a file's kind from its extension
-  - `limit` of `crates/planner/src/supervisor.rs` reads `plist` and `service` the same way, since the maps of `Act` hold no kind
-  - Fix: `Act`'s maps hold each file's kind (launchd list, systemd service and timer, environment file), parsed where the planner reads held files
-- `connected` of `crates/drivers/src/ssh.rs` restates the default `root` of `Ssh.user`, an `Option<UserName>` of `crates/document/src/environment.rs`
-  - Fix: `user: UserName` holding `root` by default, and readers take the value
-- `ready` of `crates/drivers/src/docker/probe.rs` makes the helper of a container its restart policy brings back late with the gate's whole `within`
-  - That helper's `sh -c` words loop a full `within` from its own start, so the gate runs to nearly twice `within`, since `Gate.helper` of `crates/planner/src/docker.rs` is one create body
-  - Fix: `Gate` holds the probed container's name and the probe's words, and the planner writes each helper for the time left, rounded up to seconds
-  - Helper labels keep the gate's `within`, and the driver asks for a helper with what is left and writes no words
-- `accessed` of `docker/access.rs`, `ended` of `docker/guest.rs`, `spelled` of `git.rs`, and `answered` and `ran` of `supervisor.rs` in `crates/drivers/src` each spell a command's line
-  - Each writes `ssh::spoken(iter::chain([std.get_program()], std.get_args())).display().to_string()`; fix: one `pub(crate)` member of `ssh.rs` taking a `std::process::Command`
-- `accessed` of `crates/drivers/src/docker/access.rs` takes the rerun's arguments from its caller, and `here.rs` of `live-tests` passes `apply`, a word no path reads
-  - Fix: `accessed` reads `env::args_os().skip(1)` itself, as it reads `env::current_exe()`, so no caller adds a word to the rerun
-- `regrouped` of `crates/planner/src/docker/access.rs` reruns under `sg docker -c <line>`, and util-linux's `sg`, which Ubuntu 26.10 ships, runs the login shell `/etc/passwd` names
-  - Under fish a word holding a backslash changes, and a startup file of zsh or fish can change `PATH` before the engine runs
-  - Fix: the rerun hands its words to a shell it names itself, so no login shell reads them
-- `Written::refused` of `crates/cli/src/commands/emit.rs` decodes the document again for each refusal it reports, since `zirbana_document::decoded` returns no `Document` beside a rule's refusals
-  - Fix: the document's decode gives what a reporter needs with its refusals
-  - Document's `Unhonored` and `Cycle` refusals carry no environment, so their holder is looked up under `local` first
-- Launchd daemon `apply` loads is waited on once, and nothing promises its readiness after launchd restarts it, since launchd runs nothing after a start
-- `attach` answers a fixture whose `request` fails to decode with a path that starts inside `request`, not at the params
-- `snapshot` of `crates/drivers/src/git.rs` asks every submodule's remote at once and returns the first failure alone
-  - Fix: `Result<Snapshot, NEVec<DriverError>>` holding each failure, with its readers `registry_reaches_a_machine.rs`, `image_builds_over_grpc.rs`, `bases_build_an_app.rs`, and `snapshot_equals_git.rs`
-- `accepted` of `served` in `crates/drivers/src/git.rs` nests four levels, and removing the last needs `drop(..spawn(..))`, which the lints refuse; fix: a form holding the task's handle
-- `served` of `crates/drivers/src/git.rs` on a Mac: a program listening on `0.0.0.0` from between the engine's connect and its bind loses its loopback connections to the engine for that build
-- `ready` of `crates/drivers/src/docker/probe.rs` and `probe` of `docker.rs` are `pub` only for a lint refusing a private function of one reader, and no live case reads them
-  - Fix: the gate's wait as a member of `changed` in `docker.rs`, or `probe.rs` declaring a type its signature names
-- `run` of `crates/cli/src/commands/plan.rs` reads `cloudflare::TOKEN` and `DOCKER_AUTH_CONFIG` from Doppler's download by key, under a `stringly_typed_value` expectation
-  - Fix: `downloaded` of `crates/drivers/src/secrets.rs` decodes a record holding both vendor fields beside the other names
+  - Its `linux/amd64` digests are of the Dockerfile before pgschema, since Colima's QEMU fails that build at a `python3.13` segfault
+  - Every pull of the member falls to a local build; fix: digests of the image once built on amd64 and pushed to both
 - `reachable` and `challenging` of `live-tests/tests/snapshot_equals_git.rs` hold the served daemon and the listener's task by `Box::leak` under an expectation
   - Fix: each returns its holder to the case, which drops it at the case's end
-- `ceiling` of `crates/drivers/src/supervisor/systemd.rs` reads any `LimitNOFILE` failing a number parse as no limit, under a `discarded_error` expectation for `infinity`
-  - Fix: a typed decode of `LimitNOFILE` naming `infinity`, refusing any other text
-- `linked` of `crates/drivers/src/git.rs` refuses a submodule URL holding a NUL after gix parses it, and gix writes that byte of an `http`, `https`, or `git` URL as `%00`
-  - Its refusal meets the scp form alone, which runs no command; fix: the refusal at the `.gitmodules` value before gix parses it
 - `shared_server_found_without_its_pooler_is_made_again_whole` of `live-tests/tests/fixture_gives_each_test_a_database.rs` removes the pooler with no `v`
   - Its anonymous volume of `/var/lib/postgresql`, which the member image declares, outlives it; fix: `v: true`, as `discarded` of `docker.rs` passes
 - `up_serves_an_app.rs` left its `home` under `/tmp` behind once, empty, though `TempDir` removes it at the case's end
   - Its session process, which the case awaits by its socket alone, probably still wrote there; fix: `home` drops once that process exits
 - `the_driver_carries_out_each_change_of_a_user_and_a_system_unit` of `systemd_keeps_a_unit.rs` builds the musl `live` binary in each of its six cases at once
   - One run read an artifact a concurrent build had not written; fix: one build before the cases, which each reads
-- `recipe` of `crates/catalog/src/bases/recipe.rs` installs pnpm by `npm install --global`, which crashed once with exit 139 in `node:26.13.1-slim`
-  - Fix: pnpm from its pinned release tarball, since Node 26 images hold no Corepack
 
 ### [02.2]-[PARTS]
 
@@ -226,7 +129,6 @@ Before each slice:
 - [03] -> Phase [R] slice [02], whose recorded placement holds the machine's memory
 - [05] -> Phase [W2] slice [01], the mover's program it starts
 - [06] -> [04], whose record values its queue and stream fixtures answer
-- [09] -> `backend`'s `read` taking `&dyn Fn(&str) -> Option<String>` and `fixtures::<KEY>` as `Fixture<R>` pairs, written by phase [Q] slice [03]
 
 ### [02.3]-[RESHAPE]
 
@@ -234,7 +136,7 @@ Phase [R]:
 
 | [INDEX] | [SLICE]             | [BUILDS]                                                                                  | [READS]               |
 | :-----: | :------------------ | :---------------------------------------------------------------------------------------- | :-------------------- |
-|  [01]   | Resolver slots      | Slots, placement from recorded values, `main` as a derived instance's name, derived moves | `shape-whole.md` 08   |
+|  [01]   | Resolver slots      | Slots, placement from recorded values, derived moves                                      | `shape-whole.md` 08   |
 |  [02]   | Derived placement   | Placement by `memory`, `cpus`, `gpus`, derived disk, and recorded state                   | `growth.md` 03.1      |
 |  [03]   | Read-only role      | Role of its own behind `READ_URL`, every transaction read-only                            | `shape-whole.md` 02.7 |
 |  [04]   | Self-hosted secrets | Records in the state bucket sealed by age to each operator's key and CI's key             | `shape-whole.md` 03.1 |
@@ -355,6 +257,7 @@ Before each slice:
 - [07] -> [04], [05], and `delivery.md` row [new-5] written
 - [08] -> [01], and trials [25] and [30]
 - [09] -> Phase [07] slice [09], phase [W2] slice [01], `delivery.md` rows [new-7] and [new-8] written, and its trial
+  - Each database form's restore window reaches `zirbana.self.restore_window` and each queue row's `home_window`, which nothing writes yet
 - [10] -> [09], and `delivery.md` rows [new-10] and [new-12] and `growth.md` row [new-14] written
 - [11] -> Phase [07] slice [01], and `delivery.md` row [new-13] written
 - [12] -> [05], phase [07] slices [06] and [07], phase [I] slices [02], [04], and [06], `delivery.md` row [new-11] and `shape-whole.md` row [new-16] written, and its trial
@@ -492,7 +395,6 @@ Facts no run or source has settled, each read or tried before the slice that res
 - Phase [Q] slice [07] -> System `tend` timer removing its own job once `/var/lib/zirbana` is gone, from `/Library/LaunchDaemons` and as a system unit
   - No live case deletes a folder a computer may hold, and a hand run on a Mac alone tried the launchd half
 - Phase [Q] slice [07] -> Sweep of `zirbana exec` by a Linux user with no user manager, beside an unwritable log past its limit, exiting 0 with one warning
-- Phase [Q] slice [09] -> A unit that exits 0 and that systemd collects between the listing and the change, failing the `reset-failed` of a reload
 - Phase [Q] slice [09] -> Whether launchd starts at the next login an agent turned off under Login Items that a later `bootstrap` loaded
   - Person's steps: load a `RunAtLoad` agent, turn its program off under Allow in the Background, bootstrap it, restart, and read its PID
 - Phase [Q] slice [09] -> PgBouncer holding a role's server sessions at a `pool_size` above 20 from the included limits file
@@ -524,7 +426,7 @@ Facts no run or source has settled, each read or tried before the slice that res
   - Run then sends `If-None-Match: *` twice, and a stale and a right `If-Match` on `PUT` and `DELETE`, on an unversioned and a versioned bucket
 - Phase [07] slice [09] -> B2 as the daily pass's target: `Content-MD5` on `UploadPart` into a locked bucket, and B2's composite `ETag`
 - Phase [07] slice [13] -> A 3-part copy from SeaweedFS into R2 keeping its `ETag`, presigned by `rusty-s3`, and `Date` correcting each clock
-- Phase [07] slice [13] -> RustFS 1.0.6 as source and target: `partNumber` reads, the composite `ETag`, byte-order listing, and `BadDigest`
+- Phase [07] slice [13] -> RustFS 1.0.7 as source and target: `partNumber` reads, the composite `ETag`, byte-order listing, and `BadDigest`
 - Phase [07] slice [13] -> SeaweedFS with `WEED_S3_SSE_KEK` set giving a single-part SSE-S3 object its MD5 as `ETag`
 - Phase [07] slice [13] -> Passes over a bucket of 10,000 objects under writes, each converging pass's length and the fenced pass
 - Phase [07] slice [13] -> Writes held under PgBouncer `PAUSE` through a restart and through `pg_upgrade --swap --jobs 4`

@@ -1,4 +1,4 @@
-#![feature(closure_lifetime_binder, deref_patterns, error_reporter, exit_status_error, try_blocks)]
+#![feature(deref_patterns, error_reporter, exit_status_error, try_blocks)]
 
 use core::num::NonZero;
 use std::error::Report;
@@ -6,18 +6,18 @@ use std::ffi::OsString;
 use std::io::{self, Write as _};
 use std::process::{self, Termination};
 
-use clap::{ArgAction, Parser};
+use clap::Parser;
 use clap_verbosity_flag::{Verbosity, VerbosityFilter, WarnLevel};
-use serde_with::de::DeserializeAsWrap;
 use sysexits::ExitCode;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::{Directive, LevelFilter};
 use zirbana_store::Unit;
-use zirbana_types::{ExternallyTagged, Kind, Name, Ready, Scope, read, reserved};
+use zirbana_types::{Kind, Name, Ready, reserved};
 
+use crate::commands::plan::{Target, targeted};
 use crate::commands::session::Session;
 use crate::error::EngineError;
-use crate::host::{Home, Host, Swept, scoped, unread};
+use crate::host::{Home, Host, Scoped, Swept, unread};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -43,8 +43,8 @@ enum Command {
         what runs on which machine and each image with its digest and the registry that signs it", long_about = None)]
     Plan {
         #[arg(help = "The environment", long_help = None)]
-        #[arg(default_value = reserved(Kind::Environment))]
-        environment: Name,
+        #[arg(default_value = reserved(Kind::Environment), value_parser = targeted())]
+        environment: Target,
         #[arg(help = "Prints the plan as JSON, for a program to read", long_help = None)]
         #[arg(long)]
         json: bool,
@@ -55,8 +55,8 @@ enum Command {
         computer", long_about = None)]
     Apply {
         #[arg(help = "The environment", long_help = None)]
-        #[arg(default_value = reserved(Kind::Environment))]
-        environment: Name,
+        #[arg(default_value = reserved(Kind::Environment), value_parser = targeted())]
+        environment: Target,
         #[arg(help = "How many changes it makes at once, this computer's processors where none is stated", long_help = None)]
         #[arg(long)]
         parallel: Option<NonZero<usize>>,
@@ -96,14 +96,12 @@ enum Command {
     #[command(about = "Waits until a daemon its supervisor started answers its probe, as its unit runs it after each start", long_about = None)]
     #[command(hide = true)]
     Probe {
-        #[arg(help = "Probes a daemon of system scope in place of user scope", long_help = None)]
-        #[arg(id = "system", long = "system", action = ArgAction::SetTrue, value_parser = scoped())]
-        scope: Scope,
+        #[command(flatten)]
+        scoped: Scoped,
         #[arg(help = "The daemon's name as its supervisor knows it", long_help = None)]
         name: String,
         #[arg(help = "The daemon's `keep.ready`, in the document's JSON form", long_help = None)]
-        #[arg(value_parser = |text: &str| read(text.as_bytes()).map(DeserializeAsWrap::<Ready, ExternallyTagged<Ready>>::into_inner))]
-        ready: Ready,
+        ready: Ready<NonZero<u16>>,
     },
 }
 
@@ -135,8 +133,8 @@ fn main() -> process::ExitCode {
             Command::Unlock { unit, host } => commands::unlock::run(&unit, &host).map(Termination::report),
             Command::Session(Session::Serve(served)) => commands::session::serve(served).map(Termination::report),
             Command::Session(Session::Attach(Home { home })) => commands::session::attach(&home).map(Termination::report),
-            Command::Tend(Swept { scope, home }) => commands::tend::run(scope, &home).map(Termination::report),
-            Command::Probe { scope, name, ready } => commands::probe::run(scope, &name, &ready).map(Termination::report),
+            Command::Tend(Swept { scoped: Scoped { scope }, home }) => commands::tend::run(scope, home.as_deref()).map(Termination::report),
+            Command::Probe { scoped: Scoped { scope }, name, ready } => commands::probe::run(scope, &name, &ready).map(Termination::report),
         }
     };
     let status = match Arguments::try_parse().map(run) {

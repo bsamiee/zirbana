@@ -8,7 +8,7 @@
             "needs": {
                 "db": { "postgres": { "extensions": ["vector"], "structure": { "folder": "./sql", "allow": ["<hazard>"] } } },
                 "files": { "bucket": {} },
-                "media": { "bucket": { "public": true, "cors": ["https://example.com", "http://localhost:3000"], "expire": "30d", "versions": true } },
+                "media": { "bucket": { "public": true, "expire": "30d", "lock": true } },
                 "cache": "cache",
                 "sessions": "kv",
                 "events": { "stream": {} },

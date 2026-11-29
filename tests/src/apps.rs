@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use nonempty_collections::nebts;
 use rstest::rstest;
 use zirbana_document::{Named, Objects, Process, Queue, Receive, Request, Steady, Stream, given};
-use zirbana_types::{By, Field, Id, Key, Kind, Name, Owner, Refusal, Rule, Stop, Subject};
+use zirbana_types::{By, Field, Id, Key, Kind, Name, Owner, Refusal, Stop, Subject};
 
 use crate::document::{assert_refusals, assert_refused_at, checked, decode, thing};
 
@@ -18,11 +18,11 @@ fn document(apps: &str) -> String { format!(r#"{{"schema":"<version>","backend":
     || Ok(Request::Receive(Receive { queue: Named { name: Name::try_new("uploads")?, retention: "7d".parse()? }, database: None }))
 )]
 #[case::stream_of_no_retention(r#"{"stream":{}}"#, || Ok(Request::Stream(Stream { retention: "7d".parse()? })))]
-#[case::bucket_of_no_option(r#"{"bucket":{}}"#, || Ok(Request::Bucket(Objects { public: false, cors: Vec::new(), expire: None, versions: false })))]
+#[case::bucket_of_no_option(r#"{"bucket":{}}"#, || Ok(Request::Bucket(Objects { name: None, public: false, expire: None, lock: false })))]
 fn request_stating_none_of_its_options_takes_each_default(#[case] request: &str, #[case] want: fn() -> Result<Request, Refusal>) -> Result<(), Box<dyn core::error::Error>> {
     let text = document(&format!(r#"[{{"id":"app:portfolio","source":{{"node":{{"folder":"./web"}}}},"needs":{{"jobs":{request}}}}}]"#));
     let needs = decode(&text)?.apps.into_iter().flat_map(|app| app.needs.into_values()).collect::<Vec<_>>();
-    assert_eq!(needs, vec![want()?], "a retention of 7 days, and a bucket private, of no origin, never expiring, and unversioned: {request}");
+    assert_eq!(needs, vec![want()?], "a retention of 7 days, and a bucket unnamed, private, never expiring, and unlocked: {request}");
     Ok(())
 }
 
@@ -72,10 +72,31 @@ fn refused_app_field_is_named_by_its_path(#[case] fields: &str, #[case] path: &s
 #[case::public_client_of_files("docs", &["ISSUER", "DISCOVERY_URL", "JWKS_URL", "AUDIENCE", "TLS", "CLIENT_ID", "CALLBACK"])]
 fn identity_request_gives_the_variables_of_its_roles(#[case] app: &str, #[case] properties: &[&str]) -> Result<(), Box<dyn core::error::Error>> {
     let document = decode(include_str!("../fixtures/definitions/identity/document.json"))?;
-    let stated = document.apps.iter().find(|stated| stated.id.name.as_ref() == app).ok_or("the app of the case")?;
-    let given = given(stated).flat_map(|(_, _, _, variables)| variables.into_iter().map(|(_, variable)| variable)).collect::<BTreeSet<_>>();
+    let stated = document.apps.iter().find(|stated| stated.id.name().as_ref() == app).ok_or("the app of the case")?;
+    let needs = given(stated).collect::<Vec<_>>();
+    let given = needs.into_iter().flat_map(|(_, need)| need.variables.into_iter().map(|(_, variable)| variable.to_string())).collect::<BTreeSet<_>>();
     let want = properties.iter().map(|property| format!("ZIRBANA_AUTH_{property}")).collect::<BTreeSet<_>>();
     assert_eq!(given, want, "{app}");
+    Ok(())
+}
+
+#[test]
+fn name_a_bucket_and_a_queue_share_or_two_buckets_state_apart_is_refused_by_each_app() -> Result<(), Refusal> {
+    let owner = |app: &str, key: &str| -> Result<Subject, Refusal> { Ok(Subject::Owner(Owner::App { app: Id::try_from(Name::try_new(app)?)?, key: Key::try_new(key)? })) };
+    let backend = |name: &str| -> Result<Subject, Refusal> { Ok(Subject::Owner(Owner::Backend { name: Name::try_new(name)? })) };
+    let text = document(
+        r#"[
+        {"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio"}},
+         "needs":{"images":{"bucket":{"name":"images","public":true}},"invoices":{"bucket":{"name":"invoices","lock":true}},"uploads":{"bucket":{"name":"uploads"}}}},
+        {"id":"app:resize","source":{"node":{"folder":"./apps/resize"}},
+         "needs":{"images":{"bucket":{"name":"images"}},"invoices":{"bucket":{"name":"invoices","lock":true}},"uploads":{"receive":{"queue":{"queue":{"name":"uploads"}}}}}}
+    ]"#,
+    );
+    let want = [
+        Refusal::Duplicate { subject: backend("images")?, by: nebts![owner("portfolio", "images")?, owner("resize", "images")?] },
+        Refusal::Duplicate { subject: backend("uploads")?, by: nebts![owner("portfolio", "uploads")?, owner("resize", "uploads")?] },
+    ];
+    assert_refusals(&text, checked, &want, "`images` public in one app alone, `uploads` a bucket and a queue, and `invoices` locked alike in both");
     Ok(())
 }
 
@@ -86,7 +107,6 @@ fn every_broken_rule_of_every_app_is_reported_together() -> Result<(), Refusal> 
         r#"[
         {"id":"app:docs","source":{"files":{"folder":"./apps/docs/public"}}},
         {"id":"app:docs","source":{"files":{"folder":"./apps/docs/manual"}}},
-        {"id":"app:pg","source":{"files":{"folder":"./apps/pg"}}},
         {"id":"app:portfolio","source":{"node":{"folder":"./apps/portfolio","env":{"API_URL":"apiUrl","STRIPE_KEY":"stripeKey","SOURCE":"eventsApp"}}},
          "needs":{"db":{"postgres":{}},"ledger":{"postgres":{}},"events":{"stream":{}},"cache":"cache","jobs":"queue",
                   "imports":{"queue":{"database":"warehouse"}},"uploads":{"queue":{"name":"uploads","retention":"3d"}}},
@@ -98,24 +118,23 @@ fn every_broken_rule_of_every_app_is_reported_together() -> Result<(), Refusal> 
          "needs":{"thumbs":{"receive":{"queue":{"queue":{"name":"thumbs"}}}},"orders":{"queue":{"name":"orders"}}}}
     ]"#,
     );
-    let owner = |app: &str, key: &str| -> Result<Subject, Refusal> { Ok(Subject::Owner(Owner::App { app: Id { name: Name::try_new(app)? }, key: Key::try_new(key)? })) };
-    let variable = |app: &str, name: &str| -> Result<Subject, Refusal> { Ok(Subject::Variable { app: Id { name: Name::try_new(app)? }, name: name.to_owned() }) };
+    let owner = |app: &str, key: &str| -> Result<Subject, Refusal> { Ok(Subject::Owner(Owner::App { app: Id::try_from(Name::try_new(app)?)?, key: Key::try_new(key)? })) };
+    let variable = |app: &str, name: &str| -> Result<Subject, Refusal> { Ok(Subject::Variable { app: Id::try_from(Name::try_new(app)?)?, name: name.to_owned() }) };
     let portfolio = thing(Kind::App, "portfolio")?;
     let want = [
         Refusal::Duplicate { subject: thing(Kind::App, "docs")?, by: nebts![Subject::Backend] },
-        Refusal::Value { rule: Rule::Identity(Kind::App), found: "app:pg".to_owned() },
         Refusal::Duplicate { subject: owner("portfolio", "db")?, by: nebts![portfolio.clone()] },
         Refusal::Duplicate { subject: variable("portfolio", "ZIRBANA_EVENTS_APP")?, by: nebts![owner("portfolio", "events")?, owner("portfolio", "eventsApp")?] },
         Refusal::Duplicate { subject: owner("portfolio", "Cache")?, by: nebts![owner("portfolio", "Cache")?, owner("portfolio", "cache")?] },
         Refusal::Unresolved { subject: variable("portfolio", "API_URL")?, names: owner("portfolio", "apiUrl")?, within: Box::new(portfolio.clone()) },
-        Refusal::Unhonored { subject: variable("portfolio", "STRIPE_KEY")?, field: Field::Env(Key::try_new("stripeKey")?), by: By::Secret },
+        Refusal::Unhonored { subject: Box::new(variable("portfolio", "STRIPE_KEY")?), field: Field::Env(Key::try_new("stripeKey")?), by: By::Secret, within: Box::new(Subject::Backend) },
         Refusal::Duplicate { subject: variable("portfolio", "SOURCE")?, by: nebts![Subject::Backend, owner("portfolio", "eventsApp")?] },
         Refusal::Duplicate { subject: variable("resize", zirbana_catalog::SOURCE_DATE_EPOCH)?, by: nebts![Subject::Backend, owner("resize", "epoch")?] },
-        Refusal::Unhonored { subject: owner("portfolio", "jobs")?, field: Field::Database, by: By::Databases },
+        Refusal::Unhonored { subject: Box::new(owner("portfolio", "jobs")?), field: Field::Database, by: By::Databases, within: Box::new(Subject::Backend) },
         Refusal::Unresolved { subject: owner("portfolio", "imports")?, names: owner("portfolio", "warehouse")?, within: Box::new(portfolio) },
         Refusal::Duplicate { subject: queue("uploads")?, by: nebts![owner("portfolio", "uploads")?, owner("resize", "inbox")?] },
         Refusal::Duplicate { subject: queue("thumbs")?, by: nebts![owner("resize", "thumbs")?, owner("tiler", "thumbs")?] },
-        Refusal::Unhonored { subject: queue("orders")?, field: Field::Name, by: By::Unreceived },
+        Refusal::Unhonored { subject: Box::new(queue("orders")?), field: Field::Name, by: By::Unreceived, within: Box::new(Subject::Backend) },
     ];
     assert_refusals(&text, checked, &want, "each rule broken once, in any order");
     Ok(())

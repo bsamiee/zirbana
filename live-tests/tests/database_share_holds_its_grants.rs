@@ -17,14 +17,14 @@ use secrecy::{ExposeSecret as _, SecretString};
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use sqlx::{Connection as _, PgConnection};
 use tokio::process::Command;
-use zirbana_catalog::{Machine, Member, machine, secrets};
-use zirbana_drivers::DriverError;
+use zirbana_catalog::{Extension, Machine, Member, Use, form};
 use zirbana_drivers::docker::{Docker, changed, daemon, observed, reached};
 use zirbana_drivers::share::postgres::read;
-use zirbana_drivers::share::{self, Steps};
+use zirbana_drivers::share::{self, Procedure, Steps};
+use zirbana_drivers::{Call, DriverError};
 use zirbana_executor::applied;
 use zirbana_planner::PlanError;
-use zirbana_planner::docker::{Project, network, part, planned, project, published};
+use zirbana_planner::docker::{Formed, Observed, Project, network, parts, planned, project, published};
 use zirbana_planner::share::{Bound, Step, Wanted};
 use zirbana_store::{Holds, Part, Record, StoreError, drawn, ported, shared, updated};
 use zirbana_types::{Category, Generated, Name, Owner, Refusal};
@@ -33,6 +33,8 @@ use zirbana_types::{Category, Generated, Name, Owner, Refusal};
 enum Unstarted {
     #[error("drivers failed: {0:?}")]
     Drivers(NEVec<DriverError>),
+    #[error("planning failed: {0:?}")]
+    Plans(NEVec<PlanError>),
     #[error("PostgreSQL planned steps of another member: {0:?}")]
     Member(Steps),
     #[error(transparent)]
@@ -57,6 +59,10 @@ impl From<NEVec<DriverError>> for Unstarted {
     fn from(value: NEVec<DriverError>) -> Self { Self::Drivers(value) }
 }
 
+impl From<NEVec<PlanError>> for Unstarted {
+    fn from(value: NEVec<PlanError>) -> Self { Self::Plans(value) }
+}
+
 async fn cleared(docker: &Docker, backend: &Name) -> Result<(), Unstarted> {
     fn gone<T>(call: Result<T, bollard::errors::Error>) -> Result<(), bollard::errors::Error> {
         match call {
@@ -64,13 +70,14 @@ async fn cleared(docker: &Docker, backend: &Name) -> Result<(), Unstarted> {
             Err(error) => Err(error),
         }
     }
-    let (held, networks, listed, volumes) = observed(docker, backend, NonZero::<usize>::MIN).await?;
+    let project = project(backend, &Name::try_new("local").map_err(io::Error::other)?);
+    let Observed { containers: held, networks, listed, volumes } = observed(docker, &project, NonZero::<usize>::MIN).await?;
     let forced = || Some(RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() });
     let named = held.iter().filter_map(|container| container.name.clone()).chain(listed.into_iter().flat_map(|listed| listed.names.into_iter().flatten()));
     for name in named {
         gone(docker.remove_container(name.trim_start_matches('/'), forced()).await)?;
     }
-    let project = network(&project(backend)).name;
+    let project = network(&project).name;
     for name in networks.iter().filter_map(|bridge| bridge.name.as_deref()).filter(|name| *name == project) {
         gone(docker.remove_network(name).await)?;
     }
@@ -104,20 +111,20 @@ fn address(held: &zirbana_store::Instance) -> Result<Address<'_>, Unstarted> {
 struct Share {
     owner: Owner,
     spelling: &'static str,
-    extensions: BTreeSet<String>,
+    extensions: BTreeSet<Extension>,
     folder: Option<BTreeMap<PathBuf, Vec<u8>>>,
-    replicas: u16,
+    replicas: usize,
 }
 
 const fn asked(share: &Share) -> Wanted<'_> {
-    Wanted { owner: &share.owner, spelling: share.spelling, extensions: &share.extensions, folder: share.folder.as_ref(), replicas: share.replicas, work: &[] }
+    Wanted { owner: &share.owner, spelling: share.spelling, extensions: &share.extensions, folder: share.folder.as_ref(), replicas: share.replicas, work: &[], lock: false }
 }
 
-async fn plan(instance: &Name, held: &zirbana_store::Instance, wanted: &[&Share]) -> Result<Vec<Step>, Unstarted> {
+async fn plan(case: &Started, instance: &Name, held: &zirbana_store::Instance, wanted: &[&Share]) -> Result<Vec<Step>, Unstarted> {
     let wanted = wanted.iter().map(|share| asked(share)).collect::<Vec<_>>();
-    match share::planned(Member::Postgres, instance, held, &wanted).await? {
+    match share::planned(&Procedure::Postgres, &case.docker, &case.project, instance, held, &wanted, NonZero::<usize>::MIN).await? {
         Steps::Databases(steps) => Ok(steps),
-        other @ (Steps::Users(_) | Steps::Buckets(_)) => Err(Unstarted::Member(other)),
+        other @ (Steps::Users(_) | Steps::Buckets(_) | Steps::Routers(_)) => Err(Unstarted::Member(other)),
     }
 }
 
@@ -136,38 +143,44 @@ fn code<T>(outcome: Result<T, sqlx::Error>) -> Result<Option<String>, sqlx::Erro
 
 struct Started {
     docker: Docker,
+    project: Project,
     backend: Name,
     record: Record,
     _store: tempfile::TempDir,
 }
 
-async fn begun(backend: &str, asks: &[(&'static str, Holds)]) -> Result<Started, Unstarted> {
-    const BOUND: NonZero<usize> = NonZero::new(2).unwrap();
+async fn local() -> Result<Docker, Unstarted> {
     let output = Command::new("docker").args(["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]).stderr(Stdio::inherit()).output().await?;
     let host = String::from_utf8(output.stdout).map_err(io::Error::other)?;
     let socket = host.trim_end().strip_prefix("unix://").ok_or_else(|| io::Error::other(format!("the current context names {host}, which is no Unix socket")))?;
-    let (docker, store) = (reached(Path::new(socket))?, tempfile::Builder::new().prefix("zirbana-trial-front-06-s7-").tempdir()?);
+    Ok(reached(Path::new(socket))?)
+}
+
+async fn begun(backend: &str, asks: &[(&'static str, Holds)]) -> Result<Started, Unstarted> {
+    const BOUND: NonZero<usize> = NonZero::new(2).unwrap();
+    let (docker, store) = (local().await?, tempfile::Builder::new().prefix("zirbana-trial-front-06-s7-").tempdir()?);
     let (backend, instance, (category, member)) = (Name::try_new(backend)?, Name::try_new("postgres")?, (Category::RelationalDatabase, Member::Postgres));
     cleared(&docker, &backend).await?;
-    let (held, networks, listed, volumes) = observed(&docker, &backend, BOUND).await?;
-    let (names, publishing) = (volumes.iter().map(|volume| volume.name.clone()).collect::<BTreeSet<_>>(), published(&held));
-    let read = secrets(category, member).ok_or_else(|| io::Error::other("the catalog gives PostgreSQL no machine form"))?;
+    let project = project(&backend, &Name::try_new("local").map_err(io::Error::other)?);
+    let seen = observed(&docker, &project, BOUND).await?;
+    let (names, publishing) = (seen.volumes.iter().map(|volume| volume.name.clone()).collect::<BTreeSet<_>>(), published(&seen.containers));
+    let stated = form(category, member).ok_or_else(|| io::Error::other("the catalog gives PostgreSQL no machine form"))?;
     let (owned, volume, asks) = (instance.clone(), format!("zirbana.{backend}.local.{instance}"), asks.to_vec());
-    let record = updated(store.path(), &backend, move |record| {
-        let drawn = drawn(record, &[Part { instance: owned.clone(), volume: &volume, secrets: read }], &names, UnwrapErr(SysRng)).map_err(StoreError::Lost)?;
+    let (record, ()) = updated(store.path(), &backend, move |record| {
+        let drawn = drawn(record, &[Part { instance: owned.clone(), volume: Some(volume.as_str()), secrets: stated.secrets() }], &names, UnwrapErr(SysRng)).map_err(StoreError::Lost)?;
         let secrets = drawn.instances.get(&owned).map(|drew| &drew.secrets).ok_or_else(|| io::Error::other("the store drew no record of the instance"))?;
-        let Machine { units } = machine(category, member, &owned, secrets).ok_or_else(|| io::Error::other("the store drew no secret the member reads"))?;
+        let Machine { units } = stated.machine(&owned, Use::Deployed, secrets).map_err(|missing| io::Error::other(format!("the store drew no secret the member reads: {missing:?}")))?;
         let ports = units.iter().map(|unit| (&owned, unit.port)).collect::<Vec<_>>();
         let asked = asks.iter().map(|(spelling, holds)| (*spelling, *holds));
-        Ok(shared(&ported(&drawn, ports, &publishing, &BTreeSet::new())?.0, &owned, asked, UnwrapErr(SysRng)))
+        Ok((shared(&ported(&drawn, ports, &publishing, &BTreeSet::new())?.0, &owned, asked, UnwrapErr(SysRng)), ()))
     })
     .await?;
     let kept = record.instances.get(&instance).ok_or_else(|| io::Error::other("the store kept no record of the instance"))?;
-    let formed = machine(category, member, &instance, &kept.secrets).ok_or_else(|| io::Error::other("the store kept no secret the member reads"))?;
-    let part = part(&Project { name: &project(&backend), session: &project(&backend) }, &instance, member, formed, &kept.ports, &[], &daemon(&docker).await?)?;
-    let steps = planned(&project(&backend), &[], slice::from_ref(&part), &held, &networks, &listed, &volumes)?;
+    let formed = stated.machine(&instance, Use::Deployed, &kept.secrets).map_err(|missing| io::Error::other(format!("the store kept no secret the member reads: {missing:?}")))?;
+    let part = parts(&project, vec![Formed { instance: instance.clone(), category: category, member, machine: formed, ports: &kept.ports }], &[], &daemon(&docker).await?)?.into_iter().next().ok_or_else(|| io::Error::other("`parts` gave no machine of the one part"))?;
+    let steps = planned(&project, &[], slice::from_ref(&part), &seen)?;
     Box::pin(applied(async |change| Box::pin(changed(&docker, change)).await, BOUND, steps)).await.map_err(Unstarted::Drivers)?;
-    Ok(Started { docker, backend, record, _store: store })
+    Ok(Started { docker, project, backend, record, _store: store })
 }
 
 fn owner(app: &str) -> Result<Owner, Refusal> { Ok(Owner::App { app: format!("app:{app}").parse()?, key: "db".parse()? }) }
@@ -184,7 +197,7 @@ async fn database_shares_hold_their_grants_and_a_second_plan_takes_nothing() -> 
         fs_err::tokio::write(sql.path().join(name), text).await?;
     }
     fs_err::tokio::write(sql.path().join("README.md"), "# not applied\n").await?;
-    let portfolio = Share { owner: owner("portfolio")?, spelling: "portfolio_db", extensions: BTreeSet::from(["vector".to_owned()]), folder: Some(read(sql.path()).await?), replicas: 2 };
+    let portfolio = Share { owner: owner("portfolio")?, spelling: "portfolio_db", extensions: BTreeSet::from([Extension::Vector]), folder: Some(read(sql.path()).await?), replicas: 2 };
     let shop = Share { owner: owner("shop")?, spelling: "shop_db", extensions: BTreeSet::new(), folder: None, replicas: 2 };
     let case = begun("zirbana-trial-front-06-s7-grants", &[("portfolio_db", Holds::Migrated), ("shop_db", Holds::Login)]).await?;
     let outcome = async {
@@ -196,13 +209,13 @@ async fn database_shares_hold_their_grants_and_a_second_plan_takes_nothing() -> 
         let stat = "CREATE TEMPORARY TABLE free (blocks bigint, size bigint); COPY free FROM PROGRAM 'stat --file-system --format=\"%a %S\" \"$PGDATA\"' WITH (DELIMITER ' ')";
         sqlx::raw_sql(stat).execute(&mut admin).await?;
         let free = sqlx::query_scalar::<_, i64>("SELECT blocks * size FROM free").fetch_one(&mut admin).await?.cast_unsigned();
-        let first = plan(&instance, held, &[&portfolio, &shop]).await?;
-        share::carried(&instance, held, &Steps::Databases(first.clone())).await?;
+        let first = plan(&case, &instance, held, &[&portfolio, &shop]).await?;
+        share::carried(&case.docker, &case.project, &instance, held, &Steps::Databases(first.clone())).await?;
         let limits = "SELECT rolname::text, rolconnlimit FROM pg_roles WHERE rolname IN ('portfolio_db', 'shop_db') ORDER BY rolname";
         let limits = sqlx::query_as::<_, (String, i32)>(limits).fetch_all(&mut admin).await?;
         let salted = "SELECT rolname::text, rolpassword FROM pg_authid WHERE rolname LIKE '%\\_db%' ORDER BY rolname";
         let before = sqlx::query_as::<_, (String, Option<String>)>(salted).fetch_all(&mut admin).await?;
-        let second = plan(&instance, held, &[&portfolio, &shop]).await?;
+        let second = plan(&case, &instance, held, &[&portfolio, &shop]).await?;
         let after = sqlx::query_as::<_, (String, Option<String>)>(salted).fetch_all(&mut admin).await?;
         let made = sqlx::query_as::<_, (String, Option<String>)>("SELECT pg_get_userbyid(datdba)::text, shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = 'portfolio_db'")
             .fetch_one(&mut admin)
@@ -233,15 +246,15 @@ async fn database_shares_hold_their_grants_and_a_second_plan_takes_nothing() -> 
         let mut own = login(address.pooler, "shop_db", &key("shop_db")?, "shop_db").await?;
         let owns = code(sqlx::raw_sql("CREATE TABLE mine (x int)").execute(&mut own).await)?;
         own.close().await?;
-        let retire = plan(&instance, held, &[&shop]).await?;
-        share::carried(&instance, held, &Steps::Databases(retire.clone())).await?;
+        let retire = plan(&case, &instance, held, &[&shop]).await?;
+        share::carried(&case.docker, &case.project, &instance, held, &Steps::Databases(retire.clone())).await?;
         let retired = code(login(address.pooler, "portfolio_db", &key("portfolio_db")?, "portfolio_db").await)?;
         let mut inside = login(address.server, "postgres", address.password.expose_secret(), "portfolio_db").await?;
         let kept = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM note").fetch_one(&mut inside).await?;
         sqlx::raw_sql("ALTER ROLE portfolio_db PASSWORD 'not the record''s'").execute(&mut inside).await?;
         inside.close().await?;
-        let back = plan(&instance, held, &[&portfolio, &shop]).await?;
-        share::carried(&instance, held, &Steps::Databases(back.clone())).await?;
+        let back = plan(&case, &instance, held, &[&portfolio, &shop]).await?;
+        share::carried(&case.docker, &case.project, &instance, held, &Steps::Databases(back.clone())).await?;
         let returned = code(login(address.pooler, "portfolio_db", &key("portfolio_db")?, "portfolio_db").await)?;
         let bounds = (free, limits, timed, limited);
         Ok::<_, Unstarted>((first, second, (before, after), made, (note, item, answer, creates), (foreign, owns), (retire, retired, kept, back, returned), bounds))
@@ -264,6 +277,7 @@ async fn database_shares_hold_their_grants_and_a_second_plan_takes_nothing() -> 
         | Step::Queue { database: _, row: _ }
         | Step::Use { database: _, role: _ }
         | Step::Send { database: _, role: _ }
+        | Step::Limits { file: _ }
         | Step::Apply { database: _, files: _, hash: _ } => None,
     });
     let temp = temp.unwrap_or_default();
@@ -283,7 +297,7 @@ async fn database_shares_hold_their_grants_and_a_second_plan_takes_nothing() -> 
         Step::CreateDatabase { name: "portfolio_db".to_owned(), owner: "portfolio_db_owner".to_owned() },
         Step::Grant { database: "portfolio_db".to_owned(), structured: true },
         bounded("portfolio_db", 10, temp),
-        Step::CreateExtension { database: "portfolio_db".to_owned(), name: "vector".to_owned() },
+        Step::CreateExtension { database: "portfolio_db".to_owned(), name: Extension::Vector },
         applied,
         Step::CreateDatabase { name: "shop_db".to_owned(), owner: "shop_db".to_owned() },
         Step::Grant { database: "shop_db".to_owned(), structured: false },
@@ -314,29 +328,31 @@ async fn database_shares_hold_their_grants_and_a_second_plan_takes_nothing() -> 
 #[expect(clippy::disallowed_methods, reason = "The case hands its part's address to a copy of itself run under the caller's `PG*` variables, which no argument of a test carries")]
 async fn a_failed_folder_leaves_its_database_fresh_and_no_variable_of_the_caller_reaches_a_session() -> Result<(), Box<dyn Error>> {
     const HANDED: &str = "ZIRBANA_TRIAL_FRONT_06_S7_RECORD";
+    const BACKEND: &str = "zirbana-trial-front-06-s7-folder";
     let half = (PathBuf::from("001.sql"), b"create table half (x int);\n".to_vec());
     let failing = BTreeMap::from([half.clone(), (PathBuf::from("002.sql"), b"select 1/0;\n".to_vec())]);
-    let blog = Share { owner: owner("blog")?, spelling: "blog_db", extensions: BTreeSet::from(["postgis".to_owned()]), folder: Some(failing), replicas: 1 };
+    let blog = Share { owner: owner("blog")?, spelling: "blog_db", extensions: BTreeSet::from([Extension::Postgis]), folder: Some(failing), replicas: 1 };
     let mended = Share { owner: blog.owner.clone(), spelling: blog.spelling, extensions: blog.extensions.clone(), folder: Some(BTreeMap::from([half])), replicas: blog.replicas };
     if let Some(handed) = env::var_os(HANDED) {
         let handed = handed.into_string().map_err(|text| io::Error::other(format!("a record of no UTF-8: {}", text.display())))?;
         let record = serde_path_to_error::deserialize::<_, zirbana_store::Instance>(&mut serde_json::Deserializer::from_str(&handed))?;
-        let seen = share::planned(Member::Postgres, &Name::try_new("postgres")?, &record, &[asked(&mended)]).await;
+        let (docker, local) = (local().await?, project(&Name::try_new(BACKEND)?, &Name::try_new("local")?));
+        let seen = share::planned(&Procedure::Postgres, &docker, &local, &Name::try_new("postgres")?, &record, &[asked(&mended)], NonZero::<usize>::MIN).await;
         match env::var_os("PGOPTIONS") {
             Some(_) => assert_matches!(&seen, Err(failures) if matches!(failures.split_first(), (DriverError::Options, [])), "`PGOPTIONS` refused, naming the variable"),
             None => assert_matches!(&seen, Ok(Steps::Databases([])), "`PGHOST` and the rest leave the part reached, and the mended share observed whole"),
         }
         return Ok(());
     }
-    let case = begun("zirbana-trial-front-06-s7-folder", &[("blog_db", Holds::Migrated)]).await?;
+    let case = begun(BACKEND, &[("blog_db", Holds::Migrated)]).await?;
     let outcome = async {
         let instance = Name::try_new("postgres")?;
         let held = case.record.instances.get(&instance).ok_or_else(|| io::Error::other("no record of the instance"))?;
         let (address, keys) = (address(held)?, passwords(held));
-        let broken = plan(&instance, held, &[&blog]).await?;
-        let failed = share::carried(&instance, held, &Steps::Databases(broken.clone())).await;
-        let mend = plan(&instance, held, &[&mended]).await?;
-        share::carried(&instance, held, &Steps::Databases(mend.clone())).await?;
+        let broken = plan(&case, &instance, held, &[&blog]).await?;
+        let failed = share::carried(&case.docker, &case.project, &instance, held, &Steps::Databases(broken.clone())).await;
+        let mend = plan(&case, &instance, held, &[&mended]).await?;
+        share::carried(&case.docker, &case.project, &instance, held, &Steps::Databases(mend.clone())).await?;
         let key = keys.get("blog_db").map(|text| text.expose_secret().to_owned()).ok_or_else(|| io::Error::other("no password of blog_db"))?;
         let mut runtime = login(address.pooler, "blog_db", &key, "blog_db").await?;
         let rows = code(sqlx::raw_sql("SELECT count(*) FROM half").execute(&mut runtime).await)?;
@@ -362,7 +378,7 @@ async fn a_failed_folder_leaves_its_database_fresh_and_no_variable_of_the_caller
     let fresh = vec![made("blog_db"), made("blog_db_owner"), Step::CreateDatabase { name: spelled.clone(), owner: migrator }, Step::Grant { database: spelled, structured: true }];
     assert_eq!(broken.get(..4), Some(fresh.as_slice()), "a fresh structured share");
     assert_matches!(broken.get(4), Some(Step::Bound { database, bound: Bound { connections: 6, temp: _ } }) if database == "blog_db", "its runtime role's bound");
-    assert_matches!(&failed, Err(failures) if matches!(failures.split_first(), (DriverError::Postgres { role, database, source: _ }, []) if role == "blog_db_owner" && database == "blog_db"), "the folder's transaction failed as its migrator");
+    assert_matches!(&failed, Err(failures) if matches!(failures.split_first(), (DriverError::Postgres { call: Call::Postgres { role, database }, source: _ }, []) if role == "blog_db_owner" && database == "blog_db"), "the folder's transaction failed as its migrator");
     assert_matches!(&mend, [Step::Apply { database, files, hash: _ }] if database == "blog_db" && files.len() == 1, "a failed folder's database takes its folder as fresh");
     assert_eq!((rows, runs), (None, vec![true, true]), "the mended folder's table reaches its runtime role, and the caller's `PG` variables leave the part reached");
     Ok(())
