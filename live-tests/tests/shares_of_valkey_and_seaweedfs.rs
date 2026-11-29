@@ -132,7 +132,10 @@ impl Case<'_> {
         .await?;
         let kept = record.instances.get(instance).cloned().ok_or_else(|| io::Error::other("the store kept no record of the instance"))?;
         let formed = stated.machine(instance, Use::Deployed, &kept.secrets).map_err(|missing| io::Error::other(format!("the store kept no secret the member reads: {missing:?}")))?;
-        let part = parts(&project, vec![Formed { instance: instance.clone(), category: *category, member, machine: formed, ports: &kept.ports }], &[], &daemon(docker).await?)?.into_iter().next().ok_or_else(|| io::Error::other("`parts` gave no machine of the one part"))?;
+        let part = parts(&project, vec![Formed { instance: instance.clone(), category: *category, member, machine: formed, ports: &kept.ports }], &[], &daemon(docker).await?)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| io::Error::other("`parts` gave no machine of the one part"))?;
         let steps = zirbana_planner::docker::planned(&project, &[], slice::from_ref(&part), &seen)?;
         Box::pin(applied(async |change| Box::pin(changed(docker, change)).await, BOUND, steps)).await?;
         Ok(kept)
@@ -364,7 +367,12 @@ async fn bucket_shares_reach_their_own_bucket_alone_are_retired_and_enabled_agai
     swept?;
     let shares = ["portfolio-files", "shop-files"].map(str::to_owned);
     let made = shares.iter().flat_map(|share| {
-        [Action::CreateBucket { bucket: share.clone() }, Action::CreateUser { user: share.clone() }, Action::CreateAccessKey { user: share.clone() }, Action::PutUserPolicy { user: share.clone(), policy: zirbana_planner::share::policy(share, false) }]
+        [
+            Action::CreateBucket { bucket: share.clone() },
+            Action::CreateUser { user: share.clone() },
+            Action::CreateAccessKey { user: share.clone() },
+            Action::PutUserPolicy { user: share.clone(), policy: zirbana_planner::share::policy(share, false) },
+        ]
     });
     assert_eq!(unsigned, StatusCode::FORBIDDEN, "an unsigned request is refused");
     assert_eq!((first, second), (Steps::Buckets(made.collect()), Steps::Buckets(Vec::new())), "each bucket before its identity, then nothing");

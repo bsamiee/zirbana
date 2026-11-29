@@ -228,12 +228,8 @@ async fn on_a_stand_in_one_path_brings_a_bare_machine_to_its_baseline_and_its_da
     printed(&machine, &format!("sudo -n install -D -m 0755 /dev/null {} && sudo -n install -D -m 0600 /dev/null {}", stale.display(), orphan.display())).await?;
     printed(&machine, &format!("sudo -n systemctl start {timer}.service")).await?;
     assert_eq!(printed(&machine, &format!("systemctl show --property=Result --value {timer}.service")).await?, "success", "the sweep exits 0");
-    let left = format!(
-        "for file in {} {} {}; do test -e \"$file\" && echo held || echo absent; done",
-        stale.display(),
-        orphan.display(),
-        kept(Home::System, Own::Engine { version: VERSION }).display()
-    );
+    let left =
+        format!("for file in {} {} {}; do test -e \"$file\" && echo held || echo absent; done", stale.display(), orphan.display(), kept(Home::System, Own::Engine { version: VERSION }).display());
     assert_eq!(printed(&machine, &left).await?.lines().collect::<Vec<_>>(), ["absent", "absent", "held"], "what no unit names goes, the copy the timer runs stays");
     logged("the system timer's sweep ran")?;
 

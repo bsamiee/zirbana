@@ -177,7 +177,10 @@ async fn begun(backend: &str, asks: &[(&'static str, Holds)]) -> Result<Started,
     .await?;
     let kept = record.instances.get(&instance).ok_or_else(|| io::Error::other("the store kept no record of the instance"))?;
     let formed = stated.machine(&instance, Use::Deployed, &kept.secrets).map_err(|missing| io::Error::other(format!("the store kept no secret the member reads: {missing:?}")))?;
-    let part = parts(&project, vec![Formed { instance: instance.clone(), category: category, member, machine: formed, ports: &kept.ports }], &[], &daemon(&docker).await?)?.into_iter().next().ok_or_else(|| io::Error::other("`parts` gave no machine of the one part"))?;
+    let part = parts(&project, vec![Formed { instance: instance.clone(), category, member, machine: formed, ports: &kept.ports }], &[], &daemon(&docker).await?)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| io::Error::other("`parts` gave no machine of the one part"))?;
     let steps = planned(&project, &[], slice::from_ref(&part), &seen)?;
     Box::pin(applied(async |change| Box::pin(changed(&docker, change)).await, BOUND, steps)).await.map_err(Unstarted::Drivers)?;
     Ok(Started { docker, project, backend, record, _store: store })

@@ -231,7 +231,8 @@ fn builder_takes_its_positional_fields_in_order_and_every_other_field_as_an_opti
             },
         },
     });
-    let headed = written(runner.generate, &description).map_err(Unran::Generated)?
+    let headed = written(runner.generate, &description)
+        .map_err(Unran::Generated)?
         .into_iter()
         .map(|(path, source)| (path, source.lines().next().is_some_and(|first| first.starts_with(comment) && first.contains("`cargo xtask write`"))))
         .collect::<Vec<_>>();
