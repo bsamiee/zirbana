@@ -106,8 +106,9 @@ Sizes: S is one agent under an hour, M one sitting, L a long sitting over a whol
 |  [42]   | X1      | STANDARD registers each generated output with source, generator, command, and staleness check     | `cd9b777`            |
 |  [43]   | DS8     | DESIGN fix pass: every review finding ruled on and fixed at its cause, each missing section       | `f2ab7bf`            |
 |  [44]   | H3      | Part: Rasm's lint library at its newest pushed commit                                             | `1cf3e1a`            |
-|  [45]   | C1      | Part: destination map of each crate file, the decisions the docs left open, C2's move order       | `9fd773b`            |
+|  [45]   | C1      | Destination map of each crate file, the decisions the docs left open, C2's move order             | `9fd773b`            |
 |  [46]   | X4      | Part: PostgreSQL 19 member images published on amd64 and arm64                                    | PR #1                |
+|  [47]   | C2      | Part: 15 checkpoint moves to ARCHITECTURE's crate tree, each crate reviewed behind its move       | `548d6c1`-`d5f8710`  |
 
 ### [02.3]-[REMAINING]
 
@@ -117,15 +118,15 @@ Open tasks by stage:
 | :-----: | :---------------- | :------------ | :-------: |
 |  [01]   | Stages A, H       | None          |     1     |
 |  [02]   | Stages R, B       | DS9           |     1     |
-|  [03]   | Stages X, C, T    | X4, X5b, C1   |     5     |
+|  [03]   | Stages X, C, T    | X4, X5b, C2   |     4     |
 |  [04]   | Stages D, V, W, P | W1, W2        |    23     |
 |  [05]   | Stage F           | None          |    78     |
 |  [06]   | Stage Z           | None          |     3     |
-|  [07]   | Total             | 6 (45 landed) |    111    |
+|  [07]   | Total             | 6 (47 landed) |    110    |
 
 Critical path to the end of stage D, every existing crate rebuilt to ARCHITECTURE's tree and the gate green, in size units (S 1, M 2, L 3):
-- C1, C2, T1, D01, D02, D04, D17, D18, D19, closing at 24 units, D16 waiting on V1 and D07 with 4 units to spare
-- Now: C1's fixes and review beside H3 and the running DS9, X4, X5b, W1, and W2, then B4 after DS9
+- C2, T1, D01, D02, D04, D17, D18, D19, closing at 23 units, D16 waiting on V1 and D07 with 4 units to spare
+- Now: C2's open scope beside H3 and the running DS9, X4, X5b, W1, and W2, then B4 after DS9
 - After C2: T1 and V1
 - After T1: D01 and W1's open scope, then W2's
 - After D01: D02, D03, D05, D12; after D05: D07, D09, D14; after D09: D10, D11, D13, D15
@@ -133,7 +134,7 @@ Critical path to the end of stage D, every existing crate rebuilt to ARCHITECTUR
 - After D17: D18 and X2; after D18: D19, P1, P2, X3b, then T3
 
 Critical path to Z3:
-- Stage D's path, then F01, F30, F95a, F52a, F61, F62a or F62c, Z1, Z2, Z3, closing at 45 units
+- Stage D's path, then F01, F30, F95a, F52a, F61, F62a or F62c, Z1, Z2, Z3, closing at 44 units
 - F01 waits on F10 (D13, D14), and F95a on F70 after W2, each with time to spare
 - Beside it: F10, F11a to F11e, F111, F23a, F23b, F03, F12a, F12b, F13, F15, F16, F20, F25, F26, F27
 - Also: F32, then F14, F90a, F36, F18, F34a, F34b, F34c, F31, F38, F39; F40, F42, F43; F50, F51, F52b, F52c, F102
@@ -141,7 +142,7 @@ Critical path to Z3:
 
 ### [02.4]-[GRAPH]
 
-Ready now: H3. Running: C1, DS9, X4, X5b, W1, W2. Each later task starts when its prerequisites close:
+Ready now: H3. Running: C2, DS9, X4, X5b, W1, W2. Each later task starts when its prerequisites close:
 
 ```mermaid
 flowchart LR
@@ -149,10 +150,10 @@ flowchart LR
     H3
   end
   subgraph RUN[running]
-    C1; DS9; X4; X5b; W1; W2
+    C2; DS9; X4; X5b; W1; W2
   end
   DS9 --> B4
-  C1 --> C2 --> T1
+  C2 --> T1
   C2 --> V1
   C2 & T1 --> W1 --> W2
   C2 & T1 --> D01
@@ -282,16 +283,15 @@ flowchart LR
 
 ### [02.7]-[STAGE_X_C_T]
 
-| [INDEX] | [ID] | [TASK]                                               | [AFTER]          | [REVIEW]     | [SIZE] | [MARK]  | [CLOSES] |
-| :-----: | :--- | :--------------------------------------------------- | :--------------- | :----------- | :----: | :------ | :------- |
-|  [01]   | X2   | `xtask` rebuild                                      | C2, D16, D17     | Pair         |   M    | Planned | F, P     |
-|  [02]   | X3b  | Fixture definitions and material                     | X2, D04, D18     | Pair         |   M    | Planned | F, P     |
-|  [03]   | X4   | PostgreSQL 19 member image on amd64 and arm64        | None             | Conductor    |   M    | Running | F        |
-|  [04]   | X5b  | Gate green on `main` and the release's outward steps | None             | Pair         |   M    | Running |          |
-|  [05]   | C1   | Destination map                                      | None             | Pair (names) |   S    | Running | F        |
-|  [06]   | C2   | Move                                                 | C1               | Pair         |   L    | Planned | F, P     |
-|  [07]   | T1   | Support crates                                       | C2               | Pair         |   M    | Planned | F, P     |
-|  [08]   | T3   | Cross-language contract suite                        | P1, P2, X3b, D19 | Pair         |   M    | Planned | F        |
+| [INDEX] | [ID] | [TASK]                                               | [AFTER]          | [REVIEW]  | [SIZE] | [MARK]  | [CLOSES] |
+| :-----: | :--- | :--------------------------------------------------- | :--------------- | :-------- | :----: | :------ | :------- |
+|  [01]   | X2   | `xtask` rebuild                                      | C2, D16, D17     | Pair      |   M    | Planned | F, P     |
+|  [02]   | X3b  | Fixture definitions and material                     | X2, D04, D18     | Pair      |   M    | Planned | F, P     |
+|  [03]   | X4   | PostgreSQL 19 member image on amd64 and arm64        | None             | Conductor |   M    | Running | F        |
+|  [04]   | X5b  | Gate green on `main` and the release's outward steps | None             | Pair      |   M    | Running |          |
+|  [05]   | C2   | Move                                                 | None             | Pair      |   L    | Running | F, P     |
+|  [06]   | T1   | Support crates                                       | C2               | Pair      |   M    | Planned | F, P     |
+|  [07]   | T3   | Cross-language contract suite                        | P1, P2, X3b, D19 | Pair      |   M    | Planned | F        |
 
 - X2: description bound in process, `zirbana.schema.json` from the derive, an orphan walk over every X1 output, `write` of every version
   - Bump finds pins by symbol with `PLATFORMS` derived and `linux.Dockerfile`'s pins from `.config/mise.toml`, and runs `vendors`' `bump`
@@ -312,16 +312,8 @@ flowchart LR
   - Also PgBouncer reading its `limits.ini`, which `queue_share_sends_once` finds refused, and `v: true` on pooler removal
   - Also `Step::Limits` read in the share cases' step counts
   - Done: `actionlint` and `zizmor` pass, and a push to `main` runs the gate green
-- C1: every crate file's old and new path under ARCHITECTURE's tree from `path-dispositions.md` C2, each crate's concern and edges
-  - Map, its decisions, and C2's move order: `docs/research/destination-map.md`, read by each crate task for its cases and deleted by Z1
-  - Open: both reviews' findings, under their fix now, then an Antigravity review of the revised map
-  - Done: each file of `fd -t f . crates` appears once, and a planned-edge walk holds no cycle and no pure crate reaching an I/O client
-- C2: `git mv` per `destination-map.md` in its 15 checkpoint steps, each passing `cargo check --workspace --all-targets`, with no `src/`, `[lib] path = "lib.rs"`, `test`, `doctest`, `bench` off, one description per manifest
-  - Every path-dependent file follows, with mechanical import rewrites and error splits alone, and no folder for an unbuilt crate
-  - `tests/src/docker.rs` becomes `body`, as its name takes the `docker` need word and `hosted-mac` drops its 81 cases
-  - One `hashbrown` and one `foldhash` in the graph
+- C2: its 15 moves landed with no `src/` and each crate reviewed, and one `hashbrown` and one `foldhash` in the graph stay open
   - Done: `cargo check --workspace --all-targets` and `cargo deny check` are green, `mise run gate` fails no step it passed before
-  - Also `fd -t d '^src$' crates xtask` is empty
 - T1: `tests/support/testing` as `zirbana-testing`, stable and free of engine crates
   - One error type for the 23 and 20 per-file enums, homes, the run label and reaper, one bounded wait, one prerequisite check
   - `tests/support/engine` as `zirbana-testing-engine`: the engine through Cargo's artifact edge, one Docker reach, the Lima and Incus stand-ins
@@ -432,7 +424,7 @@ flowchart LR
   - `gate:dylint` takes `--exclude 'zirbana-*-client'` once a client exists
   - Runtime at the `reqwest` owner (one retry owner per operation, `Retry-After`, pagination, `governor`), per-vendor auth, scheduled fetch
   - Operation selection read from `matrix.toml`; done when `cargo xtask check` regenerates every client equal, both musl targets build, a pin regenerates
-- W1 and W2: the worker fix pass runs now, ahead of C2 and T1, and the lines below wait on them
+- W1 and W2: the worker fix pass runs now, ahead of T1, and the lines below wait on it
 - W1: the worker suite at `tests/background-work/worker`, its PostgreSQL cases under `postgres::docker`, `publish = true`
   - Stable gate rows run `-p zirbana-worker-tests`
   - Schema version checked per connection, messages in the description generated per language, the rows findings W1 holds
@@ -748,6 +740,7 @@ Each line is a kept case under its need module, or a fact a read or trial settle
 |  [03]   | Z3   | Closeout                      | Z2                                 | Owner     |   S    | Planned |          |
 
 - Z1: `tests/src`, `tests/Cargo.toml`, `live-tests/`, and `here::` are gone, every kept case in its crate's suite
+  - `docs/research/destination-map.md`, which each crate task reads for its cases, leaves with them
   - Done: a fresh `git clone` passes `mise run gate` with `cargo shear`, the JVM, and both musl links, and each profile passes
   - `docker ps -a --filter label=zirbana.run` is empty after them, and `git status --ignored -s` shows only ignore-rule output
 - Z2: docs against code, declaration and reconciliation crates, compute and hosts and background work, interface and packages, tests
