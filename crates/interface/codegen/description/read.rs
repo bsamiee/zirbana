@@ -8,7 +8,7 @@ use serde_json::Value;
 use validated::Validated;
 use zirbana_document::{Role, grouped};
 
-use super::{Attach, Builder, Description, Kind, Made, Module, ParameterKind, Tag, identifier, naming, placing, said, uncalled, words};
+use super::{Attach, Builder, Description, Keyed, Kind, Made, Module, Naming, ParameterKind, RecordField, Tag, identifier, naming, placing, said, uncalled, words};
 use crate::python::types::spoken;
 use crate::schema::{Field, Fields, Node, Root, Shape};
 use crate::{BuilderFault, CodegenError, FieldFault, KindFault, NameFault};
@@ -156,19 +156,18 @@ impl<'description> Description<'description> {
         }
 
         fn rows<'description>(builders: &[(Module<'description>, Builder<'description>)]) -> Validated<BTreeMap<&'description str, &'description str>, CodegenError> {
-            let rows = builders.iter().flat_map(|(_, builder)| builder.attached.iter().map(move |(field, attach)| (builder.name, *field, attach)));
+            let rows = builders.iter().flat_map(|(_, builder)| builder.attached.iter().map(move |attach| (builder.name, attach)));
             let rows = rows.collect::<Vec<_>>();
-            let first = rows.iter().rev().map(|(_, _, attach)| (attach.shape, attach.row)).collect::<BTreeMap<_, _>>();
-            let refused = rows.iter().filter(|(_, _, attach)| first.get(attach.shape).is_some_and(|row| *row != attach.row));
-            let refused = refused.map(|(builder, field, _)| (*builder, *field));
-            let refused = refused.map(|(builder, field)| CodegenError::Field { builder: builder.to_owned(), field: field.to_owned(), fault: FieldFault::Unattached });
+            let first = rows.iter().rev().map(|(_, attach)| (attach.shape, attach.row)).collect::<BTreeMap<_, _>>();
+            let refused = rows.iter().filter(|(_, attach)| first.get(attach.shape).is_some_and(|row| *row != attach.row));
+            let refused = refused.map(|(builder, attach)| CodegenError::Field { builder: (*builder).to_owned(), field: attach.field.to_owned(), fault: FieldFault::Unattached });
             refused.map(Err).collect::<Validated<Vec<()>, _>>().map(|_| first)
         }
 
         fn unreached(read: &Description<'_>) -> impl Iterator<Item = CodegenError> {
             let builders = read.modules.values().flatten();
             let fields = builders.flat_map(|builder| iter::repeat(builder.name).zip(placing(&builder.made)));
-            let fields = fields.map(|(builder, (field, placed, _))| (builder, *field, &placed.node));
+            let fields = fields.map(|(builder, entry)| (builder, entry.key, &entry.field.node));
             let nodes = fields.flat_map(|(builder, field, node)| {
                 let item = match &node.shape {
                     Shape::List { item, non_empty: _ } => Some(&**item),
@@ -318,14 +317,14 @@ fn build<'shape, 'description>(scope: Scope<'shape, 'description>, candidate: &C
         }
     }
 
-    fn unordered<'description>(fields: &[(&'description str, Field<'description>, ParameterKind<'description>)]) -> Option<&'description str> {
-        let mut later = fields.iter().skip_while(|(_, placed, place)| !matches!(place, ParameterKind::Argument) || placed.required).skip(1);
-        let found = later.find(|(_, placed, place)| match place {
+    fn unordered<'description>(fields: &[RecordField<'description>]) -> Option<&'description str> {
+        let mut later = fields.iter().skip_while(|entry| !matches!(entry.kind, ParameterKind::Argument) || entry.field.required).skip(1);
+        let found = later.find(|entry| match entry.kind {
             ParameterKind::Name { word: _, part: _ } => true,
-            ParameterKind::Argument | ParameterKind::Option => placed.required,
+            ParameterKind::Argument | ParameterKind::Option => entry.field.required,
             ParameterKind::Kernel(_) => false,
         });
-        found.map(|(field, _, _)| *field)
+        found.map(|entry| entry.key)
     }
 
     fn marks<'shape, 'description>(
@@ -395,11 +394,12 @@ fn build<'shape, 'description>(scope: Scope<'shape, 'description>, candidate: &C
         made: &Made<'description>,
         identity: Option<&'description str>,
         mark: &Mark<'_, 'description>,
-    ) -> Option<Result<(&'description str, Attach<'description>), CodegenError>> {
+    ) -> Option<Result<Attach<'description>, CodegenError>> {
         fn attachment<'description>(
             scope: Scope<'_, 'description>,
             made: &Made<'description>,
             identity: Option<&'description str>,
+            attached: &'description str,
             map: &Node<'description>,
             reference: &'description str,
         ) -> Option<Attach<'description>> {
@@ -409,15 +409,15 @@ fn build<'shape, 'description>(scope: Scope<'shape, 'description>, candidate: &C
             let owning = |entry: &Field<'_>| matches!(&entry.node.shape, Shape::Named { name: kind, required: _ } if Some(*kind) == identity);
             let own = held.iter().find_map(|(key, field)| owning(field).then_some(*key))?;
             let named = held.iter().find_map(|(key, field)| matches!(&field.node.shape, Shape::String if *key != own).then_some(*key))?;
-            (held.len() == 2).then_some(Attach { shape: reference, row, identity: own, name: named })
+            (held.len() == 2).then_some(Attach { field: attached, shape: reference, row, identity: own, name: named })
         }
 
         let (Some(Role::Attach(reference)), true) = (&mark.node.role, mark.crossed.is_empty()) else { return None };
         let kept = record.get(mark.field).is_some_and(|held| held.required || spoken(mark.field));
         let alone = mark.path.as_deref() == Some(&[Some(mark.field)]) && kept;
-        let attach = alone.then(|| attachment(scope, made, identity, mark.node, reference)).flatten();
+        let attach = alone.then(|| attachment(scope, made, identity, mark.field, mark.node, reference)).flatten();
         let unattached = || CodegenError::Field { builder: builder.to_owned(), field: mark.field.to_owned(), fault: FieldFault::Unattached };
-        Some(attach.map(|attach| (mark.field, attach)).ok_or_else(unattached))
+        Some(attach.ok_or_else(unattached))
     }
 
     let &Candidate { module: _, shape, node, union, name, positional, root } = candidate;
@@ -446,7 +446,9 @@ fn build<'shape, 'description>(scope: Scope<'shape, 'description>, candidate: &C
         None => Err(refused(wanted, FieldFault::Absent)),
     });
     let options = record.iter().filter(|(field, _)| !positional.contains(field)).map(|entry| Ok((false, entry)));
-    let placing = |(argument, (field, placed)): (bool, (&&'description str, &Field<'description>))| place(scope, name, argument, field, placed).map(|place| (*field, placed.clone(), place));
+    let placing = |(argument, (field, placed)): (bool, (&&'description str, &Field<'description>))| {
+        place(scope, name, argument, field, placed).map(|kind| RecordField { key: field, field: placed.clone(), kind })
+    };
     let fields = iter::chain(arguments, options).map(|entry| entry.and_then(placing)).collect::<Validated<Vec<_>, _>>().ok()?;
     let unworded = match &tag {
         Some(Tag { key: _, word: Some(_) }) => (!worded(scope, &fields)).then(|| unbuilt(BuilderFault::Word)),
@@ -454,8 +456,8 @@ fn build<'shape, 'description>(scope: Scope<'shape, 'description>, candidate: &C
     };
     let unordered = unordered(&fields).map(|field| refused(field, FieldFault::Order));
     let made = Made::Record { tag, fields };
-    let identity = naming(&made).and_then(|(_, placed, _, _)| {
-        let Shape::Named { name: identity, required: _ } = &placed.node.shape else { return None };
+    let identity = naming(&made).and_then(|naming| {
+        let Shape::Named { name: identity, required: _ } = &naming.entry.field.node.shape else { return None };
         Some(*identity)
     });
     let walk = || Walk { within: owner.unwrap_or(shape), path: Some(Vec::new()), crossed: Vec::new(), named: iter::chain([shape], owner).collect() };
@@ -466,7 +468,7 @@ fn build<'shape, 'description>(scope: Scope<'shape, 'description>, candidate: &C
     let near = near.map(|mark| (mark.field, mark.place)).collect();
     let served = keyed.iter().map(|(entry, _, _)| *entry).collect();
     let runs = grouped::<_, _, Vec<_>>(keyed.into_iter().map(|(entry, above, steps)| ((above, entry.by), [steps])));
-    let runs = runs.into_iter().map(|((above, by), paths)| (above, by, paths)).collect();
+    let runs = runs.into_iter().map(|((field, by), paths)| Keyed { field, by, paths }).collect();
     let checked = iter::chain(unworded, unordered).map(Err).collect::<Validated<Vec<()>, _>>();
     let checked = checked.map2(attaching.collect(), |_, attached: Vec<_>| attached);
     let attached = checked.ok()?;
@@ -481,9 +483,9 @@ fn identify<'description>(
 ) -> Validated<BTreeMap<&'description str, Kind<'description>>, CodegenError> {
     const IDENTITY: &str = "id";
     let makers = builders.iter().filter_map(|(_, builder)| {
-        let (field, _, word, _) = naming(&builder.made)?;
+        let Naming { entry, word, part: _ } = naming(&builder.made)?;
         let read = match &builder.made {
-            Made::Record { tag: None, fields: _ } => field == IDENTITY,
+            Made::Record { tag: None, fields: _ } => entry.key == IDENTITY,
             Made::Word(_) | Made::Record { tag: Some(_), fields: _ } => false,
         };
         Some((word, (builder.shape, read)))
@@ -636,7 +638,7 @@ fn strict(word: &str) -> bool {
         )
 }
 
-fn worded(scope: Scope<'_, '_>, fields: &[(&str, Field<'_>, ParameterKind<'_>)]) -> bool {
+fn worded(scope: Scope<'_, '_>, fields: &[RecordField<'_>]) -> bool {
     fn plain(scope: Scope<'_, '_>, node: &Node<'_>) -> bool {
         match &node.shape {
             Shape::String | Shape::Integer | Shape::Boolean | Shape::Word(_) => true,
@@ -646,11 +648,11 @@ fn worded(scope: Scope<'_, '_>, fields: &[(&str, Field<'_>, ParameterKind<'_>)])
         }
     }
     match fields {
-        [(_, argument, ParameterKind::Argument), options @ ..] => {
-            let optional = options.iter().all(|(_, option, place)| matches!(place, ParameterKind::Option) && !option.required);
+        [RecordField { key: _, field: argument, kind: ParameterKind::Argument }, options @ ..] => {
+            let optional = options.iter().all(|option| matches!(option.kind, ParameterKind::Option) && !option.field.required);
             plain(scope, &argument.node) && (options.is_empty() || !argument.required) && optional
         }
-        [] | [(_, _, ParameterKind::Name { word: _, part: _ } | ParameterKind::Option | ParameterKind::Kernel(_)), ..] => false,
+        [] | [RecordField { key: _, field: _, kind: ParameterKind::Name { word: _, part: _ } | ParameterKind::Option | ParameterKind::Kernel(_) }, ..] => false,
     }
 }
 

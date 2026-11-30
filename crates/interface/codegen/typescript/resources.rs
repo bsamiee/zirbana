@@ -7,7 +7,7 @@ use genco::tokens::quoted;
 use heck::AsLowerCamelCase;
 use zirbana_document::{App, Category, Interface, Member, Property, given, interface, secret};
 
-use crate::property::{PropertyType, form, header, malformed, reads, record, request, settings, unread, unset};
+use crate::property::{PropertyType, SettingBinding, form, header, malformed, reads, record, request, settings, unread, unset};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -139,7 +139,7 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
         (key.as_ref(), record(need.category, need.client_type), held, request(need))
     });
     let needs = needs.collect::<Vec<_>>();
-    let settings = settings(app).map(|(key, variable, hidden)| Field { name: key.to_string(), typed: quote!(string), read: quote!(text($(quoted(variable.to_string())))), hidden });
+    let settings = settings(app).map(|SettingBinding { key, variable, hidden }| Field { name: key.to_string(), typed: quote!(string), read: quote!(text($(quoted(variable.to_string())))), hidden });
     let settings = settings.collect::<Vec<_>>();
     let hidden = needs.iter().flat_map(|(_, _, fields, _)| fields).chain(&settings).any(|field| field.hidden);
     let records = needs.iter().map(|(_, interface, fields, _)| (interface, fields)).collect::<BTreeMap<_, _>>();

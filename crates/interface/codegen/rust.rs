@@ -7,7 +7,7 @@ use genco::tokens::quoted;
 use heck::{AsShoutySnakeCase, AsSnakeCase, AsUpperCamelCase};
 use zirbana_document::{App, Category, Need, given};
 
-use crate::property::{PropertyBinding, PropertyType, form, header, malformed, record, records, request, settings, unread, unset, valued};
+use crate::property::{PropertyBinding, PropertyType, SettingBinding, form, header, malformed, record, records, request, settings, unread, unset, valued};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -132,7 +132,7 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
             ((held, Reading { name: field, read }), fixture)
         })
         .unzip();
-    let set = settings(app).map(|(key, variable, hidden)| {
+    let set = settings(app).map(|SettingBinding { key, variable, hidden }| {
         let field = AsSnakeCase(key.as_ref()).to_string();
         let held = Field { doc: format!("/// Setting `{key}`, read from `{variable}`."), name: field.clone(), typed: quote!(String), built: quote!($(&field)?), hidden };
         (held, Reading { name: field, read: quote!(read.text($(quoted(variable.to_string())))) })

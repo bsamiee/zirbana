@@ -56,6 +56,12 @@ pub(crate) struct PropertyBinding<'app> {
     pub(crate) hidden: bool,
 }
 
+pub(crate) struct SettingBinding<'app> {
+    pub(crate) key: &'app Key,
+    pub(crate) variable: VariableName,
+    pub(crate) hidden: bool,
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn valued<'need>(need: &'need Need<'_>) -> impl Iterator<Item = PropertyBinding<'need>> {
@@ -67,7 +73,9 @@ pub(crate) fn reads(app: &App, needs: &[(&Key, Need<'_>)]) -> BTreeSet<PropertyT
     needed.chain(app.settings.values().map(|_| PropertyType::Text)).collect()
 }
 
-pub(crate) fn settings(app: &App) -> impl Iterator<Item = (&Key, VariableName, bool)> { app.settings.iter().map(|(key, setting)| (key, VariableName::from(key), matches!(setting, Setting::Secret))) }
+pub(crate) fn settings(app: &App) -> impl Iterator<Item = SettingBinding<'_>> {
+    app.settings.iter().map(|(key, setting)| SettingBinding { key, variable: VariableName::from(key), hidden: matches!(setting, Setting::Secret) })
+}
 
 #[expect(clippy::expect_used, reason = "A request holds text, numbers, words, and UTF-8 folders alone, each of which JSON writes")]
 pub(crate) fn request(need: &Need<'_>) -> String { serde_json::to_string(&*need.request).expect("a request in its document form") }

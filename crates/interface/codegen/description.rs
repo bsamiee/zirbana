@@ -72,7 +72,21 @@ pub(crate) enum ParameterKind<'description> {
 #[derive(Debug)]
 pub(crate) enum Made<'description> {
     Word(&'description str),
-    Record { tag: Option<Tag<'description>>, fields: Vec<(&'description str, Field<'description>, ParameterKind<'description>)> },
+    Record { tag: Option<Tag<'description>>, fields: Vec<RecordField<'description>> },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RecordField<'description> {
+    pub(crate) key: &'description str,
+    pub(crate) field: Field<'description>,
+    pub(crate) kind: ParameterKind<'description>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Naming<'made, 'description> {
+    pub(crate) entry: &'made RecordField<'description>,
+    pub(crate) word: &'description str,
+    pub(crate) part: &'description str,
 }
 
 #[derive(Debug)]
@@ -89,8 +103,15 @@ pub(crate) struct Builder<'description> {
     pub(crate) root: bool,
     pub(crate) form: Option<Node<'description>>,
     pub(crate) made: Made<'description>,
-    pub(crate) keyed: Vec<(&'description str, &'description str, Vec<Vec<Option<&'description str>>>)>,
-    pub(crate) attached: Vec<(&'description str, Attach<'description>)>,
+    pub(crate) keyed: Vec<Keyed<'description>>,
+    pub(crate) attached: Vec<Attach<'description>>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Keyed<'description> {
+    pub(crate) field: &'description str,
+    pub(crate) by: &'description str,
+    pub(crate) paths: Vec<Vec<Option<&'description str>>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -102,6 +123,7 @@ pub(crate) struct Uncalled<'read, 'description> {
 
 #[derive(Debug)]
 pub(crate) struct Attach<'description> {
+    pub(crate) field: &'description str,
     pub(crate) shape: &'description str,
     pub(crate) row: &'description str,
     pub(crate) identity: &'description str,
@@ -243,22 +265,22 @@ pub(crate) fn uncalled<'read, 'description>(read: &'read Description<'descriptio
 
 pub(crate) fn identifier(name: &str) -> bool { !name.is_empty() && name.bytes().enumerate().all(|position| matches!(position, (_, b'_' | b'$' | b'a'..=b'z' | b'A'..=b'Z') | (1.., b'0'..=b'9'))) }
 
-pub(crate) fn placing<'made, 'description>(made: &'made Made<'description>) -> &'made [(&'description str, Field<'description>, ParameterKind<'description>)] {
+pub(crate) fn placing<'made, 'description>(made: &'made Made<'description>) -> &'made [RecordField<'description>] {
     match made {
         Made::Word(_) => &[],
         Made::Record { tag: _, fields } => fields,
     }
 }
 
-pub(crate) fn naming<'made, 'description>(made: &'made Made<'description>) -> Option<(&'description str, &'made Field<'description>, &'description str, &'description str)> {
-    placing(made).iter().find_map(|(field, placed, place)| match place {
-        ParameterKind::Name { word, part } => Some((*field, placed, *word, *part)),
+pub(crate) fn naming<'made, 'description>(made: &'made Made<'description>) -> Option<Naming<'made, 'description>> {
+    placing(made).iter().find_map(|entry| match entry.kind {
+        ParameterKind::Name { word, part } => Some(Naming { entry, word, part }),
         ParameterKind::Argument | ParameterKind::Option | ParameterKind::Kernel(_) => None,
     })
 }
 
-pub(crate) fn passed<'made, 'description>(made: &'made Made<'description>) -> [Vec<&'made (&'description str, Field<'description>, ParameterKind<'description>)>; 2] {
-    placing(made).iter().filter(|(_, _, place)| !matches!(place, ParameterKind::Kernel(_))).partition::<Vec<_>, _>(|(_, _, place)| !matches!(place, ParameterKind::Option)).into()
+pub(crate) fn passed<'made, 'description>(made: &'made Made<'description>) -> [Vec<&'made RecordField<'description>>; 2] {
+    placing(made).iter().filter(|entry| !matches!(entry.kind, ParameterKind::Kernel(_))).partition::<Vec<_>, _>(|entry| !matches!(entry.kind, ParameterKind::Option)).into()
 }
 
 pub(crate) const fn said<'description>(made: &Made<'description>) -> Option<(&'description str, Option<&'description str>)> {

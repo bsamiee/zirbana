@@ -8,7 +8,7 @@ use genco::tokens::quoted;
 use heck::AsUpperCamelCase;
 use zirbana_document::{App, Category, Need, given};
 
-use crate::property::{PropertyType, form, header, malformed, reads, record, records, request, settings, unread, unset, valued};
+use crate::property::{PropertyType, SettingBinding, form, header, malformed, reads, record, records, request, settings, unread, unset, valued};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -162,7 +162,7 @@ pub fn written(app: &App, namespace: &str) -> Result<String, fmt::Error> {
 }"#;
     let given = given(app).collect::<Vec<_>>();
     let needs = given.iter().map(|(key, need)| (AsUpperCamelCase(key.as_ref()).to_string(), need)).collect::<Vec<_>>();
-    let settings = settings(app).map(|(key, variable, hidden)| (AsUpperCamelCase(key.as_ref()).to_string(), variable, hidden)).collect::<Vec<_>>();
+    let settings = settings(app).map(|SettingBinding { key, variable, hidden }| (AsUpperCamelCase(key.as_ref()).to_string(), variable, hidden)).collect::<Vec<_>>();
     let parameters = needs.iter().map(|(field, need)| format!("\n    Resources.{}Values {field}", record(need.category, need.client_type)));
     let parameters = parameters.chain(settings.iter().map(|(field, _, _)| format!("\n    string {field}"))).collect::<Vec<_>>().join(",");
     let found = needs.iter().map(|(_, need)| {

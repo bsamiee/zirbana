@@ -10,7 +10,7 @@ use serde::Deserialize;
 use zirbana_document::{App, Need, Property, VariableName, given};
 
 use crate::CodegenError;
-use crate::property::{PropertyBinding, PropertyType, form, header, malformed, reads, record, records, request, settings, unread, unset, valued};
+use crate::property::{PropertyBinding, PropertyType, SettingBinding, form, header, malformed, reads, record, records, request, settings, unread, unset, valued};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -158,7 +158,7 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
     };
     let given = given(app).collect::<Vec<_>>();
     let needs = given.iter().map(|(key, need)| (AsSnakeCase(key.as_ref()).to_string(), record(need.category, need.client_type), need)).collect::<Vec<_>>();
-    let settings = settings(app).map(|(key, variable, hidden)| (AsSnakeCase(key.as_ref()).to_string(), variable, hidden)).collect::<Vec<_>>();
+    let settings = settings(app).map(|SettingBinding { key, variable, hidden }| (AsSnakeCase(key.as_ref()).to_string(), variable, hidden)).collect::<Vec<_>>();
     let reads = reads(app, &given);
     let typed = needs.iter().map(|(name, class, _)| quote!($name: $class));
     let typed = typed.chain(settings.iter().map(|(name, _, hidden)| text(name, *hidden))).collect::<Vec<_>>();

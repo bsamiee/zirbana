@@ -45,11 +45,11 @@ pub fn modules(read: &Description<'_>) -> Result<Vec<(PathBuf, String)>, NEVec<C
 
         fn collided(built: &Builder<'_>) -> Option<CodegenError> {
             let [arguments, options] = description::passed(&built.made);
-            let spelled = arguments.iter().map(|(field, _, place)| match place {
-                ParameterKind::Name { word: _, part } => (*field, *part),
-                ParameterKind::Argument | ParameterKind::Option | ParameterKind::Kernel(_) => (*field, *field),
+            let spelled = arguments.iter().map(|entry| match entry.kind {
+                ParameterKind::Name { word: _, part } => (entry.key, part),
+                ParameterKind::Argument | ParameterKind::Option | ParameterKind::Kernel(_) => (entry.key, entry.key),
             });
-            let names = iter::chain(options.first().map(|(field, _, _)| (*field, "options")), spelled).collect::<Vec<_>>();
+            let names = iter::chain(options.first().map(|entry| (entry.key, "options")), spelled).collect::<Vec<_>>();
             let field = names.iter().find_map(|(field, name)| name.starts_with('_').then_some(*field)).or_else(|| names.iter().duplicates_by(|(_, name)| *name).next().map(|(field, _)| *field))?;
             Some(CodegenError::Field { builder: built.name.to_owned(), field: field.to_owned(), fault: FieldFault::Collides })
         }
@@ -59,7 +59,7 @@ pub fn modules(read: &Description<'_>) -> Result<Vec<(PathBuf, String)>, NEVec<C
         let vendor = module.vendor();
         let category = vendor.is_none().then(|| resources::category(Category::RelationalDatabase));
         let shapes = read.shapes.iter().filter(|(_, (home, _))| home == module).collect::<Vec<_>>();
-        let imported = builders.iter().flat_map(|built| description::placing(&built.made)).flat_map(|(_, placed, _)| reached(read, &placed.node));
+        let imported = builders.iter().flat_map(|built| description::placing(&built.made)).flat_map(|entry| reached(read, &entry.field.node));
         let imported = imported.filter(|uncalled| uncalled.module != module).map(|uncalled| uncalled.module.vendor().unwrap_or(uncalled.builder.name));
         let imported = imported.collect::<BTreeSet<_>>();
         let declared = category.iter().flat_map(|(names, _)| names.iter().map(String::as_str)).chain(shapes.iter().map(|(name, _)| **name));
@@ -95,10 +95,10 @@ pub fn modules(read: &Description<'_>) -> Result<Vec<(PathBuf, String)>, NEVec<C
         }
     }
 
-    let keyed = read.modules.values().flatten().flat_map(|built| built.keyed.iter().map(move |(_, by, _)| (built, *by)));
-    let maps = keyed.filter_map(|(built, by)| description::placing(&built.made).iter().find(|(field, _, _)| *field == by));
-    let items = maps.filter_map(|(_, map, _)| {
-        let Shape::Map(item) = &map.node.shape else { return None };
+    let keyed = read.modules.values().flatten().flat_map(|built| built.keyed.iter().map(move |keyed| (built, keyed.by)));
+    let maps = keyed.filter_map(|(built, by)| description::placing(&built.made).iter().find(|entry| entry.key == by));
+    let items = maps.filter_map(|map| {
+        let Shape::Map(item) = &map.field.node.shape else { return None };
         Some(&**item)
     });
     let items = items.collect::<Vec<_>>();
@@ -315,8 +315,8 @@ fn body(site: Site<'_, '_>, built: &Builder<'_>) -> js::Tokens {
 
     fn changed<'built>(site: Site<'_, '_>, built: &'built Builder<'_>) -> Vec<&'built str> {
         let [_, options] = description::passed(&built.made);
-        let touched = |field: &str| built.keyed.iter().any(|(above, _, _)| *above == field) || built.attached.iter().any(|(attached, _)| *attached == field);
-        options.iter().filter(|(field, placed, _)| description::step(site.read, &placed.node).is_some() || touched(field)).map(|(field, _, _)| *field).collect()
+        let touched = |field: &str| built.keyed.iter().any(|keyed| keyed.field == field) || built.attached.iter().any(|attach| attach.field == field);
+        options.iter().filter(|entry| description::step(site.read, &entry.field.node).is_some() || touched(entry.key)).map(|entry| entry.key).collect()
     }
 
     fn entry(site: Site<'_, '_>, built: &Builder<'_>, field: &str, placed: &Field<'_>, value: &js::Tokens) -> js::Tokens {
@@ -331,17 +331,17 @@ fn body(site: Site<'_, '_>, built: &Builder<'_>) -> js::Tokens {
         }
 
         let kernel = kernel(site.module);
-        let given = |by: &str| match description::placing(&built.made).iter().find(|(held, _, _)| *held == by) {
-            Some((_, _, ParameterKind::Argument)) => quote!($by),
-            Some((_, _, ParameterKind::Name { word: _, part: _ } | ParameterKind::Option | ParameterKind::Kernel(_))) | None => option(by),
+        let given = |by: &str| match description::placing(&built.made).iter().find(|entry| entry.key == by).map(|entry| entry.kind) {
+            Some(ParameterKind::Argument) => quote!($by),
+            Some(ParameterKind::Name { word: _, part: _ } | ParameterKind::Option | ParameterKind::Kernel(_)) | None => option(by),
         };
         let runs = |paths: &[Vec<Option<&str>>]| quote!([$(for path in paths join (, ) => [$(for step in path join (, ) => $(match step { Some(step) => $(quoted(*step)), None => null }))])]);
-        let keyed = built.keyed.iter().filter(|(above, _, _)| *above == field);
-        let through =
-            keyed.fold(stepped(site, built, field, placed, value), |printed, (_, by, paths)| Some(quote!($(&kernel).keyed($(printed.unwrap_or_else(|| value.clone())), $(given(by)), $(runs(paths))))));
-        let held = match built.attached.iter().find(|(attached, _)| *attached == field) {
-            Some((_, attach)) => {
-                let own = description::naming(&built.made).map(|(_, _, word, part)| named_call(site, built, word, part));
+        let keyed = built.keyed.iter().filter(|keyed| keyed.field == field);
+        let through = keyed
+            .fold(stepped(site, built, field, placed, value), |printed, keyed| Some(quote!($(&kernel).keyed($(printed.unwrap_or_else(|| value.clone())), $(given(keyed.by)), $(runs(&keyed.paths))))));
+        let held = match built.attached.iter().find(|attach| attach.field == field) {
+            Some(attach) => {
+                let own = description::naming(&built.made).map(|naming| named_call(site, built, naming.word, naming.part));
                 let reference = quote!({ $(key(attach.identity)): $own, $(key(attach.name)): key });
                 let attached = through.unwrap_or_else(|| value.clone());
                 quote!($(&kernel).attach($attached, (key): $(named(site, attach.shape)) => ($reference), $(caller(site, built)), $(quoted(field))))
@@ -359,17 +359,17 @@ fn body(site: Site<'_, '_>, built: &Builder<'_>) -> js::Tokens {
     let [arguments, options] = description::passed(&built.made);
     let changed = changed(site, built);
     let rest = if changed.is_empty() { "options" } else { "_options" };
-    let entries = fields.iter().filter_map(|(field, placed, place)| match place {
-        ParameterKind::Name { word, part } => Some(quote!($(key(field)): $(named_call(site, built, word, part)))),
-        ParameterKind::Argument => Some(entry(site, built, field, placed, &quote!($(*field)))),
-        ParameterKind::Option => changed.iter().position(|held| held == field).map(|index| entry(site, built, field, placed, &quote!($(format!("_{index}"))))),
-        ParameterKind::Kernel(fill) => Some(quote!($(key(field)): $(&kernel).$(fill.to_string()))),
+    let entries = fields.iter().filter_map(|held| match held.kind {
+        ParameterKind::Name { word, part } => Some(quote!($(key(held.key)): $(named_call(site, built, word, part)))),
+        ParameterKind::Argument => Some(entry(site, built, held.key, &held.field, &quote!($(held.key)))),
+        ParameterKind::Option => changed.iter().position(|field| *field == held.key).map(|index| entry(site, built, held.key, &held.field, &quote!($(format!("_{index}"))))),
+        ParameterKind::Kernel(fill) => Some(quote!($(key(held.key)): $(&kernel).$(fill.to_string()))),
     });
     let record = quote!({ $(for held in iter::chain(options.first().map(|_| quote!(...$rest)), entries) join (, ) => $held) });
     let written = |object: &js::Tokens| quote!($(&kernel).written($object));
     let tagged = match (tag, arguments.first()) {
-        (Some(Tag { key: tag, word: Some(_) }), Some((argument, _, _))) => {
-            let absent = iter::once(quote!($(*argument))).chain(options.iter().map(|(field, _, _)| option(field)));
+        (Some(Tag { key: tag, word: Some(_) }), Some(argument)) => {
+            let absent = iter::once(quote!($(argument.key))).chain(options.iter().map(|entry| option(entry.key)));
             quote!($(for value in absent join ($[' ']&&$[' ']) => $value === undefined) ? $(spoken(site, tag)) : $(written(&quote!({ $(key(tag)): $record }))))
         }
         (Some(Tag { key: tag, word: _ }), _) => written(&quote!({ $(key(tag)): $record })),
@@ -387,12 +387,12 @@ fn body(site: Site<'_, '_>, built: &Builder<'_>) -> js::Tokens {
 
 fn documented(built: &Builder<'_>) -> js::Tokens {
     let [arguments, _] = description::passed(&built.made);
-    let parameters = arguments.iter().filter_map(|(field, placed, place)| {
-        let parameter = match place {
+    let parameters = arguments.iter().filter_map(|entry| {
+        let parameter = match entry.kind {
             ParameterKind::Name { word: _, part } => part,
-            ParameterKind::Argument | ParameterKind::Option | ParameterKind::Kernel(_) => field,
+            ParameterKind::Argument | ParameterKind::Option | ParameterKind::Kernel(_) => entry.key,
         };
-        let lines = description::lines(&placed.node);
+        let lines = description::lines(&entry.field.node);
         (!lines.is_empty()).then(|| format!("@param {parameter} {}", lines.join("\n")))
     });
     let parameters = parameters.collect::<Vec<_>>();
@@ -403,8 +403,8 @@ fn documented(built: &Builder<'_>) -> js::Tokens {
 fn passing(site: Site<'_, '_>, built: &Builder<'_>, narrowed: &[&str], passed: Option<&str>) -> Option<(js::Tokens, bool)> {
     let [_, options] = description::passed(&built.made);
     let required = |field: &str, placed: &Field<'_>| placed.required || narrowed.contains(&field) || passed == Some(field);
-    let typed = options.iter().map(|(field, placed, _)| (*field, description::lines(&placed.node), required(field, placed), accepted(site, field, placed, narrowed)));
-    options.first().map(|_| (record(typed), options.iter().all(|(field, placed, _)| !required(field, placed))))
+    let typed = options.iter().map(|entry| (entry.key, description::lines(&entry.field.node), required(entry.key, &entry.field), accepted(site, entry.key, &entry.field, narrowed)));
+    options.first().map(|_| (record(typed), options.iter().all(|entry| !required(entry.key, &entry.field))))
 }
 
 fn function(site: Site<'_, '_>, built: &Builder<'_>) -> js::Tokens {
@@ -414,7 +414,7 @@ fn function(site: Site<'_, '_>, built: &Builder<'_>) -> js::Tokens {
         let (returns, documented, value, tagged) = (returns(site, built), documented(built), body(site, built), worded(site, tag));
         let ty = accepted(site, argument, placed, &[]);
         let record = passing(site, built, &[], None).map(|(taken, _)| taken);
-        let alone = options.iter().map(|(field, _, _)| passing(site, built, &[], Some(field)).map(|(taken, _)| quote!(export function $name(options: $taken): $(&returns);)));
+        let alone = options.iter().map(|entry| passing(site, built, &[], Some(entry.key)).map(|(taken, _)| quote!(export function $name(options: $taken): $(&returns);)));
         let widened = record.as_ref().map(|taken| quote!(export function $name(options: $taken): $(&tagged) | $(&returns);));
         let rebound = record.as_ref().map(|_| quote!(if (typeof $argument === "object") [$argument, options] = [undefined, $argument];));
         let inner = built.form.iter().find_map(|node| match &node.shape {
@@ -447,21 +447,21 @@ fn function(site: Site<'_, '_>, built: &Builder<'_>) -> js::Tokens {
 
     fn overloaded(site: Site<'_, '_>, built: &Builder<'_>) -> js::Tokens {
         fn generics(site: Site<'_, '_>, built: &Builder<'_>, narrowed: &[&str]) -> js::Tokens {
-            let kept_maps = built.attached.iter().filter(|(field, _)| narrowed.contains(field));
-            quote!($(if !narrowed.is_empty() { <$(for (field, attach) in kept_maps join (, ) => $(kept(field)) extends { readonly [key: string]: $(named(site, attach.row)) })> }))
+            let kept_maps = built.attached.iter().filter(|attach| narrowed.contains(&attach.field));
+            quote!($(if !narrowed.is_empty() { <$(for attach in kept_maps join (, ) => $(kept(attach.field)) extends { readonly [key: string]: $(named(site, attach.row)) })> }))
         }
 
         fn parameters(site: Site<'_, '_>, built: &Builder<'_>, narrowed: &[&str], overload: bool, widened: Option<&str>) -> Vec<js::Tokens> {
             let [arguments, _] = description::passed(&built.made);
             let unit = description::said(&built.made);
-            let last = arguments.iter().rposition(|(field, _, _)| narrowed.contains(field));
+            let last = arguments.iter().rposition(|entry| narrowed.contains(&entry.key));
             let passed = passing(site, built, narrowed, None);
-            let arguments = arguments.iter().enumerate().map(|(index, (field, placed, place))| match place {
-                ParameterKind::Name { word: _, part } => quote!($(*part): string),
+            let arguments = arguments.iter().enumerate().map(|(index, entry)| match entry.kind {
+                ParameterKind::Name { word: _, part } => quote!($part: string),
                 ParameterKind::Argument | ParameterKind::Option | ParameterKind::Kernel(_) => {
-                    let required = (placed.required && unit.is_none()) || last.is_some_and(|last| index <= last);
-                    let record = passed.as_ref().filter(|_| widened == Some(*field)).map(|(record, _)| quote!($[' ']| $record));
-                    quote!($(*field)$(if !required { ? }): $(accepted(site, field, placed, narrowed))$record)
+                    let required = (entry.field.required && unit.is_none()) || last.is_some_and(|last| index <= last);
+                    let record = passed.as_ref().filter(|_| widened == Some(entry.key)).map(|(record, _)| quote!($[' ']| $record));
+                    quote!($(entry.key)$(if !required { ? }): $(accepted(site, entry.key, &entry.field, narrowed))$record)
                 }
             });
             let options = passed.as_ref().map(|(record, optional)| match (*optional, overload) {
@@ -473,27 +473,27 @@ fn function(site: Site<'_, '_>, built: &Builder<'_>) -> js::Tokens {
         }
 
         fn narrowing(site: Site<'_, '_>, built: &Builder<'_>, returns: &js::Tokens, narrowed: &[&str]) -> js::Tokens {
-            fn rows(site: Site<'_, '_>, field: &str, attach: &Attach<'_>) -> js::Tokens {
-                let kept = kept(field);
+            fn rows(site: Site<'_, '_>, attach: &Attach<'_>) -> js::Tokens {
+                let kept = kept(attach.field);
                 quote!({ readonly [_key in keyof $(&kept)]: $(&kept)[_key] & { readonly [$(kernel(site.module)).reference]: $(named(site, attach.shape)) } })
             }
 
-            let kept_maps = built.attached.iter().filter(|(field, _)| narrowed.contains(field));
+            let kept_maps = built.attached.iter().filter(|attach| narrowed.contains(&attach.field));
             let omitted = quote!(Omit<$returns, $(for field in narrowed join ($[' ']|$[' ']) => $(quoted(*field)))>);
-            if narrowed.is_empty() { returns.clone() } else { quote!($omitted$(for (field, attach) in kept_maps => $[' ']& { readonly $(key(field)): $(rows(site, field, attach)) })) }
+            if narrowed.is_empty() { returns.clone() } else { quote!($omitted$(for attach in kept_maps => $[' ']& { readonly $(key(attach.field)): $(rows(site, attach)) })) }
         }
 
         let name = built.name;
         let (returns, documented, value) = (returns(site, built), documented(built), body(site, built));
         let fields = description::placing(&built.made);
-        let (held, optional): (Vec<_>, Vec<_>) = built.attached.iter().map(|(field, _)| *field).partition(|field| fields.iter().any(|(placed, stated, _)| placed == field && stated.required));
+        let (held, optional): (Vec<_>, Vec<_>) = built.attached.iter().map(|attach| attach.field).partition(|field| fields.iter().any(|entry| entry.key == *field && entry.field.required));
         let [arguments, _] = description::passed(&built.made);
         let rebound = arguments
             .split_last()
-            .filter(|((_, placed, _), before)| {
-                !placed.required && matches!(placed.node.shape, Shape::String) && before.iter().all(|(_, earlier, _)| earlier.required) && passing(site, built, &held, None).is_some()
+            .filter(|(last, before)| {
+                !last.field.required && matches!(last.field.node.shape, Shape::String) && before.iter().all(|earlier| earlier.field.required) && passing(site, built, &held, None).is_some()
             })
-            .map(|((argument, _, _), before)| (*argument, before));
+            .map(|(last, before)| (last.key, before));
         let overloads = (0..1_usize << optional.len()).rev().filter(|_| !optional.is_empty() || rebound.is_some()).map(|set| {
             let chosen = optional.iter().enumerate().filter(|(index, _)| set & (1 << index) != 0).map(|(_, field)| field);
             let narrowed = iter::chain(&held, chosen).copied().collect::<Vec<_>>();
@@ -524,7 +524,7 @@ fn function(site: Site<'_, '_>, built: &Builder<'_>) -> js::Tokens {
 
     let [arguments, _] = description::passed(&built.made);
     match (description::said(&built.made), arguments.first()) {
-        (Some(unit), Some((argument, placed, _))) => worded_unit(site, built, unit, argument, placed),
+        (Some(unit), Some(argument)) => worded_unit(site, built, unit, argument.key, &argument.field),
         (Some(_) | None, _) => overloaded(site, built),
     }
 }
