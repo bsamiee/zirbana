@@ -1,6 +1,6 @@
 # [CODE_MODEL]
 
-Inventory of `crates/types`, `crates/document`, and `crates/providers` as of 2026-11-29, every line of 27 files read (4,236 lines with manifests), for the rebuild that removes the `tofu` route and holds each name to its field. Crate members were checked in `~/.cargo/registry/src` at the versions `Cargo.lock` pins: `petgraph` 0.8.3, `oci-spec` 0.10.0, `bytesize` 2.7.0, `nutype` 0.8.0, `serde_with` 3.25.0. A finding marked inferred rests on reading, not a run.
+Inventory of `crates/types`, `crates/document`, and `crates/providers` as of 2026-11-29, every line of 26 files read (4,236 lines with manifests), for the rebuild that removes the `tofu` route and holds each name to its field. Crate members were checked in `~/.cargo/registry/src` at the versions `Cargo.lock` pins: `petgraph` 0.8.3, `oci-spec` 0.10.0, `bytesize` 2.7.0, `nutype` 0.8.0, `serde_with` 3.25.0. A finding marked inferred rests on reading, not a run.
 
 ## [01]-[FILES]
 
@@ -64,7 +64,7 @@ Design section and reason behind each verdict of that table:
 |  [25]   | `crates/providers/src/doppler.rs`      | 22.6             | Doppler's form sits in `types`, its file holds one constant         |
 |  [26]   | `crates/providers/src/tailscale.rs`    | 15.1             | Tailnet value sits in `document`, its file holds one constant       |
 
-Verdicts: 8 keep, 19 rebuild, 0 delete.
+Verdicts: 8 keep, 18 rebuild, 0 delete.
 
 ## [02]-[FINDINGS]
 

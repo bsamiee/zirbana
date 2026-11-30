@@ -1,6 +1,6 @@
 # [PEERS_NETWORK]
 
-Inventory of every peer in networking, identity, secrets, and hardening, read on 2026-11-29 under the owner's ruling of that day: each peer is mined for how it does its job (data model, configuration model, key decisions, failure modes), Zirbana rebuilds a better approach of its own in Rust that takes the best of each, and a peer stays in the product only as substrate where it is a runtime or service Zirbana runs as itself. Specs read whole: `BRIEF.md` sections 06 and 07, `ARCHITECTURE.md`, and `DESIGN.md` sections 12, 15, and 22; `SHAPE.md` read where it names a form of this area. Code read: `crates/catalog/src/traefik.rs`, `crates/drivers/src/secrets.rs`, `crates/drivers/src/share/traefik.rs`, and `crates/providers/src/{cloudflare,tailscale,doppler}.rs` at `HEAD` `bd79ef3`. Releases, licenses, and last pushes come from GitHub's REST API that day (`/repos/{r}`, `/repos/{r}/releases`, `/repos/{r}/tags`), crates.io, PyPI, and Docker Hub; a release cell reads `tag, date` of the newest stable release, a tag with no release object reads `tag (tag)`, and a prerelease newer than it is named after a `+`. Source paths under worth mining were listed from each repository's tree at `HEAD` that day and are files that exist there. Facts from a page other than a repository carry `[Sxx]`, a row of section 10. This file decides nothing.
+Inventory of every peer in networking, identity, secrets, and hardening, read on 2026-11-29 under the owner's ruling of that day: each peer is mined for how it does its job (data model, configuration model, key decisions, failure modes), Zirbana rebuilds a better approach of its own in Rust that takes the best of each, and a peer stays in the product only as substrate where it is a runtime or service Zirbana runs as itself. Specs read whole: `BRIEF.md` sections 06 and 07, `ARCHITECTURE.md`, and `DESIGN.md` sections 12, 15, and 22; `SHAPE.md` read where it names a form of this area. Code read: `crates/catalog/src/traefik.rs`, `crates/drivers/src/secrets.rs`, `crates/drivers/src/share/traefik.rs`, and `crates/providers/src/{cloudflare,tailscale,doppler}.rs` at `HEAD` `bd79ef3`. Releases, licenses, and last pushes come from GitHub's REST API that day (`/repos/{r}`, `/repos/{r}/releases`, `/repos/{r}/tags`), crates.io, PyPI, and Docker Hub; a release cell reads `tag, date` of the newest stable release, a tag with no release object reads `tag (tag)`, and a prerelease newer than it is named after a `+`. Source paths under worth mining were listed from each repository's tree at `HEAD` that day and are files that exist there. Facts from a page other than a repository carry `[Sxx]`, a row of section 11. This file decides nothing.
 
 ## [01]-[COLUMNS]
 
@@ -118,7 +118,7 @@ Mechanism and worth mining of each peer:
   - Worth mining: Provider breadth, nothing of design
 - `desec-io/desec-stack`:
   - Mechanism: Free DNSSEC hosting with RRset bulk writes and scoped tokens
-  - Worth mining: Token policies by subname and type, and bulk RRset `PATCH` [S12]; wildcard scopes are absent [S12]
+  - Worth mining: Token policies by subname and type, and bulk RRset `PATCH` [S16]; wildcard scopes are absent [S16]
 - Cloudflare DNS API:
   - Mechanism: Zones, records, batch writes, proxied flag
   - Worth mining: Records and the batch call `DESIGN.md` 15.6 names
@@ -149,7 +149,7 @@ Mechanism and worth mining of each peer:
 - Records changed in an order that never leaves a name without an answer: DNSControl's `pkg/diff2/ordering.go`
 - SPF flattened under the ten-lookup limit when a zone holds more than one sender: DNSControl's `pkg/spflib`
 - Provider contract of four operations: libdns
-- Bulk writes over per-record calls, since deSEC limits writes and re-signs a zone per write [S12]: deSEC and Cloudflare's batch endpoint
+- Bulk writes over per-record calls, since deSEC limits writes and re-signs a zone per write [S16]: deSEC and Cloudflare's batch endpoint
 
 ### [02.4]-[GAPS]
 
@@ -209,7 +209,7 @@ Release and activity of each peer:
 |  [12]   | `cloudflare/cfssl`             | `v1.7.2`, 2026-11-19                                | Maintained |
 |  [13]   | `FiloSottile/mkcert`           | `v1.4.4`, 2022-04-26                                | Dormant    |
 |  [14]   | Traefik's ACME provider        | `v3.8.0`, 2026-11-23                                | Maintained |
-|  [15]   | Let's Encrypt                  | Profiles `classic`, `tlsserver`, `shortlived` [S03] | Maintained |
+|  [15]   | Let's Encrypt                  | Profiles `classic`, `tlsserver`, `shortlived` [S07] | Maintained |
 
 ### [03.2]-[MINING]
 
@@ -252,7 +252,7 @@ Mechanism and worth mining of each peer:
   - Worth mining: Split of trigger, key manager, request manager, issuing, readiness `pkg/controller/certificates/*/`; DNS-01 waits `pkg/issuer/acme/dns/util/wait.go`
 - `certbot/certbot`:
   - Mechanism: Interactive and scripted client with installers per web server
-  - Worth mining: Profile flag `--preferred-profile` and IP certificates [S04]
+  - Worth mining: Profile flag `--preferred-profile` and IP certificates [S08]
 - `acmesh-official/acme.sh`:
   - Mechanism: Shell client over many DNS APIs
   - Worth mining: Nothing beyond lego
@@ -276,7 +276,7 @@ Mechanism and worth mining of each peer:
   - Worth mining: `pkg/provider/acme/provider.go`, `local_store.go`: the failure `DESIGN.md` 15.6 measured (2 instances, one 403)
 - Let's Encrypt:
   - Mechanism: Public CA; 160-hour `shortlived` and 45-day `tlsserver` profiles, ARI-exempt renewals
-  - Worth mining: Profile choice per host, and lifetimes falling to 200 days from 2026-03-15, 100 from 2027-03-15, 47 from 2029-03-15 [S05]
+  - Worth mining: Profile choice per host, and lifetimes falling to 200 days from 2026-03-15, 100 from 2027-03-15, 47 from 2029-03-15 [S09]
 
 ### [03.3]-[TAKE]
 
@@ -294,7 +294,7 @@ Mechanism and worth mining of each peer:
 - No client picks a certificate profile from the route that needs it; each takes one flag per process
 - `cert-manager` lives only in Kubernetes, and the cluster baseline holds none, since the engine orders every certificate
 - None writes one certificate to machines and to a cluster's Secrets from one record
-- Lifetimes falling to 47 days by 2029 [S05] make renewal a `tend` step every week, which no one-machine peer schedules under a cross-machine lock
+- Lifetimes falling to 47 days by 2029 [S09] make renewal a `tend` step every week, which no one-machine peer schedules under a cross-machine lock
 
 ### [03.5]-[ZIRBANA]
 
@@ -356,7 +356,7 @@ Release and activity of each peer:
 |  [09]   | `basecamp/kamal-proxy`        | `v0.10.3` (tag), 2026-11-16      | Maintained |
 |  [10]   | `envoyproxy/envoy`            | `v1.40.2`, 2026-10-27            | Maintained |
 |  [11]   | `envoyproxy/gateway`          | `v1.10.0`, 2026-11-06            | Maintained |
-|  [12]   | `haproxy/haproxy`             | `v3.4.0` (tag), 2026-06-03 [S07] | Maintained |
+|  [12]   | `haproxy/haproxy`             | `v3.4.0` (tag), 2026-06-03 [S11] | Maintained |
 |  [13]   | `nginx/nginx`                 | `1.31.10`, 2026-11-23            | Maintained |
 |  [14]   | `webserver-llc/angie`         | `1.12.6`, 2026-11-26             | Maintained |
 |  [15]   | `nginx/nginx-gateway-fabric`  | `v2.9.1`, 2026-11-23             | Maintained |
@@ -445,7 +445,7 @@ Mechanism and worth mining of each peer:
   - Worth mining: Translator `internal/gatewayapi/translator.go`, `route.go`, `listener.go`, `tls.go`; host mode `internal/infrastructure/host/proxy_infra.go`
 - `haproxy/haproxy`:
   - Mechanism: Event-driven L4/L7 balancer, runtime API, ACME since 3.2
-  - Worth mining: Runtime server state over its socket; expanded ACME in 3.3 [S07]
+  - Worth mining: Runtime server state over its socket; expanded ACME in 3.3 [S11]
 - `nginx/nginx`:
   - Mechanism: Event-driven server, reload by signal
   - Worth mining: `server` block reload the nginx member already uses
@@ -574,7 +574,7 @@ Release and activity of each peer:
 |  [02]   | `tailscale/tailscale-rs`                 | `v0.7.1`, 2026-11-06             | Maintained, experimental |
 |  [03]   | `tailscale/libtailscale`                 | No release                       | Maintained               |
 |  [04]   | `tailscale/terraform-provider-tailscale` | `v0.30.0`, 2026-11-13            | Maintained               |
-|  [05]   | Tailscale control plane and API          | Services GA 2026-02-19 [S01]     | Maintained               |
+|  [05]   | Tailscale control plane and API          | Services GA 2026-02-19 [S05]     | Maintained               |
 |  [06]   | `juanfont/headscale`                     | `v0.29.8`, 2026-11-26            | Maintained               |
 |  [07]   | `jsiebens/ionscale`                      | `v0.18.0`, 2025-05-24            | Dormant                  |
 |  [08]   | `netbirdio/netbird`                      | `v0.84.0`, 2026-11-27            | Maintained               |
@@ -625,7 +625,7 @@ Mechanism and worth mining of each peer:
   - Mechanism: WireGuard mesh coordinated by a control plane, DERP relays, grants, Tailscale SSH, local API, `tsnet`
   - Worth mining: Netmap and capability model `tailcfg/tailcfg.go`; embedding `tsnet/tsnet.go`; local API client `client/local/local.go`; Services and Serve `ipn/ipnlocal/serve.go`; tailnet lock `tka/`
 - `tailscale/tailscale-rs`:
-  - Mechanism: Rust implementation: TCP and UDP sockets on a tailnet, DERP, direct paths; no subnet routes, MagicDNS, or exit nodes [S02]
+  - Mechanism: Rust implementation: TCP and UDP sockets on a tailnet, DERP, direct paths; no subnet routes, MagicDNS, or exit nodes [S06]
   - Worth mining: Control client `crates/control_plane/ts_control/`, Noise transport `ts_control_noise/`, data plane `crates/net/ts_dataplane/`; the route by which the engine itself joins a tailnet with no `tailscaled`
 - `tailscale/libtailscale`:
   - Mechanism: C ABI over Go `tsnet`
@@ -635,7 +635,7 @@ Mechanism and worth mining of each peer:
   - Worth mining: `tailscale_acl` owns a whole policy file, which `DESIGN.md` 15.1 refuses
 - Tailscale control plane and API:
   - Mechanism: Policy file with `ETag`, auth keys, OAuth clients, workload identity federation, Services with virtual IPs
-  - Worth mining: Services: a name and virtual IPv4 and IPv6 pair served by one or more advertising hosts [S01]
+  - Worth mining: Services: a name and virtual IPv4 and IPv6 pair served by one or more advertising hosts [S05]
 - `juanfont/headscale`:
   - Mechanism: Open control server for Tailscale clients
   - Worth mining: Policy compiler `hscontrol/policy/v2/compiled.go`, `filter.go`; netmap batching `hscontrol/mapper/batcher.go`; node state `hscontrol/state/node_store.go`
@@ -692,16 +692,16 @@ Mechanism and worth mining of each peer:
 
 - Netmap as one versioned capability document every node receives: `tailcfg/tailcfg.go`, which Headscale's batcher shows compiled from policy
 - Identity carried by the transport, read by `WhoIs`: Tailscale; by certificate groups: Nebula
-- Virtual service addresses decoupled from machines: Tailscale Services [S01], OpenZiti
+- Virtual service addresses decoupled from machines: Tailscale Services [S05], OpenZiti
 - Address ledger kept by the network's own authority: innernet's CIDRs, which Zirbana keeps as `autoApprovers.routes`
-- Joining a tailnet inside a process: `tsnet`, and in Rust `tailscale-rs` [S02]
+- Joining a tailnet inside a process: `tsnet`, and in Rust `tailscale-rs` [S06]
 - Short-lived operator certificates with an audit trail: Teleport
 
 ### [05.4]-[GAPS]
 
 - No peer allocates container ranges across more than one backend sharing one tailnet; Zirbana's `If-Match` write of policy is its own
 - Tailscale Services balance across advertising hosts with no readiness of a process, so the caller's proxy stays the checker (`DESIGN.md` 15.3)
-- `tailscale-rs` routes no subnet and resolves no MagicDNS name today [S02], so machines keep kernel `tailscaled`
+- `tailscale-rs` routes no subnet and resolves no MagicDNS name today [S06], so machines keep kernel `tailscaled`
 - Headscale lacks Services, Funnel, and workload identity federation, and NetBird lacks `WhoIs`
 - CoreDNS answers from files the engine writes, which reload on a timer; an answerer inside the engine's daemon reads its record directly
 
@@ -946,7 +946,7 @@ Release and activity of each peer:
 |  [25]   | `openfga/openfga`, `authzed/spicedb`, `cerbos/cerbos` | `v1.23.0`; `v1.57.1`; `v0.58.0`, 2026-11 | Maintained |
 |  [26]   | Hosted directories                                    | Service                                  | Maintained |
 
-Row [05] slowed: code lands at releases alone since July 2026, with 2 releases a year from 2027 [S08].
+Row [05] slowed: code lands at releases alone since July 2026, with 2 releases a year from 2027 [S12].
 
 ### [07.2]-[MINING]
 
@@ -994,9 +994,9 @@ Mechanism and worth mining of each peer:
   - Worth mining: Declared realm surface
 - `ory/kratos`, `hydra`, `keto`, `oathkeeper`, `polis`:
   - Mechanism: Headless identity (Kratos), OAuth2 server (Hydra), Zanzibar permissions (Keto), gate (Oathkeeper), SAML and SCIM (Polis)
-  - Worth mining: Self-service flows as state machines `selfservice/flow/{login,registration,recovery,settings}/flow.go`, `state.go`; identity schema `identity/identity.go`; open source stated single-tenant [S08]
+  - Worth mining: Self-service flows as state machines `selfservice/flow/{login,registration,recovery,settings}/flow.go`, `state.go`; identity schema `identity/identity.go`; open source stated single-tenant [S12]
 - `kanidm/kanidm`:
-  - Mechanism: One Rust binary: OAuth2 and OIDC, attested passkeys, read-only LDAP, RADIUS, SCIM, replication; no SAML [S10]
+  - Mechanism: One Rust binary: OAuth2 and OIDC, attested passkeys, read-only LDAP, RADIUS, SCIM, replication; no SAML [S14]
   - Worth mining: Replication `server/lib/src/repl/{supplier,consumer,ruv}.rs`; credential update sessions `server/lib/src/idm/credupdatesession.rs`; SCIM `server/lib/src/idm/scim.rs`
 - `sebadob/rauthy`:
   - Mechanism: Rust OIDC provider with passkeys, embedded Raft SQLite or PostgreSQL
@@ -1017,7 +1017,7 @@ Mechanism and worth mining of each peer:
   - Mechanism: Library in the app, plugins for organization, passkey, SSO, SCIM, OAuth provider
   - Worth mining: SCIM server `packages/scim/src/group-provisioning.ts`, `connection-decommission.ts`; organizations `packages/better-auth/src/plugins/organization/index.ts`; `packages/sso`, `packages/oauth-provider`
 - `pocket-id/pocket-id`:
-  - Mechanism: Passkey-only OIDC, LDAP sync in, SCIM out [S11]
+  - Mechanism: Passkey-only OIDC, LDAP sync in, SCIM out [S15]
   - Worth mining: `backend/internal/scimsync/`, `webauthn/`, `oidc/`
 - `casdoor/casdoor`:
   - Mechanism: Many protocols in one server (OIDC, SAML, CAS, LDAP, SCIM)
@@ -1074,7 +1074,7 @@ Mechanism and worth mining of each peer:
 - Every directory binds passkeys to its host, so a rename breaks them (`DESIGN.md` 15.5); none plans a host change as a refused move
 - No open server holds tenants, SAML, SCIM with groups, and passkeys together at small memory:
   - Zitadel's SCIM is a preview without groups (`docs/design/identity.md`)
-  - Kanidm holds no SAML [S10]; Ory's open source is single-tenant [S08]
+  - Kanidm holds no SAML [S14]; Ory's open source is single-tenant [S12]
 - Authorization (relations or policies per tenant) has no category in `BRIEF.md` 07, though company [02] meets it in a first year
 
 ### [07.5]-[ZIRBANA]
@@ -1127,13 +1127,13 @@ Release of each peer:
 |  [02]   | `corazawaf/coraza`                                 | `v3.8.1`, 2026-10-02                                          |
 |  [03]   | `corazawaf/coraza-caddy`                           | `v2.6.2`, 2026-10-08                                          |
 |  [04]   | `corazawaf/coraza-proxy-wasm`                      | `0.6.0`, 2025-07-06                                           |
-|  [05]   | `jcchavezs/coraza-http-wasm-traefik`               | `v0.3.0`, 2024-10-29 [S09]                                    |
+|  [05]   | `jcchavezs/coraza-http-wasm-traefik`               | `v0.3.0`, 2024-10-29 [S13]                                    |
 |  [06]   | `ferronweb/coraza-rs`                              | `0.1.0`, 2026-06-11 (crates.io)                               |
 |  [07]   | `owasp-modsecurity/ModSecurity`                    | `v3.0.17`, 2026-09-29                                         |
 |  [08]   | `bunkerity/bunkerweb`                              | `v1.6.18`, 2026-11-20                                         |
 |  [09]   | `chaitin/SafeLine`                                 | `v9.4.7`, 2026-11-23                                          |
 |  [10]   | `openappsec/openappsec`                            | `1.1.36`, 2026-08-24                                          |
-|  [11]   | Cloudflare WAF and rate limiting rules             | Free plan: Free Managed Ruleset, one rate limiting rule [S13] |
+|  [11]   | Cloudflare WAF and rate limiting rules             | Free plan: Free Managed Ruleset, one rate limiting rule [S17] |
 |  [12]   | `crowdsecurity/crowdsec`                           | `v1.8.2`, 2026-10-26 + `v1.8.3-rc1`                           |
 |  [13]   | `crowdsecurity/cs-firewall-bouncer`                | `v0.0.38`, 2026-09-29                                         |
 |  [14]   | `maxlerebourg/crowdsec-bouncer-traefik-plugin`     | `v1.8.2`, 2026-11-14                                          |
@@ -1146,7 +1146,7 @@ Release of each peer:
 |  [21]   | `boinkor-net/governor`                             | `0.10.4`, 2025-12-16                                          |
 |  [22]   | `gubernator-io/gubernator`                         | `v2.21.0`, 2026-11-03                                         |
 |  [23]   | `envoyproxy/ratelimit`                             | `v1.4.0`, 2020-03-16; images from `main`, push 2026-11-21     |
-|  [24]   | Unkey                                              | Changelog 2026-11-27 [S14]                                    |
+|  [24]   | Unkey                                              | Changelog 2026-11-27 [S18]                                    |
 |  [25]   | Traefik `RateLimit`                                | `v3.8.0`, in-memory and Redis limiters                        |
 |  [26]   | `CISOfy/lynis`, `aquasecurity/kube-bench`          | `3.1.7`, 2026-06-25; `v0.16.0`, 2026-08-05                    |
 |  [27]   | `aquasecurity/trivy`                               | `v0.76.2`, 2026-11-05                                         |
@@ -1162,7 +1162,7 @@ Activity of each peer:
 |  [04]   | `corazawaf/coraza-proxy-wasm`                      | Slowed                               |
 |  [05]   | `jcchavezs/coraza-http-wasm-traefik`               | Slowed                               |
 |  [06]   | `ferronweb/coraza-rs`                              | Maintained                           |
-|  [07]   | `owasp-modsecurity/ModSecurity`                    | Maintained by OWASP since 2024 [S06] |
+|  [07]   | `owasp-modsecurity/ModSecurity`                    | Maintained by OWASP since 2024 [S10] |
 |  [08]   | `bunkerity/bunkerweb`                              | Maintained                           |
 |  [09]   | `chaitin/SafeLine`                                 | Maintained                           |
 |  [10]   | `openappsec/openappsec`                            | Maintained                           |
@@ -1233,7 +1233,7 @@ Mechanism and worth mining of each peer:
   - Worth mining: Wasm boundary costs
 - `jcchavezs/coraza-http-wasm-traefik`:
   - Mechanism: Coraza compiled to Traefik's http-wasm
-  - Worth mining: Reported unreliable for blocking, no release since 2024-10 [S09]
+  - Worth mining: Reported unreliable for blocking, no release since 2024-10 [S13]
 - `ferronweb/coraza-rs`:
   - Mechanism: Rust bindings over Coraza's C library
   - Worth mining: The route by which a Pingora proxy of Zirbana's own runs CRS
@@ -1251,7 +1251,7 @@ Mechanism and worth mining of each peer:
   - Worth mining: Nothing current
 - Cloudflare WAF and rate limiting rules:
   - Mechanism: Managed rules at Cloudflare's edge
-  - Worth mining: Hosted firewall under `cloudflare.tunnel()`; OWASP rules need Pro [S13]
+  - Worth mining: Hosted firewall under `cloudflare.tunnel()`; OWASP rules need Pro [S17]
 - `crowdsecurity/crowdsec`:
   - Mechanism: Logs acquired, parsed, scored by leaky buckets into decisions; bouncers enforce; AppSec WAF; community blocklist
   - Worth mining: Acquisition from Docker and journald `pkg/acquisition/modules/{docker,journalctl}/`; AppSec runner `pkg/acquisition/modules/appsec/appsec_runner.go`; buckets `pkg/leakybucket/`
@@ -1260,7 +1260,7 @@ Mechanism and worth mining of each peer:
   - Worth mining: Bans enforced in a set, never in rules per address
 - `maxlerebourg/crowdsec-bouncer-traefik-plugin`:
   - Mechanism: Yaegi plugin asking CrowdSec per request, AppSec forwarding
-  - Worth mining: Fail-open against fail-closed when AppSec is unreachable [S15]
+  - Worth mining: Fail-open against fail-closed when AppSec is unreachable [S19]
 - `falcosecurity/falco`:
   - Mechanism: Syscall events matched against YAML rules
   - Worth mining: Rule loading and compiling `userspace/engine/rule_loader_compiler.cpp`, `evttype_index_ruleset.cpp`
@@ -1290,7 +1290,7 @@ Mechanism and worth mining of each peer:
   - Worth mining: `src/config/config_impl.go`, `src/redis/fixed_cache_impl.go`
 - Unkey:
   - Mechanism: Key verification, per-key limits, decaying windows
-  - Worth mining: Limits per customer key of an API product (company [10]) [S14]
+  - Worth mining: Limits per customer key of an API product (company [10]) [S18]
 - Traefik `RateLimit`:
   - Mechanism: Token bucket per source, in memory or Redis with a Lua script
   - Worth mining: `pkg/middlewares/ratelimiter/redis_limiter.go`, `lua.go`: limits across machines over the Valkey member
@@ -1307,7 +1307,7 @@ Mechanism and worth mining of each peer:
 ### [08.3]-[TAKE]
 
 - Anomaly scoring with a paranoia level, never one rule blocking alone: CRS
-- One rule language run by an engine inside the proxy, no extra hop: Coraza, and Traefik Hub's built-in Coraza [S09]
+- One rule language run by an engine inside the proxy, no extra hop: Coraza, and Traefik Hub's built-in Coraza [S13]
 - Decisions as data shared across machines and a community, enforced by bouncers at the firewall and the proxy: CrowdSec
 - Bans held in an nftables set: `cs-firewall-bouncer`
 - In-kernel enforcement from a declared policy: Tetragon
@@ -1316,8 +1316,8 @@ Mechanism and worth mining of each peer:
 ### [08.4]-[GAPS]
 
 - No peer derives WAF exclusions from what an app declares (its upload paths, its JSON bodies), so CRS false positives are tuned by hand per site
-- Traefik's open-source Coraza runs only as a Wasm plugin reported unreliable for blocking [S09], and its native Coraza is Traefik Hub's
-- CrowdSec's Traefik plugin blocks every site when AppSec is unreachable by default [S15], a shared failure `BRIEF.md` 10 refuses unless stated
+- Traefik's open-source Coraza runs only as a Wasm plugin reported unreliable for blocking [S13], and its native Coraza is Traefik Hub's
+- CrowdSec's Traefik plugin blocks every site when AppSec is unreachable by default [S19], a shared failure `BRIEF.md` 10 refuses unless stated
 - No design section of `DESIGN.md` and no slice of `PLAN.md` holds hardening, though `BRIEF.md` 07 lists it inside
 
 ### [08.5]-[ZIRBANA]
@@ -1345,14 +1345,14 @@ Mechanism and worth mining of each peer:
 Facts of other files this reading overturns or dates:
 - `phases-after-07.md` section 04 states that open-source `RateLimit` counts per instance and never across machines
   - Traefik v3.8.0 holds `redis_limiter.go`, a limiter over Redis and so over the Valkey member
-- `DESIGN.md` 15.1 has the engine drive no `tailscaled` of its own; `tailscale-rs` v0.7.1 joins a tailnet inside a Rust process with no daemon [S02], and routes no subnet yet
+- `DESIGN.md` 15.1 has the engine drive no `tailscaled` of its own; `tailscale-rs` v0.7.1 joins a tailnet inside a Rust process with no daemon [S06], and routes no subnet yet
 - `coverage.md` section 03 reads Headscale v0.29.7 and NetBird v0.83.2; v0.29.8 and v0.84.0 are newest
-- ModSecurity is maintained by OWASP with releases on 2026-09-29 [S06], not ended
-- Let's Encrypt profiles and the CA/Browser Forum's falling lifetimes [S03] [S05] enter certificate renewal, which `DESIGN.md` 15.6 states without a profile
+- ModSecurity is maintained by OWASP with releases on 2026-09-29 [S10], not ended
+- Let's Encrypt profiles and the CA/Browser Forum's falling lifetimes [S07] [S09] enter certificate renewal, which `DESIGN.md` 15.6 states without a profile
 
 ## [10]-[UNRESOLVED]
 
-- Unresolved: Unkey's repository, since `unkeyed/unkey` answers 404 through GitHub's API on 2026-11-29; its changelog is live [S14]
+- Unresolved: Unkey's repository, since `unkeyed/unkey` answers 404 through GitHub's API on 2026-11-29; its changelog is live [S18]
 - Unresolved: HAProxy's newest 3.4 patch release, kept on `git.haproxy.org`; GitHub's mirror shows tag `v3.4.0` and `v3.5-dev14`
 - Unresolved: whether 1Password's SDK core is linkable from Rust; its Go SDK is MIT and the Connect image is proprietary
 - Unresolved: Keycloak's SCIM state at 26.8.2, read in no source this round
