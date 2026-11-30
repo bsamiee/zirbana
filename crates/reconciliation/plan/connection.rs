@@ -82,7 +82,7 @@ pub fn connected(app: &App, needed: &[Instance], kept: &BTreeMap<Name, Serving<'
             (_, _, None) => None,
         };
         let homing = || routed.ok_or_else(|| PlanError::Unhomed { queue: queue.clone() });
-        let holder = match &*request {
+        let holder = match &request {
             Request::Queue(_) | Request::Receive(_) => homing()?.0,
             Request::Postgres(_) | Request::Bucket(_) | Request::Cache | Request::Kv | Request::Stream(_) | Request::Identity(_) => &owner,
         };
@@ -94,7 +94,7 @@ pub fn connected(app: &App, needed: &[Instance], kept: &BTreeMap<Name, Serving<'
             Some(Credential::Password(password)) => Ok(*password),
             Some(Credential::Key { id: _, secret: _ }) | None => Err(unlogged(login)),
         };
-        let connection = match &*request {
+        let connection = match &request {
             Request::Postgres(_) => Connection::Database { spelling: &spelling, password: password(&spelling)? },
             Request::Cache | Request::Kv => Connection::Prefix { spelling: &spelling, password: password(&spelling)? },
             Request::Bucket(_) => match served.credentials.get(spelling.as_str()) {

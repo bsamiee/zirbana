@@ -107,7 +107,20 @@ pub fn kept(home: EngineHome<'_>, own: Own<'_>) -> PathBuf {
         Own::Folder => folder,
         Own::TendLock => folder.join("tend.lock"),
         Own::In(Subfolder::Engine) => run(Subfolder::Engine),
-        Own::In(subfolder) => joined(subfolder),
+        Own::In(
+            subfolder @ (Subfolder::Daemons
+            | Subfolder::Logs
+            | Subfolder::Deadlines
+            | Subfolder::Session
+            | Subfolder::Fixture
+            | Subfolder::Store
+            | Subfolder::Readings
+            | Subfolder::Snapshots
+            | Subfolder::Roots
+            | Subfolder::Lima
+            | Subfolder::Bin
+            | Subfolder::Lib),
+        ) => joined(subfolder),
         Own::Engine { version } => run(Subfolder::Engine).join(version).join(product!()),
         Own::Environment { name } => joined(Subfolder::Daemons).join(format!("{name}.env")),
         Own::Job { name } => joined(Subfolder::Daemons).join(format!("{name}.plist")),
