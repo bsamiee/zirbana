@@ -41,7 +41,7 @@ Checks, rules, and crates particular to this repository.
 - `cargo dylint -- --lib --bins --tests` — `--all-targets` would check each library harness that `test = false` leaves unbuilt
 - `CARGO_RESOLVER_FEATURE_UNIFICATION=package` on the worker's clippy and stable test runs, the test run naming `zirbana-worker-tests` — builds the worker with its own features alone, where `.cargo/config.toml` unifies the workspace's
 - `cargo deny check -D warnings` — a wrapper naming no edge and a license no crate meets are warnings, so each row states what the graph holds
-- `cargo shear --deny-warnings --check-test-targets` — also refuses a library harness that holds no test or hides one
+- `cargo shear --deny-warnings` — shear exits 0 on a warning, so each warning fails
 - `pnpm install --frozen-lockfile` — a lockfile the manifests would change fails
 - `RUSTC_WORKSPACE_WRAPPER=<stable clippy-driver>` on the stable clippy run — nightly Cargo hands each unit to stable clippy, where `cargo +stable clippy` refuses the artifact edge
 - `RUSTFLAGS=` on the stable runs — drops the nightly `-Zthreads` of `.cargo/config.toml`

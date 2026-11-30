@@ -20,7 +20,7 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::time::{self, Instant};
 use zirbana_docker::{DockerError, Label, endpoint, reached, removed};
-use zirbana_document::SYSTEM;
+use zirbana_document::{Category, SYSTEM, instance};
 use zirbana_plan::EngineHome;
 
 use crate::support::{built, home};
@@ -222,7 +222,7 @@ async fn fixture_gives_each_test_a_database_from_one_template_and_a_killed_run_l
     drop(home);
     let (joined, one, two, servers, counts, pooled, template, owned, unowned, released, gone, after) = run?;
     cleared.map_err(Untried::Removed)?;
-    let server = format!("zirbana.fixture.{label}.postgres");
+    let server = format!("zirbana.fixture.{label}.{}", instance(Category::RelationalDatabase));
     assert_eq!(joined, label, "two attach of one runner and group hold one label");
     assert_ne!(one.values.database, two.values.database, "each test takes a copy of its own");
     assert_eq!((one.values.user.as_str(), one.values.host.as_str()), (one.values.database.as_str(), "127.0.0.1"), "each copy's owner is its own role");
@@ -324,7 +324,7 @@ async fn shared_server_found_without_its_pooler_is_made_again_whole() -> Result<
     let app = tempfile::tempdir()?;
     let request = json!({ "postgres": {} });
     let (mut attached, label) = Attached::started(&engine, home.path(), app.path(), 0).await?;
-    let server = format!("zirbana.fixture.{label}.postgres");
+    let server = format!("zirbana.fixture.{label}.{}", instance(Category::RelationalDatabase));
     let run = async {
         let first = attached.fixture(&request, "shared").await?;
         attached.release(first.handle).await?;

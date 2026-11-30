@@ -150,7 +150,7 @@ async fn exec_probe_that_exits_1_fails_naming_its_command() -> io::Result<()> {
     assert_matches!(
         &outcome,
         Err(SupervisorError::Missed { name: _, within, source: SupervisorError::Exited { command, status: 1, said: _ } })
-            if *within == Duration::from_secs(1) && command == "env 'PATH=/usr/bin:/bin:/usr/sbin:/sbin' false",
+            if *within == Duration::from_secs(1) && *command == format!("{:?}", std::process::Command::new("env").args(["PATH=/usr/bin:/bin:/usr/sbin:/sbin", "false"])),
         "{outcome:?}"
     );
     Ok(())

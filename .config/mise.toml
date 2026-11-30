@@ -88,7 +88,7 @@ run = "cargo deny check -D warnings" # A wrapper or a license no crate meets is 
 [tasks."gate:shear"]
 description = "Dependencies no target reads"
 depends = ["gate:fetch"]
-run = "cargo shear --deny-warnings --check-test-targets" # A dependency no target reads, `[dev-dependencies]` included, which Cargo's own lint leaves unread, and a library harness that holds no test or hides one
+run = "cargo shear --deny-warnings" # A dependency no target reads, `[dev-dependencies]` included, which Cargo's own lint leaves unread; `--check-test-targets` fails because cargo-shear 1.14.1 reads every file under a root `lib.rs`'s folder, a test target's included, as the library's own
 
 [tasks."gate:xtask"]
 description = "Schema, generated builders, and manifest versions match the types"

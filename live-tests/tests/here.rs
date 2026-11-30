@@ -5,6 +5,7 @@ use std::fs::Permissions;
 use std::io;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use bollard::errors::Error;
 use bollard::exec::StartExecResults;
@@ -96,6 +97,12 @@ async fn a_socket_with_no_daemon_names_the_command_that_starts_docker() -> io::R
     Ok(())
 }
 
+fn limactl(folder: &Path) -> Command {
+    let mut command = Command::new(folder.join("bin/limactl"));
+    command.env("LIMA_HOME", folder.join("lima")).env("PATH", format!("{}:{PATH}", folder.join("bin").display()));
+    command
+}
+
 fn stood_in(home: &Path, script: &str) -> io::Result<PathBuf> {
     let folder = home.join(".zirbana");
     fs_err::create_dir_all(folder.join("lima/zirbana"))?;
@@ -137,7 +144,7 @@ async fn a_listing_that_ends_other_than_0_is_refused() -> Result<(), Box<dyn cor
     let home = TempDir::new_in("/tmp")?;
     let folder = stood_in(home.path(), "exit 1")?;
     let observation = observe_guest(home.path(), OsStr::new(PATH)).await;
-    let line = format!("{} {}", folder.join("bin/limactl").display(), LISTED.join(" "));
+    let line = format!("{:?}", limactl(&folder).args(LISTED));
     assert_matches!(
         observation,
         Err(DockerError::Exited { at: At::Here, command, status: 1, said }) if command == line && said.is_empty(),
@@ -147,20 +154,20 @@ async fn a_listing_that_ends_other_than_0_is_refused() -> Result<(), Box<dyn cor
 }
 
 #[rstest]
-#[case::a_stop(Guest::Made { running: true, edits: Some(nev![".cpus = 1".to_owned()]) }, 0, "stop zirbana")]
-#[case::a_start_that_reads_none_of_its_file(Guest::Make, 1 << 20, "start --name zirbana '--tty=false' -")]
+#[case::a_stop(Guest::Made { running: true, edits: Some(nev![".cpus = 1".to_owned()]) }, 0, &["stop", "zirbana"])]
+#[case::a_start_that_reads_none_of_its_file(Guest::Make, 1 << 20, &["start", "--name", "zirbana", "--tty=false", "-"])]
 #[tokio::test]
-async fn a_refused_step_ends_the_rest(#[case] needed: Guest, #[case] bytes: usize, #[case] spoken: &str) -> Result<(), Box<dyn core::error::Error>> {
+async fn a_refused_step_ends_the_rest(#[case] needed: Guest, #[case] bytes: usize, #[case] words: &[&str]) -> Result<(), Box<dyn core::error::Error>> {
     let home = TempDir::new_in("/tmp")?;
     let seen = home.path().join("seen");
     let folder = stood_in(home.path(), &format!("printf '%s\\n' \"$*\" >> '{}'\nexit 3", seen.display()))?;
     let first = steps(&needed).into_iter().next().ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?.join(" ");
     let outcome = carried(&needed, &"#".repeat(bytes), home.path(), OsStr::new(PATH)).await;
-    let line = format!("{} {spoken}", folder.join("bin/limactl").display());
+    let line = format!("{:?}", limactl(&folder).args(words));
     assert_matches!(
         outcome,
         Err(DockerError::Exited { at: At::Here, command, status: 3, said }) if command == line && said.is_empty(),
-        "{needed:?}: the refused step's own exit, its line quoted as a shell reads it, where Lima closed its input before a file past the pipe's buffer was written"
+        "{needed:?}: the refused step's own exit, its command as std renders it, where Lima closed its input before a file past the pipe's buffer was written"
     );
     assert_eq!(fs_err::tokio::read_to_string(&seen).await?, format!("{first}\n"), "{needed:?}: no step after the refused one");
     Ok(())

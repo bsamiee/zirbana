@@ -53,7 +53,7 @@ async fn a_named_plan_reads_the_config_of_its_environment_and_refuses_each_faile
     }
     #[derive(Debug, PartialEq, Eq, Deserialize)]
     struct Row {
-        thing: String,
+        kind: String,
         name: String,
         on: Option<String>,
     }
@@ -128,15 +128,17 @@ async fn a_named_plan_reads_the_config_of_its_environment_and_refuses_each_faile
     let (code, printed, said) = holding;
     assert_eq!((code, said.as_str()), (Some(0), ""), "every secret held, the environment is planned as placed");
     let Plan { placed, routes } = serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(&printed)).map_err(Untried::Unplanned)?;
-    let search = Row { thing: "container".to_owned(), name: "search".to_owned(), on: Some("web".to_owned()) };
+    let search = Row { kind: "container".to_owned(), name: "search".to_owned(), on: Some("web".to_owned()) };
     assert_eq!((placed.contains(&search), routes), (true, Vec::new()), "the container lands on the one machine of its environment: {placed:?}");
     let absent = format!("error: Doppler's read of the config `staging` of its project `{project}` answered 404 Not Found: Could not find requested config 'staging'\n");
     assert_eq!(unconfigured, (Some(65), String::new(), absent), "a config the project lacks, refused with Doppler's reason as data the document names");
     let unauthorized = format!("error: Doppler's read of the config `production` of its project `{project}` answered 401 Unauthorized: Invalid Auth token\n");
     assert_eq!(refused, (Some(77), String::new(), unauthorized), "a token Doppler refuses, refused as a permission");
-    let unnamed = format!("error: `DOPPLER_TOKEN` is unset, where it reads the config `production` of Doppler's project `{project}`\n");
+    let unnamed = format!("error: `DOPPLER_TOKEN` is unset, where it reads the config `production` of Doppler project `{project}`\n");
     assert_eq!(unset, (Some(78), String::new(), unnamed), "no token, refused as configuration before any call");
-    let unsendable = format!("error: `DOPPLER_TOKEN` holds a byte no HTTP header carries, where it reads the config `production` of Doppler's project `{project}`: failed to parse header value\n");
+    let unsendable = format!(
+        "error: Doppler's read of the config `production` of its project `{project}` cannot send its token, which holds a byte no HTTP header carries: builder error: failed to parse header value\n"
+    );
     assert_eq!(unheadable, (Some(78), String::new(), unsendable), "a token no header carries, refused as configuration before any call");
     Ok(())
 }

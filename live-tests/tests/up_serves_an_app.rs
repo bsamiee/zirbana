@@ -1,6 +1,6 @@
 use core::error::Error;
 use core::time::Duration;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::os::unix::fs::PermissionsExt as _;
 use std::process::Stdio;
@@ -20,7 +20,8 @@ use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::process::Command;
 use tokio::time::{self, Instant};
 use zirbana_docker::{RELEASE, endpoint, reached};
-use zirbana_document::Os;
+use zirbana_document::postgres::POOLER;
+use zirbana_document::{Category, Os, instance};
 use zirbana_plan::{EngineHome, Own, Subfolder, kept};
 
 use crate::support::built;
@@ -122,7 +123,9 @@ async fn up_starts_each_part_an_exec_beside_it_reaches_and_its_end_removes_them(
         };
         let logins = time::timeout(Duration::from_mins(1), async {
             let mut database = PgConnection::connect(&value("ZIRBANA_DB_URL")?).await?;
-            let database = sqlx::query_as::<_, (String, String, i32)>("select current_user::text, current_database()::text, rolconnlimit from pg_roles where rolname = current_user")
+            let database = sqlx::query_as::<_, (String, String, i32, i32)>(
+                "select current_user::text, current_database()::text, rolconnlimit, current_setting('max_connections')::int - current_setting('superuser_reserved_connections')::int - current_setting('reserved_connections')::int from pg_roles where rolname = current_user",
+            )
                 .fetch_one(&mut database)
                 .await?;
             let mut pooled = PgConnection::connect(&value("ZIRBANA_DB_POOL_URL")?).await?;
@@ -162,17 +165,19 @@ async fn up_starts_each_part_an_exec_beside_it_reaches_and_its_end_removes_them(
     swept?;
     let started = held.keys().cloned().collect::<Vec<_>>();
     let project = format!("zirbana.{BACKEND}.local");
-    let parts = ["postgres", "postgres-pgbouncer", "seaweedfs", "valkey-cache", "valkey-key-value"].map(|part| format!("{project}.{part}"));
-    assert_eq!(started, parts, "one part per category and member, PgBouncer beside PostgreSQL");
+    let [main, bucket, valkey, keys, proxy] =
+        [Category::RelationalDatabase, Category::ObjectStorage, Category::Cache, Category::KeyValue, Category::ReverseProxy].map(|category| instance(category).to_string());
+    let parts = BTreeSet::from([main.clone(), format!("{main}-{POOLER}"), bucket.clone(), valkey.clone(), keys.clone(), proxy]).into_iter().map(|part| format!("{project}.{part}")).collect::<Vec<_>>();
+    assert_eq!(started, parts, "one part per instance, PgBouncer beside PostgreSQL, Traefik before the web process");
     assert!(labels.iter().all(|label| label.as_deref() == Some(&*format!("{BACKEND}.local"))), "each part holds `<backend>.local`: {labels:?}");
-    let named = ["postgres", "seaweedfs", "valkey-cache", "valkey-key-value"].map(|part| printed.iter().any(|line| line.starts_with(&format!("part {part}: 127.0.0.1:"))));
+    let named = [main, bucket, valkey, keys].map(|part| printed.iter().any(|line| line.starts_with(&format!("part {part}: 127.0.0.1:"))));
     assert_eq!((named, printed.last().map(String::as_str)), ([true; 4], Some("file ./portfolio/zirbana/resources.ts")), "each part and the app's file: {printed:?}");
-    let (status, database, pooled, cache, sessions, got) = reached;
+    let (status, (user, database, limit, capacity), pooled, cache, sessions, got) = reached;
     let role = "portfolio_db".to_owned();
     assert_eq!(
-        (status, database, pooled, cache.as_str(), sessions.as_str(), got.as_str()),
-        (Some(0), (role.clone(), role.clone(), 2 * 4 + 2), (role,), "yes", "yes", "kept"),
-        "the app's values reach each share from this computer, its database directly and through PgBouncer, and its role's limit of one copy of each of its two processes"
+        (status, (user, database, (3..capacity).contains(&limit)), pooled, cache.as_str(), sessions.as_str(), got.as_str()),
+        (Some(0), (role.clone(), role.clone(), true), (role,), "yes", "yes", "kept"),
+        "the app's values reach each share from this computer, its database directly and through PgBouncer, and its role's limit of {limit} holds its two processes and its exec's session within the server's {capacity}"
     );
     let ids = |listed: &BTreeMap<String, ContainerSummary>| listed.values().map(|summary| summary.id.clone()).collect::<Vec<_>>();
     assert_eq!(ids(&beside), ids(&held), "an `exec` beside `up` joins its parts and starts no second");
