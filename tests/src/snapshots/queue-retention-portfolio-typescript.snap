@@ -11,8 +11,13 @@ const hiding = Object.defineProperty({}, "toJSON", {
     },
 });
 
-const sealed = <const Open extends object, const Secret extends object>(open: Open, secret: Secret): Open & Secret =>
-    Object.setPrototypeOf(Object.defineProperties(open, Object.fromEntries(Object.entries(secret).map(([key, value]) => [key, { get: () => value, enumerable: true }]))), hiding);
+const sealed = <const Fields extends object>(fields: Fields, secret: readonly (keyof Fields)[]): Fields => {
+    Reflect.setPrototypeOf(Object.defineProperties(fields, Object.fromEntries(secret.map((key) => {
+        const value = fields[key];
+        return [key, { get: () => value, enumerable: true }];
+    }))), hiding);
+    return fields;
+};
 
 export interface Queue {
     readonly store: "postgres";
@@ -47,9 +52,9 @@ export const resources = (): Resources => {
         return value === "true";
     };
     const found: Resources = {
-        jobs: sealed({ store: word("ZIRBANA_JOBS_STORE", "postgres"), name: text("ZIRBANA_JOBS_NAME"), tls: flag("ZIRBANA_JOBS_TLS") }, { url: text("ZIRBANA_JOBS_URL") }),
-        mail: sealed({ store: word("ZIRBANA_MAIL_STORE", "postgres"), name: text("ZIRBANA_MAIL_NAME"), tls: flag("ZIRBANA_MAIL_TLS") }, { url: text("ZIRBANA_MAIL_URL") }),
-        uploads: sealed({ store: word("ZIRBANA_UPLOADS_STORE", "postgres"), name: text("ZIRBANA_UPLOADS_NAME"), tls: flag("ZIRBANA_UPLOADS_TLS") }, { url: text("ZIRBANA_UPLOADS_URL") }),
+        jobs: sealed({ store: word("ZIRBANA_JOBS_STORE", "postgres"), url: text("ZIRBANA_JOBS_URL"), name: text("ZIRBANA_JOBS_NAME"), tls: flag("ZIRBANA_JOBS_TLS") }, ["url"]),
+        mail: sealed({ store: word("ZIRBANA_MAIL_STORE", "postgres"), url: text("ZIRBANA_MAIL_URL"), name: text("ZIRBANA_MAIL_NAME"), tls: flag("ZIRBANA_MAIL_TLS") }, ["url"]),
+        uploads: sealed({ store: word("ZIRBANA_UPLOADS_STORE", "postgres"), url: text("ZIRBANA_UPLOADS_URL"), name: text("ZIRBANA_UPLOADS_NAME"), tls: flag("ZIRBANA_UPLOADS_TLS") }, ["url"]),
     };
     if (refused.length > 0) throw new Error(`app portfolio cannot read its resources: ${refused.join(", ")}: start it with \`zirbana exec portfolio -- <command>\``);
     return found;

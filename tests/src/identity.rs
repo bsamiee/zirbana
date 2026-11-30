@@ -48,7 +48,7 @@ fn folder_that_is_no_utf8_is_refused_by_the_folder_rule() {
 #[test]
 fn resolved_probe_writes_the_text_its_stated_form_reads_back() -> Result<(), Refusal> {
     let resolved = Http { port: const { NonZero::new(9100).unwrap() }, path: const { HttpPath::from_static("/metrics") } };
-    assert_eq!(resolved.to_string().parse::<Http>()?, Http { port: Some(resolved.port), path: resolved.path.clone() }, "a probe holding port 9100");
+    assert_eq!(resolved.to_string().parse::<Http>()?, Http { port: Some(resolved.port), path: resolved.path }, "a probe holding port 9100");
     Ok(())
 }
 

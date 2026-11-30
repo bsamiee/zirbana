@@ -141,7 +141,7 @@ fn builder(module: &Module<'_>, home: &Module<'_>, exported: &str) -> js::Tokens
 
 fn named(site: Site<'_, '_>, name: &str) -> js::Tokens {
     match site.read.shapes.get(name) {
-        Some((home, _)) if home != site.module => quote!($(js::import(path(site.module, home), format!("type {name}")).with_alias(name))),
+        Some((home, _)) if home != site.module => quote!(import($(quoted(path(site.module, home)))).$name),
         Some(_) | None => quote!($name),
     }
 }
@@ -450,18 +450,20 @@ fn function(site: Site<'_, '_>, built: &Builder<'_>) -> js::Tokens {
             quote!($(if !narrowed.is_empty() { <$(for (field, attach) in kept_maps join (, ) => $(kept(field)) extends { readonly [key: string]: $(named(site, attach.row)) })> }))
         }
 
-        fn parameters(site: Site<'_, '_>, built: &Builder<'_>, narrowed: &[&str], overload: bool) -> Vec<js::Tokens> {
+        fn parameters(site: Site<'_, '_>, built: &Builder<'_>, narrowed: &[&str], overload: bool, widened: Option<&str>) -> Vec<js::Tokens> {
             let [arguments, _] = description::passed(&built.made);
             let unit = description::said(&built.made);
             let last = arguments.iter().rposition(|(field, _, _)| narrowed.contains(field));
+            let passed = passing(site, built, narrowed, None);
             let arguments = arguments.iter().enumerate().map(|(index, (field, placed, place))| match place {
                 ParameterKind::Name { word: _, part } => quote!($(*part): string),
                 ParameterKind::Argument | ParameterKind::Option | ParameterKind::Kernel(_) => {
                     let required = (placed.required && unit.is_none()) || last.is_some_and(|last| index <= last);
-                    quote!($(*field)$(if !required { ? }): $(accepted(site, field, placed, narrowed)))
+                    let record = passed.as_ref().filter(|_| widened == Some(*field)).map(|(record, _)| quote!($[' ']| $record));
+                    quote!($(*field)$(if !required { ? }): $(accepted(site, field, placed, narrowed))$record)
                 }
             });
-            let options = passing(site, built, narrowed, None).map(|(record, optional)| match (optional, overload) {
+            let options = passed.as_ref().map(|(record, optional)| match (*optional, overload) {
                 (true, true) => quote!(options?: $record),
                 (true, false) => quote!(options: $record = {}),
                 (false, _) => quote!(options: $record),
@@ -484,22 +486,36 @@ fn function(site: Site<'_, '_>, built: &Builder<'_>) -> js::Tokens {
         let (returns, documented, value) = (returns(site, built), documented(built), body(site, built));
         let fields = description::placing(&built.made);
         let (held, optional): (Vec<_>, Vec<_>) = built.attached.iter().map(|(field, _)| *field).partition(|field| fields.iter().any(|(placed, stated, _)| placed == field && stated.required));
-        let overloads = (0..1_usize << optional.len()).rev().filter(|_| !optional.is_empty()).map(|set| {
+        let [arguments, _] = description::passed(&built.made);
+        let rebound = arguments
+            .split_last()
+            .filter(|((_, placed, _), before)| {
+                !placed.required && matches!(placed.node.shape, Shape::String) && before.iter().all(|(_, earlier, _)| earlier.required) && passing(site, built, &held, None).is_some()
+            })
+            .map(|((argument, _, _), _)| *argument);
+        let overloads = (0..1_usize << optional.len()).rev().filter(|_| !optional.is_empty() || rebound.is_some()).map(|set| {
             let chosen = optional.iter().enumerate().filter(|(index, _)| set & (1 << index) != 0).map(|(_, field)| field);
             let narrowed = iter::chain(&held, chosen).copied().collect::<Vec<_>>();
             let generic = generics(site, built, &narrowed);
-            let taken = parameters(site, built, &narrowed, true);
+            let taken = parameters(site, built, &narrowed, true, None);
             let given = narrowing(site, built, &returns, &narrowed);
+            let alone = rebound
+                .filter(|argument| !narrowed.contains(argument))
+                .and_then(|_| passing(site, built, &narrowed, None))
+                .map(|(record, _)| quote!(export function $name$(&generic)($(for parameter in &taken[..arguments.len() - 1] => $parameter,$[' '])options: $record): $(&given);));
             quote! {
                 $(&documented)
-                export function $name$generic($(for parameter in taken join (, ) => $parameter)): $given;
+                export function $name$(&generic)($(for parameter in taken join (, ) => $parameter)): $(&given);
+                $alone
             }
         });
-        let (generic, taken, given) = (generics(site, built, &held), parameters(site, built, &held, false), narrowing(site, built, &returns, &held));
+        let (generic, taken, given) = (generics(site, built, &held), parameters(site, built, &held, false, rebound), narrowing(site, built, &returns, &held));
+        let rebinding = rebound.map(|argument| quote!(if (typeof $argument === "object") [$argument, options] = [undefined, $argument];));
         quote! {
             $(for overload in overloads => $overload$['\r'])
-            $(if optional.is_empty() { $(&documented) })
+            $(if optional.is_empty() && rebound.is_none() { $(&documented) })
             export function $name$generic($(for parameter in taken join (, ) => $parameter)): $given {
+                $rebinding
                 $value
             }
         }

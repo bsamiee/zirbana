@@ -11,8 +11,13 @@ const hiding = Object.defineProperty({}, "toJSON", {
     },
 });
 
-const sealed = <const Open extends object, const Secret extends object>(open: Open, secret: Secret): Open & Secret =>
-    Object.setPrototypeOf(Object.defineProperties(open, Object.fromEntries(Object.entries(secret).map(([key, value]) => [key, { get: () => value, enumerable: true }]))), hiding);
+const sealed = <const Fields extends object>(fields: Fields, secret: readonly (keyof Fields)[]): Fields => {
+    Reflect.setPrototypeOf(Object.defineProperties(fields, Object.fromEntries(secret.map((key) => {
+        const value = fields[key];
+        return [key, { get: () => value, enumerable: true }];
+    }))), hiding);
+    return fields;
+};
 
 export interface Cache {
     readonly host: string;
@@ -72,7 +77,7 @@ export const resources = (): Resources => {
     const text = (name: string): string => read(name) ?? "";
     const port = (name: string): number => {
         const value = read(name);
-        if (value !== undefined && !(/^[1-9][0-9]{0,4}$/.test(value) && Number(value) <= 65535)) refused.push(`${name} holds ${JSON.stringify(value)}, not a port from 1 to 65535`);
+        if (value !== undefined && !(/^[1-9][0-9]{0,4}$/u.test(value) && Number(value) <= 65535)) refused.push(`${name} holds ${JSON.stringify(value)}, not a port from 1 to 65535`);
         return Number(value);
     };
     const word = <Word extends string>(name: string, word: Word): Word => {
@@ -86,10 +91,10 @@ export const resources = (): Resources => {
         return value === "true";
     };
     const found: Resources = {
-        cache: sealed({ host: text("ZIRBANA_CACHE_HOST"), port: port("ZIRBANA_CACHE_PORT"), user: text("ZIRBANA_CACHE_USER"), prefix: text("ZIRBANA_CACHE_PREFIX"), tls: flag("ZIRBANA_CACHE_TLS") }, { password: text("ZIRBANA_CACHE_PASSWORD"), url: text("ZIRBANA_CACHE_URL") }),
-        db: sealed({ host: text("ZIRBANA_DB_HOST"), port: port("ZIRBANA_DB_PORT"), user: text("ZIRBANA_DB_USER"), database: text("ZIRBANA_DB_DATABASE"), tls: flag("ZIRBANA_DB_TLS") }, { password: text("ZIRBANA_DB_PASSWORD"), url: text("ZIRBANA_DB_URL"), poolUrl: text("ZIRBANA_DB_POOL_URL"), readUrl: text("ZIRBANA_DB_READ_URL") }),
-        inbox: sealed({ store: word("ZIRBANA_INBOX_STORE", "postgres"), name: text("ZIRBANA_INBOX_NAME"), tls: flag("ZIRBANA_INBOX_TLS") }, { url: text("ZIRBANA_INBOX_URL") }),
-        thumbs: sealed({ endpoint: text("ZIRBANA_THUMBS_ENDPOINT"), region: text("ZIRBANA_THUMBS_REGION"), bucket: text("ZIRBANA_THUMBS_BUCKET"), accessKeyId: text("ZIRBANA_THUMBS_ACCESS_KEY_ID"), tls: flag("ZIRBANA_THUMBS_TLS"), forcePathStyle: true, requestChecksumCalculation: "WHEN_REQUIRED" }, { secretAccessKey: text("ZIRBANA_THUMBS_SECRET_ACCESS_KEY") }),
+        cache: sealed({ host: text("ZIRBANA_CACHE_HOST"), port: port("ZIRBANA_CACHE_PORT"), user: text("ZIRBANA_CACHE_USER"), password: text("ZIRBANA_CACHE_PASSWORD"), prefix: text("ZIRBANA_CACHE_PREFIX"), url: text("ZIRBANA_CACHE_URL"), tls: flag("ZIRBANA_CACHE_TLS") }, ["password", "url"]),
+        db: sealed({ host: text("ZIRBANA_DB_HOST"), port: port("ZIRBANA_DB_PORT"), user: text("ZIRBANA_DB_USER"), password: text("ZIRBANA_DB_PASSWORD"), database: text("ZIRBANA_DB_DATABASE"), url: text("ZIRBANA_DB_URL"), poolUrl: text("ZIRBANA_DB_POOL_URL"), readUrl: text("ZIRBANA_DB_READ_URL"), tls: flag("ZIRBANA_DB_TLS") }, ["password", "url", "poolUrl", "readUrl"]),
+        inbox: sealed({ store: word("ZIRBANA_INBOX_STORE", "postgres"), url: text("ZIRBANA_INBOX_URL"), name: text("ZIRBANA_INBOX_NAME"), tls: flag("ZIRBANA_INBOX_TLS") }, ["url"]),
+        thumbs: sealed({ endpoint: text("ZIRBANA_THUMBS_ENDPOINT"), region: text("ZIRBANA_THUMBS_REGION"), bucket: text("ZIRBANA_THUMBS_BUCKET"), accessKeyId: text("ZIRBANA_THUMBS_ACCESS_KEY_ID"), secretAccessKey: text("ZIRBANA_THUMBS_SECRET_ACCESS_KEY"), tls: flag("ZIRBANA_THUMBS_TLS"), forcePathStyle: true, requestChecksumCalculation: "WHEN_REQUIRED" }, ["secretAccessKey"]),
     };
     if (refused.length > 0) throw new Error(`app resize cannot read its resources: ${refused.join(", ")}: start it with \`zirbana exec resize -- <command>\``);
     return found;

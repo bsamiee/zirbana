@@ -10,8 +10,7 @@ use serde_json::error::Category;
 use serde_path_to_error::{Path, Segment};
 use zirbana_worker::{Answer, Call, Cancel, Complete, Envelope, Lease, Open, Outcome, Poll, Queue, Reason, Reply, Retry, Send, Source, Stop, Stream, Time, Waited};
 
-use crate::cases::Failed;
-use crate::decoded;
+use crate::cases::{Failed, decoded};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -122,6 +121,34 @@ fn calls_decode_each_by_its_one_key() -> Result<(), serde_path_to_error::Error<s
     Ok(())
 }
 
+#[test]
+fn step_decodes_a_result_of_null_apart_from_no_result() -> Result<(), serde_path_to_error::Error<serde_json::Error>> {
+    let null = decoded::<Call>(r#"{"step":{"id":"7","delivery":"8","name":"notify","result":null}}"#)?;
+    let absent = decoded::<Call>(r#"{"step":{"id":"7","delivery":"8","name":"notify"}}"#)?;
+    assert_matches!(
+        (null, absent),
+        (Call::Step { id: _, delivery: _, name: _, result: Some(result) }, Call::Step { id: _, delivery: _, name: _, result: None }) if result.get() == "null",
+        "a step recording `null`, then one looking its result up"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "schemars")]
+#[test]
+fn schema_states_the_default_and_bounds_of_each_field_an_opening_leaves_out() -> Result<(), Failed> {
+    let (open, stop) = (serde_json::to_value(schemars::schema_for!(Open))?, serde_json::to_value(schemars::schema_for!(Stop))?);
+    let length = |schema: &serde_json::Value, pointer: &str| schema.pointer(pointer).map(|text| serde_json::from_value::<Time>(text.clone()).map(Time::get)).transpose();
+    let attempts = open.pointer("/properties/retry/default/attempts").and_then(serde_json::Value::as_u64);
+    let bounds = ["minimum", "maximum"].map(|bound| open.pointer(&format!("/$defs/Attempts/{bound}")).and_then(serde_json::Value::as_u64));
+    let lengths = (length(&open, "/properties/retry/default/cap")?, length(&stop, "/properties/grace/default")?);
+    assert_eq!(
+        (attempts, bounds, lengths),
+        (Some(5), [Some(1), Some(2_147_483_646)], (Some(Duration::from_mins(5)), Some(Duration::from_secs(8)))),
+        "5 attempts of 1 to 2,147,483,646 under a cap of 5 minutes, and a grace of 8 seconds"
+    );
+    Ok(())
+}
+
 #[rstest]
 #[case::answer_with_a_field_no_form_holds(r#"{"retry":{"after":"10s"}}"#, |text: &str| decoded::<Outcome>(text).map(drop), &["retry", "after"])]
 #[case::answer_retrying_after_no_time(r#"{"retry":{"delay":"0s"}}"#, |text: &str| decoded::<Outcome>(text).map(drop), &["retry", "delay"])]
@@ -216,8 +243,9 @@ fn shutdown_is_the_one_word_of_its_answer() -> Result<(), Failed> {
 #[test]
 fn replies_answer_each_call_under_its_key() -> Result<(), Failed> {
     let replies = vec![
-        Reply::Step(Some(decoded(r#"{"id":"ch_1"}"#)?)),
-        Reply::Step(None),
+        Reply::Step { result: Some(decoded(r#"{"id":"ch_1"}"#)?) },
+        Reply::Step { result: None },
+        Reply::Step { result: Some(decoded("null")?) },
         Reply::Sleep(false),
         Reply::Wait(Some(Waited::Event(decoded(r#"{"by":"ana"}"#)?))),
         Reply::Wait(Some(Waited::Timeout)),
@@ -228,10 +256,17 @@ fn replies_answer_each_call_under_its_key() -> Result<(), Failed> {
     assert_snapshot!(serde_json::to_string_pretty(&replies)?, @r#"
     [
       {
-        "step": {"id":"ch_1"}
+        "step": {
+          "result": {"id":"ch_1"}
+        }
       },
       {
-        "step": null
+        "step": {}
+      },
+      {
+        "step": {
+          "result": null
+        }
       },
       {
         "sleep": false

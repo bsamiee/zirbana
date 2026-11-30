@@ -198,7 +198,7 @@ fn proxied_parts_on_one_container_port_are_refused_as_a_duplicate_of_that_port()
     let instance = |name: &str| Name::try_new(name).map(|named| Subject::Thing { kind: Kind::Instance, name: named });
     let duplicate = nev![Refusal::Duplicate { subject: Subject::Port(S3), by: nebts![instance("object-storage")?, instance("archive")?] }];
     let got = parts(&tools()?, formed, &[], &daemon()?).map_err(Vec::from);
-    assert_matches!(got, Err(failures) if matches!(&failures[..], [PlanError::Refused(refused)] if *refused == duplicate), "two object storage instances fronted at 8333");
+    assert_matches!(got, Err(failures) if matches!(&*failures, [PlanError::Refused(refused)] if *refused == duplicate), "two object storage instances fronted at 8333");
     Ok(())
 }
 
@@ -206,18 +206,18 @@ fn proxied_parts_on_one_container_port_are_refused_as_a_duplicate_of_that_port()
 fn part_is_refused_where_a_unit_has_no_kept_port_a_declared_name_or_too_long_a_name() -> Result<(), Failure> {
     let unported = nev![(Name::try_new("cache")?, SERVED), (Name::try_new("cache-pooler")?, POOLED)];
     let got = parted("cache", nev![server(), pooler()], &[], &[])?.map_err(Vec::from);
-    assert_matches!(got, Err(failures) if matches!(&failures[..], [PlanError::Unported { ports }] if *ports == unported), "both ports kept by no record");
+    assert_matches!(got, Err(failures) if matches!(&*failures, [PlanError::Unported { ports }] if *ports == unported), "both ports kept by no record");
     let thing = |kind, name: &str| Name::try_new(name).map(move |named| Subject::Thing { kind, name: named });
     let duplicate = nev![Refusal::Duplicate { subject: thing(Kind::Container, "cache-pooler")?, by: nebts![thing(Kind::Container, "cache-pooler")?, thing(Kind::Instance, "cache")?] }];
     assert_matches!(
         parted("cache", nev![server(), pooler()], &[(SERVED, 49155), (POOLED, 49156)], &[row("cache-pooler", "", Os::Linux)?, row("cache-replica", "", Os::Linux)?])?.map_err(Vec::from),
-        Err(failures) if matches!(&failures[..], [PlanError::Refused(refused)] if *refused == duplicate),
+        Err(failures) if matches!(&*failures, [PlanError::Refused(refused)] if *refused == duplicate),
         "a declared container under the pooler's name, and one under no name of the part"
     );
     let long = nev![Refusal::Value { rule: Rule::Name, found: format!("{}-pooler", "c".repeat(57)) }];
     assert_matches!(
         parted(&"c".repeat(57), nev![server(), pooler()], &[(SERVED, 49155), (POOLED, 49156)], &[])?.map_err(Vec::from),
-        Err(failures) if matches!(&failures[..], [PlanError::Refused(refused)] if *refused == long),
+        Err(failures) if matches!(&*failures, [PlanError::Refused(refused)] if *refused == long),
         "an instance of 57 letters, whose pooler's name holds 64"
     );
     Ok(())
@@ -293,7 +293,9 @@ fn network_of_a_fixture_is_held_by_its_session_and_a_backends_by_its_project_alo
         labelled.collect::<Vec<_>>()
     };
     let sessioned = labels([("zirbana.project", "fixture.laptop"), ("zirbana.session", "laptop"), ("zirbana.engine", env!("CARGO_PKG_VERSION"))]);
-    let fixture = planned(&Project::Fixture { label: read::<Label>(br#""laptop""#)?, own: None }, &[], slice::from_ref(&cache), &Observed::default())?;
+    let (laptop, ports) = (Project::Fixture { label: read::<Label>(br#""laptop""#)?, own: None }, kept(&[(SERVED, 49155)]));
+    let held = parts(&laptop, vec![formed("cache", Category::Cache, Member::Valkey, nev![server()], &ports)?], &[], &daemon()?)?;
+    let fixture = planned(&laptop, &[], &held, &Observed::default())?;
     assert_eq!(created(fixture), [sessioned], "a fixture's project of one part, which its session holds");
     let alone = planned(&tools()?, &[], slice::from_ref(&cache), &Observed::default())?;
     assert_eq!(created(alone), [labels([("zirbana.project", PROJECT)])], "a backend's project of one session-held part");
@@ -319,7 +321,11 @@ fn object_storage_network_is_made_under_the_session_its_parts_share_and_left_whi
     let fronted = Network { name: Some("zirbana.tools.local.object-storage".to_owned()), labels: Some(labels([("zirbana.project", PROJECT)])), ..Network::default() };
     let storage = made.first().map(|machine| holding(machine.units.first())).ok_or(Failure::Containers(0))?;
     let held = planned(&tools()?, &[], &[], &Observed { containers: vec![storage], networks: vec![owned(), fronted.clone()], ..Observed::default() })?;
-    assert_eq!(held.cleared, Vec::new(), "object storage running under `up`, which its session holds");
+    assert_eq!(
+        held.cleared,
+        [Change::RemoveNetwork { name: "zirbana.tools.local".to_owned() }],
+        "object storage running under `up` keeps its own network, which its session holds, and no container joins the project's"
+    );
     let ended = planned(&tools()?, &[], &[], &Observed { networks: vec![owned(), fronted], ..Observed::default() })?;
     let removed = ["zirbana.tools.local", "zirbana.tools.local.object-storage"].map(|name| Change::RemoveNetwork { name: name.to_owned() });
     assert_eq!(ended.cleared, removed, "no container left once its session ended");

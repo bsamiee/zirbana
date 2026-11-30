@@ -264,17 +264,34 @@ Check refuses each route and zone that a reader could read more than one way:
 - Zones of one label pass check, and their vendor refuses each at planning, as Cloudflare refuses `zone:a.b`
 - Cloudflare's grammar needs a dot and a last label of 2 to 20 characters
 
-Zone records:
-- `cloudflare.zone(domain)` is found by `zones-get` with its `name` and the token's one account, and taken by `Import` where found
-- Zones the account lacks are created by `zones-post` of type `full`, and `plan` prints the nameservers its registrar must name
-- Records of a new zone wait on a `Gate` until it reads `active`, since the registrar's delegation is a person's act at the registrar
+`zone` takes a zone at each DNS vendor the matrix holds machines or stores at, `<vendor>.zone(domain)`: Cloudflare, Route 53, Cloud DNS, Azure DNS, and DigitalOcean:
+
+| [INDEX] | [FORM]              | [ZONE]                                | [CHANGE]                           | [RECOVERY]                      |
+| :-----: | :------------------ | :------------------------------------ | :--------------------------------- | :------------------------------ |
+|  [01]   | `cloudflare.zone`   | `zones-get`, `zones-post` (`full`)    | Batch, atomic                      | Records listed by name          |
+|  [02]   | `aws.zone`          | `CreateHostedZone`, `CallerReference` | `ChangeResourceRecordSets`, atomic | `GetChange` of its id, `INSYNC` |
+|  [03]   | `google.zone`       | `managedZones.create` by zone name    | `changes.create`, atomic           | `changes.get` of its id         |
+|  [04]   | `azure.zone`        | `Zones_CreateOrUpdate` in its group   | Each set under `If-Match`          | `RecordSets_Get`, its `etag`    |
+|  [05]   | `digitalocean.zone` | `domains_create`, `domains_get`       | One call per record, no batch      | `domains_list_records` by name  |
+
+Zones:
+- Each zone is found at its vendor by its domain in the credential's account, taken by `Import` where found, and created where absent
+- Route 53, Cloud DNS, and Azure DNS hold 2 zones of one domain, so a zone is found again by its recorded id, and a second one is refused by name
+- Zones the engine creates print the nameservers their registrar must name, and their records wait on a `Gate` until the delegation answers them
 - Removed zones are forgotten, never deleted, since a zone holds a person's records beside the engine's
-- Records are kinds of the environment unit, each marked by its `comment`, `zirbana <backend> <environment>`, since tags need Pro and comments hold 100 characters on Free
-- Records with no mark are a person's and are kept, and a wanted record at a name one holds is refused by name, its `Import` a stated act
-- Records changed together go through `dns-records-for-a-zone-batch-dns-records`, which runs its deletes, patches, puts, and posts in that order as one transaction
-- One batch per zone and plan swaps a name's A records for its CNAME, which can share no name with an address record
-- Plans changing or deleting over 30 percent of a zone's marked records, where it holds 10 or more, are refused naming the share, as octoDNS does
-- Recovery after an ambiguous create lists records by `name`, `type`, and `comment.exact`
+- Each zone takes its vendor's own credential variable, so a zone at the vendor of the environment's machines adds no credential
+
+Records:
+- Records are kinds of the environment unit, owned in its state by address, name and type, with the values last applied, as `external-dns` owns by its registry
+- Vendors holding a record mark take one as an extra: Cloudflare's `comment`, `zirbana <backend> <environment>`, and Azure DNS's record set `metadata`
+- Route 53, Cloud DNS, and DigitalOcean hold no mark on a record, so state alone owns there
+- Records state does not hold are a person's and are kept, and a wanted record at a name and type one holds is refused by name, its `Import` a stated act
+- Plans changing or deleting over 30 percent of a zone's owned records, where it holds 10 or more, are refused naming the share, as octoDNS does
+- Route 53's and Cloud DNS's deletions name the exact values last applied, so a record a person changed fails the change, which reads as drift
+- Azure DNS writes each record set under `If-Match` of the `etag` read, and `If-None-Match: *` for a new one, so a person's change fails the write
+- DigitalOcean takes no condition, so its writes follow a read at the same apply, and a record changed between them reads as drift at the next plan
+- One change per zone and plan swaps a name's A records for its CNAME where the vendor batches, Cloudflare, Route 53, and Cloud DNS
+- Azure DNS and DigitalOcean delete the A records before the CNAME's create, and `plan` states that gap of one call per name
 
 ## [07]-[EDGE]
 
@@ -282,18 +299,18 @@ Edge takes its form from the environment's `forms`, else the backend's, else its
 
 Every edge form gives each host it serves a certificate, a removal of a dead machine from new requests, and nearest-region routing or its stated absence:
 
-| [INDEX] | [FORM]                | [CERTIFICATE]           | [DEAD_MACHINE]                      | [NEAREST] | [REACHES]                |
-| :-----: | :-------------------- | :---------------------- | :---------------------------------- | :-------- | :----------------------- |
-|  [01]   | Self-hosted           | Engine's, by DNS-01     | Edge check withdraws or moves an IP | None      | Machines' public address |
-|  [02]   | `cloudflare.tunnel()` | Cloudflare's, one level | Connector gone                      | Closest   | Outbound connectors      |
+| [INDEX] | [FORM]                | [CERTIFICATE]           | [DEAD_MACHINE]                      | [NEAREST] | [REACHES]                         |
+| :-----: | :-------------------- | :---------------------- | :---------------------------------- | :-------- | :-------------------------------- |
+|  [01]   | Self-hosted           | Engine's, by DNS-01     | Edge check withdraws or moves an IP | None      | Public machines, else its ingress |
+|  [02]   | `cloudflare.tunnel()` | Cloudflare's, one level | Connector gone                      | Closest   | Outbound connectors               |
 
 - Hosts a form cannot serve take the self-hosted form, which `plan` prints with the fact that sent each
-- Environments with no machine holding a public address serve those hosts through the Tunnel's own vendor features, as its section states
+- Self-hosted form serves every route field the same at every vendor and plan, so no field needs a vendor's top plan
 - Changes of form, of a whole environment or of one host, are a move the plan derives and shows
 - Machine vendors' load balancers are no edge form: a Tunnel gives connector health and the nearest connector where the zone is Cloudflare's
 
 Under the self-hosted form:
-- Each host is an A and AAAA record per machine with a public address, DNS-only, at a 60 s TTL, Cloudflare's floor outside Enterprise
+- Each host is an A and AAAA record per machine with a public address, at a 60 s TTL, and DNS-only under a Cloudflare zone
 - Firewall opens 443 and each `{ tcp }` route's port on those machines
 - Every machine with a public address runs an edge check every 10 s, an operation of housekeeping on its own timer, pinging each peer's public address
 - 3 failures in a row take the environment's edge lease, so one checker acts
@@ -312,7 +329,7 @@ Under the self-hosted form:
 - Under `'cluster'` these are Gateway listeners with frontend validation by `caCertificateRefs`, and `TLSRoute` in `Passthrough` or `Terminate`
 
 Under `cloudflare.tunnel()`:
-- Its zone is Cloudflare's, and another zone vendor's is refused at check
+- Cloudflare proxies a Tunnel's CNAME only on a zone at Cloudflare, so under another zone vendor every host takes the self-hosted form, which `plan` prints
 - Each host it serves is a proxied CNAME to `<tunnel>.cfargotunnel.com`, of one remotely managed tunnel per environment, its token in the secret store
 - Tunnels are made by `cloudflare-tunnel-create-a-cloudflare-tunnel` with `config_src` `cloudflare`, named `<backend>-<environment>`, and found again by name with `is_deleted` false
 - Its ingress is one `cloudflare-tunnel-configuration-put-configuration` of the whole configuration, which the environment unit owns alone
@@ -325,18 +342,26 @@ Under `cloudflare.tunnel()`:
 - Connectors dial out on port 7844, so a machine with no public address carries one as any other
 - Every such host shares Cloudflare's proxy and its failures, which `plan` states once per zone
 - Cloudflare ends WebSockets when it restarts its servers
-- Self-hosted form takes a route stating `ca`, since Cloudflare verifies a customer's own CA on Enterprise alone, five per account
-- Self-hosted form takes a `{ tcp }` route, since Spectrum TCP is an Enterprise add-on and a Tunnel carries TCP only to a client running `cloudflared`
+- Self-hosted form takes a route stating `ca`, since Cloudflare verifies a customer's own CA on its top plan alone
+- Self-hosted form takes a `{ tcp }` route, since a Tunnel carries TCP only to a client running `cloudflared`
 - Self-hosted form takes a name of more than one label, since Universal SSL covers apex and first-level names alone
 - Self-hosted form takes a `timeout` past 125 s, since Cloudflare answers 524 there
 - Self-hosted form takes a host of a self-hosted bucket's objects, since bodies stop at 100 MB and the terms reserve large files to paid products
 
-Environments whose machines hold no public address serve each of those hosts at Cloudflare, since no other path reaches them:
-- `ca` is a Cloudflare Access application of the host with an mTLS rule on the route's CA, which Access holds on Zero Trust's pay-as-you-go plan
-- Names past one label take an advanced certificate pack each, ordered on the zone's Advanced Certificate Manager
-- `{ tcp }` routes are Spectrum TCP applications of `origin_direct` to the connector's private address over the Tunnel's virtual network
-- `timeout` past 125 s is the zone's `proxy_read_timeout`, up to 6,000 s, and a bucket host's large bodies take Enterprise's terms and 5 GB uploads
-- Spectrum TCP, a raised read timeout, and those terms are Enterprise's, so `plan` names the zone plan each such host needs
+ngrok's TCP endpoints take no chosen host or port, and Tailscale Funnel serves `ts.net` names alone, so neither serves a route at the Tunnel's parity.
+
+Tunnel's self-hosted member is a pair of ingress machines, Pangolin's, frp's, and inlets' shape over the tailnet every machine already joins:
+- Environments whose machines hold no public address, or no movable address, derive 2 ingress machines, which the self-hosted form's records name
+- Each is a rented machine of the smallest size its vendor sells, in the region holding most of the environment's machines, and recorded
+- Pairs sit in separate zones of that region where its vendor holds zones, else on separate hosts by the vendor's spread placement
+- Its vendor is the environment's machine vendor, else the backend's first rented machine's, and a backend renting none refuses those hosts by name
+- Each runs the baseline and Traefik as the edge, ending TLS by the engine's certificates and forwarding to the environment's proxies over the tailnet
+- Routes stating `ca` verify their caller's certificate there, and `{ tcp }` routes are `HostSNI` routers on their own port, as on a public machine
+- Traefik there bounds no body and waits each route's own `timeout`, so every route field holds as on the self-hosted form
+- Each holds a movable address and is an egress machine, so fixed egress holds where no machine has a public address
+- Each runs the edge check on the other, and a dead one's address moves to the survivor or its records leave, as for every public machine
+- Machines then take the survivor as their exit node, so egress leaves by its printed address
+- Pangolin and inlets run a public node private nodes dial out to, and Zirbana's machines reach theirs over the tailnet, with no second tunnel
 
 Cache rules of a Tunnel's hosts:
 - Each host takes one rule in the zone's entrypoint ruleset of phase `http_request_cache_settings`: edge TTL `bypass_by_default` and browser TTL from the origin, or its route's `responseCache`
@@ -422,7 +447,7 @@ Moves and failures keep the printed addresses:
 - Removed egress machines hand their movable address to the machine taking their place within one region, and `plan` prints a changed address as a change
 - Placement and releases move nothing, since the address belongs to its machine's chain and never to a container
 - Under `'cluster'` nodes are machines, so pods leave by the same exit nodes and addresses
-- Owned and Incus machines hold no movable address kind, so a location of them alone holds no fixed egress, which `plan` states with their addresses
+- Owned and Incus machines hold no movable address kind, so an environment of them alone egresses by its ingress machines, which hold one each
 
 Defaults and their reasons:
 - Egress machines per location number 2 to survive one machine's loss, and more would grow a partner's allowlist with the machine count
@@ -449,7 +474,8 @@ Let's Encrypt shapes the order's lifecycle, typed in Rust over RFC 8555's order 
 - Account is found again by `newAccount` with `onlyReturnExisting`
 - `newOrder` writes its order URL as the operation's `Receipt`, so recovery fetches that URL and downloads the certificate its order names
 - Boulder answers a repeated `newOrder` for one account and set of names with its unexpired `pending` or `ready` order, so a lost order URL is replayed safely
-- DNS-01 records are marked records of the zone, written before the challenge `POST` and deleted once the order is `valid` or `invalid`
+- DNS-01 records are owned records of the host's zone at its own vendor, as lego and cert-manager write `_acme-challenge` through each of the five
+- Each is written before the challenge `POST` and deleted once the order is `valid` or `invalid`
 - Each record is read at every authoritative server of its zone before its challenge `POST`, as lego checks propagation
 - Certificates lost with both keys and their order URL need a new order, which the 5 per 7 days limit bounds
 - Engine deletes no key before its certificate is stored

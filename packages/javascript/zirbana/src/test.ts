@@ -50,7 +50,7 @@ const attach = (): Promise<Ask> => {
         if (waiting.size === 0) child.unref();
     };
     const failed = (error: FixtureError): void => {
-        for (const id of waiting.keys()) settled(id, ({ reject }) => reject(error));
+        for (const id of waiting.keys()) settled(id, ({ reject }) => { reject(error); });
     };
     let next = 1;
     const ask: Ask = (method, params) => {
@@ -60,21 +60,24 @@ const attach = (): Promise<Ask> => {
         waiting.set(id, asked);
         child.ref();
         child.stdin.write(line, (error) => {
-            if (error) settled(id, ({ reject }) => reject(new FixtureError({ _tag: 'Unwritten' }, { cause: error })));
+            if (error) settled(id, ({ reject }) => { reject(new FixtureError({ _tag: 'Unwritten' }, { cause: error })); });
         });
         return asked.promise;
     };
     createInterface({ input: child.stdout }).on('line', (line) => {
         const read = answered(line);
-        if (read instanceof FixtureError) return failed(read);
+        if (read instanceof FixtureError) {
+            failed(read);
+            return;
+        }
         const settle =
             'error' in read
-                ? ({ reject }: PromiseWithResolvers<unknown>) => reject(new FixtureError({ _tag: 'Refused', ...read.error }))
-                : ({ resolve }: PromiseWithResolvers<unknown>) => resolve(read.result);
+                ? ({ reject }: PromiseWithResolvers<unknown>) => { reject(new FixtureError({ _tag: 'Refused', ...read.error })); }
+                : ({ resolve }: PromiseWithResolvers<unknown>) => { resolve(read.result); };
         for (const id of read.id === null ? [...waiting.keys()] : [read.id]) settled(id, settle);
     });
-    child.on('error', (cause) => failed(new FixtureError({ _tag: 'Unstarted', binary }, { cause })));
-    child.stdin.on('error', (cause) => failed(new FixtureError({ _tag: 'Unwritten' }, { cause })));
+    child.on('error', (cause) => { failed(new FixtureError({ _tag: 'Unstarted', binary }, { cause })); });
+    child.stdin.on('error', (cause) => { failed(new FixtureError({ _tag: 'Unwritten' }, { cause })); });
     child.on('close', (status, signal) => {
         attached = undefined;
         failed(new FixtureError({ _tag: 'Ended', status, signal }));
@@ -115,7 +118,9 @@ export const fixture = async <const Asked extends Request>(
     const ask = await (attached ??= attach());
     const given = await ask('fixture', { request, ...options });
     if (!fixed(given)) throw new FixtureError({ _tag: 'Unread', line: JSON.stringify(given) });
-    const release = async (): Promise<void> => void (await ask('release', { handle: given.handle }));
+    const release = async (): Promise<void> => {
+        await ask('release', { handle: given.handle });
+    };
     try {
         return Object.defineProperty(relationalDatabase(given.values), Symbol.asyncDispose, { value: release }) as Fixed<Asked> & AsyncDisposable;
     } catch (refused) {

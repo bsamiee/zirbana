@@ -263,7 +263,7 @@ fn runner_the_launcher_names_runs_a_definition_with_no_package_above_it() -> Res
 #[case::backend_json_cannot_hold(
     &[("backend.ts", r#"export default { schema: "<version>", backend: "tools", local: { docker: { cpus: NaN } } };"#)],
     ExitCode::Config,
-    &[r#""cpus" holds NaN"#, FAILED],
+    &[r#"`backend.ts` declares a backend JSON cannot hold: the value at `["local"]["docker"]["cpus"]` holds NaN"#, FAILED],
 )]
 #[case::python_backend_json_cannot_hold(
     &[("backend.py", concat!(
@@ -569,7 +569,7 @@ fn run_writing_app_files_records_its_root_and_gives_each_fixture_its_structure_f
     let named = roots.iter().map(|(name, bytes)| (name.len(), name.to_str().is_some_and(|text| text.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())), bytes.clone()));
     let canonical = fs_err::canonicalize(root.path())?.into_os_string().into_encoded_bytes();
     assert_eq!(
-        (ExitCode::try_from(output.status), file.contains(r#"{"postgres":{"extensions":["vector"],"structure":{"allow":[],"folder":"apps/shop/sql"}}}"#), named.collect::<Vec<_>>()),
+        (ExitCode::try_from(output.status), file.contains(r#"{"postgres":{"extensions":["vector"],"structure":{"folder":"apps/shop/sql","allow":[]}}}"#), named.collect::<Vec<_>>()),
         (Ok(ExitCode::Ok), true, vec![(12, true, canonical)]),
         "status, the request of `db` holding its `structure` as a path from the root, and one entry of 12 lowercase hex digits holding the root's canonical path: {file}"
     );

@@ -250,7 +250,6 @@ use_debug = "deny"  # `{:?}` in format strings, text people read renders through
 allow_attributes = "deny"  # `#[allow]` on lints, `#[expect]` reports once the suppressed lint stops firing
 allow_attributes_without_reason = "deny"  # `#[expect]` and `#[allow]` without `reason`, each suppression names the fact excusing it
 cfg_not_test = "deny"  # `#[cfg(not(test))]` code, tests run what product runs
-deprecated_attributes_without_note = "deny"  # `#[deprecated]` without `note`, each deprecation names its replacement
 redundant_test_prefix = "deny"  # `test_` prefixes on `#[test]` functions, each fact is stated once
 
 # --- [RESULTS]

@@ -26,8 +26,8 @@ fn rows() -> [Row; 3] {
 
 fn plan(shares: BTreeMap<String, Observed>) -> Result<Result<Vec<Step>, NEVec<Refusal>>, Refusal> {
     const FREE: u64 = 12_884_901_889;
-    let (owner, extensions, work) = (Owner::App { app: Id::try_from(Name::try_new("api")?)?, key: "db".parse()? }, BTreeSet::new(), rows());
     const CAPACITY: Capacity = Capacity { max_connections: 12, superuser_reserved_connections: 2, reserved_connections: 1, nofile: 1_000 };
+    let (owner, extensions, work) = (Owner::App { app: Id::try_from(Name::try_new("api")?)?, key: "db".parse()? }, BTreeSet::new(), rows());
     let wanted = [Wanted { owner: &owner, spelling: "api_db", extensions: &extensions, folder: None, replicas: 1, work: &work, lock: false }];
     let steps = planned(&wanted, &Server { free: FREE, capacity: CAPACITY, limits: None, shares });
     Ok(steps.map(|planned_steps| planned_steps.into_iter().filter(|step| !matches!(step, Step::Limits { file: _ })).collect()))

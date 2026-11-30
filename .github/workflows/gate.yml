@@ -58,7 +58,7 @@ jobs:
                       ~/Library/pnpm/store
                   key: packages-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'uv.lock') }}
                   restore-keys: packages-${{ runner.os }}-${{ runner.arch }}-
-            - wait-all: true
+            - wait-all:
             - run: mise run gate
               env:
                   NEXTEST_PROFILE: ${{ matrix.profile }}

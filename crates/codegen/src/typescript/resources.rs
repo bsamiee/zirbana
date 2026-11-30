@@ -19,8 +19,13 @@ const SEALED: &str = r#"const hiding = Object.defineProperty({}, "toJSON", {
     },
 });
 
-const sealed = <const Open extends object, const Secret extends object>(open: Open, secret: Secret): Open & Secret =>
-    Object.setPrototypeOf(Object.defineProperties(open, Object.fromEntries(Object.entries(secret).map(([key, value]) => [key, { get: () => value, enumerable: true }]))), hiding);"#;
+const sealed = <const Fields extends object>(fields: Fields, secret: readonly (keyof Fields)[]): Fields => {
+    Reflect.setPrototypeOf(Object.defineProperties(fields, Object.fromEntries(secret.map((key) => {
+        const value = fields[key];
+        return [key, { get: () => value, enumerable: true }];
+    }))), hiding);
+    return fields;
+};"#;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -45,16 +50,16 @@ fn block(lines: impl IntoIterator<Item = js::Tokens>) -> js::Tokens {
 }
 
 fn literal<'name>(entries: impl IntoIterator<Item = (&'name str, js::Tokens, bool)>, lined: bool) -> js::Tokens {
-    let object = |listed: &[(&str, js::Tokens, bool)], apart: bool| match listed {
+    let listed = entries.into_iter().collect::<Vec<_>>();
+    let object = match &listed {
         [] => quote!({}),
-        listed if apart => block(listed.iter().map(|(name, read, _)| quote!($(*name): $read,))),
+        listed if lined => block(listed.iter().map(|(name, read, _)| quote!($(*name): $read,))),
         listed => quote!({ $(for (name, read, _) in listed join (, ) => $(*name): $read) }),
     };
-    let (hidden, open) = entries.into_iter().partition::<Vec<_>, _>(|(_, _, hidden)| *hidden);
-    let open = object(&open, lined);
+    let hidden = listed.iter().filter(|(_, _, hidden)| *hidden).map(|(name, _, _)| *name).collect::<Vec<_>>();
     match &hidden {
-        [] => open,
-        hidden => quote!(sealed($open, $(object(hidden, false)))),
+        [] => object,
+        hidden => quote!(sealed($object, [$(for name in hidden join (, ) => $(quoted(*name)))])),
     }
 }
 
@@ -85,7 +90,7 @@ fn body(source: Option<&str>, typed: &str, found: &js::Tokens, reads: &BTreeSet<
             Read::Port => format!(
                 "const port = (name: string): number => {{
         const value = read(name);
-        if (value !== undefined && !(/^[1-9][0-9]{{0,4}}$/.test(value) && Number(value) <= 65535)) refused.push(`{refused}`);
+        if (value !== undefined && !(/^[1-9][0-9]{{0,4}}$/u.test(value) && Number(value) <= 65535)) refused.push(`{refused}`);
         return Number(value);
     }};"
             ),

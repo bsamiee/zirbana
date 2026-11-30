@@ -1,0 +1,9 @@
+self-hosted-runner:
+    labels: [ubuntu-26.04, ubuntu-26.04-arm] # GitHub's hosted Ubuntu 26.04 runners, which actionlint 1.7.12 lists no label of
+paths:
+    .github/workflows/*.yml:
+        ignore:
+            - 'unexpected key "background" for step' # GitHub's step `background`, which actionlint 1.7.12 predates
+            - 'step must run script with "run" section or run action with "uses" section' # GitHub's `wait-all` step, which actionlint 1.7.12 predates
+            - 'unexpected key "queue" for "concurrency" section' # GitHub's concurrency `queue`, which actionlint 1.7.12 predates
+            - 'unexpected key "cache-mode" for "workflow" section' # GitHub's workflow `cache-mode`, which actionlint 1.7.12 predates

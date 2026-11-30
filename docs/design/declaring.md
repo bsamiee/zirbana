@@ -86,7 +86,7 @@ Each builder takes by position what its sketch passes by position, and every oth
 |  [20]   | `objective`                    | Instrument                    |
 |  [21]   | `<vendor>.events`, `inference` | List                          |
 |  [22]   | `grant`                        | Team, role                    |
-|  [23]   | `cloudflare.zone`              | Domain                        |
+|  [23]   | `<vendor>.zone`                | Domain                        |
 
 - `ssh`, every other request, `secret`, and each vendor's `server`, `tailnet`, `project`, `b2`, and `r2` take options alone
 - `files` takes the base whose build it serves as its second positional argument in every language, `files('dist', node('./apps/docs'))`

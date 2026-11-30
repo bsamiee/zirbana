@@ -73,10 +73,9 @@ fn refused_app_field_is_named_by_its_path(#[case] fields: &str, #[case] path: &s
 fn identity_request_gives_the_variables_of_its_roles(#[case] app: &str, #[case] properties: &[&str]) -> Result<(), Box<dyn core::error::Error>> {
     let document = decode(include_str!("../fixtures/definitions/identity/document.json"))?;
     let stated = document.apps.iter().find(|stated| stated.id.name().as_ref() == app).ok_or("the app of the case")?;
-    let needs = given(stated).collect::<Vec<_>>();
-    let given = needs.into_iter().flat_map(|(_, need)| need.variables.into_iter().map(|(_, variable)| variable.to_string())).collect::<BTreeSet<_>>();
+    let named = given(stated).flat_map(|(_, need)| need.variables.into_iter().map(|(_, variable)| variable.to_string())).collect::<BTreeSet<_>>();
     let want = properties.iter().map(|property| format!("ZIRBANA_AUTH_{property}")).collect::<BTreeSet<_>>();
-    assert_eq!(given, want, "{app}");
+    assert_eq!(named, want, "{app}");
     Ok(())
 }
 

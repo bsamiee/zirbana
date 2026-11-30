@@ -1,11 +1,8 @@
 use core::future;
 
-use serde::Deserialize;
-use serde_json::Deserializer;
-use serde_path_to_error::Track;
 use zirbana_worker::{Envelope, MemoryQueue, Opened, Send, Worker, WorkerError};
 
-use crate::cases::{Failed, Opening, Store};
+use crate::cases::{Failed, Opening, Store, decoded};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -33,13 +30,6 @@ fn memory(fields: &str) -> Result<(Worker, MemoryQueue), Failed> {
         #[cfg(feature = "postgres")]
         Opened::Postgres(_) => Err(Failed::Setup { reason: "a memory opening opened a PostgreSQL worker" }),
     }
-}
-
-fn decoded<'message, T>(message: &'message str) -> Result<T, serde_path_to_error::Error<serde_json::Error>>
-where T: Deserialize<'message> {
-    let (mut json, mut track) = (Deserializer::from_str(message), Track::new());
-    let read = T::deserialize(serde_path_to_error::Deserializer::new(&mut json, &mut track)).and_then(|value| json.end().map(|()| value));
-    read.map_err(|source| serde_path_to_error::Error::new(track.path(), source))
 }
 
 // --- [COMPOSITION] ---------------------------------------------------------------------

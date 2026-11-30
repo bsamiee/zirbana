@@ -65,7 +65,7 @@ fn placements(document: &Document) -> Result<Vec<Placement>, NEVec<Refusal>> {
 
 fn reference(app: &str, process: &str) -> Result<ProcessReference, Refusal> { Ok(ProcessReference { app: Id::try_from(Name::try_new(app)?)?, process: Name::try_new(process)? }) }
 
-fn machine(name: &str) -> Result<Id<{ Kind::Machine }>, Refusal> { Ok(Id::try_from(Name::try_new(name)?)?) }
+fn machine(name: &str) -> Result<Id<{ Kind::Machine }>, Refusal> { Id::try_from(Name::try_new(name)?) }
 
 // --- [ROUTES]
 

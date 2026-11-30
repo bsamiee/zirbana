@@ -24,6 +24,7 @@ enum Language {
     TypeScript,
     Python,
     Rust,
+    CSharp,
 }
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
@@ -184,6 +185,14 @@ fn main() {
     }
 }
 "#;
+    const CSHARP: &str = "
+catch (global::System.InvalidOperationException error)
+{
+    global::System.Console.Error.Write(error.Message);
+    return 3;
+}
+return 0;
+";
     let folder = TempDir::new()?;
     let mut command = match language {
         Language::TypeScript => {
@@ -207,6 +216,17 @@ fn main() {
             fs_err::write(&main, format!("mod backend;\n\nconst VALUES: &[(&str, &str)] = &{values:?};\n{RUST}\nfn read() -> Result<String, backend::Unset> {{\n    Ok({read})\n}}\n"))?;
             passed(Command::new("rustc").args(["--edition", "2024", "-o"]).arg(&program).arg(main))?;
             Command::new(program)
+        }
+        Language::CSharp => {
+            let project = folder.path().join("Check.csproj");
+            let (file, namespace) = csharp::placed(&project).ok_or_else(|| Failure::Unplaced { project: project.clone() })?;
+            passed(Command::new("dotnet").args(["new", "console", "--name", "Check", "--output"]).arg(folder.path()).env("DOTNET_NOLOGO", "1"))?;
+            fs_err::create_dir_all(file.with_file_name(""))?;
+            fs_err::write(&file, csharp::written(app, &namespace)?)?;
+            fs_err::write(folder.path().join("Program.cs"), format!("try\n{{\n    global::System.Console.Write({read});\n}}{CSHARP}"))?;
+            let mut dotnet = Command::new("dotnet");
+            dotnet.args(["run", "--project"]).arg(project).env("DOTNET_NOLOGO", "1").env("DOTNET_CLI_TELEMETRY_OPTOUT", "1");
+            dotnet
         }
     };
     let inherited = std::env::vars_os().filter(|(name, _)| !name.as_encoded_bytes().starts_with(b"ZIRBANA_"));
@@ -324,6 +344,7 @@ fn resources_fail_once_naming_every_variable_unset_or_malformed(#[case] language
         ("ZIRBANA_EVENTS_TLS", Some("True")),
         ("ZIRBANA_JOBS_STORE", Some("valkey")),
         ("ZIRBANA_MEDIA_SECRET_ACCESS_KEY", None),
+        ("ZIRBANA_MEDIA_TLS", Some("yes")),
         ("ZIRBANA_SESSIONS_PORT", Some("65536")),
         ("ZIRBANA_LOG_LEVEL", None),
     ];
@@ -332,7 +353,7 @@ fn resources_fail_once_naming_every_variable_unset_or_malformed(#[case] language
     let want = concat!(
         r#"app portfolio cannot read its resources: ZIRBANA_CACHE_PORT holds "+6380", not a port from 1 to 65535, "#,
         r#"ZIRBANA_DB_PORT holds "05432", not a port from 1 to 65535, ZIRBANA_EVENTS_TLS holds "True", not true or false, "#,
-        r#"ZIRBANA_JOBS_STORE holds "valkey", not "postgres", ZIRBANA_MEDIA_SECRET_ACCESS_KEY is not set, "#,
+        r#"ZIRBANA_JOBS_STORE holds "valkey", not "postgres", ZIRBANA_MEDIA_SECRET_ACCESS_KEY is not set, ZIRBANA_MEDIA_TLS holds "yes", not true or false, "#,
         r#"ZIRBANA_SESSIONS_PORT holds "65536", not a port from 1 to 65535, ZIRBANA_LOG_LEVEL is not set: "#,
         "start it with `zirbana exec portfolio -- <command>`",
     );
@@ -572,6 +593,15 @@ fn rust_fixture_pairs_its_request_with_the_reading_of_its_record() -> Result<(),
     let read = r#"{ let (request, built): backend::Fixture<backend::Queue> = backend::fixtures::UPLOADS; format!("{request}\n{}", built(&lookup)?.name) }"#;
     let found = ran(Language::Rust, &stated(PORTFOLIO, "portfolio")?, &PROPERTIES, read)?;
     assert_eq!(found, "{\"receive\":{\"queue\":{\"queue\":{\"name\":\"uploads\"}}}}\nportfolio_jobs", "the request as `document.json` states it, and the queue record read from a fixture's answer");
+    Ok(())
+}
+
+#[rstest]
+#[case::with_a_password("postgresql://portfolio_db:hush%3Adb@127.0.0.1:5432/portfolio_db", "Host=127.0.0.1;Port=5432;Username=portfolio_db;Password=hush:db;Database=portfolio_db;SSL Mode=Disable")]
+#[case::without_a_password("postgresql://portfolio_db@127.0.0.1:5432/portfolio_db", "Host=127.0.0.1;Port=5432;Username=portfolio_db;Database=portfolio_db;SSL Mode=Disable")]
+fn csharp_connection_string_holds_each_keyword_its_url_states(#[case] url: &str, #[case] want: &str) -> Result<(), Failure> {
+    let variables = VARIABLES.iter().map(|&(name, value)| (name, if name == "ZIRBANA_DB_URL" { url } else { value })).collect::<Vec<_>>();
+    assert_eq!(ran(Language::CSharp, &stated(PORTFOLIO, "portfolio")?, &variables, "Resources.Load().Db.ConnectionString")?, want, "{url}: a password only where the URL holds one, unescaped");
     Ok(())
 }
 

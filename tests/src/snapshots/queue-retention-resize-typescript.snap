@@ -11,8 +11,13 @@ const hiding = Object.defineProperty({}, "toJSON", {
     },
 });
 
-const sealed = <const Open extends object, const Secret extends object>(open: Open, secret: Secret): Open & Secret =>
-    Object.setPrototypeOf(Object.defineProperties(open, Object.fromEntries(Object.entries(secret).map(([key, value]) => [key, { get: () => value, enumerable: true }]))), hiding);
+const sealed = <const Fields extends object>(fields: Fields, secret: readonly (keyof Fields)[]): Fields => {
+    Reflect.setPrototypeOf(Object.defineProperties(fields, Object.fromEntries(secret.map((key) => {
+        const value = fields[key];
+        return [key, { get: () => value, enumerable: true }];
+    }))), hiding);
+    return fields;
+};
 
 export interface Queue {
     readonly store: "postgres";
@@ -46,8 +51,8 @@ export const resources = (): Resources => {
         return value === "true";
     };
     const found: Resources = {
-        inbox: sealed({ store: word("ZIRBANA_INBOX_STORE", "postgres"), name: text("ZIRBANA_INBOX_NAME"), tls: flag("ZIRBANA_INBOX_TLS") }, { url: text("ZIRBANA_INBOX_URL") }),
-        thumbs: sealed({ store: word("ZIRBANA_THUMBS_STORE", "postgres"), name: text("ZIRBANA_THUMBS_NAME"), tls: flag("ZIRBANA_THUMBS_TLS") }, { url: text("ZIRBANA_THUMBS_URL") }),
+        inbox: sealed({ store: word("ZIRBANA_INBOX_STORE", "postgres"), url: text("ZIRBANA_INBOX_URL"), name: text("ZIRBANA_INBOX_NAME"), tls: flag("ZIRBANA_INBOX_TLS") }, ["url"]),
+        thumbs: sealed({ store: word("ZIRBANA_THUMBS_STORE", "postgres"), url: text("ZIRBANA_THUMBS_URL"), name: text("ZIRBANA_THUMBS_NAME"), tls: flag("ZIRBANA_THUMBS_TLS") }, ["url"]),
     };
     if (refused.length > 0) throw new Error(`app resize cannot read its resources: ${refused.join(", ")}: start it with \`zirbana exec resize -- <command>\``);
     return found;

@@ -162,7 +162,8 @@ pub(super) async fn planned(docker: &Docker, project: &Project, instance: &Insta
              FROM pg_roles r WHERE r.rolname = current_database()), false) AS used, \
              ARRAY(SELECT r.rolname::text FROM pg_roles r WHERE NOT r.rolsuper AND has_database_privilege(r.oid, current_database(), 'CONNECT') \
              AND has_schema_privilege(r.oid, 'zirbana', 'USAGE') AND has_function_privilege(r.oid, to_regproc('zirbana.send'), 'EXECUTE') \
-             AND has_function_privilege(r.oid, to_regproc('zirbana.emit'), 'EXECUTE')) AS granted";
+             AND has_function_privilege(r.oid, to_regproc('zirbana.emit'), 'EXECUTE') \
+             AND has_function_privilege(r.oid, to_regproc('zirbana.version'), 'EXECUTE')) AS granted";
         const ROWS: &str = "SELECT name, stream, receiver, (extract(epoch FROM retention) * 1000000)::bigint AS retention, senders FROM zirbana.queue";
         let within = refused(SUPERUSER, spelling);
         let mut connection = connected(address.server, SUPERUSER, address.password, spelling).await?;
@@ -171,7 +172,7 @@ pub(super) async fn planned(docker: &Docker, project: &Project, instance: &Insta
         let Seen { owner, comment, public, connects, connections, temp, idled, related, extensions, defaulted, installed } = query.fetch_one(&mut connection).await.map_err(&within)?;
         let work = if installed {
             let Schema { version, used, granted } = sqlx::query_as::<_, Schema>(USED).fetch_one(&mut connection).await.map_err(&within)?;
-            (zirbana_worker::MINIMUM..=zirbana_worker::version()).contains(&version).ok_or_else(|| DriverError::Version { database: spelling.to_owned(), installed: version })?;
+            (version <= zirbana_worker::version()).ok_or_else(|| DriverError::Version { database: spelling.to_owned(), installed: version })?;
             let rows = sqlx::query_as::<_, Queued>(ROWS).fetch_all(&mut connection).await.map_err(&within)?;
             let rows = rows.into_iter().map(|Queued { name, stream, receiver, retention: micros, senders }| {
                 let retention = SignedDuration::from_micros(micros);

@@ -1,8 +1,8 @@
 use core::future;
 use core::pin::Pin;
 use std::collections::VecDeque;
-use std::io;
 use std::sync::{Arc, LazyLock};
+use std::{io, panic};
 
 use jiff::Timestamp;
 use tokio::runtime::{Builder, Handle, Runtime};
@@ -14,7 +14,7 @@ use tokio::time::{self, Instant};
 
 #[cfg(feature = "postgres")]
 use crate::decisions::REST;
-use crate::decisions::{Answered, Command, Event, Machine, Reading, Replies};
+use crate::decisions::{Answered, Channel, Command, Event, Machine, Request, Responder};
 use crate::error::WorkerError;
 use crate::memory::Memory;
 use crate::messages::{self, Answer, Call, Complete, Envelope, Open, Poll, Queue, Source, Stop, Stream};
@@ -23,29 +23,16 @@ use crate::postgres::Postgres;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-type Reply<T> = oneshot::Sender<Result<T, WorkerError>>;
-
 type Flight = Pin<Box<dyn Future<Output = Result<Answered, WorkerError>> + Send>>;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
 #[derive(Debug)]
-struct Channels;
-
-impl Replies for Channels {
-    type Call = Reply<messages::Reply>;
-    type Complete = Reply<()>;
-    type Poll = Reply<Answer>;
-
-    fn open(poll: &Self::Poll) -> bool { !poll.is_closed() }
-}
-
-#[derive(Debug)]
 enum Ask {
-    Poll { slots: u16, reply: Reply<Answer> },
+    Poll { slots: u16, reply: Responder<Answer> },
     Unread { answer: Result<Answer, WorkerError> },
-    Complete { complete: Complete, reply: Reply<()> },
-    Call { call: Call, reply: Reply<messages::Reply> },
+    Complete { complete: Complete, reply: Responder<()> },
+    Call { call: Call, reply: Responder<messages::Reply> },
 }
 
 #[derive(Debug)]
@@ -67,50 +54,69 @@ enum Store {
 }
 
 impl Store {
-    fn run(&mut self, command: Command<Channels>, now: Instant) -> Result<Flight, Command<Channels>> {
-        match (self, command) {
-            (Self::Memory { memory, queued: _ }, Command::Lease { count }) => {
+    fn run(&mut self, request: Request, now: Instant) -> Flight {
+        match (self, request) {
+            (Self::Memory { memory, queued: _ }, Request::Lease { count }) => {
                 let (envelopes, again) = memory.lease(count, now);
-                Ok(Box::pin(future::ready(Ok(Answered::Leased { envelopes, again }))))
+                Box::pin(future::ready(Ok(Answered::Leased { envelopes, again })))
             }
-            (Self::Memory { memory, queued: _ }, Command::Renew { at, leases }) => Ok(Box::pin(future::ready(Ok(Answered::Renewed { at, statuses: memory.renew(leases, now) })))),
-            (Self::Memory { memory, queued: _ }, Command::Settle { ends }) => Ok(Box::pin(future::ready(Ok(Answered::Settled(memory.settle(ends, now)))))),
-            (Self::Memory { memory, queued: _ }, Command::Fire { schedule, slot }) => {
+            (Self::Memory { memory, queued: _ }, Request::Renew { at, leases }) => Box::pin(future::ready(Ok(Answered::Renewed { at, statuses: memory.renew(leases, now) }))),
+            (Self::Memory { memory, queued: _ }, Request::Settle { settlements }) => Box::pin(future::ready(Ok(Answered::Settled(memory.settle(settlements, now))))),
+            (Self::Memory { memory, queued: _ }, Request::Fire { schedule, slot }) => {
                 memory.fire(&schedule, slot, now, Timestamp::now());
-                Ok(Box::pin(future::ready(Ok(Answered::Fired { slot }))))
+                Box::pin(future::ready(Ok(Answered::Fired { slot })))
             }
+            (Self::Memory { memory: _, queued: _ }, Request::Release) => Box::pin(future::ready(Ok(Answered::Released))),
             #[cfg(feature = "postgres")]
-            (Self::Postgres(postgres), Command::Lease { count }) => {
+            (Self::Postgres(postgres), Request::Lease { count }) => {
                 let leasing = postgres.lease(count);
-                Ok(Box::pin(async move {
+                Box::pin(async move {
                     let envelopes = leasing.await?;
                     let again = envelopes.is_empty().then(|| Instant::now() + REST);
                     Ok(Answered::Leased { envelopes, again })
-                }))
+                })
             }
             #[cfg(feature = "postgres")]
-            (Self::Postgres(postgres), Command::Renew { at, leases }) => {
+            (Self::Postgres(postgres), Request::Renew { at, leases }) => {
                 let renewing = postgres.renew(leases);
-                Ok(Box::pin(async move { Ok(Answered::Renewed { at, statuses: renewing.await? }) }))
+                Box::pin(async move { Ok(Answered::Renewed { at, statuses: renewing.await? }) })
             }
             #[cfg(feature = "postgres")]
-            (Self::Postgres(postgres), Command::Settle { ends }) => {
-                let settling = postgres.settle(ends);
-                Ok(Box::pin(async move { Ok(Answered::Settled(settling.await?)) }))
+            (Self::Postgres(postgres), Request::Settle { settlements }) => {
+                let settling = postgres.settle(settlements);
+                Box::pin(async move { Ok(Answered::Settled(settling.await?)) })
             }
             #[cfg(feature = "postgres")]
-            (Self::Postgres(postgres), Command::Fire { schedule, slot }) => {
+            (Self::Postgres(postgres), Request::Fire { schedule, slot }) => {
                 let firing = postgres.fire(&schedule, slot);
-                Ok(Box::pin(async move {
+                Box::pin(async move {
                     firing.await?;
                     Ok(Answered::Fired { slot })
-                }))
+                })
             }
-            (_, other) => Err(other),
+            #[cfg(feature = "postgres")]
+            (Self::Postgres(postgres), Request::Release) => {
+                let releasing = postgres.release();
+                Box::pin(async move {
+                    releasing.await?;
+                    Ok(Answered::Released)
+                })
+            }
         }
     }
 
-    async fn received(&mut self) -> Option<Event<Channels>> {
+    fn journal(&mut self, delivery: Option<String>, call: Call, reply: Responder<messages::Reply>, now: Instant) -> Pin<Box<dyn Future<Output = Event> + Send>> {
+        match self {
+            Self::Memory { memory, queued: _ } => Box::pin(future::ready(Event::Journaled { delivery, result: memory.journal(call, now), reply })),
+            #[cfg(feature = "postgres")]
+            Self::Postgres(postgres) => {
+                let journaling = postgres.journal(call);
+                Box::pin(async move { Event::Journaled { delivery, result: journaling.await, reply } })
+            }
+        }
+    }
+
+    async fn received(&mut self) -> Option<Event> {
         match self {
             Self::Memory { memory, queued } => match queued.recv().await {
                 Some(Queued::Send { send, reply }) => {
@@ -166,18 +172,18 @@ impl Worker {
         let handle = runtime()?;
         let _entered = handle.enter();
         let Open { source, timeout, retry, version } = open;
-        let (reading, schedule, store) = match source {
-            Source::Queue(queue) => (Reading::Queue, None, queue),
-            Source::Schedule { cron, into } => (Reading::Queue, Some(cron), into),
+        let (schedule, store) = match source {
+            Source::Queue(queue) => (None, queue),
+            Source::Schedule { cron, into } => (Some(cron), into),
             #[cfg(feature = "postgres")]
             Source::Stream(Stream::Postgres { url, name, app, worker, from }) => {
-                let store = Store::Postgres(Postgres::stream(&url, name, format!("{app}/{worker}"), from, retry.attempts, version)?);
-                return Ok(Opened::Postgres(Self::spawned(&handle, store, Machine::new(Reading::Stream, retry, timeout, None, Instant::now(), Timestamp::now()))));
+                let store = Store::Postgres(Postgres::stream(&url, name, format!("{app}/{worker}"), from, retry.attempts)?);
+                return Ok(Opened::Postgres(Self::spawned(&handle, store, Machine::new(Channel::Stream, retry, timeout, None, Instant::now(), Timestamp::now()))));
             }
             #[cfg(not(feature = "postgres"))]
             Source::Stream(Stream::Postgres { url: _, name: _, app: _, worker: _, from: _ }) => return Err(WorkerError::Unbuilt),
         };
-        let machine = Machine::new(reading, retry, timeout, schedule, Instant::now(), Timestamp::now());
+        let machine = Machine::new(Channel::Queue, retry, timeout, schedule, Instant::now(), Timestamp::now());
         match store {
             Queue::Memory { retention } => {
                 let (queued, received) = mpsc::unbounded_channel();
@@ -191,7 +197,7 @@ impl Worker {
         }
     }
 
-    fn spawned(handle: &Handle, store: Store, machine: Machine<Channels>) -> Self {
+    fn spawned(handle: &Handle, store: Store, machine: Machine) -> Self {
         let ((asks, asked), (stops, stopped)) = (mpsc::unbounded_channel(), watch::channel(None));
         Self { asks, stops, task: Spawned::new(handle.spawn(driven(store, machine, asked, stopped))) }
     }
@@ -280,7 +286,7 @@ pub(crate) fn runtime() -> Result<Handle, WorkerError> {
     }
 }
 
-async fn driven(mut store: Store, mut machine: Machine<Channels>, mut asks: UnboundedReceiver<Ask>, mut stops: watch::Receiver<Option<Stop>>) {
+async fn driven(mut store: Store, mut machine: Machine, mut asks: UnboundedReceiver<Ask>, mut stops: watch::Receiver<Option<Stop>>) {
     let mut flight = None::<Flight>;
     let mut journals = JoinSet::new();
     let mut pending = VecDeque::from([Event::Tick { now: Instant::now(), wall: Timestamp::now() }]);
@@ -294,10 +300,10 @@ async fn driven(mut store: Store, mut machine: Machine<Channels>, mut asks: Unbo
                     Command::Answer { reply, answer } => pending.extend(reply.send(answer).err().map(|answer| Event::Unread { answer })),
                     Command::Completed { reply, result } => drop(reply.send(result)),
                     Command::Replied { reply, result } => drop(reply.send(result)),
-                    Command::Journal { call, reply } => journaled(&mut store, &mut journals, call, reply, now),
+                    Command::Journal { delivery, call, reply } => drop(journals.spawn(store.journal(delivery, call, reply, now))),
+                    Command::Call(request) => flight = Some(store.run(request, now)),
                     Command::Wait { until } => wake = until,
-                    Command::End => return,
-                    call => flight = store.run(call, now).ok().or(flight),
+                    Command::Exit => return,
                 }
             }
         }
@@ -330,33 +336,12 @@ async fn driven(mut store: Store, mut machine: Machine<Channels>, mut asks: Unbo
                 Some(Ask::Call { call, reply }) => pending.push_back(Event::Called { call, reply }),
                 None => return,
             },
-            Some(joined) = journals.join_next() => pending.extend(joined.ok().flatten()),
+            Some(joined) = journals.join_next() => match joined {
+                Ok(journaled) => pending.push_back(journaled),
+                Err(failure) => panic::resume_unwind(failure.into_panic()),
+            },
             received = store.received() => pending.extend(received),
             () = sleeping => pending.push_back(Event::Tick { now: Instant::now(), wall: Timestamp::now() }),
-        }
-    }
-}
-
-fn journaled(store: &mut Store, journals: &mut JoinSet<Option<Event<Channels>>>, call: Call, reply: Reply<messages::Reply>, now: Instant) {
-    let named = match &call {
-        Call::Step { id, delivery, name: _, result: _ } | Call::Sleep { id, delivery, duration: _ } | Call::Wait { id, delivery, name: _, timeout: _ } => Some((id.clone(), delivery.clone())),
-        Call::Emit { queue: _, name: _, payload: _ } | Call::Key { id: _, name: _ } => None,
-    };
-    match store {
-        Store::Memory { memory, queued: _ } => {
-            let (result, suspended) = memory.journal(call, now);
-            drop(reply.send(result));
-            journals.spawn(future::ready(named.map(|(id, delivery)| Event::Journaled { id, delivery, suspended })));
-        }
-        #[cfg(feature = "postgres")]
-        Store::Postgres(postgres) => {
-            let journaling = postgres.journal(call);
-            journals.spawn(async move {
-                let result = journaling.await;
-                let suspended = matches!(result, Ok(messages::Reply::Sleep(false) | messages::Reply::Wait(None)));
-                drop(reply.send(result));
-                named.map(|(id, delivery)| Event::Journaled { id, delivery, suspended })
-            });
         }
     }
 }

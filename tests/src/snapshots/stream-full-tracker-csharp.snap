@@ -76,10 +76,10 @@ file static class Connection
             ["Host"] = uri.Host,
             ["Port"] = uri.Port,
             ["Username"] = global::System.Uri.UnescapeDataString(user[0]),
-            ["Password"] = global::System.Uri.UnescapeDataString(user[1]),
-            ["Database"] = global::System.Uri.UnescapeDataString(uri.AbsolutePath[1..]),
-            ["SSL Mode"] = tls ? "VerifyFull" : "Disable",
         };
+        if (user is [_, string password]) keywords["Password"] = global::System.Uri.UnescapeDataString(password);
+        keywords["Database"] = global::System.Uri.UnescapeDataString(uri.AbsolutePath[1..]);
+        keywords["SSL Mode"] = tls ? "VerifyFull" : "Disable";
         if (global::System.Web.HttpUtility.ParseQueryString(uri.Query)["options"] is string options) keywords["Options"] = options;
         return keywords.ConnectionString;
     }

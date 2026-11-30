@@ -214,7 +214,7 @@ pub enum DriverError {
     Keyless { instance: Name, share: String, word: Generated },
     #[error("{member} serves no share")]
     Unshared { member: Member },
-    #[error("database `{database}` holds version {installed} of the work schema, where this engine installs versions {} to {}", zirbana_worker::MINIMUM, zirbana_worker::version())]
+    #[error("database `{database}` holds version {installed} of the work schema, past version {} that this engine installs", zirbana_worker::version())]
     Version { database: String, installed: i64 },
     #[error("the work schema did not install in database `{database}`")]
     Work { database: String, source: zirbana_worker::WorkerError },
