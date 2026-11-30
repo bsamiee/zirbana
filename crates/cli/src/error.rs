@@ -16,6 +16,7 @@ use zirbana_document::{Category, Form, Generated, Kind, Label, Member, Name, Own
 use zirbana_drivers::{At, Call, DriverError};
 use zirbana_planner::PlannerError;
 use zirbana_planner::docker::access::GROUP;
+use zirbana_shares::SharesError;
 use zirbana_store::StoreError;
 
 use crate::commands::emit::{Language, Output};
@@ -148,6 +149,8 @@ pub(crate) enum EngineError {
     Plan(NEVec<PlannerError>),
     #[error("{}", _0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]
     Driver(NEVec<DriverError>),
+    #[error("{}", _0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]
+    Shares(NEVec<SharesError>),
     #[error("could not write a value as JSON")]
     Encode(#[from] serde_json::Error),
     #[error("could not place the file app `{app}` reads its resources through")]
@@ -216,6 +219,14 @@ impl From<NEVec<DriverError>> for EngineError {
     fn from(value: NEVec<DriverError>) -> Self { Self::Driver(value) }
 }
 
+impl From<SharesError> for EngineError {
+    fn from(value: SharesError) -> Self { Self::Shares(value.into()) }
+}
+
+impl From<NEVec<SharesError>> for EngineError {
+    fn from(value: NEVec<SharesError>) -> Self { Self::Shares(value) }
+}
+
 impl From<EngineError> for ExitCode {
     fn from(value: EngineError) -> Self {
         let plan = |error: &PlannerError| match error {
@@ -227,16 +238,19 @@ impl From<EngineError> for ExitCode {
             | PlannerError::Undigested { image: _, found: _, source: _ } => Self::Protocol,
             PlannerError::Unlisted { user: _ } | PlannerError::Grouped => Self::NoPerm,
             PlannerError::Group(_) => Self::OsFile,
-            PlannerError::Nul(_) | PlannerError::Hash(_) | PlannerError::Toml(_) => Self::Software,
+            PlannerError::Nul(_) | PlannerError::Hash(_) => Self::Software,
+            PlannerError::Shares(source) => source.into(),
             PlannerError::Held(_) => Self::CantCreat,
             PlannerError::Unbuilt { platform: _ } => Self::Unavailable,
-            PlannerError::Plan(zirbana_plan::PlanError::Refused(_))
-            | PlannerError::Unsigned { pulls: _, source: _ }
-            | PlannerError::Plan(zirbana_plan::PlanError::Unported { ports: _ })
-            | PlannerError::Plan(zirbana_plan::PlanError::Unrecorded { instance: _ })
-            | PlannerError::Plan(zirbana_plan::PlanError::Unlogged { instance: _, spelling: _ })
-            | PlannerError::Plan(zirbana_plan::PlanError::Unvalued { instance: _, category: _ })
-            | PlannerError::Plan(zirbana_plan::PlanError::Unhomed { queue: _ })
+            PlannerError::Unsigned { pulls: _, source: _ }
+            | PlannerError::Plan(
+                zirbana_plan::PlanError::Refused(_)
+                | zirbana_plan::PlanError::Unported { ports: _ }
+                | zirbana_plan::PlanError::Unrecorded { instance: _ }
+                | zirbana_plan::PlanError::Unlogged { instance: _, spelling: _ }
+                | zirbana_plan::PlanError::Unvalued { instance: _, category: _ }
+                | zirbana_plan::PlanError::Unhomed { queue: _ },
+            )
             | PlannerError::Time(_)
             | PlannerError::Instant(_)
             | PlannerError::Path { path: _ }
@@ -246,20 +260,13 @@ impl From<EngineError> for ExitCode {
             DriverError::Answered { call: Call::Doppler { project: _, config: _ } | Call::Manifest { reference: _ }, status: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, body: _ } =>
                 Self::NoPerm,
             DriverError::Answered { call: Call::Doppler { project: _, config: _ } | Call::Manifest { reference: _ }, status: StatusCode::NOT_FOUND, body: _ }
-            | DriverError::Request { call: Call::Probe { port: _ }, source: _ }
             | DriverError::Exited { at: At::Container(_), command: _, status: _, said: _ }
             | DriverError::Unreproduced { built: _, pinned: _ }
             | DriverError::Unsolved { name: _, source: _ }
-            | DriverError::Unkept { instance: _, word: _ }
-            | DriverError::Keyless { instance: _, share: _, word: _ }
-            | DriverError::Version { database: _, installed: _ }
-            | DriverError::Bucket { share: _, source: _ }
             | DriverError::Unsnapped { refused: _ }
             | DriverError::Git(_)
             | DriverError::Dated { commit: _, source: _ }
             | DriverError::Unread { file: _, source: _ }
-            | DriverError::Text { file: _, source: _ }
-            | DriverError::Folder { folder: _, source: _ }
             | DriverError::Modified { file: _, source: _ } => Self::DataErr,
             DriverError::Docker(_)
             | DriverError::Outdated { source: _ }
@@ -275,13 +282,10 @@ impl From<EngineError> for ExitCode {
                 call:
                     Call::Fetch { url: _ }
                     | Call::Doppler { project: _, config: _ }
-                    | Call::Seaweedfs { action: _, share: _ }
                     | Call::Registry { path: _ }
                     | Call::Manifest { reference: _ }
                     | Call::Probe { port: _ }
                     | Call::Solve { name: _ }
-                    | Call::Postgres { role: _, database: _ }
-                    | Call::Valkey { user: _, command: _ }
                     | Call::Evaluation { image: _ }
                     | Call::Command { command: _ }
                     | Call::Stop { job: _ },
@@ -290,40 +294,31 @@ impl From<EngineError> for ExitCode {
             }
             | DriverError::Stalled { call: _, within: _ }
             | DriverError::Mismatch { url: _, pinned: _, found: _ }
-            | DriverError::Unpacked { url: _, member: _ }
-            | DriverError::Postgres { call: _, source: _ }
-            | DriverError::Valkey { call: _, source: _ } => Self::Unavailable,
-            DriverError::Work { database: _, source } if source.transient() => Self::Unavailable,
-            DriverError::Work { database: _, source: _ } => Self::DataErr,
+            | DriverError::Unpacked { url: _, member: _ } => Self::Unavailable,
             DriverError::Allocated { port: _, source: _ } | DriverError::Moved { image: _, digest: _ } => Self::TempFail,
             DriverError::Unanswered { subject: _ }
             | DriverError::Ported { container: _, source: _ }
-            | DriverError::Request { call: Call::Fetch { url: _ } | Call::Manifest { reference: _ }, source: _ }
             | DriverError::Undecoded { call: _, source: _ }
             | DriverError::Headerless { call: _, header: _ }
-            | DriverError::Unparsed { call: _, source: _ }
             | DriverError::Redirected { url: _, source: _ }
             | DriverError::Misdigested { call: _, found: _, source: _ }
             | DriverError::Undigested { at: _, command: _, source: _ } => Self::Protocol,
-            DriverError::Token { call: _, source: _ } | DriverError::Options | DriverError::Path(_) => Self::Config,
+            DriverError::Token { call: _, source: _ } | DriverError::Path(_) => Self::Config,
             DriverError::Nameless { uid: _ } => Self::NoUser,
-            DriverError::Unshared { member: _ }
-            | DriverError::Request {
-                call:
-                    Call::Doppler { project: _, config: _ }
-                    | Call::Seaweedfs { action: _, share: _ }
-                    | Call::Registry { path: _ }
-                    | Call::Solve { name: _ }
-                    | Call::Postgres { role: _, database: _ }
-                    | Call::Valkey { user: _, command: _ }
-                    | Call::Evaluation { image: _ }
-                    | Call::Command { command: _ }
-                    | Call::Stop { job: _ },
-                source: _,
-            } => Self::Software,
+            DriverError::Request { call, source: _ } => match call {
+                Call::Probe { port: _ } => Self::DataErr,
+                Call::Fetch { url: _ } | Call::Manifest { reference: _ } => Self::Protocol,
+                Call::Doppler { project: _, config: _ }
+                | Call::Registry { path: _ }
+                | Call::Solve { name: _ }
+                | Call::Evaluation { image: _ }
+                | Call::Command { command: _ }
+                | Call::Stop { job: _ } => Self::Software,
+            },
             DriverError::Unreached { socket: _, source } | DriverError::Connect { call: _, source } | DriverError::Unrun { command: _, source } | DriverError::Io(source) => source.kind().into(),
             DriverError::Denied { socket: _, source } | DriverError::Plan(source) => plan(source),
             DriverError::Ssh(source) => source.into(),
+            DriverError::Shares(source) => source.into(),
         };
         match value {
             EngineError::Io {
@@ -370,6 +365,7 @@ impl From<EngineError> for ExitCode {
             | EngineError::Unheld { label: _ }
             | EngineError::Closed { exchange: _ } => Self::Protocol,
             EngineError::Driver(errors) => driver(errors.first()),
+            EngineError::Shares(errors) => errors.first().into(),
             EngineError::Plan(errors) => plan(errors.first()),
             EngineError::Store(error) => match error {
                 StoreError::Held { backend: _, unit: _, holder: _ } | StoreError::Changed { backend: _, unit: _ } => Self::TempFail,

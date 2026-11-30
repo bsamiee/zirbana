@@ -2775,6 +2775,7 @@ version = "0.1.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ddc03d96684f9226b8a787cdb71488417b53ab5ea8fdb1dac946cb9431cc8bff"
 dependencies = [
+ "base64 0.23.1",
  "bytes",
  "futures-channel",
  "futures-util",
@@ -2782,7 +2783,9 @@ dependencies = [
  "http-body",
  "httparse",
  "hyper",
+ "ipnet",
  "libc",
+ "percent-encoding",
  "pin-project-lite",
  "socket2",
  "tokio",
@@ -3085,6 +3088,12 @@ name = "io_tee"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4b3f7cef34251886990511df1c61443aa928499d598a9473929ab5a90a527304"
+
+[[package]]
+name = "ipnet"
+version = "2.12.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 
 [[package]]
 name = "itertools"
@@ -4200,6 +4209,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "reqwest"
+version = "0.13.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
+dependencies = [
+ "base64 0.23.1",
+ "bytes",
+ "futures-core",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "js-sys",
+ "log",
+ "percent-encoding",
+ "pin-project-lite",
+ "sync_wrapper",
+ "tokio",
+ "tower",
+ "tower-http",
+ "tower-service",
+ "url",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
 name = "rfc6979"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5284,6 +5322,9 @@ name = "sync_wrapper"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0bf256ce5efdfa370213c1dabab5935a12e49f2c58d15e9eac2870d3b4f27263"
+dependencies = [
+ "futures-core",
+]
 
 [[package]]
 name = "synstructure"
@@ -5565,6 +5606,39 @@ dependencies = [
  "bytes",
  "prost",
  "tonic",
+]
+
+[[package]]
+name = "tower"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ebe5ef63511595f1344e2d5cfa636d973292adc0eec1f0ad45fae9f0851ab1d4"
+dependencies = [
+ "futures-core",
+ "futures-util",
+ "pin-project-lite",
+ "sync_wrapper",
+ "tokio",
+ "tower-layer",
+ "tower-service",
+]
+
+[[package]]
+name = "tower-http"
+version = "0.6.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4cfcf7e2740e6fc6d4d688b4ef00650406bb94adf4731e43c096c3a19fe40840"
+dependencies = [
+ "bitflags 2.13.2",
+ "bytes",
+ "futures-util",
+ "http",
+ "http-body",
+ "pin-project-lite",
+ "tower",
+ "tower-layer",
+ "tower-service",
+ "url",
 ]
 
 [[package]]
@@ -6417,6 +6491,7 @@ dependencies = [
  "zirbana-executor",
  "zirbana-plan",
  "zirbana-planner",
+ "zirbana-shares",
  "zirbana-store",
  "zirbana-types",
 ]
@@ -6491,24 +6566,19 @@ dependencies = [
  "hyper",
  "hyper-rustls",
  "hyper-util",
- "ignore",
  "itertools",
  "jiff 1.0.3",
- "md-5",
  "nonempty-collections",
  "oci-spec",
  "prost",
- "quick-xml",
  "rand",
- "redis",
  "regex-syntax",
  "rustix",
- "rusty-s3",
  "secrecy",
  "serde",
  "serde_json",
  "serde_path_to_error",
- "sqlx",
+ "shlex",
  "tar",
  "tempfile",
  "thiserror 2.0.21",
@@ -6524,10 +6594,10 @@ dependencies = [
  "zirbana-document",
  "zirbana-plan",
  "zirbana-planner",
+ "zirbana-shares",
  "zirbana-ssh",
  "zirbana-store",
  "zirbana-types",
- "zirbana-worker",
 ]
 
 [[package]]
@@ -6582,6 +6652,7 @@ dependencies = [
  "zirbana-executor",
  "zirbana-plan",
  "zirbana-planner",
+ "zirbana-shares",
  "zirbana-ssh",
  "zirbana-store",
  "zirbana-types",
@@ -6630,16 +6701,52 @@ dependencies = [
  "shlex",
  "strum 0.28.0",
  "thiserror 2.0.21",
- "toml 1.2.3+spec-1.1.0",
  "url",
  "zirbana-document",
  "zirbana-plan",
+ "zirbana-shares",
  "zirbana-types",
 ]
 
 [[package]]
 name = "zirbana-providers"
 version = "0.0.0"
+
+[[package]]
+name = "zirbana-shares"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "derive_more",
+ "fs-err",
+ "futures",
+ "hex",
+ "hmac-sha256",
+ "ignore",
+ "itertools",
+ "jiff 1.0.3",
+ "md-5",
+ "nonempty-collections",
+ "quick-xml",
+ "redis",
+ "reqwest",
+ "rusty-s3",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "sqlx",
+ "strum 0.28.0",
+ "sysexits",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml 1.2.3+spec-1.1.0",
+ "url",
+ "validated",
+ "zirbana-document",
+ "zirbana-plan",
+ "zirbana-worker",
+]
 
 [[package]]
 name = "zirbana-ssh"
@@ -6728,6 +6835,7 @@ dependencies = [
  "zirbana-executor",
  "zirbana-plan",
  "zirbana-planner",
+ "zirbana-shares",
  "zirbana-store",
  "zirbana-types",
 ]
@@ -6756,16 +6864,12 @@ dependencies = [
  "croner",
  "derive_more",
  "futures",
- "insta",
  "jiff 1.0.3",
  "jiff-sqlx",
  "md-5",
- "proptest",
- "rstest",
  "schemars",
  "serde",
  "serde_json",
- "serde_path_to_error",
  "serde_with",
  "sqlx",
  "thiserror 2.0.21",

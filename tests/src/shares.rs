@@ -7,7 +7,8 @@ use nonempty_collections::NEVec;
 use rstest::rstest;
 use zirbana_document::postgres::Extension;
 use zirbana_document::{By, Field, Id, Name, Owner, Refusal, Subject};
-use zirbana_planner::share::{Bound, Capacity, Database, Home, Login, Observed, Row, Server, Step, Wanted, planned, sql, structure_hash};
+use zirbana_shares::Wanted;
+use zirbana_shares::postgres::{Bound, Capacity, Database, Home, Login, Observed, Row, Server, Step, planned, sql, structure_hash};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -83,7 +84,7 @@ fn plan(asks: &[Ask], observed: Vec<(String, Observed)>, free: u64, capacity: Ca
         lock: false,
     });
     let server = Server { free, capacity, limits: None, shares: observed.into_iter().collect() };
-    Ok(planned(&wanted.collect::<Vec<_>>(), &server).map(|steps| steps.into_iter().filter(|step| !matches!(step, Step::Limits { file: _ })).collect()))
+    Ok(planned(&wanted.collect::<Vec<_>>(), &server).map(|planned_steps| planned_steps.steps))
 }
 
 // --- [STRUCTURE]
@@ -115,8 +116,7 @@ fn a_fresh_database_runs_its_sql_files_in_byte_order_under_the_hash_of_their_nam
             | Step::Install { database: _, mover: _ }
             | Step::Queue { database: _, row: _ }
             | Step::Use { database: _, role: _ }
-            | Step::Send { database: _, role: _ }
-            | Step::Limits { file: _ } => None,
+            | Step::Send { database: _, role: _ } => None,
         }
     }
     let ask = Ask { folder: Some(files), ..PORTFOLIO };
@@ -257,8 +257,7 @@ fn each_role_is_made_once_before_any_database_and_each_role_no_share_asks_is_ret
             | Step::Queue { database: _, row: _ }
             | Step::Use { database: _, role: _ }
             | Step::Send { database: _, role: _ }
-            | Step::Apply { database: _, files: _, hash: _ }
-            | Step::Limits { file: _ } => false,
+            | Step::Apply { database: _, files: _, hash: _ } => false,
         }
     }
     let (extensions, files) = (BTreeSet::new(), folder(&SAMPLE));
@@ -283,7 +282,7 @@ fn each_role_is_made_once_before_any_database_and_each_role_no_share_asks_is_ret
     ];
     let capacity = Capacity { max_connections: 100, ..CAPACITY };
     let server = Server { free: FREE, capacity, limits: None, shares: observed.into_iter().map(|(spelling, roles)| (spelling.to_owned(), roles)).collect() };
-    let got = planned(&wanted, &server).map_err(Failure::Planned)?;
+    let got = planned(&wanted, &server).map_err(Failure::Planned)?.steps;
     let want = [
         Step::CreateRole { role: "api_db_mover".to_owned() },
         Step::CreateRole { role: "blog_db".to_owned() },
@@ -352,7 +351,7 @@ fn engine_roles_take_their_connections_off_the_capacity_before_any_share() -> Re
     ];
     let capacity = Capacity { max_connections: 15, ..CAPACITY };
     let steps = planned(&wanted, &Server { free: FREE, capacity, limits: None, shares: BTreeMap::new() }).map_err(Failure::Planned)?;
-    let bounds = steps.into_iter().filter_map(|step| match step {
+    let bounds = steps.steps.into_iter().filter_map(|step| match step {
         Step::Bound { database, bound: Bound { connections, temp: _ } } => Some((database, connections)),
         Step::CreateRole { role: _ }
         | Step::ResetPassword { role: _ }
@@ -366,8 +365,7 @@ fn engine_roles_take_their_connections_off_the_capacity_before_any_share() -> Re
         | Step::Queue { database: _, row: _ }
         | Step::Use { database: _, role: _ }
         | Step::Send { database: _, role: _ }
-        | Step::Apply { database: _, files: _, hash: _ }
-        | Step::Limits { file: _ } => None,
+        | Step::Apply { database: _, files: _, hash: _ } => None,
     });
     let want = vec![("portfolio_db".to_owned(), 4), ("api_db".to_owned(), 4)];
     assert_eq!(bounds.collect::<Vec<_>>(), want, "15 less 3 reserved, 1 for the migrator, and 3 for the mover of one replica, halved");
@@ -387,8 +385,8 @@ fn pooler_limits_file_holds_each_roles_pool_and_clients_and_is_written_where_its
         .map(|(ask, (owned, spelling))| Wanted { owner: owned, spelling, extensions: &extensions, folder: None, replicas: ask.replicas, work: &[], lock: false })
         .collect::<Vec<_>>();
     let server = Server { free: FREE, capacity: CAPACITY, limits: limits.map(|file| file.as_bytes().to_vec()), shares: BTreeMap::new() };
-    let got = planned(&wanted, &server).map(|steps| steps.into_iter().filter(|step| matches!(step, Step::Limits { file: _ })).collect::<Vec<_>>());
-    let want = written.then(|| Step::Limits { file: LIMITS.as_bytes().to_vec() });
-    assert_eq!(got, Ok(Vec::from_iter(want)), "replicas 1 and 0 over 6 connections left of 9 and a pooler of 1000 files, holding {limits:?}");
+    let got = planned(&wanted, &server).map(|planned_steps| planned_steps.limits);
+    let want = written.then(|| LIMITS.as_bytes().to_vec());
+    assert_eq!(got, Ok(want), "replicas 1 and 0 over 6 connections left of 9 and a pooler of 1000 files, holding {limits:?}");
     Ok(())
 }

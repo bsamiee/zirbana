@@ -15,12 +15,13 @@ use sqlx::{Connection as _, PgConnection, PgPool};
 use zirbana_document::{Category, Member, Name, Os, Refusal, ServiceMode, form};
 use zirbana_drivers::DriverError;
 use zirbana_drivers::docker::{Docker, changed, daemon, observed, reached};
-use zirbana_drivers::share::{Procedure, Steps, carried, planned};
+use zirbana_drivers::share::{carried, planned};
 use zirbana_executor::applied;
 use zirbana_plan::{Instance, Resources, Share, ShareKind, resolved, spelled};
 use zirbana_planner::PlannerError;
 use zirbana_planner::docker::{Formed, Observed, Project, network, parts, project, published};
-use zirbana_planner::share::{Row, Step, Wanted, mover, senders, worked};
+use zirbana_shares::postgres::{Databases, Row, Step, mover, senders, worked};
+use zirbana_shares::{Procedure, Steps, Wanted};
 use zirbana_store::{Holds, Part, Record, StoreError, drawn, ported, shared, updated};
 use zirbana_worker::{Disposition, transfer};
 
@@ -241,6 +242,7 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
     assert_eq!(spellings, ["api_db", "api_events", "media_inbox"], "`api`'s database, the stream's, and the received queue's own");
     let steps = |taken: &Steps| match taken {
         Steps::Databases(listed) => listed
+            .steps
             .iter()
             .filter(|step| match step {
                 Step::Install { database: _, mover: _ } | Step::Queue { database: _, row: _ } | Step::Use { database: _, role: _ } | Step::Send { database: _, role: _ } => true,
@@ -253,13 +255,12 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
                 | Step::Grant { database: _, structured: _ }
                 | Step::Bound { database: _, bound: _ }
                 | Step::CreateExtension { database: _, name: _ }
-                | Step::Limits { file: _ }
                 | Step::Apply { database: _, files: _, hash: _ } => false,
             })
             .count(),
         Steps::Users(_) | Steps::Buckets(_) | Steps::Routers(_) => usize::MAX,
     };
-    assert_eq!((steps(&first), second), (3 + 4 + 3 + 1, Steps::Databases(Vec::new())), "the work schema planned whole, and a second plan takes nothing");
+    assert_eq!((steps(&first), second), (3 + 4 + 3 + 1, Steps::Databases(Databases::default())), "the work schema planned whole, and a second plan takes nothing");
     assert_eq!(notified, (None, Some("42501".to_owned()), Some("42501".to_owned())), "a sender's role calls `send` and reaches no table and no other function, not even a pure one");
     let (moved, again, retaken, logged) = transfers;
     assert_eq!(

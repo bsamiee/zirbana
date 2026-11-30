@@ -8,28 +8,30 @@ use std::collections::BTreeMap;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use futures::{StreamExt as _, future, stream};
-use hyper::{Request, StatusCode};
-use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::TokioExecutor;
+use itertools::{EitherOrBoth, Itertools as _};
 use jiff::Timestamp;
 use md5::{Digest as _, Md5};
 use nonempty_collections::NEVec;
+use reqwest::{Client, RequestBuilder, StatusCode};
 use rusty_s3::{Bucket, Credentials, Method, S3Action, UrlStyle, signing};
 use secrecy::ExposeSecret as _;
 use serde::Deserialize;
 use serde::de::{DeserializeOwned, IgnoredAny};
+use serde_json::{Value, json};
 use url::{Url, form_urlencoded};
 use validated::Validated;
 use zirbana_document::seaweedfs::REGION;
 use zirbana_document::{Generated, Member, ports};
-use zirbana_planner::share::{Action, Identity, Kept, Objects, Status, Wanted, actions};
-use zirbana_store::requested;
 
-use super::{Instance, TIMEOUT};
-use crate::{Call, DriverError};
+use crate::{Call, Instance, SharesError, TIMEOUT, Wanted};
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, derive_more::Display)]
+pub enum Status {
+    Active,
+    Inactive,
+}
 
 #[derive(Debug, Deserialize)]
 enum Code {
@@ -43,6 +45,34 @@ enum Code {
 const EXPIRES: Duration = Duration::from_secs(60);
 
 // --- [MODELS] --------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+pub struct Kept<'kept> {
+    pub spelling: &'kept str,
+    pub key: &'kept str,
+    pub lock: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Objects {
+    pub bucket: bool,
+    pub user: Option<Identity>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Identity {
+    pub keys: BTreeMap<String, Status>,
+    pub policy: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, strum::IntoStaticStr)]
+pub enum Action {
+    CreateBucket { bucket: String },
+    CreateUser { user: String },
+    CreateAccessKey { user: String },
+    UpdateAccessKey { user: String, key: String, status: Status },
+    PutUserPolicy { user: String, policy: Value },
+}
 
 // --- [ANSWERS]
 
@@ -102,7 +132,7 @@ struct Answer {
     body: String,
 }
 
-impl From<&Answer> for DriverError {
+impl From<&Answer> for SharesError {
     fn from(value: &Answer) -> Self { Self::Answered { call: value.call.clone(), status: value.status, body: value.body.clone() } }
 }
 
@@ -117,7 +147,7 @@ enum Prepared<'call> {
 // --- [SERVICES] ------------------------------------------------------------------------
 
 struct Server {
-    client: Client<HttpConnector, String>,
+    client: Client,
     endpoint: Url,
     admin: Credentials,
 }
@@ -125,7 +155,7 @@ struct Server {
 impl Server {
     // --- [REACHED]
 
-    fn reached(instance: &Instance<'_>) -> Validated<Self, DriverError> {
+    fn reached(instance: &Instance<'_>) -> Validated<Self, SharesError> {
         const PORT: NonZero<u16> = {
             let [port] = *ports(Member::Seaweedfs).as_array().unwrap();
             port
@@ -133,25 +163,41 @@ impl Server {
         #[expect(clippy::expect_used, reason = "`http://127.0.0.1:<port>/` is an absolute URL for every port number")]
         let located = instance.port(PORT).map(|port| Url::parse(&format!("http://{}:{port}/", Ipv4Addr::LOCALHOST)).expect("a loopback URL"));
         let word = |generated| Validated::from(instance.secret(generated));
-        Validated::from(located).map3(word(Generated::AccessKeyId), word(Generated::SecretAccessKey), |endpoint, key, secret| Self {
-            client: Client::builder(TokioExecutor::new()).build_http(),
+        let client = Validated::from(Client::builder().timeout(TIMEOUT).build().map_err(|source| SharesError::Sent { call: Call::Probe { port: PORT }, source }));
+        Validated::from(located).map4(word(Generated::AccessKeyId), word(Generated::SecretAccessKey), client, |endpoint, key, secret, client| Self {
+            client,
             endpoint,
             admin: Credentials::new(key.expose_secret(), secret.expose_secret()),
         })
     }
 
-    fn bucket(&self, share: &str) -> Result<Bucket, DriverError> {
-        Bucket::new(self.endpoint.clone(), UrlStyle::Path, share.to_owned(), REGION).map_err(|source| DriverError::Bucket { share: share.to_owned(), source })
+    fn bucket(&self, share: &str) -> Result<Bucket, SharesError> {
+        Bucket::new(self.endpoint.clone(), UrlStyle::Path, share.to_owned(), REGION).map_err(|source| SharesError::Bucket { share: share.to_owned(), source })
     }
 
     // --- [SENT]
 
-    async fn sent(&self, call: Call, request: Request<String>) -> Result<Answer, DriverError> {
-        let answer = requested(&self.client, TIMEOUT, request).await.map_err(|source| DriverError::Sent { call: call.clone(), source })?;
-        Ok(Answer { call, status: answer.status(), body: String::from_utf8_lossy(answer.body()).into_owned() })
+    async fn sent(&self, call: Call, request: RequestBuilder) -> Result<Answer, SharesError> {
+        let failed = |source: reqwest::Error| if source.is_timeout() { SharesError::Stalled { call: call.clone(), within: TIMEOUT } } else { SharesError::Sent { call: call.clone(), source } };
+        let answer = request.send().await.map_err(failed)?;
+        let status = answer.status();
+        let body = answer.bytes().await.map_err(failed)?;
+        Ok(Answer { call, status, body: String::from_utf8_lossy(&body).into_owned() })
     }
 
-    async fn iam<V>(&self, action: &'static str, share: &str, parameters: &[(&str, V)]) -> Result<Answer, DriverError>
+    fn signed<'action, A>(&self, action: &A, body: String) -> RequestBuilder
+    where A: S3Action<'action> {
+        let method = match A::METHOD {
+            Method::Head => reqwest::Method::HEAD,
+            Method::Get => reqwest::Method::GET,
+            Method::Post => reqwest::Method::POST,
+            Method::Put => reqwest::Method::PUT,
+            Method::Delete => reqwest::Method::DELETE,
+        };
+        self.client.request(method, action.sign(EXPIRES)).body(body)
+    }
+
+    async fn iam<V>(&self, action: &'static str, share: &str, parameters: &[(&str, V)]) -> Result<Answer, SharesError>
     where V: AsRef<str> {
         const VERSION: &str = "2010-05-08";
         let body = form_urlencoded::Serializer::new(String::new()).extend_pairs([("Action", action), ("Version", VERSION)]).extend_pairs(parameters).finish();
@@ -160,40 +206,39 @@ impl Server {
         let (key, secret) = (self.admin.key(), self.admin.secret());
         let url = signing::sign(&Timestamp::now(), Method::Post, self.endpoint.clone(), key, secret, None, REGION, EXPIRES.as_secs(), iter::empty(), headers.into_iter());
         let call = Call::Seaweedfs { action, share: share.to_owned() };
-        let request = headers.iter().fold(Request::post(url.as_str()), |request, &(name, value)| request.header(name, value));
-        let request = request.body(body).map_err(|source| DriverError::Request { call: call.clone(), source })?;
-        self.sent(call, request).await
+        let request = headers.iter().fold(self.client.post(url), |request, &(name, value)| request.header(name, value));
+        self.sent(call, request.body(body)).await
     }
 
     // --- [OBSERVED]
 
-    async fn observed(&self, share: &str) -> Validated<(String, Objects), DriverError> {
-        let found = async || -> Result<bool, DriverError> {
+    async fn observed(&self, share: &str) -> Validated<(String, Objects), SharesError> {
+        let found = async || -> Result<bool, SharesError> {
             let bucket = self.bucket(share)?;
             let call = Call::Seaweedfs { action: "HeadBucket", share: share.to_owned() };
-            let request = signed(&bucket.head_bucket(Some(&self.admin)), &call, String::new())?;
+            let request = self.signed(&bucket.head_bucket(Some(&self.admin)), String::new());
             let head = self.sent(call, request).await?;
             match head.status {
                 status if status.is_success() => Ok(true),
                 StatusCode::NOT_FOUND => Ok(false),
-                _ => Err(DriverError::from(&head)),
+                _ => Err(SharesError::from(&head)),
             }
         };
         let (bucket, user) = future::join(found(), self.user(share)).await;
         Validated::from(bucket).map2(user.map_or_else(Validated::Fail, Validated::Good), |bucket, user| (share.to_owned(), Objects { bucket, user }))
     }
 
-    async fn user(&self, share: &str) -> Result<Option<Identity>, NEVec<DriverError>> {
-        fn read<T>(answer: &Answer) -> Result<Option<T>, DriverError>
+    async fn user(&self, share: &str) -> Result<Option<Identity>, NEVec<SharesError>> {
+        fn read<T>(answer: &Answer) -> Result<Option<T>, SharesError>
         where T: DeserializeOwned {
-            let unparsed = |source| DriverError::Unparsed { call: answer.call.clone(), source: Box::new(source) };
+            let unparsed = |source| SharesError::Unparsed { call: answer.call.clone(), source: Box::new(source) };
             match answer.status {
                 status if status.is_success() => quick_xml::de::from_str(&answer.body).map(Some).map_err(unparsed),
                 StatusCode::NOT_FOUND => match quick_xml::de::from_str::<Refused>(&answer.body).map_err(unparsed)? {
                     Refused { error: Coded { code: Code::NoSuchEntity } } => Ok(None),
-                    Refused { error: Coded { code: Code::Other } } => Err(DriverError::from(answer)),
+                    Refused { error: Coded { code: Code::Other } } => Err(SharesError::from(answer)),
                 },
-                _ => Err(DriverError::from(answer)),
+                _ => Err(SharesError::from(answer)),
             }
         }
         let (named, policed) = ([("UserName", share)], [("UserName", share), ("PolicyName", share)]);
@@ -204,7 +249,7 @@ impl Server {
         let policy = documented.and_then(|answer| {
             let document = read::<Policed>(&answer)?.map(|found| found.get_user_policy_result.policy_document);
             let decoded = document.map(|text| serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(&text)));
-            decoded.transpose().map_err(|source| DriverError::Undecoded { call: answer.call, source })
+            decoded.transpose().map_err(|source| SharesError::Undecoded { call: answer.call, source })
         });
         Validated::from(keys).map2(Validated::from(policy), |keys, policy| Some(Identity { keys, policy })).ok()
     }
@@ -212,19 +257,55 @@ impl Server {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn signed<'action, A>(action: &A, call: &Call, body: String) -> Result<Request<String>, DriverError>
-where A: S3Action<'action> {
-    Request::builder().method(A::METHOD.to_str()).uri(action.sign(EXPIRES).as_str()).body(body).map_err(|source| DriverError::Request { call: call.clone(), source })
+#[must_use]
+pub fn policy(bucket: &str, lock: bool) -> Value {
+    let actions: &[&str] =
+        if lock { &["s3:GetObject", "s3:PutObject", "s3:ListBucket"] } else { &["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:ListBucket", "s3:GetObjectTagging", "s3:PutObjectTagging"] };
+    json!({ "Version": "2012-10-17", "Statement": [{ "Effect": "Allow", "Action": actions, "Resource": [format!("arn:aws:s3:::{bucket}"), format!("arn:aws:s3:::{bucket}/*")] }] })
 }
 
-pub(super) async fn planned(instance: &Instance<'_>, wanted: &[Wanted<'_>], bound: NonZero<usize>) -> Result<Vec<Action>, NEVec<DriverError>> {
+#[must_use]
+pub fn actions(wanted: &[Kept<'_>], observed: &BTreeMap<String, Objects>) -> Vec<Action> {
+    let retired = |user: &str, identity: &Identity, kept: Option<&str>| {
+        let active = identity.keys.iter().filter(move |&(key, status)| match status {
+            Status::Active => Some(key.as_str()) != kept,
+            Status::Inactive => false,
+        });
+        active.map(move |(key, _)| Action::UpdateAccessKey { user: user.to_owned(), key: key.clone(), status: Status::Inactive }).collect::<Vec<_>>()
+    };
+    let made = |user: &str, key: &str, lock: bool, seen: &Objects| {
+        let (identity, stated) = (seen.user.as_ref(), policy(user, lock));
+        let bucket = (!seen.bucket).then(move || Action::CreateBucket { bucket: user.to_owned() });
+        let putting = Action::PutUserPolicy { user: user.to_owned(), policy: stated.clone() };
+        let created = identity.is_none().then(|| [Action::CreateUser { user: user.to_owned() }, Action::CreateAccessKey { user: user.to_owned() }, putting.clone()]);
+        let keyed = match identity.map(move |held| held.keys.get(key)) {
+            Some(None) => Some(Action::CreateAccessKey { user: user.to_owned() }),
+            Some(Some(Status::Inactive)) => Some(Action::UpdateAccessKey { user: user.to_owned(), key: key.to_owned(), status: Status::Active }),
+            Some(Some(Status::Active)) | None => None,
+        };
+        let policed = identity.filter(|held| held.policy.as_ref() != Some(&stated)).map(|_| putting);
+        let others = identity.into_iter().flat_map(move |held| retired(user, held, Some(key)));
+        iter::chain(bucket, created.into_iter().flatten()).chain(keyed).chain(policed).chain(others).collect::<Vec<_>>()
+    };
+    let asked = wanted.iter().map(|share| (share.spelling, (share.key, share.lock))).collect::<BTreeMap<_, _>>();
+    let nothing = Objects::default();
+    let joined = asked.into_iter().merge_join_by(observed, |&(spelling, _), &(held, _)| spelling.cmp(held.as_str()));
+    let changes = joined.flat_map(|pair| match pair {
+        EitherOrBoth::Left((spelling, (key, lock))) => made(spelling, key, lock, &nothing),
+        EitherOrBoth::Both((spelling, (key, lock)), (_, seen)) => made(spelling, key, lock, seen),
+        EitherOrBoth::Right((spelling, seen)) => seen.user.iter().flat_map(move |held| retired(spelling.as_str(), held, None)).collect(),
+    });
+    changes.collect()
+}
+
+pub async fn planned(instance: &Instance<'_>, wanted: &[Wanted<'_>], bound: NonZero<usize>) -> Result<Vec<Action>, NEVec<SharesError>> {
     let keys = wanted.iter().map(|share| instance.kept(share.spelling, Generated::AccessKeyId).map(|key| Kept { spelling: share.spelling, key: key.expose_secret(), lock: share.lock }));
     let (server, kept) = Server::reached(instance).map2(keys.collect::<Validated<Vec<_>, _>>(), |server, kept| (server, kept)).ok()?;
     let observed = stream::iter(instance.spellings(wanted)).map(|share| server.observed(share)).buffer_unordered(bound.get()).collect::<Vec<_>>().await;
     Ok(actions(&kept, &observed.into_iter().collect::<Validated<BTreeMap<_, _>, _>>().ok()?))
 }
 
-pub(super) async fn carried(instance: &Instance<'_>, steps: &[Action]) -> Result<(), NEVec<DriverError>> {
+pub async fn carried(instance: &Instance<'_>, steps: &[Action]) -> Result<(), NEVec<SharesError>> {
     let prepared = steps.iter().map(|step| {
         let action = <&'static str>::from(step);
         let iam = match step {
@@ -248,13 +329,13 @@ pub(super) async fn carried(instance: &Instance<'_>, steps: &[Action]) -> Result
                 let made = server.bucket(bucket)?;
                 let create = made.create_bucket(&server.admin);
                 let call = Call::Seaweedfs { action, share: bucket.to_owned() };
-                let request = signed(&create, &call, create.body())?;
+                let request = server.signed(&create, create.body());
                 server.sent(call, request).await?
             }
             Prepared::Iam { action, user, form } => server.iam(action, user, &form).await?,
         };
         if !answer.status.is_success() {
-            return Err(DriverError::from(&answer).into());
+            return Err(SharesError::from(&answer).into());
         }
     }
     Ok(())

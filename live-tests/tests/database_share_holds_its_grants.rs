@@ -19,13 +19,12 @@ use tokio::process::Command;
 use zirbana_document::postgres::Extension;
 use zirbana_document::{Category, Generated, Member, Name, Owner, Refusal, ServiceMode, form};
 use zirbana_drivers::docker::{Docker, changed, daemon, observed, reached};
-use zirbana_drivers::share::postgres::read;
-use zirbana_drivers::share::{self, Procedure, Steps};
-use zirbana_drivers::{Call, DriverError};
+use zirbana_drivers::{DriverError, share};
 use zirbana_executor::applied;
 use zirbana_planner::PlannerError;
 use zirbana_planner::docker::{Formed, Observed, Project, network, parts, planned, project, published};
-use zirbana_planner::share::{Bound, Step, Wanted};
+use zirbana_shares::postgres::{Bound, Databases, Step, read};
+use zirbana_shares::{Call, Procedure, SharesError, Steps, Wanted};
 use zirbana_store::{Holds, Part, Record, StoreError, drawn, ported, shared, updated};
 
 use crate::endpoint::guested;
@@ -47,6 +46,8 @@ enum Unstarted {
     Store(#[from] StoreError),
     #[error(transparent)]
     Driver(#[from] DriverError),
+    #[error(transparent)]
+    Shares(#[from] SharesError),
     #[error(transparent)]
     Refusal(#[from] Refusal),
     #[error(transparent)]
@@ -100,7 +101,7 @@ struct Address<'record> {
 fn passwords(held: &zirbana_store::Instance) -> BTreeMap<String, SecretString> {
     let roles = held.shares.iter().flat_map(|(spelling, share)| match share {
         zirbana_store::Share::Login { password } => vec![(spelling.clone(), password.clone())],
-        zirbana_store::Share::Migrated { password, migrator } => vec![(spelling.clone(), password.clone()), (zirbana_planner::share::migrator(spelling), migrator.clone())],
+        zirbana_store::Share::Migrated { password, migrator } => vec![(spelling.clone(), password.clone()), (zirbana_shares::postgres::migrator(spelling), migrator.clone())],
         zirbana_store::Share::Key { id: _, secret: _ } => Vec::new(),
     });
     roles.collect()
@@ -124,10 +125,10 @@ const fn asked(share: &Share) -> Wanted<'_> {
     Wanted { owner: &share.owner, spelling: share.spelling, extensions: &share.extensions, folder: share.folder.as_ref(), replicas: share.replicas, work: &[], lock: false }
 }
 
-async fn plan(case: &Started, instance: &Name, held: &zirbana_store::Instance, wanted: &[&Share]) -> Result<Vec<Step>, Unstarted> {
+async fn plan(case: &Started, instance: &Name, held: &zirbana_store::Instance, wanted: &[&Share]) -> Result<Databases, Unstarted> {
     let wanted = wanted.iter().map(|share| asked(share)).collect::<Vec<_>>();
     match share::planned(&Procedure::Postgres, &case.docker, &case.project, instance, held, &wanted, NonZero::<usize>::MIN).await? {
-        Steps::Databases(steps) => Ok(steps),
+        Steps::Databases(databases) => Ok(databases),
         other @ (Steps::Users(_) | Steps::Buckets(_) | Steps::Routers(_)) => Err(Unstarted::Member(other)),
     }
 }
@@ -265,6 +266,7 @@ async fn database_shares_hold_their_grants_and_a_second_plan_takes_nothing() -> 
     let swept = cleared(&case.docker, &case.backend).await;
     let (first, second, (before, after), made, read_back, (foreign, owns), (retire, retired, kept, back, returned), (free, limits, timed, held)) = outcome?;
     swept?;
+    let (first, second, retire, back) = (first.steps, second.steps, retire.steps, back.steps);
     let temp = first.iter().find_map(|step| match step {
         Step::Bound { database: _, bound } => Some(bound.temp),
         Step::CreateRole { role: _ }
@@ -279,7 +281,6 @@ async fn database_shares_hold_their_grants_and_a_second_plan_takes_nothing() -> 
         | Step::Queue { database: _, row: _ }
         | Step::Use { database: _, role: _ }
         | Step::Send { database: _, role: _ }
-        | Step::Limits { file: _ }
         | Step::Apply { database: _, files: _, hash: _ } => None,
     });
     let temp = temp.unwrap_or_default();
@@ -341,8 +342,9 @@ async fn a_failed_folder_leaves_its_database_fresh_and_no_variable_of_the_caller
         let (docker, local) = (local().await?, project(&Name::try_new(BACKEND)?, &Name::try_new("local")?));
         let seen = share::planned(&Procedure::Postgres, &docker, &local, &Name::try_new("postgres")?, &record, &[asked(&mended)], NonZero::<usize>::MIN).await;
         match env::var_os("PGOPTIONS") {
-            Some(_) => assert_matches!(&seen, Err(failures) if matches!(failures.split_first(), (DriverError::Options, [])), "`PGOPTIONS` refused, naming the variable"),
-            None => assert_matches!(&seen, Ok(Steps::Databases([])), "`PGHOST` and the rest leave the part reached, and the mended share observed whole"),
+            Some(_) => assert_matches!(&seen, Err(failures) if matches!(failures.split_first(), (DriverError::Shares(SharesError::Options), [])), "`PGOPTIONS` refused, naming the variable"),
+            None =>
+                assert_matches!(&seen, Ok(Steps::Databases(Databases { steps, limits: None })) if steps.is_empty(), "`PGHOST` and the rest leave the part reached, and the mended share observed whole"),
         }
         return Ok(());
     }
@@ -378,10 +380,10 @@ async fn a_failed_folder_leaves_its_database_fresh_and_no_variable_of_the_caller
     let made = |role: &str| Step::CreateRole { role: role.to_owned() };
     let (spelled, migrator) = ("blog_db".to_owned(), "blog_db_owner".to_owned());
     let fresh = vec![made("blog_db"), made("blog_db_owner"), Step::CreateDatabase { name: spelled.clone(), owner: migrator }, Step::Grant { database: spelled, structured: true }];
-    assert_eq!(broken.get(..4), Some(fresh.as_slice()), "a fresh structured share");
-    assert_matches!(broken.get(4), Some(Step::Bound { database, bound: Bound { connections: 6, temp: _ } }) if database == "blog_db", "its runtime role's bound");
-    assert_matches!(&failed, Err(failures) if matches!(failures.split_first(), (DriverError::Postgres { call: Call::Postgres { role, database }, source: _ }, []) if role == "blog_db_owner" && database == "blog_db"), "the folder's transaction failed as its migrator");
-    assert_matches!(&mend, [Step::Apply { database, files, hash: _ }] if database == "blog_db" && files.len() == 1, "a failed folder's database takes its folder as fresh");
+    assert_eq!(broken.steps.get(..4), Some(fresh.as_slice()), "a fresh structured share");
+    assert_matches!(broken.steps.get(4), Some(Step::Bound { database, bound: Bound { connections: 6, temp: _ } }) if database == "blog_db", "its runtime role's bound");
+    assert_matches!(&failed, Err(failures) if matches!(failures.split_first(), (DriverError::Shares(SharesError::Postgres { call: Call::Postgres { role, database }, source: _ }), []) if role == "blog_db_owner" && database == "blog_db"), "the folder's transaction failed as its migrator");
+    assert_matches!(mend.steps.as_slice(), [Step::Apply { database, files, hash: _ }] if database == "blog_db" && files.len() == 1, "a failed folder's database takes its folder as fresh");
     assert_eq!((rows, runs), (None, vec![true, true]), "the mended folder's table reaches its runtime role, and the caller's `PG` variables leave the part reached");
     Ok(())
 }

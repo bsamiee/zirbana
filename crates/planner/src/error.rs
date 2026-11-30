@@ -62,8 +62,8 @@ pub enum PlannerError {
     Bridgeless,
     #[error("a container's configuration holds a value canonical JSON cannot write, so it has no hash")]
     Hash(#[from] serde_json::Error),
-    #[error("the reverse proxy's routers cannot be written as TOML")]
-    Toml(#[from] toml::ser::Error),
+    #[error(transparent)]
+    Shares(#[from] zirbana_shares::SharesError),
     #[error(
         "{}, where the credentials held to sign each do not decode",
         pulls.iter().format_with(", ", |(reference, host), line| line(&format_args!("image `{reference}` is signed by registry `{host}`")))

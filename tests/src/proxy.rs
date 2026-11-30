@@ -1,5 +1,5 @@
 use zirbana_document::Name;
-use zirbana_planner::proxy::routers;
+use zirbana_shares::traefik::routers;
 
 use crate::docker::Failure;
 

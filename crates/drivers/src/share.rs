@@ -1,90 +1,31 @@
-use core::iter;
 use core::num::NonZero;
-use core::time::Duration;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
-use nonempty_collections::{NEVec, nev};
-use secrecy::SecretString;
-use zirbana_document::{Generated, Member, Name};
+use bollard::query_parameters::KillContainerOptions;
+use nonempty_collections::{IntoNonEmptyIterator as _, NEVec, NonEmptyIterator as _};
+use zirbana_document::postgres::{LIMITS, POOLER};
+use zirbana_document::{Generated, Name};
 use zirbana_planner::PlannerError;
 use zirbana_planner::docker::Project;
-use zirbana_planner::share::{Acl, Action, Step, Wanted, migrator};
+use zirbana_shares::postgres::{Databases, migrator};
+use zirbana_shares::{Instance, Procedure, SharesError, Steps, Wanted};
 use zirbana_store::Share;
 
 use crate::DriverError;
-use crate::docker::Docker;
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Procedure {
-    Postgres,
-    Valkey,
-    Seaweedfs,
-    Traefik { unlocked: Vec<(Name, String)> },
-}
-
-impl TryFrom<Member> for Procedure {
-    type Error = DriverError;
-
-    fn try_from(value: Member) -> Result<Self, Self::Error> {
-        match value {
-            Member::Postgres => Ok(Self::Postgres),
-            Member::Valkey => Ok(Self::Valkey),
-            Member::Seaweedfs => Ok(Self::Seaweedfs),
-            Member::Rustfs | Member::Traefik | Member::Zitadel => Err(DriverError::Unshared { member: value }),
-        }
-    }
-}
-
-// --- [CONSTANTS] -----------------------------------------------------------------------
-
-const TIMEOUT: Duration = Duration::from_secs(30);
-
-// --- [MODELS] --------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Steps {
-    Databases(Vec<Step>),
-    Users(Vec<Acl>),
-    Buckets(Vec<Action>),
-    Routers(Option<Vec<u8>>),
-}
-
-struct Instance<'record> {
-    name: &'record Name,
-    record: &'record zirbana_store::Instance,
-    secrets: BTreeMap<String, BTreeMap<Generated, &'record SecretString>>,
-}
-
-impl<'record> Instance<'record> {
-    fn new(name: &'record Name, record: &'record zirbana_store::Instance) -> Self {
-        let held = record.shares.iter().flat_map(|(spelling, share)| match share {
-            Share::Login { password } => vec![(spelling.clone(), BTreeMap::from([(Generated::Password, password)]))],
-            Share::Migrated { password, migrator: owner } =>
-                vec![(spelling.clone(), BTreeMap::from([(Generated::Password, password)])), (migrator(spelling), BTreeMap::from([(Generated::Password, owner)]))],
-            Share::Key { id, secret } => vec![(spelling.clone(), BTreeMap::from([(Generated::AccessKeyId, id), (Generated::SecretAccessKey, secret)]))],
-        });
-        Self { name, record, secrets: held.collect() }
-    }
-
-    fn port(&self, container: NonZero<u16>) -> Result<NonZero<u16>, DriverError> {
-        self.record.ports.get(&container).copied().ok_or_else(|| PlannerError::Plan(zirbana_plan::PlanError::Unported { ports: nev![(self.name.clone(), container)] }).into())
-    }
-
-    fn secret(&self, word: Generated) -> Result<&'record SecretString, DriverError> { self.record.secrets.get(&word).ok_or_else(|| DriverError::Unkept { instance: self.name.clone(), word }) }
-
-    fn kept(&self, share: &str, word: Generated) -> Result<&'record SecretString, DriverError> {
-        let found = self.secrets.get(share).and_then(|words| words.get(&word)).copied();
-        found.ok_or_else(|| DriverError::Keyless { instance: self.name.clone(), share: share.to_owned(), word })
-    }
-
-    fn spellings<'shares>(&'shares self, wanted: &[Wanted<'shares>]) -> BTreeSet<&'shares str> {
-        iter::chain(wanted.iter().map(|asked| asked.spelling), self.record.shares.keys().map(String::as_str)).collect()
-    }
-}
+use crate::docker::{Docker, read, written};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+#[must_use]
+pub fn held<'record>(name: &'record Name, record: &'record zirbana_store::Instance) -> Instance<'record> {
+    let credentials = record.shares.iter().flat_map(|(spelling, share)| match share {
+        Share::Login { password } => vec![(spelling.clone(), BTreeMap::from([(Generated::Password, password)]))],
+        Share::Migrated { password, migrator: owner } =>
+            vec![(spelling.clone(), BTreeMap::from([(Generated::Password, password)])), (migrator(spelling), BTreeMap::from([(Generated::Password, owner)]))],
+        Share::Key { id, secret } => vec![(spelling.clone(), BTreeMap::from([(Generated::AccessKeyId, id), (Generated::SecretAccessKey, secret)]))],
+    });
+    Instance::new(name, &record.ports, &record.secrets, credentials, record.shares.keys().map(String::as_str))
+}
 
 pub async fn planned(
     procedure: &Procedure,
@@ -95,24 +36,37 @@ pub async fn planned(
     wanted: &[Wanted<'_>],
     bound: NonZero<usize>,
 ) -> Result<Steps, NEVec<DriverError>> {
-    let held = Instance::new(instance, record);
+    let input = held(instance, record);
     match procedure {
-        Procedure::Postgres => postgres::planned(docker, project, &held, wanted, bound).await.map(Steps::Databases),
-        Procedure::Valkey => valkey::planned(&held, wanted, bound).await.map(Steps::Users),
-        Procedure::Seaweedfs => seaweedfs::planned(&held, wanted, bound).await.map(Steps::Buckets),
+        Procedure::Postgres => {
+            let limits = read(docker, &container(project, instance, Some(POOLER))?, LIMITS).await?;
+            let server = zirbana_shares::postgres::observed(&input, wanted, limits, bound).await.map_err(raised)?;
+            let planned = zirbana_shares::postgres::planned(wanted, &server).map_err(|refusals| DriverError::from(SharesError::Refused(refusals)))?;
+            Ok(Steps::Databases(planned))
+        }
+        Procedure::Valkey => zirbana_shares::valkey::planned(&input, wanted, bound).await.map(Steps::Users).map_err(raised),
+        Procedure::Seaweedfs => zirbana_shares::seaweedfs::planned(&input, wanted, bound).await.map(Steps::Buckets).map_err(raised),
         Procedure::Traefik { unlocked } => traefik::planned(docker, project, instance, unlocked).await.map(Steps::Routers),
     }
 }
 
 pub async fn carried(docker: &Docker, project: &Project, instance: &Name, record: &zirbana_store::Instance, steps: &Steps) -> Result<(), NEVec<DriverError>> {
-    let held = Instance::new(instance, record);
+    let input = held(instance, record);
     match steps {
-        Steps::Databases(databases) => postgres::carried(docker, project, &held, databases).await,
-        Steps::Users(users) => valkey::carried(&held, users).await,
-        Steps::Buckets(buckets) => seaweedfs::carried(&held, buckets).await,
+        Steps::Databases(Databases { steps: databases, limits }) => {
+            zirbana_shares::postgres::carried(&input, databases).await.map_err(raised)?;
+            let Some(file) = limits else { return Ok(()) };
+            let pooler = container(project, instance, Some(POOLER))?;
+            written(docker, &pooler, LIMITS, (999, 999), file).await?;
+            Ok(docker.kill_container(&pooler, Some(KillContainerOptions { signal: "HUP".to_owned() })).await.map_err(DriverError::from)?)
+        }
+        Steps::Users(users) => zirbana_shares::valkey::carried(&input, users).await.map_err(raised),
+        Steps::Buckets(buckets) => zirbana_shares::seaweedfs::carried(&input, buckets).await.map_err(raised),
         Steps::Routers(routers) => traefik::carried(docker, project, instance, routers.as_deref()).await,
     }
 }
+
+fn raised(failures: NEVec<SharesError>) -> NEVec<DriverError> { failures.into_nonempty_iter().map(DriverError::from).collect() }
 
 fn container(project: &Project, instance: &Name, unit: Option<&str>) -> Result<String, DriverError> {
     zirbana_planner::docker::unit(project, instance, unit).map_err(|refusal| PlannerError::Plan(zirbana_plan::PlanError::Refused(NEVec::new(refusal))).into())
@@ -120,7 +74,4 @@ fn container(project: &Project, instance: &Name, unit: Option<&str>) -> Result<S
 
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
-pub mod postgres;
-mod seaweedfs;
 mod traefik;
-mod valkey;

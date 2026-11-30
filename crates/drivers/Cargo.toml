@@ -27,24 +27,19 @@ http-body-util.workspace = true
 hyper = { workspace = true, features = ["http2"] }
 hyper-rustls.workspace = true
 hyper-util = { workspace = true, features = ["client-legacy", "http1"] }
-ignore.workspace = true
 itertools = { workspace = true, features = ["use_std"] }
 jiff.workspace = true
-md-5.workspace = true
 nonempty-collections.workspace = true
 oci-spec.workspace = true
 prost.workspace = true
-quick-xml = { workspace = true, features = ["serialize"] }
 rand = { workspace = true, features = ["sys_rng"] }
-redis.workspace = true
 regex-syntax.workspace = true
 rustix.workspace = true
-rusty-s3 = { workspace = true, features = ["xml"] }
 secrecy = { workspace = true, features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
-sqlx.workspace = true
+shlex.workspace = true
 tar.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
@@ -60,10 +55,10 @@ zirbana-catalog.workspace = true
 zirbana-document.workspace = true
 zirbana-plan.workspace = true
 zirbana-planner.workspace = true
+zirbana-shares.workspace = true
 zirbana-ssh.workspace = true
 zirbana-store.workspace = true
 zirbana-types.workspace = true
-zirbana-worker = { workspace = true, features = ["postgres"] }
 
 [lints]
 workspace = true

@@ -24,8 +24,8 @@ use zirbana_document::{
 use zirbana_plan::{EngineHome, Front, Keep, OWN, Own, kept};
 use zirbana_types::{AuthConfig, AuthConfigError, Credential};
 
+use crate::PlannerError;
 use crate::error::{Held, Holder};
-use crate::{PlannerError, proxy};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -345,7 +345,7 @@ pub fn parts(project: &Project, formed: Vec<Formed<'_>>, containers: &[Container
         NEVec::try_from_vec(unported.collect()).map(|ports| PlannerError::Plan(zirbana_plan::PlanError::Unported { ports })),
     );
     NEVec::try_from_vec(failed.chain(unimaged).collect()).map_or(Ok(()), Err)?;
-    let (flags, fronted) = proxy::fronted(fronts.iter().map(|(front, _)| front)).map_err(NEVec::new)?;
+    let (flags, fronted) = zirbana_shares::traefik::fronted(fronts.iter().map(|(front, _)| front)).map_err(|source| NEVec::new(PlannerError::from(source)))?;
     let joined = NEVec::from((shared.clone(), fronts.iter().map(|(front, _)| name(project, front.name)).unique().collect()));
     let published = fronts.iter().map(|(front, held)| (front.port, *held)).collect::<Vec<_>>();
     let made = |instance: &Name, role: (bool, Routing), image: &Image, (alias, unit, loopback): (Name, Service, Result<Option<NonZero<u16>>, NonZero<u16>>)| -> Result<Wanted, PlannerError> {

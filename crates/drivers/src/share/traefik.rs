@@ -2,7 +2,7 @@ use nonempty_collections::NEVec;
 use zirbana_document::Name;
 use zirbana_document::traefik::BUCKETS;
 use zirbana_planner::docker::Project;
-use zirbana_planner::proxy::routers;
+use zirbana_shares::traefik::routers;
 
 use super::container;
 use crate::DriverError;

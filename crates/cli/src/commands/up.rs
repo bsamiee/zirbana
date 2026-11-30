@@ -17,14 +17,14 @@ use tokio_util::codec::{Framed, LinesCodec};
 use zirbana_document::postgres::Extension;
 use zirbana_document::{Category, Container, Document, LOCAL, Label, MachineForm, Member, Name, Routing, SYSTEM, ServiceMode, form, instance, interface, literal, ports};
 use zirbana_drivers::docker::{Docker, changed, observed};
-use zirbana_drivers::share::postgres::read;
-use zirbana_drivers::share::{Procedure, carried, planned};
+use zirbana_drivers::share::{carried, planned};
 use zirbana_drivers::{DriverError, locked};
 use zirbana_executor::{Drivers as _, applied};
 use zirbana_plan::{EngineHome, Instance, Keep, Own, Resources, Share, ShareKind, Subfolder, kept, resolved};
 use zirbana_planner::PlannerError;
 use zirbana_planner::docker::{Formed, Observed, Steps, endpoint, name, project, published};
-use zirbana_planner::share::{Row, Wanted, roles, worked};
+use zirbana_shares::postgres::{Row, read, roles, worked};
+use zirbana_shares::{Procedure, Wanted};
 use zirbana_store::{Holds, Part, Record, Replaced, StoreError, drawn, ported, shared, updated};
 
 use super::apply::{Here, guested};
@@ -176,7 +176,7 @@ pub(crate) async fn started(document: &Document, host: &Host, containers: &[Cont
         .map(async |(asking, (asked, stored))| -> Result<(), NEVec<DriverError>> {
             let reading = stream::iter(asked).map(async |ask| OptionFuture::from(ask.folder.map(read)).await.transpose());
             let (folders, unread): (Vec<_>, Vec<_>) = reading.buffered(bound.get()).collect::<Vec<_>>().await.into_iter().partition_result();
-            NEVec::try_from_vec(unread).map_or(Ok(()), Err)?;
+            NEVec::try_from_vec(unread.into_iter().map(DriverError::from).collect()).map_or(Ok(()), Err)?;
             let wanted = iter::zip(asked, &folders).map(|(ask, folder)| Wanted {
                 owner: &ask.share.owner,
                 spelling: &ask.share.spelling,

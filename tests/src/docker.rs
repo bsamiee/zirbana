@@ -61,6 +61,8 @@ pub(crate) enum Failure {
     #[error(transparent)]
     Plan(#[from] PlannerError),
     #[error(transparent)]
+    Shares(#[from] zirbana_shares::SharesError),
+    #[error(transparent)]
     Time(#[from] jiff::Error),
     #[error(transparent)]
     Decoded(#[from] serde_path_to_error::Error<serde_json::Error>),

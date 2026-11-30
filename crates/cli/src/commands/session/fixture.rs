@@ -14,14 +14,14 @@ use rand::rngs::SysRng;
 use secrecy::SecretString;
 use zirbana_document::{Category, FixtureInstance, FixtureParams, Generated, Label, Name, Property, Request, ServiceMode, form, instance, interface, ports};
 use zirbana_drivers::docker::{Docker, changed, daemon, inspected};
-use zirbana_drivers::share::postgres::{Fixture, Template, fixed, numbered, read, templated};
-use zirbana_drivers::share::{Procedure, carried, planned};
+use zirbana_drivers::share::{carried, held, planned};
 use zirbana_drivers::{DriverError, locked};
 use zirbana_plan::{Connection, EngineHome, Own, kept, outputs};
 use zirbana_planner::PlannerError;
 use zirbana_planner::docker::{Change, Formed, Observed, Project, containers, network, parts};
 use zirbana_planner::session::fixture_owner;
-use zirbana_planner::share::{FIXTURE_REPLICAS, Wanted, template};
+use zirbana_shares::postgres::{FIXTURE_REPLICAS, Fixture, Template, fixed, numbered, read, template, templated};
+use zirbana_shares::{Procedure, Wanted};
 use zirbana_store::{Holds, Part, Record, StoreError, drawn, ported, shared};
 
 use crate::commands::up::redrawn;
@@ -134,10 +134,10 @@ pub(super) async fn started(
         Some(server) => server,
         None => Box::pin(made()).await?,
     };
-    let unmade = match templated(&instance, &server, &named).await? {
+    let unmade = match templated(&held(&instance, &server), &named).await? {
         Template::Marked => false,
         Template::Unmarked => {
-            fixed(&instance, &server, Fixture::Unmade { database: &named }).await?;
+            fixed(&held(&instance, &server), Fixture::Unmade { database: &named }).await?;
             true
         }
         Template::Absent => true,
@@ -149,11 +149,11 @@ pub(super) async fn started(
         let stored = record.instances.get(&instance).ok_or_else(unrecorded)?;
         let share = Wanted { owner: &owner, spelling: &named, extensions: &postgres.extensions, folder: files.as_ref(), replicas: FIXTURE_REPLICAS, work: &[], lock: false };
         carried(docker, &project, &instance, stored, &planned(&Procedure::Postgres, docker, &project, &instance, stored, &[share], bound).await?).await?;
-        fixed(&instance, &server, Fixture::Template { database: &named }).await?;
+        fixed(&held(&instance, &server), Fixture::Template { database: &named }).await?;
     }
     drop(lock);
-    let (copy, password) = (format!("{named}_{}", numbered(&instance, &server).await?), SecretString::from(Alphanumeric.sample_string(&mut UnwrapErr(SysRng), 32)));
-    fixed(&instance, &server, Fixture::Copy { database: &copy, template: &named, password: &password }).await?;
+    let (copy, password) = (format!("{named}_{}", numbered(&held(&instance, &server)).await?), SecretString::from(Alphanumeric.sample_string(&mut UnwrapErr(SysRng), 32)));
+    fixed(&held(&instance, &server), Fixture::Copy { database: &copy, template: &named, password: &password }).await?;
     let values = outputs(Connection::Database { spelling: &copy, password: &password }, &instance, member, &server.ports)?;
     let own = match asked.instance {
         FixtureInstance::Shared => None,
@@ -164,7 +164,7 @@ pub(super) async fn started(
 
 pub(super) async fn released(docker: &Docker, Held { copy, instance, server, own }: Held) -> Result<(), EngineError> {
     match own {
-        None => Ok(fixed(&instance, &server, Fixture::Drop { database: &copy }).await?),
+        None => Ok(fixed(&held(&instance, &server), Fixture::Drop { database: &copy }).await?),
         Some((project, names)) => Ok(Box::pin(cleared(docker, &project, &names)).await?),
     }
 }

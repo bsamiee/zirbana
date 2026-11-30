@@ -6,7 +6,6 @@ use std::io;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::PathBuf;
 use std::process::ExitStatus;
-use std::string::FromUtf8Error;
 
 use bollard::errors::Error;
 use gix::ObjectId;
@@ -18,7 +17,7 @@ use jiff::fmt::friendly::SpanPrinter;
 use nonempty_collections::NEVec;
 use oci_spec::image::Digest;
 use url::ParseError;
-use zirbana_document::{Generated, Member, Name};
+use zirbana_document::Name;
 use zirbana_planner::PlannerError;
 use zirbana_planner::docker::access::{RELEASE, SCRIPT, SCRIPT_SHA256};
 use zirbana_planner::docker::{allocated, outdated};
@@ -59,8 +58,6 @@ pub enum Call {
     Fetch { url: &'static str },
     #[display("Doppler's read of the config `{config}` of its project `{project}`")]
     Doppler { project: Name, config: Name },
-    #[display("SeaweedFS's `{action}` of `{share}`")]
-    Seaweedfs { action: &'static str, share: String },
     #[display("the tunnelled registry's `GET {path}`")]
     Registry { path: String },
     #[display("the registry's read of `{reference}`")]
@@ -69,10 +66,6 @@ pub enum Call {
     Probe { port: NonZero<u16> },
     #[display("BuildKit's build of `{name}`")]
     Solve { name: String },
-    #[display("PostgreSQL's session of `{role}` on database `{database}`")]
-    Postgres { role: String, database: String },
-    #[display("Valkey's `{command}` of user `{user}`")]
-    Valkey { user: String, command: &'static str },
     #[display("the evaluation in a container of `{image}`")]
     Evaluation { image: String },
     #[display("`{command}`")]
@@ -150,6 +143,8 @@ pub enum DriverError {
     Undigested { at: At, command: String, source: hex::FromHexError },
     #[error(transparent)]
     Ssh(#[from] zirbana_ssh::SshError),
+    #[error(transparent)]
+    Shares(#[from] zirbana_shares::SharesError),
     #[error("{call} accepts no connection")]
     Connect { call: Call, source: io::Error },
     #[error("{call} is a request HTTP cannot state")]
@@ -166,8 +161,6 @@ pub enum DriverError {
     Undecoded { call: Call, source: serde_path_to_error::Error<serde_json::Error> },
     #[error("{call} answered with no `{header}` this engine reads")]
     Headerless { call: Call, header: HeaderName },
-    #[error("{call} answered XML this engine cannot read")]
-    Unparsed { call: Call, source: Box<quick_xml::DeError> },
     #[error("`{url}` redirected to no URL")]
     Redirected { url: &'static str, source: ParseError },
     #[error("`{url}` answered bytes of SHA-256 {}, where the engine pins {}", hex::encode(.found), hex::encode(.pinned))]
@@ -176,24 +169,6 @@ pub enum DriverError {
     Unpacked { url: &'static str, member: &'static str },
     #[error("{call} cannot send `DOPPLER_TOKEN`, which holds a byte no HTTP header carries")]
     Token { call: Call, source: InvalidHeaderValue },
-    #[error("`PGOPTIONS` is set, whose settings every connection of a share procedure would send")]
-    Options,
-    #[error("the store's record of `{instance}` holds no {word}")]
-    Unkept { instance: Name, word: Generated },
-    #[error("the store's record of `{instance}` holds no {word} of `{share}`")]
-    Keyless { instance: Name, share: String, word: Generated },
-    #[error("{member} serves no share")]
-    Unshared { member: Member },
-    #[error("database `{database}` holds version {installed} of the work schema, past version {} that this engine installs", zirbana_worker::version())]
-    Version { database: String, installed: i64 },
-    #[error("the work schema did not install in database `{database}`")]
-    Work { database: String, source: zirbana_worker::WorkerError },
-    #[error("{call} failed")]
-    Postgres { call: Call, source: Box<sqlx::Error> },
-    #[error("{call} failed")]
-    Valkey { call: Call, source: redis::RedisError },
-    #[error("`{share}` names no bucket")]
-    Bucket { share: String, source: rusty_s3::BucketError },
     #[error(fmt = unsnapped)]
     Unsnapped { refused: NEVec<(BString, Unbuilt)> },
     #[error(transparent)]
@@ -204,10 +179,6 @@ pub enum DriverError {
     Unread { file: PathBuf, source: serde_path_to_error::Error<serde_json::Error> },
     #[error("`{}` holds a modification time no timestamp holds", file.display())]
     Modified { file: PathBuf, source: jiff::Error },
-    #[error("`{}` holds no UTF-8 text", file.display())]
-    Text { file: PathBuf, source: FromUtf8Error },
-    #[error("could not walk the folder `{}`", folder.display())]
-    Folder { folder: PathBuf, source: ignore::Error },
     #[error("the engine's folder holds `:`, which `PATH` cannot")]
     Path(#[from] JoinPathsError),
     #[error(transparent)]

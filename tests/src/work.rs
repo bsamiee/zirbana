@@ -4,7 +4,8 @@ use jiff::SignedDuration;
 use nonempty_collections::NEVec;
 use rstest::rstest;
 use zirbana_document::{Id, Name, Owner, Refusal};
-use zirbana_planner::share::{Bound, Capacity, Database, Home, Login, Observed, Row, Server, Step, Wanted, Work, planned, worked};
+use zirbana_shares::Wanted;
+use zirbana_shares::postgres::{Bound, Capacity, Database, Home, Login, Observed, Row, Server, Step, Work, planned, worked};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -30,7 +31,7 @@ fn plan(shares: BTreeMap<String, Observed>) -> Result<Result<Vec<Step>, NEVec<Re
     let (owner, extensions, work) = (Owner::App { app: Id::try_from(Name::try_new("api")?)?, key: "db".parse()? }, BTreeSet::new(), rows());
     let wanted = [Wanted { owner: &owner, spelling: "api_db", extensions: &extensions, folder: None, replicas: 1, work: &work, lock: false }];
     let steps = planned(&wanted, &Server { free: FREE, capacity: CAPACITY, limits: None, shares });
-    Ok(steps.map(|planned_steps| planned_steps.into_iter().filter(|step| !matches!(step, Step::Limits { file: _ })).collect()))
+    Ok(steps.map(|planned_steps| planned_steps.steps))
 }
 
 // --- [WORK]

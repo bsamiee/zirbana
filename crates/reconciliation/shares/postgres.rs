@@ -7,15 +7,13 @@ use hmac_sha256::Hash;
 use itertools::{Either, EitherOrBoth, Itertools as _};
 use jiff::SignedDuration;
 use nonempty_collections::NEVec;
-use secrecy::{ExposeSecret as _, SecretString};
-use serde_json::{Value, json};
 use zirbana_document::postgres::{EngineRole, Extension, engine_role};
-use zirbana_document::{By, Category, Field, Owner, Refusal, Subject};
+use zirbana_document::{By, Category, Field, Refusal, Subject};
 use zirbana_plan::spelled;
 
-// --- [TYPES] ---------------------------------------------------------------------------
+use crate::Wanted;
 
-// --- [POSTGRESQL]
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Login {
@@ -24,44 +22,11 @@ pub enum Login {
     Retired,
 }
 
-// --- [VALKEY]
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Access {
-    Set,
-    Off,
-}
-
-// --- [SEAWEEDFS]
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, derive_more::Display)]
-pub enum Status {
-    Active,
-    Inactive,
-}
-
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
 pub const IDLE: &str = "1min";
 
-pub const FIXTURE_REPLICAS: usize = 1;
-
 // --- [MODELS] --------------------------------------------------------------------------
-
-// --- [REQUESTS]
-
-#[derive(Debug, Clone, Copy)]
-pub struct Wanted<'wanted> {
-    pub owner: &'wanted Owner,
-    pub spelling: &'wanted str,
-    pub extensions: &'wanted BTreeSet<Extension>,
-    pub folder: Option<&'wanted BTreeMap<PathBuf, Vec<u8>>>,
-    pub replicas: usize,
-    pub work: &'wanted [Row],
-    pub lock: bool,
-}
-
-// --- [POSTGRESQL]
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Row {
@@ -140,78 +105,15 @@ pub enum Step {
     Use { database: String, role: String },
     Send { database: String, role: String },
     Apply { database: String, files: Vec<(PathBuf, Vec<u8>)>, hash: String },
-    Limits { file: Vec<u8> },
 }
 
-// --- [VALKEY]
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Rule {
-    On,
-    Off,
-    AllKeys,
-    AllCommands,
-    NoPass,
-    Hash(String),
-    Key(String),
-    Channel(String),
-    AddCategory(String),
-    RemoveCategory(String),
-    AddCommand(String),
-    RemoveCommand(String),
-    Selector(Vec<Self>),
-    Other(String),
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Held {
-    pub flags: Vec<Rule>,
-    pub hashes: Vec<Rule>,
-    pub commands: Vec<Rule>,
-    pub keys: Vec<Rule>,
-    pub channels: Vec<Rule>,
-    pub selectors: Vec<Rule>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Acl {
-    pub user: String,
-    pub access: Access,
-}
-
-// --- [SEAWEEDFS]
-
-#[derive(Debug, Clone, Copy)]
-pub struct Kept<'kept> {
-    pub spelling: &'kept str,
-    pub key: &'kept str,
-    pub lock: bool,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct Objects {
-    pub bucket: bool,
-    pub user: Option<Identity>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct Identity {
-    pub keys: BTreeMap<String, Status>,
-    pub policy: Option<Value>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, strum::IntoStaticStr)]
-pub enum Action {
-    CreateBucket { bucket: String },
-    CreateUser { user: String },
-    CreateAccessKey { user: String },
-    UpdateAccessKey { user: String, key: String, status: Status },
-    PutUserPolicy { user: String, policy: Value },
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Databases {
+    pub steps: Vec<Step>,
+    pub limits: Option<Vec<u8>>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-// --- [POSTGRESQL]
 
 #[must_use]
 pub fn migrator(spelling: &str) -> String { engine_role(spelling, EngineRole::Migrator) }
@@ -264,16 +166,10 @@ pub fn structure_hash<'piece>(pieces: impl IntoIterator<Item = &'piece [u8]>) ->
     hex::encode(digest.finalize())
 }
 
-#[must_use]
-pub fn template(form: &[u8], files: Option<&BTreeMap<PathBuf, Vec<u8>>>) -> String {
-    let pieces = files.into_iter().flatten().flat_map(|(path, bytes)| [path.as_os_str().as_encoded_bytes(), bytes.as_slice()]);
-    format!("t_{:.16}", structure_hash(iter::chain([form], pieces)))
-}
-
-pub fn planned(wanted: &[Wanted<'_>], observed: &Server) -> Result<Vec<Step>, NEVec<Refusal>> {
+pub fn planned(wanted: &[Wanted<'_>], observed: &Server) -> Result<Databases, NEVec<Refusal>> {
     const MOVERS: u64 = 1;
     const SPARE: u64 = 10;
-    let Server { free, capacity: Capacity { max_connections, superuser_reserved_connections, reserved_connections, nofile }, limits, shares } = observed;
+    let Server { free, capacity: Capacity { max_connections, superuser_reserved_connections, reserved_connections, nofile }, limits: current, shares } = observed;
     #[expect(clippy::expect_used, reason = "A count of connections is at most `max_connections`, which PostgreSQL holds under 2^18")]
     let backends = |count: u64| i32::try_from(count).expect("a count within PostgreSQL's limit of backends");
     let weight = |share: &Wanted<'_>| share.replicas as u64 + 1;
@@ -296,7 +192,7 @@ pub fn planned(wanted: &[Wanted<'_>], observed: &Server) -> Result<Vec<Step>, NE
     let rows = counted.iter().map(|(share, _, pool)| (share.spelling, format!("pool_size={pool} max_user_connections={pool} max_user_client_connections={}", portion(clients, share))));
     let users = rows.collect::<BTreeMap<_, _>>().into_iter().format_with("", |(role, row), line| line(&format_args!("{role} = {row}\n")));
     let file = format!("max_client_conn = {clients}\n\n[users]\n{users}").into_bytes();
-    let limited = (limits.as_deref() != Some(file.as_slice())).then_some(Step::Limits { file });
+    let limits = (current.as_deref() != Some(file.as_slice())).then_some(file);
     let logins = shares.values().flat_map(|seen| &seen.roles).collect::<BTreeMap<_, _>>();
     let asked = wanted
         .iter()
@@ -353,79 +249,16 @@ pub fn planned(wanted: &[Wanted<'_>], observed: &Server) -> Result<Vec<Step>, NE
         (steps.collect::<Vec<_>>(), iter::chain(unrun, changed).collect::<Vec<_>>())
     });
     let (steps, refused) = reconciled.unzip::<_, _, Vec<_>, Vec<_>>();
-    let steps = roles.chain(steps.into_iter().flatten()).chain(limited).collect();
-    NEVec::try_from_vec(iter::chain(starved, refused.into_iter().flatten()).collect()).map_or(Ok(steps), Err)
+    let steps = roles.chain(steps.into_iter().flatten()).collect();
+    NEVec::try_from_vec(iter::chain(starved, refused.into_iter().flatten()).collect()).map_or(Ok(Databases { steps, limits }), Err)
 }
 
-// --- [VALKEY]
+// --- [COMPOSITION] ---------------------------------------------------------------------
 
-#[must_use]
-pub fn rules(user: &str, password: &SecretString) -> Held {
-    let hash = hex::encode(Hash::hash(password.expose_secret().as_bytes()));
-    let removed = ["admin", "dangerous"].map(|category| Rule::RemoveCategory(category.to_owned()));
-    let commands = iter::chain([Rule::AddCategory("all".to_owned())], removed).chain([Rule::AddCommand("info".to_owned())]).collect();
-    let pattern = format!("{user}:*");
-    let (keys, channels) = (vec![Rule::Key(pattern.clone())], vec![Rule::Channel(pattern)]);
-    Held { flags: vec![Rule::On], hashes: vec![Rule::Hash(hash)], commands, keys, channels, selectors: Vec::new() }
-}
+mod fixture;
+mod server;
 
-#[must_use]
-pub fn users(wanted: &[(&str, &SecretString)], observed: &BTreeMap<String, Held>) -> Vec<Acl> {
-    fn set(rules: &[Rule]) -> BTreeSet<&Rule> { rules.iter().collect() }
-    let current = |stated: &Held, held: &Held| {
-        let Held { flags, hashes, commands, keys, channels, selectors } = held;
-        let stated_rules = [&stated.flags, &stated.hashes, &stated.keys, &stated.channels, &stated.selectors];
-        iter::zip([flags, hashes, keys, channels, selectors], stated_rules).all(|(read, asked)| set(read) == set(asked)) && *commands == stated.commands
-    };
-    let asked = wanted.iter().map(|(user, password)| (*user, rules(user, password))).collect::<BTreeMap<_, _>>();
-    let joined = asked.into_iter().merge_join_by(observed, |(user, _), (held, _)| (*user).cmp(held.as_str()));
-    let changed = joined.filter_map(|pair| match pair {
-        EitherOrBoth::Left((user, _)) => Some(Acl { user: user.to_owned(), access: Access::Set }),
-        EitherOrBoth::Both((user, stated), (_, held)) => (!current(&stated, held)).then(|| Acl { user: user.to_owned(), access: Access::Set }),
-        EitherOrBoth::Right((user, held)) => (!held.flags.contains(&Rule::Off)).then(|| Acl { user: user.clone(), access: Access::Off }),
-    });
-    changed.collect()
-}
+// --- [EXPORTS] -------------------------------------------------------------------------
 
-// --- [SEAWEEDFS]
-
-#[must_use]
-pub fn policy(bucket: &str, lock: bool) -> Value {
-    let actions: &[&str] =
-        if lock { &["s3:GetObject", "s3:PutObject", "s3:ListBucket"] } else { &["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:ListBucket", "s3:GetObjectTagging", "s3:PutObjectTagging"] };
-    json!({ "Version": "2012-10-17", "Statement": [{ "Effect": "Allow", "Action": actions, "Resource": [format!("arn:aws:s3:::{bucket}"), format!("arn:aws:s3:::{bucket}/*")] }] })
-}
-
-#[must_use]
-pub fn actions(wanted: &[Kept<'_>], observed: &BTreeMap<String, Objects>) -> Vec<Action> {
-    let retired = |user: &str, identity: &Identity, kept: Option<&str>| {
-        let active = identity.keys.iter().filter(move |&(key, status)| match status {
-            Status::Active => Some(key.as_str()) != kept,
-            Status::Inactive => false,
-        });
-        active.map(move |(key, _)| Action::UpdateAccessKey { user: user.to_owned(), key: key.clone(), status: Status::Inactive }).collect::<Vec<_>>()
-    };
-    let made = |user: &str, key: &str, lock: bool, seen: &Objects| {
-        let (identity, stated) = (seen.user.as_ref(), policy(user, lock));
-        let bucket = (!seen.bucket).then(move || Action::CreateBucket { bucket: user.to_owned() });
-        let putting = Action::PutUserPolicy { user: user.to_owned(), policy: stated.clone() };
-        let created = identity.is_none().then(|| [Action::CreateUser { user: user.to_owned() }, Action::CreateAccessKey { user: user.to_owned() }, putting.clone()]);
-        let keyed = match identity.map(move |held| held.keys.get(key)) {
-            Some(None) => Some(Action::CreateAccessKey { user: user.to_owned() }),
-            Some(Some(Status::Inactive)) => Some(Action::UpdateAccessKey { user: user.to_owned(), key: key.to_owned(), status: Status::Active }),
-            Some(Some(Status::Active)) | None => None,
-        };
-        let policed = identity.filter(|held| held.policy.as_ref() != Some(&stated)).map(|_| putting);
-        let others = identity.into_iter().flat_map(move |held| retired(user, held, Some(key)));
-        iter::chain(bucket, created.into_iter().flatten()).chain(keyed).chain(policed).chain(others).collect::<Vec<_>>()
-    };
-    let asked = wanted.iter().map(|share| (share.spelling, (share.key, share.lock))).collect::<BTreeMap<_, _>>();
-    let nothing = Objects::default();
-    let joined = asked.into_iter().merge_join_by(observed, |&(spelling, _), &(held, _)| spelling.cmp(held.as_str()));
-    let changes = joined.flat_map(|pair| match pair {
-        EitherOrBoth::Left((spelling, (key, lock))) => made(spelling, key, lock, &nothing),
-        EitherOrBoth::Both((spelling, (key, lock)), (_, seen)) => made(spelling, key, lock, seen),
-        EitherOrBoth::Right((spelling, seen)) => seen.user.iter().flat_map(move |held| retired(spelling.as_str(), held, None)).collect(),
-    });
-    changes.collect()
-}
+pub use fixture::{FIXTURE_REPLICAS, Fixture, Template, fixed, numbered, template, templated};
+pub use server::{carried, observed, read};

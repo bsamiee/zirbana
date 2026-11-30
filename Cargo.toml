@@ -2,8 +2,8 @@
 
 [workspace]
 resolver = "3"
-members = ["crates/background-work/worker", "crates/catalog", "crates/cli", "crates/drivers", "crates/executor", "crates/hosts/ssh", "crates/interface/codegen", "crates/interface/document", "crates/planner", "crates/reconciliation/plan", "crates/providers", "crates/store", "crates/types", "live-tests", "tests", "xtask"]
-default-members = ["crates/background-work/worker", "crates/catalog", "crates/cli", "crates/drivers", "crates/executor", "crates/hosts/ssh", "crates/interface/codegen", "crates/interface/document", "crates/planner", "crates/reconciliation/plan", "crates/providers", "crates/store", "crates/types", "tests", "xtask"]
+members = ["crates/background-work/worker", "crates/catalog", "crates/cli", "crates/drivers", "crates/executor", "crates/hosts/ssh", "crates/interface/codegen", "crates/interface/document", "crates/planner", "crates/reconciliation/plan", "crates/reconciliation/shares", "crates/providers", "crates/store", "crates/types", "live-tests", "tests", "xtask"]
+default-members = ["crates/background-work/worker", "crates/catalog", "crates/cli", "crates/drivers", "crates/executor", "crates/hosts/ssh", "crates/interface/codegen", "crates/interface/document", "crates/planner", "crates/reconciliation/plan", "crates/reconciliation/shares", "crates/providers", "crates/store", "crates/types", "tests", "xtask"]
 
 [workspace.package]
 version = "0.0.0"
@@ -25,6 +25,7 @@ zirbana-executor = { path = "crates/executor" }
 zirbana-plan = { path = "crates/reconciliation/plan" }
 zirbana-planner = { path = "crates/planner" }
 zirbana-providers = { path = "crates/providers" }
+zirbana-shares = { path = "crates/reconciliation/shares" }
 zirbana-ssh = { path = "crates/hosts/ssh" }
 zirbana-store = { path = "crates/store" }
 zirbana-types = { path = "crates/types" }
@@ -136,6 +137,7 @@ hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"
 instant-xml = { version = "0.7.9", default-features = false }  # The error `rusty-s3`'s reader of a listing returns, which the store's refusal holds as its source
 md-5 = { version = "0.11.0", default-features = false }  # MD5 of that body, which SeaweedFS checks after the signature that names it, and of a worker's job key
 rusty-s3 = { version = "0.12.0", default-features = false, features = ["aws-lc-rs"] }  # SigV4 presigning of each bucket call a `hyper` client sends, its signed headers the request carries, and its own reader of a listing's XML, with no client of its own
+reqwest = { version = "0.13.5", default-features = false }  # HTTP calls of a share procedure to a part's loopback port, as SeaweedFS's S3 and IAM calls
 url = { version = "2.5.9", default-features = false, features = ["std"] }  # The endpoint `rusty-s3` signs each call over
 uuid = { version = "1.29.3", default-features = false }  # The text of a worker's job key, an MD5 written as PostgreSQL writes `md5(..)::uuid`
 

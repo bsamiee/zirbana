@@ -24,13 +24,15 @@ use tokio::process::Command;
 use tokio::time::{self, Instant};
 use zirbana_document::seaweedfs::REGION;
 use zirbana_document::{Category, Generated, Member, Name, Owner, Refusal, ServiceMode, form};
+use zirbana_drivers::DriverError;
 use zirbana_drivers::docker::{Docker, changed, daemon, observed, reached};
-use zirbana_drivers::share::{Procedure, Steps, carried, planned};
-use zirbana_drivers::{Call, DriverError};
+use zirbana_drivers::share::{carried, planned};
 use zirbana_executor::applied;
 use zirbana_planner::PlannerError;
 use zirbana_planner::docker::{Formed, Observed, network, parts, project, published};
-use zirbana_planner::share::{Access, Acl, Action, Status, Wanted};
+use zirbana_shares::seaweedfs::{Action, Status};
+use zirbana_shares::valkey::{Access, Acl};
+use zirbana_shares::{Call, Procedure, SharesError, Steps, Wanted};
 use zirbana_store::{Holds, Instance, Part, Share, StoreError, drawn, ported, shared, updated};
 
 use crate::endpoint::guested;
@@ -50,6 +52,8 @@ enum Unstarted {
     Store(#[from] StoreError),
     #[error(transparent)]
     Driver(#[from] DriverError),
+    #[error(transparent)]
+    Shares(#[from] SharesError),
     #[error(transparent)]
     Refusal(#[from] Refusal),
     #[error(transparent)]
@@ -276,7 +280,7 @@ async fn cache_users_hold_their_prefix_are_retired_and_set_again_and_every_carry
     let (retiring, writable, unsaved, again, reloaded) = saved;
     assert_matches!(
         &unsaved,
-        Err(failures) if matches!(failures.split_first(), (DriverError::Valkey { call: Call::Valkey { user, command: "ACL SAVE" }, source: _ }, []) if user == "default"),
+        Err(failures) if matches!(failures.split_first(), (DriverError::Shares(SharesError::Valkey { call: Call::Valkey { user, command: "ACL SAVE" }, source: _ }), []) if user == "default"),
         "a retire whose `ACL SAVE` failed on an unwritable `/data` fails naming the save"
     );
     assert_eq!(
@@ -371,7 +375,7 @@ async fn bucket_shares_reach_their_own_bucket_alone_are_retired_and_enabled_agai
             Action::CreateBucket { bucket: share.clone() },
             Action::CreateUser { user: share.clone() },
             Action::CreateAccessKey { user: share.clone() },
-            Action::PutUserPolicy { user: share.clone(), policy: zirbana_planner::share::policy(share, false) },
+            Action::PutUserPolicy { user: share.clone(), policy: zirbana_shares::seaweedfs::policy(share, false) },
         ]
     });
     assert_eq!(unsigned, StatusCode::FORBIDDEN, "an unsigned request is refused");

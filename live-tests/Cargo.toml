@@ -52,6 +52,7 @@ zirbana-drivers.workspace = true
 zirbana-executor.workspace = true
 zirbana-plan.workspace = true
 zirbana-planner.workspace = true
+zirbana-shares.workspace = true
 zirbana-ssh.workspace = true
 zirbana-store.workspace = true
 zirbana-types.workspace = true
