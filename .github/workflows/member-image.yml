@@ -220,6 +220,7 @@ jobs:
         runs-on: ubuntu-slim
         timeout-minutes: 5
         permissions:
+            actions: write # dispatches the gate on the branch of the pins, as a pull request this token opens starts no workflow
             contents: write # pushes the branch of the pins
             pull-requests: write # opens its pull request
         env:
@@ -236,3 +237,4 @@ jobs:
                   git commit --all --message 'chore: pin the member image to the digests both registries answer'
                   git push origin "${BRANCH}"
                   gh pr create --base "${GITHUB_REF_NAME}" --head "${BRANCH}" --fill
+                  gh workflow run gate.yml --ref "${BRANCH}"

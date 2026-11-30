@@ -4,6 +4,7 @@ on:
     pull_request: {}
     push:
         branches: [main]
+    workflow_dispatch: {}
 
 concurrency:
     group: ${{ format('{0}-{1}', github.workflow, case(github.event_name == 'pull_request' && github.run_attempt == 1, github.event.pull_request.number, github.event_name == 'pull_request', github.sha, github.run_id)) }}
