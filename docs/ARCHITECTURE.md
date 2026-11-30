@@ -895,9 +895,11 @@ flowchart BT
     session["session"] --> deployment
     session --> document
     session --> plan
+    session --> docker
     cli["zirbana-cli, the binary"] --> session
     cli --> document
     cli --> plan
+    cli --> supervisor
     cli --> deployment
     cli --> codegen
     cli --> relay
@@ -918,7 +920,8 @@ Edges:
 - `shares` reads `worker` for the work schema's installer, and `vendors` reads the `clients` packages
 - `relay` and `gateway` read `document`, `worker`, and the `clients` packages, `cli` alone reads them, and `deployment` renders their daemons with no edge to either
 - `deployment` reads `document`, `plan`, `state`, `codegen`, `ssh`, and every system crate
-- `session` reads `deployment`, `document`, and `plan`, and `cli` reads `session`, `deployment`, `codegen`, `document`, `plan`, `relay`, and `gateway`, and stays a thin entry
+- `session` reads `deployment`, `document`, `plan`, and `docker` for run-label reaping, and `cli` reads `session`, `deployment`, `codegen`, `document`, `plan`, `relay`, and `gateway`, and stays a thin entry
+- `cli` reads `supervisor` for `zirbana probe`, a daemon's readiness check
 - `worker` reads no engine crate, and `worker-c` and the binding crates read `worker`
 - `xtask` reads `document`, `codegen`, and `worker` with its `schemars` feature, and no crate names `xtask`
 - `xtask` decodes `matrix.toml` and the pins itself, and `cargo xtask bump` runs `vendors`' binary `bump`, so `xtask` names no generated client

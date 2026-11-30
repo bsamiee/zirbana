@@ -313,10 +313,10 @@ flowchart LR
   - Also `Step::Limits` read in the share cases' step counts
   - Done: `actionlint` and `zizmor` pass, and a push to `main` runs the gate green
 - C1: every crate file's old and new path under ARCHITECTURE's tree from `path-dispositions.md` C2, each crate's concern and edges
-  - Map, its decisions, and C2's move order: `docs/research/destination-map.md`, which C2 deletes when it lands
+  - Map, its decisions, and C2's move order: `docs/research/destination-map.md`, read by each crate task for its cases and deleted by Z1
   - Open: both reviews' findings, under their fix now, then an Antigravity review of the revised map
   - Done: each file of `fd -t f . crates` appears once, and a planned-edge walk holds no cycle and no pure crate reaching an I/O client
-- C2: `git mv` per `destination-map.md` in its step order with no `src/`, `[lib] path = "lib.rs"`, `test`, `doctest`, `bench` off, one description per manifest
+- C2: `git mv` per `destination-map.md` in its 15 checkpoint steps, each passing `cargo check --workspace --all-targets`, with no `src/`, `[lib] path = "lib.rs"`, `test`, `doctest`, `bench` off, one description per manifest
   - Every path-dependent file follows, with mechanical import rewrites and error splits alone, and no folder for an unbuilt crate
   - `tests/src/docker.rs` becomes `body`, as its name takes the `docker` need word and `hosted-mac` drops its 81 cases
   - One `hashbrown` and one `foldhash` in the graph
