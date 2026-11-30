@@ -8,7 +8,7 @@ use nonempty_collections::NEVec;
 use rstest::rstest;
 use tempfile::TempDir;
 use tokio::process::Command;
-use zirbana_docker::{At, Docker, DockerError, observe_daemon, reached};
+use zirbana_docker::{At, Docker, DockerError, labels, observe_daemon, reached};
 use zirbana_document::{Base, Crate, Dotnet, Folder, Package};
 use zirbana_image::{App, Build, Closure, Dockerfile, Evaluation, ImageError, build, evaluate, hash_build, read_closure, serve_repository, snapshot};
 use zirbana_plan::{EngineHome, Own, kept};
@@ -287,7 +287,9 @@ async fn a_folder_of_files_is_served_by_the_file_server() -> Result<(), Failure>
         command.env("DOCKER_HOST", format!("unix://{}", socket.display()));
         command
     };
-    let started = ran(docker().args(["run", "--detach", "--rm", "--name", name, "--publish", "127.0.0.1::80", &tag])).await;
+    let trial = zirbana_docker::Project::Fixture { label: name.parse().map_err(io::Error::other)?, own: None };
+    let labelled = labels(&trial).into_iter().flat_map(|(key, value)| ["--label".to_owned(), format!("{key}={value}")]);
+    let started = ran(docker().args(["run", "--detach", "--rm", "--name", name, "--publish", "127.0.0.1::80"]).args(labelled).arg(&tag)).await;
     let answered = async {
         started?;
         let port = ran(docker().args(["port", name, "80/tcp"])).await?;

@@ -21,7 +21,7 @@ use zirbana_plan::{Front, InstancePort, Keep};
 use crate::DockerError;
 use crate::convergence::named;
 use crate::endpoint::{Daemon, Gateway};
-use crate::project::{Label, Project, config_hash, helper_labels, name, network};
+use crate::project::{Label, Project, config_hash, labels, name, network};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -75,7 +75,7 @@ pub fn helper(probed: &str, probe: &NEVec<String>, left: core::time::Duration) -
         image: Some(crate::probe::PIN.to_owned()),
         cmd: Some(vec!["sleep".to_owned(), seconds]),
         healthcheck: Some(crate::probe::checked(probe.iter().cloned(), left)),
-        labels: Some(helper_labels()),
+        labels: Some(labels(&Project::Helper)),
         host_config: Some(HostConfig { network_mode: Some(format!("container:{probed}")), log_config: Some(log_config(Logs::default())), ..HostConfig::default() }),
         ..ContainerCreateBody::default()
     }

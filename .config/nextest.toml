@@ -65,8 +65,8 @@ filter     = "test(/^tend_sweeps_this_computer::/) | test(/^session_outlives_its
 test-group = "sweep"
 
 [[profile.live.overrides]]
-filter           = "test(/^tend_sweeps_this_computer::/)"
-threads-required = "num-test-threads" # Its sweep reads and removes the objects every other case makes on this Docker, as the expiring container of `traffic_renews_a_deadline`
+filter           = "test(/^tend_sweeps_this_computer::/) | test(=session_outlives_its_caller::tend_removes_what_a_killed_session_process_left)"
+threads-required = "num-test-threads" # Its sweep reads and removes the objects every other case makes on this Docker, each labelled with its case's session or as expiring, as the container of `traffic_renews_a_deadline`
 
 [[profile.live.overrides]]
 filter           = "binary_id(zirbana-live-tests::parts_start_under_up) | binary_id(zirbana-live-tests::database_share_holds_its_grants) | test(/^up_serves_an_app::/) | binary_id(zirbana-live-tests::queue_share_sends_once) | test(/^fixture_gives_each_test_a_database::/)"

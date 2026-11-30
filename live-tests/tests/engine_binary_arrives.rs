@@ -14,6 +14,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use zirbana_docker::{Project, labels};
 
 use crate::endpoint::guested;
 
@@ -389,8 +390,10 @@ fn through_each_package_manager_with_no_install_script_under_each_registry_size_
     let _image = Made { kind: "image", name: &tag, host: &host };
     assert!(output.status.success(), "docker build of {tag} ended with {}\n{}", output.status, String::from_utf8_lossy(&output.stderr));
     drop(Made { kind: "container", name: &tag, host: &host });
+    let fixture = Project::Fixture { label: tag.parse().map_err(io::Error::other)?, own: None };
+    let labelled = labels(&fixture).into_iter().flat_map(|(key, value)| ["--label".to_owned(), format!("{key}={value}")]);
     let mut start = Command::new("docker");
-    start.env("DOCKER_HOST", &host).args(["run", "--detach", "--name", &tag, "--platform", docker, "--workdir", "/trial", &tag, "sleep", "infinity"]);
+    start.env("DOCKER_HOST", &host).args(["run", "--detach", "--name", &tag, "--platform", docker, "--workdir", "/trial"]).args(labelled).args([&tag, "sleep", "infinity"]);
     prepared(start)?;
     let _container = Made { kind: "container", name: &tag, host: &host };
     ["registry.mts", "registry", "packed", "wheels", "feed", "projects"].into_iter().try_for_each(|folder| {

@@ -11,6 +11,7 @@ use std::{env, thread};
 use jiff::Timestamp;
 use rstest::rstest;
 use serde_json::{Value, json};
+use zirbana_docker::{Project, labels};
 use zirbana_document::{Daemon, Name, Os, Scope, Subject};
 use zirbana_plan::{EngineHome, Keep, Own, kept};
 use zirbana_supervisor::{
@@ -422,7 +423,10 @@ fn started(socket: &Path, name: &str, base: &'static str, dockerfile: &str) -> i
     };
     let host = Host { name: name.to_owned(), pulled: (!held(socket, base)?).then_some(base), socket: socket.to_owned() };
     succeeded(docker(socket, &["build", "--quiet", "--build-arg", &format!("BASE={base}"), "--tag", name, "--file", &format!("{FOLDER}/{dockerfile}"), FOLDER])?)?;
-    succeeded(docker(socket, &["run", "--detach", "--name", name, "--privileged", "--cgroupns=private", "--tmpfs", "/run", "--tmpfs", "/run/lock", name])?)?;
+    let trial = Project::Fixture { label: name.parse().map_err(io::Error::other)?, own: None };
+    let labelled = labels(&trial).into_iter().flat_map(|(key, value)| ["--label".to_owned(), format!("{key}={value}")]).collect::<Vec<_>>();
+    let run = ["run", "--detach", "--name", name, "--privileged", "--cgroupns=private", "--tmpfs", "/run", "--tmpfs", "/run/lock"];
+    succeeded(docker(socket, &[run.as_slice(), &labelled.iter().map(String::as_str).collect::<Vec<_>>(), &[name]].concat())?)?;
     within("end of its boot", &["systemctl", "is-system-running", "--wait"], &|output| !output.stdout.is_empty())?;
     let uid = text(succeeded(docker(socket, &["exec", name, "id", "-u", "zirbana-trial"])?)?.stdout)?;
     succeeded(docker(socket, &["exec", name, "loginctl", "enable-linger", "zirbana-trial"])?)?;
