@@ -85,7 +85,7 @@ fn each_daemon_renders_its_unit_and_environment_file(#[case] stated: &str, #[cas
 #[case::probe_of_a_system_daemon_run_by_the_engine_s_own_copy(
     r#""command":["/opt/sync/sync"],"scope":"system","keep":{"ready":{"exec":["test","-e","/run/100% $up"],"within":"1m 30s"}}"#,
     "/home/dev",
-    r#"ExecStartPost=+:/var/lib/zirbana/engine/<version>/zirbana probe --system zirbana.tools.local.sync "{\"exec\":[\"test\",\"-e\",\"/run/100%% $up\"],\"within\":\"1m 30s\"}""#
+    r#"ExecStartPost=+:/usr/local/sbin/zirbana/engine/<version>/zirbana probe --system zirbana.tools.local.sync "{\"exec\":[\"test\",\"-e\",\"/run/100%% $up\"],\"within\":\"1m 30s\"}""#
 )]
 fn each_value_is_written_as_systemd_reads_it(#[case] fields: &str, #[case] home: &str, #[case] want: &str) -> Outcome {
     let want = want.replace("<version>", env!("CARGO_PKG_VERSION"));

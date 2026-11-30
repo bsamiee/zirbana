@@ -26,7 +26,7 @@ expression: text
 		<string>/var/lib/zirbana/logs/zirbana.tend.44fc6530d01d.log</string>
 		<string>/var/lib/zirbana/logs</string>
 		<string>/var/lib/zirbana</string>
-		<string>/var/lib/zirbana/engine/<version>/zirbana</string>
+		<string>/usr/local/sbin/zirbana/engine/<version>/zirbana</string>
 		<string>tend</string>
 		<string>--system</string>
 	</array>
