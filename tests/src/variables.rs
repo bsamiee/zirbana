@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use rstest::rstest;
 use secrecy::{ExposeSecret as _, SecretString};
 use zirbana_document::{Category, DocumentError, Id, Member, Name, Owner, Property, Refusal};
-use zirbana_plan::{Connection, Instance, PlanError, Share, ShareKind, needed, outputs};
+use zirbana_plan::{Connection, Instance, InstancePort, PlanError, Share, ShareKind, needed, outputs};
 use zirbana_planner::variables::local_telemetry;
 
 use crate::document::decode;
@@ -125,13 +125,13 @@ fn each_connection_reaches_its_part_at_the_loopback_port_of_the_unit_it_names(
 }
 
 #[rstest]
-#[case::pooler_alone_missing(&[(5432, 50001)], &[6432])]
-#[case::both_units_missing(&[], &[5432, 6432])]
-fn connection_whose_record_holds_no_loopback_port_for_a_unit_is_refused_naming_every_missing_port(#[case] kept: &[(u16, u16)], #[case] missing: &[u16]) -> Result<(), Refusal> {
+#[case::pooler_alone_missing(&[(5432, 50001)], &[const { NonZero::new(6432).unwrap() }])]
+#[case::both_units_missing(&[], &[const { NonZero::new(5432).unwrap() }, const { NonZero::new(6432).unwrap() }])]
+fn connection_whose_record_holds_no_loopback_port_for_a_unit_is_refused_naming_every_missing_port(#[case] kept: &[(u16, u16)], #[case] missing: &[NonZero<u16>]) -> Result<(), Refusal> {
     let (password, instance) = (SecretString::from("q8Lr2VxT"), Name::try_new("main")?);
     let unported = outputs(Connection::Database { spelling: "shop_db", password: &password }, &instance, Member::Postgres, &loopback(kept));
-    let want = missing.iter().map(|port| (instance.clone(), *port)).collect::<Vec<_>>();
-    assert_matches!(&unported, Err(PlanError::Unported { ports }) if ports.iter().map(|(container, port)| (container.clone(), port.get())).eq(want.iter().cloned()), "a database whose record keeps {kept:?}");
+    let want = missing.iter().map(|port| InstancePort { instance: instance.clone(), port: *port }).collect::<Vec<_>>();
+    assert_matches!(&unported, Err(PlanError::Unported { ports }) if ports.iter().eq(&want), "a database whose record keeps {kept:?}");
     Ok(())
 }
 

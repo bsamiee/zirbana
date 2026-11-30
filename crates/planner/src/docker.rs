@@ -21,7 +21,7 @@ use zirbana_document::{
     Attempts, Category, Container, DOCKER_AUTH_CONFIG, Digests, Duration, Http, HttpPath, Id, ImageBuild, Kind, Lifetime, LifetimeDiscriminants, Logs, Member, Name, Os, Pin, Probe, Ready, Refusal,
     Registry, Restart, Routing, Secret, Service, Size, Start, Stop, Subject, Upload, interface, literal, pin,
 };
-use zirbana_plan::{EngineHome, Front, Keep, OWN, Own, kept};
+use zirbana_plan::{EngineHome, Front, InstancePort, Keep, OWN, Own, kept};
 use zirbana_types::{AuthConfig, AuthConfigError, Credential};
 
 use crate::PlannerError;
@@ -328,7 +328,7 @@ pub fn parts(project: &Project, formed: Vec<Formed<'_>>, containers: &[Container
     let (aliased, unaliased): (Vec<_>, Vec<_>) = aliased.map(|(instance, role, unit)| unit.as_ref().map(|(alias, held, loopback)| (instance, role, alias, held, loopback))).partition_result();
     let clashed = aliased.iter().filter_map(|(instance, _, alias, _, _)| Some((instance, declared.get(alias)?)));
     let clashed = clashed.map(|(instance, held)| Refusal::Duplicate { subject: held.clone(), by: nebts![held.clone(), Subject::Thing { kind: Kind::Instance, name: (*instance).clone() }] });
-    let unported = aliased.iter().filter_map(|(_, _, alias, _, loopback)| loopback.as_ref().err().map(|port| ((*alias).clone(), *port)));
+    let unported = aliased.iter().filter_map(|(_, _, alias, _, loopback)| loopback.as_ref().err().map(|port| InstancePort { instance: (*alias).clone(), port: *port }));
     let fronts = aliased.iter().filter_map(|(_, role, alias, unit, loopback)| match (role, loopback) {
         ((false, Routing::Proxied), Ok(Some(held))) => Some((Front { name: alias, port: unit.port }, *held)),
         ((false, Routing::Proxied), Ok(None) | Err(_)) | ((false, Routing::Direct) | (true, Routing::Direct | Routing::Proxied), _) => None,
@@ -350,7 +350,7 @@ pub fn parts(project: &Project, formed: Vec<Formed<'_>>, containers: &[Container
     let published = fronts.iter().map(|(front, held)| (front.port, *held)).collect::<Vec<_>>();
     let made = |instance: &Name, role: (bool, Routing), image: &Image, (alias, unit, loopback): (Name, Service, Result<Option<NonZero<u16>>, NonZero<u16>>)| -> Result<Wanted, PlannerError> {
         let Service { name: _, command, env, variables, user, port, volume, ready, stop, uploads } = unit;
-        let held = loopback.map_err(|unheld| PlannerError::Plan(zirbana_plan::PlanError::Unported { ports: nev![(alias.clone(), unheld)] }))?;
+        let held = loopback.map_err(|unheld| PlannerError::Plan(zirbana_plan::PlanError::Unported { ports: nev![InstancePort { instance: alias.clone(), port: unheld }] }))?;
         let (networks, bindings, added, uploads) = match role {
             (true, Routing::Direct | Routing::Proxied) => (joined.clone(), published.clone(), flags.as_slice(), iter::chain(uploads, [fronted.clone()]).collect()),
             (false, Routing::Proxied) => (nev![name(project, instance)], Vec::new(), [].as_slice(), uploads),

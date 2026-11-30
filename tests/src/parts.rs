@@ -10,7 +10,7 @@ use nonempty_collections::{NEVec, nebts, nev};
 use secrecy::{ExposeSecret as _, SecretString};
 use zirbana_document::traefik::FRONTS;
 use zirbana_document::{Category, Container, Duration, Generated, Http, HttpPath, Kind, Label, Member, Name, Os, Probe, Ready, Refusal, Rule, Service, Signal, Stop, Subject, Upload, read};
-use zirbana_plan::Keep;
+use zirbana_plan::{InstancePort, Keep};
 use zirbana_planner::docker::{Change, Daemon, Formed, Gate, Gateway, Image, Observed, Project, Route, Steps, Store, Wanted, config_hash, image, parts, planned, published};
 use zirbana_planner::{Held, Holder, PlannerError};
 
@@ -176,7 +176,7 @@ fn proxy_takes_an_entry_point_per_front_and_its_fronts_file_before_its_first_sta
     let formed =
         vec![formed("object-storage", Category::ObjectStorage, Member::Seaweedfs, nev![storage()], &stored)?, formed("reverse-proxy", Category::ReverseProxy, Member::Traefik, nev![proxy()], &none)?];
     let made = parts(&tools()?, formed, &[], &daemon()?)?;
-    let fronting = made.last().map(|machine| machine.first()).ok_or(Failure::Containers(0))?;
+    let fronting = made.last().map(NEVec::first).ok_or(Failure::Containers(0))?;
     let flags =
         ["traefik", "--entryPoints.object-storage.address=:8333", "--entryPoints.object-storage.http.sanitizePath=false", "--entryPoints.object-storage.transport.respondingTimeouts.readTimeout=0s"];
     assert_eq!(fronting.body.cmd, Some(flags.map(str::to_owned).to_vec()), "the proxy's command after its catalog words");
@@ -202,7 +202,7 @@ fn proxied_parts_on_one_container_port_are_refused_as_a_duplicate_of_that_port()
 
 #[test]
 fn part_is_refused_where_a_unit_has_no_kept_port_a_declared_name_or_too_long_a_name() -> Result<(), Failure> {
-    let unported = nev![(Name::try_new("cache")?, SERVED), (Name::try_new("cache-pooler")?, POOLED)];
+    let unported = nev![InstancePort { instance: Name::try_new("cache")?, port: SERVED }, InstancePort { instance: Name::try_new("cache-pooler")?, port: POOLED }];
     let got = parted("cache", nev![server(), pooler()], &[], &[])?.map_err(Vec::from);
     assert_matches!(got, Err(failures) if matches!(&*failures, [PlannerError::Plan(zirbana_plan::PlanError::Unported { ports })] if *ports == unported), "both ports kept by no record");
     let thing = |kind, name: &str| Name::try_new(name).map(move |named| Subject::Thing { kind, name: named });

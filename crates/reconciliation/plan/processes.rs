@@ -6,7 +6,7 @@ use zirbana_document::{App, Command, Environment, Id, Kind, Process, ProcessRefe
 
 use crate::Keep;
 use crate::keep::supervised;
-use crate::placement::{landing, row};
+use crate::placement::{MachinePlace, landing, row};
 use crate::resolution::split;
 
 // --- [MODELS] --------------------------------------------------------------------------
@@ -37,7 +37,7 @@ pub(crate) fn processes(environment: &Environment, here: &[&App]) -> (Vec<Run>, 
         let unhonored = |field, by| Refusal::Unhonored { subject: subject.clone().into(), field, by, within: within.clone().into() };
         let landed = landing(environment, row(environment, &Thing::Process(reference.clone())), unhonored);
         let (on, unplaced) = landed.map_or_else(|refused| (None, Some(refused)), |on| (Some(on), None));
-        let spread = on.and_then(|(machines, replicas)| {
+        let spread = on.and_then(|MachinePlace { on: machines, replicas }| {
             let over = machines.into_nonempty_iter().collect::<NEBTreeSet<_>>();
             let total = replicas.map_or(over.len(), NonZero::<usize>::from).get();
             let (each, more) = (total / over.len(), total % over.len());

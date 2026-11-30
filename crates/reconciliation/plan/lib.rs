@@ -1,7 +1,5 @@
 #![feature(default_field_values, deref_patterns, type_changing_struct_update)]
 
-use core::num::NonZero;
-
 use itertools::Itertools as _;
 use nonempty_collections::NEVec;
 use zirbana_document::{Category, Name, Owner, Refusal};
@@ -12,11 +10,8 @@ use zirbana_document::{Category, Name, Owner, Refusal};
 pub enum PlanError {
     #[error("{}", _0.iter().format("\n"))]
     Refused(NEVec<Refusal>),
-    #[error(
-        "the store keeps no loopback port for {}",
-        ports.iter().format_with(", ", |(container, port), line| line(&format_args!("port {port} of `{container}`")))
-    )]
-    Unported { ports: NEVec<(Name, NonZero<u16>)> },
+    #[error("the store keeps no loopback port for {}", ports.iter().format(", "))]
+    Unported { ports: NEVec<InstancePort> },
     #[error("the store holds no record of instance `{instance}`")]
     Unrecorded { instance: Name },
     #[error("the store's record of instance `{instance}` holds no login of `{spelling}`")]
@@ -43,7 +38,7 @@ mod shares;
 // --- [EXPORTS] -------------------------------------------------------------------------
 
 pub use address::StateUnit;
-pub use connection::{Connection, Credential, Front, Serving, connected, needed, outputs};
+pub use connection::{Connection, Credential, Front, InstancePort, Serving, connected, needed, outputs};
 pub use folder::{EngineHome, GUEST, OWN, Own, SESSION, Subfolder, digest, kept};
 pub use instances::{Hosting, Instance, Placed, form};
 pub use keep::HOUSEKEEPING_MINUTES;

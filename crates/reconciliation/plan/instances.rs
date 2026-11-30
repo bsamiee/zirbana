@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use nonempty_collections::NEBTreeSet;
 use zirbana_document::{By, Category, Document, Environment, Field, Form, Id, Kind, Member, MemberOverride, Move, On, Owner, Place, Refusal, Serve, Served, Subject, Thing, grouped, interface};
 
-use crate::placement::{landed_on, membered, serving};
+use crate::placement::{MachinePlace, landed_on, membered, serving};
 use crate::resolution::split;
 use crate::shares::Share;
 
@@ -96,8 +96,8 @@ pub(crate) fn instances(document: &Document, environment: &Environment, shares: 
         });
         let (hosted, machined) = match placing {
             Some(Place { thing: _, on: Some(On::Form(form)), replicas: _ }) => (Some(*form), None),
-            Some(Place { thing: _, on: Some(On::Machines(on)), replicas }) => (None, Some((Some(on), *replicas))),
-            Some(Place { thing: _, on: None, replicas }) => (stated_form(category), Some((None, *replicas))),
+            Some(Place { thing: _, on: Some(On::Machines(on)), replicas }) => (None, Some(MachinePlace { on: Some(on), replicas: *replicas })),
+            Some(Place { thing: _, on: None, replicas }) => (stated_form(category), Some(MachinePlace { on: None, replicas: *replicas })),
             None => (stated_form(category), None),
         };
         let (major, r#move) = stated.map_or((None, None), |instance| (instance.major, instance.r#move));

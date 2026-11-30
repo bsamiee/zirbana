@@ -20,6 +20,13 @@ pub struct Front<'front> {
     pub port: NonZero<u16>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
+#[display("port {port} of `{instance}`")]
+pub struct InstancePort {
+    pub instance: Name,
+    pub port: NonZero<u16>,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum Connection<'share> {
     Database { spelling: &'share str, password: &'share SecretString },
@@ -132,7 +139,7 @@ pub fn outputs(connection: Connection<'_>, instance: &Name, member: Member, loop
     let unvalued = || PlanError::Unvalued { instance: instance.clone(), category };
     let (published, unported): (Vec<_>, Vec<_>) = ports(member).iter().partition_map(|port| match loopback.get(port) {
         Some(kept) => Either::Left(*kept),
-        None => Either::Right((instance.clone(), *port)),
+        None => Either::Right(InstancePort { instance: instance.clone(), port: *port }),
     });
     NEVec::try_from_vec(unported).map_or(Ok(()), |ports| Err(PlanError::Unported { ports }))?;
     let given = match (connection, published.as_slice()) {

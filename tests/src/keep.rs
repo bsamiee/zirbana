@@ -21,6 +21,10 @@ enum Failure {
     Resolved(NEVec<Refusal>),
     #[error("a case states no environment, or more than one")]
     Environments,
+    #[error(transparent)]
+    Shape(#[from] serde_path_to_error::Error<serde_json::Error>),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -149,9 +153,8 @@ fn daemon_of_a_machine_runs_under_system_scope_from_boot_unless_it_states_its_us
 )]
 fn each_supervisor_refuses_of_a_daemon_what_it_cannot_honor(#[case] fields: &str, #[case] launchd: &[Field], #[case] systemd: &[Field]) -> Outcome {
     let document = sync(fields)?;
-    for (system, supervisor, faults) in [(Os::Macos, Supervisor::Launchd, launchd), (Os::Linux, Supervisor::Systemd, systemd)] {
-        assert_eq!(refusals(resolved(&document, system)), failing(unhonored(Kind::Daemon, "sync", faults, supervisor, &Subject::Local)?), "daemon fields {fields} under {supervisor}");
-    }
+    let want = [failing(unhonored(Kind::Daemon, "sync", launchd, Supervisor::Launchd, &Subject::Local)?), failing(unhonored(Kind::Daemon, "sync", systemd, Supervisor::Systemd, &Subject::Local)?)];
+    assert_eq!([Os::Macos, Os::Linux].map(|system| refusals(resolved(&document, system))), want, "daemon fields {fields} under launchd, then systemd");
     Ok(())
 }
 
@@ -174,7 +177,7 @@ fn machine_refuses_a_container_by_docker_and_a_daemon_by_systemd() -> Outcome {
 #[case::tcp_within_a_stated_time(r#"{"tcp":9100,"within":"30s"}"#, r#"{"tcp":9100,"within":"30s"}"#)]
 #[case::http_within_its_default_minute(r#"{"http":":8765/health"}"#, r#"{"http":":8765/health","within":"1m"}"#)]
 #[case::exec_within_a_microsecond_past_a_second(r#"{"exec":["test","-e","/run/a b"],"within":"1s 1us"}"#, r#"{"exec":["test","-e","/run/a b"],"within":"1s 1µs"}"#)]
-fn probe_written_for_its_unit_reads_back_as_the_probe_stated(#[case] stated: &str, #[case] want: &str) -> Result<(), Box<dyn core::error::Error>> {
+fn probe_written_for_its_unit_reads_back_as_the_probe_stated(#[case] stated: &str, #[case] want: &str) -> Outcome {
     let ready = stated.parse::<Ready>()?;
     let written = serde_json::to_string(&ready)?;
     assert_eq!((written.as_str(), written.parse::<Ready>()?), (want, ready), "ready {stated}");

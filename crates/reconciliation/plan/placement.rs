@@ -31,6 +31,11 @@ pub struct Placement {
     pub routes: Vec<Routed>,
 }
 
+pub(crate) struct MachinePlace<Machines> {
+    pub(crate) on: Machines,
+    pub(crate) replicas: Option<NonZero<u16>>,
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub fn placed(document: &Document, environment: &Environment) -> Result<Placement, NEVec<Refusal>> {
@@ -108,34 +113,30 @@ pub fn placed(document: &Document, environment: &Environment) -> Result<Placemen
     }
 }
 
-pub(crate) fn row<'environment>(environment: &'environment Environment, thing: &Thing) -> Option<(Option<&'environment NEVec<Id<{ Kind::Machine }>>>, Option<NonZero<u16>>)> {
+pub(crate) fn row<'environment>(environment: &'environment Environment, thing: &Thing) -> Option<MachinePlace<Option<&'environment NEVec<Id<{ Kind::Machine }>>>>> {
     environment.place.iter().filter(|place| place.thing == *thing).find_map(|Place { thing: _, on, replicas }| match on {
-        Some(On::Machines(on)) => Some((Some(on), *replicas)),
-        None => Some((None, *replicas)),
+        Some(On::Machines(on)) => Some(MachinePlace { on: Some(on), replicas: *replicas }),
+        None => Some(MachinePlace { on: None, replicas: *replicas }),
         Some(On::Form(_)) => None,
     })
 }
 
 pub(crate) fn landing<R>(
     environment: &Environment,
-    row: Option<(Option<&NEVec<Id<{ Kind::Machine }>>>, Option<NonZero<u16>>)>,
+    row: Option<MachinePlace<Option<&NEVec<Id<{ Kind::Machine }>>>>>,
     refused: impl Fn(Field, By) -> R,
-) -> Result<(NEVec<Id<{ Kind::Machine }>>, Option<NonZero<u16>>), R> {
+) -> Result<MachinePlace<NEVec<Id<{ Kind::Machine }>>>, R> {
     match (row, environment.machines.as_slice()) {
-        (Some((Some(on), replicas)), _) => Ok((on.clone(), replicas)),
-        (Some((None, _)) | None, []) => Err(refused(Field::Machines, By::NoMachine)),
+        (Some(MachinePlace { on: Some(on), replicas }), _) => Ok(MachinePlace { on: on.clone(), replicas }),
+        (Some(MachinePlace { on: None, replicas: _ }) | None, []) => Err(refused(Field::Machines, By::NoMachine)),
         (None, [_, _, ..]) => Err(refused(Field::Place, By::Several)),
-        (Some((None, replicas)), [first, rest @ ..]) => Ok((NEVec::from((first.id.clone(), rest.iter().map(|machine| machine.id.clone()).collect())), replicas)),
-        (None, [only]) => Ok((nev![only.id.clone()], None)),
+        (Some(MachinePlace { on: None, replicas }), [first, rest @ ..]) => Ok(MachinePlace { on: NEVec::from((first.id.clone(), rest.iter().map(|machine| machine.id.clone()).collect())), replicas }),
+        (None, [only]) => Ok(MachinePlace { on: nev![only.id.clone()], replicas: None }),
     }
 }
 
-pub(crate) fn landed_on<R>(
-    environment: &Environment,
-    row: Option<(Option<&NEVec<Id<{ Kind::Machine }>>>, Option<NonZero<u16>>)>,
-    refused: impl Fn(Field, By) -> R,
-) -> Result<Id<{ Kind::Machine }>, R> {
-    let (on, replicas) = landing(environment, row, &refused)?;
+pub(crate) fn landed_on<R>(environment: &Environment, row: Option<MachinePlace<Option<&NEVec<Id<{ Kind::Machine }>>>>>, refused: impl Fn(Field, By) -> R) -> Result<Id<{ Kind::Machine }>, R> {
+    let MachinePlace { on, replicas } = landing(environment, row, &refused)?;
     match (on.split_first(), replicas.map(NonZero::get)) {
         (_, Some(2..)) => Err(refused(Field::Replicas, By::Copies)),
         ((only, []), _) => Ok(only.clone()),
