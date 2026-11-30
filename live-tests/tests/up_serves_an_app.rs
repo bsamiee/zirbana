@@ -25,7 +25,8 @@ use zirbana_planner::docker::endpoint;
 use zirbana_planner::folder::{Home, Own, Subfolder, kept};
 use zirbana_types::Os;
 
-use crate::support::{built, socket};
+use crate::support::built;
+use crate::support::endpoint::guested;
 
 #[tokio::test]
 async fn up_starts_each_part_an_exec_beside_it_reaches_and_its_end_removes_them() -> Result<(), Box<dyn Error>> {
@@ -50,7 +51,7 @@ async fn up_starts_each_part_an_exec_beside_it_reaches_and_its_end_removes_them(
             Err(error) => Err(error),
         }
     }
-    let (engine, socket) = (built("zirbana", &["--package", "zirbana-cli"], []).await?, socket().await?);
+    let (engine, socket) = (built("zirbana", &["--package", "zirbana-cli"], []).await?, guested().await?);
     let docker = reached(&socket)?;
     let home = tempfile::Builder::new().prefix("zirbana-trial-front-06-s11-").tempdir_in("/tmp")?;
     let folder = kept(Home::User(home.path()), Own::Folder);

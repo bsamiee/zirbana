@@ -22,7 +22,8 @@ use zirbana_planner::docker::Label;
 use zirbana_planner::folder::{Home, Own, kept};
 use zirbana_planner::tend::filters;
 
-use crate::support::{built, home, socket};
+use crate::support::endpoint::guested;
+use crate::support::{built, home};
 
 #[derive(Debug, Deserialize)]
 struct Answer {
@@ -112,7 +113,7 @@ async fn session_removes_a_killed_callers_objects_and_then_exits() -> Result<(),
             }
         }
     }
-    let (engine, socket) = (built("zirbana", &["--package", "zirbana-cli"], []).await?, socket().await?);
+    let (engine, socket) = (built("zirbana", &["--package", "zirbana-cli"], []).await?, guested().await?);
     let (home, folder) = home(&socket).await?;
     let docker = reached(&socket)?;
     cleared(&docker, NAME).await?;
@@ -173,7 +174,7 @@ async fn session_removes_a_killed_callers_objects_and_then_exits() -> Result<(),
 #[tokio::test]
 async fn tend_removes_what_a_killed_session_process_left() -> Result<(), Untried> {
     const NAME: &str = "zirbana-trial-session-tend";
-    let (engine, socket) = (built("zirbana", &["--package", "zirbana-cli"], []).await?, socket().await?);
+    let (engine, socket) = (built("zirbana", &["--package", "zirbana-cli"], []).await?, guested().await?);
     let (home, folder) = home(&socket).await?;
     let docker = reached(&socket)?;
     cleared(&docker, NAME).await?;

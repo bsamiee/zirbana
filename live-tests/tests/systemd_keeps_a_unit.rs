@@ -20,6 +20,7 @@ use zirbana_planner::tend::{Trim, trimmed};
 use zirbana_resolver::Keep;
 use zirbana_types::{Name, Os, Scope, Subject};
 
+use crate::support::endpoint::guested;
 use crate::support::{awaited, daemon, daemons, musl, settled, succeeded};
 
 const HOME: &str = "/home/zirbana-trial";
@@ -391,13 +392,14 @@ async fn inside_each_argument_reaches_its_program_as_written_from_a_path_holding
 struct Host {
     name: String,
     pulled: Option<&'static str>,
+    socket: PathBuf,
 }
 
 impl Drop for Host {
     fn drop(&mut self) {
-        let removed = docker(&["rm", "--force", "--volumes", &self.name]).and_then(succeeded);
-        let unbuilt = docker(&["image", "rm", &self.name]).and_then(succeeded);
-        let unpulled = self.pulled.map_or(Ok(()), |base| if held(base)? { docker(&["image", "rm", base]).and_then(succeeded).map(drop) } else { Ok(()) });
+        let removed = docker(&self.socket, &["rm", "--force", "--volumes", &self.name]).and_then(succeeded);
+        let unbuilt = docker(&self.socket, &["image", "rm", &self.name]).and_then(succeeded);
+        let unpulled = self.pulled.map_or(Ok(()), |base| if held(&self.socket, base)? { docker(&self.socket, &["image", "rm", base]).and_then(succeeded).map(drop) } else { Ok(()) });
         match (removed, unbuilt, unpulled) {
             (Ok(_), Ok(_), Ok(())) => (),
             (removed, unbuilt, unpulled) => assert!(thread::panicking(), "the case removes {}: {removed:?} {unbuilt:?} {unpulled:?}", self.name),
@@ -405,22 +407,25 @@ impl Drop for Host {
     }
 }
 
-fn docker(arguments: &[&str]) -> io::Result<Output> { Command::new("docker").args(arguments).stdin(Stdio::null()).output() }
+fn docker(socket: &Path, arguments: &[&str]) -> io::Result<Output> { Command::new("docker").args(arguments).env("DOCKER_HOST", format!("unix://{}", socket.display())).stdin(Stdio::null()).output() }
 
-fn held(reference: &str) -> io::Result<bool> { Ok(Command::new("docker").args(["image", "inspect", reference]).stdout(Stdio::null()).stderr(Stdio::null()).status()?.success()) }
+fn held(socket: &Path, reference: &str) -> io::Result<bool> {
+    let inspected = Command::new("docker").args(["image", "inspect", reference]).env("DOCKER_HOST", format!("unix://{}", socket.display())).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
+    Ok(inspected.success())
+}
 
-fn started(name: &str, base: &'static str, dockerfile: &str) -> io::Result<(Host, String)> {
+fn started(socket: &Path, name: &str, base: &'static str, dockerfile: &str) -> io::Result<(Host, String)> {
     const FOLDER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/systemd_keeps_a_unit");
     let within = |subject: &str, program: &[&str], holds: &dyn Fn(&Output) -> bool| {
-        let last = awaited(30, || docker(&[["exec", name].as_slice(), program].concat()), holds)?;
+        let last = awaited(30, || docker(socket, &[["exec", name].as_slice(), program].concat()), holds)?;
         holds(&last).ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, format!("{name} reached no {subject} in 30 seconds")))
     };
-    let host = Host { name: name.to_owned(), pulled: (!held(base)?).then_some(base) };
-    succeeded(docker(&["build", "--quiet", "--build-arg", &format!("BASE={base}"), "--tag", name, "--file", &format!("{FOLDER}/{dockerfile}"), FOLDER])?)?;
-    succeeded(docker(&["run", "--detach", "--name", name, "--privileged", "--cgroupns=private", "--tmpfs", "/run", "--tmpfs", "/run/lock", name])?)?;
+    let host = Host { name: name.to_owned(), pulled: (!held(socket, base)?).then_some(base), socket: socket.to_owned() };
+    succeeded(docker(socket, &["build", "--quiet", "--build-arg", &format!("BASE={base}"), "--tag", name, "--file", &format!("{FOLDER}/{dockerfile}"), FOLDER])?)?;
+    succeeded(docker(socket, &["run", "--detach", "--name", name, "--privileged", "--cgroupns=private", "--tmpfs", "/run", "--tmpfs", "/run/lock", name])?)?;
     within("end of its boot", &["systemctl", "is-system-running", "--wait"], &|output| !output.stdout.is_empty())?;
-    let uid = text(succeeded(docker(&["exec", name, "id", "-u", "zirbana-trial"])?)?.stdout)?;
-    succeeded(docker(&["exec", name, "loginctl", "enable-linger", "zirbana-trial"])?)?;
+    let uid = text(succeeded(docker(socket, &["exec", name, "id", "-u", "zirbana-trial"])?)?.stdout)?;
+    succeeded(docker(socket, &["exec", name, "loginctl", "enable-linger", "zirbana-trial"])?)?;
     within("manager of its user", &["systemctl", "is-active", &format!("user@{uid}.service")], &|output| output.status.success())?;
     Ok((host, uid))
 }
@@ -449,12 +454,14 @@ fn the_driver_carries_out_each_change_of_a_user_and_a_system_unit(#[case] contai
         "systemd_keeps_a_unit::inside_the_tend_timer_runs_its_copy_and_once_its_engine_folder_is_gone_removes_itself_at_its_next_start",
     ];
     let executable = musl("live", &["--package", "zirbana-live-tests", "--test", "live"])?;
-    let (host, uid) = started(container, base, dockerfile)?;
-    succeeded(docker(&["cp", executable.as_str(), &format!("{}:{PROGRAM}", host.name)])?)?;
+    let socket = tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(guested())?;
+    let (host, uid) = started(&socket, container, base, dockerfile)?;
+    succeeded(docker(&socket, &["cp", executable.as_str(), &format!("{}:{PROGRAM}", host.name)])?)?;
     let runtime = format!("XDG_RUNTIME_DIR=/run/user/{uid}");
-    let ran = docker(&["exec", "--user", "zirbana-trial", "--env", &runtime, "--workdir", HOME, &host.name, PROGRAM, "--include-ignored", "--test-threads", "1", "systemd_keeps_a_unit::inside_"])?;
+    let ran =
+        docker(&socket, &["exec", "--user", "zirbana-trial", "--env", &runtime, "--workdir", HOME, &host.name, PROGRAM, "--include-ignored", "--test-threads", "1", "systemd_keeps_a_unit::inside_"])?;
     let (stdout, stderr) = (String::from_utf8_lossy(&ran.stdout).into_owned(), String::from_utf8_lossy(&ran.stderr).into_owned());
-    let version = text(succeeded(docker(&["exec", &host.name, "systemctl", "--version"])?)?.stdout)?;
+    let version = text(succeeded(docker(&socket, &["exec", &host.name, "systemctl", "--version"])?)?.stdout)?;
     writeln!(io::stdout(), "[{container}] {version}\n{stdout}")?;
     let passed = stdout.lines().filter_map(|line| line.strip_prefix("test ")?.strip_suffix(" ... ok")).collect::<BTreeSet<_>>();
     assert_eq!((ran.status.code(), passed), (Some(0), BTreeSet::from(INSIDE)), "each case inside {container} passes\n{stdout}\n{stderr}");

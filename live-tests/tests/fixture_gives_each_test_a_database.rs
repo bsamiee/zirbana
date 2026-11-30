@@ -26,7 +26,8 @@ use zirbana_planner::docker::{Label, endpoint};
 use zirbana_planner::folder::Home;
 use zirbana_types::Os;
 
-use crate::support::{built, home, socket};
+use crate::support::endpoint::guested;
+use crate::support::{built, home};
 
 const SYSTEM: Os = cfg_select! {
     target_os = "macos" => Os::Macos,
@@ -190,7 +191,7 @@ async fn listed(docker: &Docker, label: Option<&str>) -> Result<Vec<(String, Opt
 #[tokio::test]
 async fn fixture_gives_each_test_a_database_from_one_template_and_a_killed_run_leaves_nothing() -> Result<(), Untried> {
     const STRUCTURE: &str = "CREATE TABLE notes (id bigint PRIMARY KEY, body text NOT NULL, embedding vector(3));\n";
-    let (engine, socket) = (built("zirbana", &["--package", "zirbana-cli"], []).await?, socket().await?);
+    let (engine, socket) = (built("zirbana", &["--package", "zirbana-cli"], []).await?, guested().await?);
     let (home, folder) = home(&socket).await?;
     let docker = reached(&endpoint(SYSTEM, Home::User(home.path())))?;
     let app = tempfile::tempdir()?;
@@ -270,7 +271,7 @@ await lines.next();
         all(target_os = "linux", target_arch = "aarch64") => "linux-arm64",
         _ => "linux-x64",
     };
-    let (engine, socket) = (built("zirbana", &["--package", "zirbana-cli"], []).await?, socket().await?);
+    let (engine, socket) = (built("zirbana", &["--package", "zirbana-cli"], []).await?, guested().await?);
     let (home, folder) = home(&socket).await?;
     let docker = reached(&endpoint(SYSTEM, Home::User(home.path())))?;
     let project = tempfile::tempdir()?;
@@ -329,7 +330,7 @@ await lines.next();
 
 #[tokio::test]
 async fn shared_server_found_without_its_pooler_is_made_again_whole() -> Result<(), Untried> {
-    let (engine, socket) = (built("zirbana", &["--package", "zirbana-cli"], []).await?, socket().await?);
+    let (engine, socket) = (built("zirbana", &["--package", "zirbana-cli"], []).await?, guested().await?);
     let (home, folder) = home(&socket).await?;
     let docker = reached(&endpoint(SYSTEM, Home::User(home.path())))?;
     let app = tempfile::tempdir()?;

@@ -5,8 +5,7 @@ use core::num::NonZero;
 use core::{assert_matches, slice};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::path::PathBuf;
 use std::{env, io};
 
 use bollard::query_parameters::{RemoveContainerOptions, RemoveVolumeOptions};
@@ -28,6 +27,11 @@ use zirbana_planner::docker::{Formed, Observed, Project, network, parts, planned
 use zirbana_planner::share::{Bound, Step, Wanted};
 use zirbana_store::{Holds, Part, Record, StoreError, drawn, ported, shared, updated};
 use zirbana_types::{Category, Generated, Name, Owner, Refusal};
+
+use crate::endpoint::guested;
+
+#[path = "support/endpoint.rs"]
+mod endpoint;
 
 #[derive(Debug, thiserror::Error)]
 enum Unstarted {
@@ -149,12 +153,7 @@ struct Started {
     _store: tempfile::TempDir,
 }
 
-async fn local() -> Result<Docker, Unstarted> {
-    let output = Command::new("docker").args(["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]).stderr(Stdio::inherit()).output().await?;
-    let host = String::from_utf8(output.stdout).map_err(io::Error::other)?;
-    let socket = host.trim_end().strip_prefix("unix://").ok_or_else(|| io::Error::other(format!("the current context names {host}, which is no Unix socket")))?;
-    Ok(reached(Path::new(socket))?)
-}
+async fn local() -> Result<Docker, Unstarted> { Ok(reached(&guested().await?)?) }
 
 async fn begun(backend: &str, asks: &[(&'static str, Holds)]) -> Result<Started, Unstarted> {
     const BOUND: NonZero<usize> = NonZero::new(2).unwrap();

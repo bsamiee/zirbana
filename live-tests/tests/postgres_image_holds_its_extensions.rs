@@ -3,7 +3,6 @@ use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::path::Path;
 
 use bollard::Docker;
 use bollard::errors::Error;
@@ -14,12 +13,16 @@ use futures::TryStreamExt as _;
 use nonempty_collections::{IntoNonEmptyIterator as _, NonEmptyIterator as _};
 use secrecy::{ExposeSecret as _, SecretString};
 use strum::VariantArray as _;
-use tokio::process::Command;
 use tokio::time::{self, Instant};
 use zirbana_catalog::{Extension, Machine, Member, Unit, Use, form};
 use zirbana_drivers::docker::{changed, daemon, reached};
 use zirbana_planner::docker::{Change, Wanted, image};
 use zirbana_types::{Category, Generated, Name, Probe, Ready};
+
+use crate::endpoint::guested;
+
+#[path = "support/endpoint.rs"]
+mod endpoint;
 
 const PASSWORD: &str = "zirbana\"trial";
 
@@ -49,10 +52,7 @@ async fn psql(docker: &Docker, container: &str, database: &str, statements: &[&s
 }
 
 async fn served<T>(case: &str, fronted: bool, run: impl AsyncFnOnce(&Docker, &str, &str) -> Result<T, Error>) -> Result<T, Error> {
-    let output = Command::new("docker").args(["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]).output().await?;
-    output.status.success().ok_or_else(|| io::Error::other(format!("docker context inspect ended with {}: {}", output.status, String::from_utf8_lossy(&output.stderr))))?;
-    let host = str::from_utf8(&output.stdout)?.trim_end();
-    let docker = reached(Path::new(host.strip_prefix("unix://").ok_or_else(|| io::Error::other(format!("the current context names {host}, which is no Unix socket")))?)).map_err(io::Error::other)?;
+    let docker = reached(&guested().await?).map_err(io::Error::other)?;
     let wanted = image(Member::Postgres, &daemon(&docker).await.map_err(io::Error::other)?).map_err(io::Error::other)?;
     let instance = format!("zirbana-trial-image-{case}").parse::<Name>().map_err(io::Error::other)?;
     let (server, pooler) = (instance.to_string(), format!("{instance}-pooler"));

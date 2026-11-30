@@ -4,8 +4,6 @@ use core::{iter, slice};
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::io;
-use std::path::Path;
-use std::process::Stdio;
 
 use bollard::query_parameters::{RemoveContainerOptions, RemoveVolumeOptions};
 use nonempty_collections::NEVec;
@@ -14,7 +12,6 @@ use rand::rngs::SysRng;
 use secrecy::ExposeSecret as _;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use sqlx::{Connection as _, PgConnection, PgPool};
-use tokio::process::Command;
 use zirbana_catalog::{Machine, Member, Use, form};
 use zirbana_drivers::DriverError;
 use zirbana_drivers::docker::{Docker, changed, daemon, observed, reached};
@@ -27,6 +24,11 @@ use zirbana_resolver::{Instance, Resources, Share, ShareKind, resolved, spelled}
 use zirbana_store::{Holds, Part, Record, StoreError, drawn, ported, shared, updated};
 use zirbana_types::{Category, Name, Os, Refusal};
 use zirbana_worker::{Disposition, transfer};
+
+use crate::endpoint::guested;
+
+#[path = "support/endpoint.rs"]
+mod endpoint;
 
 #[derive(Debug, thiserror::Error)]
 enum Unstarted {
@@ -124,10 +126,7 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
     }
     async fn begun(backend: &str, asks: Vec<String>) -> Result<Started, Unstarted> {
         const CHANGES: NonZero<usize> = NonZero::new(2).unwrap();
-        let output = Command::new("docker").args(["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]).stderr(Stdio::inherit()).output().await?;
-        let host = String::from_utf8(output.stdout).map_err(io::Error::other)?;
-        let socket = host.trim_end().strip_prefix("unix://").ok_or_else(|| io::Error::other(format!("the current context names {host}, which is no Unix socket")))?;
-        let (docker, store) = (reached(Path::new(socket))?, tempfile::Builder::new().prefix("zirbana-trial-front-06-s9-").tempdir()?);
+        let (docker, store) = (reached(&guested().await?)?, tempfile::Builder::new().prefix("zirbana-trial-front-06-s9-").tempdir()?);
         let (backend, instance, (category, member)) = (Name::try_new(backend)?, Name::try_new("postgres")?, (Category::RelationalDatabase, Member::Postgres));
         cleared(&docker, &backend).await?;
         let project = project(&backend, &Name::try_new("local").map_err(io::Error::other)?);

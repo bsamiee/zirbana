@@ -19,7 +19,7 @@ use zirbana_planner::docker::{Change, Label, Project, Pull, Wanted, helper, imag
 use zirbana_resolver::resolved;
 use zirbana_types::{AuthConfig, Name, Os};
 
-use crate::support::socket;
+use crate::support::endpoint::guested;
 
 const WHOAMI: &str = "traefik/whoami@sha256:c4717a8d1f0134a7444e24f881160e033991f23027c6c5a9a3f8fd22e70d1d44";
 const PORTS: &str = "alpine/socat@sha256:5aa280c6fc5bee94dbd2bbdf2a58d30f50396eaa110be84b03636945b157ae68";
@@ -173,7 +173,7 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<
 #[case::exec_exited("ready-exec-exited", r#"{"exec":["/whoami","-h"],"within":"60s"}"#, Stop::Before, Gate::Unready(Unready::Exited))]
 #[tokio::test]
 async fn a_started_container_is_ready_once_its_probe_passes(#[case] case: &str, #[case] stated: &str, #[case] stop: Stop, #[case] gate: Gate) -> Result<(), Box<dyn Error>> {
-    let docker = reached(&socket().await?)?;
+    let docker = reached(&guested().await?)?;
     for image in [WHOAMI, PORTS] {
         docker.create_image(Some(CreateImageOptions { from_image: Some(image.to_owned()), ..CreateImageOptions::default() }), None, None).try_collect::<Vec<_>>().await?;
     }

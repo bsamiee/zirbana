@@ -21,7 +21,8 @@ use zirbana_planner::{Held, Holder, PlanError};
 use zirbana_resolver::{Keep, resolved};
 use zirbana_types::{AuthConfig, Name, Os, Refusal};
 
-use crate::support::{inner, socket};
+use crate::support::endpoint::guested;
+use crate::support::inner;
 
 const BASE: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
 
@@ -58,7 +59,7 @@ enum Unplanned {
 fn local(backend: &Name) -> io::Result<Project> { Ok(project(backend, &Name::try_new("local").map_err(io::Error::other)?)) }
 
 async fn cli(arguments: &[&str]) -> io::Result<String> {
-    let output = Command::new("docker").args(arguments).stderr(Stdio::inherit()).output().await?;
+    let output = Command::new("docker").args(arguments).env("DOCKER_HOST", format!("unix://{}", guested().await?.display())).stderr(Stdio::inherit()).output().await?;
     output.status.exit_ok().map_err(io::Error::other)?;
     Ok(String::from_utf8(output.stdout).map_err(io::Error::other)?.trim_end().to_owned())
 }
@@ -100,7 +101,7 @@ async fn created(docker: &Docker, backend: &Name, search: &Wanted) -> Result<(),
 }
 
 async fn around(case: &str, change: impl AsyncFnOnce(&Wanted) -> io::Result<String>) -> Result<(String, [Planned; 2]), Unplanned> {
-    let docker = reached(&socket().await?)?;
+    let docker = reached(&guested().await?)?;
     let (backend, search) = search(&docker, case).await?;
     let name = network(&local(&backend)?).name;
     let planned = async {
@@ -156,7 +157,7 @@ async fn memory_limit_set_by_hand_is_planned_as_a_recreate() -> Result<(), Box<d
     let (_, [before, after]) = around("hand-limit", async |search| cli(&["update", "--memory", "64m", "--memory-swap", "64m", &search.name]).await).await?;
     assert_eq!(before, Ok(kept("hand-limit")), "the container as the engine creates it is planned unchanged");
     let ((_, search), pull) = (
-        search(&reached(&socket().await?)?, "hand-limit").await?,
+        search(&reached(&guested().await?)?, "hand-limit").await?,
         Change::Pull(Image { name: PULLED.to_owned(), digest: DIGEST.parse::<Digest>()?, routes: nev![Route::Registry { reference: PULLED.to_owned(), signer: None }] }),
     );
     assert_eq!(
@@ -172,7 +173,7 @@ async fn container_made_again_by_hand_under_its_project_label_alone_is_planned_a
     let (_, [before, after]) = recreated("hand-owned", &["zirbana.project", "zirbana.name"]).await?;
     assert_eq!(before, Ok(kept("hand-owned")), "the container as the engine creates it is planned unchanged");
     let ((_, search), pull) = (
-        search(&reached(&socket().await?)?, "hand-owned").await?,
+        search(&reached(&guested().await?)?, "hand-owned").await?,
         Change::Pull(Image { name: PULLED.to_owned(), digest: DIGEST.parse::<Digest>()?, routes: nev![Route::Registry { reference: PULLED.to_owned(), signer: None }] }),
     );
     assert_eq!(
@@ -206,7 +207,7 @@ async fn name_made_again_by_hand_with_no_label_fails_the_plan_naming_its_holder(
 
 #[tokio::test]
 async fn network_name_made_by_hand_with_no_label_fails_the_plan_naming_its_holder() -> Result<(), Box<dyn Error>> {
-    let docker = reached(&socket().await?)?;
+    let docker = reached(&guested().await?)?;
     let (backend, search) = search(&docker, "hand-network").await?;
     let name = network(&local(&backend)?).name;
     let id = cli(&["network", "create", &name]).await?;
@@ -221,7 +222,7 @@ async fn network_name_made_by_hand_with_no_label_fails_the_plan_naming_its_holde
 
 #[tokio::test]
 async fn default_ulimits_of_a_daemon_change_no_plan() -> Result<(), Box<dyn Error>> {
-    let docker = reached(&socket().await?)?;
+    let docker = reached(&guested().await?)?;
     let (backend, search) = search(&docker, "ulimits").await?;
     let planned = inner(&docker, "zirbana-trial-ulimits", "docker:29.10.0-dind", &["--default-ulimit", "nofile=1024:2048"], async |inner| {
         created(inner, &backend, &search).await?;

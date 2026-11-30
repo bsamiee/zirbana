@@ -26,10 +26,9 @@ use zirbana_planner::supervisor::Status;
 use zirbana_resolver::{Keep, Resources, resolved};
 use zirbana_types::{Os, Scope};
 
-const SYSTEM: Os = cfg_select! {
-    target_os = "macos" => Os::Macos,
-    _ => Os::Linux,
-};
+use self::endpoint::{SYSTEM, guested};
+
+pub(crate) mod endpoint;
 
 pub(crate) fn succeeded(output: Output) -> io::Result<Output> {
     if output.status.success() {
@@ -51,16 +50,9 @@ pub(crate) async fn home(socket: &Path) -> io::Result<(TempDir, PathBuf)> {
 }
 
 pub(crate) async fn local_docker() -> io::Result<(TempDir, Docker)> {
-    let (home, _) = home(&socket().await?).await?;
+    let (home, _) = home(&guested().await?).await?;
     let docker = local(SYSTEM, Home::User(home.path())).await.map_err(io::Error::other)?;
-    Ok((home, docker.ok_or_else(|| io::Error::other("no Docker answers the current context"))?))
-}
-
-pub(crate) async fn socket() -> io::Result<PathBuf> {
-    let inspected = Command::new("docker").args(["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]).stdin(Stdio::null()).output().await?;
-    let host = String::from_utf8(succeeded(inspected)?.stdout).map_err(io::Error::other)?;
-    let host = host.trim_end();
-    host.strip_prefix("unix://").map(PathBuf::from).ok_or_else(|| io::Error::other(format!("the current context names {host}, which is no Unix socket")))
+    Ok((home, docker.ok_or_else(|| io::Error::other("no Docker answers at the engine's endpoint"))?))
 }
 
 pub(crate) async fn inner<T>(docker: &Docker, name: &str, image: &str, arguments: &[&str], work: impl AsyncFnOnce(&Docker) -> T) -> Result<T, Error> {

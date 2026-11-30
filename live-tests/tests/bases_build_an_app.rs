@@ -16,7 +16,8 @@ use zirbana_drivers::{At, DriverError, git};
 use zirbana_planner::folder::{Home, Own, kept};
 use zirbana_types::Folder;
 
-use crate::support::{local_docker, socket};
+use crate::support::endpoint::guested;
+use crate::support::local_docker;
 
 type Failure = Box<dyn core::error::Error>;
 
@@ -87,9 +88,9 @@ pub(crate) async fn read(docker: &Docker, base: &Base, snapshot: &BTreeMap<Strin
     closure(base, snapshot, async |evaluation: Evaluation<'_>| evaluated(docker, Home::User(home.path()), evaluation).await.map_err(Trial::Evaluated)).await
 }
 
-pub(crate) async fn ran(program: &str, folder: &Path, arguments: &[&str]) -> Result<String, Trial> {
-    let output = Command::new(program).current_dir(folder).args(arguments).output().await?;
-    let said = || format!("{program} {} ended with {}: {}", arguments.join(" "), output.status, String::from_utf8_lossy(&output.stderr));
+pub(crate) async fn ran(command: &mut Command) -> Result<String, Trial> {
+    let output = command.output().await?;
+    let said = || format!("{:?} ended with {}: {}", command.as_std(), output.status, String::from_utf8_lossy(&output.stderr));
     output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim_end().to_owned()).ok_or_else(|| io::Error::other(said()).into())
 }
 
@@ -110,15 +111,20 @@ pub(crate) async fn served(
         fs_err::tokio::write(file, bytes).await?;
     }
     let (dockerfile, paths) = generated(&snapshot).await?;
-    ran("git", &repository, &["init", "--quiet"]).await?;
-    ran("git", &repository, &["add", "--all"]).await?;
-    ran("git", &repository, &["-c", "user.name=zirbana-trial", "-c", "user.email=trial@zirbana.invalid", "commit", "--quiet", "--message", "snapshot"]).await?;
+    let git_command = |arguments: &[&str]| {
+        let mut command = Command::new("git");
+        command.current_dir(&repository).args(arguments);
+        command
+    };
+    ran(&mut git_command(&["init", "--quiet"])).await?;
+    ran(&mut git_command(&["add", "--all"])).await?;
+    ran(&mut git_command(&["-c", "user.name=zirbana-trial", "-c", "user.email=trial@zirbana.invalid", "commit", "--quiet", "--message", "snapshot"])).await?;
     let taken = git::snapshot(root.path(), &repository, Vec::new()).await?;
     let (head, tree, epoch) =
-        (ran("git", &repository, &["rev-parse", "HEAD"]).await?, ran("git", &repository, &["rev-parse", "HEAD:"]).await?, ran("git", &repository, &["log", "-1", "--format=%ct"]).await?);
+        (ran(&mut git_command(&["rev-parse", "HEAD"])).await?, ran(&mut git_command(&["rev-parse", "HEAD:"])).await?, ran(&mut git_command(&["log", "-1", "--format=%ct"])).await?);
     let mut trees = BTreeMap::new();
     for path in paths {
-        let id = ran("git", &repository, &["rev-parse", &format!("HEAD:{path}")]).await?;
+        let id = ran(&mut git_command(&["rev-parse", &format!("HEAD:{path}")])).await?;
         trees.insert(path, id);
     }
     let (env, tag) = (BTreeMap::new(), format!("zirbana-trial-bases:{case}"));
@@ -141,8 +147,9 @@ pub(crate) async fn stated(docker: &Docker, tag: &str) -> Result<Stated, Trial> 
 }
 
 async fn printed(tag: &str, arguments: &[&str]) -> Result<String, Trial> {
-    let printed = ran("docker", Path::new("."), &[&["run", "--rm", tag], arguments].concat()).await;
-    reached(&socket().await?)?.remove_image(tag, Some(RemoveImageOptions { force: true, ..RemoveImageOptions::default() }), None).await?;
+    let socket = guested().await?;
+    let printed = ran(Command::new("docker").env("DOCKER_HOST", format!("unix://{}", socket.display())).args(["run", "--rm", tag]).args(arguments)).await;
+    reached(&socket)?.remove_image(tag, Some(RemoveImageOptions { force: true, ..RemoveImageOptions::default() }), None).await?;
     printed
 }
 
@@ -180,7 +187,7 @@ async fn uv_and_dotnet_closures_their_tool_reads_in_a_container_are_the_ones_the
     #[case] root: &str,
     #[case] stated: [BTreeSet<String>; 3],
 ) -> Result<(), Failure> {
-    let read = read(&reached(&socket().await?)?, &base, &snapshot(case, files).await?).await?;
+    let read = read(&reached(&guested().await?)?, &base, &snapshot(case, files).await?).await?;
     assert_eq!((read.root.as_str(), [read.files, read.manifests, read.sources]), (root, stated), "the {case} tool lists the app's own closure and every member");
     Ok(())
 }
@@ -192,7 +199,7 @@ struct Project {
 
 #[tokio::test]
 async fn pnpm_closure_equals_what_pnpm_lists_of_the_apps_dependencies() -> Result<(), Failure> {
-    let (docker, snapshot, home) = (reached(&socket().await?)?, snapshot("node", NODE).await?, TempDir::new()?);
+    let (docker, snapshot, home) = (reached(&guested().await?)?, snapshot("node", NODE).await?, TempDir::new()?);
     let read = read(&docker, &Base::Node(package("./apps/portfolio")), &snapshot).await?;
     let files = snapshot.iter().map(|(path, bytes)| (path.as_str(), bytes.as_slice())).collect();
     let script = "npm install --global pnpm@12.23.0 >/dev/null 2>&1 && pnpm --filter '{./apps/portfolio}...' list --json --depth -1";
@@ -206,7 +213,7 @@ async fn pnpm_closure_equals_what_pnpm_lists_of_the_apps_dependencies() -> Resul
 
 #[tokio::test]
 async fn an_evaluation_runs_once_and_later_ones_read_the_reading_kept_under_its_key() -> Result<(), Failure> {
-    let (docker, home) = (reached(&socket().await?)?, TempDir::new()?);
+    let (docker, home) = (reached(&guested().await?)?, TempDir::new()?);
     let drawn = || Evaluation {
         image: IMAGE,
         files: BTreeMap::from([("seed", b"uploaded ".as_slice())]),
@@ -223,7 +230,7 @@ async fn an_evaluation_runs_once_and_later_ones_read_the_reading_kept_under_its_
 
 #[tokio::test]
 async fn a_failed_evaluation_names_its_exit_and_what_it_said_and_keeps_no_reading() -> Result<(), Failure> {
-    let (docker, home) = (reached(&socket().await?)?, TempDir::new()?);
+    let (docker, home) = (reached(&guested().await?)?, TempDir::new()?);
     let failing = || Evaluation { image: IMAGE, files: BTreeMap::new(), workdir: "/".to_owned(), command: ["sh", "-c", "echo printed; echo said >&2; exit 3"].map(str::to_owned).to_vec() };
     let failed = evaluated(&docker, Home::User(home.path()), failing()).await;
     assert_matches!(
@@ -275,17 +282,23 @@ async fn a_folder_of_files_is_served_by_the_file_server() -> Result<(), Failure>
         Ok((dockerfile(&Build::Files { folder: Path::new("./apps/docs/public") }), vec!["apps/docs/public".to_owned()]))
     })
     .await?;
-    assert_eq!(stated(&reached(&socket().await?)?, &tag).await?, expected, "the file server's image holds the engine's labels over its base's own, and HEAD's committer time");
+    let socket = guested().await?;
+    assert_eq!(stated(&reached(&socket)?, &tag).await?, expected, "the file server's image holds the engine's labels over its base's own, and HEAD's committer time");
     let name = "zirbana-trial-bases-files";
-    let started = ran("docker", Path::new("."), &["run", "--detach", "--rm", "--name", name, "--publish", "127.0.0.1::80", &tag]).await;
+    let docker = || {
+        let mut command = Command::new("docker");
+        command.env("DOCKER_HOST", format!("unix://{}", socket.display()));
+        command
+    };
+    let started = ran(docker().args(["run", "--detach", "--rm", "--name", name, "--publish", "127.0.0.1::80", &tag])).await;
     let answered = async {
         started?;
-        let port = ran("docker", Path::new("."), &["port", name, "80/tcp"]).await?;
-        ran("curl", Path::new("."), &["--silent", "--fail", "--retry", "5", "--retry-all-errors", &format!("http://{port}/")]).await
+        let port = ran(docker().args(["port", name, "80/tcp"])).await?;
+        ran(Command::new("curl").args(["--silent", "--fail", "--retry", "5", "--retry-all-errors", &format!("http://{port}/")])).await
     }
     .await;
-    ran("docker", Path::new("."), &["rm", "--force", name]).await?;
-    reached(&socket().await?)?.remove_image(&tag, Some(RemoveImageOptions { force: true, ..RemoveImageOptions::default() }), None).await?;
+    ran(docker().args(["rm", "--force", name])).await?;
+    reached(&socket)?.remove_image(&tag, Some(RemoveImageOptions { force: true, ..RemoveImageOptions::default() }), None).await?;
     assert_eq!(answered?, "<p>docs</p>", "the file server answers the folder's index at its root");
     Ok(())
 }

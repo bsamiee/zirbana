@@ -17,7 +17,7 @@ use zirbana_drivers::{Call, DriverError};
 use zirbana_planner::docker::{Pull, Signer};
 use zirbana_types::{AuthConfig, AuthConfigError, DOCKER_AUTH_CONFIG, Refusal, Registry};
 
-use crate::support::socket;
+use crate::support::endpoint::guested;
 
 // --- [ERRORS] --------------------------------------------------------------------------
 
@@ -59,7 +59,7 @@ fn configured() -> Result<AuthConfig, Unread> { Ok(env::var(DOCKER_AUTH_CONFIG).
 async fn a_public_image_is_read_anonymously_at_the_digest_docker_reads(#[case] written: &str) -> Result<(), Unread> {
     let reference = written.parse::<Reference>()?;
     let pulls = read([&reference], &AuthConfig::default(), NonZero::<usize>::MIN).await.map_err(Unread::Read)?;
-    let docker = reached(&socket().await?).map_err(io::Error::other)?;
+    let docker = reached(&guested().await?).map_err(io::Error::other)?;
     let digest = docker.inspect_registry_image(written, None).await?.descriptor.digest.ok_or_else(|| Unread::Undigested { reference: reference.clone() })?.parse::<Digest>()?;
     assert_eq!(pulls.get(&reference), Some(&Pull::Anonymous { digest }), "{written}: the digest Docker's own read of its registry names");
     Ok(())
@@ -85,7 +85,7 @@ async fn a_private_repository_is_read_signed_by_its_host(#[case] written: &str, 
     let (config, reference, registry) = (configured()?, written.parse::<Reference>()?, Registry::try_new(host)?);
     let credential = config.auths.get(&registry).cloned().ok_or_else(|| Unread::Uncredentialed { host: registry.clone() })?;
     let pulls = read([&reference], &config, NonZero::<usize>::MIN).await.map_err(Unread::Read)?;
-    let docker = reached(&socket().await?).map_err(io::Error::other)?;
+    let docker = reached(&guested().await?).map_err(io::Error::other)?;
     let signed = DockerCredentials { username: Some(credential.user().to_owned()), password: Some(credential.token().expose_secret().to_owned()), ..DockerCredentials::default() };
     let digest = docker.inspect_registry_image(written, Some(signed)).await?.descriptor.digest.ok_or_else(|| Unread::Undigested { reference: reference.clone() })?.parse::<Digest>()?;
     assert_eq!(
@@ -102,7 +102,7 @@ async fn a_public_image_stays_anonymous_where_its_host_s_credential_is_held() ->
     let (config, reference, registry) = (configured()?, PUBLIC.parse::<Reference>()?, Registry::try_new("ghcr.io")?);
     config.auths.contains_key(&registry).ok_or(Unread::Uncredentialed { host: registry })?;
     let pulls = read([&reference], &config, NonZero::<usize>::MIN).await.map_err(Unread::Read)?;
-    let docker = reached(&socket().await?).map_err(io::Error::other)?;
+    let docker = reached(&guested().await?).map_err(io::Error::other)?;
     let digest = docker.inspect_registry_image(PUBLIC, None).await?.descriptor.digest.ok_or_else(|| Unread::Undigested { reference: reference.clone() })?.parse::<Digest>()?;
     assert_eq!(pulls.get(&reference), Some(&Pull::Anonymous { digest }), "{PUBLIC}: read with no credential, though `DOCKER_AUTH_CONFIG` holds one of its host");
     Ok(())

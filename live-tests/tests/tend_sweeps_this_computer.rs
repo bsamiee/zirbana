@@ -30,7 +30,8 @@ use zirbana_planner::tend::filters;
 use zirbana_resolver::{Resources, resolved};
 use zirbana_types::{Name, Os, Scope};
 
-use crate::support::{built, socket};
+use crate::support::built;
+use crate::support::endpoint::guested;
 
 const LABEL: &str = "zirbana-trial-tend";
 const WRITER: &str = "zirbana.zirbana-trial-tend.local.writer";
@@ -83,7 +84,7 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
         output.status.success().ok_or_else(|| failed(program, &output))?;
         String::from_utf8(output.stdout).map_err(io::Error::other)
     };
-    let socket = socket().await?;
+    let socket = guested().await?;
     let docker = reached(&socket)?;
     let held = async |name: &str| match docker.inspect_container(name, None).await {
         Ok(_) => Ok(true),

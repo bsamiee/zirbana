@@ -8,6 +8,7 @@ use bollard::query_parameters::{CreateContainerOptions, LogsOptions, RemoveConta
 use futures::TryStreamExt as _;
 use rstest::rstest;
 use tempfile::TempDir;
+use tokio::process::Command;
 use zirbana_catalog::{Base, Build, Dockerfile, SOURCE, dockerfile};
 use zirbana_drivers::DriverError;
 use zirbana_drivers::docker::solve::{App, built, solved};
@@ -16,7 +17,8 @@ use zirbana_drivers::git::{Snapshot, served, snapshot};
 
 use crate::bases_build_an_app::{NODE, Trial, package, paths, ran, read, stated};
 use crate::ssh_reaches_docker_on_a_machine::machine;
-use crate::support::{local_docker, socket};
+use crate::support::endpoint::guested;
+use crate::support::local_docker;
 
 type Failure = Box<dyn core::error::Error>;
 
@@ -27,9 +29,14 @@ async fn committed() -> Result<(TempDir, Snapshot), Trial> {
         fs_err::tokio::create_dir_all(file.parent().unwrap_or_else(|| home.path())).await?;
         fs_err::tokio::write(file, bytes).await?;
     }
-    ran("git", home.path(), &["init", "--quiet"]).await?;
-    ran("git", home.path(), &["add", "--all"]).await?;
-    ran("git", home.path(), &["-c", "user.name=zirbana-trial", "-c", "user.email=trial@zirbana.invalid", "commit", "--quiet", "--message", "files"]).await?;
+    let git_command = |arguments: &[&str]| {
+        let mut command = Command::new("git");
+        command.current_dir(home.path()).args(arguments);
+        command
+    };
+    ran(&mut git_command(&["init", "--quiet"])).await?;
+    ran(&mut git_command(&["add", "--all"])).await?;
+    ran(&mut git_command(&["-c", "user.name=zirbana-trial", "-c", "user.email=trial@zirbana.invalid", "commit", "--quiet", "--message", "files"])).await?;
     let taken = snapshot(home.path(), home.path(), Vec::new()).await?;
     Ok((home, taken))
 }
@@ -55,7 +62,7 @@ async fn two_builds_of_one_tree_give_one_image_id() -> Result<(), Failure> {
     let (_committed, taken) = committed().await?;
     let first = filed(&taken, "zirbana-trial-bases:once").await?;
     let second = filed(&taken, "zirbana-trial-bases:twice").await?;
-    let docker = reached(&socket().await?)?;
+    let docker = reached(&guested().await?)?;
     for tag in ["zirbana-trial-bases:once", "zirbana-trial-bases:twice"] {
         removed(&docker, tag).await?;
     }
@@ -127,7 +134,7 @@ const BUSYBOX: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b08
 #[tokio::test]
 async fn a_build_refused_answers_its_refusal_and_names_no_image(#[case] step: &str) -> Result<(), Failure> {
     const NAME: &str = "zirbana-trial-bases:refused-step";
-    let docker = reached(&socket().await?)?;
+    let docker = reached(&guested().await?)?;
     let platform = daemon(&docker).await?.platform;
     let refused = solved(&docker, &format!("FROM {BUSYBOX}\n{step}\n"), [BUSYBOX], &platform, &platform, HashMap::new(), NAME).await;
     let named = docker.inspect_image(NAME).await.map(drop);

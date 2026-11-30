@@ -4,7 +4,7 @@ use core::time::Duration;
 use core::{assert_matches, slice};
 use std::collections::BTreeSet;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 
 use bollard::query_parameters::{RemoveContainerOptions, RemoveVolumeOptions};
@@ -32,6 +32,11 @@ use zirbana_planner::docker::{Formed, Observed, network, parts, project, publish
 use zirbana_planner::share::{Access, Acl, Action, Status, Wanted};
 use zirbana_store::{Holds, Instance, Part, Share, StoreError, drawn, ported, shared, updated};
 use zirbana_types::{Category, Generated, Name, Owner, Refusal};
+
+use crate::endpoint::guested;
+
+#[path = "support/endpoint.rs"]
+mod endpoint;
 
 #[derive(Debug, thiserror::Error)]
 enum Unstarted {
@@ -67,13 +72,6 @@ impl From<NEVec<DriverError>> for Unstarted {
 
 impl From<NEVec<PlanError>> for Unstarted {
     fn from(value: NEVec<PlanError>) -> Self { Self::Plans(value) }
-}
-
-async fn socket() -> io::Result<PathBuf> {
-    let output = Command::new("docker").args(["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]).stderr(Stdio::inherit()).output().await?;
-    let host = String::from_utf8(output.stdout).map_err(io::Error::other)?;
-    let host = host.trim_end();
-    Ok(PathBuf::from(host.strip_prefix("unix://").ok_or_else(|| io::Error::other(format!("the current context names {host}, which is no Unix socket")))?))
 }
 
 async fn cleared(docker: &Docker, backend: &Name, volumes_too: bool) -> Result<(), Unstarted> {
@@ -209,7 +207,8 @@ fn users(set: &[&str], off: &[&str]) -> Steps {
 
 #[tokio::test]
 async fn cache_users_hold_their_prefix_are_retired_and_set_again_and_every_carry_saves_them() -> Result<(), Box<dyn Error>> {
-    let (docker, folder) = (reached(&socket().await?)?, tempfile::Builder::new().prefix("zirbana-trial-front-06-s8-cache-").tempdir()?);
+    let socket = guested().await?;
+    let (docker, folder, host) = (reached(&socket)?, tempfile::Builder::new().prefix("zirbana-trial-front-06-s8-cache-").tempdir()?, format!("unix://{}", socket.display()));
     let backend = Name::try_new("zirbana-trial-front-06-s8-cache")?;
     let case = Case { docker: &docker, folder: folder.path(), backend: backend.clone(), instance: Name::try_new("valkey-cache")?, category: Category::Cache, member: Member::Valkey };
     cleared(&docker, &backend, true).await?;
@@ -228,7 +227,7 @@ async fn cache_users_hold_their_prefix_are_retired_and_set_again_and_every_carry
         let probe = async |wrong: Option<&str>| {
             let wrong = wrong.map(|text| format!("VALKEYCLI_AUTH={text}"));
             let mut exec = Command::new("docker");
-            exec.arg("exec").args(wrong.iter().flat_map(|variable| ["-e", variable.as_str()])).args([case.container().as_str(), "valkey-cli", "-e", "ping"]);
+            exec.env("DOCKER_HOST", &host).arg("exec").args(wrong.iter().flat_map(|variable| ["-e", variable.as_str()])).args([case.container().as_str(), "valkey-cli", "-e", "ping"]);
             exec.stdout(Stdio::null()).stderr(Stdio::null()).status().await.map(|status| status.code())
         };
         let (bare, authed) = (probe(Some("not-the-default-password")).await?, probe(None).await?);
@@ -247,7 +246,8 @@ async fn cache_users_hold_their_prefix_are_retired_and_set_again_and_every_carry
         let back = case.made(&held, &["portfolio_cache", "shop_cache"]).await?;
         let returned = logged(port, "portfolio_cache", &password).await?;
         let shop = kept(&held, "shop_cache", Generated::Password)?;
-        let writable = async |mode: &str| Command::new("docker").args(["exec", case.container().as_str(), "chmod", mode, "/data"]).status().await.map(|status| status.success());
+        let writable =
+            async |mode: &str| Command::new("docker").env("DOCKER_HOST", &host).args(["exec", case.container().as_str(), "chmod", mode, "/data"]).status().await.map(|status| status.success());
         let retiring = case.plan(&held, &["portfolio_cache"]).await?;
         let sealed = writable("a-w").await?;
         let unsaved = carried(case.docker, &project(&case.backend, &Name::try_new("local")?), &case.instance, &held, &retiring).await;
@@ -289,7 +289,7 @@ async fn cache_users_hold_their_prefix_are_retired_and_set_again_and_every_carry
 
 #[tokio::test]
 async fn kept_datas_user_and_keys_outlive_a_restart_and_a_recreate_of_their_own_instance() -> Result<(), Box<dyn Error>> {
-    let (docker, folder) = (reached(&socket().await?)?, tempfile::Builder::new().prefix("zirbana-trial-front-06-s8-kv-").tempdir()?);
+    let (docker, folder) = (reached(&guested().await?)?, tempfile::Builder::new().prefix("zirbana-trial-front-06-s8-kv-").tempdir()?);
     let backend = Name::try_new("zirbana-trial-front-06-s8-kv")?;
     let case = Case { docker: &docker, folder: folder.path(), backend: backend.clone(), instance: Name::try_new("valkey-kv")?, category: Category::KeyValue, member: Member::Valkey };
     cleared(&docker, &backend, true).await?;
@@ -329,7 +329,7 @@ async fn bucket_shares_reach_their_own_bucket_alone_are_retired_and_enabled_agai
         Ok((status, String::from_utf8_lossy(&answer.into_body().collect().await?.to_bytes()).into_owned()))
     }
     const EXPIRES: Duration = Duration::from_secs(60);
-    let (docker, folder) = (reached(&socket().await?)?, tempfile::Builder::new().prefix("zirbana-trial-front-06-s8-bucket-").tempdir()?);
+    let (docker, folder) = (reached(&guested().await?)?, tempfile::Builder::new().prefix("zirbana-trial-front-06-s8-bucket-").tempdir()?);
     let backend = Name::try_new("zirbana-trial-front-06-s8-bucket")?;
     let case = Case { docker: &docker, folder: folder.path(), backend: backend.clone(), instance: Name::try_new("seaweedfs")?, category: Category::ObjectStorage, member: Member::Seaweedfs };
     cleared(&docker, &backend, true).await?;

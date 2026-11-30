@@ -24,7 +24,11 @@ use zirbana_drivers::docker::solve::solved;
 use zirbana_drivers::docker::{Docker, changed, daemon, local};
 use zirbana_planner::docker::{Change, Daemon, Gateway, Image, Route, Store, endpoint, image};
 use zirbana_planner::folder::Home;
-use zirbana_types::Os;
+
+use crate::endpoint::{SYSTEM, guested};
+
+#[path = "support/endpoint.rs"]
+mod endpoint;
 
 const REPOSITORY: &str = "zirbana-trial-image-postgres";
 
@@ -39,21 +43,14 @@ struct Layer {
 }
 
 async fn docker() -> Result<(TempDir, Docker), Error> {
-    const SYSTEM: Os = cfg_select! {
-        target_os = "macos" => Os::Macos,
-        _ => Os::Linux,
-    };
-    let output = Command::new("docker").args(["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]).output().await?;
-    output.status.success().ok_or_else(|| io::Error::other(format!("docker context inspect ended with {}: {}", output.status, String::from_utf8_lossy(&output.stderr))))?;
-    let host = str::from_utf8(&output.stdout)?.trim_end();
-    let socket = host.strip_prefix("unix://").ok_or_else(|| io::Error::other(format!("the current context names {host}, which is no Unix socket")))?;
+    let socket = guested().await?;
     let home = TempDir::new()?;
     let endpoint = endpoint(SYSTEM, Home::User(home.path()));
     if let Some(parent) = endpoint.parent().filter(|_| endpoint.starts_with(home.path())) {
         fs_err::tokio::create_dir_all(parent).await?;
-        fs_err::tokio::symlink(socket, &endpoint).await?;
+        fs_err::tokio::symlink(&socket, &endpoint).await?;
     }
-    let docker = local(SYSTEM, Home::User(home.path())).await.map_err(io::Error::other)?.ok_or_else(|| io::Error::other(format!("no Docker answers {host}")))?;
+    let docker = local(SYSTEM, Home::User(home.path())).await.map_err(io::Error::other)?.ok_or_else(|| io::Error::other(format!("no Docker answers {}", socket.display())))?;
     Ok((home, docker))
 }
 
@@ -245,7 +242,9 @@ async fn one_index_in_two_registries_is_pulled_from_the_second_where_the_first_i
         docker.create_network(NetworkCreateRequest { name: NETWORK.to_owned(), ..NetworkCreateRequest::default() }).await?;
         let (one, two) = (registry(&docker, first, NETWORK).await?, registry(&docker, second, NETWORK).await?);
         pushed(&docker, id.as_ref(), &one, "built").await?;
+        let host = format!("unix://{}", guested().await?.display());
         let merged = Command::new("docker")
+            .env("DOCKER_HOST", &host)
             .args(["buildx", "imagetools", "create", "--tag", &format!("{one}/{REPOSITORY}:index"), "--tag", &format!("{two}/{REPOSITORY}:index"), &format!("{one}/{REPOSITORY}@{id}")])
             .output()
             .await?;
@@ -256,7 +255,7 @@ async fn one_index_in_two_registries_is_pulled_from_the_second_where_the_first_i
             descriptor.digest.ok_or_else(|| Error::from(io::Error::other(format!("Docker read no digest of {reference}"))))
         };
         let indexes = (index(&one).await?, index(&two).await?);
-        let raw = Command::new("docker").args(["buildx", "imagetools", "inspect", "--raw", &format!("{one}/{REPOSITORY}@{id}")]).output().await?;
+        let raw = Command::new("docker").env("DOCKER_HOST", &host).args(["buildx", "imagetools", "inspect", "--raw", &format!("{one}/{REPOSITORY}@{id}")]).output().await?;
         let Manifest { layers } = serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(&raw.stdout)).map_err(io::Error::other)?;
         docker.stop_container(first, None).await?;
         unpulled(&docker, id.as_ref()).await?;

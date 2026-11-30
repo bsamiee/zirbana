@@ -1,11 +1,9 @@
 use core::num::ParseIntError;
-use core::str::Utf8Error;
 use core::time::Duration;
 use core::{assert_matches, iter};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::path::Path;
 
 use bollard::models::{ContainerCreateBody, HostConfig, PortBinding};
 use bollard::query_parameters::{CreateContainerOptions, RemoveContainerOptions};
@@ -13,7 +11,6 @@ use nonempty_collections::{IntoNonEmptyIterator as _, NonEmptyIterator as _};
 use secrecy::{ExposeSecret as _, SecretString};
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
-use tokio::process::Command;
 use tokio::time::error::Elapsed;
 use tokio::time::{self, Instant};
 use zirbana_catalog::{Member, Use, form};
@@ -28,6 +25,7 @@ use zirbana_worker::{
 };
 
 use crate::cases::{ONE, Opening, Store, completed, decoded, work};
+use crate::endpoint::guested;
 
 #[derive(Debug, thiserror::Error)]
 enum Failed {
@@ -51,8 +49,6 @@ enum Failed {
     Time(#[from] jiff::Error),
     #[error(transparent)]
     Port(#[from] ParseIntError),
-    #[error(transparent)]
-    Text(#[from] Utf8Error),
     #[error(transparent)]
     Io(#[from] io::Error),
 }
@@ -111,9 +107,7 @@ impl Served {
 }
 
 async fn on<T>(case: &str, run: impl AsyncFnOnce(&Served) -> Result<T, Failed>) -> Result<T, Failed> {
-    let output = Command::new("docker").args(["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]).output().await?;
-    let host = str::from_utf8(&output.stdout)?.trim_end().to_owned();
-    let docker = reached(Path::new(host.strip_prefix("unix://").ok_or_else(|| io::Error::other(format!("the current context names {host}, which is no Unix socket")))?))?;
+    let docker = reached(&guested().await?)?;
     let wanted = image(Member::Postgres, &daemon(&docker).await?)?;
     let name = format!("zirbana-trial-front-w2-postgres-{case}");
     let unstarted = Served { docker, name, port: 0 };
@@ -1211,3 +1205,5 @@ async fn a_lift_waits_on_an_open_writer_of_jobs_and_on_no_reader_so_a_lease_past
 
 #[path = "../../crates/worker/tests/cases.rs"]
 mod cases;
+#[path = "support/endpoint.rs"]
+mod endpoint;

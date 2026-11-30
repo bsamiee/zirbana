@@ -6,8 +6,7 @@ use core::{iter, slice};
 use std::collections::BTreeSet;
 use std::io;
 use std::net::TcpListener;
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::path::Path;
 
 use bollard::exec::{CreateExecOptions, StartExecResults};
 use bollard::models::PortBinding;
@@ -19,7 +18,6 @@ use rand::rngs::SysRng;
 use secrecy::ExposeSecret as _;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
-use tokio::process::Command;
 use tokio::time::{self, Instant};
 use zirbana_catalog::{Machine, Member, Use, form};
 use zirbana_drivers::DriverError;
@@ -29,6 +27,11 @@ use zirbana_planner::PlanError;
 use zirbana_planner::docker::{Change, Formed, Image, Observed, Steps, Wanted, network, parts, planned, project, published};
 use zirbana_store::{Part, Record, StoreError, drawn, ported, updated};
 use zirbana_types::{Category, Generated, Name};
+
+use crate::endpoint::guested;
+
+#[path = "support/endpoint.rs"]
+mod endpoint;
 
 #[derive(Debug, thiserror::Error)]
 enum Unstarted {
@@ -50,13 +53,6 @@ enum Unstarted {
 
 impl From<NEVec<PlanError>> for Unstarted {
     fn from(value: NEVec<PlanError>) -> Self { Self::Plans(value) }
-}
-
-async fn socket() -> io::Result<PathBuf> {
-    let output = Command::new("docker").args(["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"]).stderr(Stdio::inherit()).output().await?;
-    let host = String::from_utf8(output.stdout).map_err(io::Error::other)?;
-    let host = host.trim_end();
-    Ok(PathBuf::from(host.strip_prefix("unix://").ok_or_else(|| io::Error::other(format!("the current context names {host}, which is no Unix socket")))?))
 }
 
 struct Case<'case> {
@@ -217,7 +213,7 @@ async fn valkey_reads_its_acl_file_and_answers_at_its_kept_port_twice() -> Resul
         let bindings = held.network_settings.and_then(|settings| settings.ports?.remove(&format!("{port}/tcp"))?);
         Ok(bindings.into_iter().flatten().find(|PortBinding { host_ip, host_port: _ }| host_ip.as_deref() == Some("127.0.0.1")).and_then(|binding| binding.host_port))
     }
-    let (docker, folder) = (reached(&socket().await?)?, tempfile::Builder::new().prefix("zirbana-trial-parts-valkey-").tempdir()?);
+    let (docker, folder) = (reached(&guested().await?)?, tempfile::Builder::new().prefix("zirbana-trial-parts-valkey-").tempdir()?);
     let backend = Name::try_new("zirbana-trial-parts-valkey")?;
     let case = Case { docker: &docker, folder: folder.path(), backend: backend.clone(), instance: Name::try_new("valkey-cache")?, category: Category::Cache, member: Member::Valkey };
     let reach = async |under: &Case<'_>, record: &Record, _: &Machine<Wanted>| {
@@ -248,7 +244,7 @@ async fn valkey_reads_its_acl_file_and_answers_at_its_kept_port_twice() -> Resul
 
 #[tokio::test]
 async fn postgresql_keeps_its_data_and_pgbouncer_reads_its_files_at_kept_ports_twice() -> Result<(), Box<dyn Error>> {
-    let (docker, folder) = (reached(&socket().await?)?, tempfile::Builder::new().prefix("zirbana-trial-parts-postgres-").tempdir()?);
+    let (docker, folder) = (reached(&guested().await?)?, tempfile::Builder::new().prefix("zirbana-trial-parts-postgres-").tempdir()?);
     let backend = Name::try_new("zirbana-trial-parts-postgres")?;
     let case = Case { docker: &docker, folder: folder.path(), backend: backend.clone(), instance: Name::try_new("postgres")?, category: Category::RelationalDatabase, member: Member::Postgres };
     let reach = async |under: &Case<'_>, record: &Record, part: &Machine<Wanted>| {

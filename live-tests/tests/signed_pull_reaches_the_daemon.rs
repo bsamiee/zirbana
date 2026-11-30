@@ -14,7 +14,7 @@ use zirbana_drivers::registry::read;
 use zirbana_planner::docker::{Change, Image, Pull, Route, Signer};
 use zirbana_types::{AuthConfig, AuthConfigError, DOCKER_AUTH_CONFIG};
 
-use crate::support::socket;
+use crate::support::endpoint::guested;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -52,7 +52,7 @@ async fn signed() -> Result<(Docker, String, Digest, Signer), Unpulled> {
     let reference = REFERENCE.parse::<Reference>()?;
     let repository = format!("{}/{}", reference.registry(), reference.repository());
     let mut pulls = read([&reference], &config, NonZero::<usize>::MIN).await.map_err(Unpulled::Drivers)?;
-    let docker = reached(&socket().await?)?;
+    let docker = reached(&guested().await?)?;
     match pulls.remove(&reference) {
         Some(Pull::Signed { digest, signer }) => Ok((docker, repository, digest, signer)),
         answered @ (Some(Pull::Anonymous { digest: _ } | Pull::Unauthorized { host: _ }) | None) => Err(Unpulled::Unsigned { answered: answered.map(Box::new) }),

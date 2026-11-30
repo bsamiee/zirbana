@@ -21,7 +21,7 @@ use zirbana_planner::folder::{Home, Own, kept};
 use zirbana_resolver::resolved;
 use zirbana_types::{AuthConfig, Name, Os, Refusal};
 
-use crate::support::socket;
+use crate::support::endpoint::guested;
 
 #[derive(Debug, thiserror::Error)]
 enum Unrenewed {
@@ -56,11 +56,11 @@ async fn traffic_past_the_floor_renews_the_deadline_of_an_expiring_container_and
     const NAME: &str = "zirbana.zirbana-trial-renew.local.search";
     const BASE: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
     let cli = async |arguments: &[&str]| {
-        let output = Command::new("docker").args(arguments).stderr(Stdio::inherit()).output().await?;
+        let output = Command::new("docker").args(arguments).env("DOCKER_HOST", format!("unix://{}", guested().await?.display())).stderr(Stdio::inherit()).output().await?;
         output.status.exit_ok().map_err(io::Error::other)?;
         String::from_utf8(output.stdout).map_err(io::Error::other)
     };
-    let (docker, home) = (reached(&socket().await?)?, tempfile::tempdir()?);
+    let (docker, home) = (reached(&guested().await?)?, tempfile::tempdir()?);
     let created = Timestamp::from_second(Timestamp::now().as_second())?;
     let local = |env: &str| {
         let container = format!(r#"{{"id":"container:search","image":"{BASE}","command":["sleep","3600"],"env":{{{env}}},"lifetime":{{"expiring":{{"time":"1h","renew":"activity"}}}}}}"#);

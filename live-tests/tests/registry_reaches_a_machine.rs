@@ -12,6 +12,7 @@ use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt as _;
+use tokio::process::Command;
 use tokio::time::Instant;
 use zirbana_catalog::{Dockerfile, SOURCE};
 use zirbana_drivers::docker::registry::{pushed, served};
@@ -24,7 +25,7 @@ use zirbana_types::Name;
 
 use crate::bases_build_an_app::{Trial, ran};
 use crate::ssh_reaches_docker_on_a_machine::machine;
-use crate::support::socket;
+use crate::support::endpoint::guested;
 
 type Failure = Box<dyn core::error::Error>;
 
@@ -56,14 +57,19 @@ async fn an_image_built_here_runs_on_a_machine_that_pulled_it_by_digest_through_
     const REGISTRY: &str = "zirbana.registry.distribution";
     const NETWORK: &str = "zirbana.registry";
     const BUILT: &str = "zirbana-trial-s10:proof";
-    let local = reached(&socket().await?)?;
+    let local = reached(&guested().await?)?;
     let kept = [held(local.inspect_container(REGISTRY, None).await)?, held(local.inspect_image(PIN).await)?, held(local.inspect_image(BASE).await)?];
     let proof = format!("{:032x}\n", UnwrapErr(SysRng).random::<u128>());
     let home = TempDir::new()?;
     fs_err::tokio::write(home.path().join("proof.txt"), &proof).await?;
-    ran("git", home.path(), &["init", "--quiet"]).await?;
-    ran("git", home.path(), &["add", "--all"]).await?;
-    ran("git", home.path(), &["-c", "user.name=zirbana-trial", "-c", "user.email=trial@zirbana.invalid", "commit", "--quiet", "--message", "proof"]).await?;
+    let git_command = |arguments: &[&str]| {
+        let mut command = Command::new("git");
+        command.current_dir(home.path()).args(arguments);
+        command
+    };
+    ran(&mut git_command(&["init", "--quiet"])).await?;
+    ran(&mut git_command(&["add", "--all"])).await?;
+    ran(&mut git_command(&["-c", "user.name=zirbana-trial", "-c", "user.email=trial@zirbana.invalid", "commit", "--quiet", "--message", "proof"])).await?;
     let taken = snapshot(home.path(), home.path(), Vec::new()).await.map_err(Trial::from)?;
     let repository = git::served(&taken).await?;
     let file = Dockerfile { text: format!("FROM scratch AS src\nARG {SOURCE}\nADD ${{{SOURCE}}} /\nFROM {BASE}\nCOPY --from=src proof.txt /\n"), bases: BTreeSet::from([BASE]) };

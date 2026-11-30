@@ -15,6 +15,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+use crate::endpoint::guested;
+
+#[path = "support/endpoint.rs"]
+mod endpoint;
+
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,7 +65,7 @@ struct Manager {
 
 enum Place<'trial> {
     Here { root: &'trial Path, path: &'trial OsStr },
-    Container(&'trial str),
+    Container { name: &'trial str, host: &'trial str },
 }
 
 struct Ran {
@@ -109,11 +114,12 @@ struct Trial {
 struct Made<'name> {
     kind: &'static str,
     name: &'name str,
+    host: &'name str,
 }
 
 impl Drop for Made<'_> {
     fn drop(&mut self) {
-        match Command::new("docker").args([self.kind, "rm", "--force", self.name]).output() {
+        match Command::new("docker").env("DOCKER_HOST", self.host).args([self.kind, "rm", "--force", self.name]).output() {
             Ok(output) => assert!(thread::panicking() || output.status.success(), "the trial removes the {} {}", self.kind, self.name),
             Err(error) => assert!(thread::panicking(), "the trial could not start `docker` to remove the {} {}: {error}", self.kind, self.name),
         }
@@ -140,9 +146,9 @@ fn command(place: &Place<'_>, folder: &str, (program, arguments): (&str, &[&str]
             command.envs([("MSBUILDDISABLENODEREUSE", "1"), ("DOTNET_CLI_USE_MSBUILD_SERVER", "0"), ("UseSharedCompilation", "false")]);
             command
         }
-        Place::Container(name) => {
+        Place::Container { name, host } => {
             let mut command = Command::new("docker");
-            command.args(["exec", "--workdir", &format!("/trial/{folder}"), name, program]).args(arguments);
+            command.env("DOCKER_HOST", host).args(["exec", "--workdir", &format!("/trial/{folder}"), name, program]).args(arguments);
             command
         }
     }
@@ -373,24 +379,26 @@ fn through_each_package_manager_with_no_install_script_under_each_registry_size_
 #[case::arm64(Platform::LinuxArm64, "linux/arm64")]
 fn through_each_package_manager_with_no_install_script_under_each_registry_size_limit_on_linux(#[case] platform: Platform, #[case] docker: &str) -> io::Result<()> {
     let (trial, tag) = (packed(platform)?, format!("zirbana-trial-linux-{}", docker.trim_start_matches("linux/")));
+    let socket = tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(guested())?;
+    let host = format!("unix://{}", socket.display());
     let mut image = Command::new("docker");
-    image.args(["build", "--quiet", "--platform", docker, "--tag", &tag, "-"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    image.env("DOCKER_HOST", &host).args(["build", "--quiet", "--platform", docker, "--tag", &tag, "-"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut building = image.spawn()?;
     building.stdin.take().map_or(Ok(()), |mut stdin| stdin.write_all(material("linux.Dockerfile")?.as_bytes()))?;
     let output = building.wait_with_output()?;
-    let _image = Made { kind: "image", name: &tag };
+    let _image = Made { kind: "image", name: &tag, host: &host };
     assert!(output.status.success(), "docker build of {tag} ended with {}\n{}", output.status, String::from_utf8_lossy(&output.stderr));
-    drop(Made { kind: "container", name: &tag });
+    drop(Made { kind: "container", name: &tag, host: &host });
     let mut start = Command::new("docker");
-    start.args(["run", "--detach", "--name", &tag, "--platform", docker, "--workdir", "/trial", &tag, "sleep", "infinity"]);
+    start.env("DOCKER_HOST", &host).args(["run", "--detach", "--name", &tag, "--platform", docker, "--workdir", "/trial", &tag, "sleep", "infinity"]);
     prepared(start)?;
-    let _container = Made { kind: "container", name: &tag };
+    let _container = Made { kind: "container", name: &tag, host: &host };
     ["registry.mts", "registry", "packed", "wheels", "feed", "projects"].into_iter().try_for_each(|folder| {
         let mut copy = Command::new("docker");
-        copy.args(["cp", "--quiet"]).arg(trial.folder.path().join(folder)).arg(format!("{tag}:/trial/{folder}"));
+        copy.env("DOCKER_HOST", &host).args(["cp", "--quiet"]).arg(trial.folder.path().join(folder)).arg(format!("{tag}:/trial/{folder}"));
         prepared(copy).map(drop)
     })?;
-    let place = Place::Container(&tag);
+    let place = Place::Container { name: &tag, host: &host };
     let failures = {
         let _registry = serving(&place)?;
         managed(&place, docker, facts(platform))?

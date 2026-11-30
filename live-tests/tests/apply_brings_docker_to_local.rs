@@ -22,7 +22,7 @@ use zirbana_planner::docker::{Change, Image, Observed, Route, Steps, images, pla
 use zirbana_resolver::resolved;
 use zirbana_types::{AuthConfig, Name, Os, Refusal};
 
-use crate::support::socket;
+use crate::support::endpoint::guested;
 
 const BASE: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
 
@@ -51,7 +51,7 @@ enum Unapplied {
 }
 
 async fn cli(arguments: &[&str]) -> io::Result<String> {
-    let output = Command::new("docker").args(arguments).stderr(Stdio::inherit()).output().await?;
+    let output = Command::new("docker").args(arguments).env("DOCKER_HOST", format!("unix://{}", guested().await?.display())).stderr(Stdio::inherit()).output().await?;
     output.status.exit_ok().map_err(io::Error::other)?;
     String::from_utf8(output.stdout).map_err(io::Error::other)
 }
@@ -114,7 +114,7 @@ fn running(held: &ContainerInspectResponse) -> Option<bool> { held.state.as_ref(
 async fn apply_creates_recreates_updates_and_removes_until_its_plan_is_empty() -> Result<(), Box<dyn Error>> {
     const CASE: &str = "apply";
     const TAG: &str = "busybox:1.37.0-uclibc";
-    let docker = reached(&socket().await?)?;
+    let docker = reached(&guested().await?)?;
     let contained = async |change: Change| Box::pin(changed(&docker, change)).await;
     let unpulled = async || match docker.remove_image(TAG, Some(RemoveImageOptions { force: true, ..RemoveImageOptions::default() }), None).await {
         Ok(_) | Err(bollard::errors::Error::DockerResponseServerError { status_code: 404, message: _ }) => Ok(()),
@@ -195,7 +195,7 @@ async fn apply_creates_recreates_updates_and_removes_until_its_plan_is_empty() -
 #[tokio::test]
 async fn apply_fails_naming_a_started_container_that_is_not_ready_and_leaves_it() -> Result<(), Box<dyn Error>> {
     const CASE: &str = "apply-unready";
-    let (docker, name) = (reached(&socket().await?)?, format!("zirbana.zirbana-trial-{CASE}.local.search"));
+    let (docker, name) = (reached(&guested().await?)?, format!("zirbana.zirbana-trial-{CASE}.local.search"));
     cleared(CASE).await?;
     let document = local(CASE, &format!(r#"{{"id":"container:search","image":"{BASE}","command":["sleep","3600"],"keep":{{"ready":{{"exec":["false"],"within":"3s"}}}}}}"#))?;
     let run = async {
@@ -215,7 +215,7 @@ async fn apply_fails_naming_a_started_container_that_is_not_ready_and_leaves_it(
 
 #[tokio::test]
 async fn pull_that_finds_another_digest_than_the_plans_fails_naming_its_image_and_that_digest() -> Result<(), Box<dyn Error>> {
-    let docker = reached(&socket().await?)?;
+    let docker = reached(&guested().await?)?;
     let moved = format!("sha256:{}", "0".repeat(64)).parse::<Digest>()?;
     let failures = Box::pin(changed(&docker, Change::Pull(Image { name: BASE.to_owned(), digest: moved.clone(), routes: nev![Route::Registry { reference: BASE.to_owned(), signer: None }] })))
         .await
@@ -230,7 +230,7 @@ async fn pull_that_finds_another_digest_than_the_plans_fails_naming_its_image_an
 async fn image_written_with_no_tag_is_pulled_at_latest_alone() -> Result<(), Box<dyn Error>> {
     const CASE: &str = "apply-untagged";
     const REPOSITORY: &str = "hello-world";
-    let docker = reached(&socket().await?)?;
+    let docker = reached(&guested().await?)?;
     let reference = format!("reference={REPOSITORY}");
     let unpulled = async || {
         let images = cli(&["images", "--quiet", "--filter", &reference]).await?;
@@ -259,7 +259,7 @@ async fn image_written_with_no_tag_is_pulled_at_latest_alone() -> Result<(), Box
 #[tokio::test]
 async fn plan_whose_containers_removed_themselves_since_is_carried_out() -> Result<(), Box<dyn Error>> {
     const CASE: &str = "apply-gone";
-    let docker = reached(&socket().await?)?;
+    let docker = reached(&guested().await?)?;
     let contained = async |change: Change| Box::pin(changed(&docker, change)).await;
     cleared(CASE).await?;
     let name = |container: &str| format!("zirbana.zirbana-trial-{CASE}.local.{container}");
@@ -293,7 +293,7 @@ async fn plan_whose_containers_removed_themselves_since_is_carried_out() -> Resu
 #[tokio::test]
 async fn removal_waits_out_a_stop_past_the_clients_timeout() -> Result<(), Box<dyn Error>> {
     const CASE: &str = "apply-slow-stop";
-    let docker = reached(&socket().await?)?.with_timeout(Duration::from_secs(2));
+    let docker = reached(&guested().await?)?.with_timeout(Duration::from_secs(2));
     let contained = async |change: Change| Box::pin(changed(&docker, change)).await;
     cleared(CASE).await?;
     let slow = local(CASE, &format!(r#"{{"id":"container:slow","image":"{BASE}","command":["sleep","60"],"keep":{{"stop":{{"within":"4s"}}}}}}"#))?;

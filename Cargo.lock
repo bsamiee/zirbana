@@ -6573,6 +6573,7 @@ dependencies = [
  "serde_path_to_error",
  "sqlx",
  "strum 0.28.0",
+ "sysinfo",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
