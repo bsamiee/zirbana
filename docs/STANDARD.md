@@ -75,7 +75,6 @@ Checks, rules, and crates particular to this repository.
 - Each rule is a lint level, a `clippy.toml` row, a `deny.toml` row, a check of `cargo xtask check`, or a test
 - Each lint `[workspace.lints]` names is one the newest stable clippy knows, since stable clippy lints the worker under the same table
 - `cargo xtask check` writes each generated file again from its pins, spec patches, and capability matrix, and fails one that differs
-- Generated files are the schema, builders, worker message types, the C# of the C interface (`Native.g.cs`), `_version.py`, `Directory.Build.props`, vendor clients, and lifecycle tables
 - Decoded description is an `insta` snapshot, no written file
 - Same check fails a closure of `document`, `codegen`, or `plan` reaching `tokio`, `hyper`, `reqwest`, `bollard`, `russh`, `kube`, `sqlx`, `redis`, `fs-err`, `tempfile`, `ignore`, `gix`, `sysinfo`, `rustix`, `cargo_metadata`, `aws-*`, `azure_*`, or `google-cloud-*` crates, or `clients` packages, since `deny.toml` wrappers read direct edges alone
 - `.config/mise.toml` pins OpenAPI Generator, its JVM, and `protoc`, and the pnpm workspace pins Redocly CLI, the inputs of `cargo xtask check`
@@ -94,6 +93,38 @@ Checks, rules, and crates particular to this repository.
 - Rasm's `single_reader` exempts a helper in another module whose signature names a type that module declares
 - `single_reader` also exempts a function a `const` table names
 - Second versions of a crate fail `cargo deny`, and each older release a dependency pins is one `skip` row with its reason
+
+[GENERATED]: Outputs `cargo xtask write` writes from one source and `cargo xtask check` fails stale or orphaned, a planned one under its task
+
+| [INDEX] | [OUTPUT]                                               | [SOURCE]                              | [GENERATOR]                    | [TASK] |
+| :-----: | :----------------------------------------------------- | :------------------------------------ | :----------------------------- | :----- |
+|  [01]   | `zirbana.schema.json`                                  | `JsonSchema` derive of `Document`     | `schemars`                     | Landed |
+|  [02]   | `packages/javascript/zirbana/src/generated/**`         | Description decoded from that schema  | `codegen` TypeScript writer    | Landed |
+|  [03]   | `packages/python/zirbana/python/zirbana/_generated/**` | Same description                      | `codegen` Python writer        | Landed |
+|  [04]   | `_version.py` of that folder                           | Workspace version of `Cargo.toml`     | `xtask`                        | Landed |
+|  [05]   | `packages/dotnet/Zirbana.Worker/Native.g.cs`           | Exported functions of `worker-c`      | `csbindgen`                    | F71b   |
+|  [06]   | `packages/dotnet/Directory.Build.props`                | Workspace version of `Cargo.toml`     | `xtask`                        | F71b   |
+|  [07]   | C# builders of `packages/dotnet/Zirbana`               | Same description                      | `codegen` C# writer            | F100a  |
+|  [08]   | Rust builders of `packages/rust/zirbana`               | Same description                      | `codegen` Rust writer          | F100b  |
+|  [09]   | Worker message types of each binding                   | `JsonSchema` derives of the messages  | `codegen`                      | W1     |
+|  [10]   | `crates/clients/<vendor>/**`                           | Pinned spec, its patches, matrix rows | Redocly CLI, OpenAPI Generator | V1     |
+|  [11]   | Lifecycle tables of `crates/integrations/vendors`      | `matrix.toml`                         | `xtask`                        | F111   |
+
+Outputs each with its own command and check:
+
+| [INDEX] | [OUTPUT]                       | [SOURCE]                  | [WRITE]                  | [CHECK]                                          |
+| :-----: | :----------------------------- | :------------------------ | :----------------------- | :----------------------------------------------- |
+|  [01]   | `Cargo.lock`                   | Workspace manifests       | `cargo update`           | `cargo fetch --locked`                           |
+|  [02]   | `pnpm-lock.yaml`               | `package.json` files      | `pnpm install`           | `pnpm install --frozen-lockfile`                 |
+|  [03]   | `uv.lock`                      | `pyproject.toml` files    | `uv lock`                | `uv sync --locked`                               |
+|  [04]   | `bases_build_an_app` lockfiles | Fixture manifests         | Same command per fixture | Base build, locked or frozen                     |
+|  [05]   | `tests/src/snapshots/*.snap`   | Engine text, app files    | `cargo insta review`     | `cargo insta test --check --unreferenced reject` |
+|  [06]   | Member image pins              | Tags per registry         | `cargo xtask bump`       | None, reads no registry                          |
+|  [07]   | Vendor sizes, regions, names   | Vendor API                | `vendors`' `bump` (X2)   | None, reads no vendor                            |
+|  [08]   | Action pins                    | Commit of each action tag | `vendors`' `bump` (X2)   | None, reads no code host                         |
+
+- `.gitattributes` marks each tracked output `linguist-generated`, so `git ls-files -- ':(attr:linguist-generated)'` lists them
+- Build outputs (`target`, `dist`, `*.tsbuildinfo`) stay ignored and outside the register
 
 [REFUSED_FORMS]: Forms the lints refuse, each with the form that passes
 - `.ok()`, `.is_ok()`, `.is_err()`, `Err(_)`, or `matches!(x, Ok(_))` over a parse or decode result -> a match naming the error's type, as `Err(AddrParseError { .. })`
