@@ -36,8 +36,8 @@ use tokio::net::UnixStream;
 use tokio_util::either::Either;
 use validated::Validated;
 use zirbana_document::{ImageBuild, Os, SOURCE_DATE_EPOCH, Upload};
+use zirbana_plan::folder::EngineHome;
 use zirbana_planner::docker::{Change, Daemon, Gateway, Image, Observed, Project, Route, Signer, Wanted, carries, endpoint, network};
-use zirbana_planner::folder::Home;
 
 use self::probe::ready;
 use self::solve::solved;
@@ -77,7 +77,7 @@ pub fn reached(socket: &Path) -> Result<Docker, DriverError> { transported(Reach
 
 pub fn dialed(machine: &Machine) -> Result<Docker, DriverError> { transported(Reach::Machine(machine.clone())) }
 
-pub async fn local(os: Os, home: Home<'_>) -> Result<Option<Docker>, DriverError> {
+pub async fn local(os: Os, home: EngineHome<'_>) -> Result<Option<Docker>, DriverError> {
     let socket = Arc::<Path>::from(endpoint(os, home));
     let reach = match os {
         Os::Macos => Reach::Guest(Arc::clone(&socket)),

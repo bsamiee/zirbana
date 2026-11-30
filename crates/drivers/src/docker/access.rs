@@ -6,8 +6,8 @@ use std::{env, process};
 use rustix::process::{Gid, getegid, getgroups, getuid};
 use tokio::net::UnixStream;
 use tokio::process::Command;
+use zirbana_plan::folder::{EngineHome, Own, kept};
 use zirbana_planner::docker::access::{SCRIPT, SCRIPT_SHA256, installing, login, regrouped};
-use zirbana_planner::folder::{Home, Own, kept};
 use zirbana_store::client;
 
 use crate::fetch::{Packed, installed};
@@ -35,7 +35,7 @@ pub async fn accessed(home: &Path, socket: &Path) -> Result<Option<process::Comm
     };
     let first = UnixStream::connect(socket).await;
     let connected = if first.as_ref().is_err_and(|absent| absent.kind() == ErrorKind::NotFound) && !unit().await? {
-        let (script, account) = (kept(Home::User(home), Own::Install), user().await?);
+        let (script, account) = (kept(EngineHome::User(home), Own::Install), user().await?);
         installed(&client()?, SCRIPT, SCRIPT_SHA256, Packed::File { program: script.clone() }).await?;
         for step in installing(&script, &account, io::stdin().is_terminal()) {
             let (program, words) = step.split_first();

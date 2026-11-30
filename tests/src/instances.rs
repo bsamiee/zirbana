@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use nonempty_collections::{NEVec, nebts};
 use rstest::rstest;
 use zirbana_document::{By, Category, Field, Form, Id, Kind, Member, Move, Name, Owner, Refusal, Subject};
-use zirbana_resolver::{Hosting, Instance, Placed, Placement, placed};
+use zirbana_plan::{Hosting, Instance, Placed, Placement, placed};
 
 use crate::document::{assert_refusals, checked, thing};
 

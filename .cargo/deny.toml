@@ -51,10 +51,10 @@ std-replacements              = {}
 deny                          = [
     # --- [DIRECTIONS]
     { crate = "zirbana-types", wrappers = ["zirbana-cli", "zirbana-drivers", "zirbana-planner", "zirbana-tests", "zirbana-live-tests"] },
-    { crate = "zirbana-catalog", wrappers = ["zirbana-drivers", "zirbana-planner", "zirbana-resolver", "zirbana-tests", "zirbana-live-tests"] },
+    { crate = "zirbana-catalog", wrappers = ["zirbana-drivers", "zirbana-tests", "zirbana-live-tests"] },
     { crate = "zirbana-providers", wrappers = ["zirbana-store"] },
-    { crate = "zirbana-document", wrappers = ["zirbana-cli", "zirbana-catalog", "zirbana-codegen", "zirbana-drivers", "zirbana-executor", "zirbana-planner", "zirbana-resolver", "zirbana-store", "zirbana-types", "zirbana-tests", "zirbana-live-tests", "xtask"] },
-    { crate = "zirbana-resolver", wrappers = ["zirbana-cli", "zirbana-planner", "zirbana-tests", "zirbana-live-tests"] },
+    { crate = "zirbana-document", wrappers = ["zirbana-cli", "zirbana-catalog", "zirbana-codegen", "zirbana-drivers", "zirbana-executor", "zirbana-plan", "zirbana-planner", "zirbana-store", "zirbana-types", "zirbana-tests", "zirbana-live-tests", "xtask"] },
+    { crate = "zirbana-plan", wrappers = ["zirbana-cli", "zirbana-drivers", "zirbana-planner", "zirbana-store", "zirbana-tests", "zirbana-live-tests"] },
     { crate = "zirbana-planner", wrappers = ["zirbana-cli", "zirbana-drivers", "zirbana-executor", "zirbana-tests", "zirbana-live-tests"] },
     { crate = "zirbana-executor", wrappers = ["zirbana-cli", "zirbana-tests", "zirbana-live-tests"] },
     { crate = "zirbana-store", wrappers = ["zirbana-cli", "zirbana-drivers", "zirbana-tests", "zirbana-live-tests"] },

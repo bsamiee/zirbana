@@ -7,15 +7,14 @@ use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize as _;
 use serde::de::value::{self, StrDeserializer};
 use zirbana_document::{Duration, LifetimeDiscriminants, Logs, Os, Refusal, Renew, Size};
+use zirbana_plan::HOUSEKEEPING_MINUTES;
+use zirbana_plan::folder::{EngineHome, OWN, Own, SESSION, kept};
 
 use crate::docker::deadline::{Record, due};
 use crate::docker::{HELPER, Label, labelled};
-use crate::folder::{Home, Own, SESSION, kept};
-use crate::supervisor::{Kind, OWN, folder, parsed};
+use crate::supervisor::{Kind, folder, parsed};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
-
-pub(crate) const MINUTES: u8 = 15;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -90,7 +89,7 @@ pub fn renewing(containers: &[ContainerSummary]) -> impl Iterator<Item = (&Conta
 pub fn swept(observed: &Observed, now: Timestamp) -> Sweep {
     let Observed { containers, networks, volumes, deadlines, answered } = observed;
     let dead = |labels| labelled(labels, Label::Session).is_some() && labelled(labels, Label::Engine).is_some_and(|engine| !answered.contains(engine));
-    let previous = now.as_second().saturating_sub(SignedDuration::from_mins(MINUTES.into()).as_secs());
+    let previous = now.as_second().saturating_sub(SignedDuration::from_mins(HOUSEKEEPING_MINUTES.into()).as_secs());
     let judged = containers.iter().filter_map(|container| {
         let (id, labels) = (container.id.as_deref()?, container.labels.as_ref());
         let expiring = matches!(ending(labels), Some(LifetimeDiscriminants::Expiring));
@@ -130,7 +129,7 @@ fn ending(labels: Option<&HashMap<String, String>>) -> Option<LifetimeDiscrimina
 // --- [TRIM]
 
 #[must_use]
-pub fn trimmed(os: Os, home: Home<'_>, held: &Held, now: Timestamp) -> Trim {
+pub fn trimmed(os: Os, home: EngineHome<'_>, held: &Held, now: Timestamp) -> Trim {
     fn daemon(file: &str) -> Option<(&str, bool)> {
         let (name, copy) = file.rsplit_once(".log")?;
         let rotated = match copy.strip_prefix('.').map(|digits| (digits.as_bytes().first().copied(), digits.parse::<u32>())) {
@@ -150,7 +149,7 @@ pub fn trimmed(os: Os, home: Home<'_>, held: &Held, now: Timestamp) -> Trim {
         (*limit, *files) = (limit.or(filed.limit), files.or(filed.files));
         carried
     });
-    let previous = now.as_second().saturating_sub(SignedDuration::from_mins(MINUTES.into()).as_secs());
+    let previous = now.as_second().saturating_sub(SignedDuration::from_mins(HOUSEKEEPING_MINUTES.into()).as_secs());
     let ended = |entries: &BTreeMap<String, Entry>| {
         let gone = entries.iter().filter(|(_, entry)| match entry {
             Entry::Standing => false,

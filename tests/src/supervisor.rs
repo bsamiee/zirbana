@@ -8,10 +8,10 @@ use std::path::{Path, PathBuf};
 use nonempty_collections::NEVec;
 use rstest::rstest;
 use zirbana_document::{By, CommandLine, Daemon, Document, DocumentError, Duration, Field, Kind, Name, Os, Probe, Program, Ready, Refusal, Rule, Scope, Subject, Supervisor};
-use zirbana_planner::PlanError;
-use zirbana_planner::folder::Home;
+use zirbana_plan::folder::EngineHome;
+use zirbana_plan::{Keep, Resources, resolved};
+use zirbana_planner::PlannerError;
 use zirbana_planner::supervisor::{Act, Change, File, Observed, Shown, Status, disabled, files, labels, located, planned, prefixed, shown, timer};
-use zirbana_resolver::{Keep, Resources, resolved};
 
 use crate::document::decode;
 
@@ -45,9 +45,9 @@ enum Failure {
     #[error("a case meant to resolve is refused, first {}", .0.first())]
     Resolved(NEVec<Refusal>),
     #[error(transparent)]
-    Plan(#[from] PlanError),
+    Plan(#[from] PlannerError),
     #[error("a case meant to plan fails, first {}", .0.first())]
-    Planned(NEVec<PlanError>),
+    Planned(NEVec<PlannerError>),
     #[error("a case resolves {0} daemons, where it states another count")]
     Daemons(usize),
 }
@@ -118,7 +118,7 @@ fn found(programs: &[(Scope, &str, &str)]) -> BTreeMap<(Scope, String), PathBuf>
 #[case::unit_exited_two(Os::Linux, 0, "MainPID=0\nExecMainCode=1\nExecMainStatus=2\n", Status::Exited { code: 2 })]
 #[case::unit_dumped_by_abort_in_another_order(Os::Linux, 0, "ExecMainStatus=6\nNeedDaemonReload=no\nExecMainCode=3\nMainPID=0\n", Status::Signalled { signal: const { NonZero::new(6).unwrap() } })]
 #[case::unit_never_loaded(Os::Linux, 0, "MainPID=0\nExecMainCode=0\nExecMainStatus=0\n", Status::Unloaded)]
-fn supervisor_answer_reads_as_the_status_of_its_job(#[case] os: Os, #[case] exit: u32, #[case] output: &str, #[case] want: Status) -> Result<(), PlanError> {
+fn supervisor_answer_reads_as_the_status_of_its_job(#[case] os: Os, #[case] exit: u32, #[case] output: &str, #[case] want: Status) -> Result<(), PlannerError> {
     assert_eq!(shown(os, SYNC, exit, output)?.status, want, "{os:?}, exit {exit}, output: {output}");
     Ok(())
 }
@@ -131,7 +131,7 @@ fn supervisor_answer_reads_as_the_status_of_its_job(#[case] os: Os, #[case] exit
 fn unreadable_answer_fails_naming_its_supervisor_label_exit_and_output(#[case] os: Os, #[case] exit: u32, #[case] output: &str, #[case] by: Supervisor) {
     assert_matches!(
         shown(os, SYNC, exit, output),
-        Err(PlanError::Status { supervisor, label, exit: ended, output: printed }) if supervisor == by && label == SYNC && ended == exit && printed == output,
+        Err(PlannerError::Status { supervisor, label, exit: ended, output: printed }) if supervisor == by && label == SYNC && ended == exit && printed == output,
         "{by}, exit {exit}, output: {output}"
     );
 }
@@ -376,7 +376,7 @@ fn each_user_daemon_past_its_manager_s_open_files_limit_is_refused() -> Result<(
     let want = [refused("net")?, refused("sync")?];
     let observed = Observed { nofile: Some(524_288), ..Observed::default() };
     let got = planned(Os::Linux, &prefix()?, home(Os::Linux), &daemons(&document, Os::Linux)?, &observed, &Subject::Local).map_err(Vec::from);
-    assert_matches!(got.as_ref().map_err(Vec::as_slice), Err([PlanError::Refused(refusals)]) if refusals.iter().eq(&want), "a user manager whose hard limit is 524288 open files");
+    assert_matches!(got.as_ref().map_err(Vec::as_slice), Err([PlannerError::Plan(zirbana_plan::PlanError::Refused(refusals))]) if refusals.iter().eq(&want), "a user manager whose hard limit is 524288 open files");
     Ok(())
 }
 
@@ -388,7 +388,7 @@ fn cwd_under_a_folder_tcc_guards_is_refused_on_a_mac(#[case] cwd: &str) -> Resul
     let daemon = sole(&sync(&format!(r#","cwd":"{cwd}""#))?, Os::Macos)?;
     let got = planned(Os::Macos, &prefix()?, home(Os::Macos), &[daemon], &Observed::default(), &Subject::Local).map_err(Vec::from);
     let want = Refusal::Value { rule: Rule::WorkingDirectory, found: cwd.to_owned() };
-    assert_matches!(got.as_ref().map_err(Vec::as_slice), Err([PlanError::Refused(refusals)]) if refusals.iter().eq([&want]), "`cwd: '{cwd}'` under home `/Users/dev`");
+    assert_matches!(got.as_ref().map_err(Vec::as_slice), Err([PlannerError::Plan(zirbana_plan::PlanError::Refused(refusals))]) if refusals.iter().eq([&want]), "`cwd: '{cwd}'` under home `/Users/dev`");
     Ok(())
 }
 
@@ -410,7 +410,7 @@ fn cwd_outside_the_folders_tcc_guards_on_a_mac_is_planned(#[case] os: Os, #[case
 fn home_of_no_utf_8_fails_naming_its_path(#[values(Os::Macos, Os::Linux)] os: Os) -> Result<(), Failure> {
     let unread = Path::new(OsStr::from_bytes(b"/home/\xFF"));
     let daemon = sole(&sync("")?, os)?;
-    assert_matches!(files(os, &prefix()?, &daemon, unread), Err(PlanError::Path { path }) if path.starts_with(unread), "{os:?}: the daemon's files");
-    assert_matches!(timer(os, Home::User(unread)), Err(PlanError::Path { path }) if path.starts_with(unread), "{os:?}: the timer's files");
+    assert_matches!(files(os, &prefix()?, &daemon, unread), Err(PlannerError::Path { path }) if path.starts_with(unread), "{os:?}: the daemon's files");
+    assert_matches!(timer(os, EngineHome::User(unread)), Err(PlannerError::Path { path }) if path.starts_with(unread), "{os:?}: the timer's files");
     Ok(())
 }

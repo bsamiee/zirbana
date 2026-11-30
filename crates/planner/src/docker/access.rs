@@ -8,7 +8,7 @@ use nonempty_collections::{NEVec, nev};
 use semver::Version;
 use zirbana_document::UserName;
 
-use crate::PlanError;
+use crate::PlannerError;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -48,15 +48,15 @@ pub fn installing(script: &Path, user: &Account, terminal: bool) -> NEVec<NEVec<
     if user.uid == 0 { nev![install] } else { nev![escalated(install), escalated(join)] }
 }
 
-pub fn regrouped(groups: &str, user: &Account, held: &[u32], path: Option<&OsStr>, invocation: impl IntoIterator<Item: AsRef<OsStr>>) -> Result<Command, PlanError> {
+pub fn regrouped(groups: &str, user: &Account, held: &[u32], path: Option<&OsStr>, invocation: impl IntoIterator<Item: AsRef<OsStr>>) -> Result<Command, PlannerError> {
     const RERUN: &str = "ZIRBANA_RERUN";
     let listed = groups.lines().find_map(|line| match line.split(':').next_chunk().ok()? {
         [GROUP, _, id, members] if members.split(',').any(|member| member == user.name.as_ref()) => Some(id.parse::<u32>()),
         [_, _, _, _] => None,
     });
     match listed.transpose()? {
-        None => Err(PlanError::Unlisted { user: user.name.as_ref().to_owned() }),
-        Some(id) if held.contains(&id) => Err(PlanError::Grouped),
+        None => Err(PlannerError::Unlisted { user: user.name.as_ref().to_owned() }),
+        Some(id) if held.contains(&id) => Err(PlannerError::Grouped),
         Some(_) => {
             let words = invocation.into_iter().collect::<Vec<_>>();
             let searched = match path {

@@ -16,7 +16,7 @@ use tokio::time::{self, Instant};
 use zirbana_document::{Category, Generated, Member, Name, Refusal, ServiceMode, form};
 use zirbana_drivers::DriverError;
 use zirbana_drivers::docker::{Docker, changed, daemon, reached};
-use zirbana_planner::PlanError;
+use zirbana_planner::PlannerError;
 use zirbana_planner::docker::{Change, image};
 use zirbana_worker::{
     Answer, Channel, Code, Disposition, Envelope, Home, Lease, Open, Opened, Outcome, Poll, PositiveDuration, Reason, Send, Sender, Stop, Swept, Worker, WorkerError, append, install, lift, reopen,
@@ -35,7 +35,7 @@ enum Failed {
     #[error(transparent)]
     Driver(#[from] DriverError),
     #[error(transparent)]
-    Plan(#[from] PlanError),
+    Plan(#[from] PlannerError),
     #[error(transparent)]
     Refusal(#[from] Refusal),
     #[error(transparent)]

@@ -5,7 +5,7 @@ use bollard_stubs::models::{ContainerStatsResponse, ContainerSummary};
 use jiff::Timestamp;
 use zirbana_document::Duration;
 
-use crate::PlanError;
+use crate::PlannerError;
 use crate::docker::{Label, labelled};
 
 // --- [MODELS] --------------------------------------------------------------------------
@@ -27,13 +27,13 @@ where S: BuildHasher {
     }
 }
 
-pub fn timed<S>(labels: Option<&HashMap<String, String, S>>) -> Result<Option<Duration>, PlanError>
+pub fn timed<S>(labels: Option<&HashMap<String, String, S>>) -> Result<Option<Duration>, PlannerError>
 where S: BuildHasher {
     let time = labelled(labels, Label::Time).map(str::parse::<Duration>);
-    time.transpose().map_err(|refusal| PlanError::Time(Box::new(refusal)))
+    time.transpose().map_err(|refusal| PlannerError::Time(Box::new(refusal)))
 }
 
-pub fn renewal(record: Option<&Record>, container: &ContainerSummary, stats: &ContainerStatsResponse, now: Timestamp) -> Result<Option<Record>, PlanError> {
+pub fn renewal(record: Option<&Record>, container: &ContainerSummary, stats: &ContainerStatsResponse, now: Timestamp) -> Result<Option<Record>, PlannerError> {
     const TRAFFIC: u64 = 16 * bytesize::KIB;
     const SHARE: i32 = 20;
     let labels = container.labels.as_ref();

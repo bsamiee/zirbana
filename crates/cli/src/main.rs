@@ -12,7 +12,7 @@ use sysexits::ExitCode;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::{Directive, LevelFilter};
 use zirbana_document::{Kind, Name, Ready, reserved};
-use zirbana_store::Unit;
+use zirbana_plan::StateUnit;
 
 use crate::commands::plan::{Target, targeted};
 use crate::commands::session::Session;
@@ -81,7 +81,7 @@ enum Command {
     #[command(about = "Removes a crashed run's lock on a unit of the backend's stored state, printing its holder", long_about = None)]
     Unlock {
         #[arg(help = "The unit: `account`, `machine/<name>`, `environment/<name>`, or `app/<name>`", long_help = None)]
-        unit: Unit,
+        unit: StateUnit,
         #[command(flatten)]
         host: Host,
     },

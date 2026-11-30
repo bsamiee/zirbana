@@ -13,11 +13,11 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use zirbana_document::{Daemon, Name, Os, Scope, Subject};
 use zirbana_drivers::supervisor::{self, On, changed, contents, digested, observed, placed, shown, tidied, timed};
-use zirbana_planner::folder::{Home, Own, kept};
+use zirbana_plan::Keep;
+use zirbana_plan::folder::{EngineHome, Own, kept};
 use zirbana_planner::plan::installed;
 use zirbana_planner::supervisor::{Act, Change, File, Status, files, planned, prefixed, tend, timer};
 use zirbana_planner::tend::{Trim, trimmed};
-use zirbana_resolver::Keep;
 
 use crate::support::endpoint::guested;
 use crate::support::{awaited, daemon, daemons, musl, settled, succeeded};
@@ -231,7 +231,7 @@ fn inside_a_unit_whose_scope_changes_leaves_its_old_manager_and_loads_under_the_
 #[test]
 #[ignore = "It loads units under the systemd of the computer that runs it, a container of `the_driver_carries_out_each_change_of_a_user_and_a_system_unit`"]
 fn inside_the_tend_timer_is_enabled_and_started_reloaded_and_disabled_never_its_service() -> io::Result<()> {
-    let (name, files) = (tend(Home::User(Path::new(HOME))), timer(Os::Linux, Home::User(Path::new(HOME))).map_err(io::Error::other)?);
+    let (name, files) = (tend(EngineHome::User(Path::new(HOME))), timer(Os::Linux, EngineHome::User(Path::new(HOME))).map_err(io::Error::other)?);
     let (unit, service) = (format!("{name}.timer"), format!("{name}.service"));
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
         let states = async || io::Result::Ok([state(Scope::User, "is-enabled", &unit).await?, state(Scope::User, "is-active", &unit).await?, state(Scope::User, "is-active", &service).await?]);
@@ -252,8 +252,8 @@ fn inside_the_tend_timer_is_enabled_and_started_reloaded_and_disabled_never_its_
 fn inside_the_tend_timer_runs_its_copy_and_once_its_engine_folder_is_gone_removes_itself_at_its_next_start() -> io::Result<()> {
     const VERSION: &str = env!("CARGO_PKG_VERSION");
     let home = Path::new(HOME);
-    let (name, files) = (tend(Home::User(home)), timer(Os::Linux, Home::User(home)).map_err(io::Error::other)?);
-    let (unit, service, copy, said) = (format!("{name}.timer"), format!("{name}.service"), kept(Home::User(home), Own::Engine { version: VERSION }), home.join("zirbana-trial-said"));
+    let (name, files) = (tend(EngineHome::User(home)), timer(Os::Linux, EngineHome::User(home)).map_err(io::Error::other)?);
+    let (unit, service, copy, said) = (format!("{name}.timer"), format!("{name}.service"), kept(EngineHome::User(home), Own::Engine { version: VERSION }), home.join("zirbana-trial-said"));
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
         fs_err::tokio::create_dir_all(copy.parent().ok_or(io::ErrorKind::NotFound)?).await?;
         fs_err::tokio::write(&copy, format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\n", said.display())).await?;
@@ -261,13 +261,13 @@ fn inside_the_tend_timer_runs_its_copy_and_once_its_engine_folder_is_gone_remove
         changed(On::Here(Os::Linux), home, &change(&name, Scope::User, Act::Load(files.clone()))).await.map_err(io::Error::other)?;
         succeeded(ran(false, &systemctl(Scope::User, &["start", &service])).await?)?;
         let printed = fs_err::tokio::read_to_string(&said).await?;
-        fs_err::tokio::remove_dir_all(kept(Home::User(home), Own::Folder)).await?;
+        fs_err::tokio::remove_dir_all(kept(EngineHome::User(home), Own::Folder)).await?;
         let started = ran(false, &systemctl(Scope::User, &["start", &service])).await?;
         let link = home.join(".config/systemd/user/timers.target.wants").join(&unit);
         let exist = iter::chain(files.keys(), [&link]).map(fs_err::exists).collect::<io::Result<Vec<_>>>()?;
         let loaded = text(succeeded(ran(false, &systemctl(Scope::User, &["show", "--property=LoadState", "--value", &unit])).await?)?.stdout)?;
         let states = [loaded, state(Scope::User, "is-active", &unit).await?, state(Scope::User, "is-active", &service).await?];
-        let folder = fs_err::tokio::try_exists(kept(Home::User(home), Own::Folder)).await?;
+        let folder = fs_err::tokio::try_exists(kept(EngineHome::User(home), Own::Folder)).await?;
         fs_err::tokio::remove_file(&said).await?;
         assert_eq!(printed, format!("tend\n--home\n{HOME}\n"), "with its copy present the timer's service runs it as `tend --home <home>`");
         assert_eq!(
@@ -285,29 +285,30 @@ fn inside_the_tend_timer_runs_its_copy_and_once_its_engine_folder_is_gone_remove
 fn inside_the_install_writes_the_copy_then_loads_the_timer_and_a_second_plan_changes_nothing() -> io::Result<()> {
     const VERSION: &str = env!("CARGO_PKG_VERSION");
     let (engine, home) = (env::current_exe()?, Path::new(HOME));
-    let copy = kept(Home::User(home), Own::Engine { version: VERSION });
-    let files = timer(Os::Linux, Home::User(home)).map_err(io::Error::other)?;
+    let copy = kept(EngineHome::User(home), Own::Engine { version: VERSION });
+    let files = timer(Os::Linux, EngineHome::User(home)).map_err(io::Error::other)?;
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
         let install = async || {
             let held = contents(On::Here(Os::Linux), files.keys().map(PathBuf::as_path)).await.map_err(io::Error::other)?;
             io::Result::Ok(installed(
-                Home::User(home),
+                EngineHome::User(home),
                 !same(&engine, &copy).await?,
                 files.clone(),
                 &held,
-                timed(On::Here(Os::Linux), Scope::User, &tend(Home::User(home))).await.map_err(io::Error::other)?,
+                timed(On::Here(Os::Linux), Scope::User, &tend(EngineHome::User(home))).await.map_err(io::Error::other)?,
             ))
         };
         let first = install().await?;
-        assert_eq!((first.differs, &first.timer), (true, &change(&tend(Home::User(home)), Scope::User, Act::Load(files.clone()))), "a first plan writes the copy and loads the timer");
+        assert_eq!((first.differs, &first.timer), (true, &change(&tend(EngineHome::User(home)), Scope::User, Act::Load(files.clone()))), "a first plan writes the copy and loads the timer");
         placed(On::Here(Os::Linux), Scope::User, &(copy.clone(), engine.clone())).await.map_err(io::Error::other)?;
         changed(On::Here(Os::Linux), home, &first.timer).await.map_err(io::Error::other)?;
         let mode = fs_err::tokio::metadata(&copy).await?.permissions().mode() & 0o777;
-        let states = [state(Scope::User, "is-enabled", &format!("{}.timer", tend(Home::User(home)))).await?, state(Scope::User, "is-active", &format!("{}.timer", tend(Home::User(home)))).await?];
+        let states =
+            [state(Scope::User, "is-enabled", &format!("{}.timer", tend(EngineHome::User(home)))).await?, state(Scope::User, "is-active", &format!("{}.timer", tend(EngineHome::User(home)))).await?];
         assert_eq!((same(&engine, &copy).await?, mode, states), (true, 0o755, ["enabled", "active"].map(str::to_owned)), "the copy holds the engine, and its timer runs");
         let second = install().await?;
-        assert_eq!((second.differs, &second.timer), (false, &change(&tend(Home::User(home)), Scope::User, Act::Unchanged)), "a second plan changes nothing");
-        changed(On::Here(Os::Linux), home, &change(&tend(Home::User(home)), Scope::User, removed(&files))).await.map_err(io::Error::other)?;
+        assert_eq!((second.differs, &second.timer), (false, &change(&tend(EngineHome::User(home)), Scope::User, Act::Unchanged)), "a second plan changes nothing");
+        changed(On::Here(Os::Linux), home, &change(&tend(EngineHome::User(home)), Scope::User, removed(&files))).await.map_err(io::Error::other)?;
         fs_err::tokio::remove_dir_all(copy.parent().ok_or(io::ErrorKind::NotFound)?).await
     })
 }
@@ -318,7 +319,7 @@ fn inside_a_log_a_sweep_rotates_as_its_daemon_writes_keeps_each_line_once_in_ord
     const BACKEND: &str = "zirbana-trial-rotate";
     const NAME: &str = "zirbana.zirbana-trial-rotate.local.writer";
     let rows = json!([{ "id": "daemon:writer", "command": ["/bin/sh", "-c", "i=0; while :; do i=$((i+1)); echo $i; sleep 0.02; done"], "logs": { "maxSize": "1KiB" } }]);
-    let log = kept(Home::User(Path::new(HOME)), Own::Log { name: NAME });
+    let log = kept(EngineHome::User(Path::new(HOME)), Own::Log { name: NAME });
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
         applied(BACKEND, &rows).await?;
         for _ in 0..300 {
@@ -331,9 +332,9 @@ fn inside_a_log_a_sweep_rotates_as_its_daemon_writes_keeps_each_line_once_in_ord
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        let trim = trimmed(Os::Linux, Home::User(Path::new(HOME)), &supervisor::held(Os::Linux, Home::User(Path::new(HOME))).await.map_err(io::Error::other)?, Timestamp::now());
+        let trim = trimmed(Os::Linux, EngineHome::User(Path::new(HOME)), &supervisor::held(Os::Linux, EngineHome::User(Path::new(HOME))).await.map_err(io::Error::other)?, Timestamp::now());
         assert_eq!(trim, Trim { rotated: BTreeMap::from([(NAME.to_owned(), 4)]), ..Trim::default() }, "the unit's limit rotates its log past 1 KiB");
-        tidied(Home::User(Path::new(HOME)), trim, NonZero::<usize>::MIN).await.map_err(|failed| io::Error::other(format!("{failed:?}")))?;
+        tidied(EngineHome::User(Path::new(HOME)), trim, NonZero::<usize>::MIN).await.map_err(|failed| io::Error::other(format!("{failed:?}")))?;
         tokio::time::sleep(Duration::from_millis(500)).await;
         applied(BACKEND, &json!([])).await?;
         let written = [fs_err::tokio::read_to_string(log.with_added_extension("1")).await?, fs_err::tokio::read_to_string(&log).await?];
@@ -379,7 +380,7 @@ async fn inside_each_argument_reaches_its_program_as_written_from_a_path_holding
     let command = [[PROGRAM, "[%s]"].as_slice(), &ARGUMENTS].concat();
     applied(BACKEND, &json!([{ "id": "daemon:escapes", "command": command, "keep": { "restart": "never" } }])).await?;
     let ended = settled(Os::Linux, Scope::User, NAME, |status| matches!(status, Status::Exited { code: _ })).await?;
-    let log = kept(Home::User(Path::new(HOME)), Own::Log { name: NAME });
+    let log = kept(EngineHome::User(Path::new(HOME)), Own::Log { name: NAME });
     let printed = fs_err::tokio::read_to_string(&log).await?;
     applied(BACKEND, &json!([])).await?;
     fs_err::tokio::remove_file(&log).await?;

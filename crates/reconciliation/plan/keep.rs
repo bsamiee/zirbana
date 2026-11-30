@@ -4,7 +4,12 @@ use core::{iter, time};
 use zirbana_document::Supervisor::{Docker, Launchd, Systemd};
 use zirbana_document::{Attempts, By, Container, Daemon, Field, Http, Lifetime, Limits, Os, Probe, Ready, Refusal, Restart, Scope, Signal, Start, Subject, Supervisor, Thing};
 
-use crate::{Keep, split};
+use crate::Keep;
+use crate::resolution::split;
+
+// --- [CONSTANTS] -----------------------------------------------------------------------
+
+pub const HOUSEKEEPING_MINUTES: u8 = 15;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

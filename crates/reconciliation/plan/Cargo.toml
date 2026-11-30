@@ -1,0 +1,27 @@
+[package]
+name = "zirbana-plan"
+version.workspace = true
+edition.workspace = true
+description = "Resolution, placement, connection values, the engine's folder layout, and state units; pure"
+publish = false
+
+[lib]
+path    = "lib.rs"
+test    = false # Every test reads the crate from `tests` as a consumer does, so the library's own harness would build no test
+doctest = false # No doc comment holds an example to run
+bench   = false # No benchmark exists, so no harness builds
+
+[dependencies]
+derive_more = { workspace = true, features = ["display"] }
+hex.workspace = true
+hmac-sha256.workspace = true
+itertools.workspace = true
+nonempty-collections.workspace = true
+secrecy.workspace = true
+serde_jcs.workspace = true
+thiserror.workspace = true
+url.workspace = true
+zirbana-document.workspace = true
+
+[lints]
+workspace = true

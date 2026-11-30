@@ -19,10 +19,10 @@ use zirbana_drivers::machine::{converged, read};
 use zirbana_drivers::ssh::{Machine, connected, succeeded};
 use zirbana_drivers::supervisor::{On, changed, contents, digested, found, observed, placed, shown, timed};
 use zirbana_drivers::{At, DriverError};
-use zirbana_planner::PlanError;
+use zirbana_plan::folder::{EngineHome, Own, Subfolder, kept};
+use zirbana_planner::PlannerError;
 use zirbana_planner::docker::access::RELEASE;
 use zirbana_planner::docker::guest::file;
-use zirbana_planner::folder::{Home, Own, Subfolder, kept};
 use zirbana_planner::machine::{Docker, Held, Login, Step, baseline, held};
 use zirbana_planner::plan::{Install, installed};
 use zirbana_planner::supervisor::{Act, Change, Status, folder, located, planned, prefixed, tend, timer};
@@ -58,23 +58,23 @@ enum Untried {
     #[error("refused: {0:?}")]
     Refused(NEVec<Refusal>),
     #[error(transparent)]
-    Plan(Box<PlanError>),
+    Plan(Box<PlannerError>),
     #[error("planning failed: {0:?}")]
-    Planned(NEVec<PlanError>),
+    Planned(NEVec<PlannerError>),
     #[error(transparent)]
     Io(#[from] io::Error),
 }
 
-impl From<PlanError> for Untried {
-    fn from(value: PlanError) -> Self { Self::Plan(Box::new(value)) }
+impl From<PlannerError> for Untried {
+    fn from(value: PlannerError) -> Self { Self::Plan(Box::new(value)) }
 }
 
 impl From<NEVec<DriverError>> for Untried {
     fn from(value: NEVec<DriverError>) -> Self { Self::Drivers(value) }
 }
 
-impl From<NEVec<PlanError>> for Untried {
-    fn from(value: NEVec<PlanError>) -> Self { Self::Planned(value) }
+impl From<NEVec<PlannerError>> for Untried {
+    fn from(value: NEVec<PlannerError>) -> Self { Self::Planned(value) }
 }
 
 async fn reading(machine: &Machine) -> Result<Held, Untried> { Ok(held(&read(machine).await?)) }
@@ -87,12 +87,12 @@ async fn installed_and_edited(machine: &Machine, engine: &Path) -> Result<(), Un
         target_os = "macos" => Os::Macos,
         _ => Os::Linux,
     });
-    let (name, wanted) = (tend(Home::System), timer(Os::Linux, Home::System)?);
-    let copy = kept(Home::System, Own::Engine { version: VERSION });
+    let (name, wanted) = (tend(EngineHome::System), timer(Os::Linux, EngineHome::System)?);
+    let copy = kept(EngineHome::System, Own::Engine { version: VERSION });
     let install = async || -> Result<Install, Untried> {
         let differs = digested(here, engine).await? != digested(on, &copy).await?;
         let held = contents(on, wanted.keys().map(PathBuf::as_path)).await?;
-        Ok(installed(Home::System, differs, wanted.clone(), &held, timed(on, Scope::System, &name).await?))
+        Ok(installed(EngineHome::System, differs, wanted.clone(), &held, timed(on, Scope::System, &name).await?))
     };
     let installing = async |planned: &Install| -> Result<(), Untried> {
         if planned.differs {
@@ -108,7 +108,7 @@ async fn installed_and_edited(machine: &Machine, engine: &Path) -> Result<(), Un
     assert_eq!(states, ["enabled", "active"], "the timer is enabled and started");
     assert_eq!(install().await?, Install { version: VERSION.to_owned(), differs: false, timer: change(&name, Act::Unchanged) }, "a second plan changes nothing");
 
-    let service = folder(Os::Linux, Home::System).join(format!("{name}.service"));
+    let service = folder(Os::Linux, EngineHome::System).join(format!("{name}.service"));
     printed(machine, &format!("sudo -n sed -i 's/^Nice=1$/Nice=5/' {}", service.display())).await?;
     assert_eq!(install().await?.timer, change(&name, Act::Reload { files: wanted.clone(), within: STOP }), "a hand edit of the timer's unit is seen by the next plan");
     installing(&install().await?).await?;
@@ -124,8 +124,8 @@ struct Stand(TempDir);
 impl Stand {
     fn limactl<I>(&self, arguments: I) -> Command
     where I: IntoIterator<Item: AsRef<OsStr>> {
-        let mut command = Command::new(kept(Home::User(self.0.path()), Own::Limactl));
-        command.args(arguments).env("LIMA_HOME", kept(Home::User(self.0.path()), Own::In(Subfolder::Lima))).env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin").stdin(Stdio::null());
+        let mut command = Command::new(kept(EngineHome::User(self.0.path()), Own::Limactl));
+        command.args(arguments).env("LIMA_HOME", kept(EngineHome::User(self.0.path()), Own::In(Subfolder::Lima))).env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin").stdin(Stdio::null());
         command
     }
 
@@ -144,8 +144,9 @@ impl Stand {
 
 impl Drop for Stand {
     fn drop(&mut self) {
-        let deleted =
-            fs_err::exists(kept(Home::User(self.0.path()), Own::Limactl)).map_err(Untried::from).and_then(|fetched| if fetched { self.ran(["delete", "--force", GUEST]).map(drop) } else { Ok(()) });
+        let deleted = fs_err::exists(kept(EngineHome::User(self.0.path()), Own::Limactl))
+            .map_err(Untried::from)
+            .and_then(|fetched| if fetched { self.ran(["delete", "--force", GUEST]).map(drop) } else { Ok(()) });
         assert!(thread::panicking() || deleted.is_ok(), "the case deletes {GUEST}: {deleted:?}");
     }
 }
@@ -183,7 +184,7 @@ async fn on_a_stand_in_one_path_brings_a_bare_machine_to_its_baseline_and_its_da
     let host = Host::try_new(address.ok_or(Untried::Unaddressed)?)?;
     let user = stand.shell(&["id", "-un"])?;
     let host_key = PublicKey::from_openssh(&stand.shell(&["cat", "/etc/ssh/ssh_host_ed25519_key.pub"])?)?;
-    let key = Arc::new(load_secret_key(kept(Home::User(stand.0.path()), Own::In(Subfolder::Lima)).join("_config/user"), None)?);
+    let key = Arc::new(load_secret_key(kept(EngineHome::User(stand.0.path()), Own::In(Subfolder::Lima)).join("_config/user"), None)?);
     stand.shell(&["sh", "-c", r#"sudo install -D -m 0600 "$HOME/.ssh/authorized_keys" /root/.ssh/authorized_keys"#])?;
     let reach = async |login: &str| -> Result<Machine, Untried> { Ok(connected(&Ssh { host: host.clone(), user: login.parse::<UserName>()? }, Arc::clone(&key), host_key.clone()).await?) };
 
@@ -215,13 +216,17 @@ async fn on_a_stand_in_one_path_brings_a_bare_machine_to_its_baseline_and_its_da
     assert_eq!(version.version, Some(RELEASE.to_string()), "the new connection holds the group, and reaches Docker as the user");
 
     installed_and_edited(&machine, Path::new(engine.as_std_path())).await?;
-    let (timer, folder) = (tend(Home::System), kept(Home::System, Own::Folder));
+    let (timer, folder) = (tend(EngineHome::System), kept(EngineHome::System, Own::Folder));
     let (stale, orphan) = (folder.join("engine/0.0.0-zirbana-trial-stale/zirbana"), folder.join("logs/zirbana.zirbana-trial-s6.local.gone.log"));
     printed(&machine, &format!("sudo -n install -D -m 0755 /dev/null {} && sudo -n install -D -m 0600 /dev/null {}", stale.display(), orphan.display())).await?;
     printed(&machine, &format!("sudo -n systemctl start {timer}.service")).await?;
     assert_eq!(printed(&machine, &format!("systemctl show --property=Result --value {timer}.service")).await?, "success", "the sweep exits 0");
-    let left =
-        format!("for file in {} {} {}; do test -e \"$file\" && echo held || echo absent; done", stale.display(), orphan.display(), kept(Home::System, Own::Engine { version: VERSION }).display());
+    let left = format!(
+        "for file in {} {} {}; do test -e \"$file\" && echo held || echo absent; done",
+        stale.display(),
+        orphan.display(),
+        kept(EngineHome::System, Own::Engine { version: VERSION }).display()
+    );
     assert_eq!(printed(&machine, &left).await?.lines().collect::<Vec<_>>(), ["absent", "absent", "held"], "what no unit names goes, the copy the timer runs stays");
     logged("the system timer's sweep ran")?;
 
@@ -253,7 +258,7 @@ async fn on_a_stand_in_one_path_brings_a_bare_machine_to_its_baseline_and_its_da
     let [napper, web] = ["napper", "web"].map(|daemon| format!("zirbana.{backend}.local.{daemon}"));
     let plan = |acts: [&str; 2]| vec![(napper.clone(), Scope::User, acts[0].to_owned()), (web.clone(), Scope::System, acts[1].to_owned())];
     for scope in [Scope::User, Scope::System] {
-        placed(on, scope, &(kept(Home::new(scope, &home), Own::Engine { version: env!("CARGO_PKG_VERSION") }), engine.clone().into_std_path_buf())).await?;
+        placed(on, scope, &(kept(EngineHome::new(scope, &home), Own::Engine { version: env!("CARGO_PKG_VERSION") }), engine.clone().into_std_path_buf())).await?;
     }
     assert_eq!(applied(&rows).await?, plan(["Load", "Load"]), "a first plan loads both, each once its probe passed");
     for (daemon, scope) in [(&napper, Scope::User), (&web, Scope::System)] {

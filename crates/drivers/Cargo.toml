@@ -60,6 +60,7 @@ url.workspace = true
 validated.workspace = true
 zirbana-catalog.workspace = true
 zirbana-document.workspace = true
+zirbana-plan.workspace = true
 zirbana-planner.workspace = true
 zirbana-store.workspace = true
 zirbana-types.workspace = true

@@ -23,9 +23,8 @@ use tokio::process::Command;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::sync::CancellationToken;
 use zirbana_document::{Name, Owner, SYSTEM, Secret, Setting, Subject, VariableName};
-use zirbana_planner::plan::unheld;
-use zirbana_planner::variables::{Credential, Serving, connected, local_telemetry, needed};
-use zirbana_resolver::{Resources, resolved};
+use zirbana_plan::{Credential, Resources, Serving, connected, needed, resolved, unheld};
+use zirbana_planner::variables::local_telemetry;
 use zirbana_store::Share;
 
 use super::emit::emitted;

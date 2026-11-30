@@ -21,11 +21,11 @@ use zirbana_drivers::share::postgres::read;
 use zirbana_drivers::share::{Procedure, carried, planned};
 use zirbana_drivers::{DriverError, locked};
 use zirbana_executor::{Drivers as _, applied};
-use zirbana_planner::PlanError;
+use zirbana_plan::folder::{EngineHome, Own, Subfolder, kept};
+use zirbana_plan::{Instance, Keep, Resources, Share, ShareKind, resolved};
+use zirbana_planner::PlannerError;
 use zirbana_planner::docker::{Formed, Observed, Steps, endpoint, name, project, published};
-use zirbana_planner::folder::{Home, Own, Subfolder, kept};
 use zirbana_planner::share::{Row, Wanted, roles, worked};
-use zirbana_resolver::{Instance, Keep, Resources, Share, ShareKind, resolved};
 use zirbana_store::{Holds, Part, Record, Replaced, StoreError, drawn, ported, shared, updated};
 
 use super::apply::{Here, guested};
@@ -92,7 +92,7 @@ pub(crate) async fn started(document: &Document, host: &Host, containers: &[Cont
     let (backend, home, project, none) = (&document.backend, &host.home.home, project(&document.backend, &literal!(Name, LOCAL)), BTreeSet::new());
     #[expect(clippy::expect_used, reason = "A backend project's text holds its backend's name, which is never empty")]
     let label = Label::try_new(project.to_string()).expect("a project's text");
-    let unrecorded = |instance: &Name| EngineError::from(PlanError::Unrecorded { instance: instance.clone() });
+    let unrecorded = |instance: &Name| EngineError::from(PlannerError::Plan(zirbana_plan::PlanError::Unrecorded { instance: instance.clone() }));
     let asks = instances.iter().map(|instance| {
         let asked = instance.shares.iter().map(|share| {
             let (work, holds, extensions, folder) = match &share.kind {
@@ -137,9 +137,9 @@ pub(crate) async fn started(document: &Document, host: &Host, containers: &[Cont
     if !needs {
         return Ok(Started { session, parts, record: Record::default(), replaced: BTreeMap::new() });
     }
-    let (docker, daemon) = docker(host).await?.ok_or_else(|| DriverError::Stopped { socket: endpoint(SYSTEM, Home::User(home)) })?;
-    let _holding = locked(kept(Home::User(home), Own::ProjectLock { project: label.as_ref() }), fs_err::File::lock).await?;
-    let engine = kept(Home::User(home), Own::In(Subfolder::Store));
+    let (docker, daemon) = docker(host).await?.ok_or_else(|| DriverError::Stopped { socket: endpoint(SYSTEM, EngineHome::User(home)) })?;
+    let _holding = locked(kept(EngineHome::User(home), Own::ProjectLock { project: label.as_ref() }), fs_err::File::lock).await?;
+    let engine = kept(EngineHome::User(home), Own::In(Subfolder::Store));
     let mut replaced = BTreeMap::new();
     let record = redrawn(&docker, &parts, bound, async |refused: &BTreeSet<NonZero<u16>>| {
         let observed = observed(&docker, &project, bound).await?;
@@ -203,11 +203,11 @@ pub(crate) fn run(host: &Host) -> Result<(), EngineError> {
     let Resources { containers, daemons: _, instances } = resolved(&document, SYSTEM).map_err(|refusals| written.refused(&document, None, refusals))?;
     let bound = processors()?;
     let printing = |Started { session: _, parts, record, replaced }: &Started| -> Result<String, EngineError> {
-        let (address, unrecorded) = (Ipv4Addr::LOCALHOST, |instance: &Name| EngineError::from(PlanError::Unrecorded { instance: instance.clone() }));
+        let (address, unrecorded) = (Ipv4Addr::LOCALHOST, |instance: &Name| EngineError::from(PlannerError::Plan(zirbana_plan::PlanError::Unrecorded { instance: instance.clone() })));
         let stored = |instance: &Name| record.instances.get(instance).map(|found| &found.ports).ok_or_else(|| unrecorded(instance));
         let ported = parts.iter().map(|instance| Ok((instance, stored(instance)?)));
         let ported = ported.filter_ok(|(_, ports)| !ports.is_empty()).collect::<Result<Vec<_>, EngineError>>()?;
-        let current = |of, port: NonZero<u16>| stored(of)?.get(&port).ok_or_else(|| EngineError::from(PlanError::Unported { ports: nev![(of.clone(), port)] }));
+        let current = |of, port: NonZero<u16>| stored(of)?.get(&port).ok_or_else(|| EngineError::from(PlannerError::Plan(zirbana_plan::PlanError::Unported { ports: nev![(of.clone(), port)] })));
         let moved = replaced.iter().map(|((instance, port), was)| Ok((instance, port, was, current(instance, *port)?)));
         let moved = moved.collect::<Result<Vec<_>, EngineError>>()?;
         let listed = ported.iter().format_with("", |(instance, ports), line| {

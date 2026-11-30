@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use nonempty_collections::{NEVec, nev};
 use secrecy::SecretString;
 use zirbana_document::{Generated, Member, Name};
-use zirbana_planner::PlanError;
+use zirbana_planner::PlannerError;
 use zirbana_planner::docker::Project;
 use zirbana_planner::share::{Acl, Action, Step, Wanted, migrator};
 use zirbana_store::Share;
@@ -69,7 +69,7 @@ impl<'record> Instance<'record> {
     }
 
     fn port(&self, container: NonZero<u16>) -> Result<NonZero<u16>, DriverError> {
-        self.record.ports.get(&container).copied().ok_or_else(|| PlanError::Unported { ports: nev![(self.name.clone(), container)] }.into())
+        self.record.ports.get(&container).copied().ok_or_else(|| PlannerError::Plan(zirbana_plan::PlanError::Unported { ports: nev![(self.name.clone(), container)] }).into())
     }
 
     fn secret(&self, word: Generated) -> Result<&'record SecretString, DriverError> { self.record.secrets.get(&word).ok_or_else(|| DriverError::Unkept { instance: self.name.clone(), word }) }
@@ -115,7 +115,7 @@ pub async fn carried(docker: &Docker, project: &Project, instance: &Name, record
 }
 
 fn container(project: &Project, instance: &Name, unit: Option<&str>) -> Result<String, DriverError> {
-    zirbana_planner::docker::unit(project, instance, unit).map_err(|refusal| PlanError::Refused(NEVec::new(refusal)).into())
+    zirbana_planner::docker::unit(project, instance, unit).map_err(|refusal| PlannerError::Plan(zirbana_plan::PlanError::Refused(NEVec::new(refusal))).into())
 }
 
 // --- [COMPOSITION] ---------------------------------------------------------------------

@@ -11,10 +11,10 @@ use nonempty_collections::NEVec;
 use serde::Deserialize;
 use serde_json::Value;
 use zirbana_document::{Binary, By, CommandLine, Daemon, Field, Name, Os, Program, Ready, Refusal, Rule, Scope, Size, Start, Stop, Subject, Supervisor, grouped};
-use zirbana_resolver::Keep;
+use zirbana_plan::Keep;
+use zirbana_plan::folder::{EngineHome, OWN, Own, Subfolder, digest, kept};
 
-use crate::PlanError;
-use crate::folder::{Home, Own, Subfolder, digest, kept, product};
+use crate::PlannerError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -56,8 +56,6 @@ impl From<Status> for State {
 }
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
-
-pub const OWN: &str = concat!(product!(), ".");
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -125,17 +123,17 @@ pub fn own(word: &str) -> String { format!("{OWN}{word}") }
 pub fn prefixed(backend: &Name, environment: &Name) -> String { format!("{OWN}{backend}.{environment}.") }
 
 #[must_use]
-pub fn folder(os: Os, home: Home<'_>) -> PathBuf {
+pub fn folder(os: Os, home: EngineHome<'_>) -> PathBuf {
     match (os, home) {
-        (Os::Macos, Home::User(home)) => home.join("Library/LaunchAgents"),
-        (Os::Macos, Home::System) => PathBuf::from("/Library/LaunchDaemons"),
-        (Os::Linux, Home::User(home)) => home.join(".config/systemd/user"),
-        (Os::Linux, Home::System) => PathBuf::from("/etc/systemd/system"),
+        (Os::Macos, EngineHome::User(home)) => home.join("Library/LaunchAgents"),
+        (Os::Macos, EngineHome::System) => PathBuf::from("/Library/LaunchDaemons"),
+        (Os::Linux, EngineHome::User(home)) => home.join(".config/systemd/user"),
+        (Os::Linux, EngineHome::System) => PathBuf::from("/etc/systemd/system"),
     }
 }
 
 #[must_use]
-pub fn filed(os: Os, home: Home<'_>, name: &str, start: Start) -> PathBuf {
+pub fn filed(os: Os, home: EngineHome<'_>, name: &str, start: Start) -> PathBuf {
     let named = |kind: Kind| folder(os, home).join(format!("{name}.{}", <&str>::from(kind)));
     match (os, start) {
         (Os::Macos, Start::Manual) => kept(home, Own::Job { name }),
@@ -148,22 +146,22 @@ pub fn filed(os: Os, home: Home<'_>, name: &str, start: Start) -> PathBuf {
 pub fn uploaded<K>(prefix: &str, daemon: &Daemon<K, Scope>, home: &Path) -> Option<(PathBuf, PathBuf)> {
     match (&daemon.command.program, &daemon.binary) {
         (Program::Bare(file), Binary::File(source)) => {
-            let copy = kept(Home::new(daemon.scope, home), Own::Upload { name: &format!("{prefix}{}", daemon.id.name()), file });
+            let copy = kept(EngineHome::new(daemon.scope, home), Own::Upload { name: &format!("{prefix}{}", daemon.id.name()), file });
             Some((copy, PathBuf::from(source)))
         }
         (Program::Bare(_) | Program::Absolute(_), Binary::Present) | (Program::Absolute(_), Binary::File(_)) => None,
     }
 }
 
-pub fn files(os: Os, prefix: &str, daemon: &Daemon<Keep, Scope>, home: &Path) -> Result<BTreeMap<PathBuf, File>, PlanError> {
-    let (name, scoped) = (format!("{prefix}{}", daemon.id.name()), Home::new(daemon.scope, home));
+pub fn files(os: Os, prefix: &str, daemon: &Daemon<Keep, Scope>, home: &Path) -> Result<BTreeMap<PathBuf, File>, PlannerError> {
+    let (name, scoped) = (format!("{prefix}{}", daemon.id.name()), EngineHome::new(daemon.scope, home));
     let log = text(kept(scoped, Own::Log { name: &name }))?;
     let cwd = match &daemon.cwd {
         Some(cwd) => cwd.as_ref().to_owned(),
         None => text(kept(scoped, Own::Folder))?,
     };
     let program = match uploaded(prefix, daemon, home) {
-        Some((copy, _)) => text(copy)?.parse::<Program>().map_err(|refusal| PlanError::Refused(NEVec::new(refusal)))?,
+        Some((copy, _)) => text(copy)?.parse::<Program>().map_err(|refusal| PlannerError::Plan(zirbana_plan::PlanError::Refused(NEVec::new(refusal))))?,
         None => daemon.command.program.clone(),
     };
     Ok(match os {
@@ -192,14 +190,14 @@ pub fn located(daemons: Vec<Daemon<Keep, Scope>>, found: &BTreeMap<(Scope, Strin
     NEVec::try_from_vec(refused).map_or(Ok(located), Err)
 }
 
-pub fn shown(os: Os, name: &str, exit: u32, output: &str) -> Result<Shown, PlanError> {
+pub fn shown(os: Os, name: &str, exit: u32, output: &str) -> Result<Shown, PlannerError> {
     #[derive(Deserialize)]
     #[serde(rename_all = "lowercase")]
     enum Answer {
         Yes,
         No,
     }
-    let failed = |supervisor| PlanError::Status { supervisor, label: name.to_owned(), exit, output: output.to_owned() };
+    let failed = |supervisor| PlannerError::Status { supervisor, label: name.to_owned(), exit, output: output.to_owned() };
     let object = |entries: &mut dyn Iterator<Item = (&str, &str)>| Value::Object(entries.map(|(key, value)| (key.to_owned(), Value::String(value.to_owned()))).collect());
     match os {
         Os::Macos => {
@@ -274,7 +272,7 @@ pub fn labels(printed: &str, prefix: &str) -> BTreeSet<String> {
     listed.map(|(_, label)| label).filter(|label| label.starts_with(prefix)).map(str::to_owned).collect()
 }
 
-pub fn planned(os: Os, prefix: &str, home: &Path, wanted: &[Daemon<Keep, Scope>], observed: &Observed, within: &Subject) -> Result<Vec<Vec<Change>>, NEVec<PlanError>> {
+pub fn planned(os: Os, prefix: &str, home: &Path, wanted: &[Daemon<Keep, Scope>], observed: &Observed, within: &Subject) -> Result<Vec<Vec<Change>>, NEVec<PlannerError>> {
     let Observed { held, loaded, digests, nofile } = observed;
     let guarded = ["Desktop", "Documents", "Downloads"].map(|folder| home.join(folder));
     let refused = wanted.iter().filter_map(|daemon| {
@@ -287,7 +285,7 @@ pub fn planned(os: Os, prefix: &str, home: &Path, wanted: &[Daemon<Keep, Scope>]
             (Os::Macos | Os::Linux, Scope::User | Scope::System, _, _, _) => None,
         }
     });
-    let refused = NEVec::try_from_vec(refused.collect()).map(PlanError::Refused);
+    let refused = NEVec::try_from_vec(refused.collect()).map(|refusals| PlannerError::Plan(zirbana_plan::PlanError::Refused(refusals)));
     let rendered = wanted.iter().map(|daemon| files(os, prefix, daemon, home).map(|files| (format!("{prefix}{}", daemon.id.name()), (daemon, files))));
     let (waiting, failed): (BTreeMap<_, _>, Vec<_>) = rendered.partition_result();
     NEVec::try_from_vec(iter::chain(refused, failed).collect()).map_or(Ok(()), Err)?;
@@ -303,7 +301,7 @@ pub fn planned(os: Os, prefix: &str, home: &Path, wanted: &[Daemon<Keep, Scope>]
     };
     let scoped = |path: &Path| {
         let parent = path.parent()?;
-        [Scope::User, Scope::System].into_iter().find(|scope| parent == folder(os, Home::new(*scope, home)) || parent == kept(Home::new(*scope, home), Own::In(Subfolder::Daemons)))
+        [Scope::User, Scope::System].into_iter().find(|scope| parent == folder(os, EngineHome::new(*scope, home)) || parent == kept(EngineHome::new(*scope, home), Own::In(Subfolder::Daemons)))
     };
     let carrying = held.keys().filter_map(|path| Some(((named(path.file_name()?.to_str()?.strip_prefix(prefix)?.split_once('.')?.0)?, scoped(path)?), Some(path.clone()))));
     let listed = loaded.keys().filter_map(|(name, scope)| Some(((named(name.strip_prefix(prefix)?)?, *scope), None)));
@@ -314,7 +312,7 @@ pub fn planned(os: Os, prefix: &str, home: &Path, wanted: &[Daemon<Keep, Scope>]
             let own = waiting.get(&name).filter(move |(daemon, _)| daemon.scope == scope);
             let stray = paths.into_iter().filter(move |path| own.is_none_or(move |(_, written)| !written.contains_key(path))).collect::<BTreeSet<_>>();
             let (removing, deadline) = (own.is_none() || !stray.is_empty(), bounded(stray.iter().filter_map(|path| Some((Kind::of(path)?, held.get(path)?)))));
-            let gone = iter::chain(stray, systemd::link(os, Home::new(scope, home), &name)).collect();
+            let gone = iter::chain(stray, systemd::link(os, EngineHome::new(scope, home), &name)).collect();
             removing.then(move || Change { name, scope, act: Act::Remove { paths: gone, within: deadline }, upload: None, ready: None })
         })
         .collect::<Vec<_>>();
@@ -338,7 +336,7 @@ pub fn planned(os: Os, prefix: &str, home: &Path, wanted: &[Daemon<Keep, Scope>]
     };
     let ranked = waiting.into_iter().map(|(name, (daemon, files))| {
         let shown = loaded.get(&(name.clone(), daemon.scope)).filter(|_| !cleared.contains(name.as_str()));
-        let drifted = shown.is_some_and(|Shown { status: _, reload, drop_ins }| *reload || drop_ins.iter().any(|path| path.starts_with(folder(os, Home::new(daemon.scope, home)))));
+        let drifted = shown.is_some_and(|Shown { status: _, reload, drop_ins }| *reload || drop_ins.iter().any(|path| path.starts_with(folder(os, EngineHome::new(daemon.scope, home)))));
         let state = shown.map_or(State::Unloaded, |shown| shown.status.into());
         let act = decided(daemon.keep.start, Some(state), drifted || outdated(daemon), files, held);
         let gated = match os {
@@ -357,13 +355,13 @@ pub fn planned(os: Os, prefix: &str, home: &Path, wanted: &[Daemon<Keep, Scope>]
 }
 
 #[must_use]
-pub fn tend(home: Home<'_>) -> String { own(&format!("tend.{}", digest(&kept(home, Own::Folder)))) }
+pub fn tend(home: EngineHome<'_>) -> String { own(&format!("tend.{}", digest(&kept(home, Own::Folder)))) }
 
-pub fn timer(os: Os, home: Home<'_>) -> Result<BTreeMap<PathBuf, File>, PlanError> {
+pub fn timer(os: Os, home: EngineHome<'_>) -> Result<BTreeMap<PathBuf, File>, PlannerError> {
     let name = tend(home);
     let swept = match home {
-        Home::User(home) => vec!["--home".to_owned(), text(home.to_owned())?],
-        Home::System => vec!["--system".to_owned()],
+        EngineHome::User(home) => vec!["--home".to_owned(), text(home.to_owned())?],
+        EngineHome::System => vec!["--system".to_owned()],
     };
     let copy = text(kept(home, Own::Engine { version: env!("CARGO_PKG_VERSION") }))?;
     let tended = iter::chain([copy.as_str(), "tend"], swept.iter().map(String::as_str));
@@ -401,7 +399,7 @@ fn bounded<'held>(mut held: impl Iterator<Item = (Kind, &'held Vec<u8>)>) -> Dur
     stated.unwrap_or_else(|| Duration::from(Stop::within())) + Duration::from_secs(1)
 }
 
-fn text(path: PathBuf) -> Result<String, PlanError> { path.into_os_string().into_string().map_err(|path| PlanError::Path { path: PathBuf::from(path) }) }
+fn text(path: PathBuf) -> Result<String, PlannerError> { path.into_os_string().into_string().map_err(|path| PlannerError::Path { path: PathBuf::from(path) }) }
 
 // --- [COMPOSITION] ---------------------------------------------------------------------
 

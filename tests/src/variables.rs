@@ -5,9 +5,8 @@ use std::collections::BTreeMap;
 use rstest::rstest;
 use secrecy::{ExposeSecret as _, SecretString};
 use zirbana_document::{Category, DocumentError, Id, Member, Name, Owner, Property, Refusal};
-use zirbana_planner::PlanError;
-use zirbana_planner::variables::{Connection, local_telemetry, needed, outputs};
-use zirbana_resolver::{Instance, Share, ShareKind};
+use zirbana_plan::{Connection, Instance, PlanError, Share, ShareKind, needed, outputs};
+use zirbana_planner::variables::local_telemetry;
 
 use crate::document::decode;
 

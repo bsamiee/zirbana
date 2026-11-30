@@ -14,7 +14,7 @@ use zirbana_drivers::docker::context::evaluated;
 use zirbana_drivers::docker::solve::{App, built};
 use zirbana_drivers::docker::{Docker, daemon, reached};
 use zirbana_drivers::{At, DriverError, git};
-use zirbana_planner::folder::{Home, Own, kept};
+use zirbana_plan::folder::{EngineHome, Own, kept};
 
 use crate::support::endpoint::guested;
 use crate::support::local_docker;
@@ -85,7 +85,7 @@ async fn snapshot(case: &str, files: &[&str]) -> Result<BTreeMap<String, Vec<u8>
 
 pub(crate) async fn read(docker: &Docker, base: &Base, snapshot: &BTreeMap<String, Vec<u8>>) -> Result<Closure, Trial> {
     let home = TempDir::new()?;
-    closure(base, snapshot, async |evaluation: Evaluation<'_>| evaluated(docker, Home::User(home.path()), evaluation).await.map_err(Trial::Evaluated)).await
+    closure(base, snapshot, async |evaluation: Evaluation<'_>| evaluated(docker, EngineHome::User(home.path()), evaluation).await.map_err(Trial::Evaluated)).await
 }
 
 pub(crate) async fn ran(command: &mut Command) -> Result<String, Trial> {
@@ -204,7 +204,7 @@ async fn pnpm_closure_equals_what_pnpm_lists_of_the_apps_dependencies() -> Resul
     let files = snapshot.iter().map(|(path, bytes)| (path.as_str(), bytes.as_slice())).collect();
     let script = "npm install --global pnpm@12.23.0 >/dev/null 2>&1 && pnpm --filter '{./apps/portfolio}...' list --json --depth -1";
     let listing = Evaluation { image: read.images.build, files, workdir: "/repo".to_owned(), command: ["sh", "-c", script].map(str::to_owned).to_vec() };
-    let printed = evaluated(&docker, Home::User(home.path()), listing).await.map_err(Trial::Evaluated)?;
+    let printed = evaluated(&docker, EngineHome::User(home.path()), listing).await.map_err(Trial::Evaluated)?;
     let projects = serde_path_to_error::deserialize::<_, Vec<Project>>(&mut serde_json::Deserializer::from_slice(&printed))?;
     let listed = projects.into_iter().map(|Project { path }| path.trim_start_matches("/repo/").to_owned()).collect::<BTreeSet<_>>();
     assert_eq!(read.sources, listed, "pnpm's `{{./apps/portfolio}}...` lists the closure's sources");
@@ -220,9 +220,9 @@ async fn an_evaluation_runs_once_and_later_ones_read_the_reading_kept_under_its_
         workdir: "/repo".to_owned(),
         command: ["sh", "-c", "cat seed && od -An -N16 -tx1 /dev/urandom"].map(str::to_owned).to_vec(),
     };
-    let first = evaluated(&docker, Home::User(home.path()), drawn()).await.map_err(Trial::Evaluated)?;
-    let again = evaluated(&docker, Home::User(home.path()), drawn()).await.map_err(Trial::Evaluated)?;
-    let held = fs_err::tokio::read(kept(Home::User(home.path()), Own::Reading { key: &reading(&drawn()) })).await?;
+    let first = evaluated(&docker, EngineHome::User(home.path()), drawn()).await.map_err(Trial::Evaluated)?;
+    let again = evaluated(&docker, EngineHome::User(home.path()), drawn()).await.map_err(Trial::Evaluated)?;
+    let held = fs_err::tokio::read(kept(EngineHome::User(home.path()), Own::Reading { key: &reading(&drawn()) })).await?;
     assert!(first.starts_with(b"uploaded "), "the command ran in `/repo`, where the evaluation's file was uploaded: {}", String::from_utf8_lossy(&first));
     assert_eq!((again, held), (first.clone(), first), "16 random bytes drawn once: the second evaluation and `readings/<key>` hold the first one's output");
     Ok(())
@@ -232,13 +232,13 @@ async fn an_evaluation_runs_once_and_later_ones_read_the_reading_kept_under_its_
 async fn a_failed_evaluation_names_its_exit_and_what_it_said_and_keeps_no_reading() -> Result<(), Failure> {
     let (docker, home) = (reached(&guested().await?)?, TempDir::new()?);
     let failing = || Evaluation { image: IMAGE, files: BTreeMap::new(), workdir: "/".to_owned(), command: ["sh", "-c", "echo printed; echo said >&2; exit 3"].map(str::to_owned).to_vec() };
-    let failed = evaluated(&docker, Home::User(home.path()), failing()).await;
+    let failed = evaluated(&docker, EngineHome::User(home.path()), failing()).await;
     assert_matches!(
         &failed,
         Err(failures) if matches!(failures.split_first(), (DriverError::Exited { at: At::Container(_), command: "sh -c 'echo printed; echo said >&2; exit 3'", status: 3, said: "said\n" }, [])),
         "exit 3 with its standard error alone, the command quoted as a shell reads it"
     );
-    let stored = fs_err::tokio::try_exists(kept(Home::User(home.path()), Own::Reading { key: &reading(&failing()) })).await?;
+    let stored = fs_err::tokio::try_exists(kept(EngineHome::User(home.path()), Own::Reading { key: &reading(&failing()) })).await?;
     assert!(!stored, "a failed evaluation keeps no reading, so the next one runs again");
     Ok(())
 }

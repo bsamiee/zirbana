@@ -5,7 +5,7 @@ use proptest::array::uniform2;
 use proptest::prelude::{ProptestConfig, Strategy as _, any, prop_assert, prop_assert_eq, prop_oneof, proptest};
 use proptest::sample::select;
 use zirbana_document::{By, Category, Field, Id, Key, Name, Os, Owner, Refusal, Rule, Subject, instance};
-use zirbana_resolver::{Instance, Resources, resolved, spelled};
+use zirbana_plan::{Instance, Resources, resolved, spelled};
 
 use crate::document::checked;
 

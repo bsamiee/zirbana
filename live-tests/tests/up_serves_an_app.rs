@@ -21,9 +21,9 @@ use tokio::process::Command;
 use tokio::time::{self, Instant};
 use zirbana_document::Os;
 use zirbana_drivers::docker::reached;
+use zirbana_plan::folder::{EngineHome, Own, Subfolder, kept};
 use zirbana_planner::docker::access::RELEASE;
 use zirbana_planner::docker::endpoint;
-use zirbana_planner::folder::{Home, Own, Subfolder, kept};
 
 use crate::support::built;
 use crate::support::endpoint::guested;
@@ -54,17 +54,17 @@ async fn up_starts_each_part_an_exec_beside_it_reaches_and_its_end_removes_them(
     let (engine, socket) = (built("zirbana", &["--package", "zirbana-cli"], []).await?, guested().await?);
     let docker = reached(&socket)?;
     let home = tempfile::Builder::new().prefix("zirbana-trial-front-06-s11-").tempdir_in("/tmp")?;
-    let folder = kept(Home::User(home.path()), Own::Folder);
+    let folder = kept(EngineHome::User(home.path()), Own::Folder);
     let system = cfg_select! {
         target_os = "macos" => Os::Macos,
         _ => Os::Linux,
     };
-    let endpoint = endpoint(system, Home::User(home.path()));
+    let endpoint = endpoint(system, EngineHome::User(home.path()));
     if let Some(parent) = endpoint.parent().filter(|_| endpoint.starts_with(&folder)) {
         fs_err::tokio::create_dir_all(parent).await?;
         fs_err::tokio::symlink(&socket, &endpoint).await?;
-        fs_err::tokio::create_dir_all(kept(Home::User(home.path()), Own::In(Subfolder::Bin))).await?;
-        let (listing, limactl) = (format!(r#"{{"status":"Running","cpus":4,"memory":4294967296,"param":{{"release":"{RELEASE}"}}}}"#), kept(Home::User(home.path()), Own::Limactl));
+        fs_err::tokio::create_dir_all(kept(EngineHome::User(home.path()), Own::In(Subfolder::Bin))).await?;
+        let (listing, limactl) = (format!(r#"{{"status":"Running","cpus":4,"memory":4294967296,"param":{{"release":"{RELEASE}"}}}}"#), kept(EngineHome::User(home.path()), Own::Limactl));
         fs_err::tokio::write(&limactl, format!("#!/bin/sh\nprintf '%s\\n' '{listing}'\n")).await?;
         fs_err::tokio::set_permissions(&limactl, std::fs::Permissions::from_mode(0o755)).await?;
     }

@@ -20,7 +20,7 @@ use oci_spec::image::Digest;
 use russh::keys::ssh_key::Fingerprint;
 use url::ParseError;
 use zirbana_document::{Generated, Member, Name};
-use zirbana_planner::PlanError;
+use zirbana_planner::PlannerError;
 use zirbana_planner::docker::access::{RELEASE, SCRIPT, SCRIPT_SHA256};
 use zirbana_planner::docker::{allocated, outdated};
 use zirbana_store::Exchange;
@@ -154,7 +154,7 @@ pub enum DriverError {
     #[error("no daemon answers `{}`: {STARTS}", socket.display())]
     Stopped { socket: PathBuf },
     #[error("`{}` refuses this process", socket.display())]
-    Denied { socket: PathBuf, source: Box<PlanError> },
+    Denied { socket: PathBuf, source: Box<PlannerError> },
     #[error("`{name}` is not ready by its `keep.ready`: {reason}")]
     Unready { name: String, reason: Unready },
     #[error("daemon `{name}` passed no probe within {}", SpanPrinter::new().unsigned_duration_to_string(.within))]
@@ -242,7 +242,7 @@ pub enum DriverError {
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error(transparent)]
-    Plan(Box<PlanError>),
+    Plan(Box<PlannerError>),
 }
 
 impl DriverError {
@@ -260,8 +260,8 @@ impl From<Error> for DriverError {
     fn from(value: Error) -> Self { classified(value, Self::Docker) }
 }
 
-impl From<PlanError> for DriverError {
-    fn from(value: PlanError) -> Self { Self::Plan(Box::new(value)) }
+impl From<PlannerError> for DriverError {
+    fn from(value: PlannerError) -> Self { Self::Plan(Box::new(value)) }
 }
 
 impl From<russh::Error> for DriverError {

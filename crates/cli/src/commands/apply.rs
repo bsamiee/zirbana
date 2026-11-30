@@ -8,9 +8,9 @@ use zirbana_drivers::docker::{Docker, changed, guest};
 use zirbana_drivers::supervisor::{self, On};
 use zirbana_drivers::{DriverError, locked};
 use zirbana_executor::{Drivers, carried};
+use zirbana_plan::folder::{EngineHome, Own, kept};
 use zirbana_planner::docker::guest::{Guest, file};
 use zirbana_planner::docker::{self, endpoint};
-use zirbana_planner::folder::{Home, Own, kept};
 use zirbana_planner::plan::Local;
 use zirbana_planner::supervisor::Change;
 
@@ -42,7 +42,7 @@ impl Drivers for Here<'_> {
     }
 
     async fn copied(&self, version: &str, scope: Scope) -> Result<(), EngineError> {
-        let copy = kept(Home::new(scope, &self.host.home.home), Own::Engine { version });
+        let copy = kept(EngineHome::new(scope, &self.host.home.home), Own::Engine { version });
         Ok(supervisor::placed(On::Here(SYSTEM), scope, &(copy, env::current_exe()?)).await?)
     }
 
@@ -55,7 +55,7 @@ impl Drivers for Here<'_> {
 
 pub(crate) async fn guested(document: &Document, host: &Host, needs: bool) -> Result<(), EngineError> {
     let guarding = matches!(SYSTEM, Os::Macos);
-    let _lock = if guarding { Some(locked(kept(Home::User(&host.home.home), Own::GuestLock), fs_err::File::lock).await?) } else { None };
+    let _lock = if guarding { Some(locked(kept(EngineHome::User(&host.home.home), Own::GuestLock), fs_err::File::lock).await?) } else { None };
     carried_guest(document, host, needed(document, host, needs).await?.as_ref()).await
 }
 
@@ -75,7 +75,7 @@ pub(crate) fn run(environment: &Target, parallel: Option<NonZero<usize>>, host: 
     let bound = parallel.map_or_else(processors, Ok)?;
     runtime()?.block_on(async {
         let (Local { guest: _, restarted: _, install, containers, daemons }, reached) = local(&written, &document, host, bound, Mode::Apply).await?;
-        let containers = containers.ok_or_else(|| DriverError::Stopped { socket: endpoint(SYSTEM, Home::User(&host.home.home)) })?;
+        let containers = containers.ok_or_else(|| DriverError::Stopped { socket: endpoint(SYSTEM, EngineHome::User(&host.home.home)) })?;
         let rest = Local { guest: None, restarted: Vec::new(), install: Vec::new(), containers, daemons };
         printed(Printed::Plan, rest.to_string().as_bytes())?;
         let Local { guest: _, restarted: _, install: _, containers: stepped, daemons: changing } = rest;

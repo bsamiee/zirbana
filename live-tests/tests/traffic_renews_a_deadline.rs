@@ -14,11 +14,11 @@ use zirbana_drivers::docker::sweep::renewed;
 use zirbana_drivers::docker::{changed, daemon, observed, reached};
 use zirbana_drivers::registry::read;
 use zirbana_executor::applied;
-use zirbana_planner::PlanError;
+use zirbana_plan::folder::{EngineHome, Own, kept};
+use zirbana_plan::resolved;
+use zirbana_planner::PlannerError;
 use zirbana_planner::docker::deadline::Record;
 use zirbana_planner::docker::{Observed, images, planned, project, wanted};
-use zirbana_planner::folder::{Home, Own, kept};
-use zirbana_resolver::resolved;
 use zirbana_types::AuthConfig;
 
 use crate::support::endpoint::guested;
@@ -32,7 +32,7 @@ enum Unrenewed {
     #[error(transparent)]
     Time(#[from] jiff::Error),
     #[error(transparent)]
-    Plan(#[from] PlanError),
+    Plan(#[from] PlannerError),
     #[error("drivers failed: {0:?}")]
     Drivers(NEVec<DriverError>),
     #[error(transparent)]
@@ -120,7 +120,7 @@ async fn traffic_past_the_floor_renews_the_deadline_of_an_expiring_container_and
         let project = project(&local("")?.backend, &Name::try_new("local").map_err(io::Error::other)?);
         let Observed { containers: _, networks: _, listed, volumes: _ } = observed(&docker, &project, const { NonZero::new(1).unwrap() }).await.map_err(Unrenewed::Drivers)?;
         let container = listed.into_iter().find(|held| held.names.iter().flatten().any(|name| name == &format!("/{NAME}"))).ok_or(Unrenewed::Unlisted)?;
-        let file = kept(Home::User(home.path()), Own::Deadline { id: container.id.as_deref().ok_or(Unrenewed::Unlisted)? });
+        let file = kept(EngineHome::User(home.path()), Own::Deadline { id: container.id.as_deref().ok_or(Unrenewed::Unlisted)? });
         let first = renewed(&docker, &file, &container, created.checked_add(20.minutes())?).await.map_err(Unrenewed::Drivers)?;
         pinged("24", "1400").await?;
         let past = renewed(&docker, &file, &container, created.checked_add(30.minutes())?).await.map_err(Unrenewed::Drivers)?;

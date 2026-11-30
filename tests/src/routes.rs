@@ -4,7 +4,7 @@ use core::num::{NonZero, TryFromIntError};
 use nonempty_collections::{NEBTreeMap, NEBTreeSet, NEVec, nev};
 use rstest::rstest;
 use zirbana_document::{Category, Document, DocumentError, Domain, HttpPath, Id, Kind, Member, Name, ProcessReference, Refusal, Restart, Route, Row, Size, Start, Subject, Target, ZoneId};
-use zirbana_resolver::{Hosting, Instance, Keep, Placed, Placement, Routed, Run, placed};
+use zirbana_plan::{Hosting, Instance, Keep, Placed, Placement, Routed, Run, placed};
 
 use crate::document::{decode, thing};
 

@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use nonempty_collections::NEVec;
 use rstest::rstest;
 use zirbana_document::Refusal;
-use zirbana_resolver::{placed, secrets};
+use zirbana_plan::{placed, secrets};
 
 use crate::document::checked;
 

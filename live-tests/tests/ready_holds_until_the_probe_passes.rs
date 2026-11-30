@@ -14,9 +14,9 @@ use tokio::time;
 use zirbana_document::{DocumentError, Name, Os, decoded};
 use zirbana_drivers::docker::{Docker, changed, daemon, reached};
 use zirbana_drivers::{At, DriverError, Unready};
-use zirbana_planner::PlanError;
+use zirbana_plan::resolved;
+use zirbana_planner::PlannerError;
 use zirbana_planner::docker::{Change, Label, Project, Pull, Wanted, helper, images, network, project, wanted};
-use zirbana_resolver::resolved;
 use zirbana_types::AuthConfig;
 
 use crate::support::endpoint::guested;
@@ -44,7 +44,7 @@ enum Ungated {
     #[error(transparent)]
     Document(#[from] DocumentError),
     #[error(transparent)]
-    Plan(#[from] PlanError),
+    Plan(#[from] PlannerError),
     #[error(transparent)]
     Driver(#[from] DriverError),
     #[error(transparent)]

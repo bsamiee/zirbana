@@ -10,9 +10,9 @@ use nonempty_collections::{NEVec, nebts, nev};
 use secrecy::{ExposeSecret as _, SecretString};
 use zirbana_document::traefik::FRONTS;
 use zirbana_document::{Category, Container, Duration, Generated, Http, HttpPath, Kind, Label, Member, Name, Os, Probe, Ready, Refusal, Rule, Service, Signal, Stop, Subject, Upload, read};
+use zirbana_plan::Keep;
 use zirbana_planner::docker::{Change, Daemon, Formed, Gate, Gateway, Image, Observed, Project, Route, Steps, Store, Wanted, config_hash, image, parts, planned, published};
-use zirbana_planner::{Held, Holder, PlanError};
-use zirbana_resolver::Keep;
+use zirbana_planner::{Held, Holder, PlannerError};
 
 use crate::docker::{BRIDGE, Failure, IMAGE, PIN, PROJECT, holding, labels, logs, owned, platform, row, search, tools};
 
@@ -72,7 +72,7 @@ fn formed<'record>(instance: &str, category: Category, member: Member, units: NE
     Ok(Formed { instance: Name::try_new(instance)?, category, member, services: units, ports })
 }
 
-fn parted(instance: &str, units: NEVec<Service>, ports: &[(NonZero<u16>, u16)], containers: &[Container<Keep>]) -> Result<Result<NEVec<Wanted>, NEVec<PlanError>>, Failure> {
+fn parted(instance: &str, units: NEVec<Service>, ports: &[(NonZero<u16>, u16)], containers: &[Container<Keep>]) -> Result<Result<NEVec<Wanted>, NEVec<PlannerError>>, Failure> {
     let ports = kept(ports);
     match parts(&tools()?, vec![formed(instance, Category::Cache, Member::Valkey, units, &ports)?], containers, &daemon()?) {
         Ok(machines) => Ok(Ok(machines.into_iter().next().ok_or(Failure::Machineless)?)),
@@ -196,7 +196,7 @@ fn proxied_parts_on_one_container_port_are_refused_as_a_duplicate_of_that_port()
     let instance = |name: &str| Name::try_new(name).map(|named| Subject::Thing { kind: Kind::Instance, name: named });
     let duplicate = nev![Refusal::Duplicate { subject: Subject::Port(S3), by: nebts![instance("object-storage")?, instance("archive")?] }];
     let got = parts(&tools()?, formed, &[], &daemon()?).map_err(Vec::from);
-    assert_matches!(got, Err(failures) if matches!(&*failures, [PlanError::Refused(refused)] if *refused == duplicate), "two object storage instances fronted at 8333");
+    assert_matches!(got, Err(failures) if matches!(&*failures, [PlannerError::Plan(zirbana_plan::PlanError::Refused(refused))] if *refused == duplicate), "two object storage instances fronted at 8333");
     Ok(())
 }
 
@@ -204,18 +204,18 @@ fn proxied_parts_on_one_container_port_are_refused_as_a_duplicate_of_that_port()
 fn part_is_refused_where_a_unit_has_no_kept_port_a_declared_name_or_too_long_a_name() -> Result<(), Failure> {
     let unported = nev![(Name::try_new("cache")?, SERVED), (Name::try_new("cache-pooler")?, POOLED)];
     let got = parted("cache", nev![server(), pooler()], &[], &[])?.map_err(Vec::from);
-    assert_matches!(got, Err(failures) if matches!(&*failures, [PlanError::Unported { ports }] if *ports == unported), "both ports kept by no record");
+    assert_matches!(got, Err(failures) if matches!(&*failures, [PlannerError::Plan(zirbana_plan::PlanError::Unported { ports })] if *ports == unported), "both ports kept by no record");
     let thing = |kind, name: &str| Name::try_new(name).map(move |named| Subject::Thing { kind, name: named });
     let duplicate = nev![Refusal::Duplicate { subject: thing(Kind::Container, "cache-pooler")?, by: nebts![thing(Kind::Container, "cache-pooler")?, thing(Kind::Instance, "cache")?] }];
     assert_matches!(
         parted("cache", nev![server(), pooler()], &[(SERVED, 49155), (POOLED, 49156)], &[row("cache-pooler", "", Os::Linux)?, row("cache-replica", "", Os::Linux)?])?.map_err(Vec::from),
-        Err(failures) if matches!(&*failures, [PlanError::Refused(refused)] if *refused == duplicate),
+        Err(failures) if matches!(&*failures, [PlannerError::Plan(zirbana_plan::PlanError::Refused(refused))] if *refused == duplicate),
         "a declared container under the pooler's name, and one under no name of the part"
     );
     let long = nev![Refusal::Value { rule: Rule::Name, found: format!("{}-pooler", "c".repeat(57)) }];
     assert_matches!(
         parted(&"c".repeat(57), nev![server(), pooler()], &[(SERVED, 49155), (POOLED, 49156)], &[])?.map_err(Vec::from),
-        Err(failures) if matches!(&*failures, [PlanError::Refused(refused)] if *refused == long),
+        Err(failures) if matches!(&*failures, [PlannerError::Plan(zirbana_plan::PlanError::Refused(refused))] if *refused == long),
         "an instance of 57 letters, whose pooler's name holds 64"
     );
     Ok(())
@@ -276,7 +276,7 @@ fn part_volume_is_kept_where_its_project_holds_it_and_refuses_the_plan_where_ano
     );
     let want = nev![Held { name: "zirbana.tools.local.cache".to_owned(), holder: Holder::Volume }];
     let unlabelled = Observed { networks: vec![owned()], volumes: vec![held(HashMap::new())], ..Observed::default() };
-    assert_matches!(planned(&tools()?, &[], slice::from_ref(&cache), &unlabelled), Err(PlanError::Held(refused)) if refused == want, "an unlabelled volume");
+    assert_matches!(planned(&tools()?, &[], slice::from_ref(&cache), &unlabelled), Err(PlannerError::Held(refused)) if refused == want, "an unlabelled volume");
     Ok(())
 }
 

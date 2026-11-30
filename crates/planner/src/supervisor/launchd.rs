@@ -11,10 +11,9 @@ use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::reader::Reader;
 use quick_xml::writer::Writer;
 use zirbana_document::{CommandLine, Daemon, Limits, Logs, Os, Restart, Scope, Size, Stop};
-use zirbana_resolver::Keep;
+use zirbana_plan::{HOUSEKEEPING_MINUTES, Keep};
 
 use super::Filed;
-use crate::tend::MINUTES;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -76,7 +75,7 @@ pub(super) fn job(name: &str, program: &str, daemon: &Daemon<Keep, Scope>, log: 
 
 pub(super) fn timer<'list>(name: &'list str, scope: Scope, removed: &'list [String; 4], tended: impl Iterator<Item = &'list str>, log: &'list str) -> Vec<u8> {
     const WRAPPER: &str = r#"test -e "$5" || { rm -f "$1" "$2"; rmdir "$3" "$4"; exec launchctl remove "$0"; }; shift 4; exec "$@""#;
-    let minutes = (0..60).step_by(MINUTES.into()).map(|minute| Value::Dict(BTreeMap::from([("Minute".into(), Value::Integer(minute))])));
+    let minutes = (0..60).step_by(HOUSEKEEPING_MINUTES.into()).map(|minute| Value::Dict(BTreeMap::from([("Minute".into(), Value::Integer(minute))])));
     let keys = [("LowPriorityIO", Value::Bool(true)), ("Nice", Value::Integer(1)), ("StartCalendarInterval", Value::Array(minutes.collect()))];
     let words = iter::chain(["/bin/sh", "-c", WRAPPER, name], removed.iter().map(String::as_str)).chain(tended);
     plist(name, scope, words, log, Logs::default(), keys)

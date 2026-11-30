@@ -11,9 +11,9 @@ use nonempty_collections::NEVec;
 use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
 use validated::Validated;
+use zirbana_plan::folder::{EngineHome, Own, Subfolder, kept};
 use zirbana_planner::docker::access::{SCRIPT, SCRIPT_SHA256};
 use zirbana_planner::docker::guest::{Guest, LISTED, steps};
-use zirbana_planner::folder::{Home, Own, Subfolder, kept};
 use zirbana_store::client;
 
 use super::Docker;
@@ -24,7 +24,7 @@ use crate::{DriverError, ssh};
 
 pub async fn observed(home: &Path, path: &OsStr) -> Result<Option<Vec<u8>>, DriverError> {
     for own in [Own::Limactl, Own::Guest] {
-        if !fs_err::tokio::try_exists(kept(Home::User(home), own)).await? {
+        if !fs_err::tokio::try_exists(kept(EngineHome::User(home), own)).await? {
             return Ok(None);
         }
     }
@@ -46,10 +46,10 @@ pub async fn prepared(home: &Path) -> Result<String, NEVec<DriverError>> {
         target_arch = "x86_64" =>
             ("https://github.com/lima-vm/lima/releases/download/v2.3.0/lima-2.3.0-Darwin-x86_64.tar.gz", hex!("d58bc7d6b8158d638720d8c8fdb17eb58527dfead6a29a5b60f48a35ee4a65a6")),
     };
-    let ((url, sha256), script) = (LIMA, kept(Home::User(home), Own::Install));
-    fs_err::tokio::create_dir_all(kept(Home::User(home), Own::In(Subfolder::Lima))).await.map_err(DriverError::from)?;
+    let ((url, sha256), script) = (LIMA, kept(EngineHome::User(home), Own::Install));
+    fs_err::tokio::create_dir_all(kept(EngineHome::User(home), Own::In(Subfolder::Lima))).await.map_err(DriverError::from)?;
     let client = client().map_err(DriverError::from)?;
-    let unpacked = installed(&client, url, sha256, Packed::Tarball { root: kept(Home::User(home), Own::Folder), member: "./bin/limactl" });
+    let unpacked = installed(&client, url, sha256, Packed::Tarball { root: kept(EngineHome::User(home), Own::Folder), member: "./bin/limactl" });
     let placed = installed(&client, SCRIPT, SCRIPT_SHA256, Packed::File { program: script.clone() });
     let (lima, install) = future::join(unpacked, placed).await;
     Validated::from(lima).map2(Validated::from(install), |(), ()| ()).ok()?;
@@ -73,9 +73,9 @@ pub async fn carried(guest: &Guest, file: &str, home: &Path, path: &OsStr) -> Re
 }
 
 fn limactl(home: &Path, path: &OsStr) -> Result<Command, DriverError> {
-    let bin = kept(Home::User(home), Own::In(Subfolder::Bin));
-    let mut command = Command::new(kept(Home::User(home), Own::Limactl));
-    command.env("LIMA_HOME", kept(Home::User(home), Own::In(Subfolder::Lima))).env("PATH", env::join_paths(iter::chain([bin], env::split_paths(path)))?).stdin(Stdio::null());
+    let bin = kept(EngineHome::User(home), Own::In(Subfolder::Bin));
+    let mut command = Command::new(kept(EngineHome::User(home), Own::Limactl));
+    command.env("LIMA_HOME", kept(EngineHome::User(home), Own::In(Subfolder::Lima))).env("PATH", env::join_paths(iter::chain([bin], env::split_paths(path)))?).stdin(Stdio::null());
     Ok(command)
 }
 

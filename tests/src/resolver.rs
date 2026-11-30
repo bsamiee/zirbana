@@ -8,7 +8,7 @@ use zirbana_document::{
     Attempts, Binary, Category, CommandLine, Container, Daemon, Document, DocumentError, Duration, Id, Key, Lifetime, Limits, Logs, Member, Name, Os, Owner, Probe, ProcessReference, Program, Ready,
     Refusal, Renew, Restart, Scope, Signal, Size, Start, Stop, Subject,
 };
-use zirbana_resolver::{Instance, Keep, Resources, Share, ShareKind, resolved};
+use zirbana_plan::{Instance, Keep, Resources, Share, ShareKind, resolved};
 
 use crate::document::{decode, directory};
 

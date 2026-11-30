@@ -21,14 +21,12 @@ use zirbana_document::{
     Attempts, Category, Container, DOCKER_AUTH_CONFIG, Digests, Duration, Http, HttpPath, Id, ImageBuild, Kind, Lifetime, LifetimeDiscriminants, Logs, Member, Name, Os, Pin, Probe, Ready, Refusal,
     Registry, Restart, Routing, Secret, Service, Size, Start, Stop, Subject, Upload, interface, literal, pin,
 };
-use zirbana_resolver::Keep;
+use zirbana_plan::folder::{EngineHome, OWN, Own, kept};
+use zirbana_plan::{Front, Keep};
 use zirbana_types::{AuthConfig, AuthConfigError, Credential};
 
-use crate::PlanError;
 use crate::error::{Held, Holder};
-use crate::folder::{Home, Own, kept};
-use crate::proxy::{self, Front};
-use crate::supervisor::OWN;
+use crate::{PlannerError, proxy};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -207,7 +205,7 @@ pub enum Undigest {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[must_use]
-pub fn endpoint(os: Os, home: Home<'_>) -> PathBuf {
+pub fn endpoint(os: Os, home: EngineHome<'_>) -> PathBuf {
     match os {
         Os::Macos => kept(home, Own::Guest).join(FORWARDED),
         Os::Linux => PathBuf::from(SOCKET),
@@ -266,19 +264,19 @@ pub(crate) fn log_config(Logs { max_size: Size(size), max_files }: Logs) -> Host
     HostConfigLogConfig { typ: Some("json-file".to_owned()), config: Some(config) }
 }
 
-pub fn gateway(bridge: Option<NetworkInspect>) -> Result<Gateway, PlanError> {
+pub fn gateway(bridge: Option<NetworkInspect>) -> Result<Gateway, PlannerError> {
     let configs = bridge.and_then(|network| network.ipam?.config).into_iter().flatten();
     let address = configs.filter_map(|config| config.gateway).find_map(|stated| match stated.parse::<IpAddr>() {
         Ok(IpAddr::V4(address)) => Some(Ok(address)),
         Ok(IpAddr::V6(_)) => None,
-        Err(source) => Some(Err(PlanError::Gateway(source))),
+        Err(source) => Some(Err(PlannerError::Gateway(source))),
     });
-    Ok(Gateway::Bridge(address.transpose()?.ok_or(PlanError::Bridgeless)?))
+    Ok(Gateway::Bridge(address.transpose()?.ok_or(PlannerError::Bridgeless)?))
 }
 
-pub fn daemon(version: SystemVersion, info: SystemInfo, gateway: Gateway) -> Result<Daemon, PlanError> {
+pub fn daemon(version: SystemVersion, info: SystemInfo, gateway: Gateway) -> Result<Daemon, PlannerError> {
     const SNAPSHOTTER: [&str; 2] = ["driver-type", "io.containerd.snapshotter.v1"];
-    let (system, architecture) = version.os.zip(version.arch).ok_or(PlanError::Platformless)?;
+    let (system, architecture) = version.os.zip(version.arch).ok_or(PlannerError::Platformless)?;
     #[expect(clippy::expect_used, reason = "A platform builder given its operating system and architecture holds every field its build requires")]
     let platform = PlatformBuilder::default().os(system.as_str()).architecture(architecture.as_str()).build().expect("a platform of both fields");
     let store = if info.driver_status.iter().flatten().any(|pair| *pair == SNAPSHOTTER) { Store::Containerd } else { Store::Graph };
@@ -299,7 +297,7 @@ pub fn wanted(
     now: Timestamp,
     observed: &[ContainerInspectResponse],
     records: &BTreeMap<String, deadline::Record>,
-) -> Result<Wanted, PlanError> {
+) -> Result<Wanted, PlannerError> {
     let named_as = name(project, container.id.name());
     let replaced = observed.iter().find(|held| named(held) == Some(named_as.as_str()));
     let held = replaced.and_then(|held| deadline::due(held.id.as_ref().and_then(|id| records.get(id)), inspected(held)));
@@ -310,7 +308,7 @@ pub fn wanted(
     created(project, container, ContainerCreateBody::default(), gateway, image, deadline, &nev![network(project).name])
 }
 
-pub fn parts(project: &Project, formed: Vec<Formed<'_>>, containers: &[Container<Keep>], daemon: &Daemon) -> Result<Vec<NEVec<Wanted>>, NEVec<PlanError>> {
+pub fn parts(project: &Project, formed: Vec<Formed<'_>>, containers: &[Container<Keep>], daemon: &Daemon) -> Result<Vec<NEVec<Wanted>>, NEVec<PlannerError>> {
     let shared = network(project).name;
     let session = match project {
         Project::Fixture { label, own: _ } => label.to_string(),
@@ -343,14 +341,17 @@ pub fn parts(project: &Project, formed: Vec<Formed<'_>>, containers: &[Container
     });
     let refused = unaliased.into_iter().cloned().chain(clashed).chain(doubled).collect::<Vec<_>>();
     let (images, unimaged): (Vec<_>, Vec<_>) = ported.iter().map(|(_, _, member, _)| image(*member, daemon)).partition_result();
-    let failed = iter::chain(NEVec::try_from_vec(refused).map(PlanError::Refused), NEVec::try_from_vec(unported.collect()).map(|ports| PlanError::Unported { ports }));
+    let failed = iter::chain(
+        NEVec::try_from_vec(refused).map(|refusals| PlannerError::Plan(zirbana_plan::PlanError::Refused(refusals))),
+        NEVec::try_from_vec(unported.collect()).map(|ports| PlannerError::Plan(zirbana_plan::PlanError::Unported { ports })),
+    );
     NEVec::try_from_vec(failed.chain(unimaged).collect()).map_or(Ok(()), Err)?;
     let (flags, fronted) = proxy::fronted(fronts.iter().map(|(front, _)| front)).map_err(NEVec::new)?;
     let joined = NEVec::from((shared.clone(), fronts.iter().map(|(front, _)| name(project, front.name)).unique().collect()));
     let published = fronts.iter().map(|(front, held)| (front.port, *held)).collect::<Vec<_>>();
-    let made = |instance: &Name, role: (bool, Routing), image: &Image, (alias, unit, loopback): (Name, Service, Result<Option<NonZero<u16>>, NonZero<u16>>)| -> Result<Wanted, PlanError> {
+    let made = |instance: &Name, role: (bool, Routing), image: &Image, (alias, unit, loopback): (Name, Service, Result<Option<NonZero<u16>>, NonZero<u16>>)| -> Result<Wanted, PlannerError> {
         let Service { name: _, command, env, variables, user, port, volume, ready, stop, uploads } = unit;
-        let held = loopback.map_err(|unheld| PlanError::Unported { ports: nev![(alias.clone(), unheld)] })?;
+        let held = loopback.map_err(|unheld| PlannerError::Plan(zirbana_plan::PlanError::Unported { ports: nev![(alias.clone(), unheld)] }))?;
         let (networks, bindings, added, uploads) = match role {
             (true, Routing::Direct | Routing::Proxied) => (joined.clone(), published.clone(), flags.as_slice(), iter::chain(uploads, [fronted.clone()]).collect()),
             (false, Routing::Proxied) => (nev![name(project, instance)], Vec::new(), [].as_slice(), uploads),
@@ -376,12 +377,13 @@ pub fn parts(project: &Project, formed: Vec<Formed<'_>>, containers: &[Container
             ..ContainerCreateBody::default()
         };
         let keep = Keep { start: Start::Manual, restart: Restart::Never, ready: Some(ready), stop, .. };
-        let id = Id::try_from(alias).map_err(|refusal| PlanError::Refused(nev![refusal]))?;
+        let id = Id::try_from(alias).map_err(|refusal| PlannerError::Plan(zirbana_plan::PlanError::Refused(nev![refusal])))?;
         let row = Container { id, image: (), command: Some(command), lifetime: Lifetime::Ephemeral, keep, port: Some(port), on: (), .. };
         Ok(Wanted { started: true, uploads, ..created(project, &row, base, daemon.gateway, image, None, &networks)? })
     };
     let machines = iter::zip(ported, &images).map(|((instance, role, _, units), image)| {
-        let units = units.into_nonempty_iter().map(|unit| unit.map_err(|refusal| PlanError::Refused(nev![refusal])).and_then(|unit| made(&instance, role, image, unit)));
+        let units =
+            units.into_nonempty_iter().map(|unit| unit.map_err(|refusal| PlannerError::Plan(zirbana_plan::PlanError::Refused(nev![refusal]))).and_then(|unit| made(&instance, role, image, unit)));
         units.collect::<Result<NEVec<_>, _>>().map_err(NEVec::new)
     });
     machines.collect()
@@ -389,20 +391,20 @@ pub fn parts(project: &Project, formed: Vec<Formed<'_>>, containers: &[Container
 
 pub fn unit(project: &Project, instance: &Name, unit: Option<&str>) -> Result<String, Refusal> { suffixed(instance, unit).map(|called| name(project, &called)) }
 
-pub fn containers(project: &Project, instance: &Name, services: &NEVec<Service>) -> Result<NEVec<String>, PlanError> {
+pub fn containers(project: &Project, instance: &Name, services: &NEVec<Service>) -> Result<NEVec<String>, PlannerError> {
     let names = services.nonempty_iter().map(|held| unit(project, instance, held.name)).collect::<NEVec<_>>();
     let refused = names.iter().filter_map(|name| name.as_ref().err().cloned()).collect();
-    NEVec::try_from_vec(refused).map_or(Ok(()), |refused| Err(PlanError::Refused(refused)))?;
-    names.into_nonempty_iter().map(|name| name.map_err(|refusal| PlanError::Refused(nev![refusal]))).collect()
+    NEVec::try_from_vec(refused).map_or(Ok(()), |refused| Err(PlannerError::Plan(zirbana_plan::PlanError::Refused(refused))))?;
+    names.into_nonempty_iter().map(|name| name.map_err(|refusal| PlannerError::Plan(zirbana_plan::PlanError::Refused(nev![refusal])))).collect()
 }
 
-pub fn image(member: Member, daemon: &Daemon) -> Result<Image, PlanError> {
+pub fn image(member: Member, daemon: &Daemon) -> Result<Image, PlannerError> {
     match pin(member) {
         Pin::Published { reference, digest } => Ok(referenced(reference, digest)),
         Pin::Built(built) => {
             let platform = &daemon.platform;
             let serves = |key: &str| key.split_once('/').is_some_and(|(os, arch)| *platform.os() == oci_spec::image::Os::from(os) && *platform.architecture() == Arch::from(arch));
-            let (_, digests) = built.platforms.iter().find(|(key, _)| serves(key)).ok_or_else(|| PlanError::Unbuilt { platform: Box::new(platform.clone()) })?;
+            let (_, digests) = built.platforms.iter().find(|(key, _)| serves(key)).ok_or_else(|| PlannerError::Unbuilt { platform: Box::new(platform.clone()) })?;
             let held = *stored(digests, daemon.store);
             let registries = built.repositories.nonempty_iter().map(|repository| Route::Registry { reference: format!("{repository}@{}", digests.manifest), signer: None });
             let routes = registries.chain([Route::Build { built: built.clone(), platform: platform.clone() }]).collect();
@@ -411,13 +413,13 @@ pub fn image(member: Member, daemon: &Daemon) -> Result<Image, PlanError> {
     }
 }
 
-pub fn tunnelled(backend: &Name, app: &Name, port: u16, digests: &Digests<Digest>, daemon: &Daemon) -> Result<Image, PlanError> {
+pub fn tunnelled(backend: &Name, app: &Name, port: u16, digests: &Digests<Digest>, daemon: &Daemon) -> Result<Image, PlannerError> {
     let held = stored(digests, daemon.store);
     let reference = format!("{}:{port}/{backend}/{app}@{}", Ipv4Addr::LOCALHOST, digests.manifest);
-    daemon.loopback.ok_or(PlanError::Untunnelled).map(|()| Image { name: held.to_string(), digest: held.clone(), routes: nev![Route::Registry { reference, signer: None }] })
+    daemon.loopback.ok_or(PlannerError::Untunnelled).map(|()| Image { name: held.to_string(), digest: held.clone(), routes: nev![Route::Registry { reference, signer: None }] })
 }
 
-pub fn images<'reference, 'pull, R>(reads: R, decoded: Result<&AuthConfig, &AuthConfigError>) -> Result<HashMap<&'reference Reference, Image>, PlanError>
+pub fn images<'reference, 'pull, R>(reads: R, decoded: Result<&AuthConfig, &AuthConfigError>) -> Result<HashMap<&'reference Reference, Image>, PlannerError>
 where R: IntoIterator<Item = (&'reference Reference, &'pull Pull)> {
     let read = |reference: &Reference, digest: &Digest, signer: Option<&Signer>| Image {
         name: reference.to_string(),
@@ -435,12 +437,12 @@ where R: IntoIterator<Item = (&'reference Reference, &'pull Pull)> {
         Refusal::Unresolved { subject: Subject::Image(reference.to_string()), names: Subject::Registry(host), within }
     };
     Err(match decoded {
-        Ok(AuthConfig { auths: _ }) => PlanError::Refused(unsigned.into_nonempty_iter().map(unheld).collect()),
-        Err(error) => PlanError::Unsigned { pulls: unsigned, source: error.clone() },
+        Ok(AuthConfig { auths: _ }) => PlannerError::Plan(zirbana_plan::PlanError::Refused(unsigned.into_nonempty_iter().map(unheld).collect())),
+        Err(error) => PlannerError::Unsigned { pulls: unsigned, source: error.clone() },
     })
 }
 
-pub fn registry(gateway: Gateway) -> Result<Wanted, PlanError> {
+pub fn registry(gateway: Gateway) -> Result<Wanted, PlannerError> {
     const PIN: &str = "ghcr.io/distribution/distribution:3.1.2@sha256:d106962e6fe3fa69c178cec77eeeee5edb626b8df6535b7bd6b95e658a0a5ca9";
     const DIGEST: &str = zirbana_document::digest(PIN).unwrap();
     const PORT: NonZero<u16> = NonZero::new(5000).unwrap();
@@ -452,12 +454,12 @@ pub fn registry(gateway: Gateway) -> Result<Wanted, PlanError> {
     let host_config = HostConfig { mounts: Some(vec![store]), port_bindings: Some(ports), ..HostConfig::default() };
     let base = ContainerCreateBody { exposed_ports: Some(vec![exposed]), host_config: Some(host_config), ..ContainerCreateBody::default() };
     let keep = Keep { start: Start::Boot, restart: Restart::Always, ready: Some(Ready::Probe { probe: Probe::Http(http), .. }), .. };
-    let row = Container { id: Id::try_from(distribution).map_err(|refusal| PlanError::Refused(nev![refusal]))?, image: (), keep, port: Some(PORT), on: (), .. };
+    let row = Container { id: Id::try_from(distribution).map_err(|refusal| PlannerError::Plan(zirbana_plan::PlanError::Refused(nev![refusal])))?, image: (), keep, port: Some(PORT), on: (), .. };
     created(&Project::Registry, &row, base, gateway, &referenced(PIN, DIGEST), None, &nev![network(&Project::Registry).name])
 }
 
-pub fn carries(held: &ImageInspect, image: &Image) -> Result<bool, PlanError> {
-    let refused = |found: &str, source: Undigest| PlanError::Undigested { image: image.name.clone(), found: found.to_owned(), source };
+pub fn carries(held: &ImageInspect, image: &Image) -> Result<bool, PlannerError> {
+    let refused = |found: &str, source: Undigest| PlannerError::Undigested { image: image.name.clone(), found: found.to_owned(), source };
     let id = held.id.as_deref().map(|id| id.parse::<Digest>().map_err(|source| refused(id, source.into())));
     let entries = held.repo_digests.iter().flatten().map(|entry| {
         let reference = entry.parse::<Reference>().map_err(|source| refused(entry, source.into()))?;
@@ -468,13 +470,13 @@ pub fn carries(held: &ImageInspect, image: &Image) -> Result<bool, PlanError> {
     Ok(digests.contains(&image.digest))
 }
 
-pub fn config_hash(body: &ContainerCreateBody) -> Result<String, PlanError> {
+pub fn config_hash(body: &ContainerCreateBody) -> Result<String, PlannerError> {
     let body = body.clone();
     let bytes = serde_jcs::to_vec(&ContainerCreateBody { labels: None, host_config: body.host_config.map(cleared), ..body })?;
     Ok(hex::encode(Hash::hash(&bytes)))
 }
 
-pub fn planned(project: &Project, wanted: &[Wanted], parts: &[NEVec<Wanted>], observed: &Observed) -> Result<Steps, PlanError> {
+pub fn planned(project: &Project, wanted: &[Wanted], parts: &[NEVec<Wanted>], observed: &Observed) -> Result<Steps, PlannerError> {
     let Observed { containers: observed, networks, listed, volumes } = observed;
     let staged = iter::chain(wanted.iter().map(|row| (0, row)), parts.iter().flat_map(|part| part.iter().enumerate())).collect::<Vec<_>>();
     let spelled = project.to_string();
@@ -502,7 +504,7 @@ pub fn planned(project: &Project, wanted: &[Wanted], parts: &[NEVec<Wanted>], ob
     let taken = taken.map(|(name, held)| (name, Holder::Network(short(held.id.as_ref()))));
     let claimed = mounted.keys().filter(|volume| existing.get(*volume).is_some_and(|labels| foreign(Some(labels)))).map(|volume| ((*volume).to_owned(), Holder::Volume));
     let refused = occupied.chain(taken).chain(claimed).map(|(name, holder)| Held { name, holder }).collect();
-    NEVec::try_from_vec(refused).map_or(Ok(()), |refused| Err(PlanError::Held(refused)))?;
+    NEVec::try_from_vec(refused).map_or(Ok(()), |refused| Err(PlannerError::Held(refused)))?;
     let ours = observed.iter().filter(|held| !foreign(inspected(held))).filter_map(|held| Some((named(held)?, held))).collect::<BTreeMap<_, _>>();
     let changed = |row: &Wanted| {
         let Some(held) = ours.get(row.name.as_str()) else { return Change::Create(row.clone()) };
@@ -560,7 +562,7 @@ fn created<I>(
     image: &Image,
     deadline: Option<Timestamp>,
     networks: &NEVec<String>,
-) -> Result<Wanted, PlanError> {
+) -> Result<Wanted, PlannerError> {
     let Container { id, image: _, command, env, lifetime, keep: Keep { start, restart, attempts, ready, stop: Stop { signal, within: stop } }, port: _, logs, on: () } = container;
     let name = name(project, id.name());
     let (renewal, auto_remove) = match lifetime {

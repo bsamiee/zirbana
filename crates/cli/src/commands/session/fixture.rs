@@ -17,12 +17,12 @@ use zirbana_drivers::docker::{Docker, changed, daemon, inspected};
 use zirbana_drivers::share::postgres::{Fixture, Template, fixed, numbered, read, templated};
 use zirbana_drivers::share::{Procedure, carried, planned};
 use zirbana_drivers::{DriverError, locked};
-use zirbana_planner::PlanError;
+use zirbana_plan::folder::{EngineHome, Own, kept};
+use zirbana_plan::{Connection, outputs};
+use zirbana_planner::PlannerError;
 use zirbana_planner::docker::{Change, Formed, Observed, Project, containers, network, parts};
-use zirbana_planner::folder::{Home, Own, kept};
 use zirbana_planner::session::fixture_owner;
 use zirbana_planner::share::{FIXTURE_REPLICAS, Wanted, template};
-use zirbana_planner::variables::{Connection, outputs};
 use zirbana_store::{Holds, Part, Record, StoreError, drawn, ported, shared};
 
 use crate::commands::up::redrawn;
@@ -67,7 +67,7 @@ pub(super) async fn started(
     };
     let (category, member) = interface(Category::RelationalDatabase).instance;
     let (instance, machined) = (instance(category), form(category, member).ok_or(EngineError::Formless { category, member })?);
-    let unrecorded = || EngineError::from(PlanError::Unrecorded { instance: instance.clone() });
+    let unrecorded = || EngineError::from(PlannerError::Plan(zirbana_plan::PlanError::Unrecorded { instance: instance.clone() }));
     let folder = match (&postgres.structure, root.get()) {
         (None, _) => None,
         (Some(structure), Some(held)) => Some(held.join(&*structure.folder)),
@@ -75,7 +75,7 @@ pub(super) async fn started(
             let engine_home = home.to_owned();
             let walked = tokio::task::spawn_blocking(move || -> io::Result<PathBuf> {
                 let working = fs_err::canonicalize(".")?;
-                let entries = working.ancestors().map(|ancestor| (ancestor, kept(Home::User(&engine_home), Own::Root { root: ancestor })));
+                let entries = working.ancestors().map(|ancestor| (ancestor, kept(EngineHome::User(&engine_home), Own::Root { root: ancestor })));
                 let mut recorded = entries.map(|(ancestor, entry)| fs_err::exists(entry).map(|held| held.then_some(ancestor)));
                 Ok(match recorded.find_map(Result::transpose).transpose()? {
                     Some(deepest) => deepest.to_owned(),
@@ -91,7 +91,7 @@ pub(super) async fn started(
     let named = template(&serde_jcs::to_vec(&asked.request)?, files.as_ref());
     let (project, lock) = match asked.instance {
         FixtureInstance::Shared =>
-            (Project::Fixture { label: label.clone(), own: None }, Some(locked(kept(Home::User(home), Own::FixtureLock { instance: instance.as_ref() }), fs_err::File::lock).await?)),
+            (Project::Fixture { label: label.clone(), own: None }, Some(locked(kept(EngineHome::User(home), Own::FixtureLock { instance: instance.as_ref() }), fs_err::File::lock).await?)),
         FixtureInstance::Own => (Project::Fixture { label: label.clone(), own: Some((process::id(), handle)) }, None),
     };
     let wanted = [Part { instance: instance.clone(), volume: None, secrets: machined.secrets() }];

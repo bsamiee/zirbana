@@ -1,7 +1,7 @@
 use nonempty_collections::NEVec;
 use rstest::rstest;
 use zirbana_document::{Attempts, By, Document, DocumentError, Duration, Field, Id, Kind, Name, Os, Ready, Refusal, Restart, Scope, Start, Stop, Subject, Supervisor};
-use zirbana_resolver::{Keep, Placement, Resources, placed, resolved};
+use zirbana_plan::{Keep, Placement, Resources, placed, resolved};
 
 use crate::document::{decode, thing};
 

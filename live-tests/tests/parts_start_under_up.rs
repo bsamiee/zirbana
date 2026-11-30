@@ -23,7 +23,7 @@ use zirbana_document::{Category, Generated, Member, Name, ServiceMode, form};
 use zirbana_drivers::DriverError;
 use zirbana_drivers::docker::{Docker, changed, daemon, observed, reached};
 use zirbana_executor::applied;
-use zirbana_planner::PlanError;
+use zirbana_planner::PlannerError;
 use zirbana_planner::docker::{Change, Formed, Image, Observed, Steps, Wanted, network, parts, planned, project, published};
 use zirbana_store::{Part, Record, StoreError, drawn, ported, updated};
 
@@ -37,9 +37,9 @@ enum Unstarted {
     #[error("drivers failed: {0:?}")]
     Drivers(NEVec<DriverError>),
     #[error("planning failed: {0:?}")]
-    Plans(NEVec<PlanError>),
+    Plans(NEVec<PlannerError>),
     #[error(transparent)]
-    Plan(#[from] PlanError),
+    Plan(#[from] PlannerError),
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error(transparent)]
@@ -50,8 +50,8 @@ enum Unstarted {
     Io(#[from] io::Error),
 }
 
-impl From<NEVec<PlanError>> for Unstarted {
-    fn from(value: NEVec<PlanError>) -> Self { Self::Plans(value) }
+impl From<NEVec<PlannerError>> for Unstarted {
+    fn from(value: NEVec<PlannerError>) -> Self { Self::Plans(value) }
 }
 
 struct Case<'case> {

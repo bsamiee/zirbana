@@ -15,8 +15,8 @@ use zirbana_drivers::DriverError;
 use zirbana_drivers::docker::sweep::{cleared, observed, renewed};
 use zirbana_drivers::docker::{Docker, local};
 use zirbana_drivers::supervisor::{On, held, tidied, timed};
+use zirbana_plan::folder::{EngineHome, Own, kept};
 use zirbana_planner::docker::endpoint;
-use zirbana_planner::folder::{Home, Own, kept};
 use zirbana_planner::supervisor::{State, tend};
 use zirbana_planner::tend::{Trim, renewing, swept, trimmed};
 
@@ -26,7 +26,7 @@ use crate::host::{processors, runtime};
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn run(scope: Scope, home: Option<&Path>) -> Result<(), EngineError> {
-    let home = home.map_or(Home::System, |home| Home::new(scope, home));
+    let home = home.map_or(EngineHome::System, |home| EngineHome::new(scope, home));
     let bound = processors()?;
     runtime()?.block_on(async {
         let Some(_lock) = locked(home).await? else { return Ok(()) };
@@ -41,7 +41,7 @@ pub(crate) fn run(scope: Scope, home: Option<&Path>) -> Result<(), EngineError> 
 }
 
 pub(crate) async fn tended(home: &Path, bound: NonZero<usize>) {
-    let home = Home::User(home);
+    let home = EngineHome::User(home);
     match timed(On::Here(SYSTEM), Scope::User, &tend(home)).await {
         Ok(Some(State::Loaded | State::Unloaded)) => return,
         Ok(None) => (),
@@ -64,7 +64,7 @@ pub(crate) async fn tended(home: &Path, bound: NonZero<usize>) {
     }
 }
 
-async fn locked(home: Home<'_>) -> Result<Option<fs_err::File>, EngineError> {
+async fn locked(home: EngineHome<'_>) -> Result<Option<fs_err::File>, EngineError> {
     let (folder, lock) = (kept(home, Own::Folder), kept(home, Own::TendLock));
     let file = lock.clone();
     let taking = task::spawn_blocking(move || -> io::Result<Option<fs_err::File>> {
@@ -82,7 +82,7 @@ async fn locked(home: Home<'_>) -> Result<Option<fs_err::File>, EngineError> {
     taking.await.map_err(io::Error::from).and_then(|taken| taken).map_err(|source| EngineError::Io { operation: Operation::Lock(lock), source })
 }
 
-async fn sweep(docker: Option<&Docker>, home: Home<'_>, bound: NonZero<usize>) -> Result<(), NEVec<DriverError>> {
+async fn sweep(docker: Option<&Docker>, home: EngineHome<'_>, bound: NonZero<usize>) -> Result<(), NEVec<DriverError>> {
     let now = Timestamp::now();
     let trimming = async {
         let trim = trimmed(SYSTEM, home, &held(SYSTEM, home).await?, now);

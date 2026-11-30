@@ -11,8 +11,8 @@ use std::time::SystemTime;
 use sysexits::ExitCode;
 use tempfile::TempDir;
 use zirbana_document::Os;
+use zirbana_plan::folder::{EngineHome, Own, Subfolder, kept};
 use zirbana_planner::docker::endpoint;
-use zirbana_planner::folder::{Home, Own, Subfolder, kept};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -86,8 +86,8 @@ fn a_sweep_where_docker_does_not_run_rotates_and_removes_logs_and_copies_and_exi
 fn a_sweep_removes_each_root_whose_folder_is_gone_and_each_staging_file_older_than_the_previous_sweep() -> io::Result<()> {
     let home = TempDir::new()?;
     let (standing, deleted) = (home.path().join("standing"), home.path().join("deleted"));
-    let roots = kept(Home::User(home.path()), Own::In(Subfolder::Roots));
-    let (held, gone) = (kept(Home::User(home.path()), Own::Root { root: &standing }), kept(Home::User(home.path()), Own::Root { root: &deleted }));
+    let roots = kept(EngineHome::User(home.path()), Own::In(Subfolder::Roots));
+    let (held, gone) = (kept(EngineHome::User(home.path()), Own::Root { root: &standing }), kept(EngineHome::User(home.path()), Own::Root { root: &deleted }));
     let (left, writing) = (roots.join(".tmpLeft00"), roots.join(".tmpWrite0"));
     fs_err::create_dir_all(&roots)?;
     fs_err::create_dir_all(&standing)?;
@@ -114,7 +114,7 @@ fn a_sweep_while_another_holds_the_lock_leaves_the_folder_to_it_and_exits_zero()
     fs_err::write(agents.join(format!("{WRITER}.plist")), plist(WRITER, EIGHT_BYTES))?;
     fs_err::write(logs.join(format!("{WRITER}.log")), "0123456789\n")?;
     let first = logs.join(format!("{WRITER}.log.1"));
-    let lock = fs_err::OpenOptions::new().create(true).truncate(false).write(true).open(kept(Home::User(home.path()), Own::TendLock))?;
+    let lock = fs_err::OpenOptions::new().create(true).truncate(false).write(true).open(kept(EngineHome::User(home.path()), Own::TendLock))?;
     lock.lock()?;
     let held = tended(home.path())?;
     let rotated_while_held = fs_err::exists(&first)?;
@@ -131,7 +131,7 @@ fn a_sweep_while_another_holds_the_lock_leaves_the_folder_to_it_and_exits_zero()
 #[test]
 fn a_trim_failure_and_an_unusable_docker_socket_fail_the_sweep_in_that_order_whatever_the_user() -> io::Result<()> {
     let home = TempDir::new()?;
-    let (agents, logs, socket) = (home.path().join("Library/LaunchAgents"), home.path().join(".zirbana/logs"), endpoint(Os::Macos, Home::User(home.path())));
+    let (agents, logs, socket) = (home.path().join("Library/LaunchAgents"), home.path().join(".zirbana/logs"), endpoint(Os::Macos, EngineHome::User(home.path())));
     let fourth = logs.join(format!("{WRITER}.log.4"));
     for place in [agents.as_path(), fourth.as_path(), socket.parent().unwrap_or_else(|| home.path())] {
         fs_err::create_dir_all(place)?;

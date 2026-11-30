@@ -13,9 +13,9 @@ use rstest::rstest;
 use serde_json::json;
 use tempfile::TempDir;
 use zirbana_document::{Daemon, Name, Os, Scope};
-use zirbana_planner::folder::{Home, Own, kept};
+use zirbana_plan::Keep;
+use zirbana_plan::folder::{EngineHome, Own, kept};
 use zirbana_planner::supervisor::{Status, files, prefixed, shown, tend, timer};
-use zirbana_resolver::Keep;
 
 use crate::support::{awaited, daemon, succeeded};
 
@@ -70,7 +70,7 @@ fn loaded(here: &Here, domain: Domain, daemon: &Daemon<Keep, Scope>) -> io::Resu
     let rendered =
         files(Os::Macos, &prefixed(&Name::try_new(BACKEND).map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?), daemon, here.own.path()).map_err(io::Error::other)?;
     let bytes = rendered.into_values().next().ok_or(io::ErrorKind::NotFound)?;
-    let folder = kept(Home::new(daemon.scope, here.own.path()), Own::Folder);
+    let folder = kept(EngineHome::new(daemon.scope, here.own.path()), Own::Folder);
     let (root, target, file) = match domain {
         Domain::Gui => (false, format!("gui/{}", here.uid), here.home.join("Library/LaunchAgents")),
         Domain::User => (false, format!("user/{}", here.uid), here.home.join("Library/LaunchAgents")),
@@ -79,7 +79,7 @@ fn loaded(here: &Here, domain: Domain, daemon: &Daemon<Keep, Scope>) -> io::Resu
     let file = file.join(format!("{label}.plist"));
     let folders = [folder.join("logs"), folder].into_iter().rev().filter_map(|made| fs_err::exists(&made).map(|held| (!held).then_some(made)).transpose());
     let folders = folders.collect::<io::Result<Vec<_>>>()?;
-    let guard = Loaded { target: format!("{target}/{label}"), root, files: vec![file.clone(), kept(Home::new(daemon.scope, here.own.path()), Own::Log { name: &label })], folders };
+    let guard = Loaded { target: format!("{target}/{label}"), root, files: vec![file.clone(), kept(EngineHome::new(daemon.scope, here.own.path()), Own::Log { name: &label })], folders };
     if !guard.folders.is_empty() {
         succeeded(run(root, "mkdir", &guard.folders)?)?;
     }
@@ -120,7 +120,7 @@ fn a_job_kept_on_failure_restarts_after_a_signal_or_a_code_and_never_after_succe
     let here = here()?;
     let (_guard, label, bootstrapped) = loaded(&here, Domain::Gui, &daemon(Os::Macos, BACKEND, &json!([{ "id": format!("daemon:{name}"), "command": ["/bin/sh", "-c", script], "scope": "user" }]))?)?;
     assert!(bootstrapped.status.success(), "`launchctl bootstrap` of {label} exited {}: {}", bootstrapped.status, String::from_utf8_lossy(&bootstrapped.stderr));
-    let log = kept(Home::User(here.own.path()), Own::Log { name: &label });
+    let log = kept(EngineHome::User(here.own.path()), Own::Log { name: &label });
     let counted = || Ok(fs_err::read_to_string(&log).or_else(|error| if error.kind() == io::ErrorKind::NotFound { Ok(String::new()) } else { Err(error) })?.lines().count());
     let ran = awaited(20, counted, |ran| *ran > 1)?;
     let reading = awaited(5, || listed(false, &label), |status| !matches!(status, Status::Running { pid: _ }))?;
@@ -135,10 +135,10 @@ fn the_timer_runs_its_copy_and_once_its_engine_folder_is_gone_removes_itself_at_
     const VERSION: &str = env!("CARGO_PKG_VERSION");
     let here = here()?;
     let home = here.own.path();
-    let (label, target) = (tend(Home::User(home)), format!("{domain}/{}", here.uid));
-    let rendered = timer(Os::Macos, Home::User(home)).map_err(io::Error::other)?;
+    let (label, target) = (tend(EngineHome::User(home)), format!("{domain}/{}", here.uid));
+    let rendered = timer(Os::Macos, EngineHome::User(home)).map_err(io::Error::other)?;
     let [(file, bytes)] = <[_; 1]>::try_from(rendered.into_iter().collect::<Vec<_>>()).map_err(|files| io::Error::other(format!("one property list, not {files:?}")))?;
-    let (copy, said) = (kept(Home::User(home), Own::Engine { version: VERSION }), home.join("said"));
+    let (copy, said) = (kept(EngineHome::User(home), Own::Engine { version: VERSION }), home.join("said"));
     for folder in [copy.parent(), file.parent()] {
         fs_err::create_dir_all(folder.ok_or(io::ErrorKind::NotFound)?)?;
     }
@@ -151,7 +151,7 @@ fn the_timer_runs_its_copy_and_once_its_engine_folder_is_gone_removes_itself_at_
     fired()?;
     let read = || fs_err::read_to_string(&said).or_else(|error| if error.kind() == io::ErrorKind::NotFound { Ok(String::new()) } else { Err(error) });
     let printed = awaited(10, read, |text| !text.is_empty())?;
-    fs_err::remove_dir_all(kept(Home::User(home), Own::Folder))?;
+    fs_err::remove_dir_all(kept(EngineHome::User(home), Own::Folder))?;
     fired()?;
     let printing = || Ok(run(false, "launchctl", ["print", &format!("{target}/{label}")])?.status.code());
     let loaded = awaited(10, printing, |code| *code != Some(0))?;

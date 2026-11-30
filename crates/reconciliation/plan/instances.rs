@@ -6,8 +6,8 @@ use nonempty_collections::NEBTreeSet;
 use zirbana_document::{By, Category, Document, Environment, Field, Form, Id, Kind, Member, MemberOverride, Move, On, Owner, Place, Refusal, Serve, Served, Subject, Thing, grouped, interface};
 
 use crate::placement::{landed_on, membered, serving};
+use crate::resolution::split;
 use crate::shares::Share;
-use crate::split;
 
 // --- [MODELS] --------------------------------------------------------------------------
 

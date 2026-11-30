@@ -91,9 +91,9 @@ fn a_piece_of_the_work_schema_left_out_takes_its_step_alone(#[case] edit: fn(&mu
 #[test]
 fn work_is_spelled_as_its_database_holds_it() -> Result<(), Refusal> {
     let sender = Owner::App { app: Id::try_from(Name::try_new("shop")?)?, key: "uploadQueue".parse()? };
-    let home = zirbana_resolver::Home::Here { retention: "7d".parse()?, senders: BTreeSet::from([sender]) };
-    let queue = zirbana_resolver::Work { name: Owner::App { app: Id::try_from(Name::try_new("portfolio")?)?, key: "uploadQueue".parse()? }, home };
-    let stream = zirbana_resolver::Work { name: Owner::Backend { name: Name::try_new("events")? }, home: zirbana_resolver::Home::There(Id::try_from(Name::try_new("media")?)?) };
+    let home = zirbana_plan::Home::Here { retention: "7d".parse()?, senders: BTreeSet::from([sender]) };
+    let queue = zirbana_plan::Work { name: Owner::App { app: Id::try_from(Name::try_new("portfolio")?)?, key: "uploadQueue".parse()? }, home };
+    let stream = zirbana_plan::Work { name: Owner::Backend { name: Name::try_new("events")? }, home: zirbana_plan::Home::There(Id::try_from(Name::try_new("media")?)?) };
     let want = vec![
         Row { name: "portfolio_uploadqueue".to_owned(), stream: false, home: Home::Here { retention: SignedDuration::from_hours(168), senders: BTreeSet::from(["shop_uploadqueue".to_owned()]) } },
         Row { name: "events".to_owned(), stream: true, home: Home::There { receiver: "media".to_owned() } },

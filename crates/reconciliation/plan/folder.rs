@@ -3,8 +3,6 @@ use std::path::{Path, PathBuf};
 use hmac_sha256::Hash;
 use zirbana_document::Scope;
 
-use crate::docker::guest::NAME;
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, derive_more::Display)]
@@ -33,19 +31,21 @@ macro_rules! product {
     };
 }
 
-pub(crate) use product;
-
 pub const SESSION: &str = "session";
+
+pub const GUEST: &str = "zirbana";
+
+pub const OWN: &str = concat!(product!(), ".");
 
 // --- [MODELS] --------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Home<'home> {
+pub enum EngineHome<'home> {
     User(&'home Path),
     System,
 }
 
-impl<'home> Home<'home> {
+impl<'home> EngineHome<'home> {
     #[must_use]
     pub const fn new(scope: Scope, home: &'home Path) -> Self {
         match scope {
@@ -92,14 +92,14 @@ pub enum Own<'name> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[must_use]
-pub fn kept(home: Home<'_>, own: Own<'_>) -> PathBuf {
+pub fn kept(home: EngineHome<'_>, own: Own<'_>) -> PathBuf {
     let folder = match home {
-        Home::User(home) => home.join(concat!(".", product!())),
-        Home::System => PathBuf::from(concat!("/var/lib/", product!())),
+        EngineHome::User(home) => home.join(concat!(".", product!())),
+        EngineHome::System => PathBuf::from(concat!("/var/lib/", product!())),
     };
     let programs = match home {
-        Home::User(_) => folder.clone(),
-        Home::System => PathBuf::from(concat!("/usr/local/sbin/", product!())),
+        EngineHome::User(_) => folder.clone(),
+        EngineHome::System => PathBuf::from(concat!("/usr/local/sbin/", product!())),
     };
     let joined = |subfolder: Subfolder| folder.join(subfolder.to_string());
     let run = |subfolder: Subfolder| programs.join(subfolder.to_string());
@@ -123,11 +123,12 @@ pub fn kept(home: Home<'_>, own: Own<'_>) -> PathBuf {
         Own::Reading { key } => joined(Subfolder::Readings).join(key),
         Own::Snapshot { key } => joined(Subfolder::Snapshots).join(key),
         Own::Root { root } => joined(Subfolder::Roots).join(digest(root)),
-        Own::Guest => joined(Subfolder::Lima).join(NAME),
+        Own::Guest => joined(Subfolder::Lima).join(GUEST),
         Own::GuestLock => joined(Subfolder::Lima).join("start.lock"),
         Own::Limactl => joined(Subfolder::Bin).join("limactl"),
         Own::Install => joined(Subfolder::Lib).join("install.sh"),
     }
 }
 
-pub(crate) fn digest(path: &Path) -> String { hex::encode(&Hash::hash(path.as_os_str().as_encoded_bytes())[..6]) }
+#[must_use]
+pub fn digest(path: &Path) -> String { hex::encode(&Hash::hash(path.as_os_str().as_encoded_bytes())[..6]) }

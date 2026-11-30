@@ -8,12 +8,12 @@ use zirbana_drivers::docker::{Docker, guest, observed};
 use zirbana_drivers::locked;
 use zirbana_drivers::secrets::{Downloaded, downloaded};
 use zirbana_drivers::supervisor::{self, On};
+use zirbana_plan::folder::{EngineHome, Own, kept};
+use zirbana_plan::{Resources, resolved, unheld};
 use zirbana_planner::docker::guest::Guest;
 use zirbana_planner::docker::{Steps, project};
-use zirbana_planner::folder::{Home, Own, kept};
-use zirbana_planner::plan::{Local, Plan, unheld};
+use zirbana_planner::plan::{Local, Plan};
 use zirbana_planner::supervisor::located;
-use zirbana_resolver::{Resources, resolved};
 
 use super::apply::carried_guest;
 use super::emit::{Written, emitted};
@@ -60,7 +60,7 @@ pub(crate) async fn local(written: &Written, document: &Document, host: &Host, b
         tended(home, bound).await;
     }
     let guarding = applying && matches!(SYSTEM, Os::Macos);
-    let lock = if guarding { Some(locked(kept(Home::User(home), Own::GuestLock), fs_err::File::lock).await?) } else { None };
+    let lock = if guarding { Some(locked(kept(EngineHome::User(home), Own::GuestLock), fs_err::File::lock).await?) } else { None };
     let guest = needed(document, host, !containers.is_empty()).await?;
     let restarting = matches!(guest, Some(Guest::Made { running: true, edits: Some(_) }));
     let held = if restarting { docker(host).await? } else { None };
@@ -99,14 +99,14 @@ pub(crate) async fn local(written: &Written, document: &Document, host: &Host, b
 pub(crate) fn run(environment: &Target, json: bool, host: &Host) -> Result<(), EngineError> {
     async fn placed(written: &Written, document: &Document, named: &Environment, host: &Host, bound: NonZero<usize>) -> Result<Plan, EngineError> {
         let refused = |refusals| written.refused(document, Some(named), refusals);
-        let placement = zirbana_resolver::placed(document, named).map_err(refused)?;
+        let placement = zirbana_plan::placed(document, named).map_err(refused)?;
         let cloudflare = match (document.bucketed(), &host.cloudflare_token) {
             (true, Some(token)) => Some(token),
             (true, None) => return Err(EngineError::Bucket { backend: document.backend.clone(), fault: Unbucketed::Tokenless }),
             (false, _) => None,
         };
-        let wanted = zirbana_resolver::secrets(document, named, &placement);
-        let doppler = matches!(zirbana_resolver::form(document, named, Served::Slot(Slot::SecretStore)), Some(Form::DopplerProject));
+        let wanted = zirbana_plan::secrets(document, named, &placement);
+        let doppler = matches!(zirbana_plan::form(document, named, Served::Slot(Slot::SecretStore)), Some(Form::DopplerProject));
         let (held, within) = if doppler && !wanted.is_empty() {
             let (project, config) = (&document.backend, named.id.name());
             let token = host.doppler_token.as_ref().ok_or_else(|| EngineError::Secretless { project: project.clone(), config: config.clone() })?;

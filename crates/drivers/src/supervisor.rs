@@ -31,8 +31,8 @@ use tokio::time::{self, Instant, MissedTickBehavior};
 use tokio_util::either::Either;
 use validated::Validated;
 use zirbana_document::{Binary, Daemon, Http, HttpPath, Name, Os, Probe, Program, Ready, Scope};
-use zirbana_planner::folder::{Home, Own, Subfolder, kept};
-use zirbana_planner::supervisor::{Change, File, Kind, OWN, Observed, Shown, State, folder, prefixed, uploaded};
+use zirbana_plan::folder::{EngineHome, OWN, Own, Subfolder, kept};
+use zirbana_planner::supervisor::{Change, File, Kind, Observed, Shown, State, folder, prefixed, uploaded};
 use zirbana_planner::tend::{Entry, Held, Trim};
 use zirbana_store::written;
 
@@ -106,7 +106,7 @@ pub async fn answered(on: On<'_>, scope: Scope, name: &str, ready: &Ready<NonZer
 
 pub async fn observed<K>(on: On<'_>, home: &Path, backend: &Name, environment: &Name, wanted: &[Daemon<K, Scope>], bound: NonZero<usize>) -> Result<Observed, NEVec<DriverError>> {
     let prefix = prefixed(backend, environment);
-    let places = [Scope::User, Scope::System].into_iter().flat_map(|scope| [folder(os(on), Home::new(scope, home)), kept(Home::new(scope, home), Own::In(Subfolder::Daemons))]);
+    let places = [Scope::User, Scope::System].into_iter().flat_map(|scope| [folder(os(on), EngineHome::new(scope, home)), kept(EngineHome::new(scope, home), Own::In(Subfolder::Daemons))]);
     let filing = stream::iter(places).map(async |place| named(on, &place, &prefix).await).buffer_unordered(bound.get()).collect::<Vec<_>>();
     let uploads = wanted.iter().filter_map(|daemon| uploaded(&prefix, daemon, home));
     let digesting = stream::iter(uploads).map(async |(copy, source)| {
@@ -236,7 +236,7 @@ pub async fn contents(on: On<'_>, paths: impl IntoIterator<Item = &Path>) -> Res
     Ok(held)
 }
 
-pub async fn held(os: Os, home: Home<'_>) -> Result<Held, DriverError> {
+pub async fn held(os: Os, home: EngineHome<'_>) -> Result<Held, DriverError> {
     let standing = |exists: bool| if exists { Entry::Standing } else { Entry::Gone };
     let staged = |file: PathBuf, metadata: &Metadata| -> Result<Entry, DriverError> {
         let modified = Timestamp::try_from(metadata.modified()?).map_err(|source| DriverError::Modified { file, source })?;
@@ -276,7 +276,7 @@ pub async fn held(os: Os, home: Home<'_>) -> Result<Held, DriverError> {
     Ok(Held { copies, jobs, logs, snapshots, roots })
 }
 
-pub async fn tidied(home: Home<'_>, trim: Trim, bound: NonZero<usize>) -> Result<(), NEVec<DriverError>> {
+pub async fn tidied(home: EngineHome<'_>, trim: Trim, bound: NonZero<usize>) -> Result<(), NEVec<DriverError>> {
     let gone = |removal: io::Result<()>| match removal {
         Err(absent) if absent.kind() == io::ErrorKind::NotFound => Ok(()),
         removal => Ok::<_, DriverError>(removal?),
@@ -351,11 +351,11 @@ async fn entries(place: &Path) -> Result<Vec<(PathBuf, Metadata)>, DriverError> 
 
 async fn laid(on: On<'_>, home: &Path, change: &Change, files: &BTreeMap<PathBuf, File>) -> Result<(), DriverError> {
     let Change { name, scope, act: _, upload, ready: _ } = change;
-    removed(on, *scope, [kept(Home::new(*scope, home), Own::Uploads { name })]).await?;
+    removed(on, *scope, [kept(EngineHome::new(*scope, home), Own::Uploads { name })]).await?;
     if let Some(upload) = upload {
         placed(on, *scope, upload).await?;
     }
-    succeeded(on, ran(on, command(on, *scope, "mkdir").arg("-p").arg(kept(Home::new(*scope, home), Own::In(Subfolder::Logs))), &[]).await?)?;
+    succeeded(on, ran(on, command(on, *scope, "mkdir").arg("-p").arg(kept(EngineHome::new(*scope, home), Own::In(Subfolder::Logs))), &[]).await?)?;
     for (path, File { kind, bytes }) in files {
         let mode = match kind {
             Kind::Service | Kind::Timer => 0o644,

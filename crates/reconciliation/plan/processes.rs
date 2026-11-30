@@ -4,9 +4,10 @@ use nonempty_collections::{IntoNonEmptyIterator as _, NEBTreeMap, NEBTreeSet, No
 use zirbana_document::Supervisor::Docker;
 use zirbana_document::{App, Command, Environment, Id, Kind, Process, ProcessReference, Refusal, Restart, Size, Start, Steady, Subject, Thing};
 
+use crate::Keep;
 use crate::keep::supervised;
 use crate::placement::{landing, row};
-use crate::{Keep, split};
+use crate::resolution::split;
 
 // --- [MODELS] --------------------------------------------------------------------------
 

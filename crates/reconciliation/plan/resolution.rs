@@ -1,12 +1,10 @@
-#![feature(default_field_values, deref_patterns, type_changing_struct_update)]
-
 use core::iter;
 use core::num::NonZero;
 
 use nonempty_collections::NEVec;
 use zirbana_document::{By, Category, Container, Daemon, Document, Field, Member, Os, ProcessReference, Refusal, Restart, Routing, Scope, Served, Start, Subject, grouped, interface, repeated};
 
-use crate::instances::landed;
+use crate::instances::{Instance, landed};
 use crate::keep::kept;
 use crate::shares::requested;
 
@@ -64,20 +62,3 @@ pub(crate) fn split<T, R>(things: impl Iterator<Item = (Option<T>, Vec<R>)>) -> 
         (kept, refused)
     })
 }
-
-// --- [COMPOSITION] ---------------------------------------------------------------------
-
-mod instances;
-mod keep;
-mod placement;
-mod processes;
-mod secrets;
-mod shares;
-
-// --- [EXPORTS] -------------------------------------------------------------------------
-
-pub use instances::{Hosting, Instance, Placed, form};
-pub use placement::{Placement, Routed, placed};
-pub use processes::Run;
-pub use secrets::secrets;
-pub use shares::{Home, Share, ShareKind, Work, spelled};

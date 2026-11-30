@@ -3,16 +3,11 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 use zirbana_document::traefik::FRONTS;
 use zirbana_document::{Name, Upload};
+use zirbana_plan::Front;
 
-use crate::PlanError;
+use crate::PlannerError;
 
 // --- [MODELS] --------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Front<'front> {
-    pub(crate) name: &'front Name,
-    pub(crate) port: core::num::NonZero<u16>,
-}
 
 #[derive(Serialize)]
 struct Configuration<'name> {
@@ -69,7 +64,7 @@ struct Server {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub fn routers<'unlocked>(held: Option<&[u8]>, unlocked: impl IntoIterator<Item = (&'unlocked Name, &'unlocked str)>) -> Result<Option<Vec<u8>>, PlanError> {
+pub fn routers<'unlocked>(held: Option<&[u8]>, unlocked: impl IntoIterator<Item = (&'unlocked Name, &'unlocked str)>) -> Result<Option<Vec<u8>>, PlannerError> {
     let exempted = unlocked.into_iter().map(|(front, spelling)| {
         let rule = format!("Path(`/{spelling}`) || PathPrefix(`/{spelling}/`)");
         (format!("{front}_bucket_{spelling}"), Router { entry_points: [front.as_ref()], rule, priority: 3, service: front.as_ref(), middlewares: Vec::new() })
@@ -80,7 +75,7 @@ pub fn routers<'unlocked>(held: Option<&[u8]>, unlocked: impl IntoIterator<Item 
     Ok((held != Some(written.as_slice())).then_some(written))
 }
 
-pub(crate) fn fronted<'front>(fronts: impl IntoIterator<Item = &'front Front<'front>> + Clone) -> Result<(Vec<String>, Upload), PlanError> {
+pub(crate) fn fronted<'front>(fronts: impl IntoIterator<Item = &'front Front<'front>> + Clone) -> Result<(Vec<String>, Upload), PlannerError> {
     let flags = fronts.clone().into_iter().flat_map(|Front { name, port }| {
         let entry = format!("--entryPoints.{name}");
         [format!("{entry}.address=:{port}"), format!("{entry}.http.sanitizePath=false"), format!("{entry}.transport.respondingTimeouts.readTimeout=0s")]

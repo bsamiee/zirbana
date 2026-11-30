@@ -1,8 +1,9 @@
 use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 
+use nonempty_collections::NEVec;
 use zirbana_document::{
-    Bucket, Capacity, Document, Environment, Network, Owner, ROOT_KEY, Secret, Setting, Subject, VariableName, Zone, backblaze, cloudflare, digitalocean, literal, machine_key, tailscale,
+    Bucket, Capacity, Document, Environment, Network, Owner, ROOT_KEY, Refusal, Secret, Setting, Subject, VariableName, Zone, backblaze, cloudflare, digitalocean, literal, machine_key, tailscale,
 };
 
 use crate::instances::Hosting;
@@ -45,4 +46,14 @@ pub fn secrets(document: &Document, environment: &Environment, placement: &Place
         wanted.entry(secret).or_insert(reader);
         wanted
     })
+}
+
+pub fn unheld(wanted: BTreeMap<Secret, Subject>, held: &BTreeSet<String>, within: &Subject) -> Result<(), NEVec<Refusal>> {
+    let holds = |secret: &Secret| match secret {
+        Secret::Named(name) => held.contains(name.as_ref()),
+        Secret::Credential(sets) => sets.iter().any(|set| set.iter().all(|name| held.contains(*name))),
+    };
+    let refused = wanted.into_iter().filter(|(secret, _)| !holds(secret));
+    let refused = refused.map(|(secret, reader)| Refusal::Unresolved { subject: reader, names: Subject::Secret(secret), within: Box::new(within.clone()) });
+    NEVec::try_from_vec(refused.collect()).map_or(Ok(()), Err)
 }

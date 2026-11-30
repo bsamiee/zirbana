@@ -17,8 +17,8 @@ use sysexits::ExitCode;
 use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use tempfile::TempDir;
 use zirbana_document::{Os, read};
+use zirbana_plan::folder::{EngineHome, Own, Subfolder, kept};
 use zirbana_planner::docker::endpoint;
-use zirbana_planner::folder::{Home, Own, Subfolder, kept};
 use zirbana_planner::session::label;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
@@ -77,7 +77,7 @@ struct Held {
 fn daemon(home: &Path) -> io::Result<Option<UnixListener>> {
     match SYSTEM {
         Os::Macos => {
-            let socket = endpoint(SYSTEM, Home::User(home));
+            let socket = endpoint(SYSTEM, EngineHome::User(home));
             fs_err::create_dir_all(socket.parent().ok_or(io::ErrorKind::NotFound)?)?;
             UnixListener::bind(socket).map(Some)
         }
@@ -85,7 +85,7 @@ fn daemon(home: &Path) -> io::Result<Option<UnixListener>> {
     }
 }
 
-fn socket(home: &Path) -> PathBuf { kept(Home::User(home), Own::Socket { version: VERSION }) }
+fn socket(home: &Path) -> PathBuf { kept(EngineHome::User(home), Own::Socket { version: VERSION }) }
 
 fn engine(home: &Path, role: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_FILE_ZIRBANA_CLI_zirbana"));
@@ -101,7 +101,7 @@ fn served(home: &Path, waits: &[&str]) -> io::Result<(Child, UnixStream)> {
 }
 
 fn attached(home: &Path, folder: &Path) -> io::Result<(Child, UnixStream)> {
-    fs_err::create_dir_all(kept(Home::User(home), Own::In(Subfolder::Session)))?;
+    fs_err::create_dir_all(kept(EngineHome::User(home), Own::In(Subfolder::Session)))?;
     let listener = UnixListener::bind(socket(home))?;
     let attach = engine(home, "attach").current_dir(folder).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let (connection, _) = listener.accept()?;
@@ -140,7 +140,7 @@ fn serve_answers_each_line_of_one_connection_as_json_rpc_two() -> io::Result<()>
     let home = TempDir::new()?;
     let _docker = daemon(home.path())?;
     let socket = socket(home.path());
-    fs_err::create_dir_all(kept(Home::User(home.path()), Own::In(Subfolder::Session)))?;
+    fs_err::create_dir_all(kept(EngineHome::User(home.path()), Own::In(Subfolder::Session)))?;
     drop(UnixListener::bind(&socket)?);
     assert!(fs_err::exists(&socket)?, "dropping a listener leaves its socket file");
     let (mut serve, connection) = served(home.path(), &[])?;
@@ -193,7 +193,7 @@ fn second_serve_exits_while_the_first_holds_the_lock() -> io::Result<()> {
     let second = second?;
     let stderr = String::from_utf8_lossy(&second.stderr);
     assert_eq!(ExitCode::try_from(second.status), Ok(ExitCode::TempFail), "a second `serve` exits: {stderr}");
-    let lock = kept(Home::User(home.path()), Own::SessionLock { version: VERSION });
+    let lock = kept(EngineHome::User(home.path()), Own::SessionLock { version: VERSION });
     assert!(lock.to_str().is_some_and(|named| stderr.contains(named)), "stderr names the lock the first holds: {stderr}");
     Ok(())
 }
@@ -202,8 +202,8 @@ fn second_serve_exits_while_the_first_holds_the_lock() -> io::Result<()> {
 fn serve_exits_idle_only_once_no_caller_holds_its_socket_lock() -> io::Result<()> {
     let home = TempDir::new()?;
     let _docker = daemon(home.path())?;
-    fs_err::create_dir_all(kept(Home::User(home.path()), Own::In(Subfolder::Session)))?;
-    let holding = fs_err::File::create(kept(Home::User(home.path()), Own::SocketLock { version: VERSION }))?;
+    fs_err::create_dir_all(kept(EngineHome::User(home.path()), Own::In(Subfolder::Session)))?;
+    let holding = fs_err::File::create(kept(EngineHome::User(home.path()), Own::SocketLock { version: VERSION }))?;
     holding.lock_shared()?;
     let (mut serve, connection) = served(home.path(), &["--idle", "0s"])?;
     let answer = answered(&connection, &line("hold me"));
@@ -335,8 +335,8 @@ fn attach_holds_its_runners_label_and_serves_until_its_input_closes() -> io::Res
 fn attach_starts_serve_and_reads_its_one_line(#[case] arranged: fn(&Path) -> io::Result<Option<fs_err::File>>, #[case] refused: bool) -> io::Result<()> {
     let home = TempDir::new()?;
     let _docker = daemon(home.path())?;
-    let lock = kept(Home::User(home.path()), Own::SessionLock { version: VERSION });
-    fs_err::create_dir_all(kept(Home::User(home.path()), Own::In(Subfolder::Session)))?;
+    let lock = kept(EngineHome::User(home.path()), Own::SessionLock { version: VERSION });
+    fs_err::create_dir_all(kept(EngineHome::User(home.path()), Own::In(Subfolder::Session)))?;
     let _holding = arranged(&lock)?;
     let mut attach = engine(home.path(), "attach").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let mut line = String::new();
@@ -365,7 +365,7 @@ fn attach_starts_serve_and_reads_its_one_line(#[case] arranged: fn(&Path) -> io:
 fn attach_refuses_an_answer_that_holds_nothing_and_a_close_while_it_holds(#[case] answer: Option<&str>, #[case] holding: bool) -> io::Result<()> {
     let home = TempDir::new()?;
     let _docker = daemon(home.path())?;
-    fs_err::create_dir_all(kept(Home::User(home.path()), Own::In(Subfolder::Session)))?;
+    fs_err::create_dir_all(kept(EngineHome::User(home.path()), Own::In(Subfolder::Session)))?;
     let listener = UnixListener::bind(socket(home.path()))?;
     let mut attach = engine(home.path(), "attach").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?;
     let (connection, _) = listener.accept()?;
@@ -436,7 +436,7 @@ fn attach_reads_a_structure_folder_from_the_deepest_recorded_root_above_its_fold
     folders.iter().try_for_each(|within| fs_err::create_dir_all(tree.join(within)))?;
     fs_err::os::unix::fs::symlink(tree.join("repo"), tree.join("link"))?;
     roots.iter().map(|root| tree.join(root)).try_for_each(|root| {
-        let entry = kept(Home::User(home.path()), Own::Root { root: &root });
+        let entry = kept(EngineHome::User(home.path()), Own::Root { root: &root });
         fs_err::create_dir_all(entry.parent().ok_or(io::ErrorKind::NotFound)?)?;
         fs_err::write(entry, root.as_os_str().as_encoded_bytes())
     })?;

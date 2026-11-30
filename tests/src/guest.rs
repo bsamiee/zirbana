@@ -10,7 +10,7 @@ use rstest::rstest;
 use serde::Deserialize;
 use serde_json::json;
 use zirbana_document::{Docker, Restart, Scope, Size, Start};
-use zirbana_planner::PlanError;
+use zirbana_planner::PlannerError;
 use zirbana_planner::docker::guest::{Guest, agent, file, guest, steps};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
@@ -155,7 +155,7 @@ fn guest_size_is_stated_or_drawn_from_the_mac_in_whole_mebibytes(
     false,
     Some(Guest::Made { running: true, edits: Some(nev![".cpus = 2".to_owned()]) })
 )]
-fn guest_is_made_started_or_edited_for_what_its_listing_lacks(#[case] stated: Docker, #[case] printed: Option<Vec<u8>>, #[case] needs: bool, #[case] want: Option<Guest>) -> Result<(), PlanError> {
+fn guest_is_made_started_or_edited_for_what_its_listing_lacks(#[case] stated: Docker, #[case] printed: Option<Vec<u8>>, #[case] needs: bool, #[case] want: Option<Guest>) -> Result<(), PlannerError> {
     let planned = guest(&stated, Path::new(HOME), printed.as_deref(), needs)?;
     assert_eq!(planned, want, "stated {stated:?}, needs Docker: {needs}, listed: {:?}", printed.as_deref().map(String::from_utf8_lossy));
     Ok(())
@@ -167,7 +167,7 @@ fn guest_is_made_started_or_edited_for_what_its_listing_lacks(#[case] stated: Do
 #[case::no_release(r#"{"status":"Running","cpus":2,"memory":2147483648,"param":{}}"#, "param")]
 fn listing_the_planner_cannot_read_is_refused_at_its_path(#[case] printed: &str, #[case] path: &str) {
     let refused = guest(&Docker::default(), Path::new(HOME), Some(printed.as_bytes()), true);
-    assert_matches!(refused, Err(PlanError::Listed(error)) if error.path().to_string() == path, "listing {printed}");
+    assert_matches!(refused, Err(PlannerError::Listed(error)) if error.path().to_string() == path, "listing {printed}");
 }
 
 #[test]
@@ -175,7 +175,7 @@ fn mac_home_past_55_bytes_is_refused_where_the_guest_is_acted_on() {
     let home = |length: usize| format!("/Users/{}", "x".repeat(length - "/Users/".len()));
     let (longest, past) = (home(55), home(56));
     assert_matches!(guest(&Docker::default(), Path::new(&longest), None, true), Ok(Some(Guest::Make)), "{longest}");
-    assert_matches!(guest(&Docker::default(), Path::new(&past), None, true), Err(PlanError::Home { home: _, bytes: 56, longest: 55 }), "{past}");
+    assert_matches!(guest(&Docker::default(), Path::new(&past), None, true), Err(PlannerError::Home { home: _, bytes: 56, longest: 55 }), "{past}");
     assert_matches!(guest(&Docker::default(), Path::new(&past), None, false), Ok(None), "{past}, with no Docker needed and no guest made");
 }
 
@@ -202,7 +202,7 @@ fn guest_is_started_left_or_stopped_edited_and_started_by_its_name(#[case] plann
 // --- [AGENT]
 
 #[test]
-fn agent_starts_the_guest_at_login_and_always_again_under_lima_s_home() -> Result<(), PlanError> {
+fn agent_starts_the_guest_at_login_and_always_again_under_lima_s_home() -> Result<(), PlannerError> {
     let daemon = agent(Path::new(HOME))?;
     let env = BTreeMap::from([("LIMA_HOME", "/Users/dev/.zirbana/lima"), ("PATH", "/Users/dev/.zirbana/bin:/usr/bin:/bin:/usr/sbin:/sbin")]);
     let held = daemon.env.iter().map(|(key, value)| (key.as_ref(), value.as_str())).collect::<BTreeMap<_, _>>();
@@ -219,5 +219,5 @@ fn agent_starts_the_guest_at_login_and_always_again_under_lima_s_home() -> Resul
 #[test]
 fn agent_refuses_a_home_that_reads_as_no_utf_8() {
     let unread = agent(Path::new(OsStr::from_bytes(b"/Users/d\xffv")));
-    assert_matches!(unread, Err(PlanError::Path { path }) if path.as_os_str().as_bytes() == b"/Users/d\xffv/.zirbana/bin/limactl");
+    assert_matches!(unread, Err(PlannerError::Path { path }) if path.as_os_str().as_bytes() == b"/Users/d\xffv/.zirbana/bin/limactl");
 }

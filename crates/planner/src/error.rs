@@ -1,6 +1,6 @@
 use core::fmt;
 use core::net::AddrParseError;
-use core::num::{NonZero, ParseIntError};
+use core::num::ParseIntError;
 use std::path::PathBuf;
 
 use itertools::Itertools as _;
@@ -8,7 +8,7 @@ use nonempty_collections::NEVec;
 use oci_spec::distribution::Reference;
 use oci_spec::image::Platform;
 use shlex::QuoteError;
-use zirbana_document::{Category, Name, Owner, Refusal, Registry, Supervisor};
+use zirbana_document::{Refusal, Registry, Supervisor};
 use zirbana_types::AuthConfigError;
 
 use crate::docker::access::GROUP;
@@ -31,9 +31,9 @@ pub enum Holder {
 // --- [ERRORS] --------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
-pub enum PlanError {
-    #[error("{}", _0.iter().format("\n"))]
-    Refused(NEVec<Refusal>),
+pub enum PlannerError {
+    #[error(transparent)]
+    Plan(#[from] zirbana_plan::PlanError),
     #[error("home `{}` is {bytes} bytes, past the {longest} bytes Lima's guest sockets under `~/.zirbana/lima` allow", home.display())]
     Home { home: PathBuf, bytes: usize, longest: usize },
     #[error("Lima listed the engine's guest in a form the engine cannot read")]
@@ -50,19 +50,6 @@ pub enum PlanError {
     Status { supervisor: Supervisor, label: String, exit: u32, output: String },
     #[error(fmt = held)]
     Held(NEVec<Held>),
-    #[error(
-        "the store keeps no loopback port for {}",
-        ports.iter().format_with(", ", |(container, port), line| line(&format_args!("port {port} of `{container}`")))
-    )]
-    Unported { ports: NEVec<(Name, NonZero<u16>)> },
-    #[error("the store holds no record of instance `{instance}`")]
-    Unrecorded { instance: Name },
-    #[error("the store's record of instance `{instance}` holds no login of `{spelling}`")]
-    Unlogged { instance: Name, spelling: String },
-    #[error("instance `{instance}` gives no value of a `{category}` on this computer")]
-    Unvalued { instance: Name, category: Category },
-    #[error("queue `{queue}` has no home among the instances this computer runs")]
-    Unhomed { queue: Owner },
     #[error("the catalog builds no image of `{}/{}`", platform.os(), platform.architecture())]
     Unbuilt { platform: Box<Platform> },
     #[error("Docker names image `{image}` by `{found}`, which reads as no digest")]

@@ -20,14 +20,14 @@ use tokio::time::{self, Instant};
 use zirbana_document::{Name, Os, Scope, decoded};
 use zirbana_drivers::docker::reached;
 use zirbana_drivers::supervisor::{On, changed, contents, digested, placed, shown, timed};
-use zirbana_planner::PlanError;
+use zirbana_plan::folder::{EngineHome, Own, Subfolder, kept};
+use zirbana_plan::{Resources, resolved};
+use zirbana_planner::PlannerError;
 use zirbana_planner::docker::deadline::Record;
 use zirbana_planner::docker::{Label, Project, endpoint};
-use zirbana_planner::folder::{Home, Own, Subfolder, kept};
 use zirbana_planner::plan::installed;
 use zirbana_planner::supervisor::{Act, Change, File, Status, tend, timer};
 use zirbana_planner::tend::filters;
-use zirbana_resolver::{Resources, resolved};
 
 use crate::support::built;
 use crate::support::endpoint::guested;
@@ -48,7 +48,7 @@ enum Untried {
     #[error(transparent)]
     Time(#[from] jiff::Error),
     #[error(transparent)]
-    Plan(#[from] PlanError),
+    Plan(#[from] PlannerError),
     #[error("Docker holds objects a sweep reads that are not this case's, which `tend` would judge: {0:?}")]
     Foreign(Vec<String>),
 }
@@ -118,10 +118,10 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
     let engine = built("zirbana", &["--package", "zirbana-cli"], []).await?;
     let home = tempfile::tempdir()?;
     let path = home.path();
-    let timer_log = format!("{}.log", tend(Home::User(path)));
-    let (copy, other) = (kept(Home::User(path), Own::Engine { version: VERSION }), kept(Home::User(path), Own::Engine { version: "0.0.1-trial" }));
-    let endpoint = endpoint(Os::Macos, Home::User(path));
-    let logs = kept(Home::User(path), Own::Log { name: WRITER }).parent().map(PathBuf::from).ok_or_else(|| io::Error::other("a log with no folder"))?;
+    let timer_log = format!("{}.log", tend(EngineHome::User(path)));
+    let (copy, other) = (kept(EngineHome::User(path), Own::Engine { version: VERSION }), kept(EngineHome::User(path), Own::Engine { version: "0.0.1-trial" }));
+    let endpoint = endpoint(Os::Macos, EngineHome::User(path));
+    let logs = kept(EngineHome::User(path), Own::Log { name: WRITER }).parent().map(PathBuf::from).ok_or_else(|| io::Error::other("a log with no folder"))?;
     for file in [&other, &endpoint, &logs.join("session.log")] {
         fs_err::tokio::create_dir_all(file.parent().ok_or_else(|| io::Error::other("a path with no folder"))?).await?;
     }
@@ -132,10 +132,10 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
     }
     let now = Timestamp::now();
     let (past, ahead) = (now.checked_sub(1.hour())?.to_string(), now.checked_add(1.hour())?.to_string());
-    let deadlines = kept(Home::User(path), Own::In(Subfolder::Deadlines));
+    let deadlines = kept(EngineHome::User(path), Own::In(Subfolder::Deadlines));
     fs_err::tokio::create_dir_all(&deadlines).await?;
     fs_err::tokio::write(other.parent().and_then(|version| version.parent()).ok_or_else(|| io::Error::other("a copy with no folder"))?.join(".DS_Store"), b"").await?;
-    let snapshots = kept(Home::User(path), Own::In(Subfolder::Snapshots));
+    let snapshots = kept(EngineHome::User(path), Own::In(Subfolder::Snapshots));
     let worktree = |folder: &Path| format!("[core]\n\tbare = false\n\tworktree = {}\n", folder.display());
     let staging = || Some("[core]\n\tbare = true\n".to_owned());
     for (entry, config) in [("walked", Some(worktree(path))), ("moved", Some(worktree(&path.join("moved")))), (".tmpstaged", staging()), (".tmpempty", None), (".tmpbuilding", staging())] {
@@ -163,16 +163,16 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
         }
         let unread = || io::Error::other("Docker gave no ID of a created container");
         let (renewed, renewing) = (ids.get(1).ok_or_else(unread)?.clone(), ids.get(6).ok_or_else(unread)?.clone());
-        for file in [kept(Home::User(path), Own::Deadline { id: &renewed }), kept(Home::User(path), Own::Deadline { id: &format!("{LABEL}-gone") })] {
+        for file in [kept(EngineHome::User(path), Own::Deadline { id: &renewed }), kept(EngineHome::User(path), Own::Deadline { id: &format!("{LABEL}-gone") })] {
             fs_err::tokio::write(file, serde_json::to_vec(&Record { deadline: now.checked_add(1.hour())?, received: 0 })?).await?;
         }
         fs_err::tokio::write(deadlines.join(".tmpstray"), b"half a record").await?;
         docker.start_container(&names[6], None).await?;
-        let files = timer(Os::Macos, Home::User(path))?;
+        let files = timer(Os::Macos, EngineHome::User(path))?;
         let install = async || {
             let outdated = digested(On::Here(Os::Macos), engine.as_std_path()).await? != digested(On::Here(Os::Macos), &copy).await?;
-            let job = timed(On::Here(Os::Macos), Scope::User, &tend(Home::User(path))).await?;
-            Ok::<_, Untried>(installed(Home::User(path), outdated, files.clone(), &contents(On::Here(Os::Macos), files.keys().map(PathBuf::as_path)).await?, job))
+            let job = timed(On::Here(Os::Macos), Scope::User, &tend(EngineHome::User(path))).await?;
+            Ok::<_, Untried>(installed(EngineHome::User(path), outdated, files.clone(), &contents(On::Here(Os::Macos), files.keys().map(PathBuf::as_path)).await?, job))
         };
         let first = install().await?;
         placed(On::Here(Os::Macos), Scope::User, &(copy.clone(), engine.as_std_path().to_owned())).await?;
@@ -195,7 +195,7 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
         )?;
         changed(On::Here(Os::Macos), path, &Change { name: WRITER.to_owned(), scope: Scope::User, act: Act::Load(rendered), upload: None, ready: None }).await?;
         ran("launchctl", &["kickstart", &format!("{}/{WRITER}", jobs.domain)]).await?;
-        let log = kept(Home::User(path), Own::Log { name: WRITER });
+        let log = kept(EngineHome::User(path), Own::Log { name: WRITER });
         let started = Instant::now();
         while match fs_err::tokio::metadata(&log).await {
             Err(absent) if absent.kind() == io::ErrorKind::NotFound => 0,
@@ -206,8 +206,8 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
             time::sleep(Duration::from_millis(100)).await;
         }
         let unit = files.values().next().ok_or_else(|| io::Error::other("the timer gave no file"))?;
-        let trial = String::from_utf8(unit.bytes.clone()).map_err(io::Error::other)?.replace(&format!("<string>{}</string>", tend(Home::User(path))), &format!("<string>{LABEL}</string>"));
-        let job = BTreeMap::from([(kept(Home::User(path), Own::Job { name: LABEL }), File { kind: unit.kind, bytes: trial.into_bytes() })]);
+        let trial = String::from_utf8(unit.bytes.clone()).map_err(io::Error::other)?.replace(&format!("<string>{}</string>", tend(EngineHome::User(path))), &format!("<string>{LABEL}</string>"));
+        let job = BTreeMap::from([(kept(EngineHome::User(path), Own::Job { name: LABEL }), File { kind: unit.kind, bytes: trial.into_bytes() })]);
         changed(On::Here(Os::Macos), path, &Change { name: LABEL.to_owned(), scope: Scope::User, act: Act::Load(job), upload: None, ready: None }).await?;
         let kicked = Instant::now();
         ran("launchctl", &["kickstart", &format!("{}/{LABEL}", jobs.domain)]).await?;

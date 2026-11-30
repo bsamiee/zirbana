@@ -17,11 +17,11 @@ use zirbana_document::{Docker, Os, Size};
 use zirbana_drivers::docker::guest::{carried, observed, prepared};
 use zirbana_drivers::docker::reached;
 use zirbana_drivers::{DriverError, locked};
-use zirbana_planner::PlanError;
+use zirbana_plan::folder::{self, Own, kept};
+use zirbana_planner::PlannerError;
 use zirbana_planner::docker::access::RELEASE;
 use zirbana_planner::docker::endpoint;
 use zirbana_planner::docker::guest::{Guest, file, guest};
-use zirbana_planner::folder::{self, Own, kept};
 
 use crate::support::awaited;
 
@@ -34,7 +34,7 @@ enum Unseen {
     #[error("the guest's programs were not installed: {0:?}")]
     Prepared(NEVec<DriverError>),
     #[error(transparent)]
-    Planned(#[from] PlanError),
+    Planned(#[from] PlannerError),
     #[error(transparent)]
     Docker(#[from] bollard::errors::Error),
     #[error(transparent)]
@@ -53,7 +53,7 @@ impl From<NEVec<DriverError>> for Unseen {
 async fn a_program_is_fetched_again_where_its_receipt_names_another_pin_or_it_is_gone() -> Result<(), Unseen> {
     const HELD: &[u8] = b"#!/bin/sh\necho held\n";
     let home = TempDir::new_in("/tmp")?;
-    let program = kept(folder::Home::User(home.path()), Own::Limactl);
+    let program = kept(folder::EngineHome::User(home.path()), Own::Limactl);
     let version = async || tokio::process::Command::new(&program).arg("--version").stdin(Stdio::null()).output().await.map(|ran| ran.stdout);
     prepared(home.path()).await?;
     fs_err::tokio::write(&program, HELD).await?;
@@ -123,7 +123,7 @@ fn the_guest_is_made_restarted_and_started_under_its_home() -> Result<(), Unseen
     let printed = |arguments: &[&str]| home.ran(arguments).map(|output| String::from_utf8_lossy(&output.stdout).trim_end().to_owned());
     let listed = || printed(&["list", "--format", "{{.Status}} {{.CPUs}} {{.Memory}}", "zirbana"]);
     let run = |words: &[&str]| home.limactl(iter::chain(["shell", "--workdir", "/", "zirbana", "docker", "run", "--rm"], words.iter().copied()));
-    let _lock = runtime.block_on(locked(kept(folder::Home::User(home.0.path()), Own::GuestLock), fs_err::File::lock))?;
+    let _lock = runtime.block_on(locked(kept(folder::EngineHome::User(home.0.path()), Own::GuestLock), fs_err::File::lock))?;
 
     assert_eq!(planned(&small)?, Some(Guest::Make), "no guest was made under a new home");
     let script = runtime.block_on(prepared(home.0.path()))?;
@@ -137,7 +137,7 @@ fn the_guest_is_made_restarted_and_started_under_its_home() -> Result<(), Unseen
 
     carry(&Guest::Make, &small, &script)?;
     writeln!(log, "made at 2 processors and 2 GiB by {:.1} s", began.elapsed().as_secs_f64())?;
-    let docker = reached(&endpoint(Os::Macos, folder::Home::User(home.0.path())))?;
+    let docker = reached(&endpoint(Os::Macos, folder::EngineHome::User(home.0.path())))?;
     assert_eq!(
         (planned(&small)?, listed()?, runtime.block_on(docker.version())?.version),
         (Some(Guest::Made { running: true, edits: None }), "Running 2 2147483648".to_owned(), Some(RELEASE.to_string())),
@@ -186,7 +186,7 @@ fn the_guest_is_made_restarted_and_started_under_its_home() -> Result<(), Unseen
     );
     carry(&restart, &smaller, &script)?;
     writeln!(log, "restarted at 1 processor and 1.5 GiB by {:.1} s", began.elapsed().as_secs_f64())?;
-    let kept = runtime.block_on(reached(&endpoint(Os::Macos, folder::Home::User(home.0.path())))?.inspect_volume("zirbana-trial-guest-kept"))?;
+    let kept = runtime.block_on(reached(&endpoint(Os::Macos, folder::EngineHome::User(home.0.path())))?.inspect_volume("zirbana-trial-guest-kept"))?;
     assert_eq!(
         (planned(&smaller)?, listed()?, kept.name),
         (Some(Guest::Made { running: true, edits: None }), "Running 1 1610612736".to_owned(), "zirbana-trial-guest-kept".to_owned()),

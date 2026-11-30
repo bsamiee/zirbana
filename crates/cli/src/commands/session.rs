@@ -34,8 +34,8 @@ use zirbana_document::{AttachMethod, FixtureParams, FixtureResult, HoldParams, L
 use zirbana_drivers::docker::sweep::removed;
 use zirbana_drivers::docker::{Docker, local};
 use zirbana_drivers::{DriverError, locked, tried};
+use zirbana_plan::folder::{self, Own, SESSION, Subfolder, kept};
 use zirbana_planner::docker::endpoint;
-use zirbana_planner::folder::{self, Own, SESSION, Subfolder, kept};
 use zirbana_planner::session::{Counts, label};
 
 use crate::error::{EngineError, Exchange, Fact, Operation, Printed, Program};
@@ -110,7 +110,7 @@ fn internal(error: &EngineError) -> ErrorObjectOwned { ErrorObject::owned(ErrorC
 
 pub(crate) fn serve(Served { home: Home { home }, due, idle }: Served) -> Result<(), EngineError> {
     rustix::process::setsid().map_err(|errno| EngineError::Io { operation: Operation::Detach, source: errno.into() })?;
-    let (socket, lock) = (kept(folder::Home::User(&home), Own::Socket { version: VERSION }), kept(folder::Home::User(&home), Own::SessionLock { version: VERSION }));
+    let (socket, lock) = (kept(folder::EngineHome::User(&home), Own::Socket { version: VERSION }), kept(folder::EngineHome::User(&home), Own::SessionLock { version: VERSION }));
     let reported = |payload: ResponsePayload<'_, &str>| printed(Printed::Start, format!("{}\n", Response::new(payload, Id::Null)).as_bytes());
     let failed = |error: EngineError| {
         if let Err(unwritten) = reported(ResponsePayload::error(internal(&error))) {
@@ -125,8 +125,8 @@ pub(crate) fn serve(Served { home: Home { home }, due, idle }: Served) -> Result
     let (runtime, bound) = (runtime().map_err(failed)?, processors().map_err(failed)?);
     let _exiting = runtime.block_on(async {
         let listening: Result<_, EngineError> = try {
-            let reached = local(SYSTEM, folder::Home::User(&home)).await.map_err(EngineError::from)?;
-            let docker = reached.ok_or_else(|| EngineError::from(DriverError::Stopped { socket: endpoint(SYSTEM, folder::Home::User(&home)) }))?;
+            let reached = local(SYSTEM, folder::EngineHome::User(&home)).await.map_err(EngineError::from)?;
+            let docker = reached.ok_or_else(|| EngineError::from(DriverError::Stopped { socket: endpoint(SYSTEM, folder::EngineHome::User(&home)) }))?;
             let unbound = |source| EngineError::Io { operation: Operation::Listen(socket.clone()), source };
             match fs_err::tokio::remove_file(&socket).await {
                 Err(absent) if absent.kind() == ErrorKind::NotFound => (),
@@ -190,7 +190,7 @@ async fn served(listener: UnixListener, docker: &Docker, home: &Path, socket: &P
             Ok(()) | Err(SendError(_)) => (),
         }
     };
-    let guard = kept(folder::Home::User(home), Own::SocketLock { version: VERSION });
+    let guard = kept(folder::EngineHome::User(home), Own::SocketLock { version: VERSION });
     let (mut waiting, mut connections, mut removals, mut exiting) = (Vec::new(), FuturesUnordered::new(), FuturesUnordered::new(), None);
     loop {
         let (wake, mut exited) = (counts.next().filter(|at| exiting.is_none() || !counts.idle(*at)), None);
@@ -248,8 +248,8 @@ pub(crate) async fn held(home: &Path, label: &Label) -> Result<(Framed<UnixStrea
     }
     async fn started(home: &Path, socket: &Path) -> Result<UnixStream, EngineError> {
         let starting = |source| EngineError::Io { operation: Operation::Start(Program::Session), source };
-        fs_err::tokio::create_dir_all(kept(folder::Home::User(home), Own::In(Subfolder::Logs))).await?;
-        let log = fs_err::tokio::OpenOptions::new().create(true).append(true).open(kept(folder::Home::User(home), Own::Log { name: SESSION })).await?.into_std().await.into_file();
+        fs_err::tokio::create_dir_all(kept(folder::EngineHome::User(home), Own::In(Subfolder::Logs))).await?;
+        let log = fs_err::tokio::OpenOptions::new().create(true).append(true).open(kept(folder::EngineHome::User(home), Own::Log { name: SESSION })).await?.into_std().await.into_file();
         let (writer, reader) = pipe::pipe().map_err(starting)?;
         Command::new(env::current_exe().map_err(starting)?)
             .args(["session", "serve", "--home"])
@@ -266,7 +266,7 @@ pub(crate) async fn held(home: &Path, label: &Label) -> Result<(Framed<UnixStrea
             ResponsePayload::Error(answer) => Err(EngineError::Unserved { exchange: Exchange::Start, answer: answer.into_owned() }),
         }
     }
-    let (socket, guard) = (kept(folder::Home::User(home), Own::Socket { version: VERSION }), kept(folder::Home::User(home), Own::SocketLock { version: VERSION }));
+    let (socket, guard) = (kept(folder::EngineHome::User(home), Own::Socket { version: VERSION }), kept(folder::EngineHome::User(home), Own::SocketLock { version: VERSION }));
     let shared = locked(guard.clone(), fs_err::File::lock_shared).await?;
     let (connection, _holding) = if let Some(connection) = connected(&socket).await? {
         (connection, shared)
@@ -306,7 +306,7 @@ pub(crate) fn attach(home: &Path) -> Result<(), EngineError> {
     let (runtime, bound) = (runtime()?, processors()?);
     let outcome = runtime.block_on(async {
         let (mut session, hold) = held(home, &mine).await?;
-        let docker = local(SYSTEM, folder::Home::User(home)).await?.ok_or_else(|| DriverError::Stopped { socket: endpoint(SYSTEM, folder::Home::User(home)) })?;
+        let docker = local(SYSTEM, folder::EngineHome::User(home)).await?.ok_or_else(|| DriverError::Stopped { socket: endpoint(SYSTEM, folder::EngineHome::User(home)) })?;
         let mut lines = Framed::new(tokio::io::join(tokio::io::stdin(), tokio::io::stdout()), codec());
         relayed(lines.send(hold).await)?;
         let (fixtures, next, root) = (RefCell::new(BTreeMap::new()), Cell::new(1), OnceCell::new());

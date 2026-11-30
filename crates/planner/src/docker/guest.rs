@@ -8,20 +8,18 @@ use semver::Version;
 use serde::Deserialize;
 use serde_json::json;
 use zirbana_document::{CommandLine, Daemon, Docker, Id, Os, Program, Restart, Scope, Size, Start, literal, read};
-use zirbana_resolver::Keep;
+use zirbana_plan::Keep;
+use zirbana_plan::folder::{EngineHome, GUEST, Own, Subfolder, kept};
 
-use crate::PlanError;
+use crate::PlannerError;
 use crate::docker::access::RELEASE;
 use crate::docker::{FORWARDED, SOCKET};
-use crate::folder::{Home, Own, Subfolder, kept};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
-pub const NAME: &str = "zirbana";
+pub const LISTED: [&str; 3] = ["list", "--json", GUEST];
 
-pub const LISTED: [&str; 3] = ["list", "--json", NAME];
-
-const START: [&str; 3] = ["start", "--tty=false", NAME];
+const START: [&str; 3] = ["start", "--tty=false", GUEST];
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -66,7 +64,7 @@ pub fn file(docker: &Docker, processors: NonZero<usize>, memory: NonZero<u64>, s
     format!("{file:#}\n")
 }
 
-pub fn guest(docker: &Docker, home: &Path, listing: Option<&[u8]>, needs: bool) -> Result<Option<Guest>, PlanError> {
+pub fn guest(docker: &Docker, home: &Path, listing: Option<&[u8]>, needs: bool) -> Result<Option<Guest>, PlannerError> {
     #[derive(Deserialize)]
     struct Listed {
         status: Status,
@@ -116,30 +114,30 @@ pub fn guest(docker: &Docker, home: &Path, listing: Option<&[u8]>, needs: bool) 
     if !acts {
         return Ok(None);
     }
-    let (socket, bytes) = (kept(Home::User(home), Own::Guest).join(LONGEST_SOCK), home.as_os_str().len());
+    let (socket, bytes) = (kept(EngineHome::User(home), Own::Guest).join(LONGEST_SOCK), home.as_os_str().len());
     let tail = socket.as_os_str().len() - bytes;
-    (socket.as_os_str().len() < UNIX_PATH_MAX).ok_or_else(|| PlanError::Home { home: home.to_owned(), bytes, longest: UNIX_PATH_MAX - 1 - tail })?;
+    (socket.as_os_str().len() < UNIX_PATH_MAX).ok_or_else(|| PlannerError::Home { home: home.to_owned(), bytes, longest: UNIX_PATH_MAX - 1 - tail })?;
     Ok(Some(guest))
 }
 
 #[must_use]
 pub fn steps(guest: &Guest) -> Vec<Vec<&str>> {
     match guest {
-        Guest::Make => vec![vec!["start", "--name", NAME, "--tty=false", "-"]],
+        Guest::Make => vec![vec!["start", "--name", GUEST, "--tty=false", "-"]],
         Guest::Made { running: true, edits: None } => Vec::new(),
         Guest::Made { running: false, edits: None } => vec![START.to_vec()],
         Guest::Made { running, edits: Some(edits) } => {
-            let edit = iter::chain(["edit", "--tty=false"], edits.iter().flat_map(|change| ["--set", change.as_str()])).chain([NAME]).collect();
-            iter::chain(running.then(|| vec!["stop", NAME]), [edit, START.to_vec()]).collect()
+            let edit = iter::chain(["edit", "--tty=false"], edits.iter().flat_map(|change| ["--set", change.as_str()])).chain([GUEST]).collect();
+            iter::chain(running.then(|| vec!["stop", GUEST]), [edit, START.to_vec()]).collect()
         }
     }
 }
 
-pub fn agent(home: &Path) -> Result<Daemon<Keep, Scope>, PlanError> {
+pub fn agent(home: &Path) -> Result<Daemon<Keep, Scope>, PlannerError> {
     const LOCKF: Program = Program::absolute("/usr/bin/lockf");
-    let text = |own| kept(Home::User(home), own).into_os_string().into_string().map_err(|unread| PlanError::Path { path: PathBuf::from(unread) });
+    let text = |own| kept(EngineHome::User(home), own).into_os_string().into_string().map_err(|unread| PlannerError::Path { path: PathBuf::from(unread) });
     let (limactl, lima, bin, lock) = (text(Own::Limactl)?, text(Own::In(Subfolder::Lima))?, text(Own::In(Subfolder::Bin))?, text(Own::GuestLock)?);
-    let id = Id::try_from(literal!(Name, "lima")).map_err(|refusal| PlanError::Refused(nev![refusal]))?;
+    let id = Id::try_from(literal!(Name, "lima")).map_err(|refusal| PlannerError::Plan(zirbana_plan::PlanError::Refused(nev![refusal])))?;
     Ok(Daemon {
         id,
         command: CommandLine { program: LOCKF, arguments: iter::chain(["-k".to_owned(), lock, limactl], START.map(str::to_owned)).collect() },

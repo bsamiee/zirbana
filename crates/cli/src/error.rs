@@ -8,13 +8,13 @@ use std::process::ExitStatusError;
 use http::StatusCode;
 use itertools::Itertools as _;
 use jsonrpsee_types::ErrorObjectOwned;
-use nonempty_collections::NEVec;
+use nonempty_collections::{IntoNonEmptyIterator as _, NEVec, NonEmptyIterator as _};
 use sysexits::ExitCode;
 use tokio_util::codec::LinesCodecError;
 use tracing_subscriber::filter::ParseError;
 use zirbana_document::{Category, Form, Generated, Kind, Label, Member, Name, Owner, Refusal, cloudflare, doppler, reserved};
 use zirbana_drivers::{At, Call, DriverError};
-use zirbana_planner::PlanError;
+use zirbana_planner::PlannerError;
 use zirbana_planner::docker::access::GROUP;
 use zirbana_store::StoreError;
 
@@ -145,7 +145,7 @@ pub(crate) enum EngineError {
     #[error("could not read the session process's answer to its {exchange}")]
     Decode { exchange: Exchange, source: serde_path_to_error::Error<serde_json::Error> },
     #[error("{}", _0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]
-    Plan(NEVec<PlanError>),
+    Plan(NEVec<PlannerError>),
     #[error("{}", _0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]
     Driver(NEVec<DriverError>),
     #[error("could not write a value as JSON")]
@@ -188,12 +188,20 @@ pub(crate) enum EngineError {
     Unexposed { instance: Name, secret: Generated },
 }
 
-impl From<PlanError> for EngineError {
-    fn from(value: PlanError) -> Self { Self::Plan(NEVec::new(value)) }
+impl From<PlannerError> for EngineError {
+    fn from(value: PlannerError) -> Self { Self::Plan(NEVec::new(value)) }
 }
 
-impl From<NEVec<PlanError>> for EngineError {
-    fn from(value: NEVec<PlanError>) -> Self { Self::Plan(value) }
+impl From<NEVec<PlannerError>> for EngineError {
+    fn from(value: NEVec<PlannerError>) -> Self { Self::Plan(value) }
+}
+
+impl From<zirbana_plan::PlanError> for EngineError {
+    fn from(value: zirbana_plan::PlanError) -> Self { Self::Plan(NEVec::new(PlannerError::Plan(value))) }
+}
+
+impl From<NEVec<zirbana_plan::PlanError>> for EngineError {
+    fn from(value: NEVec<zirbana_plan::PlanError>) -> Self { Self::Plan(value.into_nonempty_iter().map(PlannerError::Plan).collect()) }
 }
 
 impl From<StoreError> for EngineError {
@@ -210,29 +218,29 @@ impl From<NEVec<DriverError>> for EngineError {
 
 impl From<EngineError> for ExitCode {
     fn from(value: EngineError) -> Self {
-        let plan = |error: &PlanError| match error {
-            PlanError::Home { home: _, bytes: _, longest: _ } | PlanError::Untunnelled | PlanError::Bridgeless => Self::Config,
-            PlanError::Listed(_)
-            | PlanError::Status { supervisor: _, label: _, exit: _, output: _ }
-            | PlanError::Platformless
-            | PlanError::Gateway(_)
-            | PlanError::Undigested { image: _, found: _, source: _ } => Self::Protocol,
-            PlanError::Unlisted { user: _ } | PlanError::Grouped => Self::NoPerm,
-            PlanError::Group(_) => Self::OsFile,
-            PlanError::Nul(_) | PlanError::Hash(_) | PlanError::Toml(_) => Self::Software,
-            PlanError::Held(_) => Self::CantCreat,
-            PlanError::Unbuilt { platform: _ } => Self::Unavailable,
-            PlanError::Refused(_)
-            | PlanError::Unsigned { pulls: _, source: _ }
-            | PlanError::Unported { ports: _ }
-            | PlanError::Unrecorded { instance: _ }
-            | PlanError::Unlogged { instance: _, spelling: _ }
-            | PlanError::Unvalued { instance: _, category: _ }
-            | PlanError::Unhomed { queue: _ }
-            | PlanError::Time(_)
-            | PlanError::Instant(_)
-            | PlanError::Path { path: _ }
-            | PlanError::Broken { value: _ } => Self::DataErr,
+        let plan = |error: &PlannerError| match error {
+            PlannerError::Home { home: _, bytes: _, longest: _ } | PlannerError::Untunnelled | PlannerError::Bridgeless => Self::Config,
+            PlannerError::Listed(_)
+            | PlannerError::Status { supervisor: _, label: _, exit: _, output: _ }
+            | PlannerError::Platformless
+            | PlannerError::Gateway(_)
+            | PlannerError::Undigested { image: _, found: _, source: _ } => Self::Protocol,
+            PlannerError::Unlisted { user: _ } | PlannerError::Grouped => Self::NoPerm,
+            PlannerError::Group(_) => Self::OsFile,
+            PlannerError::Nul(_) | PlannerError::Hash(_) | PlannerError::Toml(_) => Self::Software,
+            PlannerError::Held(_) => Self::CantCreat,
+            PlannerError::Unbuilt { platform: _ } => Self::Unavailable,
+            PlannerError::Plan(zirbana_plan::PlanError::Refused(_))
+            | PlannerError::Unsigned { pulls: _, source: _ }
+            | PlannerError::Plan(zirbana_plan::PlanError::Unported { ports: _ })
+            | PlannerError::Plan(zirbana_plan::PlanError::Unrecorded { instance: _ })
+            | PlannerError::Plan(zirbana_plan::PlanError::Unlogged { instance: _, spelling: _ })
+            | PlannerError::Plan(zirbana_plan::PlanError::Unvalued { instance: _, category: _ })
+            | PlannerError::Plan(zirbana_plan::PlanError::Unhomed { queue: _ })
+            | PlannerError::Time(_)
+            | PlannerError::Instant(_)
+            | PlannerError::Path { path: _ }
+            | PlannerError::Broken { value: _ } => Self::DataErr,
         };
         let driver = |error: &DriverError| match error {
             DriverError::Answered { call: Call::Doppler { project: _, config: _ } | Call::Manifest { reference: _ }, status: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, body: _ }

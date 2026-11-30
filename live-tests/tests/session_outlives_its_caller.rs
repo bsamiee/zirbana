@@ -18,8 +18,8 @@ use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::process::{Child, Command};
 use tokio::time::{self, Instant};
 use zirbana_drivers::docker::reached;
+use zirbana_plan::folder::{EngineHome, Own, kept};
 use zirbana_planner::docker::Label;
-use zirbana_planner::folder::{Home, Own, kept};
 use zirbana_planner::tend::filters;
 
 use crate::support::endpoint::guested;
@@ -131,7 +131,7 @@ async fn session_removes_a_killed_callers_objects_and_then_exits() -> Result<(),
         let killed = Instant::now();
         let status = attach.wait().await?;
         let gone = first(killed, Duration::from_millis(250), Duration::from_secs(20), async || Ok(held(&docker, NAME).await? == [false; 3])).await?;
-        let (version, owner) = (env!("CARGO_PKG_VERSION"), Home::User(home.path()));
+        let (version, owner) = (env!("CARGO_PKG_VERSION"), EngineHome::User(home.path()));
         let [starting, serving] = [Own::SocketLock { version }, Own::SessionLock { version }].map(|own| kept(owner, own));
         let shared = async |lock: &Path| match fs_err::tokio::File::open(lock).await?.into_std().await.try_lock_shared() {
             Ok(()) => Ok(true),

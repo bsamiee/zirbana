@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use nonempty_collections::NEVec;
 use rstest::rstest;
 use zirbana_document::{By, Category, Field, Form, Id, Key, Kind, Member, Name, Owner, ProcessReference, Refusal, Served, Subject, Supervisor, grouped};
-use zirbana_resolver::{Hosting, Instance, Placed, Placement, Resources, placed};
+use zirbana_plan::{Hosting, Instance, Placed, Placement, Resources, placed};
 
 use crate::document::{assert_refusals, checked, thing};
 

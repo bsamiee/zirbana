@@ -24,7 +24,8 @@ use tempfile::TempDir;
 use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
 use zirbana_document::{Name, Refusal};
-use zirbana_store::{Holder, Kept, Store, StoreError, Unit, checked, listed, locked, object, opened, r2, reached, released, sealed, unlocked};
+use zirbana_plan::StateUnit;
+use zirbana_store::{Holder, Kept, Store, StoreError, checked, listed, locked, object, opened, r2, reached, released, sealed, unlocked};
 
 use crate::support::built;
 
@@ -132,7 +133,7 @@ async fn on_r2_two_runs_at_once_hold_one_lock_and_each_object_sits_sealed_to_the
     let (backend, token) = (backend()?, SecretString::from(variable("CLOUDFLARE_API_TOKEN")?));
     let own = state(&backend)?;
     made(&own).await?;
-    let (store, unit) = (r2(backend.clone(), &token).await?, Unit::Environment(Name::try_new("production")?));
+    let (store, unit) = (r2(backend.clone(), &token).await?, StateUnit::Environment(Name::try_new("production")?));
     let (ann, bob, carl, root) = (run("ann")?, run("bob")?, run("carl")?, Identity::generate());
     let [credentials, state, lock] = [Kept::Credentials, Kept::State, Kept::Lock].map(|kept| object(&backend, &unit, kept));
     let ran = async {
@@ -206,7 +207,7 @@ async fn unlock_removes_a_crashed_run_s_lock_on_r2_and_prints_its_holder_then_fi
     };
     made(&own).await?;
     let store = r2(backend.clone(), &SecretString::from(token.clone())).await?;
-    let unit = Unit::Environment(Name::try_new("production")?);
+    let unit = StateUnit::Environment(Name::try_new("production")?);
     let ran = async {
         let left = locked(&store, unit.clone(), &crashed).await?;
         let cleared = unlocking().await?;
@@ -238,7 +239,7 @@ async fn on_b2_the_store_is_refused_by_name_and_nothing_is_written() -> Result<(
     let own = own(&endpoint, name.clone(), region, key.clone())?;
     let backend = backend()?;
     let store = reached(backend.clone(), own.bucket.clone(), key)?;
-    let ran = async { Ok::<_, Untried>((checked(&store).await, locked(&store, Unit::Account, &run("ann")?).await, listed(&store, &format!("{backend}/")).await?)) }.await;
+    let ran = async { Ok::<_, Untried>((checked(&store).await, locked(&store, StateUnit::Account, &run("ann")?).await, listed(&store, &format!("{backend}/")).await?)) }.await;
     let cleaned = removed(&store, &own, &backend).await;
     let ((check, lock, left), ()) = (ran?, cleaned?);
 

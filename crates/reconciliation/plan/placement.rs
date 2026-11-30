@@ -8,11 +8,12 @@ use zirbana_document::{
     Target, Thing, ZoneId, answered, grouped, interface,
 };
 
+use crate::Resources;
 use crate::instances::{Hosting, Instance, Placed, instances};
 use crate::keep::kept;
 use crate::processes::{Run, processes};
+use crate::resolution::{split, twice};
 use crate::shares::requested;
-use crate::{Resources, split, twice};
 
 // --- [MODELS] --------------------------------------------------------------------------
 

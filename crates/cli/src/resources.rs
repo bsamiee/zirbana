@@ -8,7 +8,7 @@ use std::path::{self, Path, PathBuf, StripPrefixError};
 use zirbana_codegen::typescript::tsconfig::{Config, Extends};
 use zirbana_codegen::{CodegenError, csharp, python, rust, typescript};
 use zirbana_document::{App, Base, Document, Name, Source};
-use zirbana_planner::folder::{Home, Own};
+use zirbana_plan::folder::{EngineHome, Own};
 
 use crate::error::EngineError;
 
@@ -106,7 +106,7 @@ pub(crate) fn kept(document: &Document, home: &Path) -> Result<Vec<PathBuf>, Eng
     let files = files.collect::<io::Result<Vec<_>>>()?;
     if !files.is_empty() {
         let root = fs_err::canonicalize(".")?;
-        written(&zirbana_planner::folder::kept(Home::User(home), Own::Root { root: &root }), root.as_os_str().as_encoded_bytes())?;
+        written(&zirbana_plan::folder::kept(EngineHome::User(home), Own::Root { root: &root }), root.as_os_str().as_encoded_bytes())?;
     }
     Ok(files)
 }

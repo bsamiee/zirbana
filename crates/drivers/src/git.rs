@@ -42,7 +42,7 @@ use tokio::runtime::Handle;
 use tokio::time::error::Elapsed;
 use tokio::{task, time};
 use tokio_util::task::AbortOnDropHandle;
-use zirbana_planner::folder::{Home, Own, kept};
+use zirbana_plan::folder::{EngineHome, Own, kept};
 use zirbana_store::written;
 
 use crate::{Call, DriverError, Unbuilt, ssh};
@@ -382,7 +382,7 @@ pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Res
         Ok(Ok(Snapshot { tree, commit, revision, epoch, entered, submodules, prefix: within, repository: repo.common_dir().to_owned() }))
     }
     let folder = fs_err::tokio::canonicalize(folder).await.map_err(DriverError::from)?;
-    let keeping = kept(Home::User(home), Own::Snapshot { key: &hex::encode(Hash::hash(folder.as_os_str().as_bytes())) });
+    let keeping = kept(EngineHome::User(home), Own::Snapshot { key: &hex::encode(Hash::hash(folder.as_os_str().as_bytes())) });
     let handle = Handle::current();
     task::spawn_blocking(move || taken(&folder, &keeping, &pathspecs, &handle)?).await.map_err(io::Error::from).map_err(DriverError::from)?
 }

@@ -5,13 +5,13 @@ use bollard_stubs::models::{ContainerSummary, Network, Volume};
 use jiff::Timestamp;
 use rstest::rstest;
 use zirbana_document::{DocumentError, Name, Os, Refusal};
-use zirbana_planner::PlanError;
+use zirbana_plan::folder::EngineHome;
+use zirbana_plan::{Resources, resolved};
+use zirbana_planner::PlannerError;
 use zirbana_planner::docker::Label;
 use zirbana_planner::docker::deadline::Record;
-use zirbana_planner::folder::Home;
 use zirbana_planner::supervisor::{files, prefixed, tend, timer};
 use zirbana_planner::tend::{Entry, Held, Observed, Sweep, Trim, renewing, swept, trimmed};
-use zirbana_resolver::{Resources, resolved};
 
 use crate::document::decode;
 
@@ -36,7 +36,7 @@ enum Failure {
     #[error(transparent)]
     Refused(#[from] Refusal),
     #[error(transparent)]
-    Plan(#[from] PlanError),
+    Plan(#[from] PlannerError),
     #[error(transparent)]
     Time(#[from] jiff::Error),
 }
@@ -179,7 +179,7 @@ fn log_past_the_limit_of_its_property_list_is_rotated() {
         ..Held::default()
     };
     let want = Trim { rotated: rotated(&["zirbana.tools.local.past", "zirbana.tools.local.manual"]), ..Trim::default() };
-    assert_eq!(trimmed(Os::Macos, Home::User(Path::new("/Users/dev")), &held, NOW), want, "a limit of 1048576 bytes in an agent's list and a manual job's, held {held:?}");
+    assert_eq!(trimmed(Os::Macos, EngineHome::User(Path::new("/Users/dev")), &held, NOW), want, "a limit of 1048576 bytes in an agent's list and a manual job's, held {held:?}");
 }
 
 #[test]
@@ -201,19 +201,19 @@ fn log_past_the_limit_of_its_unit_is_rotated() {
         ..Held::default()
     };
     let want = Trim { rotated: rotated(&["zirbana.tools.local.past", "zirbana.tools.local.repeated"]), ..Trim::default() };
-    assert_eq!(trimmed(Os::Linux, Home::User(Path::new("/home/dev")), &held, NOW), want, "the last `LogsMaxSize` of every `[X-Zirbana]` section, held {held:?}");
+    assert_eq!(trimmed(Os::Linux, EngineHome::User(Path::new("/home/dev")), &held, NOW), want, "the last `LogsMaxSize` of every `[X-Zirbana]` section, held {held:?}");
 }
 
 #[rstest]
 fn log_past_the_limit_its_rendered_file_states_is_rotated(#[values((Os::Macos, "/Users/dev"), (Os::Linux, "/home/dev"))] host: (Os, &str)) -> Outcome {
     let (os, home) = host;
     let document = decode(r#"{"schema":"<version>","backend":"tools","local":{"daemons":[{"id":"daemon:sync","command":["/opt/sync/sync"],"logs":{"maxSize":"1MiB"}}]}}"#)?;
-    let Resources { containers: _, daemons, instances: _ } = resolved(&document, os).map_err(PlanError::Refused)?;
+    let Resources { containers: _, daemons, instances: _ } = resolved(&document, os).map_err(|refusals| PlannerError::Plan(zirbana_plan::PlanError::Refused(refusals)))?;
     let prefix = prefixed(&document.backend, &Name::try_new("local")?);
     let rendered = daemons.iter().map(|daemon| files(os, &prefix, daemon, home.as_ref())).collect::<Result<Vec<_>, _>>()?;
     let jobs = rendered.into_iter().flatten().map(|(path, file)| (path, file.bytes)).collect::<BTreeMap<_, _>>();
-    let at = trimmed(os, Home::User(home.as_ref()), &Held { jobs: jobs.clone(), logs: sized(&[("zirbana.tools.local.sync.log", 1_048_576)]), ..Held::default() }, NOW);
-    let past = trimmed(os, Home::User(home.as_ref()), &Held { jobs, logs: sized(&[("zirbana.tools.local.sync.log", 1_048_577)]), ..Held::default() }, NOW);
+    let at = trimmed(os, EngineHome::User(home.as_ref()), &Held { jobs: jobs.clone(), logs: sized(&[("zirbana.tools.local.sync.log", 1_048_576)]), ..Held::default() }, NOW);
+    let past = trimmed(os, EngineHome::User(home.as_ref()), &Held { jobs, logs: sized(&[("zirbana.tools.local.sync.log", 1_048_577)]), ..Held::default() }, NOW);
     let rotating = Trim { rotated: rotated(&["zirbana.tools.local.sync"]), ..Trim::default() };
     assert_eq!((at, past), (Trim::default(), rotating), "on {os:?}: `logs: {{ maxSize: '1MiB' }}` at 1048576 bytes and one past");
     Ok(())
@@ -252,7 +252,7 @@ fn logs_of_a_daemon_no_property_list_names_are_removed() {
         "zirbana.tools.local.old.log.5",
         "zirbana.tools.local.gone.log.2",
     ]);
-    assert_eq!(trimmed(Os::Macos, Home::User(Path::new("/Users/dev")), &held, NOW), Trim { removed, ..Trim::default() }, "an agent's and a manual job's logs stay, held {held:?}");
+    assert_eq!(trimmed(Os::Macos, EngineHome::User(Path::new("/Users/dev")), &held, NOW), Trim { removed, ..Trim::default() }, "an agent's and a manual job's logs stay, held {held:?}");
 }
 
 #[test]
@@ -267,7 +267,7 @@ fn logs_of_a_daemon_no_unit_names_are_removed_whatever_its_variables_file() {
         ..Held::default()
     };
     let removed = set(&["zirbana.tools.local.orphan.log", "zirbana.tools.local.orphan.log.3"]);
-    assert_eq!(trimmed(Os::Linux, Home::User(Path::new("/home/dev")), &held, NOW), Trim { removed, ..Trim::default() }, "a variables file alone names no daemon, held {held:?}");
+    assert_eq!(trimmed(Os::Linux, EngineHome::User(Path::new("/home/dev")), &held, NOW), Trim { removed, ..Trim::default() }, "a variables file alone names no daemon, held {held:?}");
 }
 
 #[rstest]
@@ -276,21 +276,25 @@ fn logs_of_a_daemon_no_unit_names_are_removed_whatever_its_variables_file() {
 fn own_copy_the_timer_runs_stays_and_every_other_goes(#[case] os: Os, #[case] home: &str) -> Outcome {
     let home = Path::new(home);
     let copies = ["1.4.2", env!("CARGO_PKG_VERSION")].map(|version| (version.to_owned(), home.join(format!(".zirbana/engine/{version}/zirbana"))));
-    let held = Held { copies: copies.into(), jobs: timer(os, Home::User(home))?.into_iter().map(|(path, file)| (path, file.bytes)).collect(), ..Held::default() };
-    assert_eq!(trimmed(os, Home::User(home), &held, NOW), Trim { copies: set(&["1.4.2"]), ..Trim::default() }, "on {os:?} under {}", home.display());
+    let held = Held { copies: copies.into(), jobs: timer(os, EngineHome::User(home))?.into_iter().map(|(path, file)| (path, file.bytes)).collect(), ..Held::default() };
+    assert_eq!(trimmed(os, EngineHome::User(home), &held, NOW), Trim { copies: set(&["1.4.2"]), ..Trim::default() }, "on {os:?} under {}", home.display());
     Ok(())
 }
 
 #[test]
 fn own_timer_log_past_the_default_limit_is_rotated_and_kept_while_its_list_names_it() -> Outcome {
     let home = Path::new("/Users/dev");
-    let name = tend(Home::User(home));
+    let name = tend(EngineHome::User(home));
     let held = Held {
-        jobs: timer(Os::Macos, Home::User(home))?.into_iter().map(|(path, file)| (path, file.bytes)).collect(),
+        jobs: timer(Os::Macos, EngineHome::User(home))?.into_iter().map(|(path, file)| (path, file.bytes)).collect(),
         logs: sized(&[(format!("{name}.log").as_str(), 50_000_001), (format!("{name}.log.1").as_str(), 1)]),
         ..Held::default()
     };
-    assert_eq!(trimmed(Os::Macos, Home::User(home), &held, NOW), Trim { rotated: BTreeMap::from([(name, 4)]), ..Trim::default() }, "a timer's log one byte past the 50 MB a daemon's logs default to");
+    assert_eq!(
+        trimmed(Os::Macos, EngineHome::User(home), &held, NOW),
+        Trim { rotated: BTreeMap::from([(name, 4)]), ..Trim::default() },
+        "a timer's log one byte past the 50 MB a daemon's logs default to"
+    );
     Ok(())
 }
 
@@ -308,7 +312,7 @@ fn snapshot_repository_whose_walked_folder_is_gone_is_removed_and_a_staging_one_
     let held = Held { snapshots, ..Held::default() };
     let gone = set(&["a8c1d2e3f405162738495a6b7c8d9e0f1a2b3c4d5e6f70815f1d3c9a2b7e4f60", ".tmpLeft"]);
     assert_eq!(
-        trimmed(Os::Macos, Home::User(Path::new("/Users/dev")), &held, NOW),
+        trimmed(Os::Macos, EngineHome::User(Path::new("/Users/dev")), &held, NOW),
         Trim { snapshots: gone, ..Trim::default() },
         "now 2026-11-24T12:00:00Z, the previous sweep 15 minutes earlier, held {held:?}"
     );

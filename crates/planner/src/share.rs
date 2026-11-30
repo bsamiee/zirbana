@@ -11,7 +11,7 @@ use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::{Value, json};
 use zirbana_document::postgres::{EngineRole, Extension, engine_role};
 use zirbana_document::{By, Category, Field, Owner, Refusal, Subject};
-use zirbana_resolver::spelled;
+use zirbana_plan::spelled;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -220,16 +220,16 @@ pub fn migrator(spelling: &str) -> String { engine_role(spelling, EngineRole::Mi
 pub fn mover(spelling: &str) -> String { engine_role(spelling, EngineRole::Mover) }
 
 #[must_use]
-pub fn worked(queues: &BTreeSet<zirbana_resolver::Work>, streams: &BTreeSet<zirbana_resolver::Work>) -> Vec<Row> {
+pub fn worked(queues: &BTreeSet<zirbana_plan::Work>, streams: &BTreeSet<zirbana_plan::Work>) -> Vec<Row> {
     let kinds = [(queues, Category::Queue, false), (streams, Category::Stream, true)];
     let rows = kinds.into_iter().flat_map(|(listed, category, stream)| {
-        listed.iter().map(move |zirbana_resolver::Work { name, home }| {
+        listed.iter().map(move |zirbana_plan::Work { name, home }| {
             let home = match home {
-                zirbana_resolver::Home::Here { retention, senders } => {
+                zirbana_plan::Home::Here { retention, senders } => {
                     let senders = senders.iter().map(|sender| spelled(sender, Category::RelationalDatabase));
                     Home::Here { retention: *retention.as_ref(), senders: senders.collect() }
                 }
-                zirbana_resolver::Home::There(app) => Home::There { receiver: app.name().to_string() },
+                zirbana_plan::Home::There(app) => Home::There { receiver: app.name().to_string() },
             };
             Row { name: spelled(name, category), stream, home }
         })

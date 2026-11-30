@@ -28,7 +28,7 @@ use zirbana_drivers::docker::{Docker, changed, daemon, observed, reached};
 use zirbana_drivers::share::{Procedure, Steps, carried, planned};
 use zirbana_drivers::{Call, DriverError};
 use zirbana_executor::applied;
-use zirbana_planner::PlanError;
+use zirbana_planner::PlannerError;
 use zirbana_planner::docker::{Formed, Observed, network, parts, project, published};
 use zirbana_planner::share::{Access, Acl, Action, Status, Wanted};
 use zirbana_store::{Holds, Instance, Part, Share, StoreError, drawn, ported, shared, updated};
@@ -43,9 +43,9 @@ enum Unstarted {
     #[error("drivers failed: {0:?}")]
     Drivers(NEVec<DriverError>),
     #[error("planning failed: {0:?}")]
-    Plans(NEVec<PlanError>),
+    Plans(NEVec<PlannerError>),
     #[error(transparent)]
-    Plan(#[from] PlanError),
+    Plan(#[from] PlannerError),
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error(transparent)]
@@ -70,8 +70,8 @@ impl From<NEVec<DriverError>> for Unstarted {
     fn from(value: NEVec<DriverError>) -> Self { Self::Drivers(value) }
 }
 
-impl From<NEVec<PlanError>> for Unstarted {
-    fn from(value: NEVec<PlanError>) -> Self { Self::Plans(value) }
+impl From<NEVec<PlannerError>> for Unstarted {
+    fn from(value: NEVec<PlannerError>) -> Self { Self::Plans(value) }
 }
 
 async fn cleared(docker: &Docker, backend: &Name, volumes_too: bool) -> Result<(), Unstarted> {

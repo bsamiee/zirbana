@@ -16,8 +16,8 @@ use tokio::time::error::Elapsed;
 use tokio::{task, time};
 use validated::Validated;
 use zirbana_catalog::{Evaluation, REPO, reading};
+use zirbana_plan::folder::{EngineHome, Own, kept};
 use zirbana_planner::docker::{HELPER_WITHIN, helper_labels};
-use zirbana_planner::folder::{Home, Own, kept};
 use zirbana_store::written;
 
 use super::{Docker, archived, discarded, gone, pulled, warned};
@@ -25,7 +25,7 @@ use crate::{At, Call, DriverError, ssh};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn evaluated(docker: &Docker, home: Home<'_>, evaluation: Evaluation<'_>) -> Result<Vec<u8>, NEVec<DriverError>> {
+pub async fn evaluated(docker: &Docker, home: EngineHome<'_>, evaluation: Evaluation<'_>) -> Result<Vec<u8>, NEVec<DriverError>> {
     let key = reading(&evaluation);
     let stored = kept(home, Own::Reading { key: &key });
     match fs_err::tokio::read(&stored).await {

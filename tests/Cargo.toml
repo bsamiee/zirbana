@@ -42,8 +42,8 @@ zirbana-cli.workspace = true
 zirbana-codegen.workspace = true
 zirbana-document.workspace = true
 zirbana-executor.workspace = true
+zirbana-plan.workspace = true
 zirbana-planner.workspace = true
-zirbana-resolver.workspace = true
 zirbana-store.workspace = true
 zirbana-types.workspace = true
 

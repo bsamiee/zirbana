@@ -16,9 +16,9 @@ use tokio::process::Command;
 use zirbana_document::{Container, DocumentError, Name, Os, Refusal, decoded};
 use zirbana_drivers::DriverError;
 use zirbana_drivers::docker::{Docker, daemon, observed, reached};
+use zirbana_plan::{Keep, resolved};
 use zirbana_planner::docker::{Change, Image, Project, Pull, Route, Steps, Wanted, images, network, planned, project, wanted};
-use zirbana_planner::{Held, Holder, PlanError};
-use zirbana_resolver::{Keep, resolved};
+use zirbana_planner::{Held, Holder, PlannerError};
 use zirbana_types::AuthConfig;
 
 use crate::support::endpoint::guested;
@@ -41,7 +41,7 @@ enum Unplanned {
     #[error("{0} containers where the document declares one")]
     Containers(usize),
     #[error(transparent)]
-    Plan(#[from] PlanError),
+    Plan(#[from] PlannerError),
     #[error(transparent)]
     Driver(#[from] DriverError),
     #[error("Docker could not be read: {0:?}")]
@@ -87,7 +87,7 @@ async fn plan(docker: &Docker, backend: &Name, search: &Wanted) -> Result<Planne
     let project = local(backend)?;
     let seen = observed(docker, &project, NonZero::<usize>::MIN).await.map_err(Unplanned::Read)?;
     let planned = planned(&project, slice::from_ref(search), &[], &seen);
-    if let Err(PlanError::Held(held)) = planned {
+    if let Err(PlannerError::Held(held)) = planned {
         return Ok(Err(held));
     }
     Ok(Ok(planned?))

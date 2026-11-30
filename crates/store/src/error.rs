@@ -7,8 +7,9 @@ use hyper::StatusCode;
 use hyper::header::InvalidHeaderValue;
 use nonempty_collections::NEVec;
 use zirbana_document::Name;
+use zirbana_plan::StateUnit;
 
-use crate::{Exchange, Holder, Lost, Unit};
+use crate::{Exchange, Holder, Lost};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -29,9 +30,9 @@ pub enum StoreError {
     #[error("{at} holds no record this engine reads")]
     Unread { at: Stored, source: serde_path_to_error::Error<serde_json::Error> },
     #[error("`{unit}` of backend `{backend}` is held since {} by {} on {}, running `{}` on engine {}", .holder.started, .holder.user, .holder.host, .holder.command, .holder.engine)]
-    Held { backend: Name, unit: Unit, holder: Box<Holder> },
+    Held { backend: Name, unit: StateUnit, holder: Box<Holder> },
     #[error("the lock of `{unit}` of backend `{backend}` is no longer the one this run wrote or read, so it is left in place")]
-    Changed { backend: Name, unit: Unit },
+    Changed { backend: Name, unit: StateUnit },
     #[error("`{bucket}` answered 501 to a write under `If-None-Match: *`, so it holds no lock of a unit")]
     Unconditional { bucket: String },
     #[error("`{bucket}` answered a write or read of `{object}` with no `ETag` readable as text")]

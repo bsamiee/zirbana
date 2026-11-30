@@ -22,8 +22,8 @@ use zirbana_document::{Digests, ImageBuild, Member, Pin, pin};
 use zirbana_drivers::DriverError;
 use zirbana_drivers::docker::solve::solved;
 use zirbana_drivers::docker::{Docker, changed, daemon, local};
+use zirbana_plan::folder::EngineHome;
 use zirbana_planner::docker::{Change, Daemon, Gateway, Image, Route, Store, endpoint, image};
-use zirbana_planner::folder::Home;
 
 use crate::endpoint::{SYSTEM, guested};
 
@@ -45,12 +45,12 @@ struct Layer {
 async fn docker() -> Result<(TempDir, Docker), Error> {
     let socket = guested().await?;
     let home = TempDir::new()?;
-    let endpoint = endpoint(SYSTEM, Home::User(home.path()));
+    let endpoint = endpoint(SYSTEM, EngineHome::User(home.path()));
     if let Some(parent) = endpoint.parent().filter(|_| endpoint.starts_with(home.path())) {
         fs_err::tokio::create_dir_all(parent).await?;
         fs_err::tokio::symlink(&socket, &endpoint).await?;
     }
-    let docker = local(SYSTEM, Home::User(home.path())).await.map_err(io::Error::other)?.ok_or_else(|| io::Error::other(format!("no Docker answers {}", socket.display())))?;
+    let docker = local(SYSTEM, EngineHome::User(home.path())).await.map_err(io::Error::other)?.ok_or_else(|| io::Error::other(format!("no Docker answers {}", socket.display())))?;
     Ok((home, docker))
 }
 

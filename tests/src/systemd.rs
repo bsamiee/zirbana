@@ -6,10 +6,10 @@ use std::string::FromUtf8Error;
 use nonempty_collections::NEVec;
 use rstest::rstest;
 use zirbana_document::{DocumentError, Name, Os, Refusal, Scope};
-use zirbana_planner::PlanError;
-use zirbana_planner::folder::Home;
+use zirbana_plan::folder::EngineHome;
+use zirbana_plan::{Resources, resolved};
+use zirbana_planner::PlannerError;
 use zirbana_planner::supervisor::{File, files, prefixed, timer};
-use zirbana_resolver::{Resources, resolved};
 
 use crate::document::decode;
 
@@ -28,7 +28,7 @@ enum Failure {
     #[error("a case meant to resolve is refused, first {}", .0.first())]
     Resolved(NEVec<Refusal>),
     #[error(transparent)]
-    Plan(#[from] PlanError),
+    Plan(#[from] PlannerError),
     #[error(transparent)]
     Text(#[from] FromUtf8Error),
     #[error("a case states no daemon `sync`")]
@@ -100,7 +100,7 @@ fn each_value_is_written_as_systemd_reads_it(#[case] fields: &str, #[case] home:
 #[case::folder_ending_in_a_backslash(r#","cwd":"/srv/a\\""#, "/home/dev", "/srv/a\\")]
 fn value_a_unit_would_not_read_on_its_own_line_is_refused(#[case] fields: &str, #[case] home: &str, #[case] want: &str) {
     let outcome = rendered(&format!(r#"{{"id":"daemon:sync","command":["/opt/sync/sync"]{fields}}}"#), home);
-    assert_matches!(outcome, Err(Failure::Plan(PlanError::Broken { value })) if value.starts_with(want), "{fields} under {home:?}");
+    assert_matches!(outcome, Err(Failure::Plan(PlannerError::Broken { value })) if value.starts_with(want), "{fields} under {home:?}");
 }
 
 #[test]
@@ -118,7 +118,7 @@ fn each_variable_is_a_line_of_its_environment_file_in_byte_order_of_names() -> O
 #[case::user_timer_of_a_home_needing_quotes(Scope::User, "/home/d $v%1", "systemd-timer-user")]
 #[case::system_timer(Scope::System, "/home/dev", "systemd-timer-system")]
 fn tend_on_linux_is_a_persistent_timer_running_the_own_copy(#[case] scope: Scope, #[case] home: &str, #[case] snapshot: &str) -> Outcome {
-    let written = printed(&texts(timer(Os::Linux, Home::new(scope, Path::new(home)))?)?).replace(concat!("/engine/", env!("CARGO_PKG_VERSION"), "/"), "/engine/<version>/");
+    let written = printed(&texts(timer(Os::Linux, EngineHome::new(scope, Path::new(home)))?)?).replace(concat!("/engine/", env!("CARGO_PKG_VERSION"), "/"), "/engine/<version>/");
     insta::with_settings!({ prepend_module_to_snapshot => false }, { insta::assert_snapshot!(snapshot, written) });
     Ok(())
 }

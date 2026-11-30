@@ -20,10 +20,10 @@ use tokio::time;
 use zirbana_document::{Daemon, Os, Scope, decoded};
 use zirbana_drivers::docker::{Docker, local, reached};
 use zirbana_drivers::supervisor::{On, shown};
+use zirbana_plan::folder::EngineHome;
+use zirbana_plan::{Keep, Resources, resolved};
 use zirbana_planner::docker::endpoint;
-use zirbana_planner::folder::Home;
 use zirbana_planner::supervisor::Status;
-use zirbana_resolver::{Keep, Resources, resolved};
 
 use self::endpoint::{SYSTEM, guested};
 
@@ -40,7 +40,7 @@ pub(crate) fn succeeded(output: Output) -> io::Result<Output> {
 pub(crate) async fn home(socket: &Path) -> io::Result<(TempDir, PathBuf)> {
     let home = TempDir::new()?;
     let folder = home.path().join(".zirbana");
-    let endpoint = endpoint(SYSTEM, Home::User(home.path()));
+    let endpoint = endpoint(SYSTEM, EngineHome::User(home.path()));
     if let Some(parent) = endpoint.parent().filter(|_| endpoint.starts_with(&folder)) {
         fs_err::tokio::create_dir_all(parent).await?;
         fs_err::tokio::symlink(socket, &endpoint).await?;
@@ -50,7 +50,7 @@ pub(crate) async fn home(socket: &Path) -> io::Result<(TempDir, PathBuf)> {
 
 pub(crate) async fn local_docker() -> io::Result<(TempDir, Docker)> {
     let (home, _) = home(&guested().await?).await?;
-    let docker = local(SYSTEM, Home::User(home.path())).await.map_err(io::Error::other)?;
+    let docker = local(SYSTEM, EngineHome::User(home.path())).await.map_err(io::Error::other)?;
     Ok((home, docker.ok_or_else(|| io::Error::other("no Docker answers at the engine's endpoint"))?))
 }
 

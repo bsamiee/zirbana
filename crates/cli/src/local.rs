@@ -17,13 +17,13 @@ use zirbana_drivers::docker::access::accessed;
 use zirbana_drivers::docker::{Docker, daemon, guest, sweep};
 use zirbana_drivers::registry::read;
 use zirbana_drivers::supervisor::{self, On, contents, digested, timed};
-use zirbana_planner::PlanError;
+use zirbana_plan::Keep;
+use zirbana_plan::folder::{EngineHome, OWN, Own, kept};
+use zirbana_planner::PlannerError;
 use zirbana_planner::docker::guest::Guest;
 use zirbana_planner::docker::{Gateway, Image, Observed, Project, Steps, Wanted, endpoint, images, planned, wanted};
-use zirbana_planner::folder::{Home, Own, kept};
 use zirbana_planner::plan::{Install, installed};
-use zirbana_planner::supervisor::{Change, OWN, Status, filed, own, prefixed, tend, timer};
-use zirbana_resolver::Keep;
+use zirbana_planner::supervisor::{Change, Status, filed, own, prefixed, tend, timer};
 use zirbana_types::{AuthConfig, AuthConfigError};
 
 use crate::error::{EngineError, Operation};
@@ -42,7 +42,7 @@ pub(crate) async fn needed(document: &Document, host: &Host, needs: bool) -> Res
 
 pub(crate) async fn docker(host: &Host) -> Result<Option<(Docker, zirbana_planner::docker::Daemon)>, EngineError> {
     let accessing = match SYSTEM {
-        Os::Linux => Some(accessed(&host.home.home, &endpoint(SYSTEM, Home::User(&host.home.home))).await),
+        Os::Linux => Some(accessed(&host.home.home, &endpoint(SYSTEM, EngineHome::User(&host.home.home))).await),
         Os::Macos => None,
     };
     if let Some(Err(DriverError::Stopped { socket: _ })) = accessing {
@@ -51,7 +51,7 @@ pub(crate) async fn docker(host: &Host) -> Result<Option<(Docker, zirbana_planne
     if let Some(mut again) = accessing.transpose()?.flatten() {
         return Err(EngineError::Io { operation: Operation::Regroup, source: again.exec() });
     }
-    let Some(docker) = zirbana_drivers::docker::local(SYSTEM, Home::User(&host.home.home)).await? else { return Ok(None) };
+    let Some(docker) = zirbana_drivers::docker::local(SYSTEM, EngineHome::User(&host.home.home)).await? else { return Ok(None) };
     let daemon = daemon(&docker).await?;
     Ok(Some((docker, daemon)))
 }
@@ -68,7 +68,7 @@ pub(crate) async fn steps(
     let Observed { containers: held, networks: _, listed: _, volumes: _ } = observed;
     let ids = held.iter().filter_map(|container| container.id.as_deref());
     let (records, unread): (Vec<_>, Vec<_>) = stream::iter(ids)
-        .map(async |id| sweep::held(&kept(Home::User(&host.home.home), Own::Deadline { id })).await.map(|stored| stored.map(|record| (id.to_owned(), record))))
+        .map(async |id| sweep::held(&kept(EngineHome::User(&host.home.home), Own::Deadline { id })).await.map(|stored| stored.map(|record| (id.to_owned(), record))))
         .buffer_unordered(bound.get())
         .collect::<Vec<_>>()
         .await
@@ -100,7 +100,7 @@ pub(crate) async fn install(host: &Host, daemons: &[Daemon<Keep, Scope>]) -> Res
     let system = daemons.iter().any(|daemon| matches!(daemon.scope, Scope::System)).then_some(Scope::System);
     stream::iter(iter::chain([Scope::User], system))
         .then(async |scope| {
-            let home = Home::new(scope, home);
+            let home = EngineHome::new(scope, home);
             let copy = kept(home, Own::Engine { version: VERSION });
             let differs = digested(On::Here(SYSTEM), &running).await? != digested(On::Here(SYSTEM), &copy).await?;
             let files = timer(SYSTEM, home)?;
@@ -122,7 +122,7 @@ pub(crate) async fn changes(
 ) -> Result<Vec<Vec<Change>>, EngineError> {
     let observed = supervisor::observed(On::Here(SYSTEM), &host.home.home, &document.backend, local, daemons, bound).await?;
     zirbana_planner::supervisor::planned(SYSTEM, &prefixed(&document.backend, local), &host.home.home, daemons, &observed, &Subject::Local).map_err(|errors| {
-        if let PlanError::Refused(refusals) = errors.first() {
+        if let PlannerError::Plan(zirbana_plan::PlanError::Refused(refusals)) = errors.first() {
             return refused(refusals.clone());
         }
         EngineError::from(errors)
@@ -136,7 +136,7 @@ pub(crate) async fn agent(host: &Host, start: Option<DockerStart>) -> Result<Vec
     let home = &host.home.home;
     let daemon = zirbana_planner::docker::guest::agent(home)?;
     let name = own(daemon.id.name().as_ref());
-    let held = contents(On::Here(SYSTEM), [filed(SYSTEM, Home::User(home), &name, daemon.keep.start).as_path()]).await?;
+    let held = contents(On::Here(SYSTEM), [filed(SYSTEM, EngineHome::User(home), &name, daemon.keep.start).as_path()]).await?;
     let shown = supervisor::shown(On::Here(SYSTEM), Scope::User, &name).await?;
     let loaded = match shown.status {
         Status::Unloaded => BTreeMap::new(),

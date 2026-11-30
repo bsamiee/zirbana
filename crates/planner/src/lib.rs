@@ -4,7 +4,6 @@
 
 pub mod docker;
 mod error;
-pub mod folder;
 pub mod machine;
 pub mod plan;
 pub mod proxy;
@@ -16,4 +15,4 @@ pub mod variables;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use error::{Held, Holder, PlanError};
+pub use error::{Held, Holder, PlannerError};

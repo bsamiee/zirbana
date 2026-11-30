@@ -6,12 +6,11 @@ use std::path::{Path, PathBuf};
 
 use itertools::Itertools as _;
 use zirbana_document::{Attempts, CommandLine, Daemon, Limits, Logs, Os, Program, Ready, Restart, Scope, Size, Start, Stop};
-use zirbana_resolver::Keep;
+use zirbana_plan::folder::{EngineHome, Own, kept};
+use zirbana_plan::{HOUSEKEEPING_MINUTES, Keep};
 
 use super::{File, Filed, Kind, filed, folder, text};
-use crate::PlanError;
-use crate::folder::{Home, Own, kept};
-use crate::tend::MINUTES;
+use crate::PlannerError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -37,7 +36,7 @@ const KEPT: &str = "LogsMaxFiles";
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn files(prefix: &str, name: &str, program: &Program, daemon: &Daemon<Keep, Scope>, home: Home<'_>, log: &str, cwd: &str) -> Result<BTreeMap<PathBuf, File>, PlanError> {
+pub(super) fn files(prefix: &str, name: &str, program: &Program, daemon: &Daemon<Keep, Scope>, home: EngineHome<'_>, log: &str, cwd: &str) -> Result<BTreeMap<PathBuf, File>, PlannerError> {
     let Daemon {
         id: _,
         command: CommandLine { program: _, arguments },
@@ -54,7 +53,7 @@ pub(super) fn files(prefix: &str, name: &str, program: &Program, daemon: &Daemon
     } = daemon;
     let held = kept(home, Own::Environment { name });
     let copy = text(kept(home, Own::Engine { version: env!("CARGO_PKG_VERSION") }))?;
-    let directive = |value: &str| (!continued(value) && !value.contains(['\n', '\r', '\0'])).then(|| value.replace('%', "%%")).ok_or_else(|| PlanError::Broken { value: value.to_owned() });
+    let directive = |value: &str| (!continued(value) && !value.contains(['\n', '\r', '\0'])).then(|| value.replace('%', "%%")).ok_or_else(|| PlannerError::Broken { value: value.to_owned() });
     let (environment, log, cwd, user) = (directive(&text(held.clone())?)?, directive(log)?, directive(cwd)?, user.as_ref().map(|user| directive(user.as_ref())).transpose()?);
     let line = iter::chain([word(program.as_ref(), Position::Program)], arguments.iter().map(|argument| word(argument, Position::Argument))).format(" ");
     let ordered = after.iter().flat_map(|before| ["After", "Wants"].map(|key| format!("{key}={prefix}{}.service", before.name())));
@@ -151,14 +150,14 @@ pub(super) fn parsed(unit: &str) -> Filed {
     })
 }
 
-pub(super) fn link(os: Os, home: Home<'_>, name: &str) -> Option<PathBuf> {
+pub(super) fn link(os: Os, home: EngineHome<'_>, name: &str) -> Option<PathBuf> {
     match os {
         Os::Linux => Some(folder(os, home).join(format!("{}.wants/{name}.service", target(home.scope())))),
         Os::Macos => None,
     }
 }
 
-pub(super) fn timer<'line>(folder: &Path, name: &str, scope: Scope, tended: impl Iterator<Item = &'line str>) -> Result<BTreeMap<PathBuf, File>, PlanError> {
+pub(super) fn timer<'line>(folder: &Path, name: &str, scope: Scope, tended: impl Iterator<Item = &'line str>) -> Result<BTreeMap<PathBuf, File>, PlannerError> {
     const WRAPPER: &str = r#"test -e "$5" || { rm -f "$2" "$3" "$4"; systemctl "$1" stop "$0"; exec systemctl "$1" daemon-reload; }; shift 4; exec "$@""#;
     const TIMERS: &str = "timers.target";
     let unit = format!("{name}.timer");
@@ -171,7 +170,7 @@ pub(super) fn timer<'line>(folder: &Path, name: &str, scope: Scope, tended: impl
     let wrapped = iter::chain(["-c", WRAPPER, &unit, manager], removed.iter().map(String::as_str)).map(|argument| word(argument, Position::Argument));
     let line = iter::chain([word("/bin/sh", Position::Program)], wrapped).chain(tended.map(|argument| word(argument, Position::Argument))).format(" ");
     Ok(BTreeMap::from([
-        (timer, File { kind: Kind::Timer, bytes: format!("[Timer]\nOnCalendar=*:0/{MINUTES}\nPersistent=true\n\n[Install]\nWantedBy={TIMERS}\n").into_bytes() }),
+        (timer, File { kind: Kind::Timer, bytes: format!("[Timer]\nOnCalendar=*:0/{HOUSEKEEPING_MINUTES}\nPersistent=true\n\n[Install]\nWantedBy={TIMERS}\n").into_bytes() }),
         (service, File { kind: Kind::Service, bytes: format!("[Service]\nType=oneshot\nExecStart=:{line}\nNice=1\nIOSchedulingClass=idle\n").into_bytes() }),
     ]))
 }

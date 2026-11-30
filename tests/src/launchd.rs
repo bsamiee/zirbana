@@ -8,10 +8,10 @@ use std::path::{Path, PathBuf};
 use nonempty_collections::NEVec;
 use rstest::rstest;
 use zirbana_document::{DocumentError, Name, Os, Refusal, Scope, Subject};
-use zirbana_planner::PlanError;
-use zirbana_planner::folder::Home;
+use zirbana_plan::folder::EngineHome;
+use zirbana_plan::{Resources, resolved};
+use zirbana_planner::PlannerError;
 use zirbana_planner::supervisor::{Act, Change, File, Observed, Shown, Status, files, planned, prefixed, timer};
-use zirbana_resolver::{Resources, resolved};
 
 use crate::document::decode;
 
@@ -28,11 +28,11 @@ enum Failure {
     #[error(transparent)]
     Refused(#[from] Refusal),
     #[error(transparent)]
-    Plan(#[from] PlanError),
+    Plan(#[from] PlannerError),
     #[error(transparent)]
     Text(#[from] Utf8Error),
     #[error("a case meant to plan fails, first {}", .0.first())]
-    Planned(NEVec<PlanError>),
+    Planned(NEVec<PlannerError>),
     #[error("{count} files rendered where one property list is wanted")]
     Rendered { count: usize },
 }
@@ -66,7 +66,7 @@ fn listed(rendered: &[Vec<u8>], snapshot: &str) -> Outcome {
 )]
 fn daemon_renders_one_property_list_of_every_field_it_states(#[case] row: &str, #[case] snapshot: &str) -> Outcome {
     let document = decode(&format!(r#"{{"schema":"<version>","backend":"tools","local":{{"daemons":[{row}]}}}}"#))?;
-    let Resources { containers: _, daemons, instances: _ } = resolved(&document, Os::Macos).map_err(PlanError::Refused)?;
+    let Resources { containers: _, daemons, instances: _ } = resolved(&document, Os::Macos).map_err(|refusals| PlannerError::Plan(zirbana_plan::PlanError::Refused(refusals)))?;
     let prefix = prefixed(&document.backend, &Name::try_new("local")?);
     let rendered = daemons.iter().map(|wanted| files(Os::Macos, &prefix, wanted, Path::new("/Users/dev"))).collect::<Result<Vec<_>, _>>()?;
     listed(&rendered.into_iter().flat_map(BTreeMap::into_values).map(|file| file.bytes).collect::<Vec<_>>(), snapshot)
@@ -76,10 +76,10 @@ fn daemon_renders_one_property_list_of_every_field_it_states(#[case] row: &str, 
 #[case::user_agent_of_a_home(Scope::User, "launchd-timer-user")]
 #[case::system_daemon_of_a_machine(Scope::System, "launchd-timer-system")]
 fn timer_renders_one_calendar_list_that_logs_into_its_engine_folder(#[case] scope: Scope, #[case] snapshot: &str) -> Outcome {
-    listed(&timer(Os::Macos, Home::new(scope, Path::new("/Users/dev")))?.into_values().map(|file: File| file.bytes).collect::<Vec<_>>(), snapshot)
+    listed(&timer(Os::Macos, EngineHome::new(scope, Path::new("/Users/dev")))?.into_values().map(|file: File| file.bytes).collect::<Vec<_>>(), snapshot)
 }
 
-fn bounded(held: BTreeMap<PathBuf, Vec<u8>>, wanted: &[zirbana_document::Daemon<zirbana_resolver::Keep, Scope>], prefix: &str) -> Result<Vec<Act>, Failure> {
+fn bounded(held: BTreeMap<PathBuf, Vec<u8>>, wanted: &[zirbana_document::Daemon<zirbana_plan::Keep, Scope>], prefix: &str) -> Result<Vec<Act>, Failure> {
     let running = Shown { status: Status::Running { pid: const { NonZero::new(4_242).unwrap() } }, reload: false, drop_ins: Vec::new() };
     let observed = Observed { held, loaded: BTreeMap::from([(("zirbana.tools.local.sync".to_owned(), Scope::User), running)]), ..Observed::default() };
     let stages = planned(Os::Macos, prefix, Path::new("/Users/dev"), wanted, &observed, &Subject::Local).map_err(Failure::Planned)?;
@@ -93,7 +93,7 @@ fn bounded(held: BTreeMap<PathBuf, Vec<u8>>, wanted: &[zirbana_document::Daemon<
 #[case::absent("<key>Label</key><string>zirbana.tools.local.sync</string>", Duration::from_secs(11))]
 fn reload_waits_the_time_its_held_list_states_and_a_second_more(#[case] entries: &str, #[case] want: Duration) -> Outcome {
     let document = decode(r#"{"schema":"<version>","backend":"tools","local":{"daemons":[{"id":"daemon:sync","command":["/opt/sync/sync"]}]}}"#)?;
-    let Resources { containers: _, daemons, instances: _ } = resolved(&document, Os::Macos).map_err(PlanError::Refused)?;
+    let Resources { containers: _, daemons, instances: _ } = resolved(&document, Os::Macos).map_err(|refusals| PlannerError::Plan(zirbana_plan::PlanError::Refused(refusals)))?;
     let list = format!(r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>{entries}</dict></plist>"#);
     let held = BTreeMap::from([(PathBuf::from("/Users/dev/Library/LaunchAgents/zirbana.tools.local.sync.plist"), list.into_bytes())]);
     let acts = bounded(held, &daemons, &prefixed(&document.backend, &Name::try_new("local")?))?;
@@ -104,7 +104,7 @@ fn reload_waits_the_time_its_held_list_states_and_a_second_more(#[case] entries:
 #[test]
 fn removal_waits_the_stop_time_its_rendered_list_states_in_whole_seconds() -> Outcome {
     let document = decode(r#"{"schema":"<version>","backend":"tools","local":{"daemons":[{"id":"daemon:sync","command":["/opt/sync/sync"],"keep":{"stop":{"within":"1s 1us"}}}]}}"#)?;
-    let Resources { containers: _, daemons, instances: _ } = resolved(&document, Os::Macos).map_err(PlanError::Refused)?;
+    let Resources { containers: _, daemons, instances: _ } = resolved(&document, Os::Macos).map_err(|refusals| PlannerError::Plan(zirbana_plan::PlanError::Refused(refusals)))?;
     let prefix = prefixed(&document.backend, &Name::try_new("local")?);
     let rendered = daemons.iter().map(|wanted| files(Os::Macos, &prefix, wanted, Path::new("/Users/dev"))).collect::<Result<Vec<_>, _>>()?;
     let acts = bounded(rendered.into_iter().flatten().map(|(path, file)| (path, file.bytes)).collect(), &[], &prefix)?;

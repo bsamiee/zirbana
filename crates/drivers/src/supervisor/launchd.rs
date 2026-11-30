@@ -11,7 +11,7 @@ use nonempty_collections::NEVec;
 use tokio::time::{self, Instant};
 use validated::Validated;
 use zirbana_document::{Os, Scope};
-use zirbana_planner::folder::{Home, Own, kept};
+use zirbana_plan::folder::{EngineHome, Own, kept};
 use zirbana_planner::supervisor::{self, Act, Change, Kind, Shown, disabled, folder, labels};
 
 use super::{On, command, laid, ran, removed, succeeded};
@@ -64,7 +64,7 @@ pub(super) async fn changed(home: &Path, change: &Change) -> Result<(), DriverEr
     let listed = written.into_iter().flatten().filter(|(_, file)| matches!(file.kind, Kind::List)).map(|(path, _)| path);
     let job = iter::chain(listed, removal.into_iter().flatten().filter(|path| matches!(Kind::of(path), Some(Kind::List)))).next();
     if let Some(paths) = removal {
-        removed(HERE, *scope, iter::chain(paths.iter().cloned(), [kept(Home::new(*scope, home), Own::Uploads { name })])).await?;
+        removed(HERE, *scope, iter::chain(paths.iter().cloned(), [kept(EngineHome::new(*scope, home), Own::Uploads { name })])).await?;
     }
     if let Some(within) = stopping {
         booted_out(*scope, &target, within).await?;
@@ -73,7 +73,7 @@ pub(super) async fn changed(home: &Path, change: &Change) -> Result<(), DriverEr
         laid(HERE, home, change, files).await?;
     }
     if let (Some(job), Act::Load(_) | Act::Reload { files: _, within: _ }) = (job, act) {
-        let enabling = job.starts_with(folder(Os::Macos, Home::new(*scope, home)))
+        let enabling = job.starts_with(folder(Os::Macos, EngineHome::new(*scope, home)))
             && disabled(&String::from_utf8_lossy(&succeeded(HERE, ran(HERE, command(HERE, Scope::User, "launchctl").args(["print-disabled", &domain]), &[]).await?)?.out), name);
         if enabling {
             succeeded(HERE, ran(HERE, command(HERE, *scope, "launchctl").args(["enable", &target]), &[]).await?)?;

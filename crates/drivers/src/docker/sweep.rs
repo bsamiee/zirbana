@@ -16,9 +16,9 @@ use nonempty_collections::NEVec;
 use tokio::task;
 use validated::Validated;
 use zirbana_document::read;
+use zirbana_plan::folder::{EngineHome, Own, Subfolder, kept};
 use zirbana_planner::docker::Label;
 use zirbana_planner::docker::deadline::{Record, renewal};
-use zirbana_planner::folder::{Home, Own, Subfolder, kept};
 use zirbana_planner::tend::{self, Observed, Sweep};
 use zirbana_store::written;
 
@@ -51,7 +51,7 @@ pub async fn renewed(docker: &Docker, file: &Path, container: &ContainerSummary,
     Ok(Some(next))
 }
 
-pub async fn observed(docker: &Docker, home: Home<'_>, bound: NonZero<usize>) -> Result<(Observed, Vec<DriverError>), NEVec<DriverError>> {
+pub async fn observed(docker: &Docker, home: EngineHome<'_>, bound: NonZero<usize>) -> Result<(Observed, Vec<DriverError>), NEVec<DriverError>> {
     fn taken(lock: &Path) -> Result<bool, DriverError> {
         let file = match fs_err::File::open(lock) {
             Err(absent) if absent.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -121,7 +121,7 @@ pub async fn observed(docker: &Docker, home: Home<'_>, bound: NonZero<usize>) ->
     observed.ok()
 }
 
-pub async fn cleared(docker: &Docker, home: Home<'_>, sweep: Sweep, bound: NonZero<usize>) -> Result<(), NEVec<DriverError>> {
+pub async fn cleared(docker: &Docker, home: EngineHome<'_>, sweep: Sweep, bound: NonZero<usize>) -> Result<(), NEVec<DriverError>> {
     let Sweep { containers, networks, volumes, deadlines } = sweep;
     let removals = emptied(docker, containers.into_iter().map(Ok), networks.into_iter().map(Ok), volumes.into_iter().map(Ok), bound).await;
     let files = each(deadlines.into_iter().map(Ok), bound, async |id| match fs_err::tokio::remove_file(kept(home, Own::Deadline { id: &id })).await {

@@ -6,9 +6,9 @@ use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 use zirbana_document::{Docker, Os};
 use zirbana_drivers::docker::guest::{carried, observed, prepared};
 use zirbana_drivers::locked;
+use zirbana_plan::folder::{EngineHome, Own, kept};
 use zirbana_planner::docker::endpoint;
 use zirbana_planner::docker::guest::{Guest, file, guest};
-use zirbana_planner::folder::{Home, Own, kept};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -24,7 +24,7 @@ pub(crate) async fn guested() -> io::Result<PathBuf> {
     let home = env::home_dir().ok_or_else(|| io::Error::other("no home holds the engine's folder"))?;
     if matches!(SYSTEM, Os::Macos) {
         let path = env::var_os("PATH").ok_or_else(|| io::Error::other("no `PATH` names the programs the guest's steps run"))?;
-        let _lock = locked(kept(Home::User(&home), Own::GuestLock), fs_err::File::lock).await.map_err(io::Error::other)?;
+        let _lock = locked(kept(EngineHome::User(&home), Own::GuestLock), fs_err::File::lock).await.map_err(io::Error::other)?;
         let sizes = Docker::default();
         let listed = observed(&home, &path).await.map_err(io::Error::other)?;
         let planned = guest(&sizes, &fs_err::tokio::canonicalize(&home).await?, listed.as_deref(), true).map_err(io::Error::other)?;
@@ -35,5 +35,5 @@ pub(crate) async fn guested() -> io::Result<PathBuf> {
             carried(&changing, &file(&sizes, thread::available_parallelism()?, memory, &script), &home, &path).await.map_err(io::Error::other)?;
         }
     }
-    Ok(endpoint(SYSTEM, Home::User(&home)))
+    Ok(endpoint(SYSTEM, EngineHome::User(&home)))
 }

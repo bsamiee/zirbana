@@ -19,14 +19,14 @@ use rstest::rstest;
 use serde_json::error::Category;
 use serde_json::{Value, json};
 use zirbana_document::{Container, Digests, DocumentError, Member, Name, Os, Refusal, Registry};
+use zirbana_plan::folder::EngineHome;
+use zirbana_plan::{Keep, resolved};
 use zirbana_planner::docker::deadline::Record;
 use zirbana_planner::docker::{
     Change, Daemon, Gateway, Image, Observed, Project, Pull, Route, Signer, Steps, Store, Wanted, allocated, config_hash, endpoint, image, images, outdated, planned, project, registry, tunnelled,
     wanted,
 };
-use zirbana_planner::folder::Home;
-use zirbana_planner::{Held, Holder, PlanError};
-use zirbana_resolver::{Keep, resolved};
+use zirbana_planner::{Held, Holder, PlannerError};
 use zirbana_types::{AuthConfig, AuthConfigError};
 
 use crate::document::decode;
@@ -60,7 +60,7 @@ pub(crate) enum Failure {
     #[error("{}", _0.first())]
     Resolved(NEVec<Refusal>),
     #[error(transparent)]
-    Plan(#[from] PlanError),
+    Plan(#[from] PlannerError),
     #[error(transparent)]
     Time(#[from] jiff::Error),
     #[error(transparent)]
@@ -78,15 +78,15 @@ pub(crate) enum Failure {
     #[error("the auth config holds no credential")]
     Unheld,
     #[error("{}", _0.first())]
-    Plans(NEVec<PlanError>),
+    Plans(NEVec<PlannerError>),
     #[error("the reverse proxy holds no fronts file")]
     Unfronted,
     #[error("`parts` gave no machine of the one part it was handed")]
     Machineless,
 }
 
-impl From<NEVec<PlanError>> for Failure {
-    fn from(value: NEVec<PlanError>) -> Self { Self::Plans(value) }
+impl From<NEVec<PlannerError>> for Failure {
+    fn from(value: NEVec<PlannerError>) -> Self { Self::Plans(value) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -391,7 +391,7 @@ fn name_held_outside_its_project_fails_the_plan_naming_each_holder() -> Result<(
         Held { name: "zirbana.tools.local".to_owned(), holder: Holder::Network(None) }
     ];
     let observed = Observed { networks: networks.to_vec(), listed: listed.to_vec(), ..Observed::default() };
-    assert_matches!(planned(&tools()?, &rows, &[], &observed), Err(PlanError::Held(held)) if held == want, "`search`, `cache`, and the network held, `indexer` listed");
+    assert_matches!(planned(&tools()?, &rows, &[], &observed), Err(PlannerError::Held(held)) if held == want, "`search`, `cache`, and the network held, `indexer` listed");
     Ok(())
 }
 
@@ -446,7 +446,7 @@ fn app_image_is_pulled_through_the_tunnel_at_its_manifest_and_held_under_its_sto
     let want = Image { name: held.to_owned(), digest: held.parse()?, routes: nev![Route::Registry { reference, signer: None }] };
     assert_eq!(tunnelled(&Name::try_new("tools")?, &Name::try_new("web")?, 43901, &digests, &daemon)?, want, "the image of `web` on {store:?}");
     let untunnelled = Daemon { loopback: false, ..daemon };
-    assert_matches!(tunnelled(&Name::try_new("tools")?, &Name::try_new("web")?, 43901, &digests, &untunnelled), Err(PlanError::Untunnelled), "a Docker that pulls no plain HTTP from loopback");
+    assert_matches!(tunnelled(&Name::try_new("tools")?, &Name::try_new("web")?, 43901, &digests, &untunnelled), Err(PlannerError::Untunnelled), "a Docker that pulls no plain HTTP from loopback");
     Ok(())
 }
 
@@ -459,7 +459,7 @@ fn member_built_here_is_pulled_from_each_registry_at_its_manifest_then_built_and
     assert_eq!(routes, [ghcr, docker, "a build of ghcr.io/bsamiee/zirbana-postgres:19 for linux/arm64".to_owned()], "routes on containerd");
     assert_eq!((graph.routes == containerd.routes, graph.name == graph.digest.to_string(), graph.name != containerd.name), (true, true, true), "graph {graph:?}, containerd {containerd:?}");
     let riscv = platform("riscv64")?;
-    assert_matches!(on("riscv64", Store::Containerd)?, Err(PlanError::Unbuilt { platform }) if *platform == riscv, "a platform the pin builds no image of");
+    assert_matches!(on("riscv64", Store::Containerd)?, Err(PlannerError::Unbuilt { platform }) if *platform == riscv, "a platform the pin builds no image of");
     Ok(())
 }
 
@@ -494,7 +494,7 @@ fn engines_registry_is_pulled_at_its_pin_and_publishes_on_loopback_alone_over_it
     Ok(())
 }
 
-fn pulled_at_three_registries(decoded: Result<&AuthConfig, &AuthConfigError>) -> Result<Result<(), PlanError>, Failure> {
+fn pulled_at_three_registries(decoded: Result<&AuthConfig, &AuthConfigError>) -> Result<Result<(), PlannerError>, Failure> {
     let [public, hub, ghcr] = ["busybox:1.37.0", "docker.io/bsamiee/zirbana-trial-private:1", "ghcr.io/bsamiee/zirbana-trial-private:1"].map(str::parse::<Reference>);
     let (public, hub, ghcr) = (public?, hub?, ghcr?);
     let (anonymous, at_hub, at_ghcr) =
@@ -507,7 +507,7 @@ fn a_pull_a_registry_signs_with_no_credential_held_is_refused_naming_each_image_
     let refused = pulled_at_three_registries(Ok(&AuthConfig::default()))?;
     assert_matches!(
         &refused,
-        Err(PlanError::Refused(refusals)) if refusals.iter().map(Refusal::to_string).eq([
+        Err(PlannerError::Plan(zirbana_plan::PlanError::Refused(refusals))) if refusals.iter().map(Refusal::to_string).eq([
             "image `docker.io/bsamiee/zirbana-trial-private:1` names registry `docker.io`, which secret `DOCKER_AUTH_CONFIG` does not hold",
             "image `ghcr.io/bsamiee/zirbana-trial-private:1` names registry `ghcr.io`, which secret `DOCKER_AUTH_CONFIG` does not hold",
         ]),
@@ -522,7 +522,7 @@ fn a_pull_a_registry_signs_beside_a_held_value_that_does_not_decode_is_refused_n
     let refused = pulled_at_three_registries(undecoded.as_ref())?;
     assert_matches!(
         &refused,
-        Err(unsigned @ PlanError::Unsigned { pulls: _, source: AuthConfigError::Unread { path, category: Category::Data } })
+        Err(unsigned @ PlannerError::Unsigned { pulls: _, source: AuthConfigError::Unread { path, category: Category::Data } })
             if path.to_string() == "auths.ghcr.io"
                 && unsigned.to_string()
                     == "image `docker.io/bsamiee/zirbana-trial-private:1` is signed by registry `docker.io`, image `ghcr.io/bsamiee/zirbana-trial-private:1` is signed by \
@@ -572,7 +572,7 @@ fn a_signed_pull_carries_its_signer_into_the_pull_and_prints_only_its_host() -> 
 #[case::mac(Os::Macos, "/Users/ada/.zirbana/lima/zirbana/sock/docker.sock")]
 #[case::linux(Os::Linux, "/var/run/docker.sock")]
 fn docker_of_this_computer_answers_at_the_socket_its_system_holds(#[case] os: Os, #[case] socket: &str) {
-    assert_eq!(endpoint(os, Home::User(Path::new("/Users/ada"))), PathBuf::from(socket), "on {os:?}");
+    assert_eq!(endpoint(os, EngineHome::User(Path::new("/Users/ada"))), PathBuf::from(socket), "on {os:?}");
 }
 
 #[rstest]

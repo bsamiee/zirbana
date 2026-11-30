@@ -1,4 +1,3 @@
-use core::str::FromStr;
 use core::time::Duration;
 use std::io;
 
@@ -18,45 +17,17 @@ use secrecy::{ExposeSecret as _, SecretString};
 use semver::Version;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use zirbana_document::{Kind, Name, Refusal, Rule, read};
+use zirbana_document::{Name, read};
+use zirbana_plan::StateUnit;
 use zirbana_providers::cloudflare;
 
 use crate::{Exchange, StoreError, Stored, client, requested};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
-const ACCOUNT: &str = "account";
-
 const SILENCE: Duration = Duration::from_secs(30);
 
 // --- [MODELS] --------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
-pub enum Unit {
-    #[display("{ACCOUNT}")]
-    Account,
-    #[display("{}/{_0}", Kind::Machine)]
-    Machine(Name),
-    #[display("{}/{_0}", Kind::Environment)]
-    Environment(Name),
-    #[display("{}/{_0}", Kind::App)]
-    App(Name),
-}
-
-impl FromStr for Unit {
-    type Err = Refusal;
-
-    fn from_str(text: &str) -> Result<Self, Refusal> {
-        let refused = Refusal::Value { rule: Rule::Unit, found: text.to_owned() };
-        match text.split_once('/').map(|(kind, name)| (kind.parse::<Kind>(), name)) {
-            None if text == ACCOUNT => Ok(Self::Account),
-            Some((Ok(Kind::Machine), name)) => Name::try_new(name).map(Self::Machine),
-            Some((Ok(Kind::Environment), name)) => Name::try_new(name).map(Self::Environment),
-            Some((Ok(Kind::App), name)) => Name::try_new(name).map(Self::App),
-            Some((Ok(Kind::Container | Kind::Daemon | Kind::Instance) | Err(_), _)) | None => Err(refused),
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kept {
@@ -78,7 +49,7 @@ pub struct Holder {
 #[derive(Debug)]
 #[must_use]
 pub struct Lock {
-    unit: Unit,
+    unit: StateUnit,
     tag: String,
 }
 
@@ -95,7 +66,7 @@ pub struct Store {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[must_use]
-pub fn object(backend: &Name, unit: &Unit, kept: Kept) -> String {
+pub fn object(backend: &Name, unit: &StateUnit, kept: Kept) -> String {
     match kept {
         Kept::State => format!("{backend}/{unit}/state.age"),
         Kept::Credentials => format!("{backend}/{unit}/credentials.age"),
@@ -226,7 +197,7 @@ pub async fn checked(store: &Store) -> Result<(), StoreError> {
     Ok(())
 }
 
-pub async fn locked(store: &Store, unit: Unit, holder: &Holder) -> Result<Lock, StoreError> {
+pub async fn locked(store: &Store, unit: StateUnit, holder: &Holder) -> Result<Lock, StoreError> {
     let lock = object(&store.backend, &unit, Kept::Lock);
     let body = Bytes::from(serde_json::to_vec(holder).map_err(io::Error::from)?);
     loop {
@@ -245,7 +216,7 @@ pub async fn released(store: &Store, lock: Lock) -> Result<(), StoreError> {
     gone.ok_or_else(|| StoreError::Changed { backend: store.backend.clone(), unit })
 }
 
-pub async fn unlocked(store: &Store, unit: Unit) -> Result<Option<Result<Holder, StoreError>>, StoreError> {
+pub async fn unlocked(store: &Store, unit: StateUnit) -> Result<Option<Result<Holder, StoreError>>, StoreError> {
     let lock = object(&store.backend, &unit, Kept::Lock);
     let Some(held) = got(store, &lock).await? else { return Ok(None) };
     let gone = removed(store, &lock, Some(tagged(store, &lock, &held)?.as_str())).await?;

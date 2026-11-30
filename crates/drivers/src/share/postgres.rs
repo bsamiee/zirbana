@@ -20,7 +20,7 @@ use tokio::time::error::Elapsed;
 use validated::Validated;
 use zirbana_document::postgres::{LIMITS, POOLER};
 use zirbana_document::{Generated, Member, Name, ports};
-use zirbana_planner::PlanError;
+use zirbana_planner::PlannerError;
 use zirbana_planner::docker::Project;
 use zirbana_planner::share::{Bound, Capacity, Database, Home, IDLE, Login, Observed, Row, Server, Step, Wanted, Work, migrator, mover, senders, sql};
 
@@ -227,7 +227,7 @@ pub(super) async fn planned(docker: &Docker, project: &Project, instance: &Insta
     let shares = shares.into_iter().collect::<Validated<BTreeMap<_, _>, _>>().ok()?;
     let limits = crate::docker::read(docker, &container(project, instance.name, Some(POOLER))?, LIMITS).await?;
     let server = Server { free: free.cast_unsigned(), capacity, limits, shares };
-    zirbana_planner::share::planned(wanted, &server).map_err(PlanError::Refused).map_err(DriverError::from).map_err(NEVec::from)
+    zirbana_planner::share::planned(wanted, &server).map_err(|refusals| PlannerError::Plan(zirbana_plan::PlanError::Refused(refusals))).map_err(DriverError::from).map_err(NEVec::from)
 }
 
 pub(super) async fn carried(docker: &Docker, project: &Project, instance: &Instance<'_>, steps: &[Step]) -> Result<(), NEVec<DriverError>> {

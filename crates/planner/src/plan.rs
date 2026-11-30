@@ -1,20 +1,19 @@
 use core::num::NonZero;
 use core::{fmt, iter};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use bytesize::ByteSize;
 use itertools::Itertools as _;
-use nonempty_collections::NEVec;
 use serde::{Serialize, Serializer};
 use shlex::{QuoteError, Quoter};
-use zirbana_document::{Command, ProcessReference, Refusal, Restart, Secret, Size, Start, Subject, Target};
-use zirbana_resolver::{Hosting, Placed, Placement, Resources, Routed, Run};
+use zirbana_document::{Command, ProcessReference, Restart, Size, Start, Target};
+use zirbana_plan::folder::EngineHome;
+use zirbana_plan::{Hosting, Placed, Placement, Resources, Routed, Run};
 
 use crate::docker::guest::Guest;
 use crate::docker::{self, Image, Steps};
-use crate::folder::Home;
 use crate::supervisor::{self, State};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -206,24 +205,14 @@ impl fmt::Display for Rows<'_> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[must_use]
-pub fn installed(home: Home<'_>, differs: bool, files: BTreeMap<PathBuf, supervisor::File>, held: &BTreeMap<PathBuf, Vec<u8>>, state: Option<State>) -> Install {
+pub fn installed(home: EngineHome<'_>, differs: bool, files: BTreeMap<PathBuf, supervisor::File>, held: &BTreeMap<PathBuf, Vec<u8>>, state: Option<State>) -> Install {
     let start = match home {
-        Home::User(_) => Start::Login,
-        Home::System => Start::Boot,
+        EngineHome::User(_) => Start::Login,
+        EngineHome::System => Start::Boot,
     };
     let act = supervisor::decided(start, state, false, files, held);
     let timer = supervisor::Change { name: supervisor::tend(home), scope: home.scope(), act, upload: None, ready: None };
     Install { version: env!("CARGO_PKG_VERSION").to_owned(), differs, timer }
-}
-
-pub fn unheld(wanted: BTreeMap<Secret, Subject>, held: &BTreeSet<String>, within: &Subject) -> Result<(), NEVec<Refusal>> {
-    let holds = |secret: &Secret| match secret {
-        Secret::Named(name) => held.contains(name.as_ref()),
-        Secret::Credential(sets) => sets.iter().any(|set| set.iter().all(|name| held.contains(*name))),
-    };
-    let refused = wanted.into_iter().filter(|(secret, _)| !holds(secret));
-    let refused = refused.map(|(secret, reader)| Refusal::Unresolved { subject: reader, names: Subject::Secret(secret), within: Box::new(within.clone()) });
-    NEVec::try_from_vec(refused.collect()).map_or(Ok(()), Err)
 }
 
 fn rows<'local, C>(local: &'local Local<C>) -> Rows<'local>

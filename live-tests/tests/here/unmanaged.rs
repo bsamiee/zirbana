@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use serde_json::json;
 use zirbana_document::{Name, Os, Scope};
 use zirbana_drivers::supervisor::{On, changed, found};
-use zirbana_planner::folder::Home;
+use zirbana_plan::folder::EngineHome;
 use zirbana_planner::supervisor::{Act, Change, files, prefixed, tend, timer};
 
 use crate::support::{daemon, daemons};
@@ -51,9 +51,9 @@ async fn a_write_and_a_removal_with_no_manager_change_the_files_alone() -> io::R
     let path = home.path();
     let manual = daemon(Os::Linux, "zirbana-trial-path", &json!([{ "id": "daemon:sync", "command": ["/bin/sleep", "600"], "keep": { "start": "manual" } }]))?;
     let prefix = prefixed(&Name::try_new("zirbana-trial-path").map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?);
-    let timed = tend(Home::User(path));
+    let timed = tend(EngineHome::User(path));
     let writes = [
-        (timed.as_str(), timer(Os::Linux, Home::User(path)).map_err(io::Error::other)?),
+        (timed.as_str(), timer(Os::Linux, EngineHome::User(path)).map_err(io::Error::other)?),
         ("zirbana.zirbana-trial-path.local.sync", files(Os::Linux, &prefix, &manual, path).map_err(io::Error::other)?),
     ];
     for (name, files) in &writes {

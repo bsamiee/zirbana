@@ -7,12 +7,12 @@ use nonempty_collections::{NEVec, nev};
 use oci_spec::OciSpecError;
 use rstest::rstest;
 use zirbana_document::{DocumentError, Refusal, Registry, Scope, Secret, Subject, literal};
+use zirbana_plan::folder::EngineHome;
+use zirbana_plan::{placed, unheld};
 use zirbana_planner::docker::guest::Guest;
 use zirbana_planner::docker::{self, Image, Steps, Wanted};
-use zirbana_planner::folder::Home;
-use zirbana_planner::plan::{Install, Local, Plan, installed, unheld};
+use zirbana_planner::plan::{Install, Local, Plan, installed};
 use zirbana_planner::supervisor::{Act, Change, File, Kind, State, tend};
-use zirbana_resolver::placed;
 use zirbana_types::{AuthConfig, AuthConfigError};
 
 use crate::document::decode;
@@ -85,8 +85,8 @@ fn timer_is_loaded_where_unloaded_and_rewritten_where_a_file_differs(#[case] hel
         (folder.join("zirbana.tend.timer"), File { kind: Kind::Timer, bytes: b"[Timer]\n".to_vec() }),
     ]);
     let want = act.map_or(Act::Unchanged, |made| made(written.clone()));
-    let install = installed(Home::User(home), true, written, &files(held), state);
-    let timer = Change { name: tend(Home::User(home)), scope: Scope::User, act: want, upload: None, ready: None };
+    let install = installed(EngineHome::User(home), true, written, &files(held), state);
+    let timer = Change { name: tend(EngineHome::User(home)), scope: Scope::User, act: want, upload: None, ready: None };
     assert_eq!(install, Install { version: env!("CARGO_PKG_VERSION").to_owned(), differs: true, timer }, "held {held:?}, state {state:?}");
 }
 

@@ -10,7 +10,7 @@ use serde_json::Value;
 use tokio::process::Command;
 use validated::Validated;
 use zirbana_document::{Os, Scope};
-use zirbana_planner::folder::{Home, Own, kept};
+use zirbana_plan::folder::{EngineHome, Own, kept};
 use zirbana_planner::supervisor::{self, Act, Change, Kind, Shown, State, folder};
 
 use super::{On, command, failed, laid, ran, removed, succeeded};
@@ -69,7 +69,7 @@ pub(super) async fn observed(
         if !managed(on, scope).await? {
             return Ok((Vec::new(), None));
         }
-        let mine = folder(Os::Linux, Home::new(scope, home));
+        let mine = folder(Os::Linux, EngineHome::new(scope, home));
         let units = units(on, scope, &format!("{prefix}*.service")).await?;
         let listed = units.keys().filter_map(|unit| Some(Path::new(unit).file_stem()?.to_str()?.to_owned()));
         let filed = held.keys().filter(|path| path.parent() == Some(mine.as_path()) && matches!(Kind::of(path), Some(Kind::Service)));
@@ -146,7 +146,7 @@ pub(super) async fn changed(on: On<'_>, home: &Path, change: &Change) -> Result<
         }
     }
     let Some(paths) = removal else { return Ok(()) };
-    removed(on, *scope, iter::chain(paths.iter().cloned(), [kept(Home::new(*scope, home), Own::Uploads { name })])).await?;
+    removed(on, *scope, iter::chain(paths.iter().cloned(), [kept(EngineHome::new(*scope, home), Own::Uploads { name })])).await?;
     if !running {
         return Ok(());
     }

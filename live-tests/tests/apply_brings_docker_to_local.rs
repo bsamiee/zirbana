@@ -17,9 +17,9 @@ use zirbana_drivers::DriverError;
 use zirbana_drivers::docker::{Docker, changed, daemon, observed, reached};
 use zirbana_drivers::registry::read;
 use zirbana_executor::applied;
-use zirbana_planner::PlanError;
+use zirbana_plan::resolved;
+use zirbana_planner::PlannerError;
 use zirbana_planner::docker::{Change, Image, Observed, Route, Steps, images, planned, project, wanted};
-use zirbana_resolver::resolved;
 use zirbana_types::AuthConfig;
 
 use crate::support::endpoint::guested;
@@ -35,7 +35,7 @@ enum Unapplied {
     #[error("the resolver refused the document: {0:?}")]
     Resolved(NEVec<Refusal>),
     #[error(transparent)]
-    Plan(#[from] PlanError),
+    Plan(#[from] PlannerError),
     #[error("drivers failed: {0:?}")]
     Drivers(NEVec<DriverError>),
     #[error("the first plan pulls no image")]

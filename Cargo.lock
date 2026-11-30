@@ -6419,8 +6419,8 @@ dependencies = [
  "zirbana-document",
  "zirbana-drivers",
  "zirbana-executor",
+ "zirbana-plan",
  "zirbana-planner",
- "zirbana-resolver",
  "zirbana-store",
  "zirbana-types",
 ]
@@ -6526,6 +6526,7 @@ dependencies = [
  "validated",
  "zirbana-catalog",
  "zirbana-document",
+ "zirbana-plan",
  "zirbana-planner",
  "zirbana-store",
  "zirbana-types",
@@ -6582,11 +6583,27 @@ dependencies = [
  "zirbana-document",
  "zirbana-drivers",
  "zirbana-executor",
+ "zirbana-plan",
  "zirbana-planner",
- "zirbana-resolver",
  "zirbana-store",
  "zirbana-types",
  "zirbana-worker",
+]
+
+[[package]]
+name = "zirbana-plan"
+version = "0.0.0"
+dependencies = [
+ "derive_more",
+ "hex",
+ "hmac-sha256",
+ "itertools",
+ "nonempty-collections",
+ "secrecy",
+ "serde_jcs",
+ "thiserror 2.0.21",
+ "url",
+ "zirbana-document",
 ]
 
 [[package]]
@@ -6619,25 +6636,14 @@ dependencies = [
  "thiserror 2.0.21",
  "toml 1.2.3+spec-1.1.0",
  "url",
- "zirbana-catalog",
  "zirbana-document",
- "zirbana-resolver",
+ "zirbana-plan",
  "zirbana-types",
 ]
 
 [[package]]
 name = "zirbana-providers"
 version = "0.0.0"
-
-[[package]]
-name = "zirbana-resolver"
-version = "0.0.0"
-dependencies = [
- "nonempty-collections",
- "serde_jcs",
- "zirbana-catalog",
- "zirbana-document",
-]
 
 [[package]]
 name = "zirbana-store"
@@ -6669,6 +6675,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "zirbana-document",
+ "zirbana-plan",
  "zirbana-providers",
 ]
 
@@ -6706,8 +6713,8 @@ dependencies = [
  "zirbana-codegen",
  "zirbana-document",
  "zirbana-executor",
+ "zirbana-plan",
  "zirbana-planner",
- "zirbana-resolver",
  "zirbana-store",
  "zirbana-types",
 ]
