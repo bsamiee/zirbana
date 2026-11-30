@@ -4,7 +4,7 @@ Checks, rules, and crates particular to this repository's Rust.
 
 ## [01]-[GATE]
 
-`mise run gate` runs each check below as a task of one `depends` graph, at once where no check reads another's output (each Cargo step waits on `cargo fetch`, `tsc` on `pnpm install`, `oxlint` on `tsc`), and a change is done when every one passes:
+`mise run gate` runs each check below as a task of one `depends` graph, at once where no check reads another's output (each Cargo step waits on `cargo fetch`, `tsc` on `pnpm install`, `oxlint` on `tsc`, `cargo insta test` on `tsc` and `uv sync`), and a change is done when every one passes:
 
 | [INDEX] | [CHECK]                 | [HOLDS]                                                               | [CONFIG]                      |
 | :-----: | :---------------------- | :-------------------------------------------------------------------- | :---------------------------- |
@@ -24,17 +24,18 @@ Checks, rules, and crates particular to this repository's Rust.
 |  [14]   | `pnpm install`          | Workspace installs from its lockfile unchanged                        | `pnpm-lock.yaml`              |
 |  [15]   | `tsc --build`           | Fixtures' TypeScript definitions against the built package            | `tests/fixtures`              |
 |  [16]   | `oxlint`                | Every script under four rule groups, typed rules on TypeScript 7      | `.config/mise.toml`           |
-|  [17]   | `ruff check`            | Python package, its generated modules, and tests under default rules  | `pyproject.toml` of `zirbana` |
-|  [18]   | `pytest`                | Python runner's documents, sites, and refusals                        | `packages/python/zirbana`     |
-|  [19]   | `ty check`              | Package, tests, and fixtures' Python, each refused declaration named  | `[tool.ty]` of root manifest  |
-|  [20]   | `pyright`               | App files and the app code over them in strict mode                   | `[tool.pyright]`              |
-|  [21]   | `nextest`, stable rustc | `zirbana-worker`'s tests on stable Rust, without and with `postgres`  | `.config/mise.toml`           |
-|  [22]   | `cargo insta test`      | Every test under nextest with leak and slow limits, every snapshot    | `.config/nextest.toml`        |
+|  [17]   | `uv sync`               | Workspace environment syncs from its lockfile unchanged               | `uv.lock`                     |
+|  [18]   | `ruff check`            | Python package, its generated modules, and tests under default rules  | `pyproject.toml` of `zirbana` |
+|  [19]   | `pytest`                | Python runner's documents, sites, and refusals                        | `packages/python/zirbana`     |
+|  [20]   | `ty check`              | Package, tests, and fixtures' Python, each refused declaration named  | `[tool.ty]` of root manifest  |
+|  [21]   | `pyright`               | App files and the app code over them in strict mode                   | `[tool.pyright]`              |
+|  [22]   | `nextest`, stable rustc | `zirbana-worker`'s tests on stable Rust, without and with `postgres`  | `.config/mise.toml`           |
+|  [23]   | `cargo insta test`      | Every test under nextest with leak and slow limits, every snapshot    | `.config/nextest.toml`        |
 
 [FLAGS]:
 - `cargo fetch --locked` ahead of each Cargo step — a lockfile the manifests would change fails, and no later step resolves anew
 - `cargo insta test` takes no `--locked`, since what follows its `--` reaches the test binaries, so the fetch alone holds its lockfile
-- `uv run --locked` on each Python step — a `uv.lock` the manifests would change fails
+- `uv sync --locked` and `uv run --locked` on each Python step — a `uv.lock` the manifests would change fails
 - `cargo dylint --fail-on-no-libraries` — without it dylint exits 0 when no library loads, and every lint passes unrun
 - `cargo dylint -- --lib --bins --tests` — `--all-targets` would check each library harness that `test = false` leaves unbuilt
 - `CARGO_RESOLVER_FEATURE_UNIFICATION=package` on the worker's clippy runs — builds the worker with its own features alone, where `.cargo/config.toml` unifies the workspace's
@@ -153,12 +154,13 @@ One crate owns each concern, `None` where no crate enters:
 |  [14]   | Source text of each generated language                      | `genco`                                                |
 |  [15]   | Snapshots, and cases as rows                                | `insta`, `rstest`                                      |
 |  [16]   | Generated cases                                             | `proptest`                                             |
-|  [17]   | Rust source as a syntax tree, and a span's byte range       | `syn`, `proc-macro2`                                   |
-|  [18]   | Workspace members as Cargo resolves them                    | `cargo_metadata`                                       |
-|  [19]   | Running the built engine in tests                           | None: an artifact edge, or `cargo build`'s output      |
-|  [20]   | File calls, and walks under ignore files                    | `fs-err`, `ignore`                                     |
-|  [21]   | File locks                                                  | None: std's `File::lock` through `fs-err`              |
-|  [22]   | Temporary folders, and files replaced by rename             | `tempfile`                                             |
+|  [17]   | `uv sync`               | Workspace environment syncs from its lockfile unchanged               | `uv.lock`                     |
+|  [18]   | Rust source as a syntax tree, and a span's byte range       | `syn`, `proc-macro2`                                   |
+|  [19]   | Workspace members as Cargo resolves them                    | `cargo_metadata`                                       |
+|  [20]   | Running the built engine in tests                           | None: an artifact edge, or `cargo build`'s output      |
+|  [21]   | File calls, and walks under ignore files                    | `fs-err`, `ignore`                                     |
+|  [22]   | File locks                                                  | None: std's `File::lock` through `fs-err`              |
+|  [23]   | Temporary folders, and files replaced by rename             | `tempfile`                                             |
 |  [23]   | Async runtime, tasks, streams                               | `tokio`, `tokio-util`, `futures`                       |
 |  [24]   | Events, levels, and verbosity of the engine                 | `tracing`, `tracing-subscriber`, `clap-verbosity-flag` |
 |  [25]   | Session process on a Unix socket                            | `jsonrpsee-types` over a `tokio-util` codec            |

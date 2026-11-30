@@ -5,7 +5,7 @@ use std::io;
 use std::path::PathBuf;
 use std::process::ExitStatusError;
 
-use hyper::StatusCode;
+use http::StatusCode;
 use itertools::Itertools as _;
 use jsonrpsee_types::ErrorObjectOwned;
 use nonempty_collections::NEVec;

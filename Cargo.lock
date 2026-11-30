@@ -6379,19 +6379,17 @@ dependencies = [
 name = "zirbana-cli"
 version = "0.0.0"
 dependencies = [
- "bollard-stubs",
  "cargo_metadata",
  "clap",
  "clap-verbosity-flag",
  "derive_more",
  "fs-err",
  "futures",
- "hyper",
+ "http",
  "itertools",
  "jiff 1.0.3",
  "jsonrpsee-types",
  "nonempty-collections",
- "nutype",
  "oci-spec",
  "rand",
  "rustix",

@@ -111,6 +111,10 @@ description = "Correctness, suspicious, pedantic, and performance rules over eve
 depends = ["gate:tsc"]
 run = "pnpm exec oxlint --type-aware --import-plugin --node-plugin --promise-plugin -D correctness -D suspicious -D pedantic -D perf -A max-lines --deny-warnings --report-unused-disable-directives" # `max-lines` counts a generated module's length, which the schema decides; typed rules read the package's built declarations, so `tsc --build` runs first
 
+[tasks."gate:uv"]
+description = "The Python workspace syncs from its lockfile unchanged, the environment whose interpreter the fixture tests run"
+run = "uv sync --locked"
+
 [tasks."gate:ruff"]
 description = "Python package, its generated modules, and tests under default rules"
 run = "uv run --locked --directory packages/python/zirbana ruff check"
@@ -135,5 +139,5 @@ run = ["cargo nextest run -p zirbana-worker", "cargo nextest run -p zirbana-work
 
 [tasks."gate:insta"]
 description = "Every test under nextest with leak and slow limits, every snapshot"
-depends = ["gate:fetch"]
+depends = ["gate:fetch", "gate:tsc", "gate:uv"]
 run = "cargo insta test --workspace --test-runner nextest --check --unreferenced reject --disable-nextest-doctest" # A changed, pending, or orphaned snapshot fails, and `--check` holds `INSTA_UPDATE` at `no`; doctests stay out, as under nextest alone
