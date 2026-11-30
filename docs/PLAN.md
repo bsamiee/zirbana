@@ -42,7 +42,7 @@ Phase [Q], whose `types`, `providers`, `catalog`, `document`, `resolver`, `store
 | :-----: | :----------------- | :------------------------------------------------------------------------------------ | :------------ |
 |  [06]   | Tests              | Test files outside `tests/src`, fixture folders by kind, behavior no case holds       | None          |
 |  [07]   | Live cases         | One binary of case modules, one fixtures folder, every case run against real systems  | None          |
-|  [08]   | Gate               | Worker's stable clippy, a JavaScript lint, pin bumps, update automation               | None          |
+|  [08]   | Gate               | Worker's stable clippy, a JavaScript lint, pin bumps                                  | None          |
 |  [09]   | Second pass        | Each rebuilt crate read again whole, each fault found fixed by one writer per file    | None          |
 
 Before each slice:

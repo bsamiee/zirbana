@@ -59,9 +59,8 @@ Checks, rules, and crates particular to this repository's Rust.
 - Crates a consumer's app builds (`zirbana-worker`) build on newest stable Rust with no feature gate and no dependency that enables one
 - Each rule is a lint level, a `clippy.toml` row, a `deny.toml` row, or a test
 - Each lint `[workspace.lints]` names is one the newest stable clippy knows, since stable clippy lints the worker under the same table
-- Tool files sit where their tool reads them with no flag: `.config` for mise, nextest, and hk, `.cargo` for `cargo deny`, `.github` for Renovate, `[tool.tombi]` of the root `pyproject.toml`
+- Tool files sit where their tool reads them with no flag: `.config` for mise, nextest, and hk, `.cargo` for `cargo deny`, `[tool.tombi]` of the root `pyproject.toml`
 - Git's pre-commit hook runs the checks of `.config/hk.pkl`, fixing nothing: `cargo fmt` once a Rust file is staged, and tombi, ruff, and oxlint over the files staged
-- Renovate opens each update of a manifest, lockfile, mise tool, and image, and leaves the dated nightly to move with Rasm's lint library
 - `rustfmt.toml` and `clippy.toml` stay at the root, the one project path each tool reads with no flag or variable
 - `CLIPPY_CONF_DIR` in Cargo's `[env]` reaches every process a test starts, so a consumer's app a test lints would take this repository's bans
 - `tests/fixtures/definitions/<case>` holds a definition in each language beside the document both print, and no test restates a fixture as a value

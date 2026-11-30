@@ -551,7 +551,7 @@ Workspace and tasks:
 - `default-members` leaves out `live-tests` and each binding crate, and a root `cargo check` needs no Python
 - `rust-toolchain.toml` holds an exact Rust channel, its components, and the release targets
 - `.config/mise.toml` holds Node, pnpm, Python, uv, .NET, zig as the C compiler of each musl build, the Cargo tools the gate runs, and hk
-- Git's hooks run through hk from `.config/hk.pkl`, as Rasm's do, and Renovate opens each update from `.github/renovate.json`
+- Git's hooks run through hk from `.config/hk.pkl`, as Rasm's do
 - `.config/mise.toml` pins no OpenTofu: tests use the engine's fetched copy
 - Toolchain files pin this repository's own tools, and no consumer meets either
 - `cargo xtask` does the work that needs the Rust types: `write` writes the schema, generated source, and versions, and `check` fails each one stale or orphaned
