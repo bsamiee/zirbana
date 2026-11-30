@@ -19,9 +19,8 @@ use tokio::task::JoinSet;
 use tokio::time;
 use zirbana_docker::{Docker, endpoint, local, reached};
 use zirbana_document::{Daemon, Os, Scope, decoded};
-use zirbana_drivers::supervisor::{On, shown};
 use zirbana_plan::{EngineHome, Keep, Resources, resolved};
-use zirbana_planner::supervisor::Status;
+use zirbana_supervisor::{Endpoint, Status, read_status};
 
 use self::endpoint::{SYSTEM, guested};
 
@@ -122,13 +121,13 @@ pub(crate) fn daemon(system: Os, backend: &str, rows: &Value) -> io::Result<Daem
 }
 
 pub(crate) async fn settled(system: Os, scope: Scope, name: &str, holds: impl Fn(&Status) -> bool) -> io::Result<Status> {
-    let mut last = shown(On::Here(system), scope, name).await.map_err(io::Error::other)?.status;
+    let mut last = read_status(Endpoint::Here(system), scope, name).await.map_err(io::Error::other)?.status;
     for _ in 0..10 {
         if holds(&last) {
             return Ok(last);
         }
         time::sleep(Duration::from_secs(1)).await;
-        last = shown(On::Here(system), scope, name).await.map_err(io::Error::other)?.status;
+        last = read_status(Endpoint::Here(system), scope, name).await.map_err(io::Error::other)?.status;
     }
     if holds(&last) { Ok(last) } else { Err(io::Error::new(ErrorKind::TimedOut, format!("{name} under {scope:?} reached no awaited status in ten seconds, last {last:?}"))) }
 }

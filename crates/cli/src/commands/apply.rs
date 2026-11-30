@@ -5,13 +5,12 @@ use nonempty_collections::{IntoNonEmptyIterator as _, NEVec, NonEmptyIterator as
 use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 use zirbana_docker::{Docker, DockerError, Guest, changed, endpoint, file, prepared};
 use zirbana_document::{Document, Os, SYSTEM, Scope};
-use zirbana_drivers::supervisor::{self, On};
 use zirbana_drivers::{DriverError, locked};
 use zirbana_executor::{Drivers, carried};
-use zirbana_image::{Image, acquired};
+use zirbana_image::{Image, acquire};
 use zirbana_plan::{EngineHome, Own, kept};
 use zirbana_planner::plan::Local;
-use zirbana_planner::supervisor::Change;
+use zirbana_supervisor::{Change, Endpoint};
 
 use super::plan::{Mode, Target, local};
 use crate::error::{EngineError, Fact, Printed};
@@ -41,13 +40,13 @@ impl Drivers for Here<'_> {
 
     async fn copied(&self, version: &str, scope: Scope) -> Result<(), EngineError> {
         let copy = kept(EngineHome::new(scope, &self.host.home.home), Own::Engine { version });
-        Ok(supervisor::placed(On::Here(SYSTEM), scope, &(copy, env::current_exe()?)).await?)
+        Ok(zirbana_supervisor::placed(Endpoint::Here(SYSTEM), scope, &(copy, env::current_exe()?)).await?)
     }
 
-    async fn supervised(&self, change: &Change) -> Result<(), DriverError> { supervisor::changed(On::Here(SYSTEM), &self.host.home.home, change).await }
+    async fn supervised(&self, change: &Change) -> Result<(), DriverError> { Ok(zirbana_supervisor::changed(Endpoint::Here(SYSTEM), &self.host.home.home, change).await?) }
 
     async fn acquired(docker: &Docker, image: Image) -> Result<(), NEVec<DriverError>> {
-        acquired(docker, &image).await.map_err(|failures| failures.into_nonempty_iter().map(DriverError::from).collect())
+        acquire(docker, &image).await.map_err(|failures| failures.into_nonempty_iter().map(DriverError::from).collect())
     }
 
     async fn contained(docker: &Docker, change: zirbana_docker::Change) -> Result<(), NEVec<DriverError>> {

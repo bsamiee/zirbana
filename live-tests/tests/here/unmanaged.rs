@@ -11,9 +11,8 @@ use std::path::PathBuf;
 
 use serde_json::json;
 use zirbana_document::{Name, Os, Scope};
-use zirbana_drivers::supervisor::{On, changed, found};
 use zirbana_plan::EngineHome;
-use zirbana_planner::supervisor::{Act, Change, files, prefixed, tend, timer};
+use zirbana_supervisor::{Act, Change, Endpoint, changed, files, found, housekeeping, prefixed, timer};
 
 use crate::support::{daemon, daemons};
 
@@ -38,7 +37,7 @@ async fn each_unqualified_program_is_the_first_file_its_scope_runs() -> io::Resu
         { "id": "daemon:uploaded", "command": ["syncd"], "binary": { "file": "./bin/syncd" } },
         { "id": "daemon:stated", "command": [at("bin/syncd")] },
     ]);
-    let searched = found(On::Here(Os::Macos), &folders, &daemons(Os::Macos, "zirbana-trial-path", &rows)?, NonZero::<usize>::MIN).await.map_err(|failed| io::Error::other(format!("{failed:?}")));
+    let searched = found(Endpoint::Here(Os::Macos), &folders, &daemons(Os::Macos, "zirbana-trial-path", &rows)?, NonZero::<usize>::MIN).await.map_err(|failed| io::Error::other(format!("{failed:?}")));
     fs_err::tokio::set_permissions(at("locked"), Permissions::from_mode(0o755)).await?;
     let want = BTreeMap::from([((Scope::User, "syncd".to_owned()), at("bin/syncd")), ((Scope::System, "syncd".to_owned()), at("others/syncd"))]);
     assert_eq!(searched?, want, "`PATH` {folders}");
@@ -51,13 +50,15 @@ async fn a_write_and_a_removal_with_no_manager_change_the_files_alone() -> io::R
     let path = home.path();
     let manual = daemon(Os::Linux, "zirbana-trial-path", &json!([{ "id": "daemon:sync", "command": ["/bin/sleep", "600"], "keep": { "start": "manual" } }]))?;
     let prefix = prefixed(&Name::try_new("zirbana-trial-path").map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?);
-    let timed = tend(EngineHome::User(path));
+    let timed = housekeeping(EngineHome::User(path));
     let writes = [
         (timed.as_str(), timer(Os::Linux, EngineHome::User(path)).map_err(io::Error::other)?),
         ("zirbana.zirbana-trial-path.local.sync", files(Os::Linux, &prefix, &manual, path).map_err(io::Error::other)?),
     ];
     for (name, files) in &writes {
-        changed(On::Here(Os::Linux), path, &Change { name: (*name).to_owned(), scope: Scope::User, act: Act::Write(files.clone()), upload: None, ready: None }).await.map_err(io::Error::other)?;
+        changed(Endpoint::Here(Os::Linux), path, &Change { name: (*name).to_owned(), scope: Scope::User, act: Act::Write(files.clone()), upload: None, ready: None })
+            .await
+            .map_err(io::Error::other)?;
     }
     let folders = [".config/systemd/user", ".zirbana/daemons", ".zirbana/logs"].map(|folder| path.join(folder));
     let listed = move || -> io::Result<BTreeMap<PathBuf, u32>> {
@@ -73,7 +74,7 @@ async fn a_write_and_a_removal_with_no_manager_change_the_files_alone() -> io::R
     }
     for (name, files) in &writes {
         changed(
-            On::Here(Os::Linux),
+            Endpoint::Here(Os::Linux),
             path,
             &Change { name: (*name).to_owned(), scope: Scope::User, act: Act::Remove { paths: files.keys().cloned().collect(), within: Duration::from_secs(11) }, upload: None, ready: None },
         )

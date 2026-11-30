@@ -19,11 +19,9 @@ use tokio::process::Command;
 use tokio::time::{self, Instant};
 use zirbana_docker::{DockerError, Label, Project, Record, endpoint, expiring_labels, reached};
 use zirbana_document::{Name, Os, Scope, decoded};
-use zirbana_drivers::supervisor::{On, changed, contents, digested, placed, shown, timed};
 use zirbana_plan::{EngineHome, Own, Resources, Subfolder, kept, resolved};
 use zirbana_planner::PlannerError;
-use zirbana_planner::plan::installed;
-use zirbana_planner::supervisor::{Act, Change, File, Status, tend, timer};
+use zirbana_supervisor::{Act, Change, Endpoint, File, Status, changed, contents, digested, housekeeping, installed, placed, read_status, timed, timer};
 
 use crate::support::built;
 use crate::support::endpoint::guested;
@@ -38,7 +36,7 @@ enum Untried {
     #[error(transparent)]
     Docker(#[from] DockerError),
     #[error(transparent)]
-    Driver(#[from] zirbana_drivers::DriverError),
+    Supervisor(#[from] zirbana_supervisor::SupervisorError),
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error(transparent)]
@@ -116,7 +114,7 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
     let engine = built("zirbana", &["--package", "zirbana-cli"], []).await?;
     let home = tempfile::tempdir()?;
     let path = home.path();
-    let timer_log = format!("{}.log", tend(EngineHome::User(path)));
+    let timer_log = format!("{}.log", housekeeping(EngineHome::User(path)));
     let (copy, other) = (kept(EngineHome::User(path), Own::Engine { version: VERSION }), kept(EngineHome::User(path), Own::Engine { version: "0.0.1-trial" }));
     let endpoint = endpoint(Os::Macos, EngineHome::User(path));
     let logs = kept(EngineHome::User(path), Own::Log { name: WRITER }).parent().map(PathBuf::from).ok_or_else(|| io::Error::other("a log with no folder"))?;
@@ -168,12 +166,12 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
         docker.start_container(&names[6], None).await?;
         let files = timer(Os::Macos, EngineHome::User(path))?;
         let install = async || {
-            let outdated = digested(On::Here(Os::Macos), engine.as_std_path()).await? != digested(On::Here(Os::Macos), &copy).await?;
-            let job = timed(On::Here(Os::Macos), Scope::User, &tend(EngineHome::User(path))).await?;
-            Ok::<_, Untried>(installed(EngineHome::User(path), outdated, files.clone(), &contents(On::Here(Os::Macos), files.keys().map(PathBuf::as_path)).await?, job))
+            let outdated = digested(Endpoint::Here(Os::Macos), engine.as_std_path()).await? != digested(Endpoint::Here(Os::Macos), &copy).await?;
+            let job = timed(Endpoint::Here(Os::Macos), Scope::User, &housekeeping(EngineHome::User(path))).await?;
+            Ok::<_, Untried>(installed(EngineHome::User(path), outdated, files.clone(), &contents(Endpoint::Here(Os::Macos), files.keys().map(PathBuf::as_path)).await?, job))
         };
         let first = install().await?;
-        placed(On::Here(Os::Macos), Scope::User, &(copy.clone(), engine.as_std_path().to_owned())).await?;
+        placed(Endpoint::Here(Os::Macos), Scope::User, &(copy.clone(), engine.as_std_path().to_owned())).await?;
         for (file, filed) in &files {
             fs_err::tokio::create_dir_all(file.parent().ok_or_else(|| io::Error::other("a timer with no folder"))?).await?;
             fs_err::tokio::write(file, &filed.bytes).await?;
@@ -185,13 +183,13 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
         let Resources { containers: _, daemons, instances: _ } =
             resolved(&decoded(document.to_string().as_bytes()).map_err(io::Error::other)?, Os::Macos).map_err(|refusals| io::Error::other(format!("{refusals:?}")))?;
         let daemon = daemons.first().ok_or_else(|| io::Error::other("no daemon resolved"))?;
-        let rendered = zirbana_planner::supervisor::files(
+        let rendered = zirbana_supervisor::files(
             Os::Macos,
-            &zirbana_planner::supervisor::prefixed(&Name::try_new("zirbana-trial-tend").map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?),
+            &zirbana_supervisor::prefixed(&Name::try_new("zirbana-trial-tend").map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?),
             daemon,
             path,
         )?;
-        changed(On::Here(Os::Macos), path, &Change { name: WRITER.to_owned(), scope: Scope::User, act: Act::Load(rendered), upload: None, ready: None }).await?;
+        changed(Endpoint::Here(Os::Macos), path, &Change { name: WRITER.to_owned(), scope: Scope::User, act: Act::Load(rendered), upload: None, ready: None }).await?;
         ran("launchctl", &["kickstart", &format!("{}/{WRITER}", jobs.domain)]).await?;
         let log = kept(EngineHome::User(path), Own::Log { name: WRITER });
         let started = Instant::now();
@@ -204,13 +202,14 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
             time::sleep(Duration::from_millis(100)).await;
         }
         let unit = files.values().next().ok_or_else(|| io::Error::other("the timer gave no file"))?;
-        let trial = String::from_utf8(unit.bytes.clone()).map_err(io::Error::other)?.replace(&format!("<string>{}</string>", tend(EngineHome::User(path))), &format!("<string>{LABEL}</string>"));
+        let trial =
+            String::from_utf8(unit.bytes.clone()).map_err(io::Error::other)?.replace(&format!("<string>{}</string>", housekeeping(EngineHome::User(path))), &format!("<string>{LABEL}</string>"));
         let job = BTreeMap::from([(kept(EngineHome::User(path), Own::Job { name: LABEL }), File { kind: unit.kind, bytes: trial.into_bytes() })]);
-        changed(On::Here(Os::Macos), path, &Change { name: LABEL.to_owned(), scope: Scope::User, act: Act::Load(job), upload: None, ready: None }).await?;
+        changed(Endpoint::Here(Os::Macos), path, &Change { name: LABEL.to_owned(), scope: Scope::User, act: Act::Load(job), upload: None, ready: None }).await?;
         let kicked = Instant::now();
         ran("launchctl", &["kickstart", &format!("{}/{LABEL}", jobs.domain)]).await?;
         let ended = loop {
-            let read = shown(On::Here(Os::Macos), Scope::User, LABEL).await?.status;
+            let read = read_status(Endpoint::Here(Os::Macos), Scope::User, LABEL).await?.status;
             let gone = !held(&names[0]).await?;
             match read {
                 Status::Exited { code: _ } | Status::Signalled { signal: _ } if gone || read != (Status::Exited { code: 0 }) => break Some(read),
@@ -232,7 +231,7 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
         let crashed = fs_err::tokio::try_exists(snapshots.join(".tmpstaged")).await? || fs_err::tokio::try_exists(snapshots.join(".tmpempty")).await?;
         let staged = (crashed, fs_err::tokio::try_exists(snapshots.join(".tmpbuilding")).await?);
         let repositories = (entries(&snapshots).await?, staged);
-        let copies = (digested(On::Here(Os::Macos), engine.as_std_path()).await? == digested(On::Here(Os::Macos), &copy).await?, fs_err::tokio::try_exists(other).await?);
+        let copies = (digested(Endpoint::Here(Os::Macos), engine.as_std_path()).await? == digested(Endpoint::Here(Os::Macos), &copy).await?, fs_err::tokio::try_exists(other).await?);
         Ok::<_, Untried>((first, second, ended, left, swept, written, entries(&logs).await?, copies, repositories))
     })
     .await;

@@ -3,31 +3,43 @@ use core::num::{NonZero, ParseIntError, TryFromIntError};
 use core::time::Duration;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::io;
+use std::os::unix::fs::MetadataExt as _;
+use std::path::Path;
 
+use futures::{StreamExt as _, future, stream};
 use itertools::Itertools as _;
+use nonempty_collections::NEVec;
 use quick_xml::escape::unescape;
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::reader::Reader;
 use quick_xml::writer::Writer;
+use tokio::time;
+use tokio::time::Instant;
+use validated::Validated;
 use zirbana_document::{CommandLine, Daemon, Limits, Logs, Os, Restart, Scope, Size, Stop};
-use zirbana_plan::{HOUSEKEEPING_MINUTES, Keep};
+use zirbana_plan::{EngineHome, HOUSEKEEPING_MINUTES, Keep, Own, kept};
 
-use super::Filed;
+use crate::control::{command, laid, ran, removed, succeeded};
+use crate::daemon::{Act, Change, Filed, Kind, Shown, decode_status, disabled, folder, labels};
+use crate::{Call, Endpoint, SupervisorError};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
-const EXIT_TIMEOUT: &str = "ExitTimeOut";
+pub(crate) const EXIT_TIMEOUT: &str = "ExitTimeOut";
 
-const LIMIT: &str = "ZirbanaLogsMaxSize";
+pub(crate) const LIMIT: &str = "ZirbanaLogsMaxSize";
 
-const KEPT: &str = "ZirbanaLogsMaxFiles";
+pub(crate) const KEPT: &str = "ZirbanaLogsMaxFiles";
 
-const PROGRAM: &str = "ProgramArguments";
+pub(crate) const PROGRAM: &str = "ProgramArguments";
+
+pub(crate) const HERE: Endpoint<'static> = Endpoint::Here(Os::Macos);
 
 // --- [MODELS] --------------------------------------------------------------------------
 
-enum Value<'list> {
+pub(crate) enum Value<'list> {
     String(Cow<'list, str>),
     Integer(u64),
     Bool(bool),
@@ -37,7 +49,7 @@ enum Value<'list> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn job(name: &str, program: &str, daemon: &Daemon<Keep, Scope>, log: &str, cwd: &str) -> Vec<u8> {
+pub(crate) fn job(name: &str, program: &str, daemon: &Daemon<Keep, Scope>, log: &str, cwd: &str) -> Vec<u8> {
     let Daemon {
         id: _,
         command: CommandLine { program: _, arguments },
@@ -73,7 +85,7 @@ pub(super) fn job(name: &str, program: &str, daemon: &Daemon<Keep, Scope>, log: 
     plist(name, *scope, arguments, log, *logs, keys.into_iter().filter_map(|(key, value)| Some((key, value?))))
 }
 
-pub(super) fn timer<'list>(name: &'list str, scope: Scope, removed: &'list [String; 4], tended: impl Iterator<Item = &'list str>, log: &'list str) -> Vec<u8> {
+pub(crate) fn timer<'list>(name: &'list str, scope: Scope, removed: &'list [String; 4], tended: impl Iterator<Item = &'list str>, log: &'list str) -> Vec<u8> {
     const WRAPPER: &str = r#"test -e "$5" || { rm -f "$1" "$2"; rmdir "$3" "$4"; exec launchctl remove "$0"; }; shift 4; exec "$@""#;
     let minutes = (0..60).step_by(HOUSEKEEPING_MINUTES.into()).map(|minute| Value::Dict(BTreeMap::from([("Minute".into(), Value::Integer(minute))])));
     let keys = [("LowPriorityIO", Value::Bool(true)), ("Nice", Value::Integer(1)), ("StartCalendarInterval", Value::Array(minutes.collect()))];
@@ -81,7 +93,7 @@ pub(super) fn timer<'list>(name: &'list str, scope: Scope, removed: &'list [Stri
     plist(name, scope, words, log, Logs::default(), keys)
 }
 
-pub(super) fn parsed(bytes: &[u8]) -> Filed {
+pub(crate) fn parsed(bytes: &[u8]) -> Filed {
     let Some(mut job) = dict(bytes) else { return Filed::default() };
     let mut counted = |key: &str| match job.remove(key) {
         Some(Value::Integer(count)) => NonZero::new(count),
@@ -104,7 +116,7 @@ pub(super) fn parsed(bytes: &[u8]) -> Filed {
 }
 
 #[expect(clippy::expect_used, reason = "`quick-xml`'s writer states each write as an `io::Result`, and a write into a `Vec<u8>` meets no I/O")]
-fn plist<'list>(
+pub(crate) fn plist<'list>(
     name: &'list str,
     scope: Scope,
     program: impl Iterator<Item = &'list str>,
@@ -169,7 +181,7 @@ fn plist<'list>(
 }
 
 #[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error, reason = "A list `quick-xml` cannot read states no entry, as launchd loads no list it cannot read"))]
-fn dict(bytes: &[u8]) -> Option<BTreeMap<Cow<'static, str>, Value<'static>>> {
+pub(crate) fn dict(bytes: &[u8]) -> Option<BTreeMap<Cow<'static, str>, Value<'static>>> {
     fn content(reader: &mut Reader<&[u8]>, element: &BytesStart<'_>) -> Option<String> {
         let text = reader.read_text(element.name()).ok()?;
         Some(unescape(&text).ok()?.into_owned())
@@ -215,5 +227,77 @@ fn dict(bytes: &[u8]) -> Option<BTreeMap<Cow<'static, str>, Value<'static>>> {
     match children(&mut reader)?.into_iter().exactly_one().ok()? {
         Value::Dict(job) => Some(job),
         Value::String(_) | Value::Integer(_) | Value::Bool(_) | Value::Array(_) => None,
+    }
+}
+
+pub(crate) async fn observed(prefix: &str, bound: NonZero<usize>) -> Result<BTreeMap<(String, Scope), Shown>, NEVec<SupervisorError>> {
+    let listed = async |scope: Scope| -> Result<Vec<(String, Scope)>, SupervisorError> {
+        let printed = succeeded(HERE, ran(HERE, command(HERE, Scope::User, "launchctl").arg("print").arg(domain(scope).await?), &[]).await?)?;
+        Ok(labels(&String::from_utf8_lossy(&printed.stdout), prefix).into_iter().map(|label| (label, scope)).collect())
+    };
+    let (user, system) = future::join(listed(Scope::User), listed(Scope::System)).await;
+    let jobs = Validated::from(user).map2(Validated::from(system), iter::chain).ok()?;
+    let read = stream::iter(jobs).map(async |(label, scope)| read_status(scope, &label).await.map(|answer| ((label, scope), answer)));
+    read.buffer_unordered(bound.get()).collect::<Vec<_>>().await.into_iter().collect::<Validated<BTreeMap<_, _>, _>>().ok()
+}
+
+pub(crate) async fn read_status(scope: Scope, name: &str) -> Result<Shown, SupervisorError> {
+    let (_, answer) = ran(HERE, command(HERE, scope, "launchctl").args(["list", name]), &[]).await?;
+    decode_status(Os::Macos, name, answer.status, &String::from_utf8_lossy(&answer.stdout))
+}
+
+pub(crate) async fn changed(home: &Path, change: &Change) -> Result<(), SupervisorError> {
+    async fn booted_out(scope: Scope, target: &str, within: Duration) -> Result<(), SupervisorError> {
+        let until = Instant::now() + within;
+        loop {
+            let (command, answer) = ran(HERE, command(HERE, scope, "launchctl").args(["bootout", target]), &[]).await?;
+            match (answer.status, Instant::now() < until) {
+                (3 | 113, _) => return Ok(()),
+                (0 | 36, true) => time::sleep(Duration::from_millis(100)).await,
+                (0 | 36, false) => return Err(SupervisorError::Stalled { call: Call::Stop { job: target.to_owned() }, within }),
+                (_, _) => return succeeded(HERE, (command, answer)).map(drop),
+            }
+        }
+    }
+    let Change { name, scope, act, upload: _, ready: _ } = change;
+    let (written, removal, stopping) = match act {
+        Act::Load(files) | Act::Write(files) => (Some(files), None, None),
+        Act::Reload { files, within } => (Some(files), None, Some(*within)),
+        Act::Remove { paths, within } => (None, Some(paths), Some(*within)),
+        Act::Unchanged => return Ok(()),
+    };
+    let domain = domain(*scope).await?;
+    let target = format!("{domain}/{name}");
+    let listed = written.into_iter().flatten().filter(|(_, file)| matches!(file.kind, Kind::List)).map(|(path, _)| path);
+    let job = iter::chain(listed, removal.into_iter().flatten().filter(|path| matches!(Kind::of(path), Some(Kind::List)))).next();
+    if let Some(paths) = removal {
+        removed(HERE, *scope, iter::chain(paths.iter().cloned(), [kept(EngineHome::new(*scope, home), Own::Uploads { name })])).await?;
+    }
+    if let Some(within) = stopping {
+        booted_out(*scope, &target, within).await?;
+    }
+    if let Some(files) = written {
+        laid(HERE, home, change, files).await?;
+    }
+    if let (Some(job), Act::Load(_) | Act::Reload { files: _, within: _ }) = (job, act) {
+        let enabling = job.starts_with(folder(Os::Macos, EngineHome::new(*scope, home)))
+            && disabled(&String::from_utf8_lossy(&succeeded(HERE, ran(HERE, command(HERE, Scope::User, "launchctl").args(["print-disabled", &domain]), &[]).await?)?.stdout), name);
+        if enabling {
+            succeeded(HERE, ran(HERE, command(HERE, *scope, "launchctl").args(["enable", &target]), &[]).await?)?;
+        }
+        let bootstrap = [OsStr::new("bootstrap"), OsStr::new(&domain), job.as_os_str()];
+        succeeded(HERE, ran(HERE, command(HERE, *scope, "launchctl").args(bootstrap), &[]).await?)?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn domain(scope: Scope) -> Result<String, SupervisorError> {
+    match scope {
+        Scope::System => Ok("system".to_owned()),
+        Scope::User => {
+            let uid = rustix::process::getuid().as_raw();
+            let console = fs_err::tokio::metadata("/dev/console").await?.uid();
+            Ok(format!("{}/{uid}", if console == uid { "gui" } else { "user" }))
+        }
     }
 }

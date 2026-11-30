@@ -6,8 +6,8 @@ use nonempty_collections::NEVec;
 use zirbana_docker::{Change, Guest, Steps};
 use zirbana_document::Scope;
 use zirbana_image::Image;
-use zirbana_planner::plan::Install;
-use zirbana_planner::supervisor::{self, Act};
+use zirbana_supervisor::Install;
+use zirbana_supervisor::Act;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -17,7 +17,7 @@ pub trait Drivers {
     type Docker;
     fn guest(&self, guest: &Guest) -> impl Future<Output = Result<(), Self::Error>> + Send;
     fn copied(&self, version: &str, scope: Scope) -> impl Future<Output = Result<(), Self::Error>> + Send;
-    fn supervised(&self, change: &supervisor::Change) -> impl Future<Output = Result<(), Self::Fault>> + Send;
+    fn supervised(&self, change: &zirbana_supervisor::Change) -> impl Future<Output = Result<(), Self::Fault>> + Send;
     fn acquired(docker: &Self::Docker, image: Image) -> impl Future<Output = Result<(), NEVec<Self::Fault>>> + Send;
     fn contained(docker: &Self::Docker, change: Change) -> impl Future<Output = Result<(), NEVec<Self::Fault>>> + Send;
 }
@@ -67,7 +67,7 @@ where
 async fn supervised<'stage, D, S>(drivers: &D, stage: S) -> Result<(), NEVec<D::Fault>>
 where
     D: Drivers,
-    S: IntoIterator<Item = &'stage supervisor::Change>,
+    S: IntoIterator<Item = &'stage zirbana_supervisor::Change>,
 {
     let changing = stream::iter(stage.into_iter().filter(|change| match change.act {
         Act::Load(_) | Act::Reload { files: _, within: _ } | Act::Write(_) | Act::Remove { paths: _, within: _ } => true,
@@ -78,14 +78,22 @@ where
     NEVec::try_from_vec(failed).map_or(Ok(()), Err)
 }
 
-pub async fn guested<D>(drivers: &D, agent: Option<&supervisor::Change>, guest: &Guest) -> Result<(), D::Error>
+pub async fn guested<D>(drivers: &D, agent: Option<&zirbana_supervisor::Change>, guest: &Guest) -> Result<(), D::Error>
 where D: Drivers {
     supervised(drivers, agent).await?;
     drivers.guest(guest).await
 }
 
-pub async fn carried<D>(drivers: &D, bound: NonZero<usize>, install: Vec<Install>, containers: Option<(&D::Docker, Vec<Image>, Steps)>, daemons: &[Vec<supervisor::Change>]) -> Result<(), D::Error>
-where D: Drivers {
+pub async fn carried<D>(
+    drivers: &D,
+    bound: NonZero<usize>,
+    install: Vec<Install>,
+    containers: Option<(&D::Docker, Vec<Image>, Steps)>,
+    daemons: &[Vec<zirbana_supervisor::Change>],
+) -> Result<(), D::Error>
+where
+    D: Drivers,
+{
     for Install { version, differs, timer } in install {
         if differs {
             drivers.copied(&version, timer.scope).await?;

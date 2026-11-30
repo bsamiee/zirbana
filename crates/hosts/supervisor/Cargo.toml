@@ -1,0 +1,46 @@
+[package]
+name = "zirbana-supervisor"
+version.workspace = true
+edition.workspace = true
+description = "Daemons under launchd and systemd: their files, observation, changes, probes, trims, and the housekeeping timer, here or on a machine"
+publish = false
+
+[lib]
+path    = "lib.rs"
+test    = false # Every test reads the crate from `tests` as a consumer does, so the library's own harness would build no test
+doctest = false # No doc comment holds an example to run
+bench   = false # No benchmark exists, so no harness builds
+
+[dependencies]
+atomic-write-file.workspace = true
+bytes.workspace = true
+derive_more = { workspace = true, features = ["display"] }
+fs-err = { workspace = true, features = ["tokio"] }
+futures = { workspace = true, features = ["alloc"] }
+gix.workspace = true
+hex.workspace = true
+hmac-sha256.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+itertools = { workspace = true, features = ["use_std"] }
+jiff = { workspace = true, features = ["serde", "std"] }
+nonempty-collections = { workspace = true, features = ["serde"] }
+quick-xml.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_path_to_error.workspace = true
+strum.workspace = true
+sysexits.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "process", "rt", "time"] }
+tokio-util = { workspace = true, features = ["io", "rt"] }
+validated.workspace = true
+zirbana-document.workspace = true
+zirbana-plan.workspace = true
+zirbana-ssh.workspace = true
+
+[lints]
+workspace = true

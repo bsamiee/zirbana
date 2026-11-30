@@ -13,10 +13,8 @@ use tokio::task;
 use zirbana_docker::{Docker, DockerError, cleared, endpoint, local, observe_expiry, renewed, renewing, swept};
 use zirbana_document::{SYSTEM, Scope};
 use zirbana_drivers::DriverError;
-use zirbana_drivers::supervisor::{On, held, tidied, timed};
 use zirbana_plan::{EngineHome, Own, kept};
-use zirbana_planner::supervisor::{State, tend};
-use zirbana_planner::tend::{Trim, trimmed};
+use zirbana_supervisor::{Endpoint, State, Trim, held, housekeeping, tidied, timed, trimmed};
 
 use crate::error::{EngineError, Operation};
 use crate::host::{processors, runtime};
@@ -40,7 +38,7 @@ pub(crate) fn run(scope: Scope, home: Option<&Path>) -> Result<(), EngineError> 
 
 pub(crate) async fn tended(home: &Path, bound: NonZero<usize>) {
     let home = EngineHome::User(home);
-    match timed(On::Here(SYSTEM), Scope::User, &tend(home)).await {
+    match timed(Endpoint::Here(SYSTEM), Scope::User, &housekeeping(home)).await {
         Ok(Some(State::Loaded | State::Unloaded)) => return,
         Ok(None) => (),
         Err(unread) => tracing::warn!(error = %Report::new(unread), "no supervisor answered whether it runs the timer, so this command sweeps in its place"),
@@ -109,6 +107,6 @@ async fn sweep(docker: Option<&Docker>, home: EngineHome<'_>, bound: NonZero<usi
         NEVec::try_from_vec(failed).map_or(Ok(()), Err)
     };
     let (folder, objects) = future::join(trimming, sweeping).await;
-    let failed = iter::chain(folder.err().into_iter().flatten(), objects.err().into_iter().flatten().map(DriverError::from)).collect::<Vec<_>>();
+    let failed = iter::chain(folder.err().into_iter().flatten().map(DriverError::from), objects.err().into_iter().flatten().map(DriverError::from)).collect::<Vec<_>>();
     NEVec::try_from_vec(failed).map_or(Ok(()), Err)
 }

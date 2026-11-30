@@ -7087,6 +7087,7 @@ dependencies = [
  "zirbana-planner",
  "zirbana-shares",
  "zirbana-state",
+ "zirbana-supervisor",
  "zirbana-vendors",
 ]
 
@@ -7190,31 +7191,18 @@ name = "zirbana-drivers"
 version = "0.0.0"
 dependencies = [
  "bollard",
- "derive_more",
  "fs-err",
- "futures",
- "gix",
- "hex",
- "hmac-sha256",
- "http",
- "jiff 1.0.3",
  "nonempty-collections",
- "rustix",
- "serde",
- "serde_json",
- "serde_path_to_error",
  "thiserror 2.0.21",
  "tokio",
- "tokio-util",
- "validated",
  "zirbana-docker",
  "zirbana-document",
  "zirbana-image",
  "zirbana-plan",
  "zirbana-planner",
  "zirbana-shares",
- "zirbana-ssh",
  "zirbana-state",
+ "zirbana-supervisor",
 ]
 
 [[package]]
@@ -7227,7 +7215,7 @@ dependencies = [
  "zirbana-docker",
  "zirbana-document",
  "zirbana-image",
- "zirbana-planner",
+ "zirbana-supervisor",
 ]
 
 [[package]]
@@ -7335,6 +7323,7 @@ dependencies = [
  "zirbana-shares",
  "zirbana-ssh",
  "zirbana-state",
+ "zirbana-supervisor",
  "zirbana-vendors",
  "zirbana-worker",
 ]
@@ -7377,20 +7366,15 @@ dependencies = [
  "hex",
  "hmac-sha256",
  "itertools",
- "jiff 1.0.3",
- "nonempty-collections",
- "quick-xml",
  "serde",
- "serde_json",
- "serde_path_to_error",
  "shlex",
- "strum 0.28.0",
  "thiserror 2.0.21",
  "zirbana-docker",
  "zirbana-document",
  "zirbana-image",
  "zirbana-plan",
  "zirbana-shares",
+ "zirbana-supervisor",
 ]
 
 [[package]]
@@ -7479,6 +7463,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "zirbana-supervisor"
+version = "0.0.0"
+dependencies = [
+ "atomic-write-file",
+ "bytes",
+ "derive_more",
+ "fs-err",
+ "futures",
+ "gix",
+ "hex",
+ "hmac-sha256",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "itertools",
+ "jiff 1.0.3",
+ "nonempty-collections",
+ "quick-xml",
+ "rustix",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "strum 0.28.0",
+ "sysexits",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "validated",
+ "zirbana-document",
+ "zirbana-plan",
+ "zirbana-ssh",
+]
+
+[[package]]
 name = "zirbana-tests"
 version = "0.0.0"
 dependencies = [
@@ -7520,6 +7539,7 @@ dependencies = [
  "zirbana-planner",
  "zirbana-shares",
  "zirbana-state",
+ "zirbana-supervisor",
 ]
 
 [[package]]

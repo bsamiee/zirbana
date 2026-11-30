@@ -7,8 +7,7 @@ use nonempty_collections::NEVec;
 use rstest::rstest;
 use zirbana_document::{DocumentError, Name, Os, Refusal, Scope};
 use zirbana_plan::{EngineHome, Resources, resolved};
-use zirbana_planner::PlannerError;
-use zirbana_planner::supervisor::{File, files, prefixed, timer};
+use zirbana_supervisor::{File, SupervisorError, files, prefixed, timer};
 
 use crate::document::decode;
 
@@ -27,7 +26,7 @@ enum Failure {
     #[error("a case meant to resolve is refused, first {}", .0.first())]
     Resolved(NEVec<Refusal>),
     #[error(transparent)]
-    Plan(#[from] PlannerError),
+    Plan(#[from] SupervisorError),
     #[error(transparent)]
     Text(#[from] FromUtf8Error),
     #[error("a case states no daemon `sync`")]
@@ -99,7 +98,7 @@ fn each_value_is_written_as_systemd_reads_it(#[case] fields: &str, #[case] home:
 #[case::folder_ending_in_a_backslash(r#","cwd":"/srv/a\\""#, "/home/dev", "/srv/a\\")]
 fn value_a_unit_would_not_read_on_its_own_line_is_refused(#[case] fields: &str, #[case] home: &str, #[case] want: &str) {
     let outcome = rendered(&format!(r#"{{"id":"daemon:sync","command":["/opt/sync/sync"]{fields}}}"#), home);
-    assert_matches!(outcome, Err(Failure::Plan(PlannerError::Broken { value })) if value.starts_with(want), "{fields} under {home:?}");
+    assert_matches!(outcome, Err(Failure::Plan(SupervisorError::Broken { value })) if value.starts_with(want), "{fields} under {home:?}");
 }
 
 #[test]

@@ -11,30 +11,17 @@ doctest = false # No doc comment holds an example to run
 
 [dependencies]
 bollard.workspace = true
-derive_more = { workspace = true, features = ["deref"] }
 fs-err = { workspace = true, features = ["tokio"] }
-futures = { workspace = true, features = ["alloc"] }
-gix.workspace = true
-hex.workspace = true
-hmac-sha256.workspace = true
-http.workspace = true
-jiff.workspace = true
 nonempty-collections.workspace = true
-rustix.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-serde_path_to_error.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "process", "rt", "time"] }
-tokio-util = { workspace = true, features = ["io", "rt"] }
-validated.workspace = true
 zirbana-docker.workspace = true
 zirbana-document.workspace = true
 zirbana-image.workspace = true
 zirbana-plan.workspace = true
 zirbana-planner.workspace = true
 zirbana-shares.workspace = true
-zirbana-ssh.workspace = true
+zirbana-supervisor.workspace = true
 zirbana-state.workspace = true
 
 [lints]

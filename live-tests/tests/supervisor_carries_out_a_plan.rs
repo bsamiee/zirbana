@@ -12,8 +12,7 @@ use std::{io, thread};
 use serde_json::json;
 use tempfile::TempDir;
 use zirbana_document::{Name, Os, Scope, Subject};
-use zirbana_drivers::supervisor::{On, changed, observed, shown};
-use zirbana_planner::supervisor::{Act, Change, File, Status, files, planned, prefixed};
+use zirbana_supervisor::{Act, Change, Endpoint, File, Status, changed, files, observed, planned, prefixed, read_status};
 
 use crate::support::{daemon, daemons, settled};
 
@@ -40,12 +39,12 @@ fn one(home: &Path, backend: &str, rows: &serde_json::Value) -> io::Result<(Path
 
 async fn applied(home: &Path, backend: &str, rows: &serde_json::Value) -> io::Result<Vec<Change>> {
     let (named, environment, wanted) = (Name::try_new(backend).map_err(io::Error::other)?, Name::try_new("local").map_err(io::Error::other)?, daemons(Os::Macos, backend, rows)?);
-    let observation = observed(On::Here(Os::Macos), home, &named, &environment, &wanted, NonZero::<usize>::MIN).await;
+    let observation = observed(Endpoint::Here(Os::Macos), home, &named, &environment, &wanted, NonZero::<usize>::MIN).await;
     let observation = observation.map_err(|failed| io::Error::other(format!("{failed:?}")))?;
     let stages = planned(Os::Macos, &prefixed(&named, &environment), home, &wanted, &observation, &Subject::Local);
     let plan = stages.map_err(|failed| io::Error::other(format!("{failed:?}")))?.into_iter().flatten().collect::<Vec<_>>();
     for change in &plan {
-        changed(On::Here(Os::Macos), home, change).await.map_err(io::Error::other)?;
+        changed(Endpoint::Here(Os::Macos), home, change).await.map_err(io::Error::other)?;
     }
     Ok(plan)
 }
@@ -113,7 +112,7 @@ async fn a_manual_daemon_is_written_unloaded_reloaded_once_started_by_hand_and_r
     assert_eq!(overridden(LABEL).await?, None, "the case's label holds no entry of launchd's database of overrides before it runs");
 
     assert_eq!(applied(path, BACKEND, &rows).await?, vec![change(LABEL, Act::Write(files.clone()))], "a manual daemon is written");
-    assert_eq!(shown(On::Here(Os::Macos), Scope::User, LABEL).await.map_err(io::Error::other)?.status, Status::Unloaded, "and its job is not loaded");
+    assert_eq!(read_status(Endpoint::Here(Os::Macos), Scope::User, LABEL).await.map_err(io::Error::other)?.status, Status::Unloaded, "and its job is not loaded");
     assert_eq!(
         (Some(fs_err::tokio::read(&file).await?), fs_err::tokio::metadata(&file).await?.permissions().mode() & 0o777),
         (files.get(&file).map(|held| held.bytes.clone()), 0o600),

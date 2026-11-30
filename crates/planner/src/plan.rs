@@ -2,18 +2,16 @@ use core::num::NonZero;
 use core::{fmt, iter};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 
 use bytesize::ByteSize;
 use itertools::Itertools as _;
 use serde::{Serialize, Serializer};
 use shlex::{QuoteError, Quoter};
 use zirbana_docker::{Guest, Steps};
-use zirbana_document::{Command, ProcessReference, Restart, Size, Start, Target};
+use zirbana_document::{Command, ProcessReference, Restart, Size, Target};
 use zirbana_image::Image;
-use zirbana_plan::{EngineHome, Hosting, Placed, Placement, Resources, Routed, Run};
-
-use crate::supervisor::{self, State};
+use zirbana_plan::{Hosting, Placed, Placement, Resources, Routed, Run};
+use zirbana_supervisor::Install;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -50,14 +48,14 @@ enum Act {
     Write,
 }
 
-impl From<&supervisor::Act> for Act {
-    fn from(value: &supervisor::Act) -> Self {
+impl From<&zirbana_supervisor::Act> for Act {
+    fn from(value: &zirbana_supervisor::Act) -> Self {
         match value {
-            supervisor::Act::Load(_) => Self::Load,
-            supervisor::Act::Reload { files: _, within: _ } => Self::Reload,
-            supervisor::Act::Write(_) => Self::Write,
-            supervisor::Act::Unchanged => Self::Unchanged,
-            supervisor::Act::Remove { paths: _, within: _ } => Self::Remove,
+            zirbana_supervisor::Act::Load(_) => Self::Load,
+            zirbana_supervisor::Act::Reload { files: _, within: _ } => Self::Reload,
+            zirbana_supervisor::Act::Write(_) => Self::Write,
+            zirbana_supervisor::Act::Unchanged => Self::Unchanged,
+            zirbana_supervisor::Act::Remove { paths: _, within: _ } => Self::Remove,
         }
     }
 }
@@ -104,20 +102,13 @@ pub struct Local<C = Option<Steps>> {
     pub install: Vec<Install>,
     pub acquisitions: Vec<Image>,
     pub containers: C,
-    pub daemons: Vec<Vec<supervisor::Change>>,
+    pub daemons: Vec<Vec<zirbana_supervisor::Change>>,
 }
 
 impl<C> fmt::Display for Local<C>
 where for<'local> &'local C: Into<Option<&'local Steps>>
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { fmt::Display::fmt(&rows(self), f) }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct Install {
-    pub version: String,
-    pub differs: bool,
-    pub timer: supervisor::Change,
 }
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -205,16 +196,6 @@ impl fmt::Display for Rows<'_> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[must_use]
-pub fn installed(home: EngineHome<'_>, differs: bool, files: BTreeMap<PathBuf, supervisor::File>, held: &BTreeMap<PathBuf, Vec<u8>>, state: Option<State>) -> Install {
-    let start = match home {
-        EngineHome::User(_) => Start::Login,
-        EngineHome::System => Start::Boot,
-    };
-    let act = supervisor::decided(start, state, false, files, held);
-    let timer = supervisor::Change { name: supervisor::tend(home), scope: home.scope(), act, upload: None, ready: None };
-    Install { version: env!("CARGO_PKG_VERSION").to_owned(), differs, timer }
-}
-
 fn rows<'local, C>(local: &'local Local<C>) -> Rows<'local>
 where for<'any> &'any C: Into<Option<&'any Steps>> {
     let Local { guest, restarted, install, acquisitions, containers, daemons } = local;
@@ -247,7 +228,7 @@ where for<'any> &'any C: Into<Option<&'any Steps>> {
     let stepped: Option<&'local Steps> = containers.into();
     let acquired = acquisitions.iter().map(|image| Row { thing: Thing::Image, name: Cow::Owned(image.routes.iter().format(", ").to_string()), said: Said::Change(Act::Pull) });
     let planned = stepped.map(|Steps { prepared, waves, cleared }| acquired.chain(iter::chain(prepared, waves.iter().flatten()).chain(cleared).map(changed)).collect());
-    let daemons = daemons.iter().flatten().map(|supervisor::Change { name, scope: _, act, upload: _, ready: _ }| row(Thing::Daemon, name, Said::Change(act.into()))).collect();
+    let daemons = daemons.iter().flatten().map(|zirbana_supervisor::Change { name, scope: _, act, upload: _, ready: _ }| row(Thing::Daemon, name, Said::Change(act.into()))).collect();
     Rows::Local { guest, restarted, engine, containers: planned, daemons }
 }
 

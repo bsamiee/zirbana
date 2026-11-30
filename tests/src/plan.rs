@@ -10,8 +10,8 @@ use zirbana_docker::{Guest, Steps, Wanted};
 use zirbana_document::{DocumentError, Refusal, Registry, Scope, Secret, Subject, literal};
 use zirbana_image::{AuthConfig, AuthConfigError, Image, ImageSource, RegistryAuth};
 use zirbana_plan::{EngineHome, placed, unheld};
-use zirbana_planner::plan::{Install, Local, Plan, installed};
-use zirbana_planner::supervisor::{Act, Change, File, Kind, State, tend};
+use zirbana_planner::plan::{Local, Plan};
+use zirbana_supervisor::{Act, Change, File, Install, Kind, State, housekeeping, installed};
 
 use crate::document::decode;
 
@@ -84,7 +84,7 @@ fn timer_is_loaded_where_unloaded_and_rewritten_where_a_file_differs(#[case] hel
     ]);
     let want = act.map_or(Act::Unchanged, |made| made(written.clone()));
     let install = installed(EngineHome::User(home), true, written, &files(held), state);
-    let timer = Change { name: tend(EngineHome::User(home)), scope: Scope::User, act: want, upload: None, ready: None };
+    let timer = Change { name: housekeeping(EngineHome::User(home)), scope: Scope::User, act: want, upload: None, ready: None };
     assert_eq!(install, Install { version: env!("CARGO_PKG_VERSION").to_owned(), differs: true, timer }, "held {held:?}, state {state:?}");
 }
 

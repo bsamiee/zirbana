@@ -10,8 +10,8 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::TcpListener;
 use tokio::time::{self, Instant};
 use zirbana_document::{Os, Ready, Scope};
-use zirbana_drivers::supervisor::{On, answered};
-use zirbana_drivers::{At, Call, DriverError};
+use zirbana_supervisor::{At, Call, SupervisorError};
+use zirbana_supervisor::{Endpoint, answered};
 
 use crate::support::daemon;
 
@@ -22,7 +22,7 @@ fn probe(ready: &Value) -> io::Result<Ready<NonZero<u16>>> {
     daemon.keep.ready.ok_or_else(|| io::Error::other("the row states a probe"))
 }
 
-async fn tried(ready: &Ready<NonZero<u16>>) -> Result<(), DriverError> { answered(On::Here(Os::Macos), Scope::User, NAME, ready).await }
+async fn tried(ready: &Ready<NonZero<u16>>) -> Result<(), SupervisorError> { answered(Endpoint::Here(Os::Macos), Scope::User, NAME, ready).await }
 
 async fn unheld() -> io::Result<u16> { Ok(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?.local_addr()?.port()) }
 
@@ -49,7 +49,7 @@ async fn tcp_probe_of_a_port_nothing_holds_fails_once_within_ends() -> io::Resul
     let outcome = tried(&ready).await;
     assert_matches!(
         &outcome,
-        Err(DriverError::Missed { name, within, source: DriverError::Connect { call: Call::Probe { port: probed }, source: _ } })
+        Err(SupervisorError::Missed { name, within, source: SupervisorError::Connect { call: Call::Probe { port: probed }, source: _ } })
             if name == NAME && *within == Duration::from_secs(1) && probed.get() == port,
         "the daemon, its port, and its one second"
     );
@@ -57,7 +57,7 @@ async fn tcp_probe_of_a_port_nothing_holds_fails_once_within_ends() -> io::Resul
     Ok(())
 }
 
-async fn http(answer: &str) -> io::Result<Result<(), DriverError>> {
+async fn http(answer: &str) -> io::Result<Result<(), SupervisorError>> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let ready = probe(&json!({ "http": format!(":{}/health", listener.local_addr()?.port()), "within": "1s" }))?;
     let serving = async {
@@ -95,7 +95,7 @@ async fn http_probe_names_an_answer_at_or_past_400(#[case] answer: &str, #[case]
     let outcome = http(answer).await?;
     assert_matches!(
         &outcome,
-        Err(DriverError::Missed { name: _, within, source: DriverError::Answered { call: Call::Probe { port: _ }, status, body: _ } })
+        Err(SupervisorError::Missed { name: _, within, source: SupervisorError::Answered { call: Call::Probe { port: _ }, status, body: _ } })
             if *within == Duration::from_secs(1) && status.as_u16() == refused,
         "{outcome:?}"
     );
@@ -133,7 +133,7 @@ async fn http_probe_of_a_listener_that_never_answers_stalls_once_within_ends() -
     };
     assert_matches!(
         &outcome,
-        Err(DriverError::Missed { name: _, within, source: DriverError::Stalled { call: Call::Probe { port: _ }, within: _ } }) if *within == Duration::from_secs(2),
+        Err(SupervisorError::Missed { name: _, within, source: SupervisorError::Stalled { call: Call::Probe { port: _ }, within: _ } }) if *within == Duration::from_secs(2),
         "a try that holds its connection open with no answer ends at `within`"
     );
     Ok(())
@@ -150,7 +150,7 @@ async fn exec_probe_that_exits_1_fails_naming_its_command() -> io::Result<()> {
     let outcome = tried(&probe(&json!({ "exec": ["false"], "within": "1s" }))?).await;
     assert_matches!(
         &outcome,
-        Err(DriverError::Missed { name: _, within, source: DriverError::Exited { at: At::Here, command, status: 1, said: _ } })
+        Err(SupervisorError::Missed { name: _, within, source: SupervisorError::Exited { at: At::Here, command, status: 1, said: _ } })
             if *within == Duration::from_secs(1) && command == "env 'PATH=/usr/bin:/bin:/usr/sbin:/sbin' false",
         "{outcome:?}"
     );

@@ -13,12 +13,9 @@ use oci_spec::distribution::Reference;
 use secrecy::{ExposeSecret as _, SecretString};
 use zirbana_docker::{Docker, DockerError, Gateway, Guest, Project, ProjectObservation, Steps, Wanted, accessed, endpoint, observe_daemon, observe_guest, planned, wanted};
 use zirbana_document::{Container, Daemon, DockerStart, Document, Name, Os, Refusal, SYSTEM, Scope, Subject};
-use zirbana_drivers::supervisor::{self, On, contents, digested, timed};
-use zirbana_image::{AuthConfig, AuthConfigError, Image, images, read, selector};
+use zirbana_image::{AuthConfig, AuthConfigError, Image, read_manifests, resolve_images};
 use zirbana_plan::{EngineHome, Keep, OWN, Own, kept};
-use zirbana_planner::PlannerError;
-use zirbana_planner::plan::{Install, installed};
-use zirbana_planner::supervisor::{Change, Status, filed, own, prefixed, tend, timer};
+use zirbana_supervisor::{Change, Endpoint, Install, Status, contents, digested, filed, housekeeping, installed, own, prefixed, timed, timer};
 
 use crate::error::{EngineError, Operation};
 use crate::host::{Host, STARTED};
@@ -72,7 +69,7 @@ pub(crate) async fn steps(
     let answered = pulls(containers.iter().map(|container| &container.image), host.auth_config.as_ref(), bound).await?;
     let now = Timestamp::now();
     #[expect(clippy::indexing_slicing, reason = "`pulls` answers an image of every reference it reads, and it read each container's")]
-    let wanted = containers.iter().map(|container| wanted(project, container, gateway, &selector(&answered[&container.image]), now, held, &records)).collect::<Result<Vec<_>, _>>()?;
+    let wanted = containers.iter().map(|container| wanted(project, container, gateway, &answered[&container.image].selector(), now, held, &records)).collect::<Result<Vec<_>, _>>()?;
     let steps = planned(project, &wanted, parts, observed)?;
     Ok((answered.into_values().collect(), steps))
 }
@@ -85,8 +82,8 @@ where I: IntoIterator<Item = &'read Reference> {
         Ok(config) => config,
         Err(AuthConfigError::Unread { path: _, category: _ } | AuthConfigError::Refused(_)) => &anonymous,
     };
-    let answers = read(references, config, bound).await?;
-    Ok(images(answers.iter().map(|(reference, pull)| (*reference, pull)), decoded.as_ref())?)
+    let answers = read_manifests(references, config, bound).await?;
+    Ok(resolve_images(answers.iter().map(|(reference, pull)| (*reference, pull)), decoded)?)
 }
 
 pub(crate) async fn install(host: &Host, daemons: &[Daemon<Keep, Scope>]) -> Result<Vec<Install>, EngineError> {
@@ -97,10 +94,10 @@ pub(crate) async fn install(host: &Host, daemons: &[Daemon<Keep, Scope>]) -> Res
         .then(async |scope| {
             let home = EngineHome::new(scope, home);
             let copy = kept(home, Own::Engine { version: VERSION });
-            let differs = digested(On::Here(SYSTEM), &running).await? != digested(On::Here(SYSTEM), &copy).await?;
+            let differs = digested(Endpoint::Here(SYSTEM), &running).await? != digested(Endpoint::Here(SYSTEM), &copy).await?;
             let files = timer(SYSTEM, home)?;
-            let held = contents(On::Here(SYSTEM), files.keys().map(PathBuf::as_path)).await?;
-            let state = timed(On::Here(SYSTEM), scope, &tend(home)).await?;
+            let held = contents(Endpoint::Here(SYSTEM), files.keys().map(PathBuf::as_path)).await?;
+            let state = timed(Endpoint::Here(SYSTEM), scope, &housekeeping(home)).await?;
             Ok::<_, EngineError>(installed(home, differs, files, &held, state))
         })
         .try_collect()
@@ -115,9 +112,9 @@ pub(crate) async fn changes(
     daemons: &[Daemon<Keep, Scope>],
     bound: NonZero<usize>,
 ) -> Result<Vec<Vec<Change>>, EngineError> {
-    let observed = supervisor::observed(On::Here(SYSTEM), &host.home.home, &document.backend, local, daemons, bound).await?;
-    zirbana_planner::supervisor::planned(SYSTEM, &prefixed(&document.backend, local), &host.home.home, daemons, &observed, &Subject::Local).map_err(|errors| {
-        if let PlannerError::Plan(zirbana_plan::PlanError::Refused(refusals)) = errors.first() {
+    let observed = zirbana_supervisor::observed(Endpoint::Here(SYSTEM), &host.home.home, &document.backend, local, daemons, bound).await?;
+    zirbana_supervisor::planned(SYSTEM, &prefixed(&document.backend, local), &host.home.home, daemons, &observed, &Subject::Local).map_err(|errors| {
+        if let zirbana_supervisor::SupervisorError::Refused(refusals) = errors.first() {
             return refused(refusals.clone());
         }
         EngineError::from(errors)
@@ -131,13 +128,13 @@ pub(crate) async fn agent(host: &Host, start: Option<DockerStart>) -> Result<Vec
     let home = &host.home.home;
     let daemon = zirbana_docker::agent(home)?;
     let name = own(daemon.id.name().as_ref());
-    let held = contents(On::Here(SYSTEM), [filed(SYSTEM, EngineHome::User(home), &name, daemon.keep.start).as_path()]).await?;
-    let shown = supervisor::shown(On::Here(SYSTEM), Scope::User, &name).await?;
+    let held = contents(Endpoint::Here(SYSTEM), [filed(SYSTEM, EngineHome::User(home), &name, daemon.keep.start).as_path()]).await?;
+    let shown = zirbana_supervisor::read_status(Endpoint::Here(SYSTEM), Scope::User, &name).await?;
     let loaded = match shown.status {
         Status::Unloaded => BTreeMap::new(),
         Status::Running { pid: _ } | Status::Exited { code: _ } | Status::Signalled { signal: _ } => BTreeMap::from([((name, Scope::User), shown)]),
     };
     let wanted = matches!(start, Some(DockerStart::Login)).then_some(daemon);
-    let observed = zirbana_planner::supervisor::Observed { held, loaded, ..Default::default() };
-    Ok(zirbana_planner::supervisor::planned(SYSTEM, OWN, home, wanted.as_slice(), &observed, &Subject::Local)?)
+    let observed = zirbana_supervisor::Observed { held, loaded, ..Default::default() };
+    Ok(zirbana_supervisor::planned(SYSTEM, OWN, home, wanted.as_slice(), &observed, &Subject::Local)?)
 }

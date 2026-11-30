@@ -1,15 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-use bollard_stubs::models::{ContainerSummary, Network, Volume};
+use bollard_stubs::models::{ContainerSummary, ContainerSummaryStateEnum, Network, Volume};
 use jiff::Timestamp;
 use rstest::rstest;
 use zirbana_docker::{Label, Record, Sweep, SweepObservation, renewing, swept};
 use zirbana_document::{DocumentError, Name, Os, Refusal};
 use zirbana_plan::{EngineHome, Resources, resolved};
-use zirbana_planner::PlannerError;
-use zirbana_planner::supervisor::{files, prefixed, tend, timer};
-use zirbana_planner::tend::{Entry, Held, Trim, trimmed};
+use zirbana_supervisor::{Entry, Held, SupervisorError, Trim, files, housekeeping, prefixed, timer, trimmed};
 
 use crate::document::decode;
 
@@ -34,7 +32,7 @@ enum Failure {
     #[error(transparent)]
     Refused(#[from] Refusal),
     #[error(transparent)]
-    Plan(#[from] PlannerError),
+    Plan(#[from] SupervisorError),
     #[error(transparent)]
     Time(#[from] jiff::Error),
 }
@@ -119,23 +117,25 @@ fn session_object_goes_once_the_socket_of_its_engine_does_not_answer() {
 }
 
 #[test]
-fn helper_goes_once_the_end_its_time_states_falls_before_the_previous_sweep() {
+fn helper_goes_once_it_no_longer_runs_and_was_made_before_the_previous_sweep() {
     const PREVIOUS: i64 = 1_795_520_700;
+    let helper = |id: &str, state: Option<ContainerSummaryStateEnum>, created: Option<i64>| ContainerSummary { state, ..container(id, &[(Label::Project, "helper")], created) };
     let observed = SweepObservation {
         containers: vec![
-            container("untimed-before", &[(Label::Project, "helper")], Some(PREVIOUS - 1)),
-            container("untimed-at", &[(Label::Project, "helper")], Some(PREVIOUS)),
-            container("undated", &[(Label::Project, "helper"), (Label::Time, "1m")], None),
-            container("running-past-a-window", &[(Label::Project, "helper"), (Label::Time, "1h 30m")], Some(PREVIOUS - 3600)),
-            container("ended-a-second-before", &[(Label::Project, "helper"), (Label::Time, "1h 30m")], Some(PREVIOUS - 5401)),
-            container("ended-at", &[(Label::Project, "helper"), (Label::Time, "1h 30m")], Some(PREVIOUS - 5400)),
-            container("time-unreadable", &[(Label::Project, "helper"), (Label::Time, "soon")], Some(PREVIOUS - 1)),
-            container("timed-not-a-helper", &[(Label::Time, "1m")], Some(YEAR_AGO)),
+            helper("exited-before", Some(ContainerSummaryStateEnum::EXITED), Some(PREVIOUS - 1)),
+            helper("exited-at", Some(ContainerSummaryStateEnum::EXITED), Some(PREVIOUS)),
+            helper("created-before", Some(ContainerSummaryStateEnum::CREATED), Some(PREVIOUS - 1)),
+            helper("dead-before", Some(ContainerSummaryStateEnum::DEAD), Some(PREVIOUS - 1)),
+            helper("running-a-year", Some(ContainerSummaryStateEnum::RUNNING), Some(YEAR_AGO)),
+            helper("restarting-a-year", Some(ContainerSummaryStateEnum::RESTARTING), Some(YEAR_AGO)),
+            helper("undated", Some(ContainerSummaryStateEnum::EXITED), None),
+            helper("stateless", None, Some(YEAR_AGO)),
+            ContainerSummary { state: Some(ContainerSummaryStateEnum::EXITED), ..container("exited-not-a-helper", &[], Some(YEAR_AGO)) },
         ],
         ..SweepObservation::default()
     };
-    let want = Sweep { containers: set(&["untimed-before", "ended-a-second-before", "time-unreadable"]), ..Sweep::default() };
-    assert_eq!(swept(&observed, NOW), want, "now 2026-11-24T12:00:00Z, the previous sweep 15 minutes earlier, each end its creation and its `zirbana.time`");
+    let want = Sweep { containers: set(&["exited-before", "created-before", "dead-before"]), ..Sweep::default() };
+    assert_eq!(swept(&observed, NOW), want, "now 2026-11-24T12:00:00Z, the previous sweep 15 minutes earlier");
 }
 
 // --- [RENEWAL]
@@ -206,7 +206,7 @@ fn log_past_the_limit_of_its_unit_is_rotated() {
 fn log_past_the_limit_its_rendered_file_states_is_rotated(#[values((Os::Macos, "/Users/dev"), (Os::Linux, "/home/dev"))] host: (Os, &str)) -> Outcome {
     let (os, home) = host;
     let document = decode(r#"{"schema":"<version>","backend":"tools","local":{"daemons":[{"id":"daemon:sync","command":["/opt/sync/sync"],"logs":{"maxSize":"1MiB"}}]}}"#)?;
-    let Resources { containers: _, daemons, instances: _ } = resolved(&document, os).map_err(|refusals| PlannerError::Plan(zirbana_plan::PlanError::Refused(refusals)))?;
+    let Resources { containers: _, daemons, instances: _ } = resolved(&document, os).map_err(SupervisorError::Refused)?;
     let prefix = prefixed(&document.backend, &Name::try_new("local")?);
     let rendered = daemons.iter().map(|daemon| files(os, &prefix, daemon, home.as_ref())).collect::<Result<Vec<_>, _>>()?;
     let jobs = rendered.into_iter().flatten().map(|(path, file)| (path, file.bytes)).collect::<BTreeMap<_, _>>();
@@ -282,7 +282,7 @@ fn own_copy_the_timer_runs_stays_and_every_other_goes(#[case] os: Os, #[case] ho
 #[test]
 fn own_timer_log_past_the_default_limit_is_rotated_and_kept_while_its_list_names_it() -> Outcome {
     let home = Path::new("/Users/dev");
-    let name = tend(EngineHome::User(home));
+    let name = housekeeping(EngineHome::User(home));
     let held = Held {
         jobs: timer(Os::Macos, EngineHome::User(home))?.into_iter().map(|(path, file)| (path, file.bytes)).collect(),
         logs: sized(&[(format!("{name}.log").as_str(), 50_000_001), (format!("{name}.log.1").as_str(), 1)]),

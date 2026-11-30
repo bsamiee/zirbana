@@ -6,11 +6,10 @@ use clap::builder::ValueParser;
 use zirbana_docker::{Docker, Guest, Steps, observe_project, project, running};
 use zirbana_document::{Document, Environment, Form, Kind, LOCAL, Name, Os, SYSTEM, Served, Slot, Source, Subject, literal, reserved};
 use zirbana_drivers::locked;
-use zirbana_drivers::supervisor::{self, On};
-use zirbana_image::acquisitions;
+use zirbana_image::select_acquisitions;
 use zirbana_plan::{EngineHome, Own, Resources, kept, resolved, unheld};
 use zirbana_planner::plan::{Local, Plan};
-use zirbana_planner::supervisor::located;
+use zirbana_supervisor::{Endpoint, located};
 use zirbana_vendors::doppler::{Secrets, download_secrets};
 
 use super::apply::carried_guest;
@@ -50,7 +49,7 @@ pub(crate) fn targeted() -> ValueParser {
 pub(crate) async fn local(written: &Written, document: &Document, host: &Host, bound: NonZero<usize>, mode: Mode) -> Result<(Local, Option<Docker>), EngineError> {
     let (home, environment, refused) = (&host.home.home, literal!(Name, LOCAL), |refusals| written.refused(document, None, refusals));
     let Resources { containers, daemons: stated, instances: _ } = resolved(document, SYSTEM).map_err(refused)?;
-    let found = supervisor::found(On::Here(SYSTEM), SYSTEM.default_path(), &stated, bound).await?;
+    let found = zirbana_supervisor::found(Endpoint::Here(SYSTEM), SYSTEM.default_path(), &stated, bound).await?;
     let supervised = located(stated, &found, &Subject::Local).map_err(refused)?;
     let install = install(host, &supervised).await?;
     let applying = matches!(mode, Mode::Apply);
@@ -86,7 +85,7 @@ pub(crate) async fn local(written: &Written, document: &Document, host: &Host, b
             let named = project(&document.backend, &environment);
             let seen = observe_project(docker, &named, bound).await?;
             let (pulled, stepped) = steps(host, &named, &containers, &[], &seen, daemon.gateway, bound).await?;
-            (acquisitions(&stepped, &pulled), Some(stepped))
+            (select_acquisitions(&stepped, &pulled), Some(stepped))
         }
         (None, true) => (Vec::new(), Some(Steps::default())),
         (None, false) => (Vec::new(), None),

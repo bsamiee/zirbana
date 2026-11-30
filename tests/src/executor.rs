@@ -16,8 +16,7 @@ use zirbana_docker::{Change, Guest, Steps};
 use zirbana_document::Scope;
 use zirbana_executor::{Drivers, applied, carried, guested};
 use zirbana_image::{Image, ImageSource};
-use zirbana_planner::plan::Install;
-use zirbana_planner::supervisor::{self, Act};
+use zirbana_supervisor::{Act, Install};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -94,7 +93,7 @@ impl Drivers for Marked {
 
     async fn copied(&self, version: &str, scope: Scope) -> Result<(), NEVec<Failed>> { self.marked(Mark::Copied(version.to_owned(), scope)).await.map_err(NEVec::new) }
 
-    async fn supervised(&self, change: &supervisor::Change) -> Result<(), Failed> { self.marked(Mark::Supervised(change.name.clone())).await }
+    async fn supervised(&self, change: &zirbana_supervisor::Change) -> Result<(), Failed> { self.marked(Mark::Supervised(change.name.clone())).await }
 
     async fn acquired(docker: &Self, image: Image) -> Result<(), NEVec<Failed>> { docker.marked(Mark::Acquired(image.name)).await.map_err(NEVec::new) }
 
@@ -163,10 +162,10 @@ fn walked(bound: NonZero<usize>, plan: &[Vec<Kind>]) -> Result<Walked, io::Error
 
 const fn removed() -> Act { Act::Remove { paths: BTreeSet::new(), within: Duration::from_secs(11) } }
 
-fn job(name: &str, act: Act) -> supervisor::Change { supervisor::Change { name: name.to_owned(), scope: Scope::User, act, upload: None, ready: None } }
+fn job(name: &str, act: Act) -> zirbana_supervisor::Change { zirbana_supervisor::Change { name: name.to_owned(), scope: Scope::User, act, upload: None, ready: None } }
 
 fn install(scope: Scope, timer: &str, differs: bool, act: Act) -> Install {
-    Install { version: "1.4.2".to_owned(), differs, timer: supervisor::Change { name: timer.to_owned(), scope, act, upload: None, ready: None } }
+    Install { version: "1.4.2".to_owned(), differs, timer: zirbana_supervisor::Change { name: timer.to_owned(), scope, act, upload: None, ready: None } }
 }
 
 // --- [ORDER]
@@ -175,7 +174,7 @@ fn install(scope: Scope, timer: &str, differs: bool, act: Act) -> Install {
 #[case::agent_of_a_login_start(Some(job("zirbana.lima", removed())), vec![Mark::Supervised("zirbana.lima".to_owned()), Mark::Guest(Guest::Make)])]
 #[case::no_agent(None, vec![Mark::Guest(Guest::Make)])]
 #[tokio::test]
-async fn guest_takes_its_step_after_its_agent_is_booted_out(#[case] agent: Option<supervisor::Change>, #[case] want: Vec<Mark>) {
+async fn guest_takes_its_step_after_its_agent_is_booted_out(#[case] agent: Option<zirbana_supervisor::Change>, #[case] want: Vec<Mark>) {
     let drivers = Marked { marks: Mutex::new(Vec::new()), failing: None };
     let outcome = guested(&drivers, agent.as_ref(), &Guest::Make).await;
     assert_eq!((outcome, drivers.marks.into_inner()), (Ok(()), want), "agent {agent:?}");

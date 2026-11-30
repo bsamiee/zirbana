@@ -14,14 +14,14 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use zirbana_docker::{DockerError, Provision, RELEASE, dialed, file, prepared};
 use zirbana_document::{Host, Kind, Name, Os, Refusal, Scope, Size, Ssh, Subject, UserName};
-use zirbana_drivers::supervisor::{On, changed, contents, digested, found, observed, placed, shown, timed};
-use zirbana_drivers::{At, DriverError};
+use zirbana_supervisor::{At, SupervisorError};
 use zirbana_machine::{Held, Installed, Login, MachineError, Step, baseline, converged, held, read};
 use zirbana_plan::{EngineHome, Own, Subfolder, kept};
 use zirbana_planner::PlannerError;
-use zirbana_planner::plan::{Install, installed};
-use zirbana_planner::supervisor::{Act, Change, Status, folder, located, planned, prefixed, tend, timer};
 use zirbana_ssh::{Connection, SshError, connected, succeeded};
+use zirbana_supervisor::{
+    Act, Change, Endpoint, Install, Status, changed, contents, digested, folder, found, housekeeping, installed, located, observed, placed, planned, prefixed, read_status, timed, timer,
+};
 
 use crate::support::{daemons, musl};
 
@@ -46,7 +46,7 @@ enum Untried {
     #[error(transparent)]
     SshKey(#[from] russh::keys::ssh_key::Error),
     #[error(transparent)]
-    Driver(#[from] DriverError),
+    Driver(#[from] SupervisorError),
     #[error(transparent)]
     Ssh(#[from] SshError),
     #[error(transparent)]
@@ -54,7 +54,7 @@ enum Untried {
     #[error("the machine's baseline was not read: {0:?}")]
     Machines(NEVec<MachineError>),
     #[error("drivers failed: {0:?}")]
-    Drivers(NEVec<DriverError>),
+    Drivers(NEVec<SupervisorError>),
     #[error("the guest's programs were not installed: {0:?}")]
     Prepared(NEVec<DockerError>),
     #[error(transparent)]
@@ -75,8 +75,8 @@ impl From<PlannerError> for Untried {
     fn from(value: PlannerError) -> Self { Self::Plan(Box::new(value)) }
 }
 
-impl From<NEVec<DriverError>> for Untried {
-    fn from(value: NEVec<DriverError>) -> Self { Self::Drivers(value) }
+impl From<NEVec<SupervisorError>> for Untried {
+    fn from(value: NEVec<SupervisorError>) -> Self { Self::Drivers(value) }
 }
 
 impl From<NEVec<MachineError>> for Untried {
@@ -92,12 +92,12 @@ async fn reading(machine: &Connection) -> Result<Held, Untried> { Ok(held(&read(
 async fn printed(machine: &Connection, command: &str) -> Result<String, Untried> { Ok(String::from_utf8_lossy(&succeeded(machine, ["sh", "-c", command], b"").await?).trim_end().to_owned()) }
 
 async fn installed_and_edited(machine: &Connection, engine: &Path) -> Result<(), Untried> {
-    let (on, home) = (On::Machine(machine), Path::new(ROOT));
-    let here = On::Here(cfg_select! {
+    let (on, home) = (Endpoint::Machine(machine), Path::new(ROOT));
+    let here = Endpoint::Here(cfg_select! {
         target_os = "macos" => Os::Macos,
         _ => Os::Linux,
     });
-    let (name, wanted) = (tend(EngineHome::System), timer(Os::Linux, EngineHome::System)?);
+    let (name, wanted) = (housekeeping(EngineHome::System), timer(Os::Linux, EngineHome::System)?);
     let copy = kept(EngineHome::System, Own::Engine { version: VERSION });
     let install = async || -> Result<Install, Untried> {
         let differs = digested(here, engine).await? != digested(on, &copy).await?;
@@ -226,7 +226,7 @@ async fn on_a_stand_in_one_path_brings_a_bare_machine_to_its_baseline_and_its_da
     assert_eq!(version.version, Some(RELEASE.to_string()), "the new connection holds the group, and reaches Docker as the user");
 
     installed_and_edited(&machine, Path::new(engine.as_std_path())).await?;
-    let (timer, folder) = (tend(EngineHome::System), kept(EngineHome::System, Own::Folder));
+    let (timer, folder) = (housekeeping(EngineHome::System), kept(EngineHome::System, Own::Folder));
     let (stale, orphan) = (folder.join("engine/0.0.0-zirbana-trial-stale/zirbana"), folder.join("logs/zirbana.zirbana-trial-s6.local.gone.log"));
     printed(&machine, &format!("sudo -n install -D -m 0755 /dev/null {} && sudo -n install -D -m 0600 /dev/null {}", stale.display(), orphan.display())).await?;
     printed(&machine, &format!("sudo -n systemctl start {timer}.service")).await?;
@@ -240,7 +240,7 @@ async fn on_a_stand_in_one_path_brings_a_bare_machine_to_its_baseline_and_its_da
     assert_eq!(printed(&machine, &left).await?.lines().collect::<Vec<_>>(), ["absent", "absent", "held"], "what no unit names goes, the copy the timer runs stays");
     logged("the system timer's sweep ran")?;
 
-    let (on, home) = (On::Machine(&machine), PathBuf::from(printed(&machine, "printf %s \"$HOME\"").await?));
+    let (on, home) = (Endpoint::Machine(&machine), PathBuf::from(printed(&machine, "printf %s \"$HOME\"").await?));
     let backend = "zirbana-trial-s6";
     let (named, local) = (Name::try_new(backend)?, Name::try_new("local")?);
     let applied = async |rows: &Value| -> Result<Vec<(String, Scope, String)>, Untried> {
@@ -272,7 +272,7 @@ async fn on_a_stand_in_one_path_brings_a_bare_machine_to_its_baseline_and_its_da
     }
     assert_eq!(applied(&rows).await?, plan(["Load", "Load"]), "a first plan loads both, each once its probe passed");
     for (daemon, scope) in [(&napper, Scope::User), (&web, Scope::System)] {
-        assert_matches!(shown(on, scope, daemon).await?.status, Status::Running { pid: _ }, "{daemon} runs");
+        assert_matches!(read_status(on, scope, daemon).await?.status, Status::Running { pid: _ }, "{daemon} runs");
     }
     let unit = printed(&machine, &format!("cat /etc/systemd/system/{web}.service")).await?;
     assert!(unit.contains("ExecStart=:/usr/bin/python3 -m http.server --bind ::1 8765"), "the program as the machine holds it from `/`: {unit}");
@@ -285,10 +285,10 @@ async fn on_a_stand_in_one_path_brings_a_bare_machine_to_its_baseline_and_its_da
     printed(&root, "useradd -m zirbana-trial-plain && install -D -m 0600 -o zirbana-trial-plain /root/.ssh/authorized_keys /home/zirbana-trial-plain/.ssh/authorized_keys").await?;
     let unraised = reach("zirbana-trial-plain").await?;
     let system = daemons(Os::Linux, backend, &json!([{ "id": "daemon:web", "command": ["python3"], "scope": "system" }]))?;
-    let refused = found(On::Machine(&unraised), Os::Linux.default_path(), &system, NonZero::<usize>::MIN).await;
+    let refused = found(Endpoint::Machine(&unraised), Os::Linux.default_path(), &system, NonZero::<usize>::MIN).await;
     assert_matches!(
         refused.as_ref().map_err(NEVec::split_first),
-        Err((DriverError::Exited { at: At::Host(_), command: _, status: 1, said: _ }, [])),
+        Err((SupervisorError::Exited { at: At::Host(_), command: _, status: 1, said: _ }, [])),
         "a login `sudo -n` refuses fails its search, never reads its program as absent"
     );
     Ok(())

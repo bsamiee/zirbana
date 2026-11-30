@@ -21,7 +21,7 @@ use zirbana_docker::{Docker, Guest, carried, file, guest, observe_guest, prepare
 use zirbana_document::{Name, Os, Size};
 use zirbana_drivers::{DriverError, locked};
 use zirbana_plan::{EngineHome, Own, kept};
-use zirbana_planner::supervisor::{Status, files, prefixed, shown};
+use zirbana_supervisor::{Status, decode_status, files, prefixed};
 
 use crate::support::{awaited, daemon};
 
@@ -118,7 +118,7 @@ impl Agent {
         let printed = Command::new("launchctl").args(["list", &self.label]).stdin(Stdio::null()).output()?;
         let exit = printed.status.code().ok_or_else(|| io::Error::other(format!("`launchctl list {}` ended by a signal", self.label)))?;
         let listed = str::from_utf8(&printed.stdout).map_err(io::Error::other)?;
-        Ok(shown(Os::Macos, &self.label, exit.cast_unsigned(), listed).map_err(io::Error::other)?.status)
+        Ok(decode_status(Os::Macos, &self.label, exit.cast_unsigned(), listed).map_err(io::Error::other)?.status)
     }
 
     fn booted_out(&self) -> io::Result<()> { printed(Command::new("launchctl").args(["bootout", &self.job()])).map(drop) }

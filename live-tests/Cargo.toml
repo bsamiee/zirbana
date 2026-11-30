@@ -57,6 +57,7 @@ zirbana-planner.workspace = true
 zirbana-shares.workspace = true
 zirbana-ssh.workspace = true
 zirbana-state.workspace = true
+zirbana-supervisor.workspace = true
 zirbana-vendors.workspace = true
 zirbana-worker = { workspace = true, features = ["postgres"] }
 age.workspace = true

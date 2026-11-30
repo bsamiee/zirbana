@@ -14,7 +14,7 @@ use serde_json::json;
 use tempfile::TempDir;
 use zirbana_document::{Daemon, Name, Os, Scope};
 use zirbana_plan::{EngineHome, Keep, Own, kept};
-use zirbana_planner::supervisor::{Status, files, prefixed, shown, tend, timer};
+use zirbana_supervisor::{Status, decode_status, files, housekeeping, prefixed, timer};
 
 use crate::support::{awaited, daemon, succeeded};
 
@@ -94,7 +94,7 @@ fn listed(root: bool, label: &str) -> io::Result<Status> {
     let output = run(root, "launchctl", ["list", label])?;
     let exit = output.status.code().ok_or_else(|| io::Error::other(format!("`launchctl list {label}` ended by a signal")))?;
     let listed = str::from_utf8(&output.stdout).map_err(io::Error::other)?;
-    Ok(shown(Os::Macos, label, exit.cast_unsigned(), listed).map_err(io::Error::other)?.status)
+    Ok(decode_status(Os::Macos, label, exit.cast_unsigned(), listed).map_err(io::Error::other)?.status)
 }
 
 #[rstest]
@@ -134,7 +134,7 @@ fn the_timer_runs_its_copy_and_once_its_engine_folder_is_gone_removes_itself_at_
     const VERSION: &str = env!("CARGO_PKG_VERSION");
     let here = here()?;
     let home = here.own.path();
-    let (label, target) = (tend(EngineHome::User(home)), format!("{domain}/{}", here.uid));
+    let (label, target) = (housekeeping(EngineHome::User(home)), format!("{domain}/{}", here.uid));
     let rendered = timer(Os::Macos, EngineHome::User(home)).map_err(io::Error::other)?;
     let [(file, bytes)] = <[_; 1]>::try_from(rendered.into_iter().collect::<Vec<_>>()).map_err(|files| io::Error::other(format!("one property list, not {files:?}")))?;
     let (copy, said) = (kept(EngineHome::User(home), Own::Engine { version: VERSION }), home.join("said"));

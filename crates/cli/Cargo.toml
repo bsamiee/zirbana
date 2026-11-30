@@ -20,6 +20,7 @@ zirbana-plan.workspace = true
 zirbana-planner.workspace = true
 zirbana-shares.workspace = true
 zirbana-state.workspace = true
+zirbana-supervisor.workspace = true
 zirbana-vendors.workspace = true
 atomic-write-file.workspace = true
 cargo_metadata.workspace = true

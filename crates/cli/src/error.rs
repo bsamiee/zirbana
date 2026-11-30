@@ -13,11 +13,12 @@ use tokio_util::codec::LinesCodecError;
 use tracing_subscriber::filter::ParseError;
 use zirbana_docker::{DockerError, GROUP};
 use zirbana_document::{Category, Duration, Form, Generated, Kind, Label, Member, Name, Owner, Refusal, Signal, cloudflare, doppler, reserved};
-use zirbana_drivers::{Call, DriverError};
+use zirbana_drivers::DriverError;
 use zirbana_image::ImageError;
 use zirbana_planner::PlannerError;
 use zirbana_shares::SharesError;
 use zirbana_state::StateError;
+use zirbana_supervisor::SupervisorError;
 
 use crate::commands::emit::{Language, Output};
 use crate::resources::cargo::Unrooted;
@@ -163,6 +164,8 @@ pub(crate) enum EngineError {
     Docker(NEVec<DockerError>),
     #[error("{}", _0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]
     Image(NEVec<ImageError>),
+    #[error("{}", _0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]
+    Supervisor(NEVec<SupervisorError>),
     #[error("could not write a value as JSON")]
     Encode(#[from] serde_json::Error),
     #[error("could not place the file app `{app}` reads its resources through")]
@@ -251,6 +254,14 @@ impl From<NEVec<ImageError>> for EngineError {
     fn from(value: NEVec<ImageError>) -> Self { Self::Image(value) }
 }
 
+impl From<SupervisorError> for EngineError {
+    fn from(value: SupervisorError) -> Self { Self::Supervisor(value.into()) }
+}
+
+impl From<NEVec<SupervisorError>> for EngineError {
+    fn from(value: NEVec<SupervisorError>) -> Self { Self::Supervisor(value) }
+}
+
 impl From<SharesError> for EngineError {
     fn from(value: SharesError) -> Self { Self::Shares(value.into()) }
 }
@@ -262,7 +273,6 @@ impl From<NEVec<SharesError>> for EngineError {
 impl From<EngineError> for ExitCode {
     fn from(value: EngineError) -> Self {
         let plan = |error: &PlannerError| match error {
-            PlannerError::Status { supervisor: _, label: _, exit: _, output: _ } => Self::Protocol,
             PlannerError::Shares(source) => source.into(),
             PlannerError::Plan(
                 zirbana_plan::PlanError::Refused(_)
@@ -271,26 +281,15 @@ impl From<EngineError> for ExitCode {
                 | zirbana_plan::PlanError::Unlogged { instance: _, spelling: _ }
                 | zirbana_plan::PlanError::Unvalued { instance: _, category: _ }
                 | zirbana_plan::PlanError::Unhomed { queue: _ },
-            )
-            | PlannerError::Path { path: _ }
-            | PlannerError::Broken { value: _ } => Self::DataErr,
+            ) => Self::DataErr,
         };
         let driver = |error: &DriverError| match error {
-            DriverError::Modified { file: _, source: _ } | DriverError::Git(_) | DriverError::Request { call: Call::Probe { port: _ }, source: _ } => Self::DataErr,
-            DriverError::Missed { name: _, within: _, source: _ }
-            | DriverError::Exited { at: _, command: _, status: _, said: _ }
-            | DriverError::Signalled { at: _, command: _, signal: _ }
-            | DriverError::Answered { call: _, status: _, body: _ }
-            | DriverError::Stalled { call: _, within: _ } => Self::Unavailable,
-            DriverError::Undecoded { call: _, source: _ } | DriverError::Undigested { at: _, command: _, source: _ } => Self::Protocol,
-            DriverError::Path(_) => Self::Config,
-            DriverError::Request { call: Call::Command { command: _ } | Call::Stop { job: _ }, source: _ } => Self::Software,
-            DriverError::Connect { call: _, source } | DriverError::Unrun { command: _, source } | DriverError::Io(source) => source.kind().into(),
             DriverError::Plan(source) => plan(source),
             DriverError::Docker(source) => source.into(),
             DriverError::Image(source) => source.into(),
-            DriverError::Ssh(source) => source.into(),
+            DriverError::Supervisor(source) => source.into(),
             DriverError::Shares(source) => source.into(),
+            DriverError::Io(source) => source.kind().into(),
         };
         match value {
             EngineError::Io {
@@ -339,6 +338,7 @@ impl From<EngineError> for ExitCode {
             EngineError::Driver(errors) => driver(errors.first()),
             EngineError::Docker(errors) => errors.first().into(),
             EngineError::Image(errors) => errors.first().into(),
+            EngineError::Supervisor(errors) => errors.first().into(),
             EngineError::Shares(errors) => errors.first().into(),
             EngineError::Vendors(source) => Self::from(&source),
             EngineError::Plan(errors) => plan(errors.first()),

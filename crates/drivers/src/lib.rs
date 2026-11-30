@@ -35,8 +35,7 @@ fn opened(lock: &Path) -> io::Result<fs_err::File> {
 
 mod error;
 pub mod share;
-pub mod supervisor;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use error::{At, Call, DriverError};
+pub use error::DriverError;

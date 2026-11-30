@@ -12,11 +12,10 @@ use jiff::Timestamp;
 use rstest::rstest;
 use serde_json::{Value, json};
 use zirbana_document::{Daemon, Name, Os, Scope, Subject};
-use zirbana_drivers::supervisor::{self, On, changed, contents, digested, observed, placed, shown, tidied, timed};
 use zirbana_plan::{EngineHome, Keep, Own, kept};
-use zirbana_planner::plan::installed;
-use zirbana_planner::supervisor::{Act, Change, File, Status, files, planned, prefixed, tend, timer};
-use zirbana_planner::tend::{Trim, trimmed};
+use zirbana_supervisor::{
+    Act, Change, Endpoint, File, Status, Trim, changed, contents, digested, files, housekeeping, installed, observed, placed, planned, prefixed, read_status, tidied, timed, timer, trimmed,
+};
 
 use crate::support::endpoint::guested;
 use crate::support::{awaited, daemon, daemons, musl, settled, succeeded};
@@ -31,12 +30,12 @@ fn text(bytes: Vec<u8>) -> io::Result<String> { String::from_utf8(bytes).map(|te
 
 async fn applied(backend: &str, rows: &Value) -> io::Result<Vec<Change>> {
     let (named, environment, wanted) = (Name::try_new(backend).map_err(io::Error::other)?, Name::try_new("local").map_err(io::Error::other)?, daemons(Os::Linux, backend, rows)?);
-    let observation = observed(On::Here(Os::Linux), Path::new(HOME), &named, &environment, &wanted, NonZero::<usize>::MIN).await;
+    let observation = observed(Endpoint::Here(Os::Linux), Path::new(HOME), &named, &environment, &wanted, NonZero::<usize>::MIN).await;
     let observation = observation.map_err(|failed| io::Error::other(format!("{failed:?}")))?;
     let stages = planned(Os::Linux, &prefixed(&named, &environment), Path::new(HOME), &wanted, &observation, &Subject::Local);
     let plan = stages.map_err(|failed| io::Error::other(format!("{failed:?}")))?.into_iter().flatten().collect::<Vec<_>>();
     for change in &plan {
-        changed(On::Here(Os::Linux), Path::new(HOME), change).await.map_err(io::Error::other)?;
+        changed(Endpoint::Here(Os::Linux), Path::new(HOME), change).await.map_err(io::Error::other)?;
     }
     Ok(plan)
 }
@@ -66,8 +65,8 @@ fn reloaded(files: &BTreeMap<PathBuf, File>) -> Act { Act::Reload { files: files
 fn removed(files: &BTreeMap<PathBuf, File>) -> Act { Act::Remove { paths: files.keys().cloned().collect(), within: STOP } }
 
 async fn same(engine: &Path, copy: &Path) -> io::Result<bool> {
-    let held = digested(On::Here(Os::Linux), copy).await.map_err(io::Error::other)?;
-    Ok(digested(On::Here(Os::Linux), engine).await.map_err(io::Error::other)? == held)
+    let held = digested(Endpoint::Here(Os::Linux), copy).await.map_err(io::Error::other)?;
+    Ok(digested(Endpoint::Here(Os::Linux), engine).await.map_err(io::Error::other)? == held)
 }
 
 fn change(name: &str, scope: Scope, act: Act) -> Change { Change { name: name.to_owned(), scope, act, upload: None, ready: None } }
@@ -120,7 +119,7 @@ async fn inside_a_unit_is_loaded_left_reloaded_after_each_hand_edit_and_removed_
     assert_eq!(applied(&backend, &rows).await?, vec![change(&name, scope, Act::Unchanged)], "a second plan of the same document changes nothing");
 
     for (edit, script, of_unit) in EDITS {
-        let before = shown(On::Here(Os::Linux), scope, &name).await.map_err(io::Error::other)?.status;
+        let before = read_status(Endpoint::Here(Os::Linux), scope, &name).await.map_err(io::Error::other)?.status;
         by_hand(scope, script, if of_unit { &file } else { &environment }).await?;
         assert_eq!(applied(&backend, &rows).await?, vec![change(&name, scope, reloaded(&files))], "{edit} is seen and reloaded");
         let after = settled(Os::Linux, scope, &name, |status| matches!(status, Status::Running { pid: _ }) && *status != before).await?;
@@ -151,7 +150,7 @@ async fn inside_a_manual_unit_is_written_unloaded_reloaded_once_started_by_hand_
     let environment = files.keys().find(|path| path.extension().is_some_and(|extension| extension == "env")).cloned().ok_or(io::ErrorKind::NotFound)?;
 
     assert_eq!(applied(&backend, &rows).await?, vec![change(&name, scope, Act::Write(files.clone()))], "a manual daemon is written");
-    assert_eq!(shown(On::Here(Os::Linux), scope, &name).await.map_err(io::Error::other)?.status, Status::Unloaded, "and its unit is not loaded");
+    assert_eq!(read_status(Endpoint::Here(Os::Linux), scope, &name).await.map_err(io::Error::other)?.status, Status::Unloaded, "and its unit is not loaded");
     let states = [state(scope, "is-enabled", &service).await?, state(scope, "is-active", &service).await?];
     assert_eq!(states, ["static", "inactive"], "a manual unit holds no `[Install]` section, so no `enable` links it");
     assert_eq!(applied(&backend, &rows).await?, vec![change(&name, scope, Act::Unchanged)], "a second plan changes nothing");
@@ -190,7 +189,7 @@ async fn inside_a_running_unit_whose_files_a_person_removed_is_stopped_by_a_plan
     let paths = files.keys().map(|path| path.display().to_string()).collect::<Vec<_>>();
     succeeded(ran(scope == Scope::System, &[["rm", "-f"].as_slice(), &paths.iter().map(String::as_str).collect::<Vec<_>>()].concat()).await?)?;
     succeeded(ran(scope == Scope::System, &systemctl(scope, &["daemon-reload"])).await?)?;
-    assert_matches!(shown(On::Here(Os::Linux), scope, &name).await.map_err(io::Error::other)?.status, Status::Running { pid: _ }, "a unit whose files are gone runs on");
+    assert_matches!(read_status(Endpoint::Here(Os::Linux), scope, &name).await.map_err(io::Error::other)?.status, Status::Running { pid: _ }, "a unit whose files are gone runs on");
     assert_eq!(applied(&backend, &json!([])).await?, vec![removal(&name, scope, [])], "a listed unit no file holds is removed in its scope");
     assert_eq!(settled(Os::Linux, scope, &name, |status| *status == Status::Unloaded).await?, Status::Unloaded, "the removal unloads its job");
     assert_eq!(state(scope, "is-active", &format!("{name}.service")).await?, "inactive", "the removed unit runs nothing");
@@ -230,16 +229,16 @@ fn inside_a_unit_whose_scope_changes_leaves_its_old_manager_and_loads_under_the_
 #[test]
 #[ignore = "It loads units under the systemd of the computer that runs it, a container of `the_driver_carries_out_each_change_of_a_user_and_a_system_unit`"]
 fn inside_the_tend_timer_is_enabled_and_started_reloaded_and_disabled_never_its_service() -> io::Result<()> {
-    let (name, files) = (tend(EngineHome::User(Path::new(HOME))), timer(Os::Linux, EngineHome::User(Path::new(HOME))).map_err(io::Error::other)?);
+    let (name, files) = (housekeeping(EngineHome::User(Path::new(HOME))), timer(Os::Linux, EngineHome::User(Path::new(HOME))).map_err(io::Error::other)?);
     let (unit, service) = (format!("{name}.timer"), format!("{name}.service"));
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
         let states = async || io::Result::Ok([state(Scope::User, "is-enabled", &unit).await?, state(Scope::User, "is-active", &unit).await?, state(Scope::User, "is-active", &service).await?]);
         let listed = async || io::Result::Ok(text(succeeded(ran(false, &systemctl(Scope::User, &["list-timers", "--all", "--plain", "--no-legend", &unit])).await?)?.stdout)?.contains(&unit));
-        changed(On::Here(Os::Linux), Path::new(HOME), &change(&name, Scope::User, Act::Load(files.clone()))).await.map_err(io::Error::other)?;
+        changed(Endpoint::Here(Os::Linux), Path::new(HOME), &change(&name, Scope::User, Act::Load(files.clone()))).await.map_err(io::Error::other)?;
         assert_eq!((states().await?, listed().await?), (["enabled", "active", "inactive"].map(str::to_owned), true), "a load enables and starts the timer alone");
-        changed(On::Here(Os::Linux), Path::new(HOME), &change(&name, Scope::User, reloaded(&files))).await.map_err(io::Error::other)?;
+        changed(Endpoint::Here(Os::Linux), Path::new(HOME), &change(&name, Scope::User, reloaded(&files))).await.map_err(io::Error::other)?;
         assert_eq!((states().await?, listed().await?), (["enabled", "active", "inactive"].map(str::to_owned), true), "a reload restarts the timer alone");
-        changed(On::Here(Os::Linux), Path::new(HOME), &change(&name, Scope::User, removed(&files))).await.map_err(io::Error::other)?;
+        changed(Endpoint::Here(Os::Linux), Path::new(HOME), &change(&name, Scope::User, removed(&files))).await.map_err(io::Error::other)?;
         let exist = files.keys().map(fs_err::exists).collect::<io::Result<Vec<_>>>()?;
         assert_eq!((state(Scope::User, "is-active", &unit).await?, listed().await?, exist), ("inactive".to_owned(), false, vec![false, false]), "a removal disables and stops it");
         Ok(())
@@ -251,13 +250,13 @@ fn inside_the_tend_timer_is_enabled_and_started_reloaded_and_disabled_never_its_
 fn inside_the_tend_timer_runs_its_copy_and_once_its_engine_folder_is_gone_removes_itself_at_its_next_start() -> io::Result<()> {
     const VERSION: &str = env!("CARGO_PKG_VERSION");
     let home = Path::new(HOME);
-    let (name, files) = (tend(EngineHome::User(home)), timer(Os::Linux, EngineHome::User(home)).map_err(io::Error::other)?);
+    let (name, files) = (housekeeping(EngineHome::User(home)), timer(Os::Linux, EngineHome::User(home)).map_err(io::Error::other)?);
     let (unit, service, copy, said) = (format!("{name}.timer"), format!("{name}.service"), kept(EngineHome::User(home), Own::Engine { version: VERSION }), home.join("zirbana-trial-said"));
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
         fs_err::tokio::create_dir_all(copy.parent().ok_or(io::ErrorKind::NotFound)?).await?;
         fs_err::tokio::write(&copy, format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\n", said.display())).await?;
         fs_err::tokio::set_permissions(&copy, std::fs::Permissions::from_mode(0o755)).await?;
-        changed(On::Here(Os::Linux), home, &change(&name, Scope::User, Act::Load(files.clone()))).await.map_err(io::Error::other)?;
+        changed(Endpoint::Here(Os::Linux), home, &change(&name, Scope::User, Act::Load(files.clone()))).await.map_err(io::Error::other)?;
         succeeded(ran(false, &systemctl(Scope::User, &["start", &service])).await?)?;
         let printed = fs_err::tokio::read_to_string(&said).await?;
         fs_err::tokio::remove_dir_all(kept(EngineHome::User(home), Own::Folder)).await?;
@@ -288,26 +287,28 @@ fn inside_the_install_writes_the_copy_then_loads_the_timer_and_a_second_plan_cha
     let files = timer(Os::Linux, EngineHome::User(home)).map_err(io::Error::other)?;
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
         let install = async || {
-            let held = contents(On::Here(Os::Linux), files.keys().map(PathBuf::as_path)).await.map_err(io::Error::other)?;
+            let held = contents(Endpoint::Here(Os::Linux), files.keys().map(PathBuf::as_path)).await.map_err(io::Error::other)?;
             io::Result::Ok(installed(
                 EngineHome::User(home),
                 !same(&engine, &copy).await?,
                 files.clone(),
                 &held,
-                timed(On::Here(Os::Linux), Scope::User, &tend(EngineHome::User(home))).await.map_err(io::Error::other)?,
+                timed(Endpoint::Here(Os::Linux), Scope::User, &housekeeping(EngineHome::User(home))).await.map_err(io::Error::other)?,
             ))
         };
         let first = install().await?;
-        assert_eq!((first.differs, &first.timer), (true, &change(&tend(EngineHome::User(home)), Scope::User, Act::Load(files.clone()))), "a first plan writes the copy and loads the timer");
-        placed(On::Here(Os::Linux), Scope::User, &(copy.clone(), engine.clone())).await.map_err(io::Error::other)?;
-        changed(On::Here(Os::Linux), home, &first.timer).await.map_err(io::Error::other)?;
+        assert_eq!((first.differs, &first.timer), (true, &change(&housekeeping(EngineHome::User(home)), Scope::User, Act::Load(files.clone()))), "a first plan writes the copy and loads the timer");
+        placed(Endpoint::Here(Os::Linux), Scope::User, &(copy.clone(), engine.clone())).await.map_err(io::Error::other)?;
+        changed(Endpoint::Here(Os::Linux), home, &first.timer).await.map_err(io::Error::other)?;
         let mode = fs_err::tokio::metadata(&copy).await?.permissions().mode() & 0o777;
-        let states =
-            [state(Scope::User, "is-enabled", &format!("{}.timer", tend(EngineHome::User(home)))).await?, state(Scope::User, "is-active", &format!("{}.timer", tend(EngineHome::User(home)))).await?];
+        let states = [
+            state(Scope::User, "is-enabled", &format!("{}.timer", housekeeping(EngineHome::User(home)))).await?,
+            state(Scope::User, "is-active", &format!("{}.timer", housekeeping(EngineHome::User(home)))).await?,
+        ];
         assert_eq!((same(&engine, &copy).await?, mode, states), (true, 0o755, ["enabled", "active"].map(str::to_owned)), "the copy holds the engine, and its timer runs");
         let second = install().await?;
-        assert_eq!((second.differs, &second.timer), (false, &change(&tend(EngineHome::User(home)), Scope::User, Act::Unchanged)), "a second plan changes nothing");
-        changed(On::Here(Os::Linux), home, &change(&tend(EngineHome::User(home)), Scope::User, removed(&files))).await.map_err(io::Error::other)?;
+        assert_eq!((second.differs, &second.timer), (false, &change(&housekeeping(EngineHome::User(home)), Scope::User, Act::Unchanged)), "a second plan changes nothing");
+        changed(Endpoint::Here(Os::Linux), home, &change(&housekeeping(EngineHome::User(home)), Scope::User, removed(&files))).await.map_err(io::Error::other)?;
         fs_err::tokio::remove_dir_all(copy.parent().ok_or(io::ErrorKind::NotFound)?).await
     })
 }
@@ -331,7 +332,7 @@ fn inside_a_log_a_sweep_rotates_as_its_daemon_writes_keeps_each_line_once_in_ord
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        let trim = trimmed(Os::Linux, EngineHome::User(Path::new(HOME)), &supervisor::held(Os::Linux, EngineHome::User(Path::new(HOME))).await.map_err(io::Error::other)?, Timestamp::now());
+        let trim = trimmed(Os::Linux, EngineHome::User(Path::new(HOME)), &zirbana_supervisor::held(Os::Linux, EngineHome::User(Path::new(HOME))).await.map_err(io::Error::other)?, Timestamp::now());
         assert_eq!(trim, Trim { rotated: BTreeMap::from([(NAME.to_owned(), 4)]), ..Trim::default() }, "the unit's limit rotates its log past 1 KiB");
         tidied(EngineHome::User(Path::new(HOME)), trim, NonZero::<usize>::MIN).await.map_err(|failed| io::Error::other(format!("{failed:?}")))?;
         tokio::time::sleep(Duration::from_millis(500)).await;

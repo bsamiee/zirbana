@@ -9,8 +9,7 @@ use nonempty_collections::NEVec;
 use rstest::rstest;
 use zirbana_document::{DocumentError, Name, Os, Refusal, Scope, Subject};
 use zirbana_plan::{EngineHome, Resources, resolved};
-use zirbana_planner::PlannerError;
-use zirbana_planner::supervisor::{Act, Change, File, Observed, Shown, Status, files, planned, prefixed, timer};
+use zirbana_supervisor::{Act, Change, File, Observed, Shown, Status, SupervisorError, files, planned, prefixed, timer};
 
 use crate::document::decode;
 
@@ -27,11 +26,11 @@ enum Failure {
     #[error(transparent)]
     Refused(#[from] Refusal),
     #[error(transparent)]
-    Plan(#[from] PlannerError),
+    Plan(#[from] SupervisorError),
     #[error(transparent)]
     Text(#[from] Utf8Error),
     #[error("a case meant to plan fails, first {}", .0.first())]
-    Planned(NEVec<PlannerError>),
+    Planned(NEVec<SupervisorError>),
     #[error("{count} files rendered where one property list is wanted")]
     Rendered { count: usize },
 }
@@ -65,7 +64,7 @@ fn listed(rendered: &[Vec<u8>], snapshot: &str) -> Outcome {
 )]
 fn daemon_renders_one_property_list_of_every_field_it_states(#[case] row: &str, #[case] snapshot: &str) -> Outcome {
     let document = decode(&format!(r#"{{"schema":"<version>","backend":"tools","local":{{"daemons":[{row}]}}}}"#))?;
-    let Resources { containers: _, daemons, instances: _ } = resolved(&document, Os::Macos).map_err(|refusals| PlannerError::Plan(zirbana_plan::PlanError::Refused(refusals)))?;
+    let Resources { containers: _, daemons, instances: _ } = resolved(&document, Os::Macos).map_err(SupervisorError::Refused)?;
     let prefix = prefixed(&document.backend, &Name::try_new("local")?);
     let rendered = daemons.iter().map(|wanted| files(Os::Macos, &prefix, wanted, Path::new("/Users/dev"))).collect::<Result<Vec<_>, _>>()?;
     listed(&rendered.into_iter().flat_map(BTreeMap::into_values).map(|file| file.bytes).collect::<Vec<_>>(), snapshot)
@@ -92,7 +91,7 @@ fn bounded(held: BTreeMap<PathBuf, Vec<u8>>, wanted: &[zirbana_document::Daemon<
 #[case::absent("<key>Label</key><string>zirbana.tools.local.sync</string>", Duration::from_secs(11))]
 fn reload_waits_the_time_its_held_list_states_and_a_second_more(#[case] entries: &str, #[case] want: Duration) -> Outcome {
     let document = decode(r#"{"schema":"<version>","backend":"tools","local":{"daemons":[{"id":"daemon:sync","command":["/opt/sync/sync"]}]}}"#)?;
-    let Resources { containers: _, daemons, instances: _ } = resolved(&document, Os::Macos).map_err(|refusals| PlannerError::Plan(zirbana_plan::PlanError::Refused(refusals)))?;
+    let Resources { containers: _, daemons, instances: _ } = resolved(&document, Os::Macos).map_err(SupervisorError::Refused)?;
     let list = format!(r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>{entries}</dict></plist>"#);
     let held = BTreeMap::from([(PathBuf::from("/Users/dev/Library/LaunchAgents/zirbana.tools.local.sync.plist"), list.into_bytes())]);
     let acts = bounded(held, &daemons, &prefixed(&document.backend, &Name::try_new("local")?))?;
@@ -103,7 +102,7 @@ fn reload_waits_the_time_its_held_list_states_and_a_second_more(#[case] entries:
 #[test]
 fn removal_waits_the_stop_time_its_rendered_list_states_in_whole_seconds() -> Outcome {
     let document = decode(r#"{"schema":"<version>","backend":"tools","local":{"daemons":[{"id":"daemon:sync","command":["/opt/sync/sync"],"keep":{"stop":{"within":"1s 1us"}}}]}}"#)?;
-    let Resources { containers: _, daemons, instances: _ } = resolved(&document, Os::Macos).map_err(|refusals| PlannerError::Plan(zirbana_plan::PlanError::Refused(refusals)))?;
+    let Resources { containers: _, daemons, instances: _ } = resolved(&document, Os::Macos).map_err(SupervisorError::Refused)?;
     let prefix = prefixed(&document.backend, &Name::try_new("local")?);
     let rendered = daemons.iter().map(|wanted| files(Os::Macos, &prefix, wanted, Path::new("/Users/dev"))).collect::<Result<Vec<_>, _>>()?;
     let acts = bounded(rendered.into_iter().flatten().map(|(path, file)| (path, file.bytes)).collect(), &[], &prefix)?;
