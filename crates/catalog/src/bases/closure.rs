@@ -87,11 +87,11 @@ pub enum ClosureError {
     #[error("{} states `rollForward` {roll} with no SDK version", path.display())]
     Unversioned { path: PathBuf, roll: Roll },
     #[error("{} states Node {range}, which no image the catalog pins holds", path.display())]
-    Unpinned { path: PathBuf, range: Range },
+    Unpinned { path: PathBuf, range: Box<Range> },
     #[error("{} pins no pnpm release at `{field}`", path.display())]
     Unmanaged { path: PathBuf, field: Pinned },
     #[error("{} states pnpm {range}, which no version its lockfile records satisfies", path.display())]
-    Unrecorded { path: PathBuf, range: Range },
+    Unrecorded { path: PathBuf, range: Box<Range> },
     #[error("{} states SDK {version} under `rollForward` {roll}, which no SDK the catalog pins satisfies", path.display())]
     Unrolled { path: PathBuf, version: semver::Version, roll: Roll },
 }

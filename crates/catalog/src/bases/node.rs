@@ -202,7 +202,7 @@ pub(super) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Resul
                 range.satisfies(&Version::new(major, minor, patch, Vec::new(), Vec::new()))
             })
             .max_by_key(|image| tagged(image))
-            .ok_or(ClosureError::Unpinned { path: PathBuf::from(stating), range })?,
+            .ok_or(ClosureError::Unpinned { path: PathBuf::from(stating), range: Box::new(range) })?,
         None => newest,
     };
     let (path, declared, written) = pin.unwrap_or_else(|| (inside(&root, "package.json"), None, None));
@@ -221,7 +221,7 @@ pub(super) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Resul
         (Some((name, Some(version), OnFail::Warn | OnFail::Error | OnFail::Download)), _) if name == "pnpm" => {
             let range = Range::parse(&version).map_err(|SemverError| unmanaged(Pinned::DevEngines))?;
             let held = recorded.filter(|locked| range.satisfies(locked)).or_else(|| exact(&version));
-            held.ok_or_else(|| ClosureError::Unrecorded { path: PathBuf::from(&path), range })?
+            held.ok_or_else(|| ClosureError::Unrecorded { path: PathBuf::from(&path), range: Box::new(range) })?
         }
         (Some((_, _, _)), _) => return Err(unmanaged(Pinned::DevEngines)),
         (None, Some(written)) => written.strip_prefix("pnpm@").and_then(exact).ok_or_else(|| unmanaged(Pinned::PackageManager))?,

@@ -93,7 +93,7 @@ pub async fn built(docker: &Docker, app: &App<'_>) -> Result<Digest, DriverError
         snapshot.revision.map(|revision| (ANNOTATION_REVISION.to_owned(), revision.to_string())),
     );
     let attributes = arguments.map(|(key, value)| (format!("build-arg:{key}"), value)).chain(labels.map(|(key, value)| (format!("label:{key}"), value)));
-    solved(docker, text, bases.iter().copied(), builder, platform, attributes, name).await
+    Box::pin(solved(docker, text, bases.iter().copied(), builder, platform, attributes, name)).await
 }
 
 pub async fn solved(

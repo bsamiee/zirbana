@@ -239,10 +239,10 @@ One crate owns each concern, `None` where no crate enters:
 - `rusty-s3` — `signing::sign` presigns each IAM call of SeaweedFS with `content-md5` signed, which SeaweedFS checks after the signature
 - `rusty-s3` — R2 refuses a presigned bucket configuration call with 400 and serves CORS and lifecycle through Cloudflare's API
 - `rusty-s3` — SeaweedFS and RustFS take every call presigned, so no call of the engine signs a header
-- `age` — taken from `str4d/rage` at `eaa85530ba` until a release past 0.12.1, which doubles 41 crates and holds RUSTSEC-2026-0387
+- `age` — taken from `str4d/rage` at `11c93ccd83` until a release past 0.12.1, which doubles 41 crates and holds RUSTSEC-2026-0387
 - `gix` — its second `hashbrown` and `parking_lot` are `skip` rows of `deny.toml` until a release drops them
 - `shlex` — `bytes::try_join` round-trips every word but NUL through macOS `/bin/sh`, dash, and busybox ash, for the line `ZIRBANA_RERUN` hands `/bin/sh` under `sg docker`
-- `sqlx` — taken from `launchbadge/sqlx` at `c7f014b897`, which holds one `hashbrown` and builds on every target, until a release past 0.9.1
+- `sqlx` — taken from `transact-rs/sqlx` at `af2b683a30`, which holds one `hashbrown` and builds on every target, until a release past 0.9.1
 - `sqlx` — the worker's `tls-rustls-aws-lc-rs` takes its roots from `webpki-roots` under CDLA-Permissive-2.0, a URL's `sslmode` deciding
 - `redis` — `connection-manager` and `token-based-authentication` pull `backon`, which the bans refuse
 - `format('%I')` — `postgres-protocol` adds 3 crates, and `pg_escape` fails the bans on a second `rand`

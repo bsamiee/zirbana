@@ -10,7 +10,7 @@ unmaintained = "all" # cargo-deny 0.22 reads the workspace's own crates alone by
 unsound      = "all"
 yanked       = "deny"
 ignore       = [ # One row per advisory a crate the ledger names brings by its own graph alone, each leaving when its owner moves
-    { id = "RUSTSEC-2026-0374", reason = "basic-toml is unmaintained, read by i18n-config 0.4.8 inside the macros of age's messages at str4d/rage eaa85530ba, the one form of age that passes the bans" },
+    { id = "RUSTSEC-2026-0374", reason = "basic-toml is unmaintained, read by i18n-config 0.4.8 inside the macros of age's messages at str4d/rage 11c93ccd83, the one form of age that passes the bans" },
 ]
 
 # --- [BANS] -----------------------------------------------------------------------------
@@ -30,17 +30,18 @@ skip                          = [ # One row per older release a dependency's mac
     { crate = "hashbrown@0.16", reason = "clru 0.6.3, the newest, names it under gix-pack 0.78.0, beside the 0.17 of gix-hashtable" },
     { crate = "parking_lot@0.12", reason = "prodash 31.0.1, the newest, names it for `progress-tree`, which gix-hash and gix-odb turn on through gix-utils' `progress`, beside the 0.13 of gix" },
     { crate = "lock_api@0.4", reason = "parking_lot 0.12's, beside the 0.5 of parking_lot 0.13" },
+    { crate = "base64@0.23", reason = "age at str4d/rage main names it, beside the 0.22 of bollard 0.21.1, whose error converts the Docker transport's decode failure" },
     { crate = "strum@0.27", reason = "oci-spec 0.10.0, the newest, names it, beside the 0.28 the planner derives a share call's name with" },
     { crate = "strum_macros@0.27", reason = "strum 0.27's, beside the 0.28 of strum 0.28" },
     { crate = "darling@0.20", reason = "derive_builder 0.20.2, the newest, pins it for the builders of oci-spec 0.10.0, beside the 0.24 of serde_with's macros" },
     { crate = "darling_core@0.20", reason = "darling 0.20's, beside the 0.24 of darling 0.24" },
     { crate = "darling_macro@0.20", reason = "darling 0.20's, beside the 0.24 of darling 0.24" },
     { crate = "parking_lot_core@0.9", reason = "parking_lot 0.12's, beside the 0.10 of parking_lot 0.13" },
-    { crate = "thiserror@1", reason = "i18n-embed 0.16.0 and i18n-config 0.4.8 name it for age's messages at str4d/rage eaa85530ba, where release 0.12.1 doubles 41 crates and holds RUSTSEC-2026-0387" },
+    { crate = "thiserror@1", reason = "i18n-embed 0.16.0 and i18n-config 0.4.8 name it for age's messages at str4d/rage 11c93ccd83, where release 0.12.1 doubles 41 crates and holds RUSTSEC-2026-0387" },
     { crate = "thiserror-impl@1", reason = "thiserror 1's derive, beside the 2 of every crate of the workspace" },
     { crate = "jiff@0.2", reason = "cargo-util-schemas 0.15.0, the newest release, names it for Cargo's manifest schema, beside the 1 of the workspace; Cargo's own main holds jiff 1 for its next release" },
     { crate = "jiff-core@0.1", reason = "jiff 0.2's, beside the jiff-core of jiff 1" },
-    { crate = "toml@0.5", reason = "find-crate 0.6.3 reads it inside i18n-embed-fl's macro for age's messages at str4d/rage eaa85530ba, beside the 1 of the bases' manifests" },
+    { crate = "toml@0.5", reason = "find-crate 0.6.3 reads it inside i18n-embed-fl's macro for age's messages at str4d/rage 11c93ccd83, beside the 1 of the bases' manifests" },
 ]
 wildcards                     = "deny"
 allow-wildcard-paths          = true
@@ -99,7 +100,7 @@ private = { ignore = true }
 [sources]
 unknown-git      = "deny"
 allow-git        = [
-    "https://github.com/launchbadge/sqlx", # `sqlx` at the commit that holds one `hashbrown` and builds on every target, leaving with the first release past 0.9.1
-    "https://github.com/str4d/rage",       # `age` at `main`'s eaa85530ba on the workspace's `rand` and `sha2`, leaving with the first release past 0.12.1
+    "https://github.com/transact-rs/sqlx", # `sqlx` at the commit that holds one `hashbrown` and builds on every target, leaving with the first release past 0.9.1
+    "https://github.com/str4d/rage",       # `age` at `main`'s 11c93ccd83 on the workspace's `rand` and `sha2`, leaving with the first release past 0.12.1
 ]
 unknown-registry = "deny"

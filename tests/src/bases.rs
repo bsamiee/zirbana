@@ -687,7 +687,7 @@ fn cargo_closure_is_what_cargo_resolves_and_its_paths_with_their_stubs_load_alon
     node("./apps/portfolio"),
     stated(workspace(), &[("package.json", r#"{ "devEngines": { "packageManager": { "name": "pnpm", "version": "^13" } } }"#)]),
     ran,
-    |refused: &ClosureError| matches!(refused, ClosureError::Unrecorded { path, range } if path == Path::new("package.json") && Range::parse("^13").is_ok_and(|stated| *range == stated))
+    |refused: &ClosureError| matches!(refused, ClosureError::Unrecorded { path, range } if path == Path::new("package.json") && Range::parse("^13").is_ok_and(|stated| **range == stated))
 )]
 #[case::cargo_crate_its_lockfile_lists_not(
     crate_("./crates/legacy", None),
