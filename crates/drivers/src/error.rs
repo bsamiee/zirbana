@@ -249,9 +249,10 @@ fn classified(source: Error, unclassified: impl FnOnce(Error) -> DriverError) ->
             let refused = Error::DockerResponseServerError { status_code, message };
             DriverError::Allocated { port, source: refused }
         }
-        Error::IOError { err } => match err.downcast::<DriverError>() {
+        Error::IOError { err } => match err.downcast::<DriverError>().map_err(io::Error::downcast::<zirbana_ssh::SshError>) {
             Ok(carried) => carried,
-            Err(other) => unclassified(Error::IOError { err: other }),
+            Err(Ok(carried)) => DriverError::Ssh(carried),
+            Err(Err(other)) => unclassified(Error::IOError { err: other }),
         },
         unread => unclassified(unread),
     }
