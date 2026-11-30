@@ -45,7 +45,7 @@ enum Failed {
     #[error(transparent)]
     Case(#[from] cases::Failed),
     #[error(transparent)]
-    PositiveDuration(#[from] jiff::Error),
+    Time(#[from] jiff::Error),
     #[error(transparent)]
     Port(#[from] ParseIntError),
     #[error(transparent)]
