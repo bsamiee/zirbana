@@ -10,6 +10,7 @@ use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use oci_spec::distribution::Reference;
 use secrecy::{ExposeSecret as _, SecretString};
+use validated::Validated;
 use zirbana_docker::{
     Docker, DockerError, Gateway, Guest, Project, ProjectObservation, Steps, Wanted, accessed, endpoint, observe_daemon, observe_guest, observe_project, planned, project, running, wanted,
 };
@@ -23,7 +24,7 @@ use crate::apply::carried_guest;
 use crate::host::{Host, Run, locked, printed, processors, store};
 use crate::housekeeping::tended;
 use crate::report::{Local, Plan};
-use crate::{DeploymentError, Operation, Printed};
+use crate::{DeploymentError, DriverError, Operation, Printed};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -52,7 +53,7 @@ pub(crate) async fn local(document: &Document, host: &Host, bound: NonZero<usize
     let (install, lock, guest) = match mode {
         Mode::Plan => {
             let (install, guest) = tokio::join!(install(home, &supervised), needed(document, host, needs));
-            (install?, None, guest?)
+            Validated::from(install.map_err(DriverError::from)).map2(Validated::from(guest), |install, guest| (install, None, guest)).ok()?
         }
         Mode::Apply => {
             let install = install(home, &supervised).await?;
@@ -143,7 +144,7 @@ pub async fn plan(run: &mut Run, document: &Document, environment: &Target, json
     printed(Printed::Plan, text.as_bytes())
 }
 
-pub(crate) async fn needed(document: &Document, host: &Host, needs: bool) -> Result<Option<Guest>, DeploymentError> {
+pub(crate) async fn needed(document: &Document, host: &Host, needs: bool) -> Result<Option<Guest>, DriverError> {
     if matches!(SYSTEM, Os::Linux) {
         return Ok(None);
     }

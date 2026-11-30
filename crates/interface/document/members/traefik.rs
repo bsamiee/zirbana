@@ -15,6 +15,8 @@ pub const FRONTS: &str = "/etc/traefik/dynamic/fronts.toml";
 
 pub const BUCKETS: &str = "/etc/traefik/dynamic/buckets.toml";
 
+pub const USER: (u32, u32) = (0, 0);
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn services(_: &Name, _: ServiceMode, _: &BTreeMap<Generated, SecretString>) -> NEVec<Service> {

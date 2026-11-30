@@ -101,6 +101,8 @@ pub const MAX_IDENTIFIER_LENGTH: usize = 63;
 
 pub const LIMITS: &str = "/etc/pgbouncer/limits.ini";
 
+pub const USER: (u32, u32) = (999, 999);
+
 pub const POOLER: &str = "pgbouncer";
 
 pub(crate) const VOLUME: &str = "/var/lib/postgresql";
@@ -198,7 +200,7 @@ pub(crate) fn services(instance: &Name, serving: ServiceMode, secrets: &BTreeMap
         ServiceMode::Deployed => &[],
         ServiceMode::Fixture => &UNKEPT,
     };
-    let upload = |path, text: String| Upload { path, uid: 999, gid: 999, bytes: text.into_bytes().into() };
+    let upload = |path, text: String| Upload { path, uid: USER.0, gid: USER.1, bytes: text.into_bytes().into() };
     let ini = format!(
         "[databases]
 * = host={instance} port={port}

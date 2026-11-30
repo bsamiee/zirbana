@@ -7166,6 +7166,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "validated",
  "zirbana-codegen",
  "zirbana-docker",
  "zirbana-document",

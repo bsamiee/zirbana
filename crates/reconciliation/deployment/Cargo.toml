@@ -27,7 +27,7 @@ jsonrpsee-types.workspace = true
 nonempty-collections.workspace = true
 oci-spec.workspace = true
 rand = { workspace = true, features = ["sys_rng"] }
-rustix = { workspace = true, features = ["pty", "termios"] }
+rustix = { workspace = true, features = ["param", "pty", "termios"] }
 secrecy.workspace = true
 serde.workspace = true
 serde_jcs.workspace = true
@@ -40,6 +40,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
 tokio-util.workspace = true
 tracing.workspace = true
+validated.workspace = true
 zirbana-codegen.workspace = true
 zirbana-docker.workspace = true
 zirbana-document.workspace = true

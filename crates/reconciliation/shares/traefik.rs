@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use itertools::Itertools as _;
 use serde::Serialize;
-use zirbana_document::traefik::FRONTS;
+use zirbana_document::traefik::{FRONTS, USER};
 use zirbana_document::{Name, Upload};
 use zirbana_plan::Front;
 
@@ -89,5 +89,5 @@ pub fn fronted<'front>(fronts: impl IntoIterator<Item = &'front Front<'front>>) 
     let (flags, routers, middlewares, services): (Vec<_>, Vec<_>, _, _) = parts.multiunzip();
     let http = Http { routers: routers.into_iter().flatten().collect(), middlewares, services };
     let written = toml::to_string(&Configuration { http: Some(http) })?;
-    Ok((flags.into_iter().flatten().collect(), Upload { path: FRONTS, uid: 0, gid: 0, bytes: written.into_bytes().into() }))
+    Ok((flags.into_iter().flatten().collect(), Upload { path: FRONTS, uid: USER.0, gid: USER.1, bytes: written.into_bytes().into() }))
 }

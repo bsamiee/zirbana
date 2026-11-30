@@ -37,7 +37,7 @@ use crate::{DeploymentError, Operation};
 pub async fn exec(run: &mut Run, document: &Document, app: &Name, command: &[OsString], host: &Host) -> Result<process::ExitCode, DeploymentError> {
     async fn relayed<W>(from: &Receiver, mut to: W, exited: &CancellationToken) -> Result<io::Result<()>, DeploymentError>
     where W: AsyncWrite + Unpin {
-        let mut buffer = Vec::with_capacity(8192);
+        let mut buffer = Vec::with_capacity(rustix::param::page_size());
         let mut written: io::Result<()> = Ok(());
         loop {
             let (ended, read) = tokio::select! {
