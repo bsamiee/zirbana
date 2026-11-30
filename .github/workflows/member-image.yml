@@ -27,6 +27,7 @@ jobs:
         timeout-minutes: 30
         permissions:
             contents: read
+            id-token: write # exchanges the job's OIDC token for ECR Public's pull credential
             packages: read # reads the published index from GHCR
         outputs:
             base: ${{ steps.pin.outputs.base }}
@@ -51,6 +52,15 @@ jobs:
                   registry: docker.io
                   username: ${{ vars.DOCKERHUB_USERNAME }}
                   password: ${{ secrets.DOCKERHUB_TOKEN }}
+            - &aws
+              uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+              with:
+                  role-to-assume: ${{ vars.AWS_ECR_PUBLIC_ROLE_ARN }}
+                  aws-region: us-east-1
+            - &ecr
+              uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
+              with:
+                  registry-type: public
             - &toolchain
               run: rustup toolchain install
             - &regctl
@@ -85,6 +95,7 @@ jobs:
         timeout-minutes: 60
         permissions:
             contents: read
+            id-token: write # exchanges the job's OIDC token for ECR Public's pull credential
             packages: write # pushes to GHCR
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -97,6 +108,8 @@ jobs:
                   driver-opts: image=moby/buildkit:v0.29.0@sha256:0039c1d47e8748b5afea56f4e85f14febaf34452bd99d9552d2daa82262b5cc5 # The BuildKit the runner's Docker 29.4.2 embeds, whose solve the live test compares
             - *ghcr
             - *hub
+            - *aws
+            - *ecr
             - id: build
               uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
               with:
@@ -156,6 +169,7 @@ jobs:
         timeout-minutes: 30
         permissions:
             contents: read
+            id-token: write # exchanges the job's OIDC token for ECR Public's pull credential
             packages: read # reads the index from GHCR
         outputs:
             changed: ${{ steps.bump.outputs.changed }}
@@ -163,6 +177,8 @@ jobs:
             - *checkout
             - *ghcr
             - *hub
+            - *aws
+            - *ecr
             - *toolchain
             - *regctl
             - id: bump
@@ -179,7 +195,7 @@ jobs:
 
     verify:
         name: Verify ${{ matrix.arch }}
-        needs: bump
+        needs: [pin, bump]
         if: ${{ needs.bump.outputs.changed == 'true' }}
         strategy:
             fail-fast: false
@@ -193,6 +209,7 @@ jobs:
         timeout-minutes: 90
         permissions:
             contents: read
+            id-token: write # exchanges the job's OIDC token for ECR Public's pull credential
         steps:
             - *checkout
             - &pins
@@ -205,6 +222,13 @@ jobs:
                   jq '.features["containerd-snapshotter"] = true' <<< "${config}" | sudo tee /etc/docker/daemon.json > /dev/null
                   sudo systemctl restart docker
                   docker info --format '{{json .DriverStatus}}' | jq --exit-status 'any(.[]; . == ["driver-type", "io.containerd.snapshotter.v1"])'
+            - *aws
+            - *ecr
+            - run: |- # The engine's solve takes each base the daemon holds and pulls a missing one with no credential, so the bases enter through the login's Docker config
+                  for image in "${BASE}" "${TOOLCHAIN}"; do docker pull --quiet "${image}"; done
+              env:
+                  BASE: ${{ needs.pin.outputs.base }}
+                  TOOLCHAIN: ${{ needs.pin.outputs.toolchain }}
             - *toolchain
             - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
               with:
