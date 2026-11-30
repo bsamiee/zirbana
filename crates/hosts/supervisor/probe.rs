@@ -78,6 +78,7 @@ pub async fn answered(on: Endpoint<'_>, scope: Scope, name: &str, ready: &Ready<
     };
     let started = Instant::now();
     let ends = started + within;
+    let mut finished = None;
     loop {
         let trying = Instant::now();
         let attempt = async || match probe {
@@ -85,13 +86,17 @@ pub async fn answered(on: Endpoint<'_>, scope: Scope, name: &str, ready: &Ready<
             Probe::Http(Http { port, path }) => reached(on, *port, Some(path)).await,
             Probe::Exec(exec) => succeeded(on, ran(on, checking().args(exec.iter()), &[]).await?).map(drop),
         };
-        let tried = time::timeout_at(ends, attempt()).await.map_err(|Elapsed { .. }| SupervisorError::Stalled { call: call.clone(), within }).flatten();
-        let Err(last) = tried else { return Ok(()) };
+        let last = match time::timeout_at(ends, attempt()).await {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(failed)) => failed,
+            Err(Elapsed { .. }) => finished.take().unwrap_or_else(|| SupervisorError::Stalled { call: call.clone(), within }),
+        };
         let now = Instant::now();
         let next = (now + started.elapsed()).min(ends - now.duration_since(trying));
         if next <= now {
             return Err(SupervisorError::Missed { name: name.to_owned(), within, source: Box::new(last) });
         }
+        finished = Some(last);
         time::sleep_until(next).await;
     }
 }
