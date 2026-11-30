@@ -52,6 +52,12 @@ enum Failed {
 
 const PASSWORD: &str = "zirbana-trial";
 
+#[derive(serde::Deserialize)]
+struct Numbered {
+    #[serde(rename = "n")]
+    number: i64,
+}
+
 struct Served {
     docker: Docker,
     name: String,
@@ -162,11 +168,6 @@ fn code<T>(outcome: Result<T, sqlx::Error>) -> Result<Option<String>, sqlx::Erro
 
 async fn count(pool: &PgPool, statement: &'static str) -> Result<i64, sqlx::Error> { sqlx::query_scalar::<_, i64>(statement).fetch_one(pool).await }
 
-async fn counted(pool: &PgPool, statement: &'static str, least: i64) -> Result<(), sqlx::Error> {
-    while count(pool, statement).await? < least {}
-    Ok(())
-}
-
 async fn leased(pool: &PgPool, queue: &str, lease: &str) -> Result<(String, String), sqlx::Error> {
     let leasing = sqlx::query_as::<_, (String, String)>("SELECT id, delivery FROM zirbana.lease($1, 5, 1, $2::interval, NULL)").bind(queue).bind(lease);
     leasing.fetch_one(pool).await
@@ -203,8 +204,10 @@ async fn blocked(pool: &PgPool, statement: &str) -> Result<bool, sqlx::Error> {
     Ok(true)
 }
 
-const WEEK: PositiveDuration = PositiveDuration::new(Duration::from_hours(168)).unwrap();
-const UPLOADS: Home<'static> = Home { name: "uploads", channel: Channel::Queue, retention: WEEK, senders: &[] };
+const UPLOADS: Home<'static> = {
+    const WEEK: PositiveDuration = PositiveDuration::new(Duration::from_hours(168)).unwrap();
+    Home { name: "uploads", channel: Channel::Queue, retention: WEEK, senders: &[] }
+};
 const TRANSCODED: Home<'static> = Home { name: "transcoded", ..UPLOADS };
 const ACTIVITY: Home<'static> = Home { name: "activity", channel: Channel::Stream, ..UPLOADS };
 const NONE: Poll = Poll { slots: 0 };
@@ -770,7 +773,7 @@ async fn a_completion_short_of_its_journal_and_a_wait_with_no_timeout_are_refuse
         let key = sqlx::query_scalar::<_, String>("SELECT zirbana.key($1::uuid, 'post')::text").bind(&run).fetch_one(pool).await?;
         let core = match zirbana_worker::journal(pool, &decoded(&format!(r#"{{"key":{{"id":"{run}","name":"post"}}}}"#))?).await? {
             zirbana_worker::Reply::Key(text) => Some(text),
-            _ => None,
+            zirbana_worker::Reply::Step { result: _ } | zirbana_worker::Reply::Sleep(_) | zirbana_worker::Reply::Wait(_) | zirbana_worker::Reply::Emit(_) => None,
         };
         Ok((short, unbounded, Some(key) == core))
     })
@@ -864,7 +867,7 @@ async fn sender_role_sends_and_emits_to_the_queue_admitting_it_and_to_no_other()
         .await?;
         let sender = server.pool("sender", "sending").await?;
         let sends = Sender::new(&format!("postgres://sender:{PASSWORD}@127.0.0.1:{}/sending?sslmode=disable", server.port))?;
-        let pooled = sends.send("uploads", decoded(r#"{"payload":{"n":1}}"#)?).await.err().map(|failure| failure.to_string());
+        sends.send("uploads", decoded(r#"{"payload":{"n":1}}"#)?).await?;
         let emitted = code(sqlx::query("SELECT zirbana.emit('uploads', 'approved:1', '{}')").execute(&sender).await)?;
         let private = code(sqlx::query("SELECT zirbana.send('private', '{}')").execute(&sender).await)?;
         let elsewhere = code(sqlx::query("SELECT zirbana.send('transcoded', '{}')").execute(&sender).await)?;
@@ -872,11 +875,11 @@ async fn sender_role_sends_and_emits_to_the_queue_admitting_it_and_to_no_other()
         let read = code(sqlx::query("SELECT count(*) FROM zirbana.job").execute(&sender).await)?;
         let held =
             sqlx::query_as::<_, (i64, i64, i64)>("SELECT (SELECT count(*) FROM zirbana.job), (SELECT count(*) FROM zirbana.outbox), (SELECT count(*) FROM zirbana.event)").fetch_one(&owner).await?;
-        Ok(((pooled, emitted, held, read), (private, elsewhere, raised)))
+        Ok(((emitted, held, read), (private, elsewhere, raised)))
     })
     .await?;
     let refused = Some("42501".to_owned());
-    assert_eq!(sent.0, (None, None, (1, 0, 1), refused.clone()), "a role the row of `uploads` admits sends and emits there, reading no table");
+    assert_eq!(sent.0, (None, (1, 0, 1), refused.clone()), "a role the row of `uploads` admits sends and emits there, reading no table");
     assert_eq!(sent.1, (refused.clone(), refused.clone(), refused), "no other queue takes its send or its emission");
     Ok(())
 }
@@ -975,7 +978,7 @@ async fn schedule_copies_enqueue_each_slot_once_and_a_queue_homed_elsewhere_is_r
         let payload = work(&first).await?.payload.get().to_owned();
         let held = count(pool, "SELECT count(*) FROM zirbana.job").await?;
         let refused = worker(opened(url, "transcoded", "")?)?.poll(ONE).await.err().and_then(|failure| failure.code());
-        Ok(((payload == format!("\"{due}\""), again, held), refused))
+        Ok(((decoded::<jiff::Timestamp>(&payload)? == due, again, held), refused))
     })
     .await?;
     assert_eq!(
@@ -1005,9 +1008,8 @@ async fn streamed<T>(case: &str, run: impl AsyncFnOnce(&PgPool, &Served, (Option
     .await
 }
 
-const HAND: &str = "SELECT position, delivery::text, attempt FROM zirbana.hand('activity', 'api/feed', $1::uuid, $2, $3::uuid, $4, '1 min', $5)";
-
 async fn hand<'pool>(reader: impl sqlx::PgExecutor<'pool>, token: &str, done: Option<(i64, &str)>, from: Option<i64>, size: i32) -> Result<Vec<(i64, String, i32)>, sqlx::Error> {
+    const HAND: &str = "SELECT position, delivery::text, attempt FROM zirbana.hand('activity', 'api/feed', $1::uuid, $2, $3::uuid, $4, '1 min', $5)";
     let (want, delivery) = done.unzip();
     sqlx::query_as::<_, (i64, String, i32)>(HAND).bind(token).bind(want).bind(delivery).bind(from).bind(size).fetch_all(reader).await
 }
@@ -1112,7 +1114,7 @@ async fn partition_detaches_while_a_group_reads_it_refusing_no_read_and_dropping
         let (unread, read_on) = tokio::join!(trimmed, reading_on);
         let ((waited, beside, second), unread) = (read_on?, unread?);
         let kept = sqlx::query_scalar::<_, i64>("SELECT position FROM zirbana.log ORDER BY position").fetch_all(events).await?;
-        let positions = first.iter().chain(&second).map(|(position, _, _)| *position).collect::<Vec<_>>();
+        let positions = iter::chain(&first, &second).map(|(position, _, _)| *position).collect::<Vec<_>>();
         Ok((positions, (waited, beside > 0), (unread, kept)))
     })
     .await?;
@@ -1132,7 +1134,7 @@ async fn stream_worker_hands_its_group_the_log_in_order_one_entry_at_a_time() ->
         let mut payloads = Vec::new();
         for _ in 0..3 {
             let entry = work(&reader).await?;
-            payloads.push(decoded::<serde_json::Value>(entry.payload.get())?.get("n").and_then(serde_json::Value::as_i64));
+            payloads.push(decoded::<Numbered>(entry.payload.get())?.number);
             completed(&reader, &entry, Outcome::Completed).await?;
         }
         reader.shutdown(Stop::default());
@@ -1141,12 +1143,16 @@ async fn stream_worker_hands_its_group_the_log_in_order_one_entry_at_a_time() ->
         Ok((payloads, matches!(ended, Answer::Shutdown), kept))
     })
     .await?;
-    assert_eq!(handed, (vec![Some(1), Some(2), Some(3)], true, (3, true)), "the group's first three entries in log order, kept and released by its shutdown");
+    assert_eq!(handed, (vec![1, 2, 3], true, (3, true)), "the group's first three entries in log order, kept and released by its shutdown");
     Ok(())
 }
 
 #[tokio::test]
 async fn stream_worker_reads_its_next_entry_while_its_handler_works() -> Result<(), Failed> {
+    async fn counted(pool: &PgPool, statement: &'static str, least: i64) -> Result<(), sqlx::Error> {
+        while count(pool, statement).await? < least {}
+        Ok(())
+    }
     let (ahead, next) = streamed("stream-ahead", async |events, server, _| {
         let url = server.url("events", "sslmode=disable");
         let reader = worker(decoded(&format!(r#"{{"source":{{"stream":{{"store":"postgres","url":"{url}","name":"activity","app":"api","worker":"feed"}}}}}}"#))?)?;
@@ -1159,11 +1165,11 @@ async fn stream_worker_reads_its_next_entry_while_its_handler_works() -> Result<
             Ok::<_, Failed>(true)
         };
         let (next, ahead) = tokio::join!(work(&reader), reading);
-        let next = decoded::<serde_json::Value>(next?.payload.get())?.get("n").and_then(serde_json::Value::as_i64);
+        let next = decoded::<Numbered>(next?.payload.get())?.number;
         Ok((ahead?, next))
     })
     .await?;
-    assert_eq!((ahead, next), (true, Some(2)), "the group's second entry read while its first is handled, and handed once the first completed");
+    assert_eq!((ahead, next), (true, 2), "the group's second entry read while its first is handled, and handed once the first completed");
     Ok(())
 }
 

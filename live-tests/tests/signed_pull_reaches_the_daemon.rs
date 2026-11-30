@@ -6,6 +6,7 @@ use std::io;
 use bollard::errors::Error;
 use bollard::query_parameters::RemoveImageOptions;
 use nonempty_collections::{NEVec, nev};
+use oci_spec::OciSpecError;
 use oci_spec::distribution::{ParseError, Reference};
 use oci_spec::image::Digest;
 use zirbana_docker::{Docker, DockerError, reached};
@@ -28,6 +29,8 @@ enum Unpulled {
     Config(#[from] AuthConfigError),
     #[error(transparent)]
     Reference(#[from] ParseError),
+    #[error(transparent)]
+    Digest(#[from] OciSpecError),
     #[error("the image could not be read or brought: {0:?}")]
     Images(NEVec<ImageError>),
     #[error("the registry answered `{REFERENCE}` with {answered:?}, where a read its host signs was wanted")]
@@ -69,8 +72,10 @@ async fn a_signed_route_brings_a_private_image_at_its_digest() -> Result<(), Unp
     acquire(&docker, &Image { name: REFERENCE.to_owned(), digest: digest.clone(), routes: nev![route] }).await.map_err(Unpulled::Images)?;
     let held = docker.inspect_image(REFERENCE).await?;
     unpulled().await?;
-    let named = format!("{repository}@{digest}");
-    assert!(held.repo_digests.iter().flatten().any(|stated| *stated == named), "Docker holds `{REFERENCE}` at `{named}`, the digest its host's signed read answered, among {:?}", held.repo_digests);
+    let stated = held.repo_digests.iter().flatten().map(|written| written.parse::<Reference>()).collect::<Result<Vec<_>, _>>()?;
+    let ours = stated.iter().filter(|reference| format!("{}/{}", reference.registry(), reference.repository()) == repository);
+    let digests = ours.filter_map(Reference::digest).map(str::parse::<Digest>).collect::<Result<Vec<_>, _>>()?;
+    assert!(digests.contains(&digest), "Docker holds `{REFERENCE}` at {digest}, the digest its host's signed read answered, among {:?}", held.repo_digests);
     Ok(())
 }
 

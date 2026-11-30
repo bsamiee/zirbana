@@ -18,6 +18,13 @@ use crate::support::local_docker;
 
 type Failure = Box<dyn core::error::Error>;
 
+#[derive(Debug, Clone, Copy, strum::Display)]
+#[strum(serialize_all = "lowercase")]
+pub(crate) enum Stage {
+    Evaluation,
+    Snapshot,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Trial {
     #[error(transparent)]
@@ -28,16 +35,14 @@ pub(crate) enum Trial {
     Engine(#[from] DockerError),
     #[error(transparent)]
     Build(#[from] ImageError),
-    #[error("the evaluation failed: {0:?}")]
-    Evaluated(NEVec<ImageError>),
-    #[error("the snapshot failed: {0:?}")]
-    Snapshot(NEVec<ImageError>),
+    #[error("the {stage} failed: {failures:?}")]
+    Failed { stage: Stage, failures: NEVec<ImageError> },
     #[error(transparent)]
     Listed(#[from] serde_path_to_error::Error<serde_json::Error>),
 }
 
 impl From<NEVec<ImageError>> for Trial {
-    fn from(value: NEVec<ImageError>) -> Self { Self::Snapshot(value) }
+    fn from(value: NEVec<ImageError>) -> Self { Self::Failed { stage: Stage::Snapshot, failures: value } }
 }
 
 pub(crate) const NODE: &[&str] = &[
@@ -82,7 +87,10 @@ async fn fixture(case: &str, files: &[&str]) -> Result<BTreeMap<String, Vec<u8>>
 
 pub(crate) async fn read(docker: &Docker, base: &Base, snapshot: &BTreeMap<String, Vec<u8>>) -> Result<Closure, Trial> {
     let home = TempDir::new()?;
-    read_closure(base, snapshot, async |evaluation: Evaluation<'_>| evaluate(docker, EngineHome::User(home.path()), evaluation).await.map_err(Trial::Evaluated)).await
+    read_closure(base, snapshot, async |evaluation: Evaluation<'_>| {
+        evaluate(docker, EngineHome::User(home.path()), evaluation).await.map_err(|failures| Trial::Failed { stage: Stage::Evaluation, failures })
+    })
+    .await
 }
 
 pub(crate) async fn ran(command: &mut Command) -> Result<String, Trial> {
@@ -201,7 +209,7 @@ async fn pnpm_closure_equals_what_pnpm_lists_of_the_apps_dependencies() -> Resul
     let files = snapshot.iter().map(|(path, bytes)| (path.as_str(), bytes.as_slice())).collect();
     let script = "npm install --global pnpm@12.23.0 >/dev/null 2>&1 && pnpm --filter '{./apps/portfolio}...' list --json --depth -1";
     let listing = Evaluation { image: read.images.build, files, workdir: "/repo".to_owned(), command: ["sh", "-c", script].map(str::to_owned).to_vec() };
-    let printed = evaluate(&docker, EngineHome::User(home.path()), listing).await.map_err(Trial::Evaluated)?;
+    let printed = evaluate(&docker, EngineHome::User(home.path()), listing).await.map_err(|failures| Trial::Failed { stage: Stage::Evaluation, failures })?;
     let projects = serde_path_to_error::deserialize::<_, Vec<Project>>(&mut serde_json::Deserializer::from_slice(&printed))?;
     let listed = projects.into_iter().map(|Project { path }| path.trim_start_matches("/repo/").to_owned()).collect::<BTreeSet<_>>();
     assert_eq!(read.sources, listed, "pnpm's `{{./apps/portfolio}}...` lists the closure's sources");
@@ -217,8 +225,8 @@ async fn an_evaluation_runs_once_and_later_ones_read_the_reading_kept_under_its_
         workdir: "/repo".to_owned(),
         command: ["sh", "-c", "cat seed && od -An -N16 -tx1 /dev/urandom"].map(str::to_owned).to_vec(),
     };
-    let first = evaluate(&docker, EngineHome::User(home.path()), drawn()).await.map_err(Trial::Evaluated)?;
-    let again = evaluate(&docker, EngineHome::User(home.path()), drawn()).await.map_err(Trial::Evaluated)?;
+    let first = evaluate(&docker, EngineHome::User(home.path()), drawn()).await.map_err(|failures| Trial::Failed { stage: Stage::Evaluation, failures })?;
+    let again = evaluate(&docker, EngineHome::User(home.path()), drawn()).await.map_err(|failures| Trial::Failed { stage: Stage::Evaluation, failures })?;
     let held = fs_err::tokio::read(kept(EngineHome::User(home.path()), Own::Reading { key: &drawn().key() })).await?;
     assert!(first.starts_with(b"uploaded "), "the command ran in `/repo`, where the evaluation's file was uploaded: {}", String::from_utf8_lossy(&first));
     assert_eq!((again, held), (first.clone(), first), "16 random bytes drawn once: the second evaluation and `readings/<key>` hold the first one's output");

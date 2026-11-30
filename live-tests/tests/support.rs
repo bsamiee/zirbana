@@ -19,11 +19,11 @@ use tokio::process::Command;
 use tokio::task::JoinSet;
 use tokio::time;
 use zirbana_docker::{Docker, Project, endpoint, labels, local, reached};
-use zirbana_document::{Daemon, Os, Scope, decoded};
+use zirbana_document::{Daemon, Os, SYSTEM, Scope, decoded};
 use zirbana_plan::{EngineHome, Keep, Resources, resolved};
 use zirbana_supervisor::{Endpoint, Status, read_status};
 
-use self::endpoint::{SYSTEM, guested};
+use self::endpoint::guested;
 
 pub(crate) mod endpoint;
 

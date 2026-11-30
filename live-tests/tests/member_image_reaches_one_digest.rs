@@ -19,11 +19,11 @@ use tokio::net::TcpStream;
 use tokio::process::Command;
 use tokio::time::{self, Instant};
 use zirbana_docker::{Daemon, Docker, Gateway, Project, Store, endpoint, labels, local, network, observe_daemon};
-use zirbana_document::{Digests, ImageBuild, Member, Pin, pin};
+use zirbana_document::{Digests, ImageBuild, Member, Pin, SYSTEM, pin};
 use zirbana_image::{Image, ImageError, ImageSource, acquire, solve};
 use zirbana_plan::EngineHome;
 
-use crate::endpoint::{SYSTEM, guested};
+use crate::endpoint::guested;
 
 #[path = "support/endpoint.rs"]
 mod endpoint;

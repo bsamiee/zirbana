@@ -147,10 +147,10 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<
         Err(failures) if failures.len() > NonZero::<usize>::MIN => return Err(Ungated::Several(failures)),
         Err(failures) => failures.into_nonempty_iter().next().0,
     };
-    match failure {
-        DockerError::Unready { name: _, reason: Unready::Failed { command: _, status, said: _ } } => Ok((Gate::Failed(status), left)),
-        DockerError::Unready { name: _, reason } => Ok((Gate::Unready(reason), left)),
-        unready => Err(unready.into()),
+    let DockerError::Unready { name: _, reason } = failure else { return Err(failure.into()) };
+    match reason {
+        Unready::Failed { command: _, status, said: _ } => Ok((Gate::Failed(status), left)),
+        reason @ (Unready::Exited | Unready::Unprobed | Unready::Unforwarded) => Ok((Gate::Unready(reason), left)),
     }
 }
 

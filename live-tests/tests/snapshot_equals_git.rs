@@ -9,7 +9,6 @@ use std::process::Stdio;
 
 use fs_err::tokio::symlink;
 use futures::future::Either;
-use nonempty_collections::NEVec;
 use rstest::rstest;
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt as _;
@@ -481,8 +480,11 @@ async fn a_path_no_builder_can_take_is_refused_by_name(#[case] changed: impl Asy
     changed(&folder).await?;
     let taken = snapshot(home.path(), &folder, vec!["apps".to_owned()]).await;
     assert_matches!(
-        taken.as_ref().map_err(NEVec::split_first),
-        Err((ImageError::Unsnapped { refused }, [])) if refused.iter().map(|(path, refusal)| (path.to_string(), *refusal)).eq([(named.to_owned(), reason)]),
+        &taken,
+        Err(failures) if matches!(
+            failures.split_first(),
+            (ImageError::Unsnapped { refused }, []) if refused.iter().map(|(path, refusal)| (path.to_string(), *refusal)).eq([(named.to_owned(), reason)])
+        ),
         "`{named}` alone is refused, as {reason:?}"
     );
     Ok(())
@@ -500,8 +502,8 @@ async fn a_submodule_remote_no_connection_reaches_fails_the_snapshot_with_the_co
     submodule_from(&folder, Some(&url)).await?;
     let taken = snapshot(home.path(), &folder, vec!["apps".to_owned()]).await;
     assert_matches!(
-        taken.as_ref().map_err(NEVec::split_first),
-        Err((ImageError::Exited { at: At::Here, command, status: _, said: _ }, [])) if command.ends_with(&format!(r#""ls-remote" "{url}" "HEAD""#)),
+        &taken,
+        Err(failures) if matches!(failures.split_first(), (ImageError::Exited { at: At::Here, command, status: _, said: _ }, []) if command.ends_with(&format!(r#""ls-remote" "{url}" "HEAD""#))),
         "a remote whose port refuses the connection fails the snapshot with `git ls-remote {url} HEAD` and what Git said, never a refusal that blames the remote"
     );
     Ok(())

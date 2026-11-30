@@ -20,16 +20,11 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::time::{self, Instant};
 use zirbana_docker::{DockerError, Label, endpoint, reached, removed};
-use zirbana_document::Os;
+use zirbana_document::SYSTEM;
 use zirbana_plan::EngineHome;
 
 use crate::support::endpoint::guested;
 use crate::support::{built, home};
-
-const SYSTEM: Os = cfg_select! {
-    target_os = "macos" => Os::Macos,
-    _ => Os::Linux,
-};
 
 #[derive(Debug, thiserror::Error)]
 enum Untried {

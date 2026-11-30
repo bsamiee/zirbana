@@ -99,11 +99,6 @@ fn state(backend: &Name) -> Result<Own, Untried> {
     Ok(own(&variable("R2_ENDPOINT")?, zirbana_state::bucket(backend), cloudflare::REGION, &variable("R2_ACCESS_KEY_ID")?, &variable("R2_SECRET_ACCESS_KEY")?))
 }
 
-async fn at_rest(own: &Own, object: &str) -> Result<Bytes, Untried> {
-    let answer = own.client.get_object().bucket(&own.bucket).key(object).send().await.map_err(aws_sdk_s3::Error::from).map_err(Box::new)?;
-    Ok(answer.body.collect().await?.into_bytes())
-}
-
 async fn cloudflare(method: Method, path: &str, body: String) -> Result<(), Untried> {
     const API: &str = "https://api.cloudflare.com/client/v4";
     let token = variable("CLOUDFLARE_API_TOKEN")?;
@@ -141,6 +136,10 @@ fn run(user: &str) -> Result<Holder, semver::Error> {
 
 #[tokio::test]
 async fn on_r2_two_runs_at_once_hold_one_lock_and_each_object_sits_sealed_to_the_root_key() -> Result<(), Untried> {
+    async fn at_rest(own: &Own, object: &str) -> Result<Bytes, Untried> {
+        let answer = own.client.get_object().bucket(&own.bucket).key(object).send().await.map_err(aws_sdk_s3::Error::from).map_err(Box::new)?;
+        Ok(answer.body.collect().await?.into_bytes())
+    }
     const SEALED: &[u8] = b"age-encryption.org/v1\n";
     const CREDENTIALS: &[u8] = br#"{"instances":{"postgres":{"secrets":{"password":"q8Lr2VxT0bNw5KcZ7mYa3HdJ9sFe1GuP"}}}}"#;
     const STATE: &[u8] = br#"{"version":4,"terraform_version":"1.13.10","serial":1,"resources":[]}"#;

@@ -22,8 +22,6 @@ use crate::support::inner;
 
 const BASE: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
 
-const PULLED: &str = "docker.io/library/busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
-
 const DIGEST: &str = "sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
 
 type Planned = Result<Steps, NEVec<Held>>;
@@ -81,10 +79,9 @@ async fn search(docker: &Docker, case: &str) -> Result<(Name, Wanted, Image), Un
 async fn plan(docker: &Docker, backend: &Name, search: &Wanted) -> Result<Planned, Unplanned> {
     let project = local(backend)?;
     let seen = observe_project(docker, &project, NonZero::<usize>::MIN).await.map_err(Unplanned::Read)?;
-    match planned(&project, slice::from_ref(search), &[], &seen) {
-        Err(DockerError::Held(held)) => Ok(Err(held)),
-        planned => Ok(Ok(planned?)),
-    }
+    let planned = planned(&project, slice::from_ref(search), &[], &seen);
+    let Err(DockerError::Held(held)) = planned else { return Ok(Ok(planned?)) };
+    Ok(Err(held))
 }
 
 async fn started(docker: &Docker, backend: &Name, search: &Wanted) -> Result<(), Unplanned> {
@@ -138,6 +135,7 @@ async fn recreated(case: &str, copied: &[&str]) -> Result<(String, [Planned; 2])
 fn kept(case: &str) -> Steps { Steps { waves: vec![vec![Change::Unchanged { name: format!("zirbana.zirbana-trial-{case}.local.search") }]], ..Steps::default() } }
 
 fn recreate(search: Wanted) -> Result<(Planned, Option<Vec<Image>>), OciSpecError> {
+    const PULLED: &str = "docker.io/library/busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
     let pulled = Image { name: PULLED.to_owned(), digest: DIGEST.parse()?, routes: nev![ImageSource::Registry { reference: PULLED.to_owned(), signer: None }] };
     Ok((Ok(Steps { waves: vec![vec![Change::Recreate(search)]], ..Steps::default() }), Some(vec![pulled])))
 }

@@ -62,11 +62,6 @@ fn reloaded(files: &BTreeMap<PathBuf, File>) -> Act { Act::Reload(files.clone())
 
 fn removed(files: &BTreeMap<PathBuf, File>) -> Act { Act::Remove(files.keys().cloned().collect()) }
 
-async fn same(engine: &Path, copy: &Path) -> io::Result<bool> {
-    let held = digested(Endpoint::Here(Os::Linux), copy).await.map_err(io::Error::other)?;
-    Ok(digested(Endpoint::Here(Os::Linux), engine).await.map_err(io::Error::other)? == held)
-}
-
 fn change(name: &str, scope: Scope, act: Act) -> Change { Change { name: name.to_owned(), scope, act, upload: None, ready: None } }
 
 fn removal(name: &str, scope: Scope, files: impl IntoIterator<Item = PathBuf>) -> Change {
@@ -279,6 +274,10 @@ fn inside_the_tend_timer_runs_its_copy_and_once_its_engine_folder_is_gone_remove
 #[test]
 #[ignore = "It loads units under the systemd of the computer that runs it, a container of `the_driver_carries_out_each_change_of_a_user_and_a_system_unit`"]
 fn inside_the_install_writes_the_copy_then_loads_the_timer_and_a_second_plan_changes_nothing() -> io::Result<()> {
+    async fn same(engine: &Path, copy: &Path) -> io::Result<bool> {
+        let held = digested(Endpoint::Here(Os::Linux), copy).await.map_err(io::Error::other)?;
+        Ok(digested(Endpoint::Here(Os::Linux), engine).await.map_err(io::Error::other)? == held)
+    }
     const VERSION: &str = env!("CARGO_PKG_VERSION");
     let (engine, home) = (env::current_exe()?, Path::new(HOME));
     let copy = kept(EngineHome::User(home), Own::Engine { version: VERSION });

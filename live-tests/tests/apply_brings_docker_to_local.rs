@@ -146,9 +146,9 @@ async fn apply_creates_recreates_updates_and_removes_until_its_plan_is_empty() -
     let apply = async |document: &Document| carried(&docker, plan(&docker, document).await?).await.map_err(Unapplied::Drivers);
     let run = Box::pin(async {
         let Planned { acquisitions, steps } = plan(&docker, &first).await?;
-        let read = match acquisitions.as_slice() {
+        let read = match &acquisitions {
             [Image { name: _, digest, routes: _ }] => digest.clone(),
-            others => return Err(Unapplied::Unacquired(others.to_vec())),
+            _ => return Err(Unapplied::Unacquired(acquisitions.clone())),
         };
         carried(&docker, Planned { acquisitions, steps }).await.map_err(Unapplied::Drivers)?;
         let pulled = docker.inspect_image(TAG).await?.repo_digests.unwrap_or_default();
@@ -171,7 +171,8 @@ async fn apply_creates_recreates_updates_and_removes_until_its_plan_is_empty() -
     let (read, pulled, (made_search, made_cache, made_temp), first_plan, (second_plan, search, cache, mut names), last_plan, containers, networks) = run?;
     removed?;
     unpulled?;
-    assert!(pulled.iter().any(|held| held.ends_with(&format!("@{read}"))), "{TAG} pulled at {read}, the digest `plan` read, where Docker holds {pulled:?}");
+    let digests = pulled.iter().filter_map(|held| held.rsplit_once('@')).map(|(_, written)| written.parse::<Digest>()).collect::<Result<Vec<_>, _>>()?;
+    assert!(digests.contains(&read), "{TAG} pulled at {read}, the digest `plan` read, where Docker holds {pulled:?}");
     assert_eq!(first_plan, unchanged(&["cache", "old", "search", "temp"]), "a plan after the first apply has nothing to do");
     let made = [&made_search, &made_cache, &made_temp].map(running);
     assert_eq!(made, [Some(true), Some(false), Some(false)], "`'boot'` is started once created, and `'manual'` and ephemeral left stopped");

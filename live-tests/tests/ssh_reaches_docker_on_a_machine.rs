@@ -43,8 +43,6 @@ fn drawn() -> Result<PrivateKey, Untried> { Ok(PrivateKey::random(&mut UnwrapErr
 
 pub(crate) async fn machine() -> Result<Connection, Untried> { Ok(connected(&ssh()?, Arc::new(drawn()?), host_key()?).await?) }
 
-async fn written_out(line: String) -> io::Result<()> { tokio::io::stdout().write_all(format!("{line}\n").as_bytes()).await }
-
 #[tokio::test]
 async fn a_host_key_other_than_the_machines_is_refused_naming_both() -> Result<(), Untried> {
     let (other, machines) = (drawn()?.public_key().clone(), host_key()?);
@@ -63,6 +61,7 @@ async fn a_host_key_other_than_the_machines_is_refused_naming_both() -> Result<(
 
 #[tokio::test]
 async fn a_command_answers_both_streams_and_its_exit_status() -> Result<(), Untried> {
+    async fn written_out(line: String) -> io::Result<()> { tokio::io::stdout().write_all(format!("{line}\n").as_bytes()).await }
     let machine = machine().await?;
     let started = Instant::now();
     let answered = ran(&machine, ["sh", "-c", "read line; echo \"$line\"; echo err >&2; exit 7"], b"in\n").await?;

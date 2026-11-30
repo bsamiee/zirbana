@@ -39,15 +39,6 @@ async fn committed() -> Result<(TempDir, Snapshot), Trial> {
     Ok((home, taken))
 }
 
-async fn filed(taken: &Snapshot, name: &str) -> Result<String, Trial> {
-    let files = Build::Files { folder: Path::new("./apps/docs/public") };
-    let (file, held) = (Dockerfile::from(&files), serve_repository(taken).await?);
-    let docker = local_docker().await?;
-    let platform = observe_daemon(&docker).await?.platform;
-    let app = App { dockerfile: &file, builder: &platform, platform: &platform, snapshot: taken, served: &held, env: &BTreeMap::new(), rebuild: "0", name };
-    Ok(build(&docker, &app).await?.to_string())
-}
-
 async fn removed(docker: &Docker, image: &str) -> Result<(), Error> {
     match docker.remove_image(image, Some(RemoveImageOptions { force: true, ..RemoveImageOptions::default() }), None).await {
         Ok(_) | Err(Error::DockerResponseServerError { status_code: 404, message: _ }) => Ok(()),
@@ -57,6 +48,14 @@ async fn removed(docker: &Docker, image: &str) -> Result<(), Error> {
 
 #[tokio::test]
 async fn two_builds_of_one_tree_give_one_image_id() -> Result<(), Failure> {
+    async fn filed(taken: &Snapshot, name: &str) -> Result<String, Trial> {
+        let files = Build::Files { folder: Path::new("./apps/docs/public") };
+        let (file, held) = (Dockerfile::from(&files), serve_repository(taken).await?);
+        let docker = local_docker().await?;
+        let platform = observe_daemon(&docker).await?.platform;
+        let app = App { dockerfile: &file, builder: &platform, platform: &platform, snapshot: taken, served: &held, env: &BTreeMap::new(), rebuild: "0", name };
+        Ok(build(&docker, &app).await?.to_string())
+    }
     let (_committed, taken) = committed().await?;
     let first = filed(&taken, "zirbana-trial-bases:once").await?;
     let second = filed(&taken, "zirbana-trial-bases:twice").await?;

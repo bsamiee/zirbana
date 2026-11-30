@@ -7,6 +7,7 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::{panic, thread};
 
+use futures::future::OptionFuture;
 use nonempty_collections::NEVec;
 use russh::keys::{PublicKey, load_secret_key};
 use serde_json::{Value, json};
@@ -25,7 +26,6 @@ use crate::support::{daemons, musl};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const GUEST: &str = "zirbana-trial-s6";
-const ROOT: &str = "/root";
 
 #[derive(Debug, thiserror::Error)]
 enum Untried {
@@ -85,44 +85,6 @@ impl From<NEVec<PlanError>> for Untried {
 
 async fn printed(machine: &Connection, command: &str) -> Result<String, Untried> { Ok(String::from_utf8_lossy(&succeeded(machine, ["sh", "-c", command], b"").await?).trim_end().to_owned()) }
 
-async fn installed_and_edited(machine: &Connection, engine: &Path) -> Result<(), Untried> {
-    let (on, home) = (Endpoint::Machine(machine), Path::new(ROOT));
-    let here = Endpoint::Here(cfg_select! {
-        target_os = "macos" => Os::Macos,
-        _ => Os::Linux,
-    });
-    let (name, wanted) = (housekeeping(EngineHome::System), timer(Os::Linux, EngineHome::System)?);
-    let copy = kept(EngineHome::System, Own::Engine { version: VERSION });
-    let install = async || -> Result<Install, Untried> {
-        let differs = digested(here, engine).await? != digested(on, &copy).await?;
-        let held = contents(on, wanted.keys().map(PathBuf::as_path)).await?;
-        Ok(installed(EngineHome::System, differs, wanted.clone(), &held, timed(on, Scope::System, &name).await?))
-    };
-    let installing = async |planned: &Install| -> Result<(), Untried> {
-        if planned.differs {
-            placed(on, Scope::System, &(copy.clone(), engine.to_owned())).await?;
-        }
-        Ok(changed(on, home, &planned.timer).await?)
-    };
-    let first = install().await?;
-    assert_eq!(first, Install { version: VERSION.to_owned(), differs: true, timer: change(&name, Act::Load(wanted.clone())) }, "a first plan writes the copy and loads the timer");
-    installing(&first).await?;
-    assert_eq!(printed(machine, &format!("stat -c '%a %U' {}", copy.display())).await?, "755 root", "the copy is written at mode 0755, owned by root");
-    let states = [printed(machine, &format!("systemctl is-enabled {name}.timer")).await?, printed(machine, &format!("systemctl is-active {name}.timer")).await?];
-    assert_eq!(states, ["enabled", "active"], "the timer is enabled and started");
-    assert_eq!(install().await?, Install { version: VERSION.to_owned(), differs: false, timer: change(&name, Act::Unchanged) }, "a second plan changes nothing");
-
-    let service = folder(Os::Linux, EngineHome::System).join(format!("{name}.service"));
-    printed(machine, &format!("sudo -n sed -i 's/^Nice=1$/Nice=5/' {}", service.display())).await?;
-    assert_eq!(install().await?.timer, change(&name, Act::Reload(wanted.clone())), "a hand edit of the timer's unit is seen by the next plan");
-    installing(&install().await?).await?;
-    assert_eq!(printed(machine, &format!("systemctl show --property=Nice --value {name}.service")).await?, "1", "the reload takes the engine's bytes again");
-    assert_eq!(install().await?.timer, change(&name, Act::Unchanged), "after the reload nothing is left to change");
-    Ok(())
-}
-
-fn change(name: &str, act: Act) -> Change { Change { name: name.to_owned(), scope: Scope::System, act, upload: None, ready: None } }
-
 struct Stand(TempDir);
 
 impl Stand {
@@ -162,6 +124,42 @@ struct Guest {
 
 #[tokio::test]
 async fn on_a_stand_in_one_path_brings_a_bare_machine_to_its_baseline_and_its_daemons_and_sweep_run_there() -> Result<(), Untried> {
+    async fn installed_and_edited(machine: &Connection, engine: &Path) -> Result<(), Untried> {
+        fn change(name: &str, act: Act) -> Change { Change { name: name.to_owned(), scope: Scope::System, act, upload: None, ready: None } }
+        const ROOT: &str = "/root";
+        let (on, home) = (Endpoint::Machine(machine), Path::new(ROOT));
+        let here = Endpoint::Here(cfg_select! {
+            target_os = "macos" => Os::Macos,
+            _ => Os::Linux,
+        });
+        let (name, wanted) = (housekeeping(EngineHome::System), timer(Os::Linux, EngineHome::System)?);
+        let copy = kept(EngineHome::System, Own::Engine { version: VERSION });
+        let install = async || -> Result<Install, Untried> {
+            let differs = digested(here, engine).await? != digested(on, &copy).await?;
+            let held = contents(on, wanted.keys().map(PathBuf::as_path)).await?;
+            Ok(installed(EngineHome::System, differs, wanted.clone(), &held, timed(on, Scope::System, &name).await?))
+        };
+        let installing = async |planned: &Install| -> Result<(), Untried> {
+            let copied = (copy.clone(), engine.to_owned());
+            OptionFuture::from(planned.differs.then(|| placed(on, Scope::System, &copied))).await.transpose()?;
+            Ok(changed(on, home, &planned.timer).await?)
+        };
+        let first = install().await?;
+        assert_eq!(first, Install { version: VERSION.to_owned(), differs: true, timer: change(&name, Act::Load(wanted.clone())) }, "a first plan writes the copy and loads the timer");
+        installing(&first).await?;
+        assert_eq!(printed(machine, &format!("stat -c '%a %U' {}", copy.display())).await?, "755 root", "the copy is written at mode 0755, owned by root");
+        let states = [printed(machine, &format!("systemctl is-enabled {name}.timer")).await?, printed(machine, &format!("systemctl is-active {name}.timer")).await?];
+        assert_eq!(states, ["enabled", "active"], "the timer is enabled and started");
+        assert_eq!(install().await?, Install { version: VERSION.to_owned(), differs: false, timer: change(&name, Act::Unchanged) }, "a second plan changes nothing");
+
+        let service = folder(Os::Linux, EngineHome::System).join(format!("{name}.service"));
+        printed(machine, &format!("sudo -n sed -i 's/^Nice=1$/Nice=5/' {}", service.display())).await?;
+        assert_eq!(install().await?.timer, change(&name, Act::Reload(wanted.clone())), "a hand edit of the timer's unit is seen by the next plan");
+        installing(&install().await?).await?;
+        assert_eq!(printed(machine, &format!("systemctl show --property=Nice --value {name}.service")).await?, "1", "the reload takes the engine's bytes again");
+        assert_eq!(install().await?.timer, change(&name, Act::Unchanged), "after the reload nothing is left to change");
+        Ok(())
+    }
     let engine = tokio::task::spawn_blocking(|| musl("zirbana", &["--package", "zirbana-cli"])).await.unwrap_or_else(|failed| panic::resume_unwind(failed.into_panic()))?;
     let stand = Stand(tempfile::Builder::new().prefix("zirbana-trial-s6-").tempdir_in("/tmp")?);
     let logged = |step: &str| writeln!(io::stdout(), "{step}");
@@ -282,8 +280,8 @@ async fn on_a_stand_in_one_path_brings_a_bare_machine_to_its_baseline_and_its_da
     let system = daemons(Os::Linux, backend, &json!([{ "id": "daemon:web", "command": ["python3"], "scope": "system" }]))?;
     let refused = found(Endpoint::Machine(&unraised), Os::Linux.default_path(), &system, NonZero::<usize>::MIN).await;
     assert_matches!(
-        refused.as_ref().map_err(NEVec::split_first),
-        Err((SupervisorError::Ssh(SshError::Exited { host: _, command: _, status: 1, said: _ }), [])),
+        &refused,
+        Err(failures) if matches!(failures.split_first(), (SupervisorError::Ssh(SshError::Exited { host: _, command: _, status: 1, said: _ }), [])),
         "a login `sudo -n` refuses fails its search, never reads its program as absent"
     );
     Ok(())

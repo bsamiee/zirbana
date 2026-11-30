@@ -14,7 +14,7 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use sqlx::{Connection as _, PgConnection, PgPool};
 use zirbana_deployment::{DriverError, applied, apply_shares, plan_shares};
 use zirbana_docker::{Docker, DockerError, Formed, Project, ProjectObservation, belongs, changed, fronts, network, observe_daemon, observe_project, parts, project, published, reached};
-use zirbana_document::{Category, Member, Name, Os, Refusal, ServiceMode, form};
+use zirbana_document::{Category, Member, Name, Refusal, SYSTEM, ServiceMode, form};
 use zirbana_image::{Image, ImageError, acquire, select_acquisitions};
 use zirbana_plan::{Front, Instance, Resources, Share, ShareKind, resolved, spelled};
 use zirbana_shares::postgres::{Databases, Row, Step, roles, worked};
@@ -110,10 +110,6 @@ struct Started {
 #[tokio::test]
 async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -> Result<(), Box<dyn Error>> {
     fn databases(text: &str) -> Result<Vec<Database>, Unstarted> {
-        const SYSTEM: Os = cfg_select! {
-            target_os = "macos" => Os::Macos,
-            _ => Os::Linux,
-        };
         let document = zirbana_document::decoded(text.replace("<version>", env!("CARGO_PKG_VERSION")).as_bytes())?;
         let Resources { containers: _, daemons: _, instances } = resolved(&document, SYSTEM).map_err(Unstarted::Refused)?;
         let shares = instances.into_iter().flat_map(|Instance { category: _, shares, placed: _ }| shares);

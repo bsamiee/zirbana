@@ -30,7 +30,7 @@ use tokio::process::Command;
 use zirbana_deployment::{DriverError, applied, apply_shares, plan_shares};
 use zirbana_docker::{Docker, DockerError, Formed, ProjectObservation, belongs, changed, fronts, local, network, observe_daemon, observe_project, parts, project, published, ready};
 use zirbana_document::seaweedfs::REGION;
-use zirbana_document::{Category, Generated, Member, Name, Owner, Refusal, Routing, ServiceMode, form, interface};
+use zirbana_document::{Category, Generated, Member, Name, Owner, Refusal, Routing, SYSTEM, ServiceMode, form, interface};
 use zirbana_image::{Image, ImageError, acquire, select_acquisitions};
 use zirbana_plan::{EngineHome, Front};
 use zirbana_shares::seaweedfs::Action;
@@ -39,7 +39,7 @@ use zirbana_shares::valkey::{Access, Acl};
 use zirbana_shares::{Call, Procedure, SharesError, Steps, Wanted};
 use zirbana_state::{CredentialKind, CredentialRequest, Instance, ShareCredentials, StateError, assign_ports, draw_credentials, draw_secrets, update};
 
-use crate::endpoint::{SYSTEM, guested};
+use crate::endpoint::guested;
 
 #[path = "support/endpoint.rs"]
 mod endpoint;
