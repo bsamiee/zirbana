@@ -258,9 +258,10 @@ flowchart LR
   - Rules forcing the five-arm `Refusal` discard and `expect` on a saturating `try_from` are rebuilt in Rasm, per CLAUDE.md's checker rule
   - Paths: `rust-toolchain.toml`, `Cargo.toml` `[workspace.metadata.dylint]` and lint rows
   - Done: `mise run gate` is green on the new pair
-- A4e: vendor rows of `docs/research/capability-matrix.md` for the needs its [15.3] lists and BRIEF now holds
+- A4e: vendor rows of `docs/research/capability-matrix.md` for the needs its unheld-needs list held and BRIEF now holds
   - SMS, metered usage, signed playback behind a CDN, over-the-air updates, connection drain, and AWS S3's `public` as a CloudFront distribution
-  - Done: each row names its spec or SDK operations, its lifecycle source, and its recovery evidence, and [15.3] holds no need BRIEF names
+  - Done: each row names its spec or SDK operations, its lifecycle source, and its recovery evidence
+  - Done: no gap of the matrix lists a need BRIEF names as unheld
 - A6: BRIEF's cluster line, its Dagger row, and its Compose row take the settled model, and its uncommitted category rows commit
   - Done: each entry of `doc-faults.md` A6 is closed, and the owner approves the diff
 
@@ -297,17 +298,17 @@ flowchart LR
 
 ### [02.7]-[STAGE_X_C_T]
 
-| [INDEX] | [ID] | [TASK]                                               | [AFTER]          | [REVIEW]     | [SIZE] | [MARK]  | [CLOSES] |
-| :-----: | :--- | :--------------------------------------------------- | :--------------- | :----------- | :----: | :------ | :------- |
-|  [01]   | X1   | Generated-output register                            | None             | Pair         |   S    | Planned | F, P     |
-|  [02]   | X2   | `xtask` rebuild                                      | C2, D16, D17, X1 | Pair         |   M    | Planned | F, P     |
-|  [03]   | X3b  | Fixture definitions and material                     | X2, D04, D18     | Pair         |   M    | Planned | F, P     |
-|  [04]   | X4   | PostgreSQL 19 member image on amd64 and arm64        | None             | Conductor    |   M    | Running | F        |
-|  [05]   | X5b  | Gate green on `main` and the release's outward steps | None             | Pair         |   M    | Running |          |
-|  [06]   | C1   | Destination map                                      | None             | Pair (names) |   S    | Planned | F        |
-|  [07]   | C2   | Move                                                 | C1               | Pair         |   L    | Planned | F, P     |
-|  [08]   | T1   | Support crates                                       | C2               | Pair         |   M    | Planned | F, P     |
-|  [09]   | T3   | Cross-language contract suite                        | P1, P2, X3b, D19 | Pair         |   M    | Planned | F        |
+| [INDEX] | [ID] | [TASK]                                               | [AFTER]          | [REVIEW]     | [SIZE] | [MARK]      | [CLOSES] |
+| :-----: | :--- | :--------------------------------------------------- | :--------------- | :----------- | :----: | :---------- | :------- |
+|  [01]   | X1   | Generated-output register                            | None             | Pair         |   S    | Planned     | F, P     |
+|  [02]   | X2   | `xtask` rebuild                                      | C2, D16, D17, X1 | Pair         |   M    | Planned     | F, P     |
+|  [03]   | X3b  | Fixture definitions and material                     | X2, D04, D18     | Pair         |   M    | Planned     | F, P     |
+|  [04]   | X4   | PostgreSQL 19 member image on amd64 and arm64        | None             | Conductor    |   M    | Running     | F        |
+|  [05]   | X5b  | Gate green on `main` and the release's outward steps | None             | Pair         |   M    | Running     |          |
+|  [06]   | C1   | Destination map                                      | None             | Pair (names) |   S    | Implemented | F        |
+|  [07]   | C2   | Move                                                 | C1               | Pair         |   L    | Planned     | F, P     |
+|  [08]   | T1   | Support crates                                       | C2               | Pair         |   M    | Planned     | F, P     |
+|  [09]   | T3   | Cross-language contract suite                        | P1, P2, X3b, D19 | Pair         |   M    | Planned     | F        |
 
 - X1: one STANDARD table of output, generator, and source for the outputs `path-dispositions.md` X1 lists, each a `.gitattributes` row
   - Done: `git ls-files -- ':(attr:linguist-generated)'` matches the table
@@ -326,8 +327,9 @@ flowchart LR
   - `actionlint` findings on `gate.yml`: the unknown label `ubuntu-26.04`, and the unknown inputs `background` and `wait-all`
   - Done: `actionlint` and `zizmor` pass, and a push to `main` runs the gate green
 - C1: every crate file's old and new path under ARCHITECTURE's tree from `path-dispositions.md` C2, each crate's concern and edges
+  - Map, its decisions, and C2's move order: `docs/research/destination-map.md`, which C2 deletes when it lands
   - Done: each file of `fd -t f . crates` appears once, and a planned-edge walk holds no cycle and no pure crate reaching an I/O client
-- C2: `git mv` per the map with no `src/`, `[lib] path = "lib.rs"`, `test`, `doctest`, `bench` off, one description per manifest
+- C2: `git mv` per `destination-map.md` in its step order with no `src/`, `[lib] path = "lib.rs"`, `test`, `doctest`, `bench` off, one description per manifest
   - Every path-dependent file follows, with mechanical import rewrites and error splits alone, and no folder for an unbuilt crate
   - `tests/src/docker.rs` becomes `body`, as its name takes the `docker` need word and `hosted-mac` drops its 81 cases
   - One `hashbrown` and one `foldhash` in the graph

@@ -89,20 +89,7 @@ Stale after `f5fab88` and `5f157c0`:
 
 - TST76 06 `BUILT` digests wrong: Image rebuilt on amd64, digests from both registries
 
-### [02.7]-[C1]
-
-- AF25 Codex 04 [01]: Compiler-held split of pure declaration and planning from runtime clients
-- AF26 Codex 04 [02]: Typed resource contracts in pure `plan`; effect crates depend on them; `deployment` composes execution
-- AF27 Codex 04 [03]: Engine installer, mover, relay may use worker; worker uses no engine crate; no duplicate installer
-- AF28 Codex 04 [04]: Delete `model`; values go to their owners
-- AF29 Codex 04 [05]: Catalog and vendor facts in document; procedures under reconciliation; API execution under `integrations`
-- AF30 Codex 04 [06]: Keep `state`; delete `fetch`; `reqwest::Client` at owning boundaries
-- AF32 Codex 04 [08]: `containers` for `docker`, `image`, `kubernetes`, `background-work` over `work`; close actual differences from Rasm
-- RAS17 13 concept split table [01]-[08]: Each concept whole on one side of a closure boundary
-- RAS22 14 [07] `catalog`: Members and bases apart (AG03)
-- RAS27 14 categories vs `Category` values: Folder words from engine fields
-
-### [02.8]-[C2]
+### [02.7]-[C2]
 
 - AF31 Codex 04 [07]: Binary `zirbana`, private package `zirbana-cli`, published SDK `zirbana`
 - AF32 Codex 04 [08]: `containers` for `docker`, `image`, `kubernetes`, `background-work` over `work`; close actual differences from Rasm
@@ -121,7 +108,7 @@ Stale after `f5fab88` and `5f157c0`:
 - RAS24 14 [09] `store`: `state`
 - RAS26 14 [11] `cli`: Ruled (AF31)
 
-### [02.9]-[T1]
+### [02.8]-[T1]
 
 - AF35 Codex 05 [03]: One PostgreSQL per run by a setup script outside test processes; SQLx test databases; the worker's installer
 - AF37 Codex 05 [05]: Disposable endpoints and cleanup independent of the feature tested
@@ -160,12 +147,12 @@ Stale after `f5fab88` and `5f157c0`:
 - TAR06 10 [07] real binary driven: Artifact edge in support crate
 - TAR10 10 [11] support crate: `zirbana-testing`
 
-### [02.10]-[T3]
+### [02.9]-[T3]
 
 - AF40 Codex 05 [08]: Release conformance needs all four SDK languages, packaged SDKs, reviewed canonical document
 - TAR11 10 [12] per-language suites plus engine conformance: Contract suite
 
-### [02.11]-[D01]
+### [02.10]-[D01]
 
 - AF22 Codex 03 [01]: `facet` refused: the `serde` stack, `schemars`, and `nutype` stay, and a projection with typed roles binds
 - AF28 Codex 04 [04]: Delete `model`; values go to their owners
@@ -200,7 +187,7 @@ Stale after `f5fab88` and `5f157c0`:
 - TST14 `keep.rs:51-56, resolver.rs:51, supervisor.rs:206`: Refusals compared as sets of values, not rendered text
 - PWK14 03.3 output-line ready check, `after` conditions, D-Bus reads: Rows in `keep` and `after`
 
-### [02.12]-[D02]
+### [02.11]-[D02]
 
 - AF29 Codex 04 [05]: Catalog and vendor facts in document; procedures under reconciliation; API execution under `integrations`
 - MOD07 `types/identity.rs:56-80,403-410`: `EngineRole`, suffixes, `engine_role` into the PostgreSQL member module
@@ -237,7 +224,7 @@ Stale after `f5fab88` and `5f157c0`:
 - PST16 04.1 MinIO archived: Members stand
 - PST23 07.1 vector in PostgreSQL: Held
 
-### [02.13]-[D03]
+### [02.12]-[D03]
 
 - MOD02 `types/category.rs:44-55`: Vendor description, slot, credential, and forms in the vendor's module
 - MOD29 `types/secret.rs:25`: One typed variable name per credential, the vendor client's own
@@ -259,7 +246,7 @@ Stale after `f5fab88` and `5f157c0`:
 - VND20 history 09 [07] names break on regeneration: Product words absorb vendor names
 - RAS28 14 vendor placement: Vendor facts in vendor units
 
-### [02.14]-[D04]
+### [02.13]-[D04]
 
 - AF22 Codex 03 [01]: `facet` refused: the `serde` stack, `schemars`, and `nutype` stay, and a projection with typed roles binds
 - AF24 Codex 03 [08]: Decode contract: precise decode error, then accumulated semantic refusals
@@ -314,7 +301,7 @@ Stale after `f5fab88` and `5f157c0`:
 - TST48 `apps.rs:40-63`: Distinct partitions only
 - PEN01 01.3 live process: Declaration stays data a document holds
 
-### [02.15]-[D05]
+### [02.14]-[D05]
 
 - AF01 Codex 01 [01]: Resource identity apart from operation identity; replacement journaled as create, ready, cutover, delete
 - AF02 Codex 01 [02]: Journal holds request identity, fingerprint, idempotency, receipt, physical id, outcome; a timeout is unresolved
@@ -356,7 +343,7 @@ Stale after `f5fab88` and `5f157c0`:
 - VND28 plugins 01.5 [08] import then read: Import step reads first
 - SNP04 plan-placed: No DESIGN line states "running its base's entry continuously", `to container:search`, or the JSON nulls
 
-### [02.16]-[D06]
+### [02.15]-[D06]
 
 - AF09 Codex 01 [09]: One placement requirements model; cluster placement observed from Kubernetes, never claimed
 - MOD20 `types/refusal.rs:240-265`: `Cluster`, `Copies`, `Choice`, `Changed` leave as placement and cluster land
@@ -396,7 +383,7 @@ Stale after `f5fab88` and `5f157c0`:
 - PWK11 03.3 refusal per supervisor: Held
 - SNP01 `resolver/processes.rs`: Replicas split by name: `plan-placed` shows `box (2), web (1)` where DESIGN 14.4's ranking gives `web (2), box (1)`
 
-### [02.17]-[D07]
+### [02.16]-[D07]
 
 - AF02 Codex 01 [02]: Journal holds request identity, fingerprint, idempotency, receipt, physical id, outcome; a timeout is unresolved
 - AF03 Codex 01 [03]: One versioned unit manifest (holder, generation, journal head, checkpoint); no takeover while a holder can mutate
@@ -433,7 +420,7 @@ Stale after `f5fab88` and `5f157c0`:
 - VND11 clients 07.4 ownership marks, record per resource: Marks and state records
 - VND29 plugins 01.5 [09]-[10] sensitive, write-only: Marks and nullification in state
 
-### [02.18]-[D08]
+### [02.17]-[D08]
 
 - AF08 Codex 01 [08]: `petgraph` `DiGraphMap` with typed ids; semaphores bound concurrency, rate limits apart; failures block dependents
 - RES68 `executor/lib.rs:14-22`: Delete `Drivers`; walk joins `plan`
@@ -447,7 +434,7 @@ Stale after `f5fab88` and `5f157c0`:
 - DRV19 `docker.rs:279-377`: Route fallback, undo, recreate order leave for the walk
 - SRF33 `cli/commands/apply.rs:26`: `Here` deleted with `Drivers`
 
-### [02.19]-[D09]
+### [02.18]-[D09]
 
 - RES56 `store/record.rs:146-201`: Port draws move to Docker
 - PLN21 `docker.rs:483-498,536-537`: Networks and volumes as wanted objects
@@ -508,7 +495,7 @@ Stale after `f5fab88` and `5f157c0`:
 - LIV73 04 [17] ready_holds: One table per stop kind
 - PWK12 03.3 ready gate, rotation both: Held
 
-### [02.20]-[D10]
+### [02.19]-[D10]
 
 - PLN12 `error.rs:13`: Error messages own no constant of another module
 - PLN33 `docker.rs:445, access.rs:15-19`: Registry, script, release pins in the bumped pin place
@@ -536,7 +523,7 @@ Stale after `f5fab88` and `5f157c0`:
 - PCM17 04 person-configured Mac runtime: Guest from definition (built)
 - PWK13 03.3 sweep with no agent: Held
 
-### [02.21]-[D11]
+### [02.20]-[D11]
 
 - MOD24 `types/registry.rs:30`: Host checked by a host type, not a fake reference
 - MOD25 `types/registry.rs:33-41, document/local.rs:355-363`: One `ParseError` mapping
@@ -585,7 +572,7 @@ Stale after `f5fab88` and `5f157c0`:
 - LIV54 `signed_pull_reaches_the_daemon.rs:71-73, image_builds_over_grpc.rs:69-74`: Removal on every path (guard)
 - PCM19 05 detection peers: Declared base and closure (held)
 
-### [02.22]-[D12]
+### [02.21]-[D12]
 
 - DRV03 crate-wide participles: Verbs (`connect`, `observe`, `apply`)
 - DRV41 `ssh.rs:37-39`: Keep staged exec write
@@ -599,7 +586,7 @@ Stale after `f5fab88` and `5f157c0`:
 - LIV49 `ssh_reaches_docker_on_a_machine.rs:158`: No machine-architecture assert
 - PWK10 03.3 one value over SSH, drift by bytes: Held
 
-### [02.23]-[D13]
+### [02.22]-[D13]
 
 - AF30 Codex 04 [06]: Keep `state`; delete `fetch`; `reqwest::Client` at owning boundaries
 - AF55 Codex 07 [02]: `reqwest` defaults off with rustls and aws-lc; one retry owner per operation
@@ -618,7 +605,7 @@ Stale after `f5fab88` and `5f157c0`:
 - LIV50 `baseline_converges.rs:92-126`: Asserts in the case, not a helper
 - LIV61 `docker_installs_on_linux.rs:20,67`: `shlex`
 
-### [02.24]-[D14]
+### [02.23]-[D14]
 
 - AF59 Codex 07 [06]: `plist` with serde replaces the hand property-list code
 - PLN07 `lib.rs:19, machine.rs:39, share.rs:166, tend.rs:52`: Four `Held` types renamed apart
@@ -667,7 +654,7 @@ Stale after `f5fab88` and `5f157c0`:
 - SNP02 DESIGN 19.6: Deleting `/var/lib/zirbana` leaves the system timer running when the engine copy sits at `/usr/local/sbin/zirbana`
 - SNP03 DESIGN 19.3: `tend`'s property list holds no `RunAtLoad`, which DESIGN states always true
 
-### [02.25]-[D15]
+### [02.24]-[D15]
 
 - AF58 Codex 07 [05]: Official AWS S3 SDK replaces `rusty-s3` for R2, SeaweedFS, B2
 - PLN04 code-planner 02, DESIGN 07.4: Part order (server, gate, pooler, gate, shares) as edges a plan prints
@@ -717,7 +704,7 @@ Stale after `f5fab88` and `5f157c0`:
 - DRV88 code-drivers 03 [15]-[16]: `CONNECT` revoked; IAM and lifecycle read from RustFS sources
 - WRB08 `live-tests/tests/queue_share_sends_once.rs`: PgBouncer refused its `limits.ini` by permission: File mode the pooler reads
 
-### [02.26]-[D16]
+### [02.25]-[D16]
 
 - AF21 Codex 02 [11]: Bootstrap objects get stable identity, documented recovery, persisted id; no ownership exemption
 - RES64 `store/bucket.rs:112-160, error.rs:43-52`: Cloudflare calls into the Cloudflare module as bootstrap
@@ -725,7 +712,7 @@ Stale after `f5fab88` and `5f157c0`:
 - DRV54 `secrets.rs:18-22`: Downloaded names typed
 - SRF32 `cli/commands/plan.rs:101-130`: Secret store and R2 checks through vendor modules
 
-### [02.27]-[D17]
+### [02.26]-[D17]
 
 - AF22 Codex 03 [01]: `facet` refused: the `serde` stack, `schemars`, and `nutype` stay, and a projection with typed roles binds
 - AF23 Codex 03 [03]: Positional roles with explicit ordinals on fields; compiler-checked cross-field links
@@ -754,7 +741,7 @@ Stale after `f5fab88` and `5f157c0`:
 - WRK17 `src/messages.rs schema`: Messages in the description, generated per language
 - PEN01 01.3 live process: Declaration stays data a document holds
 
-### [02.28]-[D18]
+### [02.27]-[D18]
 
 - CGN12 `tsconfig.rs:325-328, read.rs:139-146, python/builders.rs:186-200`: Nesting under 3
 - CGN13 `typescript/builders.rs:59,81-84`: No `RelationalDatabase` fixture reader in root module
@@ -788,7 +775,7 @@ Stale after `f5fab88` and `5f157c0`:
 - WRB09 `codegen/src/csharp.rs:156`: `Connection.Keywords` indexes `user[1]` of a URL with no password: Password absent
 - WRB10 `codegen` TypeScript writer: Missing variables reported in another order than the other languages: One order
 
-### [02.29]-[D19]
+### [02.28]-[D19]
 
 - AF10 Codex 01 [10]: Plan never mutates; unavailable endpoint is a deferred observation; mutation-based checks move to apply
 - DRV01 `lib.rs:11-32`: `locked`, `tried` to their owner's module
@@ -823,7 +810,7 @@ Stale after `f5fab88` and `5f157c0`:
 - PEN05 01.3 `written.json`: Keep source sites; every refusal (SRF20)
 - RAS04 13 [08] binary depth: Thin binary
 
-### [02.30]-[D20]
+### [02.29]-[D20]
 
 - PLN83 `variables.rs:87`: No empty-string defaults
 - PLN84 `variables.rs:133-166`: Ports named, not by list position
@@ -855,7 +842,7 @@ Stale after `f5fab88` and `5f157c0`:
 - LIV47 `fixture_gives_each_test_a_database.rs:322`: Exact asserts
 - LIV72 04 [16] up_serves_an_app: Foundation home, values decoded by app-file names
 
-### [02.31]-[V1]
+### [02.30]-[V1]
 
 - AF12 Codex 02 [02]: Redocly `filter-in` and `bundle --remove-unused-components` in place of an own slicer
 - AF13 Codex 02 [03]: Generator templates keep status, headers, typed bodies and errors; receipts persisted before polling; `azure_identity`
@@ -875,7 +862,7 @@ Stale after `f5fab88` and `5f157c0`:
 - VND14 audit 07.5 Fly.io, APNs, Postmark, 1Password, B2 neither: Typed decode at boundary per vendor
 - AF60 Codex 07 [07]: Deterministic private manifests, deliberate features, both musl targets link
 
-### [02.32]-[W1]
+### [02.31]-[W1]
 
 - AF27 Codex 04 [03]: Engine installer, mover, relay may use worker; worker uses no engine crate; no duplicate installer
 - AF39 Codex 05 [07]: Worker suite forwards `postgres` feature; stable checks with and without it
@@ -918,7 +905,7 @@ Stale after `f5fab88` and `5f157c0`:
 - WRB01 `worker/Cargo.toml:7`: `publish = false` where ARCHITECTURE publishes `zirbana-worker` on crates.io
 - WRB02 `worker/src/postgres.rs`: Schema version checked once per pool: Checked per connection
 
-### [02.33]-[W2]
+### [02.32]-[W2]
 
 - AF42 Codex 06 [02]: Dropped polls close then retrieve; store-authoritative expiry on running and buffered deliveries; cancel names delivery
 - AF48 Codex 06 [08]: Bounded poll reserving capacity; zero-capacity poll still gets cancel and shutdown
@@ -943,7 +930,7 @@ Stale after `f5fab88` and `5f157c0`:
 - WRB03 `worker/migrations/5_work.sql`: Lease batch taken in no stated order: One order across every batch
 - WRB04 `worker/src/task.rs`: Stream source reads no entry ahead of its handler: Read-ahead within the window
 
-### [02.34]-[P1]
+### [02.33]-[P1]
 
 - CGN13 `typescript/builders.rs:59,81-84`: No `RelationalDatabase` fixture reader in root module
 - CGN18 `python/builders.rs:110-113, typescript/builders.rs:337-340`: No walked row literals printed into bodies
@@ -957,7 +944,7 @@ Stale after `f5fab88` and `5f157c0`:
 - SRF58 `kernel.ts, _kernel.py`: Keep six kernel operations
 - SRF67 code-surface 03 [05]: Runner contract as Rust types published by the description
 
-### [02.35]-[P2]
+### [02.34]-[P2]
 
 - CGN18 `python/builders.rs:110-113, typescript/builders.rs:337-340`: No walked row literals printed into bodies
 - SRF21 `cli/emit.rs:54-59,196-200`: `Step` type and `written.json` shape stated as Rust types the runners read
@@ -968,7 +955,7 @@ Stale after `f5fab88` and `5f157c0`:
 - SRF62 `tests/test_fixtures.py`: Renamed for runner cases (`test_runner.py`)
 - SRF67 code-surface 03 [05]: Runner contract as Rust types published by the description
 
-### [02.36]-[F01]
+### [02.35]-[F01]
 
 - RES66 `store/bucket.rs, cli callers`: Engine commands take locks, write state, read credentials
 - RES70 `executor/lib.rs:71-87`: One walk over shares, vendors, machines, containers, daemons
@@ -980,20 +967,20 @@ Stale after `f5fab88` and `5f157c0`:
 - PEN07 02.4 no single plan across kinds: One graph
 - PCM01 01 none places containers, parts, daemons from one definition: One plan over machine contents
 
-### [02.37]-[F02]
+### [02.36]-[F02]
 
 - AF02 Codex 01 [02]: Journal holds request identity, fingerprint, idempotency, receipt, physical id, outcome; a timeout is unresolved
 - AF20 Codex 02 [10]: Matrix records each API's idempotency scope, retention, secret-return rules; no evidence means unresolved stop
 - PEN09 02.4 interrupted apply outside state: Journal resume trial
 
-### [02.38]-[F03]
+### [02.37]-[F03]
 
 - RES14 `catalog/postgres.rs:171`: Memory budget into `max_connections` and memory settings
 - RES19 `catalog/valkey.rs:22,26`: `maxmemory` 75% of the budget
 - DRV64 `share/postgres.rs:73-81`: `nofile` of the pooler, not the server
 - PST02 01.1 memory and connection limits per placement: Operational values
 
-### [02.39]-[F10]
+### [02.38]-[F10]
 
 - RES96 code-resolve 04 stored things: Records for unit state, history, certificates, host keys
 - PLN41 `docker/access.rs:43-49`: One install form for computer and machine
@@ -1011,35 +998,35 @@ Stale after `f5fab88` and `5f157c0`:
 - PCM04 01 image OSes refuse stock Debian: Baseline from stock vendor image
 - PCM06 01 own work: SSH converge, register, confirmed switch: Confirmed activation with rollback
 
-### [02.40]-[F11A]
+### [02.39]-[F11A]
 
 - PEN12 03.3 first-boot fields replace: First-boot fields kept out of replacement by kind rule
 - PEN15 04.3 no rented machine, repo settings, private network: Machines, repository unit, tailnet
 
-### [02.41]-[F11B]
+### [02.40]-[F11B]
 
 - MOD91 code-model 04 DESIGN 04.7: `aws`, `azure`, `google`, `incus` machine modules
 
-### [02.42]-[F11C]
+### [02.41]-[F11C]
 
 - MOD91 code-model 04 DESIGN 04.7: `aws`, `azure`, `google`, `incus` machine modules
 
-### [02.43]-[F11D]
+### [02.42]-[F11D]
 
 - MOD91 code-model 04 DESIGN 04.7: `aws`, `azure`, `google`, `incus` machine modules
 
-### [02.44]-[F11E]
+### [02.43]-[F11E]
 
 - MOD91 code-model 04 DESIGN 04.7: `aws`, `azure`, `google`, `incus` machine modules
 
-### [02.45]-[F12A]
+### [02.44]-[F12A]
 
 - AF19 Codex 02 [09]: `kube` typed resources, stable field manager, dry-run, resourceVersion and UID preconditions, others' fields kept
 - PLN104 code-planner 05 cluster: K3s and objects
 - DRV96 code-drivers 04 DESIGN 16.4: `cluster` driver, `kube`
 - PCM14 03 bootstrap stops after cluster: Workloads, parts, routes, backups by plan
 
-### [02.46]-[F12B]
+### [02.45]-[F12B]
 
 - AF09 Codex 01 [09]: One placement requirements model; cluster placement observed from Kubernetes, never claimed
 - MOD20 `types/refusal.rs:240-265`: `Cluster`, `Copies`, `Choice`, `Changed` leave as placement and cluster land
@@ -1051,7 +1038,7 @@ Stale after `f5fab88` and `5f157c0`:
 - PNT15 04.4 Gateway API under cluster: Routes to Gateway API
 - PST01 01.1 one substrate: One form on Mac, machine, cluster
 
-### [02.47]-[F13]
+### [02.46]-[F13]
 
 - RES23 `catalog/bases.rs:161`: Typed build plan of steps, layers, caches written as LLB
 - RES79 code-resolve 03 [01]-[02]: Plan of steps written as LLB; dependency layer from manifests
@@ -1066,12 +1053,12 @@ Stale after `f5fab88` and `5f157c0`:
 - PCM10 02 Swarm registry: Tunnelled or unregistry transport
 - PCM20 05 snapshot served by Git, rebuild from tree ids: Keep; wire into engine
 
-### [02.48]-[F14]
+### [02.47]-[F14]
 
 - PLN103 code-planner 05 release order: Add replica, wait every proxy, remove old
 - PNT13 04.4 gate and drain: Release gate and drain
 
-### [02.49]-[F15]
+### [02.48]-[F15]
 
 - DRV86 code-drivers 03 [12]: libkrun or `objc2-virtualization` trial before ruling
 - DRV89 code-drivers 03 [17]: Warm pools, `Retain`, dormancy
@@ -1081,7 +1068,7 @@ Stale after `f5fab88` and `5f157c0`:
 - PWK16 04.3 isolation beyond container, pause, wake, warm pools: Sandbox build and ruling
 - PWK21 07 [03] sandbox isolation: Ruling
 
-### [02.50]-[F17]
+### [02.49]-[F17]
 
 - DRV87 code-drivers 03 [13]-[14]: In-process tailnet node once out of preview; per-act record
 - DRV99 code-drivers 04 DESIGN 18.6, 20.2: `connect`, `exec`, `logs` driver calls
@@ -1091,7 +1078,7 @@ Stale after `f5fab88` and `5f157c0`:
 - PCM22 06 host and login, never part by name: Acts by name
 - PCM23 06 no record of an agent's act: Act record per call
 
-### [02.51]-[F20]
+### [02.50]-[F20]
 
 - MOD04 `types/category.rs:12-22`: All 17 categories of DESIGN 06.1; `Mail` reached by a request
 - MOD62 `document/slots.rs:22-26`: Member set beyond `Rustfs`
@@ -1101,13 +1088,13 @@ Stale after `f5fab88` and `5f157c0`:
 - CGN53 code-codegen 04 [05]: ClickHouse records
 - PST09 02.1 ClickHouse structure diff: Own diff tool choice
 
-### [02.52]-[F21]
+### [02.51]-[F21]
 
 - DRV88 code-drivers 03 [15]-[16]: `CONNECT` revoked; IAM and lifecycle read from RustFS sources
 - DRV91 code-drivers 04 DESIGN 09.5: Versioning, CORS, lifecycle, lock
 - PST14 04.1 lifecycle with no scheduled pass: Lifecycle applied by the member or `tend`
 
-### [02.53]-[F22]
+### [02.52]-[F22]
 
 - DRV65 `share/postgres.rs:365-413`: Fixture acts out of share procedure
 - CGN54 code-codegen 04 [06]: Fixture reader per category in every language
@@ -1120,21 +1107,21 @@ Stale after `f5fab88` and `5f157c0`:
 - LIV98 08 Rust fixture client: Rust declaring and fixture client
 - LIV99 08 queue, stream, cache, bucket fixtures: Fixture categories
 
-### [02.54]-[F23A]
+### [02.53]-[F23A]
 
 - MOD92 code-model 04 DESIGN 06.3: `neon.postgres()`, `aiven.cache()`, `cloudflare.tunnel()` forms
 - RES94 code-resolve 04 form levels [07]-[11]: Cluster forms, vendor forms as data, backup and restore, upgrade, `scheduling`
 - PLN85 `variables.rs:107-179`: Connection values for machines, hosted forms, TLS
 - PEN14 04.3 self-hosted and hosted per member, derived move: Hosted forms and moves
 
-### [02.55]-[F24]
+### [02.54]-[F24]
 
 - RES18 `catalog/postgres.Dockerfile:10`: `sed` patch of pgschema dropped once a release carries 19
 - PST07 02.1 tools refuse 19: pgschema patch or Rust diff ruling
 - PST09 02.1 ClickHouse structure diff: Own diff tool choice
 - PST10 02.1 Rust diff from pg-schema-diff, Squawk, sqldef: Ruling with F24
 
-### [02.56]-[F30]
+### [02.55]-[F30]
 
 - PNT01 02.4 records not derived: Records from routes, directory, relay, mail domain
 - PNT03 02.4 TXT ownership: Ownership in state, no second record
@@ -1142,7 +1129,7 @@ Stale after `f5fab88` and `5f157c0`:
 - PNT14 04.4 route as one value: Route with DNS, cert, firewall, edge form
 - PWK19 05.7 mail domain records, vendor keys away from apps: Relay and DNS
 
-### [02.57]-[F31]
+### [02.56]-[F31]
 
 - RES96 code-resolve 04 stored things: Records for unit state, history, certificates, host keys
 - DRV98 code-drivers 04 DESIGN 19.6: ACME Renewal Information renewal on machines
@@ -1151,7 +1138,7 @@ Stale after `f5fab88` and `5f157c0`:
 - PNT10 03.4 one record to machines and Secrets: Writes to every proxy and Secret
 - PNT11 03.4 47-day lifetimes: ARI renewal as weekly `tend` step
 
-### [02.58]-[F32]
+### [02.57]-[F32]
 
 - PLN99 code-planner 05 proxy: Services over replicas, checks, retries, failover, entry points
 - PNT12 04.4 atomic configuration: Staged rename kept; proxy ruling (Traefik or Pingora)
@@ -1160,7 +1147,7 @@ Stale after `f5fab88` and `5f157c0`:
 - PNT16 04.5 failover across locations: Failover
 - PNT18 05.4 Services without readiness: Caller's proxy checks
 
-### [02.59]-[F33]
+### [02.58]-[F33]
 
 - DRV87 code-drivers 03 [13]-[14]: In-process tailnet node once out of preview; per-act record
 - DRV97 code-drivers 04 ARCH 02.2 [05]: `network` driver for `tailscaled`
@@ -1170,19 +1157,19 @@ Stale after `f5fab88` and `5f157c0`:
 - PNT20 05.5 names under `internal`: CoreDNS or `hickory-server` ruling and build
 - PNT21 05.5 tags, grants, SSH rules: Build
 
-### [02.60]-[F34A]
+### [02.59]-[F34A]
 
 - MOD92 code-model 04 DESIGN 06.3: `neon.postgres()`, `aiven.cache()`, `cloudflare.tunnel()` forms
 - PNT02 02.4 edge form moves: A to Tunnel CNAME move with keep-serving hour
 
-### [02.61]-[F40]
+### [02.60]-[F40]
 
 - RES03 `catalog/lib.rs:340`: RustFS and Zitadel gain forms
 - PNT27 07.4 projects, clients from apps: Derived
 - PNT28 07.4 host rename breaks passkeys: Refused move
 - PNT29 07.4 tenants, SAML, SCIM, passkeys: Member choice recorded
 
-### [02.62]-[F41]
+### [02.61]-[F41]
 
 - RES60 `store/bucket.rs:257`: Seal to every operator and CI
 - RES88 code-resolve 03 [12]: Every operator and CI as recipients, root key rotation
@@ -1192,11 +1179,11 @@ Stale after `f5fab88` and `5f157c0`:
 - PNT25 06.4 hardware keys via age plugins: Plugin trial
 - PNT26 06.5 key groups, MAC, leases: Records
 
-### [02.63]-[F42]
+### [02.62]-[F42]
 
 - PNT30 07.4 authorization category: Category ruling and build
 
-### [02.64]-[F50]
+### [02.63]-[F50]
 
 - PLN87 `variables.rs:182-200`: OpenTelemetry variables in observation's owner
 - SRF40 `cli/exec.rs:41-70`: Each line exported as an OTLP log record
@@ -1207,20 +1194,20 @@ Stale after `f5fab88` and `5f157c0`:
 - POB06 02.3 tenant disk bound: Store filesystem per instance
 - POB07 02.3 build: store filesystem, retention, move by `place`, one interface: Build
 
-### [02.65]-[F51]
+### [02.64]-[F51]
 
 - POB03 01.3 zero-code Rust: OBI trial
 - POB05 02.3 stores told what runs: Derived dashboards and retention
 - POB08 03.3 derived rules and dashboards: Build
 - POB09 03.3 conditions in app instrument names: Build
 
-### [02.66]-[F52A]
+### [02.65]-[F52A]
 
 - MOD95 code-model 04 DESIGN 04.4: Environment `oncall`
 - POB10 03.3 alerts to issues: Relay issues
 - POB11 03.3 SLO condition: Objectives (BRIEF 07 [05])
 
-### [02.67]-[F52B]
+### [02.66]-[F52B]
 
 - POB12 04.3 probes from routes: Build
 - POB13 04.3 bounded by free plan limits: Build
@@ -1228,11 +1215,11 @@ Stale after `f5fab88` and `5f157c0`:
 - POB15 05.3 own envelope and DSN: OTLP exceptions
 - POB16 05.3 grouping across replicas, issues: Build
 
-### [02.68]-[F52C]
+### [02.67]-[F52C]
 
 - POB07 02.3 build: store filesystem, retention, move by `place`, one interface: Build
 
-### [02.69]-[F60]
+### [02.68]-[F60]
 
 - AF66 Codex BRIEF [06]: Generated workflow committed where GitHub requires it, drift-checked
 - SRF71 code-surface 04 [01]: `generate`, `connect`, `logs`, `sandbox`, `delete`, `rollback`, `restore`, `ci`
@@ -1242,32 +1229,32 @@ Stale after `f5fab88` and `5f157c0`:
 - POB23 06.3 typed workflow model, expression check: Owner choice with F60
 - TAR12 10 [13] whole local suite per PR, schedules for paid: CI cadence in the generated workflow
 
-### [02.70]-[F61]
+### [02.69]-[F61]
 
 - RES97 code-resolve 04 locks: Account lock across units, resume, CI takeover
 - POB19 06.3 progressive delivery needs Kubernetes: Batch watch on machines
 
-### [02.71]-[F62A]
+### [02.70]-[F62A]
 
 - SRF71 code-surface 04 [01]: `generate`, `connect`, `logs`, `sandbox`, `delete`, `rollback`, `restore`, `ci`
 - PEN10 02.4 drift as separate run: Scheduled plan reports drift
 - PCM05 01 no scheduled drift as plan: Scheduled plan drift
 - POB20 06.3 drift across every driver: Build
 
-### [02.72]-[F62B]
+### [02.71]-[F62B]
 
 - POB21 06.3 cost of small vendors: Build
 
-### [02.73]-[F62C]
+### [02.72]-[F62C]
 
 - POB22 06.3 previews with own instances: Build
 
-### [02.74]-[F63]
+### [02.73]-[F63]
 
 - LIV64 `engine_binary_arrives.rs:221-246`: Reads the release job's manifests
 - LIV80 04 [35] engine_binary_arrives: Product packages and release manifests
 
-### [02.75]-[F70]
+### [02.74]-[F70]
 
 - AF27 Codex 04 [03]: Engine installer, mover, relay may use worker; worker uses no engine crate; no duplicate installer
 - AF44 Codex 06 [04]: Step journal records operation identity at first call, pending and done outcomes, code version
@@ -1288,7 +1275,7 @@ Stale after `f5fab88` and `5f157c0`:
 - WRB06 `worker/src/postgres.rs`: No restore barrier suspending transfer: Barrier per restore window
 - WRB07 `worker/src/postgres.rs` `install`: Home rows alone: Home roles and receiver rows
 
-### [02.76]-[F71A]
+### [02.75]-[F71A]
 
 - AF47 Codex 06 [07]: Transactional sends and checkpoints as one PostgreSQL contract on the app's own transaction, bindings generated
 - WRK74 code-worker 04 [01]: Rust API: typed queues, closures, concurrency, `run` on `TERM`/`INT`
@@ -1297,21 +1284,21 @@ Stale after `f5fab88` and `5f157c0`:
 - WRK82 code-worker 04 [09]: `run` resolves and rejects as stated
 - PWK01 02.3 transactional send from four languages: Bindings
 
-### [02.77]-[F71B]
+### [02.76]-[F71B]
 
 - AF52 Codex 06 [12]: Bindings unwind through each language's cancellation; tests of suspension and shutdown
 - CGN52 code-codegen 04 [04]: `csbindgen` C# of the C interface
 - RAS16 13 [28] absent crates (`zirbana`, `worker-c`, bindings): Built
 
-### [02.78]-[F71C]
+### [02.77]-[F71C]
 
 - AF52 Codex 06 [12]: Bindings unwind through each language's cancellation; tests of suspension and shutdown
 
-### [02.79]-[F71D]
+### [02.78]-[F71D]
 
 - AF52 Codex 06 [12]: Bindings unwind through each language's cancellation; tests of suspension and shutdown
 
-### [02.80]-[F72]
+### [02.79]-[F72]
 
 - WRK51 `src/postgres.sql:5`: `paused`, `cancelled` states
 - WRK63 code-worker 03 [01]: Concurrency and rate limits by key; dedup key renamed
@@ -1325,7 +1312,7 @@ Stale after `f5fab88` and `5f157c0`:
 - PWK07 02.4 [05] adaptive slots: Resource-based slot tuning
 - PWK22 07 [05] worker rows in scope: Whole scope: all enter
 
-### [02.81]-[F80]
+### [02.80]-[F80]
 
 - RES91 code-resolve 03 [15]: Forkless RDB save for kept server
 - RES94 code-resolve 04 form levels [07]-[11]: Cluster forms, vendor forms as data, backup and restore, upgrade, `scheduling`
@@ -1338,7 +1325,7 @@ Stale after `f5fab88` and `5f157c0`:
 - PST13 03.1 forkless AOF: Forkless RDB where backed up by RDB
 - PST19 05.1 DuckDB backup and move: Embedded backup form
 
-### [02.82]-[F81]
+### [02.81]-[F81]
 
 - AF06 Codex 01 [06]: Destroy order from prior and desired topology; a move is a durable sequence (provision, copy, verify, fence, cutover, retire)
 - MOD48 `document/environment.rs:43-52,204`: `Move` honored as a derived move sequence
@@ -1351,7 +1338,7 @@ Stale after `f5fab88` and `5f157c0`:
 - PST24 08.1 database and queues moved with receipts: Move preserving receipts
 - PST26 08.1 part between machine and vendor under one plan: Move
 
-### [02.83]-[F82]
+### [02.82]-[F82]
 
 - RES15 `catalog/postgres.rs:101`: Old major's image kept for `pg_upgrade`
 - RES84 code-resolve 03 [07]: `CONNECT` revoked from `PUBLIC`; image per major
@@ -1360,44 +1347,44 @@ Stale after `f5fab88` and `5f157c0`:
 - PCM08 02 no whole part life: Version, shares, backup, restore, upgrade
 - PST03 01.1 no way back after upgrade: Old major kept
 
-### [02.84]-[F90A]
+### [02.83]-[F90A]
 
 - PNT31 08.4 WAF exclusions from apps: Derived exclusions
 - PNT32 08.4 Coraza in Traefik: Route per proxy ruling
 
-### [02.85]-[F90B]
+### [02.84]-[F90B]
 
 - PNT33 08.4 CrowdSec fail-closed: Stated failure mode
 
-### [02.86]-[F95A]
+### [02.85]-[F95A]
 
 - AF67 Codex BRIEF [07]: One relay contract; each vendor's own signature protocol; Standard Webhooks outbound
 - MOD94 code-model 04 DESIGN 04.1: Root `displayName`
 - PWK17 05.7 verify, dedup, commit before answer: Relay inbound
 
-### [02.87]-[F95B]
+### [02.86]-[F95B]
 
 - PNT05 02.4 DKIM keys generated: Engine generates DKIM
 - PWK19 05.7 mail domain records, vendor keys away from apps: Relay and DNS
 
-### [02.88]-[F95D]
+### [02.87]-[F95D]
 
 - AF67 Codex BRIEF [07]: One relay contract; each vendor's own signature protocol; Standard Webhooks outbound
 - PWK18 05.7 outbound in sender's transaction: Relay outbound
 - PWK20 05.7 relay absorbs Svix: Owner ruling
 
-### [02.89]-[F96]
+### [02.88]-[F96]
 
 - PWK21 07 [03] sandbox isolation: Ruling
 
-### [02.90]-[F100A]
+### [02.89]-[F100A]
 
 - AF40 Codex 05 [08]: Release conformance needs all four SDK languages, packaged SDKs, reviewed canonical document
 - CGN49 code-codegen 04 [01]: C# and Rust builders, C# vendor static classes
 - SRF23 `cli/emit.rs:22-42,155-158`: C# definition run and input path
 - PEN03 01.3 one-language peers: Four declaring languages
 
-### [02.91]-[F100B]
+### [02.90]-[F100B]
 
 - AF40 Codex 05 [08]: Release conformance needs all four SDK languages, packaged SDKs, reviewed canonical document
 - CGN49 code-codegen 04 [01]: C# and Rust builders, C# vendor static classes
@@ -1405,7 +1392,7 @@ Stale after `f5fab88` and `5f157c0`:
 - PEN03 01.3 one-language peers: Four declaring languages
 - RAS16 13 [28] absent crates (`zirbana`, `worker-c`, bindings): Built
 
-### [02.92]-[F102]
+### [02.91]-[F102]
 
 - SRF63 Python package: Python fixture client and act calls
 - SRF66 code-surface 03 [03]: MCP over stdio from the binary, agent configs written
@@ -1415,7 +1402,7 @@ Stale after `f5fab88` and `5f157c0`:
 - PEN17 05.3 tools vanish outside local: MCP over every environment
 - PEN20 05.3 tools take ids, ARNs: Names alone
 
-### [02.93]-[F111]
+### [02.92]-[F111]
 
 - AF04 Codex 01 [04]: Logical ownership apart from mutation scope; untaggable objects need a durable claim or explicit import
 - AF17 Codex 02 [07]: Decode CloudFormation metadata directly; Cloud Control where handlers suffice, service SDK elsewhere; no Typify before a need
@@ -1434,7 +1421,7 @@ Stale after `f5fab88` and `5f157c0`:
 - VND27 plugins 01.5 [06] replace paths: Kind rule set
 - VND29 plugins 01.5 [09]-[10] sensitive, write-only: Marks and nullification in state
 
-### [02.94]-[Z1]
+### [02.93]-[Z1]
 
 - AF60 Codex 07 [07]: Deterministic private manifests, deliberate features, both musl targets link
 - AF33 Codex 05 [01]: No custom harness; keep `rstest`, `proptest`

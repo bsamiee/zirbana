@@ -1,6 +1,6 @@
 # [CAPABILITY_MATRIX]
 
-Resource kinds Zirbana manages, reached on 2026-11-29 by crossing each first-year need of the ten companies of `docs/BRIEF.md` with its scope categories and the requests of `docs/SHAPE.md`. Sections 02 to 13 hold one row per kind, an area of BRIEF's category table each, and section 14 holds one row per kind and vendor, its vendor columns open for each vendor's read.
+Resource kinds Zirbana manages, reached on 2026-11-29 by crossing each first-year need of the ten companies of `docs/BRIEF.md` with its scope categories and the requests of `docs/SHAPE.md`. Sections 02 to 13 hold one row per kind, an area of BRIEF's category list each, its Regions area inside networking, and section 14 holds one row per kind and vendor, its vendor columns open for each vendor's read.
 
 ## [01]-[READING]
 
@@ -71,85 +71,87 @@ Forms:
 
 Requests:
 
-| [INDEX] | [KIND]              | [REQUEST]                                 | [COMPANIES]                | [OPERATIONS]                 |
-| :-----: | :------------------ | :---------------------------------------- | :------------------------- | :--------------------------- |
-|  [01]   | Relational server   | Derived `main`, `instance(postgres, ...)` | 1 to 10                    | Lifecycle, `Gate`, Move      |
-|  [02]   | Database share      | `postgres({ extensions, structure })`     | 1 to 10                    | Share                        |
-|  [03]   | Embedded database   | None                                      | 8 by year 2                | Render of volume and backup  |
-|  [04]   | Cache               | `cache()`                                 | All but 4                  | Lifecycle, Share of a prefix |
-|  [05]   | Kept key-value      | `kv()`                                    | 3, 4, 5, 9                 | Lifecycle                    |
-|  [06]   | Queue               | `queue()`, `receive(queue)`               | 1 to 10                    | Share                        |
-|  [07]   | Stream              | `stream({ retention })`                   | 5, 7                       | Share                        |
-|  [08]   | Object storage      | Derived from `forms`                      | 1 to 10                    | Lifecycle                    |
-|  [09]   | Bucket and key      | `bucket({ public, expire, lock })`        | 1 to 10                    | Lifecycle, Share of a key    |
-|  [10]   | State bucket        | Derived `<backend>-state`                 | 1 to 10                    | Bootstrap                    |
-|  [11]   | Analytical database | `clickhouse({ structure, streams })`      | 4, 7, 10, with 6 by year 2 | Lifecycle, Share             |
-|  [12]   | Vector index        | `extensions: ['vector']` of `postgres()`  | 3                          | Share                        |
-|  [13]   | Time series         | None                                      | 5                          | Unstated                     |
-|  [14]   | Search index        | None                                      | 1, 2, 3, 9                 | Share                        |
+| [INDEX] | [KIND]              | [REQUEST]                                     | [COMPANIES]                | [OPERATIONS]                 |
+| :-----: | :------------------ | :-------------------------------------------- | :------------------------- | :--------------------------- |
+|  [01]   | Relational server   | Derived `main`, `instance(postgres, ...)`     | 1 to 10                    | Lifecycle, `Gate`, Move      |
+|  [02]   | Database share      | `postgres({ extensions, structure })`         | 1 to 10                    | Share                        |
+|  [03]   | Embedded database   | None                                          | 8 by year 2                | Render of volume and backup  |
+|  [04]   | Cache               | `cache()`                                     | All but 4                  | Lifecycle, Share of a prefix |
+|  [05]   | Kept key-value      | `kv()`                                        | 3, 4, 5, 9                 | Lifecycle                    |
+|  [06]   | Queue               | `queue()`, `receive(queue)`                   | 1 to 10                    | Share                        |
+|  [07]   | Stream              | `stream({ retention })`                       | 5, 7                       | Share                        |
+|  [08]   | Object storage      | Derived from `forms`                          | 1 to 10                    | Lifecycle                    |
+|  [09]   | Bucket and key      | `bucket({ public, expire, lock })`            | 1 to 10                    | Lifecycle, Share of a key    |
+|  [10]   | State bucket        | Derived `<backend>-state`                     | 1 to 10                    | Bootstrap                    |
+|  [11]   | Analytical database | `clickhouse({ structure, streams })`          | 4, 7, 10, with 6 by year 2 | Lifecycle, Share             |
+|  [12]   | Vector index        | `extensions: ['vector']` of `postgres()`      | 3                          | Share                        |
+|  [13]   | Time series         | `clickhouse({ structure, streams })`          | 5                          | Share                        |
+|  [14]   | Search index        | `postgres({ extensions: ['pg_textsearch'] })` | 1, 2, 3, 9                 | Share                        |
 
 Forms:
 
-| [INDEX] | [KIND]              | [SELF_HOSTED]                                             | [HOSTED]                                               |
-| :-----: | :------------------ | :-------------------------------------------------------- | :----------------------------------------------------- |
-|  [01]   | Relational server   | PostgreSQL with PgBouncer, CloudNativePG under K3s        | `neon.postgres()`, companies run Supabase and RDS      |
-|  [02]   | Database share      | Database and roles on its server                          | Database and role in a Neon project                    |
-|  [03]   | Embedded database   | SQLite or DuckDB, a file on a volume                      | None: library inside its app                           |
-|  [04]   | Cache               | Valkey, one server every app's cache shares               | `aiven.cache()`, companies run ElastiCache and Upstash |
-|  [05]   | Kept key-value      | Valkey server per request, never evicting                 | None: refused by name with its vendor facts            |
-|  [06]   | Queue               | Work schema in its receiver's PostgreSQL database         | None of its own: relational form                       |
-|  [07]   | Stream              | Work schema database on PostgreSQL                        | None of its own: relational form                       |
-|  [08]   | Object storage      | SeaweedFS, RustFS under `members`                         | `cloudflare.r2()`, S3, Cloud Storage, Azure Blob       |
-|  [09]   | Bucket and key      | Bucket and IAM key on SeaweedFS                           | Bucket and key at its object storage form              |
-|  [10]   | State bucket        | Files under home with `local` alone                       | Bucket at its backend's object storage form            |
-|  [11]   | Analytical database | ClickHouse server, database and user                      | ClickHouse Cloud                                       |
-|  [12]   | Vector index        | Extension pgvector in PostgreSQL's image                  | Relational form, companies run turbopuffer             |
-|  [13]   | Time series         | No member stated, TimescaleDB unverified on PostgreSQL 19 | Companies run Timescale Cloud                          |
-|  [14]   | Search index        | `pg_textsearch` in PostgreSQL's image                     | Companies run Meilisearch, OpenSearch, Algolia         |
+| [INDEX] | [KIND]              | [SELF_HOSTED]                                  | [HOSTED]                                                          |
+| :-----: | :------------------ | :--------------------------------------------- | :---------------------------------------------------------------- |
+|  [01]   | Relational server   | PostgreSQL, PgBouncer, CloudNativePG under K3s | `neon.postgres()`, companies run Supabase and RDS                 |
+|  [02]   | Database share      | Database and roles on its server               | Database and role in a Neon project                               |
+|  [03]   | Embedded database   | SQLite or DuckDB, a file on a volume           | None: library inside its app                                      |
+|  [04]   | Cache               | Valkey, one server every app's cache shares    | `aiven.cache()`, companies run ElastiCache and Upstash            |
+|  [05]   | Kept key-value      | Valkey server per request, never evicting      | None: refused by name with its vendor facts                       |
+|  [06]   | Queue               | Work schema in its receiver's database         | None of its own: relational form                                  |
+|  [07]   | Stream              | Work schema database on PostgreSQL             | None of its own: relational form                                  |
+|  [08]   | Object storage      | SeaweedFS, RustFS under `members`              | `cloudflare.r2()`, `aws.s3()`, `google.storage()`, `azure.blob()` |
+|  [09]   | Bucket and key      | Bucket and IAM key on SeaweedFS                | Bucket and key at its form, S3's `public` a distribution          |
+|  [10]   | State bucket        | Files under home with `local` alone            | Bucket at its backend's object storage form                       |
+|  [11]   | Analytical database | ClickHouse server, database and user           | ClickHouse Cloud                                                  |
+|  [12]   | Vector index        | Extension pgvector in PostgreSQL's image       | Relational form, companies run turbopuffer                        |
+|  [13]   | Time series         | Table of its app's analytical database         | Analytical form's                                                 |
+|  [14]   | Search index        | `pg_textsearch` in PostgreSQL's image          | Relational form's, refused on Neon, lacking `pg_textsearch`       |
 
 ## [04]-[NETWORKING]
 
-Region comes from BRIEF's scope list, which holds regions with routing and data residency, where its category table holds no region row.
+Region sits here for BRIEF's Regions area, since routing, data residency, and cells reach a region through records and each machine vendor's regions.
 
 Requests:
 
-| [INDEX] | [KIND]             | [REQUEST]                                 | [COMPANIES]                      | [OPERATIONS]                      |
-| :-----: | :----------------- | :---------------------------------------- | :------------------------------- | :-------------------------------- |
-|  [01]   | DNS zone           | `zone: cloudflare.zone(domain)`           | 1 to 10                          | Read alone, `Import`              |
-|  [02]   | DNS record         | Derived per route, mail domain, challenge | 1 to 10                          | Lifecycle                         |
-|  [03]   | Certificate        | Derived per self-hosted host              | 1 to 10                          | `Create`, `Update` at renewal     |
-|  [04]   | Edge host          | Derived per route                         | 1 to 10                          | Lifecycle, Move between forms     |
-|  [05]   | Tunnel             | `forms: [cloudflare.tunnel()]`            | None named apart from edge       | Lifecycle                         |
-|  [06]   | CDN cache          | Derived per tunnelled host                | 1 to 10, 6 on more CDNs than one | Lifecycle                         |
-|  [07]   | Route              | `route(target, {...})`, derived           | 1 to 10                          | Render                            |
-|  [08]   | Balancing          | `place(thing, { replicas })`              | 1 to 10                          | Render                            |
-|  [09]   | Service address    | Process reference under `needs`           | 1 to 10                          | Render                            |
-|  [10]   | Tailnet            | `network: tailscale.tailnet()`            | 1 to 10                          | Read alone                        |
-|  [11]   | Tailnet key        | Derived per machine                       | 1 to 10                          | `Create`, `Delete`                |
-|  [12]   | Tailnet policy     | Derived tags, grants, routes, SSH rules   | 1 to 10                          | `Read`, `Update` under `If-Match` |
-|  [13]   | Client certificate | `route(target, { ca })`, `{ tcp }` port   | 4, 5                             | Render                            |
-|  [14]   | Fixed egress       | None                                      | 1, 2, 3, 4, 6, 10                | Unstated                          |
-|  [15]   | Region             | None: second environment or one value     | 2, 4, 7, and 7 of 10 by year 2   | Move                              |
+| [INDEX] | [KIND]             | [REQUEST]                                 | [COMPANIES]                      | [OPERATIONS]                        |
+| :-----: | :----------------- | :---------------------------------------- | :------------------------------- | :---------------------------------- |
+|  [01]   | DNS zone           | `zone: cloudflare.zone(domain)`           | 1 to 10                          | Read alone, `Import`                |
+|  [02]   | DNS record         | Derived per route, mail domain, challenge | 1 to 10                          | Lifecycle                           |
+|  [03]   | Certificate        | Derived per self-hosted host              | 1 to 10                          | `Create`, `Update` at renewal       |
+|  [04]   | Edge host          | Derived per route                         | 1 to 10                          | Lifecycle, Move between forms       |
+|  [05]   | Tunnel             | `forms: [cloudflare.tunnel()]`            | None named apart from edge       | Lifecycle                           |
+|  [06]   | CDN cache          | Derived per tunnelled host                | 1 to 10, 6 on more CDNs than one | Lifecycle                           |
+|  [07]   | Route              | `route(target, {...})`, derived           | 1 to 10                          | Render                              |
+|  [08]   | Balancing          | `place(thing, { replicas })`              | 1 to 10                          | Render                              |
+|  [09]   | Service address    | Process reference under `needs`           | 1 to 10                          | Render                              |
+|  [10]   | Tailnet            | `network: tailscale.tailnet()`            | 1 to 10                          | Read alone                          |
+|  [11]   | Tailnet key        | Derived per machine                       | 1 to 10                          | `Create`, `Delete`                  |
+|  [12]   | Tailnet policy     | Derived tags, grants, routes, SSH rules   | 1 to 10                          | `Read`, `Update` under `If-Match`   |
+|  [13]   | Client certificate | `route(target, { ca })`, `{ tcp }` port   | 4, 5                             | Render                              |
+|  [14]   | Fixed egress       | None                                      | 1, 2, 3, 4, 6, 10                | Unstated                            |
+|  [15]   | Region             | None: second environment or one value     | 2, 4, 7, and 7 of 10 by year 2   | Move                                |
+|  [16]   | Signed playback    | None                                      | 6                                | Lifecycle of its CDN's rule or keys |
 
 Forms:
 
-| [INDEX] | [KIND]             | [SELF_HOSTED]                                       | [HOSTED]                                           |
-| :-----: | :----------------- | :-------------------------------------------------- | :------------------------------------------------- |
-|  [01]   | DNS zone           | None: a zone sits at its vendor                     | `cloudflare.zone`                                  |
-|  [02]   | DNS record         | None: records sit at their zone's vendor            | Record at its zone's vendor, owned by its comment  |
-|  [03]   | Certificate        | Engine's ACME DNS-01 order, renewed by ARI          | Cloudflare's certificate under its tunnel          |
-|  [04]   | Edge host          | Records per machine, Traefik on each                | `cloudflare.tunnel()`                              |
-|  [05]   | Tunnel             | None: tailnet carries private traffic               | Cloudflare Tunnel, connector token, CNAME per host |
-|  [06]   | CDN cache          | None: origin headers alone                          | Cloudflare Cache Rule, Bunny, Fastly               |
-|  [07]   | Route              | Traefik router, Gateway API route under K3s         | Host at its edge form                              |
-|  [08]   | Balancing          | Traefik on every machine over every replica         | Tunnel's nearest connector                         |
-|  [09]   | Service address    | Container name, tailnet address, cluster Service    | None: an address inside its backend                |
-|  [10]   | Tailnet            | None stated                                         | Tailnet its Tailscale credential owns              |
-|  [11]   | Tailnet key        | None                                                | Tailscale auth key                                 |
-|  [12]   | Tailnet policy     | None                                                | Fragment of Tailscale's policy file                |
-|  [13]   | Client certificate | Traefik client certificate check, TCP router by SNI | None: Tunnel sends it to self-hosted edge          |
-|  [14]   | Fixed egress       | NAT on a machine, by companies                      | Companies run vendor NAT                           |
-|  [15]   | Region             | Environment per region                              | Regions of each machine vendor                     |
+| [INDEX] | [KIND]             | [SELF_HOSTED]                                       | [HOSTED]                                                    |
+| :-----: | :----------------- | :-------------------------------------------------- | :---------------------------------------------------------- |
+|  [01]   | DNS zone           | None: a zone sits at its vendor                     | `cloudflare.zone`                                           |
+|  [02]   | DNS record         | None: records sit at their zone's vendor            | Record at its zone's vendor, owned by its comment           |
+|  [03]   | Certificate        | Engine's ACME DNS-01 order, renewed by ARI          | Cloudflare's certificate under its tunnel                   |
+|  [04]   | Edge host          | Records per machine, Traefik on each                | `cloudflare.tunnel()`                                       |
+|  [05]   | Tunnel             | None: tailnet carries private traffic               | Cloudflare Tunnel, connector token, CNAME per host          |
+|  [06]   | CDN cache          | None: origin headers alone                          | Cloudflare Cache Rule, Bunny, Fastly                        |
+|  [07]   | Route              | Traefik router, Gateway API route under K3s         | Host at its edge form                                       |
+|  [08]   | Balancing          | Traefik on every machine over every replica         | Tunnel's nearest connector                                  |
+|  [09]   | Service address    | Container name, tailnet address, cluster Service    | None: an address inside its backend                         |
+|  [10]   | Tailnet            | None stated                                         | Tailnet its Tailscale credential owns                       |
+|  [11]   | Tailnet key        | None                                                | Tailscale auth key                                          |
+|  [12]   | Tailnet policy     | None                                                | Fragment of Tailscale's policy file                         |
+|  [13]   | Client certificate | Traefik client certificate check, TCP router by SNI | None: Tunnel sends it to self-hosted edge                   |
+|  [14]   | Fixed egress       | NAT on a machine, by companies                      | Companies run vendor NAT                                    |
+|  [15]   | Region             | Environment per region                              | Regions of each machine vendor                              |
+|  [16]   | Signed playback    | Presigned `GET` per segment through the proxy       | WAF HMAC rule, Bunny token, Fastly snippet, CloudFront keys |
 
 ## [05]-[IDENTITY]
 
@@ -238,24 +240,26 @@ Requests:
 |  [11]   | Drift               | Daily `maintain` job                        | None named        | `Read`                                 |
 |  [12]   | Cost                | None, `plan` prints it                      | 3, 5, 6, 7, 8, 10 | `Read`                                 |
 |  [13]   | Feature flag        | `flags()` with `set` rows                   | 1, 2, 3, 4, 5, 8  | Render                                 |
+|  [14]   | Connection drain    | Derived per release batch                   | 1, 2, 3, 5, 8     | `Cutover` of each batch                |
 
 Forms:
 
-| [INDEX] | [KIND]              | [SELF_HOSTED]                                | [HOSTED]                                          |
-| :-----: | :------------------ | :------------------------------------------- | :------------------------------------------------ |
-|  [01]   | Image build         | BuildKit on its building daemon              | None stated, companies run Depot and Blacksmith   |
-|  [02]   | Registry            | Deployer's registry over SSH, K3s's registry | Pulls from GHCR, `registry.digitalocean.com`, ECR |
-|  [03]   | Repository          | None                                         | GitHub repository, imported                       |
-|  [04]   | Actions secret      | None                                         | GitHub Actions secret                             |
-|  [05]   | Workflow file       | Committed file and `actions.lock`            | None: file in its repository                      |
-|  [06]   | Runner              | Daemon on a machine                          | GitHub registration token                         |
-|  [07]   | Release             | Release manifest and operation in its store  | None: engine's own steps                          |
-|  [08]   | Rollback            | Kept manifests and image archives            | None: engine's own steps                          |
-|  [09]   | Preview             | Copy on its environment's machines           | Companies run Neon branches                       |
-|  [10]   | Structure migration | Diff tool against its server                 | Same diff against its hosted form                 |
-|  [11]   | Drift               | `Read` of each kind                          | None: each kind's own read                        |
-|  [12]   | Cost                | Modeled from dated prices                    | Vendor price APIs                                 |
-|  [13]   | Feature flag        | OFREP served by flagd                        | Companies run LaunchDarkly                        |
+| [INDEX] | [KIND]              | [SELF_HOSTED]                                             | [HOSTED]                                             |
+| :-----: | :------------------ | :-------------------------------------------------------- | :--------------------------------------------------- |
+|  [01]   | Image build         | BuildKit on its building daemon                           | None stated, companies run Depot and Blacksmith      |
+|  [02]   | Registry            | Deployer's registry over SSH, K3s's registry              | Pulls from GHCR, `registry.digitalocean.com`, ECR    |
+|  [03]   | Repository          | None                                                      | GitHub repository, imported                          |
+|  [04]   | Actions secret      | None                                                      | GitHub Actions secret                                |
+|  [05]   | Workflow file       | Committed file and `actions.lock`                         | None: file in its repository                         |
+|  [06]   | Runner              | Daemon on a machine                                       | GitHub registration token                            |
+|  [07]   | Release             | Release manifest and operation in its store               | None: engine's own steps                             |
+|  [08]   | Rollback            | Kept manifests and image archives                         | None: engine's own steps                             |
+|  [09]   | Preview             | Copy on its environment's machines                        | Companies run Neon branches                          |
+|  [10]   | Structure migration | Diff tool against its server                              | Same diff against its hosted form                    |
+|  [11]   | Drift               | `Read` of each kind                                       | None: each kind's own read                           |
+|  [12]   | Cost                | Modeled from dated prices                                 | Vendor price APIs                                    |
+|  [13]   | Feature flag        | OFREP served by flagd                                     | Companies run LaunchDarkly                           |
+|  [14]   | Connection drain    | Proxy drain within route `timeout`, K3s `preStop` `sleep` | None: a connector's stop ends long-lived connections |
 
 ## [08]-[BACKGROUND_WORK]
 
@@ -336,7 +340,7 @@ Requests:
 |  [05]   | Mail key            | Derived per mail domain                | All but 6            | `Create`, `Delete`                        |
 |  [06]   | Mail send           | Message on a `mail()` queue            | All but 6            | Runtime                                   |
 |  [07]   | Push                | None                                   | 1, 4, 5, 8           | Runtime, Read alone of keys a person made |
-|  [08]   | SMS                 | None                                   | Within 1, 4, 5, 8    | Unstated                                  |
+|  [08]   | SMS                 | None                                   | Within 1, 4, 5, 8    | Lifecycle of its sender, Runtime          |
 |  [09]   | Payment events      | `stripe.events([...])`                 | 1, 2, 3, 4, 7, 9, 10 | Lifecycle, Runtime                        |
 |  [10]   | Model call          | None                                   | 3                    | Unstated                                  |
 |  [11]   | On-call destination | `oncall: [pagerduty.service(...)]`     | None named           | Lifecycle, Runtime                        |
@@ -352,7 +356,7 @@ Forms:
 |  [05]   | Mail key            | None                                       | Resend key scoped to its domain               |
 |  [06]   | Mail send           | Relay over SMTP to Stalwart                | Resend `POST /emails`                         |
 |  [07]   | Push                | Companies run ntfy                         | APNs, FCM, companies run Expo                 |
-|  [08]   | SMS                 | None stated                                | Companies run Twilio                          |
+|  [08]   | SMS                 | None: carriers alone deliver               | Telnyx, companies run Twilio                  |
 |  [09]   | Payment events      | None: payments exist at a vendor alone     | Stripe event destination, companies run Adyen |
 |  [10]   | Model call          | Serving by vLLM or SGLang on a GPU machine | Model providers' APIs, OpenRouter             |
 |  [11]   | On-call destination | Repository issue                           | PagerDuty service                             |
@@ -361,19 +365,23 @@ Forms:
 
 Requests:
 
-| [INDEX] | [KIND]            | [REQUEST]                                     | [COMPANIES] | [OPERATIONS] |
-| :-----: | :---------------- | :-------------------------------------------- | :---------- | :----------- |
-|  [01]   | API gateway       | None                                          | 10          | Unstated     |
-|  [02]   | Inference gateway | None                                          | 3           | Unstated     |
-|  [03]   | MQTT ingress      | Process `port: { tcp }`, `route(..., { ca })` | 5           | Render       |
+| [INDEX] | [KIND]              | [REQUEST]                      | [COMPANIES] | [OPERATIONS]                           |
+| :-----: | :------------------ | :----------------------------- | :---------- | :------------------------------------- |
+|  [01]   | API gateway         | None                           | 10          | Unstated                               |
+|  [02]   | Inference gateway   | None                           | 3           | Unstated                               |
+|  [03]   | MQTT ingress        | `mqtt()` under `needs`         | 5           | Render                                 |
+|  [04]   | Metered usage       | Derived from `keys({ limit })` | 10          | Runtime, Lifecycle of a meter          |
+|  [05]   | Over-the-air update | None                           | 5           | Lifecycle, `Create` of each deployment |
 
 Forms:
 
-| [INDEX] | [KIND]            | [SELF_HOSTED]                                                     | [HOSTED]                            |
-| :-----: | :---------------- | :---------------------------------------------------------------- | :---------------------------------- |
-|  [01]   | API gateway       | Forward authentication at Traefik                                 | None stated                         |
-|  [02]   | Inference gateway | Companies run LiteLLM and Agent Router                            | Companies run Cloudflare AI Gateway |
-|  [03]   | MQTT ingress      | Broker as a container behind a TCP router, broker member unstated | Companies run vendor brokers        |
+| [INDEX] | [KIND]              | [SELF_HOSTED]                                          | [HOSTED]                                   |
+| :-----: | :------------------ | :----------------------------------------------------- | :----------------------------------------- |
+|  [01]   | API gateway         | Forward authentication at Traefik                      | None stated                                |
+|  [02]   | Inference gateway   | Companies run LiteLLM and Agent Router                 | Companies run Cloudflare AI Gateway        |
+|  [03]   | MQTT ingress        | Eclipse Mosquitto behind a `{ tcp }` route on 8883     | Companies run vendor brokers               |
+|  [04]   | Metered usage       | Gateway's count per key and minute into `<key>.events` | Stripe meter, its events sent by the relay |
+|  [05]   | Over-the-air update | Mender server, Apache-2.0                              | Hosted Mender                              |
 
 ## [13]-[DATA_PIPELINES]
 
@@ -395,7 +403,7 @@ Forms:
 
 ## [14]-[VENDOR_ROWS]
 
-One row per kind and vendor, where a builder names the vendor or a hosted form of that kind needs it; a vendor companies run with no builder takes a row once a builder enters.
+One row per kind and vendor, where a builder names the vendor, a hosted form of that kind needs it, or the kind holds no form but a vendor's; a vendor companies run with no builder takes a row once a builder enters.
 
 Vendor columns each row takes beside `[OBJECT]`:
 
@@ -416,132 +424,149 @@ Vendor columns each row takes beside `[OBJECT]`:
 
 Azure and Google Cloud take a machine's access key inside their machine resource, as `osProfile` and `ssh-keys` metadata, so neither holds an access key row.
 
-| [INDEX] | [KIND]           | [VENDOR]      | [OBJECT]                     |
-| :-----: | :--------------- | :------------ | :--------------------------- |
-|  [01]   | Rented machine   | DigitalOcean  | Droplet                      |
-|  [02]   | Rented machine   | AWS           | EC2 instance                 |
-|  [03]   | Rented machine   | Azure         | Virtual machine              |
-|  [04]   | Rented machine   | Google Cloud  | Compute Engine instance      |
-|  [05]   | Rented machine   | Incus         | Instance                     |
-|  [06]   | Access key       | DigitalOcean  | SSH key                      |
-|  [07]   | Access key       | AWS           | Key pair                     |
-|  [08]   | Firewall         | DigitalOcean  | Firewall                     |
-|  [09]   | Firewall         | AWS           | Security group               |
-|  [10]   | Firewall         | Azure         | Network security group       |
-|  [11]   | Firewall         | Google Cloud  | Firewall rule                |
-|  [12]   | Volume           | DigitalOcean  | Volume                       |
-|  [13]   | Volume           | AWS           | EBS volume                   |
-|  [14]   | Volume           | Azure         | Managed disk                 |
-|  [15]   | Volume           | Google Cloud  | Persistent disk              |
-|  [16]   | Movable address  | DigitalOcean  | Reserved IP                  |
-|  [17]   | Movable address  | AWS           | Elastic IP                   |
-|  [18]   | Movable address  | Azure         | Public IP address            |
-|  [19]   | Movable address  | Google Cloud  | Static external address      |
-|  [20]   | DNS zone         | Cloudflare    | Zone                         |
-|  [21]   | DNS record       | Cloudflare    | DNS record                   |
-|  [22]   | Certificate      | Let's Encrypt | ACME order                   |
-|  [23]   | Tunnel           | Cloudflare    | Tunnel and connector token   |
-|  [24]   | CDN cache        | Cloudflare    | Cache Rule                   |
-|  [25]   | CDN cache        | Bunny         | Pull zone                    |
-|  [26]   | CDN cache        | Fastly        | Service                      |
-|  [27]   | Tailnet          | Tailscale     | Tailnet                      |
-|  [28]   | Tailnet key      | Tailscale     | Auth key                     |
-|  [29]   | Tailnet policy   | Tailscale     | Policy file fragment         |
-|  [30]   | Machine identity | Tailscale     | Workload identity credential |
+| [INDEX] | [KIND]           | [VENDOR]      | [OBJECT]                       |
+| :-----: | :--------------- | :------------ | :----------------------------- |
+|  [01]   | Rented machine   | DigitalOcean  | Droplet                        |
+|  [02]   | Rented machine   | AWS           | EC2 instance                   |
+|  [03]   | Rented machine   | Azure         | Virtual machine                |
+|  [04]   | Rented machine   | Google Cloud  | Compute Engine instance        |
+|  [05]   | Rented machine   | Incus         | Instance                       |
+|  [06]   | Access key       | DigitalOcean  | SSH key                        |
+|  [07]   | Access key       | AWS           | Key pair                       |
+|  [08]   | Firewall         | DigitalOcean  | Firewall                       |
+|  [09]   | Firewall         | AWS           | Security group                 |
+|  [10]   | Firewall         | Azure         | Network security group         |
+|  [11]   | Firewall         | Google Cloud  | Firewall rule                  |
+|  [12]   | Volume           | DigitalOcean  | Volume                         |
+|  [13]   | Volume           | AWS           | EBS volume                     |
+|  [14]   | Volume           | Azure         | Managed disk                   |
+|  [15]   | Volume           | Google Cloud  | Persistent disk                |
+|  [16]   | Movable address  | DigitalOcean  | Reserved IP                    |
+|  [17]   | Movable address  | AWS           | Elastic IP                     |
+|  [18]   | Movable address  | Azure         | Public IP address              |
+|  [19]   | Movable address  | Google Cloud  | Static external address        |
+|  [20]   | DNS zone         | Cloudflare    | Zone                           |
+|  [21]   | DNS record       | Cloudflare    | DNS record                     |
+|  [22]   | Certificate      | Let's Encrypt | ACME order                     |
+|  [23]   | Tunnel           | Cloudflare    | Tunnel and connector token     |
+|  [24]   | CDN cache        | Cloudflare    | Cache Rule                     |
+|  [25]   | CDN cache        | Bunny         | Pull zone                      |
+|  [26]   | CDN cache        | Fastly        | Service                        |
+|  [27]   | Tailnet          | Tailscale     | Tailnet                        |
+|  [28]   | Tailnet key      | Tailscale     | Auth key                       |
+|  [29]   | Tailnet policy   | Tailscale     | Policy file fragment           |
+|  [30]   | Machine identity | Tailscale     | Workload identity credential   |
+|  [31]   | Signed playback  | Cloudflare    | HMAC rule and URL rewrite rule |
+|  [32]   | Signed playback  | Bunny         | Pull zone token authentication |
+|  [33]   | Signed playback  | Fastly        | Snippet and private dictionary |
+|  [34]   | Signed playback  | AWS           | CloudFront public key          |
+|  [35]   | Signed playback  | AWS           | CloudFront key group           |
 
 Vendor documents and SDKs were read on 2026-11-29. Each `[INDEX]` below names the row above, and `[ROW]` does in the table splitting a row across lines.
 
 Clients:
 
-| [INDEX] | [CLIENT]                                                                                                       |
-| :-----: | :------------------------------------------------------------------------------------------------------------- |
-|  [01]   | Generated over DigitalOcean's `spec-ci/DigitalOcean-public.v2.yaml`, OpenAPI 3.0.0, no official Rust SDK       |
-|  [02]   | `aws-sdk-cloudcontrol` over `AWS::EC2::Instance`, `aws-sdk-ec2` for reads by tag                               |
-|  [03]   | Generated over `ComputeRP.json` 2026-04-01 and `virtualNetwork.json` 2026-05-01, Swagger 2.0, `azure_identity` |
-|  [04]   | `google-cloud-compute-v1`, over Compute's Discovery revision 20261106                                          |
-|  [05]   | Generated over `lxc/incus` `doc/rest-api.yaml`, Swagger 2.0, no Rust SDK                                       |
-|  [06]   | DigitalOcean's generated client                                                                                |
-|  [07]   | `aws-sdk-cloudcontrol` over `AWS::EC2::KeyPair`                                                                |
-|  [08]   | DigitalOcean's generated client                                                                                |
-|  [09]   | `aws-sdk-cloudcontrol` over `AWS::EC2::SecurityGroup`, `aws-sdk-ec2` for reads by tag                          |
-|  [10]   | Generated over `virtualNetwork.json` 2026-05-01                                                                |
-|  [11]   | `google-cloud-compute-v1`                                                                                      |
-|  [12]   | DigitalOcean's generated client                                                                                |
-|  [13]   | `aws-sdk-cloudcontrol` over `AWS::EC2::Volume` and `AWS::EC2::VolumeAttachment`, `aws-sdk-ec2` for reads       |
-|  [14]   | Generated over `DiskRP.json` 2026-03-02, Swagger 2.0                                                           |
-|  [15]   | `google-cloud-compute-v1`                                                                                      |
-|  [16]   | DigitalOcean's generated client                                                                                |
-|  [17]   | `aws-sdk-cloudcontrol` over `AWS::EC2::EIP` and `AWS::EC2::EIPAssociation`, `aws-sdk-ec2` for reads            |
-|  [18]   | Generated over `virtualNetwork.json` 2026-05-01                                                                |
-|  [19]   | `google-cloud-compute-v1`                                                                                      |
-|  [20]   | Generated over `cloudflare/api-schemas` `openapi.json`, OpenAPI 3.0.3, since `cloudflare` 0.14.0 is unfinished |
-|  [21]   | Cloudflare's generated client                                                                                  |
-|  [22]   | `instant-acme` (`djc/instant-acme`, community), over RFC 8555 and RFC 9773 renewal information                 |
-|  [23]   | Cloudflare's generated client                                                                                  |
-|  [24]   | Cloudflare's generated client                                                                                  |
-|  [25]   | Generated over `core-api-public-docs.b-cdn.net/docs/v3/public.json`, OpenAPI 3.0.0, no Rust SDK                |
-|  [26]   | `fastly-api` (`fastly/fastly-rust`), official, generated from a Fastly OpenAPI document of unresolved location |
-|  [27]   | Generated over `api.tailscale.com/api/v2?outputOpenapiSchema=true`, OpenAPI 3.1.0, no Rust SDK                 |
-|  [28]   | Tailscale's generated client                                                                                   |
-|  [29]   | Tailscale's generated client                                                                                   |
-|  [30]   | Tailscale's generated client                                                                                   |
+| [INDEX] | [BOUNDARY]  | [CLIENT]                                                                                                       |
+| :-----: | :---------- | :------------------------------------------------------------------------------------------------------------- |
+|  [01]   | Provisioned | Generated over DigitalOcean's `spec-ci/DigitalOcean-public.v2.yaml`, OpenAPI 3.0.0, no official Rust SDK       |
+|  [02]   | Provisioned | `aws-sdk-cloudcontrol` over `AWS::EC2::Instance`, `aws-sdk-ec2` for reads by tag                               |
+|  [03]   | Provisioned | Generated over `ComputeRP.json` 2026-04-01 and `virtualNetwork.json` 2026-05-01, Swagger 2.0, `azure_identity` |
+|  [04]   | Provisioned | `google-cloud-compute-v1`, over Compute's Discovery revision 20261106                                          |
+|  [05]   | Provisioned | Generated over `lxc/incus` `doc/rest-api.yaml`, Swagger 2.0, no Rust SDK                                       |
+|  [06]   | Provisioned | DigitalOcean's generated client                                                                                |
+|  [07]   | Provisioned | `aws-sdk-cloudcontrol` over `AWS::EC2::KeyPair`                                                                |
+|  [08]   | Provisioned | DigitalOcean's generated client                                                                                |
+|  [09]   | Provisioned | `aws-sdk-cloudcontrol` over `AWS::EC2::SecurityGroup`, `aws-sdk-ec2` for reads by tag                          |
+|  [10]   | Provisioned | Generated over `virtualNetwork.json` 2026-05-01                                                                |
+|  [11]   | Provisioned | `google-cloud-compute-v1`                                                                                      |
+|  [12]   | Provisioned | DigitalOcean's generated client                                                                                |
+|  [13]   | Provisioned | `aws-sdk-cloudcontrol` over `AWS::EC2::Volume` and `AWS::EC2::VolumeAttachment`, `aws-sdk-ec2` for reads       |
+|  [14]   | Provisioned | Generated over `DiskRP.json` 2026-03-02, Swagger 2.0                                                           |
+|  [15]   | Provisioned | `google-cloud-compute-v1`                                                                                      |
+|  [16]   | Provisioned | DigitalOcean's generated client                                                                                |
+|  [17]   | Provisioned | `aws-sdk-cloudcontrol` over `AWS::EC2::EIP` and `AWS::EC2::EIPAssociation`, `aws-sdk-ec2` for reads            |
+|  [18]   | Provisioned | Generated over `virtualNetwork.json` 2026-05-01                                                                |
+|  [19]   | Provisioned | `google-cloud-compute-v1`                                                                                      |
+|  [20]   | Provisioned | Generated over `cloudflare/api-schemas` `openapi.json`, OpenAPI 3.0.3, since `cloudflare` 0.14.0 is unfinished |
+|  [21]   | Provisioned | Cloudflare's generated client                                                                                  |
+|  [22]   | Provisioned | `instant-acme` (`djc/instant-acme`, community), over RFC 8555 and RFC 9773 renewal information                 |
+|  [23]   | Provisioned | Cloudflare's generated client                                                                                  |
+|  [24]   | Provisioned | Cloudflare's generated client                                                                                  |
+|  [25]   | Provisioned | Generated over `core-api-public-docs.b-cdn.net/docs/v3/public.json`, OpenAPI 3.0.0, no Rust SDK                |
+|  [26]   | Provisioned | `fastly-api` (`fastly/fastly-rust`), official, generated from a Fastly OpenAPI document of unresolved location |
+|  [27]   | Provisioned | Generated over `api.tailscale.com/api/v2?outputOpenapiSchema=true`, OpenAPI 3.1.0, no Rust SDK                 |
+|  [28]   | Provisioned | Tailscale's generated client                                                                                   |
+|  [29]   | Provisioned | Tailscale's generated client                                                                                   |
+|  [30]   | Provisioned | Tailscale's generated client                                                                                   |
+|  [31]   | Provisioned | Cloudflare's generated client                                                                                  |
+|  [32]   | Provisioned | Bunny's generated client, its Rust signer absent from crates.io                                                |
+|  [33]   | Provisioned | `fastly-api`                                                                                                   |
+|  [34]   | Provisioned | `aws-sdk-cloudcontrol` over `AWS::CloudFront::PublicKey`                                                       |
+|  [35]   | Provisioned | `aws-sdk-cloudcontrol` over `AWS::CloudFront::KeyGroup`, `aws-sdk-cloudfront` for its distributions            |
 
 Operations:
 
-| [INDEX] | [ROW] | [OPERATION_IDS]                                                                                                       |
-| :-----: | :---: | :-------------------------------------------------------------------------------------------------------------------- |
-|  [01]   | [01]  | `droplets_create`, `droplets_get`, `droplets_list`, `droplets_destroy`, `tags_assign_resources`                       |
-|  [02]   | [01]  | `dropletActions_post` (resize, rename, power, IPv6), `dropletActions_get`                                             |
-|  [03]   | [02]  | `CreateResource`, `GetResource`, `UpdateResource`, `DeleteResource`, `GetResourceRequestStatus`                       |
-|  [04]   | [02]  | `ListResourceRequests`, `DescribeInstances`                                                                           |
-|  [05]   | [03]  | `VirtualMachines_CreateOrUpdate`, `VirtualMachines_Get`, `VirtualMachines_Update`, `VirtualMachines_Delete`           |
-|  [06]   | [03]  | `ResourceGroups_CreateOrUpdate`, `VirtualNetworks_CreateOrUpdate`, `Subnets_CreateOrUpdate`                           |
-|  [07]   | [03]  | `NetworkInterfaces_CreateOrUpdate`                                                                                    |
-|  [08]   | [04]  | `instances.insert`, `instances.get`, `instances.list`, `instances.delete`, `instances.setLabels`                      |
-|  [09]   | [04]  | `instances.setMetadata`, `instances.setMachineType`, `instances.stop`, `instances.start`, `zoneOperations.wait`       |
-|  [10]   | [05]  | `instances_post`, `instance_get`, `instances_get`, `instance_put`, `instance_patch`, `instance_post`                  |
-|  [11]   | [05]  | `instance_delete`, `instance_state_put`, `operation_wait_get`                                                         |
-|  [12]   | [06]  | `sshKeys_create`, `sshKeys_get`, `sshKeys_list`, `sshKeys_update`, `sshKeys_delete`                                   |
-|  [13]   | [07]  | Cloud Control's create, read, delete, and request status, with no update handler                                      |
-|  [14]   | [08]  | `firewalls_create`, `firewalls_get`, `firewalls_list`, `firewalls_update`, `firewalls_delete`                         |
-|  [15]   | [08]  | `firewalls_assign_droplets`, `firewalls_delete_droplets`                                                              |
-|  [16]   | [09]  | Cloud Control's five, rules inline as `SecurityGroupIngress` and `SecurityGroupEgress`, `DescribeSecurityGroups`      |
-|  [17]   | [10]  | `NetworkSecurityGroups_CreateOrUpdate`, `NetworkSecurityGroups_Get`, `NetworkSecurityGroups_UpdateTags`               |
-|  [18]   | [10]  | `NetworkSecurityGroups_Delete`, `SecurityRules_CreateOrUpdate`, `SecurityRules_Delete`                                |
-|  [19]   | [11]  | `firewalls.insert`, `firewalls.get`, `firewalls.list`, `firewalls.patch`, `firewalls.delete`, `globalOperations.wait` |
-|  [20]   | [12]  | `volumes_create`, `volumes_get`, `volumes_list`, `volumes_delete`, `volumeActions_post_byId`, `volumeActions_get`     |
-|  [21]   | [13]  | Cloud Control's five on the volume, create, read, and delete on its attachment, `DescribeVolumes`                     |
-|  [22]   | [14]  | `Disks_CreateOrUpdate`, `Disks_Get`, `Disks_Update`, `Disks_Delete`, attached by `VirtualMachines_Update`             |
-|  [23]   | [15]  | `disks.insert`, `disks.get`, `disks.list`, `disks.resize`, `disks.setLabels`, `disks.delete`                          |
-|  [24]   | [15]  | `instances.attachDisk`, `instances.detachDisk`, `zoneOperations.wait`                                                 |
-|  [25]   | [16]  | `reservedIPs_create`, `reservedIPs_get`, `reservedIPs_list`, `reservedIPs_delete`                                     |
-|  [26]   | [16]  | `reservedIPsActions_post` (assign, unassign), `reservedIPsActions_get`                                                |
-|  [27]   | [17]  | Cloud Control's five on the address, create, read, and delete on its association, `DescribeAddresses`                 |
-|  [28]   | [18]  | `PublicIPAddresses_CreateOrUpdate`, `PublicIPAddresses_Get`, `PublicIPAddresses_UpdateTags`                           |
-|  [29]   | [18]  | `PublicIPAddresses_Delete`                                                                                            |
-|  [30]   | [19]  | `addresses.insert`, `addresses.get`, `addresses.list`, `addresses.setLabels`, `addresses.delete`                      |
-|  [31]   | [19]  | `regionOperations.wait`, `instances.addAccessConfig`, `instances.deleteAccessConfig`                                  |
-|  [32]   | [20]  | `zones-get`, `zones-0-get`                                                                                            |
-|  [33]   | [21]  | `dns-records-for-a-zone-create-dns-record`, `dns-records-for-a-zone-list-dns-records`                                 |
-|  [34]   | [21]  | `dns-records-for-a-zone-dns-record-details`, `dns-records-for-a-zone-patch-dns-record`                                |
-|  [35]   | [21]  | `dns-records-for-a-zone-delete-dns-record`, `dns-records-for-a-zone-batch-dns-records`                                |
-|  [36]   | [22]  | `newAccount`, `newOrder`, authorization and challenge `POST`s, `finalize`, certificate download, `renewalInfo`        |
-|  [37]   | [23]  | `cloudflare-tunnel-create-a-cloudflare-tunnel`, `cloudflare-tunnel-get-a-cloudflare-tunnel`                           |
-|  [38]   | [23]  | `cloudflare-tunnel-list-cloudflare-tunnels`, `cloudflare-tunnel-update-a-cloudflare-tunnel`                           |
-|  [39]   | [23]  | `cloudflare-tunnel-delete-a-cloudflare-tunnel`, `cloudflare-tunnel-get-a-cloudflare-tunnel-token`                     |
-|  [40]   | [23]  | `cloudflare-tunnel-configuration-put-configuration`, `cloudflare-tunnel-clean-up-cloudflare-tunnel-connections`       |
-|  [41]   | [24]  | `getZoneEntrypointRuleset` at phase `http_request_cache_settings`, `createZoneRuleset`                                |
-|  [42]   | [24]  | `createZoneRulesetRule`, `updateZoneRulesetRule`, `deleteZoneRulesetRule`                                             |
-|  [43]   | [25]  | `PullZonePublic_Add`, `PullZonePublic_Index`, `PullZonePublic_IndexAll`, `PullZonePublic_UpdatePullZone`              |
-|  [44]   | [25]  | `PullZonePublic_Delete`, `PullZonePublic_AddHostname`, `PullZonePublic_RemoveHostname`                                |
-|  [45]   | [25]  | `PullZonePublic_AddEdgeRule`, `PullZonePublic_DeleteEdgeRule`, `PullZonePublic_PurgeCachePostByTag`                   |
-|  [46]   | [26]  | `create_service`, `get_service_detail`, `search_service`, `update_service`, `delete_service`                          |
-|  [47]   | [26]  | `clone_service_version`, `validate_service_version`, `activate_service_version`, `deactivate_service_version`         |
-|  [48]   | [26]  | `create_domain`, `delete_domain`, `create_backend`, `update_backend`, `delete_backend`                                |
-|  [49]   | [27]  | `getTailnetSettings`                                                                                                  |
-|  [50]   | [28]  | `createKey` with `keyType` `auth`, `getKey`, `listTailnetKeys`, `deleteKey`                                           |
-|  [51]   | [29]  | `getPolicyFile`, `validateAndTestPolicyFile`, `setPolicyFile`                                                         |
-|  [52]   | [30]  | `createKey` with `keyType` `federated`, `getKey`, `setKey`, `listTailnetKeys`, `deleteKey`                            |
+| [INDEX] | [ROW] | [OPERATION_IDS]                                                                                                               |
+| :-----: | :---: | :---------------------------------------------------------------------------------------------------------------------------- |
+|  [01]   | [01]  | `droplets_create`, `droplets_get`, `droplets_list`, `droplets_destroy`, `tags_assign_resources`                               |
+|  [02]   | [01]  | `dropletActions_post` (resize, rename, power, IPv6), `dropletActions_get`                                                     |
+|  [03]   | [02]  | `CreateResource`, `GetResource`, `UpdateResource`, `DeleteResource`, `GetResourceRequestStatus`                               |
+|  [04]   | [02]  | `ListResourceRequests`, `DescribeInstances`                                                                                   |
+|  [05]   | [03]  | `VirtualMachines_CreateOrUpdate`, `VirtualMachines_Get`, `VirtualMachines_Update`, `VirtualMachines_Delete`                   |
+|  [06]   | [03]  | `ResourceGroups_CreateOrUpdate`, `VirtualNetworks_CreateOrUpdate`, `Subnets_CreateOrUpdate`                                   |
+|  [07]   | [03]  | `NetworkInterfaces_CreateOrUpdate`                                                                                            |
+|  [08]   | [04]  | `instances.insert`, `instances.get`, `instances.list`, `instances.delete`, `instances.setLabels`                              |
+|  [09]   | [04]  | `instances.setMetadata`, `instances.setMachineType`, `instances.stop`, `instances.start`, `zoneOperations.wait`               |
+|  [10]   | [05]  | `instances_post`, `instance_get`, `instances_get`, `instance_put`, `instance_patch`, `instance_post`                          |
+|  [11]   | [05]  | `instance_delete`, `instance_state_put`, `operation_wait_get`                                                                 |
+|  [12]   | [06]  | `sshKeys_create`, `sshKeys_get`, `sshKeys_list`, `sshKeys_update`, `sshKeys_delete`                                           |
+|  [13]   | [07]  | Cloud Control's create, read, delete, and request status, with no update handler                                              |
+|  [14]   | [08]  | `firewalls_create`, `firewalls_get`, `firewalls_list`, `firewalls_update`, `firewalls_delete`                                 |
+|  [15]   | [08]  | `firewalls_assign_droplets`, `firewalls_delete_droplets`                                                                      |
+|  [16]   | [09]  | Cloud Control's five, rules inline as `SecurityGroupIngress` and `SecurityGroupEgress`, `DescribeSecurityGroups`              |
+|  [17]   | [10]  | `NetworkSecurityGroups_CreateOrUpdate`, `NetworkSecurityGroups_Get`, `NetworkSecurityGroups_UpdateTags`                       |
+|  [18]   | [10]  | `NetworkSecurityGroups_Delete`, `SecurityRules_CreateOrUpdate`, `SecurityRules_Delete`                                        |
+|  [19]   | [11]  | `firewalls.insert`, `firewalls.get`, `firewalls.list`, `firewalls.patch`, `firewalls.delete`, `globalOperations.wait`         |
+|  [20]   | [12]  | `volumes_create`, `volumes_get`, `volumes_list`, `volumes_delete`, `volumeActions_post_byId`, `volumeActions_get`             |
+|  [21]   | [13]  | Cloud Control's five on the volume, create, read, and delete on its attachment, `DescribeVolumes`                             |
+|  [22]   | [14]  | `Disks_CreateOrUpdate`, `Disks_Get`, `Disks_Update`, `Disks_Delete`, attached by `VirtualMachines_Update`                     |
+|  [23]   | [15]  | `disks.insert`, `disks.get`, `disks.list`, `disks.resize`, `disks.setLabels`, `disks.delete`                                  |
+|  [24]   | [15]  | `instances.attachDisk`, `instances.detachDisk`, `zoneOperations.wait`                                                         |
+|  [25]   | [16]  | `reservedIPs_create`, `reservedIPs_get`, `reservedIPs_list`, `reservedIPs_delete`                                             |
+|  [26]   | [16]  | `reservedIPsActions_post` (assign, unassign), `reservedIPsActions_get`                                                        |
+|  [27]   | [17]  | Cloud Control's five on the address, create, read, and delete on its association, `DescribeAddresses`                         |
+|  [28]   | [18]  | `PublicIPAddresses_CreateOrUpdate`, `PublicIPAddresses_Get`, `PublicIPAddresses_UpdateTags`                                   |
+|  [29]   | [18]  | `PublicIPAddresses_Delete`                                                                                                    |
+|  [30]   | [19]  | `addresses.insert`, `addresses.get`, `addresses.list`, `addresses.setLabels`, `addresses.delete`                              |
+|  [31]   | [19]  | `regionOperations.wait`, `instances.addAccessConfig`, `instances.deleteAccessConfig`                                          |
+|  [32]   | [20]  | `zones-get`, `zones-0-get`                                                                                                    |
+|  [33]   | [21]  | `dns-records-for-a-zone-create-dns-record`, `dns-records-for-a-zone-list-dns-records`                                         |
+|  [34]   | [21]  | `dns-records-for-a-zone-dns-record-details`, `dns-records-for-a-zone-patch-dns-record`                                        |
+|  [35]   | [21]  | `dns-records-for-a-zone-delete-dns-record`, `dns-records-for-a-zone-batch-dns-records`                                        |
+|  [36]   | [22]  | `newAccount`, `newOrder`, authorization and challenge `POST`s, `finalize`, certificate download, `renewalInfo`                |
+|  [37]   | [23]  | `cloudflare-tunnel-create-a-cloudflare-tunnel`, `cloudflare-tunnel-get-a-cloudflare-tunnel`                                   |
+|  [38]   | [23]  | `cloudflare-tunnel-list-cloudflare-tunnels`, `cloudflare-tunnel-update-a-cloudflare-tunnel`                                   |
+|  [39]   | [23]  | `cloudflare-tunnel-delete-a-cloudflare-tunnel`, `cloudflare-tunnel-get-a-cloudflare-tunnel-token`                             |
+|  [40]   | [23]  | `cloudflare-tunnel-configuration-put-configuration`, `cloudflare-tunnel-clean-up-cloudflare-tunnel-connections`               |
+|  [41]   | [24]  | `getZoneEntrypointRuleset` at phase `http_request_cache_settings`, `createZoneRuleset`                                        |
+|  [42]   | [24]  | `createZoneRulesetRule`, `updateZoneRulesetRule`, `deleteZoneRulesetRule`                                                     |
+|  [43]   | [25]  | `PullZonePublic_Add`, `PullZonePublic_Index`, `PullZonePublic_IndexAll`, `PullZonePublic_UpdatePullZone`                      |
+|  [44]   | [25]  | `PullZonePublic_Delete`, `PullZonePublic_AddHostname`, `PullZonePublic_RemoveHostname`                                        |
+|  [45]   | [25]  | `PullZonePublic_AddEdgeRule`, `PullZonePublic_DeleteEdgeRule`, `PullZonePublic_PurgeCachePostByTag`                           |
+|  [46]   | [26]  | `create_service`, `get_service_detail`, `search_service`, `update_service`, `delete_service`                                  |
+|  [47]   | [26]  | `clone_service_version`, `validate_service_version`, `activate_service_version`, `deactivate_service_version`                 |
+|  [48]   | [26]  | `create_domain`, `delete_domain`, `create_backend`, `update_backend`, `delete_backend`                                        |
+|  [49]   | [27]  | `getTailnetSettings`                                                                                                          |
+|  [50]   | [28]  | `createKey` with `keyType` `auth`, `getKey`, `listTailnetKeys`, `deleteKey`                                                   |
+|  [51]   | [29]  | `getPolicyFile`, `validateAndTestPolicyFile`, `setPolicyFile`                                                                 |
+|  [52]   | [30]  | `createKey` with `keyType` `federated`, `getKey`, `setKey`, `listTailnetKeys`, `deleteKey`                                    |
+|  [53]   | [31]  | `getZoneEntrypointRuleset` at phases `http_request_firewall_custom` and `http_request_transform`, `createZoneRuleset`         |
+|  [54]   | [31]  | `createZoneRulesetRule`, `updateZoneRulesetRule`, `deleteZoneRulesetRule`, `deleteZoneRulesetVersion`                         |
+|  [55]   | [32]  | `PullZonePublic_UpdatePullZone` of `ZoneSecurityEnabled`, `ResetSecurityKeyEndpoint_ResetSecurityKey`, `PullZonePublic_Index` |
+|  [56]   | [33]  | `create_snippet`, `get_snippet`, `list_snippets`, `update_snippet`, `delete_snippet`, each under a cloned version             |
+|  [57]   | [33]  | `create_dictionary`, `list_dictionaries`, `delete_dictionary`, `upsert_dictionary_item`, `delete_dictionary_item`             |
+|  [58]   | [34]  | Cloud Control's five, `UpdatePublicKey` changing `Comment` alone                                                              |
+|  [59]   | [35]  | Cloud Control's five, `ListDistributionsByKeyGroup`                                                                           |
 
 Lifecycle:
 
@@ -577,6 +602,11 @@ Lifecycle:
 |  [28]   | Typed Rust: every field create-only, since `setKey` serves OAuth clients and federated identities, expiry 90 days by default |
 |  [29]   | Typed Rust over one HuJSON document, engine entries under `tagOwners`, `grants`, `autoApprovers`, `ssh`                      |
 |  [30]   | Typed Rust: `issuer`, `subject`, `audience`, `scopes`, `tags` set at create and changed by `setKey`                          |
+|  [31]   | Typed Rust: key and `ttl` literals of an expression of 4,096 characters, a rewrite before WAF removing the path token        |
+|  [32]   | Typed Rust: `ZoneSecurityKey` absent from add and update bodies, written by its reset call alone, one key per zone           |
+|  [33]   | Typed Rust: snippet and dictionary per activated service version, items versionless, `write_only` set at create              |
+|  [34]   | Registry schema marks none create-only, `EncodedKey` and `Name` replaced, since its update changes `Comment` alone           |
+|  [35]   | Registry schema: `Id`, `LastModifiedTime` read-only, at most 5 keys, a cache behavior naming it under `TrustedKeyGroups`     |
 
 Identity and mark:
 
@@ -612,41 +642,51 @@ Identity and mark:
 |  [28]   | Key `id`, embedded in the key                             | `description`, up to 50 characters             |
 |  [29]   | Tailnet's one policy file and its `ETag`                  | Engine tags `tag:<backend>-<environment>`      |
 |  [30]   | Key `id`                                                  | `description`                                  |
+|  [31]   | Ruleset `id`, rule `id` and `ref`                         | Rule `ref` and `description`                   |
+|  [32]   | Integer `Id`, `Name`                                      | `Name`                                         |
+|  [33]   | Snippet and dictionary `id`, `name` per version           | `name`, version `comment`                      |
+|  [34]   | `Id`, a URL's `Key-Pair-Id`, `Name` unique per account    | `Name`, `Comment` of 128 characters            |
+|  [35]   | `Id`, `Name` unique per account                           | `Name`, `Comment`                              |
 
 Idempotency and secrets:
 
-| [INDEX] | [IDEMPOTENCY]                                             | [SECRET_RETURN]                                                    |
-| :-----: | :-------------------------------------------------------- | :----------------------------------------------------------------- |
-|  [01]   | None: `Idempotency-Key` names one preview operation alone | None, `user_data` absent from reads                                |
-|  [02]   | `ClientToken`, 36 hours after use                         | None with an imported key                                          |
-|  [03]   | `PUT` on its resource ID                                  | `adminPassword` under `x-ms-secret`, unset with keys               |
-|  [04]   | `requestId` UUID, retention unstated, name unique         | None: `ssh-keys` metadata public                                   |
-|  [05]   | Name in its project, `409` among create answers           | None                                                               |
-|  [06]   | None named                                                | None: public key alone                                             |
-|  [07]   | `ClientToken`, 36 hours, `KeyName` unique                 | None with `PublicKeyMaterial`, else Parameter Store `/ec2/keypair` |
-|  [08]   | None named                                                | None                                                               |
-|  [09]   | `ClientToken`, 36 hours                                   | None                                                               |
-|  [10]   | `PUT` on its resource ID                                  | None                                                               |
-|  [11]   | `requestId`, name unique                                  | None                                                               |
-|  [12]   | None named                                                | None                                                               |
-|  [13]   | `ClientToken`, 36 hours                                   | None                                                               |
-|  [14]   | `PUT` on its resource ID                                  | None                                                               |
-|  [15]   | `requestId`, name unique                                  | None                                                               |
-|  [16]   | None named                                                | None                                                               |
-|  [17]   | `ClientToken`, 36 hours                                   | None                                                               |
-|  [18]   | `PUT` on its resource ID                                  | None                                                               |
-|  [19]   | `requestId`, name unique                                  | None                                                               |
-|  [20]   | Not applicable                                            | None                                                               |
-|  [21]   | None named                                                | None                                                               |
-|  [22]   | Boulder reuses an unexpired `pending` or `ready` order    | None: account and certificate keys made locally                    |
-|  [23]   | None named                                                | Connector token on every read of its token operation               |
-|  [24]   | None named                                                | None                                                               |
-|  [25]   | None named                                                | `ZoneSecurityKey` on every read                                    |
-|  [26]   | None named in the SDK                                     | None                                                               |
-|  [27]   | Not applicable                                            | None                                                               |
-|  [28]   | None named                                                | Key at create alone                                                |
-|  [29]   | `If-Match` on its `ETag`, or `ts-default`                 | None                                                               |
-|  [30]   | None named                                                | Unresolved: whether the create answer holds a `key`                |
+| [INDEX] | [IDEMPOTENCY]                                             | [SECRET_RETURN]                                                      |
+| :-----: | :-------------------------------------------------------- | :------------------------------------------------------------------- |
+|  [01]   | None: `Idempotency-Key` names one preview operation alone | None, `user_data` absent from reads                                  |
+|  [02]   | `ClientToken`, 36 hours after use                         | None with an imported key                                            |
+|  [03]   | `PUT` on its resource ID                                  | `adminPassword` under `x-ms-secret`, unset with keys                 |
+|  [04]   | `requestId` UUID, retention unstated, name unique         | None: `ssh-keys` metadata public                                     |
+|  [05]   | Name in its project, `409` among create answers           | None                                                                 |
+|  [06]   | None named                                                | None: public key alone                                               |
+|  [07]   | `ClientToken`, 36 hours, `KeyName` unique                 | None with `PublicKeyMaterial`, else Parameter Store `/ec2/keypair`   |
+|  [08]   | None named                                                | None                                                                 |
+|  [09]   | `ClientToken`, 36 hours                                   | None                                                                 |
+|  [10]   | `PUT` on its resource ID                                  | None                                                                 |
+|  [11]   | `requestId`, name unique                                  | None                                                                 |
+|  [12]   | None named                                                | None                                                                 |
+|  [13]   | `ClientToken`, 36 hours                                   | None                                                                 |
+|  [14]   | `PUT` on its resource ID                                  | None                                                                 |
+|  [15]   | `requestId`, name unique                                  | None                                                                 |
+|  [16]   | None named                                                | None                                                                 |
+|  [17]   | `ClientToken`, 36 hours                                   | None                                                                 |
+|  [18]   | `PUT` on its resource ID                                  | None                                                                 |
+|  [19]   | `requestId`, name unique                                  | None                                                                 |
+|  [20]   | Not applicable                                            | None                                                                 |
+|  [21]   | None named                                                | None                                                                 |
+|  [22]   | Boulder reuses an unexpired `pending` or `ready` order    | None: account and certificate keys made locally                      |
+|  [23]   | None named                                                | Connector token on every read of its token operation                 |
+|  [24]   | None named                                                | None                                                                 |
+|  [25]   | None named                                                | `ZoneSecurityKey` on every read                                      |
+|  [26]   | None named in the SDK                                     | None                                                                 |
+|  [27]   | Not applicable                                            | None                                                                 |
+|  [28]   | None named                                                | Key at create alone                                                  |
+|  [29]   | `If-Match` on its `ETag`, or `ts-default`                 | None                                                                 |
+|  [30]   | None named                                                | Unresolved: whether the create answer holds a `key`                  |
+|  [31]   | None named                                                | Key on every read, inside `expression` and each kept ruleset version |
+|  [32]   | None named                                                | `ZoneSecurityKey` on every read                                      |
+|  [33]   | None named in the SDK                                     | None: a private dictionary's items never read back                   |
+|  [34]   | `CallerReference`, after its name check                   | None: private key made locally                                       |
+|  [35]   | Name unique per account                                   | None                                                                 |
 
 Recovery:
 
@@ -682,6 +722,11 @@ Recovery:
 |  [28]   | `listTailnetKeys` matched on `description`, an unrecorded match deleted by an approved plan before a new key    |
 |  [29]   | `getPolicyFile`, its fragment compared under the `ETag` read                                                    |
 |  [30]   | `listTailnetKeys` with `all`, matched on `description`                                                          |
+|  [31]   | `getZoneEntrypointRuleset` of each phase, its rules matched on `ref`                                            |
+|  [32]   | `PullZonePublic_Index` of its zone, its key compared                                                            |
+|  [33]   | `list_snippets` and `list_dictionaries` of the active version, matched on name                                  |
+|  [34]   | `GetResourceRequestStatus`, else `ListPublicKeys` matched on `Name` and `EncodedKey`                            |
+|  [35]   | `GetResourceRequestStatus`, else `ListKeyGroups` matched on `Name`                                              |
 
 Facts each row above leans on:
 - Cloud Control keeps a `ClientToken` 36 hours after use and its requests 7 days, and `RunInstances`' own token is regional or zonal by placement
@@ -691,6 +736,14 @@ Facts each row above leans on:
 - Cloudflare's tags need Pro and up, and comments hold 100 characters on Free, so a record's mark is its comment
 - Let's Encrypt issues 5 certificates per exact set of identifiers per 7 days and 300 orders per account per 3 hours, and supplies no `orders` field
 - `listTailnetKeys` without `all` lists a user token's own keys, or every OAuth client or federated identity for a token derived from one
+- `is_timed_hmac_valid_v0` needs Pro and up, and Free holds 5 custom rules
+- HLS segments keep a path token, since relative URIs drop a query token and Enterprise alone strips a parameter from a cache key
+- Bunny holds one key per zone, so a reset refuses every outstanding URL, where Fastly's dictionary keeps keys valid by id through a rotation
+- CloudFront holds 10 public keys per account and 5 per key group, and signed cookies serve an HLS set where a signed URL serves one file
+- Self-hosted playback with no CDN is a presigned `GET` through the proxy, each segment presigned in its manifest, since a signature covers one key
+- Signed playback URLs are signed at run time by their app, the key read from the secret store
+- Unresolved: more than one `is_timed_hmac_valid_v0` call in an expression, and deletion of entrypoint ruleset versions
+- Unresolved: Bunny's path token in its origin request and cache key, and Fastly's plan gating
 - Unresolved: uniqueness of a bunny.net pull zone `Name`, a Fastly service `name`, and a DigitalOcean volume `name` in its region
 - Unresolved: `UserData` change under Cloud Control's `AWS::EC2::Instance` handler, and its answer to an `AvailabilityZone` change of a volume
 
@@ -716,27 +769,35 @@ Queues and streams take no row, since their hosted form is their relational form
 |  [12]   | Backup bucket       | Backblaze        | B2 bucket                     |
 |  [13]   | Backup bucket       | Backblaze        | Application key               |
 |  [14]   | Analytical database | ClickHouse Cloud | Service                       |
+|  [15]   | Bucket and key      | AWS              | CloudFront distribution       |
+|  [16]   | Bucket and key      | AWS              | Origin access control         |
+|  [17]   | Bucket and key      | AWS              | Bucket policy                 |
+|  [18]   | Bucket and key      | AWS              | ACM certificate               |
 
 Vendor documents and SDKs were read on 2026-11-29. Each `[INDEX]` below names the row above, and `[ROW]` does in the table splitting a row across lines.
 
 Clients:
 
-| [INDEX] | [CLIENT]                                                                                                               |
-| :-----: | :--------------------------------------------------------------------------------------------------------------------- |
-|  [01]   | Generated over `neon.com/api_spec/release/v2.json`, OpenAPI 3.0.3                                                      |
-|  [02]   | Neon's generated client                                                                                                |
-|  [03]   | Neon's generated client                                                                                                |
-|  [04]   | Generated over `api.aiven.io/doc/openapi.json`, OpenAPI 3.0.1                                                          |
-|  [05]   | Generated over `cloudflare/api-schemas` `openapi.json`, OpenAPI 3.0.3, objects by `aws-sdk-s3`                         |
-|  [06]   | Cloudflare's generated client                                                                                          |
-|  [07]   | `aws-sdk-cloudcontrol` over `AWS::S3::Bucket`, objects by `aws-sdk-s3`                                                 |
-|  [08]   | `aws-sdk-cloudcontrol` over `AWS::IAM::User`, `aws-sdk-iam` for keys, since `AWS::IAM::AccessKey` holds no handlers    |
-|  [09]   | `google-cloud-storage` `StorageControl`                                                                                |
-|  [10]   | Generated over Discovery `storage/v1`, absent from `google-cloud-storage`, `google-cloud-iam-admin-v1` for its account |
-|  [11]   | Generated over Microsoft.Storage 2026-09-01 `openapi.json`, Swagger 2.0, objects by `azure_storage_blob`               |
-|  [12]   | Assembled from B2 Native API v4 pages at `backblaze.com/apidocs`, OpenAPI 3.0.0 per page                               |
-|  [13]   | B2's assembled client                                                                                                  |
-|  [14]   | Generated over `api.clickhouse.cloud/v1`, OpenAPI 3.1.1, compile unresolved, databases and users by SQL                |
+| [INDEX] | [BOUNDARY]  | [CLIENT]                                                                                                               |
+| :-----: | :---------- | :--------------------------------------------------------------------------------------------------------------------- |
+|  [01]   | Provisioned | Generated over `neon.com/api_spec/release/v2.json`, OpenAPI 3.0.3                                                      |
+|  [02]   | Provisioned | Neon's generated client                                                                                                |
+|  [03]   | Provisioned | Neon's generated client                                                                                                |
+|  [04]   | Provisioned | Generated over `api.aiven.io/doc/openapi.json`, OpenAPI 3.0.1                                                          |
+|  [05]   | Provisioned | Generated over `cloudflare/api-schemas` `openapi.json`, OpenAPI 3.0.3, objects by `aws-sdk-s3`                         |
+|  [06]   | Provisioned | Cloudflare's generated client                                                                                          |
+|  [07]   | Provisioned | `aws-sdk-cloudcontrol` over `AWS::S3::Bucket`, objects by `aws-sdk-s3`                                                 |
+|  [08]   | Provisioned | `aws-sdk-cloudcontrol` over `AWS::IAM::User`, `aws-sdk-iam` for keys, since `AWS::IAM::AccessKey` holds no handlers    |
+|  [09]   | Provisioned | `google-cloud-storage` `StorageControl`                                                                                |
+|  [10]   | Provisioned | Generated over Discovery `storage/v1`, absent from `google-cloud-storage`, `google-cloud-iam-admin-v1` for its account |
+|  [11]   | Provisioned | Generated over Microsoft.Storage 2026-09-01 `openapi.json`, Swagger 2.0, objects by `azure_storage_blob`               |
+|  [12]   | Provisioned | Assembled from B2 Native API v4 pages at `backblaze.com/apidocs`, OpenAPI 3.0.0 per page                               |
+|  [13]   | Provisioned | B2's assembled client                                                                                                  |
+|  [14]   | Provisioned | Generated over `api.clickhouse.cloud/v1`, OpenAPI 3.1.1, compile unresolved, databases and users by SQL                |
+|  [15]   | Provisioned | `aws-sdk-cloudcontrol` over `AWS::CloudFront::Distribution`, `aws-sdk-cloudfront` for status, waits, and listings      |
+|  [16]   | Provisioned | `aws-sdk-cloudcontrol` over `AWS::CloudFront::OriginAccessControl`                                                     |
+|  [17]   | Provisioned | `aws-sdk-cloudcontrol` over `AWS::S3::BucketPolicy`                                                                    |
+|  [18]   | Provisioned | `aws-sdk-cloudcontrol` over `AWS::CertificateManager::Certificate` in `us-east-1`, `aws-sdk-acm` for its record        |
 
 Operations:
 
@@ -770,63 +831,80 @@ Operations:
 |  [26]   | [13]  | `b2_create_key`, `b2_list_keys`, `b2_delete_key`                                                                    |
 |  [27]   | [14]  | `instanceCreate`, `instanceGet`, `instanceUpdate`, `instanceStateUpdate`, `instanceScalingUpdate`                   |
 |  [28]   | [14]  | `instanceDelete`, `instanceGetList`, `instancePasswordUpdate`                                                       |
+|  [29]   | [15]  | Cloud Control's five, `GetDistribution` under its `DistributionDeployed` waiter, `ListDistributions`                |
+|  [30]   | [15]  | `UpdateDistribution` and `DeleteDistribution` under `IfMatch`, `ListDomainConflicts`, `UpdateDomainAssociation`     |
+|  [31]   | [16]  | Cloud Control's five, `ListOriginAccessControls`                                                                    |
+|  [32]   | [17]  | Cloud Control's five                                                                                                |
+|  [33]   | [18]  | Cloud Control's five, `DescribeCertificate` under its `CertificateValidated` waiter                                 |
 
 Lifecycle:
 
-| [INDEX] | [LIFECYCLE]                                                                                                             |
-| :-----: | :---------------------------------------------------------------------------------------------------------------------- |
-|  [01]   | Typed Rust: `region_id`, `pg_version`, `org_id` absent from the update body, each change polled by its operations       |
-|  [02]   | Typed Rust: database `name` and `owner_name` update in place, a role holds no update call                               |
-|  [03]   | Typed Rust: `parent_id`, `parent_lsn`, `parent_timestamp`, `init_source` create-only, `expires_at` in early access      |
-|  [04]   | Typed Rust: `service_name`, `service_type`, `static_ips`, `service_integrations` create-only, unprotected before delete |
-|  [05]   | Typed Rust: `name`, `locationHint`, jurisdiction create-only, storage class, CORS, lifecycle, and lock by own calls     |
-|  [06]   | Typed Rust: `name`, `policies`, `condition`, `not_before`, `expires_on`, `status` update in place                       |
-|  [07]   | Registry schema: `BucketName` create-only, `Arn` and domains read-only, `AccessControl` and transitions write-only      |
-|  [08]   | Registry schema: `UserName` create-only, typed Rust for keys, with `Status` alone updatable                             |
-|  [09]   | `field_behavior`: `name` identifier, `project` and `location` immutable, `bucket_id` and times output-only              |
-|  [10]   | Typed Rust: fields create-only but `state`, `INACTIVE` before delete, usable up to 60 seconds after create              |
-|  [11]   | Typed Rust: `location`, `isHnsEnabled`, `isNfsV3Enabled` create-only, no `x-ms-mutability` mark, create long-running    |
-|  [12]   | Typed Rust: `bucketName` create-only, `fileLockEnabled` enabled once and never disabled, updates under `ifRevisionIs`   |
-|  [13]   | Typed Rust: every field create-only, since no update call exists                                                        |
-|  [14]   | Typed Rust: `provider`, `region`, `tier`, `backupId`, `byocId` absent from the patch body, stopped before delete        |
+| [INDEX] | [LIFECYCLE]                                                                                                               |
+| :-----: | :------------------------------------------------------------------------------------------------------------------------ |
+|  [01]   | Typed Rust: `region_id`, `pg_version`, `org_id` absent from the update body, each change polled by its operations         |
+|  [02]   | Typed Rust: database `name` and `owner_name` update in place, a role holds no update call                                 |
+|  [03]   | Typed Rust: `parent_id`, `parent_lsn`, `parent_timestamp`, `init_source` create-only, `expires_at` in early access        |
+|  [04]   | Typed Rust: `service_name`, `service_type`, `static_ips`, `service_integrations` create-only, unprotected before delete   |
+|  [05]   | Typed Rust: `name`, `locationHint`, jurisdiction create-only, storage class, CORS, lifecycle, and lock by own calls       |
+|  [06]   | Typed Rust: `name`, `policies`, `condition`, `not_before`, `expires_on`, `status` update in place                         |
+|  [07]   | Registry schema: `BucketName` create-only, `Arn` and domains read-only, `AccessControl` and transitions write-only        |
+|  [08]   | Registry schema: `UserName` create-only, typed Rust for keys, with `Status` alone updatable                               |
+|  [09]   | `field_behavior`: `name` identifier, `project` and `location` immutable, `bucket_id` and times output-only                |
+|  [10]   | Typed Rust: fields create-only but `state`, `INACTIVE` before delete, usable up to 60 seconds after create                |
+|  [11]   | Typed Rust: `location`, `isHnsEnabled`, `isNfsV3Enabled` create-only, no `x-ms-mutability` mark, create long-running      |
+|  [12]   | Typed Rust: `bucketName` create-only, `fileLockEnabled` enabled once and never disabled, updates under `ifRevisionIs`     |
+|  [13]   | Typed Rust: every field create-only, since no update call exists                                                          |
+|  [14]   | Typed Rust: `provider`, `region`, `tier`, `backupId`, `byocId` absent from the patch body, stopped before delete          |
+|  [15]   | Registry schema: no create-only property, `Id` and `DomainName` read-only, disabled and `Deployed` before its delete      |
+|  [16]   | Registry schema: no create-only property, `Id` read-only, its delete refused while a distribution names it                |
+|  [17]   | Registry schema: `Bucket` create-only, one whole policy granting `cloudfront.amazonaws.com` under `AWS:SourceArn`         |
+|  [18]   | Registry schema: `DomainName`, `SubjectAlternativeNames`, `KeyAlgorithm` create-only, issued or timed out within 72 hours |
 
 Identity and mark:
 
-| [INDEX] | [IDENTITY]                                       | [MARK]                                             |
-| :-----: | :----------------------------------------------- | :------------------------------------------------- |
-|  [01]   | Generated `id`, `name` not unique                | None: a project holds no tag                       |
-|  [02]   | Project, branch, and PostgreSQL name             | None in Neon's API                                 |
-|  [03]   | Generated `br-` id, `name` searchable            | Annotations, at most 50 pairs, set at create       |
-|  [04]   | Project and caller-chosen `service_name`         | Service tags                                       |
-|  [05]   | Account, jurisdiction, and `name`                | None: a bucket holds no tag                        |
-|  [06]   | Generated token `id`, the S3 access key ID       | Token `name`, not unique                           |
-|  [07]   | `BucketName`, global or in its account namespace | Tags, set at create and updatable                  |
-|  [08]   | `UserName`, `AccessKeyId`                        | User tags, none on a key                           |
-|  [09]   | Bucket `name`, global                            | Bucket labels                                      |
-|  [10]   | `accessId`, service account email                | None on a key, its service account's `description` |
-|  [11]   | Caller-named resource ID, account name global    | Account tags, container `metadata`                 |
-|  [12]   | `bucketId`, `bucketName` global                  | `bucketInfo`, keys lowercased                      |
-|  [13]   | `applicationKeyId`                               | `keyName`, not unique and no lookup key            |
-|  [14]   | Generated `id`                                   | Tags, at most 50, filtered by `tag:<key>=<value>`  |
+| [INDEX] | [IDENTITY]                                             | [MARK]                                             |
+| :-----: | :----------------------------------------------------- | :------------------------------------------------- |
+|  [01]   | Generated `id`, `name` not unique                      | None: a project holds no tag                       |
+|  [02]   | Project, branch, and PostgreSQL name                   | None in Neon's API                                 |
+|  [03]   | Generated `br-` id, `name` searchable                  | Annotations, at most 50 pairs, set at create       |
+|  [04]   | Project and caller-chosen `service_name`               | Service tags                                       |
+|  [05]   | Account, jurisdiction, and `name`                      | None: a bucket holds no tag                        |
+|  [06]   | Generated token `id`, the S3 access key ID             | Token `name`, not unique                           |
+|  [07]   | `BucketName`, global or in its account namespace       | Tags, set at create and updatable                  |
+|  [08]   | `UserName`, `AccessKeyId`                              | User tags, none on a key                           |
+|  [09]   | Bucket `name`, global                                  | Bucket labels                                      |
+|  [10]   | `accessId`, service account email                      | None on a key, its service account's `description` |
+|  [11]   | Caller-named resource ID, account name global          | Account tags, container `metadata`                 |
+|  [12]   | `bucketId`, `bucketName` global                        | `bucketInfo`, keys lowercased                      |
+|  [13]   | `applicationKeyId`                                     | `keyName`, not unique and no lookup key            |
+|  [14]   | Generated `id`                                         | Tags, at most 50, filtered by `tag:<key>=<value>`  |
+|  [15]   | `Id`, `DomainName`, its alias unique across CloudFront | Tags, at most 50, `Comment` of 128 characters      |
+|  [16]   | `Id`, `Name` unique per account                        | `Name`, `Description`                              |
+|  [17]   | Bucket name                                            | None                                               |
+|  [18]   | ARN, domain not unique                                 | Tags                                               |
 
 Idempotency and secrets:
 
-| [INDEX] | [IDEMPOTENCY]                                               | [SECRET_RETURN]                                                        |
-| :-----: | :---------------------------------------------------------- | :--------------------------------------------------------------------- |
-|  [01]   | None named                                                  | Role passwords at create, readable after where `store_passwords` holds |
-|  [02]   | Names within the branch                                     | Password at create, read by `getProjectBranchRolePassword`             |
-|  [03]   | None named                                                  | Connection URIs of its roles                                           |
-|  [04]   | `service_name` in its project, duplicate answer unresolved  | Service URI and user passwords under `include_secrets`                 |
-|  [05]   | Name in account and jurisdiction, duplicate answer unstated | None                                                                   |
-|  [06]   | None named                                                  | Token `value` at create alone, S3 secret its SHA-256                   |
-|  [07]   | `ClientToken`, 36 hours after use                           | None                                                                   |
-|  [08]   | `ClientToken` for the user, none for a key                  | `SecretAccessKey` at create alone                                      |
-|  [09]   | Bucket `name`                                               | None                                                                   |
-|  [10]   | None named                                                  | `secret` at create alone                                               |
-|  [11]   | `PUT` on its resource ID, the same body succeeding again    | Account keys on read by `StorageAccounts_ListKeys`                     |
-|  [12]   | `bucketName`, global                                        | None                                                                   |
-|  [13]   | None named                                                  | `applicationKey` at create alone                                       |
-|  [14]   | None named                                                  | Password at create alone, a new one from `instancePasswordUpdate`      |
+| [INDEX] | [IDEMPOTENCY]                                                  | [SECRET_RETURN]                                                        |
+| :-----: | :------------------------------------------------------------- | :--------------------------------------------------------------------- |
+|  [01]   | None named                                                     | Role passwords at create, readable after where `store_passwords` holds |
+|  [02]   | Names within the branch                                        | Password at create, read by `getProjectBranchRolePassword`             |
+|  [03]   | None named                                                     | Connection URIs of its roles                                           |
+|  [04]   | `service_name` in its project, duplicate answer unresolved     | Service URI and user passwords under `include_secrets`                 |
+|  [05]   | Name in account and jurisdiction, duplicate answer unstated    | None                                                                   |
+|  [06]   | None named                                                     | Token `value` at create alone, S3 secret its SHA-256                   |
+|  [07]   | `ClientToken`, 36 hours after use                              | None                                                                   |
+|  [08]   | `ClientToken` for the user, none for a key                     | `SecretAccessKey` at create alone                                      |
+|  [09]   | Bucket `name`                                                  | None                                                                   |
+|  [10]   | None named                                                     | `secret` at create alone                                               |
+|  [11]   | `PUT` on its resource ID, the same body succeeding again       | Account keys on read by `StorageAccounts_ListKeys`                     |
+|  [12]   | `bucketName`, global                                           | None                                                                   |
+|  [13]   | None named                                                     | `applicationKey` at create alone                                       |
+|  [14]   | None named                                                     | Password at create alone, a new one from `instancePasswordUpdate`      |
+|  [15]   | `ClientToken`, 36 hours, its handler drawing `CallerReference` | None                                                                   |
+|  [16]   | Name unique per account                                        | None                                                                   |
+|  [17]   | Bucket name                                                    | None                                                                   |
+|  [18]   | `ClientToken`, 36 hours                                        | None, export off                                                       |
 
 Recovery:
 
@@ -846,6 +924,19 @@ Recovery:
 |  [12]   | `b2_list_buckets` by `bucketName`, then `bucketInfo`                                                    |
 |  [13]   | `b2_list_keys` matched on name, buckets, prefix, and capabilities, an unrecorded match deleted          |
 |  [14]   | `instanceGetList` filtered by its ownership tag                                                         |
+|  [15]   | `GetResourceRequestStatus`, else `ListDistributions` matched on alias and `Comment`                     |
+|  [16]   | `ListOriginAccessControls` matched on `Name`                                                            |
+|  [17]   | `GetResource` by bucket name                                                                            |
+|  [18]   | `GetResourceRequestStatus`, its ARN shown in progress, else the tagging API's `GetResources` by tag     |
+
+Facts the CloudFront rows lean on:
+- CloudFront refuses an account's first distribution until a person's support case verifies the account, as a trial on 2026-11-30 met
+- S3's `public` creates certificate, validation record, origin access control, distribution, bucket policy, and host record, then waits for `Deployed`
+- Its delete runs that order backward, the distribution disabled and `Deployed` first, the certificate once `InUseBy` is empty
+- ACM's validation record stays for its certificate's life, since renewal checks it 45 days before expiry
+- Aliases another account holds answer `CNAMEAlreadyExists`, and move by a `_<host>` TXT record and `UpdateDomainAssociation`
+- Origin access control without `s3:ListBucket` answers 403 for a missing object, where R2 answers 404
+- Unresolved: whether Cloud Control's create waits for `Deployed`, and whether its delete disables an enabled distribution
 
 `[ACCEPTANCE]` stays open on every row, since no live case has run.
 
@@ -984,8 +1075,13 @@ Unresolved: Doppler's name uniqueness for projects and configs and its answer to
 |  [15]   | Model call          | Anthropic     | API key a person made              |
 |  [16]   | Model call          | Google        | Gemini API key                     |
 |  [17]   | Model call          | OpenRouter    | API key                            |
+|  [18]   | SMS                 | Telnyx        | Phone number and its order         |
+|  [19]   | SMS                 | Telnyx        | Messaging profile                  |
+|  [20]   | SMS                 | Telnyx        | 10DLC brand and campaign           |
+|  [21]   | SMS                 | Telnyx        | Toll-free verification             |
+|  [22]   | SMS                 | Telnyx        | Message                            |
 
-SMS, hosted directories, API and inference gateways, and MQTT brokers take no row, since no builder names a vendor of theirs.
+Hosted directories, API and inference gateways, and MQTT brokers take no row, since no builder names a vendor of theirs.
 
 Vendor documents and SDKs were read on 2026-11-29. Each `[INDEX]` below names the row above, and `[ROW]` does in the table splitting a row across lines.
 
@@ -1010,65 +1106,84 @@ Clients:
 |  [15]   | Bootstrap                                   | No published description since 2026-09: typed decode, methods from its SDKs' `api.md`      |
 |  [16]   | Provisioned, model calls at runtime         | `google-cloud-apikeys-v2`, model calls over Discovery `generativelanguage` v1beta          |
 |  [17]   | Provisioned under a management key          | Generated over `OpenRouterTeam/typescript-sdk` `.speakeasy/in.openapi.yaml`, OpenAPI 3.1.0 |
+|  [18]   | Provisioned, paid at create                 | Generated over `team-telnyx/openapi` `openapi/spec3.json`, OpenAPI 3.1.0                   |
+|  [19]   | Provisioned                                 | Telnyx's generated client                                                                  |
+|  [20]   | Provisioned, content a person's             | Telnyx's generated client                                                                  |
+|  [21]   | Provisioned, content a person's             | Telnyx's generated client                                                                  |
+|  [22]   | Runtime: relay's sends                      | Telnyx's generated client                                                                  |
 
 Grafana's `openapi3.json` holds `/api` paths alone, where `postDashboard` and every rule-group provisioning call are deprecated for `/apis`. Cloudflare's `worker-script-upload-worker-module` and its script settings calls are deprecated for `/workers/workers`, while cron triggers stay by script name. Stripe calls send `Stripe-Version: 2026-11-18.endive`. OpenRouter's `openrouter.ai/openapi.json` answered 502 when read. None of rows [11] to [17] holds an official Rust SDK.
 
 Operations:
 
-| [INDEX] | [ROW] | [OPERATION_IDS]                                                                                                     |
-| :-----: | :---: | :------------------------------------------------------------------------------------------------------------------ |
-|  [01]   | [01]  | `postInstances`, `getInstance`, `postInstance`, `deleteInstance`, `getInstances`, `getInstanceReadiness`            |
-|  [02]   | [01]  | `postAccessPolicies`, `getAccessPolicy`, `postAccessPolicy`, `deleteAccessPolicy`, `getAccessPolicies`              |
-|  [03]   | [01]  | `postTokens`, `getToken`, `postToken`, `deleteToken`, `getTokens`                                                   |
-|  [04]   | [01]  | `postInstanceServiceAccounts`, `postInstanceServiceAccountTokens`, `deleteInstanceServiceAccountToken`              |
-|  [05]   | [02]  | `createDashboard`, `getDashboard`, `replaceDashboard`, `updateDashboard`, `deleteDashboard`, `listDashboard`        |
-|  [06]   | [03]  | `createAlertRule`, `getAlertRule`, `replaceAlertRule`, `updateAlertRule`, `deleteAlertRule`, `listAlertRule`        |
-|  [07]   | [04]  | `createWorker`, `getWorker`, `updateWorker`, `deleteWorker`, `listWorkers`, `createWorkerVersion`                   |
-|  [08]   | [04]  | `worker-deployments-create-deployment`, `worker-cron-trigger-get-cron-triggers`                                     |
-|  [09]   | [04]  | `worker-cron-trigger-update-cron-triggers`, `worker-put-script-secret`, `worker-delete-script-secret`               |
-|  [10]   | [04]  | `workers-kv-namespace-` with `create-a-namespace`, `get-a-namespace`, `rename-a-namespace`, `remove-a-namespace`    |
-|  [11]   | [04]  | `workers-kv-namespace-list-namespaces`                                                                              |
-|  [12]   | [05]  | `issues/create`, `issues/get`, `issues/update`, `issues/list-for-repo`, `issues/add-labels`                         |
-|  [13]   | [05]  | `search/issues-and-pull-requests`                                                                                   |
-|  [14]   | [06]  | `PostV2CoreEventDestinations`, `GetV2CoreEventDestinationsId`, `PostV2CoreEventDestinationsId`                      |
-|  [15]   | [06]  | `DeleteV2CoreEventDestinationsId`, `GetV2CoreEventDestinations`, `PostV2CoreEventDestinationsIdEnable`              |
-|  [16]   | [06]  | `PostV2CoreEventDestinationsIdDisable`, `PostV2CoreEventDestinationsIdPing`, `GetV2CoreEvents`, `GetV2CoreEventsId` |
-|  [17]   | [07]  | `domains/create`, `domains/get`, `domains/update`, `domains/remove`, `domains/list`, `domains/verify`               |
-|  [18]   | [08]  | `api-keys/create`, `api-keys/update`, `api-keys/remove`, `api-keys/list`, no read by `id`                           |
-|  [19]   | [09]  | `webhooks/create`, `webhooks/get`, `webhooks/update`, `webhooks/remove`, `webhooks/list`                            |
-|  [20]   | [09]  | `webhooks/rotate-signing-secret`, `webhooks/list-events`, `webhooks/get-event`, `webhooks/replay-event`             |
-|  [21]   | [10]  | `emails/send`, `emails/send-batch`, `emails/get`, `emails/list`, `emails/update`, `emails/cancel`                   |
-|  [22]   | [11]  | `POST /3/device/<token>` on `api.push.apple.com` and `api.sandbox.push.apple.com`, no key call                      |
-|  [23]   | [12]  | `fcm.projects.messages.send`, `iam.projects.serviceAccounts.keys.create`, `.list`, `.delete`, `.upload`             |
-|  [24]   | [13]  | `createService`, `getService`, `updateService`, `deleteService`, `listServices`, `createV2Event`                    |
-|  [25]   | [13]  | `createServiceIntegration`, `getServiceIntegration`, `updateServiceIntegration`, no delete in its spec              |
-|  [26]   | [14]  | `admin-api-keys-create`, `admin-api-keys-get`, `admin-api-keys-delete`, `admin-api-keys-list`                       |
-|  [27]   | [14]  | `list-project-api-keys`, `retrieve-project-api-key`, `delete-project-api-key`, no project key create                |
-|  [28]   | [15]  | `GET /v1/organizations/api_keys`, `GET` and `POST /v1/organizations/api_keys/{api_key_id}`, no create or delete     |
-|  [29]   | [16]  | `apikeys.projects.locations.keys.` with `create`, `get`, `getKeyString`, `list`, `patch`, `delete`, `undelete`      |
-|  [30]   | [17]  | `createKeys`, `getKey`, `updateKeys`, `deleteKeys`, `list`                                                          |
+| [INDEX] | [ROW] | [OPERATION_IDS]                                                                                                           |
+| :-----: | :---: | :------------------------------------------------------------------------------------------------------------------------ |
+|  [01]   | [01]  | `postInstances`, `getInstance`, `postInstance`, `deleteInstance`, `getInstances`, `getInstanceReadiness`                  |
+|  [02]   | [01]  | `postAccessPolicies`, `getAccessPolicy`, `postAccessPolicy`, `deleteAccessPolicy`, `getAccessPolicies`                    |
+|  [03]   | [01]  | `postTokens`, `getToken`, `postToken`, `deleteToken`, `getTokens`                                                         |
+|  [04]   | [01]  | `postInstanceServiceAccounts`, `postInstanceServiceAccountTokens`, `deleteInstanceServiceAccountToken`                    |
+|  [05]   | [02]  | `createDashboard`, `getDashboard`, `replaceDashboard`, `updateDashboard`, `deleteDashboard`, `listDashboard`              |
+|  [06]   | [03]  | `createAlertRule`, `getAlertRule`, `replaceAlertRule`, `updateAlertRule`, `deleteAlertRule`, `listAlertRule`              |
+|  [07]   | [04]  | `createWorker`, `getWorker`, `updateWorker`, `deleteWorker`, `listWorkers`, `createWorkerVersion`                         |
+|  [08]   | [04]  | `worker-deployments-create-deployment`, `worker-cron-trigger-get-cron-triggers`                                           |
+|  [09]   | [04]  | `worker-cron-trigger-update-cron-triggers`, `worker-put-script-secret`, `worker-delete-script-secret`                     |
+|  [10]   | [04]  | `workers-kv-namespace-` with `create-a-namespace`, `get-a-namespace`, `rename-a-namespace`, `remove-a-namespace`          |
+|  [11]   | [04]  | `workers-kv-namespace-list-namespaces`                                                                                    |
+|  [12]   | [05]  | `issues/create`, `issues/get`, `issues/update`, `issues/list-for-repo`, `issues/add-labels`                               |
+|  [13]   | [05]  | `search/issues-and-pull-requests`                                                                                         |
+|  [14]   | [06]  | `PostV2CoreEventDestinations`, `GetV2CoreEventDestinationsId`, `PostV2CoreEventDestinationsId`                            |
+|  [15]   | [06]  | `DeleteV2CoreEventDestinationsId`, `GetV2CoreEventDestinations`, `PostV2CoreEventDestinationsIdEnable`                    |
+|  [16]   | [06]  | `PostV2CoreEventDestinationsIdDisable`, `PostV2CoreEventDestinationsIdPing`, `GetV2CoreEvents`, `GetV2CoreEventsId`       |
+|  [17]   | [07]  | `domains/create`, `domains/get`, `domains/update`, `domains/remove`, `domains/list`, `domains/verify`                     |
+|  [18]   | [08]  | `api-keys/create`, `api-keys/update`, `api-keys/remove`, `api-keys/list`, no read by `id`                                 |
+|  [19]   | [09]  | `webhooks/create`, `webhooks/get`, `webhooks/update`, `webhooks/remove`, `webhooks/list`                                  |
+|  [20]   | [09]  | `webhooks/rotate-signing-secret`, `webhooks/list-events`, `webhooks/get-event`, `webhooks/replay-event`                   |
+|  [21]   | [10]  | `emails/send`, `emails/send-batch`, `emails/get`, `emails/list`, `emails/update`, `emails/cancel`                         |
+|  [22]   | [11]  | `POST /3/device/<token>` on `api.push.apple.com` and `api.sandbox.push.apple.com`, no key call                            |
+|  [23]   | [12]  | `fcm.projects.messages.send`, `iam.projects.serviceAccounts.keys.create`, `.list`, `.delete`, `.upload`                   |
+|  [24]   | [13]  | `createService`, `getService`, `updateService`, `deleteService`, `listServices`, `createV2Event`                          |
+|  [25]   | [13]  | `createServiceIntegration`, `getServiceIntegration`, `updateServiceIntegration`, no delete in its spec                    |
+|  [26]   | [14]  | `admin-api-keys-create`, `admin-api-keys-get`, `admin-api-keys-delete`, `admin-api-keys-list`                             |
+|  [27]   | [14]  | `list-project-api-keys`, `retrieve-project-api-key`, `delete-project-api-key`, no project key create                      |
+|  [28]   | [15]  | `GET /v1/organizations/api_keys`, `GET` and `POST /v1/organizations/api_keys/{api_key_id}`, no create or delete           |
+|  [29]   | [16]  | `apikeys.projects.locations.keys.` with `create`, `get`, `getKeyString`, `list`, `patch`, `delete`, `undelete`            |
+|  [30]   | [17]  | `createKeys`, `getKey`, `updateKeys`, `deleteKeys`, `list`                                                                |
+|  [31]   | [18]  | `ListAvailablePhoneNumbers`, `CreateNumberOrder`, `RetrieveNumberOrder`, `ListNumberOrders`, no order delete              |
+|  [32]   | [18]  | `ListPhoneNumbers`, `RetrievePhoneNumber`, `UpdatePhoneNumber`, `UpdatePhoneNumberMessagingSettings`, `DeletePhoneNumber` |
+|  [33]   | [19]  | `CreateMessagingProfile`, `RetrieveMessagingProfile`, `ListMessagingProfiles`                                             |
+|  [34]   | [19]  | `UpdateMessagingProfile`, `DeleteMessagingProfile`                                                                        |
+|  [35]   | [20]  | `CreateBrandPost`, `GetBrand`, `GetBrands`, `UpdateBrand`, `DeleteBrand`                                                  |
+|  [36]   | [20]  | `PostCampaign`, `GetCampaign`, `GetCampaigns`, `UpdateCampaign`, `DeactivateCampaign`, `CreatePhoneNumberCampaign`        |
+|  [37]   | [21]  | `SubmitVerificationRequest`, `GetVerificationRequest`, `ListVerificationRequests`, `UpdateVerificationRequest`            |
+|  [38]   | [21]  | `DeleteVerificationRequest`, `GetVerificationStatusHistory`                                                               |
+|  [39]   | [22]  | `SendMessage`, `GetMessage`, `CancelMessage` of a scheduled message alone                                                 |
 
 Lifecycle:
 
-| [INDEX] | [LIFECYCLE]                                                                                                      |
-| :-----: | :--------------------------------------------------------------------------------------------------------------- |
-|  [01]   | Typed Rust: stack `region`, `cluster`, `org`, `stackType`, policy `name`, token `accessPolicyId` create-only     |
-|  [02]   | Kubernetes `ObjectMeta`: `uid`, `resourceVersion`, `generation`, `creationTimestamp` set by its server           |
-|  [03]   | Typed Rust: rule `uid` set by its caller, `provenance` by its server, `AlertRuleSpec` holding no group           |
-|  [04]   | Spec marks: Worker `id` and times read-only, secret bindings write-only, KV `jurisdiction` create-only           |
-|  [05]   | Typed Rust: `state` and `state_reason` updatable, 410 where issues are disabled                                  |
-|  [06]   | Typed Rust: `type`, `snapshot_api_version`, `event_payload`, `events_from` create-only, no `readOnly` mark       |
-|  [07]   | Typed Rust: `name`, `region`, `custom_return_path` create-only, `records` computed for its zone                  |
-|  [08]   | Typed Rust: `permission`, `domain_id` create-only, `name` updatable                                              |
-|  [09]   | Typed Rust: every field but `id` updatable, `signing_secret` computed                                            |
-|  [10]   | Typed Rust: `scheduled_at` alone updatable before its send                                                       |
-|  [11]   | None by API: Key ID and Team ID, ES256 token refreshed between 20 and 60 minutes                                 |
-|  [12]   | Discovery text: `projectId`, `projectNumber` immutable, `privateKeyData` in a create answer, 10 keys per account |
-|  [13]   | Spec marks: `created_at` read-only, `service`, `type`, `vendor` create-only by behavior                          |
-|  [14]   | Typed Rust: `value` at create, `redacted_value` on read, admin key expiry up to one year                         |
-|  [15]   | Typed Rust: `name` and `status` updatable, statuses `active`, `inactive`, `archived`, `expired`                  |
-|  [16]   | Discovery marks: `uid`, `keyString`, times output-only, `displayName`, `restrictions`, `annotations` mutable     |
-|  [17]   | Typed Rust: `expires_at`, `creator_user_id`, `external` create-only, `hash` and usage computed                   |
+| [INDEX] | [LIFECYCLE]                                                                                                          |
+| :-----: | :------------------------------------------------------------------------------------------------------------------- |
+|  [01]   | Typed Rust: stack `region`, `cluster`, `org`, `stackType`, policy `name`, token `accessPolicyId` create-only         |
+|  [02]   | Kubernetes `ObjectMeta`: `uid`, `resourceVersion`, `generation`, `creationTimestamp` set by its server               |
+|  [03]   | Typed Rust: rule `uid` set by its caller, `provenance` by its server, `AlertRuleSpec` holding no group               |
+|  [04]   | Spec marks: Worker `id` and times read-only, secret bindings write-only, KV `jurisdiction` create-only               |
+|  [05]   | Typed Rust: `state` and `state_reason` updatable, 410 where issues are disabled                                      |
+|  [06]   | Typed Rust: `type`, `snapshot_api_version`, `event_payload`, `events_from` create-only, no `readOnly` mark           |
+|  [07]   | Typed Rust: `name`, `region`, `custom_return_path` create-only, `records` computed for its zone                      |
+|  [08]   | Typed Rust: `permission`, `domain_id` create-only, `name` updatable                                                  |
+|  [09]   | Typed Rust: every field but `id` updatable, `signing_secret` computed                                                |
+|  [10]   | Typed Rust: `scheduled_at` alone updatable before its send                                                           |
+|  [11]   | None by API: Key ID and Team ID, ES256 token refreshed between 20 and 60 minutes                                     |
+|  [12]   | Discovery text: `projectId`, `projectNumber` immutable, `privateKeyData` in a create answer, 10 keys per account     |
+|  [13]   | Spec marks: `created_at` read-only, `service`, `type`, `vendor` create-only by behavior                              |
+|  [14]   | Typed Rust: `value` at create, `redacted_value` on read, admin key expiry up to one year                             |
+|  [15]   | Typed Rust: `name` and `status` updatable, statuses `active`, `inactive`, `archived`, `expired`                      |
+|  [16]   | Discovery marks: `uid`, `keyString`, times output-only, `displayName`, `restrictions`, `annotations` mutable         |
+|  [17]   | Typed Rust: `expires_at`, `creator_user_id`, `external` create-only, `hash` and usage computed                       |
+|  [18]   | Typed Rust: order `pending`, `success`, `failure`, its number create-only, `tags` and `customer_reference` updatable |
+|  [19]   | Typed Rust: every field updatable, `webhook_url` taking its status events, `v1_secret` computed                      |
+|  [20]   | Typed Rust: brand reviewed by TCR, campaign `referenceId` set at create, `mock` brands for tests                     |
+|  [21]   | Typed Rust: reviewed within 5 business days to 2 weeks, an update returning a refused request to review              |
+|  [22]   | Typed Rust: `queued` to `delivered` or `delivery_failed`, readable for 10 days                                       |
 
 Identity and mark:
 
@@ -1091,6 +1206,11 @@ Identity and mark:
 |  [15]   | `apikey_` id                                                        | `name`                                                 |
 |  [16]   | Chosen `keyId`, unique per project                                  | `annotations`, `displayName` of 63 characters          |
 |  [17]   | `hash`, listed by workspace or creator                              | `name`                                                 |
+|  [18]   | Number `id`, E.164 number unique                                    | `tags`, `customer_reference`                           |
+|  [19]   | `id`, `name` uniqueness unresolved                                  | `name`                                                 |
+|  [20]   | `brandId`, campaign `referenceId` unique across campaigns           | Brand `displayName`, campaign `tag` and `referenceId`  |
+|  [21]   | Request `id`, its phone number                                      | None stated                                            |
+|  [22]   | Message `id`                                                        | Delivery id in its `webhook_url` query                 |
 
 Idempotency and secrets:
 
@@ -1113,30 +1233,146 @@ Idempotency and secrets:
 |  [15]   | None                                                               | Never returned by API                                             |
 |  [16]   | Chosen `keyId`, its conflict status unstated                       | `keyString` on each `getKeyString`                                |
 |  [17]   | None                                                               | `key` at create alone                                             |
+|  [18]   | None named                                                         | None                                                              |
+|  [19]   | None named                                                         | `v1_secret` on every read, for v1 webhooks alone                  |
+|  [20]   | Campaign `referenceId`                                             | None                                                              |
+|  [21]   | None named                                                         | None                                                              |
+|  [22]   | `Idempotency-Key`, 24 hours per organization, method, and path     | None                                                              |
 
 Recovery:
 
-| [INDEX] | [RECOVERY]                                                                                               |
-| :-----: | :------------------------------------------------------------------------------------------------------- |
-|  [01]   | `getInstances` by `slug` or labels, policies and tokens listed by name and region, a lost token replaced |
-|  [02]   | `getDashboard` by its name                                                                               |
-|  [03]   | `getAlertRule` by `uid`                                                                                  |
-|  [04]   | `getWorker` by name, `workers-kv-namespace-list-namespaces` by title, cron triggers by script            |
-|  [05]   | `issues/list-for-repo` by label and creator, else a search on its marker                                 |
-|  [06]   | Replay under its key, else `GetV2CoreEventDestinations` matched on `metadata`, a lost secret replaced    |
-|  [07]   | `domains/list` by name, or 403 on a repeat                                                               |
-|  [08]   | `api-keys/list` by name, an unrecorded match deleted before a new key                                    |
-|  [09]   | `webhooks/list` by endpoint URL, then `webhooks/get` for its secret                                      |
-|  [10]   | Replay under its key within 24 hours                                                                     |
-|  [11]   | None: a person makes a new key                                                                           |
-|  [12]   | `keys.list` of its account, an unrecorded key deleted before a new one                                   |
-|  [13]   | `listServices` by name, integrations under `getService` by name                                          |
-|  [14]   | `admin-api-keys-list` or `list-project-api-keys` by name, a lost value replaced                          |
-|  [15]   | None needed: no create call                                                                              |
-|  [16]   | `get` by `keyId`                                                                                         |
-|  [17]   | `list` matched by name, a lost key replaced                                                              |
+| [INDEX] | [RECOVERY]                                                                                                 |
+| :-----: | :--------------------------------------------------------------------------------------------------------- |
+|  [01]   | `getInstances` by `slug` or labels, policies and tokens listed by name and region, a lost token replaced   |
+|  [02]   | `getDashboard` by its name                                                                                 |
+|  [03]   | `getAlertRule` by `uid`                                                                                    |
+|  [04]   | `getWorker` by name, `workers-kv-namespace-list-namespaces` by title, cron triggers by script              |
+|  [05]   | `issues/list-for-repo` by label and creator, else a search on its marker                                   |
+|  [06]   | Replay under its key, else `GetV2CoreEventDestinations` matched on `metadata`, a lost secret replaced      |
+|  [07]   | `domains/list` by name, or 403 on a repeat                                                                 |
+|  [08]   | `api-keys/list` by name, an unrecorded match deleted before a new key                                      |
+|  [09]   | `webhooks/list` by endpoint URL, then `webhooks/get` for its secret                                        |
+|  [10]   | Replay under its key within 24 hours                                                                       |
+|  [11]   | None: a person makes a new key                                                                             |
+|  [12]   | `keys.list` of its account, an unrecorded key deleted before a new one                                     |
+|  [13]   | `listServices` by name, integrations under `getService` by name                                            |
+|  [14]   | `admin-api-keys-list` or `list-project-api-keys` by name, a lost value replaced                            |
+|  [15]   | None needed: no create call                                                                                |
+|  [16]   | `get` by `keyId`                                                                                           |
+|  [17]   | `list` matched by name, a lost key replaced                                                                |
+|  [18]   | `ListNumberOrders` and `ListPhoneNumbers` by `customer_reference`, a marked match adopted since it is paid |
+|  [19]   | `ListMessagingProfiles` by `filter[name][eq]`                                                              |
+|  [20]   | `GetBrands` by `displayName`, `GetCampaigns` of its brand matched on `referenceId`                         |
+|  [21]   | `ListVerificationRequests` by `phone_number`                                                               |
+|  [22]   | Replay under its key within 24 hours, then `GetMessage` within 10 days                                     |
 
-Unresolved: Grafana's slug uniqueness scope and what `x-request-id` deduplicates, a `createDashboard` answer to a taken name, Resend's duplicate-domain scope and Svix tolerance, PagerDuty's service name uniqueness, and APNs' answer to a repeated `apns-id`.
+Telnyx holds SMS, since its send alone takes an idempotency key: Twilio, AWS End User Messaging, Vonage, and Plivo take none. Telnyx makes no API key by API, so a person makes its key, and its status events are Ed25519 over `{timestamp}|{json}`, a shape the relay verifies. Telnyx holds no test destination, so its case sends between numbers its plan holds. US sends off its network need a 10DLC campaign or a verified toll-free number.
+
+Unresolved: Telnyx's messaging profile name uniqueness and its key's scope, Grafana's slug uniqueness scope and what `x-request-id` deduplicates, a `createDashboard` answer to a taken name, Resend's duplicate-domain scope and Svix tolerance, PagerDuty's service name uniqueness, and APNs' answer to a repeated `apns-id`.
+
+`[ACCEPTANCE]` stays open on every row, since no live case has run.
+
+### [14.5]-[GATEWAYS]
+
+| [INDEX] | [KIND]              | [VENDOR] | [OBJECT]                |
+| :-----: | :------------------ | :------- | :---------------------- |
+|  [01]   | Metered usage       | Stripe   | Meter                   |
+|  [02]   | Metered usage       | Stripe   | Meter event             |
+|  [03]   | Over-the-air update | Mender   | Personal access token   |
+|  [04]   | Over-the-air update | Mender   | Device preauthorization |
+|  [05]   | Over-the-air update | Mender   | Static device group     |
+|  [06]   | Over-the-air update | Mender   | Artifact                |
+|  [07]   | Over-the-air update | Mender   | Deployment              |
+
+Vendor documents and SDKs were read on 2026-11-30. Each `[INDEX]` below names the row above, and `[ROW]` does in the table splitting a row across lines.
+
+Clients:
+
+| [INDEX] | [BOUNDARY]                                             | [CLIENT]                                                                     |
+| :-----: | :----------------------------------------------------- | :--------------------------------------------------------------------------- |
+|  [01]   | Provisioned                                            | Stripe's generated client                                                    |
+|  [02]   | Runtime: relay's sends                                 | Stripe's generated client, its stream on `meter-events.stripe.com`           |
+|  [03]   | Bootstrap: a person's sign-up                          | Generated over `docs.mender.io/api/openapi.yaml`, OpenAPI 3.0.1, no Rust SDK |
+|  [04]   | Provisioned, accepted at its device's first request    | Mender's generated client                                                    |
+|  [05]   | Provisioned                                            | Mender's generated client                                                    |
+|  [06]   | Provisioned, signed by `mender-artifact` before upload | Mender's generated client                                                    |
+|  [07]   | Provisioned                                            | Mender's generated client                                                    |
+
+Mender's operation IDs hold spaces, which selection matches as spelled.
+
+Operations:
+
+| [INDEX] | [ROW] | [OPERATION_IDS]                                                                                                |
+| :-----: | :---: | :------------------------------------------------------------------------------------------------------------- |
+|  [01]   | [01]  | `PostBillingMeters`, `GetBillingMetersId`, `PostBillingMetersId`, `GetBillingMeters`, no delete                |
+|  [02]   | [01]  | `PostBillingMetersIdDeactivate`, `PostBillingMetersIdReactivate`, `GetBillingMetersIdEventSummaries`           |
+|  [03]   | [02]  | `PostV2BillingMeterEventSession`, `PostV2BillingMeterEventStream`, `PostV2BillingMeterEvents`                  |
+|  [04]   | [02]  | `PostV2BillingMeterEventAdjustments`, no read of one event                                                     |
+|  [05]   | [03]  | `Create Personal Access Token`, `List User Personal Access Tokens`, `Revoke Personal Access Token`             |
+|  [06]   | [04]  | `DeviceAuth Management Preauthorize`, `DeviceAuth Management Get Device`, `DeviceAuth Management List Devices` |
+|  [07]   | [04]  | `DeviceAuth Management Decommission device`, `Assign Tags`, `Get My TenantToken`                               |
+|  [08]   | [05]  | `Add Devices to Group`, `Get Devices in Group`, `List Groups`, `Remove Devices from Group`, `Remove a Group`   |
+|  [09]   | [06]  | `Upload Artifact`, `Show Artifact`, `Deployments V2 List Artifacts with pagination`, `Update Artifact Info`    |
+|  [10]   | [06]  | `Delete Artifact`                                                                                              |
+|  [11]   | [07]  | `Create Deployment for a Group of Devices`, `Show Deployment`, `Deployment Status Statistics`                  |
+|  [12]   | [07]  | `Abort Deployment`, `Deployments V1 List Deployments`, no delete                                               |
+
+Lifecycle:
+
+| [INDEX] | [LIFECYCLE]                                                                                                                       |
+| :-----: | :-------------------------------------------------------------------------------------------------------------------------------- |
+|  [01]   | Typed Rust: `display_name` alone updatable, `event_name`, `default_aggregation`, `customer_mapping`, `value_settings` create-only |
+|  [02]   | Typed Rust: times within 35 days back and 5 minutes ahead, processed asynchronously, a session token living 15 minutes            |
+|  [03]   | Typed Rust: `name` and `expires_in` create-only, at most a year, revoked at a plan change                                         |
+|  [04]   | Typed Rust: `identity_data`, `pubkey`, `tier` create-only, `preauthorized` to `accepted`                                          |
+|  [05]   | Typed Rust: a group exists while it holds a device, one static group per device                                                   |
+|  [06]   | Typed Rust: every field from its file but `description`, at most 10 GiB                                                           |
+|  [07]   | Typed Rust: every field create-only, `scheduled` to `finished`, phases on Enterprise alone                                        |
+
+Identity and mark:
+
+| [INDEX] | [IDENTITY]                                     | [MARK]                              |
+| :-----: | :--------------------------------------------- | :---------------------------------- |
+|  [01]   | `mtr_` id, `event_name` one meter's            | `display_name`, no `metadata`       |
+|  [02]   | `identifier`, unique 24 hours                  | Payload keys beyond the mapped ones |
+|  [03]   | `id`, `name` unique per user                   | `name`                              |
+|  [04]   | Device UUID, `identity_data` unique per tenant | Inventory tags, at most 20          |
+|  [05]   | Group name, unique per tenant                  | None                                |
+|  [06]   | UUID `id`, name and device type unique         | `description`                       |
+|  [07]   | UUID `id`, names not unique                    | `name`                              |
+
+Idempotency and secrets:
+
+| [INDEX] | [IDEMPOTENCY]                                          | [SECRET_RETURN]                                   |
+| :-----: | :----------------------------------------------------- | :------------------------------------------------ |
+|  [01]   | `Idempotency-Key`, 24 hours in v1                      | None                                              |
+|  [02]   | `identifier` 24 hours, `Idempotency-Key` 30 days in v2 | Session `authentication_token` per session create |
+|  [03]   | Name unique per user                                   | Token at create alone                             |
+|  [04]   | Repeat answering 409 with its device                   | Tenant token on every `Get My TenantToken`        |
+|  [05]   | Repeat adding nothing                                  | None                                              |
+|  [06]   | Name and depends, 409 on a repeat                      | None                                              |
+|  [07]   | 409 on an active deployment of the same body           | None                                              |
+
+Recovery:
+
+| [INDEX] | [RECOVERY]                                                                                                        |
+| :-----: | :---------------------------------------------------------------------------------------------------------------- |
+|  [01]   | Replay under its key, else `GetBillingMeters` matched on `event_name`, an inactive match reactivated              |
+|  [02]   | Resend under its `identifier` within 24 hours, else `GetBillingMetersIdEventSummaries` against its queue's totals |
+|  [03]   | List matched on `name`, an unrecorded match revoked before a new token                                            |
+|  [04]   | 409 answer's device, else an inventory search by identity                                                         |
+|  [05]   | `Get Devices in Group`                                                                                            |
+|  [06]   | `Deployments V2 List Artifacts with pagination` by `name` and `device_type`, its `artifact_provides` compared     |
+|  [07]   | `Deployments V1 List Deployments` by `search` on its name, its `artifact_name` compared                           |
+
+Facts each row above leans on:
+- Stripe maps a meter event to a customer by a `cus_` id alone, so a key's `owner` reaches a meter as its Stripe customer id
+- Stripe takes one concurrent event per customer and meter, 1,000 events a second per account, and 10,000 stream requests a second in live mode
+- Stripe keeps meters supported and points new usage billing at Metronome, a hosted product outside Connect and the Dashboard
+- Mender's server is Apache-2.0, and hosted Mender serves its paths, so a device moves between forms by its `ServerURL` and tenant token
+- Multi-phase rollouts, dynamic groups, and acceptance by client certificate through Mender Gateway are Enterprise features on both forms
+- Hosted Mender's sign-up needs a reCAPTCHA and a region chosen once, and its plans cap accepted devices
+- Unresolved: whether an inactive meter keeps its `event_name`, Stripe's meters per account, and Enterprise Mender's answer to a repeated deployment body
 
 `[ACCEPTANCE]` stays open on every row, since no live case has run.
 
@@ -1149,7 +1385,7 @@ Kinds whose no-vendor form is their one form:
 - Stores: embedded database, kept key-value, and queue and stream, which take their relational form
 - Networking: service address, client certificate route, and DNS zone and record, which take no self-hosted form
 - Background work: schedule, durable steps, mover
-- Delivery: workflow file, release, rollback, drift
+- Delivery: workflow file, release, connection drain, rollback, drift
 - Data movement: data migration
 - Observation: collector, error group
 - Integrations: relay, and payment events, which take no self-hosted form
@@ -1165,23 +1401,11 @@ BRIEF categories no company names in its first year or its BRIEF row:
 - Compute: daemons of a consumer's own, since `tend` alone serves all ten
 - Integrations: notifications to an on-call destination
 
-### [15.3]-[UNHELD_NEEDS]
+### [15.3]-[NO_REQUEST]
 
-Needs of a company that no BRIEF category holds:
-- Long-lived websockets with their drain at a release (1, 2, 3, 5, 8), which a route reaches as any port, and Cloudflare ends at its server restarts
-- Regions, data residency, and cells (2, 4, 7), held by BRIEF's scope list and absent from its category table
-- SMS (within 1, 4, 5, 8), beside push in each company's account
-- Metered usage of a developer platform's API (10)
-- Signed playback of a media pipeline's renditions behind a CDN (6)
-- Over-the-air updates of a device fleet (5)
+Kinds BRIEF puts inside with no SHAPE value asking for them: embedded database, fixed egress, region, signed playback, authorization, device identity, audit log, objective, status page, route firewall, rate limit, ban decision, image scan, outbound webhook, push, SMS, model call, API gateway, inference gateway, over-the-air update, change capture, an export beyond a stream into ClickHouse, and a restore act. Members are unstated for device identity, status page, and image scan.
 
-### [15.4]-[NO_REQUEST]
+### [15.4]-[CONFLICTS]
 
-Kinds BRIEF puts inside with no SHAPE value asking for them: embedded database, time series, search index, fixed egress, region, authorization, device identity, audit log, objective, status page, route firewall, rate limit, ban decision, image scan, outbound webhook, push, model call, API gateway, inference gateway, change capture, an export beyond a stream into ClickHouse, and a restore act. Members are unstated for time series, device identity, status page, image scan, and MQTT broker.
-
-### [15.5]-[CONFLICTS]
-
-- DESIGN holds search as no category, served by `pg_textsearch` inside PostgreSQL, where BRIEF puts search indexes inside as a store category
 - Hetzner holds no row: the owner removed it on 2026-11-25, and SHAPE's machine modules are DigitalOcean, AWS, Azure, Google, and Incus
-- Azure Blob speaks no S3 API, where a bucket's properties follow it: Microsoft.Storage 2026-09-01 serves Blob REST alone
-- Azure's `public`, `expire`, and `lock` map to container `publicAccess`, a management policy, and `immutableStorageWithVersioning`
+- PLAN's SMS case sends to its vendor's test destination, where Telnyx holds none, so its case sends between numbers its plan holds
