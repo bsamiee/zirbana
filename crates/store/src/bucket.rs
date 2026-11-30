@@ -5,7 +5,7 @@ use age::x25519::Identity;
 use hmac_sha256::Hash;
 use http_body_util::Full;
 use hyper::body::Bytes;
-use hyper::header::{AUTHORIZATION, CONTENT_LENGTH, ETAG, HeaderValue, IF_MATCH, IF_NONE_MATCH, ToStrError};
+use hyper::header::{CONTENT_LENGTH, ETAG, HeaderValue, IF_MATCH, IF_NONE_MATCH, ToStrError};
 use hyper::{Request, Response, StatusCode};
 use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
@@ -15,11 +15,10 @@ use rusty_s3::actions::ListObjectsV2;
 use rusty_s3::{Bucket, BucketError, Credentials, Method, S3Action, UrlStyle};
 use secrecy::{ExposeSecret as _, SecretString};
 use semver::Version;
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use zirbana_document::{Name, read};
 use zirbana_plan::StateUnit;
-use zirbana_providers::cloudflare;
+use zirbana_vendors::cloudflare;
 
 use crate::{Exchange, StoreError, Stored, client, requested};
 
@@ -81,45 +80,7 @@ pub fn bucket(backend: &Name) -> String { format!("{backend}-state") }
 pub fn reached(backend: Name, bucket: Bucket, key: Credentials) -> io::Result<Store> { Ok(Store { backend, bucket, key, client: client()? }) }
 
 pub async fn r2(backend: Name, token: &SecretString) -> Result<Store, StoreError> {
-    #[derive(Deserialize)]
-    struct Answer<T> {
-        result: Option<T>,
-        #[serde(default)]
-        errors: Vec<Problem>,
-    }
-    #[derive(Deserialize)]
-    struct Problem {
-        message: String,
-    }
-    #[derive(Deserialize)]
-    struct Identified {
-        id: String,
-    }
-    async fn called<T>(client: &Client<HttpsConnector<HttpConnector>, Full<Bytes>>, bearer: &HeaderValue, path: &str) -> Result<(StatusCode, Result<T, StoreError>), StoreError>
-    where T: DeserializeOwned {
-        let failed = |source| StoreError::Called { call: path.to_owned(), source };
-        let request = Request::get(format!("{}{path}", cloudflare::API)).header(AUTHORIZATION, bearer).body(Full::default());
-        let request = request.map_err(|source| failed(Exchange::Request(source)))?;
-        let answer = requested(client, SILENCE, request).await.map_err(failed)?;
-        let status = answer.status();
-        let refused = |reasons| StoreError::Cloudflare { call: path.to_owned(), status, reasons };
-        let answered = match (status, read::<Answer<T>>(answer.body())) {
-            (StatusCode::OK, Ok(Answer { result: Some(result), errors: _ })) => Ok(result),
-            (_, Ok(Answer { result: _, errors })) => Err(refused(errors.into_iter().map(|problem| problem.message).collect())),
-            (StatusCode::OK, Err(source)) => return Err(StoreError::Undecoded { call: path.to_owned(), source }),
-            (_, Err(serde_path_to_error::Error { .. })) => Err(refused(vec![String::from_utf8_lossy(answer.body()).into_owned()])),
-        };
-        Ok((status, answered))
-    }
-    let client = client()?;
-    let mut bearer = HeaderValue::try_from(format!("Bearer {}", token.expose_secret())).map_err(StoreError::Token)?;
-    bearer.set_sensitive(true);
-    let (_, accounts) = called::<Vec<Identified>>(&client, &bearer, "/accounts").await?;
-    let [account] = <[_; 1]>::try_from(accounts?).map_err(|accounts| StoreError::Accounts { count: accounts.len() })?;
-    let verified: Identified = match called(&client, &bearer, "/user/tokens/verify").await? {
-        (StatusCode::UNAUTHORIZED, _) => called(&client, &bearer, &format!("/accounts/{}/tokens/verify", account.id)).await?.1?,
-        (_, user) => user?,
-    };
+    let account = cloudflare::account(token).await?;
     let name = bucket(&backend);
     let state = cloudflare::endpoint(&account.id)
         .parse()
@@ -127,7 +88,7 @@ pub async fn r2(backend: Name, token: &SecretString) -> Result<Store, StoreError
         .and_then(|endpoint| Bucket::new(endpoint, UrlStyle::Path, name.clone(), cloudflare::REGION))
         .map_err(|source| StoreError::Bucket { bucket: name, source })?;
     let secret = hex::encode(Hash::hash(token.expose_secret().as_bytes()));
-    Ok(Store { backend, bucket: state, key: Credentials::new(verified.id, secret), client })
+    Ok(Store { backend, bucket: state, key: Credentials::new(account.token, secret), client: client()? })
 }
 
 async fn sent<'action, A>(store: &Store, object: &str, mut action: A, headers: &[(&'action str, &'action str)], body: Bytes) -> Result<Response<Bytes>, StoreError>

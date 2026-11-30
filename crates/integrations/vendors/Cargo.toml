@@ -1,0 +1,26 @@
+[package]
+name = "zirbana-vendors"
+version.workspace = true
+edition.workspace = true
+description = "Calls to each vendor's API: Doppler's secret downloads and Cloudflare's account and token reads"
+publish = false
+
+[lib]
+path    = "lib.rs"
+test    = false # Every test reads the crate from `tests` as a consumer does, so the library's own harness would build no test
+doctest = false # No doc comment holds an example to run
+bench   = false # No benchmark exists, so no harness builds
+
+[dependencies]
+derive_more = { workspace = true, features = ["display"] }
+reqwest = { workspace = true, features = ["query", "rustls"] }
+secrecy = { workspace = true, features = ["serde"] }
+serde.workspace = true
+serde_json.workspace = true
+serde_path_to_error.workspace = true
+sysexits.workspace = true
+thiserror.workspace = true
+zirbana-document.workspace = true
+
+[lints]
+workspace = true

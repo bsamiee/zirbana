@@ -37,7 +37,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "time"] }
 zirbana-document.workspace = true
 zirbana-plan.workspace = true
-zirbana-providers.workspace = true
+zirbana-vendors.workspace = true
 
 [lints]
 workspace = true

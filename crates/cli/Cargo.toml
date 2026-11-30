@@ -18,6 +18,7 @@ zirbana-plan.workspace = true
 zirbana-planner.workspace = true
 zirbana-shares.workspace = true
 zirbana-store.workspace = true
+zirbana-vendors.workspace = true
 zirbana-types.workspace = true
 cargo_metadata.workspace = true
 clap = { workspace = true, features = ["env", "suggestions"] }

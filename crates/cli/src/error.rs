@@ -171,6 +171,8 @@ pub(crate) enum EngineError {
     Closed { exchange: Exchange },
     #[error(fmt = stored)]
     Store(StoreError),
+    #[error(transparent)]
+    Vendors(#[from] zirbana_vendors::VendorsError),
     #[error(fmt = bucket)]
     Bucket { backend: Name, fault: Unbucketed },
     #[error("`{}` is unset, where it reads the config `{config}` of Doppler project `{project}`", doppler::TOKEN)]
@@ -257,9 +259,8 @@ impl From<EngineError> for ExitCode {
             | PlannerError::Broken { value: _ } => Self::DataErr,
         };
         let driver = |error: &DriverError| match error {
-            DriverError::Answered { call: Call::Doppler { project: _, config: _ } | Call::Manifest { reference: _ }, status: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, body: _ } =>
-                Self::NoPerm,
-            DriverError::Answered { call: Call::Doppler { project: _, config: _ } | Call::Manifest { reference: _ }, status: StatusCode::NOT_FOUND, body: _ }
+            DriverError::Answered { call: Call::Manifest { reference: _ }, status: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, body: _ } => Self::NoPerm,
+            DriverError::Answered { call: Call::Manifest { reference: _ }, status: StatusCode::NOT_FOUND, body: _ }
             | DriverError::Exited { at: At::Container(_), command: _, status: _, said: _ }
             | DriverError::Unreproduced { built: _, pinned: _ }
             | DriverError::Unsolved { name: _, source: _ }
@@ -281,7 +282,6 @@ impl From<EngineError> for ExitCode {
             | DriverError::Answered {
                 call:
                     Call::Fetch { url: _ }
-                    | Call::Doppler { project: _, config: _ }
                     | Call::Registry { path: _ }
                     | Call::Manifest { reference: _ }
                     | Call::Probe { port: _ }
@@ -303,17 +303,12 @@ impl From<EngineError> for ExitCode {
             | DriverError::Redirected { url: _, source: _ }
             | DriverError::Misdigested { call: _, found: _, source: _ }
             | DriverError::Undigested { at: _, command: _, source: _ } => Self::Protocol,
-            DriverError::Token { call: _, source: _ } | DriverError::Path(_) => Self::Config,
+            DriverError::Path(_) => Self::Config,
             DriverError::Nameless { uid: _ } => Self::NoUser,
             DriverError::Request { call, source: _ } => match call {
                 Call::Probe { port: _ } => Self::DataErr,
                 Call::Fetch { url: _ } | Call::Manifest { reference: _ } => Self::Protocol,
-                Call::Doppler { project: _, config: _ }
-                | Call::Registry { path: _ }
-                | Call::Solve { name: _ }
-                | Call::Evaluation { image: _ }
-                | Call::Command { command: _ }
-                | Call::Stop { job: _ } => Self::Software,
+                Call::Registry { path: _ } | Call::Solve { name: _ } | Call::Evaluation { image: _ } | Call::Command { command: _ } | Call::Stop { job: _ } => Self::Software,
             },
             DriverError::Unreached { socket: _, source } | DriverError::Connect { call: _, source } | DriverError::Unrun { command: _, source } | DriverError::Io(source) => source.kind().into(),
             DriverError::Denied { socket: _, source } | DriverError::Plan(source) => plan(source),
@@ -366,36 +361,28 @@ impl From<EngineError> for ExitCode {
             | EngineError::Closed { exchange: _ } => Self::Protocol,
             EngineError::Driver(errors) => driver(errors.first()),
             EngineError::Shares(errors) => errors.first().into(),
+            EngineError::Vendors(source) => Self::from(&source),
             EngineError::Plan(errors) => plan(errors.first()),
             EngineError::Store(error) => match error {
                 StoreError::Held { backend: _, unit: _, holder: _ } | StoreError::Changed { backend: _, unit: _ } => Self::TempFail,
-                StoreError::Cloudflare { call: _, status: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, reasons: _ }
-                | StoreError::Answered { bucket: _, method: _, object: _, status: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, body: _ } => Self::NoPerm,
+                StoreError::Answered { bucket: _, method: _, object: _, status: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, body: _ } => Self::NoPerm,
                 StoreError::Answered { bucket: _, method: _, object: _, status: StatusCode::NOT_FOUND, body: _ }
-                | StoreError::Accounts { count: _ }
                 | StoreError::Bucket { bucket: _, source: _ }
                 | StoreError::Lost(_)
                 | StoreError::Unread { at: _, source: _ }
                 | StoreError::Unconditional { bucket: _ }
-                | StoreError::Token(_)
                 | StoreError::Sealed { object: _, source: _ } => Self::DataErr,
-                StoreError::Cloudflare { call: _, status: _, reasons: _ }
-                | StoreError::Answered { bucket: _, method: _, object: _, status: _, body: _ }
+                StoreError::Answered { bucket: _, method: _, object: _, status: _, body: _ }
                 | StoreError::Exchanged {
                     bucket: _,
                     method: _,
                     object: _,
                     source: zirbana_store::Exchange::Sent(_) | zirbana_store::Exchange::Broken(_) | zirbana_store::Exchange::Stalled { within: _ },
-                }
-                | StoreError::Called { call: _, source: zirbana_store::Exchange::Sent(_) | zirbana_store::Exchange::Broken(_) | zirbana_store::Exchange::Stalled { within: _ } } => Self::Unavailable,
-                StoreError::Listing { bucket: _, source: _ }
-                | StoreError::Untagged { bucket: _, object: _ }
-                | StoreError::Unicode { bucket: _, source: _ }
-                | StoreError::Undecoded { call: _, source: _ } => Self::Protocol,
-                StoreError::Seal(_)
-                | StoreError::Exchanged { bucket: _, method: _, object: _, source: zirbana_store::Exchange::Request(_) }
-                | StoreError::Called { call: _, source: zirbana_store::Exchange::Request(_) } => Self::Software,
+                } => Self::Unavailable,
+                StoreError::Listing { bucket: _, source: _ } | StoreError::Untagged { bucket: _, object: _ } | StoreError::Unicode { bucket: _, source: _ } => Self::Protocol,
+                StoreError::Seal(_) | StoreError::Exchanged { bucket: _, method: _, object: _, source: zirbana_store::Exchange::Request(_) } => Self::Software,
                 StoreError::Io(source) => source.into(),
+                StoreError::Vendors(source) => Self::from(&source),
             },
             EngineError::Locked { lock: _ } => Self::TempFail,
             EngineError::Module { app: _, source } => match source {

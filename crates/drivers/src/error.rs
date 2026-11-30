@@ -11,13 +11,12 @@ use bollard::errors::Error;
 use gix::ObjectId;
 use gix::bstr::BString;
 use http::StatusCode;
-use http::header::{HeaderName, InvalidHeaderValue};
+use http::header::HeaderName;
 use itertools::Itertools as _;
 use jiff::fmt::friendly::SpanPrinter;
 use nonempty_collections::NEVec;
 use oci_spec::image::Digest;
 use url::ParseError;
-use zirbana_document::Name;
 use zirbana_planner::PlannerError;
 use zirbana_planner::docker::access::{RELEASE, SCRIPT, SCRIPT_SHA256};
 use zirbana_planner::docker::{allocated, outdated};
@@ -56,8 +55,6 @@ pub enum At {
 pub enum Call {
     #[display("`{url}`")]
     Fetch { url: &'static str },
-    #[display("Doppler's read of the config `{config}` of its project `{project}`")]
-    Doppler { project: Name, config: Name },
     #[display("the tunnelled registry's `GET {path}`")]
     Registry { path: String },
     #[display("the registry's read of `{reference}`")]
@@ -167,8 +164,6 @@ pub enum DriverError {
     Mismatch { url: &'static str, pinned: [u8; 32], found: [u8; 32] },
     #[error("`{url}` holds no `{member}`")]
     Unpacked { url: &'static str, member: &'static str },
-    #[error("{call} cannot send `DOPPLER_TOKEN`, which holds a byte no HTTP header carries")]
-    Token { call: Call, source: InvalidHeaderValue },
     #[error(fmt = unsnapped)]
     Unsnapped { refused: NEVec<(BString, Unbuilt)> },
     #[error(transparent)]

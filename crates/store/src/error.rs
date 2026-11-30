@@ -4,7 +4,6 @@ use std::io;
 use std::path::PathBuf;
 
 use hyper::StatusCode;
-use hyper::header::InvalidHeaderValue;
 use nonempty_collections::NEVec;
 use zirbana_document::Name;
 use zirbana_plan::StateUnit;
@@ -41,16 +40,8 @@ pub enum StoreError {
     Answered { bucket: String, method: &'static str, object: String, status: StatusCode, body: String },
     #[error("`{method} {object}` of `{bucket}` failed")]
     Exchanged { bucket: String, method: &'static str, object: String, source: Exchange },
-    #[error("the Cloudflare token is no text an `Authorization` header holds")]
-    Token(#[source] InvalidHeaderValue),
-    #[error("Cloudflare's `GET {call}` failed")]
-    Called { call: String, source: Exchange },
-    #[error("Cloudflare answered {status} to `GET {call}`: {}", .reasons.join("; "))]
-    Cloudflare { call: String, status: StatusCode, reasons: Vec<String> },
-    #[error("Cloudflare answered `GET {call}` with nothing this engine reads")]
-    Undecoded { call: String, source: serde_path_to_error::Error<serde_json::Error> },
-    #[error("the token reaches {count} accounts of Cloudflare, where the store's bucket sits in the one account it reaches")]
-    Accounts { count: usize },
+    #[error(transparent)]
+    Vendors(#[from] zirbana_vendors::VendorsError),
     #[error("`{bucket}` names no bucket this engine reaches")]
     Bucket { bucket: String, source: rusty_s3::BucketError },
     #[error("`{bucket}` answered a listing that is not UTF-8")]

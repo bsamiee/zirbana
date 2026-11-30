@@ -6,13 +6,13 @@ use clap::builder::ValueParser;
 use zirbana_document::{Document, Environment, Form, Kind, LOCAL, Name, Os, SYSTEM, Served, Slot, Source, Subject, literal, reserved};
 use zirbana_drivers::docker::{Docker, guest, observed};
 use zirbana_drivers::locked;
-use zirbana_drivers::secrets::{Downloaded, downloaded};
 use zirbana_drivers::supervisor::{self, On};
 use zirbana_plan::{EngineHome, Own, Resources, kept, resolved, unheld};
 use zirbana_planner::docker::guest::Guest;
 use zirbana_planner::docker::{Steps, project};
 use zirbana_planner::plan::{Local, Plan};
 use zirbana_planner::supervisor::located;
+use zirbana_vendors::doppler::{Downloaded, downloaded};
 
 use super::apply::carried_guest;
 use super::emit::{Written, emitted};

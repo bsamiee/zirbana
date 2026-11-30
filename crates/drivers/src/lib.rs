@@ -39,7 +39,6 @@ mod fetch;
 pub mod git;
 pub mod machine;
 pub mod registry;
-pub mod secrets;
 pub mod share;
 pub mod supervisor;
 
