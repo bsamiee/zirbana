@@ -28,7 +28,7 @@ use zirbana_ssh::{CommandOutput, SshError};
 
 use crate::daemon::{Change, File, Kind, Observed, Shown, State, folder, planned, prefixed, uploaded};
 use crate::probe::answered;
-use crate::{At, Endpoint, SupervisorError, launchd, systemd};
+use crate::{Endpoint, SupervisorError, launchd, systemd};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -130,7 +130,7 @@ pub async fn placed(on: Endpoint<'_>, scope: Scope, (copy, source): &(PathBuf, P
 
 pub async fn digested(on: Endpoint<'_>, path: &Path) -> Result<Option<[u8; 32]>, SupervisorError> {
     const HASHED: &str = r#"test -e "$1" || exit 3; exec sha256sum < "$1""#;
-    let Endpoint::Machine(_) = on else { return hashed(path).await };
+    let Endpoint::Machine(machine) = on else { return hashed(path).await };
     let mut hashing = command(on, Scope::System, "sh");
     hashing.args([OsStr::new("-c"), OsStr::new(HASHED), OsStr::new("sh"), path.as_os_str()]);
     let (line, answer) = match ran(on, &mut hashing, &[]).await? {
@@ -138,7 +138,7 @@ pub async fn digested(on: Endpoint<'_>, path: &Path) -> Result<Option<[u8; 32]>,
         (line, answer) => (line.clone(), succeeded(on, (line, answer))?),
     };
     let printed = answer.stdout.get(..64).unwrap_or(&answer.stdout);
-    <[u8; 32]>::from_hex(printed).map(Some).map_err(|source| SupervisorError::Undigested { at: at(on), command: line, source })
+    <[u8; 32]>::from_hex(printed).map(Some).map_err(|source| SupervisorError::Undigested { host: machine.host().to_owned(), command: line, source })
 }
 
 pub async fn contents(on: Endpoint<'_>, paths: impl IntoIterator<Item = &Path>) -> Result<BTreeMap<PathBuf, Vec<u8>>, SupervisorError> {
@@ -302,13 +302,6 @@ pub(crate) fn failed(on: Endpoint<'_>, (command, CommandOutput { stdout: _, stde
     match on {
         Endpoint::Here(_) => SupervisorError::Exited { command, status: status.cast_signed(), said },
         Endpoint::Machine(machine) => SupervisorError::Ssh(SshError::Exited { host: machine.host().to_owned(), command, status, said }),
-    }
-}
-
-fn at(on: Endpoint<'_>) -> At {
-    match on {
-        Endpoint::Here(_) => At::Here,
-        Endpoint::Machine(machine) => At::Host(machine.host().to_owned()),
     }
 }
 

@@ -25,14 +25,6 @@ pub enum Endpoint<'machine> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
-pub enum At {
-    #[display("here")]
-    Here,
-    #[display("on `{_0}`")]
-    Host(String),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
 pub enum Call {
     #[display("port {port}")]
     Probe { port: NonZero<u16> },
@@ -52,8 +44,8 @@ pub enum SupervisorError {
     Exited { command: String, status: i32, said: String },
     #[error("`{command}` ended by the signal {signal}")]
     Signalled { command: String, signal: String },
-    #[error("`{command}` {at} printed no SHA-256 digest")]
-    Undigested { at: At, command: String, source: hex::FromHexError },
+    #[error("`{command}` on `{host}` printed no SHA-256 digest")]
+    Undigested { host: String, command: String, source: hex::FromHexError },
     #[error("{supervisor} answered exit {exit} and no status of job `{label}`: {output}")]
     Status { supervisor: Supervisor, label: String, exit: u32, output: String },
     #[error("{call} accepts no connection")]
@@ -110,7 +102,7 @@ impl From<&SupervisorError> for ExitCode {
             | SupervisorError::Stalled { call: _, within: _ } => Self::Unavailable,
             SupervisorError::Status { supervisor: _, label: _, exit: _, output: _ }
             | SupervisorError::Undecoded { call: _, source: _ }
-            | SupervisorError::Undigested { at: _, command: _, source: _ } => Self::Protocol,
+            | SupervisorError::Undigested { host: _, command: _, source: _ } => Self::Protocol,
             SupervisorError::Request { call: Call::Command { command: _ }, source: _ } => Self::Software,
             SupervisorError::Connect { call: _, source } | SupervisorError::Unrun { command: _, source } | SupervisorError::Io(source) => source.kind().into(),
             SupervisorError::Ssh(source) => source.into(),
