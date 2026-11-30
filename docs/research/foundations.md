@@ -160,9 +160,9 @@ Generation reads the matrix and pinned inputs alone, so a clean checkout regener
 
 Capability matrix, `crates/integrations/vendors/matrix.toml`:
 - Rows are resource kinds, derived by walking BRIEF [04]'s ten companies through BRIEF [07]'s categories and DESIGN 06.1's members and forms (`digitalocean.server` needs a Droplet, an SSH key, a firewall, a volume, a reserved IP; `aiven.cache()` an Aiven service)
-- Each row states: kind, vendor, requests and companies reaching it, operation IDs, lifecycle source, identity, ownership mark, idempotency scope and retention, recoverable identifiers, secret-return rule, recovery after an ambiguous create, and its acceptance case
+- Each row states: kind, vendor, requests and companies reaching it, operation IDs, lifecycle source, identity, ownership mark, idempotency scope and retention, recoverable identifiers, secret-return rule, recovery after an ambiguous create, and its case under the `account` profile
 - `xtask` decodes it with `serde` into typed rows for selection; `vendors` decodes the same file into rows keyed by `plan::Kind`, refusing a row naming no kind and a kind with no row
-- Kinds count as built when their acceptance case passes under `acceptance-vendor`, and an enum variant proves no coverage
+- Kinds count as built when their case passes under the `account` profile, and an enum variant proves no coverage
 - Vendor-wide ratings form no row
 - Matrix's first draft is a deliverable of this foundation, written before any vendor module
 
@@ -318,7 +318,7 @@ zirbana
 │   ├── python           # zirbana, worker (PyO3 binding crate inside)
 │   ├── dotnet           # Zirbana, Zirbana.Worker
 │   └── rust             # zirbana: Rust declaring package and fixture client; published
-├── tests                # support, acceptance, suites mirroring crates/ (section [05])
+├── tests                # support and suites mirroring crates/ (section [05])
 ├── xtask                # write, check, bump
 ├── docs
 ├── zirbana.schema.json
@@ -413,44 +413,223 @@ Leak of the proposal: `document` read `catalog` (`sqlx`, `redis` procedures) and
 
 ### [05.1]-[DECISION]
 
-Suites sit under `tests/` mirroring `crates/`, one package per tested crate, each on the native test harness with `rstest`, `proptest`, `insta`, and `tokio::test`; cases against real systems sit in one `tests/acceptance` package outside the default filter, selected by explicit nextest profiles in which a missing prerequisite fails the run.
+Suites sit under `tests/` mirroring `crates/`, one package per tested crate, and every case of a crate's subject sits in that crate's suite, whatever it needs. A case needing a system outside the process and the computer's own tools sits in a module named for that system, and nextest profiles select by those names: the default profile runs every case whose system the gate's computers hold, and cases needing a remote machine or a vendor account run under a profile of their own inside the same suites. No package holds tests apart: `live-tests` is deleted, and no acceptance package replaces it. A selected case whose prerequisite is missing fails, and no case skips.
 
-### [05.2]-[FORM]
+Owner instruction of 2026-11-29: a split of tests into live and normal is removed unless a real reason survives. Section [05.5] tests each reason a separate package could rest on, and none survives.
 
-- `tests/<category>/<crate>/` holds `Cargo.toml` (package `zirbana-<crate>-tests`, `[[test]] name = "<crate>" path = "main.rs"`), `main.rs`, case modules by subject, and `snapshots/`
+### [05.2]-[NEEDS]
+
+Every test function of `tests`, `live-tests`, `crates/worker/tests`, and `xtask/tests` at 2026-11-29, 544 functions over 1,568 listed cases (`cargo nextest list --workspace --ignore-default-filter --run-ignored all`), classed by the most demanding system each reaches:
+
+| [INDEX] | [NEEDS]                                  | [FUNCTIONS] | [WHERE]                                                                                                                                                  |
+| :-----: | :--------------------------------------- | ----------: | :------------------------------------------------------------------------------------------------------------------------------------------------------- |
+|  [01]   | Nothing past the process and the OS      |         348 | 293 of `tests`, the 18 of `here`, the worker's 33, `xtask`'s 4; the engine binary, `/bin/sh`, loopback sockets, ptys, and files count as nothing     |
+|  [02]   | Local tools                              |          78 | `node`, `tsc`, `uv`, `ty`, `rustc`, `dotnet`, `cargo metadata` in 60 of `tests`; `git` in the 17 of `snapshot_equals_git`; npm, pnpm, uv, NuGet in one |
+|  [03]   | Public registries, no credential         |           3 | Anonymous reads of `registry_read_answers_a_pull` against ghcr.io, quay.io, Docker Hub                                                                   |
+|  [04]   | Local Docker                             |          75 | 25 of the worker's PostgreSQL store, 8 hand changes, 6 applies, the bases, images, shares, parts, sessions, `up`, and each outer container case          |
+|  [05]   | This Mac's launchd                       |           8 | `launchd_keeps_a_job` 3, `supervisor_carries_out_a_plan` 4, `tend_sweeps_this_computer` 1, which needs Docker too                                       |
+|  [06]   | A Lima guest                             |           8 | `baseline_converges`, `docker_installs_on_linux` (its outer and inner case), `guest_starts_under_its_home`, `lima_alone_runs_docker`, `ssh_holds_a_bare_machine` |
+|  [07]   | Linux systemd                            |          10 | Inner cases of `systemd_keeps_a_unit`, run inside six distributions' privileged containers by one outer Docker case                                      |
+|  [08]   | A remote machine                         |           5 | `ssh_reaches_docker_on_a_machine` 3, `registry_reaches_a_machine` 1, `image_builds_over_grpc` 1, through `ZIRBANA_TRIAL_MACHINE`                       |
+|  [09]   | Vendor credentials                       |           9 | `store_locks_a_unit` 4, `signed_pull_reaches_the_daemon` 2, `registry_read_answers_a_pull` 2, `plan_reads_the_secret_store` 1                         |
+
+Facts this count settles against the earlier readings:
+- `here::` cases reach nothing outside the process: a fake socket, a stand-in `limactl`, loopback probes, and files, and they sat in `live-tests` only because `tests` named every engine crate but `drivers`
+- `here/unmanaged.rs` writes and removes files with no manager, so it needs no launchd, and the launchd row of `code-live.md` 05 listing it is corrected here
+- `snapshot_equals_git.rs` reaches `git` and `git daemon` on loopback alone
+- No case of `tests` needs Docker, a machine, or a vendor; 60 of them need a local runtime or compiler, and every case of `tests/src/commands` runs the engine binary
+- Peers keep this split: Omicron's `default-filter = 'all() - package(omicron-live-tests) - package(end-to-end-tests)'` (`.config/nextest.toml:54` at `0e39fae9`) runs CockroachDB and ClickHouse cases in the ordinary run and keeps only deployed-rack tests apart; bollard and testcontainers need Docker in every test, with features choosing transports (`test-architecture.md` 04, 10)
+
+### [05.3]-[FORM]
+
+Suites:
+- `tests/<category>/<crate>/` holds `Cargo.toml` (package `zirbana-<crate>-tests`, `[[test]] name = "<crate>" path = "main.rs"`), `main.rs`, case modules by subject, `snapshots/`, and `fixtures/` where its cases read a tree
 - Suites exist only for crates holding real cases; no case is added for coverage, and a case stays where it fails for a fault a person could make and no other case fails for it
-- `tests/support` is `zirbana-testing`, stable Rust and free of engine crates, so the worker suite builds on stable: one home per case, one run label every object carries, the engine binary through Cargo's artifact edge, one error type
-- `tests/acceptance` is `zirbana-acceptance-tests`, one native target with modules by system (`docker`, `machine`, `supervisor`, `kubernetes`, `shares`, each vendor), outside `default-filter`
-- Profiles `acceptance-host` (Docker, Lima, launchd, systemd guests, SSH) and `acceptance-vendor` (vendor accounts) select acceptance cases, and a vendor run narrows by a filter expression, never by which tokens are set
-- Cases check their prerequisites at start, and a missing tool, guest, or credential fails the selected case
-- Disposable services start once per acceptance run through nextest setup scripts (`[scripts.setup.*]`, `experimental = ["setup-scripts"]`, which nextest 0.9.152 requires), exporting their addresses through `NEXTEST_ENV`, since nextest runs each test in its own process
+- Cases driven through the `zirbana` binary sit in the suite of the crate holding the logic they prove, reading the binary through `zirbana-testing`
+- `tests/support` is `zirbana-testing`, stable Rust and free of engine crates, so the worker suite builds on stable: one home per case, one run label every object carries, the engine binary through Cargo's artifact edge, one Docker reach, one Lima stand-in, one bounded wait on a system's own signal, one error type
+
+Need modules:
+- A case needing an outside system sits in a module named for it, the innermost module above the case: `docker` (a Docker daemon, a container, a `dind`, or a K3s cluster in Docker), `lima` (a Lima guest), `remote` (a machine on the tailnet), `account` (a vendor account's credentials)
+- `inside` holds cases an outer case runs inside a guest or container it made, through the suite binary built for musl Linux and libtest's own filter, and no profile selects it
+- Need words name no subject module, so `test(/(^|::)docker::/)` matches exactly the cases needing Docker
+- A case needing two systems sits under the one fewer computers hold: `remote` and `account` over `docker`, `lima` over `docker`
+- Cases needing nothing, local tools, launchd, or a public registry sit in their subject module with no need module: every runner holds the tools `mise install` sets, every macOS runner holds launchd, and every runner reaches the public registries
+- Platform cases (launchd, Lima, the Mac's Docker endpoints) take `#[cfg(target_os = "macos")]` on their `mod` line alone, and `inside` modules take `#[cfg(target_os = "linux")]`, so no file repeats the choice its `mod` line makes
+- `#[ignore]` leaves the workspace: the ten inner systemd cases and the inner Docker install case become `inside` cases
+
+Prerequisites, services, cleanup:
+- Cases check their prerequisites at start, and a missing tool, daemon, guest, machine, or credential fails the selected case
+- Disposable services start once per run through nextest setup scripts (`[scripts.setup.*]`, `experimental = ["setup-scripts"]`, which nextest 0.9.152 requires), filtered to the `docker` modules that read them and exporting addresses through `NEXTEST_ENV`, since nextest runs each test in its own process
+- The worker suite's PostgreSQL cases read the setup script's server, which keeps the suite free of the engine crates `postgres_store_keeps_its_work.rs:21-26` reaches to start PostgreSQL today
 - Databases per case come from SQLx's test facilities, and installation cases run the worker's own installer
-- Cleanup runs apart from the feature under test, and a serialization constraint goes only after its shared resource does
-- Cross-language conformance: `tests/fixtures/definitions/<case>/` holds a definition per language beside one reviewed `document.json`, and the `codegen` suite runs `zirbana emit` over each case in all four languages through `insta::glob!`, which walks the folder at run time and reports every failing case
+- Cleanup runs apart from the feature under test, and a serialization constraint (`sweep`, `threads-required`) goes once the run label isolates the objects its cases share
+
+Conformance and snapshots:
+- `tests/fixtures/definitions/<case>/` holds a definition per language beside one reviewed `document.json`, and the `codegen` suite runs `zirbana emit` over each case in all four languages through `insta::glob!`, which walks the folder at run time and reports every failing case
 - Conformance needs node, uv, and the .NET SDK, which `mise install` sets, and a missing runtime fails the case
 - Generated app files are snapshots, compiled by their language's compiler in the same suite
-- Snapshots run under `cargo insta test --check --unreferenced reject` over the default packages, every snapshot case runs there, and acceptance cases assert state with no snapshot
-- Worker suite runs targeted on stable twice, without and with `postgres`, under `CARGO_RESOLVER_FEATURE_UNIFICATION = "package"`, as `gate:clippy-stable` already sets
+- Snapshots run under `cargo insta test --check --unreferenced reject` over every suite under each runner's profile; no case of a need module holds a snapshot and no snapshot case is platform-gated, so every profile and platform references every snapshot
+- Worker suite runs targeted on stable twice, without and with `postgres`, under `CARGO_RESOLVER_FEATURE_UNIFICATION = "package"`, as `gate:clippy-stable` already sets, and its PostgreSQL cases sit under `#[cfg(feature = "postgres")]`
 - Metrics counts, lexical I/O scans, and checker self-tests stay deleted; the closure rule of section [04.4] runs in `cargo xtask check`
 
-### [05.3]-[CODE]
+### [05.4]-[SELECTION]
 
-| [INDEX] | [CODE]                                                     | [FATE]                                                                              |
-| :-----: | :--------------------------------------------------------- | :---------------------------------------------------------------------------------- |
-|  [01]   | `tests/src/*`                                              | Kept bodies move by subject into their crate's suite, rows cut to one per partition |
-|  [02]   | `live-tests/*`                                             | Kept bodies move into `tests/acceptance`, the package deleted                       |
-|  [03]   | `crates/worker/tests/*`                                    | Move to `tests/background-work/worker`, one case list over both stores              |
-|  [04]   | `xtask/tests/generated.rs`                                 | Keep                                                                                |
-|  [05]   | `.config/nextest.toml` `here::` filter, `threads-required` | Rewrite to the two acceptance profiles and their setup scripts                      |
-|  [06]   | `.config/mise.toml` `gate:nextest-stable`                  | Add `CARGO_RESOLVER_FEATURE_UNIFICATION = "package"` and the suite target           |
+Profiles of `.config/nextest.toml`, each inheriting every key of `default` but its filter:
 
-### [05.4]-[RISKS]
+| [INDEX] | [PROFILE]    | [DEFAULT_FILTER]                                          | [RUNS_ON]                                                                                                              |
+| :-----: | :----------- | :-------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------- |
+|  [01]   | `default`    | `not test(/(^\|::)(remote\|account\|inside)::/)`           | `mise run gate` on this Mac (Colima's Docker, Lima, launchd) and on the Linux x64 runner (Docker, systemd)              |
+|  [02]   | `hosted-mac` | `not test(/(^\|::)(docker\|lima\|remote\|account\|inside)::/)` | The macOS arm64 runner, whose gate row sets `NEXTEST_PROFILE = "hosted-mac"`, as its image holds no Docker and no Lima |
+|  [03]   | `remote`     | `test(/(^\|::)remote::/)`                                  | By hand on a computer reaching the machine `ZIRBANA_TRIAL_MACHINE` names                                               |
+|  [04]   | `account`    | `test(/(^\|::)account::/)`                                 | By hand with the vendor credentials its cases read; `-E` narrows to one vendor, never the tokens set                   |
 
-| [INDEX] | [RISK]                                                       | [TRIAL]                                                                                  |
-| :-----: | :----------------------------------------------------------- | :--------------------------------------------------------------------------------------- |
-|  [01]   | Setup script's service outlives a killed run                 | Kill an `acceptance-host` run mid-case: the run label reaps its containers               |
-|  [02]   | `insta::glob!` hides one language's failure behind another's | Break one Python builder: the run names that case and language                           |
-|  [03]   | Hosted CI lacks launchd and Lima                             | `acceptance-host` runs on the Mac gate, and CI runs the profile its runner holds by name |
+- Overrides of today's `live` profile move to `default`, each keyed by module path (`test(/^guest::lima::/)`), with its measured times and test groups (`lima`, `image`) kept
+- Runner capability, read on 2026-11-29: `actions/runner-images` `images/macos/macos-26-arm64-Readme.md` lists no Docker, Colima, Lima, or QEMU, and `images/ubuntu/Ubuntu2604-Readme.md` lists Docker Server 29.4.2 and systemd 259.9; nextest's per-platform `default-filter` (an override with `platform`, since 0.9.84) cannot tell this Mac from the hosted Mac, both `aarch64-apple-darwin`, so the hosted row names its profile
+- `cargo insta test --test-runner nextest` starts nextest in the environment it inherits, so `NEXTEST_PROFILE` reaches it (inferred from its spawning `cargo nextest run`)
+
+### [05.5]-[PACKAGES]
+
+Each reason a package apart could rest on, tested:
+
+| [INDEX] | [REASON]                         | [FINDING]                                                                                                                                                                                                                  | [VERDICT]                 |
+| :-----: | :------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------ |
+|  [01]   | Build-graph closure              | `tests/Cargo.toml` named every engine crate but `drivers`, and `live-tests/Cargo.toml` named `drivers`; a suite per crate names its own crate, so the docker suite names `zirbana-docker` and the edge that split `here::` is gone | No package                |
+|  [02]   | Engine-free stable worker suite  | `postgres_store_keeps_its_work.rs` reaches `zirbana_catalog`, `zirbana_drivers`, `zirbana_planner` only to start PostgreSQL; a setup script's server leaves the suite naming `zirbana-worker` and `zirbana-testing` alone | No package                |
+|  [03]   | Dependency only those cases need | `live-tests`' dev-dependencies `bollard`, `russh`, `redis`, `sqlx`, the S3 client, `oci-spec` are each a dependency of the crate whose suite takes the case (section [04.5]); a suite links nothing its crate's build lacks (inferred for crates not yet written) | No package                |
+|  [04]   | Feature unification              | `live-tests` sets `zirbana-worker = { features = ["postgres"] }`, unifying `postgres` into every workspace build; the worker suite's own `postgres` feature forwards it, and the stable pair runs under package unification | No package                |
+|  [05]   | Nightly features                 | `live.rs` holds `#![feature(deref_patterns, error_reporter, exit_status_error)]`, which engine suites build under the engine's nightly; `postgres_store_keeps_its_work.rs` holds no feature attribute, so it builds on stable | No package                |
+|  [06]   | Run time                         | `nextest.toml` records `engine_binary_arrives` at 415 to 441 s, Lima cases at 40 to 189 s one at a time, member image builds at 30 to 484 s; a package selects nothing a filter does not, and groups and slow limits carry the time in one profile | No package                |
+|  [07]   | Runners lacking a system         | The macOS arm64 runner holds no Docker or Lima, a fact of one computer that the `hosted-mac` profile states                                                                                                                 | Profile, no package       |
+|  [08]   | Remote machines and accounts     | No runner holds the tailnet machine or the vendor tokens, and vendor cases spend paid resources, which every peer keeps off the ordinary path (`test-architecture.md` 10 row 06)                                           | Profile, same suites      |
+
+### [05.6]-[CODE]
+
+| [INDEX] | [CODE]                                                     | [FATE]                                                                                                                       |
+| :-----: | :--------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------- |
+|  [01]   | `tests/src/*`, `tests/fixtures/*`                          | Kept bodies move by subject into their crate's suite by section [05.8], rows cut to one per partition                         |
+|  [02]   | `live-tests/*`                                             | Kept bodies move into their crate's suite under need modules by section [05.8]; the package, `live.rs`, and its targets go  |
+|  [03]   | `crates/worker/tests/*`                                    | Move to `tests/background-work/worker`, one case list over both stores, the PostgreSQL cases under `postgres::docker`        |
+|  [04]   | `xtask/tests/generated.rs`                                 | Keep                                                                                                                         |
+|  [05]   | `.config/nextest.toml` `here::` filter, profile `live`     | The four profiles of section [05.4]; `live`'s overrides join `default` keyed by module path; `sweep` and `threads-required` go once run labels isolate cases |
+|  [06]   | `.config/mise.toml` `gate:nextest-stable`                  | Add `CARGO_RESOLVER_FEATURE_UNIFICATION = "package"` and the suite target                                                    |
+|  [07]   | `#[ignore]` on 11 inner cases                              | `inside` modules under `#[cfg(target_os = "linux")]`                                                                         |
+|  [08]   | `.github/workflows/gate.yml` macOS arm64 row               | `env: { NEXTEST_PROFILE: hosted-mac }` on its `mise run gate` step                                                           |
+
+### [05.7]-[RISKS]
+
+| [INDEX] | [RISK]                                                       | [TRIAL]                                                                                                     |
+| :-----: | :----------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------- |
+|  [01]   | Setup script's service outlives a killed run                 | Kill a default run mid-case: the run label reaps its containers                                             |
+|  [02]   | `insta::glob!` hides one language's failure behind another's | Break one Python builder: the run names that case and language                                              |
+|  [03]   | Gate time on this Mac grows past use                         | Time one `mise run gate` and record each group's wall time beside its override                              |
+|  [04]   | A subject module takes a need word                           | `cargo nextest list -P hosted-mac` on this Mac names no case reaching Docker or Lima                        |
+|  [05]   | An `inside` case runs on a developer's Linux host            | `cargo nextest list` on Linux under every profile lists no `inside::` case                                  |
+
+### [05.8]-[MAP]
+
+Every current test file, its destination, and the profile selecting it. Suites are named by crate (`docker` is `tests/compute/docker`), a path `<subject>::<need>` names the module holding the cases, and `default` means `default` and `hosted-mac`. Function counts are from the listing of section [05.2].
+
+| [INDEX] | [CURRENT]                                          | [FUNCTIONS] | [NEEDS]                                   | [SUITE]      | [MODULE]                                         | [SELECTED_BY]                        |
+| :-----: | :------------------------------------------------- | ----------: | :---------------------------------------- | :----------- | :----------------------------------------------- | :----------------------------------- |
+|  [01]   | `tests/Cargo.toml`, `tests/src/lib.rs`             |           - | -                                         | Each         | Each suite's `Cargo.toml` and `main.rs`          | -                                    |
+|  [02]   | `tests/src/commands.rs`                            |           - | -                                         | -            | Deleted, its `mod` lines join `main.rs`          | -                                    |
+|  [03]   | `tests/src/access.rs`                              |           5 | Nothing                                   | `docker`     | `access`                                         | `default`                            |
+|  [04]   | `tests/src/apps.rs`                                |           8 | Nothing                                   | `document`   | `apps`                                           | `default`                            |
+|  [05]   | `tests/src/bases.rs`                               |          12 | Nothing 11, `cargo metadata` 1            | `image`      | `bases`                                          | `default`                            |
+|  [06]   | `tests/src/bucket.rs`                              |           3 | Nothing                                   | `state`      | `bucket`                                         | `default`                            |
+|  [07]   | `tests/src/builders.rs`                            |          20 | `node`, `tsc`, `uv`, `ty` 13, nothing 7   | `codegen`    | `builders`                                       | `default`                            |
+|  [08]   | `tests/src/catalog.rs`                             |           9 | Nothing                                   | `plan`       | `instances`                                      | `default`                            |
+|  [09]   | `tests/src/commands/emit.rs`                       |          23 | `node` or `python3` 21, nothing 2         | `cli`        | `emit`; the fixture glob case to `codegen` `conformance` | `default`                    |
+|  [10]   | `tests/src/commands/exec.rs`                       |          10 | `node`                                    | `deployment` | `exec`                                           | `default`                            |
+|  [11]   | `tests/src/commands/plan.rs`                       |           4 | `node`                                    | `cli`        | `plan`                                           | `default`                            |
+|  [12]   | `tests/src/commands/session.rs`                    |          10 | Nothing                                   | `session`    | `serve`                                          | `default`                            |
+|  [13]   | `tests/src/commands/tend.rs`                       |           5 | Nothing, macOS                            | `supervisor` | `tend`                                           | `default`                            |
+|  [14]   | `tests/src/commands/unlock.rs`                     |           3 | `node`                                    | `cli`        | `unlock`                                         | `default`                            |
+|  [15]   | `tests/src/deadline.rs`                            |           3 | Nothing                                   | `docker`     | `deadline`                                       | `default`                            |
+|  [16]   | `tests/src/docker.rs`                              |          20 | Nothing                                   | `docker`     | `body`; pull and signer cases to `image` `registry` | `default`                         |
+|  [17]   | `tests/src/document.rs`                            |           5 | Nothing                                   | `document`   | `decode`                                         | `default`                            |
+|  [18]   | `tests/src/environments.rs`                        |           9 | Nothing                                   | `document`   | `environments`                                   | `default`                            |
+|  [19]   | `tests/src/executor.rs`                            |           4 | Nothing                                   | `deployment` | `walk`                                           | `default`                            |
+|  [20]   | `tests/src/files.rs`                               |           6 | Nothing                                   | `state`      | `file`                                           | `default`                            |
+|  [21]   | `tests/src/guest.rs`                               |           7 | Nothing                                   | `docker`     | `guest`                                          | `default`                            |
+|  [22]   | `tests/src/homes.rs`                               |           3 | Nothing                                   | `plan`       | `homes`                                          | `default`                            |
+|  [23]   | `tests/src/identity.rs`                            |           6 | Nothing                                   | `document`   | `identity`                                       | `default`                            |
+|  [24]   | `tests/src/instances.rs`                           |           6 | Nothing                                   | `plan`       | `instances`                                      | `default`                            |
+|  [25]   | `tests/src/keep.rs`                                |           7 | Nothing                                   | `document`   | `keep`                                           | `default`                            |
+|  [26]   | `tests/src/launchd.rs`                             |           4 | Nothing                                   | `supervisor` | `launchd`                                        | `default`                            |
+|  [27]   | `tests/src/local.rs`                               |           7 | Nothing                                   | `document`   | `local`                                          | `default`                            |
+|  [28]   | `tests/src/machine.rs`                             |           1 | Nothing                                   | `machine`    | `baseline`                                       | `default`                            |
+|  [29]   | `tests/src/members.rs`                             |           2 | Nothing                                   | `document`   | `members`                                        | `default`                            |
+|  [30]   | `tests/src/parts.rs`                               |          11 | Nothing                                   | `docker`     | `parts`                                          | `default`                            |
+|  [31]   | `tests/src/placement.rs`                           |           6 | Nothing                                   | `plan`       | `placement`                                      | `default`                            |
+|  [32]   | `tests/src/plan.rs`                                |           6 | Nothing                                   | `plan`       | `text`                                           | `default`                            |
+|  [33]   | `tests/src/probe.rs`                               |           4 | Nothing                                   | `docker`     | `probe`                                          | `default`                            |
+|  [34]   | `tests/src/proxy.rs`                               |           2 | Nothing                                   | `shares`     | `traefik`                                        | `default`                            |
+|  [35]   | `tests/src/registry.rs`                            |          19 | Nothing                                   | `image`      | `registry`                                       | `default`                            |
+|  [36]   | `tests/src/resolver.rs`                            |           4 | Nothing                                   | `plan`       | `resolution`                                     | `default`                            |
+|  [37]   | `tests/src/resources.rs`                           |          16 | `node`, `python`, `tsc`, `rustc`, `dotnet` 8, nothing 8 | `codegen` | `resources`                              | `default`                            |
+|  [38]   | `tests/src/routes.rs`                              |           5 | Nothing                                   | `plan`       | `routes`                                         | `default`                            |
+|  [39]   | `tests/src/secrets.rs`                             |           1 | Nothing                                   | `plan`       | `secrets`                                        | `default`                            |
+|  [40]   | `tests/src/session.rs`                             |           5 | Nothing                                   | `session`    | `labels`                                         | `default`                            |
+|  [41]   | `tests/src/shares.rs`                              |          10 | Nothing                                   | `shares`     | `postgres`                                       | `default`                            |
+|  [42]   | `tests/src/spellings.rs`                           |           3 | Nothing                                   | `document`   | `spellings`                                      | `default`                            |
+|  [43]   | `tests/src/store.rs`                               |          10 | Nothing                                   | `state`      | `record`                                         | `default`                            |
+|  [44]   | `tests/src/supervisor.rs`                          |          16 | Nothing                                   | `supervisor` | `plan`                                           | `default`                            |
+|  [45]   | `tests/src/systemd.rs`                             |           5 | Nothing                                   | `supervisor` | `systemd`                                        | `default`                            |
+|  [46]   | `tests/src/tend.rs`                                |          12 | Nothing                                   | `supervisor` | `tend`                                           | `default`                            |
+|  [47]   | `tests/src/users.rs`                               |           5 | Nothing                                   | `shares`     | `valkey`, `seaweedfs`                            | `default`                            |
+|  [48]   | `tests/src/variables.rs`                           |           5 | Nothing                                   | `plan`       | `values`                                         | `default`                            |
+|  [49]   | `tests/src/vendors.rs`                             |           3 | Nothing                                   | `document`   | `vendors`                                        | `default`                            |
+|  [50]   | `tests/src/work.rs`                                |           3 | Nothing                                   | `deployment` | `work`                                           | `default`                            |
+|  [51]   | `tests/src/snapshots/*.snap` (31)                  |           - | -                                         | Each         | `snapshots/` of the suite its case joins: `bases-*` `image`, `guest-file` `docker`, `launchd-*` and `systemd-*` `supervisor`, `plan-*` `plan`, `proxy-buckets` `shares`, `proxy-fronts` `docker` | - |
+|  [52]   | `tests/fixtures/definitions/`, `tsconfig.json`     |           - | -                                         | Shared       | Stays at `tests/fixtures`, read by `codegen` and `document`, built by `tsc --build tests/fixtures` | -  |
+|  [53]   | `tests/fixtures/resources/`                        |           - | -                                         | `codegen`    | `fixtures/resources`                             | -                                    |
+|  [54]   | `tests/fixtures/bases/`, `tests/fixtures/store/`   |           - | -                                         | `image`, `state` | `fixtures/bases`, `fixtures/store`           | -                                    |
+|  [55]   | `live-tests/Cargo.toml`, `live-tests/tests/live.rs` |          - | -                                         | -            | Deleted with the package                         | -                                    |
+|  [56]   | `live-tests/tests/support.rs`                      |           - | -                                         | `tests/support` | `zirbana-testing`                             | -                                    |
+|  [57]   | `live-tests/tests/here.rs`                         |           6 | Nothing                                   | `docker`     | `endpoint` 3, `guest` 3                          | `default`                            |
+|  [58]   | `live-tests/tests/here/answered.rs`                |          10 | Nothing                                   | `docker`     | `probe`                                          | `default`                            |
+|  [59]   | `live-tests/tests/here/unmanaged.rs`               |           2 | Nothing, macOS                            | `supervisor` | `unmanaged`                                      | `default`                            |
+|  [60]   | `live-tests/tests/snapshot_equals_git.rs`          |          17 | `git`                                     | `image`      | `snapshot`                                       | `default`                            |
+|  [61]   | `live-tests/tests/engine_binary_arrives.rs` and tree |         2 | npm, pnpm, uv, NuGet 1; Docker 1          | `cli`        | `packages`, `packages::docker`; tree to `fixtures/packages` | `default`                 |
+|  [62]   | `live-tests/tests/registry_read_answers_a_pull.rs` |           6 | Public registries 3, Docker 1, credentials 2 | `image`   | `registry`, `registry::docker`, `registry::account` | `default`, `account`              |
+|  [63]   | `live-tests/tests/apply_brings_docker_to_local.rs` |           6 | Docker                                    | `deployment` | `apply::docker`                                  | `default`                            |
+|  [64]   | `live-tests/tests/bases_build_an_app.rs` and tree  |           6 | Docker                                    | `image`      | `bases::docker`; tree to `fixtures/bases`        | `default`                            |
+|  [65]   | `live-tests/tests/database_share_holds_its_grants.rs` |        2 | Docker                                    | `shares`     | `postgres::docker`                               | `default`                            |
+|  [66]   | `live-tests/tests/docker_answers_at_the_named_version.rs` |    1 | Docker                                    | `docker`     | `endpoint::docker`                               | `default`                            |
+|  [67]   | `live-tests/tests/fixture_gives_each_test_a_database.rs` |     3 | Docker                                    | `session`    | `fixtures::docker`                               | `default`                            |
+|  [68]   | `live-tests/tests/image_builds_over_grpc.rs`       |           4 | Docker 3, remote machine 1                | `image`      | `solve::docker`, `solve::remote`                 | `default`, `remote`                  |
+|  [69]   | `live-tests/tests/member_image_reaches_one_digest.rs` |        5 | Docker                                    | `image`      | `member::docker`                                 | `default`                            |
+|  [70]   | `live-tests/tests/parts_start_under_up.rs`         |           2 | Docker                                    | `deployment` | `parts::docker`                                  | `default`                            |
+|  [71]   | `live-tests/tests/plan_sees_a_hand_change.rs`      |           8 | Docker                                    | `docker`     | `observation::docker`                            | `default`                            |
+|  [72]   | `live-tests/tests/postgres_image_holds_its_extensions.rs` |    2 | Docker                                    | `image`      | `member::docker`                                 | `default`                            |
+|  [73]   | `live-tests/tests/postgres_store_keeps_its_work.rs` |         25 | Docker                                    | `worker`     | `postgres::docker`, `#[cfg(feature = "postgres")]` | `default`                          |
+|  [74]   | `live-tests/tests/queue_share_sends_once.rs`       |           1 | Docker                                    | `shares`     | `queue::docker`                                  | `default`                            |
+|  [75]   | `live-tests/tests/ready_holds_until_the_probe_passes.rs` |     1 | Docker                                    | `docker`     | `probe::docker`                                  | `default`                            |
+|  [76]   | `live-tests/tests/session_outlives_its_caller.rs`  |           2 | Docker                                    | `session`    | `reaping::docker`                                | `default`                            |
+|  [77]   | `live-tests/tests/shares_of_valkey_and_seaweedfs.rs` |         3 | Docker                                    | `shares`     | `valkey::docker`, `seaweedfs::docker`            | `default`                            |
+|  [78]   | `live-tests/tests/traffic_renews_a_deadline.rs`    |           1 | Docker                                    | `docker`     | `deadline::docker`                               | `default`                            |
+|  [79]   | `live-tests/tests/up_serves_an_app.rs`             |           1 | Docker                                    | `deployment` | `up::docker`                                     | `default`                            |
+|  [80]   | `live-tests/tests/systemd_keeps_a_unit.rs` and tree |         11 | Docker 1, Linux systemd 10                | `supervisor` | `systemd::docker`, `systemd::inside`; tree to `fixtures/systemd` | `default`, its outer case   |
+|  [81]   | `live-tests/tests/launchd_keeps_a_job.rs`          |           3 | launchd, macOS                            | `supervisor` | `launchd`                                        | `default`                            |
+|  [82]   | `live-tests/tests/supervisor_carries_out_a_plan.rs` |          4 | launchd, macOS                            | `supervisor` | `launchd`                                        | `default`                            |
+|  [83]   | `live-tests/tests/tend_sweeps_this_computer.rs`    |           1 | launchd and Docker, macOS                 | `supervisor` | `tend::docker`                                   | `default`                            |
+|  [84]   | `live-tests/tests/baseline_converges.rs`           |           1 | Lima, macOS                               | `machine`    | `baseline::lima`                                 | `default`                            |
+|  [85]   | `live-tests/tests/docker_installs_on_linux.rs`     |           2 | Lima 1, inside its guest 1                | `docker`     | `access::lima`, `access::inside`                 | `default`, its outer case            |
+|  [86]   | `live-tests/tests/guest_starts_under_its_home.rs`  |           2 | Lima, macOS                               | `docker`     | `guest::lima`                                    | `default`                            |
+|  [87]   | `live-tests/tests/lima_alone_runs_docker.rs`       |           2 | Lima, macOS                               | `docker`     | `guest::lima`                                    | `default`                            |
+|  [88]   | `live-tests/tests/ssh_holds_a_bare_machine.rs`     |           1 | Lima, macOS                               | `ssh`        | `connection::lima`                               | `default`                            |
+|  [89]   | `live-tests/tests/ssh_reaches_docker_on_a_machine.rs` |        3 | Remote machine                            | `ssh`        | `connection::remote`                             | `remote`                             |
+|  [90]   | `live-tests/tests/registry_reaches_a_machine.rs`   |           1 | Remote machine                            | `image`      | `registry::remote`                               | `remote`                             |
+|  [91]   | `live-tests/tests/signed_pull_reaches_the_daemon.rs` |         2 | Credentials, Docker                       | `image`      | `registry::account`                              | `account`                            |
+|  [92]   | `live-tests/tests/store_locks_a_unit.rs`           |           4 | Credentials, Docker                       | `state`      | `bucket::account`                                | `account`                            |
+|  [93]   | `live-tests/tests/plan_reads_the_secret_store.rs`  |           1 | Credentials, Docker                       | `vendors`    | `secrets::account`                               | `account`                            |
+|  [94]   | `crates/worker/tests/main.rs`                      |           - | -                                         | `worker`     | `main.rs`                                        | -                                    |
+|  [95]   | `crates/worker/tests/decisions.rs`                 |           8 | Nothing                                   | `worker`     | `decisions`                                      | `default`                            |
+|  [96]   | `crates/worker/tests/memory.rs`                    |           8 | Nothing                                   | `worker`     | `memory`                                         | `default`                            |
+|  [97]   | `crates/worker/tests/messages.rs`, `messages/` (15) |          9 | Nothing                                   | `worker`     | `messages`, `fixtures/messages`                  | `default`                            |
+|  [98]   | `crates/worker/tests/task.rs`                      |           8 | Nothing                                   | `worker`     | `task`                                           | `default`                            |
+|  [99]   | `xtask/tests/generated.rs`                         |           4 | Nothing                                   | `xtask`      | Kept in place                                    | `default`                            |
 
 ## [06]-[WORKER_CORE]
 
@@ -527,17 +706,16 @@ Tools enter where each replaces hand code a crate, generator, spec, or compiler 
 |  [14]   | SQLx `migrate` feature                                                         | Hand installers of the worker and the engine                                                 |
 |  [15]   | insta `glob` feature                                                           | Hand loop over fixture cases                                                                 |
 
-`tsc --showConfig` of the project's own TypeScript compiler, run at the TypeScript host boundary and decoded by `serde_json`, replaces `codegen/src/typescript/tsconfig.rs`'s `extends`, specifier, and `exports` resolution and `cli/src/resources.rs:29-54`; Zirbana's file-placement rule reads its answer, and the TypeScript declaring package names `typescript` as its peer dependency.
+TypeScript configuration stays resolved by `codegen`'s own `extends`, specifier, and `exports` resolution over `jsonc-parser`. A trial of 2026-11-29 refuted `tsc --showConfig`: typescript-go's `internal/execute/tsc.go` reports no configuration error in that mode, so invalid JSON, a numeric `rootDir`, a missing base, and a circular chain exit 0 with the faulty part dropped, and a solution with `"files": []` prints without its empty `files` and places the file wrongly. The hand resolution gives every placement row and every refusal correctly, agreeing with the compiler on each valid case.
 
 ### [07.3]-[LEAVE]
 
 | [INDEX] | [TOOL]                                                   | [WHY]                                                           |
 | :-----: | :------------------------------------------------------- | :-------------------------------------------------------------- |
 |  [01]   | `rusty-s3`, `instant-xml`, `md-5`                        | `aws-sdk-s3` and `aws-sdk-iam` sign, parse, and check each call |
-|  [02]   | `jsonc-parser`                                           | `tsc --showConfig` prints JSON, and no other JSONC read remains |
-|  [03]   | `hyper-rustls` in Zirbana's own manifests                | `reqwest` serves every fetch                                    |
-|  [04]   | `tonic-prost-build` for Zirbana's own protocols          | No protocol of Zirbana's own enters                             |
-|  [05]   | OpenTofu, `tofu` fetch rows, Terraform JSON writer plans | Owner decision                                                  |
+|  [02]   | `hyper-rustls` in Zirbana's own manifests                | `reqwest` serves every fetch                                    |
+|  [03]   | `tonic-prost-build` for Zirbana's own protocols          | No protocol of Zirbana's own enters                             |
+|  [04]   | OpenTofu, `tofu` fetch rows, Terraform JSON writer plans | Owner decision                                                  |
 
 Refused, never entering: `facet` and its crates, a `zirbana-describe` derive, `typify`, `protox`, `oxc_resolver`, `libtest-mimic`, `reqwest-middleware`, and Speakeasy extensions as lifecycle data (section [09]).
 
@@ -553,9 +731,8 @@ Refused, never entering: `facet` and its crates, a `zirbana-describe` derive, `t
 
 | [INDEX] | [RISK]                                                | [TRIAL]                                                                                           |
 | :-----: | :---------------------------------------------------- | :------------------------------------------------------------------------------------------------ |
-|  [01]   | `tsc --showConfig` lacks a fact placement needs       | Today's `tsconfig.rs` cases, project references, and no-input configurations through the compiler |
-|  [02]   | JVM, Redocly, and `protoc` break the gate's one setup | `mise run gate` on a fresh clone of this Mac and of CI                                            |
-|  [03]   | `plist` decodes a launchd value unlike launchd        | Every property list Zirbana writes, loaded by `launchctl bootstrap` and read back                 |
+|  [01]   | JVM, Redocly, and `protoc` break the gate's one setup | `mise run gate` on a fresh clone of this Mac and of CI                                            |
+|  [02]   | `plist` decodes a launchd value unlike launchd        | Every property list Zirbana writes, loaded by `launchctl bootstrap` and read back                 |
 
 ## [08]-[GAPS]
 
@@ -588,7 +765,7 @@ Findings both adversaries made, applied above:
 |  [16]   | `time` wrappers listed from the resolved graph                                                                      |  [02], [07]  |
 |  [17]   | `oxc_resolver` refused: unconditional `simd-json`, no `rootDir`                                                     |     [07]     |
 |  [18]   | `rstest` kept, `libtest-mimic` not everywhere                                                                       |     [05]     |
-|  [19]   | Real-system cases in one package outside the default filter, explicit profiles                                      |     [05]     |
+|  [19]   | Real-system cases in their crate's suite under need modules, selected by profiles                                   |     [05]     |
 |  [20]   | Unreferenced snapshot check over suites that run whole                                                              |     [05]     |
 |  [21]   | Metrics counts deleted, closure rule moved into `xtask check`                                                       |  [04], [05]  |
 |  [22]   | Worker suite stable, engine-free, both feature sets                                                                 |     [05]     |
@@ -617,10 +794,10 @@ Disagreements, decided:
 |  [16]   | Generated client library     | `reqwest`, templates customized                 | `library=hyper` preferred                          | Codex                                                          | `reqwest` is in the binary through Google and Resend either way                                                                                   |
 |  [17]   | Resend client                | Official SDKs first                             | Generate from `resend-openapi`                     | `resend-rs`                                                    | crates.io lists `resend/resend-rust`; owner order puts the official SDK before a spec                                                             |
 |  [18]   | S3 client                    | `aws-sdk-s3`                                    | `rusty-s3`                                         | Codex                                                          | `rusty-s3` is sans-I/O and Zirbana hand-writes transport and XML around it; R2 documents the AWS SDK                                              |
-|  [19]   | TypeScript configuration     | `tsc --showConfig`                              | `jsonc-parser` and hand resolution                 | Codex                                                          | Compiler states resolved configuration; hand `extends` and `exports` resolution is what it states                                                 |
-|  [20]   | Acceptance package           | `tests/acceptance`, native target               | `tests/live`, `libtest-mimic`                      | Codex                                                          | Profiles and failing prerequisites leave no listing-time decision; Terraform names real-system tests acceptance tests                             |
+|  [19]   | TypeScript configuration     | `jsonc-parser` and hand resolution              | `tsc --showConfig`                                 | Antigravity                                                    | Trial: `--showConfig` reports no configuration error and drops an empty `files`; the hand form gets every placement and refusal row right          |
+|  [20]   | Acceptance package           | `tests/acceptance`, native target               | `tests/live`, `libtest-mimic`                      | Neither: no package apart                                      | Owner instruction of 2026-11-29; section [05.5] finds no reason a package rests on                                                                |
 |  [21]   | Cross-language fixtures      | All four languages required                     | `libtest-mimic` over the corpus                    | `insta::glob!`, all four required                              | `insta-1.49.0/src/glob.rs` walks at run time and counts failures; `rstest` `#[files]` misses new files (STANDARD 03)                              |
-|  [22]   | Profile names                | Host and cloud, unnamed                         | `live-local`, `live-cloud`                         | `acceptance-host`, `acceptance-vendor`                         | Package's field term with each one-of-two qualifier; vendors reach beyond clouds (Stripe, Resend)                                                 |
+|  [22]   | Profile names                | Host and cloud, unnamed                         | `live-local`, `live-cloud`                         | `remote`, `account`, `hosted-mac`                              | Need words of section [05.3]; one runner image lacks Docker and Lima                                                                              |
 |  [23]   | Missing prerequisite         | Fails the selected run                          | Fails, but vendor tokens filter cases              | Codex                                                          | Filtering by token presence is Aspire's silent skip (`test-architecture.md` 191)                                                                  |
 |  [24]   | Shared database server       | Outside test processes                          | Per binary                                         | Nextest setup script                                           | Probe: nextest 0.9.152 setup script exported a value to a test through `NEXTEST_ENV`                                                              |
 |  [25]   | Worker migrations            | SQLx migrator                                   | Hand scripts, minimum version                      | SQLx migrator, minimum version kept                            | `migrator.rs:158-183` holds order, checksums, advisory lock; rolling deploys need the version range                                               |
@@ -669,3 +846,4 @@ Refused: Antigravity's newest-stable rule for stateful images (edit [15] keeps t
 |  [02]   | 2026-11-29 | Zirbana replaces OpenTofu, Pulumi, Alchemy, and Aspire; it runs none of their code and depends on no Terraform provider; vendor integration is its own core work in Rust |     [02]     |
 |  [03]   | 2026-11-29 | Clients from the official Rust SDK, else a real generator over the vendor's spec, else a typed decode; lifecycle in the core graph; scope by the capability matrix       |     [02]     |
 |  [04]   | 2026-11-29 | First release holds the whole scope                                                                                                                                      |     All      |
+|  [05]   | 2026-11-29 | No test split into live and normal: every case sits in its crate's suite, and profiles select by need                                                                    |     [05]     |
