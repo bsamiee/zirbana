@@ -37,36 +37,6 @@ B4 checks that each shared term is defined in one file of `docs/design/` and use
 - BRIEF's category table: signed playback, SMS, connection drain, metered usage, over-the-air updates, and Regions stand uncommitted
   - Fix: committed with the other A6 entries under the owner's approval
 
-### [02.2]-[B1]
-
-- `SHAPE.md:51`: TypeScript, Python, and C# alone print one document -> TypeScript, Python, C#, and Rust print one identical document
-- `SHAPE.md:953, 988-993`: definitions in TypeScript, Python, or C# alone -> the Rust definition's file, runner, and command, as A7 settles
-- `SHAPE.md:999`: refusals name file and line for TypeScript and Python alone -> every declaring language names the file and line
-- `SHAPE.md:115`: machine vendors are a closed list of five -> the capability matrix's machine vendors; Hetzner stays out (owner, 2026-11-25)
-- `SHAPE.md:134`: credentials "under the variable names their provider reads" -> the one variable the vendor's own client or CLI reads
-- `SHAPE.md:161-179`: environment table lacks `each`, which `:359-361` and `DESIGN.md:5052` use -> add `each: 'pull-request'`
-- `SHAPE.md:256-273`: sources lack `test`, which `DESIGN.md:5085` gives every source -> add `test` to the source options
-- `SHAPE.md:548-551`: the engine places what no row places under both `scheduling` values -> under `'cluster'` the scheduler places
-  - Requests and constraints go to Kubernetes, stateful bindings keep their node, and the plan prints the node the scheduler chose
-- `SHAPE.md:606-618`: commands lack `rollback` and `restore`, and `delete <instance>` meets `DESIGN.md:5368-5387`'s `delete <name>`
-  - Fix: both commands join, and one argument word serves `delete`
-- `SHAPE.md:622`: `--parallel` bounds every change by this computer's processors -> it bounds each Docker endpoint
-  - Guests take one operation at a time, and a vendor account its stated rate
-- `SHAPE.md:727`: sign-in clients add `CLIENT_ID`, `CLIENT_SECRET`, `CALLBACK`, where `DESIGN.md:197, 835` adds `SCOPES` -> one list
-- `SHAPE.md:496`: `restart: 'never'` or `'on-failure'`, an `attempts` count, and a `stop.signal` refused under `'cluster'` -> all held, as `cluster.md` states
-  - Kubernetes 1.37.3 holds a Pod's `restartPolicy`, and `ContainerStopSignals` on at the API server and kubelet, which K3s's containerd honors
-  - Counts of `attempts` are held too, as a Job's `backoffLimit` under `restartPolicy: OnFailure`
-- `SHAPE.md:503`: `ephemeral` and `expiring` refused under a cluster -> held by Pods with no controller and housekeeping, as `cluster.md` states
-- SHAPE's environment table lacks `residency`, the jurisdiction `regions.md` binds every store to -> add it
-- SHAPE's `forms` lack `bunny.cdn()` and `fastly.cdn()`, the CDN forms `network.md` and `vendors.md` state -> add them
-- SHAPE's C# definition sketch lacks the `#!` first line that `declaring.md` requires, as CA2266 warns without it
-- SHAPE's root key -> objects sealed by `age` to operator and CI keys, with no root key, as `state.md` states
-- SHAPE's `backup` defaulting to none with a warning -> the default `state.md` and `data-movement.md` state
-- SHAPE's refusal of `SOURCE` as a build variable name -> the build variables `builds.md` reserves
-- SHAPE's credential variable names -> the one variable each vendor's own client reads, as `secrets.md` states
-- SHAPE's `unlock` command -> `commands.md`'s form, as the lease takeover of `state.md` makes most manual unlocks needless
-- SHAPE holds no request for the kinds `capability-matrix.md` [15.4] lists, SQLite's embedded database among them -> each takes the request its design subject states
-
 ### [02.3]-[DS8]
 
 - `delivery.md:34`: `cargo xtask bump` reads each action's commit through GitHub's client, where `xtask` names no generated client -> action pins through `vendors`' `bump` binary
@@ -75,6 +45,12 @@ B4 checks that each shared term is defined in one file of `docs/design/` and use
 - Vendor-only categories (payment events, push, vendor models, DNS zones) state no form for a request naming no vendor -> one default rule
 - BRIEF categories with no design section: SMS, signed playback, over-the-air updates, standbys, change capture, exports
   - Fix: a section each in `integrations.md`, `network.md`, `gateways.md`, `postgresql.md`, `catalog.md`, and `analytical.md`
+
+- SHAPE settles no request word for SQLite, fixed egress, change capture, exports, signed playback, SMS, or over-the-air updates -> the word each design section states
+- `backend.md:52`: `DIGITALOCEAN_TOKEN` -> `DIGITALOCEAN_ACCESS_TOKEN`, the variable `doctl` and `secrets.md` read
+- `adopt`, which ARCHITECTURE names, is missing from `commands.md` -> its command form
+- `keep-and-lifetimes.md`: `'on-failure'` and `attempts` refused on a container under `'machine'` -> held, as BRIEF [10] closes gaps
+- `webhooks` gives two values the one name `URL`, the send link and the relay management API -> one name each
 
 ### [02.4]-[B4]
 
