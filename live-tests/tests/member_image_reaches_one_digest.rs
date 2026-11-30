@@ -7,7 +7,7 @@ use std::io::{self, ErrorKind};
 
 use bollard::errors::Error;
 use bollard::exec::{CreateExecOptions, StartExecResults};
-use bollard::models::{ContainerCreateBody, HostConfig, PortBinding};
+use bollard::models::{ContainerCreateBody, HostConfig, NetworkCreateRequest, PortBinding};
 use bollard::query_parameters::{CreateContainerOptions, CreateImageOptions, LogsOptions, PushImageOptions, RemoveContainerOptions, RemoveImageOptions, TagImageOptions};
 use futures::{StreamExt as _, TryStreamExt as _, stream};
 use nonempty_collections::{IntoNonEmptyIterator as _, NonEmptyIterator as _, nev};
@@ -18,7 +18,7 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpStream;
 use tokio::process::Command;
 use tokio::time::{self, Instant};
-use zirbana_docker::{Daemon, Docker, Gateway, Project, Store, endpoint, labels, local, network, observe_daemon};
+use zirbana_docker::{Daemon, Docker, Gateway, Store, endpoint, local, observe_daemon};
 use zirbana_document::{Digests, ImageBuild, Member, Pin, pin};
 use zirbana_image::{Image, ImageError, ImageSource, acquire, solve};
 use zirbana_plan::EngineHome;
@@ -99,10 +99,7 @@ async fn unpulled(docker: &Docker, image: &str) -> Result<(), Error> {
     }
 }
 
-fn trial(name: &str) -> Result<Project, Error> { Ok(Project::Fixture { label: name.parse().map_err(io::Error::other)?, own: None }) }
-
 async fn started(docker: &Docker, name: &str, body: ContainerCreateBody, said: &[u8], port: Option<&str>) -> Result<Option<String>, Error> {
-    let body = ContainerCreateBody { labels: Some(labels(&trial(name)?)), ..body };
     docker.create_container(Some(CreateContainerOptions { name: Some(name.to_owned()), ..CreateContainerOptions::default() }), body).await?;
     docker.start_container(name, None).await?;
     let logs = docker.logs(name, Some(LogsOptions { follow: true, stdout: true, stderr: true, ..LogsOptions::default() }));
@@ -179,7 +176,7 @@ async fn with_no_registry_answering_the_parts_image_is_built_to_its_pin_and_crea
     let outcome = async {
         acquire(&docker, &wanted).await.map_err(|failures| io::Error::other(failures.into_nonempty_iter().reduce(|_, last| last)))?;
         let held = docker.inspect_image(&wanted.name).await?.id;
-        let body = ContainerCreateBody { image: Some(wanted.name.clone()), labels: Some(labels(&trial(CREATED)?)), ..ContainerCreateBody::default() };
+        let body = ContainerCreateBody { image: Some(wanted.name.clone()), ..ContainerCreateBody::default() };
         docker.create_container(Some(CreateContainerOptions { name: Some(CREATED.to_owned()), ..CreateContainerOptions::default() }), body).await?;
         let created = docker.inspect_container(CREATED, None).await?;
         Ok::<_, Error>((held, (created.config.and_then(|config| config.image), created.image)))
@@ -231,9 +228,8 @@ async fn one_index_in_two_registries_is_pulled_from_the_second_where_the_first_i
     const CREATED: &str = "zirbana-trial-image-index-created";
     let ((_home, docker), tag) = (docker().await?, format!("{REPOSITORY}:index"));
     let (first, second) = ("zirbana-trial-image-index-a", "zirbana-trial-image-index-b");
-    let bridge = network(&trial(NETWORK)?);
     removed(&docker, &[CREATED, first, second]).await?;
-    match docker.remove_network(&bridge.name).await {
+    match docker.remove_network(NETWORK).await {
         Ok(()) | Err(Error::DockerResponseServerError { status_code: 404, message: _ }) => {}
         Err(error) => return Err(error),
     }
@@ -241,8 +237,8 @@ async fn one_index_in_two_registries_is_pulled_from_the_second_where_the_first_i
     unpulled(&docker, &wanted.name).await?;
     let id = build(&docker, &tag, &platform, built_pin()?.epoch).await?;
     let outcome = async {
-        docker.create_network(bridge.clone()).await?;
-        let (one, two) = (registry(&docker, first, &bridge.name).await?, registry(&docker, second, &bridge.name).await?);
+        docker.create_network(NetworkCreateRequest { name: NETWORK.to_owned(), ..NetworkCreateRequest::default() }).await?;
+        let (one, two) = (registry(&docker, first, NETWORK).await?, registry(&docker, second, NETWORK).await?);
         pushed(&docker, id.as_ref(), &one, "built").await?;
         let host = format!("unix://{}", guested().await?.display());
         let merged = Command::new("docker")
@@ -270,7 +266,7 @@ async fn one_index_in_two_registries_is_pulled_from_the_second_where_the_first_i
     }
     .await;
     let swept = removed(&docker, &[CREATED, first, second]).await;
-    let unnetworked = docker.remove_network(&bridge.name).await;
+    let unnetworked = docker.remove_network(NETWORK).await;
     unpulled(&docker, id.as_ref()).await?;
     let ((index_one, index_two), held, two) = outcome?;
     swept?;
@@ -297,9 +293,8 @@ async fn the_older_image_store_names_a_pulled_image_by_the_pins_config_digest_an
         };
         Ok::<_, Error>((docker.inspect_exec(&exec.id).await?.exit_code, said))
     };
-    let bridge = network(&trial(NETWORK)?);
     removed(&docker, &[STORE, HELD]).await?;
-    match docker.remove_network(&bridge.name).await {
+    match docker.remove_network(NETWORK).await {
         Ok(()) | Err(Error::DockerResponseServerError { status_code: 404, message: _ }) => {}
         Err(error) => return Err(error),
     }
@@ -308,9 +303,9 @@ async fn the_older_image_store_names_a_pulled_image_by_the_pins_config_digest_an
     let id = build(&docker, &tag, &read.platform, built_pin()?.epoch).await?;
     let graph = Image::resolve(Member::Postgres, &Daemon { store: Store::Graph, ..read }).map_err(io::Error::other)?;
     let outcome = async {
-        docker.create_network(bridge.clone()).await?;
-        pushed(&docker, id.as_ref(), &registry(&docker, HELD, &bridge.name).await?, "older").await?;
-        let host_config = HostConfig { privileged: Some(true), network_mode: Some(bridge.name.clone()), ..HostConfig::default() };
+        docker.create_network(NetworkCreateRequest { name: NETWORK.to_owned(), ..NetworkCreateRequest::default() }).await?;
+        pushed(&docker, id.as_ref(), &registry(&docker, HELD, NETWORK).await?, "older").await?;
+        let host_config = HostConfig { privileged: Some(true), network_mode: Some(NETWORK.to_owned()), ..HostConfig::default() };
         let arguments = ["--storage-driver=overlay2".to_owned(), format!("--insecure-registry={HELD}:5000")];
         let body = ContainerCreateBody {
             image: Some(OLDER.to_owned()),
@@ -330,7 +325,7 @@ async fn the_older_image_store_names_a_pulled_image_by_the_pins_config_digest_an
     }
     .await;
     let swept = removed(&docker, &[STORE, HELD]).await;
-    let unnetworked = docker.remove_network(&bridge.name).await;
+    let unnetworked = docker.remove_network(NETWORK).await;
     unpulled(&docker, id.as_ref()).await?;
     let (store, pull, named, by_manifest, by_config) = outcome?;
     swept?;

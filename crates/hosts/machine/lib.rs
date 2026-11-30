@@ -1,7 +1,11 @@
+use core::num::ParseIntError;
+
 // --- [ERRORS] --------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
 pub enum MachineError {
+    #[error("`id -u` on `{host}` printed `{printed}`, which holds no user id")]
+    Uid { host: String, printed: String, source: ParseIntError },
     #[error(transparent)]
     Ssh(#[from] zirbana_ssh::SshError),
     #[error(transparent)]
@@ -14,4 +18,4 @@ mod baseline;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use baseline::{Held, Installed, Login, Read, Step, baseline, converged, held, read};
+pub use baseline::{Held, Installed, Login, Step, converge, plan, read};

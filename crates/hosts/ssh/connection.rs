@@ -1,20 +1,18 @@
 use core::net::SocketAddr;
-use core::time::Duration;
 use core::{fmt, future};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::error::Report;
-use std::panic;
 use std::sync::Arc;
 use std::sync::nonpoison::Mutex;
+use std::{io, panic};
 
 use russh::client::{self, AuthResult, ChannelOpenHandle, Handle, Msg, Session};
 use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
 use russh::{Channel, ChannelOpenFailure, Preferred};
+use rustix::net::sockopt;
 use tokio::net::TcpStream;
 use tokio::task::JoinSet;
-use tokio::time;
-use tokio::time::error::Elapsed;
 use zirbana_document::Ssh;
 
 use crate::SshError;
@@ -106,21 +104,19 @@ pub async fn again(connection: &Connection) -> Result<Connection, SshError> {
 }
 
 async fn connecting(host: Arc<str>, user: Arc<str>, key: Arc<PrivateKey>, kept: PublicKey) -> Result<Connection, SshError> {
-    const CONNECT: Duration = Duration::from_secs(30);
     let preferred = Preferred { key: Cow::Owned(vec![kept.algorithm()]), ..Preferred::default() };
-    let config = client::Config { keepalive_interval: Some(Duration::from_secs(15)), keepalive_max: 3, nodelay: true, preferred, ..client::Config::default() };
+    let config = client::Config { preferred, ..client::Config::default() };
     let forwards = Arc::<Mutex<BTreeMap<u32, SocketAddr>>>::default();
     let remote = Handler { host: Arc::clone(&host), kept: kept.clone(), forwards: Arc::clone(&forwards), relays: JoinSet::new() };
-    let authenticated = async {
-        let mut handle = client::connect(Arc::new(config), (&*host, 22), remote).await?;
-        let answer = handle.authenticate_publickey(&*user, PrivateKeyWithHashAlg::new(Arc::clone(&key), None)).await?;
-        Ok::<_, SshError>((handle, answer))
+    let opened = async {
+        let stream = TcpStream::connect((&*host, 22)).await?;
+        stream.set_nodelay(true)?;
+        sockopt::set_socket_keepalive(&stream, true)?;
+        Ok::<_, io::Error>(stream)
     };
-    let (handle, answer) = match time::timeout(CONNECT, authenticated).await {
-        Ok(authenticated) => authenticated?,
-        Err(Elapsed { .. }) => return Err(SshError::Stalled { host: host.to_string(), within: CONNECT }),
-    };
-    match answer {
+    let stream = opened.await.map_err(|source| SshError::Unreached { host: host.to_string(), source })?;
+    let mut handle = client::connect_stream(Arc::new(config), stream, remote).await?;
+    match handle.authenticate_publickey(&*user, PrivateKeyWithHashAlg::new(Arc::clone(&key), None)).await? {
         AuthResult::Success => Ok(Connection { host, user, key, kept, handle: Arc::new(handle), forwards }),
         AuthResult::Failure { remaining_methods: _, partial_success: _ } => Err(SshError::Login { host: host.to_string(), user: user.to_string() }),
     }

@@ -60,18 +60,17 @@ pub fn project(backend: &Name, environment: &Name) -> Project { Project::Backend
 pub fn name(project: &Project, name: &Name) -> String { format!("{OWN}{project}.{name}") }
 
 #[must_use]
-pub fn labels(project: &Project) -> HashMap<String, String> {
+pub fn network(project: &Project) -> NetworkCreateRequest {
     let sessioned = match project {
         Project::Fixture { label, own: _ } => vec![(Label::Session, label.to_string()), (Label::Engine, env!("CARGO_PKG_VERSION").to_owned())],
         Project::Backend { backend: _, environment: _ } | Project::Helper | Project::Registry => Vec::new(),
     };
-    iter::chain([(Label::Project, project.to_string())], sessioned).map(|(key, value)| (key.to_string(), value)).collect()
+    let labels = Some(iter::chain([(Label::Project, project.to_string())], sessioned).map(|(key, value)| (key.to_string(), value)).collect());
+    NetworkCreateRequest { name: format!("{OWN}{project}"), driver: Some("bridge".to_owned()), labels, ..NetworkCreateRequest::default() }
 }
 
 #[must_use]
-pub fn network(project: &Project) -> NetworkCreateRequest {
-    NetworkCreateRequest { name: format!("{OWN}{project}"), driver: Some("bridge".to_owned()), labels: Some(labels(project)), ..NetworkCreateRequest::default() }
-}
+pub fn helper_labels() -> HashMap<String, String> { HashMap::from([(Label::Project.to_string(), Project::Helper.to_string())]) }
 
 pub fn unit(project: &Project, instance: &Name, unit: Option<&str>) -> Result<String, Refusal> { suffixed(instance, unit).map(|called| name(project, &called)) }
 

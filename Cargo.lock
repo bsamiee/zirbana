@@ -7448,8 +7448,8 @@ version = "0.0.0"
 dependencies = [
  "derive_more",
  "futures",
- "jiff 1.0.3",
  "russh",
+ "rustix",
  "shlex",
  "sysexits",
  "thiserror 2.0.21",

@@ -14,7 +14,7 @@ use tempfile::TempDir;
 use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
 use tokio::time::Instant;
-use zirbana_docker::{Docker, Project, dialed, labels, observe_daemon, reached};
+use zirbana_docker::{Docker, dialed, observe_daemon, reached};
 use zirbana_document::{Name, SOURCE};
 use zirbana_image::{App, Dockerfile, Image, acquire, push, serve_registry, serve_repository, snapshot};
 use zirbana_ssh::forwarded;
@@ -88,8 +88,7 @@ async fn an_image_built_here_runs_on_a_machine_that_pulled_it_by_digest_through_
         let pulling = Instant::now();
         acquire(&docker, &image).await.map_err(every)?;
         let pulled = pulling.elapsed();
-        let trial = Project::Fixture { label: RUN.parse()?, own: None };
-        let body = ContainerCreateBody { image: Some(image.name.clone()), cmd: Some(vec!["cat".to_owned(), "/proof.txt".to_owned()]), labels: Some(labels(&trial)), ..ContainerCreateBody::default() };
+        let body = ContainerCreateBody { image: Some(image.name.clone()), cmd: Some(vec!["cat".to_owned(), "/proof.txt".to_owned()]), ..ContainerCreateBody::default() };
         docker.create_container(Some(CreateContainerOptions { name: Some(RUN.to_owned()), ..CreateContainerOptions::default() }), body).await?;
         docker.start_container(RUN, None).await?;
         docker.wait_container(RUN, None).try_collect::<Vec<_>>().await?;

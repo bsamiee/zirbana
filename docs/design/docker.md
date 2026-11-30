@@ -200,9 +200,9 @@ This repository's own tests and gate reach Docker on a Mac through this guest, a
 Docker on a machine is reached through `docker system dial-stdio` on an exec channel of the machine's one `russh` connection, one channel per request, the one stream form to a machine's Docker. Tailscale SSH refuses a forwarded stream to `/var/run/docker.sock` as `AdministrativelyProhibited`, forwarding sockets under the user's home, `/tmp`, or `/run/user/<uid>` alone by a fixed path check no setting changes. `dial-stdio` is how Docker's CLI reaches a daemon over SSH, and it holds under OpenSSH's `AllowStreamLocalForwarding no`.
 
 - Connection reaches port 22 of the machine's tailnet address once its join passes, and of its public address or `host` before
-- Its TCP connect and key exchange end within 30 seconds
+- Its TCP connect ends where the operating system bounds it, and holds no timeout of the engine's, so a Tailscale `check` banner waits for its sign-in
 - It sets `TCP_NODELAY` and offers the algorithms of the host keys recorded for its transport alone
-- Keepalive every 15 seconds ends it after 3 are missed
+- Its socket holds `SO_KEEPALIVE` at the operating system's timings, OpenSSH's default `TCPKeepAlive`, so a dead machine ends it with no interval of the engine's
 - It logs in as `root` where `ssh` states no `user`, by the machine's access key to OpenSSH and by the tailnet policy's rule to Tailscale SSH
 - Tailscale SSH takes `none` authentication, and under a `check` rule sends its approval URL as a banner, which the login prints and waits on
 - It compares the presented host key's data with the keys recorded for its transport, refusing another by both SHA-256 fingerprints

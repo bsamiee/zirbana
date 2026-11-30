@@ -2,9 +2,8 @@
 
 use core::fmt;
 use core::net::SocketAddr;
-use core::time::Duration;
+use std::io;
 
-use jiff::fmt::friendly::SpanPrinter;
 use russh::Sig;
 use russh::keys::ssh_key::Fingerprint;
 use sysexits::ExitCode;
@@ -35,8 +34,8 @@ pub enum SshError {
     HostKey { host: String, kept: Box<Fingerprint>, presented: Box<Fingerprint> },
     #[error("`{host}` refused `{user}` by the key the secret store holds for it")]
     Login { host: String, user: String },
-    #[error("the SSH connection to `{host}` gave no answer within {}", SpanPrinter::new().unsigned_duration_to_string(.within))]
-    Stalled { host: String, within: Duration },
+    #[error("`{host}` took no TCP connection to its SSH port")]
+    Unreached { host: String, source: io::Error },
     #[error("`{host}` refused a remote forward of its loopback port {port}: {reason}")]
     Forward { host: String, port: u32, reason: Unforwarded },
     #[error("`{host}` opened no channel to `{address}`")]
@@ -59,7 +58,7 @@ impl From<&SshError> for ExitCode {
     fn from(value: &SshError) -> Self {
         match value {
             SshError::HostKey { host: _, kept: _, presented: _ } | SshError::Login { host: _, user: _ } => Self::NoPerm,
-            SshError::Stalled { host: _, within: _ }
+            SshError::Unreached { host: _, source: _ }
             | SshError::Forward { host: _, port: _, reason: _ }
             | SshError::ChannelOpen { host: _, address: _ }
             | SshError::Exited { host: _, command: _, status: _, said: _ }
