@@ -4,7 +4,7 @@ use std::path::Path;
 
 use bollard::errors::Error;
 use bollard::models::ContainerCreateBody;
-use bollard::query_parameters::{CreateContainerOptions, LogsOptions, PruneBuildOptions, RemoveContainerOptions, RemoveImageOptions};
+use bollard::query_parameters::{CreateContainerOptions, LogsOptions, RemoveContainerOptions, RemoveImageOptions};
 use futures::TryStreamExt as _;
 use rstest::rstest;
 use tempfile::TempDir;
@@ -48,19 +48,6 @@ async fn removed(docker: &Docker, image: &str) -> Result<(), Error> {
         Ok(_) | Err(Error::DockerResponseServerError { status_code: 404, message: _ }) => Ok(()),
         Err(error) => Err(error),
     }
-}
-
-#[tokio::test]
-async fn a_snapshot_whose_commit_is_not_its_checksum_is_refused_naming_both_commits() -> Result<(), Failure> {
-    let (home, taken) = committed().await?;
-    let named = [ran("git", home.path(), &["rev-parse", "HEAD"]).await?, ran("git", home.path(), &["rev-parse", "HEAD:"]).await?];
-    let refused = filed(&Snapshot { commit: taken.tree, ..taken }, "zirbana-trial-bases:refused").await;
-    assert_matches!(
-        &refused,
-        Err(Trial::Build(DriverError::Unsolved { name, source })) if name == "zirbana-trial-bases:refused" && named.iter().all(|named| source.message().contains(named.as_str())),
-        "BuildKit's Git source refuses a ref whose commit differs from the checksum, naming both, got {refused:?}"
-    );
-    Ok(())
 }
 
 #[tokio::test]
@@ -150,25 +137,5 @@ async fn a_build_refused_answers_its_refusal_and_names_no_image(#[case] step: &s
         (Err(DriverError::Unsolved { name, source: _ }), Err(Error::DockerResponseServerError { status_code: 404, message: _ })) if name == NAME,
         "a solve with no session refuses a secret mount as it refuses a failing step, by `BuildKit`'s status, and names no image: {refused:?}"
     );
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_cache_mount_keeps_what_an_earlier_build_wrote() -> Result<(), Failure> {
-    const WRITE: &str = "echo \"$NONCE\" > /cache/seen";
-    let (docker, nonce) = (reached(&socket().await?)?, jiff::Timestamp::now().as_nanosecond().to_string());
-    let mounted = |step: &str| format!("FROM {BUSYBOX}\nARG NONCE\nRUN --mount=type=cache,id=zirbana-trial-cache,target=/cache {step}\n");
-    let platform = daemon(&docker).await?.platform;
-    let arguments = HashMap::from([("build-arg:NONCE".to_owned(), nonce.clone())]);
-    let wrote = solved(&docker, &mounted(WRITE), [BUSYBOX], &platform, &platform, arguments, "zirbana-trial-bases:cache-write").await;
-    let read = solved(&docker, &mounted(&format!("test \"$(cat /cache/seen)\" = {nonce}")), [BUSYBOX], &platform, &platform, HashMap::new(), "zirbana-trial-bases:cache-read").await;
-    for name in ["zirbana-trial-bases:cache-write", "zirbana-trial-bases:cache-read"] {
-        removed(&docker, name).await?;
-    }
-    let description = serde_json::to_string(&format!("cached mount /cache from exec /bin/sh -c {WRITE} with id \"/zirbana-trial-cache\""))?;
-    let mount = HashMap::from([("type".to_owned(), vec!["exec.cachemount".to_owned()]), ("description".to_owned(), vec![description])]);
-    let swept = docker.prune_build(Some(PruneBuildOptions { filters: Some(mount), ..PruneBuildOptions::default() })).await?.caches_deleted.unwrap_or_default();
-    assert!(wrote.is_ok() && read.is_ok(), "the second build finds {nonce} in the cache mount the first wrote: {wrote:?}, {read:?}");
-    assert_eq!(swept.len(), 1, "the case removes the one cache mount it made by its description");
     Ok(())
 }

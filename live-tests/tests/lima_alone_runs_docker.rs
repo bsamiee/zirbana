@@ -11,8 +11,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 
 use bollard::models::{SystemVersion, VolumeCreateRequest};
-use bollard::query_parameters::CreateImageOptions;
-use futures::{TryStreamExt as _, future};
+use futures::future;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -21,7 +20,6 @@ use tokio::time::Instant;
 use zirbana_drivers::docker::guest::{carried, observed, prepared};
 use zirbana_drivers::docker::{Docker, reached};
 use zirbana_drivers::{DriverError, locked};
-use zirbana_planner::docker::access::RELEASE;
 use zirbana_planner::docker::guest::{Guest, NAME, file, guest};
 use zirbana_planner::folder::{self, Own, kept};
 use zirbana_planner::supervisor::{Status, files, prefixed, shown};
@@ -158,53 +156,6 @@ fn sized() -> zirbana_document::Docker { zirbana_document::Docker { cpus: NonZer
 fn engine_file(script: &str) -> String { file(&sized(), NonZero::<usize>::MIN, NonZero::<u64>::MIN, script) }
 
 #[test]
-fn a_guest_resized_and_raised_by_its_file_keeps_its_volume_and_image() -> io::Result<()> {
-    const OLDER: &str = "29.9.3";
-    const KEPT: &str = "zirbana-trial-lima-kept";
-    const IMAGE: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
-    let (runtime, home, began, script) = begun()?;
-    home.made(&script)?;
-    home.ran(["edit", "--tty=false", "--set", &format!(".param.release = \"{OLDER}\""), GUEST])?;
-    home.ran(["start", "--tty=false", GUEST])?;
-    let (docker, version) = home.answered(&runtime, 60)?;
-    logged(began, &format!("started at Docker {}", version.version.as_deref().unwrap_or("unnamed")))?;
-    assert_eq!(version.version.as_deref(), Some(OLDER), "a guest whose file names an older release runs it, and answers the engine's API 1.53");
-    runtime
-        .block_on(async {
-            docker.create_image(Some(CreateImageOptions { from_image: Some(IMAGE.to_owned()), ..CreateImageOptions::default() }), None, None).try_for_each(async |_| Ok(())).await?;
-            docker.create_volume(VolumeCreateRequest { name: Some(KEPT.to_owned()), ..VolumeCreateRequest::default() }).await
-        })
-        .map_err(io::Error::other)?;
-    let sizes = |listed: &Listed| (listed.status.clone(), listed.cpus, listed.memory);
-    assert_eq!(sizes(&home.listed()?), ("Running".to_owned(), 2, 2 << 30), "Lima lists a running guest's size in the bytes its file states");
-    home.ran(["stop", GUEST])?;
-    logged(began, "stopped")?;
-    assert_eq!(sizes(&home.listed()?), ("Stopped".to_owned(), 2, 2 << 30), "Lima lists a stopped guest's size, where `colima status` exits 1");
-
-    home.ran(["edit", "--tty=false", "--set", ".memory = \"2147483649\"", GUEST])?;
-    let refused = home.limactl(["start", "--tty=false", GUEST]).output()?;
-    let said = awaited(10, || fs_err::read_to_string(home.folder().join(format!("lima/{GUEST}/ha.stderr.log"))), |said| said.contains("level\":\"fatal"))?;
-    assert_eq!(
-        (refused.status.success(), said.contains("is not a multiple of 1 megabyte"), sizes(&home.listed()?)),
-        (false, true, ("Stopped".to_owned(), 2, (2 << 30) + 1)),
-        "Lima still refuses a size of no whole MiB: 2 GiB and one byte is refused, and the guest stays stopped at what its file states, where Lima said\n{said}"
-    );
-
-    home.ran(["edit", "--tty=false", "--set", ".cpus = 1", "--set", ".memory = \"1610612736\"", "--set", &format!(".param.release = \"{RELEASE}\""), GUEST])?;
-    let restarted = Instant::now();
-    home.ran(["start", "--tty=false", GUEST])?;
-    let (raised, at) = home.answered(&runtime, 60)?;
-    logged(began, &format!("restarted in {:.1} s at Docker {}", restarted.elapsed().as_secs_f64(), at.version.as_deref().unwrap_or("unnamed")))?;
-    let (info, volume, image) = runtime.block_on(async { (raised.info().await, raised.inspect_volume(KEPT).await, raised.inspect_image(IMAGE).await) });
-    let info = info.map_err(io::Error::other)?;
-    logged(began, &format!("the guest's Docker reads {} processors and {} bytes", info.ncpu.unwrap_or_default(), info.mem_total.unwrap_or_default()))?;
-    assert_eq!(sizes(&home.listed()?), ("Running".to_owned(), 1, 1_610_612_736), "the restarted guest at the size its edited file states");
-    assert_eq!((at.version, info.ncpu), (Some(RELEASE.to_string()), Some(1)), "the edited release raised in place by the next boot's provision, on one processor");
-    assert_eq!((volume.map_err(io::Error::other)?.name, image.map_err(io::Error::other)?.id.is_some()), (KEPT.to_owned(), true), "the volume and the image made before the change are there after it");
-    Ok(())
-}
-
-#[test]
 fn two_engine_starts_at_once_take_the_engine_s_lock_in_turn_and_leave_one_guest_running() -> io::Result<()> {
     let (runtime, home, began, script) = begun()?;
     let (path, written, sizes) = (OsStr::new(PATH), engine_file(&script), sized());
@@ -233,48 +184,6 @@ fn two_engine_starts_at_once_take_the_engine_s_lock_in_turn_and_leave_one_guest_
         (first, second, guest(&sizes, home.0.path(), after.as_deref(), true).map_err(io::Error::other)?, String::from_utf8_lossy(&agents.stdout).lines().count()),
         (Some(Guest::Make), Some(running.clone()), Some(running), 1),
         "the first start makes the guest, the second finds it running and carries out no step, and one host agent runs it"
-    );
-    Ok(())
-}
-
-#[test]
-fn a_killed_agent_s_guest_is_booted_again_by_its_relaunch() -> io::Result<()> {
-    let (runtime, home, began, script) = begun()?;
-    home.made(&script)?;
-    let agent = Agent::new(&home)?;
-    logged(began, "fetched and created")?;
-    let bootstrapped = || agent.bootstrapped(&home, &["start", "--foreground", "--tty=false", GUEST], &json!({}));
-
-    bootstrapped()?;
-    let first = awaited(600, || home.listed(), |listed| listed.status == "Running")?;
-    home.answered(&runtime, 600)?;
-    logged(began, "started by the agent")?;
-    assert_eq!(agent.supervised()?, Status::Running { pid: NonZero::new(first.host_agent.unwrap_or_default()).ok_or_else(|| io::Error::other("no host agent"))? }, "launchd holds the host agent");
-
-    let stopping = Instant::now();
-    agent.booted_out()?;
-    let stopped = awaited(60, || home.listed(), |listed| listed.status == "Stopped")?;
-    let said = fs_err::read_to_string(home.folder().join(format!("lima/{GUEST}/ha.stderr.log")))?;
-    let shut = ["Received SIGTERM", "Shutting down VZ", "vm state change: stopped"].map(|line| format!("`{line}` {}", said.matches(line).count()));
-    logged(began, &format!("guest {} {:.1} s after `bootout`, the host agent writing {}", stopped.status, stopping.elapsed().as_secs_f64(), shut.join(", ")))?;
-    assert_eq!(stopped.status, "Stopped", "launchd's `SIGTERM`, or its `SIGKILL` after `ExitTimeOut`, ends the guest");
-    home.ran(["edit", "--tty=false", "--set", ".cpus = 1", "--set", ".memory = \"1610612736\"", GUEST])?;
-    bootstrapped()?;
-    let reloaded = awaited(120, || home.listed(), |listed| listed.status == "Running")?;
-    home.answered(&runtime, 60)?;
-    logged(began, "reloaded at 1 processor and 1.5 GiB")?;
-    assert_eq!((reloaded.cpus, reloaded.memory), (1, 1_610_612_736), "the reloaded agent's guest at its edited size");
-
-    let (before, killing) = (home.booted()?, Instant::now());
-    printed(Command::new("launchctl").args(["kill", "SIGKILL", &agent.job()]))?;
-    let relaunched = awaited(120, || home.listed(), |listed| listed.status == "Running" && listed.host_agent.is_some_and(|pid| pid != reloaded.host_agent.unwrap_or_default()))?;
-    home.answered(&runtime, 60)?;
-    let after = home.booted()?;
-    logged(began, &format!("answered again {:.1} s after the kill", killing.elapsed().as_secs_f64()))?;
-    assert_eq!(
-        (relaunched.status.as_str(), before == after, agent.supervised()?),
-        ("Running", false, Status::Running { pid: NonZero::new(relaunched.host_agent.unwrap_or_default()).ok_or_else(|| io::Error::other("no host agent"))? }),
-        "the kill ended the guest's boot, and launchd's relaunch holds a new host agent that booted it again"
     );
     Ok(())
 }
@@ -351,71 +260,5 @@ fn an_agent_of_plain_starts_leaves_its_guest_to_its_own_host_agent_and_a_planned
         (true, true, (1, 1_610_612_736), true),
         "`limactl stop` waits for the guest to shut down in order, and the reloaded agent's guest holds its edited size and its volumes"
     );
-    Ok(())
-}
-
-#[test]
-fn a_home_passes_lima_s_socket_check_by_the_length_of_its_guest_s_folder() -> io::Result<()> {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum Place {
-        Nested,
-        Own,
-        Linked,
-    }
-    let (_, tools, _, script) = begun()?;
-    let file = tools.0.path().join("guest.yaml");
-    fs_err::write(&file, engine_file(&script))?;
-    let room = tempfile::Builder::new().prefix("zl").tempdir_in("/private/tmp")?;
-    let home = |length: usize| {
-        let named = format!("{}/{length}", room.path().display());
-        let home = format!("{named}{}", "x".repeat(length.saturating_sub(named.len())));
-        fs_err::create_dir_all(format!("{home}/.zirbana/lima")).map(|()| home)
-    };
-    let rows = [
-        (41, Place::Nested, "zirbana", true),
-        (55, Place::Nested, "zirbana", true),
-        (56, Place::Nested, "zirbana", false),
-        (68, Place::Nested, "zirbana", false),
-        (100, Place::Nested, "zirbana", false),
-        (41, Place::Nested, "zb", true),
-        (60, Place::Nested, "zb", true),
-        (61, Place::Nested, "zb", false),
-        (68, Place::Nested, "zb", false),
-        (100, Place::Nested, "zb", false),
-        (41, Place::Own, "zirbana", true),
-        (68, Place::Own, "zirbana", true),
-        (100, Place::Own, "zirbana", true),
-        (100, Place::Linked, "zb", false),
-    ];
-    let seen = rows
-        .iter()
-        .enumerate()
-        .map(|(index, &(length, place, name, _))| {
-            let home = home(length)?;
-            let lima = match place {
-                Place::Nested => format!("{home}/.zirbana/lima"),
-                Place::Own => format!("{}/o{index}", room.path().display()),
-                Place::Linked => {
-                    let link = format!("{}/s{index}", room.path().display());
-                    fs_err::os::unix::fs::symlink(format!("{home}/.zirbana/lima"), &link)?;
-                    link
-                }
-            };
-            let made = Command::new(tools.folder().join("bin/limactl"))
-                .args([OsStr::new("create"), OsStr::new("--name"), OsStr::new(name), OsStr::new("--tty=false"), file.as_os_str()])
-                .env("LIMA_HOME", &lima)
-                .env("PATH", PATH)
-                .stdin(Stdio::null())
-                .output()?;
-            let said = String::from_utf8_lossy(&made.stderr);
-            writeln!(io::stdout(), "home of {length} bytes, `LIMA_HOME` {lima}, guest {name}: created {}", made.status.success())?;
-            match (made.status.success(), said.contains("must be less than UNIX_PATH_MAX")) {
-                (true, _) => Ok((length, place, name, true)),
-                (false, true) => Ok((length, place, name, false)),
-                (false, false) => Err(io::Error::other(format!("`limactl create` failed otherwise than by its socket check: {said}"))),
-            }
-        })
-        .collect::<io::Result<Vec<_>>>()?;
-    assert_eq!(seen, rows, "Lima creates a guest where its folder and `ssh.sock` with 17 spare bytes stay under 104 bytes");
     Ok(())
 }

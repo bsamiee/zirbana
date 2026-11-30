@@ -33,6 +33,8 @@ expression: text
 	<string>backup</string>
 	<key>WorkingDirectory</key>
 	<string>/var/lib/zirbana</string>
+	<key>ZirbanaLogsMaxFiles</key>
+	<integer>5</integer>
 	<key>ZirbanaLogsMaxSize</key>
 	<integer>50000000</integer>
 </dict>

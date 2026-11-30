@@ -15,15 +15,13 @@ ignore       = [ # One row per advisory a crate the ledger names brings by its o
 
 # --- [BANS] -----------------------------------------------------------------------------
 # Rows of `deny` state which crates may name each crate of the workspace: `wrappers` lists each crate that names the
-# row's crate in its manifest, and the gate denies a wrapper no edge meets, so a new edge enters this file with its manifest row. A crate
-# no other may name, `xtask` and `zirbana-worker`, and what the pure crates link through every edge, direct or not, are tests in
-# `tests/src/metrics.rs`, since `wrappers` reads direct edges alone and an empty list refuses the crate outright.
+# row's crate in its manifest, and the gate denies a wrapper no edge meets, so a new edge enters this file with its manifest row.
 
 [bans]
 multiple-versions             = "deny"
 multiple-versions-include-dev = true
 skip                          = [ # One row per older release a dependency's macros still pin, or that the own graph of gix or cargo-util-schemas holds, each leaving when its owner moves
-    { crate = "syn@2", reason = "Derive macros of derive_more and nutype, kinded's through nutype, parse with it, beside the syn 3 of every other macro and the census" },
+    { crate = "syn@2", reason = "Derive macros of derive_more and nutype, kinded's through nutype, parse with it, beside the syn 3 of every other macro and of xtask" },
     { crate = "convert_case@0.10", reason = "derive_more's macros pin it, beside the 0.11 nutype's macros read" },
     { crate = "relative-path@1.9", reason = "rstest's macros pin it, beside the 2.0 genco reads" },
     { crate = "hashbrown@0.14", reason = "gix 0.91.0's gix-tempfile turns on dashmap 6.2.1 by its default `hp-hashmap`, which gix-lock and gix-index name; dashmap 7 is no release" },

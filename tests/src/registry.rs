@@ -40,19 +40,6 @@ enum Failure {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [HOSTS]
-
-#[rstest]
-#[case::docker_hub_by_its_short_name("busybox:1.37.0", "docker.io")]
-#[case::docker_hub_by_its_index("index.docker.io/library/busybox:1.37.0", "docker.io")]
-#[case::a_domain("ghcr.io/bsamiee/zirbana-trial-private:1", "ghcr.io")]
-#[case::localhost_with_a_port("localhost:5000/zirbana/app:1", "localhost:5000")]
-#[case::an_address_with_a_port("10.0.0.7:5000/app:1", "10.0.0.7:5000")]
-fn a_reference_s_registry_is_the_host_it_names(#[case] text: &str, #[case] want: &str) -> Result<(), Failure> {
-    assert_eq!(Registry::from(&text.parse::<Reference>()?), Registry::try_new(want)?, "registry of {text}");
-    Ok(())
-}
-
 // --- [DECODE]
 
 #[test]

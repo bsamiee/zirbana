@@ -24,6 +24,7 @@ WantedBy=default.target
 
 [X-Zirbana]
 LogsMaxSize=50000000
+LogsMaxFiles=5
 
 /home/dev/.zirbana/daemons/zirbana.tools.local.sync.env
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin

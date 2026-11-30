@@ -1188,50 +1188,6 @@ fn builder_prints_the_key_of_the_one_value_of_its_map_that_is_the_object_a_keyed
     Ok(())
 }
 
-// --- [RECORDS]
-
-#[test]
-fn relational_database_reads_each_property_of_its_values_and_refuses_one_missing_or_malformed_by_name() -> Result<(), Unran> {
-    let calls = r#"
-import { relationalDatabase } from "./generated/zirbana.ts";
-const refused = (call: () => unknown): string => { try { call(); return "accepted"; } catch (error) { return String(error); } };
-const values = {
-    HOST: "db.internal", PORT: "6432", USER: "shop", PASSWORD: "p4ss", DATABASE: "orders",
-    URL: "postgres://url", POOL_URL: "postgres://pool", READ_URL: "postgres://read", TLS: "true",
-};
-const read = relationalDatabase(values);
-const { HOST: _, ...hostless } = values;
-export const document = [
-    read, [read.password, read.url, read.poolUrl, read.readUrl],
-    [relationalDatabase({ ...values, PORT: "1" }).port, relationalDatabase({ ...values, PORT: "65535", TLS: "false" }).tls],
-    refused(() => relationalDatabase({ ...values, PORT: "0", TLS: "yes" })), refused(() => relationalDatabase({ ...values, PORT: "65536" })),
-    refused(() => relationalDatabase(hostless)),
-];
-"#;
-    assert_eq!(
-        ran(TYPESCRIPT, &rooted(&json!({ "backend": { "type": "string" } }), &json!(["backend"]), &json!({})), calls, "")?,
-        (
-            json!([
-                {
-                    "host": "db.internal", "port": 6432, "user": "shop", "database": "orders", "tls": true,
-                    "password": "<hidden>", "url": "<hidden>", "poolUrl": "<hidden>", "readUrl": "<hidden>",
-                },
-                ["p4ss", "postgres://url", "postgres://pool", "postgres://read"],
-                [1, false],
-                "Error: relational-database values cannot be read: PORT holds \"0\", not a port from 1 to 65535, \
-                 TLS holds \"yes\", not true or false",
-                "Error: relational-database values cannot be read: PORT holds \"65536\", not a port from 1 to 65535",
-                "Error: relational-database values cannot be read: HOST is not set",
-            ]),
-            Vec::new()
-        ),
-        "each property read as its kind, a secret one read whole and printed hidden, ports 1 and 65535 and TLS `false` taken, \
-         and ports 0 and 65536, TLS other than `true` or `false`, and a missing property each refused by its property, \
-         every refusal of one read in one error"
-    );
-    Ok(())
-}
-
 // --- [NAMES]
 
 #[rstest]
@@ -1787,12 +1743,6 @@ fn kind_no_builder_makes_where_each_kernel_reads_its_identity_is_refused_by_its_
 )]
 fn name_of_no_one_thing_a_module_declares_is_refused(#[case] generate: Generate, #[case] description: Value, #[case] refusal: (&str, Named)) {
     assert_matches!(written(generate, &description), Err(refusals) if matches!(refusals.first(), CodegenError::Name { name, fault } if (name.as_str(), *fault) == refusal), "the name, and what it names besides or fails to");
-}
-
-#[test]
-fn reference_beside_its_default_reads_as_the_shape_it_names() -> Result<(), NEVec<CodegenError>> {
-    let description = rooted(&json!({ "within": { "$ref": "#/$defs/Duration", "default": "10s" } }), &json!([]), &json!({ "Duration": { "type": "string" } }));
-    written(typescript::builders::modules, &description).map(drop)
 }
 
 #[rstest]

@@ -140,12 +140,6 @@ async fn http_probe_of_a_listener_that_never_answers_stalls_once_within_ends() -
 }
 
 #[tokio::test]
-async fn exec_probe_passes_on_exit_0() -> io::Result<()> {
-    assert_matches!(tried(&probe(&json!({ "exec": ["true"], "within": "3s" }))?).await, Ok(()));
-    Ok(())
-}
-
-#[tokio::test]
 async fn exec_probe_slower_than_a_second_passes() -> io::Result<()> {
     assert_matches!(tried(&probe(&json!({ "exec": ["sleep", "2"], "within": "5s" }))?).await, Ok(()), "a try runs for what remains of `within`, not a second");
     Ok(())

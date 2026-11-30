@@ -33,6 +33,7 @@ WantedBy=multi-user.target
 
 [X-Zirbana]
 LogsMaxSize=100000000
+LogsMaxFiles=5
 
 /var/lib/zirbana/daemons/zirbana.tools.local.sync.env
 LOG=warn

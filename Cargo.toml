@@ -92,7 +92,7 @@ gix = { version = "0.91.0", default-features = false, features = ["sha1", "statu
 # --- [BUILD]
 
 cargo_metadata = { version = "0.23.1", default-features = false }  # Workspace members and their dependencies as Cargo resolves them
-proc-macro2 = { version = "1.0.107", default-features = false, features = ["span-locations"] }  # The line where each span of a parsed file starts and ends, which a function's length reads
+proc-macro2 = { version = "1.0.107", default-features = false, features = ["span-locations"] }  # The byte range of each span of a parsed file, where a pin's rewrite lands
 syn = { version = "3.0.10", default-features = false, features = ["full", "parsing", "visit"] }  # Rust source as a syntax tree a visitor walks
 
 # --- [DOCKER]

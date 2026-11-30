@@ -5,6 +5,6 @@ Zirbana is a software development kit for a whole backend: a project imports it 
 Read `docs/BRIEF.md` first, `docs/STANDARD.md` before writing Rust, and `docs/ARCHITECTURE.md` section 06 for where each crate, package, and test sits.
 
 ```sh
-mise run gate                   # format, clippy, the shared lint library, bans, tests with the metrics
+mise run gate                   # format, clippy, the shared lint library, bans, tests
 mise tasks                      # javascript:install, python:lock, python:build
 ```

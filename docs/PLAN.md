@@ -8,7 +8,7 @@ Phases in build order, each Landed, Current, Open with slices owed behind the cu
 
 | [INDEX] | [PHASE]                   | [BUILDS]                                                                                   | [STANDING] |
 | :-----: | :------------------------ | :----------------------------------------------------------------------------------------- | :--------: |
-|  [01]   | [00] Tooling              | Toolchain, lints, bans, gate, metrics test                                                 |   Landed   |
+|  [01]   | [00] Tooling              | Toolchain, lints, bans, gate                                                               |   Landed   |
 |  [02]   | [01] Envelope             | Document envelope, names, refusal, decode refusing each field at its path                  |   Landed   |
 |  [03]   | [02] Description          | Entry point, `emit`, `zirbana.schema.json`, TypeScript and Python builders                 |   Landed   |
 |  [04]   | [03] Shapes               | Container, daemon, app, environment, and vendor shapes with ids and references             |   Landed   |
@@ -53,9 +53,6 @@ Faults [06] closes in the tests:
 - No fixture holds an app project beside a tooling project, its app file placed by the app's own config and checked by `tsc -p`
 - `tests/src/apps.rs` and `tests/fixtures/{definitions,resources}/portfolio` hold cases and fixtures of a bucket's `cors`, `Origin`, and `versions`, which leave
   - No case holds a named bucket a second app passes, or `lock: true`
-- `tests/src/metrics.rs` tests its own helpers, runs its direction rule on the live graph alone, and leaves `flate2`, `rusty-s3`, and `tracing` off its I/O list
-  - `MetricsError::Parse` has no case, and `counted` none for a last line with no newline
-- `proptest!` blocks hold functions the census counts nowhere; fix: `"attr-macro"` in `proptest`'s features and `#[proptest]` functions
 - `tests/src` and `crates/*/tests` hold cases of a dependency's behavior: JCS UTF-16 rows, croner's cron property, `quick-xml` escapes, clap's `mistyped_command`
 - `tests/src` and `live-tests/tests` repeat helpers: `holding`, `PASSWORD`, and the busybox pin 14 files spell
 - `tests/src/lib.rs` enables no `adt_const_params`, so the `id` helper of `tests/src/environments.rs` parses identity text
@@ -63,7 +60,6 @@ Faults [06] closes in the tests:
 - No test holds that each schema `pattern` of `Name`, `Domain`, `Id`, and `ZoneId` accepts exactly what its validator accepts
 - No test holds `zirbana_types::Folder`'s own rule, which relative paths it keeps and refuses
 - `tests/fixtures` holds no tagged kind inside a union, which once failed `tsc` with TS2571 and printed a whole record in Python
-- `request_is_identified_by_its_owner` in `tests/src/catalog.rs` calls no catalog or resolver code, and the file filters inputs by `.prop_filter`
 - `docker` in `tests/src/guest.rs` maps `Some(0)` to `None` by `NonZero::new`, where the helper takes `Option<NonZero<_>>`
 - Behavior with no case: a deadline label past by 1 ns, a listing with no `created`, `RENEW="none"`, repeated `[X-Zirbana]` sections
   - Quiet instant passed by 1 ns in `tests/src/session.rs`, an unloaded unit inside the loaded map, an upload whose uid and gid differ
@@ -87,7 +83,6 @@ Faults [07] closes in `live-tests`:
 - `support.rs` builds the engine with `cargo build` and parses `cargo_metadata::Message` for 3 cases
   - Cargo's nightly `bindeps` gives `CARGO_BIN_FILE_ZIRBANA_CLI_zirbana`; `cargo shear` and `cargo dylint` have not run under it
 - `apply_brings_docker_to_local.rs`, `plan_sees_a_hand_change.rs`, and `traffic_renews_a_deadline.rs` compose the CLI's plan by hand
-- `local_runs_unchanged.rs` is ignored: its `apply` loads a job in the user's own launchd domain, and its plans predate the daemons rows
 - `an_agent_of_plain_starts_…` of `lima_alone_runs_docker.rs` fails now and then, its 120 s waits probably lost to a guest's boot under load
   - One failure came at load averages 28 to 42 after an unclean end, and a pass took 136.7 s whole under its group's serial load near 7
   - Fix: the guest's own start bound

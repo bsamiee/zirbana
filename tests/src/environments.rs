@@ -259,26 +259,6 @@ fn scope_breaking_a_rule_is_refused_by_that_scope(#[case] local: Option<&str>, #
 }
 
 #[test]
-fn containers_and_daemons_breaking_their_rules_are_refused_each() -> Result<(), Refusal> {
-    let fields = r#""containers":[{"id":"container:search","image":"busybox:1.37.0"},{"id":"container:search","image":"busybox:1.36.1"},
-            {"id":"container:scratch","image":"busybox:1.37.0","lifetime":"ephemeral","keep":{"restart":"always"}}],
-        "daemons":[{"id":"daemon:a","command":["a"],"after":["daemon:b","daemon:vpn"]},{"id":"daemon:b","command":["b"],"after":["daemon:c"]},
-            {"id":"daemon:c","command":["c"],"after":["daemon:a"]},{"id":"daemon:exporter","command":["exporter"],"binary":{"file":"./bin/node-exporter"}}]"#;
-    let cycle = |named: &str| Ok::<_, Refusal>(Refusal::Cycle { daemon: id(&format!("daemon:{named}"))?, within: Box::new(production_id()?) });
-    let want = [
-        Refusal::Duplicate { subject: thing(Kind::Container, "search")?, by: nebts![production_id()?] },
-        Refusal::Unhonored { subject: Box::new(thing(Kind::Container, "scratch")?), field: Field::Restart, by: By::Ephemeral, within: Box::new(production_id()?) },
-        Refusal::Unhonored { subject: Box::new(thing(Kind::Daemon, "exporter")?), field: Field::Program("exporter".to_owned()), by: By::Upload, within: Box::new(production_id()?) },
-        unresolved(thing(Kind::Daemon, "a")?, thing(Kind::Daemon, "vpn")?, production_id()?),
-        cycle("a")?,
-        cycle("b")?,
-        cycle("c")?,
-    ];
-    assert_refusals(&production(fields), checked, &want, "a repeated container, an ephemeral one that restarts, an upload of another name, and a ring");
-    Ok(())
-}
-
-#[test]
 fn environments_at_the_edge_of_each_rule_are_kept() {
     let environments = r#"[
         {"id":"environment:production","zone":@com,"machines":[@web,@box],

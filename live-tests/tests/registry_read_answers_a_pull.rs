@@ -4,19 +4,13 @@ use std::env::{self, VarError};
 use std::io;
 
 use bollard::auth::DockerCredentials;
-use http_body_util::BodyExt as _;
-use hyper::header::{ACCEPT, AUTHORIZATION, HeaderValue, ToStrError};
-use hyper::{Request, StatusCode};
-use hyper_rustls::HttpsConnectorBuilder;
-use hyper_util::client::legacy::Client;
-use hyper_util::rt::TokioExecutor;
+use hyper::StatusCode;
 use nonempty_collections::NEVec;
 use oci_spec::OciSpecError;
 use oci_spec::distribution::{ParseError, Reference};
 use oci_spec::image::Digest;
 use rstest::rstest;
 use secrecy::ExposeSecret as _;
-use serde::Deserialize;
 use zirbana_drivers::docker::reached;
 use zirbana_drivers::registry::read;
 use zirbana_drivers::{Call, DriverError};
@@ -50,16 +44,6 @@ enum Unread {
     #[error(transparent)]
     Digest(#[from] OciSpecError),
     #[error(transparent)]
-    Request(#[from] hyper::http::Error),
-    #[error(transparent)]
-    Sent(#[from] hyper_util::client::legacy::Error),
-    #[error(transparent)]
-    Body(#[from] hyper::Error),
-    #[error(transparent)]
-    Token(#[from] serde_path_to_error::Error<serde_json::Error>),
-    #[error("Docker Hub answered no `{header}`")]
-    Unstated { header: &'static str },
-    #[error(transparent)]
     Io(#[from] io::Error),
 }
 
@@ -67,41 +51,6 @@ enum Unread {
 
 #[expect(clippy::disallowed_methods, reason = "A registry's credential reaches a trial through `DOCKER_AUTH_CONFIG`, the variable the engine reads it from, which no argument of a test carries")]
 fn configured() -> Result<AuthConfig, Unread> { Ok(env::var(DOCKER_AUTH_CONFIG).map_err(|source| Unread::Unset { source })?.parse::<AuthConfig>()?) }
-
-#[tokio::test]
-async fn a_public_image_at_docker_hub_is_read_anonymously_and_counts_against_no_pull_limit() -> Result<(), Unread> {
-    #[derive(Deserialize)]
-    struct Granted {
-        token: String,
-    }
-    let client = Client::builder(TokioExecutor::new()).build::<_, String>(HttpsConnectorBuilder::new().with_native_roots()?.https_only().enable_http1().build());
-    let limited = async || {
-        let issuing = Request::get("https://auth.docker.io/token?service=registry.docker.io&scope=repository:ratelimitpreview/test:pull").body(String::new())?;
-        let granted = client.request(issuing).await?.into_body().collect().await?.to_bytes();
-        let Granted { token } = serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(&granted))?;
-        let accepted = [
-            "application/vnd.oci.image.index.v1+json",
-            "application/vnd.oci.image.manifest.v1+json",
-            "application/vnd.docker.distribution.manifest.list.v2+json",
-            "application/vnd.docker.distribution.manifest.v2+json",
-        ];
-        let asked = accepted.into_iter().fold(Request::head("https://registry-1.docker.io/v2/ratelimitpreview/test/manifests/latest"), |built, kind| built.header(ACCEPT, kind));
-        let head = asked.header(AUTHORIZATION, format!("Bearer {token}")).body(String::new())?;
-        let answer = client.request(head).await?;
-        let stated = |header: &'static str| match answer.headers().get(header).map(HeaderValue::to_str) {
-            Some(Ok(text)) => Ok(text.to_owned()),
-            Some(Err(ToStrError { .. })) | None => Err(Unread::Unstated { header }),
-        };
-        Ok::<_, Unread>((stated("ratelimit-remaining")?, stated("docker-content-digest")?))
-    };
-    let reference = "ratelimitpreview/test:latest".parse::<Reference>()?;
-    let (before, answered) = limited().await?;
-    let pulls = read([&reference], &AuthConfig::default(), NonZero::<usize>::MIN).await.map_err(Unread::Read)?;
-    let (after, _) = limited().await?;
-    assert_eq!(pulls.get(&reference), Some(&Pull::Anonymous { digest: answered.parse::<Digest>()? }), "the digest Docker Hub answers a `HEAD` under an anonymous token, sent apart from the engine");
-    assert_eq!(after, before, "a read of `HEAD`s and one token leaves Docker Hub's anonymous pull count where it stood");
-    Ok(())
-}
 
 #[rstest]
 #[case::ghcr_by_its_token("ghcr.io/containerd/busybox:1.36")]

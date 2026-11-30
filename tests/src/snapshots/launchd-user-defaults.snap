@@ -38,6 +38,8 @@ expression: text
 	<string>/Users/dev/.zirbana/logs/zirbana.tools.local.sync.log</string>
 	<key>WorkingDirectory</key>
 	<string>/Users/dev/.zirbana</string>
+	<key>ZirbanaLogsMaxFiles</key>
+	<integer>5</integer>
 	<key>ZirbanaLogsMaxSize</key>
 	<integer>50000000</integer>
 </dict>

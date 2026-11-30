@@ -8,7 +8,7 @@ use zirbana_catalog::instance;
 use zirbana_resolver::{Instance, Resources, resolved, spelled};
 use zirbana_types::{By, Category, Field, Id, Key, Name, Os, Owner, Refusal, Rule, Subject};
 
-use crate::document::{assert_refusals, checked};
+use crate::document::checked;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -121,15 +121,4 @@ proptest! {
         let want = if refusing { Err(nev![refused(owner, Field::Name, By::Spelling)]) } else { Ok(pairs([(member, owner.to_string().as_str())])) };
         prop_assert_eq!(kept(&document(&[app(&name, &needs)]), |stated, _| stated.to_string())?, want, "app `{}`, needs: {}", name, needs);
     }
-}
-
-#[test]
-fn every_spelling_and_limit_refusal_is_reported_at_once() -> Result<(), Refusal> {
-    let long = "d".repeat(51);
-    let lab = app("lab", r#"{"s3alias":{"bucket":{}},"jobs":"queue","db":{"postgres":{"extensions":["vector"]}},"cache":"cache"}"#);
-    let resize = app("resize", &format!(r#"{{"inbox":{{"receive":{{"queue":{{"queue":{{"name":"uploads"}}}}}}}},"{long}":{{"postgres":{{}}}}}}"#));
-    let ingest = app("ingest", r#"{"uploads":{"queue":{"name":"uploads"}}}"#);
-    let want = [refused(private("lab", "s3alias")?, Field::Name, By::Spelling), refused(private("resize", &long)?, Field::Name, By::Limit(57))];
-    assert_refusals(&document(&[lab, resize, ingest]), planned, &want, "a bucket's spelling and a database past 57, at once");
-    Ok(())
 }

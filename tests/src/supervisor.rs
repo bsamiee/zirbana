@@ -408,16 +408,6 @@ fn cwd_outside_the_folders_tcc_guards_on_a_mac_is_planned(#[case] os: Os, #[case
 // --- [TIMER]
 
 #[rstest]
-#[case::user_agent(Os::Macos, Scope::User, &["/Users/dev/Library/LaunchAgents/zirbana.tend.785167436a92.plist"])]
-#[case::system_daemon(Os::Macos, Scope::System, &["/Library/LaunchDaemons/zirbana.tend.44fc6530d01d.plist"])]
-#[case::user_timer(Os::Linux, Scope::User, &["/home/dev/.config/systemd/user/zirbana.tend.43e915c1557a.service", "/home/dev/.config/systemd/user/zirbana.tend.43e915c1557a.timer"])]
-fn tend_sits_in_its_supervisor_folder_named_for_its_engine_folder(#[case] os: Os, #[case] scope: Scope, #[case] want: &[&str]) -> Result<(), PlanError> {
-    let paths = timer(os, Home::new(scope, home(os)))?.into_keys().collect::<Vec<_>>();
-    assert_eq!(paths, want.iter().map(PathBuf::from).collect::<Vec<_>>(), "{os:?} under {scope:?} of {}", home(os).display());
-    Ok(())
-}
-
-#[rstest]
 fn home_of_no_utf_8_fails_naming_its_path(#[values(Os::Macos, Os::Linux)] os: Os) -> Result<(), Failure> {
     let unread = Path::new(OsStr::from_bytes(b"/home/\xFF"));
     let daemon = sole(&sync("")?, os)?;

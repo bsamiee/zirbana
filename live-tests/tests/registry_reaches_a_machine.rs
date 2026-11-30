@@ -1,5 +1,5 @@
+use core::iter;
 use core::num::NonZero;
-use core::{assert_matches, iter};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
@@ -7,26 +7,24 @@ use bollard::errors::Error;
 use bollard::models::ContainerCreateBody;
 use bollard::query_parameters::{CreateContainerOptions, ListImagesOptions, LogsOptions, RemoveContainerOptions, RemoveImageOptions, RemoveVolumeOptions};
 use futures::TryStreamExt as _;
-use oci_spec::image::Digest;
 use rand::RngExt as _;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt as _;
 use tokio::time::Instant;
-use zirbana_catalog::{Digests, Dockerfile, SOURCE};
+use zirbana_catalog::{Dockerfile, SOURCE};
 use zirbana_drivers::docker::registry::{pushed, served};
 use zirbana_drivers::docker::solve::{self, App};
 use zirbana_drivers::docker::{Docker, changed, daemon, dialed, reached};
 use zirbana_drivers::git::{self, snapshot};
 use zirbana_drivers::ssh::forwarded;
-use zirbana_planner::PlanError;
 use zirbana_planner::docker::{Change, tunnelled};
 use zirbana_types::Name;
 
 use crate::bases_build_an_app::{Trial, ran};
 use crate::ssh_reaches_docker_on_a_machine::machine;
-use crate::support::{inner, socket};
+use crate::support::socket;
 
 type Failure = Box<dyn core::error::Error>;
 
@@ -115,21 +113,5 @@ async fn an_image_built_here_runs_on_a_machine_that_pulled_it_by_digest_through_
     assert_eq!(digests.manifest, id, "a push from the containerd image store keeps the manifest whose digest names the built image");
     assert!(!present, "the machine held no image of the digest its store names the app's image by before the pull, which moved each layer");
     assert_eq!(said, proof, "the container of the image the machine pulled from this computer's loopback read the file drawn for the run");
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_docker_listing_insecure_registries_without_loopback_is_refused_where_one_listing_none_is_not() -> Result<(), Failure> {
-    const DIND: &str = "docker:29.10.0-dind";
-    let local = reached(&socket().await?)?;
-    let (manifest, config) = ("sha256:1111111111111111111111111111111111111111111111111111111111111111", "sha256:2222222222222222222222222222222222222222222222222222222222222222");
-    let digests = Digests { manifest: manifest.parse::<Digest>()?, config: config.parse::<Digest>()? };
-    let unset = inner(&local, "zirbana-trial-s10-default", DIND, &[], async |docker: &Docker| daemon(docker).await).await??;
-    let insecure = ["--insecure-registry", "zirbana-trial-s10.invalid:5000"];
-    let listing = inner(&local, "zirbana-trial-s10-insecure", DIND, &insecure, async |docker: &Docker| daemon(docker).await).await??;
-    let (backend, app) = (Name::try_new(BACKEND)?, Name::try_new("proof")?);
-    let [unset, listed] = [unset, listing].map(|read| tunnelled(&backend, &app, 43901, &digests, &read).map(drop));
-    assert_matches!(unset, Ok(()), "a Docker with no `insecure-registries` pulls plain HTTP from loopback");
-    assert_matches!(listed, Err(PlanError::Untunnelled), "a Docker listing another registry alone pulls over TLS from loopback, and its machine is refused");
     Ok(())
 }

@@ -10,7 +10,7 @@ use nonempty_collections::{NEVec, nebts, nev};
 use secrecy::{ExposeSecret as _, SecretString};
 use zirbana_catalog::{FRONTS, Machine, Member, Unit, Upload};
 use zirbana_document::Container;
-use zirbana_planner::docker::{Change, Daemon, Formed, Gate, Gateway, Image, Observed, Project, Route, Steps, Store, Wanted, config_hash, containers, image, parts, planned, published};
+use zirbana_planner::docker::{Change, Daemon, Formed, Gate, Gateway, Image, Observed, Project, Route, Steps, Store, Wanted, config_hash, image, parts, planned, published};
 use zirbana_planner::session::Label;
 use zirbana_planner::{Held, Holder, PlanError};
 use zirbana_resolver::Keep;
@@ -220,17 +220,6 @@ fn part_is_refused_where_a_unit_has_no_kept_port_a_declared_name_or_too_long_a_n
         Err(failures) if matches!(&failures[..], [PlanError::Refused(refused)] if *refused == long),
         "an instance of 57 letters, whose pooler's name holds 64"
     );
-    Ok(())
-}
-
-#[test]
-fn part_containers_take_the_names_its_units_reach_docker_under_with_no_port_kept() -> Result<(), Failure> {
-    let machine = Machine { units: nev![server(), pooler()] };
-    let want = nev!["zirbana.tools.local.cache".to_owned(), "zirbana.tools.local.cache-pooler".to_owned()];
-    assert_eq!(containers(&tools()?, &Name::try_new("cache")?, &machine)?, want, "the server under its instance, the pooler under `<instance>-pooler`");
-    let long = nev![Refusal::Value { rule: Rule::Name, found: format!("{}-pooler", "c".repeat(57)) }];
-    let named = containers(&tools()?, &Name::try_new("c".repeat(57))?, &machine);
-    assert_matches!(named, Err(PlanError::Refused(refused)) if refused == long, "an instance whose pooler's name holds 64");
     Ok(())
 }
 

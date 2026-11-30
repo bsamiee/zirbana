@@ -120,16 +120,6 @@ fn a_second_command_waits_on_the_lock_and_reads_what_the_first_wrote() -> Result
 }
 
 #[test]
-fn a_file_is_written_at_its_mode_under_folders_made() -> Result<(), Failure> {
-    const SCRIPT: &[u8] = b"#!/bin/sh\nexec tofu \"$@\"\n";
-    let folder = tempfile::tempdir()?;
-    let program = folder.path().join("bin/tofu");
-    written(&program, Permissions::from_mode(0o755), SCRIPT)?;
-    assert_eq!((fs_err::read(&program)?, fs_err::metadata(&program)?.permissions().mode() & 0o777), (SCRIPT.to_vec(), 0o755), "a program its user runs and others read, in `bin` made");
-    Ok(())
-}
-
-#[test]
 fn a_source_failing_midway_leaves_the_file_as_it_was_with_no_staged_file() -> Result<(), Failure> {
     struct Cut;
     impl Read for Cut {

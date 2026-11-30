@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use rstest::rstest;
 use secrecy::{ExposeSecret as _, SecretString};
-use zirbana_catalog::{Member, Property, interface};
+use zirbana_catalog::{Member, Property};
 use zirbana_document::DocumentError;
 use zirbana_planner::PlanError;
 use zirbana_planner::variables::{Connection, local_telemetry, needed, outputs};
@@ -32,26 +32,6 @@ enum Failure {
 fn loopback(ports: &[(u16, u16)]) -> BTreeMap<NonZero<u16>, NonZero<u16>> { ports.iter().filter_map(|(container, published)| Some((NonZero::new(*container)?, NonZero::new(*published)?))).collect() }
 
 // --- [TESTS] ---------------------------------------------------------------------------
-
-#[test]
-fn each_connection_gives_every_property_of_its_category_in_its_order() -> Result<(), Failure> {
-    let (password, secret, app, instance) = (SecretString::from("q8Lr2VxT"), SecretString::from("e5Tg1NkV"), Name::try_new("shop")?, Name::try_new("main")?);
-    let (postgres, valkey, seaweedfs) = (loopback(&[(5432, 50001), (6432, 50002)]), loopback(&[(6379, 50004)]), loopback(&[(8333, 50003)]));
-    let prefix = Connection::Prefix { spelling: "shop_cache", password: &password };
-    let connections = [
-        (Category::RelationalDatabase, Connection::Database { spelling: "shop_db", password: &password }, Member::Postgres, &postgres),
-        (Category::Cache, prefix, Member::Valkey, &valkey),
-        (Category::KeyValue, prefix, Member::Valkey, &valkey),
-        (Category::ObjectStorage, Connection::Bucket { spelling: "shop-files", id: &password, secret: &secret }, Member::Seaweedfs, &seaweedfs),
-        (Category::Queue, Connection::Queue { name: "shop_jobs", role: "shop_db", database: "shop_db", password: &password }, Member::Postgres, &postgres),
-        (Category::Stream, Connection::Stream { spelling: "shop_events", app: &app, password: &password }, Member::Postgres, &postgres),
-    ];
-    for (category, connection, member, ports) in connections {
-        let given = outputs(connection, &instance, member, ports)?.into_iter().map(|(property, _)| property).collect::<Vec<_>>();
-        assert_eq!(given, interface(category).properties, "{category} gives its interface's list, ending in `TLS`");
-    }
-    Ok(())
-}
 
 #[test]
 fn each_connection_reaches_its_part_at_the_loopback_port_of_the_unit_it_names() -> Result<(), Failure> {

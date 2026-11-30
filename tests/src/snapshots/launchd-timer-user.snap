@@ -27,7 +27,7 @@ expression: text
 		<string>/Users/dev/.zirbana/logs/zirbana.tend.785167436a92.log</string>
 		<string>/Users/dev/.zirbana/logs</string>
 		<string>/Users/dev/.zirbana</string>
-		<string>/Users/dev/.zirbana/engine/1.4.2/zirbana</string>
+		<string>/Users/dev/.zirbana/engine/<version>/zirbana</string>
 		<string>tend</string>
 		<string>--home</string>
 		<string>/Users/dev</string>
@@ -55,6 +55,8 @@ expression: text
 			<integer>45</integer>
 		</dict>
 	</array>
+	<key>ZirbanaLogsMaxFiles</key>
+	<integer>5</integer>
 	<key>ZirbanaLogsMaxSize</key>
 	<integer>50000000</integer>
 </dict>

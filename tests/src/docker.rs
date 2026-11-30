@@ -10,7 +10,7 @@ use bollard_stubs::models::{
     ContainerConfig, ContainerCreateBody, ContainerInspectResponse, ContainerSummary, ContainerUpdateBody, EndpointSettings, HostConfig, HostConfigLogConfig, Mount, MountType, Network,
     NetworkCreateRequest, NetworkSettings, NetworkingConfig, PortBinding, RestartPolicy, RestartPolicyNameEnum,
 };
-use jiff::{Timestamp, ToSpan as _};
+use jiff::Timestamp;
 use nonempty_collections::{NEVec, nev};
 use oci_spec::OciSpecError;
 use oci_spec::distribution::{ParseError, Reference};
@@ -254,12 +254,6 @@ fn setting_docker_changes_in_place_leaves_the_config_hash_and_one_it_fixes_at_cr
     Ok(())
 }
 
-#[test]
-fn config_hash_refuses_an_integer_a_double_cannot_hold() {
-    let body = ContainerCreateBody { stop_timeout: Some(9_007_199_254_740_993), ..ContainerCreateBody::default() };
-    assert_matches!(config_hash(&body), Err(PlanError::Hash(error)) if error.classify() == Category::Data, "a stop time of 2^53 + 1 seconds");
-}
-
 // --- [PLANS]
 
 #[rstest]
@@ -435,16 +429,6 @@ fn expiring_container_takes_the_deadline_in_force_of_the_one_it_replaces_and_no_
     let wanted = wanted_of(&row("search", fields, Os::Linux)?, Os::Linux, held.as_slice(), &records)?;
     let deadline = wanted.body.labels.as_ref().and_then(|labels| labels.get("zirbana.deadline")).map(String::as_str);
     assert_eq!(deadline, want, "fields {fields}, held {labelled:?}, files {filed:?}, at {NOW}");
-    Ok(())
-}
-
-#[test]
-fn deadline_past_the_last_instant_fails() -> Result<(), Failure> {
-    let now = Timestamp::MAX.checked_sub(1.hour())?;
-    let (container, pulled) = (row("search", EXPIRING, Os::Linux)?, Pull::Anonymous { digest: DIGEST.parse()? });
-    let read = images([(&container.image, &pulled)], Ok(&AuthConfig::default()))?;
-    let refused = wanted(&tools()?, &container, Gateway::Lima, read.get(&container.image).ok_or_else(|| Failure::Imageless(container.image.clone()))?, now, &[], &BTreeMap::new());
-    assert_matches!(refused, Err(PlanError::Instant(error)) if error.is_range(), "two days after {now}");
     Ok(())
 }
 

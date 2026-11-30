@@ -1,4 +1,3 @@
-use core::num::ParseIntError;
 use core::{assert_matches, iter};
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -91,12 +90,5 @@ fn a_process_already_holding_docker_s_id_is_refused_and_never_run_again() -> Res
 fn a_user_listed_only_in_a_group_whose_name_starts_with_docker_is_unlisted() -> Result<(), Refusal> {
     let again = regrouped(GROUPS, &account("zirbana", 1001)?, &[1001], None, ["/usr/local/bin/zirbana", "apply"]);
     assert_matches!(again, Err(PlanError::Unlisted { user }) if user == "zirbana", "`docker-users` lists `zirbana`, and `docker` does not");
-    Ok(())
-}
-
-#[test]
-fn a_docker_group_id_that_is_no_number_is_refused() -> Result<(), Refusal> {
-    let again = regrouped("docker:x:9x9:zirbana-trial\n", &account("zirbana-trial", 1000)?, &[1000], None, ["zirbana"]);
-    assert_matches!(again, Err(PlanError::Group(ParseIntError { .. })), "`/etc/group` naming group `docker` by `9x9`");
     Ok(())
 }

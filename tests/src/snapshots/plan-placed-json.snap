@@ -41,12 +41,12 @@ expression: rows
     },
     {
       "thing": "instance",
-      "name": "traefik",
+      "name": "reverse-proxy",
       "on": "box"
     },
     {
       "thing": "instance",
-      "name": "traefik",
+      "name": "reverse-proxy",
       "on": "web"
     },
     {

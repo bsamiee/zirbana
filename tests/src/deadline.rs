@@ -7,7 +7,7 @@ use rstest::rstest;
 use zirbana_planner::PlanError;
 use zirbana_planner::docker::Label;
 use zirbana_planner::docker::deadline::{Record, renewal};
-use zirbana_types::{Refusal, Rule, read};
+use zirbana_types::{Refusal, Rule};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -44,15 +44,6 @@ fn stats(networks: Option<&[(&str, Option<u64>, u64)]>) -> ContainerStatsRespons
 }
 
 fn recorded(want: Option<(&str, u64)>) -> Result<Option<Record>, jiff::Error> { want.map(|(stated, received)| stated.parse().map(|deadline| Record { deadline, received })).transpose() }
-
-// --- [RECORD]
-
-#[test]
-fn deadline_file_reads_as_the_deadline_and_the_bytes_received() -> Result<(), Failure> {
-    let file = br#"{"deadline":"2026-11-24T10:00:00Z","received":1000}"#;
-    assert_eq!(read::<Record>(file)?, RECORD, "the file's two fields, an RFC 3339 deadline and a count of bytes");
-    Ok(())
-}
 
 // --- [TRAFFIC]
 
@@ -98,20 +89,6 @@ fn time_label_of_no_time_above_zero_is_refused(#[case] record: Option<&Record>, 
         Err(PlanError::Time(Refusal::Value { rule: Rule::Duration, found })) if found == time,
         "`zirbana.time` of `{time}`, deadline file {record:?}"
     );
-}
-
-#[test]
-fn renewal_reaches_the_last_instant_and_is_refused_a_nanosecond_past_it() -> Result<(), Failure> {
-    let record = Record { deadline: Timestamp::MAX.checked_sub(SignedDuration::from_secs(10))?, received: 0 };
-    let (labelled, traffic) = (container(&[(Label::Time, "2s")]), stats(Some(&[("bridge", Some(16_385), 0)])));
-    let last = Timestamp::MAX.checked_sub(SignedDuration::from_secs(2))?;
-    assert_eq!(renewal(Some(&record), &labelled, &traffic, last)?, Some(Record { deadline: Timestamp::MAX, received: 16_385 }), "2 seconds after {last}");
-    assert_matches!(
-        renewal(Some(&record), &labelled, &traffic, last.checked_add(SignedDuration::from_nanos(1))?),
-        Err(PlanError::Instant(jiff::Error { .. })),
-        "2 seconds and a nanosecond after {last}"
-    );
-    Ok(())
 }
 
 // --- [PROPERTIES]

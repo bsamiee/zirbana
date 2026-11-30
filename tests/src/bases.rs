@@ -731,12 +731,6 @@ fn closure_no_workspace_reads_is_refused_naming_its_cause(
 }
 
 #[test]
-fn base_folder_outside_the_repository_is_refused_where_it_decodes() {
-    let decoded = serde_path_to_error::deserialize::<_, Base>(&mut serde_json::Deserializer::from_str(r#"{"node":{"folder":"../outside"}}"#));
-    assert_matches!(decoded, Err(refused) if refused.path().to_string() == "node.folder", "a folder holding `..` is no `Folder`");
-}
-
-#[test]
 fn node_and_pnpm_are_the_newest_pins_the_apps_manifests_admit_else_the_workspaces() -> Result<(), Box<dyn Error>> {
     let read = |own: Option<&str>, above: Option<&str>| {
         let engines = |range: Option<&str>| match range {

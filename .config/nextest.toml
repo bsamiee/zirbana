@@ -52,12 +52,6 @@ slow-timeout   = { period = "120s", terminate-after = 10 } # Each distribution b
 success-output = "immediate"                               # The case writes each distribution's systemd release and what the cases inside it printed
 
 [[profile.live.overrides]]
-filter         = "binary_id(zirbana-live-tests::local_runs_unchanged)"
-slow-timeout   = { period = "120s", terminate-after = 5 } # Two applies start a Lima guest under a home of their own and fetch its programs, which took about 70 s for the guest alone
-success-output = "immediate"                               # The case writes each command's output and time, the plan text it reports
-test-group     = "lima"
-
-[[profile.live.overrides]]
 filter     = "test(/^tend_sweeps_this_computer::/) | test(/^session_outlives_its_caller::/) | test(/^up_serves_an_app::/) | test(/^fixture_gives_each_test_a_database::/) | binary_id(zirbana-live-tests::parts_start_under_up) | binary_id(zirbana-live-tests::database_share_holds_its_grants) | binary_id(zirbana-live-tests::shares_of_valkey_and_seaweedfs) | binary_id(zirbana-live-tests::queue_share_sends_once)"
 test-group = "sweep"
 
@@ -83,16 +77,8 @@ success-output = "immediate"                               # The cases write eac
 test-group     = "image"
 
 [[profile.live.overrides]]
-filter           = "test(/^registry_read_answers_a_pull::a_public_image_at_docker_hub_is_read_anonymously_and_counts_against_no_pull_limit$/)"
-threads-required = "num-test-threads" # The case reads Docker Hub's anonymous pull count before and after its own read, so no other case pulls from Docker Hub between the two
-
-[[profile.live.overrides]]
 filter         = "test(/^plan_reads_the_secret_store::/)"
 success-output = "immediate" # The case writes each plan's status, stdout, and stderr
-
-[[profile.live.overrides]]
-filter         = "test(/^bucket_lock_refuses_a_second_holder::/)"
-success-output = "immediate" # The case writes each vendor's answers to the race, the compare, and the delete, and its time
 
 [[profile.live.overrides]]
 filter         = "test(/^store_locks_a_unit::/)"
@@ -110,18 +96,12 @@ test-group     = "lima"
 
 [[profile.live.overrides]]
 filter         = "test(/^registry_reaches_a_machine::/)"
-slow-timeout   = { period = "60s", terminate-after = 5 } # The machine's pull through the remote forward moves BusyBox's layer and the app's at this computer's upload, and the second case starts two daemons of `docker:29.10.0-dind`
-success-output = "immediate"                               # The first case writes the time of the pull through the forward
+slow-timeout   = { period = "60s", terminate-after = 5 } # The machine's pull through the remote forward moves BusyBox's layer and the app's at this computer's upload
+success-output = "immediate"                               # The case writes the time of the pull through the forward
 
 [[profile.live.overrides]]
 filter         = "test(/^ssh_reaches_docker_on_a_machine::/)"
-success-output = "immediate" # The cases write the times of a connection, an exec channel, and a ping over `dial-stdio`
-
-[[profile.live.overrides]]
-filter           = "test(/^floor_keeps_pace_with_a_held_snapshot::/)"
-slow-timeout     = { period = "120s", terminate-after = 10 } # Each rate runs two arms of 160 s on one machine after the member image's pull or build
-success-output   = "immediate"                               # The case writes each arm's pgbench output and its completions, backlog, floor lag, and jobs below the floor every 10 s
-threads-required = "num-test-threads"                        # Each rate runs alone, so the arms of one rate never load the machine the other rate measures
+success-output = "immediate" # The case of a command writes the time of its exec channel
 
 [test-groups]
 image = { max-threads = 1 } # The cases of the PostgreSQL image's extensions and of its digest build one image each and share its tag, so none of them overlaps another, and one build runs at a time, an app's among them

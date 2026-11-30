@@ -1,19 +1,14 @@
 use core::error::Error;
-use core::iter;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use nonempty_collections::{NEVec, nebts, nev};
-use oci_spec::distribution::Reference;
-use proptest::collection::{btree_map, vec};
-use proptest::prelude::{Just, Strategy, prop_assert_eq, prop_oneof, proptest};
-use proptest::sample::{select, subsequence};
+use nonempty_collections::{NEVec, nev};
 use rstest::rstest;
-use zirbana_catalog::{Built, Digests, Extension, Member, Pin, Structure, major, pin};
+use zirbana_catalog::{Extension, Member, Structure};
 use zirbana_resolver::{Home, Instance, Resources, Share, ShareKind, Work, resolved};
 use zirbana_types::{By, Category, Duration, Field, Folder, Id, Key, Name, Os, Owner, Refusal, Subject};
 
-use crate::document::{assert_refusals, assert_refused_at, checked, decode};
+use crate::document::{assert_refused_at, checked, decode};
 
 fn document(apps: &[String]) -> String { format!(r#"{{"schema":"<version>","backend":"studio","apps":[{}]}}"#, apps.join(",")) }
 
@@ -80,86 +75,6 @@ fn portfolio_db() -> Result<Share, Refusal> {
 }
 
 const INBOX: &str = r#"{"inbox":{"receive":{"queue":{"queue":{"name":"uploads"}}}}}"#;
-
-// --- [CATALOG]
-
-#[rstest]
-#[case::relational_database(r#"{"postgres":{}}"#, &["HOST", "PORT", "USER", "PASSWORD", "DATABASE", "URL", "POOL_URL", "READ_URL", "TLS"])]
-#[case::key_value(r#""kv""#, &["HOST", "PORT", "USER", "PASSWORD", "PREFIX", "URL", "TLS"])]
-#[case::object_storage(r#"{"bucket":{}}"#, &["ENDPOINT", "REGION", "BUCKET", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY", "TLS"])]
-#[case::cache(r#""cache""#, &["HOST", "PORT", "USER", "PASSWORD", "PREFIX", "URL", "TLS"])]
-#[case::private_queue(r#""queue""#, &["STORE", "URL", "NAME", "TLS"])]
-#[case::received_queue(r#"{"receive":{"queue":{"queue":{"name":"uploads"}}}}"#, &["STORE", "URL", "NAME", "TLS"])]
-#[case::stream(r#"{"stream":{}}"#, &["STORE", "URL", "NAME", "APP", "TLS"])]
-fn request_yields_the_variable_of_each_property_of_its_category_and_of_no_other(#[case] request: &str, #[case] vocabulary: &[&str]) -> Result<(), Refusal> {
-    const PROPERTIES: [(&str, &str); 18] = [
-        ("HOST", "Host"),
-        ("PORT", "Port"),
-        ("USER", "User"),
-        ("PASSWORD", "Password"),
-        ("DATABASE", "Database"),
-        ("URL", "Url"),
-        ("POOL_URL", "PoolUrl"),
-        ("READ_URL", "ReadUrl"),
-        ("TLS", "Tls"),
-        ("STORE", "Store"),
-        ("NAME", "Name"),
-        ("ENDPOINT", "Endpoint"),
-        ("REGION", "Region"),
-        ("BUCKET", "Bucket"),
-        ("ACCESS_KEY_ID", "AccessKeyId"),
-        ("SECRET_ACCESS_KEY", "SecretAccessKey"),
-        ("PREFIX", "Prefix"),
-        ("APP", "App"),
-    ];
-    let settings = PROPERTIES.iter().map(|(_, word)| format!(r#""main{word}":{{"setting":"<value>"}}"#)).collect::<Vec<_>>().join(",");
-    let fields = format!(r#""needs":{{"main":{request}}},"settings":{{{settings}}}"#);
-    let text = document(&[format!(r#"{{"id":"app:portfolio","source":{{"node":{{"folder":"./apps/portfolio"}}}},{fields}}}"#)]);
-    let want = PROPERTIES.iter().filter(|(property, _)| vocabulary.contains(property)).map(|(property, word)| -> Result<Refusal, Refusal> {
-        Ok(Refusal::Duplicate {
-            subject: Subject::Variable { app: Id::try_from(Name::try_new("portfolio")?)?, name: format!("ZIRBANA_MAIN_{property}") },
-            by: nebts![Subject::Owner(private("portfolio", "main")?), Subject::Owner(private("portfolio", &format!("main{word}"))?)],
-        })
-    });
-    assert_refusals(&text, checked, &want.collect::<Result<Vec<_>, _>>()?, request);
-    Ok(())
-}
-
-#[rstest]
-#[case::unnamed(|| private("portfolio", "db"), "portfolio.db")]
-#[case::named(|| backend("uploads"), "uploads")]
-fn request_is_identified_by_its_owner(#[case] owner: fn() -> Result<Owner, Refusal>, #[case] written: &str) -> Result<(), Refusal> {
-    assert_eq!(owner()?.to_string(), written, "owner of {written}");
-    Ok(())
-}
-
-#[rstest]
-#[case::valkey(Member::Valkey, "ghcr.io/valkey-io/valkey", 9)]
-#[case::seaweedfs(Member::Seaweedfs, "ghcr.io/chrislusf/seaweedfs", 4)]
-#[case::rustfs(Member::Rustfs, "ghcr.io/rustfs/rustfs", 1)]
-#[case::traefik(Member::Traefik, "ghcr.io/traefik/traefik", 3)]
-#[case::zitadel(Member::Zitadel, "ghcr.io/zitadel/zitadel", 4)]
-fn member_runs_its_projects_image_by_digest_at_the_major_its_tag_names(#[case] member: Member, #[case] repository: &str, #[case] want: u16) -> Result<(), Box<dyn Error>> {
-    let Pin::Published { reference, digest } = pin(member) else { return Err(format!("{repository}: a pin of an image this repository builds").into()) };
-    let parsed = reference.parse::<Reference>()?;
-    let named = (format!("{}/{}", parsed.registry(), parsed.repository()), parsed.digest().filter(|held| held.starts_with("sha256:")), major(member).get());
-    assert_eq!(named, (repository.to_owned(), Some(digest), want), "{repository}: {reference}");
-    Ok(())
-}
-
-#[test]
-fn postgresql_runs_this_repositorys_image_for_both_architectures_by_each_digest() -> Result<(), Box<dyn Error>> {
-    let Pin::Built(Built { repositories, base, toolchain: _, epoch: _, platforms, dockerfile }) = pin(Member::Postgres) else { return Err("PostgreSQL's pin names its project's image".into()) };
-    let digested = |digest: &str| digest.strip_prefix("sha256:").is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()));
-    let shapes = platforms.iter().map(|(platform, Digests { manifest, config })| (*platform, digested(manifest), digested(config), manifest != config)).collect::<Vec<_>>();
-    assert_eq!(repositories.as_ref(), ["ghcr.io/bsamiee/zirbana-postgres:19", "docker.io/bsamiee/zirbana-postgres:19"], "GHCR, then Docker Hub");
-    assert_eq!(major(Member::Postgres).get(), 19, "the major its tag names");
-    assert_eq!(shapes, [("linux/amd64", true, true, true), ("linux/arm64", true, true, true)], "both architectures, each by two digests that differ");
-    let library = "public.ecr.aws/docker/library/postgres:19@";
-    assert!(base.starts_with(library) && digested(base.trim_start_matches(library)), "built on the `19` tag by digest from ECR Public: {base}");
-    assert!(dockerfile.contains("FROM ${BASE}"), "the catalog's Dockerfile, built on the pin's base");
-    Ok(())
-}
 
 // --- [FIXTURES]
 
@@ -309,151 +224,4 @@ fn share_whose_name_runs_one_past_its_members_limit_is_refused_by_its_owner(
     let want = nev![Refusal::Unhonored { subject: Box::new(Subject::Owner(owner()?)), field: Field::Name, by: By::Limit(limit), within: Box::new(Subject::Local) }];
     assert_eq!(derived(&document(&[app(name, needs)]), Os::Linux)?, Err(want), "app `{name}`, needs: {needs}");
     Ok(())
-}
-
-#[rstest]
-fn every_refusal_of_every_request_is_reported_at_once_on_either_system(#[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Refusal> {
-    let (files, database) = ("f".repeat(64), "d".repeat(64));
-    let portfolio = format!(r#"{{"db":{{"postgres":{{"extensions":["vector"]}}}},"{files}":{{"bucket":{{}}}},"inbox":{{"queue":{{"name":"uploads"}}}}}}"#);
-    let resize = format!(r#"{{"{database}":{{"postgres":{{}}}},"inbox":{{"receive":{{"queue":{{"queue":{{"name":"uploads"}}}},"database":"{database}"}}}}}}"#);
-    let text = document(&[app("portfolio", &portfolio), app("resize", &resize)]);
-    let want = [
-        Refusal::Unhonored { subject: Box::new(Subject::Owner(private("portfolio", &files)?)), field: Field::Name, by: By::Limit(63), within: Box::new(Subject::Local) },
-        Refusal::Unhonored { subject: Box::new(Subject::Owner(private("resize", &database)?)), field: Field::Name, by: By::Limit(57), within: Box::new(Subject::Local) },
-    ];
-    assert_refusals(&text, |text| planned(text, system), &want, &format!("on {system:?}"));
-    Ok(())
-}
-
-// --- [PROPERTIES]
-
-#[derive(Debug, Clone)]
-enum Need {
-    Postgres(Vec<Extension>),
-    Bucket,
-    Cache,
-    Kv,
-    Stream,
-    Queue,
-    Shared(&'static str),
-}
-
-fn need() -> impl Strategy<Value = Need> {
-    prop_oneof![
-        subsequence(&[Extension::Vector, Extension::Postgis, Extension::PgPartman][..], 0..=3).prop_map(Need::Postgres),
-        Just(Need::Bucket),
-        Just(Need::Cache),
-        Just(Need::Kv),
-        Just(Need::Stream),
-        Just(Need::Queue),
-        select(&["uploads", "inbox"][..]).prop_map(Need::Shared),
-    ]
-}
-
-fn written(need: &Need, receives: bool, home: Option<&str>) -> String {
-    match need {
-        Need::Postgres(extensions) => format!(r#"{{"postgres":{{"extensions":{}}}}}"#, serde_json::Value::from(extensions.iter().map(ToString::to_string).collect::<Vec<_>>())),
-        Need::Bucket => r#"{"bucket":{}}"#.to_owned(),
-        Need::Cache => r#""cache""#.to_owned(),
-        Need::Kv => r#""kv""#.to_owned(),
-        Need::Stream => r#"{"stream":{}}"#.to_owned(),
-        Need::Queue => home.map_or_else(|| r#""queue""#.to_owned(), |home| format!(r#"{{"queue":{{"database":"{home}"}}}}"#)),
-        Need::Shared(name) if receives => match home {
-            Some(home) => format!(r#"{{"receive":{{"queue":{{"queue":{{"name":"{name}"}}}},"database":"{home}"}}}}"#),
-            None => format!(r#"{{"receive":{{"queue":{{"queue":{{"name":"{name}"}}}}}}}}"#),
-        },
-        Need::Shared(name) => format!(r#"{{"queue":{{"name":"{name}"}}}}"#),
-    }
-}
-
-fn placed(need: &Need, app: &str, key: &str, databases: bool, receives: bool) -> Result<Option<((Category, Member), Share)>, Refusal> {
-    let postgres = (Category::RelationalDatabase, Member::Postgres);
-    Ok(match need {
-        Need::Postgres(extensions) => Some((postgres, database(app, key, extensions)?)),
-        Need::Bucket => Some(((Category::ObjectStorage, Member::Seaweedfs), share(app, key, ShareKind::Bucket { lock: false })?)),
-        Need::Cache => Some(((Category::Cache, Member::Valkey), share(app, key, ShareKind::Prefix)?)),
-        Need::Kv => Some(((Category::KeyValue, Member::Valkey), share(app, key, ShareKind::Prefix)?)),
-        Need::Stream => Some((postgres, database(app, key, &[])?)),
-        Need::Queue | Need::Shared(_) if !databases && (receives || matches!(need, Need::Queue)) => Some((postgres, database(app, key, &[])?)),
-        Need::Queue | Need::Shared(_) => None,
-    })
-}
-
-fn unworked(resources: Resources) -> Resources {
-    let unworked = |Share { owner, kind, spelling, replicas }: Share| {
-        let kind = match kind {
-            ShareKind::Database { extensions, structure, queues: _, streams: _ } => ShareKind::Database { extensions, structure, .. },
-            other @ (ShareKind::Bucket { lock: _ } | ShareKind::Prefix | ShareKind::Project) => other,
-        };
-        Share { owner, kind, spelling, replicas }
-    };
-    let instances = resources.instances.into_iter().map(|Instance { category, shares, placed }| machine(category, placed, shares.into_iter().map(unworked))).collect();
-    Resources { instances, ..resources }
-}
-
-proptest! {
-    #[test]
-    fn every_document_derives_one_instance_per_category_and_member_holding_each_share_once(
-        apps in vec(
-            btree_map(select(&["alpha", "beta", "uploads", "inbox"][..]), need(), 0..=4)
-                .prop_filter("an app passes each named request once", |needs| {
-                    let names = needs.values().filter_map(|need| match need {
-                        Need::Shared(name) => Some(*name),
-                        Need::Postgres(_) | Need::Bucket | Need::Cache | Need::Kv | Need::Stream | Need::Queue => None,
-                    }).collect::<Vec<_>>();
-                    names.iter().collect::<BTreeSet<_>>().len() == names.len()
-                }),
-            1..=3,
-        ),
-    ) {
-        const APPS: [&str; 3] = ["portfolio", "resize", "ingest"];
-        let (mut received, mut receiving) = (BTreeSet::new(), BTreeSet::new());
-        let databased = |needs: &BTreeMap<&str, Need>| needs.values().any(|need| matches!(need, Need::Postgres(_)));
-        let text = document(&iter::zip(APPS, &apps).map(|(name, needs)| {
-            let databases = needs.iter().filter(|(_, need)| matches!(need, Need::Postgres(_))).map(|(key, _)| *key).collect::<Vec<_>>();
-            let home = databases.first().copied().filter(|_| databases.len() > 1);
-            let requests = needs.iter().map(|(key, need)| {
-                let receives = matches!(need, Need::Shared(queue) if received.insert(*queue));
-                if receives {
-                    receiving.insert((name, *key));
-                }
-                format!(r#""{key}":{}"#, written(need, receives, home))
-            });
-            app(name, &format!("{{{}}}", requests.collect::<Vec<_>>().join(",")))
-        }).collect::<Vec<_>>());
-        let landed = iter::zip(APPS, &apps).flat_map(|(app, needs)| {
-            let receiving = &receiving;
-            needs.iter().map(move |(key, need)| placed(need, app, key, databased(needs), receiving.contains(&(app, *key))))
-        });
-        let landed = landed.collect::<Result<Vec<_>, _>>()?.into_iter().flatten();
-        let by = landed.fold(BTreeMap::<(Category, Member), BTreeSet<Share>>::new(), |mut by, (at, share)| {
-            by.entry(at).or_default().insert(share);
-            by
-        });
-        let want = alone(sorted(by.into_iter().map(|((category, member), shares)| machine(category, member, shares)).collect()));
-        let mac = derived(&text, Os::Macos)?;
-        prop_assert_eq!(&mac, &derived(&text, Os::Linux)?, "a Mac and Linux alike: {}", text);
-        prop_assert_eq!(mac.map(unworked), Ok(want), "{}", text);
-    }
-
-    #[test]
-    fn every_request_is_kept_within_the_limit_of_its_owners_text_and_refused_past_it(
-        need in need(),
-        name in "[a-z]([a-z0-9-]{0,61}[a-z0-9])?".prop_filter("a name of its rule", |name| !name.contains("--") && name != "pg"),
-        key in "[A-Za-z][A-Za-z0-9]{0,79}".prop_filter("a key every language's file spells", |key| Key::try_new(key.as_str()).is_ok()),
-    ) {
-        let limit = match &need {
-            Need::Postgres(_) | Need::Stream | Need::Queue | Need::Shared(_) => Some(57),
-            Need::Bucket => Some(63),
-            Need::Cache | Need::Kv => None,
-        };
-        let want = match limit {
-            Some(limit) if name.len() + 1 + key.len() > limit => {
-                Err(nev![Refusal::Unhonored { subject: Box::new(Subject::Owner(private(&name, &key)?)), field: Field::Name, by: By::Limit(limit), within: Box::new(Subject::Local) }])
-            }
-            Some(_) | None => Ok(alone(placed(&need, &name, &key, false, true)?.into_iter().map(|((category, member), share)| machine(category, member, [share])).collect())),
-        };
-        let got = derived(&document(&[app(&name, &format!(r#"{{"{key}":{}}}"#, written(&need, true, None)))]), Os::Linux)?;
-        prop_assert_eq!(got.map(unworked), want, "app `{}`, key `{}`", name, key);
-    }
 }

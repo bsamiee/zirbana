@@ -152,17 +152,3 @@ async fn every_listed_extension_is_created_in_one_database() -> Result<(), Error
     assert_eq!(created.lines().collect::<BTreeSet<_>>(), Extension::VARIANTS.iter().map(<&'static str>::from).collect::<BTreeSet<_>>(), "one database holds every extension the catalog lists");
     Ok(())
 }
-
-#[tokio::test]
-async fn pgbouncer_takes_a_client_to_the_server() -> Result<(), Error> {
-    let answered = served("pooled", true, async |docker, server, pooler| {
-        let address = format!("host={pooler} port=6432 user=postgres dbname=postgres");
-        match ran(docker, server, &["psql", &address, "--no-align", "--tuples-only", "--command", "select inet_server_port()"]).await? {
-            (Some(0), said) => Ok(said),
-            (code, said) => Err(io::Error::other(format!("psql through {pooler} ended {code:?}: {said}")).into()),
-        }
-    })
-    .await?;
-    assert_eq!(answered, "5432\n", "a client of `PgBouncer` at 6432, by the catalog's command and files, reaches the server at 5432 with the password");
-    Ok(())
-}

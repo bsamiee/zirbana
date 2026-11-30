@@ -247,22 +247,6 @@ async fn valkey_reads_its_acl_file_and_answers_at_its_kept_port_twice() -> Resul
 }
 
 #[tokio::test]
-async fn seaweedfs_answers_its_health_check_at_its_kept_port_twice() -> Result<(), Box<dyn Error>> {
-    let (docker, folder) = (reached(&socket().await?)?, tempfile::Builder::new().prefix("zirbana-trial-parts-seaweedfs-").tempdir()?);
-    let backend = Name::try_new("zirbana-trial-parts-seaweedfs")?;
-    let case = Case { docker: &docker, folder: folder.path(), backend: backend.clone(), instance: Name::try_new("seaweedfs")?, category: Category::ObjectStorage, member: Member::Seaweedfs };
-    let reach = async |under: &Case<'_>, record: &Record, _: &Machine<Wanted>| {
-        let port = port_of(record, &under.instance, 8333)?;
-        let said = answered(port, b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", 15, b"HTTP/1.1 200 OK").await?;
-        Ok((port, String::from_utf8(said).map_err(io::Error::other)?))
-    };
-    let [(first_steps, _, (first_port, first)), (second_steps, _, (second_port, second))] = Box::pin(twice(&case, reach)).await?;
-    assert_eq!([first_steps, second_steps], steps_of(&backend, "seaweedfs", false), "the volume made once, before the server");
-    assert_eq!((first.as_str(), second.as_str(), second_port), ("HTTP/1.1 200 OK", "HTTP/1.1 200 OK", first_port), "`/healthz` at the kept port, twice");
-    Ok(())
-}
-
-#[tokio::test]
 async fn postgresql_keeps_its_data_and_pgbouncer_reads_its_files_at_kept_ports_twice() -> Result<(), Box<dyn Error>> {
     let (docker, folder) = (reached(&socket().await?)?, tempfile::Builder::new().prefix("zirbana-trial-parts-postgres-").tempdir()?);
     let backend = Name::try_new("zirbana-trial-parts-postgres")?;

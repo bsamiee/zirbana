@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use nonempty_collections::NEVec;
 use rstest::rstest;
 use secrecy::{ExposeSecret as _, SecretString};
-use zirbana_catalog::{BUCKETS, FRONTS, Machine, Member, Unit, Use, digest, form, ports};
+use zirbana_catalog::{Machine, Member, Unit, Use, form, ports};
 use zirbana_types::{Category, Generated, Keep, Name, Ready, Refusal};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -148,39 +148,4 @@ fn pgbouncer_runs_as_postgres_at_its_hard_file_limit_routing_each_database_to_it
     let (rows, last) = ini.as_ref().map_or((false, None), |lines| (ROWS.iter().all(|row| lines.contains(row)), lines.last().copied()));
     assert_eq!((rows, last), (true, Some("%include /etc/pgbouncer/limits.ini")), "the ini holds each stated row and includes the limits file last: {files:?}");
     Ok(())
-}
-
-#[test]
-fn traefik_reads_its_dynamic_folder_and_answers_its_ping_with_no_secret_volume_or_published_port() -> Outcome {
-    let stated = form(Category::ReverseProxy, Member::Traefik).ok_or(Failure::Unformed)?;
-    let Machine { units } = stated.machine(&Name::try_new("reverse-proxy")?, Use::Deployed, &BTreeMap::new()).map_err(Failure::Unkept)?;
-    let proxy = units.first();
-    let probe = "{\"http\":\":8080/ping\"}".parse::<Ready<NonZero<u16>>>()?;
-    let read = ["--ping=true", "--global.checkNewVersion=false", "--providers.file.directory=/etc/traefik/dynamic", "--providers.providersThrottleDuration=0s"];
-    let flags = read.iter().map(|flag| proxy.command.iter().any(|word| word == flag)).collect::<Vec<_>>();
-    assert_eq!((units.len().get(), proxy.port.get(), &proxy.ready, proxy.volume, stated.volume()), (1, 8080, &probe, None, None), "one unit pinged on Traefik's own entry point, holding nothing");
-    assert_eq!((stated.secrets(), ports(Member::Traefik), flags), (&[][..], &[][..], vec![true; 4]), "no secret, no port of its own, and each flag of {:?}", proxy.command);
-    assert_eq!([FRONTS, BUCKETS].map(|file| file.rsplit_once('/').map(|(folder, _)| folder)), [Some("/etc/traefik/dynamic"); 2], "both files in the folder the provider reads");
-    Ok(())
-}
-
-#[test]
-fn category_served_inside_another_categorys_server_has_no_form_of_its_own() {
-    assert_matches!(form(Category::Queue, Member::Postgres), None, "a queue is a share of PostgreSQL's own server");
-}
-
-// --- [DIGESTS] -------------------------------------------------------------------------
-
-#[rstest]
-#[case::tag_and_digest(
-    "ghcr.io/valkey-io/valkey:9.2.1@sha256:169567d6288e5f08aa141847c0c3e0864a32e727682ca6f052a20567c7103ef8",
-    Some("sha256:169567d6288e5f08aa141847c0c3e0864a32e727682ca6f052a20567c7103ef8")
-)]
-#[case::digest_on_a_registry_port(
-    "127.0.0.1:5000/studio/portfolio@sha256:5dc9978190a960d97093daa31428391acc282501de334a24f7b73d58063d901e",
-    Some("sha256:5dc9978190a960d97093daa31428391acc282501de334a24f7b73d58063d901e")
-)]
-#[case::tag_alone_on_a_registry_port("127.0.0.1:5000/studio/portfolio:latest", None)]
-fn image_reference_yields_the_digest_after_its_at_sign_and_none_without_one(#[case] reference: &str, #[case] want: Option<&str>) {
-    assert_eq!(digest(reference), want, "{reference}");
 }

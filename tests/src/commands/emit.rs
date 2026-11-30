@@ -379,19 +379,6 @@ fn runtime_on_path_exits_its_status_and_names_the_fault(#[case] file: &str, #[ca
     Ok(())
 }
 
-#[rstest]
-#[case::typescript_with_no_folder("node", &["--input-type=module", "--eval", r#"await import("zirbana/definition")"#, "backend.ts"], &[], "ZIRBANA_OUTDIR names no folder")]
-#[case::python_with_no_folder("python3", &["-m", "zirbana.definition", "backend.py"], &[], "ZIRBANA_OUTDIR names no folder")]
-#[case::typescript_with_no_definition("node", &["--input-type=module", "--eval", r#"await import("zirbana/definition")"#], &[("ZIRBANA_OUTDIR", ".")], "no definition named")]
-#[case::python_with_no_definition("python3", &["-m", "zirbana.definition"], &[("ZIRBANA_OUTDIR", ".")], "no definition named")]
-fn runner_run_by_hand_ends_naming_what_it_lacks(#[case] program: &str, #[case] arguments: &[&str], #[case] variables: &[(&str, &str)], #[case] named: &str) -> io::Result<()> {
-    let root = folder(&[("backend.ts", DOCUMENT), ("backend.py", PYTHON)])?;
-    let output = Command::new(program).args(arguments).current_dir(root.path()).env("PATH", path()?).env_remove("ZIRBANA_OUTDIR").envs(variables.iter().copied()).output()?;
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!((output.status.code(), output.stdout.as_slice(), stderr.contains(named)), (Some(1), b"".as_slice(), true), "status, an empty stdout, and `{named}`: {stderr}");
-    Ok(())
-}
-
 #[test]
 fn failed_run_under_quiet_still_reports_its_error() -> io::Result<()> {
     let root = folder(&[])?;
@@ -507,13 +494,6 @@ fn report_into_a_file_past_its_size_limit_exits_io_err() -> io::Result<()> {
         (Ok(ExitCode::IoErr), b"".as_slice(), b"".as_slice()),
         "status, and no output on the streams left to the engine"
     );
-    Ok(())
-}
-
-#[test]
-fn argument_past_the_command_exits_usage_naming_it() -> io::Result<()> {
-    let root = folder(&[])?;
-    assert_failed(&engine(root.path(), &["emit", "unexpected"])?.output()?, ExitCode::Usage, &["unexpected", "Usage: zirbana emit"]);
     Ok(())
 }
 

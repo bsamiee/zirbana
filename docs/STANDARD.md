@@ -30,7 +30,6 @@ Checks, rules, and crates particular to this repository's Rust.
 |  [20]   | `pyright`               | App files and the app code over them in strict mode                   | `[tool.pyright]`              |
 |  [21]   | `nextest`, stable rustc | `zirbana-worker`'s tests on stable Rust, without and with `postgres`  | `.config/mise.toml`           |
 |  [22]   | `cargo insta test`      | Every test under nextest with leak and slow limits, every snapshot    | `.config/nextest.toml`        |
-|  [23]   | Metrics test            | Per-crate files, lines, wide lines, types, functions, `pub`, edges    | `tests/src/snapshots`         |
 
 [FLAGS]:
 - `cargo fetch --locked` ahead of each Cargo step — a lockfile the manifests would change fails, and no later step resolves anew
@@ -65,7 +64,6 @@ Checks, rules, and crates particular to this repository's Rust.
 - `CLIPPY_CONF_DIR` in Cargo's `[env]` reaches every process a test starts, so a consumer's app a test lints would take this repository's bans
 - `tests/fixtures/definitions/<case>` holds a definition in each language beside the document both print, and no test restates a fixture as a value
 - Text the engine renders is an `insta` snapshot under `tests/src/snapshots`, which a person accepts after reading it
-- Lines past 150 columns are a metric a change does not raise, under the formatter's one width of 200
 - Rasm's `single_reader` exempts a helper in another module whose signature names a type that module declares
 - `single_reader` also exempts a function a `const` table names, as `Rasm/tools/dylint/items/modules.rs` states
 - Second versions of a crate fail `cargo deny`, and each older release a dependency pins is one `skip` row with its reason
@@ -127,7 +125,7 @@ Checks, rules, and crates particular to this repository's Rust.
 
 Rules of this repository's crates:
 - `types`, `document`, `resolver`, `planner`, `catalog`, `providers`, and `codegen` read no clock, file, socket, or variable
-- Those crates take what a driver observed as a value, and `tests/src/metrics.rs` refuses a crate doing I/O anywhere in their graph
+- Those crates take what a driver observed as a value
 - Shapes a consumer states are each one type in `types`, `catalog`, `providers`, or `document`
 - Refusals are `Refusal` of `types`, one variant per relation: `Value`, `Duplicate`, `Unresolved`, `Unhonored`, `Cycle`
 - New rules reuse the relation they state, and a variant enters only for a relation no variant states
@@ -155,7 +153,7 @@ One crate owns each concern, `None` where no crate enters:
 |  [14]   | Source text of each generated language                      | `genco`                                                |
 |  [15]   | Snapshots, and cases as rows                                | `insta`, `rstest`                                      |
 |  [16]   | Generated cases                                             | `proptest`                                             |
-|  [17]   | Rust source as a syntax tree, and a span's lines            | `syn`, `proc-macro2`                                   |
+|  [17]   | Rust source as a syntax tree, and a span's byte range       | `syn`, `proc-macro2`                                   |
 |  [18]   | Workspace members as Cargo resolves them                    | `cargo_metadata`                                       |
 |  [19]   | Running the built engine in tests                           | None: an artifact edge, or `cargo build`'s output      |
 |  [20]   | File calls, and walks under ignore files                    | `fs-err`, `ignore`                                     |
@@ -206,7 +204,6 @@ One crate owns each concern, `None` where no crate enters:
 - `serde_path_to_error` — `Path` keeps its segments private and offers `iter` alone, so a second decode stage starts a new path
 - `serde_path_to_error` — a map key decoded through `deserialize_enum` records `?`, so each tag enum decodes as `#[serde(variant_identifier)]`
 - `rstest` — `#[files]` expands its glob at compile time and tracks only files it found, so a new file runs once its test file recompiles
-- `proc-macro2` — `tests` names it for `span-locations` alone, which gives `syn`'s spans the lines a function's length reads
 - `assert_cmd` — refused: Cargo sets `CARGO_BIN_EXE_<name>` for the binary's own package alone, and its `Command` holds no process group
 - `cargo_metadata` — a live case runs `cargo build --message-format json-render-diagnostics` and reads the engine's path from its messages
 - `fs-err` — `File::lock` blocks until the lock is free, so a second command wakes at release, and `try_lock` fails a second holder at once

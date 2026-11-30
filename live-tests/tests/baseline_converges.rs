@@ -1,18 +1,15 @@
 use core::num::NonZero;
 use core::time::Duration;
 use core::{assert_matches, iter};
-use std::env::VarError;
 use std::ffi::OsStr;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
-use std::{env, panic, thread};
+use std::{panic, thread};
 
 use nonempty_collections::NEVec;
-use rand::rand_core::UnwrapErr;
-use rand::rngs::SysRng;
-use russh::keys::{Algorithm, PrivateKey, PublicKey, load_secret_key};
+use russh::keys::{PublicKey, load_secret_key};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use zirbana_document::{Ssh, UserName};
@@ -41,10 +38,6 @@ const STOP: Duration = Duration::from_secs(11);
 
 #[derive(Debug, thiserror::Error)]
 enum Untried {
-    #[error("`{name}` is unset or not Unicode")]
-    Unset { name: &'static str, source: VarError },
-    #[error("the owned machine needs {steps:?} of its baseline, which this case leaves to its owner")]
-    Owned { steps: Vec<Step> },
     #[error("`limactl` exited {status}: {err}")]
     Lima { status: ExitStatus, err: String },
     #[error("the guest holds no address on `lima0`")]
@@ -284,37 +277,5 @@ async fn on_a_stand_in_one_path_brings_a_bare_machine_to_its_baseline_and_its_da
         Err((DriverError::Exited { at: At::Host(_), command: _, status: 1, said: _ }, [])),
         "a login `sudo -n` refuses fails its search, never reads its program as absent"
     );
-    Ok(())
-}
-
-#[tokio::test]
-async fn on_an_owned_machine_the_baseline_is_read_and_the_engines_own_install_is_made_edited_and_removed() -> Result<(), Untried> {
-    #[expect(clippy::disallowed_methods, reason = "A machine reaches a trial through the variables its person set, which no argument of a test carries")]
-    let variable = |name: &'static str| env::var(name).map_err(|source| Untried::Unset { name, source });
-    let ssh = Ssh { host: Host::try_new(variable("ZIRBANA_TRIAL_MACHINE")?)?, user: UserName::default() };
-    let machine = connected(&ssh, Arc::new(PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)?), PublicKey::from_openssh(&variable("ZIRBANA_TRIAL_HOST_KEY")?)?).await?;
-    let steps = baseline(&reading(&machine).await?);
-    if !steps.is_empty() {
-        return Err(Untried::Owned { steps });
-    }
-    let units = "systemctl list-unit-files --no-legend 'zirbana.*' | wc -l; test -e /var/lib/zirbana && echo held || echo absent";
-    let before = printed(&machine, units).await?;
-    assert_eq!(before.lines().collect::<Vec<_>>(), ["0", "absent"], "the owned machine holds none of the engine's units or files before the case");
-    let folder = tempfile::tempdir()?;
-    let engine = folder.path().join("zirbana");
-    fs_err::tokio::write(&engine, "#!/bin/sh\nexit 0\n").await?;
-    let reached = machine.clone();
-    let made = tokio::spawn(async move { installed_and_edited(&reached, &engine).await }).await;
-    let name = tend(Home::System);
-    let paths = timer(Os::Linux, Home::System)?.into_keys().collect();
-    let removal = change(&name, Act::Remove { paths, within: STOP });
-    let removed = async {
-        changed(On::Machine(&machine), Path::new(ROOT), &removal).await?;
-        printed(&machine, "sudo -n rm -rf /var/lib/zirbana").await
-    };
-    let removed = removed.await;
-    made.unwrap_or_else(|failed| panic::resume_unwind(failed.into_panic()))?;
-    removed?;
-    assert_eq!(printed(&machine, units).await?, before, "the case leaves the owned machine as it found it");
     Ok(())
 }

@@ -55,6 +55,8 @@ expression: text
 	<string>/Users/dev/.zirbana/logs/zirbana.tools.local.sync.log</string>
 	<key>WorkingDirectory</key>
 	<string>/srv/sync</string>
+	<key>ZirbanaLogsMaxFiles</key>
+	<integer>5</integer>
 	<key>ZirbanaLogsMaxSize</key>
 	<integer>1073741824</integer>
 </dict>
