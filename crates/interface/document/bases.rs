@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -41,10 +41,10 @@ impl Base {
             Self::Node(Package { folder, build: _, cache: _, env: _ })
             | Self::Python(Package { folder, build: _, cache: _, env: _ })
             | Self::Rust(Crate { folder, bin: _, build: _, cache: _, env: _ }) => folder.clone(),
-            Self::Dotnet(Dotnet { project, build: _, cache: _, env: _ }) => {
-                let parent = project.parent().map_or_default(Path::to_path_buf);
-                Folder::try_new(parent).expect("a project file's folder")
-            }
+            Self::Dotnet(Dotnet { project, build: _, cache: _, env: _ }) => match project.parent() {
+                Some(parent) => Folder::try_new(parent.to_path_buf()).expect("a project file's folder"),
+                None => project.clone(),
+            },
         }
     }
 }

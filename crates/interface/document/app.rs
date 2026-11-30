@@ -2,8 +2,7 @@ use core::iter;
 use core::num::NonZero;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Component, Path, PathBuf};
-use std::sync::LazyLock;
+use std::path::{Component, PathBuf};
 
 use heck::AsShoutySnakeCase;
 use nonempty_collections::{NEBTreeSet, NonEmptyIterator as _, nebts};
@@ -217,10 +216,9 @@ pub fn folder(source: &Source) -> Option<Folder> {
     }
 }
 
-pub fn processes(app: &App) -> impl Iterator<Item = (&Name, &Process)> {
-    static IMPLIED: LazyLock<(Name, Process)> = LazyLock::new(|| (literal!(Name, "web"), Process { .. }));
-    let (web, implied) = &*IMPLIED;
-    iter::chain(app.processes.is_empty().then_some((web, implied)), &app.processes)
+pub fn processes(app: &App) -> impl Iterator<Item = (Cow<'_, Name>, &Process)> {
+    let implied = app.processes.is_empty().then(|| (Cow::Owned(literal!(Name, "web")), const { &Process { .. } }));
+    iter::chain(implied, app.processes.iter().map(|(name, process)| (Cow::Borrowed(name), process)))
 }
 
 pub fn given(app: &App) -> impl Iterator<Item = (&Key, Need<'_>)> {
@@ -268,26 +266,68 @@ pub fn given(app: &App) -> impl Iterator<Item = (&Key, Need<'_>)> {
 
 pub(crate) fn broken(apps: &[App]) -> impl Iterator<Item = Refusal> {
     let written = apps.iter().filter_map(|app| match &app.source {
-        Source::Base(base) => Some((normalized(&base.folder()), Subject::from(&app.id))),
+        Source::Base(base) => Some((base.folder().components().filter(|part| *part != Component::CurDir).collect::<PathBuf>(), Subject::from(&app.id))),
         Source::Files(_) | Source::Image(_) => None,
     });
     let folders = repeated(written).into_iter().map(|(place, by)| Refusal::Duplicate { subject: Subject::Folder(place), by });
-    let within = apps.iter().flat_map(|app| variables(app).chain(keys(app)).chain(env(app)).chain(homed(app)));
-    duplicates(apps.iter().map(|app| &app.id), Subject::Backend).chain(within).chain(names(apps)).chain(folders)
-}
-
-fn variables(app: &App) -> impl Iterator<Item = Refusal> {
-    let yielded = given(app).flat_map(|(key, need)| need.variables.into_iter().map(move |(_, name)| (name, owner(app, key))));
-    let yielded = yielded.chain(app.settings.keys().map(|key| (VariableName::from(key), owner(app, key))));
-    let shared = repeated(yielded).into_iter().map(move |(name, by)| (Subject::Variable { app: app.id.clone(), name: name.to_string() }, by));
-    shared.map(|(subject, by)| Refusal::Duplicate { subject, by })
-}
-
-fn keys(app: &App) -> impl Iterator<Item = Refusal> {
-    let both = app.needs.keys().filter(move |key| app.settings.contains_key(*key));
-    let both = both.map(move |key| Refusal::Duplicate { subject: owner(app, key), by: NEBTreeSet::new(Subject::from(&app.id)) });
-    let cased = repeated(app.needs.keys().chain(app.settings.keys()).map(|key| (key.as_ref().to_ascii_lowercase(), owner(app, key))));
-    both.chain(cased.into_values().map(|by| Refusal::Duplicate { subject: by.nonempty_iter().min().clone(), by }))
+    let within = apps.iter().flat_map(|app| {
+        let yielded = given(app).flat_map(|(key, need)| need.variables.into_iter().map(move |(_, name)| (name, owner(app, key))));
+        let yielded = yielded.chain(app.settings.keys().map(|key| (VariableName::from(key), owner(app, key))));
+        let variables = repeated(yielded).into_iter().map(move |(name, by)| Refusal::Duplicate { subject: Subject::Variable { app: app.id.clone(), name: name.to_string() }, by });
+        let both = app.needs.keys().filter(move |key| app.settings.contains_key(*key));
+        let both = both.map(move |key| Refusal::Duplicate { subject: owner(app, key), by: NEBTreeSet::new(Subject::from(&app.id)) });
+        let cased = repeated(app.needs.keys().chain(app.settings.keys()).map(|key| (key.as_ref().to_ascii_lowercase(), owner(app, key))));
+        let keys = both.chain(cased.into_values().map(|by| Refusal::Duplicate { subject: by.nonempty_iter().min().clone(), by }));
+        let databases = app.needs.iter().filter(|(_, request)| matches!(request, Request::Postgres(_))).map(|(key, _)| key).collect::<BTreeSet<_>>();
+        let queues = app.needs.iter().filter_map(|(key, request)| match request {
+            Request::Queue(Queue { name: None, retention: _, database }) | Request::Receive(Receive { queue: _, database }) => Some((key, database.as_ref())),
+            Request::Queue(Queue { name: Some(_), retention: _, database: _ })
+            | Request::Postgres(_)
+            | Request::Bucket(_)
+            | Request::Cache
+            | Request::Kv
+            | Request::Stream(_)
+            | Request::Identity(_) => None,
+        });
+        let homed = queues.filter_map(move |(key, database)| match database {
+            Some(stated) if !databases.contains(stated) => Some(Refusal::Unresolved { subject: owner(app, key), names: owner(app, stated), within: Box::new(Subject::from(&app.id)) }),
+            None if databases.len() > 1 => Some(unhonored(owner(app, key), Field::Database, By::Databases, &Subject::Backend)),
+            Some(_) | None => None,
+        });
+        variables.chain(keys).chain(env(app)).chain(homed)
+    });
+    let stated = apps.iter().flat_map(|app| {
+        app.needs.iter().filter_map(move |(key, request)| {
+            let held = match request {
+                Request::Queue(Queue { name: Some(name), retention, database: _ }) | Request::Receive(Receive { queue: Named { name, retention }, database: _ }) =>
+                    Some((name, (Some(retention), None))),
+                Request::Bucket(objects @ Objects { name: Some(name), public: _, expire: _, lock: _ }) => Some((name, (None, Some(objects)))),
+                Request::Queue(Queue { name: None, retention: _, database: _ })
+                | Request::Bucket(Objects { name: None, public: _, expire: _, lock: _ })
+                | Request::Postgres(_)
+                | Request::Cache
+                | Request::Kv
+                | Request::Stream(_)
+                | Request::Identity(_) => None,
+            };
+            let receives = matches!(request, Request::Receive(_));
+            held.map(|(name, held)| (name, [(held, owner(app, key), receives)]))
+        })
+    });
+    let names = grouped::<_, _, Vec<_>>(stated).into_iter().flat_map(|(name, entries)| {
+        let backend = || Subject::Owner(Owner::Backend { name: name.clone() });
+        let differing = entries.first().is_some_and(|(first, _, _)| entries.iter().any(|(held, _, _)| held != first));
+        let differed = NEBTreeSet::try_from_set(entries.iter().map(|(_, owner, _)| owner.clone()).collect()).filter(|_| differing);
+        let queued = entries.iter().any(|((retention, _), _, _)| retention.is_some());
+        let receivers = NEBTreeSet::try_from_set(entries.iter().filter(|(_, _, receives)| *receives).map(|(_, owner, _)| owner.clone()).collect());
+        let received = match (queued, receivers) {
+            (true, None) => Some(unhonored(backend(), Field::Name, By::Unreceived, &Subject::Backend)),
+            (true, Some(by)) if by.len().get() > 1 => Some(Refusal::Duplicate { subject: backend(), by }),
+            (true, Some(_)) | (false, _) => None,
+        };
+        iter::chain(differed.map(|by| Refusal::Duplicate { subject: backend(), by }), received)
+    });
+    duplicates(apps.iter().map(|app| &app.id), Subject::Backend).chain(within).chain(names).chain(folders)
 }
 
 fn env(app: &App) -> impl Iterator<Item = Refusal> {
@@ -312,57 +352,7 @@ fn env(app: &App) -> impl Iterator<Item = Refusal> {
     argued.map(|(subject, by)| Refusal::Duplicate { subject, by }).chain(unbuilt)
 }
 
-fn homed(app: &App) -> impl Iterator<Item = Refusal> {
-    let databases = app.needs.iter().filter(|(_, request)| matches!(request, Request::Postgres(_))).map(|(key, _)| key).collect::<BTreeSet<_>>();
-    let homes = app.needs.iter().filter_map(|(key, request)| match request {
-        Request::Queue(Queue { name: None, retention: _, database }) | Request::Receive(Receive { queue: _, database }) => Some((key, database.as_ref())),
-        Request::Queue(Queue { name: Some(_), retention: _, database: _ }) | Request::Postgres(_) | Request::Bucket(_) | Request::Cache | Request::Kv | Request::Stream(_) | Request::Identity(_) =>
-            None,
-    });
-    homes.filter_map(move |(key, database)| match database {
-        Some(stated) if !databases.contains(stated) => Some(Refusal::Unresolved { subject: owner(app, key), names: owner(app, stated), within: Box::new(Subject::from(&app.id)) }),
-        None if databases.len() > 1 => Some(unhonored(owner(app, key), Field::Database, By::Databases, &Subject::Backend)),
-        Some(_) | None => None,
-    })
-}
-
-fn names(apps: &[App]) -> impl Iterator<Item = Refusal> {
-    let stated = apps.iter().flat_map(|app| {
-        app.needs.iter().filter_map(move |(key, request)| {
-            let held = match request {
-                Request::Queue(Queue { name: Some(name), retention, database: _ }) | Request::Receive(Receive { queue: Named { name, retention }, database: _ }) =>
-                    Some((name, (Some(retention), None))),
-                Request::Bucket(objects @ Objects { name: Some(name), public: _, expire: _, lock: _ }) => Some((name, (None, Some(objects)))),
-                Request::Queue(Queue { name: None, retention: _, database: _ })
-                | Request::Bucket(Objects { name: None, public: _, expire: _, lock: _ })
-                | Request::Postgres(_)
-                | Request::Cache
-                | Request::Kv
-                | Request::Stream(_)
-                | Request::Identity(_) => None,
-            };
-            let receives = matches!(request, Request::Receive(_));
-            held.map(|(name, held)| (name, [(held, owner(app, key), receives)]))
-        })
-    });
-    grouped::<_, _, Vec<_>>(stated).into_iter().flat_map(|(name, entries)| {
-        let backend = || Subject::Owner(Owner::Backend { name: name.clone() });
-        let differing = entries.first().is_some_and(|(first, _, _)| entries.iter().any(|(held, _, _)| held != first));
-        let differed = NEBTreeSet::try_from_set(entries.iter().map(|(_, owner, _)| owner.clone()).collect()).filter(|_| differing);
-        let queued = entries.iter().any(|((retention, _), _, _)| retention.is_some());
-        let receivers = NEBTreeSet::try_from_set(entries.iter().filter(|(_, _, receives)| *receives).map(|(_, owner, _)| owner.clone()).collect());
-        let received = match (queued, receivers) {
-            (true, None) => Some(unhonored(backend(), Field::Name, By::Unreceived, &Subject::Backend)),
-            (true, Some(by)) if by.len().get() > 1 => Some(Refusal::Duplicate { subject: backend(), by }),
-            (true, Some(_)) | (false, _) => None,
-        };
-        iter::chain(differed.map(|by| Refusal::Duplicate { subject: backend(), by }), received)
-    })
-}
-
 fn owner(app: &App, key: &Key) -> Subject { Subject::Owner(Owner::App { app: app.id.clone(), key: key.clone() }) }
-
-fn normalized(path: &Path) -> PathBuf { path.components().filter(|part| *part != Component::CurDir).collect() }
 
 #[expect(clippy::expect_used, reason = "`ZIRBANA_` and a machine's name or a variable and a property in upper snake case is a variable name")]
 fn named(text: String) -> VariableName { VariableName::try_new(text).expect("a variable name") }

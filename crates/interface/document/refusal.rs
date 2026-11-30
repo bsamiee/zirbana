@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use itertools::Itertools as _;
 use nonempty_collections::NEBTreeSet;
+use url::ParseError;
 
 use crate::identity::reserved;
 use crate::names::{DOMAIN_LENGTH, LABEL_LENGTH};
@@ -88,6 +89,8 @@ pub enum Rule {
     Folder,
     #[display("a native redirect: an absolute URI, whose `http` form names `localhost` or a loopback address")]
     Redirect,
+    #[display("an absolute URI ({_0})")]
+    Uri(ParseError),
     #[display(
         "a queue: a `name`, a `retention`, or a `database`, and no `database` beside a `name`, since a named queue's database is its \
          receiver's"

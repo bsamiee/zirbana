@@ -13,7 +13,7 @@ use url::{Host, Url};
 use crate::decode::{described, unhonored};
 use crate::postgres::Postgres;
 use crate::tagged::ExternallyTagged;
-use crate::{By, Category, Days, Duration, Field, Form, HttpPath, Key, Name, Owner, Refusal, Role, Rule, Subject, Tagged};
+use crate::{By, Category, Days, Duration, Field, Form, HttpPath, Key, Name, Owner, Refusal, Role, Rule, Subject, Tagged, hosted};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -285,14 +285,6 @@ struct Stated {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[must_use]
-pub const fn holds(form: Form) -> &'static [BucketOption] {
-    match form {
-        Form::CloudflareR2 => &[BucketOption::Public, BucketOption::Expire, BucketOption::Lock],
-        Form::DopplerProject => &[],
-    }
-}
-
-#[must_use]
 pub const fn shared(request: &Request) -> Option<&Name> {
     match request {
         Request::Queue(Queue { name: Some(name), retention: _, database: _ })
@@ -318,18 +310,18 @@ fn worded(schema: &mut Schema) {
 fn retained(retention: &Duration) -> bool { *retention == RETENTION }
 
 fn holding(option: BucketOption) -> Role<'static> {
-    let held = Form::VARIANTS.iter().copied().filter(|form| holds(*form).contains(&option));
+    let held = Form::VARIANTS.iter().copied().filter(|form| hosted(*form).options.contains(&option));
     Role::Forms(held.collect())
 }
 
 fn redirected(uri: &str) -> Result<(), Refusal> {
-    let refused = || Refusal::Value { rule: Rule::Redirect, found: uri.to_owned() };
-    let parsed = Url::parse(uri).map_err(|_| refused())?;
+    let refused = |rule| Refusal::Value { rule, found: uri.to_owned() };
+    let parsed = Url::parse(uri).map_err(|reason| refused(Rule::Uri(reason)))?;
     match (parsed.scheme(), parsed.host()) {
         ("http", Some(Host::Domain("localhost"))) => Ok(()),
         ("http", Some(Host::Ipv4(address))) if address.is_loopback() => Ok(()),
         ("http", Some(Host::Ipv6(address))) if address.is_loopback() => Ok(()),
-        ("http", Some(Host::Domain(_) | Host::Ipv4(_) | Host::Ipv6(_)) | None) => Err(refused()),
+        ("http", Some(Host::Domain(_) | Host::Ipv4(_) | Host::Ipv6(_)) | None) => Err(refused(Rule::Redirect)),
         (_, _) => Ok(()),
     }
 }

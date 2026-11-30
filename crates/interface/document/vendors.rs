@@ -1,20 +1,22 @@
-use crate::{Category, Form, Served, Slot};
+use crate::{BucketOption, Category, Form, Served, Slot};
+
+// --- [MODELS] --------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+pub struct HostedForm {
+    pub serves: Served,
+    pub credential: &'static [&'static [&'static str]],
+    pub options: &'static [BucketOption],
+}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[must_use]
-pub const fn serves(form: Form) -> Served {
+pub const fn hosted(form: Form) -> HostedForm {
     match form {
-        Form::CloudflareR2 => Served::Category(Category::ObjectStorage),
-        Form::DopplerProject => Served::Slot(Slot::SecretStore),
-    }
-}
-
-#[must_use]
-pub const fn credential(form: Form) -> &'static [&'static [&'static str]] {
-    match form {
-        Form::CloudflareR2 => cloudflare::CREDENTIAL,
-        Form::DopplerProject => doppler::CREDENTIAL,
+        Form::CloudflareR2 =>
+            HostedForm { serves: Served::Category(Category::ObjectStorage), credential: cloudflare::CREDENTIAL, options: &[BucketOption::Public, BucketOption::Expire, BucketOption::Lock] },
+        Form::DopplerProject => HostedForm { serves: Served::Slot(Slot::SecretStore), credential: doppler::CREDENTIAL, options: &[] },
     }
 }
 

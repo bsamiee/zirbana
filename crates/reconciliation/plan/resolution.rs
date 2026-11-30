@@ -24,7 +24,7 @@ pub struct Resources<M = (), P = Member> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub fn resolved(document: &Document, system: Os) -> Result<Resources, NEVec<Refusal>> {
-    let doubled = twice(Subject::Backend, Field::Forms, document.forms.iter().map(|form| zirbana_document::serves(*form)));
+    let doubled = twice(Subject::Backend, Field::Forms, document.forms.iter().map(|form| zirbana_document::hosted(*form).serves));
     let (containers, daemons, held) = kept(&document.local.containers, &document.local.daemons, system, Scope::User, &Subject::Local, |_, _| Ok(()));
     let (shares, asked) = requested(&document.apps, &Subject::Local, |app| zirbana_document::processes(app).count());
     let (found, served) = landed(shares, &[], &[], &Subject::Local);

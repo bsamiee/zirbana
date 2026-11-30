@@ -36,7 +36,7 @@ pub fn secrets(document: &Document, environment: &Environment, placement: &Place
         Bucket::Cloudflare(_) => Secret::Credential(cloudflare::CREDENTIAL),
     });
     let hosted = placement.resources.instances.iter().filter_map(|instance| match &instance.placed.form {
-        Hosting::Vendor(vendor) => Some(Secret::Credential(zirbana_document::credential(*vendor))),
+        Hosting::Vendor(vendor) => Some(Secret::Credential(zirbana_document::hosted(*vendor).credential)),
         Hosting::Machine { member: _, on: _ } => None,
     });
     let vendored = iter::chain(backup, hosted).map(|secret| (secret, Subject::from(&environment.id)));

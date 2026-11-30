@@ -36,7 +36,7 @@ pub enum Hosting {
 
 #[must_use]
 pub fn form(document: &Document, environment: &Environment, served: Served) -> Option<Form> {
-    iter::chain(&environment.forms, &document.forms).find(|stated| zirbana_document::serves(**stated) == served).copied()
+    iter::chain(&environment.forms, &document.forms).find(|stated| zirbana_document::hosted(**stated).serves == served).copied()
 }
 
 pub(crate) fn landed<'environment>(

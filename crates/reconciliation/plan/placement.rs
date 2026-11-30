@@ -81,8 +81,8 @@ pub fn placed(document: &Document, environment: &Environment) -> Result<Placemen
         })
     }
     let within = Subject::from(&environment.id);
-    let backend = twice(Subject::Backend, Field::Forms, document.forms.iter().map(|form| zirbana_document::serves(*form)));
-    let forms = twice(within.clone(), Field::Forms, environment.forms.iter().map(|form| zirbana_document::serves(*form)));
+    let backend = twice(Subject::Backend, Field::Forms, document.forms.iter().map(|form| zirbana_document::hosted(*form).serves));
+    let forms = twice(within.clone(), Field::Forms, environment.forms.iter().map(|form| zirbana_document::hosted(*form).serves));
     let members = twice(within.clone(), Field::Members, environment.members.iter().map(|stated| Served::Category(membered(*stated).0)));
     let doubled = iter::chain(backend, forms).chain(members);
     let here = runs(&document.apps, environment);

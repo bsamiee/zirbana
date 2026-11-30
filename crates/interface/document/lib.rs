@@ -57,10 +57,10 @@ pub use members::{
 pub use names::{ContainerVariable, Domain, Folder, Host, Key, Name, PYTHON_KEYWORDS, VariableName};
 pub use refusal::{By, Field, Refusal, Row, Rule, Subject, grouped, repeated};
 pub use registry::{DOCKER_AUTH_CONFIG, HUB_KEY, Registry};
-pub use request::{BucketOption, Identity, Named, Objects, Queue, Receive, Redirect, Request, Stream, holds, shared};
+pub use request::{BucketOption, Identity, Named, Objects, Queue, Receive, Redirect, Request, Stream, shared};
 pub use role::{Fill, Role, builder};
 pub use secret::{Generated, Secret};
 pub use session::{AttachMethod, FIXTURE, FixtureInstance, FixtureParams, FixtureResult, HoldParams, Label, ReleaseParams, ServeMethod};
 pub use slots::{Bucket, Capacity, Network, Zone};
 pub use tagged::{Strict, Tagged, Text, read};
-pub use vendors::{backblaze, cloudflare, credential, digitalocean, doppler, serves, tailscale};
+pub use vendors::{HostedForm, backblaze, cloudflare, digitalocean, doppler, hosted, tailscale};

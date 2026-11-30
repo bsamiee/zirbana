@@ -12,8 +12,6 @@ pub(crate) const PIN: &str = "ghcr.io/chrislusf/seaweedfs:4.55@sha256:7ca46aeae2
 
 pub(crate) const PORT: NonZero<u16> = NonZero::new(8333).unwrap();
 
-pub(crate) const SECRETS: &[Generated] = &[Generated::AccessKeyId, Generated::SecretAccessKey, Generated::KeyEncryptionKey];
-
 pub(crate) const VOLUME: &str = "/data";
 
 pub const REGION: &str = "us-east-1";

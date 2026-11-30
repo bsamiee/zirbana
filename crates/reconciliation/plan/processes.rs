@@ -27,7 +27,7 @@ pub struct Run {
 pub(crate) fn processes(environment: &Environment, here: &[&App]) -> (Vec<Run>, Vec<Refusal>) {
     let rows = here.iter().flat_map(|app| {
         let declared = zirbana_document::processes(app);
-        declared.map(|(process, stated)| (ProcessReference { app: app.id.clone(), process: process.clone() }, stated))
+        declared.map(|(process, stated)| (ProcessReference { app: app.id.clone(), process: process.into_owned() }, stated))
     });
     let within = Subject::from(&environment.id);
     split(rows.map(|(reference, Process { entry, port, memory, cpus, gpus, once, keep: Steady { ready, stop } })| {

@@ -299,13 +299,12 @@ const fn tagged(reference: &str) -> [u16; 3] {
     while let [byte, after @ ..] = rest
         && *byte != b'@'
     {
-        let digit = (*byte).wrapping_sub(b'0') as u16;
         (version, part) = match (*byte, part, version) {
             (b':', _, _) => ([0; 3], Some(0)),
             (b'v', Some(0), [0, 0, 0]) => (version, Some(0)),
-            (b'0'..=b'9', Some(0), [major, minor, patch]) => ([major * 10 + digit, minor, patch], part),
-            (b'0'..=b'9', Some(1), [major, minor, patch]) => ([major, minor * 10 + digit, patch], part),
-            (b'0'..=b'9', Some(2), [major, minor, patch]) => ([major, minor, patch * 10 + digit], part),
+            (digit @ b'0'..=b'9', Some(0), [major, minor, patch]) => ([major * 10 + (digit - b'0') as u16, minor, patch], part),
+            (digit @ b'0'..=b'9', Some(1), [major, minor, patch]) => ([major, minor * 10 + (digit - b'0') as u16, patch], part),
+            (digit @ b'0'..=b'9', Some(2), [major, minor, patch]) => ([major, minor, patch * 10 + (digit - b'0') as u16], part),
             (b'.', Some(0), _) => (version, Some(1)),
             (b'.', Some(1), _) => (version, Some(2)),
             (b'/', _, _) => ([0; 3], None),
@@ -331,10 +330,11 @@ pub const fn form(category: Category, member: Member) -> Option<MachineForm> {
     use Category::{Cache, Identity, KeyValue, Mail, ObjectStorage, Queue, RelationalDatabase, ReverseProxy, Stream};
     use Member::{Postgres, Rustfs, Seaweedfs, Traefik, Valkey, Zitadel};
     match (category, member) {
-        (RelationalDatabase, Postgres) => Some(MachineForm { secrets: postgres::SECRETS, volume: Some(postgres::VOLUME), built: postgres::services }),
-        (Cache, Valkey) => Some(MachineForm { secrets: valkey::SECRETS, volume: Some(valkey::VOLUME), built: valkey::cache }),
-        (KeyValue, Valkey) => Some(MachineForm { secrets: valkey::SECRETS, volume: Some(valkey::VOLUME), built: valkey::key_value }),
-        (ObjectStorage, Seaweedfs) => Some(MachineForm { secrets: seaweedfs::SECRETS, volume: Some(seaweedfs::VOLUME), built: seaweedfs::services }),
+        (RelationalDatabase, Postgres) => Some(MachineForm { secrets: &[Generated::Password], volume: Some(postgres::VOLUME), built: postgres::services }),
+        (Cache, Valkey) => Some(MachineForm { secrets: &[Generated::Password], volume: Some(valkey::VOLUME), built: valkey::cache }),
+        (KeyValue, Valkey) => Some(MachineForm { secrets: &[Generated::Password], volume: Some(valkey::VOLUME), built: valkey::key_value }),
+        (ObjectStorage, Seaweedfs) =>
+            Some(MachineForm { secrets: &[Generated::AccessKeyId, Generated::SecretAccessKey, Generated::KeyEncryptionKey], volume: Some(seaweedfs::VOLUME), built: seaweedfs::services }),
         (ReverseProxy, Traefik) => Some(MachineForm { secrets: &[], volume: None, built: traefik::services }),
         (RelationalDatabase | ObjectStorage | Cache | KeyValue | Queue | Stream | Identity | Mail | ReverseProxy, Postgres | Valkey | Seaweedfs | Rustfs | Traefik | Zitadel) => None,
     }
