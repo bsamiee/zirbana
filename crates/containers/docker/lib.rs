@@ -1,4 +1,4 @@
-#![feature(default_field_values, iter_next_chunk)]
+#![feature(default_field_values, deref_patterns, iter_next_chunk)]
 use core::fmt;
 use core::net::AddrParseError;
 use core::num::{NonZero, ParseIntError};
@@ -99,6 +99,10 @@ pub enum DockerError {
     Allocated { port: NonZero<u16>, source: Error },
     #[error("Docker answered of `{subject}` with no value its API requires")]
     Unanswered { subject: String },
+    #[error("Docker's archive of `{path}` in `{container}` holds no file")]
+    Unarchived { container: String, path: String },
+    #[error("Docker's start time of `{container}` is no timestamp")]
+    Started { container: String, source: jiff::Error },
     #[error("Docker published a port of `{container}` that is no number")]
     Ported { container: String, source: ParseIntError },
     #[error("user id {uid} of this process names no user of `/etc/passwd`")]
@@ -209,6 +213,8 @@ impl From<&DockerError> for ExitCode {
             | DockerError::Unpacked { url: _, member: _ } => Self::Unavailable,
             DockerError::Allocated { port: _, source: _ } => Self::TempFail,
             DockerError::Unanswered { subject: _ }
+            | DockerError::Unarchived { container: _, path: _ }
+            | DockerError::Started { container: _, source: _ }
             | DockerError::Ported { container: _, source: _ }
             | DockerError::Headerless { call: _, header: _ }
             | DockerError::Listed(_)
@@ -295,5 +301,5 @@ pub use endpoint::{Daemon, Docker, Gateway, HOST_NAME, Reach, Store, allocated, 
 pub use file::{archived, read, written};
 pub use guest::{Guest, LISTED, agent, carried, file, guest, observe_guest, prepared, running, steps};
 pub use probe::{DIGEST, PIN, gated, ready};
-pub use project::{HELPER, Label, Project, config_hash, containers, labelled, labels, name, network, project, unit};
+pub use project::{HELPER, Label, Project, belongs, config_hash, containers, labelled, labels, name, network, project, unit};
 pub use sweep::{Sweep, SweepObservation, cleared, expiring_labels, observe_expiry, removed, renewing, swept};

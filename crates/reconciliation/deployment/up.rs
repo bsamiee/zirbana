@@ -165,7 +165,7 @@ pub(crate) async fn started(document: &Document, host: &Host, containers: &[Cont
             Ok::<_, DeploymentError>((Formed { instance, image: image.selector(), category, member, services, ports: &stored.ports }, image))
         });
         let (formed, members): (Vec<_>, Vec<_>) = formed.collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
-        let fronts = zirbana_docker::fronts(&formed);
+        let fronts = zirbana_docker::fronts(&formed)?;
         let fronting = fronts.iter().map(|(name, port)| Front { name, port: *port }).collect::<Vec<_>>();
         let (flags, upload) = zirbana_shares::traefik::fronted(&fronting)?;
         let machines = zirbana_docker::parts(&project, formed, containers, &daemon, &flags, &upload)?;

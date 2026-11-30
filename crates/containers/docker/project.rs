@@ -92,3 +92,10 @@ pub fn labelled<S>(labels: Option<&HashMap<String, String, S>>, key: Label) -> O
 where S: BuildHasher {
     labels?.get(key.to_string().as_str()).map(String::as_str)
 }
+
+#[must_use]
+pub fn belongs<S>(held: Option<&HashMap<String, String, S>>, project: &Project) -> bool
+where S: BuildHasher {
+    let key = Label::Project.to_string();
+    held.and_then(|stated| stated.get(&key)) == labels(project).get(&key)
+}

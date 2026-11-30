@@ -32,7 +32,7 @@ pub async fn read(docker: &Docker, container: &str, path: &str) -> Result<Option
     let options = DownloadFromContainerOptions { path: path.to_owned() };
     let Some(archive) = gone(docker.download_from_container(container, Some(options)).map_ok(|chunk| chunk.to_vec()).try_concat().await)? else { return Ok(None) };
     let mut archive = tar::Archive::new(archive.as_slice());
-    let mut entry = archive.entries()?.next().ok_or_else(|| DockerError::Unanswered { subject: format!("{container}:{path}") })??;
+    let mut entry = archive.entries()?.next().ok_or_else(|| DockerError::Unarchived { container: container.to_owned(), path: path.to_owned() })??;
     let mut bytes = Vec::new();
     entry.read_to_end(&mut bytes)?;
     Ok(Some(bytes))
@@ -47,8 +47,8 @@ pub async fn written(docker: &Docker, container: &str, path: &str, (uid, gid): (
         let line = || format!("{command:?}");
         match docker.inspect_exec(&id).await?.exit_code {
             Some(0) => Ok(()),
-            Some(status) => Err(DockerError::Exited { at: At::Container(container.to_owned()), command: line(), status, said: String::from_utf8_lossy(&said).into_owned() }),
-            None => Err(DockerError::Unanswered { subject: line() }),
+            Some(status) => Err(DockerError::Exited { at: At::Container(container.to_owned()), command: line(), status, said: String::from_utf8_lossy_owned(said) }),
+            None => Err(DockerError::Unanswered { subject: id }),
         }
     }
     let staged = format!("{path}.staged");

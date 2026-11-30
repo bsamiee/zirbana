@@ -106,10 +106,11 @@ pub fn wanted(
     created(project, container, ContainerCreateBody::default(), gateway, image, deadline, &nev![network(project).name])
 }
 
-#[must_use]
-pub fn fronts(formed: &[Formed<'_>]) -> Vec<(Name, NonZero<u16>)> {
+pub fn fronts(formed: &[Formed<'_>]) -> Result<Vec<(Name, NonZero<u16>)>, DockerError> {
     let proxied = formed.iter().filter(|held| !matches!(held.category, Category::ReverseProxy) && matches!(interface(held.category).routing, Routing::Proxied));
-    proxied.flat_map(|held| held.services.iter().filter_map(|unit| suffixed(&held.instance, unit.name).ok().map(|alias| (alias, unit.port)))).collect()
+    let named = proxied.flat_map(|held| held.services.iter().map(|unit| suffixed(&held.instance, unit.name).map(|alias| (alias, unit.port))));
+    let (named, refused): (Vec<_>, Vec<_>) = named.partition_result();
+    NEVec::try_from_vec(refused).map_or(Ok(named), |refused| Err(DockerError::Refused(refused)))
 }
 
 pub fn parts(project: &Project, formed: Vec<Formed<'_>>, containers: &[Container<Keep>], daemon: &Daemon, flags: &[String], fronted: &Upload) -> Result<Vec<NEVec<Wanted>>, NEVec<DockerError>> {

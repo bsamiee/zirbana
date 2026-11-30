@@ -13,7 +13,7 @@ use secrecy::ExposeSecret as _;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use sqlx::{Connection as _, PgConnection, PgPool};
 use zirbana_deployment::{DriverError, applied, apply_shares, plan_shares};
-use zirbana_docker::{Docker, DockerError, Formed, Label, Project, ProjectObservation, changed, fronts, labelled, network, observe_daemon, observe_project, parts, project, published, reached};
+use zirbana_docker::{Docker, DockerError, Formed, Project, ProjectObservation, belongs, changed, fronts, network, observe_daemon, observe_project, parts, project, published, reached};
 use zirbana_document::{Category, Member, Name, Os, Refusal, ServiceMode, form};
 use zirbana_image::{Image, ImageError, acquire, select_acquisitions};
 use zirbana_plan::{Front, Instance, Resources, Share, ShareKind, resolved, spelled};
@@ -82,9 +82,9 @@ async fn cleared(docker: &Docker, backend: &Name) -> Result<(), Unstarted> {
     for name in named {
         gone(docker.remove_container(name.trim_start_matches('/'), forced()).await)?;
     }
-    let owned = project.to_string();
+    let owned = project.clone();
     let project = network(&project).name;
-    for name in networks.iter().filter(|bridge| labelled(bridge.labels.as_ref(), Label::Project) == Some(owned.as_str())).filter_map(|bridge| bridge.name.as_deref()) {
+    for name in networks.iter().filter(|bridge| belongs(bridge.labels.as_ref(), &owned)).filter_map(|bridge| bridge.name.as_deref()) {
         gone(docker.remove_network(name).await)?;
     }
     for volume in volumes.iter().filter(|volume| volume.name.strip_prefix(project.as_str()).is_some_and(|rest| rest.starts_with('.'))) {
@@ -152,7 +152,7 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
         let daemon = observe_daemon(&docker).await?;
         let pinned = Image::resolve(member, &daemon)?;
         let formed = vec![Formed { instance: instance.clone(), image: pinned.selector(), category, member, services: formed, ports: &kept.ports }];
-        let fronting = fronts(&formed);
+        let fronting = fronts(&formed)?;
         let (flags, upload) = fronted(&fronting.iter().map(|(name, port)| Front { name, port: *port }).collect::<Vec<_>>())?;
         let part = parts(&project, formed, &[], &daemon, &flags, &upload)?.into_iter().next().ok_or_else(|| io::Error::other("`parts` gave no machine of the one part"))?;
         let steps = zirbana_docker::planned(&project, &[], slice::from_ref(&part), &seen)?;

@@ -21,7 +21,7 @@ use tokio::net::TcpStream;
 use tokio::time::{self, Instant};
 use zirbana_deployment::{DriverError, applied};
 use zirbana_docker::{
-    Change, Docker, DockerError, Formed, Label, ProjectObservation, Steps, Wanted, changed, fronts, labelled, network, observe_daemon, observe_project, parts, planned, project, published, reached,
+    Change, Docker, DockerError, Formed, ProjectObservation, Steps, Wanted, belongs, changed, fronts, network, observe_daemon, observe_project, parts, planned, project, published, reached,
 };
 use zirbana_document::{Category, Generated, Member, Name, ServiceMode, form};
 use zirbana_image::{Image, ImageError, acquire, select_acquisitions};
@@ -112,7 +112,7 @@ async fn twice<T>(case: &Case<'_>, reach: impl AsyncFn(&Case<'_>, &Record, &NEVe
         let daemon = observe_daemon(docker).await?;
         let pinned = Image::resolve(member, &daemon)?;
         let formed = vec![Formed { instance: instance.clone(), image: pinned.selector(), category, member, services: formed, ports: &kept.ports }];
-        let fronting = fronts(&formed);
+        let fronting = fronts(&formed)?;
         let (flags, upload) = fronted(&fronting.iter().map(|(name, port)| Front { name, port: *port }).collect::<Vec<_>>())?;
         let part = parts(&project, formed, &[], &daemon, &flags, &upload)?.into_iter().next().ok_or_else(|| io::Error::other("`parts` gave no machine of the one part"))?;
         let steps = planned(&project, &[], slice::from_ref(&part), &seen)?;
@@ -165,9 +165,9 @@ async fn twice<T>(case: &Case<'_>, reach: impl AsyncFn(&Case<'_>, &Record, &NEVe
         for name in named {
             gone(docker.remove_container(name.trim_start_matches('/'), forced()).await)?;
         }
-        let owned = project.to_string();
+        let owned = project.clone();
         let project = network(&project).name;
-        for name in networks.iter().filter(|bridge| labelled(bridge.labels.as_ref(), Label::Project) == Some(owned.as_str())).filter_map(|bridge| bridge.name.as_deref()) {
+        for name in networks.iter().filter(|bridge| belongs(bridge.labels.as_ref(), &owned)).filter_map(|bridge| bridge.name.as_deref()) {
             gone(docker.remove_network(name).await)?;
         }
         for volume in volumes.iter().filter(|volume| volume.name.strip_prefix(project.as_str()).is_some_and(|rest| rest.starts_with('.'))) {

@@ -63,6 +63,68 @@ pub(crate) fn checked(test: impl IntoIterator<Item = String>, period: Duration) 
 }
 
 pub async fn ready(docker: &Docker, wanted: &Wanted) -> Result<(), NEVec<DockerError>> {
+    async fn helped(docker: &Docker, wanted: &Wanted, words: &NEVec<String>, deadline: Instant) -> Result<Checked, NEVec<DockerError>> {
+        let probed = async |id: &str| -> Result<ControlFlow<Checked>, DockerError> {
+            match docker.start_container(id, None).await {
+                Err(Error::DockerResponseServerError { status_code: 409, message: _ }) => return Ok(ControlFlow::Continue(())),
+                started => started?,
+            }
+            let checks = awaited(docker, id, deadline, healthy);
+            let mut stops = docker.wait_container(&wanted.name, None);
+            match future::select(pin!(checks), stops.try_next()).await {
+                Either::Left((checked, _)) => Ok(ControlFlow::Break(match checked? {
+                    Checked::Ended(last) | Checked::Late(last) => Checked::Late(last),
+                    Checked::Passed => Checked::Passed,
+                })),
+                Either::Right((Ok(Some(_)) | Err(Error::DockerContainerWaitError { error: _, code: _ } | Error::DockerResponseServerError { status_code: 404, message: _ }), _)) =>
+                    Ok(ControlFlow::Continue(())),
+                Either::Right((Ok(None), _)) => Err(DockerError::Unanswered { subject: wanted.name.clone() }),
+                Either::Right((Err(error), _)) => Err(error.into()),
+            }
+        };
+        loop {
+            match awaited(docker, &wanted.name, deadline, |state| state.running == Some(true) && state.restarting != Some(true)).await? {
+                Checked::Passed => (),
+                Checked::Ended(_) | Checked::Late(_) => break Ok(Checked::Ended(None)),
+            }
+            let body = helper(&wanted.name, words, deadline.saturating_duration_since(Instant::now()));
+            let ContainerCreateResponse { id, warnings } = docker.create_container(None, body).await.map_err(DockerError::from)?;
+            warned(&id, warnings);
+            let flow = Validated::from(probed(&id).await).map2(Validated::from(discarded(docker, &id).await), |ran, ()| ran).ok()?;
+            if let ControlFlow::Break(checked) = flow {
+                break Ok(checked);
+            }
+        }
+    }
+    async fn forwarded(docker: &Docker, container: &str) -> Result<(), DockerError> {
+        async fn answered(published: &[(String, u16)]) -> Result<bool, DockerError> {
+            let reached = future::join_all(published.iter().map(|(address, port)| TcpStream::connect((address.as_str(), *port)))).await;
+            reached.into_iter().try_fold(true, |all, reached| match reached {
+                Ok(_) => Ok(all),
+                Err(refused) if refused.kind() == io::ErrorKind::ConnectionRefused => Ok(false),
+                Err(source) => Err(DockerError::Io(source)),
+            })
+        }
+        let Reach::Guest { socket: _, lima, limactl } = docker.reach() else { return Ok(()) };
+        let held = inspect_container(docker, container).await?.and_then(|held| held.network_settings?.ports).unwrap_or_default();
+        let bindings = held.into_values().flatten().flatten().filter_map(|binding| Some((binding.host_ip?, binding.host_port?)));
+        let ported = |(address, port): (String, String)| port.parse::<u16>().map(|port| (address, port)).map_err(|source| DockerError::Ported { container: container.to_owned(), source });
+        let published = bindings.map(ported).collect::<Result<Vec<_>, _>>()?;
+        if published.is_empty() {
+            return Ok(());
+        }
+        let mut command = Command::new(&**limactl);
+        command.env("LIMA_HOME", &**lima).args(["watch", "--json", GUEST]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+        let line = format!("{:?}", command.as_std());
+        let mut watch = command.spawn().map_err(|source| DockerError::Unrun { command: line.clone(), source })?;
+        let mut events = BufReader::new(watch.stdout.take().ok_or_else(|| DockerError::Unanswered { subject: container.to_owned() })?).lines();
+        while !answered(&published).await? {
+            if events.next_line().await?.is_none() {
+                return Err(DockerError::ended(line, watch.wait().await?, &[]));
+            }
+        }
+        Ok(())
+    }
     let Some(Gate { within, probe }) = &wanted.gate else { return Ok(()) };
     let deadline = Instant::now() + Duration::from(*within);
     let unready = |reason: Unready| DockerError::Unready { name: wanted.name.clone(), reason };
@@ -97,7 +159,7 @@ async fn awaited(docker: &Docker, container: &str, deadline: Instant, passed: fn
     };
     let first = current().await?;
     let recorded = first.as_ref().and_then(|held| held.started_at.as_deref());
-    let started = recorded.map(str::parse::<Timestamp>).transpose().map_err(|jiff::Error { .. }| unanswered())?;
+    let started = recorded.map(str::parse::<Timestamp>).transpose().map_err(|source| DockerError::Started { container: container.to_owned(), source })?;
     let since = started.map(|at| format!("{}.{:09}", at.as_second(), at.subsec_nanosecond()));
     let events = ["start", "die", "health_status"].map(str::to_owned).to_vec();
     let filters = Some(HashMap::from([("container".to_owned(), vec![container.to_owned()]), ("event".to_owned(), events)]));
@@ -107,68 +169,4 @@ async fn awaited(docker: &Docker, container: &str, deadline: Instant, passed: fn
         Ok(decided) => decided?.ok_or_else(unanswered),
         Err(Elapsed { .. }) => Ok(Checked::Late(last(current().await?))),
     }
-}
-
-async fn helped(docker: &Docker, wanted: &Wanted, words: &NEVec<String>, deadline: Instant) -> Result<Checked, NEVec<DockerError>> {
-    let probed = async |id: &str| -> Result<ControlFlow<Checked>, DockerError> {
-        match docker.start_container(id, None).await {
-            Err(Error::DockerResponseServerError { status_code: 409, message: _ }) => return Ok(ControlFlow::Continue(())),
-            started => started?,
-        }
-        let checks = awaited(docker, id, deadline, healthy);
-        let mut stops = docker.wait_container(&wanted.name, None);
-        match future::select(pin!(checks), stops.try_next()).await {
-            Either::Left((checked, _)) => Ok(ControlFlow::Break(match checked? {
-                Checked::Ended(last) | Checked::Late(last) => Checked::Late(last),
-                Checked::Passed => Checked::Passed,
-            })),
-            Either::Right((Ok(Some(_)) | Err(Error::DockerContainerWaitError { error: _, code: _ } | Error::DockerResponseServerError { status_code: 404, message: _ }), _)) =>
-                Ok(ControlFlow::Continue(())),
-            Either::Right((Ok(None), _)) => Err(DockerError::Unanswered { subject: wanted.name.clone() }),
-            Either::Right((Err(error), _)) => Err(error.into()),
-        }
-    };
-    loop {
-        match awaited(docker, &wanted.name, deadline, |state| state.running == Some(true) && state.restarting != Some(true)).await? {
-            Checked::Passed => (),
-            Checked::Ended(_) | Checked::Late(_) => break Ok(Checked::Ended(None)),
-        }
-        let body = helper(&wanted.name, words, deadline.saturating_duration_since(Instant::now()));
-        let ContainerCreateResponse { id, warnings } = docker.create_container(None, body).await.map_err(DockerError::from)?;
-        warned(&id, warnings);
-        let flow = Validated::from(probed(&id).await).map2(Validated::from(discarded(docker, &id).await), |ran, ()| ran).ok()?;
-        if let ControlFlow::Break(checked) = flow {
-            break Ok(checked);
-        }
-    }
-}
-
-async fn forwarded(docker: &Docker, container: &str) -> Result<(), DockerError> {
-    async fn answered(published: &[(String, u16)]) -> Result<bool, DockerError> {
-        let reached = future::join_all(published.iter().map(|(address, port)| TcpStream::connect((address.as_str(), *port)))).await;
-        reached.into_iter().try_fold(true, |all, reached| match reached {
-            Ok(_) => Ok(all),
-            Err(refused) if refused.kind() == io::ErrorKind::ConnectionRefused => Ok(false),
-            Err(source) => Err(DockerError::Io(source)),
-        })
-    }
-    let Reach::Guest { socket: _, lima, limactl } = docker.reach() else { return Ok(()) };
-    let held = inspect_container(docker, container).await?.and_then(|held| held.network_settings?.ports).unwrap_or_default();
-    let bindings = held.into_values().flatten().flatten().filter_map(|binding| Some((binding.host_ip?, binding.host_port?)));
-    let ported = |(address, port): (String, String)| port.parse::<u16>().map(|port| (address, port)).map_err(|source| DockerError::Ported { container: container.to_owned(), source });
-    let published = bindings.map(ported).collect::<Result<Vec<_>, _>>()?;
-    if published.is_empty() {
-        return Ok(());
-    }
-    let mut command = Command::new(&**limactl);
-    command.env("LIMA_HOME", &**lima).args(["watch", "--json", GUEST]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
-    let line = format!("{:?}", command.as_std());
-    let mut watch = command.spawn().map_err(|source| DockerError::Unrun { command: line.clone(), source })?;
-    let mut events = BufReader::new(watch.stdout.take().ok_or_else(|| DockerError::Unanswered { subject: line.clone() })?).lines();
-    while !answered(&published).await? {
-        if events.next_line().await?.is_none() {
-            return Err(DockerError::ended(line, watch.wait().await?, &[]));
-        }
-    }
-    Ok(())
 }

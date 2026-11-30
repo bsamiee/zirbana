@@ -73,7 +73,7 @@ fn formed<'record>(instance: &str, category: Category, member: Member, units: NE
 }
 
 fn assembled(project: &Project, formed: Vec<Formed<'_>>, containers: &[Container<Keep>]) -> Result<Result<Vec<NEVec<Wanted>>, NEVec<DockerError>>, Failure> {
-    let fronts = fronts(&formed);
+    let fronts = fronts(&formed)?;
     let fronting = fronts.iter().map(|(name, port)| Front { name, port: *port }).collect::<Vec<_>>();
     let (flags, upload) = fronted(&fronting)?;
     Ok(parts(project, formed, containers, &daemon()?, &flags, &upload))

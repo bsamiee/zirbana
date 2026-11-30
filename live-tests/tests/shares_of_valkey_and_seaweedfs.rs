@@ -28,7 +28,7 @@ use redis::{ConnectionAddr, ErrorKind, IntoConnectionInfo as _, RedisConnectionI
 use secrecy::ExposeSecret as _;
 use tokio::process::Command;
 use zirbana_deployment::{DriverError, applied, apply_shares, plan_shares};
-use zirbana_docker::{Docker, DockerError, Formed, Label, ProjectObservation, changed, fronts, labelled, local, network, observe_daemon, observe_project, parts, project, published, ready};
+use zirbana_docker::{Docker, DockerError, Formed, ProjectObservation, belongs, changed, fronts, local, network, observe_daemon, observe_project, parts, project, published, ready};
 use zirbana_document::seaweedfs::REGION;
 use zirbana_document::{Category, Generated, Member, Name, Owner, Refusal, Routing, ServiceMode, form, interface};
 use zirbana_image::{Image, ImageError, acquire, select_acquisitions};
@@ -105,9 +105,9 @@ async fn cleared(docker: &Docker, backend: &Name, volumes_too: bool) -> Result<(
         gone(docker.remove_container(name.trim_start_matches('/'), forced()).await)?;
     }
     if volumes_too {
-        let owned = project.to_string();
+        let owned = project.clone();
         let project = network(&project).name;
-        for name in networks.iter().filter(|bridge| labelled(bridge.labels.as_ref(), Label::Project) == Some(owned.as_str())).filter_map(|bridge| bridge.name.as_deref()) {
+        for name in networks.iter().filter(|bridge| belongs(bridge.labels.as_ref(), &owned)).filter_map(|bridge| bridge.name.as_deref()) {
             gone(docker.remove_network(name).await)?;
         }
         for volume in volumes.iter().filter(|volume| volume.name.strip_prefix(project.as_str()).is_some_and(|rest| rest.starts_with('.'))) {
@@ -162,7 +162,7 @@ impl Case<'_> {
             Ok::<_, io::Error>(Formed { instance: name.clone(), image: pin.selector(), category: *kind, member: *held, services, ports: &kept.ports })
         });
         let formed = formed.collect::<Result<Vec<_>, _>>()?;
-        let routed = fronts(&formed);
+        let routed = fronts(&formed)?;
         let (flags, upload) = fronted(&routed.iter().map(|(name, port)| Front { name, port: *port }).collect::<Vec<_>>())?;
         let machines = parts(&project, formed, &[], &daemon, &flags, &upload)?;
         let gated = machines.iter().flatten().find(|wanted| wanted.name == self.container()).cloned().ok_or_else(|| io::Error::other("the parts hold no container of the instance"))?;

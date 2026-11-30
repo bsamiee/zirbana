@@ -17,9 +17,7 @@ use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use sqlx::{Connection as _, PgConnection};
 use tokio::process::Command;
 use zirbana_deployment::{DriverError, applied, apply_shares, plan_shares};
-use zirbana_docker::{
-    Docker, DockerError, Formed, Label, Project, ProjectObservation, changed, fronts, labelled, network, observe_daemon, observe_project, parts, planned, project, published, reached,
-};
+use zirbana_docker::{Docker, DockerError, Formed, Project, ProjectObservation, belongs, changed, fronts, network, observe_daemon, observe_project, parts, planned, project, published, reached};
 use zirbana_document::postgres::{EngineRole, Extension, engine_role};
 use zirbana_document::{Category, Generated, Member, Name, Owner, Refusal, ServiceMode, form};
 use zirbana_image::{Image, ImageError, acquire, select_acquisitions};
@@ -86,9 +84,9 @@ async fn cleared(docker: &Docker, backend: &Name) -> Result<(), Unstarted> {
     for name in named {
         gone(docker.remove_container(name.trim_start_matches('/'), forced()).await)?;
     }
-    let owned = project.to_string();
+    let owned = project.clone();
     let project = network(&project).name;
-    for name in networks.iter().filter(|bridge| labelled(bridge.labels.as_ref(), Label::Project) == Some(owned.as_str())).filter_map(|bridge| bridge.name.as_deref()) {
+    for name in networks.iter().filter(|bridge| belongs(bridge.labels.as_ref(), &owned)).filter_map(|bridge| bridge.name.as_deref()) {
         gone(docker.remove_network(name).await)?;
     }
     for volume in volumes.iter().filter(|volume| volume.name.strip_prefix(project.as_str()).is_some_and(|rest| rest.starts_with('.'))) {
@@ -196,7 +194,7 @@ async fn begun(backend: &str, asks: &[(&'static str, CredentialKind)]) -> Result
     let daemon = observe_daemon(&docker).await?;
     let pinned = Image::resolve(member, &daemon)?;
     let formed = vec![Formed { instance: instance.clone(), image: pinned.selector(), category, member, services: formed, ports: &kept.ports }];
-    let fronting = fronts(&formed);
+    let fronting = fronts(&formed)?;
     let (flags, upload) = fronted(&fronting.iter().map(|(name, port)| Front { name, port: *port }).collect::<Vec<_>>())?;
     let part = parts(&project, formed, &[], &daemon, &flags, &upload)?.into_iter().next().ok_or_else(|| io::Error::other("`parts` gave no machine of the one part"))?;
     let steps = planned(&project, &[], slice::from_ref(&part), &seen)?;
@@ -338,9 +336,9 @@ async fn database_shares_hold_their_grants_and_a_second_plan_takes_nothing() -> 
     );
     let moved = (alone != temp).then_some(());
     let retired_steps = [Step::Retire { role: "portfolio_db".to_owned() }, Step::Retire { role: "portfolio_db_owner".to_owned() }, limit("shop_db", rest - 2)];
-    let retired_steps = retired_steps.into_iter().chain(moved.map(|()| bounded("shop_db", alone))).collect::<Vec<_>>();
+    let retired_steps = iter::chain(retired_steps, moved.map(|()| bounded("shop_db", alone))).collect::<Vec<_>>();
     let enabled = [Step::EnableLogin { role: "portfolio_db".to_owned() }, Step::EnableLogin { role: "portfolio_db_owner".to_owned() }, limit("shop_db", each)];
-    let enabled = enabled.into_iter().chain(moved.map(|()| bounded("shop_db", temp))).collect::<Vec<_>>();
+    let enabled = iter::chain(enabled, moved.map(|()| bounded("shop_db", temp))).collect::<Vec<_>>();
     assert_eq!(
         (retire, retired, kept, back, returned),
         (retired_steps, Some("08P01".to_owned()), 1, enabled, None),

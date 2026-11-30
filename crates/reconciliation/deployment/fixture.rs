@@ -123,7 +123,7 @@ pub async fn start_fixture(
             let stored = record.instances.get(&instance).ok_or_else(unrecorded)?;
             let formed = machined.services(&instance, ServiceMode::Fixture, &stored.secrets).map_err(undrawn)?;
             let held = vec![Formed { instance: instance.clone(), image: pinned.selector(), category, member, services: formed, ports: &stored.ports }];
-            let fronts = zirbana_docker::fronts(&held);
+            let fronts = zirbana_docker::fronts(&held)?;
             let fronting = fronts.iter().map(|(name, port)| Front { name, port: *port }).collect::<Vec<_>>();
             let (flags, upload) = zirbana_shares::traefik::fronted(&fronting)?;
             let staged = parts(&project, held, &[], &daemon, &flags, &upload)?;

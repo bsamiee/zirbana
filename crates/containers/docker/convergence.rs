@@ -20,7 +20,7 @@ use crate::container::{Wanted, updated};
 use crate::endpoint::Docker;
 use crate::file::archived;
 use crate::probe::ready;
-use crate::project::{Label, Project, labelled, network};
+use crate::project::{Label, Project, belongs, labelled, network};
 use crate::{DockerError, Held, Holder};
 
 // --- [MODELS] --------------------------------------------------------------------------
@@ -70,7 +70,7 @@ pub fn planned(project: &Project, wanted: &[Wanted], parts: &[NEVec<Wanted>], ob
         known.get(joined).cloned().unwrap_or_else(|| NetworkCreateRequest { name: joined.to_owned(), driver: Some("bridge".to_owned()), labels: Some(labels), ..NetworkCreateRequest::default() })
     };
     let requests = joining.iter().map(|(joined, rows)| ((*joined).to_owned(), network_of(joined, rows))).collect::<BTreeMap<_, _>>();
-    let foreign = |labels: Option<&HashMap<String, String>>| labelled(labels, Label::Project) != Some(spelled.as_str());
+    let foreign = |labels: Option<&HashMap<String, String>>| !belongs(labels, project);
     let short = |id: Option<&String>| id.map(|held| held.get(..12).unwrap_or(held).to_owned());
     let mounted = staged.iter().flat_map(|(_, row)| row.body.host_config.iter().flat_map(|host| host.mounts.iter().flatten()).map(move |mount| (mount, *row)));
     let mounted = mounted.filter(|(mount, _)| mount.typ == Some(MountType::VOLUME)).filter_map(|(mount, row)| Some((mount.source.as_deref()?, labelled(row.body.labels.as_ref(), Label::Name)?)));
