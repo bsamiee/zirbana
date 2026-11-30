@@ -177,10 +177,6 @@ fn local_process_takes_opentelemetrys_own_variables_and_its_bases_own(#[case] so
     let common = [
         ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"),
         ("OTEL_LOGS_EXPORTER", "none"),
-        ("OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT", "32768"),
-        ("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", "64"),
-        ("OTEL_SPAN_EVENT_COUNT_LIMIT", "16"),
-        ("OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT", "16"),
         ("OTEL_SERVICE_NAME", "portfolio"),
         ("OTEL_RESOURCE_ATTRIBUTES", "service.namespace=studio,deployment.environment.name=local,service.instance.id=portfolio.4242"),
     ];

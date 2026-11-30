@@ -3,6 +3,7 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::os::unix::process::CommandExt as _;
 
+use futures::future::OptionFuture;
 use futures::{StreamExt as _, stream};
 use itertools::Itertools as _;
 use jiff::Timestamp;
@@ -19,10 +20,10 @@ use zirbana_supervisor::{Change, Endpoint, Status, SupervisorError, changes, con
 use zirbana_vendors::doppler::{Secrets, download_secrets};
 
 use crate::apply::carried_guest;
-use crate::host::{Host, Run, locked, printed, processors};
+use crate::host::{Host, Run, locked, printed, processors, store};
 use crate::housekeeping::tended;
 use crate::report::{Local, Plan};
-use crate::{DeploymentError, Operation, Printed, Unbucketed};
+use crate::{DeploymentError, Operation, Printed};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -47,14 +48,19 @@ pub(crate) async fn local(document: &Document, host: &Host, bound: NonZero<usize
     let Resources { containers, daemons: stated, instances: _ } = resolved(document, SYSTEM).map_err(refused)?;
     let found = zirbana_supervisor::found(Endpoint::Here(SYSTEM), SYSTEM.default_path(), &stated, bound).await?;
     let supervised = located(stated, &found, &Subject::Local).map_err(refused)?;
-    let install = install(home, &supervised).await?;
-    let applying = matches!(mode, Mode::Apply);
-    if applying {
-        tended(home, bound).await;
-    }
-    let guarding = applying && matches!(SYSTEM, Os::Macos);
-    let lock = if guarding { Some(locked(kept(EngineHome::User(home), Own::GuestLock), fs_err::File::lock).await?) } else { None };
-    let guest = needed(document, host, !containers.is_empty()).await?;
+    let needs = !containers.is_empty();
+    let (install, lock, guest) = match mode {
+        Mode::Plan => {
+            let (install, guest) = tokio::join!(install(home, &supervised), needed(document, host, needs));
+            (install?, None, guest?)
+        }
+        Mode::Apply => {
+            let install = install(home, &supervised).await?;
+            tended(home, bound).await;
+            let lock = OptionFuture::from(matches!(SYSTEM, Os::Macos).then(|| locked(kept(EngineHome::User(home), Own::GuestLock), fs_err::File::lock))).await.transpose()?;
+            (install, lock, needed(document, host, needs).await?)
+        }
+    };
     let restarting = matches!(guest, Some(Guest::Made { running: true, edits: Some(_) }));
     let held = if restarting { docker(host).await? } else { None };
     let restarted = match &held {
@@ -62,13 +68,15 @@ pub(crate) async fn local(document: &Document, host: &Host, bound: NonZero<usize
         None => Vec::new(),
     };
     let opening = Local { guest, restarted, install, acquisitions: Vec::new(), containers: None, daemons: Vec::new() };
-    if applying {
+    if matches!(mode, Mode::Apply) {
         printed(Printed::Plan, opening.to_string().as_bytes())?;
         carried_guest(document, host, opening.guest.as_ref()).await?;
     }
     drop(lock);
     let reach = match (SYSTEM, mode, &opening.guest) {
-        (Os::Linux, Mode::Plan | Mode::Apply, _) | (Os::Macos, Mode::Plan, Some(Guest::Made { running: true, edits: _ })) | (Os::Macos, Mode::Apply, Some(_)) => true,
+        (Os::Linux, Mode::Plan | Mode::Apply, None | Some(Guest::Make | Guest::Made { running: _, edits: _ }))
+        | (Os::Macos, Mode::Plan, Some(Guest::Made { running: true, edits: _ }))
+        | (Os::Macos, Mode::Apply, Some(Guest::Make | Guest::Made { running: _, edits: _ })) => true,
         (Os::Macos, Mode::Plan, Some(Guest::Make | Guest::Made { running: false, edits: _ }) | None) | (Os::Macos, Mode::Apply, None) => false,
     };
     let reached = match (mode, held) {
@@ -100,11 +108,7 @@ pub async fn plan(run: &mut Run, document: &Document, environment: &Target, json
     async fn placed(document: &Document, named: &Environment, host: &Host, bound: NonZero<usize>) -> Result<Plan, DeploymentError> {
         let refused = |refusals| DeploymentError::Refused { refusals, environment: Some(named.id.name().clone()) };
         let placement = zirbana_plan::placed(document, named).map_err(refused)?;
-        let cloudflare = match (document.bucketed(), &host.cloudflare_token) {
-            (true, Some(token)) => Some(token),
-            (true, None) => return Err(DeploymentError::Bucket { backend: document.backend.clone(), fault: Unbucketed::Tokenless }),
-            (false, _) => None,
-        };
+        let cloudflare = document.bucketed().then(|| host.cloudflare(&document.backend)).transpose()?;
         let wanted = zirbana_plan::secrets(document, named, &placement);
         let doppler = matches!(zirbana_plan::form(document, named, Served::Slot(Slot::SecretStore)), Some(Form::DopplerProject));
         let (held, within) = if doppler && !wanted.is_empty() {
@@ -116,7 +120,7 @@ pub async fn plan(run: &mut Run, document: &Document, environment: &Target, json
         };
         unheld(wanted, &held.names.keys().cloned().collect(), &within).map_err(refused)?;
         if let Some(token) = cloudflare {
-            crate::bootstrap::r2(document.backend.clone(), token).await?.check().await?;
+            store(&document.backend, token).await?.check().await?;
         }
         let running = placement.processes.iter().map(|run| &run.process.app).collect::<BTreeSet<_>>();
         let apps = document.apps.iter().filter(|app| running.contains(&app.id)).filter_map(|app| match &app.source {

@@ -72,26 +72,21 @@ Logs travel by file. Each container's log driver is `json-file` with `max-size` 
 
 Engine sets OpenTelemetry's own variables in every app process, beside the `ZIRBANA_` variables that name connection values and settings alone:
 
-| [INDEX] | [VARIABLE]                          | [VALUE]                                 |
-| :-----: | :---------------------------------- | :-------------------------------------- |
-|  [01]   | `OTEL_EXPORTER_OTLP_ENDPOINT`       | Its machine's Collector                 |
-|  [02]   | `OTEL_EXPORTER_OTLP_PROTOCOL`       | `http/protobuf`                         |
-|  [03]   | `OTEL_LOGS_EXPORTER`                | `none`                                  |
-|  [04]   | `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT` | `32768`                                 |
-|  [05]   | `OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT`   | `64`                                    |
-|  [06]   | `OTEL_SPAN_EVENT_COUNT_LIMIT`       | `16`                                    |
-|  [07]   | `OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT`  | `16`                                    |
-|  [08]   | `OTEL_PYTHON_LOG_CORRELATION`       | `true`, for `python` alone              |
-|  [09]   | `OTEL_NODE_RESOURCE_DETECTORS`      | `env,host,os,process`, for `node` alone |
-|  [10]   | `OTEL_SERVICE_NAME`                 | App's name                              |
-|  [11]   | `OTEL_RESOURCE_ATTRIBUTES`          | Resource attributes below               |
+| [INDEX] | [VARIABLE]                     | [VALUE]                                 |
+| :-----: | :----------------------------- | :-------------------------------------- |
+|  [01]   | `OTEL_EXPORTER_OTLP_ENDPOINT`  | Its machine's Collector                 |
+|  [02]   | `OTEL_EXPORTER_OTLP_PROTOCOL`  | `http/protobuf`                         |
+|  [03]   | `OTEL_LOGS_EXPORTER`           | `none`                                  |
+|  [04]   | `OTEL_PYTHON_LOG_CORRELATION`  | `true`, for `python` alone              |
+|  [05]   | `OTEL_NODE_RESOURCE_DETECTORS` | `env,host,os,process`, for `node` alone |
+|  [06]   | `OTEL_SERVICE_NAME`            | App's name                              |
+|  [07]   | `OTEL_RESOURCE_ATTRIBUTES`     | Resource attributes below               |
 
 - Resource attributes: `service.namespace`, `deployment.environment.name`, `service.instance.id`, `service.version`, and `zirbana.process`
 - `service.namespace` is the backend, `service.instance.id` the container's or pod's name, and `service.version` the release
 - Containers whose `env` states an `OTEL_` name take their own value in place of the engine's
 - No SDK reads a prefix, and some SDKs default to gRPC
-- Replicas stay apart by `service.instance.id`, and a span's size is unbounded by default
-- Values capped at 4 KiB cut a Python stack's last frame, the frame that names its fault
+- Replicas stay apart by `service.instance.id`
 
 Each base copies the OpenTelemetry Operator's auto-instrumentation layer for `node`, `python`, and `dotnet` into each image and sets its variables, and leaves it out where the app's lockfile names that language's SDK:
 - Node takes `--import` of `import-in-the-middle`'s `register-hooks.mjs` before the layer's `register.mjs`, and `--enable-source-maps`

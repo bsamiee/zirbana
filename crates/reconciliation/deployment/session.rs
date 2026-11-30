@@ -1,4 +1,3 @@
-use core::time::Duration;
 use std::env;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -10,13 +9,12 @@ use serde::Deserialize;
 use tokio::net::UnixStream;
 use tokio::net::unix::pipe;
 use tokio::process::Command;
-use tokio::time;
 use tokio_util::codec::{Framed, FramedRead, LinesCodec};
 use zirbana_document::{HoldParams, Label, ServeMethod, read};
 use zirbana_plan::{EngineHome, Own, SESSION, Subfolder, kept};
 
 use crate::host::locked;
-use crate::{DeploymentError, Exchange, Operation, Program};
+use crate::{DeploymentError, Exchange, Operation};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -43,7 +41,7 @@ pub async fn held(home: &Path, label: &Label) -> Result<(Framed<UnixStream, Line
         }
     }
     async fn started(home: &Path, socket: &Path) -> Result<UnixStream, DeploymentError> {
-        let starting = |source| DeploymentError::Io { operation: Operation::Start(Program::Session), source };
+        let starting = |source| DeploymentError::Io { operation: Operation::Start, source };
         fs_err::tokio::create_dir_all(kept(EngineHome::User(home), Own::In(Subfolder::Logs))).await?;
         let log = fs_err::tokio::OpenOptions::new().create(true).append(true).open(kept(EngineHome::User(home), Own::Log { name: SESSION })).await?.into_std().await.into_file();
         let (writer, reader) = pipe::pipe().map_err(starting)?;
@@ -55,8 +53,7 @@ pub async fn held(home: &Path, label: &Label) -> Result<(Framed<UnixStream, Line
             .stderr(log)
             .spawn()
             .map_err(starting)?;
-        let line = time::timeout(Duration::from_secs(5), FramedRead::new(reader, codec()).next()).await.map_err(|elapsed| starting(elapsed.into()))?;
-        let line = line.transpose()?.ok_or(DeploymentError::Closed { exchange: Exchange::Start })?;
+        let line = FramedRead::new(reader, codec()).next().await.transpose()?.ok_or(DeploymentError::Closed { exchange: Exchange::Start })?;
         match parsed::<&str>(&line, Exchange::Start)?.payload {
             ResponsePayload::Success(_) => UnixStream::connect(socket).await.map_err(|source| DeploymentError::Io { operation: Operation::Connect(socket.to_owned()), source }),
             ResponsePayload::Error(answer) => Err(DeploymentError::Unserved { exchange: Exchange::Start, answer: answer.into_owned() }),

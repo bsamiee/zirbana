@@ -8,7 +8,6 @@ use std::{io, process, slice};
 use futures::future::{self, OptionFuture};
 use itertools::Itertools as _;
 use nonempty_collections::NEVec;
-use rand::distr::{Alphanumeric, SampleString as _};
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use secrecy::SecretString;
@@ -18,7 +17,7 @@ use zirbana_image::{Image, select_acquisitions};
 use zirbana_plan::{Connection, EngineHome, Front, Own, kept, outputs};
 use zirbana_shares::postgres::{FIXTURE_REPLICAS, Fixture, Template, fixed, numbered, read, template, templated};
 use zirbana_shares::{Procedure, Wanted};
-use zirbana_state::{CredentialKind, CredentialRequest, Record, StateError, assign_ports, draw_credentials, draw_secrets};
+use zirbana_state::{CredentialKind, CredentialRequest, Record, StateError, assign_ports, draw, draw_credentials, draw_secrets};
 
 use crate::DeploymentError;
 use crate::host::locked;
@@ -146,7 +145,7 @@ pub async fn start_fixture(
         Template::Absent => true,
     };
     if unmade {
-        let owner = fixture_owner();
+        let owner = Owner::Backend { name: literal!(Name, FIXTURE) };
         let holds = if files.is_some() { CredentialKind::Migrated } else { CredentialKind::Login };
         let record = draw_credentials(&Record { instances: BTreeMap::from([(instance.clone(), server.clone())]) }, &instance, [(named.as_str(), holds)], UnwrapErr(SysRng));
         let stored = record.instances.get(&instance).ok_or_else(unrecorded)?;
@@ -155,7 +154,7 @@ pub async fn start_fixture(
         fixed(&held(&instance, &server), Fixture::Template { database: &named }).await?;
     }
     drop(lock);
-    let (copy, password) = (format!("{named}_{}", numbered(&held(&instance, &server)).await?), SecretString::from(Alphanumeric.sample_string(&mut UnwrapErr(SysRng), 32)));
+    let (copy, password) = (format!("{named}_{}", numbered(&held(&instance, &server)).await?), draw(Generated::Password, &mut UnwrapErr(SysRng)));
     fixed(&held(&instance, &server), Fixture::Copy { database: &copy, template: &named, password: &password }).await?;
     let values = outputs(Connection::Database { spelling: &copy, password: &password }, &instance, member, &server.ports)?;
     let own = match asked.instance {
@@ -171,5 +170,3 @@ pub async fn release_fixture(docker: &Docker, FixtureLease { copy, instance, ser
         Some((project, names)) => Ok(Box::pin(cleared(docker, &project, &names)).await?),
     }
 }
-
-fn fixture_owner() -> Owner { Owner::Backend { name: literal!(Name, FIXTURE) } }

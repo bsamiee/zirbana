@@ -84,4 +84,4 @@ mod record;
 
 pub use bucket::{Holder, Lock, ObjectKind, Store, bucket, object};
 pub use file::{files, update};
-pub use record::{CredentialKind, CredentialRequest, Instance, Lost, Record, Replaced, ShareCredentials, assign_ports, draw_credentials, draw_secrets};
+pub use record::{CredentialKind, CredentialRequest, Instance, Lost, Record, Replaced, ShareCredentials, assign_ports, draw, draw_credentials, draw_secrets};

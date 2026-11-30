@@ -121,7 +121,7 @@ pub async fn exec(run: &mut Run, document: &Document, app: &Name, command: &[OsS
         let ((out, out_terminal), (err, err_terminal)) = (opened(stdout.as_fd())?, opened(stderr.as_fd())?);
         let mut child = {
             let mut spawned = Command::new(program);
-            let variables = shares.iter().chain(&settings).map(|(name, value)| (name.as_ref(), value.expose_secret()));
+            let variables = iter::chain(&shares, &settings).map(|(name, value)| (name.as_ref(), value.expose_secret()));
             spawned.args(arguments).envs(variables).envs(observed.iter().map(|(name, value)| (*name, value.as_str())));
             spawned.stdout(Stdio::from(out_terminal)).stderr(Stdio::from(err_terminal));
             spawned.kill_on_drop(true).spawn().map_err(failed(Operation::Run))?
@@ -175,14 +175,6 @@ pub fn local_telemetry(backend: &Name, app: &App, process: u32) -> Vec<(&'static
     };
     let local = const { reserved(Kind::Environment).unwrap() };
     let attributes = format!("service.namespace={backend},deployment.environment.name={local},service.instance.id={}.{process}", app.id.name());
-    let fixed = [
-        ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"),
-        ("OTEL_LOGS_EXPORTER", "none"),
-        ("OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT", "32768"),
-        ("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT", "64"),
-        ("OTEL_SPAN_EVENT_COUNT_LIMIT", "16"),
-        ("OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT", "16"),
-    ];
-    let fixed = iter::chain(fixed, based).map(|(name, value)| (name, value.to_owned()));
+    let fixed = iter::chain([("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"), ("OTEL_LOGS_EXPORTER", "none")], based).map(|(name, value)| (name, value.to_owned()));
     fixed.chain([("OTEL_SERVICE_NAME", app.id.name().to_string()), ("OTEL_RESOURCE_ATTRIBUTES", attributes)]).collect()
 }

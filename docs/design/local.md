@@ -179,7 +179,7 @@ Start:
 - Ryuk pings Docker before it listens, so a socket that binds always serves
 - That line is `listening` once it binds, or the error that stopped it, a lock another `serve` holds among them
 - `attach` holds `session/<engine version>.sock.lock` shared through std's `File::lock_shared` from its connect until its hold's answer
-- Socket absent or refusing, `attach` takes that lock exclusive, connects again, and else starts `serve`, reading its one line within 5 seconds
+- Socket absent or refusing, `attach` takes that lock exclusive, connects again, and else starts `serve`, reading its one line
 - Connection closed before its answer fails `attach`, `up`, and `exec`, since no `serve` exits while a caller holds the socket's lock
 - Idle, `serve` waits on that lock exclusive through `File::lock`, and exits once it holds it while still idle
 - So no `serve` exits while a caller is between its connect and its answer, and a refused wait asks no second try

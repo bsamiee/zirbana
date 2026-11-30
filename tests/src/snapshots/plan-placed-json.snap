@@ -5,52 +5,52 @@ expression: rows
 {
   "placed": [
     {
-      "thing": "image",
+      "kind": "image",
       "name": "docker.io/library/busybox@sha256:8888888888888888888888888888888888888888888888888888888888888888",
       "at": "sha256:8888888888888888888888888888888888888888888888888888888888888888"
     },
     {
-      "thing": "image",
+      "kind": "image",
       "name": "ghcr.io/bsamiee/index:2 signed by ghcr.io",
       "at": "sha256:9999999999999999999999999999999999999999999999999999999999999999"
     },
     {
-      "thing": "container",
+      "kind": "container",
       "name": "index",
       "on": "web"
     },
     {
-      "thing": "container",
+      "kind": "container",
       "name": "search",
       "on": "box"
     },
     {
-      "thing": "daemon",
+      "kind": "daemon",
       "name": "sync",
       "on": "web"
     },
     {
-      "thing": "instance",
+      "kind": "instance",
       "name": "main",
       "on": "box"
     },
     {
-      "thing": "instance",
+      "kind": "instance",
       "name": "object-storage",
       "at": "cloudflare.r2"
     },
     {
-      "thing": "instance",
+      "kind": "instance",
       "name": "reverse-proxy",
       "on": "box"
     },
     {
-      "thing": "instance",
+      "kind": "instance",
       "name": "reverse-proxy",
       "on": "web"
     },
     {
-      "thing": "process",
+      "kind": "process",
       "name": "portfolio.web",
       "on": {
         "box": 2,
@@ -63,7 +63,7 @@ expression: rows
       "gpus": null
     },
     {
-      "thing": "process",
+      "kind": "process",
       "name": "portfolio.work",
       "on": {
         "box": 1
@@ -82,17 +82,17 @@ expression: rows
   ],
   "routes": [
     {
-      "thing": "route",
+      "kind": "route",
       "name": "prod-api.example.com/v1",
       "to": "portfolio.web"
     },
     {
-      "thing": "route",
+      "kind": "route",
       "name": "prod-search.example.com",
       "to": "container:search"
     },
     {
-      "thing": "route",
+      "kind": "route",
       "name": "prod.example.com",
       "to": "portfolio.web"
     }

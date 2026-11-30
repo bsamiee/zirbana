@@ -46,7 +46,10 @@ pub async fn plan_shares(
         }
         Procedure::Valkey => zirbana_shares::valkey::planned(&input, wanted, bound).await.map(Steps::Users).map_err(raised),
         Procedure::Seaweedfs => zirbana_shares::seaweedfs::planned(&input, wanted, bound).await.map(Steps::Buckets).map_err(raised),
-        Procedure::Traefik { unlocked } => traefik_planned(docker, project, instance, unlocked).await.map(Steps::Routers),
+        Procedure::Traefik { unlocked } => {
+            let held = read(docker, &container(project, instance, None)?, BUCKETS).await.map_err(DriverError::from)?;
+            Ok(Steps::Routers(routers(held.as_deref(), unlocked.iter().map(|(front, spelling)| (front, spelling.as_str()))).map_err(DriverError::from)?))
+        }
     }
 }
 
@@ -62,7 +65,8 @@ pub async fn apply_shares(docker: &Docker, project: &Project, instance: &Name, r
         }
         Steps::Users(users) => zirbana_shares::valkey::carried(&input, users).await.map_err(raised),
         Steps::Buckets(buckets) => zirbana_shares::seaweedfs::carried(&input, buckets).await.map_err(raised),
-        Steps::Routers(routers) => traefik_carried(docker, project, instance, routers.as_deref()).await,
+        Steps::Routers(None) => Ok(()),
+        Steps::Routers(Some(file)) => Ok(written(docker, &container(project, instance, None)?, BUCKETS, (0, 0), file).await.map_err(DriverError::from)?),
     }
 }
 
@@ -70,14 +74,4 @@ fn raised(failures: NEVec<SharesError>) -> NEVec<DriverError> { failures.into_no
 
 fn container(project: &Project, instance: &Name, unit: Option<&str>) -> Result<String, DriverError> {
     zirbana_docker::unit(project, instance, unit).map_err(|refusal| zirbana_plan::PlanError::Refused(NEVec::new(refusal)).into())
-}
-
-async fn traefik_planned(docker: &Docker, project: &Project, instance: &Name, unlocked: &[(Name, String)]) -> Result<Option<Vec<u8>>, NEVec<DriverError>> {
-    let held = read(docker, &container(project, instance, None)?, BUCKETS).await.map_err(DriverError::from)?;
-    Ok(routers(held.as_deref(), unlocked.iter().map(|(front, spelling)| (front, spelling.as_str()))).map_err(DriverError::from)?)
-}
-
-async fn traefik_carried(docker: &Docker, project: &Project, instance: &Name, rewritten: Option<&[u8]>) -> Result<(), NEVec<DriverError>> {
-    let Some(file) = rewritten else { return Ok(()) };
-    Ok(written(docker, &container(project, instance, None)?, BUCKETS, (0, 0), file).await.map_err(DriverError::from)?)
 }

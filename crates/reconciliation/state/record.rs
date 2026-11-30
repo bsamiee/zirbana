@@ -95,7 +95,7 @@ impl SerializeAs<SecretString> for Exposed {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn draw<R>(secret: Generated, random: &mut R) -> SecretString
+pub fn draw<R>(secret: Generated, random: &mut R) -> SecretString
 where R: CryptoRng {
     match secret {
         Generated::KeyEncryptionKey => hex::encode(random.random::<[u8; 32]>()).into(),

@@ -18,7 +18,7 @@ use zirbana_supervisor::Install;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, derive_more::Display)]
 #[serde(rename_all = "lowercase")]
 #[display(rename_all = "lowercase")]
-enum Thing {
+enum Kind {
     Engine,
     Timer,
     Image,
@@ -113,7 +113,7 @@ where for<'local> &'local C: Into<Option<&'local Steps>>
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 struct Row<'plan> {
-    thing: Thing,
+    kind: Kind,
     name: Cow<'plan, str>,
     #[serde(flatten)]
     said: Said<'plan>,
@@ -175,7 +175,7 @@ enum Rows<'plan> {
 
 impl fmt::Display for Rows<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let line = |out: &mut fmt::Formatter<'_>, Row { thing, name, said }: &Row<'_>| writeln!(out, "{thing} {name}: {said}");
+        let line = |out: &mut fmt::Formatter<'_>, Row { kind, name, said }: &Row<'_>| writeln!(out, "{kind} {name}: {said}");
         match self {
             Self::Local { guest, restarted, engine, containers, daemons } => {
                 if let Some(change) = guest {
@@ -199,11 +199,11 @@ impl fmt::Display for Rows<'_> {
 fn rows<'local, C>(local: &'local Local<C>) -> Rows<'local>
 where for<'any> &'any C: Into<Option<&'any Steps>> {
     let Local { guest, restarted, install, acquisitions, containers, daemons } = local;
-    let row = |thing, name: &'local str, said| Row { thing, name: Cow::Borrowed(name), said };
+    let row = |kind, name: &'local str, said| Row { kind, name: Cow::Borrowed(name), said };
     let engine = install.iter().flat_map(|Install { version, differs, timer }| {
         let copied = if *differs { Act::Write } else { Act::Unchanged };
-        let copy = Row { thing: Thing::Engine, name: Cow::Owned(format!("{version} {}", timer.scope)), said: Said::Change(copied) };
-        [copy, row(Thing::Timer, &timer.name, Said::Change((&timer.act).into()))]
+        let copy = Row { kind: Kind::Engine, name: Cow::Owned(format!("{version} {}", timer.scope)), said: Said::Change(copied) };
+        [copy, row(Kind::Timer, &timer.name, Said::Change((&timer.act).into()))]
     });
     let engine = engine.collect();
     let guest = guest.as_ref().map(|guest| match guest {
@@ -211,32 +211,32 @@ where for<'any> &'any C: Into<Option<&'any Steps>> {
         Guest::Made { running: true, edits: None } => Act::Unchanged,
         Guest::Make | Guest::Made { running: false, edits: None } => Act::Start,
     });
-    let restarted = restarted.iter().map(|name| row(Thing::Container, name, Said::Change(Act::Restart))).collect();
+    let restarted = restarted.iter().map(|name| row(Kind::Container, name, Said::Change(Act::Restart))).collect();
     let changed = |change: &'local zirbana_docker::Change| {
-        let (thing, name, act) = match change {
-            zirbana_docker::Change::CreateNetwork(network) => (Thing::Network, Cow::Borrowed(network.name.as_str()), Act::Create),
-            zirbana_docker::Change::RemoveNetwork { name } => (Thing::Network, Cow::Borrowed(name.as_str()), Act::Remove),
-            zirbana_docker::Change::CreateVolume { name, body: _ } => (Thing::Volume, Cow::Borrowed(name.as_str()), Act::Create),
-            zirbana_docker::Change::Create(made) => (Thing::Container, Cow::Borrowed(made.name.as_str()), Act::Create),
-            zirbana_docker::Change::Recreate(made) => (Thing::Container, Cow::Borrowed(made.name.as_str()), Act::Recreate),
-            zirbana_docker::Change::Update { name, body: _ } => (Thing::Container, Cow::Borrowed(name.as_str()), Act::Update),
-            zirbana_docker::Change::Unchanged { name } => (Thing::Container, Cow::Borrowed(name.as_str()), Act::Unchanged),
-            zirbana_docker::Change::Remove { name } => (Thing::Container, Cow::Borrowed(name.as_str()), Act::Remove),
+        let (kind, name, act) = match change {
+            zirbana_docker::Change::CreateNetwork(network) => (Kind::Network, Cow::Borrowed(network.name.as_str()), Act::Create),
+            zirbana_docker::Change::RemoveNetwork { name } => (Kind::Network, Cow::Borrowed(name.as_str()), Act::Remove),
+            zirbana_docker::Change::CreateVolume { name, body: _ } => (Kind::Volume, Cow::Borrowed(name.as_str()), Act::Create),
+            zirbana_docker::Change::Create(made) => (Kind::Container, Cow::Borrowed(made.name.as_str()), Act::Create),
+            zirbana_docker::Change::Recreate(made) => (Kind::Container, Cow::Borrowed(made.name.as_str()), Act::Recreate),
+            zirbana_docker::Change::Update { name, body: _ } => (Kind::Container, Cow::Borrowed(name.as_str()), Act::Update),
+            zirbana_docker::Change::Unchanged { name } => (Kind::Container, Cow::Borrowed(name.as_str()), Act::Unchanged),
+            zirbana_docker::Change::Remove { name } => (Kind::Container, Cow::Borrowed(name.as_str()), Act::Remove),
         };
-        Row { thing, name, said: Said::Change(act) }
+        Row { kind, name, said: Said::Change(act) }
     };
     let stepped: Option<&'local Steps> = containers.into();
-    let acquired = acquisitions.iter().map(|image| Row { thing: Thing::Image, name: Cow::Owned(image.routes.iter().format(", ").to_string()), said: Said::Change(Act::Pull) });
+    let acquired = acquisitions.iter().map(|image| Row { kind: Kind::Image, name: Cow::Owned(image.routes.iter().format(", ").to_string()), said: Said::Change(Act::Pull) });
     let planned = stepped.map(|Steps { prepared, waves, cleared }| acquired.chain(iter::chain(prepared, waves.iter().flatten()).chain(cleared).map(changed)).collect());
-    let daemons = daemons.iter().flatten().map(|zirbana_supervisor::Change { name, scope: _, act, upload: _, ready: _ }| row(Thing::Daemon, name, Said::Change(act.into()))).collect();
+    let daemons = daemons.iter().flatten().map(|zirbana_supervisor::Change { name, scope: _, act, upload: _, ready: _ }| row(Kind::Daemon, name, Said::Change(act.into()))).collect();
     Rows::Local { guest, restarted, engine, containers: planned, daemons }
 }
 
 fn placed<'plan>(placement: &'plan Placement, images: &'plan [Image]) -> Rows<'plan> {
     let Placement { resources: Resources { containers, daemons, instances }, processes, routes } = placement;
     let dotted = |ProcessReference { app, process }: &ProcessReference| format!("{}.{process}", app.name());
-    let containers = containers.iter().map(|container| (Thing::Container, Cow::Borrowed(container.id.name().as_ref()), Said::On(container.on.name().as_ref())));
-    let daemons = daemons.iter().map(|daemon| (Thing::Daemon, Cow::Borrowed(daemon.id.name().as_ref()), Said::On(daemon.on.name().as_ref())));
+    let containers = containers.iter().map(|container| (Kind::Container, Cow::Borrowed(container.id.name().as_ref()), Said::On(container.on.name().as_ref())));
+    let daemons = daemons.iter().map(|daemon| (Kind::Daemon, Cow::Borrowed(daemon.id.name().as_ref()), Said::On(daemon.on.name().as_ref())));
     let instances = instances.iter().map(|instance| {
         let Placed { id, form, major: _, r#move: _ } = &instance.placed;
         let name = match id {
@@ -247,7 +247,7 @@ fn placed<'plan>(placement: &'plan Placement, images: &'plan [Image]) -> Rows<'p
             Hosting::Machine { member: _, on } => Said::On(on.name().as_ref()),
             Hosting::Vendor(vendor) => Said::At(vendor.to_string()),
         };
-        (Thing::Instance, name, said)
+        (Kind::Instance, name, said)
     });
     let processes = processes.iter().map(|Run { process, entry, memory, cpus, gpus, on, keep }| {
         let runs = match keep.restart {
@@ -256,7 +256,7 @@ fn placed<'plan>(placement: &'plan Placement, images: &'plan [Image]) -> Rows<'p
         };
         let on = on.iter().map(|(machine, copies)| (machine.name().as_ref(), *copies)).collect();
         let copies = Copies { on, entry: entry.as_ref(), runs, memory: memory.map(|Size(bytes)| bytes), cpus: *cpus, gpus: *gpus };
-        (Thing::Process, Cow::Owned(dotted(process)), Said::Copies(copies))
+        (Kind::Process, Cow::Owned(dotted(process)), Said::Copies(copies))
     });
     let routes = routes.iter().map(|Routed { zone, subdomain, route }| {
         let prefix = subdomain.iter().format_with("", |labels, write| write(&format_args!("{labels}.")));
@@ -266,9 +266,9 @@ fn placed<'plan>(placement: &'plan Placement, images: &'plan [Image]) -> Rows<'p
             Target::Container(container) => Cow::Owned(container.to_string()),
             Target::Identity => Cow::Borrowed("identity"),
         };
-        Row { thing: Thing::Route, name: Cow::Owned(address), said: Said::To(to) }
+        Row { kind: Kind::Route, name: Cow::Owned(address), said: Said::To(to) }
     });
-    let images = images.iter().map(|image| (Thing::Image, Cow::Owned(image.routes.iter().format(", ").to_string()), Said::At(image.digest.to_string())));
-    let placed = images.chain(containers).chain(daemons).chain(instances).chain(processes).map(|(thing, name, said)| Row { thing, name, said });
+    let images = images.iter().map(|image| (Kind::Image, Cow::Owned(image.routes.iter().format(", ").to_string()), Said::At(image.digest.to_string())));
+    let placed = images.chain(containers).chain(daemons).chain(instances).chain(processes).map(|(kind, name, said)| Row { kind, name, said });
     Rows::Placed { placed: placed.sorted_unstable().collect(), routes: routes.sorted_unstable().collect() }
 }

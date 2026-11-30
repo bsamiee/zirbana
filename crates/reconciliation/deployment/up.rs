@@ -15,17 +15,17 @@ use tokio::net::UnixStream;
 use tokio_util::codec::{Framed, LinesCodec};
 use zirbana_docker::{Docker, DockerError, Formed, ProjectObservation, Steps, changed, endpoint, name, observe_project, project, published};
 use zirbana_document::postgres::Extension;
-use zirbana_document::{Category, Container, Document, LOCAL, Label, MachineForm, Member, Name, Routing, SYSTEM, ServiceMode, form, instance, interface, literal, ports};
+use zirbana_document::{Category, Container, Document, LOCAL, Label, MachineForm, Member, Name, Os, Routing, SYSTEM, ServiceMode, form, instance, interface, literal, ports};
 use zirbana_image::{Image, acquire, select_acquisitions};
 use zirbana_plan::{EngineHome, Front, Instance, InstancePort, Keep, Own, Resources, Share, ShareKind, Subfolder, kept, resolved};
 use zirbana_shares::postgres::{Row, read, roles, worked};
 use zirbana_shares::{Procedure, Wanted};
 use zirbana_state::{CredentialKind, CredentialRequest, Record, Replaced, StateError, assign_ports, draw_credentials, draw_secrets, update};
 
-use crate::apply::{Here, guested};
+use crate::apply::{Here, carried_guest};
 use crate::host::{Host, Run, locked, printed, processors};
 use crate::housekeeping::tended;
-use crate::plan::{agent, docker, steps};
+use crate::plan::{agent, docker, needed, steps};
 use crate::session::held;
 use crate::shares::{apply_shares, plan_shares};
 use crate::walk::{Drivers as _, applied};
@@ -123,7 +123,9 @@ pub(crate) async fn started(document: &Document, host: &Host, containers: &[Cont
     let parts = wanting.iter().map(|asking| asking.instance.clone()).collect::<Vec<_>>();
     let needs = !containers.is_empty() || !instances.is_empty();
     tended(home, bound).await;
-    guested(document, host, needs).await?;
+    let guarding = OptionFuture::from(matches!(SYSTEM, Os::Macos).then(|| locked(kept(EngineHome::User(home), Own::GuestLock), fs_err::File::lock))).await.transpose()?;
+    carried_guest(document, host, needed(document, host, needs).await?.as_ref()).await?;
+    drop(guarding);
     let here = Here { host, sizes: document.local.docker };
     for change in agent(host, document.local.docker.start).await?.iter().flatten() {
         here.supervised(change).await?;
@@ -170,7 +172,7 @@ pub(crate) async fn started(document: &Document, host: &Host, containers: &[Cont
         let (flags, upload) = zirbana_shares::traefik::fronted(&fronting)?;
         let machines = zirbana_docker::parts(&project, formed, containers, &daemon, &flags, &upload)?;
         let (pulled, stepped) = steps(host, &project, containers, &machines, &observed, daemon.gateway, bound).await?;
-        Ok((record, select_acquisitions(&stepped, pulled.iter().chain(&members)), stepped))
+        Ok((record, select_acquisitions(&stepped, iter::chain(&pulled, &members)), stepped))
     })
     .await?;
     let stores = parts.iter().map(|instance| record.instances.get(instance).ok_or_else(|| unrecorded(instance))).collect::<Result<Vec<_>, _>>()?;
@@ -200,41 +202,38 @@ pub(crate) async fn started(document: &Document, host: &Host, containers: &[Cont
 }
 
 pub async fn up(run: &mut Run, document: &Document, files: &[PathBuf], host: &Host) -> Result<(), DeploymentError> {
-    {
-        let Resources { containers, daemons: _, instances } = resolved(document, SYSTEM).map_err(|refusals| DeploymentError::Refused { refusals, environment: None })?;
-        let bound = processors()?;
-        let printing = |Started { session: _, parts, record, replaced }: &Started| -> Result<String, DeploymentError> {
-            let (address, unrecorded) = (Ipv4Addr::LOCALHOST, |instance: &Name| DeploymentError::from(zirbana_plan::PlanError::Unrecorded { instance: instance.clone() }));
-            let stored = |instance: &Name| record.instances.get(instance).map(|found| &found.ports).ok_or_else(|| unrecorded(instance));
-            let ported = parts.iter().map(|instance| Ok((instance, stored(instance)?)));
-            let ported = ported.filter_ok(|(_, ports)| !ports.is_empty()).collect::<Result<Vec<_>, DeploymentError>>()?;
-            let current =
-                |of, port: NonZero<u16>| stored(of)?.get(&port).ok_or_else(|| DeploymentError::from(zirbana_plan::PlanError::Unported { ports: nev![InstancePort { instance: of.clone(), port }] }));
-            let moved = replaced.iter().map(|((instance, port), was)| Ok((instance, port, was, current(instance, *port)?)));
-            let moved = moved.collect::<Result<Vec<_>, DeploymentError>>()?;
-            let listed = ported.iter().format_with("", |(instance, ports), line| {
-                let entries = ports.iter().format_with(", ", |(port, loopback), entry| entry(&format_args!("{address}:{loopback} for port {port}")));
-                line(&format_args!("part {instance}: {entries}\n"))
-            });
-            let shifted =
-                moved.iter().format_with("", |(instance, port, was, now), line| line(&format_args!("port {port} of part {instance} moved from {was}, which another process holds, to {now}\n")));
-            let wrote = files.iter().format_with("", |file, line| line(&format_args!("file {}\n", file.display())));
-            Ok(format!("{listed}{shifted}{wrote}"))
-        };
-        let mut started = run
-            .bounded(async || {
-                let installing = zirbana_supervisor::install(&host.home, &[]).await?;
-                crate::walk::carried(&Here { host, sizes: document.local.docker }, bound, installing, None, &[]).await?;
-                started(document, host, &containers, &instances, bound).await
-            })
-            .await?;
-        printed(Printed::Parts, printing(&started)?.as_bytes())?;
-        run.held(async || {
-            Err(match started.session.next().await {
-                Some(Err(failure)) => DeploymentError::from(failure),
-                Some(Ok(_)) | None => DeploymentError::Closed { exchange: Exchange::Hold },
-            })
+    let Resources { containers, daemons: _, instances } = resolved(document, SYSTEM).map_err(|refusals| DeploymentError::Refused { refusals, environment: None })?;
+    let bound = processors()?;
+    let printing = |Started { session: _, parts, record, replaced }: &Started| -> Result<String, DeploymentError> {
+        let (address, unrecorded) = (Ipv4Addr::LOCALHOST, |instance: &Name| DeploymentError::from(zirbana_plan::PlanError::Unrecorded { instance: instance.clone() }));
+        let stored = |instance: &Name| record.instances.get(instance).map(|found| &found.ports).ok_or_else(|| unrecorded(instance));
+        let ported = parts.iter().map(|instance| Ok((instance, stored(instance)?)));
+        let ported = ported.filter_ok(|(_, ports)| !ports.is_empty()).collect::<Result<Vec<_>, DeploymentError>>()?;
+        let current =
+            |of, port: NonZero<u16>| stored(of)?.get(&port).ok_or_else(|| DeploymentError::from(zirbana_plan::PlanError::Unported { ports: nev![InstancePort { instance: of.clone(), port }] }));
+        let moved = replaced.iter().map(|((instance, port), was)| Ok((instance, port, was, current(instance, *port)?)));
+        let moved = moved.collect::<Result<Vec<_>, DeploymentError>>()?;
+        let listed = ported.iter().format_with("", |(instance, ports), line| {
+            let entries = ports.iter().format_with(", ", |(port, loopback), entry| entry(&format_args!("{address}:{loopback} for port {port}")));
+            line(&format_args!("part {instance}: {entries}\n"))
+        });
+        let shifted = moved.iter().format_with("", |(instance, port, was, now), line| line(&format_args!("port {port} of part {instance} moved from {was}, which another process holds, to {now}\n")));
+        let wrote = files.iter().format_with("", |file, line| line(&format_args!("file {}\n", file.display())));
+        Ok(format!("{listed}{shifted}{wrote}"))
+    };
+    let mut started = run
+        .bounded(async || {
+            let installing = zirbana_supervisor::install(&host.home, &[]).await?;
+            crate::walk::carried(&Here { host, sizes: document.local.docker }, bound, installing, None, &[]).await?;
+            started(document, host, &containers, &instances, bound).await
         })
-        .await
-    }
+        .await?;
+    printed(Printed::Parts, printing(&started)?.as_bytes())?;
+    run.held(async || {
+        Err(match started.session.next().await {
+            Some(Err(failure)) => DeploymentError::from(failure),
+            Some(Ok(_)) | None => DeploymentError::Closed { exchange: Exchange::Hold },
+        })
+    })
+    .await
 }

@@ -6,118 +6,118 @@ expression: rows
   "guest": "restart",
   "restarted": [
     {
-      "thing": "container",
+      "kind": "container",
       "name": "zirbana.tools.local.cache",
       "change": "restart"
     },
     {
-      "thing": "container",
+      "kind": "container",
       "name": "builder",
       "change": "restart"
     }
   ],
   "engine": [
     {
-      "thing": "engine",
+      "kind": "engine",
       "name": "1.4.2 user",
       "change": "write"
     },
     {
-      "thing": "timer",
+      "kind": "timer",
       "name": "zirbana.tend",
       "change": "reload"
     },
     {
-      "thing": "engine",
+      "kind": "engine",
       "name": "1.4.2 system",
       "change": "write"
     },
     {
-      "thing": "timer",
+      "kind": "timer",
       "name": "zirbana.tend.system",
       "change": "load"
     }
   ],
   "containers": [
     {
-      "thing": "image",
+      "kind": "image",
       "name": "ghcr.io/bsamiee/zirbana-postgres:19@sha256:5dc9978190a960d97093daa31428391acc282501de334a24f7b73d58063d901e, docker.io/bsamiee/zirbana-postgres:19@sha256:5dc9978190a960d97093daa31428391acc282501de334a24f7b73d58063d901e",
       "change": "pull"
     },
     {
-      "thing": "image",
+      "kind": "image",
       "name": "ghcr.io/bsamiee/app:1 signed by ghcr.io",
       "change": "pull"
     },
     {
-      "thing": "network",
+      "kind": "network",
       "name": "zirbana.tools.local",
       "change": "create"
     },
     {
-      "thing": "volume",
+      "kind": "volume",
       "name": "zirbana.tools.local.postgres",
       "change": "create"
     },
     {
-      "thing": "container",
+      "kind": "container",
       "name": "zirbana.tools.local.old",
       "change": "remove"
     },
     {
-      "thing": "container",
+      "kind": "container",
       "name": "zirbana.tools.local.postgres",
       "change": "create"
     },
     {
-      "thing": "container",
+      "kind": "container",
       "name": "zirbana.tools.local.cache",
       "change": "recreate"
     },
     {
-      "thing": "container",
+      "kind": "container",
       "name": "zirbana.tools.local.queue",
       "change": "update"
     },
     {
-      "thing": "container",
+      "kind": "container",
       "name": "zirbana.tools.local.mail",
       "change": "unchanged"
     },
     {
-      "thing": "container",
+      "kind": "container",
       "name": "zirbana.tools.local.postgres-pgbouncer",
       "change": "create"
     },
     {
-      "thing": "network",
+      "kind": "network",
       "name": "zirbana.tools.other",
       "change": "remove"
     }
   ],
   "daemons": [
     {
-      "thing": "daemon",
+      "kind": "daemon",
       "name": "zirbana.tools.local.sync",
       "change": "remove"
     },
     {
-      "thing": "daemon",
+      "kind": "daemon",
       "name": "zirbana.tools.local.sync",
       "change": "load"
     },
     {
-      "thing": "daemon",
+      "kind": "daemon",
       "name": "zirbana.tools.local.relay",
       "change": "reload"
     },
     {
-      "thing": "daemon",
+      "kind": "daemon",
       "name": "zirbana.tools.local.backfill",
       "change": "write"
     },
     {
-      "thing": "daemon",
+      "kind": "daemon",
       "name": "zirbana.tools.local.exporter",
       "change": "unchanged"
     }

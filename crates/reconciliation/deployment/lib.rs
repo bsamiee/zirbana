@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use itertools::Itertools as _;
 use jsonrpsee_types::ErrorObjectOwned;
-use nonempty_collections::NEVec;
+use nonempty_collections::{IntoNonEmptyIterator as _, NEVec, NonEmptyIterator as _};
 use sysexits::ExitCode;
 use tokio_util::codec::LinesCodecError;
 use zirbana_docker::{DockerError, GROUP};
@@ -50,24 +50,14 @@ pub enum Exchange {
 
 // --- [MODELS] --------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, derive_more::Display)]
-pub enum Program {
-    #[display("a runtime")]
-    Runtime,
-    #[display("the session process")]
-    Session,
-}
-
 #[derive(Debug, derive_more::Display)]
 pub enum Operation {
-    #[display("start {_0}")]
-    Start(Program),
+    #[display("start the session process")]
+    Start,
     #[display("print {_0}")]
     Print(Printed),
     #[display("count this computer's processors")]
     Count,
-    #[display("lock `{}`", _0.display())]
-    Lock(PathBuf),
     #[display("run again under group `{}`", GROUP)]
     Regroup,
     #[display("reach the session process at `{}`", _0.display())]
@@ -88,12 +78,6 @@ pub enum Cancel {
     Timeout(Duration),
     #[display("took `{_0}`")]
     Signal(Signal),
-}
-
-#[derive(Debug, derive_more::Display)]
-pub enum Fact {
-    #[display("this computer's memory")]
-    Memory,
 }
 
 // --- [ERRORS] --------------------------------------------------------------------------
@@ -140,26 +124,14 @@ pub enum DeploymentError {
     Absent { environment: Name, held: Vec<Name> },
     #[error("`apply` of `{environment}` needs the driver of its machines, which this engine does not hold yet: `plan {environment}` prints where each thing runs")]
     Unplaced { environment: Name },
-    #[error("could not read {fact}")]
-    System { fact: Fact, source: Option<sysinfo::Error> },
+    #[error("could not read this computer's memory")]
+    Memory { source: Option<sysinfo::Error> },
     #[error("could not read the session process's answer to its {exchange}")]
     Decode { exchange: Exchange, source: serde_path_to_error::Error<serde_json::Error> },
     #[error("{}", _0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]
-    Plan(NEVec<PlanError>),
-    #[error("{}", _0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]
     Driver(NEVec<DriverError>),
-    #[error("{}", _0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]
-    Shares(NEVec<SharesError>),
-    #[error("{}", _0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]
-    Docker(NEVec<DockerError>),
-    #[error("{}", _0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]
-    Image(NEVec<ImageError>),
-    #[error("{}", _0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]
-    Supervisor(NEVec<SupervisorError>),
     #[error("could not write a value as JSON")]
     Encode(#[from] serde_json::Error),
-    #[error("could not place the file app `{app}` reads its resources through")]
-    Placed { app: Name, source: zirbana_codegen::CodegenError },
     #[error("could not write the file app `{app}` reads its resources through")]
     Resources { app: Name, source: zirbana_codegen::CodegenError },
     #[error("could not place the module app `{app}` reads its resources through")]
@@ -172,8 +144,8 @@ pub enum DeploymentError {
     Unheld { label: Label },
     #[error("the session process closed its {exchange}")]
     Closed { exchange: Exchange },
-    #[error(fmt = stored)]
-    Store(StateError),
+    #[error(transparent)]
+    Store(#[from] StateError),
     #[error(transparent)]
     Vendors(#[from] zirbana_vendors::VendorsError),
     #[error(fmt = bucket)]
@@ -198,70 +170,47 @@ pub enum DeploymentError {
     Ended { command: &'static str, cancel: Cancel },
 }
 
-impl From<PlanError> for DeploymentError {
-    fn from(value: PlanError) -> Self { Self::Plan(NEVec::new(value)) }
-}
-
-impl From<NEVec<PlanError>> for DeploymentError {
-    fn from(value: NEVec<PlanError>) -> Self { Self::Plan(value) }
-}
-
-impl From<StateError> for DeploymentError {
-    fn from(value: StateError) -> Self { Self::Store(value) }
-}
-
 impl From<DriverError> for DeploymentError {
-    fn from(value: DriverError) -> Self { Self::Driver(value.into()) }
+    fn from(value: DriverError) -> Self { Self::Driver(NEVec::new(value)) }
 }
 
-impl From<NEVec<DriverError>> for DeploymentError {
-    fn from(value: NEVec<DriverError>) -> Self { Self::Driver(value) }
+impl From<PlanError> for DeploymentError {
+    fn from(value: PlanError) -> Self { DriverError::from(value).into() }
 }
 
 impl From<DockerError> for DeploymentError {
-    fn from(value: DockerError) -> Self { Self::Docker(value.into()) }
-}
-
-impl From<NEVec<DockerError>> for DeploymentError {
-    fn from(value: NEVec<DockerError>) -> Self { Self::Docker(value) }
+    fn from(value: DockerError) -> Self { DriverError::from(value).into() }
 }
 
 impl From<ImageError> for DeploymentError {
-    fn from(value: ImageError) -> Self { Self::Image(value.into()) }
-}
-
-impl From<NEVec<ImageError>> for DeploymentError {
-    fn from(value: NEVec<ImageError>) -> Self { Self::Image(value) }
+    fn from(value: ImageError) -> Self { DriverError::from(value).into() }
 }
 
 impl From<SupervisorError> for DeploymentError {
-    fn from(value: SupervisorError) -> Self { Self::Supervisor(value.into()) }
-}
-
-impl From<NEVec<SupervisorError>> for DeploymentError {
-    fn from(value: NEVec<SupervisorError>) -> Self { Self::Supervisor(value) }
+    fn from(value: SupervisorError) -> Self { DriverError::from(value).into() }
 }
 
 impl From<SharesError> for DeploymentError {
-    fn from(value: SharesError) -> Self { Self::Shares(value.into()) }
+    fn from(value: SharesError) -> Self { DriverError::from(value).into() }
 }
 
-impl From<NEVec<SharesError>> for DeploymentError {
-    fn from(value: NEVec<SharesError>) -> Self { Self::Shares(value) }
+impl<E> From<NEVec<E>> for DeploymentError
+where DriverError: From<E>
+{
+    fn from(value: NEVec<E>) -> Self { Self::Driver(value.into_nonempty_iter().map(DriverError::from).collect()) }
 }
 
 impl From<DeploymentError> for ExitCode {
     fn from(value: DeploymentError) -> Self {
-        let plan = |error: &PlanError| match error {
-            PlanError::Refused(_)
-            | PlanError::Unported { ports: _ }
-            | PlanError::Unrecorded { instance: _ }
-            | PlanError::Unlogged { instance: _, spelling: _ }
-            | PlanError::Unvalued { instance: _, category: _ }
-            | PlanError::Unhomed { queue: _ } => Self::DataErr,
-        };
         let driver = |error: &DriverError| match error {
-            DriverError::Plan(source) => plan(source),
+            DriverError::Plan(
+                PlanError::Refused(_)
+                | PlanError::Unported { ports: _ }
+                | PlanError::Unrecorded { instance: _ }
+                | PlanError::Unlogged { instance: _, spelling: _ }
+                | PlanError::Unvalued { instance: _, category: _ }
+                | PlanError::Unhomed { queue: _ },
+            ) => Self::DataErr,
             DriverError::Docker(source) => source.into(),
             DriverError::Image(source) => source.into(),
             DriverError::Supervisor(source) => source.into(),
@@ -270,17 +219,17 @@ impl From<DeploymentError> for ExitCode {
         };
         match value {
             DeploymentError::Io {
-                operation: Operation::Print(_) | Operation::Lock(_) | Operation::Regroup | Operation::Connect(_) | Operation::Output | Operation::Signal | Operation::Terminal | Operation::Run,
+                operation: Operation::Print(_) | Operation::Regroup | Operation::Connect(_) | Operation::Output | Operation::Signal | Operation::Terminal | Operation::Run,
                 source,
             }
             | DeploymentError::File(source) => source.into(),
-            DeploymentError::Io { operation: Operation::Start(_), source: _ }
+            DeploymentError::Io { operation: Operation::Start, source: _ }
             | DeploymentError::Unplaced { environment: _ }
             | DeploymentError::Unshared { owner: _, category: _ }
             | DeploymentError::Unfixed { category: _ }
             | DeploymentError::Formless { category: _, member: _ } => Self::Unavailable,
-            DeploymentError::Io { operation: Operation::Count, source: _ } | DeploymentError::System { fact: _, source: _ } => Self::OsErr,
-            DeploymentError::Placed { app: _, source } | DeploymentError::Resources { app: _, source } => source.into(),
+            DeploymentError::Io { operation: Operation::Count, source: _ } | DeploymentError::Memory { source: _ } => Self::OsErr,
+            DeploymentError::Resources { app: _, source } => source.into(),
             DeploymentError::Encode(_) | DeploymentError::Undrawn { instance: _, secrets: _ } => Self::Software,
             DeploymentError::Absent { environment: _, held: _ } | DeploymentError::Stranger { app: _, held: _ } | DeploymentError::Bucket { backend: _, fault: Unbucketed::Filed } => Self::Usage,
             DeploymentError::Unset(_) | DeploymentError::Bucket { backend: _, fault: Unbucketed::Tokenless } | DeploymentError::Secretless { project: _, config: _ } => Self::Config,
@@ -291,12 +240,7 @@ impl From<DeploymentError> for ExitCode {
             | DeploymentError::Unheld { label: _ }
             | DeploymentError::Closed { exchange: _ } => Self::Protocol,
             DeploymentError::Driver(errors) => driver(errors.first()),
-            DeploymentError::Docker(errors) => errors.first().into(),
-            DeploymentError::Image(errors) => errors.first().into(),
-            DeploymentError::Supervisor(errors) => errors.first().into(),
-            DeploymentError::Shares(errors) => errors.first().into(),
             DeploymentError::Vendors(source) => Self::from(&source),
-            DeploymentError::Plan(errors) => plan(errors.first()),
             DeploymentError::Store(error) => Self::from(&error),
             DeploymentError::Ended { command: _, cancel: _ } => Self::TempFail,
             DeploymentError::Module { app: _, source } => match source {
@@ -328,8 +272,6 @@ fn bucket(backend: &Name, fault: &Unbucketed, out: &mut fmt::Formatter<'_>) -> f
     }
 }
 
-fn stored(error: &StateError, out: &mut fmt::Formatter<'_>) -> fmt::Result { write!(out, "{}", Report::new(error)) }
-
 #[expect(clippy::ref_option, reason = "`thiserror` hands each field of a variant to its `fmt` function by reference")]
 fn stranger(app: &Name, held: &Option<NEVec<Name>>, out: &mut fmt::Formatter<'_>) -> fmt::Result {
     match held {
@@ -342,7 +284,6 @@ fn stranger(app: &Name, held: &Option<NEVec<Name>>, out: &mut fmt::Formatter<'_>
 
 mod app_file;
 mod apply;
-mod bootstrap;
 mod exec;
 mod fixture;
 mod host;
@@ -358,7 +299,7 @@ mod walk;
 // --- [EXPORTS] -------------------------------------------------------------------------
 
 pub use app_file::cargo::{Holder, Unrooted};
-pub use app_file::{IGNORE_FILE, IGNORE_TEXT, kept};
+pub use app_file::kept;
 pub use apply::apply;
 pub use exec::{exec, local_telemetry};
 pub use fixture::{FixtureLease, release_fixture, start_fixture};

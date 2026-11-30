@@ -6,14 +6,17 @@ use std::path::{Path, PathBuf};
 use std::thread;
 
 use futures::future::OptionFuture;
+use hmac_sha256::Hash;
 use jiff::{SignedDuration, Timestamp};
-use secrecy::SecretString;
+use secrecy::{ExposeSecret as _, SecretString};
 use tokio::signal::unix::{self, SignalKind, signal};
 use tokio::task;
 use tokio::time::{self, Instant};
-use zirbana_document::{Duration, Signal};
+use zirbana_document::{Duration, Name, Signal};
+use zirbana_state::{Store, bucket};
+use zirbana_vendors::cloudflare;
 
-use crate::{Cancel, DeploymentError, Operation, Printed};
+use crate::{Cancel, DeploymentError, Operation, Printed, Unbucketed};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -29,6 +32,12 @@ pub struct Host {
     pub doppler_token: Option<SecretString>,
     pub cloudflare_token: Option<SecretString>,
     pub started: Timestamp,
+}
+
+impl Host {
+    pub(crate) fn cloudflare(&self, backend: &Name) -> Result<&SecretString, DeploymentError> {
+        self.cloudflare_token.as_ref().ok_or_else(|| DeploymentError::Bucket { backend: backend.clone(), fault: Unbucketed::Tokenless })
+    }
 }
 
 // --- [SERVICES] ------------------------------------------------------------------------
@@ -99,6 +108,12 @@ impl Run {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) async fn store(backend: &Name, token: &SecretString) -> Result<Store, DeploymentError> {
+    let verified = cloudflare::verify_token(token).await?;
+    let secret = SecretString::from(hex::encode(Hash::hash(token.expose_secret().as_bytes())));
+    Ok(Store::new(backend.clone(), bucket(backend), cloudflare::endpoint(&verified.account), cloudflare::REGION.to_owned(), verified.id, &secret))
+}
 
 pub fn processors() -> Result<NonZero<usize>, DeploymentError> { thread::available_parallelism().map_err(|source| DeploymentError::Io { operation: Operation::Count, source }) }
 

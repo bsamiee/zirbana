@@ -7,12 +7,12 @@ expression: rows
   "restarted": [],
   "engine": [
     {
-      "thing": "engine",
+      "kind": "engine",
       "name": "1.4.2 user",
       "change": "unchanged"
     },
     {
-      "thing": "timer",
+      "kind": "timer",
       "name": "zirbana.tend",
       "change": "unchanged"
     }
@@ -20,7 +20,7 @@ expression: rows
   "containers": null,
   "daemons": [
     {
-      "thing": "daemon",
+      "kind": "daemon",
       "name": "zirbana.tools.local.sync",
       "change": "load"
     }

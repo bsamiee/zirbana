@@ -3,7 +3,7 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 use std::ffi::OsStr;
-use std::fs::{FileType, TryLockError};
+use std::fs::FileType;
 use std::io;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
@@ -19,24 +19,22 @@ use zirbana_image::{Entry, ImageError, read_entries, read_snapshots, remove_snap
 use zirbana_plan::{EngineHome, Own, Subfolder, kept};
 use zirbana_supervisor::{Endpoint, State, Trim, held, housekeeping, tidied, timed, trimmed};
 
-use crate::host::processors;
-use crate::{DeploymentError, DriverError, Operation};
+use crate::host::{processors, tried};
+use crate::{DeploymentError, DriverError};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn sweep(scope: Scope, home: Option<&Path>) -> Result<(), DeploymentError> {
     let home = home.map_or(EngineHome::System, |home| EngineHome::new(scope, home));
     let bound = processors()?;
-    {
-        let Some(_lock) = locked(home).await? else { return Ok(()) };
-        let (docker, unreached) = match local(SYSTEM, home).await {
-            Ok(docker) => (docker, None),
-            Err(unreached) => (None, Some(unreached)),
-        };
-        let outcome = tidy(docker.as_ref(), home, bound).await;
-        let failed = iter::chain(outcome.err().into_iter().flatten(), unreached.map(DriverError::from)).collect::<Vec<_>>();
-        NEVec::try_from_vec(failed).map_or(Ok(()), |failed| Err(DeploymentError::Driver(failed)))
-    }
+    let Some(_lock) = locked(home).await? else { return Ok(()) };
+    let (docker, unreached) = match local(SYSTEM, home).await {
+        Ok(docker) => (docker, None),
+        Err(unreached) => (None, Some(unreached)),
+    };
+    let outcome = tidy(docker.as_ref(), home, bound).await;
+    let failed = iter::chain(outcome.err().into_iter().flatten(), unreached.map(DriverError::from)).collect::<Vec<_>>();
+    NEVec::try_from_vec(failed).map_or(Ok(()), |failed| Err(DeploymentError::Driver(failed)))
 }
 
 pub(crate) async fn tended(home: &Path, bound: NonZero<usize>) {
@@ -64,21 +62,15 @@ pub(crate) async fn tended(home: &Path, bound: NonZero<usize>) {
 }
 
 async fn locked(home: EngineHome<'_>) -> Result<Option<fs_err::File>, DeploymentError> {
-    let (folder, lock) = (kept(home, Own::Folder), kept(home, Own::TendLock));
-    let file = lock.clone();
-    let taking = task::spawn_blocking(move || -> io::Result<Option<fs_err::File>> {
-        fs_err::create_dir_all(&folder)?;
-        let opened = fs_err::OpenOptions::new().create(true).truncate(false).write(true).open(&file)?;
-        match opened.try_lock() {
-            Ok(()) => Ok(Some(opened)),
-            Err(TryLockError::WouldBlock) => {
-                tracing::info!(lock = %file.display(), "another sweep holds the lock, so this one leaves the folder to it");
-                Ok(None)
-            }
-            Err(TryLockError::Error(source)) => Err(source),
+    let lock = kept(home, Own::TendLock);
+    let taken = task::spawn_blocking(move || -> Result<Option<fs_err::File>, DeploymentError> {
+        let held = tried(&lock, fs_err::File::try_lock)?;
+        if held.is_none() {
+            tracing::info!(lock = %lock.display(), "another sweep holds the lock, so this one leaves the folder to it");
         }
+        Ok(held)
     });
-    taking.await.map_err(io::Error::from).and_then(|taken| taken).map_err(|source| DeploymentError::Io { operation: Operation::Lock(lock), source })
+    taken.await.map_err(io::Error::from)?
 }
 
 async fn tidy(docker: Option<&Docker>, home: EngineHome<'_>, bound: NonZero<usize>) -> Result<(), NEVec<DriverError>> {
