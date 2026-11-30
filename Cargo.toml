@@ -197,7 +197,7 @@ shlex = { version = "2.0.1", default-features = false, features = ["std"] }  # W
 
 # --- [TESTING]
 
-insta = { version = "1.49.0", default-features = false, features = ["json"] }  # Each text the engine renders, as snapshots a person accepts
+insta = { version = "1.49.0", default-features = false, features = ["glob", "json"] }  # Each text the engine renders, as snapshots a person accepts, the app files of every fixture definition through `glob!`, which walks the folder at run time
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }  # Generated cases of a rule that holds for every value
 rstest = { version = "0.29.1", default-features = false }  # Cases of one behavior as rows, each a test of its own
 tempfile = { version = "3.27.0", default-features = false }  # Temporary folders, removed when dropped: a test's, and the folder each definition run writes its document into

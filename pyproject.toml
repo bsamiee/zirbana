@@ -2,13 +2,12 @@
 members = ["packages/python/zirbana"]
 
 [tool.ty.src]
-include = ["packages/python/zirbana", "tests/fixtures"]
+include = ["packages/python/zirbana", "tests/fixtures/definitions"]
 
 [tool.ty.terminal]
 error-on-warning = true
 
 [tool.pyright]
-include = ["tests/fixtures/resources"]
 typeCheckingMode = "strict"
 reportUnnecessaryTypeIgnoreComment = "error"
 

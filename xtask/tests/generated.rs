@@ -19,13 +19,8 @@ const MANIFEST: &str = "packages/javascript/zirbana/package.json";
 fn written() -> Result<(TempDir, PathBuf), XtaskError> {
     let folder = TempDir::new()?;
     let root = folder.path().join("repository");
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/definitions");
     fs_err::create_dir_all(root.join(MANIFEST).with_file_name(""))?;
     fs_err::write(root.join(MANIFEST), format!("{{ \"name\": \"zirbana\", \"version\": \"{}\" }}\n", env!("CARGO_PKG_VERSION")))?;
-    ["portfolio", "app"].iter().try_for_each(|case| {
-        let document = Path::new("tests/fixtures/definitions").join(case).join("document.json");
-        fs_err::create_dir_all(root.join(&document).with_file_name("")).and_then(|()| fs_err::copy(fixtures.join(case).join("document.json"), root.join(document)).map(drop))
-    })?;
     xtask::run(Command::Write, &root)?;
     Ok((folder, root))
 }
@@ -56,14 +51,12 @@ fn check_names_every_drift_at_once_and_write_clears_each_stale_file() -> Result<
     const DESCRIPTION: &str = "zirbana.schema.json";
     const PYTHON: &str = "packages/python/zirbana/python/zirbana/_generated/__init__.py";
     const RELEASED: &str = "packages/python/zirbana/python/zirbana/_generated/_version.py";
-    const APP_FILE: &str = "tests/fixtures/resources/portfolio/portfolio/resources.ts";
     const ORPHAN: &str = "packages/javascript/zirbana/src/generated/gone.ts";
     let (folder, root) = written()?;
     fs_err::write(root.join(MANIFEST), "{ \"version\": \"9.9.9\" }\n")?;
     fs_err::write(root.join(DESCRIPTION), "{}\n")?;
     fs_err::remove_file(root.join(PYTHON))?;
     fs_err::write(root.join(RELEASED), "version = \"9.9.9\"\n")?;
-    fs_err::write(root.join(APP_FILE), "export const resources = () => ({});\n")?;
     fs_err::write(root.join(ORPHAN), "export const gone = {};\n")?;
     fs_err::write(folder.path().join(".gitignore"), "gone.ts\n")?;
     let drifted = || match xtask::run(Command::Check, &root) {
@@ -79,9 +72,9 @@ fn check_names_every_drift_at_once_and_write_clears_each_stale_file() -> Result<
             Err(refused),
     };
     let version = (PathBuf::from(MANIFEST), Some("9.9.9".to_owned()));
-    let stale = [DESCRIPTION, PYTHON, RELEASED, APP_FILE, ORPHAN].map(|path| (PathBuf::from(path), None));
+    let stale = [DESCRIPTION, PYTHON, RELEASED, ORPHAN].map(|path| (PathBuf::from(path), None));
     let want = iter::chain([version.clone()], stale).collect::<BTreeSet<_>>();
-    assert_eq!(drifted()?, want, "the version, the edited, removed, and orphaned files, and the app file of a fixture, whatever an ignore file above the tree names");
+    assert_eq!(drifted()?, want, "the version, and the edited, removed, and orphaned files, whatever an ignore file above the tree names");
     assert_eq!(fs_err::read(root.join(DESCRIPTION))?, b"{}\n", "`check` leaves each file as it found it");
     xtask::run(Command::Write, &root)?;
     let released = fs_err::read_to_string(root.join(RELEASED))?;

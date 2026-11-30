@@ -168,7 +168,7 @@ pub fn written(app: &App, namespace: &str) -> Result<String, fmt::Error> {
     let parameters = parameters.chain(settings.iter().map(|(field, _, _)| format!("\n    string {field}"))).collect::<Vec<_>>().join(",");
     let found = needs.iter().map(|(_, need)| {
         let calls = valued(need).map(|valued| called(need, valued.read, valued.variable.as_ref())).collect::<Vec<_>>();
-        quote!(new($(for call in calls join (, ) => $call)))
+        quote!(new $(format!("{}Values", record(need.category, need.widening)))($(for call in calls join (, ) => $call)))
     });
     let found = found.chain(settings.iter().map(|(_, variable, _)| quote!(Text($(quoted(variable.to_string())))))).collect::<Vec<_>>();
     let helpers = reads(app, &given).into_iter().map(helper);

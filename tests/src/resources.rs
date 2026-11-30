@@ -1,10 +1,13 @@
+use core::fmt::Write as _;
 use core::{assert_matches, fmt};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::string::FromUtf8Error;
 
+use insta::Settings;
 use rstest::rstest;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -20,11 +23,15 @@ use crate::document::decode;
 enum Language {
     TypeScript,
     Python,
+    Rust,
 }
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
-const PORTFOLIO: [(&str, &str); 51] = [
+const IDENTITY: &str = include_str!("../fixtures/definitions/identity/document.json");
+const PORTFOLIO: &str = include_str!("../fixtures/definitions/portfolio/document.json");
+
+const VARIABLES: [(&str, &str); 51] = [
     ("ZIRBANA_API_URL", "https://api.example.com"),
     ("ZIRBANA_CACHE_HOST", "127.0.0.1"),
     ("ZIRBANA_CACHE_PASSWORD", "hush-cache"),
@@ -118,10 +125,14 @@ enum Failure {
     Thrown { message: String },
     #[error(transparent)]
     Document(#[from] DocumentError),
-    #[error("the identity case holds no app `{app}`")]
+    #[error("the case holds no app `{app}`")]
     Absent { app: String },
+    #[error("`{}` sits in no case folder", document.display())]
+    Uncased { document: PathBuf },
     #[error(transparent)]
     Written(#[from] fmt::Error),
+    #[error(transparent)]
+    Placed(#[from] ConfigError),
     #[error(transparent)]
     Decoded(#[from] serde_path_to_error::Error<serde_json::Error>),
     #[error("`{}` takes no app file", project.display())]
@@ -132,7 +143,7 @@ enum Failure {
 
 // --- [FIXTURES]
 
-fn ran(language: Language, file: &Path, variables: &[(&str, &str)], read: &str) -> Result<String, Failure> {
+fn ran(language: Language, app: &App, values: &[(&str, &str)], read: &str) -> Result<String, Failure> {
     const NODE: &str = r#"
 const [file, read] = process.argv.slice(1);
 const [{ resources, fixtures }, { inspect }] = await Promise.all([import(file), import("node:util")]);
@@ -158,25 +169,58 @@ except LookupError as error:
     sys.stderr.write(str(error))
     sys.exit(3)
 "#;
-    let (program, flags, script) = match language {
-        Language::TypeScript => (PathBuf::from("node"), ["--input-type=module", "--eval"].as_slice(), NODE),
-        Language::Python => (Path::new(env!("CARGO_MANIFEST_DIR")).join("../.venv/bin/python"), ["-I", "-B", "-c"].as_slice(), PYTHON),
+    const RUST: &str = r#"
+fn lookup(name: &str) -> Option<String> {
+    VALUES.iter().find(|(property, _)| *property == name).map(|(_, value)| (*value).to_owned())
+}
+
+fn main() {
+    match read() {
+        Ok(text) => print!("{text}"),
+        Err(unset) => {
+            eprint!("{unset}");
+            std::process::exit(3);
+        }
+    }
+}
+"#;
+    let folder = TempDir::new()?;
+    let mut command = match language {
+        Language::TypeScript => {
+            let file = folder.path().join("resources.ts");
+            fs_err::write(&file, typescript::resources::written(app)?)?;
+            let mut node = Command::new("node");
+            node.args(["--input-type=module", "--eval", NODE]).arg(file).arg(read);
+            node
+        }
+        Language::Python => {
+            let file = folder.path().join("resources.py");
+            fs_err::write(&file, python::resources::written(app)?)?;
+            let mut python = Command::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.venv/bin/python"));
+            python.args(["-I", "-B", "-c", PYTHON]).arg(file).arg(read);
+            python
+        }
+        Language::Rust => {
+            let (main, program) = (folder.path().join("main.rs"), folder.path().join("main"));
+            fs_err::create_dir_all(folder.path().join(rust::MODULE))?;
+            fs_err::write(folder.path().join(rust::MODULE).join("mod.rs"), rust::written(app)?)?;
+            fs_err::write(&main, format!("mod backend;\n\nconst VALUES: &[(&str, &str)] = &{values:?};\n{RUST}\nfn read() -> Result<String, backend::Unset> {{\n    Ok({read})\n}}\n"))?;
+            passed(Command::new("rustc").args(["--edition", "2024", "-o"]).arg(&program).arg(main))?;
+            Command::new(program)
+        }
     };
     let inherited = std::env::vars_os().filter(|(name, _)| !name.as_encoded_bytes().starts_with(b"ZIRBANA_"));
-    let output = Command::new(&program).env_clear().envs(inherited).envs(variables.iter().copied()).args(flags).arg(script).arg(file).arg(read).output()?;
+    let output = command.env_clear().envs(inherited).envs(values.iter().copied()).output()?;
     let (stdout, stderr) = (String::from_utf8(output.stdout)?, String::from_utf8(output.stderr)?);
     match output.status.code() {
         Some(0) => Ok(stdout),
         Some(3) => Err(Failure::Thrown { message: stderr }),
-        _ => Err(Failure::Ended { program, status: output.status, printed: stderr }),
+        _ => Err(Failure::Ended { program: PathBuf::from(command.get_program()), status: output.status, printed: stderr }),
     }
 }
 
-fn portfolio(file: &str) -> PathBuf { Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/resources/portfolio/portfolio").join(file) }
-
-fn identity(app: &str) -> Result<App, Failure> {
-    let document = decode(include_str!("../fixtures/definitions/identity/document.json"))?;
-    document.apps.into_iter().find(|stated| stated.id.name().as_ref() == app).ok_or_else(|| Failure::Absent { app: app.to_owned() })
+fn stated(document: &str, app: &str) -> Result<App, Failure> {
+    decode(document)?.apps.into_iter().find(|stated| stated.id.name().as_ref() == app).ok_or_else(|| Failure::Absent { app: app.to_owned() })
 }
 
 fn passed(command: &mut Command) -> Result<(), Failure> {
@@ -185,7 +229,56 @@ fn passed(command: &mut Command) -> Result<(), Failure> {
     output.status.success().ok_or_else(|| Failure::Ended { program: PathBuf::from(command.get_program()), status: output.status, printed })
 }
 
-fn lookup<'values>(values: &'values [(&str, &str)]) -> impl Fn(&str) -> Option<String> + 'values { |name| values.iter().find(|(property, _)| *property == name).map(|(_, value)| (*value).to_owned()) }
+fn tsc(project: &Path) -> Result<(), Failure> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let config = json!({ "extends": root.join("fixtures/tsconfig.json"), "compilerOptions": { "isolatedDeclarations": true, "declaration": true } });
+    fs_err::write(project.join("tsconfig.json"), config.to_string())?;
+    fs_err::write(project.join("package.json"), json!({ "type": "module" }).to_string())?;
+    passed(Command::new(root.join("../node_modules/.bin/tsc")).arg("-p").arg(project))
+}
+
+fn typed(project: &Path, files: &[PathBuf]) -> Result<(), Failure> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    fs_err::write(project.join("pyrightconfig.json"), json!({ "extends": root.join("pyproject.toml") }).to_string())?;
+    passed(Command::new(root.join(".venv/bin/pyright")).arg("--project").arg(project))?;
+    passed(Command::new(root.join(".venv/bin/ty")).arg("check").arg("--project").arg(&root).arg("--extra-search-path").arg(project).args(files))
+}
+
+fn rustc(lib: &Path) -> Result<(), Failure> {
+    let mut rustc = Command::new("rustc");
+    rustc.args(["--edition", "2024", "--crate-type", "lib", "--crate-name", "check", "--emit", "metadata", "-D", "warnings", "--out-dir"]).arg(lib.with_file_name("")).arg(lib);
+    passed(&mut rustc)
+}
+
+fn dotnet(folder: &Path, name: &str) -> Result<(), Failure> {
+    passed(Command::new("dotnet").args(["new", "classlib", "--name", name, "--output"]).arg(folder).env("DOTNET_NOLOGO", "1"))?;
+    passed(Command::new("dotnet").args(["build", "-warnaserror"]).arg(folder).env("DOTNET_NOLOGO", "1").env("DOTNET_CLI_TELEMETRY_OPTOUT", "1"))
+}
+
+#[expect(clippy::disallowed_methods, reason = "`insta::glob!` canonicalizes its base folder inside its own expansion")]
+fn snapshotted(project: &Path, language: &str, written: impl Fn(&Path, &str, &App) -> Result<(PathBuf, String), Failure>) -> Result<Vec<PathBuf>, Failure> {
+    fn cased(project: &Path, language: &str, document: &Path, written: &impl Fn(&Path, &str, &App) -> Result<(PathBuf, String), Failure>) -> Result<Vec<PathBuf>, Failure> {
+        let case = document.parent().and_then(Path::file_name).and_then(OsStr::to_str).ok_or_else(|| Failure::Uncased { document: document.to_owned() })?;
+        let stated = decode(&fs_err::read_to_string(document)?)?;
+        let mut settings = Settings::clone_current();
+        settings.remove_snapshot_suffix();
+        settings.set_prepend_module_to_snapshot(false);
+        stated
+            .apps
+            .iter()
+            .map(|app| {
+                let (file, text) = written(&project.join(case).join(app.id.name().as_ref()), case, app)?;
+                settings.bind(|| insta::assert_snapshot!(format!("{case}-{}-{language}", app.id.name()), &text));
+                fs_err::create_dir_all(file.with_file_name(""))?;
+                fs_err::write(&file, text)?;
+                Ok(file)
+            })
+            .collect()
+    }
+    let mut cases = Vec::new();
+    insta::glob!("../fixtures/definitions", "*/document.json", |document| cases.push(cased(project, language, document, &written)));
+    Ok(cases.into_iter().collect::<Result<Vec<_>, _>>()?.into_iter().flatten().collect())
+}
 
 fn placed(files: &[(&str, &str)]) -> Result<PathBuf, ConfigError> {
     let configs = files.iter().map(|(path, text)| Config::read(PathBuf::from(path), text).map(|config| (PathBuf::from(path), config))).collect::<Result<BTreeMap<_, _>, _>>()?;
@@ -202,7 +295,6 @@ fn packaged(pyproject: &str, held: &[&str]) -> Result<PathBuf, ConfigError> {
 #[rstest]
 #[case::typescript(
     Language::TypeScript,
-    "resources.ts",
     concat!(
         "(() => { const found = resources(); process.env.ZIRBANA_CACHE_PORT = '1'; return [typeof found.cache.port, found.cache.port, resources().cache.port, ",
         "found.sessions.port, typeof found.media.tls, found.media.tls, found.db.tls, found.jobs.store, found.files.forcePathStyle].join(' '); })()",
@@ -211,22 +303,21 @@ fn packaged(pyproject: &str, held: &[&str]) -> Result<PathBuf, ConfigError> {
 )]
 #[case::python(
     Language::Python,
-    "resources.py",
     concat!(
         "(lambda found: (os.environ.update(ZIRBANA_CACHE_PORT='1'), ' '.join(map(str, (type(found.cache.port).__name__, found.cache.port, ",
         "file.resources().cache.port, found.sessions.port, type(found.media.tls).__name__, found.media.tls, found.db.tls, found.jobs.store))))[1])(file.resources())",
     ),
     "int 6380 1 65535 bool True False postgres"
 )]
-fn record_types_each_value_as_the_variables_stand_at_each_call(#[case] language: Language, #[case] file: &str, #[case] read: &str, #[case] want: &str) -> Result<(), Failure> {
-    assert_eq!(ran(language, &portfolio(file), &PORTFOLIO, read)?, want, "a port of 1 and of 65535 as a number, `true` and `false` as a boolean, a store as its word");
+fn record_types_each_value_as_the_variables_stand_at_each_call(#[case] language: Language, #[case] read: &str, #[case] want: &str) -> Result<(), Failure> {
+    assert_eq!(ran(language, &stated(PORTFOLIO, "portfolio")?, &VARIABLES, read)?, want, "a port of 1 and of 65535 as a number, `true` and `false` as a boolean, a store as its word");
     Ok(())
 }
 
 #[rstest]
-#[case::typescript(Language::TypeScript, "resources.ts", "resources()")]
-#[case::python(Language::Python, "resources.py", "file.resources()")]
-fn resources_fail_once_naming_every_variable_unset_or_malformed(#[case] language: Language, #[case] file: &str, #[case] read: &str) {
+#[case::typescript(Language::TypeScript, "resources()")]
+#[case::python(Language::Python, "file.resources()")]
+fn resources_fail_once_naming_every_variable_unset_or_malformed(#[case] language: Language, #[case] read: &str) -> Result<(), Failure> {
     let changes = [
         ("ZIRBANA_CACHE_PORT", Some("+6380")),
         ("ZIRBANA_DB_PORT", Some("05432")),
@@ -237,7 +328,7 @@ fn resources_fail_once_naming_every_variable_unset_or_malformed(#[case] language
         ("ZIRBANA_LOG_LEVEL", None),
     ];
     let set = |name: &'static str, held: &'static str| changes.iter().find(|(changed, _)| *changed == name).map_or(Some(held), |(_, value)| *value).map(|value| (name, value));
-    let variables = PORTFOLIO.iter().filter_map(|&(name, held)| set(name, held)).collect::<Vec<_>>();
+    let variables = VARIABLES.iter().filter_map(|&(name, held)| set(name, held)).collect::<Vec<_>>();
     let want = concat!(
         r#"app portfolio cannot read its resources: ZIRBANA_CACHE_PORT holds "+6380", not a port from 1 to 65535, "#,
         r#"ZIRBANA_DB_PORT holds "05432", not a port from 1 to 65535, ZIRBANA_EVENTS_TLS holds "True", not true or false, "#,
@@ -245,14 +336,14 @@ fn resources_fail_once_naming_every_variable_unset_or_malformed(#[case] language
         r#"ZIRBANA_SESSIONS_PORT holds "65536", not a port from 1 to 65535, ZIRBANA_LOG_LEVEL is not set: "#,
         "start it with `zirbana exec portfolio -- <command>`",
     );
-    let refused = ran(language, &portfolio(file), &variables, read);
+    let refused = ran(language, &stated(PORTFOLIO, "portfolio")?, &variables, read);
     assert_matches!(refused, Err(Failure::Thrown { message }) if message == want, "each fault of each record and setting, in declaration order, in one refusal");
+    Ok(())
 }
 
 #[rstest]
 #[case::typescript(
     Language::TypeScript,
-    "resources.ts",
     concat!(
         "(() => { const found = resources(); return [[found.db.password, found.db.url, found.db.poolUrl, found.db.readUrl, found.files.secretAccessKey, ",
         "found.stripeKey].join(' '), JSON.stringify(found), inspect(found, { depth: null })].join('\\n'); })()",
@@ -260,14 +351,13 @@ fn resources_fail_once_naming_every_variable_unset_or_malformed(#[case] language
 )]
 #[case::python(
     Language::Python,
-    "resources.py",
     concat!(
         "(lambda found: '\\n'.join((' '.join((found.db.password, found.db.url, found.db.pool_url, found.db.read_url, found.files.secret_access_key, ",
         "found.stripe_key)), repr(found), str(found))))(file.resources())",
     )
 )]
-fn printed_record_hides_each_secret_that_app_code_reads_as_plain_text(#[case] language: Language, #[case] file: &str, #[case] read: &str) -> Result<(), Failure> {
-    let found = ran(language, &portfolio(file), &PORTFOLIO, read)?;
+fn printed_record_hides_each_secret_that_app_code_reads_as_plain_text(#[case] language: Language, #[case] read: &str) -> Result<(), Failure> {
+    let found = ran(language, &stated(PORTFOLIO, "portfolio")?, &VARIABLES, read)?;
     let (plain, printed) = found.split_once('\n').map_or((found.as_str(), None), |(plain, printed)| (plain, Some(printed)));
     let want = concat!(
         "hush-db postgresql://portfolio_db:hush-db@127.0.0.1:5432/portfolio_db postgresql://portfolio_db:hush-db@127.0.0.1:6432/portfolio_db ",
@@ -282,7 +372,6 @@ fn printed_record_hides_each_secret_that_app_code_reads_as_plain_text(#[case] la
 #[rstest]
 #[case::typescript(
     Language::TypeScript,
-    "resources.ts",
     "JSON.stringify([fixtures.jobs, fixtures.uploads, fixtures.db])",
     json!([
         "queue",
@@ -292,7 +381,6 @@ fn printed_record_hides_each_secret_that_app_code_reads_as_plain_text(#[case] la
 )]
 #[case::python(
     Language::Python,
-    "resources.py",
     concat!(
         "json.dumps([json.loads(file.fixtures.jobs.request), json.loads(file.fixtures.uploads.request), json.loads(file.fixtures.db.request), ",
         "file.fixtures.uploads.record.__name__])",
@@ -304,14 +392,71 @@ fn printed_record_hides_each_secret_that_app_code_reads_as_plain_text(#[case] la
         "Queue",
     ])
 )]
-fn fixtures_hold_each_request_in_its_document_form(#[case] language: Language, #[case] file: &str, #[case] read: &str, #[case] want: Value) -> Result<(), Failure> {
-    let found = ran(language, &portfolio(file), &[], read)?;
+fn fixtures_hold_each_request_in_its_document_form(#[case] language: Language, #[case] read: &str, #[case] want: Value) -> Result<(), Failure> {
+    let found = ran(language, &stated(PORTFOLIO, "portfolio")?, &[], read)?;
     let found = serde_path_to_error::deserialize::<_, Value>(&mut serde_json::Deserializer::from_str(&found))?;
     assert_eq!(found, want, "a word and a record request as `document.json` states them, a `structure` folder from the definition root, and the record class where the file names one");
     Ok(())
 }
 
 // --- [RECORDS]
+
+#[test]
+fn typescript_app_code_reads_each_field_typed_and_tsc_refuses_a_misspelt_field_and_a_write() -> Result<(), Failure> {
+    const SERVER: &str = r#"import { fixtures, resources, type RelationalDatabase } from "./resources.ts";
+
+const { db, events, files, jobs } = resources();
+const port: number = db.port;
+const pooled: string = db.poolUrl;
+const replica: string = db.readUrl;
+const encrypted: boolean = db.tls;
+const store: "postgres" = jobs.store;
+const streamed: "postgres" = events.store;
+const reader: string = events.app;
+const { endpoint, region, forcePathStyle, requestChecksumCalculation } = files;
+const addressed: { readonly forcePathStyle: true; readonly requestChecksumCalculation: "WHEN_REQUIRED" } = { forcePathStyle, requestChecksumCalculation };
+const reached = (database: RelationalDatabase): string => `${database.host}:${database.port}`;
+const extension: "vector" = fixtures.db.postgres.extensions[0];
+// @ts-expect-error
+db.poolURL;
+// @ts-expect-error
+db.port = 1;
+
+export const read: readonly unknown[] = [port, pooled, replica, encrypted, store, streamed, reader, endpoint, region, addressed, reached(db), extension];
+"#;
+    let project = TempDir::new()?;
+    fs_err::write(project.path().join("resources.ts"), typescript::resources::written(&stated(PORTFOLIO, "portfolio")?)?)?;
+    fs_err::write(project.path().join("server.ts"), SERVER)?;
+    tsc(project.path())
+}
+
+#[test]
+fn python_app_code_reads_each_field_typed_and_pyright_and_ty_refuse_a_misspelt_field_and_a_write() -> Result<(), Failure> {
+    const SERVER: &str = r#"import typing
+
+from resources import RelationalDatabase, fixtures, resources
+
+r = resources()
+port: int = r.db.port
+pooled: str = r.db.pool_url
+replica: str = r.db.read_url
+encrypted: bool = r.db.tls
+store: typing.Literal["postgres"] = r.jobs.store
+streamed: typing.Literal["postgres"] = r.events.store
+reader: str = r.events.app
+prefix: str = r.cache.prefix
+secret: str = r.files.secret_access_key
+record: type[RelationalDatabase] = fixtures.db.record
+request: str = fixtures.db.request
+r.db.poolurl  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]  # ty: ignore[missing-attribute]
+r.db.port = 1  # pyright: ignore[reportAttributeAccessIssue]  # ty: ignore[invalid-assignment]
+"#;
+    let project = TempDir::new()?;
+    let (file, server) = (project.path().join("resources.py"), project.path().join("server.py"));
+    fs_err::write(&file, python::resources::written(&stated(PORTFOLIO, "portfolio")?)?)?;
+    fs_err::write(&server, SERVER)?;
+    typed(project.path(), &[file, server])
+}
 
 #[test]
 fn typescript_identity_and_its_client_form_are_two_interfaces_tsc_passes() -> Result<(), Failure> {
@@ -322,32 +467,16 @@ export const auth = (found: Api): Identity => found.auth;
 export const login = (found: Web): IdentityConfidentialClient => found.auth;
 export const callback = (client: IdentityConfidentialClient): string => client.callback;
 ";
-    const TSCONFIG: &str = r#"{
-    "compilerOptions": {
-        "strict": true,
-        "exactOptionalPropertyTypes": true,
-        "isolatedDeclarations": true,
-        "declaration": true,
-        "emitDeclarationOnly": true,
-        "outDir": "out",
-        "module": "nodenext",
-        "allowImportingTsExtensions": true,
-        "noUnusedLocals": true,
-        "types": []
-    }
-}
-"#;
     let project = TempDir::new()?;
-    fs_err::write(project.path().join("api.ts"), typescript::resources::written(&identity("api")?)?)?;
-    fs_err::write(project.path().join("web.ts"), typescript::resources::written(&identity("web")?)?)?;
+    fs_err::write(project.path().join("api.ts"), typescript::resources::written(&stated(IDENTITY, "api")?)?)?;
+    fs_err::write(project.path().join("web.ts"), typescript::resources::written(&stated(IDENTITY, "web")?)?)?;
     fs_err::write(project.path().join("check.ts"), CHECK)?;
-    fs_err::write(project.path().join("tsconfig.json"), TSCONFIG)?;
-    passed(Command::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("../node_modules/.bin/tsc")).arg("-p").arg(project.path()))
+    tsc(project.path())
 }
 
 #[test]
 fn python_identity_and_its_client_form_are_two_record_classes() -> Result<(), Failure> {
-    const IDENTITY: [(&str, &str); 9] = [
+    const IDENTITY_VARIABLES: [(&str, &str); 9] = [
         ("ZIRBANA_AUTH_AUDIENCE", "301"),
         ("ZIRBANA_AUTH_CALLBACK", "https://web.example.com/auth/callback"),
         ("ZIRBANA_AUTH_CLIENT_ID", "web-client"),
@@ -358,12 +487,8 @@ fn python_identity_and_its_client_form_are_two_record_classes() -> Result<(), Fa
         ("ZIRBANA_AUTH_SCOPES", "openid profile"),
         ("ZIRBANA_AUTH_TLS", "true"),
     ];
-    let folder = TempDir::new()?;
-    let (api, web) = (folder.path().join("api.py"), folder.path().join("web.py"));
-    fs_err::write(&api, python::resources::written(&identity("api")?)?)?;
-    fs_err::write(&web, python::resources::written(&identity("web")?)?)?;
     let read = "(lambda found: ' '.join((type(found.auth).__name__, getattr(found.auth, 'callback', '-'))))(file.resources())";
-    let found = (ran(Language::Python, &api, &IDENTITY, read)?, ran(Language::Python, &web, &IDENTITY, read)?);
+    let found = (ran(Language::Python, &stated(IDENTITY, "api")?, &IDENTITY_VARIABLES, read)?, ran(Language::Python, &stated(IDENTITY, "web")?, &IDENTITY_VARIABLES, read)?);
     assert_eq!(found, ("Identity -".to_owned(), "IdentityConfidentialClient https://web.example.com/auth/callback".to_owned()), "the record class of each form, each built");
     Ok(())
 }
@@ -380,12 +505,10 @@ pub fn callback(client: &web::IdentityConfidentialClient) -> &str { &client.call
     let root = TempDir::new()?;
     for app in ["api", "web"] {
         fs_err::create_dir_all(root.path().join(app))?;
-        fs_err::write(root.path().join(app).join("mod.rs"), rust::written(&identity(app)?)?)?;
+        fs_err::write(root.path().join(app).join("mod.rs"), rust::written(&stated(IDENTITY, app)?)?)?;
     }
     fs_err::write(root.path().join("lib.rs"), CHECK)?;
-    let mut rustc = Command::new("rustc");
-    rustc.args(["--edition", "2024", "--crate-type", "lib", "--crate-name", "check", "--emit", "metadata", "-D", "warnings", "--out-dir"]).arg(root.path()).arg(root.path().join("lib.rs"));
-    passed(&mut rustc)
+    rustc(&root.path().join("lib.rs"))
 }
 
 #[test]
@@ -400,61 +523,95 @@ public static class Check
 }
 ";
     let folder = TempDir::new()?;
-    passed(Command::new("dotnet").args(["new", "classlib", "--name", "Web", "--output"]).arg(folder.path()).env("DOTNET_NOLOGO", "1"))?;
     let project = folder.path().join("Web.csproj");
     let (file, namespace) = csharp::placed(&project).ok_or(Failure::Unplaced { project })?;
     fs_err::create_dir_all(file.with_file_name(""))?;
-    fs_err::write(&file, csharp::written(&identity("web")?, &namespace)?)?;
-    fs_err::write(file.with_file_name("Api.g.cs"), csharp::written(&identity("api")?, &csharp::namespace("Api"))?)?;
+    fs_err::write(&file, csharp::written(&stated(IDENTITY, "web")?, &namespace)?)?;
+    fs_err::write(file.with_file_name("Api.g.cs"), csharp::written(&stated(IDENTITY, "api")?, &csharp::namespace("Api"))?)?;
     fs_err::write(folder.path().join("Check.cs"), CHECK)?;
-    passed(Command::new("dotnet").args(["build", "-warnaserror"]).arg(folder.path()).env("DOTNET_NOLOGO", "1").env("DOTNET_CLI_TELEMETRY_OPTOUT", "1"))
+    dotnet(folder.path(), "Web")
 }
 
 #[test]
-#[cfg_attr(dylint_lib = "rasm_lints", expect(stringified_error, reason = "The printed text is the behavior under test: it holds no secret"))]
-fn rust_records_read_from_a_lookup_type_each_value_and_hide_each_secret_from_debug() -> Result<(), backend::Unset> {
-    let read = lookup(&PROPERTIES);
-    let (db, jobs, files) = (backend::RelationalDatabase::read(&read)?, backend::Queue::read(&read)?, backend::ObjectStorage::read(&read)?);
+fn rust_records_read_from_a_lookup_type_each_value_and_hide_each_secret_from_debug() -> Result<(), Failure> {
+    const READ: &str = concat!(
+        "{ let (db, jobs, files) = (backend::RelationalDatabase::read(&lookup)?, backend::Queue::read(&lookup)?, backend::ObjectStorage::read(&lookup)?); ",
+        "let (port, tls): (std::num::NonZero<u16>, bool) = (db.port, db.tls); ",
+        r#"let plain = format!("{} {port} {tls} {} {} {} {}", db.host, db.password, db.pool_url, jobs.store, files.force_path_style); "#,
+        "let resources = backend::Resources { cache: backend::Cache::read(&lookup)?, db, events: backend::Stream::read(&lookup)?, files, jobs, ",
+        "media: backend::ObjectStorage::read(&lookup)?, sessions: backend::KeyValue::read(&lookup)?, uploads: backend::Queue::read(&lookup)?, ",
+        r#"api_url: "https://api.example.com".to_owned(), log_level: "warn".to_owned(), stripe_key: "sk_test_hush".to_owned() }; "#,
+        r#"format!("{plain}\n{resources:?}") }"#,
+    );
+    let found = ran(Language::Rust, &stated(PORTFOLIO, "portfolio")?, &PROPERTIES, READ)?;
+    let (plain, printed) = found.split_once('\n').map_or((found.as_str(), None), |(plain, printed)| (plain, Some(printed)));
     assert_eq!(
-        (db.host.as_str(), db.port.get(), db.tls, db.password.as_str(), db.pool_url.as_str(), jobs.store.to_string(), files.force_path_style),
-        ("127.0.0.1", 5432, true, "hush-password", "postgresql://portfolio_db:hush-password@127.0.0.1:6432/portfolio_db", "postgres".to_owned(), true),
+        plain, "127.0.0.1 5432 true hush-password postgresql://portfolio_db:hush-password@127.0.0.1:6432/portfolio_db postgres true",
         "each value by its property's name, a port as `NonZero<u16>`, `TLS` as a `bool`, a store as its word, each secret as the plain text it is"
     );
-    let resources = backend::Resources {
-        cache: backend::Cache::read(&read)?,
-        db,
-        events: backend::Stream::read(&read)?,
-        files,
-        jobs,
-        media: backend::ObjectStorage::read(&read)?,
-        sessions: backend::KeyValue::read(&read)?,
-        uploads: backend::Queue::read(&read)?,
-        api_url: "https://api.example.com".to_owned(),
-        log_level: "warn".to_owned(),
-        stripe_key: "sk_test_hush".to_owned(),
-    };
-    let printed = format!("{resources:?}");
-    assert_eq!((printed.matches("hush").count(), printed.matches("portfolio-files").count(), printed.contains("warn")), (0, 2, true), "`Debug` holds no secret: {printed}");
+    let counted = printed.map(|text| (text.matches("hush").count(), text.matches("portfolio-files").count(), text.contains("warn")));
+    assert_eq!(counted, Some((0, 2, true)), "`Debug` holds no secret: {printed:?}");
     Ok(())
 }
 
 #[test]
-#[cfg_attr(dylint_lib = "rasm_lints", expect(stringified_error, reason = "The printed text is the behavior under test: each fault named once"))]
-fn rust_record_read_names_every_property_unset_or_malformed_once() {
-    let read = backend::Cache::read(&lookup(&[("PORT", "0"), ("USER", "u"), ("PASSWORD", "p"), ("PREFIX", "c:"), ("URL", "redis://u:p@127.0.0.1:6380"), ("TLS", "1")]));
+#[expect(clippy::literal_string_with_formatting_args, reason = "The literal is Rust source the compiled program reads, whose own `format!` takes its arguments")]
+fn rust_record_read_names_every_property_unset_or_malformed_once() -> Result<(), Failure> {
+    let read = r#"match backend::Cache::read(&lookup) { Ok(_) => String::new(), Err(unset) => format!("{unset}\n{unset:?}") }"#;
+    let found = ran(Language::Rust, &stated(PORTFOLIO, "portfolio")?, &[("PORT", "0"), ("USER", "u"), ("PASSWORD", "p"), ("PREFIX", "c:"), ("URL", "redis://u:p@127.0.0.1:6380"), ("TLS", "1")], read)?;
     let want = concat!(
         r#"app portfolio cannot read its resources: HOST is not set, PORT holds "0", not a port from 1 to 65535, TLS holds "1", not true or false: "#,
         "start it with `zirbana exec portfolio -- <command>`",
     );
-    assert_matches!(read, Err(unset) if [unset.to_string(), format!("{unset:?}")] == [want, want], "`Display` and the `Debug` a `main` prints");
+    assert_eq!(found, format!("{want}\n{want}"), "`Display` and the `Debug` a `main` prints");
+    Ok(())
 }
 
 #[test]
-fn rust_fixture_pairs_its_request_with_the_reading_of_its_record() -> Result<(), backend::Unset> {
-    let (request, read): backend::Fixture<backend::Queue> = backend::fixtures::UPLOADS;
-    assert_eq!(request, r#"{"receive":{"queue":{"queue":{"name":"uploads"}}}}"#, "the request as `document.json` states it");
-    assert_eq!(read(&lookup(&PROPERTIES))?.name, "portfolio_jobs", "the queue record read from a fixture's answer");
+fn rust_fixture_pairs_its_request_with_the_reading_of_its_record() -> Result<(), Failure> {
+    let read = r#"{ let (request, built): backend::Fixture<backend::Queue> = backend::fixtures::UPLOADS; format!("{request}\n{}", built(&lookup)?.name) }"#;
+    let found = ran(Language::Rust, &stated(PORTFOLIO, "portfolio")?, &PROPERTIES, read)?;
+    assert_eq!(found, "{\"receive\":{\"queue\":{\"queue\":{\"name\":\"uploads\"}}}}\nportfolio_jobs", "the request as `document.json` states it, and the queue record read from a fixture's answer");
     Ok(())
+}
+
+// --- [COMPILERS]
+
+#[test]
+fn typescript_app_file_of_every_definition_passes_tsc() -> Result<(), Failure> {
+    let project = TempDir::new()?;
+    snapshotted(project.path(), "typescript", |folder, _, app| Ok((typescript::tsconfig::path(folder, &BTreeMap::new(), &BTreeMap::new())?, typescript::resources::written(app)?)))?;
+    tsc(project.path())
+}
+
+#[test]
+fn python_app_file_of_every_definition_passes_pyright_and_ty() -> Result<(), Failure> {
+    let project = TempDir::new()?;
+    let files = snapshotted(project.path(), "python", |folder, _, app| {
+        let packages = python::resources::packages(folder, &format!("[project]\nname = \"{}\"", app.id.name()))?;
+        Ok((packages.path(&BTreeSet::new()), python::resources::written(app)?))
+    })?;
+    typed(project.path(), &files)
+}
+
+#[test]
+fn rust_app_file_of_every_definition_passes_rustc() -> Result<(), Failure> {
+    let project = TempDir::new()?;
+    let files = snapshotted(project.path(), "rust", |folder, _, app| Ok((folder.join(rust::MODULE).join("mod.rs"), rust::written(app)?)))?;
+    let lib = project.path().join("lib.rs");
+    fs_err::write(&lib, files.iter().enumerate().try_fold(String::new(), |mut modules, (index, file)| writeln!(modules, "#[path = \"{}\"]\npub mod app{index};", file.display()).map(|()| modules))?)?;
+    rustc(&lib)
+}
+
+#[test]
+fn csharp_app_file_of_every_definition_passes_dotnet_build() -> Result<(), Failure> {
+    let folder = TempDir::new()?;
+    snapshotted(folder.path(), "csharp", |within, case, app| {
+        let project = within.join(format!("{case}.{}.csproj", app.id.name()));
+        let (file, namespace) = csharp::placed(&project).ok_or(Failure::Unplaced { project })?;
+        Ok((file, csharp::written(app, &namespace)?))
+    })?;
+    dotnet(folder.path(), "Apps")
 }
 
 // --- [PLACEMENT]
@@ -554,14 +711,3 @@ fn python_project_naming_no_one_package_is_refused_at_its_path(#[case] pyproject
 fn csharp_file_sits_beside_a_csharp_project_in_the_namespace_dotnet_new_writes(#[case] project: &str, #[case] want: Option<(&str, &str)>) {
     assert_eq!(csharp::placed(Path::new(project)), want.map(|(file, namespace)| (PathBuf::from(file), namespace.to_owned())), "project `{project}`");
 }
-
-// --- [COMPOSITION] ---------------------------------------------------------------------
-
-#[rustfmt::skip]
-#[expect(clippy::disallowed_methods, clippy::inline_trait_bounds, clippy::std_instead_of_core, unreachable_pub, reason = "Lints of this repository alone, which an app does not run")]
-#[cfg_attr(
-    dylint_lib = "rasm_lints",
-    expect(discarded_error, manual_error_impl, single_reader, stringified_error, reason = "Rasm's lints, which an app's `std` alone does not meet, its fixtures an app's to read")
-)]
-#[path = "../fixtures/resources/portfolio/portfolio/backend/mod.rs"]
-mod backend;
