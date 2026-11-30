@@ -287,7 +287,7 @@ Every edge form gives each host it serves a certificate, a removal of a dead mac
 Under the self-hosted form:
 - Each host is an A and AAAA record per machine with a public address, DNS-only, at a 60 s TTL, Cloudflare's floor outside Enterprise
 - Firewall opens 443 and each `{ tcp }` route's port on those machines
-- Every machine with a public address runs an edge check every 10 s, a step of `tend` on its own timer, pinging each peer's public address
+- Every machine with a public address runs an edge check every 10 s, a step of housekeeping on its own timer, pinging each peer's public address
 - 3 failures in a row take the environment's edge lock in the store
 - Where the vendor holds a movable address, as DigitalOcean's reserved IPs within a region, records name it and a peer takes it over
 - Elsewhere the dead machine's records leave every host in one batch call, and 3 passes in a row return them
@@ -348,7 +348,7 @@ Moving between the forms:
 Certificates of self-hosted hosts are the engine's, never a proxy's:
 - Engine orders one certificate per name by ACME DNS-01 through `instant-acme`, holds it in the store, and writes it to every proxy
 - Proxies ordering their own fail: 2 Traefik instances under HTTP-01 got one certificate and one 403
-- Renewal is a step of `tend`'s system timer on an environment's machines, inside the window ACME Renewal Information gives
+- Renewal is a step of the housekeeping system timer on an environment's machines, inside the window ACME Renewal Information gives
 - Renewals take their environment unit's lock in the store, so one machine renews, and write the certificate to every proxy
 - Certificates are files under `'machine'` and Secrets under `'cluster'`, from one record
 

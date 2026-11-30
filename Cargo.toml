@@ -250,6 +250,7 @@ use_debug = "deny"  # `{:?}` in format strings, text people read renders through
 allow_attributes = "deny"  # `#[allow]` on lints, `#[expect]` reports once the suppressed lint stops firing
 allow_attributes_without_reason = "deny"  # `#[expect]` and `#[allow]` without `reason`, each suppression names the fact excusing it
 cfg_not_test = "deny"  # `#[cfg(not(test))]` code, tests run what product runs
+deprecated_attributes_without_note = "deny"  # `#[deprecated]` without `note`, each deprecation names its replacement
 redundant_test_prefix = "deny"  # `test_` prefixes on `#[test]` functions, each fact is stated once
 
 # --- [RESULTS]
@@ -398,7 +399,7 @@ missing_crate_level_docs = "allow"  # Asks for `//!` docs atop every crate, name
 # --- [DYLINT]
 
 [workspace.metadata.dylint]
-libraries = [{ git = "https://github.com/bsamiee/Rasm", rev = "1d50a48ff990bffcd67bc611dbf6e77405648206", pattern = "tools/dylint" }]
+libraries = [{ git = "https://github.com/bsamiee/Rasm", rev = "ac0261c16894cddcad3fa959beadc9cbec0e1b63", pattern = "tools/dylint" }]
 
 # --- [PROFILES] -------------------------------------------------------------------------
 

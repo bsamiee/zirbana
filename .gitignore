@@ -12,6 +12,6 @@ __pycache__/
 /packages/javascript/*/dist/
 *.tsbuildinfo
 
-# Build output a .NET tool restores beside the trial material
-live-tests/tests/**/obj/
-live-tests/tests/**/bin/
+# Build output of every .NET project
+obj/
+bin/

@@ -21,20 +21,20 @@ Comparison to Pulumi is general. Owner's words: "the pilumi like thing shouldn't
 
 Statements the owner made while describing it, each beside a plain reading:
 
-| [INDEX] | [READING]                                                            | [OWNER_WORDS]                                                            |
-| :-----: | :------------------------------------------------------------------- | :----------------------------------------------------------------------- |
-|  [01]   | New product in a new repository, planned before it is built          | "we will map it out and fully define/understand the end state"           |
-|  [02]   | Documents are written here and move there                            | "we will do our resarch/etc here, but make a new repo and move to docs"  |
-|  [03]   | Rasm is fixed afterwards, as a consumer                              | "then we can finally come back to rasm and fix things"                   |
-|  [04]   | Workers and daemons are separate packages, uncoupled from the others | "they just have the fields/etc to accept a 'thing' if needed"            |
-|  [05]   | Vendor integrations are packages of this product                     | "not adapters for something like hostinger but its package intefration"  |
-|  [06]   | Docker is the one container engine                                   | "jus docker"                                                             |
-|  [07]   | Colima on a Mac is set up by this product, Linux runs Docker         | "on a mac, it has colima fully confugred ... on linux it just is docker" |
-|  [08]   | macOS and Linux alone                                                | "its just unix, mac/linux keeps it simpler"                              |
-|  [09]   | No dependence on one project's mise or pitchfork setup               | "shouldn't need a mise/pitchfork/etc setup we have now"                  |
-|  [10]   | Cluster or not is set once at the highest level                      | "the highest level thing defined/set, so the subsequent shapes ..."      |
-|  [11]   | Hosts are a field, any number of them                                | "a filed to set a host, so we can jusst swap ... even if we define 100"  |
-|  [12]   | Self-hosted or hosted is a higher-level value with a default         | "so its not a per line item thing"                                       |
-|  [13]   | Each part arrives fully set, and a consumer writes one row           | "sockets, ports, priviliege/etc its all set"                             |
-|  [14]   | Each category holds its best open-source members                     | "the newest/most capable so that we can set those as choice"             |
-|  [15]   | Daemons are declared like a logger and accepted by other shapes      | "you can build/make a daemon like a logger and its confgired already"    |
+| [INDEX] | [READING]                                                    | [OWNER_WORDS]                                                            |
+| :-----: | :----------------------------------------------------------- | :----------------------------------------------------------------------- |
+|  [01]   | New product in a new repository, planned before it is built  | "we will map it out and fully define/understand the end state"           |
+|  [02]   | Documents are written here and move there                    | "we will do our resarch/etc here, but make a new repo and move to docs"  |
+|  [03]   | Rasm is fixed afterwards, as a consumer                      | "then we can finally come back to rasm and fix things"                   |
+|  [04]   | Workers and daemons are separate, uncoupled packages         | "they just have the fields/etc to accept a 'thing' if needed"            |
+|  [05]   | Vendor integrations are packages of this product             | "not adapters for something like hostinger but its package intefration"  |
+|  [06]   | Docker is the one container engine                           | "jus docker"                                                             |
+|  [07]   | Colima on a Mac is set up by this product, Linux runs Docker | "on a mac, it has colima fully confugred ... on linux it just is docker" |
+|  [08]   | Linux and macOS alone                                        | "its just unix, mac/linux keeps it simpler"                              |
+|  [09]   | No dependence on one project's mise or pitchfork setup       | "shouldn't need a mise/pitchfork/etc setup we have now"                  |
+|  [10]   | Cluster or not is set once at the highest level              | "the highest level thing defined/set, so the subsequent shapes ..."      |
+|  [11]   | Hosts are a field, any number of them                        | "a filed to set a host, so we can jusst swap ... even if we define 100"  |
+|  [12]   | Self-hosted or hosted is a higher-level value with a default | "so its not a per line item thing"                                       |
+|  [13]   | Each part arrives fully set, and a consumer writes one row   | "sockets, ports, priviliege/etc its all set"                             |
+|  [14]   | Each category holds its best open-source members             | "the newest/most capable so that we can set those as choice"             |
+|  [15]   | Daemons are declared like a logger, accepted by other shapes | "you can build/make a daemon like a logger and its confgired already"    |

@@ -23,10 +23,11 @@ defaults:
 jobs:
     pin:
         name: Pin
-        runs-on: ubuntu-slim
-        timeout-minutes: 5
+        runs-on: ubuntu-26.04
+        timeout-minutes: 30
         permissions:
             contents: read
+            packages: read # reads the published index from GHCR
         outputs:
             base: ${{ steps.pin.outputs.base }}
             toolchain: ${{ steps.pin.outputs.toolchain }}
@@ -34,13 +35,32 @@ jobs:
             names: ${{ steps.pin.outputs.names }}
             references: ${{ steps.pin.outputs.references }}
         steps:
-            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+            - &checkout
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:
                   persist-credentials: false
-                  sparse-checkout: crates/catalog/src/postgres.rs
-                  sparse-checkout-cone-mode: false
+            - &ghcr
+              uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+              with:
+                  registry: ghcr.io
+                  username: ${{ github.actor }}
+                  password: ${{ github.token }}
+            - &hub
+              uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+              with:
+                  registry: docker.io
+                  username: ${{ secrets.DOCKERHUB_USERNAME }}
+                  password: ${{ secrets.DOCKERHUB_TOKEN }}
+            - &toolchain
+              run: rustup toolchain install
+            - &regctl
+              uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
+              with:
+                  install_args: regctl hk
+                  cache: false
             - id: pin
-              run: |-
+              run: |- # The bases the bump moves each pin to, which the build takes, so the pull request moving a base carries the digests built from it
+                  cargo xtask bump
                   base=$(grep -oP '^\s+base: "\K[^"]+' "${SOURCE}")
                   toolchain=$(grep -oP '^\s+toolchain: "\K[^"]+' "${SOURCE}")
                   epoch=$(grep -oP '^\s+epoch: \K[0-9_]+' "${SOURCE}")
@@ -75,18 +95,8 @@ jobs:
               with:
                   driver: docker-container
                   driver-opts: image=moby/buildkit:v0.29.0@sha256:0039c1d47e8748b5afea56f4e85f14febaf34452bd99d9552d2daa82262b5cc5 # The BuildKit the runner's Docker 29.4.2 embeds, whose solve the live test compares
-            - &ghcr
-              uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-              with:
-                  registry: ghcr.io
-                  username: ${{ github.actor }}
-                  password: ${{ github.token }}
-            - &hub
-              uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-              with:
-                  registry: docker.io
-                  username: ${{ secrets.DOCKERHUB_USERNAME }}
-                  password: ${{ secrets.DOCKERHUB_TOKEN }}
+            - *ghcr
+            - *hub
             - id: build
               uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
               with:
@@ -150,18 +160,11 @@ jobs:
         outputs:
             changed: ${{ steps.bump.outputs.changed }}
         steps:
-            - &checkout
-              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-              with:
-                  persist-credentials: false
+            - *checkout
             - *ghcr
             - *hub
-            - &toolchain
-              run: rustup toolchain install
-            - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
-              with:
-                  install_args: regctl hk
-                  cache: false
+            - *toolchain
+            - *regctl
             - id: bump
               run: |-
                   cargo xtask bump
@@ -217,6 +220,7 @@ jobs:
         runs-on: ubuntu-slim
         timeout-minutes: 5
         permissions:
+            actions: write # dispatches the gate on the branch of the pins, as a pull request this token opens starts no workflow
             contents: write # pushes the branch of the pins
             pull-requests: write # opens its pull request
         env:
@@ -233,3 +237,4 @@ jobs:
                   git commit --all --message 'chore: pin the member image to the digests both registries answer'
                   git push origin "${BRANCH}"
                   gh pr create --base "${GITHUB_REF_NAME}" --head "${BRANCH}" --fill
+                  gh workflow run gate.yml --ref "${BRANCH}"

@@ -30,8 +30,6 @@ Published pieces form one product:
 |  [02]   | Declaring package | Typed declarations in one language                     | `zirbana`, development dependency with fixtures and the CLI |
 |  [03]   | Worker library    | Code receiving and sending a program's background work | Production dependency of an app with such work              |
 
-Rust's `zirbana` crate fetches its pinned engine release at first use, since crates.io holds no binary and Cargo puts no dependency's binary on `PATH`.
-
 Zirbana is an SDK and an API at once. Logic exists once: in the engine, in the programs it deploys (the relay), and in the worker library, and each declaring package and binding is a typed interface to them in one language, and a consumer in TypeScript, Python, C#, or Rust gets identical behavior.
 
 App code reads what its declaration requested through names and types of its own language, from one file per app that the engine writes and Git ignores. Reading an app file needs no piece of Zirbana in production, and an app with background work takes the worker library as its production dependency.
@@ -117,7 +115,7 @@ Choices stated once:
 |  [04]   | Which member          | Environment, `members`           | Catalog defaults serve until `members` names another                         |
 |  [05]   | Private network       | Backend, `network`               | Every machine and CI join it                                                 |
 
-Categories with no stated form take their member's self-hosted form. Machines or a cluster belongs to the model from its start: a model shaped without a cluster takes one through a refactor, and a cluster driver added late changes no shape.
+Categories with no stated form take their member's self-hosted form. Machines and a cluster belong to the model and the first release: a model shaped without a cluster takes one only through a refactor.
 
 ## [06]-[PEERS]
 
@@ -129,7 +127,7 @@ Peers are products whose approach Zirbana studies for how it does the work, then
 | :-----: | :-------------------- | :----------------------------------------------- | :---------------------------------------------------- |
 |  [01]   | Aspire                | AppHosts in C#, TypeScript, Go; deploy as steps  | Builders per language from one type system            |
 |  [02]   | Pulumi                | Engine with an SDK per language, journaled state | Journal entries per step, import as a step kind       |
-|  [03]   | Dagger                | One engine schema, SDKs generated from it        | One schema as the generator's only input              |
+|  [03]   | Dagger                | One engine schema, SDKs generated from it        | One description as every generator's only input      |
 |  [04]   | Alchemy v2            | Effect resources, clients compiled from specs    | State per resource, adopt and removal policies        |
 |  [05]   | OpenTofu, Terraform   | Resource graph over providers, state per module  | Write-only secrets, encrypted state, minimal refresh  |
 |  [06]   | Crossplane            | Controllers reconciling each resource forever    | External name that finds a resource after lost state  |
@@ -141,7 +139,7 @@ Peers are products whose approach Zirbana studies for how it does the work, then
 
 | [INDEX] | [PEER]                 | [DOES]                                           | [ZIRBANA_TAKES]                                         |
 | :-----: | :--------------------- | :----------------------------------------------- | :------------------------------------------------------ |
-|  [01]   | Docker Compose v5      | Labels read, pure reconcile to a plan, executor  | Observed state, reconcile, and executor as stages       |
+|  [01]   | Docker Compose v5      | Labels read, pure reconcile to a plan, executor  | Observed state reconciled to operations with causes     |
 |  [02]   | Kamal, kamal-proxy     | Deploys over SSH, health-gated switch and drain  | Registry by SSH remote forward, gate before a switch    |
 |  [03]   | Uncloud                | Daemon per machine, CRDT state, WireGuard mesh   | Rollout order per service, MTU found per path           |
 |  [04]   | Komodo                 | Rust core and agents, resources synced from Git  | Live state diffed against Git as pending changes        |
@@ -197,7 +195,7 @@ Peers are products whose approach Zirbana studies for how it does the work, then
 |  [02]   | Caddy, certmagic    | Atomic configuration load, shared certificates | One order per name under a fencing lock, ARI renewal              |
 |  [03]   | `lego`              | ACME with DNS-01 across providers              | CNAME-delegated challenges, propagation checks                    |
 |  [04]   | DNSControl, octoDNS | Zones as code, plans refused past a threshold  | Safe change order, refusal past a share of records                |
-|  [05]   | `external-dns`      | Records owned through TXT entries              | Ownership in Zirbana's store and record comments or tags, not TXT |
+|  [05]   | `external-dns`      | Records owned through TXT entries              | Ownership in Zirbana's state and record comments or tags, not TXT |
 |  [06]   | Tailscale           | WireGuard mesh with grants, SSH, and Services  | Reach by name, service addresses apart from machines              |
 |  [07]   | SOPS, OpenBao       | Encrypted records, leases, dynamic credentials | Data key per record, record MAC, leases                           |
 |  [08]   | CrowdSec, Coraza    | Shared ban decisions, rule sets inside a proxy | Decisions as data, anomaly scoring by threshold                   |
@@ -250,21 +248,19 @@ Inside:
 - Regions with routing and data residency, and machines with GPUs
 
 Categories inside:
-
-| [INDEX] | [AREA]          | [CATEGORIES]                                                                                                           |
-| :-----: | :-------------- | :--------------------------------------------------------------------------------------------------------------------- |
-|  [01]   | Compute         | Machines, containers, apps, daemons, clusters, GPUs, sandboxes                                                         |
-|  [02]   | Stores          | Relational, embedded, cache, kept key-value, queue, stream, object, analytical, vector, time series, search indexes    |
-|  [03]   | Networking      | DNS, certificates, edge, tunnels, routes, balancing across machines, service addresses, private network, fixed egress  |
-|  [04]   | Identity        | User identity provider, authorization, secrets with rotation, operator access, machine and device identity, audit logs |
-|  [05]   | Observation     | Logs, metrics, traces, dashboards, alerts, objectives, uptime, status page, errors                                     |
-|  [06]   | Delivery        | Builds, registry, CI, release, rollback, previews, structure migrations, drift, cost, feature flags                    |
-|  [07]   | Background work | Queues, streams, schedules, durable steps                                                                              |
-|  [08]   | Data movement   | Backups, restores, point-in-time recovery, major upgrades, moves of stored data, data migrations                       |
-|  [09]   | Hardening       | Web application firewall over routes, rate limits, intrusion detection and bans on machines, image scanning            |
-|  [10]   | Integrations    | Webhooks in and out, mail, push, payment events, models, notifications, as categories or vendor modules                |
-|  [11]   | Gateways        | API gateway, model and inference gateways, device ingress over MQTT                                                    |
-|  [12]   | Data pipelines  | Replication, change capture, exports                                                                                   |
+- Compute: Machines, containers, apps, daemons, clusters, GPUs, sandboxes
+- Stores: Relational, embedded, cache, kept key-value, queue, stream, object, analytical, vector, time series, search indexes
+- Networking: DNS, certificates, edge, signed playback, tunnels, routes, balancing across machines, service addresses, private network, fixed egress
+- Identity: User identity provider, authorization, secrets with rotation, operator access, machine and device identity, audit logs
+- Observation: Logs, metrics, traces, dashboards, alerts, objectives, uptime, status page, errors
+- Delivery: Builds, registry, CI, release with connection drain, rollback, previews, structure migrations, drift, cost, feature flags
+- Background work: Queues, streams, schedules, durable steps
+- Data movement: Backups, restores, point-in-time recovery, major upgrades, moves of stored data, data migrations
+- Hardening: Web application firewall over routes, rate limits, intrusion detection and bans on machines, image scanning
+- Integrations: Webhooks in and out, mail, SMS, push, payment events, models, notifications, as categories or vendor modules
+- Gateways: API gateway and its metered usage, model and inference gateways, device ingress over MQTT, over-the-air updates
+- Data pipelines: Replication, change capture, exports
+- Regions: Regions with routing, data residency, cells
 
 Outside:
 - Windows, and every second container engine

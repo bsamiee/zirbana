@@ -7,14 +7,14 @@ How a merged change reaches reality with no command a person types: the owners o
 Path from a declaration to reality:
 1. Pull requests run `check`, which plans every environment, posts one plan, tests each changed app, and fails where the workflow file is stale
 2. Merges to the default branch run each environment's release job, which plans and applies one operation graph across the units it changes
-3. Daily maintenance jobs per environment plan every unit and report drift, and `tend` on each host removes what expired
+3. Daily maintenance jobs per environment plan every unit and report drift, and housekeeping on each host removes what expired
 4. Failed operations block their dependents alone, independent branches finish, and every failure is reported together
 
 Reconciliation is push, holding every GitOps property but pull, with no agent on a machine:
 - Each person's computer or CI run reaches each machine and applies, and no agent on a machine polls a repository
 - Every deploy peer read pushes: Kamal, Coolify, Dokploy, and Uncloud
 - Resident pull agents (comin on each NixOS machine, Argo CD and Flux inside a cluster) fit no fixed baseline on a stock distribution
-- `tend` runs on each host for what must happen between runs
+- Housekeeping runs on each host for what must happen between runs
 - Local development, CI, and schedules call the engine with an environment name, and no step is written once per caller
 - First applies run from a person's computer, since no CI identity exists before one
 
@@ -221,7 +221,7 @@ Kept images:
 - Images saved by id and removed load as a dangling image at the same id, which a container is created from
 - Releases record each image's platform beside its id, and a machine of another platform takes no image of that release
 - Manifests and their archives are kept while among the environment's last 5 `released` or inside the backup horizon
-- `tend` keeps the same 5 releases' images on each machine, read from `keep.json`, which each release writes, since a machine holds no state identity
+- Housekeeping keeps the same 5 releases' images on each machine, read from `keep.json`, which each release writes, since a machine holds no state identity
 
 ## [08]-[PREVIEWS]
 
@@ -233,7 +233,7 @@ Kept images:
 - It holds no backup and no tried restore
 - Under `'cluster'` it is a namespace
 - `plan` refuses a copy past its machines' memory or free disk, printing how many fit
-- First pushes make it, the `preview` job reconciles it at each push, and close or `tend` removes it
+- First pushes make it, the `preview` job reconciles it at each push, and close or housekeeping removes it
 - It is `expiring('3d', { renew: 'activity' })`
 - Its database is its `structure` applied fresh, or its `once: 'release'` then `once: 'seed'` tasks
 - Production rows reach no copy until a masking value exists

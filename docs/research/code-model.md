@@ -1,64 +1,100 @@
 # [CODE_MODEL]
 
-Inventory of `crates/types`, `crates/document`, and `crates/providers` as of 2026-11-29, every line of 27 files read (4,236 lines with manifests), for the rebuild that removes the `tofu` route and holds each name to its field. Crate members were checked in `~/.cargo/registry/src` at the versions `Cargo.lock` pins: `petgraph` 0.8.3, `oci-spec` 0.10.0, `bytesize` 2.7.0, `nutype` 0.8.0, `serde_with` 3.25.0. A finding marked inferred rests on reading, not a run.
+Inventory of `crates/types`, `crates/document`, and `crates/providers` as of 2026-11-29, every line of 26 files read (4,236 lines with manifests), for the rebuild that removes the `tofu` route and holds each name to its field. Crate members were checked in `~/.cargo/registry/src` at the versions `Cargo.lock` pins: `petgraph` 0.8.3, `oci-spec` 0.10.0, `bytesize` 2.7.0, `nutype` 0.8.0, `serde_with` 3.25.0. A finding marked inferred rests on reading, not a run.
 
 ## [01]-[FILES]
 
-| [INDEX] | [PATH]                                 | [LINES] | [DOES]                                                               | [DESIGN]         | [VERDICT] | [REASON]                                                            |
-| :-----: | :------------------------------------- | ------: | :------------------------------------------------------------------- | :--------------- | :-------: | :------------------------------------------------------------------ |
-|  [01]   | `crates/types/Cargo.toml`              |      33 | Manifest                                                             | None             |   Keep    | Rows match readers                                                  |
-|  [02]   | `crates/types/src/lib.rs`              |      30 | Modules and exports                                                  | None             |  Rebuild  | Exports follow the regrouping of `identity.rs` and `category.rs`    |
-|  [03]   | `crates/types/src/category.rs`         |      70 | `Category`, `Slot`, `Served`, hosted `Form`                          | 02.5, 06.3       |  Rebuild  | Vendor list split across three crates, `Form` mixes categories      |
-|  [04]   | `crates/types/src/host.rs`             |      30 | `Os`, `Supervisor`, `Scope`                                          | 18.2, 19         |   Keep    | Small closed sets, each read                                        |
-|  [05]   | `crates/types/src/identity.rs`         |     464 | Text rules, keys, folders, variables, `Id<KIND>`, `Part`, role names | 02.2, 02.3       |  Rebuild  | One file of five concepts, duplicated macro, PostgreSQL facts in it |
-|  [06]   | `crates/types/src/keep.rs`             |     361 | `Keep`, `Ready`, `Probe`, `Http`, `Stop`, `Lifetime`                 | 18.1 to 18.5     |   Keep    | Sound typed model; two small fixes                                  |
-|  [07]   | `crates/types/src/measure.rs`          |      82 | `Duration`, `Days`, `Size` over jiff and bytesize                    | 02.1             |   Keep    | Grammar owned by its crates                                         |
-|  [08]   | `crates/types/src/refusal.rs`          |     320 | `Rule`, `Row`, `Subject`, `Field`, `By`, `Refusal`, grouping helpers | 02.5             |  Rebuild  | Dead variant, text-typed subjects, release-limit words, helpers     |
-|  [09]   | `crates/types/src/registry.rs`         |     170 | `Registry`, `DOCKER_AUTH_CONFIG` decode                              | 23.7             |   Keep    | Correct; shadowed name and a host check by a fake reference         |
-|  [10]   | `crates/types/src/role.rs`             |      62 | `x-zirbana` roles of the description                                 | 03.2             |   Keep    | One builder transform; module derived from tag text                 |
-|  [11]   | `crates/types/src/secret.rs`           |      26 | `Generated`, `Secret`                                                | 22.5, 22.6       |  Rebuild  | Credential as nested text arrays shaped by Terraform providers      |
-|  [12]   | `crates/types/src/tagged.rs`           |     279 | `Tagged`, `ExternallyTagged`, `Text`, `Strict`, `read`               | 02.1             |   Keep    | Needed strict decode; STANDARD names it `Object`                    |
-|  [13]   | `crates/document/Cargo.toml`           |      32 | Manifest                                                             | None             |   Keep    | `url` row out of order                                              |
-|  [14]   | `crates/document/src/lib.rs`           |     121 | `Document`, `Schema`, `decoded`, `DocumentError`                     | 02, 04.1         |  Rebuild  | Linear lookup, decode refusals as text, duplicated macro            |
-|  [15]   | `crates/document/src/app.rs`           |     370 | `App`, `Source`, `Setting`, `Process`, `Need`, app rules             | 05, 04.6         |  Rebuild  | Tuple-shaped rule code, forwarding helper, coined names             |
-|  [16]   | `crates/document/src/environment.rs`   |     576 | `Environment`, `Machine`, `Instance`, `Place`, `Route`, rules        | 02.4, 04.3, 04.4 |  Rebuild  | 35-line rule function, tuple returns, hand graph index              |
-|  [17]   | `crates/document/src/local.rs`         |     365 | `Local`, `Container`, `Daemon`, programs, folders, users             | 04.1, 18, 19     |  Rebuild  | Three path grammars, two argv shapes, three limit shapes            |
-|  [18]   | `crates/document/src/request.rs`       |     334 | `Request` and its option types, `holds`, `shared`                    | 02.1, 03.2, 05.3 |  Rebuild  | Hand `Serialize`, `holds` over non-bucket forms, lost error source  |
-|  [19]   | `crates/document/src/slots.rs`         |      75 | `Network`, `Member`, `Capacity`, `Zone`, `Bucket`, slot rule         | 04.2, 04.7       |  Rebuild  | Vendor slots apart from their vendor files                          |
-|  [20]   | `crates/providers/Cargo.toml`          |      18 | Manifest                                                             | None             |  Rebuild  | Description names provider resources the crate no longer maps       |
-|  [21]   | `crates/providers/src/lib.rs`          |      27 | `serves`, `credential` per `Form`                                    | 06.3             |  Rebuild  | Central matches every new vendor edits                              |
-|  [22]   | `crates/providers/src/backblaze.rs`    |      16 | `B2`, credential names                                               | 04.7, 09.6       |  Rebuild  | Credential names of the Terraform provider                          |
-|  [23]   | `crates/providers/src/cloudflare.rs`   |      36 | `Zone`, `R2`, API base, R2 region and endpoint                       | 04.7, 09.5       |  Rebuild  | Client facts stay; credential shape changes                         |
-|  [24]   | `crates/providers/src/digitalocean.rs` |     331 | `Server`, hand-copied size and region lists                          | 04.7             |  Rebuild  | 300 names copied by hand, no refresh path                           |
-|  [25]   | `crates/providers/src/doppler.rs`      |       5 | Credential name                                                      | 22.6             |  Rebuild  | Doppler's form sits in `types`, its file holds one constant         |
-|  [26]   | `crates/providers/src/tailscale.rs`    |       3 | Credential names                                                     | 15.1             |  Rebuild  | Tailnet value sits in `document`, its file holds one constant       |
+| [INDEX] | [PATH]                                 | [LINES] | [VERDICT] | [DOES]                                                               |
+| :-----: | :------------------------------------- | ------: | :-------: | :------------------------------------------------------------------- |
+|  [01]   | `crates/types/Cargo.toml`              |      33 |   Keep    | Manifest                                                             |
+|  [02]   | `crates/types/src/lib.rs`              |      30 |  Rebuild  | Modules and exports                                                  |
+|  [03]   | `crates/types/src/category.rs`         |      70 |  Rebuild  | `Category`, `Slot`, `Served`, hosted `Form`                          |
+|  [04]   | `crates/types/src/host.rs`             |      30 |   Keep    | `Os`, `Supervisor`, `Scope`                                          |
+|  [05]   | `crates/types/src/identity.rs`         |     464 |  Rebuild  | Text rules, keys, folders, variables, `Id<KIND>`, `Part`, role names |
+|  [06]   | `crates/types/src/keep.rs`             |     361 |   Keep    | `Keep`, `Ready`, `Probe`, `Http`, `Stop`, `Lifetime`                 |
+|  [07]   | `crates/types/src/measure.rs`          |      82 |   Keep    | `Duration`, `Days`, `Size` over jiff and bytesize                    |
+|  [08]   | `crates/types/src/refusal.rs`          |     320 |  Rebuild  | `Rule`, `Row`, `Subject`, `Field`, `By`, `Refusal`, grouping helpers |
+|  [09]   | `crates/types/src/registry.rs`         |     170 |   Keep    | `Registry`, `DOCKER_AUTH_CONFIG` decode                              |
+|  [10]   | `crates/types/src/role.rs`             |      62 |   Keep    | `x-zirbana` roles of the description                                 |
+|  [11]   | `crates/types/src/secret.rs`           |      26 |  Rebuild  | `Generated`, `Secret`                                                |
+|  [12]   | `crates/types/src/tagged.rs`           |     279 |   Keep    | `Tagged`, `ExternallyTagged`, `Text`, `Strict`, `read`               |
+|  [13]   | `crates/document/Cargo.toml`           |      32 |   Keep    | Manifest                                                             |
+|  [14]   | `crates/document/src/lib.rs`           |     121 |  Rebuild  | `Document`, `Schema`, `decoded`, `DocumentError`                     |
+|  [15]   | `crates/document/src/app.rs`           |     370 |  Rebuild  | `App`, `Source`, `Setting`, `Process`, `Need`, app rules             |
+|  [16]   | `crates/document/src/environment.rs`   |     576 |  Rebuild  | `Environment`, `Machine`, `Instance`, `Place`, `Route`, rules        |
+|  [17]   | `crates/document/src/local.rs`         |     365 |  Rebuild  | `Local`, `Container`, `Daemon`, programs, folders, users             |
+|  [18]   | `crates/document/src/request.rs`       |     334 |  Rebuild  | `Request` and its option types, `holds`, `shared`                    |
+|  [19]   | `crates/document/src/slots.rs`         |      75 |  Rebuild  | `Network`, `Member`, `Capacity`, `Zone`, `Bucket`, slot rule         |
+|  [20]   | `crates/providers/Cargo.toml`          |      18 |  Rebuild  | Manifest                                                             |
+|  [21]   | `crates/providers/src/lib.rs`          |      27 |  Rebuild  | `serves`, `credential` per `Form`                                    |
+|  [22]   | `crates/providers/src/backblaze.rs`    |      16 |  Rebuild  | `B2`, credential names                                               |
+|  [23]   | `crates/providers/src/cloudflare.rs`   |      36 |  Rebuild  | `Zone`, `R2`, API base, R2 region and endpoint                       |
+|  [24]   | `crates/providers/src/digitalocean.rs` |     331 |  Rebuild  | `Server`, hand-copied size and region lists                          |
+|  [25]   | `crates/providers/src/doppler.rs`      |       5 |  Rebuild  | Credential name                                                      |
+|  [26]   | `crates/providers/src/tailscale.rs`    |       3 |  Rebuild  | Credential names                                                     |
 
-Verdicts: 8 keep, 19 rebuild, 0 delete.
+Design section and reason behind each verdict of that table:
+
+| [INDEX] | [PATH]                                 | [DESIGN]         | [REASON]                                                            |
+| :-----: | :------------------------------------- | :--------------- | :------------------------------------------------------------------ |
+|  [01]   | `crates/types/Cargo.toml`              | None             | Rows match readers                                                  |
+|  [02]   | `crates/types/src/lib.rs`              | None             | Exports follow the regrouping of `identity.rs` and `category.rs`    |
+|  [03]   | `crates/types/src/category.rs`         | 02.5, 06.3       | Vendor list split across 3 crates, `Form` mixes categories          |
+|  [04]   | `crates/types/src/host.rs`             | 18.2, 19         | Small closed sets, each read                                        |
+|  [05]   | `crates/types/src/identity.rs`         | 02.2, 02.3       | One file of five concepts, duplicated macro, PostgreSQL facts in it |
+|  [06]   | `crates/types/src/keep.rs`             | 18.1 to 18.5     | Sound typed model; 2 small fixes                                    |
+|  [07]   | `crates/types/src/measure.rs`          | 02.1             | Grammar owned by its crates                                         |
+|  [08]   | `crates/types/src/refusal.rs`          | 02.5             | Dead variant, text-typed subjects, release-limit words, helpers     |
+|  [09]   | `crates/types/src/registry.rs`         | 23.7             | Correct; shadowed name and a host check by a fake reference         |
+|  [10]   | `crates/types/src/role.rs`             | 03.2             | One builder transform; module derived from tag text                 |
+|  [11]   | `crates/types/src/secret.rs`           | 22.5, 22.6       | Credential as nested text arrays shaped by Terraform providers      |
+|  [12]   | `crates/types/src/tagged.rs`           | 02.1             | Needed strict decode; STANDARD names it `Object`                    |
+|  [13]   | `crates/document/Cargo.toml`           | None             | `url` row out of order                                              |
+|  [14]   | `crates/document/src/lib.rs`           | 02, 04.1         | Linear lookup, decode refusals as text, duplicated macro            |
+|  [15]   | `crates/document/src/app.rs`           | 05, 04.6         | Tuple-shaped rule code, forwarding helper, coined names             |
+|  [16]   | `crates/document/src/environment.rs`   | 02.4, 04.3, 04.4 | 35-line rule function, tuple returns, hand graph index              |
+|  [17]   | `crates/document/src/local.rs`         | 04.1, 18, 19     | 3 path grammars, 2 argv shapes, 3 limit shapes                      |
+|  [18]   | `crates/document/src/request.rs`       | 02.1, 03.2, 05.3 | Hand `Serialize`, `holds` over non-bucket forms, lost error source  |
+|  [19]   | `crates/document/src/slots.rs`         | 04.2, 04.7       | Vendor slots apart from their vendor files                          |
+|  [20]   | `crates/providers/Cargo.toml`          | None             | Description names provider resources the crate no longer maps       |
+|  [21]   | `crates/providers/src/lib.rs`          | 06.3             | Central matches every new vendor edits                              |
+|  [22]   | `crates/providers/src/backblaze.rs`    | 04.7, 09.6       | Credential names of the Terraform provider                          |
+|  [23]   | `crates/providers/src/cloudflare.rs`   | 04.7, 09.5       | Client facts stay; credential shape changes                         |
+|  [24]   | `crates/providers/src/digitalocean.rs` | 04.7             | 300 names copied by hand, no refresh path                           |
+|  [25]   | `crates/providers/src/doppler.rs`      | 22.6             | Doppler's form sits in `types`, its file holds one constant         |
+|  [26]   | `crates/providers/src/tailscale.rs`    | 15.1             | Tailnet value sits in `document`, its file holds one constant       |
+
+Verdicts: 8 keep, 18 rebuild, 0 delete.
 
 ## [02]-[FINDINGS]
 
 ### [02.1]-[TYPES]
 
 `category.rs`:
-- `crates/types/src/category.rs:46` — `Form` holds two hosted values of different categories (`CloudflareR2` for object storage, `DopplerProject` for the secret store), so every function over `Form` answers for both, as `holds` does at `crates/document/src/request.rs:290`
-- `crates/types/src/category.rs:44-55` — vendor descriptions and builder roles of Cloudflare and Doppler sit in the lowest crate, while their served slot sits in `crates/providers/src/lib.rs:6` and Tailscale, DigitalOcean, and B2 slots in `crates/document/src/slots.rs`: a new vendor edits three crates, against ARCHITECTURE 06.5 rule [03]
-- `crates/types/src/category.rs:58-60` — `Display` of `Form` serializes into the formatter, a second route to the tag text serde already owns (inferred acceptable, `strum` `IntoStaticStr` with the same rename states it once)
+- `crates/types/src/category.rs:46` — `Form` holds 2 hosted values of different categories:
+  - `CloudflareR2` for object storage, `DopplerProject` for the secret store
+  - Every function over `Form` answers for both, as `holds` does at `crates/document/src/request.rs:290`
+- `crates/types/src/category.rs:44-55` — vendor descriptions and builder roles of Cloudflare and Doppler sit in the lowest crate:
+  - Their served slot sits in `crates/providers/src/lib.rs:6`, and Tailscale, DigitalOcean, and B2 slots in `crates/document/src/slots.rs`
+  - New vendor edits 3 crates, against ARCHITECTURE 06.5 rule [03]
+- `crates/types/src/category.rs:58-60` — `Display` of `Form` serializes into the formatter, a second route to the tag text serde already owns
+  - Inferred acceptable, `strum` `IntoStaticStr` with the same rename states it once
 - `crates/types/src/category.rs:12-22` — `Category` holds 9 of the 17 categories of DESIGN 06.1, `Mail` among them with no `Request` variant reaching it (`crates/document/src/request.rs:112-124`)
-- `crates/types/src/category.rs:24` and `crates/document/src/request.rs:112` — two mappings into `Category` (from `Part`, from `&Request`) over one set of words
+- `crates/types/src/category.rs:24` and `crates/document/src/request.rs:112` — 2 mappings into `Category` (from `Part`, from `&Request`) over one set of words
 
 `identity.rs`:
 - `crates/types/src/identity.rs:1-464` — one file holds text rules (`Name`, `Domain`, `Host`, `Key`, `Folder`, `VariableName`, `ContainerVariable`), identities (`Id<KIND>`, `ZoneId`, `ProcessReference`, `Owner`, `Thing`), `Part`, PostgreSQL role suffixes, and Python keywords; its name covers one of them
 - `crates/types/src/identity.rs:56-80`, `:403-410` — `EngineRole`, `ENGINE_ROLE_SUFFIX` (a `const` loop finding the longer of `_owner` and `_mover`), and `engine_role` are PostgreSQL facts of `catalog` and `planner`, reached through `migrator` and `mover` of `crates/planner/src/share.rs:216-219`, which forward to it
-- `crates/types/src/identity.rs:68-71`, `:135-155`, `:158-160` — `binary_search` over three hand-sorted lists, no check holding the order; a `match` over `&str` states the same sets with no order to keep (inferred)
-- `crates/types/src/identity.rs:228-248` — `text!` writes a string `JsonSchema`, as `described!` does at `crates/document/src/lib.rs:99-107`: two macros of one job
+- `crates/types/src/identity.rs:68-71`, `:135-155`, `:158-160` — `binary_search` over 3 hand-sorted lists, no check holding the order; a `match` over `&str` states the same sets with no order to keep (inferred)
+- `crates/types/src/identity.rs:228-248` — `text!` writes a string `JsonSchema`, as `described!` does at `crates/document/src/lib.rs:99-107`: 2 macros of one job
 - `crates/types/src/identity.rs:310-316` — every `Refusal` variant listed to discard a domain refusal and refuse at `Rule::Zone`, repeated at `crates/document/src/environment.rs:288-294`; the lint form is met, the repeat is the defect
-- `crates/types/src/identity.rs:343-354` — `Thing` names placeable things, while `Subject::Thing` (`crates/types/src/refusal.rs:121`) names any identity: one word for two concepts
+- `crates/types/src/identity.rs:343-354` — `Thing` names placeable things, while `Subject::Thing` (`crates/types/src/refusal.rs:121`) names any identity: one word for 2 concepts
 - `crates/types/src/identity.rs:371-389` — `Thing::word` splits on `:`, parses the kind, then `Id::from_str` splits and parses again
 
 `keep.rs`:
 - `crates/types/src/keep.rs:274` — `word == "notify"` decides a variant by text compare
-- `crates/types/src/keep.rs:281` and `crates/document/src/request.rs:275` — two private codecs both named `Stated`
-- `crates/types/src/keep.rs:20` — `Command` is `NEVec<String>`, beside `CommandLine { program, arguments }` at `crates/document/src/local.rs:143`: two shapes of one argument vector
+- `crates/types/src/keep.rs:281` and `crates/document/src/request.rs:275` — 2 private codecs both named `Stated`
+- `crates/types/src/keep.rs:20` — `Command` is `NEVec<String>`, beside `CommandLine { program, arguments }` at `crates/document/src/local.rs:143`: 2 shapes of one argument vector
 
 `measure.rs`:
 - `crates/types/src/measure.rs:68` — the `u64::MAX` guard catches bytesize's saturation, and a fraction of a byte (`'1.5 B'`) truncates in silence through `(v * u) as u64` of `bytesize-2.7.0/src/parse.rs:23-26` (inferred from that source)
@@ -76,13 +112,16 @@ Verdicts: 8 keep, 19 rebuild, 0 delete.
 - `crates/types/src/registry.rs:30` — a host is validated by parsing `"{host}/zirbana"` as a reference, since `oci-spec` keeps `split_domain` private (`oci-spec-0.10.0/src/distribution/reference.rs:339`)
 - `crates/types/src/registry.rs:33-41` — the eight `ParseError` variants listed again at `crates/document/src/local.rs:355-363`
 - `crates/types/src/registry.rs:82` — inner `enum Key` shadows the crate's own exported `Key`
-- `crates/types/src/registry.rs:79-138` — one 60-line `from_str` holding three types and two closures
+- `crates/types/src/registry.rs:79-138` — one 60-line `from_str` holding 3 types and 2 closures
 
 `role.rs`:
 - `crates/types/src/role.rs:56-59` — a builder's module comes from splitting its serde tag at `.`, so the module of a vendor builder is decided by text rather than stated by its vendor
 
 `secret.rs`:
-- `crates/types/src/secret.rs:25` — `Secret::Credential(&'static [&'static [&'static str]])` holds alternative sets of variable names untyped, each set copied from a Terraform provider's environment lookup (`DIGITALOCEAN_TOKEN` or `DIGITALOCEAN_ACCESS_TOKEN`, `TAILSCALE_API_KEY` or an OAuth pair); with `tofu` removed, the engine's own vendor client reads one name per credential, typed `VariableName`
+- `crates/types/src/secret.rs:25` — `Secret::Credential(&'static [&'static [&'static str]])` holds alternative sets of variable names untyped:
+  - Each set is copied from a Terraform provider's environment lookup
+  - Sets are `DIGITALOCEAN_TOKEN` or `DIGITALOCEAN_ACCESS_TOKEN`, and `TAILSCALE_API_KEY` or an OAuth pair
+  - With `tofu` removed, the engine's own vendor client reads one name per credential, typed `VariableName`
 - `crates/types/src/secret.rs:11` — `Generated` is an adjective naming the kinds of generated secret
 
 `tagged.rs`:
@@ -94,13 +133,14 @@ Verdicts: 8 keep, 19 rebuild, 0 delete.
 `lib.rs`:
 - `crates/document/src/lib.rs:53` — `Document::environment` finds by linear search, read per name by its callers
 - `crates/document/src/lib.rs:56` — `bucketed` names whether stored state takes the bucket form with a coined participle
-- `crates/document/src/lib.rs:71-81` — decode stops at serde's first fault and check then accumulates; DESIGN 02.4 promises accumulation for check alone, and CUE and Pkl report every decode fault (section 03)
+- `crates/document/src/lib.rs:71-81` — decode stops at serde's first fault and check then accumulates
+  - DESIGN 02.4 promises accumulation for check alone, and CUE and Pkl report every decode fault (section 03)
 
 `app.rs`:
 - `crates/document/src/app.rs:205` — `variable` forwards to `VariableName::from`
 - `crates/document/src/app.rs:122-129` — `Need` holds `variable` beside `variables`, one letter apart, and `variables: Vec<(Property, VariableName)>`, a tuple list where a map keyed by `Property` states it
 - `crates/document/src/app.rs:267` — `stated.instance.1` reads a member through a tuple position of `catalog`'s `Interface`
-- `crates/document/src/app.rs:331-363` — `names` builds `(name, [((Option<retention>, Option<objects>), owner, receives)])`, four levels of closure and `match`, past the nesting limit of three
+- `crates/document/src/app.rs:331-363` — `names` builds `(name, [((Option<retention>, Option<objects>), owner, receives)])`, four levels of closure and `match`, past the nesting limit of 3
 - `crates/document/src/app.rs:92-106` — `Source` takes a hand `Tagged` and a hand `SourceTag` because `Base` of `catalog` is flattened into it; `Request` repeats the pattern with `RequestTag` (`crates/document/src/request.rs:68-93`)
 - `crates/document/src/app.rs:187-200` — `Pinned` and `Pulled` (`crates/document/src/local.rs:277-287`) both wrap `referenced` for one image grammar
 - `crates/document/src/app.rs:228-269` — `given` rewrites a request's structure folder by cloning it into a `Cow`, a resolved value computed in the check crate
@@ -115,16 +155,19 @@ Verdicts: 8 keep, 19 rebuild, 0 delete.
 - `crates/document/src/environment.rs:154-155` — the empty-weekday refusal prints `"[]"` as found text
 
 `local.rs`:
-- `crates/document/src/local.rs:299-352` — `directory`, `rooted`, `ended`, `bare` are a path grammar beside `inside` of `crates/types/src/identity.rs:180` and `HttpPath` of `crates/types/src/keep.rs:145`: three hand path rules
-- `crates/document/src/local.rs:184-200` — `Bare` and `Absolute` are two newtypes of one shape, each a `Cow` with `Deref`
-- `crates/document/src/local.rs:255-262`, `:44-51`, `crates/document/src/app.rs:158-165` — limits take three shapes: `Limits { memory, cpus, files }`, `Docker { cpus, memory }`, and `Process` fields `memory`, `cpus`, `gpus`
+- `crates/document/src/local.rs:299-352` — `directory`, `rooted`, `ended`, `bare` are a path grammar beside `inside` of `crates/types/src/identity.rs:180` and `HttpPath` of `crates/types/src/keep.rs:145`: 3 hand path rules
+- `crates/document/src/local.rs:184-200` — `Bare` and `Absolute` are 2 newtypes of one shape, each a `Cow` with `Deref`
+- `crates/document/src/local.rs:255-262`, `:44-51`, `crates/document/src/app.rs:158-165` — limits take 3 shapes: `Limits { memory, cpus, files }`, `Docker { cpus, memory }`, and `Process` fields `memory`, `cpus`, `gpus`
 - `crates/document/src/local.rs:22-25` — `DockerStart` holds `Login` alone, a second enum beside `Start` of `crates/types/src/keep.rs:43`
 - `crates/document/src/local.rs:267` — the `expect` reason names `json-file`'s `max-file`, while the field prints `maxFiles`
 - `crates/document/src/local.rs:249` — `Binary::File` holds its path as `String`
 
 `request.rs`:
-- `crates/document/src/request.rs:95-110` — six identical `collect_map` arms; serde's derive writes unit variants as words and newtype variants as one key, so a derive with the default queue written as `queue` states the rest
-- `crates/document/src/request.rs:286-292` — `holds(Form::DopplerProject)` answers bucket options for a secret store; `holds` is `pub` with no reader outside the schema transform, where DESIGN 03.2 says the resolver's refusal reads it
+- `crates/document/src/request.rs:95-110` — six identical `collect_map` arms
+  - Serde's derive writes unit variants as words and newtype variants as one key
+  - Derive with the default queue written as `queue` states the rest
+- `crates/document/src/request.rs:286-292` — `holds(Form::DopplerProject)` answers bucket options for a secret store
+  - `holds` is `pub` with no reader outside the schema transform, where DESIGN 03.2 says the resolver's refusal reads it
 - `crates/document/src/request.rs:326` — `map_err(|_| refused())` drops `url::ParseError`, the form `docs/STANDARD.md:101` refuses with a typed closure parameter
 - `crates/document/src/request.rs:181-186` — a named queue beside a `database` is refused at decode as `Unhonored`, turned into serde text
 - `crates/document/src/request.rs:126-258` — `Objects`, `Stream`, `Queue`, `Receive`, `Identity` options sit in `document`, while `Postgres` options sit in `catalog` (ARCHITECTURE 06.2 places a request's options in its member's file)
@@ -134,7 +177,7 @@ Verdicts: 8 keep, 19 rebuild, 0 delete.
 - `crates/document/src/slots.rs:22-26` — `Member` holds `Rustfs` alone, the one non-default member
 
 `Cargo.toml`:
-- `crates/document/Cargo.toml:28` — `url` sits between the two `zirbana-*` rows
+- `crates/document/Cargo.toml:28` — `url` sits between the 2 `zirbana-*` rows
 
 ### [02.3]-[PROVIDERS]
 
@@ -144,7 +187,9 @@ Verdicts: 8 keep, 19 rebuild, 0 delete.
 - `crates/providers/src/doppler.rs:1-5`, `crates/providers/src/tailscale.rs:1-3` — files of one constant, their vendor's value types in `types` and `document`
 - `crates/providers/src/backblaze.rs:6`, `crates/providers/src/tailscale.rs:3`, `crates/providers/src/digitalocean.rs:6` — credential names are each Terraform provider's
 - `crates/providers/src/cloudflare.rs:11-36` — `API`, `REGION` (`auto`), and `endpoint` are client facts `store` reads (`crates/store/src/bucket.rs:130`, `:153-156`) and survive the `tofu` removal
-- `crates/providers/Cargo.toml:5` and ARCHITECTURE 02.4, 06.2 row [08] — "typed vendor values to provider resources" and "provider's version and lock hashes" describe a mapping the crate does not hold
+- `crates/providers/Cargo.toml:5` and ARCHITECTURE 02.4, 06.2 row [08] describe a mapping the crate does not hold:
+  - "typed vendor values to provider resources"
+  - "provider's version and lock hashes"
 
 ### [02.4]-[NAMES]
 
@@ -163,26 +208,35 @@ Names a consumer sees reach `zirbana.schema.json` and every generated builder (`
 |  [09]   | `Setting::Plain`         | `crates/document/src/app.rs:141`         | Variant spelled apart from its tag `setting` |
 |  [10]   | `Capacity::Digitalocean` | `crates/document/src/slots.rs:40`        | Vendor spelled apart from DigitalOcean       |
 
-Functions named as past participles, the form the naming memory refuses, with the verb or noun each takes: `decoded`, `broken`, `kept`, `given`, `answered`, `listed`, `serving`, `placing`, `homed`, `grouped`, `repeated`, `holds`, `holding`, `worded`, `retained`, `redirected`, `referenced`, `registered`, `named`, `keyed`, `hosted`, `domained`, `contained`, `labelled`, `doubled`, `dotted`, `rooted`, `ended`. Two functions share `named` (`crates/types/src/identity.rs:103`, `crates/document/src/app.rs:370`).
+Functions named as past participles, the form the naming memory refuses, with the verb or noun each takes: `decoded`, `broken`, `kept`, `given`, `answered`, `listed`, `serving`, `placing`, `homed`, `grouped`, `repeated`, `holds`, `holding`, `worded`, `retained`, `redirected`, `referenced`, `registered`, `named`, `keyed`, `hosted`, `domained`, `contained`, `labelled`, `doubled`, `dotted`, `rooted`, `ended`. `named` names 2 functions (`crates/types/src/identity.rs:103`, `crates/document/src/app.rs:370`).
 
 ### [02.5]-[TESTS]
 
-Tests of the three crates sit in `tests/src`, the crates' harnesses off:
+Tests of the 3 crates sit in `tests/src`, the crates' harnesses off:
 - `tests/src/document.rs:94-98` — compares a refusal's text prefix, the cost of decode refusals entering serde as text
 - `tests/src/document.rs:51-59` — a valid name kept as written restates `Name`'s constructor, with no fault a person could make that another case misses
 - `tests/src/identity.rs`, `tests/src/vendors.rs` — cases name the fault and its path, and stay
 
 ## [03]-[PEERS]
 
-| [INDEX] | [PEER_DESIGN]                                                                    | [SOURCE]                                        | [CHANGES]                                                                                                                                        |
-| :-----: | :------------------------------------------------------------------------------- | :---------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------- |
-|  [01]   | Package schema stating each vendor's resources, config, and secrets in one place | `peers-engine.md` 01.2 [02], 03.3 Pulumi bridge | `providers` vendor files own forms, served slot, credential, known names; `types/category.rs`, `providers/lib.rs`, `document/slots.rs` read them |
-|  [02]   | Known names compiled from the vendor's own source, a patch where reality differs | `peers-engine.md` 03.2 [05], 03.3 distilled     | `providers/src/digitalocean.rs` lists written by `xtask` from DigitalOcean's API                                                                 |
-|  [03]   | Closed records refusing at a field path, every fault reported                    | `peers-engine.md` 01.3 Pkl and CUE              | `types/src/tagged.rs` keeps strict decode; decode refusals stay typed, `document/src/lib.rs`                                                     |
-|  [04]   | Language surface derived from typed attributes on host types                     | `peers-engine.md` 01.3 Aspire                   | `types/src/role.rs` takes a builder's module from its vendor, not from tag text                                                                  |
-|  [05]   | Request apart from the recipe per resource type                                  | `peers-engine.md` 04.3 Radius and Score         | `Form` per category, so `holds` is total over object storage forms alone (`document/src/request.rs`)                                             |
-|  [06]   | Product words mapped to a provider's fields, refusals before apply               | `peers-engine.md` 03.3                          | `providers` keeps `server({ size, region })` as its own words whichever vendor route the owner settles                                           |
-|  [07]   | Kubernetes field errors of one shared kind set                                   | DESIGN 02.5                                     | `Refusal` keeps one variant per relation; `By` loses release-limit words                                                                         |
+| [INDEX] | [PEER_DESIGN]                                                                    | [SOURCE]                                        |
+| :-----: | :------------------------------------------------------------------------------- | :---------------------------------------------- |
+|  [01]   | Package schema stating each vendor's resources, config, and secrets in one place | `peers-engine.md` 01.2 [02], 03.3 Pulumi bridge |
+|  [02]   | Known names compiled from the vendor's own source, a patch where reality differs | `peers-engine.md` 03.2 [05], 03.3 distilled     |
+|  [03]   | Closed records refusing at a field path, every fault reported                    | `peers-engine.md` 01.3 Pkl and CUE              |
+|  [04]   | Language surface derived from typed attributes on host types                     | `peers-engine.md` 01.3 Aspire                   |
+|  [05]   | Request apart from the recipe per resource type                                  | `peers-engine.md` 04.3 Radius and Score         |
+|  [06]   | Product words mapped to a provider's fields, refusals before apply               | `peers-engine.md` 03.3                          |
+|  [07]   | Kubernetes field errors of one shared kind set                                   | DESIGN 02.5                                     |
+
+Changes each peer design of that table brings to the crates:
+- [01]: `providers` vendor files own forms, served slot, credential, known names; `types/category.rs`, `providers/lib.rs`, `document/slots.rs` read them
+- [02]: `providers/src/digitalocean.rs` lists written by `xtask` from DigitalOcean's API
+- [03]: `types/src/tagged.rs` keeps strict decode; decode refusals stay typed, `document/src/lib.rs`
+- [04]: `types/src/role.rs` takes a builder's module from its vendor, not from tag text
+- [05]: `Form` per category, so `holds` is total over object storage forms alone (`document/src/request.rs`)
+- [06]: `providers` keeps `server({ size, region })` as its own words whichever vendor route the owner settles
+- [07]: `Refusal` keeps one variant per relation; `By` loses release-limit words
 
 ## [04]-[GAPS]
 
@@ -198,4 +252,4 @@ DESIGN promises the scope lacks:
 
 ## [05]-[JUDGMENT]
 
-Sound base, rebuilt in place. The type model is the product's strongest code: identities typed by kind through const generics, `nutype` text checked at construction, one `Refusal` per relation with typed subjects, `Keep` and `Container` taking resolved fields as type parameters, and strict decode that keeps every field's path. The faults are of placement and shape: `identity.rs` and `refusal.rs` hold unrelated concepts, one vendor's facts sit in three crates, the check pass reads as tuple chains and long functions, path and limit grammars repeat, names reaching the SDKs are coined, and `providers` carries Terraform-era credential names and hand-copied lists. A whole rewrite would rebuild the same type model; the rebuild regroups files, folds duplicates into one type each, renames, and moves each vendor's facts into its own file.
+Sound base, rebuilt in place. The type model is the product's strongest code: identities typed by kind through const generics, `nutype` text checked at construction, one `Refusal` per relation with typed subjects, `Keep` and `Container` taking resolved fields as type parameters, and strict decode that keeps every field's path. The faults are of placement and shape: `identity.rs` and `refusal.rs` hold unrelated concepts, one vendor's facts sit in 3 crates, the check pass reads as tuple chains and long functions, path and limit grammars repeat, names reaching the SDKs are coined, and `providers` carries Terraform-era credential names and hand-copied lists. A whole rewrite would rebuild the same type model; the rebuild regroups files, folds duplicates into one type each, renames, and moves each vendor's facts into its own file.
