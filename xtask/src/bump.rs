@@ -15,10 +15,6 @@ use validated::Validated;
 
 use crate::XtaskError;
 
-// --- [CONSTANTS] -----------------------------------------------------------------------
-
-const PLATFORMS: [Platform<&str>; 2] = [Platform { os: "linux", architecture: "amd64" }, Platform { os: "linux", architecture: "arm64" }];
-
 // --- [MODELS] --------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
@@ -59,6 +55,12 @@ impl<'ast> Visit<'ast> for Built {
     fn visit_lit_str(&mut self, literal: &'ast LitStr) { self.repositories.extend(pinned(&literal.value()).filter(|reference| reference.digest().is_none())); }
 
     fn visit_expr_tuple(&mut self, tuple: &'ast ExprTuple) {
+        const fn text(expr: &Expr) -> Option<&LitStr> {
+            match expr {
+                Expr::Lit(ExprLit { attrs: _, lit: Lit::Str(literal) }) => Some(literal),
+                _ => None,
+            }
+        }
         let [stated, Expr::Struct(digests)] = tuple.elems.iter().collect::<Vec<_>>()[..] else { return };
         let written = text(stated).map(LitStr::value);
         let platform = written.as_deref().and_then(|written| written.split_once('/')).map(|(os, architecture)| Platform { os: os.to_owned(), architecture: architecture.to_owned() });
@@ -125,13 +127,6 @@ fn field<'expr>(stated: &'expr ExprStruct, name: &str) -> Option<&'expr Expr> {
     stated.fields.iter().find(|field| matches!(&field.member, Member::Named(ident) if ident == name)).map(|field| &field.expr)
 }
 
-const fn text(expr: &Expr) -> Option<&LitStr> {
-    match expr {
-        Expr::Lit(ExprLit { attrs: _, lit: Lit::Str(literal) }) => Some(literal),
-        _ => None,
-    }
-}
-
 fn pinned(written: &str) -> Option<Reference> {
     match written.parse::<Reference>() {
         Ok(reference) if reference.tag().is_some() => Some(reference),
@@ -149,59 +144,55 @@ fn pinned(written: &str) -> Option<Reference> {
     }
 }
 
-fn regctl(arguments: &[&str], reference: &str) -> Result<String, Unbumped> {
-    let output = Command::new("regctl").args(arguments).arg(reference).output().map_err(|source| Unbumped::Started { reference: reference.to_owned(), source })?;
-    let printed = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).trim().to_owned();
-    if output.status.success() {
-        return Ok(printed(output.stdout));
-    }
-    Err(Unbumped::Answered { reference: reference.to_owned(), printed: printed(output.stderr) })
-}
-
-fn decoded<T>(text: &str, reference: &str) -> Result<T, Unbumped>
-where T: for<'de> Deserialize<'de> {
-    serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(text)).map_err(|source| Unbumped::Undecoded { reference: reference.to_owned(), source })
-}
-
-fn platforms(tagged: &Reference) -> Result<BTreeMap<Platform, String>, Unbumped> {
-    let whole = tagged.whole();
-    let Index { manifests } = decoded(&regctl(&["manifest", "get", "--format", "raw-body"], &whole)?, &whole)?;
-    Ok(manifests.into_iter().filter_map(|Entry { digest, platform }| platform.map(|platform| (platform, digest))).collect())
-}
-
-fn published(tagged: &Reference, tag: &str) -> Result<String, NEVec<Unbumped>> {
-    let held = platforms(tagged)?;
-    let wanted = PLATFORMS.iter().map(|Platform { os, architecture }| Platform { os: (*os).to_owned(), architecture: (*architecture).to_owned() });
-    let absent = wanted.filter(|platform| !held.contains_key(platform)).map(|platform| Unbumped::Unplatformed { reference: tagged.whole(), platform });
-    NEVec::try_from_vec(absent.collect()).map_or(Ok(()), Err)?;
-    let digest = regctl(&["image", "digest"], &tagged.whole())?;
-    Ok(Reference::with_tag_and_digest(tagged.registry().to_owned(), tagged.repository().to_owned(), tag.to_owned(), digest).whole())
-}
-
-fn read(built: &Built) -> Result<Vec<(Range<usize>, String)>, NEVec<Unbumped>> {
-    let read = |repository: &Reference| -> Result<BTreeMap<Platform, (String, String)>, Unbumped> {
-        let held = platforms(repository)?;
-        let wanted = built.platforms.iter().map(|(platform, _, _)| {
-            let digest = held.get(platform).ok_or_else(|| Unbumped::Unplatformed { reference: repository.whole(), platform: platform.clone() })?;
-            let at = repository.clone_with_digest(digest.clone()).whole();
-            let Manifest { config: Descriptor { digest: config } } = decoded(&regctl(&["manifest", "get", "--format", "raw-body"], &at)?, &at)?;
-            Ok((platform.clone(), (digest.clone(), config)))
-        });
-        wanted.collect()
-    };
-    let read = built.repositories.iter().map(|repository| read(repository).map(|held| (repository.whole(), held))).collect::<Validated<Vec<_>, Unbumped>>().ok()?;
-    let [(first, held), rest @ ..] = &*read else { return Ok(Vec::new()) };
-    let split = rest.iter().flat_map(|(second, other)| {
-        let differing = held.iter().filter(move |(platform, digests)| other.get(*platform) != Some(*digests));
-        differing.map(move |(platform, _)| Unbumped::Split { first: first.clone(), second: second.clone(), platform: platform.clone() })
-    });
-    NEVec::try_from_vec(split.collect()).map_or(Ok(()), Err)?;
-    let written =
-        built.platforms.iter().filter_map(|(platform, manifest, config)| held.get(platform).map(|(digest, configured)| [(manifest.clone(), digest.clone()), (config.clone(), configured.clone())]));
-    Ok(written.flatten().collect())
-}
-
 pub(crate) fn bumped(root: &Path) -> Result<(), XtaskError> {
+    fn decoded<T>(text: &str, reference: &str) -> Result<T, Unbumped>
+    where T: for<'de> Deserialize<'de> {
+        serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(text)).map_err(|source| Unbumped::Undecoded { reference: reference.to_owned(), source })
+    }
+    const PLATFORMS: [Platform<&str>; 2] = [Platform { os: "linux", architecture: "amd64" }, Platform { os: "linux", architecture: "arm64" }];
+    let regctl = |arguments: &[&str], reference: &str| -> Result<String, Unbumped> {
+        let output = Command::new("regctl").args(arguments).arg(reference).output().map_err(|source| Unbumped::Started { reference: reference.to_owned(), source })?;
+        let printed = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).trim().to_owned();
+        if output.status.success() {
+            return Ok(printed(output.stdout));
+        }
+        Err(Unbumped::Answered { reference: reference.to_owned(), printed: printed(output.stderr) })
+    };
+    let platforms = |tagged: &Reference| -> Result<BTreeMap<Platform, String>, Unbumped> {
+        let whole = tagged.whole();
+        let Index { manifests } = decoded(&regctl(&["manifest", "get", "--format", "raw-body"], &whole)?, &whole)?;
+        Ok(manifests.into_iter().filter_map(|Entry { digest, platform }| platform.map(|platform| (platform, digest))).collect())
+    };
+    let published = |tagged: &Reference, tag: &str| -> Result<String, NEVec<Unbumped>> {
+        let held = platforms(tagged)?;
+        let wanted = PLATFORMS.iter().map(|Platform { os, architecture }| Platform { os: (*os).to_owned(), architecture: (*architecture).to_owned() });
+        let absent = wanted.filter(|platform| !held.contains_key(platform)).map(|platform| Unbumped::Unplatformed { reference: tagged.whole(), platform });
+        NEVec::try_from_vec(absent.collect()).map_or(Ok(()), Err)?;
+        let digest = regctl(&["image", "digest"], &tagged.whole())?;
+        Ok(Reference::with_tag_and_digest(tagged.registry().to_owned(), tagged.repository().to_owned(), tag.to_owned(), digest).whole())
+    };
+    let read = |built: &Built| -> Result<Vec<(Range<usize>, String)>, NEVec<Unbumped>> {
+        let listed = |repository: &Reference| -> Result<BTreeMap<Platform, (String, String)>, Unbumped> {
+            let held = platforms(repository)?;
+            let wanted = built.platforms.iter().map(|(platform, _, _)| {
+                let digest = held.get(platform).ok_or_else(|| Unbumped::Unplatformed { reference: repository.whole(), platform: platform.clone() })?;
+                let at = repository.clone_with_digest(digest.clone()).whole();
+                let Manifest { config: Descriptor { digest: config } } = decoded(&regctl(&["manifest", "get", "--format", "raw-body"], &at)?, &at)?;
+                Ok((platform.clone(), (digest.clone(), config)))
+            });
+            wanted.collect()
+        };
+        let indexes = built.repositories.iter().map(|repository| listed(repository).map(|held| (repository.whole(), held))).collect::<Validated<Vec<_>, Unbumped>>().ok()?;
+        let [(first, held), rest @ ..] = &indexes else { return Ok(Vec::new()) };
+        let split = rest.iter().flat_map(|(second, other)| {
+            let differing = held.iter().filter(move |(platform, digests)| other.get(*platform) != Some(*digests));
+            differing.map(move |(platform, _)| Unbumped::Split { first: first.clone(), second: second.clone(), platform: platform.clone() })
+        });
+        NEVec::try_from_vec(split.collect()).map_or(Ok(()), Err)?;
+        let written =
+            built.platforms.iter().filter_map(|(platform, manifest, config)| held.get(platform).map(|(digest, configured)| [(manifest.clone(), digest.clone()), (config.clone(), configured.clone())]));
+        Ok(written.flatten().collect())
+    };
     let walked = WalkBuilder::new(root.join("crates")).standard_filters(false).filter_entry(|entry| entry.file_name() != "tests").build();
     let sources = walked.filter_map(|entry| match entry {
         Ok(entry) if entry.path().extension().is_some_and(|extension| extension == "rs") => Some(Ok(entry.into_path())),
@@ -221,7 +212,7 @@ pub(crate) fn bumped(root: &Path) -> Result<(), XtaskError> {
     let parsed = parsed.collect::<Validated<Vec<_>, _>>().ok().map_err(XtaskError::Unbumped)?;
     let edits = parsed.into_iter().map(|(path, text, Found { pins, built })| {
         let pins = pins.iter().map(|(tagged, tag, at)| published(tagged, tag).map(|written| vec![(at.clone(), written)]));
-        let edits = pins.chain(built.iter().map(read)).map(|edits| edits.map_or_else(Validated::Fail, Validated::Good)).collect::<Validated<Vec<_>, _>>();
+        let edits = pins.chain(built.iter().map(&read)).map(|edits| edits.map_or_else(Validated::Fail, Validated::Good)).collect::<Validated<Vec<_>, _>>();
         edits.map(|edits| (path, text, edits.into_iter().flatten().collect::<Vec<_>>()))
     });
     let edits = edits.collect::<Validated<Vec<_>, _>>().ok().map_err(XtaskError::Unbumped)?;

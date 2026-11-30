@@ -1,4 +1,4 @@
-#![feature(error_reporter, iterator_try_collect)]
+#![feature(deref_patterns, error_reporter, iterator_try_collect)]
 
 use core::error::Error;
 use core::{fmt, iter};
