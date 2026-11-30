@@ -19,6 +19,12 @@ where
     F: FnOnce(&Record) -> Result<(Record, T), StateError> + Send + 'static,
     T: Send + 'static,
 {
+    let created = |folder: &Path| -> io::Result<()> {
+        let folder = path::absolute(folder)?;
+        let made = folder.ancestors().map(fs_err::exists).take_while(|held| !matches!(held, Ok(true))).try_fold(0, |count, held| held.map(|_| count + 1))?;
+        fs_err::create_dir_all(&folder)?;
+        folder.ancestors().skip(1).take(made).try_for_each(|parent| fs_err::File::open(parent)?.sync_all())
+    };
     let (store, [file, lock]) = (store.to_owned(), files(store, backend));
     let kept = task::spawn_blocking(move || {
         created(&store)?;
@@ -37,11 +43,4 @@ where
         Ok((next, told))
     });
     kept.await.map_err(io::Error::from)?
-}
-
-fn created(folder: &Path) -> io::Result<()> {
-    let folder = path::absolute(folder)?;
-    let made = folder.ancestors().map(fs_err::exists).take_while(|held| !matches!(held, Ok(true))).try_fold(0, |count, held| held.map(|_| count + 1))?;
-    fs_err::create_dir_all(&folder)?;
-    folder.ancestors().skip(1).take(made).try_for_each(|parent| fs_err::File::open(parent)?.sync_all())
 }
