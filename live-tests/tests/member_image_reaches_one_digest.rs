@@ -120,6 +120,7 @@ async fn registry(docker: &Docker, name: &str, network: &str) -> Result<String, 
     let binding = PortBinding { host_ip: Some("127.0.0.1".to_owned()), host_port: None };
     let host_config = HostConfig { network_mode: Some(network.to_owned()), port_bindings: Some([("5000/tcp".to_owned(), Some(vec![binding]))].into()), ..HostConfig::default() };
     let body = ContainerCreateBody { image: Some(REGISTRY.to_owned()), host_config: Some(host_config), ..ContainerCreateBody::default() };
+    docker.create_image(Some(CreateImageOptions { from_image: Some(REGISTRY.to_owned()), ..CreateImageOptions::default() }), None, None).try_collect::<Vec<_>>().await?;
     let port = started(docker, name, body, b"listening on [::]:5000", Some("5000/tcp")).await?.ok_or_else(|| io::Error::other(format!("{name} published no port")))?;
     let address = format!("127.0.0.1:{port}");
     let tries = stream::repeat(()).then(async |()| {

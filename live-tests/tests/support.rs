@@ -1,6 +1,7 @@
 use core::future;
 use core::pin::pin;
 use core::time::Duration;
+use std::env;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
@@ -45,10 +46,12 @@ pub(crate) async fn home(socket: &Path) -> io::Result<(TempDir, PathBuf)> {
     Ok((home, folder))
 }
 
-pub(crate) async fn local_docker() -> io::Result<(TempDir, Docker)> {
-    let (home, _) = home(&guested().await?).await?;
-    let docker = local(SYSTEM, EngineHome::User(home.path())).await.map_err(io::Error::other)?;
-    Ok((home, docker.ok_or_else(|| io::Error::other("no Docker answers at the engine's endpoint"))?))
+#[expect(clippy::disallowed_methods, reason = "The engine's guest, its Lima folder, and its `limactl` live under the user's home, which no argument of a test carries")]
+pub(crate) async fn local_docker() -> io::Result<Docker> {
+    let socket = guested().await?;
+    let home = env::home_dir().ok_or_else(|| io::Error::other("no home holds the engine's folder"))?;
+    let docker = local(SYSTEM, EngineHome::User(&home)).await.map_err(io::Error::other)?;
+    docker.ok_or_else(|| io::Error::other(format!("no Docker answers at {}", socket.display())))
 }
 
 pub(crate) async fn inner<T>(docker: &Docker, name: &str, image: &str, arguments: &[&str], work: impl AsyncFnOnce(&Docker) -> T) -> Result<T, Error> {
@@ -173,7 +176,7 @@ pub(crate) async fn built(name: &str, arguments: &[&str], variables: impl IntoIt
 
 pub(crate) fn musl(name: &str, arguments: &[&str]) -> io::Result<Utf8PathBuf> {
     let folder = tempfile::tempdir()?;
-    let arch = std::env::consts::ARCH;
+    let arch = env::consts::ARCH;
     let target = format!("{arch}-unknown-linux-musl");
     let wrappers = [
         (

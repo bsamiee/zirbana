@@ -42,7 +42,7 @@ async fn committed() -> Result<(TempDir, Snapshot), Trial> {
 async fn filed(taken: &Snapshot, name: &str) -> Result<String, Trial> {
     let files = Build::Files { folder: Path::new("./apps/docs/public") };
     let (file, held) = (Dockerfile::from(&files), serve_repository(taken).await?);
-    let (_home, docker) = local_docker().await?;
+    let docker = local_docker().await?;
     let platform = observe_daemon(&docker).await?.platform;
     let app = App { dockerfile: &file, builder: &platform, platform: &platform, snapshot: taken, served: &held, env: &BTreeMap::new(), rebuild: "0", name };
     Ok(build(&docker, &app).await?.to_string())
@@ -72,7 +72,7 @@ async fn two_builds_of_one_tree_give_one_image_id() -> Result<(), Failure> {
 async fn a_base_image_the_daemon_holds_no_image_of_is_pulled_before_the_solve() -> Result<(), Failure> {
     const BASE: &str = "public.ecr.aws/docker/library/hello-world@sha256:1e4c05b897a751332ce85c7e9449da2d93514ea2dea6dbb0e2753c9e949b2bfa";
     const NAME: &str = "zirbana-trial-bases:resolved";
-    let (_home, docker) = local_docker().await?;
+    let docker = local_docker().await?;
     let unheld = docker.inspect_image(BASE).await.map(drop);
     assert_matches!(unheld, Err(Error::DockerResponseServerError { status_code: 404, message: _ }), "the daemon holds no image of `{BASE}` before the build");
     let (_committed, taken) = committed().await?;

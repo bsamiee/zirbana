@@ -14,14 +14,14 @@ use tempfile::TempDir;
 use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
 use tokio::time::Instant;
-use zirbana_docker::{Docker, Project, dialed, labels, observe_daemon, reached};
+use zirbana_docker::{Docker, Project, dialed, labels, observe_daemon};
 use zirbana_document::{Name, SOURCE};
-use zirbana_image::{App, Dockerfile, Image, acquire, push, serve_registry, serve_repository, snapshot};
+use zirbana_image::{App, Dockerfile, Image, acquire, push, serve_registry, serve_repository, snapshot, want_registry};
 use zirbana_ssh::forwarded;
 
 use crate::bases_build_an_app::{Trial, ran};
 use crate::ssh_reaches_docker_on_a_machine::machine;
-use crate::support::endpoint::guested;
+use crate::support::local_docker;
 
 type Failure = Box<dyn core::error::Error>;
 
@@ -53,7 +53,7 @@ async fn an_image_built_here_runs_on_a_machine_that_pulled_it_by_digest_through_
     const REGISTRY: &str = "zirbana.registry.distribution";
     const NETWORK: &str = "zirbana.registry";
     const BUILT: &str = "zirbana-trial-s10:proof";
-    let local = reached(&guested().await?)?;
+    let local = local_docker().await?;
     let kept = [held(local.inspect_container(REGISTRY, None).await)?, held(local.inspect_image(PIN).await)?, held(local.inspect_image(BASE).await)?];
     let proof = format!("{:032x}\n", UnwrapErr(SysRng).random::<u128>());
     let home = TempDir::new()?;
@@ -78,6 +78,8 @@ async fn an_image_built_here_runs_on_a_machine_that_pulled_it_by_digest_through_
         let built = App { dockerfile: &file, builder: &own.platform, platform: &machined.platform, snapshot: &taken, served: &repository, env: &BTreeMap::new(), rebuild: "0", name: BUILT };
         let id = zirbana_image::build(&local, &built).await?;
         let every = |failed| io::Error::other(format!("{failed:?}"));
+        let pinned = want_registry(own.gateway)?.image;
+        acquire(&local, &Image::from_reference(&pinned.name, pinned.digest.as_ref())).await.map_err(every)?;
         let registry = serve_registry(&local, own.gateway, NonZero::<usize>::MIN).await.map_err(every)?;
         let again = serve_registry(&local, own.gateway, NonZero::<usize>::MIN).await.map_err(every)?;
         let digests = push(&local, registry, &id, &backend, &app).await.map_err(every)?;

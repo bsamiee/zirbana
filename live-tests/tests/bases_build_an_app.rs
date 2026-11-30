@@ -262,7 +262,7 @@ async fn each_base_builds_its_app_from_the_closure_alone_and_the_image_runs_it(
     #[case] arguments: &[&str],
     #[case] expected: &str,
 ) -> Result<(), Failure> {
-    let (_home, docker) = local_docker().await?;
+    let docker = local_docker().await?;
     let (tag, wanted) = Box::pin(served(&docker, case, files, async |snapshot| {
         let read = read(&docker, &base, snapshot).await?;
         Ok((Dockerfile::from(&Build::Base { base: &base, closure: &read, file, served: None }), paths(&read)))
@@ -275,7 +275,7 @@ async fn each_base_builds_its_app_from_the_closure_alone_and_the_image_runs_it(
 
 #[tokio::test]
 async fn a_folder_of_files_is_served_by_the_file_server() -> Result<(), Failure> {
-    let (tag, expected) = served(&local_docker().await?.1, "files", &["apps/docs/public/index.html", "notes.txt"], async |_| {
+    let (tag, expected) = served(&local_docker().await?, "files", &["apps/docs/public/index.html", "notes.txt"], async |_| {
         Ok((Dockerfile::from(&Build::Files { folder: Path::new("./apps/docs/public") }), vec!["apps/docs/public".to_owned()]))
     })
     .await?;
