@@ -1004,6 +1004,7 @@ Workspace and tasks:
 - `cargo xtask bump` rewrites each image pin from `regctl`'s reads of each registry the pin names, and `regctl` sits in `.config/mise.toml`
 - `cargo xtask bump` runs `vendors`' binary `bump`, which writes each compute vendor's size tables and known names through its generated client
 - `mise` tasks drive pnpm, uv, maturin, and dotnet, as Temporal's sdk-dotnet does, and `mise run gate` runs every check as one `depends` graph
+- `mise run clean` removes what builds and test runs write, through `cargo clean` and `tsc --build --clean`
 - Workflows are GitHub Actions workflows written by hand, one each running the gate, release, and the member image
 - Workspaces of pnpm and uv sit at the root beside their lockfiles, as Biome and Rspack keep pnpm's and Turso and pydantic keep uv's
 - Both Python packages build with maturin: `bindings = "bin"` for `zirbana`, and `bindings = "pyo3"` for the worker

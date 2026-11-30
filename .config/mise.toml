@@ -37,6 +37,10 @@ run = "uv build --wheel --package zirbana"
 description = "Write uv.lock of the Python workspace"
 run = "uv lock"
 
+[tasks.clean]
+description = "Remove what builds and test runs write: Cargo's `target/` with the dylint libraries and `CARGO_TARGET_TMPDIR` inside it, and the declaring package and fixture outputs of `tsc --build`"
+run = ["cargo clean", "pnpm exec tsc --build --clean tests/fixtures"]
+
 [tasks.gate]
 description = "Every check a change passes before it lands, each step at once where no step reads another's output"
 depends = ["gate:*"]
