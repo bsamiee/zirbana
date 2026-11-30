@@ -1,10 +1,10 @@
 # [STANDARD]
 
-Checks, rules, and crates particular to this repository's Rust.
+Checks, rules, and crates particular to this repository.
 
 ## [01]-[GATE]
 
-`mise run gate` runs each check below as a task of one `depends` graph, at once where no check reads another's output (each Cargo step waits on `cargo fetch`, `tsc` on `pnpm install`, `oxlint` on `tsc`, `cargo insta test` on `tsc` and `uv sync`), and a change is done when every one passes:
+`mise run gate` runs each check below as a task of one `depends` graph, at once where no check reads another's output (each Cargo step waits on `cargo fetch`, `tsc` and `cargo xtask check` on `pnpm install`, `oxlint` on `tsc`, `cargo insta test` on `tsc` and `uv sync`), and a change is done when every one passes, on this computer and in CI alike:
 
 | [INDEX] | [CHECK]                 | [HOLDS]                                                               | [CONFIG]                      |
 | :-----: | :---------------------- | :-------------------------------------------------------------------- | :---------------------------- |
@@ -18,8 +18,8 @@ Checks, rules, and crates particular to this repository's Rust.
 |  [08]   | `cargo doc`             | Broken and private intra-doc links, invalid code blocks and HTML      | `[workspace.lints.rustdoc]`   |
 |  [09]   | `cargo deny`            | Advisories, edges between crates, refused crates, licenses            | `.cargo/deny.toml`            |
 |  [10]   | `cargo shear`           | Dependencies no target reads, `[dev-dependencies]` included           | Each crate's `Cargo.toml`     |
-|  [11]   | `cargo xtask check`     | Schema, generated builders, and manifest versions match the types     | `xtask`                       |
-|  [12]   | `cargo-zigbuild check`  | Every target on both Linux musl platforms, zig as their C compiler    | `.config/mise.toml`           |
+|  [11]   | `cargo xtask check`     | Each generated file equals a fresh write, pure closures reach no I/O  | `xtask`                       |
+|  [12]   | `cargo-zigbuild check`  | Every target, vendor SDKs included, on both Linux musl platforms      | `.config/mise.toml`           |
 |  [13]   | `tombi lint`            | TOML keys no reader reads, values of a wrong type, table order        | `[tool.tombi]`                |
 |  [14]   | `pnpm install`          | Workspace installs from its lockfile unchanged                        | `pnpm-lock.yaml`              |
 |  [15]   | `tsc --build`           | Fixtures' TypeScript definitions against the built package            | `tests/fixtures`              |
@@ -29,8 +29,8 @@ Checks, rules, and crates particular to this repository's Rust.
 |  [19]   | `pytest`                | Python runner's documents, sites, and refusals                        | `packages/python/zirbana`     |
 |  [20]   | `ty check`              | Package, tests, and fixtures' Python, each refused declaration named  | `[tool.ty]` of root manifest  |
 |  [21]   | `pyright`               | App files and the app code over them in strict mode                   | `[tool.pyright]`              |
-|  [22]   | `nextest`, stable rustc | `zirbana-worker`'s tests on stable Rust, without and with `postgres`  | `.config/mise.toml`           |
-|  [23]   | `cargo insta test`      | Every test under nextest with leak and slow limits, every snapshot    | `.config/nextest.toml`        |
+|  [22]   | `nextest`, stable rustc | `zirbana-worker`'s suite on stable Rust, without and with `postgres`  | `.config/mise.toml`           |
+|  [23]   | `cargo insta test`      | Each suite's cases under leak and slow limits, every snapshot         | `.config/nextest.toml`        |
 
 [FLAGS]:
 - `cargo fetch --locked` ahead of each Cargo step — a lockfile the manifests would change fails, and no later step resolves anew
@@ -38,7 +38,7 @@ Checks, rules, and crates particular to this repository's Rust.
 - `uv sync --locked` and `uv run --locked` on each Python step — a `uv.lock` the manifests would change fails
 - `cargo dylint --fail-on-no-libraries` — without it dylint exits 0 when no library loads, and every lint passes unrun
 - `cargo dylint -- --lib --bins --tests` — `--all-targets` would check each library harness that `test = false` leaves unbuilt
-- `CARGO_RESOLVER_FEATURE_UNIFICATION=package` on the worker's clippy runs — builds the worker with its own features alone, where `.cargo/config.toml` unifies the workspace's
+- `CARGO_RESOLVER_FEATURE_UNIFICATION=package` on the worker's clippy and stable test runs — builds the worker with its own features alone, where `.cargo/config.toml` unifies the workspace's
 - `cargo deny check -D warnings` — a wrapper naming no edge and a license no crate meets are warnings, so each row states what the graph holds
 - `cargo shear --deny-warnings --check-test-targets` — also refuses a library harness that holds no test or hides one
 - `pnpm install --frozen-lockfile` — a lockfile the manifests would change fails
@@ -55,18 +55,26 @@ Checks, rules, and crates particular to this repository's Rust.
 - `--test-runner nextest --disable-nextest-doctest` — runs tests under nextest, doctests left out as nextest alone leaves them
 
 [RULES]:
+- CI's gate workflow runs `mise install`, then `mise run gate`, and holds no check the local gate lacks
 - Engine crates build on the dated nightly of `rust-toolchain.toml`, the date Rasm's lint library builds on, which moves in Rasm first
+- Rasm's lint library enters `[workspace.metadata.dylint]` at one pinned commit, which moves with the nightly
+- `rust-toolchain.toml` holds `rustc-dev` for the lint library's build, and `rust-docs-json` and `llvm-tools` for std's JSON inventory and coverage
 - Crates a consumer's app builds (`zirbana-worker`) build on newest stable Rust with no feature gate and no dependency that enables one
-- Each rule is a lint level, a `clippy.toml` row, a `deny.toml` row, or a test
+- Each rule is a lint level, a `clippy.toml` row, a `deny.toml` row, a check of `cargo xtask check`, or a test
 - Each lint `[workspace.lints]` names is one the newest stable clippy knows, since stable clippy lints the worker under the same table
+- `cargo xtask check` writes each generated file again from its pins, spec patches, and capability matrix, and fails one that differs
+- Generated files are the schema, the description, builders, vendor clients, and lifecycle tables
+- Same check fails a closure of `document`, `codegen`, or `plan` that reaches `tokio`, `hyper`, `reqwest`, `bollard`, `russh`, `kube`, `sqlx`, `redis`, an `aws-*` or `google-cloud-*` crate, or a `clients` package, since `deny.toml` wrappers read direct edges alone
+- `.config/mise.toml` pins openapi-generator, its JVM, and `protoc`, and the pnpm workspace pins Redocly CLI, the inputs of `cargo xtask check`
 - Tool files sit where their tool reads them with no flag: `.config` for mise, nextest, and hk, `.cargo` for `cargo deny`, `[tool.tombi]` of the root `pyproject.toml`
 - Git's pre-commit hook runs the checks of `.config/hk.pkl`, fixing nothing: `cargo fmt` once a Rust file is staged, and tombi, ruff, and oxlint over the files staged
 - `rustfmt.toml` and `clippy.toml` stay at the root, the one project path each tool reads with no flag or variable
 - `CLIPPY_CONF_DIR` in Cargo's `[env]` reaches every process a test starts, so a consumer's app a test lints would take this repository's bans
-- `tests/fixtures/definitions/<case>` holds a definition in each language beside the document both print, and no test restates a fixture as a value
-- Text the engine renders is an `insta` snapshot under `tests/src/snapshots`, which a person accepts after reading it
+- Cargo's `fine-grain-locking` stays off until a Cargo release stops it deadlocking concurrent builds
+- `tests/fixtures/definitions/<case>` holds a definition in each of the four languages beside the one document every language prints, and no test restates a fixture as a value
+- Text the engine renders is an `insta` snapshot in its suite's `snapshots` folder, which a person accepts after reading it
 - Rasm's `single_reader` exempts a helper in another module whose signature names a type that module declares
-- `single_reader` also exempts a function a `const` table names, as `Rasm/tools/dylint/items/modules.rs` states
+- `single_reader` also exempts a function a `const` table names
 - Second versions of a crate fail `cargo deny`, and each older release a dependency pins is one `skip` row with its reason
 
 [REFUSED_FORMS]: Forms the lints refuse, each with the form that passes
@@ -125,95 +133,115 @@ Checks, rules, and crates particular to this repository's Rust.
 ## [02]-[CODE]
 
 Rules of this repository's crates:
-- `types`, `document`, `resolver`, `planner`, `catalog`, `providers`, and `codegen` read no clock, file, socket, or variable
-- Those crates take what a driver observed as a value
-- Shapes a consumer states are each one type in `types`, `catalog`, `providers`, or `document`
-- Refusals are `Refusal` of `types`, one variant per relation: `Value`, `Duplicate`, `Unresolved`, `Unhonored`, `Cycle`
+- `document`, `codegen`, and `plan` read no clock, file, socket, or variable
+- Those crates take what an observation read as a value
+- Shapes a consumer states are each one type in `document`
+- Refusals are `Refusal` of `document`, one variant per relation: `Value`, `Duplicate`, `Unresolved`, `Unhonored`, `Cycle`
 - New rules reuse the relation they state, and a variant enters only for a relation no variant states
 - Hashed bytes are RFC 8785 bytes from `serde_jcs`, and order reaching a plan or a hash comes from an ordered map
+- Each crate holds one `thiserror` enum in its root, named for the crate (`PlanError`), and its file modules stay private under one root `pub use` list
 
 ## [03]-[LEDGER]
 
 One crate owns each concern, `None` where no crate enters:
 
-| [INDEX] | [CONCERN]                                                   | [OWNER]                                                |
-| :-----: | :---------------------------------------------------------- | :----------------------------------------------------- |
-|  [01]   | Errors                                                      | `thiserror`                                            |
-|  [02]   | Arguments and exit status                                   | `clap`, `sysexits`                                     |
-|  [03]   | Wire encode and decode, with field paths                    | `serde`, `serde_json`, `serde_path_to_error`           |
-|  [04]   | Field conversions, maps refusing a repeated key             | `serde_with`                                           |
-|  [05]   | Schema of the interface description                         | `schemars`                                             |
-|  [06]   | Words of a fieldless enum                                   | `derive_more`                                          |
-|  [07]   | Static name of a variant that holds fields                  | `strum`                                                |
-|  [08]   | Checked names and identifiers                               | `nutype`                                               |
-|  [09]   | Variable names from keys                                    | `heck`                                                 |
-|  [10]   | Lists of at least one item, refusals of one document        | `nonempty-collections`                                 |
-|  [11]   | Results of independent steps with every failure kept        | `validated`                                            |
-|  [12]   | Rendering and splitting of an iterator's items              | `itertools`                                            |
-|  [13]   | Time, durations, cron, sizes                                | `jiff`, `croner`, `bytesize`                           |
-|  [14]   | Source text of each generated language                      | `genco`                                                |
-|  [15]   | Snapshots, and cases as rows                                | `insta`, `rstest`                                      |
-|  [16]   | Generated cases                                             | `proptest`                                             |
-|  [17]   | `uv sync`               | Workspace environment syncs from its lockfile unchanged               | `uv.lock`                     |
-|  [18]   | Rust source as a syntax tree, and a span's byte range       | `syn`, `proc-macro2`                                   |
-|  [19]   | Workspace members as Cargo resolves them                    | `cargo_metadata`                                       |
-|  [20]   | Running the built engine in tests                           | None: an artifact edge, or `cargo build`'s output      |
-|  [21]   | File calls, and walks under ignore files                    | `fs-err`, `ignore`                                     |
-|  [22]   | File locks                                                  | None: std's `File::lock` through `fs-err`              |
-|  [23]   | Temporary folders, and files replaced by rename             | `tempfile`                                             |
-|  [23]   | Async runtime, tasks, streams                               | `tokio`, `tokio-util`, `futures`                       |
-|  [24]   | Events, levels, and verbosity of the engine                 | `tracing`, `tracing-subscriber`, `clap-verbosity-flag` |
-|  [25]   | Session process on a Unix socket                            | `jsonrpsee-types` over a `tokio-util` codec            |
-|  [26]   | Processes and memory of this computer                       | `sysinfo`                                              |
-|  [27]   | Ids, groups, sessions, terminals, sockets of a host         | `rustix`                                               |
-|  [28]   | Kept passwords and keys that no `Debug` shows               | `secrecy`                                              |
-|  [29]   | Generated passwords and keys                                | `rand`                                                 |
-|  [30]   | RFC 8785 bytes of a hashed body                             | `serde_jcs`                                            |
-|  [31]   | Digest of hashed bytes, and its hex text                    | `hmac-sha256`, `hex`                                   |
-|  [32]   | Docker Engine API, and its models with no client            | `bollard`, `bollard-stubs`                             |
-|  [33]   | Image references, and pushed manifests                      | `oci-spec`                                             |
-|  [34]   | BuildKit messages, and bytes of each LLB operation          | `bollard-buildkit-proto`, `prost`                      |
-|  [35]   | Unary gRPC call of BuildKit's `Control.Solve`               | `tonic`, `tonic-prost`, `tower-service`                |
-|  [36]   | HTTP/1 and HTTP/2 client, and a body's frames               | `hyper`, `hyper-util`, `http-body-util`                |
-|  [37]   | Requests, answers, and headers of an HTTP call              | `http`                                                 |
-|  [38]   | Registry challenges, and a credential written as Basic      | `http-auth`                                            |
-|  [39]   | HTTPS of each fetch                                         | `hyper-rustls` with `aws-lc-rs`                        |
-|  [40]   | Archives of fetched programs and uploaded files             | `flate2`, `tar`                                        |
-|  [41]   | Property lists of launchd, XML answers of IAM               | `quick-xml`                                            |
-|  [42]   | SSH                                                         | `russh`                                                |
-|  [43]   | SigV4 presigning of each S3 and IAM call, S3 listings       | `rusty-s3` with `xml`, `url`, `instant-xml`            |
-|  [44]   | `Content-MD5` of an IAM call, base64 of a registry's `auth` | `md-5`, `base64`                                       |
-|  [45]   | Objects of the bucket form sealed to the root key           | `age`                                                  |
-|  [46]   | Git snapshot                                                | `gix`                                                  |
-|  [47]   | Shell words of a command line                               | `shlex`                                                |
-|  [48]   | Order of Docker's releases, a lock holder's engine          | `semver`                                               |
-|  [49]   | Versions and ranges of a base's pins, as npm reads          | `nodejs-semver`                                        |
-|  [50]   | `tsconfig.json` with comments and trailing commas           | `jsonc-parser`                                         |
-|  [51]   | Cargo manifests, workspace members, Traefik's files         | `toml`, `glob`                                         |
-|  [52]   | `pnpm-lock.yaml` of a pnpm workspace                        | `serde-saphyr`                                         |
-|  [53]   | PostgreSQL sessions, the worker's queue and streams         | `sqlx`, `jiff-sqlx`                                    |
-|  [54]   | Identifier and literal quoting of PostgreSQL                | None: the server's `format('%I')` and `format('%L')`   |
-|  [55]   | Valkey share users                                          | `redis`                                                |
-|  [56]   | Retry schedules                                             | None: a closed form in `zirbana-worker`                |
+| [INDEX] | [CONCERN]                                                  | [OWNER]                                                        |
+| :-----: | :--------------------------------------------------------- | :------------------------------------------------------------- |
+|  [01]   | Errors                                                     | `thiserror`                                                    |
+|  [02]   | Arguments and exit status                                  | `clap`, `sysexits`                                             |
+|  [03]   | Wire encode and decode, with field paths                   | `serde`, `serde_json`, `serde_path_to_error`                   |
+|  [04]   | Field conversions, maps refusing a repeated key            | `serde_with`                                                   |
+|  [05]   | Schema of the interface description                        | `schemars`                                                     |
+|  [06]   | Words of a fieldless enum                                  | `derive_more`                                                  |
+|  [07]   | Static name of a variant that holds fields                 | `strum`                                                        |
+|  [08]   | Checked names and identifiers                              | `nutype`                                                       |
+|  [09]   | Variable names from keys                                   | `heck`                                                         |
+|  [10]   | Lists of at least one item, refusals of one document       | `nonempty-collections`                                         |
+|  [11]   | Results of independent steps with every failure kept       | `validated`                                                    |
+|  [12]   | Rendering and splitting of an iterator's items             | `itertools`                                                    |
+|  [13]   | Operation and daemon graphs, their order and cycles        | `petgraph`                                                     |
+|  [14]   | Time, durations, cron, sizes                               | `jiff`, `croner`, `bytesize`                                   |
+|  [15]   | Source text of each generated language                     | `genco`                                                        |
+|  [16]   | Snapshots, cases per fixture folder, and cases as rows     | `insta` with `glob`, `rstest`                                  |
+|  [17]   | Generated cases                                            | `proptest`                                                     |
+|  [18]   | Rust source as a syntax tree, and a span's byte range      | `syn`, `proc-macro2`                                           |
+|  [19]   | Workspace members as Cargo resolves them                   | `cargo_metadata`                                               |
+|  [20]   | Running the built engine in tests                          | None: an artifact edge, or `cargo build`'s output              |
+|  [21]   | File calls, and walks under ignore files                   | `fs-err`, `ignore`                                             |
+|  [22]   | File locks                                                 | None: std's `File::lock` through `fs-err`                      |
+|  [23]   | Temporary folders, and files replaced by rename            | `tempfile`                                                     |
+|  [24]   | Async runtime, tasks, streams                              | `tokio`, `tokio-util`, `futures`                               |
+|  [25]   | Request rates per vendor account                           | `governor`                                                     |
+|  [26]   | Events, levels, and verbosity of the engine                | `tracing`, `tracing-subscriber`, `clap-verbosity-flag`         |
+|  [27]   | Session process on a Unix socket                           | `jsonrpsee-types` over a `tokio-util` codec                    |
+|  [28]   | Processes and memory of this computer                      | `sysinfo`                                                      |
+|  [29]   | Ids, groups, sessions, terminals, sockets of a host        | `rustix`                                                       |
+|  [30]   | Kept passwords and keys that no `Debug` shows              | `secrecy`                                                      |
+|  [31]   | Generated passwords and keys                               | `rand`                                                         |
+|  [32]   | RFC 8785 bytes of a hashed body                            | `serde_jcs`                                                    |
+|  [33]   | Digests of hashed bytes, hex text, digests pinned at build | `hmac-sha256`, `hex`, `hex-literal`                            |
+|  [34]   | Docker Engine API, and its models with no client           | `bollard`, `bollard-stubs`                                     |
+|  [35]   | Docker's `name` filters from an object's literal prefix    | `regex-syntax`                                                 |
+|  [36]   | Image references, and pushed manifests                     | `oci-spec`                                                     |
+|  [37]   | BuildKit messages, and bytes of each LLB operation         | `bollard-buildkit-proto`, `prost`                              |
+|  [38]   | Unary gRPC call of BuildKit's `Control.Solve`              | `tonic`, `tonic-prost`, `tower-service`                        |
+|  [39]   | HTTP/2 connection of each BuildKit call                    | `hyper`, `hyper-util`                                          |
+|  [40]   | HTTPS client of each fetch, registry call, and vendor call | `reqwest` with `rustls` and `aws-lc-rs`                        |
+|  [41]   | Requests, answers, and headers of an HTTP call             | `http`                                                         |
+|  [42]   | URLs of each request, registry, and remote                 | `url`                                                          |
+|  [43]   | Registry challenges, and a credential written as Basic     | `http-auth`                                                    |
+|  [44]   | Base64 of a registry's `auth`                              | `base64`                                                       |
+|  [45]   | Archives of fetched programs and uploaded files            | `flate2`, `tar`                                                |
+|  [46]   | Property lists of launchd                                  | `plist`                                                        |
+|  [47]   | SSH                                                        | `russh`                                                        |
+|  [48]   | AWS resources, by Cloud Control where it serves            | `aws-config`, `aws-sdk-cloudcontrol`, the matrix's `aws-sdk-*` |
+|  [49]   | Objects of every S3 API store, and SeaweedFS's IAM         | `aws-sdk-s3`, `aws-sdk-iam`                                    |
+|  [50]   | Google Cloud resources, Compute Engine included            | Each `google-cloud-*` crate the matrix names                   |
+|  [51]   | Azure tokens                                               | `azure_identity`                                               |
+|  [52]   | Kubernetes objects, applied server-side                    | `kube`, `k8s-openapi`                                          |
+|  [53]   | Resend calls                                               | `resend-rs` with `rustls-tls`                                  |
+|  [54]   | Clients of each OpenAPI vendor, ARM included               | Generated `zirbana-<vendor>-client`, one per vendor            |
+|  [55]   | Corrections of a pinned vendor spec                        | `json-patch`                                                   |
+|  [56]   | Field behavior and resources of Google's protos            | `prost-reflect` over a `protoc` descriptor set                 |
+|  [57]   | Objects of the bucket form sealed to the root key          | `age`                                                          |
+|  [58]   | Git snapshot                                               | `gix`                                                          |
+|  [59]   | Shell words of a command line                              | `shlex`                                                        |
+|  [60]   | Order of Docker's releases, a lock holder's engine         | `semver`                                                       |
+|  [61]   | Versions and ranges of a base's pins, as npm reads         | `nodejs-semver`                                                |
+|  [62]   | `tsconfig.json` and .NET's `global.json`, with comments    | `jsonc-parser`                                                 |
+|  [63]   | Cargo manifests and locks, `uv`'s pylock, Traefik's files  | `toml`, `cargo-util-schemas`                                   |
+|  [64]   | `pnpm-lock.yaml` of a pnpm workspace                       | `serde-saphyr`                                                 |
+|  [65]   | PostgreSQL sessions, worker queue, streams, migrations     | `sqlx` with `migrate`, `jiff-sqlx`                             |
+|  [66]   | Identifier and literal quoting of PostgreSQL               | None: the server's `format('%I')` and `format('%L')`           |
+|  [67]   | Valkey share users                                         | `redis`                                                        |
+|  [68]   | Retry schedules                                            | None: a closed form in `zirbana-worker`                        |
 
 [RULES]:
 - Each `[workspace.dependencies]` row states `default-features = false` and each feature every member reads
 - Member rows add a feature their member alone reads
+- Catalog rows group by responsibility, never by vendor, and member manifests open each table with a divider (`[PACKAGE]`, `[TARGETS]`, `[DEPENDENCIES]`, `[LINTS]`)
+- Vendor clients come from the official Rust SDK, else a private `zirbana-<vendor>-client` generated from the pinned spec, else a typed decode
 - `deny.toml` refuses a second crate for a concern a row owns: HTTP client, TLS stack, async runtime, time, JSON, XML, error type
+- `time` enters through one `wrappers` row naming each direct dependent the resolved graph shows (vendor SDKs, `plist`), and own code names `jiff` alone
 
 [FINDINGS]:
-- `serde` — engine records decode through `Object` of `types`, which refuses a record written as a JSON list
+- `serde` — engine records decode through `Strict` of `document`, refusing a record written as a list, and worker messages through serde's derive alone
 - `serde_path_to_error` — `Path` keeps its segments private and offers `iter` alone, so a second decode stage starts a new path
 - `serde_path_to_error` — a map key decoded through `deserialize_enum` records `?`, so each tag enum decodes as `#[serde(variant_identifier)]`
+- `schemars` — `schemars_derive` reads serde's own attributes through `serde_derive_internals`, so renames, tags, and defaults reach the schema with no second derive
+- `facet` — refused: a repeated map key passes silently, and `facet-json-schema` drops tags and `$defs`
+- `typify` — refused: CloudFormation's registry schemas decode through `serde` directly
 - `rstest` — `#[files]` expands its glob at compile time and tracks only files it found, so a new file runs once its test file recompiles
+- `insta` — `glob!` walks its folder at run time and reports every failing case, so each fixture case runs through it in all four languages
+- `libtest-mimic` — refused: the native harness under nextest leaves no listing-time decision for a custom harness to make
 - `assert_cmd` — refused: Cargo sets `CARGO_BIN_EXE_<name>` for the binary's own package alone, and its `Command` holds no process group
-- `cargo_metadata` — a live case runs `cargo build --message-format json-render-diagnostics` and reads the engine's path from its messages
+- `cargo_metadata` — a case of the engine binary runs `cargo build --message-format json-render-diagnostics` and reads the engine's path from its messages
 - `fs-err` — `File::lock` blocks until the lock is free, so a second command wakes at release, and `try_lock` fails a second holder at once
 - `fs-err` — `lock_shared` holds beside every other shared holder and waits on an exclusive one, which waits on each shared holder
 - `tempfile` — `NamedTempFile::persist` replaces a file by rename, and the binary's `TempDir` is the folder `ZIRBANA_OUTDIR` names per run
 - `jiff` — `Timestamp::now` reads `SystemTime`, so a wait measures on `tokio::time::Instant`
 - `jsonrpsee-types` — with no feature it turns on `raw_value` of the one `serde_json`, and `jsonrpsee` holds no Unix socket transport
-- `tracing-subscriber` — `tracing-appender` and its own `local-time` feature cannot enter, since each needs `time`
+- `tracing-subscriber` — `tracing-appender` and its own `local-time` feature cannot enter, since each needs `time`, which vendor SDKs and `plist` alone bring
 - `clap-verbosity-flag` — runs with its default `log` feature off
 - `sysinfo` — `system` still pulls `objc2-core-foundation` and `objc2-io-kit` on macOS
 - `secrecy` — `SecretString` serializes no `str`, so a record writes a secret through one `SerializeAs` marker
@@ -227,28 +255,34 @@ One crate owns each concern, `None` where no crate enters:
 - `oci-spec` — its parse reads a reference with no host as Docker Hub's, `index.docker.io` as `docker.io`, and one with neither tag nor digest at `latest`
 - `bollard-buildkit-proto` — its `grpc` feature turns on `tonic`'s defaults, `axum` and `tower` among them
 - `tonic` — a unary call over any `tower` service reads its status from the answer's trailers, and `hyper`'s HTTP/2 connection serves it
-- `hyper-rustls` — `aws-lc-sys` builds both musl targets on a Mac with zig as `CC_<target>` and `zig ar` as `AR_<target>`
-- `hyper-rustls` — zig's wrapper passes `-target <arch>-linux-musl` and `-fno-sanitize=undefined`, needing no `cmake`, `bindgen`, or assembler
+- `reqwest` — Google's, Resend's, and the generated clients each name it, so it is the one HTTP client of Zirbana's own calls, and `hyper` stays beneath `bollard` and `tonic`
+- `reqwest-middleware` — refused: each kind's lifecycle owns its retries, honoring `Retry-After`
+- `aws-lc-rs` — `aws-lc-sys` builds both musl targets on a Mac with zig as `CC_<target>` and `zig ar` as `AR_<target>`
+- `aws-lc-rs` — zig's wrapper passes `-target <arch>-linux-musl` and `-fno-sanitize=undefined`, needing no `cmake`, `bindgen`, or assembler
 - `rustls-rustcrypto` — 0.1.0-pre.0 builds both targets with no C compiler, 1.1 to 2.0 MB smaller, and its README refuses production use
-- `quick-xml` — its writer needs no feature, `serialize` decodes IAM answers, and `plist` requires `time`
+- `plist` — names `time` for its dates and `quick-xml` for its XML form, so it joins the `time` wrappers
 - `russh` — `russh-sftp` does not enter, since files reach a machine on an exec channel's standard input
-- `rusty-s3` — `object_store`, `opendal`, `reqsign`, `aws-sigv4`, `minio`, `rust-s3`, and `s3s` each fail the bans
-- `rusty-s3` — each object call and listing is presigned, and the lock's `If-None-Match: *` and `If-Match` are among its signed headers
-- `rusty-s3` — `ListObjectsV2::parse_response` reads each listing, refusing a page marked truncated with no continuation token
-- `rusty-s3` — `signing::sign` presigns each IAM call of SeaweedFS with `content-md5` signed, which SeaweedFS checks after the signature
-- `rusty-s3` — R2 refuses a presigned bucket configuration call with 400 and serves CORS and lifecycle through Cloudflare's API
-- `rusty-s3` — SeaweedFS and RustFS take every call presigned, so no call of the engine signs a header
+- `aws-sdk-s3` — `PutObject` takes `if_match` and `if_none_match`, which make each state manifest write and journal entry conditional
+- `aws-sdk-s3` — clients of S3-compatible stores set `request_checksum_calculation` to `when_required`, since not every such store reads the checksum headers the SDK adds by default
+- `openapi-generator` — its `rust` target's stock `api.mustache` drops answer headers ARM's long-running operations read, so Zirbana's template returns them
+- `redocly bundle` — `filter-in` with `--remove-unused-components` keeps the matrix's operations and the models they reach, where `FILTER` keeps every model
+- `redocly bundle` — inlines ARM's cross-file `$ref`s into one reference-closed document
+- Speakeasy extensions — refused as lifecycle data, since they serve Terraform provider generation
+- `prost-reflect` — holds `miette` optional with default features off, where `protox` needs it outright, so the official `protoc` writes each descriptor set and `miette` stays banned
+- `oxc_resolver` — refused: it turns on `simd-json` unconditionally and resolves no `rootDir`
+- `jsonc-parser` — `tsc --showConfig` cannot replace codegen's own `extends`, specifier, and `exports` resolution: it reports no configuration error and drops an empty `files`
 - `age` — taken from `str4d/rage` at `11c93ccd83` until a release past 0.12.1, which doubles 41 crates and holds RUSTSEC-2026-0387
 - `gix` — its second `hashbrown` and `parking_lot` are `skip` rows of `deny.toml` until a release drops them
 - `shlex` — `bytes::try_join` round-trips every word but NUL through macOS `/bin/sh`, dash, and busybox ash, for the line `ZIRBANA_RERUN` hands `/bin/sh` under `sg docker`
 - `sqlx` — taken from `transact-rs/sqlx` at `af2b683a30`, which holds one `hashbrown` and builds on every target, until a release past 0.9.1
 - `sqlx` — the worker's `tls-rustls-aws-lc-rs` takes its roots from `webpki-roots` under CDLA-Permissive-2.0, a URL's `sslmode` deciding
+- `sqlx` — `migrate!` embeds the worker's scripts, and its migrator applies them in order under an advisory lock, checking each script's checksum
 - `redis` — `connection-manager` and `token-based-authentication` pull `backon`, which the bans refuse
 - `format('%I')` — `postgres-protocol` adds 3 crates, and `pg_escape` fails the bans on a second `rand`
 
 ## [04]-[PERFORMANCE]
 
-- `release` builds the bindings a consumer's process loads and unwinds, `dist` builds the engine binary and aborts
+- `release` builds the bindings a consumer's process loads and unwinds, `dist` builds the engine binary, aborts, and fails on overflow
 - Packages on npm, PyPI, and NuGet hold the engine binary, so no dependency enters for one call a ledger crate already makes
 - Static musl builds take an allocator of their own, chosen with the first measurement of the engine under load
 - Choices above a default rest on a measurement: `cargo build --timings`, `cargo bloat`, `cargo llvm-lines`, and `-Zprint-type-sizes`
