@@ -12,7 +12,7 @@ use rand::rngs::SysRng;
 use secrecy::ExposeSecret as _;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use sqlx::{Connection as _, PgConnection, PgPool};
-use zirbana_docker::{Docker, DockerError, Formed, Project, ProjectObservation, changed, fronts, network, observe_daemon, observe_project, parts, project, published, reached};
+use zirbana_docker::{Docker, DockerError, Formed, Label, Project, ProjectObservation, changed, fronts, labelled, network, observe_daemon, observe_project, parts, project, published, reached};
 use zirbana_document::{Category, Member, Name, Os, Refusal, ServiceMode, form};
 use zirbana_drivers::DriverError;
 use zirbana_drivers::share::{carried, planned};
@@ -84,8 +84,9 @@ async fn cleared(docker: &Docker, backend: &Name) -> Result<(), Unstarted> {
     for name in named {
         gone(docker.remove_container(name.trim_start_matches('/'), forced()).await)?;
     }
+    let owned = project.to_string();
     let project = network(&project).name;
-    for name in networks.iter().filter_map(|bridge| bridge.name.as_deref()).filter(|name| *name == project) {
+    for name in networks.iter().filter(|bridge| labelled(bridge.labels.as_ref(), Label::Project) == Some(owned.as_str())).filter_map(|bridge| bridge.name.as_deref()) {
         gone(docker.remove_network(name).await)?;
     }
     for volume in volumes.iter().filter(|volume| volume.name.strip_prefix(project.as_str()).is_some_and(|rest| rest.starts_with('.'))) {

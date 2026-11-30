@@ -16,7 +16,7 @@ use secrecy::{ExposeSecret as _, SecretString};
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use sqlx::{Connection as _, PgConnection};
 use tokio::process::Command;
-use zirbana_docker::{Docker, DockerError, Formed, Project, ProjectObservation, changed, fronts, network, observe_daemon, observe_project, parts, planned, project, published, reached};
+use zirbana_docker::{Docker, DockerError, Formed, Label, Project, ProjectObservation, changed, fronts, labelled, network, observe_daemon, observe_project, parts, planned, project, published, reached};
 use zirbana_document::postgres::{EngineRole, Extension, engine_role};
 use zirbana_document::{Category, Generated, Member, Name, Owner, Refusal, ServiceMode, form};
 use zirbana_drivers::{DriverError, share};
@@ -85,8 +85,9 @@ async fn cleared(docker: &Docker, backend: &Name) -> Result<(), Unstarted> {
     for name in named {
         gone(docker.remove_container(name.trim_start_matches('/'), forced()).await)?;
     }
+    let owned = project.to_string();
     let project = network(&project).name;
-    for name in networks.iter().filter_map(|bridge| bridge.name.as_deref()).filter(|name| *name == project) {
+    for name in networks.iter().filter(|bridge| labelled(bridge.labels.as_ref(), Label::Project) == Some(owned.as_str())).filter_map(|bridge| bridge.name.as_deref()) {
         gone(docker.remove_network(name).await)?;
     }
     for volume in volumes.iter().filter(|volume| volume.name.strip_prefix(project.as_str()).is_some_and(|rest| rest.starts_with('.'))) {

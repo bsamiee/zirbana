@@ -29,7 +29,7 @@ use redis::{ConnectionAddr, ErrorKind, IntoConnectionInfo as _, RedisConnectionI
 use secrecy::ExposeSecret as _;
 use tokio::process::Command;
 use tokio::time::{self, Instant};
-use zirbana_docker::{Docker, DockerError, Formed, ProjectObservation, changed, fronts, network, observe_daemon, observe_project, parts, project, published, reached};
+use zirbana_docker::{Docker, DockerError, Formed, Label, ProjectObservation, changed, fronts, labelled, network, observe_daemon, observe_project, parts, project, published, reached};
 use zirbana_document::seaweedfs::REGION;
 use zirbana_document::{Category, Generated, Member, Name, Owner, Refusal, Routing, ServiceMode, form, interface};
 use zirbana_drivers::DriverError;
@@ -109,8 +109,9 @@ async fn cleared(docker: &Docker, backend: &Name, volumes_too: bool) -> Result<(
         gone(docker.remove_container(name.trim_start_matches('/'), forced()).await)?;
     }
     if volumes_too {
+        let owned = project.to_string();
         let project = network(&project).name;
-        for name in networks.iter().filter_map(|bridge| bridge.name.as_deref()).filter(|name| *name == project) {
+        for name in networks.iter().filter(|bridge| labelled(bridge.labels.as_ref(), Label::Project) == Some(owned.as_str())).filter_map(|bridge| bridge.name.as_deref()) {
             gone(docker.remove_network(name).await)?;
         }
         for volume in volumes.iter().filter(|volume| volume.name.strip_prefix(project.as_str()).is_some_and(|rest| rest.starts_with('.'))) {

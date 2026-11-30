@@ -19,7 +19,7 @@ use secrecy::ExposeSecret as _;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio::time::{self, Instant};
-use zirbana_docker::{Change, Docker, DockerError, Formed, ProjectObservation, Steps, Wanted, changed, fronts, network, observe_daemon, observe_project, parts, planned, project, published, reached};
+use zirbana_docker::{Change, Docker, DockerError, Formed, Label, ProjectObservation, Steps, Wanted, changed, fronts, labelled, network, observe_daemon, observe_project, parts, planned, project, published, reached};
 use zirbana_document::{Category, Generated, Member, Name, ServiceMode, form};
 use zirbana_drivers::DriverError;
 use zirbana_executor::applied;
@@ -164,8 +164,9 @@ async fn twice<T>(case: &Case<'_>, reach: impl AsyncFn(&Case<'_>, &Record, &NEVe
         for name in named {
             gone(docker.remove_container(name.trim_start_matches('/'), forced()).await)?;
         }
+        let owned = project.to_string();
         let project = network(&project).name;
-        for name in networks.iter().filter_map(|bridge| bridge.name.as_deref()).filter(|name| *name == project) {
+        for name in networks.iter().filter(|bridge| labelled(bridge.labels.as_ref(), Label::Project) == Some(owned.as_str())).filter_map(|bridge| bridge.name.as_deref()) {
             gone(docker.remove_network(name).await)?;
         }
         for volume in volumes.iter().filter(|volume| volume.name.strip_prefix(project.as_str()).is_some_and(|rest| rest.starts_with('.'))) {
