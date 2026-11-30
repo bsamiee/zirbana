@@ -323,7 +323,7 @@ pub(crate) async fn timed(on: Endpoint<'_>, scope: Scope, name: &str) -> Result<
 
 pub(crate) async fn changed(on: Endpoint<'_>, home: &Path, change: &Change) -> Result<(), SupervisorError> {
     async fn reset(on: Endpoint<'_>, scope: Scope, unit: &str) -> Result<(), SupervisorError> {
-        if !units(on, scope, unit).await?.into_values().any(|active| matches!(active, Active::Failed)) {
+        if units(on, scope, unit).await?.is_empty() {
             return Ok(());
         }
         succeeded(on, ran(on, systemctl(on, scope, scope).args(["reset-failed", unit]), &[]).await?).map(drop)

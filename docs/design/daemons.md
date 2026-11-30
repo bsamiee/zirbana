@@ -240,12 +240,13 @@ Apply of each action on systemd:
 | [INDEX] | [ACTION]                     | [COMMANDS]                                                                 |
 | :-----: | :--------------------------- | :------------------------------------------------------------------------- |
 |  [01]   | `Create`                     | `revert`, `daemon-reload`, `reenable`, `restart`                           |
-|  [02]   | `Update` of a loaded unit    | `reset-failed` if failed, `revert`, `daemon-reload`, `reenable`, `restart` |
+|  [02]   | `Update` of a loaded unit    | `reset-failed` if listed, `revert`, `daemon-reload`, `reenable`, `restart` |
 |  [03]   | `Update` of a `'manual'` one | `revert`, `daemon-reload`, `reenable`, where its manager runs              |
-|  [04]   | `Delete`                     | `stop`, files and link deleted, `daemon-reload`, `reset-failed` if failed  |
+|  [04]   | `Delete`                     | `stop`, files and link deleted, `daemon-reload`, `reset-failed` if listed  |
 
 - `stop` exiting 5 reads as a unit not loaded
-- `reset-failed` runs on a unit `list-units` shows failed alone, since systemd 257 collects a unit that exits 0 at once and `reset-failed` of a collected unit exits 1
+- `reset-failed` runs on a unit `list-units --all` shows, since systemd 257 collects a unit that exits 0 at once and `reset-failed` of a collected unit exits 1
+- `reset-failed` ahead of an update's `restart` also clears the count `StartLimitBurst=` holds, so a restart the engine makes spends none of `attempts`
 - `reenable` links a unit under `WantedBy=`, and a `'manual'` unit has no `[Install]` section, so it stays unlinked
 - Every file is written to a staged file in its own folder at its mode and renamed into place, through `sudo` under system scope unless run as root
 
