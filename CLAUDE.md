@@ -1,6 +1,6 @@
 # [ZIRBANA]
 
-Zirbana is a software development kit for the whole backend and infrastructure of a company built from nothing, with a Rust engine: one definition grows from one machine to a cluster, to more regions, and from self-hosted to hosted with no code moved.
+Zirbana is the one tool a company built from nothing needs for its whole backend and infrastructure, in place of OpenTofu, Pulumi, Alchemy, and Aspire, with a Rust engine: one definition grows from one machine to a cluster, to more regions, and from self-hosted to hosted with no code moved.
 
 - One definition holds a new company's whole backend and infrastructure, and a category in doubt is inside
 - Designs are held against ten different new companies, and one that makes any of them write a second file is refused
@@ -16,6 +16,7 @@ Zirbana is a software development kit for the whole backend and infrastructure o
 - Documents and code state each fact themselves and cite no file, decision, report, or source, `docs/PLAN.md` alone points at what owed work reads
 - Settings differing by platform or build mode use the tool's own switch (profile, condition, glob, per-OS file), never a script or flag
 - Tasks and sessions delete scratch files written to reach a result (downloads, extractions, captures, conversions) once the result is recorded
+- Research notes under `docs/research` leave in the change that lands their facts in a document
 
 ## [01]-[TOOLING]
 
@@ -32,13 +33,13 @@ Zirbana is a software development kit for the whole backend and infrastructure o
 
 [TOOL_ROUTING]:
 - ALWAYS load the coding skill of each language a change writes or reviews
-- Use `code:refactor` skill whenever code or configuration is written, reduced, rebuilt, or judged for quality
+- Use `code:rebuild` skill whenever code or configuration is written, rebuilt, or restructured, and `code:reduce` when it is reduced or judged for quality
 - Use `code:test` skill for every test written, changed, or reviewed
 - Use `search:code` skill for any fact regarding an external dependency
 - Use `search:web` skill for any fact outside the repository
 - Use `terminal:history` skill before rerunning, re-deriving, or asking what earlier work ran, printed, found, or settled
 - Use `writing:prose` skill when writing, editing, or reviewing prose of any kind
-- Run `mise run gate` before a change is called done, and accept a metrics change in the commit that causes it
+- Run `mise run gate` before a change is called done
 
 ## [02]-[IMPLEMENTATION_STANDARDS]
 
