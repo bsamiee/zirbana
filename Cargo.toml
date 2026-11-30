@@ -2,8 +2,8 @@
 
 [workspace]
 resolver = "3"
-members = ["crates/background-work/worker", "crates/cli", "crates/containers/docker", "crates/containers/image", "crates/hosts/machine", "crates/hosts/ssh", "crates/hosts/supervisor", "crates/integrations/vendors", "crates/interface/codegen", "crates/interface/document", "crates/interface/session", "crates/reconciliation/deployment", "crates/reconciliation/plan", "crates/reconciliation/shares", "crates/reconciliation/state", "live-tests", "tests", "tests/background-work/worker", "xtask"]
-default-members = ["crates/background-work/worker", "crates/cli", "crates/containers/docker", "crates/containers/image", "crates/hosts/machine", "crates/hosts/ssh", "crates/hosts/supervisor", "crates/integrations/vendors", "crates/interface/codegen", "crates/interface/document", "crates/interface/session", "crates/reconciliation/deployment", "crates/reconciliation/plan", "crates/reconciliation/shares", "crates/reconciliation/state", "tests", "tests/background-work/worker", "xtask"]
+members = ["crates/background-work/worker", "crates/containers/docker", "crates/containers/image", "crates/hosts/machine", "crates/hosts/ssh", "crates/hosts/supervisor", "crates/integrations/vendors", "crates/interface/cli", "crates/interface/codegen", "crates/interface/document", "crates/interface/session", "crates/reconciliation/deployment", "crates/reconciliation/plan", "crates/reconciliation/shares", "crates/reconciliation/state", "live-tests", "tests", "tests/background-work/worker", "xtask"]
+default-members = ["crates/background-work/worker", "crates/containers/docker", "crates/containers/image", "crates/hosts/machine", "crates/hosts/ssh", "crates/hosts/supervisor", "crates/integrations/vendors", "crates/interface/cli", "crates/interface/codegen", "crates/interface/document", "crates/interface/session", "crates/reconciliation/deployment", "crates/reconciliation/plan", "crates/reconciliation/shares", "crates/reconciliation/state", "tests", "tests/background-work/worker", "xtask"]
 
 [workspace.package]
 version = "0.0.0"
@@ -16,7 +16,7 @@ edition = "2024"
 [workspace.dependencies]
 # --- [MEMBERS]
 
-zirbana-cli = { path = "crates/cli", artifact = "bin" }
+zirbana-cli = { path = "crates/interface/cli", artifact = "bin" }
 zirbana-codegen = { path = "crates/interface/codegen" }
 zirbana-deployment = { path = "crates/reconciliation/deployment" }
 zirbana-docker = { path = "crates/containers/docker" }

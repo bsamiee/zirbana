@@ -6,8 +6,10 @@ description = "The engine: one program holding every piece of logic, with a comm
 publish = false
 
 [[bin]]
-name = "zirbana"
-path = "src/main.rs"
+name  = "zirbana"
+path  = "main.rs"
+test  = false # Every test runs the binary from `tests` and `live-tests` through Cargo's artifact edge, so the binary's own harness would build no test
+bench = false # No benchmark exists, so no harness builds
 
 [dependencies]
 zirbana-deployment.workspace = true

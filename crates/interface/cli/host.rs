@@ -9,8 +9,8 @@ use tokio::runtime::{Builder, Runtime};
 use zirbana_deployment::{DeploymentError, Operation, Program, Run, STARTED};
 use zirbana_document::{Document, Scope};
 
-use crate::commands::emit::{Written, emitted};
-use crate::error::CliError;
+use crate::CliError;
+use crate::emit::{Written, emitted};
 
 // --- [MODELS] --------------------------------------------------------------------------
 

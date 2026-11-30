@@ -1,6 +1,6 @@
 use core::iter;
 use core::num::{NonZero, ParseIntError};
-use std::io::{self, ErrorKind, Read as _};
+use std::io::{self, ErrorKind};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{self, Stdio};
@@ -11,12 +11,13 @@ use rustix::process::{Pid, RawPid, getuid, test_kill_process};
 use serde::Deserialize;
 use serde_path_to_error::Segment;
 use tempfile::TempDir;
+use tokio::io::AsyncReadExt as _;
 use tokio::process::Command;
 use zirbana_deployment::{Printed, printed};
 use zirbana_document::{Document, DocumentError, Environment, LOCAL, Owner, ProcessReference, Refusal, Row, Subject, Thing, Zone, grouped, read};
 
-use crate::error::{CliError, Found, Operation};
 use crate::host::{Host, ran};
+use crate::{CliError, Found, Operation};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -146,7 +147,7 @@ impl Written {
 
 pub(crate) async fn emitted(home: &Path) -> Result<(Written, Document), CliError> {
     const RUN: &str = "zirbana-";
-    let [typescript, python] = [Language::TypeScript, Language::Python].map(|language| fs_err::exists(language.file()));
+    let (typescript, python) = tokio::join!(fs_err::tokio::try_exists(Language::TypeScript.file()), fs_err::tokio::try_exists(Language::Python.file()));
     let language = match (typescript?, python?) {
         (true, false) => Language::TypeScript,
         (false, true) => Language::Python,
@@ -157,20 +158,25 @@ pub(crate) async fn emitted(home: &Path) -> Result<(Written, Document), CliError
         Language::TypeScript => (&["--input-type=module", "--eval", r#"await import(process.env.ZIRBANA_RUNNER ?? "zirbana/definition")"#], &["NODE_OPTIONS"]),
         Language::Python => (&["-m", "zirbana.definition"], &["PYTHONSAFEPATH", "PYTHONINSPECT"]),
     };
-    fs_err::File::open(language.file()).and_then(|mut opened| opened.read(&mut [0])).map_err(|source| CliError::Io { operation: Operation::Read, source })?;
+    let readable: io::Result<usize> = try { fs_err::tokio::File::open(language.file()).await?.read(&mut [0]).await? };
+    readable.map_err(|source| CliError::Io { operation: Operation::Read, source })?;
     let own = getuid().as_raw();
-    fs_err::read_dir(tempfile::env::temp_dir())?.try_for_each(|entry| {
-        let entry = entry?;
+    let mut entries = fs_err::tokio::read_dir(tempfile::env::temp_dir()).await?;
+    while let Some(entry) = entries.next_entry().await? {
         let name = entry.file_name();
         let engine = name.to_str().and_then(|text| text.strip_prefix(RUN)?.split_once('-')).map(|(pid, _)| pid.parse::<RawPid>());
         let stale = match engine {
             Some(Ok(raw)) => Pid::from_raw(raw).is_some_and(|pid| test_kill_process(pid) == Err(Errno::SRCH)),
             Some(Err(ParseIntError { .. })) | None => false,
         };
-        let owned = stale.then(|| entry.metadata()).transpose().map(|metadata| metadata.is_some_and(|held| held.is_dir() && held.uid() == own));
-        let removed = owned.and_then(|mine| mine.then(|| entry.path()).map_or(Ok(()), fs_err::remove_dir_all));
-        removed.or_else(|unremoved| (unremoved.kind() == ErrorKind::NotFound).ok_or(unremoved))
-    })?;
+        let owned = stale && {
+            let held = entry.metadata().await?;
+            held.is_dir() && held.uid() == own
+        };
+        if owned {
+            fs_err::tokio::remove_dir_all(entry.path()).await.or_else(|unremoved| (unremoved.kind() == ErrorKind::NotFound).ok_or(unremoved))?;
+        }
+    }
     let folder = TempDir::with_prefix(format!("{RUN}{}-", process::id()))?;
     unset
         .iter()
@@ -187,8 +193,8 @@ pub(crate) async fn emitted(home: &Path) -> Result<(Written, Document), CliError
         .exit_ok()
         .map_err(|source| CliError::Failed { language, source })?;
     let unwritten = |output| move |source: io::Error| if source.kind() == ErrorKind::NotFound { CliError::Unwritten { language, output } } else { source.into() };
-    let bytes = fs_err::read(folder.path().join("document.json")).map_err(unwritten(Output::Document))?;
-    let map = fs_err::read(folder.path().join("written.json")).map_err(unwritten(Output::Sites))?;
+    let (bytes, map) = tokio::join!(fs_err::tokio::read(folder.path().join("document.json")), fs_err::tokio::read(folder.path().join("written.json")));
+    let (bytes, map) = (bytes.map_err(unwritten(Output::Document))?, map.map_err(unwritten(Output::Sites))?);
     let sites = read(&map).map_err(|source| CliError::Unmapped { language, source })?;
     let written = Written { bytes, sites, files: Vec::new() };
     let decoded = zirbana_document::decoded(&written.bytes).map_err(|source| match source {
