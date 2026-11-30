@@ -15,37 +15,33 @@ Every declaring package turns a definition in its language into one document: a 
 
 ## [02]-[DESCRIPTION]
 
-Interface description is the `Schema` that `schemars` derives from the types of `document`, built by `xtask` in process with one `SchemaGenerator` and bound by `codegen` into the description every generator reads. `zirbana.schema.json` at the repository root is that same `Schema` written for editors and review, and no generator reads it. Per builder the description states its name, its module, its positional fields, which fields refer to which kind, closed sets, the defaults its type holds with no context, and the forms that hold each option. A shape with no builder of its own is exported by the first module.
+Interface description is the `Schema` that `schemars` derives from the types of `document`, built by `xtask` in process with one `SchemaGenerator` and bound by `codegen` into the description every generator reads. `zirbana.schema.json` at the repository root is that same `Schema` written for editors and review, and no generator reads it. Per builder the description states its name, its module, its positional fields, which fields refer to which kind, closed sets, and the defaults its type holds with no context. A shape with no builder of its own is exported by the first module.
 
 Roles are variants of one typed `Role` of `document`, each attached at the field or variant it marks by `#[schemars(transform = ...)]` and written as `x-zirbana`:
 
 | [INDEX] | [ROLE]          | [SITS_ON] | [MARKS]                                                                         |
 | :-----: | :-------------- | :-------- | :------------------------------------------------------------------------------ |
-|  [01]   | `Builder`       | Variant   | Shape or variant a builder makes, its module from `module_path!()`              |
+|  [01]   | `Builder`       | Variant   | Shape or variant a builder makes, with its typed `Module`                       |
 |  [02]   | `Positional(n)` | Field     | Field its builder takes at position `n`                                         |
 |  [03]   | `Identity`      | Field     | Field holding its thing's identity, taken by position as the name               |
-|  [04]   | `Kind`          | Shape     | Text that is an identity of that kind, its name part a member reference         |
-|  [05]   | `Key`           | Field     | Field printed as the key under which a member of its builder holds the value    |
-|  [06]   | `Attach`        | Field     | Map whose rows its builder returns with a reference of the shape it names       |
-|  [07]   | `Uncalled`      | Field     | Field taking a builder of the shape it names passed uncalled, printed as a word |
-|  [08]   | `Fill`          | Field     | Field its builder fills, `schema` with its package's version                    |
-|  [09]   | `Forms`         | Field     | Option of a category a vendor's form serves, with each form holding it          |
+|  [04]   | `Kind`          | Shape     | Text that is an identity of that kind                                           |
+|  [05]   | `Keys(KeySet)`  | Field     | Map whose keys the key set names, as `needs` of `App` for `KeySet::Needs`       |
+|  [06]   | `Key(KeySet)`   | Field     | Field printed as the key under which that key set's map holds the value         |
+|  [07]   | `Attach`        | Field     | Map whose rows are references of the shape it names                             |
+|  [08]   | `Reference`     | Field     | Field taking a builder of the shape it names passed uncalled, printed as a word |
+|  [09]   | `EngineVersion` | Field     | Field its kernel fills, `schema` with its package's version                     |
 
-- Links name a shape by its `JsonSchema::schema_name()` and a field by `field!`, which `offset_of!` checks, so a renamed field or type fails the build
-- No role holds a field name as text, and binding never reads a variant from a one-key object or a `const`
-- `Key` on `env` of a base names `settings` of `App`, and on `database` of a queue or a `receive` names `needs` of `App`
+- `Module` is `Module::Root` or `Module::Vendor(Vendor)` over the `Vendor` enum of `document`, since `module_path!()` in a variant's attribute names its enum's module and a serde tag is text
+- Links name a shape by its `JsonSchema::schema_name()` and a keyed map by its `KeySet` variant, so a renamed type fails the build and no role holds a field or type name as text
+- Binding pairs each `Key` with the `Keys` of its key set by value, and never reads a variant from a one-key object or a `const`
+- `Key(KeySet::Settings)` sits on `env` of a base, and `Key(KeySet::Needs)` on `database` of a queue or a `receive`
 - `Attach` on `processes` of `App` names `ProcessReference`
-- Each option of a category a vendor's form serves takes `Forms` listing each form that holds it
-- Options no form holds take an empty list, and every self-hosted member holds every option
-- One exhaustive `const fn holds(form: Form) -> &'static [BucketOption]` of `document` feeds both the role and the resolver's refusal
-- Each generated doc comment ends its field's text with one sentence, as "Held by every self-hosted form, and by `cloudflare.r2`."
-- Lists that are empty end it with "Held by every self-hosted form alone."
-- Lists per option whose silence meant every form would let a new form claim each option unread
-- Exhaustive functions fail to compile until they answer a new form
+- Every form of a category holds every option of that category, so no role lists forms and no doc comment or plan names a form lacking one
+- Forms of a category are supported once they hold its whole option and connection contract under each `scheduling` value
 
 Binding checks what no role or compiler holds, naming the builder and the field, and reports every refusal of one description in one run:
 - Positions: a position stated twice, a position skipped, and a required field after a positional one that can be left out
-- Links: a link whose target the description holds no builder of, as a `Kind` or an `Uncalled` shape no builder makes
+- Links: a link whose target the description holds no builder of, as a `Kind` or a `Reference` shape no builder makes, and a `Key` whose key set no `Keys` holds
 - Spellings: a builder repeated in a module, one no JavaScript identifier names or strict JavaScript reserves, a parameter a language cannot spell
 - Spellings across languages: parameters some language spells alike, and modules sharing a last segment, the name each language exports a module by
 
@@ -55,38 +51,44 @@ Modules:
 - Module `zirbana` holds every builder but a vendor's, each tagged by its own word, and no source, request, or setting holds a mark
 - Kernel builders are `backend`, `machine`, `environment`, `ssh`, `instance`, `place`, `route`, `set`, `app`, `container`, `daemon`, and `file`
 - Sources are `node`, `python`, `dotnet`, `rust`, `files`, and `image`, and settings `setting` and `secret`
-- Requests are `postgres`, `bucket`, `cache`, `kv`, `stream`, `queue`, `receive`, and `identity`
+- Requests are `postgres`, `clickhouse`, `sqlite`, `bucket`, `cache`, `kv`, `stream`, `queue`, `receive`, `identity`, `authorization`, `devices`, `audit`, `mail`, `webhooks`, `push`, `webhook`, `keys`, `inference`, `mqtt`, and `flags`
+- Each vendor module whose vendor sends events holds `events` (`stripe.events`), a request of its module
+- Access rows are `grant`, alerts `alert` and `objective`, conditions `count`, `ratio`, `percentile`, `current`, and `absent`, and lifetimes `ephemeral`, `expiring`, and `stable`
 - Each vendor is module `zirbana/<vendor>` of builders named for their resource, and no hand-written file changes per vendor
 - Vendor modules are `export const <vendor>` under one `"./*"` export pattern in TypeScript
 - Vendor modules are modules in the root `__all__` in Python, static classes in C#, and modules of the crate in Rust (`zirbana::digitalocean`)
 - Modules hold one builder per name, and one builder serves a word and a record of one tag, printing the word when its optional argument is absent
-- `queue()` beside `queue('uploads')`, and `cloudflare.r2()` in `forms` beside `cloudflare.r2('<bucket>')` as a `backup`, are one builder each
+- `queue()` beside `queue('uploads')`, and `bucket()` beside `bucket('images')`, are one builder each
 
 Each builder takes by position what its sketch passes by position, and every other field as an option:
 
-| [INDEX] | [BUILDER]                       | [POSITIONAL]                  |
-| :-----: | :------------------------------ | :---------------------------- |
-|  [01]   | `backend`, `environment`        | Name                          |
-|  [02]   | `machine`                       | Name, capacity                |
-|  [03]   | `app`                           | Name, source                  |
-|  [04]   | `container`, `daemon`           | Name                          |
-|  [05]   | `instance`                      | Part's builder uncalled, name |
-|  [06]   | `place`                         | Thing                         |
-|  [07]   | `route`                         | Target                        |
-|  [08]   | `set`                           | App, values                   |
-|  [09]   | `node`, `python`, `rust`        | Folder                        |
-|  [10]   | `dotnet`                        | Project                       |
-|  [11]   | `files`                         | Folder, base                  |
-|  [12]   | `image`                         | Reference                     |
-|  [13]   | `queue`                         | Name                          |
-|  [14]   | `receive`                       | Queue                         |
-|  [15]   | `setting`                       | Default                       |
-|  [16]   | `file`                          | File                          |
-|  [17]   | `expiring`                      | Time                          |
-|  [18]   | `cloudflare.zone`               | Domain                        |
-|  [19]   | `backblaze.b2`, `cloudflare.r2` | Bucket                        |
+| [INDEX] | [BUILDER]                      | [POSITIONAL]                  |
+| :-----: | :----------------------------- | :---------------------------- |
+|  [01]   | `backend`, `environment`       | Name                          |
+|  [02]   | `machine`                      | Name, capacity                |
+|  [03]   | `app`                          | Name, source                  |
+|  [04]   | `container`, `daemon`          | Name                          |
+|  [05]   | `instance`                     | Part's builder uncalled, name |
+|  [06]   | `place`                        | Thing                         |
+|  [07]   | `route`                        | Target                        |
+|  [08]   | `set`                          | App, values                   |
+|  [09]   | `node`, `python`, `rust`       | Folder                        |
+|  [10]   | `dotnet`                       | Project                       |
+|  [11]   | `files`                        | Folder, base                  |
+|  [12]   | `image`                        | Reference                     |
+|  [13]   | `queue`, `bucket`              | Name                          |
+|  [14]   | `receive`                      | Queue                         |
+|  [15]   | `setting`                      | Default                       |
+|  [16]   | `file`                         | File                          |
+|  [17]   | `expiring`                     | Time                          |
+|  [18]   | `authorization`                | Name                          |
+|  [19]   | `alert`                        | Condition                     |
+|  [20]   | `objective`                    | Instrument                    |
+|  [21]   | `<vendor>.events`, `inference` | List                          |
+|  [22]   | `grant`                        | Team, role                    |
+|  [23]   | `cloudflare.zone`              | Domain                        |
 
-- `ssh`, every other request, `secret`, and each vendor's `server`, `tailnet`, and `project` take options alone
+- `ssh`, every other request, `secret`, and each vendor's `server`, `tailnet`, `project`, `b2`, and `r2` take options alone
 - `files` takes the base whose build it serves as its second positional argument in every language, `files('dist', node('./apps/docs'))`
 - Documents print that base as `from`, a keyword of Python, so no field needs a reserved word
 - Lists of at least one item are plain sequences in Python (`command=["exporter"]`), as every other list is
@@ -100,7 +102,7 @@ Each builder takes by position what its sketch passes by position, and every oth
 - Rust takes that word as a variant of a generated enum of the shape's builders, since `std::any::type_name` states no output a program can rely on
 
 Each builder is one generated function whose signature is its runtime's and whose body is a record of kernel calls, one per field step:
-- Description decides each step: an identity, a reference, a row, an uncalled word, a keyed value, or an attach
+- Description decides each step: an identity, a process reference, a row, an uncalled word, a keyed value, or an attach
 - Each step refuses at the writer's call a value no builder of its kind returned, naming builder and field
 - Definitions run with no type checker, so a wrong value passed unrefused would reach the document
 - No kernel interprets rows, and no stub stands apart from its body
@@ -110,15 +112,14 @@ Each builder is one generated function whose signature is its runtime's and whos
 
 References:
 - Fields referring to a kind print the identity of a value a builder of that kind returned, so each compiler checks that a named thing exists
-- References hold an identity independent of their target's construction, so a pair of apps can each name the other's process
-- Resolver checks that each reference meets exactly one compatible target
-- Process references print `{ "app": "app:<name>", "process": "<name>" }`
-- `place` and `route` read a process reference that the `app` builder attaches to each process row outside what it prints
-- Rows a writer passes hold neither their app nor their name, and a process name as text loses the compiler's check
-- `Attach` of `processes` makes the `app` builder copy each row and attach its reference
-- References are a `unique symbol` key in TypeScript, a `reference` slot of a `dict` subclass in Python, a `[JsonIgnore]` property in C#, and a field serde skips in Rust
-- Each language's own JSON writer leaves its carrier out of the printed document
-- Rows no `app` returned are refused at compile time in TypeScript, C#, and Rust and at run time in Python
+- Process rows are the references to their process: a field holding a row prints `{ "app": "app:<name>", "process": "<name>" }` of the app holding it
+- Runner resolves each such field once the backend value is whole, finding the one app whose `processes` holds that same row object
+- Rows compare by `===`, `is`, `ReferenceEquals`, and `Rc::ptr_eq`, as keyed values do, so Rust rows are `Rc` values
+- Rows declared before both apps of a pair let each name the other's process, and `<app>.processes.<name>` returns that same row
+- `Attach` of `processes` keeps each row as passed, never a copy, so a reference written before or after its app reads the same
+- Rows no app holds, or more than one app holds, print as passed, and the document refuses them at their path
+- Check verifies that each reference meets exactly one compatible target
+- Process names as text lose the compiler's check, so no field takes one
 
 Keyed values:
 - `Key` of `env` makes the `app` builder print, for each value of `env`, the key of `settings` holding that same object
@@ -227,11 +228,14 @@ Exit statuses tell failures of a definition apart, and the definition's own stdo
 
 Each kernel's fixture client starts `zirbana session attach` as a child and speaks JSON-RPC 2.0 with it over its standard input and output, one message per line, its first line answering its hold:
 
-| [INDEX] | [METHOD]  | [PARAMS]                                             | [ANSWER]                                                   |
-| :-----: | :-------- | :--------------------------------------------------- | :--------------------------------------------------------- |
-|  [01]   | `fixture` | `{ "request": <document form>, "instance": <word> }` | `{ "handle": <n>, "values": { "<PROPERTY>": "<value>" } }` |
-|  [02]   | `release` | `{ "handle": <n> }`                                  | `null`, at the end of the fixture's scope                  |
+| [INDEX] | [METHOD]  | [PARAMS]                                             | [ANSWER]                                             |
+| :-----: | :-------- | :--------------------------------------------------- | :--------------------------------------------------- |
+|  [01]   | `fixture` | `{ "request": <document form>, "instance": <word> }` | `{ "handle": <n>, "values": {...}, "needs": {...} }` |
+|  [02]   | `release` | `{ "handle": <n> }`                                  | `null`, at the end of the fixture's scope            |
 
+- `values` maps each `<PROPERTY>` of the request to its value, and `needs` each request it depends on to its own `values`, by its key
+- Requests' document forms hold each request they depend on, a queue's `database` and a `clickhouse` request's `streams`, so one call starts one whole graph
+- Separate `fixture` calls share no copy, so a test needing a queue and its database binds the queue and reads the database under `needs`
 - Attach records are types of `document` deriving `serde` and `JsonSchema`, since each holds a document `Request` or a `Property`
 - `xtask` takes `subschema_for` of each attach record and then `root_schema_for::<Document>()` of the same `SchemaGenerator`
 - Description then holds the attach records beside the document's shapes, sharing `Request` with them

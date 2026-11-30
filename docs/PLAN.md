@@ -540,22 +540,22 @@ Each F task reads its design subject and its peers' approach paths, keeps one ca
 |  [78]   | F111  | Vendor lifecycle per kind                       | V1, D08                   |   L    | Planned | F        |
 
 - F01: live reads of every system, one graph under locks, journal and state written, parts on machines, connection values off this computer
-  - Its first apply makes the state bucket `<backend>-state`; done when `zirbana plan production` prints, `apply` runs, and a replan is `NoOp`
+  - Its first apply makes the state bucket `<backend>-state`; done when `zirbana plan production` prints, `apply` runs, and a replan holds no operation
 - F02: a kill between a vendor create and its commit, a second run on a held unit, an unknown-input re-render with a changed known field
 - F03: memory budget per placement into `max_connections` and memory settings, Valkey `maxmemory` at 75%, pooler limits, replicas per share
   - Done: `SHOW max_connections` and `CONFIG GET maxmemory` equal the plan in a live part case
 - F05: a read-only role behind `READ_URL`, and `<process>.<app>.internal` under `needs` with `HOST` and `PORT`
 - F06: a Valkey server per `kv()` request, `STORE`, `URL`, `NAME`, `TLS`, `APP` records under `up` and `exec`, the mover as a derived process
 - F10: Docker, group, Git, store filesystem with `xfsprogs`, housekeeping system timer, engine copy, units, owned-file register, host-key records
-  - Confirmed activation with rollback; done when a stand-in goes bare to baseline in one apply, replans `NoOp`, and a cut session rolls back
+  - Confirmed activation with rollback; done when a stand-in goes bare to baseline in one apply, replans empty, and a cut session rolls back
 - F11a: Droplet, SSH key, firewall, volume, reserved IP, first-boot fields create-only
-  - F11a to F11d are done when a live case per vendor covers create, `NoOp`, drift, replace, import, and delete
+  - F11a to F11d are done when a live case per vendor covers create, an empty replan, drift, replace, import, and delete
 - F11b: AWS machines through the official SDK or Cloud Control
 - F11c: Google Compute machines with its guest agent and no cloud-init, `ssh-keys`, and host keys as guest attributes
 - F11d: Azure machines over ARM with cloud-config as `custom_data`, an admin user other than `root`, `waagent`, receipts kept before polling
 - F11e: owned machines by SSH (Hostinger and any owned host) and the Incus server module; done when an owned stand-in converges by name
 - F12a: `kubernetes` on `kube` and `k8s-openapi`, K3s baseline in plan steps, server-side apply keeping other managers' fields
-  - Dry-run, resource versions, UID preconditions, readiness per kind; done when a stand-in K3s comes up and replans `NoOp`
+  - Dry-run, resource versions, UID preconditions, readiness per kind; done when a stand-in K3s comes up and replans with no operation
 - F12b: cluster forms of every member, stateful parts on recorded nodes, Gateway API routes, staged node upgrade, growth as a derived move
   - Daemons no `place` row places, `ephemeral` and `expiring` lifetimes, and a machine in 2 environments each hold under `'cluster'`
   - `restart`, `stop.signal`, and `attempts` as a Job's `backoffLimit` hold under `'cluster'`, as `cluster.md` states
@@ -580,7 +580,7 @@ Each F task reads its design subject and its peers' approach paths, keeps one ca
   - Done: each language's fixture case gets each category, and `rg -n 'Unfixed' crates` is empty
 - F23a: `neon.postgres()`, `aiven.cache()`, ClickHouse Cloud, hosted buckets, each vendor's served majors, TLS connection values
   - ClickHouse Cloud's vendor module takes a name from its pair, as `clickhouse` collides with the member's request in Python
-  - F23a and F23b are done when each form creates, connects from `exec`, and replans `NoOp`
+  - F23a and F23b are done when each form creates, connects from `exec`, and replans with no operation
 - F23b: hosted store forms of AWS, Google, and Azure through their SDKs, AWS S3's `public` as A4e's CloudFront distribution
 - F24: pgschema diff and apply under `allow`, hazards typed, its patch dropped once a release maps 19, and ClickHouse's structure tool
 - F25: ClickHouse member records, streams into it, `structure`, the derived-to-stated switch
@@ -595,14 +595,14 @@ Each F task reads its design subject and its peers' approach paths, keeps one ca
 - F33: tailnet join, container subnets, tags, grants, SSH rules, range ledger under `If-Match`, `internal` names by CoreDNS
   - Done: `<process>.<app>.internal` resolves on a machine
 - F34a: Cloudflare Tunnel, `port: { tcp }` on a process and a container, `ca` on routes, moves between edge forms, DNS-01 edge checks
-- F34b: hosted edge and CDN forms of DigitalOcean, AWS, Google, Azure, Fastly, and bunny.net; each creates, answers, and replans `NoOp`
+- F34b: hosted edge and CDN forms of DigitalOcean, AWS, Google, Azure, Fastly, and bunny.net; each creates, answers, and replans with no operation
 - F34c: signed playback of a rendition behind each CDN form; a signed URL answers and an unsigned one is refused
 - F35: one environment over locations, a cell per jurisdiction, sends between environments, regional routing and residency
   - Done: a two-location stand-in plans with location placement, and a send lands once
 - F36: the `gateway` crate run as `zirbana gateway`, API keys, limits per key, and metered usage over the proxy and Valkey
   - Done: a key over its limit is refused, and its meter reads the count
 - F37: a stated outbound address per environment, seen on an app's outbound call
-- F38: EMQX by `HostSNI` passthrough, device certificates and their CA, telemetry streams; a device publishes and the stream holds it
+- F38: Eclipse Mosquitto by `HostSNI` passthrough, device certificates and their CA, telemetry streams; a device publishes and the stream holds it
 - F39: over-the-air updates of a device fleet per DS8's section; a device takes a staged update and reports its version
 - F40: Zitadel instance with its login UI image pinned, login route, projects, clients, audiences per app, host rename refused
 - F41: records sealed by `age` to each operator's and CI's recipient with no root key, a changed set sealing the next checkpoint
@@ -710,7 +710,7 @@ Each line is a kept case under its need module, or a fact a read or trial settle
 - F34a: records moved to Tunnel and back under 20 requests a second with a WebSocket open, no request failing
 - F34a: a named tunnel's connector memory with four connections idle for 3 minutes
 - F34b: Fastly's free allowance, bunny.net's load balancer out of preview, Google's load balancer client mTLS, each read
-- F38: HTTP by `RequireAndVerifyClientCert` beside EMQX by `HostSNI`, with a device CA end to end
+- F38: HTTP by `RequireAndVerifyClientCert` beside Eclipse Mosquitto by `HostSNI`, with a device CA end to end
 - F40: Zitadel under `ZITADEL_WEBAUTHNNAME` and the OTP issuer, read in a passkey's `rp.name` and a TOTP URI's issuer
 - F51: hourly writes of a member instance under the Collector, read by `query_range` at `step=3600`
 - F60: a release job started by `repository_dispatch` of type `release-<environment>` with the job before it skipped

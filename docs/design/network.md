@@ -1,6 +1,6 @@
 # [NETWORK]
 
-Private network of a backend's machines, container networks on each machine, service addresses under `internal`, the reverse proxy on every machine, routes and zones, edge forms, and certificates.
+Private network of a backend's machines, container networks on each machine, service addresses under `internal`, the reverse proxy on every machine, routes and zones, edge forms, signed playback, fixed egress, and certificates.
 
 ## [01]-[TERMS]
 
@@ -20,7 +20,7 @@ Backends with machines state their private network as one value, `network: tails
 - It names the tailnet its Tailscale credential owns, and the engine never creates one, since Tailscale's API creates no tailnet
 - Every machine, and every CI job that reaches a machine, joins that tailnet, so a second machine adds no row
 - Environments with machines in a backend with no `network` are refused at check, naming their `machines`
-- Each machine runs `tailscaled` in kernel TUN mode in its baseline, since userspace mode routes no subnet
+- Each machine runs `tailscaled` in kernel TUN mode in its baseline, since userspace mode holds no TUN device the kernel routes container packets into
 - CI joins by Tailscale's workload identity federation through `tailscale/github-action`, running `tailscaled` in kernel mode under CI's tag
 - Each person's computer joins as that person's device, and the engine drives no `tailscaled` of its own
 - Operators and CI reach a machine by Tailscale SSH rules of the tailnet's policy: `accept` for CI's tag, `check` for a person
@@ -36,7 +36,8 @@ Join key, one per machine:
 - `createKey` with `keyType` `auth`, `reusable` and `ephemeral` false, `preauthorized` true, the machine's environment tag, and `expirySeconds` of 3600
 - One-off keys register one device, and a non-ephemeral device stays when its machine reboots or goes offline
 - One hour covers the apply that creates the key, since the machine's join waits on the key's `Create` by an order edge
-- `description` is `<backend> <environment> <machine>` cut to 50 characters, Tailscale's limit, and serves as the key's ownership mark
+- `description` is `zirbana-` and the first 16 hex digits of the SHA-256 of the machine's address, within Tailscale's 50 characters, and is the key's mark
+- Joined names cut to 50 characters can name 2 machines, where the digest names one
 - Tailscale returns the key at create alone, so its `Create` seals it into the machine unit's credentials before the join reads it
 - Answers lost after a create leave the operation unresolved: `listTailnetKeys` matched on `description` finds the key and never its secret
 - Recovery deletes that unrecorded key and creates a new one through a plan a person approves, since its secret is gone and it registered no device
@@ -63,7 +64,7 @@ Tailnet policy is one native document every backend joining the tailnet shares, 
 - Fragment is every `tagOwners`, `grants`, `autoApprovers`, and `ssh` entry naming the backend's tags, and the engine keeps every other entry
 - Range ledger is that fragment's `autoApprovers.routes` entries, read before each draw, so the policy is the one ledger of ranges
 - `getPolicyFile` reads the document and its `ETag`, and `setPolicyFile` writes the whole document back with `If-Match` on that `ETag`
-- Tailscale answers a mismatched `ETag` with a refusal, so of backends drawing at once each losing write reads again and draws again
+- Tailscale refuses a mismatched `ETag`, so of backends drawing at once each losing write fails its plan as stale, and the next plan draws again
 - `validateAndTestPolicyFile` runs on the written document before `setPolicyFile`, so a fragment failing the policy's own tests changes nothing
 - Rules of a person granting an engine tag are refused at planning
 - Grants name the environment's tag and its ranges in both `src` and `dst`
@@ -76,11 +77,12 @@ Each machine holds one Docker bridge network per environment, on that machine's 
 | [INDEX] | [OPTION]                                            | [VALUE]      | [EFFECT]                               |
 | :-----: | :-------------------------------------------------- | :----------- | :------------------------------------- |
 |  [01]   | `com.docker.network.bridge.enable_ip_masquerade`    | `false`      | Peers see a caller's container address |
-|  [02]   | `com.docker.network.bridge.trusted_host_interfaces` | `tailscale0` | Tailnet reaches unpublished ports      |
+|  [02]   | `com.docker.network.bridge.trusted_host_interfaces` | `tailscale0` | Tailnet routes to container addresses  |
 |  [03]   | `com.docker.network.driver.mtu`                     | `1280`       | Packets fit `tailscale0`, of MTU 1280  |
 
 Baseline unit `zirbana-network`, ordered `Before=docker.service`, writes that bridge's rules:
-- `DOCKER-USER` holds a rule accepting traffic from `tailscale0` to the bridge, without which a peer's connection times out
+- `DOCKER-USER` holds a rule accepting traffic from `tailscale0` to the bridge, which opens unpublished ports to the tailnet alone
+- Docker's own rules open published ports alone, so without it a peer's connection to a part times out
 - Engine's own masquerade chain returns for `10.192.0.0/10` and masquerades all other traffic, so containers reach the internet
 - Docker writes neither, so their order against Docker's rules holds through a daemon restart and a reboot alike
 - Docker 29's nftables backend holds no `DOCKER-USER` chain, so these rules hold on its iptables backend, which the baseline keeps
@@ -110,9 +112,10 @@ Each `needs` key keeps one identity and one property list under every form, and 
 - ICANN reserves `internal` for private use, so no public name meets one of these
 - Parts keep one host name across forms, since PostgreSQL's `verify-full` compares a requested host with its certificate
 - Under a hosted form `HOST` is the vendor's own host, since an engine alias in front of a vendor fails that comparison
-- Apps name another app's process by a `needs` key holding that process's reference, and receive `HOST` and `PORT` with no `URL`
+- Apps name another app's process by a `needs` key holding that process's reference, and receive `HOST`, `PORT`, and `URL`
 - `PORT` is that process's `port`, where the proxy answers and routes by host
-- Under `local`, `HOST` is `127.0.0.1` and `PORT` that process's `port`
+- Under `local`, `HOST` is `127.0.0.1` and `PORT` that process's own `PORT`, a drawn one where an earlier process by name declares the same
+- `URL` is `http://<HOST>:<PORT>` for an HTTP port and `tcp://<HOST>:<PORT>` for a `{ tcp }` port
 - Calls between apps to an HTTP port are routed by host, and to a `{ tcp }` port by that port on the caller's proxy
 - `{ tcp }` ports of one number in one environment are refused as a duplicate of that port
 - Changed values release each process holding them, which `plan` names
@@ -137,14 +140,16 @@ Calls to another app's process pass through the caller's machine's proxy:
 
 ## [05]-[REVERSE_PROXY]
 
-Reverse proxy members are Traefik, the default, and nginx:
+Traefik is the reverse proxy's one member:
 - Instances take public traffic, end TLS, and forward each request to an app
 - Under `'machine'` every machine of an environment runs one instance over every replica of each process it serves
-- Environments holding no route and no self-hosted object storage instance run no instance
+- Environments holding no route, no process another app names, and no self-hosted object storage instance run no instance
 - Each instance serves each route landing on its machine and each process another app names
-- Under `'cluster'` one Gateway API implementation serves an environment: Traefik's Kubernetes Gateway provider, or NGINX Gateway Fabric
+- Under `'cluster'` Traefik's Kubernetes Gateway provider serves an environment as its one Gateway API implementation
 - Sites are shares of an instance, as databases are shares of a server
-- Machines are capacity under an instance, and a change of member changes one catalog member and no app row
+- Machines are capacity under an instance, and no app row names the proxy
+- Forward authentication, CrowdSec's bouncer, Souin, the `Failover` service, and client certificate checks are Traefik's, which no second member holds
+- Open-source nginx holds no active health check and NGINX Gateway Fabric none of those filters, so either would refuse rows Traefik holds
 - Load balancing is a setting of a member, never a row an app requests
 - Static sites run as file-server containers under every member, and an app built from a folder of files is routed as any app
 
@@ -157,7 +162,7 @@ Traefik stands over a proxy of Zirbana's own on Pingora:
 Engine configures each proxy through files it writes, never through container labels:
 - Labels are fixed for a container's life, so a route changed in labels recreates its app
 - Label providers see no process placed on another machine
-- Traefik reads the engine's files through its file provider with no restart, and nginx reloads a generated `server` block
+- Traefik reads the engine's files through its file provider with no restart
 - Each environment's reverse proxy fronts its object storage instance, `local` included, and sets `If-None-Match: *` on every write to a locked bucket
 - Each front takes an entry point at its container port, with `sanitizePath` off and no read timeout
 - Traefik's path sanitizing rewrote keys holding `//`, `/./`, or `/../`, and its 60 s read timeout ends a longer upload
@@ -200,16 +205,17 @@ Releases gate before any proxy sees a replica:
 - Replicas stating no `ready` wait for their container's start in place of a probe
 - Engine then removes the old replica from every proxy, and stops it under its `stop` once every proxy has dropped it
 
-Response caching is one `responseCache` value (`{ ttl }`) of a route, with a form per member:
+Response caching is one `responseCache` value (`{ ttl }`) of a route, under RFC 9111's rules for a shared cache:
 - Traefik takes Souin as a local plugin through `experimental.localPlugins`, its source inside the proxy's image, so no start fetches a plugin
-- Under nginx the value is `proxy_cache` with a zone per environment and `proxy_cache_valid` of the `ttl`
 - Hosted edges take the `ttl` as their cache rule's edge TTL
-- Caches key by host, path, and query, and a response stating `Cache-Control: private` or `no-store` is never kept
+- Caches key by host, path, query, and each request header a response's `Vary` names, and a form keying on no such header keeps no such response
+- Responses stating `Cache-Control: private` or `no-store` are never kept
+- Responses to a request holding `Authorization` are kept only where they state `public`, `s-maxage`, or `must-revalidate`
 
 ## [06]-[ROUTES_AND_ZONES]
 
 `zone` is a field of an environment, and every route of that environment answers under its zone:
-- `route(target, { subdomain, path, timeout, zone, ca })` names a second zone by its own `zone`
+- `route(target, { subdomain, path, timeout, zone, ca, limit, responseCache })` names a second zone by its own `zone`
 - Routes are derived for each app with exactly one process holding a port, under its environment's own `zone`
 - Zones of other environments change no derivation
 - Every other route is declared: a second zone, a second process with a port, or a container
@@ -237,21 +243,20 @@ Hosts follow one rule for users and for vendors:
 
 Check refuses each route and zone that a reader could read more than one way:
 
-| [INDEX] | [REFUSED]                                                                  | [AS]                                                   |
-| :-----: | :------------------------------------------------------------------------- | :----------------------------------------------------- |
-|  [01]   | Route in an environment with no `zone`, naming no zone of its own          | Unhonored, naming `routes`                             |
-|  [02]   | Route to a container its environment lacks, or to an undeclared process    | Unresolved                                             |
-|  [03]   | Route to a process of an app its environment's `apps` leaves out           | Unresolved                                             |
-|  [04]   | Route to a process or a container stating no `port`                        | Unhonored, by name                                     |
-|  [05]   | Routes repeating one zone, subdomain, and path in one environment          | Duplicate of the address                               |
-|  [06]   | One name of a zone, after `label`, routed from separate environments       | Duplicate, by its environments                         |
-|  [07]   | Derived routes sharing one address, or at one another environment routes   | Duplicate, as stated ones                              |
-|  [08]   | One name a zone holds twice: a route's, a directory's, or a relay's        | Duplicate, naming both                                 |
-|  [09]   | One domain under separate zone values across environments, at any vendors  | Duplicate of the zone, once                            |
-|  [10]   | Prefixed name past a label's 63 characters                                 | Refused by the domain rule                             |
-|  [11]   | `path` or `timeout` on a route to a `{ tcp }` port                         | Unhonored, by name                                     |
-|  [12]   | `ca` on a route to `identity`                                              | Unhonored, by name                                     |
-|  [13]   | Host needing the self-hosted edge in an environment with no public machine | Unhonored, naming the host, its fact, and the machines |
+| [INDEX] | [REFUSED]                                                                 | [AS]                           |
+| :-----: | :------------------------------------------------------------------------ | :----------------------------- |
+|  [01]   | Route in an environment with no `zone`, naming no zone of its own         | Unhonored, naming `routes`     |
+|  [02]   | Route to a container its environment lacks, or to an undeclared process   | Unresolved                     |
+|  [03]   | Route to a process of an app its environment's `apps` leaves out          | Unresolved                     |
+|  [04]   | Route to a process or a container stating no `port`                       | Unhonored, by name             |
+|  [05]   | Routes repeating one zone, subdomain, and path in one environment         | Duplicate of the address       |
+|  [06]   | One name of a zone, after `label`, routed from separate environments      | Duplicate, by its environments |
+|  [07]   | Derived routes sharing one address, or at one another environment routes  | Duplicate, as stated ones      |
+|  [08]   | One name a zone holds twice: a route's, a directory's, or a relay's       | Duplicate, naming both         |
+|  [09]   | One domain under separate zone values across environments, at any vendors | Duplicate of the zone, once    |
+|  [10]   | Prefixed name past a label's 63 characters                                | Refused by the domain rule     |
+|  [11]   | `path` or `timeout` on a route to a `{ tcp }` port                        | Unhonored, by name             |
+|  [12]   | `ca` on a route to `identity`                                             | Unhonored, by name             |
 
 - Routes stating `/` and stating no path, at one zone and subdomain, are routes of one path
 - Environments routing one name are refused whatever their paths
@@ -260,7 +265,10 @@ Check refuses each route and zone that a reader could read more than one way:
 - Cloudflare's grammar needs a dot and a last label of 2 to 20 characters
 
 Zone records:
-- Zones are read alone and never created: a zone is a person's, and `cloudflare.zone(domain)` is found by `zones-get` with its `name` and the token's one account
+- `cloudflare.zone(domain)` is found by `zones-get` with its `name` and the token's one account, and taken by `Import` where found
+- Zones the account lacks are created by `zones-post` of type `full`, and `plan` prints the nameservers its registrar must name
+- Records of a new zone wait on a `Gate` until it reads `active`, since the registrar's delegation is a person's act at the registrar
+- Removed zones are forgotten, never deleted, since a zone holds a person's records beside the engine's
 - Records are kinds of the environment unit, each marked by its `comment`, `zirbana <backend> <environment>`, since tags need Pro and comments hold 100 characters on Free
 - Records with no mark are a person's and are kept, and a wanted record at a name one holds is refused by name, its `Import` a stated act
 - Records changed together go through `dns-records-for-a-zone-batch-dns-records`, which runs its deletes, patches, puts, and posts in that order as one transaction
@@ -280,16 +288,19 @@ Every edge form gives each host it serves a certificate, a removal of a dead mac
 |  [02]   | `cloudflare.tunnel()` | Cloudflare's, one level | Connector gone                      | Closest   | Outbound connectors      |
 
 - Hosts a form cannot serve take the self-hosted form, which `plan` prints with the fact that sent each
-- Hosts needing the self-hosted form in an environment with no machine holding a public address are refused by name
+- Environments with no machine holding a public address serve those hosts through the Tunnel's own vendor features, as its section states
 - Changes of form, of a whole environment or of one host, are a move the plan derives and shows
 - Machine vendors' load balancers are no edge form: a Tunnel gives connector health and the nearest connector where the zone is Cloudflare's
 
 Under the self-hosted form:
 - Each host is an A and AAAA record per machine with a public address, DNS-only, at a 60 s TTL, Cloudflare's floor outside Enterprise
 - Firewall opens 443 and each `{ tcp }` route's port on those machines
-- Every machine with a public address runs an edge check every 10 s, a step of housekeeping on its own timer, pinging each peer's public address
-- 3 failures in a row take the environment's edge lock in the store
-- Where the vendor holds a movable address, as DigitalOcean's reserved IPs within a region, records name it and a peer takes it over
+- Every machine with a public address runs an edge check every 10 s, an operation of housekeeping on its own timer, pinging each peer's public address
+- 3 failures in a row take the environment's edge lease, so one checker acts
+- Lease is `<backend>/environment/<name>/edge` in the state bucket, plain JSON written under `If-Match` with a manifest lock's lease and renewal
+- Housekeeping calls the zone's vendor, the machine's vendor, and the state bucket with their credentials alone
+- Each apply writes those credentials from the secret store into a marked root file of mode 0600, since a machine holds no `age` identity
+- Where the vendor holds a movable address, records name it, and a peer of its region holding none takes it over, a Droplet holding one reserved IP
 - Elsewhere the dead machine's records leave every host in one batch call, and 3 passes in a row return them
 - Hosts' last record never leaves, so a partitioned checker lowers capacity and serves no error
 - Machines leaving by plan have their records withdrawn and their connections drained first
@@ -320,6 +331,13 @@ Under `cloudflare.tunnel()`:
 - Self-hosted form takes a `timeout` past 125 s, since Cloudflare answers 524 there
 - Self-hosted form takes a host of a self-hosted bucket's objects, since bodies stop at 100 MB and the terms reserve large files to paid products
 
+Environments whose machines hold no public address serve each of those hosts at Cloudflare, since no other path reaches them:
+- `ca` is a Cloudflare Access application of the host with an mTLS rule on the route's CA, which Access holds on Zero Trust's pay-as-you-go plan
+- Names past one label take an advanced certificate pack each, ordered on the zone's Advanced Certificate Manager
+- `{ tcp }` routes are Spectrum TCP applications of `origin_direct` to the connector's private address over the Tunnel's virtual network
+- `timeout` past 125 s is the zone's `proxy_read_timeout`, up to 6,000 s, and a bucket host's large bodies take Enterprise's terms and 5 GB uploads
+- Spectrum TCP, a raised read timeout, and those terms are Enterprise's, so `plan` names the zone plan each such host needs
+
 Cache rules of a Tunnel's hosts:
 - Each host takes one rule in the zone's entrypoint ruleset of phase `http_request_cache_settings`: edge TTL `bypass_by_default` and browser TTL from the origin, or its route's `responseCache`
 - Cloudflare's entrypoint `PUT` takes no `If-Match`, so the engine never writes the whole ruleset and writes its rules one by one
@@ -338,18 +356,89 @@ CDN forms in front of self-hosted hosts, for a company serving on more CDNs than
 - Bunny's `ZoneSecurityKey` answers every read, so no Bunny output is creation-only
 - Hosts a CDN fronts keep the self-hosted form's dead-machine removal at their origin name
 
+CloudFront serves `public` of an `aws.s3()` bucket, since S3 serves no HTTPS host of a zone's name:
+- Its chain is an ACM certificate in `us-east-1` with its validation record, an origin access control, a distribution, a bucket policy, and a host record
+- `Gate` waits for the distribution's `Deployed`, so the host's record names it only once every edge serves it
+- Bucket policy grants `cloudfront.amazonaws.com` under `AWS:SourceArn` `s3:GetObject` and `s3:ListBucket`, so a missing object answers 404 as R2's does, never 403
+- ACM's validation record stays for its certificate's life, since ACM checks it again 45 days before expiry
+- CloudFront refuses an account's first distribution until a person's support case verifies the account, which `plan` names as that refusal by name
+- Aliases another account holds answer `CNAMEAlreadyExists`, refused by name, and move by a `_<host>` TXT record and `UpdateDomainAssociation`
+- Deletes run the chain backward: the distribution disabled, waited to `Deployed`, then deleted under `If-Match` of its `ETag`, the certificate once `InUseBy` is empty
+- Distributions take the ownership tags and a `Comment` of the address, and recovery reads `GetResourceRequestStatus`, else `ListDistributions` by alias and `Comment`
+
 Moving between the forms:
 - To the Tunnel, connectors register first, a probe host passes, then each host's records become its CNAME in one batch call
 - Leaving the Tunnel, certificates are ordered and 443 opens first, then each CNAME becomes records in one batch call
 - Leaving paths keep serving one hour, past twice either TTL, so no request fails and only connections open on them end
 
-## [08]-[CERTIFICATES]
+## [08]-[SIGNED_PLAYBACK]
+
+`bucket({ public: 'signed' })` serves each object at `PUBLIC_URL` only to a URL its app signed, until the expiry the app gave, as a media pipeline hands out playback of its renditions:
+- `'signed'` is a value of `public`, so a bucket is private, public, or signed, and no anonymous read voids a signature
+- Apps sign through the gateway at `SIGN_URL` with `SIGN_TOKEN`, giving a key or a key prefix and a lifetime, and receive a URL, or a cookie set under CloudFront
+- Gateway signs in the form's own scheme, so app code and its call stay one across every form, and no app holds a signing key
+- Prefixes sign one HLS or DASH set, its manifest and every segment, as a path token, since a segment's relative URI drops a query token
+- Lifetimes run up to 7 days, S3's longest presigned `GET`, so one bound holds on every form, and a longer one is refused by the gateway naming it
+
+Each form checks signatures at its own edge:
+
+| [INDEX] | [FORM]                    | [CHECK]                                                                             |
+| :-----: | :------------------------ | :---------------------------------------------------------------------------------- |
+|  [01]   | Self-hosted, no CDN       | Presigned `GET` through the proxy, each segment presigned in its manifest           |
+|  [02]   | `cloudflare.r2()`         | WAF rule of `is_timed_hmac_valid_v0` on its custom domain, a rewrite rule beside it |
+|  [03]   | `bunny.cdn()`             | Pull zone token authentication, its `ZoneSecurityKey`                               |
+|  [04]   | `fastly.cdn()`            | Snippet checking an HMAC against a private dictionary of keys by id                 |
+|  [05]   | `aws.s3()` and CloudFront | Key group of public keys on the cache behavior's `TrustedKeyGroups`                 |
+
+- Cloudflare's `is_timed_hmac_valid_v0` needs a zone of Pro or above, and a lower zone is refused at planning by name, naming that function
+- Keys are made by the engine and sealed into the environment unit's credentials, CloudFront's private key made locally and its public key uploaded
+
+Rotation keeps every handed-out URL valid for its lifetime where the vendor holds 2 keys:
+- Keys rotate every 30 days: the new key joins, the gateway signs by it, and the old key leaves 7 days later, past every lifetime it signed
+- Fastly's dictionary checks a key by the id the URL names, and CloudFront's key group holds up to 5 keys, so both hold the old beside the new
+- Cloudflare's rule checks one key per rule, so each key takes a rule matching the key id its tokens name
+- Bunny holds one key per zone, so a reset ends every outstanding URL, and its rotation is a replacement planned in the environment's `window`
+- `plan` states for each Bunny zone its key's age and that its rotation ends every outstanding URL
+
+Mux and Cloudflare Stream sign playback by a key their customer's server holds, CloudFront by key groups, and Bunny by one zone key. Zirbana signs in the gateway, so a move between forms changes no app code, and takes each edge's own check.
+
+## [09]-[FIXED_EGRESS]
+
+Every environment with machines sends its containers' outbound traffic from fixed addresses, with no row, and `plan` prints them for a partner's allowlist:
+- Egress machines are 2 machines with a public address per location, chosen in the replica spread order and recorded, one where a location holds one
+- Each egress machine holds its vendor's movable address, the one its edge records name where it serves a self-hosted host
+- Droplets hold one reserved IP each, which edge and egress share, and traffic leaves by a default route through that IP's anchor gateway
+- AWS's Elastic IP, Azure's public IP address, and Google Cloud's static external address are their machine's own address, which traffic leaves by
+- Egress machines advertise `0.0.0.0/0` and `::/0` as exit nodes, approved by the fragment's `autoApprovers.exitNode` for the environment's tag
+- Fragment grants that tag `autogroup:internet`, so its machines alone use those exit nodes
+- Every other machine of the location takes an egress machine as its exit node, its container traffic leaving the tailnet there
+- Rule ahead of Tailscale's own routes traffic from a machine's public address by its main table, so inbound connections answer where they came
+- Tailnet and container ranges route directly, so only internet traffic takes the exit node's hop
+
+Moves and failures keep the printed addresses:
+- Housekeeping's edge check moves a machine's exit node to its location's other egress machine after 3 failed pings, and back after 3 passes
+- Partners allowlist every printed address of a location, since its traffic leaves by either egress machine
+- Replaced egress machines take their movable address over before the old machine deletes, so a replacement changes no printed address
+- Removed egress machines hand their movable address to the machine taking their place within one region, and `plan` prints a changed address as a change
+- Placement and releases move nothing, since the address belongs to its machine's chain and never to a container
+- Under `'cluster'` nodes are machines, so pods leave by the same exit nodes and addresses
+- Owned and Incus machines hold no movable address kind, so a location of them alone holds no fixed egress, which `plan` states with their addresses
+
+Defaults and their reasons:
+- Egress machines per location number 2 to survive one machine's loss, and more would grow a partner's allowlist with the machine count
+- No field states egress, since a company calling a partner that allowlists addresses needs it, and `plan` prints each movable address's price
+- Each container's outbound traffic away from an egress machine takes one tailnet hop to it, which `plan` states per location
+
+Fly.io allocates a static egress address per machine, Render and Railway one set per region, and AWS a NAT gateway holding an Elastic IP. Zirbana's form takes the vendor's movable address as AWS's NAT gateway does, and routes to it over the tailnet every machine already joins, as Tailscale's exit nodes do, so machines of separate vendors share one egress.
+
+## [10]-[CERTIFICATES]
 
 Certificates of self-hosted hosts are the engine's, never a proxy's:
-- Engine orders one certificate per name by ACME DNS-01 through `instant-acme`, holds it in the store, and writes it to every proxy
+- Engine orders one certificate per name by ACME DNS-01 through `instant-acme`, holds it in its environment unit, and writes it to every proxy
 - Proxies ordering their own fail: 2 Traefik instances under HTTP-01 got one certificate and one 403
-- Renewal is a step of the housekeeping system timer on an environment's machines, inside the window ACME Renewal Information gives
-- Renewals take their environment unit's lock in the store, so one machine renews, and write the certificate to every proxy
+- Renewal is an `Update` of the certificate with cause `Expired`, planned once the window ACME Renewal Information gives opens
+- Every apply of the environment renews, and the daily `maintain-<environment>` job applies each renewal due, under the environment unit's lock
+- Each run writes a renewed certificate to every proxy over each machine's SSH connection, so no machine reaches another
 - Certificates are files under `'machine'` and Secrets under `'cluster'`, from one record
 
 Let's Encrypt shapes the order's lifecycle, typed in Rust over RFC 8555's order states `pending`, `ready`, `processing`, `valid`, and `invalid`:
@@ -365,4 +454,4 @@ Let's Encrypt shapes the order's lifecycle, typed in Rust over RFC 8555's order 
 - Certificates lost with both keys and their order URL need a new order, which the 5 per 7 days limit bounds
 - Engine deletes no key before its certificate is stored
 
-Certificate profiles and lifetimes follow Let's Encrypt's own, and renewal reads each certificate's suggested window, so a shorter lifetime changes no step.
+Certificate profiles and lifetimes follow Let's Encrypt's own, and renewal reads each certificate's suggested window, so a shorter lifetime changes no operation.

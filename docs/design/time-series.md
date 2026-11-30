@@ -26,7 +26,7 @@ Products the category refuses as members, each by what it does:
 
 | [INDEX] | [PRODUCT]                  | [REASON]                                                                                      |
 | :-----: | :------------------------- | :-------------------------------------------------------------------------------------------- |
-|  [01]   | TimescaleDB                | Release 2.32.1 supports PostgreSQL 15 to 18 alone, and its compression is Timescale License   |
+|  [01]   | TimescaleDB                | Release 2.32.1 supports PostgreSQL 16 to 18 alone, and its compression is Timescale License   |
 |  [02]   | VictoriaMetrics            | Holds numeric samples alone, and serves every environment's telemetry, which apps never share |
 |  [03]   | PostgreSQL with pg_partman | Partitions by time and no columnar compression, so a fleet's readings fill its disk first     |
 |  [04]   | GreptimeDB, QuestDB        | Server of its own beside ClickHouse, which the analytical category already runs               |

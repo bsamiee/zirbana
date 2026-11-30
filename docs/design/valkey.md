@@ -15,7 +15,7 @@ Valkey is the member of cache and of key-value data, one image pin serving both.
 - Every app's `cache()` shares one Valkey server, and each `kv()` request takes a Valkey server of its own that no other request or cache shares
 - Valkey servers hold one `maxmemory-policy` each, and each `volatile-*` policy evicts by expiry alone
 - Caches beside kept keys would therefore evict each kept key holding a TTL, sessions and locks among them
-- Kept requests sharing one server refuse each other's writes once one fills its memory
+- Kept requests on one server would refuse each other's writes once one fills its memory, so each takes its own limit and its own failure
 - Valkey serves no stream: a stream is a log on PostgreSQL, and job state is the queue's
 - Valkey Search grows the image from 199 to 524 MB and runs no forkless save, so search stays PostgreSQL's
 
@@ -24,7 +24,7 @@ Valkey is the member of cache and of key-value data, one image pin serving both.
 Valkey runs its official image by digest, configured by command arguments, variables, files on its volume, and `CONFIG SET` alone, with no image of this repository: the image takes its whole configuration that way, and an image per member adds a build and a registry for no setting.
 
 - Command is `valkey-server --aclfile /data/users.acl --dir /data`, then the settings of its category, on port 6379 with its volume at `/data`
-- Engine uploads `/data/users.acl`, owned by uid and gid 999, at each create of the container, holding the default user alone
+- `/data/users.acl`, owned by uid and gid 999, holds the default user, the telemetry user, and each share's user, written as the next section states
 - Default user's line is `user default on #<sha256 of a generated password> ~* &* +@all`, ended by a newline
 - `nopass` default users serve any client, so the generated password guards the server from its first start
 - Container variable `VALKEYCLI_AUTH` holds that password, and readiness is `{ exec: ['valkey-cli', '-e', 'ping'] }`
@@ -44,8 +44,10 @@ Each category's server runs its own settings:
 - Caches hold nothing they cannot rebuild, and with no limit the host's out-of-memory killer evicts in Valkey's place
 - Full key-value servers refuse a write with `-OOM`, which its sender sees, and never evict a kept key
 - Container's memory limit is its memory budget, which placement records as it does PostgreSQL's
-- Quarter above `maxmemory` holds client buffers, fragmentation, and the copy-on-write of the fork each append-only rewrite takes
+- Quarter above `maxmemory` holds client buffers and fragmentation
 - Valkey 9.2 forks every append-only rewrite, and its forkless save covers RDB alone
+- Rewrites under heavy writes copy up to the whole dataset, so placement reserves a key-value server its budget and its `maxmemory` again
+- Container's memory limit for a key-value server is that reservation, so a rewrite meets no limit its dataset fits under
 - `maxclients` stays Valkey's 10000, which Valkey raises its own file limit to hold
 - With no limit the kernel kills a key-value server and the append-only file loses its last second, and a fixed `maxmemory` ignores the machine
 - Settings Valkey takes by `CONFIG SET` change at the apply, `maxmemory` among them, and a setting it fixes at start recreates inside the window
@@ -53,7 +55,13 @@ Each category's server runs its own settings:
 
 ## [03]-[SHARES]
 
-Each share of either category is an ACL user named by its spelling `n`, with key prefix `n:`, and its rules are `on #<sha256 of its password> ~n:* &n:* +@all -@admin -@dangerous +info`, saved by `ACL SAVE`. Its module connects at the instance's loopback port as `default`, a port that refuses or answers nothing failing apart from a refused login, and reads each user by `ACL GETUSER` into a typed observed record: a user is current where it holds exactly its stated rules, off where it is `off`, and stale otherwise. A wanted user not current is set by `ACL SETUSER <user> reset` followed by its rules, a user no request wants is set `off`, and every apply of the instance's shares ends with `ACL SAVE`, one with no change included.
+Each share of either category is an ACL user named by its spelling `n`, with key prefix `n:`, and its rules are `on #<sha256 of its password> ~n:* &n:* +@all -@admin -@dangerous +info`. The share procedure renders `/data/users.acl` whole, every user's line in name order, and a user no request wants keeps its line with `off`. Its module connects at the instance's loopback port as `default`, a port that refuses or answers nothing failing apart from a refused login, and observes both the file's bytes and `ACL LIST`, the users the server holds in memory.
+
+- File bytes differing from the rendered ones -> the file written as PgBouncer's `limits.ini` is, then `ACL LOAD`
+- `ACL LIST` differing from the file, a user set by hand -> `ACL LOAD`
+- Both equal -> nothing, so an unchanged instance plans no operation
+- `ACL LOAD` takes the whole file or none of it, so a malformed line changes no user, and it fails naming the line
+- User newly `off` -> `CLIENT KILL USER <user>`, since `off` refuses new authentication and leaves open connections served
 
 - Separator `:` keeps `~n:*` from matching another share whose spelling begins with `n`
 - `+@all` less admin and dangerous commands serves transactions and scripts, which a list of `+@read +@write` fails
@@ -62,28 +70,43 @@ Each share of either category is an ACL user named by its spelling `n`, with key
 - `INFO` shows a share user the server's version, clients, memory, persistence, replication role, and command and error counts
 - `INFO` also shows each database's count of keys, and no key name, value, or credential
 - Shares publish and subscribe on channels under their prefix, as `&n:*` grants, which the generated doc comment of `cache` states
-- In Valkey 9.2.0 `#` adds a password beside those a user holds and `reset` alone flushes them, so a user set again keeps no old password
-- `ACL SETUSER` alone is lost when Docker's restart policy restarts the server, and a plan reads users from memory and plans no save
-- Save that failed is made by the next `up` with nothing to change, since every apply of the shares ends with one
+- Each user's line holds exactly one password, so a password changed in the record leaves no old one valid
+- File on the volume is the users' one record, so a restart by Docker's restart policy loads every user the last apply wrote
 - Member module writes no share user: `shares` writes each one after the server's gate
-- Recreates upload the ACL file over the saved one, and the share procedure then makes each user again from the unit's record
-- Each call is bounded by 30 seconds, a timeout failing as stalled and a refusal as refused, both naming the whole command (`ACL SETUSER`) and its user
+- Each call is bounded by 30 seconds, a timeout failing as stalled and a refusal as refused, both naming the whole command (`ACL LOAD`)
 
 ## [04]-[FORMS]
+
+`replicas` of a `place` row placing a Valkey instance counts its primary and its replicas, one by default:
+- Replicas follow by `REPLICAOF` over the private network, and their writes are refused
+- Key-value replicas write their own append-only file, so a promoted replica keeps its durability
+- Failover is PostgreSQL's: the instance manager holds the primary's lease, and the replica of highest replication offset promotes by `REPLICAOF NO ONE`
+- `<instance>.part.internal` answers the primary, so a failover changes no connection value
 
 | [INDEX] | [FORM]          | [CACHE]                                       | [KEY_VALUE]                                    |
 | :-----: | :-------------- | :-------------------------------------------- | :--------------------------------------------- |
 |  [01]   | `machine`       | Container of the image, no volume kept        | Container of the image, one volume per request |
 |  [02]   | `cluster`       | StatefulSet of the image                      | StatefulSet of the image, one volume claim     |
-|  [03]   | `aiven.cache()` | Aiven for Valkey service, its users per share | Refused by name                                |
+|  [03]   | `aiven.cache()` | Aiven for Valkey service, its users per share | None                                           |
+|  [04]   | `azure.redis()` | None                                          | Azure Managed Redis cache per request          |
 
 `aiven.cache()`:
 - Aiven for Valkey under `valkey_maxmemory_policy` `allkeys-lru` and `valkey_persistence` `off`
 - Each share is a service user through Aiven's API, its password read back under `include_secrets`, so no credential is returned once alone
 - Its service is named `<backend>-<environment>-<instance>` in its project, its mark the service's tags
 - Aiven's maintenance window takes the environment's window weekday of fewest writes, at the window's start
-- `kv()` takes no hosted form: a hosted form named for it is refused at planning by name, with the vendor facts that refuse it
-- Aiven for Valkey's `valkey_persistence` takes `off` or `rdb` and no append-only file, so kept keys there lose every write since the last snapshot
+- Aiven for Valkey's `valkey_persistence` takes `off` or `rdb` and no append-only file, so it serves no `kv()`
+
+`azure.redis()`, Azure Managed Redis, serves `kv()` as its self-hosted form does: never evicting, its append-only file written each second:
+- Each `kv()` request is one cache through the generated Microsoft.Cache client, a cluster and its one database, its tags its ownership mark
+- Its database takes `evictionPolicy` `NoEviction`, AOF persistence, and high availability, which AOF requires and which writes the file on the replica
+- Its port takes TLS, its public network access opens to the environment's machines' addresses alone, and its access key is the request's `PASSWORD`
+- Access keys read back by `Databases_ListKeys`, so no credential is returned once alone
+- `PREFIX` stays `n:` as on every form, so app code reads alike
+- Daily backup is its database's export into a container of the environment's account, copied into the backup target by the engine's transfer
+- Restore imports a chosen export into a new cache, which `Cutover` puts in place of the old
+- It speaks Redis's protocol, holds no Valkey major, and its vendor runs its upgrades, as R2 runs its own
+- Moves between it and a self-hosted server go by export and import behind a fence of the request's writes, since Azure Managed Redis takes no `REPLICAOF`
 
 ## [05]-[BACKUP_AND_RESTORE]
 
@@ -100,4 +123,4 @@ Each share of either category is an ACL user named by its spelling `n`, with key
 - New majors load every earlier major's RDB and append-only files as written, so its upgrade converts nothing
 - Older majors refuse a newer RDB under `rdb-version-check` `strict`, its default, so no upgrade returns to an earlier major
 - Raised `major` values recreate the server from the new major's image over the same volume inside the window, after its newest backup
-- Valkey 9.0 and 9.1 write RDB version 80 under header `VALKEY080`, where 7.2 and 8 wrote 11 under `REDIS0011`
+- Valkey 9.2 writes RDB version 81 under header `VALKEY081`, 9.0 and 9.1 wrote 80 under `VALKEY080`, and 7.2 and 8 wrote 11 under `REDIS0011`

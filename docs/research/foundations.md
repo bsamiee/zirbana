@@ -32,9 +32,9 @@ What each identity is:
 Replacements keep both physical identities of one address until the old one retires, so a crash between create and delete leaves 2 recorded objects, never an unrecorded one.
 
 Operations:
-- `Operation { id, address, act, cause, after, scope }`: `after` lists the operations it waits on, `scope` the approved mutation scope (vendor account, project, parent, and native identity)
-- `Act` is the one vocabulary of plan, print, and journal: `Read`, `Create`, `Update`, `Gate`, `Cutover`, `Copy`, `Verify`, `Fence`, `Delete`, `Import`, `Forget`
-- `Cause` holds one variant per relation: `Absent`, `Changed { paths }`, `Immutable { paths }`, `Drifted { paths }`, `Moved { from }`, `Unwanted`, `Pending`, `InputReplaced`, `InputUnknown`, `Expired`
+- `Operation { id, address, action, cause, after, scope }`: `after` lists the operations it waits on, `scope` the approved mutation scope (vendor account, project, parent, and native identity)
+- `Action` is the one vocabulary of plan, print, and journal, apart from an act a person or agent runs: `Read`, `Create`, `Update`, `Gate`, `Cutover`, `Copy`, `Verify`, `Fence`, `Delete`, `Import`, `Forget`
+- `Cause` holds one variant per relation: `Absent`, `Changed { paths }`, `Immutable { paths }`, `Drifted { paths }`, `Moved { from }`, `Restored { to }`, `Unwanted`, `Pending`, `InputReplaced`, `InputUnknown`, `Expired`
 - Printing groups operations by address and names a create and a delete of one address a replacement, so no second vocabulary exists
 
 Changes expand into ordered operations:
@@ -88,7 +88,7 @@ Plan basis and apply:
 - Apply takes its locks, then checks the basis, then checks each native precondition (ETag, `resourceVersion`, UID, `If-Match`) immediately before the mutation it guards
 - Operations whose inputs held `Unknown` render again from committed outcomes before their call:
   - New render fills values or drops work
-  - Render adding a resource, a replacement, a destructive act, or a new order fails that operation as inconsistent
+  - Render adding a resource, a replacement, a destructive action, or a new order fails that operation as inconsistent
   - Failed render asks for a new plan (OpenTofu `node_resource_apply_instance.go:339-350,482-527`)
 
 Walk:
@@ -196,18 +196,18 @@ Zirbana integrates each vendor's API itself in Rust: its client from the vendor'
 
 Clients by source:
 
-| [INDEX] | [SOURCE]                 | [VENDORS]                                                                                        |
-| :-----: | :----------------------- | :----------------------------------------------------------------------------------------------- |
-|  [01]   | Smithy                   | AWS                                                                                              |
-|  [02]   | S3 API                   | State bucket, R2, B2, SeaweedFS, RustFS                                                          |
-|  [03]   | Protobuf                 | Google Cloud                                                                                     |
-|  [04]   | Discovery                | Compute Engine                                                                                   |
-|  [05]   | Kubernetes OpenAPI       | K3s, any cluster                                                                                 |
-|  [06]   | Official Rust SDK        | Resend                                                                                           |
-|  [07]   | Swagger 2.0, ARM         | Azure                                                                                            |
-|  [08]   | OpenAPI 3.x              | DigitalOcean, Cloudflare, Hetzner, Tailscale, Neon, Vercel, Fly.io, GitHub, Incus, Stripe, Aiven |
-|  [09]   | Per-page OpenAPI         | Doppler, Backblaze B2 native API                                                                 |
-|  [10]   | No published description | Any vendor so found                                                                              |
+| [INDEX] | [SOURCE]                 | [VENDORS]                                                               |
+| :-----: | :----------------------- | :---------------------------------------------------------------------- |
+|  [01]   | Smithy                   | AWS                                                                     |
+|  [02]   | S3 API                   | State bucket, R2, B2, SeaweedFS, RustFS                                 |
+|  [03]   | Protobuf                 | Google Cloud                                                            |
+|  [04]   | Discovery                | Compute Engine                                                          |
+|  [05]   | Kubernetes OpenAPI       | K3s, any cluster                                                        |
+|  [06]   | Official Rust SDK        | Resend                                                                  |
+|  [07]   | Swagger 2.0, ARM         | Azure                                                                   |
+|  [08]   | OpenAPI 3.x              | DigitalOcean, Cloudflare, Tailscale, Neon, GitHub, Incus, Stripe, Aiven |
+|  [09]   | Per-page OpenAPI         | Doppler, Backblaze B2 native API                                        |
+|  [10]   | No published description | Any vendor so found                                                     |
 
 Client of each source:
 - Smithy — Official `aws-sdk-*`: `aws-sdk-cloudcontrol` where handlers serve, a service SDK otherwise
@@ -311,8 +311,8 @@ Bootstrap reads in one acyclic order:
 2. Bucket: the state bucket sits at the hosted object storage form the backend's `forms` names:
    - Check requires that form of a backend with machines
    - State never sits on a store its own graph creates
-3. Secrets: the self-hosted secret store's records open by that identity, the root key among them
-4. State: sealed objects open by the root key, and planning starts
+3. Secrets: the self-hosted secret store's records open by that identity, sealed to each operator and to CI
+4. State: sealed objects open by the same identity, no root key existing apart from the recipients, and planning starts
 
 Ledger rows the vendors' own sources need, each a `deny.toml` row with its reason, listed from the resolved feature and target graphs of the musl trial:
 - `time` enters through the five direct dependents the trial's graph shows (`aws-config`, `aws-sigv4`, `aws-smithy-types`, `google-cloud-auth`, `google-cloud-wkt`):
@@ -382,7 +382,7 @@ Every shape Zirbana owns keeps `serde` as its one codec and `schemars` as its on
 - Defaults reach builders as the values `schemars` writes from `#[serde(default)]` and container defaults (probe: `"default": 7`, `"default": 0`, `"default": null`), which `schema.rs:203` drops today
 - `schemars` writes a field's `default` only when the field's type implements `Serialize` and no `skip_serializing_if` meets the default (`schema_exprs.rs:714`, `_private/mod.rs:183-197`):
   - Every defaulted shape of `document` derives `Serialize`, and no defaulted field skips its own default
-- `Role` is one typed enum in `document`, attached by `#[schemars(transform = ...)]` at its declaring field or variant and written as `x-zirbana`: `Builder` on a variant, `Positional(n)` on each positional field, `Identity`, `Kind`, `Keys`, `Key`, `Attach`, `Reference`, `EngineVersion`, `Forms`
+- `Role` is one typed enum in `document`, attached by `#[schemars(transform = ...)]` at its declaring field or variant and written as `x-zirbana`: `Builder` on a variant, `Positional(n)` on each positional field, `Identity`, `Kind`, `Keys`, `Key`, `Attach`, `Reference`, `EngineVersion`
 - Tagged variants carry their `Builder` role, so the decode never reads a variant from a one-key object or a `const`
 - Links name their target type by `JsonSchema::schema_name()`, so no role holds a type name as text
 - Key links name the keyed map they draw from by a variant of one enum in `document` (`KeySet::Needs`, `KeySet::Settings`):
@@ -1104,7 +1104,9 @@ Worker keeps PostgreSQL as its one durable store and its own PostgreSQL I/O, mov
 
 ### [06.2]-[FORM]
 
-- Decisions form one machine: events in (`Asked { slots }`, `Answered { call, result }`, `Tick { now }`, `Cancelled { delivery }`, `ShutdownAsked`), commands out (`Lease { count }`, `Renew { deliveries }`, `Complete { completions }`, `Fire { slot }`, `Wait { until }`), `now` always a value
+- Decisions form one machine, `now` always a value:
+  - Events in: `Tick { now, wall }`, `Asked { slots }`, `Completed { complete }`, `Called { call }`, `Answered { result }`, `ShutdownAsked`
+  - Commands out: `Lease { count }`, `Renew { leases }`, `Settle { ends }`, `Fire { slot }`, `Journal { call }`, `Answer`, `Wait { until }`
   - `task.rs` is the driver that runs each command and feeds its answer back
 - One lease identity type `{ id, delivery, attempt }`, the `Lease` of `messages.rs`, replaces the `(String, String)` and `(String, String, u64)` tuples, and a cancel names its delivery
 - Fenced mutations require a non-null delivery token and an unexpired deadline, stated as schema invariants, so no null comparison decides a fence
@@ -1138,7 +1140,7 @@ Worker keeps PostgreSQL as its one durable store and its own PostgreSQL I/O, mov
   - Handlers unwind and release resources
 - SQLSTATE decodes once into a typed code, `ZW001` to `ZW005` and the transient classes as variants
 - Migrations are SQLx `migrate!` scripts under one worker-owned installer on a direct connection, never through transaction-mode PgBouncer
-  - Engine's installer calls it, and workers accept every schema version from their minimum to their own, revalidated after reconnect
+  - Engine's installer calls it, and workers accept every schema at or past their minimum that serves their core, checked again at reconnect
 - One independently written case list runs over `memory()` and PostgreSQL (duroxide `provider_validation`):
   - Memory store holds the same deliveries, deadlines, and fences
   - PostgreSQL-only cases cover transactions, recovery, and migration
@@ -1532,8 +1534,8 @@ Review of the governing documents, 2026-11-29, one Codex and one Antigravity rea
 - Options a form lacks, point [26]:
   - Codex: Category-wide options
   - Antigravity: Silent
-  - Decision: Refused
-  - Evidence: BRIEF [08] row [03] moves a part where both forms hold its options
+  - Decision: Codex, by the owner's later rule
+  - Evidence: BRIEF [10] makes a field one form refuses a gap of that form, which a form closes before it is supported
 - Deferred observations, point [27]:
   - Codex: Conditional operations
   - Antigravity: Silent

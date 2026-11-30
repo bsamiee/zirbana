@@ -37,18 +37,18 @@ Products the category refuses as members, each by what it does:
 
 ## [03]-[FORMS]
 
-Search index takes its relational request's form wherever that form's vendor holds `pg_textsearch`:
+Search index takes its relational request's form wherever that form's vendor holds `pg_textsearch`, else its member's self-hosted form:
 
-| [INDEX] | [FORM]            | [HOLDS]                                                           |
-| :-----: | :---------------- | :---------------------------------------------------------------- |
-|  [01]   | `machine`         | Member's image, preloaded                                         |
-|  [02]   | `cluster`         | Member's image as a StatefulSet, preloaded                        |
-|  [03]   | CloudNativePG     | Member's image, `pg_textsearch` in its `shared_preload_libraries` |
-|  [04]   | `neon.postgres()` | Refused by name: Neon runs `lakebase_text` and no `pg_textsearch` |
+| [INDEX] | [FORM]              | [HOLDS]                                                            |
+| :-----: | :------------------ | :----------------------------------------------------------------- |
+|  [01]   | `machine`           | Member's image, preloaded                                          |
+|  [02]   | `cluster`           | Member's image as a StatefulSet, preloaded                         |
+|  [03]   | `neon.postgres()`   | None: Neon runs `lakebase_text`, so its instance stays self-hosted |
+|  [04]   | `google.postgres()` | Cloud SQL's `pg_textsearch`, preloaded by its database flag        |
 
-- Requests listing `pg_textsearch` under `neon.postgres()` are refused at planning, naming the vendors that run it
-- Tiger Cloud, Azure Database for PostgreSQL, Cloud SQL, and AlloyDB run `pg_textsearch`
-- Those vendors run `pg_textsearch` and hold no vendor module, so no hosted form of the category has a builder
+- Instances holding a request that lists `pg_textsearch` under `neon.postgres()` run self-hosted, and `plan` prints that fact
+- Cloud SQL and AlloyDB run `pg_textsearch` on PostgreSQL 17 or later, Tiger Cloud and Azure HorizonDB too
+- Cloud SQL serves it under Google's module, which a machine vendor already brings, so the form adds no vendor
 - Moves between forms keep every `bm25` index, since its relational form's move carries its database's structure and rows
 
 ## [04]-[BACKUP_RESTORE_AND_UPGRADE]

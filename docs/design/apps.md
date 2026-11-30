@@ -4,9 +4,11 @@ Every app reads what its declaration requested, connection values of each `needs
 
 ## [01]-[PROCESSES]
 
-Process rows of an app hold `entry`, `port`, `once`, `gpus`, `memory`, `cpus`, and `keep` of `ready` and `stop` alone:
+Process rows of an app hold `entry`, `port`, `once`, `keys`, `gpus`, `memory`, `cpus`, and `keep` of `ready` and `stop` alone:
 - `entry` is an argument list whose first word is a file of app code or a program of its image
-- `once` makes a task that runs to completion at a release, in place of a process that runs continuously
+- Processes with no `once` run continuously, and `once` makes a task that runs to completion and never restarts as a process
+- `once: 'release'` runs at each release before its processes are replaced, and `once: 'seed'` once in each database the engine just made
+- `keys: true` gates every route to the process at the API gateway, and check refuses it in an app holding no `keys()` request
 - Processes restart whenever they exit under every `scheduling`, since workload controllers force `restartPolicy: Always`
 - `keep` of a process for that reason takes no `start`, `restart`, or `attempts`
 - Containers and daemons take the whole `keep`
@@ -18,8 +20,9 @@ Process rows of an app hold `entry`, `port`, `once`, `gpus`, `memory`, `cpus`, a
 - Setting values are text reaching a process as one environment variable, so `setting` requires its default and a bare app is valid everywhere
 - Environments override a plain setting by `set(app, values)`, printed `{ "app": "app:<name>", "values": {...} }`, text by setting key
 - Check refuses a `set` row naming a key its app lacks or a `secret()` key, and a second row for one app in one environment
+- Under a `flags()` key a `set` row holds `{ <flag>: <value> }`, each flag one its request declares and each value of its default's type
 - Secret values sit in the secret store, and a plan refuses a missing secret by name
-- `secret()` whose variable is the root key's or an owned machine's key's fails at check, naming both
+- `secret()` whose variable is `ZIRBANA_AGE_KEY` or an owned machine's key's fails at check, naming both
 - Under `local`, a `secret()` takes its value from `ZIRBANA_<SETTING>` of the environment that runs `up` or `exec`
 - `local` holds no account and so no secret store: a person passes a secret through `op run` or an export, and no file holds it
 - Secrets missing under `local` are refused by their variable before any part starts
@@ -29,6 +32,8 @@ Process rows of an app hold `entry`, `port`, `once`, `gpus`, `memory`, `cpus`, a
 - Connection values reach a process as `ZIRBANA_<KEY>_<PROPERTY>`, one per property of the key's category, and settings as `ZIRBANA_<SETTING>`
 - Settings take an environment's `set` rows applied
 - Every name holds the one prefix `ZIRBANA_`, which keeps it clear of `PATH`, `HOME`, and an app's own variables, as SST prefixes its links and Aspire its resources
+- `PORT` of a process holding a `port` is the one name without it, the listener Heroku, Cloud Run, and Aspire set and each framework reads
+- `PORT` is the declared port in every environment, and under `local` a drawn one where an earlier process by name declares the same
 - Keys and setting names are written in upper case with an underscore at each word boundary (`logLevel` as `LOG_LEVEL`, `ZIRBANA_DB_POOL_URL`)
 - One variable per property, since one variable cannot hold a bucket and its key
 - Names join words with single underscores and hold no `__`, since .NET configuration binds a section only at `__`
@@ -45,20 +50,38 @@ Each output of a part has one value per consumer, and only its address differs, 
 
 ## [04]-[CONNECTION_VALUES]
 
-Each category has one list of properties that every member of it emits, ending in `TLS`, modelled on Aspire's connection properties:
+Each category has one list of properties that every member of it emits, modelled on Aspire's connection properties:
 
-| [INDEX] | [REQUEST]                | [PROPERTIES]                                                                                             |
-| :-----: | :----------------------- | :------------------------------------------------------------------------------------------------------- |
-|  [01]   | `postgres`               | `HOST`, `PORT`, `USER`, `PASSWORD`, `DATABASE`, `URL`, `POOL_URL`, `READ_URL`, `TLS`                     |
-|  [02]   | `clickhouse`             | `HOST`, `PORT`, `USER`, `PASSWORD`, `DATABASE`, `ENDPOINT`, `TLS`                                        |
-|  [03]   | `cache`, `kv`            | `HOST`, `PORT`, `USER`, `PASSWORD`, `PREFIX`, `URL`, `TLS`                                               |
-|  [04]   | `bucket`                 | `ENDPOINT`, `REGION`, `BUCKET`, `ACCESS_KEY_ID`, `SECRET_ACCESS_KEY`, `TLS`, `PUBLIC_URL` if public      |
-|  [05]   | `queue`, `receive`       | `STORE`, `URL`, `NAME`, `TLS`                                                                            |
-|  [06]   | `stream`                 | `STORE`, `URL`, `NAME`, `APP`, `TLS`                                                                     |
-|  [07]   | `mail`                   | `STORE`, `URL`, `NAME`, `FROM`, `TLS`                                                                    |
-|  [08]   | `identity`               | `ISSUER`, `DISCOVERY_URL`, `JWKS_URL`, `AUDIENCE`, `TLS`                                                 |
-|  [09]   | `identity({ callback })` | As `identity`, adding `CLIENT_ID`, `CLIENT_SECRET`, `CALLBACK`, `SCOPES`, a `files` app taking no secret |
-|  [10]   | Another app's process    | `HOST`, `PORT`, and no `URL`, named by a `needs` key holding its reference                               |
+| [INDEX] | [REQUEST]                   | [PROPERTIES]                                                                                         |
+| :-----: | :-------------------------- | :--------------------------------------------------------------------------------------------------- |
+|  [01]   | `postgres`                  | `HOST`, `PORT`, `USER`, `PASSWORD`, `DATABASE`, `URL`, `POOL_URL`, `READ_URL`, `TLS`                 |
+|  [02]   | `clickhouse`                | `HOST`, `PORT`, `USER`, `PASSWORD`, `DATABASE`, `ENDPOINT`, `TLS`                                    |
+|  [03]   | `sqlite`                    | `PATH` of its database file on the app's volume                                                      |
+|  [04]   | `cache`, `kv`               | `HOST`, `PORT`, `USER`, `PASSWORD`, `PREFIX`, `URL`, `TLS`                                           |
+|  [05]   | `bucket`                    | `ENDPOINT`, `REGION`, `BUCKET`, `ACCESS_KEY_ID`, `SECRET_ACCESS_KEY`, `PUBLIC_URL` if public, `TLS`  |
+|  [06]   | `queue`, `receive`, `audit` | `STORE`, `URL`, `NAME`, `TLS`                                                                        |
+|  [07]   | `stream`                    | `STORE`, `URL`, `NAME`, `APP`, `TLS`                                                                 |
+|  [08]   | `mail`                      | `STORE`, `URL`, `NAME`, `FROM`, `TLS`                                                                |
+|  [09]   | `identity`                  | `ISSUER`, `DISCOVERY_URL`, `JWKS_URL`, `AUDIENCE`, `TLS`                                             |
+|  [10]   | `identity({ callback })`    | As `identity`, adding `CLIENT_ID`, `CLIENT_SECRET`, `CALLBACK`, `SCOPES`                             |
+|  [11]   | `identity({ native })`      | As `identity`, adding `NATIVE_CLIENT_ID`                                                             |
+|  [12]   | `authorization`             | `URL`, `STORE_ID`, `MODEL_ID`, `TOKEN`, `TLS`                                                        |
+|  [13]   | `devices`                   | `URL`, `ROOT`, `PROVISIONER`, `PROVISIONER_KEY`                                                      |
+|  [14]   | `webhooks`                  | `STORE`, `URL`, `NAME`, `TLS` of its send link, `ENDPOINT` and `TOKEN` of the relay's management API |
+|  [15]   | `push`                      | `STORE`, `URL`, `NAME`, `TLS` of its send link, `VAPID_PUBLIC_KEY`                                   |
+|  [16]   | `webhook`                   | `URL` its partner sends to, `SECRET` its partner signs with                                          |
+|  [17]   | `<vendor>.events`           | `API_KEY` of its vendor, where the vendor makes no scoped key                                        |
+|  [18]   | `keys`                      | `URL`, `TOKEN` of the gateway's management API                                                       |
+|  [19]   | `inference`                 | `URL`, `KEY` of the inference gateway                                                                |
+|  [20]   | `mqtt`                      | `HOST`, `PORT`, `USER`, `PASSWORD`, `TLS`                                                            |
+|  [21]   | `flags`                     | `URL` of flagd's OFREP endpoint, `SELECTOR` of its flag set                                          |
+|  [22]   | Another app's process       | `HOST`, `PORT`, and `URL`, named by a `needs` key holding its reference                              |
+
+- `identity({ callback })` of a `files` app is OAuth's public client and holds no `CLIENT_SECRET`
+- Process references where both apps hold `identity` add the target's `AUDIENCE`, and `CLIENT_ID` and `CLIENT_SECRET` of a machine user per caller and target
+- Requests receiving events (`events` of `identity`, `mail`, `webhooks`, `push`, every `<vendor>.events` and `webhook`, and `keys`' usage) add their queue's link
+- That link is `EVENTS_STORE`, `EVENTS_URL`, `EVENTS_NAME`, and `EVENTS_TLS`, read as record field `events`, so no `needs` key is made for it
+- Every name a key's properties yield joins the one namespace check reads, so a key `fooEvents` beside a key `foo` holding events is refused
 
 Rules of each value:
 - Each client constructor takes those parts, and an S3 client takes an endpoint and keys and no URL
@@ -74,6 +97,7 @@ Rules of each value:
 - `PREFIX` is the share's key prefix, `<spelling>:`
 - `ENDPOINT` is `http://<host>:<port>`, or `https://` where `TLS` is `true`
 - `REGION` is `us-east-1` on a self-hosted member, which ignores the region every SDK requires
+- `PUBLIC_URL` is `https://<bucket>.<zone>`, and under `local` `<ENDPOINT>/<bucket>`, which the local member answers to an anonymous `GET`
 - `STORE` of a queue and a stream is the member word its request resolved to, `postgres` for both
 - Queue's `URL` names its home for its receiver and for a sender holding no PostgreSQL request
 - Any other sender's queue `URL` names its first PostgreSQL request by key

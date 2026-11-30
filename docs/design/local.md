@@ -11,7 +11,8 @@ On this computer, `up` and `exec` run an app's parts as development parts, a per
 - Its development parts end 10 seconds after the last `up` or `exec` of that label closes, their volumes kept
 - `exec` shares an `up`'s parts, and no act removes parts a background `up` leaves, so `up` stays in the foreground
 - Session process that closes the connection ends `up` with an error
-- Processes of `local` that state one `port` are refused at planning as `Duplicate` of that port, naming each, since `exec` runs each here
+- Each process of `local` holding a `port` receives `PORT`, its declared port, or a free one `docker` draws where an earlier process by name declares the same
+- Drawn port is kept in the backend's `local` record while it is free, as a part's loopback port is, and other apps reach it through the process's `URL`
 
 Each `up` and `exec` retires a development share its unit's record holds and no app asks, when its instance next runs:
 - Removed request leaves its share's access open until a command retires it, and its data stays
@@ -24,7 +25,8 @@ Each `up` and `exec` retires a development share its unit's record holds and no 
 | :-----: | :--------------------------------------------------------------------------------------- | :--------------------- |
 |  [01]   | `part <instance>: 127.0.0.1:<loopback> for port <port>`, each port joined by `, `        | Part publishing a port |
 |  [02]   | `port <port> of part <instance> moved from <was>, which another process holds, to <now>` | Replaced port          |
-|  [03]   | `file <path>`                                                                            | App file it wrote      |
+|  [03]   | `process <app>.<process>: port <now> for port <port>, which <other> declares`            | Drawn process port     |
+|  [04]   | `file <path>`                                                                            | App file it wrote      |
 
 People reach a part by its port, and a saved client fails on a replaced port until it is changed.
 
@@ -40,7 +42,7 @@ People reach a part by its port, and a saved client fails on a replaced port unt
 - It waits on the command before it releases its hold
 - It exits with its command's status, 128 and the signal's number for a command a signal ends, and the engine's own where no command started
 - It ends when its command ends, as `ssh` and a shell do, whatever a background descendant of the command still holds
-- Engine sets no `port` for that process, since a process states its own port
+- Engine sets `PORT` for that process, its declared port or the one drawn for it, as Heroku, Cloud Run, and Aspire set it
 - On a machine `exec` waits on its `ssh` session, and on an instance or a container on the act that runs the command there
 
 `exec` holds its process's output:
@@ -60,8 +62,15 @@ People reach a part by its port, and a saved client fails on a replaced port unt
 
 Each development part is a container ephemeral to its session over a kept volume, which is Aspire's default:
 - Container and volume are `zirbana.<backend>.local.<instance>`, on the network `zirbana.<backend>.local`
-- Its container starts `'manual'`, restarts `'never'`, and carries `zirbana.session=<backend>.local` and `zirbana.engine=<version>`
+- Its container starts `'manual'`, restarts `'never'`, and carries `zirbana.session=<backend>.local`, `zirbana.engine=<version>`, and `zirbana.folder`
 - Its volume carries no session label, so a removal by session keeps it
+- Part whose container another engine version's live session holds is refused by `up` and `exec`, naming that version and its `up`
+- That refusal keeps a replacement under one version from ending a part a session of another version still serves
+
+Vendor events reach the session's relay, itself a development part:
+- Each vendor forwarder a `<vendor>.events` request names (`stripe listen`) runs as a development part under the person's sandbox key
+- Vendors with no forwarder deliver through the relay of the backend's first environment with machines, which forwards over the tailnet
+- Session's relay listens on this computer's tailnet address for those deliveries alone, and on loopback for its forwarders
 
 Reaching a part:
 - Host process reaches a part at `127.0.0.1` and its kept loopback port, and reads its `HOST` as `127.0.0.1`, never `localhost`
@@ -69,6 +78,7 @@ Reaching a part:
 - Container of `local` reaches a part at its network alias and container port
 - Port is published on `127.0.0.1` alone, since a port published on every interface opens on the Mac's LAN and a Mac reaches no container address
 - Object storage publishes no port: `up` and `exec` start the reverse proxy member's container beside it, publishing the loopback port `ENDPOINT` names
+- Public bucket's `PUBLIC_URL` is `<ENDPOINT>/<bucket>`, which its member answers to an anonymous read, so `local` needs no zone
 
 Each part's loopback port is drawn the first time it is published and kept for as long as it is free:
 - `docker` draws it on this computer before the part's first create, by binding `127.0.0.1:0` and releasing it
@@ -85,7 +95,7 @@ Each part's loopback port is drawn the first time it is published and kept for a
 Before a create `docker` checks each kept port no container of the project publishes:
 - It binds `127.0.0.1:<port>` with `std`'s bind, and `[::1]:<port>` with `IPV6_V6ONLY` and no `SO_REUSEADDR` through `rustix`
 - Computer with no IPv6 loopback holds nothing at `[::1]`
-- Replacement takes its running part's port unchecked, since the running part's forward holds its own port and the new container starts beside the old
+- Replacement takes its part's kept port unchecked, since stop first deletes the old container, freeing that port, before the new one starts
 - Where either bind fails, `docker` draws a new port, the record keeps it, and `up` names the replaced port
 - Start Docker refuses with status 500 and `Bind for <address>:<port> failed: port is already allocated` names that loopback port
 - Engine removes the container that refused start left created, and where every failure of a start is such a port the record keeps, draws again
@@ -106,7 +116,13 @@ Reaching this computer from a container:
 ## [04]-[SANDBOXES]
 
 - Sandbox is an application container with a lifetime and no environment, made from one part or one image
+- `zirbana sandbox <part or image>` and the declaring package's `sandbox(part, { lifetime, on })` make one, each answering its connection values
+- Its lifetime is `expiring('1d', { renew: 'activity' })` unless its maker states another, so a forgotten trial ends within a day and one in use renews
+- `end: 'pause'` of its lifetime pauses it at its deadline and keeps it for a wake, E2B's pause as an end
+- `pool` rows of `local` and of an environment keep paused sandboxes ready, which an act takes in place of a create
 - It runs on this computer unless `on` names a machine
+- Sandbox has no environment, so no `scheduling` reaches it: on a cluster's machine it runs in Docker, which its creation installs beside K3s
+- That Docker's containerd is its own, so no Pod or kubelet of the node meets a sandbox, and Docker's install there changes no K3s setting
 - Sandbox with `on` returns connection values that `zirbana connect` reaches through an SSH forward it holds while it runs
 - Machine's loopback is closed to a caller on another computer, and no part is exposed on a public address
 
@@ -165,6 +181,7 @@ Session labels:
 - `<pid>` is the test runner's process id, the runner being the parent of the process that starts `attach`, read with `sysinfo`
 - `<start>` is the runner's start time in seconds since the epoch, which keeps a reused process id from joining an old session
 - `<pgid>` is the process group of `attach`, read by `rustix::process::getpgrp`
+- On Linux the hash also takes the inode of `/proc/self/ns/pid`, so runs in separate PID namespaces never share a label
 - Parent joins the test processes of one run, and separates each run of a runner with workers
 - Group separates each run a shell under job control starts
 - `up` and `exec` hold `<backend>.local`, so an `exec` joins the parts an `up` of its backend holds
@@ -192,10 +209,11 @@ Waits:
 - One instant derived from the counts replaces a poll and a timer per label, as Ryuk resets its one ticker at each change of its count
 
 Removal:
-- Process creates nothing and removes by its session label and its engine's version label
+- Process creates nothing and removes by its session label, its engine's version label, and its own folder's `zirbana.folder`
 - Containers go by force with their anonymous volumes, then networks, then volumes, each object tried whatever another answered
 - Each object is removed once, a container Docker already removes is awaited and removed again, and housekeeping takes what is left
 - Network or volume a container still held is free once that container's removal ends, so no removal is tried again
-- `attach`, `up`, and `exec` create each object with `zirbana.session` and `zirbana.engine`, after they hold their connection
+- `attach`, `up`, and `exec` create each object with `zirbana.session`, `zirbana.engine`, and `zirbana.folder`, after they hold their connection
 - Caller that holds its connection before it creates leaves no object outside a count
 - Version label keeps one engine's session process from removing what another engine's holds under one session label
+- Folder label keeps a session process of one engine folder, another user's or the system's, from removing another folder's objects on one Docker

@@ -4,7 +4,7 @@ Daemons are programs a host's own supervisor runs directly: launchd on a Mac, sy
 
 ## [01]-[ENGINE_FOLDER]
 
-Engine files sit in `~/.zirbana` under user scope and in `/var/lib/zirbana` under system scope, on a Mac and on Linux alike. macOS holds `/var/lib` for root, and Lima's home and the session socket sit inside the folder, so one folder holds every file the engine owns but the programs a system supervisor runs, rows [01] and [04], which sit in `/usr/local/sbin/zirbana` under system scope:
+Engine files sit in `~/.zirbana` under user scope and in `/var/lib/zirbana` under system scope, on a Mac and on Linux alike. macOS holds `/var/lib` for root, and Lima's home and the session socket sit inside the folder, so one folder holds every file the engine owns but the programs a system supervisor runs, the engine's copy and each uploaded `binary`, which sit in `/usr/local/sbin/zirbana` under system scope:
 
 | [INDEX] | [PATH]                                          | [HOLDS]                                                            |
 | :-----: | :---------------------------------------------- | :----------------------------------------------------------------- |
@@ -12,18 +12,18 @@ Engine files sit in `~/.zirbana` under user scope and in `/var/lib/zirbana` unde
 |  [02]   | `daemons/<name>.env`                            | Variables of a systemd daemon, mode 0600                           |
 |  [03]   | `daemons/<name>.plist`                          | Property list of a launchd daemon whose `start` is `'manual'`      |
 |  [04]   | `daemons/<name>/<file>`                         | Uploaded `binary` of a daemon, mode 0755                           |
-|  [05]   | `logs/<name>.log`, `.1` and on                  | Output of a job, and its rotated copies                            |
-|  [06]   | `logs/session.log`                              | Report of the session process                                      |
-|  [07]   | `deadlines/<container ID>`                      | Renewed deadline of an expiring container                          |
-|  [08]   | `session/<version>.sock`, `.lock`, `.sock.lock` | Socket of the session process, its lock, and its socket's lock     |
-|  [09]   | `fixture/<instance>.lock`                       | Lock under which a test run's fixture server is made               |
-|  [10]   | `store/<backend>.json`, `.lock`                 | State of the file form, and its lock                               |
-|  [11]   | `lima/`, guest `zirbana`, `bin/limactl`         | Lima's home and program on a Mac                                   |
-|  [12]   | `lib/install.sh`, `lib/gvisor/`                 | Docker's pinned install script and gVisor's programs for the guest |
-|  [13]   | `readings/<key>`                                | Reading of a base's closure, under the key of its files and image  |
-|  [14]   | `roots/<digest>`                                | Path of a definition root that app files were written from         |
-|  [15]   | `snapshots/<digest>`                            | Git repository of a walked folder that is no repository            |
-|  [16]   | `store/<backend>.local.lock`                    | Lock `up` holds from its first Docker read through its shares      |
+|  [05]   | `daemons/<name>.starts`, `.ready`               | Starts `supervise` counted, and its program's readiness, on a Mac  |
+|  [06]   | `logs/<name>.log`, `.1` and on                  | Output of a job, and its rotated copies                            |
+|  [07]   | `logs/session.log`                              | Report of the session process                                      |
+|  [08]   | `deadlines/<container ID or Pod UID>`           | Renewed deadline of an expiring container or Pod                   |
+|  [09]   | `session/<version>.sock`, `.lock`, `.sock.lock` | Socket of the session process, its lock, and its socket's lock     |
+|  [10]   | `fixture/<instance>.lock`                       | Lock under which a test run's fixture server is made               |
+|  [11]   | `state/<backend>/<unit>/`                       | State of the file form, each unit locked on its `manifest`         |
+|  [12]   | `lima/`, guest `zirbana`, `bin/limactl`         | Lima's home and program on a Mac                                   |
+|  [13]   | `lib/install.sh`, `lib/gvisor/`                 | Docker's pinned install script and gVisor's programs for the guest |
+|  [14]   | `readings/<key>`                                | Reading of a base's closure, under the key of its files and image  |
+|  [15]   | `roots/<digest>`                                | Path of a definition root that app files were written from         |
+|  [16]   | `snapshots/<digest>`                            | Git repository of a walked folder that is no repository            |
 |  [17]   | `housekeeping.lock`                             | Lock one housekeeping run holds, written with the timer            |
 
 Lima's home sets a limit on the user's home:
@@ -80,13 +80,13 @@ Consumers state values of these fields and never name a supervisor, a unit file,
 |  [04]   | `env`     | `PATH` alone                           | `EnvironmentVariables`           | `EnvironmentFile=`                        |
 |  [05]   | `cwd`     | Scope's engine folder                  | `WorkingDirectory`               | `WorkingDirectory=`                       |
 |  [06]   | `user`    | Root under system scope, else the user | `UserName`                       | `User=`                                   |
-|  [07]   | `limits`  | None                                   | `NumberOfFiles`, soft and hard   | `MemoryMax=`, `CPUQuota=`, `LimitNOFILE=` |
-|  [08]   | `after`   | None                                   | None                             | `After=`, `Wants=`                        |
+|  [07]   | `limits`  | None                                   | Held by `supervise`              | `MemoryMax=`, `CPUQuota=`, `LimitNOFILE=` |
+|  [08]   | `after`   | None                                   | Held by `supervise`              | `After=`, `Wants=`                        |
 |  [09]   | `logs`    | `{ maxSize, maxFiles }`, 50 MB, 5      | Output paths, `ZirbanaLogs` keys | `append:` paths, `[X-Zirbana]` keys       |
 
 Refusals, each naming the daemon, the field, and the supervisor or the rule:
-- `memory` and `cpus` of `limits` on a Mac, `after` on a Mac, and `user` under user scope are `Unhonored` by the supervisor
-- `files` of a system daemon on a Mac is refused, since launchd then sets `kern.maxfiles` and `kern.maxfilesperproc` for every process
+- `user` under user scope is `Unhonored` by the supervisor
+- `files` above `kern.maxfilesperproc` of a Mac is refused, since `setrlimit` refuses a count past it
 - `files` above the user manager's hard limit under user scope on systemd is refused, since such a unit fails at start
   - That limit is `LimitNOFILE` of `user@<uid>.service` read where the user manager runs, `infinity` stating none and any other word refused
 - Cycle of `after` is refused at check
@@ -100,6 +100,24 @@ Refusals, each naming the daemon, the field, and the supervisor or the rule:
   - Such a job starts and launchd opens its log there, and TCC refuses the daemon's reads under those folders with `EPERM`
 - Unqualified program that differs from its uploaded file's base name is refused at check as `Unhonored`, naming the program and `binary`
 - Unqualified program its host holds nowhere along the daemon `PATH` is refused at planning as `Refusal::Unresolved`, naming daemon, program, and host
+
+On a Mac, launchd runs the engine's own copy in each daemon's place, as daemontools runs `supervise` beside a service, so every field of a daemon holds under launchd as under systemd:
+- `ProgramArguments` is `<copy> supervise '<keep and limits JSON>' -- <program> <arguments>`, a hidden command of the engine binary, as systemd's probe line is
+- `supervise` sets `RLIMIT_NOFILE` soft and hard to `limits.files` by `setrlimit`, the limit `LimitNOFILE=` sets, before its program starts
+- It waits on each daemon `after` names until that daemon reads ready by its own `ready`, as systemd's `After=` and `Wants=` order a start
+- It counts its starts in `daemons/<name>.starts`, and past `attempts` exits 0, which `KeepAlive` `{ SuccessfulExit: false }` leaves stopped
+- Each `Create` and `Update` of the daemon removes that count, as `reset-failed` clears systemd's
+- Under a count, `'always'` writes `KeepAlive` `{ SuccessfulExit: false }`, and `supervise` exits 1 where its program exits 0, so launchd restarts it
+- It sends `stop.signal` to its program at launchd's `TERM`, then `KILL` past `stop.within`, launchd's `ExitTimeOut` a second longer
+- It serves `'notify'` by sd_notify's protocol: a datagram socket in `NOTIFY_SOCKET`, ready at `READY=1` within `within`
+- It writes `daemons/<name>.ready` once its program reads ready, which `apply`'s gate and each `after` waiter read
+- `setrlimit`'s `RLIMIT_AS` bounds virtual size, which a macOS process takes far past its resident memory, so `limits.memory` is no `setrlimit`
+- `supervise` reads its program's physical footprint each second by `proc_pid_rusage` and kills it past `limits.memory`, as cgroup memory kills under `MemoryMax=`
+- XNU holds no CPU quota, so `supervise` stops and continues its program's process group by `SIGSTOP` and `SIGCONT` to hold `limits.cpus`, `cpulimit`'s method
+- Daemon stating none of `memory`, `cpus`, a signal, `'notify'`, or a count under `'always'` takes its limits and waits, then `exec`s its program, so launchd watches the program itself
+- Any other daemon keeps `supervise` as its program's parent, and launchd ends the process group at the job's end
+- Engine upgrades rewrite each Mac daemon's list, since it names the copy of its version, so each such daemon reloads once
+- On Linux systemd holds every field itself, so no unit runs `supervise`
 
 Each daemon's `command` decodes into one typed program and its arguments, the schema keeping a list of strings. The program's form decides the uploaded name it must match, the lookup along `PATH`, and the path from `/` the plan writes. A program enters only through that rule, since no crate but `document` builds either form, and every other crate matches it.
 
@@ -133,8 +151,8 @@ Units write values in the forms systemd reads:
 - Times as whole seconds, sizes as bytes, and a signal as `SIG` and its name, since systemd reads a bare number as seconds and `M` as 1024²
 - Each daemon of `after` as `After=` and `Wants=` of `<name>.service`, since systemd drops a dependency with no suffix
 - Unit whose `ready` is not `'notify'` is `Type=exec`, which fails `systemctl start` when the binary cannot run
-- `limits.cpus` writes `CPUQuota=` at 100% per processor, and `limits.files` writes `NumberOfFiles` soft and hard on launchd
-- Soft limit above its hard one fails, so both take one value
+- `limits.cpus` writes `CPUQuota=` at 100% per processor
+- Soft limit above its hard one fails, so `LimitNOFILE=` and `supervise`'s `setrlimit` give both one value
 
 Text in a unit is quoted by where systemd reads it:
 
@@ -178,9 +196,9 @@ Diff of each daemon, in the one action set:
 |  [01]   | `Create` | `Absent`             | Unloaded with no file, and its `start` is not `'manual'`             |
 |  [02]   | `Update` | `Changed`, `Drifted` | Loaded, with a file of other bytes or none                           |
 |  [03]   | `Update` | `Changed`, `Drifted` | Unloaded, its `start` `'manual'`, with a file of other bytes or none |
-|  [04]   | `NoOp`   | None                 | Loaded with its files, or `'manual'` and unloaded with its files     |
-|  [05]   | `Delete` | `Unwanted`           | Held file or loaded job no wanted daemon of that scope has           |
+|  [04]   | `Delete` | `Unwanted`           | Held file or loaded job no wanted daemon of that scope has           |
 
+- Daemons loaded with their files, or `'manual'` and unloaded with their files, are unchanged and yield no operation
 - Held file of a wanted daemon's name at a path its wanted files lack, as after a change of scope, is a `Delete` in that scope before its change
 - Change then plans from an unloaded job
 - Loaded name under the prefix that no wanted daemon has and no held file holds is a `Delete` in the scope listing it
@@ -199,7 +217,7 @@ Apply of each action on launchd:
 - `enable` writes an override entry no command removes, and a fresh label's load leaves none
 - Agent a person turns off under Login Items leaves its domain at once with no `print-disabled` entry, so its plan reads it unloaded
 - `Create` of such an agent runs `bootstrap`, which exits 0 and starts it while Background Task Management still holds it `disallowed`
-- `Delete` deletes its files and `daemons/<name>` first and runs `bootout` by label last, since launchd holds a loaded job in memory
+- `Delete` deletes its files, `daemons/<name>`, and its `.starts` and `.ready` first and runs `bootout` by label last, since launchd holds a loaded job in memory
 - Job that boots out its own label is ended by `SIGTERM` before `launchctl bootout` returns, so a later deletion would never run
 
 Apply of each action on systemd:
@@ -242,12 +260,14 @@ Each log limit is written into its daemon's own supervisor file and read there a
 Where it runs:
 - User agent on a Mac and a user timer on a Linux developer computer, installed by `apply` of `local` and by `up`
 - System timer in the baseline of each machine, running `housekeeping --system` over `/var/lib/zirbana` and the system's supervisor folders
+- On a cluster's node it also reads, renews, and deletes the expiring Pods bound to that node through the Kubernetes API
+- Node's credential is a ServiceAccount token its baseline writes, whose Role lists, patches, and deletes Pods of its environment's namespaces
 - System timer on a developer computer too, installed by `apply` of `local` where a daemon of the definition is of system scope, so a user-only apply needs no `sudo`
 - User timer runs `housekeeping --home <home>` over that home's engine folder, and only while its user's manager runs
 - `Persistent=true` catches up a run missed while a computer was off, and on launchd `RunAtLoad` runs one at each load, at boot or login
 - Calendar run missed while the Mac slept starts at its wake under launchd
 - `session serve` installs neither the copy nor the timer
-- On an environment's machines the system timer renews each certificate inside the window ACME Renewal Information gives
+- Machines with a public address hold a second system timer, `OnUnitActiveSec=10s`, running housekeeping's edge check alone
 
 Its files:
 
@@ -302,6 +322,7 @@ Each run trims the engine folder first, whatever Docker answers:
 - It removes each `roots/` entry whose path no longer exists
 - Entry of `roots/` whose name starts with `.` is a staging file, removed once last modified before the previous run
 - It removes each `snapshots/` repository whose `core.worktree` folder no longer exists
+- It removes each `readings/` entry last served over 30 days before, since each serve sets its modification time and a removed one is read again
 - Entry with no `config` or no `core.worktree` is a staging folder, removed once last modified before the previous run, so a snapshot being made stays
 - Delete of a daemon deletes only supervisor files and no peer removes a log, so housekeeping is the one reader of both
 - Computer whose Docker does not run still has its logs rotated and its old copies removed
@@ -312,10 +333,13 @@ Each run trims the engine folder first, whatever Docker answers:
 It then reads Docker at the engine's endpoint:
 - It renews each expiring container that renews by activity from the bytes it received
 - It reads every container labelled `zirbana.lifetime=expiring`, whatever its backend, and deletes each past its deadline, cause `Expired`
+- Container labelled `zirbana.end=pause` past its deadline is paused in place of its deletion
+- Expired container a systemd unit holds loses its unit first, so no start of the unit finds it gone
 - Container's deadline is its file in `deadlines/` where one is held, else its label, and a container with neither is past
-- It removes each object labelled `zirbana.session` whose engine holds neither `session/<version>.sock.lock` nor `session/<version>.lock`, each tried shared and released at once
+- It removes each object labelled `zirbana.session` and its own folder's `zirbana.folder` whose engine holds neither `session/<version>.sock.lock` nor `session/<version>.lock`, each tried shared and released at once
+- Object of another folder's `zirbana.folder` stays, so a system run and another user's run on one Docker read no lock but their own
 - Session process holds its socket's lock from start to bind and from idle to exit, its own lock between, so one starting or ending is live
-- Object labelled `zirbana.session` with no `zirbana.engine` is kept, since the engine writes both labels on every session object
+- Object labelled `zirbana.session` with no `zirbana.engine` or `zirbana.folder` is kept, since the engine writes each of them on every session object
 - Object's `zirbana.engine` names the one socket that owns it, `session/<version>.sock`, so no label of a creator process is needed
 - It removes each container labelled `zirbana.project=helper` whose creation plus its `zirbana.time` falls before the previous run
 - Helper with no readable `zirbana.time` ends at its creation

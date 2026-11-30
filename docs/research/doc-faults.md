@@ -42,7 +42,6 @@ B4 checks that each shared term is defined in one file of `docs/design/` and use
   - Fix: the word each design section states
 - `backend.md:52`: `DIGITALOCEAN_TOKEN` -> `DIGITALOCEAN_ACCESS_TOKEN`, the variable `doctl` and `secrets.md` read
 - `adopt`, which ARCHITECTURE names, is missing from `commands.md` -> its command form
-- `keep-and-lifetimes.md`: `'on-failure'` and `attempts` refused on a container under `'machine'` -> held, as BRIEF [10] closes gaps
 - `webhooks` gives 2 values the one name `URL`, the send link and the relay management API -> one name each
 
 ### [02.2]-[B4]

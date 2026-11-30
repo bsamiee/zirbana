@@ -92,7 +92,7 @@ What each stage takes and gives:
 Check and plan:
 - `document` decodes strictly and stops at the first malformed value, naming its path
 - Decoded documents then run their independent checks, every refusal reported together
-- Plan holds the product's value: member defaults, the form per environment, placement on machines, and refusal of an option a form lacks
+- Plan holds the product's value: member defaults, the form per environment, and placement on machines
 - `plan` is pure: one document gives one resolved backend with no network call, and every rule is tested without a machine
 - `plan` takes the host OS, earlier placements, and machine capacities as values
 - Part versions come from this release's catalog, never from a registry read
@@ -130,9 +130,10 @@ Every change the engine makes, to Docker, a supervisor, a machine, a share insid
 Resources and operations:
 - Bodies stay in each system crate, and `deployment` holds the closed `Resource` enum over them
 - Each system's object constructor sets its address from its own body, so a `Resource` unlike its `ResourceKind` is unstatable
-- `Operation { id, address, act, cause, after, scope }`: `after` lists what it waits on, `scope` its approved mutation scope
-- `Act` is the one vocabulary of plan, print, and journal: `Read`, `Create`, `Update`, `Gate`, `Cutover`, `Copy`, `Verify`, `Fence`, `Delete`, `Import`, `Forget`
-- `Cause` holds one variant per relation: `Absent`, `Changed`, `Immutable`, `Drifted`, `Moved`, `Unwanted`, `Pending`, `InputReplaced`, `InputUnknown`, `Expired`
+- `Operation { id, address, action, cause, after, scope }`: `after` lists what it waits on, `scope` its approved mutation scope
+- `Action` names what an operation does, apart from an act a person or agent runs
+- `Action` is the one vocabulary of plan, print, and journal: `Read`, `Create`, `Update`, `Gate`, `Cutover`, `Copy`, `Verify`, `Fence`, `Delete`, `Import`, `Forget`
+- `Cause` holds one variant per relation: `Absent`, `Changed`, `Immutable`, `Drifted`, `Moved`, `Restored`, `Unwanted`, `Pending`, `InputReplaced`, `InputUnknown`, `Expired`
 - Printing groups operations by address and names a create and a delete of one address a replacement
 - Replacements keep both physical identities of one address until the old one retires, so a crash leaves no unrecorded object
 
@@ -167,7 +168,7 @@ Plan basis and apply:
 - Basis holds each planned address's digest over the fields its diff read, never a whole endpoint
 - Apply takes its locks, checks the basis, then checks each native precondition (ETag, `resourceVersion`, UID, `If-Match`) before its mutation
 - Operations whose inputs held `Unknown` render again from committed outcomes before their call, filling values or dropping work
-- Re-renders adding a resource, a replacement, a destructive act, or a new order fail that operation and ask for a new plan
+- Re-renders adding a resource, a replacement, a destructive action, or a new order fail that operation and ask for a new plan
 
 Walk:
 - Graph is `petgraph`'s `DiGraphMap<OperationId, ()>`, its cycle check and topological order from `petgraph`, its ready set from in-degree
@@ -179,10 +180,10 @@ Walk:
 
 Placement:
 - One requirements model holds machines' allocatable memory, CPUs, GPUs, and disk, things' requests, place rows, and earlier placements
-- Vendor machines' capacity comes from generated size tables of every compute vendor, and an owned machine's from a `Read` before placing
+- Vendor machines' capacity comes from generated size tables of every compute vendor, and an owned machine's or an unlisted size's from a `Read`
 - Machine placement filters feasible machines, then ranks them, Nomad's feasibility then ranking
 - Each placement is recorded at the apply that makes it and read back, so a later machine or release moves nothing running
-- Under `'cluster'` requirements become pod requests, spread constraints, and node selectors, and the engine records the node Kubernetes chose
+- Under `'cluster'` requirements become pod requests, spread constraints, and required node affinity, and the engine records the node Kubernetes chose
 - Stateful instances keep their volume's node binding
 - Machines a vendor rents and the containers placed on them form one graph, so one plan shows the chain
 
@@ -247,7 +248,7 @@ Builds:
 - Container readings of a closure are kept under a hash of the image, the command, and the bytes of each file read
 - `image` builds and pushes, and `deployment` orders it before the container and hands `docker` the image's digest
 - Under `'machine'` an app image reaches a machine through a registry on the deploying computer, tunnelled by an SSH remote forward
-- Under `'cluster'` nodes hold no Docker daemon, so the deploying computer's daemon builds each app image
+- Under `'cluster'` nodes hold no Docker daemon: the deploying computer's daemon builds its platform's images, and a node's BuildKit pod another's
 - `image` writes each image as an archive into `agent/images/` of up to 2 nodes over `ssh`, and K3s's embedded registry serves it to the rest
 
 Shares:
@@ -276,15 +277,15 @@ Forms and keys:
 - File form serves `local` alone
 - Environments with machines keep their state in a bucket at the hosted object storage form the backend's `forms` names
 - CI runs hold no person's files, and state never sits on a store its own graph creates
-- Bucket form seals each object to the root key's X25519 recipient through `age`, and the root key sits in the secret store
+- Bucket form seals each object through `age` to each operator's X25519 recipient and to CI's, and no root key exists apart from them
 - Generated credentials and records belong to their owning unit
 - `state` opens a bucket it is handed, and `deployment`'s bootstrap creates it
 
 Bootstrap opens state in one acyclic order:
 1. Inputs: the state store's credential and the operator's or CI's age identity, from CI's repository secrets or the operator's keychain
 2. Bucket: opened with that credential
-3. Secrets: the self-hosted secret store's records, sealed to each operator and to CI, open by that identity, the root key among them
-4. State: sealed objects open by the root key
+3. Secrets: the self-hosted secret store's records, sealed to each operator and to CI, open by that identity
+4. State: sealed objects open by the same identity
 
 Journal per unit:
 - `manifest` is one versioned object holding lineage, serial, holder claims, the accepted chain of entries, and checkpoint, written under `If-Match`
@@ -329,15 +330,15 @@ Zirbana integrates each vendor's API itself in Rust, its client from the first s
 |  [01]   | Smithy                   | AWS                                     | `aws-sdk-cloudcontrol`, else a service SDK              |
 |  [02]   | S3 API                   | State bucket, R2, B2, SeaweedFS, RustFS | `aws-sdk-s3` per endpoint, `aws-sdk-iam` for SeaweedFS  |
 |  [03]   | Protobuf                 | Google Cloud                            | `google-cloud-*`, their pagination, operations, retries |
-|  [04]   | Discovery                | Compute Engine                          | `google-cloud-compute-v1`, lifecycle in Rust            |
+|  [04]   | Discovery                | Compute Engine, FCM, Gemini             | `google-cloud-compute-v1`, else generated               |
 |  [05]   | Kubernetes OpenAPI       | K3s, any cluster                        | `kube` over `k8s-openapi`                               |
-|  [06]   | Official Rust SDK        | Resend                                  | `resend-rs`, `rustls-tls`, defaults off                 |
+|  [06]   | Official Rust SDK        | Resend, Fastly                          | `resend-rs`, `rustls-tls`, defaults off, `fastly-api`   |
 |  [07]   | Swagger 2.0, ARM         | Azure                                   | Generated over the bundled spec, `azure_identity`       |
 |  [08]   | OpenAPI 3.x              | Listed below the table                  | Generated client package per vendor                     |
 |  [09]   | Per-page OpenAPI         | Doppler, Backblaze B2 native API        | Generated over the document assembled from its pages    |
 |  [10]   | No published description | Any vendor so found                     | Typed decode of each answer at the boundary             |
 
-OpenAPI 3.x vendors are DigitalOcean, Cloudflare, Hetzner, Tailscale, Neon, Vercel, Fly.io, GitHub, Incus, Stripe, and Aiven.
+OpenAPI 3.x vendors are DigitalOcean, Cloudflare, Bunny, Tailscale, Neon, Aiven, ClickHouse Cloud, GitHub, Grafana Cloud, Stripe, PagerDuty, OpenAI, and OpenRouter, and Incus's Swagger 2.0 generates the same way.
 
 HTTP:
 - `reqwest` is the one HTTP client of Zirbana's own calls, since Google's, Resend's, and the generated clients use it
@@ -366,13 +367,13 @@ Generated packages keep the `rust` target's own `src/` layout and take no `[lint
 ### [03.3]-[MATRIX]
 
 Capability matrix `crates/integrations/vendors/matrix.toml` scopes every vendor kind:
-- Rows are resource kinds, derived by walking the ten companies through every category and each member's forms
+- Rows are resource kinds, bootstrap inputs, and runtime calls of vendors' clients, derived by walking the ten companies through every category
 - `digitalocean.server` needs a Droplet, an SSH key, a firewall, a volume, and a reserved IP, and `aiven.cache()` an Aiven service
 - Each row states kind, vendor, requests and companies reaching it, operation IDs, lifecycle source, identity, and ownership mark
 - Each row states idempotency scope and retention, recoverable identifiers, and secret-return rule
 - Each row states recovery after an ambiguous create, and its case against the vendor
 - `xtask` decodes it with `serde` into typed rows for selection
-- `vendors` decodes the same file into rows keyed by `plan::ResourceKind`, refusing a row naming no vendor kind and a vendor kind with no row
+- `vendors` decodes the same file, keying provisioned rows by `plan::ResourceKind`, refusing a row naming no vendor kind and a vendor kind with no row
 - Docker, supervisor, share, and cluster kinds take no row
 - Kinds count as built once their case against the vendor passes, and an enum variant proves no coverage
 - Vendor-wide ratings form no row
@@ -484,7 +485,7 @@ Interface description:
 - Every defaulted shape of `document` derives `Serialize`, and no defaulted field skips its own default
 - `Role` is one typed enum in `document`, attached by `#[schemars(transform = ...)]` at its field or variant, written as `x-zirbana`
 - Roles are `Builder` on a variant and `Positional(n)` on each positional field
-- Other roles are `Identity`, `Kind`, `Keys`, `Key`, `Attach`, `Reference`, `EngineVersion`, and `Forms`
+- Other roles are `Identity`, `Kind`, `Keys`, `Key`, `Attach`, `Reference`, and `EngineVersion`
 - Tagged variants hold their `Builder` role, so decoding never reads a variant from a one-key object or a `const`
 - Links name their target type by `JsonSchema::schema_name()`, so no role holds a type name as text
 - Key links name the keyed map they draw from by a variant of one `KeySet` enum (`Needs`, `Settings`), so no role holds a field name as text
@@ -493,7 +494,6 @@ Interface description:
 - `module_path!()` in a variant's attribute names its enum's module, never the vendor's, and a serde tag is text
 - Validation checks cross-shape rules alone: duplicate positions, links with no target, key sets with no map, spellings languages collide on
 - One decode yields every language's spelling as overlay data, each writer reads that one description, and it is an `insta` snapshot
-- `Forms` roles name the forms supporting each option, reaching each generated builder's doc comment and each refusal at planning
 - Shapes with no builder of their own are exported by the first module
 - `codegen` reads a member's outputs from `document`'s `Property`, and the description holds no outputs
 - Vendor modules `zirbana/<vendor>` are a vendor object in TypeScript, a module the root re-exports in Python, and a static class in C#
@@ -659,7 +659,8 @@ Crates and modules:
 - Every binding uses the core's serialized interface alone
 - Core does its own I/O, as Temporal's does
 - Decisions form one machine with no I/O, clock, or runtime: events in, commands out, `now` always a value
-- Decision events are `Asked`, `Answered`, `Tick`, `Cancelled`, and `ShutdownAsked`, and commands `Lease`, `Renew`, `Complete`, `Fire`, and `Wait`
+- Decision events are `Tick`, `Asked`, `Completed` (a binding's completion), `Called` (a handler's call), `Answered`, and `ShutdownAsked`
+- Decision commands are `Lease`, `Renew`, `Settle` (a batch of `zirbana.settle`), `Fire`, `Journal`, `Answer`, and `Wait`
 - Each worker's task runs each command and feeds its answer back
 - Stores are modules of the core: `postgres` over the work schema behind a Cargo feature, and `memory` with none
 - `memory` holds the same deliveries, deadlines, and fences as `postgres`
@@ -681,7 +682,7 @@ Leases and stores:
 - Store-authoritative lease expiry covers running and buffered deliveries, and later context calls on a lost delivery fail
 - SQLSTATE decodes once into a typed code, `ZW001` to `ZW005` and the transient classes as variants
 - Migrations are SQLx `migrate!` scripts under one worker-owned installer on a direct connection, never through transaction-mode PgBouncer
-- Workers accept every schema version from their minimum to their own, revalidated after reconnect
+- Workers accept every schema at or past their minimum that serves their core, checked again at reconnect, so they run through an additive migration
 
 Binding contract is defined once, as serialized messages, each one JSON value:
 

@@ -93,14 +93,14 @@ export default backend('<name>', {
 
 Fields of `backend(name, {...})`:
 
-| [INDEX] | [FIELD]        | [VALUES]                          | [DEFAULT]   | [EFFECT]                                                          |
-| :-----: | :------------- | :-------------------------------- | :---------- | :---------------------------------------------------------------- |
-|  [01]   | `network`      | `tailscale.tailnet()`             | None        | Private network every machine and CI join                         |
-|  [02]   | `forms`        | Form values                       | Self-hosted | Form of each category and slot in every environment with machines |
-|  [03]   | `apps`         | App values                        | None        | Apps of the backend, each running in every environment            |
-|  [04]   | `environments` | Environment values                | None        | Environments beside `local`                                       |
-|  [05]   | `local`        | `{ docker, containers, daemons }` | Empty       | What runs on this computer                                        |
-|  [06]   | `displayName`  | Text                              | Zone's name | Name every recipient of its mail and holder of its passkeys sees  |
+| [INDEX] | [FIELD]        | [VALUES]                                 | [DEFAULT]   | [EFFECT]                                                     |
+| :-----: | :------------- | :--------------------------------------- | :---------- | :----------------------------------------------------------- |
+|  [01]   | `network`      | `tailscale.tailnet()`                    | None        | Private network every machine and CI join                    |
+|  [02]   | `forms`        | Form values                              | Self-hosted | Form of each category and slot in environments with machines |
+|  [03]   | `apps`         | App values                               | None        | Apps of the backend, each running in every environment       |
+|  [04]   | `environments` | Environment values                       | None        | Environments beside `local`                                  |
+|  [05]   | `local`        | `{ docker, containers, daemons, pools }` | Empty       | What runs on this computer                                   |
+|  [06]   | `displayName`  | Text                                     | Zone's name | Name each recipient of its mail and passkey holder sees      |
 
 Names:
 - Names a writer chooses open with a lowercase letter, then lowercase letters, digits, and inner hyphens, never doubled, 63 characters at most
@@ -114,20 +114,24 @@ Machines:
 - `digitalocean.server({ size, region })` takes a required plan and an optional region, each a known name or any text
 - Machine vendor modules are the machine vendors of the capability matrix, `digitalocean`, `aws`, `azure`, `google`, and `incus`, each `zirbana/<vendor>` with one builder `server`
 - GPU machines are a GPU size of their vendor, each size's GPU count and model data of its module
-- Machines a project owns take `ssh({ host, user })` in that place, as does a machine of a vendor with no module
+- Machines a project owns take `ssh({ host, user, country })` in that place, as does a machine of a vendor with no module
 - `host` of `ssh` is an IP address or a host name, and `user` defaults to `root` and holds passwordless sudo
+- `country` of `ssh` is the ISO 3166-1 alpha-2 code of where the machine sits, its location, and an owned machine with none holds no location
 
 Forms and slots:
 - `network` names the tailnet its credential owns, and a backend with machines states it with its first machine
 - `forms` lists one form per category or slot:
-  - `cloudflare.r2()` for object storage
+  - `cloudflare.r2()`, `aws.s3()`, `google.storage()`, or `azure.blob()` for object storage
   - `doppler.project()` for the secret store
-  - `neon.postgres()` for relational databases
-  - `aiven.cache()` for the cache
+  - `neon.postgres()` or `google.postgres()` for relational databases
+  - `aiven.cache()` for the cache, and `azure.redis()` for kept key-value
   - `resend.mail()` for delivering mail
+  - `telnyx.sms()` for sending texts
+  - `mender.hosted()` for over-the-air updates
   - `grafana.cloud()` for telemetry
 - Edge forms in `forms` are `cloudflare.tunnel()`, and `bunny.cdn()` or `fastly.cdn()` in front of self-hosted hosts
 - Categories take their form from the environment's `forms`, else the backend's, else their member's self-hosted form
+- Request builders passed uncalled in an environment's `forms` (`bucket`) state their category self-hosted there, over a hosted form of the backend's
 - Naming a vendor elsewhere in a definition chooses no form
 - Backends with machines state their object storage form with the first machine, and it holds stored state and each environment's first backup
 - Repository is the one the definition sits in, read from its Git remote, the registry is derived, and DNS zones are each environment's `zone`
@@ -140,8 +144,8 @@ Secrets and people:
 - Stored state in a bucket is sealed to each operator's recipient and to CI's, and no root key exists apart from them
 - Each operator's identity is made at that person's first command and kept in the OS keychain, and CI's sits in repository secret `ZIRBANA_AGE_KEY`
 - State vendor's credential sits outside the secret store, in the invoking environment or a repository secret, since store records sit in its bucket
-- `doppler.project()` in `forms` names the Doppler project named for the backend, which a person made before a first apply, one config per environment
-- Engine reads that project and never creates it, and Doppler refuses an unknown project at planning
+- `doppler.project()` in `forms` names the Doppler project named for the backend, one config per environment, which the first apply makes where absent
+- `DOPPLER_TOKEN` opens that store, so it sits outside it, beside the state vendor's credential
 - Vendor credentials sit under the one variable each vendor's own client or CLI reads, and no field repeats one:
 
 | [INDEX] | [VENDOR]     | [VARIABLES]                                   |
@@ -179,28 +183,29 @@ environment('staging', {
 });
 ```
 
-| [INDEX] | [FIELD]      | [VALUES]                        | [DEFAULT]           | [EFFECT]                                                     |
-| :-----: | :----------- | :------------------------------ | :------------------ | :----------------------------------------------------------- |
-|  [01]   | `zone`       | `cloudflare.zone(name)`         | None                | Zone its routes, directory, and mail answer under            |
-|  [02]   | `label`      | Name                            | None                | Prefix of each of its names, to share a zone with another    |
-|  [03]   | `each`       | `'pull-request'`                | No copies           | Copy of this environment per open pull request               |
-|  [04]   | `machines`   | Machine values                  | None                | Capacity this environment places things on                   |
-|  [05]   | `scheduling` | `'machine'`, `'cluster'`        | `'machine'`         | Docker per machine, or one K3s cluster across them           |
-|  [06]   | `residency`  | ISO 3166-1 alpha-2 code, `'eu'` | No guarantee        | Jurisdiction every byte this environment stores stays inside |
-|  [07]   | `forms`      | Form values                     | Backend's           | Form of a category here, where it differs from the backend's |
-|  [08]   | `members`    | Member values (`rustfs()`)      | Catalog defaults    | Member serving a category in place of its default            |
-|  [09]   | `backup`     | B2 or R2 bucket value           | State vendor's      | Bucket every stateful part of this environment backs up into |
-|  [10]   | `instances`  | `instance(part, name, {...})`   | Derived             | Tuned or second instance                                     |
-|  [11]   | `apps`       | App values, at least one        | Every app           | Apps of the backend that run here                            |
-|  [12]   | `place`      | `place(thing, {...})` rows      | Derived, recorded   | Where a thing runs, and how many copies                      |
-|  [13]   | `routes`     | `route(target, {...})` rows     | Derived             | Hosts and paths reaching a process, container, or directory  |
-|  [14]   | `settings`   | `set(app, {...})` rows          | Each app's own      | Values of an app's settings here                             |
-|  [15]   | `containers` | Container values                | None                | Containers of this environment                               |
-|  [16]   | `daemons`    | Daemon values                   | None                | Programs a host's supervisor runs here                       |
-|  [17]   | `oncall`     | `pagerduty.service(...)` values | Repository's issues | Destinations of `page` alerts, beside one issue per group    |
-|  [18]   | `access`     | `grant(team, role)` rows        | Repository's people | People who act on this environment                           |
-|  [19]   | `window`     | `{ weekdays, start, end }`      | Derived, recorded   | Hours in UTC when steps that pause writes run                |
-|  [20]   | `status`     | `{ subdomain }`                 | No status page      | Public page of each route's state and open issues            |
+| [INDEX] | [FIELD]      | [VALUES]                           | [DEFAULT]           | [EFFECT]                                                     |
+| :-----: | :----------- | :--------------------------------- | :------------------ | :----------------------------------------------------------- |
+|  [01]   | `zone`       | `cloudflare.zone(name)`            | None                | Zone its routes, directory, and mail answer under            |
+|  [02]   | `label`      | Name                               | None                | Prefix of each of its names, to share a zone with another    |
+|  [03]   | `each`       | `'pull-request'`                   | No copies           | Copy of this environment per open pull request               |
+|  [04]   | `machines`   | Machine values                     | None                | Capacity this environment places things on                   |
+|  [05]   | `scheduling` | `'machine'`, `'cluster'`           | `'machine'`         | Docker per machine, or one K3s cluster across them           |
+|  [06]   | `residency`  | ISO 3166-1 alpha-2 code, `'eu'`    | No guarantee        | Jurisdiction every byte this environment stores stays inside |
+|  [07]   | `forms`      | Form values                        | Backend's           | Form of a category here, where it differs from the backend's |
+|  [08]   | `members`    | Member values (`rustfs()`)         | Catalog defaults    | Member serving a category in place of its default            |
+|  [09]   | `backup`     | Object storage form and its bucket | State vendor's      | Bucket every stateful part here backs up into                |
+|  [10]   | `instances`  | `instance(part, name, {...})`      | Derived             | Tuned or second instance                                     |
+|  [11]   | `apps`       | App values, at least one           | Every app           | Apps of the backend that run here                            |
+|  [12]   | `place`      | `place(thing, {...})` rows         | Derived, recorded   | Where a thing runs, and how many copies                      |
+|  [13]   | `routes`     | `route(target, {...})` rows        | Derived             | Hosts and paths reaching a process, container, or directory  |
+|  [14]   | `settings`   | `set(app, {...})` rows             | Each app's own      | Values of an app's settings here                             |
+|  [15]   | `containers` | Container values                   | None                | Containers of this environment                               |
+|  [16]   | `daemons`    | Daemon values                      | None                | Programs a host's supervisor runs here                       |
+|  [17]   | `oncall`     | `pagerduty.service(...)` values    | Repository's issues | Destinations of `page` alerts, beside one issue per group    |
+|  [18]   | `access`     | `grant(team, role)` rows           | Repository's people | People who act on this environment                           |
+|  [19]   | `window`     | `{ weekdays, start, end }`         | Derived, recorded   | Hours in UTC when steps that pause writes run                |
+|  [20]   | `status`     | `{ subdomain }`                    | No status page      | Public page of each route's state and open issues            |
+|  [21]   | `pools`      | `pool(part or image, {...})` rows  | None                | Sandboxes kept paused and ready for `sandbox` to take        |
 
 Instances:
 - Instances are derived: a first PostgreSQL request in an environment makes one shared server there, `main`, and no row states it
@@ -214,8 +219,6 @@ Instances:
 - Major upgrades with no tried restore of the newest full backup or the one before it are refused
 - `serves: [...]` of a second instance of one member takes apps and named requests, and a second instance with none is refused
 - `serves` naming a queue is refused, since a queue sits in its receiver's database, and one share taken by more than one `serves` is refused
-- `move` states a move's method in place of the derived one: `'physical'`, `'logical'`, `'copy'`, or `'import'`
-- `move` of a bucket instance is refused, since object storage moves by one method
 - Directory values sit on `instance(identity, '<name>', { logins, organizations, of })`, `logins` defaulting to `passkey` and `password`
 - Telemetry is held by every environment with no row, and `place(telemetry, { on: <machine> })` places its instance
 
@@ -228,14 +231,19 @@ Machines and scheduling:
 - Under `'cluster'` servers are derived from the location holding most machines: 3 of its machines where it holds at least 3, else 1
 
 Backup:
-- Every environment holding a stateful part backs up with no row, into `<backend>-<environment>-backup` at the vendor `backup` names, else at the state vendor
-- Targets sit in their environment's machines' location, versioned under a governance lock where their vendor holds one, and R2 holds none
+- Every environment holding a stateful part backs up with no row, into `<backend>-<environment>-backup` of the state vendor's object storage, in its account
+- `backup` takes any object storage form with its bucket by position, `aws.s3('<bucket>')` to `cloudflare.r2('<bucket>')`, or `bucket` passed uncalled for the self-hosted store
+- Derived names another account holds where names are global (S3, Cloud Storage, B2) are refused by name at apply, and a stated bucket replaces one
+- Targets sit in their machines' location, each held by its vendor's own lock: versions under an object lock, or a prefix lock on Cloud Storage and R2
+- `plan` prints each target's protection as its vendor gives it
 - `horizon` of the vendor value raises the kept history from 7 days, and a restore outside it is refused naming the oldest instant held
 - Backblaze B2 serves `backup` alone, and a backend named `b2` or starting `b2-` is refused where B2 holds any of its buckets
 
 Residency and cells:
-- `residency` binds every store, backup bucket, hosted form, mail region, and tried restore of its environment to its jurisdiction
-- Machines outside it are refused naming the machine, its region, and its country, and a form whose vendor guarantees none there is refused by name
+- `residency` binds each store, backup bucket, hosted form, mail region, and tried restore of its environment, copies included, to its jurisdiction
+- Stored state holds plans, journals, records, and sealed credentials, no consumer data, so one state bucket per backend sits outside every residency
+- Machines outside it, an owned machine stating no `country` among them, are refused naming the machine, its region, and its country
+- Forms whose vendor guarantees none there are refused by name
 - Environments with no `residency` state no guarantee, and `plan` prints each store's location
 - One environment over machines in many locations spreads replicas over locations first, and adding a location is one machine row
 - Cells are environments of their own sharing the backend's apps and one zone through `label`, each with its own stores, releases, and `residency`
@@ -323,30 +331,33 @@ Sources:
 
 Requests under `needs`, each under a key app code reads it by:
 
-| [INDEX] | [REQUEST]                              | [OPTIONS]                      | [GIVES]                                                |
-| :-----: | :------------------------------------- | :----------------------------- | :----------------------------------------------------- |
-|  [01]   | `postgres({...})`                      | `extensions`, `structure`      | Database of its own on its environment's PostgreSQL    |
-|  [02]   | `clickhouse({...})`                    | `structure`, `streams`         | Database of its own on its environment's ClickHouse    |
-|  [03]   | `bucket({...})`, `bucket(name, {...})` | `public`, `expire`, `lock`     | Bucket with a key of its own, private or the backend's |
-|  [04]   | `cache()`                              | None                           | Key prefix on a server every app's cache shares        |
-|  [05]   | `kv()`                                 | None                           | Key-value server of its own, never evicted             |
-|  [06]   | `stream({...})`                        | `retention`, 7 days by default | Log read from kept positions                           |
-|  [07]   | `queue()`, `queue(name, {...})`        | `retention`, `database`        | Queue, private or the backend's                        |
-|  [08]   | `receive(queue, {...})`                | `database`                     | Named queue this app receives                          |
-|  [09]   | `identity({...})`                      | `callback`, `native`, `events` | Roles at the environment's directory                   |
-|  [10]   | `authorization(name, {...})`           | `model`                        | OpenFGA store, shared by its name                      |
-|  [11]   | `devices()`                            | None                           | Enrolling service of the environment's device CA       |
-|  [12]   | `audit()`                              | None                           | Send link into the environment's audit log             |
-|  [13]   | `mail({ from, events })`               | `from`, `events`               | Private queue the relay submits mail from              |
-|  [14]   | `webhooks({ events })`                 | `events`                       | Private queue the relay delivers to customers from     |
-|  [15]   | `push({ apple, google, events })`      | `apple`, `google`, `events`    | Private queue the relay pushes from                    |
-|  [16]   | `webhook({ scheme, ca })`              | `scheme`, `ca`                 | Partner's signed webhooks, verified by the relay       |
-|  [17]   | `<vendor>.events([...], {...})`        | `connect`                      | Queue of that vendor's events, as `stripe.events`      |
-|  [18]   | `keys({ limit })`                      | `limit`                        | API keys this app issues to its customers              |
-|  [19]   | `models([...])`                        | `fallback`, `budget`           | Key of its own at the inference gateway                |
-|  [20]   | `mqtt()`                               | None                           | Backend client of the environment's MQTT broker        |
-|  [21]   | `flags()`                              | None                           | Feature flags served over OFREP, set by `set` rows     |
-|  [22]   | Process reference                      | None                           | `HOST` and `PORT` of another app's process             |
+| [INDEX] | [REQUEST]                              | [OPTIONS]                             | [GIVES]                                                |
+| :-----: | :------------------------------------- | :------------------------------------ | :----------------------------------------------------- |
+|  [01]   | `postgres({...})`                      | `extensions`, `structure`             | Database of its own on its environment's PostgreSQL    |
+|  [02]   | `clickhouse({...})`                    | `structure`, `streams`                | Database of its own on its environment's ClickHouse    |
+|  [03]   | `bucket({...})`, `bucket(name, {...})` | `public`, `expire`, `lock`, `streams` | Bucket with a key of its own, private or the backend's |
+|  [04]   | `cache()`                              | None                                  | Key prefix on a server every app's cache shares        |
+|  [05]   | `kv()`                                 | None                                  | Key-value server of its own, never evicted             |
+|  [06]   | `stream({...})`                        | `retention`, `changes`                | Log read from kept positions                           |
+|  [07]   | `queue()`, `queue(name, {...})`        | `retention`, `database`               | Queue, private or the backend's                        |
+|  [08]   | `receive(queue, {...})`                | `database`                            | Named queue this app receives                          |
+|  [09]   | `identity({...})`                      | `callback`, `native`, `events`        | Roles at the environment's directory                   |
+|  [10]   | `authorization(name, {...})`           | `model`                               | OpenFGA store, shared by its name                      |
+|  [11]   | `devices()`                            | None                                  | Enrolling service of the environment's device CA       |
+|  [12]   | `audit()`                              | None                                  | Send link into the environment's audit log             |
+|  [13]   | `mail({ from, events })`               | `from`, `events`                      | Private queue the relay submits mail from              |
+|  [14]   | `webhooks({ events })`                 | `events`                              | Private queue the relay delivers to customers from     |
+|  [15]   | `push({ apple, google, events })`      | `apple`, `google`, `events`           | Private queue the relay pushes from                    |
+|  [16]   | `webhook({ scheme, ca })`              | `scheme`, `ca`                        | Partner's signed webhooks, verified by the relay       |
+|  [17]   | `<vendor>.events([...], {...})`        | `connect`                             | Queue of that vendor's events, as `stripe.events`      |
+|  [18]   | `keys({ limit, meter })`               | `limit`, `meter`                      | API keys this app issues to its customers              |
+|  [19]   | `inference([...])`                     | `fallback`, `budget`                  | Key of its own at the inference gateway                |
+|  [20]   | `mqtt()`                               | None                                  | Backend client of the environment's MQTT broker        |
+|  [21]   | `updates({...})`                       | `deployments`                         | Update service of the environment's Mender server      |
+|  [22]   | `sms({ events })`                      | `events`                              | Private queue the relay sends texts from               |
+|  [23]   | `flags({...})`                         | Each flag and its default             | Feature flags served over OFREP, set by `set` rows     |
+|  [24]   | `sqlite()`                             | None                                  | Database file on a volume of its own                   |
+|  [25]   | Process or container reference         | None                                  | `HOST`, `PORT`, and `URL` of another app's process     |
 
 Sharing:
 - Unnamed requests are private to their app, with id `<app>.<key>` (`portfolio.db`)
@@ -386,24 +397,30 @@ Databases:
 - Past its share a session on `URL` is refused, and a client on `POOL_URL` waits its turn
 - Apps needing more than their share take an instance of their own, a second instance whose `serves` names them
 - `extensions: ['pg_textsearch']` gives BM25 search indexes and `['vector']` HNSW and IVFFlat indexes, each inside its request's database
-- `neon.postgres()` refuses `pg_textsearch` by name, naming the vendors that run it
+- Instances holding an option their hosted form's vendor lacks, `pg_textsearch` under `neon.postgres()`, stay self-hosted, and `plan` prints why
 - DuckDB over DuckLake takes a `postgres()` request for its catalog and a `bucket()` request for its data, and adds no request
-- SQLite takes a volume of its app and no share, its file opened by the app's own process, so its app runs one replica
+- `sqlite()` holds a volume of its own and no share, its file at `PATH` opened by the app's own processes, which all run on the volume's machine
 
 Analytical databases:
 - `streams` of `clickhouse()` lists stream requests of its own app, each moved into its database by the mover with no handler
 - Moved streams land in the table named by their key
 - Tables its `structure` lacks are derived: `position`, `at`, and `payload` as JSON, ordered by `at`
 - Tables its `structure` states replace the derived one, their columns, engine, and sorting key the app's
-- Stated tables take `position UInt64`, `at DateTime64(6, 'UTC')`, and `payload`, each `EPHEMERAL` where it is not kept
+- Stated tables take `position UInt64`, always stored, and `at DateTime64(6, 'UTC')` and `payload`, each `EPHEMERAL` where it is not kept
+- `position` is the key that stores each entry once, so a stated table holding it `EPHEMERAL` or lacking it is refused
 - Derived tables replaced by a stated one are a move the plan shows, copying each row once
 - Entries a table refuses are kept dead in the stream, and every other entry is stored once
 - Time series are tables its `structure` states, ordered by series and time and expired by `TTL`, fed by its own inserts or a moved stream
+- `streams` of `bucket()` lists stream requests of its own app, each window written into the bucket as one JSON Lines file by the mover
 
 Buckets:
 - `bucket` options are set with the engine's admin rights, and an app's key changes none of them
 - `public: true` lets anyone read each object at `PUBLIC_URL` with its key appended, listing and writing staying signed
-- `PUBLIC_URL` is `https://<bucket>.<zone>`, the bucket's name or `<app>-<key>`, and a public bucket in an environment with no zone is refused
+- `PUBLIC_URL` is `https://<bucket>.<zone>`, the bucket's name or `<app>-<key>`, and a public bucket in a named environment with no zone is refused
+- Under `local` a public bucket's `PUBLIC_URL` is `<ENDPOINT>/<bucket>`, which its member answers to an anonymous read
+- `public: 'signed'` serves an object at `PUBLIC_URL` only to a URL the gateway signed for its app, for a key or a key prefix and up to 7 days
+- Apps sign through `SIGN_URL` with `SIGN_TOKEN`, so no app holds a signing key
+- `PUBLIC_URL` is held where a bucket states `public`, and `SIGN_URL` and `SIGN_TOKEN` where it states `'signed'`
 - `expire` is a time in whole days after which each object is deleted
 - `lock: true` lets no app key delete, hide, or replace what a key shows, from its first write until `expire` removes it
 - Second writes of a locked key and an app's deletes are refused on every form, and a write of a new key passes
@@ -414,7 +431,8 @@ Buckets:
 
 Streams, key-value, identity, mail, and flags:
 - Streams are logs, each in a database of its own on its environment's PostgreSQL instance
-- `retention` of a stream states how long an entry is kept, and a worker that falls further behind loses what it did not read
+- `stream({ changes: <postgres request> })` holds the committed row changes of that request's database, a snapshot of its rows first
+- `retention` of a stream states how long an entry is kept, 7 days by default, and a worker that falls further behind loses what it did not read
 - `kv()` keeps data that is never evicted, sessions and locks among it, where a `cache()` key can be evicted at any time
 - Writes past a `kv()` server's limit, 75 percent of the memory its placement gives it, are refused, and no kept key is evicted
 - `identity()` makes an app a resource server, a project whose tokens it checks
@@ -429,7 +447,9 @@ Streams, key-value, identity, mail, and flags:
 - Mail names its sender by the backend's `displayName`, else its environment's zone, else under `local` the backend's name
 - Messages name their own sender by `fromName` in place of that name, and where replies go by `replyTo`, From where a message lists none
 - No request and no environment states a sender's name or a reply address
-- `flags()` takes its values from `set` rows of the environment, and an app reads each flag through its language's OpenFeature provider
+- `flags({ <flag>: <default> })` declares each flag with a default of its OpenFeature type: boolean, string, number, or object
+- `set(app, { <key>: { <flag>: <value> } })` overrides flags of that `flags` key in one environment, each value of its default's type
+- Apps read each flag through their language's OpenFeature provider at the request's `URL`
 - `identity({ events })` lists directory events its app receives as queue `<key>.events`: `user.created`, `user.changed`, `user.deactivated`
 - Directory events also hold `user.reactivated`, `user.removed`, `organization.created`, `organization.removed`, and `grant.changed`
 - Apps naming another app's process, where both hold `identity`, receive under that key the target's `AUDIENCE` and a machine user's client
@@ -450,16 +470,21 @@ Integrations:
 - `stripe.events([...], { connect })` and `resend.events([...])` subscribe their vendor's own event types at `hooks.<zone>/<vendor>`
 - `webhook({ scheme, ca })` receives a partner's webhooks signed by the shape `scheme` names, at `hooks-<key>.<zone>` where it states `ca`
 - Environments on a vendor account and mode another environment owns are refused at planning, naming the owner
+- `sms({ events })` sends each `{ to, text }` from its environment's number, `to` in E.164, and its events are `delivered`, `failed`, and `received`
+- `sms()` is valid everywhere and captured by default, and an environment with machines and no `each` states `telnyx.sms()` in `forms`
 
 Gateways:
 - `keys({ limit })` makes its app the issuer of API keys `zk_...` for its customers, created, limited, and revoked through the gateway's API
 - `keys: true` on a process gates every route to it, the app reading `Zirbana-Key-Owner` and `Zirbana-Key-Id` and never a key
 - Absent, revoked, or unknown keys are answered 401, and a key past its `limit` of `{ requests, per }` 429, with no call reaching the app
 - Usage is counted per key and minute into the app's `<key>.events` queue, so metered billing reads it in the app's own transaction
-- `models([...])` lists vendor models (`anthropic.model('<id>')`, `openai.model`, `openrouter.model`, `google.model`) and serving instances
+- `meter: stripe.meter('<event name>')` also sends that usage to a Stripe meter, each key's `owner` then being its Stripe customer's `cus_` id
+- `inference([...])` lists vendor models (`anthropic.model('<id>')`, `openai.model`, `openrouter.model`, `google.model`) and serving instances
 - App code calls each provider through its own SDK at `<URL>/<vendor>`, and no app holds a provider's credential
 - `fallback` lists models of one API, ordered by provider health, and `budget` is a spend per day past which a call is answered 429
 - `mqtt()` reads devices' topics through MQTT 5 shared subscriptions, and devices reach the broker at `mqtt.<zone>` on 8883 by certificate
+- `updates({ deployments })` makes its app the update service, preauthorizing devices it enrolls, and devices reach Mender at `updates.<zone>`
+- `deployments` lists `deployment(file(path), { group })` values, each a signed artifact rolled out to one static group of devices
 
 Processes:
 
@@ -479,15 +504,17 @@ Processes:
 - Tasks take `ZIRBANA_RELEASE` and `ZIRBANA_ATTEMPT`, run at least once, and reverse nothing at a rollback
 - Processes restart whenever they exit under every scheduling, so their `keep` holds `ready` and `stop` alone
 - Processes with no `port` receive the same connection values and no route
+- Each process holding a `port` receives `PORT`, as Heroku, Cloud Run, and Aspire set it: its declared port, or under `local` one drawn for it
 - Numbers as `port` are HTTP listeners, and `{ tcp: <port> }` a listener of another protocol over TCP, as an MQTT broker's
 - Leaving `processes` out declares one `web` process with no port, which no place row or route can name
-- Process references are `<app>.processes.<name>` in TypeScript and `<app>["processes"]["<name>"]` in Python
+- Process references are `<app>.processes.<name>` in TypeScript and `<app>["processes"]["<name>"]` in Python, or the process row value itself
+- Apps naming each other's process declare those rows before both apps, since each row is its own reference
 - Apps name no machine, vendor, port of a part, or credential
 
 Alerts:
 - `alerts` of an app is a record of `alert(when, { by, severity })` values, beside the rules the engine derives
 - `when` is one condition or a list that all hold, each `count`, `ratio`, `percentile`, `current`, or `absent` over an OpenTelemetry instrument
-- Conditions take `where`, `over`, `for`, and `above` or `below`, `severity` is `'issue'` by default or `'page'`, and a `page` alert reaches `oncall`
+- Conditions take `where`, `over`, `for`, `of` of a `ratio`, `quantile` of a `percentile`, and `above` or `below`, `severity` is `'issue'` by default or `'page'`, and a `page` alert reaches `oncall`
 - `objective(instrument, { good, target, window })` states a share of `good` events, `window` 30 days by default, rendered as burn-rate rules
 - Each routed process holds an availability objective with no row, its answers below 500 at 99.9 percent, which a stated one replaces
 
@@ -547,8 +574,15 @@ Fields of `container(name, {...})`:
 |  [03]   | `env`      | Map of variable to text                                        | None                                 |
 |  [04]   | `port`     | Port, or `{ tcp: <port> }`, a route and a portless probe reach | None                                 |
 |  [05]   | `keep`     | Keep value                                                     | Start at boot, restart always        |
-|  [06]   | `lifetime` | `ephemeral()`, `expiring(time, { renew })`, `stable()`         | `stable()`                           |
+|  [06]   | `lifetime` | `ephemeral()`, `expiring(time, { renew, end })`, `stable()`    | `stable()`                           |
 |  [07]   | `logs`     | `{ maxSize, maxFiles }`                                        | 50 MB and 5 files, rotated by Docker |
+|  [08]   | `volume`   | Path in the container                                          | None, so nothing is kept             |
+
+Volumes:
+- `volume` mounts a kept volume at that path, named for its container, as a part's volume is, in a project folder of its machine's store filesystem
+- Containers holding a `volume` are composed parts, and a `needs` key holding one gives an app its `HOST` and `PORT`, as a process reference does
+- Its volume backs up daily, restores, and moves with its container, a one-holder volume moving stop first
+- Its volume outlives a removed row until `zirbana delete`, and an ephemeral or expiring container's volume ends with it
 
 Images:
 - Image references hold an optional registry host, a repository, an optional `:<tag>`, and an optional `@<algorithm>:<digest>`, and other text is refused at check
@@ -577,7 +611,10 @@ Fields of `keep`, one value for a daemon, a container, and an app process's `rea
 |  [02]   | `restart`  | `'never'`, `'on-failure'`, `'always'`                           | `'always'` for a container, `'on-failure'` for a daemon |
 |  [03]   | `attempts` | Count, or `'unlimited'`                                         | `'unlimited'`                                           |
 |  [04]   | `ready`    | `{ http }`, `{ tcp }`, `{ exec }`, or `'notify'`, with `within` | Ready once started, a probe waiting 60 s                |
-|  [05]   | `stop`     | `{ signal, within }`                                            | `TERM` or the image's own, and 10 s                     |
+|  [05]   | `stop`     | `{ signal, drain, within }`                                     | `TERM` or the image's own, drain derived, and 10 s      |
+
+- `stop.drain` is how long open requests and streams of a routed instance run on after every proxy drops it, before its `signal`
+- Unstated `drain` is the longest `timeout` of the HTTP routes reaching it, else 30 s, and a thing no route reaches drains nothing
 
 Daemons:
 - Daemons are programs a host's own supervisor runs directly: launchd on a Mac, systemd on Linux
@@ -599,6 +636,7 @@ Lifetimes:
 - `lifetime` states when a container stops existing: `ephemeral()` at its stop or session's end
 - `expiring(time)` ends a container once its time passes, and `stable()` when a person removes it
 - `renew: 'activity'` renews a deadline on an act through the engine or on traffic the container receives
+- `end: 'pause'` of a sandbox keeps its memory and files at its deadline, and `connect` or `exec` wakes it, where `'remove'`, the default, removes it
 - Ephemeral lifetimes with a `keep.restart` other than `'never'` are refused
 - Under `'cluster'` an ephemeral or expiring container is a Pod with no controller, which housekeeping on each node removes at its end
 
@@ -652,10 +690,11 @@ Placement:
 - Each stateful instance keeps its data under a limit of its own on its machine, so a full store refuses its own writes and no other's
 - Recorded placements stay, so a later machine or engine release moves nothing running
 - Changed machines or forms of a stateful instance are a move the plan derives and shows, copied after the merge, cut over in its environment's `window`
-- Moves whose method loses records the source holds are refused naming each kind, and run only where `move: 'import'` states that loss
+- Moves take the method their pair derives, and a move whose every method loses a record the source holds is refused, naming each kind
 - Retired sources keep their volume and backups until `zirbana delete`
 - Every machine runs a reverse proxy over every replica of each process, so a routed process runs on more than one machine
 - Parts and processes on separate machines of one environment reach each other over the backend's tailnet
+- Containers of an environment with machines reach the internet from 2 fixed addresses per location, which `plan` prints, with no row
 
 Routes:
 - `route(target, { subdomain, path, timeout, zone, ca, limit, responseCache })` takes a process, a container, or `identity` passed uncalled, never a host name as text
@@ -701,7 +740,7 @@ environment('production', {
 ```
 
 - Apps declare each setting they read: `setting(default)` for text with its default, and `secret()` for a value never written in code
-- `set(app, {...})` overrides plain settings in one environment, one row per app, and a key the app lacks or a secret key is refused
+- `set(app, {...})` overrides plain settings and declared flags in one environment, one row per app, and a key the app lacks or a secret key is refused
 - Secret values sit in the secret store, and under `local` in the invoking shell's `ZIRBANA_<SETTING>`
 - Plans refuse a missing secret by name, naming its first reader
 - Settings and `needs` keys share one namespace of variables, and names yielding one variable fail at check
@@ -712,36 +751,39 @@ environment('production', {
 
 Acts take a name and nothing else, and addresses, keys, and users come from state:
 
-| [INDEX] | [COMMAND]                                  | [DOES]                                                                                  |
-| :-----: | :----------------------------------------- | :-------------------------------------------------------------------------------------- |
-|  [01]   | `zirbana plan [environment]`               | Prints what applying would change, and changes nothing                                  |
-|  [02]   | `zirbana apply [environment]`              | Makes reality match the definition, printing its plan first                             |
-|  [03]   | `zirbana up`                               | Starts the parts this directory's apps need and holds them until `INT` or `TERM`        |
-|  [04]   | `zirbana exec <app> -- <command>`          | Runs a command on this computer with an app's values and settings set                   |
-|  [05]   | `zirbana emit`                             | Prints the document the definition produces                                             |
-|  [06]   | `zirbana generate`                         | Writes the workflow file and its lockfile                                               |
-|  [07]   | `zirbana connect <name>`                   | Opens a shell on a machine, a client on a part, or dashboards under `connect telemetry` |
-|  [08]   | `zirbana logs <name>`                      | Reads logs of a machine, part, app, or daemon                                           |
-|  [09]   | `zirbana sandbox <part or image>`          | Makes a container outside every environment                                             |
-|  [10]   | `zirbana unlock <unit>`                    | Takes a lapsed lock over by the takeover rule, printing the holder replaced             |
-|  [11]   | `zirbana delete <instance>`                | Deletes a retired instance, only after its target's first tried restore                 |
-|  [12]   | `zirbana rollback <environment>`           | Applies a kept release of that environment, the previous one unless `--to` names one    |
-|  [13]   | `zirbana restore <environment> <instance>` | Restores an instance, or one database as `<app>.<key>`, to the time `--to` names        |
-|  [14]   | `zirbana ci <job>`                         | Runs a job of the generated workflow                                                    |
-|  [15]   | `zirbana session attach`                   | Holds a test process's place on the session process `session serve` runs                |
-|  [16]   | `zirbana housekeeping`                     | Runs housekeeping of this computer once, of its system scope under `--system`           |
+| [INDEX] | [COMMAND]                                   | [DOES]                                                                                  |
+| :-----: | :------------------------------------------ | :-------------------------------------------------------------------------------------- |
+|  [01]   | `zirbana plan [environment]`                | Prints what applying would change, and changes nothing                                  |
+|  [02]   | `zirbana apply [environment]`               | Makes reality match the definition, printing its plan first                             |
+|  [03]   | `zirbana up`                                | Starts the parts this directory's apps need and holds them until `INT` or `TERM`        |
+|  [04]   | `zirbana exec <app> -- <command>`           | Runs a command on this computer with an app's values and settings set                   |
+|  [05]   | `zirbana emit`                              | Prints the document the definition produces                                             |
+|  [06]   | `zirbana generate`                          | Writes the workflow file and its lockfile                                               |
+|  [07]   | `zirbana connect <name>`                    | Opens a shell on a machine, a client on a part, or dashboards under `connect telemetry` |
+|  [08]   | `zirbana logs <name>`                       | Reads logs of a machine, part, app, or daemon                                           |
+|  [09]   | `zirbana sandbox <part or image>`           | Makes a container outside every environment                                             |
+|  [10]   | `zirbana unlock <unit>`                     | Takes a lapsed lock over by the takeover rule, printing the holder replaced             |
+|  [11]   | `zirbana delete <instance>`                 | Deletes a retired instance, only after its target's first tried restore                 |
+|  [12]   | `zirbana rollback <environment>`            | Applies a kept release of that environment, the previous one unless `--to` names one    |
+|  [13]   | `zirbana restore <environment> <instance>`  | Restores an instance, or one database as `<app>.<key>`, to the time `--to` names        |
+|  [14]   | `zirbana adopt <environment> <kind>:<name>` | Takes in an object another backend's mark holds, at the address its refusal named       |
+|  [15]   | `zirbana rotate <environment> [name]`       | Rotates every generated credential of that environment, or the one its name names       |
+|  [16]   | `zirbana mcp`                               | Serves every act as a tool of a stateless MCP server over its standard streams          |
+|  [17]   | `zirbana ci <job>`                          | Runs a job of the generated workflow                                                    |
+|  [18]   | `zirbana session attach`                    | Holds a test process's place on the session process `session serve` runs                |
+|  [19]   | `zirbana housekeeping`                      | Runs housekeeping of this computer once, of its system scope under `--system`           |
 
 Options:
 - `plan` and `apply` take `local` where no environment is named, and `plan --json` prints its plan as JSON for a program
-- Each change runs under its endpoint's own bound, a Docker endpoint's processors and a vendor account's stated rate apart from it
-- `apply --parallel <n>` lowers each endpoint's concurrency to `n`, `plan` reads under the same bound, and a bound of 0 is refused
+- Each change runs under its endpoint's concurrency limit, a Docker endpoint's processors, and each vendor call under each quota scope's rate limit
+- `apply --parallel <n>` lowers each endpoint's concurrency limit to `n` and no rate limit, `plan` reads under the same limit, and 0 is refused
 - `rollback` builds nothing, runs no task, reverses no structure, and pins that environment's apps at the target until a merge changes one
 - `restore --to` takes a time, `latest`, or a release, and restores one database through a side instance, keeping the old as `<name>_before_<time>`
 - `unlock` takes a lapsed lock with no apply after, printing each request left `Pending`, since a stopped run's lock lapses 15 s after its last renewal
 - Every command logs warnings to standard error, `-v` adds information, `-vv` debugging, `-q` silences it
 - `ZIRBANA_LOG` holds filter directives that replace that level
 - `connect mail` opens the web interface of captured mail: `local`'s, or one copy's messages in its environment's capture
-- Each command is a call of the declaring package (`await sandbox(postgres(), { lifetime: expiring('2d') })`) and a tool of the MCP server
+- Each command but `mcp`, `ci`, `session attach`, and `housekeeping` is an MCP tool and a call of the declaring package (`await sandbox(postgres())`)
 
 Definition and files:
 - `plan`, `apply`, `up`, `exec`, `emit`, `generate`, `logs`, `connect`, `rollback`, `restore`, and `ci` start from the definition, and no copy is kept between commands
@@ -749,7 +791,8 @@ Definition and files:
 - Each command that starts from the definition writes the file each app reads, which Git ignores
 
 `plan`:
-- `plan` installs and starts nothing, and exits 0 whether or not it names changes
+- `plan` changes nothing it manages, and exits 0 whether or not it names changes
+- Structure diffs run on a scratch container of the member's image, removed after its plan, as Atlas's dev database does
 - Each line reads `<kind> <name>: <action> (<cause>)`, as `container search: create (absent)`, and where Docker does not answer it prints `containers: planned once Docker answers`
 - It prints each environment's monthly cost and each change's difference, and each instance's recovery interval and newest tried restore
 - `plan` of a named environment prints where each thing runs, and each process's machines with replicas per machine
@@ -784,7 +827,7 @@ process portfolio.work: on box (2)
 - `exec` ends when its command ends, whatever a background process of the command still holds open, and keeps that status when its caller stops reading
 - `exec` keeps its command's output and error on a pseudo-terminal each, writes each line unchanged, and exports each line as a log record
 - `up` and `exec` start the telemetry of `local` beside the parts, and Grafana starts at `connect telemetry`
-- Processes of `local` stating one `port` are refused, since each runs on this computer
+- Processes of `local` declaring a `port` an earlier process by name declares take a free port, drawn and kept as a part's, in `PORT` and in their `URL`
 
 ```text
 part main: 127.0.0.1:54012 for port 5432, 127.0.0.1:54013 for port 6432
@@ -795,8 +838,10 @@ file apps/portfolio/src/zirbana/resources.ts
 
 Sandboxes:
 - Sandboxes are application containers with a lifetime and no environment, needing no file and no stored state of a backend
-- Sandboxes are expiring unless their maker states another lifetime, and run on this computer unless `on` names a machine
+- Sandboxes are `expiring('1d', { renew: 'activity' })` unless their maker states another lifetime, and run on this computer unless `on` names a machine
 - Sandboxes on a machine are reached through `connect`, which holds a forward while it runs, and no part takes a public address
+- `pool(postgres(), { warm: 3, on })` keeps 3 sandboxes of that part or image paused and ready, `warm` 1 by default, as E2B and Daytona keep a warm pool
+- `sandbox` of a pool's part or image takes one of its members, which wakes at once, starts its lifetime, and is replaced in the pool
 
 ## [05]-[RUN]
 
@@ -838,14 +883,20 @@ Each category has one list of properties every member emits:
 |  [08]   | `identity`                  | `ISSUER`, `DISCOVERY_URL`, `JWKS_URL`, `AUDIENCE`, `TLS`                                            |
 |  [09]   | `authorization`             | `URL`, `STORE_ID`, `MODEL_ID`, `TOKEN`, `TLS`                                                       |
 |  [10]   | `devices`                   | `URL`, `ROOT`, `PROVISIONER`, `PROVISIONER_KEY`                                                     |
-|  [11]   | `webhooks`                  | Send link, and `URL` and `TOKEN` of the relay's management API                                      |
+|  [11]   | `webhooks`                  | Send link, and `ENDPOINT` and `TOKEN` of the relay's management API                                 |
 |  [12]   | `push`                      | Send link, and `VAPID_PUBLIC_KEY`                                                                   |
 |  [13]   | `<vendor>.events`           | `API_KEY` of its vendor, where the vendor makes no scoped key                                       |
 |  [14]   | `keys`                      | `URL`, `TOKEN` of the gateway's management API                                                      |
-|  [15]   | `models`                    | `URL`, `KEY` of the inference gateway                                                               |
+|  [15]   | `inference`                 | `URL`, `KEY` of the inference gateway                                                               |
 |  [16]   | `mqtt`                      | `HOST`, `PORT`, `USER`, `PASSWORD`, `TLS`                                                           |
-|  [17]   | Process                     | `HOST`, `PORT`                                                                                      |
+|  [17]   | `updates`                   | `URL`, `TOKEN` of Mender's management API, `DEVICE_URL`, `TENANT_TOKEN`, `ARTIFACT_KEY`             |
+|  [18]   | `sms`                       | Send link, and `FROM`, its environment's number                                                     |
+|  [19]   | `webhook`                   | `URL` its partner sends to, `SECRET` its partner signs with                                         |
+|  [20]   | `flags`                     | `URL` of flagd's OFREP endpoint, `SELECTOR` of its flag set                                         |
+|  [21]   | `sqlite`                    | `PATH` of its database file                                                                         |
+|  [22]   | Process                     | `HOST`, `PORT`, `URL`                                                                               |
 
+- Send links are `STORE`, `URL`, `NAME`, and `TLS`, and a request receiving events adds its queue's link as `EVENTS_STORE`, `EVENTS_URL`, `EVENTS_NAME`, and `EVENTS_TLS`
 - `POOL_URL` is pooled, `READ_URL` is a read-only role, equal in host to `URL` until a standby exists
 - Database URLs are `postgresql://<user>:<password>@<host>:<port>/<database>`, naming their TLS mode
 - Cache and key-value URLs are `redis://<user>:<password>@<host>:<port>`
@@ -856,6 +907,7 @@ Each category has one list of properties every member emits:
 - `STORE` of a queue or a stream is `postgres`, and `URL` of a queue names its home for its receiver and for a sender with no PostgreSQL request
 - `URL` of a queue names, for any other sender, the database of its first PostgreSQL request by key, one for every queue it sends to
 - Under `exec` a process on this computer receives `127.0.0.1` and each part's published port in `HOST`, `PORT`, and every URL
+- Process `URL` is `http://<host>:<port>` for an HTTP port and `tcp://<host>:<port>` for a `{ tcp }` port, the drawn port under `local`
 - Every process receives OpenTelemetry's own variables under their standard names, and a container's `env` stating an `OTEL_` name keeps its own
 
 ### [05.2]-[APP_FILE]
@@ -933,7 +985,8 @@ await send(uploads, { id: '<id>' }, { key: '<id>', delay: '10s' });
 |  [03]   | `concurrency` | Pieces running at once                                       | 1                        |
 |  [04]   | `timeout`     | Time one piece can take, through its language's cancellation | None, its lease renewed  |
 |  [05]   | `retry`       | `{ attempts, cap }` of a doubling delay from one second      | 5 attempts, 5 minute cap |
-|  [06]   | Hooks         | Functions called around each piece of work                   | None                     |
+|  [06]   | `partition`   | `{ concurrency, rate }` of each partition across replicas    | No cap per partition     |
+|  [07]   | Hooks         | Functions called around each piece of work                   | None                     |
 
 Library:
 - Worker library is its own package: `@zirbana/worker` on npm, `zirbana-worker` on PyPI and crates.io, `Zirbana.Worker` on NuGet
@@ -946,6 +999,7 @@ Library:
 
 Work:
 - `send` takes a dedup key (`key`) that merges a send into the waiting job holding that key, and a `delay`
+- `send` also takes `partition`, naming whose work it is, and `priority` from 1 to 4, 1 leased first and the default
 - `retention` of a queue request states how long finished and dead work is kept, 7 days by default
 - `zirbana.send` is one SQL function, so a process can send without the library, inside its own transaction on any of its app's databases
 - Handler contexts hold its id, delivery, and attempt
@@ -959,6 +1013,8 @@ Durable steps:
 - `ctx.sleep(duration)` fixes its deadline at its first call, and `ctx.wait(name, { timeout })` waits for an event, its `timeout` required
 - `emit(queue, name, payload)` wakes a waiting run as `send` enqueues, and `zirbana.step` saves a step in app SQL
 - `ctx.key(name)` gives a key stable across replays of one job
+- `ctx.patched(name)` answers `true` on a run's first pass and `false` on a replay recorded before it, so a release changes a run's steps
+- `ctx.spawn(name, queue, payload)` sends a child run once, and `ctx.join(children, { timeout })` waits for each child's outcome
 - Sleeps or waits that suspend their run end their handler with no completion, and the run resumes later
 - Replays whose steps differ from their record end as `diverged`, sent to their dead place
 
@@ -1141,7 +1197,6 @@ Definitions:
 - Each declaring package follows its language's naming, and a field named by a keyword takes its language's escape (`@public` in C#)
 - Python lists are plain sequences (`command=["exporter"]`), and an empty list where one item is required is refused at its path
 - Every builder of every language is generated from one set of types, so a field, default, or closed set of words cannot differ
-- Options some forms lack say so in their builder's doc comment, and a plan refuses each by name under such a form
 - Documents hold the release that printed them, and the engine refuses any release but its own
 - Refused documents name the path of the field at fault, and the file and line of the source that wrote its value, in every declaring language
 - Vendor values print as their module, a dot, and their builder (`"digitalocean.server"`), with their fields or as that text alone
@@ -1212,8 +1267,9 @@ sequenceDiagram
 - First applies run from a person's computer, and make the GitHub App the relay and the outside probe act through
 - Release jobs run on their environment's `github.runner()` daemon where one exists, else on a hosted runner of their machines' architecture
 - Releases replace each batch start first: new containers pass their `ready` gate before any proxy sends them a request
-- Every proxy then drains the old containers, waiting for in-flight requests up to the longest `timeout` of the routes reaching their process
-- Long-lived connections close at that wait's end and their clients reconnect, then the old containers take their `stop`
+- Every proxy then drops the old containers from its routes, and their open requests and streams run on until `stop.drain` passes
+- Old containers then take their `stop` signal, closing WebSockets, event streams, and HTTP/2 connections by each protocol's own close
+- Clients of those connections reconnect to the new containers
 - Each batch is watched for a firing alert naming its new instances, a failing watch returning every batch to the replaced release
 - `maintain-<environment>` plans every unit daily and keeps one `Drift in <environment>` issue, opened at the first drift and closed by a clean run
 - Alerts open one issue per alert group in the definition's repository, and `oncall` destinations receive each alert of severity `page`

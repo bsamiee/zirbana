@@ -30,8 +30,6 @@ No system holds vendor resources, machines, a catalog with a self-hosted and a h
 
 Words for each part, with the field term each stands for:
 
-Words for each part, with the field term each stands for:
-
 | [INDEX] | [PLAIN_WORD]                | [FIELD_TERM]          | [MEANING]                                                                 |
 | :-----: | :-------------------------- | :-------------------- | :------------------------------------------------------------------------ |
 |  [01]   | Host, VPS                   | Machine               | Linux system with an address, rented or owned                             |
@@ -43,10 +41,10 @@ Words for each part, with the field term each stands for:
 |  [07]   | Who supplies it             | Capability provider   | Vendor or own machine behind an implementation                            |
 |  [08]   | Whole set of ready things   | Catalog               | Resource types with their implementations                                 |
 |  [09]   | App                         | Workload              | Built program with its resource requests                                  |
-|  [10]   | Where it runs               | Compute environment   | Target that takes workloads (machine group, vendor functions)             |
+|  [10]   | Where it runs               | Compute environment   | Machine group or cluster that runs workloads                              |
 |  [11]   | Setup for a purpose         | Environment           | Named place with its choices of form                                      |
 |  [12]   | How long a thing stays      | Lifetime              | When a thing stops existing: ephemeral, expiring, or stable               |
-|  [13]   | Making reality match        | Reconciliation        | Agent observes actual state and applies desired state                     |
+|  [13]   | Making reality match        | Reconciliation        | Engine observes actual state and applies desired state                    |
 |  [14]   | Reality moved               | Drift                 | Gap between actual resources and recorded state                           |
 |  [15]   | Nginx and its kind          | Reverse proxy         | Server that takes public requests and forwards each to an app             |
 |  [16]   | Site                        | Route                 | Host name and path sent to one app port, with its certificate             |
@@ -86,32 +84,33 @@ Terms every subject of this design uses in one meaning, each with the field's wo
 |  [15]   | Observed record     | Fields a system answered when read at this plan                       | Compose observed state                |
 |  [16]   | Last-applied record | Minimal record a unit stores per address at each apply                | `kubectl` last-applied configuration  |
 |  [17]   | Endpoint            | Where operations call: computer, guest, machine, cluster, vendor      | Docker context endpoint               |
-|  [18]   | Bound               | Concurrency and rate one endpoint takes, each apart                   | Compose `--parallel`, rate limit      |
-|  [19]   | Operation           | One executable change of one address, after the operations it lists   | Pulumi step, Compose plan node        |
-|  [20]   | Operation identity  | Ordinal of one operation inside its plan, apart from its address      | Compose plan node ID                  |
-|  [21]   | Order edge          | Relation of an operation to one it waits on                           | OpenTofu graph edge, `petgraph` edge  |
-|  [22]   | Action              | What an operation does, one word for plan, print, and journal         | OpenTofu `plans.Action`               |
-|  [23]   | Cause               | Relation that made an operation, one per operation                    | OpenTofu action reason                |
-|  [24]   | Step                | Durable step of the worker library, no engine concept                 | DBOS step                             |
-|  [25]   | Plan                | Operations a pure diff yields for one run, with its basis             | OpenTofu plan, Pulumi preview         |
-|  [26]   | Basis               | Inputs a plan read, compared again under lock before any mutation     | OpenTofu stale saved plan             |
-|  [27]   | Unknown             | Field value no plan can know before an earlier operation's outcome    | OpenTofu unknown value                |
-|  [28]   | Secret field        | Field of a `secrecy` type, never printed or logged                    | OpenTofu `sensitive`, Pulumi secret   |
-|  [29]   | Write-only field    | Field a system takes and never answers back                           | CloudFormation `writeOnlyProperties`  |
-|  [30]   | Replacement         | Create and delete of one address under an old and a new identity      | OpenTofu `CreateThenDelete`           |
-|  [31]   | Move                | Operations taking an instance's data to another machine or form       | CloudNativePG import, `pgcopydb`      |
-|  [32]   | Unit                | Partition of stored state with its own lineage, lock, and journal     | OpenTofu state, Pulumi stack          |
-|  [33]   | Lineage             | Identity of a unit, drawn once at its creation                        | OpenTofu `lineage`                    |
-|  [34]   | Serial              | Count a unit raises at each checkpoint                                | OpenTofu `serial`                     |
-|  [35]   | Generation          | State of a unit at one serial: its snapshot and accepted entries      | NixOS generation                      |
-|  [36]   | Manifest            | Versioned object of a unit: lineage, serial, holder, journal head     | Iceberg metadata pointer              |
-|  [37]   | Journal entry       | Immutable record of one operation's request, receipt, or outcome      | Pulumi journal entry                  |
-|  [38]   | Checkpoint          | Snapshot of last-applied records, then a manifest raising the serial  | Pulumi checkpoint                     |
-|  [39]   | Unresolved outcome  | Outcome of an operation with no answer, apart from a failure          | Pulumi pending operation              |
-|  [40]   | Lock                | Holder claim with a lease in the manifest of a unit an apply mutates  | Kubernetes `Lease`                    |
-|  [41]   | Ownership claim     | Hold of one unit on an address, apart from its mutation scope         | Kubernetes owner reference            |
-|  [42]   | Ownership mark      | Tag, label, or record comment on an object naming its backend         | Alchemy `alchemy:` tag, Docker label  |
-|  [43]   | Mutation scope      | Account, project, parent, and native identity an operation can change | Kubernetes field manager              |
+|  [18]   | Concurrency limit   | Operations one endpoint runs at once                                  | Compose `--parallel`                  |
+|  [19]   | Rate limit          | Calls one quota scope of a vendor takes per time                      | Vendor quota, `Retry-After`           |
+|  [20]   | Operation           | One executable change of one address, after the operations it lists   | Pulumi step, Compose plan node        |
+|  [21]   | Operation identity  | Ordinal of one operation inside its plan, apart from its address      | Compose plan node ID                  |
+|  [22]   | Order edge          | Relation of an operation to one it waits on                           | OpenTofu graph edge, `petgraph` edge  |
+|  [23]   | Action              | What an operation does, one word for plan, print, and journal         | OpenTofu `plans.Action`               |
+|  [24]   | Cause               | Relation that made an operation, one per operation                    | OpenTofu action reason                |
+|  [25]   | Step                | Durable step of the worker library, no engine concept                 | DBOS step                             |
+|  [26]   | Plan                | Operations a pure diff yields for one run, with its basis             | OpenTofu plan, Pulumi preview         |
+|  [27]   | Basis               | Inputs a plan read, compared again under lock before any mutation     | OpenTofu stale saved plan             |
+|  [28]   | Unknown             | Field value no plan can know before an earlier operation's outcome    | OpenTofu unknown value                |
+|  [29]   | Secret field        | Field of a `secrecy` type, never printed or logged                    | OpenTofu `sensitive`, Pulumi secret   |
+|  [30]   | Write-only field    | Field a system takes and never answers back                           | CloudFormation `writeOnlyProperties`  |
+|  [31]   | Replacement         | Create and delete of one address under an old and a new identity      | OpenTofu `CreateThenDelete`           |
+|  [32]   | Move                | Operations taking an instance's data to another machine or form       | CloudNativePG import, `pgcopydb`      |
+|  [33]   | State unit          | Partition of stored state with its own lineage, lock, and journal     | OpenTofu state, Pulumi stack          |
+|  [34]   | Lineage             | Identity of a unit, drawn once at its creation                        | OpenTofu `lineage`                    |
+|  [35]   | Serial              | Count a unit raises at each checkpoint                                | OpenTofu `serial`                     |
+|  [36]   | Generation          | State of a unit at one serial: its snapshot and accepted entries      | NixOS generation                      |
+|  [37]   | Manifest            | Versioned object of a unit: lineage, serial, holders, accepted chain  | Iceberg metadata pointer              |
+|  [38]   | Journal entry       | Immutable record of one operation's request, receipt, or outcome      | Pulumi journal entry                  |
+|  [39]   | Checkpoint          | Snapshot of last-applied records, then a manifest raising the serial  | Pulumi checkpoint                     |
+|  [40]   | Unresolved outcome  | Outcome of an operation with no answer, apart from a failure          | Pulumi pending operation              |
+|  [41]   | Lock                | Holder claim with a lease in a unit's manifest, exclusive or shared   | Kubernetes `Lease`                    |
+|  [42]   | Ownership claim     | Hold of one unit on an address, apart from its mutation scope         | Kubernetes owner reference            |
+|  [43]   | Ownership mark      | Tag, label, or record comment on an object naming its backend         | Alchemy `alchemy:` tag, Docker label  |
+|  [44]   | Mutation scope      | Account, project, parent, and native identity an operation can change | Kubernetes field manager              |
 
 ## [03]-[KINDS]
 
@@ -135,7 +134,7 @@ Rules that keep kinds apart:
 - No kind holds logic of another: workers know nothing of infrastructure, and daemons know nothing of containers
 - Workers and daemons are uncoupled, and a daemon holds a worker only on a host with no Docker
 - Kinds join through fields alone: a field of one kind accepts a plain value another kind produces, with no glue module between them
-- Each field has a default, and a consumer of one kind never declares another to use it
+- Identity and source are required, every other field has a default, and a consumer of one kind never declares another to use it
 - Each vendor integration is a vendor module a consumer imports, and a consumer passes values it produces, never an adapter for a vendor
 - Daemon and keep are separate words for separate concepts: a daemon is a kind launchd on a Mac or systemd on Linux runs, and keep is a value
 - Daemons and containers take the whole `keep`: `start`, `restart`, `attempts`, `ready`, and `stop`
@@ -209,32 +208,35 @@ Records each address holds:
 | :-----: | :----------- | :----------------------------------------------------------------------------- | :----------------------- |
 |  [01]   | Wanted       | Fields its system renders from the resolved backend                            | Every plan               |
 |  [02]   | Observed     | Docker objects, daemons, shares, cluster objects, and vendor resources as read | Every plan, never stored |
-|  [03]   | Last applied | Physical identities, ownership claim, managed-field fingerprint, dependencies  | Stored at each apply     |
+|  [03]   | Last applied | Physical identities, ownership claim, managed values, dependencies             | Stored at each apply     |
 
+- Last-applied records hold each managed value in canonical form, each secret value sealed, and each write-only value's fingerprint
 - Last-applied records seal creation-only outputs into their unit's credentials, since no live system hands one out again
 - Diff is three-way: wanted against last applied finds a change, observed against last applied finds `Drifted`
 - Fields a person changed by hand read as `Drifted`, and a copied label proves no configuration equal
-- Kubernetes observation is a server-side apply dry-run under Zirbana's field manager, so its diff stays pure like every other kind
+- Kubernetes observation reads the live object, and a server-side apply dry-run under Zirbana's field manager renders the wanted one as stored
+- Kubernetes diffs so compare like with like and stay pure like every other kind
 - Endpoints made by an earlier operation of the same plan (a machine not yet created) are a deferred observation, never an absence or a read failure
 
 ## [06]-[ENDPOINTS]
 
-Each operation runs against one endpoint, and each endpoint holds its own bound:
+Each operation runs against one endpoint, which holds its concurrency limit, and each vendor call takes the rate limits of its quota scopes:
 
-| [INDEX] | [ENDPOINT]    | [CALLS]                                    | [CONCURRENCY]                       | [RATE]                       |
-| :-----: | :------------ | :----------------------------------------- | :---------------------------------- | :--------------------------- |
-|  [01]   | This computer | Supervisor, engine folder, Docker on Linux | This computer's processors          | None                         |
-|  [02]   | Lima guest    | Docker in a Mac's guest, the guest by Lima | Guest's processors                  | None                         |
-|  [03]   | Machine       | One SSH connection, Docker by `dial-stdio` | Machine's processors, `MaxSessions` | None                         |
-|  [04]   | Cluster       | Kubernetes API, by server-side apply       | Its servers' processors             | API server's `Retry-After`   |
-|  [05]   | Vendor        | One vendor account and region              | Vendor's stated concurrent calls    | Vendor's stated account rate |
+| [INDEX] | [ENDPOINT]    | [CALLS]                                    | [CONCURRENCY]                    | [RATE]                     |
+| :-----: | :------------ | :----------------------------------------- | :------------------------------- | :------------------------- |
+|  [01]   | This computer | Supervisor, engine folder, Docker on Linux | This computer's processors       | None                       |
+|  [02]   | Lima guest    | Docker in a Mac's guest, the guest by Lima | Guest's processors               | None                       |
+|  [03]   | Machine       | One SSH connection, Docker by `dial-stdio` | Machine's processors             | None                       |
+|  [04]   | Cluster       | Kubernetes API, by server-side apply       | Its servers' processors          | API server's `Retry-After` |
+|  [05]   | Vendor        | One vendor account and region              | Vendor's stated concurrent calls | Each quota scope's rate    |
 
 - Concurrency is a `tokio::sync::Semaphore` per endpoint, and an operation changing the guest itself (start, resize, restart) takes every permit of it
-- Docker's API takes one exec channel per request on a machine's one SSH connection, so sshd's `MaxSessions`, 10 by default, caps that endpoint
-- Rate is a `governor` keyed rate limiter per vendor account at its vendor's stated rate, apart from concurrency, as Cloudflare limits per account
-- Answers `429` and `503` carrying `Retry-After` hold their account's limiter, or their cluster's, until the time each names
-- `apply --parallel <n>` lowers every endpoint's concurrency to `n`, and `plan` reads each endpoint under the same bound
-- Operations of one endpoint wait on no other endpoint's bound, so a slow vendor holds back no container
+- Docker's API takes one exec channel per request on a machine's one SSH connection, which sshd's `MaxSessions` of 10 caps before its tailnet join alone
+- Rate is a `governor` keyed rate limiter per quota scope the vendor states (account, token, endpoint), apart from concurrency, as Cloudflare's
+- Each vendor call takes every quota scope it falls under
+- Answers `429` and `503` carrying `Retry-After` hold the limiter of the scope that answered, or their cluster's, until the time each names
+- `apply --parallel <n>` lowers every endpoint's concurrency limit to `n`, never a rate limit, and `plan` reads each endpoint under the same limit
+- Operations of one endpoint wait on no other endpoint's limit, so a slow vendor holds back no container
 
 ## [07]-[OPERATIONS]
 
@@ -246,20 +248,19 @@ Each operation runs against one endpoint, and each endpoint holds its own bound:
 
 Actions, one vocabulary for plan, print, and journal:
 
-| [INDEX] | [ACTION]  | [DOES]                                                               |
-| :-----: | :-------- | :------------------------------------------------------------------- |
-|  [01]   | `Read`    | Reads an address the plan deferred, or a pending request's result    |
-|  [02]   | `Create`  | Makes a resource and records its physical identity                   |
-|  [03]   | `Update`  | Changes a resource in place                                          |
-|  [04]   | `Gate`    | Waits until a resource passes its readiness                          |
-|  [05]   | `Cutover` | Repoints connections from one physical identity to another           |
-|  [06]   | `Copy`    | Copies stored data from a source to its target                       |
-|  [07]   | `Verify`  | Compares a copy with its source                                      |
-|  [08]   | `Fence`   | Stops a source's writes at its server                                |
-|  [09]   | `Delete`  | Removes a resource, or retires one holding data                      |
-|  [10]   | `Import`  | Records an existing resource's physical identity under an address    |
-|  [11]   | `Forget`  | Drops an address from state and leaves its resource in place         |
-|  [12]   | `NoOp`    | Diff result of an address with nothing to change, which runs no call |
+| [INDEX] | [ACTION]  | [DOES]                                                            |
+| :-----: | :-------- | :---------------------------------------------------------------- |
+|  [01]   | `Read`    | Reads an address the plan deferred, or a pending request's result |
+|  [02]   | `Create`  | Makes a resource and records its physical identity                |
+|  [03]   | `Update`  | Changes a resource in place                                       |
+|  [04]   | `Gate`    | Waits until a resource passes its readiness                       |
+|  [05]   | `Cutover` | Repoints connections from one physical identity to another        |
+|  [06]   | `Copy`    | Copies stored data from a source to its target                    |
+|  [07]   | `Verify`  | Compares a copy with its source                                   |
+|  [08]   | `Fence`   | Stops a source's writes at its server                             |
+|  [09]   | `Delete`  | Removes a resource, or retires one holding data                   |
+|  [10]   | `Import`  | Records an existing resource's physical identity under an address |
+|  [11]   | `Forget`  | Drops an address from state and leaves its resource in place      |
 
 Causes, one variant per relation:
 
@@ -278,7 +279,7 @@ Causes, one variant per relation:
 |  [11]   | `Expired`             | Lifetime or deadline passed                              |
 
 - Delete of a resource holding data retires it: access revoked, data, volume, and backups kept until a stated delete
-- Plans print each operation by its action's word in lower case, grouped by address, and an address of `NoOp` as `unchanged`
+- Plans print each operation by its action's word in lower case, grouped by address, and an unchanged address yields no operation and prints nothing
 - Printing names a create and a delete of one address a replacement, stop first or start first, so no second vocabulary exists
 
 ## [08]-[VALUES]
@@ -297,8 +298,8 @@ Fields carry what a plan knows of them and how a plan shows them:
 `plan` runs five stages and mutates nothing:
 1. Resolution reads the document into the resolved backend: forms, defaults, placement, processes, and the order edges a kind needs
 2. Rendering has each system write its wanted records from the resolved backend
-3. Observation reads each endpoint under its bound into observed records, and defers each endpoint an earlier operation makes
-4. Diff is one pure function per resource kind, `(wanted, observed, last applied) -> (action, cause)`
+3. Observation reads each endpoint under its concurrency limit into observed records, and defers each endpoint an earlier operation makes
+4. Diff is one pure function per resource kind, `(wanted, observed, last applied) -> Option<(Change, Cause)>`, an unchanged resource yielding none
 5. Expansion turns each change into its ordered operations, joined into one `DiGraphMap` whose cycles `petgraph` refuses
 
 Order edges a kind needs hold between its resources: a volume before its container, a server's gate before its pooler, a removed container before a create of its name.
@@ -309,7 +310,7 @@ Basis holds every input a plan read:
 - Each planned address's digest over the fields its diff read, never a whole endpoint
 
 Stale-plan check, in order:
-1. `apply` takes the lock of each unit it mutates
+1. `apply` takes an exclusive claim on each unit it mutates and a shared claim on each unit it only reads
 2. It reads each basis input again, and a difference refuses the plan as stale, naming each input, and asks for a new plan
 3. It checks each native precondition (`If-Match` of an `ETag`, `resourceVersion`, UID) immediately before the mutation it guards
 
@@ -324,7 +325,7 @@ Operations whose inputs held unknowns render again from committed outcomes befor
 
 `apply` walks the plan's graph:
 - Ready operations are those of in-degree zero, in `petgraph`'s topological order
-- Each operation takes a permit of its endpoint, and at a vendor a token of its account's limiter, before its call
+- Each operation takes a permit of its endpoint, and at a vendor a token of each quota scope's limiter, before its call
 - Each mutation writes its `Request` entry before its call and its `Outcome` after
 - Failed operations block their dependents, independent branches finish, and every failure is reported together
 - Deletes follow the dependencies recorded at the last apply joined with the wanted graph, so a removed resource deletes after its dependents
@@ -335,10 +336,11 @@ Operations whose inputs held unknowns render again from committed outcomes befor
 ## [11]-[JOURNAL]
 
 Each unit keeps its state in the state bucket or in its file form, as a manifest, a journal of entries, and checkpoints:
-- Units are the backend's own resources (`account`), each machine, each environment, and each app
+- Units are the backend's own resources (`account`), each machine, each environment, each app in each environment, and each app's artifacts
 - Lineage of a unit is drawn once at its creation, and its serial rises at each checkpoint
-- Manifest is one versioned object holding lineage, serial, lock holder, journal head, and checkpoint, written under `If-Match` of its last version
-- Entries are immutable objects `journal/<serial>/<seq>` written under `If-None-Match`, accepted once a manifest write advances the head past them
+- Manifest is one versioned object of lineage, serial, holder claims, the accepted chain of entries, and checkpoint, written under `If-Match`
+- Entries are immutable objects `journal/<serial>/<id>`, each id drawn once, written under `If-None-Match`, and accepted once a manifest write appends their id to the chain
+- Entries outside the chain, from a run stopped between both writes, are read past and removed at the next checkpoint
 
 Entries of one operation:
 
@@ -355,28 +357,31 @@ Entries of one operation:
 Generations:
 - Each apply checkpoints every unit it mutated once its walk over that unit ends, with or without failures
 - Checkpoints write the snapshot of every last-applied record, then a manifest raising the serial, which opens the next generation
-- Entries below that serial are pruned after, and recovery reads entries of the manifest's serial alone
+- That manifest carries each `Request` with no `Applied` or `Failed` outcome into the new chain, a recorded `Unresolved` among them
+- Entries below that serial are pruned after, and recovery reads the chain of the manifest's serial alone
 
-Recovery of a `Request` with no `Outcome`:
+Recovery of each `Request` with no `Applied` or `Failed` outcome, a recorded `Unresolved` among them:
 1. Plan a `Read` with cause `Pending`
 2. Replay the request inside its key's validity, poll its receipt, find its ownership mark, or import a recorded physical identity
-3. Leave the operation `Unresolved` where no evidence remains, and stop the run naming it
+3. Leave the operation `Unresolved` where no evidence remains, start no operation over its mutation scope, and stop the run naming it
 
 Replacement of a resource whose creation-only output was lost runs only through a plan a person approves, never as recovery.
 
 ## [12]-[LOCKS_AND_OWNERSHIP]
 
-Locks guard the units an apply mutates:
-- Lock is its manifest's holder claim with a lease, taken per mutated unit
-- Units a plan only reads take no lock, so environment and app applies run beside each other and `account` locks only when it changes
+Locks guard every unit an apply reads or mutates:
+- Locks are holder claims with a lease in each unit's manifest: exclusive per mutated unit, shared per unit a plan only reads, held through the apply
+- Exclusive claims wait on shared ones, so an environment apply waits on the app applies reading it, which run beside each other
+- `account` takes an exclusive claim only when it changes
 - Holders renew their lease, and a holder that cannot renew starts no further operation
 - New holders wait a full lease past the last renewal, since a state write fences no vendor call
+- New holders then recover each outstanding `Request` before any operation over its mutation scope
 
 Ownership divides into what a unit holds and what an operation may change:
 - Ownership claim is logical: the unit owning an address
 - Mutation scope is physical: vendor account, project, parent, and native identity an operation's call reaches
 - Ownership marks go wherever a vendor holds tags, labels, a description, or a record comment, as Docker labels and Alchemy's `alchemy:` tag do
-- Plans meeting another backend's mark refuse that object by name, and taking it in is an `Import` a person states
+- Plans meeting another backend's mark refuse that object by name, and `zirbana adopt` plans its `Import`
 - Shared native documents (a tailnet policy file, a zone's settings) hold one owned fragment per backend
 - Fragments are written through their vendor's conditional write (`ETag`), which keeps every other fragment
 - Untaggable objects take a durable ownership claim, an import of their native identity, or vendor-enforced uniqueness, read at `plan`
@@ -386,15 +391,15 @@ Ownership divides into what a unit holds and what an operation may change:
 
 Each change expands into ordered operations:
 
-| [INDEX] | [CHANGE]                   | [OPERATIONS]                                                                             |
-| :-----: | :------------------------- | :--------------------------------------------------------------------------------------- |
-|  [01]   | New resource               | `Create`, `Gate`                                                                         |
-|  [02]   | Changed in place           | `Update`, `Gate`                                                                         |
-|  [03]   | Replace, stop first        | `Delete` of the old identity, `Create`, `Gate`                                           |
-|  [04]   | Replace, start first       | `Create`, `Gate`, `Cutover`, `Delete` of the old identity                                |
-|  [05]   | Move of stored data        | `Create` target, `Copy`, `Verify`, `Fence` source, `Copy`, `Verify`, `Cutover`, `Delete` |
-|  [06]   | Existing resource taken in | `Import`                                                                                 |
-|  [07]   | No longer wanted           | `Delete`                                                                                 |
+| [INDEX] | [CHANGE]                   | [OPERATIONS]                                                                               |
+| :-----: | :------------------------- | :----------------------------------------------------------------------------------------- |
+|  [01]   | New resource               | `Create`, `Gate`                                                                           |
+|  [02]   | Changed in place           | `Update`, `Gate`                                                                           |
+|  [03]   | Replace, stop first        | `Delete` of the old identity, `Create`, `Gate`                                             |
+|  [04]   | Replace, start first       | `Create`, `Gate`, `Cutover`, `Delete` of the old identity                                  |
+|  [05]   | Move of stored data        | `Create` target, `Copy`, `Fence` source, `Copy` of the rest, `Verify`, `Cutover`, `Delete` |
+|  [06]   | Existing resource taken in | `Import`                                                                                   |
+|  [07]   | No longer wanted           | `Delete`                                                                                   |
 
 Replacements:
 - Start first holds where no host port or one-holder volume forbids a second copy, stop first elsewhere, which is Uncloud's rule
@@ -404,8 +409,9 @@ Replacements:
 Moves:
 - Changed machines or forms of a stateful instance are a move the plan derives, its merge the consent, and no `moves` row exists
 - Each operation of a move takes cause `Moved { from }`, and the engine records source and target apart from later definition changes
-- `Create`, the first `Copy`, and the first `Verify` run at the apply after the merge, and `Fence`, the final `Copy` and `Verify`, and `Cutover` wait for the window
-- Processes whose connection values change take their replacement with cause `InputReplaced`, held from connecting until the final `Verify`
+- `Create` and the first `Copy` run at the apply after the merge, and `Fence`, the `Copy` of the rest, `Verify`, and `Cutover` wait for the window
+- `Verify` compares the target with the fenced source, so no write lands between `Fence` and `Verify`, and a failed `Verify` stops before `Cutover` with every record in the source
+- Processes whose connection values change take their replacement with cause `InputReplaced`, held from connecting until `Verify` passes
 - Final `Delete` retires the source: its processes go, and its volume and backups stay until `zirbana delete <instance>` after the target's first tried restore
 - Outcomes of a move's operations are its recorded phase, so an interrupted move resumes at its first operation with no outcome
 - Diffs that revert the change while its move is unfinished are refused by name

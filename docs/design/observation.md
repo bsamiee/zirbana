@@ -23,7 +23,14 @@ Each environment holds one Collector on each machine and one telemetry instance:
 - Each store takes a basic-auth credential from the secret store
 - Telemetry's instance holds a Docker network of its own, which its machine's Collector and Grafana join, since no app reaches a store
 - Collectors of other machines reach the stores over the tailnet, whose subnet route reaches every container, so a store's credential bounds it
-- `grafana.cloud()` in `forms` takes a vendor's stores and viewer under the same rules, naming, and dashboards
+- `grafana.cloud()` in `forms` takes a vendor's stores, evaluator, and viewer under the same rules, naming, and dashboards
+
+Under `grafana.cloud()`:
+- Engine makes one stack per environment through Grafana Cloud's API, in the region its `residency` allows, and an access policy per writer and reader
+- Collectors export OTLP to the stack's OTLP gateway under the writing policy's token, so no app process changes
+- Rule groups go to the stack's Mimir ruler at `/prometheus/config/v1/rules/{namespace}`, one namespace per environment, the rule file `vmalert` reads
+- Its Alertmanager configuration sends to the relay at `hooks.<zone>/alerts` under a bearer token, since the vendor reaches no tailnet
+- Dashboards go through Grafana's HTTP API under a service account's token, and release watches read `/prometheus/api/v1/alerts`
 
 ## [02]-[DISK]
 
@@ -46,11 +53,11 @@ On `local` the Collector, the stores, and `vmalert` are development parts of the
 
 ## [04]-[COLLECTOR]
 
-Collector is a distribution the catalog builds with `ocb` and publishes as an image pinned by digest. Its manifest holds the `otlp`, `host_metrics`, `docker_stats`, `journald`, `file_log`, `http_check`, `postgresql`, `redis`, `prometheus`, and `sql_query` receivers, the `memory_limiter`, `filter`, `transform`, `resource`, and `delta_to_cumulative` processors, the `count` connector, the `otlp_http` exporter, and the `file_storage` extension. Built distributions idle at about half the anonymous memory of the contrib image, and contrib publishes no index tag for 0.166.0.
+Collector is a distribution the catalog builds with `ocb` and publishes as an image pinned by digest. Its manifest holds the `otlp`, `host_metrics`, `docker_stats`, `journald`, `file_log`, `http_check`, `postgresql`, `redis`, `prometheus`, and `sql_query` receivers, the `memory_limiter`, `filter`, `transform`, `resource`, and `delta_to_cumulative` processors, the `count` connector, the `otlp_http` exporter, and the `file_storage` extension. Built distributions idle at about half the anonymous memory of the contrib image, and contrib publishes no index tag for 0.166.0. The manifest also holds `kubeletstats` for a cluster.
 
 - It runs as one container per machine with the host's root read-only, Docker's socket, and the host's `journalctl` run through `root_path`
 - Apps reach it on 4318, and it publishes no host port
-- Under `scheduling: 'cluster'` it is a DaemonSet
+- Under `scheduling: 'cluster'` it is a DaemonSet, reading container signals by `kubeletstats` from its node's kubelet in place of `docker_stats`, since K3s runs containerd
 - Its memory limit is a base and each served process's SDK bound, and a machine that cannot hold it is refused at planning
 - Its limit holds every served bound, since a memory limiter refusing at its limit refused producers that caused none
 
@@ -91,6 +98,7 @@ Each base copies the OpenTelemetry Operator's auto-instrumentation layer for `no
 - Source maps give an exception's group its frame in the app's own source
 - Python packages of the layer are resolved per app against its lockfile, with only `sitecustomize` ahead of site-packages
 - Under `exec` of `local` the engine keeps each layer for this computer's platform in a folder of its own and sets the same variables
+- `rust` and `image` apps take no layer, and report what their own code exports beside the container, route, and probe signals every app holds
 
 ## [06]-[MEMBER_SIGNALS]
 
@@ -109,13 +117,13 @@ Each catalog member states its telemetry, since no member but Traefik exposes OT
 
 Each app's `alerts` is a record of `alert(when, { by, severity })`, `when` one condition or a list that all hold, `by` grouping every condition alike, and `severity` `'issue'` by default or `'page'`. Each condition reads one OpenTelemetry instrument with `where`:
 
-| [INDEX] | [CONDITION]  | [READS]                  | [FIELDS]                   |
-| :-----: | :----------- | :----------------------- | :------------------------- |
-|  [01]   | `count`      | Counter                  | `over`, `above` or `below` |
-|  [02]   | `ratio`      | Counter                  | `over`, `above` or `below` |
-|  [03]   | `percentile` | Histogram                | `over`, `above` or `below` |
-|  [04]   | `current`    | Gauge or up-down counter | `for`, `above` or `below`  |
-|  [05]   | `absent`     | Any instrument           | `over`                     |
+| [INDEX] | [CONDITION]  | [READS]                  | [FIELDS]                               |
+| :-----: | :----------- | :----------------------- | :------------------------------------- |
+|  [01]   | `count`      | Counter                  | `over`, `above` or `below`             |
+|  [02]   | `ratio`      | Counter                  | `of`, `over`, `above` or `below`       |
+|  [03]   | `percentile` | Histogram                | `quantile`, `over`, `above` or `below` |
+|  [04]   | `current`    | Gauge or up-down counter | `for`, `above` or `below`              |
+|  [05]   | `absent`     | Any instrument           | `over`                                 |
 
 - Every rule the engine derives is a condition of the same set
 - Engine renders each condition into PromQL over Prometheus naming with suffixes, matching an instrument's name with an optional unit suffix
@@ -124,8 +132,10 @@ Each app's `alerts` is a record of `alert(when, { by, severity })`, `when` one c
 - Hosted Mimir stores set created-timestamp zero ingestion, without which a new series' `count` differs from VictoriaMetrics's
 - `above` and `below` alone cannot state a composite rule, which a list of conditions states
 - `objective(instrument, { good, target, window })` is a condition over a counter's share of `good` events, `window` 30 days by default
-- Objectives render as multi-window burn-rate rules: `page` where 1 hour and 5 minutes burn at 14.4 times the budget, or 6 hours and 30 minutes at 6
-- Severity `issue` where 1 day and 2 hours both burn at 3 times, or 3 days and 6 hours at once, so one objective states four rules and no threshold
+- `ratio` divides the counter its `where` selects by the one its `of` selects, and `percentile` reads its `quantile`, from 0 to 1
+- Objectives render as multi-window burn-rate rules, each pair firing at the burn that spends a fixed share of the budget in its long window
+- `page` spends 2 percent in 1 hour (its short window 5 minutes) or 5 percent in 6 hours (30 minutes)
+- `issue` spends 10 percent in 1 day (2 hours) or 10 percent in 3 days (6 hours), so a 30-day window burns at 14.4, 6, 3, and 1 and no threshold is stated
 - Each routed process takes an availability objective with no row, `good` its answers below 500 and `target` 99.9 percent, which a stated one replaces
 
 Rules the engine derives, each from a statement the definition already holds:
@@ -133,8 +143,8 @@ Rules the engine derives, each from a statement the definition already holds:
 | [INDEX] | [SOURCE]         | [RULES]                                                                                 |
 | :-----: | :--------------- | :-------------------------------------------------------------------------------------- |
 |  [01]   | Routed process   | Its availability objective; `percentile` 0.99 above the route's `timeout`, 101 left out |
-|  [02]   | Worker           | `count` of dead work above 0; `current` of the oldest message past its timeout          |
-|  [03]   | Schedule         | `absent` of a slot's completion past its period and a grace of one period               |
+|  [02]   | Queue            | `count` of dead work above 0; `current` of the oldest visible job's wait past 5 minutes |
+|  [03]   | Schedule         | `current` of its lateness past one period                                               |
 |  [04]   | Part member      | Part unreachable; connections above 80 percent; Valkey memory above 90 percent          |
 |  [05]   | Machine          | Disk above 85 percent; memory above 90 percent for 10 minutes                           |
 |  [06]   | Container        | Memory above 90 percent of its limit; a restart loop                                    |
@@ -144,6 +154,9 @@ Rules the engine derives, each from a statement the definition already holds:
 |  [10]   | Telemetry itself | `absent` of a Collector for 5 minutes; enqueue refusals; a Watchdog; under 3 days left  |
 
 - Thresholds are the engine's defaults, the same in every environment, and no row tunes them
+- Queue and schedule rules read the work schema through the `sql_query` receiver, so no declaration names a worker
+- Each schedule records its expression and next due instant in its queue's row at each fire, which its lateness reads
+- Visible jobs waiting ten leases have no worker taking them, since a worker reads its queue each second
 - `plan` replays each new or changed rule through `vmalert -replay` over the last 7 days of its store and prints how often it would have fired
 - `plan` names each condition over an instrument its store has never held, since such a rule can never fire until a release emits it
 
@@ -164,9 +177,11 @@ Every route is probed every 30 s from every machine's Collector, and from outsid
 |  [01]   | At Cloudflare | One Cloudflare Worker per backend on a cron trigger      | Each minute                  |
 |  [02]   | Elsewhere     | Scheduled job of the generated workflow on `ubuntu-slim` | 5 minutes public, 30 private |
 
-- Workers probe at most 40 routes an invocation and the rest in turn, their state in one Workers KV key written on a change
-- Sixth backends on one Cloudflare account are refused, since an account holds 5 cron triggers
-- Each Worker invocation allows 50 subrequests and 6 connections
+- Each backend's Worker takes one cron trigger, counted against its account's quota: 5 on Workers Free, 1,000 on Workers Paid
+- Backends past their account's quota are refused at planning, naming the account, its plan, and each backend holding a trigger
+- Each invocation probes as many routes as its plan's subrequests allow, 50 on Free and 10,000 on Paid, and the rest in turn, 6 at once
+- Probe state sits in one Workers KV key written on a change, within Free's 1,000 writes a day
+- HTTP routes take a `GET` of their path, `{ tcp }` routes a TLS handshake by their host name, and a `ca` route's handshake counts once it asks a client certificate
 - Each probe reports a change of state alone, opening or closing an issue through the GitHub App's installation token
 - Each probe also reads the relay's `hooks.<zone>/health`, the Watchdog's heartbeat
 - GitHub disables a public repository's scheduled workflow after 60 days with no activity, and a disabled workflow runs none of its jobs
@@ -174,7 +189,8 @@ Every route is probed every 30 s from every machine's Collector, and from outsid
 - `plan` prints each route's interval and the Actions minutes its probe spends
 
 Status page is `status: { subdomain }` of an environment, absent by default, since a public page names a company's routes:
-- Under a zone at Cloudflare the probe's Worker serves it from its Workers KV state at `status.<zone>`, so it answers while every machine is down
+- It answers at `<subdomain>.<zone>`, prefixed by its environment's `label` as every derived host is
+- Under a zone at Cloudflare the probe's Worker serves it from its Workers KV state, so it answers while every machine is down
 - Elsewhere the probe's job writes it as static files into a public bucket at the backend's object storage form, answered at that bucket's host
 - It lists each route by its host with its state, its days of uptime, and each open issue's title, and no stack, label value, or address of a machine
 
@@ -205,16 +221,34 @@ One observation interface serves the CLI and the MCP: logs of a name with follow
 - `zirbana logs <name>` and `zirbana connect telemetry` read through it
 - Vendor forms are offered only once they implement every capability, since a form missing one leaves a command reading a store that is gone
 
-## [12]-[ENGINE_RECORDS]
+## [12]-[FORM_MOVES]
 
-Every act of the engine writes its record to the store before it changes anything. It exports that record with its warnings and errors as OTLP log records, its act's id as `trace_id`, to the environment's Collector once one answers, at that act's end or at a later act's start, marking each record delivered.
+Changes of `grafana.cloud()` in `forms` are a move the plan derives and shows, each signal copied by its stores' own export and import, as `vmctl` migrates:
+
+| [INDEX] | [SIGNAL]    | [INTO_GRAFANA_CLOUD]                                            | [INTO_SELF_HOSTED]                                      |
+| :-----: | :---------- | :-------------------------------------------------------------- | :------------------------------------------------------ |
+|  [01]   | Metrics     | `/api/v1/export` series by remote write, timestamps kept        | `vmctl remote-read` over Mimir's remote read API        |
+|  [02]   | Logs        | `/select/logsql/query` pages pushed to Loki                     | Loki's `query_range` pages into `/insert/jsonline`      |
+|  [03]   | Traces      | VictoriaTraces' traces by id, written to Tempo as OTLP          | Tempo's traces by id, written to VictoriaTraces as OTLP |
+|  [04]   | Alert state | `ALERTS_FOR_STATE` with metrics, silences by `/api/v2/silences` | Same, each Alertmanager serving that API                |
+|  [05]   | Dashboards  | Written again from the definition                               | Written again from the definition                       |
+
+- Collectors export to both forms from the move's start, one pipeline fanned out to both exporters, so no record falls between copy and cutover
+- History older than a target accepts (Mimir's out-of-order window, Loki's `reject_old_samples_max_age`) stays in the old form
+- `plan` prints each signal's days copied and its days left readable in the old form
+- Old forms stay readable, taking no write, until their retention ends, and the reading interface and release watches read both, newest first
+- Retention's end retires the old form: a self-hosted instance as every retired instance, a stack by its deletion
+- Issues and incident state are the relay's, so no move of telemetry changes an open issue
+
+## [13]-[ENGINE_RECORDS]
+
+Every act of the engine writes its record to the store before it changes anything. It exports that record with its warnings and errors to the environment's Collector once one answers, at that act's end or at a later act's start, marking each record delivered.
 
 - Export waits for a Collector's answer, since the first `apply` creates the Collector that would receive its own report
 - Each act is one trace, its id the `trace_id`, and each operation one span from its `Request` to its `Outcome`, its address, action, and cause attributes
-- Spans are written from journal entries after the fact, so no SDK's live span API enters: the engine records an act before it can export one
-- `exec` exports each line of its command as one log record of the same encoding, with its process's resource attributes and its stream
-- `deployment` encodes both as `opentelemetry-proto` messages under features `gen-tonic-messages`, `logs`, and `trace`, through `prost`
-- It posts them as OTLP/HTTP protobuf through `reqwest`
-- `trace` of `opentelemetry-proto` turns on `opentelemetry_sdk`'s, which names `rand` 0.9 beside the workspace's 0.10
-- `rand`, `rand_core`, and `rand_chacha` 0.9 are therefore `skip` rows naming `opentelemetry_sdk`, until a release of it takes 0.10
-- `opentelemetry-otlp` stays out: its exporter is a live SDK pipeline, where the engine posts finished records itself
+- Spans are built from journal entries after the fact as `opentelemetry_sdk`'s `SpanData`, whose fields are public, and exported by `opentelemetry-otlp`'s `SpanExporter`
+- Log records are emitted through an `SdkLoggerProvider` holding `opentelemetry-otlp`'s `LogExporter`, each with its recorded time and its act's trace context
+- `SdkLogRecord` has no public constructor, so the provider's logger makes each record, and `force_flush` answers whether the batch reached the Collector
+- Records are marked delivered once that answer is a success, so the engine keeps its checkpoint and the exporter its encoding, transport, and retries
+- `exec` exports each line of its command as one log record the same way, with its process's resource attributes and its stream
+- `opentelemetry_sdk` names `rand` 0.9 beside the workspace's 0.10, so `rand`, `rand_core`, and `rand_chacha` 0.9 are `skip` rows naming it, until a release of it takes 0.10
