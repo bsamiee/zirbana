@@ -12,8 +12,8 @@ use zirbana_document::Role;
 
 use super::types::{child, docstring, dotted, home, identity, named, narrowed, returned, spelled, spoken, typed, variant};
 use crate::description::{self, Builder, Count, Description, KERNEL, Made, Module, ParameterKind, Step, Tag, Taken};
-use crate::error::{CodegenError, Fault, Named, Unbuilt};
 use crate::schema::{Field, Node, Shape};
+use crate::{BuilderFault, CodegenError, FieldFault, NameFault};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -274,14 +274,14 @@ fn function(read: &Description<'_>, module: &Module<'_>, built: &Builder<'_>) ->
         let Builder { name, doc: _, shape: _, root: _, form: _, made, keyed: _, attached } = scope.built;
         let refusal = |field: &str, fault| CodegenError::Field { builder: (*name).to_owned(), field: field.to_owned(), fault };
         let every = iter::chain(positional, options);
-        let builder = (!spoken(&scope.called)).then(|| CodegenError::Builder { builder: (*name).to_owned(), fault: Unbuilt::Unspelled });
-        let unspelled = every.clone().filter(|parameter| !spoken(&parameter.spelled)).map(|parameter| refusal(parameter.field, Fault::Unspelled));
-        let bound = every.clone().filter(|parameter| parameter.spelled == KERNEL).map(|parameter| refusal(parameter.field, Fault::Collides));
+        let builder = (!spoken(&scope.called)).then(|| CodegenError::Builder { builder: (*name).to_owned(), fault: BuilderFault::Unspelled });
+        let unspelled = every.clone().filter(|parameter| !spoken(&parameter.spelled)).map(|parameter| refusal(parameter.field, FieldFault::Unspelled));
+        let bound = every.clone().filter(|parameter| parameter.spelled == KERNEL).map(|parameter| refusal(parameter.field, FieldFault::Collides));
         let collided = description::repeated(every.map(|parameter| (parameter.field, parameter.spelled.as_str())));
-        let collided = collided.map(|repeated| refusal(repeated, Fault::Collides));
+        let collided = collided.map(|repeated| refusal(repeated, FieldFault::Collides));
         let left = |field: &str| description::placing(made).iter().any(|(placed, held, _)| *placed == field && !held.required);
         let optional = attached.iter().map(|(field, _)| *field).filter(|field| left(field));
-        let unattached = optional.filter(|field| !spoken(field)).map(|field| refusal(field, Fault::Unattached));
+        let unattached = optional.filter(|field| !spoken(field)).map(|field| refusal(field, FieldFault::Unattached));
         let refusals = iter::chain(builder, unspelled).chain(bound).chain(collided).chain(unattached).collect();
         NEVec::try_from_vec(refusals).map_or(Ok(()), Err)
     }
@@ -450,8 +450,8 @@ pub fn modules(read: &Description<'_>) -> Result<Vec<(PathBuf, String)>, NEVec<C
         let private = declared.iter().flat_map(|(_, aliases, _)| aliases);
         let bound = iter::chain(exported.iter().map(|(name, _)| name), private).collect::<Vec<_>>();
         let twice = description::repeated(bound.iter().map(|name| (*name, *name)));
-        let twice = twice.map(|name| CodegenError::Name { name: name.clone(), fault: Named::Twice });
-        let kernel = bound.iter().find(|name| **name == KERNEL).map(|name| CodegenError::Name { name: (*name).clone(), fault: Named::Kernel });
+        let twice = twice.map(|name| CodegenError::Name { name: name.clone(), fault: NameFault::Twice });
+        let kernel = bound.iter().find(|name| **name == KERNEL).map(|name| CodegenError::Name { name: (*name).clone(), fault: NameFault::Kernel });
         if let Some(refusals) = NEVec::try_from_vec(iter::chain(twice, kernel).collect()) {
             return Err(refusals);
         }

@@ -7,9 +7,9 @@ use validated::Validated;
 use zirbana_document::Role;
 
 use super::{Attach, Builder, Description, Kind, Made, Module, ParameterKind, Tag, identifier, naming, placing, said, uncalled, words};
-use crate::error::{CodegenError, Fault, Named, Unbuilt, Unmade};
 use crate::python::types::spoken;
 use crate::schema::{Field, Fields, Node, Root, Shape};
+use crate::{BuilderFault, CodegenError, FieldFault, KindFault, NameFault};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -71,7 +71,7 @@ impl<'description> Description<'description> {
         fn unknown<'description>(scope: Scope<'_, 'description>, references: &[Reference<'_, 'description>]) -> impl Iterator<Item = CodegenError> {
             let absent = references.iter().map(|reference| reference.target).filter(|target| !scope.shapes.contains_key(target));
             let absent = absent.collect::<BTreeSet<_>>();
-            absent.into_iter().map(|name| CodegenError::Name { name: name.to_owned(), fault: Named::Unknown })
+            absent.into_iter().map(|name| CodegenError::Name { name: name.to_owned(), fault: NameFault::Unknown })
         }
 
         fn cycles(references: &[Reference<'_, '_>]) -> impl Iterator<Item = CodegenError> {
@@ -81,7 +81,7 @@ impl<'description> Description<'description> {
             });
             let mut visited = BTreeMap::new();
             let looped = unions.keys().filter_map(|name| cycle(name, &unions, &mut visited)).collect::<Vec<_>>();
-            looped.into_iter().map(|name| CodegenError::Name { name: name.to_owned(), fault: Named::Cycle })
+            looped.into_iter().map(|name| CodegenError::Name { name: name.to_owned(), fault: NameFault::Cycle })
         }
 
         fn unnarrowed<'description>(scope: Scope<'_, 'description>, narrowed: &BTreeMap<&'description str, BTreeSet<BTreeSet<&'description str>>>) -> impl Iterator<Item = CodegenError> {
@@ -101,7 +101,7 @@ impl<'description> Description<'description> {
                 | None => false,
             };
             let unheld = narrowed.iter().filter(|(name, sets)| !held(name, sets));
-            let refused = unheld.map(|(name, _)| CodegenError::Name { name: (*name).to_owned(), fault: Named::Narrowed });
+            let refused = unheld.map(|(name, _)| CodegenError::Name { name: (*name).to_owned(), fault: NameFault::Narrowed });
             refused.collect::<Vec<_>>().into_iter()
         }
 
@@ -112,9 +112,9 @@ impl<'description> Description<'description> {
                 counted
             });
             let unspelled = counted.keys().filter(|last| !strict(last));
-            let unspelled = unspelled.map(|last| CodegenError::Name { name: (*last).to_owned(), fault: Named::Unspelled });
+            let unspelled = unspelled.map(|last| CodegenError::Name { name: (*last).to_owned(), fault: NameFault::Unspelled });
             let shared = counted.iter().filter(|(_, count)| **count > 1);
-            let shared = shared.map(|(last, _)| CodegenError::Name { name: (*last).to_owned(), fault: Named::Shared });
+            let shared = shared.map(|(last, _)| CodegenError::Name { name: (*last).to_owned(), fault: NameFault::Shared });
             iter::chain(unspelled, shared).collect::<Vec<_>>().into_iter()
         }
 
@@ -122,7 +122,7 @@ impl<'description> Description<'description> {
             let places = served.iter().map(|(_, served)| served.place).collect::<BTreeSet<_>>();
             let near = built.iter().flat_map(|built| built.near.iter().map(move |(field, place)| (built.builder.name, *field, *place)));
             let unserved = near.filter(move |(_, _, place)| !places.contains(place));
-            unserved.map(|(builder, field, _)| CodegenError::Field { builder: builder.to_owned(), field: field.to_owned(), fault: Fault::Unkeyed })
+            unserved.map(|(builder, field, _)| CodegenError::Field { builder: builder.to_owned(), field: field.to_owned(), fault: FieldFault::Unkeyed })
         }
 
         fn rekeyed<'description>(
@@ -130,7 +130,7 @@ impl<'description> Description<'description> {
             served: &[(&'description str, &Served<'_, 'description>)],
         ) -> impl Iterator<Item = CodegenError> {
             let refused = served.iter().filter(|(_, entry)| keys.get(entry.by).is_some_and(|(_, values)| *values != entry.values));
-            let refused = refused.map(|(builder, entry)| CodegenError::Field { builder: (*builder).to_owned(), field: entry.field.to_owned(), fault: Fault::Rekeyed });
+            let refused = refused.map(|(builder, entry)| CodegenError::Field { builder: (*builder).to_owned(), field: entry.field.to_owned(), fault: FieldFault::Rekeyed });
             refused.collect::<Vec<_>>().into_iter()
         }
 
@@ -149,7 +149,7 @@ impl<'description> Description<'description> {
             let mut followed = BTreeMap::new();
             let found = looped.keys().filter_map(|key| cycle(key, &looped, &mut followed)).collect::<Vec<_>>();
             let found = found.into_iter().filter_map(|key| keys.get_key_value(key)).map(|(by, (builder, _))| (*builder, *by));
-            let refused = found.map(|(builder, by)| CodegenError::Field { builder: builder.to_owned(), field: by.to_owned(), fault: Fault::Recursive });
+            let refused = found.map(|(builder, by)| CodegenError::Field { builder: builder.to_owned(), field: by.to_owned(), fault: FieldFault::Recursive });
             refused.collect::<Vec<_>>().into_iter()
         }
 
@@ -173,7 +173,7 @@ impl<'description> Description<'description> {
             let first = rows.iter().rev().map(|(_, _, attach)| (attach.shape, attach.row)).collect::<BTreeMap<_, _>>();
             let refused = rows.iter().filter(|(_, _, attach)| first.get(attach.shape).is_some_and(|row| *row != attach.row));
             let refused = refused.map(|(builder, field, _)| (*builder, *field));
-            let refused = refused.map(|(builder, field)| CodegenError::Field { builder: builder.to_owned(), field: field.to_owned(), fault: Fault::Unattached });
+            let refused = refused.map(|(builder, field)| CodegenError::Field { builder: builder.to_owned(), field: field.to_owned(), fault: FieldFault::Unattached });
             refused.map(Err).collect::<Validated<Vec<()>, _>>().map(|_| first)
         }
 
@@ -193,12 +193,12 @@ impl<'description> Description<'description> {
             let unreached = nodes.filter(|(_, _, node, listed)| *listed || unmade(node));
             let unreached = unreached.map(|(builder, field, _, _)| (builder, field)).collect::<BTreeSet<_>>();
             let refused = unreached.into_iter().map(|(builder, field)| (builder.to_owned(), field.to_owned()));
-            refused.map(|(builder, field)| CodegenError::Field { builder, field, fault: Fault::Uncalled })
+            refused.map(|(builder, field)| CodegenError::Field { builder, field, fault: FieldFault::Uncalled })
         }
 
         let Root { title, mut shapes, node: root } = serde_path_to_error::deserialize(description).map_err(CodegenError::from)?;
         if shapes.insert(title, root).is_some() {
-            return Err(CodegenError::Name { name: title.to_owned(), fault: Named::Twice }.into());
+            return Err(CodegenError::Name { name: title.to_owned(), fault: NameFault::Twice }.into());
         }
         let references = shapes.iter().flat_map(|(from, node)| references(from, node)).collect::<Vec<_>>();
         let narrowing = references.iter().filter(|reference| !reference.required.is_empty());
@@ -319,13 +319,13 @@ fn build<'shape, 'description>(scope: Scope<'shape, 'description>, candidate: &C
                 if let Shape::Named { name: identity, required: _ } = &placed.node.shape
                     && let Some(&(word, part)) = scope.kinds.get(identity) =>
                 Ok(ParameterKind::Name { word, part }),
-            (true, Some(Role::Identity)) => refused(Fault::Kindless),
-            (false, Some(Role::Identity)) => refused(Fault::Unnamed),
-            (true, Some(Role::Fill(_))) => refused(Fault::Filled),
+            (true, Some(Role::Identity)) => refused(FieldFault::Kindless),
+            (false, Some(Role::Identity)) => refused(FieldFault::Unnamed),
+            (true, Some(Role::Fill(_))) => refused(FieldFault::Filled),
             (false, Some(Role::Fill(fill))) => Ok(ParameterKind::Kernel(*fill)),
             (true, Some(Role::Builder { name: _, module: _, positional: _ } | Role::Kind { word: _, part: _ } | Role::Key(_) | Role::Attach(_) | Role::Uncalled(_) | Role::Forms(_)) | None)
                 if !strict(field) =>
-                refused(Fault::Unspelled),
+                refused(FieldFault::Unspelled),
             (true, Some(Role::Builder { name: _, module: _, positional: _ } | Role::Kind { word: _, part: _ } | Role::Key(_) | Role::Attach(_) | Role::Uncalled(_) | Role::Forms(_)) | None) =>
                 Ok(ParameterKind::Argument),
             (false, Some(Role::Builder { name: _, module: _, positional: _ } | Role::Kind { word: _, part: _ } | Role::Key(_) | Role::Attach(_) | Role::Uncalled(_) | Role::Forms(_)) | None) =>
@@ -431,7 +431,7 @@ fn build<'shape, 'description>(scope: Scope<'shape, 'description>, candidate: &C
         let kept = record.get(mark.field).is_some_and(|held| held.required || spoken(mark.field));
         let alone = mark.path.as_deref() == Some(&[Some(mark.field)]) && kept;
         let attach = alone.then(|| attachment(scope, made, identity, mark.node, reference)).flatten();
-        let unattached = || CodegenError::Field { builder: builder.to_owned(), field: mark.field.to_owned(), fault: Fault::Unattached };
+        let unattached = || CodegenError::Field { builder: builder.to_owned(), field: mark.field.to_owned(), fault: FieldFault::Unattached };
         Some(attach.map(|attach| (mark.field, attach)).ok_or_else(unattached))
     }
 
@@ -441,7 +441,7 @@ fn build<'shape, 'description>(scope: Scope<'shape, 'description>, candidate: &C
     let unbuilt = |fault| CodegenError::Builder { builder: name.to_owned(), fault };
     let builder = |made, form, keyed, attached| Builder { name, doc: node.doc, shape, root, form, made, keyed, attached };
     if !strict(name) {
-        return Err(unbuilt(Unbuilt::Unspelled).into());
+        return Err(unbuilt(BuilderFault::Unspelled).into());
     }
     if let Shape::Word(word) = node.shape {
         return match positional {
@@ -449,25 +449,25 @@ fn build<'shape, 'description>(scope: Scope<'shape, 'description>, candidate: &C
                 let builder = builder(Made::Word(word), None, Vec::new(), Vec::new());
                 Ok(Built { module: module.clone(), builder, served: Vec::new(), near: Vec::new() })
             }
-            [first, ..] => Err(refused(first, Fault::Absent).into()),
+            [first, ..] => Err(refused(first, FieldFault::Absent).into()),
         };
     }
     let variant = !union.is_empty();
-    let (tag, owner, record) = placed(scope, node, variant).ok_or_else(|| unbuilt(Unbuilt::Shape))?;
+    let (tag, owner, record) = placed(scope, node, variant).ok_or_else(|| unbuilt(BuilderFault::Shape))?;
     let tag = tag.map(|key| Tag { key, word: union.iter().find(|member| matches!(member.shape, Shape::Word(word) if word == key)).cloned() });
     let arguments = positional.iter().enumerate().map(|(index, wanted)| match record.get_key_value(wanted) {
-        Some(_) if positional.iter().take(index).any(|before| before == wanted) => Err(refused(wanted, Fault::Duplicate)),
+        Some(_) if positional.iter().take(index).any(|before| before == wanted) => Err(refused(wanted, FieldFault::Duplicate)),
         Some(entry) => Ok((true, entry)),
-        None => Err(refused(wanted, Fault::Absent)),
+        None => Err(refused(wanted, FieldFault::Absent)),
     });
     let options = record.iter().filter(|(field, _)| !positional.contains(field)).map(|entry| Ok((false, entry)));
     let placing = |(argument, (field, placed)): (bool, (&&'description str, &Field<'description>))| place(scope, name, argument, field, placed).map(|place| (*field, placed.clone(), place));
     let fields = iter::chain(arguments, options).map(|entry| entry.and_then(placing)).collect::<Validated<Vec<_>, _>>().ok()?;
     let unworded = match &tag {
-        Some(Tag { key: _, word: Some(_) }) => (!worded(scope, &fields)).then(|| unbuilt(Unbuilt::Word)),
+        Some(Tag { key: _, word: Some(_) }) => (!worded(scope, &fields)).then(|| unbuilt(BuilderFault::Word)),
         Some(Tag { key: _, word: None }) | None => None,
     };
-    let unordered = unordered(&fields).map(|field| refused(field, Fault::Order));
+    let unordered = unordered(&fields).map(|field| refused(field, FieldFault::Order));
     let made = Made::Record { tag, fields };
     let identity = naming(&made).and_then(|(_, placed, _, _)| {
         let Shape::Named { name: identity, required: _ } = &placed.node.shape else { return None };
@@ -512,11 +512,11 @@ fn identify<'description>(
     });
     let identified = |(name, &(word, _)): (&&'description str, &(&'description str, &'description str))| {
         let refused = |fault| CodegenError::Kind { kind: word.to_owned(), fault };
-        let Some(held @ [(shape, _), rest @ ..]) = makers.get(word).map(Vec::as_slice) else { return Err(refused(Unmade::Absent)) };
+        let Some(held @ [(shape, _), rest @ ..]) = makers.get(word).map(Vec::as_slice) else { return Err(refused(KindFault::Absent)) };
         let read = !referred.contains(*name) || held.iter().all(|(_, read)| *read);
         match (read, rest.iter().all(|(other, _)| other == shape)) {
-            (false, _) => Err(refused(Unmade::Misplaced)),
-            (true, false) => Err(refused(Unmade::Split)),
+            (false, _) => Err(refused(KindFault::Misplaced)),
+            (true, false) => Err(refused(KindFault::Split)),
             (true, true) => Ok((*name, Kind { word, shape })),
         }
     };
@@ -537,13 +537,13 @@ fn group<'description>(
                 return Ok(false);
             }
             if !worded(scope, fields) {
-                return Err(CodegenError::Builder { builder: builder.to_owned(), fault: Unbuilt::Word });
+                return Err(CodegenError::Builder { builder: builder.to_owned(), fault: BuilderFault::Word });
             }
             *held = Some(Node { doc: said.doc, role: None, shape: Shape::Word(word) });
             Ok(true)
         }
 
-        let twice = || CodegenError::Name { name: name.to_owned(), fault: Named::Twice };
+        let twice = || CodegenError::Name { name: name.to_owned(), fault: NameFault::Twice };
         let mut group = group.into_iter();
         let (mut first, mut second) = match (group.next(), group.next(), group.next()) {
             (Some(alone), None, _) => return Ok((alone, None)),
@@ -602,7 +602,7 @@ fn unspoken<'read, 'description>(
         let Shape::Named { name, required: _ } = &fields.get(key)?.node.shape else { return None };
         (narrowed.contains_key(name) && !spoken(key)).then_some(*name)
     });
-    unspoken.map(|name| CodegenError::Name { name: name.to_owned(), fault: Named::Narrowed })
+    unspoken.map(|name| CodegenError::Name { name: name.to_owned(), fault: NameFault::Narrowed })
 }
 
 fn strict(word: &str) -> bool {

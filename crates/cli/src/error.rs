@@ -150,8 +150,6 @@ pub(crate) enum EngineError {
     Driver(NEVec<DriverError>),
     #[error("could not write a value as JSON")]
     Encode(#[from] serde_json::Error),
-    #[error("could not place the file app `{app}` reads its resources through")]
-    Placed { app: Name, source: zirbana_codegen::ConfigError },
     #[error("could not write the file app `{app}` reads its resources through")]
     Resources { app: Name, source: zirbana_codegen::CodegenError },
     #[error("could not place the module app `{app}` reads its resources through")]
@@ -349,7 +347,8 @@ impl From<EngineError> for ExitCode {
             | EngineError::Unfixed { category: _ }
             | EngineError::Formless { category: _, member: _ } => Self::Unavailable,
             EngineError::Io { operation: Operation::Count, source: _ } | EngineError::System { fact: _, source: _ } => Self::OsErr,
-            EngineError::Encode(_) | EngineError::Resources { app: _, source: _ } | EngineError::Undrawn { instance: _, secrets: _ } => Self::Software,
+            EngineError::Resources { app: _, source } => source.into(),
+            EngineError::Encode(_) | EngineError::Undrawn { instance: _, secrets: _ } => Self::Software,
             EngineError::Log(_) | EngineError::Absent { environment: _, held: _ } | EngineError::Stranger { app: _, held: _ } | EngineError::Bucket { backend: _, fault: Unbucketed::Filed } =>
                 Self::Usage,
             EngineError::Definitions { found: Found::Neither } => Self::NoInput,
@@ -360,10 +359,7 @@ impl From<EngineError> for ExitCode {
             | EngineError::Unset(_)
             | EngineError::Bucket { backend: _, fault: Unbucketed::Tokenless }
             | EngineError::Secretless { project: _, config: _ } => Self::Config,
-            EngineError::Shaped { source: _, written: _ }
-            | EngineError::Refused { refusals: _, written: _ }
-            | EngineError::Placed { app: _, source: _ }
-            | EngineError::Unexposed { instance: _, secret: _ } => Self::DataErr,
+            EngineError::Shaped { source: _, written: _ } | EngineError::Refused { refusals: _, written: _ } | EngineError::Unexposed { instance: _, secret: _ } => Self::DataErr,
             EngineError::Decode { exchange: _, source: _ }
             | EngineError::Line(_)
             | EngineError::Unserved { exchange: _, answer: _ }

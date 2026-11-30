@@ -1,11 +1,14 @@
+#![feature(deref_patterns, iterator_try_collect, normalize_lexically)]
+
 use std::path::{NormalizeError, PathBuf};
 
 use nonempty_collections::NEVec;
+use sysexits::ExitCode;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
-pub enum Fault {
+pub enum FieldFault {
     #[display("is taken by position, and the shape holds no such field")]
     Absent,
     #[display("is taken by position, and the kernel fills it too")]
@@ -35,7 +38,7 @@ pub enum Fault {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
-pub enum Unbuilt {
+pub enum BuilderFault {
     #[display("makes a shape that is neither a record nor a word")]
     Shape,
     #[display("makes a word and a record of one tag, and its record holds other than one plain field it takes by position, which options follow only where it can be left out")]
@@ -45,7 +48,7 @@ pub enum Unbuilt {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
-pub enum Unmade {
+pub enum KindFault {
     #[display("no builder makes a thing of that kind")]
     Absent,
     #[display("a field refers to it, and a builder holds its identity elsewhere than field `id` of the untagged record it makes, the one place each kernel reads a reference")]
@@ -55,7 +58,7 @@ pub enum Unmade {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
-pub enum Named {
+pub enum NameFault {
     #[display("is referred to, and the description names no shape by it")]
     Unknown,
     #[display("names two things of one module")]
@@ -82,23 +85,15 @@ pub enum CodegenError {
         source: serde_path_to_error::Error<serde_json::Error>,
     },
     #[error("field `{field}` of builder `{builder}` {fault}")]
-    Field { builder: String, field: String, fault: Fault },
+    Field { builder: String, field: String, fault: FieldFault },
     #[error("builder `{builder}` {fault}")]
-    Builder { builder: String, fault: Unbuilt },
+    Builder { builder: String, fault: BuilderFault },
     #[error("the description declares kind `{kind}`, and {fault}")]
-    Kind { kind: String, fault: Unmade },
+    Kind { kind: String, fault: KindFault },
     #[error("name `{name}` {fault}")]
-    Name { name: String, fault: Named },
+    Name { name: String, fault: NameFault },
     #[error("could not format the source generated for `{}`", file.display())]
     Format { file: PathBuf },
-}
-
-impl From<CodegenError> for NEVec<CodegenError> {
-    fn from(value: CodegenError) -> Self { Self::new(value) }
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum ConfigError {
     #[error("`{}` is no JSON with comments and trailing commas, as TypeScript reads a config", config.display())]
     Text { config: PathBuf, source: jsonc_parser::errors::ParseError },
     #[error("`{}` holds no object of compiler options as TypeScript reads one", config.display())]
@@ -114,3 +109,41 @@ pub enum ConfigError {
     #[error("`{}` extends itself through the configs it extends", config.display())]
     Circular { config: PathBuf },
 }
+
+impl From<CodegenError> for NEVec<CodegenError> {
+    fn from(value: CodegenError) -> Self { Self::new(value) }
+}
+
+impl From<CodegenError> for ExitCode {
+    fn from(value: CodegenError) -> Self {
+        match value {
+            CodegenError::Shape { source: _ }
+            | CodegenError::Field { builder: _, field: _, fault: _ }
+            | CodegenError::Builder { builder: _, fault: _ }
+            | CodegenError::Kind { kind: _, fault: _ }
+            | CodegenError::Name { name: _, fault: _ }
+            | CodegenError::Format { file: _ } => Self::Software,
+            CodegenError::Text { config: _, source: _ }
+            | CodegenError::Options { config: _, source: _ }
+            | CodegenError::Pyproject { config: _, source: _ }
+            | CodegenError::Unresolved { config: _, extends: _ }
+            | CodegenError::Above { config: _, path: _, source: _ }
+            | CodegenError::Roots { config: _, root: _, place: _ }
+            | CodegenError::Circular { config: _ } => Self::DataErr,
+        }
+    }
+}
+
+// --- [COMPOSITION] ---------------------------------------------------------------------
+
+pub mod csharp;
+mod description;
+mod property;
+pub mod python;
+pub mod rust;
+mod schema;
+pub mod typescript;
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub use description::Description;

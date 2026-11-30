@@ -2,8 +2,8 @@
 
 [workspace]
 resolver = "3"
-members = ["crates/background-work/worker", "crates/catalog", "crates/cli", "crates/codegen", "crates/drivers", "crates/executor", "crates/interface/document", "crates/planner", "crates/providers", "crates/resolver", "crates/store", "crates/types", "live-tests", "tests", "xtask"]
-default-members = ["crates/background-work/worker", "crates/catalog", "crates/cli", "crates/codegen", "crates/drivers", "crates/executor", "crates/interface/document", "crates/planner", "crates/providers", "crates/resolver", "crates/store", "crates/types", "tests", "xtask"]
+members = ["crates/background-work/worker", "crates/catalog", "crates/cli", "crates/drivers", "crates/executor", "crates/interface/codegen", "crates/interface/document", "crates/planner", "crates/providers", "crates/resolver", "crates/store", "crates/types", "live-tests", "tests", "xtask"]
+default-members = ["crates/background-work/worker", "crates/catalog", "crates/cli", "crates/drivers", "crates/executor", "crates/interface/codegen", "crates/interface/document", "crates/planner", "crates/providers", "crates/resolver", "crates/store", "crates/types", "tests", "xtask"]
 
 [workspace.package]
 version = "0.0.0"
@@ -18,7 +18,7 @@ edition = "2024"
 
 zirbana-catalog = { path = "crates/catalog" }
 zirbana-cli = { path = "crates/cli", artifact = "bin" }
-zirbana-codegen = { path = "crates/codegen" }
+zirbana-codegen = { path = "crates/interface/codegen" }
 zirbana-document = { path = "crates/interface/document" }
 zirbana-drivers = { path = "crates/drivers" }
 zirbana-executor = { path = "crates/executor" }

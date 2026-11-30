@@ -10,7 +10,7 @@ use serde_json::Value;
 use serde_with::{OneOrMany, serde_as};
 use zirbana_document::Strict;
 
-use crate::ConfigError;
+use crate::CodegenError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -143,8 +143,8 @@ impl Config {
         names.into_iter().filter(move |entry| project(entry.as_ref())).map(move |entry| folder.join(entry.as_ref()))
     }
 
-    pub fn read(at: PathBuf, text: &str) -> Result<Self, ConfigError> {
-        fn packaged(at: &Path, within: &Path, slashed: &str) -> Result<Resolution, ConfigError> {
+    pub fn read(at: PathBuf, text: &str) -> Result<Self, CodegenError> {
+        fn packaged(at: &Path, within: &Path, slashed: &str) -> Result<Resolution, CodegenError> {
             let scoped = slashed.starts_with('@');
             let (name, rest) = match &slashed.splitn(if scoped { 3 } else { 2 }, '/').collect::<Vec<_>>() {
                 [scope, name, rest] if scoped => (format!("{scope}/{name}"), Some(*rest)),
@@ -153,7 +153,8 @@ impl Config {
             };
             let subpath = rest.map_or_else(|| ".".to_owned(), |rest| format!("./{rest}"));
             let folders = within.ancestors().filter(|ancestor| ancestor.file_name().is_none_or(|folder| folder != "node_modules"));
-            let packages = folders.map(|folder| folder.join("node_modules")).map(|folder| Ok(Package { root: normal(at, folder.join(&name))?, spec: normal(at, folder.join(slashed))? }));
+            let packages =
+                folders.map(|folder| folder.join("node_modules")).map(|folder| Ok::<_, CodegenError>(Package { root: normal(at, folder.join(&name))?, spec: normal(at, folder.join(slashed))? }));
             Ok(Resolution::Packages { subpath, packages: packages.collect::<Result<Vec<_>, _>>()? })
         }
 
@@ -169,12 +170,12 @@ impl Config {
             allow_non_finite_numbers: false,
             allow_extended_string_escapes: false,
         };
-        let value = jsonc_parser::parse_to_serde_value::<Value>(text, &JSONC).map_err(|source| ConfigError::Text { config: at.clone(), source })?;
+        let value = jsonc_parser::parse_to_serde_value::<Value>(text, &JSONC).map_err(|source| CodegenError::Text { config: at.clone(), source })?;
         let stated = serde_path_to_error::deserialize::<_, Option<Stated>>(Strict(value));
-        let stated = stated.map_err(|source| ConfigError::Options { config: at.clone(), source })?;
+        let stated = stated.map_err(|source| CodegenError::Options { config: at.clone(), source })?;
         let Stated { extends, options, include, files, exclude } = stated.unwrap_or_default();
         let within = at.with_file_name("");
-        let resolved = |spelled: String| -> Result<Extends, ConfigError> {
+        let resolved = |spelled: String| -> Result<Extends, CodegenError> {
             let slashed = spelled.replace('\\', "/");
             let parts = Path::new(&slashed).components().take(2).collect::<Vec<_>>();
             let resolution = match &parts {
@@ -212,7 +213,7 @@ fn json(named: &Path) -> bool { named.extension().is_some_and(|extension| extens
 
 fn configured(named: &Path) -> PathBuf { if json(named) { named.to_owned() } else { named.with_added_extension("json") } }
 
-fn normal(at: &Path, path: PathBuf) -> Result<PathBuf, ConfigError> { path.normalize_lexically().map_err(|source| ConfigError::Above { config: at.to_owned(), path, source }) }
+fn normal(at: &Path, path: PathBuf) -> Result<PathBuf, CodegenError> { path.normalize_lexically().map_err(|source| CodegenError::Above { config: at.to_owned(), path, source }) }
 
 fn exported<'target>(exports: &'target Target, subpath: &'target str) -> Vec<String> {
     fn targets(target: &Target, middle: &str) -> Vec<String> {
@@ -248,13 +249,13 @@ fn exported<'target>(exports: &'target Target, subpath: &'target str) -> Vec<Str
     chosen.map_or_else(Vec::new, |(target, middle)| targets(target, middle))
 }
 
-pub fn path(folder: &Path, configs: &BTreeMap<PathBuf, Config>, manifests: &BTreeMap<PathBuf, String>) -> Result<PathBuf, ConfigError> {
-    fn chained<'map>(config: &'map Config, configs: &'map BTreeMap<PathBuf, Config>, manifests: &BTreeMap<PathBuf, String>, seen: &[&'map Path]) -> Result<Vec<&'map Config>, ConfigError> {
+pub fn path(folder: &Path, configs: &BTreeMap<PathBuf, Config>, manifests: &BTreeMap<PathBuf, String>) -> Result<PathBuf, CodegenError> {
+    fn chained<'map>(config: &'map Config, configs: &'map BTreeMap<PathBuf, Config>, manifests: &BTreeMap<PathBuf, String>, seen: &[&'map Path]) -> Result<Vec<&'map Config>, CodegenError> {
         let bases = config.extends.iter().map(|extends| {
-            let unresolved = || ConfigError::Unresolved { config: config.at.clone(), extends: extends.spelled.clone() };
+            let unresolved = || CodegenError::Unresolved { config: config.at.clone(), extends: extends.spelled.clone() };
             let (at, extended) = extends.candidates(manifests).iter().find_map(|candidate| configs.get_key_value(candidate)).ok_or_else(unresolved)?;
             if seen.contains(&at.as_path()) {
-                return Err(ConfigError::Circular { config: at.clone() });
+                return Err(CodegenError::Circular { config: at.clone() });
             }
             chained(extended, configs, manifests, &[seen, slice::from_ref(&at.as_path())].concat())
         });
@@ -290,7 +291,7 @@ pub fn path(folder: &Path, configs: &BTreeMap<PathBuf, Config>, manifests: &BTre
         }
     }
     fn parts(path: &Path) -> Vec<&[u8]> { path.components().map(|component| component.as_os_str().as_encoded_bytes()).collect() }
-    let normal = folder.normalize_lexically().map_err(|source| ConfigError::Above { config: folder.to_owned(), path: folder.to_owned(), source })?;
+    let normal = folder.normalize_lexically().map_err(|source| CodegenError::Above { config: folder.to_owned(), path: folder.to_owned(), source })?;
     let file = |root: &Path| root.join("zirbana/resources.ts");
     let fits = |pattern: &Path, target: &Path, usage: Usage| {
         let components = parts(pattern);
@@ -320,7 +321,7 @@ pub fn path(folder: &Path, configs: &BTreeMap<PathBuf, Config>, manifests: &BTre
             let within = declared.at.parent().unwrap_or(&normal);
             let configured = spelled.strip_prefix("${configDir}").map(|rest| normal.join(rest.trim_start_matches('/')));
             let path = configured.unwrap_or_else(move || within.join(&spelled));
-            path.normalize_lexically().map_err(|source| ConfigError::Above { config: declared.at.clone(), path, source })
+            path.normalize_lexically().map_err(|source| CodegenError::Above { config: declared.at.clone(), path, source })
         };
         let last = |field: fn(&Config) -> Option<&Vec<String>>| {
             let stated = chain.iter().rev().find_map(|declared| field(declared).map(move |items| (declared, items)));
@@ -337,7 +338,7 @@ pub fn path(folder: &Path, configs: &BTreeMap<PathBuf, Config>, manifests: &BTre
         let exclude = last(|stated| stated.exclude.as_ref())?;
         Ok((at, root.unwrap_or_else(|| normal.clone()), Project { include, files, exclude }))
     });
-    let projects = projects.collect::<Result<Vec<_>, ConfigError>>()?;
+    let projects = projects.collect::<Result<Vec<_>, CodegenError>>()?;
     let entered = |project: &Project, root: &Path| {
         let single = |entry: &&PathBuf| {
             let wild = entry.as_os_str().as_encoded_bytes().iter().any(|byte| b"*?".contains(byte));
@@ -350,7 +351,7 @@ pub fn path(folder: &Path, configs: &BTreeMap<PathBuf, Config>, manifests: &BTre
     let place = counted.min_by_key(|root| Reverse(root.components().count())).unwrap_or(&normal);
     let refused = projects.iter().find(|(_, root, project)| (counts(root, project) || holds(project, &file(place))) && !place.starts_with(root));
     match refused {
-        Some((config, root, _)) => Err(ConfigError::Roots { config: (*config).clone(), root: root.clone(), place: place.clone() }),
+        Some((config, root, _)) => Err(CodegenError::Roots { config: (*config).clone(), root: root.clone(), place: place.clone() }),
         None => Ok(file(place)),
     }
 }

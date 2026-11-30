@@ -7,7 +7,7 @@ use genco::tokens::quoted;
 use heck::{AsShoutySnakeCase, AsSnakeCase, AsUpperCamelCase};
 use zirbana_document::{App, Category, Need, given};
 
-use crate::{Read, Valued, form, header, malformed, record, records, request, settings, unread, unset, valued};
+use crate::property::{PropertyBinding, PropertyType, form, header, malformed, record, records, request, settings, unread, unset, valued};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -71,13 +71,13 @@ fn structure(doc: &str, name: &str, fields: &[Field]) -> rust::Tokens {
 #[expect(clippy::literal_string_with_formatting_args, reason = "Each such literal is a `format!` call of the module this writes, which genco prints as its tokens")]
 pub fn written(app: &App) -> Result<String, fmt::Error> {
     fn declared(name: &str, need: &Need<'_>) -> rust::Tokens {
-        let read = valued(need).map(|Valued { property, variable: _, read, hidden }| {
+        let read = valued(need).map(|PropertyBinding { property, variable: _, read, hidden }| {
             let field = AsSnakeCase(property.to_string()).to_string();
             let (typed, reading) = match read {
-                Read::Text => (quote!(String), quote!(read.text($(&field)))),
-                Read::Port => (quote!(NonZero<u16>), quote!(read.port($(&field)))),
-                Read::Word => (quote!($(AsUpperCamelCase(need.member.to_string()).to_string())), quote!(read.word($(&field)))),
-                Read::Flag => (quote!(bool), quote!(read.flag($(&field)))),
+                PropertyType::Text => (quote!(String), quote!(read.text($(&field)))),
+                PropertyType::Port => (quote!(NonZero<u16>), quote!(read.port($(&field)))),
+                PropertyType::Word => (quote!($(AsUpperCamelCase(need.member.to_string()).to_string())), quote!(read.word($(&field)))),
+                PropertyType::Flag => (quote!(bool), quote!(read.flag($(&field)))),
             };
             let held = Field { doc: format!("/// Property `{property}`."), name: field.clone(), typed, built: quote!($(&field)?), hidden };
             (held, Reading { name: field, read: reading })
@@ -103,12 +103,12 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
                 $("///")
                 $("/// [`Unset`] names every property `lookup` lacks or holds malformed.")
                 pub fn read(lookup: &dyn Fn(&str) -> Option<String>) -> Result<Self, Unset> {
-                    let mut read = Read { lookup: &|name: &str| lookup(name).ok_or(env::VarError::NotPresent), faults: Vec::new() };
+                    let mut read = PropertyType { lookup: &|name: &str| lookup(name).ok_or(env::VarError::NotPresent), faults: Vec::new() };
                     let found = Self::of(&mut read, [$(for property in names join (, ) => $property)]);
                     read.done(found)
                 }
 
-                fn of(read: &mut Read<'_>, [$(for reading in &readings join (, ) => $(&reading.name))]: [&str; $count]) -> Option<Self> {
+                fn of(read: &mut PropertyType<'_>, [$(for reading in &readings join (, ) => $(&reading.name))]: [&str; $count]) -> Option<Self> {
                     $(found(&readings, &fields))
                 }
             }
@@ -141,11 +141,11 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
     let entries = iter::chain(needs, set).collect::<Vec<_>>();
     let readings = iter::chain(readings, settings).collect::<Vec<_>>();
     let words = given.iter().flat_map(|(_, need)| valued(need).map(|valued| (valued.read, need.member))).filter_map(|(read, member)| match read {
-        Read::Word => Some((AsUpperCamelCase(member.to_string()).to_string(), member)),
-        Read::Text | Read::Port | Read::Flag => None,
+        PropertyType::Word => Some((AsUpperCamelCase(member.to_string()).to_string(), member)),
+        PropertyType::Text | PropertyType::Port | PropertyType::Flag => None,
     });
     let words = words.collect::<BTreeSet<_>>();
-    let shown = |read: Read| malformed("{name}", "{text:?}", form(read).unwrap_or("\"{word}\""));
+    let shown = |read: PropertyType| malformed("{name}", "{text:?}", form(read).unwrap_or("\"{word}\""));
     let tokens: rust::Tokens = quote! {
         $(format!("// {}", header(app)))
         $(format!("//! What app `{name}` requested in its declaration, read from the variables the engine sets."))
@@ -169,7 +169,7 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
         $(structure(&format!("/// What app `{name}` requested, one field per key of its `needs` and per setting."), "Resources", &entries))
 
         impl Resources {
-            fn of($(if readings.is_empty() { _read } else { read }): &mut Read<'_>) -> Option<Self> {
+            fn of($(if readings.is_empty() { _read } else { read }): &mut PropertyType<'_>) -> Option<Self> {
                 $(found(&readings, &entries))
             }
         }
@@ -180,7 +180,7 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
         $("///")
         $("/// [`Unset`] names every variable missing or malformed.")
         pub fn resources() -> Result<Resources, Unset> {
-            let mut read = Read { lookup: &|name: &str| env::var(name), faults: Vec::new() };
+            let mut read = PropertyType { lookup: &|name: &str| env::var(name), faults: Vec::new() };
             let found = Resources::of(&mut read);
             read.done(found)
         }
@@ -207,12 +207,12 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
         pub type Fixture<R> = (&'static str, fn(&dyn Fn(&str) -> Option<String>) -> Result<R, Unset>);
 
         $("/// A lookup of each value by its name, and each value it lacks or holds malformed, each read yielding its value or, with its fault kept, none.")
-        struct Read<'lookup> {
+        struct PropertyType<'lookup> {
             lookup: &'lookup dyn Fn(&str) -> Result<String, env::VarError>,
             faults: Vec<String>,
         }
 
-        impl Read<'_> {
+        impl PropertyType<'_> {
             fn text(&mut self, name: &str) -> Option<String> {
                 let fault = match (self.lookup)(name) {
                     Ok(text) => return Some(text),
@@ -227,7 +227,7 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
                 let text = self.text(name)?;
                 let port = Some(&text).filter(|text| !text.starts_with(['0', '+'])).and_then(|text| text.parse().ok());
                 port.or_else(|| {
-                    self.faults.push(format!($(quoted(shown(Read::Port)))));
+                    self.faults.push(format!($(quoted(shown(PropertyType::Port)))));
                     None
                 })
             }
@@ -237,7 +237,7 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
                 if text == word.to_string() {
                     return Some(word);
                 }
-                self.faults.push(format!($(quoted(shown(Read::Word)))));
+                self.faults.push(format!($(quoted(shown(PropertyType::Word)))));
                 None
             }
 
@@ -247,7 +247,7 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
                     "true" => Some(true),
                     "false" => Some(false),
                     _ => {
-                        self.faults.push(format!($(quoted(shown(Read::Flag)))));
+                        self.faults.push(format!($(quoted(shown(PropertyType::Flag)))));
                         None
                     }
                 }

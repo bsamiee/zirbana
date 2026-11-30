@@ -9,7 +9,8 @@ use heck::AsSnakeCase;
 use serde::Deserialize;
 use zirbana_document::{App, Need, Property, VariableName, given};
 
-use crate::{ConfigError, Read, Valued, form, header, malformed, reads, record, records, request, settings, unread, unset, valued};
+use crate::CodegenError;
+use crate::property::{PropertyBinding, PropertyType, form, header, malformed, reads, record, records, request, settings, unread, unset, valued};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -134,13 +135,13 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
     let spelled = |property: Property| AsSnakeCase(property.to_string()).to_string();
     let text = |name: &str, hidden: bool| if hidden { quote!($name: str = $field(repr=False)) } else { quote!($name: str) };
     let declared = |class: &str, need: &Need<'_>| {
-        let lines = valued(need).map(|Valued { property, variable: _, read, hidden }| {
+        let lines = valued(need).map(|PropertyBinding { property, variable: _, read, hidden }| {
             let name = spelled(property);
             match read {
-                Read::Text => text(&name, hidden),
-                Read::Port => quote!($name: int),
-                Read::Word => quote!($name: $(python::import("typing", "Literal").qualified())[$(quoted(need.member.to_string()))]),
-                Read::Flag => quote!($name: bool),
+                PropertyType::Text => text(&name, hidden),
+                PropertyType::Port => quote!($name: int),
+                PropertyType::Word => quote!($name: $(python::import("typing", "Literal").qualified())[$(quoted(need.member.to_string()))]),
+                PropertyType::Flag => quote!($name: bool),
             }
         });
         quote! {
@@ -149,11 +150,11 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
                 $(for line in lines => $line$['\r'])
         }
     };
-    let reader = |need: &Need<'_>, variable: &VariableName, read: Read| match read {
-        Read::Text => quote!(text($(quoted(variable.to_string())))),
-        Read::Port => quote!(port($(quoted(variable.to_string())))),
-        Read::Word => quote!(word($(quoted(variable.to_string())), $(quoted(need.member.to_string())))),
-        Read::Flag => quote!(flag($(quoted(variable.to_string())))),
+    let reader = |need: &Need<'_>, variable: &VariableName, read: PropertyType| match read {
+        PropertyType::Text => quote!(text($(quoted(variable.to_string())))),
+        PropertyType::Port => quote!(port($(quoted(variable.to_string())))),
+        PropertyType::Word => quote!(word($(quoted(variable.to_string())), $(quoted(need.member.to_string())))),
+        PropertyType::Flag => quote!(flag($(quoted(variable.to_string())))),
     };
     let given = given(app).collect::<Vec<_>>();
     let needs = given.iter().map(|(key, need)| (AsSnakeCase(key.as_ref()).to_string(), record(need.category, need.widening), need)).collect::<Vec<_>>();
@@ -162,13 +163,13 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
     let typed = needs.iter().map(|(name, class, _)| quote!($name: $class));
     let typed = typed.chain(settings.iter().map(|(name, _, hidden)| text(name, *hidden))).collect::<Vec<_>>();
     let found = needs.iter().map(|(name, class, need)| {
-        let values = valued(need).map(|Valued { property, variable, read, hidden: _ }| (spelled(property), reader(need, variable, read)));
+        let values = valued(need).map(|PropertyBinding { property, variable, read, hidden: _ }| (spelled(property), reader(need, variable, read)));
         quote!($name=$class($(for (property, value) in values join (, ) => $property=$value)),)
     });
     let found = found.chain(settings.iter().map(|(name, variable, _)| quote!($name=text($(quoted(variable.to_string()))),)));
     let refused = format!(r#"raise LookupError(f"{}")"#, unread(app.id.name(), "{', '.join(refused)}"));
-    let formed = |read: Read| form(read).map(|form| quote!($(quoted(form))));
-    let (port, flag) = (formed(Read::Port), formed(Read::Flag));
+    let formed = |read: PropertyType| form(read).map(|form| quote!($(quoted(form))));
+    let (port, flag) = (formed(PropertyType::Port), formed(PropertyType::Flag));
     let body = if reads.is_empty() {
         quote!(return Resources())
     } else {
@@ -179,18 +180,18 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
                 if (value := $(python::import("os", "environ")).get(name)) is None:
                     refused.append($(format!(r#"f"{}""#, unset("{name}"))))
                 return value
-            $(if reads.iter().any(|held| !matches!(held, Read::Text)) {
+            $(if reads.iter().any(|held| !matches!(held, PropertyType::Text)) {
                 $['\n']
                 def malformed(name: str, value: str, form: str, /) -> None:
                     shown = $dumps(value, ensure_ascii=False)
                     refused.append($(format!(r#"f"{}""#, malformed("{name}", "{shown}", "{form}"))))
             })
-            $(if reads.contains(&Read::Text) {
+            $(if reads.contains(&PropertyType::Text) {
                 $['\n']
                 def text(name: str, /) -> str:
                     return read(name) or ""
             })
-            $(if reads.contains(&Read::Port) {
+            $(if reads.contains(&PropertyType::Port) {
                 $['\n']
                 def port(name: str, /) -> int:
                     match read(name):
@@ -202,14 +203,14 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
                             malformed(name, value, $port)
                             return 0
             })
-            $(if reads.contains(&Read::Word) {
+            $(if reads.contains(&PropertyType::Word) {
                 $['\n']
                 def word[Word: str](name: str, member: Word, /) -> Word:
                     if (value := read(name)) is not None and value != member:
                         malformed(name, value, $dumps(member))
                     return member
             })
-            $(if reads.contains(&Read::Flag) {
+            $(if reads.contains(&PropertyType::Flag) {
                 $['\n']
                 def flag(name: str, /) -> bool:
                     match read(name):
@@ -261,8 +262,8 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
     tokens.to_file_string().map(|source| format!("# {}\n\n{source}", header(app)))
 }
 
-pub fn packages(folder: &Path, config: &str) -> Result<Packages, ConfigError> {
-    let refused = |source: toml::de::Error| ConfigError::Pyproject { config: folder.join(CONFIG), source: Box::new(source) };
+pub fn packages(folder: &Path, config: &str) -> Result<Packages, CodegenError> {
+    let refused = |source: toml::de::Error| CodegenError::Pyproject { config: folder.join(CONFIG), source: Box::new(source) };
     let Pyproject { project: Project { name }, system: System { backend }, tool } = toml::from_str(config).map_err(refused)?;
     let Tool { uv: Uv { backend: Modules { name: stated, root } }, hatch: Hatch { build }, maturin } = tool;
     let listed = build.targets.wheel.packages.unwrap_or(build.packages).into_iter().next();

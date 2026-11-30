@@ -1,5 +1,5 @@
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
+pub mod app_file;
 pub mod builders;
-pub mod resources;
 pub(crate) mod types;

@@ -6,6 +6,7 @@ description = "Per language: builders of a declaring package, and the file each 
 publish = false
 
 [lib]
+path    = "lib.rs"
 test    = false # Every test reads the crate from `tests` as a consumer does, so the library's own harness would build no test
 doctest = false # No doc comment holds an example to run
 
@@ -19,6 +20,7 @@ serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
 serde_with.workspace = true
+sysexits.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 validated.workspace = true

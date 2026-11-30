@@ -12,7 +12,7 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use zirbana_codegen::typescript::tsconfig::Config;
-use zirbana_codegen::{ConfigError, csharp, python, rust, typescript};
+use zirbana_codegen::{CodegenError, csharp, python, rust, typescript};
 use zirbana_document::{App, DocumentError};
 
 use crate::document::decode;
@@ -133,7 +133,7 @@ enum Failure {
     #[error(transparent)]
     Written(#[from] fmt::Error),
     #[error(transparent)]
-    Placed(#[from] ConfigError),
+    Placed(#[from] CodegenError),
     #[error(transparent)]
     Decoded(#[from] serde_path_to_error::Error<serde_json::Error>),
     #[error("`{}` takes no app file", project.display())]
@@ -204,7 +204,7 @@ return 0;
         }
         Language::Python => {
             let file = folder.path().join("resources.py");
-            fs_err::write(&file, python::resources::written(app)?)?;
+            fs_err::write(&file, python::app_file::written(app)?)?;
             let mut python = Command::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.venv/bin/python"));
             python.args(["-I", "-B", "-c", PYTHON]).arg(file).arg(read);
             python
@@ -300,14 +300,14 @@ fn snapshotted(project: &Path, language: &str, written: impl Fn(&Path, &str, &Ap
     Ok(cases.into_iter().collect::<Result<Vec<_>, _>>()?.into_iter().flatten().collect())
 }
 
-fn placed(files: &[(&str, &str)]) -> Result<PathBuf, ConfigError> {
+fn placed(files: &[(&str, &str)]) -> Result<PathBuf, CodegenError> {
     let configs = files.iter().map(|(path, text)| Config::read(PathBuf::from(path), text).map(|config| (PathBuf::from(path), config))).collect::<Result<BTreeMap<_, _>, _>>()?;
     typescript::tsconfig::path(Path::new(FOLDER), &configs, &BTreeMap::new())
 }
 
-fn packaged(pyproject: &str, held: &[&str]) -> Result<PathBuf, ConfigError> {
+fn packaged(pyproject: &str, held: &[&str]) -> Result<PathBuf, CodegenError> {
     let held = held.iter().map(|package| Path::new(package).join("__init__.py")).collect::<BTreeSet<_>>();
-    Ok(python::resources::packages(Path::new(API), pyproject)?.path(&held))
+    Ok(python::app_file::packages(Path::new(API), pyproject)?.path(&held))
 }
 
 // --- [READING]
@@ -474,7 +474,7 @@ r.db.port = 1  # pyright: ignore[reportAttributeAccessIssue]  # ty: ignore[inval
 "#;
     let project = TempDir::new()?;
     let (file, server) = (project.path().join("resources.py"), project.path().join("server.py"));
-    fs_err::write(&file, python::resources::written(&stated(PORTFOLIO, "portfolio")?)?)?;
+    fs_err::write(&file, python::app_file::written(&stated(PORTFOLIO, "portfolio")?)?)?;
     fs_err::write(&server, SERVER)?;
     typed(project.path(), &[file, server])
 }
@@ -618,8 +618,8 @@ fn typescript_app_file_of_every_definition_passes_tsc() -> Result<(), Failure> {
 fn python_app_file_of_every_definition_passes_pyright_and_ty() -> Result<(), Failure> {
     let project = TempDir::new()?;
     let files = snapshotted(project.path(), "python", |folder, _, app| {
-        let packages = python::resources::packages(folder, &format!("[project]\nname = \"{}\"", app.id.name()))?;
-        Ok((packages.path(&BTreeSet::new()), python::resources::written(app)?))
+        let packages = python::app_file::packages(folder, &format!("[project]\nname = \"{}\"", app.id.name()))?;
+        Ok((packages.path(&BTreeSet::new()), python::app_file::written(app)?))
     })?;
     typed(project.path(), &files)
 }
@@ -668,7 +668,7 @@ fn csharp_app_file_of_every_definition_passes_dotnet_build() -> Result<(), Failu
     &[(PROJECT, r#"{ "extends": "@acme/tsconfig" }"#), ("/repo/node_modules/@acme/tsconfig/tsconfig.json", r#"{ "compilerOptions": { "rootDir": "${configDir}/lib" } }"#)],
     "/repo/apps/portfolio/lib"
 )]
-fn typescript_file_sits_in_the_deepest_root_of_the_projects_holding_it(#[case] files: &[(&str, &str)], #[case] root: &str) -> Result<(), ConfigError> {
+fn typescript_file_sits_in_the_deepest_root_of_the_projects_holding_it(#[case] files: &[(&str, &str)], #[case] root: &str) -> Result<(), CodegenError> {
     assert_eq!(placed(files)?, Path::new(root).join("zirbana/resources.ts"), "each root as `tsc --showConfig` of TypeScript 7.1 gives it");
     Ok(())
 }
@@ -676,26 +676,29 @@ fn typescript_file_sits_in_the_deepest_root_of_the_projects_holding_it(#[case] f
 #[rstest]
 #[case::no_json_with_comments(
     &[(PROJECT, r#"{ "compilerOptions": { "rootDir": "src" "strict": true } }"#)],
-    |error: &ConfigError| matches!(error, ConfigError::Text { config, source: _ } if config == Path::new(PROJECT))
+    |error: &CodegenError| matches!(error, CodegenError::Text { config, source: _ } if config == Path::new(PROJECT))
 )]
-#[case::root_of_a_number(&[(PROJECT, r#"{ "compilerOptions": { "rootDir": 3 } }"#)], |error: &ConfigError| matches!(error, ConfigError::Options { config, source: _ } if config == Path::new(PROJECT)))]
+#[case::root_of_a_number(
+    &[(PROJECT, r#"{ "compilerOptions": { "rootDir": 3 } }"#)],
+    |error: &CodegenError| matches!(error, CodegenError::Options { config, source: _ } if config == Path::new(PROJECT))
+)]
 #[case::extends_naming_no_config_read(
     &[(PROJECT, r#"{ "extends": "./absent" }"#)],
-    |error: &ConfigError| matches!(error, ConfigError::Unresolved { config, extends } if config == Path::new(PROJECT) && extends == "./absent")
+    |error: &CodegenError| matches!(error, CodegenError::Unresolved { config, extends } if config == Path::new(PROJECT) && extends == "./absent")
 )]
 #[case::configs_extending_each_other(
     &[(PROJECT, r#"{ "extends": "./a.json" }"#), ("/repo/apps/portfolio/a.json", r#"{ "extends": "./tsconfig.json" }"#)],
-    |error: &ConfigError| matches!(error, ConfigError::Circular { config } if config == Path::new(PROJECT))
+    |error: &CodegenError| matches!(error, CodegenError::Circular { config } if config == Path::new(PROJECT))
 )]
 #[case::root_above_the_tree(
     &[(PROJECT, r#"{ "compilerOptions": { "rootDir": "../../../../out" } }"#)],
-    |error: &ConfigError| matches!(error, ConfigError::Above { config, path: _, source: _ } if config == Path::new(PROJECT))
+    |error: &CodegenError| matches!(error, CodegenError::Above { config, path: _, source: _ } if config == Path::new(PROJECT))
 )]
 #[case::root_a_base_states_from_its_own_folder(
     &[(PROJECT, r#"{ "extends": "../../tsconfig.base.json" }"#), ("/repo/tsconfig.base.json", r#"{ "compilerOptions": { "rootDir": "src" } }"#)],
-    |error: &ConfigError| matches!(error, ConfigError::Roots { config, root, place } if config == Path::new(PROJECT) && root == Path::new("/repo/src") && place == Path::new(FOLDER))
+    |error: &CodegenError| matches!(error, CodegenError::Roots { config, root, place } if config == Path::new(PROJECT) && root == Path::new("/repo/src") && place == Path::new(FOLDER))
 )]
-fn typescript_config_tsc_refuses_is_refused_naming_it(#[case] files: &[(&str, &str)], #[case] refused: fn(&ConfigError) -> bool) {
+fn typescript_config_tsc_refuses_is_refused_naming_it(#[case] files: &[(&str, &str)], #[case] refused: fn(&CodegenError) -> bool) {
     assert_matches!(placed(files), Err(error) if refused(&error), "the refusal and the config it names");
 }
 
@@ -722,7 +725,7 @@ fn typescript_config_tsc_refuses_is_refused_naming_it(#[case] files: &[(&str, &s
     &[],
     "/repo/apps/api/python/geo"
 )]
-fn python_file_sits_inside_the_package_its_build_backend_builds(#[case] pyproject: &str, #[case] held: &[&str], #[case] package: &str) -> Result<(), ConfigError> {
+fn python_file_sits_inside_the_package_its_build_backend_builds(#[case] pyproject: &str, #[case] held: &[&str], #[case] package: &str) -> Result<(), CodegenError> {
     assert_eq!(packaged(pyproject, held)?, Path::new(package).join("zirbana/__init__.py"), "DESIGN's package of the backend, with these `__init__.py` held");
     Ok(())
 }
@@ -731,7 +734,7 @@ fn python_file_sits_inside_the_package_its_build_backend_builds(#[case] pyprojec
 #[case::no_project_table("[tool.uv]\npackage = false")]
 #[case::modules_listed("[project]\nname = \"api\"\n\n[tool.uv.build-backend]\nmodule-name = [\"api\", \"worker\"]")]
 fn python_project_naming_no_one_package_is_refused_at_its_path(#[case] pyproject: &str) {
-    assert_matches!(packaged(pyproject, &[]), Err(ConfigError::Pyproject { config, source: _ }) if config == Path::new(API).join("pyproject.toml"));
+    assert_matches!(packaged(pyproject, &[]), Err(CodegenError::Pyproject { config, source: _ }) if config == Path::new(API).join("pyproject.toml"));
 }
 
 #[rstest]

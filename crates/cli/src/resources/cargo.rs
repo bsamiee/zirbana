@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 
 use cargo_metadata::{MetadataCommand, TargetKind};
 use zirbana_codegen::rust::MODULE;
-use zirbana_codegen::{IGNORE_FILE, IGNORE_TEXT};
+
+use crate::resources::{IGNORE_FILE, IGNORE_TEXT};
 
 // --- [MODELS] --------------------------------------------------------------------------
 

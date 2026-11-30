@@ -7,7 +7,7 @@ use genco::tokens::quoted;
 use heck::AsLowerCamelCase;
 use zirbana_document::{App, Category, Interface, Member, Property, given, interface, secret};
 
-use crate::{Read, form, header, malformed, reads, record, request, settings, unread, unset};
+use crate::property::{PropertyType, form, header, malformed, reads, record, request, settings, unread, unset};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -69,37 +69,37 @@ fn fields(category: Category, member: Member, variables: impl IntoIterator<Item 
     };
     let word = member.to_string();
     let read = variables.into_iter().map(|(property, variable)| {
-        let (typed, read) = match crate::read(property) {
-            Read::Text => (quote!(string), quote!(text($(quoted(variable))))),
-            Read::Port => (quote!(number), quote!(port($(quoted(variable))))),
-            Read::Word => (quote!($(quoted(&word))), quote!(word($(quoted(variable)), $(quoted(&word))))),
-            Read::Flag => (quote!(boolean), quote!(flag($(quoted(variable))))),
+        let (typed, read) = match crate::property::read(property) {
+            PropertyType::Text => (quote!(string), quote!(text($(quoted(variable))))),
+            PropertyType::Port => (quote!(number), quote!(port($(quoted(variable))))),
+            PropertyType::Word => (quote!($(quoted(&word))), quote!(word($(quoted(variable)), $(quoted(&word))))),
+            PropertyType::Flag => (quote!(boolean), quote!(flag($(quoted(variable))))),
         };
         Field { name: AsLowerCamelCase(property.to_string()).to_string(), typed, read, hidden: secret(property) }
     });
     read.chain(addressed).collect()
 }
 
-fn body(source: Option<&str>, typed: &str, found: &js::Tokens, reads: &BTreeSet<Read>, refused: &str) -> js::Tokens {
-    fn helper(read: Read) -> String {
+fn body(source: Option<&str>, typed: &str, found: &js::Tokens, reads: &BTreeSet<PropertyType>, refused: &str) -> js::Tokens {
+    fn helper(read: PropertyType) -> String {
         let refused = malformed("${name}", "${JSON.stringify(value)}", form(read).unwrap_or("${JSON.stringify(word)}")).replace('`', "\\`");
         match read {
-            Read::Text => r#"const text = (name: string): string => read(name) ?? "";"#.to_owned(),
-            Read::Port => format!(
+            PropertyType::Text => r#"const text = (name: string): string => read(name) ?? "";"#.to_owned(),
+            PropertyType::Port => format!(
                 "const port = (name: string): number => {{
         const value = read(name);
         if (value !== undefined && !(/^[1-9][0-9]{{0,4}}$/u.test(value) && Number(value) <= 65535)) refused.push(`{refused}`);
         return Number(value);
     }};"
             ),
-            Read::Word => format!(
+            PropertyType::Word => format!(
                 "const word = <Word extends string>(name: string, word: Word): Word => {{
         const value = read(name);
         if (value !== undefined && value !== word) refused.push(`{refused}`);
         return word;
     }};"
             ),
-            Read::Flag => format!(
+            PropertyType::Flag => format!(
                 r#"const flag = (name: string): boolean => {{
         const value = read(name);
         if (value !== undefined && value !== "true" && value !== "false") refused.push(`{refused}`);
@@ -175,7 +175,7 @@ pub(crate) fn category(category: Category) -> ([String; 2], js::Tokens) {
     let held = fields(category, member, properties.iter().map(|property| (*property, property.to_string())));
     let found = literal(held.iter().map(|field| (field.name.as_str(), field.read.clone(), field.hidden)), true);
     let refused = format!("throw new Error(`{category} values cannot be read: ${{refused.join(\", \")}}`);");
-    let reads = properties.iter().map(|property| crate::read(*property)).collect::<BTreeSet<_>>();
+    let reads = properties.iter().map(|property| crate::property::read(*property)).collect::<BTreeSet<_>>();
     let read = body(None, &named, &found, &reads, &refused);
     let tokens = quote! {
         $(if held.iter().any(|field| field.hidden) => $SEALED$['\n'])

@@ -6,11 +6,17 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{self, Path, PathBuf, StripPrefixError};
 
 use zirbana_codegen::typescript::tsconfig::{Config, Extends};
-use zirbana_codegen::{CodegenError, IGNORE_FILE, IGNORE_TEXT, csharp, python, rust, typescript};
+use zirbana_codegen::{CodegenError, csharp, python, rust, typescript};
 use zirbana_document::{App, Base, Document, Name, Source};
 use zirbana_planner::folder::{Home, Own};
 
 use crate::error::EngineError;
+
+// --- [CONSTANTS] -----------------------------------------------------------------------
+
+pub(crate) const IGNORE_FILE: &str = ".gitignore";
+
+pub(crate) const IGNORE_TEXT: &[u8] = b"*\n";
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -32,7 +38,7 @@ pub(crate) fn kept(document: &Document, home: &Path) -> Result<Vec<PathBuf>, Eng
                 let reached = candidates.map(present).find_map(Result::transpose).transpose()?;
                 Ok(reached.filter(|(path, _)| seen.insert(path.clone())))
             }
-            let refused = |source| EngineError::Placed { app: app.clone(), source };
+            let refused = |source| EngineError::Resources { app: app.clone(), source };
             let within = path::absolute(folder)?;
             let names = fs_err::read_dir(&within)?.map(|entry| entry.map(|entry| entry.file_name())).collect::<io::Result<Vec<_>>>()?;
             let mut pending = Config::projects(&within, names).map(|at| fs_err::read_to_string(&at).map(|text| (at, text))).collect::<io::Result<Vec<_>>>()?;
@@ -51,8 +57,8 @@ pub(crate) fn kept(document: &Document, home: &Path) -> Result<Vec<PathBuf>, Eng
             }
         }
         fn pyproject(folder: &Path, app: &Name) -> Result<Option<PathBuf>, EngineError> {
-            let Some((_, text)) = present(folder.join(python::resources::CONFIG))? else { return Ok(None) };
-            let packages = python::resources::packages(folder, &text).map_err(|source| EngineError::Placed { app: app.clone(), source })?;
+            let Some((_, text)) = present(folder.join(python::app_file::CONFIG))? else { return Ok(None) };
+            let packages = python::app_file::packages(folder, &text).map_err(|source| EngineError::Resources { app: app.clone(), source })?;
             let held = packages.markers().map(|marker| match fs_err::metadata(&marker) {
                 Ok(metadata) => Ok(metadata.is_file().then_some(marker)),
                 Err(absent) if matches!(absent.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
@@ -65,7 +71,7 @@ pub(crate) fn kept(document: &Document, home: &Path) -> Result<Vec<PathBuf>, Eng
         let unrooted = |source| EngineError::Module { app: name.clone(), source };
         let (file, text) = match &app.source {
             Source::Base(Base::Node(package)) if fs_err::exists(package.folder.as_path())? => (tsconfig(package.folder.as_path(), name)?, typescript::resources::written(app)),
-            Source::Base(Base::Python(package)) if let Some(file) = pyproject(package.folder.as_path(), name)? => (file, python::resources::written(app)),
+            Source::Base(Base::Python(package)) if let Some(file) = pyproject(package.folder.as_path(), name)? => (file, python::app_file::written(app)),
             Source::Base(Base::Dotnet(dotnet))
                 if let Some((file, namespace)) = csharp::placed(dotnet.project.as_path())
                     && fs_err::exists(dotnet.project.as_path())? =>

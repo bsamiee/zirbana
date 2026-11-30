@@ -8,7 +8,7 @@ use genco::tokens::quoted;
 use heck::AsUpperCamelCase;
 use zirbana_document::{App, Category, Need, given};
 
-use crate::{Read, form, header, malformed, reads, record, records, request, settings, unread, unset, valued};
+use crate::property::{PropertyType, form, header, malformed, reads, record, records, request, settings, unread, unset, valued};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -54,31 +54,31 @@ pub fn namespace(stem: &str) -> String {
 }
 
 pub fn written(app: &App, namespace: &str) -> Result<String, fmt::Error> {
-    fn helper(read: Read) -> String {
+    fn helper(read: PropertyType) -> String {
         let refused = malformed("{name}", r#"\"{value}\""#, form(read).unwrap_or(r#"\"{word}\""#));
         match read {
-            Read::Text => r#"string Text(string name) => Read(name) ?? "";"#.to_owned(),
-            Read::Port => format!(
+            PropertyType::Text => r#"string Text(string name) => PropertyType(name) ?? "";"#.to_owned(),
+            PropertyType::Port => format!(
                 r#"int Port(string name)
         {{
-            string? value = Read(name);
+            string? value = PropertyType(name);
             if (value is [>= '1' and <= '9', ..] && int.TryParse(value, global::System.Globalization.NumberStyles.None, null, out int port) && port <= 65535) return port;
             if (value is not null) refused.Add($"{refused}");
             return 0;
         }}"#
             ),
-            Read::Word => format!(
+            PropertyType::Word => format!(
                 r#"string Word(string name, string word)
         {{
-            string? value = Read(name);
+            string? value = PropertyType(name);
             if (value is not null && value != word) refused.Add($"{refused}");
             return word;
         }}"#
             ),
-            Read::Flag => format!(
+            PropertyType::Flag => format!(
                 r#"bool Flag(string name)
         {{
-            string? value = Read(name);
+            string? value = PropertyType(name);
             if (value is "true") return true;
             if (value is not null and not "false") refused.Add($"{refused}");
             return false;
@@ -87,20 +87,20 @@ pub fn written(app: &App, namespace: &str) -> Result<String, fmt::Error> {
         }
     }
 
-    fn called(need: &Need<'_>, read: Read, variable: &str) -> csharp::Tokens {
+    fn called(need: &Need<'_>, read: PropertyType, variable: &str) -> csharp::Tokens {
         match read {
-            Read::Text => quote!(Text($(quoted(variable)))),
-            Read::Port => quote!(Port($(quoted(variable)))),
-            Read::Word => quote!(Word($(quoted(variable)), $(quoted(need.member.to_string())))),
-            Read::Flag => quote!(Flag($(quoted(variable)))),
+            PropertyType::Text => quote!(Text($(quoted(variable)))),
+            PropertyType::Port => quote!(Port($(quoted(variable)))),
+            PropertyType::Word => quote!(Word($(quoted(variable)), $(quoted(need.member.to_string())))),
+            PropertyType::Flag => quote!(Flag($(quoted(variable)))),
         }
     }
     fn nested(name: &str, need: &Need<'_>, namespace: &str) -> (csharp::Tokens, bool) {
-        const fn typed(read: Read) -> &'static str {
+        const fn typed(read: PropertyType) -> &'static str {
             match read {
-                Read::Text | Read::Word => "string",
-                Read::Port => "int",
-                Read::Flag => "bool",
+                PropertyType::Text | PropertyType::Word => "string",
+                PropertyType::Port => "int",
+                PropertyType::Flag => "bool",
             }
         }
 
@@ -173,7 +173,7 @@ pub fn written(app: &App, namespace: &str) -> Result<String, fmt::Error> {
     let helpers = reads(app, &given).into_iter().map(helper);
     let read = format!(
         r#"global::System.Collections.Generic.List<string> refused = [];
-        string? Read(string name)
+        string? PropertyType(string name)
         {{
             string? value = read(name);
             if (value is null) refused.Add($"{}");

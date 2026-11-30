@@ -1,5 +1,3 @@
-#![feature(deref_patterns, iterator_try_collect, normalize_lexically)]
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use heck::AsUpperCamelCase;
@@ -8,35 +6,29 @@ use zirbana_document::{App, Category, ClientType, Key, Name, Need, Property, Set
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Read {
+pub(crate) enum PropertyType {
     Text,
     Port,
     Word,
     Flag,
 }
 
-// --- [CONSTANTS] -----------------------------------------------------------------------
-
-pub const IGNORE_FILE: &str = ".gitignore";
-
-pub const IGNORE_TEXT: &[u8] = b"*\n";
-
 // --- [MODELS] --------------------------------------------------------------------------
 
-pub(crate) struct Valued<'app> {
+pub(crate) struct PropertyBinding<'app> {
     pub(crate) property: Property,
     pub(crate) variable: &'app VariableName,
-    pub(crate) read: Read,
+    pub(crate) read: PropertyType,
     pub(crate) hidden: bool,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) const fn read(property: Property) -> Read {
+pub(crate) const fn read(property: Property) -> PropertyType {
     match property {
-        Property::Port => Read::Port,
-        Property::Store => Read::Word,
-        Property::Tls => Read::Flag,
+        Property::Port => PropertyType::Port,
+        Property::Store => PropertyType::Word,
+        Property::Tls => PropertyType::Flag,
         Property::Host
         | Property::User
         | Property::Password
@@ -60,17 +52,17 @@ pub(crate) const fn read(property: Property) -> Read {
         | Property::ClientId
         | Property::ClientSecret
         | Property::Callback
-        | Property::Scopes => Read::Text,
+        | Property::Scopes => PropertyType::Text,
     }
 }
 
-pub(crate) fn valued<'need>(need: &'need Need<'_>) -> impl Iterator<Item = Valued<'need>> {
-    need.variables.iter().map(|(property, variable)| Valued { property: *property, variable, read: read(*property), hidden: secret(*property) })
+pub(crate) fn valued<'need>(need: &'need Need<'_>) -> impl Iterator<Item = PropertyBinding<'need>> {
+    need.variables.iter().map(|(property, variable)| PropertyBinding { property: *property, variable, read: read(*property), hidden: secret(*property) })
 }
 
-pub(crate) fn reads(app: &App, needs: &[(&Key, Need<'_>)]) -> BTreeSet<Read> {
+pub(crate) fn reads(app: &App, needs: &[(&Key, Need<'_>)]) -> BTreeSet<PropertyType> {
     let needed = needs.iter().flat_map(|(_, need)| valued(need)).map(|valued| valued.read);
-    needed.chain(app.settings.values().map(|_| Read::Text)).collect()
+    needed.chain(app.settings.values().map(|_| PropertyType::Text)).collect()
 }
 
 pub(crate) fn settings(app: &App) -> impl Iterator<Item = (&Key, VariableName, bool)> { app.settings.iter().map(|(key, setting)| (key, VariableName::from(key), matches!(setting, Setting::Secret))) }
@@ -100,25 +92,10 @@ pub(crate) fn unset(variable: &str) -> String { format!("{variable} is not set")
 
 pub(crate) fn malformed(variable: &str, value: &str, form: &str) -> String { format!("{variable} holds {value}, not {form}") }
 
-pub(crate) const fn form(read: Read) -> Option<&'static str> {
+pub(crate) const fn form(read: PropertyType) -> Option<&'static str> {
     match read {
-        Read::Port => Some("a port from 1 to 65535"),
-        Read::Flag => Some("true or false"),
-        Read::Text | Read::Word => None,
+        PropertyType::Port => Some("a port from 1 to 65535"),
+        PropertyType::Flag => Some("true or false"),
+        PropertyType::Text | PropertyType::Word => None,
     }
 }
-
-// --- [COMPOSITION] ---------------------------------------------------------------------
-
-pub mod csharp;
-mod description;
-mod error;
-pub mod python;
-pub mod rust;
-mod schema;
-pub mod typescript;
-
-// --- [EXPORTS] -------------------------------------------------------------------------
-
-pub use description::Description;
-pub use error::{CodegenError, ConfigError, Fault, Named, Unbuilt, Unmade};
