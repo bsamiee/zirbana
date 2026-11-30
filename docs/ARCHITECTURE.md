@@ -465,7 +465,7 @@ Types and their homes:
 - `document` groups concepts in folders under its root (`members`, `vendors`), a folder per concept of more than one module, each module private
 - `document` holds the session's wire types, so `xtask` generates their language types with no edge to `session`
 - Each vendor and member owns its option types in its own module of `document`, and each slot is a plain enum of its forms
-- `image` holds registry hosts and the credentials `DOCKER_AUTH_CONFIG` decodes to
+- `document` holds registry hosts and the variable name `DOCKER_AUTH_CONFIG`, and `image` the credentials it decodes to
 - Engine and description cannot disagree: they are the same types
 
 Codecs:
@@ -880,7 +880,8 @@ flowchart BT
     gateway["gateway"] --> document
     gateway --> worker
     gateway --> clients
-    deployment["deployment"] --> plan
+    deployment["deployment"] --> document
+    deployment --> plan
     deployment --> state
     deployment --> codegen
     deployment --> ssh
@@ -893,7 +894,10 @@ flowchart BT
     deployment --> vendors
     session["session"] --> deployment
     session --> document
+    session --> plan
     cli["zirbana-cli, the binary"] --> session
+    cli --> document
+    cli --> plan
     cli --> deployment
     cli --> codegen
     cli --> relay
@@ -913,12 +917,12 @@ Edges:
 - `docker`, `image`, `kubernetes`, `machine`, and `supervisor` read `ssh`, and `image` and `machine` read `docker`
 - `shares` reads `worker` for the work schema's installer, and `vendors` reads the `clients` packages
 - `relay` and `gateway` read `document`, `worker`, and the `clients` packages, `cli` alone reads them, and `deployment` renders their daemons with no edge to either
-- `deployment` reads `plan`, `state`, `codegen`, `ssh`, and every system crate
-- `session` reads `deployment` and `document`, and `cli` reads `session`, `deployment`, `codegen`, `relay`, and `gateway`, and stays a thin entry
+- `deployment` reads `document`, `plan`, `state`, `codegen`, `ssh`, and every system crate
+- `session` reads `deployment`, `document`, and `plan`, and `cli` reads `session`, `deployment`, `codegen`, `document`, `plan`, `relay`, and `gateway`, and stays a thin entry
 - `worker` reads no engine crate, and `worker-c` and the binding crates read `worker`
 - `xtask` reads `document`, `codegen`, and `worker` with its `schemars` feature, and no crate names `xtask`
 - `xtask` decodes `matrix.toml` and the pins itself, and `cargo xtask bump` runs `vendors`' binary `bump`, so `xtask` names no generated client
-- `zirbana-testing` reads no engine crate, and `zirbana-testing-engine` reads it and the engine binary through Cargo's artifact edge
+- `zirbana-testing` reads no engine crate, and `zirbana-testing-engine` reads it, `document`, `plan`, `ssh`, `docker`, and the engine binary through Cargo's artifact edge
 - `zirbana` of `packages/rust` names no engine crate and reaches the engine as a binary, building on stable Rust as a consumer's app does
 
 Pure crates `document`, `codegen`, and `plan` reach no I/O client, and `cargo xtask check` fails a resolved closure of theirs that reaches one, since `deny.toml` wrappers check direct edges alone.
@@ -931,7 +935,7 @@ Suites sit under `tests/` mirroring `crates/`, one per tested crate, each on the
 - Suites exist only for crates holding real cases, and a case stays where it fails for a fault a person could make and no other case fails for it
 - Support splits by toolchain, since Cargo's artifact edge builds the nightly engine under whatever `rustc` runs
 - `zirbana-testing` builds on stable and reads no engine crate, so the worker suite builds on stable
-- `zirbana-testing-engine` holds the engine binary, one Docker reach, and one Lima stand-in
+- `zirbana-testing-engine` holds the engine binary, one Docker reach, one Lima stand-in, the remote machine fixture, and the decode helpers
 - Databases per case come from SQLx's test facilities, and installation cases run the worker's own installer
 - Cleanup runs apart from the feature under test, and a serialization constraint goes only after its shared resource does
 - One independently written case list runs over `memory()` and PostgreSQL, with PostgreSQL-only cases for transactions, recovery, migration
