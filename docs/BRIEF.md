@@ -24,15 +24,19 @@ Consumers state what they want, and Zirbana holds everything else: correct setti
 
 Published pieces form one product:
 
-| [INDEX] | [PIECE]           | [IS]                                                   | [CONSUMER_SEES]                                      |
-| :-----: | :---------------- | :----------------------------------------------------- | :--------------------------------------------------- |
-|  [01]   | Engine            | One program holding every piece of logic, with a CLI   | Binary its declaring package brings                  |
-|  [02]   | Declaring package | Typed declarations in one language                     | `zirbana`, development dependency with fixtures, CLI |
-|  [03]   | Worker library    | Code receiving and sending a program's background work | Production dependency of an app with such work       |
+| [INDEX] | [PIECE]           | [IS]                                                   | [CONSUMER_SEES]                                             |
+| :-----: | :---------------- | :----------------------------------------------------- | :---------------------------------------------------------- |
+|  [01]   | Engine            | One program holding every piece of logic, with a CLI   | Binary its declaring package brings                         |
+|  [02]   | Declaring package | Typed declarations in one language                     | `zirbana`, development dependency with fixtures and the CLI |
+|  [03]   | Worker library    | Code receiving and sending a program's background work | Production dependency of an app with such work              |
 
-Zirbana is an SDK and an API at once. Logic exists once, in the engine, each declaring package is a typed interface to it in one language, and a consumer in TypeScript, Python, C#, or Rust gets identical behavior.
+Rust's `zirbana` crate fetches its pinned engine release at first use, since crates.io holds no binary and Cargo puts no dependency's binary on `PATH`.
 
-App code reads what its declaration requested through names and types of its own language, from one file per app that the engine writes and Git ignores. No project commits generated output, and reading needs no piece of Zirbana in production.
+Zirbana is an SDK and an API at once. Logic exists once: in the engine, in the programs it deploys (the relay), and in the worker library, and each declaring package and binding is a typed interface to them in one language, and a consumer in TypeScript, Python, C#, or Rust gets identical behavior.
+
+App code reads what its declaration requested through names and types of its own language, from one file per app that the engine writes and Git ignores. Reading an app file needs no piece of Zirbana in production, and an app with background work takes the worker library as its production dependency.
+
+No project commits generated output but the CI workflow GitHub reads from the repository and its lock, which the engine writes, `check` refuses when stale, and no person edits.
 
 ## [02]-[AUDIENCE]
 
@@ -68,7 +72,7 @@ Across ten companies of different kinds, one product keeps 14 to 40 hand-written
 
 ## [04]-[COMPANIES]
 
-Ten companies built from nothing test every design, each taking the newest of everything a team starting today would pin. A design that makes any of them write a second file, or move code as it grows to more machines, a cluster, a region, or a vendor's form, is refused:
+Ten companies built from nothing test every design, each taking the newest of everything a team starting today would pin. A design that makes any of them write a second format or tool file, or move code as it grows to more machines, a cluster, a region, or a vendor's form, is refused:
 
 | [INDEX] | [COMPANY]          | [IS]                                            | [DIFFERS_BY]                                                   |
 | :-----: | :----------------- | :---------------------------------------------- | :------------------------------------------------------------- |
@@ -187,16 +191,16 @@ Peers are products whose approach Zirbana studies for how it does the work, then
 
 ### [06.5]-[NETWORK_AND_IDENTITY]
 
-| [INDEX] | [PEER]              | [DOES]                                         | [ZIRBANA_TAKES]                                      |
-| :-----: | :------------------ | :--------------------------------------------- | :--------------------------------------------------- |
-|  [01]   | Pangolin            | Tunnel, proxy, certificates, access in a UI    | One value over edge, private network, and identity   |
-|  [02]   | Caddy, certmagic    | Atomic configuration load, shared certificates | One order per name under a fencing lock, ARI renewal |
-|  [03]   | `lego`              | ACME with DNS-01 across providers              | CNAME-delegated challenges, propagation checks       |
-|  [04]   | DNSControl, octoDNS | Zones as code, plans refused past a threshold  | Safe change order, refusal past a share of records   |
-|  [05]   | `external-dns`      | Records owned through TXT entries              | Ownership per record, held in Zirbana's store        |
-|  [06]   | Tailscale           | WireGuard mesh with grants, SSH, and Services  | Reach by name, service addresses apart from machines |
-|  [07]   | SOPS, OpenBao       | Encrypted records, leases, dynamic credentials | Data key per record, record MAC, leases              |
-|  [08]   | CrowdSec, Coraza    | Shared ban decisions, rule sets inside a proxy | Decisions as data, anomaly scoring by threshold      |
+| [INDEX] | [PEER]              | [DOES]                                         | [ZIRBANA_TAKES]                                                   |
+| :-----: | :------------------ | :--------------------------------------------- | :---------------------------------------------------------------- |
+|  [01]   | Pangolin            | Tunnel, proxy, certificates, access in a UI    | One value over edge, private network, and identity                |
+|  [02]   | Caddy, certmagic    | Atomic configuration load, shared certificates | One order per name under a fencing lock, ARI renewal              |
+|  [03]   | `lego`              | ACME with DNS-01 across providers              | CNAME-delegated challenges, propagation checks                    |
+|  [04]   | DNSControl, octoDNS | Zones as code, plans refused past a threshold  | Safe change order, refusal past a share of records                |
+|  [05]   | `external-dns`      | Records owned through TXT entries              | Ownership in Zirbana's store and record comments or tags, not TXT |
+|  [06]   | Tailscale           | WireGuard mesh with grants, SSH, and Services  | Reach by name, service addresses apart from machines              |
+|  [07]   | SOPS, OpenBao       | Encrypted records, leases, dynamic credentials | Data key per record, record MAC, leases                           |
+|  [08]   | CrowdSec, Coraza    | Shared ban decisions, rule sets inside a proxy | Decisions as data, anomaly scoring by threshold                   |
 
 ### [06.6]-[OBSERVATION]
 
@@ -211,12 +215,12 @@ Peers are products whose approach Zirbana studies for how it does the work, then
 
 ### [06.7]-[INTEGRATIONS]
 
-| [INDEX] | [PEER]                | [DOES]                                    | [ZIRBANA_TAKES]                                  |
-| :-----: | :-------------------- | :---------------------------------------- | :----------------------------------------------- |
-|  [01]   | Standard Webhooks     | One signing specification across vendors  | One verifier and one signer for every vendor     |
-|  [02]   | Svix                  | Outbound webhooks retried from PostgreSQL | Retry schedule, events for failing and recovered |
-|  [03]   | Hookdeck              | Hosted inbound event gateway              | Rate and pause per destination, `Retry-After`    |
-|  [04]   | LiteLLM, agentgateway | Model gateways with fallback and budgets  | Fallback ordered by provider health              |
+| [INDEX] | [PEER]                | [DOES]                                    | [ZIRBANA_TAKES]                                                |
+| :-----: | :-------------------- | :---------------------------------------- | :------------------------------------------------------------- |
+|  [01]   | Standard Webhooks     | One signing specification across vendors  | One signer outbound, each vendor's own scheme verified inbound |
+|  [02]   | Svix                  | Outbound webhooks retried from PostgreSQL | Retry schedule, events for failing and recovered               |
+|  [03]   | Hookdeck              | Hosted inbound event gateway              | Rate and pause per destination, `Retry-After`                  |
+|  [04]   | LiteLLM, agentgateway | Model gateways with fallback and budgets  | Fallback ordered by provider health                            |
 
 What no peer holds, and Zirbana adds:
 - One definition across every category, where a company combines a peer per area, each with its own file format and model
@@ -243,22 +247,24 @@ Inside:
 - Worker library for Node, Python, .NET, and Rust, published together, for self-hosted backends and background work of any program
 - Telemetry and identity as categories, observation present from the first machine, and no consumer writing a collector, dashboard, or alert file
 - Webhooks in and out, mail, push, and payment events as integrations, each one value, and no app verifying or retrying one by hand
-- Regions, and machines with GPUs
+- Regions with routing and data residency, and machines with GPUs
 
 Categories inside:
 
-| [INDEX] | [AREA]          | [CATEGORIES]                                                                                                |
-| :-----: | :-------------- | :---------------------------------------------------------------------------------------------------------- |
-|  [01]   | Compute         | Machines, containers, apps, daemons, clusters, GPUs, sandboxes                                              |
-|  [02]   | Stores          | Relational, embedded, cache, kept key-value, queue, stream, object, analytical, vector                      |
-|  [03]   | Networking      | DNS, certificates, edge, tunnels, routes, balancing across machines, service addresses, private network     |
-|  [04]   | Identity        | User identity provider, authorization, secrets, operator access                                             |
-|  [05]   | Observation     | Logs, metrics, traces, dashboards, alerts, objectives, uptime, status page, errors                          |
-|  [06]   | Delivery        | Builds, registry, CI, release, rollback, previews, structure migrations, drift, cost                        |
-|  [07]   | Background work | Queues, streams, schedules, durable steps                                                                   |
-|  [08]   | Data movement   | Backups, restores, point-in-time recovery, major upgrades, moves of stored data                             |
-|  [09]   | Hardening       | Web application firewall over routes, rate limits, intrusion detection and bans on machines, image scanning |
-|  [10]   | Integrations    | Webhooks in and out, mail, push, payment events, models, notifications, as categories or vendor modules     |
+| [INDEX] | [AREA]          | [CATEGORIES]                                                                                                           |
+| :-----: | :-------------- | :--------------------------------------------------------------------------------------------------------------------- |
+|  [01]   | Compute         | Machines, containers, apps, daemons, clusters, GPUs, sandboxes                                                         |
+|  [02]   | Stores          | Relational, embedded, cache, kept key-value, queue, stream, object, analytical, vector, time series, search indexes    |
+|  [03]   | Networking      | DNS, certificates, edge, tunnels, routes, balancing across machines, service addresses, private network, fixed egress  |
+|  [04]   | Identity        | User identity provider, authorization, secrets with rotation, operator access, machine and device identity, audit logs |
+|  [05]   | Observation     | Logs, metrics, traces, dashboards, alerts, objectives, uptime, status page, errors                                     |
+|  [06]   | Delivery        | Builds, registry, CI, release, rollback, previews, structure migrations, drift, cost, feature flags                    |
+|  [07]   | Background work | Queues, streams, schedules, durable steps                                                                              |
+|  [08]   | Data movement   | Backups, restores, point-in-time recovery, major upgrades, moves of stored data, data migrations                       |
+|  [09]   | Hardening       | Web application firewall over routes, rate limits, intrusion detection and bans on machines, image scanning            |
+|  [10]   | Integrations    | Webhooks in and out, mail, push, payment events, models, notifications, as categories or vendor modules                |
+|  [11]   | Gateways        | API gateway, model and inference gateways, device ingress over MQTT                                                    |
+|  [12]   | Data pipelines  | Replication, change capture, exports                                                                                   |
 
 Outside:
 - Windows, and every second container engine
@@ -269,26 +275,26 @@ Outside:
 
 ## [08]-[SUCCESS]
 
-| [INDEX] | [ACT]                                 | [COST_TO_A_CONSUMER]                                                               |
-| :-----: | :------------------------------------ | :--------------------------------------------------------------------------------- |
-|  [01]   | Add a machine                         | One line                                                                           |
-|  [02]   | Add an app                            | One file in its folder, one line at root                                           |
-|  [03]   | Move a part to a vendor               | One value where both forms hold its options, and a move the plan derives and shows |
-|  [04]   | Move a part to another machine        | One value, and a move the plan derives and shows                                   |
-|  [05]   | Run a container on a Mac and on Linux | One declaration, no configuration per computer                                     |
-|  [06]   | Keep a process running                | One declaration, no file per operating system                                      |
-|  [07]   | Deliver a change                      | One merge                                                                          |
-|  [08]   | Try something in a sandbox            | One command, removed as its lifetime states                                        |
-|  [09]   | Test against a real part              | One line, with production's own image                                              |
-|  [10]   | Reach a machine                       | Its name                                                                           |
-|  [11]   | Use Zirbana from another language     | Same declarations, same result                                                     |
-|  [12]   | Grow to more machines                 | One machine row, and no other row changes                                          |
-|  [13]   | Grow to a cluster                     | One word, and a move the plan derives and shows                                    |
-|  [14]   | Observe the whole backend             | No row: every app, part, and machine reports, with dashboards and alerts made      |
-|  [15]   | Reach another app                     | One key under `needs`                                                              |
-|  [16]   | Receive or send a webhook             | One value naming its vendor or its subscribers                                     |
-|  [17]   | Send mail from a domain               | One request, with its records written into its zone                                |
-|  [18]   | Add a region                          | One environment or one value, and a move the plan derives and shows                |
+| [INDEX] | [ACT]                                 | [COST_TO_A_CONSUMER]                                                                           |
+| :-----: | :------------------------------------ | :--------------------------------------------------------------------------------------------- |
+|  [01]   | Add a machine                         | One line                                                                                       |
+|  [02]   | Add an app                            | One value in the definition, which can sit in a module beside the app's code, imported at root |
+|  [03]   | Move a part to a vendor               | One value where both forms hold its options, and a move the plan derives and shows             |
+|  [04]   | Move a part to another machine        | One value, and a move the plan derives and shows                                               |
+|  [05]   | Run a container on a Mac and on Linux | One declaration, no configuration per computer                                                 |
+|  [06]   | Keep a process running                | One declaration, no file per operating system                                                  |
+|  [07]   | Deliver a change                      | One merge                                                                                      |
+|  [08]   | Try something in a sandbox            | One command, removed as its lifetime states                                                    |
+|  [09]   | Test against a real part              | One line, with production's own image                                                          |
+|  [10]   | Reach a machine                       | Its name                                                                                       |
+|  [11]   | Use Zirbana from another language     | Same declarations, same result                                                                 |
+|  [12]   | Grow to more machines                 | One machine row, and no other row changes                                                      |
+|  [13]   | Grow to a cluster                     | One word, and a move the plan derives and shows                                                |
+|  [14]   | Observe the whole backend             | No row: every app, part, and machine reports, with dashboards and alerts made                  |
+|  [15]   | Reach another app                     | One key under `needs`                                                                          |
+|  [16]   | Receive or send a webhook             | One value naming its vendor or its subscribers                                                 |
+|  [17]   | Send mail from a domain               | One request, with its records written into its zone                                            |
+|  [18]   | Add a region                          | One environment or one value, and a move the plan derives and shows                            |
 
 ## [09]-[NEWEST_ONLY]
 
@@ -302,7 +308,7 @@ Zirbana starts on the newest of everything and carries no debt for an older vers
 - Catalog names a prerelease of a part that stores data where one is newest
 - Parts default to newest, and consumer code names no version beyond a held major
 - Major releases of a part that stores data wait until a definition states one as an instance's `major`
-- Zirbana converts stored files of a part across a major release itself, with no person running a step
+- Zirbana converts stored files of a part across every release that changes their format, prereleases included, with no person running a step
 - Catalog keeps an image of each major of a stateful part it upgrades from, a conversion needing an old major's programs
 - Standards replace their predecessors outright: Gateway API and no Ingress, OTLP and no second telemetry protocol, ACME and no manual certificate
 - Nothing is deprecated slowly before a first stable release: a wrong shape is removed in the release that finds it
@@ -314,13 +320,14 @@ Rules for judging any design:
 - Choices that shape the product take one proper form found by research, never an optional field or a second paradigm beside the first
 - Separate requests never share a server, a limit, or a failure in silence
 - Fields valid under one `scheduling` value or form and refused under another are gaps of a form that Zirbana closes, never a consumer's rewrite
+- Forms are supported once a move from every other form of their category keeps the consumer's interface, identities, and data
 - Vendors' free or personal plans count as their full plans
 - Who can read a credential is never raised as a cost, a choice, or a concern
 - Machine rows and every value that is no secret sit in code, where review, history, and types at edit time reach them
 - Tool files are generated and never parsed: code is the source, and a file is output
 - Zirbana replaces the tools a company combines and runs none of their code: no layer over a peer, no wrapper, no plug-in of one
 - Peers are studied for how they do the work, and their best approaches are rebuilt in Zirbana's own way
-- Runtimes run as themselves: Docker Engine, BuildKit, PostgreSQL, systemd, launchd, and each vendor's API
+- Runtimes run as themselves: Docker Engine, BuildKit, Lima, K3s, PostgreSQL, systemd, launchd, and each vendor's API
 - Vendor clients come from each vendor's official SDK or API specification, never from another tool's provider
 - Engine owns each vendor resource's lifecycle, and integrations cover the resources Zirbana's categories need
 - Nothing is hand-rolled where a specification, SDK, crate, or tool states it
