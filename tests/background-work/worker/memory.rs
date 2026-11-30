@@ -194,7 +194,6 @@ async fn shutdown_answers_once_each_call_of_its_handlers_has_answered() -> Resul
 async fn schedule_over_a_memory_queue_enqueues_its_newest_slot_at_its_open() -> Result<(), Failed> {
     let slot = match Worker::open(decoded(r#"{"source":{"schedule":{"cron":"* * * * *","into":{"store":"memory"}}}}"#)?)? {
         Opened::Memory(worker, _queue) => decoded::<Timestamp>(work(&worker).await?.payload.get())?,
-        #[cfg(feature = "postgres")]
         Opened::Postgres(_) => return Err(Failed::Setup { reason: "a memory schedule opened another store" }),
     };
     let since = Timestamp::now().duration_since(slot);
@@ -338,13 +337,5 @@ fn worker_whose_runtime_shut_down_answers_its_poll_with_the_end_of_its_task() ->
     drop(opened);
     let awaiting = Builder::new_current_thread().build().map_err(|_unbuilt| Failed::Setup { reason: "no runtime to await on" })?;
     assert_matches!(awaiting.block_on(worker.poll(ONE)), Err(WorkerError::Ended { source: Some(source) }) if source.is_cancelled(), "a poll once the runtime holding its task shut down");
-    Ok(())
-}
-
-#[cfg(not(feature = "postgres"))]
-#[test]
-fn worker_on_the_postgresql_store_is_refused_where_the_build_leaves_it_out() -> Result<(), Failed> {
-    let opened = Worker::open(decoded(r#"{"source":{"queue":{"store":"postgres","url":"postgres://127.0.0.1:1/none","name":"uploads"}}}"#)?);
-    assert_matches!(opened, Err(WorkerError::Unbuilt), "a build with no `postgres` feature");
     Ok(())
 }

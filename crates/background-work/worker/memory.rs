@@ -1,8 +1,8 @@
 use core::num::NonZero;
 use core::time::Duration;
 use core::{iter, mem};
+use std::collections::BTreeMap;
 use std::collections::btree_map::OccupiedEntry;
-use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::{RoundMode, Timestamp, TimestampRound, Unit};
 use serde_json::value::{RawValue, to_raw_value};
@@ -11,8 +11,6 @@ use tokio::time::Instant;
 use crate::decisions::{Cause, LEASE, Next, Settlement, Status, key};
 use crate::messages::{Attempts, Call, Envelope, Lease, PositiveDuration, Reply, Send, Waited};
 use crate::{Operation, OperationKind, WorkerError};
-
-// --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -60,7 +58,7 @@ pub(crate) struct Memory {
     finished: BTreeMap<(Instant, u64), String>,
     keys: BTreeMap<String, String>,
     events: BTreeMap<String, (Instant, Box<RawValue>)>,
-    fired: BTreeSet<(String, Timestamp)>,
+    fired: Option<Timestamp>,
 }
 
 impl Memory {
@@ -76,7 +74,7 @@ impl Memory {
             finished: BTreeMap::new(),
             keys: BTreeMap::new(),
             events: BTreeMap::new(),
-            fired: BTreeSet::new(),
+            fired: None,
         }
     }
 
@@ -100,9 +98,9 @@ impl Memory {
         id
     }
 
-    pub(crate) fn fire(&mut self, expression: &str, slot: Timestamp, now: Instant, wall: Timestamp) {
-        self.fired.retain(|(_, at)| at.duration_since(slot).as_hours() > -24);
-        if self.fired.insert((expression.to_owned(), slot)) {
+    pub(crate) fn fire(&mut self, slot: Timestamp, now: Instant, wall: Timestamp) {
+        if self.fired.is_none_or(|fired| fired < slot) {
+            self.fired = Some(slot);
             #[expect(clippy::expect_used, reason = "A timestamp serializes as JSON text for every value")]
             let payload = to_raw_value(&slot).expect("a timestamp written as JSON text");
             self.send(Send { payload, key: None, delay: None, headers: BTreeMap::new() }, now, wall);

@@ -52,10 +52,7 @@ const HALF: Duration = Duration::from_secs(LEASE.as_secs() / 2);
 
 #[derive(Debug, Clone, serde_with::DeserializeFromStr)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema), schemars(with = "String"))]
-pub struct Cron {
-    expression: String,
-    schedule: Box<croner::Cron>,
-}
+pub struct Cron(Box<croner::Cron>);
 
 impl FromStr for Cron {
     type Err = WorkerError;
@@ -66,7 +63,7 @@ impl FromStr for Cron {
         let refused = |source| WorkerError::Cron { expression: s.to_owned(), source };
         let schedule = CronParser::builder().seconds(Seconds::Disallowed).year(Year::Disallowed).build().parse(s).map_err(refused)?;
         schedule.find_next_occurrence(&Timestamp::UNIX_EPOCH.to_zoned_datetime(TimeZone::UTC), true).map_err(refused)?;
-        Ok(Self { expression: s.to_owned(), schedule: Box::new(schedule) })
+        Ok(Self(Box::new(schedule)))
     }
 }
 
@@ -77,10 +74,8 @@ impl Cron {
     #[must_use]
     pub fn following(&self, at: Timestamp) -> Option<Timestamp> { self.slot(croner::Cron::find_next_occurrence, at, false) }
 
-    pub(crate) fn expression(&self) -> &str { &self.expression }
-
     fn slot(&self, search: fn(&croner::Cron, &ZonedDateTime, bool) -> Result<ZonedDateTime, CronError>, at: Timestamp, inclusive: bool) -> Option<Timestamp> {
-        match search(&self.schedule, &at.to_zoned_datetime(TimeZone::UTC), inclusive) {
+        match search(&self.0, &at.to_zoned_datetime(TimeZone::UTC), inclusive) {
             Ok(slot) => Some(slot.timestamp()),
             Err(
                 CronError::TimeSearchLimitExceeded
@@ -124,10 +119,21 @@ pub(crate) struct Settlement {
 
 #[derive(Debug)]
 pub(crate) enum Request {
-    Lease { count: NonZero<u16> },
-    Renew { at: Instant, leases: Vec<Lease> },
-    Settle { settlements: Vec<Settlement> },
-    Fire { schedule: String, slot: Timestamp },
+    Lease {
+        count: NonZero<u16>,
+    },
+    Renew {
+        at: Instant,
+        #[cfg_attr(not(feature = "postgres"), expect(dead_code, reason = "A memory store answers a renewal at once, so no deadline bounds its call"))]
+        until: Instant,
+        leases: Vec<Lease>,
+    },
+    Settle {
+        settlements: Vec<Settlement>,
+    },
+    Fire {
+        slot: Timestamp,
+    },
     Release,
 }
 
@@ -537,19 +543,22 @@ impl Machine {
 
     fn renewal(&mut self) -> Option<Request> {
         let (now, timeout) = (self.now, self.timeout);
-        let due = self.held.values().filter(|held| {
-            let alive = match held.handler {
-                Handler::Running => timeout.is_none_or(|limit| now < held.since + limit),
-                Handler::Buffered(_) => true,
-                Handler::Cancelled | Handler::Settling => false,
-            };
-            alive && held.deadline <= now + HALF && held.busy.is_none_or(|until| until <= now)
-        });
-        let leases = due.map(|held| held.lease.clone()).collect::<Vec<_>>();
-        (!leases.is_empty()).then(|| {
-            self.flight = Some(Flight::Renew);
-            Request::Renew { at: now, leases }
-        })
+        let due = self
+            .held
+            .values()
+            .filter(|held| {
+                let alive = match held.handler {
+                    Handler::Running => timeout.is_none_or(|limit| now < held.since + limit),
+                    Handler::Buffered(_) => true,
+                    Handler::Cancelled | Handler::Settling => false,
+                };
+                alive && held.deadline <= now + HALF && held.busy.is_none_or(|until| until <= now)
+            })
+            .collect::<Vec<_>>();
+        let until = due.iter().map(|held| held.deadline).min()?;
+        let leases = due.into_iter().map(|held| held.lease.clone()).collect();
+        self.flight = Some(Flight::Renew);
+        Some(Request::Renew { at: now, until, leases })
     }
 
     fn settlement(&mut self) -> Option<Request> {
@@ -568,7 +577,7 @@ impl Machine {
         let (cron, fired) = self.schedule.as_ref().filter(|_| self.stopping.is_none())?;
         let slot = cron.newest(self.wall).filter(|newest| Some(*newest) != *fired)?;
         self.flight = Some(Flight::Fire);
-        Some(Request::Fire { schedule: cron.expression().to_owned(), slot })
+        Some(Request::Fire { slot })
     }
 
     fn leasing(&mut self) -> Option<Request> {

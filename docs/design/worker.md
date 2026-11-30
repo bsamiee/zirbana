@@ -156,7 +156,7 @@ Each task holds one store call in flight and picks the next in a fixed order:
 
 - Batches return `applied`, `busy`, `lost`, or `cancelled` per lease, and `lost` and `cancelled` lose the lease, each as its reason
 - `busy` renews and finishes that lease again after one second while other calls go on
-- Every batched statement sets `lock_timeout` to 1 second and `statement_timeout` to 5 seconds, so a migration's lock or a stalled statement ends the call
+- Every statement of a task's store call sets `lock_timeout` to 1 second and `statement_timeout` to 5 seconds, so a migration's lock or a stalled statement ends the call
 - `statement_timeout` counts from the server's receipt alone, so each renewal runs under its earliest lease's deadline, pool acquisition and answer included
 - Renewals passing that deadline are abandoned as a transient failure, their leases owed to the next, since a repeated renewal moves only a deadline
 - After a read that returned work the task reads again at once, and after one that returned none it waits one second

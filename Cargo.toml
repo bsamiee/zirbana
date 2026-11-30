@@ -2,8 +2,8 @@
 
 [workspace]
 resolver = "3"
-members = ["crates/background-work/worker", "crates/catalog", "crates/cli", "crates/drivers", "crates/executor", "crates/hosts/ssh", "crates/integrations/vendors", "crates/interface/codegen", "crates/interface/document", "crates/planner", "crates/reconciliation/plan", "crates/reconciliation/shares", "crates/store", "crates/types", "live-tests", "tests", "xtask"]
-default-members = ["crates/background-work/worker", "crates/catalog", "crates/cli", "crates/drivers", "crates/executor", "crates/hosts/ssh", "crates/integrations/vendors", "crates/interface/codegen", "crates/interface/document", "crates/planner", "crates/reconciliation/plan", "crates/reconciliation/shares", "crates/store", "crates/types", "tests", "xtask"]
+members = ["crates/background-work/worker", "crates/catalog", "crates/cli", "crates/drivers", "crates/executor", "crates/hosts/ssh", "crates/integrations/vendors", "crates/interface/codegen", "crates/interface/document", "crates/planner", "crates/reconciliation/plan", "crates/reconciliation/shares", "crates/store", "crates/types", "live-tests", "tests", "tests/background-work/worker", "xtask"]
+default-members = ["crates/background-work/worker", "crates/catalog", "crates/cli", "crates/drivers", "crates/executor", "crates/hosts/ssh", "crates/integrations/vendors", "crates/interface/codegen", "crates/interface/document", "crates/planner", "crates/reconciliation/plan", "crates/reconciliation/shares", "crates/store", "crates/types", "tests", "tests/background-work/worker", "xtask"]
 
 [workspace.package]
 version = "0.0.0"

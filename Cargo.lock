@@ -7078,6 +7078,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "zirbana-worker-tests"
+version = "0.0.0"
+dependencies = [
+ "croner",
+ "insta",
+ "jiff 1.0.3",
+ "proptest",
+ "rstest",
+ "schemars",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "thiserror 2.0.21",
+ "tokio",
+ "zirbana-worker",
+]
+
+[[package]]
 name = "zlib-rs"
 version = "0.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"

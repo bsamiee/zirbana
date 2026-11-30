@@ -1,0 +1,31 @@
+[package]
+name = "zirbana-worker-tests"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.100" # The worker's own, since its suite builds on the stable release a consumer's app builds the worker on
+description = "Cases of the worker over its memory store and its messages, read as a consumer reads the crate"
+publish = false
+
+[[test]]
+name = "worker"
+path = "main.rs"
+
+[features]
+postgres = ["zirbana-worker/postgres"] # The worker's PostgreSQL store, so a suite run builds the worker as a consumer stating it does
+
+[dev-dependencies]
+croner.workspace = true
+insta.workspace = true
+jiff = { workspace = true, features = ["serde", "std"] }
+proptest.workspace = true
+rstest.workspace = true
+schemars = { workspace = true, features = ["std"] }
+serde.workspace = true
+serde_json.workspace = true
+serde_path_to_error.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "test-util", "time"] }
+zirbana-worker = { workspace = true, features = ["schemars"] } # The message schemas, whose defaults and bounds a case reads
+
+[lints]
+workspace = true

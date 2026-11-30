@@ -10,6 +10,8 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot::error::TryRecvError;
 use tokio::sync::{Mutex, OnceCell, oneshot, watch};
 use tokio::task::{JoinError, JoinHandle, JoinSet};
+#[cfg(feature = "postgres")]
+use tokio::time::error::Elapsed;
 use tokio::time::{self, Instant};
 
 use crate::WorkerError;
@@ -60,10 +62,10 @@ impl Store {
                 let (envelopes, again) = memory.lease(count, now);
                 Box::pin(future::ready(Ok(Answered::Leased { envelopes, again })))
             }
-            (Self::Memory { memory, queued: _ }, Request::Renew { at, leases }) => Box::pin(future::ready(Ok(Answered::Renewed { at, statuses: memory.renew(leases, now) }))),
+            (Self::Memory { memory, queued: _ }, Request::Renew { at, until: _, leases }) => Box::pin(future::ready(Ok(Answered::Renewed { at, statuses: memory.renew(leases, now) }))),
             (Self::Memory { memory, queued: _ }, Request::Settle { settlements }) => Box::pin(future::ready(Ok(Answered::Settled(memory.settle(settlements, now))))),
-            (Self::Memory { memory, queued: _ }, Request::Fire { schedule, slot }) => {
-                memory.fire(&schedule, slot, now, Timestamp::now());
+            (Self::Memory { memory, queued: _ }, Request::Fire { slot }) => {
+                memory.fire(slot, now, Timestamp::now());
                 Box::pin(future::ready(Ok(Answered::Fired { slot })))
             }
             (Self::Memory { memory: _, queued: _ }, Request::Release) => Box::pin(future::ready(Ok(Answered::Released))),
@@ -77,9 +79,9 @@ impl Store {
                 })
             }
             #[cfg(feature = "postgres")]
-            (Self::Postgres(postgres), Request::Renew { at, leases }) => {
-                let renewing = postgres.renew(leases);
-                Box::pin(async move { Ok(Answered::Renewed { at, statuses: renewing.await? }) })
+            (Self::Postgres(postgres), Request::Renew { at, until, leases }) => {
+                let renewing = time::timeout_at(until, postgres.renew(leases));
+                Box::pin(async move { Ok(Answered::Renewed { at, statuses: renewing.await.map_err(|Elapsed { .. }| WorkerError::Unrenewed)?? }) })
             }
             #[cfg(feature = "postgres")]
             (Self::Postgres(postgres), Request::Settle { settlements }) => {
@@ -87,8 +89,8 @@ impl Store {
                 Box::pin(async move { Ok(Answered::Settled(settling.await?)) })
             }
             #[cfg(feature = "postgres")]
-            (Self::Postgres(postgres), Request::Fire { schedule, slot }) => {
-                let firing = postgres.fire(&schedule, slot);
+            (Self::Postgres(postgres), Request::Fire { slot }) => {
+                let firing = postgres.fire(slot);
                 Box::pin(async move {
                     firing.await?;
                     Ok(Answered::Fired { slot })
@@ -256,7 +258,6 @@ impl MemoryQueue {
 #[derive(Debug)]
 pub enum Opened {
     Memory(Worker, MemoryQueue),
-    #[cfg(feature = "postgres")]
     Postgres(Worker),
 }
 

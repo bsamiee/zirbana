@@ -108,7 +108,7 @@ Installing a database:
 |  [15]   | `zirbana.code_version` | Per queue and code version: the instant its first lease took work                                       |
 
 - Keys take a unique index over waiting jobs of one queue and partition, so a key is free once no waiting job of its partition holds it
-- Jobs, outbox rows, intake entries, slots, heads, and readers name their queue by the text its writing function checked
+- Jobs, outbox rows, intake entries, code versions, heads, and readers name their queue by the text its writing function checked
 - No foreign key names `zirbana.queue`, since one would hold every concurrent writer on that row's lock
 - Dead work holds its cause in header `dead`, and no column restates it
 - Structured shares take a database holding only the schema's relations as fresh

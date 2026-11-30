@@ -5,17 +5,12 @@ edition.workspace = true
 rust-version = "1.100" # Newest stable release, which a consumer's app builds it on, so clippy's MSRV lints refuse a newer API on the engine's nightly
 description = "Background work of any program: poll and complete on serialized messages, stores, decisions, and the typed Rust API over them"
 publish = false
-autotests = false # Its tests are one binary, `tests/main.rs`, as Cargo's `tests/testsuite` and uv's `tests/it` are, so a build links one test target
 
 [lib]
 path    = "lib.rs"
-test    = false # Every test reads the crate from `tests` as a consumer does, so the library's own harness would build no test
+test    = false # Every test reads the crate from its own suite package as a consumer does, so the library's own harness would build no test
 doctest = false # No doc comment holds an example to run
 bench   = false # No benchmark exists, so no harness builds
-
-[[test]]
-name = "worker"
-path = "tests/main.rs"
 
 [features]
 postgres = ["dep:futures", "dep:jiff-sqlx", "dep:sqlx"] # The PostgreSQL store: its migrations, a queue's lease and settle, a stream group's entries, sends gathered by one task, the mover's steps with no bound, and one pool per runtime and URL over TLS where its `sslmode` asks
@@ -35,13 +30,6 @@ sqlx = { workspace = true, optional = true, features = ["json", "macros", "migra
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
 uuid.workspace = true
-
-[dev-dependencies]
-insta.workspace = true
-proptest.workspace = true
-rstest.workspace = true
-serde_path_to_error.workspace = true
-tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

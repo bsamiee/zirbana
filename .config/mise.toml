@@ -136,7 +136,7 @@ run = "uv run --locked --directory packages/python/zirbana ty check --project ..
 description = "The worker's tests on stable Rust without and with `postgres`, as a consumer's app builds and runs it"
 depends = ["gate:fetch"]
 env = { RUSTC = "{{ exec(command='rustup which rustc --toolchain stable') }}", RUSTFLAGS = "", CARGO_BUILD_FINGERPRINT = "mtime", CARGO_RESOLVER_FEATURE_UNIFICATION = "package" } # Stable `rustc` refuses any nightly feature, while nightly Cargo reads the workspace, whose artifact edge stable Cargo refuses; an empty RUSTFLAGS drops the nightly -Zthreads of .cargo/config.toml, the mtime fingerprint turns off checksum freshness, which hands `rustc` a -Z option, and package unification builds the worker with its own features alone
-run = ["cargo nextest run -p zirbana-worker", "cargo nextest run -p zirbana-worker --features postgres"]
+run = ["cargo nextest run -p zirbana-worker-tests", "cargo nextest run -p zirbana-worker-tests --features postgres"]
 
 [tasks."gate:insta"]
 description = "Every test under nextest with leak and slow limits, every snapshot"

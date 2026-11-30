@@ -27,7 +27,6 @@ impl Opening for Memory {
 fn memory(fields: &str) -> Result<(Worker, MemoryQueue), Failed> {
     match Worker::open(decoded(&format!(r#"{{"source":{{"queue":{{"store":"memory"}}}}{fields}}}"#))?)? {
         Opened::Memory(worker, queue) => Ok((worker, queue)),
-        #[cfg(feature = "postgres")]
         Opened::Postgres(_) => Err(Failed::Setup { reason: "a memory opening opened a PostgreSQL worker" }),
     }
 }

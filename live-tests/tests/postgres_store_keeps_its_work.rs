@@ -162,6 +162,11 @@ fn code<T>(outcome: Result<T, sqlx::Error>) -> Result<Option<String>, sqlx::Erro
 
 async fn count(pool: &PgPool, statement: &'static str) -> Result<i64, sqlx::Error> { sqlx::query_scalar::<_, i64>(statement).fetch_one(pool).await }
 
+async fn counted(pool: &PgPool, statement: &'static str, least: i64) -> Result<(), sqlx::Error> {
+    while count(pool, statement).await? < least {}
+    Ok(())
+}
+
 async fn leased(pool: &PgPool, queue: &str, lease: &str) -> Result<(String, String), sqlx::Error> {
     let leasing = sqlx::query_as::<_, (String, String)>("SELECT id, delivery FROM zirbana.lease($1, 5, 1, $2::interval, NULL)").bind(queue).bind(lease);
     leasing.fetch_one(pool).await
@@ -495,18 +500,22 @@ async fn schema_past_the_versions_a_worker_reads_is_refused_by_its_number() -> R
 }
 
 #[tokio::test]
-async fn replay_under_another_code_version_than_its_run_started_is_refused_by_name() -> Result<(), Failed> {
-    let refused = stored("code", async |pool, _| {
+async fn latest_code_version_rebinds_a_run_an_earlier_one_began_and_the_earlier_one_takes_it_no_more() -> Result<(), Failed> {
+    const LEASE: &str = "SELECT id, delivery FROM zirbana.lease('uploads', 5, 1, '1 min', $1)";
+    const LAPSED: &str = "UPDATE zirbana.job SET visible_at = now(), lease_until = now()";
+    let taken = stored("code", async |pool, _| {
         sqlx::query("SELECT zirbana.send('uploads', '{}')").execute(pool).await?;
-        let lease = "SELECT id, delivery FROM zirbana.lease('uploads', 5, 1, '1 min', $1)";
-        let (id, first) = sqlx::query_as::<_, (String, String)>(lease).bind("v1").fetch_one(pool).await?;
-        sqlx::query("SELECT zirbana.step($1::uuid, $2::uuid, 'charge', '{}')").bind(&id).bind(&first).execute(pool).await?;
-        sqlx::query("UPDATE zirbana.job SET visible_at = now(), lease_until = now()").execute(pool).await?;
-        let (_, second) = sqlx::query_as::<_, (String, String)>(lease).bind("v2").fetch_one(pool).await?;
-        Ok(code(sqlx::query("SELECT zirbana.step($1::uuid, $2::uuid, 'charge', '{}')").bind(&id).bind(&second).execute(pool).await)?)
+        let (id, first) = sqlx::query_as::<_, (String, String)>(LEASE).bind("v1").fetch_one(pool).await?;
+        sqlx::query("SELECT zirbana.step($1::uuid, $2::uuid, 'charge', '{\"id\":\"ch_1\"}')").bind(&id).bind(&first).execute(pool).await?;
+        sqlx::query(LAPSED).execute(pool).await?;
+        let (rebound, second) = sqlx::query_as::<_, (String, String)>(LEASE).bind("v2").fetch_one(pool).await?;
+        let replayed = sqlx::query_scalar::<_, String>("SELECT zirbana.step($1::uuid, $2::uuid, 'charge', NULL)::text").bind(&id).bind(&second).fetch_one(pool).await?;
+        sqlx::query(LAPSED).execute(pool).await?;
+        let earlier = sqlx::query_as::<_, (String, String)>(LEASE).bind("v1").fetch_optional(pool).await?;
+        Ok((rebound == id, replayed, earlier))
     })
     .await?;
-    assert_eq!(refused, Some("ZW004".to_owned()), "a run started under v1 replayed under v2");
+    assert_eq!(taken, (true, r#"{"id": "ch_1"}"#.to_owned(), None), "a run v1 began, leased by v2's first lease and replayed from its journal, then a lease of v1 once v2 leased after it");
     Ok(())
 }
 
@@ -613,16 +622,19 @@ async fn a_receipt_outlives_the_send_a_restore_of_its_source_took_away() -> Resu
 }
 
 #[tokio::test]
-async fn schedules_of_one_expression_on_two_queues_each_enqueue_their_slot() -> Result<(), Failed> {
-    let enqueued = stored("slots-per-queue", async |pool, _| {
+async fn schedule_enqueues_an_occurrence_only_past_the_last_one_its_queue_fired() -> Result<(), Failed> {
+    const OCCURRENCES: [(&str, &str); 5] =
+        [("uploads", "2026-11-30T03:00:00Z"), ("uploads", "2026-11-30T03:00:00Z"), ("uploads", "2026-11-30T02:00:00Z"), ("nightly", "2026-11-30T03:00:00Z"), ("uploads", "2026-12-01T03:00:00Z")];
+    let enqueued = stored("fired", async |pool, _| {
         sqlx::query("SELECT zirbana.home('nightly', false, '7 days', '{}')").execute(pool).await?;
-        let due = "SELECT zirbana.schedule($1, '0 3 * * *', '2026-11-30T03:00:00Z')::text";
-        let first = sqlx::query_scalar::<_, Option<String>>(due).bind("uploads").fetch_one(pool).await?;
-        let second = sqlx::query_scalar::<_, Option<String>>(due).bind("nightly").fetch_one(pool).await?;
-        Ok((first.is_some(), second.is_some(), count(pool, "SELECT count(*) FROM zirbana.job").await?))
+        let mut enqueued = Vec::new();
+        for (queue, due) in OCCURRENCES {
+            enqueued.push(sqlx::query_scalar::<_, Option<String>>("SELECT zirbana.schedule($1, $2::timestamptz)::text").bind(queue).bind(due).fetch_one(pool).await?.is_some());
+        }
+        Ok((enqueued, count(pool, "SELECT count(*) FROM zirbana.job").await?))
     })
     .await?;
-    assert_eq!(enqueued, (true, true, 2), "one 03:00 slot of the same expression on `uploads` and on `nightly`");
+    assert_eq!(enqueued, (vec![true, false, false, true, true], 3), "03:00 on `uploads`, again, 02:00 as a changed expression would name, 03:00 on `nightly`, and the next day's 03:00 on `uploads`");
     Ok(())
 }
 
@@ -958,15 +970,14 @@ async fn schedule_copies_enqueue_each_slot_once_and_a_queue_homed_elsewhere_is_r
         copy.shutdown(Stop::default());
         let again = matches!(copy.poll(NONE).await?, Answer::Shutdown);
         let payload = work(&first).await?.payload.get().to_owned();
-        let counts = "SELECT (SELECT count(*) FROM zirbana.job), (SELECT count(*) FROM zirbana.slot)";
-        let held = sqlx::query_as::<_, (i64, i64)>(counts).fetch_one(pool).await?;
+        let held = count(pool, "SELECT count(*) FROM zirbana.job").await?;
         let refused = worker(opened(url, "transcoded", "")?)?.poll(ONE).await.err().and_then(|failure| failure.code());
         Ok(((payload == format!("\"{due}\""), again, held), refused))
     })
     .await?;
     assert_eq!(
         slots,
-        ((true, true, (1, 1)), Some(Code::Misdirected)),
+        ((true, true, 1), Some(Code::Misdirected)),
         "two copies of a schedule enqueue its newest 03:00 slot once, as its timestamp, and a lease of a queue homed elsewhere fails with `ZW005`"
     );
     Ok(())
@@ -1138,12 +1149,9 @@ async fn stream_worker_reads_its_next_entry_while_its_handler_works() -> Result<
         let reader = worker(decoded(&format!(r#"{{"source":{{"stream":{{"store":"postgres","url":"{url}","name":"activity","app":"api","worker":"feed"}}}}}}"#))?)?;
         let first = work(&reader).await?;
         let reading = async {
-            let reached = async {
-                while count(events, "SELECT coalesce(reach, -1) FROM zirbana.reader").await? < 1 {}
-                Ok::<_, sqlx::Error>(())
-            };
-            let ahead = time::timeout(Duration::from_secs(20), reached).await.map_err(|Elapsed { .. }| io::Error::other("no read ahead within 20 s"))?;
-            ahead?;
+            time::timeout(Duration::from_secs(20), counted(events, "SELECT coalesce(reach, -1) FROM zirbana.reader", 1))
+                .await
+                .map_err(|Elapsed { .. }| io::Error::other("no read ahead within 20 s"))??;
             completed(&reader, &first, Outcome::Completed).await?;
             Ok::<_, Failed>(true)
         };
@@ -1202,7 +1210,7 @@ async fn a_lift_waits_on_an_open_writer_of_jobs_and_on_no_reader_so_a_lease_past
 
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
-#[path = "../../crates/background-work/worker/tests/cases.rs"]
+#[path = "../../tests/background-work/worker/cases.rs"]
 mod cases;
 #[path = "support/endpoint.rs"]
 mod endpoint;

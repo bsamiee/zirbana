@@ -108,6 +108,9 @@ pub enum WorkerError {
     #[error("the store answered {code}")]
     Store { code: Code, source: Arc<sqlx::Error> },
     #[cfg(feature = "postgres")]
+    #[error("the store answered no renewal before the earliest deadline of its leases")]
+    Unrenewed,
+    #[cfg(feature = "postgres")]
     #[error("the work schema did not install")]
     Install { source: Arc<sqlx::migrate::MigrateError> },
 }
@@ -120,6 +123,8 @@ impl WorkerError {
             Self::Unheld { id: _, delivery: _ } => Some(Code::Lapsed),
             #[cfg(feature = "postgres")]
             Self::Store { code, source: _ } => Some(*code),
+            #[cfg(feature = "postgres")]
+            Self::Unrenewed => Some(Code::Unreachable),
             #[cfg(feature = "postgres")]
             Self::Version { installed: _ } | Self::Install { source: _ } => None,
             Self::EmptyElement { expression: _ } | Self::Cron { expression: _, source: _ } | Self::Unbuilt | Self::Runtime { source: _ } | Self::Ended { source: _ } => None,
