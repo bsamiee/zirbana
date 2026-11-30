@@ -12,7 +12,10 @@ doctest = false # No doc comment holds an example to run
 bench   = false # No benchmark exists, so no harness builds
 
 [dependencies]
-base64.workspace = true
+aws-sdk-iam.workspace = true
+aws-sdk-s3.workspace = true
+aws-smithy-http-client = { workspace = true, features = ["rustls-aws-lc"] }
+aws-types.workspace = true
 derive_more = { workspace = true, features = ["display"] }
 fs-err.workspace = true
 futures = { workspace = true, features = ["alloc"] }
@@ -21,12 +24,8 @@ hmac-sha256.workspace = true
 ignore.workspace = true
 itertools = { workspace = true, features = ["use_std"] }
 jiff.workspace = true
-md-5.workspace = true
 nonempty-collections.workspace = true
-quick-xml = { workspace = true, features = ["serialize"] }
 redis.workspace = true
-reqwest.workspace = true
-rusty-s3.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -35,7 +34,7 @@ sqlx.workspace = true
 strum.workspace = true
 sysexits.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt", "time"] }
+tokio = { workspace = true, features = ["rt"] }
 toml = { workspace = true, features = ["display"] }
 url.workspace = true
 validated.workspace = true

@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
 
+use aws_sdk_iam::types::StatusType;
 use redis::acl::Rule;
 use rstest::rstest;
 use secrecy::SecretString;
 use serde_json::{Value, json};
-use zirbana_shares::seaweedfs::{Action, Identity, Kept, Objects, Status, actions, policy};
+use zirbana_shares::seaweedfs::{Action, Identity, Kept, Objects, actions, policy};
 use zirbana_shares::valkey::{Access, Acl, Held, rules, users};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -24,8 +25,8 @@ const OTHER: &str = "B9xT2kQ7wM4nZ1cV8rH5dL0pS6gF3jYa";
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn listing(bucket: bool, keys: &[(&str, Status)], stated: Option<Value>) -> Objects {
-    Objects { bucket, user: Some(Identity { keys: keys.iter().map(|(key, status)| ((*key).to_owned(), *status)).collect(), policy: stated }) }
+fn listing(bucket: bool, keys: &[(&str, StatusType)], stated: Option<Value>) -> Objects {
+    Objects { bucket, user: Some(Identity { keys: keys.iter().map(|(key, status)| ((*key).to_owned(), status.clone())).collect(), policy: stated }) }
 }
 
 // --- [VALKEY]
@@ -104,24 +105,24 @@ fn a_bucket_shares_policy_reaches_its_own_bucket_alone_and_a_locked_one_deletes_
 )]
 #[case::its_key_absent(Some(listing(true, &[], Some(policy("portfolio-files", false)))), false, vec![Action::CreateAccessKey { user: "portfolio-files".to_owned() }])]
 #[case::its_key_inactive(
-    Some(listing(true, &[(KEY, Status::Inactive)], Some(policy("portfolio-files", false)))),
+    Some(listing(true, &[(KEY, StatusType::Inactive)], Some(policy("portfolio-files", false)))),
     false,
-    vec![Action::UpdateAccessKey { user: "portfolio-files".to_owned(), key: KEY.to_owned(), status: Status::Active }]
+    vec![Action::UpdateAccessKey { user: "portfolio-files".to_owned(), key: KEY.to_owned(), status: StatusType::Active }]
 )]
 #[case::policy_of_another_bucket(
-    Some(listing(true, &[(KEY, Status::Active)], Some(policy("old-files", false)))),
+    Some(listing(true, &[(KEY, StatusType::Active)], Some(policy("old-files", false)))),
     false,
     vec![Action::PutUserPolicy { user: "portfolio-files".to_owned(), policy: policy("portfolio-files", false) }]
 )]
 #[case::unlocked_policy_where_lock_is_asked(
-    Some(listing(true, &[(KEY, Status::Active)], Some(policy("portfolio-files", false)))),
+    Some(listing(true, &[(KEY, StatusType::Active)], Some(policy("portfolio-files", false)))),
     true,
     vec![Action::PutUserPolicy { user: "portfolio-files".to_owned(), policy: policy("portfolio-files", true) }]
 )]
 #[case::another_key_active_beside_an_inactive_one(
-    Some(listing(true, &[(KEY, Status::Active), (OTHER, Status::Active), ("Q1wE2rT3yU4iO5pA6sD7fG8hJ9kL0zXc", Status::Inactive)], Some(policy("portfolio-files", false)))),
+    Some(listing(true, &[(KEY, StatusType::Active), (OTHER, StatusType::Active), ("Q1wE2rT3yU4iO5pA6sD7fG8hJ9kL0zXc", StatusType::Inactive)], Some(policy("portfolio-files", false)))),
     false,
-    vec![Action::UpdateAccessKey { user: "portfolio-files".to_owned(), key: OTHER.to_owned(), status: Status::Inactive }]
+    vec![Action::UpdateAccessKey { user: "portfolio-files".to_owned(), key: OTHER.to_owned(), status: StatusType::Inactive }]
 )]
 fn a_wanted_bucket_share_takes_what_was_observed_missing_in_order(#[case] observed: Option<Objects>, #[case] lock: bool, #[case] want: Vec<Action>) {
     let context = format!("`portfolio-files`, lock {lock}, over {observed:?}");
@@ -131,6 +132,6 @@ fn a_wanted_bucket_share_takes_what_was_observed_missing_in_order(#[case] observ
 
 #[test]
 fn a_bucket_share_no_request_asks_retires_its_active_keys_and_keeps_its_bucket() {
-    let observed = BTreeMap::from([("old-files".to_owned(), listing(true, &[(KEY, Status::Active), (OTHER, Status::Inactive)], Some(policy("old-files", false))))]);
-    assert_eq!(actions(&[], &observed), vec![Action::UpdateAccessKey { user: "old-files".to_owned(), key: KEY.to_owned(), status: Status::Inactive }], "the active key alone, and no bucket call");
+    let observed = BTreeMap::from([("old-files".to_owned(), listing(true, &[(KEY, StatusType::Active), (OTHER, StatusType::Inactive)], Some(policy("old-files", false))))]);
+    assert_eq!(actions(&[], &observed), vec![Action::UpdateAccessKey { user: "old-files".to_owned(), key: KEY.to_owned(), status: StatusType::Inactive }], "the active key alone, and no bucket call");
 }

@@ -1,6 +1,5 @@
 use core::iter;
 use core::num::NonZero;
-use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
@@ -12,10 +11,6 @@ use crate::SharesError;
 use crate::postgres::{Databases, Row};
 use crate::seaweedfs::Action;
 use crate::valkey::Acl;
-
-// --- [CONSTANTS] -----------------------------------------------------------------------
-
-pub(crate) const TIMEOUT: Duration = Duration::from_secs(30);
 
 // --- [MODELS] --------------------------------------------------------------------------
 

@@ -1,14 +1,10 @@
-use core::fmt;
 use core::num::NonZero;
-use core::time::Duration;
 use std::io;
 use std::path::PathBuf;
 use std::string::FromUtf8Error;
 
 use itertools::Itertools as _;
-use jiff::fmt::friendly::SpanPrinter;
 use nonempty_collections::NEVec;
-use reqwest::StatusCode;
 use sysexits::ExitCode;
 use zirbana_document::{Generated, Member, Name, Refusal};
 
@@ -47,25 +43,19 @@ pub enum SharesError {
     #[error("the work schema did not install in database `{database}`")]
     Work { database: String, source: zirbana_worker::WorkerError },
     #[error("{call} accepts no connection")]
-    Connect { call: Call, source: io::Error },
+    Connect { call: Call, source: redis::RedisError },
     #[error("{call} failed")]
     Postgres { call: Call, source: Box<sqlx::Error> },
     #[error("{call} failed")]
     Valkey { call: Call, source: redis::RedisError },
-    #[error("the request to {call} could not be built")]
-    Request { call: Call, source: reqwest::Error },
-    #[error("{call} got no whole answer")]
-    Sent { call: Call, source: reqwest::Error },
-    #[error("{call} answered {status}{}", fmt::from_fn(|line| if body.is_empty() { Ok(()) } else { write!(line, ": {body}") }))]
-    Answered { call: Call, status: StatusCode, body: String },
-    #[error("{call} went silent for {}", SpanPrinter::new().unsigned_duration_to_string(.within))]
-    Stalled { call: Call, within: Duration },
+    #[error("{call} failed")]
+    S3 { call: Call, source: Box<aws_sdk_s3::Error> },
+    #[error("{call} failed")]
+    Iam { call: Call, source: Box<aws_sdk_iam::Error> },
+    #[error("{call} answered no `{field}`")]
+    Incomplete { call: Call, field: &'static str },
     #[error("{call} answered JSON this engine cannot read")]
     Undecoded { call: Call, source: serde_path_to_error::Error<serde_json::Error> },
-    #[error("{call} answered XML this engine cannot read")]
-    Unparsed { call: Call, source: Box<quick_xml::DeError> },
-    #[error("`{share}` names no bucket")]
-    Bucket { share: String, source: rusty_s3::BucketError },
     #[error("`{}` holds no UTF-8 text", file.display())]
     Text { file: PathBuf, source: FromUtf8Error },
     #[error("could not walk the folder `{}`", folder.display())]
@@ -84,7 +74,7 @@ impl From<&SharesError> for ExitCode {
     fn from(value: &SharesError) -> Self {
         match value {
             SharesError::Options => Self::Config,
-            SharesError::Unshared { member: _ } | SharesError::Request { call: _, source: _ } | SharesError::Toml(_) => Self::Software,
+            SharesError::Unshared { member: _ } | SharesError::Toml(_) => Self::Software,
             SharesError::Work { database: _, source } if source.transient() => Self::Unavailable,
             SharesError::Refused(_)
             | SharesError::Unported { instance: _, port: _ }
@@ -92,16 +82,14 @@ impl From<&SharesError> for ExitCode {
             | SharesError::Keyless { instance: _, share: _, word: _ }
             | SharesError::Version { database: _, installed: _ }
             | SharesError::Work { database: _, source: _ }
-            | SharesError::Bucket { share: _, source: _ }
             | SharesError::Text { file: _, source: _ }
             | SharesError::Folder { folder: _, source: _ } => Self::DataErr,
             SharesError::Connect { call: _, source: _ }
             | SharesError::Postgres { call: _, source: _ }
             | SharesError::Valkey { call: _, source: _ }
-            | SharesError::Sent { call: _, source: _ }
-            | SharesError::Answered { call: _, status: _, body: _ }
-            | SharesError::Stalled { call: _, within: _ } => Self::Unavailable,
-            SharesError::Undecoded { call: _, source: _ } | SharesError::Unparsed { call: _, source: _ } => Self::Protocol,
+            | SharesError::S3 { call: _, source: _ }
+            | SharesError::Iam { call: _, source: _ } => Self::Unavailable,
+            SharesError::Undecoded { call: _, source: _ } | SharesError::Incomplete { call: _, field: _ } => Self::Protocol,
             SharesError::Io(source) => source.kind().into(),
         }
     }

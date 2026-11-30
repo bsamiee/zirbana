@@ -14,14 +14,11 @@ use secrecy::{ExposeSecret as _, SecretString};
 use sqlx::postgres::{PgArguments, PgConnectOptions, PgSslMode};
 use sqlx::query::{Query, QueryScalar};
 use sqlx::{AssertSqlSafe, Connection as _, PgConnection, Postgres};
-use tokio::time;
-use tokio::time::error::Elapsed;
 use validated::Validated;
 use zirbana_document::postgres::{EngineRole, engine_role};
 use zirbana_document::{Generated, Member, ports};
 
 use super::{Bound, Capacity, Database, Home, IDLE, Login, Observed, Row, Server, Step, Work, senders, sql};
-use crate::procedure::TIMEOUT;
 use crate::{Call, Instance, SharesError, Wanted};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
@@ -346,8 +343,7 @@ pub(super) async fn connected(port: NonZero<u16>, role: &str, password: &SecretS
     let options = options.username(role).password(password.expose_secret()).database(database).ssl_mode(PgSslMode::Disable).application_name(env!("CARGO_PKG_NAME"));
     options.get_options().is_none().ok_or(SharesError::Options)?;
     let call = Call::Postgres { role: role.to_owned(), database: database.to_owned() };
-    let opened = time::timeout(TIMEOUT, PgConnection::connect_with(&options)).await.map_err(|Elapsed { .. }| SharesError::Stalled { call: call.clone(), within: TIMEOUT })?;
-    opened.map_err(|source| SharesError::Postgres { call, source: Box::new(source) })
+    PgConnection::connect_with(&options).await.map_err(|source| SharesError::Postgres { call, source: Box::new(source) })
 }
 
 pub(super) async fn administered(address: Address<'_>, database: &str, statements: Vec<QueryScalar<'_, Postgres, String, PgArguments>>) -> Result<(), SharesError> {

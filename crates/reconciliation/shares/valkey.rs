@@ -2,7 +2,6 @@ use core::iter;
 use core::net::Ipv4Addr;
 use core::num::NonZero;
 use std::collections::BTreeMap;
-use std::io;
 
 use futures::{StreamExt as _, stream};
 use hmac_sha256::Hash;
@@ -10,12 +9,11 @@ use itertools::{EitherOrBoth, Itertools as _};
 use nonempty_collections::NEVec;
 use redis::acl::{AclInfo, Rule};
 use redis::aio::MultiplexedConnection;
-use redis::{AsyncConnectionConfig, AsyncTypedCommands as _, Client, Cmd, ConnectionAddr, ErrorKind, IntoConnectionInfo as _, RedisConnectionInfo, RedisError};
+use redis::{AsyncTypedCommands as _, Client, Cmd, ConnectionAddr, ErrorKind, IntoConnectionInfo as _, RedisConnectionInfo, RedisError};
 use secrecy::{ExposeSecret as _, SecretString};
 use validated::Validated;
 use zirbana_document::{Generated, Member, ports};
 
-use crate::procedure::TIMEOUT;
 use crate::{Call, Instance, SharesError, Wanted};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -118,23 +116,18 @@ pub async fn carried(instance: &Instance<'_>, steps: &[Acl]) -> Result<(), NEVec
 
 async fn connected(port: NonZero<u16>, password: &SecretString) -> Result<MultiplexedConnection, SharesError> {
     let settings = RedisConnectionInfo::default().set_username(ADMIN).set_password(password.expose_secret());
-    let config = AsyncConnectionConfig::new().set_connection_timeout(Some(TIMEOUT)).set_response_timeout(Some(TIMEOUT));
     let client = ConnectionAddr::Tcp(Ipv4Addr::LOCALHOST.to_string(), port.get()).into_connection_info().and_then(|info| Client::open(info.set_redis_settings(settings)));
     let reached = match client {
-        Ok(opened) => opened.get_multiplexed_async_connection_with_config(&config).await,
+        Ok(opened) => opened.get_multiplexed_async_connection().await,
         Err(refused) => Err(refused),
     };
     reached.map_err(|source| match source.kind() {
         ErrorKind::AuthenticationFailed => failed(ADMIN, "AUTH")(source),
-        _ if source.is_timeout() => SharesError::Stalled { call: Call::Probe { port }, within: TIMEOUT },
-        _ => SharesError::Connect { call: Call::Probe { port }, source: io::Error::other(source) },
+        _ => SharesError::Connect { call: Call::Probe { port }, source },
     })
 }
 
 fn failed(user: &str, command: &'static str) -> impl Fn(RedisError) -> SharesError {
     let user = user.to_owned();
-    move |source| {
-        let call = Call::Valkey { user: user.clone(), command };
-        if source.is_timeout() { SharesError::Stalled { call, within: TIMEOUT } } else { SharesError::Valkey { call, source } }
-    }
+    move |source| SharesError::Valkey { call: Call::Valkey { user: user.clone(), command }, source }
 }
