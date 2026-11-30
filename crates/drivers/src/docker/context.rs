@@ -1,7 +1,5 @@
 use core::time::Duration;
-use std::fs::Permissions;
 use std::io;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
 use bollard::body_full;
@@ -17,9 +15,9 @@ use validated::Validated;
 use zirbana_catalog::{Evaluation, REPO, reading};
 use zirbana_plan::{EngineHome, Own, kept};
 use zirbana_planner::docker::{HELPER_WITHIN, helper_labels};
-use zirbana_store::written;
 
 use super::{Docker, archived, discarded, gone, pulled, warned};
+use crate::fetch::written;
 use crate::{At, Call, DriverError};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -80,7 +78,7 @@ pub async fn evaluated(docker: &Docker, home: EngineHome<'_>, evaluation: Evalua
     let ran = time::timeout(within, contained).await.map_err(|Elapsed { .. }| DriverError::Stalled { call: Call::Evaluation { image: image.to_owned() }, within }).flatten();
     let printed = Validated::from(ran).map2(Validated::from(discarded(docker, &id).await), |stdout, ()| stdout).ok()?;
     let writing = task::spawn_blocking(move || -> Result<Vec<u8>, DriverError> {
-        written(&stored, Permissions::from_mode(0o644), printed.as_slice())?;
+        written(&stored, 0o644, printed.as_slice())?;
         Ok(printed)
     });
     Ok(writing.await.map_err(io::Error::from).map_err(DriverError::from)??)

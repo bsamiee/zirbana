@@ -33,7 +33,7 @@ use zirbana_planner::docker::{Formed, Observed, network, parts, project, publish
 use zirbana_shares::seaweedfs::{Action, Status};
 use zirbana_shares::valkey::{Access, Acl};
 use zirbana_shares::{Call, Procedure, SharesError, Steps, Wanted};
-use zirbana_store::{Holds, Instance, Part, Share, StoreError, drawn, ported, shared, updated};
+use zirbana_state::{CredentialKind, CredentialRequest, Instance, ShareCredentials, StateError, drawn, ported, shared, updated};
 
 use crate::endpoint::guested;
 
@@ -49,7 +49,7 @@ enum Unstarted {
     #[error(transparent)]
     Plan(#[from] PlannerError),
     #[error(transparent)]
-    Store(#[from] StoreError),
+    Store(#[from] StateError),
     #[error(transparent)]
     Driver(#[from] DriverError),
     #[error(transparent)]
@@ -114,7 +114,7 @@ struct Case<'case> {
 }
 
 impl Case<'_> {
-    async fn started(&self, asks: &[(&str, Holds)]) -> Result<Instance, Unstarted> {
+    async fn started(&self, asks: &[(&str, CredentialKind)]) -> Result<Instance, Unstarted> {
         const BOUND: NonZero<usize> = NonZero::new(2).unwrap();
         let Self { docker, folder, backend, instance, category, member } = self;
         let project = project(backend, &Name::try_new("local")?);
@@ -124,7 +124,8 @@ impl Case<'_> {
         let (owned, volume, member) = (instance.clone(), format!("zirbana.{backend}.local.{instance}"), *member);
         let asked = asks.iter().map(|(spelling, holds)| ((*spelling).to_owned(), *holds)).collect::<Vec<_>>();
         let (record, ()) = updated(folder, backend, move |record| {
-            let drawn = drawn(record, &[Part { instance: owned.clone(), volume: Some(volume.as_str()), secrets: stated.secrets() }], &names, UnwrapErr(SysRng)).map_err(StoreError::Lost)?;
+            let drawn =
+                drawn(record, &[CredentialRequest { instance: owned.clone(), volume: Some(volume.as_str()), secrets: stated.secrets() }], &names, UnwrapErr(SysRng)).map_err(StateError::Lost)?;
             let secrets = drawn.instances.get(&owned).map(|drew| &drew.secrets).ok_or_else(|| io::Error::other("the store drew no record of the instance"))?;
             let units = stated.services(&owned, ServiceMode::Deployed, secrets).map_err(|missing| io::Error::other(format!("the store drew no secret the member reads: {missing:?}")))?;
             let ports = units.iter().map(|unit| (&owned, unit.port)).collect::<Vec<_>>();
@@ -165,11 +166,14 @@ fn port_of(held: &Instance, port: u16) -> io::Result<u16> {
 
 fn kept(held: &Instance, share: &str, word: Generated) -> io::Result<String> {
     let text = match (held.shares.get(share), word) {
-        (Some(Share::Login { password } | Share::Migrated { password, migrator: _ }), Generated::Password) => Some(password),
-        (Some(Share::Key { id, secret: _ }), Generated::AccessKeyId) => Some(id),
-        (Some(Share::Key { id: _, secret }), Generated::SecretAccessKey) => Some(secret),
-        (Some(Share::Login { password: _ } | Share::Migrated { password: _, migrator: _ }), Generated::AccessKeyId | Generated::SecretAccessKey | Generated::KeyEncryptionKey)
-        | (Some(Share::Key { id: _, secret: _ }), Generated::Password | Generated::KeyEncryptionKey)
+        (Some(ShareCredentials::Login { password } | ShareCredentials::Migrated { password, migrator: _ }), Generated::Password) => Some(password),
+        (Some(ShareCredentials::Key { id, secret: _ }), Generated::AccessKeyId) => Some(id),
+        (Some(ShareCredentials::Key { id: _, secret }), Generated::SecretAccessKey) => Some(secret),
+        (
+            Some(ShareCredentials::Login { password: _ } | ShareCredentials::Migrated { password: _, migrator: _ }),
+            Generated::AccessKeyId | Generated::SecretAccessKey | Generated::KeyEncryptionKey,
+        )
+        | (Some(ShareCredentials::Key { id: _, secret: _ }), Generated::Password | Generated::KeyEncryptionKey)
         | (None, Generated::Password | Generated::AccessKeyId | Generated::SecretAccessKey | Generated::KeyEncryptionKey) => None,
     };
     text.map(|text| text.expose_secret().to_owned()).ok_or_else(|| io::Error::other(format!("no secret {word} of {share}")))
@@ -217,7 +221,7 @@ async fn cache_users_hold_their_prefix_are_retired_and_set_again_and_every_carry
     let case = Case { docker: &docker, folder: folder.path(), backend: backend.clone(), instance: Name::try_new("valkey-cache")?, category: Category::Cache, member: Member::Valkey };
     cleared(&docker, &backend, true).await?;
     let outcome = async {
-        let held = case.started(&[("portfolio_cache", Holds::Login), ("shop_cache", Holds::Login)]).await?;
+        let held = case.started(&[("portfolio_cache", CredentialKind::Login), ("shop_cache", CredentialKind::Login)]).await?;
         let (port, password) = (port_of(&held, 6379)?, kept(&held, "portfolio_cache", Generated::Password)?);
         let first = case.made(&held, &["portfolio_cache", "shop_cache"]).await?;
         let second = case.plan(&held, &["portfolio_cache", "shop_cache"]).await?;
@@ -298,7 +302,7 @@ async fn kept_datas_user_and_keys_outlive_a_restart_and_a_recreate_of_their_own_
     let case = Case { docker: &docker, folder: folder.path(), backend: backend.clone(), instance: Name::try_new("valkey-kv")?, category: Category::KeyValue, member: Member::Valkey };
     cleared(&docker, &backend, true).await?;
     let outcome = async {
-        let held = case.started(&[("portfolio_sessions", Holds::Login)]).await?;
+        let held = case.started(&[("portfolio_sessions", CredentialKind::Login)]).await?;
         let (port, password) = (port_of(&held, 6379)?, kept(&held, "portfolio_sessions", Generated::Password)?);
         let first = case.made(&held, &["portfolio_sessions"]).await?;
         let mut user = login(port, "portfolio_sessions", &password).await?;
@@ -307,7 +311,7 @@ async fn kept_datas_user_and_keys_outlive_a_restart_and_a_recreate_of_their_own_
         let mut after = login(port, "portfolio_sessions", &password).await?;
         let restarted = redis::cmd("GET").arg("portfolio_sessions:lock").query_async::<Option<String>>(&mut after).await?;
         cleared(&docker, &backend, false).await?;
-        let again = case.started(&[("portfolio_sessions", Holds::Login)]).await?;
+        let again = case.started(&[("portfolio_sessions", CredentialKind::Login)]).await?;
         let lost = logged(port_of(&again, 6379)?, "portfolio_sessions", &password).await?;
         let remade = case.made(&again, &["portfolio_sessions"]).await?;
         let mut remade_user = login(port_of(&again, 6379)?, "portfolio_sessions", &password).await?;
@@ -338,7 +342,7 @@ async fn bucket_shares_reach_their_own_bucket_alone_are_retired_and_enabled_agai
     let case = Case { docker: &docker, folder: folder.path(), backend: backend.clone(), instance: Name::try_new("seaweedfs")?, category: Category::ObjectStorage, member: Member::Seaweedfs };
     cleared(&docker, &backend, true).await?;
     let outcome = async {
-        let held = case.started(&[("portfolio-files", Holds::Key), ("shop-files", Holds::Key)]).await?;
+        let held = case.started(&[("portfolio-files", CredentialKind::Key), ("shop-files", CredentialKind::Key)]).await?;
         let endpoint = format!("http://127.0.0.1:{}/", port_of(&held, 8333)?).parse::<url::Url>().map_err(io::Error::other)?;
         let client = Client::builder(TokioExecutor::new()).build_http::<String>();
         let bucket = |name: &str| Bucket::new(endpoint.clone(), UrlStyle::Path, name.to_owned(), REGION).map_err(io::Error::other);

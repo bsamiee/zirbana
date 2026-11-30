@@ -35,8 +35,8 @@ use zirbana_plan::{EngineHome, OWN, Own, Subfolder, kept};
 use zirbana_planner::supervisor::{Change, File, Kind, Observed, Shown, State, folder, prefixed, uploaded};
 use zirbana_planner::tend::{Entry, Held, Trim};
 use zirbana_ssh::{CommandOutput, Connection};
-use zirbana_store::written;
 
+use crate::fetch::written;
 use crate::{At, Call, DriverError, fetch};
 
 // --- [MODELS] --------------------------------------------------------------------------
@@ -296,7 +296,7 @@ pub async fn tidied(home: EngineHome<'_>, trim: Trim, bound: NonZero<usize>) -> 
         let truncated = task::spawn_blocking(move || {
             let mut live = fs_err::OpenOptions::new().read(true).write(true).open(&log)?;
             let mode = live.metadata()?.permissions();
-            written(&log.with_added_extension("1"), mode, &mut live)?;
+            written(&log.with_added_extension("1"), mode.mode(), &mut live)?;
             live.set_len(0)
         });
         Ok::<_, DriverError>(truncated.await.map_err(io::Error::from)??)
@@ -377,7 +377,7 @@ async fn wrote(on: On<'_>, scope: Scope, path: &Path, mode: Permissions, bytes: 
         }
         (On::Here(_), Scope::User | Scope::System) => {
             let path = path.to_owned();
-            Ok(task::spawn_blocking(move || written(&path, mode, bytes.as_slice())).await.map_err(io::Error::from)??)
+            Ok(task::spawn_blocking(move || written(&path, mode.mode(), bytes.as_slice())).await.map_err(io::Error::from)??)
         }
     }
 }

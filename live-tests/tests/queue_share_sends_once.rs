@@ -22,7 +22,7 @@ use zirbana_planner::PlannerError;
 use zirbana_planner::docker::{Formed, Observed, Project, network, parts, project, published};
 use zirbana_shares::postgres::{Databases, Row, Step, roles, worked};
 use zirbana_shares::{Procedure, Steps, Wanted};
-use zirbana_store::{Holds, Part, Record, StoreError, drawn, ported, shared, updated};
+use zirbana_state::{CredentialKind, CredentialRequest, Record, StateError, drawn, ported, shared, updated};
 use zirbana_worker::{Disposition, transfer};
 
 use crate::endpoint::guested;
@@ -43,7 +43,7 @@ enum Unstarted {
     #[error(transparent)]
     Plan(#[from] PlannerError),
     #[error(transparent)]
-    Store(#[from] StoreError),
+    Store(#[from] StateError),
     #[error(transparent)]
     Driver(#[from] DriverError),
     #[error(transparent)]
@@ -135,11 +135,12 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
         let stated = form(category, member).ok_or_else(|| io::Error::other("the catalog gives PostgreSQL no machine form"))?;
         let (owned, volume) = (instance.clone(), format!("zirbana.{backend}.local.{instance}"));
         let (record, ()) = updated(store.path(), &backend, move |record| {
-            let drawn = drawn(record, &[Part { instance: owned.clone(), volume: Some(volume.as_str()), secrets: stated.secrets() }], &names, UnwrapErr(SysRng)).map_err(StoreError::Lost)?;
+            let drawn =
+                drawn(record, &[CredentialRequest { instance: owned.clone(), volume: Some(volume.as_str()), secrets: stated.secrets() }], &names, UnwrapErr(SysRng)).map_err(StateError::Lost)?;
             let secrets = drawn.instances.get(&owned).map(|drew| &drew.secrets).ok_or_else(|| io::Error::other("the store drew no record of the instance"))?;
             let units = stated.services(&owned, ServiceMode::Deployed, secrets).map_err(|missing| io::Error::other(format!("the store drew no secret the member reads: {missing:?}")))?;
             let ports = units.iter().map(|unit| (&owned, unit.port)).collect::<Vec<_>>();
-            let asked = asks.iter().map(|spelling| (spelling.as_str(), Holds::Login));
+            let asked = asks.iter().map(|spelling| (spelling.as_str(), CredentialKind::Login));
             Ok((shared(&ported(&drawn, ports, &publishing, &BTreeSet::new())?.0, &owned, asked, UnwrapErr(SysRng)), ()))
         })
         .await?;
@@ -158,8 +159,8 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
     fn options(record: &Record, role: &str, database: &str) -> Result<PgConnectOptions, Unstarted> {
         let held = record.instances.values().next().ok_or_else(|| io::Error::other("no record of the instance"))?;
         let password = match held.shares.get(role) {
-            Some(zirbana_store::Share::Login { password } | zirbana_store::Share::Migrated { password, migrator: _ }) => Ok(password),
-            Some(zirbana_store::Share::Key { id: _, secret: _ }) | None => Err(io::Error::other(format!("no password of {role}"))),
+            Some(zirbana_state::ShareCredentials::Login { password } | zirbana_state::ShareCredentials::Migrated { password, migrator: _ }) => Ok(password),
+            Some(zirbana_state::ShareCredentials::Key { id: _, secret: _ }) | None => Err(io::Error::other(format!("no password of {role}"))),
         }?;
         let port = held.ports.get(&const { NonZero::new(5432).unwrap() }).map(|port| port.get()).ok_or_else(|| io::Error::other("no port kept for 5432"))?;
         Ok(PgConnectOptions::new_without_pgpass().host("127.0.0.1").port(port).username(role).password(password.expose_secret()).database(database).ssl_mode(PgSslMode::Disable))

@@ -6,7 +6,6 @@ use validated::Validated;
 use zirbana_planner::docker::access::{GROUP, RELEASE, SCRIPT, SCRIPT_SHA256};
 use zirbana_planner::machine::{Read, Step};
 use zirbana_ssh::Connection;
-use zirbana_store::client;
 
 use crate::DriverError;
 use crate::fetch::fetched;
@@ -36,7 +35,7 @@ pub async fn converged(machine: Connection, steps: &[Step]) -> Result<Connection
     let mut reached = machine;
     for step in steps {
         let (words, script): (&[&str], _) = match step {
-            Step::Docker => (&["sh", "-s", "--", "--version", release.as_str()], fetched(&client()?, SCRIPT, SCRIPT_SHA256).await?),
+            Step::Docker => (&["sh", "-s", "--", "--version", release.as_str()], fetched(SCRIPT, SCRIPT_SHA256).await?),
             Step::Start => (&["systemctl", "enable", "--now", "docker.service"], Vec::new()),
             Step::Group => (&["usermod", "-aG", GROUP, reached.user()], Vec::new()),
             Step::Git => (&["sh", "-c", GIT], Vec::new()),

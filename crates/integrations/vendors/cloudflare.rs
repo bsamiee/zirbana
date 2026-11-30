@@ -43,7 +43,6 @@ pub async fn verify_token(token: &SecretString) -> Result<Token, VendorsError> {
     async fn called<T>(client: &Client, token: &SecretString, path: String) -> Result<(StatusCode, Result<T, VendorsError>), VendorsError>
     where T: DeserializeOwned {
         const API: &str = "https://api.cloudflare.com/client/v4";
-        const SILENCE: Duration = Duration::from_secs(30);
         let request = client.get(format!("{API}{path}")).bearer_auth(token.expose_secret());
         let call = Call::Cloudflare { path };
         let (status, body) = exchange(&call, SILENCE, request).await?;
@@ -56,7 +55,8 @@ pub async fn verify_token(token: &SecretString) -> Result<Token, VendorsError> {
         };
         Ok((status, answered))
     }
-    let client = client()?;
+    const SILENCE: Duration = Duration::from_secs(30);
+    let client = client(SILENCE)?;
     let (_, accounts) = called::<Vec<Identified>>(&client, token, "/accounts".to_owned()).await?;
     let [account] = <[_; 1]>::try_from(accounts?).map_err(|accounts| VendorsError::Accounts { count: accounts.len() })?;
     let verified: Identified = match called(&client, token, "/user/tokens/verify".to_owned()).await? {

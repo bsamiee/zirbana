@@ -1,28 +1,29 @@
 [package]
-name = "zirbana-store"
+name = "zirbana-state"
 version.workspace = true
 edition.workspace = true
 description = "Everything stored: the file form of `local`, one record per backend in the engine's folder, and the bucket form of every named environment"
 publish = false
 
 [lib]
+path    = "lib.rs"
 test    = false # Every test reads the crate from `tests` as a consumer does, so the library's own harness would build no test
 doctest = false # No doc comment holds an example to run
+bench   = false # No benchmark exists, so no harness builds
 
 [dependencies]
 age.workspace = true
-derive_more.workspace = true
+atomic-write-file.workspace = true
+bytes.workspace = true
+derive_more = { workspace = true, features = ["display"] }
 fs-err.workspace = true
 hex.workspace = true
-hmac-sha256.workspace = true
-http-body-util.workspace = true
-hyper.workspace = true
-hyper-rustls.workspace = true
-hyper-util = { workspace = true, features = ["client-legacy", "http1"] }
 instant-xml.workspace = true
+itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["serde", "std"] }
 nonempty-collections = { workspace = true, features = ["serde"] }
 rand.workspace = true
+reqwest = { workspace = true, features = ["rustls"] }
 rustix = { workspace = true, features = ["net"] }
 rusty-s3 = { workspace = true, features = ["xml"] }
 secrecy = { workspace = true, features = ["serde"] }
@@ -32,12 +33,11 @@ serde_json.workspace = true
 serde_path_to_error.workspace = true
 serde_with.workspace = true
 strum.workspace = true
-tempfile.workspace = true
+sysexits.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "time"] }
 zirbana-document.workspace = true
 zirbana-plan.workspace = true
-zirbana-vendors.workspace = true
 
 [lints]
 workspace = true

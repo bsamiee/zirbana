@@ -17,7 +17,7 @@ use zirbana_drivers::{At, Call, DriverError};
 use zirbana_planner::PlannerError;
 use zirbana_planner::docker::access::GROUP;
 use zirbana_shares::SharesError;
-use zirbana_store::StoreError;
+use zirbana_state::StateError;
 
 use crate::commands::emit::{Language, Output};
 use crate::resources::cargo::Unrooted;
@@ -170,7 +170,9 @@ pub(crate) enum EngineError {
     #[error("the session process closed its {exchange}")]
     Closed { exchange: Exchange },
     #[error(fmt = stored)]
-    Store(StoreError),
+    Store(StateError),
+    #[error("`{bucket}` names no bucket this engine reaches")]
+    BucketEndpoint { bucket: String, source: rusty_s3::BucketError },
     #[error(transparent)]
     Vendors(#[from] zirbana_vendors::VendorsError),
     #[error(fmt = bucket)]
@@ -209,8 +211,8 @@ impl From<NEVec<zirbana_plan::PlanError>> for EngineError {
     fn from(value: NEVec<zirbana_plan::PlanError>) -> Self { Self::Plan(value.into_nonempty_iter().map(PlannerError::Plan).collect()) }
 }
 
-impl From<StoreError> for EngineError {
-    fn from(value: StoreError) -> Self { Self::Store(value) }
+impl From<StateError> for EngineError {
+    fn from(value: StateError) -> Self { Self::Store(value) }
 }
 
 impl From<DriverError> for EngineError {
@@ -259,6 +261,8 @@ impl From<EngineError> for ExitCode {
             | PlannerError::Broken { value: _ } => Self::DataErr,
         };
         let driver = |error: &DriverError| match error {
+            DriverError::Sent { call: _, source } if source.is_builder() => Self::Software,
+            DriverError::Client(_) => Self::Software,
             DriverError::Answered { call: Call::Manifest { reference: _ }, status: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, body: _ } => Self::NoPerm,
             DriverError::Answered { call: Call::Manifest { reference: _ }, status: StatusCode::NOT_FOUND, body: _ }
             | DriverError::Exited { at: At::Container(_), command: _, status: _, said: _ }
@@ -300,7 +304,6 @@ impl From<EngineError> for ExitCode {
             | DriverError::Ported { container: _, source: _ }
             | DriverError::Undecoded { call: _, source: _ }
             | DriverError::Headerless { call: _, header: _ }
-            | DriverError::Redirected { url: _, source: _ }
             | DriverError::Misdigested { call: _, found: _, source: _ }
             | DriverError::Undigested { at: _, command: _, source: _ } => Self::Protocol,
             DriverError::Path(_) => Self::Config,
@@ -353,7 +356,10 @@ impl From<EngineError> for ExitCode {
             | EngineError::Unset(_)
             | EngineError::Bucket { backend: _, fault: Unbucketed::Tokenless }
             | EngineError::Secretless { project: _, config: _ } => Self::Config,
-            EngineError::Shaped { source: _, written: _ } | EngineError::Refused { refusals: _, written: _ } | EngineError::Unexposed { instance: _, secret: _ } => Self::DataErr,
+            EngineError::Shaped { source: _, written: _ }
+            | EngineError::Refused { refusals: _, written: _ }
+            | EngineError::Unexposed { instance: _, secret: _ }
+            | EngineError::BucketEndpoint { bucket: _, source: _ } => Self::DataErr,
             EngineError::Decode { exchange: _, source: _ }
             | EngineError::Line(_)
             | EngineError::Unserved { exchange: _, answer: _ }
@@ -363,27 +369,7 @@ impl From<EngineError> for ExitCode {
             EngineError::Shares(errors) => errors.first().into(),
             EngineError::Vendors(source) => Self::from(&source),
             EngineError::Plan(errors) => plan(errors.first()),
-            EngineError::Store(error) => match error {
-                StoreError::Held { backend: _, unit: _, holder: _ } | StoreError::Changed { backend: _, unit: _ } => Self::TempFail,
-                StoreError::Answered { bucket: _, method: _, object: _, status: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, body: _ } => Self::NoPerm,
-                StoreError::Answered { bucket: _, method: _, object: _, status: StatusCode::NOT_FOUND, body: _ }
-                | StoreError::Bucket { bucket: _, source: _ }
-                | StoreError::Lost(_)
-                | StoreError::Unread { at: _, source: _ }
-                | StoreError::Unconditional { bucket: _ }
-                | StoreError::Sealed { object: _, source: _ } => Self::DataErr,
-                StoreError::Answered { bucket: _, method: _, object: _, status: _, body: _ }
-                | StoreError::Exchanged {
-                    bucket: _,
-                    method: _,
-                    object: _,
-                    source: zirbana_store::Exchange::Sent(_) | zirbana_store::Exchange::Broken(_) | zirbana_store::Exchange::Stalled { within: _ },
-                } => Self::Unavailable,
-                StoreError::Listing { bucket: _, source: _ } | StoreError::Untagged { bucket: _, object: _ } | StoreError::Unicode { bucket: _, source: _ } => Self::Protocol,
-                StoreError::Seal(_) | StoreError::Exchanged { bucket: _, method: _, object: _, source: zirbana_store::Exchange::Request(_) } => Self::Software,
-                StoreError::Io(source) => source.into(),
-                StoreError::Vendors(source) => Self::from(&source),
-            },
+            EngineError::Store(error) => Self::from(&error),
             EngineError::Locked { lock: _ } => Self::TempFail,
             EngineError::Module { app: _, source } => match source {
                 Unrooted::Metadata { manifest: _, source: cargo_metadata::Error::Io(source) } | Unrooted::File(source) => source.into(),
@@ -404,7 +390,7 @@ impl From<EngineError> for ExitCode {
 #[expect(clippy::trivially_copy_pass_by_ref, reason = "`thiserror` hands each field of a variant to its `fmt` function by reference")]
 fn bucket(backend: &Name, fault: &Unbucketed, out: &mut fmt::Formatter<'_>) -> fmt::Result {
     match fault {
-        Unbucketed::Tokenless => write!(out, "`{}` is unset, where it reaches `{}`, the bucket of the backend's stored state", cloudflare::TOKEN, zirbana_store::bucket(backend)),
+        Unbucketed::Tokenless => write!(out, "`{}` is unset, where it reaches `{}`, the bucket of the backend's stored state", cloudflare::TOKEN, zirbana_state::bucket(backend)),
         Unbucketed::Filed => write!(
             out,
             "backend `{backend}` keeps its stored state in files under this home, which hold no lock of a unit, since a bucket holds it only where \
@@ -431,9 +417,9 @@ fn site(written: &Option<(PathBuf, NonZero<u32>)>, out: &mut fmt::Formatter<'_>)
     }
 }
 
-fn stored(error: &StoreError, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+fn stored(error: &StateError, out: &mut fmt::Formatter<'_>) -> fmt::Result {
     write!(out, "{}", Report::new(error))?;
-    if let StoreError::Held { backend: _, unit, holder: _ } = error {
+    if let StateError::Held { backend: _, unit, holder: _ } = error {
         return write!(out, "\nnext: {} unlock {unit}", env!("CARGO_BIN_NAME"));
     }
     Ok(())

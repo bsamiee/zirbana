@@ -54,8 +54,9 @@ zirbana-plan.workspace = true
 zirbana-planner.workspace = true
 zirbana-shares.workspace = true
 zirbana-ssh.workspace = true
-zirbana-store.workspace = true
+zirbana-state.workspace = true
 zirbana-types.workspace = true
+zirbana-vendors.workspace = true
 zirbana-worker = { workspace = true, features = ["postgres"] }
 age.workspace = true
 bollard.workspace = true
@@ -63,6 +64,7 @@ cargo_metadata.workspace = true
 fs-err = { workspace = true, features = ["tokio"] }
 futures.workspace = true
 hex.workspace = true
+hmac-sha256.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-rustls.workspace = true

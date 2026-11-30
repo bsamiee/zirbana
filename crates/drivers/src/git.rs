@@ -9,6 +9,7 @@ use std::io;
 use std::net::TcpStream;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf, StripPrefixError};
 use std::process::{Output, Stdio};
 
@@ -43,8 +44,8 @@ use tokio::time::error::Elapsed;
 use tokio::{task, time};
 use tokio_util::task::AbortOnDropHandle;
 use zirbana_plan::{EngineHome, Own, kept};
-use zirbana_store::written;
 
+use crate::fetch::written;
 use crate::{Call, DriverError, Unbuilt};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
@@ -122,7 +123,7 @@ pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Res
             let mut config = gix::config::File::from_path_no_includes(file.clone(), gix::config::Source::Local)?;
             config.set_raw_value(&Core::BARE, "false")?;
             config.set_raw_value(&Core::WORKTREE, folder.as_os_str().as_bytes().as_bstr())?;
-            written(&file, fs_err::metadata(&file)?.permissions(), config.to_bstring().as_slice())?;
+            written(&file, fs_err::metadata(&file)?.permissions().mode(), config.to_bstring().as_slice())?;
             match fs_err::rename(staged.path(), keeping) {
                 Ok(()) => {}
                 Err(error) if matches!(error.kind(), io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::AlreadyExists) => {}

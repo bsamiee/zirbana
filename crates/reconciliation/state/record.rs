@@ -35,14 +35,14 @@ pub struct Instance {
     #[serde_as(as = "MapPreventDuplicates<_, _>")]
     pub ports: BTreeMap<NonZero<u16>, NonZero<u16>>,
     #[serde_as(as = "MapPreventDuplicates<_, _>")]
-    pub shares: BTreeMap<String, Share>,
+    pub shares: BTreeMap<String, ShareCredentials>,
 }
 
 #[serde_as]
 #[derive(Debug, Clone, Serialize, Deserialize, strum::EnumDiscriminants)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
-#[strum_discriminants(name(Holds))]
-pub enum Share {
+#[strum_discriminants(name(CredentialKind))]
+pub enum ShareCredentials {
     Login {
         #[serde_as(serialize_as = "Exposed")]
         password: SecretString,
@@ -62,13 +62,14 @@ pub enum Share {
 }
 
 #[derive(Debug)]
-pub struct Part<'part> {
+pub struct CredentialRequest<'part> {
     pub instance: Name,
     pub volume: Option<&'part str>,
     pub secrets: &'part [Generated],
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, derive_more::Display)]
+#[display("the store lacks a secret `{instance}` reads, and its volume `{volume}` may hold data written under it")]
 pub struct Lost {
     pub instance: Name,
     pub volume: String,
@@ -107,9 +108,9 @@ where R: CryptoRng {
     }
 }
 
-pub fn drawn<R>(record: &Record, wanted: &[Part<'_>], volumes: &BTreeSet<String>, mut random: R) -> Result<Record, NEVec<Lost>>
+pub fn drawn<R>(record: &Record, wanted: &[CredentialRequest<'_>], volumes: &BTreeSet<String>, mut random: R) -> Result<Record, NEVec<Lost>>
 where R: CryptoRng {
-    let lacks = |part: &&Part<'_>| part.secrets.iter().any(|secret| record.instances.get(&part.instance).is_none_or(|held| !held.secrets.contains_key(secret)));
+    let lacks = |part: &&CredentialRequest<'_>| part.secrets.iter().any(|secret| record.instances.get(&part.instance).is_none_or(|held| !held.secrets.contains_key(secret)));
     let lost = wanted.iter().filter(lacks).filter_map(|part| part.volume.filter(|volume| volumes.contains(*volume)).map(|volume| Lost { instance: part.instance.clone(), volume: volume.to_owned() }));
     NEVec::try_from_vec(lost.collect()).map_or(Ok(()), Err)?;
     let instances = wanted.iter().fold(record.instances.clone(), |mut instances, part| {
@@ -122,20 +123,21 @@ where R: CryptoRng {
     Ok(Record { instances })
 }
 
-pub fn shared<'asked, R>(record: &Record, instance: &Name, asked: impl IntoIterator<Item = (&'asked str, Holds)>, mut random: R) -> Record
+pub fn shared<'asked, R>(record: &Record, instance: &Name, asked: impl IntoIterator<Item = (&'asked str, CredentialKind)>, mut random: R) -> Record
 where R: CryptoRng {
     let mut drawing = |secret: Generated| draw(secret, &mut random);
     let instances = asked.into_iter().fold(record.instances.clone(), |mut instances, (spelling, holds)| {
         let shares = &mut instances.entry(instance.clone()).or_default().shares;
         let next = match (shares.remove(spelling), holds) {
-            (Some(Share::Login { password }), Holds::Migrated) => Share::Migrated { password, migrator: drawing(Generated::Password) },
-            (Some(held @ (Share::Login { password: _ } | Share::Migrated { password: _, migrator: _ })), Holds::Login)
-            | (Some(held @ Share::Migrated { password: _, migrator: _ }), Holds::Migrated)
-            | (Some(held @ Share::Key { id: _, secret: _ }), Holds::Key) => held,
-            (None | Some(Share::Key { id: _, secret: _ }), Holds::Login) => Share::Login { password: drawing(Generated::Password) },
-            (None | Some(Share::Key { id: _, secret: _ }), Holds::Migrated) => Share::Migrated { password: drawing(Generated::Password), migrator: drawing(Generated::Password) },
-            (None | Some(Share::Login { password: _ } | Share::Migrated { password: _, migrator: _ }), Holds::Key) =>
-                Share::Key { id: drawing(Generated::AccessKeyId), secret: drawing(Generated::SecretAccessKey) },
+            (Some(ShareCredentials::Login { password }), CredentialKind::Migrated) => ShareCredentials::Migrated { password, migrator: drawing(Generated::Password) },
+            (Some(held @ (ShareCredentials::Login { password: _ } | ShareCredentials::Migrated { password: _, migrator: _ })), CredentialKind::Login)
+            | (Some(held @ ShareCredentials::Migrated { password: _, migrator: _ }), CredentialKind::Migrated)
+            | (Some(held @ ShareCredentials::Key { id: _, secret: _ }), CredentialKind::Key) => held,
+            (None | Some(ShareCredentials::Key { id: _, secret: _ }), CredentialKind::Login) => ShareCredentials::Login { password: drawing(Generated::Password) },
+            (None | Some(ShareCredentials::Key { id: _, secret: _ }), CredentialKind::Migrated) =>
+                ShareCredentials::Migrated { password: drawing(Generated::Password), migrator: drawing(Generated::Password) },
+            (None | Some(ShareCredentials::Login { password: _ } | ShareCredentials::Migrated { password: _, migrator: _ }), CredentialKind::Key) =>
+                ShareCredentials::Key { id: drawing(Generated::AccessKeyId), secret: drawing(Generated::SecretAccessKey) },
         };
         shares.insert(spelling.to_owned(), next);
         instances

@@ -20,12 +20,12 @@ use zirbana_drivers::docker::{Docker, changed, observed};
 use zirbana_drivers::share::{carried, planned};
 use zirbana_drivers::{DriverError, locked};
 use zirbana_executor::{Drivers as _, applied};
-use zirbana_plan::{EngineHome, Instance, Keep, Own, Resources, Share, ShareKind, Subfolder, kept, resolved};
+use zirbana_plan::{EngineHome, Instance, InstancePort, Keep, Own, Resources, Share, ShareKind, Subfolder, kept, resolved};
 use zirbana_planner::PlannerError;
 use zirbana_planner::docker::{Formed, Observed, Steps, endpoint, name, project, published};
 use zirbana_shares::postgres::{Row, read, roles, worked};
 use zirbana_shares::{Procedure, Wanted};
-use zirbana_store::{Holds, Part, Record, Replaced, StoreError, drawn, ported, shared, updated};
+use zirbana_state::{CredentialKind, CredentialRequest, Record, Replaced, StateError, drawn, ported, shared, updated};
 
 use super::apply::{Here, guested};
 use super::emit::emitted;
@@ -40,7 +40,7 @@ use crate::local::{agent, docker, install, steps};
 struct Asked<'resolved> {
     share: &'resolved Share,
     work: Vec<Row>,
-    holds: Holds,
+    holds: CredentialKind,
     extensions: &'resolved BTreeSet<Extension>,
     folder: Option<&'resolved Path>,
 }
@@ -53,7 +53,7 @@ struct Wanting {
     volume: String,
     form: MachineForm,
     procedure: Procedure,
-    asked: Vec<(String, Holds)>,
+    asked: Vec<(String, CredentialKind)>,
 }
 
 // --- [SERVICES] ------------------------------------------------------------------------
@@ -95,10 +95,10 @@ pub(crate) async fn started(document: &Document, host: &Host, containers: &[Cont
     let asks = instances.iter().map(|instance| {
         let asked = instance.shares.iter().map(|share| {
             let (work, holds, extensions, folder) = match &share.kind {
-                ShareKind::Database { extensions, structure: Some(structure), queues, streams } => (worked(queues, streams), Holds::Migrated, extensions, Some(structure.folder.as_path())),
-                ShareKind::Database { extensions, structure: None, queues, streams } => (worked(queues, streams), Holds::Login, extensions, None),
-                ShareKind::Bucket { lock: _ } => (Vec::new(), Holds::Key, &none, None),
-                ShareKind::Prefix | ShareKind::Project => (Vec::new(), Holds::Login, &none, None),
+                ShareKind::Database { extensions, structure: Some(structure), queues, streams } => (worked(queues, streams), CredentialKind::Migrated, extensions, Some(structure.folder.as_path())),
+                ShareKind::Database { extensions, structure: None, queues, streams } => (worked(queues, streams), CredentialKind::Login, extensions, None),
+                ShareKind::Bucket { lock: _ } => (Vec::new(), CredentialKind::Key, &none, None),
+                ShareKind::Prefix | ShareKind::Project => (Vec::new(), CredentialKind::Login, &none, None),
             };
             Asked { share, work, holds, extensions, folder }
         });
@@ -115,7 +115,7 @@ pub(crate) async fn started(document: &Document, host: &Host, containers: &[Cont
         }
         let (instance, form) = (instance(*category), form(*category, *member).ok_or(EngineError::Formless { category: *category, member: *member })?);
         let owned = asked.iter().map(|ask| (ask.share.spelling.clone(), ask.holds));
-        let moving = asked.iter().flat_map(|ask| roles(&ask.share.spelling, &ask.work).map(|role| (role, Holds::Login)));
+        let moving = asked.iter().flat_map(|ask| roles(&ask.share.spelling, &ask.work).map(|role| (role, CredentialKind::Login)));
         let procedure = match member {
             Member::Traefik => Procedure::Traefik { unlocked: unlocked.clone() },
             Member::Postgres | Member::Valkey | Member::Seaweedfs | Member::Rustfs | Member::Zitadel => Procedure::try_from(*member)?,
@@ -148,9 +148,9 @@ pub(crate) async fn started(document: &Document, host: &Host, containers: &[Cont
         let (record, moved) = updated(&engine, backend, move |before| {
             let members = wants.iter().map(|held| {
                 let volume = held.form.volume().map(|_| held.volume.as_str());
-                Part { instance: held.instance.clone(), volume, secrets: held.form.secrets() }
+                CredentialRequest { instance: held.instance.clone(), volume, secrets: held.form.secrets() }
             });
-            let drawn = drawn(before, &members.collect::<Vec<_>>(), &claimed, UnwrapErr(SysRng)).map_err(StoreError::Lost)?;
+            let drawn = drawn(before, &members.collect::<Vec<_>>(), &claimed, UnwrapErr(SysRng)).map_err(StateError::Lost)?;
             let wanted = wants.iter().flat_map(|asking| asking.ports.iter().map(|port| (&asking.instance, *port)));
             let (ported, moved) = ported(&drawn, wanted, &publishing, &refusing)?;
             let asked = wants.iter().map(|asking| (&asking.instance, asking.asked.iter().map(|(spelling, holds)| (spelling.as_str(), *holds))));
@@ -206,7 +206,9 @@ pub(crate) fn run(host: &Host) -> Result<(), EngineError> {
         let stored = |instance: &Name| record.instances.get(instance).map(|found| &found.ports).ok_or_else(|| unrecorded(instance));
         let ported = parts.iter().map(|instance| Ok((instance, stored(instance)?)));
         let ported = ported.filter_ok(|(_, ports)| !ports.is_empty()).collect::<Result<Vec<_>, EngineError>>()?;
-        let current = |of, port: NonZero<u16>| stored(of)?.get(&port).ok_or_else(|| EngineError::from(PlannerError::Plan(zirbana_plan::PlanError::Unported { ports: nev![(of.clone(), port)] })));
+        let current = |of, port: NonZero<u16>| {
+            stored(of)?.get(&port).ok_or_else(|| EngineError::from(PlannerError::Plan(zirbana_plan::PlanError::Unported { ports: nev![InstancePort { instance: of.clone(), port }] })))
+        };
         let moved = replaced.iter().map(|((instance, port), was)| Ok((instance, port, was, current(instance, *port)?)));
         let moved = moved.collect::<Result<Vec<_>, EngineError>>()?;
         let listed = ported.iter().format_with("", |(instance, ports), line| {

@@ -25,7 +25,8 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
 use zirbana_document::{Name, Refusal};
 use zirbana_plan::StateUnit;
-use zirbana_store::{Holder, Kept, Store, StoreError, checked, listed, locked, object, opened, r2, reached, released, sealed, unlocked};
+use zirbana_state::{Holder, ObjectKind, StateError, Store, checked, listed, locked, object, opened, reached, released, sealed, unlocked};
+use zirbana_vendors::{VendorsError, cloudflare};
 
 use crate::support::built;
 
@@ -50,7 +51,11 @@ enum Untried {
     #[error("`{method} {url}` answered {status}: {body}")]
     Answered { method: Method, url: String, status: StatusCode, body: String },
     #[error(transparent)]
-    Store(#[from] StoreError),
+    Store(#[from] StateError),
+    #[error(transparent)]
+    Vendors(#[from] VendorsError),
+    #[error(transparent)]
+    Bucket(#[from] rusty_s3::BucketError),
     #[error(transparent)]
     Refused(#[from] Refusal),
     #[error(transparent)]
@@ -66,6 +71,14 @@ enum Untried {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+async fn r2(backend: Name, token: &SecretString) -> Result<Store, Untried> {
+    let verified = cloudflare::verify_token(token).await?;
+    let endpoint = cloudflare::endpoint(&verified.account).parse().map_err(rusty_s3::BucketError::from)?;
+    let state = Bucket::new(endpoint, UrlStyle::Path, zirbana_state::bucket(&backend), cloudflare::REGION)?;
+    let secret = hex::encode(hmac_sha256::Hash::hash(token.expose_secret().as_bytes()));
+    Ok(reached(backend, state, Credentials::new(verified.id, secret))?)
+}
 
 #[expect(clippy::disallowed_methods, reason = "A vendor's credential reaches a trial through the variables its secret stores hold, which no argument of a test carries")]
 fn variable(name: &'static str) -> Result<String, Untried> { std::env::var(name).map_err(|source| Untried::Unset { name, source }) }
@@ -135,7 +148,7 @@ async fn on_r2_two_runs_at_once_hold_one_lock_and_each_object_sits_sealed_to_the
     made(&own).await?;
     let (store, unit) = (r2(backend.clone(), &token).await?, StateUnit::Environment(Name::try_new("production")?));
     let (ann, bob, carl, root) = (run("ann")?, run("bob")?, run("carl")?, Identity::generate());
-    let [credentials, state, lock] = [Kept::Credentials, Kept::State, Kept::Lock].map(|kept| object(&backend, &unit, kept));
+    let [credentials, state, lock] = [ObjectKind::Credentials, ObjectKind::State, ObjectKind::Lock].map(|kept| object(&backend, &unit, kept));
     let ran = async {
         checked(&store).await?;
         let raced = tokio::join!(locked(&store, unit.clone(), &ann), locked(&store, unit.clone(), &bob));
@@ -145,7 +158,7 @@ async fn on_r2_two_runs_at_once_hold_one_lock_and_each_object_sits_sealed_to_the
         let (_, at_rest) = sent(&own, own.bucket.get_object(Some(&own.key), &credentials)).await?;
         let read = [opened(&store, &credentials, &root).await?, opened(&store, &state, &root).await?];
         let foreign = opened(&store, &credentials, &Identity::generate()).await;
-        let unwritten = opened(&store, &object(&backend, &unit, Kept::History(Timestamp::now())), &root).await?;
+        let unwritten = opened(&store, &object(&backend, &unit, ObjectKind::History(Timestamp::now())), &root).await?;
         let held = listed(&store, &format!("{backend}/{unit}/")).await?;
         let (winner, refused) = match raced {
             (Ok(holding), lost @ Err(_)) => (holding, (&ann, lost)),
@@ -169,16 +182,20 @@ async fn on_r2_two_runs_at_once_hold_one_lock_and_each_object_sits_sealed_to_the
     let unbucketed = unmade(&own).await;
     let (((winner, refused), late, at_rest, read, foreign, unwritten, held, unheld, outdated, left), (), ()) = (ran?, cleaned?, unbucketed?);
 
-    let named = |answer: &StoreError| matches!(answer, StoreError::Held { backend: of, unit: locked, holder } if *of == backend && *locked == unit && **holder == *winner);
+    let named = |answer: &StateError| matches!(answer, StateError::Held { backend: of, unit: locked, holder } if *of == backend && *locked == unit && **holder == *winner);
     assert_matches!(&refused, Err(answer) if named(answer), "of two runs at once one holds the lock and the other is refused naming it: {refused:?}");
     assert_matches!(&late, Err(answer) if named(answer), "a third run refused naming the same holder: {late:?}");
     assert!(at_rest.starts_with(SEALED) && !at_rest.windows(CREDENTIALS.len()).any(|window| window == CREDENTIALS), "the bucket holds the credentials sealed, never their text");
     assert_eq!(read, [Some(CREDENTIALS.to_vec()), Some(STATE.to_vec())], "each object opened by the root key it was sealed to");
-    assert_matches!(&foreign, Err(StoreError::Sealed { object, source: _ }) if *object == credentials, "an object another key sealed is refused, never read");
+    assert_matches!(&foreign, Err(StateError::Sealed { object, source: _ }) if *object == credentials, "an object another key sealed is refused, never read");
     assert_eq!(unwritten, None, "an object no run wrote reads as none");
     assert_eq!(held, [credentials.clone(), lock, state.clone()], "a listing by prefix names each object of the unit in key order");
     assert_eq!(unheld.as_ref(), Some(winner), "an unlock removes the lock it read and names its holder");
-    assert_matches!(&outdated, Err(StoreError::Changed { backend: of, unit: changed }) if *of == backend && *changed == unit, "a release under a lock another run took since is refused and leaves it: {outdated:?}");
+    assert_matches!(
+        &outdated,
+        Err(StateError::Changed { backend: of, unit: changed }) if *of == backend && *changed == unit,
+        "a release under a lock another run took since is refused and leaves it: {outdated:?}"
+    );
     assert_eq!(left, [credentials, state], "a release removes the lock, and the check removes its probe");
     Ok(())
 }
@@ -243,8 +260,8 @@ async fn on_b2_the_store_is_refused_by_name_and_nothing_is_written() -> Result<(
     let cleaned = removed(&store, &own, &backend).await;
     let ((check, lock, left), ()) = (ran?, cleaned?);
 
-    assert_matches!(&check, Err(StoreError::Unconditional { bucket }) if *bucket == name, "refused at the first plan by name");
-    assert_matches!(&lock, Err(StoreError::Unconditional { bucket }) if *bucket == name, "no lock is taken on a bucket that holds none");
+    assert_matches!(&check, Err(StateError::Unconditional { bucket }) if *bucket == name, "refused at the first plan by name");
+    assert_matches!(&lock, Err(StateError::Unconditional { bucket }) if *bucket == name, "no lock is taken on a bucket that holds none");
     assert_eq!(left, Vec::<String>::new(), "a refused write leaves nothing");
     Ok(())
 }

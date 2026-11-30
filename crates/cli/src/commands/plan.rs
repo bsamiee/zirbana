@@ -12,7 +12,7 @@ use zirbana_planner::docker::guest::Guest;
 use zirbana_planner::docker::{Steps, project};
 use zirbana_planner::plan::{Local, Plan};
 use zirbana_planner::supervisor::located;
-use zirbana_vendors::doppler::{Downloaded, downloaded};
+use zirbana_vendors::doppler::{Secrets, download_secrets};
 
 use super::apply::carried_guest;
 use super::emit::{Written, emitted};
@@ -109,13 +109,13 @@ pub(crate) fn run(environment: &Target, json: bool, host: &Host) -> Result<(), E
         let (held, within) = if doppler && !wanted.is_empty() {
             let (project, config) = (&document.backend, named.id.name());
             let token = host.doppler_token.as_ref().ok_or_else(|| EngineError::Secretless { project: project.clone(), config: config.clone() })?;
-            (downloaded(project, config, token).await?, Subject::Config { project: project.clone(), config: config.clone() })
+            (download_secrets(project, config, token).await?, Subject::Config { project: project.clone(), config: config.clone() })
         } else {
-            (Downloaded { docker_auth_config: None, names: BTreeMap::new() }, Subject::Backend)
+            (Secrets { docker_auth_config: None, names: BTreeMap::new() }, Subject::Backend)
         };
         unheld(wanted, &held.names.keys().cloned().collect(), &within).map_err(refused)?;
         if let Some(token) = cloudflare {
-            zirbana_store::checked(&zirbana_store::r2(document.backend.clone(), token).await?).await?;
+            zirbana_state::checked(&super::bootstrap::r2(document.backend.clone(), token).await?).await?;
         }
         let running = placement.processes.iter().map(|run| &run.process.app).collect::<BTreeSet<_>>();
         let apps = document.apps.iter().filter(|app| running.contains(&app.id)).filter_map(|app| match &app.source {

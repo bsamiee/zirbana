@@ -25,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 use zirbana_document::{Name, Owner, SYSTEM, Secret, Setting, Subject, VariableName};
 use zirbana_plan::{Credential, Resources, Serving, connected, needed, resolved, unheld};
 use zirbana_planner::variables::local_telemetry;
-use zirbana_store::Share;
+use zirbana_state::ShareCredentials;
 
 use super::emit::emitted;
 use super::tend::tended;
@@ -103,8 +103,8 @@ pub(crate) fn run(app: &Name, command: &[OsString], host: &Host) -> Result<proce
     let serving = holding.iter().flat_map(|held| &held.record.instances).map(|(instance, kept)| {
         let credentials = kept.shares.iter().map(|(spelling, share)| {
             let credential = match share {
-                Share::Login { password } | Share::Migrated { password, migrator: _ } => Credential::Password(password),
-                Share::Key { id, secret } => Credential::Key { id, secret },
+                ShareCredentials::Login { password } | ShareCredentials::Migrated { password, migrator: _ } => Credential::Password(password),
+                ShareCredentials::Key { id, secret } => Credential::Key { id, secret },
             };
             (spelling.as_str(), credential)
         });

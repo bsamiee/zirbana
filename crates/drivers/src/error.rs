@@ -20,7 +20,6 @@ use url::ParseError;
 use zirbana_planner::PlannerError;
 use zirbana_planner::docker::access::{RELEASE, SCRIPT, SCRIPT_SHA256};
 use zirbana_planner::docker::{allocated, outdated};
-use zirbana_store::Exchange;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -147,7 +146,9 @@ pub enum DriverError {
     #[error("{call} is a request HTTP cannot state")]
     Request { call: Call, source: http::Error },
     #[error("{call} got no whole answer")]
-    Sent { call: Call, source: Exchange },
+    Sent { call: Call, source: reqwest::Error },
+    #[error("the HTTPS client could not start")]
+    Client(#[source] reqwest::Error),
     #[error("{call} broke off before its answer ended")]
     Exchange { call: Call, source: hyper::Error },
     #[error(fmt = answered)]
@@ -158,8 +159,6 @@ pub enum DriverError {
     Undecoded { call: Call, source: serde_path_to_error::Error<serde_json::Error> },
     #[error("{call} answered with no `{header}` this engine reads")]
     Headerless { call: Call, header: HeaderName },
-    #[error("`{url}` redirected to no URL")]
-    Redirected { url: &'static str, source: ParseError },
     #[error("`{url}` answered bytes of SHA-256 {}, where the engine pins {}", hex::encode(.found), hex::encode(.pinned))]
     Mismatch { url: &'static str, pinned: [u8; 32], found: [u8; 32] },
     #[error("`{url}` holds no `{member}`")]

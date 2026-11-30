@@ -1,27 +1,24 @@
 use core::pin::pin;
 use core::time::Duration;
-use std::fs::Permissions;
 use std::io::{self, Read};
-use std::os::unix::fs::PermissionsExt as _;
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::{self, Path, PathBuf};
 
+use atomic_write_file::AtomicWriteFile;
+use atomic_write_file::unix::OpenOptionsExt as _;
 use flate2::read::GzDecoder;
 use futures::future::{self, Either};
 use hmac_sha256::Hash;
-use http::header::{LOCATION, ToStrError};
-use http::{Request, Response, StatusCode};
+use http::{Request, Response};
 use http_body_util::BodyExt as _;
 use hyper::body::Bytes;
 use hyper::client::conn::http1;
-use hyper_rustls::HttpsConnector;
-use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioIo;
+use reqwest::redirect::Policy;
+use reqwest::{Client, StatusCode};
 use tar::{Archive, EntryType};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::task;
-use url::Url;
-use zirbana_store::{requested, written};
 
 use crate::{Call, DriverError};
 
@@ -51,38 +48,32 @@ where S: AsyncRead + AsyncWrite + Unpin {
     answer.map_err(broken)
 }
 
-pub(crate) async fn fetched(client: &Client<HttpsConnector<HttpConnector>, String>, url: &'static str, sha256: [u8; 32]) -> Result<Vec<u8>, DriverError> {
+pub(crate) fn client(redirects: Policy) -> Result<Client, DriverError> {
     const SILENCE: Duration = Duration::from_secs(30);
-    let call = Call::Fetch { url };
-    let got = async |at: &Url| -> Result<Response<Bytes>, DriverError> {
-        let request = Request::get(at.as_str()).body(String::new()).map_err(|source| DriverError::Request { call: call.clone(), source })?;
-        requested(client, SILENCE, request).await.map_err(|source| DriverError::Sent { call: call.clone(), source })
-    };
-    #[expect(clippy::expect_used, reason = "Each URL `fetched` reads is a pin of the engine's own, an absolute `https` URL")]
-    let mut at = Url::parse(url).expect("an absolute URL");
-    let mut answer = got(&at).await?;
-    for _ in 0..10 {
-        let Some(location) = answer.headers().get(LOCATION).filter(|_| answer.status().is_redirection()) else { break };
-        let named = location.to_str().map_err(|ToStrError { .. }| DriverError::Headerless { call: call.clone(), header: LOCATION })?;
-        at = at.join(named).map_err(|source| DriverError::Redirected { url, source })?;
-        answer = got(&at).await?;
-    }
-    if answer.status() != StatusCode::OK {
-        return Err(DriverError::Answered { call, status: answer.status(), body: String::from_utf8_lossy(answer.body()).into_owned() });
-    }
-    let bytes = Vec::from(answer.into_body());
-    let found = Hash::hash(&bytes);
-    if found == sha256 { Ok(bytes) } else { Err(DriverError::Mismatch { url, pinned: sha256, found }) }
+    Client::builder().https_only(true).redirect(redirects).connect_timeout(SILENCE).read_timeout(SILENCE).build().map_err(DriverError::Client)
 }
 
-pub(crate) async fn installed(client: &Client<HttpsConnector<HttpConnector>, String>, url: &'static str, sha256: [u8; 32], packed: Packed) -> Result<(), DriverError> {
+pub(crate) async fn fetched(url: &'static str, sha256: [u8; 32]) -> Result<Vec<u8>, DriverError> {
+    let call = Call::Fetch { url };
+    let sent = |source| DriverError::Sent { call: call.clone(), source };
+    let answer = client(Policy::default())?.get(url).send().await.map_err(sent)?;
+    let status = answer.status();
+    let bytes = answer.bytes().await.map_err(sent)?;
+    if status != StatusCode::OK {
+        return Err(DriverError::Answered { call, status, body: String::from_utf8_lossy(&bytes).into_owned() });
+    }
+    let found = Hash::hash(&bytes);
+    if found == sha256 { Ok(bytes.into()) } else { Err(DriverError::Mismatch { url, pinned: sha256, found }) }
+}
+
+pub(crate) async fn installed(url: &'static str, sha256: [u8; 32], packed: Packed) -> Result<(), DriverError> {
     fn unpacked<R>(source: R, root: &Path, member: &Path) -> io::Result<bool>
     where R: Read {
         Archive::new(GzDecoder::new(source)).entries()?.try_fold(false, |held, entry| {
             let mut entry = entry?;
             let path = entry.path()?.into_owned();
             let placed = match entry.header().entry_type() {
-                EntryType::Regular => written(&root.join(&path), Permissions::from_mode(entry.header().mode()?), entry),
+                EntryType::Regular => written(&root.join(&path), entry.header().mode()?, entry),
                 EntryType::Directory => Ok(()),
                 _ => entry.unpack_in(root).map(drop),
             };
@@ -101,13 +92,22 @@ pub(crate) async fn installed(client: &Client<HttpsConnector<HttpConnector>, Str
     if received == sha256 && fs_err::tokio::try_exists(&program).await? {
         return Ok(());
     }
-    let bytes = fetched(client, url, sha256).await?;
+    let bytes = fetched(url, sha256).await?;
     let stamped = task::spawn_blocking(move || -> Result<(), DriverError> {
         match packed {
-            Packed::File { program: _ } => written(&program, Permissions::from_mode(0o755), bytes.as_slice())?,
+            Packed::File { program: _ } => written(&program, 0o755, bytes.as_slice())?,
             Packed::Tarball { root, member } => unpacked(bytes.as_slice(), &root, Path::new(member))?.ok_or(DriverError::Unpacked { url, member })?,
         }
-        Ok(written(&receipt, Permissions::from_mode(0o644), sha256.as_slice())?)
+        Ok(written(&receipt, 0o644, sha256.as_slice())?)
     });
     stamped.await.map_err(io::Error::from)?
+}
+
+pub(crate) fn written<R>(file: &Path, mode: u32, mut source: R) -> io::Result<()>
+where R: Read {
+    let file = path::absolute(file)?;
+    file.parent().map_or(Ok(()), fs_err::create_dir_all)?;
+    let mut staged = AtomicWriteFile::options().preserve_mode(false).mode(mode).open(&file)?;
+    io::copy(&mut source, &mut staged)?;
+    staged.commit()
 }

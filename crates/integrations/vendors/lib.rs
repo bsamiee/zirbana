@@ -28,7 +28,7 @@ pub enum VendorsError {
     Token { call: Call, source: reqwest::Error },
     #[error("{call} got no whole answer")]
     Sent { call: Call, source: reqwest::Error },
-    #[error("{call} gave no whole answer within {}", SpanPrinter::new().unsigned_duration_to_string(.within))]
+    #[error("{call} went silent for {}", SpanPrinter::new().unsigned_duration_to_string(.within))]
     Stalled { call: Call, within: Duration },
     #[error("{call} answered {status}{}", fmt::from_fn(|line| if body.is_empty() { Ok(()) } else { write!(line, ": {body}") }))]
     Answered { call: Call, status: StatusCode, body: String },
@@ -53,11 +53,13 @@ impl From<&VendorsError> for ExitCode {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn client() -> Result<Client, VendorsError> { Client::builder().https_only(true).redirect(Policy::none()).build().map_err(VendorsError::Client) }
+fn client(silence: Duration) -> Result<Client, VendorsError> {
+    Client::builder().https_only(true).redirect(Policy::none()).connect_timeout(silence).read_timeout(silence).build().map_err(VendorsError::Client)
+}
 
 async fn exchange(call: &Call, within: Duration, request: RequestBuilder) -> Result<(StatusCode, Bytes), VendorsError> {
     let failed = |source: reqwest::Error| if source.is_timeout() { VendorsError::Stalled { call: call.clone(), within } } else { VendorsError::Sent { call: call.clone(), source } };
-    let (client, request) = request.timeout(within).build_split();
+    let (client, request) = request.build_split();
     let request = request.map_err(|source| VendorsError::Token { call: call.clone(), source })?;
     let answer = client.execute(request).await.map_err(failed)?;
     let status = answer.status();

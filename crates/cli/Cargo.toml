@@ -17,15 +17,17 @@ zirbana-executor.workspace = true
 zirbana-plan.workspace = true
 zirbana-planner.workspace = true
 zirbana-shares.workspace = true
-zirbana-store.workspace = true
-zirbana-vendors.workspace = true
+zirbana-state.workspace = true
 zirbana-types.workspace = true
+zirbana-vendors.workspace = true
 cargo_metadata.workspace = true
 clap = { workspace = true, features = ["env", "suggestions"] }
 clap-verbosity-flag.workspace = true
 derive_more = { workspace = true, features = ["from_str"] }
 fs-err = { workspace = true, features = ["tokio"] }
 futures = { workspace = true, features = ["alloc"] }
+hex.workspace = true
+hmac-sha256.workspace = true
 http.workspace = true
 itertools.workspace = true
 jiff = { workspace = true, features = ["std"] }
@@ -34,6 +36,7 @@ nonempty-collections.workspace = true
 oci-spec.workspace = true
 rand = { workspace = true, features = ["sys_rng"] }
 rustix = { workspace = true, features = ["pty", "termios"] }
+rusty-s3.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_jcs.workspace = true

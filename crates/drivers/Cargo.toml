@@ -10,6 +10,7 @@ test    = false # Every test reads the crate from `tests` as a consumer does, so
 doctest = false # No doc comment holds an example to run
 
 [dependencies]
+atomic-write-file.workspace = true
 base64.workspace = true
 bollard.workspace = true
 bollard-buildkit-proto.workspace = true
@@ -22,10 +23,8 @@ hex.workspace = true
 hex-literal.workspace = true
 hmac-sha256.workspace = true
 http.workspace = true
-http-auth.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["http2"] }
-hyper-rustls.workspace = true
 hyper-util = { workspace = true, features = ["client-legacy", "http1"] }
 itertools = { workspace = true, features = ["use_std"] }
 jiff.workspace = true
@@ -33,6 +32,7 @@ nonempty-collections.workspace = true
 oci-spec.workspace = true
 prost.workspace = true
 rand = { workspace = true, features = ["sys_rng"] }
+reqwest = { workspace = true, features = ["rustls"] }
 regex-syntax.workspace = true
 rustix.workspace = true
 secrecy = { workspace = true, features = ["serde"] }
@@ -57,7 +57,7 @@ zirbana-plan.workspace = true
 zirbana-planner.workspace = true
 zirbana-shares.workspace = true
 zirbana-ssh.workspace = true
-zirbana-store.workspace = true
+zirbana-state.workspace = true
 zirbana-types.workspace = true
 
 [lints]

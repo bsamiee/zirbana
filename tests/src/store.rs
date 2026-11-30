@@ -14,11 +14,11 @@ use rand::{RngExt as _, SeedableRng as _};
 use rstest::rstest;
 use secrecy::{ExposeSecret as _, SecretString};
 use zirbana_document::{Generated, Name, Refusal, read};
-use zirbana_store::{Holds, Instance, Lost, Part, Record, Replaced, Share, drawn, ported, shared};
+use zirbana_state::{CredentialKind, CredentialRequest, Instance, Lost, Record, Replaced, ShareCredentials, drawn, ported, shared};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-type Plain = (BTreeMap<Generated, String>, BTreeMap<NonZero<u16>, NonZero<u16>>, BTreeMap<String, (Holds, Vec<String>)>);
+type Plain = (BTreeMap<Generated, String>, BTreeMap<NonZero<u16>, NonZero<u16>>, BTreeMap<String, (CredentialKind, Vec<String>)>);
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -56,7 +56,7 @@ enum Failure {
 
 fn volume(instance: &str) -> String { format!("zirbana.tools.local.{instance}") }
 
-fn instance(secrets: &[(Generated, &str)], ports: &[(u16, u16)], shares: Vec<(&str, Share)>) -> Result<Instance, TryFromIntError> {
+fn instance(secrets: &[(Generated, &str)], ports: &[(u16, u16)], shares: Vec<(&str, ShareCredentials)>) -> Result<Instance, TryFromIntError> {
     let ports = ports.iter().map(|&(container, loopback)| Ok((NonZero::try_from(container)?, NonZero::try_from(loopback)?))).collect::<Result<_, TryFromIntError>>()?;
     let shares = shares.into_iter().map(|(spelling, share)| (spelling.to_owned(), share)).collect();
     Ok(Instance { secrets: secrets.iter().map(|&(secret, text)| (secret, text.into())).collect(), ports, shares })
@@ -68,11 +68,11 @@ fn record<const N: usize>(instances: [(&str, Instance); N]) -> Result<Record, Re
 
 fn named(instances: BTreeMap<String, Instance>) -> Result<BTreeMap<Name, Instance>, Refusal> { instances.into_iter().map(|(name, instance)| Ok((Name::try_new(name)?, instance))).collect() }
 
-fn exposed(share: &Share) -> (Holds, Vec<String>) {
+fn exposed(share: &ShareCredentials) -> (CredentialKind, Vec<String>) {
     let (holds, texts) = match share {
-        Share::Login { password } => (Holds::Login, vec![password]),
-        Share::Migrated { password, migrator } => (Holds::Migrated, vec![password, migrator]),
-        Share::Key { id, secret } => (Holds::Key, vec![id, secret]),
+        ShareCredentials::Login { password } => (CredentialKind::Login, vec![password]),
+        ShareCredentials::Migrated { password, migrator } => (CredentialKind::Migrated, vec![password, migrator]),
+        ShareCredentials::Key { id, secret } => (CredentialKind::Key, vec![id, secret]),
     };
     (holds, texts.into_iter().map(|text| text.expose_secret().to_owned()).collect())
 }
@@ -113,9 +113,9 @@ fn share_reads_a_login_a_migrated_database_and_a_key_each_under_its_own_tag() ->
     let record = read::<Record>(text.as_bytes())?;
     let shares = record.instances.values().flat_map(|held| held.shares.iter().map(|(spelling, share)| (spelling.as_str(), exposed(share)))).collect::<BTreeMap<_, _>>();
     let want = BTreeMap::from([
-        ("blog", (Holds::Login, vec![ONE.to_owned()])),
-        ("files", (Holds::Key, vec![TWO.to_owned(), FIVE.to_owned()])),
-        ("shop", (Holds::Migrated, vec![TWO.to_owned(), THREE.to_owned()])),
+        ("blog", (CredentialKind::Login, vec![ONE.to_owned()])),
+        ("files", (CredentialKind::Key, vec![TWO.to_owned(), FIVE.to_owned()])),
+        ("shop", (CredentialKind::Migrated, vec![TWO.to_owned(), THREE.to_owned()])),
     ]);
     assert_eq!(shares, want, "a login's password, a migrated share's runtime and migrator passwords, and a key's id and secret");
     Ok(())
@@ -153,7 +153,7 @@ fn a_record_the_engine_would_misread_is_refused_at_its_path(#[case] text: &str, 
 #[case::key_encryption_key(Generated::KeyEncryptionKey)]
 fn each_drawn_secret_takes_its_word_s_length_and_whole_alphabet_and_no_other_character(#[case] word: Generated) -> Result<(), Failure> {
     let names = (0..40).map(|index| Name::try_new(format!("part{index}"))).collect::<Result<Vec<_>, _>>()?;
-    let parts = names.iter().map(|name| Part { instance: name.clone(), volume: None, secrets: slice::from_ref(&word) }).collect::<Vec<_>>();
+    let parts = names.iter().map(|name| CredentialRequest { instance: name.clone(), volume: None, secrets: slice::from_ref(&word) }).collect::<Vec<_>>();
     let after = drawn(&Record::default(), &parts, &BTreeSet::new(), StdRng::seed_from_u64(286)).map_err(Failure::Lost)?;
     let texts = after.instances.values().flat_map(|held| held.secrets.values().map(|text| text.expose_secret().to_owned())).collect::<Vec<_>>();
     let (length, class, size) = alphabet(word);
@@ -180,8 +180,9 @@ fn drawn_reads_nothing_from_its_random_source_where_it_draws_nothing() -> Result
     ];
     for (case, wanted, observed, want) in cases {
         let volumes = wanted.iter().map(|(name, _)| volume(name)).collect::<Vec<_>>();
-        let parts =
-            iter::zip(wanted, &volumes).map(|(&(name, secrets), kept)| Ok(Part { instance: Name::try_new(name)?, volume: Some(kept.as_str()), secrets })).collect::<Result<Vec<_>, Refusal>>()?;
+        let parts = iter::zip(wanted, &volumes)
+            .map(|(&(name, secrets), kept)| Ok(CredentialRequest { instance: Name::try_new(name)?, volume: Some(kept.as_str()), secrets }))
+            .collect::<Result<Vec<_>, Refusal>>()?;
         let observed = observed.iter().map(|name| volume(name)).collect::<BTreeSet<_>>();
         let (mut random, mut control) = (StdRng::seed_from_u64(286), StdRng::seed_from_u64(286));
         let got = drawn(&held, &parts, &observed, &mut random)
@@ -206,24 +207,24 @@ fn a_share_keeps_each_secret_it_holds_and_draws_each_secret_its_ask_lacks() -> R
                 &[(Generated::Password, ONE)],
                 &[],
                 vec![
-                    ("blog", Share::Login { password: FIVE.into() }),
-                    ("portfolio", Share::Login { password: TWO.into() }),
-                    ("shop", Share::Migrated { password: THREE.into(), migrator: ONE.into() }),
+                    ("blog", ShareCredentials::Login { password: FIVE.into() }),
+                    ("portfolio", ShareCredentials::Login { password: TWO.into() }),
+                    ("shop", ShareCredentials::Migrated { password: THREE.into(), migrator: ONE.into() }),
                 ],
             )?,
         ),
-        ("valkey-cache", instance(&[(Generated::Password, FIVE)], &[], vec![("portfolio_cache", Share::Login { password: ONE.into() })])?),
+        ("valkey-cache", instance(&[(Generated::Password, FIVE)], &[], vec![("portfolio_cache", ShareCredentials::Login { password: ONE.into() })])?),
     ])?;
-    let asked = [("portfolio", Holds::Migrated), ("shop", Holds::Login), ("notes", Holds::Migrated), ("files", Holds::Key)];
+    let asked = [("portfolio", CredentialKind::Migrated), ("shop", CredentialKind::Login), ("notes", CredentialKind::Migrated), ("files", CredentialKind::Key)];
     let after = shared(&held, &postgres, asked, StdRng::seed_from_u64(286));
     let shares = after.instances.get(&postgres).map_or_default(|kept| kept.shares.iter().map(|(spelling, share)| (spelling.as_str(), exposed(share))).collect::<BTreeMap<_, _>>());
     let got = |spelling: &str| shares.get(spelling).map(|(holds, texts)| (*holds, texts.as_slice()));
     assert_eq!(shares.keys().copied().collect::<Vec<_>>(), ["blog", "files", "notes", "portfolio", "shop"], "each share held or asked, no other");
-    assert_eq!(got("blog"), Some((Holds::Login, [FIVE.to_owned()].as_slice())), "a share no ask names kept");
-    assert_eq!(got("shop"), Some((Holds::Migrated, [THREE.to_owned(), ONE.to_owned()].as_slice())), "a migrator's password kept when its share is asked as a login alone");
-    assert_matches!(got("portfolio"), Some((Holds::Migrated, [kept, added])) if kept == TWO && formed(Generated::Password, added), "a login gaining a migrator keeps its password");
-    assert_matches!(got("notes"), Some((Holds::Migrated, [password, migrator])) if formed(Generated::Password, password) && formed(Generated::Password, migrator) && password != migrator);
-    assert_matches!(got("files"), Some((Holds::Key, [id, secret])) if formed(Generated::AccessKeyId, id) && formed(Generated::SecretAccessKey, secret), "a key's id and its secret");
+    assert_eq!(got("blog"), Some((CredentialKind::Login, [FIVE.to_owned()].as_slice())), "a share no ask names kept");
+    assert_eq!(got("shop"), Some((CredentialKind::Migrated, [THREE.to_owned(), ONE.to_owned()].as_slice())), "a migrator's password kept when its share is asked as a login alone");
+    assert_matches!(got("portfolio"), Some((CredentialKind::Migrated, [kept, added])) if kept == TWO && formed(Generated::Password, added), "a login gaining a migrator keeps its password");
+    assert_matches!(got("notes"), Some((CredentialKind::Migrated, [password, migrator])) if formed(Generated::Password, password) && formed(Generated::Password, migrator) && password != migrator);
+    assert_matches!(got("files"), Some((CredentialKind::Key, [id, secret])) if formed(Generated::AccessKeyId, id) && formed(Generated::SecretAccessKey, secret), "a key's id and its secret");
     assert_eq!(after.instances.get(&cache).map(plain), held.instances.get(&cache).map(plain), "another instance's shares untouched");
     Ok(())
 }
@@ -296,9 +297,9 @@ fn a_kept_port_docker_refused_is_replaced_though_its_bind_would_pass() -> Result
 fn instances() -> impl Strategy<Value = Instance> {
     let text = || any::<String>().prop_map(SecretString::from);
     let share = prop_oneof![
-        text().prop_map(|password| Share::Login { password }),
-        (text(), text()).prop_map(|(password, migrator)| Share::Migrated { password, migrator }),
-        (text(), text()).prop_map(|(id, secret)| Share::Key { id, secret }),
+        text().prop_map(|password| ShareCredentials::Login { password }),
+        (text(), text()).prop_map(|(password, migrator)| ShareCredentials::Migrated { password, migrator }),
+        (text(), text()).prop_map(|(id, secret)| ShareCredentials::Key { id, secret }),
     ];
     let spelling = prop_oneof!["[a-z_]{1,6}", Just(Generated::AccessKeyId.to_string()), Just(Generated::SecretAccessKey.to_string())];
     let ports = btree_map(any::<NonZero<u16>>(), any::<NonZero<u16>>(), 0..3);
@@ -321,7 +322,8 @@ proptest! {
     ) {
         let record = Record { instances: named(held.clone())? };
         let rows = wanted.iter().map(|(name, slots)| (name, volume(name), slots)).collect::<Vec<_>>();
-        let parts = rows.iter().map(|(name, placed, slots)| Ok(Part { instance: Name::try_new(*name)?, volume: Some(placed.as_str()), secrets: slots })).collect::<Result<Vec<_>, Refusal>>()?;
+        let parts = rows.iter().map(|(name, placed, slots)| Ok(CredentialRequest { instance: Name::try_new(*name)?, volume: Some(placed.as_str()), secrets: slots }));
+        let parts = parts.collect::<Result<Vec<_>, Refusal>>()?;
         let volumes = observed.iter().map(|name| volume(name)).collect::<BTreeSet<_>>();
         let lacked = |name: &String, slots: &[Generated]| slots.iter().copied().filter(|secret| held.get(name).is_none_or(|kept| !kept.secrets.contains_key(secret))).collect::<BTreeSet<_>>();
         let lost = wanted.iter().filter(|(name, slots)| !lacked(name, slots).is_empty() && observed.contains(*name)).map(|(name, _)| name.as_str()).collect::<BTreeSet<_>>();

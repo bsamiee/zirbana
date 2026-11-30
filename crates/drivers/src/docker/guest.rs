@@ -14,7 +14,6 @@ use validated::Validated;
 use zirbana_plan::{EngineHome, Own, Subfolder, kept};
 use zirbana_planner::docker::access::{SCRIPT, SCRIPT_SHA256};
 use zirbana_planner::docker::guest::{Guest, LISTED, steps};
-use zirbana_store::client;
 
 use super::Docker;
 use crate::DriverError;
@@ -48,9 +47,8 @@ pub async fn prepared(home: &Path) -> Result<String, NEVec<DriverError>> {
     };
     let ((url, sha256), script) = (LIMA, kept(EngineHome::User(home), Own::Install));
     fs_err::tokio::create_dir_all(kept(EngineHome::User(home), Own::In(Subfolder::Lima))).await.map_err(DriverError::from)?;
-    let client = client().map_err(DriverError::from)?;
-    let unpacked = installed(&client, url, sha256, Packed::Tarball { root: kept(EngineHome::User(home), Own::Folder), member: "./bin/limactl" });
-    let placed = installed(&client, SCRIPT, SCRIPT_SHA256, Packed::File { program: script.clone() });
+    let unpacked = installed(url, sha256, Packed::Tarball { root: kept(EngineHome::User(home), Own::Folder), member: "./bin/limactl" });
+    let placed = installed(SCRIPT, SCRIPT_SHA256, Packed::File { program: script.clone() });
     let (lima, install) = future::join(unpacked, placed).await;
     Validated::from(lima).map2(Validated::from(install), |(), ()| ()).ok()?;
     Ok(fs_err::tokio::read_to_string(script).await.map_err(DriverError::from)?)

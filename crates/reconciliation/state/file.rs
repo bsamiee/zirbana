@@ -1,35 +1,22 @@
-use std::fs::Permissions;
-use std::io::{self, Read};
-use std::os::unix::fs::PermissionsExt as _;
+use std::io::{self, Write as _};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{self, Path, PathBuf};
 
-use tempfile::NamedTempFile;
+use atomic_write_file::AtomicWriteFile;
+use atomic_write_file::unix::OpenOptionsExt as _;
 use tokio::task;
 use zirbana_document::{Name, read};
 
-use crate::{Record, StoreError, Stored};
+use crate::{Record, StateError, StateLocation};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[must_use]
 pub fn files(store: &Path, backend: &Name) -> [PathBuf; 2] { ["json", "lock"].map(|extension| store.join(format!("{backend}.{extension}"))) }
 
-pub fn written<R>(file: &Path, mode: Permissions, mut source: R) -> io::Result<()>
-where R: Read {
-    let file = path::absolute(file)?;
-    let folder = file.parent().unwrap_or(&file);
-    created(folder)?;
-    let mut staged = NamedTempFile::new_in(folder)?;
-    io::copy(&mut source, &mut staged)?;
-    staged.as_file().set_permissions(mode)?;
-    staged.as_file().sync_all()?;
-    staged.persist(&file)?;
-    fs_err::File::open(folder)?.sync_all()
-}
-
-pub async fn updated<F, T>(store: &Path, backend: &Name, change: F) -> Result<(Record, T), StoreError>
+pub async fn updated<F, T>(store: &Path, backend: &Name, change: F) -> Result<(Record, T), StateError>
 where
-    F: FnOnce(&Record) -> Result<(Record, T), StoreError> + Send + 'static,
+    F: FnOnce(&Record) -> Result<(Record, T), StateError> + Send + 'static,
     T: Send + 'static,
 {
     let (store, [file, lock]) = (store.to_owned(), files(store, backend));
@@ -38,13 +25,15 @@ where
         let held = fs_err::OpenOptions::new().write(true).create(true).truncate(false).open(lock)?;
         held.lock()?;
         let record = match fs_err::read(&file) {
-            Ok(bytes) => read(&bytes).map_err(|source| StoreError::Unread { at: Stored::File(file.clone()), source })?,
+            Ok(bytes) => read(&bytes).map_err(|source| StateError::Unread { at: StateLocation::File(file.clone()), source })?,
             Err(absent) if absent.kind() == io::ErrorKind::NotFound => Record::default(),
             Err(source) => return Err(source.into()),
         };
         let (next, told) = change(&record)?;
         let bytes = serde_json::to_vec_pretty(&next).map_err(io::Error::from)?;
-        written(&file, Permissions::from_mode(0o600), bytes.as_slice())?;
+        let mut staged = AtomicWriteFile::options().preserve_mode(false).mode(0o600).open(&file)?;
+        staged.write_all(&bytes)?;
+        staged.commit()?;
         Ok((next, told))
     });
     kept.await.map_err(io::Error::from)?

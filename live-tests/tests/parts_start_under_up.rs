@@ -25,7 +25,7 @@ use zirbana_drivers::docker::{Docker, changed, daemon, observed, reached};
 use zirbana_executor::applied;
 use zirbana_planner::PlannerError;
 use zirbana_planner::docker::{Change, Formed, Image, Observed, Steps, Wanted, network, parts, planned, project, published};
-use zirbana_store::{Part, Record, StoreError, drawn, ported, updated};
+use zirbana_state::{CredentialRequest, Record, StateError, drawn, ported, updated};
 
 use crate::endpoint::guested;
 
@@ -41,7 +41,7 @@ enum Unstarted {
     #[error(transparent)]
     Plan(#[from] PlannerError),
     #[error(transparent)]
-    Store(#[from] StoreError),
+    Store(#[from] StateError),
     #[error(transparent)]
     Driver(#[from] DriverError),
     #[error(transparent)]
@@ -94,7 +94,8 @@ async fn twice<T>(case: &Case<'_>, reach: impl AsyncFn(&Case<'_>, &Record, &NEVe
         let stated = form(category, member).ok_or_else(|| io::Error::other("the catalog gives this member no machine form"))?;
         let volume = format!("zirbana.{backend}.local.{instance}");
         let (record, ()) = updated(folder, backend, move |record| {
-            let drawn = drawn(record, &[Part { instance: owned.clone(), volume: Some(volume.as_str()), secrets: stated.secrets() }], &names, UnwrapErr(SysRng)).map_err(StoreError::Lost)?;
+            let drawn =
+                drawn(record, &[CredentialRequest { instance: owned.clone(), volume: Some(volume.as_str()), secrets: stated.secrets() }], &names, UnwrapErr(SysRng)).map_err(StateError::Lost)?;
             let secrets = drawn.instances.get(&owned).map(|drew| &drew.secrets).ok_or_else(|| io::Error::other("the store drew no record of the instance"))?;
             let units = stated.services(&owned, ServiceMode::Deployed, secrets).map_err(|missing| io::Error::other(format!("the store drew no secret the member reads: {missing:?}")))?;
             let ports = units.iter().map(|unit| (&owned, unit.port)).collect::<Vec<_>>();

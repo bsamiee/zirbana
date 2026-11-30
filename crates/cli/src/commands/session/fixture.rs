@@ -22,7 +22,7 @@ use zirbana_planner::docker::{Change, Formed, Observed, Project, containers, net
 use zirbana_planner::session::fixture_owner;
 use zirbana_shares::postgres::{FIXTURE_REPLICAS, Fixture, Template, fixed, numbered, read, template, templated};
 use zirbana_shares::{Procedure, Wanted};
-use zirbana_store::{Holds, Part, Record, StoreError, drawn, ported, shared};
+use zirbana_state::{CredentialKind, CredentialRequest, Record, StateError, drawn, ported, shared};
 
 use crate::commands::up::redrawn;
 use crate::error::EngineError;
@@ -33,7 +33,7 @@ use crate::error::EngineError;
 pub(super) struct Held {
     copy: String,
     instance: Name,
-    server: zirbana_store::Instance,
+    server: zirbana_state::Instance,
     own: Option<(Project, NEVec<String>)>,
 }
 
@@ -93,12 +93,12 @@ pub(super) async fn started(
             (Project::Fixture { label: label.clone(), own: None }, Some(locked(kept(EngineHome::User(home), Own::FixtureLock { instance: instance.as_ref() }), fs_err::File::lock).await?)),
         FixtureInstance::Own => (Project::Fixture { label: label.clone(), own: Some((process::id(), handle)) }, None),
     };
-    let wanted = [Part { instance: instance.clone(), volume: None, secrets: machined.secrets() }];
-    let fresh = drawn(&Record::default(), &wanted, &BTreeSet::new(), UnwrapErr(SysRng)).map_err(StoreError::Lost)?;
+    let wanted = [CredentialRequest { instance: instance.clone(), volume: None, secrets: machined.secrets() }];
+    let fresh = drawn(&Record::default(), &wanted, &BTreeSet::new(), UnwrapErr(SysRng)).map_err(StateError::Lost)?;
     let undrawn = |secrets| EngineError::Undrawn { instance: instance.clone(), secrets };
     let sample = machined.services(&instance, ServiceMode::Fixture, &fresh.instances.get(&instance).ok_or_else(unrecorded)?.secrets).map_err(undrawn)?;
     let called = containers(&project, &instance, &sample)?;
-    let found = async || -> Result<Option<zirbana_store::Instance>, EngineError> {
+    let found = async || -> Result<Option<zirbana_state::Instance>, EngineError> {
         let (inspections, failures): (Vec<_>, Vec<_>) = future::join_all(called.iter().map(|container| inspected(docker, container))).await.into_iter().partition_result();
         NEVec::try_from_vec(failures).map_or(Ok(()), Err)?;
         let running = inspections.into_iter().map(|held| held.filter(|container| container.state.as_ref().is_some_and(|state| state.running == Some(true))));
@@ -114,9 +114,9 @@ pub(super) async fn started(
             Ok::<_, DriverError>((exposed.parse().map_err(unported)?, host.parse().map_err(unported)?))
         });
         let ports = ports.collect::<Result<BTreeMap<_, _>, _>>()?;
-        Ok(Some(zirbana_store::Instance { secrets: BTreeMap::from([(Generated::Password, SecretString::from(password))]), ports, shares: BTreeMap::new() }))
+        Ok(Some(zirbana_state::Instance { secrets: BTreeMap::from([(Generated::Password, SecretString::from(password))]), ports, shares: BTreeMap::new() }))
     };
-    let made = async || -> Result<zirbana_store::Instance, EngineError> {
+    let made = async || -> Result<zirbana_state::Instance, EngineError> {
         let daemon = daemon(docker).await?;
         let mut record = redrawn(docker, slice::from_ref(&instance), bound, async |refusing: &BTreeSet<NonZero<u16>>| {
             Box::pin(cleared(docker, &project, &called)).await?;
@@ -144,7 +144,7 @@ pub(super) async fn started(
     };
     if unmade {
         let owner = fixture_owner();
-        let holds = if files.is_some() { Holds::Migrated } else { Holds::Login };
+        let holds = if files.is_some() { CredentialKind::Migrated } else { CredentialKind::Login };
         let record = shared(&Record { instances: BTreeMap::from([(instance.clone(), server.clone())]) }, &instance, [(named.as_str(), holds)], UnwrapErr(SysRng));
         let stored = record.instances.get(&instance).ok_or_else(unrecorded)?;
         let share = Wanted { owner: &owner, spelling: &named, extensions: &postgres.extensions, folder: files.as_ref(), replicas: FIXTURE_REPLICAS, work: &[], lock: false };

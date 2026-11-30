@@ -9,7 +9,7 @@ use zirbana_planner::PlannerError;
 use zirbana_planner::docker::Project;
 use zirbana_shares::postgres::Databases;
 use zirbana_shares::{Instance, Procedure, SharesError, Steps, Wanted};
-use zirbana_store::Share;
+use zirbana_state::ShareCredentials;
 
 use crate::DriverError;
 use crate::docker::{Docker, read, written};
@@ -17,12 +17,12 @@ use crate::docker::{Docker, read, written};
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[must_use]
-pub fn held<'record>(name: &'record Name, record: &'record zirbana_store::Instance) -> Instance<'record> {
+pub fn held<'record>(name: &'record Name, record: &'record zirbana_state::Instance) -> Instance<'record> {
     let credentials = record.shares.iter().flat_map(|(spelling, share)| match share {
-        Share::Login { password } => vec![(spelling.clone(), BTreeMap::from([(Generated::Password, password)]))],
-        Share::Migrated { password, migrator: owner } =>
+        ShareCredentials::Login { password } => vec![(spelling.clone(), BTreeMap::from([(Generated::Password, password)]))],
+        ShareCredentials::Migrated { password, migrator: owner } =>
             vec![(spelling.clone(), BTreeMap::from([(Generated::Password, password)])), (engine_role(spelling, EngineRole::Migrator), BTreeMap::from([(Generated::Password, owner)]))],
-        Share::Key { id, secret } => vec![(spelling.clone(), BTreeMap::from([(Generated::AccessKeyId, id), (Generated::SecretAccessKey, secret)]))],
+        ShareCredentials::Key { id, secret } => vec![(spelling.clone(), BTreeMap::from([(Generated::AccessKeyId, id), (Generated::SecretAccessKey, secret)]))],
     });
     Instance::new(name, &record.ports, &record.secrets, credentials, record.shares.keys().map(String::as_str))
 }
@@ -32,7 +32,7 @@ pub async fn planned(
     docker: &Docker,
     project: &Project,
     instance: &Name,
-    record: &zirbana_store::Instance,
+    record: &zirbana_state::Instance,
     wanted: &[Wanted<'_>],
     bound: NonZero<usize>,
 ) -> Result<Steps, NEVec<DriverError>> {
@@ -50,7 +50,7 @@ pub async fn planned(
     }
 }
 
-pub async fn carried(docker: &Docker, project: &Project, instance: &Name, record: &zirbana_store::Instance, steps: &Steps) -> Result<(), NEVec<DriverError>> {
+pub async fn carried(docker: &Docker, project: &Project, instance: &Name, record: &zirbana_state::Instance, steps: &Steps) -> Result<(), NEVec<DriverError>> {
     let input = held(instance, record);
     match steps {
         Steps::Databases(Databases { steps: databases, limits }) => {

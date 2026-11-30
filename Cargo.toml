@@ -2,8 +2,8 @@
 
 [workspace]
 resolver = "3"
-members = ["crates/background-work/worker", "crates/catalog", "crates/cli", "crates/drivers", "crates/executor", "crates/hosts/ssh", "crates/integrations/vendors", "crates/interface/codegen", "crates/interface/document", "crates/planner", "crates/reconciliation/plan", "crates/reconciliation/shares", "crates/store", "crates/types", "live-tests", "tests", "tests/background-work/worker", "xtask"]
-default-members = ["crates/background-work/worker", "crates/catalog", "crates/cli", "crates/drivers", "crates/executor", "crates/hosts/ssh", "crates/integrations/vendors", "crates/interface/codegen", "crates/interface/document", "crates/planner", "crates/reconciliation/plan", "crates/reconciliation/shares", "crates/store", "crates/types", "tests", "tests/background-work/worker", "xtask"]
+members = ["crates/background-work/worker", "crates/catalog", "crates/cli", "crates/drivers", "crates/executor", "crates/hosts/ssh", "crates/integrations/vendors", "crates/interface/codegen", "crates/interface/document", "crates/planner", "crates/reconciliation/plan", "crates/reconciliation/shares", "crates/reconciliation/state", "crates/types", "live-tests", "tests", "tests/background-work/worker", "xtask"]
+default-members = ["crates/background-work/worker", "crates/catalog", "crates/cli", "crates/drivers", "crates/executor", "crates/hosts/ssh", "crates/integrations/vendors", "crates/interface/codegen", "crates/interface/document", "crates/planner", "crates/reconciliation/plan", "crates/reconciliation/shares", "crates/reconciliation/state", "crates/types", "tests", "tests/background-work/worker", "xtask"]
 
 [workspace.package]
 version = "0.0.0"
@@ -27,7 +27,7 @@ zirbana-planner = { path = "crates/planner" }
 zirbana-shares = { path = "crates/reconciliation/shares" }
 zirbana-ssh = { path = "crates/hosts/ssh" }
 zirbana-vendors = { path = "crates/integrations/vendors" }
-zirbana-store = { path = "crates/store" }
+zirbana-state = { path = "crates/reconciliation/state" }
 zirbana-types = { path = "crates/types" }
 zirbana-worker = { path = "crates/background-work/worker" }
 
@@ -78,12 +78,14 @@ validated = { version = "1.0.0", default-features = false }  # Results of indepe
 
 # --- [TIME_AND_SIZE]
 
+bytes = { version = "1.12.2", default-features = false, features = ["std"] }  # The body of an answer an HTTP call reads whole, as `reqwest` hands it
 bytesize = { version = "2.7.0", default-features = false }  # Sizes a document writes as text with a unit, SI and IEC
 croner = { version = "5.0.1", default-features = false, features = ["jiff"] }  # Five-field cron expressions and their slots in UTC, over jiff in place of chrono
 jiff = { version = "1.0.3", default-features = false, features = ["alloc"] }  # Spans of time a document writes as text, in jiff's friendly or ISO 8601 form
 
 # --- [FILES]
 
+atomic-write-file = { version = "0.3.1", default-features = false }  # A file written whole or not at all: staged beside its target, synced, renamed over it, and its folder synced
 fs-err = { version = "3.3.2", default-features = false }  # File calls whose `io::Error` names operation and path
 ignore = { version = "0.4.35", default-features = false }  # Walks of a folder under its ignore files, outside a build's snapshot
 

@@ -1,10 +1,9 @@
 use core::iter;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{FileType, Permissions, TryLockError};
+use std::fs::{FileType, TryLockError};
 use std::io;
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use bollard::models::ContainerSummary;
@@ -20,10 +19,10 @@ use zirbana_plan::{EngineHome, Own, Subfolder, kept};
 use zirbana_planner::docker::Label;
 use zirbana_planner::docker::deadline::{Record, renewal};
 use zirbana_planner::tend::{self, Observed, Sweep};
-use zirbana_store::written;
 
 use super::{Docker, discarded, filters, gone, identified, listed_volumes};
 use crate::DriverError;
+use crate::fetch::written;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -46,7 +45,7 @@ pub async fn renewed(docker: &Docker, file: &Path, container: &ContainerSummary,
     #[expect(clippy::expect_used, reason = "`Record` holds a `Timestamp`, which serializes through `collect_str`, and a `u64`, and `serde_json` writes either into a `Vec<u8>` for every value")]
     let bytes = serde_json::to_vec(&next).expect("a record of plain fields");
     let path = file.to_owned();
-    let wrote = task::spawn_blocking(move || written(&path, Permissions::from_mode(0o600), bytes.as_slice())).await;
+    let wrote = task::spawn_blocking(move || written(&path, 0o600, bytes.as_slice())).await;
     wrote.map_err(io::Error::from).flatten().map_err(DriverError::from)?;
     Ok(Some(next))
 }
