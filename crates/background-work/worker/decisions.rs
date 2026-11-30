@@ -12,8 +12,8 @@ use md5::{Digest as _, Md5};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
-use crate::error::WorkerError;
-use crate::messages::{Answer, Call, Cancel, Complete, Envelope, Lease, Outcome, Reason, Reply, Retry, Stop, Time};
+use crate::WorkerError;
+use crate::messages::{Answer, Call, Cancel, Complete, Envelope, Lease, Outcome, PositiveDuration, Reason, Reply, Retry, Stop};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -111,7 +111,7 @@ impl Next {
             Outcome::Failed => Self::Dead(Cause::Failed),
             Outcome::Diverged => Self::Dead(Cause::Diverged),
             Outcome::Retry { delay: _ } if attempt.get() >= retry.attempts.get() => Self::Dead(Cause::Attempts),
-            Outcome::Retry { delay } => Self::Retry(delay.map_or_else(backoff, Time::get)),
+            Outcome::Retry { delay } => Self::Retry(delay.map_or_else(backoff, PositiveDuration::get)),
         }
     }
 }
@@ -239,11 +239,11 @@ pub(crate) struct Machine {
 impl Machine {
     // --- [OPEN]
 
-    pub(crate) fn new(channel: Channel, retry: Retry, timeout: Option<Time>, schedule: Option<Cron>, now: Instant, wall: Timestamp) -> Self {
+    pub(crate) fn new(channel: Channel, retry: Retry, timeout: Option<PositiveDuration>, schedule: Option<Cron>, now: Instant, wall: Timestamp) -> Self {
         Self {
             channel,
             retry,
-            timeout: timeout.map(Time::get),
+            timeout: timeout.map(PositiveDuration::get),
             schedule: schedule.map(|cron| (cron, None)),
             now,
             wall,

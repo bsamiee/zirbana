@@ -8,7 +8,7 @@ use jiff::Timestamp;
 use rstest::rstest;
 use serde_json::error::Category;
 use serde_path_to_error::{Path, Segment};
-use zirbana_worker::{Answer, Call, Cancel, Complete, Envelope, Lease, Open, Outcome, Poll, Queue, Reason, Reply, Retry, Send, Source, Stop, Stream, Time, Waited};
+use zirbana_worker::{Answer, Call, Cancel, Complete, Envelope, Lease, Open, Outcome, Poll, PositiveDuration, Queue, Reason, Reply, Retry, Send, Source, Stop, Stream, Waited};
 
 use crate::cases::{Failed, decoded};
 
@@ -28,7 +28,7 @@ fn lease() -> Lease { Lease { id: "9007199254740993".to_owned(), delivery: "01a2
 #[case::one_microsecond(r#""1us""#, Duration::from_micros(1))]
 #[case::days_of_24_hours(r#""2d""#, Duration::from_hours(48))]
 fn time_reads_the_document_grammar_of_a_length_above_zero(#[case] text: &str, #[case] want: Duration) -> Result<(), serde_path_to_error::Error<serde_json::Error>> {
-    assert_eq!(decoded::<Time>(text)?.get(), want, "time: {text}");
+    assert_eq!(decoded::<PositiveDuration>(text)?.get(), want, "time: {text}");
     Ok(())
 }
 
@@ -37,7 +37,7 @@ fn time_reads_the_document_grammar_of_a_length_above_zero(#[case] text: &str, #[
 #[case::one_microsecond_past_it(Duration::from_micros(i64::MAX.cast_unsigned()) + Duration::from_micros(1), false)]
 #[case::the_most_whole_seconds_a_duration_holds(Duration::from_secs(u64::MAX), false)]
 fn time_holds_lengths_to_the_most_microseconds_a_store_counts(#[case] length: Duration, #[case] held: bool) {
-    assert_eq!(Time::new(length).is_some(), held, "a time of {length:?}, where PostgreSQL's interval and each store's deadline count signed 64-bit microseconds");
+    assert_eq!(PositiveDuration::new(length).is_some(), held, "a time of {length:?}, where PostgreSQL's interval and each store's deadline count signed 64-bit microseconds");
 }
 
 #[rstest]
@@ -72,7 +72,7 @@ fn worker_opens_from_its_message_with_the_defaults_of_what_it_leaves_out(
         | Source::Schedule { cron: _, into: Queue::Postgres { url, name } }
         | Source::Stream(Stream::Postgres { url, name, app: _, worker: _, from: _ }) => Some((url.as_str(), name.as_str())),
     };
-    assert_eq!((linked, stated.map(Time::get), tried.get(), capped.get()), (link, timeout, attempts, cap), "message: {message}");
+    assert_eq!((linked, stated.map(PositiveDuration::get), tried.get(), capped.get()), (link, timeout, attempts, cap), "message: {message}");
     Ok(())
 }
 
@@ -95,13 +95,13 @@ fn send_decodes_into_its_payload_key_delay_and_headers(
 ) -> Result<(), serde_path_to_error::Error<serde_json::Error>> {
     let Send { payload: raw, key: dedup, delay: delayed, headers: held } = decoded::<Send>(message)?;
     let want = headers.iter().map(|&(header, text)| (header.to_owned(), text.to_owned())).collect::<BTreeMap<_, _>>();
-    assert_eq!((raw.get(), dedup.as_deref(), delayed.map(Time::get), held), (payload, key, delay, want), "message: {message}");
+    assert_eq!((raw.get(), dedup.as_deref(), delayed.map(PositiveDuration::get), held), (payload, key, delay, want), "message: {message}");
     Ok(())
 }
 
 #[rstest]
 #[case::completed(r#""completed""#, Outcome::Completed)]
-#[case::retry_after_a_delay(r#"{"retry":{"delay":"10s"}}"#, Outcome::Retry { delay: Time::new(Duration::from_secs(10)) })]
+#[case::retry_after_a_delay(r#"{"retry":{"delay":"10s"}}"#, Outcome::Retry { delay: PositiveDuration::new(Duration::from_secs(10)) })]
 #[case::retry_with_no_delay(r#"{"retry":{}}"#, Outcome::Retry { delay: None })]
 #[case::failed(r#""failed""#, Outcome::Failed)]
 #[case::diverged(r#""diverged""#, Outcome::Diverged)]
@@ -145,7 +145,7 @@ fn step_decodes_a_result_of_null_apart_from_no_result() -> Result<(), serde_path
 #[test]
 fn schema_states_the_default_and_bounds_of_each_field_an_opening_leaves_out() -> Result<(), Failed> {
     let (open, stop) = (serde_json::to_value(schemars::schema_for!(Open))?, serde_json::to_value(schemars::schema_for!(Stop))?);
-    let length = |schema: &serde_json::Value, pointer: &str| schema.pointer(pointer).map(|text| serde_json::from_value::<Time>(text.clone()).map(Time::get)).transpose();
+    let length = |schema: &serde_json::Value, pointer: &str| schema.pointer(pointer).map(|text| serde_json::from_value::<PositiveDuration>(text.clone()).map(PositiveDuration::get)).transpose();
     let attempts = open.pointer("/properties/retry/default/attempts").and_then(serde_json::Value::as_u64);
     let bounds = ["minimum", "maximum"].map(|bound| open.pointer(&format!("/$defs/Attempts/{bound}")).and_then(serde_json::Value::as_u64));
     let lengths = (length(&open, "/properties/retry/default/cap")?, length(&stop, "/properties/grace/default")?);

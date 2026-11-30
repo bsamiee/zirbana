@@ -139,3 +139,22 @@ impl From<sqlx::Error> for WorkerError {
 impl From<sqlx::migrate::MigrateError> for WorkerError {
     fn from(value: sqlx::migrate::MigrateError) -> Self { Self::Install { source: Arc::new(value) } }
 }
+
+// --- [COMPOSITION] ---------------------------------------------------------------------
+
+mod decisions;
+mod memory;
+mod messages;
+#[cfg(feature = "postgres")]
+mod postgres;
+mod task;
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub use decisions::{Channel, Cron};
+pub use messages::{
+    Answer, Attempts, Call, Cancel, Complete, Envelope, InitialPosition, Lease, Open, Outcome, Poll, PositiveDuration, Queue, Reason, Reply, Retry, Send, Source, Stop, Stream, Waited,
+};
+#[cfg(feature = "postgres")]
+pub use postgres::{Disposition, Home, MINIMUM, Sender, Swept, append, complete, install, journal, lift, reopen, retire, send, sweep, transfer, trim, version};
+pub use task::{MemoryQueue, Opened, Worker};

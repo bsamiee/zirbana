@@ -6,7 +6,7 @@ use rstest::rstest;
 use tokio::runtime::Builder;
 use tokio::time::error::Elapsed;
 use tokio::time::{self, Instant};
-use zirbana_worker::{Answer, Cancel, Code, Lease, Opened, Operation, OperationKind, Outcome, Poll, Reason, Reply, Time, Worker, WorkerError};
+use zirbana_worker::{Answer, Cancel, Code, Lease, Opened, Operation, OperationKind, Outcome, Poll, PositiveDuration, Reason, Reply, Worker, WorkerError};
 
 use crate::cases::{self, Failed, ONE, Opening as _, called, completed, decoded, work};
 use crate::{Memory, memory};
@@ -92,7 +92,7 @@ async fn retry_waits_a_second_doubling_to_its_cap_with_no_jitter() -> Result<(),
     let start = Instant::now();
     let (worker, queue) = Memory.opened(r#","retry":{"attempts":6,"cap":"2s"}"#).await?;
     queue.send(decoded(EMPTY)?).await?;
-    let (thrown, stated) = (Outcome::Retry { delay: None }, Outcome::Retry { delay: Time::new(Duration::from_secs(3)) });
+    let (thrown, stated) = (Outcome::Retry { delay: None }, Outcome::Retry { delay: PositiveDuration::new(Duration::from_secs(3)) });
     let mut reads = Vec::new();
     for outcome in [thrown, thrown, thrown, stated, thrown] {
         let held = work(&worker).await?;

@@ -19,8 +19,8 @@ use zirbana_drivers::docker::{Docker, changed, daemon, reached};
 use zirbana_planner::PlanError;
 use zirbana_planner::docker::{Change, image};
 use zirbana_worker::{
-    Answer, Channel, Code, Disposition, Envelope, Home, Lease, Open, Opened, Outcome, Poll, Reason, Send, Sender, Stop, Swept, Time, Worker, WorkerError, append, install, lift, reopen, retire, sweep,
-    transfer, trim, version,
+    Answer, Channel, Code, Disposition, Envelope, Home, Lease, Open, Opened, Outcome, Poll, PositiveDuration, Reason, Send, Sender, Stop, Swept, Worker, WorkerError, append, install, lift, reopen,
+    retire, sweep, transfer, trim, version,
 };
 
 use crate::cases::{ONE, Opening, Store, completed, decoded, work};
@@ -45,7 +45,7 @@ enum Failed {
     #[error(transparent)]
     Case(#[from] cases::Failed),
     #[error(transparent)]
-    Time(#[from] jiff::Error),
+    PositiveDuration(#[from] jiff::Error),
     #[error(transparent)]
     Port(#[from] ParseIntError),
     #[error(transparent)]
@@ -198,7 +198,7 @@ async fn blocked(pool: &PgPool, statement: &str) -> Result<bool, sqlx::Error> {
     Ok(true)
 }
 
-const WEEK: Time = Time::new(Duration::from_hours(168)).unwrap();
+const WEEK: PositiveDuration = PositiveDuration::new(Duration::from_hours(168)).unwrap();
 const UPLOADS: Home<'static> = Home { name: "uploads", channel: Channel::Queue, retention: WEEK, senders: &[] };
 const TRANSCODED: Home<'static> = Home { name: "transcoded", ..UPLOADS };
 const ACTIVITY: Home<'static> = Home { name: "activity", channel: Channel::Stream, ..UPLOADS };
@@ -1161,7 +1161,7 @@ async fn stream_worker_reads_its_next_entry_while_its_handler_works() -> Result<
 #[tokio::test]
 async fn retention_removes_a_finished_job_with_its_operations_and_keeps_a_run_not_finished() -> Result<(), Failed> {
     let swept = on("retention", async |server| {
-        let jobs = server.database("jobs", &[Home { retention: const { Time::new(Duration::from_secs(1)).unwrap() }, ..UPLOADS }], &[]).await?;
+        let jobs = server.database("jobs", &[Home { retention: const { PositiveDuration::new(Duration::from_secs(1)).unwrap() }, ..UPLOADS }], &[]).await?;
         sqlx::query("SELECT zirbana.send('uploads', '{\"n\":1}'), zirbana.send('uploads', '{\"n\":2}')").execute(&jobs).await?;
         for _ in 0..2 {
             let (id, delivery) = leased(&jobs, "uploads", "1 min").await?;
@@ -1202,7 +1202,7 @@ async fn a_lift_waits_on_an_open_writer_of_jobs_and_on_no_reader_so_a_lease_past
 
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
-#[path = "../../crates/worker/tests/cases.rs"]
+#[path = "../../crates/background-work/worker/tests/cases.rs"]
 mod cases;
 #[path = "support/endpoint.rs"]
 mod endpoint;

@@ -9,8 +9,8 @@ use serde_json::value::{RawValue, to_raw_value};
 use tokio::time::Instant;
 
 use crate::decisions::{Cause, LEASE, Next, Settlement, Status, key};
-use crate::error::{Operation, OperationKind, WorkerError};
-use crate::messages::{Attempts, Call, Envelope, Lease, Reply, Send, Time, Waited};
+use crate::messages::{Attempts, Call, Envelope, Lease, PositiveDuration, Reply, Send, Waited};
+use crate::{Operation, OperationKind, WorkerError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -66,7 +66,7 @@ pub(crate) struct Memory {
 impl Memory {
     // --- [OPEN]
 
-    pub(crate) const fn new(attempts: Attempts, retention: Time) -> Self {
+    pub(crate) const fn new(attempts: Attempts, retention: PositiveDuration) -> Self {
         Self {
             attempts,
             retention: retention.get(),
@@ -91,7 +91,7 @@ impl Memory {
         if let Some(named) = &key {
             self.keys.insert(named.clone(), id.clone());
         }
-        let visible = now + delay.map_or(Duration::ZERO, Time::get);
+        let visible = now + delay.map_or(Duration::ZERO, PositiveDuration::get);
         self.visible.insert((visible, self.issued), id.clone());
         #[expect(clippy::expect_used, reason = "Truncation to a microsecond moves no instant past the range of a timestamp")]
         let enqueued = wall.round(TimestampRound::new().smallest(Unit::Microsecond).mode(RoundMode::Trunc)).expect("an instant truncated to its microsecond");

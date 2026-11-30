@@ -12,10 +12,10 @@ use tokio::sync::{Mutex, OnceCell, oneshot, watch};
 use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tokio::time::{self, Instant};
 
+use crate::WorkerError;
 #[cfg(feature = "postgres")]
 use crate::decisions::REST;
 use crate::decisions::{Answered, Channel, Command, Event, Machine, Request, Responder};
-use crate::error::WorkerError;
 use crate::memory::Memory;
 use crate::messages::{self, Answer, Call, Complete, Envelope, Open, Poll, Queue, Source, Stop, Stream};
 #[cfg(feature = "postgres")]

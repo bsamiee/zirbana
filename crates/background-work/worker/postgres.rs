@@ -20,9 +20,9 @@ use tokio::sync::{AcquireError, Mutex, OnceCell, OwnedSemaphorePermit, Semaphore
 use tokio::time::Instant;
 
 use crate::decisions::{Cause, Channel, LEASE, Next, Settlement, Status};
-use crate::error::{Code, WorkerError};
-use crate::messages::{self, Attempts, Call, Envelope, InitialPosition, Lease, Reply, Time, Waited};
+use crate::messages::{self, Attempts, Call, Envelope, InitialPosition, Lease, PositiveDuration, Reply, Waited};
 use crate::task::{Spawned, runtime};
+use crate::{Code, WorkerError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -48,7 +48,7 @@ pub const MINIMUM: i64 = 5;
 pub struct Home<'name> {
     pub name: &'name str,
     pub channel: Channel,
-    pub retention: Time,
+    pub retention: PositiveDuration,
     pub senders: &'name [&'name str],
 }
 
@@ -365,8 +365,12 @@ pub async fn install(connection: &mut PgConnection, homes: impl IntoIterator<Ite
 
 pub async fn send<'executor>(executor: impl PgExecutor<'executor>, name: &str, send: &messages::Send) -> Result<String, WorkerError> {
     let messages::Send { payload, key, delay, headers } = send;
-    let statement =
-        sqlx::query_scalar::<_, String>("SELECT zirbana.send($1, $2::json, $3, $4, $5)::text").bind(name).bind(payload.get()).bind(key.as_deref()).bind(delay.map(Time::get)).bind(Json(headers));
+    let statement = sqlx::query_scalar::<_, String>("SELECT zirbana.send($1, $2::json, $3, $4, $5)::text")
+        .bind(name)
+        .bind(payload.get())
+        .bind(key.as_deref())
+        .bind(delay.map(PositiveDuration::get))
+        .bind(Json(headers));
     Ok(statement.fetch_one(executor).await?)
 }
 
@@ -466,7 +470,7 @@ fn counted(attempt: NonZero<i32>) -> Result<NonZero<u32>, sqlx::Error> { NonZero
 fn carried<'rows>(rows: &'rows [(String, &'rows messages::Send)]) -> QueryScalar<'rows, sqlx::Postgres, String, PgArguments> {
     let (names, payloads, keys, delays, headers) = rows
         .iter()
-        .map(|(name, messages::Send { payload, key, delay, headers })| (name.as_str(), payload.get(), key.as_deref(), delay.map(Time::get), Json(headers)))
+        .map(|(name, messages::Send { payload, key, delay, headers })| (name.as_str(), payload.get(), key.as_deref(), delay.map(PositiveDuration::get), Json(headers)))
         .collect::<(Vec<_>, Vec<_>, Vec<_>, Vec<_>, Vec<_>)>();
     sqlx::query_scalar(
         "SELECT zirbana.send(s.name, s.message::json, s.key, s.delay, s.headers)::text \

@@ -35,9 +35,9 @@ pub enum InitialPosition {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema), schemars(with = "String"))]
-pub struct Time(Duration);
+pub struct PositiveDuration(Duration);
 
-impl Time {
+impl PositiveDuration {
     const MOST: Duration = Duration::from_micros(i64::MAX.cast_unsigned());
 
     #[must_use]
@@ -55,14 +55,14 @@ impl Time {
     const fn week() -> Self { Self(Duration::from_hours(7 * 24)) }
 }
 
-impl Serialize for Time {
+impl Serialize for PositiveDuration {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where S: Serializer {
         SignedDuration::try_from(self.0).map_err(S::Error::custom)?.serialize(serializer)
     }
 }
 
-impl<'de> Deserialize<'de> for Time {
+impl<'de> Deserialize<'de> for PositiveDuration {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where D: Deserializer<'de> {
         let span = Span::deserialize(deserializer)?;
@@ -107,8 +107,8 @@ impl<'de> Deserialize<'de> for Attempts {
 #[serde(tag = "store", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Queue {
     Memory {
-        #[serde(default = "Time::week")]
-        retention: Time,
+        #[serde(default = "PositiveDuration::week")]
+        retention: PositiveDuration,
     },
     Postgres {
         url: String,
@@ -144,11 +144,11 @@ pub enum Source {
 #[serde(default, deny_unknown_fields)]
 pub struct Retry {
     pub attempts: Attempts,
-    pub cap: Time,
+    pub cap: PositiveDuration,
 }
 
 impl Default for Retry {
-    fn default() -> Self { Self { attempts: const { Attempts::new(5).unwrap() }, cap: const { Time::new(Duration::from_mins(5)).unwrap() } } }
+    fn default() -> Self { Self { attempts: const { Attempts::new(5).unwrap() }, cap: const { PositiveDuration::new(Duration::from_mins(5)).unwrap() } } }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -156,7 +156,7 @@ impl Default for Retry {
 #[serde(deny_unknown_fields)]
 pub struct Open {
     pub source: Source,
-    pub timeout: Option<Time>,
+    pub timeout: Option<PositiveDuration>,
     #[serde(default)]
     pub retry: Retry,
     pub version: Option<String>,
@@ -210,7 +210,7 @@ pub enum Answer {
 #[serde(rename_all = "lowercase", deny_unknown_fields)]
 pub enum Outcome {
     Completed,
-    Retry { delay: Option<Time> },
+    Retry { delay: Option<PositiveDuration> },
     Failed,
     Diverged,
 }
@@ -231,7 +231,7 @@ pub struct Complete {
 pub struct Send {
     pub payload: Box<RawValue>,
     pub key: Option<String>,
-    pub delay: Option<Time>,
+    pub delay: Option<PositiveDuration>,
     #[serde_as(deserialize_as = "MapPreventDuplicates<_, _>")]
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
@@ -252,11 +252,11 @@ impl Send {
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub struct Stop {
-    pub grace: Time,
+    pub grace: PositiveDuration,
 }
 
 impl Default for Stop {
-    fn default() -> Self { Self { grace: const { Time::new(Duration::from_secs(8)).unwrap() } } }
+    fn default() -> Self { Self { grace: const { PositiveDuration::new(Duration::from_secs(8)).unwrap() } } }
 }
 
 #[derive(Debug, Deserialize)]
@@ -273,13 +273,13 @@ pub enum Call {
     Sleep {
         id: String,
         delivery: String,
-        duration: Time,
+        duration: PositiveDuration,
     },
     Wait {
         id: String,
         delivery: String,
         name: String,
-        timeout: Time,
+        timeout: PositiveDuration,
     },
     Emit {
         queue: String,

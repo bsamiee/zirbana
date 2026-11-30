@@ -2,8 +2,8 @@
 
 [workspace]
 resolver = "3"
-members = ["crates/catalog", "crates/cli", "crates/codegen", "crates/drivers", "crates/executor", "crates/interface/document", "crates/planner", "crates/providers", "crates/resolver", "crates/store", "crates/types", "crates/worker", "live-tests", "tests", "xtask"]
-default-members = ["crates/catalog", "crates/cli", "crates/codegen", "crates/drivers", "crates/executor", "crates/interface/document", "crates/planner", "crates/providers", "crates/resolver", "crates/store", "crates/types", "crates/worker", "tests", "xtask"]
+members = ["crates/background-work/worker", "crates/catalog", "crates/cli", "crates/codegen", "crates/drivers", "crates/executor", "crates/interface/document", "crates/planner", "crates/providers", "crates/resolver", "crates/store", "crates/types", "live-tests", "tests", "xtask"]
+default-members = ["crates/background-work/worker", "crates/catalog", "crates/cli", "crates/codegen", "crates/drivers", "crates/executor", "crates/interface/document", "crates/planner", "crates/providers", "crates/resolver", "crates/store", "crates/types", "tests", "xtask"]
 
 [workspace.package]
 version = "0.0.0"
@@ -27,7 +27,7 @@ zirbana-providers = { path = "crates/providers" }
 zirbana-resolver = { path = "crates/resolver" }
 zirbana-store = { path = "crates/store" }
 zirbana-types = { path = "crates/types" }
-zirbana-worker = { path = "crates/worker" }
+zirbana-worker = { path = "crates/background-work/worker" }
 
 # --- [ERRORS]
 
