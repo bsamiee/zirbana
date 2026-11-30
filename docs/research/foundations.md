@@ -518,7 +518,7 @@ Binary name: private package `zirbana-cli` with `[[bin]] name = "zirbana"`, sinc
 - `docker`, `image`, `kubernetes`, `machine`, and `supervisor` read `ssh`; `image` and `machine` read `docker`; `shares` reads `worker` for the work schema's installer; `vendors` reads the `clients` packages
 - `relay` and `gateway` read `document`, `worker`, and the `clients` packages and official SDKs they call, and `cli` alone reads them
 - `deployment` reads `plan`, `state`, `codegen`, `ssh`, and every system crate
-- `session` reads `deployment` and `document`; `cli` reads `session`, `deployment`, `codegen`, `relay`, and `gateway`, and stays a thin entry
+- `session` reads `deployment`, `document`, `plan`, and `docker` for run-label reaping; `cli` reads `session`, `deployment`, `codegen`, `document`, `plan`, `supervisor` for `zirbana probe`, `relay`, and `gateway`, and stays a thin entry
 - `worker` reads no engine crate, and `worker-c` and the binding crates read `worker`
 - `xtask` reads `document`, `codegen`, and `worker` with its `schemars` feature, and `bump` runs `vendors`' `bump` binary in place of naming a client
 - `zirbana-testing` reads no engine crate, and `zirbana-testing-engine` reads `zirbana-testing` and the engine binary through Cargo's artifact edge
@@ -582,7 +582,7 @@ Leak of the proposal: `document` read `catalog` (`sqlx`, `redis` procedures) and
 - `planner/src/supervisor{.rs,/}`, `drivers/src/supervisor{.rs,/}` — `supervisor`
 - `planner/src/tend.rs` — Container expiry to `docker`, daemon and log trims to `supervisor`, snapshot and root trims to `image`, the sweep to `deployment`
 - `planner/src/session.rs`, `cli/src/commands/session{.rs,/}` — `session`, its wire types to `document`
-- `cli/src/commands/{plan,apply,up,unlock,tend,probe,exec}.rs` logic, `local.rs` — `deployment`; `local.rs` dissolved
+- `cli/src/commands/{plan,apply,up,unlock,tend,exec}.rs` logic, `local.rs` — `deployment`; `local.rs` dissolved
 - `cli/src/resources{.rs,/}` — Writers to `codegen`; file reads, `cargo metadata`, and writes to `deployment`
 - `codegen/src/*` — `codegen`
 - `worker/*` — `background-work/worker`

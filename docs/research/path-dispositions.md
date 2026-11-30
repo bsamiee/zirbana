@@ -91,7 +91,7 @@ Generated outputs, each with its generator and source:
 - `crates/drivers/src/{fetch,machine}.rs`, `crates/planner/src/machine.rs`: relocate to `hosts/machine`
 - `crates/{planner,drivers}/src/supervisor{.rs,/}`, `crates/planner/src/tend.rs`: relocate to `hosts/supervisor`
 - `crates/planner/src/{session,variables}.rs`, `crates/cli/src/commands/session{.rs,/}`: relocate to `interface/session`
-- `crates/cli/src/commands/{plan,apply,up,unlock,tend,probe,exec}.rs` logic: relocate to `reconciliation/deployment`
+- `crates/cli/src/commands/{plan,apply,up,unlock,tend,exec}.rs` logic: relocate to `reconciliation/deployment`, and `probe.rs` into `cli`'s dispatch
 - `crates/cli/src/local.rs`: delete, its parts dissolved into their owners
 - `crates/cli/src/resources{.rs,/}`, `crates/codegen/src/*`: relocate to `interface/codegen`
 - `crates/worker/*`: relocate to `background-work/worker`

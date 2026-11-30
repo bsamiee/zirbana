@@ -75,7 +75,7 @@ Parts:
 | [INDEX] | [CURRENT]                     | [FATE] | [DESTINATION]                       | [TESTS]                  |
 | :-----: | :---------------------------- | :----- | :---------------------------------- | :----------------------- |
 |  [01]   | `document/Cargo.toml`         | Moves  | `interface/document/Cargo.toml`     | -                        |
-|  [02]   | `document/src/lib.rs`         | Moves  | `interface/document/lib.rs`         | `document: decode`       |
+|  [02]   | `document/src/lib.rs`         | Splits | Parts below                         | `document: decode`       |
 |  [03]   | `document/src/app.rs`         | Splits | Parts below                         | `document: apps`         |
 |  [04]   | `document/src/environment.rs` | Moves  | `interface/document/environment.rs` | `document: environments` |
 |  [05]   | `document/src/local.rs`       | Moves  | `interface/document/local.rs`       | `document: local`        |
@@ -83,6 +83,8 @@ Parts:
 |  [07]   | `document/src/slots.rs`       | Splits | Parts below                         | `document: vendors`      |
 
 Parts:
+- `document/src/lib.rs`: `Schema`, `Document`, `DocumentError`'s cases, `decoded`, `duplicates`, `unhonored`, `described!` -> `document/decode.rs`
+- `document/src/lib.rs`: `DocumentError` stays in `lib.rs` beside the `mod` lines and the root `pub use` list
 - `document/src/app.rs`: `variable` -> deleted, its readers calling `VariableName::from`, and the rest -> `document/app.rs`
 - `document/src/slots.rs`:
   - `Network`, `Capacity`, `Zone`, `Bucket`, `stored`, `broken` -> `document/slots.rs`
@@ -114,12 +116,13 @@ Parts:
   - `Member`, `Property`, `Interface`, `Pin`, `Digests`, `MachineForm`, `Upload`, `secret`, `interface`, `ports` -> `document/members.rs`
   - `digest`, `pin`, `major`, `instance`, `form` -> `document/members.rs`
   - `tagged` -> `document/members.rs`, private, read by `major` alone
-  - `Widening` -> `ClientType`, RFC 6749's word, `Use` -> `ServiceMode`, `Reach` -> `ConnectionMode`, in `document/members.rs`
+  - `Widening` -> `ClientType`, RFC 6749's word, `Use` -> `ServiceMode`, `Reach` -> `Routing`, in `document/members.rs`
+  - Member modules stay `pub mod` namespaces, so `seaweedfs::REGION`, `postgres::LIMITS`, `traefik::FRONTS` keep their member's name
   - `Built` -> `ImageBuild` in `document/members.rs`, and `xtask`'s `bump.rs` reads the new identifier
   - `Unit` -> `Service` in `document/members.rs`, Compose's word for one container of a project
   - `Machine<U>` -> deleted for `NEVec<U>`: forms build `NEVec<Service>`, and `docker`'s `parts` returns `Vec<NEVec<Wanted>>`
   - `RUSTFS` -> `document/members/rustfs.rs`, `ZITADEL` -> `document/members/zitadel.rs`
-  - `default_field_values` of its feature line stays in `document`, and `normalize_lexically` joins `image/lib.rs`
+  - `default_field_values` of its feature line stays in `document` and joins `image/lib.rs` (`recipe.rs`'s `Recipe`), beside `normalize_lexically`
 - `catalog/src/bases.rs`:
   - `SOURCE`, `SOURCE_DATE_EPOCH`, `Base`, `Package`, `Dotnet`, `Crate`, `Files` -> `document/bases.rs`
   - `folder` -> `Base::folder` in `document/bases.rs`, as `app.rs` exports a `folder` of its own
@@ -189,7 +192,7 @@ Parts:
   - `Stored` -> `StateLocation`, and `lost` with `StoreError`'s `Lost`, `Unread`, `Held`, `Changed`, `Unconditional` -> `StateError`
   - `Untagged`, `Answered`, `Unicode`, `Listing`, `Sealed`, `Seal`, `Io` -> `StateError` in `state/lib.rs`
   - `Exchanged` -> `StateError::Exchanged` over `reqwest::Error`, its timeout, connect, and body cases told apart by its own methods
-  - `Token`, `Called`, `Cloudflare`, `Undecoded`, `Accounts` -> `VendorsError` in `vendors/lib.rs`, which residual `store` wraps at step 7
+  - `Token`, `Called`, `Cloudflare`, `Undecoded`, `Accounts` -> `VendorsError`'s variants over `Call::Cloudflare`, wrapped by residual `store` at step 7
   - `Bucket` -> `DeploymentError::BucketEndpoint`, held by residual `cli`'s error from step 8 to step 12
 - `store/src/file.rs`:
   - `files`, `updated`, `created` -> `state/file.rs`
@@ -197,6 +200,7 @@ Parts:
   - Owners of that write are `state/file.rs`, `docker/download.rs`, `docker/deadline.rs`, `supervisor/control.rs`, `supervisor/trim.rs`
   - `image/snapshot.rs` and `image/closure.rs` also own one, and `trim.rs` truncates a log only after its rotated copy persists
   - Step 8 writes each of them, residual `drivers` sites included, as no residual reads `state`'s former `written`
+  - Step 8 points `tests/src/files.rs`' midstream case at residual `drivers`' `installed`, and step 9 at `docker`'s
 - `store/src/record.rs`:
   - `Share` -> `ShareCredentials`, `Holds` -> `CredentialKind`, `Part` -> `CredentialRequest`, the serialized state unchanged
   - `ported` and `Replaced` stay in `state` through C2, and D09 moves the allocator to `docker/ports.rs` over projected assignments
@@ -209,6 +213,8 @@ Parts:
 |  [02]   | `executor/src/lib.rs` | Moves   | `reconciliation/deployment/walk.rs` | `deployment: walk` |
 
 - `executor/src/lib.rs`: at step 9 its `applied` runs `image`'s acquisitions before the first container wave, `Change::Pull` gone
+- Its `applied`, `carried`, and their callers (`up`, `apply`, `plan`, the fixture) take `Vec<Image>` with routes beside `Steps`
+- `walk.rs` names them `walk` and `start_guest`, apart from `apply.rs`' and `shares.rs`' entries
 
 ### [02.8]-[DRIVERS]
 
@@ -232,7 +238,7 @@ Parts:
 |  [16]   | `drivers/src/secrets.rs`            | Moves   | `integrations/vendors/doppler.rs`          | `deployment: plan::account`              |
 |  [17]   | `drivers/src/share.rs`              | Splits  | Parts below                                | `shares: postgres::docker`               |
 |  [18]   | `drivers/src/share/postgres.rs`     | Splits  | Parts below                                | `shares: postgres::docker`               |
-|  [19]   | `drivers/src/share/seaweedfs.rs`    | Moves   | `reconciliation/shares/seaweedfs.rs`       | `shares: seaweedfs::docker`              |
+|  [19]   | `drivers/src/share/seaweedfs.rs`    | Splits  | Parts below                                | `shares: seaweedfs::docker`              |
 |  [20]   | `drivers/src/share/traefik.rs`      | Deleted | `docker/file.rs`, see parts                | `shares: traefik`                        |
 |  [21]   | `drivers/src/share/valkey.rs`       | Moves   | `reconciliation/shares/valkey.rs`          | `shares: valkey::docker`                 |
 |  [22]   | `drivers/src/ssh.rs`                | Splits  | Parts below                                | `ssh: connection::lima`                  |
@@ -244,24 +250,31 @@ Parts:
 - `drivers/src/lib.rs`:
   - `locked`, `tried`, `opened` -> deleted: each owner (`deployment`, `session`, the docker guest) opens its lock file as they do
   - Each owner keeps parent creation, an open with no truncation, the lock on a blocking task, shared and exclusive kinds, `WouldBlock`
-  - Live readers (`guest_starts_under_its_home.rs`, `lima_alone_runs_docker.rs`) call the owner's lock through `zirbana-testing-engine`
+  - Live readers (`guest_starts_under_its_home.rs`, `lima_alone_runs_docker.rs`) open the lock with `fs_err` at step 12, `live-tests` kept
   - Its feature line splits by reader: `error_reporter` to `ssh`, `image`, and `deployment`, `impl_trait_in_assoc_type` to `image`
   - `nonpoison_mutex` and `sync_nonpoison` to each crate whose moved code holds a non-poisoning lock, checked by `rustc`'s `unused_features`
 - `drivers/src/error.rs`, each variant joining every crate whose moved code raises it:
   - `DockerError`: `Docker`, `Outdated`, `Allocated`, `Unanswered`, `Ported`, `Nameless`, `Unreached`, `Stopped`, `Denied`, `Unready`
   - `DockerError`: `Unrun`, `Exited`, `Signalled`, `Stalled`, `Unread`, `Redirected`, `Mismatch`, `Unpacked`, `Headerless`
   - `DockerError`: `Sent`, `Answered`, `Io`, `InvalidSearchPath` (the `JoinPathsError`), `NonUtf8Path`
-  - `DockerError`: the `Unready` enum, `STARTS`, `classified`, `exited`, `ended`, `From<bollard::errors::Error>`, `Refused`
-  - `ImageError`: `Registry`, `Moved`, `Unreproduced`, `Misdigested`, `Unsolved`, `Unsnapped`, `Git`, `Dated`, `Request`, `Connect`
-  - `ImageError`: `Exchange`, `Answered`, `Stalled`, `Undecoded`, `Headerless`, `Sent`, `Unrun`, `Exited`, `Modified`, `Io`, `Unbuilt`
+  - `DockerError`: the `Unready` enum, `STARTS`, `classified` as `pub`, `exited`, `ended`, `From<bollard::errors::Error>`, `Refused`
+  - `DockerError::Denied` holds `GroupRefusal` (`Unlisted`, `Grouped`, `Group`, `Nul`) in place of `Box<PlanError>`
+  - Each `Sent` holds `reqwest::Error`: a request built wrong exits `Software`, a lost or refused transport `Unavailable`
+  - Private format helpers (`answered`, `held`) go inline into their variant's message, clear of the root `pub use` names
+  - `ImageError`: `Registry`, `Moved`, `Unreproduced`, `Misdigested`, `Unsolved`, `Unsnapped`, `Git`, `Dated`, `Request`, `ended`
+  - `ImageError`: `Exchange`, `Answered`, `Stalled`, `Undecoded`, `Headerless`, `Sent`, `Unrun`, `Exited`, `Modified`, `Io`
+  - Snapshot refusal enum `Unbuilt` -> `SnapshotRefusal`, apart from `ImageError::Unbuilt { platform }`
+  - `ImageError::registry` classifies `bollard`'s failures through `docker`'s `pub` `classified`, held as `Docker(DockerError)`
   - `ImageError`: `Unanswered`, `Ported`, `Signalled`, `Refused`, `Docker(DockerError)`, `unsnapped`, `answered`, `registry`
-  - `SshError`: `HostKey`, `Login`, `Forward`, `Unended`, `Ssh`, `Exited`, `Signalled`, `Stalled`, `Unforwarded`, `At`, `From<russh::Error>`
-  - `SupervisorError`: `Missed`, `Unrun`, `Exited`, `Signalled`, `Undigested`, `Connect`, `Channel`, `Request`, `Exchange`
-  - `SupervisorError`: `Answered`, `Stalled`, `Undecoded`, `Modified`, `Io`, `NonUtf8Path`, `Refused`
-  - `MachineError`: `Exited`, `Mismatch`, `Answered`, `Docker(DockerError)`
+  - `SshError`: `HostKey`, `Login`, `Forward`, `Unended`, `Ssh`, `Exited`, `Signalled`, `Stalled`, `Unforwarded`, `ChannelOpen`, `From<russh::Error>`
+  - `SshError`'s `Exited` and `Signalled` hold the host as a field, and `At` leaves `ssh`
+  - `At`'s `Here` and `Container` go to `DockerError` and `ImageError`, and `SupervisorError` holds `Endpoint`'s `Here` or host
+  - `SupervisorError`: `Missed`, `Unrun`, `Exited`, `Signalled`, `Undigested`, `Connect`, `Ssh(SshError)`, `Request`, `Exchange`
+  - `SupervisorError`: `Answered`, `Stalled`, `Undecoded`, `Io`, `NonUtf8Path`, `Refused`, and `ended`
+  - `MachineError`: `Ssh(SshError)`, `Docker(DockerError)`, as `machine/baseline.rs` raises nothing else
   - `SharesError`: `Options`, `Unkept`, `Keyless`, `Unshared`, `Version`, `Work`, `Postgres`, `Valkey`, `Bucket`, `Text`, `Folder`
   - `SharesError`: `Connect`, `Request`, `Sent`, `Answered`, `Stalled`, `Undecoded`, `Unparsed`, `Refused`, `Io` of the migration files
-  - `VendorsError`: `Token`, `Request`, `Sent`, `Answered`, `Undecoded`
+  - `VendorsError`: `Token`, `Request`, `Sent`, `Answered`, `Undecoded`, `Accounts`, one each over a `Call` of `Cloudflare { path }` or `Doppler`
   - `Call` -> each variant to the error of its owner, `Command` to `image` and `supervisor`, `Probe` to `shares` and `supervisor`
   - `From<E> for NEVec<E>` (`error.rs:272-274`) -> one per crate error
   - `docker`, `image`, `machine`, `supervisor` each hold `Ssh(SshError)`, and `docker` keeps recovering it from `bollard`'s `io::Error`
@@ -272,7 +285,7 @@ Parts:
   - Each crate's `From<..> for ExitCode` keeps the exit category `cli/src/error.rs` gives its variants
 - `drivers/src/docker.rs`:
   - `HOST_NAME`, `Reach` as `Transport`, `Docker`, `with_timeout`, `reached`, `dialed`, `local`, `transported` -> `docker/endpoint.rs`
-  - `opened`, `Docker::transport`, `HOST_NAME` -> `pub` in `docker/endpoint.rs`, read by `image`'s solve, the late SSH failure kept
+  - `opened`, `Transport`, `Docker::transport`, `HOST_NAME` -> `pub` in `docker/endpoint.rs`, read by `image`'s solve, the late SSH failure kept
   - `gone`, `warned`, `discarded` -> `pub` in `docker/convergence.rs`, read by `image`'s closure readings
   - `daemon` -> `observe_daemon` in `docker/endpoint.rs`
   - `filters`, `identified`, `listed_volumes` -> `docker/convergence.rs`, and `hashed` (an OCI digest) -> `image/solve.rs`
@@ -283,13 +296,13 @@ Parts:
   - `held`, `renewed` -> `docker/deadline.rs`
   - `observed` -> `observe_expiry`, and `cleared`, `removed`, `emptied`, `each` -> `docker/sweep.rs`
 - `drivers/src/docker/guest.rs`: `observed` -> `observe_guest`, and its `PATH` failure -> `DockerError::InvalidSearchPath`
-- `drivers/src/docker/registry.rs`: its start of the registry container calls `docker`'s `pub` readiness and `container.rs` renderer
+- `drivers/src/docker/registry.rs`: `served` -> `serve_registry`, acquiring the registry's and the probe's images before `docker`'s `changed`
 - `drivers/src/docker/registry.rs`: `got`, which calls `fetch::exchanged`, takes `reqwest` at step 9, media types and diagnostics kept
 - `drivers/src/fetch.rs`:
   - `Packed`, `fetched`, `installed` -> `docker/download.rs` over `reqwest`, its staged write kept, `machine` calling it
   - `fetched`'s redirect handling and `Headerless` refusal keep their behavior under `reqwest`'s redirect policy
   - `exchanged` -> `supervisor/probe.rs`, HTTP over a local or SSH channel stream through `hyper`
-- `drivers/src/git.rs`: `Entered` -> `ChangedPath` with `Blob` and `Gitlink`, `Served` -> `RepositoryServer`
+- `drivers/src/git.rs`: `Entered` -> `ChangedPath` with `Blob` and `Gitlink`, `Served` -> `RepositoryServer`, `served` -> `serve_repository`
 - `drivers/src/machine.rs`:
   - Docker's install, its service start, its group, and the reconnect -> `docker/access.rs`, beside the local install
   - Baseline order and Git's install -> `machine/baseline.rs`, calling `docker/access.rs`
@@ -299,6 +312,7 @@ Parts:
   - `Procedure` with its `TryFrom<Member>`, `Steps`, `TIMEOUT` -> `shares/procedure.rs`
   - `planned` and `carried` (the dispatch over `Docker`, `Project`, and the record) -> `deployment/shares.rs`, residual until step 12
   - `Instance` -> `shares/procedure.rs` as a validated input: endpoints, administrator credentials, share credentials, held spellings
+  - Its endpoints hold resolved ports, so `Instance::port`'s `Unported` refusal stays with `deployment`, which resolves them
   - `container` -> `deployment/shares.rs`, the one site naming a share's container
 - `drivers/src/share/postgres.rs`:
   - `SUPERUSER`, `Address`, `planned`, `carried`, `read`, `connected`, `administered`, `issued`, `refused` -> `shares/postgres/server.rs`
@@ -306,19 +320,24 @@ Parts:
   - `Session::Limits` arm and the `LIMITS` read -> `shares` renders the limits bytes from the bytes held
   - `docker/file.rs` reads, compares, writes, and signals (`SIGHUP` to the pooler), `deployment` ordering it where `carried` did
 - `drivers/src/share/traefik.rs`: `planned`, `carried` -> `docker/file.rs` comparing and writing the routers file `shares` renders
+- `drivers/src/share/seaweedfs.rs`: its calls on `reqwest` at step 6 over SeaweedFS's local HTTP, and the rest -> `shares/seaweedfs.rs`
 - `drivers/src/share/valkey.rs`: its `redis::acl::Rule` written qualified beside `planner`'s `Rule`, both conversions kept
 - `drivers/src/ssh.rs`:
   - `Machine` -> `Connection`, `Remote` -> `Handler` with its `client::Handler`, `connected`, `again`, `connecting` -> `ssh/connection.rs`
-  - `RAISED`, `STAGED`, `Ran` -> `CommandOutput`, `ran`, `succeeded`, `written` -> `ssh/exec.rs`, with its exec channel `pub`
+  - `RAISED` as `pub`, `STAGED`, `Ran` -> `CommandOutput`, `ran`, `succeeded`, `written` -> `ssh/exec.rs`
+  - `dial_stdio` -> `exec_stdio(connection, command)` in `ssh/exec.rs`: a stream and its late `SshError` receiver, no `russh` type
+  - `docker/endpoint.rs`' `opened` calls `exec_stdio` with `docker system dial-stdio`, so `russh` stays in `ssh` alone
   - `spoken`, `spelled` -> deleted, each boundary quoting through `shlex` and building through `std::process::Command`
-  - `forwarded`, `direct` -> `ssh/forward.rs`, and `dial_stdio` -> `docker/endpoint.rs` over that exec channel
+  - `forwarded`, `direct` as `pub` -> `ssh/forward.rs`, `direct` returning a stream and classifying `ChannelOpenFailure` as `SshError`
+  - `Connection` exposes `host` and `user` as methods, read by `docker/access.rs`, `machine`, and `supervisor`
 - `drivers/src/supervisor.rs`:
-  - `On` -> `ExecutionTarget`, and `observed`, `timed`, `found`, `changed`, `placed`, `digested`, `contents`, `os` -> `supervisor/control.rs`
+  - `On` -> `Endpoint`, ARCHITECTURE [02.2]'s word for where an operation runs, which D05 rebuilds in `plan`, and `observed`, `timed`, `found`, `changed`, `placed`, `digested`, `contents`, `os` -> `supervisor/control.rs`
   - `shown` -> `read_status`, and `hashed`, `named`, `entries`, `laid`, `wrote`, `removed`, `command`, `ran` -> `supervisor/control.rs`
   - `succeeded`, `failed`, `at` -> `supervisor/control.rs`
   - `answered` -> `supervisor/probe.rs`
   - `held` and `tidied` of copies, jobs, and logs -> `supervisor/trim.rs`
-  - `held` and `tidied` of snapshots and roots, `walked`, `rooted`, `staged`, `standing` -> `image/snapshot.rs`
+  - `held` and `tidied` of snapshots, `walked`, `staged`, `standing` -> `image/snapshot.rs`
+  - `held` and `tidied` of roots and `rooted` -> `deployment/housekeeping.rs`, as `app_file.rs` writes the roots and `fixture.rs` reads them
   - `image/snapshot.rs` lists its own folders, missing folders, metadata errors, and timestamps handled as `entries` does
 
 ### [02.9]-[PLANNER]
@@ -352,6 +371,7 @@ Parts:
 - `planner/src/lib.rs`: `default_field_values`, `deref_patterns`, `iter_next_chunk` join each crate whose moved code reads them
 - `planner/src/error.rs`:
   - `PlanError` with `Refused`, `Unported`, `Unrecorded`, `Unlogged`, `Unvalued`, `Unhomed` -> `plan/lib.rs`
+  - Residual `planner` keeps its own error enum of the variants not yet moved, each step taking its variants out, until step 13
   - `Held`, `Holder`, `held`, `Home`, `Listed`, `Unlisted`, `Grouped`, `Group`, `Nul`, `Platformless`, `Gateway` -> `DockerError`
   - `Bridgeless`, `Hash`, `Time`, `Instant`, `Unported` -> `DockerError`, and `Path { path }` -> `NonUtf8Path` in each raising crate
   - `Unbuilt`, `Undigested`, `Unsigned`, `Untunnelled` -> `ImageError`, `Unsigned` holding `Box<AuthConfigError>` by value
@@ -362,7 +382,8 @@ Parts:
   - `Label`, `HELPER`, `HELPER_WITHIN`, `Project`, `project`, `name`, `network`, `helper_labels`, `unit` -> `docker/project.rs`
   - `containers`, `config_hash`, `labelled` -> `docker/project.rs`
   - `Gate`, `Wanted`, `Formed`, `helper`, `log_config`, `wanted`, `parts`, `published`, `created` -> `docker/container.rs`
-  - `suffixed`, `resources!`, `cleared`, `updated`, `registry` (the registry's container) -> `docker/container.rs`
+  - `suffixed`, `resources!`, `cleared`, `updated` -> `docker/container.rs`, `created` as `pub`
+  - `registry` (the registry's container) -> `image/registry.rs`, building its body through `docker`'s `created`
   - `Wanted` holds an `ImageSelector`: a registry reference or a local image ID, beside the expected digest, as `docker.rs:400-418` chooses
   - `wanted`, `created`, `parts`, and `registry` take that selector, `registry` no longer calling `referenced(PIN, DIGEST)`
   - `parts`' alias, assigned-port, and duplicate-port checks -> `fronts` in `docker/container.rs`, returning `plan`'s `Front` values
@@ -372,7 +393,7 @@ Parts:
   - `Image`, `Undigest`, `image`, `images`, `carries`, `referenced`, `digested`, `stored` -> `image/acquisition.rs`
   - `Route` -> `ImageSource`, `Signer` -> `RegistryAuth`, `Pull` with `Signed` as `Authenticated` -> `image/acquisition.rs`
   - Acquisition selection and its dedup over created and recreated containers, the probe's image among them -> `image/acquisition.rs`
-  - `tunnelled`, the registry's pin, and its acquisition -> `image/registry.rs`, handing `docker`'s `registry` a selector
+  - `tunnelled`, the registry's pin, and its acquisition -> `image/registry.rs`, the registry whole in `image`
   - `deployment` joins acquisition failures with `fronts`' and `parts`' refusals before it renders, every failure reported together
 - `planner/src/docker/guest.rs`: `NAME` -> `GUEST` in `plan/folder.rs`, which names the guest's folder, and the rest -> `docker/guest.rs`
 - `planner/src/proxy.rs`:
@@ -404,7 +425,7 @@ Parts:
 - `planner/src/tend.rs`:
   - `Observed` -> `SweepObservation`, and `Sweep`, `filters`, `renewing`, `swept`, `ending` -> `docker/sweep.rs`
   - `Held` and `Trim` of copies, jobs, and logs, their part of `trimmed`, `daemon` -> `supervisor/trim.rs`
-  - `Entry`, `Held` and `Trim` of snapshots and roots, `trimmed`'s `ended` -> `image/snapshot.rs`
+  - `Entry`, `Held` and `Trim` of snapshots, `trimmed`'s `ended` -> `image/snapshot.rs`, and those of roots -> `deployment/housekeeping.rs`
   - `MINUTES` -> `HOUSEKEEPING_MINUTES` in `plan/keep.rs`, the period the timer, sweep, and trims read
 - `planner/src/variables.rs`:
   - `Connection`, `Credential`, `Serving`, `needed`, `connected`, `outputs`, `homed` -> `plan/connection.rs`
@@ -435,39 +456,53 @@ Parts:
 
 Command logic moving to `deployment` takes a decoded `Document` and plain host values, and its app file operation returns the paths it wrote for `up`'s report: `emitted` and its `Written` source map stay in `cli`, `deployment` returns typed refusals with their environment, and `cli` attaches each refusal's site.
 
+Names in `deployment`'s root `pub use` list stay apart:
+- Each command's `run` takes its command's verb: `plan`, `apply`, `up`, `exec`, `unlock`, and `sweep` for housekeeping
+- `fixture.rs`' `started` and `released` -> `start_fixture` and `release_fixture`
+- `shares.rs`' dispatch -> `plan_shares` and `apply_shares`
+- `reconciliation/shares` keeps `postgres`, `valkey`, `seaweedfs`, and `traefik` as `pub mod` namespaces, each member's `planned` and `carried` in its own
+
 Parts:
 - `cli/Cargo.toml`, each row joining every crate whose moved code names it:
   - `cli`: `[[bin]] name = "zirbana" path = "main.rs"`, `clap`, `clap-verbosity-flag`, `sysexits`, `tracing-subscriber`, `tempfile`
   - `cli`: `rustix`, `serde`, `serde_json`, `serde_path_to_error`, `nonempty-collections`, `itertools`, `thiserror`, `tokio`, `fs-err`
   - `cli`: `derive_more`, `secrecy`, `jiff`
-  - `deployment`: `cargo_metadata`, `sysinfo`, `oci-spec`, `secrecy`, `futures`, `fs-err`, `http`, `jiff`, `rand`, `serde_jcs`, `serde_json`
-  - `deployment`: `serde_with`, `tokio-util`, `tracing`, `rustix` with `pty` and `termios`, `tempfile`, `tokio`, `thiserror`, `sysexits`
-  - `deployment`: `nonempty-collections`, `itertools`, `derive_more`, `serde`, `serde_path_to_error`, `jsonrpsee-types`, `serde_json` with `raw_value`
-  - `session`: `jsonrpsee-types`, `rustix` with `process`, `sysinfo`, `tokio-util`, `serde_with`, `derive_more`, `futures`, `tokio`
-  - `session`: `fs-err`, `serde`, `serde_json` with `raw_value`, `tracing`, `thiserror`, `sysexits`, `jiff`, `secrecy`
-  - `session`: `nonempty-collections`
+  - `deployment`: `cargo_metadata`, `sysinfo`, `secrecy`, `futures`, `fs-err`, `jiff`, `rand`, `serde_jcs`, `serde_json` with `raw_value`
+  - `deployment`: `tokio-util`, `tracing`, `rustix` with `pty` and `termios`, `tempfile`, `tokio`, `thiserror`, `sysexits`
+  - `deployment`: `nonempty-collections`, `itertools`, `derive_more`, `serde`, `serde_path_to_error`, `jsonrpsee-types`
+  - `deployment` also takes `bytesize` and `shlex` (`report.rs`), `rusty-s3`, `hmac-sha256`, `hex` (`bootstrap.rs`)
+  - `session`: `jsonrpsee-types`, `rustix` with `process`, `sysinfo`, `tokio-util`, `derive_more`, `futures`, `tokio`, `hmac-sha256`, `hex`
+  - `session`: `fs-err`, `serde`, `serde_json` with `raw_value`, `tracing`, `thiserror`, `sysexits`, `secrecy`, `nonempty-collections`
+  - Each row joins a crate only where its moved code names it, which `cargo shear` checks at the gate
 - `cli/src/main.rs`: `error_reporter` and `try_blocks` join `deployment` and `session`, beside `cli`'s own feature line
 - `cli/src/error.rs`:
-  - `Found`, `definitions`, `site`, cli's `Program` and `Operation` arms, cli's `EngineError` arms -> `CliError` in `cli/main.rs`
+  - `Found`, `definitions`, `site`, `Program::{Runtime, Definition}`, `Operation::{Read, Start, Print, Regroup}` -> `CliError` in `cli/main.rs`
+  - `EngineError`'s `Io`, `File`, `Log`, `Definitions`, `Failed`, `Unwritten`, `Unmapped`, `Shaped`, `Refused` -> `CliError`
   - `CliError` wraps `DeploymentError` and `SessionError` by `#[from]`, each crate mapping its own exit codes
   - `Unbucketed`, `Exchange`, `bucket`, `stranger`, the system crates' arms and exit mappings -> `DeploymentError`
+  - `Absent`, `Unplaced`, `Encode`, `Secretless`, `Unshared`, `Formless`, `Undrawn`, `Stranger`, `Unset`, `Line` -> `DeploymentError`
+  - `Fact::Memory`, `Operation::{Count, Lock, Connect, Output, Signal, Terminal, Run}` -> `DeploymentError`
+  - `Placed` (user configuration, `DataErr`) and `Resources` (generator, `Software`) -> `DeploymentError`, their `place` and `write` text kept
   - `Bucket { backend, Unbucketed }` -> `DeploymentError::BucketPrerequisite`, its exit category kept apart from `BucketEndpoint`
   - `Unrooted` of `resources/cargo.rs` and `EngineError::Module` -> `DeploymentError` cases with their app and Cargo target
-  - `Printed` and the `printed` output contexts split by boundary: document output to `cli`, protocol answers to `session`
-  - Report output stays in `cli`, flushing and the closed-pipe exit kept at each boundary
+  - `Printed` and `printed` split by boundary: document output to `cli`, protocol answers to `session`, command lines to `deployment/host.rs`
+  - `deployment` prints its mid-command lines (`plan`, `apply`, `up`) itself, flushing and the closed-pipe exit kept at each boundary
   - `Decode`, `Closed`, `Unserved`, `Unheld` (the session client's failures) -> `DeploymentError`
   - `stored` -> `DeploymentError`'s state failure, and the unlock hint naming `CARGO_BIN_NAME` -> `CliError`'s printing
   - `Fact::Process`, `Operation`'s `Detach`, `Files`, `Listen`, `Accept`, `Relay`, the server arms -> `SessionError`
+  - `Locked`, `System { Process }`, `Unfixed`, `Unexposed`, `Line`, `Program::Runtime` -> `SessionError`
   - `SessionError` wraps `DeploymentError` by `#[from]`
 - `cli/src/host.rs`:
   - `Home`, `Host` as clap arguments, `Scoped`, `Swept`, `normal`, `runtime` -> `cli/main.rs`, building the runtime of each command
   - `serve` and `attach` keep building their own runtime, `serve` answering a failed start on its line and `attach` ending by `shutdown_background`
-  - Plain `Host` record `cli` builds from its arguments, `processors`, `unread`, `printed` -> `deployment/lib.rs`
+  - Plain `Host` record `cli` builds from its arguments, `processors`, `unread`, `printed` -> `deployment/host.rs`
   - `SYSTEM` -> `document/host.rs`, beside `Os`
 - `cli/src/local.rs`, each operation taking home, `PATH`, OS, credential values, daemons, and a bound in place of `Host`:
   - `needed` -> `docker/guest.rs`, and `docker` -> `docker/endpoint.rs`, each returning `DockerError`
+  - `docker`'s re-run under `sg docker` returns the `Command` to run, and `cli` runs it by `exec`, `Operation::Regroup` staying in `CliError`
   - `pulls` -> `image/acquisition.rs`, returning `ImageError`
-  - `install` -> `supervisor/timer.rs`, and `changes` -> `supervisor/lib.rs`, each returning `SupervisorError`
+  - `install` -> `supervisor/timer.rs` returning `SupervisorError`, and `changes` -> `supervisor/control.rs` returning `NEVec<SupervisorError>`
+  - `changes` keeps its refusal hook, a closure its caller passes
   - `steps`, `agent` -> `deployment/plan.rs`, each composing `docker` with `image` or `supervisor`
 - `cli/src/commands/plan.rs`:
   - `Target`'s clap parser, `targeted` -> `cli/main.rs`, and its plain value -> `EnvironmentTarget` in `deployment/plan.rs`
@@ -512,9 +547,11 @@ Parts:
 Parts:
 - `codegen/src/lib.rs`:
   - `IGNORE_FILE`, `IGNORE_TEXT` -> residual `cli/src/resources.rs` at step 3, then `deployment/app_file.rs`, the write policy its readers hold
-  - `Read` -> `PropertyType`, `Valued` -> `PropertyBinding`, and the rest -> `codegen/lib.rs`
+  - `Read` -> `PropertyType`, `Valued` -> `PropertyBinding`, and their helpers -> `codegen/property.rs`, `lib.rs` keeping its error alone
 - `codegen/src/error.rs`: `Fault` -> `FieldFault`, `Unbuilt` -> `BuilderFault`, `Unmade` -> `KindFault`, `Named` -> `NameFault`
 - `codegen/src/error.rs`: `CodegenError` joins `lib.rs`, `ConfigError`'s variants joining it
+- `CodegenError`'s `From<..> for ExitCode` gives `DataErr` to `Text`, `Options`, `Pyproject`, `Unresolved`, `Above`, `Roots`, `Circular`
+- Generator variants `Shape`, `Field`, `Builder`, `Kind`, `Name`, `Format` take `Software`, as `cli/src/error.rs` gives today
 - `codegen/Cargo.toml`: rows `zirbana-catalog` and `zirbana-types` leave for `zirbana-document`
 
 ### [02.12]-[WORKER]
@@ -669,6 +706,7 @@ Parts:
 - `tests/src/docker.rs` (C2 renames it `body.rs`, D09 cuts it by subject):
   - `docker_of_this_computer_answers_at_the_socket_its_system_holds` -> `docker`, `endpoint`
   - `docker_older_than_the_api_the_engine_names_is_known_by_its_refusal` -> `docker`, `endpoint`
+  - `loopback_port_another_container_holds_is_named_by_dockers_refused_start` -> `docker`, `endpoint`, as `allocated` moves there
   - `engines_registry_is_pulled_at_its_pin_and_publishes_on_loopback_alone_over_its_own_volume_with_bounded_logs` -> `image`, `registry`
   - `app_image_is_pulled_through_the_tunnel_at_its_manifest_and_held_under_its_stores_digest` -> `image`, `acquisition`
   - `member_built_here_is_pulled_from_each_registry_at_its_manifest_then_built_and_held_under_its_stores_digest` -> `image`, `acquisition`
@@ -682,7 +720,7 @@ Parts:
   - Its five cases -> `document`, `decode`
   - `decode`, `checked`, `assert_refusals`, `assert_refused_at`, `directory`, `thing` -> `zirbana-testing-engine`, read by five suites
 - `tests/src/files.rs`:
-  - Midstream copy failure case -> `docker`, `download`, interrupting `installed`'s streamed member write, both assertions kept
+  - Midstream copy failure case -> `docker`, `download`: a tar entry over a reader failing midway, given to `installed`, both assertions kept
   - Every other case and helper -> `state`, `file`
 - `tests/src/keep.rs`:
   - `probe_written_for_its_unit_reads_back_as_the_probe_stated` -> `document`, `keep`
@@ -890,11 +928,11 @@ Counts over the 498 files of `crates/`, `tests/`, `live-tests/`, and `xtask/`:
 
 | [INDEX] | [AREA]        | [MOVES] | [STAYS] | [SPLITS] | [DELETED] |
 | :-----: | :------------ | ------: | ------: | -------: | --------: |
-|  [01]   | `crates/`     |      97 |       0 |       41 |        12 |
+|  [01]   | `crates/`     |      95 |       0 |       43 |        12 |
 |  [02]   | `tests/`      |     168 |      70 |       16 |         3 |
 |  [03]   | `live-tests/` |      65 |       0 |       19 |         2 |
 |  [04]   | `xtask/`      |       5 |       0 |        0 |         0 |
-|  [05]   | Total         |     335 |      70 |       76 |        17 |
+|  [05]   | Total         |     333 |      70 |       78 |        17 |
 
 Graph checks:
 - Cycles: [01]'s rows run in topological order, each crate reading rows above it alone
@@ -917,7 +955,7 @@ Places the settled documents leave open or contradict, each with its evidence an
 - `planner/src/folder.rs` reads `docker::guest::NAME` (`folder.rs:6`), a `plan` to `docker` cycle: the guest's name moves to `plan`
 - `planner/src/docker.rs`'s `Wanted` holds `Image` (`docker.rs:85`), whose routes build members through `image`
   - Answer: `docker` takes an `ImageSelector`, `image` owns acquisition, `deployment` runs acquisitions before the containers
-  - Registry's container renders in `docker` from a selector `image/registry.rs` hands it, its pin and acquisition in `image`
+  - Registry sits whole in `image/registry.rs`, its body built through `docker`'s `created`, and the probe's image acquired with it
 - `planner/src/proxy.rs`: `docker::parts` calls `fronted` (`docker.rs:349`), and `docker` reads no `shares`
   - Answer: `Front` in `plan`, `fronts` in `docker` validating aliases and ports, `fronted` in `shares`, `parts` taking its output
   - `shares` precedes `docker` in [07], so residual `cli` composes `fronts`, `fronted`, and `parts` until `deployment` does
@@ -945,8 +983,13 @@ Places the settled documents leave open or contradict, each with its evidence an
 - `MINUTES` is the housekeeping period, so `plan/keep.rs` holds it as `HOUSEKEEPING_MINUTES`
 - `held` and `codec` of `session.rs`: `up` holds a label through them, so `deployment` owns them and `session` reads them
 - `session.rs` removes a run label's objects through `docker` (`session.rs:34-39`), and ARCHITECTURE gives run-label reaping to `session`
-  - Answer: `session` reads `docker`, an acyclic edge joined to ARCHITECTURE [07.3], with no wrapper in `deployment`
+  - Answer: `session` reads `docker`, an acyclic edge joined to ARCHITECTURE [07.3]
+  - Handle in `deployment` wrapping `local` and `removed` would forward calls unchanged, which CLAUDE.md refuses
 - `cli/src/commands/probe.rs` calls `supervisor`'s `answered` alone: `cli` calls it, an acyclic edge joined to ARCHITECTURE [07.3]
+  - Function in `deployment` calling `answered` alone would forward a call unchanged, which CLAUDE.md refuses
+- `russh` stays in `ssh`: `exec_stdio` and `direct` hand streams and `SshError`, so `docker` and `supervisor` name no `russh` type
+- Roots record where app files sit: `app_file.rs` writes them and `fixture.rs` reads them, so their trim joins `deployment`, not `image`
+- `ConfigError` joins `CodegenError` with its `DataErr` exit kept per variant, the one enum holding both exit categories
 - Command logic calls `emitted` (`apply.rs:70`, `plan.rs:131`): `emit` stays in `cli`, which hands `deployment` the decoded `Document`
 - `StoreError::Bucket` and `EngineError::Bucket` differ in payload and exit: `BucketEndpoint` and `BucketPrerequisite` keep both
 - `ClosureError` joins `ImageError`, so a test enum holding both takes one `#[from]` of `ImageError`
