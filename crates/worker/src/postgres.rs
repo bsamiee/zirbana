@@ -9,12 +9,14 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sqlx::migrate::Migrator;
-use sqlx::postgres::{PgArguments, PgPoolOptions};
+use sqlx::postgres::{PgArguments, PgDatabaseError, PgPoolOptions};
 use sqlx::query::QueryScalar;
 use sqlx::types::Json;
 use sqlx::{FromRow, PgConnection, PgExecutor, PgPool};
 use tokio::runtime::{Handle, Id};
-use tokio::sync::{Mutex, OnceCell, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::mpsc::error::SendError;
+use tokio::sync::oneshot::error::RecvError;
+use tokio::sync::{AcquireError, Mutex, OnceCell, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::time::Instant;
 
 use crate::decisions::{Cause, Channel, LEASE, Next, Settlement, Status};
@@ -159,7 +161,7 @@ impl Database {
                 let read = sqlx::query_scalar::<_, Option<i64>>("SELECT zirbana.version()").fetch_one(connection).await;
                 let installed = match read {
                     Ok(installed) => installed,
-                    Err(sqlx::Error::Database(answer)) if answer.code().is_some_and(|code| matches!(&*code, "42883" | "3F000")) => None,
+                    Err(sqlx::Error::Database(answer)) if answer.try_downcast_ref::<PgDatabaseError>().is_some_and(|answered| matches!(answered.code(), "42883" | "3F000")) => None,
                     Err(failure) => return Err(failure),
                 };
                 let refusal = installed.filter(|held| (MINIMUM..=version()).contains(held)).map_or(Some(WorkerError::Version { installed }), |_| None);
@@ -334,15 +336,15 @@ impl Sender {
             Gathering { asks, admission: Arc::new(Semaphore::new(usize::try_from(budget).unwrap_or(usize::MAX))), budget, task }
         });
         let permits = u32::try_from(send.cost(name)).map_or(gathering.budget, |cost| cost.min(gathering.budget));
-        let admitted = Arc::clone(&gathering.admission).acquire_many_owned(permits).await;
-        let (reply, answer) = oneshot::channel();
-        match admitted {
-            Ok(permit) => drop(gathering.asks.send((name.to_owned(), send, reply, permit))),
-            Err(_closed) => {}
-        }
-        match answer.await {
+        let asked = async {
+            let permit = Arc::clone(&gathering.admission).acquire_many_owned(permits).await.map_err(|AcquireError { .. }| WorkerError::Ended { source: None })?;
+            let (reply, answer) = oneshot::channel();
+            gathering.asks.send((name.to_owned(), send, reply, permit)).map_err(|SendError(_unasked)| WorkerError::Ended { source: None })?;
+            answer.await.map_err(|RecvError { .. }| WorkerError::Ended { source: None })
+        };
+        match asked.await {
             Ok(answered) => answered.map_err(|failure| database.refusal(failure)),
-            Err(_ended) => gathering.task.ended(Err(WorkerError::Ended { source: None })).await,
+            Err(unanswered) => gathering.task.ended(Err(unanswered)).await,
         }
     }
 }

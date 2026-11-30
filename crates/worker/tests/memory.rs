@@ -192,9 +192,11 @@ async fn shutdown_answers_once_each_call_of_its_handlers_has_answered() -> Resul
 
 #[tokio::test(start_paused = true)]
 async fn schedule_over_a_memory_queue_enqueues_its_newest_slot_at_its_open() -> Result<(), Failed> {
-    let opened = Worker::open(decoded(r#"{"source":{"schedule":{"cron":"* * * * *","into":{"store":"memory"}}}}"#)?)?;
-    let Opened::Memory(worker, _queue) = opened else { return Err(Failed::Setup { reason: "a memory schedule opened another store" }) };
-    let slot = decoded::<Timestamp>(work(&worker).await?.payload.get())?;
+    let slot = match Worker::open(decoded(r#"{"source":{"schedule":{"cron":"* * * * *","into":{"store":"memory"}}}}"#)?)? {
+        Opened::Memory(worker, _queue) => decoded::<Timestamp>(work(&worker).await?.payload.get())?,
+        #[cfg(feature = "postgres")]
+        Opened::Postgres(_) => return Err(Failed::Setup { reason: "a memory schedule opened another store" }),
+    };
     let since = Timestamp::now().duration_since(slot);
     assert_eq!((since.is_negative(), since < SignedDuration::from_mins(1)), (false, true), "the newest minute at or before now, {since:#} before it");
     Ok(())

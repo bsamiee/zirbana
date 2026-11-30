@@ -4,9 +4,10 @@ use core::time::Duration;
 use core::{iter, mem};
 use std::collections::{BTreeMap, VecDeque};
 
+use croner::CronError;
 use croner::parser::{CronParser, Seconds, Year};
-use jiff::Timestamp;
 use jiff::tz::TimeZone;
+use jiff::{Timestamp, ZonedDateTime};
 use md5::{Digest as _, Md5};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
@@ -71,12 +72,27 @@ impl FromStr for Cron {
 
 impl Cron {
     #[must_use]
-    pub fn newest(&self, at: Timestamp) -> Option<Timestamp> { self.schedule.find_previous_occurrence(&at.to_zoned_datetime(TimeZone::UTC), true).ok().map(|slot| slot.timestamp()) }
+    pub fn newest(&self, at: Timestamp) -> Option<Timestamp> { self.slot(croner::Cron::find_previous_occurrence, at, true) }
 
     #[must_use]
-    pub fn following(&self, at: Timestamp) -> Option<Timestamp> { self.schedule.find_next_occurrence(&at.to_zoned_datetime(TimeZone::UTC), false).ok().map(|slot| slot.timestamp()) }
+    pub fn following(&self, at: Timestamp) -> Option<Timestamp> { self.slot(croner::Cron::find_next_occurrence, at, false) }
 
     pub(crate) fn expression(&self) -> &str { &self.expression }
+
+    fn slot(&self, search: fn(&croner::Cron, &ZonedDateTime, bool) -> Result<ZonedDateTime, CronError>, at: Timestamp, inclusive: bool) -> Option<Timestamp> {
+        match search(&self.schedule, &at.to_zoned_datetime(TimeZone::UTC), inclusive) {
+            Ok(slot) => Some(slot.timestamp()),
+            Err(
+                CronError::TimeSearchLimitExceeded
+                | CronError::InvalidDate
+                | CronError::InvalidTime
+                | CronError::EmptyPattern
+                | CronError::InvalidPattern(_)
+                | CronError::IllegalCharacters(_)
+                | CronError::ComponentError(_),
+            ) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
