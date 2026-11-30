@@ -54,7 +54,7 @@ Decisions are one machine with no I/O, clock, or runtime, as Restate's shared co
 - `experimental-async` awaited the core's channel with no second runtime, and PyO3's guide marks it in active development
 - .NET's binding reaches the core through the C interface of crate `worker-c`, on the runtime the core builds
 - Bindings suspend and cancel a handler through their language's structured cancellation: an aborted signal, a cancelled task, a cancelled token
-- Cancelled handlers unwind and release what they hold, and none is left pending
+- Cancellation is cooperative: a cancelled delivery refuses its later context calls and completion at once, and its slot returns when its handler ends
 
 C interface of `worker-c`:
 - Each message passes as UTF-8 by pointer and length, and each answer through a callback with the caller's pointer, over an opaque handle
@@ -71,7 +71,7 @@ Native packages:
 - `rust-toolchain.toml` and `deny.toml` name `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` beside their other targets
 - Worker wheels are one per platform, built at `abi3t-py315` and tagged `cp315-abi3.abi3t`
 - One `abi3t` wheel loads under CPython 3.15 and its free-threaded build, where uv refuses an `abi3` wheel on the free-threaded one
-- Core does its own I/O, one pool per process and gathered sends, which a WASM core as Restate ships could not, so each platform takes a native module
+- Core does its own I/O, one pool per process and gathered sends, which Restate's WASM core could not, so each platform takes a native module
 
 ## [03]-[MESSAGES]
 
@@ -86,16 +86,19 @@ Each message between the core and a binding is one JSON value, tagged as serde t
 |  [01]   | Open      | `source`, `timeout` as stated text, `retry` as `{ attempts, cap }`, `version` of the handler's code                |
 |  [02]   | Poll      | `{ "slots": <count> }`, the handler slots its binding holds free                                                   |
 |  [03]   | Work      | `{ "work": <envelope> }`, answered only to a poll holding a free slot                                              |
-|  [04]   | Cancel    | `{ "cancel": { id, delivery, attempt, reason } }`, `reason` being `timeout`, `shutdown`, or `lost`                 |
+|  [04]   | Cancel    | `{ "cancel": { id, delivery, attempt, reason } }`, `reason` being `timeout`, `shutdown`, `lost`, or `cancelled`    |
 |  [05]   | Shutdown  | `"shutdown"`, the last answer a poll returns                                                                       |
 |  [06]   | Complete  | `{ id, delivery, outcome }`, `outcome` being `"completed"`, `{ "retry": { delay? } }`, `"failed"`, or `"diverged"` |
-|  [07]   | Send      | `payload`, `key`, `delay`, and `headers` as text by name                                                           |
+|  [07]   | Send      | `payload`, `key`, `delay`, `partition`, `priority`, and `headers` as text by name                                  |
 |  [08]   | Stop      | `{ "grace": <text> }`, asking for shutdown                                                                         |
 |  [09]   | Step      | `{ "step": { id, delivery, name, result? } }`                                                                      |
 |  [10]   | Sleep     | `{ "sleep": { id, delivery, duration } }`                                                                          |
 |  [11]   | Wait      | `{ "wait": { id, delivery, name, timeout } }`                                                                      |
 |  [12]   | Emit      | `{ "emit": { queue, name, payload } }`                                                                             |
 |  [13]   | Key       | `{ "key": { id, name } }`                                                                                          |
+|  [14]   | Patched   | `{ "patched": { id, delivery, name } }`, answered `true` or `false`                                                |
+|  [15]   | Spawn     | `{ "spawn": { id, delivery, name, queue, payload } }`, answered with the child's id                                |
+|  [16]   | Join      | `{ "join": { id, delivery, children, timeout } }`, answered with each child's outcome                              |
 
 Opening:
 - `source` is one key naming its kind: `{ "queue": <link> }`, `{ "stream": <link> }`, or `{ "schedule": { "cron", "into": <link> } }`
@@ -106,7 +109,7 @@ Opening:
 - Absent `retry` fields take 5 attempts and a `cap` of 5 minutes, an absent `from` takes `start`, an absent `retention` 7 days, and an absent `grace` 8 seconds
 - `retry` refuses `dead` and `backoff`, and a bare worker is valid
 - `attempts` of `retry` runs from 1 to 2,147,483,646
-- `version` names the code a durable run binds to, and a run journaled under one version and leased under another fails as `diverged`
+- `version` names the handler's code, recorded beside each journal entry it writes, and a run replays under the code of the worker leasing it
 - `Worker::open` takes the decoded opening by value, each store the fields of its own link, and `shutdown` takes a decoded message in place of a duration
 
 Times:
@@ -128,7 +131,7 @@ Each opened worker takes one task of the core, which renews each running lease, 
 - Each binding keeps one poll open at all times, stating the handler slots it holds free
 - Cores answer a cancel or a shutdown to any poll, one at zero slots among them, and work only to one holding a free slot
 - Polls reserve capacity before leasing: a lease asks for the free slots less the deliveries already buffered
-- Slots return when their handler settles
+- Slots return when their handler ends
 - Leased work no poll took stays buffered under its renewed lease, and shutdown releases it at once
 - Dropped polls close their receiver, then take any answer already sent, so no work is lost between an answer and a drop
 - Stream workers hold one delivery at a time, since one holder hands entries in order
@@ -151,15 +154,15 @@ Each task holds one store call in flight and picks the next in a fixed order:
 3. Newest occurrence of the schedule not yet fired
 4. Lease for the free slots
 
-- Batches return `applied`, `busy`, or `lost` per lease: `busy` renews again after one second and settles again at once, and `lost` loses the lease
-- Every batched statement bounds its lock wait, so one call ends within its bound and the next renewal is never queued behind a held lock
+- Batches return `applied`, `busy`, or `lost` per lease: `busy` renews and finishes that lease again after one second while other calls go on, and `lost` loses the lease
+- Every batched statement sets `lock_timeout` to 1 second and `statement_timeout` to 5 seconds, so a renewal begun half a lease before its deadline ends before it
 - After a read that returned work the task reads again at once, and after one that returned none it waits one second
 - No worker listens, since `LISTEN` adds a trigger per queue and a held connection per worker
 
 Connections:
 - Each tokio runtime of a process holds one pool of at most four connections per store URL, shared by every worker and `Sender` on that URL
-- Sends on one URL share one gathering task, which its first send starts, admitting sends by their whole cost up to `work_mem`
-- Each new connection of a pool reads the highest applied migration and refuses a database outside the core's versions by `Version`
+- Sends on one URL share one gathering task, which its first send starts, accepting sends by their whole cost up to `work_mem`
+- Each new connection of a pool reads `zirbana.version()` and `zirbana.cores()`, and refuses a database outside the core's range by `Version`
 - Every call is one short statement and a poll holds no connection, where a connection per piece of work multiplies against `max_connections`
 - Cores open each pool from the URL a binding sends, over TLS through sqlx's `tls-rustls-aws-lc-rs` where the URL's `sslmode` asks
 - Rust apps build aws-lc-sys's C, which needs a C compiler and no CMake on a stable toolchain
@@ -212,7 +215,8 @@ Outcomes of a handler:
 - `cron` and `into` are a schedule source's fields, and `into` takes a queue, `queue(link)` or `memory()`, never a stream or a schedule
 - Schedule workers lease `into` as a queue worker does
 - Schedules enqueue only their newest occurrence at or before now, with no catch-up of missed occurrences
-- Occurrences are keyed by the schedule's expression and their UTC instant
+- Occurrences are keyed by their `into` queue, which belongs to its schedule alone, and their UTC instant
+- Changed expressions key the same queue, so an occurrence already enqueued never enqueues again
 - Occurrences are found on wall time sampled at each tick, and waits between them on monotonic time
 - Stores deduplicate each occurrence by its row in the queue's home
 - Schedules over a `memory()` queue fire inside one process alone
@@ -222,7 +226,7 @@ Croner 5.0.1 with those settings accepted the six nicknames and `0,,5 * * * *`, 
 ## [07]-[DURABLE_STEPS]
 
 Steps, sleeps, and waits of a handler belong to its job, and each reaches the core as one message:
-- Each operation's identity is recorded at its first call, waits included, as a `pending` or `completed` row of `zirbana.op` by ordinal, kind, and name
+- Each journal entry (a step, a sleep, a wait) is recorded at its first call as a `pending` or `completed` row of `zirbana.op` by ordinal, kind, and name
 - `zirbana.step` keeps a step's first result inside the transaction app code opens, and returns it to every replay
 - Step messages without `result` answer the recorded result, and ones with `result` record it and answer the first
 - `ctx.sleep(d)` records its deadline at its first call, and answers whether it passed
@@ -237,8 +241,8 @@ Steps, sleeps, and waits of a handler belong to its job, and each reaches the co
 Replays:
 - Replays meeting a step name other than their next recorded one raise `ZW004`, and the core records that run dead as `diverged`
 - Renamed payment steps raise `ZW004`, where replaying one would make a second payment
-- Runs bind to the code version of their first recorded operation, and a lease under another version meeting a recorded one raises `ZW004`
-- Completion consumes the whole journal: a run completing before it replayed every recorded operation raises `ZW004`, or settles as `diverged`
+- Replays compare name and kind at each ordinal alone, so a release that keeps a run's recorded entries replays it, and one that changes them raises `ZW004`
+- Completion consumes the whole journal: a run completing before it replayed every recorded entry raises `ZW004`, or ends `diverged`
 - New steps after the recorded ones run, which is Temporal's non-determinism rule in this form's terms
 
 Sleeps that did not pass, and waits answering none, release the lease. Bindings end such a handler through their language's structured cancellation and send no completion, and the run resumes at its deadline or its event.
@@ -246,7 +250,7 @@ Sleeps that did not pass, and waits answering none, release the lease. Bindings 
 ## [08]-[MEMORY_STORE]
 
 `memory()` is the test mode and the form for a program with no backend, as Apalis, Oban, and River each offer one for tests:
-- `memory()` holds the same deliveries, deadlines, and fences as the work schema, and operations, suspensions, waits, and events, with no durability
+- `memory()` holds the same deliveries, deadlines, and fences as the work schema, and journal entries, suspensions, waits, and events, with no durability
 - `complete` names its work by id and delivery in every store, and in `memory()` a lapsed delivery's completion leaves the work waiting
 - Cores' tasks own their memory queue, and a send is an ask on that task's channel
 - Idle `memory()` workers wake on their send and at the instant their next work grows visible
@@ -254,26 +258,101 @@ Sleeps that did not pass, and waits answering none, release the lease. Bindings 
 
 One case list, written apart from either store as duroxide's `provider_validation` is, runs over `memory()` and PostgreSQL alike, and PostgreSQL alone adds the cases of transactions, recovery, and migration:
 - Handlers holding their row in an open `zirbana.step` longer than a lease let 50 other leases renew, and their own reads `busy`
-- One lapsed delivery among 50 completions settles 49 and loses one
-- Changed step order between runs fails the run naming the first operation that differs
+- One lapsed delivery among 50 completions applies 49 and loses one
+- Changed step order between runs fails the run naming the first entry that differs
 - Workers of one version run while the next version's migration applies, and a worker below the minimum refuses
 - Repeated suspension, cancellation, and shutdown through each binding release every resource
 
-## [09]-[PEER_FORMS]
+## [09]-[CAPABILITIES]
 
-Forms the worker takes from peers that hold what its first form lacks:
+Capabilities the worker takes from peers, each attached where the core holds its fact: partitions and priority at the lease, patches and child runs at the journal, slots at the poll, upkeep at the lift:
 
-| [INDEX] | [CAPABILITY]                       | [PEER_FORM]                                                                    |
-| :-----: | :--------------------------------- | :----------------------------------------------------------------------------- |
-|  [01]   | Concurrency and rate limits by key | Hatchet's and Inngest's limits by key, DBOS's partition and rate limits        |
-|  [02]   | Priority and fairness              | River's and Oban's priority column read by the lease, Temporal's fairness keys |
-|  [03]   | Pause, cancel, redrive             | Temporal's pause, Restate's pause after retries, DBOS's fork from a step       |
-|  [04]   | Code versions across a deploy      | DBOS's dequeue by `app_version` and `patch`, Temporal's `patched`              |
-|  [05]   | Adaptive slots                     | Temporal's resource-based slot tuner and poll buffer                           |
-|  [06]   | Durable fan-out and fan-in         | Combinators of duroxide, Temporal's child runs                                 |
-|  [07]   | Index bloat and held horizons      | River's and Oban's scheduled `REINDEX CONCURRENTLY`, pg-boss's `xmin` event    |
-|  [08]   | Replay testing                     | Temporal's replay harness over recorded histories                              |
+| [INDEX] | [CAPABILITY]                 | [PEER]                                                 |
+| :-----: | :--------------------------- | :----------------------------------------------------- |
+|  [01]   | Partitions                   | Hatchet's concurrency and rate keys, DBOS's partitions |
+|  [02]   | Priority and fairness        | River's priority column, Temporal's fairness keys      |
+|  [03]   | Pause, cancel, redrive, fork | Temporal's pause and cancel, DBOS's fork from a step   |
+|  [04]   | Patches across a release     | Temporal's `patched`                                   |
+|  [05]   | Adaptive slots               | Temporal's resource-based slot supplier                |
+|  [06]   | Child runs                   | Temporal's child workflows, duroxide's join            |
+|  [07]   | Reindex and horizon          | River's and Oban's reindexers                          |
+|  [08]   | Replay tests                 | Temporal's replayer over recorded histories            |
 
-- Each form attaches where the core holds its fact: keys and priority at the lease, versions at the journal, slots at the poll, horizons at the lift
+```typescript
+await send(orders, order, { partition: order.tenant, priority: 1 });
+const ship = worker('ship', { source: orders, handle: pack, concurrency: 8, partition: { concurrency: 2, rate: { requests: 10, per: '1s' } } });
+```
+
 - Ahead of every peer read: delivery-token fencing on every call, first emissions kept for later waiters, one-statement occurrences
 - Also ahead: a stream log bounded by derived bytes, and receipts reopened after a restore
+
+### [09.1]-[PARTITIONS]
+
+- `partition` of a send is text naming whose work it is (a tenant, a customer), and a send stating none joins its queue's unnamed partition
+- `partition` of a worker states `concurrency`, the running jobs of one partition across every replica, and `rate` as `{ requests, per }`
+- `zirbana.lease` skips a partition holding its count of live deliveries, so the cap holds across replicas with no coordinator
+- Rates are GCRA over one `zirbana.limit` row per queue and partition, its arrival time raised in the lease's own statement
+- Leases take the earliest visible job of each partition in turn, so one tenant's backlog delays no other tenant's next job
+- Workers stating no `partition` still lease partitions in turn, with no cap but `concurrency`
+- `partition` of a stream worker or a stream send is refused by name, since a stream hands entries in order
+
+### [09.2]-[PRIORITY]
+
+- `priority` of a send is 1 to 4, 1 leased first and 1 where unstated, River's range, so bulk work states a lower priority
+- Leases order by priority, then by turn among partitions, then by visible time
+- Priority orders waiting work alone, and no running job is cancelled for a higher one
+- Lower priorities wait while a higher one holds visible work, as River's do, and a derived rule fires on the age of a queue's oldest visible job
+
+### [09.3]-[CONTROL]
+
+Calls of the worker library and the work schema, each naming a queue by its link and run by the queue's runtime role:
+
+| [INDEX] | [CALL]                        | [EFFECT]                                                                      |
+| :-----: | :---------------------------- | :---------------------------------------------------------------------------- |
+|  [01]   | `pause(queue, { partition })` | Lease takes nothing of it while sends keep committing, until `resume`         |
+|  [02]   | `cancel(queue, id)`           | Waiting job goes dead with cause `cancelled`, a leased one loses its delivery |
+|  [03]   | `redrive(queue, ids)`         | Dead jobs wait again, attempts reset, header `dead` removed, journal kept     |
+|  [04]   | `fork(queue, id, ordinal)`    | New job of the same message, its journal holding the entries before `ordinal` |
+
+- `partition` of `pause` and `resume` defaults to every partition of the queue, as each field of a call defaults
+- Each call is one SQL function (`zirbana.pause`, `zirbana.resume`, `zirbana.cancel`, `zirbana.redrive`, `zirbana.fork`)
+- Cancelled leases answer `lost` at their next renewal, and the handler takes reason `cancelled`
+- Redriven runs replay their recorded entries, and a forked run replays those before `ordinal`, so a fix resumes a run from a step
+- Restate's pause after retries takes no form: work past its attempts goes dead, and `redrive` returns it
+
+### [09.4]-[PATCHES]
+
+- `ctx.patched(name)` records a `patch` entry at its ordinal on a run's first pass and answers `true`
+- Replays answer `false` where the journal holds another entry at that ordinal, so a run recorded before a release keeps its old path
+- Handlers branch on it to change a run's steps, and a patch leaves the code once no unfinished run's journal predates it
+- Each entry records its worker's `version`, so `history` shows which release wrote each step
+- DBOS's dequeue by version is refused: it keeps a replaced release's processes running until their runs end, and no worker's source reaches a deploy
+
+### [09.5]-[SLOTS]
+
+- `concurrency` is a worker's ceiling, and its core grants a further slot only while its process holds under 80 percent of its memory and 90 percent of its CPU
+- Those targets are Temporal's resource-based supplier defaults, which leave headroom for a handler already running to grow
+- Limits are the cgroup's `memory.max` and `cpu.max` on Linux, else the computer's memory and processors
+- Readings sample each second, and a worker always holds one slot, so a full process still finishes work
+
+### [09.6]-[CHILD_RUNS]
+
+- `ctx.spawn(name, queue, payload)` sends a child job under its entry's derived id, recorded as a `spawn` entry, so a replay spawns nothing twice
+- Child jobs hold header `parent`, naming their parent's queue and id
+- Each child's finish, `done` or `dead`, emits `child:<id>` with its outcome to the parent's queue, through the outbox where homes differ
+- `ctx.join(children, { timeout })` waits on each child's emission and answers every outcome, a dead child's among them
+- Joins suspend their run as a wait does, and a fan-in resumes once every child ends or its timeout passes
+
+### [09.7]-[UPKEEP]
+
+- Upkeep, run where retention runs, takes `REINDEX INDEX CONCURRENTLY` over the indexes of `zirbana.job` and `zirbana.log` once a day, at the environment's window hour where one exists
+- Churning queues leave their indexes many times their live rows, which River and Oban reindex daily for the same cause
+- Reindexes hold no lock a writer waits on, and an index a crash left invalid is dropped and built again at the next pass
+- Each lift reads the oldest `backend_xmin` of its database and of its replication slots, exported as gauge `zirbana.horizon.age`
+- Derived rules fire past one hour, since a held horizon stops vacuum and every floor of the database
+
+### [09.8]-[REPLAY_TESTS]
+
+- `history(queue, id)` reads a run's journal from its home as JSON, and a project keeps histories beside its tests as test data
+- `replay(worker, histories)` runs the worker's handler over each history in a `memory()` store
+- Replays fail naming the run and its first entry that differs, so a change breaking recorded runs fails its tests before its release

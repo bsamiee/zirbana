@@ -12,7 +12,7 @@
 |  [02]   | `restart`  | `'never'`, `'on-failure'`, `'always'`                             | Per kept thing                                         |
 |  [03]   | `attempts` | Count, or `'unlimited'`                                           | `'unlimited'`                                          |
 |  [04]   | `ready`    | `{ http }`, `{ tcp }`, or `{ exec }` with `within`, or `'notify'` | Ready once started; `within` 60 seconds                |
-|  [05]   | `stop`     | `{ signal, within }`                                              | Supervisor's signal, `TERM` or the image's; 10 seconds |
+|  [05]   | `stop`     | `{ signal, drain, within }`                                       | Supervisor's signal, `TERM` or the image's; 10 seconds |
 
 Defaults per kept thing:
 
@@ -28,6 +28,7 @@ Defaults per kept thing:
 |  [08]   | Ephemeral container          | Manual                                          | Never      | Lifetime                          |
 
 - `stop.within` reaches Docker, launchd, and systemd in whole seconds rounded up, a day counting 24 hours, since each counts seconds
+- `stop.drain` is the wait between every proxy dropping a routed instance and its `signal`, derived from its routes where unstated, as the release's drain states
 - `apply` creates a `'manual'` container, an ephemeral one among them, and leaves it stopped
 - `apply` writes a `'manual'` daemon's files without loading them, its property list on a Mac in the engine's `daemons` folder
 - `'manual'` daemon whose job a person started is reloaded under its new bytes from that folder, with no `enable`
@@ -44,25 +45,27 @@ Defaults per kept thing:
 
 What each field becomes under each supervisor on a host:
 
-| [INDEX] | [FIELD]    | [SUPERVISOR] | [WRITTEN_AS]                                                                                         |
-| :-----: | :--------- | :----------- | :--------------------------------------------------------------------------------------------------- |
-|  [01]   | `start`    | `launchd`    | Domain and folder for boot against login, `RunAtLoad` always; `'manual'` keeps its list in `daemons` |
-|  [02]   | `start`    | `systemd`    | `reenable` under `WantedBy=`, and no `[Install]` section for `'manual'`, which stays unlinked        |
-|  [03]   | `start`    | Docker       | `'boot'` with `'always'` is `unless-stopped`, `'manual'` with `'never'` is `no`, a container stopped |
-|  [04]   | `restart`  | `launchd`    | `KeepAlive` absent, `{ SuccessfulExit: false }`, or `true`                                           |
-|  [05]   | `restart`  | `systemd`    | `Restart=` with `RestartSec=100ms`, `RestartSteps=10`, and `RestartMaxDelaySec=1min`                 |
-|  [06]   | `restart`  | Docker       | Its restart policy, with `start` in one setting                                                      |
-|  [07]   | `attempts` | `launchd`    | None, its 10 second `ThrottleInterval` alone                                                         |
-|  [08]   | `attempts` | `systemd`    | `StartLimitIntervalSec=0`, or `StartLimitBurst=` with `StartLimitIntervalSec=infinity` for a count   |
-|  [09]   | `ready`    | `launchd`    | Probed by the engine                                                                                 |
-|  [10]   | `ready`    | `systemd`    | `Type=notify` with `TimeoutStartSec=60` for `'notify'`, else `Type=exec`, probed by the engine       |
-|  [11]   | `ready`    | Docker       | `{ exec }` a health check, `{ http }` and `{ tcp }` probed by a helper container                     |
-|  [12]   | `stop`     | `launchd`    | `ExitTimeOut`, `TERM` then `KILL` alone                                                              |
-|  [13]   | `stop`     | `systemd`    | `KillSignal=` and `TimeoutStopSec=`                                                                  |
-|  [14]   | `stop`     | Docker       | `StopSignal` and `StopTimeout`                                                                       |
+| [INDEX] | [FIELD]    | [SUPERVISOR] | [WRITTEN_AS]                                                                                          |
+| :-----: | :--------- | :----------- | :---------------------------------------------------------------------------------------------------- |
+|  [01]   | `start`    | `launchd`    | Domain and folder for boot against login, `RunAtLoad` always; `'manual'` keeps its list in `daemons`  |
+|  [02]   | `start`    | `systemd`    | `reenable` under `WantedBy=`, and no `[Install]` section for `'manual'`, which stays unlinked         |
+|  [03]   | `start`    | Docker       | `'boot'` with `'always'` is `unless-stopped`, `'manual'` with `'never'` is `no`, any other a unit     |
+|  [04]   | `restart`  | `launchd`    | `KeepAlive` absent, `{ SuccessfulExit: false }`, or `true`                                            |
+|  [05]   | `restart`  | `systemd`    | `Restart=` with `RestartSec=100ms`, `RestartSteps=10`, and `RestartMaxDelaySec=1min`                  |
+|  [06]   | `restart`  | Docker       | Its restart policy, with `start` in one setting, or its unit's `Restart=`                             |
+|  [07]   | `attempts` | `launchd`    | Counted by the engine's `supervise`, which exits 0 past the count                                     |
+|  [08]   | `attempts` | `systemd`    | `StartLimitIntervalSec=0`, or a count and one as `StartLimitBurst=`, `StartLimitIntervalSec=infinity` |
+|  [09]   | `attempts` | Docker       | Its unit's `StartLimitBurst=`, as under `systemd`                                                     |
+|  [10]   | `ready`    | `launchd`    | Probed by the engine, `'notify'` read by `supervise` from sd_notify's socket                          |
+|  [11]   | `ready`    | `systemd`    | `Type=notify` with `TimeoutStartSec=60` for `'notify'`, else `Type=exec`, probed by the engine        |
+|  [12]   | `ready`    | Docker       | `{ exec }` a health check, `{ http }` and `{ tcp }` probed by a helper container                      |
+|  [13]   | `stop`     | `launchd`    | `ExitTimeOut`, and the stated signal `supervise` sends at launchd's `TERM`                            |
+|  [14]   | `stop`     | `systemd`    | `KillSignal=` and `TimeoutStopSec=`                                                                   |
+|  [15]   | `stop`     | Docker       | `StopSignal` and `StopTimeout`                                                                        |
 
 - `launchd`'s `KeepAlive` implies `RunAtLoad`, so a `'manual'` list sits outside the folders launchd loads, and a start is `bootstrap` of its path
 - `systemd`'s own start limit is 5 starts in 10 seconds, so `'unlimited'` writes `StartLimitIntervalSec=0`, and a count includes manual starts
+- `attempts` counts restarts after a start, as Docker's `MaximumRetryCount` and a Job's `backoffLimit` do, so `StartLimitBurst=` adds the start itself
 - Docker has one setting for start and restart: at its daemon's start it starts again each container its policy restarts and a start ran before
 - Docker 29.10.1 starts an `unless-stopped` container again at its daemon's start, and leaves a `no` container stopped
 - It starts an `on-failure` container again where its daemon's shutdown ended it with a code other than 0, a stop past `StopTimeout` among them
@@ -70,20 +73,32 @@ What each field becomes under each supervisor on a host:
 - Container created and never started stays created under every policy
 - `on-failure` so honors neither `start`: a program that exits 0 on `TERM` misses the boot, and one a stop kills returns after a manual start
 
+Container whose `keep` no Docker policy states, `'on-failure'`, an `attempts` count, `'boot'` with `'never'`, or `'manual'` with a restart, is held by its host's systemd, as Docker's guide hands start and restart to a process manager and Podman's `generate systemd` writes a unit per container:
+- Its restart policy is `no`, so its daemon starts nothing of it, and its unit is `container-<container name>.service`, Podman's form
+- Unit sits in `/etc/systemd/system` of its machine, of a Linux computer, or of the Mac's guest, whose systemd the engine owns
+- `ExecStart=` runs `docker start --attach <container>`, which forwards each signal and exits with the container's code
+- `ExecStop=` runs `docker stop <container>`, which sends its `StopSignal` and kills it past its `StopTimeout`
+- `TimeoutStopSec=` is that `StopTimeout` and the 120 seconds of Docker's stop call, and `StandardOutput=null`, since the log driver keeps its output
+- `Requires=`, `After=`, and `PartOf=docker.service` start it after Docker and stop and restart it with Docker
+- `start`, `restart`, and `attempts` are written as a system daemon's: `WantedBy=multi-user.target` for `'boot'`, no `[Install]` for `'manual'`
+- `docker` is found along the unit's `PATH` as a daemon's unqualified program is, and a host holding none refuses the container at planning
+- Unit is a `supervisor` resource named by its container, compared by bytes as a daemon's files, after the container's `Create` and before its `Delete`
+- `apply` starts it by `systemctl start` where `start` is `'boot'`, and gates the container as any other, and restarts the unit makes take no gate
+- In the Mac's guest the engine writes it through `limactl shell`, as root by the guest user's passwordless `sudo`
+- On a Linux computer it is written as a system daemon's files are, through `sudo`
+- Under `'cluster'` the same values are a Job or a Pod, so every `keep` value of a container holds under both values of `scheduling`
+
 ## [03]-[REFUSALS]
 
 Values a supervisor cannot honor are refused at planning as `Unhonored`, naming its thing, its field, and that supervisor:
 
-| [INDEX] | [FIELD]    | [REFUSED]                                                                                                     |
-| :-----: | :--------- | :------------------------------------------------------------------------------------------------------------ |
-|  [01]   | `start`    | `'boot'` under user scope, `'login'` under system scope, `'login'` on a container                             |
-|  [02]   | `start`    | `'boot'` on a container whose `restart` is not `'always'`, `'manual'` on one whose `restart` is not `'never'` |
-|  [03]   | `restart`  | `'on-failure'` on a container, and anything but `'never'` on an ephemeral one                                 |
-|  [04]   | `attempts` | Count on a Mac, and a count on a container                                                                    |
-|  [05]   | `ready`    | `'notify'` off systemd                                                                                        |
-|  [06]   | `ready`    | `{ http }` naming no port on a row that states none, a daemon among them                                      |
-|  [07]   | `within`   | `{ exec }` `within` on a container under 1 ms or past 2^53 − 1 nanoseconds                                    |
-|  [08]   | `signal`   | Signal other than `TERM` on a Mac                                                                             |
+| [INDEX] | [FIELD]   | [REFUSED]                                                                         |
+| :-----: | :-------- | :-------------------------------------------------------------------------------- |
+|  [01]   | `start`   | `'boot'` under user scope, `'login'` under system scope, `'login'` on a container |
+|  [02]   | `restart` | Anything but `'never'` on an ephemeral container                                  |
+|  [03]   | `ready`   | `'notify'` on a container, whose image runs no sd_notify listener                 |
+|  [04]   | `ready`   | `{ http }` naming no port on a row that states none, a daemon among them          |
+|  [05]   | `within`  | `{ exec }` `within` on a container under 1 ms or past 2^53 − 1 nanoseconds        |
 
 - `AutoRemove` and a restart policy exclude each other, so an ephemeral container restarts `'never'`
 - Daemon row holds no port, and an image's exposed port is known only after a pull, past planning
@@ -139,8 +154,8 @@ Daemon runs on its host, outside Docker, and the engine probes it itself on that
 - Failed probe fails the start and systemd's restart policy runs, and `apply` adds no wait of its own on systemd
 - `+` runs a system daemon's probe as root, so an `{ exec }` probe naming a `user` runs as `apply`'s `sudo` ran it
 - Engine upgrades rewrite every probed unit, since its line names the copy of its version, so each such daemon reloads once
-- Daemons launchd restarts are not probed again, since launchd runs nothing after a start
-- `'notify'` takes no wait of the engine, since systemd waits on it
+- Daemons launchd restarts are probed again by `supervise`, which runs at each start, and `after` waiters read its `.ready` file
+- `'notify'` takes no wait of the engine under systemd, which waits on it, and under launchd `supervise` reads it
 
 Start gate that fails leaves its thing as it is and fails its operation, blocking its dependents, since Docker restarts no unhealthy container and a removed container leaves no logs to read:
 - Container's failure names it and `keep.ready`, with its probe's exit code, its exit before the probe passed, or no `healthy` within its `within`
@@ -150,30 +165,51 @@ Start gate that fails leaves its thing as it is and fails its operation, blockin
 
 Lifetimes state when a container stops existing:
 - Ephemeral: removed when it stops or when its session's last connection closes
-- Expiring: removed after a stated time, which `renew: 'activity'` can renew
+- Expiring: removed after a stated time, which `renew: 'activity'` can renew, or paused there under `end: 'pause'`
 - Stable: removed by a stated act of a person alone
 
 Lifetime belongs to an instance, never to a category, so one catalog member serves deploy, sandbox, session, and test:
 
-| [INDEX] | [KIND]                                 | [LIFETIME]                       | [ENDS_WHEN]                          |
-| :-----: | :------------------------------------- | :------------------------------- | :----------------------------------- |
-|  [01]   | Account resource                       | Stable                           | Never, its removal is refused        |
-|  [02]   | Machine                                | Stable                           | Its row removed and retired          |
-|  [03]   | Part instance                          | Stable                           | Its row marked retired               |
-|  [04]   | App release                            | Stable                           | Next release replaces it             |
-|  [05]   | Sandbox                                | Expiring, or stable              | Its time, or by hand                 |
-|  [06]   | Development part, telemetry of `local` | Ephemeral container, kept volume | Session end                          |
-|  [07]   | Fixture                                | Ephemeral                        | Block end, or last connection closed |
+| [INDEX] | [KIND]                                 | [LIFETIME]                            | [ENDS_WHEN]                          |
+| :-----: | :------------------------------------- | :------------------------------------ | :----------------------------------- |
+|  [01]   | Account resource                       | Stable                                | Never, its removal is refused        |
+|  [02]   | Machine                                | Stable                                | Its row removed and retired          |
+|  [03]   | Part instance                          | Stable                                | Its row marked retired               |
+|  [04]   | App release                            | Stable                                | Next release replaces it             |
+|  [05]   | Sandbox                                | Expiring, a day by default, or stable | Its time, or by hand                 |
+|  [06]   | Development part, telemetry of `local` | Ephemeral container, kept volume      | Session end                          |
+|  [07]   | Fixture                                | Ephemeral                             | Block end, or last connection closed |
 
 - `instance` takes no `lifetime`, and an instance's lifetime is the one the act that creates it gives
 - Part instance is stable, and removing a stateful row never deletes data
 - State units follow lifetimes, since a plan for one unit cannot destroy things of another
-- Rows [05] to [07] never enter a backend's state unit, so a failed test or a closed editor changes none
+- Sandboxes, development parts, and fixtures never enter a backend's state unit, so a failed test or a closed editor changes none
 - Declared container is stable unless it states a lifetime
 - Ephemeral container starts by a stated act alone and never restarts, since removal at its stop excludes a restart and a start at boot
 - `apply` creates an ephemeral container of `local` stopped with Docker's `AutoRemove`, so its stop removes it with no housekeeping run
 - Stated act starts an ephemeral container, and the session that act opens holds it
 - Lifetimes apply to containers, and a declared daemon has none: it ends when its row is removed
+
+Pause as an end is E2B's: `expiring(time, { end: 'pause' })` keeps memory and files at the deadline, and an act wakes the container:
+- Pause is gVisor's checkpoint through `bollard`'s `create_checkpoint` with `exit` set, and wake is a start of that container from its checkpoint
+- Label `zirbana.end` of `pause` marks such a container, and housekeeping pauses it past its deadline where it removes another
+- Wake runs at `connect` or `exec` through the engine, E2B's `connect`, and sets its deadline again from the stated time
+- Paused container is kept until a person removes it, as E2B keeps a paused sandbox, and frees its memory and processors
+- Docker serves checkpoints with `experimental` on, which each `daemon.json` the engine writes states
+- Daemon the engine found in place without it refuses a pausing sandbox at planning, naming that setting
+- `end: 'pause'` belongs to a sandbox, since gVisor checkpoints a container with no CRIU, and on another container it is refused at check
+- `end` is `'remove'` where absent
+
+Warm pools are E2B's and Daytona's: `pool(<part or image>, { warm, on })` of `local` or an environment keeps `warm` sandboxes made and ready, so a sandbox act takes one in a wake's time:
+- Members are started, then paused by the same checkpoint, so a member holds disk alone and its wake restores a started program
+- `warm` is 1 where absent, `on` places members on a machine, and `local`'s members run on this computer
+- Members are labelled `zirbana.project=sandbox` and `zirbana.pool`, the SHA-256 of their create body, and named `zirbana.sandbox.pool.<12 hex>.<n>`
+- `plan` and `apply` of their environment observe members by that label and create or delete them to `warm`, recording none in a unit
+- Each member holds its connection values in label `zirbana.values`, made with its create, since a sandbox act reads no definition
+- Act naming a pool's part or image takes a member by renaming it to its sandbox name, a rename Docker grants one caller alone
+- Taken member wakes, writes its deadline file from now under its act's lifetime, and leaves the pool by its new name
+- That act then makes and pauses a replacement from the taken member's body after answering, so the pool refills with no resident process
+- Act finding no member makes its sandbox as with no pool, and the next `apply` or act refills it
 
 ## [06]-[EXPIRY]
 
@@ -184,6 +220,13 @@ Expiry sits in labels and one file per container, which housekeeping reads on ea
 - That file holds the deadline and the bytes received when a run last wrote it, and is written by rename
 - Deadline file outranks its label, and a lost file falls back to the label, so a loss fails toward removal
 - Housekeeping removes each expiring container past its deadline, a container with no readable deadline label and no file counting as past
+
+Expiry ends a container's generation, and its record keeps that end:
+- Plan reads an expiring container its record holds and its endpoint lacks, past the deadline its host's file or its record holds, as expired
+- Expired container plans no `Create` while its wanted fields equal its record's, so an unchanged definition brings back no expired container
+- Changed wanted field or an act plans its `Create` with a new deadline, as a Coder workspace stopped at its deadline waits for a person
+- Under `'cluster'` housekeeping on each node reads, renews, and deletes the expiring Pods of that node through the Kubernetes API
+- Renewed deadline of such a Pod is its node's `deadlines/` file under the Pod's UID, as a Docker host keeps one under a container's ID
 
 Create's deadline is now plus its time, and `docker`'s deadline decision takes the instant as a value, reading no clock itself: its caller passes the instant it adds the time to. Replacement sets the deadline then in force as its new label, so a replacement for a changed configuration never extends a lifetime. Replacement whose held `zirbana.deadline` is absent or no RFC 3339 instant takes a create's deadline, since an absent label marks a container made expiring from stable and an unreadable one another writer.
 
@@ -201,3 +244,9 @@ Traffic is counted so:
 - Received bytes alone count, since a container that polls out would renew itself on sent bytes
 - Idle container on a bridge takes tens of bytes every few minutes and about a kilobyte as its interface comes up
 - Bytes that merely differ would so renew it at nearly every run
+
+Expiry is written into the vendor where its API holds one, Neon's rule for its branches:
+- Copy's resource at a vendor whose API holds an expiry takes its copy's deadline and one day, Neon's branch `expires_at` among them
+- That day is the interval of the daily `maintain-<environment>` job, which moves each vendor expiry to its copy's renewed deadline
+- Vendor's own deletion then follows the copy's end, and never precedes a renewal the copy's machines recorded
+- Copy's resource at a vendor with no expiry is a `Delete` with cause `Expired` in that job's plan once its copy's deadline passes

@@ -10,7 +10,8 @@ Apps request a share of an instance (a database on a server, a bucket in a store
 - `kv()` requests take a Valkey server of their own, which no other request shares, while every app's `cache()` shares one server
 - Queue homes and stream logs are databases on the environment's PostgreSQL instance, and neither has a server of its own
 - Queues where no app requests a database still derive that PostgreSQL instance, their home a database of the queue's own
-- Directory and relay each hold a PostgreSQL instance of their own beside the one serving apps, named `<holder>-<derived name>`, as `identity-main` and `relay-main`
+- Directory, relay, gateway, authorization store, and device authority each hold a PostgreSQL instance of their own, named `<holder>-<derived name>`
+- Those are `identity-main`, `relay-main`, `gateway-main`, `authorization-main`, and `devices-main`, beside the `main` serving apps
 
 Derived instances are named by their category alone, so a member or form the catalog adds renames no running instance or volume:
 
@@ -19,11 +20,13 @@ Derived instances are named by their category alone, so a member or form the cat
 |  [01]   | Relational database | `main`, homes and logs among its databases |
 |  [02]   | Object storage      | `object-storage`                           |
 |  [03]   | Cache               | `cache`                                    |
-|  [04]   | Key-value           | `key-value`, a server per `kv()`           |
+|  [04]   | Key-value           | `<app>-<key>` of each `kv()`, kebab case   |
 |  [05]   | Reverse proxy       | `reverse-proxy`                            |
 |  [06]   | Identity            | `identity`                                 |
 
 - Every other category's instance takes its category's word, since one environment holds one member of a category
+- Each `kv()` request names its own server, as a bucket names its own, so separate requests never resolve to one container, volume, or address
+- Derived names that 2 requests, or a request and a stated instance, spell alike are refused at check as `Duplicate`, naming both
 - Under `local` an instance's kept volume takes its container's name, `zirbana.<backend>.local.<instance>`, which a second `up` finds again
 
 Instances a writer states replace the derived one for their member in that environment:
@@ -37,7 +40,7 @@ Instances a writer states replace the derived one for their member in that envir
 
 Only a second instance of one member states `serves`, which takes the shares it holds from the first:
 - `serves` holds each app as its identity and each named request as the value `needs` prints for it, since a named request has no identity
-- `serves` naming a queue is refused at planning as `Homed`, since a queue's home follows the app that receives it and is no placement
+- `serves` naming a queue is refused at check as `Unhonored` by `By::Home`, since a queue's home follows the app that receives it and is no placement
 - Second instances of one member that state no `serves` are refused at planning, naming the instance and `serves`
 - Shares that more than one instance's `serves` take alike are refused as `Duplicate` of that share by each, since each has no one instance to land on
 - Instances naming a shared request take it before one naming an app that passes it
@@ -47,10 +50,11 @@ Only a second instance of one member states `serves`, which takes the shares it 
 
 `place(thing, { on, replicas })` is the one placement word, for every thing an environment runs:
 - `thing` is a process, a container, a daemon, an instance value, or a part's builder passed uncalled for the environment's derived instance
-- `postgres` passed uncalled places `main`, and the directory's `identity-main` and the relay's `relay-main` take their own rows
+- `postgres` passed uncalled places `main`, and each holder's own PostgreSQL instance, `identity-main` among them, takes its own row
 - `on` is a hard constraint: a machine, a list of machines, or a hosted form value of the thing's category
 - `replicas` is the total copies of its thing, placed over the machines `on` names, or over every machine of its environment where it names none
-- `replicas` of a stateful instance is its primary and its standbys
+- `replicas` of a stateful instance is its primary and its standbys, of one replication its member's form states, and never separate stores under one name
+- Each member form states how a standby is made, follows, is verified, takes over, and rejoins, its hosts keeping the instance's identity
 - Rows stating neither `on` nor `replicas` run one copy on every machine of their environment, so a machine row adds a copy with no edit
 - Rows stating `on` alone run one copy on each machine they name, so `on` narrows the machines that count
 - Apps name no machine, and only a row of their environment places their process, which prints as its app's identity and its name
@@ -74,7 +78,7 @@ Check refuses each of these at its row:
 
 ## [04]-[MODEL]
 
-Placement is one requirements model of filter, rank, and record, Nomad's feasibility then ranking with its outcome recorded:
+Placement is one requirements model of filter, rank, and record, Nomad's feasibility then ranking with its outcome recorded, under `'machine'`:
 1. Filter keeps each machine that can hold the thing: its `on`, its allocatable capacity, and its stateful binding
 2. Rank orders the feasible machines by the rules below, and the first takes the thing
 3. Record writes the choice into the environment unit's last-applied record at the apply that makes it, read back as a value at every later plan
@@ -82,11 +86,13 @@ Placement is one requirements model of filter, rank, and record, Nomad's feasibi
 Requirements each machine holds:
 - Allocatable memory, CPUs, and GPUs are a machine's size's, less the measured baseline
 - Vendor sizes come from each compute vendor's size table, which `cargo xtask bump` writes through its generated client, GPU count and model included
+- Sizes outside that table are read from the vendor's size list at planning, as an owned machine's capacity is read
 - Owned machines take their capacity from a `Read` of the host before their first placement, and their disk from a `Read` at each apply
 - Allocatable disk is the size's disk, less the measured baseline and its root filesystem's keep
+- Machines with a volume take stateful needs on it, which grows, so their root disk holds images, logs, and writes alone
 - Things count what they state: a process's `memory`, `cpus`, and `gpus`, and a member's own limits
 - Things stating no memory, CPUs, or GPUs count zero of each, as Kubernetes counts a pod with no request
-- Disk is never stated, and counts the need section [05] derives
+- Disk is never stated, and counts the need its thing's disk row derives
 
 Filter:
 - `on` keeps the machines it names, or the hosted form it names, and nothing else
@@ -114,16 +120,20 @@ Memory budget:
 - Each part's operating limits derive from its memory budget, so placement's record sizes them on every form the engine runs
 - Under `local` this computer is the one machine, its allocatable memory the `MemTotal` its Docker endpoint reports
 
+Under `'cluster'` the same requirements render into each pod, the scheduler filters and ranks, and the record is the node it chose, read back as observed. Stateful bindings stay constraints under both values.
+
 Swarm filters by resources, then orders by tasks of the service and tasks in all, and Uncloud prefers machines already running a replica with no shuffle, since a plan is compared. Every scheduler peer pins state to its volume: Uncloud's `VolumesConstraint`, Nomad host volumes, K3s `local-path` node affinity.
 
 ## [05]-[DISK]
 
 Each machine holds one store filesystem, and each stateful instance on it keeps its data in a folder of its own under a project limit:
-- Store filesystem is XFS in a file allocated whole on the disk holding Docker's or K3s's data, on a loop device with direct I/O
+- Store filesystem is XFS on the machine's one volume where its vendor sells block storage, a rented machine's at every machine vendor
+- Owned machines, Incus instances, and the engine's guest hold it in a file allocated whole on their root disk, on a loop device with direct I/O
+- One volume per machine, never one per instance, since vendors cap a machine's attached volumes, as Azure's smallest sizes hold 2 data disks
 - It is mounted at `/var/lib/zirbana/store` with `prjquota`
 - Each instance's folder is `/var/lib/zirbana/store/<instance>`, its project id recorded at its first apply
 - XFS reports a folder's project limit as the size and free space of its filesystem, and refuses a write past it with `ENOSPC` to every user, root included
-- Mounted root filesystems take no project quota, so the store filesystem is a file on it
+- Mounted root filesystems take no project quota, so a store filesystem on a root disk is a file on it
 - PostgreSQL's `stat --file-system`, SeaweedFS's `-volume.max=0`, and each Victoria store's floor read their own project's limit
 - Instances at their limit refuse their own writes alone
 - PostgreSQL at its limit stops with a `PANIC` on its WAL, and starts again with every committed row once its limit rises
@@ -149,9 +159,12 @@ Disk each thing needs, none of it stated:
 Housekeeping holds each limit at each run:
 - It reads each project's use and keeps the readings of 3 days
 - Growing instances' headroom is their fixed need and the largest rise of their use between consecutive runs in those days
-- Growing instances' limit is the store filesystem less every other project's use and headroom, so free space serves whichever grows
+- Growing instances' limit is their use and headroom and a share of the free space beyond every use and headroom, split by headroom
+- So the limits sum to the store filesystem's size, and no instance's growth fills another's limit
 - Fixed instances' limit is their need
-- It grows the store filesystem online by `fallocate`, `losetup -c`, and `xfs_growfs` to hold every use and headroom, never into the root filesystem's keep, and never shrinks it
+- It grows the store filesystem online to hold every use and headroom before it raises a limit, and never shrinks it or lowers a limit below use
+- Volumes grow by their vendor's resize with the machine vendor's credential, then `xfs_growfs`, their size observed and never managed
+- Files grow by `fallocate`, `losetup -c`, and `xfs_growfs`, never into the root filesystem's keep
 - It exports each project's use and limit to its machine's Collector
 - Derived rules fire when a machine's disk left holds fewer than 3 days of its instances' measured growth
 - `plan` prints each instance's use, limit, and days left, and refuses by name a machine whose disk cannot hold its keep and its fixed needs

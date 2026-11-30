@@ -48,8 +48,8 @@ Each slot of the backend takes its form from the root's values, and no resolutio
 - Each slot's value is recorded at the first apply and printed by that plan, and a later change of one is a move the plan shows
 - Engine names each bucket it makes after the backend, so an object storage form under `forms` takes no bucket
 - Key of the state bucket sits outside the secret store, since the secret store's self-hosted form is records in that bucket
-- Secret store holds secret values, each vendor's credential, the root key of stored state, and each owned machine's key
-- Each vendor module reads one typed credential variable, the one its vendor's client reads (`DIGITALOCEAN_TOKEN`), and no field repeats one
+- Secret store holds secret values, each vendor's credential but the state vendor's, and each owned machine's key
+- Each vendor module reads one typed credential variable, the one its vendor's client reads (`DIGITALOCEAN_ACCESS_TOKEN`), and no field repeats one
 - Under `'machine'` the registry is the deploying computer's, tunnelled to each machine over SSH, and under `'cluster'` it is K3s's own
 
 Repository is the one Git remote `origin` names, imported and never created:
@@ -63,6 +63,10 @@ Form of a category for one instance follows one order, most specific winning:
 2. Form value of its category under `forms` of its environment
 3. Form value of its category under `forms` of the backend
 4. Self-hosted form its member states for its environment's `scheduling`, or the sole form of a member that has one
+
+- Request builders passed uncalled in an environment's `forms` (`bucket`) state their category's self-hosted form there, printed as their word
+- That word overrides a hosted form the backend's `forms` names, with no machine constraint, and the plan derives the move
+- Stored state stays at the backend's hosted object storage form whatever an environment states, so state and app buckets choose apart
 
 - `forms` of the backend and of an environment, and `on` of a `place` row, are the one statement of a hosted form
 - One value under the backend's `forms` moves one category in every environment with machines, and mail in its zone's environment with no `label` alone
@@ -81,34 +85,37 @@ Forms stated in one environment and read by every other would give a value a sco
 
 Consequences for a writer:
 - App rows never name a form, vendor, machine, port of a part, or credential
-- Options a form lacks fail planning with part, option, and form named, before any change applies
+- Every form of a category holds each of its options, so a change of form refuses no option, and a form lacking one is unfinished work of that form
 - Hosted forms take the options of their vendor's service this product integrates, and no raw vendor API field passes through
-- Categories left out of every app and every environment create nothing
+- App-scoped categories no app requests create no instance and no share
+- Environment categories every environment holds (backup, telemetry, audit log, edge) follow their defaults with no row
 
 ## [04]-[ENVIRONMENT]
 
 Fields of an environment, each holding what its writer stated:
 
-| [INDEX] | [FIELD]      | [HOLDS]                                                 | [UNSTATED]                                    |
-| :-----: | :----------- | :------------------------------------------------------ | :-------------------------------------------- |
-|  [01]   | `zone`       | Zone value its routes, directory, and mail answer under | No zone                                       |
-|  [02]   | `label`      | Name prefixing each of its names                        | No label                                      |
-|  [03]   | `each`       | `'pull-request'`, a copy per open pull request          | One environment, no copies                    |
-|  [04]   | `machines`   | Machine values, each whole                              | None                                          |
-|  [05]   | `scheduling` | `'machine'` or `'cluster'`                              | Absent from the document, read as `'machine'` |
-|  [06]   | `forms`      | Form values that differ from the backend's              | Backend's                                     |
-|  [07]   | `members`    | Member values                                           | Catalog defaults                              |
-|  [08]   | `backup`     | Bucket value of a store                                 | None                                          |
-|  [09]   | `instances`  | Instance values                                         | Derived                                       |
-|  [10]   | `apps`       | App identities, at least one                            | Every app of the backend                      |
-|  [11]   | `place`      | `place` rows                                            | Derived and recorded                          |
-|  [12]   | `routes`     | `route` rows                                            | Derived                                       |
-|  [13]   | `settings`   | `set` rows, one per app                                 | Each app's own                                |
-|  [14]   | `containers` | Container values                                        | None                                          |
-|  [15]   | `daemons`    | Daemon values                                           | None                                          |
-|  [16]   | `oncall`     | Destination values                                      | Repository's issues                           |
-|  [17]   | `access`     | `grant(team, role)` rows                                | Repository's people                           |
-|  [18]   | `window`     | `weekdays`, and whole UTC hours `start` and `end`       | Derived and recorded                          |
+| [INDEX] | [FIELD]      | [HOLDS]                                                     | [UNSTATED]                                       |
+| :-----: | :----------- | :---------------------------------------------------------- | :----------------------------------------------- |
+|  [01]   | `zone`       | Zone value its routes, directory, and mail answer under     | No zone                                          |
+|  [02]   | `label`      | Name prefixing each of its names                            | No label                                         |
+|  [03]   | `each`       | `'pull-request'`, a copy per open pull request              | One environment, no copies                       |
+|  [04]   | `machines`   | Machine values, each whole                                  | None                                             |
+|  [05]   | `scheduling` | `'machine'` or `'cluster'`                                  | Absent from the document, read as `'machine'`    |
+|  [06]   | `residency`  | ISO 3166-1 alpha-2 code, or `'eu'`                          | No guarantee                                     |
+|  [07]   | `forms`      | Form values that differ from the backend's                  | Backend's                                        |
+|  [08]   | `members`    | Member values                                               | Catalog defaults                                 |
+|  [09]   | `backup`     | Object storage form, its bucket by position                 | `<backend>-<environment>-backup` at state vendor |
+|  [10]   | `instances`  | Instance values                                             | Derived                                          |
+|  [11]   | `apps`       | App identities, at least one                                | Every app of the backend                         |
+|  [12]   | `place`      | `place` rows                                                | Derived and recorded                             |
+|  [13]   | `routes`     | `route` rows                                                | Derived                                          |
+|  [14]   | `settings`   | `set` rows, one per app                                     | Each app's own                                   |
+|  [15]   | `containers` | Container values                                            | None                                             |
+|  [16]   | `daemons`    | Daemon values                                               | None                                             |
+|  [17]   | `oncall`     | Destination values                                          | Repository's issues                              |
+|  [18]   | `access`     | `grant(team, role)` rows                                    | Repository's people                              |
+|  [19]   | `window`     | `weekdays`, and whole UTC hours `start` and `end`           | Derived and recorded                             |
+|  [20]   | `status`     | `{ subdomain }` of its public status page                   | No status page                                   |
 
 - `machines` holds each machine value whole, its one home, and `on` of a `place` row and every other field naming a machine holds its identity
 - Machines sit in one environment each, so no code collects machine values across fields

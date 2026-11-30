@@ -26,14 +26,19 @@ Rules every value of a document follows:
 
 Sources, requests, and settings are tagged values under the same rule:
 
-| [INDEX] | [VALUE] | [WORDS]                | [KEYS]                                                         |
-| :-----: | :------ | :--------------------- | :------------------------------------------------------------- |
-|  [01]   | Source  | None                   | `node`, `python`, `dotnet`, `rust`, `files`, `image`           |
-|  [02]   | Request | `cache`, `kv`, `queue` | `postgres`, `bucket`, `stream`, `queue`, `receive`, `identity` |
-|  [03]   | Setting | `secret`               | `setting`, holding its default as text                         |
+| [INDEX] | [VALUE] | [WORDS]                    | [KEYS]                                               |
+| :-----: | :------ | :------------------------- | :--------------------------------------------------- |
+|  [01]   | Source  | None                       | `node`, `python`, `dotnet`, `rust`, `files`, `image` |
+|  [02]   | Request | `cache`, `kv`, `sqlite`    | `postgres`, `clickhouse`, `bucket`, `stream`         |
+|  [03]   | Request | `queue`                    | `queue`, `receive`, `identity`, `authorization`      |
+|  [04]   | Request | `devices`, `audit`, `mqtt` | `mail`, `webhooks`, `push`, `webhook`, `keys`        |
+|  [05]   | Request | None                       | `inference`, `flags`, `<vendor>.events`              |
+|  [06]   | Setting | `secret`                   | `setting`, holding its default as text               |
 
-- Requests whose builder takes options alone (`postgres`, `bucket`, `stream`, `identity`) are one key holding their fields
+- Requests whose builder takes options or a list (`postgres`, `stream`, `identity`, `inference`) are one key holding their fields
 - Documents that write the word of such a request alone are refused
+- `bucket` and `queue` take an optional name and options, printing a private request's fields under their key and a named one's name beside them
+- Process references decode as `{ app, process }`, an app identity and a process name, the one request with no tag
 - Generators join a word and a record in one builder only where the record holds one positional argument and options
 - Word `queue` is a private queue at its default retention, and `retention` of a `stream` request is 7 days where unstated
 - `build`, `cache`, and `env` belong to bases `node`, `python`, `dotnet`, and `rust` alone, since `files` and `image` run no build of their own
@@ -126,8 +131,9 @@ Check refuses as `Unresolved`, naming what refers, what it names, and the scope 
 - Apps in an environment's `apps`, set rows, or `serves` entries that the backend does not declare or that `apps` leaves out
 - Place rows whose app `apps` leaves out, or whose process its app does not declare
 - Place rows naming a container, a daemon, or an instance their environment does not hold
-- Named queues in `serves` that no app requests
 - Unresolved entries repeated within one instance's `serves` once, while a valid one repeated is read once, as a repeated app of `apps` is
+
+Check refuses a named queue in `serves` as `Unhonored` by `By::Home`, since a queue sits in its receiver's database, wherever its home moves.
 
 Check refuses a name of the backend as `Duplicate` of it by each app stating it, where a named bucket and a named queue share it or its statements differ in options.
 
@@ -154,8 +160,8 @@ Apps with no `processes` run one implied `web` process, which no place row or ro
 - Supervisors, PostgreSQL, a member's limit, or another statement refuse an `Unhonored` field
 - New rules take a variant only for a relation none states, since nothing branches on a refusal but tests
 - Kubernetes' field errors hold a dozen kinds that every rule of its API shares, and a variant per rule splits one relation into many
-- `Field` holds `Replicas` and no option of `bucket`, since every object storage form holds every bucket option
-- `By::Form(<form>)` prints which form does not hold a field ("which `<form>` does not hold")
+- `Field` holds `Replicas` and no option of a category, since every form of a category holds each of its options
+- `By::Home` prints that a queue's home follows its receiver ("which its receiver's database holds")
 - `Form`, `Category`, and `By` sit in `document`, a variant of `Form` per hosted form (`CloudflareR2`, `DopplerProject`)
 - `Served` names what a form serves, a category or a slot (`SecretStore`), and `By::Twice` prints the one that more than one form of a list serves
 - `By::Postgres` reads as an extension the member's image does not hold

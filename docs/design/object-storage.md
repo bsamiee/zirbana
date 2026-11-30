@@ -1,8 +1,8 @@
 # [OBJECT_STORAGE]
 
-Object storage category: its members, the one object contract every form holds, SeaweedFS's server, bucket shares, the S3 client, options, vendor buckets and keys, backup, restore, and upgrade.
+Object storage category: its members, the one object contract every form holds, SeaweedFS's server, bucket shares, the S3 client, options, vendor buckets and keys, the engine's S3 front, backup, restore, and upgrade.
 
-Object storage holds an app's buckets on SeaweedFS by default, RustFS its other member, and on Cloudflare R2 as its hosted form.
+Object storage holds an app's buckets on SeaweedFS by default, RustFS its other member, and on Cloudflare R2, AWS S3, Cloud Storage, or Azure Blob Storage as its hosted forms.
 
 ## [01]-[MEMBERS]
 
@@ -32,11 +32,19 @@ Every form holds one object contract, so a move of form changes no app code:
 - S3 assigns a version id at each write and no copy sets one, so an app holding one would break at its bucket's first move
 - R2 takes one concurrent write per second to one key, which the plan states beside each R2 bucket
 
-Vendors refused as a request bucket's form, each by name:
+Hosted forms and how each holds the contract:
+
+| [INDEX] | [FORM]             | [ENDPOINT]                      | [CONDITIONAL_WRITES]                              |
+| :-----: | :----------------- | :------------------------------ | :------------------------------------------------ |
+|  [01]   | `cloudflare.r2()`  | R2's S3 endpoint of its account | Its own                                           |
+|  [02]   | `aws.s3()`         | S3's regional endpoint          | Its own, `If-None-Match` and `If-Match` on writes |
+|  [03]   | `google.storage()` | Engine's S3 front               | Front's, as `x-goog-if-generation-match`          |
+|  [04]   | `azure.blob()`     | Engine's S3 front               | Front's, as Blob's `If-None-Match` and `If-Match` |
+
+- Cloud Storage's XML API takes `If-None-Match` on a read alone and conditions a write on `x-goog-if-generation-match`, so app code reaches it through the front
+- Azure Blob Storage speaks no S3 API, and Microsoft.Storage serves Blob REST alone, so app code reaches it through the front
+- S3 serves no HTTPS host of a zone's name, so its `public` takes a CloudFront distribution on the zone
 - Backblaze B2 answers 501 `NotImplemented` to every conditional write, so it holds a `backup` bucket alone
-- Cloud Storage's XML API takes `If-None-Match` on a read alone and conditions a write on `x-goog-if-generation-match`
-- Azure Blob Storage speaks no S3 API, and Microsoft.Storage serves Blob REST alone
-- AWS S3 holds the contract, and it serves no HTTPS host of a zone's name, so its `public` takes a CloudFront distribution no matrix row holds
 
 ## [03]-[SEAWEEDFS]
 
@@ -75,14 +83,29 @@ SeaweedFS 4.55 runs its image's `server` command with these flags:
 - SeaweedFS verifies a signature against each host its request's `X-Forwarded-Host`, `X-Forwarded-Port`, and `Host` allow, so a presign for the proxy's host passes there
 
 Under `'cluster'`:
-- SeaweedFS runs as a StatefulSet, and a StatefulSet keeps a pod's name and volume and copies no data, so its recovery is its backup alone
+- SeaweedFS runs as a StatefulSet, a pod per copy, its copies made by SeaweedFS's own replication as below
 - Each host it serves is an `HTTPRoute` of the environment's Gateway, and a public host's prefix a `URLRewrite` filter of `ReplacePrefixMatch`
 - Its lifecycle pass is a `CronJob` running `weed shell` with `-master` at the master's Service and `-s3` at the S3 gRPC port of that Service, which the command requires
 - Its cursors stay under the filer's `/etc/s3/lifecycle/daily-cursors/`, so a pass a pod loses resumes
 
+Copies:
+- `replicas` of a `place` row placing a SeaweedFS instance counts its servers, one by default, each on a machine or pod of its own
+- Each server runs its master, volume server, filer, and S3 port, and its volume server names its machine as its `-rack`
+- Instances of more than one server write each volume by `-defaultReplication=0<n-1>0`, a copy on every server's rack, so each object sits on every server
+- Its digits count copies in other data centers, other racks, and other servers of one rack, each 0 to 9, so an instance holds at most 10 copies
+- Masters form one Raft group by `-peers`, and an instance of 2 servers runs a third master alone on another machine, so a lost server keeps the quorum
+- Filers keep their metadata in a database `<instance>_filer` of the environment's PostgreSQL instance by the `postgres2` store, so every filer reads one namespace
+- One server's filer holds a local `leveldb2` store, so an instance of one server needs no PostgreSQL
+- Writes answer once every copy of their volume holds them, SeaweedFS's own rule for a replicated volume
+- `<instance>.part.internal` answers every server, each serving the S3 API over the shared namespace, so no failover exists
+- New servers take copies by `volume.fix.replication` from the others, and a server serves once `volume.check.disk` finds none missing
+- Lowered counts move each volume off a leaving server by `volume.balance` before it stops, its volume kept until `zirbana delete`
+- RustFS copies by its multi-node mode, `RUSTFS_VOLUMES` naming every server's folder, objects erasure-coded across them
+- That mode takes 4 servers or more, so a RustFS instance of 2 or 3 copies is refused at planning, naming RustFS's bound
+
 ## [04]-[SHARES]
 
-Each bucket share `b`, its spelling, is made on the S3 port by `CreateBucket` of `b`, then IAM `CreateUser` of `b`, `CreateAccessKey` with the key id and secret the record holds, and `PutUserPolicy` named `b`. The policy allows `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, and `s3:ListBucket` on `arn:aws:s3:::b` and `arn:aws:s3:::b/*` alone.
+Each bucket share `b`, its spelling, is made on the S3 port by `CreateBucket` of `b`, then IAM `CreateUser` of `b`, `CreateAccessKey`, and `PutUserPolicy` named `b`. `aws-sdk-iam`'s `CreateAccessKey` takes a user name alone, so SeaweedFS generates the key, and the `Create` that returns it seals it into the record. The policy allows `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, and `s3:ListBucket` on `arn:aws:s3:::b` and `arn:aws:s3:::b/*` alone.
 
 - Shares of a bucket under `lock` allow `s3:GetObject`, `s3:PutObject`, and `s3:ListBucket` alone
 - Apps read, write, list, and delete their objects and delete no bucket, which `Admin:<bucket>` allows
@@ -95,7 +118,7 @@ Each bucket share `b`, its spelling, is made on the S3 port by `CreateBucket` of
 Observed state maps to operations:
 - Bucket absent -> `CreateBucket`
 - User absent -> `CreateUser`, `CreateAccessKey`, and `PutUserPolicy`
-- Record's key absent from the user -> `CreateAccessKey`
+- Record's key absent from the user -> `CreateAccessKey`, its answer sealed, and a lost answer's unrecorded key set `Inactive` before a new one
 - Record's key `Inactive` -> `UpdateAccessKey` with `Status=Active`
 - Policy that differs from the stated one -> `PutUserPolicy`
 - Another active key of the user -> `UpdateAccessKey` with `Status=Inactive`
@@ -162,7 +185,7 @@ Every object and bucket call of the engine runs through `aws-sdk-s3`, one client
 - Shares of a locked bucket hold no delete, so an app's delete answers 403 and its rename is refused
 - Self-hosted instances publish no host port, and their environment's reverse proxy is every caller's one route to their S3 port, admin calls included
 - Locked buckets stay unversioned, and adding or removing `lock` changes the proxy's rule and the share's policy in place
-- Under `'cluster'` an `HTTPRoute` filter `RequestHeaderModifier` sets the header, and a `NetworkPolicy` admits the instance's ports from the Gateway alone
+- Under `'cluster'` an `HTTPRoute` filter `RequestHeaderModifier` sets the header, and a `NetworkPolicy` allows the instance's ports from the Gateway alone
 
 `weed server -s3` stores lifecycle rules and applies none, since the admin server's scheduled job or a pass by hand alone applies them. The engine runs `s3.lifecycle.run-shard -shards 0-15 -s3 localhost:18333 -events 0` through `weed shell` in an exec in the member's container, one call over every bucket, at each start of `up` and every 24 hours while `up` runs, and on a machine a supervisor timer runs it. The command refuses a call with no shard or no `-s3`, and loads every bucket's rules in one pass over 16 shards.
 
@@ -188,14 +211,51 @@ R2 buckets:
 - R2 buckets hold no tag, so a bucket's derived name is its ownership claim, which R2 enforces unique in its account and jurisdiction
 - Plans read each bucket by `r2-get-bucket` of its derived name, the one recovery a lost create answer takes
 
+S3 buckets:
+- Each bucket is a Cloud Control `AWS::S3::Bucket` under its derived name, its tags its ownership mark, recovered by `GetResourceRequestStatus`
+- Each share is an IAM user with an inline policy on its bucket alone and an access key, as on SeaweedFS
+- `expire` is a lifecycle rule of `Expiration` in days, and every bucket's rule aborts an unfinished multipart upload after 7 days
+- `lock` is a bucket policy denying `s3:PutObject` without `s3:if-none-match` and every `s3:DeleteObject`, which S3 enforces on each write
+- Buckets stay unversioned under `lock`, since the contract holds no version id
+- `public` is a CloudFront distribution reading the bucket through an origin access control, its certificate and record on the zone
+
+Cloud Storage buckets:
+- Each bucket is made by `google-cloud-storage`'s `StorageControl`, its labels its ownership mark, read back by `get_bucket` of its derived name
+- Each share is a service account holding `roles/storage.objectCreator` and `roles/storage.objectViewer` on its bucket alone, with an HMAC key
+- `expire` is a lifecycle rule of `Delete` at `age`, and `lock` a retention policy of `expire`'s days, or of the longest Cloud Storage holds with no `expire`
+- Neither role holds `storage.objects.delete`, so a share neither deletes nor overwrites, which Cloud Storage refuses without it
+
+Azure Blob containers:
+- Each instance is a storage account of its derived name, its tags its ownership mark, and each bucket a container of it with its `metadata`
+- `expire` is a management policy deleting a blob a stated count of days after its creation
+- `lock` is a time-based immutability policy of `expire`'s days on its container, or a legal hold with no `expire`, which refuses an overwrite and a delete
+- Shares hold keys of the front, which the front alone checks, and the front reaches the account by its account key
+
+S3 front, the engine's own:
+- Program `gateway` serves the S3 API for `google.storage()` and `azure.blob()` buckets, on every machine of its environment as it serves keys and models
+- Each machine's reverse proxy routes the bucket's host and `ENDPOINT` to its own machine's front, so a browser's presigned URL reaches it
+- Front checks each request's signature against the share's key in the unit's record, its policy as SeaweedFS's, and refuses every other key
+- Front signs its own call to Cloud Storage's XML API by the share's HMAC key, and to Blob REST by its account key
+- `If-None-Match: *` on a write maps to `x-goog-if-generation-match: 0` at Cloud Storage and to `If-None-Match: *` at Blob
+- `If-Match` on a write maps to the generation, or the Blob `ETag`, the front reads under the object's own precondition, so racing writes stay atomic at the store
+- Each object keeps its S3 `ETag` in its metadata where the store's own differs (Blob's), and the front answers that `ETag`, so a move keeps it
+- Multipart uploads map to Cloud Storage's XML multipart upload and to Blob's `Put Block` and `Put Block List`
+- Public objects take the front at their bucket's host, which reads each object with its own credential and serves an anonymous `GET` and `HEAD`
+- Every request of the front is an OTLP span and metric of its bucket, and one machine's front failing fails that machine's calls alone
+
+s3proxy serves the S3 API over Cloud Storage and Azure Blob in Java, and its mapping of conditional writes and multipart uploads is taken here.
+
 Keys per form:
 
-| [INDEX] | [FORM]    | [KEY]                                | [SECRET_RETURN]                                    | [FENCE]                        |
-| :-----: | :-------- | :----------------------------------- | :------------------------------------------------- | :----------------------------- |
-|  [01]   | SeaweedFS | IAM user per share, its access key   | Key the engine draws and sets                      | Read and list policy           |
-|  [02]   | RustFS    | IAM user per share, its access key   | Key the engine draws and sets                      | Read and list policy           |
-|  [03]   | R2        | Account token scoped to its bucket   | `value` at create alone, its SHA-256 the S3 secret | `policies` of Object Read      |
-|  [04]   | B2        | Key naming its bucket in `bucketIds` | `applicationKey` at create alone                   | Key deleted, so reads stop too |
+| [INDEX] | [FORM]        | [KEY]                                  | [SECRET_RETURN]                           | [FENCE]                        |
+| :-----: | :------------ | :------------------------------------- | :---------------------------------------- | :----------------------------- |
+|  [01]   | SeaweedFS     | IAM user per share, its access key     | Key at create alone                       | Read and list policy           |
+|  [02]   | RustFS        | IAM user per share, its access key     | Key the engine draws and sets             | Read and list policy           |
+|  [03]   | R2            | Account token scoped to its bucket     | `value` at create, its SHA-256 the secret | `policies` of Object Read      |
+|  [04]   | B2            | Key naming its bucket in `bucketIds`   | `applicationKey` at create alone          | Key deleted, so reads stop too |
+|  [05]   | AWS S3        | IAM user per share, its access key     | `SecretAccessKey` at create alone         | Read and list policy           |
+|  [06]   | Cloud Storage | Service account and HMAC key per share | `secret` at create alone                  | Viewer role alone              |
+|  [07]   | Azure Blob    | Front's key per share                  | Key the engine draws for the front        | Front refuses its writes       |
 
 - R2's S3 access key id is its token's `id`, and its secret the SHA-256 of the token's `value`, so both come from one create answer
 - Token `name` is its mark, unique by the engine's derived name and not by Cloudflare, and `policies` change in place, so the fence keeps the key pair
@@ -204,13 +264,14 @@ Keys per form:
 
 ## [08]-[BACKUP_AND_RESTORE]
 
-- SeaweedFS backs up by `weed filer.backup`, each source bucket under a `directory` of its own, since the sink writes keys relative to `-filerPath`
-- RustFS holds no backup sink of its own, so it backs up by the daily pass of the engine's transfer, as a hosted bucket does
+- Every bucket, SeaweedFS's, RustFS's, and a hosted one's, backs up by the daily dated pass of the engine's transfer
+- That pass writes each change once and lists each day's keys
+- `weed filer.backup` backs up no bucket, since its sink records no delete, so a restore from it would bring back each deleted key
 - Restore reads the backup alone into an empty destination bucket by the engine's transfer, which the share then takes in place of its source
 
 ## [09]-[UPGRADE]
 
 - SeaweedFS and RustFS each hold their major per instance, 4 and 1 at this release, until a writer raises `major`
 - Raised majors recreate the server from its new image over the same volume inside the window, after its newest backup
-- Member releases that read no earlier release's volumes enter no catalog, so no conversion step exists
+- Member releases that read no earlier release's volumes take their data by the engine's transfer into a new instance of the new major, as a move does
 - R2 holds no major, since its vendor runs its own upgrades

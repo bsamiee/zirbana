@@ -7,7 +7,8 @@ Locations of machines, one environment reaching over many locations, residency t
 Each machine's location is its vendor value's region, and its country is the mapping of that region its vendor module holds:
 - Each machine vendor module maps every known region to its ISO 3166-1 alpha-2 country, data `cargo xtask bump` writes beside its regions
 - Regions written as text outside the known names are refused by their vendor at planning, so no machine holds an unknown country
-- Owned machines take no location, and an environment of owned machines alone holds no country
+- Owned machines take their location from `country` of their `ssh` value, and one stating none holds no location
+- Owned machines stating no `country` are refused under a `residency`, naming the machine and `country`
 - Hosted forms map their own regions the same way: R2's jurisdictions, Neon's regions, and each vendor's region list in its module
 
 One environment over many locations serves reach, with no residency:
@@ -23,10 +24,12 @@ One environment over many locations serves reach, with no residency:
 `residency` of an environment names the jurisdiction every byte it stores stays inside, an ISO 3166-1 alpha-2 code or `eu`, the code ISO reserves for the European Union:
 - `'eu'` holds every member state's country, and every other code its own country alone
 - Machines of the environment must lie inside it, and a machine outside it is refused at planning, naming the machine, its region, and its country
-- Every store, backup bucket, hosted form, mail region, and tried restore of the environment takes a location inside it
+- Every store, backup bucket, hosted form, mail region, and tried restore of the environment, copies included, takes a location inside it
+- State holds plans, journals, records, and sealed credentials, never an app's data, so the one state bucket binds to no residency
 - Each form takes the vendor's own guarantee for that jurisdiction: an R2 bucket takes R2's `eu` jurisdiction, never a location hint
 - Vendors with no guarantee inside the jurisdiction are refused, naming the form, the jurisdiction, and the vendors that hold one
-- R2 calls location hints a best effort and no guarantee, and holds jurisdictions `eu` and `fedramp` alone, so R2 serves `residency: 'eu'` and refuses every other code
+- R2 calls location hints a best effort and no guarantee, and holds jurisdictions `eu`, `us`, and `fedramp`
+- So R2 serves `residency: 'eu'` and `'US'` and refuses every other code, and FedRAMP is a vendor guarantee apart from any residency
 - Buckets under a jurisdiction answer at their own S3 endpoint, so `ENDPOINT` changes value and the property list holds
 - Backblaze fixes one region per account, so B2 serves an environment whose residency holds that region
 - Changes of `residency` are a move of every store they bind, which the plan derives and shows
@@ -47,7 +50,8 @@ Cells are environments of their own, each holding its machines, stores, data, an
 - Which cell holds which tenant is a fact of the company's own product, kept in its data, and its app sends a tenant's users to their cell's names
 - Cells can take another environment's directory, by `of` of their `identity` instance, and their plan states that sign-in data stays there
 - Ledgers taking cells inside one region run an environment per cell in that region, each with its own `residency` where one binds it
-- Each cell's apply is its own environment unit, so a failed cell blocks no other cell
+- Each cell's apply is its own environment unit, so a failed cell's records hold no other cell's
+- Release jobs run in the order `environments` lists, so a failed cell stops the releases listed after it until a merge or rerun
 
 ## [04]-[SENDS]
 
@@ -62,19 +66,20 @@ Nothing crosses between environments but what a vendor carries:
 
 Adding a region is one value or one environment, and the plan derives the move:
 
-| [INDEX] | [STEP]          | [WRITES]                                                      | [PLAN_DERIVES]                    |
+| [INDEX] | [GROWTH]        | [WRITES]                                                      | [PLAN_DERIVES]                    |
 | :-----: | :-------------- | :------------------------------------------------------------ | :-------------------------------- |
 |  [01]   | Reach elsewhere | One machine row in another region                             | Replicas, proxy, Tunnel connector |
 |  [02]   | Residency       | `residency` of the environment                                | Move of every store outside it    |
 |  [03]   | Tenant cell     | `environment('<name>', { zone, label, residency, machines })` | Every app, store, and route       |
 
-- App rows, app code, and tests change at no step
+- App rows, app code, and tests change at no growth
 - New cells take their first release from the backend's apps at their first apply, and their stores start empty
 
 ## [06]-[RESTORES]
 
-Tried restores run where the data may go:
+Tried restores of an environment with a `residency` run where the data may go:
 - Each runs on an expiring machine of the environment's own machine vendor in its location, sized from the backup, never on a production machine
 - Expiring restore machines need a vendor billing by the hour or finer whose destroy stops billing
 - Environments of owned machines alone restore on their owned machine with most room, which `plan` lists as shared with production for the restore's length
-- GitHub-hosted runners sit outside every residency, so no tried restore runs on one
+- GitHub-hosted runners sit outside every residency, so no tried restore of such an environment runs on one
+- Environments with no `residency` take the hosted runner where the backup fits, else an expiring machine

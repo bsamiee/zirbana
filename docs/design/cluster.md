@@ -1,6 +1,6 @@
 # [CLUSTER]
 
-K3s over an environment's machines under `scheduling: 'cluster'`: its install and upgrade as plan steps, what each thing becomes, how Kubernetes places, keeps, and probes it, and the objects the `kubernetes` crate records.
+K3s over an environment's machines under `scheduling: 'cluster'`: its install and upgrade as operations, what each thing becomes, how Kubernetes places, keeps, and probes it, and the objects the `kubernetes` crate records.
 
 ## [01]-[CLUSTER]
 
@@ -8,12 +8,14 @@ Every cluster is K3s that this product installs on an environment's declared mac
 - Environments never share a cluster, since a machine sits in one environment
 - `'cluster'` over one machine is valid, since K3s runs every control plane component in one process
 - K3s servers need 2 cores and 2 GB of memory, and an agent 512 MB
-- Nodes run the containerd K3s packages, and no Docker setting applies to them
+- Nodes run every workload on K3s's embedded containerd, and Docker on a node serves sandboxes alone, so no Docker setting reaches a Pod
 - No consumer meets the cluster's container runtime, and app rows never name the cluster
 - Schema and engine hold `'cluster'` from the first release, and a change of `scheduling` is a move the plan derives
+- Both runtimes stay on each machine until every move and release that change derives passes its `Cutover`, so no source retires before its data moves
 
 Every cluster starts on embedded etcd with `--cluster-init`:
 - Its servers are the machines of the location holding most of its machines, 3 where that location holds 3 or more, else one
+- Owned machines take their `country` as their location, and those stating none count as one location of their own
 - Every other machine joins as an agent
 - Servers are kept by name and changed one member at a time while quorum holds
 - K3s snapshots etcd to the environment's backup bucket by `--etcd-s3`, and the server token sits in the secret store
@@ -28,15 +30,15 @@ Each node takes K3s's flags from its machine row:
 - `--kube-apiserver-arg` and `--kubelet-arg` each turn on `ContainerStopSignals` through `feature-gates`
 - Node labels name its machine and its location, which placement and spread read
 
-## [02]-[STEPS]
+## [02]-[INSTALL]
 
 Install and upgrade are operations of the plan graph over each node's SSH connection, as k0sctl splits them into phases:
 1. Facts: each node's distribution, kernel, K3s release, and server or agent role, read into observed records
-2. Validation: every node reachable, its ranges held, and its location known, else the plan refuses naming the node
+2. Validation: each existing node reachable and its ranges held, else the plan refuses naming the node, and a node the plan creates by its deferred `Read`
 3. Install: servers first, the first with `--cluster-init`, then each agent with the server token, each by K3s's install script at a pinned release
 4. Upgrade: one node at a time, servers first, each cordoned, drained, upgraded, and uncordoned once its node reports `Ready`
 
-- Each upgrade step is an operation with its own `Gate`, so an interrupted upgrade resumes at the first node with no outcome
+- Each node's upgrade is an operation with its own `Gate`, so an interrupted upgrade resumes at the first node with no outcome
 - Drains honor each workload's disruption, and a drain past its stop bound fails its operation and blocks every later node
 - K3s's release is the catalog's pin, and a release raising it upgrades every node in the plan that shows it
 - No upgrade controller runs inside the cluster, so every upgrade is a plan a merge approves
@@ -48,7 +50,7 @@ What each thing becomes under `'cluster'`:
 | [INDEX] | [THING]                                                        | [BECOMES]                                                       |
 | :-----: | :------------------------------------------------------------- | :-------------------------------------------------------------- |
 |  [01]   | Process, or container restarting always with a stable lifetime | Deployment, or StatefulSet with a volume                        |
-|  [02]   | Row of neither `on` nor `replicas`                             | DaemonSet, one copy per node                                    |
+|  [02]   | Row with no `replicas`                                         | DaemonSet, one copy per node `on` admits                        |
 |  [03]   | Container restarting on failure with an `attempts` count       | Job, `restartPolicy: OnFailure`, `backoffLimit` of `attempts`   |
 |  [04]   | Any other container                                            | Pod with no controller, `restartPolicy` from its `keep.restart` |
 |  [05]   | Part instance                                                  | Its member's `cluster` form                                     |
@@ -57,8 +59,19 @@ What each thing becomes under `'cluster'`:
 
 - Pods with no controller keep their identity, start, deadline, and last state in the engine's record
 - Counted Jobs take `completions` and `parallelism` of 1, `podReplacementPolicy: Failed`, and no `ttlSecondsAfterFinished`
-- `Failed` replacement waits for a pod to end before its next, so no second copy runs, and no TTL deletes the record the engine reads
-- Housekeeping runs on every node and deletes a Pod past its deadline, and removes an ephemeral Pod at its session's end
+- `Failed` replacement waits for a pod to end before its next, and no TTL deletes the record the engine reads
+- Kubernetes states a Job of one completion can still start its program twice, so a task's correctness rests on its `ZIRBANA_RELEASE` and `ZIRBANA_ATTEMPT`
+- Sandboxes hold no environment, so a sandbox `on` a node runs under that node's Docker beside K3s, an isolated container and never a workload
+- Kubernetes holds no restore and gVisor's containerd shim no checkpoint, so Docker's checkpoint under `runsc` is the one pause a sandbox takes
+- Its creation installs Docker on the node as on a machine, its `daemon.json` adding `ip-forward-no-drop`, so Docker leaves the `FORWARD` policy pods use
+- K3s's containerd answers at `/run/k3s/containerd/containerd.sock`, and Docker at `/var/run/docker.sock` with its own containerd at `/run/containerd`
+- Docker's chains (`DOCKER`, `DOCKER-USER`) sit beside kube-proxy's `KUBE-*` and flannel's `FLANNEL-*`, written through the baseline's one iptables backend
+- Docker's `default-address-pools` sit outside `10.192.0.0/10`, so no sandbox bridge meets a node's pod or service range
+- Restore is Docker's start with `checkpoint=<name>`, which bollard's `StartContainerOptions` cannot carry, since Docker's specification omits that parameter
+- Engine sends that one request over its own Docker transport through `hyper`'s `client::conn::http1`, decoding the answer by its status at the boundary
+- Trial: a sandbox on a K3s node runs, pauses, and restores while every Pod keeps its networking, which holds both runtimes' rules apart
+- Housekeeping on each node deletes a Pod of that node past its deadline, and an ephemeral one at its session's end, through the Kubernetes API
+- It calls as that node's kubelet, which NodeRestriction lets delete Pods bound to its own node, so no node holds another credential
 - Renewal of an expiring Pod counts bytes it received from any address but its node's, read from conntrack accounting
 - Node baselines turn conntrack accounting on by `nf_conntrack_acct`
 - Kubelet probes reach a Pod from its node's address, so leaving that address out keeps the meaning of activity under both values of `scheduling`
@@ -78,7 +91,7 @@ Under `'cluster'` Kubernetes places, from the one requirements model the engine 
 |  [01]   | Stated resources       | `resources.requests`, `limits.memory` at the request, measured writes as ephemeral storage                   |
 |  [02]   | GPUs                   | `nvidia.com/gpu` limit and `runtimeClassName: nvidia`                                                        |
 |  [03]   | Spread                 | `topologySpreadConstraints`, `maxSkew: 1`, `DoNotSchedule`, `nodeTaintsPolicy: Honor`, hostname and location |
-|  [04]   | `on`                   | Node selector on the machine label of each machine it names                                                  |
+|  [04]   | `on`                   | Required node affinity, `In` over the machine label of each machine it names                                 |
 |  [05]   | Stateful machine       | Node selector on the machine label of the recorded machine, and its volume's node affinity                   |
 |  [06]   | Which replica leaves   | `controller.kubernetes.io/pod-deletion-cost` from the lowered-count order                                    |
 |  [07]   | What the scheduler did | Each pod's node read back and recorded as observed                                                           |
@@ -111,7 +124,7 @@ What each field becomes:
 |  [04]   | `ready`    | Startup probe bounded by `within`, and a readiness probe                                              |
 |  [05]   | `stop`     | `within` as `terminationGracePeriodSeconds`, `signal` as `lifecycle.stopSignal` with `os.name: linux` |
 
-- `'login'` under `'cluster'` is refused, since a node holds no person's session
+- `'login'` on a container is refused under both values of `scheduling`, since a machine holds no person's session
 - Daemons under a cluster keep every field, a systemd unit on their node
 - `apply` waits on a rollout's progress, and a Deployment's `Progressing` condition with reason `ProgressDeadlineExceeded` fails its `Gate`
 
@@ -119,26 +132,27 @@ What each field becomes:
 
 Kubelets run every probe, and the engine reads their outcome and never probes a pod itself:
 
-| [INDEX] | [READY]    | [PROBE]                                                                                    |
-| :-----: | :--------- | :----------------------------------------------------------------------------------------- |
-|  [01]   | `{ http }` | `httpGet` at the pod address, 200 to 399 passing, redirects counted as success, TLS unread |
-|  [02]   | `{ tcp }`  | `tcpSocket`, passing on a connect                                                          |
-|  [03]   | `{ exec }` | `exec` inside the container, passing on exit 0                                             |
-|  [04]   | `'notify'` | Refused, since a pod holds no systemd                                                      |
-|  [05]   | Absent     | No probe: a container with no readiness probe is ready once started                        |
+| [INDEX] | [READY]    | [PROBE]                                                                         |
+| :-----: | :--------- | :------------------------------------------------------------------------------ |
+|  [01]   | `{ http }` | `httpGet` at the pod address, 200 to 399 passing, a same-host redirect followed |
+|  [02]   | `{ tcp }`  | `tcpSocket`, passing on a connect                                               |
+|  [03]   | `{ exec }` | `exec` inside the container, passing on exit 0                                  |
+|  [04]   | `'notify'` | Refused, since a pod holds no systemd                                           |
+|  [05]   | Absent     | No probe: a container with no readiness probe is ready once started             |
 
 - Startup probes take `periodSeconds` 1 and `failureThreshold` of `within` in whole seconds, so a start gets `within` before its container restarts
 - Readiness probes take Kubernetes's defaults, `periodSeconds` 10 and `failureThreshold` 3
 - Failed startup probes restart their container under its pod's `restartPolicy`
 - `Gate` reads each pod's `ContainersReady` and `Ready` conditions, and a workload's `Progressing` condition
-- `httpGet` reads 10 KB of a body and accepts a redirect a Docker probe refuses, which `plan` names for each `{ http }` probe under `'cluster'`
+- `httpGet` follows a redirect to its own host and judges where it lands, where a Docker probe passes on the 3xx itself, which `plan` names under `'cluster'`
 
 ## [07]-[OBJECTS]
 
 Cluster objects are records of the `kubernetes` crate, written through `kube` and its `k8s-openapi` feature `v1_37`:
 - Every write is a server-side apply under the stable field manager `zirbana`, and no write forces ownership unless a plan states it
 - Fields another manager owns refuse the write by its conflict, which the plan names with each field and its manager
-- Observation is a server-side apply dry-run under that manager, so the diff of a cluster object stays pure like every other kind
+- Observation reads the live object, and a server-side apply dry-run under that manager renders the wanted object as the API server would store it
+- Diff compares both, so a cluster object's diff stays pure like every other kind
 - Each mutation carries its object's `resourceVersion` and UID as preconditions, read immediately before it
 - Objects carry `zirbana.backend` and `zirbana.environment` labels, the ownership mark a list reads them back by
 - Kubernetes answers `429` with `Retry-After`, which holds the cluster endpoint's limiter until the time it names

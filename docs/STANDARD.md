@@ -251,7 +251,7 @@ One crate owns each concern, `None` where no crate enters:
 |  [54]   | Clients of each OpenAPI vendor, ARM included               | Generated `zirbana-<vendor>-client`, one per vendor            |
 |  [55]   | Corrections of a pinned vendor spec                        | `json-patch`                                                   |
 |  [56]   | Field behavior and resources of Google's protos            | `prost-reflect` over a `protoc` descriptor set                 |
-|  [57]   | Objects of the bucket form sealed to the root key          | `age`                                                          |
+|  [57]   | Objects of the bucket form sealed to operator and CI       | `age`                                                          |
 |  [58]   | Git snapshot                                               | `gix`                                                          |
 |  [59]   | Shell words of a command line                              | `shlex`                                                        |
 |  [60]   | Order of Docker's releases, a lock holder's engine         | `semver`                                                       |

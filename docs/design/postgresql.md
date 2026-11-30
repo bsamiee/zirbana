@@ -6,21 +6,22 @@ PostgreSQL member of the relational database category, and through its extension
 
 PostgreSQL member uses no outside tool where the server does the job. PostgreSQL 19 has no connection pooler, job scheduler, queue, or DDL export, so pgschema, pgBackRest, and PgBouncer enter its image, and a queue and a stream are SQL of the worker's own:
 
-| [INDEX] | [CONCERN]                   | [PRESET]                                                                     | [DONE_BY]          |
-| :-----: | :-------------------------- | :--------------------------------------------------------------------------- | :----------------- |
-|  [01]   | Version                     | Major 19, held per instance until a writer states `major`                    | Member module      |
-|  [02]   | Image                       | One image per release, built from `postgres:19` with PGDG packages           | This repository    |
-|  [03]   | Extensions                  | Installed in the image, preloaded per instance, created per database         | PGDG packages      |
-|  [04]   | Transport                   | TCP with SCRAM on a Docker network or the private network, vendor TLS hosted | Server             |
-|  [05]   | Pooling                     | Transaction mode, with a direct endpoint beside it                           | PgBouncer          |
-|  [06]   | Roles                       | Migrator and runtime role under `structure`, one owning role without         | Server             |
-|  [07]   | Tuning                      | Memory settings from the instance's memory budget, as server arguments       | `plan`             |
-|  [08]   | Backup                      | Continuous WAL archive, daily full backup with verify, point-in-time restore | Image's pgBackRest |
-|  [09]   | Queue and stream            | Work schema in each database naming a queue or a stream, with no extension   | Worker's own SQL   |
-|  [10]   | Structure                   | Folder of SQL, compared and applied by a one-off container of the image      | Image's pgschema   |
-|  [11]   | Upgrade                     | `pg_upgrade --swap --jobs`, with the old major's image kept in the catalog   | Server             |
-|  [12]   | Telemetry                   | `pg_stat_statements`, and `auto_explain` logging slow plans                  | Server             |
-|  [13]   | Identifiers, checksums, I/O | UUIDv7, data checksums on, asynchronous I/O                                  | Server             |
+| [INDEX] | [CONCERN]                   | [PRESET]                                                                       | [DONE_BY]          |
+| :-----: | :-------------------------- | :----------------------------------------------------------------------------- | :----------------- |
+|  [01]   | Version                     | Major 19, held per instance until a writer states `major`                      | Member module      |
+|  [02]   | Image                       | One image per release, built from `postgres:19` with PGDG packages             | This repository    |
+|  [03]   | Extensions                  | Installed in the image, preloaded per instance, created per database           | PGDG packages      |
+|  [04]   | Transport                   | TCP with SCRAM on a Docker network or the private network, vendor TLS hosted   | Server             |
+|  [05]   | Pooling                     | Transaction mode, with a direct endpoint beside it                             | PgBouncer          |
+|  [06]   | Roles                       | Migrator and runtime role under `structure`, one owning role without, a reader | Server             |
+|  [07]   | Tuning                      | Memory settings from the instance's memory budget, as server arguments         | `plan`             |
+|  [08]   | Backup                      | Continuous WAL archive, daily full backup with verify, point-in-time restore   | Image's pgBackRest |
+|  [09]   | Queue and stream            | Work schema in each database naming a queue or a stream, with no extension     | Worker's own SQL   |
+|  [10]   | Structure                   | Folder of SQL, compared and applied by a one-off container of the image        | Image's pgschema   |
+|  [11]   | Upgrade                     | `pg_upgrade --swap --jobs`, with the old major's image kept in the catalog     | Server             |
+|  [12]   | Standbys                    | Streaming standbys, failover by a lease                                        | Instance manager   |
+|  [13]   | Telemetry                   | `pg_stat_statements`, and `auto_explain` logging slow plans                    | Server             |
+|  [14]   | Identifiers, checksums, I/O | UUIDv7, data checksums on, asynchronous I/O                                    | Server             |
 
 Pigsty packages PostgreSQL with extensions, pooling, point-in-time recovery, and monitoring preset, and CloudNativePG enables an extension by name from an image catalog, so a member that fixes all of these is an existing product class.
 
@@ -77,7 +78,8 @@ Extensions act at levels Pigsty keeps apart:
 - Request that lists an extension the image lacks, or a name twice, is refused at decode at that entry's path
 - Database keeps every extension it created, and one leaving its request is never dropped
 - Database holding an extension older than the image's takes `ALTER EXTENSION … UPDATE` at the apply that brings the image
-- Request whose form's vendor lacks a listed extension is refused at planning, naming the extension and the vendors that hold it
+- Hosted forms serve an instance only where their vendor holds every extension its requests list
+- Under a form lacking one, such an instance takes its member's self-hosted form, which `plan` prints with the extension that sent it
 
 Image holds, beside the server's own contrib extensions:
 
@@ -152,12 +154,18 @@ Fallback routes each database a share or a fixture's template copy makes. `/etc/
 
 ## [05]-[SHARES]
 
-Database share `n` is spelled from its request's owner in at most 57 bytes, so `n_owner` and `n_mover` fit PostgreSQL's 63-byte names. Its roles follow from `structure`, since an app with no folder creates its own tables and no other actor does, and an app that states a folder changes structure through that folder alone:
+Database share `n` is spelled from its request's owner in at most 57 bytes, so `n_owner`, `n_mover`, and `n_read` fit PostgreSQL's 63-byte names. Its roles follow from `structure`, since an app with no folder creates its own tables and no other actor does, and an app that states a folder changes structure through that folder alone:
 
 | [INDEX] | [REQUEST]      | [ROLES]                                                    | [OWNER]   |
 | :-----: | :------------- | :--------------------------------------------------------- | :-------- |
 |  [01]   | No `structure` | `n`, one login role owning its database and schema         | `n`       |
 |  [02]   | `structure`    | Migrator `n_owner` owning the schema, and runtime role `n` | `n_owner` |
+
+Every share holds reader `n_read` beside those roles, the role `READ_URL` names from its first apply:
+- It holds `CONNECT` on its database and `SELECT` on every table and sequence, granted now and by default privileges of the owner
+- `ALTER ROLE "n_read" IN DATABASE "n" SET default_transaction_read_only = on` makes a write fail as `25006` before privileges are read
+- Its `SELECT` grants alone refuse a write once a session turns that setting off, so no session of it writes
+- Under a standby it reaches the standbys, where PostgreSQL refuses every write, and before one exists it reaches the primary
 
 Share runs as `postgres` on the server's port, each statement after `CREATE DATABASE` connected to database `n`, in this order:
 1. `CREATE ROLE "<role>" LOGIN PASSWORD` for each role `pg_roles` lacks, since PostgreSQL 19 has no `IF NOT EXISTS` for a role
@@ -165,12 +173,13 @@ Share runs as `postgres` on the server's port, each statement after `CREATE DATA
 3. `REVOKE ALL ON DATABASE "n" FROM PUBLIC`
 4. Under `structure`, `GRANT CONNECT, TEMPORARY ON DATABASE "n" TO "n"`, since without `TEMPORARY` a role makes no temporary table, which ORMs use
 5. Under `structure`, default privileges for role `"n_owner"` with no `IN SCHEMA`, as listed below
-6. Bounds of the runtime role
-7. `CREATE EXTENSION IF NOT EXISTS` for each extension of its request that `pg_extension` of the database lacks
-8. Work schema, where the database names a queue or a stream
-9. Structure folder, where the database is fresh
+6. `GRANT CONNECT ON DATABASE "n" TO "n_read"`, its `SELECT` grants, its default privileges, and its read-only setting
+7. Bounds of the runtime role and the reader
+8. `CREATE EXTENSION IF NOT EXISTS` for each extension of its request that `pg_extension` of the database lacks
+9. Work schema, where the database names a queue or a stream
+10. Structure folder, where the database is fresh
 
-`Grant` is an operation of its own after `CreateDatabase`, run connected to that database, since a grant acts in the database it connects to, and it states whether its database takes a structure folder, which decides the runtime role's grants with no comparison of role names.
+Grants of a database are a resource of their own address, `Create` and `Update` of it running after the database's `Create`, connected to that database, since a grant acts in the database it connects to. Its record states whether its database takes a structure folder, which decides the runtime role's grants with no comparison of role names.
 
 Default privileges of `"n_owner"` reach each table, sequence, and function the migrator makes later:
 - `SELECT`, `INSERT`, `UPDATE`, and `DELETE` on tables to `"n"`
@@ -187,7 +196,9 @@ Privilege rules:
 Observation:
 - Share reads `pg_database`, `pg_roles`, `pg_db_role_setting`, `has_database_privilege`, and `shobj_description`
 - Inside the database it reads `pg_extension` and `pg_default_acl`
-- It reads each role's presence and `rolcanlogin` from `pg_roles`, then logs in through PgBouncer's port to database `postgres` as each role that can, with its record's password
+- It reads each role's presence and `rolcanlogin` from `pg_roles`
+- It logs in through PgBouncer's port to its share's database as each role that can, by its record's password
+- Refused authentication, a role with no `rolcanlogin`, and a missing `CONNECT` are distinct observed states, told apart by `pg_roles` and `has_database_privilege`
 
 Observed state maps to operations:
 - Role `pg_roles` lacks -> `CREATE ROLE`
@@ -197,7 +208,8 @@ Observed state maps to operations:
 - `PUBLIC` holding `CONNECT` or `TEMPORARY`, or the runtime role lacking either -> the grants again in database `n`
 - Migrator's default privileges differing from those above -> those statements again in database `n`
 - Fresh database whose owner differs -> `ALTER DATABASE "n" OWNER TO` its migrator or `"n"`, before grants and folder
-- Migrator no `structure` wants, a mover of a database with no work, or a role no share wants -> `NOLOGIN`
+- Migrator no `structure` wants, a mover of a database with no work, or a role no share wants -> `NOLOGIN`, then `pg_terminate_backend` of each of its sessions in `pg_stat_activity`
+- Reader whose grants or read-only setting differ -> its statements again in database `n`
 - Share the record lacks -> its password drawn, then set by its `CREATE ROLE`
 
 Each operation answers a fact of PostgreSQL 19.0 and PgBouncer 1.26.1:
@@ -211,6 +223,8 @@ Each operation answers a fact of PostgreSQL 19.0 and PgBouncer 1.26.1:
 - Migrator over a database `"n"` owns creates nothing in `public`, which belongs to the database's owner
 - Request that gains `structure` over a database it left empty grows that way, where a refusal would leave no command to drop it
 - Retired role is never dropped, and a role that keeps `LOGIN` keeps access no request wants
+- `NOLOGIN` refuses new logins alone and leaves open sessions running, so retirement ends each session of the role
+- PgBouncer's default `auth_query` reads `rolcanlogin`, so a pool of the retired role opens no new server connection
 - No share drops an extension, a database, or a role
 
 Bounds:
@@ -224,6 +238,7 @@ Bounds:
 - Mover's role takes 2 connections per mover replica and one more, since the mover replaces each receiver's connection to each source
 - Each runtime role takes `CONNECTION LIMIT` of its share of the rest, in proportion to the replicas of processes reaching its request
 - Weight of a role is one more than the sum of `replicas` over every process of every app reaching its request, `once` processes included
+- Reader takes its runtime role's weight, counted on each server `READ_URL` reaches: the primary until a standby exists, each standby after
 - That one more is the session `exec` of its app holds, so a request no process reaches keeps one session
 - Shares are refused only where the rest holds less than the sum of the weights
 - Replica rows, machine rows, and budgets move each share at the next apply, and no row states a count
@@ -233,9 +248,7 @@ Bounds:
 - Plan refuses by name a share under its replicas and one, naming the instance's budget, and an app needing more takes a second instance through `serves`
 - App filling its own pool on `URL` is refused by the server past its role's limit
 - `CONNECTION LIMIT` is approximate, and a lowered cap takes effect as held connections close
-- Under CloudNativePG the engine runs each `ALTER ROLE … IN DATABASE … SET` itself, since its managed roles set none
 - At Neon the pooler takes no cap, so a share is its role's `CONNECTION LIMIT` alone
-- Operator form whose pooler takes no per-user row holds a share as `CONNECTION LIMIT` alone, as at Neon
 - Fixture copies' roles take no `CONNECTION LIMIT`, and their server's capacity bounds them
 - `cl_waiting` and `maxwait` of `SHOW POOLS` per role are metrics, alerting before `query_wait_timeout` disconnects a client
 
@@ -263,7 +276,7 @@ Connection of a share procedure:
 Request's `structure` names a folder of SQL that states the whole wanted structure of its database. The diff tool takes SQL, a value built in code would be a second schema language, and delivery stays one merge.
 
 Folder:
-- Relative path with no `..` component, refused at check as `Value` at its decode path otherwise
+- Relative path with no `..` component, refused at decode as `Value` at its path otherwise
 - Joined to its app's folder, a .NET app's being its project file's folder, and a folder outside it is refused at resolution
 - App whose source names no folder, as `image(...)`, reads a relative folder from the folder of the definition file stating it
 - That folder is read as `file(...)` reads one, so a definition reads the same folder from any working folder
@@ -287,7 +300,8 @@ Fresh database (a development database at its first creation, a fixture template
 `CREATE DATABASE` commits outside the folder's transaction, so a hash the record held before the folder kept a failed folder's empty database as applied forever, and one held after refused it forever. A comment issued last in the folder's transaction commits with it, and a failing second folder leaves the first hash in place.
 
 Changes:
-- Database whose comment differs from its folder's hash, or that holds relations under no comment, is changed by the diff tool
+- Every plan diffs the folder against the live structure the diff tool reads from the database, so a hand change reads as `Drifted`
+- Comment's hash names the folder last applied, which the plan prints beside the diff and never takes as proof of the live structure
 - Request that stops stating `structure` over a database holding a comment is refused by name
 - Change that loses data is applied only where `allow` lists its hazard kind, in the diff tool's own words, as a committed value
 - Changes that add are applied before a release replaces any process, since the new release reads what they add
@@ -299,10 +313,16 @@ Diff tool:
 - Pgschema release that maps 19 replaces the patch
 - Built from tag `v2.0.0` at its commit by Go 1.27.4 for the image's platform, and copied into it as `/usr/local/bin/pgschema`
 - Built into the member's image and run as a one-off container of the instance's image on the instance's network
-- `plan` and `apply` take `--plan-host` at the instance and a plan database there, since embedded mode downloads a server at plan time
-- Plan host runs the folder's SQL as written, so its shared-object statements change the instance during `plan` and print no plan line
-- Shared-object statements are `COMMENT ON DATABASE`, `ALTER ROLE`, and `GRANT … ON DATABASE`
-- Folder holding `COMMENT ON DATABASE` is refused at planning, since that comment holds its database's structure hash
+- Its plan host is a helper container of the instance's own image and major, started for one plan with its end in a label, never the instance
+- Plan host takes the folder's SQL into a temporary schema and stub roles of its own, so planning reads the instance and writes nothing there
+- Helper creates each extension the request lists before the plan, since pgschema installs none on a plan host
+- Embedded mode would download a server at plan time, so the plan host is always the member's image
+- Helper touches no object the engine manages and is removed after its plan
+- Atlas's dev database is the same form: a scratch server of the target's engine computes each diff
+- `apply` alone runs the approved plan against the instance, as the migrator
+- Folder statements on shared objects are refused at planning by name, since pgschema manages schema objects and no role
+- Shared-object statements are `CREATE ROLE`, `ALTER ROLE`, `DROP ROLE`, `ALTER SYSTEM`, `ALTER DATABASE`, `COMMENT ON DATABASE`, and `GRANT` or `REVOKE` `ON DATABASE`
+- Roles, database settings, and the database's comment are the engine's, the comment holding its database's structure hash
 - `pg-schema-diff` is no candidate: it stops at PostgreSQL 17 and publishes no binary
 - Hazard kinds attach to each planned statement and removals order after the old release, as pg-schema-diff and pgroll order theirs
 
@@ -377,45 +397,78 @@ Supply chain:
 
 Each form of the member and what it holds:
 
-| [INDEX] | [FORM]            | [RESOURCES]                                | [POOLER]                | [BACKUP]                                |
-| :-----: | :---------------- | :----------------------------------------- | :---------------------- | :-------------------------------------- |
-|  [01]   | `machine`         | Server and pooler containers, one volume   | PgBouncer container     | Archive and daily full by pgBackRest    |
-|  [02]   | `cluster`         | StatefulSet of the image, its volume claim | PgBouncer Deployment    | Archive, and a `CronJob` of pgBackRest  |
-|  [03]   | CloudNativePG     | `Cluster` of the image, its volume claims  | CloudNativePG `Pooler`  | Its Barman Cloud plugin                 |
-|  [04]   | `neon.postgres()` | Project per instance, a role per share     | Neon's PgBouncer, fixed | Its history, daily `pg_dump -Fc` beside |
+| [INDEX] | [FORM]              | [RESOURCES]                                | [POOLER]                | [BACKUP]                             |
+| :-----: | :------------------ | :----------------------------------------- | :---------------------- | :----------------------------------- |
+|  [01]   | `machine`           | Server and pooler containers, one volume   | PgBouncer container     | Archive and daily full by pgBackRest |
+|  [02]   | `cluster`           | StatefulSet of the image, its volume claim | PgBouncer Deployment    | Archive, `CronJob` of pgBackRest     |
+|  [03]   | `neon.postgres()`   | Project per instance, a role per share     | Neon's PgBouncer, fixed | Its history, daily `pg_dump -Fc`     |
+|  [04]   | `google.postgres()` | Cloud SQL instance, user per share         | PgBouncer per machine   | Its own, daily `pg_dump -Fc`         |
 
 `cluster`:
 - Server runs the member's image as one StatefulSet, its pooler the same command as on a machine, so one image serves both values of `scheduling`
 - Its pgBackRest archive and backups are the machine form's, a `CronJob` taking the timer's place
-
-CloudNativePG, an operator form selected as any form is:
-- CloudNativePG 1.31.0-rc1 is its first release serving 19, defaulting to `19.0-system-trixie`, and `imageName` names the member's image
-- Its instance manager in each pod drives `postgres`, its WAL archive, its backups, and failover by a primary lease
-- Standbys follow by streaming, and a switchover to an updated standby takes each pausing step inside the window
-- Its `Pooler` takes no per-user row, so a share is its role's `CONNECTION LIMIT` alone
-- Its managed roles set no role parameter, so the engine runs each `ALTER ROLE … IN DATABASE … SET`
-- Preloads are `postgresql.shared_preload_libraries` of its `Cluster`, the machine form's list
-- Its archive and backups go through its Barman Cloud plugin into the environment's backup target, since the operator owns `archive_command`
-- It restores into a new `Cluster` bootstrapped from that plugin's backup to a time, swapped in by its Service
+- Its copies, failover, backup, restore, and upgrade are the engine's own, as on a machine, and no operator runs in the cluster
 
 `neon.postgres()`:
 - Each instance is one Neon project, named and claimed as untaggable hosted objects are, recovered by `listProjects` searched on that name
 - Databases and roles of its shares are made through Neon's API, and a role's password reads back by `getProjectBranchRolePassword`
 - Neon fixes `max_connections` at `max(100, min(4000, floor(CU × 450.61)))` with 7 slots reserved, and its pooler at 0.9 of it
-- Neon holds pgvector 0.8.7 on 19 and no `pg_textsearch`, its BM25 index being `lakebase_text`, so `pg_textsearch` there is refused by name
+- Neon holds pgvector 0.8.7 on 19 and no `pg_textsearch`, its BM25 index being `lakebase_text`, so an instance listing `pg_textsearch` stays self-hosted under it
 - Neon serves major 19, so a company holding 19 moves to it with its hold kept
 - It restores from a Neon branch at a time, which Neon's history holds
 
-## [09]-[MAJOR_UPGRADE]
+`google.postgres()`, Cloud SQL for PostgreSQL, holds every extension the image holds that the search and vector categories need:
+- Each instance is one Cloud SQL instance through `google-cloud-sql-v1`, named as vendor objects are, its `userLabels` its ownership mark, recovered by `Get` of that name
+- Shares are databases and users through `SqlDatabasesService` and `SqlUsersService`, each password drawn by the engine, and its grants and reader by SQL as on a machine
+- `pg_textsearch` takes database flag `cloudsql.enable_pg_textsearch`, which preloads it, and needs PostgreSQL 17 or later
+- `vector` is Cloud SQL's pgvector, created per database as every extension is
+- Apps reach it over TLS at its public address, open to the environment's machines' addresses alone through its authorized networks
+- `POOL_URL` reaches a PgBouncer container of the member's image on each machine, its fallback database at the instance, as on a machine
+- `max_connections` is a database flag the engine sets from the instance's tier, and shares divide it as on a machine
+- Major upgrades patch `databaseVersion` in place inside the window, Cloud SQL's own conversion
+- Restore to a time clones into a side instance by Cloud SQL's point-in-time recovery, then copies the database across as a branch does at Neon
+- `settings.maintenanceWindow` takes the window's weekday of fewest writes and its starting hour
+
+## [09]-[STANDBYS]
+
+`replicas` of a `place` row placing an instance counts its primary and its standbys, one by default, so `place(postgres, { replicas: 3 })` holds a primary and 2 standbys:
+- Copies spread over locations, then machines, under `'machine'` each a container on a machine of its own, under `'cluster'` a pod of its StatefulSet
+- Standbys follow by physical streaming replication from the primary over the private network, each through a physical slot of its own
+- Each standby is made by `pg_basebackup --write-recovery-conf --slot` from the primary as role `streaming_replica`, which holds `REPLICATION` alone
+- `max_slot_wal_keep_size` bounds the WAL a slot holds to the instance's disk headroom, so a standby away past it is made again and fills no disk
+- Writes commit under `synchronous_standby_names = 'ANY 1 (<standbys>)'`, so each acknowledged commit sits on the primary and one standby
+- Instance manager drops a standby gone past one lease from that list and adds it back once it streams again, so a lost standby stops no write
+
+Instance manager is the engine binary run as `zirbana instance-manager`, a daemon on every machine of the environment under `'machine'` and a container of each copy's pod under `'cluster'`:
+- One copy holds the primary's lease, 15 seconds long and renewed every 5, written under `If-Match` of its last version
+- Under `'machine'` the lease is an object of the state bucket, and under `'cluster'` a `coordination.k8s.io` `Lease` of the instance
+- Primaries unable to renew for half a lease stop their server, so no pair of copies accepts writes at once
+- Standbys take the lease a full lease after its last renewal, then promote by `pg_promote()`
+- Only a standby the lease's last renewal named synchronous takes it, so failover loses no acknowledged commit, and with none such no copy promotes
+- That standby is the one of highest replayed LSN among those answering
+- Old primaries rejoin as standbys by `pg_rewind` from the new primary, made again by `pg_basebackup` where `pg_rewind` fails
+- Every failover is a journal entry of the instance and an alert, and `plan` prints each copy's role and replay lag
+
+Endpoints follow the lease:
+- `<instance>.part.internal` answers the primary, written by each machine's instance manager into its CoreDNS `hosts` file, the label `role=primary` selecting it under `'cluster'`
+- `read.<instance>.part.internal` answers every standby, the label `role=standby` under `'cluster'`
+- `URL` and `POOL_URL` reach the primary and `READ_URL` the standbys, each copy running its PgBouncer, so a failover changes no connection value
+- Clients reconnect after a failover, which ends every session of the old primary
+
+Failover by lease is CloudNativePG's, whose instance manager in each pod holds the primary's lease, and the synchronous quorum that drops an absent standby is its `dataDurability: preferred`.
+
+## [10]-[MAJOR_UPGRADE]
 
 Each form states how it converts stored data across a major:
 
-| [INDEX] | [FORM]            | [CONVERSION]                                                          |
-| :-----: | :---------------- | :-------------------------------------------------------------------- |
-|  [01]   | `machine`         | `pg_upgrade --swap --jobs --sync-method=fsync` in a one-off container |
-|  [02]   | `cluster`         | Same `pg_upgrade` in a one-off `Job` over the server's volume claim   |
-|  [03]   | CloudNativePG     | Its declarative major upgrade, a job of the new image over its volume |
-|  [04]   | `neon.postgres()` | Move into a new project at the new major by logical replication       |
+| [INDEX] | [FORM]              | [CONVERSION]                                                          |
+| :-----: | :------------------ | :-------------------------------------------------------------------- |
+|  [01]   | `machine`           | `pg_upgrade --swap --jobs --sync-method=fsync` in a one-off container |
+|  [02]   | `cluster`           | Same `pg_upgrade` in a one-off `Job` over the server's volume claim   |
+|  [03]   | `neon.postgres()`   | Move into a new project at the new major by logical replication       |
+|  [04]   | `google.postgres()` | `databaseVersion` raised in place by Cloud SQL                        |
+
+- `pg_upgrade` converts the primary's folder alone, so each standby is made again from the upgraded primary by `pg_basebackup` inside the window
 
 - Region and `pg_version` are absent from a Neon project's update body, so a `major` raised there is a move
 - After a conversion by `pg_upgrade`, `vacuumdb --all --analyze-in-stages --missing-stats-only` analyzes what it carried no statistics for

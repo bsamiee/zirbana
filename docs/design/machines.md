@@ -5,7 +5,7 @@ Machines an environment places things on: rented machines as vendor kinds, owned
 ## [01]-[MACHINES]
 
 `machine(name, capacity)` holds `id` and `capacity`, the vendor value or `ssh` value its builder takes second:
-- Rented machines are vendor kinds of the graph over their vendor's client, and an owned one is reached by `ssh({ host, user })`
+- Rented machines are vendor kinds of the graph over their vendor's client, and an owned one is reached by `ssh({ host, user, country })`
 - Machines hold capacity alone and name no service, and everything on one beyond its baseline is a container or a declared daemon
 - Machines sit in one environment, so one reverse proxy instance holds their published ports, and a daemon's name holds one environment
 - Check refuses a machine in more than one environment as `Duplicate` of `machine:<name>` by the backend alone
@@ -24,8 +24,9 @@ Machines an environment places things on: rented machines as vendor kinds, owned
 - `| string` alone widens a union to `string` and loses every completion, which the intersection keeps
 
 Owned machines:
-- `ssh({ host, user })` sits in module `zirbana` with tag `ssh`: `host` is an IP address or a host name by the domain label rule
-- `user` of `ssh` is optional, `root` where absent, and `ssh` takes no other field
+- `ssh({ host, user, country })` sits in module `zirbana` with tag `ssh`: `host` is an IP address or a host name by the domain label rule
+- `user` of `ssh` is optional, `root` where absent
+- `country` of `ssh` is optional, an ISO 3166-1 alpha-2 code, since only its owner knows where a machine sits, and `ssh` takes no other field
 - Machines of a vendor with no module are owned machines, bought, renewed, and ended at their vendor by a person
 - Hostinger is one: its API deletes no machine and makes each create a prepaid purchase of a month or more, so no plan can end one it made
 - Hostinger answers a purchase whose payment is still processing with 202 and no setup, so a retried create buys a second machine
@@ -37,7 +38,7 @@ Rented machines need a vendor whose API creates and destroys one with no person,
 
 | [INDEX] | [MODULE]       | [MACHINE]               | [BILLING]                   | [FIRST_BOOT]                      | [LOGIN]                |
 | :-----: | :------------- | :---------------------- | :-------------------------- | :-------------------------------- | :--------------------- |
-|  [01]   | `digitalocean` | Droplet                 | Per second, 60 s minimum    | Cloud-init `user_data`, 64 KiB    | `root`                 |
+|  [01]   | `digitalocean` | Droplet                 | Per second, 60 s or $0.01   | Cloud-init `user_data`, 64 KiB    | `root`                 |
 |  [02]   | `aws`          | EC2 instance            | Per second, 60 s minimum    | Cloud-init `UserData`, 16 KB      | `root` by cloud-config |
 |  [03]   | `azure`        | Virtual machine         | Per second                  | Cloud-init `customData`, 64 KB    | Named user             |
 |  [04]   | `google`       | Compute Engine instance | Per second, 60 s minimum    | Google's guest agent, `ssh-keys`  | Named user             |
@@ -45,7 +46,8 @@ Rented machines need a vendor whose API creates and destroys one with no person,
 
 DigitalOcean's facts hold for every Droplet:
 - Creates answer 202 with an action, and the operation's `Receipt` holds that action, polled by `dropletActions_get`
-- Accounts hold 3 Droplets of at most $48 a month until $50 is prepaid, which a plan of a fourth meets as the vendor's refusal by name
+- Accounts hold the Droplets their trust tier allows, the first tier 3 of at most $48 a month, raised by prepayment or payment history
+- Plans past an account's limit meet the vendor's refusal by name
 - Ports 25, 465, and 587 are blocked on every Droplet with no way to open them, so mail leaves through its vendor's HTTPS API
 - No size is arm64, so an image an arm64 Mac builds for a Droplet builds on the machine's own daemon
 - Stopped Droplets bill in full, so an expiring machine's end destroys its Droplet rather than stopping it
@@ -71,12 +73,17 @@ Each rented machine is a chain of vendor kinds, one graph with the containers pl
 |  [03]   | Firewall        | Firewall       | Security group | Network security group | Firewall rule           |
 |  [04]   | Volume          | Volume         | EBS volume     | Managed disk           | Persistent disk         |
 |  [05]   | Movable address | Reserved IP    | Elastic IP     | Public IP address      | Static external address |
+|  [06]   | Network         | Region's VPC   | Default VPC    | Group, network, subnet | Default network         |
 
-- Order edges run access key, then firewall, then machine, then volume and movable address, then the machine's baseline, then its containers
-- Firewall opens port 22, and 443 and each `{ tcp }` route's port where the machine serves a self-hosted host
+- Order edges run network, then access key, then firewall, then machine, then volume and movable address, then the baseline, then its containers
+- Azure's resource group, virtual network, and subnet are kinds of their own, one each per machine, since each outlives a virtual machine's delete
+- Azure's network interface, OS disk, and public IP take `deleteOption` `Delete` inside the virtual machine, so its delete removes them
+- DigitalOcean places each Droplet in its region's default VPC, and AWS and Google Cloud read the account's default VPC or network at planning
+- Accounts lacking that default network are refused at planning by name, since machines reach each other over the tailnet alone
+- Firewall opens port 22 until the machine's tailnet join passes its `Gate`, then holds 443 and each `{ tcp }` route's port where it serves a self-hosted host
 - Firewalls are a kind of the machine's chain, so a route that opens a port is a change of its machine's firewall the plan shows
-- Volumes hold each stateful instance's store filesystem file where the vendor sells block storage, and a moved instance's target volume is a new one
-- Movable addresses exist where an environment's self-hosted edge names one, and every vendor's form is the address its records name
+- Volume is one per machine where its vendor sells block storage, holding the machine's store filesystem, and grows online by a vendor resize
+- Movable addresses exist on each egress machine and where a self-hosted edge names one, and every vendor's form is the address its records name
 
 Create-only inputs of each machine, a change of any being a replacement:
 
@@ -102,12 +109,15 @@ DigitalOcean's reserved IP holds no tag and no name:
 - Unassigned reserved IPs bill, so a machine removed by plan deletes its address after unassigning it
 
 Ownership marks of each kind:
-- DigitalOcean Droplets, volumes, and firewalls take a tag `zirbana:<backend>`, and Droplets are found again by `droplets_list` with that `tag_name`
-- DigitalOcean firewalls take no tag filter on listing, so recovery matches `firewalls_list` on name
-- AWS, Azure, and Google Cloud kinds take tags or labels `zirbana-backend` and `zirbana-environment`, Google Cloud's firewall rules their `description`, since a rule holds no label
-- Incus instances take `user.zirbana.backend` and `user.zirbana.environment` config keys, which its API searches
+- DigitalOcean Droplets, volumes, and firewalls take tags `zirbana:<backend>` and `zirbana:<backend>:<environment>:<machine>`, names holding no colon
+- Droplets are found again by `droplets_list` with the second `tag_name`, and firewalls, which no tag filter lists, by `firewalls_list` on name and tags
+- AWS, Azure, and Google Cloud kinds take tags or labels `zirbana-backend`, `zirbana-environment`, and `zirbana-machine`
+- Google Cloud's firewall rules take those values in their `description`, since a rule holds no label
+- Incus instances take `user.zirbana.backend`, `user.zirbana.environment`, and `user.zirbana.machine` config keys, which its API searches
 - Names follow `<backend>-<environment>-<machine>`, one label valid at every vendor, since Compute Engine and Azure refuse a dot in a machine's name
+- Names are readable alone, and the marks above prove ownership, since hyphens joining hyphenated names can spell one name twice
 - Joined names past 63 characters are refused at check, naming the backend, environment, and machine
+- Machines of one backend joining to one name are refused at check as `Duplicate` naming both, and one another backend's mark holds at planning
 
 ## [04]-[ACCESS]
 
@@ -118,14 +128,24 @@ Rented machines run Debian 13 and are reached as `root`, or as a named user on A
 - Each machine's access key is an Ed25519 key the engine generates, kept in the secret store by machine name
 - Vendor key objects hold its public half alone
 
+Each machine takes 2 transports in turn, under one host key:
+- Before its tailnet join, the engine reaches a rented machine's public address, and an owned one's `host`, at port 22, where OpenSSH answers
+- OpenSSH takes the machine's access key there, and the join is a baseline operation over that connection
+- After the join passes its `Gate`, the engine, CI, and `connect` reach the machine's tailnet address at port 22, where Tailscale SSH answers
+- Tailscale SSH authorizes by the tailnet policy's `ssh` rules, `accept` for CI's tag and `check` for a person, naming the machine's login user, and takes no client key
+- Tailscale SSH presents the machine's OpenSSH host keys where it reads them, so the one recorded host key checks both transports
+- Then the firewall closes port 22 to public addresses, so no public address reaches sshd once the tailnet does
+- Access keys stay in the secret store and `authorized_keys`, so a machine its tailnet no longer reaches takes a plan that opens port 22 and joins again
+
 Owned machines are reached as their stated `user`, `root` where absent:
 - That user holds passwordless sudo, since the baseline writes system units
-- Every root step and every system file runs on an exec channel under `sh -c 'test "$(id -u)" -eq 0 && exec "$@"; exec sudo -n "$@"'`
-- That wrapper runs the step directly for `root` and through `sudo -n` for a sudo user, so a root machine with no `sudo` takes system files
+- Every command needing root and every system file runs on an exec channel under `sh -c 'test "$(id -u)" -eq 0 && exec "$@"; exec sudo -n "$@"'`
+- That wrapper runs the command directly for `root` and through `sudo -n` for a sudo user, so a root machine with no `sudo` takes system files
 - Its SSH key sits in the secret store by machine name
 
 Host keys are kept in the machine unit's record:
 - Host keys of a rented machine are Ed25519 keys the engine generates and cloud-init writes through `ssh_keys`, their public half kept in that record
+- Google Cloud machines are created with metadata `enable-guest-attributes` `TRUE`, since guest attributes are off by default and hold no host key then
 - Google's guest agent writes its own host keys at first boot and publishes each public half as guest attribute `hostkeys/<type>`
 - On Google Cloud the engine reads `hostkeys/ssh-ed25519` by API before its first connection
 - Host keys of an owned machine are learned at its first `apply` and kept there, and a changed key is refused by name
@@ -138,7 +158,7 @@ One SSH connection per machine holds everything the engine does there:
 - Staged files whose byte count differs from the count sent, or whose write fails, are removed, and a whole one takes its mode and then its name by `mv -f`
 - Mode sent is the permission bits alone, so a mode read from a local file's metadata holds no file type
 - `russh-sftp` does not enter
-- `MaxSessions` of sshd, 10 by default, bounds that machine's endpoint
+- Tailscale SSH holds no session limit, so the machine's processors bound its endpoint after the join, and sshd's `MaxSessions`, 10 by default, before it
 
 ## [05]-[BASELINE]
 
@@ -148,17 +168,30 @@ Every machine holds a fixed baseline, and nothing else is managed on its host:
 - GPU machines add NVIDIA's driver and container toolkit with its CDI specification
 - One converge path over SSH brings a rented and an owned machine to that baseline, so it rises with each release of this product
 - No configuration tool is written anew, and no general package or file management exists
-- Every file and unit the baseline writes is a marked file of its register, so a removed step deletes exactly what it wrote
+- Every file and unit the baseline writes is a marked file of its register, so a removed baseline operation deletes exactly what it wrote
 
-Each step of the baseline:
+Each operation of the baseline:
 - Docker Engine is installed by Docker's own convenience script, fetched at a pinned commit with its hash checked, run at the pinned Engine release
 - Deploying computers fetch that script and the machine runs it from standard input, as `sh -s -- --version <release>`, keeping no file of it
 - Kamal, Coolify, Dokploy, and Uncloud install Docker by the same script
-- Docker's step runs only where Docker is absent, its release unread, or older than the pin, so a newer Docker stays
+- Docker's install runs only where Docker is absent, its release unread, or older than the pin, so a newer Docker stays
 - Docker at or past the pin with neither `docker.service` nor `docker.socket` active is started by `systemctl enable --now docker.service`
 - Users other than `root` join group `docker`, and the engine opens a new SSH connection after it, since a session keeps the groups it began with
 - Git comes from the machine's own `apt-get` or `dnf`, which Docker's script serves, since Docker's builder fetches a build's input with Git
-- Store filesystem's unit attaches its file to a loop device and mounts it before Docker or K3s starts
+- Store filesystem's unit mounts the machine's volume, or its root disk's file on a loop device, before Docker or K3s starts
 - `xfsprogs` comes from the machine's own `apt-get` or `dnf`
-- Tailnet join is `tailscaled` in kernel TUN mode with the machine's one-off auth key, since userspace mode routes no container range
+- Tailnet join is `tailscaled` in kernel TUN mode with `--ssh` and the machine's one-off auth key, since userspace mode holds no TUN device to route container ranges
 - Housekeeping timer runs the engine's own Linux binary, which the deploying computer copies to the machine over SSH
+
+Changes that can cut the engine's own connection take confirmed activation, as deploy-rs's magic rollback does:
+- They are the network unit's rules, `tailscaled`'s flags, the exit node, and the firewall's closing of port 22
+- Each writes its files beside a transient systemd timer of 30 seconds, deploy-rs's confirm timeout, restoring the register's previous files and units
+- Engine then opens a new connection over the transport the change leaves, and its success stops the timer, which confirms the change
+- Timers that fire roll the machine back to its previous files, and the operation closes `Failed`, naming the change and the transport that failed
+- Vendor firewalls hold no host timer, so port 22 closes only after the engine reached the machine over the tailnet, which confirms it
+
+Replacing a machine keeps its stored data:
+- Replacements are start first, so the new machine's baseline passes its `Gate` before the old one deletes
+- Its volume detaches and attaches to the new machine within one region, under the stateful instances' fence in their environment's `window`
+- Region changes, and machines holding their store filesystem on a root disk, derive a move of each stateful instance on them, which the plan shows
+- Old machines delete only after every such move's `Cutover`, so source machine, storage, and runtime stay recorded through verification

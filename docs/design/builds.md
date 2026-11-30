@@ -42,7 +42,7 @@ Toolchains come from each ecosystem's own files, else the newest image a base pi
 |  [03]   | `dotnet` | SDK `version` and `rollForward` of `global.json`    | No pinned SDK satisfies the version and roll   |
 |  [04]   | `rust`   | `rust-toolchain.toml`, through rustup in the image  | No such toolchain is installed by rustup       |
 
-- Node takes the newest pinned image `engines.node` admits
+- Node takes the newest pinned image `engines.node` allows
 - Build stage unpacks pnpm's release tarball for its platform, of the release pnpm itself switches to for the workspace
 - No pnpm of the product's own stands in
 - Node 26 images hold no Corepack, and `npm install --global pnpm` once crashed with exit 139 in `node:26.13.1-slim`
@@ -110,10 +110,13 @@ Before a build the engine writes that input as one Git tree object, the snapshot
 - That tree equals the one `git add -A -- <pathspec>` writes from a copied index
 - Without `core.fileMode` the executable bit follows the index entry, off for a new file, since gix's filter pipeline reads it from the disk
 - Without `core.symlinks` a regular file keeps a tracked link's mode, since gix's filter pipeline reads the mode from the disk
-- Submodule gitlinks follow their checkout unless their own `ignore` is `all`, as `git add` does whatever `diff.ignoreSubmodules` says
+- Submodules inside the paths enter as the tree of their checkout, uncommitted work included, written by the same pipeline in place of their gitlink
+- Their blobs are written into the snapshot's repository, so a builder fetches no submodule remote and a submodule asks no credential
+- Large-file storage paths inside the paths enter as their content on disk, a plain blob past the `lfs` filter, so no builder checks out a pointer
 - Unmerged paths outside the pathspecs are refused, since Git writes no tree of an index holding one
 - Tree id names the input and is content-addressed, a Merkle hash over sorted names, modes, and normalized blobs holding no time, owner, or read order
-- In a clean CI checkout that id equals the tree of `HEAD`, shallow or not
+- In a clean CI checkout that id equals the tree of `HEAD`, shallow or not, where no submodule or large-file path lies inside the paths
+- Generated workflows check out with `lfs: true` and `submodules: recursive`, so CI's disk holds what a laptop's does
 - Line-ending and clean-filter conversion can change the bytes on disk under one tree id, and a clean filter set on one computer alone changes the id
 - Definition folder below a repository's root is snapshotted in that repository, as a monorepo holds its definition
 - Its paths are taken under its prefix by `:(top)` pathspecs, so the folder a command runs from changes no snapshot
@@ -125,16 +128,7 @@ Before a build the engine writes that input as one Git tree object, the snapshot
 - That repository is `snapshots/<digest>` of the engine folder, keyed by the folder's path, its `core.worktree` naming the folder
 - Repository with no work tree, or one whose work tree holds no definition folder, is walked the same way, since Git commits nothing of it
 
-Refused inside an app's paths, by name:
-- Files under large-file storage, tracked or untracked, since BuildKit's Git source checks out their pointer file
-- Submodules holding uncommitted work, since their commit leaves that work out
-- Submodules whose remote fetches over a scheme other than `http`, `https`, or `git` with no credential, since a builder fetches each from that remote
-- Submodules nested in a submodule, each read the same way, a relative URL taken against its parent's remote
-- Submodules whose relative URL resolves to no URL, or whose `.gitmodules` URL holds a NUL before gix parses it, which writes it as `%00`
-- Submodules whose remote asks a credential of an anonymous `git ls-remote`, since a builder fetches with none
-- Paths a Jujutsu working-copy commit holds as a conflict, which jj stores as folders a builder would check out as files
-
-Submodules build only where their remote answers an anonymous fetch, so the snapshot asks each distinct remote as a builder would and refuses one asking a credential before any build. Remote `git ls-remote` cannot reach fails the snapshot with Git's own words, and one that answers nothing within 30 seconds fails it naming the command, since the network failing is no fault of the remote. Every refusal and every failed ask of one snapshot is reported together, and a refused snapshot writes no ref and no commit.
+Refused inside an app's paths, by name: paths a Jujutsu working-copy commit holds as a conflict, which jj stores as folders a builder would check out as files, since no content of them is the one a person sees. Every refusal of one snapshot is reported together, and a refused snapshot writes no ref and no commit.
 
 Ref and commit of a snapshot:
 - Engine writes the ref `refs/zirbana/snapshots/<tree>`, which for a clean tree points at `HEAD`
@@ -195,9 +189,9 @@ Root files and closures per base:
 
 ## [04]-[PLAN]
 
-Each image, an app's or a catalog member's, is one typed build plan, a value `image` holds, written as one LLB `pb::Definition` and never as text a frontend parses:
+Each app's image is one typed build plan, a value `image` holds, written as one LLB `pb::Definition` and never as text a frontend parses:
 - Each base's recipe in `image` turns a decoded app into its plan, as Railpack turns a detected source into a plan it writes as LLB
-- Each catalog member's module states its own image's plan, so no member holds a Dockerfile either
+- PostgreSQL's member image is this product's own, built from the Dockerfile beside its module and published, and an app's build never reads it
 - Plan holds the build stage and the run stage, each a list of typed steps, the image's config, and the build's platform
 - Plan holds no snapshot commit, since one tree takes another commit on another computer, and the commit enters only as the LLB is written
 
@@ -230,7 +224,7 @@ Writing the LLB:
 - `image` writes each `pb::Op` over `bollard-buildkit-proto`'s `pb` types, digests each marshalled op by SHA-256, and lists them in dependency order in the `Definition`
 - `bollard-llb` 0.2.0 holds no Git source and no generic source, so it writes no plan
 - Each op's metadata lists the capabilities it uses, which BuildKit checks before solving: `source.git.fullurl`, `source.git.checksum`, `source.image.resolvemode`, `exec.mount.cache`, `exec.mount.cache.sharing`
-- Snapshot's op holds `git.fullurl` with the whole URL, `git.checksum` with the commit, and `git.skipsubmodules` where no gitlink lies inside the paths
+- Snapshot's op holds `git.fullurl` with the whole URL, `git.checksum` with the commit, and `git.skipsubmodules`, since the snapshot holds no gitlink
 - Base image ops hold `image.resolvemode` `local`, so BuildKit takes the image the daemon holds and resolves no registry
 - Cache mounts hold an id of the app and the step, at BuildKit's `shared` sharing
 - Each `ExecOp`'s environment is its image's `Env` read from the daemon by `GET /images/{id}/json`, then `SOURCE_DATE_EPOCH` and the step's `env`
@@ -251,11 +245,9 @@ Each image build is one solve of BuildKit's client-side gateway over gRPC on the
 - `SOURCE_DATE_EPOCH` is the committer time of `HEAD`, or of the snapshot commit where no `HEAD` exists
 - No helper program runs a build, since one solve serves every build route Docker's `/build` endpoint and `docker buildx` offer
 
-Sessions enter only where a build needs one:
-- `type=gha` caches take no session, since BuildKit's `gha` cache reads its token from attributes and never calls the session
-- Secrets, registry caches, and pushes to a registry that asks credentials take a `Control.Session` the engine serves on that connection
-- That session serves `moby.filesync.v1.Auth`, its id in `SolveRequest.Session`, since registry credentials come from a session's `Auth` alone
-- Tunnelled registry asks no credential, so a push to it takes no session
+Builds open no session:
+- `type=gha` caches take none, since BuildKit's `gha` cache reads its token from attributes and never calls the session
+- Driver pulls base images before the solve, and the tunnelled registry and K3s's images ask no credential, so no build meets a registry asking one
 
 Builder fetches the snapshot with Git, which BuildKit does natively, so what is built is exactly what is named and no file is read again:
 - URL is `git://<host>:<port>/<digest>`, `<digest>` the SHA-256 of the repository's path in hex, fetched at ref `refs/zirbana/snapshots/<tree>`
@@ -285,7 +277,12 @@ Platform:
 - Images are built for their machine's architecture, and emulation is never chosen
 - Steps with portable output (a Node bundle, .NET) run on the building daemon's own platform
 - Steps that produce architecture-specific files run on a daemon of the target's architecture, this computer's where it matches
-- Else they run on the target machine's own daemon, over the SSH connection the engine holds, as Kamal's `remote` builder does
+- Else under `'machine'` they run on the target machine's own daemon, over the SSH connection the engine holds, as Kamal's `remote` builder does
+- Else under `'cluster'`, where no node holds a Docker daemon, they run on a BuildKit pod of the pinned `moby/buildkit` image on a node of that architecture
+- That pod takes the host's network, so the node's SSH remote forward serves it the snapshot, and the engine reaches its gRPC by a `kubernetes` port forward
+- Its containerd worker writes the image into K3s's own containerd store, `/run/k3s/containerd/containerd.sock` in namespace `k8s.io`, under the embedded registry's mirrored name
+- K3s's embedded registry serves every image a node's containerd holds under a mirrored name to the other nodes, so no archive is written for it
+- Each platform an environment's nodes hold is built before the release, and placement puts no pod on a node whose platform its artifact lacks
 - Before a solve the driver pulls each base image the daemon lacks, for its own platform and then the build's, with no credential
 - Each base is checked for one exact platform: the platform manifests a containerd store lists available, else a graph store's image `os/architecture`
 - Inspect with no platform answers any platform the daemon holds, so a cross build would otherwise pull its base again at every build
@@ -295,9 +292,8 @@ Platform:
 Cache of a build in CI:
 - Builds in a GitHub job export and import their cache by the solve's `type=gha` entry, `version=2`, `scope` the app's name, and `mode=max`
 - Its `token` and `url_v2` come from `ACTIONS_RUNTIME_TOKEN` and `ACTIONS_RESULTS_URL`, which the job's `github-script` step exports, since no `run` step receives them
-- GitHub's cache service holds 10 GB per repository, evicted least recently used
+- GitHub's cache holds the repository's configured size, 10 GB by default, evicting the least recently used past it
 - Runner daemons whose image store is a graph driver are refused by name from `/info`'s `driver-type`, since Moby registers `gha` under the containerd image store alone
-- Under another code host a build exports its cache to the account's registry with `mode=max`, through a session the engine serves
 
 ## [06]-[REBUILD]
 
@@ -307,7 +303,7 @@ Rebuilds are decided by a hash over an app's typed build plan, which holds each 
 - Image digests decide no rebuild, since identical builds can differ in digest
 - For a base's default build an app's paths are its closure, so a change in them rebuilds it and a change outside them rebuilds nothing of it
 - Where an app states `build`, any change in the snapshot runs its build, and its `cache` folders keep an unaffected build short
-- Releases follow only where the layer digests of the built image differ from those of the one running
+- Releases follow only where the built image's layer digests or the config fields its plan sets differ from those of the one running
 - `plan` compares the hash with the `zirbana.build` label of the current image and states for each app which case rebuilds it
 - Only `apply` builds, and `up` runs apps through `exec` with no image
 
@@ -364,3 +360,5 @@ Each source value takes `test`, an argument list defaulting to its base's conven
 |  [02]   | Capabilities missing refuse a definition | Each op kind of a plan solved on Docker 29 and on `moby/buildkit` of the pinned release       |
 |  [03]   | Plan loses a layer hit                   | Unrelated change: every copy and exec step `CACHED`, as the snapshot's commit alone changes   |
 |  [04]   | Remote daemon misses the snapshot        | One build on a machine through its remote forward, and a second fetching new objects alone    |
+|  [05]   | Cluster node of another platform         | BuildKit pod on an arm64 node builds its image, and another node pulls it from that peer      |
+|  [06]   | Snapshot drops a submodule or large file | Uncommitted submodule edit and an LFS file inside the paths: the built image holds both bytes |

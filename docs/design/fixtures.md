@@ -5,7 +5,8 @@ Fixture is a part value started for one block of test code, by the engine, in ev
 ## [01]-[FIXTURES]
 
 - Every fixture is the part value an app declares, started from its member's catalog image with that member's extensions and settings
-- Every request under `needs` takes a fixture, so no category holds a part a test cannot start
+- Every request under `needs` naming a part or an integration takes a fixture, so no category holds a part a test cannot start
+- Process reference takes none, since another app's process is app code a test starts and passes by its own address
 - Tested servers equal deployed ones, a fixture server's durability settings aside
 - Fixtures are ephemeral: the engine starts one at its line and removes it at the end of the block that binds it, and no state unit knows it
 - Test in any language takes a fixture by key as `fixtures.<key>` of its app's file, the declared part value with its `structure` folder from the definition root
@@ -38,7 +39,7 @@ Choice by what a test needs:
 |  [03]   | Database on a production-like server     | One server per run, a fresh database per test | `fixture(part)`, the default         |
 |  [04]   | Control of a server process              | One container per fixture                     | `fixture(part, { instance: 'own' })` |
 
-Row [04] serves a test that pauses a server or cuts its network, which needs a container no other test shares.
+`instance: 'own'` serves a test that pauses a server or cuts its network, which needs a container no other test shares.
 
 ## [02]-[VALUES]
 
@@ -101,24 +102,40 @@ Template:
 
 Copy per scope:
 - Each copy's number comes from the sequence `fixtures` of database `postgres`, and the copy is `<template>_<n>`
-- Role `<template>_<n>` of the copy logs in with a fresh password and is a member of the template's role
+- Each role the share procedure gives its request is made per copy with a fresh password, a member of the template's role of that kind
+- Under `structure` the copy so holds migrator `<template>_<n>_owner`, runtime role `<template>_<n>`, and reader `<template>_<n>_read`
+- Values name the runtime role and the reader as a deployed share's do, so a test reaches the database with an app's own rights
 - Each copy is `CREATE DATABASE "<template>_<n>" OWNER "<template>_<n>" TEMPLATE "<template>" STRATEGY WAL_LOG`
 - Database grants are made per copy, every right revoked from `PUBLIC`, since a copy takes no grant of its template database
 - `FILE_COPY` is slower than `WAL_LOG` in every timed case
-- At its scope's end the copy is dropped `WITH (FORCE)`, then its role
+- At its scope's end the copy is dropped `WITH (FORCE)`, then its roles
 
 ## [04]-[OTHER_PARTS]
 
 Each other request's fixture is a fresh share of its member on the run's server of that member, made by that member's own share procedure, spelled `<spelling>_<n>`, and dropped at the end of its scope. `instance: 'own'` gives it a container of its member per test:
-- Within one test, a fixture of a PostgreSQL share is one copy of that share's template database holding its work schema
-- Queue fixture of the same app in the same test names that copy
+- Queue's fixture holds the PostgreSQL request it commits in, so it starts one copy of that share's template holding its work schema
+- That copy's values answer under `needs`, and a separate fixture of that database is a copy of its own, since fixtures share no copy
 - Stream fixtures are one copy of the stream's database holding its work schema, dropped at the end of their scope
-- `cache` and `kv` fixtures are a prefix and its user, on the run's Valkey server of their own request's settings, so a `kv` fixture's keys are never evicted
+- `cache` fixtures are a prefix and its user on the run's cache server, `allkeys-lru` as deployed
+- `kv` fixtures are a prefix and its user on a Valkey server of their own request per run, `noeviction` as deployed, so separate requests share none
+- Each fixture server's `maxmemory` is 75 percent of the `MemTotal` of its Docker endpoint, the budget a fixture server takes
 - `bucket` fixtures are a bucket and its identity, the reverse proxy member publishing the loopback port `ENDPOINT` names, the server none
+- `sqlite` fixtures are a new database file in a folder of their own per scope, its `PATH` that file, removed at the end of their scope
 - `clickhouse` fixtures are a database and its users on the run's ClickHouse server, holding the request's `structure` and each stream's table as a deployed share holds them
 - `identity` fixtures are a project and its clients on the run's Zitadel instance, made as a deployed request's are, its redirects at `http://localhost:<port>`
 - `mail` fixtures are their send queue on a copy, which the run's relay submits to the run's Mailpit, whose capture a test reads
 - `flags` fixtures are a flagd of their own per scope over OFREP, serving each flag at the default its request states
+- `authorization` fixtures are a store on the run's OpenFGA server, its request's model written as a deployed request's is
+- `devices` fixtures are a provisioner on the run's step-ca, which enrolls a test's device as the environment's authority does
+- `mqtt` fixtures are a backend client on the run's Mosquitto, which accepts certificates of that step-ca as a deployed broker does
+- `keys` fixtures are an issuer on the run's gateway, whose management API creates, limits, and revokes keys as deployed
+- `inference` fixtures are a key at the run's gateway, which forwards to each listed provider by the credential the invoking environment holds
+- Model provider credential the invoking environment lacks refuses its fixture by variable, as `exec` refuses a missing secret
+- `webhooks` fixtures are their send queue on a copy, which the run's relay delivers to the endpoints a test registers through its management API
+- `audit` fixtures are their send queue on a copy, which the run's relay writes into the run's audit bucket
+- `webhook` fixtures are the run's relay verifying each request a test signs by its `SECRET` and posts to its `URL`, then committing it to its queue
+- `<vendor>.events` fixtures are their queue on a copy, which the run's relay fills from the vendor sandbox's event list, as under `local`
+- `push` fixtures are their send queue on a copy, which a test reads, since APNs, FCM, and a push service each take a token only a device holds
 - Run's servers of every member share the run's project and network, are made under their own `fixture/<instance>.lock`, and end with the run
 
 ## [05]-[ATTACH]
