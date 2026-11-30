@@ -369,8 +369,8 @@ fn each_user_daemon_past_its_manager_s_open_files_limit_is_refused() -> Result<(
     };
     let want = [refused("net")?, refused("sync")?];
     let observed = Observed { nofile: Some(524_288), ..Observed::default() };
-    let got = planned(Os::Linux, &prefix()?, home(Os::Linux), &daemons(&document, Os::Linux)?, &observed, &Subject::Local).map_err(Vec::from);
-    assert_matches!(got.as_ref().map_err(Vec::as_slice), Err([SupervisorError::Refused(refusals)]) if refusals.iter().eq(&want), "a user manager whose hard limit is 524288 open files");
+    let got = planned(Os::Linux, &prefix()?, home(Os::Linux), &daemons(&document, Os::Linux)?, &observed, &Subject::Local);
+    assert_matches!(&got, Err(failures) if matches!(failures.split_first(), (SupervisorError::Refused(refusals), []) if refusals.iter().eq(&want)), "a user manager whose hard limit is 524288 open files");
     Ok(())
 }
 
@@ -380,9 +380,9 @@ fn each_user_daemon_past_its_manager_s_open_files_limit_is_refused() -> Result<(
 #[case::downloads_itself("/Users/dev/Downloads")]
 fn cwd_under_a_folder_tcc_guards_is_refused_on_a_mac(#[case] cwd: &str) -> Result<(), Failure> {
     let daemon = sole(&sync(&format!(r#","cwd":"{cwd}""#))?, Os::Macos)?;
-    let got = planned(Os::Macos, &prefix()?, home(Os::Macos), &[daemon], &Observed::default(), &Subject::Local).map_err(Vec::from);
+    let got = planned(Os::Macos, &prefix()?, home(Os::Macos), &[daemon], &Observed::default(), &Subject::Local);
     let want = Refusal::Value { rule: Rule::WorkingDirectory, found: cwd.to_owned() };
-    assert_matches!(got.as_ref().map_err(Vec::as_slice), Err([SupervisorError::Refused(refusals)]) if refusals.iter().eq([&want]), "`cwd: '{cwd}'` under home `/Users/dev`");
+    assert_matches!(&got, Err(failures) if matches!(failures.split_first(), (SupervisorError::Refused(refusals), []) if refusals.iter().eq([&want])), "`cwd: '{cwd}'` under home `/Users/dev`");
     Ok(())
 }
 
@@ -393,7 +393,7 @@ fn cwd_under_a_folder_tcc_guards_is_refused_on_a_mac(#[case] cwd: &str) -> Resul
 #[case::linux_documents(Os::Linux, "/home/dev/Documents/sync")]
 fn cwd_outside_the_folders_tcc_guards_on_a_mac_is_planned(#[case] os: Os, #[case] cwd: &str) -> Result<(), Failure> {
     let daemon = sole(&sync(&format!(r#","cwd":"{cwd}""#))?, os)?;
-    let got = planned(os, &prefix()?, home(os), &[daemon], &Observed::default(), &Subject::Local).map_err(Vec::from);
+    let got = planned(os, &prefix()?, home(os), &[daemon], &Observed::default(), &Subject::Local);
     assert_matches!(got, Ok(_), "{os:?}, `cwd: '{cwd}'` under home {}", home(os).display());
     Ok(())
 }

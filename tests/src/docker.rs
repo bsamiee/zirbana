@@ -472,7 +472,7 @@ fn member_built_here_is_pulled_from_each_registry_at_its_manifest_then_built_and
     let routes = containerd.routes.iter().map(ImageSource::to_string).collect::<Vec<_>>();
     let [ghcr, docker] = ["ghcr.io/bsamiee/zirbana-postgres:19", "docker.io/bsamiee/zirbana-postgres:19"].map(|repository| format!("{repository}@{}", containerd.name));
     assert_eq!(routes, [ghcr, docker, "a build of ghcr.io/bsamiee/zirbana-postgres:19 for linux/arm64".to_owned()], "routes on containerd");
-    assert_eq!((graph.routes == containerd.routes, graph.name == graph.digest.to_string(), graph.name != containerd.name), (true, true, true), "graph {graph:?}, containerd {containerd:?}");
+    assert_eq!((graph.routes == containerd.routes, graph.name.parse::<Digest>()? == graph.digest, graph.name != containerd.name), (true, true, true), "graph {graph:?}, containerd {containerd:?}");
     let riscv = platform("riscv64")?;
     assert_matches!(on("riscv64", Store::Containerd)?, Err(ImageError::Unbuilt { platform }) if *platform == riscv, "a platform the pin builds no image of");
     Ok(())

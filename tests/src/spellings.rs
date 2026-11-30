@@ -27,17 +27,14 @@ enum Need {
 
 fn document(apps: &[String]) -> String { format!(r#"{{"schema":"<version>","backend":"studio","apps":[{}]}}"#, apps.join(",")) }
 
-fn app(name: &str, needs: &str) -> String { format!(r#"{{"id":"app:{name}","source":{{"node":{{"folder":"./apps/{name}"}}}},"needs":{needs}}}"#) }
-
 fn private(app: &str, key: &str) -> Result<Owner, Refusal> { Ok(Owner::App { app: Id::try_from(Name::try_new(app)?)?, key: Key::try_new(key)? }) }
 
 fn refused(owner: Owner, field: Field, by: By) -> Refusal { Refusal::Unhonored { subject: Box::new(Subject::Owner(owner)), field, by, within: Box::new(Subject::Local) } }
 
-fn planned(text: &str) -> Result<Result<Resources, NEVec<Refusal>>, Shape> { checked(text).map(|checked| checked.and_then(|document| resolved(&document, Os::Linux))) }
-
 fn kept(text: &str, spell: impl Fn(&Owner, Category) -> String) -> Result<Result<BTreeSet<(String, String)>, NEVec<Refusal>>, Shape> {
-    planned(text).map(|planned| {
-        planned.map(|Resources { containers: _, daemons: _, instances }| {
+    let planned = checked(text).map(|checked| checked.and_then(|document| resolved(&document, Os::Linux)));
+    planned.map(|held| {
+        held.map(|Resources { containers: _, daemons: _, instances }| {
             instances.iter().flat_map(|Instance { category, shares, placed: _ }| shares.iter().map(|share| (instance(*category).to_string(), spell(&share.owner, *category)))).collect()
         })
     })
@@ -107,6 +104,7 @@ proptest! {
             .prop_filter("a key every language's file spells", |key| !matches!(Key::try_new(key.as_str()), Err(Refusal::Value { rule: Rule::Key, found: _ }))),
         need in select(&[Need::Bucket, Need::Queue, Need::Database, Need::Cache, Need::Kv, Need::Stream][..]),
     ) {
+        let app = |named: &str, stated: &str| format!(r#"{{"id":"app:{named}","source":{{"node":{{"folder":"./apps/{named}"}}}},"needs":{stated}}}"#);
         let (needs, member) = match need {
             Need::Bucket => (format!(r#"{{"{key}":{{"bucket":{{}}}}}}"#), "object-storage"),
             Need::Queue => (format!(r#"{{"{key}":"queue"}}"#), "main"),

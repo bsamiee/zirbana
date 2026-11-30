@@ -38,10 +38,9 @@ enum Failure {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn listed(folder: &Path) -> io::Result<BTreeSet<PathBuf>> { fs_err::read_dir(folder)?.map(|entry| Ok(entry?.path())).collect() }
-
 #[test]
 fn a_record_is_written_whole_by_rename_at_mode_0600_under_folders_made_and_read_by_the_next_command() -> Result<(), Failure> {
+    let listed = |folder: &Path| -> io::Result<BTreeSet<PathBuf>> { fs_err::read_dir(folder)?.map(|entry| Ok(entry?.path())).collect() };
     let (runtime, home, backend) = (Builder::new_current_thread().build()?, tempfile::tempdir()?, Name::try_new("tools")?);
     let (folder, next, want) = (home.path().join("ann/.zirbana"), read::<Record>(FULL.as_bytes())?, serde_path_to_error::deserialize::<_, Value>(&mut serde_json::Deserializer::from_str(FULL))?);
     let store = folder.join("store");

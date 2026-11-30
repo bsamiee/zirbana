@@ -29,12 +29,9 @@ fn document(apps: &[String]) -> String { format!(r#"{{"schema":"<version>","back
 
 fn app(name: &str, needs: &str) -> String { format!(r#"{{"id":"app:{name}","source":{{"node":{{"folder":"./apps/{name}"}}}},"needs":{needs}}}"#) }
 
-fn planned(text: &str, system: Os) -> Result<Result<Resources, NEVec<Refusal>>, serde_path_to_error::Error<serde_json::Error>> {
-    checked(text).map(|checked| checked.and_then(|document| resolved(&document, system)))
-}
-
 fn derived(text: &str, system: Os) -> Result<Result<Resources, NEVec<Refusal>>, serde_path_to_error::Error<serde_json::Error>> {
-    planned(text, system).map(|planned| planned.map(|Resources { containers, daemons, instances }| Resources { containers, daemons, instances: sorted(instances) }))
+    let planned = checked(text).map(|checked| checked.and_then(|document| resolved(&document, system)));
+    planned.map(|held| held.map(|Resources { containers, daemons, instances }| Resources { containers, daemons, instances: sorted(instances) }))
 }
 
 const fn alone(instances: Vec<Instance>) -> Resources { Resources { containers: Vec::new(), daemons: Vec::new(), instances } }

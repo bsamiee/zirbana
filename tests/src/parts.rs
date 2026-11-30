@@ -27,8 +27,6 @@ const POOLED: NonZero<u16> = NonZero::new(6380).unwrap();
 
 const S3: NonZero<u16> = NonZero::new(8333).unwrap();
 
-const PING: NonZero<u16> = NonZero::new(8080).unwrap();
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [FIXTURES]
@@ -63,6 +61,7 @@ fn pooler() -> Service {
 fn storage() -> Service { Service { command: nev!["weed".to_owned()], port: S3, ready: Ready::Probe { probe: Probe::Tcp(S3), .. }, stop: Stop { .. }, .. } }
 
 fn proxy() -> Service {
+    const PING: NonZero<u16> = NonZero::new(8080).unwrap();
     let ping = Http { port: PING, path: const { HttpPath::from_static("/ping") } };
     Service { command: nev!["traefik".to_owned()], port: PING, ready: Ready::Probe { probe: Probe::Http(ping), .. }, stop: Stop { .. }, .. }
 }
@@ -203,27 +202,27 @@ fn proxied_parts_on_one_container_port_are_refused_as_a_duplicate_of_that_port()
     ];
     let instance = |name: &str| Name::try_new(name).map(|named| Subject::Thing { kind: Kind::Instance, name: named });
     let duplicate = nev![Refusal::Duplicate { subject: Subject::Port(S3), by: nebts![instance("object-storage")?, instance("archive")?] }];
-    let got = assembled(&tools()?, formed, &[])?.map_err(Vec::from);
-    assert_matches!(got, Err(failures) if matches!(&*failures, [DockerError::Refused(refused)] if *refused == duplicate), "two object storage instances fronted at 8333");
+    let got = assembled(&tools()?, formed, &[])?;
+    assert_matches!(got, Err(failures) if matches!(failures.split_first(), (DockerError::Refused(refused), []) if *refused == duplicate), "two object storage instances fronted at 8333");
     Ok(())
 }
 
 #[test]
 fn part_is_refused_where_a_unit_has_no_kept_port_a_declared_name_or_too_long_a_name() -> Result<(), Failure> {
     let unported = nev![InstancePort { instance: Name::try_new("cache")?, port: SERVED }, InstancePort { instance: Name::try_new("cache-pooler")?, port: POOLED }];
-    let got = parted("cache", nev![server(), pooler()], &[], &[])?.map_err(Vec::from);
-    assert_matches!(got, Err(failures) if matches!(&*failures, [DockerError::Unported { ports }] if *ports == unported), "both ports kept by no record");
+    let got = parted("cache", nev![server(), pooler()], &[], &[])?;
+    assert_matches!(got, Err(failures) if matches!(failures.split_first(), (DockerError::Unported { ports }, []) if *ports == unported), "both ports kept by no record");
     let thing = |kind, name: &str| Name::try_new(name).map(move |named| Subject::Thing { kind, name: named });
     let duplicate = nev![Refusal::Duplicate { subject: thing(Kind::Container, "cache-pooler")?, by: nebts![thing(Kind::Container, "cache-pooler")?, thing(Kind::Instance, "cache")?] }];
     assert_matches!(
-        parted("cache", nev![server(), pooler()], &[(SERVED, 49155), (POOLED, 49156)], &[row("cache-pooler", "", Os::Linux)?, row("cache-replica", "", Os::Linux)?])?.map_err(Vec::from),
-        Err(failures) if matches!(&*failures, [DockerError::Refused(refused)] if *refused == duplicate),
+        parted("cache", nev![server(), pooler()], &[(SERVED, 49155), (POOLED, 49156)], &[row("cache-pooler", "", Os::Linux)?, row("cache-replica", "", Os::Linux)?])?,
+        Err(failures) if matches!(failures.split_first(), (DockerError::Refused(refused), []) if *refused == duplicate),
         "a declared container under the pooler's name, and one under no name of the part"
     );
     let long = nev![Refusal::Value { rule: Rule::Name, found: format!("{}-pooler", "c".repeat(57)) }];
     assert_matches!(
-        parted(&"c".repeat(57), nev![server(), pooler()], &[(SERVED, 49155), (POOLED, 49156)], &[])?.map_err(Vec::from),
-        Err(failures) if matches!(&*failures, [DockerError::Refused(refused)] if *refused == long),
+        parted(&"c".repeat(57), nev![server(), pooler()], &[(SERVED, 49155), (POOLED, 49156)], &[])?,
+        Err(failures) if matches!(failures.split_first(), (DockerError::Refused(refused), []) if *refused == long),
         "an instance of 57 letters, whose pooler's name holds 64"
     );
     Ok(())

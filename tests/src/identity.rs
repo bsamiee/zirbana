@@ -10,12 +10,18 @@ use zirbana_document::{Folder, Http, HttpPath, Id, Key, Kind, Name, Probe, Ready
 // --- [IDENTITIES] ----------------------------------------------------------------------
 
 #[rstest]
-#[case::environment_named_local(|| Ok(Id::<{ Kind::Environment }>::try_from(Name::try_new("local")?)?.to_string()), Err(("environment:local", Kind::Environment)))]
-#[case::app_named_pg(|| Ok(Id::<{ Kind::App }>::try_from(Name::try_new("pg")?)?.to_string()), Err(("app:pg", Kind::App)))]
+#[case::environment_named_local(
+    || Ok(Id::<{ Kind::Environment }>::try_from(Name::try_new("local")?)?.to_string()),
+    Err(Refusal::Value { rule: Rule::Identity(Kind::Environment), found: "environment:local".to_owned() })
+)]
+#[case::app_named_pg(
+    || Ok(Id::<{ Kind::App }>::try_from(Name::try_new("pg")?)?.to_string()),
+    Err(Refusal::Value { rule: Rule::Identity(Kind::App), found: "app:pg".to_owned() })
+)]
 #[case::machine_named_local(|| Ok(Id::<{ Kind::Machine }>::try_from(Name::try_new("local")?)?.to_string()), Ok("machine:local"))]
 #[case::environment_named_production(|| Ok(Id::<{ Kind::Environment }>::try_from(Name::try_new("production")?)?.to_string()), Ok("environment:production"))]
-fn name_its_kind_reserves_builds_no_identity_of_that_kind(#[case] built: fn() -> Result<String, Refusal>, #[case] want: Result<&str, (&str, Kind)>) {
-    let want = want.map(str::to_owned).map_err(|(found, kind)| Refusal::Value { rule: Rule::Identity(kind), found: found.to_owned() });
+fn name_its_kind_reserves_builds_no_identity_of_that_kind(#[case] built: fn() -> Result<String, Refusal>, #[case] want: Result<&str, Refusal>) {
+    let want = want.map(str::to_owned);
     assert_eq!(built(), want, "a name `local` or `pg` refused under the kind reserving it alone");
 }
 
@@ -48,7 +54,7 @@ fn folder_that_is_no_utf8_is_refused_by_the_folder_rule() {
 #[test]
 fn resolved_probe_writes_the_text_its_stated_form_reads_back() -> Result<(), Refusal> {
     let resolved = Http { port: const { NonZero::new(9100).unwrap() }, path: const { HttpPath::from_static("/metrics") } };
-    assert_eq!(resolved.to_string().parse::<Http>()?, Http { port: Some(resolved.port), path: resolved.path }, "a probe holding port 9100");
+    assert_eq!(resolved.to_string().parse::<Http>()?, Http { port: Some(resolved.port), ..resolved }, "a probe holding port 9100");
     Ok(())
 }
 

@@ -639,7 +639,7 @@ fn cargo_closure_is_what_cargo_resolves_and_its_paths_with_their_stubs_load_alon
     node("./apps/blog"),
     workspace(),
     ran,
-    |refused: &ImageError| matches!(refused, ImageError::Unlisted { folder, root } if folder == Path::new("apps/blog") && root.as_os_str().is_empty())
+    |refused: &ImageError| matches!(refused, ImageError::Unlisted { folder, root } if folder == Path::new("apps/blog") && root.is_empty())
 )]
 #[case::pnpm_no_lockfile_at_or_above(
     node("./apps/portfolio"),
@@ -693,7 +693,7 @@ fn cargo_closure_is_what_cargo_resolves_and_its_paths_with_their_stubs_load_alon
     crate_("./crates/legacy", None),
     crates(),
     ran,
-    |refused: &ImageError| matches!(refused, ImageError::Unlisted { folder, root } if folder == Path::new("crates/legacy") && root.as_os_str().is_empty())
+    |refused: &ImageError| matches!(refused, ImageError::Unlisted { folder, root } if folder == Path::new("crates/legacy") && root.is_empty())
 )]
 #[case::cargo_no_lockfile(
     crate_("./apps/tiler", None),
