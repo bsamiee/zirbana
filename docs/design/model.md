@@ -270,11 +270,12 @@ Causes, one variant per relation:
 |  [03]   | `Immutable { paths }` | Changed paths its kind fixes at create, so a replacement |
 |  [04]   | `Drifted { paths }`   | Observed fields differ from last applied at those paths  |
 |  [05]   | `Moved { from }`      | Operation of a move, naming its source's address         |
-|  [06]   | `Unwanted`            | Last applied and no longer wanted                        |
-|  [07]   | `Pending`             | Request journaled with no outcome                        |
-|  [08]   | `InputReplaced`       | Resource of an input address replaced in this plan       |
-|  [09]   | `InputUnknown`        | Input holding an unknown value at plan                   |
-|  [10]   | `Expired`             | Lifetime or deadline passed                              |
+|  [06]   | `Restored { to }`     | Operation of a restore act, naming the time it restores  |
+|  [07]   | `Unwanted`            | Last applied and no longer wanted                        |
+|  [08]   | `Pending`             | Request journaled with no outcome                        |
+|  [09]   | `InputReplaced`       | Resource of an input address replaced in this plan       |
+|  [10]   | `InputUnknown`        | Input holding an unknown value at plan                   |
+|  [11]   | `Expired`             | Lifetime or deadline passed                              |
 
 - Delete of a resource holding data retires it: access revoked, data, volume, and backups kept until a stated delete
 - Plans print each operation by its action's word in lower case, grouped by address, and an address of `NoOp` as `unchanged`
@@ -385,15 +386,15 @@ Ownership divides into what a unit holds and what an operation may change:
 
 Each change expands into ordered operations:
 
-| [INDEX] | [CHANGE]                   | [OPERATIONS]                                                                     |
-| :-----: | :------------------------- | :------------------------------------------------------------------------------- |
-|  [01]   | New resource               | `Create`, `Gate`                                                                 |
-|  [02]   | Changed in place           | `Update`, `Gate`                                                                 |
-|  [03]   | Replace, stop first        | `Delete` of the old identity, `Create`, `Gate`                                   |
-|  [04]   | Replace, start first       | `Create`, `Gate`, `Cutover`, `Delete` of the old identity                        |
-|  [05]   | Move of stored data        | `Create` target, `Copy`, `Verify`, `Fence` source, `Verify`, `Cutover`, `Delete` |
-|  [06]   | Existing resource taken in | `Import`                                                                         |
-|  [07]   | No longer wanted           | `Delete`                                                                         |
+| [INDEX] | [CHANGE]                   | [OPERATIONS]                                                                             |
+| :-----: | :------------------------- | :--------------------------------------------------------------------------------------- |
+|  [01]   | New resource               | `Create`, `Gate`                                                                         |
+|  [02]   | Changed in place           | `Update`, `Gate`                                                                         |
+|  [03]   | Replace, stop first        | `Delete` of the old identity, `Create`, `Gate`                                           |
+|  [04]   | Replace, start first       | `Create`, `Gate`, `Cutover`, `Delete` of the old identity                                |
+|  [05]   | Move of stored data        | `Create` target, `Copy`, `Verify`, `Fence` source, `Copy`, `Verify`, `Cutover`, `Delete` |
+|  [06]   | Existing resource taken in | `Import`                                                                                 |
+|  [07]   | No longer wanted           | `Delete`                                                                                 |
 
 Replacements:
 - Start first holds where no host port or one-holder volume forbids a second copy, stop first elsewhere, which is Uncloud's rule
@@ -403,7 +404,7 @@ Replacements:
 Moves:
 - Changed machines or forms of a stateful instance are a move the plan derives, its merge the consent, and no `moves` row exists
 - Each operation of a move takes cause `Moved { from }`, and the engine records source and target apart from later definition changes
-- `Create`, `Copy`, and the first `Verify` run at the apply after the merge, and `Fence`, the final `Verify`, and `Cutover` wait for the window
+- `Create`, the first `Copy`, and the first `Verify` run at the apply after the merge, and `Fence`, the final `Copy` and `Verify`, and `Cutover` wait for the window
 - Processes whose connection values change take their replacement with cause `InputReplaced`, held from connecting until the final `Verify`
 - Final `Delete` retires the source: its processes go, and its volume and backups stay until `zirbana delete <instance>` after the target's first tried restore
 - Outcomes of a move's operations are its recorded phase, so an interrupted move resumes at its first operation with no outcome

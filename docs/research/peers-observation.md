@@ -50,7 +50,7 @@ Columns of every inventory:
 - Grafana Agent reached end of life on 2025-11-01, and Promtail's long-term support ended in early 2026, each replaced by Alloy (section 08 rows [01] and [02])
 - OBI is Beyla donated to OpenTelemetry in 2025, its v1.0.0 published on 2026-10-30, and Go auto-instrumentation now states that it merges into OBI and is no longer maintained
 - Odigos's repository answered 404 through the GitHub API on 2026-11-29 and a search found no successor
-- Rust holds no zero-code instrumentation: OBI is the one route to spans of a Rust app with no SDK, and its capture of `rustls` traffic is trial [U9] of `observation.md`
+- Rust holds no zero-code instrumentation: OBI is the one route to spans of a Rust app with no SDK, and its capture of `rustls` traffic is unproven
 
 ### [01.2]-[DESIGN]
 
@@ -92,12 +92,12 @@ Columns of every inventory:
 
 ### [01.3]-[CATEGORY]
 
-Strongest peer: the OpenTelemetry Collector, built per machine by `ocb` from its contrib components, which `observation.md` already chose and measured; OBI is the strongest zero-code capture and the one that reaches a Rust app.
+Strongest peer: the OpenTelemetry Collector, built per machine by `ocb` from its contrib components, which `docs/design/observation.md` already chose and measured; OBI is the strongest zero-code capture and the one that reaches a Rust app.
 
-Route: the Collector and OBI run as themselves; the configuration renderer, the manifest, and every join of `observation.md` section 03 are Zirbana's own Rust.
+Route: the Collector and OBI run as themselves; the configuration renderer, the manifest, and every join of `docs/design/observation.md` section 03 are Zirbana's own Rust.
 
 Best ideas to take:
-- Persistent sending queue and file offsets that survive a kill (Collector, `exporterhelper` and `fileconsumer`), held in `observation.md` trial [V1]
+- Persistent sending queue and file offsets that survive a kill (Collector, `exporterhelper` and `fileconsumer`), held in `docs/design/observation.md`
 - File fingerprints over the first bytes of a file in place of inode and path, so a rotated file is never read twice (Collector `fingerprint`, Fluent Bit `chunkio`)
 - Disk buffer per sink with acknowledged deletes (Vector `disk_v2`)
 - Bounded channels end to end, so pressure reaches the producer in place of memory (Rotel, OTAP dataflow)
@@ -105,7 +105,7 @@ Best ideas to take:
 - Whole-trace tail sampling that waits for a trace's last span (Refinery), the field the device fleet of `BRIEF.md` would ask for
 
 What every peer lacks:
-- No pipeline bounds one producer's share of a shared process: each refuses all producers at its memory limit, as trial [V3] of `observation.md` showed for the Collector
+- No pipeline bounds one producer's share of a shared process: each refuses all producers at its memory limit, as `docs/design/observation.md` showed for the Collector
 - No pipeline reads its configuration from a declaration of what runs: every one takes a hand-written file, which Zirbana derives
 - No peer instruments a Rust app with no code, OBI excepted, and OBI's TLS capture of `rustls` is unproven
 
@@ -118,7 +118,7 @@ Paths a deep-mining pass reads:
 - `open-telemetry/opentelemetry-ebpf-instrumentation`: `bpf/generictracer`, `bpf/gotracer`
 - `open-telemetry/opentelemetry-injector`: `src/`
 
-What no peer covers, Zirbana's to build: every join of `observation.md` section 03 written from one statement, the per-machine sizing from measured producer bounds, and the export of act records and `exec` output before a Collector exists.
+What no peer covers, Zirbana's to build: every join of `docs/design/observation.md` section 03 written from one statement, the per-machine sizing from measured producer bounds, and the export of act records and `exec` output before a Collector exists.
 
 Built code and phases it reshapes:
 - `crates/planner/src/variables.rs` sets the `OTEL_*` variables and `crates/planner/src/docker.rs` the `json-file` log driver; both stand, since both follow the Collector's own contract
@@ -170,7 +170,7 @@ Built code and phases it reshapes:
 - Quickwit joined Datadog in January 2025, relicensed to Apache-2.0, and published v0.9.0 in July 2026 as its first numbered release since mid-2024 (section 08 rows [03] and [04])
 - Highlight's hosted services ended on 2026-02-28 under LaunchDarkly, and no self-hosted release followed docker-v0.5.6 (section 08 row [05])
 - HyperDX's repository answers at `ClickHouse/ClickStack`, and Aspire's at `microsoft/aspire`
-- ClickHouse's newest published release on 2026-11-29 was a 26.9 backport; `observation.md` read v26.11.1.2942-stable on 2026-11-24
+- ClickHouse's newest published release on 2026-11-29 was a 26.9 backport; `docs/design/observation.md` read v26.11.1.2942-stable on 2026-11-24
 
 ### [02.2]-[DESIGN]
 
@@ -188,7 +188,7 @@ Built code and phases it reshapes:
 |  [10]   | Traces as Parquet blocks in object storage, TraceQL                               | Hosted form's trace store                                                                           |  Part   |
 |  [11]   | Profiles in object storage                                                        | None: profiles leave the form                                                                       |   No    |
 |  [12]   | Panels over datasources, provisioning files, HTTP API, Git Sync                   | Provisioning formats and the dashboard HTTP API                                                     |   Yes   |
-|  [13]   | Every LGTM member in one image                                                    | None: measured at 1.2 GiB idle in `observation.md`                                                  |   No    |
+|  [13]   | Every LGTM member in one image                                                    | None: measured at 1.2 GiB idle in `docs/design/observation.md`                                                  |   No    |
 |  [14]   | One query builder over ClickHouse tables for all signals, its own Alertmanager    | `pkg/querybuilder`, `pkg/alertmanager`                                                              |   No    |
 |  [15]   | Rust ingest into Parquet on object storage, DataFusion queries                    | `src/compaction`, `src/db`                                                                          |   No    |
 |  [16]   | Schema-on-ClickHouse for all signals, session replay, search syntax               | Its ClickHouse table layout for OTLP                                                                |   No    |
@@ -214,20 +214,20 @@ Built code and phases it reshapes:
 
 ### [02.3]-[CATEGORY]
 
-Strongest peer: VictoriaMetrics, VictoriaLogs, and VictoriaTraces with vmalert, chosen and measured in `observation.md`, idling together at a tenth of one ClickHouse's memory; GreptimeDB is the strongest Rust store holding metrics, logs, and traces in one engine.
+Strongest peer: VictoriaMetrics, VictoriaLogs, and VictoriaTraces with vmalert, chosen and measured in `docs/design/observation.md`, idling together at a tenth of one ClickHouse's memory; GreptimeDB is the strongest Rust store holding metrics, logs, and traces in one engine.
 
-Route: the Victoria stores, vmalert, Alertmanager, and Grafana run as themselves; the read plane of `observation.md` section 05.7 is Zirbana's own, and Mimir, Loki, and Tempo are reached only as Grafana Cloud's hosted form.
+Route: the Victoria stores, vmalert, Alertmanager, and Grafana run as themselves; the read plane of `docs/design/observation.md` is Zirbana's own, and Mimir, Loki, and Tempo are reached only as Grafana Cloud's hosted form.
 
 Best ideas to take:
 - Rule replay over history before a rule is trusted (vmalert `replay.go`), a check `plan` could run on each derived and stated rule
 - `keep_firing_for` and rule state restore (Prometheus `rules/alerting.go`, vmalert over remote read)
 - One query model over every signal (SigNoz `querybuilder`, GreptimeDB's PromQL and SQL over one engine), the shape of the observation interface
-- Log patterns grouped by template (Loki `pkg/pattern`), a reading capability no form of `observation.md` holds
-- In-memory OTLP model keyed by resource (Aspire `Otlp/Model`), a form for `local` that `observation.md` refused for its lack of PromQL and LogsQL
+- Log patterns grouped by template (Loki `pkg/pattern`), a reading capability no form of `docs/design/observation.md` holds
+- In-memory OTLP model keyed by resource (Aspire `Otlp/Model`), a form for `local` that `docs/design/observation.md` refused for its lack of PromQL and LogsQL
 
 What every peer lacks:
 - No store is told what a backend holds: every one waits for data and lets a person write its dashboards, where Zirbana derives both
-- No store bounds one tenant of a shared store by disk the way a backend's apps need it, so `observation.md` gives the instance a loop filesystem of its own
+- No store bounds one tenant of a shared store by disk the way a backend's apps need it, so `docs/design/observation.md` gives the instance a loop filesystem of its own
 - All-in-one products (SigNoz, ClickStack, OpenObserve, OneUptime) take ClickHouse or one process for every signal, idling at 1 to 1.4 GiB where measured
 
 Paths a deep-mining pass reads:
@@ -313,7 +313,7 @@ Strongest peer: Alertmanager for routing, grouping, inhibition, and silences, ru
 Route: Alertmanager and vmalert run as themselves; conditions, derived rules, rendering to PromQL, dashboards, and the relay's issues are Zirbana's own.
 
 Best ideas to take:
-- Multi-window multi-burn-rate alerts from one objective (Sloth `alertwindows`, Pyrra `slo/rules.go`), the form the developer platform's SLO-watched rollouts ask for and `observation.md` section 05.4 lacks
+- Multi-window multi-burn-rate alerts from one objective (Sloth `alertwindows`, Pyrra `slo/rules.go`), the form the developer platform's SLO-watched rollouts ask for and `docs/design/observation.md` lacks
 - Live checks of each rule against the store before it is applied: a rule over a series that never existed is refused (pint `alerts_absent.go`)
 - Builders per language generated from one schema with per-language transforms (cog), which Zirbana's builder generator already does and can compare against
 - Typed dashboards validated by schema before they reach the viewer (Perses), in place of provisioned JSON no check reads
@@ -334,7 +334,7 @@ Paths a deep-mining pass reads:
 - `perses/perses`: `go-sdk/`, `cue/model`
 - `target/goalert`: `escalation/`, `schedule/`
 
-What no peer covers, Zirbana's to build: the condition set of `observation.md` section 05.4, its derived rules and dashboards, one rule file over every form, and alerts as issues through the relay.
+What no peer covers, Zirbana's to build: the condition set of `docs/design/observation.md`, its derived rules and dashboards, one rule file over every form, and alerts as issues through the relay.
 
 Built code and phases it reshapes: none built; phase [O] slices O2 rules and O3 alerts stand, and an SLO condition beside `count`, `ratio`, `percentile`, `current`, and `absent` is a candidate the owner rules on.
 
@@ -379,7 +379,7 @@ Built code and phases it reshapes: none built; phase [O] slices O2 rules and O3 
 |  [09]   | Dead man's switch: a check fails when its ping stops past a grace period       | `hc/api/models.py` state machine of periods and grace                                             |   No    |
 |  [10]   | Grafana Cloud probe agent                                                      | Hosted form's probes                                                                              |   No    |
 |  [11]   | Scripted HTTP and browser checks                                               | None                                                                                              |   No    |
-|  [12]   | Probes in Cloudflare Workers with PostgreSQL state                             | Workers probe form beside decision [587]'s, paths unresolved                                      |   No    |
+|  [12]   | Probes in Cloudflare Workers with PostgreSQL state                             | Workers probe form beside the outside probe's, paths unresolved                                      |   No    |
 |  [13]   | Status page with monitors                                                      | Public status page                                                                                |   No    |
 |  [14]   | Rust probes and a status page from one configuration                           | Probe and page in one Rust binary                                                                 |   No    |
 |  [15]   | Status page                                                                    | None                                                                                              |   No    |
@@ -389,18 +389,18 @@ Built code and phases it reshapes: none built; phase [O] slices O2 rules and O3 
 
 Strongest peer: Gatus, whose endpoints, conditions, GitHub-issue alerts, and suites in one configuration come closest to probes as values of a definition; Upptime is the closest to Zirbana's outside probe on a code host's schedule.
 
-Route: inside probes run as the Collector's `http_check`; the outside probe, its state, and its issues are Zirbana's own (decision [587] of `DESIGN.md`).
+Route: inside probes run as the Collector's `http_check`; the outside probe, its state, and its issues are Zirbana's own (`docs/design/observation.md`).
 
 Best ideas to take:
 - Conditions over status, body, certificate, and response time in one expression per endpoint (Gatus `condition.go`), richer than a status code
 - Dead man's switch with a grace period (Healthchecks), which the Watchdog heartbeat and every schedule of background work can take
 - Results committed per check as history with no store (Upptime), a form for a backend with no telemetry machine yet
-- Static status page published as files (cState), the unserved public status page of `observation.md` section 05.8 row [10]
+- Static status page published as files (cState), the unserved public status page of `docs/design/observation.md`
 - Per-region checkers with agreement before an outage is declared (OpenStatus), so one location's fault is no outage
 
 What every peer lacks:
 - No probe list derives from the routes a backend declares; each takes a hand-written list or a UI
-- No peer bounds its checks by a host's free plan limits (Cloudflare's subrequests and triggers, Actions minutes), which `observation.md` section 05.6 does
+- No peer bounds its checks by a host's free plan limits (Cloudflare's subrequests and triggers, Actions minutes), which `docs/design/observation.md` does
 
 Paths a deep-mining pass reads:
 - `TwiN/gatus`: `config/endpoint/`, `alerting/provider/github`, `watchdog/`
@@ -409,7 +409,7 @@ Paths a deep-mining pass reads:
 - `upptime/upptime`: its workflow templates
 - `prometheus/blackbox_exporter`: `prober/`
 
-What no peer covers, Zirbana's to build: probes derived from routes, inside and outside, their issues through the GitHub App, and a public status page, which `observation.md` leaves unserved.
+What no peer covers, Zirbana's to build: probes derived from routes, inside and outside, their issues through the GitHub App, and a public status page, which `docs/design/observation.md` leaves unserved.
 
 Built code and phases it reshapes: none built; phase [O] slice O3 probes and errors stands, and a status page and heartbeat checks of schedules are candidates the owner rules on.
 
@@ -434,8 +434,8 @@ Built code and phases it reshapes: none built; phase [O] slice O3 probes and err
 |  [13]   | `grafana/faro-web-sdk`                 | Browser SDK                           | Apache-2.0         | v2.15.0                         | 2026-11-23 | Maintained |
 |  [14]   | `highlight/highlight`                  | Error and session product             | Open core          | docker-v0.5.6                   | 2025-08-08 | Dead       |
 
-- `observation.md` read Bugsink 2.6.3 under PolyForm Shield on 2026-11-25; its license file now states portions under separate licenses
-- Sentry self-hosted refuses to install under 14,000 MB and 4 CPUs, and under 7,000 MB with errors alone, as `observation.md` section 04.4 holds
+- `docs/design/observation.md` read Bugsink 2.6.3 under PolyForm Shield on 2026-11-25; its license file now states portions under separate licenses
+- Sentry self-hosted refuses to install under 14,000 MB and 4 CPUs, and under 7,000 MB with errors alone, as `docs/design/observation.md` holds
 - Rustrak, Stackpit, and TrapFall are Rust servers taking Sentry's envelope from any Sentry SDK (section 08 rows [07] to [09])
 
 ### [05.2]-[DESIGN]
@@ -461,7 +461,7 @@ Built code and phases it reshapes: none built; phase [O] slice O3 probes and err
 
 Strongest peer: Sentry's grouping, mined for its strategies, and Rustrak, which rebuilds that grouping in Rust over PostgreSQL.
 
-Route: no error tracker runs; Zirbana keeps errors over OTel as `observation.md` section 05.5 holds (a group hash written by `transform`, counted by `count`, issues through the relay) and mines Sentry and Rustrak for grouping.
+Route: no error tracker runs; Zirbana keeps errors over OTel as `docs/design/observation.md` holds (a group hash written by `transform`, counted by `count`, issues through the relay) and mines Sentry and Rustrak for grouping.
 
 Best ideas to take:
 - Grouping by stack with in-app frame rules and parameterization of messages (Sentry `strategies`, `enhancer`, `parameterization.py`), past Zirbana's top frame of app code alone
@@ -481,7 +481,7 @@ Paths a deep-mining pass reads:
 - `bugsink/bugsink`: `ingest/`, `alerts/`
 - `getsentry/sentry-rust`: its panic integration
 
-What no peer covers, Zirbana's to build: grouping of OTLP exception records across replicas, recurrence from a counter, and issues through the relay, all of `observation.md` section 05.5.
+What no peer covers, Zirbana's to build: grouping of OTLP exception records across replicas, recurrence from a counter, and issues through the relay, all of `docs/design/observation.md`.
 
 Built code and phases it reshapes: none built; phase [O] slice O3 probes and errors stands, and its grouping hash takes Sentry's in-app rules and parameterization once mined.
 
@@ -552,9 +552,9 @@ Built code and phases it reshapes: none built; phase [O] slice O3 probes and err
 |  [59]   | `changesets/changesets`                 | Node versioning                     | MIT           | `@changesets/cli@3.1.0`     | 2026-11-27 | Maintained  |
 
 - `terrateamio/terrateam` answers as `stategraph/stategraph`, and Digger calls itself OpenTaco, its `ee/` folder under a paid license (section 08 row [10])
-- Infracost prices AWS, Azure, and Google alone, as `delivery.md` section 05.8 held at v0.10.50; OpenCost's request for Hetzner prices stands open as issue #3523 (section 08 row [11])
+- Infracost prices AWS, Azure, and Google alone, as it did at v0.10.50; OpenCost's request for Hetzner prices stands open as issue #3523 (section 08 row [11])
 - Loopt, a workflow compiler for TypeScript, Python, Go, and Rust reported on 2026-11-09, has no repository a search found (section 08 row [12])
-- GitLab CI was read in `delivery.md` section 05.1 and not again; Bunnyshell, Spacelift, and env0 are hosted and were not read
+- GitLab CI was not read again; Bunnyshell, Spacelift, and env0 are hosted and were not read
 
 ### [06.2]-[DESIGN]
 
@@ -575,7 +575,7 @@ Built code and phases it reshapes: none built; phase [O] slice O3 probes and err
 |  [13]   | Runner scale sets on Kubernetes                                                    | Runner form under `scheduling: 'cluster'`                                                                                        |  Part   |
 |  [14]   | One EC2 runner per job from labels                                                 | Runner per job on a vendor's machine, a form for tried restores                                                                  |   No    |
 |  [15]   | Hosted runners on its own cloud                                                    | None                                                                                                                             |   No    |
-|  [16]   | Code host with Actions not compatible by design                                    | Its event and permission differences of `delivery.md` section 05.1                                                               |  Part   |
+|  [16]   | Code host with Actions not compatible by design                                    | Its event and permission differences from GitHub's Actions                                                                      |  Part   |
 |  [17]   | Runner for [16]                                                                    | Same role as [12] on Forgejo                                                                                                     |   Yes   |
 |  [18]   | YAML pipelines in containers, Forgejo and GitHub forges                            | None                                                                                                                             |   No    |
 |  [19]   | Pull reconcile of Git manifests: sync waves, hooks, health, pull request generator | `controller/sync.go`, `controller/health.go`, `controller/hook.go`, `applicationset/generators/pull_request.go`, `gitops-engine` |   No    |
@@ -624,19 +624,19 @@ Built code and phases it reshapes: none built; phase [O] slice O3 probes and err
 
 Strongest peers: Argo CD for reconciliation, sync order, and health; Kargo for promotion of one set of artifacts from stage to stage; Argo Rollouts for a release gated by metric analysis; Atlantis for plans in pull requests with locks; actionlint and zizmor for checks of a generated workflow; gh-workflow for typed workflow values in Rust.
 
-Route: GitHub's runner, Forgejo's runner, and OpenTofu run as themselves; the generated workflow, releases, rollback, previews, drift, and cost are Zirbana's own, as `delivery.md` holds.
+Route: GitHub's runner, Forgejo's runner, and OpenTofu run as themselves; the generated workflow, releases, rollback, previews, drift, and cost are Zirbana's own.
 
 Best ideas to take:
 - Health assessment per object and sync waves with hooks (Argo CD `controller/health.go`, `controller/hook.go`), the order of a release's steps
-- Promotion of a fixed artifact set through stages with verification at each (Kargo freight), which `delivery.md` section 05.2 does with one artifacts record
+- Promotion of a fixed artifact set through stages with verification at each (Kargo freight), which Zirbana's release does with one artifacts record
 - Analysis runs over metric queries deciding promote or abort (Argo Rollouts `analysis/`, Flagger `pkg/canary/`), Zirbana's batch watch over vmalert's alerts
 - Activation reverted unless confirmed within a timeout (deploy-rs magic rollback), a guard for a machine baseline change that cuts the engine's own SSH access
 - Typed workflow models and an expression parser in Rust (zizmor's `github-actions-models` and `github-actions-expressions`, gh-workflow), so `generate` checks expressions before GitHub does
 - Expression typing and job graph checks (actionlint `expr_sema.go`, `rule_job_needs.go`), a check the gate can hold over each generated file
 - Per-directory locks and a plan store tied to the pull request (Atlantis `server/core/locking`, `planstore`), close to the store's unit locks
-- Drift reported as an issue from a job in the existing CI (OpenTaco), as decision [new-12] of `delivery.md` does
+- Drift reported as an issue from a job in the existing CI (OpenTaco), as Zirbana's maintenance job does
 - Pull request generator for preview copies (Argo CD `applicationset/generators/pull_request.go`), the shape of `each: 'pull-request'`
-- Offline pricing data shipped beside the tool (c3x), the form `delivery.md` section 05.8 takes for vendors with no price API
+- Offline pricing data shipped beside the tool (c3x), the form Zirbana's cost takes for vendors with no price API
 
 What every peer lacks:
 - Every GitOps controller needs Kubernetes or NixOS and an agent on the target, where Zirbana pushes from CI with no agent (`DESIGN.md` section 24.1)
@@ -686,7 +686,7 @@ Built code and phases it reshapes:
 |  [10]   | Row [03] omits Aspire's standalone telemetry dashboard, and Aspire's repository is now `microsoft/aspire`                    | Aspire                                                             |
 |  [11]   | Row [07] names comin alone of pull agents; deploy-rs and Colmena push to NixOS and deploy-rs reverts unconfirmed activations | deploy-rs, Colmena                                                 |
 
-Releases that moved since `observation.md` and `delivery.md` read them on 2026-11-24 and 2026-11-25: VictoriaLogs v1.54.0 to v1.55.0, its Grafana plugin v0.34.0 to v0.35.0, OpenTelemetry Operator v0.163.0 to v0.164.0, Bugsink 2.6.3 to 2.7.1, `grafana/otel-lgtm` v0.41.1 to v0.41.2, Loki v3.7.10 to v3.7.11, otel-desktop-viewer v0.8.0 to v0.8.3, Infracost v0.10.50 to v0.10.51, and OpenCost v1.121.4 to v1.121.5.
+Releases that moved since their reading on 2026-11-24 and 2026-11-25: VictoriaLogs v1.54.0 to v1.55.0, its Grafana plugin v0.34.0 to v0.35.0, OpenTelemetry Operator v0.163.0 to v0.164.0, Bugsink 2.6.3 to 2.7.1, `grafana/otel-lgtm` v0.41.1 to v0.41.2, Loki v3.7.10 to v3.7.11, otel-desktop-viewer v0.8.0 to v0.8.3, Infracost v0.10.50 to v0.10.51, and OpenCost v1.121.4 to v1.121.5.
 
 ## [08]-[SOURCES]
 
