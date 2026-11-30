@@ -15,7 +15,7 @@ use zirbana_image::{Image, select_acquisitions};
 use zirbana_plan::{Front, InstancePort, Keep};
 use zirbana_shares::traefik::fronted;
 
-use crate::docker::{BRIDGE, Failure, IMAGE, PIN, PROJECT, holding, labels, logs, owned, platform, row, search, tools};
+use crate::body::{BRIDGE, Failure, IMAGE, PIN, PROJECT, holding, labels, logs, owned, platform, row, search, tools};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 

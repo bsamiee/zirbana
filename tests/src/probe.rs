@@ -8,7 +8,7 @@ use rstest::rstest;
 use zirbana_docker::{Gate, Label, helper};
 use zirbana_document::Os;
 
-use crate::docker::{Failure, PIN, logs, search};
+use crate::body::{Failure, PIN, logs, search};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

@@ -1,7 +1,7 @@
 use zirbana_document::Name;
 use zirbana_shares::traefik::routers;
 
-use crate::docker::Failure;
+use crate::body::Failure;
 
 // --- [ROUTERS]
 

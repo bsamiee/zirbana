@@ -6,8 +6,16 @@ description = "Codegen and checks that need the Rust types"
 publish = false
 
 [lib]
+path    = "lib.rs"
 test    = false # Every test reads the crate from its `tests` folder as a consumer does, so the library's own harness would build no test
 doctest = false # No doc comment holds an example to run
+bench   = false # No benchmark exists, so no harness builds
+
+[[bin]]
+name  = "xtask"
+path  = "main.rs"
+test  = false # The binary only parses its arguments and calls the library, which `tests` reads
+bench = false # No benchmark exists, so no harness builds
 
 [dependencies]
 clap.workspace = true
