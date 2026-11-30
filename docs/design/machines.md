@@ -143,8 +143,8 @@ One SSH connection per machine holds everything the engine does there:
 ## [05]-[BASELINE]
 
 Every machine holds a fixed baseline, and nothing else is managed on its host:
-- Under `'machine'`: Docker Engine, Git, the store filesystem, the join to the backend's tailnet, the `tend` system timer, and the daemon units the engine writes
-- Under `'cluster'`: K3s and its cluster baseline in place of Docker Engine, with the same store filesystem, tailnet join, `tend` timer, and daemon units
+- Under `'machine'`: Docker Engine, Git, the store filesystem, the join to the backend's tailnet, the housekeeping timer, and the daemon units the engine writes
+- Under `'cluster'`: K3s and its cluster baseline in place of Docker Engine, with the same store filesystem, tailnet join, housekeeping timer, and daemon units
 - GPU machines add NVIDIA's driver and container toolkit with its CDI specification
 - One converge path over SSH brings a rented and an owned machine to that baseline, so it rises with each release of this product
 - No configuration tool is written anew, and no general package or file management exists
@@ -161,4 +161,4 @@ Each step of the baseline:
 - Store filesystem's unit attaches its file to a loop device and mounts it before Docker or K3s starts
 - `xfsprogs` comes from the machine's own `apt-get` or `dnf`
 - Tailnet join is `tailscaled` in kernel TUN mode with the machine's one-off auth key, since userspace mode routes no container range
-- `tend` timer runs the engine's own Linux binary, which the deploying computer copies to the machine over SSH
+- Housekeeping timer runs the engine's own Linux binary, which the deploying computer copies to the machine over SSH

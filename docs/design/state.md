@@ -138,7 +138,7 @@ Each unit an apply mutates has one lock, the holder claim of its manifest, shape
 - Applies lock each unit they mutate before the basis check, in one order: `account`, then machines, environments, and apps by name
 - One order of locks lets no apply wait on another that waits on it
 - Units a plan only reads take no lock and stay pinned by `(lineage, serial)`
-- `tend`'s certificate renewal takes its environment unit's lock alone
+- Housekeeping's certificate renewal takes its environment unit's lock alone
 - Runs meeting a live claim of another holder exit 75, naming the holder and when its lease lapses
 
 Takeover follows one rule, whoever held the claim:

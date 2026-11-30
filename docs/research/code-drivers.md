@@ -4,35 +4,65 @@ Inventory of `crates/drivers`, read whole on 2026-11-29: 25 files, 4,337 lines, 
 
 ## [01]-[FILES]
 
-Each file, what it does, the DESIGN section it serves, and its verdict:
+Each file, what it does, and the DESIGN section it serves:
 
-| [INDEX] | [PATH]                  | [LINES] | [DOES]                                                    | [DESIGN]          | [VERDICT] | [REASON]                                                      |
-| :-----: | :---------------------- | :-----: | :-------------------------------------------------------- | :---------------- | :-------- | :------------------------------------------------------------ |
-|  [01]   | `../Cargo.toml`         |   68    | Manifest, 52 dependency rows                              | STANDARD 03       | Keep      | Rows follow the ledger; changes follow the rebuilds           |
-|  [02]   | `lib.rs`                |   49    | Module list, exports, file-lock functions                 | ARCHITECTURE 06.5 | Rebuild   | Lock operations sit in `lib.rs`, which holds no operation     |
-|  [03]   | `error.rs`              |   304   | One `DriverError` of 57 variants, `Call`, `At`, refusals  | All               | Rebuild   | One flat error for eleven drivers, coined variant names       |
-|  [04]   | `docker.rs`             |   387   | Custom transport, reads, uploads, every container change  | 17.2, 17.6, 17.9  | Rebuild   | Transport sound; `changed` holds executor decisions           |
-|  [05]   | `docker/access.rs`      |   65    | Linux Docker install and `sg docker` rerun                | 17.3              | Keep      | Follows DESIGN; small duplications                            |
-|  [06]   | `docker/context.rs`     |   88    | Closure reading in a helper container, kept on disk       | 23.3              | Keep      | Sound; no engine command reaches it                           |
-|  [07]   | `docker/guest.rs`       |   82    | Lima fetch, guest listing, `limactl` steps                | 17.4              | Keep      | Lima run as itself, as DESIGN rules                           |
-|  [08]   | `docker/probe.rs`       |   86    | Start gate: health events, probe helper loop              | 18.4              | Keep      | Event-driven, no polling, matches DESIGN                      |
-|  [09]   | `docker/registry.rs`    |   80    | Tunnelled registry start, push, manifest read back        | 23.7              | Rebuild   | Hand HTTP read; unregistry's form removes the registry        |
-|  [10]   | `docker/solve.rs`       |   189   | One `Control.Solve` over h2c, base pulls, status watch    | 23.5              | Rebuild   | No session, cache, or export; lists the whole image store     |
-|  [11]   | `docker/sweep.rs`       |   166   | `tend` reads of Docker, renewals, removals                | 18.6, 19.6        | Keep      | Sound; one duplicated folder listing                          |
-|  [12]   | `fetch.rs`              |   113   | HTTP/1 exchange on a stream, pinned downloads, unpack     | 03, 17.4          | Rebuild   | Hand redirect loop, unchecked tar paths, client per call      |
-|  [13]   | `git.rs`                |   453   | Working-tree snapshot by `gix`, `git daemon` serving      | 23.2, 23.5        | Rebuild   | Logic deep and right; one 300-line function; no engine reader |
-|  [14]   | `machine.rs`            |   53    | Baseline read and four converge steps over SSH            | 16.3              | Rebuild   | Most baseline steps absent; shell text steps                  |
-|  [15]   | `registry.rs`           |   82    | Manifest `HEAD` reads under the planner's judgment        | 17.8              | Keep      | Driver sends, planner judges, as ARCHITECTURE 02.1 rules      |
-|  [16]   | `secrets.rs`            |   47    | Doppler download of one config                            | 22.6              | Rebuild   | Hand client of a vendor API with a published spec             |
-|  [17]   | `share.rs`              |   127   | `Procedure`, record lookups, dispatch per member          | 06.6              | Rebuild   | RustFS refused, Traefik both refused and served               |
-|  [18]   | `share/postgres.rs`     |   457   | Database shares, fixtures, structure folder read          | 07.5, 21.3        | Rebuild   | Connection per step, SQLSTATE text, fixture acts mixed in     |
-|  [19]   | `share/seaweedfs.rs`    |   261   | Bucket shares through presigned S3 and IAM calls          | 09.3, 09.4        | Rebuild   | Bucket options of 09.5 absent, RustFS unserved                |
-|  [20]   | `share/traefik.rs`      |   21    | Proxy routers file read and write                         | 15.4              | Delete    | Routers file is no share, it belongs to the proxy             |
-|  [21]   | `share/valkey.rs`       |   131   | ACL users through `redis`                                 | 08.3              | Keep      | Matches DESIGN; lossy rule mapping, misnamed `Call`           |
-|  [22]   | `ssh.rs`                |   278   | One `russh` client: exec, staging, forwards, `dial-stdio` | 16.2, 17.5        | Keep      | Sound mechanics; no engine command connects a machine yet     |
-|  [23]   | `supervisor.rs`         |   453   | Daemon reads, writes, probes, and the engine folder trim  | 18.4, 19          | Rebuild   | `tend` trim misplaced, `Command` used as a word list          |
-|  [24]   | `supervisor/launchd.rs` |   96    | `launchctl` steps per DESIGN 19.4                         | 19.2, 19.4        | Keep      | Matches DESIGN's exits and order                              |
-|  [25]   | `supervisor/systemd.rs` |   201   | `systemctl` steps per DESIGN 19.4                         | 19.2, 19.4        | Keep      | Matches DESIGN; one contorted property decode                 |
+| [INDEX] | [PATH]                  | [LINES] | [DOES]                                                    | [DESIGN]          |
+| :-----: | :---------------------- | :-----: | :-------------------------------------------------------- | :---------------- |
+|  [01]   | `../Cargo.toml`         |   68    | Manifest, 52 dependency rows                              | STANDARD 03       |
+|  [02]   | `lib.rs`                |   49    | Module list, exports, file-lock functions                 | ARCHITECTURE 06.5 |
+|  [03]   | `error.rs`              |   304   | One `DriverError` of 57 variants, `Call`, `At`, refusals  | All               |
+|  [04]   | `docker.rs`             |   387   | Custom transport, reads, uploads, every container change  | 17.2, 17.6, 17.9  |
+|  [05]   | `docker/access.rs`      |   65    | Linux Docker install and `sg docker` rerun                | 17.3              |
+|  [06]   | `docker/context.rs`     |   88    | Closure reading in a helper container, kept on disk       | 23.3              |
+|  [07]   | `docker/guest.rs`       |   82    | Lima fetch, guest listing, `limactl` steps                | 17.4              |
+|  [08]   | `docker/probe.rs`       |   86    | Start gate: health events, probe helper loop              | 18.4              |
+|  [09]   | `docker/registry.rs`    |   80    | Tunnelled registry start, push, manifest read back        | 23.7              |
+|  [10]   | `docker/solve.rs`       |   189   | One `Control.Solve` over h2c, base pulls, status watch    | 23.5              |
+|  [11]   | `docker/sweep.rs`       |   166   | `tend` reads of Docker, renewals, removals                | 18.6, 19.6        |
+|  [12]   | `fetch.rs`              |   113   | HTTP/1 exchange on a stream, pinned downloads, unpack     | 03, 17.4          |
+|  [13]   | `git.rs`                |   453   | Working-tree snapshot by `gix`, `git daemon` serving      | 23.2, 23.5        |
+|  [14]   | `machine.rs`            |   53    | Baseline read and four converge steps over SSH            | 16.3              |
+|  [15]   | `registry.rs`           |   82    | Manifest `HEAD` reads under the planner's judgment        | 17.8              |
+|  [16]   | `secrets.rs`            |   47    | Doppler download of one config                            | 22.6              |
+|  [17]   | `share.rs`              |   127   | `Procedure`, record lookups, dispatch per member          | 06.6              |
+|  [18]   | `share/postgres.rs`     |   457   | Database shares, fixtures, structure folder read          | 07.5, 21.3        |
+|  [19]   | `share/seaweedfs.rs`    |   261   | Bucket shares through presigned S3 and IAM calls          | 09.3, 09.4        |
+|  [20]   | `share/traefik.rs`      |   21    | Proxy routers file read and write                         | 15.4              |
+|  [21]   | `share/valkey.rs`       |   131   | ACL users through `redis`                                 | 08.3              |
+|  [22]   | `ssh.rs`                |   278   | One `russh` client: exec, staging, forwards, `dial-stdio` | 16.2, 17.5        |
+|  [23]   | `supervisor.rs`         |   453   | Daemon reads, writes, probes, and the engine folder trim  | 18.4, 19          |
+|  [24]   | `supervisor/launchd.rs` |   96    | `launchctl` steps per DESIGN 19.4                         | 19.2, 19.4        |
+|  [25]   | `supervisor/systemd.rs` |   201   | `systemctl` steps per DESIGN 19.4                         | 19.2, 19.4        |
+
+Verdict of each file and its reason:
+
+| [INDEX] | [PATH]                  | [VERDICT] | [REASON]                                                      |
+| :-----: | :---------------------- | :-------- | :------------------------------------------------------------ |
+|  [01]   | `../Cargo.toml`         | Keep      | Rows follow the ledger; changes follow the rebuilds           |
+|  [02]   | `lib.rs`                | Rebuild   | Lock operations sit in `lib.rs`, which holds no operation     |
+|  [03]   | `error.rs`              | Rebuild   | One flat error for eleven drivers, coined variant names       |
+|  [04]   | `docker.rs`             | Rebuild   | Transport sound; `changed` holds executor decisions           |
+|  [05]   | `docker/access.rs`      | Keep      | Follows DESIGN; small duplications                            |
+|  [06]   | `docker/context.rs`     | Keep      | Sound; no engine command reaches it                           |
+|  [07]   | `docker/guest.rs`       | Keep      | Lima run as itself, as DESIGN rules                           |
+|  [08]   | `docker/probe.rs`       | Keep      | Event-driven, no polling, matches DESIGN                      |
+|  [09]   | `docker/registry.rs`    | Rebuild   | Hand HTTP read; unregistry's form removes the registry        |
+|  [10]   | `docker/solve.rs`       | Rebuild   | No session, cache, or export; lists the whole image store     |
+|  [11]   | `docker/sweep.rs`       | Keep      | Sound; one duplicated folder listing                          |
+|  [12]   | `fetch.rs`              | Rebuild   | Hand redirect loop, unchecked tar paths, client per call      |
+|  [13]   | `git.rs`                | Rebuild   | Logic deep and right; one 300-line function; no engine reader |
+|  [14]   | `machine.rs`            | Rebuild   | Most baseline steps absent; shell text steps                  |
+|  [15]   | `registry.rs`           | Keep      | Driver sends, planner judges, as ARCHITECTURE 02.1 rules      |
+|  [16]   | `secrets.rs`            | Rebuild   | Hand client of a vendor API with a published spec             |
+|  [17]   | `share.rs`              | Rebuild   | RustFS refused, Traefik both refused and served               |
+|  [18]   | `share/postgres.rs`     | Rebuild   | Connection per step, SQLSTATE text, fixture acts mixed in     |
+|  [19]   | `share/seaweedfs.rs`    | Rebuild   | Bucket options of 09.5 absent, RustFS unserved                |
+|  [20]   | `share/traefik.rs`      | Delete    | Routers file is no share, it belongs to the proxy             |
+|  [21]   | `share/valkey.rs`       | Keep      | Matches DESIGN; lossy rule mapping, misnamed `Call`           |
+|  [22]   | `ssh.rs`                | Keep      | Sound mechanics; no engine command connects a machine yet     |
+|  [23]   | `supervisor.rs`         | Rebuild   | `tend` trim misplaced, `Command` used as a word list          |
+|  [24]   | `supervisor/launchd.rs` | Keep      | Matches DESIGN's exits and order                              |
+|  [25]   | `supervisor/systemd.rs` | Keep      | Matches DESIGN; one contorted property decode                 |
 
 Verdicts: keep 11, rebuild 13, delete 1. The crate holds no test of its own (`test = false`), and 44 trials under `live-tests/tests` read it.
 
@@ -44,7 +74,9 @@ Engine reach: `crates/cli` names `docker`, `share`, `supervisor`, `registry`, `s
 
 - `lib.rs:11-32` — `locked` and `tried` are file-lock operations in `lib.rs`, which ARCHITECTURE 06.5 keeps for docs, modules, exports, and root shapes; their readers are `crates/cli` and `live-tests`
 - `lib.rs:1` — no crate doc; ARCHITECTURE 06.5 places crate docs in `lib.rs`
-- Crate-wide naming — every function is a past participle (`reached`, `dialed`, `observed`, `changed`, `carried`, `pulled`, `fixed`, `numbered`, `templated`, `tidied`), a forced convention the field uses nowhere; verbs (`connect`, `observe`, `apply`) are the field's form
+- Crate-wide naming:
+  - Every function is a past participle (`reached`, `dialed`, `observed`, `changed`, `carried`, `pulled`, `fixed`, `numbered`, `templated`, `tidied`), a forced convention the field uses nowhere
+  - Verbs (`connect`, `observe`, `apply`) are the field's form
 - Crate-wide — enums `Reach`, `On`, and `At` name one concept, where an act runs: `Reach` (`docker.rs:55`), `On` (`supervisor.rs:46`), and `At` (`error.rs:65`); DESIGN 17.1 calls the first an endpoint
 - Crate-wide — `io::ErrorKind::NotFound` mapped to absence appears 16 times (`sweep.rs:33,57,68,128`, `supervisor.rs:225,282,322,347`, `fetch.rs:98`, `context.rs:33`, `docker/access.rs:32,37`, and more), each a hand copy of one rule
 - Crate-wide — `zirbana_store::client()` builds a new HTTPS client, native root store included, at each call (`registry.rs:28`, `secrets.rs:38`, `machine.rs:40`, `docker/access.rs:39`, `docker/guest.rs:51`); `crates/store/src/exchange.rs:36` loads the roots each time
@@ -62,11 +94,18 @@ Engine reach: `crates/cli` names `docker`, `share`, `supervisor`, `registry`, `s
 
 ### [02.3]-[DOCKER]
 
-- `docker.rs:107-141` — custom transport is the right form: `bollard` 0.21.1 is the newest release (crates.io), `connect_with_custom_transport` hands no `Host` and no version prefix (`bollard-0.21.1/src/docker.rs:704-731`), and `connect_with_ssh` starts the system `ssh` through `openssh` (`Cargo.toml:79-81` of `bollard`)
+- `docker.rs:107-141` — custom transport is the right form:
+  - `bollard` 0.21.1 is the newest release (crates.io)
+  - `connect_with_custom_transport` hands no `Host` and no version prefix (`bollard-0.21.1/src/docker.rs:704-731`)
+  - `connect_with_ssh` starts the system `ssh` through `openssh` (`Cargo.toml:79-81` of `bollard`)
 - `docker.rs:116-119` — `X-Registry-Auth` re-encoded from standard base64 to URL-safe, since `bollard-0.21.1/src/auth.rs:30` encodes `STANDARD`; correct, and a `bollard` defect the engine absorbs
-- `docker.rs:120-130` — each request opens a connection, and on a machine each one starts `docker system dial-stdio` on a new exec channel (`ssh.rs:240-273`); a plan inspecting N containers starts N remote processes (inferred cost)
+- `docker.rs:120-130` — each request opens a connection:
+  - On a machine each one starts `docker system dial-stdio` on a new exec channel (`ssh.rs:240-273`)
+  - Plan inspecting N containers starts N remote processes (inferred cost)
 - `docker.rs:63-68` — `Docker` derefs to `bollard::Docker`, exposing the whole client to every reader; ARCHITECTURE 06.4 keeps `bollard` inside `drivers`, and no `crates/cli` file calls through it today
-- `docker.rs:279-377` — `changed` is a 100-line function of five closures holding executor decisions: route fallback with warnings (`:335-343`), undo on a failed upload (`:280-283`), Compose's recreate order (`:360-372`); Compose v5 keeps these in its executor, and the planner names none of them
+- `docker.rs:279-377` — `changed` is a 100-line function of five closures holding executor decisions:
+  - Route fallback with warnings (`:335-343`), undo on a failed upload (`:280-283`), Compose's recreate order (`:360-372`)
+  - Compose v5 keeps these in its executor, and the planner names none of them
 - `docker.rs:164` — `archived` takes a 5-tuple where `zirbana_catalog::Upload` holds path, uid, gid, and bytes
 - `docker.rs:242-244`, `:292-294`, `docker/context.rs:53-54` — one upload at `/` built at each
 - `docker.rs:228-246` — `written` stages `<path>.staged` and runs `mv -f` by exec, which fails in an image with no `mv` (inferred: distroless images)
@@ -77,7 +116,8 @@ Engine reach: `crates/cli` names `docker`, `share`, `supervisor`, `registry`, `s
 - `docker/solve.rs:59-70` — `Connection` wraps `http2::SendRequest` as a `tower` service; small and needed, since `tonic`'s `transport` feature is off (`Cargo.toml:110` of the workspace)
 - `docker/solve.rs:176-189` — `Control.Status` is read only as a liveness signal; vertexes, logs, and warnings are dropped, so a person sees no build output
 - `docker/solve.rs:133-141` — exporter is `moby` alone, no `cache_exports` or `cache_imports`, and no `Session`
-- `docker/registry.rs:69-80` — tunnelled registry manifest read by hand over a TCP stream and HTTP/1; push answers carry no digest in `bollard-stubs`' `PushImageInfo` (`models.rs:6251-6264`), so the read stands while the registry stands
+- `docker/registry.rs:69-80` — tunnelled registry manifest read by hand over a TCP stream and HTTP/1:
+  - Push answers carry no digest in `bollard-stubs`' `PushImageInfo` (`models.rs:6251-6264`), so the read stands while the registry stands
 - `docker/registry.rs:28` — `WITHIN` of 30 seconds duplicates the limit `registry.rs:27` and `fetch.rs:55` each state again
 - `docker/access.rs:24-35` — `systemctl cat` exit codes decide unit presence, as DESIGN 17.3 states
 - `docker/context.rs:41` — log driver `"none"` as text, `bollard-stubs`' model types it as text
@@ -100,7 +140,8 @@ Engine reach: `crates/cli` names `docker`, `share`, `supervisor`, `registry`, `s
 - `ssh.rs:133` — port 22 fixed, as DESIGN 17.5 states
 - `git.rs:83-388` — `snapshot` is one 300-line function holding nine nested functions, `children` nested twice (`:249`); nesting past 3 at `:183-229` and `:403-411` (inferred count)
 - `git.rs:88` — `stated` reports a tree and a link entry as `Entered::Blob`; `Entered` is a coined name for a tree entry
-- `git.rs:306-326` — anonymous reach of a submodule remote found by `git ls-remote` under a credential helper that writes a file when asked; `gix` asks through `with_credentials`, but its HTTP transports need `curl` or `reqwest`, the latter refused at `.cargo/deny.toml:85`
+- `git.rs:306-326` — anonymous reach of a submodule remote found by `git ls-remote` under a credential helper that writes a file when asked:
+  - `gix` asks through `with_credentials`, but its HTTP transports need `curl` or `reqwest`, the latter refused at `.cargo/deny.toml:85`
 - `git.rs:390-445` — `git daemon --inetd` per connection and the drawn port, DESIGN 23.5's rules
 - `registry.rs:25-82` — Bearer and Basic flow sent by the driver and judged by `zirbana_planner::docker::registry::answered`; `oci-client` (0.18.0) does the same over `reqwest`, which the bans refuse
 - `secrets.rs:26-47` — Doppler download by hand; Doppler publishes an OpenAPI description, and how vendor APIs are reached is being settled
@@ -120,7 +161,8 @@ Engine reach: `crates/cli` names `docker`, `share`, `supervisor`, `registry`, `s
 - `share.rs:55-86` — private `Instance` wraps `zirbana_store::Instance` under the same name; `share.rs:48` `Steps` shares its name with `zirbana_planner::docker::Steps`
 - `share/postgres.rs:315-361` — each step opens and closes its own connection, so one carry of N steps holds N logins
 - `share/postgres.rs:99-102` — SQLSTATE `"08P01"` compared as text to tell a refused login
-- `share/postgres.rs:73-81` — free space and `nofile` read by `COPY FROM PROGRAM` inside the server; `nofile` is the server backend's hard limit, where DESIGN 07.4 sizes `max_client_conn` by the pooler's (inferred equal under one Docker default)
+- `share/postgres.rs:73-81` — free space and `nofile` read by `COPY FROM PROGRAM` inside the server:
+  - `nofile` is the server backend's hard limit, where DESIGN 07.4 sizes `max_client_conn` by the pooler's (inferred equal under one Docker default)
 - `share/postgres.rs:365-413` — `templated`, `fixed`, and `numbered` are fixture acts of DESIGN 21.3 inside the share procedure, each repeating admin connect and close
 - `share/postgres.rs:415-429` — structure folder walk by `ignore` with `standard_filters(false)`, a file read inside a share module
 - `share/postgres.rs:61-68` — `Address` holds ports and a password, no address
@@ -144,28 +186,51 @@ Engine reach: `crates/cli` names `docker`, `share`, `supervisor`, `registry`, `s
 
 ## [03]-[PEERS]
 
-Designs this scope takes, each with its source and the file it changes:
+Designs this scope takes, each with its source:
 
-| [INDEX] | [PEER_DESIGN]                                             | [SOURCE]                                     | [CHANGES]                               |
-| :-----: | :-------------------------------------------------------- | :------------------------------------------- | :-------------------------------------- |
-|  [01]   | Observed state, reconcile, executor split                 | `peers-compute.md` [02], Compose             | `docker.rs` `changed`                   |
-|  [02]   | Missing layers pushed over SSH into the target's store    | `peers-compute.md` [05], unregistry          | `docker/registry.rs`, `docker/solve.rs` |
-|  [03]   | LLB written directly from a plan of steps                 | `peers-compute.md` [05], Railpack            | `docker/solve.rs`                       |
-|  [04]   | Served session with `Auth` for caches and secrets         | `peers-compute.md` [05], `buildkit-client`   | `docker/solve.rs`                       |
-|  [05]   | Register of every file and unit written                   | `peers-compute.md` [01], system-manager      | `machine.rs`, `supervisor.rs`           |
-|  [06]   | Confirmed activation, rollback on lost SSH                | `peers-compute.md` [01], deploy-rs           | `machine.rs`                            |
-|  [07]   | Facts, validation, install, upgrade as phases             | `peers-compute.md` [03], k0sctl              | `machine.rs`                            |
-|  [08]   | Unit diff into stop, start, restart, reload sets          | `peers-compute.md` [01], NixOS               | `supervisor/systemd.rs`                 |
-|  [09]   | Typed systemd reads over D-Bus by `systemd-stdio-bridge`  | `peers-work.md` [03.3], `zbus_systemd`       | `supervisor/systemd.rs`                 |
-|  [10]   | Ready check on an output line, adoption of a process      | `peers-work.md` [03.3], pitchfork            | `supervisor.rs` `answered`              |
-|  [11]   | Field checklist of one block rendered to both supervisors | `peers-work.md` [03.3], Homebrew             | `supervisor.rs`                         |
-|  [12]   | VMM linked in process, trial before ruling                | `peers-compute.md` [04], libkrun             | `docker/guest.rs`                       |
-|  [13]   | Tailnet node in process, once out of preview              | `peers-compute.md` [06], `tailscale-rs`      | `ssh.rs`                                |
-|  [14]   | Per-act record at the protocol layer                      | `peers-compute.md` [06], Warpgate            | `ssh.rs`                                |
-|  [15]   | Declarative roles, `CONNECT` revoked on each database     | `peers-stores.md` [01.1], CloudNativePG      | `share/postgres.rs`                     |
-|  [16]   | IAM and lifecycle calls read in a Rust S3 server          | `peers-stores.md` [04.1], RustFS             | `share/seaweedfs.rs`                    |
-|  [17]   | Warm pools, `Retain` end, dormancy before deletion        | `peers-work.md` [04.3], agent-sandbox, Coder | `docker/sweep.rs`                       |
-|  [18]   | Record MAC, key groups, leases                            | `peers-network.md` [06.3], SOPS, OpenBao     | `secrets.rs`                            |
+| [INDEX] | [PEER_DESIGN]                                             | [SOURCE]                                     |
+| :-----: | :-------------------------------------------------------- | :------------------------------------------- |
+|  [01]   | Observed state, reconcile, executor split                 | `peers-compute.md` [02], Compose             |
+|  [02]   | Missing layers pushed over SSH into the target's store    | `peers-compute.md` [05], unregistry          |
+|  [03]   | LLB written directly from a plan of steps                 | `peers-compute.md` [05], Railpack            |
+|  [04]   | Served session with `Auth` for caches and secrets         | `peers-compute.md` [05], `buildkit-client`   |
+|  [05]   | Register of every file and unit written                   | `peers-compute.md` [01], system-manager      |
+|  [06]   | Confirmed activation, rollback on lost SSH                | `peers-compute.md` [01], deploy-rs           |
+|  [07]   | Facts, validation, install, upgrade as phases             | `peers-compute.md` [03], k0sctl              |
+|  [08]   | Unit diff into stop, start, restart, reload sets          | `peers-compute.md` [01], NixOS               |
+|  [09]   | Typed systemd reads over D-Bus by `systemd-stdio-bridge`  | `peers-work.md` [03.3], `zbus_systemd`       |
+|  [10]   | Ready check on an output line, adoption of a process      | `peers-work.md` [03.3], pitchfork            |
+|  [11]   | Field checklist of one block rendered to both supervisors | `peers-work.md` [03.3], Homebrew             |
+|  [12]   | VMM linked in process, trial before ruling                | `peers-compute.md` [04], libkrun             |
+|  [13]   | Tailnet node in process, once out of preview              | `peers-compute.md` [06], `tailscale-rs`      |
+|  [14]   | Per-act record at the protocol layer                      | `peers-compute.md` [06], Warpgate            |
+|  [15]   | Declarative roles, `CONNECT` revoked on each database     | `peers-stores.md` [01.1], CloudNativePG      |
+|  [16]   | IAM and lifecycle calls read in a Rust S3 server          | `peers-stores.md` [04.1], RustFS             |
+|  [17]   | Warm pools, `Retain` end, dormancy before deletion        | `peers-work.md` [04.3], agent-sandbox, Coder |
+|  [18]   | Record MAC, key groups, leases                            | `peers-network.md` [06.3], SOPS, OpenBao     |
+
+File each design changes:
+
+| [INDEX] | [PEER_DESIGN]                                             | [CHANGES]                               |
+| :-----: | :-------------------------------------------------------- | :-------------------------------------- |
+|  [01]   | Observed state, reconcile, executor split                 | `docker.rs` `changed`                   |
+|  [02]   | Missing layers pushed over SSH into the target's store    | `docker/registry.rs`, `docker/solve.rs` |
+|  [03]   | LLB written directly from a plan of steps                 | `docker/solve.rs`                       |
+|  [04]   | Served session with `Auth` for caches and secrets         | `docker/solve.rs`                       |
+|  [05]   | Register of every file and unit written                   | `machine.rs`, `supervisor.rs`           |
+|  [06]   | Confirmed activation, rollback on lost SSH                | `machine.rs`                            |
+|  [07]   | Facts, validation, install, upgrade as phases             | `machine.rs`                            |
+|  [08]   | Unit diff into stop, start, restart, reload sets          | `supervisor/systemd.rs`                 |
+|  [09]   | Typed systemd reads over D-Bus by `systemd-stdio-bridge`  | `supervisor/systemd.rs`                 |
+|  [10]   | Ready check on an output line, adoption of a process      | `supervisor.rs` `answered`              |
+|  [11]   | Field checklist of one block rendered to both supervisors | `supervisor.rs`                         |
+|  [12]   | VMM linked in process, trial before ruling                | `docker/guest.rs`                       |
+|  [13]   | Tailnet node in process, once out of preview              | `ssh.rs`                                |
+|  [14]   | Per-act record at the protocol layer                      | `ssh.rs`                                |
+|  [15]   | Declarative roles, `CONNECT` revoked on each database     | `share/postgres.rs`                     |
+|  [16]   | IAM and lifecycle calls read in a Rust S3 server          | `share/seaweedfs.rs`                    |
+|  [17]   | Warm pools, `Retain` end, dormancy before deletion        | `docker/sweep.rs`                       |
+|  [18]   | Record MAC, key groups, leases                            | `secrets.rs`                            |
 
 ## [04]-[GAPS]
 

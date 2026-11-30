@@ -2,12 +2,14 @@
 
 Inventory of every peer covering the stores and stateful parts Zirbana presets, for the owner to rule per category: the PostgreSQL preset and its pooling, backup, restore, point-in-time recovery, and major upgrades; structure migrations from declared state; cache and kept key-value; object storage; the analytical store; queue and stream stores; vector stores; and data movement and restores across forms. Zirbana takes no peer as a plugged-in or wrapped tool: each peer is mined in its source and documentation for how it does the job, and Zirbana builds its own form in Rust from the best of each. A peer that is the store itself, or a program a store's image carries, is substrate, and rebuilding it is absurd. Repository facts (license by SPDX id, newest release and its date, archived state, last push) were read through the GitHub API on 2026-11-29 for the repository each row names; prereleases are marked `pre`, a repository with no GitHub release gives its newest tag and that tag's commit date, and a renamed repository gives its new path. Every other fact names a source in section 11. Rows of this file decide nothing.
 
-Columns of each inventory table:
-- `[FORM]` is what the peer ships: crate, Go library, binary, image, operator, extension, or hosted API, and `K8s only` where it runs on Kubernetes alone, which no plain machine or Mac of Zirbana's scope holds
-- `[STANDING]` is maintained (a release or push within 90 days), quiet (no release within a year, pushes continuing), dormant (no push within 90 days), or archived
-- `[MECHANISM]` is how it does the job, in one line
-- `[WORTH_MINING]` is the design to study in its source, and where; a path marked `*` was not read in this pass and is the repository's known layout
-- `[SUBSTRATE]` is `yes` where the peer is the store or a program inside the store's image that Zirbana runs, and `no` where Zirbana rebuilds its job
+Fields of each inventory entry:
+- Form is what the peer ships: crate, Go library, binary, image, operator, extension, or hosted API
+  - `K8s only` marks a peer running on Kubernetes alone, which no plain machine or Mac of Zirbana's scope holds
+- Standing is maintained (a release or push within 90 days), quiet (no release within a year, pushes continuing), dormant, or archived
+  - Dormant means no push within 90 days
+- Mechanism is how it does the job, in one line
+- Worth mining is the design to study in its source, and where; a path marked `*` was not read in this pass and is the repository's known layout
+- Substrate is `yes` where the peer is the store or a program inside the store's image that Zirbana runs, and `no` where Zirbana rebuilds its job
 
 Built code the inventory reads against: `crates/catalog/src/postgres.rs` and `postgres.Dockerfile` (one image of PostgreSQL 19 with PGDG pgvector, PostGIS, pg_partman, pg_textsearch, PgBouncer 1.26.1, pgBackRest 2.60.1, and pgschema v2.0.0 patched to accept 19), `valkey.rs` (Valkey 9.2.1 by digest, one server per `kv()` and one shared cache), `seaweedfs.rs` (SeaweedFS 4.55 `server -s3`), `crates/drivers/src/share/` (`postgres.rs`, `valkey.rs`, `seaweedfs.rs`, `traefik.rs`), `crates/planner/src/share.rs`, and `crates/worker/src/postgres.sql` (the work schema). Backup, restore, point-in-time recovery, structure diffs, major upgrades, and moves are unbuilt: phase [07] slices S14, S15, and S20, phase [08] slice D9, and phase [10] own them.
 
@@ -15,51 +17,350 @@ Built code the inventory reads against: `crates/catalog/src/postgres.rs` and `po
 
 Preset server with extensions, pooling, backup, restore, point-in-time recovery, standby moves, and major upgrades without a person.
 
-| [INDEX] | [PEER]                                          | [FORM]                               | [LICENSE]       | [NEWEST]                                     | [STANDING]                     | [MECHANISM]                                                                                         | [WORTH_MINING]                                                                                                                                                                                                                         | [SUBSTRATE] |
-| :-----: | :---------------------------------------------- | :----------------------------------- | :-------------- | :------------------------------------------- | :----------------------------- | :-------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :---------: |
-|  [01]   | PostgreSQL 19 server                            | Image `postgres:19`, PGDG packages   | PostgreSQL      | 19.0                                         | Maintained                     | The store                                                                                           | None                                                                                                                                                                                                                                   |     yes     |
-|  [02]   | CloudNativePG `cloudnative-pg/cloudnative-pg`   | Operator, K8s only                   | Apache-2.0      | v1.30.2, 2026-11-17; v1.31.0-rc1 pre, 11-25  | Maintained                     | Instance manager in each Pod drives `postgres`, WAL archive, backups, failover by a primary lease   | `pkg/reconciler/majorupgrade/{job,reconciler}.go`, `internal/controller/{backup_controller,cluster_restore,cluster_upgrade,databaserole_controller,pooler_controller,primary_lease,diverged_replicas}.go`, `pkg/management/postgres/{backup,restore,wal}.go` and `archiver/`, `pkg/reconciler/replicaclusterswitch/` |     no      |
-|  [03]   | Barman Cloud plugin `cloudnative-pg/plugin-barman-cloud` | CNPG-I plugin, K8s only     | Apache-2.0      | v0.16.0, 2026-11-09                          | Maintained                     | WAL archive and base backups to object storage through `barman-cloud-*` under CNPG's plugin API     | Plugin's archive and restore commands, and how CNPG's plugin interface splits backup from the operator `*`                                                                                                                             |     no      |
-|  [04]   | Pigsty `pgsty/pigsty`                           | Ansible playbooks on Linux machines  | Apache-2.0      | v4.6.0, 2026-11-13                           | Maintained                     | Roles install PGDG and its own packages, Patroni, PgBouncer, pgBackRest, monitoring, by inventory   | `roles/pgsql/`, `roles/pg_pitr/`, `roles/pg_migration/`, `roles/redis/`, `roles/minio/`; extension levels install, preload, create; default 18, `conf/pg19.yml` a beta template                                                         |     no      |
-|  [05]   | pig `pgsty/pig`                                 | Go binary                            | Apache-2.0      | v1.11.0, 2026-11-12                          | Maintained                     | Extension package manager over Pigsty's repository of 627 extensions, 515 built for 19              | `pgsty/pgext` `db/extension.csv`: availability of each extension per major and OS, a data source for the member's extension enum                                                                                                       |     no      |
-|  [06]   | StackGres `ongres/stackgres`                    | Operator, K8s only                   | AGPL-3.0        | 1.19.5 tag, 2026-11-12                       | Maintained                     | Operator with Patroni, Envoy, sidecar pooler, extensions fetched at run time                        | Extension download into running Pods, and its day-2 operations as objects (`SGDbOps` major upgrade, benchmark, repack) `*`                                                                                                             |     no      |
-|  [07]   | Crunchy PGO `CrunchyData/postgres-operator`     | Operator, K8s only                   | Apache-2.0      | v6.0.2, 2026-06-02; v6.0.4 pre, 11-16        | Maintained                     | Patroni per Pod, pgBackRest repository host, `PGUpgrade` object running `pg_upgrade`                | `internal/controller/pgupgrade/` and pgBackRest repository host layout `*`                                                                                                                                                             |     no      |
-|  [08]   | Zalando operator `zalando/postgres-operator`    | Operator, K8s only, Spilo image      | MIT             | v2.0.3, 2026-10-02                           | Maintained                     | Spilo image bundling Patroni and WAL-G, in-place major upgrade script                               | Spilo `postgres-appliance/major_upgrade/` `*`                                                                                                                                                                                          |     no      |
-|  [09]   | Spilo `zalando/spilo`                           | Image                                | Apache-2.0      | 3.0-p1, 2023-03-10                           | Quiet                          | One image holding Patroni, WAL-G, many majors' binaries for upgrades                                | Image keeping old majors' binaries, which the catalog's kept old-major image matches                                                                                                                                                   |     no      |
-|  [10]   | Percona operator `percona/percona-postgresql-operator` | Operator, K8s only            | NOASSERTION     | v3.1.0, 2026-09-09                           | Maintained                     | Fork of PGO with pgBackRest                                                                         | Little beyond PGO                                                                                                                                                                                                                      |     no      |
-|  [11]   | KubeBlocks `apecloud/kubeblocks`                | Operator, K8s only                   | AGPL-3.0        | v1.0.3-beta.22 pre, 2026-11-10               | Maintained                     | One operator over many engines through an addon definition per engine                               | Engine-neutral addon model (one shape for many stateful members) `*`                                                                                                                                                                   |     no      |
-|  [12]   | Patroni `patroni/patroni`                       | Python daemon beside `postgres`      | MIT             | v4.1.5, 2026-08-12                           | Maintained                     | Leader key in a consensus store (etcd, Consul, ZooKeeper, K8s), standbys follow, failover by lock   | `patroni/ha.py`, `patroni/postgresql/` `*`: leader race, rewind, and the timeline rules a physical-standby move needs                                                                                                                  |     no      |
-|  [13]   | Autobase `autobase-tech/autobase`               | Ansible playbooks, Linux machines    | MIT             | 2.12.0, 2026-11-02                           | Maintained                     | Patroni clusters with pgBackRest or WAL-G and HAProxy by playbook                                   | Its in-place major upgrade playbook with Patroni paused `*`                                                                                                                                                                            |     no      |
-|  [14]   | pg_auto_failover `hapostgres/pg_auto_failover`  | Extension and keeper daemon          | NOASSERTION     | v2.2, 2025-04-03                             | Quiet                          | Monitor node holds a state machine per node, keepers move each node through it                      | Monitor's finite state machine `src/monitor/` `*`                                                                                                                                                                                      |     no      |
-|  [15]   | Stolon `sorintlab/stolon`                       | Go daemons                           | Apache-2.0      | v0.17.0, 2021-09-03                          | Dormant                        | Keeper, sentinel, proxy over etcd or Consul                                                         | None current                                                                                                                                                                                                                           |     no      |
-|  [16]   | pgBackRest `pgbackrest/pgbackrest`              | C binary inside the image            | MIT             | 2.60.1, 2026-11-16                           | Maintained                     | Full, differential, incremental, block-incremental backups, parallel, to S3, Azure, GCS, repos many | `src/command/{backup,restore,archive,verify,expire,manifest}/`; 2.60.1 marks 19 `release: false` in `build/postgres.yaml`                                                                                                              |     yes     |
-|  [17]   | WAL-G `wal-g/wal-g`                             | Go binary                            | NOASSERTION     | v3.0.10, 2026-11-17                          | Maintained                     | WAL push and fetch and delta backups to object storage, one binary per engine                       | `internal/databases/postgres/` `*`: delta backups by page LSN, parallel WAL prefetch                                                                                                                                                   |     no      |
-|  [18]   | Barman `EnterpriseDB/barman`                    | Python server                        | GPL-3.0         | 3.21.0, 2026-11-18                           | Maintained                     | Backup server pulling WAL by streaming or `archive_command`, catalog of backups                     | Retention policies and recovery-window arithmetic `barman/retention_policies.py` `*`                                                                                                                                                   |     no      |
-|  [19]   | pgmoneta `pgmoneta/pgmoneta`                    | C daemon                             | BSD-3-Clause    | 0.21.0, 2026-04-29                           | Maintained                     | Backup server over replication protocol with incremental backup of 17+                              | Use of core incremental `pg_basebackup` manifests `*`                                                                                                                                                                                  |     no      |
-|  [20]   | pg_probackup `postgrespro/pg_probackup`         | C binary                             | NOASSERTION     | 2.5.16, 2025-12-09                           | Quiet                          | Page-level incremental backups with validation                                                      | Little beyond pgBackRest                                                                                                                                                                                                               |     no      |
-|  [21]   | pgautoupgrade `pgautoupgrade/docker-pgautoupgrade` | Image, no GitHub release          | MIT             | Image tags `19-trixie`, `19-alpine`          | Maintained, push 2026-11-27    | Entrypoint finds the data folder's major, runs `pg_upgrade --link` in place, deletes the old data   | `docker-entrypoint.sh`: detection, lock file `upgrade_in_progress.lock` that blocks a start after an interrupted upgrade                                                                                                               |     no      |
-|  [22]   | docker-postgres-upgrade `tianon/docker-postgres-upgrade` | Image per pair of majors     | MIT             | No release; push 2026-11-20                  | Maintained                     | Image holding two majors' binaries, `pg_upgrade` between mounted folders                            | Two-major image, which the catalog's kept old-major image replaces                                                                                                                                                                     |     no      |
-|  [23]   | Supabase self-host `supabase/supabase`          | Docker Compose of many images        | Apache-2.0      | v1.26.08, 2026-08-07                         | Maintained                     | Postgres image with extensions, Supavisor, PostgREST, auth, storage, realtime by Compose            | `docker/` Compose and `supabase/postgres` image's extension and role setup `*`                                                                                                                                                         |     no      |
-|  [24]   | Supabase Postgres image `supabase/postgres`     | Image, Nix-built                     | PostgreSQL      | 17.12.0.006-test-1 pre, 2026-11-26           | Maintained                     | Nix builds of PostgreSQL with extensions, an upgrade script between majors                          | Nix extension builds and `ansible/files/admin_api_scripts/pg_upgrade_scripts/` `*`                                                                                                                                                     |     no      |
-|  [25]   | Neon `neondatabase/neon`                        | Rust services, hosted product        | Apache-2.0      | release-proxy-8853, 2025-07-29               | Dormant: pushes 03-25, 05-25, 08-31 of 2026 | Stateless compute over a pageserver and safekeepers that hold WAL and pages on object storage | `pageserver/`, `safekeeper/`: branching and point-in-time by LSN, the model behind `neon.postgres()`'s scale to zero                                                                                                                   |     no      |
-|  [26]   | Xata `xataio/xata`                              | Platform over CloudNativePG, K8s only | Apache-2.0     | No tag; push 2026-11-27                      | Maintained                     | Copy-on-write branches at the storage level, scale to zero, PITR to object storage                  | Branch by storage copy-on-write, which phase [08] previews (`each` copies) meet                                                                                                                                                        |     no      |
-|  [27]   | Ubicloud `ubicloud/ubicloud`                    | Ruby control plane on bare metal     | AGPL-3.0        | No tag; push 2026-11-29                      | Maintained                     | Managed PostgreSQL as a VM per instance on its own cloud stack, WAL-G backups                       | Its Postgres resource's progs (state machines per instance) `prog/postgres/` `*`                                                                                                                                                       |     no      |
-|  [28]   | Tembo `tembo/tembo`                             | Repository now agents and a CLI      | none            | None                                         | Pivoted: repository holds no Postgres code | Earlier Postgres stacks and Trunk registry; `tembo-io/trunk` no longer resolves          | None                                                                                                                                                                                                                                   |     no      |
-|  [29]   | pgrx `pgcentralfoundation/pgrx`                 | Rust framework for extensions        | NOASSERTION     | v0.20.1, 2026-11-22                          | Maintained                     | Extensions in Rust built against each major                                                         | Only if Zirbana writes an extension                                                                                                                                                                                                    |     no      |
-|  [30]   | PgBouncer `pgbouncer/pgbouncer`                 | C binary inside the image            | NOASSERTION     | 1.26.1, 2026-10-14                           | Maintained                     | Transaction pooling, `auth_query`, `RELOAD` of an included file                                     | None beyond its settings                                                                                                                                                                                                               |     yes     |
-|  [31]   | PgDog `pgdogdev/pgdog`                          | Rust binary                          | AGPL-3.0        | v0.1.66, 2026-11-19                          | Maintained                     | Pooler, load balancer, and sharder parsing SQL with `pg_query`                                      | Query routing by parsed statement and read/write split for `READ_URL` `*`                                                                                                                                                              |     no      |
-|  [32]   | Supavisor `supabase/supavisor`                  | Elixir cluster                       | Apache-2.0      | v2.10.3, 2026-11-27                          | Maintained                     | Multi-tenant pooler with tenants as records                                                         | Tenant-as-record pooling, one pooler for many instances `*`                                                                                                                                                                            |     no      |
-|  [33]   | PgCat `postgresml/pgcat`                        | Rust binary                          | MIT             | 0.2.5, 2024-11-11                            | Dormant, push 2025-02-27       | Pooler with sharding                                                                                | None current                                                                                                                                                                                                                           |     no      |
-|  [34]   | Odyssey `yandex/odyssey`                        | C binary                             | BSD-3-Clause    | v1.5.3, 2026-11-24; v1.6.0-rc1 pre           | Maintained                     | Multithreaded pooler                                                                                | Little beyond PgBouncer                                                                                                                                                                                                                |     no      |
-|  [35]   | Multigres `multigres/multigres`                 | Go services                          | Apache-2.0      | v0.1.0, 2026-05-30                           | Maintained                     | Vitess design for PostgreSQL: sharding, pooling, failover                                           | Early; its consensus for failover `*`                                                                                                                                                                                                  |     no      |
-|  [36]   | ParadeDB `paradedb/paradedb`                    | Extension `pg_search`, image         | AGPL-3.0        | v0.27.1, 2026-11-24                          | Maintained, no 19 build        | BM25 search through Tantivy inside PostgreSQL                                                       | None: `pg_textsearch` serves the search the image holds                                                                                                                                                                                |     no      |
-|  [37]   | OrioleDB `orioledb/orioledb`                    | Storage engine, patched server       | Apache-2.0      | v1.10.3, 2026-11-09                          | Maintained, no 19              | Undo-log table access method                                                                        | None now                                                                                                                                                                                                                               |     no      |
-|  [38]   | Spock `pgEdge/spock`                            | Extension                            | NOASSERTION     | v5.0.15, 2026-11-24                          | Maintained                     | Multi-master logical replication with conflict resolution                                           | Phase [12] regions: conflict resolution between writers `*`                                                                                                                                                                            |     no      |
-|  [39]   | Testcontainers Rust modules `testcontainers/testcontainers-rs-modules-community` | Crate          | MIT             | v0.15.0, 2026-02-21 (`testcontainers` 0.28.0, 2026-08-06) | Maintained              | Container per test from an upstream image                                                           | Fixture form for comparison: Zirbana's template copy per test is faster and uses production's image                                                                                                                                   |     no      |
-|  [40]   | Aspire `microsoft/aspire`                       | .NET hosting integration             | MIT             | v17.0.0, 2026-11-18                          | Maintained                     | `AddPostgres` runs the official image, injects a connection string                                  | `src/Aspire.Hosting.PostgreSQL/` `*`: what one line of a declaration gives                                                                                                                                                             |     no      |
-|  [41]   | Encore `encoredev/encore`                       | Go runtime and CLI                   | MPL-2.0         | v1.58.10, 2026-11-23                         | Maintained                     | Database declared in app code, a database per test cloned from a template                           | Template cloning per test `*`, which the fixture already does                                                                                                                                                                          |     no      |
-|  [42]   | postgresql_embedded `theseus-rs/postgresql-embedded` | Rust crate                      | Apache-2.0      | v0.22.0, 2026-10-21                          | Maintained                     | Downloads server binaries and runs `postgres` with no Docker, Mac included                          | Binary fetch and run with no container, beside Zirbana's Docker-only scope                                                                                                                                                             |     no      |
-|  [43]   | PGlite `electric-sql/pglite`                    | WASM build of PostgreSQL             | Apache-2.0      | `@electric-sql/pglite-tools` 0.5.0, 2026-11-23 | Maintained                   | PostgreSQL in one process through WebAssembly                                                       | None for a server form                                                                                                                                                                                                                 |     no      |
+- PostgreSQL 19 server:
+  - Form: Image `postgres:19`, PGDG packages
+  - License: PostgreSQL
+  - Newest: 19.0
+  - Standing: Maintained
+  - Mechanism: The store
+  - Worth mining: None
+  - Substrate: `yes`
+- CloudNativePG `cloudnative-pg/cloudnative-pg`:
+  - Form: Operator, K8s only
+  - License: Apache-2.0
+  - Newest: v1.30.2, 2026-11-17; v1.31.0-rc1 pre, 11-25
+  - Standing: Maintained
+  - Mechanism: Instance manager in each Pod drives `postgres`, WAL archive, backups, failover by a primary lease
+  - Worth mining: `pkg/reconciler/majorupgrade/{job,reconciler}.go`, `internal/controller/{backup_controller,cluster_restore,cluster_upgrade,databaserole_controller,pooler_controller,primary_lease,diverged_replicas}.go`, `pkg/management/postgres/{backup,restore,wal}.go` and `archiver/`, `pkg/reconciler/replicaclusterswitch/`
+  - Substrate: `no`
+- Barman Cloud plugin `cloudnative-pg/plugin-barman-cloud`:
+  - Form: CNPG-I plugin, K8s only
+  - License: Apache-2.0
+  - Newest: v0.16.0, 2026-11-09
+  - Standing: Maintained
+  - Mechanism: WAL archive and base backups to object storage through `barman-cloud-*` under CNPG's plugin API
+  - Worth mining: Plugin's archive and restore commands, and how CNPG's plugin interface splits backup from the operator `*`
+  - Substrate: `no`
+- Pigsty `pgsty/pigsty`:
+  - Form: Ansible playbooks on Linux machines
+  - License: Apache-2.0
+  - Newest: v4.6.0, 2026-11-13
+  - Standing: Maintained
+  - Mechanism: Roles install PGDG and its own packages, Patroni, PgBouncer, pgBackRest, monitoring, by inventory
+  - Worth mining: `roles/pgsql/`, `roles/pg_pitr/`, `roles/pg_migration/`, `roles/redis/`, `roles/minio/`; extension levels install, preload, create; default 18, `conf/pg19.yml` a beta template
+  - Substrate: `no`
+- `pig` `pgsty/pig`:
+  - Form: Go binary
+  - License: Apache-2.0
+  - Newest: v1.11.0, 2026-11-12
+  - Standing: Maintained
+  - Mechanism: Extension package manager over Pigsty's repository of 627 extensions, 515 built for 19
+  - Worth mining: `pgsty/pgext` `db/extension.csv`: availability of each extension per major and OS, a data source for the member's extension enum
+  - Substrate: `no`
+- StackGres `ongres/stackgres`:
+  - Form: Operator, K8s only
+  - License: AGPL-3.0
+  - Newest: 1.19.5 tag, 2026-11-12
+  - Standing: Maintained
+  - Mechanism: Operator with Patroni, Envoy, sidecar pooler, extensions fetched at run time
+  - Worth mining: Extension download into running Pods, and its day-2 operations as objects (`SGDbOps` major upgrade, benchmark, repack) `*`
+  - Substrate: `no`
+- Crunchy PGO `CrunchyData/postgres-operator`:
+  - Form: Operator, K8s only
+  - License: Apache-2.0
+  - Newest: v6.0.2, 2026-06-02; v6.0.4 pre, 11-16
+  - Standing: Maintained
+  - Mechanism: Patroni per Pod, pgBackRest repository host, `PGUpgrade` object running `pg_upgrade`
+  - Worth mining: `internal/controller/pgupgrade/` and pgBackRest repository host layout `*`
+  - Substrate: `no`
+- Zalando operator `zalando/postgres-operator`:
+  - Form: Operator, K8s only, Spilo image
+  - License: MIT
+  - Newest: v2.0.3, 2026-10-02
+  - Standing: Maintained
+  - Mechanism: Spilo image bundling Patroni and WAL-G, in-place major upgrade script
+  - Worth mining: Spilo `postgres-appliance/major_upgrade/` `*`
+  - Substrate: `no`
+- Spilo `zalando/spilo`:
+  - Form: Image
+  - License: Apache-2.0
+  - Newest: 3.0-p1, 2023-03-10
+  - Standing: Quiet
+  - Mechanism: One image holding Patroni, WAL-G, many majors' binaries for upgrades
+  - Worth mining: Image keeping old majors' binaries, which the catalog's kept old-major image matches
+  - Substrate: `no`
+- Percona operator `percona/percona-postgresql-operator`:
+  - Form: Operator, K8s only
+  - License: NOASSERTION
+  - Newest: v3.1.0, 2026-09-09
+  - Standing: Maintained
+  - Mechanism: Fork of PGO with pgBackRest
+  - Worth mining: Little beyond PGO
+  - Substrate: `no`
+- KubeBlocks `apecloud/kubeblocks`:
+  - Form: Operator, K8s only
+  - License: AGPL-3.0
+  - Newest: v1.0.3-beta.22 pre, 2026-11-10
+  - Standing: Maintained
+  - Mechanism: One operator over many engines through an addon definition per engine
+  - Worth mining: Engine-neutral addon model (one shape for many stateful members) `*`
+  - Substrate: `no`
+- Patroni `patroni/patroni`:
+  - Form: Python daemon beside `postgres`
+  - License: MIT
+  - Newest: v4.1.5, 2026-08-12
+  - Standing: Maintained
+  - Mechanism: Leader key in a consensus store (etcd, Consul, ZooKeeper, K8s), standbys follow, failover by lock
+  - Worth mining: `patroni/ha.py`, `patroni/postgresql/` `*`: leader race, rewind, and the timeline rules a physical-standby move needs
+  - Substrate: `no`
+- Autobase `autobase-tech/autobase`:
+  - Form: Ansible playbooks, Linux machines
+  - License: MIT
+  - Newest: 2.12.0, 2026-11-02
+  - Standing: Maintained
+  - Mechanism: Patroni clusters with pgBackRest or WAL-G and HAProxy by playbook
+  - Worth mining: Its in-place major upgrade playbook with Patroni paused `*`
+  - Substrate: `no`
+- `pg_auto_failover` `hapostgres/pg_auto_failover`:
+  - Form: Extension and keeper daemon
+  - License: NOASSERTION
+  - Newest: v2.2, 2025-04-03
+  - Standing: Quiet
+  - Mechanism: Monitor node holds a state machine per node, keepers move each node through it
+  - Worth mining: Monitor's finite state machine `src/monitor/` `*`
+  - Substrate: `no`
+- Stolon `sorintlab/stolon`:
+  - Form: Go daemons
+  - License: Apache-2.0
+  - Newest: v0.17.0, 2021-09-03
+  - Standing: Dormant
+  - Mechanism: Keeper, sentinel, proxy over etcd or Consul
+  - Worth mining: None current
+  - Substrate: `no`
+- `pgBackRest` `pgbackrest/pgbackrest`:
+  - Form: C binary inside the image
+  - License: MIT
+  - Newest: 2.60.1, 2026-11-16
+  - Standing: Maintained
+  - Mechanism: Full, differential, incremental, block-incremental backups, parallel, to S3, Azure, GCS, repos many
+  - Worth mining: `src/command/{backup,restore,archive,verify,expire,manifest}/`; 2.60.1 marks 19 `release: false` in `build/postgres.yaml`
+  - Substrate: `yes`
+- WAL-G `wal-g/wal-g`:
+  - Form: Go binary
+  - License: NOASSERTION
+  - Newest: v3.0.10, 2026-11-17
+  - Standing: Maintained
+  - Mechanism: WAL push and fetch and delta backups to object storage, one binary per engine
+  - Worth mining: `internal/databases/postgres/` `*`: delta backups by page LSN, parallel WAL prefetch
+  - Substrate: `no`
+- Barman `EnterpriseDB/barman`:
+  - Form: Python server
+  - License: GPL-3.0
+  - Newest: 3.21.0, 2026-11-18
+  - Standing: Maintained
+  - Mechanism: Backup server pulling WAL by streaming or `archive_command`, catalog of backups
+  - Worth mining: Retention policies and recovery-window arithmetic `barman/retention_policies.py` `*`
+  - Substrate: `no`
+- `pgmoneta` `pgmoneta/pgmoneta`:
+  - Form: C daemon
+  - License: BSD-3-Clause
+  - Newest: 0.21.0, 2026-04-29
+  - Standing: Maintained
+  - Mechanism: Backup server over replication protocol with incremental backup of 17+
+  - Worth mining: Use of core incremental `pg_basebackup` manifests `*`
+  - Substrate: `no`
+- `pg_probackup` `postgrespro/pg_probackup`:
+  - Form: C binary
+  - License: NOASSERTION
+  - Newest: 2.5.16, 2025-12-09
+  - Standing: Quiet
+  - Mechanism: Page-level incremental backups with validation
+  - Worth mining: Little beyond pgBackRest
+  - Substrate: `no`
+- `pgautoupgrade` `pgautoupgrade/docker-pgautoupgrade`:
+  - Form: Image, no GitHub release
+  - License: MIT
+  - Newest: Image tags `19-trixie`, `19-alpine`
+  - Standing: Maintained, push 2026-11-27
+  - Mechanism: Entrypoint finds the data folder's major, runs `pg_upgrade --link` in place, deletes the old data
+  - Worth mining: `docker-entrypoint.sh`: detection, lock file `upgrade_in_progress.lock` that blocks a start after an interrupted upgrade
+  - Substrate: `no`
+- `docker-postgres-upgrade` `tianon/docker-postgres-upgrade`:
+  - Form: Image per pair of majors
+  - License: MIT
+  - Newest: No release; push 2026-11-20
+  - Standing: Maintained
+  - Mechanism: Image holding 2 majors' binaries, `pg_upgrade` between mounted folders
+  - Worth mining: Two-major image, which the catalog's kept old-major image replaces
+  - Substrate: `no`
+- Supabase self-host `supabase/supabase`:
+  - Form: Docker Compose of many images
+  - License: Apache-2.0
+  - Newest: v1.26.08, 2026-08-07
+  - Standing: Maintained
+  - Mechanism: Postgres image with extensions, Supavisor, PostgREST, auth, storage, realtime by Compose
+  - Worth mining: `docker/` Compose and `supabase/postgres` image's extension and role setup `*`
+  - Substrate: `no`
+- Supabase Postgres image `supabase/postgres`:
+  - Form: Image, Nix-built
+  - License: PostgreSQL
+  - Newest: 17.12.0.006-test-1 pre, 2026-11-26
+  - Standing: Maintained
+  - Mechanism: Nix builds of PostgreSQL with extensions, an upgrade script between majors
+  - Worth mining: Nix extension builds and `ansible/files/admin_api_scripts/pg_upgrade_scripts/` `*`
+  - Substrate: `no`
+- Neon `neondatabase/neon`:
+  - Form: Rust services, hosted product
+  - License: Apache-2.0
+  - Newest: release-proxy-8853, 2025-07-29
+  - Standing: Dormant: pushes 03-25, 05-25, 08-31 of 2026
+  - Mechanism: Stateless compute over a pageserver and safekeepers that hold WAL and pages on object storage
+  - Worth mining: `pageserver/`, `safekeeper/`: branching and point-in-time by LSN, the model behind `neon.postgres()`'s scale to zero
+  - Substrate: `no`
+- Xata `xataio/xata`:
+  - Form: Platform over CloudNativePG, K8s only
+  - License: Apache-2.0
+  - Newest: No tag; push 2026-11-27
+  - Standing: Maintained
+  - Mechanism: Copy-on-write branches at the storage level, scale to zero, PITR to object storage
+  - Worth mining: Branch by storage copy-on-write, which phase [08] previews (`each` copies) meet
+  - Substrate: `no`
+- Ubicloud `ubicloud/ubicloud`:
+  - Form: Ruby control plane on bare metal
+  - License: AGPL-3.0
+  - Newest: No tag; push 2026-11-29
+  - Standing: Maintained
+  - Mechanism: Managed PostgreSQL as a VM per instance on its own cloud stack, WAL-G backups
+  - Worth mining: Its Postgres resource's progs (state machines per instance) `prog/postgres/` `*`
+  - Substrate: `no`
+- Tembo `tembo/tembo`:
+  - Form: Repository now agents and a CLI
+  - License: none
+  - Newest: None
+  - Standing: Pivoted: repository holds no Postgres code
+  - Mechanism: Earlier Postgres stacks and Trunk registry; `tembo-io/trunk` no longer resolves
+  - Worth mining: None
+  - Substrate: `no`
+- `pgrx` `pgcentralfoundation/pgrx`:
+  - Form: Rust framework for extensions
+  - License: NOASSERTION
+  - Newest: v0.20.1, 2026-11-22
+  - Standing: Maintained
+  - Mechanism: Extensions in Rust built against each major
+  - Worth mining: Only if Zirbana writes an extension
+  - Substrate: `no`
+- PgBouncer `pgbouncer/pgbouncer`:
+  - Form: C binary inside the image
+  - License: NOASSERTION
+  - Newest: 1.26.1, 2026-10-14
+  - Standing: Maintained
+  - Mechanism: Transaction pooling, `auth_query`, `RELOAD` of an included file
+  - Worth mining: None beyond its settings
+  - Substrate: `yes`
+- PgDog `pgdogdev/pgdog`:
+  - Form: Rust binary
+  - License: AGPL-3.0
+  - Newest: v0.1.66, 2026-11-19
+  - Standing: Maintained
+  - Mechanism: Pooler, load balancer, and sharder parsing SQL with `pg_query`
+  - Worth mining: Query routing by parsed statement and read/write split for `READ_URL` `*`
+  - Substrate: `no`
+- Supavisor `supabase/supavisor`:
+  - Form: Elixir cluster
+  - License: Apache-2.0
+  - Newest: v2.10.3, 2026-11-27
+  - Standing: Maintained
+  - Mechanism: Multi-tenant pooler with tenants as records
+  - Worth mining: Tenant-as-record pooling, one pooler for many instances `*`
+  - Substrate: `no`
+- PgCat `postgresml/pgcat`:
+  - Form: Rust binary
+  - License: MIT
+  - Newest: 0.2.5, 2024-11-11
+  - Standing: Dormant, push 2025-02-27
+  - Mechanism: Pooler with sharding
+  - Worth mining: None current
+  - Substrate: `no`
+- Odyssey `yandex/odyssey`:
+  - Form: C binary
+  - License: BSD-3-Clause
+  - Newest: v1.5.3, 2026-11-24; v1.6.0-rc1 pre
+  - Standing: Maintained
+  - Mechanism: Multithreaded pooler
+  - Worth mining: Little beyond PgBouncer
+  - Substrate: `no`
+- Multigres `multigres/multigres`:
+  - Form: Go services
+  - License: Apache-2.0
+  - Newest: v0.1.0, 2026-05-30
+  - Standing: Maintained
+  - Mechanism: Vitess design for PostgreSQL: sharding, pooling, failover
+  - Worth mining: Early; its consensus for failover `*`
+  - Substrate: `no`
+- ParadeDB `paradedb/paradedb`:
+  - Form: Extension `pg_search`, image
+  - License: AGPL-3.0
+  - Newest: v0.27.1, 2026-11-24
+  - Standing: Maintained, no 19 build
+  - Mechanism: BM25 search through Tantivy inside PostgreSQL
+  - Worth mining: None: `pg_textsearch` serves the search the image holds
+  - Substrate: `no`
+- OrioleDB `orioledb/orioledb`:
+  - Form: Storage engine, patched server
+  - License: Apache-2.0
+  - Newest: v1.10.3, 2026-11-09
+  - Standing: Maintained, no 19
+  - Mechanism: Undo-log table access method
+  - Worth mining: None now
+  - Substrate: `no`
+- Spock `pgEdge/spock`:
+  - Form: Extension
+  - License: NOASSERTION
+  - Newest: v5.0.15, 2026-11-24
+  - Standing: Maintained
+  - Mechanism: Multi-master logical replication with conflict resolution
+  - Worth mining: Phase [12] regions: conflict resolution between writers `*`
+  - Substrate: `no`
+- Testcontainers Rust modules `testcontainers/testcontainers-rs-modules-community`:
+  - Form: Crate
+  - License: MIT
+  - Newest: v0.15.0, 2026-02-21 (`testcontainers` 0.28.0, 2026-08-06)
+  - Standing: Maintained
+  - Mechanism: Container per test from an upstream image
+  - Worth mining: Fixture form for comparison: Zirbana's template copy per test is faster and uses production's image
+  - Substrate: `no`
+- Aspire `microsoft/aspire`:
+  - Form: .NET hosting integration
+  - License: MIT
+  - Newest: v17.0.0, 2026-11-18
+  - Standing: Maintained
+  - Mechanism: `AddPostgres` runs the official image, injects a connection string
+  - Worth mining: `src/Aspire.Hosting.PostgreSQL/` `*`: what one line of a declaration gives
+  - Substrate: `no`
+- Encore `encoredev/encore`:
+  - Form: Go runtime and CLI
+  - License: MPL-2.0
+  - Newest: v1.58.10, 2026-11-23
+  - Standing: Maintained
+  - Mechanism: Database declared in app code, a database per test cloned from a template
+  - Worth mining: Template cloning per test `*`, which the fixture already does
+  - Substrate: `no`
+- `postgresql_embedded` `theseus-rs/postgresql-embedded`:
+  - Form: Rust crate
+  - License: Apache-2.0
+  - Newest: v0.22.0, 2026-10-21
+  - Standing: Maintained
+  - Mechanism: Downloads server binaries and runs `postgres` with no Docker, Mac included
+  - Worth mining: Binary fetch and run with no container, beside Zirbana's Docker-only scope
+  - Substrate: `no`
+- PGlite `electric-sql/pglite`:
+  - Form: WASM build of PostgreSQL
+  - License: Apache-2.0
+  - Newest: `@electric-sql/pglite-tools` 0.5.0, 2026-11-23
+  - Standing: Maintained
+  - Mechanism: PostgreSQL in one process through WebAssembly
+  - Worth mining: None for a server form
+  - Substrate: `no`
 
 ### [01.1]-[TAKE]
 
@@ -69,23 +370,32 @@ Best ideas, each with its peer:
 - Block-incremental backup, verify as a separate command, and expire by retention: pgBackRest `src/command/{backup,verify,expire}/`
 - Recovery-window retention arithmetic, the oldest restorable point stated as a time: Barman's retention policies, which `zirbana.self.restore_window` needs
 - Extension availability per major as data, read from a built package index: Pigsty `pgext` `db/extension.csv`
-- Declarative roles with generated passwords and `CONNECT` revoked from `PUBLIC` on each created database: CloudNativePG v1.31.0-rc1, which the share procedure already does
+- Declarative roles with generated passwords and `CONNECT` revoked from `PUBLIC` on each created database:
+  - CloudNativePG v1.31.0-rc1, which the share procedure already does
 - Failover by a lease with diverged-replica detection: CloudNativePG `primary_lease.go` and `diverged_replicas.go`, and Patroni's leader key, for phase [07] slice S20 and phase [11]
 - Online volume snapshots that exclude the WAL volume, restored only through the WAL archive: CloudNativePG v1.31.0-rc1
 
 What every peer gets wrong or lacks:
-- Each runs on one substrate: operators need Kubernetes, Pigsty and Autobase need Ansible on Linux, pgautoupgrade and Spilo are images alone, and none runs one form on a Mac, a plain machine, and a cluster
+- Each runs on one substrate:
+  - Operators need Kubernetes
+  - Pigsty and Autobase need Ansible on Linux
+  - `pgautoupgrade` and Spilo are images alone
+  - None runs one form on a Mac, a plain machine, and a cluster
 - No peer derives memory settings and connection limits per role from a placement record, and none bounds each app's share of `max_connections` and PgBouncer's `[users]` rows
-- pgautoupgrade deletes the old data after `--link` and keeps no old major to return to; CloudNativePG keeps a rollback only through a backup
+- `pgautoupgrade` deletes the old data after `--link` and keeps no old major to return to; CloudNativePG keeps a rollback only through a backup
 - No peer ties a restore point to the queue receipts of other databases, which the work schema's windows and acceptance numbers need
-- Backup tools on 19: pgBackRest 2.60.1 releases no 19 support and WAL-G's Makefile lists 14 to 18, so the image's backup tool is unproven on 19 until a release or trial
+- Backup tools on 19, so the image's backup tool is unproven on 19 until a release or trial:
+  - `pgBackRest` 2.60.1 releases no 19 support
+  - WAL-G's Makefile lists 14 to 18
 
 Source paths a deep-mining pass reads: `cloudnative-pg/cloudnative-pg` at `v1.31.0-rc1` (`pkg/reconciler/majorupgrade/`, `internal/controller/`, `pkg/management/postgres/`), `pgbackrest/pgbackrest` `src/command/`, `pgautoupgrade/docker-pgautoupgrade` `docker-entrypoint.sh`, `patroni/patroni` `patroni/ha.py`, `pgsty/pigsty` `roles/pg_pitr/` and `roles/pgsql/`, `EnterpriseDB/barman` retention policies.
 
 Built code and phases each peer reshapes:
 - `crates/catalog/src/postgres.Dockerfile` keeps PostgreSQL, PgBouncer, and pgBackRest as substrate; Pigsty's extension catalog can feed the member's `Extension` enum check
 - `crates/drivers/src/share/postgres.rs` and `crates/planner/src/share.rs` match CloudNativePG's database and role controllers, and no peer replaces them on plain machines
-- Phase [07] slice S15 and phase [08] slice D9 build on pgBackRest as substrate, mining CloudNativePG's backup and restore controllers and Barman's retention
+- Phase [07] slice S15 and phase [08] slice D9 build on pgBackRest as substrate, mining:
+  - CloudNativePG's backup and restore controllers
+  - Barman's retention
 - Phase [10] major upgrades mine CloudNativePG's major-upgrade job and pgautoupgrade's interruption lock, keeping DESIGN's `pg_upgrade --swap --jobs`
 - Phase [07] slice S20 mines Patroni and CloudNativePG's replica switch
 
@@ -93,31 +403,190 @@ Built code and phases each peer reshapes:
 
 Structure migrations from declared state.
 
-| [INDEX] | [PEER]                                          | [FORM]                               | [LICENSE]       | [NEWEST]                                     | [STANDING]                  | [MECHANISM]                                                                                         | [WORTH_MINING]                                                                                                                                                        | [SUBSTRATE] |
-| :-----: | :---------------------------------------------- | :----------------------------------- | :-------------- | :------------------------------------------- | :-------------------------- | :-------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :---------: |
-|  [01]   | pgschema `pgplex/pgschema`                      | Go binary inside the image           | Apache-2.0      | v2.0.0 pre and v1.15.0, 2026-11-22           | Maintained                  | Applies the folder to a plan database, dumps both, diffs, prints and applies a plan                 | `internal/{diff,plan,dump,fingerprint}/`, `internal/gram.y`; `main` still maps 14 to 18 in `internal/postgres/embedded.go`                                             |     yes     |
-|  [02]   | Atlas `ariga/atlas`                             | Go binary, library                   | Apache-2.0      | v1.4.0, 2026-11-17                           | Maintained                  | Inspects a dev database, normalizes desired and current, diffs, lints for destructive changes       | `sql/{postgres,migrate,sqlcheck,schema}/`: normalization through a dev database, and the analyzers of `sqlcheck`; ClickHouse sits on its paid plan                    |     no      |
-|  [03]   | pg-schema-diff `stripe/pg-schema-diff`          | Go library and CLI                   | MIT             | v1.0.9, 2026-08-06                           | Maintained, no 19           | Diffs two schemas into ordered statements with named hazards, online index builds                  | `internal/{graph,schema,pgengine,migration_acceptance_tests}/`: dependency graph ordering, hazard kinds per statement                                                 |     no      |
-|  [04]   | sqldef `sqldef/sqldef`                          | Go binary per engine                 | NOASSERTION     | v3.11.31, 2026-11-28                         | Maintained                  | Parses desired DDL and current dump, diffs by its own parser, no database for planning              | `parser/`, `schema/`, `database/`: diff with no plan server, one design over four engines                                                                             |     no      |
-|  [05]   | pg-delta `supabase/pg-toolbelt`                 | TypeScript library                   | PostgreSQL      | 1.0.0-alpha.61 pre, 2026-11-16               | Maintained                  | Catalog extraction and diff, successor of migra at Supabase                                         | Catalog queries per object kind `*`                                                                                                                                   |     no      |
-|  [06]   | migra `djrobstep/migra`                         | Python                               | Unlicense       | Tag 3.0.1647431138                           | Dormant, push 2025-08-25    | Diffs two live databases by catalog                                                                 | None current                                                                                                                                                          |     no      |
-|  [07]   | Tusker `bikeshedder/tusker`                     | Python                               | Apache-2.0      | 0.8.1, 2026-11-04                            | Maintained, no 19           | Applies SQL files to a scratch database, diffs with migra's method                                  | The same scratch-database design pgschema uses                                                                                                                        |     no      |
-|  [08]   | pgroll `xataio/pgroll`                          | Go binary                            | Apache-2.0      | v0.16.3, 2026-09-08                          | Maintained, no 19           | Expand and contract: both versions of a schema served at once through views, backfill by triggers   | `pkg/{migrations,roll,state,backfill,sql2pgroll}/`: zero-downtime column changes, the old release reading through a versioned schema                                  |     no      |
-|  [09]   | Reshape `fabianlindfors/reshape`                | Rust binary                          | MIT             | v0.11.2, 2026-09-09                          | Maintained again            | Expand and contract in Rust, like pgroll                                                            | Rust form of the same design `*`                                                                                                                                      |     no      |
-|  [10]   | Squawk `sbdchd/squawk`                          | Rust crates and binary               | Apache-2.0      | v2.74.0, 2026-11-23                          | Maintained                  | Lints migration SQL for locks and rewrites by rule                                                  | `crates/squawk_linter/` rules, `crates/squawk_parser/`: hazard rules as data, a Rust PostgreSQL parser                                                                |     no      |
-|  [11]   | Eugene `kaaveland/eugene`                       | Rust binary                          | MIT             | 0.8.3, 2026-03-11                           | Quiet                       | Runs a migration in a transaction and reports the locks it took                                     | Lock tracing by running the change `*`                                                                                                                                |     no      |
-|  [12]   | Prisma Migrate `prisma/orm`                     | Rust schema engine, TypeScript CLI   | Apache-2.0      | v8.0.0-rc.25 pre, 2026-11-23                 | Maintained                  | Diffs its own schema language against a shadow database, writes migration files                     | Shadow database drift check `*`; its schema language is a second paradigm                                                                                            |     no      |
-|  [13]   | Drizzle Kit `drizzle-team/drizzle-orm`          | TypeScript                           | Apache-2.0      | v1.0.0-rc.6 pre, 2026-11-20                  | Maintained                  | `push` diffs TypeScript tables against a live database                                              | Introspection snapshots `*`                                                                                                                                           |     no      |
-|  [14]   | sqlx `transact-rs/sqlx` (moved from `launchbadge/sqlx`) | Crate                        | Apache-2.0      | Tag v0.9.1                                   | Maintained                  | Ordered migration files with checksums in a table                                                   | `sqlx-core/src/migrate/` `*`; the engine already links sqlx for shares                                                                                                |     no      |
-|  [15]   | refinery `rust-db/refinery`                     | Crate                                | MIT             | v0.10.0, 2026-10-02                          | Maintained                  | Ordered migrations embedded in a binary                                                             | Little                                                                                                                                                                |     no      |
-|  [16]   | Diesel `diesel-rs/diesel`                       | Crate                                | Apache-2.0      | v2.4.0, 2026-11-13                           | Maintained                  | Up and down files per migration                                                                     | Little                                                                                                                                                                |     no      |
-|  [17]   | SeaORM migration `SeaQL/sea-orm`                | Crate                                | Apache-2.0      | 2.0.4, 2026-09-27                            | Maintained                  | Migrations as Rust code                                                                             | Little                                                                                                                                                                |     no      |
-|  [18]   | dbmate, goose, golang-migrate, sqitch, geni     | Go, Perl, Rust binaries              | MIT, NOASSERTION, NOASSERTION, MIT, MIT | v2.38.2 11-19; v3.30.2 11-25; v4.20.1 09-09; v1.6.1 01-06; v1.3.3 06-23 | Maintained | Ordered files with a version table                                                                  | None beyond ordered files                                                                                                                                             |     no      |
-|  [19]   | graphile-migrate `graphile/migrate`             | TypeScript                           | MIT             | v2.0.0-rc.7 pre, 2026-10-15                  | Maintained                  | One current file reapplied in development, committed as a migration                                 | Idempotent current file `*`                                                                                                                                           |     no      |
-|  [20]   | Bytebase `bytebase/bytebase`                    | Go server with a console             | NOASSERTION     | 3.25.0, 2026-11-20                           | Maintained                  | Review and rollout of changes through a console                                                     | SQL review rules `backend/plugin/advisor/` `*`                                                                                                                        |     no      |
-|  [21]   | Liquibase `liquibase/liquibase`                 | Java                                 | NOASSERTION     | v5.0.4, 2026-08-20                           | Maintained                  | Changelog of change sets                                                                            | Context only                                                                                                                                                          |     no      |
-|  [22]   | Flyway `flyway/flyway`                          | Java                                 | Apache-2.0      | 13.13.0, 2026-11-19                          | Maintained                  | Versioned files with checksums                                                                      | Context only                                                                                                                                                          |     no      |
-|  [23]   | Postgres Language Server `supabase-community/postgres-language-server` | Rust             | MIT             | 0.28.2, 2026-10-14                           | Maintained                  | Parser, linter, type check of SQL against a schema                                                  | Checking a structure folder's SQL at `check` with no server `*`                                                                                                       |     no      |
+- `pgschema` `pgplex/pgschema`:
+  - Form: Go binary inside the image
+  - License: Apache-2.0
+  - Newest: v2.0.0 pre and v1.15.0, 2026-11-22
+  - Standing: Maintained
+  - Mechanism: Applies the folder to a plan database, dumps both, diffs, prints and applies a plan
+  - Worth mining: `internal/{diff,plan,dump,fingerprint}/`, `internal/gram.y`; `main` still maps 14 to 18 in `internal/postgres/embedded.go`
+  - Substrate: `yes`
+- Atlas `ariga/atlas`:
+  - Form: Go binary, library
+  - License: Apache-2.0
+  - Newest: v1.4.0, 2026-11-17
+  - Standing: Maintained
+  - Mechanism: Inspects a dev database, normalizes desired and current, diffs, lints for destructive changes
+  - Worth mining: `sql/{postgres,migrate,sqlcheck,schema}/`: normalization through a dev database, and the analyzers of `sqlcheck`; ClickHouse sits on its paid plan
+  - Substrate: `no`
+- `pg-schema-diff` `stripe/pg-schema-diff`:
+  - Form: Go library and CLI
+  - License: MIT
+  - Newest: v1.0.9, 2026-08-06
+  - Standing: Maintained, no 19
+  - Mechanism: Diffs 2 schemas into ordered statements with named hazards, online index builds
+  - Worth mining: `internal/{graph,schema,pgengine,migration_acceptance_tests}/`: dependency graph ordering, hazard kinds per statement
+  - Substrate: `no`
+- `sqldef` `sqldef/sqldef`:
+  - Form: Go binary per engine
+  - License: NOASSERTION
+  - Newest: v3.11.31, 2026-11-28
+  - Standing: Maintained
+  - Mechanism: Parses desired DDL and current dump, diffs by its own parser, no database for planning
+  - Worth mining: `parser/`, `schema/`, `database/`: diff with no plan server, one design over four engines
+  - Substrate: `no`
+- `pg-delta` `supabase/pg-toolbelt`:
+  - Form: TypeScript library
+  - License: PostgreSQL
+  - Newest: 1.0.0-alpha.61 pre, 2026-11-16
+  - Standing: Maintained
+  - Mechanism: Catalog extraction and diff, successor of migra at Supabase
+  - Worth mining: Catalog queries per object kind `*`
+  - Substrate: `no`
+- `migra` `djrobstep/migra`:
+  - Form: Python
+  - License: Unlicense
+  - Newest: Tag 3.0.1647431138
+  - Standing: Dormant, push 2025-08-25
+  - Mechanism: Diffs 2 live databases by catalog
+  - Worth mining: None current
+  - Substrate: `no`
+- Tusker `bikeshedder/tusker`:
+  - Form: Python
+  - License: Apache-2.0
+  - Newest: 0.8.1, 2026-11-04
+  - Standing: Maintained, no 19
+  - Mechanism: Applies SQL files to a scratch database, diffs with migra's method
+  - Worth mining: The same scratch-database design pgschema uses
+  - Substrate: `no`
+- `pgroll` `xataio/pgroll`:
+  - Form: Go binary
+  - License: Apache-2.0
+  - Newest: v0.16.3, 2026-09-08
+  - Standing: Maintained, no 19
+  - Mechanism: Expand and contract: both versions of a schema served at once through views, backfill by triggers
+  - Worth mining: `pkg/{migrations,roll,state,backfill,sql2pgroll}/`: zero-downtime column changes, the old release reading through a versioned schema
+  - Substrate: `no`
+- Reshape `fabianlindfors/reshape`:
+  - Form: Rust binary
+  - License: MIT
+  - Newest: v0.11.2, 2026-09-09
+  - Standing: Maintained again
+  - Mechanism: Expand and contract in Rust, like pgroll
+  - Worth mining: Rust form of the same design `*`
+  - Substrate: `no`
+- Squawk `sbdchd/squawk`:
+  - Form: Rust crates and binary
+  - License: Apache-2.0
+  - Newest: v2.74.0, 2026-11-23
+  - Standing: Maintained
+  - Mechanism: Lints migration SQL for locks and rewrites by rule
+  - Worth mining: `crates/squawk_linter/` rules, `crates/squawk_parser/`: hazard rules as data, a Rust PostgreSQL parser
+  - Substrate: `no`
+- Eugene `kaaveland/eugene`:
+  - Form: Rust binary
+  - License: MIT
+  - Newest: 0.8.3, 2026-03-11
+  - Standing: Quiet
+  - Mechanism: Runs a migration in a transaction and reports the locks it took
+  - Worth mining: Lock tracing by running the change `*`
+  - Substrate: `no`
+- Prisma Migrate `prisma/orm`:
+  - Form: Rust schema engine, TypeScript CLI
+  - License: Apache-2.0
+  - Newest: v8.0.0-rc.25 pre, 2026-11-23
+  - Standing: Maintained
+  - Mechanism: Diffs its own schema language against a shadow database, writes migration files
+  - Worth mining: Shadow database drift check `*`; its schema language is a second paradigm
+  - Substrate: `no`
+- Drizzle Kit `drizzle-team/drizzle-orm`:
+  - Form: TypeScript
+  - License: Apache-2.0
+  - Newest: v1.0.0-rc.6 pre, 2026-11-20
+  - Standing: Maintained
+  - Mechanism: `push` diffs TypeScript tables against a live database
+  - Worth mining: Introspection snapshots `*`
+  - Substrate: `no`
+- `sqlx` `transact-rs/sqlx` (moved from `launchbadge/sqlx`):
+  - Form: Crate
+  - License: Apache-2.0
+  - Newest: Tag v0.9.1
+  - Standing: Maintained
+  - Mechanism: Ordered migration files with checksums in a table
+  - Worth mining: `sqlx-core/src/migrate/` `*`; the engine already links sqlx for shares
+  - Substrate: `no`
+- `refinery` `rust-db/refinery`:
+  - Form: Crate
+  - License: MIT
+  - Newest: v0.10.0, 2026-10-02
+  - Standing: Maintained
+  - Mechanism: Ordered migrations embedded in a binary
+  - Worth mining: Little
+  - Substrate: `no`
+- Diesel `diesel-rs/diesel`:
+  - Form: Crate
+  - License: Apache-2.0
+  - Newest: v2.4.0, 2026-11-13
+  - Standing: Maintained
+  - Mechanism: Up and down files per migration
+  - Worth mining: Little
+  - Substrate: `no`
+- SeaORM migration `SeaQL/sea-orm`:
+  - Form: Crate
+  - License: Apache-2.0
+  - Newest: 2.0.4, 2026-09-27
+  - Standing: Maintained
+  - Mechanism: Migrations as Rust code
+  - Worth mining: Little
+  - Substrate: `no`
+- `dbmate`, goose, golang-migrate, sqitch, geni:
+  - Form: Go, Perl, Rust binaries
+  - License: MIT, NOASSERTION, NOASSERTION, MIT, MIT
+  - Newest: v2.38.2 11-19; v3.30.2 11-25; v4.20.1 09-09; v1.6.1 01-06; v1.3.3 06-23
+  - Standing: Maintained
+  - Mechanism: Ordered files with a version table
+  - Worth mining: None beyond ordered files
+  - Substrate: `no`
+- `graphile-migrate` `graphile/migrate`:
+  - Form: TypeScript
+  - License: MIT
+  - Newest: v2.0.0-rc.7 pre, 2026-10-15
+  - Standing: Maintained
+  - Mechanism: One current file reapplied in development, committed as a migration
+  - Worth mining: Idempotent current file `*`
+  - Substrate: `no`
+- Bytebase `bytebase/bytebase`:
+  - Form: Go server with a console
+  - License: NOASSERTION
+  - Newest: 3.25.0, 2026-11-20
+  - Standing: Maintained
+  - Mechanism: Review and rollout of changes through a console
+  - Worth mining: SQL review rules `backend/plugin/advisor/` `*`
+  - Substrate: `no`
+- Liquibase `liquibase/liquibase`:
+  - Form: Java
+  - License: NOASSERTION
+  - Newest: v5.0.4, 2026-08-20
+  - Standing: Maintained
+  - Mechanism: Changelog of change sets
+  - Worth mining: Context only
+  - Substrate: `no`
+- Flyway `flyway/flyway`:
+  - Form: Java
+  - License: Apache-2.0
+  - Newest: 13.13.0, 2026-11-19
+  - Standing: Maintained
+  - Mechanism: Versioned files with checksums
+  - Worth mining: Context only
+  - Substrate: `no`
+- Postgres Language Server `supabase-community/postgres-language-server`:
+  - Form: Rust
+  - License: MIT
+  - Newest: 0.28.2, 2026-10-14
+  - Standing: Maintained
+  - Mechanism: Parser, linter, type check of SQL against a schema
+  - Worth mining: Checking a structure folder's SQL at `check` with no server `*`
+  - Substrate: `no`
 
 ### [02.1]-[TAKE]
 
@@ -141,33 +610,173 @@ Built code and phases each peer reshapes: phase [07] slice S14 runs pgschema as 
 
 ## [03]-[CACHE_AND_KEY_VALUE]
 
-| [INDEX] | [PEER]                                          | [FORM]                               | [LICENSE]                        | [NEWEST]                                      | [STANDING]                   | [MECHANISM]                                                                                    | [WORTH_MINING]                                                                                                                         | [SUBSTRATE] |
-| :-----: | :---------------------------------------------- | :----------------------------------- | :------------------------------- | :-------------------------------------------- | :--------------------------- | :--------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------- | :---------: |
-|  [01]   | Valkey `valkey-io/valkey`                       | C server, image                      | BSD-3-Clause                     | 9.2.1, 2026-11-26                             | Maintained                   | The store; 9.2 adds opt-in forkless RDB, LZ4 replication, replication throttling                | `src/rdb.c`, `src/aof.c`, `src/acl.c`, `src/replication.c` `*`: forkless save covers RDB alone, as DESIGN states                        |     yes     |
-|  [02]   | Valkey Search `valkey-io/valkey-search`         | Module                               | BSD-3-Clause                     | 1.3.0, 2026-11-18                             | Maintained                   | Vector and full-text indexes inside Valkey                                                      | Only if the cache grows search                                                                                                         |     no      |
-|  [03]   | Valkey bundle `valkey-io/valkey-bundle`         | Image of Valkey with modules         | BSD-3-Clause                     | 9.0.1, 2026-02-25                             | Maintained, behind 9.2       | Valkey plus JSON, Bloom, Search, LDAP                                                           | None                                                                                                                                   |     no      |
-|  [04]   | Valkey operator `valkey-io/valkey-operator`     | Operator, K8s only                   | Apache-2.0                       | v0.9.0, 2026-11-12                            | Maintained                   | Cluster and replicas of Valkey as objects                                                       | Phase [11] cluster form of the member `*`                                                                                              |     no      |
-|  [05]   | hyperspike valkey-operator                      | Operator, K8s only                   | Apache-2.0                       | v0.0.61, 2025-10-12                           | Dormant, push 2026-04-16     | Same                                                                                            | None                                                                                                                                   |     no      |
-|  [06]   | Redis `redis/redis`                             | C server                             | RSALv2, SSPLv1, or AGPLv3 from 8.0 | 8.12.0, 2026-11-22                          | Maintained                   | Open source again under AGPLv3 as one choice, JSON, search, time series bundled                 | Vector sets and bundled modules, for comparison                                                                                        |     no      |
-|  [07]   | Dragonfly `dragonflydb/dragonfly`               | C++ server                           | Dragonfly Source-Available License from 2.1, 100 vCPU limit | v2.1, 2026-11-04       | Maintained                   | Shared-nothing threads, forkless snapshots, Redis protocol                                      | Forkless snapshot design `src/server/` `*`; its license is no open license                                                             |     no      |
-|  [08]   | KeyDB `Snapchat/KeyDB`                          | C++ server                           | BSD-3-Clause                     | v6.3.4, 2023-10-30                            | Quiet, push 2026-10-22       | Multithreaded Redis fork                                                                        | None current                                                                                                                           |     no      |
-|  [09]   | Garnet `microsoft/garnet`                       | .NET server                          | MIT                              | v2.2.14, 2026-11-23                           | Maintained                   | Redis protocol over Tsavorite, a log-structured store with checkpoints                          | Checkpoint and log design `libs/storage/Tsavorite/` `*`                                                                                |     no      |
-|  [10]   | Apache Kvrocks `apache/kvrocks`                 | C++ server over RocksDB              | Apache-2.0                       | v2.17.0, 2026-09-19                           | Maintained                   | Redis protocol on disk, data past memory, backups by RocksDB checkpoint                         | Kept key-value beyond memory, `src/storage/` `*`: a candidate second member of `kv()`                                                  |     no      |
-|  [11]   | PikiwiDB `OpenAtomFoundation/pikiwidb` (Pika)   | C++ server over RocksDB              | BSD-3-Clause                     | v4.0.4, 2026-10-16                            | Maintained                   | Same class as Kvrocks                                                                           | Little beyond Kvrocks                                                                                                                  |     no      |
-|  [12]   | DiceDB `dicedb/dicedb`                          | Go server                            | NOASSERTION                      | 1.0.0, 2026-02-11                             | Dormant, push 2026-04-23     | Reactive key-value                                                                              | None                                                                                                                                   |     no      |
-|  [13]   | Memcached `memcached/memcached`                 | C server                             | BSD-3-Clause                     | Tag 1.6.46, 2026-11-28                        | Maintained                   | Evicting cache with no persistence                                                              | None: Valkey serves the cache                                                                                                          |     no      |
-|  [14]   | RedisShake `tair-opensource/RedisShake`         | Go binary                            | MIT                              | v4.9.0, 2026-11-24                            | Maintained                   | Copies keys between servers by RDB, AOF, or scan                                                | Live copy by replication handshake `internal/reader/` `*`, for phase [07] slice S20's Valkey move                                      |     no      |
-|  [15]   | RIOT `redis/riot`                               | Java                                 | Apache-2.0                       | v4.3.0, 2025-04-01                            | Archived                     | Import, export, replication between servers                                                     | None                                                                                                                                   |     no      |
-|  [16]   | GLIDE `valkey-io/valkey-glide`                  | Client, Rust core                    | Apache-2.0                       | v2.6.0, 2026-11-10                            | Maintained                   | One Rust core with bindings per language                                                        | Its core-and-bindings form, which the worker library shares                                                                            |     no      |
-|  [17]   | redis-rs `redis-rs/redis-rs`                    | Crate                                | NOASSERTION                      | redis-1.8.3, 2026-11-23; 2.0.0-rc.4 pre       | Maintained                   | Client the engine links                                                                         | None                                                                                                                                   |     no      |
-|  [18]   | FoundationDB `apple/foundationdb`               | Distributed store                    | Apache-2.0                       | 8.0.1 pre, 2026-11-17                         | Maintained                   | Ordered transactional key-value                                                                 | Context for kept key-value at a cluster                                                                                                |     no      |
-|  [19]   | TiKV `tikv/tikv`                                | Distributed store                    | Apache-2.0                       | v8.5.8, 2026-08-27                            | Maintained                   | Raft-replicated key-value                                                                       | Context                                                                                                                                |     no      |
-|  [20]   | Hosted: Aiven for Valkey, ElastiCache and MemoryDB for Valkey, Memorystore for Valkey, Upstash | API | Vendor             | Vendor                                        | Vendor                       | Valkey or Redis protocol as a service                                                           | `aiven.cache()` is the built hosted form                                                                                               |     no      |
+- Valkey `valkey-io/valkey`:
+  - Form: C server, image
+  - License: BSD-3-Clause
+  - Newest: 9.2.1, 2026-11-26
+  - Standing: Maintained
+  - Mechanism: The store; 9.2 adds opt-in forkless RDB, LZ4 replication, replication throttling
+  - Worth mining: `src/rdb.c`, `src/aof.c`, `src/acl.c`, `src/replication.c` `*`: forkless save covers RDB alone, as DESIGN states
+  - Substrate: `yes`
+- Valkey Search `valkey-io/valkey-search`:
+  - Form: Module
+  - License: BSD-3-Clause
+  - Newest: 1.3.0, 2026-11-18
+  - Standing: Maintained
+  - Mechanism: Vector and full-text indexes inside Valkey
+  - Worth mining: Only if the cache grows search
+  - Substrate: `no`
+- Valkey bundle `valkey-io/valkey-bundle`:
+  - Form: Image of Valkey with modules
+  - License: BSD-3-Clause
+  - Newest: 9.0.1, 2026-02-25
+  - Standing: Maintained, behind 9.2
+  - Mechanism: Valkey plus JSON, Bloom, Search, LDAP
+  - Worth mining: None
+  - Substrate: `no`
+- Valkey operator `valkey-io/valkey-operator`:
+  - Form: Operator, K8s only
+  - License: Apache-2.0
+  - Newest: v0.9.0, 2026-11-12
+  - Standing: Maintained
+  - Mechanism: Cluster and replicas of Valkey as objects
+  - Worth mining: Phase [11] cluster form of the member `*`
+  - Substrate: `no`
+- `hyperspike` valkey-operator:
+  - Form: Operator, K8s only
+  - License: Apache-2.0
+  - Newest: v0.0.61, 2025-10-12
+  - Standing: Dormant, push 2026-04-16
+  - Mechanism: Same
+  - Worth mining: None
+  - Substrate: `no`
+- Redis `redis/redis`:
+  - Form: C server
+  - License: RSALv2, SSPLv1, or AGPLv3 from 8.0
+  - Newest: 8.12.0, 2026-11-22
+  - Standing: Maintained
+  - Mechanism: Open source again under AGPLv3 as one choice, JSON, search, time series bundled
+  - Worth mining: Vector sets and bundled modules, for comparison
+  - Substrate: `no`
+- Dragonfly `dragonflydb/dragonfly`:
+  - Form: C++ server
+  - License: Dragonfly Source-Available License from 2.1, 100 vCPU limit
+  - Newest: v2.1, 2026-11-04
+  - Standing: Maintained
+  - Mechanism: Shared-nothing threads, forkless snapshots, Redis protocol
+  - Worth mining: Forkless snapshot design `src/server/` `*`; its license is no open license
+  - Substrate: `no`
+- KeyDB `Snapchat/KeyDB`:
+  - Form: C++ server
+  - License: BSD-3-Clause
+  - Newest: v6.3.4, 2023-10-30
+  - Standing: Quiet, push 2026-10-22
+  - Mechanism: Multithreaded Redis fork
+  - Worth mining: None current
+  - Substrate: `no`
+- Garnet `microsoft/garnet`:
+  - Form: .NET server
+  - License: MIT
+  - Newest: v2.2.14, 2026-11-23
+  - Standing: Maintained
+  - Mechanism: Redis protocol over Tsavorite, a log-structured store with checkpoints
+  - Worth mining: Checkpoint and log design `libs/storage/Tsavorite/` `*`
+  - Substrate: `no`
+- Apache Kvrocks `apache/kvrocks`:
+  - Form: C++ server over RocksDB
+  - License: Apache-2.0
+  - Newest: v2.17.0, 2026-09-19
+  - Standing: Maintained
+  - Mechanism: Redis protocol on disk, data past memory, backups by RocksDB checkpoint
+  - Worth mining: Kept key-value beyond memory, `src/storage/` `*`: a candidate second member of `kv()`
+  - Substrate: `no`
+- PikiwiDB `OpenAtomFoundation/pikiwidb` (Pika):
+  - Form: C++ server over RocksDB
+  - License: BSD-3-Clause
+  - Newest: v4.0.4, 2026-10-16
+  - Standing: Maintained
+  - Mechanism: Same class as Kvrocks
+  - Worth mining: Little beyond Kvrocks
+  - Substrate: `no`
+- DiceDB `dicedb/dicedb`:
+  - Form: Go server
+  - License: NOASSERTION
+  - Newest: 1.0.0, 2026-02-11
+  - Standing: Dormant, push 2026-04-23
+  - Mechanism: Reactive key-value
+  - Worth mining: None
+  - Substrate: `no`
+- Memcached `memcached/memcached`:
+  - Form: C server
+  - License: BSD-3-Clause
+  - Newest: Tag 1.6.46, 2026-11-28
+  - Standing: Maintained
+  - Mechanism: Evicting cache with no persistence
+  - Worth mining: None: Valkey serves the cache
+  - Substrate: `no`
+- RedisShake `tair-opensource/RedisShake`:
+  - Form: Go binary
+  - License: MIT
+  - Newest: v4.9.0, 2026-11-24
+  - Standing: Maintained
+  - Mechanism: Copies keys between servers by RDB, AOF, or scan
+  - Worth mining: Live copy by replication handshake `internal/reader/` `*`, for phase [07] slice S20's Valkey move
+  - Substrate: `no`
+- RIOT `redis/riot`:
+  - Form: Java
+  - License: Apache-2.0
+  - Newest: v4.3.0, 2025-04-01
+  - Standing: Archived
+  - Mechanism: Import, export, replication between servers
+  - Worth mining: None
+  - Substrate: `no`
+- GLIDE `valkey-io/valkey-glide`:
+  - Form: Client, Rust core
+  - License: Apache-2.0
+  - Newest: v2.6.0, 2026-11-10
+  - Standing: Maintained
+  - Mechanism: One Rust core with bindings per language
+  - Worth mining: Its core-and-bindings form, which the worker library shares
+  - Substrate: `no`
+- `redis-rs` `redis-rs/redis-rs`:
+  - Form: Crate
+  - License: NOASSERTION
+  - Newest: redis-1.8.3, 2026-11-23; 2.0.0-rc.4 pre
+  - Standing: Maintained
+  - Mechanism: Client the engine links
+  - Worth mining: None
+  - Substrate: `no`
+- FoundationDB `apple/foundationdb`:
+  - Form: Distributed store
+  - License: Apache-2.0
+  - Newest: 8.0.1 pre, 2026-11-17
+  - Standing: Maintained
+  - Mechanism: Ordered transactional key-value
+  - Worth mining: Context for kept key-value at a cluster
+  - Substrate: `no`
+- TiKV `tikv/tikv`:
+  - Form: Distributed store
+  - License: Apache-2.0
+  - Newest: v8.5.8, 2026-08-27
+  - Standing: Maintained
+  - Mechanism: Raft-replicated key-value
+  - Worth mining: Context
+  - Substrate: `no`
+- Hosted: Aiven for Valkey, ElastiCache and MemoryDB for Valkey, Memorystore for Valkey, Upstash:
+  - Form: API
+  - License: Vendor
+  - Newest: Vendor
+  - Standing: Vendor
+  - Mechanism: Valkey or Redis protocol as a service
+  - Worth mining: `aiven.cache()` is the built hosted form
+  - Substrate: `no`
 
 ### [03.1]-[TAKE]
 
 Best ideas, each with its peer:
-- Forkless snapshot, so a kept server needs no copy-on-write headroom: Dragonfly's design, and Valkey 9.2's opt-in forkless RDB, whose `forkless-policy` the key-value server can take where it backs up by RDB
+- Forkless snapshot, so a kept server needs no copy-on-write headroom:
+  - Dragonfly's design
+  - Valkey 9.2's opt-in forkless RDB, whose `forkless-policy` the key-value server can take where it backs up by RDB
 - Disk-backed kept key-value whose data passes memory, backed up by a storage checkpoint: Kvrocks
 - Live copy between servers by the replication handshake: RedisShake, for a move with no lost write
 
@@ -182,30 +791,182 @@ Built code and phases each peer reshapes: `crates/catalog/src/valkey.rs` and `cr
 
 ## [04]-[OBJECT_STORAGE]
 
-| [INDEX] | [PEER]                                          | [FORM]                                   | [LICENSE]       | [NEWEST]                                      | [STANDING]                    | [MECHANISM]                                                                                       | [WORTH_MINING]                                                                                                                                          | [SUBSTRATE] |
-| :-----: | :---------------------------------------------- | :--------------------------------------- | :-------------- | :-------------------------------------------- | :---------------------------- | :------------------------------------------------------------------------------------------------ | :------------------------------------------------------------------------------------------------------------------------------------------------------ | :---------: |
-|  [01]   | SeaweedFS `seaweedfs/seaweedfs`                 | Go server, image                         | Apache-2.0      | 4.55, 2026-11-23                              | Maintained                    | Master, volume, filer, S3 gateway in one binary; filer metadata store pluggable                   | `weed/replication/sink/` (s3, b2, gcs, azure, local, filer sinks) for `filer.backup`, `weed/s3api/` `*` IAM and lifecycle                               |     yes     |
-|  [02]   | RustFS `rustfs/rustfs`                          | Rust server, image                       | Apache-2.0      | 1.0.7, 2026-11-26                             | Maintained                    | Erasure-coded object store in Rust with IAM, lifecycle, replication                               | `crates/{iam,policy,lifecycle,replication,ecstore,heal,signer}/`: a Rust S3 server Zirbana's own code can read directly                                 |     yes     |
-|  [03]   | Garage `deuxfleurs-org/garage`                  | Rust server                              | AGPL-3.0        | Tag v2.6.0 2026-11-24; v3.0.0-beta1 2026-11-25 | Maintained                   | Geo-distributed store over CRDT tables with no consensus, zones per node                          | `src/{table,rpc,model,block,api}/`: CRDT metadata for cells and regions of phase [12]                                                                   |     no      |
-|  [04]   | MinIO `minio/minio`                             | Go server                                | AGPL-3.0        | RELEASE.2025-10-15T17-29-55Z                   | Archived; README "no longer maintained", source only | Erasure-coded store; community edition wound down for AIStor                       | `cmd/` bucket replication and erasure sets `*`, history only                                                                                            |     no      |
-|  [05]   | Silo `pgsty/silo` (MinIO fork)                  | Go server, images, packages              | AGPL-3.0        | RELEASE.2026-11-12T00-00-00Z, 2026-11-12      | Maintained                    | MinIO kept alive by Pigsty with images, binaries, a release every one to two months               | None beyond MinIO; a maintained form of an AGPL server                                                                                                  |     no      |
-|  [06]   | OpenMaxIO console                               | Web console                              | AGPL-3.0        | Tag v2.0.1                                    | Dormant, push 2025-06-24      | MinIO console fork                                                                                | None                                                                                                                                                    |     no      |
-|  [07]   | Ceph RGW `ceph/ceph`                            | C++ cluster                              | NOASSERTION     | Tag v22.0.0, 2026-10-28                       | Maintained                    | S3 gateway over RADOS                                                                             | `src/rgw/` `*`: multisite sync for regions                                                                                                              |     no      |
-|  [08]   | Rook `rook/rook`                                | Operator, K8s only                       | Apache-2.0      | v1.21.3, 2026-11-24                           | Maintained                    | Ceph on Kubernetes                                                                                | None for a machine                                                                                                                                      |     no      |
-|  [09]   | MicroCeph `canonical/microceph`                 | Snap                                     | AGPL-3.0        | Tag v20.2.1+doc, 2026-08-12                   | Maintained                    | Ceph packaged for few machines by snap                                                            | Few-machine Ceph bootstrap `*`                                                                                                                          |     no      |
-|  [10]   | versitygw `versity/versitygw`                   | Go gateway                               | Apache-2.0      | v1.11.0, 2026-11-06                           | Maintained                    | S3 API over a plain POSIX filesystem, metadata in extended attributes                             | `backend/{posix,meta,s3proxy}/`: S3 over a folder with no store of its own, a form for `local` and a Mac                                                |     no      |
-|  [11]   | Zenko CloudServer `scality/cloudserver`         | Node server                              | Apache-2.0      | 9.6.1, 2026-11-29                             | Maintained                    | S3 API over pluggable backends                                                                    | Context                                                                                                                                                 |     no      |
-|  [12]   | Apache Ozone `apache/ozone`                     | Java cluster                             | Apache-2.0      | ozone-2.2.2, 2026-10-30                       | Maintained                    | Hadoop-scale store with S3 gateway                                                                | Context                                                                                                                                                 |     no      |
-|  [13]   | JuiceFS `juicedata/juicefs`                     | Go filesystem with S3 gateway            | Apache-2.0      | v1.4.2, 2026-10-22                            | Maintained                    | POSIX filesystem over object storage with metadata in a database                                  | Metadata in PostgreSQL or Valkey over object chunks `*`                                                                                                 |     no      |
-|  [14]   | CubeFS `cubefs/cubefs`                          | Go cluster                               | Apache-2.0      | v3.6.0, 2026-08-12                            | Maintained                    | Filesystem and object store                                                                       | Context                                                                                                                                                 |     no      |
-|  [15]   | Storj `storj/storj`                             | Go network, hosted                       | AGPL-3.0        | v1.167.1, 2026-11-25                          | Maintained                    | Erasure-coded segments across independent nodes, S3 gateway                                      | Context                                                                                                                                                 |     no      |
-|  [16]   | s3proxy `gaul/s3proxy`                          | Java                                     | Apache-2.0      | s3proxy-4.3.0, 2026-11-28                     | Maintained                    | S3 API over jclouds backends                                                                      | Context                                                                                                                                                 |     no      |
-|  [17]   | s3gw `aquarist-labs/s3gw-tools`                 | Ceph RGW standalone                      | none            | Tag v0.23.0                                   | Archived                      | RGW with a filesystem backend                                                                     | None                                                                                                                                                    |     no      |
-|  [18]   | Apache OpenDAL `apache/opendal`                 | Rust crate                               | Apache-2.0      | v0.59.5, 2026-10-18                           | Maintained                    | One access layer over S3, R2, B2, GCS, Azure, filesystems                                         | Its service matrix of each vendor's quirks `core/src/services/` `*`                                                                                     |     no      |
-|  [19]   | object_store `apache/arrow-rs-object-store`     | Rust crate                               | Apache-2.0      | v0.14.2, 2026-09-15                           | Maintained                    | Uniform object API with conditional puts                                                          | Conditional put modes per vendor `*`, for the store's `If-None-Match` lock                                                                              |     no      |
-|  [20]   | rusty-s3 `paolobarbolini/rusty-s3`              | Rust crate                               | BSD-2-Clause    | v0.12.0, 2026-11-18                           | Maintained                    | Presigned URL signer the engine links                                                             | None                                                                                                                                                    |     no      |
-|  [21]   | aws-sdk-rust, rust-s3                           | Rust crates                              | Apache-2.0, MIT | release-2026-11-29; v0.38.0 2026-10-04        | Maintained                    | Full S3 clients                                                                                   | None                                                                                                                                                    |     no      |
-|  [22]   | Hosted: R2, B2, S3, Tigris, Wasabi, Spaces, GCS | API                                      | Vendor          | Vendor                                        | Vendor                        | S3 or near-S3 APIs; Tigris adds bucket snapshots and forks and places data near its readers       | R2 built as `cloudflare.r2()`, B2 as `backblaze.b2()` for backups; Tigris forks meet phase [08] previews                                                 |     no      |
+- SeaweedFS `seaweedfs/seaweedfs`:
+  - Form: Go server, image
+  - License: Apache-2.0
+  - Newest: 4.55, 2026-11-23
+  - Standing: Maintained
+  - Mechanism: Master, volume, filer, S3 gateway in one binary; filer metadata store pluggable
+  - Worth mining: `weed/replication/sink/` (s3, b2, gcs, azure, local, filer sinks) for `filer.backup`, `weed/s3api/` `*` IAM and lifecycle
+  - Substrate: `yes`
+- RustFS `rustfs/rustfs`:
+  - Form: Rust server, image
+  - License: Apache-2.0
+  - Newest: 1.0.7, 2026-11-26
+  - Standing: Maintained
+  - Mechanism: Erasure-coded object store in Rust with IAM, lifecycle, replication
+  - Worth mining: `crates/{iam,policy,lifecycle,replication,ecstore,heal,signer}/`: a Rust S3 server Zirbana's own code can read directly
+  - Substrate: `yes`
+- Garage `deuxfleurs-org/garage`:
+  - Form: Rust server
+  - License: AGPL-3.0
+  - Newest: Tag v2.6.0 2026-11-24; v3.0.0-beta1 2026-11-25
+  - Standing: Maintained
+  - Mechanism: Geo-distributed store over CRDT tables with no consensus, zones per node
+  - Worth mining: `src/{table,rpc,model,block,api}/`: CRDT metadata for cells and regions of phase [12]
+  - Substrate: `no`
+- MinIO `minio/minio`:
+  - Form: Go server
+  - License: AGPL-3.0
+  - Newest: RELEASE.2025-10-15T17-29-55Z
+  - Standing: Archived; README "no longer maintained", source only
+  - Mechanism: Erasure-coded store; community edition wound down for AIStor
+  - Worth mining: `cmd/` bucket replication and erasure sets `*`, history only
+  - Substrate: `no`
+- Silo `pgsty/silo` (MinIO fork):
+  - Form: Go server, images, packages
+  - License: AGPL-3.0
+  - Newest: RELEASE.2026-11-12T00-00-00Z, 2026-11-12
+  - Standing: Maintained
+  - Mechanism: MinIO kept alive by Pigsty with images, binaries, a release every 1 to 2 months
+  - Worth mining: None beyond MinIO; a maintained form of an AGPL server
+  - Substrate: `no`
+- OpenMaxIO console:
+  - Form: Web console
+  - License: AGPL-3.0
+  - Newest: Tag v2.0.1
+  - Standing: Dormant, push 2025-06-24
+  - Mechanism: MinIO console fork
+  - Worth mining: None
+  - Substrate: `no`
+- Ceph RGW `ceph/ceph`:
+  - Form: C++ cluster
+  - License: NOASSERTION
+  - Newest: Tag v22.0.0, 2026-10-28
+  - Standing: Maintained
+  - Mechanism: S3 gateway over RADOS
+  - Worth mining: `src/rgw/` `*`: multisite sync for regions
+  - Substrate: `no`
+- Rook `rook/rook`:
+  - Form: Operator, K8s only
+  - License: Apache-2.0
+  - Newest: v1.21.3, 2026-11-24
+  - Standing: Maintained
+  - Mechanism: Ceph on Kubernetes
+  - Worth mining: None for a machine
+  - Substrate: `no`
+- MicroCeph `canonical/microceph`:
+  - Form: Snap
+  - License: AGPL-3.0
+  - Newest: Tag v20.2.1+doc, 2026-08-12
+  - Standing: Maintained
+  - Mechanism: Ceph packaged for few machines by snap
+  - Worth mining: Few-machine Ceph bootstrap `*`
+  - Substrate: `no`
+- `versitygw` `versity/versitygw`:
+  - Form: Go gateway
+  - License: Apache-2.0
+  - Newest: v1.11.0, 2026-11-06
+  - Standing: Maintained
+  - Mechanism: S3 API over a plain POSIX filesystem, metadata in extended attributes
+  - Worth mining: `backend/{posix,meta,s3proxy}/`: S3 over a folder with no store of its own, a form for `local` and a Mac
+  - Substrate: `no`
+- Zenko CloudServer `scality/cloudserver`:
+  - Form: Node server
+  - License: Apache-2.0
+  - Newest: 9.6.1, 2026-11-29
+  - Standing: Maintained
+  - Mechanism: S3 API over pluggable backends
+  - Worth mining: Context
+  - Substrate: `no`
+- Apache Ozone `apache/ozone`:
+  - Form: Java cluster
+  - License: Apache-2.0
+  - Newest: ozone-2.2.2, 2026-10-30
+  - Standing: Maintained
+  - Mechanism: Hadoop-scale store with S3 gateway
+  - Worth mining: Context
+  - Substrate: `no`
+- JuiceFS `juicedata/juicefs`:
+  - Form: Go filesystem with S3 gateway
+  - License: Apache-2.0
+  - Newest: v1.4.2, 2026-10-22
+  - Standing: Maintained
+  - Mechanism: POSIX filesystem over object storage with metadata in a database
+  - Worth mining: Metadata in PostgreSQL or Valkey over object chunks `*`
+  - Substrate: `no`
+- CubeFS `cubefs/cubefs`:
+  - Form: Go cluster
+  - License: Apache-2.0
+  - Newest: v3.6.0, 2026-08-12
+  - Standing: Maintained
+  - Mechanism: Filesystem and object store
+  - Worth mining: Context
+  - Substrate: `no`
+- Storj `storj/storj`:
+  - Form: Go network, hosted
+  - License: AGPL-3.0
+  - Newest: v1.167.1, 2026-11-25
+  - Standing: Maintained
+  - Mechanism: Erasure-coded segments across independent nodes, S3 gateway
+  - Worth mining: Context
+  - Substrate: `no`
+- `s3proxy` `gaul/s3proxy`:
+  - Form: Java
+  - License: Apache-2.0
+  - Newest: s3proxy-4.3.0, 2026-11-28
+  - Standing: Maintained
+  - Mechanism: S3 API over jclouds backends
+  - Worth mining: Context
+  - Substrate: `no`
+- `s3gw` `aquarist-labs/s3gw-tools`:
+  - Form: Ceph RGW standalone
+  - License: none
+  - Newest: Tag v0.23.0
+  - Standing: Archived
+  - Mechanism: RGW with a filesystem backend
+  - Worth mining: None
+  - Substrate: `no`
+- Apache OpenDAL `apache/opendal`:
+  - Form: Rust crate
+  - License: Apache-2.0
+  - Newest: v0.59.5, 2026-10-18
+  - Standing: Maintained
+  - Mechanism: One access layer over S3, R2, B2, GCS, Azure, filesystems
+  - Worth mining: Its service matrix of each vendor's quirks `core/src/services/` `*`
+  - Substrate: `no`
+- `object_store` `apache/arrow-rs-object-store`:
+  - Form: Rust crate
+  - License: Apache-2.0
+  - Newest: v0.14.2, 2026-09-15
+  - Standing: Maintained
+  - Mechanism: Uniform object API with conditional puts
+  - Worth mining: Conditional put modes per vendor `*`, for the store's `If-None-Match` lock
+  - Substrate: `no`
+- `rusty-s3` `paolobarbolini/rusty-s3`:
+  - Form: Rust crate
+  - License: BSD-2-Clause
+  - Newest: v0.12.0, 2026-11-18
+  - Standing: Maintained
+  - Mechanism: Presigned URL signer the engine links
+  - Worth mining: None
+  - Substrate: `no`
+- `aws-sdk-rust`, rust-s3:
+  - Form: Rust crates
+  - License: Apache-2.0, MIT
+  - Newest: release-2026-11-29; v0.38.0 2026-10-04
+  - Standing: Maintained
+  - Mechanism: Full S3 clients
+  - Worth mining: None
+  - Substrate: `no`
+- Hosted: R2, B2, S3, Tigris, Wasabi, Spaces, GCS:
+  - Form: API
+  - License: Vendor
+  - Newest: Vendor
+  - Standing: Vendor
+  - Mechanism: S3 or near-S3 APIs; Tigris adds bucket snapshots and forks and places data near its readers
+  - Worth mining: R2 built as `cloudflare.r2()`, B2 as `backblaze.b2()` for backups; Tigris forks meet phase [08] previews
+  - Substrate: `no`
 
 ### [04.1]-[TAKE]
 
@@ -226,30 +987,182 @@ Built code and phases each peer reshapes: `crates/catalog/src/seaweedfs.rs` and 
 
 ## [05]-[ANALYTICAL]
 
-| [INDEX] | [PEER]                                          | [FORM]                               | [LICENSE]       | [NEWEST]                                      | [STANDING]                   | [MECHANISM]                                                                                  | [WORTH_MINING]                                                                                                                               | [SUBSTRATE] |
-| :-----: | :---------------------------------------------- | :----------------------------------- | :-------------- | :-------------------------------------------- | :--------------------------- | :------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------- | :---------: |
-|  [01]   | ClickHouse `ClickHouse/ClickHouse`              | C++ server, image                    | Apache-2.0      | v26.11.5.8-stable, 2026-11-28                 | Maintained                   | The store: MergeTree parts, merges, insert deduplication                                     | `src/Backups/` (`BackupsWorker.cpp`, `BackupIO_S3.cpp`, `RestorerFromBackup.cpp`): built-in `BACKUP` and `RESTORE` to S3 with incremental bases |     yes     |
-|  [02]   | clickhouse-backup `Altinity/clickhouse-backup`  | Go binary                            | NOASSERTION     | v2.8.3, 2026-10-30                            | Maintained                   | `FREEZE` hardlinks and uploads parts, or drives embedded `BACKUP`                            | `pkg/backup/` `*`: part hardlinks, object-disk copies, UDF and RBAC restore order                                                            |     no      |
-|  [03]   | Altinity operator `Altinity/clickhouse-operator` | Operator, K8s only                  | Apache-2.0      | release-0.27.4, 2026-09-24                    | Maintained                   | ClickHouse and Keeper as objects                                                             | Phase [11] cluster form `*`                                                                                                                  |     no      |
-|  [04]   | clickhouse-rs `ClickHouse/clickhouse-rs`        | Crate                                | Apache-2.0      | Tag v0.15.3, 2026-10-13                       | Maintained                   | Official Rust client over HTTP and RowBinary                                                 | The mover's insert path                                                                                                                      |     no      |
-|  [05]   | ClickStack `ClickHouse/ClickStack` (was HyperDX) | TypeScript app over ClickHouse      | MIT             | `@hyperdx/app` 2.47.0, 2026-11-23             | Maintained                   | Observability UI and collector over ClickHouse                                               | Context for phase [O]; DESIGN keeps telemetry off ClickHouse                                                                                 |     no      |
-|  [06]   | DuckDB `duckdb/duckdb`                          | Embedded library                     | MIT             | v2.0.1, 2026-11-20                            | Maintained                   | The embedded store                                                                           | None                                                                                                                                         |     yes     |
-|  [07]   | duckdb-rs `duckdb/duckdb-rs`                    | Crate                                | MIT             | v1.20001.0, 2026-11-20                        | Maintained                   | Rust binding                                                                                 | None                                                                                                                                         |     no      |
-|  [08]   | DuckLake `duckdb/ducklake`                      | DuckDB extension and table format    | MIT             | No tag; push 2026-11-27                       | Maintained                   | Table metadata in a SQL database, data as Parquet on object storage                          | Catalog in PostgreSQL over object storage: an embedded store that grows to many readers with no server                                       |     no      |
-|  [09]   | MotherDuck                                      | Hosted API                           | Vendor          | Vendor                                        | Vendor                       | Hosted DuckDB                                                                                | A hosted form of embedded analytics, unread                                                                                                  |     no      |
-|  [10]   | chDB `chdb-io/chdb`                             | Embedded ClickHouse library          | Apache-2.0      | v4.5.1, 2026-11-18                            | Maintained                   | ClickHouse engine in process                                                                 | Context                                                                                                                                      |     no      |
-|  [11]   | pg_duckdb `duckdb/pg_duckdb`                    | Extension                            | MIT             | v1.2.2, 2026-11-23                            | Maintained, 19 built         | DuckDB inside PostgreSQL                                                                     | Context                                                                                                                                      |     no      |
-|  [12]   | pg_mooncake `Mooncake-Labs/pg_mooncake`         | Extension                            | MIT             | v0.3, 2026-11-29                              | Maintained again             | Columnstore mirror of PostgreSQL tables                                                      | Context                                                                                                                                      |     no      |
-|  [13]   | Databend `databendlabs/databend`                | Rust server                          | Apache-2.0      | v1.2.969-nightly, 2026-11-23                  | Maintained                   | Warehouse over object storage                                                                | Rust columnar engine over object storage `*`                                                                                                 |     no      |
-|  [14]   | Apache Doris `apache/doris`                     | C++ and Java cluster                 | Apache-2.0      | 4.1.5-release, 2026-10-15                     | Maintained                   | MPP warehouse                                                                                | Context                                                                                                                                      |     no      |
-|  [15]   | StarRocks `StarRocks/starrocks`                 | C++ and Java cluster                 | Apache-2.0      | 4.1.8, 2026-11-24                             | Maintained                   | MPP warehouse                                                                                | Context                                                                                                                                      |     no      |
-|  [16]   | Druid, Pinot                                    | Java clusters                        | Apache-2.0      | druid-39.0.0 2026-11-19; release-1.6.0 2026-10-23 | Maintained               | Real-time OLAP with ingestion from streams                                                   | Context                                                                                                                                      |     no      |
-|  [17]   | GreptimeDB, QuestDB, TimescaleDB, CrateDB       | Servers                              | Apache-2.0, Apache-2.0, NOASSERTION, Apache-2.0 | v1.4.0-nightly 11-23; 10.2.0 11-10; 2.32.1 11-19; 6.5.2 11-24 | Maintained | Time-series and analytical stores                                                            | Context; TimescaleDB refuses 19                                                                                                              |     no      |
-|  [18]   | RisingWave, Materialize                         | Streaming databases                  | Apache-2.0, NOASSERTION | v3.1.2 2026-11-23; v26.52.0 2026-11-26 | Maintained                   | Incremental views over streams                                                               | Context                                                                                                                                      |     no      |
-|  [19]   | DataFusion `apache/datafusion`                  | Rust query engine                    | Apache-2.0      | Tag 56.0.0, 2026-11-18                        | Maintained                   | Embeddable query engine                                                                      | Context                                                                                                                                      |     no      |
-|  [20]   | Lakekeeper, iceberg-rust                        | Rust catalog and crate               | Apache-2.0      | v0.15.1 2026-11-15; v0.11.0 2026-11-03        | Maintained                   | Iceberg REST catalog                                                                         | Context beside SeaweedFS's S3 Tables                                                                                                         |     no      |
-|  [21]   | Firebolt Core `firebolt-db/firebolt-core`       | Self-hosted engine, free             | NOASSERTION     | v5.0.0-pre, 2026-11-23                        | Maintained                   | Warehouse engine free to self-host                                                           | Context; no open license                                                                                                                     |     no      |
-|  [22]   | Hydra columnar, pg_analytics                    | Extensions                           | Apache-2.0, PostgreSQL | v1.1.2 2024-04-01; v0.3.7 2025-03-19   | Dormant; pg_analytics archived | Columnar in PostgreSQL                                                                       | None                                                                                                                                         |     no      |
+- ClickHouse `ClickHouse/ClickHouse`:
+  - Form: C++ server, image
+  - License: Apache-2.0
+  - Newest: v26.11.5.8-stable, 2026-11-28
+  - Standing: Maintained
+  - Mechanism: The store: MergeTree parts, merges, insert deduplication
+  - Worth mining: `src/Backups/` (`BackupsWorker.cpp`, `BackupIO_S3.cpp`, `RestorerFromBackup.cpp`): built-in `BACKUP` and `RESTORE` to S3 with incremental bases
+  - Substrate: `yes`
+- `clickhouse-backup` `Altinity/clickhouse-backup`:
+  - Form: Go binary
+  - License: NOASSERTION
+  - Newest: v2.8.3, 2026-10-30
+  - Standing: Maintained
+  - Mechanism: `FREEZE` hardlinks and uploads parts, or drives embedded `BACKUP`
+  - Worth mining: `pkg/backup/` `*`: part hardlinks, object-disk copies, UDF and RBAC restore order
+  - Substrate: `no`
+- Altinity operator `Altinity/clickhouse-operator`:
+  - Form: Operator, K8s only
+  - License: Apache-2.0
+  - Newest: release-0.27.4, 2026-09-24
+  - Standing: Maintained
+  - Mechanism: ClickHouse and Keeper as objects
+  - Worth mining: Phase [11] cluster form `*`
+  - Substrate: `no`
+- `clickhouse-rs` `ClickHouse/clickhouse-rs`:
+  - Form: Crate
+  - License: Apache-2.0
+  - Newest: Tag v0.15.3, 2026-10-13
+  - Standing: Maintained
+  - Mechanism: Official Rust client over HTTP and RowBinary
+  - Worth mining: The mover's insert path
+  - Substrate: `no`
+- ClickStack `ClickHouse/ClickStack` (was HyperDX):
+  - Form: TypeScript app over ClickHouse
+  - License: MIT
+  - Newest: `@hyperdx/app` 2.47.0, 2026-11-23
+  - Standing: Maintained
+  - Mechanism: Observability UI and collector over ClickHouse
+  - Worth mining: Context for phase [O]; DESIGN keeps telemetry off ClickHouse
+  - Substrate: `no`
+- DuckDB `duckdb/duckdb`:
+  - Form: Embedded library
+  - License: MIT
+  - Newest: v2.0.1, 2026-11-20
+  - Standing: Maintained
+  - Mechanism: The embedded store
+  - Worth mining: None
+  - Substrate: `yes`
+- `duckdb-rs` `duckdb/duckdb-rs`:
+  - Form: Crate
+  - License: MIT
+  - Newest: v1.20001.0, 2026-11-20
+  - Standing: Maintained
+  - Mechanism: Rust binding
+  - Worth mining: None
+  - Substrate: `no`
+- DuckLake `duckdb/ducklake`:
+  - Form: DuckDB extension and table format
+  - License: MIT
+  - Newest: No tag; push 2026-11-27
+  - Standing: Maintained
+  - Mechanism: Table metadata in a SQL database, data as Parquet on object storage
+  - Worth mining: Catalog in PostgreSQL over object storage: an embedded store that grows to many readers with no server
+  - Substrate: `no`
+- MotherDuck:
+  - Form: Hosted API
+  - License: Vendor
+  - Newest: Vendor
+  - Standing: Vendor
+  - Mechanism: Hosted DuckDB
+  - Worth mining: A hosted form of embedded analytics, unread
+  - Substrate: `no`
+- `chDB` `chdb-io/chdb`:
+  - Form: Embedded ClickHouse library
+  - License: Apache-2.0
+  - Newest: v4.5.1, 2026-11-18
+  - Standing: Maintained
+  - Mechanism: ClickHouse engine in process
+  - Worth mining: Context
+  - Substrate: `no`
+- `pg_duckdb` `duckdb/pg_duckdb`:
+  - Form: Extension
+  - License: MIT
+  - Newest: v1.2.2, 2026-11-23
+  - Standing: Maintained, 19 built
+  - Mechanism: DuckDB inside PostgreSQL
+  - Worth mining: Context
+  - Substrate: `no`
+- `pg_mooncake` `Mooncake-Labs/pg_mooncake`:
+  - Form: Extension
+  - License: MIT
+  - Newest: v0.3, 2026-11-29
+  - Standing: Maintained again
+  - Mechanism: Columnstore mirror of PostgreSQL tables
+  - Worth mining: Context
+  - Substrate: `no`
+- Databend `databendlabs/databend`:
+  - Form: Rust server
+  - License: Apache-2.0
+  - Newest: v1.2.969-nightly, 2026-11-23
+  - Standing: Maintained
+  - Mechanism: Warehouse over object storage
+  - Worth mining: Rust columnar engine over object storage `*`
+  - Substrate: `no`
+- Apache Doris `apache/doris`:
+  - Form: C++ and Java cluster
+  - License: Apache-2.0
+  - Newest: 4.1.5-release, 2026-10-15
+  - Standing: Maintained
+  - Mechanism: MPP warehouse
+  - Worth mining: Context
+  - Substrate: `no`
+- StarRocks `StarRocks/starrocks`:
+  - Form: C++ and Java cluster
+  - License: Apache-2.0
+  - Newest: 4.1.8, 2026-11-24
+  - Standing: Maintained
+  - Mechanism: MPP warehouse
+  - Worth mining: Context
+  - Substrate: `no`
+- Druid, Pinot:
+  - Form: Java clusters
+  - License: Apache-2.0
+  - Newest: druid-39.0.0 2026-11-19; release-1.6.0 2026-10-23
+  - Standing: Maintained
+  - Mechanism: Real-time OLAP with ingestion from streams
+  - Worth mining: Context
+  - Substrate: `no`
+- GreptimeDB, QuestDB, TimescaleDB, CrateDB:
+  - Form: Servers
+  - License: Apache-2.0, Apache-2.0, NOASSERTION, Apache-2.0
+  - Newest: v1.4.0-nightly 11-23; 10.2.0 11-10; 2.32.1 11-19; 6.5.2 11-24
+  - Standing: Maintained
+  - Mechanism: Time-series and analytical stores
+  - Worth mining: Context; TimescaleDB refuses 19
+  - Substrate: `no`
+- RisingWave, Materialize:
+  - Form: Streaming databases
+  - License: Apache-2.0, NOASSERTION
+  - Newest: v3.1.2 2026-11-23; v26.52.0 2026-11-26
+  - Standing: Maintained
+  - Mechanism: Incremental views over streams
+  - Worth mining: Context
+  - Substrate: `no`
+- DataFusion `apache/datafusion`:
+  - Form: Rust query engine
+  - License: Apache-2.0
+  - Newest: Tag 56.0.0, 2026-11-18
+  - Standing: Maintained
+  - Mechanism: Embeddable query engine
+  - Worth mining: Context
+  - Substrate: `no`
+- Lakekeeper, iceberg-rust:
+  - Form: Rust catalog and crate
+  - License: Apache-2.0
+  - Newest: v0.15.1 2026-11-15; v0.11.0 2026-11-03
+  - Standing: Maintained
+  - Mechanism: Iceberg REST catalog
+  - Worth mining: Context beside SeaweedFS's S3 Tables
+  - Substrate: `no`
+- Firebolt Core `firebolt-db/firebolt-core`:
+  - Form: Self-hosted engine, free
+  - License: NOASSERTION
+  - Newest: v5.0.0-pre, 2026-11-23
+  - Standing: Maintained
+  - Mechanism: Warehouse engine free to self-host
+  - Worth mining: Context; no open license
+  - Substrate: `no`
+- Hydra columnar, pg_analytics:
+  - Form: Extensions
+  - License: Apache-2.0, PostgreSQL
+  - Newest: v1.1.2 2024-04-01; v0.3.7 2025-03-19
+  - Standing: Dormant; pg_analytics archived
+  - Mechanism: Columnar in PostgreSQL
+  - Worth mining: None
+  - Substrate: `no`
 
 ### [05.1]-[TAKE]
 
@@ -259,7 +1172,8 @@ Best ideas, each with its peer:
 - Catalog in SQL over Parquet: DuckLake, an embedded analytics form that grows to many readers
 
 What every peer gets wrong or lacks:
-- No peer moves a PostgreSQL log into ClickHouse exactly once by position on the `machine` form; ClickPipes is ClickHouse Cloud alone and `MaterializedPostgreSQL` stays experimental, as DESIGN states
+- No peer moves a PostgreSQL log into ClickHouse exactly once by position on the `machine` form
+- ClickPipes is ClickHouse Cloud alone and `MaterializedPostgreSQL` stays experimental, as DESIGN states
 - No open tool diffs ClickHouse structure; Atlas's ClickHouse support is paid
 - Embedded DuckDB has no backup or move form in any peer
 
@@ -269,47 +1183,243 @@ Built code and phases each peer reshapes: ClickHouse stays substrate for phase [
 
 ## [06]-[QUEUES_AND_STREAMS]
 
-| [INDEX] | [PEER]                                          | [FORM]                                   | [LICENSE]       | [NEWEST]                                      | [STANDING]                   | [MECHANISM]                                                                                         | [WORTH_MINING]                                                                                                                                   | [SUBSTRATE] |
-| :-----: | :---------------------------------------------- | :--------------------------------------- | :-------------- | :-------------------------------------------- | :--------------------------- | :-------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------- | :---------: |
-|  [01]   | River `riverqueue/river`                        | Go library, insert clients in Ruby, Python, JS, Java, Rust | MPL-2.0 | js/v0.3.2, java/v0.4.1, ruby/v0.16.1, 2026-11-09 | Maintained            | Jobs table, `FOR UPDATE SKIP LOCKED`, completion in the caller's transaction, unique jobs, periodic | `job_complete_tx.go`, `resumable_step_tx.go`, `producer.go`, `rivermigrate/`, `riverdriver/`, `rust/`: one schema with insert clients per language |     no      |
-|  [02]   | pg-boss `timgit/pg-boss`                        | Node library                             | MIT             | 12.40.0, 2026-11-25                           | Maintained                   | Jobs table with singleton keys, throttling, cron, dead letters                                      | Its SQL plans `src/plans.js` `*`                                                                                                                 |     no      |
-|  [03]   | Graphile Worker `graphile/worker`               | Node library                             | MIT             | v0.18.0, 2026-09-08                           | Maintained                   | Jobs table with `add_job` callable from SQL, `LISTEN` wake-ups                                      | `add_job` as a SQL function, matching `zirbana.send` `*`                                                                                         |     no      |
-|  [04]   | Oban `oban-bg/oban`                             | Elixir library                           | Apache-2.0      | v2.24.0, 2026-08-25                           | Maintained                   | Jobs table, unique jobs, pruning, cron                                                              | Pruner and unique states `*`                                                                                                                     |     no      |
-|  [05]   | pgqueuer, Procrastinate                         | Python libraries                         | MIT             | v2.2.0 2026-11-27; 3.12.0 2026-11-19          | Maintained                   | Jobs tables with `LISTEN`                                                                           | Little beyond River                                                                                                                              |     no      |
-|  [06]   | Absurd `earendil-works/absurd`                  | SQL file and thin SDKs                   | Apache-2.0      | 0.5.1, 2026-10-20                             | Maintained                   | Durable steps and events in one SQL file, SDKs thin over it                                         | One SQL file holding durable steps, the same form as `postgres.sql` `*`                                                                          |     no      |
-|  [07]   | pgflow `pgflow-dev/pgflow`                      | SQL and TypeScript                       | Apache-2.0      | 0.18.0, 2026-11-24                            | Maintained                   | Flows of steps over pgmq                                                                            | Little                                                                                                                                           |     no      |
-|  [08]   | DBOS `dbos-inc/dbos-transact-py`                | Python library                           | MIT             | 3.7.0, 2026-11-24                             | Maintained                   | Durable workflows recorded in PostgreSQL by step                                                    | Step recording and replay `*`                                                                                                                    |     no      |
-|  [09]   | Hatchet `hatchet-dev/hatchet`                   | Go server over PostgreSQL                | MIT             | v0.120.24, 2026-11-23                         | Maintained                   | Task queue and workflows server                                                                     | Fairness and concurrency keys `*`                                                                                                                |     no      |
-|  [10]   | apalis, underway                                | Rust crates                              | MIT, Apache-2.0 | v1.3.0 2026-11-28; v0.2.0 2025-07-16          | Maintained; underway quiet   | Rust job libraries, underway over PostgreSQL                                                        | Rust forms for comparison with the worker core                                                                                                   |     no      |
-|  [11]   | pgmq `pgmq/pgmq` (moved from `tembo-io/pgmq`)   | Extension or SQL                         | PostgreSQL      | v1.13.2, 2026-11-18                           | Maintained                   | Queue tables with visibility timeout and read count                                                 | None: DESIGN refuses its read-count fence                                                                                                        |     no      |
-|  [12]   | Apache Kafka `apache/kafka`                     | Java brokers, KRaft                      | Apache-2.0      | Tag 4.4.0, 2026-10-06                         | Maintained                   | Partitioned log, consumer groups, offsets                                                           | Consumer-group offsets and retention by size beside age `*`                                                                                      |     no      |
-|  [13]   | Redpanda `redpanda-data/redpanda`               | C++ broker                               | Redpanda Community Edition License | v26.2.2, 2026-08-22            | Archived 2026-11-12, issues moved | Kafka API with Raft per partition                                                              | None: source-available and its repository archived                                                                                               |     no      |
-|  [14]   | NATS JetStream `nats-io/nats-server`            | Go server                                | Apache-2.0      | v2.15.3, 2026-11-11                           | Maintained                   | Streams with Raft, file store, deduplication window in memory                                       | `server/filestore.go` `*`                                                                                                                        |     no      |
-|  [15]   | RabbitMQ streams `rabbitmq/rabbitmq-server`     | Erlang server                            | NOASSERTION     | v4.4.1, 2026-11-16                            | Maintained                   | Queues and append-only streams                                                                      | Context                                                                                                                                          |     no      |
-|  [16]   | Valkey streams                                  | Valkey data type                         | BSD-3-Clause    | 9.2.1                                         | Maintained                   | Stream with consumer groups in memory                                                               | None: DESIGN keeps streams off a cache                                                                                                           |     no      |
-|  [17]   | Apache Iggy `apache/iggy`                       | Rust server                              | Apache-2.0      | server-0.10.0, 2026-11-07                     | Maintained                   | Persistent log in Rust with io_uring, a Kafka wire layer, object storage tier                       | `core/{journal,partitions,consensus,object_store,kafka_wire}/`: a Rust log store's segment and consensus design                                  |     no      |
-|  [18]   | AutoMQ `AutoMQ/automq`                          | Java Kafka fork                          | Apache-2.0      | 1.7.5, 2026-11-19                             | Maintained                   | Kafka with storage on object storage and a WAL                                                      | `s3stream/` `*`                                                                                                                                  |     no      |
-|  [19]   | Inkless `aiven/inkless`                         | Kafka fork                               | NOASSERTION     | inkless-release-0.52, 2026-11-23              | Maintained                   | Diskless Kafka topics on object storage, metadata in PostgreSQL                                     | Batch metadata in PostgreSQL over object storage `*`                                                                                             |     no      |
-|  [20]   | Nisshi `nisshi-io/solace-nisshi` (was Tansu)    | Rust server                              | Apache-2.0      | v0.8.2, 2026-11-04                            | Maintained, now part of Solace | Stateless Kafka API brokers over PostgreSQL, libSQL, S3, or memory storage                       | `nisshi-storage-sql/`, `nisshi-storage-slatedb/`: Kafka's protocol over a PostgreSQL log, the closest peer to the stream schema                   |     no      |
-|  [21]   | S2 `s2-streamstore/s2`                          | Hosted API; s2-lite Rust binary          | MIT             | s2-cli-v0.52.0, 2026-11-29                    | Maintained                   | Durable streams; s2-lite single node on SlateDB over object storage, a folder, or memory           | s2-lite: streams on SlateDB with object storage as durability `*`                                                                                |     no      |
-|  [22]   | Fluvio `fluvio-community/fluvio`                | Rust server                              | Apache-2.0      | v0.18.1, 2025-07-04                           | Quiet                        | Streaming in Rust                                                                                   | None current                                                                                                                                     |     no      |
-|  [23]   | Apache Pulsar `apache/pulsar`                   | Java cluster                             | Apache-2.0      | v5.0.1, 2026-10-26                            | Maintained                   | Brokers over BookKeeper                                                                             | Context                                                                                                                                          |     no      |
-|  [24]   | LavinMQ `cloudamqp/lavinmq`                     | Crystal server                           | Apache-2.0      | v2.10.7, 2026-11-24                           | Maintained                   | AMQP broker with streams                                                                            | Context                                                                                                                                          |     no      |
-|  [25]   | Strimzi, NACK                                   | Operators, K8s only                      | Apache-2.0      | 1.3.1 2026-11-04; v0.25.0 2026-10-21          | Maintained                   | Kafka and NATS as objects                                                                           | None                                                                                                                                             |     no      |
-|  [26]   | Gazette `gazette/core`                          | Go journals                              | MIT             | v0.103.0, 2026-03-23                          | Quiet                        | Journals as object-storage fragments                                                                | Fragment indexing `*`                                                                                                                            |     no      |
-|  [27]   | WarpStream                                      | Hosted control plane, agents in a VPC    | Vendor          | Vendor                                        | Vendor                       | Stateless agents on object storage, metadata in WarpStream's cloud                                  | None: no form without its control plane                                                                                                          |     no      |
-|  [28]   | Bufstream                                       | Vendor binary                            | Vendor          | Vendor                                        | Acquired by CoreWeave        | Kafka API on object storage                                                                         | None                                                                                                                                             |     no      |
+- River `riverqueue/river`:
+  - Form: Go library, insert clients in Ruby, Python, JS, Java, Rust
+  - License: MPL-2.0
+  - Newest: js/v0.3.2, java/v0.4.1, ruby/v0.16.1, 2026-11-09
+  - Standing: Maintained
+  - Mechanism: Jobs table, `FOR UPDATE SKIP LOCKED`, completion in the caller's transaction, unique jobs, periodic
+  - Worth mining: `job_complete_tx.go`, `resumable_step_tx.go`, `producer.go`, `rivermigrate/`, `riverdriver/`, `rust/`: one schema with insert clients per language
+  - Substrate: `no`
+- `pg-boss` `timgit/pg-boss`:
+  - Form: Node library
+  - License: MIT
+  - Newest: 12.40.0, 2026-11-25
+  - Standing: Maintained
+  - Mechanism: Jobs table with singleton keys, throttling, cron, dead letters
+  - Worth mining: Its SQL plans `src/plans.js` `*`
+  - Substrate: `no`
+- Graphile Worker `graphile/worker`:
+  - Form: Node library
+  - License: MIT
+  - Newest: v0.18.0, 2026-09-08
+  - Standing: Maintained
+  - Mechanism: Jobs table with `add_job` callable from SQL, `LISTEN` wake-ups
+  - Worth mining: `add_job` as a SQL function, matching `zirbana.send` `*`
+  - Substrate: `no`
+- Oban `oban-bg/oban`:
+  - Form: Elixir library
+  - License: Apache-2.0
+  - Newest: v2.24.0, 2026-08-25
+  - Standing: Maintained
+  - Mechanism: Jobs table, unique jobs, pruning, cron
+  - Worth mining: Pruner and unique states `*`
+  - Substrate: `no`
+- `pgqueuer`, Procrastinate:
+  - Form: Python libraries
+  - License: MIT
+  - Newest: v2.2.0 2026-11-27; 3.12.0 2026-11-19
+  - Standing: Maintained
+  - Mechanism: Jobs tables with `LISTEN`
+  - Worth mining: Little beyond River
+  - Substrate: `no`
+- Absurd `earendil-works/absurd`:
+  - Form: SQL file and thin SDKs
+  - License: Apache-2.0
+  - Newest: 0.5.1, 2026-10-20
+  - Standing: Maintained
+  - Mechanism: Durable steps and events in one SQL file, SDKs thin over it
+  - Worth mining: One SQL file holding durable steps, the same form as `postgres.sql` `*`
+  - Substrate: `no`
+- `pgflow` `pgflow-dev/pgflow`:
+  - Form: SQL and TypeScript
+  - License: Apache-2.0
+  - Newest: 0.18.0, 2026-11-24
+  - Standing: Maintained
+  - Mechanism: Flows of steps over pgmq
+  - Worth mining: Little
+  - Substrate: `no`
+- DBOS `dbos-inc/dbos-transact-py`:
+  - Form: Python library
+  - License: MIT
+  - Newest: 3.7.0, 2026-11-24
+  - Standing: Maintained
+  - Mechanism: Durable workflows recorded in PostgreSQL by step
+  - Worth mining: Step recording and replay `*`
+  - Substrate: `no`
+- Hatchet `hatchet-dev/hatchet`:
+  - Form: Go server over PostgreSQL
+  - License: MIT
+  - Newest: v0.120.24, 2026-11-23
+  - Standing: Maintained
+  - Mechanism: Task queue and workflows server
+  - Worth mining: Fairness and concurrency keys `*`
+  - Substrate: `no`
+- `apalis`, underway:
+  - Form: Rust crates
+  - License: MIT, Apache-2.0
+  - Newest: v1.3.0 2026-11-28; v0.2.0 2025-07-16
+  - Standing: Maintained; underway quiet
+  - Mechanism: Rust job libraries, underway over PostgreSQL
+  - Worth mining: Rust forms for comparison with the worker core
+  - Substrate: `no`
+- `pgmq` `pgmq/pgmq` (moved from `tembo-io/pgmq`):
+  - Form: Extension or SQL
+  - License: PostgreSQL
+  - Newest: v1.13.2, 2026-11-18
+  - Standing: Maintained
+  - Mechanism: Queue tables with visibility timeout and read count
+  - Worth mining: None: DESIGN refuses its read-count fence
+  - Substrate: `no`
+- Apache Kafka `apache/kafka`:
+  - Form: Java brokers, KRaft
+  - License: Apache-2.0
+  - Newest: Tag 4.4.0, 2026-10-06
+  - Standing: Maintained
+  - Mechanism: Partitioned log, consumer groups, offsets
+  - Worth mining: Consumer-group offsets and retention by size beside age `*`
+  - Substrate: `no`
+- Redpanda `redpanda-data/redpanda`:
+  - Form: C++ broker
+  - License: Redpanda Community Edition License
+  - Newest: v26.2.2, 2026-08-22
+  - Standing: Archived 2026-11-12, issues moved
+  - Mechanism: Kafka API with Raft per partition
+  - Worth mining: None: source-available and its repository archived
+  - Substrate: `no`
+- NATS JetStream `nats-io/nats-server`:
+  - Form: Go server
+  - License: Apache-2.0
+  - Newest: v2.15.3, 2026-11-11
+  - Standing: Maintained
+  - Mechanism: Streams with Raft, file store, deduplication window in memory
+  - Worth mining: `server/filestore.go` `*`
+  - Substrate: `no`
+- RabbitMQ streams `rabbitmq/rabbitmq-server`:
+  - Form: Erlang server
+  - License: NOASSERTION
+  - Newest: v4.4.1, 2026-11-16
+  - Standing: Maintained
+  - Mechanism: Queues and append-only streams
+  - Worth mining: Context
+  - Substrate: `no`
+- Valkey streams:
+  - Form: Valkey data type
+  - License: BSD-3-Clause
+  - Newest: 9.2.1
+  - Standing: Maintained
+  - Mechanism: Stream with consumer groups in memory
+  - Worth mining: None: DESIGN keeps streams off a cache
+  - Substrate: `no`
+- Apache Iggy `apache/iggy`:
+  - Form: Rust server
+  - License: Apache-2.0
+  - Newest: server-0.10.0, 2026-11-07
+  - Standing: Maintained
+  - Mechanism: Persistent log in Rust with io_uring, a Kafka wire layer, object storage tier
+  - Worth mining: `core/{journal,partitions,consensus,object_store,kafka_wire}/`: a Rust log store's segment and consensus design
+  - Substrate: `no`
+- AutoMQ `AutoMQ/automq`:
+  - Form: Java Kafka fork
+  - License: Apache-2.0
+  - Newest: 1.7.5, 2026-11-19
+  - Standing: Maintained
+  - Mechanism: Kafka with storage on object storage and a WAL
+  - Worth mining: `s3stream/` `*`
+  - Substrate: `no`
+- Inkless `aiven/inkless`:
+  - Form: Kafka fork
+  - License: NOASSERTION
+  - Newest: inkless-release-0.52, 2026-11-23
+  - Standing: Maintained
+  - Mechanism: Diskless Kafka topics on object storage, metadata in PostgreSQL
+  - Worth mining: Batch metadata in PostgreSQL over object storage `*`
+  - Substrate: `no`
+- Nisshi `nisshi-io/solace-nisshi` (was Tansu):
+  - Form: Rust server
+  - License: Apache-2.0
+  - Newest: v0.8.2, 2026-11-04
+  - Standing: Maintained, now part of Solace
+  - Mechanism: Stateless Kafka API brokers over PostgreSQL, libSQL, S3, or memory storage
+  - Worth mining: `nisshi-storage-sql/`, `nisshi-storage-slatedb/`: Kafka's protocol over a PostgreSQL log, the closest peer to the stream schema
+  - Substrate: `no`
+- S2 `s2-streamstore/s2`:
+  - Form: Hosted API; s2-lite Rust binary
+  - License: MIT
+  - Newest: s2-cli-v0.52.0, 2026-11-29
+  - Standing: Maintained
+  - Mechanism: Durable streams; s2-lite single node on SlateDB over object storage, a folder, or memory
+  - Worth mining: s2-lite: streams on SlateDB with object storage as durability `*`
+  - Substrate: `no`
+- Fluvio `fluvio-community/fluvio`:
+  - Form: Rust server
+  - License: Apache-2.0
+  - Newest: v0.18.1, 2025-07-04
+  - Standing: Quiet
+  - Mechanism: Streaming in Rust
+  - Worth mining: None current
+  - Substrate: `no`
+- Apache Pulsar `apache/pulsar`:
+  - Form: Java cluster
+  - License: Apache-2.0
+  - Newest: v5.0.1, 2026-10-26
+  - Standing: Maintained
+  - Mechanism: Brokers over BookKeeper
+  - Worth mining: Context
+  - Substrate: `no`
+- LavinMQ `cloudamqp/lavinmq`:
+  - Form: Crystal server
+  - License: Apache-2.0
+  - Newest: v2.10.7, 2026-11-24
+  - Standing: Maintained
+  - Mechanism: AMQP broker with streams
+  - Worth mining: Context
+  - Substrate: `no`
+- Strimzi, NACK:
+  - Form: Operators, K8s only
+  - License: Apache-2.0
+  - Newest: 1.3.1 2026-11-04; v0.25.0 2026-10-21
+  - Standing: Maintained
+  - Mechanism: Kafka and NATS as objects
+  - Worth mining: None
+  - Substrate: `no`
+- Gazette `gazette/core`:
+  - Form: Go journals
+  - License: MIT
+  - Newest: v0.103.0, 2026-03-23
+  - Standing: Quiet
+  - Mechanism: Journals as object-storage fragments
+  - Worth mining: Fragment indexing `*`
+  - Substrate: `no`
+- WarpStream:
+  - Form: Hosted control plane, agents in a VPC
+  - License: Vendor
+  - Newest: Vendor
+  - Standing: Vendor
+  - Mechanism: Stateless agents on object storage, metadata in WarpStream's cloud
+  - Worth mining: None: no form without its control plane
+  - Substrate: `no`
+- Bufstream:
+  - Form: Vendor binary
+  - License: Vendor
+  - Newest: Vendor
+  - Standing: Acquired by CoreWeave
+  - Mechanism: Kafka API on object storage
+  - Worth mining: None
+  - Substrate: `no`
 
 ### [06.1]-[TAKE]
 
 Best ideas, each with its peer:
-- Insert clients in every language over one schema, and completion inside the caller's transaction: River, which matches `zirbana.send` and the worker library's languages
+- Insert clients in every language over one schema, and completion inside the caller's transaction:
+  - River, which matches `zirbana.send` and the worker library's languages
 - Steps recorded in the same transaction as the step's effects: River `resumable_step_tx.go`, DBOS, Absurd's one SQL file
 - Kafka's protocol served over a PostgreSQL log: Nisshi, where a Kafka client could read a Zirbana stream with no broker
 - Log segments with object storage as durability and a local tier: Iggy, s2-lite on SlateDB, AutoMQ, Inkless's metadata in PostgreSQL
 
 What every peer gets wrong or lacks:
-- PostgreSQL queues fence by read count or a lease time alone; none hands a delivery token per lease, an outbox with receipts across databases, or a home per queue
+- PostgreSQL queues fence by read count or a lease time alone
+- None hands a delivery token per lease, an outbox with receipts across databases, or a home per queue
 - None derives a floor so a lease read walks no index entry older than one lift
 - Broker logs bound by size beside age and need their own server; none keeps a transactional send in the sender's database
 
@@ -319,22 +1429,118 @@ Built code and phases each peer reshapes: `crates/worker/src/postgres.sql` and p
 
 ## [07]-[VECTOR]
 
-| [INDEX] | [PEER]                                          | [FORM]                               | [LICENSE]       | [NEWEST]                                      | [STANDING]                       | [MECHANISM]                                                                          | [WORTH_MINING]                                                                                                       | [SUBSTRATE] |
-| :-----: | :---------------------------------------------- | :----------------------------------- | :-------------- | :-------------------------------------------- | :------------------------------- | :----------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------- | :---------: |
-|  [01]   | pgvector `pgvector/pgvector`                    | Extension in the image               | NOASSERTION (PostgreSQL License) | Tag v0.8.7, 2026-10-01           | Maintained, CI on 19             | HNSW and IVFFlat indexes in PostgreSQL                                               | None                                                                                                                 |     yes     |
-|  [02]   | VectorChord `supervc-stack/VectorChord`         | Extension                            | NOASSERTION     | 1.1.1, 2026-02-28                             | Dormant, push 2026-08-06         | RaBitQ-quantized IVF in PostgreSQL                                                   | Quantization design `*`                                                                                              |     no      |
-|  [03]   | vchord fork `pgsty/vchord`                      | Extension                            | AGPL-3.0        | 1.5.0, 2026-11-24                             | Maintained, builds for 19        | Pigsty's continuation of VectorChord                                                 | Same; AGPL                                                                                                           |     no      |
-|  [04]   | pgvectorscale `timescale/pgvectorscale`         | Extension                            | PostgreSQL      | 0.9.1, 2026-09-04                             | Maintained, no 19                | StreamingDiskANN index                                                               | Context                                                                                                              |     no      |
-|  [05]   | pgvecto.rs                                      | Extension                            | Apache-2.0      | v0.4.0, 2024-11-21                            | Dormant, superseded              | Rust vector extension                                                                | None                                                                                                                 |     no      |
-|  [06]   | Qdrant `qdrant/qdrant`                          | Rust server                          | Apache-2.0      | v1.20.2, 2026-11-16                           | Maintained                       | Segments with HNSW, payload filters, snapshots                                       | `lib/segment/`, `lib/collection/` snapshot and restore `*`                                                           |     no      |
-|  [07]   | LanceDB, Lance `lancedb/lancedb`, `lance-format/lance` | Rust embedded library and format | Apache-2.0  | v0.42.0-beta.38 pre and v16.0.0-beta.5 pre, 2026-11-27 | Maintained          | Columnar format with versions on object storage, embedded queries                    | Versioned format on object storage `*`                                                                               |     no      |
-|  [08]   | Milvus, Weaviate, Chroma                        | Servers                              | Apache-2.0, NOASSERTION, Apache-2.0 | v3.0.6 2026-11-11; v1.41.0 2026-11-23; 1.5.9 2026-05-05 | Maintained | Vector databases                                                                      | Context                                                                                                              |     no      |
-|  [09]   | Vespa, OpenSearch                               | Servers                              | Apache-2.0      | v8.788.13 2026-11-16; 3.10.1 2026-11-24       | Maintained                       | Search engines with vector fields                                                    | Context                                                                                                              |     no      |
-|  [10]   | Meilisearch, Typesense                          | Rust and C++ servers                 | NOASSERTION, GPL-3.0 | v1.58.0 2026-11-23; v30.2 2026-04-19     | Maintained                       | Search with hybrid vectors                                                           | Context                                                                                                              |     no      |
-|  [11]   | sqlite-vec, DuckDB vss                          | Embedded extensions                  | Apache-2.0, MIT | v0.1.10-alpha.4 pre 2026-05-18; no tag        | Maintained                       | Vectors in the embedded stores                                                       | Context for SQLite and DuckDB requests                                                                               |     no      |
-|  [12]   | HelixDB `HelixDB/helix-db`                      | Rust server                          | Apache-2.0      | v3.7.0, 2026-11-11                            | Maintained                       | Graph and vector store                                                               | Context                                                                                                              |     no      |
-|  [13]   | Valkey Search                                   | Module                               | BSD-3-Clause    | 1.3.0, 2026-11-18                             | Maintained                       | Vectors in Valkey                                                                    | Context                                                                                                              |     no      |
-|  [14]   | turbopuffer                                     | Hosted, BYOC for enterprise          | Vendor          | Vendor                                        | Vendor                           | Object storage first with a WAL there, NVMe and memory caches                        | A hosted form only                                                                                                   |     no      |
+- `pgvector` `pgvector/pgvector`:
+  - Form: Extension in the image
+  - License: NOASSERTION (PostgreSQL License)
+  - Newest: Tag v0.8.7, 2026-10-01
+  - Standing: Maintained, CI on 19
+  - Mechanism: HNSW and IVFFlat indexes in PostgreSQL
+  - Worth mining: None
+  - Substrate: `yes`
+- VectorChord `supervc-stack/VectorChord`:
+  - Form: Extension
+  - License: NOASSERTION
+  - Newest: 1.1.1, 2026-02-28
+  - Standing: Dormant, push 2026-08-06
+  - Mechanism: RaBitQ-quantized IVF in PostgreSQL
+  - Worth mining: Quantization design `*`
+  - Substrate: `no`
+- `vchord` fork `pgsty/vchord`:
+  - Form: Extension
+  - License: AGPL-3.0
+  - Newest: 1.5.0, 2026-11-24
+  - Standing: Maintained, builds for 19
+  - Mechanism: Pigsty's continuation of VectorChord
+  - Worth mining: Same; AGPL
+  - Substrate: `no`
+- `pgvectorscale` `timescale/pgvectorscale`:
+  - Form: Extension
+  - License: PostgreSQL
+  - Newest: 0.9.1, 2026-09-04
+  - Standing: Maintained, no 19
+  - Mechanism: StreamingDiskANN index
+  - Worth mining: Context
+  - Substrate: `no`
+- `pgvecto.rs`:
+  - Form: Extension
+  - License: Apache-2.0
+  - Newest: v0.4.0, 2024-11-21
+  - Standing: Dormant, superseded
+  - Mechanism: Rust vector extension
+  - Worth mining: None
+  - Substrate: `no`
+- Qdrant `qdrant/qdrant`:
+  - Form: Rust server
+  - License: Apache-2.0
+  - Newest: v1.20.2, 2026-11-16
+  - Standing: Maintained
+  - Mechanism: Segments with HNSW, payload filters, snapshots
+  - Worth mining: `lib/segment/`, `lib/collection/` snapshot and restore `*`
+  - Substrate: `no`
+- LanceDB, Lance `lancedb/lancedb`, `lance-format/lance`:
+  - Form: Rust embedded library and format
+  - License: Apache-2.0
+  - Newest: v0.42.0-beta.38 pre and v16.0.0-beta.5 pre, 2026-11-27
+  - Standing: Maintained
+  - Mechanism: Columnar format with versions on object storage, embedded queries
+  - Worth mining: Versioned format on object storage `*`
+  - Substrate: `no`
+- Milvus, Weaviate, Chroma:
+  - Form: Servers
+  - License: Apache-2.0, NOASSERTION, Apache-2.0
+  - Newest: v3.0.6 2026-11-11; v1.41.0 2026-11-23; 1.5.9 2026-05-05
+  - Standing: Maintained
+  - Mechanism: Vector databases
+  - Worth mining: Context
+  - Substrate: `no`
+- Vespa, OpenSearch:
+  - Form: Servers
+  - License: Apache-2.0
+  - Newest: v8.788.13 2026-11-16; 3.10.1 2026-11-24
+  - Standing: Maintained
+  - Mechanism: Search engines with vector fields
+  - Worth mining: Context
+  - Substrate: `no`
+- Meilisearch, Typesense:
+  - Form: Rust and C++ servers
+  - License: NOASSERTION, GPL-3.0
+  - Newest: v1.58.0 2026-11-23; v30.2 2026-04-19
+  - Standing: Maintained
+  - Mechanism: Search with hybrid vectors
+  - Worth mining: Context
+  - Substrate: `no`
+- `sqlite-vec`, DuckDB vss:
+  - Form: Embedded extensions
+  - License: Apache-2.0, MIT
+  - Newest: v0.1.10-alpha.4 pre 2026-05-18; no tag
+  - Standing: Maintained
+  - Mechanism: Vectors in the embedded stores
+  - Worth mining: Context for SQLite and DuckDB requests
+  - Substrate: `no`
+- HelixDB `HelixDB/helix-db`:
+  - Form: Rust server
+  - License: Apache-2.0
+  - Newest: v3.7.0, 2026-11-11
+  - Standing: Maintained
+  - Mechanism: Graph and vector store
+  - Worth mining: Context
+  - Substrate: `no`
+- Valkey Search:
+  - Form: Module
+  - License: BSD-3-Clause
+  - Newest: 1.3.0, 2026-11-18
+  - Standing: Maintained
+  - Mechanism: Vectors in Valkey
+  - Worth mining: Context
+  - Substrate: `no`
+- `turbopuffer`:
+  - Form: Hosted, BYOC for enterprise
+  - License: Vendor
+  - Newest: Vendor
+  - Standing: Vendor
+  - Mechanism: Object storage first with a WAL there, NVMe and memory caches
+  - Worth mining: A hosted form only
+  - Substrate: `no`
 
 ### [07.1]-[TAKE]
 
@@ -344,35 +1550,147 @@ Best ideas, each with its peer: object storage as the store with caches above it
 
 Backups, restores, and moves of stored data across forms.
 
-| [INDEX] | [PEER]                                          | [FORM]                               | [LICENSE]       | [NEWEST]                                      | [STANDING]                   | [MECHANISM]                                                                                         | [WORTH_MINING]                                                                                                                                  | [SUBSTRATE] |
-| :-----: | :---------------------------------------------- | :----------------------------------- | :-------------- | :-------------------------------------------- | :--------------------------- | :-------------------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------- | :---------: |
-|  [01]   | pg_dump, pg_restore, pg_upgrade                 | Programs of the server               | PostgreSQL      | 19.0                                          | Maintained                   | Logical dump and restore; binary upgrade                                                            | None                                                                                                                                            |     yes     |
-|  [02]   | pgcopydb `dimitri/pgcopydb`                     | C binary                             | NOASSERTION     | v0.18, 2026-06-27                             | Maintained                   | Parallel copy of tables and indexes under one exported snapshot, then logical decoding to catch up  | `src/bin/pgcopydb/{copydb.c,snapshot.c,follow.c,ld_stream.c,ld_apply.c,sentinel.c}`: snapshot handoff and the sentinel that stops replay at an LSN |     no      |
-|  [03]   | supabase/etl `supabase/etl`                     | Rust crates                          | Apache-2.0      | No tag; push 2026-11-29                       | Maintained                   | Logical replication client in Rust copying tables then streaming changes to destinations           | `crates/`: a Rust pgoutput client and initial table copy, the closest code to the engine's language                                             |     no      |
-|  [04]   | pgstream `xataio/pgstream`                      | Go binary                            | Apache-2.0      | v1.6.0, 2026-11-07                            | Maintained                   | Logical replication with DDL capture to PostgreSQL, search, webhooks                                | DDL capture by event trigger `*`                                                                                                                |     no      |
-|  [05]   | Debezium `debezium/debezium`                    | Java connectors                      | Apache-2.0      | Tag v3.7.1.Final, 2026-11-06                  | Maintained                   | CDC from replication slots into Kafka or a sink                                                     | `debezium-connector-postgres/` snapshot and slot handling `*`                                                                                   |     no      |
-|  [06]   | Sequin `sequinstream/sequin`                    | Elixir server                        | MIT             | v0.14.6, 2026-02-18                           | Dormant, push 2026-02-23     | CDC from PostgreSQL to streams, queues, search, webhooks                                            | Backfill beside a live slot `*`                                                                                                                 |     no      |
-|  [07]   | PeerDB `PeerDB-io/peerdb`                       | Go server                            | AGPL-3.0        | v0.37.17, 2026-11-19                          | Maintained                   | CDC from PostgreSQL to ClickHouse and warehouses                                                    | `flow/connectors/clickhouse/` `*`: the mover's analytical target                                                                                |     no      |
-|  [08]   | pg_easy_replicate `shayonj/pg_easy_replicate`   | Ruby                                 | MIT             | v0.4.0, 2025-10-27                            | Quiet                        | Logical-replication switchover between databases                                                    | Switchover with a write lock `*`                                                                                                                |     no      |
-|  [09]   | pglogical `2ndQuadrant/pglogical`               | Extension                            | NOASSERTION     | REL2_4_8, 2026-07-28                          | Maintained                   | Logical replication before core's                                                                   | Context                                                                                                                                         |     no      |
-|  [10]   | rclone `rclone/rclone`                          | Go binary                            | MIT             | v1.76.0, 2026-11-06                           | Maintained                   | Sync and copy across 70 storage backends with checksums                                             | `backend/s3/`, `fs/sync/` `*`: compare by hash and size, server-side copy                                                                       |     no      |
-|  [11]   | s5cmd `peak/s5cmd`                              | Go binary                            | MIT             | v2.3.0, 2024-12-16                            | Dormant, push 2025-06-13     | Parallel S3 copy                                                                                    | None                                                                                                                                            |     no      |
-|  [12]   | Litestream `benbjohnson/litestream`             | Go binary                            | Apache-2.0      | v0.5.18, 2026-11-03                           | Maintained                   | Streams SQLite's WAL to object storage, restores to a point                                         | Its WAL shipping and restore `*`: the backup command of the embedded database category                                                          |     no      |
-|  [13]   | restic, kopia                                   | Go binaries                          | BSD-2-Clause, Apache-2.0 | v0.20.0 2026-11-19; v0.23.1 2026-06-16 | Maintained                   | Deduplicated, encrypted snapshots of folders to object storage                                      | Content-addressed snapshots for volumes no member backs up `*`                                                                                  |     no      |
-|  [14]   | Velero `velero-io/velero`                       | Operator, K8s only                   | Apache-2.0      | v1.19.0, 2026-11-23                           | Maintained                   | Cluster objects and volume snapshots                                                                | None for a machine                                                                                                                              |     no      |
-|  [15]   | pgbackweb `eduardolat/pgbackweb`                | Go web app                           | AGPL-3.0        | v0.5.2, 2026-08-28                            | Maintained                   | Scheduled `pg_dump` with a console                                                                  | None                                                                                                                                            |     no      |
-|  [16]   | dlt, Airbyte, Sling, ingestr, Conduit, Redpanda Connect, Estuary Flow | Pipelines        | Apache-2.0, NOASSERTION, GPL-3.0, NOASSERTION, Apache-2.0, none, NOASSERTION | 1.32.0 10-29; v2.0.0 2025-10-15; v1.6.8 11-25; v1.1.99 11-26; v0.20.7 11-27; v4.120.0 11-27; v0.6.16 11-06 | Maintained | Extract and load between sources and sinks                                                    | Context                                                                                                                                         |     no      |
+- `pg_dump`, pg_restore, pg_upgrade:
+  - Form: Programs of the server
+  - License: PostgreSQL
+  - Newest: 19.0
+  - Standing: Maintained
+  - Mechanism: Logical dump and restore; binary upgrade
+  - Worth mining: None
+  - Substrate: `yes`
+- `pgcopydb` `dimitri/pgcopydb`:
+  - Form: C binary
+  - License: NOASSERTION
+  - Newest: v0.18, 2026-06-27
+  - Standing: Maintained
+  - Mechanism: Parallel copy of tables and indexes under one exported snapshot, then logical decoding to catch up
+  - Worth mining: `src/bin/pgcopydb/{copydb.c,snapshot.c,follow.c,ld_stream.c,ld_apply.c,sentinel.c}`: snapshot handoff and the sentinel that stops replay at an LSN
+  - Substrate: `no`
+- `supabase/etl` `supabase/etl`:
+  - Form: Rust crates
+  - License: Apache-2.0
+  - Newest: No tag; push 2026-11-29
+  - Standing: Maintained
+  - Mechanism: Logical replication client in Rust copying tables then streaming changes to destinations
+  - Worth mining: `crates/`: a Rust pgoutput client and initial table copy, the closest code to the engine's language
+  - Substrate: `no`
+- `pgstream` `xataio/pgstream`:
+  - Form: Go binary
+  - License: Apache-2.0
+  - Newest: v1.6.0, 2026-11-07
+  - Standing: Maintained
+  - Mechanism: Logical replication with DDL capture to PostgreSQL, search, webhooks
+  - Worth mining: DDL capture by event trigger `*`
+  - Substrate: `no`
+- Debezium `debezium/debezium`:
+  - Form: Java connectors
+  - License: Apache-2.0
+  - Newest: Tag v3.7.1.Final, 2026-11-06
+  - Standing: Maintained
+  - Mechanism: CDC from replication slots into Kafka or a sink
+  - Worth mining: `debezium-connector-postgres/` snapshot and slot handling `*`
+  - Substrate: `no`
+- Sequin `sequinstream/sequin`:
+  - Form: Elixir server
+  - License: MIT
+  - Newest: v0.14.6, 2026-02-18
+  - Standing: Dormant, push 2026-02-23
+  - Mechanism: CDC from PostgreSQL to streams, queues, search, webhooks
+  - Worth mining: Backfill beside a live slot `*`
+  - Substrate: `no`
+- PeerDB `PeerDB-io/peerdb`:
+  - Form: Go server
+  - License: AGPL-3.0
+  - Newest: v0.37.17, 2026-11-19
+  - Standing: Maintained
+  - Mechanism: CDC from PostgreSQL to ClickHouse and warehouses
+  - Worth mining: `flow/connectors/clickhouse/` `*`: the mover's analytical target
+  - Substrate: `no`
+- `pg_easy_replicate` `shayonj/pg_easy_replicate`:
+  - Form: Ruby
+  - License: MIT
+  - Newest: v0.4.0, 2025-10-27
+  - Standing: Quiet
+  - Mechanism: Logical-replication switchover between databases
+  - Worth mining: Switchover with a write lock `*`
+  - Substrate: `no`
+- `pglogical` `2ndQuadrant/pglogical`:
+  - Form: Extension
+  - License: NOASSERTION
+  - Newest: REL2_4_8, 2026-07-28
+  - Standing: Maintained
+  - Mechanism: Logical replication before core's
+  - Worth mining: Context
+  - Substrate: `no`
+- `rclone` `rclone/rclone`:
+  - Form: Go binary
+  - License: MIT
+  - Newest: v1.76.0, 2026-11-06
+  - Standing: Maintained
+  - Mechanism: Sync and copy across 70 storage backends with checksums
+  - Worth mining: `backend/s3/`, `fs/sync/` `*`: compare by hash and size, server-side copy
+  - Substrate: `no`
+- `s5cmd` `peak/s5cmd`:
+  - Form: Go binary
+  - License: MIT
+  - Newest: v2.3.0, 2024-12-16
+  - Standing: Dormant, push 2025-06-13
+  - Mechanism: Parallel S3 copy
+  - Worth mining: None
+  - Substrate: `no`
+- Litestream `benbjohnson/litestream`:
+  - Form: Go binary
+  - License: Apache-2.0
+  - Newest: v0.5.18, 2026-11-03
+  - Standing: Maintained
+  - Mechanism: Streams SQLite's WAL to object storage, restores to a point
+  - Worth mining: Its WAL shipping and restore `*`: the backup command of the embedded database category
+  - Substrate: `no`
+- `restic`, kopia:
+  - Form: Go binaries
+  - License: BSD-2-Clause, Apache-2.0
+  - Newest: v0.20.0 2026-11-19; v0.23.1 2026-06-16
+  - Standing: Maintained
+  - Mechanism: Deduplicated, encrypted snapshots of folders to object storage
+  - Worth mining: Content-addressed snapshots for volumes no member backs up `*`
+  - Substrate: `no`
+- Velero `velero-io/velero`:
+  - Form: Operator, K8s only
+  - License: Apache-2.0
+  - Newest: v1.19.0, 2026-11-23
+  - Standing: Maintained
+  - Mechanism: Cluster objects and volume snapshots
+  - Worth mining: None for a machine
+  - Substrate: `no`
+- `pgbackweb` `eduardolat/pgbackweb`:
+  - Form: Go web app
+  - License: AGPL-3.0
+  - Newest: v0.5.2, 2026-08-28
+  - Standing: Maintained
+  - Mechanism: Scheduled `pg_dump` with a console
+  - Worth mining: None
+  - Substrate: `no`
+- `dlt`, Airbyte, Sling, ingestr, Conduit, Redpanda Connect, Estuary Flow:
+  - Form: Pipelines
+  - License: Apache-2.0, NOASSERTION, GPL-3.0, NOASSERTION, Apache-2.0, none, NOASSERTION
+  - Newest: 1.32.0 10-29; v2.0.0 2025-10-15; v1.6.8 11-25; v1.1.99 11-26; v0.20.7 11-27; v4.120.0 11-27; v0.6.16 11-06
+  - Standing: Maintained
+  - Mechanism: Extract and load between sources and sinks
+  - Worth mining: Context
+  - Substrate: `no`
 
 ### [08.1]-[TAKE]
 
 Best ideas, each with its peer:
-- One exported snapshot for a parallel copy, then logical decoding from that snapshot's LSN, stopped by a sentinel: pgcopydb, for a move between forms with a short cutover
-- A Rust logical-replication client with table copy: supabase/etl
+- One exported snapshot for a parallel copy, then logical decoding from that snapshot's LSN, stopped by a sentinel:
+  - `pgcopydb`, for a move between forms with a short cutover
+- Rust logical-replication client with table copy: `supabase/etl`
 - Compare by hash and size, then server-side copy: rclone, for bucket moves and the fenced transfer
 - WAL shipping to object storage for SQLite: Litestream, the backup of the embedded category
 
 What every peer gets wrong or lacks:
-- No peer moves a database and its queues together while preserving receipts and acceptance numbers, so a restored home reopens only the right outbox rows
+- No peer moves a database and its queues together while preserving receipts and acceptance numbers
+  - Moving them together lets a restored home reopen only the right outbox rows
 - None states a restore window per form that the work schema reads
 - Pipelines move rows and none moves a part between a machine and a vendor under one plan
 
@@ -383,21 +1701,37 @@ Built code and phases each peer reshapes: phase [07] slice S20's moves and phase
 ## [09]-[BRIEF_TABLE]
 
 What BRIEF section 06 misses or misstates in this area:
-
-| [INDEX] | [ROW]                        | [FINDING]                                                                                                                                              |
-| :-----: | :--------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------- |
-|  [01]   | [08] Pigsty, CloudNativePG   | Holds; Pigsty's extension catalog and `pig` are its strongest part for Zirbana, and CloudNativePG is Kubernetes alone                                  |
-|  [02]   | [21] CloudNativePG, pgautoupgrade | pgautoupgrade has no GitHub release, upgrades by `--link`, and deletes the old data, so it keeps no way back; CloudNativePG's 1.31.0-rc1 defaults to 19 |
-|  [03]   | [22] `pgschema`, Atlas       | Misstates Atlas: it covers PostgreSQL, MySQL, SQLite, and ClickHouse on its paid plan, so "one database kind" fits pgschema alone; pgschema `main` still refuses 19 |
-|  [04]   | Missing: pgBackRest          | The backup substrate DESIGN names has no row, nor WAL-G and Barman                                                                                     |
-|  [05]   | Missing: Patroni, StackGres, Crunchy PGO, Xata, Supabase self-host | Each presets PostgreSQL with backup and failover; Xata runs on CloudNativePG                                              |
-|  [06]   | Missing: pg-schema-diff, pgroll, Squawk, sqldef | Hazards, expand and contract, lint rules, and diffs with no server are each a peer of row [22]                                          |
-|  [07]   | Missing: River              | One queue schema with insert clients in five languages, the nearest peer to the work schema and worker library                                         |
-|  [08]   | Missing: Nisshi (was Tansu), Iggy, s2-lite | Logs over PostgreSQL or object storage, peers of the stream category                                                                    |
-|  [09]   | Missing: Kvrocks             | Kept key-value on disk under the Redis protocol, the peer of `kv()` past memory                                                                       |
-|  [10]   | Missing: Litestream, pgcopydb, rclone | Backup of SQLite, moves of PostgreSQL, and moves of buckets                                                                                   |
-|  [11]   | DESIGN 09.1 MinIO row        | Holds, and misses that Pigsty's Silo keeps an AGPL MinIO fork released; DESIGN's Garage row misses v3.0.0-beta1                                       |
-|  [12]   | Dependency moved             | sqlx resolves to `transact-rs/sqlx`; Redpanda's repository is archived under a source-available license; Neon's public repository has had three pushes in 2026 and no release since 2025-07 |
+- Row [08] Pigsty, CloudNativePG:
+  - Holds
+  - Pigsty's extension catalog and `pig` are its strongest part for Zirbana, and CloudNativePG is Kubernetes alone
+- Row [21] CloudNativePG, pgautoupgrade:
+  - `pgautoupgrade` has no GitHub release, upgrades by `--link`, and deletes the old data, so it keeps no way back
+  - CloudNativePG's 1.31.0-rc1 defaults to 19
+- Row [22] `pgschema`, Atlas:
+  - Misstates Atlas: it covers PostgreSQL, MySQL, SQLite, and ClickHouse on its paid plan, so "one database kind" fits pgschema alone
+  - `pgschema` `main` still refuses 19
+- Missing pgBackRest:
+  - Backup substrate DESIGN names has no row, nor WAL-G and Barman
+- Missing Patroni, StackGres, Crunchy PGO, Xata, Supabase self-host:
+  - Each presets PostgreSQL with backup and failover
+  - Xata runs on CloudNativePG
+- Missing pg-schema-diff, pgroll, Squawk, sqldef:
+  - Hazards, expand and contract, lint rules, and diffs with no server are each a peer of row [22]
+- Missing River:
+  - One queue schema with insert clients in five languages, the nearest peer to the work schema and worker library
+- Missing Nisshi (was Tansu), Iggy, s2-lite:
+  - Logs over PostgreSQL or object storage, peers of the stream category
+- Missing Kvrocks:
+  - Kept key-value on disk under the Redis protocol, the peer of `kv()` past memory
+- Missing Litestream, pgcopydb, rclone:
+  - Backup of SQLite, moves of PostgreSQL, and moves of buckets
+- DESIGN 09.1 MinIO row:
+  - Holds, and misses that Pigsty's Silo keeps an AGPL MinIO fork released
+  - DESIGN's Garage row misses v3.0.0-beta1
+- Dependency moved:
+  - `sqlx` resolves to `transact-rs/sqlx`
+  - Redpanda's repository is archived under a source-available license
+  - Neon's public repository has had 3 pushes in 2026 and no release since 2025-07
 
 ## [10]-[UNRESOLVED]
 
@@ -413,31 +1747,56 @@ What BRIEF section 06 misses or misstates in this area:
 
 ## [11]-[SOURCES]
 
-| [INDEX] | [SOURCE]                                                                                       | [READ]     | [HOLDS]                                                                                  |
-| :-----: | :--------------------------------------------------------------------------------------------- | :--------- | :--------------------------------------------------------------------------------------- |
-|  [01]   | `https://api.github.com/repos/<owner>/<repo>` and `/releases` for each repository named above  | 2026-11-29 | License, archived state, last push, releases and dates, redirects                        |
-|  [02]   | https://github.com/minio/minio/blob/master/README.md                                           | 2026-11-29 | "THIS REPOSITORY IS NO LONGER MAINTAINED", source-only distribution                      |
-|  [03]   | https://github.com/pgsty/silo                                                                  | 2026-11-29 | MinIO fork by PGSTY, AGPL-3.0-or-later, release every one to two months                  |
-|  [04]   | https://github.com/redpanda-data/redpanda README                                               | 2026-11-29 | Repository archived, Redpanda Community Edition License                                  |
-|  [05]   | https://github.com/neondatabase/neon/commits                                                   | 2026-11-29 | Commits of 2026-03-25, 2026-05-25, 2026-08-31                                            |
-|  [06]   | https://github.com/tembo/tembo                                                                 | 2026-11-29 | Repository topics agents and CLI, no Postgres content                                    |
-|  [07]   | https://github.com/Snapchat/KeyDB                                                              | 2026-11-29 | README maintenance line; last release v6.3.4 of 2023-10-30 by API                        |
-|  [08]   | https://github.com/sequinstream/sequin                                                         | 2026-11-29 | Sinks, MIT, no status notice                                                             |
-|  [09]   | https://github.com/xataio/xata                                                                 | 2026-11-29 | Runs on Kubernetes over CloudNativePG, copy-on-write branches, scale to zero             |
-|  [10]   | https://github.com/s2-streamstore/s2                                                           | 2026-11-29 | s2-lite on SlateDB, object storage or local folder or memory, MIT                        |
-|  [11]   | https://github.com/nisshi-io/solace-nisshi                                                     | 2026-11-29 | Kafka API over PostgreSQL, libSQL, S3, memory; part of Solace; Apache-2.0                |
-|  [12]   | https://raw.githubusercontent.com/pgplex/pgschema/main/internal/postgres/embedded.go           | 2026-11-29 | Maps 14 to 18, "unsupported PostgreSQL version %d (supported: 14-18)"                    |
-|  [13]   | https://github.com/cloudnative-pg/cloudnative-pg/releases/tag/v1.31.0-rc1                      | 2026-11-29 | Default `19.0-system-trixie`, PostgreSQL 15 to 19, `CONNECT` revoked from `PUBLIC`, snapshots exclude WAL volume |
-|  [14]   | https://github.com/pgautoupgrade/docker-pgautoupgrade                                          | 2026-11-29 | `pg_upgrade --link` in place, old data deleted, lock file, tags `19-trixie`              |
-|  [15]   | https://github.com/pgbackrest/pgbackrest                                                       | 2026-11-29 | Ten majors supported, MIT, repositories on S3, Azure, GCS, many repositories             |
-|  [16]   | https://github.com/redis/redis                                                                 | 2026-11-29 | Redis 8.0.x and later under RSALv2, SSPLv1, or AGPLv3                                    |
-|  [17]   | https://raw.githubusercontent.com/dragonflydb/dragonfly/main/LICENSE.md                        | 2026-11-29 | Dragonfly Source-Available License from 2.1, 100 vCPU limit                              |
-|  [18]   | https://github.com/valkey-io/valkey/releases/tag/9.2.0                                         | 2026-11-29 | Opt-in forkless RDB, `forkless-policy`, LZ4 replication, replication throttling          |
-|  [19]   | https://github.com/Altinity/clickhouse-backup/releases/tag/v2.8.3                              | 2026-11-29 | Release of 2026-10-30, UDF restore order, plain-disk parts                               |
-|  [20]   | https://github.com/nats-io/nats-server/releases/tag/v2.15.3                                    | 2026-11-29 | Newest stable 2026-11-11                                                                 |
-|  [21]   | https://docs.warpstream.com/warpstream/overview/architecture                                   | 2026-11-29 | Stateless agents, object storage, metadata in WarpStream's control plane                 |
-|  [22]   | https://buf.build/docs/bufstream/                                                              | 2026-11-29 | Redirect to "coreweave-acquires-bufstream"                                               |
-|  [23]   | https://turbopuffer.com/docs/architecture                                                      | 2026-11-29 | Object storage first, WAL there, NVMe and memory caches, BYOC for enterprise             |
-|  [24]   | https://www.tigrisdata.com/docs/overview/                                                      | 2026-11-29 | S3-compatible, bucket snapshots and forks, no egress fees                                |
-|  [25]   | Pigsty's `pgsty/pgext` `db/extension.csv` at `17e3f07e08`, each tool's notes at its newest tag | 2026-11-24 | Each tool's standing on 19 and Pigsty's extension counts, which this file does not re-read |
-|  [26]   | GitHub contents API listings of `cloudnative-pg/cloudnative-pg`, `pgbackrest/pgbackrest`, `pgsty/pigsty`, `pgplex/pgschema`, `stripe/pg-schema-diff`, `ariga/atlas`, `xataio/pgroll`, `sbdchd/squawk`, `sqldef/sqldef`, `seaweedfs/seaweedfs`, `deuxfleurs-org/garage`, `rustfs/rustfs`, `versity/versitygw`, `ClickHouse/ClickHouse`, `apache/iggy`, `nisshi-io/solace-nisshi`, `dimitri/pgcopydb`, `supabase/etl`, `riverqueue/river`, `pgautoupgrade/docker-pgautoupgrade` | 2026-11-29 | Every unstarred path in `[WORTH_MINING]` |
+- `https://api.github.com/repos/<owner>/<repo>` and `/releases` for each repository named above:
+  - Holds: License, archived state, last push, releases and dates, redirects
+- <https://github.com/minio/minio/blob/master/README.md>:
+  - Holds: "THIS REPOSITORY IS NO LONGER MAINTAINED", source-only distribution
+- <https://github.com/pgsty/silo>:
+  - Holds: MinIO fork by PGSTY, AGPL-3.0-or-later, release every 1 to 2 months
+- <https://github.com/redpanda-data/redpanda> README:
+  - Holds: Repository archived, Redpanda Community Edition License
+- <https://github.com/neondatabase/neon/commits>:
+  - Holds: Commits of 2026-03-25, 2026-05-25, 2026-08-31
+- <https://github.com/tembo/tembo>:
+  - Holds: Repository topics agents and CLI, no Postgres content
+- <https://github.com/Snapchat/KeyDB>:
+  - Holds: README maintenance line; last release v6.3.4 of 2023-10-30 by API
+- <https://github.com/sequinstream/sequin>:
+  - Holds: Sinks, MIT, no status notice
+- <https://github.com/xataio/xata>:
+  - Holds: Runs on Kubernetes over CloudNativePG, copy-on-write branches, scale to zero
+- <https://github.com/s2-streamstore/s2>:
+  - Holds: s2-lite on SlateDB, object storage or local folder or memory, MIT
+- <https://github.com/nisshi-io/solace-nisshi>:
+  - Holds: Kafka API over PostgreSQL, libSQL, S3, memory; part of Solace; Apache-2.0
+- <https://raw.githubusercontent.com/pgplex/pgschema/main/internal/postgres/embedded.go>:
+  - Holds: Maps 14 to 18, "unsupported PostgreSQL version %d (supported: 14-18)"
+- <https://github.com/cloudnative-pg/cloudnative-pg/releases/tag/v1.31.0-rc1>:
+  - Holds: Default `19.0-system-trixie`, PostgreSQL 15 to 19, `CONNECT` revoked from `PUBLIC`, snapshots exclude WAL volume
+- <https://github.com/pgautoupgrade/docker-pgautoupgrade>:
+  - Holds: `pg_upgrade --link` in place, old data deleted, lock file, tags `19-trixie`
+- <https://github.com/pgbackrest/pgbackrest>:
+  - Holds: Ten majors supported, MIT, repositories on S3, Azure, GCS, many repositories
+- <https://github.com/redis/redis>:
+  - Holds: Redis 8.0.x and later under RSALv2, SSPLv1, or AGPLv3
+- <https://raw.githubusercontent.com/dragonflydb/dragonfly/main/LICENSE.md>:
+  - Holds: Dragonfly Source-Available License from 2.1, 100 vCPU limit
+- <https://github.com/valkey-io/valkey/releases/tag/9.2.0>:
+  - Holds: Opt-in forkless RDB, `forkless-policy`, LZ4 replication, replication throttling
+- <https://github.com/Altinity/clickhouse-backup/releases/tag/v2.8.3>:
+  - Holds: Release of 2026-10-30, UDF restore order, plain-disk parts
+- <https://github.com/nats-io/nats-server/releases/tag/v2.15.3>:
+  - Holds: Newest stable 2026-11-11
+- <https://docs.warpstream.com/warpstream/overview/architecture>:
+  - Holds: Stateless agents, object storage, metadata in WarpStream's control plane
+- <https://buf.build/docs/bufstream/>:
+  - Holds: Redirect to "coreweave-acquires-bufstream"
+- <https://turbopuffer.com/docs/architecture>:
+  - Holds: Object storage first, WAL there, NVMe and memory caches, BYOC for enterprise
+- <https://www.tigrisdata.com/docs/overview/>:
+  - Holds: S3-compatible, bucket snapshots and forks, no egress fees
+- Pigsty's `pgsty/pgext` `db/extension.csv` at `17e3f07e08`, each tool's notes at its newest tag:
+  - Read: 2026-11-24
+  - Holds: Each tool's standing on 19 and Pigsty's extension counts, which this file does not re-read
+- GitHub contents API listings of `cloudnative-pg/cloudnative-pg`, `pgbackrest/pgbackrest`, `pgsty/pigsty`, `pgplex/pgschema`, `stripe/pg-schema-diff`, `ariga/atlas`, `xataio/pgroll`, `sbdchd/squawk`, `sqldef/sqldef`, `seaweedfs/seaweedfs`, `deuxfleurs-org/garage`, `rustfs/rustfs`, `versity/versitygw`, `ClickHouse/ClickHouse`, `apache/iggy`, `nisshi-io/solace-nisshi`, `dimitri/pgcopydb`, `supabase/etl`, `riverqueue/river`, `pgautoupgrade/docker-pgautoupgrade`:
+  - Holds: Every unstarred path in `[WORTH_MINING]`

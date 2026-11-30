@@ -23,11 +23,11 @@ Commands of the engine, each a command a person types, a call of the declaring p
 |  [13]   | `zirbana restore <environment> <instance> --to <time>` | Restores an instance, or one database as `<app>.<key>`, to a time           |
 |  [14]   | `zirbana ci <job>`                                     | Runs a job of the generated workflow                                        |
 |  [15]   | `zirbana session serve`, `zirbana session attach`      | Runs the session process, and holds a test process's place on it            |
-|  [16]   | `zirbana tend [--system]`                              | Sweeps the engine's folder of this computer once                            |
+|  [16]   | `zirbana housekeeping [--system]`                      | Runs housekeeping of this computer once                                     |
 
 - `<instance>` is one argument word wherever a command names an instance, `delete` and `restore` alike
 - `plan`, `apply`, `up`, `exec`, `emit`, `generate`, `logs`, `connect`, `rollback`, `restore`, and `ci` start from the definition, and no copy is kept between commands
-- `sandbox`, a bare fixture, and `tend` need no definition
+- `sandbox`, a bare fixture, and housekeeping need no definition
 - Each command that starts from the definition writes the file each app reads, which Git ignores
 
 ## [02]-[PLAN]
@@ -53,11 +53,15 @@ Each operation prints by its address, its action's word in lower case, and its c
 Plans of a named environment also print:
 - Where each thing runs as placement places it, sorted by kind and then name
 - Processes name each machine with their replica count, as `on box (2), web (1)` and in JSON `"on": {"box": 2, "web": 1}`
-- Processes print what they run where they state an `entry`, `once` where they run to completion, and each of `memory`, `cpus`, and `gpus` they state
+- Processes print what they run and how, as ``running `node dist/work.js --queue 'mail jobs'` once`` and `running its base's entry continuously`
+- Stated `entry` prints as one POSIX shell line of its words, and `once` or `continuously` follows from its `once`
+- Processes print each of `memory`, `cpus`, and `gpus` they state after `with`, memory in binary units, as `with memory 512.0 MiB, cpus 2`
+- JSON rows of a process hold `entry` as its words, `runs` as `once` or `continuously`, and memory in bytes, each unstated field `null`
 - Every other thing names its one machine, `on web` and `"on": "web"`, or its vendor, `at <vendor>` and `"at": "<vendor>"`
 - Each image a placed container or app pulls prints its routes and digest, as `image ghcr.io/<owner>/<name>:1 signed by ghcr.io: at sha256:<digest>`
 - Signed image names its signing host alone, in text, JSON, and `Debug` alike, and never its credential
 - Each route, stated or derived, prints by its host, as `route search.example.com/api: to portfolio.web`, and in JSON under `routes`
+- Route's target prints as `<app>.<process>` for a process, as its identity `container:<name>` for a container, and as `identity` for the directory
 - Each app's build input and which case rebuilds it
 - Its `window`, each stateful instance's use, limit, and days left, its cost, its pin, and each instance's recovery interval and tried restore
 

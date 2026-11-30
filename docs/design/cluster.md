@@ -58,11 +58,11 @@ What each thing becomes under `'cluster'`:
 - Pods with no controller keep their identity, start, deadline, and last state in the engine's record
 - Counted Jobs take `completions` and `parallelism` of 1, `podReplacementPolicy: Failed`, and no `ttlSecondsAfterFinished`
 - `Failed` replacement waits for a pod to end before its next, so no second copy runs, and no TTL deletes the record the engine reads
-- `tend` runs on every node and deletes a Pod past its deadline, and removes an ephemeral Pod at its session's end
+- Housekeeping runs on every node and deletes a Pod past its deadline, and removes an ephemeral Pod at its session's end
 - Renewal of an expiring Pod counts bytes it received from any address but its node's, read from conntrack accounting
 - Node baselines turn conntrack accounting on by `nf_conntrack_acct`
 - Kubelet probes reach a Pod from its node's address, so leaving that address out keeps the meaning of activity under both values of `scheduling`
-- Pods take `activeDeadlineSeconds` once and can then only lower it, so a renewed deadline sits in the engine's record and `tend`'s sweep, as under Docker
+- Pods take `activeDeadlineSeconds` once and can then only lower it, so a renewed deadline sits in the engine's record and housekeeping, as under Docker
 - Daemons stay a systemd unit, since each has a command and no image and a K3s node runs systemd
 - Daemons a `place` row places run on each node that row names, and one no row places runs on every node, nodes joining later included
 - Stateful instances take no storage class: each claim binds the `local` PersistentVolume of its project on its recorded node

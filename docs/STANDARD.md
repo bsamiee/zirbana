@@ -46,31 +46,38 @@ Checks, rules, and crates particular to this repository.
 - `RUSTFLAGS=` on the stable runs — drops the nightly `-Zthreads` of `.cargo/config.toml`
 - `RUSTC=<stable rustc>` on the stable runs — nightly Cargo reads the workspace, whose artifact edge stable Cargo refuses, and stable `rustc` refuses every nightly feature
 - `CARGO_BUILD_FINGERPRINT=mtime` on the stable runs — turns off checksum freshness, which hands `rustc` a `-Z` option stable refuses
-- `--features postgres` on the second run of each stable pair — builds the PostgreSQL store, which the first run leaves out as a consumer's default build does, where `--all-features` would also turn on `schemars`
+- `--features postgres` on the second run of each stable pair — builds the PostgreSQL store:
+  - First run leaves the store out, as a consumer's default build does
+  - `--all-features` in its place would also turn on `schemars`
 - `cargo-zigbuild check --target <arch>-unknown-linux-musl` — hands cc-rs zig as compiler and archiver, the target spelled as zig reads it
 - `oxlint --type-aware` — typed rules read the package's built declarations, so the check waits on `tsc --build`
 - `oxlint -A max-lines` — a generated module's length is the schema's
 - `oxlint --deny-warnings --report-unused-disable-directives` — a warning and an unneeded disable comment each fail
 - `cargo insta test --check --unreferenced reject` — holds `INSTA_UPDATE` at `no`, and fails a changed, pending, or orphaned snapshot
 - `--test-runner nextest --disable-nextest-doctest` — runs tests under nextest, doctests left out as nextest alone leaves them
-- `NEXTEST_PROFILE=hosted-mac` on the macOS arm64 row of CI's gate workflow — its image holds no Docker and no Lima, so `docker` and `lima` modules leave, and nextest's per-platform filter cannot tell that runner from this Mac
+- `NEXTEST_PROFILE=hosted-mac` on the macOS arm64 row of CI's gate workflow — leaves out `docker` and `lima` modules:
+  - Runner image holds no Docker and no Lima
+  - Per-platform filter of nextest cannot tell that runner from this Mac
 - `cargo dylint -- --workspace --exclude 'zirbana-*-client'` — the lint library holds hand-written code, and its duplicate-body lint reads generated models as copies
 
 [RULES]:
-- CI's gate workflow runs `mise run gate` on macOS arm64 and Linux x64 for each pull request and push to `main`, and holds no check the local gate lacks, its macOS row under the `hosted-mac` profile
-- Need words (`docker`, `lima`, `remote`, `account`, `inside`) and platform words (`macos`, `linux`) name test modules alone, never a subject module, so a profile's filter matches exactly the cases needing that system
+- CI's gate workflow runs `mise run gate` on macOS arm64 and Linux x64 for each pull request and push to `main`, its macOS row under the `hosted-mac` profile
+- CI's gate workflow holds no check the local gate lacks
+- Need words (`docker`, `lima`, `remote`, `account`, `inside`) and platform words (`macos`, `linux`) name test modules alone, so a profile's filter matches exactly the cases needing that system
 - Selected cases whose prerequisite (tool, daemon, guest, machine, credential) is missing fail, and no case skips or takes `#[ignore]`
 - Engine crates build on the dated nightly of `rust-toolchain.toml`, the date Rasm's lint library builds on, which moves in Rasm first
 - Rasm's lint library enters `[workspace.metadata.dylint]` at one pinned commit, which moves with the nightly
 - `rust-toolchain.toml` holds `rustc-dev` for the lint library's build, and `rust-docs-json` and `llvm-tools` for std's JSON inventory and coverage
 - Crates a consumer's app builds (`zirbana-worker`, `zirbana`) build on newest stable Rust with no feature gate and no dependency that enables one
-- Published crates publish only while their dependency graph holds no `[patch]` row, since a consumer resolves registry releases and never this workspace's patches
-- Rules of Rasm's lint library flagging correct code are rebuilt in Rasm and reach this repository with its pinned commit, and no site takes `expect` or a changed form to pass one
+- Published crates publish only while their dependency graph holds no `[patch]` row, since consumers resolve registry releases, never this workspace's patches
+- Rules of Rasm's lint library flagging correct code are rebuilt in Rasm and reach this repository with its pinned commit
+- No site takes `expect` or a changed form to pass a rule of Rasm's lint library
 - Each rule is a lint level, a `clippy.toml` row, a `deny.toml` row, a check of `cargo xtask check`, or a test
 - Each lint `[workspace.lints]` names is one the newest stable clippy knows, since stable clippy lints the worker under the same table
 - `cargo xtask check` writes each generated file again from its pins, spec patches, and capability matrix, and fails one that differs
-- Generated files are the schema, builders, worker message types, the C# of the C interface (`Native.g.cs`), `_version.py`, `Directory.Build.props`, vendor clients, and lifecycle tables; the decoded description is an `insta` snapshot, no written file
-- Same check fails a closure of `document`, `codegen`, or `plan` that reaches `tokio`, `hyper`, `reqwest`, `bollard`, `russh`, `kube`, `sqlx`, `redis`, `fs-err`, `tempfile`, `ignore`, `gix`, `sysinfo`, `rustix`, `cargo_metadata`, an `aws-*`, `azure_*`, or `google-cloud-*` crate, or a `clients` package, since `deny.toml` wrappers read direct edges alone
+- Generated files are the schema, builders, worker message types, the C# of the C interface (`Native.g.cs`), `_version.py`, `Directory.Build.props`, vendor clients, and lifecycle tables
+- Decoded description is an `insta` snapshot, no written file
+- Same check fails a closure of `document`, `codegen`, or `plan` reaching `tokio`, `hyper`, `reqwest`, `bollard`, `russh`, `kube`, `sqlx`, `redis`, `fs-err`, `tempfile`, `ignore`, `gix`, `sysinfo`, `rustix`, `cargo_metadata`, `aws-*`, `azure_*`, or `google-cloud-*` crates, or `clients` packages, since `deny.toml` wrappers read direct edges alone
 - `.config/mise.toml` pins OpenAPI Generator, its JVM, and `protoc`, and the pnpm workspace pins Redocly CLI, the inputs of `cargo xtask check`
 - Tool files sit where their tool reads them with no flag: `.config` for mise, nextest, and hk, `.cargo` for `cargo deny`, `[tool.tombi]` of the root `pyproject.toml`
 - Git's pre-commit hook runs the checks of `.config/hk.pkl`, fixing nothing: `cargo fmt` once a Rust file is staged, and tombi, ruff, and oxlint over the files staged
@@ -79,7 +86,11 @@ Checks, rules, and crates particular to this repository.
 - Cargo's `fine-grain-locking` stays off until a Cargo release stops it deadlocking concurrent builds
 - `tests/fixtures/definitions/<case>` holds a definition in each of the four languages beside the one document every language prints, and no test restates a fixture as a value
 - Text the engine renders is an `insta` snapshot in its suite's `snapshots` folder, which a person accepts after reading it
-- Each app file of every fixture definition is a snapshot, written into one temporary project per language and passed by `tsc`, Pyright in strict mode and `ty`, `rustc -D warnings`, and `dotnet build -warnaserror`, under the settings `tests/fixtures/tsconfig.json` and `[tool.pyright]` and `[tool.ty]` of the root manifest state
+- Each app file of every fixture definition is a snapshot, written into one temporary project per language and passed by its checkers:
+  - TypeScript: `tsc` under the settings of `tests/fixtures/tsconfig.json`
+  - Python: Pyright in strict mode and `ty`, under `[tool.pyright]` and `[tool.ty]` of the root manifest
+  - Rust: `rustc -D warnings`
+  - C#: `dotnet build -warnaserror`
 - Rasm's `single_reader` exempts a helper in another module whose signature names a type that module declares
 - `single_reader` also exempts a function a `const` table names
 - Second versions of a crate fail `cargo deny`, and each older release a dependency pins is one `skip` row with its reason
@@ -236,7 +247,7 @@ One crate owns each concern, `None` where no crate enters:
 - Catalog rows group by responsibility, never by vendor, and member manifests open each table with a divider (`[PACKAGE]`, `[TARGETS]`, `[DEPENDENCIES]`, `[LINTS]`)
 - Vendor clients come from the official Rust SDK, else a private `zirbana-<vendor>-client` generated from the pinned spec, else a typed decode
 - `deny.toml` refuses a second crate for a concern a row owns: HTTP client, TLS stack, async runtime, time, JSON, error type
-- `time` enters through one `wrappers` row naming each direct dependent the resolved graph shows (`aws-config`, `aws-sigv4`, `aws-smithy-types`, `google-cloud-auth`, `google-cloud-wkt`, then `plist` and `azure_identity` as their graphs enter), and own code names `jiff` alone
+- `time` enters through one `wrappers` row naming each direct dependent in the resolved graph (`aws-config`, `aws-sigv4`, `aws-smithy-types`, `google-cloud-auth`, `google-cloud-wkt`, then `plist` and `azure_identity` as their graphs enter), and own code names `jiff` alone
 
 [FINDINGS]:
 - `serde` — engine records decode through `Strict` of `document`, refusing a record written as a list, and worker messages through serde's derive alone
@@ -277,7 +288,8 @@ One crate owns each concern, `None` where no crate enters:
 - `russh` — `russh-sftp` does not enter, since files reach a machine on an exec channel's standard input
 - `aws-sdk-s3` — `PutObject` takes `if_match` and `if_none_match`, which make each state manifest write and journal entry conditional
 - `aws-sdk-s3` — clients of S3-compatible stores set `request_checksum_calculation` to `when_required`, since not every such store reads the checksum headers the SDK adds by default
-- OpenAPI Generator — its `rust` target's stock `api.mustache` drops the status and answer headers and fails a bodiless 202, so Zirbana's template keeps both and decodes by status code
+- OpenAPI Generator — its `rust` target's stock `api.mustache` drops the status and answer headers and fails a bodiless 202:
+  - Zirbana's template keeps both and decodes by status code
 - OpenAPI Generator — its stock form branch writes each value through `to_string()`, so Zirbana's template encodes each property by the body's `encoding` (`deepObject`, `explode`)
 - OpenAPI Generator — `useChrono` defaults to true and writes a `chrono` row the bans refuse, so generation sets `useChrono=false`
 - `redocly bundle` — `filter-in` with `--remove-unused-components` keeps the matrix's operations and the models they reach, where the generator's `FILTER` still writes every operation in the `rust` target

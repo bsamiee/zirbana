@@ -6,40 +6,50 @@ Trial of the vendor client pipeline of `foundations.md` sections [02] and [07] o
 
 Pins of the trial's `mise.toml`:
 
-| [INDEX] | [TOOL]              | [PIN]                                                                       | [NOTE]                                            |
-| :-----: | :------------------ | :-------------------------------------------------------------------------- | :------------------------------------------------ |
-|  [01]   | JVM                 | `java = "temurin-27.0.1.1+4"`                                               | Newest Temurin                                    |
-|  [02]   | `openapi-generator` | `"http:openapi-generator"` 7.28.0, Maven Central jar URL with `{{version}}` | Newest release; mise's registry holds no row      |
-|  [03]   | Redocly CLI         | `"npm:@redocly/cli" = "2.84.0"` over `node = "26.13.1"`                     | Newest; `REDOCLY_TELEMETRY=off` set for every run |
-|  [04]   | `protoc`            | `protoc = "36.2"`                                                           | Official release through mise's aqua row          |
-|  [05]   | `zig`               | `zig = "0.17.1"`                                                            | Repository's pin                                  |
-|  [06]   | `cargo-zigbuild`    | `"github:rust-cross/cargo-zigbuild" = "0.24.1"`                             | Repository's pin                                  |
-|  [07]   | `cargo-deny`        | `cargo-deny = "0.22.2"`                                                     | Repository's pin; takes `--config` before `check` |
+| [INDEX] | [TOOL]              | [PIN]                                                   | [NOTE]                                            |
+| :-----: | :------------------ | :------------------------------------------------------ | :------------------------------------------------ |
+|  [01]   | JVM                 | `java = "temurin-27.0.1.1+4"`                           | Newest Temurin                                    |
+|  [02]   | `openapi-generator` | `"http:openapi-generator"` 7.28.0                       | Newest release; mise's registry holds no row      |
+|  [03]   | Redocly CLI         | `"npm:@redocly/cli" = "2.84.0"` over `node = "26.13.1"` | Newest; `REDOCLY_TELEMETRY=off` set for every run |
+|  [04]   | `protoc`            | `protoc = "36.2"`                                       | Official release through mise's aqua row          |
+|  [05]   | `zig`               | `zig = "0.17.1"`                                        | Repository's pin                                  |
+|  [06]   | `cargo-zigbuild`    | `"github:rust-cross/cargo-zigbuild" = "0.24.1"`         | Repository's pin                                  |
+|  [07]   | `cargo-deny`        | `cargo-deny = "0.22.2"`                                 | Repository's pin; takes `--config` before `check` |
 
-Inputs, each pinned by SHA-256 of the bytes read or by commit:
+`openapi-generator` pins a Maven Central jar URL with `{{version}}`.
 
-| [INDEX] | [VENDOR]     | [SOURCE]                                                                                            | [PIN]                                                              |
-| :-----: | :----------- | :-------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------- |
-|  [01]   | DigitalOcean | `api-engineering.nyc3.digitaloceanspaces.com/spec-ci/DigitalOcean-public.v2.yaml`                   | `41d8b073dc28b24059f2713164c6bd004964755e586eaef8c065220835196b50` |
-|  [02]   | Cloudflare   | `cloudflare/api-schemas` `main` `openapi.json`, 29.9 MB                                             | `fcf99655e1b2d0855600d6629e8cc7103554325d6a569bb9a4770fe51251e886` |
-|  [03]   | Stripe       | `stripe/openapi` `master` `latest/openapi.spec3.sdk.json`                                           | `35d8b798ce25710b5bc28c9ae0c79558c6731026f93d6c947e75363d46bf32d2` |
-|  [04]   | Stripe       | `stripe/openapi` `master` `latest/openapi.spec3.json`                                               | `e1fd0c9ed163b6ec53594ac30d60b251d7cef5a0ee911760bc89cdceafbe227b` |
-|  [05]   | Azure        | `Azure/azure-rest-api-specs` `7d33abc50a`, storage `stable/2026-09-01/openapi.json`, `common-types` | `9b3aeac07a8682e7adc3055adbde5da2d5cfb3670891856b7733535ce4d0eef0` |
-|  [06]   | Google       | `googleapis/googleapis` `fc38bc195c`, `google/storage/v2/storage.proto` and imports                 | Commit                                                             |
+Inputs, each from its source:
+
+| [INDEX] | [VENDOR]     | [SOURCE]                                                                                            |
+| :-----: | :----------- | :-------------------------------------------------------------------------------------------------- |
+|  [01]   | DigitalOcean | `api-engineering.nyc3.digitaloceanspaces.com/spec-ci/DigitalOcean-public.v2.yaml`                   |
+|  [02]   | Cloudflare   | `cloudflare/api-schemas` `main` `openapi.json`, 29.9 MB                                             |
+|  [03]   | Stripe       | `stripe/openapi` `master` `latest/openapi.spec3.sdk.json`                                           |
+|  [04]   | Stripe       | `stripe/openapi` `master` `latest/openapi.spec3.json`                                               |
+|  [05]   | Azure        | `Azure/azure-rest-api-specs` `7d33abc50a`, storage `stable/2026-09-01/openapi.json`, `common-types` |
+|  [06]   | Google       | `googleapis/googleapis` `fc38bc195c`, `google/storage/v2/storage.proto` and imports                 |
+
+Pin of each input, by SHA-256 of the bytes read or by commit:
+
+| [INDEX] | [VENDOR]     | [PIN]                                                              |
+| :-----: | :----------- | :----------------------------------------------------------------- |
+|  [01]   | DigitalOcean | `41d8b073dc28b24059f2713164c6bd004964755e586eaef8c065220835196b50` |
+|  [02]   | Cloudflare   | `fcf99655e1b2d0855600d6629e8cc7103554325d6a569bb9a4770fe51251e886` |
+|  [03]   | Stripe       | `35d8b798ce25710b5bc28c9ae0c79558c6731026f93d6c947e75363d46bf32d2` |
+|  [04]   | Stripe       | `e1fd0c9ed163b6ec53594ac30d60b251d7cef5a0ee911760bc89cdceafbe227b` |
+|  [05]   | Azure        | `9b3aeac07a8682e7adc3055adbde5da2d5cfb3670891856b7733535ce4d0eef0` |
+|  [06]   | Google       | Commit                                                             |
 
 Azure's storage document is Swagger 2.0 emitted from TypeSpec into one `openapi.json`, with cross-file `$ref`s to `common-types/resource-management/v5/types.json` and `managedidentity.json`.
 
 ## [02]-[SELECTION]
 
 Operations each resource kind needs, selected by `filter-in` on `operationId` in one `redocly.yaml` with one `apis` entry per vendor:
-
-| [INDEX] | [KIND]                  | [OPERATIONS]                                                                                                                                                                                                 |
-| :-----: | :---------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-|  [01]   | Droplet                 | `droplets_create`, `droplets_get`, `droplets_list`, `droplets_destroy`, `dropletActions_post` (resize, rename), `dropletActions_get`, `actions_get` (poll)                                                   |
-|  [02]   | DNS record              | `dns-records-for-a-zone-` `create-dns-record`, `dns-record-details`, `patch-dns-record`, `update-dns-record`, `delete-dns-record`, `list-dns-records`                                                        |
-|  [03]   | R2 bucket               | `r2-create-bucket`, `r2-get-bucket`, `r2-patch-bucket`, `r2-delete-bucket`, `r2-list-buckets`, `r2-get-bucket-cors-policy`, `r2-put-bucket-cors-policy`, `r2-delete-bucket-cors-policy`                      |
-|  [04]   | Stripe webhook endpoint | `PostWebhookEndpoints`, `GetWebhookEndpointsWebhookEndpoint`, `PostWebhookEndpointsWebhookEndpoint`, `DeleteWebhookEndpointsWebhookEndpoint`, `GetWebhookEndpoints`                                          |
-|  [05]   | Azure storage account   | `StorageAccounts_Create` (long-running), `StorageAccounts_GetProperties`, `StorageAccounts_Update`, `StorageAccounts_Delete`, `StorageAccounts_ListByResourceGroup`, `StorageAccounts_CheckNameAvailability` |
+- Droplet: `droplets_create`, `droplets_get`, `droplets_list`, `droplets_destroy`, `dropletActions_post` (resize, rename), `dropletActions_get`, `actions_get` (poll)
+- DNS record: `dns-records-for-a-zone-` `create-dns-record`, `dns-record-details`, `patch-dns-record`, `update-dns-record`, `delete-dns-record`, `list-dns-records`
+- R2 bucket: `r2-create-bucket`, `r2-get-bucket`, `r2-patch-bucket`, `r2-delete-bucket`, `r2-list-buckets`, `r2-get-bucket-cors-policy`, `r2-put-bucket-cors-policy`, `r2-delete-bucket-cors-policy`
+- Stripe webhook endpoint: `PostWebhookEndpoints`, `GetWebhookEndpointsWebhookEndpoint`, `PostWebhookEndpointsWebhookEndpoint`, `DeleteWebhookEndpointsWebhookEndpoint`, `GetWebhookEndpoints`
+- Azure storage account: `StorageAccounts_Create` (long-running), `StorageAccounts_GetProperties`, `StorageAccounts_Update`, `StorageAccounts_Delete`, `StorageAccounts_ListByResourceGroup`, `StorageAccounts_CheckNameAvailability`
 
 Command per vendor: `redocly bundle <vendor> --remove-unused-components -o filtered/<vendor>.json`. Results:
 
@@ -79,33 +89,34 @@ java -jar openapi-generator-cli-7.28.0.jar generate -g rust --library reqwest -i
 
 `useChrono` defaults to true and writes a `chrono` row, which the bans refuse, so `useChrono=false` is required. Generated manifests name `reqwest` 0.13 with defaults off and `json`, `multipart`, `query`, `form`, with features `native-tls` and `rustls` mapped to reqwest's.
 
-| [INDEX] | [VENDOR]     | [FILES] |  [TIME] | [APPLE_SILICON_BUILD]                                                                                           |
-| :-----: | :----------- | ------: | ------: | :-------------------------------------------------------------------------------------------------------------- |
-|  [01]   | DigitalOcean |     134 |  6.07 s | Compiles                                                                                                        |
-|  [02]   | Cloudflare   |     232 |  7.43 s | 2 errors: `result: {type: object, enum: [null], nullable: true}` written as an empty enum with `Self::` default |
-|  [03]   | Cloudflare   |     232 | 11.38 s | Compiles after a 4-operation RFC 6902 patch (`test` then `remove` of each `enum`) on 2 schemas                  |
-|  [04]   | Stripe       |   1,402 | 16.88 s | 4 errors: `models::models::PostWebhookEndpointsRequestDescription` and `...Metadata` on form parameters         |
-|  [05]   | Azure        |     322 |  7.21 s | Compiles                                                                                                        |
+| [INDEX] | [VENDOR]     | [FILES] |  [TIME] | [APPLE_SILICON_BUILD]                                                                          |
+| :-----: | :----------- | ------: | ------: | :--------------------------------------------------------------------------------------------- |
+|  [01]   | DigitalOcean |     134 |  6.07 s | Compiles                                                                                       |
+|  [02]   | Cloudflare   |     232 |  7.43 s | 2 errors, listed below                                                                         |
+|  [03]   | Cloudflare   |     232 | 11.38 s | Compiles after a 4-operation RFC 6902 patch (`test` then `remove` of each `enum`) on 2 schemas |
+|  [04]   | Stripe       |   1,402 | 16.88 s | 4 errors, listed below                                                                         |
+|  [05]   | Azure        |     322 |  7.21 s | Compiles                                                                                       |
+
+Cloudflare's 2 errors: `result: {type: object, enum: [null], nullable: true}` written as an empty enum with `Self::` default. Stripe's 4 errors: `models::models::PostWebhookEndpointsRequestDescription` and `...Metadata` on form parameters.
 
 Times ran 2 or 3 generators at once. The `enum: [null]` form appears on 94 schemas of the whole Cloudflare document, and the `anyOf: [string, enum [""]]` form on 1,213 sites of the whole Stripe document. Cloudflare's crate also raises 8 `non_snake_case` warnings on module names such as `action_parameters__asset_`.
 
 Templated generation adds `-t templates` and `supportMultipleResponses=true`, overriding 3 stock files:
-
-| [INDEX] | [TEMPLATE]                 | [CHANGE]                                                                                                                              |
-| :-----: | :------------------------- | :------------------------------------------------------------------------------------------------------------------------------------ |
-|  [01]   | `reqwest/api_mod.mustache` | `ResponseContent<T>` gains `headers: reqwest::header::HeaderMap`                                                                      |
-|  [02]   | `reqwest/api.mustache`     | `let headers = resp.headers().clone();` before the body is read, and `headers` in both `ResponseContent` returns                      |
-|  [03]   | `reqwest/api.mustache`     | `{{^isFormParam}}models::{{/isFormParam}}` in both parameter type lines, since a form parameter's `dataType` already holds `models::` |
-|  [04]   | `Cargo.mustache`           | `version.workspace`, `edition.workspace`, `publish = false`, every dependency `{ workspace = true }`, no `[features]`                 |
+- `reqwest/api_mod.mustache`: `ResponseContent<T>` gains `headers: reqwest::header::HeaderMap`
+- `reqwest/api.mustache`: `let headers = resp.headers().clone();` before the body is read, and `headers` in both `ResponseContent` returns
+- `reqwest/api.mustache`: `{{^isFormParam}}models::{{/isFormParam}}` in both parameter type lines, since a form parameter's `dataType` already holds `models::`
+- `Cargo.mustache`: `version.workspace`, `edition.workspace`, `publish = false`, every dependency `{ workspace = true }`, no `[features]`
 
 `openapi-generator batch --threads 4` over one YAML file per vendor writes all four crates in one JVM: 9.53 s the first time and 4.93 s warm, byte-identical to four single `generate` runs. The same batch inside `eclipse-temurin:27-jdk` on Linux arm64 (Temurin 27.0.1.0.2) took 30 s and wrote byte-identical trees for all four vendors.
 
-| [INDEX] | [VENDOR]     | [APPLE_SILICON_BUILD]                                                                                                                      |
-| :-----: | :----------- | :----------------------------------------------------------------------------------------------------------------------------------------- |
-|  [01]   | DigitalOcean | Compiles                                                                                                                                   |
-|  [02]   | Cloudflare   | Compiles, 8 `non_snake_case` warnings                                                                                                      |
-|  [03]   | Stripe       | 4 errors: `PostWebhookEndpointsRequestDescription` and `...Metadata` lack `Display`, called by `param_value.to_string()` into the form map |
-|  [04]   | Azure        | Compiles                                                                                                                                   |
+| [INDEX] | [VENDOR]     | [APPLE_SILICON_BUILD]                 |
+| :-----: | :----------- | :------------------------------------ |
+|  [01]   | DigitalOcean | Compiles                              |
+|  [02]   | Cloudflare   | Compiles, 8 `non_snake_case` warnings |
+|  [03]   | Stripe       | 4 errors, listed below                |
+|  [04]   | Azure        | Compiles                              |
+
+Stripe's 4 errors: `PostWebhookEndpointsRequestDescription` and `...Metadata` lack `Display`, called by `param_value.to_string()` into the form map.
 
 Stripe's request bodies state `encoding: {style: deepObject, explode: true}` for `description`, `enabled_events`, `expand`, and `metadata`, and the stock form branch writes each value through `to_string()` and joins arrays with `,`, so `enabled_events` would leave as `a,b` where Stripe reads `enabled_events[]`. `SIMPLIFY_ANYOF_STRING_AND_ENUM_STRING=true` turns `description` into `Option<&str>` and leaves `metadata` (`anyOf: [object, enum [""]]`) composed.
 
@@ -114,18 +125,33 @@ Supporting files the generator writes beside each crate: `.gitignore`, `.openapi
 ## [04]-[LIFECYCLE_DATA]
 
 What each generated call returns to the lifecycle code:
-
-| [INDEX] | [FACT]                | [STOCK]                                                                                                            | [TEMPLATED]                                                                           |
-| :-----: | :-------------------- | :----------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------ |
-|  [01]   | Success status        | Dropped: `Result<models::StorageAccount, _>` returns the decoded body                                              | Kept in `ResponseContent::status`                                                     |
-|  [02]   | Success headers       | Dropped: `Location`, `Retry-After`, `Azure-AsyncOperation` unreadable                                              | Kept in `ResponseContent::headers`                                                    |
-|  [03]   | Empty 2xx body        | Azure create's 202 with no body fails `serde_json::from_str("")`, a success returned as `Error::Serde`             | `entity: None` with status and headers kept                                           |
-|  [04]   | Error status          | Kept in `ResponseContent::status`                                                                                  | Kept                                                                                  |
-|  [05]   | Error headers         | Dropped: a 429's `Retry-After` unreadable                                                                          | Kept                                                                                  |
-|  [06]   | Typed error           | `#[serde(untagged)]` enum per operation: `Status<code>` variants the spec lists, `DefaultResponse`, `UnknownValue` | Same                                                                                  |
-|  [07]   | Typed success         | One type                                                                                                           | `#[serde(untagged)]` enum of `Status<code>` variants, `Status202()` for an empty body |
-|  [08]   | Pagination            | Decoded fields alone: DigitalOcean `links`, Cloudflare `result_info.cursor`, Stripe `has_more`, Azure `next_link`  | Same                                                                                  |
-|  [09]   | Retries, waits, polls | None                                                                                                               | None                                                                                  |
+- Success status:
+  - Stock: dropped, `Result<models::StorageAccount, _>` returns the decoded body
+  - Templated: kept in `ResponseContent::status`
+- Success headers:
+  - Stock: dropped, `Location`, `Retry-After`, `Azure-AsyncOperation` unreadable
+  - Templated: kept in `ResponseContent::headers`
+- Empty 2xx body:
+  - Stock: Azure create's 202 with no body fails `serde_json::from_str("")`, a success returned as `Error::Serde`
+  - Templated: `entity: None` with status and headers kept
+- Error status:
+  - Stock: kept in `ResponseContent::status`
+  - Templated: kept
+- Error headers:
+  - Stock: dropped, a 429's `Retry-After` unreadable
+  - Templated: kept
+- Typed error:
+  - Stock: `#[serde(untagged)]` enum per operation: `Status<code>` variants the spec lists, `DefaultResponse`, `UnknownValue`
+  - Templated: same
+- Typed success:
+  - Stock: one type
+  - Templated: `#[serde(untagged)]` enum of `Status<code>` variants, `Status202()` for an empty body
+- Pagination:
+  - Stock: decoded fields alone, DigitalOcean `links`, Cloudflare `result_info.cursor`, Stripe `has_more`, Azure `next_link`
+  - Templated: same
+- Retries, waits, polls:
+  - Stock: none
+  - Templated: none
 
 Untagged enums pick the first variant whose shape matches the body, never the status, so an error body with all-optional fields decodes as the first error variant whatever the status. DigitalOcean's droplet and action `id` are `type: integer` with no `format`, written as `i32`.
 
@@ -160,24 +186,18 @@ Descriptors: `protoc --include_imports -I googleapis -o storage.binpb google/sto
 Rules copied from `.cargo/deny.toml` with the `[DIRECTIONS]` rows and the `skip` rows removed, since they name Zirbana's crates and graph: `ledger` keeps every other row, `settled` drops the `reqwest` ban as `foundations.md` [07.4] states, and `rows` adds what the graph needs. Command: `cargo deny --manifest-path Cargo.toml --workspace --config deny/<rules>.toml check`, 1.9 s to 4.1 s.
 
 Stock generated crates, under `ledger`:
+1. `banned`: `reqwest = 0.13.5` (`hyper is the one HTTP client`), `time = 0.3.55` (`jiff holds time`)
+2. `rejected` license: `Unlicense` of `stripe-client` and `azure-storage-client`, the template's default
+3. `parse-error` license: `Apache 2.0` of `digitalocean-client`, copied from the spec's `info.license.name`
+4. `workspace-duplicate`: `url`, `serde`, `serde_json`, `serde_repr`, `serde_with`, `reqwest`, `percent-encoding` named 3 or 4 times with no workspace row
+5. `default-feature-enabled`: all four clients, from `default = ["rustls"]`
+6. `duplicate`: `syn`, `base64`, `rand`, `rand_core`, `getrandom`
 
-| [INDEX] | [CHECK]                   | [FINDING]                                                                                                                        |
-| :-----: | :------------------------ | :------------------------------------------------------------------------------------------------------------------------------- |
-|  [01]   | `banned`                  | `reqwest = 0.13.5` (`hyper is the one HTTP client`), `time = 0.3.55` (`jiff holds time`)                                         |
-|  [02]   | `rejected` license        | `Unlicense` of `stripe-client` and `azure-storage-client`, the template's default                                                |
-|  [03]   | `parse-error` license     | `Apache 2.0` of `digitalocean-client`, copied from the spec's `info.license.name`                                                |
-|  [04]   | `workspace-duplicate`     | `url`, `serde`, `serde_json`, `serde_repr`, `serde_with`, `reqwest`, `percent-encoding` named 3 or 4 times with no workspace row |
-|  [05]   | `default-feature-enabled` | All four clients, from `default = ["rustls"]`                                                                                    |
-|  [06]   | `duplicate`               | `syn`, `base64`, `rand`, `rand_core`, `getrandom`                                                                                |
-
-Under `settled` the `reqwest` finding leaves and the rest stay. The templated crates clear rows [02] to [05], and `rows` passes (`advisories ok, bans ok, licenses ok, sources ok`) with these additions:
-
-| [INDEX] | [ROW]                                                                                                             | [SOURCE]                                                                                   |
-| :-----: | :---------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------- |
-|  [01]   | `time` with `wrappers = ["aws-config", "aws-sigv4", "aws-smithy-types", "google-cloud-auth", "google-cloud-wkt"]` | Each direct dependent, on all 3 targets                                                    |
-|  [02]   | `skip` `syn@2`                                                                                                    | `aws-smithy-runtime-api-macros`, `prost-derive`, `tracing-attributes`                      |
-|  [03]   | `skip` `base64@0.22`                                                                                              | `tonic` 0.14.9, beside the 0.23 of `reqwest`, `hyper-util`, `serde_with`, `google-cloud-*` |
-|  [04]   | `skip` `rand@0.9`, `rand_core@0.9`, `getrandom@0.3`                                                               | `opentelemetry_sdk` 0.33.1 under `google-cloud-gax-internal`                               |
+Under `settled` the `reqwest` finding leaves and the rest stay. The templated crates clear findings 2 to 5, and `rows` passes (`advisories ok, bans ok, licenses ok, sources ok`) with these additions, each beside its source:
+- `time` with `wrappers = ["aws-config", "aws-sigv4", "aws-smithy-types", "google-cloud-auth", "google-cloud-wkt"]` — each direct dependent, on all 3 targets
+- `skip` `syn@2` — `aws-smithy-runtime-api-macros`, `prost-derive`, `tracing-attributes`
+- `skip` `base64@0.22` — `tonic` 0.14.9, beside the 0.23 of `reqwest`, `hyper-util`, `serde_with`, `google-cloud-*`
+- `skip` `rand@0.9`, `rand_core@0.9`, `getrandom@0.3` — `opentelemetry_sdk` 0.33.1 under `google-cloud-gax-internal`
 
 Warnings left are rows the trial graph never meets: 4 `license-not-encountered`, 2 `unmatched-source` (`sqlx`, `rage`), and the `basic-toml` advisory. `jiff` 0.2 and `md5` 0.8.1 enter once each through `google-cloud-*`, with no second version in this graph.
 
@@ -198,15 +218,24 @@ Cloudflare's patch over the 29.9 MB source took 2.09 s with `jq`. First runs aft
 
 Per vendor:
 
-| [INDEX] | [VENDOR]                  | [VERDICT] | [REASON]                                                                                                                  |
-| :-----: | :------------------------ | :-------- | :------------------------------------------------------------------------------------------------------------------------ |
-|  [01]   | DigitalOcean              | Pass      | Bundles, generates, compiles, links on both musl targets; ids are `i32`                                                   |
-|  [02]   | Cloudflare                | Pass      | After a patch removing `enum: [null]` on 2 selected schemas                                                               |
-|  [03]   | Stripe                    | Fail      | SDK document breaks Redocly; from `openapi.spec3.json` the client fails to compile and encodes forms against `deepObject` |
-|  [04]   | Azure ARM                 | Pass      | Cross-file `$ref`s inline, compiles; the long-running create needs the header template to read its 202                    |
-|  [05]   | `aws-sdk-cloudcontrol`    | Pass      | Compiles and links on all 3 targets with a `time` wrapper row                                                             |
-|  [06]   | `google-cloud-storage`    | Pass      | Same, with `time` wrapper rows and the `base64`, `rand`, `syn` skips                                                      |
-|  [07]   | `protoc`, `prost-reflect` | Pass      | Field behavior and resource annotations read with defaults off, no `miette`                                               |
+| [INDEX] | [VENDOR]                  | [VERDICT] |
+| :-----: | :------------------------ | :-------- |
+|  [01]   | DigitalOcean              | Pass      |
+|  [02]   | Cloudflare                | Pass      |
+|  [03]   | Stripe                    | Fail      |
+|  [04]   | Azure ARM                 | Pass      |
+|  [05]   | `aws-sdk-cloudcontrol`    | Pass      |
+|  [06]   | `google-cloud-storage`    | Pass      |
+|  [07]   | `protoc`, `prost-reflect` | Pass      |
+
+Reason for each verdict:
+- DigitalOcean: bundles, generates, compiles, links on both musl targets; ids are `i32`
+- Cloudflare: after a patch removing `enum: [null]` on 2 selected schemas
+- Stripe: SDK document breaks Redocly; from `openapi.spec3.json` the client fails to compile and encodes forms against `deepObject`
+- Azure ARM: cross-file `$ref`s inline, compiles; the long-running create needs the header template to read its 202
+- `aws-sdk-cloudcontrol`: compiles and links on all 3 targets with a `time` wrapper row
+- `google-cloud-storage`: same, with `time` wrapper rows and the `base64`, `rand`, `syn` skips
+- `protoc`, `prost-reflect`: field behavior and resource annotations read with defaults off, no `miette`
 
 Changes the pipeline of `foundations.md` [02.2] needs:
 - Stripe pins `openapi.spec3.json`, since Redocly cannot bundle `openapi.spec3.sdk.json`, and that file holds every path the SDK file holds

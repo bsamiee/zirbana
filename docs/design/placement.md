@@ -140,13 +140,13 @@ Disk each thing needs, none of it stated:
 |  [06]   | Process replica         | Its image where its machine lacks it, and its process's measured writes                    |
 |  [07]   | Container               | Its image, its log's `maxSize` times `maxFiles`, and its measured writes                   |
 
-- Root filesystem keeps the measured baseline, the images of the releases `tend` keeps, and each Collector's queue share
+- Root filesystem keeps the measured baseline, the images of the releases housekeeping keeps, and each Collector's queue share
 - It keeps each container's log bound and measured writes too
 - BuildKit's cache keeps its own policy, which prunes to hold a fifth of its disk free
 - New stateful instances need their fixed need free beyond the root filesystem's keep and every project's use and headroom
 - Moved instances need their source's use and headroom on their target
 
-`tend` holds each limit at each run:
+Housekeeping holds each limit at each run:
 - It reads each project's use and keeps the readings of 3 days
 - Growing instances' headroom is their fixed need and the largest rise of their use between consecutive runs in those days
 - Growing instances' limit is the store filesystem less every other project's use and headroom, so free space serves whichever grows

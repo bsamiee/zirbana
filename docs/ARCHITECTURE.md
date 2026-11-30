@@ -63,17 +63,31 @@ Files call that program the engine. Its binary is `zirbana` of package `zirbana-
 
 Stages a document passes through, and the crate owning each:
 
-| [INDEX] | [STAGE]    | [CRATE]          | [TAKES]                                                   | [GIVES]                                             | [IGNORES]                    |
-| :-----: | :--------- | :--------------- | :-------------------------------------------------------- | :-------------------------------------------------- | :--------------------------- |
-|  [01]   | Emit       | `cli`            | Definition file                                           | Document its own language wrote                     | What a document means        |
-|  [02]   | Check      | `document`       | Document                                                  | Typed document, or refusals by path                 | Any real system              |
-|  [03]   | Resolve    | `plan`           | Document, host OS, earlier placements, machine capacities | Resolved backend with its order edges               | How a resource is made real  |
-|  [04]   | Observe    | System crates    | Resolved backend, endpoints                               | Wanted and observed records per address             | Language that wrote it       |
-|  [05]   | Diff       | System crates    | Wanted, observed, last applied                            | Changes, each with its cause                        | Every other kind             |
-|  [06]   | Plan       | `deployment`     | Changes, state                                            | Operation graph and its basis                       | How each system calls        |
-|  [07]   | Apply      | `deployment`     | Operation graph, basis                                    | Outcomes journaled per unit                         | Definition that wrote it     |
-|  [08]   | Operations | `cli`, `session` | Name                                                      | Session, logs, or a sandbox                         | Declarations not yet applied |
-|  [09]   | Lifetimes  | `deployment`     | Things with a stated end, logs, engine copies, snapshots  | `Delete` with cause `Expired`, and trims, by housekeeping | What a thing is for          |
+| [INDEX] | [STAGE]    | [CRATE]          | [IGNORES]                    |
+| :-----: | :--------- | :--------------- | :--------------------------- |
+|  [01]   | Emit       | `cli`            | What a document means        |
+|  [02]   | Check      | `document`       | Any real system              |
+|  [03]   | Resolve    | `plan`           | How a resource is made real  |
+|  [04]   | Observe    | System crates    | Language that wrote it       |
+|  [05]   | Diff       | System crates    | Every other kind             |
+|  [06]   | Plan       | `deployment`     | How each system calls        |
+|  [07]   | Apply      | `deployment`     | Definition that wrote it     |
+|  [08]   | Operations | `cli`, `session` | Declarations not yet applied |
+|  [09]   | Lifetimes  | `deployment`     | What a thing is for          |
+
+What each stage takes and gives:
+
+| [INDEX] | [STAGE]    | [TAKES]                                                   | [GIVES]                                                   |
+| :-----: | :--------- | :-------------------------------------------------------- | :-------------------------------------------------------- |
+|  [01]   | Emit       | Definition file                                           | Document its own language wrote                           |
+|  [02]   | Check      | Document                                                  | Typed document, or refusals by path                       |
+|  [03]   | Resolve    | Document, host OS, earlier placements, machine capacities | Resolved backend with its order edges                     |
+|  [04]   | Observe    | Resolved backend, endpoints                               | Wanted and observed records per address                   |
+|  [05]   | Diff       | Wanted, observed, last applied                            | Changes, each with its cause                              |
+|  [06]   | Plan       | Changes, state                                            | Operation graph and its basis                             |
+|  [07]   | Apply      | Operation graph, basis                                    | Outcomes journaled per unit                               |
+|  [08]   | Operations | Name                                                      | Session, logs, or a sandbox                               |
+|  [09]   | Lifetimes  | Things with a stated end, logs, engine copies, snapshots  | `Delete` with cause `Expired`, and trims, by housekeeping |
 
 Check and plan:
 - `document` decodes strictly and stops at the first malformed value, naming its path
@@ -509,13 +523,23 @@ Every language declares alike:
 
 Definitions run with no host for any language inside the engine:
 
-| [INDEX] | [LANGUAGE] | [CONSUMER_RUNS]                       | [WHAT_RUNS_THE_FILE]                                                                            |
-| :-----: | :--------- | :------------------------------------ | :---------------------------------------------------------------------------------------------- |
-|  [01]   | TypeScript | `npx zirbana plan`                    | Node on `PATH`, started by the engine with runner `zirbana/definition` on `backend.ts`          |
-|  [02]   | Python     | `uv run zirbana plan`                 | `python3` on `PATH`, started by the engine as `python3 -m zirbana.definition backend.py`        |
-|  [03]   | C#         | `dotnet backend.cs plan`              | .NET runs `backend.cs` as one file, and `Zirbana` starts the engine it holds                    |
-|  [04]   | Rust       | `cargo run --example backend -- plan` | Cargo runs `backend.rs`, the root package's example, and `zirbana` starts the engine it fetched |
-|  [05]   | Any        | `zirbana logs <name>`                 | Same: a command that starts from a definition emits again                                       |
+| [INDEX] | [LANGUAGE] | [CONSUMER_RUNS]                       |
+| :-----: | :--------- | :------------------------------------ |
+|  [01]   | TypeScript | `npx zirbana plan`                    |
+|  [02]   | Python     | `uv run zirbana plan`                 |
+|  [03]   | C#         | `dotnet backend.cs plan`              |
+|  [04]   | Rust       | `cargo run --example backend -- plan` |
+|  [05]   | Any        | `zirbana logs <name>`                 |
+
+What runs each definition file:
+
+| [INDEX] | [LANGUAGE] | [WHAT_RUNS_THE_FILE]                                                                            |
+| :-----: | :--------- | :---------------------------------------------------------------------------------------------- |
+|  [01]   | TypeScript | Node on `PATH`, started by the engine with runner `zirbana/definition` on `backend.ts`          |
+|  [02]   | Python     | `python3` on `PATH`, started by the engine as `python3 -m zirbana.definition backend.py`        |
+|  [03]   | C#         | .NET runs `backend.cs` as one file, and `Zirbana` starts the engine it holds                    |
+|  [04]   | Rust       | Cargo runs `backend.rs`, the root package's example, and `zirbana` starts the engine it fetched |
+|  [05]   | Any        | Same: a command that starts from a definition emits again                                       |
 
 Engine and runtimes:
 - Runners write the definition's backend value as `document.json` into a folder `ZIRBANA_OUTDIR` names, and the engine reads it after exit 0
@@ -780,7 +804,7 @@ Rust members sit at `crates/<category>/<crate>`, each concept whole in one crate
 |  [11]   | `kubernetes`       | K3s baseline, workloads, port forwards                                     |
 |  [12]   | `ssh`              | `russh` client, exec, staged writes, forwards                              |
 |  [13]   | `machine`          | Baseline, register of written files, Linux engine copy, tailnet            |
-|  [14]   | `supervisor`       | Property lists of launchd, units of systemd, housekeeping timer                  |
+|  [14]   | `supervisor`       | Property lists of launchd, units of systemd, housekeeping timer            |
 |  [15]   | `vendors`          | Lifecycle per vendor kind, matrix, lifecycle tables, binary `bump`         |
 |  [16]   | `relay`            | Runtime delivery, run as `zirbana relay`                                   |
 |  [17]   | `gateway`          | API key checks and limits, inference gateway, run as `zirbana gateway`     |
@@ -925,12 +949,21 @@ Need modules:
 
 Profiles of `.config/nextest.toml`, each inheriting every key of `default` but its filter:
 
-| [INDEX] | [PROFILE]    | [SELECTS]                                                    | [RUNS_ON]                                                                |
-| :-----: | :----------- | :----------------------------------------------------------- | :----------------------------------------------------------------------- |
-|  [01]   | `default`    | Every case outside `remote`, `account`, and `inside` modules | `mise run gate` on this Mac and on the Linux x64 runner                  |
-|  [02]   | `hosted-mac` | Every `default` case outside `docker` and `lima` modules     | Hosted macOS arm64 runner, its image holding no Docker and no Lima       |
-|  [03]   | `remote`     | Cases of `remote` modules                                    | By hand on a computer reaching the machine `ZIRBANA_TRIAL_MACHINE` names |
-|  [04]   | `account`    | Cases of `account` modules                                   | By hand with the vendor credentials its cases read                       |
+| [INDEX] | [PROFILE]    | [SELECTS]                                                    |
+| :-----: | :----------- | :----------------------------------------------------------- |
+|  [01]   | `default`    | Every case outside `remote`, `account`, and `inside` modules |
+|  [02]   | `hosted-mac` | Every `default` case outside `docker` and `lima` modules     |
+|  [03]   | `remote`     | Cases of `remote` modules                                    |
+|  [04]   | `account`    | Cases of `account` modules                                   |
+
+Where each profile runs:
+
+| [INDEX] | [PROFILE]    | [RUNS_ON]                                                                |
+| :-----: | :----------- | :----------------------------------------------------------------------- |
+|  [01]   | `default`    | `mise run gate` on this Mac and on the Linux x64 runner                  |
+|  [02]   | `hosted-mac` | Hosted macOS arm64 runner, its image holding no Docker and no Lima       |
+|  [03]   | `remote`     | By hand on a computer reaching the machine `ZIRBANA_TRIAL_MACHINE` names |
+|  [04]   | `account`    | By hand with the vendor credentials its cases read                       |
 
 Conformance and snapshots:
 - `tests/fixtures/definitions/<case>/` holds a definition per language beside one reviewed `document.json`
@@ -990,24 +1023,25 @@ Conventions inside a crate:
 
 Versions the code is shaped for, where each constrains a piece of the architecture. Runtimes a consumer's app runs on target their newest stable release, every other row the newest release that exists, and nothing is written for an older version:
 
-| [INDEX] | [TARGET]              | [SHAPED_FOR]                      | [CONSTRAINS]                                                                                                   |
-| :-----: | :-------------------- | :-------------------------------- | :------------------------------------------------------------------------------------------------------------- |
-|  [01]   | Node                  | 26                                | Definition files of erasable syntax, worker binding at Node-API 10                                             |
-|  [02]   | Bun                   | 1.4                               | Worker binding through Node-API                                                                                |
-|  [03]   | Python                | 3.15                              | One `abi3t` worker wheel per platform (PEP 803), `PyModExport` (PEP 793)                                       |
-|  [04]   | .NET, C#              | 11, 15                            | `#:package` in `backend.cs`, native files under `runtimes/{rid}/native`                                        |
-|  [05]   | `napi`                | 3.16                              | Per-platform packages by `optionalDependencies`, `os`, `cpu`, `libc`                                           |
-|  [06]   | PyO3, maturin         | 0.30, 1.16                        | `abi3t` feature, and `bindings = "bin"`                                                                        |
-|  [07]   | `schemars`            | 1.2                               | JSON Schema 2020-12, roles by `transform` as `x-zirbana`                                                       |
-|  [08]   | `bollard`             | 0.21.1                            | Engine API 1.53 named on every request, an older daemon refusing it                                            |
-|  [09]   | `kube`, `k8s-openapi` | 5.2, 0.29                         | Feature `v1_37`, server-side apply and its dry-run                                                             |
-|  [10]   | OpenAPI Generator     | 7.28                              | `rust` target, `library=reqwest`, Zirbana's `api.mustache` override                                            |
-|  [11]   | Vendor SDKs           | `aws-sdk-*` 1, `google-cloud-*` 1 | Each SDK's pagination, operations, and retries over `rustls`                                                   |
-|  [12]   | Kubernetes, K3s       | 1.37                              | Gateway API alone, no Ingress                                                                                  |
-|  [13]   | MCP                   | Revision 2026-07-28               | Stateless: no `initialize`, `server/discover` required, logs to stderr                                         |
-|  [14]   | Mac                   | Newest, Apple silicon             | One Mac engine build, arm64                                                                                    |
-|  [15]   | Linux                 | Arm64 and x86-64                  | Units of systemd, the one Linux supervisor form                                                                |
-|  [16]   | Rust                  | Dated nightly, newest stable      | Engine crates on `rust-toolchain.toml`'s nightly, `zirbana-worker`, `zirbana`, and `zirbana-testing` on stable |
+| [INDEX] | [TARGET]              | [SHAPED_FOR]                      | [CONSTRAINS]                                                             |
+| :-----: | :-------------------- | :-------------------------------- | :----------------------------------------------------------------------- |
+|  [01]   | Node                  | 26                                | Definition files of erasable syntax, worker binding at Node-API 10       |
+|  [02]   | Bun                   | 1.4                               | Worker binding through Node-API                                          |
+|  [03]   | Python                | 3.15                              | One `abi3t` worker wheel per platform (PEP 803), `PyModExport` (PEP 793) |
+|  [04]   | .NET, C#              | 11, 15                            | `#:package` in `backend.cs`, native files under `runtimes/{rid}/native`  |
+|  [05]   | `napi`                | 3.16                              | Per-platform packages by `optionalDependencies`, `os`, `cpu`, `libc`     |
+|  [06]   | PyO3, maturin         | 0.30, 1.16                        | `abi3t` feature, and `bindings = "bin"`                                  |
+|  [07]   | `schemars`            | 1.2                               | JSON Schema 2020-12, roles by `transform` as `x-zirbana`                 |
+|  [08]   | `bollard`             | 0.21.1                            | Engine API 1.53 named on every request, an older daemon refusing it      |
+|  [09]   | `kube`, `k8s-openapi` | 5.2, 0.29                         | Feature `v1_37`, server-side apply and its dry-run                       |
+|  [10]   | OpenAPI Generator     | 7.28                              | `rust` target, `library=reqwest`, Zirbana's `api.mustache` override      |
+|  [11]   | Vendor SDKs           | `aws-sdk-*` 1, `google-cloud-*` 1 | Each SDK's pagination, operations, and retries over `rustls`             |
+|  [12]   | Kubernetes, K3s       | 1.37                              | Gateway API alone, no Ingress                                            |
+|  [13]   | MCP                   | Revision 2026-07-28               | Stateless: no `initialize`, `server/discover` required, logs to stderr   |
+|  [14]   | Mac                   | Newest, Apple silicon             | One Mac engine build, arm64                                              |
+|  [15]   | Linux                 | Arm64 and x86-64                  | Units of systemd, the one Linux supervisor form                          |
+|  [16]   | Rust                  | Dated nightly                     | Engine crates on `rust-toolchain.toml`'s nightly                         |
+|  [17]   | Rust                  | Newest stable                     | `zirbana-worker`, `zirbana`, and `zirbana-testing`                       |
 
 - Row [08] alone lets a dependency bound the newest: the engine names `bollard`'s API version, where newer Docker Engines serve newer ones
 - Manifests state the runtime their package is built for (`requires-python = ">=3.15"`, `TargetFramework` of `net11.0`), and that ecosystem's installer reads it

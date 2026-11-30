@@ -16,12 +16,7 @@ Facts a fresh map of the tree corrects:
 
 ## [02]-[PATHS]
 
-### [02.1]-[R1]
-
-- `docs/research/one-machine.md`: delete, its `one-machine 04[NN]` labels stripped from `phase-07-plan.md`
-- `docs/research/{build-input,delivery}.md`: delete, as `builds.md`, `delivery.md`, and `data-movement.md` hold what they held
-
-### [02.2]-[R3]
+### [02.1]-[R3]
 
 Each note leaves in the commit of the last task reading it, and R3 checks none survives its folds:
 - `foundations.md`, the nine `code-*.md`, `capability-matrix.md`, `coverage.md`, `vendors-clients.md`, `vendors-audit.md`: keep until Z3
@@ -33,15 +28,15 @@ Each note leaves in the commit of the last task reading it, and R3 checks none s
 - `vendor-generation-trial.md`: delete with V1, its last reader
 - `findings.md`, `doc-faults.md`, `path-dispositions.md`: each leaves with its last entry
 
-### [02.3]-[B4]
+### [02.2]-[B4]
 
 - `README.md`: rebuild, `CLAUDE.md`: rebuild its doc table, `AGENTS.md`: keep the symlink
 
-### [02.4]-[B5]
+### [02.3]-[B5]
 
 - `docs/research/{phase-06-plan,phase-07-plan,phase-08-plan,phase-w3-plan,phases-after-07}.md`: fold owed rows into PLAN, delete
 
-### [02.5]-[X1]
+### [02.4]-[X1]
 
 Generated outputs, each with its generator and source:
 - `zirbana.schema.json` <- `cargo xtask write` <- the `schemars` derive over `zirbana_document::Document`
@@ -55,14 +50,14 @@ Generated outputs, each with its generator and source:
 - `packages/javascript/zirbana/dist/**`, `*.tsbuildinfo` <- `tsc --build`, ignored
 - `Cargo.lock`, `pnpm-lock.yaml`, `uv.lock`, and the fixture lockfiles <- cargo, pnpm, uv, each with its command
 
-### [02.6]-[X2]
+### [02.5]-[X2]
 
 - `xtask/Cargo.toml`, `xtask/src/lib.rs`: rebuild; its path constants follow the tree, and vendor client generation joins
 - `xtask/src/bump.rs`: rebuild to find pins by symbol, with the DigitalOcean lists read through its client
 - `xtask/tests/generated.rs`: rebuild under the suite tree, its `tests/fixtures/resources/portfolio` constant gone
 - `xtask/src/main.rs`: keep
 
-### [02.7]-[X3]
+### [02.6]-[X3]
 
 - `tests/fixtures/definitions/<case>/{backend.py,backend.ts,document.json}` (69): rebuild for the renames, `portfolio`'s `cors` gone
 - `tests/fixtures/bases/{dotnet-graph.json,dotnet-preprocessed.xml,uv-ingest.pylock.toml}`: keep, each with a recorded producer
@@ -73,7 +68,7 @@ Generated outputs, each with its generator and source:
 - `live-tests/tests/systemd_keeps_a_unit/{apt,dnf}.Dockerfile`: relocate
 - `.gitignore`, `.vscode/settings.json`: rebuild the `live-tests` rules for the suites' `fixtures/`
 
-### [02.8]-[C2]
+### [02.7]-[C2]
 
 - `Cargo.toml`: rebuild members and `default-members`, path rows, groups, and the stale comments at `:101`, `:130`, `:188`
 - `Cargo.lock`: regenerate
@@ -102,15 +97,15 @@ Generated outputs, each with its generator and source:
 - `crates/worker/*`: relocate to `background-work/worker`
 - `crates/{drivers,planner}/src/{lib,error}.rs` and the `types`, `catalog`, `providers`, `resolver`, `executor` crates: delete
 
-### [02.9]-[W1]
+### [02.8]-[W1]
 
 - `crates/worker/tests/{main,cases,memory,messages,schedule}.rs`: relocate to `tests/background-work/worker`, the PostgreSQL cases under `postgres::docker`
 
-### [02.10]-[T1]
+### [02.9]-[T1]
 
 - `live-tests/tests/support.rs`: relocate to `tests/support/testing` and `tests/support/engine` by toolchain
 
-### [02.11]-[Z1]
+### [02.10]-[Z1]
 
 Deleted by the crate task moving their last case, and checked gone by Z1:
 - `tests/Cargo.toml`, `tests/src/lib.rs`, for one manifest per suite and the support crates
