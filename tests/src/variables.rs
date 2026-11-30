@@ -10,6 +10,17 @@ use zirbana_planner::variables::local_telemetry;
 
 use crate::document::decode;
 
+// --- [MODELS] --------------------------------------------------------------------------
+
+struct Held {
+    password: SecretString,
+    secret: SecretString,
+    app: Name,
+    queue: Owner,
+    sender: Owner,
+    home: Owner,
+}
+
 // --- [ERRORS] --------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
@@ -30,78 +41,86 @@ fn loopback(ports: &[(u16, u16)]) -> BTreeMap<NonZero<u16>, NonZero<u16>> { port
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-#[test]
-fn each_connection_reaches_its_part_at_the_loopback_port_of_the_unit_it_names() -> Result<(), Failure> {
-    let (password, secret, app, instance) = (SecretString::from("q8Lr2VxT"), SecretString::from("e5Tg1NkV"), Name::try_new("shop")?, Name::try_new("main")?);
-    let (postgres, valkey, seaweedfs) = (loopback(&[(5432, 50001), (6432, 50002)]), loopback(&[(6379, 50004)]), loopback(&[(8333, 50003)]));
-    let cases = [
-        (
-            Connection::Database { spelling: "shop_db", password: &password },
-            Member::Postgres,
-            &postgres,
-            vec![
-                (Property::Host, "127.0.0.1"),
-                (Property::Port, "50001"),
-                (Property::User, "shop_db"),
-                (Property::Password, "q8Lr2VxT"),
-                (Property::Database, "shop_db"),
-                (Property::Url, "postgresql://shop_db:q8Lr2VxT@127.0.0.1:50001/shop_db?sslmode=disable"),
-                (Property::PoolUrl, "postgresql://shop_db:q8Lr2VxT@127.0.0.1:50002/shop_db?sslmode=disable"),
-                (Property::ReadUrl, "postgresql://shop_db:q8Lr2VxT@127.0.0.1:50001/shop_db?sslmode=disable&options=-c%20default_transaction_read_only%3Don"),
-                (Property::Tls, "false"),
-            ],
-        ),
-        (
-            Connection::Prefix { spelling: "shop_cache", password: &password },
-            Member::Valkey,
-            &valkey,
-            vec![
-                (Property::Host, "127.0.0.1"),
-                (Property::Port, "50004"),
-                (Property::User, "shop_cache"),
-                (Property::Password, "q8Lr2VxT"),
-                (Property::Prefix, "shop_cache:"),
-                (Property::Url, "redis://shop_cache:q8Lr2VxT@127.0.0.1:50004"),
-                (Property::Tls, "false"),
-            ],
-        ),
-        (
-            Connection::Bucket { spelling: "shop-files", id: &password, secret: &secret },
-            Member::Seaweedfs,
-            &seaweedfs,
-            vec![
-                (Property::Endpoint, "http://127.0.0.1:50003"),
-                (Property::Region, "us-east-1"),
-                (Property::Bucket, "shop-files"),
-                (Property::AccessKeyId, "q8Lr2VxT"),
-                (Property::SecretAccessKey, "e5Tg1NkV"),
-                (Property::Tls, "false"),
-            ],
-        ),
-        (
-            Connection::Queue { name: "mail", role: "shop_mailer", database: "billing_db", password: &password },
-            Member::Postgres,
-            &postgres,
-            vec![(Property::Store, "postgres"), (Property::Url, "postgresql://shop_mailer:q8Lr2VxT@127.0.0.1:50002/billing_db?sslmode=disable"), (Property::Name, "mail"), (Property::Tls, "false")],
-        ),
-        (
-            Connection::Stream { spelling: "shop_events", app: &app, password: &password },
-            Member::Postgres,
-            &postgres,
-            vec![
-                (Property::Store, "postgres"),
-                (Property::Url, "postgresql://shop_events:q8Lr2VxT@127.0.0.1:50002/shop_events?sslmode=disable"),
-                (Property::Name, "shop_events"),
-                (Property::App, "shop"),
-                (Property::Tls, "false"),
-            ],
-        ),
-    ];
-    for (connection, member, ports, expected) in cases {
-        let given = outputs(connection, &instance, member, ports)?.into_iter().map(|(property, value)| (property, value.expose_secret().to_owned())).collect::<Vec<_>>();
-        let expected = expected.into_iter().map(|(property, value)| (property, value.to_owned())).collect::<Vec<_>>();
-        assert_eq!(given, expected, "{member}: a host process reads `127.0.0.1`, a URL at the unit its category names, and no TLS");
-    }
+#[rstest]
+#[case::database(
+    for<'held> |held: &'held Held| -> Connection<'held> { Connection::Database { spelling: "shop_db", password: &held.password } },
+    Member::Postgres,
+    &[(5432, 50001), (6432, 50002)],
+    &[
+        (Property::Host, "127.0.0.1"),
+        (Property::Port, "50001"),
+        (Property::User, "shop_db"),
+        (Property::Password, "q8Lr2VxT"),
+        (Property::Database, "shop_db"),
+        (Property::Url, "postgresql://shop_db:q8Lr2VxT@127.0.0.1:50001/shop_db?sslmode=disable"),
+        (Property::PoolUrl, "postgresql://shop_db:q8Lr2VxT@127.0.0.1:50002/shop_db?sslmode=disable"),
+        (Property::ReadUrl, "postgresql://shop_db:q8Lr2VxT@127.0.0.1:50001/shop_db?sslmode=disable&options=-c%20default_transaction_read_only%3Don"),
+        (Property::Tls, "false"),
+    ]
+)]
+#[case::prefix(
+    for<'held> |held: &'held Held| -> Connection<'held> { Connection::Prefix { spelling: "shop_cache", password: &held.password } },
+    Member::Valkey,
+    &[(6379, 50004)],
+    &[
+        (Property::Host, "127.0.0.1"),
+        (Property::Port, "50004"),
+        (Property::User, "shop_cache"),
+        (Property::Password, "q8Lr2VxT"),
+        (Property::Prefix, "shop_cache:"),
+        (Property::Url, "redis://shop_cache:q8Lr2VxT@127.0.0.1:50004"),
+        (Property::Tls, "false"),
+    ]
+)]
+#[case::bucket(
+    for<'held> |held: &'held Held| -> Connection<'held> { Connection::Bucket { spelling: "shop-files", id: &held.password, secret: &held.secret } },
+    Member::Seaweedfs,
+    &[(8333, 50003)],
+    &[
+        (Property::Endpoint, "http://127.0.0.1:50003"),
+        (Property::Region, "us-east-1"),
+        (Property::Bucket, "shop-files"),
+        (Property::AccessKeyId, "q8Lr2VxT"),
+        (Property::SecretAccessKey, "e5Tg1NkV"),
+        (Property::Tls, "false"),
+    ]
+)]
+#[case::queue(
+    for<'held> |held: &'held Held| -> Connection<'held> { Connection::Queue { name: &held.queue, role: &held.sender, database: &held.home, password: &held.password } },
+    Member::Postgres,
+    &[(5432, 50001), (6432, 50002)],
+    &[(Property::Store, "postgres"), (Property::Url, "postgresql://shop_mailer:q8Lr2VxT@127.0.0.1:50002/billing_db?sslmode=disable"), (Property::Name, "mail"), (Property::Tls, "false")]
+)]
+#[case::stream(
+    for<'held> |held: &'held Held| -> Connection<'held> { Connection::Stream { spelling: "shop_events", app: &held.app, password: &held.password } },
+    Member::Postgres,
+    &[(5432, 50001), (6432, 50002)],
+    &[
+        (Property::Store, "postgres"),
+        (Property::Url, "postgresql://shop_events:q8Lr2VxT@127.0.0.1:50002/shop_events?sslmode=disable"),
+        (Property::Name, "shop_events"),
+        (Property::App, "shop"),
+        (Property::Tls, "false"),
+    ]
+)]
+fn each_connection_reaches_its_part_at_the_loopback_port_of_the_unit_it_names(
+    #[case] connection: for<'held> fn(&'held Held) -> Connection<'held>,
+    #[case] member: Member,
+    #[case] ports: &[(u16, u16)],
+    #[case] want: &[(Property, &str)],
+) -> Result<(), Failure> {
+    let (shop, billing) = (Id::try_from(Name::try_new("shop")?)?, Id::try_from(Name::try_new("billing")?)?);
+    let held = Held {
+        password: SecretString::from("q8Lr2VxT"),
+        secret: SecretString::from("e5Tg1NkV"),
+        app: shop.name().clone(),
+        queue: Owner::Backend { name: Name::try_new("mail")? },
+        sender: Owner::App { app: shop, key: "mailer".parse()? },
+        home: Owner::App { app: billing, key: "db".parse()? },
+    };
+    let given = outputs(connection(&held), &Name::try_new("main")?, member, &loopback(ports))?.into_iter().map(|(property, value)| (property, value.expose_secret().to_owned())).collect::<Vec<_>>();
+    let want = want.iter().map(|(property, value)| (*property, (*value).to_owned())).collect::<Vec<_>>();
+    assert_eq!(given, want, "{member} at {ports:?}: a host process reads `127.0.0.1`, a URL at the unit its category names, and no TLS");
     Ok(())
 }
 

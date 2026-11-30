@@ -29,6 +29,19 @@ pub enum ShareKind {
     Project,
 }
 
+impl ShareKind {
+    pub(crate) fn homed(&self) -> impl Iterator<Item = (&Owner, &BTreeSet<Owner>)> {
+        let queues = match self {
+            Self::Database { extensions: _, structure: _, queues, streams: _ } => Some(queues),
+            Self::Bucket { lock: _ } | Self::Prefix | Self::Project => None,
+        };
+        queues.into_iter().flatten().filter_map(|work| match &work.home {
+            Home::Here { retention: _, senders } => Some((&work.name, senders)),
+            Home::There(_) => None,
+        })
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Work {
     pub name: Owner,
@@ -164,15 +177,7 @@ pub(crate) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>, within:
     let direct = direct.into_iter().map(|((category, owner), (kind, replicas))| share(category, owner, kind, replicas));
     let shares = iter::chain(direct, alone).chain(postgres).collect::<BTreeSet<_>>();
     let forced = shares.iter().flat_map(|(category, Share { owner, kind, spelling, replicas: _ })| {
-        let queues = match kind {
-            ShareKind::Database { extensions: _, structure: _, queues, streams: _ } => Some(queues),
-            ShareKind::Bucket { lock: _ } | ShareKind::Prefix | ShareKind::Project => None,
-        };
-        let senders = queues.into_iter().flatten().filter_map(|queue| match &queue.home {
-            Home::Here { retention: _, senders } => Some(senders),
-            Home::There(_) => None,
-        });
-        let senders = senders.flatten();
+        let senders = kind.homed().flat_map(|(_, senders)| senders);
         let stated = interface(*category);
         let past = stated.limit.filter(|limit| spelling.len() > *limit).map(|limit| (owner, Field::Name, By::Limit(limit)));
         let unspelled = stated.endings.iter().any(|ending| spelling.ends_with(ending)).then_some((owner, Field::Name, By::Spelling));

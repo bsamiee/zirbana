@@ -206,13 +206,16 @@ fn reverse_proxy_runs_on_every_machine_of_an_environment_that_routes(#[case] zon
     let production = environment("production", &format!("{zone}{}{SEARCH}{rows}{stated}", machines(&["web", "box"])));
     let document = backend(&[app("portfolio", &format!(r#","processes":{processes}"#))], &[production])?;
     let instances = placements(&document).map_err(Failure::Resolved)?.into_iter().flat_map(|placement| placement.resources.instances);
-    let proxies = instances.filter(|instance| instance.category == Category::ReverseProxy).collect::<Vec<_>>();
+    let mut proxies = instances.filter(|instance| instance.category == Category::ReverseProxy).collect::<Vec<_>>();
+    proxies.sort_by_cached_key(|instance| match &instance.placed.form {
+        Hosting::Machine { member: _, on } => Some(on.clone()),
+        Hosting::Vendor(_) => None,
+    });
     let proxy = |name: &&str| -> Result<Instance<Placed>, Refusal> {
         let form = Hosting::Machine { member: Member::Traefik, on: machine(name)? };
         Ok(Instance { category: Category::ReverseProxy, shares: Vec::new(), placed: Placed { id: None, form, .. } })
     };
     let wanted = want.iter().map(proxy).collect::<Result<Vec<_>, _>>()?;
-    let matched = proxies.len() == wanted.len() && wanted.iter().all(|held| proxies.contains(held));
-    assert!(matched, "zone: {zone}, routes: {stated}\n  got:  {proxies:?}\n  want: {wanted:?}");
+    assert_eq!(proxies, wanted, "zone: {zone}, routes: {stated}, each proxy by its machine's name");
     Ok(())
 }

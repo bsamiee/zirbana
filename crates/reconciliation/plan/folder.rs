@@ -33,7 +33,7 @@ macro_rules! product {
 
 pub const SESSION: &str = "session";
 
-pub const GUEST: &str = "zirbana";
+pub const GUEST: &str = product!();
 
 pub const OWN: &str = concat!(product!(), ".");
 

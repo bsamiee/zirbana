@@ -18,11 +18,14 @@ pub(crate) fn checked(text: &str) -> Result<Result<Document, NEVec<Refusal>>, Er
 }
 
 #[track_caller]
-pub(crate) fn assert_refusals<T>(text: &str, check: impl FnOnce(&str) -> Result<Result<T, NEVec<Refusal>>, Error<serde_json::Error>>, want: &[Refusal], context: &str)
-where T: Debug {
-    let got = &check(text);
-    let refused = matches!(got, Ok(Err(refusals)) if refusals.len().get() == want.len() && want.iter().all(|refusal| refusals.contains(refusal)));
-    assert!(refused || matches!(got, Ok(Ok(_)) if want.is_empty()), "{context}: {text}\n  got:  {got:?}\n  want: {want:?}");
+pub(crate) fn assert_refusals<T>(text: &str, check: impl FnOnce(&str) -> Result<Result<T, NEVec<Refusal>>, Error<serde_json::Error>>, want: &[Refusal], context: &str) {
+    let ordered = |mut refusals: Vec<Refusal>| {
+        refusals.sort_by_cached_key(ToString::to_string);
+        refusals
+    };
+    let got = check(text).map(|checked| checked.map_or_else(|refusals| ordered(refusals.into()), |_| Vec::new()));
+    let want = ordered(want.to_vec());
+    assert_matches!(got, Ok(refused) if refused == want, "{context}: {text}\n  want: {want:?}");
 }
 
 #[track_caller]

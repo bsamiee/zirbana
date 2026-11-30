@@ -12,7 +12,7 @@ doctest = false # No doc comment holds an example to run
 bench   = false # No benchmark exists, so no harness builds
 
 [dependencies]
-derive_more = { workspace = true, features = ["display"] }
+derive_more = { workspace = true, features = ["display", "from_str"] }
 hex.workspace = true
 hmac-sha256.workspace = true
 itertools.workspace = true

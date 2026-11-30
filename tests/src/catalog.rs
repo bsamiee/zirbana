@@ -1,4 +1,3 @@
-use core::error::Error;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
@@ -9,6 +8,22 @@ use zirbana_document::{By, Category, Duration, Field, Folder, Id, Key, Member, N
 use zirbana_plan::{Home, Instance, Resources, Share, ShareKind, Work, resolved};
 
 use crate::document::{assert_refused_at, checked, decode};
+
+// --- [CONSTANTS] -----------------------------------------------------------------------
+
+const INBOX: &str = r#"{"inbox":{"receive":{"queue":{"queue":{"name":"uploads"}}}}}"#;
+
+// --- [ERRORS] --------------------------------------------------------------------------
+
+#[derive(Debug, thiserror::Error)]
+enum Failure {
+    #[error(transparent)]
+    Shape(#[from] serde_path_to_error::Error<serde_json::Error>),
+    #[error(transparent)]
+    Refused(#[from] Refusal),
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn document(apps: &[String]) -> String { format!(r#"{{"schema":"<version>","backend":"studio","apps":[{}]}}"#, apps.join(",")) }
 
@@ -74,19 +89,17 @@ fn portfolio_db() -> Result<Share, Refusal> {
     share("portfolio", "db", ShareKind::Database { extensions: BTreeSet::from([Extension::Vector]), structure: Some(structure), .. })
 }
 
-const INBOX: &str = r#"{"inbox":{"receive":{"queue":{"queue":{"name":"uploads"}}}}}"#;
-
 // --- [FIXTURES]
 
 #[rstest]
-fn bare_document_derives_one_postgres_instance_holding_its_database(#[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Box<dyn Error>> {
+fn bare_document_derives_one_postgres_instance_holding_its_database(#[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Failure> {
     let want = alone(vec![postgres([database("portfolio", "db", &[])?])]);
     assert_eq!(derived(include_str!("../fixtures/definitions/needs-bare/document.json"), system)?, Ok(want), "the bare fixture on {system:?}");
     Ok(())
 }
 
 #[rstest]
-fn full_document_derives_one_instance_per_category_and_member_holding_every_share(#[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Box<dyn Error>> {
+fn full_document_derives_one_instance_per_category_and_member_holding_every_share(#[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Failure> {
     let buckets = [share("portfolio", "files", ShareKind::Bucket { lock: false })?, share("resize", "thumbs", ShareKind::Bucket { lock: false })?];
     let prefixes = [share("portfolio", "cache", ShareKind::Prefix)?, share("resize", "cache", ShareKind::Prefix)?];
     let want = sorted(vec![
@@ -110,7 +123,7 @@ fn full_document_derives_one_instance_per_category_and_member_holding_every_shar
 }
 
 #[rstest]
-fn portfolio_fixture_derives_an_instance_of_its_own_for_kept_key_value_data(#[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Box<dyn Error>> {
+fn portfolio_fixture_derives_an_instance_of_its_own_for_kept_key_value_data(#[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Failure> {
     let twice = |held: Result<Share, Refusal>| held.map(|shared| Share { replicas: 2, ..shared });
     let portfolio = |key: &str, kind: ShareKind| twice(share("portfolio", key, kind));
     let want = sorted(vec![
@@ -148,7 +161,7 @@ fn document_requesting_no_share_derives_no_instance(#[case] text: &str) -> Resul
 #[rstest]
 #[case::private(r#"{"jobs":"queue"}"#, "jobs", || private("portfolio", "jobs"))]
 #[case::named(INBOX, "inbox", || backend("uploads"))]
-fn queue_alone_derives_the_postgres_instance_holding_its_database(#[case] needs: &str, #[case] key: &str, #[case] name: fn() -> Result<Owner, Refusal>) -> Result<(), Box<dyn Error>> {
+fn queue_alone_derives_the_postgres_instance_holding_its_database(#[case] needs: &str, #[case] key: &str, #[case] name: fn() -> Result<Owner, Refusal>) -> Result<(), Failure> {
     let want = alone(vec![postgres([holding(database("portfolio", key, &[]), [homed(name(), false)])?])]);
     assert_eq!(derived(&document(&[app("portfolio", needs)]), Os::Linux)?, Ok(want), "needs: {needs}");
     Ok(())
@@ -186,7 +199,7 @@ fn queue_alone_derives_the_postgres_instance_holding_its_database(#[case] needs:
     &format!(r#"{{"{}":{{"stream":{{}}}}}}"#, "s".repeat(47)),
     || Ok(vec![postgres([holding(database("portfolio", &"s".repeat(47), &[]), [homed(private("portfolio", &"s".repeat(47)), true)])?])])
 )]
-fn share_whose_name_reaches_its_members_limit_is_kept(#[case] name: &str, #[case] needs: &str, #[case] seen: fn() -> Result<Vec<Instance>, Refusal>) -> Result<(), Box<dyn Error>> {
+fn share_whose_name_reaches_its_members_limit_is_kept(#[case] name: &str, #[case] needs: &str, #[case] seen: fn() -> Result<Vec<Instance>, Refusal>) -> Result<(), Failure> {
     assert_eq!(derived(&document(&[app(name, needs)]), Os::Linux)?, Ok(alone(seen()?)), "app `{name}`, needs: {needs}");
     Ok(())
 }
@@ -207,7 +220,7 @@ fn extension_the_members_image_does_not_hold_is_refused_at_its_path(#[case] exte
 #[rstest]
 #[case::bm25_search(Extension::PgTextsearch)]
 #[case::partitions(Extension::PgPartman)]
-fn extension_this_repositorys_image_adds_is_kept(#[case] extension: Extension) -> Result<(), Box<dyn Error>> {
+fn extension_this_repositorys_image_adds_is_kept(#[case] extension: Extension) -> Result<(), Failure> {
     let needs = format!(r#"{{"db":{{"postgres":{{"extensions":["{extension}"]}}}}}}"#);
     assert_eq!(derived(&document(&[app("portfolio", &needs)]), Os::Linux)?, Ok(alone(vec![postgres([database("portfolio", "db", &[extension])?])])), "extension {extension}");
     Ok(())
@@ -222,7 +235,7 @@ fn share_whose_name_runs_one_past_its_members_limit_is_refused_by_its_owner(
     #[case] needs: &str,
     #[case] owner: fn() -> Result<Owner, Refusal>,
     #[case] limit: usize,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<(), Failure> {
     let want = nev![Refusal::Unhonored { subject: Box::new(Subject::Owner(owner()?)), field: Field::Name, by: By::Limit(limit), within: Box::new(Subject::Local) }];
     assert_eq!(derived(&document(&[app(name, needs)]), Os::Linux)?, Err(want), "app `{name}`, needs: {needs}");
     Ok(())

@@ -1,7 +1,7 @@
 use core::iter;
 use core::net::Ipv4Addr;
 use core::num::NonZero;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use itertools::{Either, Itertools as _};
 use nonempty_collections::NEVec;
@@ -10,7 +10,7 @@ use url::Url;
 use zirbana_document::seaweedfs::REGION;
 use zirbana_document::{App, Category, Member, Name, Need, Owner, Property, Queue, Request, Routing, VariableName, given, interface, ports, shared};
 
-use crate::{Home, Instance, PlanError, Share, ShareKind, spelled};
+use crate::{Instance, PlanError, Share, spelled};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -25,7 +25,7 @@ pub enum Connection<'share> {
     Database { spelling: &'share str, password: &'share SecretString },
     Prefix { spelling: &'share str, password: &'share SecretString },
     Bucket { spelling: &'share str, id: &'share SecretString, secret: &'share SecretString },
-    Queue { name: &'share str, role: &'share str, database: &'share str, password: &'share SecretString },
+    Queue { name: &'share Owner, role: &'share Owner, database: &'share Owner, password: &'share SecretString },
     Stream { spelling: &'share str, app: &'share Name, password: &'share SecretString },
 }
 
@@ -49,7 +49,7 @@ pub fn needed(app: &App, instances: Vec<Instance>) -> Vec<Instance> {
         Owner::App { app: of, key: _ } => *of == app.id,
         Owner::Backend { name: _ } => false,
     };
-    let sends = |share: &Share| homed(&share.kind).any(|(_, senders)| senders.iter().any(own));
+    let sends = |share: &Share| share.kind.homed().any(|(_, senders)| senders.iter().any(own));
     let holds = |instance: &Instance| instance.shares.iter().any(|share| own(&share.owner) || sends(share));
     let (held, rest): (Vec<_>, Vec<_>) = instances.into_iter().partition(holds);
     let proxied = held.iter().any(|instance| matches!(interface(instance.category).routing, Routing::Proxied));
@@ -60,7 +60,7 @@ pub fn needed(app: &App, instances: Vec<Instance>) -> Vec<Instance> {
 pub fn connected(app: &App, needed: &[Instance], kept: &BTreeMap<Name, Serving<'_>>) -> Result<Vec<(VariableName, SecretString)>, NEVec<PlanError>> {
     let holders = needed.iter().flat_map(|instance| instance.shares.iter().map(move |share| (&share.owner, instance))).collect::<BTreeMap<_, _>>();
     let shares = needed.iter().flat_map(|instance| &instance.shares);
-    let homes = shares.flat_map(|share| homed(&share.kind).map(move |(queue, _)| (queue, &share.owner))).collect::<BTreeMap<_, _>>();
+    let homes = shares.flat_map(|share| share.kind.homed().map(move |(queue, _)| (queue, &share.owner))).collect::<BTreeMap<_, _>>();
     let postgres = app.needs.iter().find(|(_, request)| matches!(request, Request::Postgres(_)));
     let first = postgres.map(|(key, _)| Owner::App { app: app.id.clone(), key: key.clone() });
     let outcomes = given(app).map(|(key, Need { category, member, client_type: _, variable: _, variables, request })| {
@@ -87,8 +87,6 @@ pub fn connected(app: &App, needed: &[Instance], kept: &BTreeMap<Name, Serving<'
             Some(Credential::Password(password)) => Ok(*password),
             Some(Credential::Key { id: _, secret: _ }) | None => Err(unlogged(login)),
         };
-        let database = |of| spelled(of, Category::RelationalDatabase);
-        let [home, role, name] = routed.map_or_default(|(held, role)| [database(held), database(role), spelled(&queue, Category::Queue)]);
         let connection = match &*request {
             Request::Postgres(_) => Connection::Database { spelling: &spelling, password: password(&spelling)? },
             Request::Cache | Request::Kv => Connection::Prefix { spelling: &spelling, password: password(&spelling)? },
@@ -97,7 +95,10 @@ pub fn connected(app: &App, needed: &[Instance], kept: &BTreeMap<Name, Serving<'
                 Some(Credential::Password(_)) | None => return Err(unlogged(&spelling)),
             },
             Request::Stream(_) => Connection::Stream { spelling: &spelling, app: app.id.name(), password: password(&spelling)? },
-            Request::Queue(_) | Request::Receive(_) => Connection::Queue { name: &name, role: &role, database: &home, password: password(&role)? },
+            Request::Queue(_) | Request::Receive(_) => {
+                let (database, role) = homing()?;
+                Connection::Queue { name: &queue, role, database, password: password(&spelled(role, Category::RelationalDatabase))? }
+            }
             Request::Identity(_) => return Err(PlanError::Unvalued { instance, category }),
         };
         let mut values = outputs(connection, &instance, member, served.ports)?.into_iter().collect::<BTreeMap<_, _>>();
@@ -161,8 +162,9 @@ pub fn outputs(connection: Connection<'_>, instance: &Name, member: Member, loop
             (Property::SecretAccessKey, secret.expose_secret().to_owned()),
         ],
         (Connection::Queue { name, role, database, password }, &[_, pooler]) => {
-            let url = located("postgresql", role, password, pooler, database, Some(DIRECT));
-            vec![(Property::Store, member.to_string()), (Property::Url, url), (Property::Name, name.to_owned())]
+            let (role, database) = (spelled(role, Category::RelationalDatabase), spelled(database, Category::RelationalDatabase));
+            let url = located("postgresql", &role, password, pooler, &database, Some(DIRECT));
+            vec![(Property::Store, member.to_string()), (Property::Url, url), (Property::Name, spelled(name, Category::Queue))]
         }
         (Connection::Stream { spelling, app, password }, &[_, pooler]) => {
             let url = located("postgresql", spelling, password, pooler, spelling, Some(DIRECT));
@@ -180,15 +182,4 @@ pub fn outputs(connection: Connection<'_>, instance: &Name, member: Member, loop
     let mut given = iter::chain(given, [(Property::Tls, false.to_string())]).collect::<BTreeMap<_, _>>();
     let ordered = interface(category).properties.iter().map(|property| given.remove(property).map(|value| (*property, SecretString::from(value))));
     ordered.collect::<Option<Vec<_>>>().ok_or_else(unvalued)
-}
-
-fn homed(kind: &ShareKind) -> impl Iterator<Item = (&Owner, &BTreeSet<Owner>)> {
-    let queues = match kind {
-        ShareKind::Database { extensions: _, structure: _, queues, streams: _ } => Some(queues),
-        ShareKind::Bucket { lock: _ } | ShareKind::Prefix | ShareKind::Project => None,
-    };
-    queues.into_iter().flatten().filter_map(|work| match &work.home {
-        Home::Here { retention: _, senders } => Some((&work.name, senders)),
-        Home::There(_) => None,
-    })
 }

@@ -1,5 +1,6 @@
 use core::str::FromStr;
 
+use derive_more::FromStrError;
 use zirbana_document::{Kind, Name, Refusal, Rule};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
@@ -30,7 +31,7 @@ impl FromStr for StateUnit {
             Some((Ok(Kind::Machine), name)) => Name::try_new(name).map(Self::Machine),
             Some((Ok(Kind::Environment), name)) => Name::try_new(name).map(Self::Environment),
             Some((Ok(Kind::App), name)) => Name::try_new(name).map(Self::App),
-            Some((Ok(Kind::Container | Kind::Daemon | Kind::Instance) | Err(_), _)) | None => Err(refused),
+            Some((Ok(Kind::Container | Kind::Daemon | Kind::Instance) | Err(FromStrError { .. }), _)) | None => Err(refused),
         }
     }
 }
