@@ -276,6 +276,7 @@ async fn on_b2_the_store_is_refused_by_name_and_nothing_is_written() -> Result<(
 #[tokio::test]
 async fn a_named_plan_checks_its_store_on_r2_and_refuses_one_the_token_does_not_reach() -> Result<(), Untried> {
     const API: &str = "https://api.doppler.com/v3";
+    const PINNED: &str = "sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
     let (doppler, token, backend) = (variable("DOPPLER_TOKEN")?, variable("CLOUDFLARE_API_TOKEN")?, backend()?);
     let own = state(&backend)?;
     let client = Hyper::builder(TokioExecutor::new()).build::<_, String>(HttpsConnectorBuilder::new().with_native_roots()?.https_only().enable_http1().build());
@@ -294,10 +295,11 @@ async fn a_named_plan_checks_its_store_on_r2_and_refuses_one_the_token_does_not_
             r#"export default {{ schema: "{version}", backend: "{backend}", "#,
             r#"network: "tailscale.tailnet", forms: ["doppler.project", "cloudflare.r2"], "#,
             r#"environments: [{{ id: "environment:production", machines: [{{ id: "machine:web", capacity: {{ ssh: {{ host: "203.0.113.7" }} }} }}], "#,
-            r#"containers: [{{ id: "container:search", image: "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6" }}] }}] }};"#,
+            r#"containers: [{{ id: "container:search", image: "busybox@{pinned}" }}] }}] }};"#,
         ),
         version = env!("CARGO_PKG_VERSION"),
         backend = backend,
+        pinned = PINNED,
     );
     fs_err::tokio::write(root.path().join("backend.ts"), definition).await?;
     let planned = async |folder: &Path| {
@@ -330,6 +332,10 @@ async fn a_named_plan_checks_its_store_on_r2_and_refuses_one_the_token_does_not_
     let (status, stdout, stderr) = refused;
     assert_eq!((status, stdout), (Some(65), String::new()), "a store whose bucket the token does not reach is refused as data: {stderr}");
     assert!(stderr.starts_with(&format!("error: `{backend}-state` answered 404 Not Found to `PUT {backend}/check`")), "a store whose bucket the token does not reach is refused by name: {stderr}");
-    assert_eq!(holding, (Some(0), "container search: on web\n".to_owned(), String::new()), "a store that holds a lock is planned past");
+    assert_eq!(
+        holding,
+        (Some(0), format!("image docker.io/library/busybox@{PINNED}: at {PINNED}\ncontainer search: on web\n"), String::new()),
+        "a store that holds a lock is planned past, its image read at the pin"
+    );
     Ok(())
 }
