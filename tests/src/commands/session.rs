@@ -17,7 +17,7 @@ use sysexits::ExitCode;
 use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use tempfile::TempDir;
 use zirbana_docker::endpoint;
-use zirbana_document::{Os, read};
+use zirbana_document::{Os, SYSTEM, read};
 use zirbana_plan::{EngineHome, Own, Subfolder, kept};
 use zirbana_session::label;
 
@@ -26,11 +26,6 @@ use zirbana_session::label;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const LABEL: &str = "d6e7e4ce723c596ff700fed073c2f5c3d97030316279b62f2fde2de8eb7ded7c";
-
-const SYSTEM: Os = cfg_select! {
-    target_os = "macos" => Os::Macos,
-    _ => Os::Linux,
-};
 
 // --- [MODELS] --------------------------------------------------------------------------
 

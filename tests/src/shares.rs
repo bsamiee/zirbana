@@ -1,5 +1,5 @@
-use core::iter;
 use core::num::NonZero;
+use core::{assert_matches, iter};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -59,10 +59,17 @@ fn owner(app: &str) -> Result<Owner, Refusal> { Ok(Owner::App { app: Id::try_fro
 
 fn folder(files: &[(&str, &str)]) -> BTreeMap<PathBuf, Vec<u8>> { files.iter().map(|(path, text)| (PathBuf::from(path), text.as_bytes().to_vec())).collect() }
 
-fn names(of: &[&str]) -> BTreeSet<String> { of.iter().map(|name| (*name).to_owned()).collect() }
-
 fn held(owner: &str, comment: Option<&str>, related: bool, extensions: &[&str]) -> Database {
-    Database { owner: owner.to_owned(), comment: comment.map(str::to_owned), related, extensions: names(extensions), public: false, granted: true, temp: Some(TEMP), work: None }
+    Database {
+        owner: owner.to_owned(),
+        comment: comment.map(str::to_owned),
+        related,
+        extensions: extensions.iter().map(|name| (*name).to_owned()).collect(),
+        public: false,
+        granted: true,
+        temp: Some(TEMP),
+        work: None,
+    }
 }
 
 fn passed(ask: Ask, connections: Option<i32>, database: Option<Database>) -> Observed {
@@ -215,7 +222,7 @@ fn every_folder_the_plan_cannot_honor_is_refused_together_by_its_owner_and_path(
         refused("mixed", entry("old/000_seed.sQL"), By::Cased)?,
     ];
     let got = plan(&asks, observed, FREE, Capacity { max_connections: 100, ..CAPACITY })?;
-    assert_eq!(got.map_err(Vec::from), Err(want.to_vec()), "each refusal once in the order of the shares asked, `shop_db` refusing nothing");
+    assert_matches!(&got, Err(refusals) if refusals.iter().eq(&want), "each refusal once in the order of the shares asked, `shop_db` refusing nothing");
     Ok(())
 }
 
@@ -382,7 +389,7 @@ fn a_share_under_its_replicas_and_one_is_refused_by_its_owner_naming_the_rest(#[
         Ok(Refusal::Unhonored { subject: Box::new(Subject::Owner(owner(app)?)), field: Field::Replicas, by: By::Capacity(rest), within: Box::new(Subject::Local) })
     };
     let want = starved.iter().map(|app| refused(app)).collect::<Result<Vec<_>, _>>()?;
-    assert_eq!(got.map_err(Vec::from), Err(want), "replicas {replicas:?} over {rest} connections left of 8 by `postgres`'s 2 and each runtime role's probe");
+    assert_matches!(&got, Err(refusals) if refusals.iter().eq(&want), "replicas {replicas:?} over {rest} connections left of 8 by `postgres`'s 2 and each runtime role's probe");
     Ok(())
 }
 
@@ -424,7 +431,7 @@ proptest! {
     ) {
         let (extensions, files) = (BTreeSet::new(), folder(&SAMPLE));
         let owners = (0..asked.len()).map(|index| owner(&format!("app{index}"))).collect::<Result<Vec<_>, _>>()?;
-        let spellings = (0..asked.len()).map(|index| format!("app{index}_db")).collect::<Vec<_>>();
+        let spellings = Vec::from_fn(asked.len(), |index| format!("app{index}_db"));
         let home = Home::Here { retention: SignedDuration::from_hours(24), senders: BTreeSet::new() };
         let works = spellings.iter().map(|spelling| [Row { name: format!("{spelling}_jobs"), stream: false, home: home.clone() }]).collect::<Vec<_>>();
         let wanted = iter::zip(&asked, iter::zip(&owners, iter::zip(&spellings, &works))).map(|(&(replicas, structured, working), (owned, (spelling, work)))| Wanted {
