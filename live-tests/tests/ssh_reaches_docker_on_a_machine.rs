@@ -65,9 +65,9 @@ async fn a_host_key_other_than_the_machines_is_refused_naming_both() -> Result<(
 async fn a_command_answers_both_streams_and_its_exit_status() -> Result<(), Untried> {
     let machine = machine().await?;
     let started = Instant::now();
-    let answered = ran(&machine, b"read line; echo \"$line\"; echo err >&2; exit 7", b"in\n").await?;
+    let answered = ran(&machine, ["sh", "-c", "read line; echo \"$line\"; echo err >&2; exit 7"], b"in\n").await?;
     written_out(format!("one exec channel took {:?}", started.elapsed())).await?;
-    let expected = CommandOutput { out: b"in\n".to_vec(), err: b"err\n".to_vec(), status: 7 };
+    let expected = CommandOutput { stdout: b"in\n".to_vec(), stderr: b"err\n".to_vec(), status: 7 };
     assert_eq!(answered, expected, "an exec channel carries its standard input in, and stdout, stderr, and the status out apart");
     Ok(())
 }
@@ -76,13 +76,13 @@ async fn a_command_answers_both_streams_and_its_exit_status() -> Result<(), Untr
 async fn a_file_lands_whole_at_its_mode_as_root_and_a_second_write_replaces_it() -> Result<(), Untried> {
     const FOLDER: &str = "/tmp/zirbana-trial-06-files";
     let (machine, path) = (machine().await?, format!("{FOLDER}/nested/unit.service"));
-    let removed = async || ran(&machine, format!("rm -rf {FOLDER}").as_bytes(), b"").await;
+    let removed = async || ran(&machine, ["rm", "-rf", FOLDER], b"").await;
     removed().await?;
     let outcome = async {
         written(&machine, Path::new(&path), &Permissions::from_mode(0o640), Scope::System, b"[Unit]\nDescription=first\n").await?;
         written(&machine, Path::new(&path), &Permissions::from_mode(0o640), Scope::System, b"[Unit]\nDescription=second\n").await?;
-        let read = ran(&machine, format!("stat -c '%a %U' {path} {FOLDER}/nested; cat {path}; ls -A {FOLDER}/nested").as_bytes(), b"").await?;
-        Ok::<_, Untried>(String::from_utf8(read.out).map_err(io::Error::other)?)
+        let read = ran(&machine, ["sh", "-c", &format!("stat -c '%a %U' {path} {FOLDER}/nested; cat {path}; ls -A {FOLDER}/nested")], b"").await?;
+        Ok::<_, Untried>(String::from_utf8(read.stdout).map_err(io::Error::other)?)
     }
     .await;
     removed().await?;

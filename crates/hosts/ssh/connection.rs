@@ -44,7 +44,7 @@ impl fmt::Debug for Connection {
 }
 
 pub(crate) struct Handler {
-    pub(crate) host: Arc<str>,
+    host: Arc<str>,
     kept: PublicKey,
     forwards: Arc<Mutex<BTreeMap<u32, SocketAddr>>>,
     relays: JoinSet<()>,

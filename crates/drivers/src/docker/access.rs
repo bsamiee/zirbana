@@ -24,7 +24,7 @@ pub async fn accessed(home: &Path, socket: &Path) -> Result<Option<process::Comm
     let unit = async || -> Result<bool, DriverError> {
         let mut cat = Command::new("systemctl");
         cat.args(["cat", "docker.socket"]);
-        let command = zirbana_ssh::spelled(cat.as_std());
+        let command = format!("{:?}", cat.as_std());
         match cat.output().await {
             Ok(found) if found.status.success() => Ok(true),
             Ok(unfound) if unfound.status.code() == Some(1) => Ok(false),
@@ -41,7 +41,7 @@ pub async fn accessed(home: &Path, socket: &Path) -> Result<Option<process::Comm
             let (program, words) = step.split_first();
             let mut run = Command::new(program);
             run.args(words);
-            let command = zirbana_ssh::spelled(run.as_std());
+            let command = format!("{:?}", run.as_std());
             let status = run.status().await.map_err(|source| DriverError::Unrun { command: command.clone(), source })?;
             status.success().ok_or_else(|| DriverError::ended(command, status, &[]))?;
         }

@@ -5,6 +5,7 @@ use core::net::SocketAddr;
 use core::time::Duration;
 
 use jiff::fmt::friendly::SpanPrinter;
+use russh::Sig;
 use russh::keys::ssh_key::Fingerprint;
 use sysexits::ExitCode;
 
@@ -41,9 +42,9 @@ pub enum SshError {
     #[error("`{host}` opened no channel to `{address}`")]
     ChannelOpen { host: String, address: SocketAddr },
     #[error("`{command}` on `{host}` exited {status}{}", fmt::from_fn(|said_out| if said.is_empty() { Ok(()) } else { write!(said_out, ": {said}") }))]
-    Exited { host: String, command: String, status: i64, said: String },
-    #[error("`{command}` on `{host}` ended by the signal {signal}")]
-    Signalled { host: String, command: String, signal: String },
+    Exited { host: String, command: String, status: u32, said: String },
+    #[error("`{command}` on `{host}` ended by the signal {signal:?}")]
+    Signalled { host: String, command: String, signal: Sig },
     #[error("`{command}` on `{host}` {reason}")]
     Unended { host: String, command: String, reason: Unended },
     #[error("an SSH connection failed")]
@@ -78,5 +79,5 @@ mod forward;
 // --- [EXPORTS] -------------------------------------------------------------------------
 
 pub use connection::{Connection, again, connected};
-pub use exec::{CommandOutput, RAISED, STAGED, exec_stdio, ran, spelled, spoken, succeeded, written};
+pub use exec::{CommandOutput, RAISED, STAGED, exec_stdio, ran, succeeded, written};
 pub use forward::{direct, forwarded};

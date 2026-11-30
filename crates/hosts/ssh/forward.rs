@@ -10,7 +10,7 @@ pub async fn forwarded(connection: &Connection, port: u32, local: SocketAddr) ->
     if connection.forwards.lock().get(&port) == Some(&local) {
         return Ok(port);
     }
-    let refused = |reason| SshError::Forward { host: connection.host.to_string(), port, reason };
+    let refused = |reason| SshError::Forward { host: connection.host().to_owned(), port, reason };
     let probed = match (connection.handle.tcpip_forward("127.0.0.1", port).await, port) {
         (Ok(bound), 0) | (Ok(_), bound) => {
             connection.forwards.lock().insert(bound, local);

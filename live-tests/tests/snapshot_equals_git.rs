@@ -488,7 +488,7 @@ async fn a_submodule_remote_no_connection_reaches_fails_the_snapshot_with_the_co
     let taken = snapshot(home.path(), &folder, vec!["apps".to_owned()]).await;
     assert_matches!(
         taken.as_ref().map_err(NEVec::split_first),
-        Err((DriverError::Exited { at: At::Here, command, status: _, said: _ }, [])) if command.ends_with(&format!("ls-remote {url} HEAD")),
+        Err((DriverError::Exited { at: At::Here, command, status: _, said: _ }, [])) if command.ends_with(&format!(r#""ls-remote" "{url}" "HEAD""#)),
         "a remote whose port refuses the connection fails the snapshot with `git ls-remote {url} HEAD` and what Git said, never a refusal that blames the remote"
     );
     Ok(())
@@ -506,7 +506,7 @@ async fn a_submodule_remote_that_never_answers_fails_the_snapshot_after_30_secon
     let taken = snapshot(home.path(), &folder, vec!["apps".to_owned()]).await;
     assert_matches!(
         taken.as_ref().map_err(NEVec::split_first),
-        Err((DriverError::Stalled { call: Call::Command { command }, within }, [])) if *within == Duration::from_secs(30) && command.ends_with(&format!("ls-remote {url} HEAD")),
+        Err((DriverError::Stalled { call: Call::Command { command }, within }, [])) if *within == Duration::from_secs(30) && command.ends_with(&format!(r#""ls-remote" "{url}" "HEAD""#)),
         "a remote that takes the connection and answers nothing fails the snapshot as stalled after 30 seconds, never a refusal that blames the remote"
     );
     Ok(())

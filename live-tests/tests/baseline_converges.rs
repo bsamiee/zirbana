@@ -81,7 +81,7 @@ impl From<NEVec<PlannerError>> for Untried {
 
 async fn reading(machine: &Connection) -> Result<Held, Untried> { Ok(held(&read(machine).await?)) }
 
-async fn printed(machine: &Connection, command: &str) -> Result<String, Untried> { Ok(String::from_utf8_lossy(&succeeded(machine, command.as_bytes(), b"").await?).trim_end().to_owned()) }
+async fn printed(machine: &Connection, command: &str) -> Result<String, Untried> { Ok(String::from_utf8_lossy(&succeeded(machine, ["sh", "-c", command], b"").await?).trim_end().to_owned()) }
 
 async fn installed_and_edited(machine: &Connection, engine: &Path) -> Result<(), Untried> {
     let (on, home) = (On::Machine(machine), Path::new(ROOT));

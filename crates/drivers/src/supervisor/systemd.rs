@@ -58,7 +58,7 @@ pub(super) async fn observed(
         }
         let (spoken, answer) = ran(on, command(on, Scope::User, "sh").args(["-c", r#"exec systemctl show --property=LimitNOFILE "user@$(id -u).service""#]), &[]).await?;
         let shown = succeeded(on, (spoken.clone(), answer))?;
-        let pairs = String::from_utf8_lossy(&shown.out).lines().filter_map(|line| line.split_once('=')).map(|(key, value)| (key.to_owned(), Value::String(value.to_owned()))).collect();
+        let pairs = String::from_utf8_lossy(&shown.stdout).lines().filter_map(|line| line.split_once('=')).map(|(key, value)| (key.to_owned(), Value::String(value.to_owned()))).collect();
         let Limited { limit } = serde_path_to_error::deserialize(Value::Object(pairs)).map_err(|source| DriverError::Undecoded { call: Call::Command { command: spoken }, source })?;
         Ok(match limit {
             Limit::Unlimited(Unlimited::Infinity) => None,
@@ -90,7 +90,7 @@ pub(super) async fn observed(
 pub(super) async fn shown(on: On<'_>, scope: Scope, name: &str) -> Result<Shown, DriverError> {
     let properties = "--property=MainPID,ExecMainCode,ExecMainStatus,NeedDaemonReload,DropInPaths";
     let (_, answer) = ran(on, systemctl(on, scope, Scope::User).args(["show", properties]).arg(format!("{name}.service")), &[]).await?;
-    Ok(supervisor::shown(Os::Linux, name, answer.status, &String::from_utf8_lossy(&answer.out))?)
+    Ok(supervisor::shown(Os::Linux, name, answer.status, &String::from_utf8_lossy(&answer.stdout))?)
 }
 
 pub(super) async fn timed(on: On<'_>, scope: Scope, name: &str) -> Result<Option<State>, DriverError> {
@@ -176,7 +176,7 @@ async fn units(on: On<'_>, scope: Scope, pattern: &str) -> Result<BTreeMap<Strin
     }
     let (command, answer) = ran(on, systemctl(on, scope, Scope::User).args(["list-units", "--all", "--output=json", pattern]), &[]).await?;
     let listed = succeeded(on, (command.clone(), answer))?;
-    let units = serde_path_to_error::deserialize::<_, Vec<Unit>>(&mut serde_json::Deserializer::from_slice(&listed.out))
+    let units = serde_path_to_error::deserialize::<_, Vec<Unit>>(&mut serde_json::Deserializer::from_slice(&listed.stdout))
         .map_err(|source| DriverError::Undecoded { call: Call::Command { command }, source })?;
     Ok(units.into_iter().map(|Unit { name, active }| (name, active)).collect())
 }

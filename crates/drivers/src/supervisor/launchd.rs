@@ -26,7 +26,7 @@ const HERE: On<'static> = On::Here(Os::Macos);
 pub(super) async fn observed(prefix: &str, bound: NonZero<usize>) -> Result<BTreeMap<(String, Scope), Shown>, NEVec<DriverError>> {
     let listed = async |scope: Scope| -> Result<Vec<(String, Scope)>, DriverError> {
         let printed = succeeded(HERE, ran(HERE, command(HERE, Scope::User, "launchctl").arg("print").arg(domain(scope).await?), &[]).await?)?;
-        Ok(labels(&String::from_utf8_lossy(&printed.out), prefix).into_iter().map(|label| (label, scope)).collect())
+        Ok(labels(&String::from_utf8_lossy(&printed.stdout), prefix).into_iter().map(|label| (label, scope)).collect())
     };
     let (user, system) = future::join(listed(Scope::User), listed(Scope::System)).await;
     let jobs = Validated::from(user).map2(Validated::from(system), iter::chain).ok()?;
@@ -36,7 +36,7 @@ pub(super) async fn observed(prefix: &str, bound: NonZero<usize>) -> Result<BTre
 
 pub(super) async fn shown(scope: Scope, name: &str) -> Result<Shown, DriverError> {
     let (_, answer) = ran(HERE, command(HERE, scope, "launchctl").args(["list", name]), &[]).await?;
-    Ok(supervisor::shown(Os::Macos, name, answer.status, &String::from_utf8_lossy(&answer.out))?)
+    Ok(supervisor::shown(Os::Macos, name, answer.status, &String::from_utf8_lossy(&answer.stdout))?)
 }
 
 pub(super) async fn changed(home: &Path, change: &Change) -> Result<(), DriverError> {
@@ -74,7 +74,7 @@ pub(super) async fn changed(home: &Path, change: &Change) -> Result<(), DriverEr
     }
     if let (Some(job), Act::Load(_) | Act::Reload { files: _, within: _ }) = (job, act) {
         let enabling = job.starts_with(folder(Os::Macos, EngineHome::new(*scope, home)))
-            && disabled(&String::from_utf8_lossy(&succeeded(HERE, ran(HERE, command(HERE, Scope::User, "launchctl").args(["print-disabled", &domain]), &[]).await?)?.out), name);
+            && disabled(&String::from_utf8_lossy(&succeeded(HERE, ran(HERE, command(HERE, Scope::User, "launchctl").args(["print-disabled", &domain]), &[]).await?)?.stdout), name);
         if enabling {
             succeeded(HERE, ran(HERE, command(HERE, *scope, "launchctl").args(["enable", &target]), &[]).await?)?;
         }

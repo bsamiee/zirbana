@@ -79,4 +79,4 @@ fn limactl(home: &Path, path: &OsStr) -> Result<Command, DriverError> {
     Ok(command)
 }
 
-fn ended(command: &Command, status: ExitStatus) -> Result<(), DriverError> { status.success().ok_or_else(|| DriverError::ended(zirbana_ssh::spelled(command.as_std()), status, &[])) }
+fn ended(command: &Command, status: ExitStatus) -> Result<(), DriverError> { status.success().ok_or_else(|| DriverError::ended(format!("{:?}", command.as_std()), status, &[])) }

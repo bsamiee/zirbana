@@ -72,8 +72,8 @@ async fn a_bare_machine_holds_its_connection_its_commands_its_docker_s_absence_a
     let reach = async || connected(&Ssh { host: host.clone(), user: UserName::default() }, Arc::clone(&key), ecdsa.clone()).await;
     let machine = reach().await?;
 
-    let early = time::timeout(Duration::from_secs(30), ran(&machine, b"exit 3", &vec![b'x'; 4 << 20])).await?;
-    assert_eq!(early?, CommandOutput { out: Vec::new(), err: Vec::new(), status: 3 }, "a command that exits before it reads its input answers its status, the rest unsent");
+    let early = time::timeout(Duration::from_secs(30), ran(&machine, ["sh", "-c", "exit 3"], &vec![b'x'; 4 << 20])).await?;
+    assert_eq!(early?, CommandOutput { stdout: Vec::new(), stderr: Vec::new(), status: 3 }, "a command that exits before it reads its input answers its status, the rest unsent");
 
     let absent = dialed(&machine)?.ping().await.map(drop);
     let named = |said: String| said.contains("`docker system dial-stdio`") && said.contains("exited 127") && said.contains("not found");
@@ -90,8 +90,8 @@ async fn a_bare_machine_holds_its_connection_its_commands_its_docker_s_absence_a
     });
     let read = format!("exec 3<>/dev/tcp/127.0.0.1/{PORT} && cat <&3");
     assert_eq!(forwarded(&machine, PORT.into(), local).await?, u32::from(PORT), "a stated port is the port bound, which OpenSSH answers with no port");
-    let carried = ran(&machine, read.as_bytes(), b"").await?;
-    assert_eq!((carried.status, carried.out.as_slice()), (0, &b"served\n"[..]), "the machine's loopback port carries a connection to this computer's: {carried:?}");
+    let carried = ran(&machine, ["bash", "-c", &read], b"").await?;
+    assert_eq!((carried.status, carried.stdout.as_slice()), (0, &b"served\n"[..]), "the machine's loopback port carries a connection to this computer's: {carried:?}");
 
     let other = reach().await?;
     let refused = forwarded(&other, PORT.into(), local).await;
@@ -103,8 +103,8 @@ async fn a_bare_machine_holds_its_connection_its_commands_its_docker_s_absence_a
     drop(machine);
     let second = reach().await?;
     let bound = forwarded(&second, PORT.into(), local).await?;
-    let again = ran(&second, read.as_bytes(), b"").await?;
+    let again = ran(&second, ["bash", "-c", &read], b"").await?;
     serving.abort();
-    assert_eq!((bound, again.out.as_slice()), (u32::from(PORT), &b"served\n"[..]), "once the first connection's last handle drops, a later connection binds the port and carries it");
+    assert_eq!((bound, again.stdout.as_slice()), (u32::from(PORT), &b"served\n"[..]), "once the first connection's last handle drops, a later connection binds the port and carries it");
     Ok(())
 }

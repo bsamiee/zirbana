@@ -93,7 +93,7 @@ pub async fn answered(on: On<'_>, scope: Scope, name: &str, ready: &Ready<NonZer
             Probe::Exec(exec) => {
                 let mut checking = command(on, scope, "env");
                 checking.arg(format!("PATH={}", os(on).default_path())).args(exec.iter());
-                let stalled = DriverError::Stalled { call: Call::Command { command: zirbana_ssh::spelled(checking.as_std()) }, within: left };
+                let stalled = DriverError::Stalled { call: Call::Command { command: format!("{:?}", checking.as_std()) }, within: left };
                 time::timeout(left, ran(on, &mut checking, &[])).await.map_err(|Elapsed { .. }| stalled).flatten().and_then(|answer| succeeded(on, answer)).map(drop)
             }
         };
@@ -171,8 +171,8 @@ pub async fn found<K>(on: On<'_>, folders: &str, daemons: &[Daemon<K, Scope>], b
         let mut search = command(on, scope, "sh");
         search.args(["-c", SEARCH, "sh", &program]).args(env::split_paths(folders));
         match ran(on, &mut search, &[]).await? {
-            (_, CommandOutput { out: _, err: _, status: 3 }) => Ok(None),
-            answer => Ok(Some(((scope, program), PathBuf::from(OsString::from_vec(succeeded(on, answer)?.out))))),
+            (_, CommandOutput { stdout: _, stderr: _, status: 3 }) => Ok(None),
+            answer => Ok(Some(((scope, program), PathBuf::from(OsString::from_vec(succeeded(on, answer)?.stdout))))),
         }
     });
     let searched = searched.buffer_unordered(bound.get()).collect::<Vec<_>>().await;
@@ -201,10 +201,10 @@ pub async fn digested(on: On<'_>, path: &Path) -> Result<Option<[u8; 32]>, Drive
     let mut hashing = command(on, Scope::System, "sh");
     hashing.args([OsStr::new("-c"), OsStr::new(HASHED), OsStr::new("sh"), path.as_os_str()]);
     let (line, answer) = match ran(on, &mut hashing, &[]).await? {
-        (_, CommandOutput { out: _, err: _, status: 3 }) => return Ok(None),
+        (_, CommandOutput { stdout: _, stderr: _, status: 3 }) => return Ok(None),
         (line, answer) => (line.clone(), succeeded(on, (line, answer))?),
     };
-    let printed = answer.out.get(..64).unwrap_or(&answer.out);
+    let printed = answer.stdout.get(..64).unwrap_or(&answer.stdout);
     <[u8; 32]>::from_hex(printed).map(Some).map_err(|source| DriverError::Undigested { at: at(on), command: line, source })
 }
 
@@ -212,8 +212,8 @@ pub async fn contents(on: On<'_>, paths: impl IntoIterator<Item = &Path>) -> Res
     async fn catted(on: On<'_>, path: &Path) -> Result<Option<Vec<u8>>, DriverError> {
         const CAT: &str = r#"test -e "$1" || exit 3; exec cat "$1""#;
         match ran(on, command(on, Scope::System, "sh").args([OsStr::new("-c"), OsStr::new(CAT), OsStr::new("sh"), path.as_os_str()]), &[]).await? {
-            (_, CommandOutput { out: _, err: _, status: 3 }) => Ok(None),
-            answer => Ok(Some(succeeded(on, answer)?.out)),
+            (_, CommandOutput { stdout: _, stderr: _, status: 3 }) => Ok(None),
+            answer => Ok(Some(succeeded(on, answer)?.stdout)),
         }
     }
     let mut held = BTreeMap::new();
@@ -334,7 +334,7 @@ async fn named(on: On<'_>, place: &Path, prefix: &str) -> Result<BTreeMap<PathBu
         On::Machine(_) => {
             let arguments = [OsStr::new("-c"), OsStr::new(FIND), OsStr::new("sh"), place.as_os_str(), OsStr::new(prefix)];
             let listed = succeeded(on, ran(on, command(on, Scope::System, "sh").args(arguments), &[]).await?)?;
-            listed.out.split(|byte| *byte == 0).filter(|path| !path.is_empty()).map(|path| PathBuf::from(OsStr::from_bytes(path))).collect()
+            listed.stdout.split(|byte| *byte == 0).filter(|path| !path.is_empty()).map(|path| PathBuf::from(OsStr::from_bytes(path))).collect()
         }
     };
     contents(on, paths.iter().map(PathBuf::as_path)).await
@@ -407,10 +407,10 @@ fn command(on: On<'_>, scope: Scope, program: &str) -> Command {
 }
 
 async fn ran(on: On<'_>, command: &mut Command, input: &[u8]) -> Result<(String, CommandOutput), DriverError> {
-    let text = zirbana_ssh::spelled(command.as_std());
+    let text = format!("{:?}", command.as_std());
     if let On::Machine(machine) = on {
         let std = command.as_std();
-        return Ok((text, zirbana_ssh::ran(machine, zirbana_ssh::spoken(iter::chain([std.get_program()], std.get_args())).as_encoded_bytes(), input).await?));
+        return Ok((text, zirbana_ssh::ran(machine, iter::chain([std.get_program()], std.get_args()), input).await?));
     }
     let unrun = |source| DriverError::Unrun { command: text.clone(), source };
     let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn().map_err(unrun)?;
@@ -428,15 +428,15 @@ async fn ran(on: On<'_>, command: &mut Command, input: &[u8]) -> Result<(String,
         sent => sent.map_err(unrun)?,
     }
     match output.status.code() {
-        Some(code) => Ok((text, CommandOutput { out: output.stdout, err: output.stderr, status: code.cast_unsigned() })),
+        Some(code) => Ok((text, CommandOutput { stdout: output.stdout, stderr: output.stderr, status: code.cast_unsigned() })),
         None => Err(DriverError::ended(text, output.status, &output.stderr)),
     }
 }
 
 fn succeeded(on: On<'_>, read: (String, CommandOutput)) -> Result<CommandOutput, DriverError> { if read.1.status == 0 { Ok(read.1) } else { Err(failed(on, read)) } }
 
-fn failed(on: On<'_>, (command, CommandOutput { out: _, err, status }): (String, CommandOutput)) -> DriverError {
-    DriverError::Exited { at: at(on), command, status: i64::from(status), said: String::from_utf8_lossy_owned(err) }
+fn failed(on: On<'_>, (command, CommandOutput { stdout: _, stderr, status }): (String, CommandOutput)) -> DriverError {
+    DriverError::Exited { at: at(on), command, status: i64::from(status), said: String::from_utf8_lossy_owned(stderr) }
 }
 
 fn at(on: On<'_>) -> At {

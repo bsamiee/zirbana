@@ -1,5 +1,4 @@
 use core::iter;
-use std::ffi::OsStr;
 
 use futures::future;
 use nonempty_collections::{IntoNonEmptyIterator as _, NEVec, NonEmptyIterator as _};
@@ -16,15 +15,15 @@ use crate::fetch::fetched;
 
 pub async fn read(machine: &Connection) -> Result<Read, NEVec<DriverError>> {
     let (id, cli, systemd, command) = future::join4(
-        zirbana_ssh::succeeded(machine, b"id -u && id -nG", b""),
-        zirbana_ssh::ran(machine, b"docker version --format '{{.Client.Version}}'", b""),
-        zirbana_ssh::ran(machine, b"systemctl is-active --quiet docker.service docker.socket", b""),
-        zirbana_ssh::ran(machine, b"command -v git", b""),
+        zirbana_ssh::succeeded(machine, ["sh", "-c", "id -u && id -nG"], b""),
+        zirbana_ssh::ran(machine, ["docker", "version", "--format", "{{.Client.Version}}"], b""),
+        zirbana_ssh::ran(machine, ["systemctl", "is-active", "--quiet", "docker.service", "docker.socket"], b""),
+        zirbana_ssh::ran(machine, ["sh", "-c", "command -v git"], b""),
     )
     .await;
     let held = Validated::from(id).map4(Validated::from(cli), Validated::from(systemd), Validated::from(command), |login, docker, running, git| Read {
         login,
-        release: docker.out,
+        release: docker.stdout,
         running: running.status,
         git: git.status,
     });
@@ -42,8 +41,7 @@ pub async fn converged(machine: Connection, steps: &[Step]) -> Result<Connection
             Step::Group => (&["usermod", "-aG", GROUP, reached.user()], Vec::new()),
             Step::Git => (&["sh", "-c", GIT], Vec::new()),
         };
-        let line = zirbana_ssh::spoken(iter::chain(zirbana_ssh::RAISED, words.iter().copied()).map(OsStr::new));
-        zirbana_ssh::succeeded(&reached, line.as_encoded_bytes(), &script).await?;
+        zirbana_ssh::succeeded(&reached, iter::chain(zirbana_ssh::RAISED, words.iter().copied()), &script).await?;
         reached = match step {
             Step::Group => zirbana_ssh::again(&reached).await?,
             Step::Docker | Step::Start | Step::Git => reached,

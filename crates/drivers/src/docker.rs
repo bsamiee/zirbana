@@ -3,7 +3,6 @@ use core::num::NonZero;
 use core::time::Duration;
 use std::collections::HashMap;
 use std::error::Report;
-use std::ffi::OsStr;
 use std::io::{self, ErrorKind, Read as _};
 use std::path::Path;
 use std::sync::Arc;
@@ -97,7 +96,7 @@ async fn opened(reach: &Reach) -> Result<(impl AsyncRead + AsyncWrite + Unpin + 
             Ok((Either::Left(stream), None))
         }
         Reach::Machine(machine) => {
-            let (stream, ended) = zirbana_ssh::exec_stdio(machine, "docker system dial-stdio").await?;
+            let (stream, ended) = zirbana_ssh::exec_stdio(machine, ["docker", "system", "dial-stdio"]).await?;
             Ok((Either::Right(stream), Some(ended)))
         }
     }
@@ -230,7 +229,7 @@ pub(crate) async fn written(docker: &Docker, container: &str, path: &str, (uid, 
         let CreateExecResults { id } = docker.create_exec(container, config).await?;
         let StartExecResults::Attached { output, input: _ } = docker.start_exec(&id, None).await? else { return Err(DriverError::Unanswered { subject: id }) };
         let said = output.map_ok(|logged| logged.into_bytes().to_vec()).try_concat().await?;
-        let line = || zirbana_ssh::spoken(command.iter().map(OsStr::new)).display().to_string();
+        let line = || format!("{command:?}");
         match docker.inspect_exec(&id).await?.exit_code {
             Some(0) => Ok(()),
             Some(status) => Err(DriverError::Exited { at: At::Container(container.to_owned()), command: line(), status, said: String::from_utf8_lossy(&said).into_owned() }),

@@ -2,7 +2,6 @@ use core::ops::ControlFlow;
 use core::pin::pin;
 use core::time::Duration;
 use std::collections::HashMap;
-use std::ffi::OsStr;
 
 use bollard::errors::Error;
 use bollard::models::{ContainerCreateBody, ContainerCreateResponse, ContainerState, ContainerWaitResponse, HealthStatusEnum};
@@ -48,12 +47,8 @@ pub(super) async fn ready(docker: &Docker, wanted: &Wanted) -> Result<(), NEVec<
         let healthy = time::timeout_at(deadline, awaited(|state| state.health.as_ref().and_then(|health| health.status) == Some(HealthStatusEnum::HEALTHY))).await;
         return healthy.map_err(|Elapsed { .. }| unready(Unready::Unhealthy)).flatten().map_err(NEVec::new);
     };
-    let exited = |helped: &ContainerCreateBody, status: i64| DriverError::Exited {
-        at: At::Container(helped.image.clone().unwrap_or_default()),
-        command: zirbana_ssh::spoken(words.iter().map(OsStr::new)).display().to_string(),
-        status,
-        said: String::new(),
-    };
+    let exited =
+        |helped: &ContainerCreateBody, status: i64| DriverError::Exited { at: At::Container(helped.image.clone().unwrap_or_default()), command: format!("{words:?}"), status, said: String::new() };
     let probed = async |id: &str, helped: &ContainerCreateBody| -> Result<ControlFlow<()>, DriverError> {
         match docker.start_container(id, None).await {
             Err(Error::DockerResponseServerError { status_code: 409, message: _ }) => return Ok(ControlFlow::Continue(())),

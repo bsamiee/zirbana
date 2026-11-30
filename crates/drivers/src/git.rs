@@ -303,12 +303,13 @@ pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Res
         }
         Ok((submodules, refused, remotes))
     }
+    #[expect(clippy::expect_used, reason = "A path the system names holds no NUL")]
     async fn reached(remote: &BStr) -> Result<bool, DriverError> {
         const ASKED: Duration = Duration::from_secs(30);
         let asking = tempfile::tempdir()?;
         let asked = asking.path().join("asked");
         let mut helper = OsString::from("credential.helper=!f() { : > ");
-        helper.push(zirbana_ssh::spoken([asked.as_os_str()]));
+        helper.push(OsStr::from_bytes(&shlex::bytes::try_quote(asked.as_os_str().as_encoded_bytes()).expect("a temporary path holds no NUL")));
         helper.push("; echo quit=1; }; f");
         let mut command = Command::new("git");
         command.args(["-c", "credential.helper=", "-c"]).arg(helper).arg("ls-remote").arg(OsStr::from_bytes(remote)).arg("HEAD").current_dir(asking.path());
@@ -316,7 +317,7 @@ pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Res
         let answered = time::timeout(ASKED, ran(&mut command)).await;
         let (line, output) = match answered {
             Ok(finished) => finished?,
-            Err(Elapsed { .. }) => return Err(DriverError::Stalled { call: Call::Command { command: zirbana_ssh::spelled(command.as_std()) }, within: ASKED }),
+            Err(Elapsed { .. }) => return Err(DriverError::Stalled { call: Call::Command { command: format!("{:?}", command.as_std()) }, within: ASKED }),
         };
         match (output.status.success(), fs_err::tokio::try_exists(&asked).await?) {
             (true, _) => Ok(true),
@@ -445,7 +446,7 @@ pub async fn served(snapshot: &Snapshot) -> Result<Served, DriverError> {
 }
 
 async fn ran(command: &mut Command) -> Result<(String, Output), DriverError> {
-    let line = zirbana_ssh::spelled(command.as_std());
+    let line = format!("{:?}", command.as_std());
     match command.stdin(Stdio::null()).kill_on_drop(true).output().await {
         Ok(output) => Ok((line, output)),
         Err(source) => Err(DriverError::Unrun { command: line, source }),

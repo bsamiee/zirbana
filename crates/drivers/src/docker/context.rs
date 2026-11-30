@@ -1,5 +1,4 @@
 use core::time::Duration;
-use std::ffi::OsStr;
 use std::fs::Permissions;
 use std::io;
 use std::os::unix::fs::PermissionsExt as _;
@@ -74,7 +73,7 @@ pub async fn evaluated(docker: &Docker, home: EngineHome<'_>, evaluation: Evalua
         if code == 0 {
             return Ok(printed);
         }
-        let line = zirbana_ssh::spoken(command.iter().map(OsStr::new)).display().to_string();
+        let line = format!("{command:?}");
         Err(DriverError::Exited { at: At::Container(image.to_owned()), command: line, status: code, said: String::from_utf8_lossy_owned(said) })
     };
     let within = Duration::from(HELPER_WITHIN);
