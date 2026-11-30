@@ -3,6 +3,10 @@
   "version": "0.0.0",
   "description": "Declaring, test fixtures, CLI, engine",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/bsamiee/zirbana.git"
+  },
   "type": "module",
   "engines": {
     "node": ">=26"

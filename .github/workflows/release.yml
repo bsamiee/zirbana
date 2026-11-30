@@ -1,0 +1,224 @@
+name: Release
+
+on:
+    push:
+        tags: ["v*"]
+
+run-name: ${{ format('Release {0}', github.ref_name) }}
+
+concurrency:
+    group: ${{ github.workflow }}
+    queue: max
+
+cache-mode: none
+
+permissions: {}
+
+defaults:
+    run:
+        shell: bash
+
+jobs:
+    version:
+        name: Version
+        runs-on: ubuntu-slim
+        timeout-minutes: 5
+        permissions:
+            contents: read
+            actions: read # reads the gate's runs of the tagged commit
+        outputs:
+            version: ${{ steps.version.outputs.version }}
+            tag: ${{ steps.version.outputs.tag }}
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+                  sparse-checkout: Cargo.toml
+                  sparse-checkout-cone-mode: false
+            - id: version
+              run: |-
+                  version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+                  [[ "${GITHUB_REF_NAME}" == "v${version}" ]]
+                  [[ "$(gh api "repos/${GITHUB_REPOSITORY}/compare/${DEFAULT_BRANCH}...${GITHUB_SHA}" --jq .status)" =~ ^(identical|behind)$ ]]
+                  [[ "$(gh run list --repo "${GITHUB_REPOSITORY}" --workflow gate.yml --commit "${GITHUB_SHA}" --status success --json databaseId --jq length)" -gt 0 ]]
+                  printf 'version=%s\ntag=%s\n' "${version}" "$([[ "${version}" == *-* ]] && echo next || echo latest)" >> "${GITHUB_OUTPUT}"
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+
+    engine:
+        name: Engine ${{ matrix.name }}
+        needs: version
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                    - name: macOS arm64
+                      runner: macos-26
+                      target: aarch64-apple-darwin
+                      os: darwin
+                      cpu: arm64
+                      rid: osx-arm64
+                      wheel: ""
+                    - name: Linux x64
+                      runner: ubuntu-26.04
+                      target: x86_64-unknown-linux-musl
+                      os: linux
+                      cpu: x64
+                      rid: linux-x64
+                      wheel: --zig --compatibility manylinux2014 musllinux_1_2 # Static musl engine, one wheel for both libc families, zig as the C compiler `aws-lc-sys` needs
+                    - name: Linux arm64
+                      runner: ubuntu-26.04-arm
+                      target: aarch64-unknown-linux-musl
+                      os: linux
+                      cpu: arm64
+                      rid: linux-arm64
+                      wheel: --zig --compatibility manylinux2014 musllinux_1_2
+        runs-on: ${{ matrix.runner }}
+        timeout-minutes: 90
+        permissions:
+            contents: read
+        env:
+            VERSION: ${{ needs.version.outputs.version }}
+            TARGET: ${{ matrix.target }}
+            OS: ${{ matrix.os }}
+            CPU: ${{ matrix.cpu }}
+            RID: ${{ matrix.rid }}
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+            - run: rustup toolchain install
+            - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
+              with:
+                  install_args: zig uv python hk
+                  cache: false
+            - run: mise run python:build
+              env:
+                  MATURIN_PEP517_ARGS: --profile dist --target ${{ matrix.target }} ${{ matrix.wheel }}
+            - run: |-
+                  engine="target/${TARGET}/dist/zirbana"
+                  [[ "$("${engine}" --version)" == "zirbana ${VERSION}" ]]
+                  package="platform/npm/cli-${OS}-${CPU}"
+                  mkdir -p "${package}" "platform/nuget/runtimes/${RID}/native" platform/wheel platform/release
+                  cp "${engine}" "${package}/zirbana"
+                  cp "${engine}" "platform/nuget/runtimes/${RID}/native/zirbana"
+                  cp "${engine}" "platform/release/zirbana-${OS}-${CPU}"
+                  cp dist/*.whl platform/wheel/
+                  jq --arg version "${VERSION}" --arg os "${OS}" --arg cpu "${CPU}" \
+                      '{name: "@\(.name)/cli-\($os)-\($cpu)", version: $version, description: "The \(.name) engine for \($os) on \($cpu)", license, repository, os: [$os], cpu: [$cpu], files: ["zirbana"]}' \
+                      packages/javascript/zirbana/package.json > "${package}/package.json"
+            - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+              with:
+                  name: platform-${{ matrix.rid }}
+                  path: platform
+                  if-no-files-found: error
+                  overwrite: true
+
+    npm:
+        name: npm
+        needs: [version, engine]
+        runs-on: ubuntu-26.04
+        timeout-minutes: 20
+        permissions:
+            contents: read
+            id-token: write # trusted publishing
+        env:
+            VERSION: ${{ needs.version.outputs.version }}
+            TAG: ${{ needs.version.outputs.tag }}
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+            - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
+              with:
+                  install_args: node pnpm hk
+                  cache: false
+                  github_token: ""
+            - &platforms
+              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+              with:
+                  pattern: platform-*
+                  merge-multiple: true
+                  path: platform
+            - run: |-
+                  find platform -type f -name zirbana -exec chmod +x {} +
+                  for package in platform/npm/*/; do npm publish "${package}" --access public --tag "${TAG}"; done
+                  pnpm install --frozen-lockfile
+                  pnpm exec tsc --build packages/javascript/zirbana
+                  manifest=packages/javascript/zirbana/package.json
+                  jq --argjson platforms "$(jq --slurp 'map({(.name): .version}) | add' platform/npm/*/package.json)" '.optionalDependencies = $platforms' "${manifest}" > "${RUNNER_TEMP}/package.json"
+                  mv "${RUNNER_TEMP}/package.json" "${manifest}"
+                  npm publish packages/javascript/zirbana --access public --tag "${TAG}"
+
+    pypi:
+        name: PyPI
+        needs: [version, engine]
+        runs-on: ubuntu-slim
+        timeout-minutes: 10
+        permissions:
+            contents: read
+            id-token: write # trusted publishing
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+                  sparse-checkout: .config/mise.toml
+                  sparse-checkout-cone-mode: false
+            - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
+              with:
+                  install_args: uv hk
+                  cache: false
+                  github_token: ""
+            - *platforms
+            - run: uv publish --trusted-publishing always platform/wheel/*.whl
+
+    nuget:
+        name: NuGet
+        needs: [version, engine]
+        runs-on: ubuntu-26.04
+        timeout-minutes: 15
+        permissions:
+            contents: read
+            id-token: write # trusted publishing
+        env:
+            VERSION: ${{ needs.version.outputs.version }}
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+            - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
+              with:
+                  install_args: dotnet hk
+                  cache: false
+                  github_token: ""
+            - *platforms
+            - run: |-
+                  find platform -type f -name zirbana -exec chmod +x {} +
+                  cp -R platform/nuget/runtimes packages/dotnet/Zirbana/
+                  dotnet pack packages/dotnet/Zirbana --configuration Release "-p:Version=${VERSION}" --output feed
+            - id: login
+              uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
+              with:
+                  user: ${{ vars.NUGET_USER }}
+            - run: dotnet nuget push feed/*.nupkg --api-key "${NUGET_API_KEY}" --source https://api.nuget.org/v3/index.json
+              env:
+                  NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
+
+    engines:
+        name: Engine release
+        needs: [version, engine]
+        runs-on: ubuntu-slim
+        timeout-minutes: 10
+        permissions:
+            contents: write # creates the engine release Rust's `zirbana` fetches
+        env:
+            PRERELEASE: ${{ needs.version.outputs.tag == 'next' }}
+            GH_TOKEN: ${{ github.token }}
+        steps:
+            - *platforms
+            - run: |-
+                  cd platform/release
+                  sha256sum zirbana-* > SHA256SUMS
+                  gh release create "${GITHUB_REF_NAME}" ./* --repo "${GITHUB_REPOSITORY}" --verify-tag --draft --title "${GITHUB_REF_NAME}" --generate-notes "--prerelease=${PRERELEASE}"
+                  gh release edit "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --draft=false

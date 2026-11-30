@@ -1,0 +1,76 @@
+name: Gate
+
+on:
+    pull_request: {}
+    push:
+        branches: [main]
+
+concurrency:
+    group: ${{ format('{0}-{1}', github.workflow, case(github.event_name == 'pull_request' && github.run_attempt == 1, github.event.pull_request.number, github.event_name == 'pull_request', github.sha, github.run_id)) }}
+    cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions: {}
+
+defaults:
+    run:
+        shell: bash
+
+jobs:
+    check:
+        name: ${{ matrix.name }}
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                    - name: macOS arm64 # launchd cases and the Mac engine
+                      runner: macos-26
+                    - name: Linux x64 # systemd cases, and the musl check of both Linux engines
+                      runner: ubuntu-26.04
+        runs-on: ${{ matrix.runner }}
+        timeout-minutes: 120
+        permissions:
+            contents: read
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+            - if: ${{ runner.os == 'Linux' }}
+              background: true
+              run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL # SDKs mise installs or the gate never reads
+            - run: |-
+                  rustup toolchain install
+                  rustup toolchain install stable --profile minimal --component clippy
+            - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
+              with:
+                  cache_save: ${{ github.event_name == 'push' }}
+            - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+              with:
+                  save-if: ${{ github.event_name == 'push' }}
+            - id: packages
+              uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+              with:
+                  path: &packages |-
+                      ~/.cache/uv
+                      ~/.local/share/pnpm/store
+                      ~/Library/pnpm/store
+                  key: packages-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'uv.lock') }}
+                  restore-keys: packages-${{ runner.os }}-${{ runner.arch }}-
+            - wait-all: true
+            - run: mise run gate
+            - if: ${{ github.event_name == 'push' && steps.packages.outputs.cache-hit != 'true' }}
+              uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+              with:
+                  path: *packages
+                  key: ${{ steps.packages.outputs.cache-primary-key }}
+
+    gate:
+        name: Gate
+        needs: check
+        if: ${{ !cancelled() }}
+        runs-on: ubuntu-slim
+        timeout-minutes: 5
+        permissions: {}
+        steps:
+            - run: jq --exit-status 'all(.[]; .result == "success")' <<< "${NEEDS}"
+              env:
+                  NEEDS: ${{ toJSON(needs) }}

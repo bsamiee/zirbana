@@ -1,0 +1,230 @@
+name: Member image
+
+on:
+    push:
+        branches: [main]
+        paths:
+            - crates/catalog/src/postgres.Dockerfile
+            - crates/catalog/src/postgres.rs
+    workflow_dispatch: {}
+
+concurrency:
+    group: ${{ github.workflow }}
+    queue: max
+
+cache-mode: none
+
+permissions: {}
+
+defaults:
+    run:
+        shell: bash
+
+jobs:
+    pin:
+        name: Pin
+        runs-on: ubuntu-slim
+        timeout-minutes: 5
+        permissions:
+            contents: read
+        outputs:
+            base: ${{ steps.pin.outputs.base }}
+            toolchain: ${{ steps.pin.outputs.toolchain }}
+            epoch: ${{ steps.pin.outputs.epoch }}
+            names: ${{ steps.pin.outputs.names }}
+            references: ${{ steps.pin.outputs.references }}
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+                  sparse-checkout: crates/catalog/src/postgres.rs
+                  sparse-checkout-cone-mode: false
+            - id: pin
+              run: |-
+                  base=$(grep -oP '^\s+base: "\K[^"]+' "${SOURCE}")
+                  toolchain=$(grep -oP '^\s+toolchain: "\K[^"]+' "${SOURCE}")
+                  epoch=$(grep -oP '^\s+epoch: \K[0-9_]+' "${SOURCE}")
+                  references=$(grep -oP '^\s+repositories: .*' "${SOURCE}" | grep -oP '"[^"]+"' | tr -d '"' | paste -sd, -)
+                  names=$(tr , '\n' <<< "${references}" | sed 's/:[^:/]*$//' | paste -sd, -)
+                  printf 'base=%s\ntoolchain=%s\nepoch=%s\nreferences=%s\nnames=%s\n' "${base}" "${toolchain}" "${epoch//_/}" "${references}" "${names}" >> "${GITHUB_OUTPUT}"
+              env:
+                  SOURCE: crates/catalog/src/postgres.rs
+
+    build:
+        name: Build ${{ matrix.arch }}
+        needs: pin
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                    - arch: amd64
+                      runner: ubuntu-26.04
+                    - arch: arm64
+                      runner: ubuntu-26.04-arm
+        runs-on: ${{ matrix.runner }}
+        timeout-minutes: 60
+        permissions:
+            contents: read
+            packages: write # pushes to GHCR
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+                  sparse-checkout: crates/catalog/src
+            - &store
+              run: |- # The containerd image store the engine's own solve builds into, which writes OCI manifests and attestations
+                  config=$(sudo cat /etc/docker/daemon.json 2>/dev/null || printf '{}')
+                  jq '.features["containerd-snapshotter"] = true' <<< "${config}" | sudo tee /etc/docker/daemon.json > /dev/null
+                  sudo systemctl restart docker
+                  docker info --format '{{json .DriverStatus}}' | jq --exit-status 'any(.[]; . == ["driver-type", "io.containerd.snapshotter.v1"])'
+            - &ghcr
+              uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+              with:
+                  registry: ghcr.io
+                  username: ${{ github.actor }}
+                  password: ${{ github.token }}
+            - &hub
+              uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+              with:
+                  registry: docker.io
+                  username: ${{ secrets.DOCKERHUB_USERNAME }}
+                  password: ${{ secrets.DOCKERHUB_TOKEN }}
+            - id: build
+              uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+              with:
+                  context: crates/catalog/src
+                  file: crates/catalog/src/postgres.Dockerfile
+                  platforms: linux/${{ matrix.arch }}
+                  build-args: |-
+                      BASE=${{ needs.pin.outputs.base }}
+                      TOOLCHAIN=${{ needs.pin.outputs.toolchain }}
+                      SOURCE_DATE_EPOCH=${{ needs.pin.outputs.epoch }}
+                  no-cache: true
+                  provenance: mode=max
+                  sbom: true
+                  outputs: type=image,"name=${{ needs.pin.outputs.names }}",push-by-digest=true,name-canonical=true,push=true,rewrite-timestamp=true,oci-mediatypes=true
+            - run: mkdir -p digests && touch "digests/${DIGEST#sha256:}"
+              env:
+                  DIGEST: ${{ steps.build.outputs.digest }}
+            - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+              with:
+                  name: digest-${{ matrix.arch }}
+                  path: digests
+                  if-no-files-found: error
+                  overwrite: true
+
+    index:
+        name: Index
+        needs: [pin, build]
+        runs-on: ubuntu-26.04
+        timeout-minutes: 15
+        permissions:
+            packages: write # pushes to GHCR
+        env:
+            NAMES: ${{ needs.pin.outputs.names }}
+            REFERENCES: ${{ needs.pin.outputs.references }}
+        steps:
+            - *ghcr
+            - *hub
+            - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+              with:
+                  pattern: digest-*
+                  merge-multiple: true
+                  path: digests
+            - run: |-
+                  IFS=, read -ra names <<< "${NAMES}"
+                  IFS=, read -ra references <<< "${REFERENCES}"
+                  tags=() sources=()
+                  for reference in "${references[@]}"; do tags+=(--tag "${reference}"); done
+                  for digest in digests/*; do sources+=("${names[0]}@sha256:${digest#digests/}"); done
+                  docker buildx imagetools create --annotation "index:org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" "${tags[@]}" "${sources[@]}"
+                  for reference in "${references[@]}"; do docker buildx imagetools inspect "${reference}" --format '{{.Manifest.Digest}}'; done | sort -u | tee "${RUNNER_TEMP}/index"
+                  [[ "$(wc -l < "${RUNNER_TEMP}/index")" -eq 1 ]]
+
+    bump:
+        name: Bump
+        needs: index
+        runs-on: ubuntu-26.04
+        timeout-minutes: 30
+        permissions:
+            contents: read
+        outputs:
+            changed: ${{ steps.bump.outputs.changed }}
+        steps:
+            - &checkout
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+            - &toolchain
+              run: rustup toolchain install
+            - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
+              with:
+                  install_args: regctl hk
+                  cache: false
+            - id: bump
+              run: |-
+                  cargo xtask bump
+                  git diff --binary > pins.patch
+                  printf 'changed=%s\n' "$([[ -s pins.patch ]] && echo true || echo false)" >> "${GITHUB_OUTPUT}"
+            - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+              with:
+                  name: pins
+                  path: pins.patch
+                  if-no-files-found: error
+                  overwrite: true
+
+    verify:
+        name: Verify ${{ matrix.arch }}
+        needs: bump
+        if: ${{ needs.bump.outputs.changed == 'true' }}
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                    - arch: amd64
+                      runner: ubuntu-26.04
+                    - arch: arm64
+                      runner: ubuntu-26.04-arm
+        runs-on: ${{ matrix.runner }}
+        timeout-minutes: 90
+        permissions:
+            contents: read
+        steps:
+            - *checkout
+            - &pins
+              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+              with:
+                  name: pins
+            - run: git apply pins.patch && rm pins.patch
+            - *store
+            - *toolchain
+            - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
+              with:
+                  install_args: cargo-nextest hk
+                  cache: false
+            - run: cargo nextest run -P live -E "binary_id(zirbana-live-tests::member_image_reaches_one_digest) & test(/^two_builds_from_nothing_reach_the_pins_digests_of_their_platform::case_[0-9]+_${ARCH}$/)"
+              env:
+                  ARCH: ${{ matrix.arch }}
+
+    propose:
+        name: Propose
+        needs: verify
+        runs-on: ubuntu-slim
+        timeout-minutes: 5
+        permissions:
+            contents: write # pushes the branch of the pins
+            pull-requests: write # opens its pull request
+        env:
+            BRANCH: member-image/${{ github.run_id }}
+            GH_TOKEN: ${{ github.token }}
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+            - *pins
+            - run: |-
+                  git apply pins.patch && rm pins.patch
+                  git config user.name 'github-actions[bot]'
+                  git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+                  git switch --create "${BRANCH}"
+                  git commit --all --message 'chore: pin the member image to the digests both registries answer'
+                  git push origin "${BRANCH}"
+                  gh pr create --base "${GITHUB_REF_NAME}" --head "${BRANCH}" --fill

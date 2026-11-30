@@ -254,10 +254,8 @@ fn packed(case: Platform) -> io::Result<Trial> {
     let [wheel] = <[_; 1]>::try_from(wheels).map_err(|wheels| io::Error::other(format!("maturin wrote {} files, where one wheel belongs", wheels.len())))?;
     let wheel = (wheel.file_name().to_str().map(str::to_owned).ok_or(io::ErrorKind::InvalidFilename)?, wheel.metadata()?.len(), Some(PYPI_LIMIT));
 
-    let project = root.join("nuget/Zirbana");
-    [("Zirbana.csproj", "nuget/Zirbana.csproj"), ("Engine.cs", "nuget/Engine.cs"), ("build/Zirbana.props", "nuget/Zirbana.props")]
-        .into_iter()
-        .try_for_each(|(file, source)| written(&project.join(file), &material(source)?))?;
+    let (project, dotnet) = (root.join("nuget/Zirbana"), Path::new(WORKSPACE).join("packages/dotnet/Zirbana"));
+    ["Zirbana.csproj", "Engine.cs", "build/Zirbana.props"].into_iter().try_for_each(|file| written(&project.join(file), &fs_err::read_to_string(dotnet.join(file))?))?;
     PLATFORMS.into_iter().map(facts).try_for_each(|platform| {
         let native = project.join("runtimes").join(platform.rid).join("native");
         fs_err::create_dir_all(&native).and_then(|()| fs_err::copy(engine(platform), native.join("zirbana")).map(drop))

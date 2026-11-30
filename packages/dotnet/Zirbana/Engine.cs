@@ -3,6 +3,8 @@ using System.Runtime.InteropServices;
 
 namespace Zirbana;
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 public static class Engine
 {
     public static string Path { get; } = Found($"{(OperatingSystem.IsMacOS() ? "osx" : "linux")}-{RuntimeInformation.OSArchitecture.ToString().ToLowerInvariant()}");
