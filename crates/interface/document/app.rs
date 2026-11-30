@@ -17,9 +17,10 @@ use serde_with::{DeserializeAs, MapPreventDuplicates, serde_as};
 
 use crate::decode::{duplicates, unhonored};
 use crate::local::referenced;
+use crate::postgres::{Postgres, Structure};
 use crate::{
-    Base, By, Category, ClientType, Command, Crate, Dotnet, ExternallyTagged, Field, Files, Folder, Id, Identity, Key, Kind, Member, Name, Named, Objects, Owner, Package, Postgres, ProcessReference,
-    Property, Queue, Ready, Receive, Refusal, Request, Role, Rule, SOURCE, SOURCE_DATE_EPOCH, Size, Stop, Structure, Subject, Tagged, Text, VariableName, grouped, interface, literal, repeated,
+    Base, By, Category, ClientType, Command, Crate, Dotnet, ExternallyTagged, Field, Files, Folder, Id, Identity, Key, Kind, Member, Name, Named, Objects, Owner, Package, ProcessReference, Property,
+    Queue, Ready, Receive, Refusal, Request, Role, Rule, SOURCE, SOURCE_DATE_EPOCH, Size, Stop, Subject, Tagged, Text, VariableName, grouped, interface, literal, repeated,
 };
 
 // --- [TYPES] ---------------------------------------------------------------------------

@@ -12,9 +12,7 @@ use rand::distr::{Alphanumeric, SampleString as _};
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use secrecy::SecretString;
-use serde::Deserialize;
-use serde_with::serde_as;
-use zirbana_document::{Category, ExternallyTagged, Generated, Label, Name, Property, Request, ServiceMode, form, instance, interface, ports};
+use zirbana_document::{Category, FixtureInstance, FixtureParams, Generated, Label, Name, Property, Request, ServiceMode, form, instance, interface, ports};
 use zirbana_drivers::docker::{Docker, changed, daemon, inspected};
 use zirbana_drivers::share::postgres::{Fixture, Template, fixed, numbered, read, templated};
 use zirbana_drivers::share::{Procedure, carried, planned};
@@ -30,27 +28,7 @@ use zirbana_store::{Holds, Part, Record, StoreError, drawn, ported, shared};
 use crate::commands::up::redrawn;
 use crate::error::EngineError;
 
-// --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Instance {
-    #[default]
-    Shared,
-    Own,
-}
-
 // --- [MODELS] --------------------------------------------------------------------------
-
-#[serde_as]
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Asked {
-    #[serde_as(as = "ExternallyTagged<Request>")]
-    request: Request,
-    #[serde(default)]
-    instance: Instance,
-}
 
 #[derive(Debug)]
 pub(super) struct Held {
@@ -74,7 +52,7 @@ pub(super) async fn started(
     label: &Label,
     handle: u64,
     root: &OnceCell<PathBuf>,
-    asked: &Asked,
+    asked: &FixtureParams,
     bound: NonZero<usize>,
 ) -> Result<(Held, Vec<(Property, SecretString)>), EngineError> {
     let unfixed = |category| Err(EngineError::Unfixed { category });
@@ -112,8 +90,9 @@ pub(super) async fn started(
     let files = OptionFuture::from(folder.as_deref().map(read)).await.transpose()?;
     let named = template(&serde_jcs::to_vec(&asked.request)?, files.as_ref());
     let (project, lock) = match asked.instance {
-        Instance::Shared => (Project::Fixture { label: label.clone(), own: None }, Some(locked(kept(Home::User(home), Own::FixtureLock { instance: instance.as_ref() }), fs_err::File::lock).await?)),
-        Instance::Own => (Project::Fixture { label: label.clone(), own: Some((process::id(), handle)) }, None),
+        FixtureInstance::Shared =>
+            (Project::Fixture { label: label.clone(), own: None }, Some(locked(kept(Home::User(home), Own::FixtureLock { instance: instance.as_ref() }), fs_err::File::lock).await?)),
+        FixtureInstance::Own => (Project::Fixture { label: label.clone(), own: Some((process::id(), handle)) }, None),
     };
     let wanted = [Part { instance: instance.clone(), volume: None, secrets: machined.secrets() }];
     let fresh = drawn(&Record::default(), &wanted, &BTreeSet::new(), UnwrapErr(SysRng)).map_err(StoreError::Lost)?;
@@ -178,8 +157,8 @@ pub(super) async fn started(
     fixed(&instance, &server, Fixture::Copy { database: &copy, template: &named, password: &password }).await?;
     let values = outputs(Connection::Database { spelling: &copy, password: &password }, &instance, member, &server.ports)?;
     let own = match asked.instance {
-        Instance::Shared => None,
-        Instance::Own => Some((project, called)),
+        FixtureInstance::Shared => None,
+        FixtureInstance::Own => Some((project, called)),
     };
     Ok((Held { copy, instance, server, own }, values))
 }

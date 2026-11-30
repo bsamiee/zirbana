@@ -21,7 +21,6 @@ use secrecy::ExposeSecret as _;
 use serde::{Deserialize, Serialize};
 use serde_json::error::Category;
 use serde_json::value::RawValue;
-use serde_with::{DisplayFromStr, serde_as};
 use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessesToUpdate, System};
 use tokio::net::unix::pipe;
 use tokio::net::{UnixListener, UnixStream};
@@ -31,7 +30,7 @@ use tokio::sync::oneshot::error::RecvError;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{self, Instant};
 use tokio_util::codec::{Framed, FramedRead, LinesCodec, LinesCodecError};
-use zirbana_document::{Label, Property, read};
+use zirbana_document::{AttachMethod, FixtureParams, FixtureResult, HoldParams, Label, ReleaseParams, ServeMethod, read};
 use zirbana_drivers::docker::sweep::removed;
 use zirbana_drivers::docker::{Docker, local};
 use zirbana_drivers::{DriverError, locked, tried};
@@ -41,22 +40,6 @@ use zirbana_planner::session::{Counts, label};
 
 use crate::error::{EngineError, Exchange, Fact, Operation, Printed, Program};
 use crate::host::{Home, SYSTEM, printed, processors, runtime, unread};
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, derive_more::Display, derive_more::FromStr)]
-#[display(rename_all = "lowercase")]
-#[from_str(rename_all = "lowercase")]
-enum ServeMethod {
-    Hold,
-}
-
-#[derive(Debug, Clone, Copy, derive_more::FromStr)]
-#[from_str(rename_all = "lowercase")]
-enum AttachMethod {
-    Fixture,
-    Release,
-}
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -87,26 +70,6 @@ pub(crate) struct Served {
     #[arg(help = "How long the process runs holding no label and running no removal before it exits", long_help = None)]
     #[arg(long, hide = true, default_value = "1m", value_parser = waited)]
     idle: Duration,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Hold<L> {
-    label: L,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Release {
-    handle: u64,
-}
-
-#[serde_as]
-#[derive(Debug, Clone, Serialize)]
-struct Fixed {
-    handle: u64,
-    #[serde_as(as = "BTreeMap<DisplayFromStr, _>")]
-    values: BTreeMap<Property, String>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -187,7 +150,7 @@ async fn served(listener: UnixListener, docker: &Docker, home: &Path, socket: &P
             Err(refused) => return (Id::Null, Err(refused)),
         };
         let label = match request.method_name().parse::<ServeMethod>() {
-            Ok(ServeMethod::Hold) => decoded::<Hold<Label>>(request.params.as_deref()).map(|Hold { label }| label),
+            Ok(ServeMethod::Hold) => decoded::<HoldParams>(request.params.as_deref()).map(|HoldParams { label }| label),
             Err(FromStrError { .. }) => Err(ErrorCode::MethodNotFound.into()),
         };
         (request.id().into_owned(), label)
@@ -315,7 +278,7 @@ pub(crate) async fn held(home: &Path, label: &Label) -> Result<(Framed<UnixStrea
         (connection, exclusive)
     };
     let mut framed = Framed::new(connection, codec());
-    let params = serde_json::value::to_raw_value(&Hold { label })?;
+    let params = serde_json::value::to_raw_value(&HoldParams { label: label.clone() })?;
     framed.send(serde_json::to_string(&Request::borrowed(&ServeMethod::Hold.to_string(), Some(&params), Id::Number(0)))?).await?;
     let answer = framed.next().await.transpose()?.ok_or(EngineError::Closed { exchange: Exchange::Hold })?;
     match parsed::<Label>(&answer, Exchange::Hold)? {
@@ -347,16 +310,16 @@ pub(crate) fn attach(home: &Path) -> Result<(), EngineError> {
         let mut lines = Framed::new(tokio::io::join(tokio::io::stdin(), tokio::io::stdout()), codec());
         relayed(lines.send(hold).await)?;
         let (fixtures, next, root) = (RefCell::new(BTreeMap::new()), Cell::new(1), OnceCell::new());
-        let fixed = async |params: Option<&RawValue>| -> Result<Fixed, ErrorObjectOwned> {
-            let asked = decoded::<fixture::Asked>(params)?;
+        let fixed = async |params: Option<&RawValue>| -> Result<FixtureResult, ErrorObjectOwned> {
+            let asked = decoded::<FixtureParams>(params)?;
             let handle = next.replace(next.get() + 1);
             let (taken, values) = Box::pin(fixture::started(&docker, home, &mine, handle, &root, &asked, bound)).await.map_err(|error| internal(&error))?;
             fixtures.borrow_mut().insert(handle, taken);
             let values = values.iter().map(|(property, value)| (*property, value.expose_secret().to_owned())).collect();
-            Ok(Fixed { handle, values })
+            Ok(FixtureResult { handle, values })
         };
         let released = async |params: Option<&RawValue>| -> Result<(), ErrorObjectOwned> {
-            let Release { handle } = decoded(params)?;
+            let ReleaseParams { handle } = decoded(params)?;
             let kept = fixtures.borrow_mut().remove(&handle).ok_or_else(|| ErrorObject::owned(ErrorCode::InvalidParams.code(), ErrorCode::InvalidParams.message(), Some("handle")))?;
             Box::pin(fixture::released(&docker, kept)).await.map_err(|error| internal(&error))
         };

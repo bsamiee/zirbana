@@ -50,7 +50,6 @@ pub use identity::{Id, Kind, LOCAL, Owner, ProcessReference, Thing, ZoneId, rese
 pub use keep::{Attempts, Command, Http, HttpPath, Keep, Lifetime, LifetimeDiscriminants, Port, Probe, Ready, Renew, Restart, Signal, Start, Stop};
 pub use local::{Absolute, Bare, Binary, CommandLine, Container, Daemon, Docker, DockerStart, Limits, Local, Logs, Program, UserName, WorkingDirectory};
 pub use measure::{Days, Duration, Size};
-pub use members::postgres::{EngineRole, Extension, Postgres, Structure, engine_role};
 pub use members::{
     ClientType, Digests, ImageBuild, Interface, MachineForm, Member, MemberOverride, Pin, Property, Routing, Service, ServiceMode, Upload, digest, form, instance, interface, major, pin, ports,
     postgres, rustfs, seaweedfs, secret, traefik, valkey, zitadel,
@@ -61,7 +60,7 @@ pub use registry::{DOCKER_AUTH_CONFIG, HUB_KEY, Registry};
 pub use request::{BucketOption, Identity, Named, Objects, Queue, Receive, Redirect, Request, Stream, holds, shared};
 pub use role::{Fill, Role, builder};
 pub use secret::{Generated, Secret};
-pub use session::{FIXTURE, Label};
+pub use session::{AttachMethod, FIXTURE, FixtureInstance, FixtureParams, FixtureResult, HoldParams, Label, ReleaseParams, ServeMethod};
 pub use slots::{Bucket, Capacity, Network, Zone};
 pub use tagged::{ExternallyTagged, Strict, Tagged, Text, read};
 pub use vendors::{backblaze, cloudflare, credential, digitalocean, doppler, serves, tailscale};

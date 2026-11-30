@@ -14,7 +14,8 @@ use nonempty_collections::{IntoNonEmptyIterator as _, NonEmptyIterator as _};
 use secrecy::{ExposeSecret as _, SecretString};
 use strum::VariantArray as _;
 use tokio::time::{self, Instant};
-use zirbana_document::{Category, Extension, Generated, Member, Name, Probe, Ready, Service, ServiceMode, form};
+use zirbana_document::postgres::Extension;
+use zirbana_document::{Category, Generated, Member, Name, Probe, Ready, Service, ServiceMode, form};
 use zirbana_drivers::docker::{changed, daemon, reached};
 use zirbana_planner::docker::{Change, Wanted, image};
 

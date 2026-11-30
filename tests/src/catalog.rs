@@ -4,7 +4,8 @@ use std::path::PathBuf;
 
 use nonempty_collections::{NEVec, nev};
 use rstest::rstest;
-use zirbana_document::{By, Category, Duration, Extension, Field, Folder, Id, Key, Member, Name, Os, Owner, Refusal, Structure, Subject};
+use zirbana_document::postgres::{Extension, Structure};
+use zirbana_document::{By, Category, Duration, Field, Folder, Id, Key, Member, Name, Os, Owner, Refusal, Subject};
 use zirbana_resolver::{Home, Instance, Resources, Share, ShareKind, Work, resolved};
 
 use crate::document::{assert_refused_at, checked, decode};

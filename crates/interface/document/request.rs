@@ -11,7 +11,8 @@ use strum::VariantArray as _;
 use url::{Host, Url};
 
 use crate::decode::{described, unhonored};
-use crate::{By, Category, Days, Duration, ExternallyTagged, Field, Form, HttpPath, Key, Name, Owner, Postgres, Refusal, Role, Rule, Subject, Tagged};
+use crate::postgres::Postgres;
+use crate::{By, Category, Days, Duration, ExternallyTagged, Field, Form, HttpPath, Key, Name, Owner, Refusal, Role, Rule, Subject, Tagged};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

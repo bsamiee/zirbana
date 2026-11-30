@@ -202,7 +202,7 @@ fn read(built: &Built) -> Result<Vec<(Range<usize>, String)>, NEVec<Unbumped>> {
 }
 
 pub(crate) fn bumped(root: &Path) -> Result<(), XtaskError> {
-    let walked = WalkBuilder::new(root.join("crates")).standard_filters(false).build();
+    let walked = WalkBuilder::new(root.join("crates")).standard_filters(false).filter_entry(|entry| entry.file_name() != "tests").build();
     let sources = walked.filter_map(|entry| match entry {
         Ok(entry) if entry.path().extension().is_some_and(|extension| extension == "rs") => Some(Ok(entry.into_path())),
         Ok(_) => None,
