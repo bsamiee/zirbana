@@ -103,8 +103,6 @@ pub const LIMITS: &str = "/etc/pgbouncer/limits.ini";
 
 pub const POOLER: &str = "pgbouncer";
 
-pub(crate) const SECRETS: &[Generated] = &[Generated::Password];
-
 pub(crate) const VOLUME: &str = "/var/lib/postgresql";
 
 pub(crate) const PORTS: [NonZero<u16>; 2] = [NonZero::new(5432).unwrap(), NonZero::new(6432).unwrap()];
