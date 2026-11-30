@@ -2,8 +2,8 @@
 
 [workspace]
 resolver = "3"
-members = ["crates/background-work/worker", "crates/cli", "crates/containers/docker", "crates/containers/image", "crates/drivers", "crates/executor", "crates/hosts/machine", "crates/hosts/ssh", "crates/hosts/supervisor", "crates/integrations/vendors", "crates/interface/codegen", "crates/interface/document", "crates/planner", "crates/reconciliation/plan", "crates/reconciliation/shares", "crates/reconciliation/state", "live-tests", "tests", "tests/background-work/worker", "xtask"]
-default-members = ["crates/background-work/worker", "crates/cli", "crates/containers/docker", "crates/containers/image", "crates/drivers", "crates/executor", "crates/hosts/machine", "crates/hosts/ssh", "crates/hosts/supervisor", "crates/integrations/vendors", "crates/interface/codegen", "crates/interface/document", "crates/planner", "crates/reconciliation/plan", "crates/reconciliation/shares", "crates/reconciliation/state", "tests", "tests/background-work/worker", "xtask"]
+members = ["crates/background-work/worker", "crates/cli", "crates/containers/docker", "crates/containers/image", "crates/hosts/machine", "crates/hosts/ssh", "crates/hosts/supervisor", "crates/integrations/vendors", "crates/interface/codegen", "crates/interface/document", "crates/planner", "crates/reconciliation/deployment", "crates/reconciliation/plan", "crates/reconciliation/shares", "crates/reconciliation/state", "live-tests", "tests", "tests/background-work/worker", "xtask"]
+default-members = ["crates/background-work/worker", "crates/cli", "crates/containers/docker", "crates/containers/image", "crates/hosts/machine", "crates/hosts/ssh", "crates/hosts/supervisor", "crates/integrations/vendors", "crates/interface/codegen", "crates/interface/document", "crates/planner", "crates/reconciliation/deployment", "crates/reconciliation/plan", "crates/reconciliation/shares", "crates/reconciliation/state", "tests", "tests/background-work/worker", "xtask"]
 
 [workspace.package]
 version = "0.0.0"
@@ -18,11 +18,10 @@ edition = "2024"
 
 zirbana-cli = { path = "crates/cli", artifact = "bin" }
 zirbana-codegen = { path = "crates/interface/codegen" }
+zirbana-deployment = { path = "crates/reconciliation/deployment" }
 zirbana-docker = { path = "crates/containers/docker" }
 zirbana-document = { path = "crates/interface/document" }
-zirbana-drivers = { path = "crates/drivers" }
 zirbana-image = { path = "crates/containers/image" }
-zirbana-executor = { path = "crates/executor" }
 zirbana-plan = { path = "crates/reconciliation/plan" }
 zirbana-planner = { path = "crates/planner" }
 zirbana-machine = { path = "crates/hosts/machine" }

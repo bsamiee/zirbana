@@ -4,12 +4,12 @@ use std::path::{Path, PathBuf};
 use cargo_metadata::{MetadataCommand, TargetKind};
 use zirbana_codegen::rust::MODULE;
 
-use crate::resources::{IGNORE_FILE, IGNORE_TEXT};
+use crate::app_file::{IGNORE_FILE, IGNORE_TEXT};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
 #[derive(Debug, derive_more::Display)]
-pub(crate) enum Holder {
+pub enum Holder {
     #[display("its library")]
     Library,
     #[display("its dependency `{_0}`")]
@@ -21,7 +21,7 @@ pub(crate) enum Holder {
 // --- [ERRORS] --------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum Unrooted {
+pub enum Unrooted {
     #[error("`cargo metadata` could not read `{}`", manifest.display())]
     Metadata { manifest: PathBuf, source: cargo_metadata::Error },
     #[error("`{}` declares no package of its own folder", manifest.display())]

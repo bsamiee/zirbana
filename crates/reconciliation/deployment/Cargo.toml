@@ -1,0 +1,55 @@
+[package]
+name = "zirbana-deployment"
+version.workspace = true
+edition.workspace = true
+description = "Each command's work over a decoded definition: plan assembly, the apply walk, bootstrap, app files, shares, up, exec, unlock, and housekeeping"
+publish = false
+
+[lib]
+path    = "lib.rs"
+test    = false # Every test reads the crate from `tests` as a consumer does, so the library's own harness would build no test
+doctest = false # No doc comment holds an example to run
+bench   = false # No benchmark exists, so no harness builds
+
+[dependencies]
+atomic-write-file.workspace = true
+bollard.workspace = true
+bytesize.workspace = true
+cargo_metadata.workspace = true
+derive_more = { workspace = true, features = ["display", "from_str"] }
+fs-err = { workspace = true, features = ["tokio"] }
+futures = { workspace = true, features = ["alloc"] }
+hex.workspace = true
+hmac-sha256.workspace = true
+itertools.workspace = true
+jiff = { workspace = true, features = ["std"] }
+jsonrpsee-types.workspace = true
+nonempty-collections.workspace = true
+oci-spec.workspace = true
+rand = { workspace = true, features = ["sys_rng"] }
+rustix = { workspace = true, features = ["pty", "termios"] }
+secrecy.workspace = true
+serde.workspace = true
+serde_jcs.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+serde_path_to_error.workspace = true
+shlex.workspace = true
+sysexits.workspace = true
+sysinfo.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
+tokio-util.workspace = true
+tracing.workspace = true
+zirbana-codegen.workspace = true
+zirbana-docker.workspace = true
+zirbana-document.workspace = true
+zirbana-image.workspace = true
+zirbana-plan.workspace = true
+zirbana-planner.workspace = true
+zirbana-shares.workspace = true
+zirbana-state.workspace = true
+zirbana-supervisor.workspace = true
+zirbana-vendors.workspace = true
+
+[lints]
+workspace = true

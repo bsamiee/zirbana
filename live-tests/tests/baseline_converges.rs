@@ -14,13 +14,13 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use zirbana_docker::{DockerError, Provision, RELEASE, dialed, file, prepared};
 use zirbana_document::{Host, Kind, Name, Os, Refusal, Scope, Size, Ssh, Subject, UserName};
-use zirbana_supervisor::{At, SupervisorError};
 use zirbana_machine::{Held, Installed, Login, MachineError, Step, baseline, converged, held, read};
 use zirbana_plan::{EngineHome, Own, Subfolder, kept};
 use zirbana_planner::PlannerError;
 use zirbana_ssh::{Connection, SshError, connected, succeeded};
 use zirbana_supervisor::{
-    Act, Change, Endpoint, Install, Status, changed, contents, digested, folder, found, housekeeping, installed, located, observed, placed, planned, prefixed, read_status, timed, timer,
+    Act, At, Change, Endpoint, Install, Status, SupervisorError, changed, contents, digested, folder, found, housekeeping, installed, located, observed, placed, planned, prefixed, read_status, timed,
+    timer,
 };
 
 use crate::support::{daemons, musl};

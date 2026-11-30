@@ -12,10 +12,11 @@ use serde::Deserialize;
 use serde_path_to_error::Segment;
 use tempfile::TempDir;
 use tokio::process::Command;
+use zirbana_deployment::{Printed, printed};
 use zirbana_document::{Document, DocumentError, Environment, LOCAL, Owner, ProcessReference, Refusal, Row, Subject, Thing, Zone, grouped, read};
 
-use crate::error::{EngineError, Found, Operation, Printed, Program};
-use crate::host::{Host, printed, ran};
+use crate::error::{CliError, Found, Operation};
+use crate::host::{Host, ran};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -65,7 +66,7 @@ pub(crate) struct Written {
 }
 
 impl Written {
-    pub(crate) fn refused(&self, document: &Document, environment: Option<&Environment>, refusals: NEVec<Refusal>) -> EngineError {
+    pub(crate) fn refused(&self, document: &Document, environment: Option<&Environment>, refusals: NEVec<Refusal>) -> CliError {
         fn records(document: &Document) -> Vec<(Subject, Vec<Step>)> {
             fn listed(path: Vec<Step>, ids: impl Iterator<Item = Subject>) -> impl Iterator<Item = (Subject, Vec<Step>)> {
                 ids.enumerate().map(move |(index, id)| (id, iter::chain(path.clone(), [Step::Index(index)]).collect()))
@@ -132,7 +133,7 @@ impl Written {
         let scope = held(within.unwrap_or(&stated)).first();
         let holder = holders.iter().find(|path| scope.is_some_and(|prefix| path.starts_with(prefix))).or_else(|| holders.first());
         let written = self.site(holder.map_or_default(|path| path.as_slice()));
-        EngineError::Refused { refusals, written }
+        CliError::Refused { refusals, written }
     }
 
     fn site(&self, refused: &[Step]) -> Option<(PathBuf, NonZero<u32>)> {
@@ -143,20 +144,20 @@ impl Written {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) async fn emitted(home: &Path) -> Result<(Written, Document), EngineError> {
+pub(crate) async fn emitted(home: &Path) -> Result<(Written, Document), CliError> {
     const RUN: &str = "zirbana-";
     let [typescript, python] = [Language::TypeScript, Language::Python].map(|language| fs_err::exists(language.file()));
     let language = match (typescript?, python?) {
         (true, false) => Language::TypeScript,
         (false, true) => Language::Python,
-        (false, false) => return Err(EngineError::Definitions { found: Found::Neither }),
-        (true, true) => return Err(EngineError::Definitions { found: Found::Both }),
+        (false, false) => return Err(CliError::Definitions { found: Found::Neither }),
+        (true, true) => return Err(CliError::Definitions { found: Found::Both }),
     };
     let (arguments, unset): (&[&str], &[&str]) = match language {
         Language::TypeScript => (&["--input-type=module", "--eval", r#"await import(process.env.ZIRBANA_RUNNER ?? "zirbana/definition")"#], &["NODE_OPTIONS"]),
         Language::Python => (&["-m", "zirbana.definition"], &["PYTHONSAFEPATH", "PYTHONINSPECT"]),
     };
-    fs_err::File::open(language.file()).and_then(|mut opened| opened.read(&mut [0])).map_err(|source| EngineError::Io { operation: Operation::Read, source })?;
+    fs_err::File::open(language.file()).and_then(|mut opened| opened.read(&mut [0])).map_err(|source| CliError::Io { operation: Operation::Read, source })?;
     let own = getuid().as_raw();
     fs_err::read_dir(tempfile::env::temp_dir())?.try_for_each(|entry| {
         let entry = entry?;
@@ -182,13 +183,13 @@ pub(crate) async fn emitted(home: &Path) -> Result<(Written, Document), EngineEr
         .kill_on_drop(true)
         .status()
         .await
-        .map_err(|source| EngineError::Io { operation: Operation::Start(Program::Definition(language)), source })?
+        .map_err(|source| CliError::Io { operation: Operation::Start(language), source })?
         .exit_ok()
-        .map_err(|source| EngineError::Failed { language, source })?;
-    let unwritten = |output| move |source: io::Error| if source.kind() == ErrorKind::NotFound { EngineError::Unwritten { language, output } } else { source.into() };
+        .map_err(|source| CliError::Failed { language, source })?;
+    let unwritten = |output| move |source: io::Error| if source.kind() == ErrorKind::NotFound { CliError::Unwritten { language, output } } else { source.into() };
     let bytes = fs_err::read(folder.path().join("document.json")).map_err(unwritten(Output::Document))?;
     let map = fs_err::read(folder.path().join("written.json")).map_err(unwritten(Output::Sites))?;
-    let sites = read(&map).map_err(|source| EngineError::Unmapped { language, source })?;
+    let sites = read(&map).map_err(|source| CliError::Unmapped { language, source })?;
     let written = Written { bytes, sites, files: Vec::new() };
     let decoded = zirbana_document::decoded(&written.bytes).map_err(|source| match source {
         DocumentError::Shape(error) => {
@@ -201,11 +202,11 @@ pub(crate) async fn emitted(home: &Path) -> Result<(Written, Document), EngineEr
                     Segment::Unknown => None,
                 })
                 .collect::<Vec<_>>();
-            EngineError::Shaped { written: written.site(&refused), source: error }
+            CliError::Shaped { written: written.site(&refused), source: error }
         }
         DocumentError::Rules { document, refusals } => written.refused(&document, None, refusals),
     })?;
-    Ok((Written { files: crate::resources::kept(&decoded, home)?, ..written }, decoded))
+    Ok((Written { files: zirbana_deployment::kept(&decoded, home)?, ..written }, decoded))
 }
 
-pub(crate) fn run(invoked: &'static str, host: &Host) -> Result<(), EngineError> { ran(invoked, host, async |_, written, _| printed(Printed::Document, &written.bytes)) }
+pub(crate) fn run(invoked: &'static str, host: &Host) -> Result<(), CliError> { ran(invoked, host, async |_, written, _| Ok(printed(Printed::Document, &written.bytes)?)) }

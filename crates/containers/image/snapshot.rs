@@ -386,8 +386,8 @@ pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Res
 pub async fn serve_repository(snapshot: &Snapshot) -> Result<RepositoryServer, ImageError> {
     fn read_ephemeral_ports() -> Result<RangeInclusive<u16>, ImageError> {
         let keys: &[&'static str] = cfg_select! {
-            target_os = "macos" => { &["net.inet.ip.portrange.first", "net.inet.ip.portrange.last"] }
-            target_os = "linux" => { &["net.ipv4.ip_local_port_range"] }
+            target_os = "macos" => &["net.inet.ip.portrange.first", "net.inet.ip.portrange.last"],
+            target_os = "linux" => &["net.ipv4.ip_local_port_range"],
         };
         let read = |&key: &&'static str| Ctl::new(key).and_then(|control| control.value_string()).map_err(|source| ImageError::Sysctl { key, source });
         let stated = keys.iter().map(read).collect::<Result<Vec<_>, _>>()?.join(" ");

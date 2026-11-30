@@ -11,13 +11,13 @@ use zirbana_codegen::{CodegenError, csharp, python, rust, typescript};
 use zirbana_document::{App, Base, Document, Name, Source};
 use zirbana_plan::{EngineHome, Own};
 
-use crate::error::EngineError;
+use crate::DeploymentError;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
-pub(crate) const IGNORE_FILE: &str = ".gitignore";
+pub const IGNORE_FILE: &str = ".gitignore";
 
-pub(crate) const IGNORE_TEXT: &[u8] = b"*\n";
+pub const IGNORE_TEXT: &[u8] = b"*\n";
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -29,9 +29,9 @@ fn present(at: PathBuf) -> io::Result<Option<(PathBuf, String)>> {
     }
 }
 
-pub(crate) fn kept(document: &Document, home: &Path) -> Result<Vec<PathBuf>, EngineError> {
-    fn placed(app: &App) -> Result<Option<(PathBuf, String)>, EngineError> {
-        fn tsconfig(folder: &Path, app: &Name) -> Result<PathBuf, EngineError> {
+pub fn kept(document: &Document, home: &Path) -> Result<Vec<PathBuf>, DeploymentError> {
+    fn placed(app: &App) -> Result<Option<(PathBuf, String)>, DeploymentError> {
+        fn tsconfig(folder: &Path, app: &Name) -> Result<PathBuf, DeploymentError> {
             fn followed(extends: &Extends, manifests: &mut BTreeMap<PathBuf, String>, seen: &mut BTreeSet<PathBuf>) -> io::Result<Option<(PathBuf, String)>> {
                 let read = extends.manifests().filter(|manifest| !manifests.contains_key(manifest)).map(present).collect::<io::Result<Vec<_>>>()?;
                 manifests.extend(read.into_iter().flatten());
@@ -39,7 +39,7 @@ pub(crate) fn kept(document: &Document, home: &Path) -> Result<Vec<PathBuf>, Eng
                 let reached = candidates.map(present).find_map(Result::transpose).transpose()?;
                 Ok(reached.filter(|(path, _)| seen.insert(path.clone())))
             }
-            let refused = |source| EngineError::Placed { app: app.clone(), source };
+            let refused = |source| DeploymentError::Placed { app: app.clone(), source };
             let within = path::absolute(folder)?;
             let names = fs_err::read_dir(&within)?.map(|entry| entry.map(|entry| entry.file_name())).collect::<io::Result<Vec<_>>>()?;
             let mut pending = Config::projects(&within, names).map(|at| fs_err::read_to_string(&at).map(|text| (at, text))).collect::<io::Result<Vec<_>>>()?;
@@ -57,9 +57,9 @@ pub(crate) fn kept(document: &Document, home: &Path) -> Result<Vec<PathBuf>, Eng
                 Err(StripPrefixError { .. }) => Ok(file),
             }
         }
-        fn pyproject(folder: &Path, app: &Name) -> Result<Option<PathBuf>, EngineError> {
+        fn pyproject(folder: &Path, app: &Name) -> Result<Option<PathBuf>, DeploymentError> {
             let Some((_, text)) = present(folder.join(python::CONFIG))? else { return Ok(None) };
-            let packages = python::packages(folder, &text).map_err(|source| EngineError::Placed { app: app.clone(), source })?;
+            let packages = python::packages(folder, &text).map_err(|source| DeploymentError::Placed { app: app.clone(), source })?;
             let held = packages.markers().map(|marker| match fs_err::metadata(&marker) {
                 Ok(metadata) => Ok(metadata.is_file().then_some(marker)),
                 Err(absent) if matches!(absent.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
@@ -69,7 +69,7 @@ pub(crate) fn kept(document: &Document, home: &Path) -> Result<Vec<PathBuf>, Eng
             Ok(Some(packages.path(&held)))
         }
         let name = app.id.name();
-        let unrooted = |source| EngineError::Module { app: name.clone(), source };
+        let unrooted = |source| DeploymentError::Module { app: name.clone(), source };
         let (file, text) = match &app.source {
             Source::Base(Base::Node(package)) if fs_err::exists(package.folder.as_path())? => (tsconfig(package.folder.as_path(), name)?, typescript::written(app)),
             Source::Base(Base::Python(package)) if let Some(file) = pyproject(package.folder.as_path(), name)? => (file, python::written(app)),
@@ -83,7 +83,7 @@ pub(crate) fn kept(document: &Document, home: &Path) -> Result<Vec<PathBuf>, Eng
                 return Ok(None);
             }
         };
-        let text = text.map_err(|fmt::Error| EngineError::Resources { app: name.clone(), source: CodegenError::Format { file: file.clone() } })?;
+        let text = text.map_err(|fmt::Error| DeploymentError::Resources { app: name.clone(), source: CodegenError::Format { file: file.clone() } })?;
         Ok(Some((file, text)))
     }
     fn written(place: &Path, wanted: &[u8]) -> io::Result<()> {

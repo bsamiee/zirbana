@@ -12,9 +12,9 @@ use proptest::collection::vec;
 use proptest::prelude::{Just, prop_assert_eq, prop_oneof, proptest};
 use rstest::rstest;
 use tokio::runtime::Builder;
+use zirbana_deployment::{Drivers, applied, carried, guested};
 use zirbana_docker::{Change, Guest, Steps};
 use zirbana_document::Scope;
-use zirbana_executor::{Drivers, applied, carried, guested};
 use zirbana_image::{Image, ImageSource};
 use zirbana_supervisor::{Act, Install};
 

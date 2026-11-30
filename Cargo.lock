@@ -7073,25 +7073,18 @@ dependencies = [
 name = "zirbana-cli"
 version = "0.0.0"
 dependencies = [
- "atomic-write-file",
- "cargo_metadata",
  "clap",
  "clap-verbosity-flag",
  "derive_more",
  "fs-err",
  "futures",
- "hex",
- "hmac-sha256",
  "itertools",
  "jiff 1.0.3",
  "jsonrpsee-types",
  "nonempty-collections",
- "oci-spec",
- "rand",
  "rustix",
  "secrecy",
  "serde",
- "serde_jcs",
  "serde_json",
  "serde_path_to_error",
  "strum 0.28.0",
@@ -7103,18 +7096,13 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
- "zirbana-codegen",
+ "zirbana-deployment",
  "zirbana-docker",
  "zirbana-document",
- "zirbana-drivers",
- "zirbana-executor",
- "zirbana-image",
  "zirbana-plan",
  "zirbana-planner",
- "zirbana-shares",
  "zirbana-state",
  "zirbana-supervisor",
- "zirbana-vendors",
 ]
 
 [[package]]
@@ -7137,6 +7125,50 @@ dependencies = [
  "toml 1.2.3+spec-1.1.0",
  "validated",
  "zirbana-document",
+]
+
+[[package]]
+name = "zirbana-deployment"
+version = "0.0.0"
+dependencies = [
+ "atomic-write-file",
+ "bollard",
+ "bytesize",
+ "cargo_metadata",
+ "derive_more",
+ "fs-err",
+ "futures",
+ "hex",
+ "hmac-sha256",
+ "itertools",
+ "jiff 1.0.3",
+ "jsonrpsee-types",
+ "nonempty-collections",
+ "oci-spec",
+ "rand",
+ "rustix",
+ "secrecy",
+ "serde",
+ "serde_jcs",
+ "serde_json",
+ "serde_path_to_error",
+ "shlex",
+ "sysexits",
+ "sysinfo",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "zirbana-codegen",
+ "zirbana-docker",
+ "zirbana-document",
+ "zirbana-image",
+ "zirbana-plan",
+ "zirbana-planner",
+ "zirbana-shares",
+ "zirbana-state",
+ "zirbana-supervisor",
+ "zirbana-vendors",
 ]
 
 [[package]]
@@ -7210,38 +7242,6 @@ dependencies = [
  "strum 0.28.0",
  "thiserror 2.0.21",
  "url",
-]
-
-[[package]]
-name = "zirbana-drivers"
-version = "0.0.0"
-dependencies = [
- "bollard",
- "fs-err",
- "nonempty-collections",
- "thiserror 2.0.21",
- "tokio",
- "zirbana-docker",
- "zirbana-document",
- "zirbana-image",
- "zirbana-plan",
- "zirbana-planner",
- "zirbana-shares",
- "zirbana-state",
- "zirbana-supervisor",
-]
-
-[[package]]
-name = "zirbana-executor"
-version = "0.0.0"
-dependencies = [
- "futures",
- "nonempty-collections",
- "tracing",
- "zirbana-docker",
- "zirbana-document",
- "zirbana-image",
- "zirbana-supervisor",
 ]
 
 [[package]]
@@ -7339,10 +7339,9 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "zirbana-deployment",
  "zirbana-docker",
  "zirbana-document",
- "zirbana-drivers",
- "zirbana-executor",
  "zirbana-image",
  "zirbana-machine",
  "zirbana-plan",
@@ -7388,20 +7387,12 @@ dependencies = [
 name = "zirbana-planner"
 version = "0.0.0"
 dependencies = [
- "bytesize",
- "derive_more",
  "hex",
  "hmac-sha256",
- "itertools",
- "serde",
- "shlex",
  "thiserror 2.0.21",
- "zirbana-docker",
  "zirbana-document",
- "zirbana-image",
  "zirbana-plan",
  "zirbana-shares",
- "zirbana-supervisor",
 ]
 
 [[package]]
@@ -7557,9 +7548,9 @@ dependencies = [
  "url",
  "zirbana-cli",
  "zirbana-codegen",
+ "zirbana-deployment",
  "zirbana-docker",
  "zirbana-document",
- "zirbana-executor",
  "zirbana-image",
  "zirbana-machine",
  "zirbana-plan",

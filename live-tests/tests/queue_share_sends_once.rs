@@ -12,11 +12,9 @@ use rand::rngs::SysRng;
 use secrecy::ExposeSecret as _;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use sqlx::{Connection as _, PgConnection, PgPool};
+use zirbana_deployment::{DriverError, applied, apply_shares, plan_shares};
 use zirbana_docker::{Docker, DockerError, Formed, Label, Project, ProjectObservation, changed, fronts, labelled, network, observe_daemon, observe_project, parts, project, published, reached};
 use zirbana_document::{Category, Member, Name, Os, Refusal, ServiceMode, form};
-use zirbana_drivers::DriverError;
-use zirbana_drivers::share::{carried, planned};
-use zirbana_executor::applied;
 use zirbana_image::{Image, ImageError, acquire, select_acquisitions};
 use zirbana_plan::{Front, Instance, Resources, Share, ShareKind, resolved, spelled};
 use zirbana_shares::postgres::{Databases, Row, Step, roles, worked};
@@ -201,9 +199,9 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
             .iter()
             .map(|database| Wanted { owner: &database.share.owner, spelling: &database.spelling, extensions: &none, folder: None, replicas: 1, work: &database.rows, lock: false })
             .collect::<Vec<_>>();
-        let first = planned(&Procedure::Postgres, &case.docker, &case.project, &instance, held, &wanted, NonZero::<usize>::MIN).await?;
-        carried(&case.docker, &case.project, &instance, held, &first).await?;
-        let second = planned(&Procedure::Postgres, &case.docker, &case.project, &instance, held, &wanted, NonZero::<usize>::MIN).await?;
+        let first = plan_shares(&Procedure::Postgres, &case.docker, &case.project, &instance, held, &wanted, NonZero::<usize>::MIN).await?;
+        apply_shares(&case.docker, &case.project, &instance, held, &first).await?;
+        let second = plan_shares(&Procedure::Postgres, &case.docker, &case.project, &instance, held, &wanted, NonZero::<usize>::MIN).await?;
         let mut api = login(&case.record, "api_db", "api_db").await?;
         sqlx::raw_sql("CREATE TABLE upload (id int)").execute(&mut api).await?;
         let mut together = api.begin().await?;

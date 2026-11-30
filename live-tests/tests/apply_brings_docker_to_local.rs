@@ -12,10 +12,9 @@ use jiff::Timestamp;
 use nonempty_collections::{NEVec, nev};
 use oci_spec::image::Digest;
 use tokio::process::Command;
+use zirbana_deployment::{DriverError, applied};
 use zirbana_docker::{Change, Docker, DockerError, ProjectObservation, Steps, changed, observe_daemon, observe_project, planned, project, reached, wanted};
 use zirbana_document::{Document, DocumentError, Name, Os, Refusal, decoded};
-use zirbana_drivers::DriverError;
-use zirbana_executor::applied;
 use zirbana_image::{AuthConfig, Image, ImageError, ImageSource, acquire, read_manifests, resolve_images, select_acquisitions};
 use zirbana_plan::resolved;
 

@@ -16,11 +16,12 @@ use secrecy::{ExposeSecret as _, SecretString};
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use sqlx::{Connection as _, PgConnection};
 use tokio::process::Command;
-use zirbana_docker::{Docker, DockerError, Formed, Label, Project, ProjectObservation, changed, fronts, labelled, network, observe_daemon, observe_project, parts, planned, project, published, reached};
+use zirbana_deployment::{DriverError, applied, apply_shares, plan_shares};
+use zirbana_docker::{
+    Docker, DockerError, Formed, Label, Project, ProjectObservation, changed, fronts, labelled, network, observe_daemon, observe_project, parts, planned, project, published, reached,
+};
 use zirbana_document::postgres::{EngineRole, Extension, engine_role};
 use zirbana_document::{Category, Generated, Member, Name, Owner, Refusal, ServiceMode, form};
-use zirbana_drivers::{DriverError, share};
-use zirbana_executor::applied;
 use zirbana_image::{Image, ImageError, acquire, select_acquisitions};
 use zirbana_plan::Front;
 use zirbana_shares::postgres::{Bound, Databases, Step, read};
@@ -131,7 +132,7 @@ const fn asked(share: &Share) -> Wanted<'_> {
 
 async fn plan(case: &Started, instance: &Name, held: &zirbana_state::Instance, wanted: &[&Share]) -> Result<Databases, Unstarted> {
     let wanted = wanted.iter().map(|share| asked(share)).collect::<Vec<_>>();
-    match share::planned(&Procedure::Postgres, &case.docker, &case.project, instance, held, &wanted, NonZero::<usize>::MIN).await? {
+    match plan_shares(&Procedure::Postgres, &case.docker, &case.project, instance, held, &wanted, NonZero::<usize>::MIN).await? {
         Steps::Databases(databases) => Ok(databases),
         other @ (Steps::Users(_) | Steps::Buckets(_) | Steps::Routers(_)) => Err(Unstarted::Member(other)),
     }
@@ -236,7 +237,7 @@ async fn database_shares_hold_their_grants_and_a_second_plan_takes_nothing() -> 
         let (rest, free) = measured(&mut admin).await?;
         let each = (rest - 1) * 3 / 6;
         let first = plan(&case, &instance, held, &[&portfolio, &shop]).await?;
-        share::carried(&case.docker, &case.project, &instance, held, &Steps::Databases(first.clone())).await?;
+        apply_shares(&case.docker, &case.project, &instance, held, &Steps::Databases(first.clone())).await?;
         let limits = "SELECT rolname::text, rolconnlimit FROM pg_roles WHERE rolname IN ('portfolio_db', 'shop_db') ORDER BY rolname";
         let limits = sqlx::query_as::<_, (String, i32)>(limits).fetch_all(&mut admin).await?;
         let salted = "SELECT rolname::text, rolpassword FROM pg_authid WHERE rolname LIKE '%\\_db%' ORDER BY rolname";
@@ -274,14 +275,14 @@ async fn database_shares_hold_their_grants_and_a_second_plan_takes_nothing() -> 
         let owns = code(sqlx::raw_sql("CREATE TABLE mine (x int)").execute(&mut own).await)?;
         own.close().await?;
         let retire = plan(&case, &instance, held, &[&shop]).await?;
-        share::carried(&case.docker, &case.project, &instance, held, &Steps::Databases(retire.clone())).await?;
+        apply_shares(&case.docker, &case.project, &instance, held, &Steps::Databases(retire.clone())).await?;
         let retired = code(login(address.pooler, "portfolio_db", &key("portfolio_db")?, "portfolio_db").await)?;
         let mut inside = login(address.server, "postgres", address.password.expose_secret(), "portfolio_db").await?;
         let kept = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM note").fetch_one(&mut inside).await?;
         sqlx::raw_sql("ALTER ROLE portfolio_db PASSWORD 'not the record''s'").execute(&mut inside).await?;
         inside.close().await?;
         let back = plan(&case, &instance, held, &[&portfolio, &shop]).await?;
-        share::carried(&case.docker, &case.project, &instance, held, &Steps::Databases(back.clone())).await?;
+        apply_shares(&case.docker, &case.project, &instance, held, &Steps::Databases(back.clone())).await?;
         let returned = code(login(address.pooler, "portfolio_db", &key("portfolio_db")?, "portfolio_db").await)?;
         let bounds = ((rest, each, free), limits, timed, limited);
         Ok::<_, Unstarted>((first, second, (before, after), made, (note, item, answer, creates), (foreign, owns), (retire, retired, kept, back, returned), bounds))
@@ -342,7 +343,7 @@ async fn a_failed_folder_leaves_its_database_fresh_and_no_variable_of_the_caller
         let handed = handed.into_string().map_err(|text| io::Error::other(format!("a record of no UTF-8: {}", text.display())))?;
         let record = serde_path_to_error::deserialize::<_, zirbana_state::Instance>(&mut serde_json::Deserializer::from_str(&handed))?;
         let (docker, local) = (local().await?, project(&Name::try_new(BACKEND)?, &Name::try_new("local")?));
-        let seen = share::planned(&Procedure::Postgres, &docker, &local, &Name::try_new("postgres")?, &record, &[asked(&mended)], NonZero::<usize>::MIN).await;
+        let seen = plan_shares(&Procedure::Postgres, &docker, &local, &Name::try_new("postgres")?, &record, &[asked(&mended)], NonZero::<usize>::MIN).await;
         match env::var_os("PGOPTIONS") {
             Some(_) => assert_matches!(&seen, Err(failures) if matches!(failures.split_first(), (DriverError::Shares(SharesError::Options), [])), "`PGOPTIONS` refused, naming the variable"),
             None => assert_matches!(&seen, Ok(Steps::Databases(Databases { steps, limits: None })) if steps.is_empty(), "`PGHOST` and the rest leave the part reached and the mended share whole"),
@@ -358,9 +359,9 @@ async fn a_failed_folder_leaves_its_database_fresh_and_no_variable_of_the_caller
         let (rest, _) = measured(&mut admin).await?;
         admin.close().await?;
         let broken = plan(&case, &instance, held, &[&blog]).await?;
-        let failed = share::carried(&case.docker, &case.project, &instance, held, &Steps::Databases(broken.clone())).await;
+        let failed = apply_shares(&case.docker, &case.project, &instance, held, &Steps::Databases(broken.clone())).await;
         let mend = plan(&case, &instance, held, &[&mended]).await?;
-        share::carried(&case.docker, &case.project, &instance, held, &Steps::Databases(mend.clone())).await?;
+        apply_shares(&case.docker, &case.project, &instance, held, &Steps::Databases(mend.clone())).await?;
         let key = keys.get("blog_db").map(|text| text.expose_secret().to_owned()).ok_or_else(|| io::Error::other("no password of blog_db"))?;
         let mut runtime = login(address.pooler, "blog_db", &key, "blog_db").await?;
         let rows = code(sqlx::raw_sql("SELECT count(*) FROM half").execute(&mut runtime).await)?;

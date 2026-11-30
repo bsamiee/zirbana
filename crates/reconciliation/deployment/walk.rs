@@ -6,8 +6,7 @@ use nonempty_collections::NEVec;
 use zirbana_docker::{Change, Guest, Steps};
 use zirbana_document::Scope;
 use zirbana_image::Image;
-use zirbana_supervisor::Install;
-use zirbana_supervisor::Act;
+use zirbana_supervisor::{Act, Install};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

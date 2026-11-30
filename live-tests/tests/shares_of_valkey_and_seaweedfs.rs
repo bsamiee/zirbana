@@ -29,12 +29,10 @@ use redis::{ConnectionAddr, ErrorKind, IntoConnectionInfo as _, RedisConnectionI
 use secrecy::ExposeSecret as _;
 use tokio::process::Command;
 use tokio::time::{self, Instant};
+use zirbana_deployment::{DriverError, applied, apply_shares, plan_shares};
 use zirbana_docker::{Docker, DockerError, Formed, Label, ProjectObservation, changed, fronts, labelled, network, observe_daemon, observe_project, parts, project, published, reached};
 use zirbana_document::seaweedfs::REGION;
 use zirbana_document::{Category, Generated, Member, Name, Owner, Refusal, Routing, ServiceMode, form, interface};
-use zirbana_drivers::DriverError;
-use zirbana_drivers::share::{carried, planned};
-use zirbana_executor::applied;
 use zirbana_image::{Image, ImageError, acquire, select_acquisitions};
 use zirbana_plan::Front;
 use zirbana_shares::seaweedfs::Action;
@@ -180,12 +178,12 @@ impl Case<'_> {
         let (owner, none) = (Owner::App { app: "app:portfolio".parse()?, key: "share".parse()? }, BTreeSet::new());
         let wanted = wanted.iter().map(|spelling| Wanted { owner: &owner, spelling, extensions: &none, folder: None, replicas: 1, work: &[], lock: false }).collect::<Vec<_>>();
         let local = project(&self.backend, &Name::try_new("local")?);
-        Ok(planned(&Procedure::try_from(self.member)?, self.docker, &local, &self.instance, held, &wanted, NonZero::<usize>::MIN).await?)
+        Ok(plan_shares(&Procedure::try_from(self.member)?, self.docker, &local, &self.instance, held, &wanted, NonZero::<usize>::MIN).await?)
     }
 
     async fn made(&self, held: &Instance, wanted: &[&str]) -> Result<Steps, Unstarted> {
         let steps = self.plan(held, wanted).await?;
-        carried(self.docker, &project(&self.backend, &Name::try_new("local")?), &self.instance, held, &steps).await?;
+        apply_shares(self.docker, &project(&self.backend, &Name::try_new("local")?), &self.instance, held, &steps).await?;
         Ok(steps)
     }
 
@@ -290,7 +288,7 @@ async fn cache_users_hold_their_prefix_are_retired_and_set_again_and_every_carry
             async |mode: &str| Command::new("docker").env("DOCKER_HOST", &host).args(["exec", case.container().as_str(), "chmod", mode, "/data"]).status().await.map(|status| status.success());
         let retiring = case.plan(&held, &["portfolio_cache"]).await?;
         let sealed = writable("a-w").await?;
-        let unsaved = carried(case.docker, &project(&case.backend, &Name::try_new("local")?), &case.instance, &held, &retiring).await;
+        let unsaved = apply_shares(case.docker, &project(&case.backend, &Name::try_new("local")?), &case.instance, &held, &retiring).await;
         let opened = writable("u+w").await?;
         let again = case.made(&held, &["portfolio_cache"]).await?;
         docker.restart_container(&case.container(), None).await?;

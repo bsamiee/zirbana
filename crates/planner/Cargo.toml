@@ -10,20 +10,12 @@ test    = false # Every test reads the crate from `tests` as a consumer does, so
 doctest = false # No doc comment holds an example to run
 
 [dependencies]
-bytesize.workspace = true
-derive_more.workspace = true
 hex.workspace = true
 hmac-sha256.workspace = true
-itertools = { workspace = true, features = ["use_std"] }
-serde.workspace = true
-shlex.workspace = true
 thiserror.workspace = true
-zirbana-docker.workspace = true
 zirbana-document.workspace = true
-zirbana-image.workspace = true
 zirbana-plan.workspace = true
 zirbana-shares.workspace = true
-zirbana-supervisor.workspace = true
 
 [lints]
 workspace = true

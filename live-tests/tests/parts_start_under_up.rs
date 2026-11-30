@@ -19,10 +19,11 @@ use secrecy::ExposeSecret as _;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio::time::{self, Instant};
-use zirbana_docker::{Change, Docker, DockerError, Formed, Label, ProjectObservation, Steps, Wanted, changed, fronts, labelled, network, observe_daemon, observe_project, parts, planned, project, published, reached};
+use zirbana_deployment::{DriverError, applied};
+use zirbana_docker::{
+    Change, Docker, DockerError, Formed, Label, ProjectObservation, Steps, Wanted, changed, fronts, labelled, network, observe_daemon, observe_project, parts, planned, project, published, reached,
+};
 use zirbana_document::{Category, Generated, Member, Name, ServiceMode, form};
-use zirbana_drivers::DriverError;
-use zirbana_executor::applied;
 use zirbana_image::{Image, ImageError, acquire, select_acquisitions};
 use zirbana_plan::Front;
 use zirbana_shares::SharesError;

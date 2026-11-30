@@ -13,9 +13,9 @@ use bollard::models::VolumeCreateRequest;
 use nonempty_collections::{NEVec, nev};
 use tempfile::TempDir;
 use tokio::time::{self, Instant};
+use zirbana_deployment::{DeploymentError, locked};
 use zirbana_docker::{DockerError, Guest, RELEASE, carried, endpoint, file, guest, observe_guest, prepared, reached};
 use zirbana_document::{Docker, Os, Size};
-use zirbana_drivers::{DriverError, locked};
 use zirbana_plan::{EngineHome, Own, kept};
 
 use crate::support::awaited;
@@ -25,7 +25,7 @@ const PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 #[derive(Debug, thiserror::Error)]
 enum Unseen {
     #[error(transparent)]
-    Driver(#[from] DriverError),
+    Deployment(#[from] DeploymentError),
     #[error("the guest's programs were not installed: {0:?}")]
     Prepared(NEVec<DockerError>),
     #[error(transparent)]

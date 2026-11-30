@@ -8,10 +8,9 @@ use std::process::Stdio;
 use jiff::{Timestamp, ToSpan as _};
 use nonempty_collections::NEVec;
 use tokio::process::Command;
+use zirbana_deployment::{DriverError, applied};
 use zirbana_docker::{DockerError, ProjectObservation, Record, changed, observe_daemon, observe_project, planned, project, reached, renewed, wanted};
 use zirbana_document::{Document, DocumentError, Name, Os, Refusal, decoded};
-use zirbana_drivers::DriverError;
-use zirbana_executor::applied;
 use zirbana_image::{AuthConfig, ImageError, acquire, read_manifests, resolve_images, select_acquisitions};
 use zirbana_plan::{EngineHome, Own, kept, resolved};
 

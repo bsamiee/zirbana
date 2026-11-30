@@ -14,8 +14,6 @@ use rand::rngs::SysRng;
 use secrecy::SecretString;
 use zirbana_docker::{Change, Docker, DockerError, Formed, Project, ProjectObservation, changed, containers, inspect_container, network, observe_daemon, parts};
 use zirbana_document::{Category, FixtureInstance, FixtureParams, Generated, Label, Name, Property, Request, ServiceMode, form, instance, interface, ports};
-use zirbana_drivers::locked;
-use zirbana_drivers::share::{carried, held, planned};
 use zirbana_image::{Image, select_acquisitions};
 use zirbana_plan::{Connection, EngineHome, Front, Own, kept, outputs};
 use zirbana_planner::PlannerError;
@@ -24,13 +22,15 @@ use zirbana_shares::postgres::{FIXTURE_REPLICAS, Fixture, Template, fixed, numbe
 use zirbana_shares::{Procedure, Wanted};
 use zirbana_state::{CredentialKind, CredentialRequest, Record, StateError, assign_ports, draw_credentials, draw_secrets};
 
-use crate::commands::up::redrawn;
-use crate::error::EngineError;
+use crate::DeploymentError;
+use crate::host::locked;
+use crate::shares::{apply_shares, held, plan_shares};
+use crate::up::redrawn;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
 #[derive(Debug)]
-pub(super) struct Held {
+pub struct FixtureLease {
     copy: String,
     instance: Name,
     server: zirbana_state::Instance,
@@ -45,7 +45,7 @@ async fn cleared(docker: &Docker, project: &Project, names: &NEVec<String>) -> R
     Box::pin(changed(docker, Change::RemoveNetwork { name: network(project).name })).await
 }
 
-pub(super) async fn started(
+pub async fn start_fixture(
     docker: &Docker,
     home: &Path,
     label: &Label,
@@ -53,8 +53,8 @@ pub(super) async fn started(
     root: &OnceCell<PathBuf>,
     asked: &FixtureParams,
     bound: NonZero<usize>,
-) -> Result<(Held, Vec<(Property, SecretString)>), EngineError> {
-    let unfixed = |category| Err(EngineError::Unfixed { category });
+) -> Result<(FixtureLease, Vec<(Property, SecretString)>), DeploymentError> {
+    let unfixed = |category| Err(DeploymentError::Unfixed { category });
     let postgres = match &asked.request {
         Request::Postgres(postgres) => postgres,
         Request::Bucket(_) => return unfixed(Category::ObjectStorage),
@@ -65,8 +65,8 @@ pub(super) async fn started(
         Request::Queue(_) | Request::Receive(_) => return unfixed(Category::Queue),
     };
     let (category, member) = interface(Category::RelationalDatabase).instance;
-    let (instance, machined) = (instance(category), form(category, member).ok_or(EngineError::Formless { category, member })?);
-    let unrecorded = || EngineError::from(PlannerError::Plan(zirbana_plan::PlanError::Unrecorded { instance: instance.clone() }));
+    let (instance, machined) = (instance(category), form(category, member).ok_or(DeploymentError::Formless { category, member })?);
+    let unrecorded = || DeploymentError::from(PlannerError::Plan(zirbana_plan::PlanError::Unrecorded { instance: instance.clone() }));
     let folder = match (&postgres.structure, root.get()) {
         (None, _) => None,
         (Some(structure), Some(held)) => Some(held.join(&*structure.folder)),
@@ -95,15 +95,15 @@ pub(super) async fn started(
     };
     let wanted = [CredentialRequest { instance: instance.clone(), volume: None, secrets: machined.secrets() }];
     let fresh = draw_secrets(&Record::default(), &wanted, &BTreeSet::new(), UnwrapErr(SysRng)).map_err(StateError::Lost)?;
-    let undrawn = |secrets| EngineError::Undrawn { instance: instance.clone(), secrets };
+    let undrawn = |secrets| DeploymentError::Undrawn { instance: instance.clone(), secrets };
     let sample = machined.services(&instance, ServiceMode::Fixture, &fresh.instances.get(&instance).ok_or_else(unrecorded)?.secrets).map_err(undrawn)?;
     let called = containers(&project, &instance, &sample)?;
-    let found = async || -> Result<Option<zirbana_state::Instance>, EngineError> {
+    let found = async || -> Result<Option<zirbana_state::Instance>, DeploymentError> {
         let (inspections, failures): (Vec<_>, Vec<_>) = future::join_all(called.iter().map(|container| inspect_container(docker, container))).await.into_iter().partition_result();
         NEVec::try_from_vec(failures).map_or(Ok(()), Err)?;
         let running = inspections.into_iter().map(|held| held.filter(|container| container.state.as_ref().is_some_and(|state| state.running == Some(true))));
         let Some(running) = running.collect::<Option<Vec<_>>>() else { return Ok(None) };
-        let unexposed = || EngineError::Unexposed { instance: instance.clone(), secret: Generated::Password };
+        let unexposed = || DeploymentError::Unexposed { instance: instance.clone(), secret: Generated::Password };
         let (variable, _) = sample.first().env.get(&Generated::Password).ok_or_else(unexposed)?;
         let mut env = running.iter().flat_map(|container| container.config.iter().flat_map(|config| config.env.iter().flatten()));
         let password = env.find_map(|pair| pair.strip_prefix(variable)?.strip_prefix('=')).ok_or_else(unexposed)?;
@@ -116,7 +116,7 @@ pub(super) async fn started(
         let ports = ports.collect::<Result<BTreeMap<_, _>, _>>()?;
         Ok(Some(zirbana_state::Instance { secrets: BTreeMap::from([(Generated::Password, SecretString::from(password))]), ports, shares: BTreeMap::new() }))
     };
-    let made = async || -> Result<zirbana_state::Instance, EngineError> {
+    let made = async || -> Result<zirbana_state::Instance, DeploymentError> {
         let daemon = observe_daemon(docker).await?;
         let pinned = Image::resolve(member, &daemon)?;
         let mut record = redrawn(docker, slice::from_ref(&instance), bound, async |refusing: &BTreeSet<NonZero<u16>>| {
@@ -153,7 +153,7 @@ pub(super) async fn started(
         let record = draw_credentials(&Record { instances: BTreeMap::from([(instance.clone(), server.clone())]) }, &instance, [(named.as_str(), holds)], UnwrapErr(SysRng));
         let stored = record.instances.get(&instance).ok_or_else(unrecorded)?;
         let share = Wanted { owner: &owner, spelling: &named, extensions: &postgres.extensions, folder: files.as_ref(), replicas: FIXTURE_REPLICAS, work: &[], lock: false };
-        carried(docker, &project, &instance, stored, &planned(&Procedure::Postgres, docker, &project, &instance, stored, &[share], bound).await?).await?;
+        apply_shares(docker, &project, &instance, stored, &plan_shares(&Procedure::Postgres, docker, &project, &instance, stored, &[share], bound).await?).await?;
         fixed(&held(&instance, &server), Fixture::Template { database: &named }).await?;
     }
     drop(lock);
@@ -164,10 +164,10 @@ pub(super) async fn started(
         FixtureInstance::Shared => None,
         FixtureInstance::Own => Some((project, called)),
     };
-    Ok((Held { copy, instance, server, own }, values))
+    Ok((FixtureLease { copy, instance, server, own }, values))
 }
 
-pub(super) async fn released(docker: &Docker, Held { copy, instance, server, own }: Held) -> Result<(), EngineError> {
+pub async fn release_fixture(docker: &Docker, FixtureLease { copy, instance, server, own }: FixtureLease) -> Result<(), DeploymentError> {
     match own {
         None => Ok(fixed(&held(&instance, &server), Fixture::Drop { database: &copy }).await?),
         Some((project, names)) => Ok(Box::pin(cleared(docker, &project, &names)).await?),

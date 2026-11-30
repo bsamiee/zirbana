@@ -7,17 +7,20 @@ use std::io::{self, Write as _};
 use std::process::{self, Termination};
 
 use clap::Parser;
+use clap::builder::ValueParser;
 use clap_verbosity_flag::{Verbosity, VerbosityFilter, WarnLevel};
 use sysexits::ExitCode;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::{Directive, LevelFilter};
-use zirbana_document::{Kind, Name, Ready, reserved};
+use zirbana_deployment::{DeploymentError, Target, unread};
+use zirbana_document::{Document, Kind, Name, Ready, reserved};
 use zirbana_plan::StateUnit;
+use zirbana_state::StateError;
 
-use crate::commands::plan::{Target, targeted};
+use crate::commands::emit::Written;
 use crate::commands::session::Session;
-use crate::error::EngineError;
-use crate::host::{Home, Host, Scoped, Swept, unread};
+use crate::error::CliError;
+use crate::host::{Home, Host, Scoped, Swept, ran, runtime};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -106,16 +109,32 @@ enum Command {
     },
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn targeted() -> ValueParser {
+    ValueParser::new(|text: &str| {
+        text.parse::<Name>().map(|name| match reserved(Kind::Environment) {
+            Some(word) if word == name.as_ref() => Target::Local,
+            Some(_) | None => Target::Named(name),
+        })
+    })
+}
+
+fn sited(written: &Written, document: &Document, error: DeploymentError) -> CliError {
+    match error {
+        DeploymentError::Refused { refusals, environment } => written.refused(document, environment.as_ref().and_then(|name| document.environment(name)), refusals),
+        other => other.into(),
+    }
+}
+
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
 mod commands;
 mod error;
 mod host;
-mod local;
-mod resources;
 
 fn main() -> process::ExitCode {
-    let run = |Arguments { command, verbosity, log }: Arguments| -> Result<process::ExitCode, EngineError> {
+    let run = |Arguments { command, verbosity, log }: Arguments| -> Result<process::ExitCode, CliError> {
         let level = Directive::from(match verbosity.filter() {
             VerbosityFilter::Off | VerbosityFilter::Error => LevelFilter::OFF,
             audible @ (VerbosityFilter::Warn | VerbosityFilter::Info | VerbosityFilter::Debug | VerbosityFilter::Trace) => LevelFilter::from(audible),
@@ -128,20 +147,36 @@ fn main() -> process::ExitCode {
         let named = <&'static str>::from(&command);
         match command {
             Command::Emit(host) => commands::emit::run(named, &host).map(Termination::report),
-            Command::Plan { environment, json, host } => commands::plan::run(named, &environment, json, &host).map(Termination::report),
-            Command::Apply { environment, parallel, host } => commands::apply::run(named, &environment, parallel, &host).map(Termination::report),
-            Command::Up(host) => commands::up::run(named, &host).map(Termination::report),
-            Command::Exec { app, command, host } => commands::exec::run(named, &app, &command, &host).map(Termination::report),
-            Command::Unlock { unit, host } => commands::unlock::run(named, &unit, &host).map(Termination::report),
-            Command::Session(Session::Serve(served)) => commands::session::serve(served).map(Termination::report),
-            Command::Session(Session::Attach(Home { home })) => commands::session::attach(&home).map(Termination::report),
-            Command::Tend(Swept { scoped: Scoped { scope }, home }) => commands::tend::run(scope, home.as_deref()).map(Termination::report),
-            Command::Probe { scoped: Scoped { scope }, name, ready } => commands::probe::run(scope, &name, &ready).map(Termination::report),
+            Command::Plan { environment, json, host } =>
+                ran(named, &host, async |run, written, document| zirbana_deployment::plan(run, &document, &environment, json, &(&host).into()).await.map_err(|error| sited(&written, &document, error)))
+                    .map(Termination::report),
+            Command::Apply { environment, parallel, host } => ran(named, &host, async |run, written, document| {
+                zirbana_deployment::apply(run, &document, &environment, parallel, &(&host).into()).await.map_err(|error| sited(&written, &document, error))
+            })
+            .map(Termination::report),
+            Command::Up(host) =>
+                ran(named, &host, async |run, written, document| zirbana_deployment::up(run, &document, &written.files, &(&host).into()).await.map_err(|error| sited(&written, &document, error)))
+                    .map(Termination::report),
+            Command::Exec { app, command, host } =>
+                ran(named, &host, async |run, written, document| zirbana_deployment::exec(run, &document, &app, &command, &(&host).into()).await.map_err(|error| sited(&written, &document, error))),
+            Command::Unlock { unit, host } =>
+                ran(named, &host, async |run, written, document| zirbana_deployment::unlock(run, &document, &unit, &(&host).into()).await.map_err(|error| sited(&written, &document, error)))
+                    .map(Termination::report),
+            Command::Session(Session::Serve(served)) => Ok(Termination::report(commands::session::serve(served)?)),
+            Command::Session(Session::Attach(Home { home })) => Ok(Termination::report(commands::session::attach(&home)?)),
+            Command::Tend(Swept { scoped: Scoped { scope }, home }) => Ok(Termination::report(runtime()?.block_on(zirbana_deployment::sweep(scope, home.as_deref()))?)),
+            Command::Probe { scoped: Scoped { scope }, name, ready } => Ok(Termination::report(commands::probe::run(scope, &name, &ready)?)),
         }
     };
     let status = match Arguments::try_parse().map(run) {
         Ok(Ok(done)) => Ok(done),
-        Ok(Err(error)) => writeln!(io::stderr(), "error: {}", Report::new(&error)).map(|()| ExitCode::from(error).report()),
+        Ok(Err(error)) => {
+            let next = match &error {
+                CliError::Deployment(DeploymentError::Store(StateError::Held { backend: _, unit, holder: _ })) => format!("\nnext: {} unlock {unit}", env!("CARGO_BIN_NAME")),
+                _ => String::new(),
+            };
+            writeln!(io::stderr(), "error: {}{next}", Report::new(&error)).map(|()| ExitCode::from(error).report())
+        }
         Err(refused) if refused.use_stderr() => refused.print().map(|()| ExitCode::Usage.report()),
         Err(help) => unread(help.print()).map(|()| ExitCode::Ok.report()),
     };

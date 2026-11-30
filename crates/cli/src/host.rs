@@ -1,25 +1,16 @@
-use core::num::NonZero;
 use std::ffi::OsString;
-use std::io::{self, ErrorKind, Write as _};
 use std::path::PathBuf;
-use std::thread;
 
 use clap::ArgAction;
 use clap::builder::{BoolValueParser, PathBufValueParser, TypedValueParser as _, ValueParser};
-use futures::future::OptionFuture;
-use jiff::{SignedDuration, Timestamp};
+use jiff::Timestamp;
 use secrecy::SecretString;
 use tokio::runtime::{Builder, Runtime};
-use tokio::signal::unix::{self, SignalKind, signal};
-use tokio::time::{self, Instant};
-use zirbana_document::{Document, Duration, Scope, Signal};
+use zirbana_deployment::{DeploymentError, Operation, Program, Run, STARTED};
+use zirbana_document::{Document, Scope};
 
 use crate::commands::emit::{Written, emitted};
-use crate::error::{Cancel, EngineError, Operation, Printed, Program};
-
-// --- [CONSTANTS] -----------------------------------------------------------------------
-
-pub(crate) const STARTED: &str = "ZIRBANA_STARTED";
+use crate::error::CliError;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -71,58 +62,10 @@ pub(crate) struct Swept {
     pub(crate) home: Option<PathBuf>,
 }
 
-// --- [SERVICES] ------------------------------------------------------------------------
-
-struct Signals {
-    interrupted: unix::Signal,
-    terminated: unix::Signal,
-}
-
-impl Signals {
-    async fn received(&mut self) -> Signal {
-        tokio::select! {
-            Some(()) = self.interrupted.recv() => Signal::Int,
-            Some(()) = self.terminated.recv() => Signal::Term,
-            else => core::future::pending().await,
-        }
-    }
-}
-
-pub(crate) struct Run {
-    command: &'static str,
-    signals: Signals,
-    began: Instant,
-    before: core::time::Duration,
-    timeout: Option<Duration>,
-}
-
-impl Run {
-    pub(crate) async fn bounded<T>(&mut self, work: impl AsyncFnOnce() -> Result<T, EngineError>) -> Result<T, EngineError> {
-        let Self { command, signals, began, before, timeout } = self;
-        let ended = |cancel| EngineError::Ended { command, cancel };
-        let left = timeout.map(|stated| (stated, core::time::Duration::from(stated).checked_sub(before.saturating_add(began.elapsed()))));
-        let passed = match left {
-            Some((stated, None)) => return Err(ended(Cancel::Timeout(stated))),
-            Some((stated, Some(rest))) => OptionFuture::from(Some(async move {
-                time::sleep(rest).await;
-                stated
-            })),
-            None => OptionFuture::from(None),
-        };
-        tokio::select! {
-            biased;
-            Some(stated) = passed => Err(ended(Cancel::Timeout(stated))),
-            signal = signals.received() => Err(ended(Cancel::Signal(signal))),
-            done = Box::pin(work()) => done,
-        }
-    }
-
-    pub(crate) async fn held(&mut self, work: impl AsyncFnOnce() -> Result<(), EngineError>) -> Result<(), EngineError> {
-        tokio::select! {
-            biased;
-            _ = self.signals.received() => Ok(()),
-            done = Box::pin(work()) => done,
-        }
+impl From<&Host> for zirbana_deployment::Host {
+    fn from(value: &Host) -> Self {
+        let Host { home: Home { home }, path, auth_config, doppler_token, cloudflare_token, started } = value;
+        Self { home: home.clone(), path: path.clone(), auth_config: auth_config.clone(), doppler_token: doppler_token.clone(), cloudflare_token: cloudflare_token.clone(), started: *started }
     }
 }
 
@@ -130,34 +73,18 @@ impl Run {
 
 fn normal() -> ValueParser { ValueParser::new(PathBufValueParser::new().map(|path: PathBuf| path.components().collect::<PathBuf>())) }
 
-pub(crate) fn runtime() -> Result<Runtime, EngineError> {
-    Builder::new_current_thread().enable_all().build().map_err(|source| EngineError::Io { operation: Operation::Start(Program::Runtime), source })
+pub(crate) fn runtime() -> Result<Runtime, DeploymentError> {
+    Builder::new_current_thread().enable_all().build().map_err(|source| DeploymentError::Io { operation: Operation::Start(Program::Runtime), source })
 }
 
-pub(crate) fn ran<T>(command: &'static str, host: &Host, body: impl AsyncFnOnce(&mut Run, Written, Document) -> Result<T, EngineError>) -> Result<T, EngineError> {
+pub(crate) fn ran<T>(command: &'static str, host: &Host, body: impl AsyncFnOnce(&mut Run, Written, Document) -> Result<T, CliError>) -> Result<T, CliError> {
     let runtime = runtime()?;
     let ended = runtime.block_on(async {
-        let listened = |kind| signal(kind).map_err(|source| EngineError::Io { operation: Operation::Signal, source });
-        let signals = Signals { interrupted: listened(SignalKind::interrupt())?, terminated: listened(SignalKind::terminate())? };
-        let before = Timestamp::now().duration_since(host.started).max(SignedDuration::ZERO).unsigned_abs();
-        let mut run = Run { command, signals, began: Instant::now(), before, timeout: None };
+        let mut run = Run::new(command, host.started)?;
         let (written, document) = run.bounded(async || emitted(&host.home.home).await).await?;
-        run.timeout = document.timeout;
+        run.bound(document.timeout);
         body(&mut run, written, document).await
     });
     runtime.shutdown_background();
     ended
-}
-
-pub(crate) fn processors() -> Result<NonZero<usize>, EngineError> { thread::available_parallelism().map_err(|source| EngineError::Io { operation: Operation::Count, source }) }
-
-pub(crate) fn unread(written: io::Result<()>) -> io::Result<()> { written.or_else(|source| (source.kind() == ErrorKind::BrokenPipe).ok_or(source)) }
-
-pub(crate) fn printed(what: Printed, bytes: &[u8]) -> Result<(), EngineError> {
-    let mut stdout = io::stdout().lock();
-    unread(try {
-        stdout.write_all(bytes)?;
-        stdout.flush()?
-    })
-    .map_err(|source| EngineError::Io { operation: Operation::Print(what), source })
 }

@@ -22,20 +22,20 @@ use tokio::net::unix::pipe::Receiver;
 use tokio::process::Command;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::sync::CancellationToken;
-use zirbana_document::{Name, Owner, SYSTEM, Secret, Setting, Subject, VariableName};
+use zirbana_document::{Document, Name, Owner, SYSTEM, Secret, Setting, Subject, VariableName};
 use zirbana_plan::{Credential, Resources, Serving, connected, needed, resolved, unheld};
 use zirbana_planner::variables::local_telemetry;
 use zirbana_state::ShareCredentials;
 
-use super::tend::tended;
 use super::up::started;
-use crate::error::{EngineError, Operation};
-use crate::host::{Host, processors, ran, unread};
+use crate::host::{Host, Run, processors, unread};
+use crate::housekeeping::tended;
+use crate::{DeploymentError, Operation};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn run(invoked: &'static str, app: &Name, command: &[OsString], host: &Host) -> Result<process::ExitCode, EngineError> {
-    async fn relayed<W>(from: &Receiver, mut to: W, exited: &CancellationToken) -> Result<io::Result<()>, EngineError>
+pub async fn exec(run: &mut Run, document: &Document, app: &Name, command: &[OsString], host: &Host) -> Result<process::ExitCode, DeploymentError> {
+    async fn relayed<W>(from: &Receiver, mut to: W, exited: &CancellationToken) -> Result<io::Result<()>, DeploymentError>
     where W: AsyncWrite + Unpin {
         let mut buffer = Vec::with_capacity(8192);
         let mut written: io::Result<()> = Ok(());
@@ -49,7 +49,7 @@ pub(crate) fn run(invoked: &'static str, app: &Name, command: &[OsString], host:
                 Ok(count) => count == 0 || (ended && count < buffer.capacity()),
                 Err(error) if error.kind() == ErrorKind::WouldBlock => ended,
                 Err(error) if Errno::from_io_error(&error) == Some(Errno::IO) => true,
-                Err(source) => return Err(EngineError::Io { operation: Operation::Output, source }),
+                Err(source) => return Err(DeploymentError::Io { operation: Operation::Output, source }),
             };
             written = match written {
                 Ok(()) if !buffer.is_empty() =>
@@ -65,18 +65,18 @@ pub(crate) fn run(invoked: &'static str, app: &Name, command: &[OsString], host:
             }
         }
     }
-    let failed = |operation: Operation| move |source| EngineError::Io { operation, source };
+    let failed = |operation: Operation| move |source| DeploymentError::Io { operation, source };
     let [program, arguments @ ..] = command else { return Err(failed(Operation::Run)(ErrorKind::InvalidInput.into())) };
-    let ended = ran(invoked, host, async |run, written, document| {
+    let ended = {
         let (found, names) = (document.apps.iter().find(|held| held.id.name() == app), document.apps.iter().map(|held| held.id.name().clone()));
-        let app = found.ok_or_else(|| EngineError::Stranger { app: app.clone(), held: NEVec::try_from_vec(names.collect()) })?;
+        let app = found.ok_or_else(|| DeploymentError::Stranger { app: app.clone(), held: NEVec::try_from_vec(names.collect()) })?;
         let (settings, secrets) = app.settings.iter().partition_map::<Vec<_>, BTreeMap<_, _>, _, _, _>(|(key, setting)| match setting {
             Setting::Plain(value) => Either::Left((VariableName::from(key), SecretString::from(value.clone()))),
             Setting::Secret => Either::Right((Secret::Named(VariableName::from(key)), Subject::Owner(Owner::App { app: app.id.clone(), key: key.clone() }))),
         });
         let caller = env::vars_os().filter_map(|(name, _)| name.to_str().map(str::to_owned)).collect::<BTreeSet<_>>();
-        unheld(secrets, &caller, &Subject::Local).map_err(EngineError::Unset)?;
-        let Resources { containers, daemons: _, instances } = resolved(&document, SYSTEM).map_err(|refusals| written.refused(&document, None, refusals))?;
+        unheld(secrets, &caller, &Subject::Local).map_err(DeploymentError::Unset)?;
+        let Resources { containers, daemons: _, instances } = resolved(document, SYSTEM).map_err(|refusals| DeploymentError::Refused { refusals, environment: None })?;
         let parts = needed(app, instances);
         let sized = |of: BorrowedFd<'_>, controller: BorrowedFd<'_>| if isatty(of) { tcsetwinsize(controller, tcgetwinsize(of)?) } else { Ok(()) };
         let terminal = |of: BorrowedFd<'_>| -> io::Result<(Receiver, OwnedFd)> {
@@ -98,10 +98,10 @@ pub(crate) fn run(invoked: &'static str, app: &Name, command: &[OsString], host:
         let holding = run
             .bounded(async || {
                 if parts.is_empty() {
-                    tended(&host.home.home, bound).await;
+                    tended(&host.home, bound).await;
                     return Ok(None);
                 }
-                started(&document, host, &containers, &parts, bound).await.map(Some)
+                started(document, host, &containers, &parts, bound).await.map(Some)
             })
             .await?;
         let serving = holding.iter().flat_map(|held| &held.record.instances).map(|(instance, kept)| {
@@ -138,7 +138,7 @@ pub(crate) fn run(invoked: &'static str, app: &Name, command: &[OsString], host:
             .map_err(io::Error::from)
             .map_err(failed(Operation::Run))
         };
-        let reported = |failure: EngineError| tracing::error!(failure = %Report::new(&failure), "`exec` keeps its command's status");
+        let reported = |failure: DeploymentError| tracing::error!(failure = %Report::new(&failure), "`exec` keeps its command's status");
         let exited = CancellationToken::new();
         let waited = async {
             let _exited = exited.drop_guard_ref();
@@ -156,8 +156,8 @@ pub(crate) fn run(invoked: &'static str, app: &Name, command: &[OsString], host:
         let (out_written, err_written, ended) = (out_relayed?, err_relayed?, waited?);
         [out_written, err_written].into_iter().filter_map(Result::err).for_each(|source| reported(failed(Operation::Output)(source)));
         drop(holding);
-        Ok(ended)
-    })?;
+        ended
+    };
     let code = match (ended.code(), ended.signal()) {
         (Some(code), _) => code,
         (None, Some(signal)) => 128 + signal,

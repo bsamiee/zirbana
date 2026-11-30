@@ -31,8 +31,8 @@ async fn git(folder: &Path, arguments: &[&str]) -> io::Result<String> {
 
 async fn next_ephemeral(port: u16) -> io::Result<Option<u16>> {
     let keys = cfg_select! {
-        target_os = "macos" => { ["net.inet.ip.portrange.first", "net.inet.ip.portrange.last"].as_slice() }
-        target_os = "linux" => { ["net.ipv4.ip_local_port_range"].as_slice() }
+        target_os = "macos" => ["net.inet.ip.portrange.first", "net.inet.ip.portrange.last"].as_slice(),
+        target_os = "linux" => ["net.ipv4.ip_local_port_range"].as_slice(),
     };
     let output = Command::new("sysctl").arg("-n").args(keys).stdin(Stdio::null()).output().await?;
     output.status.success().ok_or_else(|| io::Error::other(format!("sysctl {keys:?} ended with {}: {}", output.status, String::from_utf8_lossy(&output.stderr))))?;

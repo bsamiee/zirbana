@@ -3,9 +3,9 @@ use std::path::PathBuf;
 use std::{env, io, thread};
 
 use sysinfo::{MemoryRefreshKind, RefreshKind, System};
+use zirbana_deployment::locked;
 use zirbana_docker::{Guest, carried, endpoint, file, guest, observe_guest, prepared};
 use zirbana_document::{Docker, Os};
-use zirbana_drivers::locked;
 use zirbana_plan::{EngineHome, Own, kept};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------

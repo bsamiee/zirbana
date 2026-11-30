@@ -47,10 +47,9 @@ workspace = true
 
 [dev-dependencies]
 zirbana-docker.workspace = true
+zirbana-deployment.workspace = true
 zirbana-document.workspace = true
-zirbana-drivers.workspace = true
 zirbana-image.workspace = true
-zirbana-executor.workspace = true
 zirbana-machine.workspace = true
 zirbana-plan.workspace = true
 zirbana-planner.workspace = true

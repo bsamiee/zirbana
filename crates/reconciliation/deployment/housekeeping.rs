@@ -12,28 +12,27 @@ use nonempty_collections::NEVec;
 use tokio::task;
 use zirbana_docker::{Docker, DockerError, cleared, endpoint, local, observe_expiry, renewed, renewing, swept};
 use zirbana_document::{SYSTEM, Scope};
-use zirbana_drivers::DriverError;
 use zirbana_plan::{EngineHome, Own, kept};
 use zirbana_supervisor::{Endpoint, State, Trim, held, housekeeping, tidied, timed, trimmed};
 
-use crate::error::{EngineError, Operation};
-use crate::host::{processors, runtime};
+use crate::host::processors;
+use crate::{DeploymentError, DriverError, Operation};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn run(scope: Scope, home: Option<&Path>) -> Result<(), EngineError> {
+pub async fn sweep(scope: Scope, home: Option<&Path>) -> Result<(), DeploymentError> {
     let home = home.map_or(EngineHome::System, |home| EngineHome::new(scope, home));
     let bound = processors()?;
-    runtime()?.block_on(async {
+    {
         let Some(_lock) = locked(home).await? else { return Ok(()) };
         let (docker, unreached) = match local(SYSTEM, home).await {
             Ok(docker) => (docker, None),
             Err(unreached) => (None, Some(unreached)),
         };
-        let outcome = sweep(docker.as_ref(), home, bound).await;
+        let outcome = tidy(docker.as_ref(), home, bound).await;
         let failed = iter::chain(outcome.err().into_iter().flatten(), unreached.map(DriverError::from)).collect::<Vec<_>>();
-        NEVec::try_from_vec(failed).map_or(Ok(()), |failed| Err(EngineError::Driver(failed)))
-    })
+        NEVec::try_from_vec(failed).map_or(Ok(()), |failed| Err(DeploymentError::Driver(failed)))
+    }
 }
 
 pub(crate) async fn tended(home: &Path, bound: NonZero<usize>) {
@@ -55,12 +54,12 @@ pub(crate) async fn tended(home: &Path, bound: NonZero<usize>) {
         tracing::warn!(error = %Report::new(unreached), "the sweep before this command leaves Docker's objects to the next one");
         None
     });
-    if let Err(failed) = sweep(docker.as_ref(), home, bound).await {
+    if let Err(failed) = tidy(docker.as_ref(), home, bound).await {
         failed.iter().for_each(|failure| tracing::warn!(error = %Report::new(failure), "the sweep before this command leaves this to the next one, and the command acts"));
     }
 }
 
-async fn locked(home: EngineHome<'_>) -> Result<Option<fs_err::File>, EngineError> {
+async fn locked(home: EngineHome<'_>) -> Result<Option<fs_err::File>, DeploymentError> {
     let (folder, lock) = (kept(home, Own::Folder), kept(home, Own::TendLock));
     let file = lock.clone();
     let taking = task::spawn_blocking(move || -> io::Result<Option<fs_err::File>> {
@@ -75,10 +74,10 @@ async fn locked(home: EngineHome<'_>) -> Result<Option<fs_err::File>, EngineErro
             Err(TryLockError::Error(source)) => Err(source),
         }
     });
-    taking.await.map_err(io::Error::from).and_then(|taken| taken).map_err(|source| EngineError::Io { operation: Operation::Lock(lock), source })
+    taking.await.map_err(io::Error::from).and_then(|taken| taken).map_err(|source| DeploymentError::Io { operation: Operation::Lock(lock), source })
 }
 
-async fn sweep(docker: Option<&Docker>, home: EngineHome<'_>, bound: NonZero<usize>) -> Result<(), NEVec<DriverError>> {
+async fn tidy(docker: Option<&Docker>, home: EngineHome<'_>, bound: NonZero<usize>) -> Result<(), NEVec<DriverError>> {
     let now = Timestamp::now();
     let trimming = async {
         let trim = trimmed(SYSTEM, home, &held(SYSTEM, home).await?, now);

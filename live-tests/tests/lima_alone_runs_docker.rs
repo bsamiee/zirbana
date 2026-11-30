@@ -17,9 +17,9 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::runtime::{Builder, Runtime};
 use tokio::time::Instant;
+use zirbana_deployment::{DeploymentError, locked};
 use zirbana_docker::{Docker, Guest, carried, file, guest, observe_guest, prepared, reached};
 use zirbana_document::{Name, Os, Size};
-use zirbana_drivers::{DriverError, locked};
 use zirbana_plan::{EngineHome, Own, kept};
 use zirbana_supervisor::{Status, decode_status, files, prefixed};
 
@@ -166,7 +166,7 @@ fn two_engine_starts_at_once_take_the_engine_s_lock_in_turn_and_leave_one_guest_
         }
         let left = Instant::now();
         drop(lock);
-        Ok::<_, DriverError>((entered, needed, left))
+        Ok::<_, DeploymentError>((entered, needed, left))
     };
     let (one, two) = runtime.block_on(future::join(start(), start()));
     let mut starts = [one.map_err(io::Error::other)?, two.map_err(io::Error::other)?];

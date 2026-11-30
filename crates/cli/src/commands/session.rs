@@ -2,19 +2,17 @@ use core::cell::{Cell, OnceCell, RefCell};
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::BTreeMap;
-use std::env;
 use std::error::Report;
 use std::io::{self, ErrorKind};
 use std::os::unix::process::parent_id;
 use std::path::Path;
-use std::process::Stdio;
 
 use derive_more::FromStrError;
 use futures::future::OptionFuture;
 use futures::stream::FuturesUnordered;
 use futures::{SinkExt as _, StreamExt as _};
 use jiff::fmt::friendly::SpanParser;
-use jsonrpsee_types::{ErrorCode, ErrorObject, ErrorObjectOwned, Id, Request, Response, ResponsePayload, TwoPointZero};
+use jsonrpsee_types::{ErrorCode, ErrorObject, ErrorObjectOwned, Id, Request, Response, ResponsePayload};
 use nonempty_collections::NEVec;
 use rustix::process::{Resource, Rlimit};
 use secrecy::ExposeSecret as _;
@@ -22,26 +20,21 @@ use serde::{Deserialize, Serialize};
 use serde_json::error::Category;
 use serde_json::value::RawValue;
 use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessesToUpdate, System};
-use tokio::net::unix::pipe;
 use tokio::net::{UnixListener, UnixStream};
-use tokio::process::Command;
 use tokio::sync::mpsc::error::SendError;
 use tokio::sync::oneshot::error::RecvError;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{self, Instant};
-use tokio_util::codec::{Framed, FramedRead, LinesCodec, LinesCodecError};
+use tokio_util::codec::{Framed, LinesCodecError};
+use zirbana_deployment::{DeploymentError, Exchange, Fact, Operation, Printed, VERSION, codec, held, locked, printed, processors, release_fixture, start_fixture, tried, unread};
 use zirbana_docker::{Docker, DockerError, endpoint, local, removed};
 use zirbana_document::{AttachMethod, FixtureParams, FixtureResult, HoldParams, Label, ReleaseParams, SYSTEM, ServeMethod, read};
-use zirbana_drivers::{locked, tried};
-use zirbana_plan::{EngineHome, Own, SESSION, Subfolder, kept};
+use zirbana_plan::{EngineHome, Own, kept};
 use zirbana_planner::session::{Counts, label};
 
-use crate::error::{EngineError, Exchange, Fact, Operation, Printed, Program};
-use crate::host::{Home, printed, processors, runtime, unread};
+use crate::host::{Home, runtime};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
-
-const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -74,11 +67,6 @@ pub(crate) struct Served {
 
 fn waited(text: &str) -> Result<Duration, jiff::Error> { SpanParser::new().parse_unsigned_duration(text) }
 
-fn codec() -> LinesCodec {
-    const LIMIT: usize = 1 << 20;
-    LinesCodec::new_with_max_length(LIMIT)
-}
-
 fn refusal(error: LinesCodecError) -> Result<ErrorCode, io::Error> {
     match error {
         LinesCodecError::MaxLineLengthExceeded => Ok(ErrorCode::OversizedRequest),
@@ -104,13 +92,13 @@ where T: Serialize + Clone {
     Response::new(outcome.map_or_else(ResponsePayload::error, ResponsePayload::success), id).to_string()
 }
 
-fn internal(error: &EngineError) -> ErrorObjectOwned { ErrorObject::owned(ErrorCode::InternalError.code(), Report::new(error).to_string(), None::<()>) }
+fn internal(error: &DeploymentError) -> ErrorObjectOwned { ErrorObject::owned(ErrorCode::InternalError.code(), Report::new(error).to_string(), None::<()>) }
 
-pub(crate) fn serve(Served { home: Home { home }, due, idle }: Served) -> Result<(), EngineError> {
-    rustix::process::setsid().map_err(|errno| EngineError::Io { operation: Operation::Detach, source: errno.into() })?;
+pub(crate) fn serve(Served { home: Home { home }, due, idle }: Served) -> Result<(), DeploymentError> {
+    rustix::process::setsid().map_err(|errno| DeploymentError::Io { operation: Operation::Detach, source: errno.into() })?;
     let (socket, lock) = (kept(EngineHome::User(&home), Own::Socket { version: VERSION }), kept(EngineHome::User(&home), Own::SessionLock { version: VERSION }));
     let reported = |payload: ResponsePayload<'_, &str>| printed(Printed::Start, format!("{}\n", Response::new(payload, Id::Null)).as_bytes());
-    let failed = |error: EngineError| {
+    let failed = |error: DeploymentError| {
         if let Err(unwritten) = reported(ResponsePayload::error(internal(&error))) {
             tracing::warn!(error = %Report::new(unwritten), "could not report the failure of its start");
         }
@@ -118,14 +106,14 @@ pub(crate) fn serve(Served { home: Home { home }, due, idle }: Served) -> Result
     };
     let files = rustix::process::getrlimit(Resource::Nofile);
     let raised = rustix::process::setrlimit(Resource::Nofile, Rlimit { current: files.maximum, ..files });
-    raised.map_err(|errno| failed(EngineError::Io { operation: Operation::Files, source: errno.into() }))?;
-    let held = tried(&lock, fs_err::File::try_lock).map_err(|error| failed(error.into()))?.ok_or_else(|| failed(EngineError::Locked { lock }))?;
+    raised.map_err(|errno| failed(DeploymentError::Io { operation: Operation::Files, source: errno.into() }))?;
+    let held = tried(&lock, fs_err::File::try_lock).map_err(failed)?.ok_or_else(|| failed(DeploymentError::Locked { lock }))?;
     let (runtime, bound) = (runtime().map_err(failed)?, processors().map_err(failed)?);
     let _exiting = runtime.block_on(async {
-        let listening: Result<_, EngineError> = try {
-            let reached = local(SYSTEM, EngineHome::User(&home)).await.map_err(EngineError::from)?;
-            let docker = reached.ok_or_else(|| EngineError::from(DockerError::Stopped { socket: endpoint(SYSTEM, EngineHome::User(&home)) }))?;
-            let unbound = |source| EngineError::Io { operation: Operation::Listen(socket.clone()), source };
+        let listening: Result<_, DeploymentError> = try {
+            let reached = local(SYSTEM, EngineHome::User(&home)).await.map_err(DeploymentError::from)?;
+            let docker = reached.ok_or_else(|| DeploymentError::from(DockerError::Stopped { socket: endpoint(SYSTEM, EngineHome::User(&home)) }))?;
+            let unbound = |source| DeploymentError::Io { operation: Operation::Listen(socket.clone()), source };
             match fs_err::tokio::remove_file(&socket).await {
                 Err(absent) if absent.kind() == ErrorKind::NotFound => (),
                 removal => removal.map_err(unbound)?,
@@ -140,7 +128,7 @@ pub(crate) fn serve(Served { home: Home { home }, due, idle }: Served) -> Result
     Ok(())
 }
 
-async fn served(listener: UnixListener, docker: &Docker, home: &Path, socket: &Path, bound: NonZero<usize>, mut counts: Counts) -> Result<fs_err::File, EngineError> {
+async fn served(listener: UnixListener, docker: &Docker, home: &Path, socket: &Path, bound: NonZero<usize>, mut counts: Counts) -> Result<fs_err::File, DeploymentError> {
     let ((hold, mut holds), (close, mut closes)) = (mpsc::unbounded_channel(), mpsc::unbounded_channel());
     let asked = |line: &str| -> (Id<'static>, Result<Label, ErrorObjectOwned>) {
         let request = match requested(line) {
@@ -193,7 +181,7 @@ async fn served(listener: UnixListener, docker: &Docker, home: &Path, socket: &P
     loop {
         let (wake, mut exited) = (counts.next().filter(|at| exiting.is_none() || !counts.idle(*at)), None);
         tokio::select! {
-            accepted = listener.accept() => connections.push(connected(accepted.map_err(|source| EngineError::Io { operation: Operation::Accept, source })?.0)),
+            accepted = listener.accept() => connections.push(connected(accepted.map_err(|source| DeploymentError::Io { operation: Operation::Accept, source })?.0)),
             Some(()) = connections.next() => {}
             Some((label, reply)) = holds.recv() => {
                 tracing::info!(%label, "held");
@@ -232,74 +220,20 @@ async fn served(listener: UnixListener, docker: &Docker, home: &Path, socket: &P
     }
 }
 
-pub(crate) async fn held(home: &Path, label: &Label) -> Result<(Framed<UnixStream, LinesCodec>, String), EngineError> {
-    fn parsed<'line, T>(line: &'line str, exchange: Exchange) -> Result<Response<'line, T>, EngineError>
-    where T: Deserialize<'line> + Clone {
-        read(line.as_bytes()).map_err(|source| EngineError::Decode { exchange, source })
-    }
-    async fn connected(socket: &Path) -> Result<Option<UnixStream>, EngineError> {
-        match UnixStream::connect(socket).await {
-            Ok(connection) => Ok(Some(connection)),
-            Err(absent) if matches!(absent.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => Ok(None),
-            Err(source) => Err(EngineError::Io { operation: Operation::Connect(socket.to_owned()), source }),
-        }
-    }
-    async fn started(home: &Path, socket: &Path) -> Result<UnixStream, EngineError> {
-        let starting = |source| EngineError::Io { operation: Operation::Start(Program::Session), source };
-        fs_err::tokio::create_dir_all(kept(EngineHome::User(home), Own::In(Subfolder::Logs))).await?;
-        let log = fs_err::tokio::OpenOptions::new().create(true).append(true).open(kept(EngineHome::User(home), Own::Log { name: SESSION })).await?.into_std().await.into_file();
-        let (writer, reader) = pipe::pipe().map_err(starting)?;
-        Command::new(env::current_exe().map_err(starting)?)
-            .args(["session", "serve", "--home"])
-            .arg(home)
-            .stdin(Stdio::null())
-            .stdout(writer.into_blocking_fd().map_err(starting)?)
-            .stderr(log)
-            .spawn()
-            .map_err(starting)?;
-        let line = time::timeout(Duration::from_secs(5), FramedRead::new(reader, codec()).next()).await.map_err(|elapsed| starting(elapsed.into()))?;
-        let line = line.transpose()?.ok_or(EngineError::Closed { exchange: Exchange::Start })?;
-        match parsed::<&str>(&line, Exchange::Start)?.payload {
-            ResponsePayload::Success(_) => UnixStream::connect(socket).await.map_err(|source| EngineError::Io { operation: Operation::Connect(socket.to_owned()), source }),
-            ResponsePayload::Error(answer) => Err(EngineError::Unserved { exchange: Exchange::Start, answer: answer.into_owned() }),
-        }
-    }
-    let (socket, guard) = (kept(EngineHome::User(home), Own::Socket { version: VERSION }), kept(EngineHome::User(home), Own::SocketLock { version: VERSION }));
-    let shared = locked(guard.clone(), fs_err::File::lock_shared).await?;
-    let (connection, _holding) = if let Some(connection) = connected(&socket).await? {
-        (connection, shared)
-    } else {
-        drop(shared);
-        let exclusive = locked(guard, fs_err::File::lock).await?;
-        let found = connected(&socket).await?;
-        let connection = if let Some(connection) = found { connection } else { started(home, &socket).await? };
-        (connection, exclusive)
-    };
-    let mut framed = Framed::new(connection, codec());
-    let params = serde_json::value::to_raw_value(&HoldParams { label: label.clone() })?;
-    framed.send(serde_json::to_string(&Request::borrowed(&ServeMethod::Hold.to_string(), Some(&params), Id::Number(0)))?).await?;
-    let answer = framed.next().await.transpose()?.ok_or(EngineError::Closed { exchange: Exchange::Hold })?;
-    match parsed::<Label>(&answer, Exchange::Hold)? {
-        Response { jsonrpc: Some(TwoPointZero), payload: ResponsePayload::Success(answered), id: Id::Number(0), extensions: _ } if *answered == *label => Ok((framed, answer)),
-        Response { jsonrpc: _, payload: ResponsePayload::Error(answer), id: _, extensions: _ } => Err(EngineError::Unserved { exchange: Exchange::Hold, answer: answer.into_owned() }),
-        Response { jsonrpc: _, payload: ResponsePayload::Success(_), id: _, extensions: _ } => Err(EngineError::Unheld { label: label.clone() }),
-    }
-}
-
-pub(crate) fn attach(home: &Path) -> Result<(), EngineError> {
+pub(crate) fn attach(home: &Path) -> Result<(), DeploymentError> {
     let caller = Pid::from_u32(parent_id());
-    let unlisted = |pid: Pid, source| EngineError::System { fact: Fact::Process(pid.as_u32()), source };
+    let unlisted = |pid: Pid, source| DeploymentError::System { fact: Fact::Process(pid.as_u32()), source };
     let mut system = System::new().map_err(|source| unlisted(caller, Some(source)))?;
     system.refresh_processes_specifics(ProcessesToUpdate::Some(&[caller]), false, ProcessRefreshKind::nothing());
     let runner = system.process(caller).and_then(Process::parent).ok_or_else(|| unlisted(caller, None))?;
     system.refresh_processes_specifics(ProcessesToUpdate::Some(&[runner]), false, ProcessRefreshKind::nothing());
     let start = system.process(runner).map(Process::start_time).filter(|start| *start > 0).ok_or_else(|| unlisted(runner, None))?;
     let mine = label(runner.as_u32(), start, rustix::process::getpgrp().as_raw_pid().cast_unsigned());
-    let relaying = |source| EngineError::Io { operation: Operation::Relay, source };
+    let relaying = |source| DeploymentError::Io { operation: Operation::Relay, source };
     let relayed = |sent: Result<(), LinesCodecError>| match sent {
         Ok(()) => Ok(()),
         Err(LinesCodecError::Io(source)) => unread(Err(source)).map_err(relaying),
-        Err(refused @ LinesCodecError::MaxLineLengthExceeded) => Err(EngineError::Line(refused)),
+        Err(refused @ LinesCodecError::MaxLineLengthExceeded) => Err(DeploymentError::Line(refused)),
     };
     let (runtime, bound) = (runtime()?, processors()?);
     let outcome = runtime.block_on(async {
@@ -311,7 +245,7 @@ pub(crate) fn attach(home: &Path) -> Result<(), EngineError> {
         let fixed = async |params: Option<&RawValue>| -> Result<FixtureResult, ErrorObjectOwned> {
             let asked = decoded::<FixtureParams>(params)?;
             let handle = next.replace(next.get() + 1);
-            let (taken, values) = Box::pin(fixture::started(&docker, home, &mine, handle, &root, &asked, bound)).await.map_err(|error| internal(&error))?;
+            let (taken, values) = Box::pin(start_fixture(&docker, home, &mine, handle, &root, &asked, bound)).await.map_err(|error| internal(&error))?;
             fixtures.borrow_mut().insert(handle, taken);
             let values = values.iter().map(|(property, value)| (*property, value.expose_secret().to_owned())).collect();
             Ok(FixtureResult { handle, values })
@@ -319,7 +253,7 @@ pub(crate) fn attach(home: &Path) -> Result<(), EngineError> {
         let released = async |params: Option<&RawValue>| -> Result<(), ErrorObjectOwned> {
             let ReleaseParams { handle } = decoded(params)?;
             let kept = fixtures.borrow_mut().remove(&handle).ok_or_else(|| ErrorObject::owned(ErrorCode::InvalidParams.code(), ErrorCode::InvalidParams.message(), Some("handle")))?;
-            Box::pin(fixture::released(&docker, kept)).await.map_err(|error| internal(&error))
+            Box::pin(release_fixture(&docker, kept)).await.map_err(|error| internal(&error))
         };
         let answered = async |line: String| -> String {
             let request = match requested(&line) {
@@ -346,7 +280,7 @@ pub(crate) fn attach(home: &Path) -> Result<(), EngineError> {
                     Some(Err(Err(error))) => return Err(relaying(error)),
                 },
                 Some(written) = answers.next() => relayed(lines.send(written).await)?,
-                Some(_) | None = session.next() => return Err(EngineError::Closed { exchange: Exchange::Hold }),
+                Some(_) | None = session.next() => return Err(DeploymentError::Closed { exchange: Exchange::Hold }),
             }
         }
         Ok(())
@@ -354,7 +288,3 @@ pub(crate) fn attach(home: &Path) -> Result<(), EngineError> {
     runtime.shutdown_background();
     outcome
 }
-
-// --- [COMPOSITION] ---------------------------------------------------------------------
-
-mod fixture;
