@@ -5,6 +5,7 @@ use std::error::Report;
 use futures::{StreamExt as _, stream};
 use http::Response;
 use http::header::{ACCEPT, WWW_AUTHENTICATE};
+use http_body_util::BodyExt as _;
 use hyper::body::Bytes;
 use itertools::Itertools as _;
 use nonempty_collections::NEVec;
@@ -57,10 +58,8 @@ where R: IntoIterator<Item = &'reference Reference> {
             let mut ask = Ask::Manifest { authorization: None };
             let pull = loop {
                 let sent = |source| DriverError::Sent { call: call.clone(), source };
-                let reply = request(&ask).send().await.map_err(sent)?;
-                let (status, headers) = (reply.status(), reply.headers().clone());
-                let mut answer = Response::new(reply.bytes().await.map_err(sent)?);
-                (*answer.status_mut(), *answer.headers_mut()) = (status, headers);
+                let (parts, body) = Response::from(request(&ask).send().await.map_err(sent)?).into_parts();
+                let answer = Response::from_parts(parts, body.collect().await.map_err(sent)?.to_bytes());
                 ask = match answered(reference, config, &ask, &answer).map_err(|unread| failed(&answer, unread))? {
                     Next::Ask(next) => next,
                     Next::Pull(planned) => break planned,

@@ -1,7 +1,7 @@
 use core::pin::pin;
-use core::time::Duration;
+use std::fs::Permissions;
 use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{self, Path, PathBuf};
 
 use atomic_write_file::AtomicWriteFile;
@@ -48,10 +48,7 @@ where S: AsyncRead + AsyncWrite + Unpin {
     answer.map_err(broken)
 }
 
-pub(crate) fn client(redirects: Policy) -> Result<Client, DriverError> {
-    const SILENCE: Duration = Duration::from_secs(30);
-    Client::builder().https_only(true).redirect(redirects).connect_timeout(SILENCE).read_timeout(SILENCE).build().map_err(DriverError::Client)
-}
+pub(crate) fn client(redirects: Policy) -> Result<Client, DriverError> { Client::builder().https_only(true).redirect(redirects).no_proxy().build().map_err(DriverError::Client) }
 
 pub(crate) async fn fetched(url: &'static str, sha256: [u8; 32]) -> Result<Vec<u8>, DriverError> {
     let call = Call::Fetch { url };
@@ -106,8 +103,12 @@ pub(crate) async fn installed(url: &'static str, sha256: [u8; 32], packed: Packe
 pub(crate) fn written<R>(file: &Path, mode: u32, mut source: R) -> io::Result<()>
 where R: Read {
     let file = path::absolute(file)?;
-    file.parent().map_or(Ok(()), fs_err::create_dir_all)?;
+    let folder = file.parent().unwrap_or(&file);
+    let missing = folder.ancestors().map(fs_err::exists).take_while(|held| !matches!(held, Ok(true))).try_fold(0, |count, held| held.map(|_| count + 1))?;
+    fs_err::create_dir_all(folder)?;
+    folder.ancestors().skip(1).take(missing).try_for_each(|parent| fs_err::File::open(parent)?.sync_all())?;
     let mut staged = AtomicWriteFile::options().preserve_mode(false).mode(mode).open(&file)?;
     io::copy(&mut source, &mut staged)?;
+    staged.set_permissions(Permissions::from_mode(mode))?;
     staged.commit()
 }
