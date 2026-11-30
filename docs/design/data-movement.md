@@ -110,7 +110,8 @@ Versioned targets:
 - Every object carries `Content-MD5` or a checksum header, since B2 drops a `PUT` with neither on a locked bucket
 - B2 key holding `writeFiles` hides a file by a plain `DELETE` with no `deleteFiles`, and the governance lock keeps each hidden version
 - Azure's default policy reaches each version an overwrite makes, and no version written before the policy
-- Lifecycle rules delete a noncurrent version the horizon after it became noncurrent, and never a current one, which leaves by expiry alone
+- Lifecycle rules, Azure's excepted, delete a noncurrent version the horizon after it turns noncurrent, never a current one, which expiry removes
+- Azure's expiry makes a current version previous, and its lifecycle rules skip immutable containers, so maintenance jobs delete previous versions
 
 Targets locked by prefix:
 - Whole-bucket R2 lock rules refuse pgBackRest's info file rewrites, so no rule covers a bucket
@@ -167,7 +168,7 @@ PostgreSQL:
 - Bundling took a full of 973 files on B2 from 634 s to 27.7 s
 - Release 2.60.1 of pgBackRest accepts 19.0, since its unreleased flag for 19 accepts 19.0's catalog version
 - `stanza-create`, `check`, a full backup, `verify`, and a point-in-time restore of 2.60.1 ran on 19.0
-- Tampered repositories restore on a versioned target by `--repo-target-time` of the newest untampered listing, read through the bucket's versions
+- Tampered repositories restore on a versioned target by `--repo=1` and `--repo-target-time` of the newest untampered listing, read through the bucket's versions
 - On a target locked by prefix they restore from the newest locked copy of both info files, put back at the stanza's root
 
 Buckets:

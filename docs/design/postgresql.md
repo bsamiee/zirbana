@@ -515,5 +515,6 @@ Each form states how it converts stored data across a major:
 - Region and `pg_version` are absent from a Neon project's update body, so a `major` raised there is a move
 - After a conversion by `pg_upgrade`, `vacuumdb --all --analyze-in-stages --missing-stats-only` analyzes what it carried no statistics for
 - Upgrade procedure reindexes each `bm25` index of `pg_textsearch` beside the full-text ones, its tokens coming from a text search configuration
+- Upgrade procedure recomputes each stored `tsvector` value beside its reindexes, since 19 parses text by the database's locale provider
 - Logical slots migrate only from 17.0 or later, each needing its output plugin listed in `output_plugin_libraries`
 - Objects using `JSON_ARRAY` or `JSON_OBJECT` in an index, generated column, or partition key, made on a 19 beta, are dropped before an upgrade
