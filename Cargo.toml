@@ -415,6 +415,7 @@ codegen-units = 1
 [profile.dist]  # The engine binary each registry package holds
 inherits = "release"
 panic = "abort"
+overflow-checks = true
 
 # --- [PATCHES] --------------------------------------------------------------------------
 # `sqlx` at the commit that holds one `hashbrown` and builds on every target, until the first release past 0.9.1, before a first publish.

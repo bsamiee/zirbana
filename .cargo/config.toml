@@ -15,6 +15,5 @@ feature-unification = "workspace" # A build of one package takes the features th
 [unstable]
 checksum-freshness  = true
 feature-unification = true
-fine-grain-locking  = true # Agents share one checkout, and a build locks its own units in place of the whole build folder
 gc                  = true
 bindeps             = true

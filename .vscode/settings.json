@@ -24,7 +24,6 @@
         "**/__pycache__/**": true,
         "**/dist/**": true,
         "**/node_modules/**": true,
-        ".scratch/**": true,
         "docs/research/**": true,
         "live-tests/tests/**/bin/**": true,
         "live-tests/tests/**/obj/**": true,
@@ -35,7 +34,6 @@
 
     "search.exclude": {
         "**/*.snap": true,
-        ".scratch": true,
         "Cargo.lock": true,
         "docs/research": true,
         "packages/javascript/zirbana/src/generated": true,

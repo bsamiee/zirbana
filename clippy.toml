@@ -6,7 +6,7 @@ avoid-breaking-exported-api = false
 
 # --- [DOCS]
 
-doc-valid-idents = ["..", "DigitalOcean", "OpenTofu", "PyO3", "SeaweedFS"] # Product names the specs write as plain words
+doc-valid-idents = ["..", "DigitalOcean", "PyO3", "SeaweedFS"] # Product names the specs write as plain words
 
 # --- [FORMS]
 
