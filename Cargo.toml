@@ -412,7 +412,7 @@ missing_crate_level_docs = "allow"  # Asks for `//!` docs atop every crate, name
 # --- [DYLINT]
 
 [workspace.metadata.dylint]
-libraries = [{ git = "https://github.com/bsamiee/Rasm", rev = "9803f27d29c84ee981913994a52aa3c47367ab3f", pattern = "tools/dylint" }]
+libraries = [{ git = "https://github.com/bsamiee/Rasm", rev = "887566c9e9ee19accc23ae1dc1424206c1296985", pattern = "tools/dylint" }]
 
 # --- [PROFILES] -------------------------------------------------------------------------
 
