@@ -11,8 +11,8 @@ use jiff::Timestamp;
 use nonempty_collections::{IntoNonEmptyIterator as _, NEVec, NonEmptyIterator as _};
 use rstest::rstest;
 use tokio::time;
-use zirbana_docker::{Change, Docker, DockerError, Label, PIN, Project, Unready, Wanted, changed, network, observe_daemon, project, reached, wanted};
-use zirbana_document::{DocumentError, Name, Os, decoded};
+use zirbana_docker::{Change, Docker, DockerError, Label, PIN, Project, Unready, Wanted, changed, labels, network, observe_daemon, reached, wanted};
+use zirbana_document::{DocumentError, Os, decoded};
 use zirbana_image::{AuthConfig, Authenticated, ImageError, resolve_images};
 use zirbana_plan::resolved;
 
@@ -61,7 +61,7 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<
     let document = decoded(document.as_bytes())?;
     let resources = resolved(&document, Os::Linux).map_err(|refusals| io::Error::other(format!("{refusals:?}")))?;
     let [container] = <[_; 1]>::try_from(resources.containers).map_err(|containers| io::Error::other(format!("{} containers where one is declared", containers.len())))?;
-    let project = project(&document.backend, &Name::try_new("local").map_err(io::Error::other)?);
+    let project = Project::Fixture { label: backend.parse().map_err(io::Error::other)?, own: None };
     let pinned = container.image.digest().ok_or_else(|| io::Error::other("the declared image names no digest"))?;
     let unread = Authenticated::Anonymous { digest: pinned.parse().map_err(io::Error::other)? };
     let answered = resolve_images([(&container.image, &unread)], Ok(AuthConfig::default()))?;
@@ -74,6 +74,8 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<
         &[],
         &BTreeMap::new(),
     )?;
+    let sessioned = declared.body.labels.clone().into_iter().flatten().chain(labels(&project)).collect();
+    let declared = Wanted { body: ContainerCreateBody { labels: Some(sessioned), ..declared.body }, ..declared };
     let wanted = match stop {
         Stop::Before => {
             let never = RestartPolicy { name: Some(RestartPolicyNameEnum::NO), maximum_retry_count: None };
@@ -99,6 +101,7 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<
     let server = ContainerCreateBody {
         image: Some(PORTS.to_owned()),
         entrypoint: Some(vec!["sh".to_owned(), "-c".to_owned(), script.to_owned()]),
+        labels: Some(labels(&project)),
         host_config: Some(HostConfig { network_mode: Some(format!("container:{}", wanted.name)), ..HostConfig::default() }),
         ..ContainerCreateBody::default()
     };

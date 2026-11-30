@@ -295,5 +295,5 @@ pub use endpoint::{Daemon, Docker, Gateway, HOST_NAME, Reach, Store, allocated, 
 pub use file::{archived, read, written};
 pub use guest::{Guest, LISTED, agent, carried, file, guest, observe_guest, prepared, running, steps};
 pub use probe::{DIGEST, PIN, gated, ready};
-pub use project::{HELPER, Label, Project, config_hash, containers, helper_labels, labelled, name, network, project, unit};
+pub use project::{HELPER, Label, Project, config_hash, containers, labelled, labels, name, network, project, unit};
 pub use sweep::{Sweep, SweepObservation, cleared, expiring_labels, observe_expiry, removed, renewing, swept};

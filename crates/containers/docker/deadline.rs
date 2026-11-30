@@ -21,7 +21,7 @@ use crate::convergence::{discarded, gone, identified, warned};
 use crate::download::staged;
 use crate::endpoint::Docker;
 use crate::probe::PIN;
-use crate::project::{Label, helper_labels, labelled};
+use crate::project::{Label, Project, labelled, labels};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -93,7 +93,7 @@ async fn accepted(docker: &Docker, id: &str, state: Option<ContainerSummaryState
     let body = ContainerCreateBody {
         image: Some(PIN.to_owned()),
         cmd: Some(["cat", "/proc/net/snmp"].map(str::to_owned).to_vec()),
-        labels: Some(helper_labels()),
+        labels: Some(labels(&Project::Helper)),
         host_config: Some(HostConfig { network_mode: Some(format!("container:{id}")), log_config: Some(log_config(Logs::default())), ..HostConfig::default() }),
         ..ContainerCreateBody::default()
     };

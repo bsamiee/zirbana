@@ -17,7 +17,7 @@ use tokio::net::{TcpStream, UnixListener, UnixStream};
 use tokio::process::Command;
 use tokio::task::JoinSet;
 use tokio::time;
-use zirbana_docker::{Docker, endpoint, local, reached};
+use zirbana_docker::{Docker, Project, endpoint, labels, local, reached};
 use zirbana_document::{Daemon, Os, Scope, decoded};
 use zirbana_plan::{EngineHome, Keep, Resources, resolved};
 use zirbana_supervisor::{Endpoint, Status, read_status};
@@ -69,7 +69,15 @@ pub(crate) async fn inner<T>(docker: &Docker, name: &str, image: &str, arguments
         let binding = PortBinding { host_ip: Some("127.0.0.1".to_owned()), host_port: None };
         let host_config = HostConfig { privileged: Some(true), port_bindings: Some([(PORT.to_owned(), Some(vec![binding]))].into()), ..HostConfig::default() };
         let cmd = Some(arguments.iter().map(|word| (*word).to_owned()).collect());
-        let body = ContainerCreateBody { image: Some(image.to_owned()), cmd, env: Some(vec!["DOCKER_TLS_CERTDIR=".to_owned()]), host_config: Some(host_config), ..ContainerCreateBody::default() };
+        let trial = Project::Fixture { label: name.parse().map_err(io::Error::other)?, own: None };
+        let body = ContainerCreateBody {
+            image: Some(image.to_owned()),
+            cmd,
+            env: Some(vec!["DOCKER_TLS_CERTDIR=".to_owned()]),
+            labels: Some(labels(&trial)),
+            host_config: Some(host_config),
+            ..ContainerCreateBody::default()
+        };
         docker.create_container(Some(CreateContainerOptions { name: Some(name.to_owned()), ..CreateContainerOptions::default() }), body).await?;
         docker.start_container(name, None).await?;
         let said = docker.logs(name, Some(LogsOptions { follow: true, stdout: true, stderr: true, ..LogsOptions::default() }));

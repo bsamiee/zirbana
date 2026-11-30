@@ -7,14 +7,14 @@ use std::io;
 use bollard::Docker;
 use bollard::errors::Error;
 use bollard::exec::{CreateExecOptions, StartExecResults};
-use bollard::models::{ContainerCreateBody, HostConfig, NetworkCreateRequest};
+use bollard::models::{ContainerCreateBody, HostConfig};
 use bollard::query_parameters::{LogsOptions, RemoveContainerOptions, RemoveImageOptions};
 use futures::TryStreamExt as _;
 use nonempty_collections::{IntoNonEmptyIterator as _, NonEmptyIterator as _};
 use secrecy::{ExposeSecret as _, SecretString};
 use strum::VariantArray as _;
 use tokio::time::{self, Instant};
-use zirbana_docker::{Change, Wanted, changed, observe_daemon, reached};
+use zirbana_docker::{Change, Project, Wanted, changed, labels, network, observe_daemon, reached};
 use zirbana_document::postgres::Extension;
 use zirbana_document::{Category, Generated, Member, Name, Probe, Ready, Service, ServiceMode, form};
 use zirbana_image::{Image, acquire};
@@ -56,6 +56,8 @@ async fn served<T>(case: &str, fronted: bool, run: impl AsyncFnOnce(&Docker, &st
     let wanted = Image::resolve(Member::Postgres, &observe_daemon(&docker).await.map_err(io::Error::other)?).map_err(io::Error::other)?;
     let instance = format!("zirbana-trial-image-{case}").parse::<Name>().map_err(io::Error::other)?;
     let (server, pooler) = (instance.to_string(), format!("{instance}-pooler"));
+    let trial = Project::Fixture { label: server.parse().map_err(io::Error::other)?, own: None };
+    let bridge = network(&trial);
     let forced = || Some(RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() });
     let swept = async || {
         for container in [&server, &pooler] {
@@ -64,7 +66,7 @@ async fn served<T>(case: &str, fronted: bool, run: impl AsyncFnOnce(&Docker, &st
                 Err(error) => return Err(error),
             }
         }
-        match docker.remove_network(&server).await {
+        match docker.remove_network(&bridge.name).await {
             Ok(()) | Err(Error::DockerResponseServerError { status_code: 404, message: _ }) => Ok(()),
             Err(error) => Err(error),
         }
@@ -75,7 +77,8 @@ async fn served<T>(case: &str, fronted: bool, run: impl AsyncFnOnce(&Docker, &st
             cmd: Some(container.command.iter().cloned().collect()),
             env: Some(container.env.values().map(|(variable, value)| format!("{variable}={}", value.expose_secret())).collect()),
             user: container.user.map(str::to_owned),
-            host_config: Some(HostConfig { network_mode: Some(server.clone()), ..HostConfig::default() }),
+            labels: Some(labels(&trial)),
+            host_config: Some(HostConfig { network_mode: Some(bridge.name.clone()), ..HostConfig::default() }),
             ..ContainerCreateBody::default()
         };
         let made = Wanted { name: name.to_owned(), body, started: false, gate: None, image: wanted.selector(), uploads: container.uploads.clone() };
@@ -106,7 +109,7 @@ async fn served<T>(case: &str, fronted: bool, run: impl AsyncFnOnce(&Docker, &st
     swept().await?;
     let outcome = async {
         acquire(&docker, &wanted).await.map_err(|failures| io::Error::other(failures.into_nonempty_iter().reduce(|_, last| last)))?;
-        docker.create_network(NetworkCreateRequest { name: server.clone(), ..NetworkCreateRequest::default() }).await?;
+        docker.create_network(bridge.clone()).await?;
         let secrets = BTreeMap::from([(Generated::Password, SecretString::from(PASSWORD))]);
         let member = form(Category::RelationalDatabase, Member::Postgres).ok_or_else(|| io::Error::other("the catalog gives PostgreSQL no machine form"))?;
         let laid = member.services(&instance, ServiceMode::Deployed, &secrets).map_err(|missing| io::Error::other(format!("the form lacks {missing:?}")))?;

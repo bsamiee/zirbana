@@ -15,7 +15,7 @@ use nodejs_semver::Version;
 use nonempty_collections::NEVec;
 use tokio::task;
 use validated::Validated;
-use zirbana_docker::{At, Docker, archived, discarded, gone, helper_labels, warned};
+use zirbana_docker::{At, Docker, Project, archived, discarded, gone, labels, warned};
 use zirbana_document::{Base, Crate, Dotnet, Package};
 use zirbana_plan::{EngineHome, Own, kept};
 
@@ -162,7 +162,7 @@ pub async fn evaluate(docker: &Docker, home: EngineHome<'_>, evaluation: Evaluat
         image: Some(image.to_owned()),
         cmd: Some(command.clone()),
         working_dir: Some(workdir),
-        labels: Some(helper_labels()),
+        labels: Some(labels(&Project::Helper)),
         host_config: Some(host_config),
         ..ContainerCreateBody::default()
     };

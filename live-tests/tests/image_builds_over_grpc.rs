@@ -9,7 +9,7 @@ use futures::TryStreamExt as _;
 use rstest::rstest;
 use tempfile::TempDir;
 use tokio::process::Command;
-use zirbana_docker::{Docker, dialed, observe_daemon, reached};
+use zirbana_docker::{Docker, Project, dialed, labels, observe_daemon, reached};
 use zirbana_document::{Base, SOURCE};
 use zirbana_image::{App, Build, Dockerfile, ImageError, Snapshot, build, serve_repository, snapshot, solve};
 
@@ -105,7 +105,8 @@ async fn an_app_builds_on_a_machine_s_docker_from_this_computer_s_snapshot_throu
     .await?;
     let ran = async {
         let held = stated(&docker, &tag).await?;
-        let body = ContainerCreateBody { image: Some(tag.clone()), cmd: Some(vec!["dist/server.js".to_owned()]), ..ContainerCreateBody::default() };
+        let trial = Project::Fixture { label: RUN.parse()?, own: None };
+        let body = ContainerCreateBody { image: Some(tag.clone()), cmd: Some(vec!["dist/server.js".to_owned()]), labels: Some(labels(&trial)), ..ContainerCreateBody::default() };
         docker.create_container(Some(CreateContainerOptions { name: Some(RUN.to_owned()), ..CreateContainerOptions::default() }), body).await?;
         docker.start_container(RUN, None).await?;
         docker.wait_container(RUN, None).try_collect::<Vec<_>>().await?;
