@@ -7,7 +7,7 @@ use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::error::Category;
 use url::Url;
 use zirbana_document::{Refusal, Registry, Rule};
-use zirbana_image::{Ask, AuthConfig, AuthConfigError, Authenticated, Authorization, Credential, Next, RegistryAuth, Unpaired, Unread, answered};
+use zirbana_image::{Ask, AuthConfig, AuthConfigError, Authenticated, Authorization, Credential, Next, RegistryAuth, Unpaired, Unread, read_answer};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -124,7 +124,7 @@ fn anonymous_bearer(url: Url) -> Ask<'static> { Ask::Manifest { authorization: S
 #[case::a_tag_under_an_anonymous_token(anonymous_bearer, TAGGED, DIGEST)]
 fn a_manifest_answered_anonymously_is_read_at_one_digest(#[case] asked: fn(Url) -> Ask<'static>, #[case] text: &str, #[case] want: &str) -> Result<(), Failure> {
     let (config, stated) = (held()?, answer(StatusCode::OK, &[("docker-content-digest", DIGEST)], "")?);
-    let read = answered(&text.parse::<Reference>()?, &config, &asked(Url::parse(TOKEN)?), &stated);
+    let read = read_answer(&text.parse::<Reference>()?, &config, &asked(Url::parse(TOKEN)?), &stated);
     assert_matches!(read, Ok(Next::Authenticated(Authenticated::Anonymous { digest })) if digest.as_ref() == want, "{text}: a tag at the digest its registry states, a digest at its own, and no credential though one is held");
     Ok(())
 }
@@ -135,7 +135,7 @@ fn a_manifest_answered_anonymously_is_read_at_one_digest(#[case] asked: fn(Url) 
 fn a_manifest_answered_with_no_readable_digest_names_its_header(#[case] stated: Option<&[u8]>) -> Result<(), Failure> {
     let config = AuthConfig::default();
     let answer = stated.into_iter().fold(Response::builder().status(StatusCode::OK), |built, bytes| built.header("docker-content-digest", bytes)).body("")?;
-    let read = answered(&TAGGED.parse::<Reference>()?, &config, &Ask::Manifest { authorization: None }, &answer);
+    let read = read_answer(&TAGGED.parse::<Reference>()?, &config, &Ask::Manifest { authorization: None }, &answer);
     assert_matches!(read, Err(Unread::Digestless { header }) if header == "docker-content-digest", "{stated:?}");
     Ok(())
 }
@@ -156,7 +156,7 @@ fn a_manifest_answered_with_no_readable_digest_names_its_header(#[case] stated: 
 )]
 fn a_bearer_challenge_asks_its_realm_for_an_anonymous_token_of_its_service_and_scope(#[case] headers: &[(&str, &str)], #[case] want: &str) -> Result<(), Failure> {
     let (config, challenged) = (held()?, answer(StatusCode::UNAUTHORIZED, headers, "")?);
-    let read = answered(&TAGGED.parse::<Reference>()?, &config, &Ask::Manifest { authorization: None }, &challenged);
+    let read = read_answer(&TAGGED.parse::<Reference>()?, &config, &Ask::Manifest { authorization: None }, &challenged);
     assert_matches!(read, Ok(Next::Ask(Ask::Token { url, credential: None })) if url.as_str() == want, "{headers:?}, with a credential of `ghcr.io` held");
     Ok(())
 }
@@ -166,7 +166,7 @@ fn a_bearer_challenge_asks_its_realm_for_an_anonymous_token_of_its_service_and_s
 #[case::forbidden_with_no_challenge(StatusCode::FORBIDDEN, &[])]
 fn a_manifest_refused_under_no_bearer_challenge_is_asked_again_under_the_held_credential(#[case] status: StatusCode, #[case] headers: &[(&str, &str)]) -> Result<(), Failure> {
     let (config, refused) = (held()?, answer(status, headers, "")?);
-    let read = answered(&TAGGED.parse::<Reference>()?, &config, &Ask::Manifest { authorization: None }, &refused);
+    let read = read_answer(&TAGGED.parse::<Reference>()?, &config, &Ask::Manifest { authorization: None }, &refused);
     assert_matches!(read, Ok(Next::Ask(Ask::Manifest { authorization: Some(Authorization::Basic { credential }) })) if *credential == aladdin()?, "{status} under {headers:?}");
     Ok(())
 }
@@ -178,7 +178,7 @@ fn a_manifest_refused_under_no_bearer_challenge_is_asked_again_under_the_held_cr
 #[case::a_realm_that_is_no_url(&[("www-authenticate", r#"Bearer realm="/token",service="ghcr.io""#)], 1)]
 fn a_refusal_with_no_readable_challenge_carries_each_parse_failure(#[case] headers: &[(&str, &str)], #[case] failures: usize) -> Result<(), Failure> {
     let (config, refused) = (held()?, answer(StatusCode::UNAUTHORIZED, headers, "")?);
-    let read = answered(&TAGGED.parse::<Reference>()?, &config, &Ask::Manifest { authorization: None }, &refused);
+    let read = read_answer(&TAGGED.parse::<Reference>()?, &config, &Ask::Manifest { authorization: None }, &refused);
     assert_matches!(read, Err(Unread::Unchallenged { broken }) if broken.len() == failures, "{headers:?}, with a credential of `ghcr.io` held");
     Ok(())
 }
@@ -189,7 +189,7 @@ fn a_refusal_with_no_readable_challenge_carries_each_parse_failure(#[case] heade
 #[case::both_as_docker_hub_answers(r#"{"token":"abc","access_token":"abc","expires_in":300,"issued_at":"2026-11-27T00:00:00Z"}"#)]
 fn a_granted_token_asks_for_the_manifest_again_bearing_it(#[case] body: &'static str) -> Result<(), Failure> {
     let (config, granted) = (held()?, answer(StatusCode::OK, &[], body)?);
-    let read = answered(&TAGGED.parse::<Reference>()?, &config, &anonymous_token(Url::parse(TOKEN)?), &granted);
+    let read = read_answer(&TAGGED.parse::<Reference>()?, &config, &anonymous_token(Url::parse(TOKEN)?), &granted);
     assert_matches!(
         read,
         Ok(Next::Ask(Ask::Manifest { authorization: Some(Authorization::Bearer { token, url, credential: None }) })) if token.expose_secret() == "abc" && url.as_str() == TOKEN,
@@ -203,7 +203,7 @@ fn a_granted_token_asks_for_the_manifest_again_bearing_it(#[case] body: &'static
 #[case::no_json("<html>denied</html>")]
 fn a_token_answer_holding_no_token_is_refused_as_undecoded(#[case] body: &'static str) -> Result<(), Failure> {
     let (config, granted) = (held()?, answer(StatusCode::OK, &[], body)?);
-    let read = answered(&TAGGED.parse::<Reference>()?, &config, &anonymous_token(Url::parse(TOKEN)?), &granted);
+    let read = read_answer(&TAGGED.parse::<Reference>()?, &config, &anonymous_token(Url::parse(TOKEN)?), &granted);
     assert_matches!(read, Err(Unread::Undecoded { source: _ }), "{body}");
     Ok(())
 }
@@ -215,7 +215,7 @@ fn a_token_answer_holding_no_token_is_refused_as_undecoded(#[case] body: &'stati
 #[case::manifest_under_the_token_forbidden(anonymous_bearer, StatusCode::FORBIDDEN)]
 fn an_anonymous_token_refused_asks_for_one_under_the_held_credential(#[case] asked: fn(Url) -> Ask<'static>, #[case] status: StatusCode) -> Result<(), Failure> {
     let (config, refused) = (held()?, answer(status, &[], "")?);
-    let read = answered(&TAGGED.parse::<Reference>()?, &config, &asked(Url::parse(TOKEN)?), &refused);
+    let read = read_answer(&TAGGED.parse::<Reference>()?, &config, &asked(Url::parse(TOKEN)?), &refused);
     assert_matches!(read, Ok(Next::Ask(Ask::Token { url, credential: Some(credential) })) if url.as_str() == TOKEN && *credential == aladdin()?, "{status}, with no `WWW-Authenticate`");
     Ok(())
 }
@@ -232,7 +232,7 @@ fn an_anonymous_refusal_with_no_credential_of_its_host_held_is_a_pull_that_host_
     #[case] headers: &[(&str, &str)],
 ) -> Result<(), Failure> {
     let (config, refused, ghcr) = (AuthConfig::default(), answer(status, headers, "")?, Registry::try_new("ghcr.io")?);
-    let read = answered(&TAGGED.parse::<Reference>()?, &config, &asked(Url::parse(TOKEN)?), &refused);
+    let read = read_answer(&TAGGED.parse::<Reference>()?, &config, &asked(Url::parse(TOKEN)?), &refused);
     assert_matches!(read, Ok(Next::Authenticated(Authenticated::Unauthorized { host })) if host == ghcr, "{status} under {headers:?}");
     Ok(())
 }
@@ -240,7 +240,7 @@ fn an_anonymous_refusal_with_no_credential_of_its_host_held_is_a_pull_that_host_
 #[test]
 fn a_token_granted_to_the_held_credential_is_borne_under_that_credential() -> Result<(), Failure> {
     let (config, credential, granted) = (held()?, aladdin()?, answer(StatusCode::OK, &[], r#"{"token":"abc"}"#)?);
-    let read = answered(&TAGGED.parse::<Reference>()?, &config, &Ask::Token { url: Url::parse(TOKEN)?, credential: Some(&credential) }, &granted);
+    let read = read_answer(&TAGGED.parse::<Reference>()?, &config, &Ask::Token { url: Url::parse(TOKEN)?, credential: Some(&credential) }, &granted);
     assert_matches!(
         read,
         Ok(Next::Ask(Ask::Manifest { authorization: Some(Authorization::Bearer { token, url: _, credential: Some(signer) }) })) if token.expose_secret() == "abc" && *signer == aladdin()?,
@@ -257,7 +257,7 @@ fn a_manifest_read_under_the_held_credential_is_a_pull_signed_by_its_host() -> R
     let bearer = Authorization::Bearer { token: SecretString::from("abc"), url: Url::parse(TOKEN)?, credential: Some(&credential) };
     let signed = [Ask::Manifest { authorization: Some(Authorization::Basic { credential: &credential }) }, Ask::Manifest { authorization: Some(bearer) }];
     for asked in &signed {
-        assert_matches!(answered(&reference, &config, asked, &stated), Ok(Next::Authenticated(pull)) if pull == want, "{asked:?}");
+        assert_matches!(read_answer(&reference, &config, asked, &stated), Ok(Next::Authenticated(pull)) if pull == want, "{asked:?}");
     }
     Ok(())
 }
@@ -275,7 +275,7 @@ fn a_held_credential_refused_ends_the_read_as_the_registry_s_own_answer(#[case] 
         Ask::Manifest { authorization: Some(bearer) },
     ];
     for asked in &signed {
-        assert_matches!(answered(&reference, &config, asked, &refused), Err(Unread::Status), "{status} to {asked:?}");
+        assert_matches!(read_answer(&reference, &config, asked, &refused), Err(Unread::Status), "{status} to {asked:?}");
     }
     Ok(())
 }
@@ -286,7 +286,7 @@ fn a_held_credential_refused_ends_the_read_as_the_registry_s_own_answer(#[case] 
 #[case::a_manifest_lacking_under_the_token(anonymous_bearer, StatusCode::NOT_FOUND)]
 fn an_answer_no_credential_would_change_is_the_registry_s_own(#[case] asked: fn(Url) -> Ask<'static>, #[case] status: StatusCode) -> Result<(), Failure> {
     let (config, answered_with) = (held()?, answer(status, &[], "")?);
-    let read = answered(&TAGGED.parse::<Reference>()?, &config, &asked(Url::parse(TOKEN)?), &answered_with);
+    let read = read_answer(&TAGGED.parse::<Reference>()?, &config, &asked(Url::parse(TOKEN)?), &answered_with);
     assert_matches!(read, Err(Unread::Status), "{status}, with a credential of `ghcr.io` held");
     Ok(())
 }

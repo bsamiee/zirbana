@@ -12,7 +12,7 @@ use zirbana_docker::{DockerError, ProjectObservation, Record, changed, observe_d
 use zirbana_document::{Document, DocumentError, Name, Os, Refusal, decoded};
 use zirbana_drivers::DriverError;
 use zirbana_executor::applied;
-use zirbana_image::{AuthConfig, ImageError, acquired, acquisitions, images, read, selector};
+use zirbana_image::{AuthConfig, ImageError, acquire, read_manifests, resolve_images, select_acquisitions};
 use zirbana_plan::{EngineHome, Own, kept, resolved};
 
 use crate::support::endpoint::guested;
@@ -72,17 +72,17 @@ async fn traffic_past_the_floor_renews_the_deadline_of_an_expiring_container_and
         let project = project(&document.backend, &Name::try_new("local").map_err(io::Error::other)?);
         let (seen, gateway) = (observe_project(&docker, &project, const { NonZero::new(1).unwrap() }).await.map_err(Unrenewed::Containers)?, observe_daemon(&docker).await?.gateway);
         let containers = resolved(document, system).map_err(Unrenewed::Resolved)?.containers;
-        let pulls = read(containers.iter().map(|container| &container.image), &AuthConfig::default(), NonZero::<usize>::MIN).await.map_err(Unrenewed::Images)?;
-        let answered = images(pulls.iter().map(|(reference, pull)| (*reference, pull)), Ok(&AuthConfig::default()))?;
+        let pulls = read_manifests(containers.iter().map(|container| &container.image), &AuthConfig::default(), NonZero::<usize>::MIN).await.map_err(Unrenewed::Images)?;
+        let answered = resolve_images(pulls.iter().map(|(reference, pull)| (*reference, pull)), Ok(AuthConfig::default()))?;
         let wanting = containers.iter().map(|container| {
             let image = answered.get(&container.image).ok_or_else(|| Unrenewed::Imageless(container.image.clone()))?;
-            Ok::<_, Unrenewed>(wanted(&project, container, gateway, &selector(image), now, &seen.containers, &BTreeMap::new())?)
+            Ok::<_, Unrenewed>(wanted(&project, container, gateway, &image.selector(), now, &seen.containers, &BTreeMap::new())?)
         });
         let wanted = wanting.collect::<Result<Vec<_>, _>>()?;
         let steps = planned(&project, &wanted, &[], &seen)?;
-        let needed = acquisitions(&steps, answered.values());
+        let needed = select_acquisitions(&steps, answered.values());
         let contained =
-            applied::<_, _, DriverError>(async |image| acquired(&docker, &image).await, async |change| Box::pin(changed(&docker, change)).await, const { NonZero::new(1).unwrap() }, needed, steps);
+            applied::<_, _, DriverError>(async |image| acquire(&docker, &image).await, async |change| Box::pin(changed(&docker, change)).await, const { NonZero::new(1).unwrap() }, needed, steps);
         contained.await.map_err(Unrenewed::Drivers)
     };
     let labelled = async || {

@@ -32,12 +32,10 @@ use url::{Host, Url};
 use zirbana_docker::{Docker, HOST_NAME, Label, Reach, gone, opened};
 use zirbana_document::{SOURCE, SOURCE_DATE_EPOCH};
 
-use crate::acquisition::{pulled, spelled};
+use crate::acquisition::{pull, spell_platform};
 use crate::recipe::Dockerfile;
 use crate::snapshot::{RepositoryServer, SNAPSHOTS, Snapshot};
 use crate::{Call, ImageError};
-
-// --- [CONSTANTS] -----------------------------------------------------------------------
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -70,7 +68,7 @@ impl Service<Request<Body>> for Connection {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn built(docker: &Docker, app: &App<'_>) -> Result<Digest, ImageError> {
+pub async fn build(docker: &Docker, app: &App<'_>) -> Result<Digest, ImageError> {
     let App { dockerfile: Dockerfile { text, bases }, builder, platform, snapshot, served, env, rebuild, name } = *app;
     let host: Host<&str> = match docker.reach() {
         Reach::Guest(_) => Host::Domain("host.lima.internal"),
@@ -92,10 +90,10 @@ pub async fn built(docker: &Docker, app: &App<'_>) -> Result<Digest, ImageError>
         snapshot.revision.map(|revision| (ANNOTATION_REVISION.to_owned(), revision.to_string())),
     );
     let attributes = arguments.map(|(key, value)| (format!("build-arg:{key}"), value)).chain(labels.map(|(key, value)| (format!("label:{key}"), value)));
-    Box::pin(solved(docker, text, bases.iter().copied(), builder, platform, attributes, name)).await
+    Box::pin(solve(docker, text, bases.iter().copied(), builder, platform, attributes, name)).await
 }
 
-pub async fn solved(
+pub async fn solve(
     docker: &Docker,
     dockerfile: &str,
     bases: impl IntoIterator<Item = &str>,
@@ -119,13 +117,13 @@ pub async fn solved(
             manifested.unwrap_or_else(|| read(image.os, image.architecture).into_iter().collect())
         });
         if !held.contains(&(wanted.os().clone(), wanted.architecture().clone())) {
-            pulled(docker, base, Some(wanted), None).await?;
+            pull(docker, base, Some(wanted), None).await?;
         }
     }
     let mkfile = FileActionMkFile { path: "/Dockerfile".to_owned(), mode: 0o644, data: dockerfile.as_bytes().to_vec(), owner: None, timestamp: -1 };
     let action = FileAction { input: -1, secondary_input: -1, output: 0, action: Some(Action::Mkfile(mkfile)) };
     let file = Op { constraints: Some(WorkerConstraints::default()), op: Some(op::Op::File(FileOp { actions: vec![action] })), ..Op::default() }.encode_to_vec();
-    let made = hashed(&file).to_string();
+    let made = hash(&file).to_string();
     let returned = Op { inputs: vec![Input { digest: made.clone(), index: 0 }], ..Op::default() }.encode_to_vec();
     let metadata = OpMetadata { caps: BTreeMap::from([("file.base".to_owned(), true)]), ..OpMetadata::default() };
     let definition = Definition { def: vec![file, returned], metadata: BTreeMap::from([(made, metadata)]), source: None };
@@ -134,14 +132,15 @@ pub async fn solved(
     let request = SolveRequest {
         r#ref: reference.clone(),
         frontend: "dockerfile.v0".to_owned(),
-        frontend_attrs: iter::chain(attributes, [("platform".to_owned(), spelled(platform))]).collect(),
+        frontend_attrs: iter::chain(attributes, [("platform".to_owned(), spell_platform(platform))]).collect(),
         frontend_inputs: HashMap::from([("dockerfile".to_owned(), definition)]),
         exporters: vec![Exporter { r#type: "moby".to_owned(), attrs: exported.into() }],
         ..SolveRequest::default()
     };
     let call = || Call::Solve { name: name.to_owned() };
     let exchanged = |source| ImageError::Exchange { call: call(), source };
-    let origin = Uri::builder().scheme(Scheme::HTTP).authority(HOST_NAME).path_and_query("/").build().map_err(|source| ImageError::Request { call: call(), source })?;
+    #[expect(clippy::expect_used, reason = "`http`, the host name Docker's own transport names, and `/` form an absolute URI")]
+    let origin = Uri::builder().scheme(Scheme::HTTP).authority(HOST_NAME).path_and_query("/").build().expect("the origin of Docker's gRPC server");
     let (stream, mut ended) = opened(docker.reach()).await?;
     let mut carried = |source: hyper::Error| match ended.as_mut().map(oneshot::Receiver::try_recv) {
         Some(Ok(Some(failed))) => ImageError::from(failed),
@@ -163,7 +162,7 @@ pub async fn solved(
     digest.parse::<Digest>().map_err(|source| ImageError::Misdigested { call: call(), found: digest.clone(), source })
 }
 
-pub(crate) fn hashed(bytes: &[u8]) -> Digest {
+pub(crate) fn hash(bytes: &[u8]) -> Digest {
     #[expect(clippy::expect_used, reason = "`hex::encode` of a SHA-256 writes the 64 lowercase hex digits a `Sha256Digest` holds")]
     let digest = hex::encode(Hash::hash(bytes)).parse::<Sha256Digest>().expect("a SHA-256 digest");
     Digest::from(digest)

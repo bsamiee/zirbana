@@ -22,7 +22,7 @@ use zirbana_docker::{
     Change, Daemon, DockerError, Gateway, Held, Holder, ImageSelector, Project, ProjectObservation, Record, Steps, Store, Wanted, allocated, config_hash, endpoint, outdated, planned, project, wanted,
 };
 use zirbana_document::{Container, Digests, DocumentError, Member, Name, Os, Refusal, Registry};
-use zirbana_image::{AuthConfig, AuthConfigError, Authenticated, Image, ImageError, ImageSource, RegistryAuth, acquisitions, image, images, referenced, registry, selector, tunnelled};
+use zirbana_image::{AuthConfig, AuthConfigError, Authenticated, Image, ImageError, ImageSource, RegistryAuth, resolve_images, select_acquisitions, want_registry};
 use zirbana_plan::{EngineHome, Keep, resolved};
 
 use crate::document::decode;
@@ -116,8 +116,8 @@ fn wanted_of(container: &Container<Keep>, system: Os, observed: &[ContainerInspe
         Os::Linux => Gateway::Bridge(BRIDGE),
         Os::Macos => Gateway::Lima,
     };
-    let read = images([(&container.image, &Authenticated::Anonymous { digest: DIGEST.parse()? })], Ok(&AuthConfig::default()))?;
-    let selected = selector(read.get(&container.image).ok_or_else(|| Failure::Imageless(container.image.clone()))?);
+    let read = resolve_images([(&container.image, &Authenticated::Anonymous { digest: DIGEST.parse()? })], Ok(AuthConfig::default()))?;
+    let selected = read.get(&container.image).ok_or_else(|| Failure::Imageless(container.image.clone()))?.selector();
     Ok(wanted(&tools()?, container, gateway, &selected, NOW, observed, records)?)
 }
 
@@ -318,12 +318,12 @@ fn held_container_is_planned_from_its_labels_and_the_settings_docker_changes_in_
 #[case::probed_by_its_health_check(r#","keep":{"ready":{"exec":["true"]}}"#, &[(IMAGE, DIGEST)])]
 fn first_container_of_a_project_takes_its_pulls_and_network_before_it(#[case] fields: &str, #[case] pulls: &[(&str, &str)]) -> Result<(), Failure> {
     let search = search(fields, Os::Linux)?;
-    let pulled = pulls.iter().map(|(name, digest)| referenced(name, digest)).collect::<Vec<_>>();
+    let pulled = pulls.iter().map(|(name, digest)| Image::from_reference(name, digest)).collect::<Vec<_>>();
     let bridge =
         NetworkCreateRequest { name: "zirbana.tools.local".to_owned(), driver: Some("bridge".to_owned()), labels: Some(labels([("zirbana.project", PROJECT)])), ..NetworkCreateRequest::default() };
     let want = Steps { prepared: vec![Change::CreateNetwork(bridge)], waves: vec![vec![Change::Create(search.clone())]], cleared: Vec::new() };
     let steps = planned(&tools()?, slice::from_ref(&search), &[], &ProjectObservation::default())?;
-    let acquired = acquisitions(&steps, [&referenced(IMAGE, DIGEST)]);
+    let acquired = select_acquisitions(&steps, [&Image::from_reference(IMAGE, DIGEST)]);
     assert_eq!((acquired, steps), (pulled, want), "fields: {fields}");
     Ok(())
 }
@@ -449,15 +449,19 @@ fn app_image_is_pulled_through_the_tunnel_at_its_manifest_and_held_under_its_sto
     let daemon = Daemon { platform: platform("amd64")?, store, loopback: true, gateway: Gateway::Lima };
     let reference = "127.0.0.1:43901/tools/web@sha256:1111111111111111111111111111111111111111111111111111111111111111".to_owned();
     let want = Image { name: held.to_owned(), digest: held.parse()?, routes: nev![ImageSource::Registry { reference, signer: None }] };
-    assert_eq!(tunnelled(&Name::try_new("tools")?, &Name::try_new("web")?, 43901, &digests, &daemon)?, want, "the image of `web` on {store:?}");
+    assert_eq!(Image::from_tunnel(&Name::try_new("tools")?, &Name::try_new("web")?, 43901, &digests, &daemon)?, want, "the image of `web` on {store:?}");
     let untunnelled = Daemon { loopback: false, ..daemon };
-    assert_matches!(tunnelled(&Name::try_new("tools")?, &Name::try_new("web")?, 43901, &digests, &untunnelled), Err(ImageError::Untunnelled), "a Docker that pulls no plain HTTP from loopback");
+    assert_matches!(
+        Image::from_tunnel(&Name::try_new("tools")?, &Name::try_new("web")?, 43901, &digests, &untunnelled),
+        Err(ImageError::Untunnelled),
+        "a Docker that pulls no plain HTTP from loopback"
+    );
     Ok(())
 }
 
 #[test]
 fn member_built_here_is_pulled_from_each_registry_at_its_manifest_then_built_and_held_under_its_stores_digest() -> Result<(), Failure> {
-    let on = |arch: &str, store| Ok::<_, Failure>(image(Member::Postgres, &Daemon { platform: platform(arch)?, store, loopback: true, gateway: Gateway::Lima }));
+    let on = |arch: &str, store| Ok::<_, Failure>(Image::resolve(Member::Postgres, &Daemon { platform: platform(arch)?, store, loopback: true, gateway: Gateway::Lima }));
     let (containerd, graph) = (on("arm64", Store::Containerd)??, on("arm64", Store::Graph)??);
     let routes = containerd.routes.iter().map(ImageSource::to_string).collect::<Vec<_>>();
     let [ghcr, docker] = ["ghcr.io/bsamiee/zirbana-postgres:19", "docker.io/bsamiee/zirbana-postgres:19"].map(|repository| format!("{repository}@{}", containerd.name));
@@ -471,7 +475,7 @@ fn member_built_here_is_pulled_from_each_registry_at_its_manifest_then_built_and
 #[test]
 fn engines_registry_is_pulled_at_its_pin_and_publishes_on_loopback_alone_over_its_own_volume_with_bounded_logs() -> Result<(), Failure> {
     const DISTRIBUTION: &str = "ghcr.io/distribution/distribution:3.1.2@sha256:d106962e6fe3fa69c178cec77eeeee5edb626b8df6535b7bd6b95e658a0a5ca9";
-    let wanted = registry(Gateway::Bridge(BRIDGE))?;
+    let wanted = want_registry(Gateway::Bridge(BRIDGE))?;
     let image = ImageSelector { name: DISTRIBUTION.to_owned(), digest: "sha256:d106962e6fe3fa69c178cec77eeeee5edb626b8df6535b7bd6b95e658a0a5ca9".parse()? };
     let loopback = PortBinding { host_ip: Some("127.0.0.1".to_owned()), host_port: None };
     let volume = Mount { target: Some("/var/lib/registry".to_owned()), source: Some("zirbana.registry.distribution".to_owned()), typ: Some(MountType::VOLUME), ..Mount::default() };
@@ -495,7 +499,7 @@ fn engines_registry_is_pulled_at_its_pin_and_publishes_on_loopback_alone_over_it
     Ok(())
 }
 
-fn pulled_at_three_registries(decoded: Result<&AuthConfig, &AuthConfigError>) -> Result<Result<(), ImageError>, Failure> {
+fn pulled_at_three_registries(decoded: Result<AuthConfig, AuthConfigError>) -> Result<Result<(), ImageError>, Failure> {
     let [public, hub, ghcr] = ["busybox:1.37.0", "docker.io/bsamiee/zirbana-trial-private:1", "ghcr.io/bsamiee/zirbana-trial-private:1"].map(str::parse::<Reference>);
     let (public, hub, ghcr) = (public?, hub?, ghcr?);
     let (anonymous, at_hub, at_ghcr) = (
@@ -503,12 +507,12 @@ fn pulled_at_three_registries(decoded: Result<&AuthConfig, &AuthConfigError>) ->
         Authenticated::Unauthorized { host: Registry::try_new("docker.io")? },
         Authenticated::Unauthorized { host: Registry::try_new("ghcr.io")? },
     );
-    Ok(images([(&ghcr, &at_ghcr), (&public, &anonymous), (&hub, &at_hub)], decoded).map(drop))
+    Ok(resolve_images([(&ghcr, &at_ghcr), (&public, &anonymous), (&hub, &at_hub)], decoded).map(drop))
 }
 
 #[test]
 fn a_pull_a_registry_signs_with_no_credential_held_is_refused_naming_each_image_and_its_registry() -> Result<(), Failure> {
-    let refused = pulled_at_three_registries(Ok(&AuthConfig::default()))?;
+    let refused = pulled_at_three_registries(Ok(AuthConfig::default()))?;
     assert_matches!(
         &refused,
         Err(ImageError::Refused(refusals)) if refusals.iter().map(Refusal::to_string).eq([
@@ -523,7 +527,7 @@ fn a_pull_a_registry_signs_with_no_credential_held_is_refused_naming_each_image_
 #[test]
 fn a_pull_a_registry_signs_beside_a_held_value_that_does_not_decode_is_refused_naming_each_image_and_the_decode() -> Result<(), Failure> {
     let undecoded = r#"{"auths":{"ghcr.io":"Aladdin:open sesame"}}"#.parse::<AuthConfig>();
-    let refused = pulled_at_three_registries(undecoded.as_ref())?;
+    let refused = pulled_at_three_registries(undecoded)?;
     assert_matches!(
         &refused,
         Err(unsigned @ ImageError::Unsigned { pulls: _, source: AuthConfigError::Unread { path, category: Category::Data } })
@@ -540,7 +544,7 @@ fn a_pull_a_registry_signs_beside_a_held_value_that_does_not_decode_is_refused_n
 fn a_held_value_that_does_not_decode_leaves_a_plan_that_signs_nothing_to_run() -> Result<(), Failure> {
     let undecoded = r#"{"auths":{"ghcr.io":"Aladdin:open sesame"}}"#.parse::<AuthConfig>();
     let public = "busybox:1.37.0".parse::<Reference>()?;
-    let read = images([(&public, &Authenticated::Anonymous { digest: DIGEST.parse()? })], undecoded.as_ref())?;
+    let read = resolve_images([(&public, &Authenticated::Anonymous { digest: DIGEST.parse()? })], undecoded)?;
     let want = Image { name: IMAGE.to_owned(), digest: DIGEST.parse()?, routes: nev![ImageSource::Registry { reference: IMAGE.to_owned(), signer: None }] };
     assert_eq!(read.get(&public), Some(&want), "`busybox:1.37.0` read anonymously beside a value refused at `auths.ghcr.io`");
     Ok(())
@@ -555,11 +559,11 @@ fn a_signed_pull_carries_its_signer_into_the_pull_and_prints_only_its_host() -> 
     }
     let container = row("search", "", Os::Linux)?;
     let pulled = Authenticated::Signed { digest: DIGEST.parse()?, signer: signer()? };
-    let read = images([(&container.image, &pulled)], Ok(&AuthConfig::default()))?;
-    let selected = selector(read.get(&container.image).ok_or_else(|| Failure::Imageless(container.image.clone()))?);
+    let read = resolve_images([(&container.image, &pulled)], Ok(AuthConfig::default()))?;
+    let selected = read.get(&container.image).ok_or_else(|| Failure::Imageless(container.image.clone()))?.selector();
     let search = wanted(&tools()?, &container, Gateway::Bridge(BRIDGE), &selected, NOW, &[], &BTreeMap::new())?;
     let steps = planned(&tools()?, slice::from_ref(&search), &[], &ProjectObservation::default())?;
-    let acquired = acquisitions(&steps, read.values());
+    let acquired = select_acquisitions(&steps, read.values());
     let route = ImageSource::Registry { reference: IMAGE.to_owned(), signer: Some(signer()?) };
     #[cfg_attr(dylint_lib = "rasm_lints", expect(stringified_error, reason = "What its `Debug` prints is the behavior under test, which shows no credential"))]
     let shown = format!("{acquired:?}");

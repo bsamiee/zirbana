@@ -10,8 +10,9 @@ use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_with::{DefaultOnNull, DisplayFromStr, serde_as};
 
-use crate::closure::{Closure, ClosureError, Evaluation, Images, Input, inside, nearest, stated};
-use crate::recipe::repo;
+use crate::ImageError;
+use crate::closure::{Closure, Evaluation, Images, Input, find_above, join, spell_path};
+use crate::recipe::in_repo;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -74,7 +75,7 @@ struct Graph {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) async fn read<E>(project: &Path, snapshot: &BTreeMap<String, Vec<u8>>, run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<Closure, E>
-where E: From<ClosureError> {
+where E: From<ImageError> {
     const SDKS: [Images; 2] = [
         Images {
             build: "mcr.microsoft.com/dotnet/sdk:11.0.100@sha256:2794448a07118a6eaf00f29ab5d2bf44928517ce5ff86505a63a69230374f599",
@@ -102,18 +103,18 @@ where E: From<ClosureError> {
         allow_extended_string_escapes: false,
     };
     let folder = |path: &str| Path::new(path).parent().into_iter().collect::<PathBuf>().display().to_string();
-    let project = stated(project);
-    let (root, global) = match nearest(&folder(&project), "global.json", snapshot) {
+    let project = spell_path(project);
+    let (root, global) = match find_above(&folder(&project), "global.json", snapshot) {
         Some(root) => {
-            let path = inside(&root, "global.json");
-            let text = str::from_utf8(&snapshot[&path]).map_err(|source| ClosureError::Text { input: Input::File(PathBuf::from(&path)), source })?;
+            let path = join(&root, "global.json");
+            let text = str::from_utf8(&snapshot[&path]).map_err(|source| ImageError::Text { input: Input::File(PathBuf::from(&path)), source })?;
             let decoded = jsonc_parser::parse_to_serde_value::<Global>(text.strip_prefix('\u{feff}').unwrap_or(text), &STRICT);
-            let Global { sdk } = decoded.map_err(|source| ClosureError::Global { path: PathBuf::from(&path), source })?;
+            let Global { sdk } = decoded.map_err(|source| ImageError::Global { path: PathBuf::from(&path), source })?;
             (root, Some((PathBuf::from(path), sdk)))
         }
         None => (String::new(), None),
     };
-    snapshot.contains_key(&project).ok_or_else(|| ClosureError::Unlisted { folder: PathBuf::from(&project), root: PathBuf::from(&root) })?;
+    snapshot.contains_key(&project).ok_or_else(|| ImageError::Unlisted { folder: PathBuf::from(&project), root: PathBuf::from(&root) })?;
     #[expect(clippy::expect_used, reason = "Each pinned SDK image is a reference whose tag opens with its release's `major.minor.patch`")]
     let pinned = |images: &Images| {
         let reference = images.build.parse::<Reference>().expect("a pinned image's reference");
@@ -146,7 +147,7 @@ where E: From<ClosureError> {
             Pick::Lowest => admitted.max_by_key(|images| (Reverse(banded(&pinned(images))), pinned(images))),
             Pick::Latest => admitted.max_by_key(pinned),
         };
-        chosen.ok_or(ClosureError::Unrolled { path, version: wanted, roll })
+        chosen.ok_or(ImageError::Unrolled { path, version: wanted, roll })
     };
     let [newest, ..] = SDKS;
     let images = match global {
@@ -161,7 +162,7 @@ where E: From<ClosureError> {
             | RollForward::LatestFeature
             | RollForward::Minor
             | RollForward::LatestMinor
-            | RollForward::Major) => return Err(ClosureError::Unversioned { path, roll }.into()),
+            | RollForward::Major) => return Err(ImageError::Unversioned { path, roll }.into()),
         },
     };
     let msbuild = |path: &Path| {
@@ -172,19 +173,19 @@ where E: From<ClosureError> {
     let evaluation = |script: &str, arguments: Vec<String>| Evaluation {
         image: images.build,
         files: evaluated.clone(),
-        workdir: repo(&root),
+        workdir: in_repo(&root),
         command: iter::chain(["sh", "-c", script, "sh"].map(str::to_owned), arguments).collect(),
     };
     let script = "dotnet msbuild \"$1\" -target:GenerateRestoreGraphFile -property:RestoreGraphOutputPath=/tmp/graph.json -nologo -verbosity:quiet >&2 && cat /tmp/graph.json";
-    let printed = run(evaluation(script, vec![repo(&project)])).await?;
+    let printed = run(evaluation(script, vec![in_repo(&project)])).await?;
     let graph = serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(&printed));
-    let Graph { restore } = graph.map_err(|source| ClosureError::Json { input: Input::Graph(PathBuf::from(&project)), source })?;
-    let held = |text: &str| Path::new(text).strip_prefix(repo("")).map(|path| path.display().to_string());
-    let unlisted = |key: String| ClosureError::Unlisted { folder: PathBuf::from(key), root: PathBuf::from(&root) };
+    let Graph { restore } = graph.map_err(|source| ImageError::Json { input: Input::Graph(PathBuf::from(&project)), source })?;
+    let held = |text: &str| Path::new(text).strip_prefix(in_repo("")).map(|path| path.display().to_string());
+    let unlisted = |key: String| ImageError::Unlisted { folder: PathBuf::from(key), root: PathBuf::from(&root) };
     let projects = restore.into_keys().map(|key| held(&key).map_err(|StripPrefixError { .. }| unlisted(key))).collect::<Result<BTreeSet<_>, _>>()?;
-    let each = projects.iter().map(|member| repo(member)).collect();
+    let each = projects.iter().map(|member| in_repo(member)).collect();
     let preprocessed = run(evaluation("for project; do dotnet msbuild \"$project\" -preprocess -nologo || exit; done", each)).await?;
-    let preprocessed = str::from_utf8(&preprocessed).map_err(|source| ClosureError::Text { input: Input::Preprocessed((&root).into()), source });
+    let preprocessed = str::from_utf8(&preprocessed).map_err(|source| ImageError::Text { input: Input::Preprocessed((&root).into()), source });
     let preprocessed = preprocessed?;
     let imported = preprocessed.lines().filter_map(|line| match held(line.trim()) {
         Ok(path) if evaluated.contains_key(path.as_str()) && !projects.contains(&path) => Some(path),

@@ -36,7 +36,7 @@ use hmac_sha256::Hash;
 use itertools::Itertools as _;
 use jiff::Timestamp;
 use nonempty_collections::NEVec;
-use tokio::net::{TcpListener, TcpSocket};
+use tokio::net::TcpListener;
 use tokio::process::Command;
 use tokio::runtime::Handle;
 use tokio::task;
@@ -79,17 +79,17 @@ pub struct RepositoryServer {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Result<Snapshot, NEVec<ImageError>> {
-    fn mapped(repo: &Repository) -> Result<BTreeMap<BString, gix::Submodule<'_>>, gix::Error> { repo.submodules()?.into_iter().flatten().map(|module| Ok((module.path()?, module))).collect() }
-    fn stated(repo: &Repository, kind: EntryKind, id: ObjectId) -> Result<ChangedPath, gix::Error> {
+    fn map_submodules(repo: &Repository) -> Result<BTreeMap<BString, gix::Submodule<'_>>, gix::Error> { repo.submodules()?.into_iter().flatten().map(|module| Ok((module.path()?, module))).collect() }
+    fn read_change(repo: &Repository, kind: EntryKind, id: ObjectId) -> Result<ChangedPath, gix::Error> {
         match kind {
             EntryKind::Commit => Ok(ChangedPath::Commit { id }),
             EntryKind::Blob | EntryKind::BlobExecutable | EntryKind::Link | EntryKind::Tree => Ok(ChangedPath::Blob { size: repo.find_header(id)?.size() }),
         }
     }
-    async fn jujutsu(root: &Path) -> Result<(ObjectId, Vec<(BString, SnapshotRefusal)>, PathBuf), ImageError> {
+    async fn ask_jujutsu(root: &Path) -> Result<(ObjectId, Vec<(BString, SnapshotRefusal)>, PathBuf), ImageError> {
         let said = async |arguments: &[&str]| {
-            let (command, output) = ran(Command::new("jj").arg("--repository").arg(root).args(arguments)).await?;
-            if output.status.success() { Ok(output.stdout) } else { Err(ImageError::ended(command, output.status, &output.stderr)) }
+            let (command, output) = run(Command::new("jj").arg("--repository").arg(root).args(arguments)).await?;
+            if output.status.success() { Ok(output.stdout) } else { Err(ImageError::from_status(command, output.status, &output.stderr)) }
         };
         let working = said(&["log", "--revisions", "@", "--no-graph", "--template", r#"commit_id ++ conflicted_files().map(|file| "\0" ++ file.path()).join("")"#]).await?;
         let store = said(&["--ignore-working-copy", "git", "root"]).await?;
@@ -99,7 +99,7 @@ pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Res
         };
         Ok((ObjectId::from_hex(commit.trim_ascii())?, conflicted, root.join(OsStr::from_bytes(store.trim_ascii_end()))))
     }
-    fn discovered(folder: &Path, keeping: &Path) -> Result<(Repository, PathBuf), ImageError> {
+    fn discover(folder: &Path, keeping: &Path) -> Result<(Repository, PathBuf), ImageError> {
         let found = match gix::discover(folder) {
             Ok(repo) => Some(repo),
             Err(error) if error.is_not_found() => None,
@@ -108,10 +108,10 @@ pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Res
         let root = found.as_ref().and_then(Repository::workdir).map(fs_err::canonicalize).transpose()?;
         match (found, root.as_deref().map(|top| folder.strip_prefix(top))) {
             (Some(repo), Some(Ok(within))) => Ok((repo, within.to_owned())),
-            (Some(_), Some(Err(StripPrefixError { .. })) | None) | (None, _) => Ok((walked(folder, keeping)?, PathBuf::new())),
+            (Some(_), Some(Err(StripPrefixError { .. })) | None) | (None, _) => Ok((open_kept(folder, keeping)?, PathBuf::new())),
         }
     }
-    fn walked(folder: &Path, keeping: &Path) -> Result<Repository, ImageError> {
+    fn open_kept(folder: &Path, keeping: &Path) -> Result<Repository, ImageError> {
         if !fs_err::exists(keeping)? {
             let parent = keeping.parent().unwrap_or(keeping);
             fs_err::create_dir_all(parent)?;
@@ -129,7 +129,7 @@ pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Res
         }
         Ok(gix::open(keeping)?)
     }
-    fn edited(
+    fn write_worktree(
         repo: &Repository,
         index: &gix::index::State,
         pathspec: &mut gix::Pathspec<'_>,
@@ -163,7 +163,7 @@ pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Res
             };
             let kind = mode.to_tree_entry_mode().map_or(EntryKind::Blob, EntryKind::from);
             editor.upsert(location, kind, id)?;
-            entered.insert(location.to_owned(), stated(repo, kind, id.to_owned())?);
+            entered.insert(location.to_owned(), read_change(repo, kind, id.to_owned())?);
             Ok(Action::Continue(()))
         })?;
         let capabilities = repo.filesystem_options()?;
@@ -223,28 +223,28 @@ pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Res
                 continue;
             };
             editor.upsert(&path, moded(kind, entry), id)?;
-            entered.insert(path, stated(repo, kind, id)?);
+            entered.insert(path, read_change(repo, kind, id)?);
         }
         Ok((editor.write()?.detach(), entered, refused))
     }
-    fn worked(repo: &Repository, head: ObjectId, working: ObjectId) -> Result<(ObjectId, BTreeMap<BString, ChangedPath>), ImageError> {
+    fn read_working_copy(repo: &Repository, head: ObjectId, working: ObjectId) -> Result<(ObjectId, BTreeMap<BString, ChangedPath>), ImageError> {
         let tree = repo.find_commit(working)?.tree_id()?.detach();
         let changes = repo.diff_tree_to_tree(&repo.find_tree(head)?, &repo.find_tree(tree)?, gix::diff::Options::default())?;
         let entered = changes.into_iter().filter_map(|change| match change {
             ChangeDetached::Addition { location, relation: _, entry_mode, id } | ChangeDetached::Modification { location, previous_entry_mode: _, previous_id: _, entry_mode, id } =>
-                entry_mode.is_no_tree().then(|| stated(repo, entry_mode.kind(), id).map(|taken| (location, taken))),
+                entry_mode.is_no_tree().then(|| read_change(repo, entry_mode.kind(), id).map(|taken| (location, taken))),
             ChangeDetached::Deletion { location: _, relation: _, entry_mode: _, id: _ }
             | ChangeDetached::Rewrite { source_location: _, source_entry_mode: _, source_relation: _, source_id: _, similarity: _, entry_mode: _, id: _, location: _, relation: _, copy: _ } => None,
         });
         Ok((tree, entered.collect::<Result<_, gix::Error>>()?))
     }
-    fn linked(
+    fn link_submodules(
         repo: &Repository,
         tree: ObjectId,
         pathspec: &mut gix::Pathspec<'_>,
         modules: &BTreeMap<BString, gix::Submodule<'_>>,
     ) -> Result<(bool, Vec<(BString, SnapshotRefusal)>, BTreeMap<BString, Vec<BString>>), ImageError> {
-        fn children(
+        fn list_gitlinks(
             repository: &Repository,
             tree: ObjectId,
             modules: &BTreeMap<BString, gix::Submodule<'_>>,
@@ -265,7 +265,7 @@ pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Res
             });
             gitlinks.filter_map(Result::transpose).collect()
         }
-        let top = children(repo, tree, modules)?.into_iter().filter(|(path, _, _, _)| pathspec.is_included(path.as_bstr(), Some(true)));
+        let top = list_gitlinks(repo, tree, modules)?.into_iter().filter(|(path, _, _, _)| pathspec.is_included(path.as_bstr(), Some(true)));
         let mut pending = top.map(|(path, address, opened, gitlink)| (path, address, opened, gitlink, None)).collect::<VecDeque<_>>();
         let submodules = !pending.is_empty();
         let (mut refused, mut remotes, mut seen) = (Vec::new(), BTreeMap::<BString, Vec<BString>>::new(), HashSet::new());
@@ -292,8 +292,8 @@ pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Res
             let Some(nested) = opened.filter(|_| seen.insert(gitlink)) else { continue };
             let Some(object) = nested.try_find_object(gitlink)? else { continue };
             let below = object.try_into_commit()?.tree_id()?.detach();
-            let beneath = mapped(&nested)?;
-            let inner = children(&nested, below, &beneath)?.into_iter().map(|(within, located, checkout, held)| {
+            let beneath = map_submodules(&nested)?;
+            let inner = list_gitlinks(&nested, below, &beneath)?.into_iter().map(|(within, located, checkout, held)| {
                 let joined = BString::from([path.as_slice(), b"/", within.as_slice()].concat());
                 (joined, located, checkout, held, Some(remote.clone()))
             });
@@ -302,7 +302,7 @@ pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Res
         Ok((submodules, refused, remotes))
     }
     #[expect(clippy::expect_used, reason = "A path the system names holds no NUL")]
-    async fn reached(remote: &BStr) -> Result<bool, ImageError> {
+    async fn ask_remote(remote: &BStr) -> Result<bool, ImageError> {
         let asking = tempfile::tempdir()?;
         let asked = asking.path().join("asked");
         let mut helper = OsString::from("credential.helper=!f() { : > ");
@@ -311,14 +311,14 @@ pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Res
         let mut command = Command::new("git");
         command.args(["-c", "credential.helper=", "-c"]).arg(helper).arg("ls-remote").arg(OsStr::from_bytes(remote)).arg("HEAD").current_dir(asking.path());
         command.env("GIT_TERMINAL_PROMPT", "0").env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").env_remove("GIT_ASKPASS");
-        let (line, output) = ran(&mut command).await?;
+        let (line, output) = run(&mut command).await?;
         match (output.status.success(), fs_err::tokio::try_exists(&asked).await?) {
             (true, _) => Ok(true),
             (false, true) => Ok(false),
-            (false, false) => Err(ImageError::ended(line, output.status, &output.stderr)),
+            (false, false) => Err(ImageError::from_status(line, output.status, &output.stderr)),
         }
     }
-    fn named(repo: &mut Repository, tree: ObjectId, head: ObjectId, revision: Option<ObjectId>, working: Option<ObjectId>) -> Result<ObjectId, ImageError> {
+    fn name_snapshot(repo: &mut Repository, tree: ObjectId, head: ObjectId, revision: Option<ObjectId>, working: Option<ObjectId>) -> Result<ObjectId, ImageError> {
         let name = format!("{SNAPSHOTS}{tree}");
         let previous = repo.try_find_reference(name.as_str())?.map(|mut reference| reference.peel_to_commit()).transpose()?;
         let standing = previous.filter(|commit| commit.parent_ids().map(gix::Id::detach).eq(revision)).map(|commit| commit.id);
@@ -335,17 +335,17 @@ pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Res
         repo.reference(name.as_str(), commit, PreviousValue::Any, "zirbana snapshot")?;
         Ok(commit)
     }
-    fn taken(folder: &Path, keeping: &Path, pathspecs: &[String], handle: &Handle) -> Result<Result<Snapshot, NEVec<ImageError>>, ImageError> {
+    fn take(folder: &Path, keeping: &Path, pathspecs: &[String], handle: &Handle) -> Result<Result<Snapshot, NEVec<ImageError>>, ImageError> {
         let workspace = folder.ancestors().find_map(|root| match (fs_err::metadata(root.join(".jj")), folder.strip_prefix(root)) {
             (Ok(found), Ok(within)) if found.is_dir() => Some(Ok((root, within))),
             (Err(absent), _) if absent.kind() == io::ErrorKind::NotFound => None,
             (Err(error), _) => Some(Err(error)),
             (Ok(_), Ok(_) | Err(StripPrefixError { .. })) => None,
         });
-        let said = workspace.transpose()?.map(|(root, within)| handle.block_on(jujutsu(root)).map(|answer| (within, answer))).transpose()?;
+        let said = workspace.transpose()?.map(|(root, within)| handle.block_on(ask_jujutsu(root)).map(|answer| (within, answer))).transpose()?;
         let (mut repo, within, working, conflicted) = match said {
             Some((within, (working, conflicted, store))) => (gix::open(store)?, within.to_owned(), Some(working), conflicted),
-            None => discovered(folder, keeping).map(|(repo, within)| (repo, within, None, Vec::new()))?,
+            None => discover(folder, keeping).map(|(repo, within)| (repo, within, None, Vec::new()))?,
         };
         let revision = match working {
             Some(working) => repo.find_commit(working)?.parent_ids().next().map(gix::Id::detach),
@@ -357,20 +357,20 @@ pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Res
         let scoped = iter::chain(whole.map(Path::to_path_buf), pathspecs.iter().map(|pathspec| within.join(pathspec)));
         let patterns = scoped.map(|path| BString::from([b":(top)".as_slice(), path.as_os_str().as_bytes()].concat())).collect::<Vec<_>>();
         let mut pathspec = repo.pathspec(false, &patterns, true, &index, Source::WorktreeThenIdMapping)?;
-        let modules = mapped(&repo)?;
+        let modules = map_submodules(&repo)?;
         let (tree, entered, refused) = match working {
-            Some(working) => worked(&repo, head, working).map(|(tree, entered)| (tree, entered, conflicted))?,
-            None => edited(&repo, &index, &mut pathspec, patterns, head, &modules)?,
+            Some(working) => read_working_copy(&repo, head, working).map(|(tree, entered)| (tree, entered, conflicted))?,
+            None => write_worktree(&repo, &index, &mut pathspec, patterns, head, &modules)?,
         };
-        let (submodules, unreached, remotes) = linked(&repo, tree, &mut pathspec, &modules)?;
-        let answers = handle.block_on(future::join_all(remotes.keys().map(|remote| reached(remote.as_bstr()))));
+        let (submodules, unreached, remotes) = link_submodules(&repo, tree, &mut pathspec, &modules)?;
+        let answers = handle.block_on(future::join_all(remotes.keys().map(|remote| ask_remote(remote.as_bstr()))));
         let (answered, failed) = iter::zip(remotes.into_values(), answers).map(|(paths, answer)| answer.map(|reaches| (paths, reaches))).partition_result::<Vec<_>, Vec<_>, _, _>();
         let unanswered = answered.into_iter().filter(|&(_, reaches)| !reaches).flat_map(|(paths, _)| paths).map(|path| (path, SnapshotRefusal::Unreached));
         let unsnapped = NEVec::try_from_vec(iter::chain(refused, unreached).chain(unanswered).collect()).map(|held| ImageError::Unsnapped { refused: held });
         if let Some(failures) = NEVec::try_from_vec(iter::chain(unsnapped, failed).collect()) {
             return Ok(Err(failures));
         }
-        let commit = named(&mut repo, tree, head, revision, working)?;
+        let commit = name_snapshot(&mut repo, tree, head, revision, working)?;
         let dated = revision.unwrap_or(commit);
         let epoch = Timestamp::from_second(repo.find_commit(dated)?.time()?.seconds).map_err(|source| ImageError::Dated { commit: dated, source })?;
         Ok(Ok(Snapshot { tree, commit, revision, epoch, entered, submodules, prefix: within, repository: repo.common_dir().to_owned() }))
@@ -378,7 +378,7 @@ pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Res
     let folder = fs_err::tokio::canonicalize(folder).await.map_err(ImageError::from)?;
     let keeping = kept(EngineHome::User(home), Own::Snapshot { key: &hex::encode(Hash::hash(folder.as_os_str().as_bytes())) });
     let handle = Handle::current();
-    task::spawn_blocking(move || taken(&folder, &keeping, &pathspecs, &handle)?).await.map_err(io::Error::from).map_err(ImageError::from)?
+    task::spawn_blocking(move || take(&folder, &keeping, &pathspecs, &handle)?).await.map_err(io::Error::from).map_err(ImageError::from)?
 }
 
 pub async fn serve_repository(snapshot: &Snapshot) -> Result<RepositoryServer, ImageError> {
@@ -410,16 +410,14 @@ pub async fn serve_repository(snapshot: &Snapshot) -> Result<RepositoryServer, I
     let drawn = usize::from(u16::from_be_bytes([digest[0], digest[1]])) % PORTS.len();
     let path = hex::encode(digest);
     for port in PORTS.cycle().skip(drawn).take(PORTS.len()) {
-        let socket = TcpSocket::new_v4()?;
-        socket.set_reuseaddr(true)?;
-        let listener = match socket.bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).and_then(|()| socket.listen(1_024)) {
+        let listener = match TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).await {
             Ok(listener) => listener,
             Err(error) if error.kind() == io::ErrorKind::AddrInUse => continue,
             Err(error) => return Err(error.into()),
         };
         let shared = cfg_select! {
             target_os = "macos" => {{
-                let wildcard = TcpSocket::new_v4()?;
+                let wildcard = tokio::net::TcpSocket::new_v4()?;
                 wildcard.set_reuseaddr(true)?;
                 match wildcard.bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))) {
                     Ok(()) => false,
@@ -438,7 +436,7 @@ pub async fn serve_repository(snapshot: &Snapshot) -> Result<RepositoryServer, I
     Err(io::Error::from(io::ErrorKind::AddrInUse).into())
 }
 
-async fn ran(command: &mut Command) -> Result<(String, Output), ImageError> {
+async fn run(command: &mut Command) -> Result<(String, Output), ImageError> {
     let line = format!("{:?}", command.as_std());
     match command.stdin(Stdio::null()).kill_on_drop(true).output().await {
         Ok(output) => Ok((line, output)),

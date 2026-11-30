@@ -16,7 +16,7 @@ use tokio::process::Command;
 use tokio::time::Instant;
 use zirbana_docker::{Docker, dialed, observe_daemon, reached};
 use zirbana_document::{Name, SOURCE};
-use zirbana_image::{App, Dockerfile, acquired, pushed, serve_registry, serve_repository, snapshot, tunnelled};
+use zirbana_image::{App, Dockerfile, Image, acquire, push, serve_registry, serve_repository, snapshot};
 use zirbana_ssh::forwarded;
 
 use crate::bases_build_an_app::{Trial, ran};
@@ -76,17 +76,17 @@ async fn an_image_built_here_runs_on_a_machine_that_pulled_it_by_digest_through_
     let outcome = async {
         let (machined, own) = (observe_daemon(&docker).await?, observe_daemon(&local).await?);
         let built = App { dockerfile: &file, builder: &own.platform, platform: &machined.platform, snapshot: &taken, served: &repository, env: &BTreeMap::new(), rebuild: "0", name: BUILT };
-        let id = zirbana_image::built(&local, &built).await?;
+        let id = zirbana_image::build(&local, &built).await?;
         let every = |failed| io::Error::other(format!("{failed:?}"));
         let registry = serve_registry(&local, own.gateway, NonZero::<usize>::MIN).await.map_err(every)?;
         let again = serve_registry(&local, own.gateway, NonZero::<usize>::MIN).await.map_err(every)?;
-        let digests = pushed(&local, registry, &id, &backend, &app).await.map_err(every)?;
-        let repushed = pushed(&local, registry, &id, &backend, &app).await.map_err(every)?;
+        let digests = push(&local, registry, &id, &backend, &app).await.map_err(every)?;
+        let repushed = push(&local, registry, &id, &backend, &app).await.map_err(every)?;
         let port = u16::try_from(forwarded(&machine, 0, registry).await?)?;
-        let image = tunnelled(&backend, &app, port, &digests, &machined)?;
+        let image = Image::from_tunnel(&backend, &app, port, &digests, &machined)?;
         let present = held(docker.inspect_image(&image.name).await)?;
         let pulling = Instant::now();
-        acquired(&docker, &image).await.map_err(every)?;
+        acquire(&docker, &image).await.map_err(every)?;
         let pulled = pulling.elapsed();
         let body = ContainerCreateBody { image: Some(image.name.clone()), cmd: Some(vec!["cat".to_owned(), "/proof.txt".to_owned()]), ..ContainerCreateBody::default() };
         docker.create_container(Some(CreateContainerOptions { name: Some(RUN.to_owned()), ..CreateContainerOptions::default() }), body).await?;

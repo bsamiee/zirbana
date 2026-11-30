@@ -2,6 +2,7 @@
 
 use core::fmt;
 use core::num::ParseIntError;
+use core::str::Utf8Error;
 use std::io;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::PathBuf;
@@ -13,7 +14,8 @@ use gix::bstr::BString;
 use http::StatusCode;
 use http::header::HeaderName;
 use itertools::Itertools as _;
-use nonempty_collections::{IntoNonEmptyIterator as _, NEVec, NonEmptyIterator as _};
+use nodejs_semver::Range;
+use nonempty_collections::NEVec;
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Digest, Platform};
 use sysexits::ExitCode;
@@ -65,18 +67,14 @@ pub enum ImageError {
     Misdigested { call: Call, found: String, source: oci_spec::OciSpecError },
     #[error("BuildKit failed the build of `{name}`")]
     Unsolved { name: String, source: Box<tonic::Status> },
-    #[error(fmt = unsnapped)]
+    #[error("{}", refused.iter().format_with("; ", |(path, reason), line| line(&format_args!("`{path}` {reason}"))))]
     Unsnapped { refused: NEVec<(BString, SnapshotRefusal)> },
     #[error(transparent)]
     Git(#[from] gix::Error),
     #[error("commit {commit} holds a time no timestamp holds")]
     Dated { commit: ObjectId, source: jiff::Error },
-    #[error("{call} is a request HTTP cannot state")]
-    Request { call: Call, source: http::Error },
     #[error("{call} broke off before its answer ended")]
     Exchange { call: Call, source: hyper::Error },
-    #[error("`{}` holds a modification time no timestamp holds", file.display())]
-    Modified { file: PathBuf, source: jiff::Error },
     #[error("{call} answered JSON this engine cannot read")]
     Undecoded { call: Call, source: serde_path_to_error::Error<serde_json::Error> },
     #[error("the catalog builds no image of `{}/{}`", platform.os(), platform.architecture())]
@@ -108,6 +106,34 @@ pub enum ImageError {
     Ported { container: String, source: ParseIntError },
     #[error("{}", _0.iter().format("\n"))]
     Refused(NEVec<Refusal>),
+    #[error("no {lockfile} sits at or above `{}`", folder.display())]
+    Unlocked { folder: PathBuf, lockfile: &'static str },
+    #[error("`{}` is no member of the workspace at `{}`", folder.display(), root.display())]
+    Unlisted { folder: PathBuf, root: PathBuf },
+    #[error("`{}` names a path outside the repository", path.display())]
+    Escapes { path: PathBuf },
+    #[error("`{}` is no lockfile pnpm writes", path.display())]
+    Yaml { path: PathBuf, source: Box<serde_saphyr::Error> },
+    #[error("{input} is no TOML its tool reads")]
+    Toml { input: Input, source: Box<toml::de::Error> },
+    #[error("{input} is no JSON its tool reads")]
+    Json { input: Input, source: serde_path_to_error::Error<serde_json::Error> },
+    #[error("{input} is no UTF-8 text")]
+    Text { input: Input, source: Utf8Error },
+    #[error("`{}` holds a target name the engine refuses", path.display())]
+    Named { path: PathBuf, source: Box<Refusal> },
+    #[error("`{}` is no `global.json` .NET reads", path.display())]
+    Global { path: PathBuf, source: jsonc_parser::errors::ParseError },
+    #[error("`{}` states `rollForward` {roll} with no SDK version", path.display())]
+    Unversioned { path: PathBuf, roll: RollForward },
+    #[error("`{}` states Node {range}, which no image the catalog pins holds", path.display())]
+    Unpinned { path: PathBuf, range: Box<Range> },
+    #[error("`{}` pins no pnpm release at `{field}`", path.display())]
+    Unmanaged { path: PathBuf, field: PackageManagerField },
+    #[error("`{}` states pnpm {range}, which no version its lockfile records satisfies", path.display())]
+    Unrecorded { path: PathBuf, range: Box<Range> },
+    #[error("`{}` states SDK {version} under `rollForward` {roll}, which no SDK the catalog pins satisfies", path.display())]
+    Unrolled { path: PathBuf, version: semver::Version, roll: RollForward },
     #[error(transparent)]
     Docker(#[from] DockerError),
     #[error(transparent)]
@@ -117,14 +143,14 @@ pub enum ImageError {
 }
 
 impl ImageError {
-    pub(crate) fn registry(image: String, source: Error) -> Self {
+    pub(crate) fn from_registry(image: String, source: Error) -> Self {
         match classified(source, DockerError::Docker) {
             DockerError::Docker(unread) => Self::Registry { image, source: unread },
             other => Self::Docker(other),
         }
     }
 
-    pub(crate) fn ended(command: String, status: ExitStatus, said: &[u8]) -> Self {
+    pub(crate) fn from_status(command: String, status: ExitStatus, said: &[u8]) -> Self {
         match (status.code(), status.signal()) {
             (Some(code), _) => Self::Exited { at: At::Here, command, status: i64::from(code), said: String::from_utf8_lossy(said).into_owned() },
             (None, signal) => Self::Signalled { at: At::Here, command, signal: signal.map_or_else(|| status.to_string(), |number| number.to_string()) },
@@ -152,9 +178,22 @@ impl From<&ImageError> for ExitCode {
             | ImageError::Unsnapped { refused: _ }
             | ImageError::Git(_)
             | ImageError::Dated { commit: _, source: _ }
-            | ImageError::Modified { file: _, source: _ }
             | ImageError::Unsigned { pulls: _, source: _ }
-            | ImageError::Refused(_) => Self::DataErr,
+            | ImageError::Refused(_)
+            | ImageError::Unlocked { folder: _, lockfile: _ }
+            | ImageError::Unlisted { folder: _, root: _ }
+            | ImageError::Escapes { path: _ }
+            | ImageError::Yaml { path: _, source: _ }
+            | ImageError::Toml { input: _, source: _ }
+            | ImageError::Json { input: _, source: _ }
+            | ImageError::Text { input: _, source: _ }
+            | ImageError::Named { path: _, source: _ }
+            | ImageError::Global { path: _, source: _ }
+            | ImageError::Unversioned { path: _, roll: _ }
+            | ImageError::Unpinned { path: _, range: _ }
+            | ImageError::Unmanaged { path: _, field: _ }
+            | ImageError::Unrecorded { path: _, range: _ }
+            | ImageError::Unrolled { path: _, version: _, roll: _ } => Self::DataErr,
             ImageError::Registry { image: _, source: _ }
             | ImageError::Unbuilt { platform: _ }
             | ImageError::Exited { at: At::Here, command: _, status: _, said: _ }
@@ -168,21 +207,13 @@ impl From<&ImageError> for ExitCode {
             | ImageError::Headerless { call: _, header: _ }
             | ImageError::Unanswered { subject: _ }
             | ImageError::Ported { container: _, source: _ }
-            | ImageError::Undigested { image: _, found: _, source: _ }
-            | ImageError::Request { call: Call::Manifest { reference: _ }, source: _ } => Self::Protocol,
-            ImageError::Request { call: Call::Registry { path: _ } | Call::Solve { name: _ }, source: _ } => Self::Software,
+            | ImageError::Undigested { image: _, found: _, source: _ } => Self::Protocol,
             ImageError::Untunnelled => Self::Config,
             ImageError::Unrun { command: _, source } | ImageError::Io(source) => source.kind().into(),
             ImageError::Docker(source) => source.into(),
             ImageError::Ssh(source) => source.into(),
         }
     }
-}
-
-pub(crate) fn raised(failures: NEVec<DockerError>) -> NEVec<ImageError> { failures.into_nonempty_iter().map(ImageError::from).collect() }
-
-fn unsnapped(refused: &NEVec<(BString, SnapshotRefusal)>, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-    write!(formatter, "{}", refused.iter().format_with("; ", |(path, reason), write| write(&format_args!("`{path}` {reason}"))))
 }
 
 // --- [COMPOSITION] ---------------------------------------------------------------------
@@ -196,12 +227,12 @@ mod solve;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use acquisition::{Authenticated, Image, ImageSource, RegistryAuth, Undigest, acquired, acquisitions, carries, image, images, referenced, selector};
+pub use acquisition::{Authenticated, Image, ImageSource, RegistryAuth, Undigest, acquire, resolve_images, select_acquisitions};
 pub use closure::dotnet::RollForward;
-pub use closure::{Closure, ClosureError, Evaluation, Images, Input, PackageManagerField, closure, evaluated, reached, reading};
-pub use recipe::{Build, Dockerfile, REPO, dockerfile, rebuild};
-pub use registry::authentication::{Ask, Authorization, Next, Unparsed, Unread, answered};
-pub use registry::manifest::read;
-pub use registry::{AuthConfig, AuthConfigError, Credential, Unpaired, pushed, registry, serve_registry, tunnelled};
+pub use closure::{Closure, Evaluation, Images, Input, PackageManagerField, evaluate, read_closure};
+pub use recipe::{Build, Dockerfile, hash_build};
+pub use registry::authentication::{Ask, Authorization, Next, Unparsed, Unread, read_answer};
+pub use registry::manifest::read_manifests;
+pub use registry::{AuthConfig, AuthConfigError, Credential, Unpaired, push, serve_registry, want_registry};
 pub use snapshot::{ChangedPath, RepositoryServer, SNAPSHOTS, Snapshot, serve_repository, snapshot};
-pub use solve::{App, built, solved};
+pub use solve::{App, build, solve};

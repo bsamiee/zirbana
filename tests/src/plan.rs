@@ -8,7 +8,7 @@ use oci_spec::OciSpecError;
 use rstest::rstest;
 use zirbana_docker::{Guest, Steps, Wanted};
 use zirbana_document::{DocumentError, Refusal, Registry, Scope, Secret, Subject, literal};
-use zirbana_image::{AuthConfig, AuthConfigError, Image, ImageSource, RegistryAuth, selector};
+use zirbana_image::{AuthConfig, AuthConfigError, Image, ImageSource, RegistryAuth};
 use zirbana_plan::{EngineHome, placed, unheld};
 use zirbana_planner::plan::{Install, Local, Plan, installed};
 use zirbana_planner::supervisor::{Act, Change, File, Kind, State, tend};
@@ -115,7 +115,7 @@ fn guest_line_names_what_the_guest_needs_first(#[case] guest: Guest, #[case] act
 fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Failure> {
     let change = |name: &str, scope, act| Change { name: name.to_owned(), scope, act, upload: None, ready: None };
     let member = "sha256:5dc9978190a960d97093daa31428391acc282501de334a24f7b73d58063d901e";
-    let blank = selector(&Image { name: String::new(), digest: member.parse()?, routes: nev![unsigned(String::new())] });
+    let blank = Image { name: String::new(), digest: member.parse()?, routes: nev![unsigned(String::new())] }.selector();
     let wanted = |name: &str| Wanted { name: name.to_owned(), body: ContainerCreateBody::default(), started: true, gate: None, image: blank.clone(), uploads: Vec::new() };
     let routes = nev![unsigned(format!("ghcr.io/bsamiee/zirbana-postgres:19@{member}")), unsigned(format!("docker.io/bsamiee/zirbana-postgres:19@{member}"))];
     let app = "sha256:9a8b7c6d5e4f30211f2e3d4c5b6a79880f1e2d3c4b5a69788796a5b4c3d2e1f0";

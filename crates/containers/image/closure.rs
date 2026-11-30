@@ -1,5 +1,4 @@
 use core::ops::Bound;
-use core::str::Utf8Error;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Component, NormalizeError, Path, PathBuf};
@@ -12,18 +11,17 @@ use bollard::query_parameters::{AttachContainerOptions, UploadToContainerOptions
 use futures::TryStreamExt as _;
 use hmac_sha256::Hash;
 use itertools::Itertools as _;
-use nodejs_semver::{Range, Version};
+use nodejs_semver::Version;
 use nonempty_collections::NEVec;
 use tokio::task;
 use validated::Validated;
 use zirbana_docker::{At, Docker, HELPER_WITHIN, archived, discarded, gone, helper_labels, warned};
-use zirbana_document::{Base, Crate, Dotnet, Package, Refusal};
+use zirbana_document::{Base, Crate, Dotnet, Package};
 use zirbana_plan::{EngineHome, Own, kept};
 
 use crate::ImageError;
-use crate::acquisition::pulled;
-use crate::closure::dotnet::RollForward;
-use crate::recipe::{REPO, quoted};
+use crate::acquisition::pull;
+use crate::recipe::{REPO, quote};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -67,6 +65,17 @@ pub struct Evaluation<'snapshot> {
     pub command: Vec<String>,
 }
 
+impl Evaluation<'_> {
+    #[must_use]
+    #[expect(clippy::expect_used, reason = "RFC 8785 bytes of text alone under keys a map holds once: `serde_jcs` refuses only a number it cannot write and a repeated key")]
+    pub fn key(&self) -> String {
+        let Self { image, files, workdir, command } = self;
+        let files = files.iter().map(|(path, bytes)| (*path, hex::encode(Hash::hash(bytes)))).collect::<BTreeMap<_, _>>();
+        let hashed = serde_json::json!({ "image": image, "files": files, "workdir": workdir, "command": command });
+        hex::encode(Hash::hash(&serde_jcs::to_vec(&hashed).expect("an evaluation's key over text alone")))
+    }
+}
+
 #[derive(Debug, derive_more::Display)]
 pub enum Input {
     #[display("{}", _0.display())]
@@ -81,44 +90,10 @@ pub enum Input {
     Preprocessed(PathBuf),
 }
 
-// --- [ERRORS] --------------------------------------------------------------------------
-
-#[derive(Debug, thiserror::Error)]
-pub enum ClosureError {
-    #[error("no {lockfile} sits at or above {}", folder.display())]
-    Unlocked { folder: PathBuf, lockfile: &'static str },
-    #[error("{} is no member of the workspace at `{}`", folder.display(), root.display())]
-    Unlisted { folder: PathBuf, root: PathBuf },
-    #[error("{} names a path outside the repository", path.display())]
-    Escapes { path: PathBuf },
-    #[error("{} is no lockfile pnpm writes", path.display())]
-    Yaml { path: PathBuf, source: Box<serde_saphyr::Error> },
-    #[error("{input} is no TOML its tool reads")]
-    Toml { input: Input, source: Box<toml::de::Error> },
-    #[error("{input} is no JSON its tool reads")]
-    Json { input: Input, source: serde_path_to_error::Error<serde_json::Error> },
-    #[error("{input} is no UTF-8 text")]
-    Text { input: Input, source: Utf8Error },
-    #[error("{} holds a target name the engine refuses", path.display())]
-    Named { path: PathBuf, source: Box<Refusal> },
-    #[error("{} is no `global.json` .NET reads", path.display())]
-    Global { path: PathBuf, source: jsonc_parser::errors::ParseError },
-    #[error("{} states `rollForward` {roll} with no SDK version", path.display())]
-    Unversioned { path: PathBuf, roll: RollForward },
-    #[error("{} states Node {range}, which no image the catalog pins holds", path.display())]
-    Unpinned { path: PathBuf, range: Box<Range> },
-    #[error("{} pins no pnpm release at `{field}`", path.display())]
-    Unmanaged { path: PathBuf, field: PackageManagerField },
-    #[error("{} states pnpm {range}, which no version its lockfile records satisfies", path.display())]
-    Unrecorded { path: PathBuf, range: Box<Range> },
-    #[error("{} states SDK {version} under `rollForward` {roll}, which no SDK the catalog pins satisfies", path.display())]
-    Unrolled { path: PathBuf, version: semver::Version, roll: RollForward },
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn closure<E>(base: &Base, snapshot: &BTreeMap<String, Vec<u8>>, run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<Closure, E>
-where E: From<ClosureError> {
+pub async fn read_closure<E>(base: &Base, snapshot: &BTreeMap<String, Vec<u8>>, run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<Closure, E>
+where E: From<ImageError> {
     match base {
         Base::Node(Package { folder, build: _, cache: _, env: _ }) => Ok(node::read(folder, snapshot)?),
         Base::Rust(Crate { folder, bin: _, build: _, cache: _, env: _ }) => Ok(rust::read(folder, snapshot)?),
@@ -127,47 +102,38 @@ where E: From<ClosureError> {
     }
 }
 
-#[must_use]
-#[expect(clippy::expect_used, reason = "RFC 8785 bytes of text alone under keys a map holds once: `serde_jcs` refuses only a number it cannot write and a repeated key")]
-pub fn reading(evaluation: &Evaluation<'_>) -> String {
-    let Evaluation { image, files, workdir, command } = evaluation;
-    let files = files.iter().map(|(path, bytes)| (*path, hex::encode(Hash::hash(bytes)))).collect::<BTreeMap<_, _>>();
-    let hashed = serde_json::json!({ "image": image, "files": files, "workdir": workdir, "command": command });
-    hex::encode(Hash::hash(&serde_jcs::to_vec(&hashed).expect("an evaluation's key over text alone")))
-}
+pub(crate) fn spell_path(path: &Path) -> String { path.components().filter(|part| *part != Component::CurDir).collect::<PathBuf>().display().to_string() }
 
-pub(crate) fn stated(path: &Path) -> String { path.components().filter(|part| *part != Component::CurDir).collect::<PathBuf>().display().to_string() }
-
-pub(crate) fn joined(from: &str, relative: &str) -> Result<String, ClosureError> {
+pub(crate) fn join_within(from: &str, relative: &str) -> Result<String, ImageError> {
     let path = Path::new(from).join(relative).components().filter(|part| *part != Component::CurDir).collect::<PathBuf>();
     match path.normalize_lexically() {
         Ok(normal) if normal.is_relative() => Ok(normal.display().to_string()),
-        Ok(_) | Err(NormalizeError { .. }) => Err(ClosureError::Escapes { path }),
+        Ok(_) | Err(NormalizeError { .. }) => Err(ImageError::Escapes { path }),
     }
 }
 
-pub(crate) fn inside(folder: &str, name: &str) -> String { Path::new(folder).join(name).display().to_string() }
+pub(crate) fn join(folder: &str, name: &str) -> String { Path::new(folder).join(name).display().to_string() }
 
-pub(crate) fn nearest(folder: &str, file: &str, snapshot: &BTreeMap<String, Vec<u8>>) -> Option<String> {
-    Path::new(folder).ancestors().map(|above| above.display().to_string()).find(|above| snapshot.contains_key(&inside(above, file)))
+pub(crate) fn find_above(folder: &str, file: &str, snapshot: &BTreeMap<String, Vec<u8>>) -> Option<String> {
+    Path::new(folder).ancestors().map(|above| above.display().to_string()).find(|above| snapshot.contains_key(&join(above, file)))
 }
 
-pub(crate) fn rooted(folder: &Path, lockfile: &'static str, snapshot: &BTreeMap<String, Vec<u8>>) -> Result<(String, String), ClosureError> {
-    let folder = stated(folder);
-    let root = nearest(&folder, lockfile, snapshot).ok_or_else(|| ClosureError::Unlocked { folder: PathBuf::from(&folder), lockfile })?;
+pub(crate) fn find_root(folder: &Path, lockfile: &'static str, snapshot: &BTreeMap<String, Vec<u8>>) -> Result<(String, String), ImageError> {
+    let folder = spell_path(folder);
+    let root = find_above(&folder, lockfile, snapshot).ok_or_else(|| ImageError::Unlocked { folder: PathBuf::from(&folder), lockfile })?;
     Ok((root, folder))
 }
 
-pub(crate) fn present(root: &str, names: &[&str], snapshot: &BTreeMap<String, Vec<u8>>) -> BTreeSet<String> {
+pub(crate) fn find_present(root: &str, names: &[&str], snapshot: &BTreeMap<String, Vec<u8>>) -> BTreeSet<String> {
     let held = |path: &String| {
         let below = format!("{path}/");
         let first = snapshot.range::<str, _>((Bound::Included(below.as_str()), Bound::Unbounded)).next();
         snapshot.contains_key(path) || first.is_some_and(|(key, _)| key.starts_with(&below))
     };
-    names.iter().map(|name| inside(root, name)).filter(held).collect()
+    names.iter().map(|name| join(root, name)).filter(held).collect()
 }
 
-pub fn reached<N>(start: N, edges: &BTreeMap<N, BTreeSet<N>>) -> BTreeSet<N>
+pub(crate) fn reach<N>(start: N, edges: &BTreeMap<N, BTreeSet<N>>) -> BTreeSet<N>
 where N: Ord + Clone {
     let mut reached = BTreeSet::new();
     let mut next = vec![start];
@@ -178,8 +144,8 @@ where N: Ord + Clone {
     reached
 }
 
-pub async fn evaluated(docker: &Docker, home: EngineHome<'_>, evaluation: Evaluation<'_>) -> Result<Vec<u8>, NEVec<ImageError>> {
-    let key = reading(&evaluation);
+pub async fn evaluate(docker: &Docker, home: EngineHome<'_>, evaluation: Evaluation<'_>) -> Result<Vec<u8>, NEVec<ImageError>> {
+    let key = evaluation.key();
     let stored = kept(home, Own::Reading { key: &key });
     match fs_err::tokio::read(&stored).await {
         Ok(held) => return Ok(held),
@@ -189,7 +155,7 @@ pub async fn evaluated(docker: &Docker, home: EngineHome<'_>, evaluation: Evalua
     let Evaluation { image, files, workdir, command } = evaluation;
     let archive = archived(files.into_iter().map(|(path, bytes)| (Path::new(REPO).join(path), 0o644, 0, 0, bytes))).map_err(ImageError::from)?;
     if gone(docker.inspect_image(image).await).map_err(ImageError::from)?.is_none() {
-        pulled(docker, image, None, None).await?;
+        pull(docker, image, None, None).await?;
     }
     let host_config = HostConfig { log_config: Some(HostConfigLogConfig { typ: Some("none".to_owned()), config: None }), ..HostConfig::default() };
     let body = ContainerCreateBody {
@@ -227,7 +193,7 @@ pub async fn evaluated(docker: &Docker, home: EngineHome<'_>, evaluation: Evalua
         if code == 0 {
             return Ok(printed);
         }
-        let line = command.iter().map(|word| quoted(word)).join(" ");
+        let line = command.iter().map(|word| quote(word)).join(" ");
         Err(ImageError::Exited { at: At::Container(image.to_owned()), command: line, status: code, said: String::from_utf8_lossy_owned(said) })
     };
     let printed = Validated::from(contained.await).map2(Validated::from(discarded(docker, &id).await.map_err(ImageError::from)), |stdout, ()| stdout).ok()?;

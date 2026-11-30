@@ -58,7 +58,7 @@ pub enum Unread<'headers> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub fn answered<'held, 'answer, B>(reference: &Reference, config: &'held AuthConfig, asked: &Ask<'held>, answer: &'answer Response<B>) -> Result<Next<'held>, Unread<'answer>>
+pub fn read_answer<'held, 'answer, B>(reference: &Reference, config: &'held AuthConfig, asked: &Ask<'held>, answer: &'answer Response<B>) -> Result<Next<'held>, Unread<'answer>>
 where B: AsRef<[u8]> {
     #[derive(Deserialize)]
     #[serde(untagged)]

@@ -16,7 +16,7 @@ use zirbana_docker::{Change, Docker, DockerError, ProjectObservation, Steps, cha
 use zirbana_document::{Document, DocumentError, Name, Os, Refusal, decoded};
 use zirbana_drivers::DriverError;
 use zirbana_executor::applied;
-use zirbana_image::{AuthConfig, Image, ImageError, ImageSource, acquired, acquisitions, images, read, selector};
+use zirbana_image::{AuthConfig, Image, ImageError, ImageSource, acquire, read_manifests, resolve_images, select_acquisitions};
 use zirbana_plan::resolved;
 
 use crate::support::endpoint::guested;
@@ -75,11 +75,11 @@ async fn plan(docker: &Docker, document: &Document) -> Result<Planned, Unapplied
     let containers = resolved(document, system).map_err(Unapplied::Resolved)?.containers;
     let project = project(&document.backend, &Name::try_new("local").map_err(io::Error::other)?);
     let (seen, gateway, now) = (observe_project(docker, &project, BOUND).await.map_err(Unapplied::Observed)?, observe_daemon(docker).await?.gateway, Timestamp::now());
-    let pulls = read(containers.iter().map(|container| &container.image), &AuthConfig::default(), BOUND).await.map_err(Unapplied::Read)?;
-    let answered = images(pulls.iter().map(|(reference, pull)| (*reference, pull)), Ok(&AuthConfig::default()))?;
+    let pulls = read_manifests(containers.iter().map(|container| &container.image), &AuthConfig::default(), BOUND).await.map_err(Unapplied::Read)?;
+    let answered = resolve_images(pulls.iter().map(|(reference, pull)| (*reference, pull)), Ok(AuthConfig::default()))?;
     let wanting = containers.iter().map(|container| {
         let image = answered.get(&container.image).ok_or_else(|| Unapplied::Imageless(container.image.clone()))?;
-        Ok::<_, Unapplied>(wanted(&project, container, gateway, &selector(image), now, &seen.containers, &BTreeMap::new())?)
+        Ok::<_, Unapplied>(wanted(&project, container, gateway, &image.selector(), now, &seen.containers, &BTreeMap::new())?)
     });
     let wanted = wanting.collect::<Result<Vec<_>, _>>()?;
     let sorted = |mut step: Vec<Change>| {
@@ -92,11 +92,11 @@ async fn plan(docker: &Docker, document: &Document) -> Result<Planned, Unapplied
     };
     let Steps { prepared, waves, cleared } = planned(&project, &wanted, &[], &seen)?;
     let steps = Steps { prepared: sorted(prepared), waves: waves.into_iter().map(sorted).collect(), cleared: sorted(cleared) };
-    Ok(Planned { acquisitions: acquisitions(&steps, answered.values()), steps })
+    Ok(Planned { acquisitions: select_acquisitions(&steps, answered.values()), steps })
 }
 
 async fn carried(docker: &Docker, Planned { acquisitions, steps }: Planned) -> Result<(), NEVec<DriverError>> {
-    applied(async |image| acquired(docker, &image).await, async |change| Box::pin(changed(docker, change)).await, BOUND, acquisitions, steps).await
+    applied(async |image| acquire(docker, &image).await, async |change| Box::pin(changed(docker, change)).await, BOUND, acquisitions, steps).await
 }
 
 async fn cleared(case: &str) -> io::Result<()> {
@@ -218,7 +218,7 @@ async fn apply_fails_naming_a_started_container_that_is_not_ready_and_leaves_it(
 async fn pull_that_finds_another_digest_than_the_plans_fails_naming_its_image_and_that_digest() -> Result<(), Box<dyn Error>> {
     let docker = reached(&guested().await?)?;
     let moved = format!("sha256:{}", "0".repeat(64)).parse::<Digest>()?;
-    let failures = acquired(&docker, &Image { name: BASE.to_owned(), digest: moved.clone(), routes: nev![ImageSource::Registry { reference: BASE.to_owned(), signer: None }] })
+    let failures = acquire(&docker, &Image { name: BASE.to_owned(), digest: moved.clone(), routes: nev![ImageSource::Registry { reference: BASE.to_owned(), signer: None }] })
         .await
         .err()
         .ok_or("a pull Docker holds at no such digest passed")?;

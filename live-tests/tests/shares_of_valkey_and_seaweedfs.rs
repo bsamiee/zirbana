@@ -35,7 +35,7 @@ use zirbana_document::{Category, Generated, Member, Name, Owner, Refusal, Routin
 use zirbana_drivers::DriverError;
 use zirbana_drivers::share::{carried, planned};
 use zirbana_executor::applied;
-use zirbana_image::{ImageError, acquired, acquisitions, image, selector};
+use zirbana_image::{Image, ImageError, acquire, select_acquisitions};
 use zirbana_plan::Front;
 use zirbana_shares::seaweedfs::Action;
 use zirbana_shares::traefik::fronted;
@@ -159,11 +159,11 @@ impl Case<'_> {
         })
         .await?;
         let daemon = observe_daemon(docker).await?;
-        let pinned = wanting.iter().map(|(_, _, held)| image(*held, &daemon)).collect::<Result<Vec<_>, _>>()?;
+        let pinned = wanting.iter().map(|(_, _, held)| Image::resolve(*held, &daemon)).collect::<Result<Vec<_>, _>>()?;
         let formed = iter::zip(&wanting, iter::zip(&forms, &pinned)).map(|((name, kind, held), ((_, stated), pin))| {
             let kept = record.instances.get(name).ok_or_else(|| io::Error::other(format!("the store kept no record of {name}")))?;
             let services = stated.services(name, ServiceMode::Deployed, &kept.secrets).map_err(|missing| io::Error::other(format!("the store kept no secret {name} reads: {missing:?}")))?;
-            Ok::<_, io::Error>(Formed { instance: name.clone(), image: selector(pin), category: *kind, member: *held, services, ports: &kept.ports })
+            Ok::<_, io::Error>(Formed { instance: name.clone(), image: pin.selector(), category: *kind, member: *held, services, ports: &kept.ports })
         });
         let formed = formed.collect::<Result<Vec<_>, _>>()?;
         let routed = fronts(&formed);
@@ -171,7 +171,7 @@ impl Case<'_> {
         let machines = parts(&project, formed, &[], &daemon, &flags, &upload)?;
         let steps = zirbana_docker::planned(&project, &[], &machines, &seen)?;
         let applying =
-            applied::<_, _, DriverError>(async |pulled| acquired(docker, &pulled).await, async |change| Box::pin(changed(docker, change)).await, BOUND, acquisitions(&steps, &pinned), steps);
+            applied::<_, _, DriverError>(async |pulled| acquire(docker, &pulled).await, async |change| Box::pin(changed(docker, change)).await, BOUND, select_acquisitions(&steps, &pinned), steps);
         Box::pin(applying).await?;
         Ok(record.instances.get(instance).cloned().ok_or_else(|| io::Error::other("the store kept no record of the instance"))?)
     }

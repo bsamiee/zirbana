@@ -11,7 +11,7 @@ use tempfile::TempDir;
 use tokio::process::Command;
 use zirbana_docker::{Docker, dialed, observe_daemon, reached};
 use zirbana_document::{Base, SOURCE};
-use zirbana_image::{App, Build, Dockerfile, ImageError, Snapshot, built, dockerfile, serve_repository, snapshot, solved};
+use zirbana_image::{App, Build, Dockerfile, ImageError, Snapshot, build, serve_repository, snapshot, solve};
 
 use crate::bases_build_an_app::{NODE, Trial, package, paths, ran, read, stated};
 use crate::ssh_reaches_docker_on_a_machine::machine;
@@ -41,11 +41,11 @@ async fn committed() -> Result<(TempDir, Snapshot), Trial> {
 
 async fn filed(taken: &Snapshot, name: &str) -> Result<String, Trial> {
     let files = Build::Files { folder: Path::new("./apps/docs/public") };
-    let (file, held) = (dockerfile(&files), serve_repository(taken).await?);
+    let (file, held) = (Dockerfile::from(&files), serve_repository(taken).await?);
     let (_home, docker) = local_docker().await?;
     let platform = observe_daemon(&docker).await?.platform;
     let app = App { dockerfile: &file, builder: &platform, platform: &platform, snapshot: taken, served: &held, env: &BTreeMap::new(), rebuild: "0", name };
-    Ok(built(&docker, &app).await?.to_string())
+    Ok(build(&docker, &app).await?.to_string())
 }
 
 async fn removed(docker: &Docker, image: &str) -> Result<(), Error> {
@@ -80,7 +80,7 @@ async fn a_base_image_the_daemon_holds_no_image_of_is_pulled_before_the_solve() 
     let served = serve_repository(&taken).await?;
     let platform = observe_daemon(&docker).await?.platform;
     let app = App { dockerfile: &file, builder: &platform, platform: &platform, snapshot: &taken, served: &served, env: &BTreeMap::new(), rebuild: "0", name: NAME };
-    let made = built(&docker, &app).await;
+    let made = build(&docker, &app).await;
     let held = (docker.inspect_image(NAME).await.map(|inspected| inspected.id), docker.inspect_image(BASE).await.map(drop));
     removed(&docker, NAME).await?;
     removed(&docker, BASE).await?;
@@ -100,7 +100,7 @@ async fn an_app_builds_on_a_machine_s_docker_from_this_computer_s_snapshot_throu
     let (tag, wanted) = Box::pin(crate::bases_build_an_app::served(&docker, "node", NODE, async |snapshot| {
         let base = Base::Node(package("./apps/portfolio"));
         let read = read(&docker, &base, snapshot).await?;
-        Ok((dockerfile(&Build::Base { base: &base, closure: &read, file: ("apps/portfolio/zirbana/resources.js", "const proof = 1;\n"), served: None }), paths(&read)))
+        Ok((Dockerfile::from(&Build::Base { base: &base, closure: &read, file: ("apps/portfolio/zirbana/resources.js", "const proof = 1;\n"), served: None }), paths(&read)))
     }))
     .await?;
     let ran = async {
@@ -134,7 +134,7 @@ async fn a_build_refused_answers_its_refusal_and_names_no_image(#[case] step: &s
     const NAME: &str = "zirbana-trial-bases:refused-step";
     let docker = reached(&guested().await?)?;
     let platform = observe_daemon(&docker).await?.platform;
-    let refused = solved(&docker, &format!("FROM {BUSYBOX}\n{step}\n"), [BUSYBOX], &platform, &platform, HashMap::new(), NAME).await;
+    let refused = solve(&docker, &format!("FROM {BUSYBOX}\n{step}\n"), [BUSYBOX], &platform, &platform, HashMap::new(), NAME).await;
     let named = docker.inspect_image(NAME).await.map(drop);
     removed(&docker, NAME).await?;
     assert_matches!(

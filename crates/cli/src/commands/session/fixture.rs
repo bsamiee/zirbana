@@ -16,7 +16,7 @@ use zirbana_docker::{Change, Docker, DockerError, Formed, Project, ProjectObserv
 use zirbana_document::{Category, FixtureInstance, FixtureParams, Generated, Label, Name, Property, Request, ServiceMode, form, instance, interface, ports};
 use zirbana_drivers::locked;
 use zirbana_drivers::share::{carried, held, planned};
-use zirbana_image::{acquisitions, image, selector};
+use zirbana_image::{Image, select_acquisitions};
 use zirbana_plan::{Connection, EngineHome, Front, Own, kept, outputs};
 use zirbana_planner::PlannerError;
 use zirbana_planner::session::fixture_owner;
@@ -118,19 +118,19 @@ pub(super) async fn started(
     };
     let made = async || -> Result<zirbana_state::Instance, EngineError> {
         let daemon = observe_daemon(docker).await?;
-        let pinned = image(member, &daemon)?;
+        let pinned = Image::resolve(member, &daemon)?;
         let mut record = redrawn(docker, slice::from_ref(&instance), bound, async |refusing: &BTreeSet<NonZero<u16>>| {
             Box::pin(cleared(docker, &project, &called)).await?;
             let (record, _) = assign_ports(&fresh, ports(member).iter().map(|port| (&instance, *port)), &BTreeSet::new(), refusing)?;
             let stored = record.instances.get(&instance).ok_or_else(unrecorded)?;
             let formed = machined.services(&instance, ServiceMode::Fixture, &stored.secrets).map_err(undrawn)?;
-            let held = vec![Formed { instance: instance.clone(), image: selector(&pinned), category, member, services: formed, ports: &stored.ports }];
+            let held = vec![Formed { instance: instance.clone(), image: pinned.selector(), category, member, services: formed, ports: &stored.ports }];
             let fronts = zirbana_docker::fronts(&held);
             let fronting = fronts.iter().map(|(name, port)| Front { name, port: *port }).collect::<Vec<_>>();
             let (flags, upload) = zirbana_shares::traefik::fronted(&fronting)?;
             let staged = parts(&project, held, &[], &daemon, &flags, &upload)?;
             let steps = zirbana_docker::planned(&project, &[], &staged, &ProjectObservation::default())?;
-            Ok((record, acquisitions(&steps, [&pinned]), steps))
+            Ok((record, select_acquisitions(&steps, [&pinned]), steps))
         })
         .await?;
         record.instances.remove(&instance).ok_or_else(unrecorded)

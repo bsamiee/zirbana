@@ -7,7 +7,8 @@ use oci_spec::distribution::Reference;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 
-use crate::closure::{Closure, ClosureError, Images, Input, PackageManagerField, inside, joined, present, reached, rooted};
+use crate::ImageError;
+use crate::closure::{Closure, Images, Input, PackageManagerField, find_present, find_root, join, join_within, reach};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -108,17 +109,17 @@ enum Node {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Result<Closure, ClosureError> {
+pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Result<Closure, ImageError> {
     const NODE: [&str; 3] = [
         "public.ecr.aws/docker/library/node:26.13.1-slim@sha256:abe7e5a82b61a8ef67b315b85497c9e65173387ccf2f4a029248184b8e020be5",
         "public.ecr.aws/docker/library/node:24.22.3-slim@sha256:873f586f3794f52281bd039bf02c048a0be08fde619338f9941bad1eb6b34530",
         "public.ecr.aws/docker/library/node:22.23.5-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb",
     ];
     const FILES: [&str; 9] = ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", ".npmrc", ".pnpmfile.cjs", ".pnpmfile.mjs", "patches", "tsconfig.json", "tsconfig.base.json"];
-    fn manifest(path: String, snapshot: &BTreeMap<String, Vec<u8>>) -> Result<Option<(String, Manifest)>, ClosureError> {
+    fn manifest(path: String, snapshot: &BTreeMap<String, Vec<u8>>) -> Result<Option<(String, Manifest)>, ImageError> {
         match snapshot.get(&path).map(|bytes| serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(bytes))) {
             Some(Ok(manifest)) => Ok(Some((path, manifest))),
-            Some(Err(source)) => Err(ClosureError::Json { input: Input::File(PathBuf::from(path)), source }),
+            Some(Err(source)) => Err(ImageError::Json { input: Input::File(PathBuf::from(path)), source }),
             None => Ok(None),
         }
     }
@@ -131,18 +132,18 @@ pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Resul
             Err(SemverError) => None,
         }
     }
-    fn keyed(name: &str, version: &str, base: &str) -> Result<Node, ClosureError> {
+    fn keyed(name: &str, version: &str, base: &str) -> Result<Node, ImageError> {
         let at = version.find('@');
         let before = |stop: char| at.is_some_and(|at| version.find(stop).is_none_or(|stop| at < stop));
         match version.strip_prefix("link:") {
-            Some(link) => Ok(Node::Folder(joined(base, link)?)),
+            Some(link) => Ok(Node::Folder(join_within(base, link)?)),
             None if version.starts_with('@') || (before('(') && before(':')) => Ok(Node::Key(version.to_owned())),
             None => Ok(Node::Key(format!("{name}@{version}"))),
         }
     }
-    let (root, folder) = rooted(folder, "pnpm-lock.yaml", snapshot)?;
-    let lockfile = inside(&root, "pnpm-lock.yaml");
-    let documents = serde_saphyr::from_slice_multiple::<Lock>(&snapshot[&lockfile]).map_err(|source| ClosureError::Yaml { path: PathBuf::from(&lockfile), source: Box::new(source) })?;
+    let (root, folder) = find_root(folder, "pnpm-lock.yaml", snapshot)?;
+    let lockfile = join(&root, "pnpm-lock.yaml");
+    let documents = serde_saphyr::from_slice_multiple::<Lock>(&snapshot[&lockfile]).map_err(|source| ImageError::Yaml { path: PathBuf::from(&lockfile), source: Box::new(source) })?;
     let top = documents.first().and_then(|first| first.importers.get("."));
     let recorded = top.and_then(|held| held.package_manager_dependencies.get("pnpm")).and_then(|pnpm| exact(&pnpm.version));
     let lock = documents.into_iter().fold(Lock::default(), |mut merged, Lock { importers, packages, snapshots }| {
@@ -154,20 +155,20 @@ pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Resul
     let resolution = |key: &str| lock.packages.get(key.split('(').next().unwrap_or(key)).map(|locked| &locked.resolution);
     let importers = lock.importers.iter().map(|(importer, held)| {
         let Importer { dependencies, dev_dependencies, optional_dependencies, package_manager_dependencies: _ } = held;
-        let at = joined(&root, importer)?;
+        let at = join_within(&root, importer)?;
         let listed = [dependencies, dev_dependencies, optional_dependencies].into_iter().flatten();
         let targets = listed.map(|(name, Resolved { version })| keyed(name, version, &at));
-        Ok((Node::Folder(at.clone()), targets.collect::<Result<BTreeSet<_>, ClosureError>>()?))
+        Ok((Node::Folder(at.clone()), targets.collect::<Result<BTreeSet<_>, ImageError>>()?))
     });
     let injected = lock.snapshots.iter().filter(|(key, _)| matches!(resolution(key), Some(Resolution::Directory { directory: _ })));
     let injected = injected.map(|(key, Snapshot { dependencies, optional_dependencies })| {
         let targets = iter::chain(dependencies, optional_dependencies).map(|(name, version)| keyed(name, version, &root));
-        Ok((Node::Key(key.clone()), targets.collect::<Result<BTreeSet<_>, ClosureError>>()?))
+        Ok((Node::Key(key.clone()), targets.collect::<Result<BTreeSet<_>, ImageError>>()?))
     });
-    let edges = importers.chain(injected).collect::<Result<BTreeMap<_, _>, ClosureError>>()?;
+    let edges = importers.chain(injected).collect::<Result<BTreeMap<_, _>, ImageError>>()?;
     let app = Node::Folder(folder.clone());
-    edges.contains_key(&app).ok_or_else(|| ClosureError::Unlisted { folder: PathBuf::from(&folder), root: PathBuf::from(&root) })?;
-    let reached = reached(app, &edges);
+    edges.contains_key(&app).ok_or_else(|| ImageError::Unlisted { folder: PathBuf::from(&folder), root: PathBuf::from(&root) })?;
+    let reached = reach(app, &edges);
     let sources = reached.iter().filter_map(|node| match node {
         Node::Folder(at) => Some(at.clone()),
         Node::Key(_) => None,
@@ -177,17 +178,17 @@ pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Resul
         Node::Folder(_) => None,
     });
     let folders = locals.clone().filter_map(|local| match local {
-        Resolution::Directory { directory } => Some(joined(&root, directory)),
+        Resolution::Directory { directory } => Some(join_within(&root, directory)),
         Resolution::Tarball { tarball: _ } | Resolution::Registry(IgnoredAny) => None,
     });
     let folders = folders.collect::<Result<BTreeSet<_>, _>>()?;
     let tarballs = locals.filter_map(|local| match local {
-        Resolution::Tarball { tarball } => tarball.strip_prefix("file:").map(|file| joined(&root, file)),
+        Resolution::Tarball { tarball } => tarball.strip_prefix("file:").map(|file| join_within(&root, file)),
         Resolution::Directory { directory: _ } | Resolution::Registry(IgnoredAny) => None,
     });
     let tarballs = tarballs.collect::<Result<BTreeSet<_>, _>>()?;
-    let own = manifest(inside(&folder, "package.json"), snapshot)?;
-    let (stated, pin) = match manifest(inside(&root, "package.json"), snapshot)? {
+    let own = manifest(join(&folder, "package.json"), snapshot)?;
+    let (stated, pin) = match manifest(join(&root, "package.json"), snapshot)? {
         Some((path, Manifest { engines: Engines { node }, dev_engines: DevEngines { package_manager: declared }, package_manager })) =>
             (node.map(|range| (path.clone(), range)), Some((path, declared, package_manager))),
         None => (None, None),
@@ -205,11 +206,11 @@ pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Resul
             .into_iter()
             .filter(|image| range.satisfies(&released(image)))
             .max_by_key(|image| released(image))
-            .ok_or(ClosureError::Unpinned { path: PathBuf::from(stating), range: Box::new(range) })?,
+            .ok_or(ImageError::Unpinned { path: PathBuf::from(stating), range: Box::new(range) })?,
         None => newest,
     };
-    let (path, declared, written) = pin.unwrap_or_else(|| (inside(&root, "package.json"), None, None));
-    let unmanaged = |field: PackageManagerField| ClosureError::Unmanaged { path: PathBuf::from(&path), field };
+    let (path, declared, written) = pin.unwrap_or_else(|| (join(&root, "package.json"), None, None));
+    let unmanaged = |field: PackageManagerField| ImageError::Unmanaged { path: PathBuf::from(&path), field };
     let engine = match declared {
         Some(Declared::One(Engine { name, version, on_fail })) => Some((name, version, on_fail.unwrap_or(OnFail::Download))),
         Some(Declared::Many(entries)) => {
@@ -224,7 +225,7 @@ pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Resul
         (Some((name, Some(version), OnFail::Warn | OnFail::Error | OnFail::Download)), _) if name == "pnpm" => {
             let range = Range::parse(&version).map_err(|SemverError| unmanaged(PackageManagerField::DevEngines))?;
             let held = recorded.filter(|locked| range.satisfies(locked)).or_else(|| exact(&version));
-            held.ok_or_else(|| ClosureError::Unrecorded { path: PathBuf::from(&path), range: Box::new(range) })?
+            held.ok_or_else(|| ImageError::Unrecorded { path: PathBuf::from(&path), range: Box::new(range) })?
         }
         (Some((_, _, _)), _) => return Err(unmanaged(PackageManagerField::DevEngines)),
         (None, Some(written)) => written.strip_prefix("pnpm@").and_then(exact).ok_or_else(|| unmanaged(PackageManagerField::PackageManager))?,
@@ -232,10 +233,10 @@ pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Resul
     };
     let images = Images { build: image, run: image, manager: Some(manager) };
     let members = edges.keys().filter_map(|member| match member {
-        Node::Folder(at) if *at != root && !folders.contains(at) => Some(inside(at, "package.json")),
+        Node::Folder(at) if *at != root && !folders.contains(at) => Some(join(at, "package.json")),
         Node::Folder(_) | Node::Key(_) => None,
     });
     let manifests = members.chain(folders.iter().cloned()).collect();
-    let files = present(&root, &FILES, snapshot).into_iter().chain(tarballs).chain(folders.iter().map(|at| inside(at, "package.json"))).collect();
+    let files = find_present(&root, &FILES, snapshot).into_iter().chain(tarballs).chain(folders.iter().map(|at| join(at, "package.json"))).collect();
     Ok(Closure { root, files, manifests, sources: sources.collect(), stubs: BTreeSet::new(), installed: true, images })
 }

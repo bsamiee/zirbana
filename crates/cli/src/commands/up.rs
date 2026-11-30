@@ -19,7 +19,7 @@ use zirbana_document::{Category, Container, Document, LOCAL, Label, MachineForm,
 use zirbana_drivers::share::{carried, planned};
 use zirbana_drivers::{DriverError, locked};
 use zirbana_executor::{Drivers as _, applied};
-use zirbana_image::{Image, acquired, acquisitions, selector};
+use zirbana_image::{Image, acquire, select_acquisitions};
 use zirbana_plan::{EngineHome, Front, Instance, InstancePort, Keep, Own, Resources, Share, ShareKind, Subfolder, kept, resolved};
 use zirbana_planner::PlannerError;
 use zirbana_shares::postgres::{Row, read, roles, worked};
@@ -74,7 +74,7 @@ pub(crate) async fn redrawn(
     let mut refused = BTreeSet::new();
     loop {
         let (record, acquisitions, steps) = drawing(&refused).await?;
-        let outcome = applied::<_, _, DriverError>(async |image| acquired(docker, &image).await, async |change| Box::pin(changed(docker, change)).await, bound, acquisitions, steps).await;
+        let outcome = applied::<_, _, DriverError>(async |image| acquire(docker, &image).await, async |change| Box::pin(changed(docker, change)).await, bound, acquisitions, steps).await;
         let Err(failures) = outcome else { return Ok(record) };
         let loopbacks = parts.iter().filter_map(|instance| record.instances.get(instance)).flat_map(|stored| stored.ports.values().copied()).collect::<BTreeSet<_>>();
         let allocated = failures.iter().map(|failure| {
@@ -162,9 +162,9 @@ pub(crate) async fn started(document: &Document, host: &Host, containers: &[Cont
             let stored = record.instances.get(&asking.instance).ok_or_else(|| unrecorded(&asking.instance))?;
             let services = asking.form.services(&asking.instance, ServiceMode::Deployed, &stored.secrets);
             let services = services.map_err(|secrets| EngineError::Undrawn { instance: asking.instance.clone(), secrets })?;
-            let image = zirbana_image::image(asking.member, &daemon)?;
+            let image = Image::resolve(asking.member, &daemon)?;
             let (instance, category, member) = (asking.instance.clone(), asking.category, asking.member);
-            Ok::<_, EngineError>((Formed { instance, image: selector(&image), category, member, services, ports: &stored.ports }, image))
+            Ok::<_, EngineError>((Formed { instance, image: image.selector(), category, member, services, ports: &stored.ports }, image))
         });
         let (formed, members): (Vec<_>, Vec<_>) = formed.collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
         let fronts = zirbana_docker::fronts(&formed);
@@ -172,7 +172,7 @@ pub(crate) async fn started(document: &Document, host: &Host, containers: &[Cont
         let (flags, upload) = zirbana_shares::traefik::fronted(&fronting)?;
         let machines = zirbana_docker::parts(&project, formed, containers, &daemon, &flags, &upload)?;
         let (pulled, stepped) = steps(host, &project, containers, &machines, &observed, daemon.gateway, bound).await?;
-        Ok((record, acquisitions(&stepped, pulled.iter().chain(&members)), stepped))
+        Ok((record, select_acquisitions(&stepped, pulled.iter().chain(&members)), stepped))
     })
     .await?;
     let stores = parts.iter().map(|instance| record.instances.get(instance).ok_or_else(|| unrecorded(instance))).collect::<Result<Vec<_>, _>>()?;

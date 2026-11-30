@@ -17,7 +17,7 @@ use zirbana_document::{Category, Member, Name, Os, Refusal, ServiceMode, form};
 use zirbana_drivers::DriverError;
 use zirbana_drivers::share::{carried, planned};
 use zirbana_executor::applied;
-use zirbana_image::{ImageError, acquired, acquisitions, image, selector};
+use zirbana_image::{Image, ImageError, acquire, select_acquisitions};
 use zirbana_plan::{Front, Instance, Resources, Share, ShareKind, resolved, spelled};
 use zirbana_shares::postgres::{Databases, Row, Step, roles, worked};
 use zirbana_shares::traefik::fronted;
@@ -152,14 +152,19 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
         let kept = record.instances.get(&instance).ok_or_else(|| io::Error::other("the store kept no record of the instance"))?;
         let formed = stated.services(&instance, ServiceMode::Deployed, &kept.secrets).map_err(|missing| io::Error::other(format!("the store kept no secret the member reads: {missing:?}")))?;
         let daemon = observe_daemon(&docker).await?;
-        let pinned = image(member, &daemon)?;
-        let formed = vec![Formed { instance: instance.clone(), image: selector(&pinned), category, member, services: formed, ports: &kept.ports }];
+        let pinned = Image::resolve(member, &daemon)?;
+        let formed = vec![Formed { instance: instance.clone(), image: pinned.selector(), category, member, services: formed, ports: &kept.ports }];
         let fronting = fronts(&formed);
         let (flags, upload) = fronted(&fronting.iter().map(|(name, port)| Front { name, port: *port }).collect::<Vec<_>>())?;
         let part = parts(&project, formed, &[], &daemon, &flags, &upload)?.into_iter().next().ok_or_else(|| io::Error::other("`parts` gave no machine of the one part"))?;
         let steps = zirbana_docker::planned(&project, &[], slice::from_ref(&part), &seen)?;
-        let applying =
-            applied::<_, _, DriverError>(async |pulled| acquired(&docker, &pulled).await, async |change| Box::pin(changed(&docker, change)).await, CHANGES, acquisitions(&steps, [&pinned]), steps);
+        let applying = applied::<_, _, DriverError>(
+            async |pulled| acquire(&docker, &pulled).await,
+            async |change| Box::pin(changed(&docker, change)).await,
+            CHANGES,
+            select_acquisitions(&steps, [&pinned]),
+            steps,
+        );
         Box::pin(applying).await?;
         Ok(Started { docker, project, backend, record, _store: store })
     }

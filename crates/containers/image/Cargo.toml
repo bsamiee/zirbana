@@ -49,8 +49,8 @@ shlex.workspace = true
 sysexits.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "net", "process", "rt", "time"] }
-tokio-util = { workspace = true, features = ["io", "rt"] }
+tokio = { workspace = true, features = ["macros", "net", "process", "rt"] }
+tokio-util = { workspace = true, features = ["rt"] }
 toml.workspace = true
 tonic-prost.workspace = true
 tonic.workspace = true

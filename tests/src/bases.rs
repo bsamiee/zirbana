@@ -12,7 +12,7 @@ use nonempty_collections::nev;
 use rstest::rstest;
 use tempfile::TempDir;
 use zirbana_document::{Base, Crate, Dotnet, Folder, Key, Package, Refusal};
-use zirbana_image::{Build, Closure, ClosureError, Evaluation, Images, Input, PackageManagerField, RollForward, closure, dockerfile, reading, rebuild};
+use zirbana_image::{Build, Closure, Dockerfile, Evaluation, ImageError, Images, Input, PackageManagerField, RollForward, hash_build, read_closure};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -29,7 +29,7 @@ const DEBIAN: &str = "public.ecr.aws/docker/library/debian:13.8-slim@sha256:8aa5
 #[derive(Debug, thiserror::Error)]
 enum Read {
     #[error(transparent)]
-    Closure(#[from] ClosureError),
+    Image(#[from] ImageError),
     #[error(transparent)]
     Refused(#[from] Refusal),
     #[error("the reading ran `{command}`, which no answer of this case serves")]
@@ -51,7 +51,7 @@ fn read(base: &Base, snapshot: &Snapshot, answer: fn(&str) -> Option<&'static st
         let words = command.join(" ");
         answer(&words).map(|printed| printed.as_bytes().to_vec()).ok_or(Read::Ran { command: words })
     };
-    let read = match pin!(closure(base, snapshot, run)).poll(&mut Context::from_waker(Waker::noop())) {
+    let read = match pin!(read_closure(base, snapshot, run)).poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Ready(read) => read?,
         Poll::Pending => return Err(Read::Waited),
     };
@@ -432,7 +432,7 @@ fn each_base_generates_its_dockerfile_and_pulls_each_image_it_names(
     #[case] served: Option<&str>,
     #[case] snapshot: &str,
 ) -> Result<(), Box<dyn Error>> {
-    let generated = dockerfile(&Build::Base { base: &base?, closure: &read, file, served: served.map(Path::new) });
+    let generated = Dockerfile::from(&Build::Base { base: &base?, closure: &read, file, served: served.map(Path::new) });
     insta::with_settings!({ prepend_module_to_snapshot => false }, { insta::assert_snapshot!(snapshot, &generated.text) });
     assert_eq!(generated.bases, named(&generated.text), "each image a FROM line names is pulled before the solve");
     Ok(())
@@ -440,7 +440,7 @@ fn each_base_generates_its_dockerfile_and_pulls_each_image_it_names(
 
 #[test]
 fn a_folder_of_files_is_copied_onto_the_file_server() {
-    let generated = dockerfile(&Build::Files { folder: Path::new("./apps/docs/public") });
+    let generated = Dockerfile::from(&Build::Files { folder: Path::new("./apps/docs/public") });
     insta::with_settings!({ prepend_module_to_snapshot => false }, { insta::assert_snapshot!("bases-files", &generated.text) });
     assert_eq!(generated.bases, named(&generated.text), "each image a FROM line names is pulled before the solve");
 }
@@ -454,7 +454,7 @@ fn rebuild_hash_is_the_sha256_of_its_inputs_canonical_json() {
     let env = BTreeMap::from([("API_URL".to_owned(), "https://api.example".to_owned())]);
     let trees =
         BTreeMap::from([("pnpm-lock.yaml".to_owned(), "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391".to_owned()), ("apps/portfolio".to_owned(), "4b825dc642cb6eb9a060e54bf8d69288fbee4904".to_owned())]);
-    assert_eq!(rebuild("FROM scratch\n", &env, &trees), "0473a9ab3b3660cb1fae7e71acfca630f01cbd760801b997962896802d6f277f", "SHA-256 of {CANONICAL}");
+    assert_eq!(hash_build("FROM scratch\n", &env, &trees), "0473a9ab3b3660cb1fae7e71acfca630f01cbd760801b997962896802d6f277f", "SHA-256 of {CANONICAL}");
 }
 
 #[rstest]
@@ -639,94 +639,94 @@ fn cargo_closure_is_what_cargo_resolves_and_its_paths_with_their_stubs_load_alon
     node("./apps/blog"),
     workspace(),
     ran,
-    |refused: &ClosureError| matches!(refused, ClosureError::Unlisted { folder, root } if folder == Path::new("apps/blog") && root.as_os_str().is_empty())
+    |refused: &ImageError| matches!(refused, ImageError::Unlisted { folder, root } if folder == Path::new("apps/blog") && root.as_os_str().is_empty())
 )]
 #[case::pnpm_no_lockfile_at_or_above(
     node("./apps/portfolio"),
     without(workspace(), "pnpm-lock.yaml"),
     ran,
-    |refused: &ClosureError| matches!(refused, ClosureError::Unlocked { folder, lockfile: "pnpm-lock.yaml" } if folder == Path::new("apps/portfolio"))
+    |refused: &ImageError| matches!(refused, ImageError::Unlocked { folder, lockfile: "pnpm-lock.yaml" } if folder == Path::new("apps/portfolio"))
 )]
 #[case::node_range_no_pin_admits(
     node("./apps/portfolio"),
     stated(workspace(), &[("apps/portfolio/package.json", r#"{ "name": "portfolio", "engines": { "node": ">=1000" } }"#)]),
     ran,
-    |refused: &ClosureError| matches!(refused, ClosureError::Unpinned { path, range: _ } if path == Path::new("apps/portfolio/package.json"))
+    |refused: &ImageError| matches!(refused, ImageError::Unpinned { path, range: _ } if path == Path::new("apps/portfolio/package.json"))
 )]
 #[case::pnpm_package_manager_with_no_exact_version(
     node("./apps/portfolio"),
     stated(workspace(), &[("package.json", r#"{ "name": "studio", "packageManager": "pnpm@^12" }"#)]),
     ran,
-    |refused: &ClosureError| matches!(refused, ClosureError::Unmanaged { path, field: PackageManagerField::PackageManager } if path == Path::new("package.json"))
+    |refused: &ImageError| matches!(refused, ImageError::Unmanaged { path, field: PackageManagerField::PackageManager } if path == Path::new("package.json"))
 )]
 #[case::package_manager_other_than_pnpm(
     node("./apps/portfolio"),
     stated(workspace(), &[("package.json", r#"{ "name": "studio", "packageManager": "yarn@4.5.0" }"#)]),
     ran,
-    |refused: &ClosureError| matches!(refused, ClosureError::Unmanaged { path, field: PackageManagerField::PackageManager } if path == Path::new("package.json"))
+    |refused: &ImageError| matches!(refused, ImageError::Unmanaged { path, field: PackageManagerField::PackageManager } if path == Path::new("package.json"))
 )]
 #[case::root_pinning_no_package_manager(
     node("./apps/portfolio"),
     stated(workspace(), &[("package.json", r#"{ "name": "studio" }"#)]),
     ran,
-    |refused: &ClosureError| matches!(refused, ClosureError::Unmanaged { path, field: PackageManagerField::PackageManager } if path == Path::new("package.json"))
+    |refused: &ImageError| matches!(refused, ImageError::Unmanaged { path, field: PackageManagerField::PackageManager } if path == Path::new("package.json"))
 )]
 #[case::dev_engines_pnpm_ignores_over_a_package_manager(
     node("./apps/portfolio"),
     stated(workspace(), &[("package.json", r#"{ "packageManager": "pnpm@12.23.0", "devEngines": { "packageManager": { "name": "pnpm", "version": "^12", "onFail": "ignore" } } }"#)]),
     ran,
-    |refused: &ClosureError| matches!(refused, ClosureError::Unmanaged { path, field: PackageManagerField::DevEngines } if path == Path::new("package.json"))
+    |refused: &ImageError| matches!(refused, ImageError::Unmanaged { path, field: PackageManagerField::DevEngines } if path == Path::new("package.json"))
 )]
 #[case::dev_engines_entry_of_another_package_manager(
     node("./apps/portfolio"),
     stated(workspace(), &[("package.json", r#"{ "devEngines": { "packageManager": { "name": "npm", "version": "^11" } } }"#)]),
     ran,
-    |refused: &ClosureError| matches!(refused, ClosureError::Unmanaged { path, field: PackageManagerField::DevEngines } if path == Path::new("package.json"))
+    |refused: &ImageError| matches!(refused, ImageError::Unmanaged { path, field: PackageManagerField::DevEngines } if path == Path::new("package.json"))
 )]
 #[case::dev_engines_range_its_lockfile_records_no_version_of(
     node("./apps/portfolio"),
     stated(workspace(), &[("package.json", r#"{ "devEngines": { "packageManager": { "name": "pnpm", "version": "^13" } } }"#)]),
     ran,
-    |refused: &ClosureError| matches!(refused, ClosureError::Unrecorded { path, range } if path == Path::new("package.json") && Range::parse("^13").is_ok_and(|stated| **range == stated))
+    |refused: &ImageError| matches!(refused, ImageError::Unrecorded { path, range } if path == Path::new("package.json") && Range::parse("^13").is_ok_and(|stated| **range == stated))
 )]
 #[case::cargo_crate_its_lockfile_lists_not(
     crate_("./crates/legacy", None),
     crates(),
     ran,
-    |refused: &ClosureError| matches!(refused, ClosureError::Unlisted { folder, root } if folder == Path::new("crates/legacy") && root.as_os_str().is_empty())
+    |refused: &ImageError| matches!(refused, ImageError::Unlisted { folder, root } if folder == Path::new("crates/legacy") && root.as_os_str().is_empty())
 )]
 #[case::cargo_no_lockfile(
     crate_("./apps/tiler", None),
     without(crates(), "Cargo.lock"),
     ran,
-    |refused: &ClosureError| matches!(refused, ClosureError::Unlocked { folder, lockfile: "Cargo.lock" } if folder == Path::new("apps/tiler"))
+    |refused: &ImageError| matches!(refused, ImageError::Unlocked { folder, lockfile: "Cargo.lock" } if folder == Path::new("apps/tiler"))
 )]
 #[case::cargo_target_name_holding_a_nul(
     crate_("./apps/tiler", None),
     stated(crates(), &[("apps/tiler/Cargo.toml", "[package]\nname = \"tiler\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[[bin]]\nname = \"ti\\u0000ler\"\n")]),
     ran,
-    |refused: &ClosureError| matches!(refused, ClosureError::Named { path, source: _ } if path == Path::new("apps/tiler/Cargo.toml"))
+    |refused: &ImageError| matches!(refused, ImageError::Named { path, source: _ } if path == Path::new("apps/tiler/Cargo.toml"))
 )]
 #[case::uv_folder_no_member_holds(
     package("./services/apps/blog").map(Base::Python),
     services(),
     uv,
-    |refused: &ClosureError| matches!(refused, ClosureError::Unlisted { folder, root } if folder == Path::new("services/apps/blog") && root == Path::new("services"))
+    |refused: &ImageError| matches!(refused, ImageError::Unlisted { folder, root } if folder == Path::new("services/apps/blog") && root == Path::new("services"))
 )]
 #[case::uv_project_name_holding_a_nul(
     package("./services/apps/ingest").map(Base::Python),
     stated(services(), &[("services/apps/ingest/pyproject.toml", "[project]\nname = \"in\\u0000gest\"\n")]),
     uv,
-    |refused: &ClosureError| matches!(refused, ClosureError::Toml { input: Input::File(path), source: _ } if path == Path::new("services/apps/ingest/pyproject.toml"))
+    |refused: &ImageError| matches!(refused, ImageError::Toml { input: Input::File(path), source: _ } if path == Path::new("services/apps/ingest/pyproject.toml"))
 )]
 fn closure_no_workspace_reads_is_refused_naming_its_cause(
     #[case] base: Result<Base, Refusal>,
     #[case] snapshot: Snapshot,
     #[case] answer: fn(&str) -> Option<&'static str>,
-    #[case] refused: fn(&ClosureError) -> bool,
+    #[case] refused: fn(&ImageError) -> bool,
 ) -> Result<(), Refusal> {
     let read = read(&base?, &snapshot, answer);
-    assert_matches!(&read, Err(Read::Closure(error)) if refused(error), "the reading's refusal");
+    assert_matches!(&read, Err(Read::Image(error)) if refused(error), "the reading's refusal");
     Ok(())
 }
 
@@ -799,7 +799,7 @@ fn dotnet_sdk_is_the_band_global_json_rolls_forward_to(#[case] global: Option<&s
 #[case::latest_minor_above_every_pin(r#"{ "sdk": { "version": "11.1.100", "rollForward": "latestMinor" } }"#, semver::Version::new(11, 1, 100), RollForward::LatestMinor)]
 fn dotnet_sdk_no_pin_satisfies_is_refused_with_its_version_and_roll(#[case] global: &str, #[case] stated: semver::Version, #[case] rolled: RollForward) -> Result<(), Refusal> {
     let read = read(&project("./apps/api/Api.csproj")?, &solution(Some(global)), sdk);
-    assert_matches!(read, Err(Read::Closure(ClosureError::Unrolled { path, version, roll })) if path == Path::new("global.json") && version == stated && roll == rolled, "{global}");
+    assert_matches!(read, Err(Read::Image(ImageError::Unrolled { path, version, roll })) if path == Path::new("global.json") && version == stated && roll == rolled, "{global}");
     Ok(())
 }
 
@@ -811,6 +811,6 @@ fn dotnet_sdk_no_pin_satisfies_is_refused_with_its_version_and_roll(#[case] glob
 #[case::the_command(evaluation(uv_pin().build, ("services/uv.lock", "version = 1\n"), "/repo/services", &["uv", "workspace", "list"]))]
 fn a_reading_is_kept_under_a_key_each_input_it_holds_changes(#[case] changed: Evaluation<'static>) {
     let listing = || evaluation(uv_pin().build, ("services/uv.lock", "version = 1\n"), "/repo/services", &["uv", "workspace", "list", "--paths"]);
-    assert_eq!(reading(&listing()), reading(&listing()), "two evaluations built apart from equal parts share one key");
-    assert_ne!(reading(&changed), reading(&listing()), "{changed:?} is read again");
+    assert_eq!(listing().key(), listing().key(), "two evaluations built apart from equal parts share one key");
+    assert_ne!(changed.key(), listing().key(), "{changed:?} is read again");
 }

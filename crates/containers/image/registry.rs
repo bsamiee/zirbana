@@ -14,7 +14,7 @@ use http::StatusCode;
 use http::header::ACCEPT;
 use hyper::body::Bytes;
 use itertools::{Either, Itertools as _};
-use nonempty_collections::{NEVec, nev};
+use nonempty_collections::{IntoNonEmptyIterator as _, NEVec, NonEmptyIterator as _, nev};
 use oci_spec::image::{Digest, ImageManifest, MediaType, ToDockerV2S2 as _};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::Deserialize;
@@ -22,15 +22,13 @@ use serde_json::error::Category;
 use serde_path_to_error::Path;
 use serde_with::{DeserializeFromStr, MapPreventDuplicates, serde_as};
 use validated::Validated;
-use zirbana_docker::{Change, Daemon, Docker, Gateway, Project, Steps, Wanted, changed, created, inspect_container, name, network, observe_project, planned, ready};
+use zirbana_docker::{Change, Docker, DockerError, Gateway, Project, Steps, Wanted, changed, created, inspect_container, name, network, observe_project, planned, ready};
 use zirbana_document::{Container, DOCKER_AUTH_CONFIG, Digests, HUB_KEY, Http, HttpPath, Id, Name, Probe, Ready, Refusal, Registry, Restart, Rule, Start, literal};
 use zirbana_plan::Keep;
 
-use crate::acquisition::{Image, ImageSource, referenced, selector, stored};
-use crate::solve::hashed;
+use crate::acquisition::Image;
+use crate::solve::hash;
 use crate::{Call, ImageError};
-
-// --- [CONSTANTS] -----------------------------------------------------------------------
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -158,17 +156,18 @@ pub enum AuthConfigError {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn serve_registry(docker: &Docker, gateway: Gateway, bound: NonZero<usize>) -> Result<SocketAddr, NEVec<ImageError>> {
-    let wanted = registry(gateway)?;
+    let raised = |failures: NEVec<DockerError>| failures.into_nonempty_iter().map(ImageError::from).collect::<NEVec<_>>();
+    let wanted = want_registry(gateway)?;
     let name = wanted.name.as_str();
-    let held = observe_project(docker, &Project::Registry, bound).await.map_err(crate::raised)?;
+    let held = observe_project(docker, &Project::Registry, bound).await.map_err(raised)?;
     let Steps { prepared, waves, cleared } = planned(&Project::Registry, slice::from_ref(&wanted), &[], &held).map_err(ImageError::from)?;
     for change in iter::chain(prepared, waves.into_iter().flatten()).chain(cleared) {
         match change {
             Change::Unchanged { name: _ } => {
                 docker.start_container(name, None).await.map_err(ImageError::from)?;
-                ready(docker, &wanted).await.map_err(crate::raised)?;
+                ready(docker, &wanted).await.map_err(raised)?;
             }
-            change => Box::pin(changed(docker, change)).await.map_err(crate::raised)?,
+            change => Box::pin(changed(docker, change)).await.map_err(raised)?,
         }
     }
     let ports = inspect_container(docker, name).await.map_err(ImageError::from)?.and_then(|container| container.network_settings?.ports);
@@ -178,23 +177,23 @@ pub async fn serve_registry(docker: &Docker, gateway: Gateway, bound: NonZero<us
     Ok(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
 }
 
-pub async fn pushed(docker: &Docker, registry: SocketAddr, image: &Digest, backend: &Name, app: &Name) -> Result<Digests<Digest>, NEVec<ImageError>> {
+pub async fn push(docker: &Docker, registry: SocketAddr, image: &Digest, backend: &Name, app: &Name) -> Result<Digests<Digest>, NEVec<ImageError>> {
     let (repository, tag) = (format!("{registry}/{backend}/{app}"), image.digest());
     let tagged = format!("{repository}:{tag}");
     docker.tag_image(image.as_ref(), Some(TagImageOptions { repo: Some(repository.clone()), tag: Some(tag.to_owned()) })).await.map_err(ImageError::from)?;
     let options = PushImageOptions { tag: Some(tag.to_owned()), ..PushImageOptions::default() };
-    let pushing = docker.push_image(&repository, Some(options), None).try_for_each(async |_| Ok(())).await.map_err(|source| ImageError::registry(tagged.clone(), source));
+    let pushing = docker.push_image(&repository, Some(options), None).try_for_each(async |_| Ok(())).await.map_err(|source| ImageError::from_registry(tagged.clone(), source));
     let untagged = docker.remove_image(&tagged, Some(RemoveImageOptions { noprune: true, ..RemoveImageOptions::default() }), None).await.map_err(ImageError::from);
     Validated::from(pushing).map2(Validated::from(untagged), |(), _| ()).ok()?;
     let path = format!("/v2/{backend}/{app}/manifests/{tag}");
     let call = || Call::Registry { path: path.clone() };
-    let manifest = got(registry, &path).await?;
+    let manifest = get_manifest(registry, &path).await?;
     let decoded = serde_path_to_error::deserialize::<_, ImageManifest>(&mut serde_json::Deserializer::from_slice(&manifest));
     let decoded = decoded.map_err(|source| ImageError::Undecoded { call: call(), source })?;
-    Ok(Digests { manifest: hashed(&manifest), config: decoded.config().digest().clone() })
+    Ok(Digests { manifest: hash(&manifest), config: decoded.config().digest().clone() })
 }
 
-async fn got(address: SocketAddr, path: &str) -> Result<Bytes, ImageError> {
+async fn get_manifest(address: SocketAddr, path: &str) -> Result<Bytes, ImageError> {
     let manifest = MediaType::ImageManifest;
     #[expect(clippy::expect_used, reason = "An OCI image manifest has a Docker v2 schema 2 media type")]
     let schema2 = manifest.to_docker_v2s2().expect("the Docker type of a manifest");
@@ -208,13 +207,7 @@ async fn got(address: SocketAddr, path: &str) -> Result<Bytes, ImageError> {
     Ok(body)
 }
 
-pub fn tunnelled(backend: &Name, app: &Name, port: u16, digests: &Digests<Digest>, daemon: &Daemon) -> Result<Image, ImageError> {
-    let held = stored(digests, daemon.store);
-    let reference = format!("{}:{port}/{backend}/{app}@{}", Ipv4Addr::LOCALHOST, digests.manifest);
-    daemon.loopback.ok_or(ImageError::Untunnelled).map(|()| Image { name: held.to_string(), digest: held.clone(), routes: nev![ImageSource::Registry { reference, signer: None }] })
-}
-
-pub fn registry(gateway: Gateway) -> Result<Wanted, ImageError> {
+pub fn want_registry(gateway: Gateway) -> Result<Wanted, ImageError> {
     const PIN: &str = "ghcr.io/distribution/distribution:3.1.2@sha256:d106962e6fe3fa69c178cec77eeeee5edb626b8df6535b7bd6b95e658a0a5ca9";
     const DIGEST: &str = zirbana_document::digest(PIN).unwrap();
     const PORT: NonZero<u16> = NonZero::new(5000).unwrap();
@@ -227,7 +220,7 @@ pub fn registry(gateway: Gateway) -> Result<Wanted, ImageError> {
     let base = ContainerCreateBody { exposed_ports: Some(vec![exposed]), host_config: Some(host_config), ..ContainerCreateBody::default() };
     let keep = Keep { start: Start::Boot, restart: Restart::Always, ready: Some(Ready::Probe { probe: Probe::Http(http), .. }), .. };
     let row = Container { id: Id::try_from(distribution).map_err(|refusal| ImageError::Refused(nev![refusal]))?, image: (), keep, port: Some(PORT), on: (), .. };
-    Ok(created(&Project::Registry, &row, base, gateway, &selector(&referenced(PIN, DIGEST)), None, &nev![network(&Project::Registry).name])?)
+    Ok(created(&Project::Registry, &row, base, gateway, &Image::from_reference(PIN, DIGEST).selector(), None, &nev![network(&Project::Registry).name])?)
 }
 
 // --- [COMPOSITION] ---------------------------------------------------------------------

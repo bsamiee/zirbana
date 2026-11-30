@@ -16,13 +16,13 @@ use secrecy::ExposeSecret as _;
 use zirbana_docker::client;
 
 use crate::acquisition::Authenticated;
-use crate::registry::authentication::{Ask, Authorization, Next, Unread, answered};
+use crate::registry::authentication::{Ask, Authorization, Next, Unread, read_answer};
 use crate::registry::{AuthConfig, Credential};
 use crate::{Call, ImageError};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn read<'reference, R>(images: R, config: &AuthConfig, bound: NonZero<usize>) -> Result<HashMap<&'reference Reference, Authenticated>, NEVec<ImageError>>
+pub async fn read_manifests<'reference, R>(images: R, config: &AuthConfig, bound: NonZero<usize>) -> Result<HashMap<&'reference Reference, Authenticated>, NEVec<ImageError>>
 where R: IntoIterator<Item = &'reference Reference> {
     let client = client(Policy::none()).map_err(ImageError::from)?;
     let kinds = [MediaType::ImageIndex, MediaType::ImageManifest];
@@ -60,7 +60,7 @@ where R: IntoIterator<Item = &'reference Reference> {
                 let sent = |source| ImageError::Sent { call: call.clone(), source };
                 let (parts, body) = Response::from(request(&ask).send().await.map_err(sent)?).into_parts();
                 let answer = Response::from_parts(parts, body.collect().await.map_err(sent)?.to_bytes());
-                ask = match answered(reference, config, &ask, &answer).map_err(|unread| failed(&answer, unread))? {
+                ask = match read_answer(reference, config, &ask, &answer).map_err(|unread| failed(&answer, unread))? {
                     Next::Ask(next) => next,
                     Next::Authenticated(planned) => break planned,
                 };

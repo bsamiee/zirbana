@@ -14,7 +14,7 @@ use oci_spec::OciSpecError;
 use tokio::process::Command;
 use zirbana_docker::{Change, Docker, DockerError, Held, Holder, Project, Steps, Wanted, network, observe_daemon, observe_project, planned, project, reached, wanted};
 use zirbana_document::{Container, DocumentError, Name, Os, Refusal, decoded};
-use zirbana_image::{AuthConfig, Authenticated, Image, ImageError, ImageSource, acquisitions, images, selector};
+use zirbana_image::{AuthConfig, Authenticated, Image, ImageError, ImageSource, resolve_images, select_acquisitions};
 use zirbana_plan::{Keep, resolved};
 
 use crate::support::endpoint::guested;
@@ -72,9 +72,9 @@ async fn search(docker: &Docker, case: &str) -> Result<(Name, Wanted, Image), Un
     let [container] = <[Container<Keep>; 1]>::try_from(resources.containers).map_err(|containers| Unplanned::Containers(containers.len()))?;
     let gateway = observe_daemon(docker).await?.gateway;
     let pinned = Authenticated::Anonymous { digest: DIGEST.parse()? };
-    let answered = images([(&container.image, &pinned)], Ok(&AuthConfig::default()))?;
+    let answered = resolve_images([(&container.image, &pinned)], Ok(AuthConfig::default()))?;
     let image = answered.get(&container.image).cloned().ok_or_else(|| Unplanned::Imageless(container.image.clone()))?;
-    let search = wanted(&local(&document.backend)?, &container, gateway, &selector(&image), Timestamp::now(), &[], &BTreeMap::new())?;
+    let search = wanted(&local(&document.backend)?, &container, gateway, &image.selector(), Timestamp::now(), &[], &BTreeMap::new())?;
     Ok((document.backend.clone(), search, image))
 }
 
@@ -156,7 +156,7 @@ async fn memory_limit_set_by_hand_is_planned_as_a_recreate() -> Result<(), Box<d
     let (_, [before, after]) = around("hand-limit", async |search| cli(&["update", "--memory", "64m", "--memory-swap", "64m", &search.name]).await).await?;
     assert_eq!(before, Ok(kept("hand-limit")), "the container as the engine creates it is planned unchanged");
     let (_, search, image) = search(&reached(&guested().await?)?, "hand-limit").await?;
-    let acquired = after.as_ref().ok().map(|steps| acquisitions(steps, [&image]));
+    let acquired = after.as_ref().ok().map(|steps| select_acquisitions(steps, [&image]));
     assert_eq!((after, acquired), recreate(search)?, "a limit Docker holds and no row wants, which no update clears, is planned as a recreate of its pulled image");
     Ok(())
 }
@@ -166,7 +166,7 @@ async fn container_made_again_by_hand_under_its_project_label_alone_is_planned_a
     let (_, [before, after]) = recreated("hand-owned", &["zirbana.project", "zirbana.name"]).await?;
     assert_eq!(before, Ok(kept("hand-owned")), "the container as the engine creates it is planned unchanged");
     let (_, search, image) = search(&reached(&guested().await?)?, "hand-owned").await?;
-    let acquired = after.as_ref().ok().map(|steps| acquisitions(steps, [&image]));
+    let acquired = after.as_ref().ok().map(|steps| select_acquisitions(steps, [&image]));
     assert_eq!((after, acquired), recreate(search)?, "a container made again by hand lacks the config-hash label, so the wanted body is created again from its pulled image");
     Ok(())
 }

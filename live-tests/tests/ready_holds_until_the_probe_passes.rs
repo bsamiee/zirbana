@@ -13,7 +13,7 @@ use rstest::rstest;
 use tokio::time;
 use zirbana_docker::{At, Change, Docker, DockerError, Label, Project, Unready, Wanted, changed, helper, network, observe_daemon, project, reached, wanted};
 use zirbana_document::{DocumentError, Name, Os, decoded};
-use zirbana_image::{AuthConfig, Authenticated, ImageError, images, selector};
+use zirbana_image::{AuthConfig, Authenticated, ImageError, resolve_images};
 use zirbana_plan::resolved;
 
 use crate::support::endpoint::guested;
@@ -64,12 +64,12 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<
     let project = project(&document.backend, &Name::try_new("local").map_err(io::Error::other)?);
     let pinned = container.image.digest().ok_or_else(|| io::Error::other("the declared image names no digest"))?;
     let unread = Authenticated::Anonymous { digest: pinned.parse().map_err(io::Error::other)? };
-    let answered = images([(&container.image, &unread)], Ok(&AuthConfig::default()))?;
+    let answered = resolve_images([(&container.image, &unread)], Ok(AuthConfig::default()))?;
     let declared = wanted(
         &project,
         &container,
         observe_daemon(docker).await?.gateway,
-        &selector(answered.get(&container.image).ok_or_else(|| Ungated::Imageless(container.image.clone()))?),
+        &answered.get(&container.image).ok_or_else(|| Ungated::Imageless(container.image.clone()))?.selector(),
         Timestamp::now(),
         &[],
         &BTreeMap::new(),

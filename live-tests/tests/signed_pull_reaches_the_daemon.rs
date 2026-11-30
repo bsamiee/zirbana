@@ -10,7 +10,7 @@ use oci_spec::distribution::{ParseError, Reference};
 use oci_spec::image::Digest;
 use zirbana_docker::{Docker, DockerError, reached};
 use zirbana_document::DOCKER_AUTH_CONFIG;
-use zirbana_image::{AuthConfig, AuthConfigError, Authenticated, Image, ImageError, ImageSource, RegistryAuth, acquired, read};
+use zirbana_image::{AuthConfig, AuthConfigError, Authenticated, Image, ImageError, ImageSource, RegistryAuth, acquire, read_manifests};
 
 use crate::support::endpoint::guested;
 
@@ -49,7 +49,7 @@ async fn signed() -> Result<(Docker, String, Digest, RegistryAuth), Unpulled> {
     let config = env::var(DOCKER_AUTH_CONFIG).map_err(|source| Unpulled::Unset { source })?.parse::<AuthConfig>()?;
     let reference = REFERENCE.parse::<Reference>()?;
     let repository = format!("{}/{}", reference.registry(), reference.repository());
-    let mut pulls = read([&reference], &config, NonZero::<usize>::MIN).await.map_err(Unpulled::Images)?;
+    let mut pulls = read_manifests([&reference], &config, NonZero::<usize>::MIN).await.map_err(Unpulled::Images)?;
     let docker = reached(&guested().await?)?;
     match pulls.remove(&reference) {
         Some(Authenticated::Signed { digest, signer }) => Ok((docker, repository, digest, signer)),
@@ -66,7 +66,7 @@ async fn a_signed_route_brings_a_private_image_at_its_digest() -> Result<(), Unp
     };
     unpulled().await?;
     let route = ImageSource::Registry { reference: REFERENCE.to_owned(), signer: Some(signer) };
-    acquired(&docker, &Image { name: REFERENCE.to_owned(), digest: digest.clone(), routes: nev![route] }).await.map_err(Unpulled::Images)?;
+    acquire(&docker, &Image { name: REFERENCE.to_owned(), digest: digest.clone(), routes: nev![route] }).await.map_err(Unpulled::Images)?;
     let held = docker.inspect_image(REFERENCE).await?;
     unpulled().await?;
     let named = format!("{repository}@{digest}");
@@ -81,7 +81,7 @@ async fn a_signed_route_whose_token_is_refused_fails_naming_the_image() -> Resul
     let held = r#"{"auths":{"ghcr.io":{"auth":"YnNhbWllZTpyZWZ1c2Vk"}}}"#.parse::<AuthConfig>()?;
     let refused = RegistryAuth { host, credential: held.auths.into_values().next().ok_or(Unpulled::Unheld)? };
     let route = ImageSource::Registry { reference: REFERENCE.to_owned(), signer: Some(refused) };
-    let failed = acquired(&docker, &Image { name: UNHELD.to_owned(), digest, routes: nev![route] }).await;
+    let failed = acquire(&docker, &Image { name: UNHELD.to_owned(), digest, routes: nev![route] }).await;
     assert_matches!(
         &failed,
         Err(failures) if matches!(failures.split_first(), (ImageError::Registry { image, source: _ }, []) if image == REFERENCE),

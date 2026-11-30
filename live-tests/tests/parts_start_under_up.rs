@@ -23,7 +23,7 @@ use zirbana_docker::{Change, Docker, DockerError, Formed, Label, ProjectObservat
 use zirbana_document::{Category, Generated, Member, Name, ServiceMode, form};
 use zirbana_drivers::DriverError;
 use zirbana_executor::applied;
-use zirbana_image::{Image, ImageError, acquired, acquisitions, image, selector};
+use zirbana_image::{Image, ImageError, acquire, select_acquisitions};
 use zirbana_plan::Front;
 use zirbana_shares::SharesError;
 use zirbana_shares::traefik::fronted;
@@ -109,13 +109,13 @@ async fn twice<T>(case: &Case<'_>, reach: impl AsyncFn(&Case<'_>, &Record, &NEVe
         let kept = record.instances.get(instance).ok_or_else(|| io::Error::other("the store kept no record of the instance"))?;
         let formed = stated.services(instance, ServiceMode::Deployed, &kept.secrets).map_err(|missing| io::Error::other(format!("the store kept no secret the member reads: {missing:?}")))?;
         let daemon = observe_daemon(docker).await?;
-        let pinned = image(member, &daemon)?;
-        let formed = vec![Formed { instance: instance.clone(), image: selector(&pinned), category, member, services: formed, ports: &kept.ports }];
+        let pinned = Image::resolve(member, &daemon)?;
+        let formed = vec![Formed { instance: instance.clone(), image: pinned.selector(), category, member, services: formed, ports: &kept.ports }];
         let fronting = fronts(&formed);
         let (flags, upload) = fronted(&fronting.iter().map(|(name, port)| Front { name, port: *port }).collect::<Vec<_>>())?;
         let part = parts(&project, formed, &[], &daemon, &flags, &upload)?.into_iter().next().ok_or_else(|| io::Error::other("`parts` gave no machine of the one part"))?;
         let steps = planned(&project, &[], slice::from_ref(&part), &seen)?;
-        let acquiring = acquisitions(&steps, [&pinned]);
+        let acquiring = select_acquisitions(&steps, [&pinned]);
         Ok((record, part, steps, acquiring))
     }
 
@@ -179,7 +179,7 @@ async fn twice<T>(case: &Case<'_>, reach: impl AsyncFn(&Case<'_>, &Record, &NEVe
     let run = async || {
         let (record, part, steps, acquiring) = plan(case).await?;
         let planned = acts(&steps);
-        let applying = applied::<_, _, DriverError>(async |pulled| acquired(case.docker, &pulled).await, async |change| Box::pin(changed(case.docker, change)).await, BOUND, acquiring, steps);
+        let applying = applied::<_, _, DriverError>(async |pulled| acquire(case.docker, &pulled).await, async |change| Box::pin(changed(case.docker, change)).await, BOUND, acquiring, steps);
         Box::pin(applying).await.map_err(Unstarted::Drivers)?;
         let answered = reach(case, &record, &part).await?;
         Ok::<_, Unstarted>((planned, record, answered))
