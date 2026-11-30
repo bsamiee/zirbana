@@ -1,6 +1,7 @@
 use core::iter;
 use core::net::{Ipv4Addr, SocketAddr};
-use core::ops::Range;
+use core::num::ParseIntError;
+use core::ops::RangeInclusive;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::error::Report;
 use std::ffi::{OsStr, OsString};
@@ -36,6 +37,7 @@ use hmac_sha256::Hash;
 use itertools::Itertools as _;
 use jiff::Timestamp;
 use nonempty_collections::NEVec;
+use sysctl::{Ctl, Sysctl as _};
 use tokio::net::TcpListener;
 use tokio::process::Command;
 use tokio::runtime::Handle;
@@ -382,7 +384,19 @@ pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Res
 }
 
 pub async fn serve_repository(snapshot: &Snapshot) -> Result<RepositoryServer, ImageError> {
-    const PORTS: Range<u16> = 28_672..32_768;
+    fn read_ephemeral_ports() -> Result<RangeInclusive<u16>, ImageError> {
+        let keys: &[&'static str] = cfg_select! {
+            target_os = "macos" => { &["net.inet.ip.portrange.first", "net.inet.ip.portrange.last"] }
+            target_os = "linux" => { &["net.ipv4.ip_local_port_range"] }
+        };
+        let read = |&key: &&'static str| Ctl::new(key).and_then(|control| control.value_string()).map_err(|source| ImageError::Sysctl { key, source });
+        let stated = keys.iter().map(read).collect::<Result<Vec<_>, _>>()?.join(" ");
+        let bounds = stated.split_ascii_whitespace().map(str::parse::<u16>).collect::<Result<Vec<_>, _>>();
+        match bounds.as_deref() {
+            Ok(&[first, last]) if first <= last => Ok(first..=last),
+            Ok(_) | Err(ParseIntError { .. }) => Err(ImageError::Unranged { stated }),
+        }
+    }
     async fn accepted(listener: TcpListener, repository: PathBuf) {
         let mut interpolated = OsString::from("--interpolated-path=");
         interpolated.push(OsStr::from_bytes(&repository.as_os_str().as_bytes().replace("%", "%%")));
@@ -407,9 +421,10 @@ pub async fn serve_repository(snapshot: &Snapshot) -> Result<RepositoryServer, I
     }
     let repository = fs_err::tokio::canonicalize(&snapshot.repository).await?;
     let digest = Hash::hash(repository.as_os_str().as_bytes());
-    let drawn = usize::from(u16::from_be_bytes([digest[0], digest[1]])) % PORTS.len();
+    let ports = read_ephemeral_ports()?;
+    let drawn = usize::from(u16::from_be_bytes([digest[0], digest[1]])) % ports.len();
     let path = hex::encode(digest);
-    for port in PORTS.cycle().skip(drawn).take(PORTS.len()) {
+    for port in ports.clone().cycle().skip(drawn).take(ports.len()) {
         let listener = match TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).await {
             Ok(listener) => listener,
             Err(error) if error.kind() == io::ErrorKind::AddrInUse => continue,

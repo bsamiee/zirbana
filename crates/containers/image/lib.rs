@@ -104,6 +104,10 @@ pub enum ImageError {
     Unanswered { subject: String },
     #[error("Docker published a port of `{container}` that is no number")]
     Ported { container: String, source: ParseIntError },
+    #[error("the system's `{key}` could not be read")]
+    Sysctl { key: &'static str, source: sysctl::SysctlError },
+    #[error("the system states the ephemeral port range `{stated}`, which names no first and last port")]
+    Unranged { stated: String },
     #[error("{}", _0.iter().format("\n"))]
     Refused(NEVec<Refusal>),
     #[error("no {lockfile} sits at or above `{}`", folder.display())]
@@ -209,6 +213,7 @@ impl From<&ImageError> for ExitCode {
             | ImageError::Ported { container: _, source: _ }
             | ImageError::Undigested { image: _, found: _, source: _ } => Self::Protocol,
             ImageError::Untunnelled => Self::Config,
+            ImageError::Sysctl { key: _, source: _ } | ImageError::Unranged { stated: _ } => Self::OsErr,
             ImageError::Unrun { command: _, source } | ImageError::Io(source) => source.kind().into(),
             ImageError::Docker(source) => source.into(),
             ImageError::Ssh(source) => source.into(),

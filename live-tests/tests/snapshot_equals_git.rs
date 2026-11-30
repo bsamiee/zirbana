@@ -29,6 +29,19 @@ async fn git(folder: &Path, arguments: &[&str]) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim_end().to_owned())
 }
 
+async fn next_ephemeral(port: u16) -> io::Result<Option<u16>> {
+    let keys = cfg_select! {
+        target_os = "macos" => { ["net.inet.ip.portrange.first", "net.inet.ip.portrange.last"].as_slice() }
+        target_os = "linux" => { ["net.ipv4.ip_local_port_range"].as_slice() }
+    };
+    let output = Command::new("sysctl").arg("-n").args(keys).stdin(Stdio::null()).output().await?;
+    output.status.success().ok_or_else(|| io::Error::other(format!("sysctl {keys:?} ended with {}: {}", output.status, String::from_utf8_lossy(&output.stderr))))?;
+    let stated = String::from_utf8_lossy(&output.stdout);
+    let bounds = stated.split_ascii_whitespace().map(str::parse::<u16>).collect::<Result<Vec<_>, _>>().map_err(io::Error::other)?;
+    let [first, last] = *bounds.as_slice() else { return Err(io::Error::other(format!("sysctl {keys:?} states no first and last port: {stated}"))) };
+    Ok((first..=last).contains(&port).then(|| if port == last { first } else { port + 1 }))
+}
+
 async fn wrote(folder: &Path, path: &str, bytes: &[u8]) -> io::Result<()> {
     let file = folder.join(path);
     fs_err::tokio::create_dir_all(file.parent().unwrap_or(folder)).await?;
@@ -533,9 +546,9 @@ async fn one_repository_keeps_one_port_across_commands_and_a_second_command_at_o
     let url = format!("git://127.0.0.1:{}/{}", beside.port, beside.path);
     let listed = git(home.path(), &["ls-remote", &url, &format!("{SNAPSHOTS}{}", taken.tree)]).await?;
     assert_eq!(
-        (again.port, beside.port, listed),
-        (first, (first - 28_672 + 1) % 4_096 + 28_672, format!("{}\t{SNAPSHOTS}{}", taken.commit, taken.tree)),
-        "a later command serves the repository on its first port, and a second command while the first holds it serves it alone on the next port"
+        (again.port, Some(beside.port), listed),
+        (first, next_ephemeral(first).await?, format!("{}\t{SNAPSHOTS}{}", taken.commit, taken.tree)),
+        "a later command serves the repository on its first port, drawn from the system's ephemeral port range, and a second command while the first holds it serves it alone on the next port of that range"
     );
     Ok(())
 }
@@ -617,9 +630,9 @@ async fn a_port_another_socket_holds_under_so_reuseport_passes_the_repository_to
     let listed = git(home.path(), &["ls-remote", &url, &format!("{SNAPSHOTS}{}", taken.tree)]).await?;
     drop(holder);
     assert_eq!(
-        (moved.port, listed),
-        ((drawn - 28_672 + 1) % 4_096 + 28_672, format!("{}\t{SNAPSHOTS}{}", taken.commit, taken.tree)),
-        "a socket on {address}:{drawn} that set `SO_REUSEPORT` (listening: {listening}) shares its port with no repository, which serves its ref alone on the next port of 28,672 to 32,767"
+        (Some(moved.port), listed),
+        (next_ephemeral(drawn).await?, format!("{}\t{SNAPSHOTS}{}", taken.commit, taken.tree)),
+        "a socket on {address}:{drawn} that set `SO_REUSEPORT` (listening: {listening}) shares its port with no repository, which serves its ref alone on the next port of the system's ephemeral port range"
     );
     Ok(())
 }

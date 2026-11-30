@@ -158,6 +158,7 @@ tar = { version = "0.4.46", default-features = false }  # Members of a fetched a
 # --- [HOST]
 
 rustix = { version = "1.1.6", default-features = false, features = ["fs", "process", "std"] }  # Ids and groups of this process, and whether it may run a file, and the store's bind of `[::1]` with `IPV6_V6ONLY`, which `std` states no member for
+sysctl = { version = "0.7.1", default-features = false }  # The system's ephemeral port range a snapshot's port is drawn from, by `sysctlbyname` on a Mac and `/proc/sys` on Linux, where `rustix` states no sysctl
 
 # --- [RANDOM]
 

@@ -230,7 +230,7 @@ One crate owns each concern, `None` where no crate enters:
 |  [25]   | Request rates per vendor quota scope                       | `governor`                                                     |
 |  [26]   | Events, levels, and verbosity of the engine                | `tracing`, `tracing-subscriber`, `clap-verbosity-flag`         |
 |  [27]   | Session process on a Unix socket                           | `jsonrpsee-types` over a `tokio-util` codec                    |
-|  [28]   | Processes and memory of this computer                      | `sysinfo`                                                      |
+|  [28]   | Processes, memory, and kernel settings of this computer    | `sysinfo`, `sysctl`                                            |
 |  [29]   | Ids, groups, sessions, terminals, sockets of a host        | `rustix`                                                       |
 |  [30]   | Kept passwords and keys that no `Debug` shows              | `secrecy`                                                      |
 |  [31]   | Generated passwords and keys                               | `rand`                                                         |

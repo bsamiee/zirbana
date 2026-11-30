@@ -255,10 +255,11 @@ Builder fetches the snapshot with Git, which BuildKit does natively, so what is 
 - BuildKit fetches a named ref as `fetch --depth=1 --no-tags origin --force -- <ref>:tags/<ref>`, storing it, and a bare commit stores no ref, so each later build fetches the whole tree again
 - Engine serves the repository by `git daemon --inetd --export-all --strict-paths`, one process per connection, since `gix` has no server side
 - Its `--interpolated-path` names the repository, so the daemon serves it whatever path a fetch asks
-- Its loopback port is drawn from the repository's path between 28,672 and 32,767, so one repository keeps one port across commands
+- Its loopback port is drawn from the repository's path within the system's ephemeral port range, so one repository keeps one port across commands
+- That range is the one the system hands out for a bind that names no port, read at each command: `net.inet.ip.portrange.first` and `last` on a Mac, `net.ipv4.ip_local_port_range` on Linux
 - Each command binds its drawn port alone under `SO_REUSEADDR` and never `SO_REUSEPORT`, so no listeners share a port
 - Connection left in `TIME_WAIT` keeps no repository off its own port, since `SO_REUSEADDR` binds past it
-- Drawn port that a bind or listen finds held passes to the next port, wrapping at 32,767
+- Drawn port that a bind or listen finds held passes to the next port, wrapping at the range's last port
 - On a Mac `SO_REUSEADDR` binds `127.0.0.1` beside another program's `0.0.0.0` or `[::]` listener, taking its loopback connections
 - So a Mac passes to the next port where a bind of `0.0.0.0` under `SO_REUSEADDR` is then refused
 - Linux refuses the loopback bind itself beside such a listener
