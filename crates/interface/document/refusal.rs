@@ -12,8 +12,8 @@ use crate::{Domain, Form, HttpPath, Id, Key, Kind, Name, Owner, ProcessReference
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
-pub const FILE_NAME_LENGTH: usize = 255;
-pub const PATH_LENGTH: usize = 1023;
+pub(crate) const FILE_NAME_LENGTH: usize = 255;
+pub(crate) const PATH_LENGTH: usize = 1023;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -218,8 +218,6 @@ pub enum Field {
     Structure,
     #[display("`{}` in `structure`", _0.display())]
     StructureFile(PathBuf),
-    #[display("a `window`")]
-    Window,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]

@@ -52,15 +52,15 @@ pub use local::{Absolute, Bare, Binary, CommandLine, Container, Daemon, Docker, 
 pub use measure::{Days, Duration, Size};
 pub use members::{
     ClientType, Digests, ImageBuild, Interface, MachineForm, Member, MemberOverride, Pin, Property, Routing, Service, ServiceMode, Upload, digest, form, instance, interface, major, pin, ports,
-    postgres, rustfs, seaweedfs, secret, traefik, valkey, zitadel,
+    postgres, seaweedfs, secret, traefik,
 };
 pub use names::{ContainerVariable, Domain, Folder, Host, Key, Name, PYTHON_KEYWORDS, VariableName};
-pub use refusal::{By, FILE_NAME_LENGTH, Field, PATH_LENGTH, Refusal, Row, Rule, Subject, grouped, repeated};
+pub use refusal::{By, Field, Refusal, Row, Rule, Subject, grouped, repeated};
 pub use registry::{DOCKER_AUTH_CONFIG, HUB_KEY, Registry};
 pub use request::{BucketOption, Identity, Named, Objects, Queue, Receive, Redirect, Request, Stream, holds, shared};
 pub use role::{Fill, Role, builder};
 pub use secret::{Generated, Secret};
 pub use session::{AttachMethod, FIXTURE, FixtureInstance, FixtureParams, FixtureResult, HoldParams, Label, ReleaseParams, ServeMethod};
 pub use slots::{Bucket, Capacity, Network, Zone};
-pub use tagged::{ExternallyTagged, Strict, Tagged, Text, read};
+pub use tagged::{Strict, Tagged, Text, read};
 pub use vendors::{backblaze, cloudflare, credential, digitalocean, doppler, serves, tailscale};

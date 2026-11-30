@@ -34,7 +34,7 @@ pub trait Tagged<'de>: Sized {
 // --- [TAGGED]
 
 #[derive(Debug)]
-pub struct ExternallyTagged<T>(PhantomData<T>);
+pub(crate) struct ExternallyTagged<T>(PhantomData<T>);
 
 impl<'de, T> Visitor<'de> for ExternallyTagged<T>
 where T: Tagged<'de>

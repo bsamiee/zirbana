@@ -119,7 +119,7 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
     let ((needs, readings), fixtures): ((Vec<_>, Vec<_>), Vec<_>) = given
         .iter()
         .map(|(key, need)| {
-            let typed = record(need.category, need.widening);
+            let typed = record(need.category, need.client_type);
             let field = AsSnakeCase(key.as_ref()).to_string();
             let read = quote!($(&typed)::of(read, [$(for valued in valued(need) join (, ) => $(quoted(valued.variable.to_string())))]));
             let doc = format!("/// Key `{key}` of `needs`.");

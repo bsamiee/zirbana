@@ -14,7 +14,8 @@ use serde_with::de::DeserializeAsWrap;
 use serde_with::{DeserializeAs, DeserializeFromStr, MapPreventDuplicates, SetPreventDuplicates, serde_as};
 
 use crate::decode::described;
-use crate::{Command, ContainerVariable, FILE_NAME_LENGTH, Id, Keep, Kind, Lifetime, PATH_LENGTH, Refusal, Role, Rule, Scope, Size, Text, VariableName};
+use crate::refusal::{FILE_NAME_LENGTH, PATH_LENGTH};
+use crate::{Command, ContainerVariable, Id, Keep, Kind, Lifetime, Refusal, Role, Rule, Scope, Size, Text, VariableName};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

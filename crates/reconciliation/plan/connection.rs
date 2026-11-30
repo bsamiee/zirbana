@@ -63,7 +63,7 @@ pub fn connected(app: &App, needed: &[Instance], kept: &BTreeMap<Name, Serving<'
     let homes = shares.flat_map(|share| homed(&share.kind).map(move |(queue, _)| (queue, &share.owner))).collect::<BTreeMap<_, _>>();
     let postgres = app.needs.iter().find(|(_, request)| matches!(request, Request::Postgres(_)));
     let first = postgres.map(|(key, _)| Owner::App { app: app.id.clone(), key: key.clone() });
-    let outcomes = given(app).map(|(key, Need { category, member, widening: _, variable: _, variables, request })| {
+    let outcomes = given(app).map(|(key, Need { category, member, client_type: _, variable: _, variables, request })| {
         let owner = Owner::App { app: app.id.clone(), key: key.clone() };
         let spelling = spelled(&owner, category);
         let queue = shared(&request).map_or_else(|| owner.clone(), |name| Owner::Backend { name: name.clone() });

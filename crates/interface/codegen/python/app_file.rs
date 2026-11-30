@@ -157,7 +157,7 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
         PropertyType::Flag => quote!(flag($(quoted(variable.to_string())))),
     };
     let given = given(app).collect::<Vec<_>>();
-    let needs = given.iter().map(|(key, need)| (AsSnakeCase(key.as_ref()).to_string(), record(need.category, need.widening), need)).collect::<Vec<_>>();
+    let needs = given.iter().map(|(key, need)| (AsSnakeCase(key.as_ref()).to_string(), record(need.category, need.client_type), need)).collect::<Vec<_>>();
     let settings = settings(app).map(|(key, variable, hidden)| (AsSnakeCase(key.as_ref()).to_string(), variable, hidden)).collect::<Vec<_>>();
     let reads = reads(app, &given);
     let typed = needs.iter().map(|(name, class, _)| quote!($name: $class));

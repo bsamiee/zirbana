@@ -70,16 +70,16 @@ pub(crate) fn settings(app: &App) -> impl Iterator<Item = (&Key, VariableName, b
 #[expect(clippy::expect_used, reason = "A request holds text, numbers, words, and UTF-8 folders alone, each of which JSON writes")]
 pub(crate) fn request(need: &Need<'_>) -> String { serde_json::to_string(&*need.request).expect("a request in its document form") }
 
-pub(crate) fn record(category: Category, widening: Option<ClientType>) -> String {
+pub(crate) fn record(category: Category, client_type: Option<ClientType>) -> String {
     let named = AsUpperCamelCase(category.to_string());
-    match widening {
-        Some(widening) => format!("{named}{}", AsUpperCamelCase(widening.to_string())),
+    match client_type {
+        Some(client_type) => format!("{named}{}", AsUpperCamelCase(client_type.to_string())),
         None => named.to_string(),
     }
 }
 
 pub(crate) fn records<'needs, 'app>(needs: &'needs [(&Key, Need<'app>)]) -> BTreeMap<String, &'needs Need<'app>> {
-    needs.iter().map(|(_, need)| (record(need.category, need.widening), need)).collect()
+    needs.iter().map(|(_, need)| (record(need.category, need.client_type), need)).collect()
 }
 
 pub(crate) fn header(app: &App) -> String {

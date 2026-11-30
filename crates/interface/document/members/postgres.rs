@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 use serde_with::{SetPreventDuplicates, TryFromInto, serde_as};
 use strum::{IntoStaticStr, VariantArray};
 
-use crate::{Digests, Duration, ExternallyTagged, Folder, Generated, ImageBuild, Name, Probe, Ready, Service, ServiceMode, Signal, Stop, Tagged, Upload};
+use crate::tagged::ExternallyTagged;
+use crate::{Digests, Duration, Folder, Generated, ImageBuild, Name, Probe, Ready, Service, ServiceMode, Signal, Stop, Tagged, Upload};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -87,7 +88,7 @@ pub enum EngineRole {
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
-pub const ENGINE_ROLE_SUFFIX: usize = {
+pub(crate) const ENGINE_ROLE_SUFFIX: usize = {
     let (mut longest, mut rest) = (0, EngineRole::VARIANTS);
     while let [role, others @ ..] = rest {
         longest = if suffix(*role).len() > longest { suffix(*role).len() } else { longest };

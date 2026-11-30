@@ -343,8 +343,8 @@ pub const fn form(category: Category, member: Member) -> Option<MachineForm> {
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
 pub mod postgres;
-pub mod rustfs;
+mod rustfs;
 pub mod seaweedfs;
 pub mod traefik;
-pub mod valkey;
-pub mod zitadel;
+mod valkey;
+mod zitadel;

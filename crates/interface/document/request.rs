@@ -12,7 +12,8 @@ use url::{Host, Url};
 
 use crate::decode::{described, unhonored};
 use crate::postgres::Postgres;
-use crate::{By, Category, Days, Duration, ExternallyTagged, Field, Form, HttpPath, Key, Name, Owner, Refusal, Role, Rule, Subject, Tagged};
+use crate::tagged::ExternallyTagged;
+use crate::{By, Category, Days, Duration, Field, Form, HttpPath, Key, Name, Owner, Refusal, Role, Rule, Subject, Tagged};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

@@ -212,15 +212,15 @@ Rust:
 ## [03]-[WRITERS]
 
 - Each writer of an app's file takes an app of the checked document, selected at dispatch by its source's base, with `given` read over the whole document
-- `given` of `document` yields each `needs` key's category, member word, widening, variable name, and properties with their names
+- `given` of `document` yields each `needs` key's category, member word, OAuth client type, variable name, and properties with their names
 - It yields each key's request too, its `structure` folder joined to its app's folder
 - Keys holding a process reference yield the target's roles from its app's own declaration, so a caller of an app holding `identity` takes its client
-- Each widening of a category's module of `document` adds properties to its category's list, as `identity({ callback })` adds a sign-in client's
+- Each OAuth client type an `identity` request takes adds properties to its category's list, as `identity({ callback })` adds a sign-in client's
 - That client is OAuth's public client, holding no secret, in a `files` app, and its confidential client in any other
-- Record types are named by category and widening, so `identity()` and `identity({ callback })` are `Identity` and `IdentityConfidentialClient`
+- Record types are named by category and client type, so `identity()` and `identity({ callback })` are `Identity` and `IdentityConfidentialClient`
 - Client record of a `files` app is `IdentityPublicClient`
-- Settings reach each writer as their app states them, each variable from `variable` of `document`
+- Settings reach each writer as their app states them, each variable from `document`'s `VariableName` of its key
 - `document` computes every variable name once, the same name its check forms, and the binary, `xtask`, and `tests` pass each writer the checked document and its app
 - No writer reads a resolved value, since one file serves its app in every environment and under every `scheduling` value
 - Each category's share sits on one member, which the record names
-- `codegen` names `document` for the app, its records, and the `Category`, `Member`, `Property`, and `Widening` it branches on, which its catalog modules state, and its builders read the description alone
+- `codegen` names `document` for the app, its records, and the `Category`, `Member`, `Property`, and `ClientType` it branches on, which its catalog modules state, and its builders read the description alone

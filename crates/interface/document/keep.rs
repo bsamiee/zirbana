@@ -13,7 +13,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_with::de::DeserializeAsWrap;
 use serde_with::{DeserializeFromStr, DisplayFromStr, SerializeDisplay, serde_as};
 
-use crate::{Duration, ExternallyTagged, Refusal, Role, Rule, Tagged, Text, read};
+use crate::tagged::ExternallyTagged;
+use crate::{Duration, Refusal, Role, Rule, Tagged, Text, read};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

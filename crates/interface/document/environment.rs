@@ -16,10 +16,11 @@ use serde::{Deserialize, Deserializer};
 use serde_with::{DeserializeAs as _, MapPreventDuplicates, SetPreventDuplicates, serde_as};
 
 use crate::decode::{duplicates, unhonored};
+use crate::tagged::ExternallyTagged;
 use crate::{
-    App, Binary, Bucket, By, Capacity, Category, Container, Daemon, Document, Domain, Duration, ExternallyTagged, Field, Form, Host, HttpPath, Id, Key, Kind, Lifetime, MemberOverride, Name, Named,
-    Owner, Part, Process, ProcessReference, Program, ROOT_KEY, Refusal, Request, Restart, Role, Row, Rule, Secret, Served, Setting, Subject, Tagged, Text, Thing, UserName, VariableName, Zone, ZoneId,
-    grouped, literal, machine_key, repeated, serves, shared,
+    App, Binary, Bucket, By, Capacity, Category, Container, Daemon, Document, Domain, Duration, Field, Form, Host, HttpPath, Id, Key, Kind, Lifetime, MemberOverride, Name, Named, Owner, Part,
+    Process, ProcessReference, Program, ROOT_KEY, Refusal, Request, Restart, Role, Row, Rule, Secret, Served, Setting, Subject, Tagged, Text, Thing, UserName, VariableName, Zone, ZoneId, grouped,
+    literal, machine_key, repeated, serves, shared,
 };
 
 // --- [TYPES] ---------------------------------------------------------------------------

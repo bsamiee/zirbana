@@ -11,7 +11,7 @@ use serde::de::{self, IntoDeserializer as _, MapAccess, Unexpected};
 use serde_with::DeserializeFromStr;
 
 use crate::names::{domain_pattern, name_pattern};
-use crate::{Domain, Key, Name, Part, Refusal, Role, Rule, Tagged};
+use crate::{Domain, Key, Name, Part, Refusal, Request, Role, Rule, Tagged};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -144,7 +144,7 @@ impl JsonSchema for Thing {
 
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         let mut part = generator.subschema_for::<Part>();
-        Role::Uncalled("Request").transform(&mut part);
+        Role::Uncalled(&Request::schema_name()).transform(&mut part);
         let process = generator.subschema_for::<ProcessReference>();
         let (container, daemon, instance) =
             (generator.subschema_for::<Id<{ Kind::Container }>>(), generator.subschema_for::<Id<{ Kind::Daemon }>>(), generator.subschema_for::<Id<{ Kind::Instance }>>());

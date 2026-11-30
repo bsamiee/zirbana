@@ -4,7 +4,8 @@ use nutype::nutype;
 use serde::{Deserialize, Serialize};
 use serde_with::{DeserializeFromStr, DisplayFromStr, SerializeDisplay, serde_as};
 
-use crate::{ExternallyTagged, Property, Request};
+use crate::tagged::ExternallyTagged;
+use crate::{Property, Request};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

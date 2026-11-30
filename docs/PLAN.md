@@ -302,9 +302,9 @@ flowchart LR
   - `tsc` passes over `portfolio/backend.ts`, and `oxlint` over the `live-tests` `.mjs` files
   - Done: `rg -n '3\.14' tests` is empty, every definition emits its `document.json`, and `mise run gate` is green
 - X4: `member-image.yml` builds the image on native amd64 and arm64 runners through a `docker-container` BuildKit and pushes both registries
-  - `BUILT` of the catalog's PostgreSQL module names both digests, so no pull builds locally
+  - `IMAGE_BUILD` of the PostgreSQL member module names both digests, so no pull builds locally
   - Open: ECR Public pulls signed in through the role `zirbana-ci-ecr-public-pull`, now created, and PR #1's merge once the gate is green
-  - Done: `regctl manifest get ghcr.io/bsamiee/zirbana-postgres:19` and Docker Hub's copy answer `BUILT`, and the image case pulls
+  - Done: `regctl manifest get ghcr.io/bsamiee/zirbana-postgres:19` and Docker Hub's copy answer `IMAGE_BUILD`'s digests, and the image case pulls
 - X5b: the gate passes on every runner row of `gate.yml`, which failed at its first runs on `main`, and the release's outward steps finish
   - `actionlint` findings on `gate.yml`: the unknown label `ubuntu-26.04`, and the unknown inputs `background` and `wait-all`
   - Gate failures the D tasks held: the 18 failing `insta` cases at `b36a5a0`, and the `csharp.rs:156` `user[1]` panic

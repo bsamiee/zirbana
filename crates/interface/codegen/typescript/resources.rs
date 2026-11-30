@@ -136,7 +136,7 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
     let given = given(app).collect::<Vec<_>>();
     let needs = given.iter().map(|(key, need)| {
         let held = fields(need.category, need.member, need.variables.iter().map(|(property, variable)| (*property, variable.to_string())));
-        (key.as_ref(), record(need.category, need.widening), held, request(need))
+        (key.as_ref(), record(need.category, need.client_type), held, request(need))
     });
     let needs = needs.collect::<Vec<_>>();
     let settings = settings(app).map(|(key, variable, hidden)| Field { name: key.to_string(), typed: quote!(string), read: quote!(text($(quoted(variable.to_string())))), hidden });

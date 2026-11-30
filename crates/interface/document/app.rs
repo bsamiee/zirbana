@@ -18,9 +18,10 @@ use serde_with::{DeserializeAs, MapPreventDuplicates, serde_as};
 use crate::decode::{duplicates, unhonored};
 use crate::local::referenced;
 use crate::postgres::{Postgres, Structure};
+use crate::tagged::ExternallyTagged;
 use crate::{
-    Base, By, Category, ClientType, Command, Crate, Dotnet, ExternallyTagged, Field, Files, Folder, Id, Identity, Key, Kind, Member, Name, Named, Objects, Owner, Package, ProcessReference, Property,
-    Queue, Ready, Receive, Refusal, Request, Role, Rule, SOURCE, SOURCE_DATE_EPOCH, Size, Stop, Subject, Tagged, Text, VariableName, grouped, interface, literal, repeated,
+    Base, By, Category, ClientType, Command, Crate, Dotnet, Field, Files, Folder, Id, Identity, Key, Kind, Member, Name, Named, Objects, Owner, Package, ProcessReference, Property, Queue, Ready,
+    Receive, Refusal, Request, Role, Rule, SOURCE, SOURCE_DATE_EPOCH, Size, Stop, Subject, Tagged, Text, VariableName, grouped, interface, literal, repeated,
 };
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -122,7 +123,7 @@ pub struct Image {
 pub struct Need<'app> {
     pub category: Category,
     pub member: Member,
-    pub widening: Option<ClientType>,
+    pub client_type: Option<ClientType>,
     pub variable: VariableName,
     pub variables: Vec<(Property, VariableName)>,
     pub request: Cow<'app, Request>,
@@ -227,7 +228,7 @@ pub fn given(app: &App) -> impl Iterator<Item = (&Key, Need<'_>)> {
     app.needs.iter().map(move |(key, request)| {
         let (category, variable) = (Category::from(request), VariableName::from(key));
         let stated = interface(category);
-        let widening = match (request, &app.source) {
+        let client_type = match (request, &app.source) {
             (Request::Identity(Identity { callback: Some(_), native: _ }), Source::Files(_)) => Some(ClientType::PublicClient),
             (Request::Identity(Identity { callback: Some(_), native: _ }), Source::Base(_) | Source::Image(_)) => Some(ClientType::ConfidentialClient),
             (
@@ -242,8 +243,8 @@ pub fn given(app: &App) -> impl Iterator<Item = (&Key, Need<'_>)> {
                 Source::Base(_) | Source::Files(_) | Source::Image(_),
             ) => None,
         };
-        let widened = iter::chain(stated.properties, widening.map_or_default(ClientType::properties));
-        let variables = widened.map(|property| (*property, named(format!("{variable}_{property}")))).collect();
+        let properties = iter::chain(stated.properties, client_type.map_or_default(ClientType::properties));
+        let variables = properties.map(|property| (*property, named(format!("{variable}_{property}")))).collect();
         let request = match (request, &root) {
             (Request::Postgres(Postgres { extensions, structure: Some(Structure { folder: written, allow }) }), Some(base)) => {
                 let structure = Structure { folder: base.join(written), allow: allow.clone() };
@@ -261,7 +262,7 @@ pub fn given(app: &App) -> impl Iterator<Item = (&Key, Need<'_>)> {
                 Some(_) | None,
             ) => Cow::Borrowed(request),
         };
-        (key, Need { category, member: stated.instance.1, widening, variable, variables, request })
+        (key, Need { category, member: stated.instance.1, client_type, variable, variables, request })
     })
 }
 
