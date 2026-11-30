@@ -12,7 +12,7 @@ use crate::closure::{Closure, ClosureError, DEBIAN, Images, Input, inside, prese
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Result<Closure, ClosureError> {
-    const PIN: Images = Images { build: "public.ecr.aws/docker/library/rust:1.100.0-slim-trixie@sha256:3b199fd6db7d709274df56565b8f4003f9e30d7bfcff9d53148c86053b7855e2", run: DEBIAN, manager: None };
+    const PIN: Images = Images { build: "public.ecr.aws/docker/library/rust:1.100.0-slim-trixie@sha256:24516ae4487ab804e3db145c93f7240e58e225587ab9b7c62ea31a218727bf67", run: DEBIAN, manager: None };
     const LOCKED: [&str; 2] = ["Cargo.toml", "Cargo.lock"];
     const ABOVE: [&str; 4] = ["rust-toolchain.toml", "rust-toolchain", ".cargo/config.toml", ".cargo/config"];
     let (root, folder) = rooted(folder, "Cargo.lock", snapshot)?;

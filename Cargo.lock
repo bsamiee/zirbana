@@ -7380,7 +7380,6 @@ dependencies = [
  "jiff 1.0.3",
  "nonempty-collections",
  "quick-xml",
- "semver",
  "serde",
  "serde_json",
  "serde_path_to_error",

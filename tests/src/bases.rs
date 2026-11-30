@@ -200,7 +200,7 @@ fn node26() -> Images {
 fn uv_pin() -> Images { Images { build: "ghcr.io/astral-sh/uv:0.13.10-trixie-slim@sha256:8b48445a9a356d395bc87d0cc15d6a65e91e67424562f6de9fdcd6205ac3f040", run: DEBIAN, manager: None } }
 
 fn rust_pin() -> Images {
-    Images { build: "public.ecr.aws/docker/library/rust:1.100.0-slim-trixie@sha256:3b199fd6db7d709274df56565b8f4003f9e30d7bfcff9d53148c86053b7855e2", run: DEBIAN, manager: None }
+    Images { build: "public.ecr.aws/docker/library/rust:1.100.0-slim-trixie@sha256:24516ae4487ab804e3db145c93f7240e58e225587ab9b7c62ea31a218727bf67", run: DEBIAN, manager: None }
 }
 
 fn portfolio() -> Closure {
