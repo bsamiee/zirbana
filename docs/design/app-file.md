@@ -65,7 +65,7 @@ Secrets:
 - Records printed or logged through their language's default text form show no password, URL, key, or secret
 - App code reads each hidden value as the plain text it is, and no wrapper type stands between
 - `Property` of `document` marks each property holding a credential, and every writer hides the marked ones, so no list per language exists
-- Marked properties are `PASSWORD`, `SECRET_ACCESS_KEY`, `CLIENT_SECRET`, `TOKEN`, `KEY`, `API_KEY`, `PROVISIONER_KEY`, `SECRET`, and each `secret()` setting
+- Marked properties are `PASSWORD`, `SECRET_ACCESS_KEY`, `CLIENT_SECRET`, `TOKEN`, `KEY`, `API_KEY`, `PROVISIONER_KEY`, `SECRET`, `SIGN_TOKEN`, and each `secret()` setting
 - Every URL and connection string holding a password is marked too: `URL`, `POOL_URL`, and `READ_URL` of a database or a cache, and C#'s connection strings
 - Hiding covers each language's default text form and JSON form, and a value app code reads and prints itself is its own
 - Reads, spreads, `structuredClone`, and worker messages give plain text in TypeScript

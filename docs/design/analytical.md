@@ -28,7 +28,8 @@ Database share `n` is a database and users made by SQL on the HTTP port as the e
 - Observation reads `system.databases`, `system.users`, and `system.grants`, and tries each kept password by a login over HTTP
 - Login refused -> `ALTER USER … IDENTIFIED WITH sha256_password BY`, with its record's password
 - Grants differing from the stated ones -> `REVOKE`, then those grants again
-- Share no request wants -> `ALTER USER … HOST NONE`, which keeps its database and refuses every login, then `KILL QUERY WHERE user = '<user>'`
+- Share no request wants -> `ALTER USER … HOST NONE`, which keeps its database and refuses every login, then `KILL QUERY WHERE user = '<user>' SYNC`
+- HTTP requests each log in, a `session_id` among them, so no session of a retired user runs past its running queries
 - No share drops a database or a user
 
 Bounds:
@@ -40,12 +41,16 @@ Bounds:
 Request's `structure` names a folder of SQL stating every table of its database, as PostgreSQL's does:
 - Folder rules, its byte order, and its hash are PostgreSQL's, and the hash sits in the database's `comment`
 - Fresh databases take the folder directly, its statements run in order as the migrator
-- No open tool diffs ClickHouse structure, Atlas holding it on its paid plan alone, so `shares` diffs it in its ClickHouse module
+- MIT `clickhouse-migrations` diffs a schema file into a numbered migration for review, refusing engine, sorting key, partition, and settings changes
+- Atlas holds ClickHouse on its paid plan alone
+- No open tool so applies a folder's whole structure with those changes as hazard kinds, and `shares` diffs it in its ClickHouse module
 - Plan applies the folder in a helper container of the instance's own image and year, started for one plan with its end in a label, never the instance
 - It reads both sides from `system.tables`, `system.columns`, `system.data_skipping_indices`, and `system.projections`
 - It compares every table, view, materialized view, and dictionary
 - Each comparison reads engine, partition key, sorting key, `TTL`, each column's type, default, and codec, each index, and each projection
-- Columns, codecs, `TTL`, indexes, and projections change by `ALTER TABLE` in place, and a materialized view's query by `ALTER TABLE … MODIFY QUERY`
+- Columns, codecs, `TTL`, indexes, and projections change by `ALTER TABLE` in place
+- Materialized view queries whose output columns match their target table change by `ALTER TABLE … MODIFY QUERY`, which reaches rows inserted after it alone
+- Queries changing those columns change the target table with them, its rows keeping the old query's values unless `allow` lists that hazard kind
 - Views and dictionaries are made again, a materialized view's target table kept
 - Changed engines, partition keys, and sorting keys ClickHouse refuses to modify are a hazard kind
 - Such a change applies only where `allow` lists its kind, as a copy into a new table
@@ -57,23 +62,28 @@ Request's `structure` names a folder of SQL stating every table of its database,
 
 | [INDEX] | [FORM]                      | [RESOURCES]                                          | [BACKUP]                                         |
 | :-----: | :-------------------------- | :--------------------------------------------------- | :----------------------------------------------- |
-|  [01]   | `machine`                   | Container of the image, a volume per replica         | `BACKUP DATABASE … TO S3` into the backup bucket |
-|  [02]   | `cluster`                   | StatefulSet of the image, a volume claim per replica | `BACKUP DATABASE … TO S3` into the backup bucket |
+|  [01]   | `machine`                   | Container of the image, a volume per replica         | `BACKUP DATABASE` into the backup bucket         |
+|  [02]   | `cluster`                   | StatefulSet of the image, a volume claim per replica | `BACKUP DATABASE` into the backup bucket         |
 |  [03]   | `clickhousecloud.service()` | Service per instance, databases and users by SQL     | Its vendor's chain, and the same `BACKUP` beside |
 
 `replicas` of a `place` row placing a ClickHouse instance counts its servers, one by default, each holding every table whole:
 - Copies spread over locations, then machines, each a container on a machine of its own or a pod of its StatefulSet
-- Instances of more than one server run ClickHouse Keeper inside each server by its `keeper_server` configuration, one Raft quorum over them
+- Every server runs ClickHouse Keeper inside it by its `keeper_server` configuration, one Raft quorum over the instance's servers, a lone server's included
 - Instances of 2 servers run a third Keeper alone in a container on another machine, so a lost server keeps the quorum, and `plan` names that machine
-- Databases stay `Atomic`, and the share procedure runs each statement of a share on every server, since the conversion flag below acts in an `Atomic` database
-- Engine writes each `MergeTree` family engine of the folder in its `Replicated` form with no arguments, since a `Replicated` database converts no table itself
-- Paths come from the servers' `default_replica_path` of `/clickhouse/tables/{uuid}/{shard}` and `default_replica_name` of `{replica}`, each server's macro its copy's name
-- New servers fetch every part from the others, and a server serves once `system.replicas` shows its queue empty and its delay under a minute
+- Each database is `CREATE DATABASE "<n>" UUID '<uuid>' ENGINE = Replicated('/clickhouse/databases/{uuid}', '{shard}', '{replica}')` on every server, its UUID drawn once and kept by the unit, so every server's copy meets one Keeper path
+- `Replicated` databases run each DDL statement on every server from their Keeper log, an app's own `CREATE TABLE` among them, so a table made on one server exists on each
+- `Replicated` databases convert no `MergeTree` to its replicated form, so every server and every runtime profile take `database_replicated_allow_only_replicated_engine` 1, ClickHouse Cloud's own default
+- App code writing a table itself writes `ReplicatedMergeTree` with no arguments, which ClickHouse Cloud takes as SharedMergeTree
+- Plain `MergeTree` is refused at its `CREATE` on every form, so app code reads alike under each
+- Engine writes each `MergeTree` family engine of the folder in its `Replicated` form with no arguments
+- Paths come from `/clickhouse/tables/{uuid}/{shard}` and `{replica}`, each server's macro its copy's name, and the database's own log gives every server one table UUID
+- New servers take each database by its `CREATE DATABASE`, which replays its DDL log and fetches every part
+- New servers serve once `system.replicas` shows their queue empty and their delay under a minute
 - Every server takes inserts and queries, so `<instance>.part.internal` answers every server and no failover exists
-- Inserts take `insert_quorum` of 2 where more than one server runs, so an acknowledged insert sits on 2 servers
-- Raising `replicas` from one writes a `convert_to_replicated` file into each table's data folder, and ClickHouse converts that table at its restart inside the window
-- Lowered counts drop a server's copy by `SYSTEM DROP REPLICA` after its server stops, its volume kept until `zirbana delete`
-- Backups run on one server, since every server holds every part
+- Inserts take `insert_quorum` `'auto'`, a majority of servers, so an acknowledged insert sits on a majority and 3 servers keep inserting through one's loss
+- Instances of 2 servers so stop inserts while one is lost, which `plan` prints, and reads of another server lag an insert until it replicates
+- Lowered counts drop a server's copy by `SYSTEM DROP DATABASE REPLICA` and `SYSTEM DROP REPLICA` after its server stops, its volume kept until `zirbana delete`
+- Backups run on one server after `SYSTEM SYNC REPLICA` of each table there, so it holds every part another server acknowledged
 
 ClickHouse Cloud:
 - Each instance is one service, made by `instanceCreate` through ClickHouse Cloud's generated client, its databases and users by SQL at port 8443
@@ -88,14 +98,19 @@ ClickHouse Cloud:
 
 ## [05]-[BACKUP_AND_RESTORE]
 
-- Each instance backs up daily by `BACKUP DATABASE "<n>" TO S3('<backup bucket>/clickhouse/<instance>/<time>', …)`, one statement per database
-- Each daily backup is incremental by `base_backup` on the last full one, and a full one starts a new chain every 7 days
+- Each instance backs up daily by `BACKUP DATABASE "<n>"`, one statement per database, to `clickhouse/<instance>/<n>/<chain start>/<time>` of the backup bucket
+- Destination is `S3(…)` on every form speaking S3, and `AzureBlobStorage(…)` under `azure.blob()`, ClickHouse's own engine for Blob REST
+- ClickHouse refuses a backup over an existing destination, so a path naming database, chain, and time is written once
+- Each daily backup is incremental by `base_backup` on its chain's full one, the base's path recorded beside it
+- Full backups start a new chain every 7 days
 - Its key is the backup bucket's writing key, and each chain sits under a prefix of its own
+- Full backups take a lock of the horizon and 7 days once complete, so the base outlives the lock of each incremental reading it
 - Maintenance job deletes a chain only once its newest backup leaves the horizon, so no incremental outlives the full backup it reads
-- Restore of one database is `RESTORE DATABASE "<n>" AS "<n>_restored" FROM S3(…)` of the newest backup at or before its time
-- One `RENAME TABLE` statement then moves each table of `<n>` into `<n>_before_<time>` and each restored table into `<n>`, which both database engines take
+- Restore of one database makes `<n>_restored` on every server under a UUID of its own, then runs `RESTORE DATABASE "<n>" AS "<n>_restored"` of the newest backup at or before its time
+- Cutover fences the share's users as a move does, since ClickHouse applies a `RENAME TABLE` of many tables one at a time and a reader would meet a missing table
+- `RENAME DATABASE` then takes `<n>` to `<n>_before_<time>` and `<n>_restored` to `<n>`, grants naming the database by name, and the users take their hosts again
 - Restoring an incremental backup reads its base too, so naming the newest backup restores its chain
-- Tried restores restore each database into a scratch server and runs `CHECK TABLE` over each table
+- Tried restores restore each database into a scratch server and run `CHECK TABLE` over each table
 
 ## [06]-[UPGRADE]
 
@@ -109,20 +124,26 @@ ClickHouse Cloud:
 
 - Moves between machines of one form back up each database and restore it at the target, since both run one table engine
 - Moves between a self-hosted form and ClickHouse Cloud copy table by table, since a SharedMergeTree backup restores into no self-hosted server
-- Such a move applies the folder at the target, then runs `INSERT INTO <table> SELECT * FROM remoteSecure(<source>, …)` there per table
-- Fence revokes `INSERT`, `ALTER`, and `CREATE` from the runtime, mover, and migrator users, then ends their running queries by `KILL QUERY`
-- `Verify` compares each table's `count()` and `sum(cityHash64(*))` at both ends, and a difference stops before `Cutover` with the source's grants restored
+- Target structure comes from the source's live definitions in `system.tables`, since an app with no folder states none, each engine written in the target form's own
+- Stored tables are made and copied first, each row once, then materialized views and dictionaries in dependency order
+- Self-hosted servers run every copy, reaching the service's native TLS port 9440 by `remoteSecure`, as `INSERT INTO FUNCTION remoteSecure(…) SELECT` toward the service and `INSERT … SELECT * FROM remoteSecure(…)` from it
+- Service's IP access list takes the self-hosted machines' fixed egress addresses for the move's life, so no port of a machine opens
+- Fence sets `HOST NONE` on the runtime, mover, and migrator users on every server, and ends their queries by `KILL QUERY … SYNC`
+- It then waits until `system.mutations` holds no unfinished mutation of the database
+- `Verify` compares each table's `count()` and `sum(cityHash64(*))` at both ends, and a difference stops before `Cutover` with the source's users taking their hosts again
 - Streams its request moves keep their entries while the fence holds, and the mover resumes at the target from each stream's high-water
 - Plans print the fence's length as the window of refused direct inserts, from the size of its last backup
-- Move to ClickHouse Cloud opens the source's HTTPS port at its machine vendor's firewall to the service's published addresses for the move's life
 
 ## [08]-[EXPORTS]
 
 Exports are `bucket({ streams: [...] })`, stream requests of its own app whose entries the mover writes into that bucket as files:
 - Each window of a stream becomes one object `<key>/<first position>-<last position>.jsonl.zst`, JSON Lines compressed by Zstandard
 - Mover commits the window's reach before its write, as a movement into ClickHouse does, so a replay names the same positions
-- Each object is written under `If-None-Match: *`, so a replayed window meets 412 and completes with no second object
-- Mover holds a key of its own on the bucket, allowed `PutObject` and `ListBucket` alone
+- Each object is written under `If-None-Match: *` with the SHA-256 of its uncompressed lines in its metadata
+- Replayed windows meet 412, or 409 from an R2 lock rule, and read that object's metadata by `HeadObject`, completing where its digest matches
+- Digests that differ stop the export, naming the object, since a refusal proves an object present and never equal
+- Entries a stream's retention removed before their window's write count in the export group's `dropped`, and its next window starts past them
+- Mover holds a key of its own on the bucket, allowed `PutObject`, `GetObject` for its reads of metadata, and `ListBucket` alone
 - Windows close at 200,000 entries or 64 MiB or one minute, whichever comes first, so files stay a size every query engine reads whole
 - Each bucket option holds, so `expire` ages exports and `lock` keeps each file unchanged
 - Removal of a stream from `streams` stops its group and keeps every written file

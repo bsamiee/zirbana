@@ -82,7 +82,7 @@ Server:
 - Docker's default bridge resolves no container name, and PgBouncer reaches its server by name
 - Its ports are loopback ports `docker` draws and checks at each start as a part's are, and never kept, so only a test process on this computer reaches it
 - No record of a unit finds it, since a fixture keeps no record
-- `session attach` reaches Docker at the engine's endpoint and starts no guest
+- `session attach` reaches Docker at the engine's endpoint, and starts the Mac's guest under `lima/start.lock` where it does not run, as each command needing Docker does
 - `own` fixture is the same server in the project `fixture.<label>.<attach pid>.<handle>`, removed with its PgBouncer and network at the end of its block
 - Fixture servers, shared or own, run with `fsync=off`, `synchronous_commit=off`, and `full_page_writes=off`
 - Those settings change durability and no SQL behavior, and a fixture outlives no test
@@ -105,7 +105,9 @@ Copy per scope:
 - Each role the share procedure gives its request is made per copy with a fresh password, a member of the template's role of that kind
 - Under `structure` the copy so holds migrator `<template>_<n>_owner`, runtime role `<template>_<n>`, and reader `<template>_<n>_read`
 - Values name the runtime role and the reader as a deployed share's do, so a test reaches the database with an app's own rights
-- Each copy is `CREATE DATABASE "<template>_<n>" OWNER "<template>_<n>" TEMPLATE "<template>" STRATEGY WAL_LOG`
+- Each copy is `CREATE DATABASE "<template>_<n>" OWNER "<owner>" TEMPLATE "<template>" STRATEGY WAL_LOG`
+- `<owner>` is the migrator `<template>_<n>_owner` under `structure`, else the runtime role, as a deployed share's owner is
+- Database's owner holds schema `public` through `pg_database_owner`, so a runtime role owning it could change a structure the folder states
 - Database grants are made per copy, every right revoked from `PUBLIC`, since a copy takes no grant of its template database
 - `FILE_COPY` is slower than `WAL_LOG` in every timed case
 - At its scope's end the copy is dropped `WITH (FORCE)`, then its roles
@@ -114,7 +116,8 @@ Copy per scope:
 
 Each other request's fixture is a fresh share of its member on the run's server of that member, made by that member's own share procedure, spelled `<spelling>_<n>`, and dropped at the end of its scope. `instance: 'own'` gives it a container of its member per test:
 - Queue's fixture holds the PostgreSQL request it commits in, so it starts one copy of that share's template holding its work schema
-- That copy's values answer under `needs`, and a separate fixture of that database is a copy of its own, since fixtures share no copy
+- Queue's fixture taken while its caller holds a fixture of that request answers that copy, so a send in the test's transaction reaches the queue
+- Taken alone, it starts a copy of its own, and its `URL` names that copy
 - Stream fixtures are one copy of the stream's database holding its work schema, dropped at the end of their scope
 - `cache` fixtures are a prefix and its user on the run's cache server, `allkeys-lru` as deployed
 - `kv` fixtures are a prefix and its user on a Valkey server of their own request per run, `noeviction` as deployed, so separate requests share none
@@ -136,6 +139,8 @@ Each other request's fixture is a fresh share of its member on the run's server 
 - `webhook` fixtures are the run's relay verifying each request a test signs by its `SECRET` and posts to its `URL`, then committing it to its queue
 - `<vendor>.events` fixtures are their queue on a copy, which the run's relay fills from the vendor sandbox's event list, as under `local`
 - `push` fixtures are their send queue on a copy, which a test reads, since APNs, FCM, and a push service each take a token only a device holds
+- `sms` fixtures are their send queue on a copy, which the run's relay captures as `sms()` captures by default, a test reading each text there
+- `updates` fixtures are the management token and device values of the run's Mender server, made as deployed, its artifacts in the run's object storage
 - Run's servers of every member share the run's project and network, are made under their own `fixture/<instance>.lock`, and end with the run
 
 ## [05]-[ATTACH]

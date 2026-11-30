@@ -51,7 +51,7 @@ Toolchains come from each ecosystem's own files, else the newest image a base pi
 - Entry pnpm ignores, by `onFail: 'ignore'` or by its place in a list, is no pin
 - Exact version is installed as written, with corepack's `+<algorithm>.<hash>` build dropped
 - Range takes the version the lockfile's first document records under `packageManagerDependencies`, where it satisfies the range
-- Range no recorded version satisfies is refused, since only the registry resolves it and pnpm resolves it to the registry's `latest`
+- Range no recorded version satisfies is refused, since pnpm then records the running pnpm or the range's newest past `minimumReleaseAge`, by computer and day
 - Root pinning no pnpm version, or a package manager other than pnpm, is refused at that field
 - Member's manifest names no pnpm, since pnpm reads the workspace root's alone
 - Base images are typed constants of each base's module, pinned by digest as catalog members are
@@ -191,7 +191,7 @@ Root files and closures per base:
 
 Each app's image is one typed build plan, a value `image` holds, written as one LLB `pb::Definition` and never as text a frontend parses:
 - Each base's recipe in `image` turns a decoded app into its plan, as Railpack turns a detected source into a plan it writes as LLB
-- PostgreSQL's member image is this product's own, built from the Dockerfile beside its module and published, and an app's build never reads it
+- PostgreSQL's and Traefik's member images are this product's own, each built from the Dockerfile beside its module, and no app's build reads one
 - Plan holds the build stage and the run stage, each a list of typed steps, the image's config, and the build's platform
 - Plan holds no snapshot commit, since one tree takes another commit on another computer, and the commit enters only as the LLB is written
 
@@ -278,10 +278,11 @@ Platform:
 - Steps with portable output (a Node bundle, .NET) run on the building daemon's own platform
 - Steps that produce architecture-specific files run on a daemon of the target's architecture, this computer's where it matches
 - Else under `'machine'` they run on the target machine's own daemon, over the SSH connection the engine holds, as Kamal's `remote` builder does
-- Else under `'cluster'`, where no node holds a Docker daemon, they run on a BuildKit pod of the pinned `moby/buildkit` image on a node of that architecture
+- Else under `'cluster'`, where a node's Docker serves sandboxes alone, they run on a BuildKit pod of the pinned `moby/buildkit` image on a node of that architecture
 - That pod takes the host's network, so the node's SSH remote forward serves it the snapshot, and the engine reaches its gRPC by a `kubernetes` port forward
 - Its containerd worker writes the image into K3s's own containerd store, `/run/k3s/containerd/containerd.sock` in namespace `k8s.io`, under the embedded registry's mirrored name
-- K3s's embedded registry serves every image a node's containerd holds under a mirrored name to the other nodes, so no archive is written for it
+- K3s's embedded registry serves every image a node's containerd holds under a mirrored name to the other nodes, so no node takes an archive of it
+- Its kept archive is exported from that node's containerd, as no Docker daemon holds it
 - Each platform an environment's nodes hold is built before the release, and placement puts no pod on a node whose platform its artifact lacks
 - Before a solve the driver pulls each base image the daemon lacks, for its own platform and then the build's, with no credential
 - Each base is checked for one exact platform: the platform manifests a containerd store lists available, else a graph store's image `os/architecture`
@@ -331,7 +332,7 @@ Every app image a machine runs is one its own daemon built, or a registry refere
 - Images a machine's own daemon built are created there by the id `containerimage.digest` and that daemon report
 - Solve that built it exports that image to the tunnelled registry through that machine's remote forward, and every other machine pulls it by digest
 
-Under `'cluster'` no registry is stated, since a node has no Docker daemon to load into:
+Under `'cluster'` no registry is stated, since a node's Docker serves sandboxes alone and K3s's containerd loads no image from it:
 - K3s runs `--embedded-registry`, with a mirror of a name no registry holds
 - Engine writes each image as an archive into `agent/images/` of up to 2 nodes
 - Every image a kept release names is kept as an archive by digest in the backup bucket

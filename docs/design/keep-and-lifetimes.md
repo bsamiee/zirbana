@@ -26,6 +26,7 @@ Defaults per kept thing:
 |  [06]   | App process                  | Boot                                            | Always     | Nothing                           |
 |  [07]   | Worker process               | Boot                                            | Always     | Stop time for work in progress    |
 |  [08]   | Ephemeral container          | Manual                                          | Never      | Lifetime                          |
+|  [09]   | Sandbox that pauses          | Manual                                          | Never      | Lifetime                          |
 
 - `stop.within` reaches Docker, launchd, and systemd in whole seconds rounded up, a day counting 24 hours, since each counts seconds
 - `stop.drain` is the wait between every proxy dropping a routed instance and its `signal`, derived from its routes where unstated, as the release's drain states
@@ -78,13 +79,18 @@ Container whose `keep` no Docker policy states, `'on-failure'`, an `attempts` co
 - Unit sits in `/etc/systemd/system` of its machine, of a Linux computer, or of the Mac's guest, whose systemd the engine owns
 - `ExecStart=` runs `docker start --attach <container>`, which forwards each signal and exits with the container's code
 - `ExecStop=` runs `docker stop <container>`, which sends its `StopSignal` and kills it past its `StopTimeout`
-- `TimeoutStopSec=` is that `StopTimeout` and the 120 seconds of Docker's stop call, and `StandardOutput=null`, since the log driver keeps its output
+- `TimeoutStopSec=` is that `StopTimeout` and the 120 seconds of Docker's stop call
+- `StandardOutput=null`, which `StandardError=`'s default `inherit` follows, since the log driver keeps its output
 - `Requires=`, `After=`, and `PartOf=docker.service` start it after Docker and stop and restart it with Docker
 - `start`, `restart`, and `attempts` are written as a system daemon's: `WantedBy=multi-user.target` for `'boot'`, no `[Install]` for `'manual'`
 - `docker` is found along the unit's `PATH` as a daemon's unqualified program is, and a host holding none refuses the container at planning
 - Unit is a `supervisor` resource named by its container, compared by bytes as a daemon's files, after the container's `Create` and before its `Delete`
-- `apply` starts it by `systemctl start` where `start` is `'boot'`, and gates the container as any other, and restarts the unit makes take no gate
-- In the Mac's guest the engine writes it through `limactl shell`, as root by the guest user's passwordless `sudo`
+- `supervisor` lists such units by the prefix `container-zirbana.<backend>.<environment>.`, as it lists daemons by theirs
+- Unit is the one starter of its container: `docker` creates it with its uploads and never starts it, and drift of its state is the unit's
+- `apply` starts the unit by `systemctl start` where `start` is `'boot'`, then gates the container as any other, and restarts the unit makes take no gate
+- Replacement stops the unit, deletes the old container, creates the new one with its uploads, runs `reset-failed` and starts the unit, then gates it
+- In the Mac's guest `supervisor` writes it over an `ssh` connection to the port and key Lima's `ssh.config` of the guest names, as it reaches a machine
+- Each such write runs as root by the guest user's passwordless `sudo`
 - On a Linux computer it is written as a system daemon's files are, through `sudo`
 - Under `'cluster'` the same values are a Job or a Pod, so every `keep` value of a container holds under both values of `scheduling`
 
@@ -189,42 +195,74 @@ Lifetime belongs to an instance, never to a category, so one catalog member serv
 - `apply` creates an ephemeral container of `local` stopped with Docker's `AutoRemove`, so its stop removes it with no housekeeping run
 - Stated act starts an ephemeral container, and the session that act opens holds it
 - Lifetimes apply to containers, and a declared daemon has none: it ends when its row is removed
+- Volume of an ephemeral or expiring container carries its `zirbana.lifetime`, and goes after its container with the folder it binds
+- Docker's removal takes anonymous volumes alone, so `Delete` and housekeeping each remove that volume themselves
+- Paused container keeps its volume, and a development part's kept volume carries no lifetime
+- Route reaching an ephemeral or expiring container is refused at check, since housekeeping on its host ends it and edits no proxy of another machine
 
 Pause as an end is E2B's: `expiring(time, { end: 'pause' })` keeps memory and files at the deadline, and an act wakes the container:
 - Pause is gVisor's checkpoint through `bollard`'s `create_checkpoint` with `exit` set, and wake is a start of that container from its checkpoint
-- Label `zirbana.end` of `pause` marks such a container, and housekeeping pauses it past its deadline where it removes another
-- Wake runs at `connect` or `exec` through the engine, E2B's `connect`, and sets its deadline again from the stated time
+- Each pause names a checkpoint of its own, `p<n>` counting up, since Moby refuses a checkpoint name its container holds
+- Pause deletes the container's older checkpoints once its own is written, so no checkpoint a wake still restores from goes
+- Label `zirbana.end` of `pause` marks such a container, and its end past its deadline is an `Update` with cause `Expired` that pauses it
+- Wake runs at `connect` or `exec` through the engine, E2B's `connect`, and sets its deadline again from its `zirbana.time`
 - Paused container is kept until a person removes it, as E2B keeps a paused sandbox, and frees its memory and processors
+- Pausing sandbox starts `'manual'` and restarts `'never'`, since Moby's exit monitor reads a checkpoint's `exit` as an exit its restart policy restarts
+- Restart of its daemon leaves it stopped, and its next wake starts it from its newest checkpoint where no wake consumed it, else cold
 - Docker serves checkpoints with `experimental` on, which each `daemon.json` the engine writes states
-- Daemon the engine found in place without it refuses a pausing sandbox at planning, naming that setting
+- `docker` reads `ExperimentalBuild` and `Runtimes` of each daemon's `/info` at planning, the state its running daemon holds
+- Daemon the engine found in place without them refuses a pausing sandbox at planning, naming that setting
+- Daemon the engine installed without them takes a planned restart, which reads its `daemon.json` again
 - `end: 'pause'` belongs to a sandbox, since gVisor checkpoints a container with no CRIU, and on another container it is refused at check
 - `end` is `'remove'` where absent
 
 Warm pools are E2B's and Daytona's: `pool(<part or image>, { warm, on })` of `local` or an environment keeps `warm` sandboxes made and ready, so a sandbox act takes one in a wake's time:
 - Members are started, then paused by the same checkpoint, so a member holds disk alone and its wake restores a started program
 - `warm` is 1 where absent, `on` places members on a machine, and `local`'s members run on this computer
-- Members are labelled `zirbana.project=sandbox` and `zirbana.pool`, the SHA-256 of their create body, and named `zirbana.sandbox.pool.<12 hex>.<n>`
-- `plan` and `apply` of their environment observe members by that label and create or delete them to `warm`, recording none in a unit
-- Each member holds its connection values in label `zirbana.values`, made with its create, since a sandbox act reads no definition
-- Act naming a pool's part or image takes a member by renaming it to its sandbox name, a rename Docker grants one caller alone
-- Taken member wakes, writes its deadline file from now under its act's lifetime, and leaves the pool by its new name
-- That act then makes and pauses a replacement from the taken member's body after answering, so the pool refills with no resident process
-- Act finding no member makes its sandbox as with no pool, and the next `apply` or act refills it
+- Member of a part holds each container of that part, its PgBouncer among them, paused and woken together
+- Member's containers share a network of the member's name, which a taken member keeps, since Docker renames no network
+- Containers of a member reach each other by alias, so no rename breaks a pooler's reach to its server
+- Members are labelled `zirbana.project=sandbox` and `zirbana.pool`, and named `zirbana.sandbox.pool.<12 hex>.<n>`
+- `zirbana.pool` is the SHA-256 of the pool's owner, `<backend>.<environment>`, and its template body with no name or host port
+- Pools of 2 backends so never share a member, and no member's own port enters its pool's identity
+- Each member's loopback port is drawn at its create as a part's is, and Docker draws it on a machine, so no member takes another's port
+- `plan` and `apply` of their environment observe members by that label and the name prefix `zirbana.sandbox.pool.`, recording none in a unit
+- They create or delete members to `warm`, and write `pools/<pool hash>` of the members' host, holding `warm` and the template
+- Each member holds its connection values but its published port in label `zirbana.values`, since a sandbox act reads no definition
+- Act naming a pool's part or image takes a member under its first container's lock file, reading its name again under it
+- Moby's rename resolves the old name before it locks the container, so 2 renames of one member can both pass, and the lock admits one act
+- Taken member's containers are renamed to its sandbox name, and its name leaves the prefix, so the pool counts it no longer
+- Taken member wakes, writes its deadline file holding its act's lifetime from now, and reads its published port from the woken container
+- Wake Docker refuses for a held port removes that member, and its act makes the sandbox as with no pool
+- That act then starts one housekeeping run on that host, which makes and pauses members up to its `pools/` file's `warm`
+- So the pool refills with no resident process, and a run missed refills at the next
+- Act finding no member makes its sandbox as with no pool
 
 ## [06]-[EXPIRY]
 
-Expiry sits in labels and one file per container, which housekeeping reads on each host and turns into a `Delete` with cause `Expired`:
+Expiry sits in labels and one file per container, which housekeeping reads on each host and turns into a `Delete` with cause `Expired`, or the `Update` that pauses a pausing sandbox:
 - Policy and first deadline are labels, which Docker fixes for a container's life
-- Those labels are `zirbana.lifetime`, `zirbana.renew`, `zirbana.time`, and `zirbana.deadline`
-- Renewed deadline is the file `deadlines/<container ID>` of the engine's folder on its host, `{ "deadline": <RFC 3339>, "received": <bytes> }`
-- That file holds the deadline and the bytes received when a run last wrote it, and is written by rename
+- Those labels are `zirbana.lifetime`, `zirbana.renew`, `zirbana.time`, `zirbana.deadline`, `zirbana.end`, and `zirbana.folder`
+- `zirbana.folder` names the engine folder whose housekeeping alone judges it, so a user's run and the system's on one Docker never read each other's files
+- Renewed deadline is the file `deadlines/<container ID>` of that engine folder, `{ "deadline": <RFC 3339>, "received": <bytes> }`, written by rename
+- That file holds the deadline and the bytes received when a run last wrote it
+- Taken pool member's file also holds its act's `lifetime`, `renew`, `time`, and `end`, which outrank the labels it was made with
+- Pausing sandbox's file also holds its newest `checkpoint` and whether a wake consumed it, `woken`
 - Deadline file outranks its label, and a lost file falls back to the label, so a loss fails toward removal
+- Taken pool member with no readable file counts as past, since its labels state its pool and no lifetime of its own
 - Housekeeping removes each expiring container past its deadline, a container with no readable deadline label and no file counting as past
 
+Each container's renewal, wake, take, pause, and removal run under its lock file `deadlines/<container ID>.lock`:
+- Housekeeping reads the deadline again under that lock, so a renewal written after an earlier read stops its removal
+- Act on this computer takes it by `File::lock`, and on a machine by `flock <path> cat` on an exec channel, released as it closes that channel's input
+
 Expiry ends a container's generation, and its record keeps that end:
-- Plan reads an expiring container its record holds and its endpoint lacks, past the deadline its host's file or its record holds, as expired
+- Housekeeping removing an expired container of a backend's project writes its file as `{ "expired": <RFC 3339> }` and keeps it
+- Apply of that backend records the end in the container's record and deletes that file
+- Plan reads an expiring container its record holds and its endpoint lacks as expired where its host holds that file, else as `Drifted`
+- Container a person removed so comes back, and one its deadline ended stays gone
 - Expired container plans no `Create` while its wanted fields equal its record's, so an unchanged definition brings back no expired container
-- Changed wanted field or an act plans its `Create` with a new deadline, as a Coder workspace stopped at its deadline waits for a person
+- Changed wanted field or an act plans an expired container's `Create` with a new deadline, as a Coder workspace stopped at its deadline waits for a person
 - Under `'cluster'` housekeeping on each node reads, renews, and deletes the expiring Pods of that node through the Kubernetes API
 - Renewed deadline of such a Pod is its node's `deadlines/` file under the Pod's UID, as a Docker host keeps one under a container's ID
 
@@ -245,8 +283,9 @@ Traffic is counted so:
 - Idle container on a bridge takes tens of bytes every few minutes and about a kilobyte as its interface comes up
 - Bytes that merely differ would so renew it at nearly every run
 
-Expiry is written into the vendor where its API holds one, Neon's rule for its branches:
-- Copy's resource at a vendor whose API holds an expiry takes its copy's deadline and one day, Neon's branch `expires_at` among them
-- That day is the interval of the daily `maintain-<environment>` job, which moves each vendor expiry to its copy's renewed deadline
-- Vendor's own deletion then follows the copy's end, and never precedes a renewal the copy's machines recorded
-- Copy's resource at a vendor with no expiry is a `Delete` with cause `Expired` in that job's plan once its copy's deadline passes
+Expiry is written into the vendor where its API holds one and the lifetime renews nothing, Neon's rule for its branches:
+- Copy's resource at such a vendor takes its copy's deadline as its expiry, Neon's branch `expires_at` among them
+- Copy that renews by activity writes no vendor expiry, since Neon deletes an expired branch and its endpoints for good
+- Missed run would so let a vendor's deletion precede a renewal
+- Its resources, and a copy's at a vendor with no expiry, are a `Delete` with cause `Expired` in the daily `maintain-<environment>` plan
+- That `Delete` waits until every container of its copy has expired, as its hosts' expiry files show, so no vendor deletion precedes a renewal

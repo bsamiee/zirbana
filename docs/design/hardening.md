@@ -21,7 +21,6 @@ Checks standing between the internet and an environment's routes and machines, a
 Every route's requests are judged by OWASP CRS before they reach their target:
 - CrowdSec's AppSec component runs CRS on each machine, asked by its proxy before each forward
 - Traefik asks through the CrowdSec bouncer plugin, with `crowdsecAppsecFailureBlock` and `crowdsecAppsecUnreachableBlock` off and `updateMaxFailure` at -1
-- Under nginx the proxy asks through CrowdSec's nginx bouncer, whose `APPSEC_FAILURE_ACTION` defaults to `passthrough` and whose unreachable local API passes
 - CRS runs at paranoia level 1 and its anomaly threshold of 5, its own defaults, so one critical rule, scoring 5, blocks alone
 - Requests scoring past that threshold are answered 403
 - Rule exclusions are catalog data per member and base (the directory's login paths, framework bodies CRS misreads), so no consumer tunes one

@@ -20,8 +20,9 @@ Each category has one store:
 - Queues sit in PostgreSQL, in each queue's home, with no server of their own
 - Streams are logs, each in a database of its own on the environment's PostgreSQL instance
 - No cache serves a queue or a stream, since a cache evicts, and Valkey serves no stream
-- No queue uses pgmq: it fences by `read_ct`, its upgrades alter its tables, and its table holds no delivery token, key, or journal entry
-- No queue uses pg_partman: its convert fails on a `-` in a name, at 47 characters, and beside `_default`
+- No queue uses pgmq: its `delete`, `archive`, and `set_vt` match a message id alone with no delivery fence, and its upgrades alter every queue table
+- Queue names in pgmq stop at 47 characters, its archive conversion leaves a `-` unquoted, and its table holds no delivery token, key, or journal entry
+- No log uses pg_partman: its `create_partition` takes one control column, and a log partitions by `(stream, position)`
 - PostgreSQL's image holds no pgmq, and pg_partman stays in it as an extension a request creates, outside the preload
 - Tables per queue build an identifier from a queue's name, where River, Oban, Graphile Worker, and pg-boss hold one table per database
 
@@ -41,7 +42,7 @@ Each queue has one home, which holds its jobs and where its workers lease:
 - Apps holding more than one PostgreSQL request name one by `database` on `receive(<queue>, { database })` or `queue({ database })`
 - Apps holding no PostgreSQL request home each queue in a database of that queue's own, spelled from its owner `<app>.<key>`
 - Spelling from the owner keeps every home in place when an app adds a key
-- Such databases, and a stream's, keep a database's limit of 57 bytes of owner text
+- Such databases, and a stream's, keep a database's limit of 51 bytes of owner text
 - Senders holding no PostgreSQL request send into the home under a role granted `send` and `emit` alone
 - Workers and senders reach a home at the pooled endpoint, since the work schema takes transaction locks alone
 - Queue names are column values of the work schema, which nothing cuts
@@ -88,25 +89,25 @@ Installing a database:
 
 ### [04.2]-[RELATIONS]
 
-| [INDEX] | [RELATION]          | [HOLDS]                                                                                              |
-| :-----: | :------------------ | :--------------------------------------------------------------------------------------------------- |
-|  [01]   | `zirbana.self`      | One row: database's origin id, restore window, last lift and its writers                             |
-|  [02]   | `zirbana.queue`     | Per queue: stream or not, receiver, retention, home's window, floor, senders, paused, retention mark |
-|  [03]   | `zirbana.job`       | Jobs homed in the database: state, partition, priority, delivery, and deadline                       |
-|  [04]   | `zirbana.slot`      | Schedule occurrences by queue, schedule, and UTC instant                                             |
-|  [05]   | `zirbana.outbox`    | Sends and emissions bound for another home, ordered by a sequence, with digests                      |
-|  [06]   | `zirbana.received`  | Receipt per accepted id: origin, queue, source sequence, digest, job, disposition, acceptance number |
-|  [07]   | `zirbana.high`      | Highest acceptance number the home accepted                                                          |
-|  [08]   | `zirbana.op`        | Steps, sleeps, and waits of a run by ordinal, pending or completed, with deadlines and outcomes      |
-|  [09]   | `zirbana.event`     | First emission per queue and name                                                                    |
-|  [10]   | `zirbana.intake`    | Stream sends waiting for a position                                                                  |
-|  [11]   | `zirbana.head`      | Per stream: next position, range width, allocation, dropped count                                    |
-|  [12]   | `zirbana.log`       | Stream entries, partitioned by `(stream, position)`                                                  |
-|  [13]   | `zirbana.partition` | Per log partition: its stream, its lowest position, and its table                                    |
-|  [14]   | `zirbana.reader`    | Per stream and group: kept position, reach, token, deadline, attempt, visibility, dropped count      |
-|  [15]   | `zirbana.limit`     | Per queue and partition: the rate's next arrival time                                                |
+| [INDEX] | [RELATION]             | [HOLDS]                                                                                                 |
+| :-----: | :--------------------- | :------------------------------------------------------------------------------------------------------ |
+|  [01]   | `zirbana.self`         | One row: origin id, restore window, last lift and its writers, oldest horizon and when first read       |
+|  [02]   | `zirbana.queue`        | Per queue: stream or not, receiver, retention, window, floor, senders, paused, mark, last fired instant |
+|  [03]   | `zirbana.job`          | Jobs homed in the database: state, partition, priority, delivery, deadline, and run's version           |
+|  [04]   | `zirbana.outbox`       | Sends and emissions bound for another home, ordered by a sequence, with digests                         |
+|  [05]   | `zirbana.received`     | Receipt per accepted id: origin, queue, source sequence, digest, job, disposition, acceptance number    |
+|  [06]   | `zirbana.high`         | Highest acceptance number the home accepted                                                             |
+|  [07]   | `zirbana.op`           | Journal entries of a run by ordinal and kind, pending or completed, with deadlines and outcomes         |
+|  [08]   | `zirbana.event`        | First emission per queue and name                                                                       |
+|  [09]   | `zirbana.intake`       | Stream sends waiting for a position                                                                     |
+|  [10]   | `zirbana.head`         | Per stream: next position, range width, allocation, dropped count                                       |
+|  [11]   | `zirbana.log`          | Stream entries, partitioned by `(stream, position)`                                                     |
+|  [12]   | `zirbana.partition`    | Per log partition: its stream, its lowest position, and its table                                       |
+|  [13]   | `zirbana.reader`       | Per stream and group: kept position, reach, token, deadline, attempt, visibility, dropped count         |
+|  [14]   | `zirbana.limit`        | Per queue and partition: pause, the rate's next arrival time, last served instant                       |
+|  [15]   | `zirbana.code_version` | Per queue and code version: the instant its first lease took work                                       |
 
-- Keys take a unique index over waiting jobs alone, so a key is free once no waiting job of its queue holds it
+- Keys take a unique index over waiting jobs of one queue and partition, so a key is free once no waiting job of its partition holds it
 - Jobs, outbox rows, intake entries, slots, heads, and readers name their queue by the text its writing function checked
 - No foreign key names `zirbana.queue`, since one would hold every concurrent writer on that row's lock
 - Dead work holds its cause in header `dead`, and no column restates it
@@ -126,9 +127,9 @@ Errors the schema raises, each inside its caller's transaction, aborting that tr
 | :-----: | :------ | :------------------------------------------------------------------------------------------------------- |
 |  [01]   | `ZW001` | Lease call whose delivery no longer holds its job, or stream call whose token or delivery lapsed         |
 |  [02]   | `ZW002` | Queue or stream name the database does not know, naming it                                               |
-|  [03]   | `ZW003` | Stream's send stating `key` or `delay`, or an emission to a stream                                       |
+|  [03]   | `ZW003` | Stream's send stating `key`, `delay`, `partition`, or `priority`, or an emission to a stream             |
 |  [04]   | `ZW004` | Replay meeting another entry than its next recorded one                                                  |
-|  [05]   | `ZW005` | Call outside a name's home, naming its receiving app, or a lease on a stream and a group read on a queue |
+|  [05]   | `ZW005` | Call or spawn outside a name's home, naming its home, or a lease on a stream and a group read on a queue |
 |  [06]   | `22004` | Wait stating no timeout                                                                                  |
 |  [07]   | `23514` | Headers that are no object of text values, or a write breaking a lease invariant                         |
 |  [08]   | `42P01` | `zirbana.dropped` naming a position at which no log partition of its stream begins                       |
@@ -162,29 +163,38 @@ Each send returns its id:
 Where a send goes:
 - Apps send from a transaction on any of their PostgreSQL databases, and the mover takes from each
 - Each such database holds the work schema and a row per queue and stream its app names
-- In a queue's home, a send inserts a job visible after its `delay`, and a key a waiting job holds merges the send into that job
+- In a queue's home, a send inserts a job visible after its `delay`, and a key a waiting job of its partition holds merges the send into that job
 - Merges keep the waiting job's message, delay, and headers, as River's unique inserts do
 - Merged sends return their own id, which a receipt records beside the job holding their key, as a transferred merge does
 - In a stream's database, a send enters the stream's intake
 - Elsewhere a send commits an outbox row with a digest of its message, which the mover accepts into the home
-- Stream sends refuse `key` and `delay` by name
+- Stream sends refuse `key`, `delay`, `partition`, and `priority` by name
 - Cores gather one process's concurrent sends into statements within `work_mem`, each send counted at its whole cost, at least one each
 - Cost of a send is its name, payload, key, and headers, and a gathered statement one store refuses sends each alone
 
 `zirbana.emit(queue, name, payload)` records an event for waiting runs. In the queue's home it keeps the first emission per queue and name and wakes each run waiting on it, and elsewhere it commits an outbox row the mover accepts as an event.
 
-Schedules enqueue an occurrence by one statement, `zirbana.schedule(name, due)`, keyed by its queue, which belongs to its schedule alone, and the occurrence's UTC instant. It inserts the slot row, deletes that queue's slot rows older than one day before the slot, and sends the slot's instant in RFC 3339 UTC as a JSON string only where the insert took. Keys free once their job finishes, so a slot row outlives its job, and one day passes any clock skew between replicas.
+Schedules enqueue an occurrence by one statement, `zirbana.schedule(name, due)`, over the row of its queue, which belongs to its schedule alone. It raises the row's last fired instant to `due` only where `due` lies past it, and sends that instant in RFC 3339 UTC as a JSON string only where the raise took. The instant never falls, so neither a changed expression nor a replica of another release enqueues an occurrence at or before one already fired.
 
 ## [07]-[LEASES]
 
 ### [07.1]-[TAKING]
 
-`zirbana.lease(name, attempts, wanted, lease, version)` takes up to `wanted` of the earliest visible waiting jobs of its queue `FOR UPDATE SKIP LOCKED`, counts one attempt of each, and sets each one's delivery token to a new `uuidv7()`, its deadline and visibility to the lease's end, and its lease's code version. Jobs whose attempt passes `attempts` go dead in that statement with header `dead` holding `attempts`, and further jobs are taken in their place, so one statement fills every free slot of a worker.
+`zirbana.lease(name, attempts, wanted, lease, version, partition)` takes up to `wanted` visible waiting jobs of its queue `FOR UPDATE SKIP LOCKED`, counts one attempt of each, and sets each one's delivery token to a new `uuidv7()`, its deadline and visibility to the lease's end, and its lease's code version. Jobs whose attempt passes `attempts` go dead in that call with header `dead` holding `attempts`, and further jobs are taken in their place, so one call fills every free slot of a worker.
+
+What a lease takes:
+- Nothing of a queue whose row holds a pause, nor of a partition whose `zirbana.limit` row holds one
+- Jobs bound to `version`, jobs bound to none, and, where `version` is the queue's latest in `zirbana.code_version`, jobs bound to an earlier one, which it rebinds
+- Each candidate partition's `zirbana.limit` row, made where missing and locked `FOR UPDATE SKIP LOCKED`, so a partition another lease holds is skipped
+- Under that lock, at most the worker's partition `concurrency` less the partition's live deliveries, and only while its rate's arrival time allows
+- Highest priority first, then one job from each partition by its last served instant, then a second from each, each partition's by visible time
+- Each partition's last served instant and arrival time are raised in the same call, so turns and rates commit with the leases they count
 
 Floors:
 - `zirbana.lease` reads its queue at or past the queue row's `floor`, the earliest instant a waiting job of that queue can still be visible
 - Leases and completions leave index entries a held snapshot keeps, and a read from the floor walks none older than one lift
-- Every write of `visible_at` sets it at or after the clock it reads, and reads that clock while holding `ROW EXCLUSIVE` on `zirbana.job`
+- Every write of `visible_at` sets it at or after both the clock it reads and the instant the last lift recorded, reading both while holding `ROW EXCLUSIVE` on `zirbana.job`
+- Clocks stepped back so hide no job behind a floor, since no floor passes the last lift's recorded instant
 - Accepted jobs and jobs a home move copies are visible no earlier than their write
 - `zirbana.lift()` raises each home queue's floor to the earlier of its last recorded instant and the queue's earliest waiting `visible_at`
 - `lift` raises floors only once no transaction it recorded holding `ROW EXCLUSIVE` on `zirbana.job` remains in `pg_locks`, then records the instant and those holders anew
@@ -196,7 +206,8 @@ Floors:
 Cores renew and finish leases in batches, one set-based statement each:
 - `zirbana.renew(ids, deliveries, lease)` moves the deadline of each lease its delivery still holds, and `zirbana.settle(ids, deliveries, nexts, delays)` marks each job `done`, visible again after its delay, or `dead` with its cause
 - Each statement reads its input through `unnest ... WITH ORDINALITY` and returns one outcome per input in input order, so the core pairs each outcome with its lease by position
-- Outcomes are `applied`, `busy` where another transaction holds the job's row, and `lost` where the delivery no longer holds the job or its deadline passed
+- Outcomes are `applied`, `busy` where another transaction holds the job's row, and `cancelled` where a cancel ended the job
+- `lost` answers where the delivery no longer holds the job or its deadline passed
 - Rows are taken `FOR UPDATE SKIP LOCKED`, so a handler's open `zirbana.step` transaction makes its own lease `busy` and stalls no other
 - One lapsed lease answers `lost` and rolls back no sibling, as River's completer finishes its batches
 - Each statement sets `lock_timeout` to 1 second and `statement_timeout` to 5 seconds, so a migration's lock ends the call with `55P03` and no call outlasts a renewal
@@ -238,7 +249,7 @@ What an app's accessor returns for a queue or a stream, `store` being `postgres`
 
 ### [09.1]-[TRANSFER]
 
-One mover runs per environment: the worker core's own program, as a derived process, with 2 replicas in a cluster. It carries sends between databases and runs retention and upkeep. In a program with no backend, the cores of each database elect one holder by a session advisory lock, as River's leader runs its upkeep, and that holder runs the same passes from the same module of the worker crate.
+One mover runs per environment: the worker core's own program, as a derived process, with 2 replicas in a cluster. It carries sends between databases and runs retention and upkeep. In a program with no backend, the cores of each database elect one holder by a session advisory lock over a direct connection, as `install` takes one and River's leader runs its upkeep, and that holder runs the same passes from the same module of the worker crate.
 
 Each transfer takes a source's unacknowledged outbox rows bound for one home by a read holding no lock, then accepts them in one transaction of the home:
 - Acceptance locks the home's high-water row and looks each id's receipt up first
@@ -285,7 +296,8 @@ Dispositions of an accepted row:
 Retention runs once a minute in passes of the same bound:
 - Finished and dead jobs past their queue's `retention` are deleted
 - Receipts their source's mark passed are deleted
-- Journal entries and events of finished runs past retention are deleted, and those of an unfinished run outlive every retention
+- Journal entries go with their job, so an unfinished run's outlive every retention
+- Events past their queue's `retention` that no pending wait names are deleted, since an event can come before its wait and belongs to no run
 - Each log partition whose newest entry passes its stream's `retention` is detached `CONCURRENTLY` and dropped
 - No extension removes rows by age on PostgreSQL 19, and detaching under reading refused no read
 
@@ -394,7 +406,8 @@ Each pass of a movement:
 - It commits the reach with the window's first and last positions durably, then inserts the window as one synchronous block
 - Its `insert_deduplication_token` is `<stream>/<group>/<first>-<last>` from those recorded positions, so a window retention thinned keeps its token
 - It completes the window at its next read, so a replay names the same positions and ClickHouse drops the block
-- Replayed windows first read which of their positions the table holds, and insert the others alone
+- Replayed windows first read which of their positions the table holds, bounded by the window's least and greatest `at`, which a table's `at` order prunes
+- They then insert the others alone
 - One refused row refuses its block, so a refused window is halved until each refused entry stands alone
 - Each refused entry is parked naming its group, its position, and ClickHouse's error
 - Derived table refuses an entry whose JSON is no object

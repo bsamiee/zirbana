@@ -232,10 +232,10 @@ Machines and scheduling:
 - Under `'cluster'` servers are derived from the location holding most machines: 3 of its machines where it holds at least 3, else 1
 
 Backup:
-- Every environment holding a stateful part backs up with no row, into `<backend>-<environment>-backup` of the state vendor's object storage, in its account
+- Every named environment holding a stateful part backs up with no row, into `<backend>-<environment>-backup` of the state vendor's object storage, in its account
 - `backup` takes any object storage form with its bucket by position, `aws.s3('<bucket>')` to `cloudflare.r2('<bucket>')`, or `bucket` passed uncalled for the self-hosted store
 - Derived names another account holds where names are global (S3, Cloud Storage, B2) are refused by name at apply, and a stated bucket replaces one
-- Targets sit in their machines' location, each held by its vendor's own lock: versions under an object lock, or a prefix lock on Cloud Storage and R2
+- Targets sit nearest their machines as each vendor places a bucket, each held by its vendor's own lock: versions under a lock, or a prefix lock on R2
 - `plan` prints each target's protection as its vendor gives it
 - `horizon` of the vendor value raises the kept history from 7 days, and a restore outside it is refused naming the oldest instant held
 - Backblaze B2 serves `backup` alone, and a backend named `b2` or starting `b2-` is refused where B2 holds any of its buckets
@@ -471,7 +471,7 @@ Integrations:
 - `stripe.events([...], { connect })` and `resend.events([...])` subscribe their vendor's own event types at `hooks.<zone>/<vendor>`
 - `webhook({ scheme, ca })` receives a partner's webhooks signed by the shape `scheme` names, at `hooks-<key>.<zone>` where it states `ca`
 - Environments on a vendor account and mode another environment owns are refused at planning, naming the owner
-- `sms({ events })` sends each `{ to, text }` from its environment's number, `to` in E.164, and its events are `delivered`, `failed`, and `received`
+- `sms({ events })` sends each `{ to, text }` from its environment's number, `to` in E.164, and its events are `delivered`, `unconfirmed`, `failed`, and `received`
 - `sms()` is valid everywhere and captured by default, and an environment with machines and no `each` states `telnyx.sms()` in `forms`
 
 Gateways:
@@ -484,7 +484,7 @@ Gateways:
 - App code calls each provider through its own SDK at `<URL>/<vendor>`, and no app holds a provider's credential
 - `fallback` lists models of one API, ordered by provider health, and `budget` is a spend per day past which a call is answered 429
 - `mqtt()` reads devices' topics through MQTT 5 shared subscriptions, and devices reach the broker at `mqtt.<zone>` on 8883 by certificate
-- `updates({ deployments })` makes its app the update service, preauthorizing devices it enrolls, and devices reach Mender at `updates.<zone>`
+- `updates({ deployments })` makes its app the update service, preauthorizing devices it enrolls, and devices reach a self-hosted Mender at `updates.<zone>`
 - `deployments` lists `deployment(file(path), { group })` values, each a signed artifact rolled out to one static group of devices
 
 Processes:
@@ -679,6 +679,7 @@ environment('production', {
 
 Placement:
 - `place(thing, { on, replicas })` places a process, a container, a daemon, an instance, or a part's builder passed uncalled for its derived instance
+- Named requests, as `needs` holds them, place the instance each alone derives, so each `kv()` of an app takes its own row
 - `on` is a machine, a list of machines, or a hosted form value, a hard constraint under both values of `scheduling`
 - `on` holding a form outside its thing's category is refused, and so is a machine outside its environment
 - `replicas` is the total copies of its thing, a stateful instance's being its primary and its standbys
@@ -768,7 +769,7 @@ Acts take a name and nothing else, and addresses, keys, and users come from stat
 |  [10]   | `zirbana unlock <unit>`                     | Takes a lapsed lock over by the takeover rule, printing the holder replaced             |
 |  [11]   | `zirbana delete <instance>`                 | Deletes a retired instance, only after its target's first tried restore                 |
 |  [12]   | `zirbana rollback <environment>`            | Applies a kept release of that environment, the previous one unless `--to` names one    |
-|  [13]   | `zirbana restore <environment> <instance>`  | Restores an instance, or one database as `<app>.<key>`, to the time `--to` names        |
+|  [13]   | `zirbana restore <environment> [instance]`  | Restores an instance, one database as `<app>.<key>`, or all, to the time `--to` names   |
 |  [14]   | `zirbana adopt <environment> <kind>:<name>` | Takes in an object another backend's mark holds, at the address its refusal named       |
 |  [15]   | `zirbana rotate <environment> [name]`       | Rotates every generated credential of that environment, or the one its name names       |
 |  [16]   | `zirbana mcp`                               | Serves every act as a tool of a stateless MCP server over its standard streams          |
@@ -789,7 +790,7 @@ Options:
 - Each command but `mcp`, `ci`, `session attach`, and `housekeeping` is an MCP tool and a call of the declaring package (`await sandbox(postgres())`)
 
 Definition and files:
-- `plan`, `apply`, `up`, `exec`, `emit`, `generate`, `logs`, `connect`, `rollback`, `restore`, and `ci` start from the definition, and no copy is kept between commands
+- `plan`, `apply`, `up`, `exec`, `emit`, `generate`, `logs`, `connect`, `unlock`, `delete`, `rollback`, `restore`, `adopt`, `rotate`, and `ci` start from the definition, and no copy is kept between commands
 - `sandbox`, a bare `fixture(postgres())`, and `housekeeping` need no definition
 - Each command that starts from the definition writes the file each app reads, which Git ignores
 
@@ -901,8 +902,9 @@ Each category has one list of properties every member emits:
 
 - Send links are `STORE`, `URL`, `NAME`, and `TLS`, and a request receiving events adds its queue's link as `EVENTS_STORE`, `EVENTS_URL`, `EVENTS_NAME`, and `EVENTS_TLS`
 - `POOL_URL` is pooled, `READ_URL` is a read-only role, equal in host to `URL` until a standby exists
+- Signed buckets add `SIGN_URL` and `SIGN_TOKEN`, and `SIGN_TOKEN` is a credential
 - Database URLs are `postgresql://<user>:<password>@<host>:<port>/<database>`, naming their TLS mode
-- Cache and key-value URLs are `redis://<user>:<password>@<host>:<port>`
+- Cache and key-value URLs are `redis://<user>:<password>@<host>:<port>`, `rediss://` where `TLS` is `true`
 - `TLS` is `true` or `false`, `PORT` is a whole number from 1 to 65535, and every other property is text
 - `REGION` of a self-hosted bucket is `us-east-1`
 - Sign-in clients of `identity` add `CLIENT_ID`, `CLIENT_SECRET`, `CALLBACK`, and `SCOPES`, and a public client holds no `CLIENT_SECRET`
@@ -1266,7 +1268,7 @@ sequenceDiagram
 - `generate` writes it and `actions.lock`, the lockfile of its actions' pinned commits, and the plan run fails where the workflow file is stale
 - Its jobs are `check` on a pull request, `preview` of each copy, `release-<environment>` on a merge, a daily `maintain-<environment>`, and `rollback`
 - CI joins the backend's tailnet by Tailscale's workload identity federation with no stored Tailscale secret
-- CI holds repository secrets `ZIRBANA_AGE_KEY` and the state vendor's credential, and `DOPPLER_TOKEN` per GitHub environment under `doppler.project()`
+- CI holds repository secrets `ZIRBANA_AGE_KEY`, the state vendor's credential, and `DOPPLER_TOKEN` under `doppler.project()`
 - First applies run from a person's computer, and make the GitHub App the relay and the outside probe act through
 - Release jobs run on their environment's `github.runner()` daemon where one exists, else on a hosted runner of their machines' architecture
 - Releases replace each batch start first: new containers pass their `ready` gate before any proxy sends them a request

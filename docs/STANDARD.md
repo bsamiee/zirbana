@@ -276,9 +276,13 @@ One crate owns each concern, `None` where no crate enters:
 |  [71]   | Other vendors' signatures received                         | `aws-lc-rs`'s `hmac` and `signature`                           |
 |  [72]   | Provider tokens of APNs and the GitHub App                 | `jsonwebtoken` with `aws_lc_rs`                                |
 |  [73]   | Web Push encryption and VAPID signatures                   | `web-push-native`                                              |
-|  [74]   | Node-API binding of the worker                             | `napi`, `napi-derive`, `napi-build`                            |
-|  [75]   | Python binding of the worker                               | `pyo3`                                                         |
-|  [76]   | C# of the C interface                                      | `csbindgen`                                                    |
+|  [74]   | MCP server over stdio                                      | `rmcp`                                                         |
+|  [75]   | Mail headers and bodies the relay writes                   | `mail-builder`                                                 |
+|  [76]   | SMTP submission to Stalwart                                | `mail-send`                                                    |
+|  [77]   | WorkOS webhook signatures received                         | `workos`                                                       |
+|  [78]   | Node-API binding of the worker                             | `napi`, `napi-derive`, `napi-build`                            |
+|  [79]   | Python binding of the worker                               | `pyo3`                                                         |
+|  [80]   | C# of the C interface                                      | `csbindgen`                                                    |
 
 [RULES]:
 - Each `[workspace.dependencies]` row states `default-features = false` and each feature every member reads

@@ -49,9 +49,11 @@ Apps naming another app's process under `needs`, where both hold `identity`, rec
 ## [03]-[DIRECTORY_EVENTS]
 
 `events` of `identity({ events })` lists the directory events its app receives: `user.created`, `user.changed`, `user.deactivated`, `user.reactivated`, `user.removed`, `organization.created`, `organization.removed`, `grant.changed`, each `{ id, type, user, organization, at, claims }`:
-- Relay's reader lists Zitadel's `ListEvents` ascending by creation date from the creation date it keeps, inclusive, 1,000 events a page
+- Relay's reader lists Zitadel's `ListEvents` ascending by creation date from one microsecond before the date it keeps, 1,000 events a page
+- `from` takes events strictly after it, so that microsecond holds the kept date's own events
 - It drops each event at that date whose aggregate id and sequence it already took, since `ListEvents` exposes no global position
-- Zitadel answers only events older than its database's oldest open transaction, so no event commits behind a read's kept date
+- Zitadel drains its writers in progress by an advisory lock before it answers, and answers no event positioned past its own clock
+- No event so commits behind a read's kept date
 - Events map to their category's names and OIDC's standard claims (`email`, `name`, `given_name`), so a member change changes no handler
 - Zitadel's Actions targets carry no event an app receives, since they retry nothing and stop past five minutes
 

@@ -113,8 +113,10 @@ pg_cron's launcher would block no fixture template's copy, since pg_cron 1.6.8 b
 Every instance, development parts and fixtures included, runs PgBouncer beside its server, since every member gives `POOL_URL` and a test must meet the pooling a deployment has: a session feature passes on a direct connection and fails pooled.
 
 Container:
-- Second container from the member's image on the instance's Docker network, alias `<instance>-pgbouncer`
+- Second container from the member's image in its server container's network namespace, `NetworkMode` `container:<server>`, so one address answers 5432 and 6432
+- Each copy's address then serves `URL`, `POOL_URL`, and `READ_URL` alike, where a pooler of its own address would need a name the server's lacks
 - Named `<instance>-pgbouncer` in its project, `zirbana.<backend>.local.<instance>-pgbouncer` under `local`
+- Under `'cluster'` it is a second container of each copy's pod, which shares one network namespace the same way
 - Runs as user `postgres`, since `pgbouncer` as root exits `FATAL PgBouncer should not run as root`
 - Image's entrypoint runs any command but `postgres` as root, so the container states its user
 - Command `sh -c 'ulimit -n "$(ulimit -Hn)" && exec pgbouncer /etc/pgbouncer/pgbouncer.ini'`, ready by `{ tcp: 6432 }`, which `POOL_URL` names
@@ -145,16 +147,17 @@ Part's operations order by edges, since PgBouncer's `auth_query` needs its serve
 |  [07]   | `ignore_startup_parameters` | `extra_float_digits`          | `sqlx` sends it, refused `08P01` until ignored                    |
 |  [08]   | `listen_port`               | Default, 6432                 | Kept                                                              |
 |  [09]   | `auth_query`                | Default                       | Reads `pg_authid`, which `postgres` reads in every database       |
-|  [10]   | `max_prepared_statements`   | Default, 200                  | At zero, named statements failed `42P05`                          |
-|  [11]   | `%include`                  | `/etc/pgbouncer/limits.ini`   | Last line, so a changed limit takes `RELOAD` and no recreate      |
+|  [10]   | `auth_dbname`               | `postgres`                    | `auth_query` runs in one pool, never one per app database         |
+|  [11]   | `max_prepared_statements`   | Default, 200                  | At zero, named statements failed `42P05`                          |
+|  [12]   | `%include`                  | `/etc/pgbouncer/limits.ini`   | Last line, so a changed limit takes `RELOAD` and no recreate      |
 
 Fallback routes each database a share or a fixture's template copy makes. `/etc/pgbouncer/userlist.txt` is the one line `"postgres" "<password>"`, the instance's password in plain text with each `"` written twice, as the auth file escapes a quote inside a quoted field: a SCRAM secret logs in only for a client that authenticated by SCRAM with a secret of equal salt and iterations, which PgBouncer's own query lacks.
 
-`/etc/pgbouncer/limits.ini` holds `max_client_conn`, the pooler's `nofile` less 10 and each `pool_size`, then a `[users]` row per runtime role of `pool_size`, `max_user_connections`, and `max_user_client_connections`. It opens with no `[pgbouncer]` header, since an included file that opened with one dropped every key above it. Its diff compares the file it renders with the bytes the pooler holds, which `docker` reads through Docker's archive API, and its operation writes it where they differ, then sends the pooler `SIGHUP`, PgBouncer's signal for `RELOAD`, and the member's ini never changes. A missing include fails PgBouncer's start.
+`/etc/pgbouncer/limits.ini` holds `max_client_conn`, the pooler's `nofile` less 10 and each `pool_size`, then a `[users]` row per runtime role of `pool_size`, `max_user_connections`, and `max_user_client_connections`, and a row of `postgres` holding `max_user_connections` 2 for its auth pool. It opens with no `[pgbouncer]` header, since an included file that opened with one dropped every key above it. Its diff compares the file it renders with the bytes the pooler holds, which `docker` reads through Docker's archive API, and its operation writes it where they differ, then sends the pooler `SIGHUP`, PgBouncer's signal for `RELOAD`, and the member's ini never changes. A missing include fails PgBouncer's start.
 
 ## [05]-[SHARES]
 
-Database share `n` is spelled from its request's owner in at most 57 bytes, so `n_owner`, `n_mover`, and `n_read` fit PostgreSQL's 63-byte names. Its roles follow from `structure`, since an app with no folder creates its own tables and no other actor does, and an app that states a folder changes structure through that folder alone:
+Database share `n` is spelled from its request's owner in at most 51 bytes, so `n_owner`, `n_mover`, and `n_read` and their rotation's `_clone` fit PostgreSQL's 63-byte names. Its roles follow from `structure`, since an app with no folder creates its own tables and no other actor does, and an app that states a folder changes structure through that folder alone:
 
 | [INDEX] | [REQUEST]      | [ROLES]                                                    | [OWNER]   |
 | :-----: | :------------- | :--------------------------------------------------------- | :-------- |
@@ -162,9 +165,11 @@ Database share `n` is spelled from its request's owner in at most 57 bytes, so `
 |  [02]   | `structure`    | Migrator `n_owner` owning the schema, and runtime role `n` | `n_owner` |
 
 Every share holds reader `n_read` beside those roles, the role `READ_URL` names from its first apply:
-- It holds `CONNECT` on its database and `SELECT` on every table and sequence, granted now and by default privileges of the owner
+- It holds `CONNECT` on its database, `USAGE` on every schema, and `SELECT` on every table and sequence, granted now and by default privileges
+- Those default privileges are the creating role's, `n_owner` under `structure` and `n` without
+- Default privileges of that creating role revoke `EXECUTE` on functions from `PUBLIC`, so the reader runs no app function, a `SECURITY DEFINER` one writing as its owner among them
 - `ALTER ROLE "n_read" IN DATABASE "n" SET default_transaction_read_only = on` makes a write fail as `25006` before privileges are read
-- Its `SELECT` grants alone refuse a write once a session turns that setting off, so no session of it writes
+- That setting is a session default its role can turn off, so its grants bound it: no table, sequence, or app function takes its write
 - Under a standby it reaches the standbys, where PostgreSQL refuses every write, and before one exists it reaches the primary
 
 Share runs as `postgres` on the server's port, each statement after `CREATE DATABASE` connected to database `n`, in this order:
@@ -185,6 +190,7 @@ Default privileges of `"n_owner"` reach each table, sequence, and function the m
 - `SELECT`, `INSERT`, `UPDATE`, and `DELETE` on tables to `"n"`
 - `USAGE` and `SELECT` on sequences to `"n"`
 - `EXECUTE` on functions revoked from `PUBLIC` and granted to `"n"`, which only the form with no `IN SCHEMA` revokes
+- `USAGE` on schemas to `"n"` and the reader, so a schema beyond `public` the migrator makes reaches both
 
 Privilege rules:
 - Default privileges, a grant on a schema, and `CREATE EXTENSION` act in the connected database
@@ -234,6 +240,8 @@ Bounds:
 - `temp_file_limit` is the largest power of 2 in kB, at most 2^30, whose product with the limits' sum stays under half the free volume
 - Free volume is read at apply by `stat --file-system` of `$PGDATA` inside the server
 - Capacity is `max_connections` less `superuser_reserved_connections` and `reserved_connections`, read through `current_setting` at apply
+- `superuser_reserved_connections` is 5, the engine's own sessions as `postgres`: the pooler's auth pool of 2, pgBackRest's, the share procedure's, and the instance manager's
+- WAL senders and the slot sync worker take no connection of that count, since `max_wal_senders` and `max_worker_processes` bound them
 - Engine's own roles take their limits off the capacity first: one connection for each migrator during apply, and the mover's role in each database
 - Mover's role takes 2 connections per mover replica and one more, since the mover replaces each receiver's connection to each source
 - Each runtime role takes `CONNECTION LIMIT` of its share of the rest, in proportion to the replicas of processes reaching its request
@@ -400,9 +408,9 @@ Each form of the member and what it holds:
 | [INDEX] | [FORM]              | [RESOURCES]                                | [POOLER]                | [BACKUP]                             |
 | :-----: | :------------------ | :----------------------------------------- | :---------------------- | :----------------------------------- |
 |  [01]   | `machine`           | Server and pooler containers, one volume   | PgBouncer container     | Archive and daily full by pgBackRest |
-|  [02]   | `cluster`           | StatefulSet of the image, its volume claim | PgBouncer Deployment    | Archive, `CronJob` of pgBackRest     |
+|  [02]   | `cluster`           | StatefulSet of the image, its volume claim | PgBouncer in each pod   | Archive, `CronJob` of pgBackRest     |
 |  [03]   | `neon.postgres()`   | Project per instance, a role per share     | Neon's PgBouncer, fixed | Its history, daily `pg_dump -Fc`     |
-|  [04]   | `google.postgres()` | Cloud SQL instance, user per share         | PgBouncer per machine   | Its own, daily `pg_dump -Fc`         |
+|  [04]   | `google.postgres()` | Cloud SQL instance, role per share         | PgBouncer per machine   | Its own, daily `pg_dump -Fc`         |
 
 `cluster`:
 - Server runs the member's image as one StatefulSet, its pooler the same command as on a machine, so one image serves both values of `scheduling`
@@ -411,20 +419,35 @@ Each form of the member and what it holds:
 
 `neon.postgres()`:
 - Each instance is one Neon project, named and claimed as untaggable hosted objects are, recovered by `listProjects` searched on that name
-- Databases and roles of its shares are made through Neon's API, and a role's password reads back by `getProjectBranchRolePassword`
+- Neon makes each project's first role through its API, a member of `neon_superuser`, which reads and writes every database and makes roles
+- That role is the engine's administrator alone
+- Databases and roles of its shares are made by SQL as that role, `CREATE ROLE` by SQL making no member of `neon_superuser`, so each share holds its own grants as on a machine
+- Each password is drawn by the engine and set by its `CREATE ROLE`, so no password reads back from Neon
 - Neon fixes `max_connections` at `max(100, min(4000, floor(CU × 450.61)))` with 7 slots reserved, and its pooler at 0.9 of it
 - Neon holds pgvector 0.8.7 on 19 and no `pg_textsearch`, its BM25 index being `lakebase_text`, so an instance listing `pg_textsearch` stays self-hosted under it
 - Neon serves major 19, so a company holding 19 moves to it with its hold kept
+- Neon's safekeepers keep each commit across zones whatever the count of computes, so `replicas` past one are read replica computes
+- `READ_URL` reaches a read replica compute where one runs, else the primary's
 - It restores from a Neon branch at a time, which Neon's history holds
 
 `google.postgres()`, Cloud SQL for PostgreSQL, holds every extension the image holds that the search and vector categories need:
+- Cloud SQL serves majors to 18, so it refuses an instance at 19 by the catalog's rule for a major its vendor lacks, naming 18, until it serves 19
 - Each instance is one Cloud SQL instance through `google-cloud-sql-v1`, named as vendor objects are, its `userLabels` its ownership mark, recovered by `Get` of that name
-- Shares are databases and users through `SqlDatabasesService` and `SqlUsersService`, each password drawn by the engine, and its grants and reader by SQL as on a machine
-- `pg_textsearch` takes database flag `cloudsql.enable_pg_textsearch`, which preloads it, and needs PostgreSQL 17 or later
-- `vector` is Cloud SQL's pgvector, created per database as every extension is
-- Apps reach it over TLS at its public address, open to the environment's machines' addresses alone through its authorized networks
-- `POOL_URL` reaches a PgBouncer container of the member's image on each machine, its fallback database at the instance, as on a machine
+- Each takes edition `ENTERPRISE` in its environment's machines' region, and tier `db-custom-<vCPUs>-<MiB>` from its stated memory, else `db-custom-1-3840`, recorded at its create
+- Changed stated memory is an `Update` of its tier inside the window, which `plan` shows with the size Cloud SQL reports
+- Shares are databases through `SqlDatabasesService`, and roles by SQL as the instance's administrator, each password drawn by the engine
+- `SqlUsersService` makes its administrator alone, since a user it makes holds `cloudsqlsuperuser` unless `databaseRoles` names others, and a share's role made by SQL holds its own grants alone
+- `pg_textsearch` takes database flag `cloudsql.enable_pg_textsearch`, which preloads it at a restart, and needs PostgreSQL 17 or later
+- `vector` is Cloud SQL's pgvector 0.8.5 and `pg_partman` its 5.4.3, created per database at that version
+- Moves carry each extension's data at its target's version
+- Flag `cloudsql.pg_authid_select_role` names the administrator, so PgBouncer's `auth_query` reads `pg_authid`, which Cloud SQL refuses any other role
+- Apps reach it over TLS at its public address, its authorized networks open to the environment's fixed egress addresses alone
+- Every container reaches the internet from those addresses
+- Share procedures reach it through an `ssh` forward on one of the environment's machines, so the engine's own calls leave by those addresses too
+- `POOL_URL` reaches a PgBouncer container of the member's image on each machine, its fallback database at the instance, under `server_tls_sslmode = verify-ca` with Cloud SQL's server CA
 - `max_connections` is a database flag the engine sets from the instance's tier, and shares divide it as on a machine
+- Each role's `pool_size` and `max_user_connections` are then divided by the count of machines running a pooler
+- `replicas` of 2 or more take `availabilityType` `REGIONAL`, a primary and a standby in another zone, and each copy past 2 a read replica, which `READ_URL` reaches, else the primary
 - Major upgrades patch `databaseVersion` in place inside the window, Cloud SQL's own conversion
 - Restore to a time clones into a side instance by Cloud SQL's point-in-time recovery, then copies the database across as a branch does at Neon
 - `settings.maintenanceWindow` takes the window's weekday of fewest writes and its starting hour
@@ -434,28 +457,47 @@ Each form of the member and what it holds:
 `replicas` of a `place` row placing an instance counts its primary and its standbys, one by default, so `place(postgres, { replicas: 3 })` holds a primary and 2 standbys:
 - Copies spread over locations, then machines, under `'machine'` each a container on a machine of its own, under `'cluster'` a pod of its StatefulSet
 - Standbys follow by physical streaming replication from the primary over the private network, each through a physical slot of its own
-- Each standby is made by `pg_basebackup --write-recovery-conf --slot` from the primary as role `streaming_replica`, which holds `REPLICATION` alone
-- `max_slot_wal_keep_size` bounds the WAL a slot holds to the instance's disk headroom, so a standby away past it is made again and fills no disk
+- Each standby is made by `pg_basebackup --write-recovery-conf --slot -d 'dbname=postgres'` from the primary as role `streaming_replica`
+- `streaming_replica` holds `LOGIN`, `REPLICATION`, and `EXECUTE` on `pg_ls_dir(text, boolean, boolean)`, `pg_stat_file(text, boolean)`, and both `pg_read_binary_file` forms, which `pg_rewind` reads over a normal connection, as CloudNativePG grants them
+- `max_slot_wal_keep_size`, applied at each checkpoint, is the volume's free space less twice `max_wal_size`, read at each apply, so a standby away past it is made again and fills no disk
+- Each slot's `safe_wal_size` is a metric with an alert, since WAL grows between checkpoints past that bound
 - Writes commit under `synchronous_standby_names = 'ANY 1 (<standbys>)'`, so each acknowledged commit sits on the primary and one standby
 - Instance manager drops a standby gone past one lease from that list and adds it back once it streams again, so a lost standby stops no write
+- It writes each narrowed list into the lease before PostgreSQL reloads it, so the lease never names fewer standbys than a commit waited on
 
-Instance manager is the engine binary run as `zirbana instance-manager`, a daemon on every machine of the environment under `'machine'` and a container of each copy's pod under `'cluster'`:
+Instance manager is the engine binary run as `zirbana instance-manager`, PID 1 of each copy's server container, starting `postgres` as its child from the engine copy of its machine or node mounted read-only, as CloudNativePG's instance manager is PID 1 of each pod:
+- Managers that die end their server with them, so no server outlives the process holding its lease
 - One copy holds the primary's lease, 15 seconds long and renewed every 5, written under `If-Match` of its last version
-- Under `'machine'` the lease is an object of the state bucket, and under `'cluster'` a `coordination.k8s.io` `Lease` of the instance
-- Primaries unable to renew for half a lease stop their server, so no pair of copies accepts writes at once
-- Standbys take the lease a full lease after its last renewal, then promote by `pg_promote()`
-- Only a standby the lease's last renewal named synchronous takes it, so failover loses no acknowledged commit, and with none such no copy promotes
-- That standby is the one of highest replayed LSN among those answering
-- Old primaries rejoin as standbys by `pg_rewind` from the new primary, made again by `pg_basebackup` where `pg_rewind` fails
-- Every failover is a journal entry of the instance and an alert, and `plan` prints each copy's role and replay lag
+- Under `'machine'` the lease is object `lease/<instance>` of its environment unit in the state bucket, plain JSON
+- Its writes take the state credential each machine holds for its edge check
+- Under `'cluster'` it is a `coordination.k8s.io` `Lease` of the instance, written under its `resourceVersion`
+- Lease holds the primary, the standbys its list names synchronous and their count, and each copy's address, location, and lag
+- Each copy measures the lease on its own monotonic clock from the last version it wrote or saw change, comparing no 2 clocks
+- Primaries whose renewal failed for half a lease stop their server by `SIGQUIT`, an immediate shutdown, so no pair of copies accepts writes at once
+- Primaries reaching every standby over the tailnet keep their server while the lease's store is unreachable, as Patroni's failsafe mode does
+- Each standby so reached takes no lease for a full lease after
+- Standbys take the lease a full lease after its last change, with answers from at least `n - k + 1` of the `n` standbys it names under `ANY k`
+- That answering set so holds every acknowledged commit, and with fewer answers no copy promotes
+- Promotion takes the answering standby of highest `pg_last_wal_receive_lsn()`, its replay position breaking a tie, as CloudNativePG sorts them
+- `pg_promote()` replays every received segment before it ends recovery
+- Old primaries' managers start their server as a standby alone, after `pg_rewind` from the new primary, else `pg_basebackup`
+- Restarted containers so start no second primary
+- Every failover is an alert and a change of the lease's holder, which the next plan reads into the instance's record
+- `plan` prints each copy's role and replay lag
 
 Endpoints follow the lease:
-- `<instance>.part.internal` answers the primary, written by each machine's instance manager into its CoreDNS `hosts` file, the label `role=primary` selecting it under `'cluster'`
-- `read.<instance>.part.internal` answers every standby, the label `role=standby` under `'cluster'`
-- `URL` and `POOL_URL` reach the primary and `READ_URL` the standbys, each copy running its PgBouncer, so a failover changes no connection value
+- `<instance>.part.internal` answers the primary, and `read.<instance>.part.internal` the ready standby of least lag in the caller's location, else of least lag anywhere, else the primary
+- Under `'machine'` each machine's housekeeping reads every lease each 5 seconds on its own timer, as its edge check runs
+- It writes those 2 names of each instance holding standbys
+- Those names sit in a `hosts` file of zone `<instance>.part.internal` alone, a CoreDNS server block of its own at `ttl 5`
+- Each name so has one writer, and the engine's own file holds every other name
+- CoreDNS answers its most specific zone, and its `hosts` plugin answers a TTL of 3600 seconds unless one is stated
+- Under `'cluster'` each manager labels its own pod `role=primary` or `role=standby`, and the 2 Services select by label
+- Managers label each streaming standby `read=true`, and the primary while none streams
+- `URL` and `POOL_URL` reach the primary and `READ_URL` the read name's server port, each copy running its PgBouncer, so a failover changes no connection value
 - Clients reconnect after a failover, which ends every session of the old primary
 
-Failover by lease is CloudNativePG's, whose instance manager in each pod holds the primary's lease, and the synchronous quorum that drops an absent standby is its `dataDurability: preferred`.
+Failover by lease is CloudNativePG's, whose instance manager in each pod holds the primary's lease, the synchronous list that drops an absent standby is its `dataDurability: preferred`, and the answering quorum is its `failoverQuorum`.
 
 ## [10]-[MAJOR_UPGRADE]
 

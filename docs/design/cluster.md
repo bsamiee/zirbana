@@ -14,21 +14,26 @@ Every cluster is K3s that this product installs on an environment's declared mac
 - Both runtimes stay on each machine until every move and release that change derives passes its `Cutover`, so no source retires before its data moves
 
 Every cluster starts on embedded etcd with `--cluster-init`:
-- Its servers are the machines of the location holding most of its machines, 3 where that location holds 3 or more, else one
-- Owned machines take their `country` as their location, and those stating none count as one location of their own
+- Its servers are 3 machines whose mutual tailnet round trips, measured at the facts phase, stay under 100 ms, else one
+- Election timeouts of etcd, 1000 ms by default, need 10 times the round trip, and no country or region proves one, so the engine measures it
+- Of such sets it takes the one in the location holding most of its machines, and with none it takes that location's first machine by name
 - Every other machine joins as an agent
 - Servers are kept by name and changed one member at a time while quorum holds
-- K3s snapshots etcd to the environment's backup bucket by `--etcd-s3`, and the server token sits in the secret store
-- Lost quorums restore by `--cluster-reset --cluster-reset-restore-path`
+- K3s snapshots etcd on each server's own disk, and each server's housekeeping copies each new snapshot into the environment's backup bucket
+- `--etcd-s3` speaks S3 alone, so the engine's own client for the backup vendor copies them, and every backup vendor holds them, Azure Blob among them
+- Lost quorums restore by `--cluster-reset --cluster-reset-restore-path` of a snapshot the engine copies onto the server from the bucket
 - K3s states that embedded etcd servers belong in one location, and a snapshot restores only with its original token
+- Server tokens sit in the secret store, and a rotated one stays there until no kept snapshot was taken under it
 - Servers in one location give no regional recovery, which a second environment gives
 
 Each node takes K3s's flags from its machine row:
-- `--node-ip` and `--flannel-iface` name its tailnet address and `tailscale0`, as K3s's own `--vpn-auth` integration sets them
+- `--node-ip` and `--flannel-iface` name its tailnet address and `tailscale0`, the values K3s's own `--vpn-auth` integration sets
+- No node takes `--vpn-auth`, since it runs `tailscale up` with a key of its own over the baseline's join
 - `--disable traefik`, since one Gateway API implementation of the environment replaces K3s's bundled Traefik
 - `--embedded-registry`, with a mirror of a name no registry holds
 - `--kube-apiserver-arg` and `--kubelet-arg` each turn on `ContainerStopSignals` through `feature-gates`
 - Node labels name its machine and its location, which placement and spread read
+- Location is a rented machine's region, an owned machine's `country`, else the machine's own name, since `DoNotSchedule` filters out a node lacking the label
 
 ## [02]-[INSTALL]
 
@@ -47,39 +52,50 @@ Install and upgrade are operations of the plan graph over each node's SSH connec
 
 What each thing becomes under `'cluster'`:
 
-| [INDEX] | [THING]                                                        | [BECOMES]                                                       |
-| :-----: | :------------------------------------------------------------- | :-------------------------------------------------------------- |
-|  [01]   | Process, or container restarting always with a stable lifetime | Deployment, or StatefulSet with a volume                        |
-|  [02]   | Row with no `replicas`                                         | DaemonSet, one copy per node `on` admits                        |
-|  [03]   | Container restarting on failure with an `attempts` count       | Job, `restartPolicy: OnFailure`, `backoffLimit` of `attempts`   |
-|  [04]   | Any other container                                            | Pod with no controller, `restartPolicy` from its `keep.restart` |
-|  [05]   | Part instance                                                  | Its member's `cluster` form                                     |
-|  [06]   | `once` task                                                    | One Job with no retry of its own                                |
-|  [07]   | Daemon                                                         | Node's systemd unit, written over SSH, every field honored      |
+| [INDEX] | [THING]                                                  | [BECOMES]                                                              |
+| :-----: | :------------------------------------------------------- | :--------------------------------------------------------------------- |
+|  [01]   | App process                                              | ReplicaSet per release the engine scales, or StatefulSet with a volume |
+|  [02]   | Container restarting always with a stable lifetime       | Deployment, or StatefulSet with a volume                               |
+|  [03]   | Such a process or container with no `replicas`           | DaemonSet, one copy per node `on` admits                               |
+|  [04]   | Container restarting on failure with an `attempts` count | Job, `restartPolicy: Never`, `backoffLimit` of `attempts`              |
+|  [05]   | Any other container                                      | Pod with no controller, `restartPolicy` from its `keep.restart`        |
+|  [06]   | Part instance                                            | Its member's `cluster` form                                            |
+|  [07]   | `once` task                                              | One Job with no retry of its own                                       |
+|  [08]   | Daemon                                                   | Node's systemd unit, written over SSH, every field honored             |
 
+- Jobs and Pods of a row with no `replicas` are one per node `on` admits, bound by `nodeName`, and a node joining later takes its own at the next apply
+- DaemonSets hold `restartPolicy: Always` alone and no count of zero, so no other thing becomes one
+- Jobs and Pods of a row with `replicas` above one are one per copy, each on its recorded node, mounting its own claim where it states a volume
 - Pods with no controller keep their identity, start, deadline, and last state in the engine's record
 - Counted Jobs take `completions` and `parallelism` of 1, `podReplacementPolicy: Failed`, and no `ttlSecondsAfterFinished`
+- Each attempt is a new Pod that runs to its end, so `backoffLimit` of `attempts` runs the program as often as Docker's `MaximumRetryCount` does
+- Under `OnFailure` a Job counts restarts of its running Pod and ends it once the count reaches the limit, cutting short the last attempt Docker lets run
 - `Failed` replacement waits for a pod to end before its next, and no TTL deletes the record the engine reads
 - Kubernetes states a Job of one completion can still start its program twice, so a task's correctness rests on its `ZIRBANA_RELEASE` and `ZIRBANA_ATTEMPT`
 - Sandboxes hold no environment, so a sandbox `on` a node runs under that node's Docker beside K3s, an isolated container and never a workload
 - Kubernetes holds no restore and gVisor's containerd shim no checkpoint, so Docker's checkpoint under `runsc` is the one pause a sandbox takes
-- Its creation installs Docker on the node as on a machine, its `daemon.json` adding `ip-forward-no-drop`, so Docker leaves the `FORWARD` policy pods use
+- Node's baseline installs Docker beside K3s as a machine's does, a marked part of its register, its `daemon.json` adding `ip-forward-no-drop`, so Docker leaves the `FORWARD` policy pods use
 - K3s's containerd answers at `/run/k3s/containerd/containerd.sock`, and Docker at `/var/run/docker.sock` with its own containerd at `/run/containerd`
 - Docker's chains (`DOCKER`, `DOCKER-USER`) sit beside kube-proxy's `KUBE-*` and flannel's `FLANNEL-*`, written through the baseline's one iptables backend
 - Docker's `default-address-pools` sit outside `10.192.0.0/10`, so no sandbox bridge meets a node's pod or service range
 - Restore is Docker's start with `checkpoint=<name>`, which bollard's `StartContainerOptions` cannot carry, since Docker's specification omits that parameter
-- Engine sends that one request over its own Docker transport through `hyper`'s `client::conn::http1`, decoding the answer by its status at the boundary
+- Engine sends it through `bollard`'s typed `start_container` on a clone whose request modifier adds `checkpoint=<name>` to its query
 - Trial: a sandbox on a K3s node runs, pauses, and restores while every Pod keeps its networking, which holds both runtimes' rules apart
-- Housekeeping on each node deletes a Pod of that node past its deadline, and an ephemeral one at its session's end, through the Kubernetes API
-- It calls as that node's kubelet, which NodeRestriction lets delete Pods bound to its own node, so no node holds another credential
-- Renewal of an expiring Pod counts bytes it received from any address but its node's, read from conntrack accounting
-- Node baselines turn conntrack accounting on by `nf_conntrack_acct`
+- Each running sandbox on a node holds a Pod of the `pause` image bound there, its requests the sandbox's limits, so the scheduler counts them
+- Docker runs the sandbox under those limits, its pause deletes that Pod, and its wake makes the Pod again first, waiting where the node lacks room
+- Housekeeping on each node deletes, through the Kubernetes API, each Pod of that node past its deadline and each ephemeral one whose container ended
+- Sessions renew annotation `zirbana.session` on each ephemeral Pod they hold every 10 seconds, and housekeeping deletes one renewed over 60 seconds ago
+- So a session that ends or dies ends its Pods on every node, as its last connection ends a container under Docker
+- It calls as that node's kubelet, which NodeRestriction lets read and delete Pods bound to its own node, so no node holds another credential
+- Renewal of an expiring Pod counts bytes it received from any address but its node's, read from its own iptables rule in a chain of the baseline's
+- Each rule matches its Pod's address and every source but its node's, and its counters outlive each connection, where conntrack's end with their flow
 - Kubelet probes reach a Pod from its node's address, so leaving that address out keeps the meaning of activity under both values of `scheduling`
-- Pods take `activeDeadlineSeconds` once and can then only lower it, so a renewed deadline sits in the engine's record and housekeeping, as under Docker
+- Pods take `activeDeadlineSeconds` once and can then only lower it, so no Pod takes one and its deadline sits in its node's file and the engine's record
 - Daemons stay a systemd unit, since each has a command and no image and a K3s node runs systemd
 - Daemons a `place` row places run on each node that row names, and one no row places runs on every node, nodes joining later included
 - Stateful instances take no storage class: each claim binds the `local` PersistentVolume of its project on its recorded node
-- Those volumes hold node affinity to their recorded node and their project limit as capacity
+- Those volumes hold node affinity to their recorded node, and a capacity of their project's first limit that no later limit rewrites
+- Kubernetes resizes no claim without a storage class, so the XFS project limit alone bounds the data, rising as housekeeping raises it
 - K3s's local-path provisioner ignores a claim's capacity, so no provisioner makes them
 
 ## [04]-[PLACEMENT]
@@ -108,43 +124,45 @@ Under `'cluster'` Kubernetes places, from the one requirements model the engine 
 Kubernetes 1.37.3's own source decides which `keep` values a cluster holds:
 - Workload controllers refuse any pod `restartPolicy` but `Always`, and a Pod with no controller takes `Always`, `OnFailure`, or `Never`
 - `ContainerRestartRules`, beta and on by default since 1.35, adds a container-level `restartPolicy` and exit-code rules whose one action is `Restart`
-- Job controllers sum the `restartCount` of a running Job's containers under `restartPolicy: OnFailure`, and fail the Job once that sum reaches `backoffLimit`
-- Failed Jobs end their pods, so `backoffLimit` of `attempts` stops a container after as many restarts as Docker's `MaximumRetryCount`
+- Job controllers count each failed Pod toward `backoffLimit`, and under `OnFailure` each restart of a running Pod too, ending that Pod at the limit
 - `podFailurePolicy` needs `restartPolicy: Never`, and `restartPolicyRules` match exit codes with no count, so neither bounds `attempts`
 - `ContainerStopSignals` is alpha and off by default at 1.37.3, and a Pod's `lifecycle.stopSignal` needs it on at the API server and every kubelet, and a non-empty `os.name`
 - K3s's containerd, `v2.3.7-k3s1`, sends the CRI stop signal a container states, else its image's
 
 What each field becomes:
 
-| [INDEX] | [FIELD]    | [CLUSTER_FORM]                                                                                        |
-| :-----: | :--------- | :---------------------------------------------------------------------------------------------------- |
-|  [01]   | `start`    | `'boot'` on apply, `'manual'` a workload at zero replicas or a Pod left uncreated                     |
-|  [02]   | `restart`  | `'always'` a workload controller, `'never'` and `'on-failure'` a Pod with that `restartPolicy`        |
-|  [03]   | `attempts` | Count as a Job's `backoffLimit`, `'unlimited'` a workload or Pod with no bound                        |
-|  [04]   | `ready`    | Startup probe bounded by `within`, and a readiness probe                                              |
-|  [05]   | `stop`     | `within` as `terminationGracePeriodSeconds`, `signal` as `lifecycle.stopSignal` with `os.name: linux` |
+| [INDEX] | [FIELD]    | [CLUSTER_FORM]                                                                                                              |
+| :-----: | :--------- | :-------------------------------------------------------------------------------------------------------------------------- |
+|  [01]   | `start`    | `'boot'` on apply, `'manual'` a workload at zero replicas or a Pod left uncreated                                           |
+|  [02]   | `restart`  | `'always'` a workload controller, `'never'` and `'on-failure'` a Pod with that `restartPolicy`                              |
+|  [03]   | `attempts` | Count as a Job's `backoffLimit` under `restartPolicy: Never`, `'unlimited'` a workload or Pod with no bound                 |
+|  [04]   | `ready`    | Readiness probe, its `Gate` bounded by `within`                                                                             |
+|  [05]   | `stop`     | `drain` as a `preStop` `sleep`, `drain` and `within` as `terminationGracePeriodSeconds`, `signal` as `lifecycle.stopSignal` |
 
 - `'login'` on a container is refused under both values of `scheduling`, since a machine holds no person's session
 - Daemons under a cluster keep every field, a systemd unit on their node
 - `apply` waits on a rollout's progress, and a Deployment's `Progressing` condition with reason `ProgressDeadlineExceeded` fails its `Gate`
+- Gateway endpoints drop a terminating Pod while its `preStop` sleeps, so its open requests run on for `drain` before its signal, as every proxy drains under Docker
 
 ## [06]-[READINESS]
 
 Kubelets run every probe, and the engine reads their outcome and never probes a pod itself:
 
-| [INDEX] | [READY]    | [PROBE]                                                                         |
-| :-----: | :--------- | :------------------------------------------------------------------------------ |
-|  [01]   | `{ http }` | `httpGet` at the pod address, 200 to 399 passing, a same-host redirect followed |
-|  [02]   | `{ tcp }`  | `tcpSocket`, passing on a connect                                               |
-|  [03]   | `{ exec }` | `exec` inside the container, passing on exit 0                                  |
-|  [04]   | `'notify'` | Refused, since a pod holds no systemd                                           |
-|  [05]   | Absent     | No probe: a container with no readiness probe is ready once started             |
+| [INDEX] | [READY]    | [PROBE]                                                                                  |
+| :-----: | :--------- | :--------------------------------------------------------------------------------------- |
+|  [01]   | `{ http }` | Probe sidecar's `exec` of the Docker probe's `curl` at `127.0.0.1`, no redirect followed |
+|  [02]   | `{ tcp }`  | Probe sidecar's `exec` of the Docker probe's `nc -z` at `127.0.0.1`                      |
+|  [03]   | `{ exec }` | `exec` inside the container, passing on exit 0                                           |
+|  [04]   | `'notify'` | Refused on a container under both values, whose image runs no sd_notify listener         |
+|  [05]   | Absent     | No probe: a container with no readiness probe is ready once started                      |
 
-- Startup probes take `periodSeconds` 1 and `failureThreshold` of `within` in whole seconds, so a start gets `within` before its container restarts
-- Readiness probes take Kubernetes's defaults, `periodSeconds` 10 and `failureThreshold` 3
-- Failed startup probes restart their container under its pod's `restartPolicy`
-- `Gate` reads each pod's `ContainersReady` and `Ready` conditions, and a workload's `Progressing` condition
-- `httpGet` follows a redirect to its own host and judges where it lands, where a Docker probe passes on the 3xx itself, which `plan` names under `'cluster'`
+- Probe sidecar is a native sidecar, an init container with `restartPolicy: Always`, of the Docker probe helper's pinned image, in the pod's network namespace
+- So a listener on loopback passes and a redirect fails, as under Docker, and the probe needs nothing of the app's image
+- Kubernetes's `httpGet` and `tcpSocket` dial the pod's address from its node, and `httpGet` follows a redirect, so neither serves
+- Sidecar readiness counts toward its pod's, so the `Gate` reading the pod reads the sidecar's probe
+- No startup probe runs, since a failed one restarts its container where a failed `Gate` under Docker restarts nothing
+- Readiness probes take Kubernetes's defaults, `periodSeconds` 10 and `failureThreshold` 3, and a failing one takes its pod out of every Service as each proxy's check does
+- `Gate` reads each pod's `ContainersReady` and `Ready` conditions until `within` ends, and a workload's `Progressing` condition
 
 ## [07]-[OBJECTS]
 
@@ -162,6 +180,7 @@ Images reach nodes with no registry stated:
 - Every image a kept release names is kept as an archive by digest in the environment's backup bucket
 - Engine writes an image from that archive to a node whenever no node holds it
 - Images `ctr images import` loads take no `containerd.io/distribution.source` label, so the embedded mirror serves archives in `agent/images/` alone
+- K3s pins each image it loads from `agent/images/` against garbage collection, so housekeeping deletes each archive no kept release names, and its image
 - Signed pulls of a row's image are a Secret of type `kubernetes.io/dockerconfigjson` holding its host's entry, named by that workload's `imagePullSecrets`
 - Catalog workloads name no pull Secret, and K3s's embedded registry serves a signed image to other nodes with no credential
 

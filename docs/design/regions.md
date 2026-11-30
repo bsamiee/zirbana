@@ -51,7 +51,7 @@ Cells are environments of their own, each holding its machines, stores, data, an
 - Cells can take another environment's directory, by `of` of their `identity` instance, and their plan states that sign-in data stays there
 - Ledgers taking cells inside one region run an environment per cell in that region, each with its own `residency` where one binds it
 - Each cell's apply is its own environment unit, so a failed cell's records hold no other cell's
-- Release jobs run in the order `environments` lists, so a failed cell stops the releases listed after it until a merge or rerun
+- Release jobs run in the order `environments` lists, so an artifact a cell failed reaches no cell listed after it until a merge or rerun
 
 ## [04]-[SENDS]
 

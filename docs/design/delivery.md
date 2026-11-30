@@ -43,7 +43,7 @@ One generated GitHub Actions file, `.github/workflows/zirbana.yml`, holds a job 
 |  [02]   | `preview`                | Pull request                                       | Reconciles the pull request's copy, removes it at close |
 |  [03]   | `release-<environment>`  | Merge after its prior job, or the relay's dispatch | Releases its environment, resumes a waiting operation   |
 |  [04]   | `maintain-<environment>` | Daily, at the minute of the repository's id        | Drift issue, tried restores, certificate renewals       |
-|  [05]   | `rollback`               | `workflow_dispatch`                                | `zirbana rollback`                                      |
+|  [05]   | `rollback`               | `workflow_dispatch` with `environment`, `release`  | `zirbana rollback`                                      |
 |  [06]   | Outside probe            | Schedule, where a zone is not at Cloudflare        | Probes every route from `ubuntu-slim`                   |
 
 Jobs and runners:
@@ -73,18 +73,18 @@ Writing the file:
 
 CI's credentials are written by Zirbana's own clients, each a resource of the unit its lifecycle follows:
 
-| [INDEX] | [SECRET_STORE]                 | [CI_HOLDS]                                                               | [UNIT]      |
-| :-----: | :----------------------------- | :----------------------------------------------------------------------- | :---------- |
-|  [01]   | `doppler.project()` in `forms` | `DOPPLER_TOKEN` in each environment's GitHub environment, one per config | Environment |
-|  [02]   | Either                         | Repository secret `ZIRBANA_AGE_KEY`, CI's own age identity               | `account`   |
-|  [03]   | Either                         | Repository secret of the state vendor's credential                       | `account`   |
+| [INDEX] | [SECRET_STORE]                 | [CI_HOLDS]                                                 |
+| :-----: | :----------------------------- | :--------------------------------------------------------- |
+|  [01]   | `doppler.project()` in `forms` | Repository secret `DOPPLER_TOKEN`, a workplace Admin's     |
+|  [02]   | Either                         | Repository secret `ZIRBANA_AGE_KEY`, CI's own age identity |
+|  [03]   | Either                         | Repository secret of the state vendor's credential         |
 
-- Doppler's generated client makes each environment's service token, a creation-only output sealed into its unit's records
+- Each is a resource of `account`, since a repository secret serves every job
+- GitHub keeps environment secrets of a private repository off its Free plan, so no CI credential sits in a GitHub environment
 - GitHub's generated client writes each secret sealed to the repository's public key by `crypto_box`'s sealed box, the libsodium form GitHub takes
-- Each environment of the backend is a GitHub environment its unit makes, so each job naming it reads its `DOPPLER_TOKEN` under the one name Doppler's client reads
 - Every other credential, each machine's key among them, is read from the secret store by name
 
-CI jobs that reach a machine join the backend's tailnet first, by Tailscale's workload identity federation through `tailscale/github-action`, which runs `tailscaled` in kernel mode under CI's tag. Each job then reaches a machine over its one SSH connection, as every caller does, under the tailnet policy's Tailscale SSH rule `accept` for CI's tag.
+CI jobs that reach a machine join the backend's tailnet first, by Tailscale's workload identity federation under CI's tag: through `tailscale/github-action` on a hosted runner, and on a `github.runner()` by a `tailscaled` of the job's own in userspace mode, since the action replaces the host's. Each job then reaches a machine over its one SSH connection, as every caller does, under the tailnet policy's Tailscale SSH rule `accept` for CI's tag.
 
 Engine makes one GitHub App through GitHub's manifest flow at the first apply, a resource of `account`:
 - Manifest flow ends in a person's browser, and its conversion answers the App's id, key, and webhook secret once, sealed as creation-only outputs
@@ -109,7 +109,9 @@ Each release is one address of kind `release` in its environment's unit, `<id>`,
 
 Superseded and artifacts:
 - Runs compare their revision with the environment's newest `released` one by `GET /repos/{owner}/{repo}/compare/{released}...{revision}`
-- Compares answering `behind` or `identical` record `superseded` and change nothing
+- Compares answering `behind` record `superseded` and change nothing
+- Compares answering `identical` release only where the manifest differs from the released one (a setting's value, a secret's fingerprint, a rotated credential)
+- Runs resuming a recorded release's waiting operation continue that release and compare nothing
 - Artifacts are keyed by their rebuild hash and platform in each app's unit, since a build's `env` and platform can differ by environment
 - Each distinct artifact builds once, and an environment whose hash and platform equal an earlier one's applies that artifact and builds nothing
 - Artifacts release in an environment only once every earlier environment releasing them recorded `released`, so a failed artifact goes no further
@@ -127,15 +129,18 @@ Operations of one release, joined to the graph by their order edges:
 
 Batches:
 - Under `'machine'` a batch is one machine's containers of the release, one machine at a time
-- Under `'cluster'` a batch is one pod, by a rolling update of `maxSurge` 1 and `maxUnavailable` 0
+- Under `'cluster'` a batch is one pod: the engine scales the release's ReplicaSet up one and the replaced one down one, as Argo Rollouts drives them
+- Deployment controllers advance a rollout as each pod turns ready and wait on no watch, so no Deployment holds a process's pods
+- Processes with no `replicas` are DaemonSets of `updateStrategy` `OnDelete`, and the engine deletes one pod a batch, stop first on its node
 - Replaced revisions stay restorable through bake: stopped containers under `'machine'`, and the replaced ReplicaSet at 0 replicas under `'cluster'`
 - Processes with no port follow the same order without a proxy: create, gate, then stop the old one
 - Stop first applies to a process holding a host port and to a single holder of a volume, which is Uncloud's rule
 - `plan` names each process with no `ready`
 
 Readiness gates:
-- New containers start beside the old with no published port, and each proxy serving their process adds them
-- `Gate` passes once their `keep.ready` probe passes on every proxy, or once their container starts where it states no `ready`
+- New containers start beside the old with no published port, and no proxy routes to them before their `Gate`
+- `Gate` passes once their `keep.ready` probe passes, or once their container starts where it states no `ready`, and a kubelet runs it under `'cluster'`
+- `Cutover` then adds them to every proxy serving their process, reading each proxy's routes back before it removes the old, as Traefik sends at once
 - Gates failing within their `ready.within` fail their batch: start first leaves the old containers serving, and stop first starts them again, printed
 
 Watch and bake:
@@ -157,27 +162,32 @@ Failure:
 ## [06]-[DRAIN]
 
 Each batch's `Cutover` drains the replaced instances before they stop, under every edge form, since every route reaches a process through the environment's proxy:
-1. Remove: every proxy serving the process drops the replaced instances from its routes, so each new request and connection reaches a new instance
-2. Drain: requests and streams already open on the replaced instances run on until `stop.drain` passes, or until none is left
-3. Stop: each replaced instance takes its `stop` signal, and closes its long-lived connections by its protocol's own close
+1. Remove: every proxy serving the process drops the replaced instances from its routes, so each new connection reaches a new instance
+2. Drain: requests and streams already open on the replaced instances run on for `stop.drain` whole, since no proxy reports open requests per instance
+3. Stop: each replaced instance takes its `stop` signal, on which its own server closes its long-lived connections by its protocol's close
 4. Kill: an instance still running past `stop.within` is killed, and its proxy closes whatever connection it still holds
 
-| [INDEX] | [CONNECTION]          | [CLOSED_BY]                                           | [CLIENT]                            |
-| :-----: | :-------------------- | :---------------------------------------------------- | :---------------------------------- |
-|  [01]   | HTTP request          | Its answer, inside `stop.drain`                       | Nothing to do                       |
-|  [02]   | WebSocket             | Close frame `1001` (going away) on the `stop` signal  | Reconnects, reaching a new instance |
-|  [03]   | Server-sent events    | End of the stream on the `stop` signal                | Reconnects after its `retry`        |
-|  [04]   | HTTP/2 or gRPC stream | `GOAWAY` on the `stop` signal, open streams finishing | New connection for its next call    |
-|  [05]   | `{ tcp }` route       | Instance's own close on the `stop` signal             | Reconnects                          |
+Engine holds each bound and order, and each close below is the app server's own, as its library implements its protocol:
 
-- `stop.drain` defaults to the longest `timeout` of the HTTP routes reaching the process, since no answer outlasts it, else 30 s, kamal-proxy's drain timeout
+| [INDEX] | [CONNECTION]          | [APP_SERVER_CLOSES_BY]                                | [CLIENT]                                 |
+| :-----: | :-------------------- | :---------------------------------------------------- | :--------------------------------------- |
+|  [01]   | HTTP request          | Its answer, inside `stop.drain`                       | Nothing to do                            |
+|  [02]   | WebSocket             | Close frame `1001` (going away) on the `stop` signal  | Its own reconnect reaches a new instance |
+|  [03]   | Server-sent events    | End of the stream on the `stop` signal                | `EventSource` reconnects after `retry`   |
+|  [04]   | HTTP/2 or gRPC stream | `GOAWAY` on the `stop` signal, open streams finishing | New connection for its next call         |
+|  [05]   | `{ tcp }` route       | Instance's own close on the `stop` signal             | Its own reconnect                        |
+
+- `stop.drain` defaults to the longest `timeout` of the HTTP routes reaching the process, else 30 s, kamal-proxy's drain timeout
+- Route `timeout` bounds the wait for an answer's start, so a streamed answer can outlast it and ends at the stop signal
 - Removal comes before the stop signal, since an instance stopping while a proxy still routes to it refuses requests a new instance would answer
 - Proxies keep each removed instance's open connections, so a removal ends no request
 - Processes no route reaches take no drain, and their `stop` signal follows the new instance's gate
 - Stop first, for a host port or a volume's single holder, drains before the old instance stops and the new one starts, and `plan` prints the interruption
 - Libraries close by the `stop` signal as each protocol states: a WebSocket server's close frame, an SSE response's end, an HTTP/2 server's `GOAWAY`
 - Apps that ignore the signal are killed at `stop.within`, and their clients reconnect as from any lost connection
-- Under `'cluster'` the pod's `preStop` `sleep` of `stop.drain` holds its `TERM` while its endpoints leave every proxy and its open requests finish
+- Under `'cluster'` a pod's deletion drops it from its EndpointSlices while its `preStop` `sleep` of `stop.drain` holds its stop signal
+- So removal and drain start together there, and the drain's end bounds both, as Kubernetes runs the hook beside the endpoint's removal
+- Calls between apps reach a pod through its Service, whose open connections keep reaching a replaced pod through its drain, each still answered
 - `terminationGracePeriodSeconds` is `stop.drain` plus `stop.within`, since Kubernetes counts the `preStop` hook inside it
 
 Peers each part is taken from:
@@ -243,8 +253,9 @@ Backfills are background work:
 - Revert merges change every environment's wanted state and need not rebuild equal images, so rollback selects a kept release, as Kamal does
 
 Kept images:
-- Each released image is archived as an OCI layout by `GET /images/{id}/get` on the daemon that built it
-- Its archive streams through `bollard` into a multipart upload by `aws-sdk-s3` to its environment's backup bucket
+- Each released image is archived as an OCI layout by `GET /images/{id}/get` on the Docker daemon that built it
+- Images a node's BuildKit pod built are archived by `k3s ctr -n k8s.io images export` over SSH on that node, since no Docker daemon holds them
+- Each archive streams into a multipart upload to its environment's backup bucket, by the client its vendor takes for every engine upload
 - Rollbacks on a machine holding no image load it by `POST /images/load` and create its container by that id
 - Images saved by id and removed load as a dangling image at the same id, which a container is created from
 - Releases record each image's platform beside its id, and a machine of another platform takes no image of that release
@@ -285,7 +296,7 @@ Mail of a copy:
 
 ## [10]-[DRIFT]
 
-`maintain-<environment>` applies each certificate renewal due and nothing else, since merges and rollbacks are the paths that change what runs and a hand fix made in an incident stays until a person merges:
+`maintain-<environment>` applies each certificate renewal due and each `Delete` with cause `Expired` of a copy's vendor resources, and nothing else, since merges and rollbacks are the paths that change what runs and a hand fix made in an incident stays until a person merges:
 - It plans every unit of the environment, reading each live system through its own client against last-applied records
 - Each operation whose cause is `Drifted` enters one issue per environment, `Drift in <environment>`, with its address and paths
 - Issue is opened at the first drifted run, its body replaced at each run, and closed by the first clean run, through GitHub's client under the App

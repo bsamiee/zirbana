@@ -13,6 +13,10 @@ On this computer, `up` and `exec` run an app's parts as development parts, a per
 - Session process that closes the connection ends `up` with an error
 - Each process of `local` holding a `port` receives `PORT`, its declared port, or a free one `docker` draws where an earlier process by name declares the same
 - Drawn port is kept in the backend's `local` record while it is free, as a part's loopback port is, and other apps reach it through the process's `URL`
+- `exec` of a process checks its port at its start as a part's kept port is checked
+- Port another holder has is drawn again, and the record keeps the new one, which `exec` names
+- Port of a process another `exec` runs is read from the record unchecked, so a process's own listener never moves its port
+- Process whose port moved after another process read its `URL` reaches the moved port at that process's next start
 
 Each `up` and `exec` retires a development share its unit's record holds and no app asks, when its instance next runs:
 - Removed request leaves its share's access open until a command retires it, and its data stays
@@ -32,7 +36,8 @@ People reach a part by its port, and a saved client fails on a replaced port unt
 
 ## [02]-[EXEC]
 
-`zirbana exec <app> -- <command>` runs a command on this computer with that app's values and settings set:
+`zirbana exec <app> -- <command>` runs a command on this computer with that app's values and settings set, `<app>` naming an app or one of its processes as `<app>.<process>`:
+- App holding more than one process with a `port`, named alone, is refused, listing each `<app>.<process>`
 - It starts each development part its app needs that is not running and holds it for the life of its command
 - It shares the parts an `up` of its backend runs, and where no `up` runs its parts end with the command
 - `zirbana exec portfolio -- pnpm test` works alone, paying part start-up once per command where no `up` runs
@@ -42,7 +47,9 @@ People reach a part by its port, and a saved client fails on a replaced port unt
 - It waits on the command before it releases its hold
 - It exits with its command's status, 128 and the signal's number for a command a signal ends, and the engine's own where no command started
 - It ends when its command ends, as `ssh` and a shell do, whatever a background descendant of the command still holds
-- Engine sets `PORT` for that process, its declared port or the one drawn for it, as Heroku, Cloud Run, and Aspire set it
+- Engine sets `PORT` for the process `<app>` names, else its app's one process holding a port, as Heroku, Cloud Run, and Aspire set it
+- That `PORT` is the process's declared port or the one drawn for it
+- App with no process holding a port takes no `PORT`
 - On a machine `exec` waits on its `ssh` session, and on an instance or a container on the act that runs the command there
 
 `exec` holds its process's output:
@@ -69,8 +76,9 @@ Each development part is a container ephemeral to its session over a kept volume
 
 Vendor events reach the session's relay, itself a development part:
 - Each vendor forwarder a `<vendor>.events` request names (`stripe listen`) runs as a development part under the person's sandbox key
-- Vendors with no forwarder deliver through the relay of the backend's first environment with machines, which forwards over the tailnet
-- Session's relay listens on this computer's tailnet address for those deliveries alone, and on loopback for its forwarders
+- Forwarders reach the session's relay at its network alias, as any container of `local` reaches a part
+- Session's relay publishes its port on loopback as a part does, since a container in the Mac's guest holds no address of the Mac
+- Vendors with no forwarder deliver through Tailscale Funnel at this computer's node, which proxies each request to that loopback port
 
 Reaching a part:
 - Host process reaches a part at `127.0.0.1` and its kept loopback port, and reads its `HOST` as `127.0.0.1`, never `localhost`
@@ -82,7 +90,7 @@ Reaching a part:
 
 Each part's loopback port is drawn the first time it is published and kept for as long as it is free:
 - `docker` draws it on this computer before the part's first create, by binding `127.0.0.1:0` and releasing it
-- Drawn port must also bind at `[::1]` and be one no other instance of the backend's record keeps, or it is drawn again
+- Drawn port must also bind at `[::1]` and be one no other instance or process of the backend's record keeps or declares, or it is drawn again
 - Backend's record in its `local` unit keeps it beside the part's password before that create, and `docker` reads it from there alone
 - Volume's label never holds it, since a local volume's labels cannot change after its creation
 - Every create passes it as `HostPort`, so each create sends one body under one config hash
@@ -121,9 +129,12 @@ Reaching this computer from a container:
 - `end: 'pause'` of its lifetime pauses it at its deadline and keeps it for a wake, E2B's pause as an end
 - `pool` rows of `local` and of an environment keep paused sandboxes ready, which an act takes in place of a create
 - It runs on this computer unless `on` names a machine
-- Sandbox has no environment, so no `scheduling` reaches it: on a cluster's machine it runs in Docker, which its creation installs beside K3s
+- Sandbox has no environment, so no `scheduling` reaches it: on a cluster's machine it runs in Docker, which that node's baseline holds beside K3s
 - That Docker's containerd is its own, so no Pod or kubelet of the node meets a sandbox, and Docker's install there changes no K3s setting
+- Sandbox with `on` reaches its machine by the address and host keys its backend's state holds, read as an act by name reads them
+- Sandbox on this computer reads no definition and no state, and no sandbox writes state of its own
 - Sandbox with `on` returns connection values that `zirbana connect` reaches through an SSH forward it holds while it runs
+- `connect` finds a sandbox by its name on this computer's Docker and on each machine of the definition
 - Machine's loopback is closed to a caller on another computer, and no part is exposed on a public address
 
 Every sandbox runs under gVisor's `runsc`, a kernel in user space between its program and the host's, since a sandbox runs what no row vouches for (a trial image, code a model wrote):
@@ -133,7 +144,7 @@ Every sandbox runs under gVisor's `runsc`, a kernel in user space between its pr
 - Sandboxes so take gVisor, which holds on every computer the engine serves, where a microVM holds on some alone
 - Release archive of gVisor is pinned by release and published SHA-512, holding `runsc`, `containerd-shim-runsc-v1`, and `gvisor-bin/`
 - Daemons the engine installed name runtime `runsc` at `/usr/local/bin/runsc` in their `daemon.json`, the guest's, a machine's, and a Linux computer's alike
-- Daemon the engine found in place that names no runtime `runsc` refuses a sandbox at planning, naming that daemon and the runtime entry it lacks
+- Daemon the engine found in place whose `/info` lists no runtime `runsc` refuses a sandbox at planning, naming that daemon and the runtime entry it lacks
 - Runtime by the shim's name, `io.containerd.runsc.v1` with no `daemon.json` entry, starts a long-running server and loses a short program's output and its `exec`
 - Runtime `runsc` runs the runc shim over `runsc`, which keeps output, exit codes, `exec`, and PostgreSQL's start alike
 - Fixtures and development parts run under `runc`, since they run the declared parts production runs

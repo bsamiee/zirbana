@@ -77,17 +77,17 @@ Stages a document passes through, and the crate owning each:
 
 What each stage takes and gives:
 
-| [INDEX] | [STAGE]    | [TAKES]                                                   | [GIVES]                                                   |
-| :-----: | :--------- | :-------------------------------------------------------- | :-------------------------------------------------------- |
-|  [01]   | Emit       | Definition file                                           | Document its own language wrote                           |
-|  [02]   | Check      | Document                                                  | Typed document, or refusals by path                       |
-|  [03]   | Resolve    | Document, host OS, earlier placements, machine capacities | Resolved backend with its order edges                     |
-|  [04]   | Observe    | Resolved backend, endpoints                               | Wanted and observed records per address                   |
-|  [05]   | Diff       | Wanted, observed, last applied                            | Changes, each with its cause                              |
-|  [06]   | Plan       | Changes, state                                            | Operation graph and its basis                             |
-|  [07]   | Apply      | Operation graph, basis                                    | Outcomes journaled per unit                               |
-|  [08]   | Operations | Name                                                      | Session, logs, or a sandbox                               |
-|  [09]   | Lifetimes  | Things with a stated end, logs, engine copies, snapshots  | `Delete` with cause `Expired`, and trims, by housekeeping |
+| [INDEX] | [STAGE]    | [TAKES]                                                   | [GIVES]                                                        |
+| :-----: | :--------- | :-------------------------------------------------------- | :------------------------------------------------------------- |
+|  [01]   | Emit       | Definition file                                           | Document its own language wrote                                |
+|  [02]   | Check      | Document                                                  | Typed document, or refusals by path                            |
+|  [03]   | Resolve    | Document, host OS, earlier placements, machine capacities | Resolved backend with its order edges                          |
+|  [04]   | Observe    | Resolved backend, endpoints                               | Wanted and observed records per address                        |
+|  [05]   | Diff       | Wanted, observed, last applied                            | Changes, each with its cause                                   |
+|  [06]   | Plan       | Changes, state                                            | Operation graph and its basis                                  |
+|  [07]   | Apply      | Operation graph, basis                                    | Outcomes journaled per unit                                    |
+|  [08]   | Operations | Name                                                      | Session, logs, or a sandbox                                    |
+|  [09]   | Lifetimes  | Things with a stated end, logs, engine copies, snapshots  | `Delete` or pause, cause `Expired`, and trims, by housekeeping |
 
 Check and plan:
 - `document` decodes strictly and stops at the first malformed value, naming its path
@@ -212,7 +212,7 @@ Reading live systems:
 - Server-side apply dry-runs under Zirbana's field manager render that wanted object
 - No controller loop runs inside the engine
 - Housekeeping is a run `deployment` composes: `docker` reads containers, `supervisor` daemons and logs, `image` snapshots and roots
-- Each thing past its end plans as a `Delete` with cause `Expired`
+- Each thing past its end plans as a `Delete` with cause `Expired`, a pausing sandbox as the `Update` that checkpoints it
 - Helper containers of the engine, a probe's and a closure reading's, state their own end in a label, and housekeeping removes each past that end
 
 Machines:
@@ -248,7 +248,7 @@ Builds:
 - Container readings of a closure are kept under a hash of the image, the command, and the bytes of each file read
 - `image` builds and pushes, and `deployment` orders it before the container and hands `docker` the image's digest
 - Under `'machine'` an app image reaches a machine through a registry on the deploying computer, tunnelled by an SSH remote forward
-- Under `'cluster'` nodes hold no Docker daemon: the deploying computer's daemon builds its platform's images, and a node's BuildKit pod another's
+- Under `'cluster'` a node's Docker serves sandboxes alone: the deploying computer's daemon builds its platform's images, a node's BuildKit pod another's
 - `image` writes each image as an archive into `agent/images/` of up to 2 nodes over `ssh`, and K3s's embedded registry serves it to the rest
 
 Shares:
@@ -258,6 +258,7 @@ Shares:
 - PgBouncer's limits file and the proxy's routers file are `docker` kinds whose bytes `shares` renders
 - `docker` compares those bytes with the ones Docker's archive API reads, writes them, and sends the signal their part reloads on
 - Work schemas are shares of PostgreSQL, installed through the worker's installer
+- Copies' failover is a module of `shares` beside its share procedure, run as `zirbana instance-manager` in each copy, its lease through the state bucket's client or `kube`
 
 ### [02.4]-[STATE]
 
@@ -273,7 +274,7 @@ Stored state has one owner, the `state` crate:
 |  [06]   | Manifest per unit, with its lock holder                        | Concurrent runs must be refused                                        |
 
 Forms and keys:
-- Stored state takes one manifest in either form: files under the user's home, or one S3-compatible bucket through `aws-sdk-s3`
+- Stored state takes one manifest in either form: files under the user's home, or one bucket through its vendor's own client and conditional writes
 - File form serves `local` alone
 - Environments with machines keep their state in a bucket at the hosted object storage form the backend's `forms` names
 - CI runs hold no person's files, and state never sits on a store its own graph creates
@@ -296,7 +297,7 @@ Journal per unit:
 - `Receipt { operation, receipt }` records an asynchronous operation's handle before polling
 - `Outcome` closes each operation as `Applied`, `Failed`, or `Unresolved`, and a timeout or lost answer is `Unresolved`, never `Failed`
 - Checkpoints write the snapshot, then a manifest raising the serial, and entries below that serial are pruned after
-- Checkpoints carry each `Request` with no `Applied` or `Failed` outcome into the new chain
+- Checkpoints carry each `Request` with no `Applied` or `Failed` outcome into the new chain, with its `Receipt` and a recorded `Unresolved`
 - Recovery reads the chain of the manifest's serial alone
 - Requests with no `Applied` or `Failed` outcome, a recorded `Unresolved` among them, plan a `Read` with cause `Pending`
 - Recovery runs by replay, by receipt, by ownership mark, or by import
@@ -305,7 +306,7 @@ Journal per unit:
 - Buckets refusing conditional writes (B2 answers 501) are refused at bootstrap by name
 
 Locks and ownership:
-- Locks are holder claims with a lease in each unit's manifest: exclusive per mutated unit, shared per unit a plan only reads, held through the apply
+- Locks are holder claims with a lease, held through the apply: exclusive in a mutated unit's manifest, shared in an object of its own per unit read
 - Exclusive claims wait on shared ones, so an environment apply waits on app applies reading it, which run beside each other
 - Units a plan only reads are also pinned by `(lineage, serial)` in its basis
 - `account` unit locks only when it changes
@@ -325,20 +326,20 @@ Containers' expiry is a label on each and their renewed deadline a file of the e
 
 Zirbana integrates each vendor's API itself in Rust, its client from the first source a vendor holds:
 
-| [INDEX] | [SOURCE]                 | [VENDORS]                               | [CLIENT]                                                |
-| :-----: | :----------------------- | :-------------------------------------- | :------------------------------------------------------ |
-|  [01]   | Smithy                   | AWS                                     | `aws-sdk-cloudcontrol`, else a service SDK              |
-|  [02]   | S3 API                   | State bucket, R2, B2, SeaweedFS, RustFS | `aws-sdk-s3` per endpoint, `aws-sdk-iam` for SeaweedFS  |
-|  [03]   | Protobuf                 | Google Cloud                            | `google-cloud-*`, their pagination, operations, retries |
-|  [04]   | Discovery                | Compute Engine, FCM, Gemini             | `google-cloud-compute-v1`, else generated               |
-|  [05]   | Kubernetes OpenAPI       | K3s, any cluster                        | `kube` over `k8s-openapi`                               |
-|  [06]   | Official Rust SDK        | Resend, Fastly                          | `resend-rs`, `rustls-tls`, defaults off, `fastly-api`   |
-|  [07]   | Swagger 2.0, ARM         | Azure                                   | Generated over the bundled spec, `azure_identity`       |
-|  [08]   | OpenAPI 3.x              | Listed below the table                  | Generated client package per vendor                     |
-|  [09]   | Per-page OpenAPI         | Doppler, Backblaze B2 native API        | Generated over the document assembled from its pages    |
-|  [10]   | No published description | Any vendor so found                     | Typed decode of each answer at the boundary             |
+| [INDEX] | [SOURCE]                 | [VENDORS]                        | [CLIENT]                                                        |
+| :-----: | :----------------------- | :------------------------------- | :-------------------------------------------------------------- |
+|  [01]   | Smithy                   | AWS                              | `aws-sdk-cloudcontrol`, else a service SDK                      |
+|  [02]   | S3 API                   | R2, S3, B2, SeaweedFS, RustFS    | `aws-sdk-s3` per endpoint, `aws-sdk-iam` for SeaweedFS          |
+|  [03]   | Protobuf                 | Google Cloud                     | `google-cloud-*`, their pagination, operations, retries         |
+|  [04]   | Discovery                | Compute Engine, FCM, Gemini      | `google-cloud-compute-v1`, else generated                       |
+|  [05]   | Kubernetes OpenAPI       | K3s, any cluster                 | `kube` over `k8s-openapi`                                       |
+|  [06]   | Official Rust SDK        | Resend, Fastly, WorkOS           | `resend-rs`, `rustls-tls`, defaults off, `fastly-api`, `workos` |
+|  [07]   | Swagger 2.0, ARM         | Azure                            | Generated over the bundled spec, `azure_identity`               |
+|  [08]   | OpenAPI 3.x              | Listed below the table           | Generated client package per vendor                             |
+|  [09]   | Per-page OpenAPI         | Doppler, Backblaze B2 native API | Generated over the document assembled from its pages            |
+|  [10]   | No published description | Any vendor so found              | Typed decode of each answer at the boundary                     |
 
-OpenAPI 3.x vendors are DigitalOcean, Cloudflare, Bunny, Tailscale, Neon, Aiven, ClickHouse Cloud, GitHub, Grafana Cloud, Stripe, PagerDuty, OpenAI, and OpenRouter, and Incus's Swagger 2.0 generates the same way.
+OpenAPI 3.x vendors are DigitalOcean, Cloudflare, Bunny, Tailscale, Neon, Aiven, ClickHouse Cloud, GitHub, Grafana Cloud, Stripe, PagerDuty, OpenAI, OpenRouter, Telnyx, and Mender, and Incus's Swagger 2.0 generates the same way.
 
 HTTP:
 - `reqwest` is the one HTTP client of Zirbana's own calls, since Google's, Resend's, and the generated clients use it
@@ -349,7 +350,7 @@ HTTP:
 ### [03.2]-[GENERATION]
 
 Generation runs by `cargo xtask write` and again by `cargo xtask check`, which fails a generated file that differs:
-1. Pins: each vendor's spec source, a repository commit or a URL with the SHA-256 of the bytes read, Stripe's being `openapi.spec3.json`
+1. Pins: each vendor's spec source, a repository commit or a URL with the SHA-256 of the bytes read, Stripe's being `latest/openapi.spec3.json`, which holds its v1 and v2 paths
 2. Corrections: RFC 6902 patch files beside the pin, applied by `json-patch`, each opening with `test` operations so a moved spec fails by name
 3. Patches: DigitalOcean's integer ids take `format: int64` in place of `i32`, and Cloudflare's `enum: [null]` leaves each selected schema
 4. Selection: Redocly CLI `bundle` with `filter-in` over the matrix's operation IDs and `--remove-unused-components`, the one selection
@@ -418,12 +419,13 @@ Bootstrap holds no exemption:
 
 Rust is the engine's language, and some things exist only as programs in another. Each runs as its own program, never linked into the engine and never rewritten:
 
-| [INDEX] | [PROGRAM]         | [WRITTEN_IN] | [DOES]                                   | [RUN_BY] | [SPEAKS]                 |
-| :-----: | :---------------- | :----------- | :--------------------------------------- | :------- | :----------------------- |
-|  [01]   | `limactl`         | Go           | Linux guest that runs Docker on a Mac    | `docker` | Arguments and exit codes |
-|  [02]   | OpenAPI Generator | Java         | Client package per spec-generated vendor | `xtask`  | Spec in, Rust source out |
-|  [03]   | Redocly CLI       | JavaScript   | Selected, pruned, bundled spec           | `xtask`  | Spec in, spec out        |
-|  [04]   | `protoc`          | C++          | Descriptor set of Google's protos        | `xtask`  | Protos in, descriptors   |
+| [INDEX] | [PROGRAM]         | [WRITTEN_IN] | [DOES]                                   | [RUN_BY]  | [SPEAKS]                 |
+| :-----: | :---------------- | :----------- | :--------------------------------------- | :-------- | :----------------------- |
+|  [01]   | `limactl`         | Go           | Linux guest that runs Docker on a Mac    | `docker`  | Arguments and exit codes |
+|  [02]   | OpenAPI Generator | Java         | Client package per spec-generated vendor | `xtask`   | Spec in, Rust source out |
+|  [03]   | Redocly CLI       | JavaScript   | Selected, pruned, bundled spec           | `xtask`   | Spec in, spec out        |
+|  [04]   | `protoc`          | C++          | Descriptor set of Google's protos        | `xtask`   | Protos in, descriptors   |
+|  [05]   | `mender-artifact` | Go           | Mender artifact signed under a key       | `vendors` | Arguments and exit codes |
 
 Process boundaries and fetching:
 - Linking Go or C++ into a Rust binary through a C header works, at the cost of one runtime inside another and a harder build per platform
@@ -675,7 +677,7 @@ Leases and stores:
 - One lease identity `Lease { id, delivery, attempt }` names each delivery, and a cancel names its delivery
 - Fenced mutations require a non-null delivery token and an unexpired deadline, stated as schema invariants
 - Renewals and completions are batched into conditional set-based statements over `unnest` with `FOR UPDATE SKIP LOCKED`
-- Batched statements take a bounded `SET LOCAL lock_timeout` and return `Applied`, `Busy`, or `Lost` per delivery
+- Batched statements take a bounded `SET LOCAL lock_timeout` and return `Applied`, `Busy`, `Lost`, or `Cancelled` per delivery
 - Open `zirbana.step` transactions of a handler stall no other lease, and one lapsed lease rolls back no sibling, as River's completer does
 - Renewals take priority over other store calls when their deadline nears
 - Polls reserve capacity before leasing, counting requests, buffered deliveries, and active handlers, as Temporal's poll buffer does
@@ -688,13 +690,14 @@ Binding contract is defined once, as serialized messages, each one JSON value:
 
 | [INDEX] | [MESSAGE]                    | [HOLDS]                                                                                                  |
 | :-----: | :--------------------------- | :------------------------------------------------------------------------------------------------------- |
-|  [01]   | Open                         | `source` of its kind, `timeout` as stated text, `retry` as `{ attempts, cap }`, `version`                |
+|  [01]   | Open                         | `source` of its kind, `timeout` as stated text, `retry` as `{ attempts, cap }`, `partition`, `version`   |
 |  [02]   | Poll                         | `{ "slots": <u16> }`, zero still receiving cancellation and shutdown                                     |
 |  [03]   | Work, Cancel, Shutdown       | Envelope and its `Lease`, a cancel naming its `Lease` and reason (`Lost` among them), or the last answer |
 |  [04]   | Complete                     | Id, delivery, and completed, retry after a delay, failed, or diverged                                    |
-|  [05]   | Send                         | Payload, dedup key, delay, and headers its language's layer fills                                        |
+|  [05]   | Send                         | Payload, dedup key, delay, partition, priority, and headers its language's layer fills                   |
 |  [06]   | Stop                         | `{ "grace": <text> }`, asking for shutdown                                                               |
 |  [07]   | Step, Sleep, Wait, Emit, Key | Calls of a running handler, each answered                                                                |
+|  [08]   | Patched, Spawn, Join         | Calls of a running handler over its journal and child runs, each answered                                |
 
 Message types:
 - Messages derive `serde` with `Box<RawValue>` payloads and `MapPreventDuplicates` headers
@@ -744,7 +747,7 @@ zirbana
 │   ├── reconciliation
 │   │   ├── plan             # resolution, placement, connection values, engine folder layout, ResourceKind, Address, operations, causes, values, basis; pure
 │   │   ├── state            # manifest, journal, checkpoints, locks, records, sealing, file and bucket forms
-│   │   ├── shares           # share procedures inside PostgreSQL, Valkey, SeaweedFS, ClickHouse, Traefik, the work schema's install
+│   │   ├── shares           # share procedures inside PostgreSQL, Valkey, SeaweedFS, ClickHouse, Traefik, the work schema's install, the instance manager
 │   │   └── deployment       # observation, plan assembly, walk, journal writes, recovery, bootstrap, app file writes, housekeeping
 │   ├── containers
 │   │   ├── docker           # endpoints (socket, Lima guest, dial-stdio), Docker's install, objects, files in containers, labels and hash, gate, port draws
@@ -798,7 +801,7 @@ Rust members sit at `crates/<category>/<crate>`, each concept whole in one crate
 |  [04]   | `cli`              | Package `zirbana-cli`, binary `zirbana`, MCP tools                         |
 |  [05]   | `plan`             | Resolution, placement, connection values, operations, causes, basis        |
 |  [06]   | `state`            | Manifest, journal, checkpoints, locks, records, file and bucket form       |
-|  [07]   | `shares`           | Share procedures inside running parts, the work schema's install           |
+|  [07]   | `shares`           | Share procedures inside running parts, work schema install, failover       |
 |  [08]   | `deployment`       | Observation, plan assembly, walk, recovery, bootstrap, app file writes     |
 |  [09]   | `docker`           | Endpoints, Docker's install, objects, files in containers, labels, gate    |
 |  [10]   | `image`            | Snapshot, closures, LLB, BuildKit solve, registry, cluster image archives  |
@@ -835,7 +838,7 @@ Members and vendors inside `document`:
 - Categories are values of `Category`, `queue` and `stream` among them, and no module stands for one
 - Each base (`node`, `python`, `dotnet`, `rust`, `files`) owns its option types in `bases`, and `image` holds each base's build recipe
 - SeaweedFS's module states `REGION`, the region each SeaweedFS call is signed in and an app's variable holds
-- Each member's pin is a typed constant of its module, read at compile time, and the PostgreSQL image's Dockerfile sits beside its module
+- Each member's pin is a typed constant of its module, read at compile time, and each member image's Dockerfile sits beside its module
 - Vendor option types sit in one module of `vendors` per vendor, each with a Rust name like `cloudflare::Zone` and a schema name like `CloudflareZone`
 - Schema names join vendor and type through `#[schemars(rename)]`, since schemars numbers a repeated name and `module_name_repetitions` refuses `cloudflare::CloudflareZone`
 
@@ -900,6 +903,7 @@ flowchart BT
     cli --> document
     cli --> plan
     cli --> supervisor
+    cli --> shares
     cli --> deployment
     cli --> codegen
     cli --> relay
@@ -921,7 +925,7 @@ Edges:
 - `relay` and `gateway` read `document`, `worker`, and the `clients` packages, `cli` alone reads them, and `deployment` renders their daemons with no edge to either
 - `deployment` reads `document`, `plan`, `state`, `codegen`, `ssh`, and every system crate
 - `session` reads `deployment`, `document`, `plan`, and `docker` for run-label reaping, and `cli` reads `session`, `deployment`, `codegen`, `document`, `plan`, `relay`, and `gateway`, and stays a thin entry
-- `cli` reads `supervisor` for `zirbana probe`, a daemon's readiness check
+- `cli` reads `supervisor` for `zirbana probe`, a daemon's readiness check, and `shares` for `zirbana instance-manager`
 - `worker` reads no engine crate, and `worker-c` and the binding crates read `worker`
 - `xtask` reads `document`, `codegen`, and `worker` with its `schemars` feature, and no crate names `xtask`
 - `xtask` decodes `matrix.toml` and the pins itself, and `cargo xtask bump` runs `vendors`' binary `bump`, so `xtask` names no generated client

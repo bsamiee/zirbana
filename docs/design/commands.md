@@ -6,34 +6,37 @@ Commands of the engine, what `plan` prints, how `apply` limits its operations, t
 
 Commands of the engine, each a command a person types, and each act among them a call of the declaring package and a tool of the MCP server:
 
-| [INDEX] | [COMMAND]                                              | [DOES]                                                                      |
-| :-----: | :----------------------------------------------------- | :-------------------------------------------------------------------------- |
-|  [01]   | `zirbana plan [environment]`                           | Prints what an apply of that environment would change, and changes nothing  |
-|  [02]   | `zirbana apply [environment]`                          | Prints its plan, then makes that environment match the definition           |
-|  [03]   | `zirbana up`                                           | Starts the parts this directory's apps need, for a working session          |
-|  [04]   | `zirbana exec <app> -- <command>`                      | Runs one command on this computer with that app's values and settings set   |
-|  [05]   | `zirbana emit`                                         | Prints the document the definition produces                                 |
-|  [06]   | `zirbana generate`                                     | Writes the workflow file and its `actions.lock`                             |
-|  [07]   | `zirbana connect <name>`                               | Opens a shell on a machine, a client on a part, or the dashboards           |
-|  [08]   | `zirbana logs <name>`                                  | Reads logs of a machine, part, app, or daemon                               |
-|  [09]   | `zirbana sandbox <part or image>`                      | Makes a container outside every environment                                 |
-|  [10]   | `zirbana unlock <unit>`                                | Takes a lapsed lock over by the takeover rule, printing the holder replaced |
-|  [11]   | `zirbana delete <instance>`                            | Deletes a retired instance, after its target's first tried restore          |
-|  [12]   | `zirbana rollback <environment> [--to <release>]`      | Applies a kept release of that environment                                  |
-|  [13]   | `zirbana restore <environment> <instance> --to <time>` | Restores an instance, or one database as `<app>.<key>`, to a time           |
-|  [14]   | `zirbana adopt <environment> <kind>:<name>`            | Takes in an object another backend's mark holds, by an `Import`             |
-|  [15]   | `zirbana rotate <environment> [<name>]`                | Rotates generated credentials by successor, release, and retirement         |
-|  [16]   | `zirbana mcp`                                          | Serves every act as a tool of a stateless MCP server over stdio             |
-|  [17]   | `zirbana ci <job>`                                     | Runs a job of the generated workflow                                        |
-|  [18]   | `zirbana session serve`, `zirbana session attach`      | Runs the session process, and holds a test process's place on it            |
-|  [19]   | `zirbana housekeeping [--system]`                      | Runs housekeeping of this computer once                                     |
-|  [20]   | `zirbana relay`, `zirbana gateway`                     | Runs the relay or the gateway as its daemon or workload, never by a person  |
+| [INDEX] | [COMMAND]                                              | [DOES]                                                                          |
+| :-----: | :----------------------------------------------------- | :------------------------------------------------------------------------------ |
+|  [01]   | `zirbana plan [environment]`                           | Prints what an apply of that environment would change, and changes nothing      |
+|  [02]   | `zirbana apply [environment]`                          | Prints its plan, then makes that environment match the definition               |
+|  [03]   | `zirbana up`                                           | Starts the parts this directory's apps need, for a working session              |
+|  [04]   | `zirbana exec <app> -- <command>`                      | Runs one command here with an app's values, or a process's as `<app>.<process>` |
+|  [05]   | `zirbana emit`                                         | Prints the document the definition produces                                     |
+|  [06]   | `zirbana generate`                                     | Writes the workflow file and its `actions.lock`                                 |
+|  [07]   | `zirbana connect <name>`                               | Opens a shell on a machine, a client on a part, or the dashboards               |
+|  [08]   | `zirbana logs <name>`                                  | Reads logs of a machine, part, app, or daemon                                   |
+|  [09]   | `zirbana sandbox <part or image>`                      | Makes a container outside every environment                                     |
+|  [10]   | `zirbana unlock <unit>`                                | Takes a lapsed lock over by the takeover rule, printing the holder replaced     |
+|  [11]   | `zirbana delete <instance>`                            | Deletes a retired instance, after its target's first tried restore              |
+|  [12]   | `zirbana rollback <environment> [--to <release>]`      | Applies a kept release of that environment                                      |
+|  [13]   | `zirbana restore <environment> [instance] --to <time>` | Restores an instance, one database as `<app>.<key>`, or all, to a time          |
+|  [14]   | `zirbana adopt <environment> <kind>:<name>`            | Takes in an object another backend's mark holds, by an `Import`                 |
+|  [15]   | `zirbana rotate <environment> [<name>]`                | Rotates generated credentials by successor, release, and retirement             |
+|  [16]   | `zirbana mcp`                                          | Serves every act as a tool of a stateless MCP server over stdio                 |
+|  [17]   | `zirbana ci <job>`                                     | Runs a job of the generated workflow                                            |
+|  [18]   | `zirbana session serve`, `zirbana session attach`      | Runs the session process, and holds a test process's place on it                |
+|  [19]   | `zirbana housekeeping [--system]`                      | Runs housekeeping of this computer once                                         |
+|  [20]   | `zirbana relay`, `zirbana gateway`                     | Runs the relay or the gateway as its daemon or workload, never by a person      |
+|  [21]   | `zirbana instance-manager`                             | Runs a PostgreSQL instance's manager beside it, never by a person               |
+|  [22]   | `zirbana supervise`, `zirbana probe`                   | Runs a daemon's program under launchd, or a daemon's readiness check            |
 
-- Acts are `plan` to `rotate` (rows [01] to [15]), and `mcp`, `ci`, `session`, `housekeeping`, `relay`, and `gateway` are entry points their owners start
+- Acts are `plan` to `rotate` (rows [01] to [15]), and rows [16] to [22] are entry points their owners start
 - `<instance>` is one argument word wherever a command names an instance, `delete` and `restore` alike
 - Acts resolve a name to its kind, environment, and logical identity, and an unqualified name more than one thing holds is refused, listing each `<kind>:<name>`
 - `delete` names a retired instance by name, adding the machine or vendor it retired from where one name holds more than one retirement, as `plan` prints
-- `plan`, `apply`, `up`, `exec`, `emit`, `generate`, `logs`, `connect`, `unlock`, `delete`, `rollback`, `restore`, `adopt`, `mcp`, and `ci` start from the definition, and no copy is kept between commands
+- `plan`, `apply`, `up`, `exec`, `emit`, `generate`, `logs`, `connect`, `unlock`, `delete`, `rollback`, `restore`, `adopt`, `rotate`, and `ci` start from the definition, and no copy is kept between commands
+- `mcp` starts from the definition at each tool call of an act, never at its own start
 - `sandbox`, a bare fixture, and housekeeping need no definition
 - Each command that starts from the definition writes the file each app reads, which Git ignores
 
@@ -81,8 +84,16 @@ Plans of a named environment also print:
 - Pulumi and Compose spell that limit `--parallel`, and 0 is refused as usage
 - Operations left `Unresolved` with no recovery evidence block their dependents and every operation over their mutation scope
 - Independent branches finish, and the run then exits naming each such address, its request, and each evidence read
-- `adopt` plans an `Import` of the address and prints it, then applies it, writing this backend's mark where the other's stood
-- Backends that held the mark meet this one's at their next plan and refuse the object by name
+
+`adopt` moves an object from the backend whose mark holds it, as Terraform's `removed` block in the source and `import` block in the target do:
+- It opens the source backend's state by the operator's age identity and takes an exclusive claim on the unit owning the object
+- It recovers each outstanding `Request` of that unit over the object, so no interrupted or concurrent apply of the source still acts on it
+- It plans a `Forget` of the address in the source unit, then an `Import` of its physical identity here, and prints both before it applies them
+- Creation-only outputs the source unit sealed for the object are sealed again into this unit's credentials by the `Import`
+- Kinds whose mark changes in place (a tag, a label, a record comment) take this backend's mark by an `Update` under the vendor's precondition after the `Import`
+- Docker labels are fixed at create, so an adopted container takes this backend's labels at its next replacement, and an adopted volume keeps its own
+- Marks naming a backend whose `Forget` this unit's `Import` recorded read as this backend's own, so a fixed label refuses nothing
+- Sources whose state the operator's identity cannot open are refused by name, and a source holding no unit that claims the object is skipped to the `Import`
 
 ## [04]-[MCP]
 
@@ -93,23 +104,31 @@ Plans of a named environment also print:
 - Each request carries its protocol version and client capabilities in `_meta`, and the server answers each alone, as every request of the revision is
 - Each tool call runs the definition again, as every act does, so calls share nothing but stored state and the engine folder
 - Versions the server does not serve are answered `UnsupportedProtocolVersionError` listing `2026-07-28`, and an `initialize` the same way
-- Stdin reaching its end ends the server once its calls in progress end
+- Stdin reaching its end ends the server: `rmcp` waits 5 seconds for calls in progress, then cancels each
+- Operations a cancel cuts stay `Pending`, which the next run recovers
 
-`server/discover`, which every server of the revision answers, names the server `zirbana` at the engine's version and its one capability, `tools`.
+`server/discover`, which every server of the revision answers, names the server `zirbana` at the engine's version and its one capability, `tools`, and no `logging`, which the revision deprecates in favor of stderr.
 
 Tools:
-- Each act of rows [01] to [15] but `connect` is one tool named for its command, `plan` to `rotate`
+- Each act of rows [01] to [15] is one tool named for its command, `plan` to `rotate`
 - Each tool's `inputSchema` and `outputSchema` are generated from the act's argument and result types in `document`, the one description every generator reads
 - Tool results hold the act's JSON output as `structuredContent` and its text output as one text block, the same bytes `--json` and the text form print
+- MCP tool calls are requests a client times out, so no tool holds its call open past its act's own work
 - Each tool takes its command's arguments and options as named fields, so `apply` prints its plan into its result and walks it as the command does
-- `exec` answers its command's status and output once the command ends, and `up` holds its parts while its call runs, ending them when the call is cancelled
-- `logs` answers the records of its window, and with `follow` keeps its call open, sending each new record as `notifications/message` until cancelled
+- `exec` answers its command's status and output once the command ends
+- `up` answers once its parts are ready, with their loopback ports and the app files written, and the server holds those parts until its stdin ends
+- `logs` answers the records of its window and the time of its last, and a call whose window starts there answers each record after it
+- Agents so follow a log by successive calls
 - `sandbox` answers the container's name and lifetime, and its later acts take that name
-- `connect` holds a terminal a person types into, so no tool serves it, and an agent runs a command on a target through `exec`
-- `notifications/progress` reports each operation's outcome while `apply`, `rollback`, `restore`, `adopt`, and `rotate` run, and `notifications/cancelled` stops one before its next operation
+- `connect` holds no terminal as a tool: its `input` text is the standard input of the shell or client the command opens
+- Its call answers that program's output and status, as `zirbana connect <name> < <file>` does
+- `connect telemetry` answers the dashboards' URL, held by the server until its stdin ends
+- `notifications/progress` reports each operation's outcome while `apply`, `rollback`, `restore`, `adopt`, and `rotate` run, under the `progressToken` its request holds, and a request holding none takes no progress
+- `notifications/cancelled` stops an act before its next operation
 
 Errors:
-- Refusals and failed acts answer a tool result with `isError: true`, the `sysexits` name and code of the command, and its error chain
+- Refusals and failed acts answer `isError: true` and one text block of the command's `sysexits` name and code and its error chain
+- Their results hold no `structuredContent`, since `outputSchema` states the act's result alone
 - Malformed requests and unknown tools answer a JSON-RPC error, as the revision states for a protocol fault
 - Acts meeting another run's live lock answer `TEMPFAIL`, and the agent's next call plans again
 
@@ -120,7 +139,8 @@ Peers:
 ## [05]-[LOGGING]
 
 - Each command logs to standard error: warnings by default, information under `-v`, debugging under `-vv`, and nothing under `-q`
-- `-v` and `-q` are global and exclusive, as `clap-verbosity-flag` gives them, and its level is the default directive of `EnvFilter`
+- `-v` and `-q` are global and exclusive, as `clap-verbosity-flag` parses them, and its level is the default directive of `EnvFilter`
+- `clap-verbosity-flag` reads `-q` as errors alone and `-qq` as none, and the engine takes both as none
 - `ZIRBANA_LOG` holds `tracing-subscriber` filter directives, which replace that level wherever the variable holds one
 - Empty `ZIRBANA_LOG` keeps the level, and a value that holds no filter is refused as usage
 - `ZIRBANA_LOG` takes the product's `ZIRBANA_` prefix, so a consumer's `RUST_LOG` reaches no engine
@@ -130,20 +150,19 @@ Peers:
 
 Commands that succeed exit 0, as do `--help` and `--version`. A failed command exits with the `sysexits` code of its cause:
 
-| [INDEX] | [CODE] | [NAME]        | [CAUSE]                                                                                         |
-| :-----: | :----- | :------------ | :---------------------------------------------------------------------------------------------- |
-|  [01]   | 64     | `USAGE`       | Argument the parser refuses, a name the definition lacks or more than one thing holds, a filter |
-|  [02]   | 65     | `DATAERR`     | Document refused, a failed build, an unread share or record, an undecoded credential            |
-|  [03]   | 66     | `NOINPUT`     | No definition in this directory                                                                 |
-|  [04]   | 69     | `UNAVAILABLE` | Docker, a machine, a vendor, or the secret store not answering, or an endpoint not reached      |
-|  [05]   | 70     | `SOFTWARE`    | Fault of the engine itself                                                                      |
-|  [06]   | 71     | `OSERR`       | This computer's facts unread                                                                    |
-|  [07]   | 73     | `CANTCREAT`   | Object another backend's mark holds under a wanted name                                         |
-|  [08]   | 74     | `IOERR`       | File or socket that cannot be read or written, a folder in the definition's place               |
-|  [09]   | 75     | `TEMPFAIL`    | Live lock of another run, an `Unresolved` operation, an image moved under its pin, a held port  |
-|  [10]   | 76     | `PROTOCOL`    | Answer the engine cannot read                                                                   |
-|  [11]   | 77     | `NOPERM`      | Key, token, or host key refused                                                                 |
-|  [12]   | 78     | `CONFIG`      | More than one definition file, a failed definition, an untunnelled Docker                       |
-|  [13]   | 78     | `CONFIG`      | Wanted secret or store config missing, an unset bootstrap credential (`DOPPLER_TOKEN`)          |
+| [INDEX] | [CODE] | [NAME]        | [CAUSE]                                                                                                   |
+| :-----: | :----- | :------------ | :-------------------------------------------------------------------------------------------------------- |
+|  [01]   | 64     | `USAGE`       | Argument the parser refuses, a name the definition lacks or more than one thing holds, a filter           |
+|  [02]   | 65     | `DATAERR`     | Document refused, a failed build, an unread share or record, an undecoded credential                      |
+|  [03]   | 66     | `NOINPUT`     | No definition in this directory                                                                           |
+|  [04]   | 69     | `UNAVAILABLE` | Docker, a machine, a vendor, or the secret store not answering, or an endpoint not reached                |
+|  [05]   | 70     | `SOFTWARE`    | Fault of the engine itself                                                                                |
+|  [06]   | 71     | `OSERR`       | This computer's facts unread                                                                              |
+|  [07]   | 73     | `CANTCREAT`   | Object another backend's mark holds under a wanted name                                                   |
+|  [08]   | 74     | `IOERR`       | File or socket that cannot be read or written, a folder in the definition's place                         |
+|  [09]   | 75     | `TEMPFAIL`    | Live lock of another run, an `Unresolved` operation, an image moved under its pin, a held port            |
+|  [10]   | 76     | `PROTOCOL`    | Answer the engine cannot read                                                                             |
+|  [11]   | 77     | `NOPERM`      | Key, token, or host key refused                                                                           |
+|  [12]   | 78     | `CONFIG`      | Definitions past one or failed, untunnelled Docker, missing secret or store config, unset `DOPPLER_TOKEN` |
 
 - `Unresolved` operations exit 75, since the next run plans its `Read` again and resolves it once its system answers

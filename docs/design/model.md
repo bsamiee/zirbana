@@ -357,7 +357,7 @@ Entries of one operation:
 Generations:
 - Each apply checkpoints every unit it mutated once its walk over that unit ends, with or without failures
 - Checkpoints write the snapshot of every last-applied record, then a manifest raising the serial, which opens the next generation
-- That manifest carries each `Request` with no `Applied` or `Failed` outcome into the new chain, a recorded `Unresolved` among them
+- That manifest carries each `Request` with no `Applied` or `Failed` outcome into the new chain, with its `Receipt` and a recorded `Unresolved`
 - Entries below that serial are pruned after, and recovery reads the chain of the manifest's serial alone
 
 Recovery of each `Request` with no `Applied` or `Failed` outcome, a recorded `Unresolved` among them:
@@ -370,7 +370,7 @@ Replacement of a resource whose creation-only output was lost runs only through 
 ## [12]-[LOCKS_AND_OWNERSHIP]
 
 Locks guard every unit an apply reads or mutates:
-- Locks are holder claims with a lease in each unit's manifest: exclusive per mutated unit, shared per unit a plan only reads, held through the apply
+- Locks are holder claims with a lease, held through the apply: exclusive in a mutated unit's manifest, shared in an object of its own per unit read
 - Exclusive claims wait on shared ones, so an environment apply waits on the app applies reading it, which run beside each other
 - `account` takes an exclusive claim only when it changes
 - Holders renew their lease, and a holder that cannot renew starts no further operation

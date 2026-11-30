@@ -31,7 +31,7 @@ Messages a send link takes and events a queue holds, each plain JSON its categor
 |  [01]   | Mail     | `to`, `subject`, `text`, `html`, `headers`, `attachments`  | `received`, `delivered`, `bounced`, `complained`, `failed` |
 |  [02]   | Webhooks | `{ to, type, data }`, `to` the customer's tenant           | `failing`, `exhausted`, `disabled`, `recovered`            |
 |  [03]   | Push     | `{ to, title, body, data, badge }`, `to` a typed recipient | `gone`                                                     |
-|  [04]   | SMS      | `{ to, text }`, `to` a number in E.164                     | `delivered`, `failed`, `received`                          |
+|  [04]   | SMS      | `{ to, text }`, `to` a number in E.164                     | `delivered`, `unconfirmed`, `failed`, `received`           |
 
 - Mail events name the send's id and key, received mail holds sender, recipient, subject, text, HTML, headers, and attachments
 - Webhook events name `to`, the endpoint, and the send's id, and push's `gone` names its recipient
@@ -40,22 +40,27 @@ Messages a send link takes and events a queue holds, each plain JSON its categor
 ## [02]-[VENDOR_EVENTS]
 
 Vendor events are `<vendor>.events([...], { connect })`, by each vendor's own types:
-- Engine makes one destination per vendor account and mode at `hooks.<zone>/<vendor>`, owned by the environment holding that credential
+- Engine makes one destination per vendor account and mode at the relay's `hooks` host, `/<vendor>`, owned by the environment holding that credential
 - Stripe's destination is a thin event destination, `events_from: ['@self', '@accounts']` under `connect`, its signing secret sealed by its `Create`
+- Stripe's event names are the thin types its spec lists (`v1.invoice.paid`), so one thin destination serves every list
+- Names with no thin type are refused at check
 - Its record hands the vendor's credential as `API_KEY`, since Stripe makes no scoped key by API
-- App's own SDK reads each thin event's object at its pinned version
+- App's own SDK reads each thin event's `related_object` at its pinned version
 - Environments on an account and mode another environment owns are refused at planning, naming the owner
-- Each environment but production, and each person's `local`, holds a Stripe sandbox, which a person makes in the Dashboard, since the API makes none
+- Each environment but production holds a Stripe sandbox, which a person makes in the Dashboard, since the API makes one only for a Stripe App
+- Accounts hold at most 5 Dashboard sandboxes, so an environment past them is refused at planning, naming that cap
 - Changed event lists update the destination in place, and a changed account makes another
 
-Under `local`, each person's events reach the session's relay with no public host of its own:
+Under `local`, each person's events reach the session's relay, and no environment's destination or relay serves them:
 - Vendors publishing a forwarder have it run by the session as a development part, each vendor module naming it (`stripe listen`)
-- GitHub's `cli/gh-webhook` extension serves one person per repository at a time, so GitHub's events reach `local` through the tailnet path below
-- `stripe listen` runs under the person's sandbox key, forwarding to the session's relay, which verifies by the secret `stripe listen --print-secret` answers
-- Vendors publishing none send to the relay of the backend's first environment with machines, at `hooks.<zone>/<vendor>/local-<person>`
-- That relay verifies each event as its own, then delivers it over the tailnet to the session's relay at this computer's tailnet address
-- `<person>` is this computer's tailnet node, so each person's destination is its own, made at that person's first `up` and removed by `zirbana delete`
-- Backends with no environment holding machines take no such vendor's events under `local`, which `up` prints per request
+- Each person's `local` takes a Stripe sandbox of its own, made by `stripe sandboxes create --non-interactive --from-git`, which needs no login, lasts 7 days, and is made again past its end
+- `stripe listen --events <types> --forward-to <relay>` runs under that sandbox's key with `--events-from @self`, or `all` under `connect`, since forwarding with no event list exits
+- Session's relay verifies each forwarded event by the secret `stripe listen --print-secret` answers
+- GitHub's `cli/gh-webhook` extension serves one person per repository at a time, so GitHub's events take the funnel path below
+- Vendors publishing none send to this computer through Tailscale Funnel, at `https://<node>.<tailnet>.ts.net/<vendor>`, which the backend's tailnet policy fragment grants each person's node
+- Session makes each such vendor's destination at its start and deletes it at its end, each a resource of `local`'s state
+- Sessions killed mid-way leave one, which the next start deletes
+- Backends stating no `network` take no such vendor's events under `local`, which `check` names per request
 
 ## [03]-[OUTBOUND_WEBHOOKS]
 
@@ -121,7 +126,7 @@ Received mail belongs to one app:
 - Larger attachments go into a bucket of the relay's own at the backend's object storage form, copied at receipt, since Resend's links last an hour
 - Each event holds the attachment's size and a link at the relay's private listener, its path signed by the relay's key with no expiry
 - Relay answers each such link from the bucket while the object stays, so a link outlives no object and expires before none
-- Objects stay while their event's job is held in its queue, which the relay's role reads, and leave with it
+- Objects expire by the bucket's lifecycle rule at the owner's `events` queue `retention`, past which no job holds their link, so the relay reads no app's queue
 
 ## [06]-[PUSH]
 
@@ -151,28 +156,43 @@ Received mail belongs to one app:
 - Copies of an `each` environment capture unless that environment's own `forms` names a delivering form, as mail's do
 - Telnyx serves SMS since its send alone takes an idempotency key, where Twilio, AWS End User Messaging, Vonage, and Plivo take none
 - Its record holds the send link and `FROM`, the environment's number in E.164
+- Under capture `FROM` is `+1202555` and one of `0100` to `0199`, the line numbers NANPA keeps for fiction, one per environment, and each captured text enters `delivered` once logged
+- Capturing environments hold no number, so they receive no text, as a capturing mail form receives no mail
 
 Sender of an environment, each a resource of its unit:
-- Engine buys one number per environment by `CreateNumberOrder`, its `customer_reference` the environment's address, and `plan` prints its monthly price
-- Orders are paid at create and hold no delete, so a lost answer is found by `customer_reference` and adopted, never ordered twice
-- Each environment takes one messaging profile, named for it, whose `webhook_url` is the relay's `hooks.<zone>/telnyx`
-- US numbers send off Telnyx's network only under a 10DLC campaign or a verified toll-free number, which `telnyx.sms({ registration })` states
-- `registration` holds the brand and campaign fields `CreateBrandPost` and `PostCampaign` take, typed from Telnyx's spec, or a toll-free verification's
-- Reviews take 5 business days to 2 weeks, so the plan prints a registration's state and sends wait in their queue until it passes
-- People make Telnyx's API key, since Telnyx makes none by API, pasted into the secret store as `TELNYX_API_KEY`
+- Engine reads available numbers by `ListAvailablePhoneNumbers`, since Telnyx orders only a number a search answered, and journals the one it takes before its order
+- It orders that number by `CreateNumberOrder` with the environment's messaging profile, and a requirement group where its country requires one
+- `plan` prints each number's monthly price
+- Orders are paid at create and take no idempotency key, and `customer_reference` holds the environment's address as a filter, never a unique identity
+- Lost answers are read by `RetrievePhoneNumber` of the journaled number and `ListNumberOrders` filtered by `customer_reference`
+- Numbers the account holds are adopted, a found order waits, and neither stays unresolved, never ordered twice
+- Orders finish at `success`, read by `RetrieveNumberOrder`, and a `failure` or a passed requirement deadline orders again with another number
+- Each environment takes one messaging profile, named for it, whose `webhook_url` is the relay's `hooks` host at `/telnyx`
+- US numbers send off Telnyx's network under a 10DLC campaign, or a toll-free number its verification passed, which `telnyx.sms({ registration })` states
+- `registration` holds the brand and campaign fields `CreateBrandPost` and `PostCampaign` take, typed from Telnyx's spec, or a toll-free verification's for `SubmitVerificationRequest`
+- `CreatePhoneNumberCampaign` assigns the number to its campaign once the campaign passes
+- Reviews take days to 2 weeks, so the plan prints a registration's state and sends wait in their queue until it passes
+- Removed requests release their number by `DeletePhoneNumber` and their profile by `DeleteMessagingProfile`
+- Telnyx's API makes a key inside its sign-up of a new account alone, so a person makes an existing account's key and pastes it as `TELNYX_API_KEY`
+- Its webhook public key is read in Mission Control alone, so a person pastes it beside the key as `TELNYX_PUBLIC_KEY`
 
 Sends and outcomes:
-- Relay leases each text and calls `SendMessage` with its send's id as `Idempotency-Key`, which Telnyx keeps 24 hours per organization, method, and path
-- Lost answers are asked again under that key inside its 24 hours, then read by `GetMessage` within the 10 days Telnyx keeps a message
-- Sends with no answer past both stay unresolved, counted with an alert, and never sent a second time
-- Each message's `webhook_url` holds its send's id in its query, so each status event names its send
-- Status events are Ed25519 over `timestamp|body`, verified as every inbound event, and `delivered` and `delivery_failed`, as `failed`, enter the app's `events`
+- Relay leases each text and calls `SendMessage` with its send's id as `Idempotency-Key`, kept 24 hours per organization, method, and path
+- Telnyx replays successful answers alone under a key
+- Lost answers are asked again under that key inside its 24 hours, and a 409 of a repeat still in progress is asked again after a backoff
+- Each answer's Telnyx message id is kept beside its send's id, and each message's `webhook_url` holds its send's id in its query
+- Status events reaching the profile's own URL, which Telnyx tries after a message's, map to their send by that message id
+- Sends with no answer past 24 hours and no status event naming them stay unresolved, counted with an alert, and never sent a second time
+- Status events are Ed25519 over `timestamp|body`, verified as every inbound event, and `message.finalized` names each recipient's outcome
+- `delivered` enters the app's `events` as `delivered`, `delivery_unconfirmed` as `unconfirmed`, since its carrier sent no receipt, and `delivery_failed`, `sending_failed`, and `expired` as `failed`
 - Texts to the number enter the `received` events of the one app of its environment whose `sms()` lists `received`, and more than one such app is refused at check
-- Telnyx answers 429 past a number's throughput, which holds that number's sends until its `retry-after`
+- Telnyx queues texts past a number's or an account's throughput for up to 4 hours, and refuses one past a full queue with error 40318
+- Error 40318 holds its number's sends with backoff
+- Its REST limit answers 429 apart, which holds every send of the account until its `retry-after`
 
 Tests:
-- Telnyx holds no test destination, so `sms`'s case sends between a pair of numbers its plan buys, billed per message
-- Vendor plans count as full plans, so that billed case is the accepted test of the category
+- `sms`'s case runs against Telnyx's API sandbox, which answers the same paths, bills and delivers nothing, and simulates inbound texts and failures
+- One billed send between a pair of numbers its plan buys proves a carrier's delivery, since vendor plans count as full plans
 
 ## [08]-[NOTIFICATIONS]
 
@@ -186,6 +206,7 @@ Tests:
 
 Each credential is pasted, made, or generated, and follows its issuer's lifecycle:
 - People paste a vendor's root key, a social login's client, Apple's, Anthropic's, or Telnyx's key, or a Firebase service account into the store once
+- Telnyx's webhook public key is pasted beside its key, since Mission Control alone shows it
 - Engine makes a scoped key, a destination's secret, a machine user's secret, or a mail provider's signing key through a root key or member API
 - Engine generates passwords, Zitadel's master key, each endpoint secret of the relay, and each VAPID pair
 - Made and generated credentials rotate by a second one, every reader rolled, the first retired after the release, where their issuer rotates them
@@ -196,11 +217,10 @@ Vendors return these secrets in a create's answer alone, so each `Create` seals 
 | [INDEX] | [SECRET]                   | [RETURNED]                                | [LOST_ANSWER]                                                   |
 | :-----: | :------------------------- | :---------------------------------------- | :-------------------------------------------------------------- |
 |  [01]   | Stripe signing secret      | Destination create with its `include`     | Replay under its journaled key within 30 days, else replacement |
-|  [02]   | Doppler service token      | `service_tokens-create`                   | Replacement: the token found by name deleted, a new one made    |
-|  [03]   | Resend API key             | `api-keys/create`                         | Replacement: the key found by name deleted, a new one made      |
-|  [04]   | GitHub App key             | Manifest conversion, its `code` used once | App found by slug, a new key generated by a person              |
-|  [05]   | OpenAI service account key | Project service account create            | Replacement: the account found by name deleted, a new one made  |
-|  [06]   | OpenRouter key             | `createKeys` under a management key       | Replacement: the key found by name deleted, a new one made      |
+|  [02]   | Resend API key             | `api-keys/create`                         | Replacement: the key found by name deleted, a new one made      |
+|  [03]   | GitHub App key             | Manifest conversion, its `code` used once | App found by slug, a new key generated by a person              |
+|  [04]   | OpenAI service account key | Project service account create            | Replacement: the account found by name deleted, a new one made  |
+|  [05]   | OpenRouter key             | `createKeys` under a management key       | Replacement: the key found by name deleted, a new one made      |
 
 - Replacement of a resource whose creation-only output was lost runs only through a plan a person approves
 - Runs losing such an answer stop `Unresolved`, naming the address and its evidence
@@ -212,9 +232,8 @@ Vendors publishing no spec and no SDK take a typed decode at the boundary, each 
 | [INDEX] | [VENDOR]             | [PATH]                                                                                                        |
 | :-----: | :------------------- | :------------------------------------------------------------------------------------------------------------ |
 |  [01]   | APNs                 | HTTP/2 `POST /3/device/<token>` through `reqwest`, an ES256 provider token from `jsonwebtoken` per key        |
-|  [02]   | Anthropic's key API  | Key made by a person, read from the store, its name and status set by `POST /v1/organizations/api_keys/{id}`  |
-|  [03]   | GHCR's classic token | Token with `read:packages` issued by a person, read from the store, as GHCR takes no other outside a workflow |
+|  [02]   | GHCR's classic token | Token with `read:packages` issued by a person, read from the store, as GHCR takes no other outside a workflow |
 
 - APNs provider tokens are refreshed between 20 and 60 minutes, as Apple refuses one older than an hour and throttles faster renewal
-- Anthropic's Admin API lists, reads, and updates keys and creates none, so its key is pasted, then archived by status when its request leaves
+- Anthropic's key is pasted and used as is, since its Admin API makes no key and serves an organization's admin key, never an individual account
 - GHCR's token has no create call, so a person issues a new one at its expiry and a plan naming a pull it signs refuses a missing one by its variable

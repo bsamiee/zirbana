@@ -24,25 +24,27 @@ Categories divide by who asks for them: an app requests a share of some, and an 
 |  [12]   | Stream                | App         | PostgreSQL                  | None     | Stream                          | Share of a server |
 |  [13]   | Identity              | App         | Zitadel                     | None     | Project and clients per app     | Server            |
 |  [14]   | Mail                  | App         | Mailpit, which captures     | Stalwart | Send queue and address          | Server or vendor  |
-|  [15]   | Feature flags         | App         | `flagd`                     | None     | Flags over OFREP                | Server            |
-|  [16]   | Authorization         | App         | OpenFGA                     | None     | Store per request               | Server            |
-|  [17]   | API gateway           | App         | Engine's gateway            | None     | Keys an app issues              | Server            |
-|  [18]   | Inference gateway     | App         | Engine's gateway            | None     | Key of its own per app          | Server            |
-|  [19]   | Device ingress        | App         | Eclipse Mosquitto           | None     | Backend client per request      | Server            |
-|  [20]   | Reverse proxy and TLS | Environment | Traefik                     | None     | Route per app                   | Server or vendor  |
-|  [21]   | Telemetry             | Environment | Victoria store per signal   | None     | Endpoint per machine            | Server or vendor  |
-|  [22]   | Backup                | Environment | Object storage              | None     | Path per instance               | Vendor or machine |
-|  [23]   | Secrets               | Backend     | Secret store                | None     | Named values                    | Bucket or vendor  |
-|  [24]   | DNS                   | Environment | Zone                        | None     | Records per route               | Vendor            |
-|  [25]   | Edge                  | Environment | Records per machine         | None     | Host per route                  | Records or vendor |
-|  [26]   | Models                | Environment | Model server vLLM           | SGLang   | Model per stated instance       | Server            |
+|  [15]   | SMS                   | App         | Relay's capture             | None     | Send queue and number           | Relay or vendor   |
+|  [16]   | Feature flags         | App         | `flagd`                     | None     | Flags over OFREP                | Server            |
+|  [17]   | Authorization         | App         | OpenFGA                     | None     | Store per request               | Server            |
+|  [18]   | API gateway           | App         | Engine's gateway            | None     | Keys an app issues              | Server            |
+|  [19]   | Inference gateway     | App         | Engine's gateway            | None     | Key of its own per app          | Server            |
+|  [20]   | Device ingress        | App         | Eclipse Mosquitto           | None     | Backend client per request      | Server            |
+|  [21]   | Over-the-air updates  | App         | Mender server               | None     | Update service of its app       | Server or vendor  |
+|  [22]   | Reverse proxy and TLS | Environment | Traefik                     | None     | Route per app                   | Server or vendor  |
+|  [23]   | Telemetry             | Environment | Victoria store per signal   | None     | Endpoint per machine            | Server or vendor  |
+|  [24]   | Backup                | Environment | Object storage              | None     | Path per instance               | Vendor or machine |
+|  [25]   | Secrets               | Backend     | Secret store                | None     | Named values                    | Bucket or vendor  |
+|  [26]   | DNS                   | Environment | Zone                        | None     | Records per route               | Vendor            |
+|  [27]   | Edge                  | Environment | Records per machine         | None     | Host per route                  | Records or vendor |
+|  [28]   | Models                | Environment | Model server vLLM           | SGLang   | Model per stated instance       | Server            |
 
 Requests naming each category:
 - Relational database is `postgres({...})`, search index and vector index are `pg_textsearch` and `vector` in its `extensions`
 - Analytical database is `clickhouse({...})`, and a time series is a table its `structure` states or a stream its `streams` moves
 - Object storage is `bucket(...)`, cache `cache()`, key-value store `kv()`, queue `queue(...)` and `receive(...)`, stream `stream(...)`
-- Identity is `identity(...)`, authorization `authorization(...)`, mail `mail(...)`, and feature flags `flags()`
-- API gateway is `keys(...)`, inference gateway `inference([...])`, model serving `instance(models, ...)`, and device ingress `mqtt()`
+- Identity is `identity(...)`, authorization `authorization(...)`, mail `mail(...)`, SMS `sms(...)`, and feature flags `flags()`
+- API gateway is `keys(...)`, inference gateway `inference([...])`, model serving `instance(models, ...)`, device ingress `mqtt()`, and over-the-air updates `updates(...)`
 - Embedded analytics takes a `postgres()` and a `bucket()` request of its app, whose values app code passes to DuckLake
 - Embedded database is `sqlite()`, a file on a volume of its own request that the app's own processes open
 
@@ -85,7 +87,7 @@ Categories, members, and forms each state their own part of one interface, and e
 |  [02]   | Category | List of properties | Outputs every member of it emits, each an environment variable of an app             |
 |  [03]   | Category | Spelling rule      | Character that stands for `.`, length limit, and refused endings of a share's name   |
 |  [04]   | Category | Reach              | Direct, or through its environment's reverse proxy                                   |
-|  [05]   | Member   | Options            | Fields a consumer can set, each marked by the forms that hold it                     |
+|  [05]   | Member   | Options            | Fields a consumer can set, every form holding each                                   |
 |  [06]   | Member   | Image pin          | One typed constant by digest in its member module, which `cargo xtask bump` rewrites |
 |  [07]   | Member   | Forms              | One per value that selects it: `machine`, `cluster`, or a vendor's form value        |
 |  [08]   | Form     | Resources          | Containers, volumes, files, cluster objects, or vendor resources one instance needs  |
@@ -112,8 +114,11 @@ Members enter a category by one rule, which keeps each default replaceable:
 - Its outputs are `HOST` and `PORT`, a process reference's, and its credentials are the app's `secret()` settings and the container's `env`
 - Its image and upgrades are its writer's, since no member module states its data's format
 - Its volume is a project folder of its machine's store filesystem, under a limit of its own as each stateful instance's
-- Daily backup freezes the container's cgroup, as `docker pause` and K3s's containerd do, takes a reflink copy of the folder, and thaws it
-- XFS clones a folder by reflink in seconds whatever its size, so the pause holds for the clone alone and the upload reads the clone
+- Daily backup freezes the container's cgroup, as `docker pause` and K3s's containerd do, clones each file into a staging folder, and thaws it
+- Reflink clones share each file's extents and copy no bytes, so the pause lasts a walk over files and extents, and the upload reads the clone
+- `plan` prints that pause's length, measured at the last backup
+- Staging folders are a project of their own, since XFS charges shared extents to each clone's project, doubling a clone's use beside its source
+- Each process stands frozen at one instant and each clone flushes its file's dirty pages first, so the copy holds every write made before the freeze
 - Restore puts a chosen copy into the folder while the container is stopped, and a move copies the folder behind a stop, as a one-holder volume moves
 - Every copy is crash-consistent, the state a power loss leaves, which a store that survives a crash recovers from
 
@@ -130,34 +135,38 @@ Versions of a member:
 - Resolution refuses a second form or a second member of one category or slot in one `forms` or `members`, naming that category or slot
 - Resolution refuses a form or member whose category neither the backend's vendors nor the catalog serve
 - Instances a machine would run whose member holds no machine form of their category are refused at planning, naming the member
-- Vendor forms serve one category under that category's interface in place of its member, so any vendor service speaking its protocol fits
+- Vendor forms serve one category under that category's interface in place of its member, and a vendor service fits where it holds that contract whole
 - Every form holds every option of its member, so a change of form refuses no option and a request reads alike under each
 - Options a form's vendor lacks are a gap of that form, closed in the engine or by a vendor holding them, never by a consumer's rewrite
 - Instances holding an option their hosted form's vendor lacks take their member's self-hosted form, which `plan` prints with that option
+- Hosted forms a `place` row's `on` names, and environments with no machine, leave no self-hosted form to take
+- Planning refuses such a request by name, naming the option and the form
 - Hosted forms hold their vendor's service alone, passing no raw vendor API field
 - Hosted forms ignore `scheduling`
 - Hosted forms take `major` of their instance and serve it where their vendor serves that major, refusing another naming the majors it serves
 
 Categories take a hosted form where a vendor's service holds their contract:
 
-| [INDEX] | [CATEGORY]          | [HOSTED_FORM]               | [CONTRACT]                                                               |
-| :-----: | :------------------ | :-------------------------- | :----------------------------------------------------------------------- |
-|  [01]   | Relational database | `neon.postgres()`           | Neon project per instance, databases and roles by its API, its pooler    |
-|  [02]   | Relational database | `google.postgres()`         | Cloud SQL instance, every extension of the search and vector categories  |
-|  [03]   | Search index        | Relational form's           | Its vendor holding `pg_textsearch`, Cloud SQL's, else self-hosted        |
-|  [04]   | Vector index        | Relational form's           | Its vendor holding `vector`, which Neon holds at 0.8.7 on 19             |
-|  [05]   | Analytical database | `clickhousecloud.service()` | Service per instance, databases and users by SQL                         |
-|  [06]   | Time series         | Analytical form's           | Tables of its service                                                    |
-|  [07]   | Cache               | `aiven.cache()`             | Aiven for Valkey, evicting by `allkeys-lru`, persisting nothing          |
-|  [08]   | Key-value store     | `azure.redis()`             | Azure Managed Redis per request, never evicting, append-only each second |
-|  [09]   | Queue, stream       | Relational form's           | Work schema as SQL in its databases                                      |
-|  [10]   | Object storage      | `cloudflare.r2()`           | R2 buckets with conditional writes, options through Cloudflare's API     |
-|  [11]   | Object storage      | `aws.s3()`                  | S3 buckets with conditional writes, options through Cloud Control        |
-|  [12]   | Object storage      | `google.storage()`          | Cloud Storage buckets behind the engine's S3 front                       |
-|  [13]   | Object storage      | `azure.blob()`              | Blob containers behind the engine's S3 front                             |
-|  [14]   | Backup bucket       | `backblaze.b2()` or R2      | B2 holds a `backup` bucket alone                                         |
-|  [15]   | Embedded members    | None                        | Library inside its app, its data on its app's volume or in its lake      |
-|  [16]   | Edge                | `cloudflare.tunnel()`       | Tunnel per environment, a connector beside each proxy, a CNAME per host  |
+| [INDEX] | [CATEGORY]           | [HOSTED_FORM]               | [CONTRACT]                                                               |
+| :-----: | :------------------- | :-------------------------- | :----------------------------------------------------------------------- |
+|  [01]   | Relational database  | `neon.postgres()`           | Neon project per instance, databases and roles by SQL, its pooler        |
+|  [02]   | Relational database  | `google.postgres()`         | Cloud SQL instance at the majors it serves, to 18, and both extensions   |
+|  [03]   | Search index         | Relational form's           | Its vendor holding `pg_textsearch`, Cloud SQL's, else self-hosted        |
+|  [04]   | Vector index         | Relational form's           | Its vendor holding `vector`, which Neon holds at 0.8.7 on 19             |
+|  [05]   | Analytical database  | `clickhousecloud.service()` | Service per instance, databases and users by SQL                         |
+|  [06]   | Time series          | Analytical form's           | Tables of its service                                                    |
+|  [07]   | Cache                | `aiven.cache()`             | Aiven for Valkey, evicting by `allkeys-lru`, persisting nothing          |
+|  [08]   | Key-value store      | `azure.redis()`             | Azure Managed Redis per request, never evicting, append-only each second |
+|  [09]   | Queue, stream        | Relational form's           | Work schema as SQL in its databases                                      |
+|  [10]   | Object storage       | `cloudflare.r2()`           | R2 buckets with conditional writes, options through Cloudflare's API     |
+|  [11]   | Object storage       | `aws.s3()`                  | S3 buckets with conditional writes, options through Cloud Control        |
+|  [12]   | Object storage       | `google.storage()`          | Cloud Storage buckets behind the engine's S3 front                       |
+|  [13]   | Object storage       | `azure.blob()`              | Blob containers behind the engine's S3 front                             |
+|  [14]   | SMS                  | `telnyx.sms()`              | Messaging profile per environment, each text sent by Telnyx's API        |
+|  [15]   | Over-the-air updates | `mender.hosted()`           | Hosted Mender tenant at the region the environment's `residency` allows  |
+|  [16]   | Backup               | Any object storage form     | Bucket per environment, B2's holding a `backup` bucket alone             |
+|  [17]   | Embedded members     | None                        | Library inside its app, its data on its app's volume or in its lake      |
+|  [18]   | Edge                 | `cloudflare.tunnel()`       | Tunnel per environment, a connector beside each proxy, a CNAME per host  |
 
 - Refusals hold only where no vendor's service holds a category's contract, and each names that fact
 - ClickHouse Cloud's module is `zirbana/clickhousecloud`, since Python resolves `zirbana.clickhouse` to the request alone
@@ -169,12 +178,15 @@ Hosted objects that hold no mark take their ownership claim by one rule:
 - R2 enforces it, a bucket's name being unique in its account and jurisdiction, and Neon does not, a project's name being free text
 - Plans read every object of the derived name, and one the record holds is the instance
 - R2 buckets of the derived name that a `Request` with no `Outcome` names are taken by `Import`, since R2 holds that name for one bucket
-- Neon's name is a search alone: a pending `Request` takes by `Import` the one project of the derived name created inside that `Request`'s validity
+- Neon's name is a search alone, so each `Create` names its project the derived name and 8 hex digits of its `Request`'s idempotency key, which no other create holds
+- Pending `Request`s take by `Import` the one project whose name holds their own digits, and its record keeps that project's id
 - Any other match, or more than one, leaves the operation `Unresolved`, naming each project, and taking one in is an `Import` a person states
 
 Stores' credentials a vendor returns at create alone, with no idempotency key, are Cloudflare account tokens, AWS IAM and SeaweedFS access keys, Cloud Storage HMAC keys, B2 application keys, and ClickHouse Cloud passwords:
 - Each is sealed by the `Create` that returns it, and a lost one leaves its operation `Unresolved`
-- Next plans list each by its derived name and plan the unrecorded match's `Delete`, then a new `Create`, each of cause `Pending`, applied by a person
+- Next plans find each by the identity its issuer lists: a token's or B2 key's derived name, else the keys its share's own principal holds
+- Principals are an IAM or SeaweedFS user for access keys and a service account for HMAC keys, each a share's alone
+- Keys the record lacks among them are the lost one, each a `Delete`, then a new `Create`, both of cause `Pending` and applied by a person
 - ClickHouse Cloud passwords are set again in place by `instancePasswordUpdate`, since their service holds them and no delete applies
 
 ## [04]-[SHARES]
@@ -194,10 +206,11 @@ Each member retires a share by its own mechanism:
 | [INDEX] | [MEMBER]   | [NEW_LOGINS]                                        | [OPEN_SESSIONS]                          |
 | :-----: | :--------- | :-------------------------------------------------- | :--------------------------------------- |
 |  [01]   | PostgreSQL | `ALTER ROLE … NOLOGIN`                              | `pg_terminate_backend` of each, by role  |
-|  [02]   | ClickHouse | `ALTER USER … HOST NONE`                            | `KILL QUERY WHERE user = '<user>'`       |
+|  [02]   | ClickHouse | `ALTER USER … HOST NONE`                            | `KILL QUERY WHERE user = '<user>' SYNC`  |
 |  [03]   | Valkey     | User line `off` in its ACL file, then `ACL LOAD`    | `CLIENT KILL USER <user>`                |
 |  [04]   | SeaweedFS  | `UpdateAccessKey` of the record's key to `Inactive` | None, since each request is signed alone |
-|  [05]   | Queue      | Grants revoked                                      | Its roles' sessions, as PostgreSQL's     |
+|  [05]   | RustFS     | `set-user-status` of the share's user to `disabled` | None, since each request is signed alone |
+|  [06]   | Queue      | Grants revoked                                      | Its roles' sessions, as PostgreSQL's     |
 
 ## [05]-[SPELLING]
 
@@ -215,13 +228,13 @@ Inside its member a share's spelling is its owner text in lower case with each `
 
 Each limit is its member's own, measured on owner text:
 
-| [INDEX] | [SHARE]                               | [LIMIT] | [REASON]                                                                       |
-| :-----: | :------------------------------------ | :-----: | :----------------------------------------------------------------------------- |
-|  [01]   | Bucket                                |   63    | Bucket names are 3 to 63 characters                                            |
-|  [02]   | Database                              |   57    | Migrator role `<spelling>_owner` fits 63 bytes, where PostgreSQL cuts silently |
-|  [03]   | Queue or stream database              |   57    | Own database of a queue or stream keeps a database's limit                     |
-|  [04]   | Sender role                           |   63    | Senders holding no PostgreSQL request take a role spelled from their owner     |
-|  [05]   | Queue name, cache or key-value prefix |  None   | Queue names are a value of the work schema, which nothing cuts                 |
+| [INDEX] | [SHARE]                               | [LIMIT] | [REASON]                                                                          |
+| :-----: | :------------------------------------ | :-----: | :-------------------------------------------------------------------------------- |
+|  [01]   | Bucket                                |   63    | Bucket names are 3 to 63 characters                                               |
+|  [02]   | Database                              |   51    | Rotation's `<spelling>_owner_clone` fits 63 bytes, where PostgreSQL cuts silently |
+|  [03]   | Queue or stream database              |   51    | Own database of a queue or stream keeps a database's limit                        |
+|  [04]   | Sender role                           |   57    | Rotation's `<spelling>_clone` of a sender's role fits 63 bytes                    |
+|  [05]   | Queue name, cache or key-value prefix |  None   | Queue names are a value of the work schema, which nothing cuts                    |
 
 ## [06]-[PROCEDURE]
 
@@ -239,6 +252,7 @@ Each member is reached at the loopback port the record holds for each container 
 |  [02]   | ClickHouse | `clickhouse`                | HTTP port, as its admin user                     |
 |  [03]   | Valkey     | `redis`                     | Its port, as user `default`                      |
 |  [04]   | SeaweedFS  | `aws-sdk-s3`, `aws-sdk-iam` | S3 port, signed by its admin key                 |
+|  [05]   | RustFS     | `aws-sdk-s3`, `aws-sigv4`   | S3 port and its admin API, by its admin key      |
 
 - Each client runs inside the engine, so a database per test starts no process
 - IAM calls are one HTTP request each, where `weed shell` starts a process for each call
@@ -249,10 +263,10 @@ Each member is reached at the loopback port the record holds for each container 
 
 Embedded members run inside their app's process and hold no instance:
 
-| [INDEX] | [MEMBER] | [STORAGE]                                         | [PROPERTIES]          | [BACKUP]                                  |
-| :-----: | :------- | :------------------------------------------------ | :-------------------- | :---------------------------------------- |
-|  [01]   | SQLite   | File on a volume of its request                   | `PATH`                | `VACUUM INTO` a new file, then its upload |
-|  [02]   | DuckDB   | DuckLake: catalog in PostgreSQL, data in a bucket | Both requests' values | Both shares' own, to one time             |
+| [INDEX] | [MEMBER] | [STORAGE]                                         | [PROPERTIES]          | [BACKUP]                                     |
+| :-----: | :------- | :------------------------------------------------ | :-------------------- | :------------------------------------------- |
+|  [01]   | SQLite   | File on a volume of its request                   | `PATH`                | `VACUUM INTO` a new file, then its upload    |
+|  [02]   | DuckDB   | DuckLake: catalog in PostgreSQL, data in a bucket | Both requests' values | Catalog's to a time, then each file it names |
 
 SQLite is the request `sqlite()` under `needs`, which takes no option:
 - Each request holds a volume of its own, `<app>.<key>`, mounted into every process of its app at `/var/lib/zirbana/<key>`
@@ -260,11 +274,19 @@ SQLite is the request `sqlite()` under `needs`, which takes no option:
 - Under `local` the volume is a folder of the engine's folder for its backend, app, and key, and `exec` receives that folder's file as `PATH`
 - Fixtures give each test a new file in a folder of their own, removed at the end of its block
 - Every process of an app holding `sqlite()` runs on the machine holding its volume, any count of replicas there, since SQLite's locks hold within one host
-- Placement records the volume's machine as a stateful instance's, and a `place` row moving a process off it is a move of the volume the plan shows
+- Placement takes the volume and every process of its app as one group on one machine, recorded as a stateful instance's
+- `place` rows moving the whole group to another machine are a move of the volume the plan shows
+- `place` rows leaving no one machine for every process of the group are refused at planning, naming each row
+- Rows stating neither `on` nor `replicas` run a copy on every machine, so such a row is among them
 - Under `'cluster'` the volume is a `ReadWriteOnce` claim, and every pod of the app takes node affinity to the node holding it
-- `VACUUM INTO` writes a consistent snapshot of a live database into a file that must not exist, and blocks no writer in WAL mode
-- Maintenance job runs it daily in a one-off container on the volume, then uploads that file into the environment's backup bucket
-- Restore puts a chosen file back on the volume while its app's processes are stopped
+- Engine creates the file at the request's first apply under `PRAGMA journal_mode=WAL`, which the file keeps for every later connection
+- `VACUUM INTO` writes a consistent snapshot of a live database into a file that must not exist, blocking no writer in WAL mode
+- Under a rollback journal its read holds every writer for its length
+- Maintenance job runs it daily in a one-off container as the user its app's processes run as, so a `-shm` file it makes stays theirs
+- Its file goes to a staging folder of the store filesystem outside the volume's project limit, then uploads into the environment's backup bucket
+- Restore stops the app's processes, moves `<key>.db` and its `-wal`, `-shm`, and `-journal` files into `before-<time>/` on the volume, and puts the chosen file in place
+- SQLite replays a `-wal` file left beside a database over it, so no restored file meets the old one's
+- Restored files pass `PRAGMA integrity_check` in a one-off container before the app's processes start again
 - Moves to another machine copy the volume behind a stop of the app's processes, as a one-holder volume moves
 - SQLite's file format reads across every release of its library, so its upgrade is the app's own dependency and no engine step
 
@@ -275,8 +297,12 @@ DuckDB:
 - Replicas of its app write one lake, and a growth to more machines or a cluster moves no row
 - DuckLake's catalog takes PostgreSQL 12 or later through DuckDB's `postgres` extension, and its data path takes the bucket's endpoint and key
 - DuckLake writes each data file once and deletes it only in a cleanup after its snapshot expires, so a snapshot names files the bucket held then
-- Restore takes its catalog database and its bucket to one time, catalog first
-- Restored lakes serve once every file their newest snapshot lists reads back, checked before the app starts
+- Observation finds each lake by the `data_path` of its catalog's `ducklake_metadata` table, read in each database of the app's `postgres()` requests
+- That path names a bucket of the app, which joins its catalog database as one lake
+- Restore takes the catalog database to its time, then writes into an empty bucket each file that catalog names, from its oldest daily copy
+- Expiry schedules a file's deletion, and cleanup deletes it after `delete_older_than`, 2 days unless the app sets less, so the daily pass after a file's write copies it
+- Files no copy holds, under a `delete_older_than` below a day, refuse the restore by name
+- Restored lakes serve once every file their catalog names reads back, checked before the app starts
 - Moves carry both shares behind one fence, and the target serves once every file of the catalog's newest snapshot reads back
 
 ## [08]-[FEATURE_FLAGS]
@@ -294,19 +320,36 @@ Feature flags are a request `flags({ <name>: <default> })` under `needs`, served
 ## [09]-[CHANGE_CAPTURE]
 
 Change capture is `stream({ changes: <postgres request> })`, a stream of its app whose entries are the committed row changes of that request's database:
-- Entries are `{ table, op, key, before, after, lsn, at }`, `op` one of `read`, `insert`, `update`, and `delete`, `before` present where a table's replica identity holds it
-- Mover reads the database through a logical replication slot of decoder `pgoutput` and a publication `FOR TABLES IN SCHEMA public`, each spelled `<spelling>_changes`
+- Entries are `{ table, op, key, before, after, unchanged, lsn, at }`, `table` schema-qualified and `op` one of `read`, `insert`, `update`, `delete`, and `truncate`
+- `before` holds the replica identity's columns, the key under a default identity on a delete and on an update changing it, and the whole old row under `FULL`
+- `after` holds the new row but each out-of-line value an update left unchanged, which pgoutput marks `u` and sends no value of, and `unchanged` lists those columns
+- `lsn` is the change's own WAL position, which pgoutput's `XLogData` message carries for each change, and a `truncate` entry holds its table alone
+- Mover reads the database through a logical slot of decoder `pgoutput` and a publication `FOR ALL TABLES EXCEPT` the work schema's tables
+- Slot and publication are each spelled `<spelling>_cdc`, which fits 63 bytes
+- Publications over every table hold each schema an app or folder makes, and PostgreSQL takes no exception in `FOR TABLES IN SCHEMA`
+- PostgreSQL refuses an update or delete of a table lacking a replica identity in any publication that publishes them, whatever another publishes
+- Each captured database so takes an event trigger of the engine's at `ddl_command_end`
+- It sets `REPLICA IDENTITY FULL` on each table made with no primary key, in the transaction that made it
+- `plan` names each table under `FULL`, whose updates write the whole old row to WAL
 - First read takes the slot's exported snapshot, writing each row as `read`, then decodes from the slot's position
 - Snapshot and changes meet at the slot's LSN, so no change is lost or read twice between them
+- Snapshots live only while their exporting connection does, so a read broken before its end starts again from a new slot and snapshot
+- Rows a broken read already wrote stay as `read` entries and are written again, since a `read` states a row's value and holds no change
 - Mover writes a transaction's entries and its LSN into the stream in one transaction, and confirms that LSN to the slot only after that commit
 - Replay after a crash meets the stream's kept LSN and writes nothing twice
-- Tables with no replica identity sit in a second publication of `publish = 'insert'`, since PostgreSQL refuses an update or delete of a published table lacking one
-- `plan` names each such table
-- `max_slot_wal_keep_size` bounds the WAL the slot holds to the instance's disk headroom, and the slot's retained bytes and lag are metrics with an alert
+- `max_slot_wal_keep_size`, applied at each checkpoint, is the volume's free space less twice `max_wal_size`, read at each apply, and each slot's `safe_wal_size` and lag are metrics with an alert
 - Slots invalidated past that bound restart from a new snapshot, its entries again as `read`, and the stream's `dropped` names the gap
-- Slots take `failover = true`, and every standby runs `sync_replication_slots = on`, so a capture resumes at the promoted standby
-- Under `neon.postgres()` the engine turns on the project's logical replication, which Neon holds once on
-- Removal drops the slot and publication and keeps every entry for the stream's `retention` and every source row
+- Restores leaving the slot's `confirmed_flush_lsn` past the stream's kept LSN restart the same way, as does a source whose slot is gone
+- PostgreSQL decodes no change below a slot's `confirmed_flush_lsn`, so a capture never reaches back past it
+- Slots take `failover = true`, and every standby runs `sync_replication_slots = on` with `hot_standby_feedback = on`, its `primary_slot_name`, and `dbname=postgres` in its `primary_conninfo`
+- Slot sync opens a normal connection, so `streaming_replica` logs into database `postgres`, which `PUBLIC` holds `CONNECT` on
+- Primaries list each standby's physical slot in `synchronized_standby_slots`, so a logical slot confirms no change a standby lacks and a capture resumes at the promoted standby
+- Under `neon.postgres()` the engine turns on the project's logical replication, which Neon holds once on, restarting every compute once inside the window
+- Neon holds 10 slots a project and removes a slot with no progress for about 40 hours, which restarts its capture as above
+- Movers connected to a Neon slot keep its compute from suspending
+- Under `google.postgres()` the engine sets flag `cloudsql.logical_decoding`, which restarts the instance inside the window
+- `plan` prints each of those facts beside each capture
+- Removal drops the slot, publication, and event trigger, and keeps every entry for the stream's `retention` and every source row
 - Workers read the stream as any stream, and `clickhouse({ streams })` or `bucket({ streams })` moves it on
 
 `pgcopydb` follows a snapshot copy by logical decoding to one LSN, and Debezium names a snapshot row `read`: both shapes are taken here.

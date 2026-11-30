@@ -49,11 +49,13 @@ Binding checks what no role or compiler holds, naming the builder and the field,
 
 Modules:
 - Module `zirbana` holds every builder but a vendor's, each tagged by its own word, and no source, request, or setting holds a mark
-- Kernel builders are `backend`, `machine`, `environment`, `ssh`, `instance`, `place`, `route`, `set`, `app`, `container`, `daemon`, and `file`
+- Kernel builders are `backend`, `machine`, `environment`, `ssh`, `instance`, `place`, `route`, `set`, `pool`, `app`, `container`, `daemon`, `deployment`, and `file`
 - Sources are `node`, `python`, `dotnet`, `rust`, `files`, and `image`, and settings `setting` and `secret`
-- Requests are `postgres`, `clickhouse`, `sqlite`, `bucket`, `cache`, `kv`, `stream`, `queue`, `receive`, `identity`, `authorization`, `devices`, `audit`, `mail`, `webhooks`, `push`, `webhook`, `keys`, `inference`, `mqtt`, and `flags`
+- Requests are `postgres`, `clickhouse`, `sqlite`, `bucket`, `cache`, `kv`, `stream`, `queue`, `receive`, `identity`, `authorization`, `devices`, `audit`, `mail`, `webhooks`, `push`, `webhook`, `keys`, `inference`, `mqtt`, `updates`, `sms`, and `flags`
+- Parts no request names, `models` and `telemetry`, are builders passed uncalled alone, and each catalog member's builder (`rustfs`) makes a member value
 - Each vendor module whose vendor sends events holds `events` (`stripe.events`), a request of its module
-- Access rows are `grant`, alerts `alert` and `objective`, conditions `count`, `ratio`, `percentile`, `current`, and `absent`, and lifetimes `ephemeral`, `expiring`, and `stable`
+- Vendor modules hold each form their vendor serves (`telnyx.sms`, `mender.hosted`) and each value another request takes (`stripe.meter`, `anthropic.model`)
+- Access rows are `grant`, alerts `alert` and `objective`, conditions `count`, `ratio`, `percentile`, `current`, and `absent`, relations `direct`, `computed`, `tupleToUserset`, `union`, `intersection`, and `difference`, and lifetimes `ephemeral`, `expiring`, and `stable`
 - Each vendor is module `zirbana/<vendor>` of builders named for their resource, and no hand-written file changes per vendor
 - Vendor modules are `export const <vendor>` under one `"./*"` export pattern in TypeScript
 - Vendor modules are modules in the root `__all__` in Python, static classes in C#, and modules of the crate in Rust (`zirbana::digitalocean`)
@@ -87,8 +89,19 @@ Each builder takes by position what its sketch passes by position, and every oth
 |  [21]   | `<vendor>.events`, `inference` | List                          |
 |  [22]   | `grant`                        | Team, role                    |
 |  [23]   | `<vendor>.zone`                | Domain                        |
+|  [24]   | `pool`                         | Part or image                 |
+|  [25]   | `deployment`                   | File                          |
+|  [26]   | `stripe.meter`                 | Event name                    |
+|  [27]   | `<vendor>.model`               | Model                         |
+|  [28]   | Object storage form            | Bucket                        |
+|  [29]   | `direct`                       | List                          |
+|  [30]   | `computed`                     | Relation                      |
+|  [31]   | `tupleToUserset`               | Tupleset, relation            |
+|  [32]   | `union`, `intersection`        | Relations                     |
+|  [33]   | `difference`                   | Base, subtracted relation     |
 
-- `ssh`, every other request, `secret`, and each vendor's `server`, `tailnet`, `project`, `b2`, and `r2` take options alone
+- `ssh`, every other request, `secret`, and each vendor's `server`, `tailnet`, `project`, `sms`, and `hosted` take options alone
+- Object storage forms (`aws.s3`, `cloudflare.r2`, `google.storage`, `azure.blob`, `backblaze.b2`) print their word in `forms`, and take their bucket by position as a `backup`
 - `files` takes the base whose build it serves as its second positional argument in every language, `files('dist', node('./apps/docs'))`
 - Documents print that base as `from`, a keyword of Python, so no field needs a reserved word
 - Lists of at least one item are plain sequences in Python (`command=["exporter"]`), as every other list is

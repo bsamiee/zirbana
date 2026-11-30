@@ -42,7 +42,8 @@ Differences between endpoints divide by owner, and no Docker profile exists for 
 - No older daemon is served: 1.53 refuses Docker 29.1 and older, and Docker's first release serving 1.53 also serves BuildKit's gRPC on its socket
 - Later versions add nothing the engine sends but the per-device blkio update of 1.55
 - `bollard` 0.21.1 creates, lists, and deletes checkpoints, and its `StartContainerOptions` holds no `checkpoint`, which Docker's swagger omits as experimental
-- Start from a checkpoint is so one typed request of `docker` over `bollard`'s own connection, `POST /v1.53/containers/<id>/start?checkpoint=<name>`
+- Start from a checkpoint is `bollard`'s typed `start_container` on a clone whose request modifier, over the engine's own, adds `checkpoint=<name>` to its query
+- `with_request_modifier` sets one modifier per client, so that clone's modifier writes the version prefix and `Host` too
 - Older daemon's refusal, status 400 with text calling the client version too new, is reported with the command that installs the pinned release
 - No field is dropped in silence, and the engine writes no version check of its own
 - On a Mac a guest at another Docker release is a planned restart that raises it to the pin, so that refusal never arises there
@@ -66,8 +67,11 @@ Each call waits for the head of its answer, and `bollard` bounds the transport's
 On a Linux computer with no Docker the engine installs it, as Kamal, Coolify, Dokploy, and Uncloud install it:
 - Docker's install script is fetched at commit `8ad27bd` of `docker/docker-install` with its SHA-256 checked
 - Before it runs, the engine writes `/etc/systemd/system/docker.socket.d/zirbana.conf` holding `[Socket]` and `SocketUser=<user>`
+- It also writes `/etc/docker/daemon.json` holding runtime `runsc` and `experimental` alone, and gVisor's programs from their pinned archive into `/usr/local/bin`
+- Docker's packages start the daemon at install, and a reload changes runtimes but never `experimental`, so both files precede its first start
 - It then runs `sudo sh install.sh --version 29.10.1`, the pinned Engine release, so the socket Docker's packages start is the user's at once
-- It writes `/etc/docker/daemon.json` holding runtime `runsc` and `experimental` alone, and gVisor's programs from their pinned archive into `/usr/local/bin`
+- Daemon the engine installed whose `daemon.json` differs from the engine's render takes it by a planned `systemctl restart docker`
+- `plan` names that restart with each running container of the daemon, as it names a guest's
 - Writes and the script share one sudo timestamp, so the install asks for sudo once
 - Root logins write no drop-in and run the script with no `sudo`
 - Pin of the script alone installs whatever release the script names, so the script runs with `--version`
@@ -131,10 +135,16 @@ Engine's guest file states:
 |  [14]   | `daemon.json`   | `log-driver` `local`, `builder.gc` reserved 2 GB, at most 10 GB used, 8 GB kept free, runtime `runsc`, `experimental` |
 
 - Lima's `template:_images/debian-13` is Debian 13 `genericcloud` for both architectures at its digests, and its SSH-delay provision
-- `system` script runs on each boot, exits where `dpkg-query` reports `docker-ce` at `5:<release>-*`, and else runs the install script
-- That install raises Docker in place with its volumes and images, and its pin is a release serving API 1.53, Docker 29.2 or later
+- `system` script runs on each boot, runs the install script where `dpkg-query` reports no `docker-ce`, and exits where it reports `5:<release>-*`
+- Docker at another release is moved by `apt-get install` of `docker-ce` and `docker-ce-cli` at `5:<release>-*` from the repository the script added
+- Docker states its install script is not made to upgrade an installation, whose dependencies it can leave behind
+- That move keeps Docker's volumes and images, and its pin is a release serving API 1.53, Docker 29.2 or later
 - Docker's repository keeps each release it published for a distribution, Debian 13's from 28.1.0 on, so an older pin still installs
 - `daemon.json` is the guest's alone, a `data` provision written before Docker's install, since the guest is the engine's own system
+- Lima writes `data` provisions again at each boot from cloud-init's per-boot scripts, which can run after Docker starts
+- `system` script so restarts Docker where `daemon.json` differs from the copy it kept at Docker's last start, then keeps the new copy
+- `system` script also installs `xfsprogs` and mounts the store filesystem at `/var/lib/zirbana/store` with `prjquota`, as an owned machine holds it
+- That filesystem is a file allocated whole on the guest's disk, on a loop device with direct I/O
 - Default log driver serves containers that state none, and each container of the engine states its own
 - Build cache limits bound the guest's disk on the Mac, where BuildKit's own policy lets its cache take four fifths of a 100 GiB disk
 - Lima 2.3.0 forwards the Docker socket and every port over its gRPC tunnel, apart from SSH master forwards, unless `LIMA_SSH_PORT_FORWARDER` asks for SSH
@@ -166,11 +176,11 @@ With no `start` in `docker` of `local`, the first command of each boot that need
 - With no `start`, a held agent is a `Delete` with cause `Unwanted` that `plan` names and `apply` runs
 
 Planned restart of the guest:
-- Stated `cpus` or `memory` of `docker`, or the pinned release, that differs from `limactl list --json zirbana`'s listing is a planned restart
+- Stated `cpus` or `memory` of `docker`, the pinned release, or the `daemon.json` provision, that differs from `limactl list --json zirbana`'s listing is a planned restart
 - Lima lists a stopped guest's sizes and file as it lists a running one's, and memory compares in bytes
 - `plan` names the restart, then each running container of every project this computer's Docker holds, before the engine's own rows
 - `apply` runs `limactl stop zirbana`, which waits for the guest's own shutdown, where the guest runs
-- It then runs `limactl edit --tty=false` with a `--set` of each changed `.cpus`, `.memory`, or `.param.release`
+- It then runs `limactl edit --tty=false` with a `--set` of each changed `.cpus`, `.memory`, `.param.release`, or `.provision`
 - Last it runs `limactl start --tty=false zirbana`
 - `limactl edit` refuses a running guest, and `limactl start` ignores a running guest's file
 - Under `start: 'login'` the agent is booted out before any step of the guest, and the daemons' plan loads it again
@@ -189,18 +199,22 @@ This repository's own tests and gate reach Docker on a Mac through this guest, a
 
 Docker on a machine is reached through `docker system dial-stdio` on an exec channel of the machine's one `russh` connection, one channel per request, the one stream form to a machine's Docker. Tailscale SSH refuses a forwarded stream to `/var/run/docker.sock` as `AdministrativelyProhibited`, forwarding sockets under the user's home, `/tmp`, or `/run/user/<uid>` alone by a fixed path check no setting changes. `dial-stdio` is how Docker's CLI reaches a daemon over SSH, and it holds under OpenSSH's `AllowStreamLocalForwarding no`.
 
-- Connection reaches port 22 of the machine's tailnet address once its join passes, and of its public address or `host` before, within 30 seconds
-- It sets `TCP_NODELAY` and offers the kept host key's algorithm alone
+- Connection reaches port 22 of the machine's tailnet address once its join passes, and of its public address or `host` before
+- Its TCP connect and key exchange end within 30 seconds
+- It sets `TCP_NODELAY` and offers the algorithms of the host keys recorded for its transport alone
 - Keepalive every 15 seconds ends it after 3 are missed
 - It logs in as `root` where `ssh` states no `user`, by the machine's access key to OpenSSH and by the tailnet policy's rule to Tailscale SSH
-- It compares the presented host key's data with the recorded one under both transports, refusing another by both SHA-256 fingerprints
+- Tailscale SSH takes `none` authentication, and under a `check` rule sends its approval URL as a banner, which the login prints and waits on
+- It compares the presented host key's data with the keys recorded for its transport, refusing another by both SHA-256 fingerprints
+- Tailscale SSH presents the system's keys it reads and generates its own for the rest, so its keys are recorded apart from OpenSSH's
+- They are the `Self.sshHostKeys` of `tailscale status --json`, read over the verified OpenSSH connection once the join passes
 - Remote forward binds port 0 on the machine's `127.0.0.1`, the one bind Tailscale SSH allows
 - `git daemon`'s forward alone keeps its repository's port
 - Stated forward port is the port bound, and one another connection holds is refused at once, naming the port
 - Connection's forwards end once its last handle drops, an open forwarded connection included, so a later connection binds the port at once
 - Forward's refusal is named when it is attempted, never at planning, since no setting can be named there
 - Failed `dial-stdio` ends its stream, naming its stderr, and the request reading it fails with that failure
-- Machine's baseline writes its daemon's `daemon.json`, holding runtime `runsc` and `experimental` alone, and installs gVisor's programs from the same pinned archive
+- Machine's baseline, where it installs Docker, writes `daemon.json` and gVisor's programs before the install, as a Linux computer's does
 
 ## [06]-[OBJECTS]
 
@@ -214,17 +228,18 @@ Docker objects are resources of `docker`, labelled as Docker Compose labels its 
 |  [04]   | `zirbana.image`       | Container                  | Image digest as pulled                                                  |
 |  [05]   | `zirbana.lifetime`    | Container                  | `ephemeral`, `expiring`, or `stable`                                    |
 |  [06]   | `zirbana.renew`       | Expiring, renewed          | `activity`                                                              |
-|  [07]   | `zirbana.time`        | Expiring, renewed, helper  | Its time in jiff's friendly form                                        |
+|  [07]   | `zirbana.time`        | Expiring, helper           | Its time in jiff's friendly form                                        |
 |  [08]   | `zirbana.deadline`    | Expiring                   | First deadline, an RFC 3339 instant in UTC                              |
 |  [09]   | `zirbana.end`         | Expiring that pauses       | `pause`                                                                 |
-|  [10]   | `zirbana.pool`        | Warm pool member           | SHA-256 in lowercase hex of its create body                             |
-|  [11]   | `zirbana.values`      | Warm pool member           | RFC 8785 object of its connection values                                |
+|  [10]   | `zirbana.pool`        | Warm pool member           | SHA-256 in lowercase hex of its pool's owner and template               |
+|  [11]   | `zirbana.values`      | Warm pool member           | RFC 8785 object of its connection values but its published port         |
 |  [12]   | `zirbana.session`     | Session-held               | Session label                                                           |
 |  [13]   | `zirbana.engine`      | Session-held               | Engine version                                                          |
-|  [14]   | `zirbana.folder`      | Session-held               | First 12 hex digits of the SHA-256 of its engine folder's path          |
+|  [14]   | `zirbana.folder`      | Session-held, expiring     | First 12 hex digits of the SHA-256 of its engine folder's path          |
 |  [15]   | `zirbana.uploads`     | Part taking files          | SHA-256 in lowercase hex of its uploads                                 |
 
-- `zirbana.renew` and `zirbana.time` mark an expiring container that states `renew`, and session-held ones a development part's
+- `zirbana.time` marks every expiring container, since a wake sets a deadline again from it, and `zirbana.renew` one that states `renew`
+- Both mark a development part's session-held containers too
 - Words of the engine are `sandbox`, `session`, `helper`, and `registry`, which hold no dot, so none equals a backend's project
 - Housekeeping reads no definition, so a renewal takes its time from `zirbana.time`
 - `zirbana.lifetime` marks every container, a stable one among them, so a stable container differs from one an older engine made by one value
@@ -259,6 +274,7 @@ Container's create body:
 - `postgres:19` states `SIGINT`, which a written `SIGTERM` turns into a shutdown that waits on every client, and Docker stores a signal as sent
 - `StopTimeout` is `keep.stop.within` in whole seconds rounded up
 - Restart policy is `unless-stopped` for `start: 'boot'` with `restart: 'always'`, and `no` for every other `keep`, which `'manual'` with `'never'` or its systemd unit holds
+- Docker's own policy and a systemd unit never both hold one container, as Docker states of a restart policy beside a process manager
 - Ephemeral container takes `AutoRemove`
 - Sandbox takes `Runtime` `runsc`
 - Body that states `Memory` states `MemorySwap` equal to it
@@ -372,8 +388,12 @@ Operations the diff yields beside each container's:
 - Image a route brings without the wanted digest fails as moved, since a create from a tag runs whatever image that tag names
 - That check finds a tag moved between `plan` and `apply`, and a member build reaching another digest than its pin fails as unreproduced
 - `Create` sends the wanted body under its name and uploads its files, then starts it where `start` is `'boot'` and `Gate` holds it to its start gate
+- Container a systemd unit holds is never started by `docker`, its unit starting and stopping it
 - Container replacement is stop first: `Delete` of the old identity, then `Create` of the new body under its name with its uploads, its start, and `Gate`
+- `Delete` of a container a route reaches, a replacement's among them, first drops it from every proxy's routes and waits its `stop.drain`
+- That drain is a release's `Cutover` drain, so open requests and streams end before its signal
 - Stop sends no `t`, so Docker waits the container's own `StopTimeout`, which Moby's stop reads where a request sends none
 - `Delete` stops a container within its own `StopTimeout`, then removes it by force with its anonymous volumes
+- `Delete` of an ephemeral or expiring container then removes its volume and the folder that volume binds
 - Every forced removal Docker answers 409, a removal another holder already runs, waits until Docker removed it and then removes once more
 - Failed operation blocks its dependents alone, every independent operation runs, and every failure is reported together
