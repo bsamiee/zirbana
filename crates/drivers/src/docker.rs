@@ -36,7 +36,7 @@ use tokio::net::UnixStream;
 use tokio_util::either::Either;
 use validated::Validated;
 use zirbana_document::{ImageBuild, Os, SOURCE_DATE_EPOCH, Upload};
-use zirbana_plan::folder::EngineHome;
+use zirbana_plan::EngineHome;
 use zirbana_planner::docker::{Change, Daemon, Gateway, Image, Observed, Project, Route, Signer, Wanted, carries, endpoint, network};
 
 use self::probe::ready;

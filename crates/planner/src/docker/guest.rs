@@ -8,8 +8,7 @@ use semver::Version;
 use serde::Deserialize;
 use serde_json::json;
 use zirbana_document::{CommandLine, Daemon, Docker, Id, Os, Program, Restart, Scope, Size, Start, literal, read};
-use zirbana_plan::Keep;
-use zirbana_plan::folder::{EngineHome, GUEST, Own, Subfolder, kept};
+use zirbana_plan::{EngineHome, GUEST, Keep, Own, Subfolder, kept};
 
 use crate::PlannerError;
 use crate::docker::access::RELEASE;

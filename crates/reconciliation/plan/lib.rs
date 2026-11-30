@@ -31,7 +31,7 @@ pub enum PlanError {
 
 mod address;
 mod connection;
-pub mod folder;
+mod folder;
 mod instances;
 mod keep;
 mod placement;
@@ -44,6 +44,7 @@ mod shares;
 
 pub use address::StateUnit;
 pub use connection::{Connection, Credential, Front, Serving, connected, needed, outputs};
+pub use folder::{EngineHome, GUEST, OWN, Own, SESSION, Subfolder, digest, kept};
 pub use instances::{Hosting, Instance, Placed, form};
 pub use keep::HOUSEKEEPING_MINUTES;
 pub use placement::{Placement, Routed, placed};

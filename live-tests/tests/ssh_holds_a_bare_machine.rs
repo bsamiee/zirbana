@@ -21,7 +21,7 @@ use zirbana_drivers::docker::dialed;
 use zirbana_drivers::docker::guest::prepared;
 use zirbana_drivers::ssh::{Ran, connected, forwarded, ran};
 use zirbana_drivers::{DriverError, Unforwarded};
-use zirbana_plan::folder::{self, Own, Subfolder, kept};
+use zirbana_plan::{EngineHome, Own, Subfolder, kept};
 use zirbana_planner::docker::guest::file;
 
 type Failure = Box<dyn core::error::Error>;
@@ -33,8 +33,8 @@ struct Home(TempDir);
 impl Home {
     fn limactl<I>(&self, arguments: I) -> io::Result<String>
     where I: IntoIterator<Item: AsRef<OsStr>> {
-        let mut command = Command::new(kept(folder::EngineHome::User(self.0.path()), Own::Limactl));
-        command.args(arguments).env("LIMA_HOME", kept(folder::EngineHome::User(self.0.path()), Own::In(Subfolder::Lima))).env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin").stdin(Stdio::null());
+        let mut command = Command::new(kept(EngineHome::User(self.0.path()), Own::Limactl));
+        command.args(arguments).env("LIMA_HOME", kept(EngineHome::User(self.0.path()), Own::In(Subfolder::Lima))).env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin").stdin(Stdio::null());
         let Output { status, stdout, stderr } = command.output()?;
         status.success().then(|| String::from_utf8_lossy(&stdout).trim_end().to_owned()).ok_or_else(|| io::Error::other(format!("limactl {status}: {}", String::from_utf8_lossy(&stderr))))
     }
@@ -42,8 +42,7 @@ impl Home {
 
 impl Drop for Home {
     fn drop(&mut self) {
-        let deleted =
-            fs_err::exists(kept(folder::EngineHome::User(self.0.path()), Own::Limactl)).and_then(|fetched| if fetched { self.limactl(["delete", "--force", GUEST]).map(drop) } else { Ok(()) });
+        let deleted = fs_err::exists(kept(EngineHome::User(self.0.path()), Own::Limactl)).and_then(|fetched| if fetched { self.limactl(["delete", "--force", GUEST]).map(drop) } else { Ok(()) });
         assert!(thread::panicking() || deleted.is_ok(), "the case deletes {GUEST}: {deleted:?}");
     }
 }
@@ -70,7 +69,7 @@ async fn a_bare_machine_holds_its_connection_its_commands_its_docker_s_absence_a
     let host = Host::try_new(address.ok_or("the guest holds no address on `lima0`")?)?;
     let ecdsa = PublicKey::from_openssh(&shell(&["cat", "/etc/ssh/ssh_host_ecdsa_key.pub"])?)?;
     shell(&["sh", "-c", r#"sudo install -D -m 0600 "$HOME/.ssh/authorized_keys" /root/.ssh/authorized_keys"#])?;
-    let key = Arc::new(load_secret_key(kept(folder::EngineHome::User(home.0.path()), Own::In(Subfolder::Lima)).join("_config/user"), None)?);
+    let key = Arc::new(load_secret_key(kept(EngineHome::User(home.0.path()), Own::In(Subfolder::Lima)).join("_config/user"), None)?);
     let reach = async || connected(&Ssh { host: host.clone(), user: UserName::default() }, Arc::clone(&key), ecdsa.clone()).await;
     let machine = reach().await?;
 

@@ -15,7 +15,7 @@ use zirbana_drivers::DriverError;
 use zirbana_drivers::docker::sweep::{cleared, observed, renewed};
 use zirbana_drivers::docker::{Docker, local};
 use zirbana_drivers::supervisor::{On, held, tidied, timed};
-use zirbana_plan::folder::{EngineHome, Own, kept};
+use zirbana_plan::{EngineHome, Own, kept};
 use zirbana_planner::docker::endpoint;
 use zirbana_planner::supervisor::{State, tend};
 use zirbana_planner::tend::{Trim, renewing, swept, trimmed};

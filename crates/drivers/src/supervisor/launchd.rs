@@ -11,7 +11,7 @@ use nonempty_collections::NEVec;
 use tokio::time::{self, Instant};
 use validated::Validated;
 use zirbana_document::{Os, Scope};
-use zirbana_plan::folder::{EngineHome, Own, kept};
+use zirbana_plan::{EngineHome, Own, kept};
 use zirbana_planner::supervisor::{self, Act, Change, Kind, Shown, disabled, folder, labels};
 
 use super::{On, command, laid, ran, removed, succeeded};

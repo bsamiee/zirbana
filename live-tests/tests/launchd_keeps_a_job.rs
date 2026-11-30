@@ -13,8 +13,7 @@ use rstest::rstest;
 use serde_json::json;
 use tempfile::TempDir;
 use zirbana_document::{Daemon, Name, Os, Scope};
-use zirbana_plan::Keep;
-use zirbana_plan::folder::{EngineHome, Own, kept};
+use zirbana_plan::{EngineHome, Keep, Own, kept};
 use zirbana_planner::supervisor::{Status, files, prefixed, shown, tend, timer};
 
 use crate::support::{awaited, daemon, succeeded};

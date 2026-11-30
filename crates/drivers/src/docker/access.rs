@@ -6,7 +6,7 @@ use std::{env, process};
 use rustix::process::{Gid, getegid, getgroups, getuid};
 use tokio::net::UnixStream;
 use tokio::process::Command;
-use zirbana_plan::folder::{EngineHome, Own, kept};
+use zirbana_plan::{EngineHome, Own, kept};
 use zirbana_planner::docker::access::{SCRIPT, SCRIPT_SHA256, installing, login, regrouped};
 use zirbana_store::client;
 

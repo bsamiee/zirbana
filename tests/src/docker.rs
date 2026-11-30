@@ -19,8 +19,7 @@ use rstest::rstest;
 use serde_json::error::Category;
 use serde_json::{Value, json};
 use zirbana_document::{Container, Digests, DocumentError, Member, Name, Os, Refusal, Registry};
-use zirbana_plan::folder::EngineHome;
-use zirbana_plan::{Keep, resolved};
+use zirbana_plan::{EngineHome, Keep, resolved};
 use zirbana_planner::docker::deadline::Record;
 use zirbana_planner::docker::{
     Change, Daemon, Gateway, Image, Observed, Project, Pull, Route, Signer, Steps, Store, Wanted, allocated, config_hash, endpoint, image, images, outdated, planned, project, registry, tunnelled,

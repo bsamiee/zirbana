@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use serde_json::json;
 use zirbana_document::{Name, Os, Scope};
 use zirbana_drivers::supervisor::{On, changed, found};
-use zirbana_plan::folder::EngineHome;
+use zirbana_plan::EngineHome;
 use zirbana_planner::supervisor::{Act, Change, files, prefixed, tend, timer};
 
 use crate::support::{daemon, daemons};

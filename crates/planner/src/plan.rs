@@ -9,8 +9,7 @@ use itertools::Itertools as _;
 use serde::{Serialize, Serializer};
 use shlex::{QuoteError, Quoter};
 use zirbana_document::{Command, ProcessReference, Restart, Size, Start, Target};
-use zirbana_plan::folder::EngineHome;
-use zirbana_plan::{Hosting, Placed, Placement, Resources, Routed, Run};
+use zirbana_plan::{EngineHome, Hosting, Placed, Placement, Resources, Routed, Run};
 
 use crate::docker::guest::Guest;
 use crate::docker::{self, Image, Steps};

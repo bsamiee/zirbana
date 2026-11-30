@@ -22,7 +22,7 @@ use zirbana_document::{Digests, ImageBuild, Member, Pin, pin};
 use zirbana_drivers::DriverError;
 use zirbana_drivers::docker::solve::solved;
 use zirbana_drivers::docker::{Docker, changed, daemon, local};
-use zirbana_plan::folder::EngineHome;
+use zirbana_plan::EngineHome;
 use zirbana_planner::docker::{Change, Daemon, Gateway, Image, Route, Store, endpoint, image};
 
 use crate::endpoint::{SYSTEM, guested};

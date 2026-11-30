@@ -14,7 +14,7 @@ use zirbana_drivers::docker::context::evaluated;
 use zirbana_drivers::docker::solve::{App, built};
 use zirbana_drivers::docker::{Docker, daemon, reached};
 use zirbana_drivers::{At, DriverError, git};
-use zirbana_plan::folder::{EngineHome, Own, kept};
+use zirbana_plan::{EngineHome, Own, kept};
 
 use crate::support::endpoint::guested;
 use crate::support::local_docker;

@@ -42,7 +42,7 @@ use tokio::runtime::Handle;
 use tokio::time::error::Elapsed;
 use tokio::{task, time};
 use tokio_util::task::AbortOnDropHandle;
-use zirbana_plan::folder::{EngineHome, Own, kept};
+use zirbana_plan::{EngineHome, Own, kept};
 use zirbana_store::written;
 
 use crate::{Call, DriverError, Unbuilt, ssh};

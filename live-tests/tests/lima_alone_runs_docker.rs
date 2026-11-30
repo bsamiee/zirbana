@@ -21,7 +21,7 @@ use zirbana_document::{Name, Os, Size};
 use zirbana_drivers::docker::guest::{carried, observed, prepared};
 use zirbana_drivers::docker::{Docker, reached};
 use zirbana_drivers::{DriverError, locked};
-use zirbana_plan::folder::{self, Own, kept};
+use zirbana_plan::{EngineHome, Own, kept};
 use zirbana_planner::docker::guest::{Guest, file, guest};
 use zirbana_planner::supervisor::{Status, files, prefixed, shown};
 
@@ -98,7 +98,7 @@ struct Agent {
 impl Agent {
     fn new(home: &Home) -> io::Result<Self> {
         let label = format!("zirbana.{GUEST}.local.lima");
-        fs_err::create_dir_all(kept(folder::EngineHome::User(home.0.path()), Own::Log { name: &label }).parent().unwrap_or_else(|| home.0.path()))?;
+        fs_err::create_dir_all(kept(EngineHome::User(home.0.path()), Own::Log { name: &label }).parent().unwrap_or_else(|| home.0.path()))?;
         let domain = format!("gui/{}", printed(Command::new("id").arg("-u"))?.trim_end());
         let file = home.0.path().join(format!("{label}.plist"));
         Ok(Self { domain, label, file })
@@ -160,7 +160,7 @@ fn two_engine_starts_at_once_take_the_engine_s_lock_in_turn_and_leave_one_guest_
     let (runtime, home, began, script) = begun()?;
     let (path, written, sizes) = (OsStr::new(PATH), engine_file(&script), sized());
     let start = async || {
-        let lock = locked(kept(folder::EngineHome::User(home.0.path()), Own::GuestLock), fs_err::File::lock).await?;
+        let lock = locked(kept(EngineHome::User(home.0.path()), Own::GuestLock), fs_err::File::lock).await?;
         let entered = Instant::now();
         let needed = guest(&sizes, home.0.path(), observed(home.0.path(), path).await?.as_deref(), true)?;
         if let Some(changing) = &needed {
@@ -176,7 +176,7 @@ fn two_engine_starts_at_once_take_the_engine_s_lock_in_turn_and_leave_one_guest_
     let [(_, first, held), (waited, second, _)] = starts;
     logged(began, &format!("the first start held the lock until {:.1} s, the second entered at {:.1} s", (held - began).as_secs_f64(), (waited - began).as_secs_f64()))?;
     let after = runtime.block_on(observed(home.0.path(), path)).map_err(io::Error::other)?;
-    let pid_file = fs_err::canonicalize(home.folder())?.join(format!("lima/{}/ha.pid", folder::GUEST));
+    let pid_file = fs_err::canonicalize(home.folder())?.join(format!("lima/{}/ha.pid", zirbana_plan::GUEST));
     let agents = Command::new("pgrep").arg("-f").arg(format!("hostagent --pidfile {}", pid_file.display())).output()?;
     let running = Guest::Made { running: true, edits: None };
     assert!(held <= waited, "the second start entered `lima/start.lock` only once the first had left it");
