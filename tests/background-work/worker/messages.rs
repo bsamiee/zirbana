@@ -6,11 +6,11 @@ use std::collections::BTreeMap;
 use insta::assert_snapshot;
 use jiff::Timestamp;
 use rstest::rstest;
+use serde::Deserialize;
 use serde_json::error::Category;
 use serde_path_to_error::{Path, Segment};
 use zirbana_worker::{Answer, Call, Cancel, Complete, Envelope, Lease, Open, Outcome, Poll, PositiveDuration, Queue, Reason, Reply, Retry, Send, Source, Stop, Stream, Waited};
-
-use crate::cases::{Failed, decoded};
+use zirbana_worker_tests::{Failed, decoded};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -143,15 +143,49 @@ fn step_decodes_a_result_of_null_apart_from_no_result() -> Result<(), serde_path
 
 #[test]
 fn schema_states_the_default_and_bounds_of_each_field_an_opening_leaves_out() -> Result<(), Failed> {
-    let (open, stop) = (serde_json::to_value(schemars::schema_for!(Open))?, serde_json::to_value(schemars::schema_for!(Stop))?);
-    let length =
-        |schema: &serde_json::Value, pointer: &str| schema.pointer(pointer).map(|text| serde_path_to_error::deserialize::<_, PositiveDuration>(text.clone()).map(PositiveDuration::get)).transpose();
-    let attempts = open.pointer("/properties/retry/default/attempts").and_then(serde_json::Value::as_u64);
-    let bounds = ["minimum", "maximum"].map(|bound| open.pointer(&format!("/$defs/Attempts/{bound}")).and_then(serde_json::Value::as_u64));
-    let lengths = (length(&open, "/properties/retry/default/cap")?, length(&stop, "/properties/grace/default")?);
+    #[derive(Deserialize)]
+    struct Defaulted<T> {
+        default: T,
+    }
+    #[derive(Deserialize)]
+    struct Retried {
+        attempts: u64,
+        cap: PositiveDuration,
+    }
+    #[derive(Deserialize)]
+    struct Bounds {
+        minimum: u64,
+        maximum: u64,
+    }
+    #[derive(Deserialize)]
+    struct Definitions {
+        #[serde(rename = "Attempts")]
+        attempts: Bounds,
+    }
+    #[derive(Deserialize)]
+    struct OpenFields {
+        retry: Defaulted<Retried>,
+    }
+    #[derive(Deserialize)]
+    struct OpenSchema {
+        properties: OpenFields,
+        #[serde(rename = "$defs")]
+        definitions: Definitions,
+    }
+    #[derive(Deserialize)]
+    struct StopFields {
+        grace: Defaulted<PositiveDuration>,
+    }
+    #[derive(Deserialize)]
+    struct StopSchema {
+        properties: StopFields,
+    }
+    let open = serde_path_to_error::deserialize::<_, OpenSchema>(serde_json::to_value(schemars::schema_for!(Open))?)?;
+    let stop = serde_path_to_error::deserialize::<_, StopSchema>(serde_json::to_value(schemars::schema_for!(Stop))?)?;
+    let (retried, bounds) = (open.properties.retry.default, open.definitions.attempts);
     assert_eq!(
-        (attempts, bounds, lengths),
-        (Some(5), [Some(1), Some(2_147_483_646)], (Some(Duration::from_mins(5)), Some(Duration::from_secs(8)))),
+        (retried.attempts, [bounds.minimum, bounds.maximum], (retried.cap.get(), stop.properties.grace.default.get())),
+        (5, [1, 2_147_483_646], (Duration::from_mins(5), Duration::from_secs(8))),
         "5 attempts of 1 to 2,147,483,646 under a cap of 5 minutes, and a grace of 8 seconds"
     );
     Ok(())

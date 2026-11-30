@@ -7352,6 +7352,7 @@ dependencies = [
  "zirbana-supervisor",
  "zirbana-vendors",
  "zirbana-worker",
+ "zirbana-worker-tests",
 ]
 
 [[package]]

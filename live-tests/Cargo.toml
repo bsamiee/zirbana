@@ -59,6 +59,7 @@ zirbana-state.workspace = true
 zirbana-supervisor.workspace = true
 zirbana-vendors.workspace = true
 zirbana-worker = { workspace = true, features = ["postgres"] }
+zirbana-worker-tests.workspace = true
 age.workspace = true
 aws-sdk-iam.workspace = true
 aws-sdk-s3.workspace = true

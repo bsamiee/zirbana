@@ -7,9 +7,7 @@ use tokio::runtime::Builder;
 use tokio::time::error::Elapsed;
 use tokio::time::{self, Instant};
 use zirbana_worker::{Answer, Cancel, Code, Lease, Opened, Operation, OperationKind, Outcome, Poll, PositiveDuration, Reason, Reply, Worker, WorkerError};
-
-use crate::cases::{self, Failed, ONE, Opening as _, called, completed, decoded, work};
-use crate::{Memory, memory};
+use zirbana_worker_tests::{Failed, Memory, ONE, Opening as _, called, completed, decoded, memory, work};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -20,7 +18,7 @@ const EMPTY: &str = r#"{"payload":{}}"#;
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn heard(worker: &Worker, poll: Poll, start: Instant) -> Result<(Answer, Duration), Failed> {
-    let answer = time::timeout(Duration::from_hours(1), worker.poll(poll)).await.map_err(|Elapsed { .. }| Failed::Setup { reason: "no answer within an hour" })??;
+    let answer = time::timeout(Duration::from_hours(1), worker.poll(poll)).await??;
     Ok((answer, start.elapsed()))
 }
 
@@ -37,7 +35,7 @@ fn cancelled(answer: Answer) -> Option<Cancel> {
 
 #[tokio::test(start_paused = true)]
 async fn ready_work_goes_out_in_the_order_it_grows_visible_then_in_the_order_it_was_sent() -> Result<(), Failed> {
-    cases::ready_work_goes_out_in_the_order_it_grows_visible_then_in_the_order_it_was_sent(&Memory).await
+    zirbana_worker_tests::ready_work_goes_out_in_the_order_it_grows_visible_then_in_the_order_it_was_sent(&Memory).await
 }
 
 #[rstest]
@@ -45,31 +43,31 @@ async fn ready_work_goes_out_in_the_order_it_grows_visible_then_in_the_order_it_
 #[case::failed(Outcome::Failed)]
 #[tokio::test(start_paused = true)]
 async fn keyed_send_joins_the_work_its_key_holds_until_that_work_ends(#[case] outcome: Outcome) -> Result<(), Failed> {
-    cases::keyed_send_joins_the_work_its_key_holds_until_that_work_ends(&Memory, outcome).await
+    zirbana_worker_tests::keyed_send_joins_the_work_its_key_holds_until_that_work_ends(&Memory, outcome).await
 }
 
 #[tokio::test(start_paused = true)]
 async fn completion_naming_a_delivery_no_lease_holds_is_refused_and_changes_nothing() -> Result<(), Failed> {
-    cases::completion_naming_a_delivery_no_lease_holds_is_refused_and_changes_nothing(&Memory).await
+    zirbana_worker_tests::completion_naming_a_delivery_no_lease_holds_is_refused_and_changes_nothing(&Memory).await
 }
 
 #[tokio::test(start_paused = true)]
 async fn retry_reads_the_work_again_and_its_last_attempt_kills_it_with_cause_attempts() -> Result<(), Failed> {
-    cases::retry_reads_the_work_again_and_its_last_attempt_kills_it_with_cause_attempts(&Memory).await
+    zirbana_worker_tests::retry_reads_the_work_again_and_its_last_attempt_kills_it_with_cause_attempts(&Memory).await
 }
 
 #[tokio::test(start_paused = true)]
 async fn step_returns_its_first_result_to_its_replay_and_a_step_renamed_on_replay_diverges() -> Result<(), Failed> {
-    cases::step_returns_its_first_result_to_its_replay_and_a_step_renamed_on_replay_diverges(&Memory).await
+    zirbana_worker_tests::step_returns_its_first_result_to_its_replay_and_a_step_renamed_on_replay_diverges(&Memory).await
 }
 
 #[tokio::test(start_paused = true)]
 async fn wait_suspends_its_run_until_an_emission_of_its_name_wakes_it_with_the_event() -> Result<(), Failed> {
-    cases::wait_suspends_its_run_until_an_emission_of_its_name_wakes_it_with_the_event(&Memory).await
+    zirbana_worker_tests::wait_suspends_its_run_until_an_emission_of_its_name_wakes_it_with_the_event(&Memory).await
 }
 
 #[tokio::test(start_paused = true)]
-async fn step_recorded_as_null_answers_null_to_its_replay() -> Result<(), Failed> { cases::step_recorded_as_null_answers_null_to_its_replay(&Memory).await }
+async fn step_recorded_as_null_answers_null_to_its_replay() -> Result<(), Failed> { zirbana_worker_tests::step_recorded_as_null_answers_null_to_its_replay(&Memory).await }
 
 #[tokio::test(start_paused = true)]
 async fn replay_meeting_another_step_names_both_operations_by_kind_and_name() -> Result<(), Failed> {
@@ -171,7 +169,10 @@ async fn buffered_work_handed_past_its_timeout_is_cancelled_as_it_is_handed() ->
     let (worker, queue) = Memory.opened(r#","timeout":"2s""#).await?;
     queue.send(decoded(EMPTY)?).await?;
     queue.send(decoded(EMPTY)?).await?;
-    let Answer::Work(first) = worker.poll(Poll { slots: 2 }).await? else { return Err(Failed::Setup { reason: "a poll of two slots took no work" }) };
+    let first = match worker.poll(Poll { slots: 2 }).await? {
+        Answer::Work(first) => first,
+        answer @ (Answer::Cancel(_) | Answer::Shutdown) => return Err(Failed::Unworked { answer }),
+    };
     completed(&worker, &first, Outcome::Completed).await?;
     let handing = async {
         time::sleep_until(start + Duration::from_secs(3)).await;
@@ -188,13 +189,13 @@ async fn buffered_work_handed_past_its_timeout_is_cancelled_as_it_is_handed() ->
 }
 
 #[tokio::test(start_paused = true)]
-async fn shutdown_answers_once_each_call_of_its_handlers_has_answered() -> Result<(), Failed> { cases::shutdown_answers_once_each_call_of_its_handlers_has_answered(&Memory).await }
+async fn shutdown_answers_once_each_call_of_its_handlers_has_answered() -> Result<(), Failed> { zirbana_worker_tests::shutdown_answers_once_each_call_of_its_handlers_has_answered(&Memory).await }
 
 #[tokio::test(start_paused = true)]
 async fn schedule_over_a_memory_queue_enqueues_its_newest_slot_at_its_open() -> Result<(), Failed> {
     let slot = match Worker::open(decoded(r#"{"source":{"schedule":{"cron":"* * * * *","into":{"store":"memory"}}}}"#)?)? {
         Opened::Memory(worker, _queue) => decoded::<Timestamp>(work(&worker).await?.payload.get())?,
-        Opened::Postgres(_) => return Err(Failed::Setup { reason: "a memory schedule opened another store" }),
+        Opened::Postgres(_) => return Err(Failed::WrongStore),
     };
     let since = Timestamp::now().duration_since(slot);
     assert_eq!((since.is_negative(), since < SignedDuration::from_mins(1)), (false, true), "the newest minute at or before now, {since:#} before it");
@@ -321,7 +322,7 @@ async fn key_is_the_md5_of_its_job_and_name_written_as_a_uuid() -> Result<(), Fa
 #[test]
 fn worker_opened_outside_every_runtime_runs_on_the_cores_own() -> Result<(), Failed> {
     let (worker, queue) = memory("")?;
-    let awaiting = Builder::new_current_thread().build().map_err(|_unbuilt| Failed::Setup { reason: "no runtime to await on" })?;
+    let awaiting = Builder::new_current_thread().build()?;
     let (id, held) = awaiting.block_on(async { Ok::<_, Failed>((queue.send(decoded(EMPTY)?).await?, work(&worker).await?)) })?;
     assert_eq!(held.lease.id, id, "a send and a poll of a worker opened with no runtime current");
     Ok(())
@@ -329,13 +330,13 @@ fn worker_opened_outside_every_runtime_runs_on_the_cores_own() -> Result<(), Fai
 
 #[test]
 fn worker_whose_runtime_shut_down_answers_its_poll_with_the_end_of_its_task() -> Result<(), Failed> {
-    let opened = Builder::new_current_thread().enable_all().build().map_err(|_unbuilt| Failed::Setup { reason: "no runtime to open on" })?;
+    let opened = Builder::new_current_thread().enable_all().build()?;
     let (worker, _queue) = {
         let _entered = opened.enter();
         memory("")?
     };
     drop(opened);
-    let awaiting = Builder::new_current_thread().build().map_err(|_unbuilt| Failed::Setup { reason: "no runtime to await on" })?;
+    let awaiting = Builder::new_current_thread().build()?;
     assert_matches!(awaiting.block_on(worker.poll(ONE)), Err(WorkerError::Ended { source: Some(source) }) if source.is_cancelled(), "a poll once the runtime holding its task shut down");
     Ok(())
 }

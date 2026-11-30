@@ -13,15 +13,15 @@ use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use tokio::time::error::Elapsed;
 use tokio::time::{self, Instant};
-use zirbana_docker::{Docker, DockerError, observe_daemon, reached};
+use zirbana_docker::{Docker, DockerError, Project, labels, observe_daemon, reached};
 use zirbana_document::{Category, Generated, Member, Name, Refusal, ServiceMode, form};
 use zirbana_image::{Image, ImageError, acquire};
 use zirbana_worker::{
     Answer, Channel, Code, Disposition, Envelope, Home, Lease, Open, Opened, Outcome, Poll, PositiveDuration, Reason, Send, Sender, Stop, Swept, Worker, WorkerError, append, install, lift, reopen,
     retire, sweep, transfer, trim, version,
 };
+use zirbana_worker_tests::{ONE, Opening, Store, completed, decoded, work};
 
-use crate::cases::{ONE, Opening, Store, completed, decoded, work};
 use crate::endpoint::guested;
 
 #[derive(Debug, thiserror::Error)]
@@ -41,7 +41,7 @@ enum Failed {
     #[error(transparent)]
     Worker(#[from] WorkerError),
     #[error(transparent)]
-    Case(#[from] cases::Failed),
+    Case(#[from] zirbana_worker_tests::Failed),
     #[error(transparent)]
     Time(#[from] jiff::Error),
     #[error(transparent)]
@@ -115,8 +115,10 @@ async fn on<T>(case: &str, run: impl AsyncFnOnce(&Served) -> Result<T, Failed>) 
     let instance = unstarted.name.parse::<Name>()?;
     let formed = machined.services(&instance, ServiceMode::Deployed, &secrets).map_err(|missing| io::Error::other(format!("no secret {missing:?}")))?;
     let published = iter::once(("5432/tcp".to_owned(), Some(vec![PortBinding { host_ip: Some("127.0.0.1".to_owned()), host_port: Some(String::new()) }]))).collect();
+    let trial = Project::Fixture { label: unstarted.name.parse().map_err(io::Error::other)?, own: None };
     let body = ContainerCreateBody {
         image: Some(wanted.name.clone()),
+        labels: Some(labels(&trial)),
         cmd: Some(formed.first().command.iter().cloned().collect()),
         env: Some(formed.first().env.values().map(|(variable, value)| format!("{variable}={}", value.expose_secret())).collect()),
         host_config: Some(HostConfig { port_bindings: Some(published), ..HostConfig::default() }),
@@ -254,10 +256,10 @@ impl<'case> Opening for Postgres<'case> {
 
     const QUEUE: &str = "uploads";
 
-    fn opened(&self, fields: &str) -> impl Future<Output = Result<(Worker, Queued<'case>), cases::Failed>> {
+    fn opened(&self, fields: &str) -> impl Future<Output = Result<(Worker, Queued<'case>), zirbana_worker_tests::Failed>> {
         let opening = || {
             let opened = Worker::open(opened(self.url, "uploads", fields)?)?;
-            let Opened::Postgres(worker) = opened else { return Err(cases::Failed::Setup { reason: "a memory worker from an opening that names PostgreSQL" }) };
+            let Opened::Postgres(worker) = opened else { return Err(zirbana_worker_tests::Failed::WrongStore) };
             Ok((worker, Queued { pool: self.pool, sender: Sender::new(self.url)? }))
         };
         core::future::ready(opening())
@@ -266,7 +268,7 @@ impl<'case> Opening for Postgres<'case> {
 
 #[tokio::test]
 async fn ready_work_goes_out_in_the_order_it_grows_visible_then_in_the_order_it_was_sent() -> Result<(), Failed> {
-    stored("ordered", async |pool, url| Ok(cases::ready_work_goes_out_in_the_order_it_grows_visible_then_in_the_order_it_was_sent(&Postgres { pool, url }).await?)).await
+    stored("ordered", async |pool, url| Ok(zirbana_worker_tests::ready_work_goes_out_in_the_order_it_grows_visible_then_in_the_order_it_was_sent(&Postgres { pool, url }).await?)).await
 }
 
 #[rstest::rstest]
@@ -274,37 +276,40 @@ async fn ready_work_goes_out_in_the_order_it_grows_visible_then_in_the_order_it_
 #[case::failed(Outcome::Failed)]
 #[tokio::test]
 async fn keyed_send_joins_the_work_its_key_holds_until_that_work_ends(#[case] outcome: Outcome) -> Result<(), Failed> {
-    stored(&format!("keyed-{outcome:?}").to_lowercase(), async |pool, url| Ok(cases::keyed_send_joins_the_work_its_key_holds_until_that_work_ends(&Postgres { pool, url }, outcome).await?)).await
+    stored(&format!("keyed-{outcome:?}").to_lowercase(), async |pool, url| {
+        Ok(zirbana_worker_tests::keyed_send_joins_the_work_its_key_holds_until_that_work_ends(&Postgres { pool, url }, outcome).await?)
+    })
+    .await
 }
 
 #[tokio::test]
 async fn completion_naming_a_delivery_no_lease_holds_is_refused_and_changes_nothing() -> Result<(), Failed> {
-    stored("stranger", async |pool, url| Ok(cases::completion_naming_a_delivery_no_lease_holds_is_refused_and_changes_nothing(&Postgres { pool, url }).await?)).await
+    stored("stranger", async |pool, url| Ok(zirbana_worker_tests::completion_naming_a_delivery_no_lease_holds_is_refused_and_changes_nothing(&Postgres { pool, url }).await?)).await
 }
 
 #[tokio::test]
 async fn retry_reads_the_work_again_and_its_last_attempt_kills_it_with_cause_attempts() -> Result<(), Failed> {
-    stored("retry", async |pool, url| Ok(cases::retry_reads_the_work_again_and_its_last_attempt_kills_it_with_cause_attempts(&Postgres { pool, url }).await?)).await
+    stored("retry", async |pool, url| Ok(zirbana_worker_tests::retry_reads_the_work_again_and_its_last_attempt_kills_it_with_cause_attempts(&Postgres { pool, url }).await?)).await
 }
 
 #[tokio::test]
 async fn step_returns_its_first_result_to_its_replay_and_a_step_renamed_on_replay_diverges() -> Result<(), Failed> {
-    stored("replay", async |pool, url| Ok(cases::step_returns_its_first_result_to_its_replay_and_a_step_renamed_on_replay_diverges(&Postgres { pool, url }).await?)).await
+    stored("replay", async |pool, url| Ok(zirbana_worker_tests::step_returns_its_first_result_to_its_replay_and_a_step_renamed_on_replay_diverges(&Postgres { pool, url }).await?)).await
 }
 
 #[tokio::test]
 async fn shutdown_answers_once_each_call_of_its_handlers_has_answered() -> Result<(), Failed> {
-    stored("calls-end", async |pool, url| Ok(cases::shutdown_answers_once_each_call_of_its_handlers_has_answered(&Postgres { pool, url }).await?)).await
+    stored("calls-end", async |pool, url| Ok(zirbana_worker_tests::shutdown_answers_once_each_call_of_its_handlers_has_answered(&Postgres { pool, url }).await?)).await
 }
 
 #[tokio::test]
 async fn step_recorded_as_null_answers_null_to_its_replay() -> Result<(), Failed> {
-    stored("null", async |pool, url| Ok(cases::step_recorded_as_null_answers_null_to_its_replay(&Postgres { pool, url }).await?)).await
+    stored("null", async |pool, url| Ok(zirbana_worker_tests::step_recorded_as_null_answers_null_to_its_replay(&Postgres { pool, url }).await?)).await
 }
 
 #[tokio::test]
 async fn wait_suspends_its_run_until_an_emission_of_its_name_wakes_it_with_the_event() -> Result<(), Failed> {
-    stored("wait", async |pool, url| Ok(cases::wait_suspends_its_run_until_an_emission_of_its_name_wakes_it_with_the_event(&Postgres { pool, url }).await?)).await
+    stored("wait", async |pool, url| Ok(zirbana_worker_tests::wait_suspends_its_run_until_an_emission_of_its_name_wakes_it_with_the_event(&Postgres { pool, url }).await?)).await
 }
 
 // --- [FENCES]
@@ -1208,7 +1213,5 @@ async fn a_lift_waits_on_an_open_writer_of_jobs_and_on_no_reader_so_a_lease_past
 
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
-#[path = "../../tests/background-work/worker/cases.rs"]
-mod cases;
 #[path = "support/endpoint.rs"]
 mod endpoint;

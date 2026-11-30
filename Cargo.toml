@@ -31,6 +31,7 @@ zirbana-supervisor = { path = "crates/hosts/supervisor" }
 zirbana-vendors = { path = "crates/integrations/vendors" }
 zirbana-state = { path = "crates/reconciliation/state" }
 zirbana-worker = { path = "crates/background-work/worker" }
+zirbana-worker-tests = { path = "tests/background-work/worker" }
 
 # --- [ERRORS]
 
