@@ -338,7 +338,7 @@ Deep-mining pass reads:
 - `apple/containerization` `Sources/Containerization/LinuxContainer.swift`, `vminitd/`
 - `libkrun/libkrun` `src/vmm/src/builder.rs`
 
-Strongest peer: Lima, which Zirbana runs as is. Zirbana's own work: the guest file, sizes, release, start at login, and restart as plan steps, already built. Linking libkrun or `objc2-virtualization` would replace `limactl` with a VMM in the engine's process, a trial owed before any ruling. Reshapes nothing built: `crates/drivers/src/docker/guest.rs` and `crates/planner/src/docker/guest.rs` hold Lima's form, which `research/lima-alone.md` tried.
+Strongest peer: Lima, which Zirbana runs as is. Zirbana's own work: the guest file, sizes, release, start at login, and restart as plan steps, already built. Linking libkrun or `objc2-virtualization` would replace `limactl` with a VMM in the engine's process, a trial owed before any ruling. Reshapes nothing built: `crates/drivers/src/docker/guest.rs` and `crates/planner/src/docker/guest.rs` hold Lima's form, which a trial ran with no Colima.
 
 ## [05]-[BUILDS_AND_IMAGES]
 
