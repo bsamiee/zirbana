@@ -10,11 +10,10 @@ use quick_xml::escape::unescape;
 use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::reader::Reader;
 use quick_xml::writer::Writer;
-use zirbana_document::{CommandLine, Daemon, Limits, Logs};
+use zirbana_document::{CommandLine, Daemon, Limits, Logs, Os, Restart, Scope, Size, Stop};
 use zirbana_resolver::Keep;
-use zirbana_types::{Os, Restart, Scope, Size, Stop};
 
-use super::{Filed, path};
+use super::Filed;
 use crate::tend::MINUTES;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
@@ -55,7 +54,7 @@ pub(super) fn job(name: &str, program: &str, daemon: &Daemon<Keep, Scope>, log: 
         on: (),
     } = daemon;
     let files = || files.map(|files| Value::Dict(BTreeMap::from([("NumberOfFiles".into(), Value::Integer(files.get().into()))])));
-    let variables = iter::once(("PATH", path(Os::Macos))).chain(env.iter().map(|(key, value)| (key.as_ref(), value.as_str())));
+    let variables = iter::once(("PATH", Os::Macos.default_path())).chain(env.iter().map(|(key, value)| (key.as_ref(), value.as_str())));
     let alive = match restart {
         Restart::Never => None,
         Restart::OnFailure => Some(Value::Dict(BTreeMap::from([("SuccessfulExit".into(), Value::Bool(false))]))),

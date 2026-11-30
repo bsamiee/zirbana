@@ -2,8 +2,7 @@ use std::collections::BTreeSet;
 
 use nonempty_collections::nebts;
 use rstest::rstest;
-use zirbana_document::{Named, Objects, Process, Queue, Receive, Request, Steady, Stream, given};
-use zirbana_types::{By, Field, Id, Key, Kind, Name, Owner, Refusal, Stop, Subject};
+use zirbana_document::{By, Field, Id, Key, Kind, Name, Named, Objects, Owner, Process, Queue, Receive, Refusal, Request, Steady, Stop, Stream, Subject, given};
 
 use crate::document::{assert_refusals, assert_refused_at, checked, decode, thing};
 
@@ -128,7 +127,7 @@ fn every_broken_rule_of_every_app_is_reported_together() -> Result<(), Refusal> 
         Refusal::Unresolved { subject: variable("portfolio", "API_URL")?, names: owner("portfolio", "apiUrl")?, within: Box::new(portfolio.clone()) },
         Refusal::Unhonored { subject: Box::new(variable("portfolio", "STRIPE_KEY")?), field: Field::Env(Key::try_new("stripeKey")?), by: By::Secret, within: Box::new(Subject::Backend) },
         Refusal::Duplicate { subject: variable("portfolio", "SOURCE")?, by: nebts![Subject::Backend, owner("portfolio", "eventsApp")?] },
-        Refusal::Duplicate { subject: variable("resize", zirbana_catalog::SOURCE_DATE_EPOCH)?, by: nebts![Subject::Backend, owner("resize", "epoch")?] },
+        Refusal::Duplicate { subject: variable("resize", zirbana_document::SOURCE_DATE_EPOCH)?, by: nebts![Subject::Backend, owner("resize", "epoch")?] },
         Refusal::Unhonored { subject: Box::new(owner("portfolio", "jobs")?), field: Field::Database, by: By::Databases, within: Box::new(Subject::Backend) },
         Refusal::Unresolved { subject: owner("portfolio", "imports")?, names: owner("portfolio", "warehouse")?, within: Box::new(portfolio) },
         Refusal::Duplicate { subject: queue("uploads")?, by: nebts![owner("portfolio", "uploads")?, owner("resize", "inbox")?] },

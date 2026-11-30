@@ -1,7 +1,7 @@
 use core::num::NonZero;
 
+use zirbana_document::{Ready, Scope};
 use zirbana_drivers::supervisor::{On, answered};
-use zirbana_types::{Ready, Scope};
 
 use crate::error::EngineError;
 use crate::host::{SYSTEM, runtime};

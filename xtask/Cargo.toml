@@ -26,7 +26,6 @@ thiserror.workspace = true
 validated.workspace = true
 zirbana-codegen.workspace = true
 zirbana-document.workspace = true
-zirbana-types.workspace = true
 
 [dev-dependencies]
 rstest.workspace = true

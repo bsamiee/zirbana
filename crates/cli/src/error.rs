@@ -12,14 +12,11 @@ use nonempty_collections::NEVec;
 use sysexits::ExitCode;
 use tokio_util::codec::LinesCodecError;
 use tracing_subscriber::filter::ParseError;
-use zirbana_catalog::Member;
+use zirbana_document::{Category, Form, Generated, Kind, Label, Member, Name, Owner, Refusal, cloudflare, doppler, reserved};
 use zirbana_drivers::{At, Call, DriverError};
 use zirbana_planner::PlanError;
 use zirbana_planner::docker::access::GROUP;
-use zirbana_planner::session::Label;
-use zirbana_providers::{cloudflare, doppler};
 use zirbana_store::StoreError;
-use zirbana_types::{Category, Form, Generated, Kind, Name, Owner, Refusal, reserved};
 
 use crate::commands::emit::{Language, Output};
 use crate::resources::cargo::Unrooted;

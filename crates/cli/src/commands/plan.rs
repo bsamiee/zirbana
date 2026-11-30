@@ -3,7 +3,7 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use clap::builder::ValueParser;
-use zirbana_document::{Document, Environment, Source};
+use zirbana_document::{Document, Environment, Form, Kind, LOCAL, Name, Os, Served, Slot, Source, Subject, literal, reserved};
 use zirbana_drivers::docker::{Docker, guest, observed};
 use zirbana_drivers::locked;
 use zirbana_drivers::secrets::{Downloaded, downloaded};
@@ -12,9 +12,8 @@ use zirbana_planner::docker::guest::Guest;
 use zirbana_planner::docker::{Steps, project};
 use zirbana_planner::folder::{Home, Own, kept};
 use zirbana_planner::plan::{Local, Plan, unheld};
-use zirbana_planner::supervisor::{located, path};
+use zirbana_planner::supervisor::located;
 use zirbana_resolver::{Resources, resolved};
-use zirbana_types::{Form, Kind, LOCAL, Name, Os, Served, Slot, Subject, literal, reserved};
 
 use super::apply::carried_guest;
 use super::emit::{Written, emitted};
@@ -53,7 +52,7 @@ pub(crate) fn targeted() -> ValueParser {
 pub(crate) async fn local(written: &Written, document: &Document, host: &Host, bound: NonZero<usize>, mode: Mode) -> Result<(Local, Option<Docker>), EngineError> {
     let (home, environment, refused) = (&host.home.home, literal!(Name, LOCAL), |refusals| written.refused(document, None, refusals));
     let Resources { containers, daemons: stated, instances: _ } = resolved(document, SYSTEM).map_err(refused)?;
-    let found = supervisor::found(On::Here(SYSTEM), path(SYSTEM), &stated, bound).await?;
+    let found = supervisor::found(On::Here(SYSTEM), SYSTEM.default_path(), &stated, bound).await?;
     let supervised = located(stated, &found, &Subject::Local).map_err(refused)?;
     let install = install(host, &supervised).await?;
     let applying = matches!(mode, Mode::Apply);

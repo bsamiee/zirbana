@@ -14,14 +14,12 @@ use serde::de::value::{self, MapAccessDeserializer, SeqAccessDeserializer};
 use serde::de::{self, Error as _, IntoDeserializer as _, MapAccess, SeqAccess, Unexpected};
 use serde::{Deserialize, Deserializer};
 use serde_with::{DeserializeAs as _, MapPreventDuplicates, SetPreventDuplicates, serde_as};
-use zirbana_providers::serves;
-use zirbana_types::{
-    By, Category, Domain, Duration, ExternallyTagged, Field, Form, Host, HttpPath, Id, Key, Kind, Lifetime, Name, Owner, Part, ProcessReference, Refusal, Restart, Role, Row, Rule, Secret, Served,
-    Subject, Tagged, Text, Thing, ZoneId, grouped, literal, repeated,
-};
 
+use crate::decode::{duplicates, unhonored};
 use crate::{
-    App, Binary, Bucket, Capacity, Container, Daemon, Document, Member, Named, Process, Program, ROOT_KEY, Request, Setting, UserName, Zone, duplicates, machine_key, shared, unhonored, variable,
+    App, Binary, Bucket, By, Capacity, Category, Container, Daemon, Document, Domain, Duration, ExternallyTagged, Field, Form, Host, HttpPath, Id, Key, Kind, Lifetime, MemberOverride, Name, Named,
+    Owner, Part, Process, ProcessReference, Program, ROOT_KEY, Refusal, Request, Restart, Role, Row, Rule, Secret, Served, Setting, Subject, Tagged, Text, Thing, UserName, VariableName, Zone, ZoneId,
+    grouped, literal, machine_key, repeated, serves, shared,
 };
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -99,7 +97,7 @@ pub struct Environment {
     pub forms: Vec<Form> = Vec::new(),
     #[schemars(description = "Member serving each category in place of the catalog's default.")]
     #[serde(default)]
-    pub members: Vec<Member> = Vec::new(),
+    pub members: Vec<MemberOverride> = Vec::new(),
     #[schemars(description = "Bucket every stateful part of this environment backs up into, where the plan warns of none.")]
     pub backup: Option<Bucket> = None,
     #[schemars(description = "Instances that need their own values, each replacing the instance its member derives here.")]
@@ -466,7 +464,7 @@ pub(crate) fn broken(document: &Document) -> impl Iterator<Item = Refusal> {
     let engine = iter::once((literal!(VariableName, ROOT_KEY), Subject::Backend)).chain(keyed).collect::<BTreeMap<_, _>>();
     let secrets = apps.iter().flat_map(|app| {
         let secret = app.settings.iter().filter(|(_, setting)| **setting == Setting::Secret);
-        secret.map(|(key, _)| (variable(key), Subject::Owner(Owner::App { app: app.id.clone(), key: key.clone() })))
+        secret.map(|(key, _)| (VariableName::from(key), Subject::Owner(Owner::App { app: app.id.clone(), key: key.clone() })))
     });
     let held = engine.iter().map(|(name, holder)| (name.clone(), holder.clone())).chain(secrets.filter(|(name, _)| engine.contains_key(name)));
     let taken = repeated(held).into_iter().map(|(name, by)| Refusal::Duplicate { subject: Subject::Secret(Secret::Named(name)), by });

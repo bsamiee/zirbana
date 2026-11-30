@@ -1,14 +1,12 @@
-#![feature(default_field_values, deref_patterns, iterator_try_collect)]
-
 use core::str::FromStr;
 
 use itertools::Itertools as _;
 use nonempty_collections::{NEBTreeSet, NEVec};
 use schemars::JsonSchema;
 use serde::Deserialize;
-use serde_path_to_error::Error;
 use serde_with::DeserializeFromStr;
-use zirbana_types::{By, Field, Fill, Form, Name, Refusal, Role, Rule, Subject, read};
+
+use crate::{App, By, DocumentError, Environment, Field, Fill, Form, Local, Name, Network, Refusal, Role, Rule, Subject, app, environment, read, slots};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -56,16 +54,6 @@ impl Document {
     pub fn bucketed(&self) -> bool { slots::stored(&self.forms) && self.environments.iter().any(|held| !held.machines.is_empty()) }
 }
 
-// --- [ERRORS] --------------------------------------------------------------------------
-
-#[derive(Debug, thiserror::Error)]
-pub enum DocumentError {
-    #[error(transparent)]
-    Shape(#[from] Error<serde_json::Error>),
-    #[error("{}", refusals.iter().format("\n"))]
-    Rules { document: Box<Document>, refusals: NEVec<Refusal> },
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub fn decoded(text: &[u8]) -> Result<Document, DocumentError> {
@@ -106,16 +94,4 @@ macro_rules! described {
     )+};
 }
 
-mod app;
-mod environment;
-mod local;
-mod request;
-mod slots;
-
-// --- [EXPORTS] -------------------------------------------------------------------------
-
-pub use app::{App, Image, Need, Process, ROOT_KEY, Setting, Source, Steady, folder, given, machine_key, processes, variable};
-pub use environment::{Environment, Instance, Machine, Move, On, Place, Route, Scheduling, Serve, Set, Ssh, Target, Weekday, Window, answered};
-pub use local::{Absolute, Bare, Binary, CommandLine, Container, Daemon, Docker, DockerStart, Limits, Local, Logs, Program, UserName, WorkingDirectory};
-pub use request::{BucketOption, Identity, Named, Objects, Queue, Receive, Redirect, Request, Stream, holds, shared};
-pub use slots::{Bucket, Capacity, Member, Network, Zone};
+pub(crate) use described;

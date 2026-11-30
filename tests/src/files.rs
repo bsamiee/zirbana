@@ -11,8 +11,8 @@ use std::thread;
 use nonempty_collections::nev;
 use serde_json::Value;
 use tokio::runtime::{Builder, Handle};
+use zirbana_document::{Name, Refusal, read};
 use zirbana_store::{Lost, Record, StoreError, Stored, files, updated, written};
-use zirbana_types::{Name, Refusal, read};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 

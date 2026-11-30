@@ -14,8 +14,7 @@ use rand::rngs::SysRng;
 use tokio::net::UnixStream;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::codec::{Framed, LinesCodec};
-use zirbana_catalog::{Extension, MachineForm, Member, Reach, Use, form, instance, interface, ports};
-use zirbana_document::{Container, Document};
+use zirbana_document::{Category, Container, Document, Extension, LOCAL, Label, MachineForm, Member, Name, Routing, ServiceMode, form, instance, interface, literal, ports};
 use zirbana_drivers::docker::{Docker, changed, observed};
 use zirbana_drivers::share::postgres::read;
 use zirbana_drivers::share::{Procedure, carried, planned};
@@ -24,11 +23,9 @@ use zirbana_executor::{Drivers as _, applied};
 use zirbana_planner::PlanError;
 use zirbana_planner::docker::{Formed, Observed, Steps, endpoint, name, project, published};
 use zirbana_planner::folder::{Home, Own, Subfolder, kept};
-use zirbana_planner::session::Label;
 use zirbana_planner::share::{Row, Wanted, roles, worked};
 use zirbana_resolver::{Instance, Keep, Resources, Share, ShareKind, resolved};
 use zirbana_store::{Holds, Part, Record, Replaced, StoreError, drawn, ported, shared, updated};
-use zirbana_types::{Category, LOCAL, Name, literal};
 
 use super::apply::{Here, guested};
 use super::emit::emitted;
@@ -108,7 +105,7 @@ pub(crate) async fn started(document: &Document, host: &Host, containers: &[Cont
         asked.collect::<Vec<_>>()
     });
     let asks = asks.collect::<Vec<_>>();
-    let fronted = instances.iter().filter(|stated| matches!(interface(stated.category).reach, Reach::Proxied));
+    let fronted = instances.iter().filter(|stated| matches!(interface(stated.category).routing, Routing::Proxied));
     let unlocked = fronted.flat_map(|stated| stated.shares.iter().map(|share| (instance(stated.category), share)));
     let unlocked = unlocked.filter(|(_, share)| matches!(share.kind, ShareKind::Bucket { lock: false }));
     let unlocked = unlocked.map(|(of, share)| (of, share.spelling.clone())).collect::<Vec<_>>();
@@ -165,10 +162,10 @@ pub(crate) async fn started(document: &Document, host: &Host, containers: &[Cont
         }
         let formed = wanting.iter().map(|asking| {
             let stored = record.instances.get(&asking.instance).ok_or_else(|| unrecorded(&asking.instance))?;
-            let machine = asking.form.machine(&asking.instance, Use::Deployed, &stored.secrets);
-            let machine = machine.map_err(|secrets| EngineError::Undrawn { instance: asking.instance.clone(), secrets })?;
+            let services = asking.form.services(&asking.instance, ServiceMode::Deployed, &stored.secrets);
+            let services = services.map_err(|secrets| EngineError::Undrawn { instance: asking.instance.clone(), secrets })?;
             let (instance, category, member) = (asking.instance.clone(), asking.category, asking.member);
-            Ok::<_, EngineError>(Formed { instance, category, member, machine, ports: &stored.ports })
+            Ok::<_, EngineError>(Formed { instance, category, member, services, ports: &stored.ports })
         });
         let machines = zirbana_planner::docker::parts(&project, formed.collect::<Result<Vec<_>, _>>()?, containers, &daemon)?;
         Ok((record, steps(host, &project, containers, &machines, &observed, daemon.gateway, bound).await?))

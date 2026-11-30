@@ -3,9 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use heck::AsUpperCamelCase;
-use zirbana_catalog::{Property, Widening, secret};
-use zirbana_document::{App, Need, Setting, variable};
-use zirbana_types::{Category, Key, Name, VariableName};
+use zirbana_document::{App, Category, ClientType, Key, Name, Need, Property, Setting, VariableName, secret};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -75,12 +73,12 @@ pub(crate) fn reads(app: &App, needs: &[(&Key, Need<'_>)]) -> BTreeSet<Read> {
     needed.chain(app.settings.values().map(|_| Read::Text)).collect()
 }
 
-pub(crate) fn settings(app: &App) -> impl Iterator<Item = (&Key, VariableName, bool)> { app.settings.iter().map(|(key, setting)| (key, variable(key), matches!(setting, Setting::Secret))) }
+pub(crate) fn settings(app: &App) -> impl Iterator<Item = (&Key, VariableName, bool)> { app.settings.iter().map(|(key, setting)| (key, VariableName::from(key), matches!(setting, Setting::Secret))) }
 
 #[expect(clippy::expect_used, reason = "A request holds text, numbers, words, and UTF-8 folders alone, each of which JSON writes")]
 pub(crate) fn request(need: &Need<'_>) -> String { serde_json::to_string(&*need.request).expect("a request in its document form") }
 
-pub(crate) fn record(category: Category, widening: Option<Widening>) -> String {
+pub(crate) fn record(category: Category, widening: Option<ClientType>) -> String {
     let named = AsUpperCamelCase(category.to_string());
     match widening {
         Some(widening) => format!("{named}{}", AsUpperCamelCase(widening.to_string())),

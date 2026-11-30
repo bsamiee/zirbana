@@ -17,14 +17,13 @@ use tokio::net::{TcpStream, UnixListener, UnixStream};
 use tokio::process::Command;
 use tokio::task::JoinSet;
 use tokio::time;
-use zirbana_document::{Daemon, decoded};
+use zirbana_document::{Daemon, Os, Scope, decoded};
 use zirbana_drivers::docker::{Docker, local, reached};
 use zirbana_drivers::supervisor::{On, shown};
 use zirbana_planner::docker::endpoint;
 use zirbana_planner::folder::Home;
 use zirbana_planner::supervisor::Status;
 use zirbana_resolver::{Keep, Resources, resolved};
-use zirbana_types::{Os, Scope};
 
 use self::endpoint::{SYSTEM, guested};
 

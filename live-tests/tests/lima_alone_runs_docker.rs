@@ -17,13 +17,13 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::runtime::{Builder, Runtime};
 use tokio::time::Instant;
+use zirbana_document::{Name, Os, Size};
 use zirbana_drivers::docker::guest::{carried, observed, prepared};
 use zirbana_drivers::docker::{Docker, reached};
 use zirbana_drivers::{DriverError, locked};
 use zirbana_planner::docker::guest::{Guest, NAME, file, guest};
 use zirbana_planner::folder::{self, Own, kept};
 use zirbana_planner::supervisor::{Status, files, prefixed, shown};
-use zirbana_types::{Name, Os, Size};
 
 use crate::support::{awaited, daemon};
 

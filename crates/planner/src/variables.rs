@@ -7,10 +7,9 @@ use itertools::{Either, Itertools as _};
 use nonempty_collections::NEVec;
 use secrecy::{ExposeSecret as _, SecretString};
 use url::Url;
-use zirbana_catalog::{Base, Member, Property, REGION, Reach, interface, ports};
-use zirbana_document::{App, Need, Queue, Request, Source, given, shared};
+use zirbana_document::seaweedfs::REGION;
+use zirbana_document::{App, Base, Category, Kind, Member, Name, Need, Owner, Property, Queue, Request, Routing, Source, VariableName, given, interface, ports, reserved, shared};
 use zirbana_resolver::{Home, Instance, Share, ShareKind, spelled};
-use zirbana_types::{Category, Kind, Name, Owner, VariableName, reserved};
 
 use crate::PlanError;
 
@@ -48,7 +47,7 @@ pub fn needed(app: &App, instances: Vec<Instance>) -> Vec<Instance> {
     let sends = |share: &Share| homed(&share.kind).any(|(_, senders)| senders.iter().any(own));
     let holds = |instance: &Instance| instance.shares.iter().any(|share| own(&share.owner) || sends(share));
     let (held, rest): (Vec<_>, Vec<_>) = instances.into_iter().partition(holds);
-    let proxied = held.iter().any(|instance| matches!(interface(instance.category).reach, Reach::Proxied));
+    let proxied = held.iter().any(|instance| matches!(interface(instance.category).routing, Routing::Proxied));
     let fronting = rest.into_iter().filter(|instance| proxied && matches!(instance.category, Category::ReverseProxy));
     iter::chain(held, fronting).collect()
 }
@@ -76,7 +75,7 @@ pub fn connected(app: &App, needed: &[Instance], kept: &BTreeMap<Name, Serving<'
             Request::Postgres(_) | Request::Bucket(_) | Request::Cache | Request::Kv | Request::Stream(_) | Request::Identity(_) => &owner,
         };
         let (holding, member) = holders.get(holder).map_or((category, member), |held| (held.category, held.placed));
-        let instance = zirbana_catalog::instance(holding);
+        let instance = zirbana_document::instance(holding);
         let served = kept.get(&instance).ok_or_else(|| PlanError::Unrecorded { instance: instance.clone() })?;
         let unlogged = |login: &str| PlanError::Unlogged { instance: instance.clone(), spelling: login.to_owned() };
         let password = |login: &str| match served.credentials.get(login) {

@@ -5,7 +5,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 
 use rstest::rstest;
-use zirbana_types::{Folder, Http, HttpPath, Id, Key, Kind, Name, Probe, Ready, Refusal, Rule, VariableName};
+use zirbana_document::{Folder, Http, HttpPath, Id, Key, Kind, Name, Probe, Ready, Refusal, Rule, VariableName};
 
 // --- [IDENTITIES] ----------------------------------------------------------------------
 

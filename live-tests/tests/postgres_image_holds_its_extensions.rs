@@ -14,10 +14,9 @@ use nonempty_collections::{IntoNonEmptyIterator as _, NonEmptyIterator as _};
 use secrecy::{ExposeSecret as _, SecretString};
 use strum::VariantArray as _;
 use tokio::time::{self, Instant};
-use zirbana_catalog::{Extension, Machine, Member, Unit, Use, form};
+use zirbana_document::{Category, Extension, Generated, Member, Name, Probe, Ready, Service, ServiceMode, form};
 use zirbana_drivers::docker::{changed, daemon, reached};
 use zirbana_planner::docker::{Change, Wanted, image};
-use zirbana_types::{Category, Generated, Name, Probe, Ready};
 
 use crate::endpoint::guested;
 
@@ -69,7 +68,7 @@ async fn served<T>(case: &str, fronted: bool, run: impl AsyncFnOnce(&Docker, &st
             Err(error) => Err(error),
         }
     };
-    let started = async |name: &str, container: &Unit| {
+    let started = async |name: &str, container: &Service| {
         let body = ContainerCreateBody {
             image: Some(wanted.name.clone()),
             cmd: Some(container.command.iter().cloned().collect()),
@@ -109,7 +108,7 @@ async fn served<T>(case: &str, fronted: bool, run: impl AsyncFnOnce(&Docker, &st
         docker.create_network(NetworkCreateRequest { name: server.clone(), ..NetworkCreateRequest::default() }).await?;
         let secrets = BTreeMap::from([(Generated::Password, SecretString::from(PASSWORD))]);
         let member = form(Category::RelationalDatabase, Member::Postgres).ok_or_else(|| io::Error::other("the catalog gives PostgreSQL no machine form"))?;
-        let Machine { units: laid } = member.machine(&instance, Use::Deployed, &secrets).map_err(|missing| io::Error::other(format!("the form lacks {missing:?}")))?;
+        let laid = member.services(&instance, ServiceMode::Deployed, &secrets).map_err(|missing| io::Error::other(format!("the form lacks {missing:?}")))?;
         let (database, pool) = (laid.first(), laid.get(1));
         started(&server, database).await?;
         settled(&database.ready).await?;

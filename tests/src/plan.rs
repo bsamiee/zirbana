@@ -6,14 +6,14 @@ use bollard_stubs::models::{ContainerCreateBody, ContainerUpdateBody, NetworkCre
 use nonempty_collections::{NEVec, nev};
 use oci_spec::OciSpecError;
 use rstest::rstest;
-use zirbana_document::DocumentError;
+use zirbana_document::{DocumentError, Refusal, Registry, Scope, Secret, Subject, literal};
 use zirbana_planner::docker::guest::Guest;
 use zirbana_planner::docker::{self, Image, Steps, Wanted};
 use zirbana_planner::folder::Home;
 use zirbana_planner::plan::{Install, Local, Plan, installed, unheld};
 use zirbana_planner::supervisor::{Act, Change, File, Kind, State, tend};
 use zirbana_resolver::placed;
-use zirbana_types::{AuthConfig, AuthConfigError, Refusal, Registry, Scope, Secret, Subject, literal};
+use zirbana_types::{AuthConfig, AuthConfigError};
 
 use crate::document::decode;
 

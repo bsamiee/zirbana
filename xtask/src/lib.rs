@@ -157,7 +157,7 @@ pub fn run(command: Command, root: &Path) -> Result<(), XtaskError> {
             let (wanted, walked) = generated(root)?;
             let manifest = Path::new(JAVASCRIPT).join("package.json");
             let stated = fs_err::read(root.join(&manifest))?;
-            let Manifest { version } = zirbana_types::read(&stated).map_err(|source| XtaskError::Manifest { path: manifest.clone(), source })?;
+            let Manifest { version } = zirbana_document::read(&stated).map_err(|source| XtaskError::Manifest { path: manifest.clone(), source })?;
             let versioned = (version != VERSION).then_some(Ok(Drift::Version { path: manifest, found: version }));
             let compared = wanted.into_iter().filter_map(|(path, text)| match fs_err::read(root.join(&path)) {
                 Ok(found) => (found != text.as_bytes()).then_some(Ok(Drift::Stale { path })),

@@ -11,9 +11,8 @@ use serde::de::{self, MapAccess};
 use serde::{Deserialize, Serialize};
 use serde_with::{SetPreventDuplicates, TryFromInto, serde_as};
 use strum::{IntoStaticStr, VariantArray};
-use zirbana_types::{Duration, ExternallyTagged, Folder, Generated, Name, Probe, Ready, Signal, Stop, Tagged};
 
-use crate::{Built, Digests, Machine, Unit, Upload, Use};
+use crate::{Digests, Duration, ExternallyTagged, Folder, Generated, ImageBuild, Name, Probe, Ready, Service, ServiceMode, Signal, Stop, Tagged, Upload};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -80,7 +79,22 @@ pub enum Extension {
     Xml2,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::VariantArray)]
+pub enum EngineRole {
+    Migrator,
+    Mover,
+}
+
 // --- [CONSTANTS] -----------------------------------------------------------------------
+
+pub const ENGINE_ROLE_SUFFIX: usize = {
+    let (mut longest, mut rest) = (0, EngineRole::VARIANTS);
+    while let [role, others @ ..] = rest {
+        longest = if suffix(*role).len() > longest { suffix(*role).len() } else { longest };
+        rest = others;
+    }
+    longest
+};
 
 pub const MAX_IDENTIFIER_LENGTH: usize = 63;
 
@@ -94,7 +108,7 @@ pub(crate) const VOLUME: &str = "/var/lib/postgresql";
 
 pub(crate) const PORTS: [NonZero<u16>; 2] = [NonZero::new(5432).unwrap(), NonZero::new(6432).unwrap()];
 
-pub(crate) const BUILT: Built = Built {
+pub(crate) const IMAGE_BUILD: ImageBuild = ImageBuild {
     repositories: NESlice::try_from_slice(&["ghcr.io/bsamiee/zirbana-postgres:19", "docker.io/bsamiee/zirbana-postgres:19"]).unwrap(),
     base: "public.ecr.aws/docker/library/postgres:19@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e",
     toolchain: "public.ecr.aws/docker/library/golang:1.27.4-trixie@sha256:430985542100b871e108ccc00e8dcc5eef08ca14ee5825e98ebf563d8ffec4ee",
@@ -164,7 +178,17 @@ impl<'de> Tagged<'de> for Structure {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn machine(instance: &Name, serving: Use, secrets: &BTreeMap<Generated, SecretString>) -> Machine {
+#[must_use]
+pub fn engine_role(spelling: &str, role: EngineRole) -> String { format!("{spelling}{}", suffix(role)) }
+
+const fn suffix(role: EngineRole) -> &'static str {
+    match role {
+        EngineRole::Migrator => "_owner",
+        EngineRole::Mover => "_mover",
+    }
+}
+
+pub(crate) fn services(instance: &Name, serving: ServiceMode, secrets: &BTreeMap<Generated, SecretString>) -> NEVec<Service> {
     const SETTINGS: [&str; 2] = ["shared_preload_libraries=pg_stat_statements,auto_explain,pg_textsearch", "auto_explain.log_min_duration=1s"];
     const UNKEPT: [&str; 3] = ["fsync=off", "synchronous_commit=off", "full_page_writes=off"];
     const INI: &str = "/etc/pgbouncer/pgbouncer.ini";
@@ -172,8 +196,8 @@ pub(crate) fn machine(instance: &Name, serving: Use, secrets: &BTreeMap<Generate
     let [port, pooler] = PORTS;
     let password = &secrets[&Generated::Password];
     let unkept: &[&str] = match serving {
-        Use::Deployed => &[],
-        Use::Fixture => &UNKEPT,
+        ServiceMode::Deployed => &[],
+        ServiceMode::Fixture => &UNKEPT,
     };
     let upload = |path, text: String| Upload { path, uid: 999, gid: 999, bytes: text.into_bytes().into() };
     let ini = format!(
@@ -192,7 +216,7 @@ ignore_startup_parameters = extra_float_digits
     );
     let settings = iter::chain(SETTINGS, unkept.iter().copied()).flat_map(|setting| ["-c", setting]).map(str::to_owned);
     let userlist = format!("\"postgres\" \"{}\"\n", password.expose_secret().replace('"', "\"\""));
-    let server = Unit {
+    let server = Service {
         command: NEVec::from(("postgres".to_owned(), settings.collect())),
         env: BTreeMap::from([(Generated::Password, ("POSTGRES_PASSWORD", password.clone()))]),
         port,
@@ -201,7 +225,7 @@ ignore_startup_parameters = extra_float_digits
         stop: Stop { within: Duration::from_secs(const { NonZero::new(60).unwrap() }), .. },
         ..
     };
-    let pgbouncer = Unit {
+    let pgbouncer = Service {
         name: Some(POOLER),
         command: nev!["sh".to_owned(), "-c".to_owned(), format!("ulimit -n \"$(ulimit -Hn)\" && exec pgbouncer {INI}")],
         user: Some("postgres"),
@@ -211,5 +235,5 @@ ignore_startup_parameters = extra_float_digits
         uploads: vec![upload(INI, ini), upload(USERLIST, userlist), upload(LIMITS, String::new())],
         ..
     };
-    Machine { units: nev![server, pgbouncer] }
+    nev![server, pgbouncer]
 }

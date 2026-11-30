@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf, StripPrefixError};
 
 use serde::Deserialize;
 use serde_with::serde_as;
-use zirbana_types::Text;
+use zirbana_document::Text;
 
 use super::DEBIAN;
 use super::closure::{Closure, ClosureError, Evaluation, Images, Input, inside, joined, present, rooted};

@@ -11,11 +11,12 @@ use oci_spec::distribution::{ParseError, Reference};
 use oci_spec::image::Digest;
 use rstest::rstest;
 use secrecy::ExposeSecret as _;
+use zirbana_document::{DOCKER_AUTH_CONFIG, Refusal, Registry};
 use zirbana_drivers::docker::reached;
 use zirbana_drivers::registry::read;
 use zirbana_drivers::{Call, DriverError};
 use zirbana_planner::docker::{Pull, Signer};
-use zirbana_types::{AuthConfig, AuthConfigError, DOCKER_AUTH_CONFIG, Refusal, Registry};
+use zirbana_types::{AuthConfig, AuthConfigError};
 
 use crate::support::endpoint::guested;
 

@@ -19,12 +19,12 @@ use sqlx::postgres::PgConnection;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::time::{self, Instant};
+use zirbana_document::Os;
 use zirbana_drivers::DriverError;
 use zirbana_drivers::docker::reached;
 use zirbana_drivers::docker::sweep::removed;
 use zirbana_planner::docker::{Label, endpoint};
 use zirbana_planner::folder::Home;
-use zirbana_types::Os;
 
 use crate::support::endpoint::guested;
 use crate::support::{built, home};

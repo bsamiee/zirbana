@@ -9,7 +9,7 @@ use genco::tokens::{quoted, static_literal};
 use heck::AsUpperCamelCase;
 use nonempty_collections::NEVec;
 use validated::Validated;
-use zirbana_types::Category;
+use zirbana_document::Category;
 
 use super::resources;
 use crate::description::{self, Attach, Builder, Count, Description, KERNEL, Made, Module, ParameterKind, Step, Tag, Taken, Uncalled};

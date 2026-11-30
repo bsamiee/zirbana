@@ -9,6 +9,16 @@ pub enum Os {
     Linux,
 }
 
+impl Os {
+    #[must_use]
+    pub const fn default_path(self) -> &'static str {
+        match self {
+            Self::Macos => "/usr/bin:/bin:/usr/sbin:/sbin",
+            Self::Linux => "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 pub enum Supervisor {
     Docker,
@@ -28,3 +38,10 @@ pub enum Scope {
     #[schemars(description = "The system's.")]
     System,
 }
+
+// --- [CONSTANTS] -----------------------------------------------------------------------
+
+pub const SYSTEM: Os = cfg_select! {
+    target_os = "macos" => Os::Macos,
+    _ => Os::Linux,
+};

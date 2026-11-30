@@ -1,5 +1,5 @@
 use rstest::rstest;
-use zirbana_types::{Refusal, Rule, ZoneId};
+use zirbana_document::{Refusal, Rule, ZoneId};
 
 use crate::document::{assert_refused_at, decode};
 

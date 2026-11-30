@@ -11,9 +11,9 @@ use std::{io, thread};
 
 use serde_json::json;
 use tempfile::TempDir;
+use zirbana_document::{Name, Os, Scope, Subject};
 use zirbana_drivers::supervisor::{On, changed, observed, shown};
 use zirbana_planner::supervisor::{Act, Change, File, Status, files, planned, prefixed};
-use zirbana_types::{Name, Os, Scope, Subject};
 
 use crate::support::{daemon, daemons, settled};
 

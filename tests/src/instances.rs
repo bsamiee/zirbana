@@ -4,10 +4,8 @@ use std::collections::BTreeSet;
 
 use nonempty_collections::{NEVec, nebts};
 use rstest::rstest;
-use zirbana_catalog::Member;
-use zirbana_document::Move;
+use zirbana_document::{By, Category, Field, Form, Id, Kind, Member, Move, Name, Owner, Refusal, Subject};
 use zirbana_resolver::{Hosting, Instance, Placed, Placement, placed};
-use zirbana_types::{By, Category, Field, Form, Id, Kind, Name, Owner, Refusal, Subject};
 
 use crate::document::{assert_refusals, checked, thing};
 

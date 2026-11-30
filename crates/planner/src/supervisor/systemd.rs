@@ -5,11 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use itertools::Itertools as _;
-use zirbana_document::{CommandLine, Daemon, Limits, Logs, Program};
+use zirbana_document::{Attempts, CommandLine, Daemon, Limits, Logs, Os, Program, Ready, Restart, Scope, Size, Start, Stop};
 use zirbana_resolver::Keep;
-use zirbana_types::{Attempts, Os, Ready, Restart, Scope, Size, Start, Stop};
 
-use super::{File, Filed, Kind, filed, folder, path, text};
+use super::{File, Filed, Kind, filed, folder, text};
 use crate::PlanError;
 use crate::folder::{Home, Own, kept};
 use crate::tend::MINUTES;
@@ -110,7 +109,7 @@ pub(super) fn files(prefix: &str, name: &str, program: &Program, daemon: &Daemon
         Some(format!("[{SECTION}]\n{KEY}={rotated}\n{KEPT}={max_files}\n")),
     ];
     let stated = env.iter().map(|(key, value)| (key.as_ref(), value.as_str()));
-    let variables = iter::chain([("PATH", path(Os::Linux))], stated).collect::<BTreeMap<_, _>>();
+    let variables = iter::chain([("PATH", Os::Linux.default_path())], stated).collect::<BTreeMap<_, _>>();
     let variables = variables.into_iter().format_with("", |(key, value), emit| emit(&format_args!("{key}={}\n", word(value, Position::Variable))));
     let unit = filed(Os::Linux, home, name, *start);
     let unit = (unit, File { kind: Kind::Service, bytes: sections.into_iter().flatten().join("\n").into_bytes() });

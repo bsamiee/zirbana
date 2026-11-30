@@ -5,12 +5,10 @@ use std::io::{self, ErrorKind, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{self, Path, PathBuf, StripPrefixError};
 
-use zirbana_catalog::Base;
 use zirbana_codegen::typescript::tsconfig::{Config, Extends};
 use zirbana_codegen::{CodegenError, IGNORE_FILE, IGNORE_TEXT, csharp, python, rust, typescript};
-use zirbana_document::{App, Document, Source};
+use zirbana_document::{App, Base, Document, Name, Source};
 use zirbana_planner::folder::{Home, Own};
-use zirbana_types::Name;
 
 use crate::error::EngineError;
 

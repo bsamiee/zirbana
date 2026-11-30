@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use bollard_stubs::models::{ContainerSummary, Network, Volume};
 use jiff::Timestamp;
 use rstest::rstest;
-use zirbana_document::DocumentError;
+use zirbana_document::{DocumentError, Name, Os, Refusal};
 use zirbana_planner::PlanError;
 use zirbana_planner::docker::Label;
 use zirbana_planner::docker::deadline::Record;
@@ -12,7 +12,6 @@ use zirbana_planner::folder::Home;
 use zirbana_planner::supervisor::{files, prefixed, tend, timer};
 use zirbana_planner::tend::{Entry, Held, Observed, Sweep, Trim, renewing, swept, trimmed};
 use zirbana_resolver::{Resources, resolved};
-use zirbana_types::{Name, Os, Refusal};
 
 use crate::document::decode;
 

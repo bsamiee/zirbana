@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use bollard_stubs::models::{ContainerCreateBody, HealthConfig, HostConfig};
 use nonempty_collections::{IntoNonEmptyIterator as _, NEVec, NonEmptyIterator as _, nev};
 use rstest::rstest;
+use zirbana_document::Os;
 use zirbana_planner::docker::{Gate, Label, helper};
-use zirbana_types::Os;
 
 use crate::docker::{Failure, PIN, logs, search};
 
@@ -74,7 +74,7 @@ fn http_probe_gates_on_curl_at_its_address_for_its_within(#[case] fields: &str, 
 #[case::whole_seconds(Duration::from_secs(7), "7")]
 fn helper_loops_its_probe_for_the_time_left_in_whole_seconds_and_is_labelled_to_last_its_gates_within(#[case] left: Duration, #[case] seconds: &str) {
     let probe = nev!["nc", "-z", "-w", "1", "127.0.0.1", "8080"].into_nonempty_iter().map(str::to_owned).collect::<NEVec<_>>();
-    let within = zirbana_types::Duration::from_secs(const { NonZero::new(60).unwrap() });
+    let within = zirbana_document::Duration::from_secs(const { NonZero::new(60).unwrap() });
     let want = looped(seconds, "1m", &["nc", "-z", "-w", "1", "127.0.0.1", "8080"]);
     assert_eq!(helper("zirbana.tools.local.search", within, &probe, left), want, "{left:?} left of a gate of 1 minute");
 }

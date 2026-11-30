@@ -8,11 +8,12 @@ use bollard::query_parameters::RemoveImageOptions;
 use nonempty_collections::{NEVec, nev};
 use oci_spec::distribution::{ParseError, Reference};
 use oci_spec::image::Digest;
+use zirbana_document::DOCKER_AUTH_CONFIG;
 use zirbana_drivers::DriverError;
 use zirbana_drivers::docker::{Docker, changed, reached};
 use zirbana_drivers::registry::read;
 use zirbana_planner::docker::{Change, Image, Pull, Route, Signer};
-use zirbana_types::{AuthConfig, AuthConfigError, DOCKER_AUTH_CONFIG};
+use zirbana_types::{AuthConfig, AuthConfigError};
 
 use crate::support::endpoint::guested;
 

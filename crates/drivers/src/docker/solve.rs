@@ -29,7 +29,8 @@ use tonic::client::Grpc;
 use tonic_prost::ProstCodec;
 use tower_service::Service;
 use url::{Host, Url};
-use zirbana_catalog::{Dockerfile, SOURCE, SOURCE_DATE_EPOCH};
+use zirbana_catalog::Dockerfile;
+use zirbana_document::{SOURCE, SOURCE_DATE_EPOCH};
 use zirbana_planner::docker::Label;
 
 use super::{Docker, HOST_NAME, Reach, gone, hashed, opened, pulled, spelled};

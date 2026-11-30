@@ -23,8 +23,8 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
+use zirbana_document::{Name, Refusal};
 use zirbana_store::{Holder, Kept, Store, StoreError, Unit, checked, listed, locked, object, opened, r2, reached, released, sealed, unlocked};
-use zirbana_types::{Name, Refusal};
 
 use crate::support::built;
 

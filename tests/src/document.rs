@@ -5,8 +5,7 @@ use nonempty_collections::NEVec;
 use rstest::rstest;
 use serde_json::json;
 use serde_path_to_error::Error;
-use zirbana_document::{Daemon, Document, DocumentError, Schema, WorkingDirectory, decoded};
-use zirbana_types::{Kind, Name, Refusal, Rule, Subject};
+use zirbana_document::{Daemon, Document, DocumentError, Kind, Name, Refusal, Rule, Schema, Subject, WorkingDirectory, decoded};
 
 pub(crate) fn decode(text: &str) -> Result<Document, DocumentError> { decoded(text.replace("<version>", env!("CARGO_PKG_VERSION")).as_bytes()) }
 

@@ -18,8 +18,8 @@ use secrecy::{ExposeSecret as _, SecretString};
 use semver::Version;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use zirbana_document::{Kind, Name, Refusal, Rule, read};
 use zirbana_providers::cloudflare;
-use zirbana_types::{Kind, Name, Refusal, Rule, read};
 
 use crate::{Exchange, StoreError, Stored, client, requested};
 

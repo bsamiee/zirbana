@@ -1,9 +1,8 @@
 use schemars::JsonSchema;
 use serde::Deserialize;
-use zirbana_providers::{backblaze, cloudflare, digitalocean, serves};
-use zirbana_types::{By, Category, Field, Form, Refusal, Role, Served, Subject};
 
-use crate::{Environment, Ssh, unhonored};
+use crate::decode::unhonored;
+use crate::{By, Category, Environment, Field, Form, Refusal, Role, Served, Ssh, Subject, backblaze, cloudflare, digitalocean, serves};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -14,15 +13,6 @@ pub enum Network {
     #[schemars(description = "The tailnet the credential of Tailscale owns, which the engine joins machines to and never creates.")]
     #[schemars(transform = Role::Builder { name: "tailnet", module: "zirbana/tailscale", positional: vec![] })]
     Tailscale,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
-#[schemars(description = "A member of the catalog that serves its category in place of the category's default.")]
-#[serde(rename_all = "lowercase")]
-pub enum Member {
-    #[schemars(description = "The member `rustfs`, for object storage.")]
-    #[schemars(transform = Role::Builder { name: "rustfs", module: "zirbana", positional: vec![] })]
-    Rustfs,
 }
 
 // --- [MODELS] --------------------------------------------------------------------------

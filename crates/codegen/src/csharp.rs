@@ -6,8 +6,7 @@ use genco::lang::csharp;
 use genco::quote;
 use genco::tokens::quoted;
 use heck::AsUpperCamelCase;
-use zirbana_document::{App, Need, given};
-use zirbana_types::Category;
+use zirbana_document::{App, Category, Need, given};
 
 use crate::{Read, form, header, malformed, reads, record, records, request, settings, unread, unset, valued};
 

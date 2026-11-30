@@ -3,7 +3,7 @@ use std::env;
 
 use nonempty_collections::NEVec;
 use sysinfo::{MemoryRefreshKind, RefreshKind, System};
-use zirbana_document::Document;
+use zirbana_document::{Document, Os, Scope};
 use zirbana_drivers::docker::{Docker, changed, guest};
 use zirbana_drivers::supervisor::{self, On};
 use zirbana_drivers::{DriverError, locked};
@@ -13,7 +13,6 @@ use zirbana_planner::docker::{self, endpoint};
 use zirbana_planner::folder::{Home, Own, kept};
 use zirbana_planner::plan::Local;
 use zirbana_planner::supervisor::Change;
-use zirbana_types::{Os, Scope};
 
 use super::emit::emitted;
 use super::plan::{Mode, Target, local};

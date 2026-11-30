@@ -12,11 +12,10 @@ use std::{io, thread};
 use rstest::rstest;
 use serde_json::json;
 use tempfile::TempDir;
-use zirbana_document::Daemon;
+use zirbana_document::{Daemon, Name, Os, Scope};
 use zirbana_planner::folder::{Home, Own, kept};
 use zirbana_planner::supervisor::{Status, files, prefixed, shown, tend, timer};
 use zirbana_resolver::Keep;
-use zirbana_types::{Name, Os, Scope};
 
 use crate::support::{awaited, daemon, succeeded};
 

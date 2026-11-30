@@ -8,7 +8,7 @@ use jsonc_parser::ParseOptions;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_with::{OneOrMany, serde_as};
-use zirbana_types::Strict;
+use zirbana_document::Strict;
 
 use crate::ConfigError;
 
@@ -103,7 +103,7 @@ impl Extends {
     #[must_use]
     pub fn candidates(&self, manifests: &BTreeMap<PathBuf, String>) -> Vec<PathBuf> {
         fn located(Package { root, spec }: &Package, subpath: &str, manifests: &BTreeMap<PathBuf, String>) -> Vec<PathBuf> {
-            let manifest = |folder: &Path| manifests.get(&folder.join(MANIFEST)).map(|text| zirbana_types::read::<Manifest>(text.as_bytes()));
+            let manifest = |folder: &Path| manifests.get(&folder.join(MANIFEST)).map(|text| zirbana_document::read::<Manifest>(text.as_bytes()));
             let field = match manifest(spec) {
                 Some(Ok(Manifest { exports: _, tsconfig: Some(field) })) => Some(spec.join(field)),
                 Some(Ok(Manifest { exports: _, tsconfig: None }) | Err(serde_path_to_error::Error { .. })) | None => None,

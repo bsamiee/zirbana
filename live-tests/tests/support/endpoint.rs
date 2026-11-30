@@ -3,13 +3,12 @@ use std::path::PathBuf;
 use std::{env, io, thread};
 
 use sysinfo::{MemoryRefreshKind, RefreshKind, System};
-use zirbana_document::Docker;
+use zirbana_document::{Docker, Os};
 use zirbana_drivers::docker::guest::{carried, observed, prepared};
 use zirbana_drivers::locked;
 use zirbana_planner::docker::endpoint;
 use zirbana_planner::docker::guest::{Guest, file, guest};
 use zirbana_planner::folder::{Home, Own, kept};
-use zirbana_types::Os;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 

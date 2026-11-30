@@ -3,9 +3,7 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use nonempty_collections::NEBTreeSet;
-use zirbana_catalog::{Member, interface};
-use zirbana_document::{Document, Environment, Move, On, Place, Serve};
-use zirbana_types::{By, Category, Field, Form, Id, Kind, Owner, Refusal, Served, Subject, Thing, grouped};
+use zirbana_document::{By, Category, Document, Environment, Field, Form, Id, Kind, Member, MemberOverride, Move, On, Owner, Place, Refusal, Serve, Served, Subject, Thing, grouped, interface};
 
 use crate::placement::{landed_on, membered, serving};
 use crate::shares::Share;
@@ -38,12 +36,12 @@ pub enum Hosting {
 
 #[must_use]
 pub fn form(document: &Document, environment: &Environment, served: Served) -> Option<Form> {
-    iter::chain(&environment.forms, &document.forms).find(|stated| zirbana_providers::serves(**stated) == served).copied()
+    iter::chain(&environment.forms, &document.forms).find(|stated| zirbana_document::serves(**stated) == served).copied()
 }
 
 pub(crate) fn landed<'environment>(
     shares: BTreeSet<(Category, Share)>,
-    members: &[zirbana_document::Member],
+    members: &[MemberOverride],
     written: &'environment [zirbana_document::Instance],
     within: &Subject,
 ) -> (impl Iterator<Item = ((Category, Member), Option<&'environment zirbana_document::Instance>, Vec<Share>)>, Vec<Refusal>) {
@@ -103,8 +101,8 @@ pub(crate) fn instances(document: &Document, environment: &Environment, shares: 
             None => (stated_form(category), None),
         };
         let (major, r#move) = stated.map_or((None, None), |instance| (instance.major, instance.r#move));
-        let uncataloged = major.filter(|holding| hosted.is_none() && *holding != zirbana_catalog::major(member)).map(|_| refuse(Field::Major, By::Catalog));
-        let unformed = (hosted.is_none() && zirbana_catalog::form(category, member).is_none()).then(|| refuse(Field::Forms, By::Unformed(member.into())));
+        let uncataloged = major.filter(|holding| hosted.is_none() && *holding != zirbana_document::major(member)).map(|_| refuse(Field::Major, By::Catalog));
+        let unformed = (hosted.is_none() && zirbana_document::form(category, member).is_none()).then(|| refuse(Field::Forms, By::Unformed(member.into())));
         let landing = match hosted {
             Some(vendor) => Ok(Hosting::Vendor(vendor)),
             None => landed_on(environment, machined, refuse).map(|on| Hosting::Machine { member, on }),

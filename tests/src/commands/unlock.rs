@@ -25,7 +25,7 @@ fn unlocked(definition: &str, unit: &str) -> io::Result<(Result<ExitCode, TryFro
         .current_dir(root.path())
         .env("HOME", home.path())
         .env_remove("ZIRBANA_LOG")
-        .env_remove(zirbana_providers::cloudflare::TOKEN)
+        .env_remove(zirbana_document::cloudflare::TOKEN)
         .stdin(Stdio::null())
         .output()?;
     let (stderr, stdout) = (String::from_utf8_lossy(&output.stderr).into_owned(), String::from_utf8_lossy(&output.stdout).into_owned());

@@ -4,10 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use nonempty_collections::{NEVec, nebts, nev};
 use oci_spec::distribution::Reference;
 use rstest::rstest;
-use zirbana_catalog::Member;
-use zirbana_document::{Binary, CommandLine, Container, Daemon, Document, DocumentError, Limits, Logs, Program};
+use zirbana_document::{
+    Attempts, Binary, Category, CommandLine, Container, Daemon, Document, DocumentError, Duration, Id, Key, Lifetime, Limits, Logs, Member, Name, Os, Owner, Probe, ProcessReference, Program, Ready,
+    Refusal, Renew, Restart, Scope, Signal, Size, Start, Stop, Subject,
+};
 use zirbana_resolver::{Instance, Keep, Resources, Share, ShareKind, resolved};
-use zirbana_types::{Attempts, Category, Duration, Id, Key, Lifetime, Name, Os, Owner, Probe, ProcessReference, Ready, Refusal, Renew, Restart, Scope, Signal, Size, Start, Stop, Subject};
 
 use crate::document::{decode, directory};
 

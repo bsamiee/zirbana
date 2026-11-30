@@ -8,7 +8,7 @@ use clap::ArgAction;
 use clap::builder::{BoolValueParser, PathBufValueParser, TypedValueParser as _, ValueParser};
 use secrecy::SecretString;
 use tokio::runtime::{Builder, Runtime};
-use zirbana_types::{Os, Scope};
+use zirbana_document::{Os, Scope};
 
 use crate::error::{EngineError, Operation, Printed, Program};
 
@@ -38,13 +38,13 @@ pub(crate) struct Host {
     #[arg(long, env = "PATH", hide = true)]
     pub(crate) path: OsString,
     #[arg(help = "The credentials of the registries that sign a pull, in Docker's own form, from `DOCKER_AUTH_CONFIG` alone", long_help = None)]
-    #[arg(long, env = zirbana_types::DOCKER_AUTH_CONFIG, hide = true)]
+    #[arg(long, env = zirbana_document::DOCKER_AUTH_CONFIG, hide = true)]
     pub(crate) auth_config: Option<SecretString>,
     #[arg(help = "The token a named environment's secrets are read from Doppler with, from `DOPPLER_TOKEN` alone", long_help = None)]
-    #[arg(long, env = zirbana_providers::doppler::TOKEN, hide = true)]
+    #[arg(long, env = zirbana_document::doppler::TOKEN, hide = true)]
     pub(crate) doppler_token: Option<SecretString>,
     #[arg(help = "The state bucket's Cloudflare API token, from `CLOUDFLARE_API_TOKEN` alone, outside the secret store", long_help = None)]
-    #[arg(long, env = zirbana_providers::cloudflare::TOKEN, hide = true)]
+    #[arg(long, env = zirbana_document::cloudflare::TOKEN, hide = true)]
     pub(crate) cloudflare_token: Option<SecretString>,
 }
 

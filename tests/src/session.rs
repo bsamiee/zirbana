@@ -4,7 +4,8 @@ use std::sync::LazyLock;
 use std::time::Instant;
 
 use rstest::rstest;
-use zirbana_planner::session::{Counts, Label, label};
+use zirbana_document::Label;
+use zirbana_planner::session::{Counts, label};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 

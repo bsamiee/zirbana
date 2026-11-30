@@ -2,8 +2,10 @@ use core::str::FromStr;
 
 use nonempty_collections::nebts;
 use rstest::rstest;
-use zirbana_document::{Capacity, Environment, Machine, Scheduling, Weekday};
-use zirbana_types::{By, Domain, Field, Form, HttpPath, Key, Kind, Name, Owner, Part, ProcessReference, Refusal, Row, Rule, Secret, Subject, Thing, VariableName, ZoneId};
+use zirbana_document::{
+    By, Capacity, Domain, Environment, Field, Form, HttpPath, Key, Kind, Machine, Name, Owner, Part, ProcessReference, Refusal, Row, Rule, Scheduling, Secret, Subject, Thing, VariableName, Weekday,
+    ZoneId,
+};
 
 use crate::document::{assert_refusals, assert_refused_at, checked, decode, thing};
 

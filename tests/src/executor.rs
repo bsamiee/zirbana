@@ -10,12 +10,12 @@ use proptest::collection::vec;
 use proptest::prelude::{Just, prop_assert_eq, prop_oneof, proptest};
 use rstest::rstest;
 use tokio::runtime::Builder;
+use zirbana_document::Scope;
 use zirbana_executor::{Drivers, applied, carried, guested};
 use zirbana_planner::docker::guest::Guest;
 use zirbana_planner::docker::{Change, Steps};
 use zirbana_planner::plan::Install;
 use zirbana_planner::supervisor::{self, Act};
-use zirbana_types::Scope;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

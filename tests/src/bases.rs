@@ -11,8 +11,8 @@ use nodejs_semver::{Range, Version};
 use nonempty_collections::nev;
 use rstest::rstest;
 use tempfile::TempDir;
-use zirbana_catalog::{Base, Build, Closure, ClosureError, Crate, Dotnet, Evaluation, Images, Input, Package, Pinned, Roll, closure, dockerfile, reading, rebuild};
-use zirbana_types::{Folder, Key, Refusal};
+use zirbana_catalog::{Build, Closure, ClosureError, Evaluation, Images, Input, Pinned, Roll, closure, dockerfile, reading, rebuild};
+use zirbana_document::{Base, Crate, Dotnet, Folder, Key, Package, Refusal};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

@@ -1,9 +1,8 @@
 use core::num::NonZero;
 
 use nonempty_collections::{IntoNonEmptyIterator as _, NEBTreeMap, NEBTreeSet, NonEmptyIterator as _};
-use zirbana_document::{App, Environment, Process, Steady};
-use zirbana_types::Supervisor::Docker;
-use zirbana_types::{Command, Id, Kind, ProcessReference, Refusal, Restart, Size, Start, Subject, Thing};
+use zirbana_document::Supervisor::Docker;
+use zirbana_document::{App, Command, Environment, Id, Kind, Process, ProcessReference, Refusal, Restart, Size, Start, Steady, Subject, Thing};
 
 use crate::keep::supervised;
 use crate::placement::{landing, row};
@@ -32,7 +31,7 @@ pub(crate) fn processes(environment: &Environment, here: &[&App]) -> (Vec<Run>, 
     let within = Subject::from(&environment.id);
     split(rows.map(|(reference, Process { entry, port, memory, cpus, gpus, once, keep: Steady { ready, stop } })| {
         let (start, restart) = if *once { (Start::Manual, Restart::Never) } else { (Start::Boot, Restart::Always) };
-        let (keep, faults) = supervised(Docker, zirbana_types::Keep { start, restart, ready: ready.clone(), stop: *stop, .. }, *port);
+        let (keep, faults) = supervised(Docker, zirbana_document::Keep { start, restart, ready: ready.clone(), stop: *stop, .. }, *port);
         let subject = Subject::Process(reference.clone());
         let unhonored = |field, by| Refusal::Unhonored { subject: subject.clone().into(), field, by, within: within.clone().into() };
         let landed = landing(environment, row(environment, &Thing::Process(reference.clone())), unhonored);

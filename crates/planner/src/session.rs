@@ -4,18 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use hmac_sha256::Hash;
-use nutype::nutype;
-use serde_with::{DeserializeFromStr, SerializeDisplay};
-use zirbana_types::{Owner, literal};
-
-// --- [CONSTANTS] -----------------------------------------------------------------------
-
-pub(crate) const FIXTURE: &str = "fixture";
+use zirbana_document::{FIXTURE, Label, Owner, literal};
 
 // --- [MODELS] --------------------------------------------------------------------------
-
-#[nutype(validate(not_empty), derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, Display, FromStr), derive_unchecked(DeserializeFromStr, SerializeDisplay))]
-pub struct Label(String);
 
 #[derive(Debug)]
 enum Hold {

@@ -6,9 +6,10 @@ use rstest::rstest;
 use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::error::Category;
 use url::Url;
+use zirbana_document::{Refusal, Registry, Rule};
 use zirbana_planner::docker::registry::{Ask, Authorization, Next, Unread, answered};
 use zirbana_planner::docker::{Pull, Signer};
-use zirbana_types::{AuthConfig, AuthConfigError, Credential, Refusal, Registry, Rule, Unpaired};
+use zirbana_types::{AuthConfig, AuthConfigError, Credential, Unpaired};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 

@@ -14,14 +14,13 @@ use schemars::JsonSchema;
 use serde::de::{Error as _, MapAccess};
 use serde::{Deserialize, Deserializer};
 use serde_with::{DeserializeAs, MapPreventDuplicates, serde_as};
-use zirbana_catalog::{Base, Crate, Dotnet, Files, Package, Postgres, Property, SOURCE, SOURCE_DATE_EPOCH, Structure, Widening, interface};
-use zirbana_types::{
-    By, Category, Command, ExternallyTagged, Field, Folder, Id, Key, Kind, Name, Owner, ProcessReference, Ready, Refusal, Role, Rule, Size, Stop, Subject, Tagged, Text, VariableName, grouped,
-    literal, repeated,
-};
 
+use crate::decode::{duplicates, unhonored};
 use crate::local::referenced;
-use crate::{Identity, Named, Objects, Queue, Receive, Request, duplicates, unhonored};
+use crate::{
+    Base, By, Category, ClientType, Command, Crate, Dotnet, ExternallyTagged, Field, Files, Folder, Id, Identity, Key, Kind, Member, Name, Named, Objects, Owner, Package, Postgres, ProcessReference,
+    Property, Queue, Ready, Receive, Refusal, Request, Role, Rule, SOURCE, SOURCE_DATE_EPOCH, Size, Stop, Structure, Subject, Tagged, Text, VariableName, grouped, interface, literal, repeated,
+};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -121,8 +120,8 @@ pub struct Image {
 #[derive(Debug)]
 pub struct Need<'app> {
     pub category: Category,
-    pub member: zirbana_catalog::Member,
-    pub widening: Option<Widening>,
+    pub member: Member,
+    pub widening: Option<ClientType>,
     pub variable: VariableName,
     pub variables: Vec<(Property, VariableName)>,
     pub request: Cow<'app, Request>,
@@ -202,9 +201,6 @@ impl<'de> DeserializeAs<'de, Reference> for Pinned {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[must_use]
-pub fn variable(key: &Key) -> VariableName { VariableName::from(key) }
-
-#[must_use]
 pub fn machine_key(machine: &Id<{ Kind::Machine }>) -> VariableName {
     let name = AsShoutySnakeCase(machine.name().as_ref());
     named(format!("ZIRBANA_MACHINE_{name}_KEY"))
@@ -213,7 +209,7 @@ pub fn machine_key(machine: &Id<{ Kind::Machine }>) -> VariableName {
 #[must_use]
 pub fn folder(source: &Source) -> Option<Folder> {
     match source {
-        Source::Base(base) | Source::Files(Files { folder: _, from: Some(base) }) => Some(zirbana_catalog::folder(base)),
+        Source::Base(base) | Source::Files(Files { folder: _, from: Some(base) }) => Some(base.folder()),
         Source::Files(Files { folder, from: None }) => Some(folder.clone()),
         Source::Image(Image { reference: _ }) => None,
     }
@@ -228,11 +224,11 @@ pub fn processes(app: &App) -> impl Iterator<Item = (&Name, &Process)> {
 pub fn given(app: &App) -> impl Iterator<Item = (&Key, Need<'_>)> {
     let root = folder(&app.source);
     app.needs.iter().map(move |(key, request)| {
-        let (category, variable) = (Category::from(request), variable(key));
+        let (category, variable) = (Category::from(request), VariableName::from(key));
         let stated = interface(category);
         let widening = match (request, &app.source) {
-            (Request::Identity(Identity { callback: Some(_), native: _ }), Source::Files(_)) => Some(Widening::PublicClient),
-            (Request::Identity(Identity { callback: Some(_), native: _ }), Source::Base(_) | Source::Image(_)) => Some(Widening::ConfidentialClient),
+            (Request::Identity(Identity { callback: Some(_), native: _ }), Source::Files(_)) => Some(ClientType::PublicClient),
+            (Request::Identity(Identity { callback: Some(_), native: _ }), Source::Base(_) | Source::Image(_)) => Some(ClientType::ConfidentialClient),
             (
                 Request::Identity(Identity { callback: None, native: _ })
                 | Request::Postgres(_)
@@ -245,7 +241,7 @@ pub fn given(app: &App) -> impl Iterator<Item = (&Key, Need<'_>)> {
                 Source::Base(_) | Source::Files(_) | Source::Image(_),
             ) => None,
         };
-        let widened = iter::chain(stated.properties, widening.map_or_default(Widening::properties));
+        let widened = iter::chain(stated.properties, widening.map_or_default(ClientType::properties));
         let variables = widened.map(|property| (*property, named(format!("{variable}_{property}")))).collect();
         let request = match (request, &root) {
             (Request::Postgres(Postgres { extensions, structure: Some(Structure { folder: written, allow }) }), Some(base)) => {
@@ -270,7 +266,7 @@ pub fn given(app: &App) -> impl Iterator<Item = (&Key, Need<'_>)> {
 
 pub(crate) fn broken(apps: &[App]) -> impl Iterator<Item = Refusal> {
     let written = apps.iter().filter_map(|app| match &app.source {
-        Source::Base(base) => Some((normalized(&zirbana_catalog::folder(base)), Subject::from(&app.id))),
+        Source::Base(base) => Some((normalized(&base.folder()), Subject::from(&app.id))),
         Source::Files(_) | Source::Image(_) => None,
     });
     let folders = repeated(written).into_iter().map(|(place, by)| Refusal::Duplicate { subject: Subject::Folder(place), by });
@@ -280,7 +276,7 @@ pub(crate) fn broken(apps: &[App]) -> impl Iterator<Item = Refusal> {
 
 fn variables(app: &App) -> impl Iterator<Item = Refusal> {
     let yielded = given(app).flat_map(|(key, need)| need.variables.into_iter().map(move |(_, name)| (name, owner(app, key))));
-    let yielded = yielded.chain(app.settings.keys().map(|key| (variable(key), owner(app, key))));
+    let yielded = yielded.chain(app.settings.keys().map(|key| (VariableName::from(key), owner(app, key))));
     let shared = repeated(yielded).into_iter().map(move |(name, by)| (Subject::Variable { app: app.id.clone(), name: name.to_string() }, by));
     shared.map(|(subject, by)| Refusal::Duplicate { subject, by })
 }

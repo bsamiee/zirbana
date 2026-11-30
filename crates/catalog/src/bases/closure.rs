@@ -5,7 +5,7 @@ use std::path::{Component, NormalizeError, Path, PathBuf};
 
 use hmac_sha256::Hash;
 use nodejs_semver::{Range, Version};
-use zirbana_types::Refusal;
+use zirbana_document::Refusal;
 
 use super::dotnet::Roll;
 use super::{Base, Crate, Dotnet, Package, dotnet, node, python, rust};

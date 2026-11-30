@@ -18,7 +18,7 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpStream;
 use tokio::process::Command;
 use tokio::time::{self, Instant};
-use zirbana_catalog::{Built, Digests, Member, Pin, pin};
+use zirbana_document::{Digests, ImageBuild, Member, Pin, pin};
 use zirbana_drivers::DriverError;
 use zirbana_drivers::docker::solve::solved;
 use zirbana_drivers::docker::{Docker, changed, daemon, local};
@@ -59,7 +59,7 @@ fn platformed(text: &str) -> Result<Platform, Error> {
     Ok(PlatformBuilder::default().os(os).architecture(architecture).build().map_err(io::Error::other)?)
 }
 
-fn built_pin() -> Result<Built, Error> {
+fn built_pin() -> Result<ImageBuild, Error> {
     match pin(Member::Postgres) {
         Pin::Built(built) => Ok(built),
         Pin::Published { reference, digest: _ } => Err(io::Error::other(format!("PostgreSQL's pin names {reference}, which this repository does not build")).into()),
@@ -73,7 +73,7 @@ async fn part_image(docker: &Docker) -> Result<(Daemon, Image), Error> {
 }
 
 async fn build(docker: &Docker, tag: &str, platform: &Platform, epoch: u64) -> Result<Digest, Error> {
-    let Built { repositories: _, base, toolchain, epoch: _, platforms: _, dockerfile } = built_pin()?;
+    let ImageBuild { repositories: _, base, toolchain, epoch: _, platforms: _, dockerfile } = built_pin()?;
     let stamp = epoch.to_string();
     let attributes = [("build-arg:BASE", base), ("build-arg:TOOLCHAIN", toolchain), ("build-arg:SOURCE_DATE_EPOCH", stamp.as_str()), ("no-cache", "")];
     let attributes = attributes.map(|(key, value)| (key.to_owned(), value.to_owned()));
@@ -207,7 +207,7 @@ async fn a_build_that_reaches_another_digest_is_refused_naming_both() -> Result<
         return Err(io::Error::other("the part's last route is no build").into());
     };
     let tag = *built.repositories.first();
-    let later = Route::Build { built: Built { epoch: built.epoch + 1, ..built }, platform };
+    let later = Route::Build { built: ImageBuild { epoch: built.epoch + 1, ..built }, platform };
     unpulled(&docker, &wanted.name).await?;
     let refused = Box::pin(changed(&docker, Change::Pull(Image { routes: nev![later], ..wanted.clone() }))).await;
     unpulled(&docker, tag).await?;

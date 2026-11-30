@@ -22,7 +22,8 @@ use rusty_s3::{Bucket, Credentials, Method, S3Action as _, UrlStyle, signing};
 use secrecy::ExposeSecret as _;
 use tokio::process::Command;
 use tokio::time::{self, Instant};
-use zirbana_catalog::{Machine, Member, REGION, Use, form};
+use zirbana_document::seaweedfs::REGION;
+use zirbana_document::{Category, Generated, Member, Name, Owner, Refusal, ServiceMode, form};
 use zirbana_drivers::docker::{Docker, changed, daemon, observed, reached};
 use zirbana_drivers::share::{Procedure, Steps, carried, planned};
 use zirbana_drivers::{Call, DriverError};
@@ -31,7 +32,6 @@ use zirbana_planner::PlanError;
 use zirbana_planner::docker::{Formed, Observed, network, parts, project, published};
 use zirbana_planner::share::{Access, Acl, Action, Status, Wanted};
 use zirbana_store::{Holds, Instance, Part, Share, StoreError, drawn, ported, shared, updated};
-use zirbana_types::{Category, Generated, Name, Owner, Refusal};
 
 use crate::endpoint::guested;
 
@@ -122,15 +122,15 @@ impl Case<'_> {
         let (record, ()) = updated(folder, backend, move |record| {
             let drawn = drawn(record, &[Part { instance: owned.clone(), volume: Some(volume.as_str()), secrets: stated.secrets() }], &names, UnwrapErr(SysRng)).map_err(StoreError::Lost)?;
             let secrets = drawn.instances.get(&owned).map(|drew| &drew.secrets).ok_or_else(|| io::Error::other("the store drew no record of the instance"))?;
-            let Machine { units } = stated.machine(&owned, Use::Deployed, secrets).map_err(|missing| io::Error::other(format!("the store drew no secret the member reads: {missing:?}")))?;
+            let units = stated.services(&owned, ServiceMode::Deployed, secrets).map_err(|missing| io::Error::other(format!("the store drew no secret the member reads: {missing:?}")))?;
             let ports = units.iter().map(|unit| (&owned, unit.port)).collect::<Vec<_>>();
             let asking = asked.iter().map(|(spelling, holds)| (spelling.as_str(), *holds));
             Ok((shared(&ported(&drawn, ports, &publishing, &BTreeSet::new())?.0, &owned, asking, UnwrapErr(SysRng)), ()))
         })
         .await?;
         let kept = record.instances.get(instance).cloned().ok_or_else(|| io::Error::other("the store kept no record of the instance"))?;
-        let formed = stated.machine(instance, Use::Deployed, &kept.secrets).map_err(|missing| io::Error::other(format!("the store kept no secret the member reads: {missing:?}")))?;
-        let part = parts(&project, vec![Formed { instance: instance.clone(), category: *category, member, machine: formed, ports: &kept.ports }], &[], &daemon(docker).await?)?
+        let formed = stated.services(instance, ServiceMode::Deployed, &kept.secrets).map_err(|missing| io::Error::other(format!("the store kept no secret the member reads: {missing:?}")))?;
+        let part = parts(&project, vec![Formed { instance: instance.clone(), category: *category, member, services: formed, ports: &kept.ports }], &[], &daemon(docker).await?)?
             .into_iter()
             .next()
             .ok_or_else(|| io::Error::other("`parts` gave no machine of the one part"))?;

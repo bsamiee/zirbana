@@ -3,7 +3,7 @@ use core::{iter, time};
 
 use bollard_stubs::models::HealthConfig;
 use nonempty_collections::NEVec;
-use zirbana_types::{Probe, Ready};
+use zirbana_document::{Probe, Ready};
 
 use super::Gate;
 
@@ -11,7 +11,7 @@ use super::Gate;
 
 pub(super) const PIN: &str = "quay.io/curl/curl:8.23.0@sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93";
 
-pub(super) const DIGEST: &str = zirbana_catalog::digest(PIN).unwrap();
+pub(super) const DIGEST: &str = zirbana_document::digest(PIN).unwrap();
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

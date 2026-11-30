@@ -2,7 +2,7 @@ use core::slice;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use zirbana_types::{Fill, Role};
+use zirbana_document::{Fill, Role};
 
 use crate::schema::{Field, Node, Shape};
 

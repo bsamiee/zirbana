@@ -7,9 +7,7 @@ use genco::quote;
 use genco::tokens::quoted;
 use heck::AsSnakeCase;
 use serde::Deserialize;
-use zirbana_catalog::Property;
-use zirbana_document::{App, Need, given};
-use zirbana_types::VariableName;
+use zirbana_document::{App, Need, Property, VariableName, given};
 
 use crate::{ConfigError, Read, Valued, form, header, malformed, reads, record, records, request, settings, unread, unset, valued};
 

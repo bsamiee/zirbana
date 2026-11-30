@@ -12,7 +12,9 @@ use serde::de::{Error as _, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_with::de::DeserializeAsWrap;
 use serde_with::{DeserializeAs, DeserializeFromStr, MapPreventDuplicates, SetPreventDuplicates, serde_as};
-use zirbana_types::{Command, ContainerVariable, FILE_NAME_LENGTH, Id, Keep, Kind, Lifetime, PATH_LENGTH, Refusal, Role, Rule, Scope, Size, Text, VariableName};
+
+use crate::decode::described;
+use crate::{Command, ContainerVariable, FILE_NAME_LENGTH, Id, Keep, Kind, Lifetime, PATH_LENGTH, Refusal, Role, Rule, Scope, Size, Text, VariableName};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

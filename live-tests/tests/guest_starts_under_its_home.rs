@@ -13,7 +13,7 @@ use bollard::models::VolumeCreateRequest;
 use nonempty_collections::{NEVec, nev};
 use tempfile::TempDir;
 use tokio::time::{self, Instant};
-use zirbana_document::Docker;
+use zirbana_document::{Docker, Os, Size};
 use zirbana_drivers::docker::guest::{carried, observed, prepared};
 use zirbana_drivers::docker::reached;
 use zirbana_drivers::{DriverError, locked};
@@ -22,7 +22,6 @@ use zirbana_planner::docker::access::RELEASE;
 use zirbana_planner::docker::endpoint;
 use zirbana_planner::docker::guest::{Guest, file, guest};
 use zirbana_planner::folder::{self, Own, kept};
-use zirbana_types::{Os, Size};
 
 use crate::support::awaited;
 

@@ -9,10 +9,9 @@ use nonempty_collections::nev;
 use rstest::rstest;
 use serde::Deserialize;
 use serde_json::json;
-use zirbana_document::Docker;
+use zirbana_document::{Docker, Restart, Scope, Size, Start};
 use zirbana_planner::PlanError;
 use zirbana_planner::docker::guest::{Guest, agent, file, guest, steps};
-use zirbana_types::{Restart, Scope, Size, Start};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 

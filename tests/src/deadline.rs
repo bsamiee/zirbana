@@ -4,10 +4,10 @@ use bollard_stubs::models::{ContainerNetworkStats, ContainerStatsResponse, Conta
 use jiff::{SignedDuration, Span, Timestamp};
 use proptest::prelude::{Just, Strategy as _, prop_assert_eq, prop_oneof, proptest};
 use rstest::rstest;
+use zirbana_document::{Refusal, Rule};
 use zirbana_planner::PlanError;
 use zirbana_planner::docker::Label;
 use zirbana_planner::docker::deadline::{Record, renewal};
-use zirbana_types::{Refusal, Rule};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 

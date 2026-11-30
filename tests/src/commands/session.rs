@@ -16,10 +16,10 @@ use serde_json::{Value, json};
 use sysexits::ExitCode;
 use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use tempfile::TempDir;
+use zirbana_document::{Os, read};
 use zirbana_planner::docker::endpoint;
 use zirbana_planner::folder::{Home, Own, Subfolder, kept};
 use zirbana_planner::session::label;
-use zirbana_types::{Os, read};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 

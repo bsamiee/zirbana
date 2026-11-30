@@ -19,11 +19,11 @@ use sqlx::postgres::PgConnection;
 use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::process::Command;
 use tokio::time::{self, Instant};
+use zirbana_document::Os;
 use zirbana_drivers::docker::reached;
 use zirbana_planner::docker::access::RELEASE;
 use zirbana_planner::docker::endpoint;
 use zirbana_planner::folder::{Home, Own, Subfolder, kept};
-use zirbana_types::Os;
 
 use crate::support::built;
 use crate::support::endpoint::guested;

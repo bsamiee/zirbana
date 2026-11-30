@@ -1,15 +1,14 @@
 use core::num::NonZero;
 use core::{iter, time};
 
-use zirbana_document::{Container, Daemon, Limits};
-use zirbana_types::Supervisor::{Docker, Launchd, Systemd};
-use zirbana_types::{Attempts, By, Field, Http, Lifetime, Os, Probe, Ready, Refusal, Restart, Scope, Signal, Start, Subject, Supervisor, Thing};
+use zirbana_document::Supervisor::{Docker, Launchd, Systemd};
+use zirbana_document::{Attempts, By, Container, Daemon, Field, Http, Lifetime, Limits, Os, Probe, Ready, Refusal, Restart, Scope, Signal, Start, Subject, Supervisor, Thing};
 
 use crate::{Keep, split};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn supervised(supervisor: Supervisor, keep: zirbana_types::Keep<Start, Restart>, port: Option<NonZero<u16>>) -> (Option<Keep>, impl Iterator<Item = (Field, By)>) {
+pub(crate) fn supervised(supervisor: Supervisor, keep: zirbana_document::Keep<Start, Restart>, port: Option<NonZero<u16>>) -> (Option<Keep>, impl Iterator<Item = (Field, By)>) {
     let notified = matches!(keep.ready, Some(Ready::Notify));
     let bounds = time::Duration::from_millis(1)..=time::Duration::from_nanos(serde_jcs::MAX_SAFE_INTEGER);
     let unbounded = matches!(&keep.ready, Some(Ready::Probe { probe: Probe::Exec(_), within }) if !bounds.contains(&time::Duration::from(*within)));
@@ -55,7 +54,7 @@ pub(crate) fn kept<On>(
         let faulted = faults.map(|(field, by)| Refusal::Unhonored { subject: subject.clone().into(), field, by, within: within.clone().into() });
         (keep.zip(landed), faulted.chain(unplaced).collect())
     }
-    let filled = |stated: zirbana_types::Keep, start: Start, restart: Restart| zirbana_types::Keep { start: stated.start.unwrap_or(start), restart: stated.restart.unwrap_or(restart), ..stated };
+    let filled = |stated: zirbana_document::Keep, start: Start, restart: Restart| zirbana_document::Keep { start: stated.start.unwrap_or(start), restart: stated.restart.unwrap_or(restart), ..stated };
     let containers = containers.iter().cloned().map(|stated| {
         let (start, restart) = match stated.lifetime {
             Lifetime::Ephemeral => (Start::Manual, Restart::Never),

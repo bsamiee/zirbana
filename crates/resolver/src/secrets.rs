@@ -1,9 +1,9 @@
 use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 
-use zirbana_document::{Bucket, Capacity, Document, Environment, Network, ROOT_KEY, Setting, Zone, machine_key, variable};
-use zirbana_providers::{backblaze, cloudflare, digitalocean, tailscale};
-use zirbana_types::{Owner, Secret, Subject, literal};
+use zirbana_document::{
+    Bucket, Capacity, Document, Environment, Network, Owner, ROOT_KEY, Secret, Setting, Subject, VariableName, Zone, backblaze, cloudflare, digitalocean, literal, machine_key, tailscale,
+};
 
 use crate::instances::Hosting;
 use crate::placement::Placement;
@@ -21,7 +21,7 @@ pub fn secrets(document: &Document, environment: &Environment, placement: &Place
         app.settings
             .iter()
             .filter(|(_, setting)| matches!(setting, Setting::Secret))
-            .map(|(key, _)| (Secret::Named(variable(key)), Subject::Owner(Owner::App { app: app.id.clone(), key: key.clone() })))
+            .map(|(key, _)| (Secret::Named(VariableName::from(key)), Subject::Owner(Owner::App { app: app.id.clone(), key: key.clone() })))
     });
     let machines = environment.machines.iter().map(|machine| {
         let secret = match &machine.capacity {
@@ -35,7 +35,7 @@ pub fn secrets(document: &Document, environment: &Environment, placement: &Place
         Bucket::Cloudflare(_) => Secret::Credential(cloudflare::CREDENTIAL),
     });
     let hosted = placement.resources.instances.iter().filter_map(|instance| match &instance.placed.form {
-        Hosting::Vendor(vendor) => Some(Secret::Credential(zirbana_providers::credential(*vendor))),
+        Hosting::Vendor(vendor) => Some(Secret::Credential(zirbana_document::credential(*vendor))),
         Hosting::Machine { member: _, on: _ } => None,
     });
     let vendored = iter::chain(backup, hosted).map(|secret| (secret, Subject::from(&environment.id)));

@@ -14,14 +14,14 @@ use tempfile::TempDir;
 use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
 use tokio::time::Instant;
-use zirbana_catalog::{Dockerfile, SOURCE};
+use zirbana_catalog::Dockerfile;
+use zirbana_document::{Name, SOURCE};
 use zirbana_drivers::docker::registry::{pushed, served};
 use zirbana_drivers::docker::solve::{self, App};
 use zirbana_drivers::docker::{Docker, changed, daemon, dialed, reached};
 use zirbana_drivers::git::{self, snapshot};
 use zirbana_drivers::ssh::forwarded;
 use zirbana_planner::docker::{Change, tunnelled};
-use zirbana_types::Name;
 
 use crate::bases_build_an_app::{Trial, ran};
 use crate::ssh_reaches_docker_on_a_machine::machine;

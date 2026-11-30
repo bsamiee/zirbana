@@ -13,13 +13,13 @@ use nonempty_collections::{NEVec, nev};
 use oci_spec::OciSpecError;
 use oci_spec::image::Digest;
 use tokio::process::Command;
-use zirbana_document::{Container, DocumentError, decoded};
+use zirbana_document::{Container, DocumentError, Name, Os, Refusal, decoded};
 use zirbana_drivers::DriverError;
 use zirbana_drivers::docker::{Docker, daemon, observed, reached};
 use zirbana_planner::docker::{Change, Image, Project, Pull, Route, Steps, Wanted, images, network, planned, project, wanted};
 use zirbana_planner::{Held, Holder, PlanError};
 use zirbana_resolver::{Keep, resolved};
-use zirbana_types::{AuthConfig, Name, Os, Refusal};
+use zirbana_types::AuthConfig;
 
 use crate::support::endpoint::guested;
 use crate::support::inner;

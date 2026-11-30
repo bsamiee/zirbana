@@ -5,12 +5,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nonempty_collections::{NEVec, nev};
 use secrecy::SecretString;
-use zirbana_catalog::Member;
+use zirbana_document::{Generated, Member, Name};
 use zirbana_planner::PlanError;
 use zirbana_planner::docker::Project;
 use zirbana_planner::share::{Acl, Action, Step, Wanted, migrator};
 use zirbana_store::Share;
-use zirbana_types::{Generated, Name};
 
 use crate::DriverError;
 use crate::docker::Docker;

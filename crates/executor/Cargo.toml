@@ -13,8 +13,8 @@ doctest = false # No doc comment holds an example to run
 futures = { workspace = true, features = ["alloc"] }
 nonempty-collections.workspace = true
 tracing.workspace = true
+zirbana-document.workspace = true
 zirbana-planner.workspace = true
-zirbana-types.workspace = true
 
 [lints]
 workspace = true

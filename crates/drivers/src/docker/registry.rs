@@ -14,9 +14,8 @@ use tokio::net::TcpStream;
 use tokio::time;
 use tokio::time::error::Elapsed;
 use validated::Validated;
-use zirbana_catalog::Digests;
+use zirbana_document::{Digests, Name};
 use zirbana_planner::docker::{Change, Gateway, Project, Steps, planned, registry};
-use zirbana_types::Name;
 
 use super::probe::ready;
 use super::{Docker, changed, hashed, inspected, observed};

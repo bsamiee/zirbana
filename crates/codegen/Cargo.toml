@@ -22,9 +22,7 @@ serde_with.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 validated.workspace = true
-zirbana-catalog.workspace = true
 zirbana-document.workspace = true
-zirbana-types.workspace = true
 
 [lints]
 workspace = true

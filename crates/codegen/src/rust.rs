@@ -5,8 +5,7 @@ use genco::lang::rust;
 use genco::quote;
 use genco::tokens::quoted;
 use heck::{AsShoutySnakeCase, AsSnakeCase, AsUpperCamelCase};
-use zirbana_document::{App, Need, given};
-use zirbana_types::Category;
+use zirbana_document::{App, Category, Need, given};
 
 use crate::{Read, Valued, form, header, malformed, record, records, request, settings, unread, unset, valued};
 

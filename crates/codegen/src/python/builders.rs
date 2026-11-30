@@ -8,7 +8,7 @@ use genco::quote;
 use genco::tokens::quoted;
 use nonempty_collections::NEVec;
 use validated::Validated;
-use zirbana_types::Role;
+use zirbana_document::Role;
 
 use super::types::{child, docstring, dotted, home, identity, named, narrowed, returned, spelled, spoken, typed, variant};
 use crate::description::{self, Builder, Count, Description, KERNEL, Made, Module, ParameterKind, Step, Tag, Taken};

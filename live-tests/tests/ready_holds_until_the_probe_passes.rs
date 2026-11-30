@@ -11,13 +11,13 @@ use jiff::Timestamp;
 use nonempty_collections::{IntoNonEmptyIterator as _, NEVec, NonEmptyIterator as _};
 use rstest::rstest;
 use tokio::time;
-use zirbana_document::{DocumentError, decoded};
+use zirbana_document::{DocumentError, Name, Os, decoded};
 use zirbana_drivers::docker::{Docker, changed, daemon, reached};
 use zirbana_drivers::{At, DriverError, Unready};
 use zirbana_planner::PlanError;
 use zirbana_planner::docker::{Change, Label, Project, Pull, Wanted, helper, images, network, project, wanted};
 use zirbana_resolver::resolved;
-use zirbana_types::{AuthConfig, Name, Os};
+use zirbana_types::AuthConfig;
 
 use crate::support::endpoint::guested;
 

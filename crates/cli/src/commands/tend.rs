@@ -10,6 +10,7 @@ use itertools::Itertools as _;
 use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use tokio::task;
+use zirbana_document::Scope;
 use zirbana_drivers::DriverError;
 use zirbana_drivers::docker::sweep::{cleared, observed, renewed};
 use zirbana_drivers::docker::{Docker, local};
@@ -18,7 +19,6 @@ use zirbana_planner::docker::endpoint;
 use zirbana_planner::folder::{Home, Own, kept};
 use zirbana_planner::supervisor::{State, tend};
 use zirbana_planner::tend::{Trim, renewing, swept, trimmed};
-use zirbana_types::Scope;
 
 use crate::error::{EngineError, Operation};
 use crate::host::{SYSTEM, processors, runtime};

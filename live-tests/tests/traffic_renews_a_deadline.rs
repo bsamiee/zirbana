@@ -8,7 +8,7 @@ use std::process::Stdio;
 use jiff::{Timestamp, ToSpan as _};
 use nonempty_collections::NEVec;
 use tokio::process::Command;
-use zirbana_document::{Document, DocumentError, decoded};
+use zirbana_document::{Document, DocumentError, Name, Os, Refusal, decoded};
 use zirbana_drivers::DriverError;
 use zirbana_drivers::docker::sweep::renewed;
 use zirbana_drivers::docker::{changed, daemon, observed, reached};
@@ -19,7 +19,7 @@ use zirbana_planner::docker::deadline::Record;
 use zirbana_planner::docker::{Observed, images, planned, project, wanted};
 use zirbana_planner::folder::{Home, Own, kept};
 use zirbana_resolver::resolved;
-use zirbana_types::{AuthConfig, Name, Os, Refusal};
+use zirbana_types::AuthConfig;
 
 use crate::support::endpoint::guested;
 

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use cargo_util_schemas::lockfile::{TomlLockfile, TomlLockfilePackageId};
 use cargo_util_schemas::manifest::TomlManifest;
-use zirbana_types::{Refusal, Rule};
+use zirbana_document::{Refusal, Rule};
 
 use super::DEBIAN;
 use super::closure::{Closure, ClosureError, Images, Input, inside, present, reached, rooted};

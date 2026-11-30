@@ -12,7 +12,7 @@ use jiff::Timestamp;
 use nonempty_collections::{NEVec, nev};
 use oci_spec::image::Digest;
 use tokio::process::Command;
-use zirbana_document::{Document, DocumentError, decoded};
+use zirbana_document::{Document, DocumentError, Name, Os, Refusal, decoded};
 use zirbana_drivers::DriverError;
 use zirbana_drivers::docker::{Docker, changed, daemon, observed, reached};
 use zirbana_drivers::registry::read;
@@ -20,7 +20,7 @@ use zirbana_executor::applied;
 use zirbana_planner::PlanError;
 use zirbana_planner::docker::{Change, Image, Observed, Route, Steps, images, planned, project, wanted};
 use zirbana_resolver::resolved;
-use zirbana_types::{AuthConfig, Name, Os, Refusal};
+use zirbana_types::AuthConfig;
 
 use crate::support::endpoint::guested;
 

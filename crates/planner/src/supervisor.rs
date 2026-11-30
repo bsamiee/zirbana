@@ -10,9 +10,8 @@ use itertools::Itertools as _;
 use nonempty_collections::NEVec;
 use serde::Deserialize;
 use serde_json::Value;
-use zirbana_document::{Binary, CommandLine, Daemon, Program};
+use zirbana_document::{Binary, By, CommandLine, Daemon, Field, Name, Os, Program, Ready, Refusal, Rule, Scope, Size, Start, Stop, Subject, Supervisor, grouped};
 use zirbana_resolver::Keep;
-use zirbana_types::{By, Field, Name, Os, Ready, Refusal, Rule, Scope, Size, Start, Stop, Subject, Supervisor, grouped};
 
 use crate::PlanError;
 use crate::folder::{Home, Own, Subfolder, digest, kept, product};
@@ -124,14 +123,6 @@ pub fn own(word: &str) -> String { format!("{OWN}{word}") }
 
 #[must_use]
 pub fn prefixed(backend: &Name, environment: &Name) -> String { format!("{OWN}{backend}.{environment}.") }
-
-#[must_use]
-pub const fn path(os: Os) -> &'static str {
-    match os {
-        Os::Macos => "/usr/bin:/bin:/usr/sbin:/sbin",
-        Os::Linux => "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin",
-    }
-}
 
 #[must_use]
 pub fn folder(os: Os, home: Home<'_>) -> PathBuf {

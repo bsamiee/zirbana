@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use serde::Serialize;
-use zirbana_catalog::{FRONTS, Upload};
-use zirbana_types::Name;
+use zirbana_document::traefik::FRONTS;
+use zirbana_document::{Name, Upload};
 
 use crate::PlanError;
 

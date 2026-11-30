@@ -3,11 +3,11 @@ use core::num::NonZero;
 
 use futures::{StreamExt as _, stream};
 use nonempty_collections::NEVec;
+use zirbana_document::Scope;
 use zirbana_planner::docker::guest::Guest;
 use zirbana_planner::docker::{Change, Steps};
 use zirbana_planner::plan::Install;
 use zirbana_planner::supervisor::{self, Act};
-use zirbana_types::Scope;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

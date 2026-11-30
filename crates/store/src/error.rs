@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use hyper::StatusCode;
 use hyper::header::InvalidHeaderValue;
 use nonempty_collections::NEVec;
-use zirbana_types::Name;
+use zirbana_document::Name;
 
 use crate::{Exchange, Holder, Lost, Unit};
 

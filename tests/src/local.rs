@@ -5,8 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use nonempty_collections::{nebts, nev};
 use oci_spec::distribution::Reference;
 use rstest::rstest;
-use zirbana_document::{Binary, CommandLine, Container, Daemon, Docker, DockerStart, DocumentError, Limits, Local, Logs, Program};
-use zirbana_types::{Attempts, By, Field, Id, Keep, Kind, Lifetime, Name, Probe, Ready, Refusal, Restart, Rule, Scope, Signal, Size, Start, Stop, Subject};
+use zirbana_document::{
+    Attempts, Binary, By, CommandLine, Container, Daemon, Docker, DockerStart, DocumentError, Field, Id, Keep, Kind, Lifetime, Limits, Local, Logs, Name, Probe, Program, Ready, Refusal, Restart,
+    Rule, Scope, Signal, Size, Start, Stop, Subject,
+};
 
 use crate::document::{assert_refusals, assert_refused_at, checked, decode, directory, thing};
 

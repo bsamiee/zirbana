@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use serde_with::{OneOrMany, serde_as};
-use zirbana_types::Role;
+use zirbana_document::Role;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

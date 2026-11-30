@@ -6,8 +6,7 @@ use bollard_stubs::models::{ContainerSummary, Network, Volume};
 use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize as _;
 use serde::de::value::{self, StrDeserializer};
-use zirbana_document::Logs;
-use zirbana_types::{Duration, LifetimeDiscriminants, Os, Refusal, Renew, Size};
+use zirbana_document::{Duration, LifetimeDiscriminants, Logs, Os, Refusal, Renew, Size};
 
 use crate::docker::deadline::{Record, due};
 use crate::docker::{HELPER, Label, labelled};

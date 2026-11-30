@@ -6,47 +6,14 @@ use base64::prelude::BASE64_STANDARD;
 use base64::{DecodeError, Engine as _};
 use itertools::{Either, Itertools as _};
 use nonempty_collections::NEVec;
-use nutype::nutype;
-use oci_spec::distribution::{ParseError, Reference};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::Deserialize;
 use serde_json::error::Category;
 use serde_path_to_error::Path;
 use serde_with::{DeserializeFromStr, MapPreventDuplicates, serde_as};
-
-use crate::{Refusal, Rule};
-
-// --- [CONSTANTS] -----------------------------------------------------------------------
-
-pub const DOCKER_AUTH_CONFIG: &str = "DOCKER_AUTH_CONFIG";
-pub(crate) const HUB_KEY: &str = "https://index.docker.io/v1/";
+use zirbana_document::{DOCKER_AUTH_CONFIG, HUB_KEY, Refusal, Registry, Rule};
 
 // --- [MODELS] --------------------------------------------------------------------------
-
-#[nutype(validate(with = registered, error = Refusal), derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, AsRef, Display))]
-pub struct Registry(String);
-
-fn registered(host: &str) -> Result<(), Refusal> {
-    match format!("{host}/zirbana").parse::<Reference>() {
-        Ok(reference) if reference.registry() == host => Ok(()),
-        Ok(_)
-        | Err(
-            ParseError::DigestInvalidFormat
-            | ParseError::DigestInvalidLength
-            | ParseError::DigestUnsupported
-            | ParseError::NameContainsUppercase
-            | ParseError::NameEmpty
-            | ParseError::NameTooLong
-            | ParseError::ReferenceInvalidFormat
-            | ParseError::TagInvalidFormat,
-        ) => Err(Refusal::Value { rule: Rule::Registry, found: host.to_owned() }),
-    }
-}
-
-impl From<&Reference> for Registry {
-    #[expect(clippy::expect_used, reason = "A parsed reference names a registry its own grammar holds, `index.docker.io` already read as `docker.io`")]
-    fn from(value: &Reference) -> Self { Self::try_new(value.registry()).expect("a registry of a parsed reference") }
-}
 
 #[derive(Debug, Clone)]
 pub struct Credential {

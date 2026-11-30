@@ -86,7 +86,7 @@ impl<'ast> Visit<'ast> for Found {
     }
 
     fn visit_expr_struct(&mut self, stated: &'ast ExprStruct) {
-        let listed = stated.path.is_ident("Built").then(|| (field(stated, "repositories"), field(stated, "platforms")));
+        let listed = stated.path.is_ident("ImageBuild").then(|| (field(stated, "repositories"), field(stated, "platforms")));
         if let Some((Some(repositories), Some(platforms))) = listed {
             let mut built = Built::default();
             built.visit_expr(repositories);
@@ -204,7 +204,7 @@ fn read(built: &Built) -> Result<Vec<(Range<usize>, String)>, NEVec<Unbumped>> {
 pub(crate) fn bumped(root: &Path) -> Result<(), XtaskError> {
     let walked = WalkBuilder::new(root.join("crates")).standard_filters(false).build();
     let sources = walked.filter_map(|entry| match entry {
-        Ok(entry) if entry.path().extension().is_some_and(|extension| extension == "rs") && entry.path().components().any(|part| part.as_os_str() == "src") => Some(Ok(entry.into_path())),
+        Ok(entry) if entry.path().extension().is_some_and(|extension| extension == "rs") => Some(Ok(entry.into_path())),
         Ok(_) => None,
         Err(source) => Some(Err(source)),
     });

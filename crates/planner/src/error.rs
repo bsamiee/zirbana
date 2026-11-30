@@ -8,7 +8,8 @@ use nonempty_collections::NEVec;
 use oci_spec::distribution::Reference;
 use oci_spec::image::Platform;
 use shlex::QuoteError;
-use zirbana_types::{AuthConfigError, Category, Name, Owner, Refusal, Registry, Supervisor};
+use zirbana_document::{Category, Name, Owner, Refusal, Registry, Supervisor};
+use zirbana_types::AuthConfigError;
 
 use crate::docker::access::GROUP;
 

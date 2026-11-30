@@ -12,7 +12,7 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use sysexits::ExitCode;
 use tempfile::TempDir;
-use zirbana_types::read;
+use zirbana_document::read;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 

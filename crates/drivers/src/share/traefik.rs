@@ -1,8 +1,8 @@
 use nonempty_collections::NEVec;
-use zirbana_catalog::BUCKETS;
+use zirbana_document::Name;
+use zirbana_document::traefik::BUCKETS;
 use zirbana_planner::docker::Project;
 use zirbana_planner::proxy::routers;
-use zirbana_types::Name;
 
 use super::container;
 use crate::DriverError;

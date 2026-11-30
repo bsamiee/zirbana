@@ -5,9 +5,7 @@ use genco::lang::js;
 use genco::quote;
 use genco::tokens::quoted;
 use heck::AsLowerCamelCase;
-use zirbana_catalog::{Interface, Member, Property, interface, secret};
-use zirbana_document::{App, given};
-use zirbana_types::Category;
+use zirbana_document::{App, Category, Interface, Member, Property, given, interface, secret};
 
 use crate::{Read, form, header, malformed, reads, record, request, settings, unread, unset};
 
@@ -171,7 +169,7 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
 }
 
 pub(crate) fn category(category: Category) -> ([String; 2], js::Tokens) {
-    let Interface { instance: (_, member), limit: _, dot: _, endings: _, reach: _, properties } = interface(category);
+    let Interface { instance: (_, member), limit: _, dot: _, endings: _, routing: _, properties } = interface(category);
     let named = record(category, None);
     let reader = AsLowerCamelCase(&named).to_string();
     let held = fields(category, member, properties.iter().map(|property| (*property, property.to_string())));

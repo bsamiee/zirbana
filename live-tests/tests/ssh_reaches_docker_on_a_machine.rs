@@ -11,10 +11,9 @@ use rand::rngs::SysRng;
 use russh::keys::{Algorithm, HashAlg, PrivateKey, PublicKey};
 use tokio::io::AsyncWriteExt as _;
 use tokio::time::Instant;
-use zirbana_document::{Ssh, UserName};
+use zirbana_document::{Host, Refusal, Scope, Ssh, UserName};
 use zirbana_drivers::DriverError;
 use zirbana_drivers::ssh::{Machine, Ran, connected, ran, written};
-use zirbana_types::{Host, Refusal, Scope};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Untried {

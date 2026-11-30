@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use jiff::SignedDuration;
 use nonempty_collections::NEVec;
 use rstest::rstest;
+use zirbana_document::{Id, Name, Owner, Refusal};
 use zirbana_planner::share::{Bound, Capacity, Database, Home, Login, Observed, Row, Server, Step, Wanted, Work, planned, worked};
-use zirbana_types::{Id, Name, Owner, Refusal};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 

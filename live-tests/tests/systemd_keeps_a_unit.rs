@@ -11,14 +11,13 @@ use std::{env, thread};
 use jiff::Timestamp;
 use rstest::rstest;
 use serde_json::{Value, json};
-use zirbana_document::Daemon;
+use zirbana_document::{Daemon, Name, Os, Scope, Subject};
 use zirbana_drivers::supervisor::{self, On, changed, contents, digested, observed, placed, shown, tidied, timed};
 use zirbana_planner::folder::{Home, Own, kept};
 use zirbana_planner::plan::installed;
 use zirbana_planner::supervisor::{Act, Change, File, Status, files, planned, prefixed, tend, timer};
 use zirbana_planner::tend::{Trim, trimmed};
 use zirbana_resolver::Keep;
-use zirbana_types::{Name, Os, Scope, Subject};
 
 use crate::support::endpoint::guested;
 use crate::support::{awaited, daemon, daemons, musl, settled, succeeded};

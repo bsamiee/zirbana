@@ -10,9 +10,8 @@ use redis::aio::MultiplexedConnection;
 use redis::{AsyncConnectionConfig, AsyncTypedCommands as _, Client, Cmd, ConnectionAddr, ErrorKind, IntoConnectionInfo as _, RedisConnectionInfo, RedisError, ToRedisArgs as _};
 use secrecy::{ExposeSecret as _, SecretString};
 use validated::Validated;
-use zirbana_catalog::{Member, ports};
+use zirbana_document::{Generated, Member, ports};
 use zirbana_planner::share::{self, Access, Acl, Held, Wanted, rules, users};
-use zirbana_types::Generated;
 
 use super::{Instance, TIMEOUT};
 use crate::{Call, DriverError};

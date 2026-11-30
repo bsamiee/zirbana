@@ -17,13 +17,12 @@ use oci_spec::OciSpecError;
 use oci_spec::distribution::{ParseError, Reference};
 use oci_spec::image::{Arch, Digest, Platform, PlatformBuilder};
 use secrecy::ExposeSecret as _;
-use zirbana_catalog::{Built, Digests, Machine, Member, Pin, Reach, Unit, Upload, interface, pin};
-use zirbana_document::{Container, Logs};
-use zirbana_resolver::Keep;
-use zirbana_types::{
-    Attempts, AuthConfig, AuthConfigError, Category, Credential, DOCKER_AUTH_CONFIG, Duration, Http, HttpPath, Id, Kind, Lifetime, LifetimeDiscriminants, Name, Os, Probe, Ready, Refusal, Registry,
-    Restart, Secret, Size, Start, Stop, Subject, literal,
+use zirbana_document::{
+    Attempts, Category, Container, DOCKER_AUTH_CONFIG, Digests, Duration, Http, HttpPath, Id, ImageBuild, Kind, Lifetime, LifetimeDiscriminants, Logs, Member, Name, Os, Pin, Probe, Ready, Refusal,
+    Registry, Restart, Routing, Secret, Service, Size, Start, Stop, Subject, Upload, interface, literal, pin,
 };
+use zirbana_resolver::Keep;
+use zirbana_types::{AuthConfig, AuthConfigError, Credential};
 
 use crate::PlanError;
 use crate::error::{Held, Holder};
@@ -127,7 +126,7 @@ pub enum Route {
     #[display("{reference}{}", signer.iter().format_with("", |Signer { host, credential: _ }, write| write(&format_args!(" signed by {host}"))))]
     Registry { reference: String, signer: Option<Signer> },
     #[display("a build of {} for {}/{}", built.repositories.first(), platform.os(), platform.architecture())]
-    Build { built: Built, platform: Platform },
+    Build { built: ImageBuild, platform: Platform },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,8 +147,8 @@ pub struct Daemon {
 pub enum Project {
     #[display("{backend}.{environment}")]
     Backend { backend: Name, environment: Name },
-    #[display("{}.{label}{}", crate::session::FIXTURE, own.iter().format_with("", |(pid, handle), write| write(&format_args!(".{pid}.{handle}"))))]
-    Fixture { label: crate::session::Label, own: Option<(u32, u64)> },
+    #[display("{}.{label}{}", zirbana_document::FIXTURE, own.iter().format_with("", |(pid, handle), write| write(&format_args!(".{pid}.{handle}"))))]
+    Fixture { label: zirbana_document::Label, own: Option<(u32, u64)> },
     #[display("{}", HELPER)]
     Helper,
     #[display("registry")]
@@ -169,7 +168,7 @@ pub struct Formed<'record> {
     pub instance: Name,
     pub category: Category,
     pub member: Member,
-    pub machine: Machine,
+    pub services: NEVec<Service>,
     pub ports: &'record BTreeMap<NonZero<u16>, NonZero<u16>>,
 }
 
@@ -311,16 +310,16 @@ pub fn wanted(
     created(project, container, ContainerCreateBody::default(), gateway, image, deadline, &nev![network(project).name])
 }
 
-pub fn parts(project: &Project, formed: Vec<Formed<'_>>, containers: &[Container<Keep>], daemon: &Daemon) -> Result<Vec<Machine<Wanted>>, NEVec<PlanError>> {
+pub fn parts(project: &Project, formed: Vec<Formed<'_>>, containers: &[Container<Keep>], daemon: &Daemon) -> Result<Vec<NEVec<Wanted>>, NEVec<PlanError>> {
     let shared = network(project).name;
     let session = match project {
         Project::Fixture { label, own: _ } => label.to_string(),
         Project::Backend { backend: _, environment: _ } | Project::Helper | Project::Registry => project.to_string(),
     };
     let declared = containers.iter().map(|container| (container.id.name(), Subject::from(&container.id))).collect::<BTreeMap<_, _>>();
-    let ported = formed.into_iter().map(|Formed { instance, category, member, machine, ports }| {
-        let role = (matches!(category, Category::ReverseProxy), interface(category).reach);
-        let units = machine.units.into_nonempty_iter().map(|unit| {
+    let ported = formed.into_iter().map(|Formed { instance, category, member, services, ports }| {
+        let role = (matches!(category, Category::ReverseProxy), interface(category).routing);
+        let units = services.into_nonempty_iter().map(|unit| {
             let loopback = (!role.0).then(|| ports.get(&unit.port).copied().ok_or(unit.port)).transpose();
             suffixed(&instance, unit.name).map(|alias| (alias, unit, loopback))
         });
@@ -334,8 +333,8 @@ pub fn parts(project: &Project, formed: Vec<Formed<'_>>, containers: &[Container
     let clashed = clashed.map(|(instance, held)| Refusal::Duplicate { subject: held.clone(), by: nebts![held.clone(), Subject::Thing { kind: Kind::Instance, name: (*instance).clone() }] });
     let unported = aliased.iter().filter_map(|(_, _, alias, _, loopback)| loopback.as_ref().err().map(|port| ((*alias).clone(), *port)));
     let fronts = aliased.iter().filter_map(|(_, role, alias, unit, loopback)| match (role, loopback) {
-        ((false, Reach::Proxied), Ok(Some(held))) => Some((Front { name: alias, port: unit.port }, *held)),
-        ((false, Reach::Proxied), Ok(None) | Err(_)) | ((false, Reach::Direct) | (true, Reach::Direct | Reach::Proxied), _) => None,
+        ((false, Routing::Proxied), Ok(Some(held))) => Some((Front { name: alias, port: unit.port }, *held)),
+        ((false, Routing::Proxied), Ok(None) | Err(_)) | ((false, Routing::Direct) | (true, Routing::Direct | Routing::Proxied), _) => None,
     });
     let fronts = fronts.collect::<Vec<_>>();
     let doubled = fronts.iter().into_group_map_by(|(front, _)| front.port).into_iter().filter_map(|(port, sharing)| {
@@ -349,13 +348,13 @@ pub fn parts(project: &Project, formed: Vec<Formed<'_>>, containers: &[Container
     let (flags, fronted) = proxy::fronted(fronts.iter().map(|(front, _)| front)).map_err(NEVec::new)?;
     let joined = NEVec::from((shared.clone(), fronts.iter().map(|(front, _)| name(project, front.name)).unique().collect()));
     let published = fronts.iter().map(|(front, held)| (front.port, *held)).collect::<Vec<_>>();
-    let made = |instance: &Name, role: (bool, Reach), image: &Image, (alias, unit, loopback): (Name, Unit, Result<Option<NonZero<u16>>, NonZero<u16>>)| -> Result<Wanted, PlanError> {
-        let Unit { name: _, command, env, variables, user, port, volume, ready, stop, uploads } = unit;
+    let made = |instance: &Name, role: (bool, Routing), image: &Image, (alias, unit, loopback): (Name, Service, Result<Option<NonZero<u16>>, NonZero<u16>>)| -> Result<Wanted, PlanError> {
+        let Service { name: _, command, env, variables, user, port, volume, ready, stop, uploads } = unit;
         let held = loopback.map_err(|unheld| PlanError::Unported { ports: nev![(alias.clone(), unheld)] })?;
         let (networks, bindings, added, uploads) = match role {
-            (true, Reach::Direct | Reach::Proxied) => (joined.clone(), published.clone(), flags.as_slice(), iter::chain(uploads, [fronted.clone()]).collect()),
-            (false, Reach::Proxied) => (nev![name(project, instance)], Vec::new(), [].as_slice(), uploads),
-            (false, Reach::Direct) => (nev![shared.clone()], held.map(|bound| (port, bound)).into_iter().collect(), [].as_slice(), uploads),
+            (true, Routing::Direct | Routing::Proxied) => (joined.clone(), published.clone(), flags.as_slice(), iter::chain(uploads, [fronted.clone()]).collect()),
+            (false, Routing::Proxied) => (nev![name(project, instance)], Vec::new(), [].as_slice(), uploads),
+            (false, Routing::Direct) => (nev![shared.clone()], held.map(|bound| (port, bound)).into_iter().collect(), [].as_slice(), uploads),
         };
         let mut command = command;
         command.extend(added.iter().cloned());
@@ -383,15 +382,15 @@ pub fn parts(project: &Project, formed: Vec<Formed<'_>>, containers: &[Container
     };
     let machines = iter::zip(ported, &images).map(|((instance, role, _, units), image)| {
         let units = units.into_nonempty_iter().map(|unit| unit.map_err(|refusal| PlanError::Refused(nev![refusal])).and_then(|unit| made(&instance, role, image, unit)));
-        units.collect::<Result<NEVec<_>, _>>().map(|units| Machine { units }).map_err(NEVec::new)
+        units.collect::<Result<NEVec<_>, _>>().map_err(NEVec::new)
     });
     machines.collect()
 }
 
 pub fn unit(project: &Project, instance: &Name, unit: Option<&str>) -> Result<String, Refusal> { suffixed(instance, unit).map(|called| name(project, &called)) }
 
-pub fn containers(project: &Project, instance: &Name, machine: &Machine) -> Result<NEVec<String>, PlanError> {
-    let names = machine.units.nonempty_iter().map(|held| unit(project, instance, held.name)).collect::<NEVec<_>>();
+pub fn containers(project: &Project, instance: &Name, services: &NEVec<Service>) -> Result<NEVec<String>, PlanError> {
+    let names = services.nonempty_iter().map(|held| unit(project, instance, held.name)).collect::<NEVec<_>>();
     let refused = names.iter().filter_map(|name| name.as_ref().err().cloned()).collect();
     NEVec::try_from_vec(refused).map_or(Ok(()), |refused| Err(PlanError::Refused(refused)))?;
     names.into_nonempty_iter().map(|name| name.map_err(|refusal| PlanError::Refused(nev![refusal]))).collect()
@@ -443,7 +442,7 @@ where R: IntoIterator<Item = (&'reference Reference, &'pull Pull)> {
 
 pub fn registry(gateway: Gateway) -> Result<Wanted, PlanError> {
     const PIN: &str = "ghcr.io/distribution/distribution:3.1.2@sha256:d106962e6fe3fa69c178cec77eeeee5edb626b8df6535b7bd6b95e658a0a5ca9";
-    const DIGEST: &str = zirbana_catalog::digest(PIN).unwrap();
+    const DIGEST: &str = zirbana_document::digest(PIN).unwrap();
     const PORT: NonZero<u16> = NonZero::new(5000).unwrap();
     let (http, distribution) = (Http { port: PORT, path: const { HttpPath::from_static("/v2/") } }, literal!(Name, "distribution"));
     let exposed = format!("{PORT}/tcp");
@@ -475,9 +474,9 @@ pub fn config_hash(body: &ContainerCreateBody) -> Result<String, PlanError> {
     Ok(hex::encode(Hash::hash(&bytes)))
 }
 
-pub fn planned(project: &Project, wanted: &[Wanted], parts: &[Machine<Wanted>], observed: &Observed) -> Result<Steps, PlanError> {
+pub fn planned(project: &Project, wanted: &[Wanted], parts: &[NEVec<Wanted>], observed: &Observed) -> Result<Steps, PlanError> {
     let Observed { containers: observed, networks, listed, volumes } = observed;
-    let staged = iter::chain(wanted.iter().map(|row| (0, row)), parts.iter().flat_map(|part| part.units.iter().enumerate())).collect::<Vec<_>>();
+    let staged = iter::chain(wanted.iter().map(|row| (0, row)), parts.iter().flat_map(|part| part.iter().enumerate())).collect::<Vec<_>>();
     let spelled = project.to_string();
     let names = staged.iter().map(|(_, row)| row.name.as_str()).collect::<BTreeSet<_>>();
     let joining =

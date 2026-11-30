@@ -9,9 +9,9 @@ use serde::{Deserialize, Deserializer, de};
 use serde_json::Value;
 use tokio::process::Command;
 use validated::Validated;
+use zirbana_document::{Os, Scope};
 use zirbana_planner::folder::{Home, Own, kept};
 use zirbana_planner::supervisor::{self, Act, Change, Kind, Shown, State, folder};
-use zirbana_types::{Os, Scope};
 
 use super::{On, command, failed, laid, ran, removed, succeeded};
 use crate::{Call, DriverError};

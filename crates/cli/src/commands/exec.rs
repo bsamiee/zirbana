@@ -22,12 +22,11 @@ use tokio::net::unix::pipe::Receiver;
 use tokio::process::Command;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::sync::CancellationToken;
-use zirbana_document::{Setting, variable};
+use zirbana_document::{Name, Owner, Secret, Setting, Subject, VariableName};
 use zirbana_planner::plan::unheld;
 use zirbana_planner::variables::{Credential, Serving, connected, local_telemetry, needed};
 use zirbana_resolver::{Resources, resolved};
 use zirbana_store::Share;
-use zirbana_types::{Name, Owner, Secret, Subject};
 
 use super::emit::emitted;
 use super::tend::tended;
@@ -74,8 +73,8 @@ pub(crate) fn run(app: &Name, command: &[OsString], host: &Host) -> Result<proce
     let (found, names) = (document.apps.iter().find(|held| held.id.name() == app), document.apps.iter().map(|held| held.id.name().clone()));
     let app = found.ok_or_else(|| EngineError::Stranger { app: app.clone(), held: NEVec::try_from_vec(names.collect()) })?;
     let (settings, secrets) = app.settings.iter().partition_map::<Vec<_>, BTreeMap<_, _>, _, _, _>(|(key, setting)| match setting {
-        Setting::Plain(value) => Either::Left((variable(key), SecretString::from(value.clone()))),
-        Setting::Secret => Either::Right((Secret::Named(variable(key)), Subject::Owner(Owner::App { app: app.id.clone(), key: key.clone() }))),
+        Setting::Plain(value) => Either::Left((VariableName::from(key), SecretString::from(value.clone()))),
+        Setting::Secret => Either::Right((Secret::Named(VariableName::from(key)), Subject::Owner(Owner::App { app: app.id.clone(), key: key.clone() }))),
     });
     let caller = env::vars_os().filter_map(|(name, _)| name.to_str().map(str::to_owned)).collect::<BTreeSet<_>>();
     unheld(secrets, &caller, &Subject::Local).map_err(EngineError::Unset)?;

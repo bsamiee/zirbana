@@ -10,9 +10,9 @@ use std::time::SystemTime;
 
 use sysexits::ExitCode;
 use tempfile::TempDir;
+use zirbana_document::Os;
 use zirbana_planner::docker::endpoint;
 use zirbana_planner::folder::{Home, Own, Subfolder, kept};
-use zirbana_types::Os;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 

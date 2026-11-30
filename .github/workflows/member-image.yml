@@ -4,8 +4,8 @@ on:
     push:
         branches: [main]
         paths:
-            - crates/catalog/src/postgres.Dockerfile
-            - crates/catalog/src/postgres.rs
+            - crates/interface/document/members/postgres.Dockerfile
+            - crates/interface/document/members/postgres.rs
     workflow_dispatch: {}
 
 concurrency:
@@ -78,7 +78,7 @@ jobs:
                   names=$(tr , '\n' <<< "${references}" | sed 's/:[^:/]*$//' | paste -sd, -)
                   printf 'base=%s\ntoolchain=%s\nepoch=%s\nreferences=%s\nnames=%s\n' "${base}" "${toolchain}" "${epoch//_/}" "${references}" "${names}" >> "${GITHUB_OUTPUT}"
               env:
-                  SOURCE: crates/catalog/src/postgres.rs
+                  SOURCE: crates/interface/document/members/postgres.rs
 
     build:
         name: Build ${{ matrix.arch }}
@@ -101,7 +101,7 @@ jobs:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:
                   persist-credentials: false
-                  sparse-checkout: crates/catalog/src
+                  sparse-checkout: crates/interface/document/members
             - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
               with:
                   driver: docker-container
@@ -113,8 +113,8 @@ jobs:
             - id: build
               uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
               with:
-                  context: crates/catalog/src
-                  file: crates/catalog/src/postgres.Dockerfile
+                  context: crates/interface/document/members
+                  file: crates/interface/document/members/postgres.Dockerfile
                   platforms: linux/${{ matrix.arch }}
                   build-args: |-
                       BASE=${{ needs.pin.outputs.base }}

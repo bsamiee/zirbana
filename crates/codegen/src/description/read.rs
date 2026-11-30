@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use nonempty_collections::NEVec;
 use serde_json::Value;
 use validated::Validated;
-use zirbana_types::Role;
+use zirbana_document::Role;
 
 use super::{Attach, Builder, Description, Kind, Made, Module, ParameterKind, Tag, identifier, naming, placing, said, uncalled, words};
 use crate::error::{CodegenError, Fault, Named, Unbuilt, Unmade};

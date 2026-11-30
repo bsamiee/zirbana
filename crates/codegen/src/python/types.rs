@@ -4,7 +4,7 @@ use genco::lang::python;
 use genco::quote;
 use genco::tokens::{quoted, static_literal};
 use heck::{AsSnakeCase, AsUpperCamelCase};
-use zirbana_types::PYTHON_KEYWORDS;
+use zirbana_document::PYTHON_KEYWORDS;
 
 use crate::description::{self, Builder, Description, Made, Module};
 use crate::schema::{Node, Shape};

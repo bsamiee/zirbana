@@ -3,9 +3,10 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use nonempty_collections::{NEBTreeSet, NEVec, nev};
-use zirbana_catalog::{Member, Reach, interface};
-use zirbana_document::{App, Document, Environment, On, Place, Route, Scheduling, Target, answered};
-use zirbana_types::{By, Category, Domain, Field, Id, Kind, Os, ProcessReference, Refusal, Row, Scope, Served, Subject, Thing, ZoneId, grouped};
+use zirbana_document::{
+    App, By, Category, Document, Domain, Environment, Field, Id, Kind, Member, MemberOverride, On, Os, Place, ProcessReference, Refusal, Route, Routing, Row, Scheduling, Scope, Served, Subject,
+    Target, Thing, ZoneId, answered, grouped, interface,
+};
 
 use crate::instances::{Hosting, Instance, Placed, instances};
 use crate::keep::kept;
@@ -63,9 +64,9 @@ pub fn placed(document: &Document, environment: &Environment) -> Result<Placemen
     }
     fn proxies<'environment>(environment: &'environment Environment, routes: &[Routed], instances: &[Instance<Placed>]) -> impl Iterator<Item = Instance<Placed>> + use<'environment> {
         let (category, member) = serving(&environment.members, Category::ReverseProxy);
-        let fronted = instances.iter().any(|instance| match (interface(instance.category).reach, &instance.placed.form) {
-            (Reach::Proxied, Hosting::Machine { member: _, on: _ }) => true,
-            (Reach::Direct, Hosting::Machine { member: _, on: _ } | Hosting::Vendor(_)) | (Reach::Proxied, Hosting::Vendor(_)) => false,
+        let fronted = instances.iter().any(|instance| match (interface(instance.category).routing, &instance.placed.form) {
+            (Routing::Proxied, Hosting::Machine { member: _, on: _ }) => true,
+            (Routing::Direct, Hosting::Machine { member: _, on: _ } | Hosting::Vendor(_)) | (Routing::Proxied, Hosting::Vendor(_)) => false,
         });
         let served = if fronted || !routes.is_empty() { environment.machines.as_slice() } else { &[] };
         served.iter().map(move |machine| {
@@ -74,8 +75,8 @@ pub fn placed(document: &Document, environment: &Environment) -> Result<Placemen
         })
     }
     let within = Subject::from(&environment.id);
-    let backend = twice(Subject::Backend, Field::Forms, document.forms.iter().map(|form| zirbana_providers::serves(*form)));
-    let forms = twice(within.clone(), Field::Forms, environment.forms.iter().map(|form| zirbana_providers::serves(*form)));
+    let backend = twice(Subject::Backend, Field::Forms, document.forms.iter().map(|form| zirbana_document::serves(*form)));
+    let forms = twice(within.clone(), Field::Forms, environment.forms.iter().map(|form| zirbana_document::serves(*form)));
     let members = twice(within.clone(), Field::Members, environment.members.iter().map(|stated| Served::Category(membered(*stated).0)));
     let doubled = iter::chain(backend, forms).chain(members);
     let here = runs(&document.apps, environment);
@@ -145,12 +146,12 @@ pub(crate) fn runs<'document>(apps: &'document [App], environment: &Environment)
     apps.iter().filter(|app| environment.apps.as_ref().is_none_or(|runs| runs.contains(&app.id))).collect()
 }
 
-pub(crate) fn serving(members: &[zirbana_document::Member], category: Category) -> (Category, Member) {
+pub(crate) fn serving(members: &[MemberOverride], category: Category) -> (Category, Member) {
     members.iter().map(|stated| membered(*stated)).find(|(of, _)| *of == category).unwrap_or_else(|| interface(category).instance)
 }
 
-pub(crate) const fn membered(stated: zirbana_document::Member) -> (Category, Member) {
+pub(crate) const fn membered(stated: MemberOverride) -> (Category, Member) {
     match stated {
-        zirbana_document::Member::Rustfs => (Category::ObjectStorage, Member::Rustfs),
+        MemberOverride::Rustfs => (Category::ObjectStorage, Member::Rustfs),
     }
 }

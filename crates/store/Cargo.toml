@@ -35,8 +35,8 @@ strum.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "time"] }
+zirbana-document.workspace = true
 zirbana-providers.workspace = true
-zirbana-types.workspace = true
 
 [lints]
 workspace = true

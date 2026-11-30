@@ -19,12 +19,11 @@ use nonempty_collections::NEVec;
 use oci_spec::image::Digest;
 use russh::keys::ssh_key::Fingerprint;
 use url::ParseError;
-use zirbana_catalog::Member;
+use zirbana_document::{Generated, Member, Name};
 use zirbana_planner::PlanError;
 use zirbana_planner::docker::access::{RELEASE, SCRIPT, SCRIPT_SHA256};
 use zirbana_planner::docker::{allocated, outdated};
 use zirbana_store::Exchange;
-use zirbana_types::{Generated, Name};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

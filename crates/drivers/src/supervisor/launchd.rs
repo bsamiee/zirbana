@@ -10,9 +10,9 @@ use futures::{StreamExt as _, future, stream};
 use nonempty_collections::NEVec;
 use tokio::time::{self, Instant};
 use validated::Validated;
+use zirbana_document::{Os, Scope};
 use zirbana_planner::folder::{Home, Own, kept};
 use zirbana_planner::supervisor::{self, Act, Change, Kind, Shown, disabled, folder, labels};
-use zirbana_types::{Os, Scope};
 
 use super::{On, command, laid, ran, removed, succeeded};
 use crate::{Call, DriverError};

@@ -8,13 +8,13 @@ use nonempty_collections::NEVec;
 use rstest::rstest;
 use tempfile::TempDir;
 use tokio::process::Command;
-use zirbana_catalog::{Base, Build, Closure, ClosureError, Crate, Dockerfile, Dotnet, Evaluation, Package, closure, dockerfile, reading, rebuild};
+use zirbana_catalog::{Build, Closure, ClosureError, Dockerfile, Evaluation, closure, dockerfile, reading, rebuild};
+use zirbana_document::{Base, Crate, Dotnet, Folder, Package};
 use zirbana_drivers::docker::context::evaluated;
 use zirbana_drivers::docker::solve::{App, built};
 use zirbana_drivers::docker::{Docker, daemon, reached};
 use zirbana_drivers::{At, DriverError, git};
 use zirbana_planner::folder::{Home, Own, kept};
-use zirbana_types::Folder;
 
 use crate::support::endpoint::guested;
 use crate::support::local_docker;

@@ -14,8 +14,6 @@ nonempty-collections.workspace = true
 serde_jcs.workspace = true
 zirbana-catalog.workspace = true
 zirbana-document.workspace = true
-zirbana-providers.workspace = true
-zirbana-types.workspace = true
 
 [lints]
 workspace = true

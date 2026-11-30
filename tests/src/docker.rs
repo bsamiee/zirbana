@@ -18,8 +18,7 @@ use oci_spec::image::{Digest, Platform, PlatformBuilder};
 use rstest::rstest;
 use serde_json::error::Category;
 use serde_json::{Value, json};
-use zirbana_catalog::{Digests, Member};
-use zirbana_document::{Container, DocumentError};
+use zirbana_document::{Container, Digests, DocumentError, Member, Name, Os, Refusal, Registry};
 use zirbana_planner::docker::deadline::Record;
 use zirbana_planner::docker::{
     Change, Daemon, Gateway, Image, Observed, Project, Pull, Route, Signer, Steps, Store, Wanted, allocated, config_hash, endpoint, image, images, outdated, planned, project, registry, tunnelled,
@@ -28,7 +27,7 @@ use zirbana_planner::docker::{
 use zirbana_planner::folder::Home;
 use zirbana_planner::{Held, Holder, PlanError};
 use zirbana_resolver::{Keep, resolved};
-use zirbana_types::{AuthConfig, AuthConfigError, Name, Os, Refusal, Registry};
+use zirbana_types::{AuthConfig, AuthConfigError};
 
 use crate::document::decode;
 

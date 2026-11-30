@@ -12,7 +12,7 @@ use nonempty_collections::NEVec;
 use russh::keys::{PublicKey, load_secret_key};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use zirbana_document::{Ssh, UserName};
+use zirbana_document::{Host, Kind, Name, Os, Refusal, Scope, Size, Ssh, Subject, UserName};
 use zirbana_drivers::docker::dialed;
 use zirbana_drivers::docker::guest::prepared;
 use zirbana_drivers::machine::{converged, read};
@@ -25,8 +25,7 @@ use zirbana_planner::docker::guest::file;
 use zirbana_planner::folder::{Home, Own, Subfolder, kept};
 use zirbana_planner::machine::{Docker, Held, Login, Step, baseline, held};
 use zirbana_planner::plan::{Install, installed};
-use zirbana_planner::supervisor::{Act, Change, Status, folder, located, path, planned, prefixed, tend, timer};
-use zirbana_types::{Host, Kind, Name, Os, Refusal, Scope, Size, Subject};
+use zirbana_planner::supervisor::{Act, Change, Status, folder, located, planned, prefixed, tend, timer};
 
 use crate::support::{daemons, musl};
 
@@ -231,7 +230,7 @@ async fn on_a_stand_in_one_path_brings_a_bare_machine_to_its_baseline_and_its_da
     let (named, local) = (Name::try_new(backend)?, Name::try_new("local")?);
     let applied = async |rows: &Value| -> Result<Vec<(String, Scope, String)>, Untried> {
         let stated = daemons(Os::Linux, backend, rows)?;
-        let programs = found(on, path(Os::Linux), &stated, NonZero::<usize>::MIN).await?;
+        let programs = found(on, Os::Linux.default_path(), &stated, NonZero::<usize>::MIN).await?;
         let wanted = located(stated, &programs, &Subject::Thing { kind: Kind::Machine, name: Name::try_new(GUEST)? }).map_err(Untried::Refused)?;
         let observation = observed(on, &home, &named, &local, &wanted, NonZero::<usize>::MIN).await?;
         let plan = planned(Os::Linux, &prefixed(&named, &local), &home, &wanted, &observation, &Subject::Local)?.into_iter().flatten().collect::<Vec<_>>();
@@ -271,7 +270,7 @@ async fn on_a_stand_in_one_path_brings_a_bare_machine_to_its_baseline_and_its_da
     printed(&root, "useradd -m zirbana-trial-plain && install -D -m 0600 -o zirbana-trial-plain /root/.ssh/authorized_keys /home/zirbana-trial-plain/.ssh/authorized_keys").await?;
     let unraised = reach("zirbana-trial-plain").await?;
     let system = daemons(Os::Linux, backend, &json!([{ "id": "daemon:web", "command": ["python3"], "scope": "system" }]))?;
-    let refused = found(On::Machine(&unraised), path(Os::Linux), &system, NonZero::<usize>::MIN).await;
+    let refused = found(On::Machine(&unraised), Os::Linux.default_path(), &system, NonZero::<usize>::MIN).await;
     assert_matches!(
         refused.as_ref().map_err(NEVec::split_first),
         Err((DriverError::Exited { at: At::Host(_), command: _, status: 1, said: _ }, [])),

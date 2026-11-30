@@ -6,8 +6,8 @@ use http::{Request, StatusCode};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::Deserialize;
 use url::form_urlencoded::Serializer;
+use zirbana_document::Name;
 use zirbana_store::{client, requested};
-use zirbana_types::Name;
 
 use crate::{Call, DriverError};
 

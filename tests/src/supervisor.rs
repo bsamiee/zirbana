@@ -7,12 +7,11 @@ use std::path::{Path, PathBuf};
 
 use nonempty_collections::NEVec;
 use rstest::rstest;
-use zirbana_document::{CommandLine, Daemon, Document, DocumentError, Program};
+use zirbana_document::{By, CommandLine, Daemon, Document, DocumentError, Duration, Field, Kind, Name, Os, Probe, Program, Ready, Refusal, Rule, Scope, Subject, Supervisor};
 use zirbana_planner::PlanError;
 use zirbana_planner::folder::Home;
 use zirbana_planner::supervisor::{Act, Change, File, Observed, Shown, Status, disabled, files, labels, located, planned, prefixed, shown, timer};
 use zirbana_resolver::{Keep, Resources, resolved};
-use zirbana_types::{By, Duration, Field, Kind, Name, Os, Probe, Ready, Refusal, Rule, Scope, Subject, Supervisor};
 
 use crate::document::decode;
 

@@ -9,9 +9,8 @@ use itertools::Itertools as _;
 use nonempty_collections::NEVec;
 use serde::{Serialize, Serializer};
 use shlex::{QuoteError, Quoter};
-use zirbana_document::Target;
+use zirbana_document::{Command, ProcessReference, Refusal, Restart, Secret, Size, Start, Subject, Target};
 use zirbana_resolver::{Hosting, Placed, Placement, Resources, Routed, Run};
-use zirbana_types::{Command, ProcessReference, Refusal, Restart, Secret, Size, Start, Subject};
 
 use crate::docker::guest::Guest;
 use crate::docker::{self, Image, Steps};
@@ -272,7 +271,7 @@ fn placed<'plan>(placement: &'plan Placement, images: &'plan [Image]) -> Rows<'p
         let Placed { id, form, major: _, r#move: _ } = &instance.placed;
         let name = match id {
             Some(id) => Cow::Borrowed(id.name().as_ref()),
-            None => Cow::Owned(zirbana_catalog::instance(instance.category).to_string()),
+            None => Cow::Owned(zirbana_document::instance(instance.category).to_string()),
         };
         let said = match form {
             Hosting::Machine { member: _, on } => Said::On(on.name().as_ref()),

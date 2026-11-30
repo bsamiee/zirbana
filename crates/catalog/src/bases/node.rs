@@ -3,11 +3,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use nodejs_semver::{Range, SemverError, Version, VersionParts};
+use oci_spec::distribution::Reference;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 
 use super::closure::{Closure, ClosureError, Images, Input, Pinned, inside, joined, present, reached, rooted};
-use crate::tagged;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -194,14 +194,17 @@ pub(super) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Resul
     };
     let stated = own.and_then(|(path, Manifest { engines: Engines { node }, dev_engines: _, package_manager: _ })| node.map(|range| (path, range))).or(stated);
     let [newest, ..] = NODE;
+    #[expect(clippy::expect_used, reason = "Each pinned Node image is a reference whose tag opens with its release's `major.minor.patch`")]
+    let released = |image: &str| {
+        let reference = image.parse::<Reference>().expect("a pinned image's reference");
+        let release = reference.tag().map(Version::parse).expect("a pinned image's tag").expect("a pinned image's release");
+        Version::new(release.major(), release.minor(), release.patch(), Vec::new(), Vec::new())
+    };
     let image = match stated {
         Some((stating, range)) => NODE
             .into_iter()
-            .filter(|image| {
-                let [major, minor, patch] = tagged(image).map(u64::from);
-                range.satisfies(&Version::new(major, minor, patch, Vec::new(), Vec::new()))
-            })
-            .max_by_key(|image| tagged(image))
+            .filter(|image| range.satisfies(&released(image)))
+            .max_by_key(|image| released(image))
             .ok_or(ClosureError::Unpinned { path: PathBuf::from(stating), range: Box::new(range) })?,
         None => newest,
     };

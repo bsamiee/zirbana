@@ -2,8 +2,8 @@
 
 [workspace]
 resolver = "3"
-members = ["crates/*", "live-tests", "tests", "xtask"]
-default-members = ["crates/*", "tests", "xtask"]
+members = ["crates/catalog", "crates/cli", "crates/codegen", "crates/drivers", "crates/executor", "crates/interface/document", "crates/planner", "crates/providers", "crates/resolver", "crates/store", "crates/types", "crates/worker", "live-tests", "tests", "xtask"]
+default-members = ["crates/catalog", "crates/cli", "crates/codegen", "crates/drivers", "crates/executor", "crates/interface/document", "crates/planner", "crates/providers", "crates/resolver", "crates/store", "crates/types", "crates/worker", "tests", "xtask"]
 
 [workspace.package]
 version = "0.0.0"
@@ -19,7 +19,7 @@ edition = "2024"
 zirbana-catalog = { path = "crates/catalog" }
 zirbana-cli = { path = "crates/cli", artifact = "bin" }
 zirbana-codegen = { path = "crates/codegen" }
-zirbana-document = { path = "crates/document" }
+zirbana-document = { path = "crates/interface/document" }
 zirbana-drivers = { path = "crates/drivers" }
 zirbana-executor = { path = "crates/executor" }
 zirbana-planner = { path = "crates/planner" }

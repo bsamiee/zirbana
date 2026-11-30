@@ -27,8 +27,7 @@ use tokio::task::JoinSet;
 use tokio::time;
 use tokio::time::error::Elapsed;
 use tokio_util::io::StreamReader;
-use zirbana_document::Ssh;
-use zirbana_types::Scope;
+use zirbana_document::{Scope, Ssh};
 
 use crate::{At, Call, DriverError, Unended, Unforwarded};
 

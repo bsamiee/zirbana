@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use hmac_sha256::Hash;
-use zirbana_types::Scope;
+use zirbana_document::Scope;
 
 use crate::docker::guest::NAME;
 

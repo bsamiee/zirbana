@@ -3,7 +3,7 @@ use std::collections::HashMap;
 
 use bollard_stubs::models::{ContainerStatsResponse, ContainerSummary};
 use jiff::Timestamp;
-use zirbana_types::Duration;
+use zirbana_document::Duration;
 
 use crate::PlanError;
 use crate::docker::{Label, labelled};

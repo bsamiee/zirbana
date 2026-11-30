@@ -9,9 +9,8 @@ use jiff::SignedDuration;
 use nonempty_collections::NEVec;
 use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::{Value, json};
-use zirbana_catalog::Extension;
+use zirbana_document::{By, Category, EngineRole, Extension, Field, Owner, Refusal, Subject, engine_role};
 use zirbana_resolver::spelled;
-use zirbana_types::{By, Category, EngineRole, Field, Owner, Refusal, Subject, engine_role};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

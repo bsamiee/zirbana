@@ -19,14 +19,13 @@ use secrecy::ExposeSecret as _;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio::time::{self, Instant};
-use zirbana_catalog::{Machine, Member, Use, form};
+use zirbana_document::{Category, Generated, Member, Name, ServiceMode, form};
 use zirbana_drivers::DriverError;
 use zirbana_drivers::docker::{Docker, changed, daemon, observed, reached};
 use zirbana_executor::applied;
 use zirbana_planner::PlanError;
 use zirbana_planner::docker::{Change, Formed, Image, Observed, Steps, Wanted, network, parts, planned, project, published};
 use zirbana_store::{Part, Record, StoreError, drawn, ported, updated};
-use zirbana_types::{Category, Generated, Name};
 
 use crate::endpoint::guested;
 
@@ -83,10 +82,10 @@ async fn answered(port: u16, request: &[u8], length: u64, expected: &[u8]) -> io
     }
 }
 
-async fn twice<T>(case: &Case<'_>, reach: impl AsyncFn(&Case<'_>, &Record, &Machine<Wanted>) -> Result<T, Unstarted>) -> Result<[(Vec<String>, Record, T); 2], Unstarted> {
+async fn twice<T>(case: &Case<'_>, reach: impl AsyncFn(&Case<'_>, &Record, &NEVec<Wanted>) -> Result<T, Unstarted>) -> Result<[(Vec<String>, Record, T); 2], Unstarted> {
     const BOUND: NonZero<usize> = NonZero::new(2).unwrap();
 
-    async fn plan(case: &Case<'_>) -> Result<(Record, Machine<Wanted>, Steps), Unstarted> {
+    async fn plan(case: &Case<'_>) -> Result<(Record, NEVec<Wanted>, Steps), Unstarted> {
         let Case { docker, folder, backend, instance, category, member } = case;
         let project = project(backend, &Name::try_new("local").map_err(io::Error::other)?);
         let seen = observed(docker, &project, BOUND).await.map_err(Unstarted::Drivers)?;
@@ -97,14 +96,14 @@ async fn twice<T>(case: &Case<'_>, reach: impl AsyncFn(&Case<'_>, &Record, &Mach
         let (record, ()) = updated(folder, backend, move |record| {
             let drawn = drawn(record, &[Part { instance: owned.clone(), volume: Some(volume.as_str()), secrets: stated.secrets() }], &names, UnwrapErr(SysRng)).map_err(StoreError::Lost)?;
             let secrets = drawn.instances.get(&owned).map(|drew| &drew.secrets).ok_or_else(|| io::Error::other("the store drew no record of the instance"))?;
-            let Machine { units } = stated.machine(&owned, Use::Deployed, secrets).map_err(|missing| io::Error::other(format!("the store drew no secret the member reads: {missing:?}")))?;
+            let units = stated.services(&owned, ServiceMode::Deployed, secrets).map_err(|missing| io::Error::other(format!("the store drew no secret the member reads: {missing:?}")))?;
             let ports = units.iter().map(|unit| (&owned, unit.port)).collect::<Vec<_>>();
             Ok((ported(&drawn, ports, &publishing, &BTreeSet::new())?.0, ()))
         })
         .await?;
         let kept = record.instances.get(instance).ok_or_else(|| io::Error::other("the store kept no record of the instance"))?;
-        let formed = stated.machine(instance, Use::Deployed, &kept.secrets).map_err(|missing| io::Error::other(format!("the store kept no secret the member reads: {missing:?}")))?;
-        let part = parts(&project, vec![Formed { instance: instance.clone(), category, member, machine: formed, ports: &kept.ports }], &[], &daemon(docker).await?)?
+        let formed = stated.services(instance, ServiceMode::Deployed, &kept.secrets).map_err(|missing| io::Error::other(format!("the store kept no secret the member reads: {missing:?}")))?;
+        let part = parts(&project, vec![Formed { instance: instance.clone(), category, member, services: formed, ports: &kept.ports }], &[], &daemon(docker).await?)?
             .into_iter()
             .next()
             .ok_or_else(|| io::Error::other("`parts` gave no machine of the one part"))?;
@@ -216,7 +215,7 @@ async fn valkey_reads_its_acl_file_and_answers_at_its_kept_port_twice() -> Resul
     let (docker, folder) = (reached(&guested().await?)?, tempfile::Builder::new().prefix("zirbana-trial-parts-valkey-").tempdir()?);
     let backend = Name::try_new("zirbana-trial-parts-valkey")?;
     let case = Case { docker: &docker, folder: folder.path(), backend: backend.clone(), instance: Name::try_new("valkey-cache")?, category: Category::Cache, member: Member::Valkey };
-    let reach = async |under: &Case<'_>, record: &Record, _: &Machine<Wanted>| {
+    let reach = async |under: &Case<'_>, record: &Record, _: &NEVec<Wanted>| {
         let port = port_of(record, &under.instance, 6379)?;
         let password =
             record.instances.get(&under.instance).and_then(|held| held.secrets.get(&Generated::Password)).ok_or_else(|| io::Error::other("the store kept no password"))?.expose_secret().to_owned();
@@ -247,7 +246,7 @@ async fn postgresql_keeps_its_data_and_pgbouncer_reads_its_files_at_kept_ports_t
     let (docker, folder) = (reached(&guested().await?)?, tempfile::Builder::new().prefix("zirbana-trial-parts-postgres-").tempdir()?);
     let backend = Name::try_new("zirbana-trial-parts-postgres")?;
     let case = Case { docker: &docker, folder: folder.path(), backend: backend.clone(), instance: Name::try_new("postgres")?, category: Category::RelationalDatabase, member: Member::Postgres };
-    let reach = async |under: &Case<'_>, record: &Record, part: &Machine<Wanted>| {
+    let reach = async |under: &Case<'_>, record: &Record, part: &NEVec<Wanted>| {
         let password =
             record.instances.get(&under.instance).and_then(|held| held.secrets.get(&Generated::Password)).ok_or_else(|| io::Error::other("the store kept no password"))?.expose_secret().to_owned();
         let statement = "set client_min_messages = warning; create table if not exists kept (word text); insert into kept select 'kept' where not exists (select from kept); select count(*) from kept";
@@ -258,7 +257,7 @@ async fn postgresql_keeps_its_data_and_pgbouncer_reads_its_files_at_kept_ports_t
             attach_stderr: Some(true),
             ..CreateExecOptions::default()
         };
-        let exec = under.docker.create_exec(&part.units.first().name, options).await?;
+        let exec = under.docker.create_exec(&part.first().name, options).await?;
         let said = match under.docker.start_exec(&exec.id, None).await? {
             StartExecResults::Attached { output, input: _ } => output.map_ok(|frame| String::from_utf8_lossy(&frame.into_bytes()).into_owned()).try_collect::<String>().await?,
             StartExecResults::Detached => String::new(),

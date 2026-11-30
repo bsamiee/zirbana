@@ -30,9 +30,9 @@ fn ran(definition: &str, command: &[&str], variables: &[(&str, &str)]) -> io::Re
         .current_dir(root.path())
         .env("HOME", home.path())
         .env_remove("ZIRBANA_LOG")
-        .env_remove(zirbana_providers::doppler::TOKEN)
-        .env_remove(zirbana_providers::cloudflare::TOKEN)
-        .env_remove(zirbana_types::DOCKER_AUTH_CONFIG)
+        .env_remove(zirbana_document::doppler::TOKEN)
+        .env_remove(zirbana_document::cloudflare::TOKEN)
+        .env_remove(zirbana_document::DOCKER_AUTH_CONFIG)
         .envs(variables.iter().copied())
         .output()?;
     let left = fs_err::read_dir(home.path())?.map(|entry| entry.map(|entry| entry.file_name())).collect::<io::Result<Vec<_>>>()?;

@@ -5,7 +5,7 @@ use std::path::{self, Path, PathBuf};
 
 use tempfile::NamedTempFile;
 use tokio::task;
-use zirbana_types::{Name, read};
+use zirbana_document::{Name, read};
 
 use crate::{Record, StoreError, Stored};
 

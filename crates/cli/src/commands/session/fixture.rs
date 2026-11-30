@@ -14,8 +14,7 @@ use rand::rngs::SysRng;
 use secrecy::SecretString;
 use serde::Deserialize;
 use serde_with::serde_as;
-use zirbana_catalog::{Property, Use, form, instance, interface, ports};
-use zirbana_document::Request;
+use zirbana_document::{Category, ExternallyTagged, Generated, Label, Name, Property, Request, ServiceMode, form, instance, interface, ports};
 use zirbana_drivers::docker::{Docker, changed, daemon, inspected};
 use zirbana_drivers::share::postgres::{Fixture, Template, fixed, numbered, read, templated};
 use zirbana_drivers::share::{Procedure, carried, planned};
@@ -23,11 +22,10 @@ use zirbana_drivers::{DriverError, locked};
 use zirbana_planner::PlanError;
 use zirbana_planner::docker::{Change, Formed, Observed, Project, containers, network, parts};
 use zirbana_planner::folder::{Home, Own, kept};
-use zirbana_planner::session::{Label, fixture_owner};
+use zirbana_planner::session::fixture_owner;
 use zirbana_planner::share::{FIXTURE_REPLICAS, Wanted, template};
 use zirbana_planner::variables::{Connection, outputs};
 use zirbana_store::{Holds, Part, Record, StoreError, drawn, ported, shared};
-use zirbana_types::{Category, ExternallyTagged, Generated, Name};
 
 use crate::commands::up::redrawn;
 use crate::error::EngineError;
@@ -120,7 +118,7 @@ pub(super) async fn started(
     let wanted = [Part { instance: instance.clone(), volume: None, secrets: machined.secrets() }];
     let fresh = drawn(&Record::default(), &wanted, &BTreeSet::new(), UnwrapErr(SysRng)).map_err(StoreError::Lost)?;
     let undrawn = |secrets| EngineError::Undrawn { instance: instance.clone(), secrets };
-    let sample = machined.machine(&instance, Use::Fixture, &fresh.instances.get(&instance).ok_or_else(unrecorded)?.secrets).map_err(undrawn)?;
+    let sample = machined.services(&instance, ServiceMode::Fixture, &fresh.instances.get(&instance).ok_or_else(unrecorded)?.secrets).map_err(undrawn)?;
     let called = containers(&project, &instance, &sample)?;
     let found = async || -> Result<Option<zirbana_store::Instance>, EngineError> {
         let (inspections, failures): (Vec<_>, Vec<_>) = future::join_all(called.iter().map(|container| inspected(docker, container))).await.into_iter().partition_result();
@@ -128,7 +126,7 @@ pub(super) async fn started(
         let running = inspections.into_iter().map(|held| held.filter(|container| container.state.as_ref().is_some_and(|state| state.running == Some(true))));
         let Some(running) = running.collect::<Option<Vec<_>>>() else { return Ok(None) };
         let unexposed = || EngineError::Unexposed { instance: instance.clone(), secret: Generated::Password };
-        let (variable, _) = sample.units.first().env.get(&Generated::Password).ok_or_else(unexposed)?;
+        let (variable, _) = sample.first().env.get(&Generated::Password).ok_or_else(unexposed)?;
         let mut env = running.iter().flat_map(|container| container.config.iter().flat_map(|config| config.env.iter().flatten()));
         let password = env.find_map(|pair| pair.strip_prefix(variable)?.strip_prefix('=')).ok_or_else(unexposed)?;
         let bindings = iter::zip(&called, &running).flat_map(|(name, container)| container.host_config.iter().flat_map(|host| host.port_bindings.iter().flatten()).map(move |binding| (name, binding)));
@@ -146,8 +144,8 @@ pub(super) async fn started(
             Box::pin(cleared(docker, &project, &called)).await?;
             let (record, _) = ported(&fresh, ports(member).iter().map(|port| (&instance, *port)), &BTreeSet::new(), refusing)?;
             let stored = record.instances.get(&instance).ok_or_else(unrecorded)?;
-            let formed = machined.machine(&instance, Use::Fixture, &stored.secrets).map_err(undrawn)?;
-            let staged = parts(&project, vec![Formed { instance: instance.clone(), category, member, machine: formed, ports: &stored.ports }], &[], &daemon)?;
+            let formed = machined.services(&instance, ServiceMode::Fixture, &stored.secrets).map_err(undrawn)?;
+            let staged = parts(&project, vec![Formed { instance: instance.clone(), category, member, services: formed, ports: &stored.ports }], &[], &daemon)?;
             let steps = zirbana_planner::docker::planned(&project, &[], &staged, &Observed::default())?;
             Ok((record, steps))
         })

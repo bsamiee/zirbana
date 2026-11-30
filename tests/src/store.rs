@@ -13,8 +13,8 @@ use rand::rngs::StdRng;
 use rand::{RngExt as _, SeedableRng as _};
 use rstest::rstest;
 use secrecy::{ExposeSecret as _, SecretString};
+use zirbana_document::{Generated, Name, Refusal, read};
 use zirbana_store::{Holds, Instance, Lost, Part, Record, Replaced, Share, drawn, ported, shared};
-use zirbana_types::{Generated, Name, Refusal, read};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

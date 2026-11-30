@@ -43,7 +43,6 @@ zirbana-codegen.workspace = true
 zirbana-document.workspace = true
 zirbana-executor.workspace = true
 zirbana-planner.workspace = true
-zirbana-providers.workspace = true
 zirbana-resolver.workspace = true
 zirbana-store.workspace = true
 zirbana-types.workspace = true

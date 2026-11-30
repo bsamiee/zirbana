@@ -5,12 +5,11 @@ use std::string::FromUtf8Error;
 
 use nonempty_collections::NEVec;
 use rstest::rstest;
-use zirbana_document::DocumentError;
+use zirbana_document::{DocumentError, Name, Os, Refusal, Scope};
 use zirbana_planner::PlanError;
 use zirbana_planner::folder::Home;
 use zirbana_planner::supervisor::{File, files, prefixed, timer};
 use zirbana_resolver::{Resources, resolved};
-use zirbana_types::{Name, Os, Refusal, Scope};
 
 use crate::document::decode;
 

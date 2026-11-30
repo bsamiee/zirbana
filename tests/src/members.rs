@@ -6,8 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use nonempty_collections::NEVec;
 use rstest::rstest;
 use secrecy::{ExposeSecret as _, SecretString};
-use zirbana_catalog::{Machine, Member, Unit, Use, form, ports};
-use zirbana_types::{Category, Generated, Keep, Name, Ready, Refusal};
+use zirbana_document::{Category, Generated, Keep, Member, Name, Ready, Refusal, Service, ServiceMode, form, ports};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -54,7 +53,7 @@ fn kept(secrets: [(Generated, &str); 4]) -> BTreeMap<Generated, SecretString> { 
 
 fn decoded(keep: &str) -> Result<Keep, Failure> { Ok(serde_path_to_error::deserialize::<_, Keep>(&mut serde_json::Deserializer::from_str(keep))?) }
 
-fn files(unit: &Unit) -> Result<BTreeSet<(&str, (u32, u32), &str)>, Utf8Error> {
+fn files(unit: &Service) -> Result<BTreeSet<(&str, (u32, u32), &str)>, Utf8Error> {
     unit.uploads.iter().map(|upload| Ok((upload.path, (upload.uid, upload.gid), core::str::from_utf8(upload.bytes.expose_secret())?))).collect()
 }
 
@@ -97,7 +96,7 @@ fn each_form_starts_its_units_in_order_its_server_over_the_secrets_it_draws_and_
         (Generated::KeyEncryptionKey, "807a17f4de925ee096f0dcfbb2b94429ec79743b42fec70dc183324506702650"),
     ];
     let (name, held, stated) = (Name::try_new(INSTANCE)?, kept(HELD), form(category, member).ok_or(Failure::Unformed)?);
-    let Machine { units: formed } = stated.machine(&name, Use::Deployed, &held).map_err(Failure::Unkept)?;
+    let formed = stated.services(&name, ServiceMode::Deployed, &held).map_err(Failure::Unkept)?;
     let started = formed.iter().map(|unit| (unit.name, unit.port.get(), unit.stop)).collect::<Vec<_>>();
     let stops = units.iter().map(|(unit, port, stop)| Ok((*unit, *port, decoded(&format!(r#"{{"stop":{stop}}}"#))?.stop))).collect::<Result<Vec<_>, Failure>>()?;
     assert_eq!(started, stops, "{category} of {member}: each unit in start order, with its port and its member's stop");
@@ -114,8 +113,8 @@ fn each_form_starts_its_units_in_order_its_server_over_the_secrets_it_draws_and_
     let drawn = read.iter().map(|(_, secret)| *secret).collect::<BTreeSet<_>>();
     assert_eq!(stated.secrets().iter().copied().collect::<BTreeSet<_>>(), drawn, "{category} of {member}: the secrets it draws");
     let lacking = held.iter().filter(|(secret, _)| !drawn.contains(*secret)).map(|(secret, text)| (*secret, text.clone())).collect();
-    assert_matches!(stated.machine(&name, Use::Deployed, &lacking), Err(missing) if missing.iter().copied().collect::<BTreeSet<_>>() == drawn, "{category} of {member} names every secret it lacks");
-    let printed = |secrets: &BTreeMap<Generated, SecretString>| stated.machine(&name, Use::Deployed, secrets).map(|shown| format!("{shown:?}")).map_err(Failure::Unkept);
+    assert_matches!(stated.services(&name, ServiceMode::Deployed, &lacking), Err(missing) if missing.iter().copied().collect::<BTreeSet<_>>() == drawn, "{category} of {member} names every secret it lacks");
+    let printed = |secrets: &BTreeMap<Generated, SecretString>| stated.services(&name, ServiceMode::Deployed, secrets).map(|shown| format!("{shown:?}")).map_err(Failure::Unkept);
     assert_eq!(printed(&held)?, printed(&kept(OTHER))?, "{category} of {member} prints no secret, in its command or anywhere");
     Ok(())
 }
@@ -135,7 +134,7 @@ fn pgbouncer_runs_as_postgres_at_its_hard_file_limit_routing_each_database_to_it
         "ignore_startup_parameters = extra_float_digits",
     ];
     let stated = form(Category::RelationalDatabase, Member::Postgres).ok_or(Failure::Unformed)?;
-    let Machine { units } = stated.machine(&Name::try_new(INSTANCE)?, Use::Deployed, &kept(HELD)).map_err(Failure::Unkept)?;
+    let units = stated.services(&Name::try_new(INSTANCE)?, ServiceMode::Deployed, &kept(HELD)).map_err(Failure::Unkept)?;
     let pgbouncer = units.get(1).ok_or(Failure::Unpooled)?;
     let command = pgbouncer.command.iter().map(String::as_str).collect::<Vec<_>>();
     let probe = "{\"tcp\":6432}".parse::<Ready<NonZero<u16>>>()?;

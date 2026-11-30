@@ -3,10 +3,8 @@ use core::num::{NonZero, TryFromIntError};
 
 use nonempty_collections::{NEBTreeMap, NEBTreeSet, NEVec, nev};
 use rstest::rstest;
-use zirbana_catalog::Member;
-use zirbana_document::{Document, DocumentError, Route, Target};
+use zirbana_document::{Category, Document, DocumentError, Domain, HttpPath, Id, Kind, Member, Name, ProcessReference, Refusal, Restart, Route, Row, Size, Start, Subject, Target, ZoneId};
 use zirbana_resolver::{Hosting, Instance, Keep, Placed, Placement, Routed, Run, placed};
-use zirbana_types::{Category, Domain, HttpPath, Id, Kind, Name, ProcessReference, Refusal, Restart, Row, Size, Start, Subject, ZoneId};
 
 use crate::document::{decode, thing};
 

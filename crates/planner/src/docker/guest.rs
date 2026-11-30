@@ -7,15 +7,13 @@ use nonempty_collections::{IntoIteratorExt as _, NEVec, NonEmptyIterator, nev};
 use semver::Version;
 use serde::Deserialize;
 use serde_json::json;
-use zirbana_document::{CommandLine, Daemon, Docker, Program};
+use zirbana_document::{CommandLine, Daemon, Docker, Id, Os, Program, Restart, Scope, Size, Start, literal, read};
 use zirbana_resolver::Keep;
-use zirbana_types::{Id, Os, Restart, Scope, Size, Start, literal, read};
 
 use crate::PlanError;
 use crate::docker::access::RELEASE;
 use crate::docker::{FORWARDED, SOCKET};
 use crate::folder::{Home, Own, Subfolder, kept};
-use crate::supervisor::path;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -146,7 +144,7 @@ pub fn agent(home: &Path) -> Result<Daemon<Keep, Scope>, PlanError> {
         id,
         command: CommandLine { program: LOCKF, arguments: iter::chain(["-k".to_owned(), lock, limactl], START.map(str::to_owned)).collect() },
         scope: Scope::User,
-        env: BTreeMap::from([(literal!(VariableName, "LIMA_HOME"), lima), (literal!(VariableName, "PATH"), format!("{bin}:{}", path(Os::Macos)))]),
+        env: BTreeMap::from([(literal!(VariableName, "LIMA_HOME"), lima), (literal!(VariableName, "PATH"), format!("{bin}:{}", Os::Macos.default_path()))]),
         keep: Keep { start: Start::Login, restart: Restart::Always, .. },
         on: (),
         ..

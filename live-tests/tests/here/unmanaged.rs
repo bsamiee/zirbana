@@ -10,10 +10,10 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 
 use serde_json::json;
+use zirbana_document::{Name, Os, Scope};
 use zirbana_drivers::supervisor::{On, changed, found};
 use zirbana_planner::folder::Home;
 use zirbana_planner::supervisor::{Act, Change, files, prefixed, tend, timer};
-use zirbana_types::{Name, Os, Scope};
 
 use crate::support::{daemon, daemons};
 

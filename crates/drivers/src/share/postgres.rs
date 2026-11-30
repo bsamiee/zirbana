@@ -18,11 +18,11 @@ use sqlx::{AssertSqlSafe, Connection as _, PgConnection, Postgres};
 use tokio::time;
 use tokio::time::error::Elapsed;
 use validated::Validated;
-use zirbana_catalog::{LIMITS, Member, POOLER, ports};
+use zirbana_document::postgres::{LIMITS, POOLER};
+use zirbana_document::{Generated, Member, Name, ports};
 use zirbana_planner::PlanError;
 use zirbana_planner::docker::Project;
 use zirbana_planner::share::{Bound, Capacity, Database, Home, IDLE, Login, Observed, Row, Server, Step, Wanted, Work, migrator, mover, senders, sql};
-use zirbana_types::{Generated, Name};
 
 use super::{Instance, TIMEOUT, container};
 use crate::docker::{Docker, written};

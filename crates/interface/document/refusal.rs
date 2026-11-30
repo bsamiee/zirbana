@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use itertools::Itertools as _;
 use nonempty_collections::NEBTreeSet;
 
-use crate::identity::{DOMAIN_LENGTH, LABEL_LENGTH, reserved};
+use crate::identity::reserved;
+use crate::names::{DOMAIN_LENGTH, LABEL_LENGTH};
 use crate::registry::HUB_KEY;
 use crate::{Domain, Form, HttpPath, Id, Key, Kind, Name, Owner, ProcessReference, Registry, Secret, Served, Supervisor, Thing, ZoneId};
 

@@ -11,8 +11,8 @@ use clap_verbosity_flag::{Verbosity, VerbosityFilter, WarnLevel};
 use sysexits::ExitCode;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::{Directive, LevelFilter};
+use zirbana_document::{Kind, Name, Ready, reserved};
 use zirbana_store::Unit;
-use zirbana_types::{Kind, Name, Ready, reserved};
 
 use crate::commands::plan::{Target, targeted};
 use crate::commands::session::Session;

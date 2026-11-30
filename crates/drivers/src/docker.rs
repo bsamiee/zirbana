@@ -35,10 +35,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixStream;
 use tokio_util::either::Either;
 use validated::Validated;
-use zirbana_catalog::{Built, SOURCE_DATE_EPOCH, Upload};
+use zirbana_document::{ImageBuild, Os, SOURCE_DATE_EPOCH, Upload};
 use zirbana_planner::docker::{Change, Daemon, Gateway, Image, Observed, Project, Route, Signer, Wanted, carries, endpoint, network};
 use zirbana_planner::folder::Home;
-use zirbana_types::Os;
 
 use self::probe::ready;
 use self::solve::solved;
@@ -318,7 +317,7 @@ pub async fn changed(docker: &Docker, change: Change) -> Result<(), NEVec<Driver
             let holding = async || Ok::<_, DriverError>(gone(docker.inspect_image(name).await)?.map(|held| carries(&held, &image)).transpose()?.unwrap_or(false));
             let brought = async |route: &Route| match route {
                 Route::Registry { reference, signer } => pulled(docker, reference, None, signer.as_ref()).await,
-                Route::Build { built: Built { repositories, base, toolchain, epoch, platforms: _, dockerfile }, platform } => {
+                Route::Build { built: ImageBuild { repositories, base, toolchain, epoch, platforms: _, dockerfile }, platform } => {
                     let arguments = [("BASE", (*base).to_owned()), ("TOOLCHAIN", (*toolchain).to_owned()), (SOURCE_DATE_EPOCH, epoch.to_string())];
                     let attributes = arguments.map(|(argument, value)| (format!("build-arg:{argument}"), value));
                     let produced = solved(docker, dockerfile, [*base, *toolchain], platform, platform, attributes, repositories.first()).await?;

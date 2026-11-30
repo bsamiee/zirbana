@@ -6250,7 +6250,6 @@ dependencies = [
  "validated",
  "zirbana-codegen",
  "zirbana-document",
- "zirbana-types",
 ]
 
 [[package]]
@@ -6368,6 +6367,7 @@ dependencies = [
  "jsonc-parser",
  "nodejs-semver",
  "nonempty-collections",
+ "oci-spec",
  "schemars",
  "secrecy",
  "semver",
@@ -6381,7 +6381,7 @@ dependencies = [
  "strum 0.28.0",
  "thiserror 2.0.21",
  "toml 1.2.3+spec-1.1.0",
- "zirbana-types",
+ "zirbana-document",
 ]
 
 [[package]]
@@ -6416,13 +6416,11 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
- "zirbana-catalog",
  "zirbana-codegen",
  "zirbana-document",
  "zirbana-drivers",
  "zirbana-executor",
  "zirbana-planner",
- "zirbana-providers",
  "zirbana-resolver",
  "zirbana-store",
  "zirbana-types",
@@ -6444,22 +6442,27 @@ dependencies = [
  "thiserror 2.0.21",
  "toml 1.2.3+spec-1.1.0",
  "validated",
- "zirbana-catalog",
  "zirbana-document",
- "zirbana-types",
 ]
 
 [[package]]
 name = "zirbana-document"
 version = "0.0.0"
 dependencies = [
+ "bytesize",
+ "derive_more",
  "heck",
+ "hex",
+ "hmac-sha256",
+ "http",
  "itertools",
+ "jiff 1.0.3",
  "nonempty-collections",
  "nutype",
  "oci-spec",
  "petgraph",
  "schemars",
+ "secrecy",
  "serde",
  "serde_json",
  "serde_path_to_error",
@@ -6467,9 +6470,6 @@ dependencies = [
  "strum 0.28.0",
  "thiserror 2.0.21",
  "url",
- "zirbana-catalog",
- "zirbana-providers",
- "zirbana-types",
 ]
 
 [[package]]
@@ -6539,8 +6539,8 @@ dependencies = [
  "futures",
  "nonempty-collections",
  "tracing",
+ "zirbana-document",
  "zirbana-planner",
- "zirbana-types",
 ]
 
 [[package]]
@@ -6628,11 +6628,6 @@ dependencies = [
 [[package]]
 name = "zirbana-providers"
 version = "0.0.0"
-dependencies = [
- "schemars",
- "serde",
- "zirbana-types",
-]
 
 [[package]]
 name = "zirbana-resolver"
@@ -6642,8 +6637,6 @@ dependencies = [
  "serde_jcs",
  "zirbana-catalog",
  "zirbana-document",
- "zirbana-providers",
- "zirbana-types",
 ]
 
 [[package]]
@@ -6675,8 +6668,8 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "zirbana-document",
  "zirbana-providers",
- "zirbana-types",
 ]
 
 [[package]]
@@ -6714,7 +6707,6 @@ dependencies = [
  "zirbana-document",
  "zirbana-executor",
  "zirbana-planner",
- "zirbana-providers",
  "zirbana-resolver",
  "zirbana-store",
  "zirbana-types",
@@ -6742,6 +6734,7 @@ dependencies = [
  "serde_with",
  "strum 0.28.0",
  "thiserror 2.0.21",
+ "zirbana-document",
 ]
 
 [[package]]

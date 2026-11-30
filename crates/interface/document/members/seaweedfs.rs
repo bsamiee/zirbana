@@ -3,9 +3,8 @@ use std::collections::BTreeMap;
 
 use nonempty_collections::{NEVec, NonEmptyArrayExt as _};
 use secrecy::SecretString;
-use zirbana_types::{Generated, Http, HttpPath, Name, Probe, Ready, Stop};
 
-use crate::{Machine, Unit, Use};
+use crate::{Generated, Http, HttpPath, Name, Probe, Ready, Service, ServiceMode, Stop};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -21,7 +20,7 @@ pub const REGION: &str = "us-east-1";
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn machine(_: &Name, _: Use, secrets: &BTreeMap<Generated, SecretString>) -> Machine {
+pub(crate) fn services(_: &Name, _: ServiceMode, secrets: &BTreeMap<Generated, SecretString>) -> NEVec<Service> {
     const HEALTHZ: HttpPath = HttpPath::from_static("/healthz");
     let port = format!("-s3.port={PORT}");
     let command = [
@@ -37,16 +36,14 @@ pub(crate) fn machine(_: &Name, _: Use, secrets: &BTreeMap<Generated, SecretStri
         "-metricsPort=9327",
     ];
     let env = [(Generated::AccessKeyId, "AWS_ACCESS_KEY_ID"), (Generated::SecretAccessKey, "AWS_SECRET_ACCESS_KEY"), (Generated::KeyEncryptionKey, "WEED_S3_SSE_KEK")];
-    Machine {
-        units: NEVec::new(Unit {
-            command: command.map(str::to_owned).into_nonempty_vec(),
-            env: env.into_iter().map(|(word, variable)| (word, (variable, secrets[&word].clone()))).collect(),
-            variables: &[("WEED_MASTER_VOLUME_GROWTH_COPY_1", "1")],
-            port: PORT,
-            volume: Some(VOLUME),
-            ready: Ready::Probe { probe: Probe::Http(Http { port: PORT, path: HEALTHZ }), .. },
-            stop: Stop { .. },
-            ..
-        }),
-    }
+    NEVec::new(Service {
+        command: command.map(str::to_owned).into_nonempty_vec(),
+        env: env.into_iter().map(|(word, variable)| (word, (variable, secrets[&word].clone()))).collect(),
+        variables: &[("WEED_MASTER_VOLUME_GROWTH_COPY_1", "1")],
+        port: PORT,
+        volume: Some(VOLUME),
+        ready: Ready::Probe { probe: Probe::Http(Http { port: PORT, path: HEALTHZ }), .. },
+        stop: Stop { .. },
+        ..
+    })
 }

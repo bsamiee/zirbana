@@ -30,12 +30,11 @@ use tokio::time::error::Elapsed;
 use tokio::time::{self, Instant, MissedTickBehavior};
 use tokio_util::either::Either;
 use validated::Validated;
-use zirbana_document::{Binary, Daemon, Program};
+use zirbana_document::{Binary, Daemon, Http, HttpPath, Name, Os, Probe, Program, Ready, Scope};
 use zirbana_planner::folder::{Home, Own, Subfolder, kept};
-use zirbana_planner::supervisor::{Change, File, Kind, OWN, Observed, Shown, State, folder, path, prefixed, uploaded};
+use zirbana_planner::supervisor::{Change, File, Kind, OWN, Observed, Shown, State, folder, prefixed, uploaded};
 use zirbana_planner::tend::{Entry, Held, Trim};
 use zirbana_store::written;
-use zirbana_types::{Http, HttpPath, Name, Os, Probe, Ready, Scope};
 
 use crate::ssh::{self, Machine, Ran};
 use crate::{At, Call, DriverError, fetch};
@@ -93,7 +92,7 @@ pub async fn answered(on: On<'_>, scope: Scope, name: &str, ready: &Ready<NonZer
             Probe::Http(Http { port, path }) => reached(on, *port, Some(path), left).await,
             Probe::Exec(exec) => {
                 let mut checking = command(on, scope, "env");
-                checking.arg(format!("PATH={}", path(os(on)))).args(exec.iter());
+                checking.arg(format!("PATH={}", os(on).default_path())).args(exec.iter());
                 let stalled = DriverError::Stalled { call: Call::Command { command: ssh::spelled(checking.as_std()) }, within: left };
                 time::timeout(left, ran(on, &mut checking, &[])).await.map_err(|Elapsed { .. }| stalled).flatten().and_then(|answer| succeeded(on, answer)).map(drop)
             }

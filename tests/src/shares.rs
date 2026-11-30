@@ -5,9 +5,8 @@ use std::path::{Path, PathBuf};
 use jiff::SignedDuration;
 use nonempty_collections::NEVec;
 use rstest::rstest;
-use zirbana_catalog::Extension;
+use zirbana_document::{By, Extension, Field, Id, Name, Owner, Refusal, Subject};
 use zirbana_planner::share::{Bound, Capacity, Database, Home, Login, Observed, Row, Server, Step, Wanted, planned, sql, structure_hash};
-use zirbana_types::{By, Field, Id, Name, Owner, Refusal, Subject};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 

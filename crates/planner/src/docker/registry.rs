@@ -10,7 +10,8 @@ use oci_spec::image::Digest;
 use secrecy::SecretString;
 use serde::Deserialize;
 use url::{ParseError, Url};
-use zirbana_types::{AuthConfig, Credential, Registry};
+use zirbana_document::Registry;
+use zirbana_types::{AuthConfig, Credential};
 
 use super::{Pull, Signer};
 

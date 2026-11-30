@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf, StripPrefixError};
 
 use jsonc_parser::ParseOptions;
+use oci_spec::distribution::Reference;
 use semver::Version;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
@@ -11,7 +12,6 @@ use serde_with::{DefaultOnNull, DisplayFromStr, serde_as};
 
 use super::closure::{Closure, ClosureError, Evaluation, Images, Input, inside, nearest, stated};
 use super::recipe::repo;
-use crate::tagged;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -114,8 +114,10 @@ where E: From<ClosureError> {
         None => (String::new(), None),
     };
     snapshot.contains_key(&project).ok_or_else(|| ClosureError::Unlisted { folder: PathBuf::from(&project), root: PathBuf::from(&root) })?;
+    #[expect(clippy::expect_used, reason = "Each pinned SDK image is a reference whose tag opens with its release's `major.minor.patch`")]
     let pinned = |images: &Images| {
-        let [major, minor, patch] = tagged(images.build).map(u64::from);
+        let reference = images.build.parse::<Reference>().expect("a pinned image's reference");
+        let Version { major, minor, patch, .. } = reference.tag().map(Version::parse).expect("a pinned image's tag").expect("a pinned image's release");
         Version::new(major, minor, patch)
     };
     let rolled = |path: PathBuf, wanted: Version, roll: Roll| {

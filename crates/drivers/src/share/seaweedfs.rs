@@ -21,10 +21,10 @@ use serde::Deserialize;
 use serde::de::{DeserializeOwned, IgnoredAny};
 use url::{Url, form_urlencoded};
 use validated::Validated;
-use zirbana_catalog::{Member, REGION, ports};
+use zirbana_document::seaweedfs::REGION;
+use zirbana_document::{Generated, Member, ports};
 use zirbana_planner::share::{Action, Identity, Kept, Objects, Status, Wanted, actions};
 use zirbana_store::requested;
-use zirbana_types::Generated;
 
 use super::{Instance, TIMEOUT};
 use crate::{Call, DriverError};

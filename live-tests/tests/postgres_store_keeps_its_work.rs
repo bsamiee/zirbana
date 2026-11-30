@@ -13,12 +13,11 @@ use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use tokio::time::error::Elapsed;
 use tokio::time::{self, Instant};
-use zirbana_catalog::{Member, Use, form};
+use zirbana_document::{Category, Generated, Member, Name, Refusal, ServiceMode, form};
 use zirbana_drivers::DriverError;
 use zirbana_drivers::docker::{Docker, changed, daemon, reached};
 use zirbana_planner::PlanError;
 use zirbana_planner::docker::{Change, image};
-use zirbana_types::{Category, Generated, Name, Refusal};
 use zirbana_worker::{
     Answer, Channel, Code, Disposition, Envelope, Home, Lease, Open, Opened, Outcome, Poll, Reason, Send, Sender, Stop, Swept, Time, Worker, WorkerError, append, install, lift, reopen, retire, sweep,
     transfer, trim, version,
@@ -116,12 +115,12 @@ async fn on<T>(case: &str, run: impl AsyncFnOnce(&Served) -> Result<T, Failed>) 
     let secrets = BTreeMap::from([(Generated::Password, SecretString::from(PASSWORD))]);
     let machined = form(Category::RelationalDatabase, Member::Postgres).ok_or_else(|| io::Error::other("no machine form of PostgreSQL"))?;
     let instance = unstarted.name.parse::<Name>()?;
-    let formed = machined.machine(&instance, Use::Deployed, &secrets).map_err(|missing| io::Error::other(format!("no secret {missing:?}")))?;
+    let formed = machined.services(&instance, ServiceMode::Deployed, &secrets).map_err(|missing| io::Error::other(format!("no secret {missing:?}")))?;
     let published = iter::once(("5432/tcp".to_owned(), Some(vec![PortBinding { host_ip: Some("127.0.0.1".to_owned()), host_port: Some(String::new()) }]))).collect();
     let body = ContainerCreateBody {
         image: Some(wanted.name.clone()),
-        cmd: Some(formed.units.first().command.iter().cloned().collect()),
-        env: Some(formed.units.first().env.values().map(|(variable, value)| format!("{variable}={}", value.expose_secret())).collect()),
+        cmd: Some(formed.first().command.iter().cloned().collect()),
+        env: Some(formed.first().env.values().map(|(variable, value)| format!("{variable}={}", value.expose_secret())).collect()),
         host_config: Some(HostConfig { port_bindings: Some(published), ..HostConfig::default() }),
         ..ContainerCreateBody::default()
     };

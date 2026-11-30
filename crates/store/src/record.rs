@@ -14,7 +14,7 @@ use rustix::net::{AddressFamily, SocketType, bind, socket, sockopt};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_with::{DisplayFromStr, MapPreventDuplicates, SerializeAs, serde_as};
-use zirbana_types::{Generated, Name};
+use zirbana_document::{Generated, Name};
 
 // --- [MODELS] --------------------------------------------------------------------------
 

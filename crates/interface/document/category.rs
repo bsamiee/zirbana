@@ -3,7 +3,7 @@ use core::fmt;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{Part, builder};
+use crate::builder;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -19,6 +19,26 @@ pub enum Category {
     Identity,
     Mail,
     ReverseProxy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, JsonSchema, derive_more::Display)]
+#[schemars(description = "Part a request names by its builder's word, passed uncalled.\n\nAn instance runs one, and a place row places the \
+    instance its requests derive. A queue is none, since its share sits on PostgreSQL.")]
+#[serde(rename_all = "lowercase")]
+#[display(rename_all = "lowercase")]
+pub enum Part {
+    #[schemars(description = "PostgreSQL.")]
+    Postgres,
+    #[schemars(description = "Object storage.")]
+    Bucket,
+    #[schemars(description = "A cache.")]
+    Cache,
+    #[schemars(description = "Key-value data kept and never evicted.")]
+    Kv,
+    #[schemars(description = "A stream.")]
+    Stream,
+    #[schemars(description = "The environment's directory, which signs its users in.")]
+    Identity,
 }
 
 impl From<Part> for Category {

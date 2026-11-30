@@ -9,9 +9,9 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::TcpListener;
 use tokio::time::{self, Instant};
+use zirbana_document::{Os, Ready, Scope};
 use zirbana_drivers::supervisor::{On, answered};
 use zirbana_drivers::{At, Call, DriverError};
-use zirbana_types::{Os, Ready, Scope};
 
 use crate::support::daemon;
 

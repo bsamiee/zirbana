@@ -11,8 +11,7 @@ use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use oci_spec::distribution::Reference;
 use secrecy::{ExposeSecret as _, SecretString};
-use zirbana_catalog::Machine;
-use zirbana_document::{Container, Daemon, DockerStart, Document};
+use zirbana_document::{Container, Daemon, DockerStart, Document, Name, Os, Refusal, Scope, Subject};
 use zirbana_drivers::DriverError;
 use zirbana_drivers::docker::access::accessed;
 use zirbana_drivers::docker::{Docker, daemon, guest, sweep};
@@ -25,7 +24,7 @@ use zirbana_planner::folder::{Home, Own, kept};
 use zirbana_planner::plan::{Install, installed};
 use zirbana_planner::supervisor::{Change, OWN, Status, filed, own, prefixed, tend, timer};
 use zirbana_resolver::Keep;
-use zirbana_types::{AuthConfig, AuthConfigError, Name, Os, Refusal, Scope, Subject};
+use zirbana_types::{AuthConfig, AuthConfigError};
 
 use crate::error::{EngineError, Operation};
 use crate::host::{Host, SYSTEM};
@@ -61,7 +60,7 @@ pub(crate) async fn steps(
     host: &Host,
     project: &Project,
     containers: &[Container<Keep>],
-    parts: &[Machine<Wanted>],
+    parts: &[NEVec<Wanted>],
     observed: &Observed,
     gateway: Gateway,
     bound: NonZero<usize>,

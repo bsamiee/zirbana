@@ -8,13 +8,11 @@ use bollard_stubs::models::{
 };
 use nonempty_collections::{NEVec, nebts, nev};
 use secrecy::{ExposeSecret as _, SecretString};
-use zirbana_catalog::{FRONTS, Machine, Member, Unit, Upload};
-use zirbana_document::Container;
+use zirbana_document::traefik::FRONTS;
+use zirbana_document::{Category, Container, Duration, Generated, Http, HttpPath, Kind, Label, Member, Name, Os, Probe, Ready, Refusal, Rule, Service, Signal, Stop, Subject, Upload, read};
 use zirbana_planner::docker::{Change, Daemon, Formed, Gate, Gateway, Image, Observed, Project, Route, Steps, Store, Wanted, config_hash, image, parts, planned, published};
-use zirbana_planner::session::Label;
 use zirbana_planner::{Held, Holder, PlanError};
 use zirbana_resolver::Keep;
-use zirbana_types::{Category, Duration, Generated, Http, HttpPath, Kind, Name, Os, Probe, Ready, Refusal, Rule, Signal, Stop, Subject, read};
 
 use crate::docker::{BRIDGE, Failure, IMAGE, PIN, PROJECT, holding, labels, logs, owned, platform, row, search, tools};
 
@@ -36,8 +34,8 @@ const PING: NonZero<u16> = NonZero::new(8080).unwrap();
 
 fn daemon() -> Result<Daemon, Failure> { Ok(Daemon { platform: platform("amd64")?, store: Store::Containerd, loopback: true, gateway: Gateway::Bridge(BRIDGE) }) }
 
-fn server() -> Unit {
-    Unit {
+fn server() -> Service {
+    Service {
         command: nev!["valkey-server".to_owned()],
         env: BTreeMap::from([(Generated::Password, ("VALKEYCLI_AUTH", SecretString::from(PASSWORD)))]),
         port: SERVED,
@@ -48,8 +46,8 @@ fn server() -> Unit {
     }
 }
 
-fn pooler() -> Unit {
-    Unit {
+fn pooler() -> Service {
+    Service {
         name: Some("pooler"),
         command: nev!["pooler".to_owned()],
         user: Some("valkey"),
@@ -61,23 +59,23 @@ fn pooler() -> Unit {
     }
 }
 
-fn storage() -> Unit { Unit { command: nev!["weed".to_owned()], port: S3, ready: Ready::Probe { probe: Probe::Tcp(S3), .. }, stop: Stop { .. }, .. } }
+fn storage() -> Service { Service { command: nev!["weed".to_owned()], port: S3, ready: Ready::Probe { probe: Probe::Tcp(S3), .. }, stop: Stop { .. }, .. } }
 
-fn proxy() -> Unit {
+fn proxy() -> Service {
     let ping = Http { port: PING, path: const { HttpPath::from_static("/ping") } };
-    Unit { command: nev!["traefik".to_owned()], port: PING, ready: Ready::Probe { probe: Probe::Http(ping), .. }, stop: Stop { .. }, .. }
+    Service { command: nev!["traefik".to_owned()], port: PING, ready: Ready::Probe { probe: Probe::Http(ping), .. }, stop: Stop { .. }, .. }
 }
 
 fn kept(ports: &[(NonZero<u16>, u16)]) -> BTreeMap<NonZero<u16>, NonZero<u16>> { ports.iter().filter_map(|(container, host)| Some((*container, NonZero::new(*host)?))).collect() }
 
-fn formed<'record>(instance: &str, category: Category, member: Member, units: NEVec<Unit>, ports: &'record BTreeMap<NonZero<u16>, NonZero<u16>>) -> Result<Formed<'record>, Failure> {
-    Ok(Formed { instance: Name::try_new(instance)?, category, member, machine: Machine { units }, ports })
+fn formed<'record>(instance: &str, category: Category, member: Member, units: NEVec<Service>, ports: &'record BTreeMap<NonZero<u16>, NonZero<u16>>) -> Result<Formed<'record>, Failure> {
+    Ok(Formed { instance: Name::try_new(instance)?, category, member, services: units, ports })
 }
 
-fn parted(instance: &str, units: NEVec<Unit>, ports: &[(NonZero<u16>, u16)], containers: &[Container<Keep>]) -> Result<Result<NEVec<Wanted>, NEVec<PlanError>>, Failure> {
+fn parted(instance: &str, units: NEVec<Service>, ports: &[(NonZero<u16>, u16)], containers: &[Container<Keep>]) -> Result<Result<NEVec<Wanted>, NEVec<PlanError>>, Failure> {
     let ports = kept(ports);
     match parts(&tools()?, vec![formed(instance, Category::Cache, Member::Valkey, units, &ports)?], containers, &daemon()?) {
-        Ok(machines) => Ok(Ok(machines.into_iter().next().ok_or(Failure::Machineless)?.units)),
+        Ok(machines) => Ok(Ok(machines.into_iter().next().ok_or(Failure::Machineless)?)),
         Err(refusals) => Ok(Err(refusals)),
     }
 }
@@ -154,7 +152,7 @@ fn object_storage_sits_on_its_own_network_unpublished_and_the_proxy_publishes_it
         vec![formed("object-storage", Category::ObjectStorage, Member::Seaweedfs, nev![storage()], &stored)?, formed("reverse-proxy", Category::ReverseProxy, Member::Traefik, nev![proxy()], &none)?];
     let made = parts(&tools()?, formed, &[], &daemon()?)?;
     let reached = made.iter().map(|machine| {
-        let (unit, host) = (machine.units.first(), machine.units.first().body.host_config.clone().unwrap_or_default());
+        let (unit, host) = (machine.first(), machine.first().body.host_config.clone().unwrap_or_default());
         let joined = unit.body.networking_config.iter().flat_map(|config| config.endpoints_config.iter().flat_map(HashMap::keys)).cloned().collect::<BTreeSet<_>>();
         (unit.name.clone(), host.network_mode, joined, host.port_bindings)
     });
@@ -178,7 +176,7 @@ fn proxy_takes_an_entry_point_per_front_and_its_fronts_file_before_its_first_sta
     let formed =
         vec![formed("object-storage", Category::ObjectStorage, Member::Seaweedfs, nev![storage()], &stored)?, formed("reverse-proxy", Category::ReverseProxy, Member::Traefik, nev![proxy()], &none)?];
     let made = parts(&tools()?, formed, &[], &daemon()?)?;
-    let fronting = made.last().map(|machine| machine.units.first()).ok_or(Failure::Containers(0))?;
+    let fronting = made.last().map(|machine| machine.first()).ok_or(Failure::Containers(0))?;
     let flags =
         ["traefik", "--entryPoints.object-storage.address=:8333", "--entryPoints.object-storage.http.sanitizePath=false", "--entryPoints.object-storage.transport.respondingTimeouts.readTimeout=0s"];
     assert_eq!(fronting.body.cmd, Some(flags.map(str::to_owned).to_vec()), "the proxy's command after its catalog words");
@@ -255,14 +253,14 @@ fn parts_start_unit_by_unit_once_every_container_and_first_unit_is_ready() -> Re
         waves: vec![vec![Change::Create(cache.first().clone()), Change::Create(queue.first().clone()), Change::Create(search.clone())], vec![Change::Create(cache.last().clone())]],
         cleared: Vec::new(),
     };
-    let parts = [Machine { units: cache }, Machine { units: queue }];
+    let parts = [cache, queue];
     assert_eq!(planned(&tools()?, slice::from_ref(&search), &parts, &Observed { networks: vec![owned()], ..Observed::default() })?, want, "`search`, `cache` of two units, and `queue` of one");
     Ok(())
 }
 
 #[test]
 fn part_volume_is_kept_where_its_project_holds_it_and_refuses_the_plan_where_another_does() -> Result<(), Failure> {
-    let cache = Machine { units: parted("cache", nev![server()], &[(SERVED, 49155)], &[])?? };
+    let cache = parted("cache", nev![server()], &[(SERVED, 49155)], &[])??;
     let held = |pairs: HashMap<String, String>| Volume { name: "zirbana.tools.local.cache".to_owned(), labels: pairs, ..Volume::default() };
     let own = held(labels([("zirbana.project", PROJECT), ("zirbana.name", "container:cache")]));
     let helper = Image {
@@ -284,7 +282,7 @@ fn part_volume_is_kept_where_its_project_holds_it_and_refuses_the_plan_where_ano
 
 #[test]
 fn network_of_a_fixture_is_held_by_its_session_and_a_backends_by_its_project_alone() -> Result<(), Failure> {
-    let cache = Machine { units: parted("cache", nev![server()], &[(SERVED, 49155)], &[])?? };
+    let cache = parted("cache", nev![server()], &[(SERVED, 49155)], &[])??;
     let created = |steps: Steps| {
         let labelled = steps.prepared.into_iter().filter_map(|change| {
             let Change::CreateNetwork(network) = change else { return None };
@@ -319,7 +317,7 @@ fn object_storage_network_is_made_under_the_session_its_parts_share_and_left_whi
     let want = BTreeMap::from([("zirbana.tools.local".to_owned(), Some(labels([("zirbana.project", PROJECT)]))), ("zirbana.tools.local.object-storage".to_owned(), Some(sessioned))]);
     assert_eq!(created.collect::<BTreeMap<_, _>>(), want, "the project's network and object storage's own");
     let fronted = Network { name: Some("zirbana.tools.local.object-storage".to_owned()), labels: Some(labels([("zirbana.project", PROJECT)])), ..Network::default() };
-    let storage = made.first().map(|machine| holding(machine.units.first())).ok_or(Failure::Containers(0))?;
+    let storage = made.first().map(|machine| holding(machine.first())).ok_or(Failure::Containers(0))?;
     let held = planned(&tools()?, &[], &[], &Observed { containers: vec![storage], networks: vec![owned(), fronted.clone()], ..Observed::default() })?;
     assert_eq!(
         held.cleared,
