@@ -82,6 +82,6 @@ mod record;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use bucket::{Holder, Lock, ObjectKind, Store, bucket, checked, listed, locked, object, opened, reached, released, sealed, unlocked};
-pub use file::{files, updated};
-pub use record::{CredentialKind, CredentialRequest, Instance, Lost, Record, Replaced, ShareCredentials, drawn, ported, shared};
+pub use bucket::{Holder, Lock, ObjectKind, Store, bucket, object};
+pub use file::{files, update};
+pub use record::{CredentialKind, CredentialRequest, Instance, Lost, Record, Replaced, ShareCredentials, assign_ports, draw_credentials, draw_secrets};

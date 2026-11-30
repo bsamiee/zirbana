@@ -108,7 +108,7 @@ where R: CryptoRng {
     }
 }
 
-pub fn drawn<R>(record: &Record, wanted: &[CredentialRequest<'_>], volumes: &BTreeSet<String>, mut random: R) -> Result<Record, NEVec<Lost>>
+pub fn draw_secrets<R>(record: &Record, wanted: &[CredentialRequest<'_>], volumes: &BTreeSet<String>, mut random: R) -> Result<Record, NEVec<Lost>>
 where R: CryptoRng {
     let lacks = |part: &&CredentialRequest<'_>| part.secrets.iter().any(|secret| record.instances.get(&part.instance).is_none_or(|held| !held.secrets.contains_key(secret)));
     let lost = wanted.iter().filter(lacks).filter_map(|part| part.volume.filter(|volume| volumes.contains(*volume)).map(|volume| Lost { instance: part.instance.clone(), volume: volume.to_owned() }));
@@ -123,7 +123,7 @@ where R: CryptoRng {
     Ok(Record { instances })
 }
 
-pub fn shared<'asked, R>(record: &Record, instance: &Name, asked: impl IntoIterator<Item = (&'asked str, CredentialKind)>, mut random: R) -> Record
+pub fn draw_credentials<'asked, R>(record: &Record, instance: &Name, asked: impl IntoIterator<Item = (&'asked str, CredentialKind)>, mut random: R) -> Record
 where R: CryptoRng {
     let mut drawing = |secret: Generated| draw(secret, &mut random);
     let instances = asked.into_iter().fold(record.instances.clone(), |mut instances, (spelling, holds)| {
@@ -145,7 +145,7 @@ where R: CryptoRng {
     Record { instances }
 }
 
-pub fn ported<'wanted>(
+pub fn assign_ports<'wanted>(
     record: &Record,
     wanted: impl IntoIterator<Item = (&'wanted Name, NonZero<u16>)>,
     published: &BTreeSet<NonZero<u16>>,

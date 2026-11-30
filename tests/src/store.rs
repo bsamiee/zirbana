@@ -14,7 +14,7 @@ use rand::{RngExt as _, SeedableRng as _};
 use rstest::rstest;
 use secrecy::{ExposeSecret as _, SecretString};
 use zirbana_document::{Generated, Name, Refusal, read};
-use zirbana_state::{CredentialKind, CredentialRequest, Instance, Lost, Record, Replaced, ShareCredentials, drawn, ported, shared};
+use zirbana_state::{CredentialKind, CredentialRequest, Instance, Lost, Record, Replaced, ShareCredentials, assign_ports, draw_credentials, draw_secrets};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -154,7 +154,7 @@ fn a_record_the_engine_would_misread_is_refused_at_its_path(#[case] text: &str, 
 fn each_drawn_secret_takes_its_word_s_length_and_whole_alphabet_and_no_other_character(#[case] word: Generated) -> Result<(), Failure> {
     let names = (0..40).map(|index| Name::try_new(format!("part{index}"))).collect::<Result<Vec<_>, _>>()?;
     let parts = names.iter().map(|name| CredentialRequest { instance: name.clone(), volume: None, secrets: slice::from_ref(&word) }).collect::<Vec<_>>();
-    let after = drawn(&Record::default(), &parts, &BTreeSet::new(), StdRng::seed_from_u64(286)).map_err(Failure::Lost)?;
+    let after = draw_secrets(&Record::default(), &parts, &BTreeSet::new(), StdRng::seed_from_u64(286)).map_err(Failure::Lost)?;
     let texts = after.instances.values().flat_map(|held| held.secrets.values().map(|text| text.expose_secret().to_owned())).collect::<Vec<_>>();
     let (length, class, size) = alphabet(word);
     let (distinct, lengths) = (texts.iter().collect::<BTreeSet<_>>().len(), texts.iter().map(String::len).collect::<BTreeSet<_>>());
@@ -185,7 +185,7 @@ fn drawn_reads_nothing_from_its_random_source_where_it_draws_nothing() -> Result
             .collect::<Result<Vec<_>, Refusal>>()?;
         let observed = observed.iter().map(|name| volume(name)).collect::<BTreeSet<_>>();
         let (mut random, mut control) = (StdRng::seed_from_u64(286), StdRng::seed_from_u64(286));
-        let got = drawn(&held, &parts, &observed, &mut random)
+        let got = draw_secrets(&held, &parts, &observed, &mut random)
             .map(|after| plains(&after))
             .map_err(|refused| refused.into_iter().map(|Lost { instance, volume: observed_volume }| (instance.to_string(), observed_volume)).collect::<Vec<_>>());
         let want = want.map(|()| plains(&held)).map_err(|lost| lost.iter().map(|name| ((*name).to_owned(), volume(name))).collect::<Vec<_>>());
@@ -216,7 +216,7 @@ fn a_share_keeps_each_secret_it_holds_and_draws_each_secret_its_ask_lacks() -> R
         ("valkey-cache", instance(&[(Generated::Password, FIVE)], &[], vec![("portfolio_cache", ShareCredentials::Login { password: ONE.into() })])?),
     ])?;
     let asked = [("portfolio", CredentialKind::Migrated), ("shop", CredentialKind::Login), ("notes", CredentialKind::Migrated), ("files", CredentialKind::Key)];
-    let after = shared(&held, &postgres, asked, StdRng::seed_from_u64(286));
+    let after = draw_credentials(&held, &postgres, asked, StdRng::seed_from_u64(286));
     let shares = after.instances.get(&postgres).map_or_default(|kept| kept.shares.iter().map(|(spelling, share)| (spelling.as_str(), exposed(share))).collect::<BTreeMap<_, _>>());
     let got = |spelling: &str| shares.get(spelling).map(|(holds, texts)| (*holds, texts.as_slice()));
     assert_eq!(shares.keys().copied().collect::<Vec<_>>(), ["blog", "files", "notes", "portfolio", "shop"], "each share held or asked, no other");
@@ -251,7 +251,7 @@ fn every_wanted_port_takes_one_loopback_port_of_its_own() -> Result<(), Failure>
     let names = (0..40).map(|index| Name::try_new(format!("part{index}"))).collect::<Result<Vec<_>, _>>()?;
     let containers = (1..=10_u16).filter_map(NonZero::new).collect::<Vec<_>>();
     let wanted = names.iter().flat_map(|name| containers.iter().map(move |&port| (name, port))).collect::<Vec<_>>();
-    let (after, replaced) = ported(&held, iter::chain(&wanted, &wanted).copied(), &BTreeSet::new(), &BTreeSet::new())?;
+    let (after, replaced) = assign_ports(&held, iter::chain(&wanted, &wanted).copied(), &BTreeSet::new(), &BTreeSet::new())?;
     let ports = after.instances.iter().flat_map(|(name, kept)| kept.ports.iter().map(move |(port, loopback)| ((name.clone(), *port), *loopback))).collect::<BTreeMap<_, _>>();
     let loopbacks = ports.values().collect::<BTreeSet<_>>();
     assert_eq!((ports.len(), loopbacks.len(), replaced.len()), (400, 400, 0), "40 instances of 10 ports, each named twice: a port apart for each, none replaced");
@@ -274,7 +274,7 @@ fn a_kept_port_another_process_holds_is_replaced_where_its_instance_is_wanted(
     let taken = TcpListener::bind((holder, was.get()))?;
     let held = record([("postgres", instance(&[], &[(server.get(), was.get())], vec![])?)])?;
     let (asked, port) = (Name::try_new(asking.0)?, NonZero::<u16>::try_from(asking.1)?);
-    let (after, named) = ported(&held, [(&asked, port)], &published.then_some(was).into_iter().collect(), &BTreeSet::new())?;
+    let (after, named) = assign_ports(&held, [(&asked, port)], &published.then_some(was).into_iter().collect(), &BTreeSet::new())?;
     drop(taken);
     let now = after.instances.get(&postgres).and_then(|kept| kept.ports.get(&server)).copied();
     let want = replaced.then(|| Replaced { instance: postgres.clone(), port: server, was }).into_iter().collect::<BTreeSet<_>>();
@@ -286,7 +286,7 @@ fn a_kept_port_another_process_holds_is_replaced_where_its_instance_is_wanted(
 fn a_kept_port_docker_refused_is_replaced_though_its_bind_would_pass() -> Result<(), Failure> {
     let (was, postgres, server) = (unheld()?, Name::try_new("postgres")?, NonZero::<u16>::try_from(5432)?);
     let held = record([("postgres", instance(&[], &[(server.get(), was.get())], vec![])?)])?;
-    let (after, replaced) = ported(&held, [(&postgres, server)], &BTreeSet::new(), &BTreeSet::from([was]))?;
+    let (after, replaced) = assign_ports(&held, [(&postgres, server)], &BTreeSet::new(), &BTreeSet::from([was]))?;
     let now = after.instances.get(&postgres).and_then(|kept| kept.ports.get(&server)).copied();
     assert_eq!((replaced, now == Some(was)), (BTreeSet::from([Replaced { instance: postgres, port: server, was }]), false), "kept {was}, free on this computer and refused by Docker: now {now:?}");
     Ok(())
@@ -327,7 +327,7 @@ proptest! {
         let volumes = observed.iter().map(|name| volume(name)).collect::<BTreeSet<_>>();
         let lacked = |name: &String, slots: &[Generated]| slots.iter().copied().filter(|secret| held.get(name).is_none_or(|kept| !kept.secrets.contains_key(secret))).collect::<BTreeSet<_>>();
         let lost = wanted.iter().filter(|(name, slots)| !lacked(name, slots).is_empty() && observed.contains(*name)).map(|(name, _)| name.as_str()).collect::<BTreeSet<_>>();
-        match drawn(&record, &parts, &volumes, StdRng::seed_from_u64(seed)) {
+        match draw_secrets(&record, &parts, &volumes, StdRng::seed_from_u64(seed)) {
             Err(refused) => {
                 prop_assert_eq!(refused.iter().map(|refusal| refusal.instance.as_ref()).collect::<BTreeSet<&str>>(), lost.clone(), "each lost instance, once");
                 prop_assert_eq!(refused.len().get(), lost.len(), "no instance named twice");

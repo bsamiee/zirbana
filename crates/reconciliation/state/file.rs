@@ -14,7 +14,7 @@ use crate::{Record, StateError, StateLocation};
 #[must_use]
 pub fn files(store: &Path, backend: &Name) -> [PathBuf; 2] { ["json", "lock"].map(|extension| store.join(format!("{backend}.{extension}"))) }
 
-pub async fn updated<F, T>(store: &Path, backend: &Name, change: F) -> Result<(Record, T), StateError>
+pub async fn update<F, T>(store: &Path, backend: &Name, change: F) -> Result<(Record, T), StateError>
 where
     F: FnOnce(&Record) -> Result<(Record, T), StateError> + Send + 'static,
     T: Send + 'static,
