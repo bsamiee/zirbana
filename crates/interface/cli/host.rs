@@ -5,12 +5,12 @@ use clap::ArgAction;
 use clap::builder::{BoolValueParser, PathBufValueParser, TypedValueParser as _, ValueParser};
 use jiff::Timestamp;
 use secrecy::SecretString;
-use tokio::runtime::{Builder, Runtime};
-use zirbana_deployment::{DeploymentError, Operation, Program, Run, STARTED};
+use tokio::runtime::Builder;
+use zirbana_deployment::{Run, STARTED};
 use zirbana_document::{Document, Scope};
 
-use crate::CliError;
 use crate::emit::{Written, emitted};
+use crate::{CliError, Operation};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -73,18 +73,18 @@ impl From<&Host> for zirbana_deployment::Host {
 
 fn normal() -> ValueParser { ValueParser::new(PathBufValueParser::new().map(|path: PathBuf| path.components().collect::<PathBuf>())) }
 
-pub(crate) fn runtime() -> Result<Runtime, DeploymentError> {
-    Builder::new_current_thread().enable_all().build().map_err(|source| DeploymentError::Io { operation: Operation::Start(Program::Runtime), source })
+pub(crate) fn blocked<T>(work: impl Future<Output = Result<T, CliError>>) -> Result<T, CliError> {
+    let runtime = Builder::new_current_thread().enable_all().build().map_err(|source| CliError::Io { operation: Operation::Runtime, source })?;
+    let ended = runtime.block_on(work);
+    runtime.shutdown_background();
+    ended
 }
 
 pub(crate) fn ran<T>(command: &'static str, host: &Host, body: impl AsyncFnOnce(&mut Run, Written, Document) -> Result<T, CliError>) -> Result<T, CliError> {
-    let runtime = runtime()?;
-    let ended = runtime.block_on(async {
+    blocked(async {
         let mut run = Run::new(command, host.started)?;
         let (written, document) = run.bounded(async || emitted(&host.home.home).await).await?;
         run.bound(document.timeout);
         body(&mut run, written, document).await
-    });
-    runtime.shutdown_background();
-    ended
+    })
 }

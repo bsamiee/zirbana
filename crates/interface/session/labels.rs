@@ -87,8 +87,12 @@ impl Counts {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[must_use]
-pub fn label(pid: u32, start: u64, group: u32) -> Label {
-    let digest = hex::encode(Hash::hash(format!("{pid}:{start}:{group}").as_bytes()));
+pub fn label(pid: u32, start: u64, group: u32, namespace: Option<u64>) -> Label {
+    let caller = match namespace {
+        Some(inode) => format!("{pid}:{start}:{group}:{inode}"),
+        None => format!("{pid}:{start}:{group}"),
+    };
+    let digest = hex::encode(Hash::hash(caller.as_bytes()));
     #[expect(clippy::expect_used, reason = "The hex text of a 32-byte digest holds 64 characters")]
     Label::try_new(digest).expect("a digest's hex text")
 }

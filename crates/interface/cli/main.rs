@@ -18,20 +18,22 @@ use nonempty_collections::NEVec;
 use sysexits::ExitCode;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::{Directive, LevelFilter, ParseError};
-use zirbana_deployment::{DeploymentError, Target, unread};
-use zirbana_document::{Document, Kind, Name, Ready, Refusal, SYSTEM, reserved};
+use zirbana_deployment::{DeploymentError, Printed, Target, printed, unread};
+use zirbana_document::{Document, LOCAL, Name, Ready, Refusal, SYSTEM, literal};
 use zirbana_plan::StateUnit;
 use zirbana_state::StateError;
 use zirbana_supervisor::{Endpoint, answered};
 
 use crate::emit::{Language, Output, Written};
-use crate::host::{Home, Host, Scoped, Swept, ran, runtime};
+use crate::host::{Home, Host, Scoped, Swept, blocked, ran};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, derive_more::Display)]
 pub(crate) enum Found {
+    #[display("this directory holds no definition, `{}` or `{}`", Language::TypeScript.file(), Language::Python.file())]
     Neither,
+    #[display("this directory holds both `{}` and `{}`, where a definition is one file", Language::TypeScript.file(), Language::Python.file())]
     Both,
 }
 
@@ -39,6 +41,8 @@ pub(crate) enum Found {
 
 #[derive(Debug, derive_more::Display)]
 pub(crate) enum Operation {
+    #[display("start a runtime")]
+    Runtime,
     #[display("read the definition")]
     Read,
     #[display("start {}", _0.program())]
@@ -68,7 +72,7 @@ enum Command {
         what runs on which machine and each image with its digest and the registry that signs it", long_about = None)]
     Plan {
         #[arg(help = "The environment", long_help = None)]
-        #[arg(default_value = reserved(Kind::Environment), value_parser = targeted())]
+        #[arg(default_value = LOCAL, value_parser = targeted())]
         environment: Target,
         #[arg(help = "Prints the plan as JSON, for a program to read", long_help = None)]
         #[arg(long)]
@@ -80,7 +84,7 @@ enum Command {
         computer", long_about = None)]
     Apply {
         #[arg(help = "The environment", long_help = None)]
-        #[arg(default_value = reserved(Kind::Environment), value_parser = targeted())]
+        #[arg(default_value = LOCAL, value_parser = targeted())]
         environment: Target,
         #[arg(help = "How many changes it makes at once, this computer's processors where none is stated", long_help = None)]
         #[arg(long)]
@@ -165,7 +169,7 @@ pub(crate) enum CliError {
     File(#[from] io::Error),
     #[error("`ZIRBANA_LOG` holds no filter of events")]
     Log(#[from] ParseError),
-    #[error(fmt = definitions)]
+    #[error("{found}")]
     Definitions { found: Found },
     #[error("definition `{}` failed", language.file())]
     Failed { language: Language, source: ExitStatusError },
@@ -173,9 +177,9 @@ pub(crate) enum CliError {
     Unwritten { language: Language, output: Output },
     #[error("definition `{}` wrote a map of its records' sites this engine cannot read", language.file())]
     Unmapped { language: Language, source: serde_path_to_error::Error<serde_json::Error> },
-    #[error("{}", fmt::from_fn(|out| site(written, out)))]
+    #[error("{}", fmt::from_fn(|out| site(written.as_ref(), out)))]
     Shaped { source: serde_path_to_error::Error<serde_json::Error>, written: Option<(PathBuf, NonZero<u32>)> },
-    #[error("{}: {}", fmt::from_fn(|out| site(written, out)), refusals.iter().format("\n"))]
+    #[error("{}: {}", fmt::from_fn(|out| site(written.as_ref(), out)), refusals.iter().format("\n"))]
     Refused { refusals: NEVec<Refusal>, written: Option<(PathBuf, NonZero<u32>)> },
     #[error(transparent)]
     Deployment(#[from] DeploymentError),
@@ -188,7 +192,8 @@ pub(crate) enum CliError {
 impl From<CliError> for ExitCode {
     fn from(value: CliError) -> Self {
         match value {
-            CliError::Io { operation: _, source } | CliError::File(source) => source.into(),
+            CliError::Io { operation: Operation::Start(Language::TypeScript | Language::Python), source: _ } => Self::Unavailable,
+            CliError::Io { operation: Operation::Runtime | Operation::Read, source } | CliError::File(source) => source.into(),
             CliError::Log(_) => Self::Usage,
             CliError::Definitions { found: Found::Neither } => Self::NoInput,
             CliError::Definitions { found: Found::Both }
@@ -205,17 +210,7 @@ impl From<CliError> for ExitCode {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[expect(clippy::trivially_copy_pass_by_ref, reason = "`thiserror` hands each field of a variant to its `fmt` function by reference")]
-fn definitions(found: &Found, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-    let (typescript, python) = (Language::TypeScript.file(), Language::Python.file());
-    match found {
-        Found::Neither => write!(out, "this directory holds no definition, `{typescript}` or `{python}`"),
-        Found::Both => write!(out, "this directory holds both `{typescript}` and `{python}`, where a definition is one file"),
-    }
-}
-
-#[expect(clippy::ref_option, reason = "`thiserror` hands each field of a variant to its `fmt` function by reference")]
-fn site(written: &Option<(PathBuf, NonZero<u32>)>, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+fn site(written: Option<&(PathBuf, NonZero<u32>)>, out: &mut fmt::Formatter<'_>) -> fmt::Result {
     match written {
         Some((file, line)) => write!(out, "the definition printed a document this engine refuses, written at {}:{line}", file.display()),
         None => out.write_str("the definition printed a document this engine refuses"),
@@ -224,17 +219,13 @@ fn site(written: &Option<(PathBuf, NonZero<u32>)>, out: &mut fmt::Formatter<'_>)
 
 fn waited(text: &str) -> Result<Duration, jiff::Error> { SpanParser::new().parse_unsigned_duration(text) }
 
-fn targeted() -> ValueParser {
-    ValueParser::new(|text: &str| {
-        text.parse::<Name>().map(|name| match reserved(Kind::Environment) {
-            Some(word) if word == name.as_ref() => Target::Local,
-            Some(_) | None => Target::Named(name),
-        })
-    })
-}
+fn targeted() -> ValueParser { ValueParser::new(|text: &str| text.parse::<Name>().map(|name| if name == literal!(Name, LOCAL) { Target::Local } else { Target::Named(name) })) }
 
 fn sited(written: &Written, document: &Document, error: DeploymentError) -> CliError {
-    if let DeploymentError::Refused { refusals, environment } = error { written.refused(document, environment.as_ref().and_then(|name| document.environment(name)), refusals) } else { error.into() }
+    match error {
+        DeploymentError::Refused { refusals, environment } => written.refused(document, environment.as_ref().and_then(|name| document.environment(name)), refusals),
+        other => CliError::Deployment(other),
+    }
 }
 
 // --- [COMPOSITION] ---------------------------------------------------------------------
@@ -255,7 +246,7 @@ fn main() -> process::ExitCode {
         tracing_subscriber::fmt().with_env_filter(filter).with_writer(io::stderr).init();
         let named = <&'static str>::from(&command);
         match command {
-            Command::Emit(host) => emit::run(named, &host).map(Termination::report),
+            Command::Emit(host) => ran(named, &host, async |_, written, _| Ok(printed(Printed::Document, &written.bytes)?)).map(Termination::report),
             Command::Plan { environment, json, host } =>
                 ran(named, &host, async |run, written, document| zirbana_deployment::plan(run, &document, &environment, json, &(&host).into()).await.map_err(|error| sited(&written, &document, error)))
                     .map(Termination::report),
@@ -273,18 +264,19 @@ fn main() -> process::ExitCode {
                     .map(Termination::report),
             Command::Session(Session::Serve(Served { home: Home { home }, due, idle })) => Ok(Termination::report(zirbana_session::serve(&home, due, idle)?)),
             Command::Session(Session::Attach(Home { home })) => Ok(Termination::report(zirbana_session::attach(&home)?)),
-            Command::Tend(Swept { scoped: Scoped { scope }, home }) => Ok(Termination::report(runtime()?.block_on(zirbana_deployment::sweep(scope, home.as_deref()))?)),
-            Command::Probe { scoped: Scoped { scope }, name, ready } => Ok(Termination::report(runtime()?.block_on(answered(Endpoint::Here(SYSTEM), scope, &name, &ready))?)),
+            Command::Tend(Swept { scoped: Scoped { scope }, home }) => blocked(async { Ok(zirbana_deployment::sweep(scope, home.as_deref()).await?) }).map(Termination::report),
+            Command::Probe { scoped: Scoped { scope }, name, ready } => blocked(async { Ok(answered(Endpoint::Here(SYSTEM), scope, &name, &ready).await?) }).map(Termination::report),
         }
     };
     let status = match Arguments::try_parse().map(run) {
         Ok(Ok(done)) => Ok(done),
         Ok(Err(error)) => {
-            let next = if let CliError::Deployment(DeploymentError::Store(StateError::Held { backend: _, unit, holder: _ })) = &error {
-                format!("\nnext: {} unlock {unit}", env!("CARGO_BIN_NAME"))
-            } else {
-                String::new()
-            };
+            let next = fmt::from_fn(|out| {
+                if let CliError::Deployment(DeploymentError::Store(StateError::Held { backend: _, unit, holder: _ })) = &error {
+                    return write!(out, "\nnext: {} unlock {unit}", env!("CARGO_BIN_NAME"));
+                }
+                Ok(())
+            });
             writeln!(io::stderr(), "error: {}{next}", Report::new(&error)).map(|()| ExitCode::from(error).report())
         }
         Err(refused) if refused.use_stderr() => refused.print().map(|()| ExitCode::Usage.report()),

@@ -18,17 +18,19 @@ static STARTED: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 fn after(milliseconds: u64) -> Instant { *STARTED + Duration::from_millis(milliseconds) }
 
-fn runner() -> Label { label(71_692, 1_764_000_000, 4242) }
+fn runner() -> Label { label(71_692, 1_764_000_000, 4242, None) }
 
-fn tools() -> Label { label(71_693, 1_764_000_000, 4242) }
+fn tools() -> Label { label(71_693, 1_764_000_000, 4242, None) }
 
 fn fresh() -> Counts { Counts::new(*STARTED, Duration::from_secs(10), Duration::from_mins(1)) }
 
 // --- [LABEL]
 
-#[test]
-fn caller_label_is_the_sha256_of_its_process_id_start_and_group_in_decimal() {
-    assert_eq!(label(71_692, 1_764_000_000, 4242).into_inner(), "37ce72412d54753578f0a288dd1c77b5bc7885fc50b103d3d5903b4d8471b206", "`71692:1764000000:4242`");
+#[rstest]
+#[case::without_a_namespace(None, "37ce72412d54753578f0a288dd1c77b5bc7885fc50b103d3d5903b4d8471b206")]
+#[case::in_a_pid_namespace(Some(4_026_531_836), "b516dac7c9fbff7c5f1f727f359990459d86d23e458e3f9839938613f9ee5c86")]
+fn caller_label_is_the_sha256_of_its_process_id_start_group_and_namespace_in_decimal(#[case] namespace: Option<u64>, #[case] digest: &str) {
+    assert_eq!(label(71_692, 1_764_000_000, 4242, namespace).into_inner(), digest, "`71692:1764000000:4242` and namespace {namespace:?}");
 }
 
 // --- [DUE]

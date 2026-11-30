@@ -13,10 +13,8 @@ use serde_path_to_error::Segment;
 use tempfile::TempDir;
 use tokio::io::AsyncReadExt as _;
 use tokio::process::Command;
-use zirbana_deployment::{Printed, printed};
 use zirbana_document::{Document, DocumentError, Environment, LOCAL, Owner, ProcessReference, Refusal, Row, Subject, Thing, Zone, grouped, read};
 
-use crate::host::{Host, ran};
 use crate::{CliError, Found, Operation};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -169,10 +167,12 @@ pub(crate) async fn emitted(home: &Path) -> Result<(Written, Document), CliError
             Some(Ok(raw)) => Pid::from_raw(raw).is_some_and(|pid| test_kill_process(pid) == Err(Errno::SRCH)),
             Some(Err(ParseIntError { .. })) | None => false,
         };
-        let owned = stale && {
-            let held = entry.metadata().await?;
-            held.is_dir() && held.uid() == own
-        };
+        let owned = stale
+            && match entry.metadata().await {
+                Ok(held) => held.is_dir() && held.uid() == own,
+                Err(gone) if gone.kind() == ErrorKind::NotFound => false,
+                Err(unread) => return Err(unread.into()),
+            };
         if owned {
             fs_err::tokio::remove_dir_all(entry.path()).await.or_else(|unremoved| (unremoved.kind() == ErrorKind::NotFound).ok_or(unremoved))?;
         }
@@ -214,5 +214,3 @@ pub(crate) async fn emitted(home: &Path) -> Result<(Written, Document), CliError
     })?;
     Ok((Written { files: zirbana_deployment::kept(&decoded, home)?, ..written }, decoded))
 }
-
-pub(crate) fn run(invoked: &'static str, host: &Host) -> Result<(), CliError> { ran(invoked, host, async |_, written, _| Ok(printed(Printed::Document, &written.bytes)?)) }

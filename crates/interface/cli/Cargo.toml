@@ -20,21 +20,21 @@ zirbana-state.workspace = true
 zirbana-supervisor.workspace = true
 clap = { workspace = true, features = ["env", "suggestions"] }
 clap-verbosity-flag.workspace = true
-derive_more = { workspace = true, features = ["from_str"] }
+derive_more.workspace = true
 fs-err = { workspace = true, features = ["tokio"] }
 itertools.workspace = true
 jiff = { workspace = true, features = ["std"] }
 nonempty-collections.workspace = true
-rustix = { workspace = true, features = ["pty", "termios"] }
+rustix.workspace = true
 secrecy.workspace = true
 serde.workspace = true
-serde_json = { workspace = true, features = ["raw_value"] }
+serde_json.workspace = true
 serde_path_to_error.workspace = true
 strum.workspace = true
 sysexits.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt"] }
 tracing-subscriber.workspace = true
 
 [lints]

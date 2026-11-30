@@ -1,65 +1,31 @@
 use core::num::NonZero;
 use core::time::Duration;
 use std::error::Report;
-use std::io::{self, ErrorKind};
+use std::io::ErrorKind;
 use std::path::Path;
 
-use derive_more::FromStrError;
 use futures::future::OptionFuture;
 use futures::stream::FuturesUnordered;
 use futures::{SinkExt as _, StreamExt as _};
-use jsonrpsee_types::{ErrorCode, ErrorObject, ErrorObjectOwned, Id, Request, Response, ResponsePayload};
+use jsonrpsee_types::{ErrorObject, ErrorObjectOwned, Id, Response, ResponsePayload};
 use nonempty_collections::NEVec;
 use rustix::process::{Resource, Rlimit};
-use serde::{Deserialize, Serialize};
-use serde_json::error::Category;
-use serde_json::value::RawValue;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc::error::SendError;
-use tokio::sync::oneshot::error::RecvError;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{self, Instant};
-use tokio_util::codec::{Framed, LinesCodecError};
+use tokio_util::codec::Framed;
 use zirbana_deployment::{DeploymentError, Printed, VERSION, codec, locked, printed, processors, tried};
 use zirbana_docker::{Docker, DockerError, endpoint, local, removed};
-use zirbana_document::{HoldParams, Label, SYSTEM, ServeMethod, read};
+use zirbana_document::{HoldParams, Label, SYSTEM, ServeMethod};
 use zirbana_plan::{EngineHome, Own, kept};
 
 use crate::labels::Counts;
-use crate::{Operation, SessionError, runtime};
+use crate::{Operation, SessionError, decoded, internal, refusal, requested, response, runtime};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn refusal(error: LinesCodecError) -> Result<ErrorCode, io::Error> {
-    match error {
-        LinesCodecError::MaxLineLengthExceeded => Ok(ErrorCode::OversizedRequest),
-        LinesCodecError::Io(source) if source.kind() == ErrorKind::InvalidData => Ok(ErrorCode::ParseError),
-        LinesCodecError::Io(source) => Err(source),
-    }
-}
-
-pub(crate) fn requested(line: &str) -> Result<Request<'_>, ErrorObjectOwned> {
-    read(line.as_bytes()).map_err(|refused| match refused.into_inner().classify() {
-        Category::Data => ErrorCode::InvalidRequest.into(),
-        Category::Io | Category::Syntax | Category::Eof => ErrorCode::ParseError.into(),
-    })
-}
-
-pub(crate) fn decoded<'params, T>(params: Option<&'params RawValue>) -> Result<T, ErrorObjectOwned>
-where T: Deserialize<'params> {
-    read(params.map_or("null", RawValue::get).as_bytes()).map_err(|refused| ErrorObject::owned(ErrorCode::InvalidParams.code(), ErrorCode::InvalidParams.message(), Some(refused.path().to_string())))
-}
-
-pub(crate) fn response<T>(outcome: Result<T, ErrorObjectOwned>, id: Id<'_>) -> String
-where T: Serialize + Clone {
-    Response::new(outcome.map_or_else(ResponsePayload::error, ResponsePayload::success), id).to_string()
-}
-
-pub(crate) fn internal(error: &(impl core::error::Error + ?Sized)) -> ErrorObjectOwned { ErrorObject::owned(ErrorCode::InternalError.code(), Report::new(error).to_string(), None::<()>) }
-
 pub fn serve(home: &Path, due: Duration, idle: Duration) -> Result<(), SessionError> {
-    rustix::process::setsid().map_err(|errno| SessionError::Io { operation: Operation::Detach, source: errno.into() })?;
-    let (socket, lock) = (kept(EngineHome::User(home), Own::Socket { version: VERSION }), kept(EngineHome::User(home), Own::SessionLock { version: VERSION }));
     let reported = |payload: ResponsePayload<'_, &str>| printed(Printed::Start, format!("{}\n", Response::new(payload, Id::Null)).as_bytes());
     let failed = |error: SessionError| {
         if let Err(unwritten) = reported(ResponsePayload::error(internal(&error))) {
@@ -67,6 +33,8 @@ pub fn serve(home: &Path, due: Duration, idle: Duration) -> Result<(), SessionEr
         }
         error
     };
+    rustix::process::setsid().map_err(|errno| failed(SessionError::Io { operation: Operation::Detach, source: errno.into() }))?;
+    let (socket, lock) = (kept(EngineHome::User(home), Own::Socket { version: VERSION }), kept(EngineHome::User(home), Own::SessionLock { version: VERSION }));
     let files = rustix::process::getrlimit(Resource::Nofile);
     let raised = rustix::process::setrlimit(Resource::Nofile, Rlimit { current: files.maximum, ..files });
     raised.map_err(|errno| failed(SessionError::Io { operation: Operation::Files, source: errno.into() }))?;
@@ -94,15 +62,15 @@ pub fn serve(home: &Path, due: Duration, idle: Duration) -> Result<(), SessionEr
 async fn served(listener: UnixListener, docker: &Docker, home: &Path, socket: &Path, bound: NonZero<usize>, mut counts: Counts) -> Result<fs_err::File, SessionError> {
     let ((hold, mut holds), (close, mut closes)) = (mpsc::unbounded_channel(), mpsc::unbounded_channel());
     let asked = |line: &str| -> (Id<'static>, Result<Label, ErrorObjectOwned>) {
-        let request = match requested(line) {
-            Ok(request) => request,
-            Err(refused) => return (Id::Null, Err(refused)),
-        };
-        let label = match request.method_name().parse::<ServeMethod>() {
-            Ok(ServeMethod::Hold) => decoded::<HoldParams>(request.params.as_deref()).map(|HoldParams { label }| label),
-            Err(FromStrError { .. }) => Err(ErrorCode::MethodNotFound.into()),
-        };
-        (request.id().into_owned(), label)
+        let (id, parsed) = requested::<ServeMethod>(line);
+        (id.into_owned(), parsed.and_then(|(ServeMethod::Hold, params)| decoded::<HoldParams>(params.as_deref()).map(|HoldParams { label }| label)))
+    };
+    let granted = async |label: Label| -> Result<Label, ErrorObjectOwned> {
+        let (reply, replied) = oneshot::channel();
+        match hold.send((label.clone(), reply)) {
+            Ok(()) | Err(SendError(_)) => (),
+        }
+        replied.await.map(|()| label).map_err(|error| internal(&error))
     };
     let connected = async |connection: UnixStream| {
         let (mut lines, mut labels) = (Framed::new(connection, codec()), Vec::new());
@@ -118,19 +86,14 @@ async fn served(listener: UnixListener, docker: &Docker, home: &Path, socket: &P
                     break;
                 }
             };
-            let (reply, replied) = oneshot::channel();
-            let sent = outcome.as_ref().map(|label| {
-                labels.push(label.clone());
-                hold.send((label.clone(), reply))
-            });
-            let waited = match sent {
-                Ok(Ok(()) | Err(SendError(_))) => replied.await,
-                Err(ErrorObject { .. }) => Ok(()),
+            let answer = match outcome {
+                Ok(label) => {
+                    labels.push(label.clone());
+                    granted(label).await
+                }
+                refused @ Err(ErrorObject { .. }) => refused,
             };
-            if let Err(RecvError { .. }) = waited {
-                break;
-            }
-            if let Err(error) = lines.send(response(outcome, id)).await {
+            if let Err(error) = lines.send(response(answer, id)).await {
                 tracing::warn!(error = %Report::new(error), "could not answer a connection");
                 break;
             }

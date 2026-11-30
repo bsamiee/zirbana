@@ -291,7 +291,11 @@ fn attach_holds_its_runners_label_and_serves_until_its_input_closes() -> io::Res
         let mut system = System::new().map_err(io::Error::other)?;
         system.refresh_processes_specifics(ProcessesToUpdate::Some(&[parent]), false, ProcessRefreshKind::nothing());
         let start = system.process(parent).map(Process::start_time).ok_or_else(|| io::Error::other(format!("no process {parent}")))?;
-        Ok::<_, io::Error>(label(parent_id(), start, rustix::process::getpgrp().as_raw_pid().cast_unsigned()))
+        let namespace = cfg_select! {
+            target_os = "linux" => Some(std::os::unix::fs::MetadataExt::ino(&fs_err::metadata("/proc/self/ns/pid")?)),
+            _ => None,
+        };
+        Ok::<_, io::Error>(label(parent_id(), start, rustix::process::getpgrp().as_raw_pid().cast_unsigned(), namespace))
     };
     let home = TempDir::new()?;
     let _docker = daemon(home.path())?;

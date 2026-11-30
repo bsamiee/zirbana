@@ -3,7 +3,6 @@ use std::collections::BTreeMap;
 use std::os::unix::process::parent_id;
 use std::path::Path;
 
-use derive_more::FromStrError;
 use futures::stream::FuturesUnordered;
 use futures::{SinkExt as _, StreamExt as _};
 use jsonrpsee_types::{ErrorCode, ErrorObject, ErrorObjectOwned, Id};
@@ -17,8 +16,7 @@ use zirbana_document::{AttachMethod, FixtureParams, FixtureResult, ReleaseParams
 use zirbana_plan::EngineHome;
 
 use crate::labels::label;
-use crate::serve::{decoded, internal, refusal, requested, response};
-use crate::{Operation, SessionError, runtime};
+use crate::{Operation, SessionError, decoded, internal, refusal, requested, response, runtime};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -30,7 +28,12 @@ pub fn attach(home: &Path) -> Result<(), SessionError> {
     let runner = system.process(caller).and_then(Process::parent).ok_or_else(|| unlisted(caller, None))?;
     system.refresh_processes_specifics(ProcessesToUpdate::Some(&[runner]), false, ProcessRefreshKind::nothing());
     let start = system.process(runner).map(Process::start_time).filter(|start| *start > 0).ok_or_else(|| unlisted(runner, None))?;
-    let mine = label(runner.as_u32(), start, rustix::process::getpgrp().as_raw_pid().cast_unsigned());
+    let namespace = cfg_select! {
+        target_os = "linux" =>
+            Some(fs_err::metadata("/proc/self/ns/pid").map(|held| std::os::unix::fs::MetadataExt::ino(&held)).map_err(|source| SessionError::Io { operation: Operation::Namespace, source })?),
+        _ => None,
+    };
+    let mine = label(runner.as_u32(), start, rustix::process::getpgrp().as_raw_pid().cast_unsigned(), namespace);
     let relaying = |source| SessionError::Io { operation: Operation::Relay, source };
     let relayed = |sent: Result<(), LinesCodecError>| match sent {
         Ok(()) => Ok(()),
@@ -61,15 +64,11 @@ pub fn attach(home: &Path) -> Result<(), SessionError> {
             Box::pin(release_fixture(&docker, kept)).await.map_err(|error| internal(&error))
         };
         let answered = async |line: String| -> String {
-            let request = match requested(&line) {
-                Ok(request) => request,
-                Err(refused) => return response::<()>(Err(refused), Id::Null),
-            };
-            let (id, params) = (request.id().into_owned(), request.params.as_deref());
-            match request.method_name().parse::<AttachMethod>() {
-                Ok(AttachMethod::Fixture) => response(fixed(params).await, id),
-                Ok(AttachMethod::Release) => response(released(params).await, id),
-                Err(FromStrError { .. }) => response::<()>(Err(ErrorCode::MethodNotFound.into()), id),
+            let (id, parsed) = requested::<AttachMethod>(&line);
+            match parsed {
+                Ok((AttachMethod::Fixture, params)) => response(fixed(params.as_deref()).await, id),
+                Ok((AttachMethod::Release, params)) => response(released(params.as_deref()).await, id),
+                Err(refused) => response::<()>(Err(refused), id),
             }
         };
         let (mut answers, mut open) = (FuturesUnordered::new(), true);

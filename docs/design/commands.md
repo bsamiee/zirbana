@@ -179,7 +179,7 @@ Commands that succeed exit 0, as do `--help` and `--version`. A failed command e
 |  [01]   | 64     | `USAGE`       | Argument the parser refuses, a name the definition lacks or more than one thing holds, a filter           |
 |  [02]   | 65     | `DATAERR`     | Document refused, a failed build, an unread share or record, an undecoded credential                      |
 |  [03]   | 66     | `NOINPUT`     | No definition in this directory                                                                           |
-|  [04]   | 69     | `UNAVAILABLE` | Docker, a machine, a vendor, or the secret store not answering, or an endpoint not reached                |
+|  [04]   | 69     | `UNAVAILABLE` | Docker, a machine, a vendor, or the secret store not answering, an endpoint not reached, a runtime absent |
 |  [05]   | 70     | `SOFTWARE`    | Fault of the engine itself                                                                                |
 |  [06]   | 71     | `OSERR`       | This computer's facts unread                                                                              |
 |  [07]   | 73     | `CANTCREAT`   | Object another backend's mark holds under a wanted name                                                   |
