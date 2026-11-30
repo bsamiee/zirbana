@@ -23,7 +23,6 @@ use zirbana_docker::{DockerError, Label, endpoint, reached, removed};
 use zirbana_document::SYSTEM;
 use zirbana_plan::EngineHome;
 
-use crate::support::endpoint::guested;
 use crate::support::{built, home};
 
 #[derive(Debug, thiserror::Error)]
@@ -183,8 +182,7 @@ async fn listed(docker: &Docker, label: Option<&str>) -> Result<Vec<(String, Opt
 #[tokio::test]
 async fn fixture_gives_each_test_a_database_from_one_template_and_a_killed_run_leaves_nothing() -> Result<(), Untried> {
     const STRUCTURE: &str = "CREATE TABLE notes (id bigint PRIMARY KEY, body text NOT NULL, embedding vector(3));\n";
-    let (engine, socket) = (built("zirbana", &["--package", "zirbana-cli"], []).await?, guested().await?);
-    let (home, folder) = home(&socket).await?;
+    let (engine, (home, folder)) = (built("zirbana", &["--package", "zirbana-cli"], []).await?, home().await?);
     let docker = reached(&endpoint(SYSTEM, EngineHome::User(home.path())))?;
     let app = tempfile::tempdir()?;
     fs_err::tokio::create_dir_all(app.path().join("sql")).await?;
@@ -263,8 +261,7 @@ await lines.next();
         all(target_os = "linux", target_arch = "aarch64") => "linux-arm64",
         _ => "linux-x64",
     };
-    let (engine, socket) = (built("zirbana", &["--package", "zirbana-cli"], []).await?, guested().await?);
-    let (home, folder) = home(&socket).await?;
+    let (engine, (home, folder)) = (built("zirbana", &["--package", "zirbana-cli"], []).await?, home().await?);
     let docker = reached(&endpoint(SYSTEM, EngineHome::User(home.path())))?;
     let project = tempfile::tempdir()?;
     let package = Path::new(env!("CARGO_MANIFEST_DIR")).join("../packages/javascript/zirbana");
@@ -322,8 +319,7 @@ await lines.next();
 
 #[tokio::test]
 async fn shared_server_found_without_its_pooler_is_made_again_whole() -> Result<(), Untried> {
-    let (engine, socket) = (built("zirbana", &["--package", "zirbana-cli"], []).await?, guested().await?);
-    let (home, folder) = home(&socket).await?;
+    let (engine, (home, folder)) = (built("zirbana", &["--package", "zirbana-cli"], []).await?, home().await?);
     let docker = reached(&endpoint(SYSTEM, EngineHome::User(home.path())))?;
     let app = tempfile::tempdir()?;
     let request = json!({ "postgres": {} });

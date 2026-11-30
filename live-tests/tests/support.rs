@@ -3,7 +3,7 @@ use core::pin::pin;
 use core::time::Duration;
 use std::env;
 use std::io::{self, ErrorKind};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Output, Stdio};
 
 use bollard::errors::Error;
@@ -18,9 +18,9 @@ use tokio::net::{TcpStream, UnixListener, UnixStream};
 use tokio::process::Command;
 use tokio::task::JoinSet;
 use tokio::time;
-use zirbana_docker::{Docker, Project, endpoint, labels, local, reached};
+use zirbana_docker::{Docker, Project, labels, local, reached};
 use zirbana_document::{Daemon, Os, SYSTEM, Scope, decoded};
-use zirbana_plan::{EngineHome, Keep, Resources, resolved};
+use zirbana_plan::{EngineHome, Keep, Own, Resources, Subfolder, kept, resolved};
 use zirbana_supervisor::{Endpoint, Status, read_status};
 
 use self::endpoint::guested;
@@ -35,14 +35,20 @@ pub(crate) fn succeeded(output: Output) -> io::Result<Output> {
     }
 }
 
-pub(crate) async fn home(socket: &Path) -> io::Result<(TempDir, PathBuf)> {
-    let home = TempDir::new()?;
-    let folder = home.path().join(".zirbana");
-    let endpoint = endpoint(SYSTEM, EngineHome::User(home.path()));
-    if let Some(parent) = endpoint.parent().filter(|_| endpoint.starts_with(&folder)) {
-        fs_err::tokio::create_dir_all(parent).await?;
-        fs_err::tokio::symlink(socket, &endpoint).await?;
+#[expect(clippy::disallowed_methods, reason = "The engine's guest, its Lima folder, and its `limactl` live under the user's home, which no argument of a test carries")]
+pub(crate) async fn home() -> io::Result<(TempDir, PathBuf)> {
+    guested().await?;
+    let (held, home) = (env::home_dir().ok_or_else(|| io::Error::other("no home holds the engine's folder"))?, TempDir::new()?);
+    let guest: &[Own<'_>] = match SYSTEM {
+        Os::Macos => &[Own::In(Subfolder::Lima), Own::Limactl],
+        Os::Linux => &[],
+    };
+    for own in guest {
+        let link = kept(EngineHome::User(home.path()), *own);
+        fs_err::tokio::create_dir_all(link.parent().ok_or_else(|| io::Error::other(format!("`{}` names no folder", link.display())))?).await?;
+        fs_err::tokio::symlink(kept(EngineHome::User(&held), *own), &link).await?;
     }
+    let folder = home.path().join(".zirbana");
     Ok((home, folder))
 }
 

@@ -17,10 +17,10 @@ use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::process::{Child, Command};
 use tokio::time::{self, Instant};
-use zirbana_docker::{DockerError, Label, expiring_labels, reached};
+use zirbana_docker::{DockerError, Label, endpoint, expiring_labels, reached};
+use zirbana_document::SYSTEM;
 use zirbana_plan::{EngineHome, Own, kept};
 
-use crate::support::endpoint::guested;
 use crate::support::{built, home};
 
 #[derive(Debug, Deserialize)]
@@ -111,9 +111,8 @@ async fn session_removes_a_killed_callers_objects_and_then_exits() -> Result<(),
             }
         }
     }
-    let (engine, socket) = (built("zirbana", &["--package", "zirbana-cli"], []).await?, guested().await?);
-    let (home, folder) = home(&socket).await?;
-    let docker = reached(&socket)?;
+    let (engine, (home, folder)) = (built("zirbana", &["--package", "zirbana-cli"], []).await?, home().await?);
+    let docker = reached(&endpoint(SYSTEM, EngineHome::User(home.path())))?;
     cleared(&docker, NAME).await?;
     for other in OTHERS {
         cleared(&docker, other).await?;
@@ -172,9 +171,8 @@ async fn session_removes_a_killed_callers_objects_and_then_exits() -> Result<(),
 #[tokio::test]
 async fn tend_removes_what_a_killed_session_process_left() -> Result<(), Untried> {
     const NAME: &str = "zirbana-trial-session-tend";
-    let (engine, socket) = (built("zirbana", &["--package", "zirbana-cli"], []).await?, guested().await?);
-    let (home, folder) = home(&socket).await?;
-    let docker = reached(&socket)?;
+    let (engine, (home, folder)) = (built("zirbana", &["--package", "zirbana-cli"], []).await?, home().await?);
+    let docker = reached(&endpoint(SYSTEM, EngineHome::User(home.path())))?;
     cleared(&docker, NAME).await?;
     let mut foreign = Vec::new();
     for filter in expiring_labels() {
