@@ -5,25 +5,23 @@ use std::io;
 use std::os::unix::fs::PermissionsExt as _;
 use std::process::Stdio;
 
+use aws_sdk_s3::config::retry::RetryConfig;
+use aws_sdk_s3::config::{Credentials, Region, RequestChecksumCalculation, ResponseChecksumValidation};
+use aws_sdk_s3::primitives::ByteStream;
+use aws_smithy_http_client::tls::Provider;
+use aws_smithy_http_client::tls::rustls_provider::CryptoMode;
 use bollard::models::ContainerSummary;
 use bollard::query_parameters::{ListContainersOptions, ListVolumesOptions, RemoveContainerOptions, RemoveVolumeOptions};
-use http_body_util::BodyExt as _;
-use hyper::{Request, StatusCode};
-use hyper_util::client::legacy::Client;
-use hyper_util::rt::TokioExecutor;
 use redis::{ConnectionAddr, IntoConnectionInfo as _, RedisConnectionInfo, RedisError};
 use rustix::process::{Pid, Signal, kill_process};
-use rusty_s3::{Bucket, Credentials, S3Action as _, UrlStyle};
 use sqlx::Connection as _;
 use sqlx::postgres::PgConnection;
 use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::process::Command;
 use tokio::time::{self, Instant};
+use zirbana_docker::{RELEASE, endpoint, reached};
 use zirbana_document::Os;
-use zirbana_drivers::docker::reached;
 use zirbana_plan::{EngineHome, Own, Subfolder, kept};
-use zirbana_planner::docker::access::RELEASE;
-use zirbana_planner::docker::endpoint;
 
 use crate::support::built;
 use crate::support::endpoint::guested;
@@ -130,15 +128,22 @@ async fn up_starts_each_part_an_exec_beside_it_reaches_and_its_end_removes_them(
             let mut pooled = PgConnection::connect(&value("ZIRBANA_DB_POOL_URL")?).await?;
             let pooled = sqlx::query_as::<_, (String,)>("select current_user::text").fetch_one(&mut pooled).await?;
             let (cache, sessions) = (cached("CACHE").await?, cached("SESSIONS").await?);
-            let bucket = Bucket::new(value("ZIRBANA_FILES_ENDPOINT")?.parse()?, UrlStyle::Path, value("ZIRBANA_FILES_BUCKET")?, value("ZIRBANA_FILES_REGION")?)?;
-            let key = Credentials::new(value("ZIRBANA_FILES_ACCESS_KEY_ID")?, value("ZIRBANA_FILES_SECRET_ACCESS_KEY")?);
-            let client = Client::builder(TokioExecutor::new()).build_http::<String>();
-            let put = client.request(Request::put(bucket.put_object(Some(&key), "a.txt").sign(Duration::from_secs(60)).as_str()).body("kept".to_owned())?).await?.status();
-            let got = client.request(Request::get(bucket.get_object(Some(&key), "a.txt").sign(Duration::from_secs(60)).as_str()).body(String::new())?).await?;
-            let got = (got.status(), String::from_utf8_lossy(&got.into_body().collect().await?.to_bytes()).into_owned());
-            Ok::<_, Box<dyn Error>>((database, pooled, cache, sessions, put, got))
+            let config = aws_sdk_s3::Config::builder()
+                .http_client(aws_smithy_http_client::Builder::new().tls_provider(Provider::Rustls(CryptoMode::AwsLc)).build_https())
+                .endpoint_url(value("ZIRBANA_FILES_ENDPOINT")?)
+                .region(Region::new(value("ZIRBANA_FILES_REGION")?))
+                .credentials_provider(Credentials::new(value("ZIRBANA_FILES_ACCESS_KEY_ID")?, value("ZIRBANA_FILES_SECRET_ACCESS_KEY")?, None, None, env!("CARGO_PKG_NAME")))
+                .force_path_style(true)
+                .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
+                .response_checksum_validation(ResponseChecksumValidation::WhenRequired)
+                .retry_config(RetryConfig::disabled())
+                .build();
+            let (client, bucket) = (aws_sdk_s3::Client::from_conf(config), value("ZIRBANA_FILES_BUCKET")?);
+            client.put_object().bucket(&bucket).key("a.txt").body(ByteStream::from_static(b"kept")).send().await?;
+            let got = client.get_object().bucket(&bucket).key("a.txt").send().await?.body.collect().await?.into_bytes();
+            Ok::<_, Box<dyn Error>>((database, pooled, cache, sessions, String::from_utf8_lossy(&got).into_owned()))
         });
-        let (database, pooled, cache, sessions, put, got) = logins.await??;
+        let (database, pooled, cache, sessions, got) = logins.await??;
         let beside = containers().await?;
         let pid = up.id().and_then(|pid| Pid::from_raw(pid.cast_signed())).ok_or_else(|| io::Error::other("up has no process id"))?;
         kill_process(pid, Signal::INT)?;
@@ -149,7 +154,7 @@ async fn up_starts_each_part_an_exec_beside_it_reaches_and_its_end_removes_them(
         let kept = volumes().await?;
         let session = home.path().join(format!(".zirbana/session/{}.sock", env!("CARGO_PKG_VERSION")));
         awaited(120, async || fs_err::tokio::try_exists(&session).await, |present| !present).await?;
-        Ok::<_, Box<dyn Error>>((printed, held, labels, (exec.status.code(), database, pooled, cache, sessions, put, got), beside, (ended.code(), left.len(), removed, kept)))
+        Ok::<_, Box<dyn Error>>((printed, held, labels, (exec.status.code(), database, pooled, cache, sessions, got), beside, (ended.code(), left.len(), removed, kept)))
     }
     .await;
     let swept = cleared().await;
@@ -162,11 +167,11 @@ async fn up_starts_each_part_an_exec_beside_it_reaches_and_its_end_removes_them(
     assert!(labels.iter().all(|label| label.as_deref() == Some(&*format!("{BACKEND}.local"))), "each part holds `<backend>.local`: {labels:?}");
     let named = ["postgres", "seaweedfs", "valkey-cache", "valkey-key-value"].map(|part| printed.iter().any(|line| line.starts_with(&format!("part {part}: 127.0.0.1:"))));
     assert_eq!((named, printed.last().map(String::as_str)), ([true; 4], Some("file ./portfolio/zirbana/resources.ts")), "each part and the app's file: {printed:?}");
-    let (status, database, pooled, cache, sessions, put, got) = reached;
+    let (status, database, pooled, cache, sessions, got) = reached;
     let role = "portfolio_db".to_owned();
     assert_eq!(
-        (status, database, pooled, cache.as_str(), sessions.as_str(), put, got),
-        (Some(0), (role.clone(), role.clone(), 2 * 4 + 2), (role,), "yes", "yes", StatusCode::OK, (StatusCode::OK, "kept".to_owned())),
+        (status, database, pooled, cache.as_str(), sessions.as_str(), got.as_str()),
+        (Some(0), (role.clone(), role.clone(), 2 * 4 + 2), (role,), "yes", "yes", "kept"),
         "the app's values reach each share from this computer, its database directly and through PgBouncer, and its role's limit of one copy of each of its two processes"
     );
     let ids = |listed: &BTreeMap<String, ContainerSummary>| listed.values().map(|summary| summary.id.clone()).collect::<Vec<_>>();

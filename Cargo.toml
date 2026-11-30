@@ -2,8 +2,8 @@
 
 [workspace]
 resolver = "3"
-members = ["crates/background-work/worker", "crates/catalog", "crates/cli", "crates/drivers", "crates/executor", "crates/hosts/ssh", "crates/integrations/vendors", "crates/interface/codegen", "crates/interface/document", "crates/planner", "crates/reconciliation/plan", "crates/reconciliation/shares", "crates/reconciliation/state", "crates/types", "live-tests", "tests", "tests/background-work/worker", "xtask"]
-default-members = ["crates/background-work/worker", "crates/catalog", "crates/cli", "crates/drivers", "crates/executor", "crates/hosts/ssh", "crates/integrations/vendors", "crates/interface/codegen", "crates/interface/document", "crates/planner", "crates/reconciliation/plan", "crates/reconciliation/shares", "crates/reconciliation/state", "crates/types", "tests", "tests/background-work/worker", "xtask"]
+members = ["crates/background-work/worker", "crates/cli", "crates/containers/docker", "crates/containers/image", "crates/drivers", "crates/executor", "crates/hosts/ssh", "crates/integrations/vendors", "crates/interface/codegen", "crates/interface/document", "crates/planner", "crates/reconciliation/plan", "crates/reconciliation/shares", "crates/reconciliation/state", "live-tests", "tests", "tests/background-work/worker", "xtask"]
+default-members = ["crates/background-work/worker", "crates/cli", "crates/containers/docker", "crates/containers/image", "crates/drivers", "crates/executor", "crates/hosts/ssh", "crates/integrations/vendors", "crates/interface/codegen", "crates/interface/document", "crates/planner", "crates/reconciliation/plan", "crates/reconciliation/shares", "crates/reconciliation/state", "tests", "tests/background-work/worker", "xtask"]
 
 [workspace.package]
 version = "0.0.0"
@@ -16,11 +16,12 @@ edition = "2024"
 [workspace.dependencies]
 # --- [MEMBERS]
 
-zirbana-catalog = { path = "crates/catalog" }
 zirbana-cli = { path = "crates/cli", artifact = "bin" }
 zirbana-codegen = { path = "crates/interface/codegen" }
+zirbana-docker = { path = "crates/containers/docker" }
 zirbana-document = { path = "crates/interface/document" }
 zirbana-drivers = { path = "crates/drivers" }
+zirbana-image = { path = "crates/containers/image" }
 zirbana-executor = { path = "crates/executor" }
 zirbana-plan = { path = "crates/reconciliation/plan" }
 zirbana-planner = { path = "crates/planner" }
@@ -28,7 +29,6 @@ zirbana-shares = { path = "crates/reconciliation/shares" }
 zirbana-ssh = { path = "crates/hosts/ssh" }
 zirbana-vendors = { path = "crates/integrations/vendors" }
 zirbana-state = { path = "crates/reconciliation/state" }
-zirbana-types = { path = "crates/types" }
 zirbana-worker = { path = "crates/background-work/worker" }
 
 # --- [ERRORS]
@@ -103,7 +103,7 @@ syn = { version = "3.0.10", default-features = false, features = ["full", "parsi
 
 bollard = { version = "=0.21.1", default-features = false }  # Docker Engine API through a custom transport, which needs no feature, and `buildkit_providerless` off so `bollard-stubs` reaches no crate doing I/O
 bollard-stubs = { version = "=1.53.1-rc.29.3.1", default-features = false }  # Docker's request and inspect models, at the release `bollard` pins, which the planner fills and reads with no client
-http-auth = { version = "0.1.10", default-features = false, features = ["basic-scheme"] }  # Challenges of a registry's `WWW-Authenticate` parsed into their scheme, realm, service, and scope, and a host's credential written as Basic
+http-auth = { version = "0.1.10", default-features = false }  # Challenges of a registry's `WWW-Authenticate` parsed into their scheme, realm, service, and scope
 oci-spec = { version = "0.10.0", default-features = false, features = ["distribution", "image"] }  # An image reference parsed into registry, repository, and tag or digest, and a pushed manifest decoded, as the OCI specifications state them
 regex-syntax = { version = "0.8.12", default-features = false }  # Docker's `name` filters, a Go regular expression, built from an object's literal prefix
 
@@ -130,18 +130,23 @@ sqlx = { version = "0.9.1", default-features = false, features = ["derive", "pos
 
 # --- [HTTP]
 
-base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }  # `Content-MD5` of an IAM or option call's body as S3 reads it and a registry entry's `auth` decoded, at `bollard`'s release, where `rusty-s3`'s own takes a second `base64`
+base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }  # A registry entry's `auth` decoded, at `bollard`'s release
 http = { version = "1.5.0", default-features = false, features = ["std"] }  # Requests, answers, status codes, and headers of every HTTP call a driver sends and the planner judges, and the request target an HTTP probe's path must be
 http-body-util = { version = "0.1.5", default-features = false }  # Frames of a response body read one at a time, so a fetch bounds the wait for each
 hyper = { version = "1.13.0", default-features = false, features = ["client", "http1"] }  # HTTP/1 over one stream per request, the Docker transport's own connection
 hyper-rustls = { version = "0.27.10", default-features = false, features = ["aws-lc-rs", "http1", "native-tokio"] }  # HTTPS of each fetch over rustls with aws-lc-rs and this computer's roots, TLS 1.3 alone
 hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }  # A tokio stream read and written as hyper's I/O
-instant-xml = { version = "0.7.9", default-features = false }  # The error `rusty-s3`'s reader of a listing returns, which the store's refusal holds as its source
-md-5 = { version = "0.11.0", default-features = false }  # MD5 of that body, which SeaweedFS checks after the signature that names it, and of a worker's job key
-rusty-s3 = { version = "0.12.0", default-features = false, features = ["aws-lc-rs"] }  # SigV4 presigning of each bucket call a `hyper` client sends, its signed headers the request carries, and its own reader of a listing's XML, with no client of its own
-reqwest = { version = "0.13.5", default-features = false }  # HTTP calls of a share procedure to a part's loopback port, as SeaweedFS's S3 and IAM calls
-url = { version = "2.5.9", default-features = false, features = ["std"] }  # The endpoint `rusty-s3` signs each call over
+md-5 = { version = "0.11.0", default-features = false }  # MD5 of a worker's job key
+reqwest = { version = "0.13.5", default-features = false }  # HTTPS calls of each pinned download, registry read, and vendor API call
+url = { version = "2.5.9", default-features = false, features = ["std"] }  # URLs of each request and remote, and the form pairs SeaweedFS's key creation takes past IAM's own
 uuid = { version = "1.29.3", default-features = false }  # The text of a worker's job key, an MD5 written as PostgreSQL writes `md5(..)::uuid`
+
+# --- [AWS]
+
+aws-sdk-iam = { version = "1.140.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }  # SeaweedFS's IAM: its users, access keys, and user policies at a part's loopback port
+aws-sdk-s3 = { version = "1.163.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }  # Buckets of every S3 API store, checksums sent only where an operation requires one
+aws-smithy-http-client = { version = "1.5.3", default-features = false }  # The HTTPS client each AWS SDK client is built on, over rustls with aws-lc-rs and with no proxy, where the SDK's default reads `HTTP_PROXY`
+aws-types = { version = "1.7.0", default-features = false }  # One shared configuration of region, endpoint, credentials, and checksum policy, from which each AWS client is built
 
 # --- [ARCHIVES]
 

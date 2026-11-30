@@ -6,12 +6,9 @@ use std::{env, thread};
 
 use tempfile::TempDir;
 use tokio::runtime::Builder;
+use zirbana_docker::{RELEASE, accessed, endpoint, reached};
 use zirbana_document::Os;
-use zirbana_drivers::docker::access::accessed;
-use zirbana_drivers::docker::reached;
 use zirbana_plan::EngineHome;
-use zirbana_planner::docker::access::RELEASE;
-use zirbana_planner::docker::endpoint;
 
 use crate::support::{musl, succeeded};
 

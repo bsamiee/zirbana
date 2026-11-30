@@ -1,23 +1,21 @@
 use core::num::NonZero;
 use std::env;
 
-use nonempty_collections::NEVec;
+use nonempty_collections::{IntoNonEmptyIterator as _, NEVec, NonEmptyIterator as _};
 use sysinfo::{MemoryRefreshKind, RefreshKind, System};
+use zirbana_docker::{Docker, DockerError, Guest, changed, endpoint, file, prepared};
 use zirbana_document::{Document, Os, SYSTEM, Scope};
-use zirbana_drivers::docker::{Docker, changed, guest};
 use zirbana_drivers::supervisor::{self, On};
 use zirbana_drivers::{DriverError, locked};
 use zirbana_executor::{Drivers, carried};
+use zirbana_image::{Image, acquired};
 use zirbana_plan::{EngineHome, Own, kept};
-use zirbana_planner::docker::guest::{Guest, file};
-use zirbana_planner::docker::{self, endpoint};
 use zirbana_planner::plan::Local;
 use zirbana_planner::supervisor::Change;
 
-use super::emit::emitted;
 use super::plan::{Mode, Target, local};
 use crate::error::{EngineError, Fact, Printed};
-use crate::host::{Host, printed, processors, runtime};
+use crate::host::{Host, printed, processors, ran};
 use crate::local::{agent, needed};
 
 // --- [SERVICES] ------------------------------------------------------------------------
@@ -37,8 +35,8 @@ impl Drivers for Here<'_> {
         let unread = |source| EngineError::System { fact: Fact::Memory, source };
         let memory = System::new_with_specifics(RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram())).map_err(|source| unread(Some(source)))?.total_memory();
         let (processors, memory) = (processors()?, NonZero::new(memory).ok_or_else(|| unread(None))?);
-        let script = guest::prepared(home).await?;
-        Ok(guest::carried(guest, &file(&self.sizes, processors, memory, &script), home, &self.host.path).await?)
+        let script = prepared(home).await?;
+        Ok(zirbana_docker::carried(guest, &file(&self.sizes, processors, memory, &script), home, &self.host.path).await?)
     }
 
     async fn copied(&self, version: &str, scope: Scope) -> Result<(), EngineError> {
@@ -48,7 +46,13 @@ impl Drivers for Here<'_> {
 
     async fn supervised(&self, change: &Change) -> Result<(), DriverError> { supervisor::changed(On::Here(SYSTEM), &self.host.home.home, change).await }
 
-    async fn contained(docker: &Docker, change: docker::Change) -> Result<(), NEVec<DriverError>> { Box::pin(changed(docker, change)).await }
+    async fn acquired(docker: &Docker, image: Image) -> Result<(), NEVec<DriverError>> {
+        acquired(docker, &image).await.map_err(|failures| failures.into_nonempty_iter().map(DriverError::from).collect())
+    }
+
+    async fn contained(docker: &Docker, change: zirbana_docker::Change) -> Result<(), NEVec<DriverError>> {
+        Box::pin(changed(docker, change)).await.map_err(|failures| failures.into_nonempty_iter().map(DriverError::from).collect())
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -65,20 +69,22 @@ pub(crate) async fn carried_guest(document: &Document, host: &Host, guest: Optio
     zirbana_executor::guested(&Here { host, sizes: document.local.docker }, removal.iter().flatten().next(), changing).await
 }
 
-pub(crate) fn run(environment: &Target, parallel: Option<NonZero<usize>>, host: &Host) -> Result<(), EngineError> {
-    let (written, document) = emitted(&host.home.home)?;
-    match environment {
-        Target::Local => Ok(()),
-        Target::Named(name) if document.environment(name).is_some() => Err(EngineError::Unplaced { environment: name.clone() }),
-        Target::Named(name) => Err(EngineError::Absent { environment: name.clone(), held: document.environments.iter().map(|held| held.id.name().clone()).collect() }),
-    }?;
+pub(crate) fn run(invoked: &'static str, environment: &Target, parallel: Option<NonZero<usize>>, host: &Host) -> Result<(), EngineError> {
     let bound = parallel.map_or_else(processors, Ok)?;
-    runtime()?.block_on(async {
-        let (Local { guest: _, restarted: _, install, containers, daemons }, reached) = local(&written, &document, host, bound, Mode::Apply).await?;
-        let containers = containers.ok_or_else(|| DriverError::Stopped { socket: endpoint(SYSTEM, EngineHome::User(&host.home.home)) })?;
-        let rest = Local { guest: None, restarted: Vec::new(), install: Vec::new(), containers, daemons };
-        printed(Printed::Plan, rest.to_string().as_bytes())?;
-        let Local { guest: _, restarted: _, install: _, containers: stepped, daemons: changing } = rest;
-        carried(&Here { host, sizes: document.local.docker }, bound, install, reached.as_ref().map(|docker| (docker, stepped)), &changing).await
+    ran(invoked, host, async |run, written, document| {
+        match environment {
+            Target::Local => Ok(()),
+            Target::Named(name) if document.environment(name).is_some() => Err(EngineError::Unplaced { environment: name.clone() }),
+            Target::Named(name) => Err(EngineError::Absent { environment: name.clone(), held: document.environments.iter().map(|held| held.id.name().clone()).collect() }),
+        }?;
+        run.bounded(async || {
+            let (Local { guest: _, restarted: _, install, acquisitions, containers, daemons }, reached) = local(&written, &document, host, bound, Mode::Apply).await?;
+            let containers = containers.ok_or_else(|| DockerError::Stopped { socket: endpoint(SYSTEM, EngineHome::User(&host.home.home)) })?;
+            let rest = Local { guest: None, restarted: Vec::new(), install: Vec::new(), acquisitions, containers, daemons };
+            printed(Printed::Plan, rest.to_string().as_bytes())?;
+            let Local { guest: _, restarted: _, install: _, acquisitions: acquiring, containers: stepped, daemons: changing } = rest;
+            carried(&Here { host, sizes: document.local.docker }, bound, install, reached.as_ref().map(|docker| (docker, acquiring, stepped)), &changing).await
+        })
+        .await
     })
 }

@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use bollard_stubs::models::{ContainerCreateBody, HealthConfig, HostConfig};
 use nonempty_collections::{IntoNonEmptyIterator as _, NEVec, NonEmptyIterator as _, nev};
 use rstest::rstest;
+use zirbana_docker::{Gate, Label, helper};
 use zirbana_document::Os;
-use zirbana_planner::docker::{Gate, Label, helper};
 
 use crate::docker::{Failure, PIN, logs, search};
 

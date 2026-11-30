@@ -17,12 +17,10 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::runtime::{Builder, Runtime};
 use tokio::time::Instant;
+use zirbana_docker::{Docker, Guest, carried, file, guest, observe_guest, prepared, reached};
 use zirbana_document::{Name, Os, Size};
-use zirbana_drivers::docker::guest::{carried, observed, prepared};
-use zirbana_drivers::docker::{Docker, reached};
 use zirbana_drivers::{DriverError, locked};
 use zirbana_plan::{EngineHome, Own, kept};
-use zirbana_planner::docker::guest::{Guest, file, guest};
 use zirbana_planner::supervisor::{Status, files, prefixed, shown};
 
 use crate::support::{awaited, daemon};
@@ -162,7 +160,7 @@ fn two_engine_starts_at_once_take_the_engine_s_lock_in_turn_and_leave_one_guest_
     let start = async || {
         let lock = locked(kept(EngineHome::User(home.0.path()), Own::GuestLock), fs_err::File::lock).await?;
         let entered = Instant::now();
-        let needed = guest(&sizes, home.0.path(), observed(home.0.path(), path).await?.as_deref(), true)?;
+        let needed = guest(&sizes, home.0.path(), observe_guest(home.0.path(), path).await?.as_deref(), true)?;
         if let Some(changing) = &needed {
             carried(changing, &written, home.0.path(), path).await?;
         }
@@ -175,7 +173,7 @@ fn two_engine_starts_at_once_take_the_engine_s_lock_in_turn_and_leave_one_guest_
     starts.sort_by_key(|outcome| outcome.0);
     let [(_, first, held), (waited, second, _)] = starts;
     logged(began, &format!("the first start held the lock until {:.1} s, the second entered at {:.1} s", (held - began).as_secs_f64(), (waited - began).as_secs_f64()))?;
-    let after = runtime.block_on(observed(home.0.path(), path)).map_err(io::Error::other)?;
+    let after = runtime.block_on(observe_guest(home.0.path(), path)).map_err(io::Error::other)?;
     let pid_file = fs_err::canonicalize(home.folder())?.join(format!("lima/{}/ha.pid", zirbana_plan::GUEST));
     let agents = Command::new("pgrep").arg("-f").arg(format!("hostagent --pidfile {}", pid_file.display())).output()?;
     let running = Guest::Made { running: true, edits: None };

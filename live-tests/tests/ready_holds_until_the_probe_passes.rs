@@ -11,13 +11,10 @@ use jiff::Timestamp;
 use nonempty_collections::{IntoNonEmptyIterator as _, NEVec, NonEmptyIterator as _};
 use rstest::rstest;
 use tokio::time;
+use zirbana_docker::{At, Change, Docker, DockerError, Label, Project, Unready, Wanted, changed, helper, network, observe_daemon, project, reached, wanted};
 use zirbana_document::{DocumentError, Name, Os, decoded};
-use zirbana_drivers::docker::{Docker, changed, daemon, reached};
-use zirbana_drivers::{At, DriverError, Unready};
+use zirbana_image::{AuthConfig, Authenticated, ImageError, images, selector};
 use zirbana_plan::resolved;
-use zirbana_planner::PlannerError;
-use zirbana_planner::docker::{Change, Label, Project, Pull, Wanted, helper, images, network, project, wanted};
-use zirbana_types::AuthConfig;
 
 use crate::support::endpoint::guested;
 
@@ -44,15 +41,15 @@ enum Ungated {
     #[error(transparent)]
     Document(#[from] DocumentError),
     #[error(transparent)]
-    Plan(#[from] PlannerError),
+    Docker(#[from] DockerError),
     #[error(transparent)]
-    Driver(#[from] DriverError),
+    Image(#[from] ImageError),
     #[error(transparent)]
-    Docker(#[from] bollard::errors::Error),
+    Api(#[from] bollard::errors::Error),
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error("the gate failed more than once: {0:?}")]
-    Several(NEVec<DriverError>),
+    Several(NEVec<DockerError>),
     #[error("`images` gave no image of `{0}`")]
     Imageless(oci_spec::distribution::Reference),
 }
@@ -66,13 +63,13 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<
     let [container] = <[_; 1]>::try_from(resources.containers).map_err(|containers| io::Error::other(format!("{} containers where one is declared", containers.len())))?;
     let project = project(&document.backend, &Name::try_new("local").map_err(io::Error::other)?);
     let pinned = container.image.digest().ok_or_else(|| io::Error::other("the declared image names no digest"))?;
-    let unread = Pull::Anonymous { digest: pinned.parse().map_err(io::Error::other)? };
+    let unread = Authenticated::Anonymous { digest: pinned.parse().map_err(io::Error::other)? };
     let answered = images([(&container.image, &unread)], Ok(&AuthConfig::default()))?;
     let declared = wanted(
         &project,
         &container,
-        daemon(docker).await?.gateway,
-        answered.get(&container.image).ok_or_else(|| Ungated::Imageless(container.image.clone()))?,
+        observe_daemon(docker).await?.gateway,
+        &selector(answered.get(&container.image).ok_or_else(|| Ungated::Imageless(container.image.clone()))?),
         Timestamp::now(),
         &[],
         &BTreeMap::new(),
@@ -148,10 +145,10 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<
         Err(failures) if failures.len() > NonZero::<usize>::MIN => return Err(Ungated::Several(failures)),
         Err(failures) => failures.into_nonempty_iter().next().0,
     };
-    if let DriverError::Exited { at: At::Container(_), command: _, status, said: _ } = failure {
+    if let DockerError::Exited { at: At::Container(_), command: _, status, said: _ } = failure {
         return Ok((Gate::Failed(status), left));
     }
-    let DriverError::Unready { name: _, reason } = failure else { return Err(failure.into()) };
+    let DockerError::Unready { name: _, reason } = failure else { return Err(failure.into()) };
     Ok((Gate::Unready(reason), left))
 }
 

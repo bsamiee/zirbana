@@ -10,33 +10,26 @@ test    = false # Every test reads the crate from `tests` as a consumer does, so
 doctest = false # No doc comment holds an example to run
 
 [dependencies]
-bollard-stubs.workspace = true
 bytesize.workspace = true
 derive_more.workspace = true
 hex.workspace = true
-hex-literal.workspace = true
 hmac-sha256.workspace = true
-http.workspace = true
-http-auth.workspace = true
 itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["serde", "std"] }
 nonempty-collections = { workspace = true, features = ["serde"] }
-oci-spec.workspace = true
 quick-xml.workspace = true
-secrecy.workspace = true
 semver.workspace = true
 serde.workspace = true
-serde_jcs.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
 shlex.workspace = true
 strum.workspace = true
 thiserror.workspace = true
-url.workspace = true
+zirbana-docker.workspace = true
 zirbana-document.workspace = true
+zirbana-image.workspace = true
 zirbana-plan.workspace = true
 zirbana-shares.workspace = true
-zirbana-types.workspace = true
 
 [lints]
 workspace = true

@@ -1,39 +1,47 @@
 use core::error::Error;
 use core::num::NonZero;
 use core::time::Duration;
-use core::{assert_matches, slice};
+use core::{assert_matches, iter};
 use std::collections::BTreeSet;
 use std::io;
 use std::path::Path;
 use std::process::Stdio;
 
+use aws_sdk_iam::types::StatusType;
+use aws_sdk_s3::config::http::HttpResponse;
+use aws_sdk_s3::config::retry::RetryConfig;
+use aws_sdk_s3::config::{Credentials, Region, RequestChecksumCalculation, ResponseChecksumValidation, SharedCredentialsProvider};
+use aws_sdk_s3::error::SdkError;
+use aws_sdk_s3::operation::get_object::GetObjectOutput;
+use aws_sdk_s3::primitives::{ByteStream, ByteStreamError};
+use aws_smithy_http_client::tls::Provider;
+use aws_smithy_http_client::tls::rustls_provider::CryptoMode;
+use aws_types::SdkConfig;
 use bollard::query_parameters::{RemoveContainerOptions, RemoveVolumeOptions};
-use http_body_util::BodyExt as _;
 use hyper::{Request, StatusCode};
 use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
 use nonempty_collections::NEVec;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use redis::aio::MultiplexedConnection;
 use redis::{ConnectionAddr, ErrorKind, IntoConnectionInfo as _, RedisConnectionInfo, RedisError};
-use rusty_s3::{Bucket, Credentials, Method, S3Action as _, UrlStyle, signing};
 use secrecy::ExposeSecret as _;
 use tokio::process::Command;
 use tokio::time::{self, Instant};
+use zirbana_docker::{Docker, DockerError, Formed, ProjectObservation, changed, fronts, network, observe_daemon, observe_project, parts, project, published, reached};
 use zirbana_document::seaweedfs::REGION;
-use zirbana_document::{Category, Generated, Member, Name, Owner, Refusal, ServiceMode, form};
+use zirbana_document::{Category, Generated, Member, Name, Owner, Refusal, Routing, ServiceMode, form, interface};
 use zirbana_drivers::DriverError;
-use zirbana_drivers::docker::{Docker, changed, daemon, observed, reached};
 use zirbana_drivers::share::{carried, planned};
 use zirbana_executor::applied;
-use zirbana_planner::PlannerError;
-use zirbana_planner::docker::{Formed, Observed, network, parts, project, published};
-use zirbana_shares::seaweedfs::{Action, Status};
+use zirbana_image::{ImageError, acquired, acquisitions, image, selector};
+use zirbana_plan::Front;
+use zirbana_shares::seaweedfs::Action;
+use zirbana_shares::traefik::fronted;
 use zirbana_shares::valkey::{Access, Acl};
 use zirbana_shares::{Call, Procedure, SharesError, Steps, Wanted};
-use zirbana_state::{CredentialKind, CredentialRequest, Instance, ShareCredentials, StateError, drawn, ported, shared, updated};
+use zirbana_state::{CredentialKind, CredentialRequest, Instance, ShareCredentials, StateError, assign_ports, draw_credentials, draw_secrets, update};
 
 use crate::endpoint::guested;
 
@@ -44,10 +52,12 @@ mod endpoint;
 enum Unstarted {
     #[error("drivers failed: {0:?}")]
     Drivers(NEVec<DriverError>),
-    #[error("planning failed: {0:?}")]
-    Plans(NEVec<PlannerError>),
+    #[error("Docker failed: {0:?}")]
+    Dockers(NEVec<DockerError>),
     #[error(transparent)]
-    Plan(#[from] PlannerError),
+    Docker(#[from] DockerError),
+    #[error(transparent)]
+    Image(#[from] ImageError),
     #[error(transparent)]
     Store(#[from] StateError),
     #[error(transparent)]
@@ -59,13 +69,19 @@ enum Unstarted {
     #[error(transparent)]
     Valkey(#[from] RedisError),
     #[error(transparent)]
-    Docker(#[from] bollard::errors::Error),
+    Api(#[from] bollard::errors::Error),
     #[error(transparent)]
     Http(#[from] hyper::http::Error),
     #[error(transparent)]
     Sent(#[from] hyper_util::client::legacy::Error),
     #[error(transparent)]
     Body(#[from] hyper::Error),
+    #[error(transparent)]
+    S3(#[from] Box<aws_sdk_s3::Error>),
+    #[error(transparent)]
+    Iam(#[from] Box<aws_sdk_iam::Error>),
+    #[error(transparent)]
+    Stream(#[from] ByteStreamError),
     #[error(transparent)]
     Io(#[from] io::Error),
 }
@@ -74,8 +90,8 @@ impl From<NEVec<DriverError>> for Unstarted {
     fn from(value: NEVec<DriverError>) -> Self { Self::Drivers(value) }
 }
 
-impl From<NEVec<PlannerError>> for Unstarted {
-    fn from(value: NEVec<PlannerError>) -> Self { Self::Plans(value) }
+impl From<NEVec<DockerError>> for Unstarted {
+    fn from(value: NEVec<DockerError>) -> Self { Self::Dockers(value) }
 }
 
 async fn cleared(docker: &Docker, backend: &Name, volumes_too: bool) -> Result<(), Unstarted> {
@@ -86,7 +102,7 @@ async fn cleared(docker: &Docker, backend: &Name, volumes_too: bool) -> Result<(
         }
     }
     let project = project(backend, &Name::try_new("local")?);
-    let Observed { containers: held, networks, listed, volumes } = observed(docker, &project, NonZero::<usize>::MIN).await?;
+    let ProjectObservation { containers: held, networks, listed, volumes } = observe_project(docker, &project, NonZero::<usize>::MIN).await?;
     let forced = || Some(RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() });
     let named = held.iter().filter_map(|container| container.name.clone()).chain(listed.into_iter().flat_map(|listed| listed.names.into_iter().flatten()));
     for name in named {
@@ -118,30 +134,45 @@ impl Case<'_> {
         const BOUND: NonZero<usize> = NonZero::new(2).unwrap();
         let Self { docker, folder, backend, instance, category, member } = self;
         let project = project(backend, &Name::try_new("local")?);
-        let seen = observed(docker, &project, BOUND).await?;
+        let seen = observe_project(docker, &project, BOUND).await?;
         let (names, publishing) = (seen.volumes.iter().map(|volume| volume.name.clone()).collect::<BTreeSet<_>>(), published(&seen.containers));
-        let stated = form(*category, *member).ok_or_else(|| io::Error::other("the catalog gives this member no machine form"))?;
-        let (owned, volume, member) = (instance.clone(), format!("zirbana.{backend}.local.{instance}"), *member);
-        let asked = asks.iter().map(|(spelling, holds)| ((*spelling).to_owned(), *holds)).collect::<Vec<_>>();
-        let (record, ()) = updated(folder, backend, move |record| {
-            let drawn =
-                drawn(record, &[CredentialRequest { instance: owned.clone(), volume: Some(volume.as_str()), secrets: stated.secrets() }], &names, UnwrapErr(SysRng)).map_err(StateError::Lost)?;
-            let secrets = drawn.instances.get(&owned).map(|drew| &drew.secrets).ok_or_else(|| io::Error::other("the store drew no record of the instance"))?;
-            let units = stated.services(&owned, ServiceMode::Deployed, secrets).map_err(|missing| io::Error::other(format!("the store drew no secret the member reads: {missing:?}")))?;
-            let ports = units.iter().map(|unit| (&owned, unit.port)).collect::<Vec<_>>();
+        let (proxy, fronting) = interface(Category::ReverseProxy).instance;
+        let proxied = matches!(interface(*category).routing, Routing::Proxied).then(|| (zirbana_document::instance(proxy), proxy, fronting));
+        let wanting = iter::chain([(instance.clone(), *category, *member)], proxied).collect::<Vec<_>>();
+        let forms = wanting.iter().map(|(name, kind, held)| Ok((name.clone(), form(*kind, *held).ok_or_else(|| io::Error::other(format!("the catalog gives {held} no machine form")))?)));
+        let forms = forms.collect::<Result<Vec<_>, io::Error>>()?;
+        let volumes = forms.iter().map(|(name, _)| format!("zirbana.{backend}.local.{name}")).collect::<Vec<_>>();
+        let (owned, drawing, asked) = (instance.clone(), forms.clone(), asks.iter().map(|(spelling, holds)| ((*spelling).to_owned(), *holds)).collect::<Vec<_>>());
+        let (record, ()) = update(folder, backend, move |record| {
+            let requests =
+                iter::zip(&drawing, &volumes).map(|((name, stated), volume)| CredentialRequest { instance: name.clone(), volume: stated.volume().map(|_| volume.as_str()), secrets: stated.secrets() });
+            let drawn = draw_secrets(record, &requests.collect::<Vec<_>>(), &names, UnwrapErr(SysRng)).map_err(StateError::Lost)?;
+            let units = drawing.iter().map(|(name, stated)| {
+                let secrets = drawn.instances.get(name).map(|drew| &drew.secrets).ok_or_else(|| io::Error::other(format!("the store drew no record of {name}")))?;
+                let services = stated.services(name, ServiceMode::Deployed, secrets).map_err(|missing| io::Error::other(format!("the store drew no secret {name} reads: {missing:?}")))?;
+                Ok::<_, io::Error>(services.into_iter().map(|unit| (name, unit.port)).collect::<Vec<_>>())
+            });
+            let ports = units.collect::<Result<Vec<_>, _>>()?.into_iter().flatten().collect::<Vec<_>>();
             let asking = asked.iter().map(|(spelling, holds)| (spelling.as_str(), *holds));
-            Ok((shared(&ported(&drawn, ports, &publishing, &BTreeSet::new())?.0, &owned, asking, UnwrapErr(SysRng)), ()))
+            Ok((draw_credentials(&assign_ports(&drawn, ports, &publishing, &BTreeSet::new())?.0, &owned, asking, UnwrapErr(SysRng)), ()))
         })
         .await?;
-        let kept = record.instances.get(instance).cloned().ok_or_else(|| io::Error::other("the store kept no record of the instance"))?;
-        let formed = stated.services(instance, ServiceMode::Deployed, &kept.secrets).map_err(|missing| io::Error::other(format!("the store kept no secret the member reads: {missing:?}")))?;
-        let part = parts(&project, vec![Formed { instance: instance.clone(), category: *category, member, services: formed, ports: &kept.ports }], &[], &daemon(docker).await?)?
-            .into_iter()
-            .next()
-            .ok_or_else(|| io::Error::other("`parts` gave no machine of the one part"))?;
-        let steps = zirbana_planner::docker::planned(&project, &[], slice::from_ref(&part), &seen)?;
-        Box::pin(applied(async |change| Box::pin(changed(docker, change)).await, BOUND, steps)).await?;
-        Ok(kept)
+        let daemon = observe_daemon(docker).await?;
+        let pinned = wanting.iter().map(|(_, _, held)| image(*held, &daemon)).collect::<Result<Vec<_>, _>>()?;
+        let formed = iter::zip(&wanting, iter::zip(&forms, &pinned)).map(|((name, kind, held), ((_, stated), pin))| {
+            let kept = record.instances.get(name).ok_or_else(|| io::Error::other(format!("the store kept no record of {name}")))?;
+            let services = stated.services(name, ServiceMode::Deployed, &kept.secrets).map_err(|missing| io::Error::other(format!("the store kept no secret {name} reads: {missing:?}")))?;
+            Ok::<_, io::Error>(Formed { instance: name.clone(), image: selector(pin), category: *kind, member: *held, services, ports: &kept.ports })
+        });
+        let formed = formed.collect::<Result<Vec<_>, _>>()?;
+        let routed = fronts(&formed);
+        let (flags, upload) = fronted(&routed.iter().map(|(name, port)| Front { name, port: *port }).collect::<Vec<_>>())?;
+        let machines = parts(&project, formed, &[], &daemon, &flags, &upload)?;
+        let steps = zirbana_docker::planned(&project, &[], &machines, &seen)?;
+        let applying =
+            applied::<_, _, DriverError>(async |pulled| acquired(docker, &pulled).await, async |change| Box::pin(changed(docker, change)).await, BOUND, acquisitions(&steps, &pinned), steps);
+        Box::pin(applying).await?;
+        Ok(record.instances.get(instance).cloned().ok_or_else(|| io::Error::other("the store kept no record of the instance"))?)
     }
 
     async fn plan(&self, held: &Instance, wanted: &[&str]) -> Result<Steps, Unstarted> {
@@ -330,44 +361,62 @@ async fn kept_datas_user_and_keys_outlive_a_restart_and_a_recreate_of_their_own_
 
 #[tokio::test]
 async fn bucket_shares_reach_their_own_bucket_alone_are_retired_and_enabled_again() -> Result<(), Box<dyn Error>> {
-    async fn sent(client: &Client<HttpConnector, String>, method: Method, url: &str, headers: &[(&str, &str)], body: &str) -> Result<(StatusCode, String), Unstarted> {
-        let request = headers.iter().fold(Request::builder().method(method.to_str()).uri(url), |request, &(name, value)| request.header(name, value));
-        let answer = client.request(request.body(body.to_owned())?).await?;
-        let status = answer.status();
-        Ok((status, String::from_utf8_lossy(&answer.into_body().collect().await?.to_bytes()).into_owned()))
+    fn clients(endpoint: &str, id: &str, secret: &str) -> (aws_sdk_s3::Client, aws_sdk_iam::Client) {
+        let shared = SdkConfig::builder()
+            .http_client(aws_smithy_http_client::Builder::new().tls_provider(Provider::Rustls(CryptoMode::AwsLc)).build_https())
+            .region(Region::from_static(REGION))
+            .endpoint_url(endpoint)
+            .credentials_provider(SharedCredentialsProvider::new(Credentials::new(id, secret, None, None, env!("CARGO_PKG_NAME"))))
+            .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
+            .response_checksum_validation(ResponseChecksumValidation::WhenRequired)
+            .retry_config(RetryConfig::disabled())
+            .build();
+        (aws_sdk_s3::Client::from_conf(aws_sdk_s3::config::Builder::from(&shared).force_path_style(true).build()), aws_sdk_iam::Client::new(&shared))
     }
-    const EXPIRES: Duration = Duration::from_secs(60);
+    fn status<O, E, F>(answer: Result<O, SdkError<E, HttpResponse>>, failed: impl FnOnce(SdkError<E, HttpResponse>) -> F) -> Result<(u16, Option<O>), F> {
+        match answer {
+            Ok(output) => Ok((200, Some(output))),
+            Err(SdkError::ServiceError(context)) => Ok((context.raw().status().as_u16(), None)),
+            Err(other) => Err(failed(other)),
+        }
+    }
+    fn s3<E>(failure: SdkError<E, HttpResponse>) -> Box<aws_sdk_s3::Error>
+    where aws_sdk_s3::Error: From<SdkError<E, HttpResponse>> {
+        Box::new(aws_sdk_s3::Error::from(failure))
+    }
+    async fn text(answer: Option<GetObjectOutput>) -> Result<String, ByteStreamError> {
+        let Some(output) = answer else { return Ok(String::new()) };
+        Ok(String::from_utf8_lossy(&output.body.collect().await?.into_bytes()).into_owned())
+    }
     let (docker, folder) = (reached(&guested().await?)?, tempfile::Builder::new().prefix("zirbana-trial-front-06-s8-bucket-").tempdir()?);
     let backend = Name::try_new("zirbana-trial-front-06-s8-bucket")?;
     let case = Case { docker: &docker, folder: folder.path(), backend: backend.clone(), instance: Name::try_new("seaweedfs")?, category: Category::ObjectStorage, member: Member::Seaweedfs };
     cleared(&docker, &backend, true).await?;
     let outcome = async {
         let held = case.started(&[("portfolio-files", CredentialKind::Key), ("shop-files", CredentialKind::Key)]).await?;
-        let endpoint = format!("http://127.0.0.1:{}/", port_of(&held, 8333)?).parse::<url::Url>().map_err(io::Error::other)?;
-        let client = Client::builder(TokioExecutor::new()).build_http::<String>();
-        let bucket = |name: &str| Bucket::new(endpoint.clone(), UrlStyle::Path, name.to_owned(), REGION).map_err(io::Error::other);
-        let share = Credentials::new(kept(&held, "portfolio-files", Generated::AccessKeyId)?, kept(&held, "portfolio-files", Generated::SecretAccessKey)?);
-        let put = async |name: &str, object: &str, key: &Credentials| sent(&client, Method::Put, bucket(name)?.put_object(Some(key), object).sign(EXPIRES).as_str(), &[], "kept").await;
-        let unsigned = sent(&client, Method::Get, endpoint.as_str(), &[], "").await?.0;
+        let endpoint = format!("http://127.0.0.1:{}", port_of(&held, 8333)?);
+        let id = kept(&held, "portfolio-files", Generated::AccessKeyId)?;
+        let (share, iam) = clients(&endpoint, &id, &kept(&held, "portfolio-files", Generated::SecretAccessKey)?);
+        let word = |generated| held.secrets.get(&generated).map(|text| text.expose_secret().to_owned()).ok_or_else(|| io::Error::other(format!("no {generated} kept")));
+        let (admin, _) = clients(&endpoint, &word(Generated::AccessKeyId)?, &word(Generated::SecretAccessKey)?);
+        let put = async |bucket: &str, object: &str| status(share.put_object().bucket(bucket).key(object).body(ByteStream::from_static(b"kept")).send().await, s3).map(|(code, _)| code);
+        let plain = Client::builder(TokioExecutor::new()).build_http::<String>();
+        let unsigned = plain.request(Request::get(endpoint.as_str()).body(String::new())?).await?.status().as_u16();
         let first = case.made(&held, &["portfolio-files", "shop-files"]).await?;
         let second = case.plan(&held, &["portfolio-files", "shop-files"]).await?;
-        let own = put("portfolio-files", "a.txt", &share).await?.0;
-        let read = sent(&client, Method::Get, bucket("portfolio-files")?.get_object(Some(&share), "a.txt").sign(EXPIRES).as_str(), &[], "").await?;
-        let other = put("shop-files", "a.txt", &share).await?.0;
-        let deleted = sent(&client, Method::Delete, bucket("portfolio-files")?.delete_bucket(&share).sign(EXPIRES).as_str(), &[], "").await?.0;
-        let form = [("content-type", "application/x-www-form-urlencoded")];
-        let iam = |key: &Credentials| signing::sign(&jiff::Timestamp::now(), Method::Post, endpoint.clone(), key.key(), key.secret(), None, REGION, 60, [].into_iter(), form.into_iter());
-        let created = sent(&client, Method::Post, iam(&share).as_str(), &form, "Action=CreateUser&Version=2010-05-08&UserName=intruder").await?.0;
+        let own = put("portfolio-files", "a.txt").await?;
+        let read = status(share.get_object().bucket("portfolio-files").key("a.txt").send().await, s3)?;
+        let read = (read.0, text(read.1).await?);
+        let other = put("shop-files", "a.txt").await?;
+        let deleted = status(share.delete_bucket().bucket("portfolio-files").send().await, s3)?.0;
+        let created = status(iam.create_user().user_name("intruder").send().await, |failure| Box::new(aws_sdk_iam::Error::from(failure)))?.0;
         let retire = case.made(&held, &["shop-files"]).await?;
-        let retired = put("portfolio-files", "b.txt", &share).await?.0;
-        let admin = Credentials::new(
-            held.secrets.get(&Generated::AccessKeyId).map_or_default(|text| text.expose_secret().to_owned()),
-            held.secrets.get(&Generated::SecretAccessKey).map_or_default(|text| text.expose_secret().to_owned()),
-        );
-        let objects = sent(&client, Method::Get, bucket("portfolio-files")?.get_object(Some(&admin), "a.txt").sign(EXPIRES).as_str(), &[], "").await?;
+        let retired = put("portfolio-files", "b.txt").await?;
+        let objects = status(admin.get_object().bucket("portfolio-files").key("a.txt").send().await, s3)?;
+        let objects = (objects.0, text(objects.1).await?);
         let back = case.made(&held, &["portfolio-files", "shop-files"]).await?;
-        let enabled = put("portfolio-files", "c.txt", &share).await?.0;
-        Ok::<_, Unstarted>((unsigned, first, second, (own, read, other, deleted, created), (retire, retired, objects, back, enabled), share.key().to_owned()))
+        let enabled = put("portfolio-files", "c.txt").await?;
+        Ok::<_, Unstarted>((unsigned, first, second, (own, read, other, deleted, created), (retire, retired, objects, back, enabled), id))
     }
     .await;
     let swept = cleared(&docker, &backend, true).await;
@@ -382,18 +431,18 @@ async fn bucket_shares_reach_their_own_bucket_alone_are_retired_and_enabled_agai
             Action::PutUserPolicy { user: share.clone(), policy: zirbana_shares::seaweedfs::policy(share, false) },
         ]
     });
-    assert_eq!(unsigned, StatusCode::FORBIDDEN, "an unsigned request is refused");
+    assert_eq!(unsigned, StatusCode::FORBIDDEN.as_u16(), "an unsigned request is refused");
     assert_eq!((first, second), (Steps::Buckets(made.collect()), Steps::Buckets(Vec::new())), "each bucket before its identity, then nothing");
     let (own, (read, body), other, deleted, created) = reach;
-    let denied = StatusCode::FORBIDDEN;
-    assert_eq!((own, read, body.as_str(), other, deleted, created), (StatusCode::OK, StatusCode::OK, "kept", denied, denied, denied), "its own bucket's objects alone");
+    let (allowed, denied) = (StatusCode::OK.as_u16(), StatusCode::FORBIDDEN.as_u16());
+    assert_eq!((own, read, body.as_str(), other, deleted, created), (allowed, allowed, "kept", denied, denied, denied), "its own bucket's objects alone");
     let (retire, retired, (kept_status, kept_body), back, enabled) = lifecycle;
     let (user, key) = ("portfolio-files".to_owned(), identifier);
     let calls = (
-        Steps::Buckets(vec![Action::UpdateAccessKey { user: user.clone(), key: key.clone(), status: Status::Inactive }]),
-        Steps::Buckets(vec![Action::UpdateAccessKey { user, key, status: Status::Active }]),
+        Steps::Buckets(vec![Action::UpdateAccessKey { user: user.clone(), key: key.clone(), status: StatusType::Inactive }]),
+        Steps::Buckets(vec![Action::UpdateAccessKey { user, key, status: StatusType::Active }]),
     );
     assert_eq!((retire, back), calls, "its record's key retired, then enabled again");
-    assert_eq!((retired, kept_status, kept_body.as_str(), enabled), (denied, StatusCode::OK, "kept", StatusCode::OK), "an inactive key refused, its objects kept, and enabled again");
+    assert_eq!((retired, kept_status, kept_body.as_str(), enabled), (denied, allowed, "kept", allowed), "an inactive key refused, its objects kept, and enabled again");
     Ok(())
 }

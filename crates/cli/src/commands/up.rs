@@ -12,27 +12,25 @@ use nonempty_collections::{NEVec, nev};
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use tokio::net::UnixStream;
-use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::codec::{Framed, LinesCodec};
+use zirbana_docker::{Docker, DockerError, Formed, ProjectObservation, Steps, changed, endpoint, name, observe_project, project, published};
 use zirbana_document::postgres::Extension;
 use zirbana_document::{Category, Container, Document, LOCAL, Label, MachineForm, Member, Name, Routing, SYSTEM, ServiceMode, form, instance, interface, literal, ports};
-use zirbana_drivers::docker::{Docker, changed, observed};
 use zirbana_drivers::share::{carried, planned};
 use zirbana_drivers::{DriverError, locked};
 use zirbana_executor::{Drivers as _, applied};
-use zirbana_plan::{EngineHome, Instance, InstancePort, Keep, Own, Resources, Share, ShareKind, Subfolder, kept, resolved};
+use zirbana_image::{Image, acquired, acquisitions, selector};
+use zirbana_plan::{EngineHome, Front, Instance, InstancePort, Keep, Own, Resources, Share, ShareKind, Subfolder, kept, resolved};
 use zirbana_planner::PlannerError;
-use zirbana_planner::docker::{Formed, Observed, Steps, endpoint, name, project, published};
 use zirbana_shares::postgres::{Row, read, roles, worked};
 use zirbana_shares::{Procedure, Wanted};
-use zirbana_state::{CredentialKind, CredentialRequest, Record, Replaced, StateError, drawn, ported, shared, updated};
+use zirbana_state::{CredentialKind, CredentialRequest, Record, Replaced, StateError, assign_ports, draw_credentials, draw_secrets, update};
 
 use super::apply::{Here, guested};
-use super::emit::emitted;
 use super::session::held;
 use super::tend::tended;
-use crate::error::{EngineError, Exchange, Operation, Printed};
-use crate::host::{Host, printed, processors, runtime};
+use crate::error::{EngineError, Exchange, Printed};
+use crate::host::{Host, printed, processors, ran};
 use crate::local::{agent, docker, install, steps};
 
 // --- [MODELS] --------------------------------------------------------------------------
@@ -71,16 +69,16 @@ pub(crate) async fn redrawn(
     docker: &Docker,
     parts: &[Name],
     bound: NonZero<usize>,
-    mut drawing: impl AsyncFnMut(&BTreeSet<NonZero<u16>>) -> Result<(Record, Steps), EngineError>,
+    mut drawing: impl AsyncFnMut(&BTreeSet<NonZero<u16>>) -> Result<(Record, Vec<Image>, Steps), EngineError>,
 ) -> Result<Record, EngineError> {
     let mut refused = BTreeSet::new();
     loop {
-        let (record, steps) = drawing(&refused).await?;
-        let outcome = applied(async |change| Box::pin(changed(docker, change)).await, bound, steps).await;
+        let (record, acquisitions, steps) = drawing(&refused).await?;
+        let outcome = applied::<_, _, DriverError>(async |image| acquired(docker, &image).await, async |change| Box::pin(changed(docker, change)).await, bound, acquisitions, steps).await;
         let Err(failures) = outcome else { return Ok(record) };
         let loopbacks = parts.iter().filter_map(|instance| record.instances.get(instance)).flat_map(|stored| stored.ports.values().copied()).collect::<BTreeSet<_>>();
         let allocated = failures.iter().map(|failure| {
-            let DriverError::Allocated { port, source: _ } = failure else { return None };
+            let DriverError::Docker(DockerError::Allocated { port, source: _ }) = failure else { return None };
             loopbacks.contains(port).then_some(*port)
         });
         refused.extend(allocated.collect::<Option<Vec<_>>>().ok_or(failures)?);
@@ -136,25 +134,25 @@ pub(crate) async fn started(document: &Document, host: &Host, containers: &[Cont
     if !needs {
         return Ok(Started { session, parts, record: Record::default(), replaced: BTreeMap::new() });
     }
-    let (docker, daemon) = docker(host).await?.ok_or_else(|| DriverError::Stopped { socket: endpoint(SYSTEM, EngineHome::User(home)) })?;
+    let (docker, daemon) = docker(host).await?.ok_or_else(|| DockerError::Stopped { socket: endpoint(SYSTEM, EngineHome::User(home)) })?;
     let _holding = locked(kept(EngineHome::User(home), Own::ProjectLock { project: label.as_ref() }), fs_err::File::lock).await?;
     let engine = kept(EngineHome::User(home), Own::In(Subfolder::Store));
     let mut replaced = BTreeMap::new();
     let record = redrawn(&docker, &parts, bound, async |refused: &BTreeSet<NonZero<u16>>| {
-        let observed = observed(&docker, &project, bound).await?;
-        let Observed { containers: running, networks: _, listed: _, volumes } = &observed;
+        let observed = observe_project(&docker, &project, bound).await?;
+        let ProjectObservation { containers: running, networks: _, listed: _, volumes } = &observed;
         let (claimed, publishing) = (volumes.iter().map(|volume| volume.name.clone()).collect::<BTreeSet<_>>(), published(running));
         let (wants, refusing) = (Arc::clone(&wanting), refused.clone());
-        let (record, moved) = updated(&engine, backend, move |before| {
+        let (record, moved) = update(&engine, backend, move |before| {
             let members = wants.iter().map(|held| {
                 let volume = held.form.volume().map(|_| held.volume.as_str());
                 CredentialRequest { instance: held.instance.clone(), volume, secrets: held.form.secrets() }
             });
-            let drawn = drawn(before, &members.collect::<Vec<_>>(), &claimed, UnwrapErr(SysRng)).map_err(StateError::Lost)?;
+            let drawn = draw_secrets(before, &members.collect::<Vec<_>>(), &claimed, UnwrapErr(SysRng)).map_err(StateError::Lost)?;
             let wanted = wants.iter().flat_map(|asking| asking.ports.iter().map(|port| (&asking.instance, *port)));
-            let (ported, moved) = ported(&drawn, wanted, &publishing, &refusing)?;
+            let (ported, moved) = assign_ports(&drawn, wanted, &publishing, &refusing)?;
             let asked = wants.iter().map(|asking| (&asking.instance, asking.asked.iter().map(|(spelling, holds)| (spelling.as_str(), *holds))));
-            Ok((asked.fold(ported, |record, (instance, logins)| shared(&record, instance, logins, UnwrapErr(SysRng))), moved))
+            Ok((asked.fold(ported, |record, (instance, logins)| draw_credentials(&record, instance, logins, UnwrapErr(SysRng))), moved))
         })
         .await?;
         for Replaced { instance, port, was } in moved {
@@ -164,11 +162,17 @@ pub(crate) async fn started(document: &Document, host: &Host, containers: &[Cont
             let stored = record.instances.get(&asking.instance).ok_or_else(|| unrecorded(&asking.instance))?;
             let services = asking.form.services(&asking.instance, ServiceMode::Deployed, &stored.secrets);
             let services = services.map_err(|secrets| EngineError::Undrawn { instance: asking.instance.clone(), secrets })?;
+            let image = zirbana_image::image(asking.member, &daemon)?;
             let (instance, category, member) = (asking.instance.clone(), asking.category, asking.member);
-            Ok::<_, EngineError>(Formed { instance, category, member, services, ports: &stored.ports })
+            Ok::<_, EngineError>((Formed { instance, image: selector(&image), category, member, services, ports: &stored.ports }, image))
         });
-        let machines = zirbana_planner::docker::parts(&project, formed.collect::<Result<Vec<_>, _>>()?, containers, &daemon)?;
-        Ok((record, steps(host, &project, containers, &machines, &observed, daemon.gateway, bound).await?))
+        let (formed, members): (Vec<_>, Vec<_>) = formed.collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
+        let fronts = zirbana_docker::fronts(&formed);
+        let fronting = fronts.iter().map(|(name, port)| Front { name, port: *port }).collect::<Vec<_>>();
+        let (flags, upload) = zirbana_shares::traefik::fronted(&fronting)?;
+        let machines = zirbana_docker::parts(&project, formed, containers, &daemon, &flags, &upload)?;
+        let (pulled, stepped) = steps(host, &project, containers, &machines, &observed, daemon.gateway, bound).await?;
+        Ok((record, acquisitions(&stepped, pulled.iter().chain(&members)), stepped))
     })
     .await?;
     let stores = parts.iter().map(|instance| record.instances.get(instance).ok_or_else(|| unrecorded(instance))).collect::<Result<Vec<_>, _>>()?;
@@ -197,45 +201,43 @@ pub(crate) async fn started(document: &Document, host: &Host, containers: &[Cont
     Ok(Started { session, parts, record, replaced })
 }
 
-pub(crate) fn run(host: &Host) -> Result<(), EngineError> {
-    let (written, document) = emitted(&host.home.home)?;
-    let Resources { containers, daemons: _, instances } = resolved(&document, SYSTEM).map_err(|refusals| written.refused(&document, None, refusals))?;
-    let bound = processors()?;
-    let printing = |Started { session: _, parts, record, replaced }: &Started| -> Result<String, EngineError> {
-        let (address, unrecorded) = (Ipv4Addr::LOCALHOST, |instance: &Name| EngineError::from(PlannerError::Plan(zirbana_plan::PlanError::Unrecorded { instance: instance.clone() })));
-        let stored = |instance: &Name| record.instances.get(instance).map(|found| &found.ports).ok_or_else(|| unrecorded(instance));
-        let ported = parts.iter().map(|instance| Ok((instance, stored(instance)?)));
-        let ported = ported.filter_ok(|(_, ports)| !ports.is_empty()).collect::<Result<Vec<_>, EngineError>>()?;
-        let current = |of, port: NonZero<u16>| {
-            stored(of)?.get(&port).ok_or_else(|| EngineError::from(PlannerError::Plan(zirbana_plan::PlanError::Unported { ports: nev![InstancePort { instance: of.clone(), port }] })))
+pub(crate) fn run(invoked: &'static str, host: &Host) -> Result<(), EngineError> {
+    ran(invoked, host, async |run, written, document| {
+        let Resources { containers, daemons: _, instances } = resolved(&document, SYSTEM).map_err(|refusals| written.refused(&document, None, refusals))?;
+        let bound = processors()?;
+        let printing = |Started { session: _, parts, record, replaced }: &Started| -> Result<String, EngineError> {
+            let (address, unrecorded) = (Ipv4Addr::LOCALHOST, |instance: &Name| EngineError::from(PlannerError::Plan(zirbana_plan::PlanError::Unrecorded { instance: instance.clone() })));
+            let stored = |instance: &Name| record.instances.get(instance).map(|found| &found.ports).ok_or_else(|| unrecorded(instance));
+            let ported = parts.iter().map(|instance| Ok((instance, stored(instance)?)));
+            let ported = ported.filter_ok(|(_, ports)| !ports.is_empty()).collect::<Result<Vec<_>, EngineError>>()?;
+            let current = |of, port: NonZero<u16>| {
+                stored(of)?.get(&port).ok_or_else(|| EngineError::from(PlannerError::Plan(zirbana_plan::PlanError::Unported { ports: nev![InstancePort { instance: of.clone(), port }] })))
+            };
+            let moved = replaced.iter().map(|((instance, port), was)| Ok((instance, port, was, current(instance, *port)?)));
+            let moved = moved.collect::<Result<Vec<_>, EngineError>>()?;
+            let listed = ported.iter().format_with("", |(instance, ports), line| {
+                let entries = ports.iter().format_with(", ", |(port, loopback), entry| entry(&format_args!("{address}:{loopback} for port {port}")));
+                line(&format_args!("part {instance}: {entries}\n"))
+            });
+            let shifted =
+                moved.iter().format_with("", |(instance, port, was, now), line| line(&format_args!("port {port} of part {instance} moved from {was}, which another process holds, to {now}\n")));
+            let filed = written.files.iter().format_with("", |file, line| line(&format_args!("file {}\n", file.display())));
+            Ok(format!("{listed}{shifted}{filed}"))
         };
-        let moved = replaced.iter().map(|((instance, port), was)| Ok((instance, port, was, current(instance, *port)?)));
-        let moved = moved.collect::<Result<Vec<_>, EngineError>>()?;
-        let listed = ported.iter().format_with("", |(instance, ports), line| {
-            let entries = ports.iter().format_with(", ", |(port, loopback), entry| entry(&format_args!("{address}:{loopback} for port {port}")));
-            line(&format_args!("part {instance}: {entries}\n"))
-        });
-        let shifted = moved.iter().format_with("", |(instance, port, was, now), line| line(&format_args!("port {port} of part {instance} moved from {was}, which another process holds, to {now}\n")));
-        let filed = written.files.iter().format_with("", |file, line| line(&format_args!("file {}\n", file.display())));
-        Ok(format!("{listed}{shifted}{filed}"))
-    };
-    runtime()?.block_on(async {
-        let listened = |kind| signal(kind).map_err(|source| EngineError::Io { operation: Operation::Signal, source });
-        let (mut interrupted, mut terminated) = (listened(SignalKind::interrupt())?, listened(SignalKind::terminate())?);
-        let holding = async {
-            let installing = install(host, &[]).await?;
-            zirbana_executor::carried(&Here { host, sizes: document.local.docker }, bound, installing, None, &[]).await?;
-            let mut started = started(&document, host, &containers, &instances, bound).await?;
-            printed(Printed::Parts, printing(&started)?.as_bytes())?;
-            Err::<(), _>(match started.session.next().await {
+        let mut started = run
+            .bounded(async || {
+                let installing = install(host, &[]).await?;
+                zirbana_executor::carried(&Here { host, sizes: document.local.docker }, bound, installing, None, &[]).await?;
+                started(&document, host, &containers, &instances, bound).await
+            })
+            .await?;
+        printed(Printed::Parts, printing(&started)?.as_bytes())?;
+        run.held(async || {
+            Err(match started.session.next().await {
                 Some(Err(failure)) => EngineError::from(failure),
                 Some(Ok(_)) | None => EngineError::Closed { exchange: Exchange::Hold },
             })
-        };
-        tokio::select! {
-            ended = holding => ended,
-            Some(()) = interrupted.recv() => Ok(()),
-            Some(()) = terminated.recv() => Ok(()),
-        }
+        })
+        .await
     })
 }

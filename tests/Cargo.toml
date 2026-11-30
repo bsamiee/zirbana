@@ -12,6 +12,7 @@ ignored = ["zirbana-cli"] # Read by no code: an artifact edge whose binary the c
 doctest = false # No doc comment holds an example to run
 
 [dev-dependencies]
+aws-sdk-iam.workspace = true
 bollard-stubs.workspace = true
 cargo_metadata.workspace = true
 fs-err = { workspace = true, features = ["tokio"] }
@@ -38,16 +39,16 @@ tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "time"] }
 url.workspace = true
-zirbana-catalog.workspace = true
 zirbana-cli.workspace = true
 zirbana-codegen.workspace = true
+zirbana-docker.workspace = true
 zirbana-document.workspace = true
+zirbana-image.workspace = true
 zirbana-executor.workspace = true
 zirbana-plan.workspace = true
 zirbana-planner.workspace = true
 zirbana-shares.workspace = true
 zirbana-state.workspace = true
-zirbana-types.workspace = true
 
 [lints]
 workspace = true

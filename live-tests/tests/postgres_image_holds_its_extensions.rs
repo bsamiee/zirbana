@@ -14,10 +14,10 @@ use nonempty_collections::{IntoNonEmptyIterator as _, NonEmptyIterator as _};
 use secrecy::{ExposeSecret as _, SecretString};
 use strum::VariantArray as _;
 use tokio::time::{self, Instant};
+use zirbana_docker::{Change, Wanted, changed, observe_daemon, reached};
 use zirbana_document::postgres::Extension;
 use zirbana_document::{Category, Generated, Member, Name, Probe, Ready, Service, ServiceMode, form};
-use zirbana_drivers::docker::{changed, daemon, reached};
-use zirbana_planner::docker::{Change, Wanted, image};
+use zirbana_image::{acquired, image, selector};
 
 use crate::endpoint::guested;
 
@@ -53,7 +53,7 @@ async fn psql(docker: &Docker, container: &str, database: &str, statements: &[&s
 
 async fn served<T>(case: &str, fronted: bool, run: impl AsyncFnOnce(&Docker, &str, &str) -> Result<T, Error>) -> Result<T, Error> {
     let docker = reached(&guested().await?).map_err(io::Error::other)?;
-    let wanted = image(Member::Postgres, &daemon(&docker).await.map_err(io::Error::other)?).map_err(io::Error::other)?;
+    let wanted = image(Member::Postgres, &observe_daemon(&docker).await.map_err(io::Error::other)?).map_err(io::Error::other)?;
     let instance = format!("zirbana-trial-image-{case}").parse::<Name>().map_err(io::Error::other)?;
     let (server, pooler) = (instance.to_string(), format!("{instance}-pooler"));
     let forced = || Some(RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() });
@@ -78,7 +78,7 @@ async fn served<T>(case: &str, fronted: bool, run: impl AsyncFnOnce(&Docker, &st
             host_config: Some(HostConfig { network_mode: Some(server.clone()), ..HostConfig::default() }),
             ..ContainerCreateBody::default()
         };
-        let made = Wanted { name: name.to_owned(), body, started: false, gate: None, image: wanted.clone(), uploads: container.uploads.clone() };
+        let made = Wanted { name: name.to_owned(), body, started: false, gate: None, image: selector(&wanted), uploads: container.uploads.clone() };
         Box::pin(changed(&docker, Change::Create(made))).await.map_err(|failures| io::Error::other(failures.into_nonempty_iter().reduce(|_, last| last)))?;
         docker.start_container(name, None).await
     };
@@ -105,7 +105,7 @@ async fn served<T>(case: &str, fronted: bool, run: impl AsyncFnOnce(&Docker, &st
     };
     swept().await?;
     let outcome = async {
-        Box::pin(changed(&docker, Change::Pull(wanted.clone()))).await.map_err(|failures| io::Error::other(failures.into_nonempty_iter().reduce(|_, last| last)))?;
+        acquired(&docker, &wanted).await.map_err(|failures| io::Error::other(failures.into_nonempty_iter().reduce(|_, last| last)))?;
         docker.create_network(NetworkCreateRequest { name: server.clone(), ..NetworkCreateRequest::default() }).await?;
         let secrets = BTreeMap::from([(Generated::Password, SecretString::from(PASSWORD))]);
         let member = form(Category::RelationalDatabase, Member::Postgres).ok_or_else(|| io::Error::other("the catalog gives PostgreSQL no machine form"))?;

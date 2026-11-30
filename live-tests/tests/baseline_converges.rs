@@ -12,16 +12,13 @@ use nonempty_collections::NEVec;
 use russh::keys::{PublicKey, load_secret_key};
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use zirbana_docker::{DockerError, RELEASE, dialed, file, prepared};
 use zirbana_document::{Host, Kind, Name, Os, Refusal, Scope, Size, Ssh, Subject, UserName};
-use zirbana_drivers::docker::dialed;
-use zirbana_drivers::docker::guest::prepared;
 use zirbana_drivers::machine::{converged, read};
 use zirbana_drivers::supervisor::{On, changed, contents, digested, found, observed, placed, shown, timed};
 use zirbana_drivers::{At, DriverError};
 use zirbana_plan::{EngineHome, Own, Subfolder, kept};
 use zirbana_planner::PlannerError;
-use zirbana_planner::docker::access::RELEASE;
-use zirbana_planner::docker::guest::file;
 use zirbana_planner::machine::{Docker, Held, Login, Step, baseline, held};
 use zirbana_planner::plan::{Install, installed};
 use zirbana_planner::supervisor::{Act, Change, Status, folder, located, planned, prefixed, tend, timer};
@@ -55,8 +52,12 @@ enum Untried {
     Ssh(#[from] SshError),
     #[error("drivers failed: {0:?}")]
     Drivers(NEVec<DriverError>),
+    #[error("the guest's programs were not installed: {0:?}")]
+    Prepared(NEVec<DockerError>),
     #[error(transparent)]
-    Docker(#[from] bollard::errors::Error),
+    Docker(#[from] DockerError),
+    #[error(transparent)]
+    Api(#[from] bollard::errors::Error),
     #[error("refused: {0:?}")]
     Refused(NEVec<Refusal>),
     #[error(transparent)]
@@ -163,7 +164,7 @@ async fn on_a_stand_in_one_path_brings_a_bare_machine_to_its_baseline_and_its_da
     let engine = tokio::task::spawn_blocking(|| musl("zirbana", &["--package", "zirbana-cli"])).await.unwrap_or_else(|failed| panic::resume_unwind(failed.into_panic()))?;
     let stand = Stand(tempfile::Builder::new().prefix("zirbana-trial-s6-").tempdir_in("/tmp")?);
     let logged = |step: &str| writeln!(io::stdout(), "{step}");
-    prepared(stand.0.path()).await.map_err(Untried::Drivers)?;
+    prepared(stand.0.path()).await.map_err(Untried::Prepared)?;
     let sized = zirbana_document::Docker { cpus: NonZero::new(2), memory: NonZero::new(2 << 30).map(Size), start: None };
     let guest = file(&sized, NonZero::<usize>::MIN, NonZero::<u64>::MIN, "");
     let Guest { base } = serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(&guest))?;

@@ -1,4 +1,4 @@
-#![feature(deref_patterns, error_reporter, impl_trait_in_assoc_type)]
+#![feature(deref_patterns)]
 
 use std::fs::TryLockError;
 use std::io;
@@ -33,15 +33,11 @@ fn opened(lock: &Path) -> io::Result<fs_err::File> {
 
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
-pub mod docker;
 mod error;
-mod fetch;
-pub mod git;
 pub mod machine;
-pub mod registry;
 pub mod share;
 pub mod supervisor;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use error::{At, Call, DriverError, Unbuilt, Unready};
+pub use error::{At, Call, DriverError};

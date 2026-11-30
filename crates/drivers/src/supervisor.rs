@@ -36,8 +36,7 @@ use zirbana_planner::supervisor::{Change, File, Kind, Observed, Shown, State, fo
 use zirbana_planner::tend::{Entry, Held, Trim};
 use zirbana_ssh::{CommandOutput, Connection};
 
-use crate::fetch::written;
-use crate::{At, Call, DriverError, fetch};
+use crate::{At, Call, DriverError};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -72,7 +71,7 @@ pub async fn answered(on: On<'_>, scope: Scope, name: &str, ready: &Ready<NonZer
             };
             let Some(path) = path else { return Ok::<_, DriverError>(()) };
             let request = Request::get(path.as_ref()).header(HOST, at.to_string()).body(String::new()).map_err(|source| DriverError::Request { call: call(), source })?;
-            let answer = fetch::exchanged(stream, &call(), request).await?;
+            let answer = zirbana_docker::exchanged(stream, &zirbana_docker::Call::Probe { port }, request).await?;
             (answer.status() < StatusCode::BAD_REQUEST).ok_or_else(|| DriverError::Answered { call: call(), status: answer.status(), body: String::from_utf8_lossy(answer.body()).into_owned() })
         };
         time::timeout(within, tried).await.map_err(|Elapsed { .. }| DriverError::Stalled { call: call(), within }).flatten()
@@ -296,7 +295,7 @@ pub async fn tidied(home: EngineHome<'_>, trim: Trim, bound: NonZero<usize>) -> 
         let truncated = task::spawn_blocking(move || {
             let mut live = fs_err::OpenOptions::new().read(true).write(true).open(&log)?;
             let mode = live.metadata()?.permissions();
-            written(&log.with_added_extension("1"), mode.mode(), &mut live)?;
+            zirbana_docker::staged(&log.with_added_extension("1"), mode.mode(), &mut live)?;
             live.set_len(0)
         });
         Ok::<_, DriverError>(truncated.await.map_err(io::Error::from)??)
@@ -377,7 +376,7 @@ async fn wrote(on: On<'_>, scope: Scope, path: &Path, mode: Permissions, bytes: 
         }
         (On::Here(_), Scope::User | Scope::System) => {
             let path = path.to_owned();
-            Ok(task::spawn_blocking(move || written(&path, mode.mode(), bytes.as_slice())).await.map_err(io::Error::from)??)
+            Ok(task::spawn_blocking(move || zirbana_docker::staged(&path, mode.mode(), bytes.as_slice())).await.map_err(io::Error::from)??)
         }
     }
 }

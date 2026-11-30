@@ -11,8 +11,8 @@ use nodejs_semver::{Range, Version};
 use nonempty_collections::nev;
 use rstest::rstest;
 use tempfile::TempDir;
-use zirbana_catalog::{Build, Closure, ClosureError, Evaluation, Images, Input, Pinned, Roll, closure, dockerfile, reading, rebuild};
 use zirbana_document::{Base, Crate, Dotnet, Folder, Key, Package, Refusal};
+use zirbana_image::{Build, Closure, ClosureError, Evaluation, Images, Input, PackageManagerField, RollForward, closure, dockerfile, reading, rebuild};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -657,31 +657,31 @@ fn cargo_closure_is_what_cargo_resolves_and_its_paths_with_their_stubs_load_alon
     node("./apps/portfolio"),
     stated(workspace(), &[("package.json", r#"{ "name": "studio", "packageManager": "pnpm@^12" }"#)]),
     ran,
-    |refused: &ClosureError| matches!(refused, ClosureError::Unmanaged { path, field: Pinned::PackageManager } if path == Path::new("package.json"))
+    |refused: &ClosureError| matches!(refused, ClosureError::Unmanaged { path, field: PackageManagerField::PackageManager } if path == Path::new("package.json"))
 )]
 #[case::package_manager_other_than_pnpm(
     node("./apps/portfolio"),
     stated(workspace(), &[("package.json", r#"{ "name": "studio", "packageManager": "yarn@4.5.0" }"#)]),
     ran,
-    |refused: &ClosureError| matches!(refused, ClosureError::Unmanaged { path, field: Pinned::PackageManager } if path == Path::new("package.json"))
+    |refused: &ClosureError| matches!(refused, ClosureError::Unmanaged { path, field: PackageManagerField::PackageManager } if path == Path::new("package.json"))
 )]
 #[case::root_pinning_no_package_manager(
     node("./apps/portfolio"),
     stated(workspace(), &[("package.json", r#"{ "name": "studio" }"#)]),
     ran,
-    |refused: &ClosureError| matches!(refused, ClosureError::Unmanaged { path, field: Pinned::PackageManager } if path == Path::new("package.json"))
+    |refused: &ClosureError| matches!(refused, ClosureError::Unmanaged { path, field: PackageManagerField::PackageManager } if path == Path::new("package.json"))
 )]
 #[case::dev_engines_pnpm_ignores_over_a_package_manager(
     node("./apps/portfolio"),
     stated(workspace(), &[("package.json", r#"{ "packageManager": "pnpm@12.23.0", "devEngines": { "packageManager": { "name": "pnpm", "version": "^12", "onFail": "ignore" } } }"#)]),
     ran,
-    |refused: &ClosureError| matches!(refused, ClosureError::Unmanaged { path, field: Pinned::DevEngines } if path == Path::new("package.json"))
+    |refused: &ClosureError| matches!(refused, ClosureError::Unmanaged { path, field: PackageManagerField::DevEngines } if path == Path::new("package.json"))
 )]
 #[case::dev_engines_entry_of_another_package_manager(
     node("./apps/portfolio"),
     stated(workspace(), &[("package.json", r#"{ "devEngines": { "packageManager": { "name": "npm", "version": "^11" } } }"#)]),
     ran,
-    |refused: &ClosureError| matches!(refused, ClosureError::Unmanaged { path, field: Pinned::DevEngines } if path == Path::new("package.json"))
+    |refused: &ClosureError| matches!(refused, ClosureError::Unmanaged { path, field: PackageManagerField::DevEngines } if path == Path::new("package.json"))
 )]
 #[case::dev_engines_range_its_lockfile_records_no_version_of(
     node("./apps/portfolio"),
@@ -794,10 +794,10 @@ fn dotnet_sdk_is_the_band_global_json_rolls_forward_to(#[case] global: Option<&s
 }
 
 #[rstest]
-#[case::patch_with_no_pin_in_its_band(r#"{ "sdk": { "version": "10.0.100" } }"#, semver::Version::new(10, 0, 100), Roll::Patch)]
-#[case::disable_at_a_version_no_pin_holds(r#"{ "sdk": { "version": "10.0.403", "rollForward": "disable" } }"#, semver::Version::new(10, 0, 403), Roll::Disable)]
-#[case::latest_minor_above_every_pin(r#"{ "sdk": { "version": "11.1.100", "rollForward": "latestMinor" } }"#, semver::Version::new(11, 1, 100), Roll::LatestMinor)]
-fn dotnet_sdk_no_pin_satisfies_is_refused_with_its_version_and_roll(#[case] global: &str, #[case] stated: semver::Version, #[case] rolled: Roll) -> Result<(), Refusal> {
+#[case::patch_with_no_pin_in_its_band(r#"{ "sdk": { "version": "10.0.100" } }"#, semver::Version::new(10, 0, 100), RollForward::Patch)]
+#[case::disable_at_a_version_no_pin_holds(r#"{ "sdk": { "version": "10.0.403", "rollForward": "disable" } }"#, semver::Version::new(10, 0, 403), RollForward::Disable)]
+#[case::latest_minor_above_every_pin(r#"{ "sdk": { "version": "11.1.100", "rollForward": "latestMinor" } }"#, semver::Version::new(11, 1, 100), RollForward::LatestMinor)]
+fn dotnet_sdk_no_pin_satisfies_is_refused_with_its_version_and_roll(#[case] global: &str, #[case] stated: semver::Version, #[case] rolled: RollForward) -> Result<(), Refusal> {
     let read = read(&project("./apps/api/Api.csproj")?, &solution(Some(global)), sdk);
     assert_matches!(read, Err(Read::Closure(ClosureError::Unrolled { path, version, roll })) if path == Path::new("global.json") && version == stated && roll == rolled, "{global}");
     Ok(())

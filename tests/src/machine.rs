@@ -1,5 +1,5 @@
 use rstest::rstest;
-use zirbana_planner::docker::access::RELEASE;
+use zirbana_docker::RELEASE;
 use zirbana_planner::machine::{Docker, Held, Login, Step, baseline};
 
 #[rstest]

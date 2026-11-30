@@ -9,12 +9,9 @@ use futures::TryStreamExt as _;
 use rstest::rstest;
 use tempfile::TempDir;
 use tokio::process::Command;
-use zirbana_catalog::{Build, Dockerfile, dockerfile};
+use zirbana_docker::{Docker, dialed, observe_daemon, reached};
 use zirbana_document::{Base, SOURCE};
-use zirbana_drivers::DriverError;
-use zirbana_drivers::docker::solve::{App, built, solved};
-use zirbana_drivers::docker::{Docker, daemon, dialed, reached};
-use zirbana_drivers::git::{Snapshot, served, snapshot};
+use zirbana_image::{App, Build, Dockerfile, ImageError, Snapshot, built, dockerfile, serve_repository, snapshot, solved};
 
 use crate::bases_build_an_app::{NODE, Trial, package, paths, ran, read, stated};
 use crate::ssh_reaches_docker_on_a_machine::machine;
@@ -44,9 +41,9 @@ async fn committed() -> Result<(TempDir, Snapshot), Trial> {
 
 async fn filed(taken: &Snapshot, name: &str) -> Result<String, Trial> {
     let files = Build::Files { folder: Path::new("./apps/docs/public") };
-    let (file, held) = (dockerfile(&files), served(taken).await?);
+    let (file, held) = (dockerfile(&files), serve_repository(taken).await?);
     let (_home, docker) = local_docker().await?;
-    let platform = daemon(&docker).await?.platform;
+    let platform = observe_daemon(&docker).await?.platform;
     let app = App { dockerfile: &file, builder: &platform, platform: &platform, snapshot: taken, served: &held, env: &BTreeMap::new(), rebuild: "0", name };
     Ok(built(&docker, &app).await?.to_string())
 }
@@ -80,8 +77,8 @@ async fn a_base_image_the_daemon_holds_no_image_of_is_pulled_before_the_solve() 
     assert_matches!(unheld, Err(Error::DockerResponseServerError { status_code: 404, message: _ }), "the daemon holds no image of `{BASE}` before the build");
     let (_committed, taken) = committed().await?;
     let file = Dockerfile { text: format!("FROM scratch AS src\nARG {SOURCE}\nADD ${{{SOURCE}}} /\nFROM {BASE}\nCOPY --from=src notes.txt /\n"), bases: BTreeSet::from([BASE]) };
-    let served = served(&taken).await?;
-    let platform = daemon(&docker).await?.platform;
+    let served = serve_repository(&taken).await?;
+    let platform = observe_daemon(&docker).await?.platform;
     let app = App { dockerfile: &file, builder: &platform, platform: &platform, snapshot: &taken, served: &served, env: &BTreeMap::new(), rebuild: "0", name: NAME };
     let made = built(&docker, &app).await;
     let held = (docker.inspect_image(NAME).await.map(|inspected| inspected.id), docker.inspect_image(BASE).await.map(drop));
@@ -136,13 +133,13 @@ const BUSYBOX: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b08
 async fn a_build_refused_answers_its_refusal_and_names_no_image(#[case] step: &str) -> Result<(), Failure> {
     const NAME: &str = "zirbana-trial-bases:refused-step";
     let docker = reached(&guested().await?)?;
-    let platform = daemon(&docker).await?.platform;
+    let platform = observe_daemon(&docker).await?.platform;
     let refused = solved(&docker, &format!("FROM {BUSYBOX}\n{step}\n"), [BUSYBOX], &platform, &platform, HashMap::new(), NAME).await;
     let named = docker.inspect_image(NAME).await.map(drop);
     removed(&docker, NAME).await?;
     assert_matches!(
         (&refused, named),
-        (Err(DriverError::Unsolved { name, source: _ }), Err(Error::DockerResponseServerError { status_code: 404, message: _ })) if name == NAME,
+        (Err(ImageError::Unsolved { name, source: _ }), Err(Error::DockerResponseServerError { status_code: 404, message: _ })) if name == NAME,
         "a solve with no session refuses a secret mount as it refuses a failing step, by `BuildKit`'s status, and names no image: {refused:?}"
     );
     Ok(())

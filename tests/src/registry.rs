@@ -7,9 +7,7 @@ use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::error::Category;
 use url::Url;
 use zirbana_document::{Refusal, Registry, Rule};
-use zirbana_planner::docker::registry::{Ask, Authorization, Next, Unread, answered};
-use zirbana_planner::docker::{Pull, Signer};
-use zirbana_types::{AuthConfig, AuthConfigError, Credential, Unpaired};
+use zirbana_image::{Ask, AuthConfig, AuthConfigError, Authenticated, Authorization, Credential, Next, RegistryAuth, Unpaired, Unread, answered};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -127,7 +125,7 @@ fn anonymous_bearer(url: Url) -> Ask<'static> { Ask::Manifest { authorization: S
 fn a_manifest_answered_anonymously_is_read_at_one_digest(#[case] asked: fn(Url) -> Ask<'static>, #[case] text: &str, #[case] want: &str) -> Result<(), Failure> {
     let (config, stated) = (held()?, answer(StatusCode::OK, &[("docker-content-digest", DIGEST)], "")?);
     let read = answered(&text.parse::<Reference>()?, &config, &asked(Url::parse(TOKEN)?), &stated);
-    assert_matches!(read, Ok(Next::Pull(Pull::Anonymous { digest })) if digest.as_ref() == want, "{text}: a tag at the digest its registry states, a digest at its own, and no credential though one is held");
+    assert_matches!(read, Ok(Next::Authenticated(Authenticated::Anonymous { digest })) if digest.as_ref() == want, "{text}: a tag at the digest its registry states, a digest at its own, and no credential though one is held");
     Ok(())
 }
 
@@ -235,7 +233,7 @@ fn an_anonymous_refusal_with_no_credential_of_its_host_held_is_a_pull_that_host_
 ) -> Result<(), Failure> {
     let (config, refused, ghcr) = (AuthConfig::default(), answer(status, headers, "")?, Registry::try_new("ghcr.io")?);
     let read = answered(&TAGGED.parse::<Reference>()?, &config, &asked(Url::parse(TOKEN)?), &refused);
-    assert_matches!(read, Ok(Next::Pull(Pull::Unauthorized { host })) if host == ghcr, "{status} under {headers:?}");
+    assert_matches!(read, Ok(Next::Authenticated(Authenticated::Unauthorized { host })) if host == ghcr, "{status} under {headers:?}");
     Ok(())
 }
 
@@ -255,11 +253,11 @@ fn a_token_granted_to_the_held_credential_is_borne_under_that_credential() -> Re
 fn a_manifest_read_under_the_held_credential_is_a_pull_signed_by_its_host() -> Result<(), Failure> {
     let (config, credential, reference) = (held()?, aladdin()?, TAGGED.parse::<Reference>()?);
     let stated = answer(StatusCode::OK, &[("docker-content-digest", DIGEST)], "")?;
-    let want = Pull::Signed { digest: DIGEST.parse()?, signer: Signer { host: Registry::try_new("ghcr.io")?, credential: aladdin()? } };
+    let want = Authenticated::Signed { digest: DIGEST.parse()?, signer: RegistryAuth { host: Registry::try_new("ghcr.io")?, credential: aladdin()? } };
     let bearer = Authorization::Bearer { token: SecretString::from("abc"), url: Url::parse(TOKEN)?, credential: Some(&credential) };
     let signed = [Ask::Manifest { authorization: Some(Authorization::Basic { credential: &credential }) }, Ask::Manifest { authorization: Some(bearer) }];
     for asked in &signed {
-        assert_matches!(answered(&reference, &config, asked, &stated), Ok(Next::Pull(pull)) if pull == want, "{asked:?}");
+        assert_matches!(answered(&reference, &config, asked, &stated), Ok(Next::Authenticated(pull)) if pull == want, "{asked:?}");
     }
     Ok(())
 }

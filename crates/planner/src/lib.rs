@@ -1,8 +1,7 @@
-#![feature(default_field_values, deref_patterns, iter_next_chunk)]
+#![feature(deref_patterns)]
 
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
-pub mod docker;
 mod error;
 pub mod machine;
 pub mod plan;
@@ -13,4 +12,4 @@ pub mod variables;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use error::{Held, Holder, PlannerError};
+pub use error::PlannerError;

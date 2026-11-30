@@ -13,15 +13,10 @@ use bollard::models::VolumeCreateRequest;
 use nonempty_collections::{NEVec, nev};
 use tempfile::TempDir;
 use tokio::time::{self, Instant};
+use zirbana_docker::{DockerError, Guest, RELEASE, carried, endpoint, file, guest, observe_guest, prepared, reached};
 use zirbana_document::{Docker, Os, Size};
-use zirbana_drivers::docker::guest::{carried, observed, prepared};
-use zirbana_drivers::docker::reached;
 use zirbana_drivers::{DriverError, locked};
 use zirbana_plan::{EngineHome, Own, kept};
-use zirbana_planner::PlannerError;
-use zirbana_planner::docker::access::RELEASE;
-use zirbana_planner::docker::endpoint;
-use zirbana_planner::docker::guest::{Guest, file, guest};
 
 use crate::support::awaited;
 
@@ -32,11 +27,11 @@ enum Unseen {
     #[error(transparent)]
     Driver(#[from] DriverError),
     #[error("the guest's programs were not installed: {0:?}")]
-    Prepared(NEVec<DriverError>),
+    Prepared(NEVec<DockerError>),
     #[error(transparent)]
-    Planned(#[from] PlannerError),
+    Docker(#[from] DockerError),
     #[error(transparent)]
-    Docker(#[from] bollard::errors::Error),
+    Api(#[from] bollard::errors::Error),
     #[error(transparent)]
     Exited(#[from] ExitStatusError),
     #[error(transparent)]
@@ -45,8 +40,8 @@ enum Unseen {
     Io(#[from] io::Error),
 }
 
-impl From<NEVec<DriverError>> for Unseen {
-    fn from(value: NEVec<DriverError>) -> Self { Self::Prepared(value) }
+impl From<NEVec<DockerError>> for Unseen {
+    fn from(value: NEVec<DockerError>) -> Self { Self::Prepared(value) }
 }
 
 #[tokio::test]
@@ -118,7 +113,7 @@ fn the_guest_is_made_restarted_and_started_under_its_home() -> Result<(), Unseen
         read.or_else(|error| if matches!(error.kind(), ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset) { Ok(String::new()) } else { Err(error) })
     };
     let (small, smaller) = (sized(2, 2 << 30), sized(1, 3 << 29));
-    let planned = |docker: &Docker| Ok::<_, Unseen>(guest(docker, &resolved, runtime.block_on(observed(home.0.path(), path))?.as_deref(), true)?);
+    let planned = |docker: &Docker| Ok::<_, Unseen>(guest(docker, &resolved, runtime.block_on(observe_guest(home.0.path(), path))?.as_deref(), true)?);
     let carry = |needed: &Guest, docker: &Docker, script: &str| runtime.block_on(carried(needed, &file(docker, NonZero::<usize>::MIN, NonZero::<u64>::MIN, script), home.0.path(), path));
     let printed = |arguments: &[&str]| home.ran(arguments).map(|output| String::from_utf8_lossy(&output.stdout).trim_end().to_owned());
     let listed = || printed(&["list", "--format", "{{.Status}} {{.CPUs}} {{.Memory}}", "zirbana"]);

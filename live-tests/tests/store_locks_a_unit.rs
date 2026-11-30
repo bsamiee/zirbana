@@ -8,6 +8,8 @@ use age::x25519::Identity;
 use aws_sdk_s3::Client;
 use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region, RequestChecksumCalculation};
 use aws_sdk_s3::primitives::ByteStreamError;
+use aws_smithy_http_client::tls::Provider;
+use aws_smithy_http_client::tls::rustls_provider::CryptoMode;
 use http_body_util::BodyExt as _;
 use hyper::body::Bytes;
 use hyper::{Method, Request, StatusCode};
@@ -25,7 +27,7 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
 use zirbana_document::{Name, Refusal};
 use zirbana_plan::StateUnit;
-use zirbana_state::{Holder, ObjectKind, StateError, Store, checked, listed, locked, object, opened, reached, released, sealed, unlocked};
+use zirbana_state::{Holder, ObjectKind, StateError, Store, object};
 use zirbana_vendors::{VendorsError, cloudflare};
 
 use crate::support::built;
@@ -74,7 +76,7 @@ enum Untried {
 async fn r2(backend: Name, token: &SecretString) -> Result<Store, Untried> {
     let verified = cloudflare::verify_token(token).await?;
     let (named, secret) = (zirbana_state::bucket(&backend), SecretString::from(hex::encode(hmac_sha256::Hash::hash(token.expose_secret().as_bytes()))));
-    Ok(reached(backend, named, cloudflare::endpoint(&verified.account), cloudflare::REGION.to_owned(), verified.id, &secret))
+    Ok(Store::new(backend, named, cloudflare::endpoint(&verified.account), cloudflare::REGION.to_owned(), verified.id, &secret))
 }
 
 #[expect(clippy::disallowed_methods, reason = "A vendor's credential reaches a trial through the variables its secret stores hold, which no argument of a test carries")]
@@ -83,6 +85,7 @@ fn variable(name: &'static str) -> Result<String, Untried> { std::env::var(name)
 fn own(endpoint: &str, bucket: String, region: &str, id: &str, secret: &str) -> Own {
     let config = aws_sdk_s3::Config::builder()
         .behavior_version(BehaviorVersion::latest())
+        .http_client(aws_smithy_http_client::Builder::new().tls_provider(Provider::Rustls(CryptoMode::AwsLc)).build_https())
         .endpoint_url(endpoint)
         .region(Region::new(region.to_owned()))
         .credentials_provider(Credentials::new(id, secret, None, None, "trial"))
@@ -124,7 +127,7 @@ async fn unmade(own: &Own) -> Result<(), Untried> {
 }
 
 async fn removed(store: &Store, own: &Own, backend: &Name) -> Result<(), Untried> {
-    for object in listed(store, &format!("{backend}/")).await? {
+    for object in store.list(&format!("{backend}/")).await? {
         own.client.delete_object().bucket(&own.bucket).key(object).send().await.map_err(aws_sdk_s3::Error::from).map_err(Box::new)?;
     }
     Ok(())
@@ -148,31 +151,31 @@ async fn on_r2_two_runs_at_once_hold_one_lock_and_each_object_sits_sealed_to_the
     let (ann, bob, carl, root) = (run("ann")?, run("bob")?, run("carl")?, Identity::generate());
     let [credentials, state, lock] = [ObjectKind::Credentials, ObjectKind::State, ObjectKind::Lock].map(|kept| object(&backend, &unit, kept));
     let ran = Box::pin(async {
-        checked(&store).await?;
-        let raced = tokio::join!(locked(&store, unit.clone(), &ann), locked(&store, unit.clone(), &bob));
-        let late = locked(&store, unit.clone(), &carl).await;
-        sealed(&store, &credentials, &root, CREDENTIALS).await?;
-        sealed(&store, &state, &root, STATE).await?;
+        store.check().await?;
+        let raced = tokio::join!(store.lock(unit.clone(), &ann), store.lock(unit.clone(), &bob));
+        let late = store.lock(unit.clone(), &carl).await;
+        store.seal(&credentials, &root, CREDENTIALS).await?;
+        store.seal(&state, &root, STATE).await?;
         let at_rest = at_rest(&own, &credentials).await?;
-        let read = [opened(&store, &credentials, &root).await?, opened(&store, &state, &root).await?];
-        let foreign = opened(&store, &credentials, &Identity::generate()).await;
-        let unwritten = opened(&store, &object(&backend, &unit, ObjectKind::History(Timestamp::now())), &root).await?;
-        let held = listed(&store, &format!("{backend}/{unit}/")).await?;
+        let read = [store.open(&credentials, &root).await?, store.open(&state, &root).await?];
+        let foreign = store.open(&credentials, &Identity::generate()).await;
+        let unwritten = store.open(&object(&backend, &unit, ObjectKind::History(Timestamp::now())), &root).await?;
+        let held = store.list(&format!("{backend}/{unit}/")).await?;
         let (winner, refused) = match raced {
             (Ok(holding), lost @ Err(_)) => (holding, (&ann, lost)),
             (lost @ Err(_), Ok(holding)) => (holding, (&bob, lost)),
             (Ok(one), Ok(other)) => {
-                released(&store, one).await?;
-                released(&store, other).await?;
+                store.release(one).await?;
+                store.release(other).await?;
                 return Err::<_, Untried>(Untried::Doubled);
             }
             (Err(one), Err(_)) => return Err(one.into()),
         };
-        let unheld = unlocked(&store, unit.clone()).await?.transpose()?;
-        let next = locked(&store, unit.clone(), &carl).await?;
-        let outdated = released(&store, winner).await;
-        released(&store, next).await?;
-        let left = listed(&store, &format!("{backend}/")).await?;
+        let unheld = store.unlock(unit.clone()).await?.transpose()?;
+        let next = store.lock(unit.clone(), &carl).await?;
+        let outdated = store.release(winner).await;
+        store.release(next).await?;
+        let left = store.list(&format!("{backend}/")).await?;
         Ok((refused, late, at_rest, read, foreign, unwritten, held, unheld, outdated, left))
     })
     .await;
@@ -224,10 +227,10 @@ async fn unlock_removes_a_crashed_run_s_lock_on_r2_and_prints_its_holder_then_fi
     let store = r2(backend.clone(), &SecretString::from(token.clone())).await?;
     let unit = StateUnit::Environment(Name::try_new("production")?);
     let ran = async {
-        let left = locked(&store, unit.clone(), &crashed).await?;
+        let left = store.lock(unit.clone(), &crashed).await?;
         let cleared = unlocking().await?;
         let absent = unlocking().await?;
-        released(&store, locked(&store, unit.clone(), &run("bob")?).await?).await?;
+        store.release(store.lock(unit.clone(), &run("bob")?).await?).await?;
         Ok::<_, Untried>((left, cleared, absent))
     }
     .await;
@@ -252,8 +255,8 @@ async fn on_b2_the_store_is_refused_by_name_and_nothing_is_written() -> Result<(
     let region = endpoint.split('.').nth(1).ok_or_else(|| io::Error::other(format!("`{endpoint}` names no region as `s3.<region>.backblazeb2.com`")))?.to_owned();
     let (id, secret) = (variable("BACKBLAZE_ACCESS_KEY_ID")?, variable("BACKBLAZE_SECRET_ACCESS_KEY")?);
     let (own, backend) = (own(&endpoint, name.clone(), &region, &id, &secret), backend()?);
-    let store = reached(backend.clone(), name.clone(), endpoint, region, id, &SecretString::from(secret));
-    let ran = async { Ok::<_, Untried>((checked(&store).await, locked(&store, StateUnit::Account, &run("ann")?).await, listed(&store, &format!("{backend}/")).await?)) }.await;
+    let store = Store::new(backend.clone(), name.clone(), endpoint, region, id, &SecretString::from(secret));
+    let ran = async { Ok::<_, Untried>((store.check().await, store.lock(StateUnit::Account, &run("ann")?).await, store.list(&format!("{backend}/")).await?)) }.await;
     let cleaned = removed(&store, &own, &backend).await;
     let ((check, lock, left), ()) = (ran?, cleaned?);
 

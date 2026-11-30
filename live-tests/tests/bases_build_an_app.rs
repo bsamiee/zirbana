@@ -8,12 +8,9 @@ use nonempty_collections::NEVec;
 use rstest::rstest;
 use tempfile::TempDir;
 use tokio::process::Command;
-use zirbana_catalog::{Build, Closure, ClosureError, Dockerfile, Evaluation, closure, dockerfile, reading, rebuild};
+use zirbana_docker::{At, Docker, DockerError, observe_daemon, reached};
 use zirbana_document::{Base, Crate, Dotnet, Folder, Package};
-use zirbana_drivers::docker::context::evaluated;
-use zirbana_drivers::docker::solve::{App, built};
-use zirbana_drivers::docker::{Docker, daemon, reached};
-use zirbana_drivers::{At, DriverError, git};
+use zirbana_image::{App, Build, Closure, ClosureError, Dockerfile, Evaluation, ImageError, built, closure, dockerfile, evaluated, reading, rebuild, serve_repository, snapshot};
 use zirbana_plan::{EngineHome, Own, kept};
 
 use crate::support::endpoint::guested;
@@ -28,19 +25,21 @@ pub(crate) enum Trial {
     #[error(transparent)]
     Docker(#[from] bollard::errors::Error),
     #[error(transparent)]
-    Build(#[from] DriverError),
+    Engine(#[from] DockerError),
+    #[error(transparent)]
+    Build(#[from] ImageError),
     #[error("the evaluation failed: {0:?}")]
-    Evaluated(NEVec<DriverError>),
+    Evaluated(NEVec<ImageError>),
     #[error("the snapshot failed: {0:?}")]
-    Snapshot(NEVec<DriverError>),
+    Snapshot(NEVec<ImageError>),
     #[error(transparent)]
     Closure(#[from] ClosureError),
     #[error(transparent)]
     Listed(#[from] serde_path_to_error::Error<serde_json::Error>),
 }
 
-impl From<NEVec<DriverError>> for Trial {
-    fn from(value: NEVec<DriverError>) -> Self { Self::Snapshot(value) }
+impl From<NEVec<ImageError>> for Trial {
+    fn from(value: NEVec<ImageError>) -> Self { Self::Snapshot(value) }
 }
 
 pub(crate) const NODE: &[&str] = &[
@@ -74,7 +73,7 @@ const LONE: &[&str] = &["package.json", "pnpm-lock.yaml", "build.js"];
 
 const IMAGE: &str = "public.ecr.aws/docker/library/debian:13.8-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0";
 
-async fn snapshot(case: &str, files: &[&str]) -> Result<BTreeMap<String, Vec<u8>>, Trial> {
+async fn fixture(case: &str, files: &[&str]) -> Result<BTreeMap<String, Vec<u8>>, Trial> {
     let mut snapshot = BTreeMap::new();
     for path in files {
         let bytes = fs_err::tokio::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/bases_build_an_app").join(case).join(path)).await?;
@@ -104,13 +103,13 @@ pub(crate) async fn served(
 ) -> Result<(String, Stated), Trial> {
     let root = TempDir::new()?;
     let repository = root.path().join("mono");
-    let snapshot = snapshot(case, files).await?;
-    for (path, bytes) in &snapshot {
+    let fixture = fixture(case, files).await?;
+    for (path, bytes) in &fixture {
         let file = repository.join(path);
         fs_err::tokio::create_dir_all(file.parent().ok_or_else(|| io::Error::other("a path has a folder"))?).await?;
         fs_err::tokio::write(file, bytes).await?;
     }
-    let (dockerfile, paths) = generated(&snapshot).await?;
+    let (dockerfile, paths) = generated(&fixture).await?;
     let git_command = |arguments: &[&str]| {
         let mut command = Command::new("git");
         command.current_dir(&repository).args(arguments);
@@ -119,7 +118,7 @@ pub(crate) async fn served(
     ran(&mut git_command(&["init", "--quiet"])).await?;
     ran(&mut git_command(&["add", "--all"])).await?;
     ran(&mut git_command(&["-c", "user.name=zirbana-trial", "-c", "user.email=trial@zirbana.invalid", "commit", "--quiet", "--message", "snapshot"])).await?;
-    let taken = git::snapshot(root.path(), &repository, Vec::new()).await?;
+    let taken = snapshot(root.path(), &repository, Vec::new()).await?;
     let (head, tree, epoch) =
         (ran(&mut git_command(&["rev-parse", "HEAD"])).await?, ran(&mut git_command(&["rev-parse", "HEAD:"])).await?, ran(&mut git_command(&["log", "-1", "--format=%ct"])).await?);
     let mut trees = BTreeMap::new();
@@ -129,8 +128,8 @@ pub(crate) async fn served(
     }
     let (env, tag) = (BTreeMap::new(), format!("zirbana-trial-bases:{case}"));
     let rebuild = rebuild(&dockerfile.text, &env, &trees);
-    let serving = git::served(&taken).await?;
-    let platform = daemon(docker).await?.platform;
+    let serving = serve_repository(&taken).await?;
+    let platform = observe_daemon(docker).await?.platform;
     let app = App { dockerfile: &dockerfile, builder: &platform, platform: &platform, snapshot: &taken, served: &serving, env: &env, rebuild: &rebuild, name: &tag };
     let id = built(docker, &app).await?.to_string();
     let labels = BTreeMap::from([("org.opencontainers.image.revision", head), ("zirbana.build", rebuild), ("zirbana.tree", tree)]).into_iter().map(|(key, value)| (key.to_owned(), value)).collect();
@@ -187,7 +186,7 @@ async fn uv_and_dotnet_closures_their_tool_reads_in_a_container_are_the_ones_the
     #[case] root: &str,
     #[case] stated: [BTreeSet<String>; 3],
 ) -> Result<(), Failure> {
-    let read = read(&reached(&guested().await?)?, &base, &snapshot(case, files).await?).await?;
+    let read = read(&reached(&guested().await?)?, &base, &fixture(case, files).await?).await?;
     assert_eq!((read.root.as_str(), [read.files, read.manifests, read.sources]), (root, stated), "the {case} tool lists the app's own closure and every member");
     Ok(())
 }
@@ -199,7 +198,7 @@ struct Project {
 
 #[tokio::test]
 async fn pnpm_closure_equals_what_pnpm_lists_of_the_apps_dependencies() -> Result<(), Failure> {
-    let (docker, snapshot, home) = (reached(&guested().await?)?, snapshot("node", NODE).await?, TempDir::new()?);
+    let (docker, snapshot, home) = (reached(&guested().await?)?, fixture("node", NODE).await?, TempDir::new()?);
     let read = read(&docker, &Base::Node(package("./apps/portfolio")), &snapshot).await?;
     let files = snapshot.iter().map(|(path, bytes)| (path.as_str(), bytes.as_slice())).collect();
     let script = "npm install --global pnpm@12.23.0 >/dev/null 2>&1 && pnpm --filter '{./apps/portfolio}...' list --json --depth -1";
@@ -235,7 +234,7 @@ async fn a_failed_evaluation_names_its_exit_and_what_it_said_and_keeps_no_readin
     let failed = evaluated(&docker, EngineHome::User(home.path()), failing()).await;
     assert_matches!(
         &failed,
-        Err(failures) if matches!(failures.split_first(), (DriverError::Exited { at: At::Container(_), command: "sh -c 'echo printed; echo said >&2; exit 3'", status: 3, said: "said\n" }, [])),
+        Err(failures) if matches!(failures.split_first(), (ImageError::Exited { at: At::Container(_), command: "sh -c 'echo printed; echo said >&2; exit 3'", status: 3, said: "said\n" }, [])),
         "exit 3 with its standard error alone, the command quoted as a shell reads it"
     );
     let stored = fs_err::tokio::try_exists(kept(EngineHome::User(home.path()), Own::Reading { key: &reading(&failing()) })).await?;

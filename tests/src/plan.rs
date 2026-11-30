@@ -6,13 +6,12 @@ use bollard_stubs::models::{ContainerCreateBody, ContainerUpdateBody, NetworkCre
 use nonempty_collections::{NEVec, nev};
 use oci_spec::OciSpecError;
 use rstest::rstest;
+use zirbana_docker::{Guest, Steps, Wanted};
 use zirbana_document::{DocumentError, Refusal, Registry, Scope, Secret, Subject, literal};
+use zirbana_image::{AuthConfig, AuthConfigError, Image, ImageSource, RegistryAuth, selector};
 use zirbana_plan::{EngineHome, placed, unheld};
-use zirbana_planner::docker::guest::Guest;
-use zirbana_planner::docker::{self, Image, Steps, Wanted};
 use zirbana_planner::plan::{Install, Local, Plan, installed};
 use zirbana_planner::supervisor::{Act, Change, File, Kind, State, tend};
-use zirbana_types::{AuthConfig, AuthConfigError};
 
 use crate::document::decode;
 
@@ -44,13 +43,13 @@ enum Failure {
 
 // --- [FIXTURES]
 
-fn signed(reference: &str, host: &str) -> Result<docker::Route, Failure> {
+fn signed(reference: &str, host: &str) -> Result<ImageSource, Failure> {
     let held = r#"{"auths":{"ghcr.io":{"auth":"QWxhZGRpbjpvcGVuIHNlc2FtZQ=="}}}"#.parse::<AuthConfig>()?;
     let credential = held.auths.into_values().next().ok_or(Failure::Unheld)?;
-    Ok(docker::Route::Registry { reference: reference.to_owned(), signer: Some(docker::Signer { host: Registry::try_new(host)?, credential }) })
+    Ok(ImageSource::Registry { reference: reference.to_owned(), signer: Some(RegistryAuth { host: Registry::try_new(host)?, credential }) })
 }
 
-fn unsigned(reference: String) -> docker::Route { docker::Route::Registry { reference, signer: None } }
+fn unsigned(reference: String) -> ImageSource { ImageSource::Registry { reference, signer: None } }
 
 // --- [SECRETS]
 
@@ -106,7 +105,7 @@ fn guest_line_names_what_the_guest_needs_first(#[case] guest: Guest, #[case] act
     let timer = Change { name: "zirbana.tend".to_owned(), scope: Scope::User, act: Act::Unchanged, upload: None, ready: None };
     let install = Install { version: "1.4.2".to_owned(), differs: false, timer };
     let containers = Some(Steps { prepared: Vec::new(), waves: Vec::new(), cleared: Vec::new() });
-    let plan = Plan::Local(Local { guest: Some(guest), restarted: Vec::new(), install: vec![install], containers, daemons: Vec::new() });
+    let plan = Plan::Local(Local { guest: Some(guest), restarted: Vec::new(), install: vec![install], acquisitions: Vec::new(), containers, daemons: Vec::new() });
     let Guested { guest: said } = serde_path_to_error::deserialize(serde_json::to_value(&plan)?)?;
     assert_eq!((plan.to_string().lines().next().map(str::to_owned), said), (Some(format!("guest: {act}")), act.to_owned()), "{plan:?}");
     Ok(())
@@ -116,28 +115,30 @@ fn guest_line_names_what_the_guest_needs_first(#[case] guest: Guest, #[case] act
 fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Failure> {
     let change = |name: &str, scope, act| Change { name: name.to_owned(), scope, act, upload: None, ready: None };
     let member = "sha256:5dc9978190a960d97093daa31428391acc282501de334a24f7b73d58063d901e";
-    let blank = Image { name: String::new(), digest: member.parse()?, routes: nev![unsigned(String::new())] };
+    let blank = selector(&Image { name: String::new(), digest: member.parse()?, routes: nev![unsigned(String::new())] });
     let wanted = |name: &str| Wanted { name: name.to_owned(), body: ContainerCreateBody::default(), started: true, gate: None, image: blank.clone(), uploads: Vec::new() };
     let routes = nev![unsigned(format!("ghcr.io/bsamiee/zirbana-postgres:19@{member}")), unsigned(format!("docker.io/bsamiee/zirbana-postgres:19@{member}"))];
     let app = "sha256:9a8b7c6d5e4f30211f2e3d4c5b6a79880f1e2d3c4b5a69788796a5b4c3d2e1f0";
+    let acquisitions = vec![
+        Image { name: member.to_owned(), digest: member.parse()?, routes },
+        Image { name: "ghcr.io/bsamiee/app:1".to_owned(), digest: app.parse()?, routes: nev![signed("ghcr.io/bsamiee/app:1", "ghcr.io")?] },
+    ];
     let containers = Steps {
         prepared: vec![
-            docker::Change::Pull(Image { name: member.to_owned(), digest: member.parse()?, routes }),
-            docker::Change::Pull(Image { name: "ghcr.io/bsamiee/app:1".to_owned(), digest: app.parse()?, routes: nev![signed("ghcr.io/bsamiee/app:1", "ghcr.io")?] }),
-            docker::Change::CreateNetwork(NetworkCreateRequest { name: "zirbana.tools.local".to_owned(), ..NetworkCreateRequest::default() }),
-            docker::Change::CreateVolume { name: "zirbana.tools.local.postgres".to_owned(), body: VolumeCreateRequest::default() },
-            docker::Change::Remove { name: "zirbana.tools.local.old".to_owned() },
+            zirbana_docker::Change::CreateNetwork(NetworkCreateRequest { name: "zirbana.tools.local".to_owned(), ..NetworkCreateRequest::default() }),
+            zirbana_docker::Change::CreateVolume { name: "zirbana.tools.local.postgres".to_owned(), body: VolumeCreateRequest::default() },
+            zirbana_docker::Change::Remove { name: "zirbana.tools.local.old".to_owned() },
         ],
         waves: vec![
             vec![
-                docker::Change::Create(wanted("zirbana.tools.local.postgres")),
-                docker::Change::Recreate(wanted("zirbana.tools.local.cache")),
-                docker::Change::Update { name: "zirbana.tools.local.queue".to_owned(), body: ContainerUpdateBody::default() },
-                docker::Change::Unchanged { name: "zirbana.tools.local.mail".to_owned() },
+                zirbana_docker::Change::Create(wanted("zirbana.tools.local.postgres")),
+                zirbana_docker::Change::Recreate(wanted("zirbana.tools.local.cache")),
+                zirbana_docker::Change::Update { name: "zirbana.tools.local.queue".to_owned(), body: ContainerUpdateBody::default() },
+                zirbana_docker::Change::Unchanged { name: "zirbana.tools.local.mail".to_owned() },
             ],
-            vec![docker::Change::Create(wanted("zirbana.tools.local.postgres-pgbouncer"))],
+            vec![zirbana_docker::Change::Create(wanted("zirbana.tools.local.postgres-pgbouncer"))],
         ],
-        cleared: vec![docker::Change::RemoveNetwork { name: "zirbana.tools.other".to_owned() }],
+        cleared: vec![zirbana_docker::Change::RemoveNetwork { name: "zirbana.tools.other".to_owned() }],
     };
     let removed = BTreeSet::from([PathBuf::from("/etc/systemd/system/zirbana.tools.local.sync.service")]);
     let daemons = vec![
@@ -155,7 +156,7 @@ fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Failur
     ];
     let guest = Guest::Made { running: true, edits: Some(nev![".param.release = \"29.10.1\"".to_owned()]) };
     let restarted = vec!["zirbana.tools.local.cache".to_owned(), "builder".to_owned()];
-    let plan = Plan::Local(Local { guest: Some(guest), restarted, install, containers: Some(containers), daemons });
+    let plan = Plan::Local(Local { guest: Some(guest), restarted, install, acquisitions, containers: Some(containers), daemons });
     let (text, rows) = (plan.to_string(), serde_json::to_string_pretty(&plan)?);
     let shown = [&text, &rows].iter().any(|printed| printed.contains("Aladdin") || printed.contains("open sesame"));
     assert!(!shown, "a pull signed by `ghcr.io` as `Aladdin` with `open sesame` printed {text}{rows}");
@@ -171,7 +172,7 @@ fn local_plan_whose_docker_does_not_answer_plans_its_containers_once_it_does() -
     let change = |name: &str, act| Change { name: name.to_owned(), scope: Scope::User, act, upload: None, ready: None };
     let install = Install { version: "1.4.2".to_owned(), differs: false, timer: change("zirbana.tend", Act::Unchanged) };
     let daemons = vec![vec![change("zirbana.tools.local.sync", Act::Load(BTreeMap::new()))]];
-    let plan = Plan::Local(Local { guest: None, restarted: Vec::new(), install: vec![install], containers: None, daemons });
+    let plan = Plan::Local(Local { guest: None, restarted: Vec::new(), install: vec![install], acquisitions: Vec::new(), containers: None, daemons });
     let rows = serde_json::to_string_pretty(&plan)?;
     insta::with_settings!({ prepend_module_to_snapshot => false }, {
         insta::assert_snapshot!("plan-local-unanswered", plan.to_string());

@@ -3,16 +3,15 @@ use std::collections::BTreeMap;
 
 use bollard::query_parameters::KillContainerOptions;
 use nonempty_collections::{IntoNonEmptyIterator as _, NEVec, NonEmptyIterator as _};
+use zirbana_docker::{Docker, Project, read, written};
 use zirbana_document::postgres::{EngineRole, LIMITS, POOLER, engine_role};
 use zirbana_document::{Generated, Name};
 use zirbana_planner::PlannerError;
-use zirbana_planner::docker::Project;
 use zirbana_shares::postgres::Databases;
 use zirbana_shares::{Instance, Procedure, SharesError, Steps, Wanted};
 use zirbana_state::ShareCredentials;
 
 use crate::DriverError;
-use crate::docker::{Docker, read, written};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -39,7 +38,7 @@ pub async fn planned(
     let input = held(instance, record);
     match procedure {
         Procedure::Postgres => {
-            let limits = read(docker, &container(project, instance, Some(POOLER))?, LIMITS).await?;
+            let limits = read(docker, &container(project, instance, Some(POOLER))?, LIMITS).await.map_err(DriverError::from)?;
             let server = zirbana_shares::postgres::observed(&input, wanted, bound).await.map_err(raised)?;
             let planned = zirbana_shares::postgres::planned(wanted, &server, limits.as_deref()).map_err(|refusals| DriverError::from(SharesError::Refused(refusals)))?;
             Ok(Steps::Databases(planned))
@@ -57,7 +56,7 @@ pub async fn carried(docker: &Docker, project: &Project, instance: &Name, record
             zirbana_shares::postgres::carried(&input, databases).await.map_err(raised)?;
             let Some(file) = limits else { return Ok(()) };
             let pooler = container(project, instance, Some(POOLER))?;
-            written(docker, &pooler, LIMITS, (999, 999), file).await?;
+            written(docker, &pooler, LIMITS, (999, 999), file).await.map_err(DriverError::from)?;
             Ok(docker.kill_container(&pooler, Some(KillContainerOptions { signal: "HUP".to_owned() })).await.map_err(DriverError::from)?)
         }
         Steps::Users(users) => zirbana_shares::valkey::carried(&input, users).await.map_err(raised),
@@ -69,7 +68,7 @@ pub async fn carried(docker: &Docker, project: &Project, instance: &Name, record
 fn raised(failures: NEVec<SharesError>) -> NEVec<DriverError> { failures.into_nonempty_iter().map(DriverError::from).collect() }
 
 fn container(project: &Project, instance: &Name, unit: Option<&str>) -> Result<String, DriverError> {
-    zirbana_planner::docker::unit(project, instance, unit).map_err(|refusal| PlannerError::Plan(zirbana_plan::PlanError::Refused(NEVec::new(refusal))).into())
+    zirbana_docker::unit(project, instance, unit).map_err(|refusal| PlannerError::Plan(zirbana_plan::PlanError::Refused(NEVec::new(refusal))).into())
 }
 
 // --- [COMPOSITION] ---------------------------------------------------------------------

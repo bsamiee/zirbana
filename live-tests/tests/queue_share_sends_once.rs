@@ -12,17 +12,17 @@ use rand::rngs::SysRng;
 use secrecy::ExposeSecret as _;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use sqlx::{Connection as _, PgConnection, PgPool};
+use zirbana_docker::{Docker, DockerError, Formed, Project, ProjectObservation, changed, fronts, network, observe_daemon, observe_project, parts, project, published, reached};
 use zirbana_document::{Category, Member, Name, Os, Refusal, ServiceMode, form};
 use zirbana_drivers::DriverError;
-use zirbana_drivers::docker::{Docker, changed, daemon, observed, reached};
 use zirbana_drivers::share::{carried, planned};
 use zirbana_executor::applied;
-use zirbana_plan::{Instance, Resources, Share, ShareKind, resolved, spelled};
-use zirbana_planner::PlannerError;
-use zirbana_planner::docker::{Formed, Observed, Project, network, parts, project, published};
+use zirbana_image::{ImageError, acquired, acquisitions, image, selector};
+use zirbana_plan::{Front, Instance, Resources, Share, ShareKind, resolved, spelled};
 use zirbana_shares::postgres::{Databases, Row, Step, roles, worked};
-use zirbana_shares::{Procedure, Steps, Wanted};
-use zirbana_state::{CredentialKind, CredentialRequest, Record, StateError, drawn, ported, shared, updated};
+use zirbana_shares::traefik::fronted;
+use zirbana_shares::{Procedure, SharesError, Steps, Wanted};
+use zirbana_state::{CredentialKind, CredentialRequest, Record, StateError, assign_ports, draw_credentials, draw_secrets, update};
 use zirbana_worker::{Disposition, transfer};
 
 use crate::endpoint::guested;
@@ -34,14 +34,18 @@ mod endpoint;
 enum Unstarted {
     #[error("drivers failed: {0:?}")]
     Drivers(NEVec<DriverError>),
-    #[error("planning failed: {0:?}")]
-    Plans(NEVec<PlannerError>),
+    #[error("Docker failed: {0:?}")]
+    Dockers(NEVec<DockerError>),
     #[error("refused: {0:?}")]
     Refused(NEVec<Refusal>),
     #[error(transparent)]
     Document(#[from] zirbana_document::DocumentError),
     #[error(transparent)]
-    Plan(#[from] PlannerError),
+    Docker(#[from] DockerError),
+    #[error(transparent)]
+    Image(#[from] ImageError),
+    #[error(transparent)]
+    Shares(#[from] SharesError),
     #[error(transparent)]
     Store(#[from] StateError),
     #[error(transparent)]
@@ -53,7 +57,7 @@ enum Unstarted {
     #[error(transparent)]
     Worker(#[from] zirbana_worker::WorkerError),
     #[error(transparent)]
-    Docker(#[from] bollard::errors::Error),
+    Api(#[from] bollard::errors::Error),
     #[error(transparent)]
     Io(#[from] io::Error),
 }
@@ -62,8 +66,8 @@ impl From<NEVec<DriverError>> for Unstarted {
     fn from(value: NEVec<DriverError>) -> Self { Self::Drivers(value) }
 }
 
-impl From<NEVec<PlannerError>> for Unstarted {
-    fn from(value: NEVec<PlannerError>) -> Self { Self::Plans(value) }
+impl From<NEVec<DockerError>> for Unstarted {
+    fn from(value: NEVec<DockerError>) -> Self { Self::Dockers(value) }
 }
 
 async fn cleared(docker: &Docker, backend: &Name) -> Result<(), Unstarted> {
@@ -74,7 +78,7 @@ async fn cleared(docker: &Docker, backend: &Name) -> Result<(), Unstarted> {
         }
     }
     let project = project(backend, &Name::try_new("local").map_err(io::Error::other)?);
-    let Observed { containers: held, networks, listed, volumes } = observed(docker, &project, NonZero::<usize>::MIN).await?;
+    let ProjectObservation { containers: held, networks, listed, volumes } = observe_project(docker, &project, NonZero::<usize>::MIN).await?;
     let forced = || Some(RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() });
     let named = held.iter().filter_map(|container| container.name.clone()).chain(listed.into_iter().flat_map(|listed| listed.names.into_iter().flatten()));
     for name in named {
@@ -130,28 +134,32 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
         let (backend, instance, (category, member)) = (Name::try_new(backend)?, Name::try_new("postgres")?, (Category::RelationalDatabase, Member::Postgres));
         cleared(&docker, &backend).await?;
         let project = project(&backend, &Name::try_new("local").map_err(io::Error::other)?);
-        let seen = observed(&docker, &project, CHANGES).await?;
+        let seen = observe_project(&docker, &project, CHANGES).await?;
         let (names, publishing) = (seen.volumes.iter().map(|volume| volume.name.clone()).collect::<BTreeSet<_>>(), published(&seen.containers));
         let stated = form(category, member).ok_or_else(|| io::Error::other("the catalog gives PostgreSQL no machine form"))?;
         let (owned, volume) = (instance.clone(), format!("zirbana.{backend}.local.{instance}"));
-        let (record, ()) = updated(store.path(), &backend, move |record| {
-            let drawn =
-                drawn(record, &[CredentialRequest { instance: owned.clone(), volume: Some(volume.as_str()), secrets: stated.secrets() }], &names, UnwrapErr(SysRng)).map_err(StateError::Lost)?;
+        let (record, ()) = update(store.path(), &backend, move |record| {
+            let drawn = draw_secrets(record, &[CredentialRequest { instance: owned.clone(), volume: Some(volume.as_str()), secrets: stated.secrets() }], &names, UnwrapErr(SysRng))
+                .map_err(StateError::Lost)?;
             let secrets = drawn.instances.get(&owned).map(|drew| &drew.secrets).ok_or_else(|| io::Error::other("the store drew no record of the instance"))?;
             let units = stated.services(&owned, ServiceMode::Deployed, secrets).map_err(|missing| io::Error::other(format!("the store drew no secret the member reads: {missing:?}")))?;
             let ports = units.iter().map(|unit| (&owned, unit.port)).collect::<Vec<_>>();
             let asked = asks.iter().map(|spelling| (spelling.as_str(), CredentialKind::Login));
-            Ok((shared(&ported(&drawn, ports, &publishing, &BTreeSet::new())?.0, &owned, asked, UnwrapErr(SysRng)), ()))
+            Ok((draw_credentials(&assign_ports(&drawn, ports, &publishing, &BTreeSet::new())?.0, &owned, asked, UnwrapErr(SysRng)), ()))
         })
         .await?;
         let kept = record.instances.get(&instance).ok_or_else(|| io::Error::other("the store kept no record of the instance"))?;
         let formed = stated.services(&instance, ServiceMode::Deployed, &kept.secrets).map_err(|missing| io::Error::other(format!("the store kept no secret the member reads: {missing:?}")))?;
-        let part = parts(&project, vec![Formed { instance: instance.clone(), category, member, services: formed, ports: &kept.ports }], &[], &daemon(&docker).await?)?
-            .into_iter()
-            .next()
-            .ok_or_else(|| io::Error::other("`parts` gave no machine of the one part"))?;
-        let steps = zirbana_planner::docker::planned(&project, &[], slice::from_ref(&part), &seen)?;
-        Box::pin(applied(async |change| Box::pin(changed(&docker, change)).await, CHANGES, steps)).await?;
+        let daemon = observe_daemon(&docker).await?;
+        let pinned = image(member, &daemon)?;
+        let formed = vec![Formed { instance: instance.clone(), image: selector(&pinned), category, member, services: formed, ports: &kept.ports }];
+        let fronting = fronts(&formed);
+        let (flags, upload) = fronted(&fronting.iter().map(|(name, port)| Front { name, port: *port }).collect::<Vec<_>>())?;
+        let part = parts(&project, formed, &[], &daemon, &flags, &upload)?.into_iter().next().ok_or_else(|| io::Error::other("`parts` gave no machine of the one part"))?;
+        let steps = zirbana_docker::planned(&project, &[], slice::from_ref(&part), &seen)?;
+        let applying =
+            applied::<_, _, DriverError>(async |pulled| acquired(&docker, &pulled).await, async |change| Box::pin(changed(&docker, change)).await, CHANGES, acquisitions(&steps, [&pinned]), steps);
+        Box::pin(applying).await?;
         Ok(Started { docker, project, backend, record, _store: store })
     }
     async fn login(record: &Record, role: &str, database: &str) -> Result<PgConnection, Unstarted> { Ok(PgConnection::connect_with(&options(record, role, database)?).await?) }

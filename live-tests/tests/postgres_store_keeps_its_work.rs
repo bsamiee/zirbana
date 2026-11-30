@@ -13,11 +13,9 @@ use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use tokio::time::error::Elapsed;
 use tokio::time::{self, Instant};
+use zirbana_docker::{Docker, DockerError, observe_daemon, reached};
 use zirbana_document::{Category, Generated, Member, Name, Refusal, ServiceMode, form};
-use zirbana_drivers::DriverError;
-use zirbana_drivers::docker::{Docker, changed, daemon, reached};
-use zirbana_planner::PlannerError;
-use zirbana_planner::docker::{Change, image};
+use zirbana_image::{ImageError, acquired, image};
 use zirbana_worker::{
     Answer, Channel, Code, Disposition, Envelope, Home, Lease, Open, Opened, Outcome, Poll, PositiveDuration, Reason, Send, Sender, Stop, Swept, Worker, WorkerError, append, install, lift, reopen,
     retire, sweep, transfer, trim, version,
@@ -31,11 +29,11 @@ enum Failed {
     #[error(transparent)]
     Sql(#[from] sqlx::Error),
     #[error(transparent)]
-    Docker(#[from] bollard::errors::Error),
+    Api(#[from] bollard::errors::Error),
     #[error(transparent)]
-    Driver(#[from] DriverError),
+    Docker(#[from] DockerError),
     #[error(transparent)]
-    Plan(#[from] PlannerError),
+    Image(#[from] ImageError),
     #[error(transparent)]
     Refusal(#[from] Refusal),
     #[error(transparent)]
@@ -107,11 +105,11 @@ impl Served {
 
 async fn on<T>(case: &str, run: impl AsyncFnOnce(&Served) -> Result<T, Failed>) -> Result<T, Failed> {
     let docker = reached(&guested().await?)?;
-    let wanted = image(Member::Postgres, &daemon(&docker).await?)?;
+    let wanted = image(Member::Postgres, &observe_daemon(&docker).await?)?;
     let name = format!("zirbana-trial-front-w2-postgres-{case}");
     let unstarted = Served { docker, name, port: 0 };
     unstarted.removed().await?;
-    Box::pin(changed(&unstarted.docker, Change::Pull(wanted.clone()))).await.map_err(|failures| io::Error::other(failures.into_nonempty_iter().reduce(|_, last| last)))?;
+    Box::pin(acquired(&unstarted.docker, &wanted)).await.map_err(|failures| io::Error::other(failures.into_nonempty_iter().reduce(|_, last| last)))?;
     let secrets = BTreeMap::from([(Generated::Password, SecretString::from(PASSWORD))]);
     let machined = form(Category::RelationalDatabase, Member::Postgres).ok_or_else(|| io::Error::other("no machine form of PostgreSQL"))?;
     let instance = unstarted.name.parse::<Name>()?;

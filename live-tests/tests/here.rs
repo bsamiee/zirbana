@@ -16,11 +16,7 @@ use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::time;
-use zirbana_drivers::docker::access::accessed;
-use zirbana_drivers::docker::guest::{carried, observed};
-use zirbana_drivers::docker::reached;
-use zirbana_drivers::{At, DriverError};
-use zirbana_planner::docker::guest::{Guest, LISTED, steps};
+use zirbana_docker::{At, DockerError, Guest, LISTED, accessed, carried, observe_guest, reached, steps};
 
 mod answered;
 mod unmanaged;
@@ -94,7 +90,7 @@ async fn a_socket_with_no_daemon_names_the_command_that_starts_docker() -> io::R
     let reached = accessed(folder.path(), &folder.path().join("docker.sock")).await;
     assert_matches!(
         reached,
-        Err(DriverError::Stopped { socket }) if socket == folder.path().join("docker.sock"),
+        Err(DockerError::Stopped { socket }) if socket == folder.path().join("docker.sock"),
         "a socket file no daemon listens on"
     );
     Ok(())
@@ -121,7 +117,7 @@ async fn a_folder_with_no_guest_is_seen_as_never_made_and_left_as_it_was(#[case]
     for name in made {
         fs_err::tokio::create_dir_all(folder.join(name)).await?;
     }
-    let observation = observed(home.path(), OsStr::new(PATH)).await?;
+    let observation = observe_guest(home.path(), OsStr::new(PATH)).await?;
     let (mut entries, mut left) = (fs_err::tokio::read_dir(&folder).await?, Vec::new());
     while let Some(entry) = entries.next_entry().await? {
         left.push(entry.file_name());
@@ -140,11 +136,11 @@ async fn a_folder_with_no_guest_is_seen_as_never_made_and_left_as_it_was(#[case]
 async fn a_listing_that_ends_other_than_0_is_refused() -> Result<(), Box<dyn core::error::Error>> {
     let home = TempDir::new_in("/tmp")?;
     let folder = stood_in(home.path(), "exit 1")?;
-    let observation = observed(home.path(), OsStr::new(PATH)).await;
+    let observation = observe_guest(home.path(), OsStr::new(PATH)).await;
     let line = format!("{} {}", folder.join("bin/limactl").display(), LISTED.join(" "));
     assert_matches!(
         observation,
-        Err(DriverError::Exited { at: At::Here, command, status: 1, said }) if command == line && said.is_empty(),
+        Err(DockerError::Exited { at: At::Here, command, status: 1, said }) if command == line && said.is_empty(),
         "Lima lists a made guest running or stopped, so another exit is Lima's own failure"
     );
     Ok(())
@@ -163,7 +159,7 @@ async fn a_refused_step_ends_the_rest(#[case] needed: Guest, #[case] bytes: usiz
     let line = format!("{} {spoken}", folder.join("bin/limactl").display());
     assert_matches!(
         outcome,
-        Err(DriverError::Exited { at: At::Here, command, status: 3, said }) if command == line && said.is_empty(),
+        Err(DockerError::Exited { at: At::Here, command, status: 3, said }) if command == line && said.is_empty(),
         "{needed:?}: the refused step's own exit, its line quoted as a shell reads it, where Lima closed its input before a file past the pipe's buffer was written"
     );
     assert_eq!(fs_err::tokio::read_to_string(&seen).await?, format!("{first}\n"), "{needed:?}: no step after the refused one");

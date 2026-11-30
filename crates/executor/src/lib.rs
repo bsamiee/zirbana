@@ -3,9 +3,9 @@ use core::num::NonZero;
 
 use futures::{StreamExt as _, stream};
 use nonempty_collections::NEVec;
+use zirbana_docker::{Change, Guest, Steps};
 use zirbana_document::Scope;
-use zirbana_planner::docker::guest::Guest;
-use zirbana_planner::docker::{Change, Steps};
+use zirbana_image::Image;
 use zirbana_planner::plan::Install;
 use zirbana_planner::supervisor::{self, Act};
 
@@ -18,18 +18,35 @@ pub trait Drivers {
     fn guest(&self, guest: &Guest) -> impl Future<Output = Result<(), Self::Error>> + Send;
     fn copied(&self, version: &str, scope: Scope) -> impl Future<Output = Result<(), Self::Error>> + Send;
     fn supervised(&self, change: &supervisor::Change) -> impl Future<Output = Result<(), Self::Fault>> + Send;
+    fn acquired(docker: &Self::Docker, image: Image) -> impl Future<Output = Result<(), NEVec<Self::Fault>>> + Send;
     fn contained(docker: &Self::Docker, change: Change) -> impl Future<Output = Result<(), NEVec<Self::Fault>>> + Send;
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn applied<F>(contained: impl AsyncFn(Change) -> Result<(), NEVec<F>>, bound: NonZero<usize>, steps: Steps) -> Result<(), NEVec<F>> {
+pub async fn applied<A, C, F>(
+    acquired: impl AsyncFn(Image) -> Result<(), NEVec<A>>,
+    contained: impl AsyncFn(Change) -> Result<(), NEVec<C>>,
+    bound: NonZero<usize>,
+    acquisitions: Vec<Image>,
+    steps: Steps,
+) -> Result<(), NEVec<F>>
+where
+    F: From<A> + From<C>,
+{
+    async fn fanned<T, E, F>(carry: impl AsyncFn(T) -> Result<(), NEVec<E>>, bound: NonZero<usize>, items: Vec<T>) -> Result<(), NEVec<F>>
+    where F: From<E> {
+        let failed = stream::iter(items).map(|item| carry(item)).buffer_unordered(bound.get()).filter_map(async |outcome| outcome.err()).flat_map(stream::iter).map(F::from).collect().await;
+        NEVec::try_from_vec(failed).map_or(Ok(()), Err)
+    }
+    let images = acquisitions.len();
+    fanned(acquired, bound, acquisitions).await?;
+    tracing::info!(images, "acquired the containers' images");
     let Steps { prepared, waves, cleared } = steps;
     let stages = iter::once(prepared).chain(waves).chain([cleared]).map(|mut changes| {
         changes.retain(|change| match change {
             Change::Unchanged { name: _ } => false,
-            Change::Pull(_)
-            | Change::CreateNetwork(_)
+            Change::CreateNetwork(_)
             | Change::RemoveNetwork { name: _ }
             | Change::CreateVolume { name: _, body: _ }
             | Change::Create(_)
@@ -41,8 +58,7 @@ pub async fn applied<F>(contained: impl AsyncFn(Change) -> Result<(), NEVec<F>>,
     });
     for (stage, changes) in stages.enumerate().filter(|(_, changes)| !changes.is_empty()) {
         let count = changes.len();
-        let failed = stream::iter(changes).map(|change| contained(change)).buffer_unordered(bound.get()).filter_map(async |outcome| outcome.err()).flat_map(stream::iter).collect().await;
-        NEVec::try_from_vec(failed).map_or(Ok(()), Err)?;
+        fanned(&contained, bound, changes).await?;
         tracing::info!(stage, changes = count, "carried out a stage of the containers' changes");
     }
     Ok(())
@@ -68,7 +84,7 @@ where D: Drivers {
     drivers.guest(guest).await
 }
 
-pub async fn carried<D>(drivers: &D, bound: NonZero<usize>, install: Vec<Install>, containers: Option<(&D::Docker, Steps)>, daemons: &[Vec<supervisor::Change>]) -> Result<(), D::Error>
+pub async fn carried<D>(drivers: &D, bound: NonZero<usize>, install: Vec<Install>, containers: Option<(&D::Docker, Vec<Image>, Steps)>, daemons: &[Vec<supervisor::Change>]) -> Result<(), D::Error>
 where D: Drivers {
     for Install { version, differs, timer } in install {
         if differs {
@@ -77,8 +93,8 @@ where D: Drivers {
         }
         supervised(drivers, [&timer]).await?;
     }
-    if let Some((docker, steps)) = containers {
-        applied(async |change| D::contained(docker, change).await, bound, steps).await?;
+    if let Some((docker, acquisitions, steps)) = containers {
+        applied(async |image| D::acquired(docker, image).await, async |change| D::contained(docker, change).await, bound, acquisitions, steps).await?;
     }
     for stage in daemons {
         supervised(drivers, stage).await?;

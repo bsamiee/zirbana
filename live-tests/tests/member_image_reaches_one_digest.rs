@@ -18,12 +18,10 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpStream;
 use tokio::process::Command;
 use tokio::time::{self, Instant};
+use zirbana_docker::{Daemon, Docker, Gateway, Store, endpoint, local, observe_daemon};
 use zirbana_document::{Digests, ImageBuild, Member, Pin, pin};
-use zirbana_drivers::DriverError;
-use zirbana_drivers::docker::solve::solved;
-use zirbana_drivers::docker::{Docker, changed, daemon, local};
+use zirbana_image::{Image, ImageError, ImageSource, acquired, image, solved};
 use zirbana_plan::EngineHome;
-use zirbana_planner::docker::{Change, Daemon, Gateway, Image, Route, Store, endpoint, image};
 
 use crate::endpoint::{SYSTEM, guested};
 
@@ -67,7 +65,7 @@ fn built_pin() -> Result<ImageBuild, Error> {
 }
 
 async fn part_image(docker: &Docker) -> Result<(Daemon, Image), Error> {
-    let daemon = daemon(docker).await.map_err(io::Error::other)?;
+    let daemon = observe_daemon(docker).await.map_err(io::Error::other)?;
     let image = image(Member::Postgres, &daemon).map_err(io::Error::other)?;
     Ok((daemon, image))
 }
@@ -176,7 +174,7 @@ async fn with_no_registry_answering_the_parts_image_is_built_to_its_pin_and_crea
     removed(&docker, &[CREATED]).await?;
     unpulled(&docker, &wanted.name).await?;
     let outcome = async {
-        Box::pin(changed(&docker, Change::Pull(wanted.clone()))).await.map_err(|failures| io::Error::other(failures.into_nonempty_iter().reduce(|_, last| last)))?;
+        acquired(&docker, &wanted).await.map_err(|failures| io::Error::other(failures.into_nonempty_iter().reduce(|_, last| last)))?;
         let held = docker.inspect_image(&wanted.name).await?.id;
         let body = ContainerCreateBody { image: Some(wanted.name.clone()), ..ContainerCreateBody::default() };
         docker.create_container(Some(CreateContainerOptions { name: Some(CREATED.to_owned()), ..CreateContainerOptions::default() }), body).await?;
@@ -203,16 +201,16 @@ async fn with_no_registry_answering_the_parts_image_is_built_to_its_pin_and_crea
 async fn a_build_that_reaches_another_digest_is_refused_naming_both() -> Result<(), Error> {
     let (_home, docker) = docker().await?;
     let (_, wanted) = part_image(&docker).await?;
-    let Some(Route::Build { built, platform }) = wanted.routes.iter().last().cloned() else {
+    let Some(ImageSource::Build { built, platform }) = wanted.routes.iter().last().cloned() else {
         return Err(io::Error::other("the part's last route is no build").into());
     };
     let tag = *built.repositories.first();
-    let later = Route::Build { built: ImageBuild { epoch: built.epoch + 1, ..built }, platform };
+    let later = ImageSource::Build { built: ImageBuild { epoch: built.epoch + 1, ..built }, platform };
     unpulled(&docker, &wanted.name).await?;
-    let refused = Box::pin(changed(&docker, Change::Pull(Image { routes: nev![later], ..wanted.clone() }))).await;
+    let refused = acquired(&docker, &Image { routes: nev![later], ..wanted.clone() }).await;
     unpulled(&docker, tag).await?;
     let failures = refused.err().ok_or_else(|| io::Error::other("a build at another epoch passed"))?.into_iter().collect::<Vec<_>>();
-    let [DriverError::Unreproduced { built: reached, pinned }] = &failures else {
+    let [ImageError::Unreproduced { built: reached, pinned }] = &failures else {
         return Err(io::Error::other(format!("{} failures in place of one naming both digests", failures.len())).into());
     };
     assert_eq!((pinned, reached == pinned), (&wanted.digest, false), "the build at another epoch reaches another digest than the pinned one");
@@ -259,8 +257,8 @@ async fn one_index_in_two_registries_is_pulled_from_the_second_where_the_first_i
         let Manifest { layers } = serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(&raw.stdout)).map_err(io::Error::other)?;
         docker.stop_container(first, None).await?;
         unpulled(&docker, id.as_ref()).await?;
-        let routes = nev![Route::Registry { reference: format!("{one}/{REPOSITORY}@{id}"), signer: None }, Route::Registry { reference: format!("{two}/{REPOSITORY}@{id}"), signer: None }];
-        Box::pin(changed(&docker, Change::Pull(Image { routes, ..wanted.clone() }))).await.map_err(|failures| io::Error::other(failures.into_nonempty_iter().reduce(|_, last| last)))?;
+        let routes = nev![ImageSource::Registry { reference: format!("{one}/{REPOSITORY}@{id}"), signer: None }, ImageSource::Registry { reference: format!("{two}/{REPOSITORY}@{id}"), signer: None }];
+        acquired(&docker, &Image { routes, ..wanted.clone() }).await.map_err(|failures| io::Error::other(failures.into_nonempty_iter().reduce(|_, last| last)))?;
         let held = docker.inspect_image(&wanted.name).await?.repo_digests.unwrap_or_default();
         let compressed = layers.iter().map(|Layer { size }| size).sum::<u64>();
         tokio::io::stdout().write_all(format!("{id}: index {} in both, layers {compressed} bytes compressed\n", indexes.0).as_bytes()).await?;

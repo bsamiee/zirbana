@@ -30,13 +30,15 @@ skip                          = [ # One row per older release a dependency's mac
     { crate = "hashbrown@0.16", reason = "clru 0.6.3, the newest, names it under gix-pack 0.78.0, beside the 0.17 of gix-hashtable" },
     { crate = "parking_lot@0.12", reason = "prodash 31.0.1, the newest, names it for `progress-tree`, which gix-hash and gix-odb turn on through gix-utils' `progress`, beside the 0.13 of gix" },
     { crate = "lock_api@0.4", reason = "parking_lot 0.12's, beside the 0.5 of parking_lot 0.13" },
-    { crate = "base64@0.22", reason = "bollard 0.21.1, tonic 0.14.9, http-auth 0.1.10, and sqlx at transact-rs/sqlx af2b683a30 name it, beside the 0.23 of age at str4d/rage 11c93ccd83" },
+    { crate = "base64@0.22", reason = "bollard 0.21.1, tonic 0.14.9, and sqlx at transact-rs/sqlx af2b683a30 name it, beside the 0.23 of age at str4d/rage 11c93ccd83" },
     { crate = "strum@0.27", reason = "oci-spec 0.10.0, the newest, names it, beside the 0.28 the planner derives a share call's name with" },
     { crate = "strum_macros@0.27", reason = "strum 0.27's, beside the 0.28 of strum 0.28" },
     { crate = "darling@0.20", reason = "derive_builder 0.20.2, the newest, pins it for the builders of oci-spec 0.10.0, beside the 0.24 of serde_with's macros" },
     { crate = "darling_core@0.20", reason = "darling 0.20's, beside the 0.24 of darling 0.24" },
     { crate = "darling_macro@0.20", reason = "darling 0.20's, beside the 0.24 of darling 0.24" },
     { crate = "parking_lot_core@0.9", reason = "parking_lot 0.12's, beside the 0.10 of parking_lot 0.13" },
+    { crate = "digest@0.10", reason = "crc-fast 1.10.0, which aws-smithy-checksums 0.65.1 names for S3's checksums, pins it, beside the 0.11 of md-5 and sha2" },
+    { crate = "crypto-common@0.1", reason = "digest 0.10's, beside the 0.2 of digest 0.11" },
     { crate = "thiserror@1", reason = "i18n-embed 0.16.0 and i18n-config 0.4.8 name it for age's messages at str4d/rage 11c93ccd83, where release 0.12.1 doubles 41 crates and holds RUSTSEC-2026-0387" },
     { crate = "thiserror-impl@1", reason = "thiserror 1's derive, beside the 2 of every crate of the workspace" },
     { crate = "jiff@0.2", reason = "cargo-util-schemas 0.15.0, the newest release, names it for Cargo's manifest schema, beside the 1 of the workspace; Cargo's own main holds jiff 1 for its next release" },
@@ -50,19 +52,19 @@ workspace-dependencies        = { unused = "allow", duplicates = "deny", include
 std-replacements              = {}
 deny                          = [
     # --- [DIRECTIONS]
-    { crate = "zirbana-types", wrappers = ["zirbana-cli", "zirbana-drivers", "zirbana-planner", "zirbana-tests", "zirbana-live-tests"] },
-    { crate = "zirbana-catalog", wrappers = ["zirbana-drivers", "zirbana-tests", "zirbana-live-tests"] },
     { crate = "zirbana-vendors", wrappers = ["zirbana-cli", "zirbana-live-tests"] },
-    { crate = "zirbana-document", wrappers = ["zirbana-cli", "zirbana-catalog", "zirbana-codegen", "zirbana-drivers", "zirbana-executor", "zirbana-plan", "zirbana-planner", "zirbana-shares", "zirbana-ssh", "zirbana-state", "zirbana-types", "zirbana-vendors", "zirbana-tests", "zirbana-live-tests", "xtask"] },
-    { crate = "zirbana-plan", wrappers = ["zirbana-cli", "zirbana-drivers", "zirbana-planner", "zirbana-shares", "zirbana-state", "zirbana-tests", "zirbana-live-tests"] },
+    { crate = "zirbana-document", wrappers = ["zirbana-cli", "zirbana-codegen", "zirbana-docker", "zirbana-drivers", "zirbana-executor", "zirbana-image", "zirbana-plan", "zirbana-planner", "zirbana-shares", "zirbana-ssh", "zirbana-state", "zirbana-vendors", "zirbana-tests", "zirbana-live-tests", "xtask"] },
+    { crate = "zirbana-plan", wrappers = ["zirbana-cli", "zirbana-docker", "zirbana-drivers", "zirbana-image", "zirbana-planner", "zirbana-shares", "zirbana-state", "zirbana-tests", "zirbana-live-tests"] },
     { crate = "zirbana-planner", wrappers = ["zirbana-cli", "zirbana-drivers", "zirbana-executor", "zirbana-tests", "zirbana-live-tests"] },
     { crate = "zirbana-executor", wrappers = ["zirbana-cli", "zirbana-tests", "zirbana-live-tests"] },
     { crate = "zirbana-shares", wrappers = ["zirbana-cli", "zirbana-drivers", "zirbana-planner", "zirbana-tests", "zirbana-live-tests"] },
     { crate = "zirbana-state", wrappers = ["zirbana-cli", "zirbana-drivers", "zirbana-tests", "zirbana-live-tests"] },
-    { crate = "zirbana-ssh", wrappers = ["zirbana-drivers", "zirbana-live-tests"] },
+    { crate = "zirbana-image", wrappers = ["zirbana-cli", "zirbana-drivers", "zirbana-executor", "zirbana-planner", "zirbana-tests", "zirbana-live-tests"] },
+    { crate = "zirbana-docker", wrappers = ["zirbana-cli", "zirbana-drivers", "zirbana-executor", "zirbana-image", "zirbana-planner", "zirbana-tests", "zirbana-live-tests"] },
+    { crate = "zirbana-ssh", wrappers = ["zirbana-docker", "zirbana-drivers", "zirbana-image", "zirbana-live-tests"] },
     { crate = "zirbana-drivers", wrappers = ["zirbana-cli", "zirbana-live-tests"] },
     { crate = "zirbana-codegen", wrappers = ["zirbana-cli", "zirbana-tests", "xtask"] },
-    { crate = "bollard", wrappers = ["zirbana-drivers", "zirbana-live-tests"], reason = "Only a driver reaches Docker, a trial reaches it beside the driver it tries, and a pure crate holds Docker's models through bollard-stubs" },
+    { crate = "bollard", wrappers = ["zirbana-docker", "zirbana-image", "zirbana-drivers", "zirbana-live-tests"], reason = "Only a driver reaches Docker, a trial reaches it beside the driver it tries, and a pure crate holds Docker's models through bollard-stubs" },
     { crate = "russh", wrappers = ["zirbana-ssh", "zirbana-live-tests"], reason = "Only the SSH host crate reaches a machine, and a trial reads an SSH server beside the crate it tries" },
     # --- [REFUSED]
     { crate = "anyhow", wrappers = ["prost-derive"], reason = "Each crate returns its own error enum, the binary included, and prost-derive's macros, which every prost message derives through, name it" },
@@ -70,7 +72,7 @@ deny                          = [
     { crate = "color-eyre", reason = "Each crate returns its own error enum, the binary included" },
     { crate = "miette", reason = "Each crate returns its own error enum, the binary included" },
     { crate = "chrono", reason = "jiff holds time" },
-    { crate = "time", reason = "jiff holds time" },
+    { crate = "time", wrappers = ["aws-sigv4", "aws-smithy-types"], reason = "jiff holds time, and the AWS SDK's signer and its date type name it for their own dates" },
     { crate = "simd-json", reason = "serde_json holds JSON" },
     { crate = "sonic-rs", reason = "serde_json holds JSON" },
     { crate = "serde_json_canonicalizer", reason = "It casts every integer to f64, and serde_jcs holds RFC 8785" },
@@ -92,7 +94,7 @@ deny                          = [
 # --- [LICENSES] -------------------------------------------------------------------------
 
 [licenses]
-allow   = ["0BSD", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "BSL-1.0", "CC0-1.0", "CDLA-Permissive-2.0", "ISC", "MIT", "MIT-0", "Unicode-3.0", "Zlib"] # CDLA-Permissive-2.0 is the Mozilla root list `webpki-roots` holds, the roots of a worker's TLS in any image
+allow   = ["0BSD", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-3-Clause", "BSL-1.0", "CC0-1.0", "CDLA-Permissive-2.0", "ISC", "MIT", "MIT-0", "Unicode-3.0", "Zlib"] # CDLA-Permissive-2.0 is the Mozilla root list `webpki-roots` holds, the roots of a worker's TLS in any image
 private = { ignore = true }
 
 # --- [SOURCES] --------------------------------------------------------------------------

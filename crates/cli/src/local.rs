@@ -11,22 +11,17 @@ use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use oci_spec::distribution::Reference;
 use secrecy::{ExposeSecret as _, SecretString};
+use zirbana_docker::{Docker, DockerError, Gateway, Guest, Project, ProjectObservation, Steps, Wanted, accessed, endpoint, observe_daemon, observe_guest, planned, wanted};
 use zirbana_document::{Container, Daemon, DockerStart, Document, Name, Os, Refusal, SYSTEM, Scope, Subject};
-use zirbana_drivers::DriverError;
-use zirbana_drivers::docker::access::accessed;
-use zirbana_drivers::docker::{Docker, daemon, guest, sweep};
-use zirbana_drivers::registry::read;
 use zirbana_drivers::supervisor::{self, On, contents, digested, timed};
+use zirbana_image::{AuthConfig, AuthConfigError, Image, images, read, selector};
 use zirbana_plan::{EngineHome, Keep, OWN, Own, kept};
 use zirbana_planner::PlannerError;
-use zirbana_planner::docker::guest::Guest;
-use zirbana_planner::docker::{Gateway, Image, Observed, Project, Steps, Wanted, endpoint, images, planned, wanted};
 use zirbana_planner::plan::{Install, installed};
 use zirbana_planner::supervisor::{Change, Status, filed, own, prefixed, tend, timer};
-use zirbana_types::{AuthConfig, AuthConfigError};
 
 use crate::error::{EngineError, Operation};
-use crate::host::Host;
+use crate::host::{Host, STARTED};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -35,23 +30,23 @@ pub(crate) async fn needed(document: &Document, host: &Host, needs: bool) -> Res
         return Ok(None);
     }
     let home = fs_err::tokio::canonicalize(&host.home.home).await?;
-    let listed = guest::observed(&host.home.home, &host.path).await?;
-    Ok(zirbana_planner::docker::guest::guest(&document.local.docker, &home, listed.as_deref(), needs)?)
+    let listed = observe_guest(&host.home.home, &host.path).await?;
+    Ok(zirbana_docker::guest(&document.local.docker, &home, listed.as_deref(), needs)?)
 }
 
-pub(crate) async fn docker(host: &Host) -> Result<Option<(Docker, zirbana_planner::docker::Daemon)>, EngineError> {
+pub(crate) async fn docker(host: &Host) -> Result<Option<(Docker, zirbana_docker::Daemon)>, EngineError> {
     let accessing = match SYSTEM {
         Os::Linux => Some(accessed(&host.home.home, &endpoint(SYSTEM, EngineHome::User(&host.home.home))).await),
         Os::Macos => None,
     };
-    if let Some(Err(DriverError::Stopped { socket: _ })) = accessing {
+    if let Some(Err(DockerError::Stopped { socket: _ })) = accessing {
         return Ok(None);
     }
     if let Some(mut again) = accessing.transpose()?.flatten() {
-        return Err(EngineError::Io { operation: Operation::Regroup, source: again.exec() });
+        return Err(EngineError::Io { operation: Operation::Regroup, source: again.env(STARTED, host.started.to_string()).exec() });
     }
-    let Some(docker) = zirbana_drivers::docker::local(SYSTEM, EngineHome::User(&host.home.home)).await? else { return Ok(None) };
-    let daemon = daemon(&docker).await?;
+    let Some(docker) = zirbana_docker::local(SYSTEM, EngineHome::User(&host.home.home)).await? else { return Ok(None) };
+    let daemon = observe_daemon(&docker).await?;
     Ok(Some((docker, daemon)))
 }
 
@@ -60,14 +55,14 @@ pub(crate) async fn steps(
     project: &Project,
     containers: &[Container<Keep>],
     parts: &[NEVec<Wanted>],
-    observed: &Observed,
+    observed: &ProjectObservation,
     gateway: Gateway,
     bound: NonZero<usize>,
-) -> Result<Steps, EngineError> {
-    let Observed { containers: held, networks: _, listed: _, volumes: _ } = observed;
+) -> Result<(Vec<Image>, Steps), EngineError> {
+    let ProjectObservation { containers: held, networks: _, listed: _, volumes: _ } = observed;
     let ids = held.iter().filter_map(|container| container.id.as_deref());
     let (records, unread): (Vec<_>, Vec<_>) = stream::iter(ids)
-        .map(async |id| sweep::held(&kept(EngineHome::User(&host.home.home), Own::Deadline { id })).await.map(|stored| stored.map(|record| (id.to_owned(), record))))
+        .map(async |id| zirbana_docker::held(&kept(EngineHome::User(&host.home.home), Own::Deadline { id })).await.map(|stored| stored.map(|record| (id.to_owned(), record))))
         .buffer_unordered(bound.get())
         .collect::<Vec<_>>()
         .await
@@ -77,8 +72,9 @@ pub(crate) async fn steps(
     let answered = pulls(containers.iter().map(|container| &container.image), host.auth_config.as_ref(), bound).await?;
     let now = Timestamp::now();
     #[expect(clippy::indexing_slicing, reason = "`pulls` answers an image of every reference it reads, and it read each container's")]
-    let wanted = containers.iter().map(|container| wanted(project, container, gateway, &answered[&container.image], now, held, &records)).collect::<Result<Vec<_>, _>>()?;
-    Ok(planned(project, &wanted, parts, observed)?)
+    let wanted = containers.iter().map(|container| wanted(project, container, gateway, &selector(&answered[&container.image]), now, held, &records)).collect::<Result<Vec<_>, _>>()?;
+    let steps = planned(project, &wanted, parts, observed)?;
+    Ok((answered.into_values().collect(), steps))
 }
 
 pub(crate) async fn pulls<'read, I>(references: I, held: Option<&SecretString>, bound: NonZero<usize>) -> Result<HashMap<&'read Reference, Image>, EngineError>
@@ -133,7 +129,7 @@ pub(crate) async fn agent(host: &Host, start: Option<DockerStart>) -> Result<Vec
         return Ok(Vec::new());
     }
     let home = &host.home.home;
-    let daemon = zirbana_planner::docker::guest::agent(home)?;
+    let daemon = zirbana_docker::agent(home)?;
     let name = own(daemon.id.name().as_ref());
     let held = contents(On::Here(SYSTEM), [filed(SYSTEM, EngineHome::User(home), &name, daemon.keep.start).as_path()]).await?;
     let shown = supervisor::shown(On::Here(SYSTEM), Scope::User, &name).await?;

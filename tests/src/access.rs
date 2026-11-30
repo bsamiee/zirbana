@@ -6,9 +6,8 @@ use std::path::Path;
 use std::process::Command;
 
 use rstest::rstest;
+use zirbana_docker::{Account, GroupRefusal, installing, login, regrouped};
 use zirbana_document::Refusal;
-use zirbana_planner::PlannerError;
-use zirbana_planner::docker::access::{Account, installing, login, regrouped};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -82,13 +81,13 @@ fn a_listed_user_whose_process_lacks_the_group_runs_again_under_sg_with_each_wor
 #[test]
 fn a_process_already_holding_docker_s_id_is_refused_and_never_run_again() -> Result<(), Refusal> {
     let again = regrouped(GROUPS, &account("zirbana-trial", 1000)?, &[1000, 27, 989], None, ["/usr/local/bin/zirbana", "apply"]);
-    assert_matches!(again, Err(PlannerError::Grouped), "group `docker` is 989 in `/etc/group`, and the process holds 989");
+    assert_matches!(again, Err(GroupRefusal::Grouped), "group `docker` is 989 in `/etc/group`, and the process holds 989");
     Ok(())
 }
 
 #[test]
 fn a_user_listed_only_in_a_group_whose_name_starts_with_docker_is_unlisted() -> Result<(), Refusal> {
     let again = regrouped(GROUPS, &account("zirbana", 1001)?, &[1001], None, ["/usr/local/bin/zirbana", "apply"]);
-    assert_matches!(again, Err(PlannerError::Unlisted { user }) if user == "zirbana", "`docker-users` lists `zirbana`, and `docker` does not");
+    assert_matches!(again, Err(GroupRefusal::Unlisted { user }) if user == "zirbana", "`docker-users` lists `zirbana`, and `docker` does not");
     Ok(())
 }

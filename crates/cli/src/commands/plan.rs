@@ -3,22 +3,21 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use clap::builder::ValueParser;
+use zirbana_docker::{Docker, Guest, Steps, observe_project, project, running};
 use zirbana_document::{Document, Environment, Form, Kind, LOCAL, Name, Os, SYSTEM, Served, Slot, Source, Subject, literal, reserved};
-use zirbana_drivers::docker::{Docker, guest, observed};
 use zirbana_drivers::locked;
 use zirbana_drivers::supervisor::{self, On};
+use zirbana_image::acquisitions;
 use zirbana_plan::{EngineHome, Own, Resources, kept, resolved, unheld};
-use zirbana_planner::docker::guest::Guest;
-use zirbana_planner::docker::{Steps, project};
 use zirbana_planner::plan::{Local, Plan};
 use zirbana_planner::supervisor::located;
 use zirbana_vendors::doppler::{Secrets, download_secrets};
 
 use super::apply::carried_guest;
-use super::emit::{Written, emitted};
+use super::emit::Written;
 use super::tend::tended;
 use crate::error::{EngineError, Printed, Unbucketed};
-use crate::host::{Host, printed, processors, runtime};
+use crate::host::{Host, printed, processors, ran};
 use crate::local::{agent, changes, docker, install, needed, pulls, steps};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -64,10 +63,10 @@ pub(crate) async fn local(written: &Written, document: &Document, host: &Host, b
     let restarting = matches!(guest, Some(Guest::Made { running: true, edits: Some(_) }));
     let held = if restarting { docker(host).await? } else { None };
     let restarted = match &held {
-        Some((docker, _)) => guest::running(docker).await?,
+        Some((docker, _)) => running(docker).await?,
         None => Vec::new(),
     };
-    let opening = Local { guest, restarted, install, containers: None, daemons: Vec::new() };
+    let opening = Local { guest, restarted, install, acquisitions: Vec::new(), containers: None, daemons: Vec::new() };
     if applying {
         printed(Printed::Plan, opening.to_string().as_bytes())?;
         carried_guest(document, host, opening.guest.as_ref()).await?;
@@ -82,20 +81,21 @@ pub(crate) async fn local(written: &Written, document: &Document, host: &Host, b
         (Mode::Plan, None) | (Mode::Apply, _) if reach => docker(host).await?,
         (Mode::Plan | Mode::Apply, _) => None,
     };
-    let containers = match (&reached, containers.is_empty()) {
+    let (acquisitions, containers) = match (&reached, containers.is_empty()) {
         (Some((docker, daemon)), _) => {
             let named = project(&document.backend, &environment);
-            let seen = observed(docker, &named, bound).await?;
-            Some(steps(host, &named, &containers, &[], &seen, daemon.gateway, bound).await?)
+            let seen = observe_project(docker, &named, bound).await?;
+            let (pulled, stepped) = steps(host, &named, &containers, &[], &seen, daemon.gateway, bound).await?;
+            (acquisitions(&stepped, &pulled), Some(stepped))
         }
-        (None, true) => Some(Steps::default()),
-        (None, false) => None,
+        (None, true) => (Vec::new(), Some(Steps::default())),
+        (None, false) => (Vec::new(), None),
     };
     let daemons = iter::chain(changes(refused, host, document, &environment, &supervised, bound).await?, agent(host, document.local.docker.start).await?).collect();
-    Ok((Local { containers, daemons, ..opening }, reached.map(|(docker, _)| docker)))
+    Ok((Local { acquisitions, containers, daemons, ..opening }, reached.map(|(docker, _)| docker)))
 }
 
-pub(crate) fn run(environment: &Target, json: bool, host: &Host) -> Result<(), EngineError> {
+pub(crate) fn run(invoked: &'static str, environment: &Target, json: bool, host: &Host) -> Result<(), EngineError> {
     async fn placed(written: &Written, document: &Document, named: &Environment, host: &Host, bound: NonZero<usize>) -> Result<Plan, EngineError> {
         let refused = |refusals| written.refused(document, Some(named), refusals);
         let placement = zirbana_plan::placed(document, named).map_err(refused)?;
@@ -115,7 +115,7 @@ pub(crate) fn run(environment: &Target, json: bool, host: &Host) -> Result<(), E
         };
         unheld(wanted, &held.names.keys().cloned().collect(), &within).map_err(refused)?;
         if let Some(token) = cloudflare {
-            zirbana_state::checked(&super::bootstrap::r2(document.backend.clone(), token).await?).await?;
+            super::bootstrap::r2(document.backend.clone(), token).await?.check().await?;
         }
         let running = placement.processes.iter().map(|run| &run.process.app).collect::<BTreeSet<_>>();
         let apps = document.apps.iter().filter(|app| running.contains(&app.id)).filter_map(|app| match &app.source {
@@ -126,15 +126,14 @@ pub(crate) fn run(environment: &Target, json: bool, host: &Host) -> Result<(), E
         let images = pulls(references, held.docker_auth_config.as_ref(), bound).await?.into_values().collect();
         Ok(Plan::Placed { placement, images })
     }
-    let (written, document) = emitted(&host.home.home)?;
-    let (bound, runtime) = (processors()?, runtime()?);
-    let plan = match environment {
-        Target::Local => Plan::Local(runtime.block_on(local(&written, &document, host, bound, Mode::Plan))?.0),
+    let bound = processors()?;
+    let plan = ran(invoked, host, async |run, written, document| match environment {
+        Target::Local => Ok(Plan::Local(run.bounded(async || local(&written, &document, host, bound, Mode::Plan).await).await?.0)),
         Target::Named(name) => match document.environment(name) {
-            Some(named) => runtime.block_on(placed(&written, &document, named, host, bound))?,
-            None => return Err(EngineError::Absent { environment: name.clone(), held: document.environments.iter().map(|held| held.id.name().clone()).collect() }),
+            Some(named) => run.bounded(async || placed(&written, &document, named, host, bound).await).await,
+            None => Err(EngineError::Absent { environment: name.clone(), held: document.environments.iter().map(|held| held.id.name().clone()).collect() }),
         },
-    };
+    })?;
     let text = if json { format!("{}\n", serde_json::to_string(&plan)?) } else { plan.to_string() };
     printed(Printed::Plan, text.as_bytes())
 }

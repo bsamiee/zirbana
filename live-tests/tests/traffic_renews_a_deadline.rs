@@ -8,17 +8,12 @@ use std::process::Stdio;
 use jiff::{Timestamp, ToSpan as _};
 use nonempty_collections::NEVec;
 use tokio::process::Command;
+use zirbana_docker::{DockerError, ProjectObservation, Record, changed, observe_daemon, observe_project, planned, project, reached, renewed, wanted};
 use zirbana_document::{Document, DocumentError, Name, Os, Refusal, decoded};
 use zirbana_drivers::DriverError;
-use zirbana_drivers::docker::sweep::renewed;
-use zirbana_drivers::docker::{changed, daemon, observed, reached};
-use zirbana_drivers::registry::read;
 use zirbana_executor::applied;
+use zirbana_image::{AuthConfig, ImageError, acquired, acquisitions, images, read, selector};
 use zirbana_plan::{EngineHome, Own, kept, resolved};
-use zirbana_planner::PlannerError;
-use zirbana_planner::docker::deadline::Record;
-use zirbana_planner::docker::{Observed, images, planned, project, wanted};
-use zirbana_types::AuthConfig;
 
 use crate::support::endpoint::guested;
 
@@ -30,14 +25,18 @@ enum Unrenewed {
     Resolved(NEVec<Refusal>),
     #[error(transparent)]
     Time(#[from] jiff::Error),
-    #[error(transparent)]
-    Plan(#[from] PlannerError),
     #[error("drivers failed: {0:?}")]
     Drivers(NEVec<DriverError>),
+    #[error("Docker failed: {0:?}")]
+    Containers(NEVec<DockerError>),
+    #[error("the registry read failed: {0:?}")]
+    Images(NEVec<ImageError>),
     #[error(transparent)]
-    Driver(#[from] DriverError),
+    Docker(#[from] DockerError),
     #[error(transparent)]
-    Docker(#[from] bollard::errors::Error),
+    Image(#[from] ImageError),
+    #[error(transparent)]
+    Api(#[from] bollard::errors::Error),
     #[error("the container `search` holds no `zirbana.deadline`")]
     Unlabelled,
     #[error("Docker lists no container `search`")]
@@ -71,17 +70,20 @@ async fn traffic_past_the_floor_renews_the_deadline_of_an_expiring_container_and
             _ => Os::Linux,
         };
         let project = project(&document.backend, &Name::try_new("local").map_err(io::Error::other)?);
-        let (seen, gateway) = (observed(&docker, &project, const { NonZero::new(1).unwrap() }).await.map_err(Unrenewed::Drivers)?, daemon(&docker).await?.gateway);
+        let (seen, gateway) = (observe_project(&docker, &project, const { NonZero::new(1).unwrap() }).await.map_err(Unrenewed::Containers)?, observe_daemon(&docker).await?.gateway);
         let containers = resolved(document, system).map_err(Unrenewed::Resolved)?.containers;
-        let pulls = read(containers.iter().map(|container| &container.image), &AuthConfig::default(), NonZero::<usize>::MIN).await.map_err(Unrenewed::Drivers)?;
+        let pulls = read(containers.iter().map(|container| &container.image), &AuthConfig::default(), NonZero::<usize>::MIN).await.map_err(Unrenewed::Images)?;
         let answered = images(pulls.iter().map(|(reference, pull)| (*reference, pull)), Ok(&AuthConfig::default()))?;
         let wanting = containers.iter().map(|container| {
             let image = answered.get(&container.image).ok_or_else(|| Unrenewed::Imageless(container.image.clone()))?;
-            Ok::<_, Unrenewed>(wanted(&project, container, gateway, image, now, &seen.containers, &BTreeMap::new())?)
+            Ok::<_, Unrenewed>(wanted(&project, container, gateway, &selector(image), now, &seen.containers, &BTreeMap::new())?)
         });
         let wanted = wanting.collect::<Result<Vec<_>, _>>()?;
         let steps = planned(&project, &wanted, &[], &seen)?;
-        applied(async |change| Box::pin(changed(&docker, change)).await, const { NonZero::new(1).unwrap() }, steps).await.map_err(Unrenewed::Drivers)
+        let needed = acquisitions(&steps, answered.values());
+        let contained =
+            applied::<_, _, DriverError>(async |image| acquired(&docker, &image).await, async |change| Box::pin(changed(&docker, change)).await, const { NonZero::new(1).unwrap() }, needed, steps);
+        contained.await.map_err(Unrenewed::Drivers)
     };
     let labelled = async || {
         let labels = docker.inspect_container(NAME, None).await?.config.and_then(|config| config.labels).unwrap_or_default();
@@ -117,15 +119,15 @@ async fn traffic_past_the_floor_renews_the_deadline_of_an_expiring_container_and
         apply(&local(r#""EXTRA":"1""#)?, created.checked_add(10.minutes())?).await?;
         let relabelled = labelled().await?;
         let project = project(&local("")?.backend, &Name::try_new("local").map_err(io::Error::other)?);
-        let Observed { containers: _, networks: _, listed, volumes: _ } = observed(&docker, &project, const { NonZero::new(1).unwrap() }).await.map_err(Unrenewed::Drivers)?;
+        let ProjectObservation { containers: _, networks: _, listed, volumes: _ } = observe_project(&docker, &project, const { NonZero::new(1).unwrap() }).await.map_err(Unrenewed::Containers)?;
         let container = listed.into_iter().find(|held| held.names.iter().flatten().any(|name| name == &format!("/{NAME}"))).ok_or(Unrenewed::Unlisted)?;
         let file = kept(EngineHome::User(home.path()), Own::Deadline { id: container.id.as_deref().ok_or(Unrenewed::Unlisted)? });
-        let first = renewed(&docker, &file, &container, created.checked_add(20.minutes())?).await.map_err(Unrenewed::Drivers)?;
+        let first = renewed(&docker, &file, &container, created.checked_add(20.minutes())?).await.map_err(Unrenewed::Containers)?;
         pinged("24", "1400").await?;
-        let past = renewed(&docker, &file, &container, created.checked_add(30.minutes())?).await.map_err(Unrenewed::Drivers)?;
+        let past = renewed(&docker, &file, &container, created.checked_add(30.minutes())?).await.map_err(Unrenewed::Containers)?;
         let past_file = recorded(&file).await?;
         pinged("1", "56").await?;
-        let below = renewed(&docker, &file, &container, created.checked_add(40.minutes())?).await.map_err(Unrenewed::Drivers)?;
+        let below = renewed(&docker, &file, &container, created.checked_add(40.minutes())?).await.map_err(Unrenewed::Containers)?;
         Ok::<_, Unrenewed>((made, relabelled, first, past, past_file, below, recorded(&file).await?))
     })
     .await;

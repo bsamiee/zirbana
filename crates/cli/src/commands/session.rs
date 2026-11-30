@@ -30,12 +30,10 @@ use tokio::sync::oneshot::error::RecvError;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{self, Instant};
 use tokio_util::codec::{Framed, FramedRead, LinesCodec, LinesCodecError};
+use zirbana_docker::{Docker, DockerError, endpoint, local, removed};
 use zirbana_document::{AttachMethod, FixtureParams, FixtureResult, HoldParams, Label, ReleaseParams, SYSTEM, ServeMethod, read};
-use zirbana_drivers::docker::sweep::removed;
-use zirbana_drivers::docker::{Docker, local};
-use zirbana_drivers::{DriverError, locked, tried};
+use zirbana_drivers::{locked, tried};
 use zirbana_plan::{EngineHome, Own, SESSION, Subfolder, kept};
-use zirbana_planner::docker::endpoint;
 use zirbana_planner::session::{Counts, label};
 
 use crate::error::{EngineError, Exchange, Fact, Operation, Printed, Program};
@@ -126,7 +124,7 @@ pub(crate) fn serve(Served { home: Home { home }, due, idle }: Served) -> Result
     let _exiting = runtime.block_on(async {
         let listening: Result<_, EngineError> = try {
             let reached = local(SYSTEM, EngineHome::User(&home)).await.map_err(EngineError::from)?;
-            let docker = reached.ok_or_else(|| EngineError::from(DriverError::Stopped { socket: endpoint(SYSTEM, EngineHome::User(&home)) }))?;
+            let docker = reached.ok_or_else(|| EngineError::from(DockerError::Stopped { socket: endpoint(SYSTEM, EngineHome::User(&home)) }))?;
             let unbound = |source| EngineError::Io { operation: Operation::Listen(socket.clone()), source };
             match fs_err::tokio::remove_file(&socket).await {
                 Err(absent) if absent.kind() == ErrorKind::NotFound => (),
@@ -216,7 +214,7 @@ async fn served(listener: UnixListener, docker: &Docker, home: &Path, socket: &P
         removals.extend(due.into_iter().map(async |label| {
             match removed(docker, label.as_ref(), bound).await {
                 Ok(()) => tracing::info!(%label, "removed its objects"),
-                Err(failures) => NEVec::<DriverError>::iter(&failures).for_each(|failure| tracing::error!(%label, failure = %Report::new(failure), "could not remove an object")),
+                Err(failures) => NEVec::<DockerError>::iter(&failures).for_each(|failure| tracing::error!(%label, failure = %Report::new(failure), "could not remove an object")),
             }
             label
         }));
@@ -306,7 +304,7 @@ pub(crate) fn attach(home: &Path) -> Result<(), EngineError> {
     let (runtime, bound) = (runtime()?, processors()?);
     let outcome = runtime.block_on(async {
         let (mut session, hold) = held(home, &mine).await?;
-        let docker = local(SYSTEM, EngineHome::User(home)).await?.ok_or_else(|| DriverError::Stopped { socket: endpoint(SYSTEM, EngineHome::User(home)) })?;
+        let docker = local(SYSTEM, EngineHome::User(home)).await?.ok_or_else(|| DockerError::Stopped { socket: endpoint(SYSTEM, EngineHome::User(home)) })?;
         let mut lines = Framed::new(tokio::io::join(tokio::io::stdin(), tokio::io::stdout()), codec());
         relayed(lines.send(hold).await)?;
         let (fixtures, next, root) = (RefCell::new(BTreeMap::new()), Cell::new(1), OnceCell::new());

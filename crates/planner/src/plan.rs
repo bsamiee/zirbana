@@ -8,11 +8,11 @@ use bytesize::ByteSize;
 use itertools::Itertools as _;
 use serde::{Serialize, Serializer};
 use shlex::{QuoteError, Quoter};
+use zirbana_docker::{Guest, Steps};
 use zirbana_document::{Command, ProcessReference, Restart, Size, Start, Target};
+use zirbana_image::Image;
 use zirbana_plan::{EngineHome, Hosting, Placed, Placement, Resources, Routed, Run};
 
-use crate::docker::guest::Guest;
-use crate::docker::{self, Image, Steps};
 use crate::supervisor::{self, State};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -102,6 +102,7 @@ pub struct Local<C = Option<Steps>> {
     pub guest: Option<Guest>,
     pub restarted: Vec<String>,
     pub install: Vec<Install>,
+    pub acquisitions: Vec<Image>,
     pub containers: C,
     pub daemons: Vec<Vec<supervisor::Change>>,
 }
@@ -216,7 +217,7 @@ pub fn installed(home: EngineHome<'_>, differs: bool, files: BTreeMap<PathBuf, s
 
 fn rows<'local, C>(local: &'local Local<C>) -> Rows<'local>
 where for<'any> &'any C: Into<Option<&'any Steps>> {
-    let Local { guest, restarted, install, containers, daemons } = local;
+    let Local { guest, restarted, install, acquisitions, containers, daemons } = local;
     let row = |thing, name: &'local str, said| Row { thing, name: Cow::Borrowed(name), said };
     let engine = install.iter().flat_map(|Install { version, differs, timer }| {
         let copied = if *differs { Act::Write } else { Act::Unchanged };
@@ -230,22 +231,22 @@ where for<'any> &'any C: Into<Option<&'any Steps>> {
         Guest::Make | Guest::Made { running: false, edits: None } => Act::Start,
     });
     let restarted = restarted.iter().map(|name| row(Thing::Container, name, Said::Change(Act::Restart))).collect();
-    let changed = |change: &'local docker::Change| {
+    let changed = |change: &'local zirbana_docker::Change| {
         let (thing, name, act) = match change {
-            docker::Change::Pull(image) => (Thing::Image, Cow::Owned(image.routes.iter().format(", ").to_string()), Act::Pull),
-            docker::Change::CreateNetwork(network) => (Thing::Network, Cow::Borrowed(network.name.as_str()), Act::Create),
-            docker::Change::RemoveNetwork { name } => (Thing::Network, Cow::Borrowed(name.as_str()), Act::Remove),
-            docker::Change::CreateVolume { name, body: _ } => (Thing::Volume, Cow::Borrowed(name.as_str()), Act::Create),
-            docker::Change::Create(made) => (Thing::Container, Cow::Borrowed(made.name.as_str()), Act::Create),
-            docker::Change::Recreate(made) => (Thing::Container, Cow::Borrowed(made.name.as_str()), Act::Recreate),
-            docker::Change::Update { name, body: _ } => (Thing::Container, Cow::Borrowed(name.as_str()), Act::Update),
-            docker::Change::Unchanged { name } => (Thing::Container, Cow::Borrowed(name.as_str()), Act::Unchanged),
-            docker::Change::Remove { name } => (Thing::Container, Cow::Borrowed(name.as_str()), Act::Remove),
+            zirbana_docker::Change::CreateNetwork(network) => (Thing::Network, Cow::Borrowed(network.name.as_str()), Act::Create),
+            zirbana_docker::Change::RemoveNetwork { name } => (Thing::Network, Cow::Borrowed(name.as_str()), Act::Remove),
+            zirbana_docker::Change::CreateVolume { name, body: _ } => (Thing::Volume, Cow::Borrowed(name.as_str()), Act::Create),
+            zirbana_docker::Change::Create(made) => (Thing::Container, Cow::Borrowed(made.name.as_str()), Act::Create),
+            zirbana_docker::Change::Recreate(made) => (Thing::Container, Cow::Borrowed(made.name.as_str()), Act::Recreate),
+            zirbana_docker::Change::Update { name, body: _ } => (Thing::Container, Cow::Borrowed(name.as_str()), Act::Update),
+            zirbana_docker::Change::Unchanged { name } => (Thing::Container, Cow::Borrowed(name.as_str()), Act::Unchanged),
+            zirbana_docker::Change::Remove { name } => (Thing::Container, Cow::Borrowed(name.as_str()), Act::Remove),
         };
         Row { thing, name, said: Said::Change(act) }
     };
     let stepped: Option<&'local Steps> = containers.into();
-    let planned = stepped.map(|Steps { prepared, waves, cleared }| iter::chain(prepared, waves.iter().flatten()).chain(cleared).map(changed).collect());
+    let acquired = acquisitions.iter().map(|image| Row { thing: Thing::Image, name: Cow::Owned(image.routes.iter().format(", ").to_string()), said: Said::Change(Act::Pull) });
+    let planned = stepped.map(|Steps { prepared, waves, cleared }| acquired.chain(iter::chain(prepared, waves.iter().flatten()).chain(cleared).map(changed)).collect());
     let daemons = daemons.iter().flatten().map(|supervisor::Change { name, scope: _, act, upload: _, ready: _ }| row(Thing::Daemon, name, Said::Change(act.into()))).collect();
     Rows::Local { guest, restarted, engine, containers: planned, daemons }
 }

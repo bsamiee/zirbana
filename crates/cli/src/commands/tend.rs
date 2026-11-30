@@ -10,15 +10,13 @@ use itertools::Itertools as _;
 use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use tokio::task;
+use zirbana_docker::{Docker, DockerError, cleared, endpoint, local, observe_expiry, renewed, renewing, swept};
 use zirbana_document::{SYSTEM, Scope};
 use zirbana_drivers::DriverError;
-use zirbana_drivers::docker::sweep::{cleared, observed, renewed};
-use zirbana_drivers::docker::{Docker, local};
 use zirbana_drivers::supervisor::{On, held, tidied, timed};
 use zirbana_plan::{EngineHome, Own, kept};
-use zirbana_planner::docker::endpoint;
 use zirbana_planner::supervisor::{State, tend};
-use zirbana_planner::tend::{Trim, renewing, swept, trimmed};
+use zirbana_planner::tend::{Trim, trimmed};
 
 use crate::error::{EngineError, Operation};
 use crate::host::{processors, runtime};
@@ -35,7 +33,7 @@ pub(crate) fn run(scope: Scope, home: Option<&Path>) -> Result<(), EngineError> 
             Err(unreached) => (None, Some(unreached)),
         };
         let outcome = sweep(docker.as_ref(), home, bound).await;
-        let failed = iter::chain(outcome.err().into_iter().flatten(), unreached).collect::<Vec<_>>();
+        let failed = iter::chain(outcome.err().into_iter().flatten(), unreached.map(DriverError::from)).collect::<Vec<_>>();
         NEVec::try_from_vec(failed).map_or(Ok(()), |failed| Err(EngineError::Driver(failed)))
     })
 }
@@ -95,9 +93,9 @@ async fn sweep(docker: Option<&Docker>, home: EngineHome<'_>, bound: NonZero<usi
             tracing::info!(socket = %endpoint(SYSTEM, home).display(), "Docker does not run, so its objects wait for a sweep that finds it running");
             return Ok(());
         };
-        let (mut seen, unread) = observed(docker, home, bound).await?;
+        let (mut seen, unread) = observe_expiry(docker, home, bound).await?;
         let renewals = stream::iter(renewing(&seen.containers))
-            .map(async |(container, id)| Ok::<_, NEVec<DriverError>>(renewed(docker, &kept(home, Own::Deadline { id }), container, now).await?.map(|record| (id.to_owned(), record))))
+            .map(async |(container, id)| Ok::<_, NEVec<DockerError>>(renewed(docker, &kept(home, Own::Deadline { id }), container, now).await?.map(|record| (id.to_owned(), record))))
             .buffer_unordered(bound.get())
             .collect::<Vec<_>>()
             .await;
@@ -111,6 +109,6 @@ async fn sweep(docker: Option<&Docker>, home: EngineHome<'_>, bound: NonZero<usi
         NEVec::try_from_vec(failed).map_or(Ok(()), Err)
     };
     let (folder, objects) = future::join(trimming, sweeping).await;
-    let failed = iter::chain(folder.err(), objects.err()).flatten().collect::<Vec<_>>();
+    let failed = iter::chain(folder.err().into_iter().flatten(), objects.err().into_iter().flatten().map(DriverError::from)).collect::<Vec<_>>();
     NEVec::try_from_vec(failed).map_or(Ok(()), Err)
 }

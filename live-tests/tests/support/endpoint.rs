@@ -3,12 +3,10 @@ use std::path::PathBuf;
 use std::{env, io, thread};
 
 use sysinfo::{MemoryRefreshKind, RefreshKind, System};
+use zirbana_docker::{Guest, carried, endpoint, file, guest, observe_guest, prepared};
 use zirbana_document::{Docker, Os};
-use zirbana_drivers::docker::guest::{carried, observed, prepared};
 use zirbana_drivers::locked;
 use zirbana_plan::{EngineHome, Own, kept};
-use zirbana_planner::docker::endpoint;
-use zirbana_planner::docker::guest::{Guest, file, guest};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -26,7 +24,7 @@ pub(crate) async fn guested() -> io::Result<PathBuf> {
         let path = env::var_os("PATH").ok_or_else(|| io::Error::other("no `PATH` names the programs the guest's steps run"))?;
         let _lock = locked(kept(EngineHome::User(&home), Own::GuestLock), fs_err::File::lock).await.map_err(io::Error::other)?;
         let sizes = Docker::default();
-        let listed = observed(&home, &path).await.map_err(io::Error::other)?;
+        let listed = observe_guest(&home, &path).await.map_err(io::Error::other)?;
         let planned = guest(&sizes, &fs_err::tokio::canonicalize(&home).await?, listed.as_deref(), true).map_err(io::Error::other)?;
         if let Some(changing) = planned.filter(|planned| !matches!(planned, Guest::Made { running: true, edits: None })) {
             let ram = System::new_with_specifics(RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram())).map_err(io::Error::other)?.total_memory();

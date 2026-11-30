@@ -1,6 +1,5 @@
 use semver::Version;
-
-use crate::docker::access::{GROUP, RELEASE};
+use zirbana_docker::{GROUP, RELEASE};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

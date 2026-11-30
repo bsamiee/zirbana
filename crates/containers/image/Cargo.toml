@@ -1,0 +1,67 @@
+[package]
+name = "zirbana-image"
+version.workspace = true
+edition.workspace = true
+description = "Images an app or member runs: snapshots, closures, recipes, BuildKit solves, registry reads and pushes, and acquisitions"
+publish = false
+
+[lib]
+path    = "lib.rs"
+test    = false # Every test reads the crate from `tests` as a consumer does, so the library's own harness would build no test
+doctest = false # No doc comment holds an example to run
+bench   = false # No benchmark exists, so no harness builds
+
+[dependencies]
+base64.workspace = true
+bollard-buildkit-proto.workspace = true
+bollard-stubs.workspace = true
+bollard.workspace = true
+cargo-util-schemas.workspace = true
+derive_more = { workspace = true, features = ["as_ref", "deref", "display", "from_str"] }
+fs-err = { workspace = true, features = ["tokio"] }
+futures = { workspace = true, features = ["alloc"] }
+gix.workspace = true
+hex.workspace = true
+hmac-sha256.workspace = true
+http-auth.workspace = true
+http-body-util.workspace = true
+http.workspace = true
+hyper = { workspace = true, features = ["http2"] }
+hyper-util = { workspace = true, features = ["client-legacy", "http1"] }
+itertools = { workspace = true, features = ["use_std"] }
+jiff = { workspace = true, features = ["serde", "std"] }
+jsonc-parser.workspace = true
+nodejs-semver.workspace = true
+nonempty-collections = { workspace = true, features = ["serde"] }
+oci-spec.workspace = true
+prost.workspace = true
+rand = { workspace = true, features = ["sys_rng"] }
+reqwest = { workspace = true, features = ["rustls"] }
+secrecy = { workspace = true, features = ["serde"] }
+semver.workspace = true
+serde-saphyr.workspace = true
+serde.workspace = true
+serde_jcs.workspace = true
+serde_json.workspace = true
+serde_path_to_error.workspace = true
+serde_with.workspace = true
+shlex.workspace = true
+sysexits.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "process", "rt", "time"] }
+tokio-util = { workspace = true, features = ["io", "rt"] }
+toml.workspace = true
+tonic-prost.workspace = true
+tonic.workspace = true
+tower-service.workspace = true
+tracing.workspace = true
+url.workspace = true
+validated.workspace = true
+zirbana-docker.workspace = true
+zirbana-document.workspace = true
+zirbana-plan.workspace = true
+zirbana-ssh.workspace = true
+
+[lints]
+workspace = true

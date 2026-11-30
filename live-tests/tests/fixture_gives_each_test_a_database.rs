@@ -19,12 +19,9 @@ use sqlx::postgres::PgConnection;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::time::{self, Instant};
+use zirbana_docker::{DockerError, Label, endpoint, reached, removed};
 use zirbana_document::Os;
-use zirbana_drivers::DriverError;
-use zirbana_drivers::docker::reached;
-use zirbana_drivers::docker::sweep::removed;
 use zirbana_plan::EngineHome;
-use zirbana_planner::docker::{Label, endpoint};
 
 use crate::support::endpoint::guested;
 use crate::support::{built, home};
@@ -39,9 +36,9 @@ enum Untried {
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error(transparent)]
-    Docker(#[from] bollard::errors::Error),
+    Api(#[from] bollard::errors::Error),
     #[error(transparent)]
-    Driver(#[from] DriverError),
+    Docker(#[from] DockerError),
     #[error(transparent)]
     Postgres(#[from] sqlx::Error),
     #[error(transparent)]
@@ -49,7 +46,7 @@ enum Untried {
     #[error(transparent)]
     Process(#[from] TryFromIntError),
     #[error("the label's objects were not all removed: {0:?}")]
-    Removed(NEVec<DriverError>),
+    Removed(NEVec<DockerError>),
     #[error("`{method}` was answered with no result: {fault:?}")]
     Answered { method: &'static str, fault: Option<Fault> },
     #[error("{0:?} ended before the case read it")]

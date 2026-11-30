@@ -5,17 +5,17 @@ use std::io;
 use std::path::PathBuf;
 use std::process::ExitStatusError;
 
-use http::StatusCode;
 use itertools::Itertools as _;
 use jsonrpsee_types::ErrorObjectOwned;
 use nonempty_collections::{IntoNonEmptyIterator as _, NEVec, NonEmptyIterator as _};
 use sysexits::ExitCode;
 use tokio_util::codec::LinesCodecError;
 use tracing_subscriber::filter::ParseError;
-use zirbana_document::{Category, Form, Generated, Kind, Label, Member, Name, Owner, Refusal, cloudflare, doppler, reserved};
-use zirbana_drivers::{At, Call, DriverError};
+use zirbana_docker::{DockerError, GROUP};
+use zirbana_document::{Category, Duration, Form, Generated, Kind, Label, Member, Name, Owner, Refusal, Signal, cloudflare, doppler, reserved};
+use zirbana_drivers::{Call, DriverError};
+use zirbana_image::ImageError;
 use zirbana_planner::PlannerError;
-use zirbana_planner::docker::access::GROUP;
 use zirbana_shares::SharesError;
 use zirbana_state::StateError;
 
@@ -106,6 +106,14 @@ pub(crate) enum Operation {
     Run,
 }
 
+#[derive(Debug, Clone, Copy, derive_more::Display)]
+pub(crate) enum Cancel {
+    #[display("passed the backend's `timeout` of {_0}")]
+    Timeout(Duration),
+    #[display("took `{_0}`")]
+    Signal(Signal),
+}
+
 #[derive(Debug, derive_more::Display)]
 pub(crate) enum Fact {
     #[display("this computer's memory")]
@@ -151,6 +159,10 @@ pub(crate) enum EngineError {
     Driver(NEVec<DriverError>),
     #[error("{}", _0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]
     Shares(NEVec<SharesError>),
+    #[error("{}", _0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]
+    Docker(NEVec<DockerError>),
+    #[error("{}", _0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]
+    Image(NEVec<ImageError>),
     #[error("could not write a value as JSON")]
     Encode(#[from] serde_json::Error),
     #[error("could not place the file app `{app}` reads its resources through")]
@@ -191,6 +203,8 @@ pub(crate) enum EngineError {
     Undrawn { instance: Name, secrets: NEVec<Generated> },
     #[error("no running container of `{instance}` holds its {secret}")]
     Unexposed { instance: Name, secret: Generated },
+    #[error("`{command}` {cancel}, so it stopped waiting on each call it held and started no other")]
+    Ended { command: &'static str, cancel: Cancel },
 }
 
 impl From<PlannerError> for EngineError {
@@ -221,6 +235,22 @@ impl From<NEVec<DriverError>> for EngineError {
     fn from(value: NEVec<DriverError>) -> Self { Self::Driver(value) }
 }
 
+impl From<DockerError> for EngineError {
+    fn from(value: DockerError) -> Self { Self::Docker(value.into()) }
+}
+
+impl From<NEVec<DockerError>> for EngineError {
+    fn from(value: NEVec<DockerError>) -> Self { Self::Docker(value) }
+}
+
+impl From<ImageError> for EngineError {
+    fn from(value: ImageError) -> Self { Self::Image(value.into()) }
+}
+
+impl From<NEVec<ImageError>> for EngineError {
+    fn from(value: NEVec<ImageError>) -> Self { Self::Image(value) }
+}
+
 impl From<SharesError> for EngineError {
     fn from(value: SharesError) -> Self { Self::Shares(value.into()) }
 }
@@ -232,20 +262,9 @@ impl From<NEVec<SharesError>> for EngineError {
 impl From<EngineError> for ExitCode {
     fn from(value: EngineError) -> Self {
         let plan = |error: &PlannerError| match error {
-            PlannerError::Home { home: _, bytes: _, longest: _ } | PlannerError::Untunnelled | PlannerError::Bridgeless => Self::Config,
-            PlannerError::Listed(_)
-            | PlannerError::Status { supervisor: _, label: _, exit: _, output: _ }
-            | PlannerError::Platformless
-            | PlannerError::Gateway(_)
-            | PlannerError::Undigested { image: _, found: _, source: _ } => Self::Protocol,
-            PlannerError::Unlisted { user: _ } | PlannerError::Grouped => Self::NoPerm,
-            PlannerError::Group(_) => Self::OsFile,
-            PlannerError::Nul(_) | PlannerError::Hash(_) => Self::Software,
+            PlannerError::Status { supervisor: _, label: _, exit: _, output: _ } => Self::Protocol,
             PlannerError::Shares(source) => source.into(),
-            PlannerError::Held(_) => Self::CantCreat,
-            PlannerError::Unbuilt { platform: _ } => Self::Unavailable,
-            PlannerError::Unsigned { pulls: _, source: _ }
-            | PlannerError::Plan(
+            PlannerError::Plan(
                 zirbana_plan::PlanError::Refused(_)
                 | zirbana_plan::PlanError::Unported { ports: _ }
                 | zirbana_plan::PlanError::Unrecorded { instance: _ }
@@ -253,66 +272,23 @@ impl From<EngineError> for ExitCode {
                 | zirbana_plan::PlanError::Unvalued { instance: _, category: _ }
                 | zirbana_plan::PlanError::Unhomed { queue: _ },
             )
-            | PlannerError::Time(_)
-            | PlannerError::Instant(_)
             | PlannerError::Path { path: _ }
             | PlannerError::Broken { value: _ } => Self::DataErr,
         };
         let driver = |error: &DriverError| match error {
-            DriverError::Sent { call: _, source } if source.is_builder() => Self::Software,
-            DriverError::Client(_) => Self::Software,
-            DriverError::Answered { call: Call::Manifest { reference: _ }, status: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, body: _ } => Self::NoPerm,
-            DriverError::Answered { call: Call::Manifest { reference: _ }, status: StatusCode::NOT_FOUND, body: _ }
-            | DriverError::Exited { at: At::Container(_), command: _, status: _, said: _ }
-            | DriverError::Unreproduced { built: _, pinned: _ }
-            | DriverError::Unsolved { name: _, source: _ }
-            | DriverError::Unsnapped { refused: _ }
-            | DriverError::Git(_)
-            | DriverError::Dated { commit: _, source: _ }
-            | DriverError::Unread { file: _, source: _ }
-            | DriverError::Modified { file: _, source: _ } => Self::DataErr,
-            DriverError::Docker(_)
-            | DriverError::Outdated { source: _ }
-            | DriverError::Registry { image: _, source: _ }
-            | DriverError::Stopped { socket: _ }
-            | DriverError::Unready { name: _, reason: _ }
-            | DriverError::Missed { name: _, within: _, source: _ }
-            | DriverError::Exited { at: At::Here | At::Host(_), command: _, status: _, said: _ }
+            DriverError::Modified { file: _, source: _ } | DriverError::Git(_) | DriverError::Request { call: Call::Probe { port: _ }, source: _ } => Self::DataErr,
+            DriverError::Missed { name: _, within: _, source: _ }
+            | DriverError::Exited { at: _, command: _, status: _, said: _ }
             | DriverError::Signalled { at: _, command: _, signal: _ }
-            | DriverError::Sent { call: _, source: _ }
-            | DriverError::Exchange { call: _, source: _ }
-            | DriverError::Answered {
-                call:
-                    Call::Fetch { url: _ }
-                    | Call::Registry { path: _ }
-                    | Call::Manifest { reference: _ }
-                    | Call::Probe { port: _ }
-                    | Call::Solve { name: _ }
-                    | Call::Evaluation { image: _ }
-                    | Call::Command { command: _ }
-                    | Call::Stop { job: _ },
-                status: _,
-                body: _,
-            }
-            | DriverError::Stalled { call: _, within: _ }
-            | DriverError::Mismatch { url: _, pinned: _, found: _ }
-            | DriverError::Unpacked { url: _, member: _ } => Self::Unavailable,
-            DriverError::Allocated { port: _, source: _ } | DriverError::Moved { image: _, digest: _ } => Self::TempFail,
-            DriverError::Unanswered { subject: _ }
-            | DriverError::Ported { container: _, source: _ }
-            | DriverError::Undecoded { call: _, source: _ }
-            | DriverError::Headerless { call: _, header: _ }
-            | DriverError::Misdigested { call: _, found: _, source: _ }
-            | DriverError::Undigested { at: _, command: _, source: _ } => Self::Protocol,
+            | DriverError::Answered { call: _, status: _, body: _ }
+            | DriverError::Stalled { call: _, within: _ } => Self::Unavailable,
+            DriverError::Undecoded { call: _, source: _ } | DriverError::Undigested { at: _, command: _, source: _ } => Self::Protocol,
             DriverError::Path(_) => Self::Config,
-            DriverError::Nameless { uid: _ } => Self::NoUser,
-            DriverError::Request { call, source: _ } => match call {
-                Call::Probe { port: _ } => Self::DataErr,
-                Call::Fetch { url: _ } | Call::Manifest { reference: _ } => Self::Protocol,
-                Call::Registry { path: _ } | Call::Solve { name: _ } | Call::Evaluation { image: _ } | Call::Command { command: _ } | Call::Stop { job: _ } => Self::Software,
-            },
-            DriverError::Unreached { socket: _, source } | DriverError::Connect { call: _, source } | DriverError::Unrun { command: _, source } | DriverError::Io(source) => source.kind().into(),
-            DriverError::Denied { socket: _, source } | DriverError::Plan(source) => plan(source),
+            DriverError::Request { call: Call::Command { command: _ } | Call::Stop { job: _ }, source: _ } => Self::Software,
+            DriverError::Connect { call: _, source } | DriverError::Unrun { command: _, source } | DriverError::Io(source) => source.kind().into(),
+            DriverError::Plan(source) => plan(source),
+            DriverError::Docker(source) => source.into(),
+            DriverError::Image(source) => source.into(),
             DriverError::Ssh(source) => source.into(),
             DriverError::Shares(source) => source.into(),
         };
@@ -361,11 +337,13 @@ impl From<EngineError> for ExitCode {
             | EngineError::Unheld { label: _ }
             | EngineError::Closed { exchange: _ } => Self::Protocol,
             EngineError::Driver(errors) => driver(errors.first()),
+            EngineError::Docker(errors) => errors.first().into(),
+            EngineError::Image(errors) => errors.first().into(),
             EngineError::Shares(errors) => errors.first().into(),
             EngineError::Vendors(source) => Self::from(&source),
             EngineError::Plan(errors) => plan(errors.first()),
             EngineError::Store(error) => Self::from(&error),
-            EngineError::Locked { lock: _ } => Self::TempFail,
+            EngineError::Locked { lock: _ } | EngineError::Ended { command: _, cancel: _ } => Self::TempFail,
             EngineError::Module { app: _, source } => match source {
                 Unrooted::Metadata { manifest: _, source: cargo_metadata::Error::Io(source) } | Unrooted::File(source) => source.into(),
                 Unrooted::Metadata { manifest: _, source: cargo_metadata::Error::CargoMetadata { stderr: _ } }

@@ -4,10 +4,8 @@ use bollard_stubs::models::{ContainerNetworkStats, ContainerStatsResponse, Conta
 use jiff::{SignedDuration, Span, Timestamp};
 use proptest::prelude::{Just, Strategy as _, prop_assert_eq, prop_oneof, proptest};
 use rstest::rstest;
+use zirbana_docker::{DockerError, Label, Record, renewal};
 use zirbana_document::{Refusal, Rule};
-use zirbana_planner::PlannerError;
-use zirbana_planner::docker::Label;
-use zirbana_planner::docker::deadline::{Record, renewal};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -22,7 +20,7 @@ enum Failure {
     #[error(transparent)]
     Time(#[from] jiff::Error),
     #[error(transparent)]
-    Plan(#[from] PlannerError),
+    Docker(#[from] DockerError),
     #[error(transparent)]
     Record(#[from] serde_path_to_error::Error<serde_json::Error>),
 }
@@ -86,7 +84,7 @@ fn time_label_of_no_time_above_zero_is_refused(#[case] record: Option<&Record>, 
     let labelled = container(&[(Label::Time, time), (Label::Deadline, "2026-11-26T10:00:00Z")]);
     assert_matches!(
         renewal(record, &labelled, &stats(Some(&[("bridge", Some(17_385), 50)])), NOW),
-        Err(PlannerError::Time(Refusal::Value { rule: Rule::Duration, found })) if found == time,
+        Err(DockerError::Time(Refusal::Value { rule: Rule::Duration, found })) if found == time,
         "`zirbana.time` of `{time}`, deadline file {record:?}"
     );
 }

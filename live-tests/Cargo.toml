@@ -46,19 +46,23 @@ path = "tests/shares_of_valkey_and_seaweedfs.rs"
 workspace = true
 
 [dev-dependencies]
-zirbana-catalog.workspace = true
+zirbana-docker.workspace = true
 zirbana-document.workspace = true
 zirbana-drivers.workspace = true
+zirbana-image.workspace = true
 zirbana-executor.workspace = true
 zirbana-plan.workspace = true
 zirbana-planner.workspace = true
 zirbana-shares.workspace = true
 zirbana-ssh.workspace = true
 zirbana-state.workspace = true
-zirbana-types.workspace = true
 zirbana-vendors.workspace = true
 zirbana-worker = { workspace = true, features = ["postgres"] }
 age.workspace = true
+aws-sdk-iam.workspace = true
+aws-sdk-s3.workspace = true
+aws-smithy-http-client = { workspace = true, features = ["rustls-aws-lc"] }
+aws-types.workspace = true
 bollard.workspace = true
 cargo_metadata.workspace = true
 fs-err = { workspace = true, features = ["tokio"] }
@@ -77,7 +81,6 @@ redis.workspace = true
 rstest.workspace = true
 russh.workspace = true
 rustix.workspace = true
-rusty-s3.workspace = true
 secrecy.workspace = true
 semver.workspace = true
 serde.workspace = true
@@ -89,4 +92,3 @@ sysinfo.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt", "test-util", "time"] }
-url.workspace = true

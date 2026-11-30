@@ -27,15 +27,14 @@ use zirbana_plan::{Credential, Resources, Serving, connected, needed, resolved, 
 use zirbana_planner::variables::local_telemetry;
 use zirbana_state::ShareCredentials;
 
-use super::emit::emitted;
 use super::tend::tended;
 use super::up::started;
 use crate::error::{EngineError, Operation};
-use crate::host::{Host, processors, runtime, unread};
+use crate::host::{Host, processors, ran, unread};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn run(app: &Name, command: &[OsString], host: &Host) -> Result<process::ExitCode, EngineError> {
+pub(crate) fn run(invoked: &'static str, app: &Name, command: &[OsString], host: &Host) -> Result<process::ExitCode, EngineError> {
     async fn relayed<W>(from: &Receiver, mut to: W, exited: &CancellationToken) -> Result<io::Result<()>, EngineError>
     where W: AsyncWrite + Unpin {
         let mut buffer = Vec::with_capacity(8192);
@@ -68,56 +67,58 @@ pub(crate) fn run(app: &Name, command: &[OsString], host: &Host) -> Result<proce
     }
     let failed = |operation: Operation| move |source| EngineError::Io { operation, source };
     let [program, arguments @ ..] = command else { return Err(failed(Operation::Run)(ErrorKind::InvalidInput.into())) };
-    let (written, document) = emitted(&host.home.home)?;
-    let (found, names) = (document.apps.iter().find(|held| held.id.name() == app), document.apps.iter().map(|held| held.id.name().clone()));
-    let app = found.ok_or_else(|| EngineError::Stranger { app: app.clone(), held: NEVec::try_from_vec(names.collect()) })?;
-    let (settings, secrets) = app.settings.iter().partition_map::<Vec<_>, BTreeMap<_, _>, _, _, _>(|(key, setting)| match setting {
-        Setting::Plain(value) => Either::Left((VariableName::from(key), SecretString::from(value.clone()))),
-        Setting::Secret => Either::Right((Secret::Named(VariableName::from(key)), Subject::Owner(Owner::App { app: app.id.clone(), key: key.clone() }))),
-    });
-    let caller = env::vars_os().filter_map(|(name, _)| name.to_str().map(str::to_owned)).collect::<BTreeSet<_>>();
-    unheld(secrets, &caller, &Subject::Local).map_err(EngineError::Unset)?;
-    let Resources { containers, daemons: _, instances } = resolved(&document, SYSTEM).map_err(|refusals| written.refused(&document, None, refusals))?;
-    let parts = needed(app, instances);
-    let sized = |of: BorrowedFd<'_>, controller: BorrowedFd<'_>| if isatty(of) { tcsetwinsize(controller, tcgetwinsize(of)?) } else { Ok(()) };
-    let terminal = |of: BorrowedFd<'_>| -> io::Result<(Receiver, OwnedFd)> {
-        let controller = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY)?;
-        fcntl_setfd(&controller, FdFlags::CLOEXEC)?;
-        ioctl_fionbio(&controller, true)?;
-        grantpt(&controller)?;
-        unlockpt(&controller)?;
-        let terminal = open(ptsname(&controller, Vec::new())?.as_c_str(), OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC, Mode::empty())?;
-        let mut modes = tcgetattr(&terminal)?;
-        modes.make_raw();
-        tcsetattr(&terminal, OptionalActions::Now, &modes)?;
-        sized(of, controller.as_fd())?;
-        Ok((Receiver::from_owned_fd_unchecked(controller)?, terminal))
-    };
-    let (bound, runtime) = (processors()?, runtime()?);
-    let holding = if parts.is_empty() {
-        runtime.block_on(tended(&host.home.home, bound));
-        None
-    } else {
-        Some(runtime.block_on(started(&document, host, &containers, &parts, bound))?)
-    };
-    let serving = holding.iter().flat_map(|held| &held.record.instances).map(|(instance, kept)| {
-        let credentials = kept.shares.iter().map(|(spelling, share)| {
-            let credential = match share {
-                ShareCredentials::Login { password } | ShareCredentials::Migrated { password, migrator: _ } => Credential::Password(password),
-                ShareCredentials::Key { id, secret } => Credential::Key { id, secret },
-            };
-            (spelling.as_str(), credential)
+    let ended = ran(invoked, host, async |run, written, document| {
+        let (found, names) = (document.apps.iter().find(|held| held.id.name() == app), document.apps.iter().map(|held| held.id.name().clone()));
+        let app = found.ok_or_else(|| EngineError::Stranger { app: app.clone(), held: NEVec::try_from_vec(names.collect()) })?;
+        let (settings, secrets) = app.settings.iter().partition_map::<Vec<_>, BTreeMap<_, _>, _, _, _>(|(key, setting)| match setting {
+            Setting::Plain(value) => Either::Left((VariableName::from(key), SecretString::from(value.clone()))),
+            Setting::Secret => Either::Right((Secret::Named(VariableName::from(key)), Subject::Owner(Owner::App { app: app.id.clone(), key: key.clone() }))),
         });
-        (instance.clone(), Serving { ports: &kept.ports, credentials: credentials.collect() })
-    });
-    let shares = connected(app, &parts, &serving.collect::<BTreeMap<_, _>>())?;
-    let observed = local_telemetry(&document.backend, app, process::id());
-    let ended = runtime.block_on(async {
+        let caller = env::vars_os().filter_map(|(name, _)| name.to_str().map(str::to_owned)).collect::<BTreeSet<_>>();
+        unheld(secrets, &caller, &Subject::Local).map_err(EngineError::Unset)?;
+        let Resources { containers, daemons: _, instances } = resolved(&document, SYSTEM).map_err(|refusals| written.refused(&document, None, refusals))?;
+        let parts = needed(app, instances);
+        let sized = |of: BorrowedFd<'_>, controller: BorrowedFd<'_>| if isatty(of) { tcsetwinsize(controller, tcgetwinsize(of)?) } else { Ok(()) };
+        let terminal = |of: BorrowedFd<'_>| -> io::Result<(Receiver, OwnedFd)> {
+            let controller = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY)?;
+            fcntl_setfd(&controller, FdFlags::CLOEXEC)?;
+            ioctl_fionbio(&controller, true)?;
+            grantpt(&controller)?;
+            unlockpt(&controller)?;
+            let terminal = open(ptsname(&controller, Vec::new())?.as_c_str(), OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC, Mode::empty())?;
+            let mut modes = tcgetattr(&terminal)?;
+            modes.make_raw();
+            tcsetattr(&terminal, OptionalActions::Now, &modes)?;
+            sized(of, controller.as_fd())?;
+            Ok((Receiver::from_owned_fd_unchecked(controller)?, terminal))
+        };
+        let bound = processors()?;
+        let listened = |kind| signal(kind).map_err(failed(Operation::Signal));
+        let (mut interrupted, mut terminated, mut resized) = (listened(SignalKind::interrupt())?, listened(SignalKind::terminate())?, listened(SignalKind::window_change())?);
+        let holding = run
+            .bounded(async || {
+                if parts.is_empty() {
+                    tended(&host.home.home, bound).await;
+                    return Ok(None);
+                }
+                started(&document, host, &containers, &parts, bound).await.map(Some)
+            })
+            .await?;
+        let serving = holding.iter().flat_map(|held| &held.record.instances).map(|(instance, kept)| {
+            let credentials = kept.shares.iter().map(|(spelling, share)| {
+                let credential = match share {
+                    ShareCredentials::Login { password } | ShareCredentials::Migrated { password, migrator: _ } => Credential::Password(password),
+                    ShareCredentials::Key { id, secret } => Credential::Key { id, secret },
+                };
+                (spelling.as_str(), credential)
+            });
+            (instance.clone(), Serving { ports: &kept.ports, credentials: credentials.collect() })
+        });
+        let shares = connected(app, &parts, &serving.collect::<BTreeMap<_, _>>())?;
+        let observed = local_telemetry(&document.backend, app, process::id());
         let (stdout, stderr) = (io::stdout(), io::stderr());
         let opened = |of| terminal(of).map_err(failed(Operation::Terminal));
         let ((out, out_terminal), (err, err_terminal)) = (opened(stdout.as_fd())?, opened(stderr.as_fd())?);
-        let listened = |kind| signal(kind).map_err(failed(Operation::Signal));
-        let (mut interrupted, mut terminated, mut resized) = (listened(SignalKind::interrupt())?, listened(SignalKind::terminate())?, listened(SignalKind::window_change())?);
         let mut child = {
             let mut spawned = Command::new(program);
             let variables = shares.iter().chain(&settings).map(|(name, value)| (name.as_ref(), value.expose_secret()));
@@ -154,9 +155,9 @@ pub(crate) fn run(app: &Name, command: &[OsString], host: &Host) -> Result<proce
         let (out_relayed, err_relayed, waited) = tokio::join!(relayed(&out, tokio::io::stdout(), &exited), relayed(&err, tokio::io::stderr(), &exited), waited);
         let (out_written, err_written, ended) = (out_relayed?, err_relayed?, waited?);
         [out_written, err_written].into_iter().filter_map(Result::err).for_each(|source| reported(failed(Operation::Output)(source)));
-        Ok::<_, EngineError>(ended)
+        drop(holding);
+        Ok(ended)
     })?;
-    drop(holding);
     let code = match (ended.code(), ended.signal()) {
         (Some(code), _) => code,
         (None, Some(signal)) => 128 + signal,

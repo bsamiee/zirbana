@@ -3,12 +3,11 @@ use core::iter;
 use futures::future;
 use nonempty_collections::{IntoNonEmptyIterator as _, NEVec, NonEmptyIterator as _};
 use validated::Validated;
-use zirbana_planner::docker::access::{GROUP, RELEASE, SCRIPT, SCRIPT_SHA256};
+use zirbana_docker::{GROUP, RELEASE, SCRIPT, SCRIPT_SHA256, fetched};
 use zirbana_planner::machine::{Read, Step};
 use zirbana_ssh::Connection;
 
 use crate::DriverError;
-use crate::fetch::fetched;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

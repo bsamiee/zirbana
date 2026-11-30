@@ -17,10 +17,8 @@ use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::process::{Child, Command};
 use tokio::time::{self, Instant};
-use zirbana_drivers::docker::reached;
+use zirbana_docker::{DockerError, Label, expiring_labels, reached};
 use zirbana_plan::{EngineHome, Own, kept};
-use zirbana_planner::docker::Label;
-use zirbana_planner::tend::filters;
 
 use crate::support::endpoint::guested;
 use crate::support::{built, home};
@@ -33,9 +31,9 @@ struct Answer {
 #[derive(Debug, thiserror::Error)]
 enum Untried {
     #[error(transparent)]
-    Docker(#[from] Error),
+    Api(#[from] Error),
     #[error(transparent)]
-    Driver(#[from] zirbana_drivers::DriverError),
+    Docker(#[from] DockerError),
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error(transparent)]
@@ -179,7 +177,7 @@ async fn tend_removes_what_a_killed_session_process_left() -> Result<(), Untried
     let docker = reached(&socket)?;
     cleared(&docker, NAME).await?;
     let mut foreign = Vec::new();
-    for filter in filters() {
+    for filter in expiring_labels() {
         let containers =
             docker.list_containers(Some(ListContainersOptions { all: true, filters: Some(HashMap::from([("label".to_owned(), vec![filter])])), ..ListContainersOptions::default() })).await?;
         foreign.extend(containers.into_iter().flat_map(|container| container.names.unwrap_or_default()));

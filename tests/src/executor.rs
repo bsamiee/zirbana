@@ -5,15 +5,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::nonpoison::Mutex;
 
-use nonempty_collections::NEVec;
+use nonempty_collections::{NEVec, nev};
+use oci_spec::OciSpecError;
+use oci_spec::image::Digest;
 use proptest::collection::vec;
 use proptest::prelude::{Just, prop_assert_eq, prop_oneof, proptest};
 use rstest::rstest;
 use tokio::runtime::Builder;
+use zirbana_docker::{Change, Guest, Steps};
 use zirbana_document::Scope;
 use zirbana_executor::{Drivers, applied, carried, guested};
-use zirbana_planner::docker::guest::Guest;
-use zirbana_planner::docker::{Change, Steps};
+use zirbana_image::{Image, ImageSource};
 use zirbana_planner::plan::Install;
 use zirbana_planner::supervisor::{self, Act};
 
@@ -32,12 +34,15 @@ const TIMER: &str = "zirbana.tend.43e915c1557a";
 
 const SYSTEM_TIMER: &str = "zirbana.tend.44fc6530d01d";
 
+const IMAGE: &str = "postgres";
+
 // --- [MODELS] --------------------------------------------------------------------------
 
 #[derive(Debug, PartialEq)]
 enum Mark {
     Copied(String, Scope),
     Supervised(String),
+    Acquired(String),
     Contained(Box<Change>),
     Guest(Guest),
 }
@@ -91,6 +96,8 @@ impl Drivers for Marked {
 
     async fn supervised(&self, change: &supervisor::Change) -> Result<(), Failed> { self.marked(Mark::Supervised(change.name.clone())).await }
 
+    async fn acquired(docker: &Self, image: Image) -> Result<(), NEVec<Failed>> { docker.marked(Mark::Acquired(image.name)).await.map_err(NEVec::new) }
+
     async fn contained(docker: &Self, change: Change) -> Result<(), NEVec<Failed>> { docker.marked(Mark::Contained(Box::new(change))).await.map_err(NEVec::new) }
 }
 
@@ -106,8 +113,7 @@ impl Walk {
     async fn contained(&self, change: Change) -> Result<(), NEVec<Step>> {
         let marked = match change {
             Change::Unchanged { name } | Change::Remove { name } => Some(name),
-            Change::Pull(_)
-            | Change::CreateNetwork(_)
+            Change::CreateNetwork(_)
             | Change::RemoveNetwork { name: _ }
             | Change::CreateVolume { name: _, body: _ }
             | Change::Create(_)
@@ -148,7 +154,7 @@ fn walked(bound: NonZero<usize>, plan: &[Vec<Kind>]) -> Result<Walked, io::Error
     });
     let stepped = Steps { prepared: built.next().unwrap_or_default(), cleared: built.next_back().unwrap_or_default(), waves: built.collect() };
     let walk = Walk { planned, open: AtomicUsize::new(0), peak: AtomicUsize::new(0), stages: Mutex::new(Vec::new()), ended: Mutex::new(Vec::new()) };
-    let outcome = Builder::new_current_thread().build()?.block_on(applied(async |change| walk.contained(change).await, bound, stepped));
+    let outcome = Builder::new_current_thread().build()?.block_on(applied(async |_: Image| Ok::<(), NEVec<Step>>(()), async |change| walk.contained(change).await, bound, Vec::new(), stepped));
     let Walk { planned: _, open: _, peak, stages, ended } = walk;
     let mut ended = ended.into_inner();
     ended.sort_unstable();
@@ -179,6 +185,7 @@ async fn guest_takes_its_step_after_its_agent_is_booted_out(#[case] agent: Optio
 #[case::copy_and_timer_changed(vec![install(Scope::User, TIMER, true, Act::Load(BTreeMap::new()))], None, vec![
     Mark::Copied("1.4.2".to_owned(), Scope::User),
     Mark::Supervised(TIMER.to_owned()),
+    Mark::Acquired(IMAGE.to_owned()),
     Mark::Contained(Box::new(Change::Remove { name: "orphan".to_owned() })),
     Mark::Contained(Box::new(Change::Remove { name: "search".to_owned() })),
     Mark::Supervised("db".to_owned()),
@@ -191,6 +198,7 @@ async fn guest_takes_its_step_after_its_agent_is_booted_out(#[case] agent: Optio
     vec![
         Mark::Copied("1.4.2".to_owned(), Scope::System),
         Mark::Supervised(SYSTEM_TIMER.to_owned()),
+        Mark::Acquired(IMAGE.to_owned()),
         Mark::Contained(Box::new(Change::Remove { name: "orphan".to_owned() })),
         Mark::Contained(Box::new(Change::Remove { name: "search".to_owned() })),
         Mark::Supervised("db".to_owned()),
@@ -199,36 +207,47 @@ async fn guest_takes_its_step_after_its_agent_is_booted_out(#[case] agent: Optio
     ]
 )]
 #[case::copy_and_timer_held(vec![install(Scope::User, TIMER, false, Act::Unchanged)], None, vec![
+    Mark::Acquired(IMAGE.to_owned()),
     Mark::Contained(Box::new(Change::Remove { name: "orphan".to_owned() })),
     Mark::Contained(Box::new(Change::Remove { name: "search".to_owned() })),
     Mark::Supervised("db".to_owned()),
     Mark::Supervised("cron".to_owned()),
     Mark::Supervised("web".to_owned()),
 ])]
-#[case::container_failing(vec![install(Scope::User, TIMER, false, Act::Unchanged)], Some(0), vec![
+#[case::acquisition_failing_stops_every_container_stage(vec![install(Scope::User, TIMER, false, Act::Unchanged)], Some(0), vec![Mark::Acquired(IMAGE.to_owned())])]
+#[case::container_failing(vec![install(Scope::User, TIMER, false, Act::Unchanged)], Some(1), vec![
+    Mark::Acquired(IMAGE.to_owned()),
     Mark::Contained(Box::new(Change::Remove { name: "orphan".to_owned() })),
 ])]
-#[case::daemon_failing_ends_after_its_stage(vec![install(Scope::User, TIMER, false, Act::Unchanged)], Some(2), vec![
+#[case::daemon_failing_ends_after_its_stage(vec![install(Scope::User, TIMER, false, Act::Unchanged)], Some(3), vec![
+    Mark::Acquired(IMAGE.to_owned()),
     Mark::Contained(Box::new(Change::Remove { name: "orphan".to_owned() })),
     Mark::Contained(Box::new(Change::Remove { name: "search".to_owned() })),
     Mark::Supervised("db".to_owned()),
     Mark::Supervised("cron".to_owned()),
 ])]
 #[tokio::test]
-async fn local_plan_carries_each_copy_and_timer_then_its_containers_and_its_daemons_in_turn_skipping_each_unchanged(
+async fn local_plan_carries_each_copy_and_timer_then_its_images_its_containers_and_its_daemons_in_turn_skipping_each_unchanged(
     #[case] install: Vec<Install>,
     #[case] failing: Option<usize>,
     #[case] want: Vec<Mark>,
-) {
+) -> Result<(), OciSpecError> {
     let drivers = Marked { marks: Mutex::new(Vec::new()), failing };
     let scopes = install.iter().map(|held| (held.timer.scope, held.differs)).collect::<Vec<_>>();
     let (orphan, cache, search) = (Change::Remove { name: "orphan".to_owned() }, Change::Unchanged { name: "cache".to_owned() }, Change::Remove { name: "search".to_owned() });
     let steps = Steps { prepared: vec![orphan], waves: vec![vec![cache], vec![search]], cleared: vec![] };
+    let reference = format!("docker.io/library/{IMAGE}:18");
+    let image = Image {
+        name: IMAGE.to_owned(),
+        digest: "sha256:1111111111111111111111111111111111111111111111111111111111111111".parse::<Digest>()?,
+        routes: nev![ImageSource::Registry { reference, signer: None }],
+    };
     let daemons = [vec![job("db", removed()), job("cron", removed())], vec![job("api", Act::Unchanged), job("web", Act::Load(BTreeMap::new()))]];
-    let outcome = carried(&drivers, const { NonZero::new(2).unwrap() }, install, Some((&drivers, steps)), &daemons).await;
+    let outcome = carried(&drivers, const { NonZero::new(2).unwrap() }, install, Some((&drivers, vec![image], steps)), &daemons).await;
     let failed = failing.map_or(Ok(()), |call| Err(NEVec::new(Failed { call })));
     let marks = drivers.marks.into_inner();
     assert_eq!((outcome, marks), (failed, want), "installs by scope and whether each copy differs: {scopes:?}, failing call: {failing:?}");
+    Ok(())
 }
 
 // --- [PROPERTIES]

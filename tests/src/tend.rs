@@ -4,13 +4,12 @@ use std::path::{Path, PathBuf};
 use bollard_stubs::models::{ContainerSummary, Network, Volume};
 use jiff::Timestamp;
 use rstest::rstest;
+use zirbana_docker::{Label, Record, Sweep, SweepObservation, renewing, swept};
 use zirbana_document::{DocumentError, Name, Os, Refusal};
 use zirbana_plan::{EngineHome, Resources, resolved};
 use zirbana_planner::PlannerError;
-use zirbana_planner::docker::Label;
-use zirbana_planner::docker::deadline::Record;
 use zirbana_planner::supervisor::{files, prefixed, tend, timer};
-use zirbana_planner::tend::{Entry, Held, Observed, Sweep, Trim, renewing, swept, trimmed};
+use zirbana_planner::tend::{Entry, Held, Trim, trimmed};
 
 use crate::document::decode;
 
@@ -69,7 +68,7 @@ fn unit(sections: &str) -> Vec<u8> { format!("[Unit]\nStartLimitIntervalSec=0\n\
 fn expiring_container_past_the_deadline_in_force_goes_with_every_file_no_staying_one_holds() -> Outcome {
     let expiring = |id: &str, deadline: &str| container(id, &[(Label::Lifetime, "expiring"), (Label::Deadline, deadline)], Some(YEAR_AGO));
     let record = |deadline: &str| -> Result<Record, jiff::Error> { Ok(Record { deadline: deadline.parse()?, received: 4096 }) };
-    let observed = Observed {
+    let observed = SweepObservation {
         containers: vec![
             expiring("past-by-a-nanosecond", "2026-11-24T11:59:59.999999999Z"),
             expiring("at-now", "2026-11-24T12:00:00Z"),
@@ -87,7 +86,7 @@ fn expiring_container_past_the_deadline_in_force_goes_with_every_file_no_staying
             ("stable".to_owned(), record("2026-11-24T13:00:00Z")?),
             ("gone".to_owned(), record("2026-11-24T13:00:00Z")?),
         ]),
-        ..Observed::default()
+        ..SweepObservation::default()
     };
     let want = Sweep {
         containers: set(&["past-by-a-nanosecond", "file-past", "filed-by-name", "unreadable", "unlabelled"]),
@@ -104,7 +103,7 @@ fn session_object_goes_once_the_socket_of_its_engine_does_not_answer() {
     let network = |id: &str, marks: HashMap<String, String>| Network { id: Some(id.to_owned()), labels: Some(marks), ..Network::default() };
     let volume = |name: &str, marks: HashMap<String, String>| Volume { name: name.to_owned(), labels: marks, ..Volume::default() };
     let unowned = labels(&[(Label::Session, "tools.local")]);
-    let observed = Observed {
+    let observed = SweepObservation {
         containers: vec![
             container("unanswered", &[(Label::Session, "tools.local"), (Label::Engine, "1.4.2")], Some(YEAR_AGO)),
             container("answered", &[(Label::Session, "tools.local"), (Label::Engine, "1.5.0")], Some(YEAR_AGO)),
@@ -113,7 +112,7 @@ fn session_object_goes_once_the_socket_of_its_engine_does_not_answer() {
         networks: vec![network("unanswered", held("1.4.2")), network("answered", held("1.5.0")), network("unowned", unowned.clone())],
         volumes: vec![volume("unanswered", held("1.4.2")), volume("answered", held("1.5.0")), volume("unowned", unowned)],
         answered: set(&["1.5.0"]),
-        ..Observed::default()
+        ..SweepObservation::default()
     };
     let want = Sweep { containers: set(&["unanswered"]), networks: set(&["unanswered"]), volumes: set(&["unanswered"]), ..Sweep::default() };
     assert_eq!(swept(&observed, NOW), want, "the socket of 1.5.0 answers and that of 1.4.2 does not");
@@ -122,7 +121,7 @@ fn session_object_goes_once_the_socket_of_its_engine_does_not_answer() {
 #[test]
 fn helper_goes_once_the_end_its_time_states_falls_before_the_previous_sweep() {
     const PREVIOUS: i64 = 1_795_520_700;
-    let observed = Observed {
+    let observed = SweepObservation {
         containers: vec![
             container("untimed-before", &[(Label::Project, "helper")], Some(PREVIOUS - 1)),
             container("untimed-at", &[(Label::Project, "helper")], Some(PREVIOUS)),
@@ -133,7 +132,7 @@ fn helper_goes_once_the_end_its_time_states_falls_before_the_previous_sweep() {
             container("time-unreadable", &[(Label::Project, "helper"), (Label::Time, "soon")], Some(PREVIOUS - 1)),
             container("timed-not-a-helper", &[(Label::Time, "1m")], Some(YEAR_AGO)),
         ],
-        ..Observed::default()
+        ..SweepObservation::default()
     };
     let want = Sweep { containers: set(&["untimed-before", "ended-a-second-before", "time-unreadable"]), ..Sweep::default() };
     assert_eq!(swept(&observed, NOW), want, "now 2026-11-24T12:00:00Z, the previous sweep 15 minutes earlier, each end its creation and its `zirbana.time`");

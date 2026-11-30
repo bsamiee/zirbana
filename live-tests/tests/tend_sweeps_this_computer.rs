@@ -17,16 +17,13 @@ use jiff::{Timestamp, ToSpan as _};
 use serde_json::json;
 use tokio::process::Command;
 use tokio::time::{self, Instant};
+use zirbana_docker::{DockerError, Label, Project, Record, endpoint, expiring_labels, reached};
 use zirbana_document::{Name, Os, Scope, decoded};
-use zirbana_drivers::docker::reached;
 use zirbana_drivers::supervisor::{On, changed, contents, digested, placed, shown, timed};
 use zirbana_plan::{EngineHome, Own, Resources, Subfolder, kept, resolved};
 use zirbana_planner::PlannerError;
-use zirbana_planner::docker::deadline::Record;
-use zirbana_planner::docker::{Label, Project, endpoint};
 use zirbana_planner::plan::installed;
 use zirbana_planner::supervisor::{Act, Change, File, Status, tend, timer};
-use zirbana_planner::tend::filters;
 
 use crate::support::built;
 use crate::support::endpoint::guested;
@@ -37,7 +34,9 @@ const WRITER: &str = "zirbana.zirbana-trial-tend.local.writer";
 #[derive(Debug, thiserror::Error)]
 enum Untried {
     #[error(transparent)]
-    Docker(#[from] Error),
+    Api(#[from] Error),
+    #[error(transparent)]
+    Docker(#[from] DockerError),
     #[error(transparent)]
     Driver(#[from] zirbana_drivers::DriverError),
     #[error(transparent)]
@@ -103,7 +102,7 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
     };
     cleared().await?;
     let mut foreign = Vec::new();
-    for filter in filters() {
+    for filter in expiring_labels() {
         let containers =
             docker.list_containers(Some(ListContainersOptions { all: true, filters: Some(HashMap::from([("label".to_owned(), vec![filter])])), ..ListContainersOptions::default() })).await?;
         foreign.extend(containers.into_iter().flat_map(|container| container.names.unwrap_or_default()));
