@@ -12,8 +12,7 @@ use russh::keys::{Algorithm, HashAlg, PrivateKey, PublicKey};
 use tokio::io::AsyncWriteExt as _;
 use tokio::time::Instant;
 use zirbana_document::{Host, Refusal, Scope, Ssh, UserName};
-use zirbana_drivers::DriverError;
-use zirbana_drivers::ssh::{Machine, Ran, connected, ran, written};
+use zirbana_ssh::{CommandOutput, Connection, SshError, connected, ran, written};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Untried {
@@ -24,7 +23,7 @@ pub(crate) enum Untried {
     #[error(transparent)]
     Key(#[from] russh::keys::ssh_key::Error),
     #[error(transparent)]
-    Driver(#[from] DriverError),
+    Ssh(#[from] SshError),
     #[error(transparent)]
     Io(#[from] io::Error),
 }
@@ -42,7 +41,7 @@ fn host_key() -> Result<PublicKey, Untried> {
 
 fn drawn() -> Result<PrivateKey, Untried> { Ok(PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)?) }
 
-pub(crate) async fn machine() -> Result<Machine, Untried> { Ok(connected(&ssh()?, Arc::new(drawn()?), host_key()?).await?) }
+pub(crate) async fn machine() -> Result<Connection, Untried> { Ok(connected(&ssh()?, Arc::new(drawn()?), host_key()?).await?) }
 
 async fn written_out(line: String) -> io::Result<()> { tokio::io::stdout().write_all(format!("{line}\n").as_bytes()).await }
 
@@ -53,7 +52,7 @@ async fn a_host_key_other_than_the_machines_is_refused_naming_both() -> Result<(
     let expected = (variable("ZIRBANA_TRIAL_MACHINE")?, other.fingerprint(HashAlg::Sha256), machines.fingerprint(HashAlg::Sha256));
     assert_matches!(
         &refused,
-        Err(DriverError::HostKey { host, kept, presented }) if (host, &**kept, &**presented) == (&expected.0, &expected.1, &expected.2),
+        Err(SshError::HostKey { host, kept, presented }) if (host, &**kept, &**presented) == (&expected.0, &expected.1, &expected.2),
         "the connection ends at a host key the store does not keep, naming the kept {} and the presented {}",
         expected.1,
         expected.2
@@ -68,7 +67,7 @@ async fn a_command_answers_both_streams_and_its_exit_status() -> Result<(), Untr
     let started = Instant::now();
     let answered = ran(&machine, b"read line; echo \"$line\"; echo err >&2; exit 7", b"in\n").await?;
     written_out(format!("one exec channel took {:?}", started.elapsed())).await?;
-    let expected = Ran { out: b"in\n".to_vec(), err: b"err\n".to_vec(), status: 7 };
+    let expected = CommandOutput { out: b"in\n".to_vec(), err: b"err\n".to_vec(), status: 7 };
     assert_eq!(answered, expected, "an exec channel carries its standard input in, and stdout, stderr, and the status out apart");
     Ok(())
 }

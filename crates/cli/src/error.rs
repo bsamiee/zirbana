@@ -243,9 +243,8 @@ impl From<EngineError> for ExitCode {
             | PlannerError::Broken { value: _ } => Self::DataErr,
         };
         let driver = |error: &DriverError| match error {
-            DriverError::Answered { call: Call::Doppler { project: _, config: _ } | Call::Manifest { reference: _ }, status: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, body: _ }
-            | DriverError::HostKey { host: _, kept: _, presented: _ }
-            | DriverError::Login { host: _, user: _ } => Self::NoPerm,
+            DriverError::Answered { call: Call::Doppler { project: _, config: _ } | Call::Manifest { reference: _ }, status: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, body: _ } =>
+                Self::NoPerm,
             DriverError::Answered { call: Call::Doppler { project: _, config: _ } | Call::Manifest { reference: _ }, status: StatusCode::NOT_FOUND, body: _ }
             | DriverError::Request { call: Call::Probe { port: _ }, source: _ }
             | DriverError::Exited { at: At::Container(_), command: _, status: _, said: _ }
@@ -270,10 +269,6 @@ impl From<EngineError> for ExitCode {
             | DriverError::Missed { name: _, within: _, source: _ }
             | DriverError::Exited { at: At::Here | At::Host(_), command: _, status: _, said: _ }
             | DriverError::Signalled { at: _, command: _, signal: _ }
-            | DriverError::Forward { host: _, port: _, reason: _ }
-            | DriverError::Unended { host: _, command: _, reason: _ }
-            | DriverError::Ssh(_)
-            | DriverError::Channel { call: _, source: _ }
             | DriverError::Sent { call: _, source: _ }
             | DriverError::Exchange { call: _, source: _ }
             | DriverError::Answered {
@@ -289,7 +284,6 @@ impl From<EngineError> for ExitCode {
                     | Call::Valkey { user: _, command: _ }
                     | Call::Evaluation { image: _ }
                     | Call::Command { command: _ }
-                    | Call::Ssh { host: _ }
                     | Call::Stop { job: _ },
                 status: _,
                 body: _,
@@ -324,12 +318,12 @@ impl From<EngineError> for ExitCode {
                     | Call::Valkey { user: _, command: _ }
                     | Call::Evaluation { image: _ }
                     | Call::Command { command: _ }
-                    | Call::Ssh { host: _ }
                     | Call::Stop { job: _ },
                 source: _,
             } => Self::Software,
             DriverError::Unreached { socket: _, source } | DriverError::Connect { call: _, source } | DriverError::Unrun { command: _, source } | DriverError::Io(source) => source.kind().into(),
             DriverError::Denied { socket: _, source } | DriverError::Plan(source) => plan(source),
+            DriverError::Ssh(source) => source.into(),
         };
         match value {
             EngineError::Io {

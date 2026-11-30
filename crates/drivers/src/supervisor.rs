@@ -34,9 +34,9 @@ use zirbana_document::{Binary, Daemon, Http, HttpPath, Name, Os, Probe, Program,
 use zirbana_plan::{EngineHome, OWN, Own, Subfolder, kept};
 use zirbana_planner::supervisor::{Change, File, Kind, Observed, Shown, State, folder, prefixed, uploaded};
 use zirbana_planner::tend::{Entry, Held, Trim};
+use zirbana_ssh::{CommandOutput, Connection};
 use zirbana_store::written;
 
-use crate::ssh::{self, Machine, Ran};
 use crate::{At, Call, DriverError, fetch};
 
 // --- [MODELS] --------------------------------------------------------------------------
@@ -44,7 +44,7 @@ use crate::{At, Call, DriverError, fetch};
 #[derive(Debug, Clone, Copy)]
 pub enum On<'machine> {
     Here(Os),
-    Machine(&'machine Machine),
+    Machine(&'machine Connection),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -62,11 +62,11 @@ pub async fn answered(on: On<'_>, scope: Scope, name: &str, ready: &Ready<NonZer
                     (Either::Left(stream), at)
                 }
                 On::Machine(machine) => {
-                    let opened = match ssh::direct(machine, v4).await {
-                        Err(russh::Error::ChannelOpenFailure(_)) => ssh::direct(machine, v6).await.map(|stream| (stream, v6)),
+                    let opened = match zirbana_ssh::direct(machine, v4).await {
+                        Err(zirbana_ssh::SshError::ChannelOpen { host: _, address: _ }) => zirbana_ssh::direct(machine, v6).await.map(|stream| (stream, v6)),
                         opened => opened.map(|stream| (stream, v4)),
                     };
-                    let (stream, at) = opened.map_err(|source| DriverError::Channel { call: call(), source: Box::new(source) })?;
+                    let (stream, at) = opened?;
                     (Either::Right(stream), at)
                 }
             };
@@ -93,7 +93,7 @@ pub async fn answered(on: On<'_>, scope: Scope, name: &str, ready: &Ready<NonZer
             Probe::Exec(exec) => {
                 let mut checking = command(on, scope, "env");
                 checking.arg(format!("PATH={}", os(on).default_path())).args(exec.iter());
-                let stalled = DriverError::Stalled { call: Call::Command { command: ssh::spelled(checking.as_std()) }, within: left };
+                let stalled = DriverError::Stalled { call: Call::Command { command: zirbana_ssh::spelled(checking.as_std()) }, within: left };
                 time::timeout(left, ran(on, &mut checking, &[])).await.map_err(|Elapsed { .. }| stalled).flatten().and_then(|answer| succeeded(on, answer)).map(drop)
             }
         };
@@ -171,7 +171,7 @@ pub async fn found<K>(on: On<'_>, folders: &str, daemons: &[Daemon<K, Scope>], b
         let mut search = command(on, scope, "sh");
         search.args(["-c", SEARCH, "sh", &program]).args(env::split_paths(folders));
         match ran(on, &mut search, &[]).await? {
-            (_, Ran { out: _, err: _, status: 3 }) => Ok(None),
+            (_, CommandOutput { out: _, err: _, status: 3 }) => Ok(None),
             answer => Ok(Some(((scope, program), PathBuf::from(OsString::from_vec(succeeded(on, answer)?.out))))),
         }
     });
@@ -201,7 +201,7 @@ pub async fn digested(on: On<'_>, path: &Path) -> Result<Option<[u8; 32]>, Drive
     let mut hashing = command(on, Scope::System, "sh");
     hashing.args([OsStr::new("-c"), OsStr::new(HASHED), OsStr::new("sh"), path.as_os_str()]);
     let (line, answer) = match ran(on, &mut hashing, &[]).await? {
-        (_, Ran { out: _, err: _, status: 3 }) => return Ok(None),
+        (_, CommandOutput { out: _, err: _, status: 3 }) => return Ok(None),
         (line, answer) => (line.clone(), succeeded(on, (line, answer))?),
     };
     let printed = answer.out.get(..64).unwrap_or(&answer.out);
@@ -212,7 +212,7 @@ pub async fn contents(on: On<'_>, paths: impl IntoIterator<Item = &Path>) -> Res
     async fn catted(on: On<'_>, path: &Path) -> Result<Option<Vec<u8>>, DriverError> {
         const CAT: &str = r#"test -e "$1" || exit 3; exec cat "$1""#;
         match ran(on, command(on, Scope::System, "sh").args([OsStr::new("-c"), OsStr::new(CAT), OsStr::new("sh"), path.as_os_str()]), &[]).await? {
-            (_, Ran { out: _, err: _, status: 3 }) => Ok(None),
+            (_, CommandOutput { out: _, err: _, status: 3 }) => Ok(None),
             answer => Ok(Some(succeeded(on, answer)?.out)),
         }
     }
@@ -369,10 +369,10 @@ async fn laid(on: On<'_>, home: &Path, change: &Change, files: &BTreeMap<PathBuf
 async fn wrote(on: On<'_>, scope: Scope, path: &Path, mode: Permissions, bytes: Vec<u8>) -> Result<(), DriverError> {
     let raised = || !rustix::process::geteuid().is_root();
     match (on, scope) {
-        (On::Machine(machine), Scope::User | Scope::System) => ssh::written(machine, path, &mode, scope, &bytes).await,
+        (On::Machine(machine), Scope::User | Scope::System) => zirbana_ssh::written(machine, path, &mode, scope, &bytes).await.map_err(DriverError::from),
         (On::Here(_), Scope::System) if raised() => {
             let (octal, size) = (format!("{:o}", mode.mode() & 0o7777), bytes.len().to_string());
-            let arguments = [OsStr::new("-c"), OsStr::new(ssh::STAGED), OsStr::new("sh"), path.as_os_str(), OsStr::new(&octal), OsStr::new(&size)];
+            let arguments = [OsStr::new("-c"), OsStr::new(zirbana_ssh::STAGED), OsStr::new("sh"), path.as_os_str(), OsStr::new(&octal), OsStr::new(&size)];
             succeeded(on, ran(on, command(on, scope, "sh").args(arguments), &bytes).await?).map(drop)
         }
         (On::Here(_), Scope::User | Scope::System) => {
@@ -397,7 +397,7 @@ fn command(on: On<'_>, scope: Scope, program: &str) -> Command {
             sudo
         }
         (On::Machine(_), Scope::System) => {
-            let [shell, raise @ ..] = ssh::RAISED;
+            let [shell, raise @ ..] = zirbana_ssh::RAISED;
             let mut raised = Command::new(shell);
             raised.args(raise).arg(program);
             raised
@@ -406,11 +406,11 @@ fn command(on: On<'_>, scope: Scope, program: &str) -> Command {
     }
 }
 
-async fn ran(on: On<'_>, command: &mut Command, input: &[u8]) -> Result<(String, Ran), DriverError> {
-    let text = ssh::spelled(command.as_std());
+async fn ran(on: On<'_>, command: &mut Command, input: &[u8]) -> Result<(String, CommandOutput), DriverError> {
+    let text = zirbana_ssh::spelled(command.as_std());
     if let On::Machine(machine) = on {
         let std = command.as_std();
-        return Ok((text, ssh::ran(machine, ssh::spoken(iter::chain([std.get_program()], std.get_args())).as_encoded_bytes(), input).await?));
+        return Ok((text, zirbana_ssh::ran(machine, zirbana_ssh::spoken(iter::chain([std.get_program()], std.get_args())).as_encoded_bytes(), input).await?));
     }
     let unrun = |source| DriverError::Unrun { command: text.clone(), source };
     let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn().map_err(unrun)?;
@@ -428,21 +428,21 @@ async fn ran(on: On<'_>, command: &mut Command, input: &[u8]) -> Result<(String,
         sent => sent.map_err(unrun)?,
     }
     match output.status.code() {
-        Some(code) => Ok((text, Ran { out: output.stdout, err: output.stderr, status: code.cast_unsigned() })),
+        Some(code) => Ok((text, CommandOutput { out: output.stdout, err: output.stderr, status: code.cast_unsigned() })),
         None => Err(DriverError::ended(text, output.status, &output.stderr)),
     }
 }
 
-fn succeeded(on: On<'_>, read: (String, Ran)) -> Result<Ran, DriverError> { if read.1.status == 0 { Ok(read.1) } else { Err(failed(on, read)) } }
+fn succeeded(on: On<'_>, read: (String, CommandOutput)) -> Result<CommandOutput, DriverError> { if read.1.status == 0 { Ok(read.1) } else { Err(failed(on, read)) } }
 
-fn failed(on: On<'_>, (command, Ran { out: _, err, status }): (String, Ran)) -> DriverError {
+fn failed(on: On<'_>, (command, CommandOutput { out: _, err, status }): (String, CommandOutput)) -> DriverError {
     DriverError::Exited { at: at(on), command, status: i64::from(status), said: String::from_utf8_lossy_owned(err) }
 }
 
 fn at(on: On<'_>) -> At {
     match on {
         On::Here(_) => At::Here,
-        On::Machine(machine) => At::Host(machine.host.to_string()),
+        On::Machine(machine) => At::Host(machine.host().to_owned()),
     }
 }
 

@@ -6366,10 +6366,7 @@ dependencies = [
  "hmac-sha256",
  "jsonc-parser",
  "nodejs-semver",
- "nonempty-collections",
  "oci-spec",
- "schemars",
- "secrecy",
  "semver",
  "serde",
  "serde-saphyr",
@@ -6378,7 +6375,6 @@ dependencies = [
  "serde_path_to_error",
  "serde_with",
  "shlex",
- "strum 0.28.0",
  "thiserror 2.0.21",
  "toml 1.2.3+spec-1.1.0",
  "zirbana-document",
@@ -6504,14 +6500,12 @@ dependencies = [
  "rand",
  "redis",
  "regex-syntax",
- "russh",
  "rustix",
  "rusty-s3",
  "secrecy",
  "serde",
  "serde_json",
  "serde_path_to_error",
- "shlex",
  "sqlx",
  "tar",
  "tempfile",
@@ -6528,6 +6522,7 @@ dependencies = [
  "zirbana-document",
  "zirbana-plan",
  "zirbana-planner",
+ "zirbana-ssh",
  "zirbana-store",
  "zirbana-types",
  "zirbana-worker",
@@ -6585,6 +6580,7 @@ dependencies = [
  "zirbana-executor",
  "zirbana-plan",
  "zirbana-planner",
+ "zirbana-ssh",
  "zirbana-store",
  "zirbana-types",
  "zirbana-worker",
@@ -6621,7 +6617,6 @@ dependencies = [
  "itertools",
  "jiff 1.0.3",
  "nonempty-collections",
- "nutype",
  "oci-spec",
  "quick-xml",
  "secrecy",
@@ -6630,7 +6625,6 @@ dependencies = [
  "serde_jcs",
  "serde_json",
  "serde_path_to_error",
- "serde_with",
  "shlex",
  "strum 0.28.0",
  "thiserror 2.0.21",
@@ -6644,6 +6638,23 @@ dependencies = [
 [[package]]
 name = "zirbana-providers"
 version = "0.0.0"
+
+[[package]]
+name = "zirbana-ssh"
+version = "0.0.0"
+dependencies = [
+ "derive_more",
+ "futures",
+ "jiff 1.0.3",
+ "russh",
+ "shlex",
+ "sysexits",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "zirbana-document",
+]
 
 [[package]]
 name = "zirbana-store"
@@ -6724,22 +6735,14 @@ name = "zirbana-types"
 version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
- "bytesize",
  "derive_more",
- "heck",
- "http",
  "itertools",
- "jiff 1.0.3",
  "nonempty-collections",
- "nutype",
- "oci-spec",
- "schemars",
  "secrecy",
  "serde",
  "serde_json",
  "serde_path_to_error",
  "serde_with",
- "strum 0.28.0",
  "thiserror 2.0.21",
  "zirbana-document",
 ]

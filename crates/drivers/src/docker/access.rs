@@ -10,8 +10,8 @@ use zirbana_plan::{EngineHome, Own, kept};
 use zirbana_planner::docker::access::{SCRIPT, SCRIPT_SHA256, installing, login, regrouped};
 use zirbana_store::client;
 
+use crate::DriverError;
 use crate::fetch::{Packed, installed};
-use crate::{DriverError, ssh};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -24,7 +24,7 @@ pub async fn accessed(home: &Path, socket: &Path) -> Result<Option<process::Comm
     let unit = async || -> Result<bool, DriverError> {
         let mut cat = Command::new("systemctl");
         cat.args(["cat", "docker.socket"]);
-        let command = ssh::spelled(cat.as_std());
+        let command = zirbana_ssh::spelled(cat.as_std());
         match cat.output().await {
             Ok(found) if found.status.success() => Ok(true),
             Ok(unfound) if unfound.status.code() == Some(1) => Ok(false),
@@ -41,7 +41,7 @@ pub async fn accessed(home: &Path, socket: &Path) -> Result<Option<process::Comm
             let (program, words) = step.split_first();
             let mut run = Command::new(program);
             run.args(words);
-            let command = ssh::spelled(run.as_std());
+            let command = zirbana_ssh::spelled(run.as_std());
             let status = run.status().await.map_err(|source| DriverError::Unrun { command: command.clone(), source })?;
             status.success().ok_or_else(|| DriverError::ended(command, status, &[]))?;
         }

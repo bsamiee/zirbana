@@ -237,8 +237,6 @@ pub(crate) fn domain_pattern() -> String {
 macro_rules! literal {
     ($type:ident, $text:expr) => {{
         const { assert!($crate::$type::holds($text), "a literal its type's rule holds") };
-        #[expect(clippy::expect_used, reason = "A literal its type's rule held at compile time")]
-        let literal = $crate::$type::try_new($text).expect("a literal its type's rule holds");
-        literal
+        $crate::$type::try_new($text).expect("a literal its type's rule holds")
     }};
 }

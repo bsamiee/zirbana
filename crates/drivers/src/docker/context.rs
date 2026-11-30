@@ -21,7 +21,7 @@ use zirbana_planner::docker::{HELPER_WITHIN, helper_labels};
 use zirbana_store::written;
 
 use super::{Docker, archived, discarded, gone, pulled, warned};
-use crate::{At, Call, DriverError, ssh};
+use crate::{At, Call, DriverError};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -74,7 +74,7 @@ pub async fn evaluated(docker: &Docker, home: EngineHome<'_>, evaluation: Evalua
         if code == 0 {
             return Ok(printed);
         }
-        let line = ssh::spoken(command.iter().map(OsStr::new)).display().to_string();
+        let line = zirbana_ssh::spoken(command.iter().map(OsStr::new)).display().to_string();
         Err(DriverError::Exited { at: At::Container(image.to_owned()), command: line, status: code, said: String::from_utf8_lossy_owned(said) })
     };
     let within = Duration::from(HELPER_WITHIN);

@@ -1,0 +1,82 @@
+#![feature(error_reporter, nonpoison_mutex, sync_nonpoison)]
+
+use core::fmt;
+use core::net::SocketAddr;
+use core::time::Duration;
+
+use jiff::fmt::friendly::SpanPrinter;
+use russh::keys::ssh_key::Fingerprint;
+use sysexits::ExitCode;
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
+pub enum Unended {
+    #[display("ended with no exit status")]
+    Statusless,
+    #[display("was refused by the SSH server")]
+    Refused,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
+pub enum Unforwarded {
+    #[display("its SSH server needs `AllowTcpForwarding yes`")]
+    Disallowed,
+    #[display("another process of the machine holds it")]
+    Held,
+}
+
+// --- [ERRORS] --------------------------------------------------------------------------
+
+#[derive(Debug, thiserror::Error)]
+pub enum SshError {
+    #[error("`{host}` presented the host key {presented}, where the store keeps {kept}")]
+    HostKey { host: String, kept: Box<Fingerprint>, presented: Box<Fingerprint> },
+    #[error("`{host}` refused `{user}` by the key the secret store holds for it")]
+    Login { host: String, user: String },
+    #[error("the SSH connection to `{host}` gave no answer within {}", SpanPrinter::new().unsigned_duration_to_string(.within))]
+    Stalled { host: String, within: Duration },
+    #[error("`{host}` refused a remote forward of its loopback port {port}: {reason}")]
+    Forward { host: String, port: u32, reason: Unforwarded },
+    #[error("`{host}` opened no channel to `{address}`")]
+    ChannelOpen { host: String, address: SocketAddr },
+    #[error("`{command}` on `{host}` exited {status}{}", fmt::from_fn(|said_out| if said.is_empty() { Ok(()) } else { write!(said_out, ": {said}") }))]
+    Exited { host: String, command: String, status: i64, said: String },
+    #[error("`{command}` on `{host}` ended by the signal {signal}")]
+    Signalled { host: String, command: String, signal: String },
+    #[error("`{command}` on `{host}` {reason}")]
+    Unended { host: String, command: String, reason: Unended },
+    #[error("an SSH connection failed")]
+    Ssh(#[source] Box<russh::Error>),
+}
+
+impl From<russh::Error> for SshError {
+    fn from(value: russh::Error) -> Self { Self::Ssh(Box::new(value)) }
+}
+
+impl From<&SshError> for ExitCode {
+    fn from(value: &SshError) -> Self {
+        match value {
+            SshError::HostKey { host: _, kept: _, presented: _ } | SshError::Login { host: _, user: _ } => Self::NoPerm,
+            SshError::Stalled { host: _, within: _ }
+            | SshError::Forward { host: _, port: _, reason: _ }
+            | SshError::ChannelOpen { host: _, address: _ }
+            | SshError::Exited { host: _, command: _, status: _, said: _ }
+            | SshError::Signalled { host: _, command: _, signal: _ }
+            | SshError::Unended { host: _, command: _, reason: _ }
+            | SshError::Ssh(_) => Self::Unavailable,
+        }
+    }
+}
+
+// --- [COMPOSITION] ---------------------------------------------------------------------
+
+mod connection;
+mod exec;
+mod forward;
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub use connection::{Connection, again, connected};
+pub use exec::{CommandOutput, RAISED, STAGED, exec_stdio, ran, spelled, spoken, succeeded, written};
+pub use forward::{direct, forwarded};

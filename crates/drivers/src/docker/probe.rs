@@ -17,7 +17,7 @@ use validated::Validated;
 use zirbana_planner::docker::{Gate, Wanted, helper};
 
 use super::{Docker, discarded, inspected, warned};
-use crate::{At, DriverError, Unready, ssh};
+use crate::{At, DriverError, Unready};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -50,7 +50,7 @@ pub(super) async fn ready(docker: &Docker, wanted: &Wanted) -> Result<(), NEVec<
     };
     let exited = |helped: &ContainerCreateBody, status: i64| DriverError::Exited {
         at: At::Container(helped.image.clone().unwrap_or_default()),
-        command: ssh::spoken(words.iter().map(OsStr::new)).display().to_string(),
+        command: zirbana_ssh::spoken(words.iter().map(OsStr::new)).display().to_string(),
         status,
         said: String::new(),
     };

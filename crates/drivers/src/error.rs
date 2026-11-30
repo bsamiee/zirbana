@@ -17,7 +17,6 @@ use itertools::Itertools as _;
 use jiff::fmt::friendly::SpanPrinter;
 use nonempty_collections::NEVec;
 use oci_spec::image::Digest;
-use russh::keys::ssh_key::Fingerprint;
 use url::ParseError;
 use zirbana_document::{Generated, Member, Name};
 use zirbana_planner::PlannerError;
@@ -33,22 +32,6 @@ pub enum Unready {
     Exited,
     #[display("Docker reported it no `healthy` within its `within`")]
     Unhealthy,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
-pub enum Unended {
-    #[display("ended with no exit status")]
-    Statusless,
-    #[display("was refused by the SSH server")]
-    Refused,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
-pub enum Unforwarded {
-    #[display("its SSH server needs `AllowTcpForwarding yes`")]
-    Disallowed,
-    #[display("another process of the machine holds it")]
-    Held,
 }
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
@@ -94,8 +77,6 @@ pub enum Call {
     Evaluation { image: String },
     #[display("`{command}`")]
     Command { command: String },
-    #[display("the SSH connection to `{host}`")]
-    Ssh { host: String },
     #[display("the stop of launchd job `{job}`")]
     Stop { job: String },
 }
@@ -163,24 +144,14 @@ pub enum DriverError {
     Unrun { command: String, source: io::Error },
     #[error(fmt = exited)]
     Exited { at: At, command: String, status: i64, said: String },
-    #[error("`{host}` presented the host key {presented}, where the store keeps {kept}")]
-    HostKey { host: String, kept: Box<Fingerprint>, presented: Box<Fingerprint> },
-    #[error("`{host}` refused `{user}` by the key the secret store holds for it")]
-    Login { host: String, user: String },
-    #[error("`{host}` refused a remote forward of its loopback port {port}: {reason}")]
-    Forward { host: String, port: u32, reason: Unforwarded },
     #[error("`{command}` {at} ended by the signal {signal}")]
     Signalled { at: At, command: String, signal: String },
     #[error("`{command}` {at} printed no SHA-256 digest")]
     Undigested { at: At, command: String, source: hex::FromHexError },
-    #[error("`{command}` on `{host}` {reason}")]
-    Unended { host: String, command: String, reason: Unended },
-    #[error("an SSH connection failed")]
-    Ssh(#[source] Box<russh::Error>),
+    #[error(transparent)]
+    Ssh(#[from] zirbana_ssh::SshError),
     #[error("{call} accepts no connection")]
     Connect { call: Call, source: io::Error },
-    #[error("{call} accepts no channel of the machine's SSH connection")]
-    Channel { call: Call, source: Box<russh::Error> },
     #[error("{call} is a request HTTP cannot state")]
     Request { call: Call, source: http::Error },
     #[error("{call} got no whole answer")]
@@ -262,10 +233,6 @@ impl From<Error> for DriverError {
 
 impl From<PlannerError> for DriverError {
     fn from(value: PlannerError) -> Self { Self::Plan(Box::new(value)) }
-}
-
-impl From<russh::Error> for DriverError {
-    fn from(value: russh::Error) -> Self { Self::Ssh(Box::new(value)) }
 }
 
 impl From<DriverError> for NEVec<DriverError> {

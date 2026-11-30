@@ -16,7 +16,6 @@ use zirbana_document::{Host, Kind, Name, Os, Refusal, Scope, Size, Ssh, Subject,
 use zirbana_drivers::docker::dialed;
 use zirbana_drivers::docker::guest::prepared;
 use zirbana_drivers::machine::{converged, read};
-use zirbana_drivers::ssh::{Machine, connected, succeeded};
 use zirbana_drivers::supervisor::{On, changed, contents, digested, found, observed, placed, shown, timed};
 use zirbana_drivers::{At, DriverError};
 use zirbana_plan::{EngineHome, Own, Subfolder, kept};
@@ -26,6 +25,7 @@ use zirbana_planner::docker::guest::file;
 use zirbana_planner::machine::{Docker, Held, Login, Step, baseline, held};
 use zirbana_planner::plan::{Install, installed};
 use zirbana_planner::supervisor::{Act, Change, Status, folder, located, planned, prefixed, tend, timer};
+use zirbana_ssh::{Connection, SshError, connected, succeeded};
 
 use crate::support::{daemons, musl};
 
@@ -51,6 +51,8 @@ enum Untried {
     SshKey(#[from] russh::keys::ssh_key::Error),
     #[error(transparent)]
     Driver(#[from] DriverError),
+    #[error(transparent)]
+    Ssh(#[from] SshError),
     #[error("drivers failed: {0:?}")]
     Drivers(NEVec<DriverError>),
     #[error(transparent)]
@@ -77,11 +79,11 @@ impl From<NEVec<PlannerError>> for Untried {
     fn from(value: NEVec<PlannerError>) -> Self { Self::Planned(value) }
 }
 
-async fn reading(machine: &Machine) -> Result<Held, Untried> { Ok(held(&read(machine).await?)) }
+async fn reading(machine: &Connection) -> Result<Held, Untried> { Ok(held(&read(machine).await?)) }
 
-async fn printed(machine: &Machine, command: &str) -> Result<String, Untried> { Ok(String::from_utf8_lossy(&succeeded(machine, command.as_bytes(), b"").await?).trim_end().to_owned()) }
+async fn printed(machine: &Connection, command: &str) -> Result<String, Untried> { Ok(String::from_utf8_lossy(&succeeded(machine, command.as_bytes(), b"").await?).trim_end().to_owned()) }
 
-async fn installed_and_edited(machine: &Machine, engine: &Path) -> Result<(), Untried> {
+async fn installed_and_edited(machine: &Connection, engine: &Path) -> Result<(), Untried> {
     let (on, home) = (On::Machine(machine), Path::new(ROOT));
     let here = On::Here(cfg_select! {
         target_os = "macos" => Os::Macos,
@@ -186,7 +188,7 @@ async fn on_a_stand_in_one_path_brings_a_bare_machine_to_its_baseline_and_its_da
     let host_key = PublicKey::from_openssh(&stand.shell(&["cat", "/etc/ssh/ssh_host_ed25519_key.pub"])?)?;
     let key = Arc::new(load_secret_key(kept(EngineHome::User(stand.0.path()), Own::In(Subfolder::Lima)).join("_config/user"), None)?);
     stand.shell(&["sh", "-c", r#"sudo install -D -m 0600 "$HOME/.ssh/authorized_keys" /root/.ssh/authorized_keys"#])?;
-    let reach = async |login: &str| -> Result<Machine, Untried> { Ok(connected(&Ssh { host: host.clone(), user: login.parse::<UserName>()? }, Arc::clone(&key), host_key.clone()).await?) };
+    let reach = async |login: &str| -> Result<Connection, Untried> { Ok(connected(&Ssh { host: host.clone(), user: login.parse::<UserName>()? }, Arc::clone(&key), host_key.clone()).await?) };
 
     let root = reach("root").await?;
     let bare = reading(&root).await?;

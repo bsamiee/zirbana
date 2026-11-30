@@ -19,10 +19,9 @@ use tokio::time;
 use zirbana_document::{Host, Ssh, UserName};
 use zirbana_drivers::docker::dialed;
 use zirbana_drivers::docker::guest::prepared;
-use zirbana_drivers::ssh::{Ran, connected, forwarded, ran};
-use zirbana_drivers::{DriverError, Unforwarded};
 use zirbana_plan::{EngineHome, Own, Subfolder, kept};
 use zirbana_planner::docker::guest::file;
+use zirbana_ssh::{CommandOutput, SshError, Unforwarded, connected, forwarded, ran};
 
 type Failure = Box<dyn core::error::Error>;
 
@@ -74,7 +73,7 @@ async fn a_bare_machine_holds_its_connection_its_commands_its_docker_s_absence_a
     let machine = reach().await?;
 
     let early = time::timeout(Duration::from_secs(30), ran(&machine, b"exit 3", &vec![b'x'; 4 << 20])).await?;
-    assert_eq!(early?, Ran { out: Vec::new(), err: Vec::new(), status: 3 }, "a command that exits before it reads its input answers its status, the rest unsent");
+    assert_eq!(early?, CommandOutput { out: Vec::new(), err: Vec::new(), status: 3 }, "a command that exits before it reads its input answers its status, the rest unsent");
 
     let absent = dialed(&machine)?.ping().await.map(drop);
     let named = |said: String| said.contains("`docker system dial-stdio`") && said.contains("exited 127") && said.contains("not found");
@@ -98,7 +97,7 @@ async fn a_bare_machine_holds_its_connection_its_commands_its_docker_s_absence_a
     let refused = forwarded(&other, PORT.into(), local).await;
     assert_matches!(
         refused,
-        Err(DriverError::Forward { host: _, port, reason: Unforwarded::Held }) if port == u32::from(PORT),
+        Err(SshError::Forward { host: _, port, reason: Unforwarded::Held }) if port == u32::from(PORT),
         "a port another connection holds is refused at once as held, naming the port"
     );
     drop(machine);

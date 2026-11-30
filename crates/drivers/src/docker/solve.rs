@@ -35,7 +35,7 @@ use zirbana_planner::docker::Label;
 
 use super::{Docker, HOST_NAME, Reach, gone, hashed, opened, pulled, spelled};
 use crate::git::{SNAPSHOTS, Served, Snapshot};
-use crate::{Call, DriverError, ssh};
+use crate::{Call, DriverError};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -78,7 +78,7 @@ pub async fn built(docker: &Docker, app: &App<'_>) -> Result<Digest, DriverError
         Reach::Guest(_) => Host::Domain("host.lima.internal"),
         Reach::Socket(_) => Host::Ipv4(Ipv4Addr::LOCALHOST),
         Reach::Machine(machine) => {
-            ssh::forwarded(machine, served.port.into(), SocketAddr::from((Ipv4Addr::LOCALHOST, served.port))).await?;
+            zirbana_ssh::forwarded(machine, served.port.into(), SocketAddr::from((Ipv4Addr::LOCALHOST, served.port))).await?;
             Host::Ipv4(Ipv4Addr::LOCALHOST)
         }
     };
@@ -147,7 +147,7 @@ pub async fn solved(
     let origin = Uri::builder().scheme(Scheme::HTTP).authority(HOST_NAME).path_and_query("/").build().map_err(|source| DriverError::Request { call: call(), source })?;
     let (stream, mut ended) = opened(&docker.reach).await?;
     let mut carried = |source: hyper::Error| match ended.as_mut().map(oneshot::Receiver::try_recv) {
-        Some(Ok(Some(failed))) => failed,
+        Some(Ok(Some(failed))) => DriverError::from(failed),
         Some(Ok(None) | Err(Canceled)) | None => exchanged(source),
     };
     let (sender, connection) = http2::handshake(TokioExecutor::new(), TokioIo::new(stream)).await.map_err(&mut carried)?;

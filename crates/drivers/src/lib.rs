@@ -1,4 +1,4 @@
-#![feature(deref_patterns, error_reporter, impl_trait_in_assoc_type, nonpoison_mutex, sync_nonpoison)]
+#![feature(deref_patterns, error_reporter, impl_trait_in_assoc_type)]
 
 use std::fs::TryLockError;
 use std::io;
@@ -41,9 +41,8 @@ pub mod machine;
 pub mod registry;
 pub mod secrets;
 pub mod share;
-pub mod ssh;
 pub mod supervisor;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use error::{At, Call, DriverError, Unbuilt, Unended, Unforwarded, Unready};
+pub use error::{At, Call, DriverError, Unbuilt, Unready};

@@ -117,7 +117,7 @@ where E: From<ClosureError> {
     #[expect(clippy::expect_used, reason = "Each pinned SDK image is a reference whose tag opens with its release's `major.minor.patch`")]
     let pinned = |images: &Images| {
         let reference = images.build.parse::<Reference>().expect("a pinned image's reference");
-        let Version { major, minor, patch, .. } = reference.tag().map(Version::parse).expect("a pinned image's tag").expect("a pinned image's release");
+        let Version { major, minor, patch, pre: _, build: _ } = reference.tag().map(Version::parse).expect("a pinned image's tag").expect("a pinned image's release");
         Version::new(major, minor, patch)
     };
     let rolled = |path: PathBuf, wanted: Version, roll: Roll| {

@@ -38,10 +38,10 @@ use validated::Validated;
 use zirbana_document::{ImageBuild, Os, SOURCE_DATE_EPOCH, Upload};
 use zirbana_plan::EngineHome;
 use zirbana_planner::docker::{Change, Daemon, Gateway, Image, Observed, Project, Route, Signer, Wanted, carries, endpoint, network};
+use zirbana_ssh::Connection;
 
 use self::probe::ready;
 use self::solve::solved;
-use crate::ssh::{self, Machine};
 use crate::{At, DriverError};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
@@ -54,7 +54,7 @@ const HOST_NAME: &str = "api.moby.localhost";
 enum Reach {
     Socket(Arc<Path>),
     Guest(Arc<Path>),
-    Machine(Machine),
+    Machine(Connection),
 }
 
 // --- [SERVICES] ------------------------------------------------------------------------
@@ -75,7 +75,7 @@ impl Docker {
 
 pub fn reached(socket: &Path) -> Result<Docker, DriverError> { transported(Reach::Socket(socket.into())) }
 
-pub fn dialed(machine: &Machine) -> Result<Docker, DriverError> { transported(Reach::Machine(machine.clone())) }
+pub fn dialed(machine: &Connection) -> Result<Docker, DriverError> { transported(Reach::Machine(machine.clone())) }
 
 pub async fn local(os: Os, home: EngineHome<'_>) -> Result<Option<Docker>, DriverError> {
     let socket = Arc::<Path>::from(endpoint(os, home));
@@ -90,14 +90,14 @@ pub async fn local(os: Os, home: EngineHome<'_>) -> Result<Option<Docker>, Drive
     }
 }
 
-async fn opened(reach: &Reach) -> Result<(impl AsyncRead + AsyncWrite + Unpin + Send + use<>, Option<oneshot::Receiver<DriverError>>), DriverError> {
+async fn opened(reach: &Reach) -> Result<(impl AsyncRead + AsyncWrite + Unpin + Send + use<>, Option<oneshot::Receiver<zirbana_ssh::SshError>>), DriverError> {
     match reach {
         Reach::Socket(socket) | Reach::Guest(socket) => {
             let stream = UnixStream::connect(socket).await.map_err(|source| DriverError::Unreached { socket: socket.to_path_buf(), source })?;
             Ok((Either::Left(stream), None))
         }
         Reach::Machine(machine) => {
-            let (stream, ended) = ssh::dial_stdio(machine).await?;
+            let (stream, ended) = zirbana_ssh::exec_stdio(machine, "docker system dial-stdio").await?;
             Ok((Either::Right(stream), Some(ended)))
         }
     }
@@ -230,7 +230,7 @@ pub(crate) async fn written(docker: &Docker, container: &str, path: &str, (uid, 
         let CreateExecResults { id } = docker.create_exec(container, config).await?;
         let StartExecResults::Attached { output, input: _ } = docker.start_exec(&id, None).await? else { return Err(DriverError::Unanswered { subject: id }) };
         let said = output.map_ok(|logged| logged.into_bytes().to_vec()).try_concat().await?;
-        let line = || ssh::spoken(command.iter().map(OsStr::new)).display().to_string();
+        let line = || zirbana_ssh::spoken(command.iter().map(OsStr::new)).display().to_string();
         match docker.inspect_exec(&id).await?.exit_code {
             Some(0) => Ok(()),
             Some(status) => Err(DriverError::Exited { at: At::Container(container.to_owned()), command: line(), status, said: String::from_utf8_lossy(&said).into_owned() }),

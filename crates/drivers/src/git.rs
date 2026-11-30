@@ -45,7 +45,7 @@ use tokio_util::task::AbortOnDropHandle;
 use zirbana_plan::{EngineHome, Own, kept};
 use zirbana_store::written;
 
-use crate::{Call, DriverError, Unbuilt, ssh};
+use crate::{Call, DriverError, Unbuilt};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -308,7 +308,7 @@ pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Res
         let asking = tempfile::tempdir()?;
         let asked = asking.path().join("asked");
         let mut helper = OsString::from("credential.helper=!f() { : > ");
-        helper.push(ssh::spoken([asked.as_os_str()]));
+        helper.push(zirbana_ssh::spoken([asked.as_os_str()]));
         helper.push("; echo quit=1; }; f");
         let mut command = Command::new("git");
         command.args(["-c", "credential.helper=", "-c"]).arg(helper).arg("ls-remote").arg(OsStr::from_bytes(remote)).arg("HEAD").current_dir(asking.path());
@@ -316,7 +316,7 @@ pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Res
         let answered = time::timeout(ASKED, ran(&mut command)).await;
         let (line, output) = match answered {
             Ok(finished) => finished?,
-            Err(Elapsed { .. }) => return Err(DriverError::Stalled { call: Call::Command { command: ssh::spelled(command.as_std()) }, within: ASKED }),
+            Err(Elapsed { .. }) => return Err(DriverError::Stalled { call: Call::Command { command: zirbana_ssh::spelled(command.as_std()) }, within: ASKED }),
         };
         match (output.status.success(), fs_err::tokio::try_exists(&asked).await?) {
             (true, _) => Ok(true),
@@ -445,7 +445,7 @@ pub async fn served(snapshot: &Snapshot) -> Result<Served, DriverError> {
 }
 
 async fn ran(command: &mut Command) -> Result<(String, Output), DriverError> {
-    let line = ssh::spelled(command.as_std());
+    let line = zirbana_ssh::spelled(command.as_std());
     match command.stdin(Stdio::null()).kill_on_drop(true).output().await {
         Ok(output) => Ok((line, output)),
         Err(source) => Err(DriverError::Unrun { command: line, source }),
