@@ -1,10 +1,12 @@
 use core::error::Error;
 use core::num::NonZero;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::Path;
 use std::process::Stdio;
 
+use bollard::query_parameters::EventsOptions;
+use futures::TryStreamExt as _;
 use jiff::{Timestamp, ToSpan as _};
 use nonempty_collections::NEVec;
 use tokio::process::Command;
@@ -40,6 +42,8 @@ enum Unrenewed {
     Unlabelled,
     #[error("Docker lists no container `search`")]
     Unlisted,
+    #[error("Docker's events ended before a health check of `search` ran")]
+    Unchecked,
     #[error(transparent)]
     Record(#[from] serde_path_to_error::Error<serde_json::Error>),
     #[error(transparent)]
@@ -49,9 +53,9 @@ enum Unrenewed {
 }
 
 #[tokio::test]
-async fn traffic_past_the_floor_renews_the_deadline_of_an_expiring_container_and_traffic_below_it_renews_nothing() -> Result<(), Box<dyn Error>> {
+async fn a_connection_renews_the_deadline_of_an_expiring_container_and_its_own_socket_probe_renews_nothing() -> Result<(), Box<dyn Error>> {
     const NAME: &str = "zirbana.zirbana-trial-renew.local.search";
-    const BASE: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
+    const VALKEY: &str = "ghcr.io/valkey-io/valkey:9.2.1@sha256:169567d6288e5f08aa141847c0c3e0864a32e727682ca6f052a20567c7103ef8";
     let cli = async |arguments: &[&str]| {
         let output = Command::new("docker").args(arguments).env("DOCKER_HOST", format!("unix://{}", guested().await?.display())).stderr(Stdio::inherit()).output().await?;
         output.status.exit_ok().map_err(io::Error::other)?;
@@ -60,7 +64,10 @@ async fn traffic_past_the_floor_renews_the_deadline_of_an_expiring_container_and
     let (docker, home) = (reached(&guested().await?)?, tempfile::tempdir()?);
     let created = Timestamp::from_second(Timestamp::now().as_second())?;
     let local = |env: &str| {
-        let container = format!(r#"{{"id":"container:search","image":"{BASE}","command":["sleep","3600"],"env":{{{env}}},"lifetime":{{"expiring":{{"time":"1h","renew":"activity"}}}}}}"#);
+        let probe = r#"{"exec":["valkey-cli","-s","/tmp/valkey.sock","ping"],"within":"30s"}"#;
+        let command = r#"["valkey-server","--unixsocket","/tmp/valkey.sock"]"#;
+        let container =
+            format!(r#"{{"id":"container:search","image":"{VALKEY}","command":{command},"env":{{{env}}},"keep":{{"ready":{probe}}},"lifetime":{{"expiring":{{"time":"1h","renew":"activity"}}}}}}"#);
         decoded(format!(r#"{{"schema":"{}","backend":"zirbana-trial-renew","local":{{"containers":[{container}]}}}}"#, env!("CARGO_PKG_VERSION")).as_bytes())
     };
     let apply = async |document: &Document, now: Timestamp| {
@@ -88,13 +95,16 @@ async fn traffic_past_the_floor_renews_the_deadline_of_an_expiring_container_and
         let labels = docker.inspect_container(NAME, None).await?.config.and_then(|config| config.labels).unwrap_or_default();
         Ok::<_, Unrenewed>(labels.get("zirbana.deadline").ok_or(Unrenewed::Unlabelled)?.parse::<Timestamp>()?)
     };
-    let pinged = async |count: &str, size: &str| {
-        cli(&["run", "--rm", "--name", "zirbana-trial-renew-ping", "--network", "zirbana.zirbana-trial-renew.local", BASE, "ping", "-c", count, "-s", size, "-i", "0.2", "search"]).await
+    let requested = async || cli(&["run", "--rm", "--name", "zirbana-trial-renew-client", "--network", "zirbana.zirbana-trial-renew.local", VALKEY, "valkey-cli", "-h", "search", "ping"]).await;
+    let checked = async |since: Timestamp| {
+        let filters = HashMap::from([("container".to_owned(), vec![NAME.to_owned()]), ("event".to_owned(), vec!["exec_die".to_owned()])]);
+        let options = EventsOptions { since: Some(since.as_second().to_string()), filters: Some(filters), ..EventsOptions::default() };
+        docker.events(Some(options)).try_next().await?.ok_or(Unrenewed::Unchecked)
     };
     let recorded = async |file: &Path| Ok::<Record, Unrenewed>(serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(&fs_err::tokio::read(file).await?))?);
     let cleared = async || {
         let label = "label=zirbana.project=zirbana-trial-renew.local";
-        let filters = [label, "name=^/zirbana\\.zirbana-trial-renew\\.local\\.", "name=^/zirbana-trial-renew-ping$"];
+        let filters = [label, "name=^/zirbana\\.zirbana-trial-renew\\.local\\.", "name=^/zirbana-trial-renew-client$"];
         let mut containers = Vec::new();
         for filter in filters {
             containers.extend(cli(&["ps", "--all", "--quiet", "--filter", filter]).await?.split_whitespace().map(str::to_owned));
@@ -122,27 +132,25 @@ async fn traffic_past_the_floor_renews_the_deadline_of_an_expiring_container_and
         let container = listed.into_iter().find(|held| held.names.iter().flatten().any(|name| name == &format!("/{NAME}"))).ok_or(Unrenewed::Unlisted)?;
         let file = kept(EngineHome::User(home.path()), Own::Deadline { id: container.id.as_deref().ok_or(Unrenewed::Unlisted)? });
         let first = renewed(&docker, &file, &container, created.checked_add(20.minutes())?).await.map_err(Unrenewed::Containers)?;
-        pinged("24", "1400").await?;
-        let past = renewed(&docker, &file, &container, created.checked_add(30.minutes())?).await.map_err(Unrenewed::Containers)?;
-        let past_file = recorded(&file).await?;
-        pinged("1", "56").await?;
-        let below = renewed(&docker, &file, &container, created.checked_add(40.minutes())?).await.map_err(Unrenewed::Containers)?;
-        Ok::<_, Unrenewed>((made, relabelled, first, past, past_file, below, recorded(&file).await?))
+        checked(Timestamp::now()).await?;
+        let idle = renewed(&docker, &file, &container, created.checked_add(30.minutes())?).await.map_err(Unrenewed::Containers)?;
+        let idle_file = recorded(&file).await?;
+        requested().await?;
+        let past = renewed(&docker, &file, &container, created.checked_add(40.minutes())?).await.map_err(Unrenewed::Containers)?;
+        Ok::<_, Unrenewed>((made, relabelled, first, idle, idle_file, past, recorded(&file).await?))
     })
     .await;
     let removed = cleared().await;
-    let (made, relabelled, first, past, past_file, below, below_file) = run?;
+    let (made, relabelled, first, idle, idle_file, past, past_file) = run?;
     removed?;
     let deadline = created.checked_add(1.hour())?;
     assert_eq!(made, deadline, "the label of a create is the instant of the plan plus the stated hour");
     assert_eq!(relabelled, made, "a recreate for a changed config keeps the deadline then in force");
     let first = first.ok_or("a first sweep recorded nothing")?;
     assert_eq!(first.deadline, deadline, "a first sweep records the label's deadline and renews nothing");
-    let past = past.ok_or("pings past 16 KiB renewed nothing")?;
-    assert!(past.received - first.received > 16 * 1024, "24 pings of 1400 bytes are past 16 KiB: {} bytes after {}", past.received, first.received);
-    assert_eq!(past.deadline, created.checked_add(90.minutes())?, "renewed to the sweep's instant plus the stated hour");
+    assert_eq!((idle, idle_file), (None, first.clone()), "a sweep after a health check over the socket alone renews nothing and leaves the file");
+    let past = past.ok_or("a connection renewed nothing")?;
+    assert_eq!((past.deadline, past.accepted > first.accepted), (created.checked_add(100.minutes())?, true), "a connection renews to the sweep's instant plus the stated hour");
     assert_eq!(past_file, past, "the renewal is the deadline file's record");
-    assert_eq!(below, None, "one ping below 16 KiB past the record renews nothing");
-    assert_eq!(below_file, past, "a sweep that renews nothing leaves the deadline file as it was");
     Ok(())
 }

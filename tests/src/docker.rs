@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::slice;
 
 use bollard_stubs::models::{
-    ContainerConfig, ContainerCreateBody, ContainerInspectResponse, ContainerSummary, ContainerUpdateBody, EndpointSettings, HostConfig, HostConfigLogConfig, Mount, MountType, Network,
-    NetworkCreateRequest, NetworkSettings, NetworkingConfig, PortBinding, RestartPolicy, RestartPolicyNameEnum,
+    ContainerConfig, ContainerCreateBody, ContainerInspectResponse, ContainerState, ContainerStateStatusEnum, ContainerSummary, ContainerUpdateBody, EndpointSettings, HostConfig, HostConfigLogConfig,
+    Mount, MountType, Network, NetworkCreateRequest, NetworkSettings, NetworkingConfig, PortBinding, RestartPolicy, RestartPolicyNameEnum,
 };
 use jiff::Timestamp;
 use nonempty_collections::{NEVec, nev};
@@ -142,6 +142,10 @@ fn relabelled(held: ContainerInspectResponse, key: &str, value: &str) -> Contain
     ContainerInspectResponse { config: Some(ContainerConfig { labels: Some(labels), ..config }), ..held }
 }
 
+fn created(held: ContainerInspectResponse) -> ContainerInspectResponse {
+    ContainerInspectResponse { state: Some(ContainerState { status: Some(ContainerStateStatusEnum::CREATED), ..ContainerState::default() }), ..held }
+}
+
 fn limited(row: Wanted, limits: fn(HostConfig) -> HostConfig) -> Wanted { Wanted { body: ContainerCreateBody { host_config: row.body.host_config.clone().map(limits), ..row.body.clone() }, ..row } }
 
 fn restarting(name: RestartPolicyNameEnum, retries: i64) -> RestartPolicy { RestartPolicy { name: Some(name), maximum_retry_count: Some(retries) } }
@@ -262,6 +266,8 @@ fn setting_docker_changes_in_place_leaves_the_config_hash_and_one_it_fixes_at_cr
 #[case::image_digest_differs(identity, |held| relabelled(held, "zirbana.image", "sha256:0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b"), Change::Recreate)]
 #[case::uploads_held_where_none_are_wanted(identity, |held| relabelled(held, "zirbana.uploads", &"0".repeat(64)), Change::Recreate)]
 #[case::deadline_alone_differs(identity, |held| relabelled(held, "zirbana.deadline", "2026-11-30T00:00:00Z"), |row: Wanted| Change::Unchanged { name: row.name })]
+#[case::made_and_never_started(identity, created, Change::Recreate)]
+#[case::made_and_never_started_where_a_supervisor_starts_it(|row: Wanted| Wanted { started: false, ..row }, created, |row: Wanted| Change::Unchanged { name: row.name })]
 #[case::inspected_past_its_labels(identity, |held| {
     let held = relabelled(held, "com.example.owner", "ops");
     ContainerInspectResponse { config: held.config.map(|config| ContainerConfig { image: Some("docker.io/library/busybox:1.36.1".to_owned()), cmd: Some(vec!["other".to_owned()]), ..config }), ..held }
@@ -429,7 +435,7 @@ fn expiring_container_takes_the_deadline_in_force_of_the_one_it_replaces_and_no_
         config: Some(ContainerConfig { labels: Some(labels([("zirbana.project", PROJECT), ("zirbana.lifetime", "expiring"), ("zirbana.deadline", deadline)])), ..ContainerConfig::default() }),
         ..ContainerInspectResponse::default()
     });
-    let records = filed.iter().map(|(name, deadline)| Ok((format!("id-{name}"), Record { deadline: deadline.parse()?, received: 0 }))).collect::<Result<BTreeMap<_, _>, Failure>>()?;
+    let records = filed.iter().map(|(name, deadline)| Ok((format!("id-{name}"), Record { deadline: deadline.parse()?, accepted: 0 }))).collect::<Result<BTreeMap<_, _>, Failure>>()?;
     let wanted = wanted_of(&row("search", fields, Os::Linux)?, Os::Linux, held.as_slice(), &records)?;
     let deadline = wanted.body.labels.as_ref().and_then(|labels| labels.get("zirbana.deadline")).map(String::as_str);
     assert_eq!(deadline, want, "fields {fields}, held {labelled:?}, files {filed:?}, at {NOW}");

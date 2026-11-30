@@ -69,13 +69,13 @@ pub struct Formed<'record> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[must_use]
-pub fn helper(probed: &str, within: Duration, probe: &NEVec<String>, left: core::time::Duration) -> ContainerCreateBody {
-    const LOOP: &str = "end=$(($(date +%s)+$0)); until \"$@\"; do code=$?; [ $(date +%s) -lt $end ] || exit $code; sleep 1; done";
+pub fn helper(probed: &str, probe: &NEVec<String>, left: core::time::Duration) -> ContainerCreateBody {
     let seconds = left.as_nanos().div_ceil(core::time::Duration::from_secs(1).as_nanos()).to_string();
     ContainerCreateBody {
         image: Some(crate::probe::PIN.to_owned()),
-        cmd: Some(iter::chain(["sh", "-c", LOOP, &seconds].map(str::to_owned), probe.iter().cloned()).collect()),
-        labels: Some(helper_labels(within)),
+        cmd: Some(vec!["sleep".to_owned(), seconds]),
+        healthcheck: Some(crate::probe::checked(probe.iter().cloned(), left)),
+        labels: Some(helper_labels()),
         host_config: Some(HostConfig { network_mode: Some(format!("container:{probed}")), log_config: Some(log_config(Logs::default())), ..HostConfig::default() }),
         ..ContainerCreateBody::default()
     }
@@ -159,7 +159,7 @@ pub fn parts(project: &Project, formed: Vec<Formed<'_>>, containers: &[Container
         let mut command = command;
         command.extend(added.iter().cloned());
         let container = name(project, &alias);
-        let mounts = volume.map(|target| vec![Mount { target: Some(target.to_owned()), source: Some(container.clone()), typ: Some(MountType::VOLUME), ..Mount::default() }]);
+        let mounts = volume.map(|target| vec![Mount { target: Some(target.to_owned()), source: Some(container), typ: Some(MountType::VOLUME), ..Mount::default() }]);
         let exposed = bindings.iter().map(|(inside, _)| format!("{inside}/tcp")).collect::<Vec<_>>();
         let binding = |host_port: NonZero<u16>| Some(vec![PortBinding { host_ip: Some(Ipv4Addr::LOCALHOST.to_string()), host_port: Some(host_port.to_string()) }]);
         let port_bindings = bindings.iter().map(|(inside, outside)| (format!("{inside}/tcp"), binding(*outside))).collect::<HashMap<_, _>>();

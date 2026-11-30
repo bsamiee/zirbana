@@ -213,7 +213,7 @@ Reading live systems:
 - No controller loop runs inside the engine
 - Housekeeping is a run `deployment` composes: `docker` reads containers, `supervisor` daemons and logs, `image` snapshots and roots
 - Each thing past its end plans as a `Delete` with cause `Expired`, a pausing sandbox as the `Update` that checkpoints it
-- Helper containers of the engine, a probe's and a closure reading's, state their own end in a label, and housekeeping removes each past that end
+- Helper containers of the engine, a probe's and a closure reading's, end with their own command, and housekeeping removes each one no longer running
 
 Machines:
 - Machine baselines under `scheduling: 'machine'` are fixed: Docker Engine, Git, `tailscaled`, the engine's housekeeping timer, and daemon units

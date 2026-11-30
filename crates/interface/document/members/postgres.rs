@@ -103,6 +103,8 @@ pub const LIMITS: &str = "/etc/pgbouncer/limits.ini";
 
 pub const POOLER: &str = "pgbouncer";
 
+pub(crate) const SECRETS: &[Generated] = &[Generated::Password];
+
 pub(crate) const VOLUME: &str = "/var/lib/postgresql";
 
 pub(crate) const PORTS: [NonZero<u16>; 2] = [NonZero::new(5432).unwrap(), NonZero::new(6432).unwrap()];
@@ -220,7 +222,18 @@ ignore_startup_parameters = extra_float_digits
         env: BTreeMap::from([(Generated::Password, ("POSTGRES_PASSWORD", password.clone()))]),
         port,
         volume: Some(VOLUME),
-        ready: Ready::Probe { probe: Probe::Exec(nev!["pg_isready".to_owned(), "--host=127.0.0.1".to_owned(), format!("--port={port}")]), .. },
+        ready: Ready::Probe {
+            probe: Probe::Exec(nev![
+                "psql".to_owned(),
+                "--host=/var/run/postgresql".to_owned(),
+                format!("--port={port}"),
+                "--username=postgres".to_owned(),
+                "--no-align".to_owned(),
+                "--tuples-only".to_owned(),
+                "--command=select 1 / (current_setting('listen_addresses') <> '')::int".to_owned()
+            ]),
+            ..
+        },
         stop: Stop { within: Duration::from_secs(const { NonZero::new(60).unwrap() }), .. },
         ..
     };

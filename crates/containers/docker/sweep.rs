@@ -6,10 +6,10 @@ use std::io;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 
-use bollard::models::ContainerSummary;
-use bollard::query_parameters::{ListContainersOptions, ListNetworksOptions, RemoveVolumeOptions, StatsOptions};
+use bollard::models::{ContainerSummary, ContainerSummaryStateEnum};
+use bollard::query_parameters::{ListContainersOptions, ListNetworksOptions, RemoveVolumeOptions};
 use bollard_stubs::models::{Network, Volume};
-use futures::{StreamExt as _, TryStreamExt as _, future, stream};
+use futures::{StreamExt as _, future, stream};
 use itertools::Itertools as _;
 use jiff::{SignedDuration, Timestamp};
 use nonempty_collections::NEVec;
@@ -18,13 +18,12 @@ use serde::de::value;
 use serde::de::value::StrDeserializer;
 use tokio::task;
 use validated::Validated;
-use zirbana_document::{Duration, LifetimeDiscriminants, Refusal, Renew, read};
+use zirbana_document::{LifetimeDiscriminants, Renew};
 use zirbana_plan::{EngineHome, HOUSEKEEPING_MINUTES, Own, Subfolder, kept};
 
 use crate::DockerError;
 use crate::convergence::{discarded, filters, gone, identified, listed_volumes};
-use crate::deadline::{Record, due, renewal};
-use crate::download::staged;
+use crate::deadline::{Record, due, held};
 use crate::endpoint::Docker;
 use crate::project::{HELPER, Label, labelled};
 
@@ -48,30 +47,6 @@ pub struct Sweep {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub async fn held(file: &Path) -> Result<Option<Record>, DockerError> {
-    match fs_err::tokio::read(file).await {
-        Ok(bytes) => read::<Record>(&bytes).map(Some).map_err(|source| DockerError::Unread { file: file.to_owned(), source }),
-        Err(absent) if absent.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(source) => Err(source.into()),
-    }
-}
-
-pub async fn renewed(docker: &Docker, file: &Path, container: &ContainerSummary, now: Timestamp) -> Result<Option<Record>, NEVec<DockerError>> {
-    let id = identified(container)?;
-    let sampled = async { gone(docker.stats(id, Some(StatsOptions { stream: false, one_shot: true })).try_next().await) };
-    let (sampled, record) = future::join(sampled, held(file)).await;
-    let (polled, record) = Validated::from(sampled).map2(Validated::from(record), |answer, kept| (answer, kept)).ok()?;
-    let Some(sample) = polled else { return Ok(None) };
-    let stats = sample.ok_or_else(|| DockerError::Unanswered { subject: id.to_owned() })?;
-    let Some(next) = renewal(record.as_ref(), container, &stats, now)? else { return Ok(None) };
-    #[expect(clippy::expect_used, reason = "`Record` holds a `Timestamp`, which serializes through `collect_str`, and a `u64`, and `serde_json` writes either into a `Vec<u8>` for every value")]
-    let bytes = serde_json::to_vec(&next).expect("a record of plain fields");
-    let path = file.to_owned();
-    let wrote = task::spawn_blocking(move || staged(&path, 0o600, bytes.as_slice())).await;
-    wrote.map_err(io::Error::from).flatten().map_err(DockerError::from)?;
-    Ok(Some(next))
-}
 
 pub async fn observe_expiry(docker: &Docker, home: EngineHome<'_>, bound: NonZero<usize>) -> Result<(SweepObservation, Vec<DockerError>), NEVec<DockerError>> {
     fn taken(lock: &Path) -> Result<bool, DockerError> {
@@ -196,10 +171,10 @@ pub fn renewing(containers: &[ContainerSummary]) -> impl Iterator<Item = (&Conta
         let renew = Renew::deserialize(StrDeserializer::<value::Error>::new(labelled(labels, Label::Renew)?));
         match (container.id.as_deref(), ending(labels), renew, labelled(labels, Label::Time)) {
             (Some(id), Some(LifetimeDiscriminants::Expiring), Ok(Renew::Activity), Some(_)) => Some((container, id)),
-            (None, _, Ok(Renew::Activity), _)
+            (None, None | Some(LifetimeDiscriminants::Ephemeral | LifetimeDiscriminants::Expiring | LifetimeDiscriminants::Stable), Ok(Renew::Activity), _)
             | (_, None | Some(LifetimeDiscriminants::Ephemeral | LifetimeDiscriminants::Stable), Ok(Renew::Activity), _)
             | (_, Some(LifetimeDiscriminants::Expiring), Ok(Renew::Activity), None)
-            | (_, _, Err(value::Error { .. }), _) => None,
+            | (_, None | Some(LifetimeDiscriminants::Ephemeral | LifetimeDiscriminants::Expiring | LifetimeDiscriminants::Stable), Err(value::Error { .. }), _) => None,
         }
     })
 }
@@ -213,19 +188,9 @@ pub fn swept(observed: &SweepObservation, now: Timestamp) -> Sweep {
         let (id, labels) = (container.id.as_deref()?, container.labels.as_ref());
         let expiring = matches!(ending(labels), Some(LifetimeDiscriminants::Expiring));
         let expired = expiring && due(deadlines.get(id), labels).is_none_or(|instant| instant < now);
-        let lasts = match labelled(labels, Label::Time).map(str::parse::<Duration>) {
-            Some(Ok(time)) => time.as_ref().as_secs(),
-            Some(Err(
-                Refusal::Value { rule: _, found: _ }
-                | Refusal::Duplicate { subject: _, by: _ }
-                | Refusal::Unresolved { subject: _, names: _, within: _ }
-                | Refusal::Unhonored { subject: _, field: _, by: _, within: _ }
-                | Refusal::Cycle { daemon: _, within: _ },
-            ))
-            | None => 0,
-        };
         let helper = labelled(labels, Label::Project) == Some(HELPER);
-        let stale = helper && container.created.is_some_and(|created| created.saturating_add(lasts) < previous);
+        let ended = matches!(container.state, Some(ContainerSummaryStateEnum::CREATED | ContainerSummaryStateEnum::EXITED | ContainerSummaryStateEnum::DEAD));
+        let stale = helper && ended && container.created.is_some_and(|created| created < previous);
         Some((id, expiring, expired || stale || dead(labels)))
     });
     let (removed, staying): (Vec<_>, Vec<_>) = judged.partition(|(_, _, gone)| *gone);

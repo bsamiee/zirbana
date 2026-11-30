@@ -65,7 +65,7 @@ fn unit(sections: &str) -> Vec<u8> { format!("[Unit]\nStartLimitIntervalSec=0\n\
 #[test]
 fn expiring_container_past_the_deadline_in_force_goes_with_every_file_no_staying_one_holds() -> Outcome {
     let expiring = |id: &str, deadline: &str| container(id, &[(Label::Lifetime, "expiring"), (Label::Deadline, deadline)], Some(YEAR_AGO));
-    let record = |deadline: &str| -> Result<Record, jiff::Error> { Ok(Record { deadline: deadline.parse()?, received: 4096 }) };
+    let record = |deadline: &str| -> Result<Record, jiff::Error> { Ok(Record { deadline: deadline.parse()?, accepted: 4 }) };
     let observed = SweepObservation {
         containers: vec![
             expiring("past-by-a-nanosecond", "2026-11-24T11:59:59.999999999Z"),

@@ -31,7 +31,6 @@ zirbana-supervisor = { path = "crates/hosts/supervisor" }
 zirbana-vendors = { path = "crates/integrations/vendors" }
 zirbana-state = { path = "crates/reconciliation/state" }
 zirbana-worker = { path = "crates/background-work/worker" }
-zirbana-worker-tests = { path = "tests/background-work/worker" }
 
 # --- [ERRORS]
 
@@ -107,6 +106,7 @@ bollard = { version = "=0.21.1", default-features = false }  # Docker Engine API
 bollard-stubs = { version = "=1.53.1-rc.29.3.1", default-features = false }  # Docker's request and inspect models, at the release `bollard` pins, which the planner fills and reads with no client
 http-auth = { version = "0.1.10", default-features = false }  # Challenges of a registry's `WWW-Authenticate` parsed into their scheme, realm, service, and scope
 oci-spec = { version = "0.10.0", default-features = false, features = ["distribution", "image"] }  # An image reference parsed into registry, repository, and tag or digest, and a pushed manifest decoded, as the OCI specifications state them
+procfs-core = { version = "0.18.0", default-features = false }  # The TCP connections a container's network namespace accepted, read from its `/proc/net/snmp` text with no clock or I/O of its own
 regex-syntax = { version = "0.8.12", default-features = false }  # Docker's `name` filters, a Go regular expression, built from an object's literal prefix
 
 # --- [BUILDKIT]
@@ -411,7 +411,7 @@ missing_crate_level_docs = "allow"  # Asks for `//!` docs atop every crate, name
 # --- [DYLINT]
 
 [workspace.metadata.dylint]
-libraries = [{ git = "https://github.com/bsamiee/Rasm", rev = "a229ff6d32d2bb6830af832d40ec9132651b2a1a", pattern = "tools/dylint" }]
+libraries = [{ git = "https://github.com/bsamiee/Rasm", rev = "30c6d24cd1a86d19ec23186f268cdf92f9fe05d0", pattern = "tools/dylint" }]
 
 # --- [PROFILES] -------------------------------------------------------------------------
 

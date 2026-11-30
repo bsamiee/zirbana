@@ -143,7 +143,7 @@ fn each_unit_reaches_docker_under_its_alias_with_its_kept_port_its_stop_and_its_
     };
     let uploads = iter::chain(kept("cache-pooler"), [("zirbana.uploads".to_owned(), "1a4cad76502b602e1b896ef65aca6ff89741f8ea0dba4e6525bbd366a6b267a1".to_owned())]).collect();
     let files = vec![Upload { path: "/etc/pooler/users.txt", uid: 70, gid: 71, bytes: b"ab".to_vec().into() }];
-    let gate = |port: &str| Some(Gate { within: Ready::within(), probe: Some(NEVec::from(("nc".to_owned(), ["-z", "-w", "1", "127.0.0.1", port].map(str::to_owned).to_vec()))) });
+    let gate = |port: &str| Some(Gate { within: Ready::within(), probe: Some(NEVec::from(("nc".to_owned(), ["-z", "127.0.0.1", port].map(str::to_owned).to_vec()))) });
     let want = vec![
         Wanted { name: "zirbana.tools.local.cache".to_owned(), body: hashed(served, kept("cache"))?, started: true, gate: gate("6379"), image: valkey.selector(), uploads: Vec::new() },
         Wanted { name: "zirbana.tools.local.cache-pooler".to_owned(), body: hashed(pooled, uploads)?, started: true, gate: gate("6380"), image: valkey.selector(), uploads: files },

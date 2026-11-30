@@ -104,48 +104,53 @@ Values a supervisor cannot honor are refused at planning as `Unhonored`, naming 
 |  [02]   | `restart` | Anything but `'never'` on an ephemeral container                                  |
 |  [03]   | `ready`   | `'notify'` on a container, whose image runs no sd_notify listener                 |
 |  [04]   | `ready`   | `{ http }` naming no port on a row that states none, a daemon among them          |
-|  [05]   | `within`  | `{ exec }` `within` on a container under 1 ms or past 2^53 − 1 nanoseconds        |
+|  [05]   | `within`  | Probe `within` on a container at Docker's 5 s start interval or under             |
+|  [06]   | `within`  | `{ exec }` `within` on a container past 2^53 − 1 nanoseconds                      |
 
 - `AutoRemove` and a restart policy exclude each other, so an ephemeral container restarts `'never'`
 - Daemon row holds no port, and an image's exposed port is known only after a pull, past planning
-- Docker refuses a health check duration between 0 and 1 ms at create
+- Docker runs a start's first health check one start interval after it starts, 5 s by its own default, so a shorter `within` never passes
 - Health check counts nanoseconds, and `serde_jcs` refuses an integer past 2^53
 
 ## [04]-[READINESS]
 
-`ready` is a start gate at `apply`, the `Gate` of each `Create` and `Update`: each container `apply` creates or replaces and starts, and each daemon it loads or reloads, is waited on until its probe passes or `within` ends. Container whose `ready` is `{ http }`, `{ tcp }`, or absent states no `Healthcheck`, so its image's own check runs as its author wrote it, since only `{ exec }`'s gate reads a health status and Docker restarts no unhealthy container.
+`ready` is a start gate at `apply`, the `Gate` of each `Create` and `Update`: each container `apply` creates or replaces and starts, and each daemon it loads or reloads, is waited on until its probe passes or `within` ends. Container whose `ready` is `{ http }`, `{ tcp }`, or absent states no `Healthcheck`, so its image's own check runs as its author wrote it, and Docker restarts no unhealthy container. Every container probe is a Docker `CMD` health check, `{ exec }`'s on the container itself and `{ http }`'s and `{ tcp }`'s on a helper, with `start_period` its gate's time and every other value Docker's own default, so Docker sets when each check runs and how long it may take.
 
-`{ exec }` of a container is a Docker `CMD` health check, since `CMD` runs in an image with no shell:
-- `start_period` is `within`, `start_interval` 1 second, `interval` 30 seconds, `timeout` 5 seconds, and `retries` 3
-- Start interval decides how soon a start is seen
+`{ exec }` of a container is a health check of that container, since `CMD` runs in an image with no shell:
+- `start_period` is `within`
 - `apply` waits on `healthy` until `within` ends, and fails at once as exited where the container stops with no restart under way
 - Its wait reads the container's `start`, `die`, and `health_status` events from its `StartedAt` and inspects it at each, polling nothing
+- Gate that ends unhealthy names the last check's exit code and output from Docker's health log, or that no check ran
 
 `{ http }` and `{ tcp }` of a container are probed by one helper container the engine runs in the probed container's network namespace, `NetworkMode` `container:<name>`. Probes through a published port pass with nothing listening, since Docker's port proxy accepts a connection before it reaches the container. Helper needs nothing of the image, changes nothing of the probed container, reaches an image with no shell and a server bound to loopback, and reads a closed port as closed.
 
 - Helper's image is `quay.io/curl/curl` 8.23.0, pinned by digest in `docker`, the digest Docker Hub also holds
 - Helper is labelled `zirbana.project=helper`, as every short-lived helper container of the engine is, and logs as every container does
-- Helper states its own end as `zirbana.time` of its gate's `within`, so housekeeping removes it only once that end has passed, whatever `within` states
+- Helper runs `sleep <seconds>`, `<seconds>` being what is left of its gate's `within` in whole seconds rounded up, so it ends with its gate
+- Housekeeping removes a helper made before its previous run once the helper no longer runs, so none outlives its gate
 - `plan` names a pull of its image at that digest for each container `apply` creates and starts
-- `{ http }` runs `curl --globoff --fail --silent --output /dev/null --max-time 1 http://127.0.0.1:<port><path>`
+- `{ http }` checks `curl --globoff --fail --silent --output /dev/null http://127.0.0.1:<port><path>`
 - `curl` reads `[`, `]`, `{`, and `}` of a path as a glob unless `--globoff` is passed
-- `{ tcp }` runs BusyBox's `nc -z -w 1 127.0.0.1 <port>` of the pinned image
+- `{ tcp }` checks BusyBox's `nc -z 127.0.0.1 <port>` of the pinned image
 - `{ http }` passes on an answer below 400 with no redirect followed, and `{ tcp }` on a connection the probed container's own socket accepts
 - `{ http }` probes over HTTP alone, since its value holds a port and a path and no scheme
 - `{ http }` naming no port uses the `port` of its container or app process
 - Resolved `ready` holds that port in its `{ http }`, so no probe after resolution lacks one
 
-Every helper runs `sh -c 'end=$(($(date +%s)+$0)); until "$@"; do code=$?; [ $(date +%s) -lt $end ] || exit $code; sleep 1; done' <seconds> <probe>...`, `<seconds>` being what is left of its gate's `within` in whole seconds rounded up, and passes on exit 0. Engine writes each helper as it starts one, so a helper made again late in a gate loops no longer than the gate. It exits with its probe's last code, 22 on an answer of 400 or more, 7 on a refused port, and 1 where `nc` finds nothing listening. Neither curl's own retries nor BusyBox's `timeout` serve: curl counts the timeout by which `telnet://` passes as transient, curl exits 0 on a 503 whose `Retry-After` outlasts `--retry-max-time`, and `timeout` cannot end a loop it runs as PID 1.
+Helper's health check runs each probe in its namespace, `start_period` what is left of its gate's `within`, and the gate passes once Docker reports the helper `healthy`. It exits with its probe's last code, 22 on an answer of 400 or more, 7 on a refused port, and 1 where `nc` finds nothing listening, and that code and the check's output name the gate's failure. Docker's own `Timeout` bounds each check, so a server that accepts and never answers fails its check.
 
-Engine starts the helper, waits on it with `condition=not-running`, reads its exit alone, and removes it by one call on every path out of its start, a failed start and a probed container that exits first among them:
+Engine starts the helper, waits on its `healthy` by the same events as `{ exec }`, and removes it by one call on every path out of its start, a failed start and a probed container that exits first among them:
 - It watches the probed container through `wait_container` beside the helper
-- Wait after a start Docker answered finds the helper running or exited and answers its code, so no order of helper and probed container holds
-- `not-running` answers 0 at once only for a container never started
-- Helper with `AutoRemove` is gone once it exits, so a wait reaching Docker after it finds no container, and the engine removes it itself
-- Helper keeps retrying in the namespace of a removed container, so the probed container's exit ends the gate
+- Helper keeps checking in the namespace of a removed container, so the probed container's exit ends the gate
 - Helper start Docker refuses with 409 finds the probed container exited
 - Probed container its restart policy brings back during its gate is still starting
 - Its helper is then made again in the namespace of its new run for what remains of `within`, so the gate ends at `within`
+
+On a Mac, Lima forwards each port a container publishes on the guest's loopback to the Mac's loopback a moment after the container listens, so a gate passing inside the guest can precede a connection a Mac program makes:
+- Gate of a container in the engine's Lima guest then waits until each port it publishes accepts a connection on the Mac's loopback
+- It connects at once, then again at each event `limactl watch --json` prints of the guest, Lima's own signal of a forward made or ended
+- Ports still refused when `within` ends fail the gate as unforwarded
+- Docker on Linux and on a machine binds a published port at start, so no wait follows there
 
 Daemon runs on its host, outside Docker, and the engine probes it itself on that host's loopback:
 - It tries `127.0.0.1` then `[::1]`, on a machine through a channel of the machine's connection
@@ -164,7 +169,7 @@ Daemon runs on its host, outside Docker, and the engine probes it itself on that
 - `'notify'` takes no wait of the engine under systemd, which waits on it, and under launchd `supervise` reads it
 
 Start gate that fails leaves its thing as it is and fails its operation, blocking its dependents, since Docker restarts no unhealthy container and a removed container leaves no logs to read:
-- Container's failure names it and `keep.ready`, with its probe's exit code, its exit before the probe passed, or no `healthy` within its `within`
+- Container's failure names it and `keep.ready`, with its probe's last exit code and output, its early exit, no check run, or a port Lima left unforwarded
 - Daemon's failure names it as unavailable, with its port, its time, and its last try's answer or failure
 
 ## [05]-[LIFETIMES]
@@ -270,18 +275,18 @@ Create's deadline is now plus its time, and `docker`'s deadline decision takes t
 
 What renews an expiring container under `renew: 'activity'`, both read with no agent inside the container:
 - Act through the engine: `connect`, `exec`, or `logs`
-- Traffic: the bytes it received over its networks, summed from a one-shot `stats`, exceeding its record's by more than 16 KiB between 2 runs
+- Traffic: TCP connections its network namespace accepted, the kernel's `PassiveOpens` of `/proc/net/snmp`, rising past its record's between 2 runs
 - Renewal moves a deadline to the later of itself and now plus the stated time, Coder's rule as Coder's source states it
-- Renewal is written only when it moves the deadline by more than 5% of that time, which keeps writes few
+- Renewal is written whenever it moves the deadline later
 
 Traffic is counted so:
-- First run with no deadline file records the label's deadline and those bytes, and renews nothing
-- Count below the record is recorded as a new baseline under the record's deadline, since a restart starts its counters again
-- Container with no `zirbana.time` label, no network in its `stats`, or a sample lacking a network's received bytes renews by no traffic
-- Such a container records nothing, since a partial sample would set a false baseline
-- Received bytes alone count, since a container that polls out would renew itself on sent bytes
-- Idle container on a bridge takes tens of bytes every few minutes and about a kilobyte as its interface comes up
-- Bytes that merely differ would so renew it at nearly every run
+- Each run reads the count through a helper of the probe's pinned image, `cat /proc/net/snmp` in `NetworkMode` `container:<id>`, over Docker's API on every endpoint
+- First run with no deadline file records the label's deadline and that count, and renews nothing
+- Count below the record is recorded as a new baseline under the record's deadline, since a restarted container's namespace counts from zero
+- Container with no `zirbana.time` label, or one Docker lists as not running, renews by no traffic and records nothing
+- Accepted connections alone count, so bridge noise (ARP, router adverts) and a container's own outbound calls renew nothing
+- Catalog members' health checks query over a Unix socket, so Docker's checks open no TCP connection
+- Container whose own `{ exec }` probe connects over TCP loopback renews itself at each check, since that probe is traffic
 
 Expiry is written into the vendor where its API holds one and the lifetime renews nothing, Neon's rule for its branches:
 - Copy's resource at such a vendor takes its copy's deadline as its expiry, Neon's branch `expires_at` among them

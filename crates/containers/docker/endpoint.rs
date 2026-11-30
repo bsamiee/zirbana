@@ -1,6 +1,5 @@
 use core::net::{AddrParseError, IpAddr, Ipv4Addr};
 use core::num::{NonZero, ParseIntError};
-use core::time::Duration;
 use std::io;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -24,7 +23,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixStream;
 use tokio_util::either::Either;
 use zirbana_document::Os;
-use zirbana_plan::{EngineHome, Own, kept};
+use zirbana_plan::{EngineHome, Own, Subfolder, kept};
 use zirbana_ssh::Connection;
 
 use crate::DockerError;
@@ -51,7 +50,7 @@ pub(crate) const FORWARDED: &str = "sock/docker.sock";
 #[derive(Debug, Clone)]
 pub enum Reach {
     Socket(Arc<Path>),
-    Guest(Arc<Path>),
+    Guest { socket: Arc<Path>, lima: Arc<Path>, limactl: Arc<Path> },
     Machine(Connection),
 }
 
@@ -81,9 +80,6 @@ pub struct Docker {
 impl Docker {
     #[must_use]
     pub const fn reach(&self) -> &Reach { &self.reach }
-
-    #[must_use]
-    pub fn with_timeout(self, timeout: Duration) -> Self { Self { api: self.api.with_timeout(timeout), ..self } }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -95,7 +91,7 @@ pub fn dialed(machine: &Connection) -> Result<Docker, DockerError> { transported
 pub async fn local(os: Os, home: EngineHome<'_>) -> Result<Option<Docker>, DockerError> {
     let socket = Arc::<Path>::from(endpoint(os, home));
     let reach = match os {
-        Os::Macos => Reach::Guest(Arc::clone(&socket)),
+        Os::Macos => Reach::Guest { socket: Arc::clone(&socket), lima: kept(home, Own::In(Subfolder::Lima)).into(), limactl: kept(home, Own::Limactl).into() },
         Os::Linux => Reach::Socket(Arc::clone(&socket)),
     };
     match UnixStream::connect(&socket).await {
@@ -107,7 +103,7 @@ pub async fn local(os: Os, home: EngineHome<'_>) -> Result<Option<Docker>, Docke
 
 pub async fn opened(reach: &Reach) -> Result<(impl AsyncRead + AsyncWrite + Unpin + Send + use<>, Option<oneshot::Receiver<zirbana_ssh::SshError>>), DockerError> {
     match reach {
-        Reach::Socket(socket) | Reach::Guest(socket) => {
+        Reach::Socket(socket) | Reach::Guest { socket, lima: _, limactl: _ } => {
             let stream = UnixStream::connect(socket).await.map_err(|source| DockerError::Unreached { socket: socket.to_path_buf(), source })?;
             Ok((Either::Left(stream), None))
         }
@@ -150,14 +146,14 @@ fn transported(reach: Reach) -> Result<Docker, DockerError> {
             }
         }
     };
-    let api = bollard::Docker::connect_with_custom_transport(transport, Some(format!("http://{HOST_NAME}")), 120, API_DEFAULT_VERSION)?;
+    let api = bollard::Docker::connect_with_custom_transport(transport, Some(format!("http://{HOST_NAME}")), u64::MAX, API_DEFAULT_VERSION)?;
     Ok(Docker { api, reach })
 }
 
 pub async fn observe_daemon(docker: &Docker) -> Result<Daemon, DockerError> {
     let bridging = async {
         match &docker.reach {
-            Reach::Guest(_) => Ok(Gateway::Lima),
+            Reach::Guest { socket: _, lima: _, limactl: _ } => Ok(Gateway::Lima),
             Reach::Socket(_) | Reach::Machine(_) => Ok::<_, DockerError>(gateway(gone(docker.inspect_network("bridge", None).await)?)?),
         }
     };

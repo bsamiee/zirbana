@@ -630,6 +630,7 @@ Daemons:
 Keep and probes:
 - `{ http: '/health' }` and `{ tcp: <port> }` name their port or leave it to the `port` of their container or app process
 - Values a supervisor or a workload controller cannot honor are refused at planning, naming the thing, field, and supervisor
+- Container's probe `within` exceeds Docker's 5 s start interval, after which Docker runs a start's first check, and a shorter one is refused at planning
 - Under `'cluster'` a container's `restart: 'never'` or `'on-failure'` is held as a Pod's `restartPolicy`, and an `attempts` count as a Job's `backoffLimit`
 - Under `'cluster'` `stop.signal` is held as a Pod's `lifecycle.stopSignal`, and `start: 'login'` and `ready: 'notify'` are refused
 - `keep` of an instance is no field, since its member holds it
@@ -637,7 +638,7 @@ Keep and probes:
 Lifetimes:
 - `lifetime` states when a container stops existing: `ephemeral()` at its stop or session's end
 - `expiring(time)` ends a container once its time passes, and `stable()` when a person removes it
-- `renew: 'activity'` renews a deadline on an act through the engine or on traffic the container receives
+- `renew: 'activity'` renews a deadline on an act through the engine or on a TCP connection the container accepts, its own TCP `{ exec }` probe among them
 - `end: 'pause'` of a sandbox keeps its memory and files at its deadline, and `connect` or `exec` wakes it, where `'remove'`, the default, removes it
 - Ephemeral lifetimes with a `keep.restart` other than `'never'` are refused
 - Under `'cluster'` an ephemeral or expiring container is a Pod with no controller, which housekeeping on each node removes at its end

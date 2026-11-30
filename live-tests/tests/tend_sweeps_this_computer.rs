@@ -160,7 +160,7 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
         let unread = || io::Error::other("Docker gave no ID of a created container");
         let (renewed, renewing) = (ids.get(1).ok_or_else(unread)?.clone(), ids.get(6).ok_or_else(unread)?.clone());
         for file in [kept(EngineHome::User(path), Own::Deadline { id: &renewed }), kept(EngineHome::User(path), Own::Deadline { id: &format!("{LABEL}-gone") })] {
-            fs_err::tokio::write(file, serde_json::to_vec(&Record { deadline: now.checked_add(1.hour())?, received: 0 })?).await?;
+            fs_err::tokio::write(file, serde_json::to_vec(&Record { deadline: now.checked_add(1.hour())?, accepted: 0 })?).await?;
         }
         fs_err::tokio::write(deadlines.join(".tmpstray"), b"half a record").await?;
         docker.start_container(&names[6], None).await?;

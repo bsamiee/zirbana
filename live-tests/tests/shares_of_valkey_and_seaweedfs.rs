@@ -1,11 +1,10 @@
 use core::error::Error;
 use core::num::NonZero;
-use core::time::Duration;
 use core::{assert_matches, iter};
 use std::collections::BTreeSet;
-use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::{env, io};
 
 use aws_sdk_iam::types::StatusType;
 use aws_sdk_s3::config::http::HttpResponse;
@@ -28,20 +27,19 @@ use redis::aio::MultiplexedConnection;
 use redis::{ConnectionAddr, ErrorKind, IntoConnectionInfo as _, RedisConnectionInfo, RedisError};
 use secrecy::ExposeSecret as _;
 use tokio::process::Command;
-use tokio::time::{self, Instant};
 use zirbana_deployment::{DriverError, applied, apply_shares, plan_shares};
-use zirbana_docker::{Docker, DockerError, Formed, Label, ProjectObservation, changed, fronts, labelled, network, observe_daemon, observe_project, parts, project, published, reached};
+use zirbana_docker::{Docker, DockerError, Formed, Label, ProjectObservation, changed, fronts, labelled, local, network, observe_daemon, observe_project, parts, project, published, ready};
 use zirbana_document::seaweedfs::REGION;
 use zirbana_document::{Category, Generated, Member, Name, Owner, Refusal, Routing, ServiceMode, form, interface};
 use zirbana_image::{Image, ImageError, acquire, select_acquisitions};
-use zirbana_plan::Front;
+use zirbana_plan::{EngineHome, Front};
 use zirbana_shares::seaweedfs::Action;
 use zirbana_shares::traefik::fronted;
 use zirbana_shares::valkey::{Access, Acl};
 use zirbana_shares::{Call, Procedure, SharesError, Steps, Wanted};
 use zirbana_state::{CredentialKind, CredentialRequest, Instance, ShareCredentials, StateError, assign_ports, draw_credentials, draw_secrets, update};
 
-use crate::endpoint::guested;
+use crate::endpoint::{SYSTEM, guested};
 
 #[path = "support/endpoint.rs"]
 mod endpoint;
@@ -129,7 +127,7 @@ struct Case<'case> {
 }
 
 impl Case<'_> {
-    async fn started(&self, asks: &[(&str, CredentialKind)]) -> Result<Instance, Unstarted> {
+    async fn started(&self, asks: &[(&str, CredentialKind)]) -> Result<(Instance, zirbana_docker::Wanted), Unstarted> {
         const BOUND: NonZero<usize> = NonZero::new(2).unwrap();
         let Self { docker, folder, backend, instance, category, member } = self;
         let project = project(backend, &Name::try_new("local")?);
@@ -167,11 +165,12 @@ impl Case<'_> {
         let routed = fronts(&formed);
         let (flags, upload) = fronted(&routed.iter().map(|(name, port)| Front { name, port: *port }).collect::<Vec<_>>())?;
         let machines = parts(&project, formed, &[], &daemon, &flags, &upload)?;
+        let gated = machines.iter().flatten().find(|wanted| wanted.name == self.container()).cloned().ok_or_else(|| io::Error::other("the parts hold no container of the instance"))?;
         let steps = zirbana_docker::planned(&project, &[], &machines, &seen)?;
         let applying =
             applied::<_, _, DriverError>(async |pulled| acquire(docker, &pulled).await, async |change| Box::pin(changed(docker, change)).await, BOUND, select_acquisitions(&steps, &pinned), steps);
         Box::pin(applying).await?;
-        Ok(record.instances.get(instance).cloned().ok_or_else(|| io::Error::other("the store kept no record of the instance"))?)
+        Ok((record.instances.get(instance).cloned().ok_or_else(|| io::Error::other("the store kept no record of the instance"))?, gated))
     }
 
     async fn plan(&self, held: &Instance, wanted: &[&str]) -> Result<Steps, Unstarted> {
@@ -212,13 +211,15 @@ fn kept(held: &Instance, share: &str, word: Generated) -> io::Result<String> {
 async fn login(port: u16, user: &str, password: &str) -> Result<MultiplexedConnection, RedisError> {
     let info = ConnectionAddr::Tcp("127.0.0.1".to_owned(), port).into_connection_info()?;
     let client = redis::Client::open(info.set_redis_settings(RedisConnectionInfo::default().set_username(user).set_password(password)))?;
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        match client.get_multiplexed_async_connection().await {
-            Err(failed) if failed.is_io_error() && Instant::now() < deadline => time::sleep(Duration::from_millis(250)).await,
-            reached => break reached,
-        }
-    }
+    client.get_multiplexed_async_connection().await
+}
+
+#[expect(clippy::disallowed_methods, reason = "The engine's guest lives under the user's home, which no argument of a test carries")]
+async fn engine() -> Result<(Docker, PathBuf), Unstarted> {
+    let socket = guested().await?;
+    let home = env::home_dir().ok_or_else(|| io::Error::other("no home holds the engine's folder"))?;
+    let docker = local(SYSTEM, EngineHome::User(&home)).await?.ok_or_else(|| io::Error::other(format!("no Docker answers at `{}`", socket.display())))?;
+    Ok((docker, socket))
 }
 
 async fn code(connection: &mut MultiplexedConnection, words: &[&str]) -> Result<Option<String>, RedisError> {
@@ -245,13 +246,13 @@ fn users(set: &[&str], off: &[&str]) -> Steps {
 
 #[tokio::test]
 async fn cache_users_hold_their_prefix_are_retired_and_set_again_and_every_carry_saves_them() -> Result<(), Box<dyn Error>> {
-    let socket = guested().await?;
-    let (docker, folder, host) = (reached(&socket)?, tempfile::Builder::new().prefix("zirbana-trial-front-06-s8-cache-").tempdir()?, format!("unix://{}", socket.display()));
+    let (docker, socket) = engine().await?;
+    let (folder, host) = (tempfile::Builder::new().prefix("zirbana-trial-front-06-s8-cache-").tempdir()?, format!("unix://{}", socket.display()));
     let backend = Name::try_new("zirbana-trial-front-06-s8-cache")?;
     let case = Case { docker: &docker, folder: folder.path(), backend: backend.clone(), instance: Name::try_new("valkey-cache")?, category: Category::Cache, member: Member::Valkey };
     cleared(&docker, &backend, true).await?;
     let outcome = async {
-        let held = case.started(&[("portfolio_cache", CredentialKind::Login), ("shop_cache", CredentialKind::Login)]).await?;
+        let (held, gated) = case.started(&[("portfolio_cache", CredentialKind::Login), ("shop_cache", CredentialKind::Login)]).await?;
         let (port, password) = (port_of(&held, 6379)?, kept(&held, "portfolio_cache", Generated::Password)?);
         let first = case.made(&held, &["portfolio_cache", "shop_cache"]).await?;
         let second = case.plan(&held, &["portfolio_cache", "shop_cache"]).await?;
@@ -271,6 +272,7 @@ async fn cache_users_hold_their_prefix_are_retired_and_set_again_and_every_carry
         let (bare, authed) = (probe(Some("not-the-default-password")).await?, probe(None).await?);
         let admin = held.secrets.get(&Generated::Password).map(|text| text.expose_secret().to_owned()).ok_or_else(|| io::Error::other("no default password"))?;
         docker.restart_container(&case.container(), None).await?;
+        ready(&docker, &gated).await.map_err(Unstarted::Dockers)?;
         let restarted = logged(port, "portfolio_cache", &password).await?;
         let after_restart = case.plan(&held, &["portfolio_cache", "shop_cache"]).await?;
         let mut default = login(port, "default", &admin).await?;
@@ -292,6 +294,7 @@ async fn cache_users_hold_their_prefix_are_retired_and_set_again_and_every_carry
         let opened = writable("u+w").await?;
         let again = case.made(&held, &["portfolio_cache"]).await?;
         docker.restart_container(&case.container(), None).await?;
+        ready(&docker, &gated).await.map_err(Unstarted::Dockers)?;
         let reloaded = logged(port, "shop_cache", &shop).await?;
         let saved = (retiring, (sealed, opened), unsaved, again, reloaded);
         Ok::<_, Unstarted>((first, second, reached, (bare, authed), (restarted, after_restart), (stale, hand), (retire, retired, value, back, returned), saved))
@@ -327,21 +330,22 @@ async fn cache_users_hold_their_prefix_are_retired_and_set_again_and_every_carry
 
 #[tokio::test]
 async fn kept_datas_user_and_keys_outlive_a_restart_and_a_recreate_of_their_own_instance() -> Result<(), Box<dyn Error>> {
-    let (docker, folder) = (reached(&guested().await?)?, tempfile::Builder::new().prefix("zirbana-trial-front-06-s8-kv-").tempdir()?);
+    let ((docker, _), folder) = (engine().await?, tempfile::Builder::new().prefix("zirbana-trial-front-06-s8-kv-").tempdir()?);
     let backend = Name::try_new("zirbana-trial-front-06-s8-kv")?;
     let case = Case { docker: &docker, folder: folder.path(), backend: backend.clone(), instance: Name::try_new("valkey-kv")?, category: Category::KeyValue, member: Member::Valkey };
     cleared(&docker, &backend, true).await?;
     let outcome = async {
-        let held = case.started(&[("portfolio_sessions", CredentialKind::Login)]).await?;
+        let (held, gated) = case.started(&[("portfolio_sessions", CredentialKind::Login)]).await?;
         let (port, password) = (port_of(&held, 6379)?, kept(&held, "portfolio_sessions", Generated::Password)?);
         let first = case.made(&held, &["portfolio_sessions"]).await?;
         let mut user = login(port, "portfolio_sessions", &password).await?;
         code(&mut user, &["SET", "portfolio_sessions:lock", "held"]).await?;
         docker.restart_container(&case.container(), None).await?;
+        ready(&docker, &gated).await.map_err(Unstarted::Dockers)?;
         let mut after = login(port, "portfolio_sessions", &password).await?;
         let restarted = redis::cmd("GET").arg("portfolio_sessions:lock").query_async::<Option<String>>(&mut after).await?;
         cleared(&docker, &backend, false).await?;
-        let again = case.started(&[("portfolio_sessions", CredentialKind::Login)]).await?;
+        let (again, _) = case.started(&[("portfolio_sessions", CredentialKind::Login)]).await?;
         let lost = logged(port_of(&again, 6379)?, "portfolio_sessions", &password).await?;
         let remade = case.made(&again, &["portfolio_sessions"]).await?;
         let mut remade_user = login(port_of(&again, 6379)?, "portfolio_sessions", &password).await?;
@@ -387,12 +391,12 @@ async fn bucket_shares_reach_their_own_bucket_alone_are_retired_and_enabled_agai
         let Some(output) = answer else { return Ok(String::new()) };
         Ok(String::from_utf8_lossy(&output.body.collect().await?.into_bytes()).into_owned())
     }
-    let (docker, folder) = (reached(&guested().await?)?, tempfile::Builder::new().prefix("zirbana-trial-front-06-s8-bucket-").tempdir()?);
+    let ((docker, _), folder) = (engine().await?, tempfile::Builder::new().prefix("zirbana-trial-front-06-s8-bucket-").tempdir()?);
     let backend = Name::try_new("zirbana-trial-front-06-s8-bucket")?;
     let case = Case { docker: &docker, folder: folder.path(), backend: backend.clone(), instance: Name::try_new("seaweedfs")?, category: Category::ObjectStorage, member: Member::Seaweedfs };
     cleared(&docker, &backend, true).await?;
     let outcome = async {
-        let held = case.started(&[("portfolio-files", CredentialKind::Key), ("shop-files", CredentialKind::Key)]).await?;
+        let (held, _) = case.started(&[("portfolio-files", CredentialKind::Key), ("shop-files", CredentialKind::Key)]).await?;
         let endpoint = format!("http://127.0.0.1:{}", port_of(&held, 8333)?);
         let id = kept(&held, "portfolio-files", Generated::AccessKeyId)?;
         let (share, iam) = clients(&endpoint, &id, &kept(&held, "portfolio-files", Generated::SecretAccessKey)?);

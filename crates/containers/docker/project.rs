@@ -1,13 +1,12 @@
 use core::hash::BuildHasher;
 use core::iter;
-use core::num::NonZero;
 use std::collections::HashMap;
 
 use bollard_stubs::models::{ContainerCreateBody, NetworkCreateRequest};
 use hmac_sha256::Hash;
 use itertools::Itertools as _;
 use nonempty_collections::{IntoNonEmptyIterator as _, NEVec, NonEmptyIterator as _, nev};
-use zirbana_document::{Duration, Name, Refusal, Service};
+use zirbana_document::{Name, Refusal, Service};
 use zirbana_plan::OWN;
 
 use crate::DockerError;
@@ -37,8 +36,6 @@ pub enum Label {
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
 pub const HELPER: &str = "helper";
-
-pub const HELPER_WITHIN: Duration = Duration::from_secs(NonZero::new(600).unwrap());
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -73,7 +70,7 @@ pub fn network(project: &Project) -> NetworkCreateRequest {
 }
 
 #[must_use]
-pub fn helper_labels(within: Duration) -> HashMap<String, String> { HashMap::from([(Label::Project.to_string(), Project::Helper.to_string()), (Label::Time.to_string(), within.to_string())]) }
+pub fn helper_labels() -> HashMap<String, String> { HashMap::from([(Label::Project.to_string(), Project::Helper.to_string())]) }
 
 pub fn unit(project: &Project, instance: &Name, unit: Option<&str>) -> Result<String, Refusal> { suffixed(instance, unit).map(|called| name(project, &called)) }
 

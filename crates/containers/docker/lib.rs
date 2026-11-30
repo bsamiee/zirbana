@@ -18,12 +18,16 @@ use zirbana_document::Refusal;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
 pub enum Unready {
     #[display("it exited before its probe passed")]
     Exited,
-    #[display("Docker reported it no `healthy` within its `within`")]
-    Unhealthy,
+    #[display("Docker ran its probe no time within its `within`")]
+    Unprobed,
+    #[display("its probe `{command}` last exited {status}{}", fmt::from_fn(|formatter| said.iter().filter(|said| !said.is_empty()).try_for_each(|said| write!(formatter, ": {said}"))))]
+    Failed { command: String, status: i64, said: Option<String> },
+    #[display("not every port it publishes answered on this computer within its `within`")]
+    Unforwarded,
 }
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
@@ -145,6 +149,8 @@ pub enum DockerError {
     Gateway(#[source] AddrParseError),
     #[error("Docker holds no network `bridge` with an IPv4 gateway, the address each container names as `host.docker.internal`")]
     Bridgeless,
+    #[error("the TCP counters of `{container}`'s network namespace are no `/proc/net/snmp` this engine reads")]
+    Counted { container: String, source: procfs_core::ProcError },
     #[error("a container's configuration holds a value canonical JSON cannot write, so it has no hash")]
     Hash(#[from] serde_json::Error),
     #[error("the time an expiring container states is refused: {0}")]
@@ -207,6 +213,7 @@ impl From<&DockerError> for ExitCode {
             | DockerError::Headerless { call: _, header: _ }
             | DockerError::Listed(_)
             | DockerError::Platformless
+            | DockerError::Counted { container: _, source: _ }
             | DockerError::Gateway(_) => Self::Protocol,
             DockerError::Home { home: _, bytes: _, longest: _ } | DockerError::Bridgeless | DockerError::InvalidSearchPath { path: _, source: _ } => Self::Config,
             DockerError::Nameless { uid: _ } => Self::NoUser,
@@ -282,11 +289,11 @@ mod sweep;
 pub use access::{Account, GROUP, Provision, RELEASE, SCRIPT, SCRIPT_SHA256, accessed, installing, login, provisioned, regrouped};
 pub use container::{Formed, Gate, ImageSelector, Wanted, created, fronts, helper, parts, published, wanted};
 pub use convergence::{Change, ProjectObservation, Steps, changed, discarded, gone, inspect_container, observe_project, planned, warned};
-pub use deadline::{Record, due, renewal, timed};
+pub use deadline::{Record, due, held, renewal, renewed, timed};
 pub use download::{Packed, client, exchanged, fetched, installed, staged};
 pub use endpoint::{Daemon, Docker, Gateway, HOST_NAME, Reach, Store, allocated, daemon, dialed, endpoint, gateway, local, observe_daemon, opened, outdated, reached};
 pub use file::{archived, read, written};
 pub use guest::{Guest, LISTED, agent, carried, file, guest, observe_guest, prepared, running, steps};
 pub use probe::{DIGEST, PIN, gated, ready};
-pub use project::{HELPER, HELPER_WITHIN, Label, Project, config_hash, containers, helper_labels, labelled, name, network, project, unit};
-pub use sweep::{Sweep, SweepObservation, cleared, expiring_labels, held, observe_expiry, removed, renewed, renewing, swept};
+pub use project::{HELPER, Label, Project, config_hash, containers, helper_labels, labelled, name, network, project, unit};
+pub use sweep::{Sweep, SweepObservation, cleared, expiring_labels, observe_expiry, removed, renewing, swept};

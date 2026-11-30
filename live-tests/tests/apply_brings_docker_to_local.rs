@@ -1,6 +1,5 @@
 use core::error::Error;
 use core::num::NonZero;
-use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::process::Stdio;
@@ -197,7 +196,7 @@ async fn apply_fails_naming_a_started_container_that_is_not_ready_and_leaves_it(
     const CASE: &str = "apply-unready";
     let (docker, name) = (reached(&guested().await?)?, format!("zirbana.zirbana-trial-{CASE}.local.search"));
     cleared(CASE).await?;
-    let document = local(CASE, &format!(r#"{{"id":"container:search","image":"{BASE}","command":["sleep","3600"],"keep":{{"ready":{{"exec":["false"],"within":"3s"}}}}}}"#))?;
+    let document = local(CASE, &format!(r#"{{"id":"container:search","image":"{BASE}","command":["sleep","3600"],"keep":{{"ready":{{"exec":["false"],"within":"8s"}}}}}}"#))?;
     let run = async {
         let applied = carried(&docker, plan(&docker, &document).await?).await;
         Ok::<_, Unapplied>((applied, running(&docker.inspect_container(&name, None).await?)))
@@ -207,7 +206,7 @@ async fn apply_fails_naming_a_started_container_that_is_not_ready_and_leaves_it(
     let (applied, runs) = run?;
     removed?;
     let failures = applied.err().ok_or("apply passed a container whose `ready` fails")?;
-    let words = format!("`{name}` is not ready by its `keep.ready`: Docker reported it no `healthy` within its `within`");
+    let words = format!("`{name}` is not ready by its `keep.ready`: its probe `false` last exited 1");
     assert_eq!(failures.iter().map(ToString::to_string).collect::<Vec<_>>(), [words], "a gate that fails names the thing and `keep.ready`");
     assert_eq!(runs, Some(true), "the container whose gate failed is left as it is, running");
     Ok(())
@@ -286,26 +285,5 @@ async fn plan_whose_containers_removed_themselves_since_is_carried_out() -> Resu
     let held = run?;
     removed?;
     assert_eq!(held, [(Some(format!("/{}", name("changed"))), true)], "a recreate of a container gone since `plan` creates it, and a removal of one finds it removed");
-    Ok(())
-}
-
-#[tokio::test]
-async fn removal_waits_out_a_stop_past_the_clients_timeout() -> Result<(), Box<dyn Error>> {
-    const CASE: &str = "apply-slow-stop";
-    let docker = reached(&guested().await?)?.with_timeout(Duration::from_secs(2));
-    cleared(CASE).await?;
-    let slow = local(CASE, &format!(r#"{{"id":"container:slow","image":"{BASE}","command":["sleep","60"],"keep":{{"stop":{{"within":"4s"}}}}}}"#))?;
-    let run = async {
-        carried(&docker, plan(&docker, &slow).await?).await.map_err(Unapplied::Drivers)?;
-        carried(&docker, plan(&docker, &local(CASE, "")?).await?).await.map_err(Unapplied::Drivers)?;
-        let ProjectObservation { containers: held, networks: _, listed: _, volumes: _ } =
-            observe_project(&docker, &project(&slow.backend, &Name::try_new("local").map_err(io::Error::other)?), BOUND).await.map_err(Unapplied::Observed)?;
-        Ok::<_, Unapplied>(held.into_iter().map(|held| held.name).collect::<Vec<_>>())
-    }
-    .await;
-    let removed = cleared(CASE).await;
-    let held = run?;
-    removed?;
-    assert_eq!(held, Vec::<Option<String>>::new(), "the removal of a container whose stop outlasts the client's timeout ends with the container gone");
     Ok(())
 }

@@ -71,7 +71,7 @@ impl Service<Request<Body>> for Connection {
 pub async fn build(docker: &Docker, app: &App<'_>) -> Result<Digest, ImageError> {
     let App { dockerfile: Dockerfile { text, bases }, builder, platform, snapshot, served, env, rebuild, name } = *app;
     let host: Host<&str> = match docker.reach() {
-        Reach::Guest(_) => Host::Domain("host.lima.internal"),
+        Reach::Guest { socket: _, lima: _, limactl: _ } => Host::Domain("host.lima.internal"),
         Reach::Socket(_) => Host::Ipv4(Ipv4Addr::LOCALHOST),
         Reach::Machine(machine) => {
             zirbana_ssh::forwarded(machine, served.port.into(), SocketAddr::from((Ipv4Addr::LOCALHOST, served.port))).await?;

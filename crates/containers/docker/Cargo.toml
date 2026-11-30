@@ -32,6 +32,7 @@ itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["serde", "std"] }
 nonempty-collections = { workspace = true, features = ["serde"] }
 oci-spec.workspace = true
+procfs-core.workspace = true
 regex-syntax.workspace = true
 reqwest = { workspace = true, features = ["rustls"] }
 rustix.workspace = true

@@ -14,9 +14,15 @@ pub const HOUSEKEEPING_MINUTES: u8 = 15;
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn supervised(supervisor: Supervisor, keep: zirbana_document::Keep<Start, Restart>, port: Option<NonZero<u16>>) -> (Option<Keep>, impl Iterator<Item = (Field, By)>) {
+    const START_INTERVAL: time::Duration = time::Duration::from_secs(5);
     let notified = matches!(keep.ready, Some(Ready::Notify));
-    let bounds = time::Duration::from_millis(1)..=time::Duration::from_nanos(serde_jcs::MAX_SAFE_INTEGER);
-    let unbounded = matches!(&keep.ready, Some(Ready::Probe { probe: Probe::Exec(_), within }) if !bounds.contains(&time::Duration::from(*within)));
+    let unbounded = match &keep.ready {
+        Some(Ready::Probe { probe, within }) => {
+            let length = time::Duration::from(*within);
+            length <= START_INTERVAL || (matches!(probe, Probe::Exec(_)) && length > time::Duration::from_nanos(serde_jcs::MAX_SAFE_INTEGER))
+        }
+        Some(Ready::Notify) | None => false,
+    };
     let restarted = match (keep.start, keep.restart) {
         (Start::Login, Restart::Never | Restart::OnFailure | Restart::Always) | (Start::Boot, Restart::Never | Restart::OnFailure) => true,
         (Start::Boot, Restart::Always) | (Start::Manual, Restart::Never | Restart::OnFailure | Restart::Always) => false,

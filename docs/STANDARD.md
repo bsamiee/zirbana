@@ -237,7 +237,7 @@ One crate owns each concern, `None` where no crate enters:
 |  [32]   | RFC 8785 bytes of a hashed body                            | `serde_jcs`                                                    |
 |  [33]   | Digests of hashed bytes, hex text, digests pinned at build | `hmac-sha256`, `hex`, `hex-literal`                            |
 |  [34]   | Docker Engine API, and its models with no client           | `bollard`, `bollard-stubs`                                     |
-|  [35]   | Docker's `name` filters from an object's literal prefix    | `regex-syntax`                                                 |
+|  [35]   | Docker's `name` filters, and TCP counters a kernel prints  | `regex-syntax`, `procfs-core`                                  |
 |  [36]   | Image references, and pushed manifests                     | `oci-spec`                                                     |
 |  [37]   | BuildKit messages, and bytes of each LLB operation         | `bollard-buildkit-proto`, `prost`                              |
 |  [38]   | Unary gRPC call of BuildKit's `Control.Solve`              | `tonic`, `tonic-prost`, `tower-service`                        |
@@ -318,7 +318,7 @@ One crate owns each concern, `None` where no crate enters:
 - `camino` — does not enter: no file receives a path that is not UTF-8, and `plan` refuses such a home as text
 - `hmac-sha256` — `sha2`'s `crypto-common` takes the `getrandom` feature `russh`'s curves turn on, which would reach the pure crates
 - `bollard` — 0.21.1 sends no API version, and its next release writes a `/v1.53` prefix the engine's transport repeats
-- `bollard` — its client timeout bounds the wait for an answer's head alone, so a wait on a container's exit outlasts it
+- `bollard` — every client takes a timeout over each answer's head, so the engine passes `u64::MAX`, which tokio reads as none, and a run's own deadline bounds it
 - `bollard` — `buildkit_providerless` needs `time` or `chrono` and serves no build secret
 - `testcontainers` — cannot enter, since it turns on `bollard`'s `time`
 - `oci-spec` — its parse reads a reference with no host as Docker Hub's, `index.docker.io` as `docker.io`, and one with neither tag nor digest at `latest`

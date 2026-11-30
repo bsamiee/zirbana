@@ -1,6 +1,5 @@
 use core::iter;
 use core::num::NonZero;
-use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bollard::body_full;
@@ -9,7 +8,7 @@ use bollard::models::{ContainerCreateResponse, ContainerInspectResponse, Contain
 use bollard::query_parameters::{
     CreateContainerOptions, ListContainersOptions, ListNetworksOptions, ListVolumesOptions, RemoveContainerOptions, RenameContainerOptions, UploadToContainerOptions, WaitContainerOptions,
 };
-use bollard_stubs::models::{ContainerUpdateBody, HostConfig, MountType, Network, NetworkCreateRequest};
+use bollard_stubs::models::{ContainerStateStatusEnum, ContainerUpdateBody, HostConfig, MountType, Network, NetworkCreateRequest};
 use futures::{StreamExt as _, TryStreamExt as _, future, stream};
 use itertools::Itertools as _;
 use nonempty_collections::NEVec;
@@ -89,8 +88,9 @@ pub fn planned(project: &Project, wanted: &[Wanted], parts: &[NEVec<Wanted>], ob
         let Some(held) = ours.get(row.name.as_str()) else { return Change::Create(row.clone()) };
         let keys = [Label::ConfigHash, Label::Image, Label::Lifetime, Label::Renew, Label::Time, Label::Session, Label::Engine, Label::Uploads];
         let relabelled = keys.into_iter().any(move |key| labelled(row.body.labels.as_ref(), key) != labelled(container_labels(held), key));
+        let unstarted = row.started && held.state.as_ref().and_then(|state| state.status) == Some(ContainerStateStatusEnum::CREATED);
         let unset = HostConfig::default();
-        match updated(row.body.host_config.as_ref().unwrap_or(&unset), held.host_config.as_ref().unwrap_or(&unset)).filter(move |_| !relabelled) {
+        match updated(row.body.host_config.as_ref().unwrap_or(&unset), held.host_config.as_ref().unwrap_or(&unset)).filter(move |_| !relabelled && !unstarted) {
             None => Change::Recreate(row.clone()),
             Some(None) => Change::Unchanged { name: row.name.clone() },
             Some(Some(body)) => Change::Update { name: row.name.clone(), body },
@@ -197,9 +197,7 @@ pub async fn changed(docker: &Docker, change: Change) -> Result<(), NEVec<Docker
         undone(container, uploaded.await).await
     };
     let removed = async |container: &str| -> Result<(), DockerError> {
-        let Some(held) = inspect_container(docker, container).await? else { return Ok(()) };
-        let stop = held.config.and_then(|config| config.stop_timeout).map_or(0, |seconds| seconds.max(0).cast_unsigned());
-        gone(docker.clone().with_timeout(docker.timeout() + Duration::from_secs(stop)).stop_container(container, None).await)?;
+        gone(docker.stop_container(container, None).await)?;
         discarded(docker, container).await
     };
     let swapped = async |beside: &str, wanted: &Wanted| -> Result<(), DockerError> {

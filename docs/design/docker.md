@@ -228,7 +228,7 @@ Docker objects are resources of `docker`, labelled as Docker Compose labels its 
 |  [04]   | `zirbana.image`       | Container                  | Image digest as pulled                                                  |
 |  [05]   | `zirbana.lifetime`    | Container                  | `ephemeral`, `expiring`, or `stable`                                    |
 |  [06]   | `zirbana.renew`       | Expiring, renewed          | `activity`                                                              |
-|  [07]   | `zirbana.time`        | Expiring, helper           | Its time in jiff's friendly form                                        |
+|  [07]   | `zirbana.time`        | Expiring                   | Its time in jiff's friendly form                                        |
 |  [08]   | `zirbana.deadline`    | Expiring                   | First deadline, an RFC 3339 instant in UTC                              |
 |  [09]   | `zirbana.end`         | Expiring that pauses       | `pause`                                                                 |
 |  [10]   | `zirbana.pool`        | Warm pool member           | SHA-256 in lowercase hex of its pool's owner and template               |
@@ -348,6 +348,7 @@ Wanted digests come from registry reads of `image`, on the engine's `reqwest` cl
 
 Container holding the engine's labels is observed by its labels and ID, reading from `inspect_container` its restart policy, resources, state, and network attachments:
 - Wanted config hash or image digest that differs from last applied is `Changed`, and any other wanted label that differs is `Changed` at that label
+- Started container Docker lists created and never started is `Changed` at its state, as an interrupted create or upload leaves it
 - Each such change is a replacement, since Docker fixes labels and the create body at create
 - Observed label, restart policy, or resource that differs from last applied is `Drifted` at that path
 - Drifted restart policy, or a resource its row states that Docker holds otherwise, is an `Update` in place

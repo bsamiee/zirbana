@@ -179,7 +179,7 @@ Root files and closures per base:
 - .NET runs `dotnet msbuild` with `-target:GenerateRestoreGraphFile` for project references, then `-preprocess` for imported files
 - That container holds the snapshot's manifests and root files alone, its reading kept under a hash of its image, command, and files' bytes
 - Reading is kept at `readings/<key>` of the engine folder, and a held one is served with no container
-- Evaluation runs as a helper container labelled `zirbana.project=helper` with `zirbana.time` of 10 minutes, its upload, run, and wait bounded by them
+- Evaluation runs as a helper container labelled `zirbana.project=helper`, which housekeeping removes once its tool ended
 - Its files go under `repo/` of a tar uploaded at `/`, and its container is removed on every path out of its create
 - No tool of an app is needed on the deploying computer or on a CI runner, which hold Docker and Git alone
 - One reading per base serves every computer, so a laptop and CI name the same paths

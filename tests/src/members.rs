@@ -27,7 +27,7 @@ const VALKEY: &[(&str, Generated)] = &[("VALKEYCLI_AUTH", Generated::Password)];
 
 const ACL: &[(&str, (u32, u32), &str)] = &[("/data/users.acl", (999, 999), "user default on #836958c35677a974a648ed7d50c05c2e3e0813182fb5baa6802fae31861cf99e ~* &* +@all\n")];
 
-const PING: &str = r#"{"exec":["valkey-cli","-e","ping"]}"#;
+const PING: &str = r#"{"exec":["valkey-cli","-s","/tmp/valkey.sock","-e","ping"]}"#;
 
 // --- [ERRORS] --------------------------------------------------------------------------
 
@@ -63,7 +63,10 @@ fn files(unit: &Service) -> Result<BTreeSet<(&str, (u32, u32), &str)>, Utf8Error
 #[case::postgres(
     (Category::RelationalDatabase, Member::Postgres),
     &[(None, 5432, r#"{"within":"60s"}"#), (Some("pgbouncer"), 6432, r#"{"signal":"INT","within":"90s"}"#)],
-    ("/var/lib/postgresql", r#"{"exec":["pg_isready","--host=127.0.0.1","--port=5432"]}"#),
+    (
+        "/var/lib/postgresql",
+        r#"{"exec":["psql","--host=/var/run/postgresql","--port=5432","--username=postgres","--no-align","--tuples-only","--command=select 1 / (current_setting('listen_addresses') <> '')::int"]}"#
+    ),
     &[("POSTGRES_PASSWORD", Generated::Password)],
     &[],
     "shared_preload_libraries=pg_stat_statements,auto_explain,pg_textsearch",

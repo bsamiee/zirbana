@@ -364,8 +364,8 @@ It then reads Docker at the engine's endpoint:
 - Session process holds its socket's lock from start to bind and from idle to exit, its own lock between, so one starting or ending is live
 - Object labelled `zirbana.session` with no `zirbana.engine` or `zirbana.folder` is kept, since the engine writes each of them on every session object
 - Object's `zirbana.engine` names the one socket that owns it, `session/<version>.sock`, so no label of a creator process is needed
-- It removes each container labelled `zirbana.project=helper` whose creation plus its `zirbana.time` falls before the previous run
-- Helper with no readable `zirbana.time` ends at its creation
+- It removes each container labelled `zirbana.project=helper` made before the previous run that Docker lists created, exited, or dead
+- Helper's own command ends it, a probe's sleep with its gate and a closure reading's tool with its reading, so a running helper stays
 - Containers go by force with their anonymous volumes, then networks, then volumes
 - Failed renewal ends no run: every container is still judged and removed, and each renewal's failure joins the report
 - Deadline file that does not decode is reported, and its container falls back to its label

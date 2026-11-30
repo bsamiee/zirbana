@@ -11,7 +11,7 @@ use jiff::Timestamp;
 use nonempty_collections::{IntoNonEmptyIterator as _, NEVec, NonEmptyIterator as _};
 use rstest::rstest;
 use tokio::time;
-use zirbana_docker::{At, Change, Docker, DockerError, Label, Project, Unready, Wanted, changed, helper, network, observe_daemon, project, reached, wanted};
+use zirbana_docker::{Change, Docker, DockerError, Label, PIN, Project, Unready, Wanted, changed, network, observe_daemon, project, reached, wanted};
 use zirbana_document::{DocumentError, Name, Os, decoded};
 use zirbana_image::{AuthConfig, Authenticated, ImageError, resolve_images};
 use zirbana_plan::resolved;
@@ -88,9 +88,8 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<
         }
         Stop::Never | Stop::During => declared,
     };
-    let helped = wanted.gate.as_ref().and_then(|gate| Some(helper(&wanted.name, gate.within, gate.probe.as_ref()?, Duration::ZERO)));
-    if let Some(pin) = helped.and_then(|body| body.image) {
-        docker.create_image(Some(CreateImageOptions { from_image: Some(pin), ..CreateImageOptions::default() }), None, None).try_collect::<Vec<_>>().await?;
+    if wanted.gate.as_ref().is_some_and(|gate| gate.probe.is_some()) {
+        docker.create_image(Some(CreateImageOptions { from_image: Some(PIN.to_owned()), ..CreateImageOptions::default() }), None, None).try_collect::<Vec<_>>().await?;
     }
     let ports = format!("{backend}-ports");
     let script = concat!(
@@ -145,11 +144,11 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<
         Err(failures) if failures.len() > NonZero::<usize>::MIN => return Err(Ungated::Several(failures)),
         Err(failures) => failures.into_nonempty_iter().next().0,
     };
-    if let DockerError::Exited { at: At::Container(_), command: _, status, said: _ } = failure {
-        return Ok((Gate::Failed(status), left));
+    match failure {
+        DockerError::Unready { name: _, reason: Unready::Failed { command: _, status, said: _ } } => Ok((Gate::Failed(status), left)),
+        DockerError::Unready { name: _, reason } => Ok((Gate::Unready(reason), left)),
+        unready => Err(unready.into()),
     }
-    let DockerError::Unready { name: _, reason } = failure else { return Err(failure.into()) };
-    Ok((Gate::Unready(reason), left))
 }
 
 #[rstest]
@@ -157,16 +156,16 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<
 #[case::tcp_accepts_and_closes("ready-tcp-closes", r#"{"tcp":9002,"within":"10s"}"#, Stop::Never, Gate::Ready)]
 #[case::tcp_resets("ready-tcp-resets", r#"{"tcp":9003,"within":"10s"}"#, Stop::Never, Gate::Ready)]
 #[case::tcp_opens_late("ready-tcp-late", r#"{"tcp":9006,"within":"10s"}"#, Stop::Never, Gate::Ready)]
-#[case::tcp_holds_nothing("ready-tcp-nothing", r#"{"tcp":9009,"within":"3s"}"#, Stop::Never, Gate::Failed(1))]
+#[case::tcp_holds_nothing("ready-tcp-nothing", r#"{"tcp":9009,"within":"8s"}"#, Stop::Never, Gate::Failed(1))]
 #[case::http_answers("ready-http-answers", r#"{"http":":80/health","within":"10s"}"#, Stop::Never, Gate::Ready)]
-#[case::http_refused("ready-http-refused", r#"{"http":":9009/health","within":"3s"}"#, Stop::Never, Gate::Failed(7))]
-#[case::http_unavailable("ready-http-unavailable", r#"{"http":":9005/health","within":"3s"}"#, Stop::Never, Gate::Failed(22))]
-#[case::http_unanswered("ready-http-unanswered", r#"{"http":":9002/health","within":"3s"}"#, Stop::Never, Gate::Failed(56))]
+#[case::http_refused("ready-http-refused", r#"{"http":":9009/health","within":"8s"}"#, Stop::Never, Gate::Failed(7))]
+#[case::http_unavailable("ready-http-unavailable", r#"{"http":":9005/health","within":"8s"}"#, Stop::Never, Gate::Failed(22))]
+#[case::http_unanswered("ready-http-unanswered", r#"{"http":":9002/health","within":"8s"}"#, Stop::Never, Gate::Failed(56))]
 #[case::probed_stopped_first("ready-probed-stopped", r#"{"tcp":80,"within":"10s"}"#, Stop::Before, Gate::Unready(Unready::Exited))]
 #[case::probed_restarts("ready-probed-restarts", r#"{"tcp":9010,"within":"20s"}"#, Stop::Restarts, Gate::Ready)]
 #[case::probed_exits("ready-probed-exits", r#"{"tcp":9009,"within":"60s"}"#, Stop::During, Gate::Unready(Unready::Exited))]
 #[case::exec_healthy("ready-exec-healthy", r#"{"exec":["/whoami","-h"],"within":"10s"}"#, Stop::Never, Gate::Ready)]
-#[case::exec_unhealthy("ready-exec-unhealthy", r#"{"exec":["/whoami","--refused"],"within":"3s"}"#, Stop::Never, Gate::Unready(Unready::Unhealthy))]
+#[case::exec_unhealthy("ready-exec-unhealthy", r#"{"exec":["/whoami","--refused"],"within":"8s"}"#, Stop::Never, Gate::Failed(2))]
 #[case::exec_exited("ready-exec-exited", r#"{"exec":["/whoami","-h"],"within":"60s"}"#, Stop::Before, Gate::Unready(Unready::Exited))]
 #[tokio::test]
 async fn a_started_container_is_ready_once_its_probe_passes(#[case] case: &str, #[case] stated: &str, #[case] stop: Stop, #[case] gate: Gate) -> Result<(), Box<dyn Error>> {
