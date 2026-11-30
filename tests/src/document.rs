@@ -51,6 +51,15 @@ fn smallest_document_decodes_to_its_release_and_backend_name(#[case] text: &str)
 }
 
 #[rstest]
+#[case::friendly_form("1h 30m")]
+#[case::iso_8601("PT1H30M")]
+fn run_timeout_decodes_to_its_length(#[case] stated: &str) -> Result<(), DocumentError> {
+    let document = decode(&format!(r#"{{"schema":"<version>","backend":"tools","timeout":"{stated}"}}"#))?;
+    assert_eq!(document.timeout.map(core::time::Duration::from), Some(core::time::Duration::from_mins(90)), "`{stated}` is ninety minutes");
+    Ok(())
+}
+
+#[rstest]
 #[case::one_letter("a")]
 #[case::digits_and_hyphens_apart_inside("to-ol-s1")]
 #[case::sixty_three_characters("a23456789012345678901234567890123456789012345678901234567890123")]
@@ -75,6 +84,8 @@ fn backend_name_within_the_rule_is_kept_as_written(#[case] name: &str) -> Result
 #[case::underscore(r#"{"schema":"<version>","backend":"to_ols"}"#, "backend", Rule::Name, "to_ols")]
 #[case::non_ascii(r#"{"schema":"<version>","backend":"töols"}"#, "backend", Rule::Name, "töols")]
 #[case::another_release(r#"{"schema":"9.9.9","backend":"tools"}"#, "schema", Rule::Schema, "9.9.9")]
+#[case::run_timeout_of_no_length(r#"{"schema":"<version>","backend":"tools","timeout":"0s"}"#, "timeout", Rule::Duration, "0s")]
+#[case::run_timeout_of_a_month(r#"{"schema":"<version>","backend":"tools","timeout":"1mo"}"#, "timeout", Rule::Duration, "1mo")]
 #[case::container_image_of_a_capital(
     r#"{"schema":"<version>","backend":"tools","local":{"containers":[{"id":"container:search","image":"Search:1"}]}}"#,
     "local.containers[0].image",

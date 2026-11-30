@@ -3,7 +3,7 @@ use core::num::{NonZero, ParseIntError};
 use std::io::{self, ErrorKind, Read as _};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{self, Command, Stdio};
+use std::process::{self, Stdio};
 
 use nonempty_collections::NEVec;
 use rustix::io::Errno;
@@ -11,10 +11,11 @@ use rustix::process::{Pid, RawPid, getuid, test_kill_process};
 use serde::Deserialize;
 use serde_path_to_error::Segment;
 use tempfile::TempDir;
+use tokio::process::Command;
 use zirbana_document::{Document, DocumentError, Environment, LOCAL, Owner, ProcessReference, Refusal, Row, Subject, Thing, Zone, grouped, read};
 
 use crate::error::{EngineError, Found, Operation, Printed, Program};
-use crate::host::printed;
+use crate::host::{Host, printed, ran};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -142,7 +143,7 @@ impl Written {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn emitted(home: &Path) -> Result<(Written, Document), EngineError> {
+pub(crate) async fn emitted(home: &Path) -> Result<(Written, Document), EngineError> {
     const RUN: &str = "zirbana-";
     let [typescript, python] = [Language::TypeScript, Language::Python].map(|language| fs_err::exists(language.file()));
     let language = match (typescript?, python?) {
@@ -178,7 +179,9 @@ pub(crate) fn emitted(home: &Path) -> Result<(Written, Document), EngineError> {
         .arg(language.file())
         .stdin(Stdio::null())
         .stdout(io::stderr())
+        .kill_on_drop(true)
         .status()
+        .await
         .map_err(|source| EngineError::Io { operation: Operation::Start(Program::Definition(language)), source })?
         .exit_ok()
         .map_err(|source| EngineError::Failed { language, source })?;
@@ -205,4 +208,4 @@ pub(crate) fn emitted(home: &Path) -> Result<(Written, Document), EngineError> {
     Ok((Written { files: crate::resources::kept(&decoded, home)?, ..written }, decoded))
 }
 
-pub(crate) fn run(home: &Path) -> Result<(), EngineError> { printed(Printed::Document, &emitted(home)?.0.bytes) }
+pub(crate) fn run(invoked: &'static str, host: &Host) -> Result<(), EngineError> { ran(invoked, host, async |_, written, _| printed(Printed::Document, &written.bytes)) }

@@ -14,6 +14,7 @@ Fields of the root, each holding what its writer stated:
 |  [04]   | `environments` | Environment values beside `local`           | None                                                      |
 |  [05]   | `local`        | `docker`, `containers`, and `daemons`       | Exists unstated, this computer                            |
 |  [06]   | `displayName`  | Name each recipient and passkey holder sees | Each environment's zone, the backend's name under `local` |
+|  [07]   | `timeout`      | Duration one act of the definition can take | The invoker's deadline alone                              |
 
 - Backends with machines state `network` and an object storage form in `forms` with their first machine, so a second machine adds no row
 - Check refuses an environment holding machines where `network` or an object storage form is missing, naming that environment's `machines`

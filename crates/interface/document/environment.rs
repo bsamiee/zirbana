@@ -437,7 +437,7 @@ pub(crate) fn kept<'environment>(within: &'environment Subject, containers: &'en
 }
 
 pub(crate) fn broken(document: &Document) -> impl Iterator<Item = Refusal> {
-    let Document { schema: _, backend: _, network: _, forms: _, local: _, apps, environments } = document;
+    let Document { schema: _, backend: _, network: _, forms: _, local: _, apps, environments, timeout: _ } = document;
     let declared = apps.iter().map(|app| (&app.id, app)).collect::<BTreeMap<_, _>>();
     let requested = apps.iter().flat_map(|app| app.needs.values()).filter_map(shared).collect::<BTreeSet<_>>();
     let root = HttpPath::from_static("/");

@@ -171,6 +171,12 @@ export type Document = {
     readonly network?: import("./zirbana/tailscale.ts").Network;
     /** Release that printed this document. */
     readonly schema: string;
+    /**
+     * How long one act of this definition can take, counted from the command's start: when it passes, the run stops waiting on each call and fails naming it.
+     *
+     * Unstated, a run ends at its invoker's deadline alone: the `INT` or `TERM` a person, an agent's client, or CI at its job's limit sends.
+     */
+    readonly timeout?: Duration;
 };
 
 /** A .NET project file, and how its build departs from `dotnet publish`. */
@@ -807,6 +813,12 @@ export function backend(backend: string, options: {
     readonly local?: Local;
     /** The private network every machine and CI join, which a backend with machines states with its first machine. */
     readonly network?: import("./zirbana/tailscale.ts").Network;
+    /**
+     * How long one act of this definition can take, counted from the command's start: when it passes, the run stops waiting on each call and fails naming it.
+     *
+     * Unstated, a run ends at its invoker's deadline alone: the `INT` or `TERM` a person, an agent's client, or CI at its job's limit sends.
+     */
+    readonly timeout?: Duration;
 } = {}): Document {
     return _kernel.written({ ...options, backend: backend, schema: _kernel.version });
 }

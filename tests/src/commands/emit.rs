@@ -1,14 +1,15 @@
 use core::iter;
 use std::collections::BTreeSet;
-use std::env;
 use std::ffi::OsString;
 use std::fs::Permissions;
-use std::io::{self, BufRead as _, BufReader, ErrorKind};
+use std::io::{self, BufRead as _, BufReader, ErrorKind, Read as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::{env, thread};
 
 use rstest::rstest;
+use rustix::process::{Pid, Signal, kill_process};
 use serde_json::{Value, json};
 use sysexits::ExitCode;
 use tempfile::TempDir;
@@ -656,6 +657,45 @@ fn python_app_imports_its_resources_and_fixtures_from_inside_its_package() -> io
         (Ok(ExitCode::Ok), Some(0), want.into(), "".into()),
         "emit's status, then `from ingest.zirbana import resources` with its queue homed in the database of the app receiving it: {}",
         String::from_utf8_lossy(&emitted.stderr)
+    );
+    Ok(())
+}
+
+// --- [ENDS]
+
+#[rstest]
+#[case::at_an_interrupt(Signal::INT, "error: `emit` took `INT`, so it stopped waiting on each call it held and started no other\n")]
+#[case::at_a_termination(Signal::TERM, "error: `emit` took `TERM`, so it stopped waiting on each call it held and started no other\n")]
+fn a_definition_that_never_prints_ends_as_a_temporary_failure_at_a_signal_and_ends_with_it(#[case] sent: Signal, #[case] stderr: &str) -> io::Result<()> {
+    const HANGING: &str = concat!(
+        "import { openSync, readFileSync, writeSync } from 'node:fs';\n",
+        "writeSync(openSync(process.env.ZIRBANA_TRIAL_HELD, 'w'), `${process.pid}\\n`);\n",
+        "readFileSync(process.env.ZIRBANA_TRIAL_NEVER);\n",
+    );
+    let root = folder(&[("backend.ts", HANGING)])?;
+    let (held, never) = (root.path().join("held"), root.path().join("never"));
+    let made = Command::new("mkfifo").arg(&held).arg(&never).status()?;
+    let engine = engine(root.path(), &["emit"])?.env("ZIRBANA_TRIAL_HELD", &held).env("ZIRBANA_TRIAL_NEVER", &never).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let pid = Pid::from_child(&engine);
+    let (output, definition, rest) = thread::scope(|scope| -> io::Result<_> {
+        let waited = scope.spawn(|| {
+            let output = engine.wait_with_output();
+            fs_err::OpenOptions::new().write(true).open(&held).map(drop).and(output)
+        });
+        let mut reader = BufReader::new(fs_err::File::open(&held)?);
+        let mut definition = String::new();
+        reader.read_line(&mut definition)?;
+        if !definition.is_empty() {
+            kill_process(pid, sent)?;
+        }
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest)?;
+        Ok((waited.join().map_err(|_| io::Error::other("the engine's waiter panicked"))??, definition, rest))
+    })?;
+    assert_eq!(
+        (made.success(), definition.ends_with('\n'), ExitCode::try_from(output.status), String::from_utf8_lossy(&output.stderr).into_owned(), output.stdout, rest),
+        (true, true, Ok(ExitCode::TempFail), stderr.to_owned(), Vec::new(), Vec::new()),
+        "the definition's program started, held its end of `held` open, and never printed, so the signal ended the run, and the program's end of `held` closed with it"
     );
     Ok(())
 }

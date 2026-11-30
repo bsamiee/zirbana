@@ -124,3 +124,8 @@ fn arguments_and_a_filter_the_engine_cannot_read_exit_usage_naming_them(#[case] 
     assert_eq!((status, stderr.contains(named), stdout, left), (Ok(ExitCode::Usage), true, String::new(), Vec::new()), "{command:?} {variables:?}: {stderr}");
     Ok(())
 }
+
+// --- [COMPOSITION] ---------------------------------------------------------------------
+
+#[cfg(target_os = "macos")]
+mod macos;

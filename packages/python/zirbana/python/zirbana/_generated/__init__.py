@@ -212,6 +212,11 @@ class Document(TypedDict):
     """The private network every machine and CI join, which a backend with machines states with its first machine."""
     schema: str
     """Release that printed this document."""
+    timeout: NotRequired[Duration | None]
+    """How long one act of this definition can take, counted from the command's start: when it passes, the run stops waiting on each call and fails naming it.
+
+    Unstated, a run ends at its invoker's deadline alone: the `INT` or `TERM` a person, an agent's client, or CI at its job's limit sends.
+    """
 
 class Dotnet(TypedDict):
     """A .NET project file, and how its build departs from `dotnet publish`."""
@@ -789,7 +794,7 @@ def daemon(name: str, /, *, after: Sequence[Daemon] | None = None, binary: Binar
     """
     return _kernel.written({"id": DaemonId(_kernel.named("daemon", name, "daemon", "name")), "after": None if after is None else cast(Sequence[DaemonId], _kernel.refer(after, _kernel.Accepted(each=_kernel.Accepted(kinds=("daemon",))), "daemon", "after")), "binary": binary, "command": command, "cwd": cwd, "env": env, "keep": keep, "limits": limits, "logs": logs, "scope": scope, "user": user})
 
-def backend(backend: str, /, *, apps: Sequence[App] | None = None, environments: Sequence[Environment] | None = None, forms: Sequence[Form] | None = None, local: Local | None = None, network: tailscale.Network | None = None) -> Document:
+def backend(backend: str, /, *, apps: Sequence[App] | None = None, environments: Sequence[Environment] | None = None, forms: Sequence[Form] | None = None, local: Local | None = None, network: tailscale.Network | None = None, timeout: Duration | None = None) -> Document:
     """One backend as its definition printed it, holding what its writer stated and nothing else.
 
     Args:
@@ -797,12 +802,15 @@ def backend(backend: str, /, *, apps: Sequence[App] | None = None, environments:
         apps: Apps of the backend, each of which every environment runs unless it narrows its apps.
         environments: Environments of the backend beside `local`.
         forms: Form values, one per category or slot at most, each serving every environment with machines whose own `forms` states no other.
-            
+
             Its object storage form holds stored state and each environment's first backup target, so a backend with machines states one.
         local: This computer, an environment every backend has whether or not it is stated.
         network: The private network every machine and CI join, which a backend with machines states with its first machine.
+        timeout: How long one act of this definition can take, counted from the command's start: when it passes, the run stops waiting on each call and fails naming it.
+
+            Unstated, a run ends at its invoker's deadline alone: the `INT` or `TERM` a person, an agent's client, or CI at its job's limit sends.
     """
-    return _kernel.written({"backend": backend, "apps": apps, "environments": environments, "forms": forms, "local": local, "network": network, "schema": _version.version}, _kernel.Declared)
+    return _kernel.written({"backend": backend, "apps": apps, "environments": environments, "forms": forms, "local": local, "network": network, "schema": _version.version, "timeout": timeout}, _kernel.Declared)
 
 def environment(name: str, /, *, apps: Sequence[App] | None = None, backup: Bucket | None = None, containers: Sequence[Container] | None = None, daemons: Sequence[Daemon] | None = None, forms: Sequence[Form] | None = None, instances: Sequence[Instance] | None = None, label: str | None = None, machines: Sequence[Machine] | None = None, members: Sequence[Member] | None = None, place: Sequence[Place] | None = None, routes: Sequence[Route] | None = None, scheduling: Scheduling | None = None, settings: Sequence[Set] | None = None, window: Window | None = None, zone: cloudflare.Zone | None = None) -> Environment:
     """An environment of the backend, holding what its writer stated, each field left out at its own default or at the one the resolver derives.

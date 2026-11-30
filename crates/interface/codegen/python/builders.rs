@@ -166,7 +166,11 @@ fn signature(positional: &[Parameter<'_, '_>], options: &[Parameter<'_, '_>], pr
 
 fn docs<'text>(scope: &'text Scope<'_, '_>, every: &'text [&Parameter<'_, '_>]) -> Vec<Cow<'text, str>> {
     let arguments = every.iter().flat_map(|parameter| {
-        let indented = parameter.lines.iter().enumerate().map(|(index, line)| if index == 0 { format!("    {}: {line}", parameter.spelled) } else { format!("        {line}") });
+        let indented = parameter.lines.iter().enumerate().map(|(index, line)| match (index, line.is_empty()) {
+            (0, _) => format!("    {}: {line}", parameter.spelled),
+            (_, true) => String::new(),
+            (_, false) => format!("        {line}"),
+        });
         indented.map(Cow::Owned)
     });
     let arguments = arguments.collect::<Vec<_>>();

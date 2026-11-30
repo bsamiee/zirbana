@@ -6,7 +6,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_with::DeserializeFromStr;
 
-use crate::{App, By, DocumentError, Environment, Field, Fill, Form, Local, Name, Network, Refusal, Role, Rule, Subject, app, environment, read, slots};
+use crate::{App, By, DocumentError, Duration, Environment, Field, Fill, Form, Local, Name, Network, Refusal, Role, Rule, Subject, app, environment, read, slots};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -44,6 +44,10 @@ pub struct Document {
     #[schemars(description = "Environments of the backend beside `local`.")]
     #[serde(default)]
     pub environments: Vec<Environment> = Vec::new(),
+    #[schemars(description = "How long one act of this definition can take, counted from the command's start: when it passes, the run stops \
+        waiting on each call and fails naming it.\n\nUnstated, a run ends at its invoker's deadline alone: the `INT` or `TERM` a \
+        person, an agent's client, or CI at its job's limit sends.")]
+    pub timeout: Option<Duration> = None,
 }
 
 impl Document {

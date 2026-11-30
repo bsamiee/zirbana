@@ -51,4 +51,5 @@ export default backend('studio', {
             window: { weekdays: ['sat', 'sun'], start: 22, end: 4 },
         }),
     ],
+    timeout: '45m',
 });

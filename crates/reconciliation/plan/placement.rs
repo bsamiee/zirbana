@@ -40,7 +40,7 @@ pub(crate) struct MachinePlace<Machines> {
 
 pub fn placed(document: &Document, environment: &Environment) -> Result<Placement, NEVec<Refusal>> {
     fn routes<'document>(document: &'document Document, environment: &'document Environment) -> (Vec<Routed>, impl Iterator<Item = Refusal>) {
-        let Document { schema: _, backend: _, network: _, forms: _, local: _, apps, environments } = document;
+        let Document { schema: _, backend: _, network: _, forms: _, local: _, apps, environments, timeout: _ } = document;
         let key = |stated: &Routed| Subject::from(Row::Route { zone: stated.zone.clone(), subdomain: stated.subdomain.clone(), path: None });
         let hosted = |of: &Environment| {
             let address = |route: Route| match answered(of, &route) {

@@ -101,6 +101,7 @@ Fields of `backend(name, {...})`:
 |  [04]   | `environments` | Environment values                       | None        | Environments beside `local`                                  |
 |  [05]   | `local`        | `{ docker, containers, daemons, pools }` | Empty       | What runs on this computer                                   |
 |  [06]   | `displayName`  | Text                                     | Zone's name | Name each recipient of its mail and passkey holder sees      |
+|  [07]   | `timeout`      | Duration                                 | Invoker's   | How long one run of a command from the definition can take   |
 
 Names:
 - Names a writer chooses open with a lowercase letter, then lowercase letters, digits, and inner hyphens, never doubled, 63 characters at most
@@ -784,6 +785,10 @@ Options:
 - `rollback` builds nothing, runs no task, reverses no structure, and pins that environment's apps at the target until a merge changes one
 - `restore --to` takes a time, `latest`, or a release, and restores one database through a side instance, keeping the old as `<name>_before_<time>`
 - `unlock` takes a lapsed lock with no apply after, printing each request left `Pending`, since a stopped run's lock lapses 15 s after its last renewal
+- `timeout` of `backend` bounds each act, counted from the command's start, `up` and `exec` until their parts are ready
+- Runs past their `timeout` stop waiting on each call and start no other, and the command exits 75 naming it, the next run reading what it cut
+- Unstated, a run ends at its invoker's deadline alone: a person's `INT`, an agent client's cancel, or CI's job limit, which sends `INT`, then `TERM`
+- `INT` or `TERM` ends a run the same way, naming the signal, and ends `up`'s hold with 0
 - Every command logs warnings to standard error, `-v` adds information, `-vv` debugging, `-q` silences it
 - `ZIRBANA_LOG` holds filter directives that replace that level
 - `connect mail` opens the web interface of captured mail: `local`'s, or one copy's messages in its environment's capture

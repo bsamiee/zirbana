@@ -52,6 +52,17 @@
       "x-zirbana": {
         "fill": "version"
       }
+    },
+    "timeout": {
+      "description": "How long one act of this definition can take, counted from the command's start: when it passes, the run stops waiting on each call and fails naming it.\n\nUnstated, a run ends at its invoker's deadline alone: the `INT` or `TERM` a person, an agent's client, or CI at its job's limit sends.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Duration"
+        },
+        {
+          "type": "null"
+        }
+      ]
     }
   },
   "additionalProperties": false,

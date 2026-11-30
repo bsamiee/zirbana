@@ -1,6 +1,6 @@
 # [COMMANDS]
 
-Commands of the engine, what `plan` prints, how `apply` limits its operations, the MCP server, how each command logs, and how each exits.
+Commands of the engine, what `plan` prints, how `apply` limits its operations, the MCP server, how each command logs, how long a run may take, and how each exits.
 
 ## [01]-[SET]
 
@@ -146,7 +146,31 @@ Peers:
 - `ZIRBANA_LOG` takes the product's `ZIRBANA_` prefix, so a consumer's `RUST_LOG` reaches no engine
 - Failed commands write `error:` and their chain of causes to standard error under every level
 
-## [06]-[EXIT]
+## [06]-[RUNS]
+
+Each act is one run, a command or one MCP tool call, and `timeout` of `backend` states how long a run can take, a duration counted from the command's start:
+- Runs catch `INT` and `TERM` from their start, the definition's own program included, which ends with its run
+- The definition's program runs before its document states the `timeout`, so a run whose program outlasts it ends as soon as its document is read
+- A run that starts the engine again under Docker's group carries its start into the new process, so one run holds one deadline
+- The `timeout` bounds the engine's own work and ends where a held or delegated session begins: `up`'s hold, `exec`'s command, `connect`'s shell or client, and `logs` following
+- A run's work is one future its deadline and the signals race, so when either ends it the run stops waiting on each call it holds, starts no other, and no call holds a timeout of its own
+- A system that accepted a request can still complete it, and the next run reads what it left before acting over it, each operation of the journal that a cut leaves `Pending` among them
+- Processes a run started end with it, and its runtime ends in the background, so a blocking call it held, a name lookup or a file lock, delays no exit
+- Runs ended by their `timeout`, an `INT`, or a `TERM` exit 75, naming the command and the `timeout` or the signal, and `up`'s hold ends at either with 0
+
+Unstated, a run takes its invoker's deadline and the engine states none, as a worker with no `timeout` has none:
+- A person's `INT`
+- An agent client's `notifications/cancelled`, which ends that tool call's run alone
+- CI's job limit, at which the runner sends `INT`, then `TERM`, to the step's process, which the workflow makes the engine itself
+
+Peers:
+- Terraform and Pulumi bound each operation of a provider's resource, a default the provider states, and hold no deadline over a run, stopping at a first `INT`
+- Pulumi's interrupted update leaves `pending_operations` in its checkpoint, which a later `refresh` reads
+- Kamal bounds a container's health and its drain alone, and Aspire's waits and deploy run on a cancellation token alone
+- A Kubernetes Job's `activeDeadlineSeconds` and a CI job's limit bound a whole run
+- Zirbana takes one deadline over a whole run from the Job and the CI job, the pending operations a cut leaves from Pulumi, and no default per operation, since such a default is a number no owner states
+
+## [07]-[EXIT]
 
 Commands that succeed exit 0, as do `--help` and `--version`. A failed command exits with the `sysexits` code of its cause:
 
@@ -166,3 +190,4 @@ Commands that succeed exit 0, as do `--help` and `--version`. A failed command e
 |  [12]   | 78     | `CONFIG`      | Definitions past one or failed, untunnelled Docker, missing secret or store config, unset `DOPPLER_TOKEN` |
 
 - `Unresolved` operations exit 75, since the next run plans its `Read` again and resolves it once its system answers
+- Runs that their `timeout`, an `INT`, or a `TERM` ends exit 75, since the next run reads what they cut

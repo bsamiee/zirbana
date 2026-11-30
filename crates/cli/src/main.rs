@@ -34,11 +34,12 @@ struct Arguments {
     log: Option<String>,
 }
 
-#[derive(Debug, clap::Subcommand)]
+#[derive(Debug, clap::Subcommand, strum::IntoStaticStr)]
 #[command(about = "Each command of the engine", long_about = None)]
+#[strum(serialize_all = "kebab-case")]
 enum Command {
     #[command(about = "Prints the document the definition in this directory produces", long_about = None)]
-    Emit(Home),
+    Emit(Host),
     #[command(about = "Prints what an apply of an environment would change, and changes nothing: of `local`, on this computer, and of another, \
         what runs on which machine and each image with its digest and the registry that signs it", long_about = None)]
     Plan {
@@ -124,13 +125,14 @@ fn main() -> process::ExitCode {
             None => EnvFilter::default().add_directive(level),
         };
         tracing_subscriber::fmt().with_env_filter(filter).with_writer(io::stderr).init();
+        let named = <&'static str>::from(&command);
         match command {
-            Command::Emit(Home { home }) => commands::emit::run(&home).map(Termination::report),
-            Command::Plan { environment, json, host } => commands::plan::run(&environment, json, &host).map(Termination::report),
-            Command::Apply { environment, parallel, host } => commands::apply::run(&environment, parallel, &host).map(Termination::report),
-            Command::Up(host) => commands::up::run(&host).map(Termination::report),
-            Command::Exec { app, command, host } => commands::exec::run(&app, &command, &host).map(Termination::report),
-            Command::Unlock { unit, host } => commands::unlock::run(&unit, &host).map(Termination::report),
+            Command::Emit(host) => commands::emit::run(named, &host).map(Termination::report),
+            Command::Plan { environment, json, host } => commands::plan::run(named, &environment, json, &host).map(Termination::report),
+            Command::Apply { environment, parallel, host } => commands::apply::run(named, &environment, parallel, &host).map(Termination::report),
+            Command::Up(host) => commands::up::run(named, &host).map(Termination::report),
+            Command::Exec { app, command, host } => commands::exec::run(named, &app, &command, &host).map(Termination::report),
+            Command::Unlock { unit, host } => commands::unlock::run(named, &unit, &host).map(Termination::report),
             Command::Session(Session::Serve(served)) => commands::session::serve(served).map(Termination::report),
             Command::Session(Session::Attach(Home { home })) => commands::session::attach(&home).map(Termination::report),
             Command::Tend(Swept { scoped: Scoped { scope }, home }) => commands::tend::run(scope, home.as_deref()).map(Termination::report),
