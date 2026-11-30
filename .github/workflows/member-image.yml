@@ -71,12 +71,10 @@ jobs:
               with:
                   persist-credentials: false
                   sparse-checkout: crates/catalog/src
-            - &store
-              run: |- # The containerd image store the engine's own solve builds into, which writes OCI manifests and attestations
-                  config=$(sudo cat /etc/docker/daemon.json 2>/dev/null || printf '{}')
-                  jq '.features["containerd-snapshotter"] = true' <<< "${config}" | sudo tee /etc/docker/daemon.json > /dev/null
-                  sudo systemctl restart docker
-                  docker info --format '{{json .DriverStatus}}' | jq --exit-status 'any(.[]; . == ["driver-type", "io.containerd.snapshotter.v1"])'
+            - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+              with:
+                  driver: docker-container
+                  driver-opts: image=moby/buildkit:v0.29.0@sha256:0039c1d47e8748b5afea56f4e85f14febaf34452bd99d9552d2daa82262b5cc5 # The BuildKit the runner's Docker 29.4.2 embeds, whose solve the live test compares
             - &ghcr
               uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
               with:
@@ -148,6 +146,7 @@ jobs:
         timeout-minutes: 30
         permissions:
             contents: read
+            packages: read # reads the index from GHCR
         outputs:
             changed: ${{ steps.bump.outputs.changed }}
         steps:
@@ -155,6 +154,8 @@ jobs:
               uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:
                   persist-credentials: false
+            - *ghcr
+            - *hub
             - &toolchain
               run: rustup toolchain install
             - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
@@ -196,13 +197,17 @@ jobs:
               with:
                   name: pins
             - run: git apply pins.patch && rm pins.patch
-            - *store
+            - run: |- # The containerd image store the engine's own solve builds into, which names an image by its manifest digest
+                  config=$(sudo cat /etc/docker/daemon.json 2>/dev/null || printf '{}')
+                  jq '.features["containerd-snapshotter"] = true' <<< "${config}" | sudo tee /etc/docker/daemon.json > /dev/null
+                  sudo systemctl restart docker
+                  docker info --format '{{json .DriverStatus}}' | jq --exit-status 'any(.[]; . == ["driver-type", "io.containerd.snapshotter.v1"])'
             - *toolchain
             - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
               with:
                   install_args: cargo-nextest hk
                   cache: false
-            - run: cargo nextest run -P live -E "binary_id(zirbana-live-tests::member_image_reaches_one_digest) & test(/^two_builds_from_nothing_reach_the_pins_digests_of_their_platform::case_[0-9]+_${ARCH}$/)"
+            - run: cargo nextest run -P live -p zirbana-live-tests --test member_image_reaches_one_digest -E "test(/^two_builds_from_nothing_reach_the_pins_digests_of_their_platform::case_[0-9]+_${ARCH}$/)"
               env:
                   ARCH: ${{ matrix.arch }}
 
