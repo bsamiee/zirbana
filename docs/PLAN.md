@@ -70,6 +70,14 @@ Faults [06] closes in the tests:
   - Drift compared by length, only the first stray file removed, a held file dropped when also loaded, a signalled job reloaded
   - Reordered unit lines, a missing final newline, a null at `command[2]`, coerced `env` numbers, `limits.cpus` of 0 or a fraction
   - Structure hash with bytes moved across the boundary between one file's contents and the next
+- Resolver behavior with no case, each broken by the change named:
+  - `local` backend `forms` naming R2 twice refused as `Unhonored { Backend, Forms, Twice }` (break: drop `doubled`)
+  - `local` with a bucket holds a `reverse-proxy` instance, and without one none (break: `fronted` false)
+  - Self-hosted bucket with no route places a proxy per machine, an R2 bucket none (break: drop `fronted ||`)
+  - Container `port` 8080 with `ready: { http: '/health' }` resolves port 8080, `':9100/metrics'` keeps 9100, a daemon's portless `{ http }` is `Unhonored Ready`
+  - Backend on R2 with machines and no hosted bucket wants no Cloudflare credential, only the root key
+  - Two apps' `bucket('images')` make one share owned by `images` with replicas summed, and `lock: true` gives `Bucket { lock: true }`
+- `tend --system`, which needs root, has no case
 
 Faults [07] closes in `live-tests`:
 - `Cargo.toml` holds `autotests = false` and nine `[[test]]` targets beside `live`, each restating helpers
@@ -91,6 +99,15 @@ Faults [07] closes in `live-tests`:
 - No case runs the daemons side on a Linux host without systemd
 - `store` tests never ran on a Linux host with IPv6 off, and no case holds that `updated` syncs its file, which LazyFS shows by a cleared cache
   - LazyFS writes every name change straight through and syncs no folder, so the folder syncs stand on the rename contract alone
+- Driver behavior with no live case, each broken by the change named:
+  - `limits.ini` rewritten and the pooler sent `SIGHUP` (break: drop the kill, and a changed `pool_size` stays unread)
+  - `dial-stdio` exiting 1 reaches its request as `Exited` (break: `ConnectionAborted` with no channel)
+  - Valkey's closed port fails as `Connect` and a wrong password as `Valkey AUTH` (break: every kind mapped to `AUTH`)
+  - On macOS a foreign `0.0.0.0` listener on the drawn port moves `served` on (break: drop the wildcard check)
+  - `LimitNOFILE` of `wat` refused (break: an unknown word mapped to `None`), and an http `.gitmodules` URL holding a NUL refused as `Nul`
+  - A manual unit that exited 0 reloads (break: unconditional `reset-failed`), and two failing remotes are both reported
+  - `up` prints no line for a part holding no port
+- Share plans end with `Step::Limits` until `limits.ini` is current, which the step counts of `queue_share_sends_once.rs` and `database_share_holds_its_grants.rs` do not hold
 
 Faults [09] closes in the rebuilt crates and their live cases:
 - Processes of a virtual uv app, whose closure holds `installed: false`, state no `entry` and are refused nowhere, since no engine path reads a closure yet
