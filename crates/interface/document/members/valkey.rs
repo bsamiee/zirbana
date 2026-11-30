@@ -13,7 +13,6 @@ use crate::{Generated, Name, Probe, Ready, Service, ServiceMode, Stop, Upload};
 pub(crate) const PIN: &str = "ghcr.io/valkey-io/valkey:9.2.1@sha256:169567d6288e5f08aa141847c0c3e0864a32e727682ca6f052a20567c7103ef8";
 pub(crate) const PORT: NonZero<u16> = NonZero::new(6379).unwrap();
 pub(crate) const VOLUME: &str = "/data";
-const SOCKET: &str = "/tmp/valkey.sock";
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -27,6 +26,7 @@ pub(crate) fn key_value(_: &Name, _: ServiceMode, secrets: &BTreeMap<Generated, 
 
 fn server(settings: &[(&str, &str)], secrets: &BTreeMap<Generated, SecretString>) -> NEVec<Service> {
     const ACL: &str = "/data/users.acl";
+    const SOCKET: &str = "/tmp/valkey.sock";
     let password = &secrets[&Generated::Password];
     let arguments = iter::chain(&[("aclfile", ACL), ("dir", VOLUME), ("unixsocket", SOCKET)], settings).flat_map(|&(setting, value)| [format!("--{setting}"), value.to_owned()]);
     let default = format!("user default on #{} ~* &* +@all\n", hex::encode(Hash::hash(password.expose_secret().as_bytes())));

@@ -71,6 +71,34 @@ pub async fn held(file: &Path) -> Result<Option<Record>, DockerError> {
 }
 
 pub async fn renewed(docker: &Docker, file: &Path, container: &ContainerSummary, now: Timestamp) -> Result<Option<Record>, NEVec<DockerError>> {
+    async fn accepted(docker: &Docker, id: &str, state: Option<ContainerSummaryStateEnum>) -> Result<Option<u64>, DockerError> {
+        if state != Some(ContainerSummaryStateEnum::RUNNING) {
+            return Ok(None);
+        }
+        if gone(docker.inspect_image(PIN).await)?.is_none() {
+            docker.create_image(Some(CreateImageOptions { from_image: Some(PIN.to_owned()), ..CreateImageOptions::default() }), None, None).try_for_each(async |_| Ok(())).await?;
+        }
+        let body = ContainerCreateBody {
+            image: Some(PIN.to_owned()),
+            cmd: Some(["cat", "/proc/net/snmp"].map(str::to_owned).to_vec()),
+            labels: Some(labels(&Project::Helper)),
+            host_config: Some(HostConfig { network_mode: Some(format!("container:{id}")), log_config: Some(log_config(Logs::default())), ..HostConfig::default() }),
+            ..ContainerCreateBody::default()
+        };
+        let ContainerCreateResponse { id: helper, warnings } = docker.create_container(None, body).await?;
+        warned(&helper, warnings);
+        let read = async {
+            let attached = AttachContainerOptions { stream: true, stdout: true, ..AttachContainerOptions::default() };
+            let AttachContainerResults { output, input: _ } = docker.attach_container(&helper, Some(attached)).await?;
+            docker.start_container(&helper, None).await?;
+            let printed = output.map_ok(|said| LogOutput::into_bytes(said).to_vec()).try_concat().await?;
+            let snmp = Snmp::from_buf_read(printed.as_slice()).map_err(|source| DockerError::Counted { container: id.to_owned(), source })?;
+            Ok::<_, DockerError>(snmp.tcp_passive_opens)
+        };
+        let counted = read.await;
+        let removed = discarded(docker, &helper).await;
+        Validated::from(counted).map2(Validated::from(removed), |count, ()| Some(count)).ok().map_err(|failures| failures.into_nonempty_iter().next().0)
+    }
     let id = identified(container)?;
     let (sampled, record) = future::join(accepted(docker, id, container.state), held(file)).await;
     let (accepted, record) = Validated::from(sampled).map2(Validated::from(record), |count, kept| (count, kept)).ok()?;
@@ -81,33 +109,4 @@ pub async fn renewed(docker: &Docker, file: &Path, container: &ContainerSummary,
     let wrote = task::spawn_blocking(move || staged(&path, 0o600, bytes.as_slice())).await;
     wrote.map_err(io::Error::from).flatten().map_err(DockerError::from)?;
     Ok(Some(next))
-}
-
-async fn accepted(docker: &Docker, id: &str, state: Option<ContainerSummaryStateEnum>) -> Result<Option<u64>, DockerError> {
-    if state != Some(ContainerSummaryStateEnum::RUNNING) {
-        return Ok(None);
-    }
-    if gone(docker.inspect_image(PIN).await)?.is_none() {
-        docker.create_image(Some(CreateImageOptions { from_image: Some(PIN.to_owned()), ..CreateImageOptions::default() }), None, None).try_for_each(async |_| Ok(())).await?;
-    }
-    let body = ContainerCreateBody {
-        image: Some(PIN.to_owned()),
-        cmd: Some(["cat", "/proc/net/snmp"].map(str::to_owned).to_vec()),
-        labels: Some(labels(&Project::Helper)),
-        host_config: Some(HostConfig { network_mode: Some(format!("container:{id}")), log_config: Some(log_config(Logs::default())), ..HostConfig::default() }),
-        ..ContainerCreateBody::default()
-    };
-    let ContainerCreateResponse { id: helper, warnings } = docker.create_container(None, body).await?;
-    warned(&helper, warnings);
-    let read = async {
-        let attached = AttachContainerOptions { stream: true, stdout: true, ..AttachContainerOptions::default() };
-        let AttachContainerResults { output, input: _ } = docker.attach_container(&helper, Some(attached)).await?;
-        docker.start_container(&helper, None).await?;
-        let printed = output.map_ok(|said| LogOutput::into_bytes(said).to_vec()).try_concat().await?;
-        let snmp = Snmp::from_buf_read(printed.as_slice()).map_err(|source| DockerError::Counted { container: id.to_owned(), source })?;
-        Ok::<_, DockerError>(snmp.tcp_passive_opens)
-    };
-    let counted = read.await;
-    let removed = discarded(docker, &helper).await;
-    Validated::from(counted).map2(Validated::from(removed), |count, ()| Some(count)).ok().map_err(|failures| failures.into_nonempty_iter().next().0)
 }
