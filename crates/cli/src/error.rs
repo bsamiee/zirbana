@@ -150,6 +150,8 @@ pub(crate) enum EngineError {
     Driver(NEVec<DriverError>),
     #[error("could not write a value as JSON")]
     Encode(#[from] serde_json::Error),
+    #[error("could not place the file app `{app}` reads its resources through")]
+    Placed { app: Name, source: zirbana_codegen::CodegenError },
     #[error("could not write the file app `{app}` reads its resources through")]
     Resources { app: Name, source: zirbana_codegen::CodegenError },
     #[error("could not place the module app `{app}` reads its resources through")]
@@ -347,7 +349,7 @@ impl From<EngineError> for ExitCode {
             | EngineError::Unfixed { category: _ }
             | EngineError::Formless { category: _, member: _ } => Self::Unavailable,
             EngineError::Io { operation: Operation::Count, source: _ } | EngineError::System { fact: _, source: _ } => Self::OsErr,
-            EngineError::Resources { app: _, source } => source.into(),
+            EngineError::Placed { app: _, source } | EngineError::Resources { app: _, source } => source.into(),
             EngineError::Encode(_) | EngineError::Undrawn { instance: _, secrets: _ } => Self::Software,
             EngineError::Log(_) | EngineError::Absent { environment: _, held: _ } | EngineError::Stranger { app: _, held: _ } | EngineError::Bucket { backend: _, fault: Unbucketed::Filed } =>
                 Self::Usage,

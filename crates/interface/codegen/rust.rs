@@ -103,12 +103,12 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
                 $("///")
                 $("/// [`Unset`] names every property `lookup` lacks or holds malformed.")
                 pub fn read(lookup: &dyn Fn(&str) -> Option<String>) -> Result<Self, Unset> {
-                    let mut read = PropertyType { lookup: &|name: &str| lookup(name).ok_or(env::VarError::NotPresent), faults: Vec::new() };
+                    let mut read = Read { lookup: &|name: &str| lookup(name).ok_or(env::VarError::NotPresent), faults: Vec::new() };
                     let found = Self::of(&mut read, [$(for property in names join (, ) => $property)]);
                     read.done(found)
                 }
 
-                fn of(read: &mut PropertyType<'_>, [$(for reading in &readings join (, ) => $(&reading.name))]: [&str; $count]) -> Option<Self> {
+                fn of(read: &mut Read<'_>, [$(for reading in &readings join (, ) => $(&reading.name))]: [&str; $count]) -> Option<Self> {
                     $(found(&readings, &fields))
                 }
             }
@@ -169,7 +169,7 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
         $(structure(&format!("/// What app `{name}` requested, one field per key of its `needs` and per setting."), "Resources", &entries))
 
         impl Resources {
-            fn of($(if readings.is_empty() { _read } else { read }): &mut PropertyType<'_>) -> Option<Self> {
+            fn of($(if readings.is_empty() { _read } else { read }): &mut Read<'_>) -> Option<Self> {
                 $(found(&readings, &entries))
             }
         }
@@ -180,7 +180,7 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
         $("///")
         $("/// [`Unset`] names every variable missing or malformed.")
         pub fn resources() -> Result<Resources, Unset> {
-            let mut read = PropertyType { lookup: &|name: &str| env::var(name), faults: Vec::new() };
+            let mut read = Read { lookup: &|name: &str| env::var(name), faults: Vec::new() };
             let found = Resources::of(&mut read);
             read.done(found)
         }
@@ -207,12 +207,12 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
         pub type Fixture<R> = (&'static str, fn(&dyn Fn(&str) -> Option<String>) -> Result<R, Unset>);
 
         $("/// A lookup of each value by its name, and each value it lacks or holds malformed, each read yielding its value or, with its fault kept, none.")
-        struct PropertyType<'lookup> {
+        struct Read<'lookup> {
             lookup: &'lookup dyn Fn(&str) -> Result<String, env::VarError>,
             faults: Vec<String>,
         }
 
-        impl PropertyType<'_> {
+        impl Read<'_> {
             fn text(&mut self, name: &str) -> Option<String> {
                 let fault = match (self.lookup)(name) {
                     Ok(text) => return Some(text),

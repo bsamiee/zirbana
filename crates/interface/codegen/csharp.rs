@@ -57,11 +57,11 @@ pub fn written(app: &App, namespace: &str) -> Result<String, fmt::Error> {
     fn helper(read: PropertyType) -> String {
         let refused = malformed("{name}", r#"\"{value}\""#, form(read).unwrap_or(r#"\"{word}\""#));
         match read {
-            PropertyType::Text => r#"string Text(string name) => PropertyType(name) ?? "";"#.to_owned(),
+            PropertyType::Text => r#"string Text(string name) => Read(name) ?? "";"#.to_owned(),
             PropertyType::Port => format!(
                 r#"int Port(string name)
         {{
-            string? value = PropertyType(name);
+            string? value = Read(name);
             if (value is [>= '1' and <= '9', ..] && int.TryParse(value, global::System.Globalization.NumberStyles.None, null, out int port) && port <= 65535) return port;
             if (value is not null) refused.Add($"{refused}");
             return 0;
@@ -70,7 +70,7 @@ pub fn written(app: &App, namespace: &str) -> Result<String, fmt::Error> {
             PropertyType::Word => format!(
                 r#"string Word(string name, string word)
         {{
-            string? value = PropertyType(name);
+            string? value = Read(name);
             if (value is not null && value != word) refused.Add($"{refused}");
             return word;
         }}"#
@@ -78,7 +78,7 @@ pub fn written(app: &App, namespace: &str) -> Result<String, fmt::Error> {
             PropertyType::Flag => format!(
                 r#"bool Flag(string name)
         {{
-            string? value = PropertyType(name);
+            string? value = Read(name);
             if (value is "true") return true;
             if (value is not null and not "false") refused.Add($"{refused}");
             return false;
@@ -173,7 +173,7 @@ pub fn written(app: &App, namespace: &str) -> Result<String, fmt::Error> {
     let helpers = reads(app, &given).into_iter().map(helper);
     let read = format!(
         r#"global::System.Collections.Generic.List<string> refused = [];
-        string? PropertyType(string name)
+        string? Read(string name)
         {{
             string? value = read(name);
             if (value is null) refused.Add($"{}");

@@ -38,7 +38,7 @@ pub(crate) fn kept(document: &Document, home: &Path) -> Result<Vec<PathBuf>, Eng
                 let reached = candidates.map(present).find_map(Result::transpose).transpose()?;
                 Ok(reached.filter(|(path, _)| seen.insert(path.clone())))
             }
-            let refused = |source| EngineError::Resources { app: app.clone(), source };
+            let refused = |source| EngineError::Placed { app: app.clone(), source };
             let within = path::absolute(folder)?;
             let names = fs_err::read_dir(&within)?.map(|entry| entry.map(|entry| entry.file_name())).collect::<io::Result<Vec<_>>>()?;
             let mut pending = Config::projects(&within, names).map(|at| fs_err::read_to_string(&at).map(|text| (at, text))).collect::<io::Result<Vec<_>>>()?;
@@ -58,7 +58,7 @@ pub(crate) fn kept(document: &Document, home: &Path) -> Result<Vec<PathBuf>, Eng
         }
         fn pyproject(folder: &Path, app: &Name) -> Result<Option<PathBuf>, EngineError> {
             let Some((_, text)) = present(folder.join(python::app_file::CONFIG))? else { return Ok(None) };
-            let packages = python::app_file::packages(folder, &text).map_err(|source| EngineError::Resources { app: app.clone(), source })?;
+            let packages = python::app_file::packages(folder, &text).map_err(|source| EngineError::Placed { app: app.clone(), source })?;
             let held = packages.markers().map(|marker| match fs_err::metadata(&marker) {
                 Ok(metadata) => Ok(metadata.is_file().then_some(marker)),
                 Err(absent) if matches!(absent.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
