@@ -404,7 +404,7 @@ What BRIEF section 06 misses or misstates in this area:
 - Unresolved: whether `transact-rs/sqlx` is the same project under a new owner or a fork; the GitHub API redirected `launchbadge/sqlx` there on 2026-11-29 and no announcement was read
 - Unresolved: Crunchy Data's ownership and PGO's future, which no page read this pass states
 - Unresolved: WarpStream's owner, which its architecture page does not state
-- Unresolved: pgBackRest's 19 support after 2.60.1; `postgres-19.md` read a `main` commit finalizing 19 on 2026-11-20, and no release since
+- Unresolved: pgBackRest's 19 support after 2.60.1; its `main` commit `228203e` of 2026-11-20 finalizes 19's catalog, and no release since
 - Unresolved: Liquibase 5's license, which the API gives as NOASSERTION
 - Unresolved: Tansu's rename to Nisshi; the repository redirect is read, and its page does not name the old name
 - Unresolved: every path marked `*`, which a deep-mining pass reads at the peer's newest tag
@@ -439,5 +439,5 @@ What BRIEF section 06 misses or misstates in this area:
 |  [22]   | https://buf.build/docs/bufstream/                                                              | 2026-11-29 | Redirect to "coreweave-acquires-bufstream"                                               |
 |  [23]   | https://turbopuffer.com/docs/architecture                                                      | 2026-11-29 | Object storage first, WAL there, NVMe and memory caches, BYOC for enterprise             |
 |  [24]   | https://www.tigrisdata.com/docs/overview/                                                      | 2026-11-29 | S3-compatible, bucket snapshots and forks, no egress fees                                |
-|  [25]   | `docs/research/postgres-19.md` section 07                                                      | 2026-11-24 | Each tool's standing on 19 and Pigsty's extension counts, which this file does not re-read |
+|  [25]   | Pigsty's `pgsty/pgext` `db/extension.csv` at `17e3f07e08`, each tool's notes at its newest tag | 2026-11-24 | Each tool's standing on 19 and Pigsty's extension counts, which this file does not re-read |
 |  [26]   | GitHub contents API listings of `cloudnative-pg/cloudnative-pg`, `pgbackrest/pgbackrest`, `pgsty/pigsty`, `pgplex/pgschema`, `stripe/pg-schema-diff`, `ariga/atlas`, `xataio/pgroll`, `sbdchd/squawk`, `sqldef/sqldef`, `seaweedfs/seaweedfs`, `deuxfleurs-org/garage`, `rustfs/rustfs`, `versity/versitygw`, `ClickHouse/ClickHouse`, `apache/iggy`, `nisshi-io/solace-nisshi`, `dimitri/pgcopydb`, `supabase/etl`, `riverqueue/river`, `pgautoupgrade/docker-pgautoupgrade` | 2026-11-29 | Every unstarred path in `[WORTH_MINING]` |
