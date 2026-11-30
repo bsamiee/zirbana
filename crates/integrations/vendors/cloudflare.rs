@@ -1,5 +1,3 @@
-use core::time::Duration;
-
 use reqwest::{Client, StatusCode};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::Deserialize;
@@ -45,7 +43,7 @@ pub async fn verify_token(token: &SecretString) -> Result<Token, VendorsError> {
         const API: &str = "https://api.cloudflare.com/client/v4";
         let request = client.get(format!("{API}{path}")).bearer_auth(token.expose_secret());
         let call = Call::Cloudflare { path };
-        let (status, body) = exchange(&call, SILENCE, request).await?;
+        let (status, body) = exchange(&call, request).await?;
         let refused = |reasons: Vec<String>| VendorsError::Answered { call: call.clone(), status, body: reasons.join("; ") };
         let answered = match (status, read::<Answer<T>>(&body)) {
             (StatusCode::OK, Ok(Answer { result: Some(result), errors: _ })) => Ok(result),
@@ -55,8 +53,7 @@ pub async fn verify_token(token: &SecretString) -> Result<Token, VendorsError> {
         };
         Ok((status, answered))
     }
-    const SILENCE: Duration = Duration::from_secs(30);
-    let client = client(SILENCE)?;
+    let client = client()?;
     let (_, accounts) = called::<Vec<Identified>>(&client, token, "/accounts".to_owned()).await?;
     let [account] = <[_; 1]>::try_from(accounts?).map_err(|accounts| VendorsError::Accounts { count: accounts.len() })?;
     let verified: Identified = match called(&client, token, "/user/tokens/verify".to_owned()).await? {

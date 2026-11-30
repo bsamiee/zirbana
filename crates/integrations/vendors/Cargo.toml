@@ -14,7 +14,6 @@ bench   = false # No benchmark exists, so no harness builds
 [dependencies]
 bytes.workspace = true
 derive_more = { workspace = true, features = ["display"] }
-jiff.workspace = true
 reqwest = { workspace = true, features = ["query", "rustls"] }
 secrecy = { workspace = true, features = ["serde"] }
 serde.workspace = true

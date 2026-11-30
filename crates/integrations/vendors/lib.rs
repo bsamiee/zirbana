@@ -1,8 +1,6 @@
 use core::fmt;
-use core::time::Duration;
 
 use bytes::Bytes;
-use jiff::fmt::friendly::SpanPrinter;
 use reqwest::redirect::Policy;
 use reqwest::{Client, RequestBuilder, StatusCode};
 use sysexits::ExitCode;
@@ -28,8 +26,6 @@ pub enum VendorsError {
     Token { call: Call, source: reqwest::Error },
     #[error("{call} got no whole answer")]
     Sent { call: Call, source: reqwest::Error },
-    #[error("{call} went silent for {}", SpanPrinter::new().unsigned_duration_to_string(.within))]
-    Stalled { call: Call, within: Duration },
     #[error("{call} answered {status}{}", fmt::from_fn(|line| if body.is_empty() { Ok(()) } else { write!(line, ": {body}") }))]
     Answered { call: Call, status: StatusCode, body: String },
     #[error("{call} answered JSON this engine cannot read")]
@@ -45,7 +41,7 @@ impl From<&VendorsError> for ExitCode {
             VendorsError::Token { call: _, source: _ } => Self::Config,
             VendorsError::Answered { call: _, status: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, body: _ } => Self::NoPerm,
             VendorsError::Answered { call: Call::Doppler { project: _, config: _ }, status: StatusCode::NOT_FOUND, body: _ } | VendorsError::Accounts { count: _ } => Self::DataErr,
-            VendorsError::Sent { call: _, source: _ } | VendorsError::Stalled { call: _, within: _ } | VendorsError::Answered { call: _, status: _, body: _ } => Self::Unavailable,
+            VendorsError::Sent { call: _, source: _ } | VendorsError::Answered { call: _, status: _, body: _ } => Self::Unavailable,
             VendorsError::Undecoded { call: _, source: _ } => Self::Protocol,
         }
     }
@@ -53,12 +49,10 @@ impl From<&VendorsError> for ExitCode {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn client(silence: Duration) -> Result<Client, VendorsError> {
-    Client::builder().https_only(true).redirect(Policy::none()).connect_timeout(silence).read_timeout(silence).build().map_err(VendorsError::Client)
-}
+fn client() -> Result<Client, VendorsError> { Client::builder().https_only(true).redirect(Policy::none()).build().map_err(VendorsError::Client) }
 
-async fn exchange(call: &Call, within: Duration, request: RequestBuilder) -> Result<(StatusCode, Bytes), VendorsError> {
-    let failed = |source: reqwest::Error| if source.is_timeout() { VendorsError::Stalled { call: call.clone(), within } } else { VendorsError::Sent { call: call.clone(), source } };
+async fn exchange(call: &Call, request: RequestBuilder) -> Result<(StatusCode, Bytes), VendorsError> {
+    let failed = |source| VendorsError::Sent { call: call.clone(), source };
     let (client, request) = request.build_split();
     let request = request.map_err(|source| VendorsError::Token { call: call.clone(), source })?;
     let answer = client.execute(request).await.map_err(failed)?;

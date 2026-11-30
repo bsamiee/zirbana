@@ -7062,7 +7062,6 @@ version = "0.0.0"
 dependencies = [
  "bytes",
  "derive_more",
- "jiff 1.0.3",
  "reqwest",
  "secrecy",
  "serde",

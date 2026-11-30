@@ -1,4 +1,3 @@
-use core::time::Duration;
 use std::collections::BTreeMap;
 
 use reqwest::StatusCode;
@@ -26,10 +25,9 @@ pub async fn download_secrets(project: &Name, config: &Name, token: &SecretStrin
         messages: Vec<String>,
     }
     const DOWNLOAD: &str = "https://api.doppler.com/v3/configs/config/secrets/download";
-    const SILENCE: Duration = Duration::from_secs(10);
     let call = Call::Doppler { project: project.clone(), config: config.clone() };
-    let request = client(SILENCE)?.get(DOWNLOAD).query(&[("project", project.as_ref()), ("config", config.as_ref())]).bearer_auth(token.expose_secret());
-    let (status, body) = exchange(&call, SILENCE, request).await?;
+    let request = client()?.get(DOWNLOAD).query(&[("project", project.as_ref()), ("config", config.as_ref())]).bearer_auth(token.expose_secret());
+    let (status, body) = exchange(&call, request).await?;
     if status == StatusCode::OK {
         return read(&body).map_err(|source| VendorsError::Undecoded { call, source });
     }
