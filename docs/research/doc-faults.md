@@ -91,7 +91,12 @@ Each shared term is defined in one file and used by the others:
 - `SHAPE.md:622`: `--parallel` bounds every change by this computer's processors -> it bounds each Docker endpoint
   - Guests take one operation at a time, and a vendor account its stated rate
 - `SHAPE.md:727`: sign-in clients add `CLIENT_ID`, `CLIENT_SECRET`, `CALLBACK`, where `DESIGN.md:197, 835` adds `SCOPES` -> one list
-- `SHAPE.md:496` against `DESIGN.md:3538, 3560-3567`: SHAPE stands unless DS5's Kubernetes 1.37 read shows the cluster holds the values
+- `SHAPE.md:496`: `restart: 'never'` or `'on-failure'` and a `stop.signal` refused under `'cluster'` -> both held, as `cluster.md` states
+  - Kubernetes 1.37.3 holds a Pod's `restartPolicy`, and `ContainerStopSignals` on at the API server and kubelet, which K3s's containerd honors
+  - Counts of `attempts` stay refused under `'cluster'`, since no Kubernetes field counts restarts
+- `SHAPE.md:503`: `ephemeral` and `expiring` refused under a cluster -> held by Pods with no controller and `tend`'s sweep, as `cluster.md` states
+- SHAPE's environment table lacks `residency`, the jurisdiction `regions.md` binds every store to -> add it
+- SHAPE's `forms` lack `bunny.cdn()` and `fastly.cdn()`, the CDN forms `network.md` and `vendors.md` state -> add them
 - SHAPE's C# definition sketch lacks the `#!` first line that `declaring.md` requires, as CA2266 warns without it
 - SHAPE's root key -> objects sealed by `age` to operator and CI keys, with no root key, as `state.md` states
 - SHAPE's `backup` defaulting to none with a warning -> the default `state.md` and `data-movement.md` state
@@ -99,55 +104,7 @@ Each shared term is defined in one file and used by the others:
 - SHAPE's credential variable names -> the one variable each vendor's own client reads, as `secrets.md` states
 - SHAPE's `unlock` command -> `commands.md`'s form, as the lease takeover of `state.md` makes most manual unlocks needless
 
-### [02.3]-[DS2]
-
-- `DESIGN.md:1069-1088`: 17 categories, missing flags, vector, authorization, sandboxes, gateways, audit, search, rotation, egress
-  - Also time series, API gateway, change capture, MQTT ingress -> a row per BRIEF [07] category, or the request that covers it
-- `DESIGN.md:1092`: "Search is no category" -> search is a category, PostgreSQL with `pg_textsearch` its default
-- `DESIGN.md:1125-1129`: `interface` names `types` traits drivers implement -> owners of the settled tree
-  - Backup, restore, and upgrade are typed operations of the form's contract in `plan`, carried out by the system crate
-- `DESIGN.md:1162, 1168`: form data and credentials "of `providers`" -> the vendor module of `integrations/vendors`, no "provider"
-- `DESIGN.md:1172-1182, 1622-1623`: five hosted forms, every other category refused -> hosted forms as capability matrix rows
-  - Refusals hold only where no matrix vendor serves the category's contract, and it names that fact
-- `DESIGN.md:1211-1212`: `spelled(owner, category)` of `resolver` -> the spelling function's owner in the settled tree
-- `DESIGN.md:1229`: the share procedure as a `match` of `drivers::share` -> a share is a resource kind of the graph
-  - Its procedure sits with its member in `reconciliation/shares`
-- `DESIGN.md:1237, 1762-1772`: S3 calls through `hyper` presigned by `rusty-s3`, `aws-sigv4` refused -> `aws-sdk-s3`
-  - SeaweedFS IAM goes through SDK request customization, and the `rusty-s3`, `hyper`, and `md-5` reasoning leaves
-- `DESIGN.md:1277, 1307, 1506-1507, 1584, 1659, 1671`: roles of planner and drivers -> `plan` decides, the system crate acts
-- `DESIGN.md:1530-1533`: keeps the patched pgschema build until a release maps PostgreSQL 19, which stands
-- `DESIGN.md:1773, 1781-1783`: R2 options named by Terraform resource types -> the Cloudflare API operations of its generated client
-
-### [02.4]-[DS5]
-
-- `DESIGN.md:726-735`: ten vendor-module rows -> the capability matrix's vendor modules, each with its builders
-- `DESIGN.md:741-742`: known names "data of its file in `providers`" -> data of the vendor's module, refreshed by `cargo xtask bump`
-- `DESIGN.md:746-747`: `server` maps to `digitalocean_droplet` -> the Droplet create request of DigitalOcean's generated client
-- `DESIGN.md:755`: first-boot fields "under `ignore_changes`" -> `user_data` is creation-only lifecycle data of the Droplet kind
-- `DESIGN.md:761-762`: Hostinger's provider facts -> its API facts (no delete, prepaid create) as the reason it is an owned machine
-- `DESIGN.md:763`: `ZoneId` "in `types`" -> `ZoneId` in `document`
-- `DESIGN.md:764-765`: accounts "through `cloudflare_accounts`" -> the Cloudflare client's account list
-- `DESIGN.md:774-785`: vendor trials on `tofu validate` and `tofu plan` -> one kind end to end per lifecycle source
-  - Create, `NoOp`, drift, replace, import, delete, interrupted create, matrix-filtered generation, `cargo deny`, both musl links
-- `DESIGN.md:2696`: "the resolver refuses" -> the refusal named by the rule's owner
-- `DESIGN.md:2698-2706`: under `'cluster'` the engine writes placement for the scheduler -> one requirements model
-  - Kubernetes places, stateful bindings keep their node selector, and the engine records the node as observed
-- `DESIGN.md:2760`: "no Tailscale resource creates a tailnet" -> Tailscale's API creates no tailnet
-- `DESIGN.md:2789`: "`tailscale_acl` does not enter" -> delete; `:2784-2788` state the policy write
-- `DESIGN.md:2855`: `responseCache` "outside the first build" -> in scope, its form per member
-- `DESIGN.md:2920`: `hooks` "which Stripe alone reads" -> hosts only vendors read are derived, `hooks` for the relay
-- `DESIGN.md:2959-2965`: self-hosted edge and `cloudflare.tunnel()` alone -> a row per hosted edge form the matrix names
-- `DESIGN.md:3024`: rented machines "through their vendor's provider" -> vendor resource kinds of the graph over the vendor's client
-- `DESIGN.md:3031`: jurisdiction mapping "in `providers`" -> the mapping its vendor module holds
-- `DESIGN.md:3042`: firewall "a resource of its vendor's provider" -> a firewall kind of the vendor module in the machine's chain
-- `DESIGN.md:3046-3048`: `ForceNew` and `ignore_changes` as sources -> create-only inputs, DigitalOcean's own API behavior as the fact
-- `DESIGN.md:3135, 3142`: "the cluster driver's record", one field manager -> the `kubernetes` crate's record
-  - Server-side apply runs under Zirbana's stable field manager without forced ownership, with dry-run and preconditions
-- `DESIGN.md:3538` against `SHAPE.md:496`: `attempts` under a cluster -> SHAPE's refusal joins 18.3, and 18.2 row [12] leaves
-- `DESIGN.md:3560-3567` against `SHAPE.md:496`: `restart` and `stop.signal` under `'cluster'` -> one form read from Kubernetes 1.37
-- `ready-probes.md` 04.8: the kubelet probe mapping (`httpGet` 200 to 399, startup timing, `ContainersReady`) -> `cluster.md`
-
-### [02.5]-[DS6]
+### [02.3]-[DS6]
 
 - `DESIGN.md:3180, 3266, 3413`: "Docker driver" and "the planner" -> the `docker` crate judges its own reads, `plan` holds the diff
 - `DESIGN.md:3217` against the old PLAN: `systemctl cat docker.socket` exits 1 with no unit -> a trial on a host booted without systemd
@@ -177,7 +134,7 @@ Each shared term is defined in one file and used by the others:
 - `DESIGN.md:4221`: identity takes no fixture, and `kv`, `clickhouse`, `mail`, `flags` have none -> every request takes a fixture
 - `DESIGN.md:4280`: names "from the planner's names" -> from the names the plan gives a part's objects, their `Address`
 
-### [02.6]-[B4]
+### [02.4]-[B4]
 
 - `README.md:3`: "a whole backend" -> BRIEF's opening sentence: backend and infrastructure, one tool in place of those a company combines
 - `README.md:3`: "background processes" -> daemons
