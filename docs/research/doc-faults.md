@@ -29,15 +29,7 @@ B4 checks that each shared term is defined in one file of `docs/design/` and use
 
 ## [02]-[FAULTS]
 
-### [02.1]-[A6]
-
-- `BRIEF.md:120`: "a cluster driver added late changes no shape" -> machines or a cluster belong to the model and the first release
-- `BRIEF.md:132`: Dagger row takes "One schema as the generator's only input" -> one description as every generator's only input
-- `BRIEF.md:144`: Compose row takes "Observed state, reconcile, and executor as stages" -> observed state reconciled into operations, each with a cause
-- BRIEF's category table: signed playback, SMS, connection drain, metered usage, over-the-air updates, and Regions stand uncommitted
-  - Fix: committed with the other A6 entries under the owner's approval
-
-### [02.2]-[DS8]
+### [02.1]-[DS8]
 
 - `delivery.md:34`: `cargo xtask bump` reads each action's commit through GitHub's client, where `xtask` names no generated client -> action pins through `vendors`' `bump` binary
 - `valkey.md:17-18`: kept requests share one server and refuse each other's writes once one fills its memory -> a Valkey server per `kv()` request
@@ -53,7 +45,7 @@ B4 checks that each shared term is defined in one file of `docs/design/` and use
 - `keep-and-lifetimes.md`: `'on-failure'` and `attempts` refused on a container under `'machine'` -> held, as BRIEF [10] closes gaps
 - `webhooks` gives 2 values the one name `URL`, the send link and the relay management API -> one name each
 
-### [02.3]-[B4]
+### [02.2]-[B4]
 
 - `README.md:3`: "a whole backend" -> BRIEF's opening sentence: backend and infrastructure, one tool in place of those a company combines
 - `README.md:3`: "background processes" -> daemons
