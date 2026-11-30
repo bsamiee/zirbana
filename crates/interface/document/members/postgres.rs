@@ -208,6 +208,7 @@ listen_addr = *
 auth_type = scram-sha-256
 auth_file = {USERLIST}
 auth_user = postgres
+auth_dbname = postgres
 pool_mode = transaction
 ignore_startup_parameters = extra_float_digits
 %include {LIMITS}

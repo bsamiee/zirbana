@@ -123,7 +123,7 @@ async fn connected(port: NonZero<u16>, password: &SecretString) -> Result<Multip
     };
     reached.map_err(|source| match source.kind() {
         ErrorKind::AuthenticationFailed => failed(ADMIN, "AUTH")(source),
-        _ => SharesError::Connect { call: Call::Probe { port }, source },
+        _ => SharesError::Valkey { call: Call::Probe { port }, source },
     })
 }
 

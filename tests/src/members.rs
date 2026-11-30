@@ -127,12 +127,13 @@ fn pgbouncer_runs_as_postgres_at_its_hard_file_limit_routing_each_database_to_it
     const INI: &str = "/etc/pgbouncer/pgbouncer.ini";
     const LIMITS: &str = "/etc/pgbouncer/limits.ini";
     const POSTGRES: (u32, u32) = (999, 999);
-    const ROWS: [&str; 7] = [
+    const ROWS: [&str; 8] = [
         "* = host=main port=5432",
         "listen_addr = *",
         "auth_type = scram-sha-256",
         "auth_file = /etc/pgbouncer/userlist.txt",
         "auth_user = postgres",
+        "auth_dbname = postgres",
         "pool_mode = transaction",
         "ignore_startup_parameters = extra_float_digits",
     ];

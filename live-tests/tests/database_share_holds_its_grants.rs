@@ -2,7 +2,7 @@
 
 use core::error::Error;
 use core::num::NonZero;
-use core::{assert_matches, slice};
+use core::{assert_matches, iter, slice};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -24,7 +24,7 @@ use zirbana_document::postgres::{EngineRole, Extension, engine_role};
 use zirbana_document::{Category, Generated, Member, Name, Owner, Refusal, ServiceMode, form};
 use zirbana_image::{Image, ImageError, acquire, select_acquisitions};
 use zirbana_plan::Front;
-use zirbana_shares::postgres::{Bound, Databases, Step, read};
+use zirbana_shares::postgres::{Databases, Step, read};
 use zirbana_shares::traefik::fronted;
 use zirbana_shares::{Call, Procedure, SharesError, Steps, Wanted};
 use zirbana_state::{CredentialKind, CredentialRequest, Record, StateError, assign_ports, draw_credentials, draw_secrets, update};
@@ -153,11 +153,6 @@ async fn measured(admin: &mut PgConnection) -> Result<(i32, u64), sqlx::Error> {
     Ok((rest, free.cast_unsigned()))
 }
 
-fn temp_limit(free: u64, connections: i32) -> i32 {
-    let fits = |per: i32| u64::from(per.unsigned_abs()) * 1024 * u64::from(connections.unsigned_abs()) * 2 < free;
-    (0..=30).rev().map(|power| 1_i32 << power).find(|per| fits(*per)).unwrap_or_default()
-}
-
 fn code<T>(outcome: Result<T, sqlx::Error>) -> Result<Option<String>, sqlx::Error> {
     match outcome {
         Ok(_) => Ok(None),
@@ -235,10 +230,10 @@ async fn database_shares_hold_their_grants_and_a_second_plan_takes_nothing() -> 
         let key = |role: &str| keys.get(role).map(|text| text.expose_secret().to_owned()).ok_or_else(|| io::Error::other(format!("no password of {role}")));
         let mut admin = login(address.server, "postgres", address.password.expose_secret(), "postgres").await?;
         let (rest, free) = measured(&mut admin).await?;
-        let each = (rest - 1) * 3 / 6;
+        let each = (rest - 6) / 2 + 1;
         let first = plan(&case, &instance, held, &[&portfolio, &shop]).await?;
         apply_shares(&case.docker, &case.project, &instance, held, &Steps::Databases(first.clone())).await?;
-        let limits = "SELECT rolname::text, rolconnlimit FROM pg_roles WHERE rolname IN ('portfolio_db', 'shop_db') ORDER BY rolname";
+        let limits = "SELECT rolname::text, rolconnlimit FROM pg_roles WHERE rolname LIKE '%\\_db%' ORDER BY rolname";
         let limits = sqlx::query_as::<_, (String, i32)>(limits).fetch_all(&mut admin).await?;
         let salted = "SELECT rolname::text, rolpassword FROM pg_authid WHERE rolname LIKE '%\\_db%' ORDER BY rolname";
         let before = sqlx::query_as::<_, (String, Option<String>)>(salted).fetch_all(&mut admin).await?;
@@ -257,20 +252,26 @@ async fn database_shares_hold_their_grants_and_a_second_plan_takes_nothing() -> 
         let creates = code(sqlx::raw_sql("CREATE TABLE mine (x int)").execute(&mut runtime).await)?;
         runtime.close().await?;
         let foreign = code(login(address.server, "shop_db", &key("shop_db")?, "portfolio_db").await)?;
-        let (mut watch, mut sessions) = (login(address.server, "postgres", address.password.expose_secret(), "postgres").await?, Vec::new());
-        let limit = usize::try_from(each).map_err(io::Error::other)?;
-        let refusal = loop {
-            match login(address.server, "shop_db", &key("shop_db")?, "shop_db").await {
-                Ok(session) if sessions.len() < limit => sessions.push(session),
-                outcome => break code(outcome.map(drop))?,
-            }
-        };
+        let mut watch = login(address.server, "postgres", address.password.expose_secret(), "postgres").await?;
+        let (mut pooled, mut servers) = (Vec::new(), BTreeSet::new());
+        for _ in 0..each - 1 - i32::try_from(shop.replicas).map_err(io::Error::other)? {
+            let mut client = login(address.pooler, "shop_db", &key("shop_db")?, "shop_db").await?;
+            sqlx::raw_sql("BEGIN").execute(&mut client).await?;
+            servers.insert(sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()").fetch_one(&mut client).await?);
+            pooled.push(client);
+        }
+        let mut direct = Vec::new();
+        for _ in 0..shop.replicas {
+            direct.push(login(address.server, "shop_db", &key("shop_db")?, "shop_db").await?);
+        }
+        let past = code(login(address.server, "shop_db", &key("shop_db")?, "shop_db").await)?;
+        let migrating = login(address.server, "portfolio_db_owner", &key("portfolio_db_owner")?, "portfolio_db").await?;
         let counted = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pg_stat_activity WHERE usename = 'shop_db'").fetch_one(&mut watch).await?;
-        for session in sessions {
+        for session in iter::chain(pooled, direct).chain([migrating]) {
             session.close().await?;
         }
         watch.close().await?;
-        let limited = (refusal, counted);
+        let limited = (servers.len(), past, counted);
         let mut own = login(address.pooler, "shop_db", &key("shop_db")?, "shop_db").await?;
         let owns = code(sqlx::raw_sql("CREATE TABLE mine (x int)").execute(&mut own).await)?;
         own.close().await?;
@@ -292,36 +293,54 @@ async fn database_shares_hold_their_grants_and_a_second_plan_takes_nothing() -> 
     let (first, second, (before, after), made, read_back, (foreign, owns), (retire, retired, kept, back, returned), ((rest, each, free), limits, timed, held)) = outcome?;
     swept?;
     let (first, second, retire, back) = (first.steps, second.steps, retire.steps, back.steps);
-    let (temp, alone) = (temp_limit(free, each * 2), temp_limit(free, rest));
-    let bounded = |database: &str, connections: i32, per: i32| Step::Bound { database: database.to_owned(), bound: Bound { connections, temp: per } };
+    let temp_limit = |connections: i32| {
+        let fits = |per: i32| u64::from(per.unsigned_abs()) * 1024 * u64::from(connections.unsigned_abs()) * 2 < free;
+        (0..=30).rev().map(|power| 1_i32 << power).find(|per| fits(*per)).unwrap_or_default()
+    };
+    let (temp, alone) = (temp_limit(each * 2), temp_limit(rest - 2));
+    let bounded = |database: &str, per: i32| Step::Bound { database: database.to_owned(), temp: per };
+    let limit = |role: &str, connections: i32| Step::Limit { role: role.to_owned(), connections };
     let created_role = |role: &str| Step::CreateRole { role: role.to_owned() };
     let applied =
         Step::Apply { database: "portfolio_db".to_owned(), files: FOLDER.iter().map(|(name, text)| (PathBuf::from(name), text.as_bytes().to_vec())).collect(), hash: FOLDER_SHA256.to_owned() };
     let want = vec![
         created_role("portfolio_db"),
+        limit("portfolio_db", each),
         created_role("portfolio_db_owner"),
+        limit("portfolio_db_owner", 2),
         created_role("shop_db"),
+        limit("shop_db", each),
         Step::CreateDatabase { name: "portfolio_db".to_owned(), owner: "portfolio_db_owner".to_owned() },
         Step::Grant { database: "portfolio_db".to_owned(), structured: true },
-        bounded("portfolio_db", each, temp),
+        bounded("portfolio_db", temp),
         Step::CreateExtension { database: "portfolio_db".to_owned(), name: Extension::Vector },
         applied,
         Step::CreateDatabase { name: "shop_db".to_owned(), owner: "shop_db".to_owned() },
         Step::Grant { database: "shop_db".to_owned(), structured: false },
-        bounded("shop_db", each, temp),
+        bounded("shop_db", temp),
     ];
     assert_eq!(first, want, "two fresh shares, the structured one owned by its migrator, its folder's files alone");
     assert_eq!((second, before.len(), before == after), (Vec::new(), 3, true), "a second plan takes nothing, and no role takes a new salt");
     assert_eq!(made, ("portfolio_db_owner".to_owned(), Some(FOLDER_SHA256.to_owned())), "the migrator owns it, its comment the folder's hash");
     assert_eq!(read_back, ("kept".to_owned(), 1, 42, Some("42501".to_owned())), "data and functions reach the runtime role, and structure does not");
     assert_eq!((foreign, owns), (Some("42501".to_owned()), None), "`PUBLIC` holds no `CONNECT`, and an unstructured share owns its schema");
+    let pooled = usize::try_from(each - 3)?;
     assert_eq!(
         (limits, timed, held),
-        (vec![("portfolio_db".to_owned(), each), ("shop_db".to_owned(), each)], ("1min".to_owned(), temp.to_string()), (Some("53300".to_owned()), i64::from(each))),
-        "each runtime role's limit, its weight's share of {rest} connections less the migrator's, refusing the session past it, and its session's timeout and temporary limit in its database"
+        (
+            vec![("portfolio_db".to_owned(), each), ("portfolio_db_owner".to_owned(), 2), ("shop_db".to_owned(), each)],
+            ("1min".to_owned(), temp.to_string()),
+            (pooled, Some("53300".to_owned()), i64::from(each))
+        ),
+        "{rest} connections less `postgres`'s auth pool and procedure session, the migrator's probe and apply, and each runtime role's probe, halved by equal weights, \
+         each limit one past its share; `shop_db`'s full pool of {pooled} servers beside its probe's server and its 2 direct sessions, one per replica, \
+         all admitted with the migrator's, the session past them refused, and its session's timeout and temporary limit in its database"
     );
-    let retired_steps = vec![Step::Retire { role: "portfolio_db".to_owned() }, Step::Retire { role: "portfolio_db_owner".to_owned() }, bounded("shop_db", rest, alone)];
-    let enabled = vec![Step::EnableLogin { role: "portfolio_db".to_owned() }, Step::EnableLogin { role: "portfolio_db_owner".to_owned() }, bounded("shop_db", each, temp)];
+    let moved = (alone != temp).then_some(());
+    let retired_steps = [Step::Retire { role: "portfolio_db".to_owned() }, Step::Retire { role: "portfolio_db_owner".to_owned() }, limit("shop_db", rest - 2)];
+    let retired_steps = retired_steps.into_iter().chain(moved.map(|()| bounded("shop_db", alone))).collect::<Vec<_>>();
+    let enabled = [Step::EnableLogin { role: "portfolio_db".to_owned() }, Step::EnableLogin { role: "portfolio_db_owner".to_owned() }, limit("shop_db", each)];
+    let enabled = enabled.into_iter().chain(moved.map(|()| bounded("shop_db", temp))).collect::<Vec<_>>();
     assert_eq!(
         (retire, retired, kept, back, returned),
         (retired_steps, Some("08P01".to_owned()), 1, enabled, None),
@@ -384,11 +403,22 @@ async fn a_failed_folder_leaves_its_database_fresh_and_no_variable_of_the_caller
     swept?;
     let made = |role: &str| Step::CreateRole { role: role.to_owned() };
     let (spelled, migrator) = ("blog_db".to_owned(), "blog_db_owner".to_owned());
-    let fresh = vec![made("blog_db"), made("blog_db_owner"), Step::CreateDatabase { name: spelled.clone(), owner: migrator }, Step::Grant { database: spelled, structured: true }];
-    assert_eq!(broken.steps.get(..4), Some(fresh.as_slice()), "a fresh structured share");
-    assert_matches!(broken.steps.get(4), Some(Step::Bound { database, bound: Bound { connections, temp: _ } }) if database == "blog_db" && *connections == rest - 1, "its runtime role's bound, {rest} connections less the migrator's");
-    assert_matches!(&failed, Err(failures) if matches!(failures.split_first(), (DriverError::Shares(SharesError::Postgres { call: Call::Postgres { role, database }, source: _ }), []) if role == "blog_db_owner" && database == "blog_db"), "the folder's transaction failed as its migrator");
-    assert_matches!(mend.steps.as_slice(), [Step::Apply { database, files, hash: _ }] if database == "blog_db" && files.len() == 1, "a failed folder's database takes its folder as fresh");
+    let fresh = vec![
+        made("blog_db"),
+        Step::Limit { role: spelled.clone(), connections: rest - 4 },
+        made("blog_db_owner"),
+        Step::Limit { role: migrator.clone(), connections: 2 },
+        Step::CreateDatabase { name: spelled.clone(), owner: migrator },
+        Step::Grant { database: spelled, structured: true },
+    ];
+    assert_eq!(broken.steps.get(..6), Some(fresh.as_slice()), "a fresh structured share, its runtime role holding {rest} connections less `postgres`'s 2 and the migrator's 2");
+    let failures = failed.as_ref().err().map(NEVec::split_first);
+    assert_matches!(
+        failures,
+        Some((DriverError::Shares(SharesError::Postgres { call: Call::Postgres { role, database }, source: _ }), [])) if role == "blog_db_owner" && database == "blog_db",
+        "the folder's transaction failed as its migrator"
+    );
+    assert_matches!(&mend.steps, [Step::Apply { database, files, hash: _ }] if database == "blog_db" && files.len() == 1, "a failed folder's database takes its folder as fresh");
     assert_eq!((rows, runs), (None, vec![true, true]), "the mended folder's table reaches its runtime role, and the caller's `PG` variables leave the part reached");
     Ok(())
 }

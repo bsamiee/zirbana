@@ -42,7 +42,7 @@ pub async fn plan_shares(
         Procedure::Postgres => {
             let limits = read(docker, &container(project, instance, Some(POOLER))?, LIMITS).await.map_err(DriverError::from)?;
             let server = zirbana_shares::postgres::observed(&input, wanted, bound).await.map_err(raised)?;
-            let planned = zirbana_shares::postgres::planned(wanted, &server, limits.as_deref()).map_err(|refusals| DriverError::from(SharesError::Refused(refusals)))?;
+            let planned = zirbana_shares::postgres::planned(wanted, &server, limits.as_deref(), bound).map_err(|refusals| DriverError::from(SharesError::Refused(refusals)))?;
             Ok(Steps::Databases(planned))
         }
         Procedure::Valkey => zirbana_shares::valkey::planned(&input, wanted, bound).await.map(Steps::Users).map_err(raised),

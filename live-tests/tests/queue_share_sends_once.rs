@@ -260,10 +260,11 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
                 | Step::ResetPassword { role: _ }
                 | Step::EnableLogin { role: _ }
                 | Step::Retire { role: _ }
+                | Step::Limit { role: _, connections: _ }
                 | Step::CreateDatabase { name: _, owner: _ }
                 | Step::Own { database: _, owner: _ }
                 | Step::Grant { database: _, structured: _ }
-                | Step::Bound { database: _, bound: _ }
+                | Step::Bound { database: _, temp: _ }
                 | Step::CreateExtension { database: _, name: _ }
                 | Step::Apply { database: _, files: _, hash: _ } => false,
             })

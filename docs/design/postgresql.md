@@ -244,20 +244,21 @@ Bounds:
 - `superuser_reserved_connections` and `reserved_connections` stay an administrator's headroom, and no planned session counts on them
 - WAL senders and the slot sync worker take no connection of that count, since `max_wal_senders` and `max_worker_processes` bound them
 - Every role's limit is its pooled sessions and its direct ones, so a full pool leaves each direct session its role's work opens admitted
-- `postgres`, each migrator, and each mover take their sessions off the capacity first, and runtime roles share the rest
+- `postgres`, each migrator and mover, and each runtime role's probe take their sessions off the capacity first, and runtime roles share the rest
 - `postgres` takes its auth pool's one server session and one direct session per share procedure running at once, the apply's bound
-- Migrators and movers each take one pooled session, the server session PgBouncer keeps up to `server_idle_timeout` after a share procedure's login probe
+- Every role the share procedure probes takes one pooled session, the server session PgBouncer keeps up to `server_idle_timeout` after the probe's login
+- PgBouncer keeps an `auth_query` role's credentials per database and evicts no idle server of one database for another's pool
 - Migrator takes one direct session beside it, the apply's
 - Mover's role takes 2 direct sessions per mover replica and one more, since the mover replaces each receiver's connection to each source
-- Each runtime role takes `CONNECTION LIMIT` of its share of the rest, in proportion to the replicas of processes reaching its request
+- Each runtime role takes `CONNECTION LIMIT` of its share of the rest and its probe's session, its share in proportion to the replicas of processes reaching its request
 - Weight of a role is one more than the sum of `replicas` over every process of every app reaching its request, `once` processes included
 - Reader takes its runtime role's weight, counted on each server `READ_URL` reaches: the primary until a standby exists, each standby after
 - That one more is the session `exec` of its app holds, so a request no process reaches keeps one session
 - Shares are refused only where the rest holds less than the sum of the weights
 - Replica rows, machine rows, and budgets move each share at the next apply, and no row states a count
-- PgBouncer's `[users]` row of each role takes `pool_size` and `max_user_connections` of its pooled sessions: a runtime role's share less one direct session per replica, one for any other
+- PgBouncer's `[users]` row of each runtime role takes `pool_size` of its share less one direct session per replica, and `max_user_connections` of that pool and its probe's session
+- Rows of `postgres`, each migrator, and each mover take `pool_size` and `max_user_connections` of their one pooled session
 - `pool_size` unset holds each role's pool at `default_pool_size` 20, since `max_user_connections` caps a user's sum of pools and never a pool
-- `max_user_connections` holds a probe's server session in database `postgres` inside its role's pooled sessions, and PgBouncer evicts it when another pool of the role needs it
 - Same row takes `max_user_client_connections`: one per migrator, mover, and `postgres`, and each runtime role's share of the rest of `max_client_conn`
 - Plan refuses by name a share under its replicas and one, naming the instance's budget, and an app needing more takes a second instance through `serves`
 - App filling its own pool on `URL` is refused by the server past its role's limit

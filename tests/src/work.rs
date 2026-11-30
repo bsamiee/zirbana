@@ -1,3 +1,4 @@
+use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::SignedDuration;
@@ -5,11 +6,11 @@ use nonempty_collections::NEVec;
 use rstest::rstest;
 use zirbana_document::{Id, Name, Owner, Refusal};
 use zirbana_shares::Wanted;
-use zirbana_shares::postgres::{Bound, Capacity, Database, Home, Login, Observed, Row, Server, Step, Work, planned, worked};
+use zirbana_shares::postgres::{Capacity, Database, Home, Login, Observed, Role, Row, Server, Step, Work, planned, worked};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
-const ALONE: Bound = Bound { connections: 6, temp: 1_048_576 };
+const TEMP: i32 = 1_048_576;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -27,10 +28,10 @@ fn rows() -> [Row; 3] {
 
 fn plan(shares: BTreeMap<String, Observed>) -> Result<Result<Vec<Step>, NEVec<Refusal>>, Refusal> {
     const FREE: u64 = 12_884_901_889;
-    const CAPACITY: Capacity = Capacity { max_connections: 12, superuser_reserved_connections: 2, reserved_connections: 1, nofile: 1_000 };
+    const CAPACITY: Capacity = Capacity { max_connections: 15, superuser_reserved_connections: 2, reserved_connections: 1, nofile: 1_000 };
     let (owner, extensions, work) = (Owner::App { app: Id::try_from(Name::try_new("api")?)?, key: "db".parse()? }, BTreeSet::new(), rows());
     let wanted = [Wanted { owner: &owner, spelling: "api_db", extensions: &extensions, folder: None, replicas: 1, work: &work, lock: false }];
-    let steps = planned(&wanted, &Server { free: FREE, capacity: CAPACITY, shares }, None);
+    let steps = planned(&wanted, &Server { free: FREE, capacity: CAPACITY, shares }, None, NonZero::<usize>::MIN);
     Ok(steps.map(|planned_steps| planned_steps.steps))
 }
 
@@ -39,16 +40,23 @@ fn plan(shares: BTreeMap<String, Observed>) -> Result<Result<Vec<Step>, NEVec<Re
 #[test]
 fn a_fresh_database_naming_queues_takes_its_mover_its_schema_its_rows_and_its_grants() -> Result<(), Refusal> {
     let database = || "api_db".to_owned();
-    let mut want = ["api_db", "api_db_mover", "media_transcoded"].map(|role| Step::CreateRole { role: role.to_owned() }).to_vec();
+    let made = |role: &str| Step::CreateRole { role: role.to_owned() };
+    let mut want =
+        vec![made("api_db"), Step::Limit { role: database(), connections: 6 }, made("api_db_mover"), Step::Limit { role: "api_db_mover".to_owned(), connections: 4 }, made("media_transcoded")];
     want.extend([
         Step::CreateDatabase { name: database(), owner: database() },
         Step::Grant { database: database(), structured: false },
-        Step::Bound { database: database(), bound: ALONE },
+        Step::Bound { database: database(), temp: TEMP },
         Step::Install { database: database(), mover: "api_db_mover".to_owned() },
     ]);
     want.extend(rows().map(|row| Step::Queue { database: database(), row }));
     want.extend([Step::Use { database: database(), role: database() }, Step::Send { database: database(), role: "media_transcoded".to_owned() }]);
-    assert_eq!(plan(BTreeMap::new())?, Ok(want), "the roles, the database, its bound, the schema, its rows, and its grants, over nothing observed");
+    assert_eq!(
+        plan(BTreeMap::new())?,
+        Ok(want),
+        "the roles and their limits, 12 connections less `postgres`'s 2, the mover's probe and 3 sessions, and the runtime role's probe, \
+         the database, its bound, the schema, its rows, and its grants, over nothing observed"
+    );
     Ok(())
 }
 
@@ -79,11 +87,12 @@ fn a_piece_of_the_work_schema_left_out_takes_its_step_alone(#[case] edit: fn(&mu
     let mut work = Work { current: true, rows: rows().into(), used: true, senders: BTreeSet::from(["media_transcoded".to_owned()]) };
     edit(&mut work);
     let context = format!("over {work:?}");
-    let roles = BTreeMap::from([("api_db".to_owned(), Login::Passed), ("api_db_mover".to_owned(), Login::Passed)]);
-    let database = Database { owner: "api_db".to_owned(), bound: Some(ALONE), work: Some(work), ..Database::default() };
+    let passed = |connections: Option<i32>| Role { login: Login::Passed, connections };
+    let roles = BTreeMap::from([("api_db".to_owned(), passed(Some(6))), ("api_db_mover".to_owned(), passed(Some(4)))]);
+    let database = Database { owner: "api_db".to_owned(), temp: Some(TEMP), work: Some(work), ..Database::default() };
     let shares = BTreeMap::from([
         ("api_db".to_owned(), Observed { roles, database: Some(database) }),
-        ("media_transcoded".to_owned(), Observed { roles: BTreeMap::from([("media_transcoded".to_owned(), Login::Passed)]), database: None }),
+        ("media_transcoded".to_owned(), Observed { roles: BTreeMap::from([("media_transcoded".to_owned(), passed(None))]), database: None }),
     ]);
     assert_eq!(plan(shares)?, Ok(want), "{context}");
     Ok(())

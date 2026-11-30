@@ -1,3 +1,5 @@
+#![feature(deref_patterns)]
+
 use core::num::NonZero;
 use std::io;
 use std::path::PathBuf;
@@ -12,7 +14,7 @@ use zirbana_document::{Generated, Member, Name, Refusal};
 
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
 pub enum Call {
-    #[display("port {port}")]
+    #[display("connection to port {port}")]
     Probe { port: NonZero<u16> },
     #[display("PostgreSQL's session of `{role}` on database `{database}`")]
     Postgres { role: String, database: String },
@@ -42,8 +44,6 @@ pub enum SharesError {
     Version { database: String, installed: i64 },
     #[error("the work schema did not install in database `{database}`")]
     Work { database: String, source: zirbana_worker::WorkerError },
-    #[error("{call} accepts no connection")]
-    Connect { call: Call, source: redis::RedisError },
     #[error("{call} failed")]
     Postgres { call: Call, source: Box<sqlx::Error> },
     #[error("{call} failed")]
@@ -84,8 +84,7 @@ impl From<&SharesError> for ExitCode {
             | SharesError::Work { database: _, source: _ }
             | SharesError::Text { file: _, source: _ }
             | SharesError::Folder { folder: _, source: _ } => Self::DataErr,
-            SharesError::Connect { call: _, source: _ }
-            | SharesError::Postgres { call: _, source: _ }
+            SharesError::Postgres { call: _, source: _ }
             | SharesError::Valkey { call: _, source: _ }
             | SharesError::S3 { call: _, source: _ }
             | SharesError::Iam { call: _, source: _ } => Self::Unavailable,
