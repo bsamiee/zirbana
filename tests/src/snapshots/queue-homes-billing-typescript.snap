@@ -11,8 +11,13 @@ const hiding = Object.defineProperty({}, "toJSON", {
     },
 });
 
-const sealed = <const Open extends object, const Secret extends object>(open: Open, secret: Secret): Open & Secret =>
-    Object.setPrototypeOf(Object.defineProperties(open, Object.fromEntries(Object.entries(secret).map(([key, value]) => [key, { get: () => value, enumerable: true }]))), hiding);
+const sealed = <const Fields extends object>(fields: Fields, secret: readonly (keyof Fields)[]): Fields => {
+    Reflect.setPrototypeOf(Object.defineProperties(fields, Object.fromEntries(secret.map((key) => {
+        const value = fields[key];
+        return [key, { get: () => value, enumerable: true }];
+    }))), hiding);
+    return fields;
+};
 
 export interface Queue {
     readonly store: "postgres";
@@ -51,7 +56,7 @@ export const resources = (): Resources => {
     const text = (name: string): string => read(name) ?? "";
     const port = (name: string): number => {
         const value = read(name);
-        if (value !== undefined && !(/^[1-9][0-9]{0,4}$/.test(value) && Number(value) <= 65535)) refused.push(`${name} holds ${JSON.stringify(value)}, not a port from 1 to 65535`);
+        if (value !== undefined && !(/^[1-9][0-9]{0,4}$/u.test(value) && Number(value) <= 65535)) refused.push(`${name} holds ${JSON.stringify(value)}, not a port from 1 to 65535`);
         return Number(value);
     };
     const word = <Word extends string>(name: string, word: Word): Word => {
@@ -65,10 +70,10 @@ export const resources = (): Resources => {
         return value === "true";
     };
     const found: Resources = {
-        imports: sealed({ store: word("ZIRBANA_IMPORTS_STORE", "postgres"), name: text("ZIRBANA_IMPORTS_NAME"), tls: flag("ZIRBANA_IMPORTS_TLS") }, { url: text("ZIRBANA_IMPORTS_URL") }),
-        invoices: sealed({ store: word("ZIRBANA_INVOICES_STORE", "postgres"), name: text("ZIRBANA_INVOICES_NAME"), tls: flag("ZIRBANA_INVOICES_TLS") }, { url: text("ZIRBANA_INVOICES_URL") }),
-        ledger: sealed({ host: text("ZIRBANA_LEDGER_HOST"), port: port("ZIRBANA_LEDGER_PORT"), user: text("ZIRBANA_LEDGER_USER"), database: text("ZIRBANA_LEDGER_DATABASE"), tls: flag("ZIRBANA_LEDGER_TLS") }, { password: text("ZIRBANA_LEDGER_PASSWORD"), url: text("ZIRBANA_LEDGER_URL"), poolUrl: text("ZIRBANA_LEDGER_POOL_URL"), readUrl: text("ZIRBANA_LEDGER_READ_URL") }),
-        warehouse: sealed({ host: text("ZIRBANA_WAREHOUSE_HOST"), port: port("ZIRBANA_WAREHOUSE_PORT"), user: text("ZIRBANA_WAREHOUSE_USER"), database: text("ZIRBANA_WAREHOUSE_DATABASE"), tls: flag("ZIRBANA_WAREHOUSE_TLS") }, { password: text("ZIRBANA_WAREHOUSE_PASSWORD"), url: text("ZIRBANA_WAREHOUSE_URL"), poolUrl: text("ZIRBANA_WAREHOUSE_POOL_URL"), readUrl: text("ZIRBANA_WAREHOUSE_READ_URL") }),
+        imports: sealed({ store: word("ZIRBANA_IMPORTS_STORE", "postgres"), url: text("ZIRBANA_IMPORTS_URL"), name: text("ZIRBANA_IMPORTS_NAME"), tls: flag("ZIRBANA_IMPORTS_TLS") }, ["url"]),
+        invoices: sealed({ store: word("ZIRBANA_INVOICES_STORE", "postgres"), url: text("ZIRBANA_INVOICES_URL"), name: text("ZIRBANA_INVOICES_NAME"), tls: flag("ZIRBANA_INVOICES_TLS") }, ["url"]),
+        ledger: sealed({ host: text("ZIRBANA_LEDGER_HOST"), port: port("ZIRBANA_LEDGER_PORT"), user: text("ZIRBANA_LEDGER_USER"), password: text("ZIRBANA_LEDGER_PASSWORD"), database: text("ZIRBANA_LEDGER_DATABASE"), url: text("ZIRBANA_LEDGER_URL"), poolUrl: text("ZIRBANA_LEDGER_POOL_URL"), readUrl: text("ZIRBANA_LEDGER_READ_URL"), tls: flag("ZIRBANA_LEDGER_TLS") }, ["password", "url", "poolUrl", "readUrl"]),
+        warehouse: sealed({ host: text("ZIRBANA_WAREHOUSE_HOST"), port: port("ZIRBANA_WAREHOUSE_PORT"), user: text("ZIRBANA_WAREHOUSE_USER"), password: text("ZIRBANA_WAREHOUSE_PASSWORD"), database: text("ZIRBANA_WAREHOUSE_DATABASE"), url: text("ZIRBANA_WAREHOUSE_URL"), poolUrl: text("ZIRBANA_WAREHOUSE_POOL_URL"), readUrl: text("ZIRBANA_WAREHOUSE_READ_URL"), tls: flag("ZIRBANA_WAREHOUSE_TLS") }, ["password", "url", "poolUrl", "readUrl"]),
     };
     if (refused.length > 0) throw new Error(`app billing cannot read its resources: ${refused.join(", ")}: start it with \`zirbana exec billing -- <command>\``);
     return found;
