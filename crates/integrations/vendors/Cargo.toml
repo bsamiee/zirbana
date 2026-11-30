@@ -2,7 +2,7 @@
 name = "zirbana-vendors"
 version.workspace = true
 edition.workspace = true
-description = "Calls to each vendor's API: Doppler's secret downloads and Cloudflare's account and token reads"
+description = "Calls to each vendor's API: Doppler's secret downloads and Cloudflare's token verification"
 publish = false
 
 [lib]
@@ -12,7 +12,9 @@ doctest = false # No doc comment holds an example to run
 bench   = false # No benchmark exists, so no harness builds
 
 [dependencies]
+bytes.workspace = true
 derive_more = { workspace = true, features = ["display"] }
+jiff.workspace = true
 reqwest = { workspace = true, features = ["query", "rustls"] }
 secrecy = { workspace = true, features = ["serde"] }
 serde.workspace = true
