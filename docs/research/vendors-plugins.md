@@ -288,7 +288,7 @@ Provider registry protocol (`opentofu/website/docs/internals/provider-registry-p
 - `zh:` is the SHA-256 hex of the distribution zip, the value `shasum` and `SHA256SUMS` hold
 - `h1:` is Go's `dirhash.Hash1` over the unpacked files, verifiable against an extracted directory where `zh:` is not (`internal/getproviders/hash.go`)
 - `.terraform.lock.hcl` holds, per provider, `version`, `constraints`, and `hashes` (`internal/depsfile/locks_file.go`); the file is the CLI's record, and an engine stores the same facts in its own pins
-- Signing is GPG over `SHA256SUMS`: OpenTofu checks the detached signature against the registry's keys with ProtonMail's `go-crypto` (`package_authentication.go`)
+- Signing is GPG over `SHA256SUMS`: OpenTofu checks the detached signature against the registry's keys with its OpenPGP library `go-crypto` (`package_authentication.go`)
 - OpenTofu enforces a signature whenever the registry returns a key, and for its default registry skips the check where no key is published unless `OPENTOFU_ENFORCE_GPG_VALIDATION=true` (`ShouldEnforceGPGValidationForProvider`)
 - OpenTofu's registry takes keys from public organization members and checks expiry at submission (`opentofu/registry` `PROCEDURES.md`, #4560)
 - Since 2026-06-30, OpenTofu's registry accepts expired keys that signed older releases (`opentofu/registry` `PROCEDURES.md`, #4560)
