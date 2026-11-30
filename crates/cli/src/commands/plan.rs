@@ -3,7 +3,7 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use clap::builder::ValueParser;
-use zirbana_document::{Document, Environment, Form, Kind, LOCAL, Name, Os, Served, Slot, Source, Subject, literal, reserved};
+use zirbana_document::{Document, Environment, Form, Kind, LOCAL, Name, Os, SYSTEM, Served, Slot, Source, Subject, literal, reserved};
 use zirbana_drivers::docker::{Docker, guest, observed};
 use zirbana_drivers::locked;
 use zirbana_drivers::secrets::{Downloaded, downloaded};
@@ -19,7 +19,7 @@ use super::apply::carried_guest;
 use super::emit::{Written, emitted};
 use super::tend::tended;
 use crate::error::{EngineError, Printed, Unbucketed};
-use crate::host::{Host, SYSTEM, printed, processors, runtime};
+use crate::host::{Host, printed, processors, runtime};
 use crate::local::{agent, changes, docker, install, needed, pulls, steps};
 
 // --- [TYPES] ---------------------------------------------------------------------------

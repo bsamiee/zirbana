@@ -8,16 +8,9 @@ use clap::ArgAction;
 use clap::builder::{BoolValueParser, PathBufValueParser, TypedValueParser as _, ValueParser};
 use secrecy::SecretString;
 use tokio::runtime::{Builder, Runtime};
-use zirbana_document::{Os, Scope};
+use zirbana_document::Scope;
 
 use crate::error::{EngineError, Operation, Printed, Program};
-
-// --- [CONSTANTS] -----------------------------------------------------------------------
-
-pub(crate) const SYSTEM: Os = cfg_select! {
-    target_os = "macos" => Os::Macos,
-    _ => Os::Linux,
-};
 
 // --- [MODELS] --------------------------------------------------------------------------
 

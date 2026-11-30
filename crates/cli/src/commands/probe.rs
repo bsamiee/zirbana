@@ -1,10 +1,10 @@
 use core::num::NonZero;
 
-use zirbana_document::{Ready, Scope};
+use zirbana_document::{Ready, SYSTEM, Scope};
 use zirbana_drivers::supervisor::{On, answered};
 
 use crate::error::EngineError;
-use crate::host::{SYSTEM, runtime};
+use crate::host::runtime;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

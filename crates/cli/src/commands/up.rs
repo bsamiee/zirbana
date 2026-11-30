@@ -15,7 +15,7 @@ use tokio::net::UnixStream;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::codec::{Framed, LinesCodec};
 use zirbana_document::postgres::Extension;
-use zirbana_document::{Category, Container, Document, LOCAL, Label, MachineForm, Member, Name, Routing, ServiceMode, form, instance, interface, literal, ports};
+use zirbana_document::{Category, Container, Document, LOCAL, Label, MachineForm, Member, Name, Routing, SYSTEM, ServiceMode, form, instance, interface, literal, ports};
 use zirbana_drivers::docker::{Docker, changed, observed};
 use zirbana_drivers::share::postgres::read;
 use zirbana_drivers::share::{Procedure, carried, planned};
@@ -33,7 +33,7 @@ use super::emit::emitted;
 use super::session::held;
 use super::tend::tended;
 use crate::error::{EngineError, Exchange, Operation, Printed};
-use crate::host::{Host, SYSTEM, printed, processors, runtime};
+use crate::host::{Host, printed, processors, runtime};
 use crate::local::{agent, docker, install, steps};
 
 // --- [MODELS] --------------------------------------------------------------------------

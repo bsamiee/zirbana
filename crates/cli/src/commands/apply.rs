@@ -3,7 +3,7 @@ use std::env;
 
 use nonempty_collections::NEVec;
 use sysinfo::{MemoryRefreshKind, RefreshKind, System};
-use zirbana_document::{Document, Os, Scope};
+use zirbana_document::{Document, Os, SYSTEM, Scope};
 use zirbana_drivers::docker::{Docker, changed, guest};
 use zirbana_drivers::supervisor::{self, On};
 use zirbana_drivers::{DriverError, locked};
@@ -17,7 +17,7 @@ use zirbana_planner::supervisor::Change;
 use super::emit::emitted;
 use super::plan::{Mode, Target, local};
 use crate::error::{EngineError, Fact, Printed};
-use crate::host::{Host, SYSTEM, printed, processors, runtime};
+use crate::host::{Host, printed, processors, runtime};
 use crate::local::{agent, needed};
 
 // --- [SERVICES] ------------------------------------------------------------------------

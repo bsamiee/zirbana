@@ -22,7 +22,7 @@ use tokio::net::unix::pipe::Receiver;
 use tokio::process::Command;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::sync::CancellationToken;
-use zirbana_document::{Name, Owner, Secret, Setting, Subject, VariableName};
+use zirbana_document::{Name, Owner, SYSTEM, Secret, Setting, Subject, VariableName};
 use zirbana_planner::plan::unheld;
 use zirbana_planner::variables::{Credential, Serving, connected, local_telemetry, needed};
 use zirbana_resolver::{Resources, resolved};
@@ -32,7 +32,7 @@ use super::emit::emitted;
 use super::tend::tended;
 use super::up::started;
 use crate::error::{EngineError, Operation};
-use crate::host::{Host, SYSTEM, processors, runtime, unread};
+use crate::host::{Host, processors, runtime, unread};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

@@ -11,7 +11,7 @@ use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use oci_spec::distribution::Reference;
 use secrecy::{ExposeSecret as _, SecretString};
-use zirbana_document::{Container, Daemon, DockerStart, Document, Name, Os, Refusal, Scope, Subject};
+use zirbana_document::{Container, Daemon, DockerStart, Document, Name, Os, Refusal, SYSTEM, Scope, Subject};
 use zirbana_drivers::DriverError;
 use zirbana_drivers::docker::access::accessed;
 use zirbana_drivers::docker::{Docker, daemon, guest, sweep};
@@ -27,7 +27,7 @@ use zirbana_resolver::Keep;
 use zirbana_types::{AuthConfig, AuthConfigError};
 
 use crate::error::{EngineError, Operation};
-use crate::host::{Host, SYSTEM};
+use crate::host::Host;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
