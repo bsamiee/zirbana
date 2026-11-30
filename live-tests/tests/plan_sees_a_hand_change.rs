@@ -87,10 +87,11 @@ async fn plan(docker: &Docker, backend: &Name, search: &Wanted) -> Result<Planne
     }
 }
 
-async fn created(docker: &Docker, backend: &Name, search: &Wanted) -> Result<(), Unplanned> {
+async fn started(docker: &Docker, backend: &Name, search: &Wanted) -> Result<(), Unplanned> {
     docker.create_image(Some(CreateImageOptions { from_image: Some(BASE.to_owned()), ..CreateImageOptions::default() }), None, None).try_for_each(async |_| Ok(())).await?;
     docker.create_network(network(&local(backend)?)).await?;
     docker.create_container(Some(CreateContainerOptions { name: Some(search.name.clone()), ..CreateContainerOptions::default() }), search.body.clone()).await?;
+    docker.start_container(&search.name, None).await?;
     Ok(())
 }
 
@@ -99,7 +100,7 @@ async fn around(case: &str, change: impl AsyncFnOnce(&Wanted) -> io::Result<Stri
     let (backend, search, _) = search(&docker, case).await?;
     let name = network(&local(&backend)?).name;
     let planned = async {
-        created(&docker, &backend, &search).await?;
+        started(&docker, &backend, &search).await?;
         let before = plan(&docker, &backend, &search).await?;
         let printed = change(&search).await?;
         Ok::<_, Unplanned>((printed, [before, plan(&docker, &backend, &search).await?]))
@@ -127,7 +128,7 @@ async fn recreated(case: &str, copied: &[&str]) -> Result<(String, [Planned; 2])
             )
         });
         let logs = logs.flatten().collect::<Vec<_>>();
-        let fixed = ["create", "--name", &search.name, "--network", &network, "--network-alias", "search", "--restart", "unless-stopped", "--stop-timeout", "10"];
+        let fixed = ["run", "--detach", "--name", &search.name, "--network", &network, "--network-alias", "search", "--restart", "unless-stopped", "--stop-timeout", "10"];
         let arguments = iter::chain(fixed, iter::chain(&labels, &logs).map(String::as_str)).chain(["--env", "EXTRA=1", BASE, "sleep", "3600"]);
         cli(&arguments.collect::<Vec<_>>()).await
     })
@@ -212,7 +213,7 @@ async fn default_ulimits_of_a_daemon_change_no_plan() -> Result<(), Box<dyn Erro
     let docker = reached(&guested().await?)?;
     let (backend, search, _) = search(&docker, "ulimits").await?;
     let planned = inner(&docker, "zirbana-trial-ulimits", "docker:29.10.0-dind", &["--default-ulimit", "nofile=1024:2048"], async |inner| {
-        created(inner, &backend, &search).await?;
+        started(inner, &backend, &search).await?;
         let ulimits = inner.inspect_container(&search.name, None).await?.host_config.and_then(|host| host.ulimits);
         Ok::<_, Unplanned>((ulimits, plan(inner, &backend, &search).await?))
     });
