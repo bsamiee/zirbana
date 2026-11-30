@@ -135,9 +135,9 @@ jobs:
                   tags=() sources=()
                   for reference in "${references[@]}"; do tags+=(--tag "${reference}"); done
                   for digest in digests/*; do sources+=("${names[0]}@sha256:${digest#digests/}"); done
-                  docker buildx imagetools create --annotation "index:org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" "${tags[@]}" "${sources[@]}"
-                  for reference in "${references[@]}"; do docker buildx imagetools inspect "${reference}" --format '{{.Manifest.Digest}}'; done | sort -u | tee "${RUNNER_TEMP}/index"
-                  [[ "$(wc -l < "${RUNNER_TEMP}/index")" -eq 1 ]]
+                  docker buildx imagetools create --metadata-file "${RUNNER_TEMP}/index.json" --annotation "index:org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" "${tags[@]}" "${sources[@]}"
+                  created=$(jq --raw-output '."containerimage.descriptor".digest' "${RUNNER_TEMP}/index.json")
+                  for reference in "${references[@]}"; do [[ "$(docker buildx imagetools inspect "${reference}" --format '{{.Manifest.Digest}}')" == "${created}" ]]; done
 
     bump:
         name: Bump
