@@ -2,9 +2,10 @@ use core::num::NonZero;
 use core::time::Duration;
 use std::collections::BTreeMap;
 
-use jiff::{Span, SpanRelativeTo, Timestamp};
+use jiff::{SignedDuration, Span, SpanRelativeTo, Timestamp};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::ser::Error as _;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 use serde_with::{MapPreventDuplicates, serde_as};
 
@@ -21,10 +22,10 @@ pub enum Reason {
     Lost,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
-pub enum Origin {
+pub enum InitialPosition {
     #[default]
     Start,
     End,
@@ -52,6 +53,13 @@ impl Time {
     const fn week() -> Self { Self(Duration::from_hours(7 * 24)) }
 }
 
+impl Serialize for Time {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where S: Serializer {
+        SignedDuration::try_from(self.0).map_err(S::Error::custom)?.serialize(serializer)
+    }
+}
+
 impl<'de> Deserialize<'de> for Time {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where D: Deserializer<'de> {
@@ -64,9 +72,10 @@ impl<'de> Deserialize<'de> for Time {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema), schemars(with = "u32"))]
-pub struct Attempts(u32);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(transparent)]
+pub struct Attempts(#[cfg_attr(feature = "schemars", schemars(range(min = 1, max = Attempts::MOST)))] u32);
 
 impl Attempts {
     const MOST: u32 = i32::MAX.cast_unsigned() - 1;
@@ -115,7 +124,7 @@ pub enum Stream {
         app: String,
         worker: String,
         #[serde(default)]
-        from: Origin,
+        from: InitialPosition,
     },
 }
 
@@ -128,7 +137,7 @@ pub enum Source {
     Schedule { cron: Cron, into: Queue },
 }
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub struct Retry {
@@ -235,7 +244,7 @@ impl Send {
     }
 }
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub struct Stop {
@@ -250,11 +259,33 @@ impl Default for Stop {
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase", deny_unknown_fields)]
 pub enum Call {
-    Step { id: String, delivery: String, name: String, result: Option<Box<RawValue>> },
-    Sleep { id: String, delivery: String, duration: Time },
-    Wait { id: String, delivery: String, name: String, timeout: Time },
-    Emit { queue: String, name: String, payload: Box<RawValue> },
-    Key { id: String, name: String },
+    Step {
+        id: String,
+        delivery: String,
+        name: String,
+        #[serde(default, deserialize_with = "present")]
+        result: Option<Box<RawValue>>,
+    },
+    Sleep {
+        id: String,
+        delivery: String,
+        duration: Time,
+    },
+    Wait {
+        id: String,
+        delivery: String,
+        name: String,
+        timeout: Time,
+    },
+    Emit {
+        queue: String,
+        name: String,
+        payload: Box<RawValue>,
+    },
+    Key {
+        id: String,
+        name: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -269,9 +300,19 @@ pub enum Waited {
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum Reply {
-    Step(Option<Box<RawValue>>),
+    Step {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        result: Option<Box<RawValue>>,
+    },
     Sleep(bool),
     Wait(Option<Waited>),
     Emit(usize),
     Key(String),
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn present<'de, D>(deserializer: D) -> Result<Option<Box<RawValue>>, D::Error>
+where D: Deserializer<'de> {
+    Box::<RawValue>::deserialize(deserializer).map(Some)
 }

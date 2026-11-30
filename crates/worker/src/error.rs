@@ -7,13 +7,21 @@ use tokio::task::JoinError;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
+#[display(rename_all = "lowercase")]
+pub enum OperationKind {
+    Step,
+    Sleep,
+    Wait,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 #[display(rename_all = "kebab-case")]
 pub enum Code {
     Lapsed,
     Unknown,
     Unfit,
     Diverged,
-    Elsewhere,
+    Misdirected,
     Unreachable,
     Rollback,
     Resources,
@@ -28,7 +36,7 @@ impl Code {
     pub const fn transient(self) -> bool {
         match self {
             Self::Unreachable | Self::Rollback | Self::Resources | Self::Unavailable | Self::Intervention | Self::System => true,
-            Self::Lapsed | Self::Unknown | Self::Unfit | Self::Diverged | Self::Elsewhere | Self::Refused => false,
+            Self::Lapsed | Self::Unknown | Self::Unfit | Self::Diverged | Self::Misdirected | Self::Refused => false,
         }
     }
 }
@@ -42,7 +50,7 @@ impl From<&sqlx::Error> for Code {
                 Some(("ZW002", _)) => Self::Unknown,
                 Some(("ZW003", _)) => Self::Unfit,
                 Some(("ZW004", _)) => Self::Diverged,
-                Some(("ZW005", _)) => Self::Elsewhere,
+                Some(("ZW005", _)) => Self::Misdirected,
                 Some((_, Some("08"))) => Self::Unreachable,
                 Some((_, Some("40"))) => Self::Rollback,
                 Some((_, Some("53"))) => Self::Resources,
@@ -58,12 +66,21 @@ impl From<&sqlx::Error> for Code {
     }
 }
 
+// --- [MODELS] --------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
+#[display("{kind} {name}")]
+pub struct Operation {
+    pub kind: OperationKind,
+    pub name: String,
+}
+
 // --- [ERRORS] --------------------------------------------------------------------------
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum WorkerError {
     #[error("cron expression `{expression}` holds a list with an empty element")]
-    Element { expression: String },
+    EmptyElement { expression: String },
     #[error("cron expression `{expression}` is refused")]
     Cron { expression: String, source: CronError },
     #[error("a worker opened on the PostgreSQL store, which this build of the core leaves out")]
@@ -73,11 +90,19 @@ pub enum WorkerError {
     #[error("delivery {delivery} of {id} holds no lease of this worker")]
     Unheld { id: String, delivery: String },
     #[error("job {id} met {met}, where its run recorded {recorded}")]
-    Diverged { id: String, recorded: String, met: String },
+    Diverged { id: String, recorded: Operation, met: Operation },
     #[error("the core's task ended before it answered")]
     Ended { source: Option<Arc<JoinError>> },
     #[cfg(feature = "postgres")]
-    #[error("the database holds version {installed:?} of the work schema, where this core reads versions {} to {}", crate::postgres::MINIMUM, crate::postgres::version())]
+    #[error(
+        "the database holds {} of the work schema, where this core reads versions {} to {}",
+        core::fmt::from_fn(|formatter| match installed {
+            Some(held) => write!(formatter, "version {held}"),
+            None => formatter.write_str("no version"),
+        }),
+        crate::postgres::MINIMUM,
+        crate::postgres::version()
+    )]
     Version { installed: Option<i64> },
     #[cfg(feature = "postgres")]
     #[error("the store answered {code}")]
@@ -85,9 +110,6 @@ pub enum WorkerError {
     #[cfg(feature = "postgres")]
     #[error("the work schema did not install")]
     Install { source: Arc<sqlx::migrate::MigrateError> },
-    #[cfg(feature = "postgres")]
-    #[error("the server answered text the core cannot read")]
-    Answer { source: Arc<serde_path_to_error::Error<serde_json::Error>> },
 }
 
 impl WorkerError {
@@ -99,8 +121,8 @@ impl WorkerError {
             #[cfg(feature = "postgres")]
             Self::Store { code, source: _ } => Some(*code),
             #[cfg(feature = "postgres")]
-            Self::Version { installed: _ } | Self::Install { source: _ } | Self::Answer { source: _ } => None,
-            Self::Element { expression: _ } | Self::Cron { expression: _, source: _ } | Self::Unbuilt | Self::Runtime { source: _ } | Self::Ended { source: _ } => None,
+            Self::Version { installed: _ } | Self::Install { source: _ } => None,
+            Self::EmptyElement { expression: _ } | Self::Cron { expression: _, source: _ } | Self::Unbuilt | Self::Runtime { source: _ } | Self::Ended { source: _ } => None,
         }
     }
 
@@ -116,9 +138,4 @@ impl From<sqlx::Error> for WorkerError {
 #[cfg(feature = "postgres")]
 impl From<sqlx::migrate::MigrateError> for WorkerError {
     fn from(value: sqlx::migrate::MigrateError) -> Self { Self::Install { source: Arc::new(value) } }
-}
-
-#[cfg(feature = "postgres")]
-impl From<serde_path_to_error::Error<serde_json::Error>> for WorkerError {
-    fn from(value: serde_path_to_error::Error<serde_json::Error>) -> Self { Self::Answer { source: Arc::new(value) } }
 }

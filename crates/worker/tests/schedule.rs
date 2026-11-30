@@ -4,7 +4,7 @@ use croner::CronError;
 use jiff::civil::{Date, DateTime, Weekday};
 use jiff::tz::Offset;
 use jiff::{Span, Timestamp};
-use proptest::prelude::{Strategy as _, prop, prop_assert_eq, prop_assert_ne, proptest};
+use proptest::prelude::{Strategy as _, TestCaseError, prop, prop_assert_eq, prop_assert_ne, proptest};
 use rstest::rstest;
 use zirbana_worker::{Cron, WorkerError};
 
@@ -12,11 +12,21 @@ use zirbana_worker::{Cron, WorkerError};
 
 fn nearest(named: fn(Date) -> bool, times: &[(i8, i8)], from: DateTime, forward: bool) -> Option<DateTime> {
     let step = if forward { 1 } else { -1 };
-    from.date().series(Span::new().days(step)).take(3000).filter(|day| named(*day)).find_map(|day| {
+    from.date().series(Span::new().days(step)).take(3000).take_while(|day| (1..=5000).contains(&day.year())).filter(|day| named(*day)).find_map(|day| {
         let slots = times.iter().map(move |&(hour, minute)| day.at(hour, minute, 0, 0));
         let ahead = slots.filter(move |slot| if forward { *slot > from } else { *slot <= from });
         ahead.min_by_key(move |slot| slot.duration_since(from).abs())
     })
+}
+
+fn agrees(expression: &str, named: fn(Date) -> bool, times: &[(i8, i8)], at: Timestamp) -> Result<(), TestCaseError> {
+    let cron = expression.parse::<Cron>().map_err(|refused| TestCaseError::fail(refused.to_string()))?;
+    let from = Offset::UTC.to_datetime(at);
+    let (before, after) = (nearest(named, times, from, false), nearest(named, times, from, true));
+    prop_assert_ne!(before, None, "a slot of {} before {}", expression, at);
+    prop_assert_eq!(cron.newest(at).map(|slot| Offset::UTC.to_datetime(slot)), before, "{} at or before {}", expression, at);
+    prop_assert_eq!(cron.following(at).map(|slot| Offset::UTC.to_datetime(slot)), after, "{} after {}", expression, at);
+    Ok(())
 }
 
 // --- [CASES]
@@ -35,13 +45,14 @@ proptest! {
         ]),
         at in (-61_851_600_000_i64..=95_617_411_200, 0_i32..1_000_000_000).prop_map(|(second, nanosecond)| Timestamp::constant(second, nanosecond)),
     ) {
-        let cron = expression.parse::<Cron>()?;
-        let from = Offset::UTC.to_datetime(at);
-        let (before, after) = (nearest(named, &times, from, false), nearest(named, &times, from, true));
-        prop_assert_ne!(before, None, "a slot of {} before {}", expression, at);
-        prop_assert_eq!(cron.newest(at).map(|slot| Offset::UTC.to_datetime(slot)), before, "{} at or before {}", expression, at);
-        prop_assert_eq!(cron.following(at).map(|slot| Offset::UTC.to_datetime(slot)), after, "{} after {}", expression, at);
+        agrees(expression, named, &times, at)?;
     }
+}
+
+#[rstest]
+#[case::leap_day_after_the_last_leap_year_croner_searches("4996-03-01T00:00:00Z")]
+fn leap_day_slot_past_the_years_croner_searches_is_absent_each_way(#[case] at: Timestamp) -> Result<(), TestCaseError> {
+    agrees("0 0 29 2 *", |date| date.day() == 29 && date.month() == 2, &[(0, 0)], at)
 }
 
 #[rstest]
@@ -56,7 +67,7 @@ fn slot_past_the_years_croner_searches_is_absent(#[case] start: Timestamp, #[cas
 #[case::between_two_values("0,,5 3 * * *")]
 #[case::after_the_last_value("0 3 * * 1,")]
 fn list_with_an_empty_element_is_refused_with_its_text(#[case] expression: &str) {
-    assert_matches!(expression.parse::<Cron>(), Err(WorkerError::Element { expression: refused }) if refused == expression, "`{expression}`");
+    assert_matches!(expression.parse::<Cron>(), Err(WorkerError::EmptyElement { expression: refused }) if refused == expression, "`{expression}`");
 }
 
 #[rstest]

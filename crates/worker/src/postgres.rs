@@ -1,11 +1,12 @@
 use core::num::NonZero;
+use core::time::Duration;
 use core::{iter, mem, slice};
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::{Arc, LazyLock, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, LazyLock, Mutex as Held, OnceLock, PoisonError, Weak};
 
-use futures::future::{BoxFuture, join_all};
+use futures::future::{BoxFuture, OptionFuture, join_all};
 use jiff::Timestamp;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sqlx::migrate::Migrator;
 use sqlx::postgres::{PgArguments, PgPoolOptions};
@@ -16,16 +17,16 @@ use tokio::runtime::{Handle, Id};
 use tokio::sync::{Mutex, OnceCell, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::time::Instant;
 
-use crate::decisions::{Cause, End, LEASE, Next, Status};
+use crate::decisions::{Cause, Channel, LEASE, Next, Settlement, Status};
 use crate::error::{Code, WorkerError};
-use crate::messages::{self, Attempts, Call, Envelope, Lease, Origin, Reply, Time, Waited};
+use crate::messages::{self, Attempts, Call, Envelope, InitialPosition, Lease, Reply, Time, Waited};
 use crate::task::{Spawned, runtime};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 type Gathered = (String, messages::Send, oneshot::Sender<Result<String, WorkerError>>, OwnedSemaphorePermit);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Disposition {
     Job,
@@ -35,24 +36,16 @@ pub enum Disposition {
     Conflict,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Category {
-    Queue,
-    Stream,
-}
-
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
 pub const MINIMUM: i64 = 5;
-
-const WINDOW: i32 = 500;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
 pub struct Home<'name> {
     pub name: &'name str,
-    pub category: Category,
+    pub channel: Channel,
     pub retention: Time,
     pub senders: &'name [&'name str],
 }
@@ -69,7 +62,7 @@ pub struct Swept {
 struct Leased {
     id: String,
     delivery: String,
-    attempt: i32,
+    attempt: NonZero<i32>,
     enqueued_at: jiff_sqlx::Timestamp,
     headers: Json<BTreeMap<String, String>>,
     message: Box<RawValue>,
@@ -80,10 +73,17 @@ struct Entry {
     position: i64,
     id: String,
     delivery: String,
-    attempt: i32,
+    attempt: NonZero<i32>,
     at: jiff_sqlx::Timestamp,
     headers: Json<BTreeMap<String, String>>,
     payload: Box<RawValue>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Admitted {
+    id: String,
+    accepted: i64,
+    disposition: Disposition,
 }
 
 impl TryFrom<Leased> for Envelope {
@@ -110,12 +110,15 @@ struct Group {
     want: Option<(i64, String)>,
     from: Option<i64>,
     retry: Option<Instant>,
+    took: Option<Duration>,
+    busy: Option<Duration>,
+    since: Option<Instant>,
 }
 
 #[derive(Debug)]
 enum Target {
-    Queue { name: Arc<str> },
-    Stream { name: Arc<str>, group: Arc<str>, from: Origin, held: Arc<Mutex<Group>> },
+    Queue { name: Arc<str>, version: Option<Arc<str>> },
+    Stream { name: Arc<str>, group: Arc<str>, from: InitialPosition, held: Arc<Mutex<Group>> },
 }
 
 // --- [SERVICES] ------------------------------------------------------------------------
@@ -132,15 +135,15 @@ struct Gathering {
 struct Database {
     runtime: Handle,
     pool: PgPool,
+    refused: Arc<Held<Option<WorkerError>>>,
     budget: OnceCell<u32>,
-    current: Mutex<Arc<OnceCell<()>>>,
     gathering: OnceLock<Gathering>,
 }
 
 impl Database {
     fn opened(url: &str) -> Result<Arc<Self>, WorkerError> {
         #[cfg_attr(dylint_lib = "rasm_lints", expect(interior_mutable_static, reason = "One pool per runtime and URL is a fact of the process"))]
-        static OPENED: LazyLock<std::sync::Mutex<HashMap<(Id, String), Weak<Database>>>> = LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+        static OPENED: LazyLock<Held<HashMap<(Id, String), Weak<Database>>>> = LazyLock::new(|| Held::new(HashMap::new()));
         let runtime = runtime()?;
         let mut opened = OPENED.lock().unwrap_or_else(PoisonError::into_inner);
         opened.retain(|_, held| held.strong_count() > 0);
@@ -148,39 +151,44 @@ impl Database {
         if let Some(held) = opened.get(&key).and_then(Weak::upgrade) {
             return Ok(held);
         }
+        let refused = Arc::new(Held::new(None));
+        let checking = Arc::clone(&refused);
+        let options = PgPoolOptions::new().max_connections(4).after_connect(move |connection, _| {
+            let slot = Arc::clone(&checking);
+            Box::pin(async move {
+                let read = sqlx::query_scalar::<_, Option<i64>>("SELECT zirbana.version()").fetch_one(connection).await;
+                let installed = match read {
+                    Ok(installed) => installed,
+                    Err(sqlx::Error::Database(answer)) if answer.code().is_some_and(|code| matches!(&*code, "42883" | "3F000")) => None,
+                    Err(failure) => return Err(failure),
+                };
+                let refusal = installed.filter(|held| (MINIMUM..=version()).contains(held)).map_or(Some(WorkerError::Version { installed }), |_| None);
+                slot.lock().unwrap_or_else(PoisonError::into_inner).clone_from(&refusal);
+                refusal.map_or(Ok(()), |version| Err(sqlx::Error::Configuration(Box::new(version))))
+            })
+        });
         let entered = runtime.enter();
-        let pool = PgPoolOptions::new().max_connections(4).connect_lazy_with(url.parse()?);
+        let pool = options.connect_lazy_with(url.parse()?);
         drop(entered);
-        let database = Arc::new(Self { runtime, pool, budget: OnceCell::new(), current: Mutex::new(Arc::new(OnceCell::new())), gathering: OnceLock::new() });
+        let database = Arc::new(Self { runtime, pool, refused, budget: OnceCell::new(), gathering: OnceLock::new() });
         opened.insert(key, Arc::downgrade(&database));
         Ok(database)
     }
 
-    async fn checked<T>(&self, call: impl Future<Output = Result<T, WorkerError>>) -> Result<T, WorkerError> {
-        let current = Arc::clone(&*self.current.lock().await);
-        let check = async || {
-            let read = sqlx::query_scalar::<_, Option<i64>>("SELECT zirbana.version()").fetch_one(&self.pool).await;
-            let installed = match read {
-                Ok(installed) => installed,
-                Err(sqlx::Error::Database(answer)) if matches!(answer.code().as_deref(), Some("42883" | "3F000")) => None,
-                Err(failure) => return Err(WorkerError::from(failure)),
-            };
-            installed.filter(|held| (MINIMUM..=version()).contains(held)).map(drop).ok_or(WorkerError::Version { installed })
-        };
-        current.get_or_try_init(check).await?;
-        let answered = call.await;
-        if answered.as_ref().is_err_and(|failure| failure.code() == Some(Code::Unreachable)) {
-            *self.current.lock().await = Arc::new(OnceCell::new());
+    fn refusal(&self, failure: WorkerError) -> WorkerError {
+        match failure {
+            WorkerError::Store { code: _, source } if matches!(*source, sqlx::Error::PoolTimedOut) =>
+                self.refused.lock().unwrap_or_else(PoisonError::into_inner).clone().unwrap_or(WorkerError::Store { code: Code::Unreachable, source }),
+            other => other,
         }
-        answered
     }
 
     async fn budget(&self) -> Result<u32, WorkerError> {
         let read = async || {
             let budget = sqlx::query_scalar::<_, i32>("SELECT least(pg_size_bytes(current_setting('work_mem')), 2147483647)::int").fetch_one(&self.pool).await?;
-            Ok::<_, WorkerError>(budget.cast_unsigned())
+            u32::try_from(budget).map_err(|source| WorkerError::from(sqlx::Error::Decode(Box::new(source))))
         };
-        self.budget.get_or_try_init(read).await.copied()
+        self.budget.get_or_try_init(read).await.copied().map_err(|failure| self.refusal(failure))
     }
 }
 
@@ -189,29 +197,33 @@ pub(crate) struct Postgres {
     database: Arc<Database>,
     target: Target,
     attempts: Attempts,
-    version: Option<Arc<str>>,
 }
 
 impl Postgres {
     // --- [OPEN]
 
     pub(crate) fn queue(url: &str, name: String, attempts: Attempts, version: Option<String>) -> Result<Self, WorkerError> {
-        Ok(Self { database: Database::opened(url)?, target: Target::Queue { name: name.into() }, attempts, version: version.map(Into::into) })
+        Ok(Self { database: Database::opened(url)?, target: Target::Queue { name: name.into(), version: version.map(Into::into) }, attempts })
     }
 
-    pub(crate) fn stream(url: &str, name: String, group: String, from: Origin, attempts: Attempts, version: Option<String>) -> Result<Self, WorkerError> {
+    pub(crate) fn stream(url: &str, name: String, group: String, from: InitialPosition, attempts: Attempts) -> Result<Self, WorkerError> {
         let target = Target::Stream { name: name.into(), group: group.into(), from, held: Arc::default() };
-        Ok(Self { database: Database::opened(url)?, target, attempts, version: version.map(Into::into) })
+        Ok(Self { database: Database::opened(url)?, target, attempts })
     }
 
     // --- [CALLS]
 
-    pub(crate) fn lease(&self, count: NonZero<usize>) -> BoxFuture<'static, Result<Vec<Envelope>, WorkerError>> {
-        let (database, attempts, version) = (Arc::clone(&self.database), self.attempts.get().cast_signed(), self.version.clone());
-        #[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error, reason = "A lease past 2^31 - 1 rows leases that many"))]
-        let wanted = i32::try_from(count.get()).unwrap_or(i32::MAX);
+    pub(crate) fn lease(&self, count: NonZero<u16>) -> BoxFuture<'static, Result<Vec<Envelope>, WorkerError>> {
+        let (database, attempts, wanted) = (Arc::clone(&self.database), self.attempts.get().cast_signed(), NonZero::<i32>::from(count));
         match &self.target {
-            Target::Queue { name } => guarded(Arc::clone(&database), leased(database, Arc::clone(name), attempts, wanted, version)),
+            Target::Queue { name, version } => {
+                let (name, version) = (Arc::clone(name), version.clone());
+                guarded(Arc::clone(&database), async move {
+                    let statement = "SELECT id, delivery, attempt, enqueued_at, headers, message FROM zirbana.lease($1, $2, $3, $4, $5)";
+                    let leasing = sqlx::query_as::<_, Leased>(statement).bind(&*name).bind(attempts).bind(wanted).bind(LEASE).bind(version.as_deref());
+                    Ok(leasing.fetch_all(&database.pool).await?.into_iter().map(Envelope::try_from).collect::<Result<_, _>>()?)
+                })
+            }
             Target::Stream { name, group, from, held } => guarded(Arc::clone(&database), read(database, Arc::clone(name), Arc::clone(group), *from, Arc::clone(held), attempts)),
         }
     }
@@ -219,23 +231,80 @@ impl Postgres {
     pub(crate) fn renew(&self, leases: Vec<Lease>) -> BoxFuture<'static, Result<Vec<(Lease, Status)>, WorkerError>> {
         let database = Arc::clone(&self.database);
         match &self.target {
-            Target::Queue { name: _ } => guarded(Arc::clone(&database), renewed(database, leases)),
-            Target::Stream { name, group, from: _, held } => guarded(Arc::clone(&database), extended(database, Arc::clone(name), Arc::clone(group), Arc::clone(held), leases)),
+            Target::Queue { name: _, version: _ } => guarded(Arc::clone(&database), async move {
+                let (ids, deliveries) = leases.iter().map(|lease| (lease.id.as_str(), lease.delivery.as_str())).collect::<(Vec<_>, Vec<_>)>();
+                let renewing = sqlx::query_scalar::<_, Status>("SELECT zirbana.renew($1::uuid[], $2::uuid[], $3)::text").bind(ids).bind(deliveries).bind(LEASE);
+                let statuses = renewing.fetch_all(&database.pool).await?;
+                Ok(iter::zip(leases, statuses).collect())
+            }),
+            Target::Stream { name, group, from: _, held } => {
+                let (name, group, held) = (Arc::clone(name), Arc::clone(group), Arc::clone(held));
+                guarded(Arc::clone(&database), async move {
+                    let mut holding = held.lock().await;
+                    let (want, done) = holding.want.clone().unzip();
+                    let renewing = sqlx::query_scalar::<_, Status>("SELECT zirbana.renew($1, $2, $3::uuid, $4, $5, $6::uuid)::text").bind(&*name).bind(&*group).bind(holding.token.as_deref());
+                    let status = renewing.bind(LEASE).bind(want).bind(done).fetch_one(&database.pool).await?;
+                    *holding = match status {
+                        Status::Applied | Status::Busy => Group { want: None, ..mem::take(&mut *holding) },
+                        Status::Lost => Group::default(),
+                    };
+                    Ok(leases.into_iter().map(|lease| (lease, status)).collect())
+                })
+            }
         }
     }
 
-    pub(crate) fn settle(&self, ends: Vec<End>) -> BoxFuture<'static, Result<Vec<(End, Status)>, WorkerError>> {
+    pub(crate) fn settle(&self, settlements: Vec<Settlement>) -> BoxFuture<'static, Result<Vec<(Settlement, Status)>, WorkerError>> {
         let database = Arc::clone(&self.database);
         match &self.target {
-            Target::Queue { name: _ } => guarded(Arc::clone(&database), ended(database, ends)),
-            Target::Stream { name, group, from: _, held } => guarded(Arc::clone(&database), passed(database, Arc::clone(name), Arc::clone(group), Arc::clone(held), ends)),
+            Target::Queue { name: _, version: _ } => guarded(Arc::clone(&database), async move {
+                let (ids, deliveries, nexts, delays) = settlements
+                    .iter()
+                    .map(|settlement| {
+                        let (next, delay) = match settlement.next {
+                            Next::Done => ("done", None),
+                            Next::Retry(delay) => ("retry", Some(delay)),
+                            Next::Dead(Cause::Failed) => ("failed", None),
+                            Next::Dead(Cause::Attempts) => ("attempts", None),
+                            Next::Dead(Cause::Diverged) => ("diverged", None),
+                        };
+                        (settlement.lease.id.as_str(), settlement.lease.delivery.as_str(), next, delay)
+                    })
+                    .collect::<(Vec<_>, Vec<_>, Vec<_>, Vec<_>)>();
+                let settling = sqlx::query_scalar::<_, Status>("SELECT zirbana.settle($1::uuid[], $2::uuid[], $3::text[], $4::interval[])::text").bind(ids).bind(deliveries).bind(nexts).bind(delays);
+                let statuses = settling.fetch_all(&database.pool).await?;
+                Ok(iter::zip(settlements, statuses).collect())
+            }),
+            Target::Stream { name, group, from: _, held } => guarded(Arc::clone(&database), passed(database, Arc::clone(name), Arc::clone(group), Arc::clone(held), settlements)),
+        }
+    }
+
+    pub(crate) fn release(&self) -> BoxFuture<'static, Result<(), WorkerError>> {
+        let database = Arc::clone(&self.database);
+        match &self.target {
+            Target::Queue { name: _, version: _ } => Box::pin(core::future::ready(Ok(()))),
+            Target::Stream { name, group, from: _, held } => {
+                let (name, group, held) = (Arc::clone(name), Arc::clone(group), Arc::clone(held));
+                guarded(Arc::clone(&database), async move {
+                    let mut holding = held.lock().await;
+                    let (want, done) = holding.want.clone().unzip();
+                    let statement = "SELECT zirbana.renew($1, $2, $3::uuid, $4, $5, $6::uuid)::text";
+                    let releasing = holding
+                        .token
+                        .clone()
+                        .map(|token| sqlx::query_scalar::<_, Status>(statement).bind(&*name).bind(&*group).bind(token).bind(Duration::ZERO).bind(want).bind(done).fetch_one(&database.pool));
+                    OptionFuture::from(releasing).await.transpose()?;
+                    *holding = Group::default();
+                    Ok(())
+                })
+            }
         }
     }
 
     pub(crate) fn fire(&self, schedule: &str, slot: Timestamp) -> BoxFuture<'static, Result<(), WorkerError>> {
         let (database, schedule) = (Arc::clone(&self.database), schedule.to_owned());
         let name = match &self.target {
-            Target::Queue { name } | Target::Stream { name, group: _, from: _, held: _ } => Arc::clone(name),
+            Target::Queue { name, version: _ } | Target::Stream { name, group: _, from: _, held: _ } => Arc::clone(name),
         };
         guarded(Arc::clone(&self.database), async move {
             let fired = sqlx::query("SELECT zirbana.schedule($1, $2, $3)").bind(&*name).bind(schedule).bind(jiff_sqlx::Timestamp::from(slot));
@@ -258,11 +327,11 @@ impl Sender {
 
     pub async fn send(&self, name: &str, send: messages::Send) -> Result<String, WorkerError> {
         let Self(database) = self;
-        let budget = database.checked(database.budget()).await?;
+        let budget = database.budget().await?;
         let gathering = database.gathering.get_or_init(|| {
             let (asks, asked) = mpsc::unbounded_channel();
             let task = Spawned::new(database.runtime.spawn(gathered(database.pool.clone(), budget, asked)));
-            Gathering { asks, admission: Arc::new(Semaphore::new(budget as usize)), budget, task }
+            Gathering { asks, admission: Arc::new(Semaphore::new(usize::try_from(budget).unwrap_or(usize::MAX))), budget, task }
         });
         let permits = u32::try_from(send.cost(name)).map_or(gathering.budget, |cost| cost.min(gathering.budget));
         let admitted = Arc::clone(&gathering.admission).acquire_many_owned(permits).await;
@@ -272,7 +341,7 @@ impl Sender {
             Err(_closed) => {}
         }
         match answer.await {
-            Ok(answered) => answered,
+            Ok(answered) => answered.map_err(|failure| database.refusal(failure)),
             Err(_ended) => gathering.task.ended(Err(WorkerError::Ended { source: None })).await,
         }
     }
@@ -285,73 +354,73 @@ pub fn version() -> i64 { migrator().iter().map(|migration| migration.version).m
 
 pub async fn install(connection: &mut PgConnection, homes: impl IntoIterator<Item = Home<'_>>) -> Result<(), WorkerError> {
     migrator().run(&mut *connection).await?;
-    for Home { name, category, retention, senders } in homes {
-        let statement = sqlx::query("SELECT zirbana.home($1, $2, $3, $4)").bind(name).bind(category == Category::Stream).bind(retention.get()).bind(senders);
+    for Home { name, channel, retention, senders } in homes {
+        let statement = sqlx::query("SELECT zirbana.home($1, $2, $3, $4)").bind(name).bind(channel == Channel::Stream).bind(retention.get()).bind(senders);
         statement.execute(&mut *connection).await?;
     }
     Ok(())
 }
 
 pub async fn send<'executor>(executor: impl PgExecutor<'executor>, name: &str, send: &messages::Send) -> Result<String, WorkerError> {
-    Ok(carried(slice::from_ref(&(name.to_owned(), send))).fetch_one(executor).await?)
+    let messages::Send { payload, key, delay, headers } = send;
+    let statement =
+        sqlx::query_scalar::<_, String>("SELECT zirbana.send($1, $2::json, $3, $4, $5)::text").bind(name).bind(payload.get()).bind(key.as_deref()).bind(delay.map(Time::get)).bind(Json(headers));
+    Ok(statement.fetch_one(executor).await?)
+}
+
+pub async fn complete<'executor>(executor: impl PgExecutor<'executor>, id: &str, delivery: &str) -> Result<(), WorkerError> {
+    sqlx::query("SELECT zirbana.complete($1::uuid, $2::uuid)").bind(id).bind(delivery).execute(executor).await?;
+    Ok(())
 }
 
 pub async fn journal<'executor>(executor: impl PgExecutor<'executor>, call: &Call) -> Result<Reply, WorkerError> {
     match call {
         Call::Step { id, delivery, name, result } => {
             let statement =
-                sqlx::query_scalar::<_, Option<String>>("SELECT zirbana.step($1::uuid, $2::uuid, $3, $4::jsonb)::text").bind(id).bind(delivery).bind(name).bind(result.as_ref().map(|raw| raw.get()));
-            let recorded = statement.fetch_one(executor).await?;
-            let decoded = recorded.map(|text| serde_path_to_error::deserialize::<_, Box<RawValue>>(&mut serde_json::Deserializer::from_str(&text))).transpose()?;
-            Ok(Reply::Step(decoded))
+                sqlx::query_scalar::<_, Option<Json<Box<RawValue>>>>("SELECT zirbana.step($1::uuid, $2::uuid, $3, $4)").bind(id).bind(delivery).bind(name).bind(result.as_deref().map(Json));
+            Ok(Reply::Step { result: statement.fetch_one(executor).await?.map(|Json(recorded)| recorded) })
         }
         Call::Sleep { id, delivery, duration } => {
             let statement = sqlx::query_scalar::<_, bool>("SELECT zirbana.sleep($1::uuid, $2::uuid, $3)").bind(id).bind(delivery).bind(duration.get());
             Ok(Reply::Sleep(statement.fetch_one(executor).await?))
         }
         Call::Wait { id, delivery, name, timeout } => {
-            let statement = sqlx::query_scalar::<_, Option<String>>("SELECT zirbana.wait($1::uuid, $2::uuid, $3, $4)::text").bind(id).bind(delivery).bind(name).bind(timeout.get());
-            let waited = statement.fetch_one(executor).await?;
-            let decoded = waited.map(|text| serde_path_to_error::deserialize::<_, Waited>(&mut serde_json::Deserializer::from_str(&text))).transpose()?;
-            Ok(Reply::Wait(decoded))
+            let statement = sqlx::query_scalar::<_, Option<Json<Waited>>>("SELECT zirbana.wait($1::uuid, $2::uuid, $3, $4)").bind(id).bind(delivery).bind(name).bind(timeout.get());
+            Ok(Reply::Wait(statement.fetch_one(executor).await?.map(|Json(waited)| waited)))
         }
         Call::Emit { queue, name, payload } => {
             let statement = sqlx::query_scalar::<_, i32>("SELECT zirbana.emit($1, $2, $3::json)").bind(queue).bind(name).bind(payload.get());
-            Ok(Reply::Emit(statement.fetch_one(executor).await?.cast_unsigned() as usize))
+            let woken = statement.fetch_one(executor).await?;
+            Ok(Reply::Emit(usize::try_from(woken).map_err(|source| sqlx::Error::Decode(Box::new(source)))?))
         }
         Call::Key { id, name } => Ok(Reply::Key(crate::decisions::key(id, name))),
     }
 }
 
 pub async fn transfer(source: &PgPool, home: &PgPool) -> Result<Vec<Disposition>, WorkerError> {
-    #[derive(Debug, Deserialize)]
-    struct Admitted {
-        disposition: Disposition,
-    }
-    let homed = sqlx::query_scalar::<_, String>("SELECT zirbana.homed()::text").fetch_one(home).await?;
-    let taken = sqlx::query_scalar::<_, String>("SELECT zirbana.take($1::json)::text").bind(homed).fetch_one(source).await?;
-    let answers = sqlx::query_scalar::<_, String>("SELECT zirbana.admit($1::json)::text").bind(taken).fetch_one(home).await?;
-    sqlx::query("SELECT zirbana.ack($1::json)").bind(&answers).execute(source).await?;
-    let admitted: Vec<Admitted> = serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(&answers))?;
-    Ok(admitted.into_iter().map(|Admitted { disposition }| disposition).collect())
+    let Json(homed) = sqlx::query_scalar::<_, Json<Box<RawValue>>>("SELECT zirbana.homed()").fetch_one(home).await?;
+    let Json(taken) = sqlx::query_scalar::<_, Json<Box<RawValue>>>("SELECT zirbana.take($1::json)").bind(homed.get()).fetch_one(source).await?;
+    let Json(admitted) = sqlx::query_scalar::<_, Json<Vec<Admitted>>>("SELECT zirbana.admit($1::json)").bind(taken.get()).fetch_one(home).await?;
+    sqlx::query("SELECT zirbana.ack($1::jsonb::json)").bind(Json(&admitted)).execute(source).await?;
+    Ok(admitted.into_iter().map(|Admitted { id: _, accepted: _, disposition }| disposition).collect())
 }
 
 pub async fn retire(source: &PgPool, home: &PgPool) -> Result<i64, WorkerError> {
     let origin = sqlx::query_scalar::<_, String>("SELECT origin::text FROM zirbana.self").fetch_one(source).await?;
-    let (mut after, mut retired) = (None::<String>, 0);
+    let Json(marks) = sqlx::query_scalar::<_, Json<Box<RawValue>>>("SELECT zirbana.marks()").fetch_one(source).await?;
+    let mut retired = 0;
     loop {
-        let paged = sqlx::query_scalar::<_, Vec<String>>("SELECT zirbana.receipts($1::uuid, $2::uuid)::text[]").bind(&origin).bind(&after);
-        let page = paged.fetch_one(home).await?;
-        let Some(last) = page.last().cloned() else { return Ok(retired) };
-        let settled = sqlx::query_scalar::<_, Vec<String>>("SELECT zirbana.settled($1::uuid[])::text[]").bind(page).fetch_one(source).await?;
-        retired += i64::from(sqlx::query_scalar::<_, i32>("SELECT zirbana.retire($1::uuid[])").bind(settled).fetch_one(home).await?);
-        after = Some(last);
+        let pass = sqlx::query_scalar::<_, i32>("SELECT zirbana.retire($1::uuid, $2::json)").bind(&origin).bind(marks.get()).fetch_one(home).await?;
+        match pass {
+            0 => return Ok(retired),
+            gone => retired += i64::from(gone),
+        }
     }
 }
 
 pub async fn reopen(source: &PgPool, home: &PgPool) -> Result<i32, WorkerError> {
-    let homed = sqlx::query_scalar::<_, String>("SELECT zirbana.homed()::text").fetch_one(home).await?;
-    Ok(sqlx::query_scalar::<_, i32>("SELECT zirbana.reopen($1::json)").bind(homed).fetch_one(source).await?)
+    let Json(homed) = sqlx::query_scalar::<_, Json<Box<RawValue>>>("SELECT zirbana.homed()").fetch_one(home).await?;
+    Ok(sqlx::query_scalar::<_, i32>("SELECT zirbana.reopen($1::json)").bind(homed.get()).fetch_one(source).await?)
 }
 
 pub async fn sweep(pool: &PgPool) -> Result<Swept, WorkerError> {
@@ -387,20 +456,10 @@ fn migrator() -> Migrator {
 
 fn guarded<T>(database: Arc<Database>, call: impl Future<Output = Result<T, WorkerError>> + Send + 'static) -> BoxFuture<'static, Result<T, WorkerError>>
 where T: Send + 'static {
-    Box::pin(async move { database.checked(call).await })
+    Box::pin(async move { call.await.map_err(|failure| database.refusal(failure)) })
 }
 
-fn counted(attempt: i32) -> Result<NonZero<u32>, sqlx::Error> { NonZero::new(attempt.cast_unsigned()).ok_or_else(|| sqlx::Error::Decode(format!("the server leased attempt {attempt}").into())) }
-
-const fn settled(next: Next) -> (&'static str, Option<core::time::Duration>) {
-    match next {
-        Next::Done => ("done", None),
-        Next::Retry(delay) => ("retry", Some(delay)),
-        Next::Dead(Cause::Failed) => ("failed", None),
-        Next::Dead(Cause::Attempts) => ("attempts", None),
-        Next::Dead(Cause::Diverged) => ("diverged", None),
-    }
-}
+fn counted(attempt: NonZero<i32>) -> Result<NonZero<u32>, sqlx::Error> { NonZero::<u32>::try_from(attempt).map_err(|source| sqlx::Error::Decode(Box::new(source))) }
 
 fn carried<'rows>(rows: &'rows [(String, &'rows messages::Send)]) -> QueryScalar<'rows, sqlx::Postgres, String, PgArguments> {
     let (names, payloads, keys, delays, headers) = rows
@@ -419,19 +478,13 @@ fn carried<'rows>(rows: &'rows [(String, &'rows messages::Send)]) -> QueryScalar
     .bind(headers)
 }
 
-async fn leased(database: Arc<Database>, name: Arc<str>, attempts: i32, wanted: i32, version: Option<Arc<str>>) -> Result<Vec<Envelope>, WorkerError> {
-    let statement = "SELECT id, delivery, attempt, enqueued_at, headers, message FROM zirbana.lease($1, $2, $3, $4, $5)";
-    let rows = sqlx::query_as::<_, Leased>(statement).bind(&*name).bind(attempts).bind(wanted).bind(LEASE).bind(version.as_deref()).fetch_all(&database.pool).await?;
-    Ok(rows.into_iter().map(Envelope::try_from).collect::<Result<_, _>>()?)
-}
-
-async fn read(database: Arc<Database>, name: Arc<str>, group: Arc<str>, from: Origin, held: Arc<Mutex<Group>>, attempts: i32) -> Result<Vec<Envelope>, WorkerError> {
+async fn read(database: Arc<Database>, name: Arc<str>, group: Arc<str>, from: InitialPosition, held: Arc<Mutex<Group>>, attempts: i32) -> Result<Vec<Envelope>, WorkerError> {
     let mut holding = held.lock().await;
     if holding.retry.is_some_and(|until| until > Instant::now()) {
         return Ok(Vec::new());
     }
     if holding.window.is_empty() {
-        let claim = sqlx::query_scalar::<_, Option<String>>("SELECT zirbana.claim($1, $2, $3, $4)::text").bind(&*name).bind(&*group).bind(from == Origin::Start).bind(LEASE);
+        let claim = sqlx::query_scalar::<_, Option<String>>("SELECT zirbana.claim($1, $2, $3, $4)::text").bind(&*name).bind(&*group).bind(from == InitialPosition::Start).bind(LEASE);
         let Some(token) = (match holding.token.clone() {
             Some(token) => Some(token),
             None => claim.fetch_one(&database.pool).await?,
@@ -439,8 +492,10 @@ async fn read(database: Arc<Database>, name: Arc<str>, group: Arc<str>, from: Or
             return Ok(Vec::new());
         };
         let (want, done) = holding.want.clone().unzip();
+        let size = holding.took.zip(holding.busy).map_or(1, |(took, busy)| i32::try_from(took.as_micros().div_ceil(busy.as_micros().max(1))).unwrap_or(500).clamp(1, 500));
         let statement = "SELECT position, id::text, delivery::text, attempt, at, headers, payload FROM zirbana.hand($1, $2, $3::uuid, $4, $5::uuid, $6, $7, $8)";
-        let handing = sqlx::query_as::<_, Entry>(statement).bind(&*name).bind(&*group).bind(&token).bind(want).bind(done).bind(holding.from).bind(LEASE).bind(WINDOW);
+        let handing = sqlx::query_as::<_, Entry>(statement).bind(&*name).bind(&*group).bind(&token).bind(want).bind(done).bind(holding.from).bind(LEASE).bind(size);
+        let asked = Instant::now();
         let window = match handing.fetch_all(&database.pool).await.map_err(WorkerError::from) {
             Err(WorkerError::Store { code: Code::Lapsed, source: _ }) => {
                 *holding = Group::default();
@@ -448,61 +503,42 @@ async fn read(database: Arc<Database>, name: Arc<str>, group: Arc<str>, from: Or
             }
             other => other?,
         };
+        let took = asked.elapsed();
         let window = window.into_iter().map(Entry::enveloped).collect::<Result<VecDeque<_>, _>>()?;
         let reach = window.back().map(|(position, _)| position + 1);
-        *holding = Group { token: Some(token), window, want: None, from: reach.or(holding.from), retry: None, ..mem::take(&mut *holding) };
+        *holding = Group { token: Some(token), window, want: None, from: reach.or(holding.from), retry: None, took: Some(took), ..mem::take(&mut *holding) };
     }
     while let Some((position, envelope)) = holding.window.pop_front() {
         if envelope.lease.attempt.get() <= attempts.cast_unsigned() {
             holding.handed.insert(envelope.lease.delivery.clone(), position);
+            holding.since = Some(Instant::now());
             return Ok(vec![envelope]);
         }
         let token = holding.token.clone();
         let parked = sqlx::query("SELECT zirbana.park($1, $2, $3::uuid, $4, $5::uuid, 'attempts')").bind(&*name).bind(&*group).bind(token).bind(position).bind(&envelope.lease.delivery);
-        parked.execute(&database.pool).await?;
+        match parked.execute(&database.pool).await.map_err(WorkerError::from) {
+            Ok(_) => {}
+            Err(WorkerError::Store { code: Code::Lapsed, source: _ }) => {
+                *holding = Group::default();
+                return Ok(Vec::new());
+            }
+            Err(failure) => return Err(failure),
+        }
     }
     Ok(Vec::new())
 }
 
-async fn renewed(database: Arc<Database>, leases: Vec<Lease>) -> Result<Vec<(Lease, Status)>, WorkerError> {
-    let (ids, deliveries) = leases.iter().map(|lease| (lease.id.as_str(), lease.delivery.as_str())).collect::<(Vec<_>, Vec<_>)>();
-    let statement = sqlx::query_scalar::<_, Status>("SELECT zirbana.renew($1::uuid[], $2::uuid[], $3)::text").bind(ids).bind(deliveries).bind(LEASE);
-    let statuses = statement.fetch_all(&database.pool).await?;
-    Ok(iter::zip(leases, statuses).collect())
-}
-
-async fn extended(database: Arc<Database>, name: Arc<str>, group: Arc<str>, held: Arc<Mutex<Group>>, leases: Vec<Lease>) -> Result<Vec<(Lease, Status)>, WorkerError> {
-    let mut holding = held.lock().await;
-    let (want, done) = holding.want.clone().unzip();
-    let statement =
-        sqlx::query_scalar::<_, Status>("SELECT zirbana.renew($1, $2, $3::uuid, $4, $5, $6::uuid)::text").bind(&*name).bind(&*group).bind(holding.token.as_deref()).bind(LEASE).bind(want).bind(done);
-    let status = statement.fetch_one(&database.pool).await?;
-    match status {
-        Status::Applied | Status::Busy => holding.want = None,
-        Status::Lost => *holding = Group::default(),
-    }
-    Ok(leases.into_iter().map(|lease| (lease, status)).collect())
-}
-
-async fn ended(database: Arc<Database>, ends: Vec<End>) -> Result<Vec<(End, Status)>, WorkerError> {
-    let (ids, deliveries, nexts, delays) =
-        ends.iter().map(|end| (end.lease.id.as_str(), end.lease.delivery.as_str(), settled(end.next).0, settled(end.next).1)).collect::<(Vec<_>, Vec<_>, Vec<_>, Vec<_>)>();
-    let statement = sqlx::query_scalar::<_, Status>("SELECT zirbana.settle($1::uuid[], $2::uuid[], $3::text[], $4::interval[])::text").bind(ids).bind(deliveries).bind(nexts).bind(delays);
-    let statuses = statement.fetch_all(&database.pool).await?;
-    Ok(iter::zip(ends, statuses).collect())
-}
-
-async fn passed(database: Arc<Database>, name: Arc<str>, group: Arc<str>, held: Arc<Mutex<Group>>, ends: Vec<End>) -> Result<Vec<(End, Status)>, WorkerError> {
+async fn passed(database: Arc<Database>, name: Arc<str>, group: Arc<str>, held: Arc<Mutex<Group>>, settlements: Vec<Settlement>) -> Result<Vec<(Settlement, Status)>, WorkerError> {
     let mut holding = held.lock().await;
     let mut answered = Vec::new();
-    for end in ends {
-        let Some(position) = holding.handed.get(&end.lease.delivery).copied() else {
-            answered.push((end, Status::Lost));
+    for settlement in settlements {
+        let Some(position) = holding.handed.get(&settlement.lease.delivery).copied() else {
+            answered.push((settlement, Status::Lost));
             continue;
         };
-        let status = match end.next {
+        let status = match settlement.next {
             Next::Done => {
-                holding.want = Some((position + 1, end.lease.delivery.clone()));
+                holding.want = Some((position + 1, settlement.lease.delivery.clone()));
                 Status::Applied
             }
             Next::Retry(delay) => {
@@ -510,24 +546,28 @@ async fn passed(database: Arc<Database>, name: Arc<str>, group: Arc<str>, held: 
                 (holding.from, holding.retry) = (Some(position), Instant::now().checked_add(delay));
                 Status::Applied
             }
-            Next::Dead(cause) => parked(&database, &name, &group, &mut holding, position, &end.lease.delivery, cause).await?,
+            Next::Dead(cause) => parked(&database, &name, &group, &mut holding, position, &settlement.lease.delivery, cause).await?,
         };
-        holding.handed.remove(&end.lease.delivery);
-        answered.push((end, status));
+        holding.busy = holding.since.take().map(|since| since.elapsed()).or(holding.busy);
+        holding.handed.remove(&settlement.lease.delivery);
+        answered.push((settlement, status));
     }
     Ok(answered)
 }
 
 async fn parked(database: &Database, name: &str, group: &str, holding: &mut Group, position: i64, delivery: &str, cause: Cause) -> Result<Status, WorkerError> {
-    let (want, done) = holding.want.take().unzip();
-    let token = holding.token.as_deref();
-    let flushed = sqlx::query_scalar::<_, Status>("SELECT zirbana.renew($1, $2, $3::uuid, $4, $5, $6::uuid)::text").bind(name).bind(group).bind(token).bind(LEASE).bind(want).bind(done);
-    let parking = sqlx::query("SELECT zirbana.park($1, $2, $3::uuid, $4, $5::uuid, $6::zirbana.cause)").bind(name).bind(group).bind(token).bind(position).bind(delivery).bind(cause.to_string());
-    let parked = match flushed.fetch_one(&database.pool).await? {
-        Status::Applied | Status::Busy => parking.execute(&database.pool).await.map_err(WorkerError::from),
-        Status::Lost => return Ok(Status::Lost),
-    };
-    match parked {
+    let (want, done) = holding.want.clone().unzip();
+    let token = holding.token.clone();
+    let flushed = sqlx::query_scalar::<_, Status>("SELECT zirbana.renew($1, $2, $3::uuid, $4, $5, $6::uuid)::text").bind(name).bind(group).bind(&token).bind(LEASE).bind(want).bind(done);
+    match flushed.fetch_one(&database.pool).await? {
+        Status::Applied | Status::Busy => holding.want = None,
+        Status::Lost => {
+            *holding = Group::default();
+            return Ok(Status::Lost);
+        }
+    }
+    let parking = sqlx::query("SELECT zirbana.park($1, $2, $3::uuid, $4, $5::uuid, $6::zirbana.cause)").bind(name).bind(group).bind(&token).bind(position).bind(delivery).bind(cause.to_string());
+    match parking.execute(&database.pool).await.map_err(WorkerError::from) {
         Ok(_) => Ok(Status::Applied),
         Err(WorkerError::Store { code: Code::Lapsed, source: _ }) => Ok(Status::Lost),
         Err(failure) => Err(failure),

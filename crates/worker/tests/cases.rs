@@ -2,7 +2,8 @@ use core::assert_matches;
 use core::time::Duration;
 use std::collections::BTreeMap;
 
-use serde::de::DeserializeOwned;
+use serde::Deserialize;
+use serde_path_to_error::Track;
 use tokio::time::Instant;
 use zirbana_worker::{Answer, Code, Complete, Envelope, Outcome, Poll, Reply, Send, Waited, Worker, WorkerError};
 
@@ -44,9 +45,11 @@ pub(crate) enum Failed {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn message<T>(text: &str) -> Result<T, serde_path_to_error::Error<serde_json::Error>>
-where T: DeserializeOwned {
-    serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(text))
+pub(crate) fn decoded<'text, T>(text: &'text str) -> Result<T, serde_path_to_error::Error<serde_json::Error>>
+where T: Deserialize<'text> {
+    let (mut json, mut track) = (serde_json::Deserializer::from_str(text), Track::new());
+    let read = T::deserialize(serde_path_to_error::Deserializer::new(&mut json, &mut track)).and_then(|value| json.end().map(|()| value));
+    read.map_err(|source| serde_path_to_error::Error::new(track.path(), source))
 }
 
 pub(crate) async fn work(worker: &Worker) -> Result<Envelope, Failed> {
@@ -63,7 +66,7 @@ pub(crate) async fn completed(worker: &Worker, envelope: &Envelope, outcome: Out
 pub(crate) async fn called(worker: &Worker, envelope: &Envelope, call: &str) -> Result<Reply, Failed> {
     let (id, delivery) = (&envelope.lease.id, &envelope.lease.delivery);
     let text = call.replace("<id>", id).replace("<delivery>", delivery);
-    Ok(worker.call(message(&text)?).await?)
+    Ok(worker.call(decoded(&text)?).await?)
 }
 
 fn kept(envelopes: Vec<Envelope>) -> Vec<(String, u32, BTreeMap<String, String>)> {
@@ -72,8 +75,8 @@ fn kept(envelopes: Vec<Envelope>) -> Vec<(String, u32, BTreeMap<String, String>)
 
 fn recorded(reply: &Reply) -> Option<String> {
     match reply {
-        Reply::Step(Some(result)) | Reply::Wait(Some(Waited::Event(result))) => message::<serde_json::Value>(result.get()).ok().map(|value| value.to_string()),
-        Reply::Step(None) | Reply::Sleep(_) | Reply::Wait(Some(Waited::Timeout) | None) | Reply::Emit(_) | Reply::Key(_) => None,
+        Reply::Step { result: Some(result) } | Reply::Wait(Some(Waited::Event(result))) => decoded::<serde_json::Value>(result.get()).ok().map(|value| value.to_string()),
+        Reply::Step { result: None } | Reply::Sleep(_) | Reply::Wait(Some(Waited::Timeout) | None) | Reply::Emit(_) | Reply::Key(_) => None,
     }
 }
 
@@ -81,10 +84,10 @@ fn recorded(reply: &Reply) -> Option<String> {
 
 pub(crate) async fn ready_work_goes_out_in_the_order_it_grows_visible_then_in_the_order_it_was_sent(store: &impl Opening) -> Result<(), Failed> {
     let (worker, queue) = store.opened("").await?;
-    let late = queue.send(message(r#"{"payload":{"n":0},"delay":"2s"}"#)?).await?;
+    let late = queue.send(decoded(r#"{"payload":{"n":0},"delay":"2s"}"#)?).await?;
     let mut sent = Vec::new();
     for count in 1..=3 {
-        sent.push(queue.send(message(&format!(r#"{{"payload":{{"n":{count}}}}}"#))?).await?);
+        sent.push(queue.send(decoded(&format!(r#"{{"payload":{{"n":{count}}}}}"#))?).await?);
     }
     sent.push(late);
     let mut handed = Vec::new();
@@ -97,11 +100,11 @@ pub(crate) async fn ready_work_goes_out_in_the_order_it_grows_visible_then_in_th
 
 pub(crate) async fn keyed_send_joins_the_work_its_key_holds_until_that_work_ends(store: &impl Opening, outcome: Outcome) -> Result<(), Failed> {
     let (worker, queue) = store.opened("").await?;
-    let first = queue.send(message(r#"{"payload":{"n":1},"key":"<key>"}"#)?).await?;
+    let first = queue.send(decoded(r#"{"payload":{"n":1},"key":"<key>"}"#)?).await?;
     let held = work(&worker).await?;
-    let joined = queue.send(message(r#"{"payload":{"n":2},"key":"<key>"}"#)?).await?;
+    let joined = queue.send(decoded(r#"{"payload":{"n":2},"key":"<key>"}"#)?).await?;
     completed(&worker, &held, outcome).await?;
-    let fresh = queue.send(message(r#"{"payload":{"n":3},"key":"<key>"}"#)?).await?;
+    let fresh = queue.send(decoded(r#"{"payload":{"n":3},"key":"<key>"}"#)?).await?;
     assert_eq!((joined == first, fresh == first), (true, false), "a send of its key while its work runs, then one after it ended by {outcome:?}");
     assert_eq!(work(&worker).await?.lease.id, fresh, "the read after the work ended by {outcome:?}");
     Ok(())
@@ -109,7 +112,7 @@ pub(crate) async fn keyed_send_joins_the_work_its_key_holds_until_that_work_ends
 
 pub(crate) async fn completion_naming_a_delivery_no_lease_holds_is_refused_and_changes_nothing(store: &impl Opening) -> Result<(), Failed> {
     let (worker, queue) = store.opened("").await?;
-    queue.send(message(r#"{"payload":{}}"#)?).await?;
+    queue.send(decoded(r#"{"payload":{}}"#)?).await?;
     let held = work(&worker).await?;
     let stranger = Complete { id: held.lease.id.clone(), delivery: "01a2127a-0000-7000-8000-000000000000".to_owned(), outcome: Outcome::Failed };
     let refused = worker.complete(stranger).await.map_err(|failure| failure.code());
@@ -120,7 +123,7 @@ pub(crate) async fn completion_naming_a_delivery_no_lease_holds_is_refused_and_c
 
 pub(crate) async fn retry_reads_the_work_again_and_its_last_attempt_kills_it_with_cause_attempts(store: &impl Opening) -> Result<(), Failed> {
     let (worker, queue) = store.opened(r#","retry":{"attempts":2}"#).await?;
-    let id = queue.send(message(r#"{"payload":{"n":1},"headers":{"tenant":"<tenant>"}}"#)?).await?;
+    let id = queue.send(decoded(r#"{"payload":{"n":1},"headers":{"tenant":"<tenant>"}}"#)?).await?;
     let first = work(&worker).await?;
     completed(&worker, &first, Outcome::Retry { delay: None }).await?;
     let second = work(&worker).await?;
@@ -134,10 +137,10 @@ pub(crate) async fn retry_reads_the_work_again_and_its_last_attempt_kills_it_wit
 pub(crate) async fn step_returns_its_first_result_to_its_replay_and_a_step_renamed_on_replay_diverges(store: &impl Opening) -> Result<(), Failed> {
     const STEP: &str = r#"{"step":{"id":"<id>","delivery":"<delivery>","name":"charge","result":{"id":"<charge>"}}}"#;
     let (worker, queue) = store.opened("").await?;
-    queue.send(message(r#"{"payload":{}}"#)?).await?;
+    queue.send(decoded(r#"{"payload":{}}"#)?).await?;
     let first = work(&worker).await?;
     let unrecorded = called(&worker, &first, r#"{"step":{"id":"<id>","delivery":"<delivery>","name":"charge"}}"#).await?;
-    assert_matches!(unrecorded, Reply::Step(None), "a step's first call, with no result yet recorded");
+    assert_matches!(unrecorded, Reply::Step { result: None }, "a step's first call, with no result yet recorded");
     let charged = called(&worker, &first, &STEP.replace("<charge>", "ch_1")).await?;
     let slept = called(&worker, &first, r#"{"sleep":{"id":"<id>","delivery":"<delivery>","duration":"1s"}}"#).await?;
     let replay = work(&worker).await?;
@@ -150,20 +153,44 @@ pub(crate) async fn step_returns_its_first_result_to_its_replay_and_a_step_renam
     Ok(())
 }
 
+pub(crate) async fn step_recorded_as_null_answers_null_to_its_replay(store: &impl Opening) -> Result<(), Failed> {
+    let (worker, queue) = store.opened("").await?;
+    queue.send(decoded(r#"{"payload":{}}"#)?).await?;
+    let first = work(&worker).await?;
+    called(&worker, &first, r#"{"step":{"id":"<id>","delivery":"<delivery>","name":"notify","result":null}}"#).await?;
+    completed(&worker, &first, Outcome::Retry { delay: None }).await?;
+    let replay = work(&worker).await?;
+    let replayed = called(&worker, &replay, r#"{"step":{"id":"<id>","delivery":"<delivery>","name":"notify"}}"#).await?;
+    assert_matches!(replayed, Reply::Step { result: Some(result) } if result.get() == "null", "a step whose first call recorded `null`, looked up on its replay");
+    Ok(())
+}
+
 pub(crate) async fn wait_suspends_its_run_until_an_emission_of_its_name_wakes_it_with_the_event<O>(store: &O) -> Result<(), Failed>
 where O: Opening {
     const WAIT: &str = r#"{"wait":{"id":"<id>","delivery":"<delivery>","name":"approved:1","timeout":"1h"}}"#;
     let (worker, queue) = store.opened("").await?;
-    queue.send(message(r#"{"payload":{}}"#)?).await?;
+    queue.send(decoded(r#"{"payload":{}}"#)?).await?;
     let first = work(&worker).await?;
     let suspended = called(&worker, &first, WAIT).await?;
     let emission = format!(r#"{{"emit":{{"queue":"{}","name":"approved:1","payload":{{"by":"ana"}}}}}}"#, O::QUEUE);
-    let woken = worker.call(message(&emission)?).await?;
-    let start = Instant::now();
-    let replay = work(&worker).await?;
-    let waking = start.elapsed();
+    let replaying = async {
+        let replay = work(&worker).await;
+        (replay, Instant::now())
+    };
+    let emitting = async {
+        tokio::task::yield_now().await;
+        let woken = worker.call(decoded(&emission)?).await?;
+        Ok::<_, Failed>((woken, Instant::now()))
+    };
+    let ((replay, replayed_at), emitted) = tokio::join!(replaying, emitting);
+    let ((woken, emitted_at), replay) = (emitted?, replay?);
     let waited = called(&worker, &replay, WAIT).await?;
     assert_matches!((suspended, woken), (Reply::Wait(None), Reply::Emit(1)), "a wait with no event suspends, and the emission wakes its one run");
-    assert_eq!((recorded(&waited), waking < Duration::from_mins(1)), (Some(r#"{"by":"ana"}"#.to_owned()), true), "the run the emission woke, long before its one-hour deadline, answers the event");
+    let waking = replayed_at.duration_since(emitted_at);
+    assert_eq!(
+        (recorded(&waited), waking < Duration::from_mins(1)),
+        (Some(r#"{"by":"ana"}"#.to_owned()), true),
+        "the poll open across the emission takes the run it woke, long before its one-hour deadline"
+    );
     Ok(())
 }

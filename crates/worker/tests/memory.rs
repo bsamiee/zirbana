@@ -5,9 +5,9 @@ use rstest::rstest;
 use tokio::runtime::Builder;
 use tokio::time::error::Elapsed;
 use tokio::time::{self, Instant};
-use zirbana_worker::{Answer, Cancel, Code, Lease, Outcome, Poll, Reason, Reply, Time, Worker, WorkerError};
+use zirbana_worker::{Answer, Cancel, Code, Lease, Operation, OperationKind, Outcome, Poll, Reason, Reply, Time, Worker, WorkerError};
 
-use crate::cases::{self, Failed, ONE, Opening as _, called, completed, message, work};
+use crate::cases::{self, Failed, ONE, Opening as _, called, completed, decoded, work};
 use crate::{Memory, memory};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
@@ -67,13 +67,30 @@ async fn wait_suspends_its_run_until_an_emission_of_its_name_wakes_it_with_the_e
     cases::wait_suspends_its_run_until_an_emission_of_its_name_wakes_it_with_the_event(&Memory).await
 }
 
+#[tokio::test(start_paused = true)]
+async fn step_recorded_as_null_answers_null_to_its_replay() -> Result<(), Failed> { cases::step_recorded_as_null_answers_null_to_its_replay(&Memory).await }
+
+#[tokio::test(start_paused = true)]
+async fn replay_meeting_another_step_names_both_operations_by_kind_and_name() -> Result<(), Failed> {
+    let (worker, queue) = Memory.opened("").await?;
+    queue.send(decoded(EMPTY)?).await?;
+    let first = work(&worker).await?;
+    called(&worker, &first, r#"{"step":{"id":"<id>","delivery":"<delivery>","name":"charge","result":{}}}"#).await?;
+    completed(&worker, &first, Outcome::Retry { delay: None }).await?;
+    let replay = work(&worker).await?;
+    let renamed = called(&worker, &replay, r#"{"step":{"id":"<id>","delivery":"<delivery>","name":"refund"}}"#).await;
+    let (charge, refund) = (Operation { kind: OperationKind::Step, name: "charge".to_owned() }, Operation { kind: OperationKind::Step, name: "refund".to_owned() });
+    assert_matches!(renamed, Err(Failed::Worker(WorkerError::Diverged { id: _, recorded, met })) if (&recorded, &met) == (&charge, &refund), "a replay meeting `refund` where its run recorded `charge`");
+    Ok(())
+}
+
 // --- [TIMING]
 
 #[tokio::test(start_paused = true)]
 async fn retry_waits_a_second_doubling_to_its_cap_with_no_jitter() -> Result<(), Failed> {
     let start = Instant::now();
     let (worker, queue) = Memory.opened(r#","retry":{"attempts":6,"cap":"2s"}"#).await?;
-    queue.send(message(EMPTY)?).await?;
+    queue.send(decoded(EMPTY)?).await?;
     let (thrown, stated) = (Outcome::Retry { delay: None }, Outcome::Retry { delay: Time::new(Duration::from_secs(3)) });
     let mut reads = Vec::new();
     for outcome in [thrown, thrown, thrown, stated, thrown] {
@@ -89,8 +106,8 @@ async fn retry_waits_a_second_doubling_to_its_cap_with_no_jitter() -> Result<(),
 async fn handler_is_cancelled_at_its_timeout_and_its_lease_decides_until_it_lapses_at_its_end() -> Result<(), Failed> {
     let start = Instant::now();
     let (worker, queue) = Memory.opened(r#","timeout":"10s""#).await?;
-    queue.send(message(EMPTY)?).await?;
-    queue.send(message(EMPTY)?).await?;
+    queue.send(decoded(EMPTY)?).await?;
+    queue.send(decoded(EMPTY)?).await?;
     let (inside, lapsing) = (work(&worker).await?, work(&worker).await?);
     let (first, at) = heard(&worker, NONE, start).await?;
     let (second, _) = heard(&worker, NONE, start).await?;
@@ -116,8 +133,8 @@ async fn handler_is_cancelled_at_its_timeout_and_its_lease_decides_until_it_laps
 async fn read_past_its_attempts_hands_the_work_to_no_handler_kills_it_and_hands_out_the_next_due() -> Result<(), Failed> {
     let start = Instant::now();
     let (worker, queue) = Memory.opened(r#","timeout":"10s","retry":{"attempts":2}"#).await?;
-    let spent = queue.send(message(r#"{"payload":{"n":1}}"#)?).await?;
-    let behind = queue.send(message(r#"{"payload":{"n":2},"delay":"1m"}"#)?).await?;
+    let spent = queue.send(decoded(r#"{"payload":{"n":1}}"#)?).await?;
+    let behind = queue.send(decoded(r#"{"payload":{"n":2},"delay":"1m"}"#)?).await?;
     for at in [0, 30] {
         let held = work(&worker).await?;
         let read_at = start.elapsed();
@@ -136,7 +153,7 @@ async fn read_past_its_attempts_hands_the_work_to_no_handler_kills_it_and_hands_
 async fn dead_work_stays_readable_for_its_queues_retention() -> Result<(), Failed> {
     let start = Instant::now();
     let (worker, queue) = Memory.opened("").await?;
-    queue.send(message(EMPTY)?).await?;
+    queue.send(decoded(EMPTY)?).await?;
     let held = work(&worker).await?;
     time::sleep(Duration::from_secs(1)).await;
     completed(&worker, &held, Outcome::Failed).await?;
@@ -147,15 +164,37 @@ async fn dead_work_stays_readable_for_its_queues_retention() -> Result<(), Faile
     Ok(())
 }
 
+#[tokio::test(start_paused = true)]
+async fn buffered_work_handed_past_its_timeout_is_cancelled_as_it_is_handed() -> Result<(), Failed> {
+    let start = Instant::now();
+    let (worker, queue) = Memory.opened(r#","timeout":"2s""#).await?;
+    queue.send(decoded(EMPTY)?).await?;
+    queue.send(decoded(EMPTY)?).await?;
+    let Answer::Work(first) = worker.poll(Poll { slots: 2 }).await? else { return Err(Failed::Setup { reason: "a poll of two slots took no work" }) };
+    completed(&worker, &first, Outcome::Completed).await?;
+    let handing = async {
+        time::sleep_until(start + Duration::from_secs(3)).await;
+        work(&worker).await
+    };
+    let (heard, late) = tokio::join!(heard(&worker, NONE, start), handing);
+    let ((answer, at), late) = (heard?, late?);
+    assert_eq!(
+        (cancelled(answer), at),
+        (Some(cancel(&late.lease, Reason::Timeout)), Duration::from_secs(3)),
+        "work leased at 0 s with a timeout of 2 s, buffered until a poll at 3 s, beside a poll of no slot open since 0 s"
+    );
+    Ok(())
+}
+
 // --- [POLLS]
 
 #[tokio::test(start_paused = true)]
 async fn poll_with_no_free_slot_takes_no_work_and_still_hears_a_cancel() -> Result<(), Failed> {
     let start = Instant::now();
     let (worker, queue) = Memory.opened(r#","timeout":"130s""#).await?;
-    queue.send(message(EMPTY)?).await?;
+    queue.send(decoded(EMPTY)?).await?;
     let running = work(&worker).await?;
-    let waiting = queue.send(message(EMPTY)?).await?;
+    let waiting = queue.send(decoded(EMPTY)?).await?;
     let (answer, at) = heard(&worker, NONE, start).await?;
     assert_eq!((cancelled(answer), at), (Some(cancel(&running.lease, Reason::Timeout)), Duration::from_secs(130)), "a poll of no slot, {waiting} waiting");
     assert_eq!(work(&worker).await?.lease.id, waiting, "a poll of one slot, at the cancel");
@@ -166,7 +205,7 @@ async fn poll_with_no_free_slot_takes_no_work_and_still_hears_a_cancel() -> Resu
 async fn poll_dropped_before_its_answer_leases_nothing_and_one_dropped_after_hands_its_work_to_the_next_poll() -> Result<(), Failed> {
     let start = Instant::now();
     let (worker, queue) = Memory.opened(r#","timeout":"10s""#).await?;
-    let id = queue.send(message(EMPTY)?).await?;
+    let id = queue.send(decoded(EMPTY)?).await?;
     assert_matches!(time::timeout(Duration::ZERO, worker.poll(ONE)).await, Err(Elapsed { .. }), "setup: a poll dropped once it was asked");
     time::sleep(Duration::from_secs(5)).await;
     let mut unread = Box::pin(worker.poll(ONE));
@@ -186,16 +225,16 @@ async fn poll_dropped_before_its_answer_leases_nothing_and_one_dropped_after_han
 async fn shutdown_cancels_running_work_at_its_grace_end_releases_it_and_answers_every_later_poll_as_ended() -> Result<(), Failed> {
     let start = Instant::now();
     let (worker, queue) = Memory.opened("").await?;
-    queue.send(message(EMPTY)?).await?;
+    queue.send(decoded(EMPTY)?).await?;
     let running = work(&worker).await?;
     time::sleep(Duration::from_secs(1)).await;
-    worker.shutdown(message(r#"{"grace":"5s"}"#)?);
+    worker.shutdown(decoded(r#"{"grace":"5s"}"#)?);
     let (answer, at) = heard(&worker, NONE, start).await?;
     let (ended, _) = heard(&worker, ONE, start).await?;
     let (later, _) = heard(&worker, ONE, start).await?;
     assert_eq!((cancelled(answer), at), (Some(cancel(&running.lease, Reason::Shutdown)), Duration::from_secs(6)), "asked at 1 s for a grace of 5 s");
     assert_matches!((ended, later), (Answer::Shutdown, Answer::Shutdown), "the poll after the cancel, and one once the task ended");
-    assert_matches!(queue.send(message(EMPTY)?).await, Err(WorkerError::Ended { source: None }), "a send once the task ended");
+    assert_matches!(queue.send(decoded(EMPTY)?).await, Err(WorkerError::Ended { source: None }), "a send once the task ended");
     Ok(())
 }
 
@@ -203,9 +242,9 @@ async fn shutdown_cancels_running_work_at_its_grace_end_releases_it_and_answers_
 async fn work_completed_inside_a_grace_ends_the_open_poll_at_its_completion() -> Result<(), Failed> {
     let start = Instant::now();
     let (worker, queue) = Memory.opened("").await?;
-    queue.send(message(EMPTY)?).await?;
+    queue.send(decoded(EMPTY)?).await?;
     let running = work(&worker).await?;
-    worker.shutdown(message(r#"{"grace":"30s"}"#)?);
+    worker.shutdown(decoded(r#"{"grace":"30s"}"#)?);
     let completing = async {
         time::sleep(Duration::from_secs(5)).await;
         completed(&worker, &running, Outcome::Completed).await
@@ -216,12 +255,31 @@ async fn work_completed_inside_a_grace_ends_the_open_poll_at_its_completion() ->
     Ok(())
 }
 
+#[tokio::test(start_paused = true)]
+async fn shutdown_waits_for_a_handler_cancelled_at_its_timeout_to_settle_inside_the_grace() -> Result<(), Failed> {
+    let start = Instant::now();
+    let (worker, queue) = Memory.opened(r#","timeout":"10s""#).await?;
+    queue.send(decoded(EMPTY)?).await?;
+    let running = work(&worker).await?;
+    let (timed, _) = heard(&worker, NONE, start).await?;
+    time::sleep_until(start + Duration::from_secs(11)).await;
+    worker.shutdown(decoded(r#"{"grace":"5s"}"#)?);
+    let settling = async {
+        time::sleep_until(start + Duration::from_secs(12)).await;
+        completed(&worker, &running, Outcome::Failed).await
+    };
+    let (ended, settled) = tokio::join!(heard(&worker, NONE, start), settling);
+    assert_eq!(cancelled(timed), Some(cancel(&running.lease, Reason::Timeout)), "setup: the handler's timeout at 10 s");
+    assert_matches!((ended?, settled), ((Answer::Shutdown, at), Ok(())) if at == Duration::from_secs(12), "a shutdown asked at 11 s, its cancelled handler failing at 12 s inside the grace");
+    Ok(())
+}
+
 // --- [KEYS]
 
 #[tokio::test(start_paused = true)]
 async fn key_is_the_md5_of_its_job_and_name_written_as_a_uuid() -> Result<(), Failed> {
     let (worker, _queue) = Memory.opened("").await?;
-    let key = worker.call(message(r#"{"key":{"id":"1","name":"post"}}"#)?).await?;
+    let key = worker.call(decoded(r#"{"key":{"id":"1","name":"post"}}"#)?).await?;
     assert_matches!(key, Reply::Key(text) if text == "054f0f7a-ddbd-c885-6ad0-180970057f4e", "md5 of `1/key:post`");
     Ok(())
 }
@@ -232,7 +290,7 @@ async fn key_is_the_md5_of_its_job_and_name_written_as_a_uuid() -> Result<(), Fa
 fn worker_opened_outside_every_runtime_runs_on_the_cores_own() -> Result<(), Failed> {
     let (worker, queue) = memory("")?;
     let awaiting = Builder::new_current_thread().build().map_err(|_unbuilt| Failed::Setup { reason: "no runtime to await on" })?;
-    let (id, held) = awaiting.block_on(async { Ok::<_, Failed>((queue.send(message(EMPTY)?).await?, work(&worker).await?)) })?;
+    let (id, held) = awaiting.block_on(async { Ok::<_, Failed>((queue.send(decoded(EMPTY)?).await?, work(&worker).await?)) })?;
     assert_eq!(held.lease.id, id, "a send and a poll of a worker opened with no runtime current");
     Ok(())
 }
@@ -253,7 +311,7 @@ fn worker_whose_runtime_shut_down_answers_its_poll_with_the_end_of_its_task() ->
 #[cfg(not(feature = "postgres"))]
 #[test]
 fn worker_on_the_postgresql_store_is_refused_where_the_build_leaves_it_out() -> Result<(), Failed> {
-    let opened = Worker::open(message(r#"{"source":{"queue":{"store":"postgres","url":"postgres://127.0.0.1:1/none","name":"uploads"}}}"#)?);
+    let opened = Worker::open(decoded(r#"{"source":{"queue":{"store":"postgres","url":"postgres://127.0.0.1:1/none","name":"uploads"}}}"#)?);
     assert_matches!(opened, Err(WorkerError::Unbuilt), "a build with no `postgres` feature");
     Ok(())
 }
