@@ -1,11 +1,12 @@
 use core::assert_matches;
 use core::time::Duration;
 
+use jiff::{SignedDuration, Timestamp};
 use rstest::rstest;
 use tokio::runtime::Builder;
 use tokio::time::error::Elapsed;
 use tokio::time::{self, Instant};
-use zirbana_worker::{Answer, Cancel, Code, Lease, Operation, OperationKind, Outcome, Poll, Reason, Reply, Time, Worker, WorkerError};
+use zirbana_worker::{Answer, Cancel, Code, Lease, Opened, Operation, OperationKind, Outcome, Poll, Reason, Reply, Time, Worker, WorkerError};
 
 use crate::cases::{self, Failed, ONE, Opening as _, called, completed, decoded, work};
 use crate::{Memory, memory};
@@ -183,6 +184,36 @@ async fn buffered_work_handed_past_its_timeout_is_cancelled_as_it_is_handed() ->
         (Some(cancel(&late.lease, Reason::Timeout)), Duration::from_secs(3)),
         "work leased at 0 s with a timeout of 2 s, buffered until a poll at 3 s, beside a poll of no slot open since 0 s"
     );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_answers_once_each_call_of_its_handlers_has_answered() -> Result<(), Failed> { cases::shutdown_answers_once_each_call_of_its_handlers_has_answered(&Memory).await }
+
+#[tokio::test(start_paused = true)]
+async fn schedule_over_a_memory_queue_enqueues_its_newest_slot_at_its_open() -> Result<(), Failed> {
+    let opened = Worker::open(decoded(r#"{"source":{"schedule":{"cron":"* * * * *","into":{"store":"memory"}}}}"#)?)?;
+    let Opened::Memory(worker, _queue) = opened else { return Err(Failed::Setup { reason: "a memory schedule opened another store" }) };
+    let slot = decoded::<Timestamp>(work(&worker).await?.payload.get())?;
+    let since = Timestamp::now().duration_since(slot);
+    assert_eq!((since.is_negative(), since < SignedDuration::from_mins(1)), (false, true), "the newest minute at or before now, {since:#} before it");
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn work_left_unread_past_its_timeout_is_cancelled_and_handed_again_only_once_its_lease_lapses() -> Result<(), Failed> {
+    let start = Instant::now();
+    let (worker, queue) = Memory.opened(r#","timeout":"2s""#).await?;
+    queue.send(decoded(EMPTY)?).await?;
+    let mut unread = Box::pin(worker.poll(ONE));
+    assert_matches!(time::timeout(Duration::ZERO, unread.as_mut()).await, Err(Elapsed { .. }), "setup: a poll asked at 0 s");
+    time::sleep_until(start + Duration::from_secs(3)).await;
+    drop(unread);
+    let (answer, _) = heard(&worker, ONE, start).await?;
+    let again = work(&worker).await?;
+    let lease = Lease { attempt: core::num::NonZero::<u32>::MIN, ..again.lease.clone() };
+    assert_eq!(cancelled(answer).map(|cancel| cancel.reason), Some(Reason::Timeout), "setup: the unread work's timeout at 2 s");
+    assert_eq!((again.lease.attempt.get(), start.elapsed()), (2, Duration::from_secs(30)), "work answered at 0 s and dropped unread at 3 s, read again as its lease of {lease:?} lapses");
     Ok(())
 }
 

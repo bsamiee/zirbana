@@ -38,11 +38,13 @@ pub enum InitialPosition {
 pub struct Time(Duration);
 
 impl Time {
+    const MOST: Duration = Duration::from_micros(i64::MAX.cast_unsigned());
+
     #[must_use]
     pub const fn new(length: Duration) -> Option<Self> {
         match length {
             Duration::ZERO => None,
-            _ if length.subsec_nanos().is_multiple_of(1_000) => Some(Self(length)),
+            _ if length.subsec_nanos().is_multiple_of(1_000) && length.as_micros() <= Self::MOST.as_micros() => Some(Self(length)),
             _ => None,
         }
     }
@@ -238,9 +240,11 @@ pub struct Send {
 impl Send {
     #[cfg_attr(not(feature = "postgres"), expect(dead_code, reason = "The PostgreSQL store alone gathers sends into statements bounded by their cost"))]
     pub(crate) fn cost(&self, name: &str) -> usize {
-        let Self { payload, key, delay: _, headers } = self;
-        let carried = headers.iter().map(|(header, text)| header.len() + text.len()).sum::<usize>();
-        name.len() + payload.get().len() + key.as_ref().map_or(0, String::len) + carried
+        let Self { payload, key, delay, headers } = self;
+        #[expect(clippy::expect_used, reason = "A map of text by text serializes as JSON for every value")]
+        let carried = serde_json::to_vec(headers).expect("headers written as JSON").len();
+        let interval = delay.map_or(0, |_| size_of::<[i64; 2]>());
+        name.len() + payload.get().len() + key.as_ref().map_or(0, String::len) + carried + interval
     }
 }
 

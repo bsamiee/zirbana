@@ -163,6 +163,13 @@ impl Handler {
             Self::Buffered(_) | Self::Settling => false,
         }
     }
+
+    const fn handed(&self) -> bool {
+        match self {
+            Self::Running | Self::Cancelled | Self::Settling => true,
+            Self::Buffered(_) => false,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -395,6 +402,13 @@ impl Machine {
         };
         self.held.remove(delivery);
         commands.extend(self.replies.remove(delivery).map(|reply| Command::Completed { reply, result }));
+        let reread = match (self.channel, settlement.next) {
+            (Channel::Stream, Next::Retry(_)) => mem::take(&mut self.buffered),
+            (Channel::Queue, Next::Done | Next::Retry(_) | Next::Dead(_)) | (Channel::Stream, Next::Done | Next::Dead(_)) => VecDeque::new(),
+        };
+        for ahead in reread {
+            self.held.remove(&ahead);
+        }
     }
 
     fn failed(&mut self, flight: Option<Flight>, failure: WorkerError, commands: &mut Vec<Command>) {
@@ -455,10 +469,7 @@ impl Machine {
     }
 
     fn quiet(&self) -> bool {
-        let holding = self.held.values().any(|held| match held.handler {
-            Handler::Running | Handler::Cancelled | Handler::Settling => true,
-            Handler::Buffered(_) => false,
-        });
+        let holding = self.held.values().any(|held| held.handler.handed());
         self.flight.is_none() && self.owed.is_empty() && self.journaling == 0 && !holding
     }
 
@@ -490,7 +501,11 @@ impl Machine {
                 return;
             }
         }
-        while let Some(at) = self.polls.iter().position(|(slots, _)| *slots > 0) {
+        let serial = match self.channel {
+            Channel::Queue => false,
+            Channel::Stream => self.held.values().any(|held| held.handler.handed()),
+        };
+        while let Some(at) = self.polls.iter().position(|(slots, _)| *slots > 0 && !serial) {
             let Some(delivery) = self.buffered.pop_front() else { return };
             let Some(Handler::Buffered(envelope)) = self.held.get_mut(&delivery).map(|held| mem::replace(&mut held.handler, Handler::Running)) else { continue };
             let Some((_, reply)) = self.polls.remove(at) else { return };
@@ -549,7 +564,7 @@ impl Machine {
         let slots = usize::from(self.polls.iter().map(|(slots, _)| *slots).max().unwrap_or(0));
         let free = match self.channel {
             Channel::Queue => slots.saturating_sub(self.buffered.len()),
-            Channel::Stream => usize::from(slots > 0 && self.held.is_empty()),
+            Channel::Stream => usize::from(slots > 0 && self.buffered.is_empty() && self.held.len() < 2),
         };
         let count = u16::try_from(free).ok().and_then(NonZero::new).filter(|_| ready && self.stopping.is_none())?;
         self.flight = Some(Flight::Lease { at: self.now });

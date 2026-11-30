@@ -511,67 +511,49 @@ async fn read(database: Arc<Database>, name: Arc<str>, group: Arc<str>, from: In
     while let Some((position, envelope)) = holding.window.pop_front() {
         if envelope.lease.attempt.get() <= attempts.cast_unsigned() {
             holding.handed.insert(envelope.lease.delivery.clone(), position);
-            holding.since = Some(Instant::now());
             return Ok(vec![envelope]);
         }
-        let token = holding.token.clone();
-        let parked = sqlx::query("SELECT zirbana.park($1, $2, $3::uuid, $4, $5::uuid, 'attempts')").bind(&*name).bind(&*group).bind(token).bind(position).bind(&envelope.lease.delivery);
-        match parked.execute(&database.pool).await.map_err(WorkerError::from) {
-            Ok(_) => {}
-            Err(WorkerError::Store { code: Code::Lapsed, source: _ }) => {
-                *holding = Group::default();
-                return Ok(Vec::new());
-            }
-            Err(failure) => return Err(failure),
+        let parking = sqlx::query_scalar::<_, Status>("SELECT zirbana.park($1, $2, $3::uuid, NULL, NULL, $4, $5::uuid, 'attempts')::text").bind(&*name).bind(&*group).bind(holding.token.clone());
+        if parking.bind(position).bind(&envelope.lease.delivery).fetch_one(&database.pool).await? == Status::Lost {
+            *holding = Group::default();
+            return Ok(Vec::new());
         }
     }
     Ok(Vec::new())
 }
 
 async fn passed(database: Arc<Database>, name: Arc<str>, group: Arc<str>, held: Arc<Mutex<Group>>, settlements: Vec<Settlement>) -> Result<Vec<(Settlement, Status)>, WorkerError> {
+    const PARK: &str = "SELECT zirbana.park($1, $2, $3::uuid, $4, $5::uuid, $6, $7::uuid, $8::zirbana.cause)::text";
     let mut holding = held.lock().await;
     let mut answered = Vec::new();
     for settlement in settlements {
-        let Some(position) = holding.handed.get(&settlement.lease.delivery).copied() else {
+        let Some(position) = holding.handed.remove(&settlement.lease.delivery) else {
             answered.push((settlement, Status::Lost));
             continue;
         };
+        let (want, done) = holding.want.clone().unzip();
+        let parking = sqlx::query_scalar::<_, Status>(PARK).bind(&*name).bind(&*group).bind(holding.token.clone()).bind(want).bind(done).bind(position).bind(&settlement.lease.delivery);
         let status = match settlement.next {
-            Next::Done => {
-                holding.want = Some((position + 1, settlement.lease.delivery.clone()));
-                Status::Applied
-            }
-            Next::Retry(delay) => {
-                holding.window.clear();
-                (holding.from, holding.retry) = (Some(position), Instant::now().checked_add(delay));
-                Status::Applied
-            }
-            Next::Dead(cause) => parked(&database, &name, &group, &mut holding, position, &settlement.lease.delivery, cause).await?,
+            Next::Done | Next::Retry(_) => Status::Applied,
+            Next::Dead(cause) => parking.bind(cause.to_string()).fetch_one(&database.pool).await?,
         };
-        holding.busy = holding.since.take().map(|since| since.elapsed()).or(holding.busy);
-        holding.handed.remove(&settlement.lease.delivery);
+        holding.want = match settlement.next {
+            Next::Done => Some((position + 1, settlement.lease.delivery.clone())),
+            Next::Retry(_) => holding.want.take(),
+            Next::Dead(_) => None,
+        };
+        if let Next::Retry(delay) = settlement.next {
+            holding.window.clear();
+            (holding.from, holding.retry) = (Some(position), Instant::now().checked_add(delay));
+        }
+        if status == Status::Lost {
+            *holding = Group::default();
+        }
+        let settled = Instant::now();
+        holding.busy = holding.since.replace(settled).map(|since| settled.duration_since(since)).or(holding.busy);
         answered.push((settlement, status));
     }
     Ok(answered)
-}
-
-async fn parked(database: &Database, name: &str, group: &str, holding: &mut Group, position: i64, delivery: &str, cause: Cause) -> Result<Status, WorkerError> {
-    let (want, done) = holding.want.clone().unzip();
-    let token = holding.token.clone();
-    let flushed = sqlx::query_scalar::<_, Status>("SELECT zirbana.renew($1, $2, $3::uuid, $4, $5, $6::uuid)::text").bind(name).bind(group).bind(&token).bind(LEASE).bind(want).bind(done);
-    match flushed.fetch_one(&database.pool).await? {
-        Status::Applied | Status::Busy => holding.want = None,
-        Status::Lost => {
-            *holding = Group::default();
-            return Ok(Status::Lost);
-        }
-    }
-    let parking = sqlx::query("SELECT zirbana.park($1, $2, $3::uuid, $4, $5::uuid, $6::zirbana.cause)").bind(name).bind(group).bind(&token).bind(position).bind(delivery).bind(cause.to_string());
-    match parking.execute(&database.pool).await.map_err(WorkerError::from) {
-        Ok(_) => Ok(Status::Applied),
-        Err(WorkerError::Store { code: Code::Lapsed, source: _ }) => Ok(Status::Lost),
-        Err(failure) => Err(failure),
-    }
 }
 
 async fn gathered(pool: PgPool, budget: u32, mut asked: mpsc::UnboundedReceiver<Gathered>) {

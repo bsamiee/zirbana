@@ -330,25 +330,31 @@ create function zirbana.lease(name text, attempts int, wanted int, lease interva
 declare
     named zirbana.queue := zirbana.here(lease.name, false);
     owed int := lease.wanted;
-    got zirbana.job;
+    taken record;
+    held uuid[] := '{}';
+    seen timestamptz[] := '{}';
 begin
     while owed > 0 loop
-        for got in update zirbana.job j
+        for taken in update zirbana.job j
             set attempt = j.attempt + 1, delivery = uuidv7(), lease_until = clock_timestamp() + lease.lease, visible_at = clock_timestamp() + lease.lease,
                 replayed = 0, lease_version = lease.version
-            where j.id in (select w.id from zirbana.job w
-                           where w.queue = lease.name and w.state = 'waiting' and w.visible_at >= named.floor and w.visible_at <= clock_timestamp()
-                           order by w.visible_at limit owed for update skip locked)
-            returning j.* loop
-            if got.attempt <= lease.attempts then
+            from (select w.id, w.visible_at from zirbana.job w
+                  where w.queue = lease.name and w.state = 'waiting' and w.visible_at >= named.floor and w.visible_at <= clock_timestamp()
+                  order by w.visible_at, w.id limit owed for update skip locked) w
+            where j.id = w.id
+            returning j.id, j.attempt, w.visible_at as was loop
+            if taken.attempt <= lease.attempts then
                 owed := owed - 1;
-                return query select got.id::text, got.delivery::text, got.attempt, got.enqueued_at, got.headers::jsonb, got.message;
+                held := held || taken.id;
+                seen := seen || taken.was;
             else
-                perform zirbana.bury(got.id, 'attempts');
+                perform zirbana.bury(taken.id, 'attempts');
             end if;
         end loop;
         exit when not found;
     end loop;
+    return query select j.id::text, j.delivery::text, j.attempt, j.enqueued_at, j.headers::jsonb, j.message
+        from unnest(held, seen) h (id, was) join zirbana.job j on j.id = h.id order by h.was, h.id;
 end $$;
 
 create function zirbana.renew(ids uuid[], deliveries uuid[], lease interval) returns setof zirbana.status language plpgsql as $$
@@ -798,25 +804,28 @@ exception when sqlstate 'ZW001' then
     return 'lost';
 end $$;
 
-create function zirbana.park(stream text, "group" text, token uuid, "position" bigint, delivery uuid, cause zirbana.cause) returns void language plpgsql as $$
+create function zirbana.park(stream text, "group" text, token uuid, want bigint, done uuid, "position" bigint, delivery uuid, cause zirbana.cause) returns zirbana.status
+    language plpgsql as $$
 declare
-    got zirbana.reader := zirbana.held(park.stream, park."group", park.token);
+    got zirbana.reader;
     logged zirbana.log;
 begin
+    got := zirbana.completed(zirbana.held(park.stream, park."group", park.token), park.want, park.done);
     if (got.position = park."position" and park.delivery is not distinct from zirbana.delivery(got.token, got.position, got.attempt)) is not true then
         raise exception 'delivery % holds no entry % of group % on stream %', park.delivery, park."position", park."group", park.stream using errcode = 'ZW001';
     end if;
     select * into logged from zirbana.log l where l.stream = park.stream and l.position = park."position";
-    if logged.id is null then
-        perform zirbana.advance(got, got.position + 1, 1);
-        return;
+    if logged.id is not null then
+        insert into zirbana.job (id, queue, message, headers, state, attempt, visible_at, enqueued_at, finished_at)
+            values (md5(logged.id::text || '/' || park."group")::uuid, park.stream, logged.payload,
+                    logged.headers || jsonb_build_object('dead', park.cause, 'group', park."group", 'position', park."position"::text),
+                    'dead', got.attempt, clock_timestamp(), logged.at, clock_timestamp())
+            on conflict do nothing;
     end if;
-    insert into zirbana.job (id, queue, message, headers, state, attempt, visible_at, enqueued_at, finished_at)
-        values (md5(logged.id::text || '/' || park."group")::uuid, park.stream, logged.payload,
-                logged.headers || jsonb_build_object('dead', park.cause, 'group', park."group", 'position', park."position"::text),
-                'dead', got.attempt, clock_timestamp(), logged.at, clock_timestamp())
-        on conflict do nothing;
-    perform zirbana.advance(got, got.position + 1, 0);
+    perform zirbana.advance(got, got.position + 1, case when logged.id is null then 1 else 0 end);
+    return 'applied';
+exception when sqlstate 'ZW001' then
+    return 'lost';
 end $$;
 
 -- --- [RETENTION]

@@ -33,6 +33,14 @@ fn time_reads_the_document_grammar_of_a_length_above_zero(#[case] text: &str, #[
 }
 
 #[rstest]
+#[case::the_most_a_store_holds(Duration::from_micros(i64::MAX.cast_unsigned()), true)]
+#[case::one_microsecond_past_it(Duration::from_micros(i64::MAX.cast_unsigned()) + Duration::from_micros(1), false)]
+#[case::the_most_whole_seconds_a_duration_holds(Duration::from_secs(u64::MAX), false)]
+fn time_holds_lengths_to_the_most_microseconds_a_store_counts(#[case] length: Duration, #[case] held: bool) {
+    assert_eq!(Time::new(length).is_some(), held, "a time of {length:?}, where PostgreSQL's interval and each store's deadline count signed 64-bit microseconds");
+}
+
+#[rstest]
 #[case::bare(r#"{"source":{"queue":{"store":"memory"}}}"#, None, None, 5, Duration::from_mins(5))]
 #[case::full(r#"{"source":{"queue":{"store":"memory"}},"timeout":"2m","retry":{"attempts":3,"cap":"90s"},"version":"build-7"}"#, None, Some(Duration::from_mins(2)), 3, Duration::from_secs(90))]
 #[case::postgres(

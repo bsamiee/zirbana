@@ -115,9 +115,11 @@ pub(crate) async fn completion_naming_a_delivery_no_lease_holds_is_refused_and_c
     queue.send(decoded(r#"{"payload":{}}"#)?).await?;
     let held = work(&worker).await?;
     let stranger = Complete { id: held.lease.id.clone(), delivery: "01a2127a-0000-7000-8000-000000000000".to_owned(), outcome: Outcome::Failed };
-    let refused = worker.complete(stranger).await.map_err(|failure| failure.code());
+    let misnamed = Complete { id: "01a2127a-0000-7000-8000-000000000001".to_owned(), delivery: held.lease.delivery.clone(), outcome: Outcome::Failed };
+    let refused = (worker.complete(stranger).await.map_err(|failure| failure.code()), worker.complete(misnamed).await.map_err(|failure| failure.code()));
     completed(&worker, &held, Outcome::Completed).await?;
-    assert_eq!((refused, kept(queue.dead().await?)), (Err(Some(Code::Lapsed)), Vec::new()), "a completion of another delivery, then its holder's");
+    let lapsed = Err(Some(Code::Lapsed));
+    assert_eq!((refused, kept(queue.dead().await?)), ((lapsed, lapsed), Vec::new()), "a completion of another delivery, one of another job under its delivery, then its holder's");
     Ok(())
 }
 
@@ -192,5 +194,16 @@ where O: Opening {
         (Some(r#"{"by":"ana"}"#.to_owned()), true),
         "the poll open across the emission takes the run it woke, long before its one-hour deadline"
     );
+    Ok(())
+}
+
+pub(crate) async fn shutdown_answers_once_each_call_of_its_handlers_has_answered<O>(store: &O) -> Result<(), Failed>
+where O: Opening {
+    let (worker, _queue) = store.opened("").await?;
+    let emission = format!(r#"{{"emit":{{"queue":"{}","name":"approved:1","payload":{{}}}}}}"#, O::QUEUE);
+    let woken = worker.call(decoded(&emission)?).await?;
+    worker.shutdown(decoded(r#"{"grace":"5s"}"#)?);
+    let ended = tokio::time::timeout(Duration::from_hours(1), worker.poll(Poll { slots: 0 })).await.map_err(|_elapsed| Failed::Setup { reason: "no shutdown within an hour" })??;
+    assert_matches!((woken, ended), (Reply::Emit(0), Answer::Shutdown), "an emission waking no run, then a shutdown with no work held");
     Ok(())
 }
