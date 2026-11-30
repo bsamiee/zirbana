@@ -21,7 +21,7 @@ expression: text
 	<array>
 		<string>/bin/sh</string>
 		<string>-c</string>
-		<string>test -e "$5" || { rm -f "$1" "$2"; rmdir "$3" "$4"; exec launchctl remove "$0"; }; shift 4; exec "$@"</string>
+		<string>test -e &quot;$5&quot; || { rm -f &quot;$1&quot; &quot;$2&quot;; rmdir &quot;$3&quot; &quot;$4&quot;; exec launchctl remove &quot;$0&quot;; }; shift 4; exec &quot;$@&quot;</string>
 		<string>zirbana.tend.785167436a92</string>
 		<string>/Users/dev/Library/LaunchAgents/zirbana.tend.785167436a92.plist</string>
 		<string>/Users/dev/.zirbana/logs/zirbana.tend.785167436a92.log</string>
@@ -32,6 +32,8 @@ expression: text
 		<string>--home</string>
 		<string>/Users/dev</string>
 	</array>
+	<key>RunAtLoad</key>
+	<true/>
 	<key>StandardErrorPath</key>
 	<string>/Users/dev/.zirbana/logs/zirbana.tend.785167436a92.log</string>
 	<key>StandardOutPath</key>

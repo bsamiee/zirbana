@@ -1,8 +1,11 @@
 use core::iter;
 use core::num::NonZero;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
-use std::fs::TryLockError;
+use std::ffi::OsStr;
+use std::fs::{FileType, TryLockError};
 use std::io;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
 use futures::{StreamExt as _, future, stream};
@@ -12,7 +15,8 @@ use nonempty_collections::NEVec;
 use tokio::task;
 use zirbana_docker::{Docker, DockerError, cleared, endpoint, local, observe_expiry, renewed, renewing, swept};
 use zirbana_document::{SYSTEM, Scope};
-use zirbana_plan::{EngineHome, Own, kept};
+use zirbana_image::{Entry, ImageError, read_entries, read_snapshots, remove_snapshots};
+use zirbana_plan::{EngineHome, Own, Subfolder, kept};
 use zirbana_supervisor::{Endpoint, State, Trim, held, housekeeping, tidied, timed, trimmed};
 
 use crate::host::processors;
@@ -80,10 +84,23 @@ async fn locked(home: EngineHome<'_>) -> Result<Option<fs_err::File>, Deployment
 async fn tidy(docker: Option<&Docker>, home: EngineHome<'_>, bound: NonZero<usize>) -> Result<(), NEVec<DriverError>> {
     let now = Timestamp::now();
     let trimming = async {
-        let trim = trimmed(SYSTEM, home, &held(SYSTEM, home).await?, now);
-        let Trim { copies, rotated, removed, snapshots, roots } = &trim;
+        let rooted = |record: &Path| -> Result<Option<bool>, ImageError> {
+            let staging = record.file_name().is_some_and(|name| name.as_bytes().starts_with(b"."));
+            if staging { Ok(None) } else { Ok(Some(fs_err::exists(OsStr::from_bytes(&fs_err::read(record)?))?)) }
+        };
+        let ended = |entries: BTreeMap<String, Entry>| entries.into_iter().filter(|(_, entry)| entry.ended(now)).map(|(key, _)| key).collect::<BTreeSet<_>>();
+        let trim = trimmed(SYSTEM, home, &held(SYSTEM, home).await.map_err(DriverError::from)?);
+        let snapshots = ended(read_snapshots(home).await.map_err(DriverError::from)?);
+        let roots = ended(read_entries(kept(home, Own::In(Subfolder::Roots)), FileType::is_file, rooted).await.map_err(DriverError::from)?);
+        let Trim { copies, rotated, removed } = &trim;
         tracing::info!(copies = copies.len(), rotated = rotated.len(), removed = removed.len(), snapshots = snapshots.len(), roots = roots.len(), "trimming the engine's folder");
-        tidied(home, trim, bound).await
+        let unrooted = stream::iter(roots).map(async |root| match fs_err::tokio::remove_file(kept(home, Own::In(Subfolder::Roots)).join(root)).await {
+            Err(absent) if absent.kind() == io::ErrorKind::NotFound => Ok(()),
+            unlinked => unlinked.map_err(DriverError::from),
+        });
+        let (tidying, clearing, unrooting) = future::join3(tidied(home, trim, bound), remove_snapshots(home, snapshots, bound), unrooted.buffer_unordered(bound.get()).collect::<Vec<_>>()).await;
+        let failed = tidying.err().into_iter().flatten().map(DriverError::from).chain(clearing.err().into_iter().flatten().map(DriverError::from));
+        NEVec::try_from_vec(failed.chain(unrooting.into_iter().filter_map(Result::err)).collect()).map_or(Ok(()), Err)
     };
     let sweeping = async {
         let Some(docker) = docker else {
@@ -106,6 +123,6 @@ async fn tidy(docker: Option<&Docker>, home: EngineHome<'_>, bound: NonZero<usiz
         NEVec::try_from_vec(failed).map_or(Ok(()), Err)
     };
     let (folder, objects) = future::join(trimming, sweeping).await;
-    let failed = iter::chain(folder.err().into_iter().flatten().map(DriverError::from), objects.err().into_iter().flatten().map(DriverError::from)).collect::<Vec<_>>();
+    let failed = iter::chain(folder.err().into_iter().flatten(), objects.err().into_iter().flatten().map(DriverError::from)).collect::<Vec<_>>();
     NEVec::try_from_vec(failed).map_or(Ok(()), Err)
 }

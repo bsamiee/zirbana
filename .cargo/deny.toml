@@ -72,7 +72,7 @@ deny                          = [
     { crate = "color-eyre", reason = "Each crate returns its own error enum, the binary included" },
     { crate = "miette", reason = "Each crate returns its own error enum, the binary included" },
     { crate = "chrono", reason = "jiff holds time" },
-    { crate = "time", wrappers = ["aws-sigv4", "aws-smithy-types"], reason = "jiff holds time, and the AWS SDK's signer and its date type name it for their own dates" },
+    { crate = "time", wrappers = ["aws-sigv4", "aws-smithy-types", "plist"], reason = "jiff holds time, and the AWS SDK's signer and its date type and `plist`'s date name it for their own dates" },
     { crate = "simd-json", reason = "serde_json holds JSON" },
     { crate = "sonic-rs", reason = "serde_json holds JSON" },
     { crate = "serde_json_canonicalizer", reason = "It casts every integer to f64, and serde_jcs holds RFC 8785" },

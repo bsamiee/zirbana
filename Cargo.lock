@@ -4370,6 +4370,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
+name = "plist"
+version = "1.10.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cb7a42747bbcc4374e6922a15040dccacf720e4ce48a77e668f7116b9aa19a0a"
+dependencies = [
+ "base64 0.23.1",
+ "indexmap",
+ "quick-xml",
+ "serde",
+ "time",
+]
+
+[[package]]
 name = "poly1305"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7497,11 +7510,9 @@ name = "zirbana-supervisor"
 version = "0.0.0"
 dependencies = [
  "atomic-write-file",
- "bytes",
  "derive_more",
  "fs-err",
  "futures",
- "gix",
  "hex",
  "hmac-sha256",
  "http",
@@ -7511,11 +7522,12 @@ dependencies = [
  "itertools",
  "jiff 1.0.3",
  "nonempty-collections",
- "quick-xml",
+ "plist",
  "rustix",
  "serde",
  "serde_json",
  "serde_path_to_error",
+ "serde_with",
  "strum 0.28.0",
  "sysexits",
  "thiserror 2.0.21",

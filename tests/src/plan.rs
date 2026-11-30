@@ -1,4 +1,3 @@
-use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -88,7 +87,7 @@ fn timer_is_loaded_where_unloaded_and_rewritten_where_a_file_differs(#[case] hel
     assert_eq!(install, Install { version: env!("CARGO_PKG_VERSION").to_owned(), differs: true, timer }, "held {held:?}, state {state:?}");
 }
 
-const fn reloaded(files: BTreeMap<PathBuf, File>) -> Act { Act::Reload { files, within: Duration::from_secs(11) } }
+const fn reloaded(files: BTreeMap<PathBuf, File>) -> Act { Act::Reload(files) }
 
 // --- [LOCAL]
 
@@ -142,7 +141,7 @@ fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Failur
     };
     let removed = BTreeSet::from([PathBuf::from("/etc/systemd/system/zirbana.tools.local.sync.service")]);
     let daemons = vec![
-        vec![change("zirbana.tools.local.sync", Scope::System, Act::Remove { paths: removed, within: Duration::from_secs(11) })],
+        vec![change("zirbana.tools.local.sync", Scope::System, Act::Remove(removed))],
         vec![
             change("zirbana.tools.local.sync", Scope::User, Act::Load(BTreeMap::new())),
             change("zirbana.tools.local.relay", Scope::User, reloaded(BTreeMap::new())),

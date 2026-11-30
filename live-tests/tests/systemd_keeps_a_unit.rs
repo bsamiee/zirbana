@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::{env, thread};
 
-use jiff::Timestamp;
 use rstest::rstest;
 use serde_json::{Value, json};
 use zirbana_docker::{Project, labels};
@@ -24,8 +23,6 @@ use crate::support::{awaited, daemon, daemons, musl, settled, succeeded};
 const HOME: &str = "/home/zirbana-trial";
 
 const PROGRAM: &str = "/opt/zirbana-trial";
-
-const STOP: Duration = Duration::from_secs(11);
 
 fn text(bytes: Vec<u8>) -> io::Result<String> { String::from_utf8(bytes).map(|text| text.trim_end_matches('\n').to_owned()).map_err(io::Error::other) }
 
@@ -61,9 +58,9 @@ fn one(backend: &str, rows: &Value) -> io::Result<(Daemon<Keep, Scope>, BTreeMap
     Ok((daemon, rendered))
 }
 
-fn reloaded(files: &BTreeMap<PathBuf, File>) -> Act { Act::Reload { files: files.clone(), within: STOP } }
+fn reloaded(files: &BTreeMap<PathBuf, File>) -> Act { Act::Reload(files.clone()) }
 
-fn removed(files: &BTreeMap<PathBuf, File>) -> Act { Act::Remove { paths: files.keys().cloned().collect(), within: STOP } }
+fn removed(files: &BTreeMap<PathBuf, File>) -> Act { Act::Remove(files.keys().cloned().collect()) }
 
 async fn same(engine: &Path, copy: &Path) -> io::Result<bool> {
     let held = digested(Endpoint::Here(Os::Linux), copy).await.map_err(io::Error::other)?;
@@ -77,7 +74,7 @@ fn removal(name: &str, scope: Scope, files: impl IntoIterator<Item = PathBuf>) -
         Scope::User => PathBuf::from(format!("{HOME}/.config/systemd/user/default.target.wants/{name}.service")),
         Scope::System => PathBuf::from(format!("/etc/systemd/system/multi-user.target.wants/{name}.service")),
     };
-    change(name, scope, Act::Remove { paths: files.into_iter().chain([link]).collect(), within: STOP })
+    change(name, scope, Act::Remove(files.into_iter().chain([link]).collect()))
 }
 
 async fn environ(pid: u32) -> io::Result<BTreeSet<Vec<u8>>> {
@@ -333,7 +330,7 @@ fn inside_a_log_a_sweep_rotates_as_its_daemon_writes_keeps_each_line_once_in_ord
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        let trim = trimmed(Os::Linux, EngineHome::User(Path::new(HOME)), &zirbana_supervisor::held(Os::Linux, EngineHome::User(Path::new(HOME))).await.map_err(io::Error::other)?, Timestamp::now());
+        let trim = trimmed(Os::Linux, EngineHome::User(Path::new(HOME)), &zirbana_supervisor::held(Os::Linux, EngineHome::User(Path::new(HOME))).await.map_err(io::Error::other)?);
         assert_eq!(trim, Trim { rotated: BTreeMap::from([(NAME.to_owned(), 4)]), ..Trim::default() }, "the unit's limit rotates its log past 1 KiB");
         tidied(EngineHome::User(Path::new(HOME)), trim, NonZero::<usize>::MIN).await.map_err(|failed| io::Error::other(format!("{failed:?}")))?;
         tokio::time::sleep(Duration::from_millis(500)).await;

@@ -35,7 +35,7 @@ Defaults per kept thing:
 - `'manual'` daemon whose job a person started is reloaded under its new bytes from that folder, with no `enable`
 - Job left running on bytes no file holds would read as unchanged
 - Any change converges by restart, and update behavior is no field
-- Backoff is no field: a flat 10 seconds under launchd, `RestartSteps=` and `RestartMaxDelaySec=` under systemd
+- Backoff is no field: each supervisor's own, launchd's `ThrottleInterval` and systemd's `RestartSec=`
 - Docker's backoff doubles from 100 ms to a minute
 - Continuous liveness is not offered: launchd has none, and Docker restarts no unhealthy container
 - `systemd`'s `WatchdogSec=` reaches only a program that sends `WATCHDOG=1`
@@ -52,7 +52,7 @@ What each field becomes under each supervisor on a host:
 |  [02]   | `start`    | `systemd`    | `reenable` under `WantedBy=`, and no `[Install]` section for `'manual'`, which stays unlinked         |
 |  [03]   | `start`    | Docker       | `'boot'` with `'always'` is `unless-stopped`, `'manual'` with `'never'` is `no`, any other a unit     |
 |  [04]   | `restart`  | `launchd`    | `KeepAlive` absent, `{ SuccessfulExit: false }`, or `true`                                            |
-|  [05]   | `restart`  | `systemd`    | `Restart=` with `RestartSec=100ms`, `RestartSteps=10`, and `RestartMaxDelaySec=1min`                  |
+|  [05]   | `restart`  | `systemd`    | `Restart=`, at systemd's own delay between restarts                                                   |
 |  [06]   | `restart`  | Docker       | Its restart policy, with `start` in one setting, or its unit's `Restart=`                             |
 |  [07]   | `attempts` | `launchd`    | Counted by the engine's `supervise`, which exits 0 past the count                                     |
 |  [08]   | `attempts` | `systemd`    | `StartLimitIntervalSec=0`, or a count and one as `StartLimitBurst=`, `StartLimitIntervalSec=infinity` |
@@ -154,10 +154,10 @@ On a Mac, Lima forwards each port a container publishes on the guest's loopback 
 
 Daemon runs on its host, outside Docker, and the engine probes it itself on that host's loopback:
 - It tries `127.0.0.1` then `[::1]`, on a machine through a channel of the machine's connection
-- `{ tcp }` is a TCP connect, and `{ http }` an HTTP/1 `GET` through the engine's `reqwest` client, redirects off, under the rule of a container's `{ http }`
+- `{ tcp }` is a TCP connect, and `{ http }` an HTTP/1 `GET` through `hyper` on that connection, under the rule of a container's `{ http }`
 - `{ exec }` runs under the daemon's scope along its default `PATH`, ready on exit 0
-- Tries start each second, or at once after a try that outlasted one, until one succeeds or `within` ends
-- Each try is bounded by what remains of `within`, and by at least a second
+- Each try after a failed one waits as long as the probe has run so far, until one succeeds or `within` ends
+- Each try is bounded by what remains of `within`, and the last starts the length of the try before it ahead of that end
 - Daemon that closes once it answered still reads as answered
 - `apply` waits so on each daemon it loads or reloads under launchd, as the `Gate` of the operation that loads it
 - Under systemd a probed daemon's unit runs `ExecStartPost=+:<copy> probe [--system] <name> "<ready JSON>"` with `TimeoutStartSec=infinity`

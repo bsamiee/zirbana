@@ -11,11 +11,11 @@ expression: text
 		<key>A_B</key>
 		<string>1</string>
 		<key>CR</key>
-		<string>ab</string>
+		<string>a&#13;b</string>
 		<key>PATH</key>
 		<string>/opt/bin</string>
 		<key>QUERY</key>
-		<string>a&amp;b&lt;c&gt;d"e'f</string>
+		<string>a&amp;b&lt;c&gt;d&quot;e&apos;f</string>
 		<key>lower</key>
 		<string>2</string>
 	</dict>

@@ -22,15 +22,13 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
 use tokio::task;
 use validated::Validated;
-use zirbana_document::{Binary, Daemon, Name, Os, Program, Scope};
-use zirbana_plan::{EngineHome, Own, Subfolder, kept};
-use zirbana_ssh::CommandOutput;
+use zirbana_document::{Binary, Daemon, Name, Os, Program, SYSTEM, Scope, Subject};
+use zirbana_plan::{EngineHome, Keep, Own, Subfolder, kept};
+use zirbana_ssh::{CommandOutput, SshError};
 
-use crate::daemon::{Change, File, Kind, Observed, Shown, State, folder, prefixed, uploaded};
+use crate::daemon::{Change, File, Kind, Observed, Shown, State, folder, planned, prefixed, uploaded};
 use crate::probe::answered;
 use crate::{At, Endpoint, SupervisorError, launchd, systemd};
-
-// --- [MODELS] --------------------------------------------------------------------------
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -59,6 +57,11 @@ pub async fn observed<K>(on: Endpoint<'_>, home: &Path, backend: &Name, environm
         Err(errors) => Validated::Fail(errors),
     };
     read.map2(digests, |(held, loaded, nofile), digests| Observed { held, loaded, digests, nofile }).ok()
+}
+
+pub async fn changes(home: &Path, backend: &Name, environment: &Name, daemons: &[Daemon<Keep, Scope>], bound: NonZero<usize>) -> Result<Vec<Vec<Change>>, NEVec<SupervisorError>> {
+    let observed = observed(Endpoint::Here(SYSTEM), home, backend, environment, daemons, bound).await?;
+    planned(SYSTEM, &prefixed(backend, environment), home, daemons, &observed, &Subject::Local)
 }
 
 pub async fn read_status(on: Endpoint<'_>, scope: Scope, name: &str) -> Result<Shown, SupervisorError> {
@@ -173,7 +176,7 @@ pub(crate) const fn os(on: Endpoint<'_>) -> Os {
     }
 }
 
-pub(crate) async fn hashed(path: &Path) -> Result<Option<[u8; 32]>, SupervisorError> {
+async fn hashed(path: &Path) -> Result<Option<[u8; 32]>, SupervisorError> {
     let path = path.to_owned();
     let read = task::spawn_blocking(move || match fs_err::read(&path) {
         Ok(bytes) => Ok(Some(Hash::hash(&bytes))),
@@ -225,7 +228,7 @@ pub(crate) async fn laid(on: Endpoint<'_>, home: &Path, change: &Change, files: 
     Ok(())
 }
 
-pub(crate) async fn wrote(on: Endpoint<'_>, scope: Scope, path: &Path, mode: Permissions, bytes: Vec<u8>) -> Result<(), SupervisorError> {
+async fn wrote(on: Endpoint<'_>, scope: Scope, path: &Path, mode: Permissions, bytes: Vec<u8>) -> Result<(), SupervisorError> {
     let raised = || !rustix::process::geteuid().is_root();
     match (on, scope) {
         (Endpoint::Machine(machine), Scope::User | Scope::System) => zirbana_ssh::written(machine, path, &mode, scope, &bytes).await.map_err(SupervisorError::from),
@@ -295,10 +298,14 @@ pub(crate) async fn ran(on: Endpoint<'_>, command: &mut Command, input: &[u8]) -
 pub(crate) fn succeeded(on: Endpoint<'_>, read: (String, CommandOutput)) -> Result<CommandOutput, SupervisorError> { if read.1.status == 0 { Ok(read.1) } else { Err(failed(on, read)) } }
 
 pub(crate) fn failed(on: Endpoint<'_>, (command, CommandOutput { stdout: _, stderr, status }): (String, CommandOutput)) -> SupervisorError {
-    SupervisorError::Exited { at: at(on), command, status: i64::from(status), said: String::from_utf8_lossy_owned(stderr) }
+    let said = String::from_utf8_lossy_owned(stderr);
+    match on {
+        Endpoint::Here(_) => SupervisorError::Exited { command, status: status.cast_signed(), said },
+        Endpoint::Machine(machine) => SupervisorError::Ssh(SshError::Exited { host: machine.host().to_owned(), command, status, said }),
+    }
 }
 
-pub(crate) fn at(on: Endpoint<'_>) -> At {
+fn at(on: Endpoint<'_>) -> At {
     match on {
         Endpoint::Here(_) => At::Here,
         Endpoint::Machine(machine) => At::Host(machine.host().to_owned()),

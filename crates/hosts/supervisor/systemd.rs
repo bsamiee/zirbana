@@ -1,5 +1,4 @@
 use core::num::{NonZero, ParseIntError};
-use core::time::Duration;
 use core::{iter, mem};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -21,14 +20,14 @@ use crate::{Call, Endpoint, SupervisorError};
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
-pub(crate) enum Position {
+enum Position {
     Program,
     Argument,
     Variable,
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum Quote {
+enum Quote {
     Out,
     In,
     Escaped,
@@ -36,7 +35,7 @@ pub(crate) enum Quote {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum Active {
+enum Active {
     Failed,
     #[serde(other)]
     Other,
@@ -44,11 +43,11 @@ pub(crate) enum Active {
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
-pub(crate) const SECTION: &str = "X-Zirbana";
+const SECTION: &str = "X-Zirbana";
 
-pub(crate) const KEY: &str = "LogsMaxSize";
+const KEY: &str = "LogsMaxSize";
 
-pub(crate) const KEPT: &str = "LogsMaxFiles";
+const KEPT: &str = "LogsMaxFiles";
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -109,7 +108,6 @@ pub(crate) fn files(prefix: &str, name: &str, program: &Program, daemon: &Daemon
         files.map(|files| format!("LimitNOFILE={files}")),
         Some(format!("StandardOutput=append:{log}\nStandardError=append:{log}")),
         Some(format!("Restart={restarted}")),
-        Some("RestartSec=100ms\nRestartSteps=10\nRestartMaxDelaySec=1min".to_owned()),
         signal.map(|signal| format!("KillSignal=SIG{signal}")),
         Some(format!("TimeoutStopSec={}", within.seconds())),
     ];
@@ -133,6 +131,34 @@ pub(crate) fn files(prefix: &str, name: &str, program: &Program, daemon: &Daemon
 
 pub(crate) fn parsed(unit: &str) -> Filed {
     const WHITESPACE: [char; 4] = [' ', '\t', '\n', '\r'];
+    fn unquoted(line: &str) -> BTreeSet<String> {
+        let line = line.trim_start_matches(['@', '-', ':', '+', '!']);
+        let pushed = |word: Option<String>, character: char| {
+            let joined = word.map_or_else(
+                || character.to_string(),
+                |mut word| {
+                    word.push(character);
+                    word
+                },
+            );
+            Some(joined)
+        };
+        let (mut words, last, _) = line.chars().fold((Vec::new(), None, Quote::Out), |(mut words, word, quote), character| match (quote, character) {
+            (Quote::Out, ' ' | '\t') => {
+                words.extend(word);
+                (words, None, Quote::Out)
+            }
+            (Quote::Out, '"') => (words, word.or(Some(String::new())), Quote::In),
+            (Quote::In, '"') => (words, word, Quote::Out),
+            (Quote::In, '\\') => (words, word, Quote::Escaped),
+            (Quote::Escaped, 'n') => (words, pushed(word, '\n'), Quote::In),
+            (Quote::Escaped, 'r') => (words, pushed(word, '\r'), Quote::In),
+            (Quote::Escaped, other) => (words, pushed(word, other), Quote::In),
+            (Quote::In | Quote::Out, other) => (words, pushed(word, other), quote),
+        });
+        words.extend(last);
+        words.into_iter().map(|word| word.replace("%%", "%")).collect()
+    }
     let physical = unit.lines().filter(|line| !line.trim_start_matches(WHITESPACE).starts_with(['#', ';']));
     let logical = physical.scan(String::new(), |pending, line| {
         pending.push_str(line);
@@ -160,8 +186,6 @@ pub(crate) fn parsed(unit: &str) -> Filed {
         (SECTION, KEPT, _, Ok(count)) => Filed { files: Some(count), ..filed },
         (SECTION, KEPT, _, Err(ParseIntError { .. })) => Filed { files: None, ..filed },
         ("Service", "ExecStart" | "ExecStartPost", _, _) => Filed { words: &filed.words | &unquoted(&value), ..filed },
-        ("Service", "TimeoutStopSec", Ok(seconds), _) => Filed { stop: Some(Duration::from_secs(seconds.get())), ..filed },
-        ("Service", "TimeoutStopSec", Err(ParseIntError { .. }), _) => Filed { stop: None, ..filed },
         (_, _, _, _) => filed,
     })
 }
@@ -191,16 +215,16 @@ pub(crate) fn timer<'line>(folder: &Path, name: &str, scope: Scope, tended: impl
     ]))
 }
 
-pub(crate) fn continued(line: &str) -> bool { !line.bytes().rev().take_while(|byte| *byte == b'\\').count().is_multiple_of(2) }
+fn continued(line: &str) -> bool { !line.bytes().rev().take_while(|byte| *byte == b'\\').count().is_multiple_of(2) }
 
-pub(crate) const fn target(scope: Scope) -> &'static str {
+const fn target(scope: Scope) -> &'static str {
     match scope {
         Scope::User => "default.target",
         Scope::System => "multi-user.target",
     }
 }
 
-pub(crate) fn word(text: &str, position: Position) -> String {
+fn word(text: &str, position: Position) -> String {
     let escaped = text.chars().format_with("", |character, write| match (position, character) {
         (Position::Program | Position::Argument | Position::Variable, '\\') => write(&r"\\"),
         (Position::Program | Position::Argument | Position::Variable, '"') => write(&r#"\""#),
@@ -215,30 +239,6 @@ pub(crate) fn word(text: &str, position: Position) -> String {
         (Position::Program | Position::Variable, true, _) | (Position::Program | Position::Argument | Position::Variable, false, true) => text.to_owned(),
         (Position::Program | Position::Argument | Position::Variable, false, false) => format!(r#""{escaped}""#),
     }
-}
-
-pub(crate) fn unquoted(line: &str) -> BTreeSet<String> {
-    let line = line.trim_start_matches(['@', '-', ':', '+', '!']);
-    let pushed = |word: Option<String>, character: char| {
-        let mut word = word.unwrap_or_default();
-        word.push(character);
-        Some(word)
-    };
-    let (mut words, last, _) = line.chars().fold((Vec::new(), None, Quote::Out), |(mut words, word, quote), character| match (quote, character) {
-        (Quote::Out, ' ' | '\t') => {
-            words.extend(word);
-            (words, None, Quote::Out)
-        }
-        (Quote::Out, '"') => (words, Some(word.unwrap_or_default()), Quote::In),
-        (Quote::In, '"') => (words, word, Quote::Out),
-        (Quote::In, '\\') => (words, word, Quote::Escaped),
-        (Quote::Escaped, 'n') => (words, pushed(word, '\n'), Quote::In),
-        (Quote::Escaped, 'r') => (words, pushed(word, '\r'), Quote::In),
-        (Quote::Escaped, other) => (words, pushed(word, other), Quote::In),
-        (Quote::In | Quote::Out, other) => (words, pushed(word, other), quote),
-    });
-    words.extend(last);
-    words.into_iter().map(|word| word.replace("%%", "%")).collect()
 }
 
 pub(crate) async fn observed(
@@ -322,34 +322,40 @@ pub(crate) async fn timed(on: Endpoint<'_>, scope: Scope, name: &str) -> Result<
 }
 
 pub(crate) async fn changed(on: Endpoint<'_>, home: &Path, change: &Change) -> Result<(), SupervisorError> {
+    async fn reset(on: Endpoint<'_>, scope: Scope, unit: &str) -> Result<(), SupervisorError> {
+        if !units(on, scope, unit).await?.into_values().any(|active| matches!(active, Active::Failed)) {
+            return Ok(());
+        }
+        succeeded(on, ran(on, systemctl(on, scope, scope).args(["reset-failed", unit]), &[]).await?).map(drop)
+    }
     let Change { name, scope, act, upload: _, ready: _ } = change;
     let (written, removal) = match act {
-        Act::Load(files) | Act::Reload { files, within: _ } | Act::Write(files) => (Some(files), None),
-        Act::Remove { paths, within: _ } => (None, Some(paths)),
+        Act::Load(files) | Act::Reload(files) | Act::Write(files) => (Some(files), None),
+        Act::Remove(paths) => (None, Some(paths)),
         Act::Unchanged => return Ok(()),
     };
     let mut kinds = iter::chain(written.into_iter().flat_map(BTreeMap::values).map(|file| Some(file.kind)), removal.into_iter().flatten().map(|path| Kind::of(path)));
     let ticking = kinds.any(|kind| matches!(kind, Some(Kind::Timer)));
     let unit = format!("{name}.{}", if ticking { "timer" } else { "service" });
     let running = match act {
-        Act::Load(_) | Act::Reload { files: _, within: _ } => true,
-        Act::Write(_) | Act::Remove { paths: _, within: _ } | Act::Unchanged => managed(on, *scope).await?,
+        Act::Load(_) | Act::Reload(_) => true,
+        Act::Write(_) | Act::Remove(_) | Act::Unchanged => managed(on, *scope).await?,
     };
     let (done, stopped): (&[u32], &[u32]) = (&[0], &[0, 5]);
     let steps: &[(&[&str], &[u32])] = match (act, ticking) {
-        (Act::Write(_) | Act::Remove { paths: _, within: _ }, _) if !running => &[],
-        (Act::Load(_) | Act::Reload { files: _, within: _ }, false) => &[(&["revert", &unit], done), (&["daemon-reload"], done), (&["reenable", &unit], done), (&["restart", &unit], done)],
+        (Act::Write(_) | Act::Remove(_), _) if !running => &[],
+        (Act::Load(_) | Act::Reload(_), false) => &[(&["revert", &unit], done), (&["daemon-reload"], done), (&["reenable", &unit], done), (&["restart", &unit], done)],
         (Act::Write(_), false) => &[(&["revert", &unit], done), (&["daemon-reload"], done), (&["reenable", &unit], done)],
-        (Act::Remove { paths: _, within: _ }, false) => &[(&["stop", &unit], stopped)],
+        (Act::Remove(_), false) => &[(&["stop", &unit], stopped)],
         (Act::Load(_), true) => &[(&["daemon-reload"], done), (&["enable", "--now", &unit], done)],
-        (Act::Reload { files: _, within: _ }, true) => &[(&["daemon-reload"], done), (&["restart", &unit], done)],
+        (Act::Reload(_), true) => &[(&["daemon-reload"], done), (&["restart", &unit], done)],
         (Act::Write(_), true) | (Act::Unchanged, _) => &[],
-        (Act::Remove { paths: _, within: _ }, true) => &[(&["disable", "--now", &unit], done)],
+        (Act::Remove(_), true) => &[(&["disable", "--now", &unit], done)],
     };
     if let Some(files) = written {
         laid(on, home, change, files).await?;
     }
-    if let (Act::Reload { files: _, within: _ }, false) = (act, ticking) {
+    if let (Act::Reload(_), false) = (act, ticking) {
         reset(on, *scope, &unit).await?;
     }
     for (arguments, accepted) in steps {
@@ -367,7 +373,7 @@ pub(crate) async fn changed(on: Endpoint<'_>, home: &Path, change: &Change) -> R
     reset(on, *scope, &unit).await
 }
 
-pub(crate) async fn managed(on: Endpoint<'_>, scope: Scope) -> Result<bool, SupervisorError> {
+async fn managed(on: Endpoint<'_>, scope: Scope) -> Result<bool, SupervisorError> {
     let manager = match scope {
         Scope::User => r#"test -e "/run/user/$(id -u)/systemd/private""#,
         Scope::System => "test -e /run/systemd/system",
@@ -380,7 +386,7 @@ pub(crate) async fn managed(on: Endpoint<'_>, scope: Scope) -> Result<bool, Supe
     }
 }
 
-pub(crate) async fn units(on: Endpoint<'_>, scope: Scope, pattern: &str) -> Result<BTreeMap<String, Active>, SupervisorError> {
+async fn units(on: Endpoint<'_>, scope: Scope, pattern: &str) -> Result<BTreeMap<String, Active>, SupervisorError> {
     #[derive(Deserialize)]
     struct Unit {
         #[serde(rename = "unit")]
@@ -394,14 +400,7 @@ pub(crate) async fn units(on: Endpoint<'_>, scope: Scope, pattern: &str) -> Resu
     Ok(units.into_iter().map(|Unit { name, active }| (name, active)).collect())
 }
 
-pub(crate) async fn reset(on: Endpoint<'_>, scope: Scope, unit: &str) -> Result<(), SupervisorError> {
-    if !units(on, scope, unit).await?.into_values().any(|active| matches!(active, Active::Failed)) {
-        return Ok(());
-    }
-    succeeded(on, ran(on, systemctl(on, scope, scope).args(["reset-failed", unit]), &[]).await?).map(drop)
-}
-
-pub(crate) fn systemctl(on: Endpoint<'_>, scope: Scope, by: Scope) -> Command {
+fn systemctl(on: Endpoint<'_>, scope: Scope, by: Scope) -> Command {
     const USER: &str = r#"exec env "XDG_RUNTIME_DIR=/run/user/$(id -u)" systemctl --user "$@""#;
     match scope {
         Scope::User => {

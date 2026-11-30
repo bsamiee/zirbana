@@ -10,7 +10,7 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::TcpListener;
 use tokio::time::{self, Instant};
 use zirbana_document::{Os, Ready, Scope};
-use zirbana_supervisor::{At, Call, Endpoint, SupervisorError, answered};
+use zirbana_supervisor::{Call, Endpoint, SupervisorError, answered};
 
 use crate::support::daemon;
 
@@ -149,7 +149,7 @@ async fn exec_probe_that_exits_1_fails_naming_its_command() -> io::Result<()> {
     let outcome = tried(&probe(&json!({ "exec": ["false"], "within": "1s" }))?).await;
     assert_matches!(
         &outcome,
-        Err(SupervisorError::Missed { name: _, within, source: SupervisorError::Exited { at: At::Here, command, status: 1, said: _ } })
+        Err(SupervisorError::Missed { name: _, within, source: SupervisorError::Exited { command, status: 1, said: _ } })
             if *within == Duration::from_secs(1) && command == "env 'PATH=/usr/bin:/bin:/usr/sbin:/sbin' false",
         "{outcome:?}"
     );

@@ -1,10 +1,11 @@
 use core::iter;
 use core::net::{Ipv4Addr, SocketAddr};
-use core::num::ParseIntError;
+use core::num::{NonZero, ParseIntError};
 use core::ops::RangeInclusive;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::error::Report;
 use std::ffi::{OsStr, OsString};
+use std::fs::FileType;
 use std::io;
 use std::net::TcpStream;
 use std::os::fd::OwnedFd;
@@ -14,7 +15,7 @@ use std::path::{Path, PathBuf, StripPrefixError};
 use std::process::{Output, Stdio};
 
 use futures::stream::FuturesUnordered;
-use futures::{StreamExt as _, future};
+use futures::{StreamExt as _, future, stream};
 use gix::bstr::{BStr, BString, ByteSlice as _};
 use gix::config::tree::Core;
 use gix::date::parse::TimeBuf;
@@ -35,7 +36,7 @@ use gix::worktree::stack::state::attributes::Source;
 use gix::{ObjectId, Repository};
 use hmac_sha256::Hash;
 use itertools::Itertools as _;
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use nonempty_collections::NEVec;
 use sysctl::{Ctl, Sysctl as _};
 use tokio::net::TcpListener;
@@ -43,7 +44,7 @@ use tokio::process::Command;
 use tokio::runtime::Handle;
 use tokio::task;
 use tokio_util::task::AbortOnDropHandle;
-use zirbana_plan::{EngineHome, Own, kept};
+use zirbana_plan::{EngineHome, HOUSEKEEPING_MINUTES, Own, Subfolder, kept};
 
 use crate::{ImageError, SnapshotRefusal};
 
@@ -76,6 +77,36 @@ pub struct RepositoryServer {
     pub port: u16,
     pub path: String,
     pub accepting: AbortOnDropHandle<()>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Entry {
+    Standing,
+    Gone,
+    Staging { modified: Timestamp },
+}
+
+impl Entry {
+    pub fn read(path: &Path, standing: Option<bool>) -> Result<Self, ImageError> {
+        match standing {
+            Some(true) => Ok(Self::Standing),
+            Some(false) => Ok(Self::Gone),
+            None => {
+                let modified = fs_err::symlink_metadata(path)?.modified()?;
+                Timestamp::try_from(modified).map(|modified| Self::Staging { modified }).map_err(|source| ImageError::Modified { file: path.to_owned(), source })
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn ended(self, now: Timestamp) -> bool {
+        let previous = now.as_second().saturating_sub(SignedDuration::from_mins(HOUSEKEEPING_MINUTES.into()).as_secs());
+        match self {
+            Self::Standing => false,
+            Self::Gone => true,
+            Self::Staging { modified } => modified.as_second() < previous,
+        }
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -449,6 +480,40 @@ pub async fn serve_repository(snapshot: &Snapshot) -> Result<RepositoryServer, I
         return Ok(RepositoryServer { port, path, accepting });
     }
     Err(io::Error::from(io::ErrorKind::AddrInUse).into())
+}
+
+pub async fn read_entries(folder: PathBuf, kind: fn(&FileType) -> bool, judged: fn(&Path) -> Result<Option<bool>, ImageError>) -> Result<BTreeMap<String, Entry>, ImageError> {
+    let reading = task::spawn_blocking(move || -> Result<BTreeMap<String, Entry>, ImageError> {
+        let listed = match fs_err::read_dir(&folder) {
+            Err(absent) if absent.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+            listed => listed?,
+        };
+        let paths = listed.map(|read| read.and_then(|entry| Ok((entry.path(), kind(&entry.file_type()?))))).collect::<io::Result<Vec<_>>>()?;
+        let named = paths.into_iter().filter(|(_, kept)| *kept).filter_map(|(path, _)| Some((path.file_name()?.to_str()?.to_owned(), path)));
+        named.map(|(key, path)| Ok((key, Entry::read(&path, judged(&path)?)?))).collect()
+    });
+    reading.await.map_err(io::Error::from)?
+}
+
+pub async fn read_snapshots(home: EngineHome<'_>) -> Result<BTreeMap<String, Entry>, ImageError> {
+    let walked = |repository: &Path| -> Result<Option<bool>, ImageError> {
+        let config = repository.join("config");
+        let file = fs_err::exists(&config)?.then(|| gix::config::File::from_path_no_includes(config, gix::config::Source::Local)).transpose()?;
+        match file.as_ref().and_then(|file| file.string(&Core::WORKTREE)) {
+            Some(worktree) => Ok(Some(fs_err::exists(gix::path::from_bstring(worktree)?)?)),
+            None => Ok(None),
+        }
+    };
+    read_entries(kept(home, Own::In(Subfolder::Snapshots)), FileType::is_dir, walked).await
+}
+
+pub async fn remove_snapshots(home: EngineHome<'_>, keys: BTreeSet<String>, bound: NonZero<usize>) -> Result<(), NEVec<ImageError>> {
+    let removals = stream::iter(keys).map(async |key| match fs_err::tokio::remove_dir_all(kept(home, Own::Snapshot { key: &key })).await {
+        Err(absent) if absent.kind() == io::ErrorKind::NotFound => Ok(()),
+        removed => removed.map_err(ImageError::from),
+    });
+    let failed = removals.buffer_unordered(bound.get()).filter_map(async |removed| removed.err()).collect().await;
+    NEVec::try_from_vec(failed).map_or(Ok(()), Err)
 }
 
 async fn run(command: &mut Command) -> Result<(String, Output), ImageError> {

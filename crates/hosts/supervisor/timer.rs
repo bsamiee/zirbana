@@ -1,12 +1,15 @@
 use core::iter;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::env;
+use std::path::{Path, PathBuf};
 
-use zirbana_document::{Os, Start};
-use zirbana_plan::{EngineHome, Own, Subfolder, digest, kept};
+use futures::{StreamExt as _, TryStreamExt as _, stream};
+use zirbana_document::{Daemon, Os, SYSTEM, Scope, Start};
+use zirbana_plan::{EngineHome, Keep, Own, Subfolder, digest, kept};
 
+use crate::control::{contents, digested, timed};
 use crate::daemon::{Change, File, Kind, State, decided, filed, folder, own, text};
-use crate::{SupervisorError, launchd, systemd};
+use crate::{Endpoint, SupervisorError, launchd, systemd};
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -50,4 +53,19 @@ pub fn installed(home: EngineHome<'_>, differs: bool, files: BTreeMap<PathBuf, F
     let act = decided(start, state, false, files, held);
     let timer = Change { name: housekeeping(home), scope: home.scope(), act, upload: None, ready: None };
     Install { version: env!("CARGO_PKG_VERSION").to_owned(), differs, timer }
+}
+
+pub async fn install(home: &Path, daemons: &[Daemon<Keep, Scope>]) -> Result<Vec<Install>, SupervisorError> {
+    let (here, running) = (Endpoint::Here(SYSTEM), env::current_exe()?);
+    let system = daemons.iter().any(|daemon| matches!(daemon.scope, Scope::System)).then_some(Scope::System);
+    let planned = stream::iter(iter::chain([Scope::User], system)).then(async |scope| {
+        let home = EngineHome::new(scope, home);
+        let copy = kept(home, Own::Engine { version: env!("CARGO_PKG_VERSION") });
+        let differs = digested(here, &running).await? != digested(here, &copy).await?;
+        let files = timer(SYSTEM, home)?;
+        let held = contents(here, files.keys().map(PathBuf::as_path)).await?;
+        let state = timed(here, scope, &housekeeping(home)).await?;
+        Ok::<_, SupervisorError>(installed(home, differs, files, &held, state))
+    });
+    planned.try_collect().await
 }

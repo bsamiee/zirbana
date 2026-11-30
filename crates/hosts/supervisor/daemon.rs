@@ -1,7 +1,6 @@
 use core::iter;
 use core::num::{NonZero, ParseIntError};
 use core::str::Utf8Error;
-use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -10,7 +9,7 @@ use itertools::Itertools as _;
 use nonempty_collections::NEVec;
 use serde::Deserialize;
 use serde_json::Value;
-use zirbana_document::{Binary, By, CommandLine, Daemon, Field, Name, Os, Program, Ready, Refusal, Rule, Scope, Size, Start, Stop, Subject, Supervisor, grouped};
+use zirbana_document::{Binary, By, CommandLine, Daemon, Field, Name, Os, Program, Ready, Refusal, Rule, Scope, Size, Start, Subject, Supervisor, grouped};
 use zirbana_plan::{EngineHome, Keep, OWN, Own, Subfolder, kept};
 
 use crate::{SupervisorError, launchd, systemd};
@@ -74,10 +73,10 @@ pub struct File {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Act {
     Load(BTreeMap<PathBuf, File>),
-    Reload { files: BTreeMap<PathBuf, File>, within: Duration },
+    Reload(BTreeMap<PathBuf, File>),
     Write(BTreeMap<PathBuf, File>),
     Unchanged,
-    Remove { paths: BTreeSet<PathBuf>, within: Duration },
+    Remove(BTreeSet<PathBuf>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,7 +107,6 @@ pub(crate) struct Filed {
     pub(crate) limit: Option<Size>,
     pub(crate) files: Option<NonZero<u32>>,
     pub(crate) words: BTreeSet<String>,
-    pub(crate) stop: Option<Duration>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -276,7 +274,7 @@ pub fn planned(os: Os, prefix: &str, home: &Path, wanted: &[Daemon<Keep, Scope>]
         let cwd = daemon.cwd.as_ref().map(AsRef::<str>::as_ref);
         let watched = cwd.filter(|stated| guarded.iter().any(|folder| Path::new(stated).starts_with(folder)));
         match (os, daemon.scope, daemon.limits.files, *nofile, watched) {
-            (Os::Macos, _, _, _, Some(found)) => Some(Refusal::Value { rule: Rule::WorkingDirectory, found: found.to_owned() }),
+            (Os::Macos, Scope::User | Scope::System, _, _, Some(found)) => Some(Refusal::Value { rule: Rule::WorkingDirectory, found: found.to_owned() }),
             (Os::Linux, Scope::User, Some(files), Some(hard), _) if u64::from(files.get()) > hard =>
                 Some(Refusal::Unhonored { subject: Subject::from(&daemon.id).into(), field: Field::Files, by: By::Supervisor(Supervisor::Systemd), within: within.clone().into() }),
             (Os::Macos | Os::Linux, Scope::User | Scope::System, _, _, _) => None,
@@ -308,9 +306,9 @@ pub fn planned(os: Os, prefix: &str, home: &Path, wanted: &[Daemon<Keep, Scope>]
         .filter_map(|((name, scope), paths)| {
             let own = waiting.get(&name).filter(move |(daemon, _)| daemon.scope == scope);
             let stray = paths.into_iter().filter(move |path| own.is_none_or(move |(_, written)| !written.contains_key(path))).collect::<BTreeSet<_>>();
-            let (removing, deadline) = (own.is_none() || !stray.is_empty(), bounded(stray.iter().filter_map(|path| Some((Kind::of(path)?, held.get(path)?)))));
+            let removing = own.is_none() || !stray.is_empty();
             let gone = iter::chain(stray, systemd::link(os, EngineHome::new(scope, home), &name)).collect();
-            removing.then(move || Change { name, scope, act: Act::Remove { paths: gone, within: deadline }, upload: None, ready: None })
+            removing.then(move || Change { name, scope, act: Act::Remove(gone), upload: None, ready: None })
         })
         .collect::<Vec<_>>();
     let cleared = removals.iter().filter(|change| waiting.get(&change.name).is_some_and(move |(daemon, _)| daemon.scope == change.scope)).map(|change| change.name.as_str()).collect::<BTreeSet<_>>();
@@ -341,9 +339,9 @@ pub fn planned(os: Os, prefix: &str, home: &Path, wanted: &[Daemon<Keep, Scope>]
             Os::Linux => None,
         };
         let (upload, ready) = match &act {
-            Act::Load(_) | Act::Reload { files: _, within: _ } => (uploaded(prefix, daemon, home), gated),
+            Act::Load(_) | Act::Reload(_) => (uploaded(prefix, daemon, home), gated),
             Act::Write(_) => (uploaded(prefix, daemon, home), None),
-            Act::Unchanged | Act::Remove { paths: _, within: _ } => (None, None),
+            Act::Unchanged | Act::Remove(_) => (None, None),
         };
         (ranks.get(daemon.id.name()).copied(), [Change { name, scope: daemon.scope, act, upload, ready }])
     });
@@ -354,10 +352,10 @@ pub fn planned(os: Os, prefix: &str, home: &Path, wanted: &[Daemon<Keep, Scope>]
 pub(crate) fn decided(start: Start, state: Option<State>, outdated: bool, files: BTreeMap<PathBuf, File>, held: &BTreeMap<PathBuf, Vec<u8>>) -> Act {
     let differ = outdated || files.iter().any(|(path, file)| held.get(path) != Some(&file.bytes));
     match (state, differ, start) {
-        (Some(State::Loaded), true, _) => Act::Reload { within: bounded(files.iter().filter_map(|(path, file)| Some((file.kind, held.get(path)?)))), files },
+        (Some(State::Loaded), true, Start::Boot | Start::Login | Start::Manual) => Act::Reload(files),
         (Some(State::Unloaded), _, Start::Boot | Start::Login) => Act::Load(files),
-        (Some(State::Unloaded), true, Start::Manual) | (None, true, _) => Act::Write(files),
-        (Some(State::Loaded) | None, false, _) | (Some(State::Unloaded), false, Start::Manual) => Act::Unchanged,
+        (Some(State::Unloaded), true, Start::Manual) | (None, true, Start::Boot | Start::Login | Start::Manual) => Act::Write(files),
+        (Some(State::Loaded) | None, false, Start::Boot | Start::Login | Start::Manual) | (Some(State::Unloaded), false, Start::Manual) => Act::Unchanged,
     }
 }
 
@@ -367,11 +365,6 @@ pub(crate) fn parsed(kind: Kind, bytes: &[u8]) -> Filed {
         (Kind::Service, Ok(unit)) => systemd::parsed(unit),
         (Kind::Service, Err(Utf8Error { .. })) | (Kind::Timer | Kind::Environment, Ok(_) | Err(Utf8Error { .. })) => Filed::default(),
     }
-}
-
-pub(crate) fn bounded<'held>(mut held: impl Iterator<Item = (Kind, &'held Vec<u8>)>) -> Duration {
-    let stated = held.find_map(|(kind, bytes)| parsed(kind, bytes).stop);
-    stated.unwrap_or_else(|| Duration::from(Stop::within())) + Duration::from_secs(1)
 }
 
 pub(crate) fn text(path: PathBuf) -> Result<String, SupervisorError> { path.into_os_string().into_string().map_err(|path| SupervisorError::NonUtf8Path { path: PathBuf::from(path) }) }

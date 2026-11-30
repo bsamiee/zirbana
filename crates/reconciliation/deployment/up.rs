@@ -26,7 +26,7 @@ use zirbana_state::{CredentialKind, CredentialRequest, Record, Replaced, StateEr
 use crate::apply::{Here, guested};
 use crate::host::{Host, Run, locked, printed, processors};
 use crate::housekeeping::tended;
-use crate::plan::{agent, docker, install, steps};
+use crate::plan::{agent, docker, steps};
 use crate::session::held;
 use crate::shares::{apply_shares, plan_shares};
 use crate::walk::{Drivers as _, applied};
@@ -225,7 +225,7 @@ pub async fn up(run: &mut Run, document: &Document, files: &[PathBuf], host: &Ho
         };
         let mut started = run
             .bounded(async || {
-                let installing = install(host, &[]).await?;
+                let installing = zirbana_supervisor::install(&host.home, &[]).await?;
                 crate::walk::carried(&Here { host, sizes: document.local.docker }, bound, installing, None, &[]).await?;
                 started(document, host, &containers, &instances, bound).await
             })

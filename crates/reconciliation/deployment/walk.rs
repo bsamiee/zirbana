@@ -69,7 +69,7 @@ where
     S: IntoIterator<Item = &'stage zirbana_supervisor::Change>,
 {
     let changing = stream::iter(stage.into_iter().filter(|change| match change.act {
-        Act::Load(_) | Act::Reload { files: _, within: _ } | Act::Write(_) | Act::Remove { paths: _, within: _ } => true,
+        Act::Load(_) | Act::Reload(_) | Act::Write(_) | Act::Remove(_) => true,
         Act::Unchanged => false,
     }));
     let outcomes = changing.then(async |job| drivers.supervised(job).await.inspect(|()| tracing::info!(job = job.name, "carried out its change")));

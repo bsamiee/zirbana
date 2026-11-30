@@ -1,6 +1,5 @@
 use core::num::NonZero;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::nonpoison::Mutex;
@@ -160,7 +159,7 @@ fn walked(bound: NonZero<usize>, plan: &[Vec<Kind>]) -> Result<Walked, io::Error
     Ok(Walked { steps, outcome, ended, stages: stages.into_inner(), peak: peak.into_inner() })
 }
 
-const fn removed() -> Act { Act::Remove { paths: BTreeSet::new(), within: Duration::from_secs(11) } }
+const fn removed() -> Act { Act::Remove(BTreeSet::new()) }
 
 fn job(name: &str, act: Act) -> zirbana_supervisor::Change { zirbana_supervisor::Change { name: name.to_owned(), scope: Scope::User, act, upload: None, ready: None } }
 

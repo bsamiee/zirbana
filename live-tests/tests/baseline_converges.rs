@@ -1,5 +1,4 @@
 use core::num::NonZero;
-use core::time::Duration;
 use core::{assert_matches, iter};
 use std::ffi::OsStr;
 use std::io::{self, Write as _};
@@ -19,7 +18,7 @@ use zirbana_plan::{EngineHome, Own, Subfolder, kept};
 use zirbana_planner::PlannerError;
 use zirbana_ssh::{Connection, SshError, connected, succeeded};
 use zirbana_supervisor::{
-    Act, At, Change, Endpoint, Install, Status, SupervisorError, changed, contents, digested, folder, found, housekeeping, installed, located, observed, placed, planned, prefixed, read_status, timed,
+    Act, Change, Endpoint, Install, Status, SupervisorError, changed, contents, digested, folder, found, housekeeping, installed, located, observed, placed, planned, prefixed, read_status, timed,
     timer,
 };
 
@@ -28,8 +27,6 @@ use crate::support::{daemons, musl};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const GUEST: &str = "zirbana-trial-s6";
 const ROOT: &str = "/root";
-
-const STOP: Duration = Duration::from_secs(11);
 
 #[derive(Debug, thiserror::Error)]
 enum Untried {
@@ -118,7 +115,7 @@ async fn installed_and_edited(machine: &Connection, engine: &Path) -> Result<(),
 
     let service = folder(Os::Linux, EngineHome::System).join(format!("{name}.service"));
     printed(machine, &format!("sudo -n sed -i 's/^Nice=1$/Nice=5/' {}", service.display())).await?;
-    assert_eq!(install().await?.timer, change(&name, Act::Reload { files: wanted.clone(), within: STOP }), "a hand edit of the timer's unit is seen by the next plan");
+    assert_eq!(install().await?.timer, change(&name, Act::Reload(wanted.clone())), "a hand edit of the timer's unit is seen by the next plan");
     installing(&install().await?).await?;
     assert_eq!(printed(machine, &format!("systemctl show --property=Nice --value {name}.service")).await?, "1", "the reload takes the engine's bytes again");
     assert_eq!(install().await?.timer, change(&name, Act::Unchanged), "after the reload nothing is left to change");
@@ -224,8 +221,9 @@ async fn on_a_stand_in_one_path_brings_a_bare_machine_to_its_baseline_and_its_da
     assert_eq!(version.version, Some(RELEASE.to_string()), "the new connection holds the group, and reaches Docker as the user");
 
     installed_and_edited(&machine, Path::new(engine.as_std_path())).await?;
-    let (timer, folder) = (housekeeping(EngineHome::System), kept(EngineHome::System, Own::Folder));
-    let (stale, orphan) = (folder.join("engine/0.0.0-zirbana-trial-stale/zirbana"), folder.join("logs/zirbana.zirbana-trial-s6.local.gone.log"));
+    let timer = housekeeping(EngineHome::System);
+    let stale = kept(EngineHome::System, Own::Engine { version: "0.0.0-zirbana-trial-stale" });
+    let orphan = kept(EngineHome::System, Own::Log { name: "zirbana.zirbana-trial-s6.local.gone" });
     printed(&machine, &format!("sudo -n install -D -m 0755 /dev/null {} && sudo -n install -D -m 0600 /dev/null {}", stale.display(), orphan.display())).await?;
     printed(&machine, &format!("sudo -n systemctl start {timer}.service")).await?;
     assert_eq!(printed(&machine, &format!("systemctl show --property=Result --value {timer}.service")).await?, "success", "the sweep exits 0");
@@ -252,10 +250,10 @@ async fn on_a_stand_in_one_path_brings_a_bare_machine_to_its_baseline_and_its_da
         }
         let word = |act: &Act| match act {
             Act::Load(_) => "Load",
-            Act::Reload { files: _, within: _ } => "Reload",
+            Act::Reload(_) => "Reload",
             Act::Write(_) => "Write",
             Act::Unchanged => "Unchanged",
-            Act::Remove { paths: _, within: _ } => "Remove",
+            Act::Remove(_) => "Remove",
         };
         Ok(plan.into_iter().map(|Change { name, scope, act, upload: _, ready: _ }| (name, scope, word(&act).to_owned())).collect())
     };
@@ -286,7 +284,7 @@ async fn on_a_stand_in_one_path_brings_a_bare_machine_to_its_baseline_and_its_da
     let refused = found(Endpoint::Machine(&unraised), Os::Linux.default_path(), &system, NonZero::<usize>::MIN).await;
     assert_matches!(
         refused.as_ref().map_err(NEVec::split_first),
-        Err((SupervisorError::Exited { at: At::Host(_), command: _, status: 1, said: _ }, [])),
+        Err((SupervisorError::Ssh(SshError::Exited { host: _, command: _, status: 1, said: _ }), [])),
         "a login `sudo -n` refuses fails its search, never reads its program as absent"
     );
     Ok(())

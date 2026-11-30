@@ -52,10 +52,10 @@ impl From<&zirbana_supervisor::Act> for Act {
     fn from(value: &zirbana_supervisor::Act) -> Self {
         match value {
             zirbana_supervisor::Act::Load(_) => Self::Load,
-            zirbana_supervisor::Act::Reload { files: _, within: _ } => Self::Reload,
+            zirbana_supervisor::Act::Reload(_) => Self::Reload,
             zirbana_supervisor::Act::Write(_) => Self::Write,
             zirbana_supervisor::Act::Unchanged => Self::Unchanged,
-            zirbana_supervisor::Act::Remove { paths: _, within: _ } => Self::Remove,
+            zirbana_supervisor::Act::Remove(_) => Self::Remove,
         }
     }
 }

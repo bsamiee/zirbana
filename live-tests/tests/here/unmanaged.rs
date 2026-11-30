@@ -2,7 +2,6 @@
 
 use core::iter;
 use core::num::NonZero;
-use core::time::Duration;
 use std::collections::BTreeMap;
 use std::fs::Permissions;
 use std::io;
@@ -73,13 +72,9 @@ async fn a_write_and_a_removal_with_no_manager_change_the_files_alone() -> io::R
         assert_eq!(fs_err::tokio::read(file).await?, held.bytes, "the written bytes of {}", file.display());
     }
     for (name, files) in &writes {
-        changed(
-            Endpoint::Here(Os::Linux),
-            path,
-            &Change { name: (*name).to_owned(), scope: Scope::User, act: Act::Remove { paths: files.keys().cloned().collect(), within: Duration::from_secs(11) }, upload: None, ready: None },
-        )
-        .await
-        .map_err(io::Error::other)?;
+        changed(Endpoint::Here(Os::Linux), path, &Change { name: (*name).to_owned(), scope: Scope::User, act: Act::Remove(files.keys().cloned().collect()), upload: None, ready: None })
+            .await
+            .map_err(io::Error::other)?;
     }
     assert_eq!(tokio::task::spawn_blocking(listed).await.map_err(io::Error::from)??, BTreeMap::new(), "a removal removes each file it names");
     Ok(())

@@ -224,8 +224,8 @@ Diff of each daemon, in the one action set:
 - `Create` and `Update` remove `daemons/<name>` before they place an upload, so a daemon moved to a present program keeps no copy
 
 Apply of each action on launchd:
-- `Update` of a loaded job and `Delete` run `bootout` again while it exits 0 or 36, for at most the `ExitTimeOut` of the list held before the change and a second more
-- Exits 3 and 113 mean gone, and a list holding no `ExitTimeOut` above zero takes the default stop time of 10 seconds
+- `Update` of a loaded job and `Delete` run `bootout` again while it exits 0 or 36, each wait as long as the runs before it took
+- Exits 3 and 113 mean gone, and the engine sets no stop bound of its own, as launchd's `ExitTimeOut` ends the job as systemd's `TimeoutStopSec=` ends a `stop`
 - Job leaves its domain only after `bootout` returns, and launchd kills a job the `ExitTimeOut` of its list after asking it to stop
 - `Create` and `Update` then write the files and run `bootstrap` of the list's path in its domain, a `'manual'` list written alone
 - `enable` runs first only for a list in the supervisor's folder whose label `launchctl print-disabled` holds as disabled

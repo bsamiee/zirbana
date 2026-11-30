@@ -1,15 +1,11 @@
-use core::assert_matches;
-use core::num::NonZero;
 use core::str::Utf8Error;
-use core::time::Duration;
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use nonempty_collections::NEVec;
 use rstest::rstest;
-use zirbana_document::{DocumentError, Name, Os, Refusal, Scope, Subject};
+use zirbana_document::{DocumentError, Name, Os, Refusal, Scope};
 use zirbana_plan::{EngineHome, Resources, resolved};
-use zirbana_supervisor::{Act, Change, File, Observed, Shown, Status, SupervisorError, files, planned, prefixed, timer};
+use zirbana_supervisor::{File, SupervisorError, files, prefixed, timer};
 
 use crate::document::decode;
 
@@ -29,8 +25,6 @@ enum Failure {
     Plan(#[from] SupervisorError),
     #[error(transparent)]
     Text(#[from] Utf8Error),
-    #[error("a case meant to plan fails, first {}", .0.first())]
-    Planned(NEVec<SupervisorError>),
     #[error("{count} files rendered where one property list is wanted")]
     Rendered { count: usize },
 }
@@ -75,37 +69,4 @@ fn daemon_renders_one_property_list_of_every_field_it_states(#[case] row: &str, 
 #[case::system_daemon_of_a_machine(Scope::System, "launchd-timer-system")]
 fn timer_renders_one_calendar_list_that_logs_into_its_engine_folder(#[case] scope: Scope, #[case] snapshot: &str) -> Outcome {
     listed(&timer(Os::Macos, EngineHome::new(scope, Path::new("/Users/dev")))?.into_values().map(|file: File| file.bytes).collect::<Vec<_>>(), snapshot)
-}
-
-fn bounded(held: BTreeMap<PathBuf, Vec<u8>>, wanted: &[zirbana_document::Daemon<zirbana_plan::Keep, Scope>], prefix: &str) -> Result<Vec<Act>, Failure> {
-    let running = Shown { status: Status::Running { pid: const { NonZero::new(4_242).unwrap() } }, reload: false, drop_ins: Vec::new() };
-    let observed = Observed { held, loaded: BTreeMap::from([(("zirbana.tools.local.sync".to_owned(), Scope::User), running)]), ..Observed::default() };
-    let stages = planned(Os::Macos, prefix, Path::new("/Users/dev"), wanted, &observed, &Subject::Local).map_err(Failure::Planned)?;
-    Ok(stages.into_iter().flatten().map(|Change { name: _, scope: _, act, upload: _, ready: _ }| act).collect())
-}
-
-#[rstest]
-#[case::stated("<key>ExitTimeOut</key><integer>45</integer>", Duration::from_secs(46))]
-#[case::zero_which_launchd_reads_as_no_limit("<key>ExitTimeOut</key><integer>0</integer>", Duration::from_secs(11))]
-#[case::text("<key>ExitTimeOut</key><string>45</string>", Duration::from_secs(11))]
-#[case::absent("<key>Label</key><string>zirbana.tools.local.sync</string>", Duration::from_secs(11))]
-fn reload_waits_the_time_its_held_list_states_and_a_second_more(#[case] entries: &str, #[case] want: Duration) -> Outcome {
-    let document = decode(r#"{"schema":"<version>","backend":"tools","local":{"daemons":[{"id":"daemon:sync","command":["/opt/sync/sync"]}]}}"#)?;
-    let Resources { containers: _, daemons, instances: _ } = resolved(&document, Os::Macos).map_err(SupervisorError::Refused)?;
-    let list = format!(r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>{entries}</dict></plist>"#);
-    let held = BTreeMap::from([(PathBuf::from("/Users/dev/Library/LaunchAgents/zirbana.tools.local.sync.plist"), list.into_bytes())]);
-    let acts = bounded(held, &daemons, &prefixed(&document.backend, &Name::try_new("local")?))?;
-    assert_matches!(acts.as_slice(), [Act::Reload { files: _, within }] if *within == want, "{entries}: {acts:?}");
-    Ok(())
-}
-
-#[test]
-fn removal_waits_the_stop_time_its_rendered_list_states_in_whole_seconds() -> Outcome {
-    let document = decode(r#"{"schema":"<version>","backend":"tools","local":{"daemons":[{"id":"daemon:sync","command":["/opt/sync/sync"],"keep":{"stop":{"within":"1s 1us"}}}]}}"#)?;
-    let Resources { containers: _, daemons, instances: _ } = resolved(&document, Os::Macos).map_err(SupervisorError::Refused)?;
-    let prefix = prefixed(&document.backend, &Name::try_new("local")?);
-    let rendered = daemons.iter().map(|wanted| files(Os::Macos, &prefix, wanted, Path::new("/Users/dev"))).collect::<Result<Vec<_>, _>>()?;
-    let acts = bounded(rendered.into_iter().flatten().map(|(path, file)| (path, file.bytes)).collect(), &[], &prefix)?;
-    assert_matches!(acts.as_slice(), [Act::Remove { paths: _, within }] if *within == Duration::from_secs(3), "a stop of 1s 1us written as 2 seconds: {acts:?}");
-    Ok(())
 }

@@ -1,11 +1,9 @@
 use core::iter;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::env;
 use std::os::unix::process::CommandExt as _;
-use std::path::PathBuf;
 
-use futures::{StreamExt as _, TryStreamExt as _, stream};
+use futures::{StreamExt as _, stream};
 use itertools::Itertools as _;
 use jiff::Timestamp;
 use nonempty_collections::NEVec;
@@ -14,10 +12,10 @@ use secrecy::{ExposeSecret as _, SecretString};
 use zirbana_docker::{
     Docker, DockerError, Gateway, Guest, Project, ProjectObservation, Steps, Wanted, accessed, endpoint, observe_daemon, observe_guest, observe_project, planned, project, running, wanted,
 };
-use zirbana_document::{Container, Daemon, DockerStart, Document, Environment, Form, LOCAL, Name, Os, Refusal, SYSTEM, Scope, Served, Slot, Source, Subject, literal};
+use zirbana_document::{Container, DockerStart, Document, Environment, Form, LOCAL, Name, Os, SYSTEM, Scope, Served, Slot, Source, Subject, literal};
 use zirbana_image::{AuthConfig, AuthConfigError, Image, read_manifests, resolve_images, select_acquisitions};
 use zirbana_plan::{EngineHome, Keep, OWN, Own, Resources, kept, resolved, unheld};
-use zirbana_supervisor::{Change, Endpoint, Install, Status, contents, digested, filed, housekeeping, installed, located, own, prefixed, timed, timer};
+use zirbana_supervisor::{Change, Endpoint, Status, SupervisorError, changes, contents, filed, install, located, own};
 use zirbana_vendors::doppler::{Secrets, download_secrets};
 
 use crate::apply::carried_guest;
@@ -49,7 +47,7 @@ pub(crate) async fn local(document: &Document, host: &Host, bound: NonZero<usize
     let Resources { containers, daemons: stated, instances: _ } = resolved(document, SYSTEM).map_err(refused)?;
     let found = zirbana_supervisor::found(Endpoint::Here(SYSTEM), SYSTEM.default_path(), &stated, bound).await?;
     let supervised = located(stated, &found, &Subject::Local).map_err(refused)?;
-    let install = install(host, &supervised).await?;
+    let install = install(home, &supervised).await?;
     let applying = matches!(mode, Mode::Apply);
     if applying {
         tended(home, bound).await;
@@ -88,7 +86,13 @@ pub(crate) async fn local(document: &Document, host: &Host, bound: NonZero<usize
         (None, true) => (Vec::new(), Some(Steps::default())),
         (None, false) => (Vec::new(), None),
     };
-    let daemons = iter::chain(changes(refused, host, document, &environment, &supervised, bound).await?, agent(host, document.local.docker.start).await?).collect();
+    let changed = changes(home, &document.backend, &environment, &supervised, bound).await.map_err(|errors| {
+        if let SupervisorError::Refused(refusals) = errors.first() {
+            return refused(refusals.clone());
+        }
+        DeploymentError::from(errors)
+    })?;
+    let daemons = iter::chain(changed, agent(host, document.local.docker.start).await?).collect();
     Ok((Local { acquisitions, containers, daemons, ..opening }, reached.map(|(docker, _)| docker)))
 }
 
@@ -197,41 +201,6 @@ where I: IntoIterator<Item = &'read Reference> {
     };
     let answers = read_manifests(references, config, bound).await?;
     Ok(resolve_images(answers.iter().map(|(reference, pull)| (*reference, pull)), decoded)?)
-}
-
-pub(crate) async fn install(host: &Host, daemons: &[Daemon<Keep, Scope>]) -> Result<Vec<Install>, DeploymentError> {
-    const VERSION: &str = env!("CARGO_PKG_VERSION");
-    let (home, running) = (&host.home, env::current_exe()?);
-    let system = daemons.iter().any(|daemon| matches!(daemon.scope, Scope::System)).then_some(Scope::System);
-    stream::iter(iter::chain([Scope::User], system))
-        .then(async |scope| {
-            let home = EngineHome::new(scope, home);
-            let copy = kept(home, Own::Engine { version: VERSION });
-            let differs = digested(Endpoint::Here(SYSTEM), &running).await? != digested(Endpoint::Here(SYSTEM), &copy).await?;
-            let files = timer(SYSTEM, home)?;
-            let held = contents(Endpoint::Here(SYSTEM), files.keys().map(PathBuf::as_path)).await?;
-            let state = timed(Endpoint::Here(SYSTEM), scope, &housekeeping(home)).await?;
-            Ok::<_, DeploymentError>(installed(home, differs, files, &held, state))
-        })
-        .try_collect()
-        .await
-}
-
-pub(crate) async fn changes(
-    refused: impl FnOnce(NEVec<Refusal>) -> DeploymentError,
-    host: &Host,
-    document: &Document,
-    local: &Name,
-    daemons: &[Daemon<Keep, Scope>],
-    bound: NonZero<usize>,
-) -> Result<Vec<Vec<Change>>, DeploymentError> {
-    let observed = zirbana_supervisor::observed(Endpoint::Here(SYSTEM), &host.home, &document.backend, local, daemons, bound).await?;
-    zirbana_supervisor::planned(SYSTEM, &prefixed(&document.backend, local), &host.home, daemons, &observed, &Subject::Local).map_err(|errors| {
-        if let zirbana_supervisor::SupervisorError::Refused(refusals) = errors.first() {
-            return refused(refusals.clone());
-        }
-        DeploymentError::from(errors)
-    })
 }
 
 pub(crate) async fn agent(host: &Host, start: Option<DockerStart>) -> Result<Vec<Vec<Change>>, DeploymentError> {

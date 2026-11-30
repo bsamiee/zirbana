@@ -14,9 +14,6 @@ WorkingDirectory=/home/dev/.zirbana
 StandardOutput=append:/home/dev/.zirbana/logs/zirbana.tools.local.sync.log
 StandardError=append:/home/dev/.zirbana/logs/zirbana.tools.local.sync.log
 Restart=on-failure
-RestartSec=100ms
-RestartSteps=10
-RestartMaxDelaySec=1min
 TimeoutStopSec=10
 
 [Install]

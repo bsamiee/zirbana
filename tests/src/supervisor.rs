@@ -1,5 +1,5 @@
 use core::num::NonZero;
-use core::{assert_matches, iter, time};
+use core::{assert_matches, iter};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt as _;
@@ -29,8 +29,6 @@ const SYNC: &str = "zirbana.tools.local.sync";
 const MANUAL: &str = r#","keep":{"start":"manual"}"#;
 
 const RUNNING: Status = Status::Running { pid: NonZero::new(4_242).unwrap() };
-
-const STOP: time::Duration = time::Duration::from_secs(11);
 
 // --- [ERRORS] --------------------------------------------------------------------------
 
@@ -93,11 +91,9 @@ fn plan(os: Os, wanted: &[Daemon<Keep, Scope>], files: &BTreeMap<PathBuf, Vec<u8
     Ok(staged(os, wanted, files, loaded)?.into_iter().flatten().collect())
 }
 
-fn removal(name: &str, scope: Scope, paths: &[&str]) -> Change {
-    Change { name: name.to_owned(), scope, act: Act::Remove { paths: paths.iter().map(PathBuf::from).collect(), within: STOP }, upload: None, ready: None }
-}
+fn removal(name: &str, scope: Scope, paths: &[&str]) -> Change { Change { name: name.to_owned(), scope, act: Act::Remove(paths.iter().map(PathBuf::from).collect()), upload: None, ready: None } }
 
-const fn reloaded(files: BTreeMap<PathBuf, File>) -> Act { Act::Reload { files, within: STOP } }
+const fn reloaded(files: BTreeMap<PathBuf, File>) -> Act { Act::Reload(files) }
 
 fn found(programs: &[(Scope, &str, &str)]) -> BTreeMap<(Scope, String), PathBuf> { programs.iter().map(|(scope, program, path)| ((*scope, (*program).to_owned()), PathBuf::from(path))).collect() }
 

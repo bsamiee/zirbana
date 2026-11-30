@@ -73,6 +73,8 @@ pub enum ImageError {
     Git(#[from] gix::Error),
     #[error("commit {commit} holds a time no timestamp holds")]
     Dated { commit: ObjectId, source: jiff::Error },
+    #[error("`{}` holds a modification time no timestamp holds", file.display())]
+    Modified { file: PathBuf, source: jiff::Error },
     #[error("{call} broke off before its answer ended")]
     Exchange { call: Call, source: hyper::Error },
     #[error("{call} answered JSON this engine cannot read")]
@@ -182,6 +184,7 @@ impl From<&ImageError> for ExitCode {
             | ImageError::Unsnapped { refused: _ }
             | ImageError::Git(_)
             | ImageError::Dated { commit: _, source: _ }
+            | ImageError::Modified { file: _, source: _ }
             | ImageError::Unsigned { pulls: _, source: _ }
             | ImageError::Refused(_)
             | ImageError::Unlocked { folder: _, lockfile: _ }
@@ -239,5 +242,5 @@ pub use recipe::{Build, Dockerfile, hash_build};
 pub use registry::authentication::{Ask, Authorization, Next, Unparsed, Unread, read_answer};
 pub use registry::manifest::read_manifests;
 pub use registry::{AuthConfig, AuthConfigError, Credential, Unpaired, push, serve_registry, want_registry};
-pub use snapshot::{ChangedPath, RepositoryServer, SNAPSHOTS, Snapshot, serve_repository, snapshot};
+pub use snapshot::{ChangedPath, Entry, RepositoryServer, SNAPSHOTS, Snapshot, read_entries, read_snapshots, remove_snapshots, serve_repository, snapshot};
 pub use solve::{App, build, solve};

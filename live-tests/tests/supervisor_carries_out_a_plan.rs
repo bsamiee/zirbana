@@ -2,7 +2,6 @@
 
 use core::assert_matches;
 use core::num::NonZero;
-use core::time::Duration;
 use std::collections::BTreeMap;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
@@ -59,11 +58,9 @@ async fn overridden(label: &str) -> io::Result<Option<String>> {
     Ok(String::from_utf8_lossy(&printed.stdout).lines().find(|line| line.contains(&format!("\"{label}\""))).map(str::to_owned))
 }
 
-const STOP: Duration = Duration::from_secs(11);
+fn reloaded(files: &BTreeMap<PathBuf, File>) -> Act { Act::Reload(files.clone()) }
 
-fn reloaded(files: &BTreeMap<PathBuf, File>) -> Act { Act::Reload { files: files.clone(), within: STOP } }
-
-fn removed(files: &BTreeMap<PathBuf, File>) -> Act { Act::Remove { paths: files.keys().cloned().collect(), within: STOP } }
+fn removed(files: &BTreeMap<PathBuf, File>) -> Act { Act::Remove(files.keys().cloned().collect()) }
 
 fn change(label: &str, act: Act) -> Change { Change { name: label.to_owned(), scope: Scope::User, act, upload: None, ready: None } }
 
@@ -147,7 +144,7 @@ async fn a_running_job_whose_list_a_person_deleted_is_booted_out_by_a_plan_that_
     assert_eq!(applied(path, BACKEND, &rows).await?, vec![change(LABEL, Act::Load(files))], "a first plan loads the job");
     assert_matches!(settled(Os::Macos, Scope::User, LABEL, |status| matches!(status, Status::Running { pid: _ })).await?, Status::Running { pid: _ }, "the loaded job runs");
     fs_err::tokio::remove_file(&file).await?;
-    assert_eq!(applied(path, BACKEND, &json!([])).await?, vec![change(LABEL, Act::Remove { paths: [].into(), within: STOP })], "a listed job no file holds is removed");
+    assert_eq!(applied(path, BACKEND, &json!([])).await?, vec![change(LABEL, Act::Remove([].into()))], "a listed job no file holds is removed");
     assert_eq!(settled(Os::Macos, Scope::User, LABEL, |status| *status == Status::Unloaded).await?, Status::Unloaded, "the removal boots out its job");
     assert_eq!(applied(path, BACKEND, &json!([])).await?, vec![], "nothing is left to remove");
     Ok(())
