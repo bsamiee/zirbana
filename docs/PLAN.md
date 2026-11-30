@@ -52,7 +52,6 @@ Each task runs under these rules:
   - Field names, verbs for functions, one root error enum, private modules under one `pub use` list, no nesting past 3, no dead code
   - Kept tests and live cases move into its suite `zirbana-<crate>-tests` under their need modules, with the material trees they read
   - Rows cut to one per partition, each snapshot read against its design subject
-  - Gate failures of its code close with it, the 18 failing `insta` cases at `b36a5a0` among them
   - Its suite's gate rows move to its package, and the `live` profile drops each trial it moves into a need module
 
 Crate tasks (D, W, P, V) are done when `cargo clippy -p <crate> --all-targets -- -D warnings`, `cargo nextest run -p <suite>`, and `cargo insta test -p <suite> --check --unreferenced reject` pass, `cargo deny check` and `cargo shear` are green, its note entries are closed, and its need-module cases pass under their profile.
@@ -99,6 +98,16 @@ Sizes: S is one agent under an hour, M one sitting, L a long sitting over a whol
 |  [34]   | X3a     | App files of every fixture definition as snapshots compiled by each language's compiler           | `150f941`            |
 |  [35]   | W1, W2  | Part: pure decision machine, batched renew and settle, schema invariants, SQLx migrations         | `1454a1d`            |
 |  [36]   | T2      | Profiles `default`, `hosted-mac`, `remote`, `account`, the macOS row on `hosted-mac`, worker rows | `b36a5a0`            |
+|  [37]   | A4e     | Matrix rows: SMS by Telnyx, Stripe meters, Mender, signed playback over each CDN form, drain      | `269e75d`            |
+|  [38]   | A6      | BRIEF: a cluster in the first release, one description for every generator, a Regions area        | `fdd2ae8`, `da69868` |
+|  [39]   | R1      | Research notes `one-machine`, `build-input`, and `delivery` deleted, their facts in design files  | `62a00fa`            |
+|  [40]   | R2      | Session scratch citations stripped from the kept notes, inside the governing docs' prose pass     | `8e8f450`            |
+|  [41]   | B1      | SHAPE follows the settled design: four declaring languages, the matrix's vendors and forms        | `751a446`            |
+|  [42]   | X1      | STANDARD registers each generated output with source, generator, command, and staleness check     | `cd9b777`            |
+|  [43]   | DS8     | DESIGN fix pass: every review finding ruled on and fixed at its cause, each missing section       | `f2ab7bf`            |
+|  [44]   | H3      | Part: Rasm's lint library at its newest pushed commit                                             | `1cf3e1a`            |
+|  [45]   | C1      | Part: destination map of each crate file, the decisions the docs left open, C2's move order       | `9fd773b`            |
+|  [46]   | X4      | Part: PostgreSQL 19 member images published on amd64 and arm64                                    | PR #1                |
 
 ### [02.3]-[REMAINING]
 
@@ -106,19 +115,19 @@ Open tasks by stage:
 
 | [INDEX] | [STAGE]           | [RUNNING]     | [PLANNED] |
 | :-----: | :---------------- | :------------ | :-------: |
-|  [01]   | Stages A, H       | None          |     3     |
-|  [02]   | Stages R, B       | None          |     7     |
-|  [03]   | Stages X, C, T    | X4, X5b       |     7     |
-|  [04]   | Stages D, V, W, P | None          |    25     |
+|  [01]   | Stages A, H       | None          |     1     |
+|  [02]   | Stages R, B       | DS9           |     1     |
+|  [03]   | Stages X, C, T    | X4, X5b, C1   |     5     |
+|  [04]   | Stages D, V, W, P | W1, W2        |    23     |
 |  [05]   | Stage F           | None          |    78     |
 |  [06]   | Stage Z           | None          |     3     |
-|  [07]   | Total             | 2 (35 landed) |    123    |
+|  [07]   | Total             | 6 (45 landed) |    111    |
 
 Critical path to the end of stage D, every existing crate rebuilt to ARCHITECTURE's tree and the gate green, in size units (S 1, M 2, L 3):
 - C1, C2, T1, D01, D02, D04, D17, D18, D19, closing at 24 units, D16 waiting on V1 and D07 with 4 units to spare
-- Now: C1 beside H3, A4e, A6, R1, R2, B1, X1, and the running X4 and X5b, then DS8 after A4e, B4 and R3 after it, B5 last
+- Now: C1's fixes and review beside H3 and the running DS9, X4, X5b, W1, and W2, then B4 after DS9
 - After C2: T1 and V1
-- After T1: D01 and W1, then W2
+- After T1: D01 and W1's open scope, then W2's
 - After D01: D02, D03, D05, D12; after D05: D07, D09, D14; after D09: D10, D11, D13, D15
 - After D02 and D03: D04; after D04: D06, D17; after D07: D08, D16 once V1 closes; after D06: D20
 - After D17: D18 and X2; after D18: D19, P1, P2, X3b, then T3
@@ -132,20 +141,17 @@ Critical path to Z3:
 
 ### [02.4]-[GRAPH]
 
-Ready now: H3, A4e, A6, R1, R2, B1, X1, C1. Running: X4, X5b. Each later task starts when its prerequisites close:
+Ready now: H3. Running: C1, DS9, X4, X5b, W1, W2. Each later task starts when its prerequisites close:
 
 ```mermaid
 flowchart LR
   subgraph NOW[ready now]
-    H3; A4e; A6; R1; R2; B1; X1; C1
+    H3
   end
   subgraph RUN[running]
-    X4; X5b
+    C1; DS9; X4; X5b; W1; W2
   end
-  A4e --> DS8
-  DS8 --> B4
-  B1 & A6 & DS8 --> R3
-  B4 & R3 --> B5
+  DS9 --> B4
   C1 --> C2 --> T1
   C2 --> V1
   C2 & T1 --> W1 --> W2
@@ -165,7 +171,7 @@ flowchart LR
   D04 --> D17 --> D18
   D06 & D08 & D11 & D13 & D14 & D15 & D16 & D18 --> D19
   D06 & D09 & D15 --> D20
-  C2 & D16 & D17 & X1 --> X2
+  C2 & D16 & D17 --> X2
   X2 & D04 & D18 --> X3b
   D18 & X2 --> P1 & P2
   P1 & P2 & X3b & D19 --> T3
@@ -174,7 +180,7 @@ flowchart LR
   F01 & F111 --> F02
   D06 & D02 --> F03
   D06 & D15 & D18 --> F05
-  D20 & F70 & DS8 --> F06
+  D20 & F70 --> F06
   D13 & D14 --> F10
   F111 & F10 --> F11a & F11b & F11c & F11d
   D13 & F10 --> F11e
@@ -190,23 +196,23 @@ flowchart LR
   D15 & D16 --> F21
   D20 & P1 & P2 & F100a & F100b --> F22
   F111 & D06 --> F23a
-  F111 & D06 & A4e --> F23b
+  F111 & D06 --> F23b
   D15 --> F24
   F20 & D15 --> F25
   F20 & F25 --> F26
-  D15 & F20 & DS8 --> F27
+  D15 & F20 --> F27
   F111 & F01 --> F30
   F30 & D07 & D14 --> F31
   D15 & F01 --> F32
   D16 & D13 --> F33
   F30 & F32 --> F34a
   F34a & F111 --> F34b
-  F34b & F21 & DS8 --> F34c
+  F34b & F21 --> F34c
   F01 & F70 --> F35
   F32 & F90a --> F36
   F10 & F33 --> F37
   F32 & F31 & F20 --> F38
-  F38 & DS8 --> F39
+  F38 --> F39
   F20 & F32 & F95a --> F40
   D07 --> F41
   F40 --> F42
@@ -236,82 +242,57 @@ flowchart LR
   F70 & F30 & D02 --> F95a
   F95a & F30 --> F95b
   F95a --> F95c & F95d
-  F95a & A4e & DS8 --> F95e
+  F95a --> F95e
   F95a & F52a --> F96
   D18 & T3 --> F100a & F100b
   F17 & F52c --> F102
   F02 & F05 & F06 & F11b & F11c & F11d & F11e & F12b & F15 & F18 & F22 & F23b & F24 & F26 & F27 --> Z1
   F34c & F35 & F37 & F39 & F41 & F42 & F43 & F52b & F62a & F62b & F62c & F63 & F64 & F72 & F81 & F82 --> Z1
-  F90b & F95b & F95c & F95d & F95e & F96 & F102 & D10 & B5 & X4 & H3 & R1 & R2 --> Z1
+  F90b & F95b & F95c & F95d & F95e & F96 & F102 & D10 & B4 & X4 & H3 --> Z1
   Z1 --> Z2 --> Z3
 ```
 
 ### [02.5]-[STAGE_A_AND_H]
 
-| [INDEX] | [ID] | [TASK]                                       | [AFTER] | [REVIEW]    | [SIZE] | [MARK]  | [CLOSES] |
-| :-----: | :--- | :------------------------------------------- | :------ | :---------- | :----: | :------ | :------- |
-|  [01]   | H3   | Toolchain pair and lint rows left            | None    | Pair        |   M    | Planned | F        |
-|  [02]   | A4e  | Matrix rows the BRIEF revision and DS2 added | None    | Pair        |   M    | Planned |          |
-|  [03]   | A6   | BRIEF rows the revision left                 | None    | Pair, owner |   S    | Planned | D        |
+| [INDEX] | [ID] | [TASK]                            | [AFTER] | [REVIEW] | [SIZE] | [MARK]  | [CLOSES] |
+| :-----: | :--- | :-------------------------------- | :------ | :------- | :----: | :------ | :------- |
+|  [01]   | H3   | Toolchain pair and lint rows left | None    | Pair     |   M    | Planned | F        |
 
-- H3: Rasm's dylint library rev and its nightly move to Rasm's current pair, and `deprecated_attributes_without_note` joins the lint rows
+- H3: Rasm narrows `discarded_error` and adds `stringified_error` and `assertions_outside_tests`, published in Rasm's next push
   - Rules forcing the five-arm `Refusal` discard and `expect` on a saturating `try_from` are rebuilt in Rasm, per CLAUDE.md's checker rule
+  - Zirbana then pins that Rasm commit and writes the wildcard and saturating forms the rebuilt rules take
+  - `deprecated_attributes_without_note` leaves the lint rows, as stable Rust knows no such lint
   - Paths: `rust-toolchain.toml`, `Cargo.toml` `[workspace.metadata.dylint]` and lint rows
   - Done: `mise run gate` is green on the new pair
-- A4e: vendor rows of `docs/research/capability-matrix.md` for the needs its unheld-needs list held and BRIEF now holds
-  - SMS, metered usage, signed playback behind a CDN, over-the-air updates, connection drain, and AWS S3's `public` as a CloudFront distribution
-  - Done: each row names its spec or SDK operations, its lifecycle source, and its recovery evidence
-  - Done: no gap of the matrix lists a need BRIEF names as unheld
-- A6: BRIEF's cluster line, its Dagger row, and its Compose row take the settled model, and its uncommitted category rows commit
-  - Done: each entry of `doc-faults.md` A6 is closed, and the owner approves the diff
 
 ### [02.6]-[STAGE_R_AND_B]
 
-| [INDEX] | [ID] | [TASK]                                     | [AFTER]     | [REVIEW]  | [SIZE] | [MARK]  | [CLOSES] |
-| :-----: | :--- | :----------------------------------------- | :---------- | :-------- | :----: | :------ | :------- |
-|  [01]   | R1   | Research notes no reader holds deleted     | None        | Conductor |   S    | Planned | P        |
-|  [02]   | R2   | Scratch citations stripped from kept notes | None        | Conductor |   S    | Planned |          |
-|  [03]   | R3   | Research note check                        | B1, A6, DS8 | Conductor |   S    | Planned | P        |
-|  [04]   | B1   | SHAPE                                      | None        | Pair      |   M    | Planned | F, D     |
-|  [05]   | DS8  | DESIGN follow-ups                          | A4e         | Pair      |   M    | Planned | D        |
-|  [06]   | B4   | README and CLAUDE.md entries               | DS8         | Pair      |   S    | Planned | D, P     |
-|  [07]   | B5   | Phase notes folded and deleted             | B4, R3      | Pair      |   M    | Planned | P        |
+| [INDEX] | [ID] | [TASK]                                 | [AFTER] | [REVIEW] | [SIZE] | [MARK]  | [CLOSES] |
+| :-----: | :--- | :------------------------------------- | :------ | :------- | :----: | :------ | :------- |
+|  [01]   | DS9  | Review of the sections `f2ab7bf` wrote | None    | Pair     |   M    | Running |          |
+|  [02]   | B4   | Docs close                             | DS9     | Pair     |   M    | Planned | D, P     |
 
-- R1: delete the notes `path-dispositions.md` R1 lists, stripping their citations from the notes that keep them
-  - Done: `rg -l '<note>\.md' docs CLAUDE.md README.md` hits only notes with a fold entry
-- R2: strip session scratch citations from `peers-engine`, `peers-network`, `peers-observation`, `peers-work`, and `vendors-audit`
-  - Done: `rg -n 'scratchpad|SCRATCH|claude-501' <five notes>` is empty
-- R3: no folded note survives; done when the notes left are those `path-dispositions.md` R3 keeps and `rg -n 'scratchpad|/tmp/claude' docs/research` is empty
-- B1: SHAPE takes Rust definitions run as `cargo run --example backend`, the matrix's machine vendors, the vendor client's variable names
-  - Also `each`, `test`, `rollback`, `restore`, `residency`, the `bunny.cdn()` and `fastly.cdn()` forms, and `SCOPES`
-  - Also the cluster scheduler placing nodes with `restart`, `stop.signal`, and `attempts` held, and `--parallel` bounding each endpoint
-  - Also a request for each kind the matrix's [15.4] lists, SQLite's embedded database among them
-  - Done: each `doc-faults.md` B1 entry is closed, and `rg -n 'provider' docs/SHAPE.md` finds no Terraform sense
-- DS8: each subject `doc-faults.md` DS8 names takes its fix with its pair, and the BRIEF categories with no section take one
-  - Action pins through `vendors`' `bump` binary, a Valkey server per `kv()` request, one backup default, one default for vendor-only categories
-  - Sections for SMS, signed playback, over-the-air updates, standbys with failover, change capture, and exports
-  - Done: each DS8 entry is closed, and each BRIEF category names the subject section holding it
+- DS9: one Antigravity and one Codex read of the sections `f2ab7bf` wrote, then the fix pass of their findings
 - B4: point CLAUDE.md's doc table at `docs/design/`, fix README's entries, keep `AGENTS.md` a symlink
+  - Research note check: no folded note survives
+  - Confirm each owed row of `phase-06-plan`, `phase-07-plan`, `phase-08-plan`, `phase-w3-plan`, `phases-after-07` sits in a task here
   - Done: `test -L AGENTS.md`, and `rg -n 'DESIGN\.md' CLAUDE.md README.md docs/*.md docs/design` is empty
-- B5: confirm each owed row of `phase-06-plan`, `phase-07-plan`, `phase-08-plan`, `phase-w3-plan`, `phases-after-07` sits in a task here
-  - Done: the five notes are gone, every task holds its mark, and PLAN cites no tag, decision number, or path of the old crates
+  - Done: the notes left are those `path-dispositions.md` R3 keeps, and `rg -n 'scratchpad|/tmp/claude' docs/research` is empty
+  - Done: the five phase notes are gone, every task holds its mark, and PLAN cites no tag, decision number, or path of the old crates
 
 ### [02.7]-[STAGE_X_C_T]
 
-| [INDEX] | [ID] | [TASK]                                               | [AFTER]          | [REVIEW]     | [SIZE] | [MARK]      | [CLOSES] |
-| :-----: | :--- | :--------------------------------------------------- | :--------------- | :----------- | :----: | :---------- | :------- |
-|  [01]   | X1   | Generated-output register                            | None             | Pair         |   S    | Planned     | F, P     |
-|  [02]   | X2   | `xtask` rebuild                                      | C2, D16, D17, X1 | Pair         |   M    | Planned     | F, P     |
-|  [03]   | X3b  | Fixture definitions and material                     | X2, D04, D18     | Pair         |   M    | Planned     | F, P     |
-|  [04]   | X4   | PostgreSQL 19 member image on amd64 and arm64        | None             | Conductor    |   M    | Running     | F        |
-|  [05]   | X5b  | Gate green on `main` and the release's outward steps | None             | Pair         |   M    | Running     |          |
-|  [06]   | C1   | Destination map                                      | None             | Pair (names) |   S    | Implemented | F        |
-|  [07]   | C2   | Move                                                 | C1               | Pair         |   L    | Planned     | F, P     |
-|  [08]   | T1   | Support crates                                       | C2               | Pair         |   M    | Planned     | F, P     |
-|  [09]   | T3   | Cross-language contract suite                        | P1, P2, X3b, D19 | Pair         |   M    | Planned     | F        |
+| [INDEX] | [ID] | [TASK]                                               | [AFTER]          | [REVIEW]     | [SIZE] | [MARK]  | [CLOSES] |
+| :-----: | :--- | :--------------------------------------------------- | :--------------- | :----------- | :----: | :------ | :------- |
+|  [01]   | X2   | `xtask` rebuild                                      | C2, D16, D17     | Pair         |   M    | Planned | F, P     |
+|  [02]   | X3b  | Fixture definitions and material                     | X2, D04, D18     | Pair         |   M    | Planned | F, P     |
+|  [03]   | X4   | PostgreSQL 19 member image on amd64 and arm64        | None             | Conductor    |   M    | Running | F        |
+|  [04]   | X5b  | Gate green on `main` and the release's outward steps | None             | Pair         |   M    | Running |          |
+|  [05]   | C1   | Destination map                                      | None             | Pair (names) |   S    | Running | F        |
+|  [06]   | C2   | Move                                                 | C1               | Pair         |   L    | Planned | F, P     |
+|  [07]   | T1   | Support crates                                       | C2               | Pair         |   M    | Planned | F, P     |
+|  [08]   | T3   | Cross-language contract suite                        | P1, P2, X3b, D19 | Pair         |   M    | Planned | F        |
 
-- X1: one STANDARD table of output, generator, and source for the outputs `path-dispositions.md` X1 lists, each a `.gitattributes` row
-  - Done: `git ls-files -- ':(attr:linguist-generated)'` matches the table
 - X2: description bound in process, `zirbana.schema.json` from the derive, an orphan walk over every X1 output, `write` of every version
   - Bump finds pins by symbol with `PLATFORMS` derived and `linux.Dockerfile`'s pins from `.config/mise.toml`, and runs `vendors`' `bump`
   - Reachability and purity of `document`, `codegen`, and `plan` checked over `cargo metadata` in `cargo xtask check`
@@ -322,12 +303,18 @@ flowchart LR
   - Done: `rg -n '3\.14' tests` is empty, every definition emits its `document.json`, and `mise run gate` is green
 - X4: `member-image.yml` builds the image on native amd64 and arm64 runners through a `docker-container` BuildKit and pushes both registries
   - `BUILT` of the catalog's PostgreSQL module names both digests, so no pull builds locally
+  - Open: ECR Public pulls signed in through the role `zirbana-ci-ecr-public-pull`, now created, and PR #1's merge once the gate is green
   - Done: `regctl manifest get ghcr.io/bsamiee/zirbana-postgres:19` and Docker Hub's copy answer `BUILT`, and the image case pulls
 - X5b: the gate passes on every runner row of `gate.yml`, which failed at its first runs on `main`, and the release's outward steps finish
   - `actionlint` findings on `gate.yml`: the unknown label `ubuntu-26.04`, and the unknown inputs `background` and `wait-all`
+  - Gate failures the D tasks held: the 18 failing `insta` cases at `b36a5a0`, and the `csharp.rs:156` `user[1]` panic
+  - Also TypeScript reporting missing variables in the order the other languages do, and the unused `session.rs` import on musl
+  - Also PgBouncer reading its `limits.ini`, which `queue_share_sends_once` finds refused, and `v: true` on pooler removal
+  - Also `Step::Limits` read in the share cases' step counts
   - Done: `actionlint` and `zizmor` pass, and a push to `main` runs the gate green
 - C1: every crate file's old and new path under ARCHITECTURE's tree from `path-dispositions.md` C2, each crate's concern and edges
   - Map, its decisions, and C2's move order: `docs/research/destination-map.md`, which C2 deletes when it lands
+  - Open: both reviews' findings, under their fix now, then an Antigravity review of the revised map
   - Done: each file of `fd -t f . crates` appears once, and a planned-edge walk holds no cycle and no pure crate reaching an I/O client
 - C2: `git mv` per `destination-map.md` in its step order with no `src/`, `[lib] path = "lib.rs"`, `test`, `doctest`, `bench` off, one description per manifest
   - Every path-dependent file follows, with mechanical import rewrites and error splits alone, and no folder for an unbuilt crate
@@ -369,8 +356,8 @@ flowchart LR
 |  [19]   | D19  | `cli` and `deployment` commands         | D06, D08, D11, D13, D14, D15, D16, D18 | Pair     |   L    | Planned | F        |
 |  [20]   | D20  | `session`, `up`, `exec`, fixtures       | D06, D09, D15                          | Pair     |   M    | Planned | F        |
 |  [21]   | V1   | Vendor client pipeline                  | C2                                     | Pair     |   L    | Planned | F        |
-|  [22]   | W1   | Worker store                            | C2, T1                                 | Pair     |   M    | Planned | F, P     |
-|  [23]   | W2   | Worker runtime                          | W1                                     | Pair     |   M    | Planned | F        |
+|  [22]   | W1   | Worker store                            | C2, T1                                 | Pair     |   M    | Running | F, P     |
+|  [23]   | W2   | Worker runtime                          | W1                                     | Pair     |   M    | Running | F        |
 |  [24]   | P1   | TypeScript package                      | D18, X2                                | Pair     |   M    | Planned | F        |
 |  [25]   | P2   | Python package                          | D18, X2                                | Pair     |   M    | Planned | F        |
 
@@ -390,6 +377,7 @@ flowchart LR
 - D06: `local` as an environment on one path, feasibility then ranking over `memory`, `cpus`, `gpus`, disk, and recorded stickiness
   - Ranking follows `placement.md`: `plan-placed` gives `web (2), box (1)`, where `processes.rs` now splits replicas by name
   - Slots, `serves` of a named request, `validated` for accumulation, vendor matches out of `secrets.rs`, `shares.rs` split
+  - `PORT` for each process holding a `port`, its declared port
   - Done: `rg -n 'Unplaced' <crate>` is empty, and `environment-production` plans
 - D07: `StateUnit` units, `Store` methods, file form, bucket form as the unit manifest, immutable journal entries with unresolved outcomes
   - Lineage and serial, `If-Match` snapshots, multi-recipient `age`, takeover with fencing, S3 calls through `aws-sdk-s3`
@@ -413,26 +401,28 @@ flowchart LR
 - D14: launchd property lists by `plist`, systemd units by one `systemctl show`, unit diff into the one action set, the housekeeping timer an object
   - System timer ends once `/var/lib/zirbana` goes with the engine copy at `/usr/local/sbin/zirbana`, and the housekeeping timer's list holds `RunAtLoad`
   - `systemd_keeps_a_unit` builds once before its six cases, for both architectures, with a trial user narrower than `NOPASSWD: ALL`
-  - Done: the six systemd cases share one build, and `daemons.md` holds against the snapshots
+  - Timer label `zirbana.housekeeping.<digest>` replaces `zirbana.tend.<digest>`: the old timer and its logs unload and go before the new one loads
+  - `container-<name>.service` units for each `keep` no Docker policy states, and launchd jobs running the engine's `supervise`
+  - Done: the six systemd cases share one build, `daemons.md` holds against the snapshots, and an upgrade leaves one timer
 - D15: PostgreSQL pooled connection, typed SQLSTATE, fixture acts apart, `pgschema` hazards typed, queue revoke, Valkey ACL mapping
   - SeaweedFS and RustFS shares, Traefik's file at its owner, shares as graph kinds, files in containers as `docker` kinds
-  - Connections at the addresses `deployment` opens, and PgBouncer reading its `limits.ini`, which `queue_share_sends_once` finds refused
-  - `v: true` on pooler removal, `Step::Limits` read in the share cases' step counts; done when the RustFS share passes
+  - Connections at the addresses `deployment` opens
+  - Structure diffs on a scratch container of the member's image, removed after its plan
+  - Done: the RustFS share passes
 - D16: Doppler, Cloudflare (R2), DigitalOcean, Backblaze, Tailscale on generated clients, each a kind of the graph
   - Binary `bump` writing DigitalOcean's sizes and regions, each vendor's known names, and the workflow's action pins through their clients
   - Moves `plan_reads_the_secret_store`; done when `rg -n 'api\.cloudflare|api\.digitalocean|api\.doppler' crates` hits generated code alone
 - D17: `schema.rs` and `read.rs` replaced by the `schemars` projection with typed roles at fields, ordinals, checked references
   - Defaults reach builders, overlays per language; done when the 24 unstatable refusals are gone and `Unspelled` and `Collides` stay
-- D18: TypeScript and Python builders without exponential overloads, app files in `genco` tokens, the `csharp.rs:156` `user[1]` panic fixed
+- D18: TypeScript and Python builders without exponential overloads, app files in `genco` tokens
   - `tsconfig` by `codegen`'s resolution over `jsonc-parser`, attach and worker records from the description
-  - TypeScript reports missing variables in the order the other languages do
   - Moves builders, resources, and spellings cases, with `tsc`, `node`, `ty`, `python`, `rustc`, and `dotnet` as oracles
 - D19: `local.rs` dissolved, exit categories owned by each crate's error, vendor variables from `vendors`, `emit` sites for every refusal
   - `plan` and `apply` on the one graph with no `Mode` flag, the lock duplication of `tend.rs` fixed, a typed `Probe` name
   - Done: `rg -n 'StatusCode|match .*Vendor' <cli>` is empty, and every refusal of one `emit` run prints its site
 - D20: `up` and the fixture share one orchestration, Docker answers through D09, typed JSON-RPC `data`, nesting cut to 3
   - Dead `exec.rs:72` branch dropped, connection values off loopback alone, `home` dropped once the session process exits
-  - Unused import of `session.rs` on the musl targets gone
+  - Under `local`, a `port` an earlier process declares takes a drawn port, kept as a part's, in `PORT` and the `URL`
   - Done: `up_serves_an_app` and `session_outlives_its_caller` pass
 - V1: spec pins with SHA-256, RFC 6902 patches opening with `test`, Redocly `filter-in` alone, packages at `crates/clients/<vendor>`
   - Patches remove Cloudflare's `enum: [null]` and state DigitalOcean's ids as `int64`, and Stripe pins `openapi.spec3.json`
@@ -442,6 +432,7 @@ flowchart LR
   - `gate:dylint` takes `--exclude 'zirbana-*-client'` once a client exists
   - Runtime at the `reqwest` owner (one retry owner per operation, `Retry-After`, pagination, `governor`), per-vendor auth, scheduled fetch
   - Operation selection read from `matrix.toml`; done when `cargo xtask check` regenerates every client equal, both musl targets build, a pin regenerates
+- W1 and W2: the worker fix pass runs now, ahead of C2 and T1, and the lines below wait on them
 - W1: the worker suite at `tests/background-work/worker`, its PostgreSQL cases under `postgres::docker`, `publish = true`
   - Stable gate rows run `-p zirbana-worker-tests`
   - Schema version checked per connection, messages in the description generated per language, the rows findings W1 holds
@@ -464,7 +455,7 @@ Each F task reads its design subject and its peers' approach paths, keeps one ca
 |  [02]   | F02   | Recovery trials                                 | F01, F111                 |   M    | Planned | F        |
 |  [03]   | F03   | Operational values                              | D06, D02                  |   M    | Planned | F        |
 |  [04]   | F05   | Read-only role and process references           | D06, D15, D18             |   M    | Planned |          |
-|  [05]   | F06   | `kv()` servers, queue records, mover under `up` | D20, F70, DS8             |   M    | Planned |          |
+|  [05]   | F06   | `kv()` servers, queue records, mover under `up` | D20, F70                  |   M    | Planned |          |
 |  [06]   | F10   | Machine baseline                                | D13, D14                  |   L    | Planned | F        |
 |  [07]   | F11a  | DigitalOcean machines                           | F111, F10                 |   L    | Planned | F        |
 |  [08]   | F11b  | AWS machines                                    | F111, F10                 |   L    | Planned | F        |
@@ -483,23 +474,23 @@ Each F task reads its design subject and its peers' approach paths, keeps one ca
 |  [21]   | F21   | Bucket options                                  | D15, D16                  |   M    | Planned | F        |
 |  [22]   | F22   | Fixtures of every category                      | D20, P1, P2, F100a, F100b |   L    | Planned | F        |
 |  [23]   | F23a  | Hosted stores from generated clients            | F111, D06                 |   L    | Planned | F        |
-|  [24]   | F23b  | Hosted stores of AWS, Google, Azure             | F111, D06, A4e            |   L    | Planned |          |
+|  [24]   | F23b  | Hosted stores of AWS, Google, Azure             | F111, D06                 |   L    | Planned |          |
 |  [25]   | F24   | Structure migrations                            | D15                       |   M    | Planned | F        |
 |  [26]   | F25   | Self-hosted ClickHouse                          | F20, D15                  |   L    | Planned |          |
 |  [27]   | F26   | Search and time series                          | F20, F25                  |   M    | Planned |          |
-|  [28]   | F27   | Standbys, change capture, exports               | D15, F20, DS8             |   L    | Planned |          |
+|  [28]   | F27   | Standbys, change capture, exports               | D15, F20                  |   L    | Planned |          |
 |  [29]   | F30   | DNS records                                     | F111, F01                 |   M    | Planned | F        |
 |  [30]   | F31   | Certificates                                    | F30, D07, D14             |   M    | Planned | F        |
 |  [31]   | F32   | Reverse proxy whole                             | D15, F01                  |   L    | Planned | F        |
 |  [32]   | F33   | Private network                                 | D16, D13                  |   M    | Planned | F        |
 |  [33]   | F34a  | Cloudflare edge                                 | F30, F32                  |   M    | Planned | F        |
 |  [34]   | F34b  | Hosted edge and CDN                             | F34a, F111                |   L    | Planned |          |
-|  [35]   | F34c  | Signed playback                                 | F34b, F21, DS8            |   M    | Planned |          |
+|  [35]   | F34c  | Signed playback                                 | F34b, F21                 |   M    | Planned |          |
 |  [36]   | F35   | Regions and cells                               | F01, F70                  |   L    | Planned |          |
 |  [37]   | F36   | API keys, limits, metering                      | F32, F90a                 |   M    | Planned |          |
 |  [38]   | F37   | Fixed egress                                    | F10, F33                  |   M    | Planned |          |
 |  [39]   | F38   | Device ingress                                  | F32, F31, F20             |   L    | Planned |          |
-|  [40]   | F39   | Over-the-air updates                            | F38, DS8                  |   M    | Planned |          |
+|  [40]   | F39   | Over-the-air updates                            | F38                       |   M    | Planned |          |
 |  [41]   | F40   | Identity                                        | F20, F32, F95a            |   L    | Planned | F        |
 |  [42]   | F41   | Secrets                                         | D07                       |   M    | Planned | F        |
 |  [43]   | F42   | Authorization                                   | F40                       |   M    | Planned | F        |
@@ -532,7 +523,7 @@ Each F task reads its design subject and its peers' approach paths, keeps one ca
 |  [70]   | F95b  | Mail                                            | F95a, F30                 |   M    | Planned | F        |
 |  [71]   | F95c  | Payments and push                               | F95a                      |   M    | Planned |          |
 |  [72]   | F95d  | Outbound webhooks                               | F95a                      |   M    | Planned | F        |
-|  [73]   | F95e  | SMS                                             | F95a, A4e, DS8            |   M    | Planned |          |
+|  [73]   | F95e  | SMS                                             | F95a                      |   M    | Planned |          |
 |  [74]   | F96   | On-call destinations                            | F95a, F52a                |   M    | Planned | F        |
 |  [75]   | F100a | C# declaring package                            | D18, T3                   |   L    | Planned | F        |
 |  [76]   | F100b | Rust declaring package `zirbana`                | D18, T3                   |   L    | Planned | F        |
@@ -563,7 +554,9 @@ Each F task reads its design subject and its peers' approach paths, keeps one ca
   - Snapshot paths join `Snapshot.prefix`, as `git.rs` paths are relative to the repository root; done when `apply` builds an app's image
 - F14: start, gate, switch, drain, stop, `once` tasks, release record, housekeeping removing images outside `keep.json`'s last five releases
   - Each process starts with its `entry`, `memory`, and `cpus`, and long-lived WebSocket connections drain at a release
+  - `stop.drain` from the longest route `timeout`, else 30 s, held by a `preStop` sleep under `'cluster'`, as `delivery.md` states
 - F15: `zirbana sandbox`, pause as an end, warm pools, vendor expiry, gVisor's `runsc` as `docker.md` states
+  - Sandboxes on a cluster node under Docker beside K3s with `cluster.md`'s coexistence trial, a restore as one typed `docker` request
   - Done: `zirbana sandbox <image>` runs, its lifetime removes it, and housekeeping reports nothing left
 - F16: GPU machine kinds, CDI devices, `gpus` placement; done when a `gpus` request lands only on a GPU machine and a CDI container runs
 - F17: `connect` and `exec` on a machine, part, app, or daemon, `up` answering over its socket, an act record per call
@@ -572,20 +565,25 @@ Each F task reads its design subject and its peers' approach paths, keeps one ca
   - Provider credentials as vendor modules the gateway alone holds
 - F20: every BRIEF [07] store category in `Category` and `Request`, RustFS and Zitadel forms, ClickHouse records in app files
   - SQLite and DuckDB over DuckLake as embedded members, each holding no instance as `catalog.md` states
+  - `sqlite()` as a file on a volume of its own, its `PATH` record, and every process of its app on that volume's machine
   - RustFS gains its container form once its `--console-enable` default is read; done when each category resolves a form
 - F21: named bucket, `public`, `expire`, `lock`, CORS, versioning, lifecycle, `PUBLIC_URL` of `https://<bucket>.<zone>`
   - Object storage sits behind the proxy under `up` and `exec`, which sets `If-None-Match: *`, its member publishing no host port
+  - SeaweedFS replication with a copy of each volume on every server, and `volume.fix.replication` filling a new server
   - Done: each option set reads back on SeaweedFS and R2, and a locked bucket holds on SeaweedFS and RustFS
 - F22: fixtures of cache, bucket, queue naming its copy, and stream, clients for Python, C#, and Rust from the session records, warm server
   - Done: each language's fixture case gets each category, and `rg -n 'Unfixed' crates` is empty
 - F23a: `neon.postgres()`, `aiven.cache()`, ClickHouse Cloud, hosted buckets, each vendor's served majors, TLS connection values
   - ClickHouse Cloud's vendor module takes a name from its pair, as `clickhouse` collides with the member's request in Python
   - F23a and F23b are done when each form creates, connects from `exec`, and replans with no operation
-- F23b: hosted store forms of AWS, Google, and Azure through their SDKs, AWS S3's `public` as A4e's CloudFront distribution
+- F23b: hosted store forms of AWS, Google, and Azure through their SDKs, AWS S3's `public` as a CloudFront distribution
+  - Cloud SQL for `google.postgres()`, Azure Managed Redis for `azure.redis()`, Cloud Storage and Blob behind the engine's S3 front
 - F24: pgschema diff and apply under `allow`, hazards typed, its patch dropped once a release maps 19, and ClickHouse's structure tool
 - F25: ClickHouse member records, streams into it, `structure`, the derived-to-stated switch
+  - `Replicated` tables, and a `convert_to_replicated` file per table once `replicas` rises from one
 - F26: search by `pg_textsearch` inside its app's database and time series as ClickHouse tables, each reachable from an app in a live case
-- F27: PostgreSQL standbys with failover by lease, change capture by a slot and publication, and exports, per DS8's sections
+- F27: PostgreSQL standbys with failover by lease, change capture by a slot and publication, and exports
+  - Standbys per `postgresql.md`, change capture per `catalog.md`, and exports per `analytical.md`
   - Done: a standby takes over by lease, and a slot's changes reach their reader
 - F30: records derived from routes, directory, relay, and mail domain, ownership in state, a change threshold at `plan`
   - Done: on a test zone, create, drift found, correct, and remove
@@ -600,19 +598,24 @@ Each F task reads its design subject and its peers' approach paths, keeps one ca
 - F35: one environment over locations, a cell per jurisdiction, sends between environments, regional routing and residency
   - Done: a two-location stand-in plans with location placement, and a send lands once
 - F36: the `gateway` crate run as `zirbana gateway`, API keys, limits per key, and metered usage over the proxy and Valkey
+  - `meter: stripe.meter('<event name>')` billing each key's usage through a Stripe meter, each key's `owner` its customer id
   - Done: a key over its limit is refused, and its meter reads the count
 - F37: a stated outbound address per environment, seen on an app's outbound call
+  - Egress machines, 2 per location, as exit nodes holding their vendor's movable address, the printed addresses kept across moves
 - F38: Eclipse Mosquitto by `HostSNI` passthrough, device certificates and their CA, telemetry streams; a device publishes and the stream holds it
-- F39: over-the-air updates of a device fleet per DS8's section; a device takes a staged update and reports its version
+- F39: over-the-air updates of a device fleet; a device takes a staged update and reports its version
+  - `updates({ deployments })` served by self-hosted Mender or `mender.hosted()`, devices reaching it at `updates.<zone>`
 - F40: Zitadel instance with its login UI image pinned, login route, projects, clients, audiences per app, host rename refused
 - F41: records sealed by `age` to each operator's and CI's recipient with no root key, a changed set sealing the next checkpoint
   - Generated secrets per member, and definitions with machines and no `doppler.project()` hold the self-hosted store
+  - Rotation by create, verify, release, and delete as operations of one plan, run by `zirbana rotate <environment> [name]`
   - Done: each recipient decrypts, and a removed recipient reads no later checkpoint
 - F42: OpenFGA as the authorization member `identity.md` states; a request resolves its model and a denied check is refused
 - F43: act records and app audit events kept, queryable, retained; an act appears with actor and time
 - F50: act records and `exec` lines as OTLP log records, a Collector per machine and `local` with derived config, Victoria on a store filesystem
   - `OTEL_EXPORTER_OTLP_ENDPOINT`, `service.version`, `zirbana.process` reach every process; done when `exec` output reaches VictoriaLogs
 - F51: member telemetry, `alerts` rendered to PromQL under vmalert, derived Grafana dashboards, zero-code instrumentation
+  - Telemetry moves between self-hosted stores and `grafana.cloud()`, each signal copied by its stores' own export and import
 - F52a: Alertmanager to relay issues, silences, inhibition, Watchdog, objectives with burn rates, `oncall` typed on `Environment`
   - Done: an induced fault opens an issue through the relay and closes it on recovery
 - F52b: probes inside and outside, uptime, status page, error grouping from OTLP exceptions
@@ -638,22 +641,27 @@ Each F task reads its design subject and its peers' approach paths, keeps one ca
 - F71d: PyO3 binding at `abi3t` with async methods and structured cancellation; a handler runs on both CPython 3.15 builds
 - F71e: platform packages for glibc and musl, amd64 and arm64, and STANDARD's gate row [23]; each base image loads the native module
 - F72: concurrency and rate keys, priority, pause, cancel, redrive, code versions, fan-out and fan-in, adaptive slots, `xmin` metric, replay
+  - Fairness keys, fork from a step, patches across a release, child runs, reindex and horizon, as `worker.md` attaches them
   - Done: each feature has one kept case its removal fails
 - F80: pgBackRest archive and base, Valkey and SeaweedFS copies, embedded backup, PITR, windows, `zirbana restore`, `delete` after a restore
   - Restore windows reach `zirbana.self.restore_window` and each queue row's `home_window`
+  - Backups to any object storage form, the state vendor's by default, each target held by its vendor's own versioning and locks
   - Done: a restore to a time returns a known row, and `delete` is refused before a tried restore
 - F81: PostgreSQL by standby or `pgcopydb`, Valkey failover, bucket transfer under a fence, part between machine and vendor, a log to ClickHouse
+  - Telemetry moves as journaled sequences, the Collectors exporting to both forms from the move's start
   - Done: per move the plan shows the sequence, and the data is checksum-equal after apply
 - F82: a one-off `pg_upgrade --swap` job, an interruption lock, the old major's image kept
   - Done: a populated 18 upgrades to 19, and an interrupted run refuses a start
 - F90a: firewall over routes with exclusions derived from apps, rate limits over Valkey; a CRS match is blocked and a declared upload admitted
 - F90b: CrowdSec on machines with its stated failure mode, image scanning in builds; a banned address is refused, a vulnerable image fails
 - F95a: `mail`, `webhooks`, `push`, `events`, backend `displayName`, the relay instance, inbound verification by each vendor's own scheme
+  - Relay duties: releases at a bake's end or a window, rollback in a bake, workflow enables, alert issues, audit segments, directory events
   - Dedup by event id; done when each vendor's test vectors verify and an inbound event lands once in an app's database
 - F95b: Mailpit by default, Resend domain with generated DKIM and its records, scoped key, webhook, receiving
 - F95c: Stripe destinations, thin events and replay, VAPID, APNs, FCM, gone tokens
 - F95d: outbound webhooks signed by Standard Webhooks as `integrations.md` states, partner senders with `ca`
-- F95e: SMS through the relay from A4e's vendor row per DS8's section; a send reaches its vendor's test destination
+- F95e: SMS through the relay; a send reaches its vendor's test destination
+  - Telnyx under `sms({ events })`, each send keyed by `Idempotency-Key`, US numbers under `telnyx.sms({ registration })`
 - F96: PagerDuty and each on-call destination as a vendor module under `oncall`, the relay paging, as notifications are no category
   - Done: an induced alert pages its destination once
 - F100a: C# builders writing one method per `uncalled` field, vendor static classes, the `dotnet backend.cs` emit path
@@ -661,6 +669,7 @@ Each F task reads its design subject and its peers' approach paths, keeps one ca
 - F100b: Rust declaring package `zirbana` with builders and fixture client, run as `cargo run --example backend`
   - It fetches its pinned engine release at first use, and stable `clippy` runs over it in the gate
 - F102: `rmcp` server over stdio, tools over the acts and the reading interface, act calls from each package
+  - `zirbana mcp` serves with no session and no `initialize`, reporting each operation's progress and taking a cancel between operations
   - Done: an MCP client lists the tools and runs `logs` by name
 - F111: plan, diff, apply, read, import per kind with lifecycle readers (CloudFormation, ARM, Kubernetes, descriptors), ownership marks
   - Recovery evidence, write-only fields, replace paths; done when foundations [02]'s trials pass with an interrupted create resumed
@@ -720,8 +729,6 @@ Each line is a kept case under its need module, or a fact a read or trial settle
 - F70: mover passes bounded by `work_mem` against counts of 100 and 200,000 over a backlog of 1,000,000 rows
 - F70: the stream read window from the handler's rate at 1 ms and 5 ms, its lag, and its single reads after one `SIGKILL`
 - F71d: a queue handler by Node-API, by PyO3 at `abi3t` on both CPython 3.15 builds, and by C
-- F80: Hetzner Object Storage enforcing `If-Match` and `If-None-Match: *` on `PUT` and `DELETE`, unversioned and versioned
-  - Credentials stored in 1Password as `HETZNER_S3_ACCESS_KEY_ID` and `HETZNER_S3_SECRET_ACCESS_KEY`
 - F80: B2 as the daily pass's target: `Content-MD5` on `UploadPart` into a locked bucket, and its composite `ETag`
 - F80: a backup verified and restored on 19 with pgBackRest, and a share restored to a time while its queue goes to another app
 - F81: a 3-part copy from SeaweedFS into R2 keeping its `ETag`, `Date` correcting each clock, RustFS as source and target
