@@ -207,7 +207,14 @@ async fn unlock_removes_a_crashed_run_s_lock_on_r2_and_prints_its_holder_then_fi
     let own = state(&backend)?;
     let engine = built("zirbana", &["--package", "zirbana-cli"], []).await?;
     let root = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
-    let definition = format!(r#"export default {{ schema: "{}", backend: "{backend}", forms: ["cloudflare.r2"] }};"#, env!("CARGO_PKG_VERSION"));
+    let definition = format!(
+        concat!(
+            r#"export default {{ schema: "{version}", backend: "{backend}", network: "tailscale.tailnet", forms: ["cloudflare.r2"], "#,
+            r#"environments: [{{ id: "environment:production", machines: [{{ id: "machine:web", capacity: {{ ssh: {{ host: "203.0.113.7" }} }} }}] }}] }};"#,
+        ),
+        version = env!("CARGO_PKG_VERSION"),
+        backend = backend,
+    );
     fs_err::tokio::write(root.path().join("backend.ts"), definition).await?;
     let unlocking = async || {
         let mut unlock = Command::new(engine.as_std_path());
