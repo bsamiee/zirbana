@@ -45,6 +45,7 @@ zirbana-docker.workspace = true
 zirbana-document.workspace = true
 zirbana-image.workspace = true
 zirbana-executor.workspace = true
+zirbana-machine.workspace = true
 zirbana-plan.workspace = true
 zirbana-planner.workspace = true
 zirbana-shares.workspace = true

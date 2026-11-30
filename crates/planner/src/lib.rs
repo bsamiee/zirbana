@@ -3,7 +3,6 @@
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
 mod error;
-pub mod machine;
 pub mod plan;
 pub mod session;
 pub mod supervisor;

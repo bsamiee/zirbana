@@ -12,9 +12,19 @@ use tokio::net::UnixStream;
 use tokio::process::Command;
 use zirbana_document::UserName;
 use zirbana_plan::{EngineHome, Own, kept};
+use zirbana_ssh::Connection;
 
-use crate::download::{Packed, installed};
+use crate::download::{Packed, fetched, installed};
 use crate::{DockerError, GroupRefusal};
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Provision {
+    Install,
+    Start,
+    Join,
+}
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -123,5 +133,19 @@ pub async fn accessed(home: &Path, socket: &Path) -> Result<Option<process::Comm
         }
         Err(stopped) if matches!(stopped.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound) => Err(DockerError::Stopped { socket: socket.to_owned() }),
         Err(source) => Err(DockerError::Unreached { socket: socket.to_owned(), source }),
+    }
+}
+
+pub async fn provisioned(machine: Connection, provision: Provision) -> Result<Connection, DockerError> {
+    let release = RELEASE.to_string();
+    let (words, script): (&[&str], _) = match provision {
+        Provision::Install => (&["sh", "-s", "--", "--version", release.as_str()], fetched(SCRIPT, SCRIPT_SHA256).await?),
+        Provision::Start => (&["systemctl", "enable", "--now", "docker.service"], Vec::new()),
+        Provision::Join => (&["usermod", "-aG", GROUP, machine.user()], Vec::new()),
+    };
+    zirbana_ssh::succeeded(&machine, iter::chain(zirbana_ssh::RAISED, words.iter().copied()), &script).await?;
+    match provision {
+        Provision::Join => Ok(zirbana_ssh::again(&machine).await?),
+        Provision::Install | Provision::Start => Ok(machine),
     }
 }

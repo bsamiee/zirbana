@@ -7329,6 +7329,7 @@ dependencies = [
  "zirbana-drivers",
  "zirbana-executor",
  "zirbana-image",
+ "zirbana-machine",
  "zirbana-plan",
  "zirbana-planner",
  "zirbana-shares",
@@ -7336,6 +7337,19 @@ dependencies = [
  "zirbana-state",
  "zirbana-vendors",
  "zirbana-worker",
+]
+
+[[package]]
+name = "zirbana-machine"
+version = "0.0.0"
+dependencies = [
+ "futures",
+ "nonempty-collections",
+ "semver",
+ "thiserror 2.0.21",
+ "validated",
+ "zirbana-docker",
+ "zirbana-ssh",
 ]
 
 [[package]]
@@ -7502,6 +7516,7 @@ dependencies = [
  "zirbana-document",
  "zirbana-executor",
  "zirbana-image",
+ "zirbana-machine",
  "zirbana-plan",
  "zirbana-planner",
  "zirbana-shares",

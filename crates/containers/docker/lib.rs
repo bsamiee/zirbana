@@ -279,7 +279,7 @@ mod sweep;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use access::{Account, GROUP, RELEASE, SCRIPT, SCRIPT_SHA256, accessed, installing, login, regrouped};
+pub use access::{Account, GROUP, Provision, RELEASE, SCRIPT, SCRIPT_SHA256, accessed, installing, login, provisioned, regrouped};
 pub use container::{Formed, Gate, ImageSelector, Wanted, created, fronts, helper, parts, published, wanted};
 pub use convergence::{Change, ProjectObservation, Steps, changed, discarded, gone, inspect_container, observe_project, planned, warned};
 pub use deadline::{Record, due, renewal, timed};

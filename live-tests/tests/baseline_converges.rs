@@ -12,14 +12,13 @@ use nonempty_collections::NEVec;
 use russh::keys::{PublicKey, load_secret_key};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use zirbana_docker::{DockerError, RELEASE, dialed, file, prepared};
+use zirbana_docker::{DockerError, Provision, RELEASE, dialed, file, prepared};
 use zirbana_document::{Host, Kind, Name, Os, Refusal, Scope, Size, Ssh, Subject, UserName};
-use zirbana_drivers::machine::{converged, read};
 use zirbana_drivers::supervisor::{On, changed, contents, digested, found, observed, placed, shown, timed};
 use zirbana_drivers::{At, DriverError};
+use zirbana_machine::{Held, Installed, Login, MachineError, Step, baseline, converged, held, read};
 use zirbana_plan::{EngineHome, Own, Subfolder, kept};
 use zirbana_planner::PlannerError;
-use zirbana_planner::machine::{Docker, Held, Login, Step, baseline, held};
 use zirbana_planner::plan::{Install, installed};
 use zirbana_planner::supervisor::{Act, Change, Status, folder, located, planned, prefixed, tend, timer};
 use zirbana_ssh::{Connection, SshError, connected, succeeded};
@@ -50,6 +49,10 @@ enum Untried {
     Driver(#[from] DriverError),
     #[error(transparent)]
     Ssh(#[from] SshError),
+    #[error(transparent)]
+    Machine(#[from] MachineError),
+    #[error("the machine's baseline was not read: {0:?}")]
+    Machines(NEVec<MachineError>),
     #[error("drivers failed: {0:?}")]
     Drivers(NEVec<DriverError>),
     #[error("the guest's programs were not installed: {0:?}")]
@@ -74,6 +77,10 @@ impl From<PlannerError> for Untried {
 
 impl From<NEVec<DriverError>> for Untried {
     fn from(value: NEVec<DriverError>) -> Self { Self::Drivers(value) }
+}
+
+impl From<NEVec<MachineError>> for Untried {
+    fn from(value: NEVec<MachineError>) -> Self { Self::Machines(value) }
 }
 
 impl From<NEVec<PlannerError>> for Untried {
@@ -195,26 +202,26 @@ async fn on_a_stand_in_one_path_brings_a_bare_machine_to_its_baseline_and_its_da
     let bare = reading(&root).await?;
     assert_eq!((&bare.docker, bare.login), (&None, Login::Root), "the stand-in holds no Docker, and root logs in");
     let steps = baseline(&bare);
-    assert_eq!(steps.first(), Some(&Step::Docker), "Docker first, and root joins no group");
-    assert!(!steps.contains(&Step::Group), "root reaches Docker's socket with no group: {steps:?}");
+    assert_eq!(steps.first(), Some(&Step::Docker(Provision::Install)), "Docker first, and root joins no group");
+    assert!(!steps.contains(&Step::Docker(Provision::Join)), "root reaches Docker's socket with no group: {steps:?}");
     let root = converged(root, &steps).await?;
     logged("baseline converged as root")?;
     let now = reading(&root).await?;
     assert_eq!(baseline(&now), vec![], "a second plan of the baseline as root has nothing to do");
-    let pinned = Docker { release: RELEASE.to_string(), running: true };
+    let pinned = Installed { release: RELEASE.to_string(), running: true };
     assert_eq!((now.docker, now.git), (Some(pinned.clone()), true), "Docker at the pin, its daemon running, and Git found");
     printed(&root, "systemctl stop docker.service").await?;
     assert_eq!(baseline(&reading(&root).await?), vec![], "an idle daemon its socket still starts needs no start");
     printed(&root, "systemctl stop docker.socket docker.service").await?;
     let stopped = reading(&root).await?;
-    assert_eq!(stopped.docker, Some(Docker { running: false, ..pinned.clone() }), "a stopped daemon keeps its release");
-    assert_eq!(baseline(&stopped), vec![Step::Start], "a stopped daemon at the pin is started, never installed again");
-    let root = converged(root, &[Step::Start]).await?;
+    assert_eq!(stopped.docker, Some(Installed { running: false, ..pinned.clone() }), "a stopped daemon keeps its release");
+    assert_eq!(baseline(&stopped), vec![Step::Docker(Provision::Start)], "a stopped daemon at the pin is started, never installed again");
+    let root = converged(root, &[Step::Docker(Provision::Start)]).await?;
     assert_eq!(reading(&root).await?.docker, Some(pinned), "the start leaves the daemon running at the pin");
 
     let machine = reach(&user).await?;
-    assert_eq!(baseline(&reading(&machine).await?), vec![Step::Group], "the user joins `docker` where root's converge left nothing else");
-    let machine = converged(machine, &[Step::Group]).await?;
+    assert_eq!(baseline(&reading(&machine).await?), vec![Step::Docker(Provision::Join)], "the user joins `docker` where root's converge left nothing else");
+    let machine = converged(machine, &[Step::Docker(Provision::Join)]).await?;
     let version = dialed(&machine)?.version().await?;
     assert_eq!(version.version, Some(RELEASE.to_string()), "the new connection holds the group, and reaches Docker as the user");
 

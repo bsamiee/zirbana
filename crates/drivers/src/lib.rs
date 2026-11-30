@@ -34,7 +34,6 @@ fn opened(lock: &Path) -> io::Result<fs_err::File> {
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
 mod error;
-pub mod machine;
 pub mod share;
 pub mod supervisor;
 
