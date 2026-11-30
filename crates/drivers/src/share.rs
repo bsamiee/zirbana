@@ -3,11 +3,11 @@ use std::collections::BTreeMap;
 
 use bollard::query_parameters::KillContainerOptions;
 use nonempty_collections::{IntoNonEmptyIterator as _, NEVec, NonEmptyIterator as _};
-use zirbana_document::postgres::{LIMITS, POOLER};
+use zirbana_document::postgres::{EngineRole, LIMITS, POOLER, engine_role};
 use zirbana_document::{Generated, Name};
 use zirbana_planner::PlannerError;
 use zirbana_planner::docker::Project;
-use zirbana_shares::postgres::{Databases, migrator};
+use zirbana_shares::postgres::Databases;
 use zirbana_shares::{Instance, Procedure, SharesError, Steps, Wanted};
 use zirbana_store::Share;
 
@@ -21,7 +21,7 @@ pub fn held<'record>(name: &'record Name, record: &'record zirbana_store::Instan
     let credentials = record.shares.iter().flat_map(|(spelling, share)| match share {
         Share::Login { password } => vec![(spelling.clone(), BTreeMap::from([(Generated::Password, password)]))],
         Share::Migrated { password, migrator: owner } =>
-            vec![(spelling.clone(), BTreeMap::from([(Generated::Password, password)])), (migrator(spelling), BTreeMap::from([(Generated::Password, owner)]))],
+            vec![(spelling.clone(), BTreeMap::from([(Generated::Password, password)])), (engine_role(spelling, EngineRole::Migrator), BTreeMap::from([(Generated::Password, owner)]))],
         Share::Key { id, secret } => vec![(spelling.clone(), BTreeMap::from([(Generated::AccessKeyId, id), (Generated::SecretAccessKey, secret)]))],
     });
     Instance::new(name, &record.ports, &record.secrets, credentials, record.shares.keys().map(String::as_str))
@@ -40,8 +40,8 @@ pub async fn planned(
     match procedure {
         Procedure::Postgres => {
             let limits = read(docker, &container(project, instance, Some(POOLER))?, LIMITS).await?;
-            let server = zirbana_shares::postgres::observed(&input, wanted, limits, bound).await.map_err(raised)?;
-            let planned = zirbana_shares::postgres::planned(wanted, &server).map_err(|refusals| DriverError::from(SharesError::Refused(refusals)))?;
+            let server = zirbana_shares::postgres::observed(&input, wanted, bound).await.map_err(raised)?;
+            let planned = zirbana_shares::postgres::planned(wanted, &server, limits.as_deref()).map_err(|refusals| DriverError::from(SharesError::Refused(refusals)))?;
             Ok(Steps::Databases(planned))
         }
         Procedure::Valkey => zirbana_shares::valkey::planned(&input, wanted, bound).await.map(Steps::Users).map_err(raised),

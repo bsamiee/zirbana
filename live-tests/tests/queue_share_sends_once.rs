@@ -20,7 +20,7 @@ use zirbana_executor::applied;
 use zirbana_plan::{Instance, Resources, Share, ShareKind, resolved, spelled};
 use zirbana_planner::PlannerError;
 use zirbana_planner::docker::{Formed, Observed, Project, network, parts, project, published};
-use zirbana_shares::postgres::{Databases, Row, Step, mover, senders, worked};
+use zirbana_shares::postgres::{Databases, Row, Step, roles, worked};
 use zirbana_shares::{Procedure, Steps, Wanted};
 use zirbana_store::{Holds, Part, Record, StoreError, drawn, ported, shared, updated};
 use zirbana_worker::{Disposition, transfer};
@@ -176,10 +176,7 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
         {"id":"app:media","source":{"node":{"folder":"./apps/media"}},"needs":{"inbox":{"receive":{"queue":{"queue":{"name":"uploads","retention":"3d"}}}}}},
         {"id":"app:notify","source":{"node":{"folder":"./apps/notify"}},"needs":{"uploads":{"queue":{"name":"uploads","retention":"3d"}}}}]}"#;
     let databases = databases(TEXT)?;
-    let asks = databases.iter().flat_map(|database| {
-        let moving = (!database.rows.is_empty()).then(|| mover(&database.spelling));
-        iter::once(database.spelling.clone()).chain(moving).chain(senders(&database.rows).into_iter().map(str::to_owned))
-    });
+    let asks = databases.iter().flat_map(|database| iter::once(database.spelling.clone()).chain(roles(&database.spelling, &database.rows)));
     let case = begun("zirbana-trial-front-06-s9-sends", asks.collect()).await?;
     let outcome = async {
         let instance = Name::try_new("postgres")?;

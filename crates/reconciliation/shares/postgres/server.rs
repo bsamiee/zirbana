@@ -17,10 +17,12 @@ use sqlx::{AssertSqlSafe, Connection as _, PgConnection, Postgres};
 use tokio::time;
 use tokio::time::error::Elapsed;
 use validated::Validated;
+use zirbana_document::postgres::{EngineRole, engine_role};
 use zirbana_document::{Generated, Member, ports};
 
-use super::{Bound, Capacity, Database, Home, IDLE, Login, Observed, Row, Server, Step, Work, migrator, mover, senders, sql};
-use crate::{Call, Instance, SharesError, TIMEOUT, Wanted};
+use super::{Bound, Capacity, Database, Home, IDLE, Login, Observed, Row, Server, Step, Work, senders, sql};
+use crate::procedure::TIMEOUT;
+use crate::{Call, Instance, SharesError, Wanted};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -46,7 +48,7 @@ impl<'record> Address<'record> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn observed(instance: &Instance<'_>, wanted: &[Wanted<'_>], limits: Option<Vec<u8>>, bound: NonZero<usize>) -> Result<Server, NEVec<SharesError>> {
+pub async fn observed(instance: &Instance<'_>, wanted: &[Wanted<'_>], bound: NonZero<usize>) -> Result<Server, NEVec<SharesError>> {
     const READ: &str = "CREATE TEMPORARY TABLE free (blocks bigint, size bigint); \
          COPY free FROM PROGRAM 'stat --file-system --format=\"%a %S\" \"$PGDATA\"' WITH (DELIMITER ' '); \
          CREATE TEMPORARY TABLE nofile (hard bigint); \
@@ -145,7 +147,7 @@ pub async fn observed(instance: &Instance<'_>, wanted: &[Wanted<'_>], limits: Op
         let within = refused(SUPERUSER, spelling);
         let mut connection = connected(address.server, SUPERUSER, address.password, spelling).await?;
         let idle = format!("idle_in_transaction_session_timeout={IDLE}");
-        let query = sqlx::query_as::<_, Seen>(DATABASE).bind(migrator(spelling)).bind(idle);
+        let query = sqlx::query_as::<_, Seen>(DATABASE).bind(engine_role(spelling, EngineRole::Migrator)).bind(idle);
         let Seen { owner, comment, public, connects, connections, temp, idled, related, extensions, defaulted, installed } = query.fetch_one(&mut connection).await.map_err(&within)?;
         let work = if installed {
             let Schema { version, used, granted } = sqlx::query_as::<_, Schema>(USED).fetch_one(&mut connection).await.map_err(&within)?;
@@ -178,9 +180,9 @@ pub async fn observed(instance: &Instance<'_>, wanted: &[Wanted<'_>], limits: Op
     let asked = wanted.iter().map(|share| share.spelling).collect::<BTreeSet<_>>();
     let admitted = &wanted.iter().flat_map(|share| senders(share.work)).collect::<BTreeSet<_>>() - &asked;
     let spellings = instance.spellings(wanted);
-    let movers = spellings.iter().map(|spelling| mover(spelling)).collect::<BTreeSet<_>>();
+    let movers = spellings.iter().map(|spelling| engine_role(spelling, EngineRole::Mover)).collect::<BTreeSet<_>>();
     let databases = spellings.iter().copied().filter(|spelling| !movers.contains(*spelling) && !admitted.contains(spelling)).collect::<Vec<_>>();
-    let owned = databases.iter().map(|&database| (database, vec![database.to_owned(), migrator(database), mover(database)]));
+    let owned = databases.iter().map(|&database| (database, vec![database.to_owned(), engine_role(database, EngineRole::Migrator), engine_role(database, EngineRole::Mover)]));
     let entries = iter::chain(owned, admitted.iter().map(|&sender| (sender, vec![sender.to_owned()]))).collect::<Vec<_>>();
     let names = entries.iter().flat_map(|(_, roles)| roles).map(String::as_str).collect::<Vec<_>>();
     let administered = refused(SUPERUSER, SUPERUSER);
@@ -202,7 +204,7 @@ pub async fn observed(instance: &Instance<'_>, wanted: &[Wanted<'_>], limits: Op
         entries.into_iter().map(|(name, roles)| (name, roles.into_iter().filter_map(|role| held.get(&role).copied().map(move |can| (role, can))).collect::<Vec<_>>(), existing.contains(name)));
     let shares = stream::iter(entries).map(|(name, roles, exists)| shared(address, instance, name, roles, exists)).buffer_unordered(bound.get()).collect::<Vec<_>>().await;
     let shares = shares.into_iter().collect::<Validated<BTreeMap<_, _>, _>>().ok()?;
-    Ok(Server { free: free.cast_unsigned(), capacity, limits, shares })
+    Ok(Server { free: free.cast_unsigned(), capacity, shares })
 }
 
 pub async fn carried(instance: &Instance<'_>, steps: &[Step]) -> Result<(), NEVec<SharesError>> {
@@ -241,7 +243,7 @@ pub async fn carried(instance: &Instance<'_>, steps: &[Step]) -> Result<(), NEVe
                     "SELECT format('ALTER DEFAULT PRIVILEGES FOR ROLE %I REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC', $1::text, $2::text)",
                     "SELECT format('ALTER DEFAULT PRIVILEGES FOR ROLE %I GRANT EXECUTE ON FUNCTIONS TO %I', $1::text, $2::text)",
                 ];
-                let owner = structured.then(|| migrator(database));
+                let owner = structured.then(|| engine_role(database, EngineRole::Migrator));
                 let runtime = owner.into_iter().flat_map(|owner| runtime.map(move |template| format(template).bind(owner.clone()).bind(database)));
                 admin(database, iter::chain([format("SELECT format('REVOKE ALL ON DATABASE %I FROM PUBLIC', $1::text)").bind(database)], runtime).collect())
             }
@@ -279,7 +281,7 @@ pub async fn carried(instance: &Instance<'_>, steps: &[Step]) -> Result<(), NEVe
                 ],
             ),
             Step::Apply { database, files, hash } => {
-                let role = migrator(database);
+                let role = engine_role(database, EngineRole::Migrator);
                 let texts = files.iter().map(|(file, bytes)| String::from_utf8(bytes.clone()).map_err(|source| SharesError::Text { file: file.clone(), source }));
                 let comment = format("SELECT format('COMMENT ON DATABASE %I IS %L', $1::text, $2::text)").bind(database).bind(hash);
                 kept(&role).map2(texts.collect::<Validated<Vec<_>, _>>(), |password, read| Session::Migrator { database, role, password, texts: read, comment })

@@ -12,6 +12,7 @@ use itertools::{EitherOrBoth, Itertools as _};
 use jiff::Timestamp;
 use md5::{Digest as _, Md5};
 use nonempty_collections::NEVec;
+use reqwest::redirect::Policy;
 use reqwest::{Client, RequestBuilder, StatusCode};
 use rusty_s3::{Bucket, Credentials, Method, S3Action, UrlStyle, signing};
 use secrecy::ExposeSecret as _;
@@ -23,11 +24,12 @@ use validated::Validated;
 use zirbana_document::seaweedfs::REGION;
 use zirbana_document::{Generated, Member, ports};
 
-use crate::{Call, Instance, SharesError, TIMEOUT, Wanted};
+use crate::procedure::TIMEOUT;
+use crate::{Call, Instance, SharesError, Wanted};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, derive_more::Display)]
 pub enum Status {
     Active,
     Inactive,
@@ -163,7 +165,8 @@ impl Server {
         #[expect(clippy::expect_used, reason = "`http://127.0.0.1:<port>/` is an absolute URL for every port number")]
         let located = instance.port(PORT).map(|port| Url::parse(&format!("http://{}:{port}/", Ipv4Addr::LOCALHOST)).expect("a loopback URL"));
         let word = |generated| Validated::from(instance.secret(generated));
-        let client = Validated::from(Client::builder().timeout(TIMEOUT).build().map_err(|source| SharesError::Sent { call: Call::Probe { port: PORT }, source }));
+        let built = Client::builder().connect_timeout(TIMEOUT).read_timeout(TIMEOUT).redirect(Policy::none()).no_proxy().build();
+        let client = Validated::from(built.map_err(|source| SharesError::Request { call: Call::Probe { port: PORT }, source }));
         Validated::from(located).map4(word(Generated::AccessKeyId), word(Generated::SecretAccessKey), client, |endpoint, key, secret, client| Self {
             client,
             endpoint,
@@ -178,7 +181,11 @@ impl Server {
     // --- [SENT]
 
     async fn sent(&self, call: Call, request: RequestBuilder) -> Result<Answer, SharesError> {
-        let failed = |source: reqwest::Error| if source.is_timeout() { SharesError::Stalled { call: call.clone(), within: TIMEOUT } } else { SharesError::Sent { call: call.clone(), source } };
+        let failed = |source: reqwest::Error| match (source.is_builder(), source.is_timeout()) {
+            (true, _) => SharesError::Request { call: call.clone(), source },
+            (false, true) => SharesError::Stalled { call: call.clone(), within: TIMEOUT },
+            (false, false) => SharesError::Sent { call: call.clone(), source },
+        };
         let answer = request.send().await.map_err(failed)?;
         let status = answer.status();
         let body = answer.bytes().await.map_err(failed)?;

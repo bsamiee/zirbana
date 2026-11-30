@@ -24,7 +24,7 @@ pub enum Login {
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
-pub const IDLE: &str = "1min";
+const IDLE: &str = "1min";
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -53,7 +53,6 @@ pub struct Capacity {
 pub struct Server {
     pub free: u64,
     pub capacity: Capacity,
-    pub limits: Option<Vec<u8>>,
     pub shares: BTreeMap<String, Observed>,
 }
 
@@ -116,12 +115,6 @@ pub struct Databases {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[must_use]
-pub fn migrator(spelling: &str) -> String { engine_role(spelling, EngineRole::Migrator) }
-
-#[must_use]
-pub fn mover(spelling: &str) -> String { engine_role(spelling, EngineRole::Mover) }
-
-#[must_use]
 pub fn worked(queues: &BTreeSet<zirbana_plan::Work>, streams: &BTreeSet<zirbana_plan::Work>) -> Vec<Row> {
     let kinds = [(queues, Category::Queue, false), (streams, Category::Stream, true)];
     let rows = kinds.into_iter().flat_map(|(listed, category, stream)| {
@@ -140,7 +133,7 @@ pub fn worked(queues: &BTreeSet<zirbana_plan::Work>, streams: &BTreeSet<zirbana_
 }
 
 #[must_use]
-pub fn senders(rows: &[Row]) -> BTreeSet<&str> {
+fn senders(rows: &[Row]) -> BTreeSet<&str> {
     let admitted = rows.iter().filter_map(|row| match &row.home {
         Home::Here { retention: _, senders } => Some(senders),
         Home::There { receiver: _ } => None,
@@ -149,7 +142,7 @@ pub fn senders(rows: &[Row]) -> BTreeSet<&str> {
 }
 
 pub fn roles<'work>(spelling: &'work str, work: &'work [Row]) -> impl Iterator<Item = String> + 'work {
-    let moving = (!work.is_empty()).then(|| mover(spelling));
+    let moving = (!work.is_empty()).then(|| engine_role(spelling, EngineRole::Mover));
     iter::chain(moving, senders(work).into_iter().map(str::to_owned))
 }
 
@@ -166,10 +159,10 @@ pub fn structure_hash<'piece>(pieces: impl IntoIterator<Item = &'piece [u8]>) ->
     hex::encode(digest.finalize())
 }
 
-pub fn planned(wanted: &[Wanted<'_>], observed: &Server) -> Result<Databases, NEVec<Refusal>> {
+pub fn planned(wanted: &[Wanted<'_>], observed: &Server, current: Option<&[u8]>) -> Result<Databases, NEVec<Refusal>> {
     const MOVERS: u64 = 1;
     const SPARE: u64 = 10;
-    let Server { free, capacity: Capacity { max_connections, superuser_reserved_connections, reserved_connections, nofile }, limits: current, shares } = observed;
+    let Server { free, capacity: Capacity { max_connections, superuser_reserved_connections, reserved_connections, nofile }, shares } = observed;
     #[expect(clippy::expect_used, reason = "A count of connections is at most `max_connections`, which PostgreSQL holds under 2^18")]
     let backends = |count: u64| i32::try_from(count).expect("a count within PostgreSQL's limit of backends");
     let weight = |share: &Wanted<'_>| share.replicas as u64 + 1;
@@ -192,12 +185,12 @@ pub fn planned(wanted: &[Wanted<'_>], observed: &Server) -> Result<Databases, NE
     let rows = counted.iter().map(|(share, _, pool)| (share.spelling, format!("pool_size={pool} max_user_connections={pool} max_user_client_connections={}", portion(clients, share))));
     let users = rows.collect::<BTreeMap<_, _>>().into_iter().format_with("", |(role, row), line| line(&format_args!("{role} = {row}\n")));
     let file = format!("max_client_conn = {clients}\n\n[users]\n{users}").into_bytes();
-    let limits = (current.as_deref() != Some(file.as_slice())).then_some(file);
+    let limits = (current != Some(file.as_slice())).then_some(file);
     let logins = shares.values().flat_map(|seen| &seen.roles).collect::<BTreeMap<_, _>>();
     let asked = wanted
         .iter()
         .flat_map(|share| {
-            let structured = share.folder.map(move |_| migrator(share.spelling));
+            let structured = share.folder.map(move |_| engine_role(share.spelling, EngineRole::Migrator));
             iter::chain([Some(share.spelling.to_owned()), structured].into_iter().flatten(), roles(share.spelling, share.work))
         })
         .collect::<BTreeSet<_>>();
@@ -227,7 +220,7 @@ pub fn planned(wanted: &[Wanted<'_>], observed: &Server) -> Result<Databases, NE
             (None, Some(held)) if held.comment.is_none() => (None, None),
             (Some(_) | None, Some(_)) => (None, Some(refusal(Field::Structure, By::Changed))),
         };
-        let migrating = folder.map(|_| migrator(spelling));
+        let migrating = folder.map(|_| engine_role(spelling, EngineRole::Migrator));
         let owning = migrating.as_deref().unwrap_or(spelling);
         let bound = Bound { connections: backends(connections), temp };
         let created = found.is_none().then(move || Step::CreateDatabase { name: spelling.to_owned(), owner: owning.to_owned() });
@@ -238,7 +231,7 @@ pub fn planned(wanted: &[Wanted<'_>], observed: &Server) -> Result<Databases, NE
         let extended = missing.map(move |name| Step::CreateExtension { database: spelling.to_owned(), name: *name });
         let worked = !work.is_empty();
         let schema = found.and_then(|held| held.work.as_ref()).filter(move |_| worked);
-        let installed = (worked && schema.is_none_or(|kept| !kept.current)).then(move || Step::Install { database: spelling.to_owned(), mover: mover(spelling) });
+        let installed = (worked && schema.is_none_or(|kept| !kept.current)).then(move || Step::Install { database: spelling.to_owned(), mover: engine_role(spelling, EngineRole::Mover) });
         let unqueued = work.iter().filter(move |row| schema.is_none_or(move |kept| !kept.rows.contains(*row)));
         let queued = unqueued.map(move |row| Step::Queue { database: spelling.to_owned(), row: row.clone() });
         let used = (worked && schema.is_none_or(|kept| !kept.used)).then(move || Step::Use { database: spelling.to_owned(), role: spelling.to_owned() });

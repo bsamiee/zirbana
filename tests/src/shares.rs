@@ -83,8 +83,8 @@ fn plan(asks: &[Ask], observed: Vec<(String, Observed)>, free: u64, capacity: Ca
         work: &[],
         lock: false,
     });
-    let server = Server { free, capacity, limits: None, shares: observed.into_iter().collect() };
-    Ok(planned(&wanted.collect::<Vec<_>>(), &server).map(|planned_steps| planned_steps.steps))
+    let server = Server { free, capacity, shares: observed.into_iter().collect() };
+    Ok(planned(&wanted.collect::<Vec<_>>(), &server, None).map(|planned_steps| planned_steps.steps))
 }
 
 // --- [STRUCTURE]
@@ -175,8 +175,7 @@ fn every_folder_the_plan_cannot_honor_is_refused_together_by_its_owner_and_path(
         refused("mixed", entry("old/000_seed.sQL"), By::Cased)?,
     ];
     let got = plan(&asks, observed, FREE, Capacity { max_connections: 100, ..CAPACITY })?;
-    let every = got.as_ref().err().is_some_and(|refusals| refusals.len().get() == want.len() && want.iter().all(move |refusal| refusals.contains(refusal)));
-    assert!(every, "each refusal once, `shop_db` refusing nothing\n  got:  {got:?}\n  want: {want:?}");
+    assert_eq!(got.map_err(Vec::from), Err(want.to_vec()), "each refusal once in the order of the shares asked, `shop_db` refusing nothing");
     Ok(())
 }
 
@@ -281,23 +280,21 @@ fn each_role_is_made_once_before_any_database_and_each_role_no_share_asks_is_ret
         ("inbox_db", seen(&[("inbox_db", Login::Passed), ("inbox_db_mover", Login::Retired)], None)),
     ];
     let capacity = Capacity { max_connections: 100, ..CAPACITY };
-    let server = Server { free: FREE, capacity, limits: None, shares: observed.into_iter().map(|(spelling, roles)| (spelling.to_owned(), roles)).collect() };
-    let got = planned(&wanted, &server).map_err(Failure::Planned)?.steps;
+    let server = Server { free: FREE, capacity, shares: observed.into_iter().map(|(spelling, roles)| (spelling.to_owned(), roles)).collect() };
+    let got = planned(&wanted, &server, None).map_err(Failure::Planned)?.steps;
     let want = [
         Step::CreateRole { role: "api_db_mover".to_owned() },
         Step::CreateRole { role: "blog_db".to_owned() },
-        Step::CreateRole { role: "media_transcoded".to_owned() },
         Step::EnableLogin { role: "inbox_db_mover".to_owned() },
+        Step::CreateRole { role: "media_transcoded".to_owned() },
         Step::Retire { role: "old_db".to_owned() },
         Step::ResetPassword { role: "portfolio_db_owner".to_owned() },
         Step::EnableLogin { role: "shop_db".to_owned() },
         Step::Retire { role: "shop_db_mover".to_owned() },
         Step::Retire { role: "shop_db_owner".to_owned() },
     ];
-    let roles = got.iter().filter(|step| role(step)).collect::<Vec<_>>();
-    let first = got.iter().position(|step| !role(step));
-    assert!(roles.len() == want.len() && want.iter().all(|step| roles.contains(&step)), "each role step once\n  got:  {roles:?}\n  want: {want:?}");
-    assert!(first.is_some_and(|at| at == roles.len()), "every role step before the first database step: {got:?}");
+    let (roles, databases) = got.split_at(got.iter().position(|step| !role(step)).unwrap_or(got.len()));
+    assert_eq!((roles, databases.iter().any(role)), (want.as_slice(), false), "each role step once in the order of role names, every one before the first database step");
     Ok(())
 }
 
@@ -350,7 +347,7 @@ fn engine_roles_take_their_connections_off_the_capacity_before_any_share() -> Re
         Wanted { owner: &api, spelling: "api_db", extensions: &extensions, folder: None, replicas: 1, work: &work, lock: false },
     ];
     let capacity = Capacity { max_connections: 15, ..CAPACITY };
-    let steps = planned(&wanted, &Server { free: FREE, capacity, limits: None, shares: BTreeMap::new() }).map_err(Failure::Planned)?;
+    let steps = planned(&wanted, &Server { free: FREE, capacity, shares: BTreeMap::new() }, None).map_err(Failure::Planned)?;
     let bounds = steps.steps.into_iter().filter_map(|step| match step {
         Step::Bound { database, bound: Bound { connections, temp: _ } } => Some((database, connections)),
         Step::CreateRole { role: _ }
@@ -384,8 +381,8 @@ fn pooler_limits_file_holds_each_roles_pool_and_clients_and_is_written_where_its
     let wanted = iter::zip(&apps, iter::zip(&stated, spellings))
         .map(|(ask, (owned, spelling))| Wanted { owner: owned, spelling, extensions: &extensions, folder: None, replicas: ask.replicas, work: &[], lock: false })
         .collect::<Vec<_>>();
-    let server = Server { free: FREE, capacity: CAPACITY, limits: limits.map(|file| file.as_bytes().to_vec()), shares: BTreeMap::new() };
-    let got = planned(&wanted, &server).map(|planned_steps| planned_steps.limits);
+    let server = Server { free: FREE, capacity: CAPACITY, shares: BTreeMap::new() };
+    let got = planned(&wanted, &server, limits.map(str::as_bytes)).map(|planned_steps| planned_steps.limits);
     let want = written.then(|| LIMITS.as_bytes().to_vec());
     assert_eq!(got, Ok(want), "replicas 1 and 0 over 6 connections left of 9 and a pooler of 1000 files, holding {limits:?}");
     Ok(())

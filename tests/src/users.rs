@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
 
+use redis::acl::Rule;
 use rstest::rstest;
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use zirbana_shares::seaweedfs::{Action, Identity, Kept, Objects, Status, actions, policy};
-use zirbana_shares::valkey::{Access, Acl, Held, Rule, rules, users};
+use zirbana_shares::valkey::{Access, Acl, Held, rules, users};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -34,9 +35,9 @@ fn a_users_rules_grant_its_prefix_over_the_sha_256_of_its_password() {
     let commands = vec![Rule::AddCategory("all".to_owned()), Rule::RemoveCategory("admin".to_owned()), Rule::RemoveCategory("dangerous".to_owned()), Rule::AddCommand("info".to_owned())];
     let want = Held {
         flags: vec![Rule::On],
-        hashes: vec![Rule::Hash("1cef5cdbe426a9ae9e3afdc7e6f7e6d46af8f62a7ba2e51e93879992a81bb1b4".to_owned())],
+        passwords: vec![Rule::AddHashedPass("1cef5cdbe426a9ae9e3afdc7e6f7e6d46af8f62a7ba2e51e93879992a81bb1b4".to_owned())],
         commands,
-        keys: vec![Rule::Key("portfolio_cache:*".to_owned())],
+        keys: vec![Rule::Pattern("portfolio_cache:*".to_owned())],
         channels: vec![Rule::Channel("portfolio_cache:*".to_owned())],
         selectors: Vec::new(),
     };
@@ -49,10 +50,10 @@ fn a_users_rules_grant_its_prefix_over_the_sha_256_of_its_password() {
     &[("shop_cache", Seen::Off), ("portfolio_cache", Seen::Current), ("cart_cache", Seen::Stale), ("old_cache", Seen::Stale), ("idle_cache", Seen::Current), ("gone_cache", Seen::Off)],
     &[
         Acl { user: "blog_cache".to_owned(), access: Access::Set },
-        Acl { user: "shop_cache".to_owned(), access: Access::Set },
         Acl { user: "cart_cache".to_owned(), access: Access::Set },
-        Acl { user: "old_cache".to_owned(), access: Access::Off },
         Acl { user: "idle_cache".to_owned(), access: Access::Off },
+        Acl { user: "old_cache".to_owned(), access: Access::Off },
+        Acl { user: "shop_cache".to_owned(), access: Access::Set },
     ]
 )]
 #[case::nothing_to_change(&["portfolio_cache"], &[("portfolio_cache", Seen::Current), ("gone_cache", Seen::Off)], &[])]
@@ -65,7 +66,7 @@ fn each_user_not_current_is_set_and_each_unasked_user_is_set_off(#[case] wanted:
     };
     let stated = wanted.iter().map(|user| (*user, &password)).collect::<Vec<_>>();
     let got = users(&stated, &observed.iter().map(|(user, seen)| ((*user).to_owned(), held(user, *seen))).collect());
-    assert!(got.len() == want.len() && want.iter().all(|step| got.contains(step)), "{wanted:?} over {observed:?}\n  got:  {got:?}\n  want: {want:?} in any order");
+    assert_eq!(got, want, "{wanted:?} over {observed:?}, one change per user in the order of their names");
 }
 
 // --- [SEAWEEDFS]

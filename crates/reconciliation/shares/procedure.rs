@@ -4,7 +4,6 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use nonempty_collections::nev;
 use secrecy::SecretString;
 use zirbana_document::postgres::Extension;
 use zirbana_document::{Generated, Member, Name, Owner};
@@ -14,7 +13,11 @@ use crate::postgres::{Databases, Row};
 use crate::seaweedfs::Action;
 use crate::valkey::Acl;
 
-// --- [TYPES] ---------------------------------------------------------------------------
+// --- [CONSTANTS] -----------------------------------------------------------------------
+
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(30);
+
+// --- [MODELS] --------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Procedure {
@@ -36,12 +39,6 @@ impl TryFrom<Member> for Procedure {
         }
     }
 }
-
-// --- [CONSTANTS] -----------------------------------------------------------------------
-
-pub const TIMEOUT: Duration = Duration::from_secs(30);
-
-// --- [MODELS] --------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
 pub struct Wanted<'wanted> {
@@ -84,7 +81,7 @@ impl<'record> Instance<'record> {
     }
 
     pub(crate) fn port(&self, container: NonZero<u16>) -> Result<NonZero<u16>, SharesError> {
-        self.ports.get(&container).copied().ok_or_else(|| SharesError::Unported { ports: nev![(self.name.clone(), container)] })
+        self.ports.get(&container).copied().ok_or_else(|| SharesError::Unported { instance: self.name.clone(), port: container })
     }
 
     pub(crate) fn secret(&self, word: Generated) -> Result<&'record SecretString, SharesError> { self.secrets.get(&word).ok_or_else(|| SharesError::Unkept { instance: self.name.clone(), word }) }

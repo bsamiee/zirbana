@@ -30,7 +30,7 @@ fn plan(shares: BTreeMap<String, Observed>) -> Result<Result<Vec<Step>, NEVec<Re
     const CAPACITY: Capacity = Capacity { max_connections: 12, superuser_reserved_connections: 2, reserved_connections: 1, nofile: 1_000 };
     let (owner, extensions, work) = (Owner::App { app: Id::try_from(Name::try_new("api")?)?, key: "db".parse()? }, BTreeSet::new(), rows());
     let wanted = [Wanted { owner: &owner, spelling: "api_db", extensions: &extensions, folder: None, replicas: 1, work: &work, lock: false }];
-    let steps = planned(&wanted, &Server { free: FREE, capacity: CAPACITY, limits: None, shares });
+    let steps = planned(&wanted, &Server { free: FREE, capacity: CAPACITY, shares }, None);
     Ok(steps.map(|planned_steps| planned_steps.steps))
 }
 

@@ -7000,6 +7000,7 @@ dependencies = [
  "oci-spec",
  "proptest",
  "rand",
+ "redis",
  "rstest",
  "rustix",
  "secrecy",

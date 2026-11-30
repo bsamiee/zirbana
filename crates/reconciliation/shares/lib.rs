@@ -12,7 +12,7 @@ use reqwest::StatusCode;
 use sysexits::ExitCode;
 use zirbana_document::{Generated, Member, Name, Refusal};
 
-// --- [TYPES] ---------------------------------------------------------------------------
+// --- [MODELS] --------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
 pub enum Call {
@@ -36,11 +36,8 @@ pub enum SharesError {
     Options,
     #[error("{member} serves no share")]
     Unshared { member: Member },
-    #[error(
-        "the store keeps no loopback port for {}",
-        ports.iter().format_with(", ", |(container, port), line| line(&format_args!("port {port} of `{container}`")))
-    )]
-    Unported { ports: NEVec<(Name, NonZero<u16>)> },
+    #[error("the store keeps no loopback port for port {port} of `{instance}`")]
+    Unported { instance: Name, port: NonZero<u16> },
     #[error("the store's record of `{instance}` holds no {word}")]
     Unkept { instance: Name, word: Generated },
     #[error("the store's record of `{instance}` holds no {word} of `{share}`")]
@@ -55,11 +52,13 @@ pub enum SharesError {
     Postgres { call: Call, source: Box<sqlx::Error> },
     #[error("{call} failed")]
     Valkey { call: Call, source: redis::RedisError },
+    #[error("the request to {call} could not be built")]
+    Request { call: Call, source: reqwest::Error },
     #[error("{call} got no whole answer")]
     Sent { call: Call, source: reqwest::Error },
     #[error("{call} answered {status}{}", fmt::from_fn(|line| if body.is_empty() { Ok(()) } else { write!(line, ": {body}") }))]
     Answered { call: Call, status: StatusCode, body: String },
-    #[error("{call} gave no answer within {}", SpanPrinter::new().unsigned_duration_to_string(.within))]
+    #[error("{call} went silent for {}", SpanPrinter::new().unsigned_duration_to_string(.within))]
     Stalled { call: Call, within: Duration },
     #[error("{call} answered JSON this engine cannot read")]
     Undecoded { call: Call, source: serde_path_to_error::Error<serde_json::Error> },
@@ -85,11 +84,10 @@ impl From<&SharesError> for ExitCode {
     fn from(value: &SharesError) -> Self {
         match value {
             SharesError::Options => Self::Config,
-            SharesError::Unshared { member: _ } | SharesError::Toml(_) => Self::Software,
-            SharesError::Sent { call: _, source } if source.is_builder() => Self::Software,
+            SharesError::Unshared { member: _ } | SharesError::Request { call: _, source: _ } | SharesError::Toml(_) => Self::Software,
             SharesError::Work { database: _, source } if source.transient() => Self::Unavailable,
             SharesError::Refused(_)
-            | SharesError::Unported { ports: _ }
+            | SharesError::Unported { instance: _, port: _ }
             | SharesError::Unkept { instance: _, word: _ }
             | SharesError::Keyless { instance: _, share: _, word: _ }
             | SharesError::Version { database: _, installed: _ }
@@ -119,4 +117,4 @@ pub mod valkey;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use procedure::{Instance, Procedure, Steps, TIMEOUT, Wanted};
+pub use procedure::{Instance, Procedure, Steps, Wanted};

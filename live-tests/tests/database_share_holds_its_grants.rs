@@ -16,7 +16,7 @@ use secrecy::{ExposeSecret as _, SecretString};
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use sqlx::{Connection as _, PgConnection};
 use tokio::process::Command;
-use zirbana_document::postgres::Extension;
+use zirbana_document::postgres::{EngineRole, Extension, engine_role};
 use zirbana_document::{Category, Generated, Member, Name, Owner, Refusal, ServiceMode, form};
 use zirbana_drivers::docker::{Docker, changed, daemon, observed, reached};
 use zirbana_drivers::{DriverError, share};
@@ -101,7 +101,7 @@ struct Address<'record> {
 fn passwords(held: &zirbana_store::Instance) -> BTreeMap<String, SecretString> {
     let roles = held.shares.iter().flat_map(|(spelling, share)| match share {
         zirbana_store::Share::Login { password } => vec![(spelling.clone(), password.clone())],
-        zirbana_store::Share::Migrated { password, migrator } => vec![(spelling.clone(), password.clone()), (zirbana_shares::postgres::migrator(spelling), migrator.clone())],
+        zirbana_store::Share::Migrated { password, migrator } => vec![(spelling.clone(), password.clone()), (engine_role(spelling, EngineRole::Migrator), migrator.clone())],
         zirbana_store::Share::Key { id: _, secret: _ } => Vec::new(),
     });
     roles.collect()
