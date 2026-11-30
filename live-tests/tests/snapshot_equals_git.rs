@@ -545,10 +545,11 @@ async fn one_repository_keeps_one_port_across_commands_and_a_second_command_at_o
     let (again, beside) = (serve_repository(&taken).await?, serve_repository(&taken).await?);
     let url = format!("git://127.0.0.1:{}/{}", beside.port, beside.path);
     let listed = git(home.path(), &["ls-remote", &url, &format!("{SNAPSHOTS}{}", taken.tree)]).await?;
+    let next = next_ephemeral(first).await?;
     assert_eq!(
         (again.port, Some(beside.port), listed),
-        (first, next_ephemeral(first).await?, format!("{}\t{SNAPSHOTS}{}", taken.commit, taken.tree)),
-        "a later command serves the repository on its first port, drawn from the system's ephemeral port range, and a second command while the first holds it serves it alone on the next port of that range"
+        (first, next, format!("{}\t{SNAPSHOTS}{}", taken.commit, taken.tree)),
+        "a later command serves the repository on its port {first} again, and a second command while the first holds it serves it alone on {next:?}, the system's next ephemeral port"
     );
     Ok(())
 }
@@ -629,10 +630,11 @@ async fn a_port_another_socket_holds_under_so_reuseport_passes_the_repository_to
     let url = format!("git://127.0.0.1:{}/{}", moved.port, moved.path);
     let listed = git(home.path(), &["ls-remote", &url, &format!("{SNAPSHOTS}{}", taken.tree)]).await?;
     drop(holder);
+    let next = next_ephemeral(drawn).await?;
     assert_eq!(
         (Some(moved.port), listed),
-        (next_ephemeral(drawn).await?, format!("{}\t{SNAPSHOTS}{}", taken.commit, taken.tree)),
-        "a socket on {address}:{drawn} that set `SO_REUSEPORT` (listening: {listening}) shares its port with no repository, which serves its ref alone on the next port of the system's ephemeral port range"
+        (next, format!("{}\t{SNAPSHOTS}{}", taken.commit, taken.tree)),
+        "a socket on {address}:{drawn} under `SO_REUSEPORT` (listening: {listening}) shares no port with a repository, which serves its ref alone on {next:?}, the system's next ephemeral port"
     );
     Ok(())
 }
