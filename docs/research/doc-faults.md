@@ -37,7 +37,7 @@ B4 checks that each shared term is defined in one file of `docs/design/` and use
 - BRIEF's category table: signed playback, SMS, connection drain, metered usage, over-the-air updates, and Regions stand uncommitted
   - Fix: committed with the other A6 entries under the owner's approval
 
-### [02.3]-[DS8]
+### [02.2]-[DS8]
 
 - `delivery.md:34`: `cargo xtask bump` reads each action's commit through GitHub's client, where `xtask` names no generated client -> action pins through `vendors`' `bump` binary
 - `valkey.md:17-18`: kept requests share one server and refuse each other's writes once one fills its memory -> a Valkey server per `kv()` request
@@ -46,13 +46,14 @@ B4 checks that each shared term is defined in one file of `docs/design/` and use
 - BRIEF categories with no design section: SMS, signed playback, over-the-air updates, standbys, change capture, exports
   - Fix: a section each in `integrations.md`, `network.md`, `gateways.md`, `postgresql.md`, `catalog.md`, and `analytical.md`
 
-- SHAPE settles no request word for SQLite, fixed egress, change capture, exports, signed playback, SMS, or over-the-air updates -> the word each design section states
+- SHAPE settles no request word for SQLite, fixed egress, change capture, exports, signed playback, SMS, or over-the-air updates
+  - Fix: the word each design section states
 - `backend.md:52`: `DIGITALOCEAN_TOKEN` -> `DIGITALOCEAN_ACCESS_TOKEN`, the variable `doctl` and `secrets.md` read
 - `adopt`, which ARCHITECTURE names, is missing from `commands.md` -> its command form
 - `keep-and-lifetimes.md`: `'on-failure'` and `attempts` refused on a container under `'machine'` -> held, as BRIEF [10] closes gaps
-- `webhooks` gives two values the one name `URL`, the send link and the relay management API -> one name each
+- `webhooks` gives 2 values the one name `URL`, the send link and the relay management API -> one name each
 
-### [02.4]-[B4]
+### [02.3]-[B4]
 
 - `README.md:3`: "a whole backend" -> BRIEF's opening sentence: backend and infrastructure, one tool in place of those a company combines
 - `README.md:3`: "background processes" -> daemons

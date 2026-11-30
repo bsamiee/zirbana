@@ -115,7 +115,7 @@ Choices stated once:
 |  [04]   | Which member          | Environment, `members`           | Catalog defaults serve until `members` names another                         |
 |  [05]   | Private network       | Backend, `network`               | Every machine and CI join it                                                 |
 
-Categories with no stated form take their member's self-hosted form. Machines or a cluster belongs to the model from its start: a model shaped without a cluster takes one through a refactor, and a cluster driver added late changes no shape.
+Categories with no stated form take their member's self-hosted form. Machines and a cluster belong to the model and the first release: a model shaped without a cluster takes one only through a refactor.
 
 ## [06]-[PEERS]
 
@@ -127,7 +127,7 @@ Peers are products whose approach Zirbana studies for how it does the work, then
 | :-----: | :-------------------- | :----------------------------------------------- | :---------------------------------------------------- |
 |  [01]   | Aspire                | AppHosts in C#, TypeScript, Go; deploy as steps  | Builders per language from one type system            |
 |  [02]   | Pulumi                | Engine with an SDK per language, journaled state | Journal entries per step, import as a step kind       |
-|  [03]   | Dagger                | One engine schema, SDKs generated from it        | One schema as the generator's only input              |
+|  [03]   | Dagger                | One engine schema, SDKs generated from it        | One description as every generator's only input      |
 |  [04]   | Alchemy v2            | Effect resources, clients compiled from specs    | State per resource, adopt and removal policies        |
 |  [05]   | OpenTofu, Terraform   | Resource graph over providers, state per module  | Write-only secrets, encrypted state, minimal refresh  |
 |  [06]   | Crossplane            | Controllers reconciling each resource forever    | External name that finds a resource after lost state  |
@@ -139,7 +139,7 @@ Peers are products whose approach Zirbana studies for how it does the work, then
 
 | [INDEX] | [PEER]                 | [DOES]                                           | [ZIRBANA_TAKES]                                         |
 | :-----: | :--------------------- | :----------------------------------------------- | :------------------------------------------------------ |
-|  [01]   | Docker Compose v5      | Labels read, pure reconcile to a plan, executor  | Observed state, reconcile, and executor as stages       |
+|  [01]   | Docker Compose v5      | Labels read, pure reconcile to a plan, executor  | Observed state reconciled to operations with causes     |
 |  [02]   | Kamal, kamal-proxy     | Deploys over SSH, health-gated switch and drain  | Registry by SSH remote forward, gate before a switch    |
 |  [03]   | Uncloud                | Daemon per machine, CRDT state, WireGuard mesh   | Rollout order per service, MTU found per path           |
 |  [04]   | Komodo                 | Rust core and agents, resources synced from Git  | Live state diffed against Git as pending changes        |
