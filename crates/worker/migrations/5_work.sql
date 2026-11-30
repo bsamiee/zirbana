@@ -1,9 +1,10 @@
-create schema zirbana;
-
 -- --- [TYPES] ---------------------------------------------------------------------------
 
 create type zirbana.state as enum ('waiting', 'done', 'dead');
+create type zirbana.cause as enum ('failed', 'attempts', 'diverged');
+create type zirbana.status as enum ('applied', 'busy', 'lost');
 create type zirbana.kind as enum ('step', 'sleep', 'wait');
+create type zirbana.phase as enum ('pending', 'completed');
 create type zirbana.disposition as enum ('job', 'merged', 'event');
 create domain zirbana.headers as jsonb check (jsonb_typeof(value) = 'object' and not value @? '$.* ? (@.type() != "string")');
 
@@ -13,7 +14,6 @@ create domain zirbana.headers as jsonb check (jsonb_typeof(value) = 'object' and
 
 create table zirbana.self (
     one            boolean primary key default true check (one),
-    version        int not null,
     origin         uuid not null default uuidv7(),
     restore_window interval not null default '0',
     lifted         timestamptz,
@@ -34,25 +34,31 @@ create table zirbana.queue (
 -- --- [JOBS]
 
 create table zirbana.job (
-    id          uuid primary key,
-    queue       text not null,
-    message     json not null,
-    headers     zirbana.headers not null default '{}',
-    key         text,
-    state       zirbana.state not null default 'waiting',
-    attempt     int not null default 0,
-    delivery    uuid,
-    lease_until timestamptz,
-    replayed    int not null default 0,
-    visible_at  timestamptz not null,
-    enqueued_at timestamptz not null,
-    finished_at timestamptz
+    id            uuid primary key,
+    queue         text not null,
+    message       json not null,
+    headers       zirbana.headers not null default '{}',
+    key           text,
+    state         zirbana.state not null default 'waiting',
+    attempt       int not null default 0 check (attempt >= 0),
+    delivery      uuid,
+    lease_until   timestamptz,
+    lease_version text,
+    run_version   text,
+    replayed      int not null default 0,
+    visible_at    timestamptz not null,
+    enqueued_at   timestamptz not null,
+    finished_at   timestamptz,
+    check ((delivery is null) = (lease_until is null)),
+    check (state = 'waiting' or delivery is null),
+    check ((state = 'waiting') = (finished_at is null))
 );
 
 create table zirbana.slot (
-    queue text not null,
-    at    timestamptz not null,
-    primary key (queue, at)
+    queue    text not null,
+    schedule text not null,
+    at       timestamptz not null,
+    primary key (queue, schedule, at)
 );
 
 -- --- [TRANSFERS]
@@ -67,9 +73,11 @@ create table zirbana.outbox (
     event      text,
     visible_at timestamptz not null,
     sent_at    timestamptz not null default clock_timestamp(),
-    digest     text not null,
+    digest     bytea not null,
     acked_at   timestamptz,
-    accepted   bigint
+    accepted   bigint,
+    parked_at  timestamptz,
+    check (acked_at is null or parked_at is null)
 );
 
 create table zirbana.high (
@@ -80,7 +88,7 @@ create table zirbana.high (
 create table zirbana.received (
     id          uuid primary key,
     origin      uuid not null,
-    digest      text not null,
+    digest      bytea not null,
     job         uuid,
     disposition zirbana.disposition not null,
     accepted    bigint not null
@@ -89,20 +97,16 @@ create table zirbana.received (
 -- --- [STEPS]
 
 create table zirbana.op (
-    job     uuid not null references zirbana.job on delete cascade,
-    ordinal int not null,
-    kind    zirbana.kind not null,
-    name    text not null,
-    outcome jsonb,
-    primary key (job, ordinal)
-);
-
-create table zirbana.wait (
     job      uuid not null references zirbana.job on delete cascade,
-    queue    text not null,
+    ordinal  int not null,
+    kind     zirbana.kind not null,
     name     text not null,
-    deadline timestamptz not null,
-    primary key (job, name)
+    phase    zirbana.phase not null,
+    deadline timestamptz,
+    outcome  jsonb,
+    primary key (job, ordinal),
+    check ((phase = 'completed') = (outcome is not null)),
+    check (kind = 'step' or deadline is not null)
 );
 
 create table zirbana.event (
@@ -150,12 +154,16 @@ create table zirbana.partition (
 );
 
 create table zirbana.reader (
-    stream   text not null,
-    "group"  text not null,
-    position bigint not null,
-    token    uuid,
-    until    timestamptz,
-    primary key (stream, "group")
+    stream     text not null,
+    "group"    text not null,
+    position   bigint not null,
+    reach      bigint,
+    token      uuid,
+    until      timestamptz,
+    attempt    int not null default 0 check (attempt >= 0),
+    dropped    bigint not null default 0,
+    primary key (stream, "group"),
+    check ((token is null) = (until is null))
 );
 
 -- --- [OPERATIONS] ----------------------------------------------------------------------
@@ -209,6 +217,14 @@ create function zirbana.horizon(home_window interval) returns interval language 
     select greatest(s.restore_window, horizon.home_window, interval '1 day') from zirbana.self s
 $$;
 
+create function zirbana.version() returns bigint language sql stable security definer set search_path = pg_catalog, pg_temp as $$
+    select max(m.version) from zirbana.migrations m where m.success
+$$;
+
+create function zirbana.digest(queue text, id uuid, event text, key text, delay interval, message json, headers jsonb) returns bytea language sql immutable as $$
+    select sha256(convert_to(jsonb_build_array(digest.queue, digest.id, digest.event, digest.key, digest.delay, digest.message::jsonb, digest.headers)::text, 'UTF8'))
+$$;
+
 -- --- [JOBS]
 
 create function zirbana.operation_id() returns uuid language plpgsql as $$
@@ -225,7 +241,9 @@ begin
 end $$;
 
 create function zirbana.mark(job uuid, op int) returns void language sql as $$
-    select set_config('zirbana.job', mark.job::text, true), set_config('zirbana.op', mark.op::text, true), set_config('zirbana.sent', '0', true)
+    select set_config('zirbana.sent', case when current_setting('zirbana.job', true) = mark.job::text and current_setting('zirbana.op', true) = mark.op::text
+                                           then current_setting('zirbana.sent', true) else '0' end, true),
+           set_config('zirbana.job', mark.job::text, true), set_config('zirbana.op', mark.op::text, true)
 $$;
 
 create function zirbana.key(job uuid, name text) returns uuid language sql immutable as $$
@@ -267,7 +285,7 @@ begin
     end if;
     if named.receiver is not null then
         insert into zirbana.outbox (id, queue, message, headers, key, visible_at, digest)
-            values (made, send.name, send.message, send.headers, send.key, visible, md5(send.message::text))
+            values (made, send.name, send.message, send.headers, send.key, visible, zirbana.digest(send.name, made, null, send.key, send.delay, send.message, send.headers))
             on conflict do nothing;
         return made;
     end if;
@@ -278,10 +296,10 @@ begin
     return zirbana.enqueue(made, send.name, send.message, send.headers, send.key, visible, clock_timestamp());
 end $$;
 
-create function zirbana.schedule(name text, due timestamptz) returns uuid language sql as $$
+create function zirbana.schedule(name text, schedule text, due timestamptz) returns uuid language sql as $$
     with homed as (select q.name from zirbana.here(schedule.name, false) q),
-         taken as (insert into zirbana.slot (queue, at) select h.name, schedule.due from homed h on conflict do nothing returning queue, at),
-         gone as (delete from zirbana.slot s where s.queue = schedule.name and s.at < schedule.due - interval '1 day')
+         taken as (insert into zirbana.slot (queue, schedule, at) select h.name, schedule.schedule, schedule.due from homed h on conflict do nothing returning queue, at),
+         gone as (delete from zirbana.slot s where s.queue = schedule.name and s.schedule = schedule.schedule and s.at < schedule.due - interval '1 day')
     select zirbana.enqueue(uuidv7(), t.queue, to_json(to_char(t.at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')), '{}', null, clock_timestamp(), clock_timestamp())
     from taken t
 $$;
@@ -292,18 +310,18 @@ declare
 begin
     lock table zirbana.job in row exclusive mode;
     select * into got from zirbana.job j where j.id = hold.job for update;
-    if not found or got.state <> 'waiting' or got.delivery is distinct from hold.delivery or got.lease_until <= clock_timestamp() then
+    if not found or got.delivery is distinct from hold.delivery or got.lease_until <= clock_timestamp() then
         raise exception 'delivery % of job % no longer holds its lease', hold.delivery, hold.job using errcode = 'ZW001';
     end if;
     return got;
 end $$;
 
-create function zirbana.bury(id uuid, cause text) returns void language sql as $$
+create function zirbana.bury(id uuid, cause zirbana.cause) returns void language sql as $$
     update zirbana.job j set state = 'dead', finished_at = clock_timestamp(), delivery = null, lease_until = null, headers = j.headers || jsonb_build_object('dead', bury.cause)
         where j.id = bury.id
 $$;
 
-create function zirbana.lease(name text, attempts int, lease interval, cause text, wanted int)
+create function zirbana.lease(name text, attempts int, wanted int, lease interval, version text)
     returns table (id text, delivery text, attempt int, enqueued_at timestamptz, headers jsonb, message json) language plpgsql as $$
 #variable_conflict use_column
 declare
@@ -313,7 +331,8 @@ declare
 begin
     while owed > 0 loop
         for got in update zirbana.job j
-            set attempt = j.attempt + 1, delivery = uuidv7(), lease_until = clock_timestamp() + lease.lease, visible_at = clock_timestamp() + lease.lease, replayed = 0
+            set attempt = j.attempt + 1, delivery = uuidv7(), lease_until = clock_timestamp() + lease.lease, visible_at = clock_timestamp() + lease.lease,
+                replayed = 0, lease_version = lease.version
             where j.id in (select w.id from zirbana.job w
                            where w.queue = lease.name and w.state = 'waiting' and w.visible_at >= named.floor and w.visible_at <= clock_timestamp()
                            order by w.visible_at limit owed for update skip locked)
@@ -322,34 +341,62 @@ begin
                 owed := owed - 1;
                 return query select got.id::text, got.delivery::text, got.attempt, got.enqueued_at, got.headers::jsonb, got.message;
             else
-                perform zirbana.bury(got.id, lease.cause);
+                perform zirbana.bury(got.id, 'attempts');
             end if;
         end loop;
         exit when not found;
     end loop;
 end $$;
 
-create function zirbana.complete(id uuid, delivery uuid) returns void language plpgsql as $$
+create function zirbana.renew(ids uuid[], deliveries uuid[], lease interval) returns setof zirbana.status language plpgsql as $$
 begin
-    perform zirbana.hold(complete.id, complete.delivery);
+    perform set_config('lock_timeout', '1s', true);
+    lock table zirbana.job in row exclusive mode;
+    return query
+    with asked as (select a.id, a.delivery, a.n from unnest(renew.ids, renew.deliveries) with ordinality a (id, delivery, n)),
+         free as (select j.id, j.delivery from zirbana.job j join asked a on a.id = j.id and a.delivery = j.delivery
+                  where j.lease_until > clock_timestamp() for update of j skip locked),
+         moved as (update zirbana.job j set lease_until = clock_timestamp() + renew.lease, visible_at = clock_timestamp() + renew.lease
+                   from free f where j.id = f.id returning j.id, f.delivery)
+    select case when m.id is not null then 'applied'::zirbana.status
+                when exists (select from zirbana.job j where j.id = a.id and j.delivery = a.delivery and j.lease_until > clock_timestamp()) then 'busy'
+                else 'lost' end
+    from asked a left join moved m on m.id = a.id and m.delivery = a.delivery order by a.n;
+end $$;
+
+create function zirbana.settle(ids uuid[], deliveries uuid[], nexts text[], delays interval[]) returns setof zirbana.status language plpgsql as $$
+begin
+    perform set_config('lock_timeout', '1s', true);
+    lock table zirbana.job in row exclusive mode;
+    return query
+    with asked as (select a.id, a.delivery, a.next, a.delay, a.n from unnest(settle.ids, settle.deliveries, settle.nexts, settle.delays) with ordinality a (id, delivery, next, delay, n)),
+         free as (select j.id, j.delivery, j.replayed, (select count(*) from zirbana.op o where o.job = j.id) as recorded from zirbana.job j
+                  join asked a on a.id = j.id and a.delivery = j.delivery where j.lease_until > clock_timestamp() for update of j skip locked),
+         decided as (select f.id, f.delivery, a.delay, case when a.next = 'done' and f.replayed < f.recorded then 'diverged' else a.next end as next
+                     from free f join asked a on a.id = f.id and a.delivery = f.delivery),
+         ended as (update zirbana.job j
+                   set state = case d.next when 'done' then 'done' when 'retry' then 'waiting' else 'dead' end::zirbana.state,
+                       finished_at = case when d.next = 'retry' then null else clock_timestamp() end,
+                       visible_at = case when d.next = 'retry' then clock_timestamp() + d.delay else j.visible_at end,
+                       headers = case when d.next in ('done', 'retry') then j.headers else j.headers || jsonb_build_object('dead', d.next) end,
+                       delivery = null, lease_until = null
+                   from decided d where j.id = d.id returning j.id, d.delivery)
+    select case when e.id is not null then 'applied'::zirbana.status
+                when exists (select from zirbana.job j where j.id = a.id and j.delivery = a.delivery and j.lease_until > clock_timestamp()) then 'busy'
+                else 'lost' end
+    from asked a left join ended e on e.id = a.id and e.delivery = a.delivery order by a.n;
+end $$;
+
+create function zirbana.complete(id uuid, delivery uuid) returns void language plpgsql as $$
+declare
+    got zirbana.job := zirbana.hold(complete.id, complete.delivery);
+    recorded int := (select count(*) from zirbana.op o where o.job = complete.id);
+begin
+    if got.replayed < recorded then
+        raise exception 'job % completes having replayed % of its % recorded operations', complete.id, got.replayed, recorded using errcode = 'ZW004';
+    end if;
     perform zirbana.mark(complete.id, 0);
     update zirbana.job j set state = 'done', finished_at = clock_timestamp(), delivery = null, lease_until = null where j.id = complete.id;
-end $$;
-
-create function zirbana.renew(id uuid, delivery uuid, lease interval) returns void language plpgsql as $$
-begin
-    perform zirbana.hold(renew.id, renew.delivery);
-    update zirbana.job j set lease_until = clock_timestamp() + renew.lease, visible_at = clock_timestamp() + renew.lease where j.id = renew.id;
-end $$;
-
-create function zirbana.fail(id uuid, delivery uuid, retry interval, dead text) returns void language plpgsql as $$
-begin
-    perform zirbana.hold(fail.id, fail.delivery);
-    if fail.dead is not null then
-        perform zirbana.bury(fail.id, fail.dead);
-        return;
-    end if;
-    update zirbana.job j set visible_at = clock_timestamp() + coalesce(fail.retry, '0'), delivery = null, lease_until = null where j.id = fail.id;
 end $$;
 
 create function zirbana.lift() returns boolean language plpgsql as $$
@@ -380,12 +427,25 @@ create function zirbana.recorded(got zirbana.job, kind zirbana.kind, name text) 
 declare
     met zirbana.op;
 begin
+    if got.run_version is distinct from got.lease_version and exists (select from zirbana.op o where o.job = got.id) then
+        raise exception 'job % ran under code version %, and replays under %', got.id, got.run_version, got.lease_version using errcode = 'ZW004';
+    end if;
     select * into met from zirbana.op o where o.job = got.id and o.ordinal = got.replayed + 1;
     if found and (met.kind <> recorded.kind or met.name <> recorded.name) then
         raise exception 'job % meets % %, where its run recorded % %', got.id, recorded.kind, recorded.name, met.kind, met.name using errcode = 'ZW004';
     end if;
     return met;
 end $$;
+
+create function zirbana.record(got zirbana.job, kind zirbana.kind, name text, deadline timestamptz, outcome jsonb) returns void language sql as $$
+    insert into zirbana.op (job, ordinal, kind, name, phase, deadline, outcome)
+        values (record.got.id, record.got.replayed + 1, record.kind, record.name, case when record.outcome is null then 'pending' else 'completed' end::zirbana.phase,
+                record.deadline, record.outcome)
+        on conflict (job, ordinal) do update set phase = excluded.phase, outcome = excluded.outcome;
+    update zirbana.job j set run_version = j.lease_version where j.id = record.got.id and record.got.replayed = 0
+        and not exists (select from zirbana.op o where o.job = j.id and o.ordinal > 1);
+    update zirbana.job j set replayed = j.replayed + 1 where j.id = record.got.id and record.outcome is not null;
+$$;
 
 create function zirbana.suspend(job uuid, due timestamptz) returns void language sql as $$
     update zirbana.job j set visible_at = suspend.due, delivery = null, lease_until = null, attempt = j.attempt - 1 where j.id = suspend.job
@@ -397,30 +457,30 @@ declare
     met zirbana.op := zirbana.recorded(got, 'step', step.name);
 begin
     perform zirbana.mark(step.id, got.replayed + 1);
-    if met.job is null and step.result is null then
-        return null;
+    if met.phase = 'completed' then
+        update zirbana.job j set replayed = got.replayed + 1 where j.id = step.id;
+        return met.outcome;
     end if;
-    if met.job is null then
-        insert into zirbana.op (job, ordinal, kind, name, outcome) values (step.id, got.replayed + 1, 'step', step.name, step.result);
-    end if;
-    update zirbana.job j set replayed = got.replayed + 1 where j.id = step.id;
-    return coalesce(met.outcome, step.result);
+    perform zirbana.record(got, 'step', step.name, null, step.result);
+    return step.result;
 end $$;
 
 create function zirbana.sleep(id uuid, delivery uuid, duration interval) returns boolean language plpgsql as $$
 declare
     got zirbana.job := zirbana.hold(sleep.id, sleep.delivery);
     met zirbana.op := zirbana.recorded(got, 'sleep', 'sleep');
-    due timestamptz := coalesce((met.outcome->>'until')::timestamptz, clock_timestamp() + sleep.duration);
+    due timestamptz := coalesce(met.deadline, clock_timestamp() + sleep.duration);
 begin
     perform zirbana.mark(sleep.id, got.replayed + 1);
-    if met.job is null then
-        insert into zirbana.op (job, ordinal, kind, name, outcome) values (sleep.id, got.replayed + 1, 'sleep', 'sleep', jsonb_build_object('until', due));
-    end if;
-    if due <= clock_timestamp() then
+    if met.phase = 'completed' then
         update zirbana.job j set replayed = got.replayed + 1 where j.id = sleep.id;
         return true;
     end if;
+    if due <= clock_timestamp() then
+        perform zirbana.record(got, 'sleep', 'sleep', due, 'true');
+        return true;
+    end if;
+    perform zirbana.record(got, 'sleep', 'sleep', due, null);
     perform zirbana.suspend(sleep.id, due);
     return false;
 end $$;
@@ -428,32 +488,29 @@ end $$;
 create function zirbana.wait(id uuid, delivery uuid, name text, timeout interval) returns jsonb language plpgsql as $$
 declare
     got zirbana.job := zirbana.hold(wait.id, wait.delivery);
-    met zirbana.op := zirbana.recorded(got, 'wait', wait.name);
-    deadline timestamptz;
+    met zirbana.op;
+    due timestamptz;
     emitted zirbana.event;
     outcome jsonb;
 begin
     if wait.timeout is null then
         raise exception 'wait % of job % states no timeout', wait.name, wait.id using errcode = 'null_value_not_allowed';
     end if;
+    met := zirbana.recorded(got, 'wait', wait.name);
     perform zirbana.mark(wait.id, got.replayed + 1);
-    if met.job is not null then
+    if met.phase = 'completed' then
         update zirbana.job j set replayed = got.replayed + 1 where j.id = wait.id;
         return met.outcome;
     end if;
     perform pg_advisory_xact_lock(hashtextextended(got.queue || ':' || wait.name, 0));
-    insert into zirbana.wait (job, queue, name, deadline) values (wait.id, got.queue, wait.name, clock_timestamp() + wait.timeout) on conflict do nothing;
-    select w.deadline into deadline from zirbana.wait w where w.job = wait.id and w.name = wait.name;
+    due := coalesce(met.deadline, clock_timestamp() + wait.timeout);
     select * into emitted from zirbana.event e where e.queue = got.queue and e.name = wait.name;
-    outcome := case when emitted.name is not null and emitted.at <= deadline then jsonb_build_object('event', emitted.payload)
-                    when deadline <= clock_timestamp() then '{"timeout": true}' end;
+    outcome := case when emitted.name is not null and emitted.at <= due then jsonb_build_object('event', emitted.payload)
+                    when due <= clock_timestamp() then to_jsonb('timeout'::text) end;
+    perform zirbana.record(got, 'wait', wait.name, due, outcome);
     if outcome is null then
-        perform zirbana.suspend(wait.id, deadline);
-        return null;
+        perform zirbana.suspend(wait.id, due);
     end if;
-    insert into zirbana.op (job, ordinal, kind, name, outcome) values (wait.id, got.replayed + 1, 'wait', wait.name, outcome);
-    delete from zirbana.wait w where w.job = wait.id and w.name = wait.name;
-    update zirbana.job j set replayed = got.replayed + 1 where j.id = wait.id;
     return outcome;
 end $$;
 
@@ -463,8 +520,9 @@ declare
 begin
     perform pg_advisory_xact_lock(hashtextextended(emitted.queue || ':' || emitted.name, 0));
     insert into zirbana.event (queue, name, payload) values (emitted.queue, emitted.name, emitted.payload) on conflict do nothing;
-    update zirbana.job j set visible_at = clock_timestamp() from zirbana.wait w
-        where w.queue = emitted.queue and w.name = emitted.name and j.id = w.job and j.state = 'waiting' and j.delivery is null;
+    update zirbana.job j set visible_at = clock_timestamp() from zirbana.op o
+        where o.job = j.id and o.kind = 'wait' and o.phase = 'pending' and o.name = emitted.name
+          and j.queue = emitted.queue and j.state = 'waiting' and j.delivery is null;
     get diagnostics woken = row_count;
     return woken;
 end $$;
@@ -472,6 +530,7 @@ end $$;
 create function zirbana.emit(queue text, name text, payload json) returns int language plpgsql security definer set search_path = pg_catalog, pg_temp as $$
 declare
     named zirbana.queue := zirbana.admitted(emit.queue);
+    made uuid;
 begin
     if named.stream then
         raise exception 'stream % takes no event', emit.queue using errcode = 'ZW003';
@@ -479,8 +538,9 @@ begin
     if named.receiver is null then
         return zirbana.emitted(emit.queue, emit.name, emit.payload::jsonb);
     end if;
+    made := zirbana.operation_id();
     insert into zirbana.outbox (id, queue, message, event, visible_at, digest)
-        values (zirbana.operation_id(), emit.queue, emit.payload, emit.name, clock_timestamp(), md5(emit.payload::text))
+        values (made, emit.queue, emit.payload, emit.name, clock_timestamp(), zirbana.digest(emit.queue, made, emit.name, null, null, emit.payload, '{}'))
         on conflict do nothing;
     return 0;
 end $$;
@@ -503,10 +563,10 @@ declare
 begin
     for sent in select o.position, o.id, o.queue, q.stream, o.message, o.headers, o.key, o.event, o.visible_at, o.sent_at, o.digest
                 from zirbana.outbox o join zirbana.queue q on q.name = o.queue
-                where o.acked_at is null and o.queue in (select json_array_elements_text(take.homed->'queues'))
+                where o.acked_at is null and o.parked_at is null and o.queue in (select json_array_elements_text(take.homed->'queues'))
                 order by o.position loop
         built := json_build_object('id', sent.id, 'queue', sent.queue, 'stream', sent.stream, 'message', sent.message, 'headers', sent.headers::jsonb, 'key', sent.key,
-                                   'event', sent.event, 'visible_at', sent.visible_at, 'sent_at', sent.sent_at, 'digest', sent.digest);
+                                   'event', sent.event, 'visible_at', sent.visible_at, 'sent_at', sent.sent_at, 'digest', encode(sent.digest, 'hex'));
         exit when spent > 0 and spent + octet_length(built::text) > budget;
         taken := taken || built;
         spent := spent + octet_length(built::text);
@@ -533,7 +593,7 @@ begin
         select * into met from zirbana.received r where r.id = (entry->>'id')::uuid;
         if found then
             answered := answered || json_build_object('id', entry->>'id', 'accepted', met.accepted,
-                                                      'disposition', case when met.digest = entry->>'digest' then 'duplicate' else 'conflict' end);
+                                                      'disposition', case when met.digest = decode(entry->>'digest', 'hex') then 'duplicate' else 'conflict' end);
             continue;
         end if;
         homed := zirbana.here(entry->>'queue', (entry->>'stream')::boolean);
@@ -552,7 +612,7 @@ begin
             said := case when holder = (entry->>'id')::uuid then 'job' else 'merged' end;
         end if;
         insert into zirbana.received (id, origin, digest, job, disposition, accepted)
-            values ((entry->>'id')::uuid, source, entry->>'digest', holder, said::zirbana.disposition, reached);
+            values ((entry->>'id')::uuid, source, decode(entry->>'digest', 'hex'), holder, said::zirbana.disposition, reached);
         answered := answered || json_build_object('id', entry->>'id', 'accepted', reached, 'disposition', said);
     end loop;
     update zirbana.high h set accepted = reached where h.accepted < reached;
@@ -560,8 +620,12 @@ begin
 end $$;
 
 create function zirbana.ack(answers json) returns int language sql as $$
-    with acked as (update zirbana.outbox o set acked_at = clock_timestamp(), accepted = (a->>'accepted')::bigint from json_array_elements(ack.answers) a
-                   where o.id = (a->>'id')::uuid and o.acked_at is null returning 1)
+    with acked as (update zirbana.outbox o
+                   set acked_at = case when a->>'disposition' = 'conflict' then null else clock_timestamp() end,
+                       parked_at = case when a->>'disposition' = 'conflict' then clock_timestamp() end,
+                       accepted = (a->>'accepted')::bigint
+                   from json_array_elements(ack.answers) a
+                   where o.id = (a->>'id')::uuid and o.acked_at is null and o.parked_at is null returning 1)
     select count(*)::int from acked
 $$;
 
@@ -573,8 +637,7 @@ declare
     receipt record;
 begin
     for receipt in select r.id, pg_column_size(r.*) as size from zirbana.received r
-                   where r.origin = receipts.source and r.id >= coalesce(receipts.after, '00000000-0000-0000-0000-000000000000'::uuid)
-                     and r.id is distinct from receipts.after
+                   where r.origin = receipts.source and (receipts.after is null or r.id > receipts.after)
                    order by r.id loop
         exit when spent > 0 and spent + receipt.size > budget;
         held := held || receipt.id;
@@ -595,7 +658,8 @@ $$;
 
 create function zirbana.reopen(homed json) returns int language sql as $$
     with reopened as (update zirbana.outbox o set acked_at = null, accepted = null
-                      where o.queue in (select json_array_elements_text(reopen.homed->'queues')) and o.accepted > (reopen.homed->>'accepted')::bigint returning 1)
+                      where o.queue in (select json_array_elements_text(reopen.homed->'queues')) and o.accepted > (reopen.homed->>'accepted')::bigint
+                        and o.parked_at is null returning 1)
     select count(*)::int from reopened
 $$;
 
@@ -649,28 +713,99 @@ begin
     return case when found then taken end;
 end $$;
 
-create function zirbana.entries(stream text, "group" text, token uuid, bound int, lease interval)
-    returns table ("position" bigint, id uuid, at timestamptz, headers jsonb, payload text) language plpgsql as $$
-#variable_conflict use_column
+create function zirbana.delivery(token uuid, "position" bigint, attempt int) returns uuid language sql immutable as $$
+    select md5(concat_ws('/', delivery.token, delivery."position", delivery.attempt))::uuid
+$$;
+
+create function zirbana.held(stream text, "group" text, token uuid) returns zirbana.reader language plpgsql as $$
 declare
-    held zirbana.reader;
+    got zirbana.reader;
 begin
-    select * into held from zirbana.reader r where r.stream = entries.stream and r."group" = entries."group" for update;
-    if not found or held.token is distinct from entries.token or held.until <= clock_timestamp() then
-        raise exception 'token % of group % no longer holds stream %', entries.token, entries."group", entries.stream using errcode = 'ZW001';
+    perform set_config('lock_timeout', '1s', true);
+    select * into got from zirbana.reader r where r.stream = held.stream and r."group" = held."group" for update;
+    if not found or got.token is distinct from held.token or got.until <= clock_timestamp() then
+        raise exception 'token % of group % no longer holds stream %', held.token, held."group", held.stream using errcode = 'ZW001';
     end if;
-    update zirbana.reader r set until = clock_timestamp() + entries.lease where r.stream = entries.stream and r."group" = entries."group";
-    return query select l.position, md5(l.id::text || '/' || entries."group")::uuid, l.at, l.headers::jsonb, l.payload::text from zirbana.log l
-        where l.stream = entries.stream and l.position >= held.position order by l.position limit entries.bound;
+    return got;
 end $$;
 
-create function zirbana.advance(stream text, "group" text, token uuid, past bigint) returns void language plpgsql as $$
+create function zirbana.completed(got zirbana.reader, want bigint, done uuid) returns zirbana.reader language plpgsql as $$
 begin
-    update zirbana.reader r set position = greatest(r.position, advance.past + 1)
-        where r.stream = advance.stream and r."group" = advance."group" and r.token = advance.token and r.until > clock_timestamp();
-    if not found then
-        raise exception 'token % of group % no longer holds stream %', advance.token, advance."group", advance.stream using errcode = 'ZW001';
+    if completed.want is null or completed.want <= got.position then
+        return got;
     end if;
+    if completed.done is distinct from zirbana.delivery(got.token, completed.want - 1, case when completed.want - 1 = got.position then got.attempt else 1 end)
+       or completed.want - 1 > coalesce(got.reach, got.position) then
+        raise exception 'delivery % holds no entry below % of group % on stream %', completed.done, completed.want, got."group", got.stream using errcode = 'ZW001';
+    end if;
+    update zirbana.reader r set position = completed.want, attempt = 0 where r.stream = got.stream and r."group" = got."group" returning * into got;
+    return got;
+end $$;
+
+create function zirbana.hand(stream text, "group" text, token uuid, want bigint, done uuid, "from" bigint, lease interval, size int)
+    returns table ("position" bigint, id uuid, delivery uuid, attempt int, at timestamptz, headers jsonb, payload json, skipped bigint) language plpgsql as $$
+#variable_conflict use_column
+declare
+    got zirbana.reader := zirbana.completed(zirbana.held(hand.stream, hand."group", hand.token), hand.want, hand.done);
+    low bigint := coalesce((select min(l.position) from zirbana.log l where l.stream = hand.stream), (select h.next from zirbana.head h where h.stream = hand.stream));
+    gap bigint := greatest(low - got.position, 0);
+    budget bigint := pg_size_bytes(current_setting('work_mem'));
+    start bigint;
+    bound int;
+    taken zirbana.log[];
+begin
+    perform set_config('synchronous_commit', 'off', true);
+    update zirbana.reader r set position = r.position + gap, dropped = r.dropped + gap, attempt = case when gap > 0 then 0 else r.attempt end, until = clock_timestamp() + hand.lease
+        where r.stream = hand.stream and r."group" = hand."group" returning * into got;
+    start := greatest(coalesce(hand."from", got.position), got.position);
+    bound := case when start <= coalesce(got.reach, -1) then 1 else hand.size end;
+    select coalesce(array_agg(w.entry order by (w.entry).position), '{}') into taken
+        from (select l as entry, sum(pg_column_size(l.*)) over (order by l.position) as spent
+              from zirbana.log l where l.stream = hand.stream and l.position >= start order by l.position limit bound) w
+        where w.spent <= budget or (w.entry).position = start;
+    if cardinality(taken) > 0 and taken[1].position = got.position then
+        update zirbana.reader r set attempt = r.attempt + 1 where r.stream = hand.stream and r."group" = hand."group" returning * into got;
+    end if;
+    update zirbana.reader r set reach = greatest(coalesce(r.reach, -1), coalesce(taken[cardinality(taken)].position, -1))
+        where r.stream = hand.stream and r."group" = hand."group";
+    return query
+    select t.position, md5(t.id::text || '/' || hand."group")::uuid,
+           zirbana.delivery(got.token, t.position, case when t.position = got.position then got.attempt else 1 end),
+           case when t.position = got.position then got.attempt else 1 end, t.at, t.headers::jsonb, t.payload, gap
+    from unnest(taken) t order by t.position;
+end $$;
+
+create function zirbana.renew(stream text, "group" text, token uuid, lease interval, want bigint, done uuid) returns zirbana.status language plpgsql as $$
+declare
+    got zirbana.reader;
+begin
+    got := zirbana.completed(zirbana.held(renew.stream, renew."group", renew.token), renew.want, renew.done);
+    update zirbana.reader r set token = case when renew.lease > '0' then r.token end, until = case when renew.lease > '0' then clock_timestamp() + renew.lease end
+        where r.stream = renew.stream and r."group" = renew."group";
+    return 'applied';
+exception when sqlstate 'ZW001' then
+    return 'lost';
+end $$;
+
+create function zirbana.park(stream text, "group" text, token uuid, "position" bigint, delivery uuid, cause zirbana.cause) returns void language plpgsql as $$
+declare
+    got zirbana.reader := zirbana.held(park.stream, park."group", park.token);
+    logged zirbana.log;
+begin
+    if got.position <> park."position" or park.delivery is distinct from zirbana.delivery(got.token, got.position, got.attempt) then
+        raise exception 'delivery % holds no entry % of group % on stream %', park.delivery, park."position", park."group", park.stream using errcode = 'ZW001';
+    end if;
+    select * into logged from zirbana.log l where l.stream = park.stream and l.position = park."position";
+    if logged.id is null then
+        update zirbana.reader r set position = r.position + 1, attempt = 0, dropped = r.dropped + 1 where r.stream = park.stream and r."group" = park."group";
+        return;
+    end if;
+    insert into zirbana.job (id, queue, message, headers, state, attempt, visible_at, enqueued_at, finished_at)
+        values (md5(logged.id::text || '/' || park."group")::uuid, park.stream, logged.payload,
+                logged.headers || jsonb_build_object('dead', park.cause, 'group', park."group", 'position', park."position"::text),
+                'dead', got.attempt, clock_timestamp(), logged.at, clock_timestamp())
+        on conflict do nothing;
+    update zirbana.reader r set position = r.position + 1, attempt = 0 where r.stream = park.stream and r."group" = park."group";
 end $$;
 
 -- --- [RETENTION]
@@ -740,7 +875,9 @@ begin
     get diagnostics jobs = row_count;
     spent := 0;
     for emission in select e.queue, e.name, pg_column_size(e.*) as size from zirbana.event e join zirbana.queue q on q.name = e.queue
-                    where e.at < clock_timestamp() - q.retention and not exists (select from zirbana.wait w where w.queue = e.queue and w.name = e.name)
+                    where e.at < clock_timestamp() - q.retention
+                      and not exists (select from zirbana.op o join zirbana.job j on j.id = o.job
+                                      where j.queue = e.queue and o.kind = 'wait' and o.phase = 'pending' and o.name = e.name)
                     order by e.at loop
         exit when spent > 0 and spent + emission.size > budget;
         queues := queues || emission.queue;
@@ -784,14 +921,18 @@ end $$;
 create index job_ready on zirbana.job (queue, visible_at) where state = 'waiting';
 create unique index job_key on zirbana.job (queue, key) where state = 'waiting' and key is not null;
 create index job_finished on zirbana.job (finished_at) where state <> 'waiting';
-create index outbox_open on zirbana.outbox (position) where acked_at is null;
+create index outbox_open on zirbana.outbox (position) where acked_at is null and parked_at is null;
 create index outbox_acked on zirbana.outbox (acked_at) where acked_at is not null;
 create index received_origin on zirbana.received (origin, id);
-create index wait_name on zirbana.wait (queue, name);
+create index op_waiting on zirbana.op (name) where kind = 'wait' and phase = 'pending';
 create index event_at on zirbana.event (at);
 create index intake_order on zirbana.intake (stream, at, id);
 
+-- --- [GRANTS]
+
+revoke execute on all functions in schema zirbana from public;
+
 -- --- [ROWS]
 
-insert into zirbana.self (version) values (current_setting('zirbana.version')::int);
+insert into zirbana.self default values;
 insert into zirbana.high default values;

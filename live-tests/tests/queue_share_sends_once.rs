@@ -217,7 +217,7 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
         let retaken = transfer(&source, &home).await?;
         let logged = zirbana_worker::append(&log, "api_events").await?;
         let mut media = login(&case.record, "media_inbox", "media_inbox").await?;
-        let lease = "SELECT message::text FROM zirbana.lease('uploads', 5, '30 seconds', 'attempts', 1)";
+        let lease = "SELECT message::text FROM zirbana.lease('uploads', 5, 1, '30 seconds', NULL)";
         let mut messages = Vec::new();
         while let Some(message) = sqlx::query_scalar::<_, String>(lease).fetch_optional(&mut media).await? {
             messages.push(message);

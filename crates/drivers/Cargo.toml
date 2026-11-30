@@ -63,6 +63,7 @@ zirbana-document.workspace = true
 zirbana-planner.workspace = true
 zirbana-store.workspace = true
 zirbana-types.workspace = true
+zirbana-worker = { workspace = true, features = ["postgres"] }
 
 [lints]
 workspace = true

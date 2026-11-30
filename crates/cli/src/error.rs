@@ -294,6 +294,8 @@ impl From<EngineError> for ExitCode {
             | DriverError::Unpacked { url: _, member: _ }
             | DriverError::Postgres { call: _, source: _ }
             | DriverError::Valkey { call: _, source: _ } => Self::Unavailable,
+            DriverError::Work { database: _, source } if source.transient() => Self::Unavailable,
+            DriverError::Work { database: _, source: _ } => Self::DataErr,
             DriverError::Allocated { port: _, source: _ } | DriverError::Moved { image: _, digest: _ } => Self::TempFail,
             DriverError::Unanswered { subject: _ }
             | DriverError::Ported { container: _, source: _ }

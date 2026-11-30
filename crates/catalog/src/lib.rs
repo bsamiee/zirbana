@@ -355,6 +355,6 @@ pub use bases::{
     Base, Build, Closure, ClosureError, Crate, Dockerfile, Dotnet, Evaluation, Files, Images, Input, Package, Pinned, REPO, Roll, SOURCE, SOURCE_DATE_EPOCH, closure, dockerfile, folder, reading,
     rebuild,
 };
-pub use postgres::{Extension, LIMITS, MAX_IDENTIFIER_LENGTH, POOLER, Postgres, Structure, WORK, WORK_VERSION};
+pub use postgres::{Extension, LIMITS, MAX_IDENTIFIER_LENGTH, POOLER, Postgres, Structure};
 pub use seaweedfs::REGION;
 pub use traefik::{BUCKETS, FRONTS};

@@ -112,6 +112,7 @@ pub struct Database {
 
 #[derive(Debug, Clone, Default)]
 pub struct Work {
+    pub current: bool,
     pub rows: BTreeSet<Row>,
     pub used: bool,
     pub senders: BTreeSet<String>,
@@ -341,7 +342,7 @@ pub fn planned(wanted: &[Wanted<'_>], observed: &Server) -> Result<Vec<Step>, NE
         let extended = missing.map(move |name| Step::CreateExtension { database: spelling.to_owned(), name: *name });
         let worked = !work.is_empty();
         let schema = found.and_then(|held| held.work.as_ref()).filter(move |_| worked);
-        let installed = (worked && schema.is_none()).then(move || Step::Install { database: spelling.to_owned(), mover: mover(spelling) });
+        let installed = (worked && schema.is_none_or(|kept| !kept.current)).then(move || Step::Install { database: spelling.to_owned(), mover: mover(spelling) });
         let unqueued = work.iter().filter(move |row| schema.is_none_or(move |kept| !kept.rows.contains(*row)));
         let queued = unqueued.map(move |row| Step::Queue { database: spelling.to_owned(), row: row.clone() });
         let used = (worked && schema.is_none_or(|kept| !kept.used)).then(move || Step::Use { database: spelling.to_owned(), role: spelling.to_owned() });

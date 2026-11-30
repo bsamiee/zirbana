@@ -1,25 +1,23 @@
-use core::num::NonZero;
+use core::future;
 use core::pin::Pin;
-use core::time::Duration;
-use core::{future, iter, mem};
 use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, LazyLock};
 
-use croner::Direction;
 use jiff::Timestamp;
 use tokio::runtime::{Builder, Handle, Runtime};
-use tokio::sync::mpsc::error::SendError;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
-use tokio::sync::oneshot::error::{RecvError, TryRecvError};
+use tokio::sync::oneshot::error::TryRecvError;
 use tokio::sync::{Mutex, OnceCell, oneshot, watch};
-use tokio::task::{JoinError, JoinHandle};
+use tokio::task::{JoinError, JoinHandle, JoinSet};
 use tokio::time::{self, Instant};
 
-use crate::decisions::{Cron, Lease, Leases, Next, Step, next, slot};
+#[cfg(feature = "postgres")]
+use crate::decisions::REST;
+use crate::decisions::{Answered, Command, Event, Machine, Reading, Replies};
 use crate::error::WorkerError;
 use crate::memory::Memory;
-use crate::messages::{Completion, Envelope, Message, Open, Poll, Polling, Queue, Reason, Retry, Shutdown, Source};
+use crate::messages::{self, Answer, Call, Complete, Envelope, Open, Poll, Queue, Source, Stop, Stream};
 #[cfg(feature = "postgres")]
 use crate::postgres::Postgres;
 
@@ -27,50 +25,33 @@ use crate::postgres::Postgres;
 
 type Reply<T> = oneshot::Sender<Result<T, WorkerError>>;
 
-type Call<T> = Pin<Box<dyn Future<Output = T> + Send>>;
-
-// --- [CONSTANTS] -----------------------------------------------------------------------
-
-const REST: Duration = Duration::from_secs(1);
+type Flight = Pin<Box<dyn Future<Output = Result<Answered, WorkerError>> + Send>>;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
 #[derive(Debug)]
+struct Channels;
+
+impl Replies for Channels {
+    type Call = Reply<messages::Reply>;
+    type Complete = Reply<()>;
+    type Poll = Reply<Answer>;
+
+    fn open(poll: &Self::Poll) -> bool { !poll.is_closed() }
+}
+
+#[derive(Debug)]
 enum Ask {
-    Poll { lease: bool, reply: Reply<Poll> },
-    Unread { answer: Result<Poll, WorkerError> },
-    Complete { completion: Completion, reply: Reply<()> },
+    Poll { slots: u16, reply: Reply<Answer> },
+    Unread { answer: Result<Answer, WorkerError> },
+    Complete { complete: Complete, reply: Reply<()> },
+    Call { call: Call, reply: Reply<messages::Reply> },
 }
 
 #[derive(Debug)]
 enum Queued {
-    Send { message: Message, reply: oneshot::Sender<String> },
+    Send { send: messages::Send, reply: oneshot::Sender<String> },
     Dead { reply: oneshot::Sender<Vec<Envelope>> },
-}
-
-#[derive(Debug)]
-struct End {
-    id: String,
-    delivery: String,
-    attempt: NonZero<u32>,
-    next: Next,
-    reply: Option<Reply<()>>,
-}
-
-#[derive(Debug)]
-enum Called {
-    Leased { at: Timestamp, leased: Result<Vec<Envelope>, WorkerError> },
-    Renewed { at: Timestamp, owed: Vec<(String, String, u64)>, answers: Vec<Result<bool, WorkerError>> },
-    Ended { end: End, held: Result<bool, WorkerError> },
-    Fired { due: Timestamp, sent: Result<Option<String>, WorkerError> },
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-enum Reader {
-    #[default]
-    Ready,
-    Resting(Instant),
-    Idle(Instant),
 }
 
 // --- [SERVICES] ------------------------------------------------------------------------
@@ -86,289 +67,65 @@ enum Store {
 }
 
 impl Store {
-    // --- [CALLS]
-
-    fn lease(&mut self, wanted: NonZero<usize>, now: Timestamp) -> Call<Result<Vec<Envelope>, WorkerError>> {
-        match self {
-            Self::Memory { memory, queued: _ } => {
-                let leased = iter::from_fn(|| memory.lease(now)).take(wanted.get()).collect::<Vec<_>>();
-                Box::pin(future::ready(Ok(leased)))
+    fn run(&mut self, command: Command<Channels>, now: Instant) -> Result<Flight, Command<Channels>> {
+        match (self, command) {
+            (Self::Memory { memory, queued: _ }, Command::Lease { count }) => {
+                let (envelopes, again) = memory.lease(count, now);
+                Ok(Box::pin(future::ready(Ok(Answered::Leased { envelopes, again }))))
+            }
+            (Self::Memory { memory, queued: _ }, Command::Renew { at, leases }) => Ok(Box::pin(future::ready(Ok(Answered::Renewed { at, statuses: memory.renew(leases, now) })))),
+            (Self::Memory { memory, queued: _ }, Command::Settle { ends }) => Ok(Box::pin(future::ready(Ok(Answered::Settled(memory.settle(ends, now)))))),
+            (Self::Memory { memory, queued: _ }, Command::Fire { schedule, slot }) => {
+                memory.fire(&schedule, slot, now, Timestamp::now());
+                Ok(Box::pin(future::ready(Ok(Answered::Fired { slot }))))
             }
             #[cfg(feature = "postgres")]
-            Self::Postgres(postgres) => Box::pin(postgres.lease(wanted)),
-        }
-    }
-
-    fn renew(&self, leases: Vec<(String, String)>) -> Call<Vec<Result<bool, WorkerError>>> {
-        match self {
-            Self::Memory { memory: _, queued: _ } => {
-                let renewed = leases.into_iter().map(|_| Ok(true)).collect::<Vec<_>>();
-                Box::pin(future::ready(renewed))
+            (Self::Postgres(postgres), Command::Lease { count }) => {
+                let leasing = postgres.lease(count);
+                Ok(Box::pin(async move {
+                    let envelopes = leasing.await?;
+                    let again = envelopes.is_empty().then(|| Instant::now() + REST);
+                    Ok(Answered::Leased { envelopes, again })
+                }))
             }
             #[cfg(feature = "postgres")]
-            Self::Postgres(postgres) => Box::pin(postgres.renew(leases)),
-        }
-    }
-
-    fn end(&mut self, end: &End, now: Timestamp) -> Call<Result<bool, WorkerError>> {
-        match self {
-            Self::Memory { memory, queued: _ } => {
-                memory.ended(&end.id, end.delivery.clone(), end.attempt, end.next, now);
-                Box::pin(future::ready(Ok::<_, WorkerError>(true)))
+            (Self::Postgres(postgres), Command::Renew { at, leases }) => {
+                let renewing = postgres.renew(leases);
+                Ok(Box::pin(async move { Ok(Answered::Renewed { at, statuses: renewing.await? }) }))
             }
             #[cfg(feature = "postgres")]
-            Self::Postgres(postgres) => Box::pin(postgres.end(end.id.clone(), end.delivery.clone(), end.next)),
-        }
-    }
-
-    fn fire(&mut self, due: Timestamp, now: Timestamp) -> Call<Result<Option<String>, WorkerError>> {
-        match self {
-            Self::Memory { memory, queued: _ } => Box::pin(future::ready(Ok::<_, WorkerError>(Some(memory.fire(due, now))))),
+            (Self::Postgres(postgres), Command::Settle { ends }) => {
+                let settling = postgres.settle(ends);
+                Ok(Box::pin(async move { Ok(Answered::Settled(settling.await?)) }))
+            }
             #[cfg(feature = "postgres")]
-            Self::Postgres(postgres) => Box::pin(postgres.schedule(due)),
+            (Self::Postgres(postgres), Command::Fire { schedule, slot }) => {
+                let firing = postgres.fire(&schedule, slot);
+                Ok(Box::pin(async move {
+                    firing.await?;
+                    Ok(Answered::Fired { slot })
+                }))
+            }
+            (_, other) => Err(other),
         }
     }
 
-    fn returned(&mut self, lapsed: impl Iterator<Item = (String, Lease)>, now: Timestamp) {
-        match self {
-            Self::Memory { memory, queued: _ } =>
-                for (id, lease) in lapsed {
-                    memory.ended(&id, lease.delivery, lease.attempt, Next::Delayed(Duration::ZERO), now);
-                },
-            #[cfg(feature = "postgres")]
-            Self::Postgres(_) => lapsed.for_each(drop),
-        }
-    }
-
-    async fn received(&mut self, at: impl Fn(Instant) -> Timestamp) {
+    async fn received(&mut self) -> Option<Event<Channels>> {
         match self {
             Self::Memory { memory, queued } => match queued.recv().await {
-                Some(Queued::Send { message, reply }) => match reply.send(memory.send(message, at(Instant::now()))) {
-                    Ok(()) => {}
-                    Err(unread) => drop(unread),
-                },
-                Some(Queued::Dead { reply }) => drop(reply.send(memory.dead(at(Instant::now())).cloned().collect())),
+                Some(Queued::Send { send, reply }) => {
+                    drop(reply.send(memory.send(send, Instant::now(), Timestamp::now())));
+                    Some(Event::Sent)
+                }
+                Some(Queued::Dead { reply }) => {
+                    drop(reply.send(memory.dead(Instant::now())));
+                    None
+                }
                 None => future::pending().await,
             },
             #[cfg(feature = "postgres")]
             Self::Postgres(_) => future::pending().await,
         }
-    }
-
-    // --- [READ]
-
-    fn ready(&self, now: Timestamp) -> Option<Duration> {
-        match self {
-            Self::Memory { memory, queued: _ } => memory.ready(now),
-            #[cfg(feature = "postgres")]
-            Self::Postgres(_) => Some(Duration::ZERO),
-        }
-    }
-
-    const fn idle(&self) -> Option<Duration> {
-        match self {
-            Self::Memory { memory: _, queued: _ } => None,
-            #[cfg(feature = "postgres")]
-            Self::Postgres(_) => Some(REST),
-        }
-    }
-}
-
-#[derive(Default)]
-struct Tending {
-    leases: Leases,
-    retry: Retry,
-    schedule: Option<(Cron, Option<Timestamp>)>,
-    polls: VecDeque<(bool, Reply<Poll>)>,
-    held: VecDeque<Result<Poll, WorkerError>>,
-    work: VecDeque<Envelope>,
-    ends: VecDeque<End>,
-    reader: Reader,
-    call: Option<Call<Called>>,
-}
-
-impl Tending {
-    // --- [ASKS]
-
-    fn asked(&mut self, ask: Ask) {
-        match ask {
-            Ask::Poll { lease, reply } => self.polls.push_back((lease, reply)),
-            Ask::Unread { answer: Ok(Poll::Work(envelope)) } => self.kept(envelope),
-            Ask::Unread { answer: answer @ (Ok(Poll::Cancel { id: _, reason: _ } | Poll::Shutdown) | Err(_)) } => self.held.push_front(answer),
-            Ask::Complete { completion: Completion { id, delivery, outcome }, reply } => match self.leases.answered(&id, &delivery) {
-                Some(attempt) => self.ends.push_back(End { id, delivery, attempt, next: next(&self.retry, attempt, outcome), reply: Some(reply) }),
-                None => drop(reply.send(Ok(()))),
-            },
-        }
-    }
-
-    fn stopped(&mut self, asked: Shutdown, now: Timestamp) {
-        self.leases.shutdown(asked, now);
-        for envelope in mem::take(&mut self.work) {
-            self.released(envelope);
-        }
-    }
-
-    fn kept(&mut self, envelope: Envelope) {
-        if self.leases.stopping() {
-            self.released(envelope);
-            return;
-        }
-        self.work.push_back(envelope);
-    }
-
-    fn released(&mut self, envelope: Envelope) {
-        let Envelope { id, delivery, attempt, enqueued: _, headers: _, payload: _ } = envelope;
-        if self.leases.answered(&id, &delivery).is_some() {
-            self.ends.push_back(End { id, delivery, attempt, next: Next::Delayed(Duration::ZERO), reply: None });
-        }
-    }
-
-    // --- [DECISIONS]
-
-    fn decided(&mut self, store: &mut Store, now: Timestamp) {
-        let cancels = self.leases.timed_out(now).into_iter().map(|id| Ok(Poll::Cancel { id, reason: Reason::Timeout }));
-        self.held.extend(cancels);
-        store.returned(self.leases.lapsed(now), now);
-        match self.call.is_none().then(|| self.leases.stop(now)).flatten() {
-            Some(Step::Release(running)) => running.into_iter().for_each(|(id, delivery, attempt)| {
-                self.held.push_back(Ok(Poll::Cancel { id: id.clone(), reason: Reason::Shutdown }));
-                self.ends.push_back(End { id, delivery, attempt, next: Next::Delayed(Duration::ZERO), reply: None });
-            }),
-            Some(Step::End) => self.held.push_back(Ok(Poll::Shutdown)),
-            None => {}
-        }
-    }
-
-    fn handed(&mut self) -> bool {
-        self.polls.retain(|(_, reply)| !reply.is_closed());
-        while let Some(answer) = self.held.pop_front() {
-            let Some((_, reply)) = self.polls.pop_front() else {
-                self.held.push_front(answer);
-                break;
-            };
-            let last = matches!(answer, Ok(Poll::Shutdown));
-            match reply.send(answer) {
-                Ok(()) if last => return true,
-                Ok(()) => {}
-                Err(unsent) => self.held.push_front(unsent),
-            }
-        }
-        while let Some(envelope) = self.work.pop_front() {
-            let Some((_, reply)) = self.polls.iter().position(|(lease, _)| *lease).and_then(|at| self.polls.remove(at)) else {
-                self.work.push_front(envelope);
-                break;
-            };
-            if let Err(Ok(Poll::Work(unsent))) = reply.send(Ok(Poll::Work(envelope))) {
-                self.work.push_front(unsent);
-            }
-        }
-        false
-    }
-
-    // --- [CALLS]
-
-    fn called(&mut self, store: &mut Store, now: Timestamp, instant: Instant) -> Option<Call<Called>> {
-        if let Reader::Resting(until) | Reader::Idle(until) = self.reader
-            && until <= instant
-        {
-            self.reader = Reader::Ready;
-        }
-        if matches!(self.reader, Reader::Resting(_)) {
-            return None;
-        }
-        self.ending(store, now).or_else(|| self.renewal(store, now)).or_else(|| self.firing(store, now)).or_else(|| self.leasing(store, now))
-    }
-
-    fn ending(&mut self, store: &mut Store, now: Timestamp) -> Option<Call<Called>> {
-        let gone = self.ends.iter().take_while(|end| !self.leases.holds(&end.id, &end.delivery)).count();
-        self.ends.drain(..gone).filter_map(|end| end.reply).for_each(|reply| drop(reply.send(Ok(()))));
-        let end = self.ends.pop_front()?;
-        let call = store.end(&end, now);
-        Some(Box::pin(async move { Called::Ended { held: call.await, end } }))
-    }
-
-    fn renewal(&self, store: &Store, now: Timestamp) -> Option<Call<Called>> {
-        let owed = self.leases.renewing(now);
-        let call = (!owed.is_empty()).then(|| store.renew(owed.iter().map(|(id, delivery, _)| (id.clone(), delivery.clone())).collect()))?;
-        Some(Box::pin(async move { Called::Renewed { at: now, answers: call.await, owed } }))
-    }
-
-    fn firing(&self, store: &mut Store, now: Timestamp) -> Option<Call<Called>> {
-        let (cron, fired) = self.schedule.as_ref().filter(|_| !self.leases.stopping())?;
-        let due = slot(cron, now, Direction::Backward).filter(|newest| Some(*newest) != *fired)?;
-        let call = store.fire(due, now);
-        Some(Box::pin(async move { Called::Fired { due, sent: call.await } }))
-    }
-
-    fn leasing(&self, store: &mut Store, now: Timestamp) -> Option<Call<Called>> {
-        let readable = matches!(self.reader, Reader::Ready) && !self.leases.stopping() && store.ready(now).is_some_and(|wait| wait.is_zero());
-        let wanted = NonZero::new(self.polls.iter().filter(|(lease, _)| *lease).count()).filter(|_| readable)?;
-        let call = store.lease(wanted, now);
-        Some(Box::pin(async move { Called::Leased { at: now, leased: call.await } }))
-    }
-
-    fn applied(&mut self, called: Called, store: &Store, after: Instant) {
-        match called {
-            Called::Leased { at, leased: Ok(envelopes) } => {
-                let idle = store.idle().filter(|_| envelopes.is_empty()).and_then(|wait| after.checked_add(wait));
-                self.reader = idle.map_or(Reader::Ready, Reader::Idle);
-                for envelope in envelopes {
-                    self.leases.hand(envelope.id.clone(), envelope.delivery.clone(), envelope.attempt, at);
-                    self.kept(envelope);
-                }
-            }
-            Called::Renewed { at, owed, answers } => iter::zip(owed, answers).for_each(|((id, delivery, made), answer)| match answer {
-                Ok(true) => self.leases.renewed(&id, made, at),
-                Ok(false) => self.leases.take(&id, &delivery),
-                Err(failure) => self.failed(failure, after),
-            }),
-            Called::Ended { end, held: Ok(_) } => {
-                self.leases.take(&end.id, &end.delivery);
-                if let Some(reply) = end.reply {
-                    drop(reply.send(Ok(())));
-                }
-            }
-            Called::Ended { end, held: Err(failure) } => match (self.rested(failure, after), end.reply) {
-                (None, reply) => self.ends.push_front(End { reply, ..end }),
-                (Some(refusal), Some(reply)) => drop(reply.send(Err(refusal))),
-                (Some(_), None) => {}
-            },
-            Called::Fired { due, sent: Ok(_) } =>
-                if let Some((_, fired)) = &mut self.schedule {
-                    *fired = Some(due);
-                },
-            Called::Leased { at: _, leased: Err(failure) } | Called::Fired { due: _, sent: Err(failure) } => self.failed(failure, after),
-        }
-    }
-
-    fn failed(&mut self, failure: WorkerError, after: Instant) {
-        let refused = self.rested(failure, after);
-        self.held.extend(refused.map(Err));
-    }
-
-    #[cfg_attr(not(feature = "postgres"), expect(clippy::unnecessary_wraps, reason = "The PostgreSQL store alone fails a call transiently, so its build alone answers `None`"))]
-    fn rested(&mut self, failure: WorkerError, after: Instant) -> Option<WorkerError> {
-        self.reader = after.checked_add(REST).map_or(Reader::Ready, Reader::Resting);
-        #[cfg(feature = "postgres")]
-        if matches!(failure, WorkerError::Store(_)) {
-            return None;
-        }
-        Some(failure)
-    }
-
-    // --- [WAKE]
-
-    fn wake(&self, store: &Store, now: Timestamp, instant: Instant) -> Option<Instant> {
-        let after = |wait: Duration| instant.checked_add(wait);
-        let paused = match self.reader {
-            Reader::Ready => None,
-            Reader::Resting(until) | Reader::Idle(until) => Some(until),
-        };
-        let visible = store.ready(now).filter(|wait| !wait.is_zero()).and_then(after);
-        let coming = self.schedule.as_ref().and_then(|(cron, _)| slot(cron, now, Direction::Forward));
-        let fires = coming.and_then(|slot| after(slot.duration_since(now).unsigned_abs()));
-        [paused, visible, self.leases.due(now).and_then(after), fires].into_iter().flatten().min()
     }
 }
 
@@ -389,7 +146,7 @@ impl Spawned {
         let joined = self.joined.get_or_init(async || (&mut *self.task.lock().await).await.map_err(Arc::new)).await;
         match joined {
             Ok(()) => ended,
-            Err(source) => Err(WorkerError::Task { source: Arc::clone(source) }),
+            Err(source) => Err(WorkerError::Ended { source: Some(Arc::clone(source)) }),
         }
     }
 }
@@ -397,68 +154,80 @@ impl Spawned {
 #[derive(Debug)]
 pub struct Worker {
     asks: UnboundedSender<Ask>,
-    stops: watch::Sender<Option<Shutdown>>,
+    stops: watch::Sender<Option<Stop>>,
     task: Spawned,
 }
 
 impl Worker {
     // --- [OPEN]
 
+    #[cfg_attr(not(feature = "postgres"), expect(unused_variables, reason = "The PostgreSQL store alone binds a run's journal to the code version it started under"))]
     pub fn open(open: Open) -> Result<Opened, WorkerError> {
         let handle = runtime()?;
         let _entered = handle.enter();
-        let Open { source, timeout, retry } = open;
-        let (queue, schedule) = match source {
-            Source::Queue(queue) => (queue, None),
-            Source::Schedule { cron, into } => (into, Some((cron, None))),
+        let Open { source, timeout, retry, version } = open;
+        let (reading, schedule, store) = match source {
+            Source::Queue(queue) => (Reading::Queue, None, queue),
+            Source::Schedule { cron, into } => (Reading::Queue, Some(cron), into),
+            #[cfg(feature = "postgres")]
+            Source::Stream(Stream::Postgres { url, name, app, worker, from }) => {
+                let store = Store::Postgres(Postgres::stream(&url, name, format!("{app}/{worker}"), from, retry.attempts, version)?);
+                return Ok(Opened::Postgres(Self::spawned(&handle, store, Machine::new(Reading::Stream, retry, timeout, None, Instant::now(), Timestamp::now()))));
+            }
+            #[cfg(not(feature = "postgres"))]
+            Source::Stream(Stream::Postgres { url: _, name: _, app: _, worker: _, from: _ }) => return Err(WorkerError::Unbuilt),
         };
-        let tending = Tending { leases: Leases::new(timeout), retry, schedule, ..Tending::default() };
-        let spawned = |store: Store| {
-            let ((asks, asked), (stops, stopped)) = (mpsc::unbounded_channel(), watch::channel(None));
-            Self { asks, stops, task: Spawned::new(handle.spawn(tended(store, tending, asked, stopped))) }
-        };
-        match queue {
-            Queue::Memory => {
+        let machine = Machine::new(reading, retry, timeout, schedule, Instant::now(), Timestamp::now());
+        match store {
+            Queue::Memory { retention } => {
                 let (queued, received) = mpsc::unbounded_channel();
-                Ok(Opened::Memory(spawned(Store::Memory { memory: Memory::new(retry.attempts), queued: received }), MemoryQueue { queued }))
+                let memory = Store::Memory { memory: Memory::new(retry.attempts, retention), queued: received };
+                Ok(Opened::Memory(Self::spawned(&handle, memory, machine), MemoryQueue { queued }))
             }
             #[cfg(feature = "postgres")]
-            Queue::Postgres { url, name } => Ok(Opened::Postgres(spawned(Store::Postgres(Postgres::new(&url, name, retry.attempts)?)))),
+            Queue::Postgres { url, name } => Ok(Opened::Postgres(Self::spawned(&handle, Store::Postgres(Postgres::queue(&url, name, retry.attempts, version)?), machine))),
             #[cfg(not(feature = "postgres"))]
             Queue::Postgres { url: _, name: _ } => Err(WorkerError::Unbuilt),
         }
     }
 
+    fn spawned(handle: &Handle, store: Store, machine: Machine<Channels>) -> Self {
+        let ((asks, asked), (stops, stopped)) = (mpsc::unbounded_channel(), watch::channel(None));
+        Self { asks, stops, task: Spawned::new(handle.spawn(driven(store, machine, asked, stopped))) }
+    }
+
     // --- [ASKS]
 
-    pub async fn poll(&self, polling: Polling) -> Result<Poll, WorkerError> {
-        let Polling { lease } = polling;
+    pub async fn poll(&self, poll: Poll) -> Result<Answer, WorkerError> {
+        let Poll { slots } = poll;
         let (reply, answer) = oneshot::channel();
-        self.ask(Ask::Poll { lease, reply });
-        let mut reading = Reading { worker: self, answer };
-        match (&mut reading.answer).await {
+        drop(self.asks.send(Ask::Poll { slots, reply }));
+        let mut answering = Answering { worker: self, answer };
+        match (&mut answering.answer).await {
             Ok(answered) => answered,
-            Err(RecvError { .. }) => self.task.ended(Ok(Poll::Shutdown)).await,
+            Err(_ended) => self.task.ended(Ok(Answer::Shutdown)).await,
         }
     }
 
-    pub async fn complete(&self, completion: Completion) -> Result<(), WorkerError> {
+    pub async fn complete(&self, complete: Complete) -> Result<(), WorkerError> {
         let (reply, answer) = oneshot::channel();
-        self.ask(Ask::Complete { completion, reply });
+        drop(self.asks.send(Ask::Complete { complete, reply }));
         match answer.await {
             Ok(answered) => answered,
-            Err(RecvError { .. }) => self.task.ended(Ok(())).await,
+            Err(_ended) => self.task.ended(Err(WorkerError::Ended { source: None })).await,
         }
     }
 
-    pub fn shutdown(&self, asked: Shutdown) { self.stops.send_if_modified(|stop| stop.replace(stop.unwrap_or(asked)).is_none()); }
-
-    fn ask(&self, ask: Ask) {
-        match self.asks.send(ask) {
-            Ok(()) => {}
-            Err(SendError(unasked)) => drop(unasked),
+    pub async fn call(&self, call: Call) -> Result<messages::Reply, WorkerError> {
+        let (reply, answer) = oneshot::channel();
+        drop(self.asks.send(Ask::Call { call, reply }));
+        match answer.await {
+            Ok(answered) => answered,
+            Err(_ended) => self.task.ended(Err(WorkerError::Ended { source: None })).await,
         }
     }
+
+    pub fn shutdown(&self, stop: Stop) { self.stops.send_if_modified(|asked| asked.replace(asked.unwrap_or(stop)).is_none()); }
 }
 
 #[derive(Debug, Clone)]
@@ -467,17 +236,14 @@ pub struct MemoryQueue {
 }
 
 impl MemoryQueue {
-    pub async fn send(&self, message: Message) -> Result<String, WorkerError> { self.asked(|reply| Queued::Send { message, reply }).await }
+    pub async fn send(&self, send: messages::Send) -> Result<String, WorkerError> { self.asked(|reply| Queued::Send { send, reply }).await }
 
     pub async fn dead(&self) -> Result<Vec<Envelope>, WorkerError> { self.asked(|reply| Queued::Dead { reply }).await }
 
     async fn asked<T>(&self, asking: impl FnOnce(oneshot::Sender<T>) -> Queued) -> Result<T, WorkerError> {
         let (reply, answer) = oneshot::channel();
-        match self.queued.send(asking(reply)) {
-            Ok(()) => {}
-            Err(SendError(unasked)) => drop(unasked),
-        }
-        answer.await.map_err(|RecvError { .. }| WorkerError::Ended)
+        drop(self.queued.send(asking(reply)));
+        answer.await.map_err(|_ended| WorkerError::Ended { source: None })
     }
 }
 
@@ -488,15 +254,16 @@ pub enum Opened {
     Postgres(Worker),
 }
 
-struct Reading<'worker> {
+struct Answering<'worker> {
     worker: &'worker Worker,
-    answer: oneshot::Receiver<Result<Poll, WorkerError>>,
+    answer: oneshot::Receiver<Result<Answer, WorkerError>>,
 }
 
-impl Drop for Reading<'_> {
+impl Drop for Answering<'_> {
     fn drop(&mut self) {
+        self.answer.close();
         match self.answer.try_recv() {
-            Ok(answer) => self.worker.ask(Ask::Unread { answer }),
+            Ok(answer) => drop(self.worker.asks.send(Ask::Unread { answer })),
             Err(TryRecvError::Empty | TryRecvError::Closed) => {}
         }
     }
@@ -513,48 +280,83 @@ pub(crate) fn runtime() -> Result<Handle, WorkerError> {
     }
 }
 
-async fn tended(mut store: Store, mut tending: Tending, mut asks: UnboundedReceiver<Ask>, mut stops: watch::Receiver<Option<Shutdown>>) {
-    let (wall, from) = (Timestamp::now(), Instant::now());
-    let at = move |instant: Instant| wall + instant.saturating_duration_since(from);
+async fn driven(mut store: Store, mut machine: Machine<Channels>, mut asks: UnboundedReceiver<Ask>, mut stops: watch::Receiver<Option<Stop>>) {
+    let mut flight = None::<Flight>;
+    let mut journals = JoinSet::new();
+    let mut pending = VecDeque::from([Event::Tick { now: Instant::now(), wall: Timestamp::now() }]);
+    let mut wake = None;
     loop {
-        let instant = Instant::now();
-        let now = at(instant);
-        let asked = *stops.borrow_and_update();
-        if let Some(asked) = asked.filter(|_| !tending.leases.stopping()) {
-            tending.stopped(asked, now);
+        while let Some(event) = pending.pop_front() {
+            let now = Instant::now();
+            machine.tick(now, Timestamp::now());
+            for command in machine.step(event) {
+                match command {
+                    Command::Answer { reply, answer } => pending.extend(reply.send(answer).err().map(|answer| Event::Unread { answer })),
+                    Command::Completed { reply, result } => drop(reply.send(result)),
+                    Command::Replied { reply, result } => drop(reply.send(result)),
+                    Command::Journal { call, reply } => journaled(&mut store, &mut journals, call, reply, now),
+                    Command::Wait { until } => wake = until,
+                    Command::End => return,
+                    call => flight = store.run(call, now).ok().or(flight),
+                }
+            }
         }
-        tending.decided(&mut store, now);
-        if tending.handed() {
-            return;
-        }
-        tending.call = tending.call.take().or_else(|| tending.called(&mut store, now, instant));
-        let (wake, stopping) = (tending.wake(&store, now, instant), tending.leases.stopping());
-        let waited = async move {
+        let calling = async {
+            match &mut flight {
+                Some(answering) => answering.await,
+                None => future::pending().await,
+            }
+        };
+        let sleeping = async {
             match wake {
                 Some(until) => time::sleep_until(until).await,
                 None => future::pending().await,
             }
         };
-        let call = &mut tending.call;
-        let calling = async move {
-            match call {
-                Some(pending) => pending.await,
-                None => future::pending().await,
-            }
-        };
         tokio::select! {
             biased;
-            called = calling => {
-                tending.call = None;
-                tending.applied(called, &store, Instant::now());
+            Ok(()) = stops.changed() => {
+                let asked = *stops.borrow_and_update();
+                pending.extend(asked.map(|stop| Event::ShutdownAsked { stop }));
+            }
+            result = calling => {
+                flight = None;
+                pending.push_back(Event::Answered { result });
             }
             ask = asks.recv() => match ask {
-                Some(ask) => tending.asked(ask),
+                Some(Ask::Poll { slots, reply }) => pending.push_back(Event::Asked { slots, reply }),
+                Some(Ask::Unread { answer }) => pending.push_back(Event::Unread { answer }),
+                Some(Ask::Complete { complete, reply }) => pending.push_back(Event::Completed { complete, reply }),
+                Some(Ask::Call { call, reply }) => pending.push_back(Event::Called { call, reply }),
                 None => return,
             },
-            Ok(()) = stops.changed(), if !stopping => {}
-            () = store.received(at) => {}
-            () = waited => {}
+            Some(joined) = journals.join_next() => pending.extend(joined.ok().flatten()),
+            received = store.received() => pending.extend(received),
+            () = sleeping => pending.push_back(Event::Tick { now: Instant::now(), wall: Timestamp::now() }),
+        }
+    }
+}
+
+fn journaled(store: &mut Store, journals: &mut JoinSet<Option<Event<Channels>>>, call: Call, reply: Reply<messages::Reply>, now: Instant) {
+    let named = match &call {
+        Call::Step { id, delivery, name: _, result: _ } | Call::Sleep { id, delivery, duration: _ } | Call::Wait { id, delivery, name: _, timeout: _ } => Some((id.clone(), delivery.clone())),
+        Call::Emit { queue: _, name: _, payload: _ } | Call::Key { id: _, name: _ } => None,
+    };
+    match store {
+        Store::Memory { memory, queued: _ } => {
+            let (result, suspended) = memory.journal(call, now);
+            drop(reply.send(result));
+            journals.spawn(future::ready(named.map(|(id, delivery)| Event::Journaled { id, delivery, suspended })));
+        }
+        #[cfg(feature = "postgres")]
+        Store::Postgres(postgres) => {
+            let journaling = postgres.journal(call);
+            journals.spawn(async move {
+                let result = journaling.await;
+                let suspended = matches!(result, Ok(messages::Reply::Sleep(false) | messages::Reply::Wait(None)));
+                drop(reply.send(result));
+                named.map(|(id, delivery)| Event::Journaled { id, delivery, suspended })
+            });
         }
     }
 }

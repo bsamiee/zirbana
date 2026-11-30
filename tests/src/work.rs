@@ -71,10 +71,11 @@ fn a_fresh_database_naming_queues_takes_its_mover_its_schema_its_rows_and_its_gr
     },
     vec![Step::Queue { database: "api_db".to_owned(), row: transcoded(24, ["media_transcoded"]) }]
 )]
+#[case::schema_behind_the_workers_version(|work: &mut Work| work.current = false, vec![Step::Install { database: "api_db".to_owned(), mover: "api_db_mover".to_owned() }])]
 #[case::use_revoked(|work: &mut Work| work.used = false, vec![Step::Use { database: "api_db".to_owned(), role: "api_db".to_owned() }])]
 #[case::sender_revoked(|work: &mut Work| work.senders.clear(), vec![Step::Send { database: "api_db".to_owned(), role: "media_transcoded".to_owned() }])]
 fn a_piece_of_the_work_schema_left_out_takes_its_step_alone(#[case] edit: fn(&mut Work), #[case] want: Vec<Step>) -> Result<(), Refusal> {
-    let mut work = Work { rows: rows().into(), used: true, senders: BTreeSet::from(["media_transcoded".to_owned()]) };
+    let mut work = Work { current: true, rows: rows().into(), used: true, senders: BTreeSet::from(["media_transcoded".to_owned()]) };
     edit(&mut work);
     let context = format!("over {work:?}");
     let roles = BTreeMap::from([("api_db".to_owned(), Login::Passed), ("api_db_mover".to_owned(), Login::Passed)]);

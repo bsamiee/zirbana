@@ -3032,10 +3032,12 @@ version = "1.49.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b67d3d2e287e4b86c10b3f3b641033d1f89b74bdb39d05f34952e2b9a6fe21cd"
 dependencies = [
+ "globset",
  "once_cell",
  "serde",
  "similar",
  "tempfile",
+ "walkdir",
 ]
 
 [[package]]
@@ -5043,6 +5045,7 @@ dependencies = [
  "sqlx-postgres",
  "sqlx-sqlite",
  "syn 2.0.119",
+ "thiserror 2.0.21",
  "tokio",
  "url",
 ]
@@ -5794,6 +5797,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
+name = "uuid"
+version = "1.29.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
+
+[[package]]
 name = "validated"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6520,6 +6529,7 @@ dependencies = [
  "zirbana-planner",
  "zirbana-store",
  "zirbana-types",
+ "zirbana-worker",
 ]
 
 [[package]]
@@ -6740,10 +6750,13 @@ dependencies = [
  "croner",
  "derive_more",
  "futures",
+ "insta",
  "jiff 1.0.3",
  "jiff-sqlx",
+ "md-5",
  "proptest",
  "rstest",
+ "schemars",
  "serde",
  "serde_json",
  "serde_path_to_error",
@@ -6751,6 +6764,7 @@ dependencies = [
  "sqlx",
  "thiserror 2.0.21",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

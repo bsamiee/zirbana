@@ -1,280 +1,529 @@
-use core::iter;
 use core::num::NonZero;
 use core::str::FromStr;
 use core::time::Duration;
-use std::collections::BTreeMap;
+use core::{iter, mem};
+use std::collections::{BTreeMap, VecDeque};
 
-use croner::Direction;
-use jiff::civil::DateTime;
+use croner::parser::{CronParser, Seconds, Year};
+use jiff::Timestamp;
 use jiff::tz::TimeZone;
-use jiff::{SignedDuration, Timestamp};
+use md5::{Digest as _, Md5};
+use tokio::time::Instant;
 
 use crate::error::WorkerError;
-use crate::messages::{Outcome, Retry, Shutdown, Time};
+use crate::messages::{Answer, Call, Cancel, Complete, Envelope, Lease, Outcome, Reason, Reply, Retry, Stop, Time};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
 #[display(rename_all = "lowercase")]
-pub enum Cause {
+pub(crate) enum Cause {
     Failed,
     Attempts,
     Diverged,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Ending {
-    Wait,
-    Cancel,
-    End,
+#[cfg_attr(feature = "postgres", derive(sqlx::Type), sqlx(type_name = "text", rename_all = "lowercase"))]
+pub(crate) enum Status {
+    Applied,
+    #[cfg_attr(not(feature = "postgres"), expect(dead_code, reason = "A handler's own transaction holds a job's row in the PostgreSQL store alone"))]
+    Busy,
+    Lost,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reading {
+    Queue,
+    #[cfg_attr(not(feature = "postgres"), expect(dead_code, reason = "The PostgreSQL store alone holds a stream"))]
+    Stream,
+}
+
+pub(crate) trait Replies {
+    type Poll;
+    type Complete;
+    type Call;
+
+    fn open(poll: &Self::Poll) -> bool;
 }
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
 pub(crate) const LEASE: Duration = Duration::from_secs(30);
-const HALF: u64 = LEASE.as_secs() / 2;
+pub(crate) const REST: Duration = Duration::from_secs(1);
+const HALF: Duration = Duration::from_secs(LEASE.as_secs() / 2);
 
 // --- [MODELS] --------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Next {
-    Removed,
-    Delayed(Duration),
-    Dead(Cause),
+#[derive(Debug, Clone, serde_with::DeserializeFromStr)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema), schemars(with = "String"))]
+pub struct Cron {
+    expression: String,
+    schedule: Box<croner::Cron>,
 }
-
-#[derive(Debug, Clone)]
-pub struct Cron(Box<croner::Cron>);
 
 impl FromStr for Cron {
     type Err = WorkerError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let (count, holed) = s.split_whitespace().fold((0, false), |(count, holed), field| (count + 1, holed || field.split(',').any(str::is_empty)));
-        (count == 5).ok_or_else(|| WorkerError::Fields { expression: s.to_owned(), count })?;
+        let holed = s.split_whitespace().any(|field| field.split(',').any(str::is_empty));
         (!holed).ok_or_else(|| WorkerError::Element { expression: s.to_owned() })?;
         let refused = |source| WorkerError::Cron { expression: s.to_owned(), source };
-        let schedule = s.parse::<croner::Cron>().map_err(refused)?;
-        schedule.find_next_occurrence(&const { DateTime::constant(2000, 1, 1, 0, 0, 0, 0) }, true).map(|_| Self(Box::new(schedule))).map_err(refused)
+        let schedule = CronParser::builder().seconds(Seconds::Disallowed).year(Year::Disallowed).build().parse(s).map_err(refused)?;
+        schedule.find_next_occurrence(&Timestamp::UNIX_EPOCH.to_zoned_datetime(TimeZone::UTC), true).map_err(refused)?;
+        Ok(Self { expression: s.to_owned(), schedule: Box::new(schedule) })
     }
 }
 
+impl Cron {
+    #[must_use]
+    pub fn newest(&self, at: Timestamp) -> Option<Timestamp> { self.schedule.find_previous_occurrence(&at.to_zoned_datetime(TimeZone::UTC), true).ok().map(|slot| slot.timestamp()) }
+
+    #[must_use]
+    pub fn following(&self, at: Timestamp) -> Option<Timestamp> { self.schedule.find_next_occurrence(&at.to_zoned_datetime(TimeZone::UTC), false).ok().map(|slot| slot.timestamp()) }
+
+    pub(crate) fn expression(&self) -> &str { &self.expression }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Next {
+    Done,
+    Retry(Duration),
+    Dead(Cause),
+}
+
+impl Next {
+    pub(crate) fn of(retry: &Retry, attempt: NonZero<u32>, outcome: Outcome) -> Self {
+        let cap = retry.cap.get();
+        let backoff = || 2_u64.checked_pow(attempt.get() - 1).map_or(cap, |seconds| Duration::from_secs(seconds).min(cap));
+        match outcome {
+            Outcome::Completed => Self::Done,
+            Outcome::Failed => Self::Dead(Cause::Failed),
+            Outcome::Diverged => Self::Dead(Cause::Diverged),
+            Outcome::Retry { delay: _ } if attempt.get() >= retry.attempts.get() => Self::Dead(Cause::Attempts),
+            Outcome::Retry { delay } => Self::Retry(delay.map_or_else(backoff, Time::get)),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct End {
+    pub(crate) lease: Lease,
+    pub(crate) next: Next,
+}
+
 #[derive(Debug)]
-pub(crate) enum Step {
-    Release(Vec<(String, String, NonZero<u32>)>),
+pub(crate) enum Answered {
+    Leased { envelopes: Vec<Envelope>, again: Option<Instant> },
+    Renewed { at: Instant, statuses: Vec<(Lease, Status)> },
+    Settled(Vec<(End, Status)>),
+    Fired { slot: Timestamp },
+}
+
+#[derive(Debug)]
+pub(crate) enum Event<R: Replies> {
+    Tick { now: Instant, wall: Timestamp },
+    Asked { slots: u16, reply: R::Poll },
+    Unread { answer: Result<Answer, WorkerError> },
+    Completed { complete: Complete, reply: R::Complete },
+    Called { call: Call, reply: R::Call },
+    Journaled { id: String, delivery: String, suspended: bool },
+    Sent,
+    Answered { result: Result<Answered, WorkerError> },
+    ShutdownAsked { stop: Stop },
+}
+
+#[derive(Debug)]
+pub(crate) enum Command<R: Replies> {
+    Lease { count: NonZero<usize> },
+    Renew { at: Instant, leases: Vec<Lease> },
+    Settle { ends: Vec<End> },
+    Fire { schedule: String, slot: Timestamp },
+    Journal { call: Call, reply: R::Call },
+    Answer { reply: R::Poll, answer: Result<Answer, WorkerError> },
+    Completed { reply: R::Complete, result: Result<(), WorkerError> },
+    Replied { reply: R::Call, result: Result<Reply, WorkerError> },
+    Wait { until: Option<Instant> },
     End,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 enum Handler {
-    Running { renewals: u64 },
-    Answered { renewals: u64 },
+    Buffered(Envelope),
+    Running,
     Cancelled,
-}
-
-impl Handler {
-    const fn answered(self) -> Self {
-        match self {
-            Self::Running { renewals } | Self::Answered { renewals } => Self::Answered { renewals },
-            Self::Cancelled => Self::Cancelled,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-enum Stopping {
-    Grace { began: Timestamp, grace: Duration },
-    Ended,
+    Settling,
 }
 
 #[derive(Debug)]
-pub(crate) struct Lease {
-    pub(crate) delivery: String,
-    pub(crate) attempt: NonZero<u32>,
-    since: Timestamp,
-    ends: Duration,
+struct Held {
+    lease: Lease,
+    since: Instant,
+    ends: Instant,
+    busy: Option<Instant>,
     handler: Handler,
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct Leases {
-    timeout: Option<Duration>,
-    held: BTreeMap<String, Lease>,
-    stopping: Option<Stopping>,
+#[derive(Debug)]
+enum Flight {
+    Lease { at: Instant },
+    Renew,
+    Settle(Vec<End>),
+    Fire,
 }
 
-impl Leases {
-    // --- [HOLDING]
+#[derive(Debug, Clone, Copy)]
+enum Idle {
+    Ready,
+    Until(Instant),
+    Asleep,
+}
 
-    pub(crate) fn new(timeout: Option<Time>) -> Self { Self { timeout: timeout.map(Time::get), held: BTreeMap::new(), stopping: None } }
+#[derive(Debug)]
+pub(crate) struct Machine<R: Replies> {
+    reading: Reading,
+    retry: Retry,
+    timeout: Option<Duration>,
+    schedule: Option<(Cron, Option<Timestamp>)>,
+    now: Instant,
+    wall: Timestamp,
+    held: BTreeMap<String, Held>,
+    buffered: VecDeque<String>,
+    polls: VecDeque<(u16, R::Poll)>,
+    answers: VecDeque<Result<Answer, WorkerError>>,
+    owed: VecDeque<End>,
+    replies: BTreeMap<String, R::Complete>,
+    flight: Option<Flight>,
+    rest: Option<Instant>,
+    idle: Idle,
+    stopping: Option<Instant>,
+    ended: bool,
+}
 
-    pub(crate) fn hand(&mut self, id: String, delivery: String, attempt: NonZero<u32>, now: Timestamp) {
-        self.held.insert(id, Lease { delivery, attempt, since: now, ends: LEASE, handler: Handler::Running { renewals: 0 } });
-    }
+impl<R: Replies> Machine<R> {
+    // --- [OPEN]
 
-    pub(crate) fn answered(&mut self, id: &str, delivery: &str) -> Option<NonZero<u32>> {
-        let lease = self.held.get_mut(id).filter(|held| held.delivery == delivery)?;
-        lease.handler = lease.handler.answered();
-        Some(lease.attempt)
-    }
-
-    pub(crate) fn holds(&self, id: &str, delivery: &str) -> bool { self.held.get(id).is_some_and(|lease| lease.delivery == delivery) }
-
-    pub(crate) fn take(&mut self, id: &str, delivery: &str) {
-        if self.holds(id, delivery) {
-            self.held.remove(id);
+    pub(crate) fn new(reading: Reading, retry: Retry, timeout: Option<Time>, schedule: Option<Cron>, now: Instant, wall: Timestamp) -> Self {
+        Self {
+            reading,
+            retry,
+            timeout: timeout.map(Time::get),
+            schedule: schedule.map(|cron| (cron, None)),
+            now,
+            wall,
+            held: BTreeMap::new(),
+            buffered: VecDeque::new(),
+            polls: VecDeque::new(),
+            answers: VecDeque::new(),
+            owed: VecDeque::new(),
+            replies: BTreeMap::new(),
+            flight: None,
+            rest: None,
+            idle: Idle::Ready,
+            stopping: None,
+            ended: false,
         }
     }
 
-    // --- [RENEWING]
+    pub(crate) const fn tick(&mut self, now: Instant, wall: Timestamp) { (self.now, self.wall) = (now, wall); }
 
-    pub(crate) fn timed_out(&mut self, now: Timestamp) -> Vec<String> {
-        let Some(timeout) = self.timeout else { return Vec::new() };
-        let running = self.held.iter_mut().filter(|(_, lease)| matches!(lease.handler, Handler::Running { renewals: _ }));
-        let timed = running.filter(|(_, lease)| left(now, lease.since, timeout).is_none());
-        timed
-            .map(|(id, lease)| {
-                lease.handler = Handler::Cancelled;
-                id.clone()
-            })
-            .collect()
+    pub(crate) fn step(&mut self, event: Event<R>) -> Vec<Command<R>> {
+        let mut commands = Vec::new();
+        self.apply(event, &mut commands);
+        self.expire(&mut commands);
+        self.stop();
+        self.hand(&mut commands);
+        commands.extend(self.call());
+        commands.push(if self.ended { Command::End } else { Command::Wait { until: self.wake() } });
+        commands
     }
 
-    pub(crate) fn renewing(&self, now: Timestamp) -> Vec<(String, String, u64)> {
-        let (last, closed) = (most(self.timeout), self.closed(now));
-        let owed = self.held.iter().filter_map(|(id, lease)| {
-            let due = (passed(now, lease.since).as_secs() / HALF).min(last);
-            let made = match lease.handler {
-                Handler::Running { renewals } => Some(renewals),
-                Handler::Answered { renewals } if !closed => Some(renewals),
-                Handler::Answered { renewals: _ } | Handler::Cancelled => None,
-            };
-            made.filter(|count| *count < due).map(|_| (id.clone(), lease.delivery.clone(), due))
+    // --- [EVENTS]
+
+    fn apply(&mut self, event: Event<R>, commands: &mut Vec<Command<R>>) {
+        match event {
+            Event::Tick { now, wall } => (self.now, self.wall) = (now, wall),
+            Event::Asked { slots, reply } => self.polls.push_back((slots, reply)),
+            Event::Unread { answer: Ok(Answer::Work(envelope)) } => self.rebuffer(envelope),
+            Event::Unread { answer } => self.answers.push_front(answer),
+            Event::Completed { complete, reply } => commands.extend(self.completed(complete, reply)),
+            Event::Called { call, reply } => commands.push(self.called(call, reply)),
+            Event::Journaled { id, delivery, suspended } => {
+                self.idle = Idle::Ready;
+                if suspended && self.held.get(&id).is_some_and(|held| held.lease.delivery == delivery) {
+                    self.held.remove(&id);
+                }
+            }
+            Event::Sent => self.idle = Idle::Ready,
+            Event::Answered { result } => self.answered(result, commands),
+            Event::ShutdownAsked { stop } => {
+                let until = self.now + stop.grace.get();
+                self.stopping.get_or_insert(until);
+                for id in mem::take(&mut self.buffered) {
+                    self.release(&id);
+                }
+            }
+        }
+    }
+
+    fn rebuffer(&mut self, envelope: Envelope) {
+        let Some(held) = self.held.get_mut(&envelope.lease.id).filter(|held| held.lease == envelope.lease && matches!(held.handler, Handler::Running)) else { return };
+        held.handler = Handler::Buffered(envelope);
+        let id = held.lease.id.clone();
+        match self.stopping {
+            Some(_) => self.release(&id),
+            None => self.buffered.push_front(id),
+        }
+    }
+
+    fn completed(&mut self, complete: Complete, reply: R::Complete) -> Option<Command<R>> {
+        let Complete { id, delivery, outcome } = complete;
+        let Some(held) = self.held.get_mut(&id).filter(|held| held.lease.delivery == delivery && matches!(held.handler, Handler::Running | Handler::Cancelled)) else {
+            return Some(Command::Completed { reply, result: Err(WorkerError::Unheld { id, delivery }) });
+        };
+        held.handler = Handler::Settling;
+        self.owed.push_back(End { lease: held.lease.clone(), next: Next::of(&self.retry, held.lease.attempt, outcome) });
+        self.replies.insert(id, reply);
+        None
+    }
+
+    fn called(&self, call: Call, reply: R::Call) -> Command<R> {
+        let named = match &call {
+            Call::Step { id, delivery, name: _, result: _ } | Call::Sleep { id, delivery, duration: _ } | Call::Wait { id, delivery, name: _, timeout: _ } => Some((id.clone(), delivery.clone())),
+            Call::Emit { queue: _, name: _, payload: _ } | Call::Key { id: _, name: _ } => None,
+        };
+        let unheld = named.filter(|(id, delivery)| !self.held.get(id).is_some_and(|held| held.lease.delivery == *delivery && matches!(held.handler, Handler::Running | Handler::Cancelled)));
+        match (call, unheld) {
+            (_, Some((id, delivery))) => Command::Replied { reply, result: Err(WorkerError::Unheld { id, delivery }) },
+            (Call::Key { id, name }, None) => Command::Replied { reply, result: Ok(Reply::Key(key(&id, &name))) },
+            (call, None) => Command::Journal { call, reply },
+        }
+    }
+
+    fn answered(&mut self, result: Result<Answered, WorkerError>, commands: &mut Vec<Command<R>>) {
+        let flight = self.flight.take();
+        let asked = match flight {
+            Some(Flight::Lease { at }) => at,
+            Some(Flight::Renew | Flight::Settle(_) | Flight::Fire) | None => self.now,
+        };
+        match result {
+            Ok(Answered::Leased { envelopes, again }) => {
+                self.idle = match (envelopes.is_empty(), again) {
+                    (false, _) => Idle::Ready,
+                    (true, Some(until)) => Idle::Until(until),
+                    (true, None) => Idle::Asleep,
+                };
+                for envelope in envelopes {
+                    self.leased(envelope, asked);
+                }
+            }
+            Ok(Answered::Renewed { at, statuses }) => statuses.into_iter().for_each(|(lease, status)| self.renewed(&lease, status, at, commands)),
+            Ok(Answered::Settled(statuses)) => {
+                self.idle = Idle::Ready;
+                for (end, status) in statuses {
+                    self.settled(end, status, commands);
+                }
+            }
+            Ok(Answered::Fired { slot }) => {
+                self.idle = Idle::Ready;
+                self.schedule.iter_mut().for_each(|(_, fired)| *fired = Some(slot));
+            }
+            Err(failure) => self.failed(flight, failure, commands),
+        }
+    }
+
+    fn leased(&mut self, envelope: Envelope, at: Instant) {
+        let lease = envelope.lease.clone();
+        let id = lease.id.clone();
+        self.held.insert(id.clone(), Held { lease, since: at, ends: at + LEASE, busy: None, handler: Handler::Buffered(envelope) });
+        match self.stopping {
+            Some(_) => self.release(&id),
+            None => self.buffered.push_back(id),
+        }
+    }
+
+    fn renewed(&mut self, lease: &Lease, status: Status, at: Instant, commands: &mut Vec<Command<R>>) {
+        let now = self.now;
+        let Some(held) = self.held.get_mut(&lease.id).filter(|held| held.lease == *lease) else { return };
+        match status {
+            Status::Applied => (held.ends, held.busy) = (held.ends.max(at + LEASE), None),
+            Status::Busy => held.busy = Some(now + REST),
+            Status::Lost => self.lose(&lease.id, commands),
+        }
+    }
+
+    fn settled(&mut self, end: End, status: Status, commands: &mut Vec<Command<R>>) {
+        let unheld = || WorkerError::Unheld { id: end.lease.id.clone(), delivery: end.lease.delivery.clone() };
+        let result = match status {
+            Status::Applied => Ok(()),
+            Status::Lost => Err(unheld()),
+            Status::Busy => return self.owed.push_front(end),
+        };
+        self.held.remove(&end.lease.id);
+        commands.extend(self.replies.remove(&end.lease.id).map(|reply| Command::Completed { reply, result }));
+    }
+
+    fn failed(&mut self, flight: Option<Flight>, failure: WorkerError, commands: &mut Vec<Command<R>>) {
+        self.rest = Some(self.now + REST);
+        match (flight, failure.transient()) {
+            (Some(Flight::Settle(ends)), true) => ends.into_iter().rev().for_each(|end| self.owed.push_front(end)),
+            (Some(Flight::Settle(ends)), false) => ends.into_iter().for_each(|end| {
+                self.held.remove(&end.lease.id);
+                commands.extend(self.replies.remove(&end.lease.id).map(|reply| Command::Completed { reply, result: Err(failure.clone()) }));
+            }),
+            (Some(Flight::Lease { at: _ } | Flight::Renew | Flight::Fire), false) => self.answers.push_back(Err(failure)),
+            (Some(Flight::Lease { at: _ } | Flight::Renew | Flight::Fire) | None, true) | (None, false) => {}
+        }
+    }
+
+    // --- [DECISIONS]
+
+    fn expire(&mut self, commands: &mut Vec<Command<R>>) {
+        let (now, timeout) = (self.now, self.timeout);
+        let timed = self.held.values_mut().filter(|held| matches!(held.handler, Handler::Running) && timeout.is_some_and(|limit| held.since + limit <= now));
+        let cancels = timed.map(|held| {
+            held.handler = Handler::Cancelled;
+            Ok(Answer::Cancel(Cancel { lease: held.lease.clone(), reason: Reason::Timeout }))
         });
-        owed.collect()
-    }
-
-    pub(crate) fn renewed(&mut self, id: &str, made: u64, at: Timestamp) {
-        if let Some(lease) = self.held.get_mut(id) {
-            lease.ends = lease.ends.max(passed(at, lease.since).saturating_add(LEASE));
-            lease.handler = match lease.handler {
-                Handler::Running { renewals: _ } => Handler::Running { renewals: made },
-                Handler::Answered { renewals: _ } => Handler::Answered { renewals: made },
-                Handler::Cancelled => Handler::Cancelled,
-            };
+        self.answers.extend(cancels.collect::<Vec<_>>());
+        let settling = match &self.flight {
+            Some(Flight::Settle(ends)) => ends.iter().map(|end| end.lease.id.clone()).collect(),
+            Some(Flight::Lease { at: _ } | Flight::Renew | Flight::Fire) | None => Vec::new(),
+        };
+        let lapsed = self.held.iter().filter(|(id, held)| held.ends <= now && !settling.contains(*id)).map(|(id, _)| id.clone()).collect::<Vec<_>>();
+        for id in &lapsed {
+            self.lose(id, commands);
         }
     }
 
-    pub(crate) fn lapsed(&mut self, now: Timestamp) -> impl Iterator<Item = (String, Lease)> {
-        let timeout = self.timeout;
-        self.held.extract_if(.., move |_, lease| match lease.handler {
-            Handler::Cancelled => end(timeout, lease).is_some_and(|length| left(now, lease.since, length).is_none()),
-            Handler::Answered { renewals: _ } => left(now, lease.since, lease.ends).is_none(),
-            Handler::Running { renewals: _ } => false,
+    fn lose(&mut self, id: &str, commands: &mut Vec<Command<R>>) {
+        let Some(Held { lease, since: _, ends: _, busy: _, handler }) = self.held.remove(id) else { return };
+        match handler {
+            Handler::Running => self.answers.push_back(Ok(Answer::Cancel(Cancel { lease, reason: Reason::Lost }))),
+            Handler::Buffered(_) => self.buffered.retain(|buffered| buffered != id),
+            Handler::Settling => {
+                self.owed.retain(|end| end.lease.id != id);
+                let unheld = WorkerError::Unheld { id: lease.id, delivery: lease.delivery };
+                commands.extend(self.replies.remove(id).map(|reply| Command::Completed { reply, result: Err(unheld) }));
+            }
+            Handler::Cancelled => {}
+        }
+    }
+
+    fn release(&mut self, id: &str) {
+        let Some(held) = self.held.get_mut(id) else { return };
+        held.handler = Handler::Settling;
+        self.owed.push_back(End { lease: held.lease.clone(), next: Next::Retry(Duration::ZERO) });
+    }
+
+    fn stop(&mut self) {
+        let Some(until) = self.stopping else { return };
+        let ended = self.now >= until;
+        for held in self.held.values_mut().filter(|held| ended && matches!(held.handler, Handler::Running | Handler::Cancelled)) {
+            if matches!(held.handler, Handler::Running) {
+                self.answers.push_back(Ok(Answer::Cancel(Cancel { lease: held.lease.clone(), reason: Reason::Shutdown })));
+            }
+            held.handler = Handler::Settling;
+            self.owed.push_back(End { lease: held.lease.clone(), next: Next::Retry(Duration::ZERO) });
+        }
+        let quiet = self.flight.is_none() && self.owed.is_empty() && !self.held.values().any(|held| matches!(held.handler, Handler::Running | Handler::Settling));
+        if quiet && !self.answers.iter().any(|answer| matches!(answer, Ok(Answer::Shutdown))) {
+            self.answers.push_back(Ok(Answer::Shutdown));
+        }
+    }
+
+    fn hand(&mut self, commands: &mut Vec<Command<R>>) {
+        self.polls.retain(|(_, reply)| R::open(reply));
+        while let Some(answer) = self.answers.pop_front() {
+            let Some((_, reply)) = self.polls.pop_front() else {
+                self.answers.push_front(answer);
+                return;
+            };
+            self.ended = matches!(answer, Ok(Answer::Shutdown));
+            commands.push(Command::Answer { reply, answer });
+            if self.ended {
+                return;
+            }
+        }
+        while let Some(at) = self.polls.iter().position(|(slots, _)| *slots > 0) {
+            let Some(id) = self.buffered.pop_front() else { return };
+            let Some(Handler::Buffered(envelope)) = self.held.get_mut(&id).map(|held| mem::replace(&mut held.handler, Handler::Running)) else { continue };
+            let Some((_, reply)) = self.polls.remove(at) else { return };
+            commands.push(Command::Answer { reply, answer: Ok(Answer::Work(envelope)) });
+        }
+    }
+
+    fn call(&mut self) -> Option<Command<R>> {
+        let resting = self.rest.is_some_and(|until| until > self.now) || self.ended || self.flight.is_some();
+        (!resting).then(|| self.renewal().or_else(|| self.settlement()).or_else(|| self.firing()).or_else(|| self.leasing())).flatten()
+    }
+
+    fn renewal(&mut self) -> Option<Command<R>> {
+        let (now, timeout) = (self.now, self.timeout);
+        let due = self.held.values().filter(|held| {
+            let alive = match held.handler {
+                Handler::Running => timeout.is_none_or(|limit| now < held.since + limit),
+                Handler::Buffered(_) | Handler::Settling => true,
+                Handler::Cancelled => false,
+            };
+            alive && held.ends <= now + HALF && held.busy.is_none_or(|until| until <= now)
+        });
+        let leases = due.map(|held| held.lease.clone()).collect::<Vec<_>>();
+        (!leases.is_empty()).then(|| {
+            self.flight = Some(Flight::Renew);
+            Command::Renew { at: now, leases }
         })
     }
 
-    pub(crate) fn due(&self, now: Timestamp) -> Option<Duration> {
-        let (last, closed) = (most(self.timeout), self.closed(now));
-        let renewal = |renewals: u64| renewals.checked_add(1).filter(|coming| *coming <= last).map(|coming| Duration::from_secs(coming * HALF));
-        let leases = self.held.values().flat_map(|lease| {
-            let offsets = match lease.handler {
-                Handler::Running { renewals } => [self.timeout, renewal(renewals)],
-                Handler::Answered { renewals } => [Some(lease.ends), renewal(renewals).filter(|_| !closed)],
-                Handler::Cancelled => [end(self.timeout, lease), None],
-            };
-            offsets.map(move |offset| offset.and_then(move |length| left(now, lease.since, length)))
-        });
-        let grace = match self.stopping {
-            Some(Stopping::Grace { began, grace }) => left(now, began, grace),
-            Some(Stopping::Ended) | None => None,
+    fn settlement(&mut self) -> Option<Command<R>> {
+        (!self.owed.is_empty()).then(|| {
+            let ends = self.owed.drain(..).collect::<Vec<_>>();
+            self.flight = Some(Flight::Settle(ends.clone()));
+            Command::Settle { ends }
+        })
+    }
+
+    fn firing(&mut self) -> Option<Command<R>> {
+        let (cron, fired) = self.schedule.as_ref().filter(|_| self.stopping.is_none())?;
+        let slot = cron.newest(self.wall).filter(|newest| Some(*newest) != *fired)?;
+        self.flight = Some(Flight::Fire);
+        Some(Command::Fire { schedule: cron.expression().to_owned(), slot })
+    }
+
+    fn leasing(&mut self) -> Option<Command<R>> {
+        let ready = match self.idle {
+            Idle::Ready => true,
+            Idle::Until(until) => until <= self.now,
+            Idle::Asleep => false,
         };
-        iter::chain(leases.flatten(), grace).min()
+        let slots = self.polls.iter().map(|(slots, _)| usize::from(*slots)).max().unwrap_or(0);
+        let free = match self.reading {
+            Reading::Queue => slots.saturating_sub(self.buffered.len()),
+            Reading::Stream => usize::from(slots > 0 && self.held.is_empty()),
+        };
+        let count = NonZero::new(free).filter(|_| ready && self.stopping.is_none())?;
+        self.flight = Some(Flight::Lease { at: self.now });
+        Some(Command::Lease { count })
     }
 
-    fn closed(&self, now: Timestamp) -> bool {
-        match self.stopping {
-            Some(Stopping::Grace { began, grace }) => left(now, began, grace).is_none(),
-            Some(Stopping::Ended) => true,
-            None => false,
-        }
-    }
+    // --- [WAKE]
 
-    // --- [STOPPING]
-
-    pub(crate) const fn stopping(&self) -> bool { self.stopping.is_some() }
-
-    pub(crate) fn shutdown(&mut self, asked: Shutdown, now: Timestamp) { self.stopping.get_or_insert_with(|| Stopping::Grace { began: now, grace: asked.grace.get() }); }
-
-    pub(crate) fn stop(&mut self, now: Timestamp) -> Option<Step> {
-        let Some(Stopping::Grace { began, grace }) = self.stopping else { return None };
-        let runs = self.held.values().any(|lease| matches!(lease.handler, Handler::Running { renewals: _ }));
-        let owed = self.held.values().filter(|lease| matches!(lease.handler, Handler::Answered { renewals: _ })).count();
-        match shutdown(grace, passed(now, began), runs, owed) {
-            Ending::Wait => None,
-            Ending::Cancel => {
-                let running = self.held.iter_mut().filter(|(_, lease)| matches!(lease.handler, Handler::Running { renewals: _ }));
-                let released = running.map(|(id, lease)| {
-                    lease.handler = lease.handler.answered();
-                    (id.clone(), lease.delivery.clone(), lease.attempt)
-                });
-                Some(Step::Release(released.collect()))
-            }
-            Ending::End => {
-                self.stopping = Some(Stopping::Ended);
-                Some(Step::End)
-            }
-        }
+    fn wake(&self) -> Option<Instant> {
+        let now = self.now;
+        let idle = match self.idle {
+            Idle::Until(until) => Some(until),
+            Idle::Ready | Idle::Asleep => None,
+        };
+        let held = self.held.values().flat_map(|held| {
+            let timed = self.timeout.filter(|_| matches!(held.handler, Handler::Running)).map(|limit| held.since + limit);
+            [Some(held.ends), held.ends.checked_sub(HALF), held.busy, timed]
+        });
+        let coming = self.schedule.as_ref().and_then(|(cron, _)| cron.following(self.wall)).map(|slot| now + slot.duration_since(self.wall).unsigned_abs());
+        let instants = iter::chain([self.rest, idle, self.stopping, coming], held).flatten();
+        instants.filter(|instant| *instant > now).min()
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[must_use]
-pub fn next(retry: &Retry, attempt: NonZero<u32>, outcome: Outcome) -> Next {
-    let cap = retry.cap.get();
-    let backoff = || 2_u64.checked_pow(attempt.get() - 1).map_or(cap, |seconds| Duration::from_secs(seconds).min(cap));
-    match outcome {
-        Outcome::Completed => Next::Removed,
-        Outcome::Failed => Next::Dead(Cause::Failed),
-        Outcome::Diverged => Next::Dead(Cause::Diverged),
-        Outcome::Retry { delay: _ } if attempt.get() >= retry.attempts.get() => Next::Dead(Cause::Attempts),
-        Outcome::Retry { delay } => Next::Delayed(delay.map_or_else(backoff, Time::get)),
-    }
-}
-
-pub fn renewals(timeout: Option<Duration>) -> impl DoubleEndedIterator<Item = Duration> { (1..=most(timeout)).map(|renewal| Duration::from_secs(renewal * HALF)) }
-
-#[must_use]
-pub const fn shutdown(grace: Duration, elapsed: Duration, running: bool, owed: usize) -> Ending {
-    match (running, elapsed.as_nanos() >= grace.as_nanos(), owed) {
-        (true, false, _) | (false, _, 1..) => Ending::Wait,
-        (true, true, _) => Ending::Cancel,
-        (false, _, 0) => Ending::End,
-    }
-}
-
-#[must_use]
-pub fn slot(cron: &Cron, at: Timestamp, direction: Direction) -> Option<Timestamp> {
-    let shift = const { SignedDuration::from_hours(146_097 * 24) } * i32::from((at.to_zoned_datetime(TimeZone::UTC).year() - 2000).div_euclid(400));
-    let moved = (at - shift).to_zoned_datetime(TimeZone::UTC);
-    #[expect(clippy::expect_used, reason = "Each 400 years of the UTC calendar repeat the slots of a five-field expression, and its parse found one")]
-    let found = match direction {
-        Direction::Backward => cron.0.find_previous_occurrence(&moved, true),
-        Direction::Forward => cron.0.find_next_occurrence(&moved, false),
-    }
-    .expect("a slot within 400 years");
-    let slot = found.timestamp().as_duration() + shift;
-    (Timestamp::MIN.as_duration()..=Timestamp::MAX.as_duration()).contains(&slot).then(|| Timestamp::UNIX_EPOCH + slot)
-}
-
-fn left(now: Timestamp, from: Timestamp, offset: Duration) -> Option<Duration> { offset.checked_sub(passed(now, from)).filter(|rest| !rest.is_zero()) }
-
-fn passed(now: Timestamp, from: Timestamp) -> Duration { now.duration_since(from).max(SignedDuration::ZERO).unsigned_abs() }
-
-fn most(timeout: Option<Duration>) -> u64 { timeout.map_or(Duration::MAX, |limit| limit.saturating_sub(Duration::from_nanos(1))).as_secs() / HALF }
-
-fn end(timeout: Option<Duration>, lease: &Lease) -> Option<Duration> {
-    let nominal = Duration::from_secs(most(timeout) * HALF).saturating_add(LEASE);
-    timeout.is_some().then_some(nominal.max(lease.ends))
-}
+pub(crate) fn key(id: &str, name: &str) -> String { uuid::Uuid::from_bytes(Md5::digest(format!("{id}/key:{name}")).into()).hyphenated().to_string() }

@@ -9,7 +9,6 @@ use std::path::Path;
 
 use bollard::models::{ContainerCreateBody, HostConfig, PortBinding};
 use bollard::query_parameters::{CreateContainerOptions, RemoveContainerOptions};
-use futures::{StreamExt as _, stream};
 use nonempty_collections::{IntoNonEmptyIterator as _, NonEmptyIterator as _};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::de::DeserializeOwned;
@@ -18,16 +17,18 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use tokio::process::Command;
 use tokio::time::error::Elapsed;
 use tokio::time::{self, Instant};
-use zirbana_catalog::{Member, Use, WORK_VERSION, form};
+use zirbana_catalog::{Member, Use, form};
 use zirbana_drivers::DriverError;
 use zirbana_drivers::docker::{Docker, changed, daemon, reached};
 use zirbana_planner::PlanError;
 use zirbana_planner::docker::{Change, image};
 use zirbana_types::{Category, Generated, Name, Refusal};
 use zirbana_worker::{
-    Completion, Cron, Direction, Disposition, Home, Message, Open, Opened, Outcome, Poll, Polling, Reason, Sender, Swept, Time, Timestamp, Worker, WorkerError, append, install, lift, reopen, retire,
-    slot, sweep, transfer, trim,
+    Answer, Code, Disposition, Envelope, Home, Lease, Open, Opened, Outcome, Poll, Reason, Send, Sender, Swept, Time, Worker, WorkerError, append, install, lift, reopen, retire, sweep, transfer,
+    trim, version,
 };
+
+use crate::cases::{ONE, Opening, Store, completed, work};
 
 #[derive(Debug, thiserror::Error)]
 enum Failed {
@@ -45,6 +46,8 @@ enum Failed {
     Decode(#[from] serde_path_to_error::Error<serde_json::Error>),
     #[error(transparent)]
     Worker(#[from] WorkerError),
+    #[error(transparent)]
+    Case(#[from] cases::Failed),
     #[error(transparent)]
     Time(#[from] jiff::Error),
     #[error(transparent)]
@@ -76,7 +79,7 @@ impl Served {
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE {database}"))).execute(&admin).await?;
         admin.close().await;
         let pool = self.pool("postgres", database).await?;
-        install(&pool, homes.iter().copied()).await?;
+        install(&mut *pool.acquire().await?, homes.iter().copied()).await?;
         for (queue, receiver) in senders {
             sqlx::query("INSERT INTO zirbana.queue (name, receiver) VALUES ($1, $2)").bind(queue).bind(receiver).execute(&pool).await?;
         }
@@ -168,7 +171,7 @@ fn code<T>(outcome: Result<T, sqlx::Error>) -> Result<Option<String>, sqlx::Erro
 async fn count(pool: &PgPool, statement: &'static str) -> Result<i64, sqlx::Error> { sqlx::query_scalar::<_, i64>(statement).fetch_one(pool).await }
 
 async fn leased(pool: &PgPool, queue: &str, lease: &str) -> Result<(String, String), sqlx::Error> {
-    let leasing = sqlx::query_as::<_, (String, String)>("SELECT id, delivery FROM zirbana.lease($1, 5, $2::interval, 'attempts', 1)").bind(queue).bind(lease);
+    let leasing = sqlx::query_as::<_, (String, String)>("SELECT id, delivery FROM zirbana.lease($1, 5, 1, $2::interval, NULL)").bind(queue).bind(lease);
     leasing.fetch_one(pool).await
 }
 
@@ -179,17 +182,236 @@ async fn crashed(source: &PgPool, home: &PgPool) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
+fn decoded<T>(text: &str) -> Result<T, serde_path_to_error::Error<serde_json::Error>>
+where T: DeserializeOwned {
+    serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(text))
+}
+
+fn opened(url: &str, queue: &str, fields: &str) -> Result<Open, serde_path_to_error::Error<serde_json::Error>> {
+    decoded(&format!(r#"{{"source":{{"queue":{{"store":"postgres","url":"{url}","name":"{queue}"}}}}{fields}}}"#))
+}
+
+fn worker(open: Open) -> Result<Worker, Failed> {
+    match Worker::open(open)? {
+        Opened::Postgres(opened) => Ok(opened),
+        Opened::Memory(_, _) => Err(io::Error::other("a memory worker from an opening that names PostgreSQL").into()),
+    }
+}
+
+fn cancelled(answer: Answer) -> Option<(String, Reason)> {
+    match answer {
+        Answer::Cancel(cancel) => Some((cancel.lease.id, cancel.reason)),
+        Answer::Work(_) | Answer::Shutdown => None,
+    }
+}
+
+async fn unanswered(worker: &Worker, poll: Poll, length: Duration) -> bool {
+    let answered = time::timeout(length, worker.poll(poll)).await;
+    matches!(answered, Err(Elapsed { .. }))
+}
+
 const WEEK: Time = Time::new(Duration::from_hours(168)).unwrap();
 const UPLOADS: Home<'static> = Home { name: "uploads", category: zirbana_worker::Category::Queue, retention: WEEK, senders: &[] };
 const TRANSCODED: Home<'static> = Home { name: "transcoded", ..UPLOADS };
 const ACTIVITY: Home<'static> = Home { name: "activity", category: zirbana_worker::Category::Stream, ..UPLOADS };
-const LEASING: Polling = Polling { lease: true };
-const WAITING: Polling = Polling { lease: false };
+const NONE: Poll = Poll { slots: 0 };
 
 async fn pair(server: &Served, case: u8) -> Result<(PgPool, PgPool), WorkerError> {
     let api = server.database(&format!("api{case}"), &[TRANSCODED], &[("uploads", "media")]).await?;
     Ok((api, server.database(&format!("media{case}"), &[UPLOADS], &[("transcoded", "api")]).await?))
 }
+
+async fn stored<T>(case: &str, run: impl AsyncFnOnce(&PgPool, &str) -> Result<T, Failed>) -> Result<T, Failed> {
+    on(case, async |server| {
+        let pool = server.database("store", &[UPLOADS], &[("transcoded", "api")]).await?;
+        run(&pool, &server.url("store", "sslmode=disable")).await
+    })
+    .await
+}
+
+// --- [SHARED_CASES]
+
+struct Postgres<'case> {
+    pool: &'case PgPool,
+    url: &'case str,
+}
+
+struct Queued<'case> {
+    pool: &'case PgPool,
+    sender: Sender,
+}
+
+impl Store for Queued<'_> {
+    async fn send(&self, send: Send) -> Result<String, WorkerError> { self.sender.send("uploads", send).await }
+
+    async fn dead(&self) -> Result<Vec<Envelope>, WorkerError> {
+        type Row = (String, i32, String, sqlx::types::Json<BTreeMap<String, String>>, sqlx::types::Json<Box<serde_json::value::RawValue>>);
+        let statement =
+            "SELECT id::text, attempt, to_char(enqueued_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), headers, message FROM zirbana.job WHERE state = 'dead' ORDER BY finished_at";
+        let rows = sqlx::query_as::<_, Row>(statement).fetch_all(self.pool).await?;
+        let enveloped = rows.into_iter().filter_map(|(id, attempt, enqueued, sqlx::types::Json(headers), sqlx::types::Json(payload))| {
+            let lease = Lease { id, delivery: String::new(), attempt: core::num::NonZero::new(attempt.cast_unsigned())? };
+            Some(Envelope { lease, enqueued: enqueued.parse().ok()?, headers, payload })
+        });
+        Ok(enveloped.collect())
+    }
+}
+
+impl<'case> Opening for Postgres<'case> {
+    type Store = Queued<'case>;
+
+    const QUEUE: &str = "uploads";
+
+    fn opened(&self, fields: &str) -> impl Future<Output = Result<(Worker, Queued<'case>), cases::Failed>> {
+        let opening = || {
+            let opened = Worker::open(opened(self.url, "uploads", fields)?)?;
+            let Opened::Postgres(worker) = opened else { return Err(cases::Failed::Setup { reason: "a memory worker from an opening that names PostgreSQL" }) };
+            Ok((worker, Queued { pool: self.pool, sender: Sender::new(self.url)? }))
+        };
+        core::future::ready(opening())
+    }
+}
+
+#[tokio::test]
+async fn ready_work_goes_out_in_the_order_it_grows_visible_then_in_the_order_it_was_sent() -> Result<(), Failed> {
+    stored("ordered", async |pool, url| Ok(cases::ready_work_goes_out_in_the_order_it_grows_visible_then_in_the_order_it_was_sent(&Postgres { pool, url }).await?)).await
+}
+
+#[rstest::rstest]
+#[case::completed(Outcome::Completed)]
+#[case::failed(Outcome::Failed)]
+#[tokio::test]
+async fn keyed_send_joins_the_work_its_key_holds_until_that_work_ends(#[case] outcome: Outcome) -> Result<(), Failed> {
+    stored(&format!("keyed-{outcome:?}").to_lowercase(), async |pool, url| Ok(cases::keyed_send_joins_the_work_its_key_holds_until_that_work_ends(&Postgres { pool, url }, outcome).await?)).await
+}
+
+#[tokio::test]
+async fn completion_naming_a_delivery_no_lease_holds_is_refused_and_changes_nothing() -> Result<(), Failed> {
+    stored("stranger", async |pool, url| Ok(cases::completion_naming_a_delivery_no_lease_holds_is_refused_and_changes_nothing(&Postgres { pool, url }).await?)).await
+}
+
+#[tokio::test]
+async fn retry_reads_the_work_again_and_its_last_attempt_kills_it_with_cause_attempts() -> Result<(), Failed> {
+    stored("retry", async |pool, url| Ok(cases::retry_reads_the_work_again_and_its_last_attempt_kills_it_with_cause_attempts(&Postgres { pool, url }).await?)).await
+}
+
+#[tokio::test]
+async fn step_returns_its_first_result_to_its_replay_and_a_step_renamed_on_replay_diverges() -> Result<(), Failed> {
+    stored("replay", async |pool, url| Ok(cases::step_returns_its_first_result_to_its_replay_and_a_step_renamed_on_replay_diverges(&Postgres { pool, url }).await?)).await
+}
+
+#[tokio::test]
+async fn wait_suspends_its_run_until_an_emission_of_its_name_wakes_it_with_the_event() -> Result<(), Failed> {
+    stored("wait", async |pool, url| Ok(cases::wait_suspends_its_run_until_an_emission_of_its_name_wakes_it_with_the_event(&Postgres { pool, url }).await?)).await
+}
+
+// --- [FENCES]
+
+#[tokio::test]
+async fn a_lapsed_lease_no_other_delivery_took_completes_nothing_in_its_callers_transaction() -> Result<(), Failed> {
+    let lapsed = on("lapsed", async |server| {
+        let media = server.database("media5", &[UPLOADS], &[]).await?;
+        sqlx::query("SELECT zirbana.send('uploads', '{}')").execute(&media).await?;
+        let (id, delivery) = leased(&media, "uploads", "1 s").await?;
+        time::sleep(Duration::from_millis(1500)).await;
+        Ok(code(sqlx::query("SELECT zirbana.complete($1::uuid, $2::uuid)").bind(&id).bind(&delivery).execute(&media).await)?)
+    })
+    .await?;
+    assert_eq!(lapsed, Some("ZW001".to_owned()), "a delivery whose lease lapsed completes nothing");
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_lapsed_delivery_among_fifty_settles_alone_as_lost_and_its_siblings_apply() -> Result<(), Failed> {
+    let statuses = stored("settle", async |pool, _| {
+        sqlx::query("SELECT count(zirbana.send('uploads', json_build_object('n', g))) FROM generate_series(1, 50) g").execute(pool).await?;
+        let leases = sqlx::query_as::<_, (String, String)>("SELECT id, delivery FROM zirbana.lease('uploads', 5, 50, '1 min', NULL)").fetch_all(pool).await?;
+        let lapsed = leases.first().map(|(id, _)| id.clone()).ok_or_else(|| io::Error::other("no lease"))?;
+        sqlx::query("UPDATE zirbana.job SET lease_until = clock_timestamp() - interval '1 s' WHERE id = $1::uuid").bind(&lapsed).execute(pool).await?;
+        let (ids, deliveries) = leases.into_iter().unzip::<_, _, Vec<_>, Vec<_>>();
+        let nexts = vec!["done"; ids.len()];
+        let settle = "SELECT zirbana.settle($1::uuid[], $2::uuid[], $3::text[], $4::interval[])::text";
+        let statuses = sqlx::query_scalar::<_, String>(settle).bind(&ids).bind(&deliveries).bind(nexts).bind(vec![None::<Duration>; ids.len()]).fetch_all(pool).await?;
+        Ok((statuses, count(pool, "SELECT count(*) FROM zirbana.job WHERE state = 'done'").await?))
+    })
+    .await?;
+    let want = iter::once("lost".to_owned()).chain(iter::repeat_n("applied".to_owned(), 49)).collect::<Vec<_>>();
+    assert_eq!(statuses, (want, 49), "the lapsed first answers `lost`, and its 49 siblings complete in the same statement");
+    Ok(())
+}
+
+#[tokio::test]
+async fn handler_holding_its_row_past_a_whole_lease_stalls_no_sibling_renewal() -> Result<(), Failed> {
+    const SIBLINGS: i64 = 50;
+    let (alive, own) = stored("held", async |pool, url| {
+        let queue = worker(opened(url, "uploads", "")?)?;
+        let sends = Sender::new(url)?;
+        for index in 0..=SIBLINGS {
+            sends.send("uploads", decoded(&format!(r#"{{"payload":{{"n":{index}}}}}"#))?).await?;
+        }
+        let mut held = Vec::new();
+        for _ in 0..=SIBLINGS {
+            held.push(work(&queue).await?);
+        }
+        let holder = held.first().ok_or_else(|| io::Error::other("no work"))?;
+        let mut stepping = pool.begin().await?;
+        sqlx::query("SELECT zirbana.step($1::uuid, $2::uuid, 'hold', NULL)").bind(&holder.lease.id).bind(&holder.lease.delivery).execute(&mut *stepping).await?;
+        let polled = time::timeout(Duration::from_secs(40), queue.poll(NONE)).await.ok().transpose()?.and_then(cancelled);
+        let alive =
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM zirbana.job WHERE lease_until > clock_timestamp() + interval '10 s' AND id <> $1::uuid").bind(&holder.lease.id).fetch_one(pool).await?;
+        stepping.rollback().await?;
+        Ok((alive, polled.map(|(id, reason)| (id == holder.lease.id, reason))))
+    })
+    .await?;
+    assert_eq!((alive, own), (SIBLINGS, Some((true, Reason::Lost))), "50 siblings renewed through a 40 s hold of one job's row, and its holder alone lost its lease");
+    Ok(())
+}
+
+#[tokio::test]
+async fn leases_are_sized_by_the_free_slots_a_poll_reports() -> Result<(), Failed> {
+    let leased = stored("slots", async |pool, url| {
+        let queue = worker(opened(url, "uploads", "")?)?;
+        let sends = Sender::new(url)?;
+        for index in 0..5 {
+            sends.send("uploads", decoded(&format!(r#"{{"payload":{{"n":{index}}}}}"#))?).await?;
+        }
+        queue.poll(Poll { slots: 3 }).await?;
+        Ok(count(pool, "SELECT count(*) FROM zirbana.job WHERE delivery IS NOT NULL").await?)
+    })
+    .await?;
+    assert_eq!(leased, 3, "a poll of 3 free slots leases 3 of 5 waiting jobs");
+    Ok(())
+}
+
+#[tokio::test]
+async fn schema_past_the_versions_a_worker_reads_is_refused_by_its_number() -> Result<(), Failed> {
+    let refused = stored("version", async |pool, url| {
+        install(&mut *pool.acquire().await?, []).await?;
+        sqlx::query("INSERT INTO zirbana.migrations (version, description, success, checksum, execution_time) VALUES ($1, 'later', true, '\\x00', 0)").bind(version() + 1).execute(pool).await?;
+        Ok(worker(opened(url, "uploads", "")?)?.poll(ONE).await)
+    })
+    .await?;
+    assert_matches!(refused, Err(WorkerError::Version { installed: Some(installed) }) if installed == version() + 1, "a schema one version past the worker's own");
+    Ok(())
+}
+
+#[tokio::test]
+async fn replay_under_another_code_version_than_its_run_started_is_refused_by_name() -> Result<(), Failed> {
+    let refused = stored("code", async |pool, _| {
+        sqlx::query("SELECT zirbana.send('uploads', '{}')").execute(pool).await?;
+        let lease = "SELECT id, delivery FROM zirbana.lease('uploads', 5, 1, '1 min', $1)";
+        let (id, first) = sqlx::query_as::<_, (String, String)>(lease).bind("v1").fetch_one(pool).await?;
+        sqlx::query("SELECT zirbana.step($1::uuid, $2::uuid, 'charge', '{}')").bind(&id).bind(&first).execute(pool).await?;
+        sqlx::query("UPDATE zirbana.job SET visible_at = now(), lease_until = now()").execute(pool).await?;
+        let (_, second) = sqlx::query_as::<_, (String, String)>(lease).bind("v2").fetch_one(pool).await?;
+        Ok(code(sqlx::query("SELECT zirbana.step($1::uuid, $2::uuid, 'charge', '{}')").bind(&id).bind(&second).execute(pool).await)?)
+    })
+    .await?;
+    assert_eq!(refused, Some("ZW004".to_owned()), "a run started under v1 replayed under v2");
+    Ok(())
+}
+
+// --- [TRANSFERS]
 
 #[tokio::test]
 async fn w1_a_crash_after_the_home_commits_leaves_one_job_per_row() -> Result<(), Failed> {
@@ -272,16 +494,21 @@ async fn w4_a_restored_home_reopens_what_it_lost_and_nothing_retired() -> Result
 }
 
 #[tokio::test]
-async fn w5_a_lapsed_lease_no_other_delivery_took_completes_nothing() -> Result<(), Failed> {
-    let lapsed = on("w5", async |server| {
-        let media = server.database("media5", &[UPLOADS], &[]).await?;
-        sqlx::query("SELECT zirbana.send('uploads', '{}')").execute(&media).await?;
-        let (id, delivery) = leased(&media, "uploads", "1 s").await?;
-        time::sleep(Duration::from_millis(1500)).await;
-        Ok(code(sqlx::query("SELECT zirbana.complete($1::uuid, $2::uuid)").bind(&id).bind(&delivery).execute(&media).await)?)
+async fn a_resend_whose_record_differs_from_its_receipt_parks_unacknowledged_and_is_taken_no_more() -> Result<(), Failed> {
+    let parked = on("conflict", async |server| {
+        let (api, media) = pair(server, 10).await?;
+        sqlx::query("SELECT zirbana.send('uploads', '{\"n\":1}')").execute(&api).await?;
+        transfer(&api, &media).await?;
+        sqlx::query("UPDATE zirbana.outbox SET acked_at = NULL, accepted = NULL, message = '{\"n\":2}', digest = zirbana.digest(queue, id, event, key, NULL, '{\"n\":2}', headers)")
+            .execute(&api)
+            .await?;
+        let conflicted = transfer(&api, &media).await?;
+        let again = transfer(&api, &media).await?;
+        let held = sqlx::query_as::<_, (bool, bool)>("SELECT acked_at IS NULL, parked_at IS NOT NULL FROM zirbana.outbox").fetch_one(&api).await?;
+        Ok((conflicted, again, held, count(&media, "SELECT count(*) FROM zirbana.job").await?))
     })
     .await?;
-    assert_eq!(lapsed, Some("ZW001".to_owned()), "a delivery whose lease lapsed completes nothing");
+    assert_eq!(parked, (vec![Disposition::Conflict], Vec::new(), (true, true), 1), "a changed record answers `conflict`, stays unacknowledged and parked, and no later take returns it");
     Ok(())
 }
 
@@ -317,6 +544,8 @@ async fn w6_a_rerun_after_its_home_is_restored_sends_the_ids_of_its_first_run() 
     assert_eq!((first, moved, jobs), (vec![Disposition::Job; 2], vec![Disposition::Duplicate; 2], 2), "the home answers the rerun's sends duplicate and holds two jobs");
     Ok(())
 }
+
+// --- [STEPS]
 
 async fn answered(pool: &PgPool, call: &'static str, job: &str, delivery: &str) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar::<_, Option<String>>(call).bind(job).bind(delivery).fetch_one(pool).await
@@ -360,7 +589,7 @@ async fn w8_a_replayed_sleep_keeps_its_first_deadline() -> Result<(), Failed> {
         let jobs = server.database("media8", &[UPLOADS], &[]).await?;
         sqlx::query("SELECT zirbana.send('uploads', '{}')").execute(&jobs).await?;
         let (job, first) = leased(&jobs, "uploads", "1 min").await?;
-        let deadline = async || sqlx::query_scalar::<_, String>("SELECT outcome->>'until' FROM zirbana.op").fetch_one(&jobs).await;
+        let deadline = async || sqlx::query_scalar::<_, String>("SELECT deadline::text FROM zirbana.op").fetch_one(&jobs).await;
         let asleep = answered(&jobs, SLEEP, &job, &first).await?;
         let until = deadline().await?;
         time::sleep(Duration::from_secs(1)).await;
@@ -380,177 +609,49 @@ async fn w8_a_replayed_sleep_keeps_its_first_deadline() -> Result<(), Failed> {
 }
 
 #[tokio::test]
-async fn a_step_returns_its_first_result_to_its_replay_and_a_renamed_step_diverges() -> Result<(), Failed> {
-    let stepped = on("steps", async |server| {
-        let steps = server.database("media9", &[UPLOADS], &[]).await?;
-        sqlx::query("SELECT zirbana.send('uploads', '{}')").execute(&steps).await?;
-        let (run, first) = leased(&steps, "uploads", "1 min").await?;
-        let unrecorded = answered(&steps, "SELECT zirbana.step($1::uuid, $2::uuid, 'charge', NULL)::text", &run, &first).await?;
-        let recorded = answered(&steps, "SELECT zirbana.step($1::uuid, $2::uuid, 'charge', '{\"id\":\"ch_1\"}')::text", &run, &first).await?;
-        sqlx::query("UPDATE zirbana.job SET visible_at = now(), lease_until = now()").execute(&steps).await?;
-        let (_, replay) = leased(&steps, "uploads", "1 min").await?;
-        let renamed = code(answered(&steps, "SELECT zirbana.step($1::uuid, $2::uuid, 'refund', NULL)::text", &run, &replay).await)?;
-        let same = answered(&steps, "SELECT zirbana.step($1::uuid, $2::uuid, 'charge', '{\"id\":\"ch_2\"}')::text", &run, &replay).await?;
-        let unbounded = code(answered(&steps, "SELECT zirbana.wait($1::uuid, $2::uuid, 'approved', NULL)::text", &run, &replay).await)?;
-        let key = sqlx::query_scalar::<_, bool>("SELECT zirbana.key($1::uuid, 'post') = md5($1 || '/key:post')::uuid").bind(&run).fetch_one(&steps).await?;
-        sqlx::query("UPDATE zirbana.job SET visible_at = now(), lease_until = now(), attempt = 0").execute(&steps).await?;
-        let queue = worker(opened(&server.url("media9", "sslmode=disable"), "uploads")?)?;
-        let (id, delivery, _, _) = work(queue.poll(LEASING).await?)?;
-        let diverged = code(answered(&steps, "SELECT zirbana.step($1::uuid, $2::uuid, 'refund', NULL)::text", &id, &delivery).await)?;
-        queue.complete(Completion { id, delivery, outcome: Outcome::Diverged }).await?;
-        let dead = sqlx::query_scalar::<_, String>("SELECT state::text || ' ' || (headers->>'dead') FROM zirbana.job").fetch_one(&steps).await?;
-        Ok(((unrecorded, recorded, renamed, same, unbounded, key), (diverged, dead)))
+async fn a_completion_short_of_its_journal_and_a_wait_with_no_timeout_are_refused_and_a_key_is_derived() -> Result<(), Failed> {
+    let refused = stored("journal", async |pool, _| {
+        sqlx::query("SELECT zirbana.send('uploads', '{}')").execute(pool).await?;
+        let (run, first) = leased(pool, "uploads", "1 min").await?;
+        sqlx::query("SELECT zirbana.step($1::uuid, $2::uuid, 'charge', '{\"id\":\"ch_1\"}')").bind(&run).bind(&first).execute(pool).await?;
+        sqlx::query("UPDATE zirbana.job SET visible_at = now(), lease_until = now()").execute(pool).await?;
+        let (_, replay) = leased(pool, "uploads", "1 min").await?;
+        let short = code(sqlx::query("SELECT zirbana.complete($1::uuid, $2::uuid)").bind(&run).bind(&replay).execute(pool).await)?;
+        let unbounded = code(answered(pool, "SELECT zirbana.wait($1::uuid, $2::uuid, 'approved', NULL)::text", &run, &replay).await)?;
+        let key = sqlx::query_scalar::<_, String>("SELECT zirbana.key($1::uuid, 'post')::text").bind(&run).fetch_one(pool).await?;
+        let core = match zirbana_worker::journal(pool, &decoded(&format!(r#"{{"key":{{"id":"{run}","name":"post"}}}}"#))?).await? {
+            zirbana_worker::Reply::Key(text) => Some(text),
+            _ => None,
+        };
+        Ok((short, unbounded, Some(key) == core))
     })
     .await?;
-    let charged = Some(r#"{"id": "ch_1"}"#.to_owned());
-    let refused = |code: &str| Some(code.to_owned());
-    assert_eq!(
-        stepped.0,
-        (None, charged.clone(), refused("ZW004"), charged, refused("22004"), true),
-        "a step's first result is kept, a renamed step and a wait with no timeout are refused, and a key is derived"
-    );
-    assert_eq!(stepped.1, (refused("ZW004"), "dead diverged".to_owned()), "a replay meeting a renamed step fails its run as `diverged`");
+    assert_eq!(refused, (Some("ZW004".to_owned()), Some("22004".to_owned()), true), "a completion that replayed none of its one step, a wait with no timeout, and the core's key against the schema's");
     Ok(())
 }
 
-fn decoded<T>(text: &str) -> Result<T, serde_path_to_error::Error<serde_json::Error>>
-where T: DeserializeOwned {
-    serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(text))
-}
-
-fn opened(url: &str, queue: &str) -> Result<Open, serde_path_to_error::Error<serde_json::Error>> {
-    decoded(&format!(r#"{{"source":{{"queue":{{"store":"postgres","url":"{url}","name":"{queue}"}}}},"timeout":"10s","retry":{{"attempts":2}}}}"#))
-}
-
-fn refusal(failure: WorkerError) -> Result<Option<String>, WorkerError> {
-    match failure {
-        WorkerError::Refused(sqlx::Error::Database(answer)) => Ok(answer.code().map(Cow::into_owned)),
-        other @ (WorkerError::Fields { expression: _, count: _ }
-        | WorkerError::Element { expression: _ }
-        | WorkerError::Cron { expression: _, source: _ }
-        | WorkerError::Runtime { source: _ }
-        | WorkerError::Version { installed: _ }
-        | WorkerError::Store(_)
-        | WorkerError::Refused(_)
-        | WorkerError::Answer(_)
-        | WorkerError::Attempt { attempt: _, source: _ }
-        | WorkerError::Gathered { sends: _, source: _ }
-        | WorkerError::Unanswered(_)
-        | WorkerError::Task { source: _ }
-        | WorkerError::Ended) => Err(other),
-    }
-}
-
-fn worker(open: Open) -> Result<Worker, Failed> {
-    match Worker::open(open)? {
-        Opened::Postgres(opened) => Ok(opened),
-        Opened::Memory(_, _) => Err(io::Error::other("a memory worker from an opening that names PostgreSQL").into()),
-    }
-}
-
-fn work(poll: Poll) -> Result<(String, String, u32, String), io::Error> {
-    match poll {
-        Poll::Work(envelope) => Ok((envelope.id, envelope.delivery, envelope.attempt.get(), envelope.payload.get().to_owned())),
-        other @ (Poll::Cancel { id: _, reason: _ } | Poll::Shutdown) => Err(io::Error::other(format!("no work, but {other:?}"))),
-    }
-}
-
-fn cancelled(poll: Poll) -> Option<(String, Reason)> {
-    match poll {
-        Poll::Cancel { id, reason } => Some((id, reason)),
-        Poll::Work(_) | Poll::Shutdown => None,
-    }
-}
-
-async fn unanswered(worker: &Worker, polling: Polling, length: Duration) -> bool {
-    let answered = time::timeout(length, worker.poll(polling)).await;
-    matches!(answered, Err(Elapsed { .. }))
-}
-
-async fn stored<T>(case: &str, run: impl AsyncFnOnce(&PgPool, &str) -> Result<T, Failed>) -> Result<T, Failed> {
-    on(case, async |server| {
-        let pool = server.database("store", &[UPLOADS], &[("transcoded", "api")]).await?;
-        run(&pool, &server.url("store", "sslmode=disable")).await
-    })
-    .await
-}
-
-#[tokio::test]
-async fn install_again_changes_nothing_and_another_version_is_refused_by_its_number() -> Result<(), Failed> {
-    let refused = stored("install", async |pool, _| {
-        install(pool, [UPLOADS]).await?;
-        sqlx::query("UPDATE zirbana.self SET version = version + 1").execute(pool).await?;
-        Ok(install(pool, [UPLOADS]).await)
-    })
-    .await?;
-    assert_matches!(refused, Err(WorkerError::Version { installed }) if installed == WORK_VERSION + 1, "a schema one version past the stated one is refused by its number");
-    Ok(())
-}
-
-#[tokio::test]
-async fn store_merges_a_key_keeps_a_payload_as_sent_and_a_late_delivery_changes_nothing() -> Result<(), Failed> {
-    let (sends, ends) = stored("send", async |pool, url| {
-        let queue = worker(opened(url, "uploads")?)?;
-        let sends = Sender::new(url)?;
-        let held = sends.send("uploads", decoded(r#"{"payload":{ "b" : 1, "a" : [ 2 ] },"key":"k","headers":{"traceparent":"t"}}"#)?).await?;
-        let merged = sends.send("uploads", decoded(r#"{"payload":{"n":2},"key":"k"}"#)?).await?;
-        let (id, delivery, attempt, payload) = work(queue.poll(LEASING).await?)?;
-        queue.complete(Completion { id: id.clone(), delivery: "01a2127a-0000-7000-8000-000000000000".to_owned(), outcome: Outcome::Failed }).await?;
-        let still = cancelled(queue.poll(WAITING).await?) == Some((id.clone(), Reason::Timeout));
-        sqlx::query("SELECT zirbana.complete($1::uuid, $2::uuid)").bind(&id).bind(&delivery).execute(pool).await?;
-        queue.complete(Completion { id: id.clone(), delivery, outcome: Outcome::Completed }).await?;
-        let done = sqlx::query_scalar::<_, String>("SELECT state::text FROM zirbana.job WHERE id = $1::uuid").bind(&id).fetch_one(pool).await?;
-        Ok(((held == merged, id == held, attempt, payload), (still, done, unanswered(&queue, LEASING, Duration::from_secs(2)).await)))
-    })
-    .await?;
-    assert_eq!(sends, (true, true, 1, r#"{ "b" : 1, "a" : [ 2 ] }"#.to_owned()), "a key merges into its waiting job, whose payload is the text sent");
-    assert_eq!(ends, (true, "done".to_owned(), true), "a late delivery changes nothing its holder holds, and the handler's transaction completes it once");
-    Ok(())
-}
-
-#[tokio::test]
-async fn store_retries_after_a_delay_and_kills_at_the_last_attempt() -> Result<(), Failed> {
-    let ended = stored("retry", async |pool, url| {
-        let queue = worker(opened(url, "uploads")?)?;
-        let thrown = Sender::new(url)?.send("uploads", decoded(r#"{"payload":{"n":3}}"#)?).await?;
-        let (_, first, _, _) = work(queue.poll(LEASING).await?)?;
-        let delay = Some(const { Time::new(Duration::from_secs(1)).unwrap() });
-        queue.complete(Completion { id: thrown.clone(), delivery: first, outcome: Outcome::Retry { delay } }).await?;
-        let hidden = unanswered(&queue, LEASING, Duration::from_millis(500)).await;
-        let (_, second, attempt, _) = work(queue.poll(LEASING).await?)?;
-        queue.complete(Completion { id: thrown.clone(), delivery: second, outcome: Outcome::Retry { delay: None } }).await?;
-        let dead = sqlx::query_scalar::<_, String>("SELECT state::text || ' ' || (headers->>'dead') FROM zirbana.job WHERE id = $1::uuid").bind(&thrown).fetch_one(pool).await?;
-        Ok((hidden, attempt, dead))
-    })
-    .await?;
-    assert_eq!(ended, (true, 2, "dead attempts".to_owned()), "a retry after its delay, then the dead place at the last attempt");
-    Ok(())
-}
+// --- [STORE]
 
 #[tokio::test]
 async fn store_cancels_at_a_timeout_and_a_shutdown_releases_what_runs_at_its_grace_end() -> Result<(), Failed> {
     let cancels = stored("cancel", async |pool, url| {
-        let queue = worker(opened(url, "uploads")?)?;
+        let queue = worker(opened(url, "uploads", r#","timeout":"10s""#)?)?;
         let sends = Sender::new(url)?;
         sends.send("uploads", decoded(r#"{"payload":{"n":4}}"#)?).await?;
-        let (running, _, _, _) = work(queue.poll(LEASING).await?)?;
+        let running = work(&queue).await?.lease.id;
         sends.send("uploads", decoded(r#"{"payload":{"n":5}}"#)?).await?;
-        let before = unanswered(&queue, WAITING, Duration::from_secs(9)).await;
-        let timed = cancelled(queue.poll(WAITING).await?) == Some((running, Reason::Timeout));
-        let (last, _, _, _) = work(queue.poll(LEASING).await?)?;
+        let before = unanswered(&queue, NONE, Duration::from_secs(9)).await;
+        let timed = cancelled(queue.poll(NONE).await?) == Some((running, Reason::Timeout));
+        let last = work(&queue).await?.lease.id;
         queue.shutdown(decoded(r#"{"grace":"5s"}"#)?);
-        let inside = unanswered(&queue, LEASING, Duration::from_secs(4)).await;
-        let ended = cancelled(queue.poll(LEASING).await?) == Some((last.clone(), Reason::Shutdown));
+        let inside = unanswered(&queue, ONE, Duration::from_secs(4)).await;
+        let ended = cancelled(queue.poll(ONE).await?) == Some((last.clone(), Reason::Shutdown));
+        let last_poll = queue.poll(ONE).await?;
         let released = sqlx::query_scalar::<_, bool>("SELECT delivery IS NULL AND visible_at <= clock_timestamp() FROM zirbana.job WHERE id = $1::uuid").bind(&last).fetch_one(pool).await?;
-        let last_poll = queue.poll(LEASING).await?;
         Ok((before, timed, inside, ended, released, last_poll))
     })
     .await?;
-    assert_matches!(
-        cancels,
-        (true, true, true, true, true, Poll::Shutdown),
-        "a poll that may not lease takes nothing and a timeout cancels, and a shutdown cancels at its grace's end, releases, and ends"
-    );
+    assert_matches!(cancels, (true, true, true, true, true, Answer::Shutdown), "a poll of no slot takes nothing and hears its timeout, and a shutdown cancels at its grace's end, releases, and ends");
     Ok(())
 }
 
@@ -560,23 +661,23 @@ async fn sends_made_at_once_share_one_statement_and_a_refused_one_fails_alone() 
     let (ids, transactions, alone) = on("gathered", async |server| {
         let pool = server.database("gathered", &[UPLOADS, ACTIVITY], &[]).await?;
         let sends = Sender::new(&server.url("gathered", "sslmode=disable"))?;
-        let messages = (0..GATHERED).map(|index| decoded::<Message>(&format!(r#"{{"payload":{{"n":{index}}}}}"#))).collect::<Result<Vec<_>, _>>()?;
+        let messages = (0..GATHERED).map(|index| decoded::<Send>(&format!(r#"{{"payload":{{"n":{index}}}}}"#))).collect::<Result<Vec<_>, _>>()?;
         let mut ids = BTreeSet::new();
         for sent in futures::future::join_all(messages.into_iter().map(|message| sends.send("uploads", message))).await {
             ids.insert(sent?);
         }
         let ids = ids.len();
         let transactions = count(&pool, "SELECT count(DISTINCT xmin::text) FROM zirbana.job").await?;
-        let three = [r#"{"payload":{"n":"a"}}"#, r#"{"payload":{"n":"b"},"key":"k"}"#, r#"{"payload":{"n":"c"}}"#].map(decoded::<Message>);
+        let three = [r#"{"payload":{"n":"a"}}"#, r#"{"payload":{"n":"b"},"key":"k"}"#, r#"{"payload":{"n":"c"}}"#].map(decoded::<Send>);
         let [first, keyed, last] = three;
         let (first, keyed, last) = tokio::join!(sends.send("activity", first?), sends.send("activity", keyed?), sends.send("activity", last?));
-        let refused = keyed.err().map(refusal).transpose()?.flatten();
+        let refused = keyed.err().and_then(|failure| failure.code());
         let (_, _) = (first?, last?);
         Ok((ids, transactions, (refused, count(&pool, "SELECT count(*) FROM zirbana.intake").await?)))
     })
     .await?;
     assert_eq!((ids, transactions), (GATHERED, 1), "one process's sends made at once are gathered into one statement");
-    assert_eq!(alone, (Some("ZW003".to_owned()), 2), "a refused send fails its own sender alone");
+    assert_eq!(alone, (Some(Code::Unfit), 2), "a refused send fails its own sender alone");
     Ok(())
 }
 
@@ -585,22 +686,27 @@ async fn sender_role_sends_and_emits_to_the_queue_admitting_it_and_to_no_other()
     let sent = on("sender", async |server| {
         let admitting = Home { senders: &["sender"], ..UPLOADS };
         let owner = server.database("sending", &[admitting, Home { name: "private", ..TRANSCODED }], &[("transcoded", "api")]).await?;
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE ROLE sender LOGIN PASSWORD '{PASSWORD}'; GRANT USAGE ON SCHEMA zirbana TO sender"))).execute(&owner).await?;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "CREATE ROLE sender LOGIN PASSWORD '{PASSWORD}'; GRANT USAGE ON SCHEMA zirbana TO sender; GRANT EXECUTE ON FUNCTION zirbana.send, zirbana.emit, zirbana.version TO sender"
+        )))
+        .execute(&owner)
+        .await?;
         let sender = server.pool("sender", "sending").await?;
         let sends = Sender::new(&format!("postgres://sender:{PASSWORD}@127.0.0.1:{}/sending?sslmode=disable", server.port))?;
-        sends.send("uploads", decoded(r#"{"payload":{"n":1}}"#)?).await?;
+        let pooled = code(sqlx::query("SELECT zirbana.send('uploads', '{\"n\":1}')").execute(&sender).await)?;
         let emitted = code(sqlx::query("SELECT zirbana.emit('uploads', 'approved:1', '{}')").execute(&sender).await)?;
         let private = code(sqlx::query("SELECT zirbana.send('private', '{}')").execute(&sender).await)?;
         let elsewhere = code(sqlx::query("SELECT zirbana.send('transcoded', '{}')").execute(&sender).await)?;
         let raised = code(sqlx::query("SELECT zirbana.emit('private', 'approved:1', '{}')").execute(&sender).await)?;
         let read = code(sqlx::query("SELECT count(*) FROM zirbana.job").execute(&sender).await)?;
+        drop(sends);
         let held =
             sqlx::query_as::<_, (i64, i64, i64)>("SELECT (SELECT count(*) FROM zirbana.job), (SELECT count(*) FROM zirbana.outbox), (SELECT count(*) FROM zirbana.event)").fetch_one(&owner).await?;
-        Ok(((emitted, held, read), (private, elsewhere, raised)))
+        Ok(((pooled, emitted, held, read), (private, elsewhere, raised)))
     })
     .await?;
     let refused = Some("42501".to_owned());
-    assert_eq!(sent.0, (None, (1, 0, 1), refused.clone()), "a role the row of `uploads` admits sends and emits there, reading no table");
+    assert_eq!(sent.0, (None, None, (1, 0, 1), refused.clone()), "a role the row of `uploads` admits sends and emits there, reading no table");
     assert_eq!(sent.1, (refused.clone(), refused.clone(), refused), "no other queue takes its send or its emission");
     Ok(())
 }
@@ -623,45 +729,18 @@ async fn transfer_of_compressible_messages_takes_no_more_bytes_than_work_mem_all
 }
 
 #[tokio::test]
-async fn store_renews_a_running_lease_on_the_real_clock_past_its_length() -> Result<(), Failed> {
-    let renewed = stored("renew", async |pool, url| {
-        let (queue, rival) = (worker(opening(url)?)?, worker(opening(url)?)?);
-        Sender::new(url)?.send("uploads", decoded(r#"{"payload":{}}"#)?).await?;
-        let (id, _, _, _) = work(queue.poll(LEASING).await?)?;
-        let length = Duration::from_secs(40);
-        let (mine, theirs) = tokio::join!(time::timeout(length, queue.poll(WAITING)), time::timeout(length, rival.poll(LEASING)));
-        let heard = <[_; 2]>::from((mine, theirs)).into_iter().filter_map(Result::ok);
-        let taken = heard.map(|poll| poll.map(|handed| format!("{handed:?}"))).collect::<Result<Vec<_>, _>>()?;
-        let held = sqlx::query_scalar::<_, bool>("SELECT lease_until > clock_timestamp() + interval '10 s' AND attempt = 1 FROM zirbana.job WHERE id = $1::uuid").bind(&id).fetch_one(pool).await?;
-        Ok((taken, held))
-    })
-    .await?;
-    assert_eq!(renewed, (Vec::new(), true), "polls on the process clock renew a lease every 15 s past its 30 s, and no rival reads its job");
-    Ok(())
-}
-
-fn opening(url: &str) -> Result<Open, serde_path_to_error::Error<serde_json::Error>> { decoded(&format!(r#"{{"source":{{"queue":{{"store":"postgres","url":"{url}","name":"uploads"}}}}}}"#)) }
-
-#[tokio::test]
-async fn task_renews_a_lease_past_a_failed_renewal_then_hears_its_next_job_first_and_no_rival_reads_its_job() -> Result<(), Failed> {
-    let (mine, rivals, held) = on("task", async |server| {
+async fn task_renews_a_lease_past_a_failed_renewal_and_no_rival_reads_its_job() -> Result<(), Failed> {
+    let (rivals, held) = on("task", async |server| {
         let pool = server.database("store", &[UPLOADS], &[]).await?;
-        sqlx::query("ALTER SYSTEM SET track_functions = 'pl'").execute(&pool).await?;
-        sqlx::query("SELECT pg_reload_conf()").execute(&pool).await?;
         let url = server.url("store", "sslmode=disable");
-        let (holder, rival, second) = (worker(opening(&url)?)?, worker(opening(&url)?)?, worker(opening(&url)?)?);
+        let (holder, rival) = (worker(opened(&url, "uploads", "")?)?, worker(opened(&url, "uploads", "")?)?);
         let id = Sender::new(&url)?.send("uploads", decoded(r#"{"payload":{}}"#)?).await?;
-        let (taken, delivery, _, _) = work(holder.poll(LEASING).await?)?;
+        let taken = work(&holder).await?;
         let start = Instant::now();
-        let definition = sqlx::query_scalar::<_, String>("SELECT pg_get_functiondef('zirbana.renew(uuid, uuid, interval)'::regprocedure)").fetch_one(&pool).await?;
-        let end = start + Duration::from_secs(40);
-        let answers = async |reader: &Worker| stream::repeat(()).then(|()| reader.poll(LEASING)).take_until(time::sleep_until(end)).collect::<Vec<_>>().await;
-        let coded = |heard: Vec<Result<Poll, WorkerError>>| {
-            let each = heard.into_iter().map(|answer| answer.map(|handed| Some(format!("{handed:?}"))).or_else(refusal));
-            each.collect::<Result<Vec<_>, WorkerError>>().map(|codes| codes.into_iter().flatten().collect::<Vec<_>>())
-        };
+        let signature = "zirbana.renew(uuid[], uuid[], interval)";
+        let definition = sqlx::query_scalar::<_, String>("SELECT pg_get_functiondef($1::regprocedure)").bind(signature).fetch_one(&pool).await?;
         let at = |offset| time::sleep_until(start + Duration::from_secs(offset));
-        let gone = || sqlx::query("DROP FUNCTION zirbana.renew(uuid, uuid, interval)").execute(&pool);
+        let gone = || sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP FUNCTION {signature}"))).execute(&pool);
         let back = || sqlx::raw_sql(sqlx::AssertSqlSafe(definition.clone())).execute(&pool);
         let window = async {
             at(5).await;
@@ -674,24 +753,19 @@ async fn task_renews_a_lease_past_a_failed_renewal_then_hears_its_next_job_first
             back().await?;
             Ok::<_, sqlx::Error>(())
         };
-        let (dropped, rival, second) = tokio::join!(window, answers(&rival), answers(&second));
+        let (dropped, heard) = tokio::join!(window, time::timeout(Duration::from_secs(40), rival.poll(ONE)));
         dropped?;
         let held = sqlx::query_scalar::<_, bool>("SELECT lease_until > clock_timestamp() + interval '10 s' AND attempt = 1 AND delivery = $2::uuid FROM zirbana.job WHERE id = $1::uuid")
             .bind(&id)
-            .bind(&delivery)
+            .bind(&taken.lease.delivery)
             .fetch_one(&pool)
             .await?;
-        let reads = sqlx::query_scalar::<_, i64>("SELECT coalesce(sum(calls), 0)::bigint FROM pg_stat_user_functions WHERE schemaname = 'zirbana' AND funcname = 'lease'").fetch_one(&pool).await?;
-        let next = Sender::new(&url)?.send("uploads", decoded(r#"{"payload":{}}"#)?).await?;
-        let (heard, following, _, _) = work(holder.poll(LEASING).await?)?;
-        holder.complete(Completion { id: taken, delivery, outcome: Outcome::Completed }).await?;
-        holder.complete(Completion { id: heard.clone(), delivery: following, outcome: Outcome::Completed }).await?;
+        completed(&holder, &taken, Outcome::Completed).await?;
         let done = sqlx::query_scalar::<_, String>("SELECT state::text FROM zirbana.job WHERE id = $1::uuid").bind(&id).fetch_one(&pool).await?;
-        Ok(((heard, next), ([coded(rival)?, coded(second)?].concat(), (60..=83).contains(&reads)), (held, done)))
+        Ok((heard.is_err(), (held, done)))
     })
     .await?;
-    assert_eq!(mine.0, mine.1, "the first answer its task hears once the store recovered is the next job, ahead of which sits no renewal failure it outlasted and no cancel");
-    assert_eq!(rivals, (Vec::new(), true), "no rival reads the job its task kept renewing, and each reads once a second, no more and no less");
+    assert!(rivals, "no rival reads the job its task kept renewing past two dropped renewals");
     assert_eq!(held, (true, "done".to_owned()), "the lease holds at its first attempt under its first delivery, and its holder completes it");
     Ok(())
 }
@@ -711,13 +785,13 @@ async fn workers_on_one_url_share_one_pool_of_four_over_tls_where_its_sslmode_as
             time::sleep(Duration::from_millis(100)).await;
         }
         let url = server.url("store", "sslmode=require&application_name=zirbana-trial-pool");
-        let workers = iter::repeat_with(|| worker(opening(&url)?)).take(WORKERS).collect::<Result<Vec<_>, _>>()?;
+        let workers = iter::repeat_with(|| worker(opened(&url, "uploads", "")?)).take(WORKERS).collect::<Result<Vec<_>, _>>()?;
         let sends = Sender::new(&server.url("store", "sslmode=disable"))?;
         for index in 0..WORKERS {
             sends.send("uploads", decoded(&format!(r#"{{"payload":{{"n":{index}}}}}"#))?).await?;
         }
-        let polls = futures::future::join_all(workers.iter().map(|each| each.poll(LEASING))).await;
-        let leased = polls.into_iter().map(|poll| Ok::<_, Failed>(work(poll?)?.0)).collect::<Result<BTreeSet<_>, _>>()?.len();
+        let polls = futures::future::join_all(workers.iter().map(work)).await;
+        let leased = polls.into_iter().map(|poll| Ok::<_, Failed>(poll?.lease.id)).collect::<Result<BTreeSet<_>, _>>()?.len();
         let sessions = sqlx::query_as::<_, (i64, bool)>(
             "SELECT count(*), coalesce(bool_and(s.ssl), false) FROM pg_stat_activity a JOIN pg_stat_ssl s USING (pid) WHERE a.application_name = 'zirbana-trial-pool'",
         )
@@ -737,25 +811,30 @@ async fn schedule_copies_enqueue_each_slot_once_and_a_queue_homed_elsewhere_is_r
         const CRON: &str = "0 3 * * *";
         let into = format!(r#"{{"store":"postgres","url":"{url}","name":"uploads"}}"#);
         let scheduled = || decoded::<Open>(&format!(r#"{{"source":{{"schedule":{{"cron":"{CRON}","into":{into}}}}}}}"#));
-        let due = slot(&CRON.parse::<Cron>()?, Timestamp::now(), Direction::Backward).ok_or_else(|| io::Error::other("no slot of a daily cron"))?;
         let (first, copy) = (worker(scheduled()?)?, worker(scheduled()?)?);
-        let (_, _, _, payload) = work(first.poll(LEASING).await?)?;
-        let again = unanswered(&copy, LEASING, Duration::from_secs(3)).await;
+        let today = jiff::tz::Offset::UTC.to_datetime(jiff::Timestamp::now()).date();
+        let at_three = |date: jiff::civil::Date| jiff::tz::Offset::UTC.to_timestamp(date.at(3, 0, 0, 0));
+        let (this, last) = (at_three(today)?, at_three(today.yesterday()?)?);
+        let due = if this <= jiff::Timestamp::now() { this } else { last };
+        let payload = work(&first).await?.payload.get().to_owned();
+        let again = unanswered(&copy, ONE, Duration::from_secs(3)).await;
         let counts = "SELECT (SELECT count(*) FROM zirbana.job), (SELECT count(*) FROM zirbana.slot)";
         let held = sqlx::query_as::<_, (i64, i64)>(counts).fetch_one(pool).await?;
-        let refused = worker(opened(url, "transcoded")?)?.poll(LEASING).await.err().map(refusal).transpose()?.flatten();
+        let refused = worker(opened(url, "transcoded", "")?)?.poll(ONE).await.err().and_then(|failure| failure.code());
         Ok(((payload == format!("\"{due}\""), again, held), refused))
     })
     .await?;
     assert_eq!(
         slots,
-        ((true, true, (1, 1)), Some("ZW005".to_owned())),
+        ((true, true, (1, 1)), Some(Code::Elsewhere)),
         "two copies of a schedule enqueue its newest 03:00 slot once, as its timestamp, and a lease of a queue homed elsewhere fails with `ZW005`"
     );
     Ok(())
 }
 
-async fn streamed<T>(case: &str, run: impl AsyncFnOnce(&PgPool, (Option<String>, usize, i32, i64)) -> Result<T, Failed>) -> Result<T, Failed> {
+// --- [STREAMS]
+
+async fn streamed<T>(case: &str, run: impl AsyncFnOnce(&PgPool, &Served, (Option<String>, usize, i32, i64)) -> Result<T, Failed>) -> Result<T, Failed> {
     on(case, async |server| {
         let events = server.database("events", &[ACTIVITY], &[]).await?;
         let api = server.database("api", &[], &[("activity", "events")]).await?;
@@ -767,52 +846,69 @@ async fn streamed<T>(case: &str, run: impl AsyncFnOnce(&PgPool, (Option<String>,
         sqlx::query("SELECT count(zirbana.send('activity', json_build_object('n', g))) FROM generate_series(16, 25) g").execute(&events).await?;
         let moved = append(&events, "activity").await?;
         let next = count(&events, "SELECT next FROM zirbana.head").await?;
-        run(&events, (keyed, admitted.len(), moved, next)).await
+        run(&events, server, (keyed, admitted.len(), moved, next)).await
     })
     .await
 }
 
+const HAND: &str = "SELECT position, delivery::text, attempt FROM zirbana.hand('activity', 'api/feed', $1::uuid, $2, $3::uuid, $4, '1 min', $5)";
+
+async fn hand<'pool>(reader: impl sqlx::PgExecutor<'pool>, token: &str, done: Option<(i64, &str)>, from: Option<i64>, size: i32) -> Result<Vec<(i64, String, i32)>, sqlx::Error> {
+    let (want, delivery) = done.unzip();
+    sqlx::query_as::<_, (i64, String, i32)>(HAND).bind(token).bind(want).bind(delivery).bind(from).bind(size).fetch_all(reader).await
+}
+
 #[tokio::test]
-async fn stream_takes_its_outbox_and_intake_into_one_log_and_one_replica_of_a_group_reads_it_in_order() -> Result<(), Failed> {
-    let (moved, read) = streamed("stream-read", async |events, moved| {
-        let claim = async || sqlx::query_scalar::<_, Option<String>>("SELECT zirbana.claim('activity', 'api/feed', true, '30 s')::text").fetch_one(events).await;
+async fn stream_group_hands_windows_in_order_with_a_delivery_per_entry_attempt_and_parks_past_an_entry() -> Result<(), Failed> {
+    let (moved, read) = streamed("stream-read", async |events, _, moved| {
+        let claim = async || sqlx::query_scalar::<_, Option<String>>("SELECT zirbana.claim('activity', 'api/feed', true, '1 min')::text").fetch_one(events).await;
         let token = claim().await?.ok_or_else(|| io::Error::other("no lease of the group"))?;
         let second = claim().await?;
-        let entries =
-            async |bound: i32| sqlx::query_scalar::<_, i64>("SELECT position FROM zirbana.entries('activity', 'api/feed', $1::uuid, $2, '30 s')").bind(&token).bind(bound).fetch_all(events).await;
-        let batch = entries(4).await?;
-        sqlx::query("SELECT zirbana.advance('activity', 'api/feed', $1::uuid, 3)").bind(&token).execute(events).await?;
-        Ok((moved, (second, batch, entries(2).await?)))
+        let first = hand(events, &token, None, None, 3).await?;
+        let last = first.last().map(|(_, delivery, _)| delivery.clone()).ok_or_else(|| io::Error::other("an empty window"))?;
+        let next = hand(events, &token, Some((3, &last)), None, 2).await?;
+        let kept = next.first().map(|(_, delivery, _)| delivery.clone()).ok_or_else(|| io::Error::other("an empty window"))?;
+        let again = hand(events, &token, None, Some(3), 1).await?;
+        let retried = again.first().map(|(_, delivery, _)| delivery.clone()).ok_or_else(|| io::Error::other("an empty window"))?;
+        let stale = code(hand(events, &token, Some((4, &kept)), None, 1).await)?;
+        sqlx::query("SELECT zirbana.park('activity', 'api/feed', $1::uuid, 3, $2::uuid, 'failed')").bind(&token).bind(&retried).execute(events).await?;
+        let after = hand(events, &token, None, None, 1).await?;
+        let dead = sqlx::query_scalar::<_, String>("SELECT (headers->>'dead') || ' ' || (headers->>'position') FROM zirbana.job").fetch_one(events).await?;
+        let positions = |window: &[(i64, String, i32)]| window.iter().map(|(position, _, attempt)| (*position, *attempt)).collect::<Vec<_>>();
+        Ok((moved, (second, positions(&first), positions(&next), (positions(&again), kept != retried), (stale, positions(&after), dead))))
     })
     .await?;
     assert_eq!(moved, (Some("ZW003".to_owned()), 15, 25, 25), "outbox and intake reach one log, positions given once each, and a key is refused");
-    assert_eq!(read, (None, vec![0, 1, 2, 3], vec![4, 5]), "one replica of a group reads in order past its kept position");
+    assert_eq!(read.0, None, "a second claim while the first holds");
+    assert_eq!((read.1, read.2), (vec![(0, 1), (1, 1), (2, 1)], vec![(3, 1), (4, 1)]), "windows in order, completing below each next window's `want`");
+    assert_eq!(read.3, (vec![(3, 2)], true), "a second read of the kept entry counts its attempt, alone below the reach, under a fresh delivery");
+    assert_eq!(read.4, (Some("ZW001".to_owned()), vec![(4, 1)], "failed 3".to_owned()), "the earlier attempt's delivery completes nothing, and a park moves the group past its entry");
     Ok(())
 }
 
 #[tokio::test]
-async fn stream_past_its_allocation_drops_its_oldest_partitions_counting_what_no_group_read() -> Result<(), Failed> {
-    let trimmed = streamed("stream-trim", async |events, _| {
-        sqlx::query("SELECT zirbana.claim('activity', 'api/feed', true, '30 s')").execute(events).await?;
+async fn stream_past_its_allocation_drops_its_oldest_partitions_and_a_read_reports_the_gap() -> Result<(), Failed> {
+    let trimmed = streamed("stream-trim", async |events, _, _| {
+        let token = sqlx::query_scalar::<_, String>("SELECT zirbana.claim('activity', 'api/feed', true, '30 s')::text").fetch_one(events).await?;
         sqlx::query("UPDATE zirbana.reader SET position = 4").execute(events).await?;
         sqlx::query("UPDATE zirbana.head SET allocation = 1").execute(events).await?;
         let unread = trim(events).await?;
         let kept = sqlx::query_scalar::<_, i64>("SELECT position FROM zirbana.log ORDER BY position").fetch_all(events).await?;
-        Ok((unread, count(events, "SELECT dropped FROM zirbana.head").await?, kept))
+        let read = sqlx::query_as::<_, (i64, i64)>("SELECT position, skipped FROM zirbana.hand('activity', 'api/feed', $1::uuid, NULL, NULL, NULL, '30 s', 1)").bind(&token).fetch_one(events).await?;
+        Ok((unread, count(events, "SELECT dropped FROM zirbana.head").await?, kept, read, count(events, "SELECT dropped FROM zirbana.reader").await?))
     })
     .await?;
-    assert_eq!(trimmed, (16, 16, (20..25).collect()), "the two oldest whole partitions go, their entries past the group's position counted unread");
+    assert_eq!(trimmed, (16, 16, (20..25).collect(), (20, 16), 16), "the two oldest whole partitions go counted unread, and the group's next read reports the 16 it never read");
     Ok(())
 }
 
 #[tokio::test]
 async fn partition_detaches_while_a_group_reads_it_refusing_no_read_and_dropping_only_what_was_read() -> Result<(), Failed> {
-    let read = streamed("stream-detach", async |events, _| {
+    let read = streamed("stream-detach", async |events, _, _| {
         let token = sqlx::query_scalar::<_, String>("SELECT zirbana.claim('activity', 'api/feed', true, '1 min')::text").fetch_one(events).await?;
-        let entries = "SELECT position FROM zirbana.entries('activity', 'api/feed', $1::uuid, $2, '1 min')";
         let mut reading = events.begin().await?;
-        let first = sqlx::query_scalar::<_, i64>(entries).bind(&token).bind(10).fetch_all(&mut *reading).await?;
-        sqlx::query("SELECT zirbana.advance('activity', 'api/feed', $1::uuid, 9)").bind(&token).execute(&mut *reading).await?;
+        let first = hand(&mut *reading, &token, None, None, 10).await?;
+        let last = first.last().map(|(_, delivery, _)| delivery.clone()).ok_or_else(|| io::Error::other("an empty window"))?;
         let mut trimmed = Box::pin(async {
             sqlx::query("UPDATE zirbana.queue SET retention = '0 s' WHERE name = 'activity'").execute(events).await?;
             trim(events).await
@@ -820,23 +916,46 @@ async fn partition_detaches_while_a_group_reads_it_refusing_no_read_and_dropping
         let early = time::timeout(Duration::from_millis(700), &mut trimmed).await.ok();
         let waited = early.is_none();
         let beside = time::timeout(Duration::from_secs(5), sqlx::query_scalar::<_, i64>("SELECT count(*) FROM zirbana.log").fetch_one(events)).await.ok().transpose()?;
-        let again = sqlx::query_scalar::<_, i64>(entries).bind(&token).bind(10).fetch_all(&mut *reading).await?;
-        sqlx::query("SELECT zirbana.advance('activity', 'api/feed', $1::uuid, 19)").bind(&token).execute(&mut *reading).await?;
+        let second = hand(&mut *reading, &token, Some((10, &last)), None, 10).await?;
+        let end = second.last().map(|(_, delivery, _)| delivery.clone()).ok_or_else(|| io::Error::other("an empty window"))?;
+        sqlx::query("SELECT zirbana.renew('activity', 'api/feed', $1::uuid, '1 min', 20, $2::uuid)").bind(&token).bind(&end).execute(&mut *reading).await?;
         reading.commit().await?;
         let unread = match early {
             Some(answered) => answered?,
             None => trimmed.await?,
         };
         let kept = sqlx::query_scalar::<_, i64>("SELECT position FROM zirbana.log ORDER BY position").fetch_all(events).await?;
-        Ok(((first, again), (waited, beside.is_some()), (unread, kept)))
+        let positions = first.iter().chain(&second).map(|(position, _, _)| *position).collect::<Vec<_>>();
+        Ok((positions, (waited, beside.is_some()), (unread, kept)))
     })
     .await?;
     let (reads, waits, trimmed) = read;
-    assert_eq!(reads, ((0..10).collect(), (10..20).collect()), "the reader's reads go on in order across the detach");
+    assert_eq!(reads, (0..20).collect::<Vec<_>>(), "the reader's windows go on in order across the detach");
     assert_eq!(waits, (true, true), "the detach waits on the open read, which another session's read never does");
     assert_eq!(trimmed, (0, (20..25).collect()), "the two whole partitions past retention go, every entry of them read");
     Ok(())
 }
+
+#[tokio::test]
+async fn stream_worker_hands_its_group_the_log_in_order_one_entry_at_a_time() -> Result<(), Failed> {
+    let handed = streamed("stream-worker", async |_, server, _| {
+        let url = server.url("events", "sslmode=disable");
+        let opening = format!(r#"{{"source":{{"stream":{{"store":"postgres","url":"{url}","name":"activity","app":"api","worker":"feed"}}}}}}"#);
+        let reader = worker(decoded(&opening)?)?;
+        let mut payloads = Vec::new();
+        for _ in 0..3 {
+            let entry = work(&reader).await?;
+            payloads.push(decoded::<serde_json::Value>(entry.payload.get())?.get("n").and_then(serde_json::Value::as_i64));
+            completed(&reader, &entry, Outcome::Completed).await?;
+        }
+        Ok(payloads)
+    })
+    .await?;
+    assert_eq!(handed, [Some(1), Some(2), Some(3)], "the group's first three entries in log order");
+    Ok(())
+}
+
+// --- [RETENTION]
 
 #[tokio::test]
 async fn retention_removes_a_finished_job_with_its_operations_and_keeps_a_run_not_finished() -> Result<(), Failed> {
@@ -847,14 +966,14 @@ async fn retention_removes_a_finished_job_with_its_operations_and_keeps_a_run_no
             let (id, delivery) = leased(&jobs, "uploads", "1 min").await?;
             sqlx::query("SELECT zirbana.step($1::uuid, $2::uuid, 'one', '{}')").bind(&id).bind(&delivery).execute(&jobs).await?;
         }
-        sqlx::query("UPDATE zirbana.job SET state = 'done', finished_at = clock_timestamp() WHERE message->>'n' = '1'").execute(&jobs).await?;
+        sqlx::query("UPDATE zirbana.job SET state = 'done', finished_at = clock_timestamp(), delivery = NULL, lease_until = NULL WHERE message->>'n' = '1'").execute(&jobs).await?;
         time::sleep(Duration::from_millis(1100)).await;
         let removed = sweep(&jobs).await?;
-        Ok((removed, sqlx::query_as::<_, (i64, i64)>("SELECT (SELECT count(*) FROM zirbana.job), (SELECT count(*) FROM zirbana.op)").fetch_one(&jobs).await?))
+        Ok((removed, sqlx::query_as::<_, (String, i64)>("SELECT (SELECT string_agg(message->>'n', ',') FROM zirbana.job), (SELECT count(*) FROM zirbana.op)").fetch_one(&jobs).await?))
     })
     .await?;
     let removed = Swept { jobs: 1, events: 0, outbox: 0, log: 0 };
-    assert_eq!(swept, (removed, (1, 1)), "a finished job past retention goes with its operation, and an unfinished run keeps its own");
+    assert_eq!(swept, (removed, ("2".to_owned(), 1)), "the finished job past retention goes with its operation, and the unfinished run 2 keeps its own");
     Ok(())
 }
 
@@ -871,8 +990,7 @@ async fn a_lift_waits_on_an_open_writer_of_jobs_and_on_no_reader_so_a_lease_past
         let held = lift(&pool).await?;
         writing.commit().await?;
         let raised = lift(&pool).await?;
-        let leasing = "SELECT message::text FROM zirbana.lease('uploads', 5, '1 min', 'attempts', 1)";
-        let message = sqlx::query_scalar::<_, String>(leasing).fetch_one(&pool).await?;
+        let message = sqlx::query_scalar::<_, String>("SELECT message::text FROM zirbana.lease('uploads', 5, 1, '1 min', NULL)").fetch_one(&pool).await?;
         reading.rollback().await?;
         Ok(((recorded, held, raised), message))
     })
@@ -881,3 +999,8 @@ async fn a_lift_waits_on_an_open_writer_of_jobs_and_on_no_reader_so_a_lease_past
     assert_eq!(message, r#"{"n":"C"}"#, "the job its writer held open through the lifts sits at or past the raised floor");
     Ok(())
 }
+
+// --- [COMPOSITION] ---------------------------------------------------------------------
+
+#[path = "../../crates/worker/tests/cases.rs"]
+mod cases;

@@ -1,15 +1,46 @@
+use core::mem;
 use core::num::NonZero;
-use core::ops::Bound;
 use core::time::Duration;
-use std::collections::BTreeMap;
+use std::collections::btree_map::OccupiedEntry;
+use std::collections::{BTreeMap, BTreeSet};
 
-use jiff::{RoundMode, SignedDuration, Timestamp, TimestampRound, Unit};
+use jiff::{RoundMode, Timestamp, TimestampRound, Unit};
 use serde_json::value::{RawValue, to_raw_value};
+use tokio::time::Instant;
 
-use crate::decisions::{Cause, Next};
-use crate::messages::{Attempts, Envelope, Message, Time};
+use crate::decisions::{Cause, End, LEASE, Next, Status, key};
+use crate::error::WorkerError;
+use crate::messages::{Attempts, Call, Envelope, Lease, Reply, Send, Time, Waited};
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Step,
+    Sleep,
+    Wait,
+}
 
 // --- [MODELS] --------------------------------------------------------------------------
+
+#[derive(Debug)]
+enum Phase {
+    Pending { deadline: Option<Instant> },
+    Completed(Reply),
+}
+
+#[derive(Debug)]
+struct Op {
+    kind: Kind,
+    name: String,
+    phase: Phase,
+}
+
+#[derive(Debug)]
+enum State {
+    Waiting { visible: Instant, delivery: Option<(String, Instant)> },
+    Finished { cause: Option<Cause> },
+}
 
 #[derive(Debug)]
 struct Job {
@@ -18,7 +49,10 @@ struct Job {
     enqueued: Timestamp,
     headers: BTreeMap<String, String>,
     payload: Box<RawValue>,
-    read: u32,
+    attempt: u32,
+    state: State,
+    ops: Vec<Op>,
+    replayed: usize,
 }
 
 // --- [SERVICES] ------------------------------------------------------------------------
@@ -26,98 +60,255 @@ struct Job {
 #[derive(Debug)]
 pub(crate) struct Memory {
     attempts: Attempts,
+    retention: Duration,
     issued: u64,
     jobs: BTreeMap<String, Job>,
-    visible: BTreeMap<(Timestamp, u64), String>,
+    visible: BTreeMap<(Instant, u64), String>,
+    finished: BTreeMap<(Instant, u64), String>,
     keys: BTreeMap<String, String>,
-    dead: BTreeMap<(Timestamp, u64), Envelope>,
+    events: BTreeMap<String, (Instant, Box<RawValue>)>,
+    fired: BTreeSet<(String, Timestamp)>,
 }
 
 impl Memory {
     // --- [OPEN]
 
-    pub(crate) const fn new(attempts: Attempts) -> Self { Self { attempts, issued: 0, jobs: BTreeMap::new(), visible: BTreeMap::new(), keys: BTreeMap::new(), dead: BTreeMap::new() } }
+    pub(crate) const fn new(attempts: Attempts, retention: Time) -> Self {
+        Self {
+            attempts,
+            retention: retention.get(),
+            issued: 0,
+            jobs: BTreeMap::new(),
+            visible: BTreeMap::new(),
+            finished: BTreeMap::new(),
+            keys: BTreeMap::new(),
+            events: BTreeMap::new(),
+            fired: BTreeSet::new(),
+        }
+    }
 
-    // --- [WORK]
+    // --- [SENDS]
 
-    pub(crate) fn send(&mut self, message: Message, now: Timestamp) -> String {
-        let Message { payload, key, delay, headers } = message;
+    pub(crate) fn send(&mut self, send: Send, now: Instant, wall: Timestamp) -> String {
+        let Send { payload, key, delay, headers } = send;
         if let Some(held) = key.as_ref().and_then(|key| self.keys.get(key)) {
             return held.clone();
         }
-        self.issued += 1;
-        let (issued, id) = (self.issued, self.issued.to_string());
-        if let Some(key) = &key {
-            self.keys.insert(key.clone(), id.clone());
+        let id = self.issue();
+        if let Some(named) = &key {
+            self.keys.insert(named.clone(), id.clone());
         }
-        self.visible.insert((visible(now, delay.map_or(Duration::ZERO, Time::get)), issued), id.clone());
+        let visible = now + delay.map_or(Duration::ZERO, Time::get);
+        self.visible.insert((visible, self.issued), id.clone());
         #[expect(clippy::expect_used, reason = "Truncation to a microsecond moves no instant past the range of a timestamp")]
-        let enqueued = now.round(TimestampRound::new().smallest(Unit::Microsecond).mode(RoundMode::Trunc)).expect("an instant truncated to its microsecond");
-        self.jobs.insert(id.clone(), Job { issued, key, enqueued, headers, payload, read: 0 });
+        let enqueued = wall.round(TimestampRound::new().smallest(Unit::Microsecond).mode(RoundMode::Trunc)).expect("an instant truncated to its microsecond");
+        let job = Job { issued: self.issued, key, enqueued, headers, payload, attempt: 0, state: State::Waiting { visible, delivery: None }, ops: Vec::new(), replayed: 0 };
+        self.jobs.insert(id.clone(), job);
         id
     }
 
-    pub(crate) fn fire(&mut self, due: Timestamp, now: Timestamp) -> String {
-        #[expect(clippy::expect_used, reason = "A timestamp serializes as JSON text for every value")]
-        let payload = to_raw_value(&due).expect("a timestamp written as JSON text");
-        self.send(Message { payload, key: None, delay: None, headers: BTreeMap::new() }, now)
+    pub(crate) fn fire(&mut self, expression: &str, slot: Timestamp, now: Instant, wall: Timestamp) {
+        self.fired.retain(|(_, at)| at.duration_since(slot).as_hours() > -24);
+        if self.fired.insert((expression.to_owned(), slot)) {
+            #[expect(clippy::expect_used, reason = "A timestamp serializes as JSON text for every value")]
+            let payload = to_raw_value(&slot).expect("a timestamp written as JSON text");
+            self.send(Send { payload, key: None, delay: None, headers: BTreeMap::new() }, now, wall);
+        }
     }
 
-    pub(crate) fn lease(&mut self, now: Timestamp) -> Option<Envelope> {
-        loop {
-            let id = self.visible.first_entry().filter(|first| first.key().0 <= now)?.remove();
-            self.issued += 1;
-            let delivery = self.issued.to_string();
-            #[expect(clippy::expect_used, reason = "An id grows visible only while its job waits, and a job ends only once its lease leaves it")]
-            let job = self.jobs.get_mut(&id).expect("a job for each visible id");
-            let attempt = NonZero::<u32>::MIN.saturating_add(job.read);
-            job.read = attempt.get();
-            if attempt.get() > self.attempts.get() {
-                self.ended(&id, delivery, attempt, Next::Dead(Cause::Attempts), now);
+    // --- [LEASES]
+
+    pub(crate) fn lease(&mut self, count: NonZero<usize>, now: Instant) -> (Vec<Envelope>, Option<Instant>) {
+        self.sweep(now);
+        let mut leased = Vec::new();
+        while leased.len() < count.get() {
+            let Some(id) = self.visible.first_entry().filter(|first| first.key().0 <= now).map(OccupiedEntry::remove) else { break };
+            let delivery = self.issue();
+            let Some(job) = self.jobs.get_mut(&id) else { continue };
+            job.attempt += 1;
+            job.replayed = 0;
+            let Some(attempt) = NonZero::new(job.attempt).filter(|attempt| attempt.get() <= self.attempts.get()) else {
+                self.finish(&id, Some(Cause::Attempts), now);
                 continue;
+            };
+            job.state = State::Waiting { visible: now + LEASE, delivery: Some((delivery.clone(), now + LEASE)) };
+            self.visible.insert((now + LEASE, job.issued), id.clone());
+            let lease = Lease { id, delivery, attempt };
+            leased.push(Envelope { lease, enqueued: job.enqueued, headers: job.headers.clone(), payload: job.payload.clone() });
+        }
+        let again = self.visible.first_key_value().map(|((at, _), _)| *at);
+        (leased, again)
+    }
+
+    pub(crate) fn renew(&mut self, leases: Vec<Lease>, now: Instant) -> Vec<(Lease, Status)> {
+        let renewed = |memory: &mut Self, lease: &Lease| {
+            let job = memory.held(lease, now)?;
+            let issued = job.issued;
+            let State::Waiting { visible, delivery: Some((_, until)) } = &mut job.state else { return None };
+            let moved = (*visible, now + LEASE);
+            (*visible, *until) = (moved.1, moved.1);
+            memory.visible.remove(&(moved.0, issued));
+            memory.visible.insert((moved.1, issued), lease.id.clone());
+            Some(())
+        };
+        leases.into_iter().map(|lease| (renewed(self, &lease).map_or(Status::Lost, |()| Status::Applied), lease)).map(|(status, lease)| (lease, status)).collect()
+    }
+
+    pub(crate) fn settle(&mut self, ends: Vec<End>, now: Instant) -> Vec<(End, Status)> {
+        let settled = |memory: &mut Self, end: &End| {
+            let job = memory.held(&end.lease, now)?;
+            let unread = job.ops.len() > job.replayed;
+            let next = match end.next {
+                Next::Done if unread => Next::Dead(Cause::Diverged),
+                other @ (Next::Done | Next::Retry(_) | Next::Dead(_)) => other,
+            };
+            match next {
+                Next::Retry(wait) => memory.wake(&end.lease.id, now + wait),
+                Next::Done => memory.finish(&end.lease.id, None, now),
+                Next::Dead(cause) => memory.finish(&end.lease.id, Some(cause), now),
             }
-            let Job { issued: _, key: _, enqueued, headers, payload, read: _ } = job;
-            break Some(Envelope { id, delivery, attempt, enqueued: *enqueued, headers: headers.clone(), payload: payload.clone() });
+            Some(())
+        };
+        ends.into_iter().map(|end| (settled(self, &end).map_or(Status::Lost, |()| Status::Applied), end)).map(|(status, end)| (end, status)).collect()
+    }
+
+    // --- [JOURNAL]
+
+    pub(crate) fn journal(&mut self, call: Call, now: Instant) -> (Result<Reply, WorkerError>, bool) {
+        match call {
+            Call::Emit { queue: _, name, payload } => (Ok(Reply::Emit(self.emit(name, payload, now))), false),
+            Call::Key { id, name } => (Ok(Reply::Key(key(&id, &name))), false),
+            Call::Step { id, delivery, name, result } => self.recorded(&id, &delivery, Kind::Step, &name, now, |op| match (op, result) {
+                (Some(Phase::Completed(reply)), _) => Err(reply),
+                (Some(Phase::Pending { deadline: _ }) | None, Some(result)) => Err(Reply::Step(Some(result))),
+                (Some(Phase::Pending { deadline: _ }) | None, None) => Ok(None),
+            }),
+            Call::Sleep { id, delivery, duration } => self.recorded(&id, &delivery, Kind::Sleep, "sleep", now, |op| {
+                let deadline = match op {
+                    Some(Phase::Completed(reply)) => return Err(reply),
+                    Some(Phase::Pending { deadline }) => deadline.unwrap_or(now),
+                    None => now + duration.get(),
+                };
+                if deadline <= now { Err(Reply::Sleep(true)) } else { Ok(Some(deadline)) }
+            }),
+            Call::Wait { id, delivery, name, timeout } => {
+                let event = self.events.get(&name).map(|(at, payload)| (*at, payload.clone()));
+                self.recorded(&id, &delivery, Kind::Wait, &name, now, |op| {
+                    let deadline = match op {
+                        Some(Phase::Completed(reply)) => return Err(reply),
+                        Some(Phase::Pending { deadline }) => deadline.unwrap_or(now),
+                        None => now + timeout.get(),
+                    };
+                    match event {
+                        Some((at, payload)) if at <= deadline => Err(Reply::Wait(Some(Waited::Event(payload)))),
+                        Some(_) | None if deadline <= now => Err(Reply::Wait(Some(Waited::Timeout))),
+                        Some(_) | None => Ok(Some(deadline)),
+                    }
+                })
+            }
         }
     }
 
-    pub(crate) fn ended(&mut self, id: &str, delivery: String, attempt: NonZero<u32>, decided: Next, now: Timestamp) {
-        let cause = match decided {
-            Next::Delayed(wait) => {
-                #[expect(clippy::expect_used, reason = "A lease the core still holds names a job that waits")]
-                let job = self.jobs.get(id).expect("a job for each held lease");
-                self.visible.insert((visible(now, wait), job.issued), id.to_owned());
-                return;
+    fn recorded(&mut self, id: &str, delivery: &str, kind: Kind, name: &str, now: Instant, decide: impl FnOnce(Option<Phase>) -> Result<Option<Instant>, Reply>) -> (Result<Reply, WorkerError>, bool) {
+        let lease = Lease { id: id.to_owned(), delivery: delivery.to_owned(), attempt: NonZero::<u32>::MIN };
+        let Some(job) = self.held(&lease, now) else { return (Err(WorkerError::Unheld { id: lease.id, delivery: lease.delivery }), false) };
+        let at = job.replayed;
+        if let Some(op) = job.ops.get(at).filter(|op| op.kind != kind || op.name != name) {
+            return (Err(WorkerError::Diverged { id: lease.id, recorded: format!("{:?} {}", op.kind, op.name), met: format!("{kind:?} {name}") }), false);
+        }
+        let phase = job.ops.get_mut(at).map(|op| mem::replace(&mut op.phase, Phase::Pending { deadline: None }));
+        let (phase, answer, due) = match decide(phase) {
+            Err(reply) => (Phase::Completed(reply.clone()), reply, None),
+            Ok(deadline) => {
+                let pending = match kind {
+                    Kind::Step => Reply::Step(None),
+                    Kind::Sleep => Reply::Sleep(false),
+                    Kind::Wait => Reply::Wait(None),
+                };
+                (Phase::Pending { deadline }, pending, deadline)
             }
-            Next::Removed => None,
-            Next::Dead(cause) => Some(cause),
         };
-        #[expect(clippy::expect_used, reason = "A lease the core still holds names a job that waits")]
-        let (id, Job { issued, key, enqueued, mut headers, payload, read: _ }) = self.jobs.remove_entry(id).expect("a job for each held lease");
-        if let Some(key) = key {
-            self.keys.remove(&key);
+        job.replayed += usize::from(matches!(phase, Phase::Completed(_)));
+        job.attempt -= u32::from(due.is_some());
+        let op = Op { kind, name: name.to_owned(), phase };
+        match job.ops.get_mut(at) {
+            Some(held) => *held = op,
+            None => job.ops.push(op),
         }
-        self.dead = self.dead.split_off(&expired(now));
-        if let Some(cause) = cause {
-            headers.insert("dead".to_owned(), cause.to_string());
-            self.dead.insert((now, issued), Envelope { id, delivery, attempt, enqueued, headers, payload });
+        if let Some(until) = due {
+            self.wake(id, until);
         }
+        (Ok(answer), due.is_some())
+    }
+
+    fn emit(&mut self, name: String, payload: Box<RawValue>, now: Instant) -> usize {
+        let waiting = self.jobs.iter().filter(|(_, job)| {
+            let suspended = matches!(job.state, State::Waiting { visible: _, delivery: None });
+            suspended && job.ops.iter().any(|op| op.kind == Kind::Wait && op.name == name && matches!(op.phase, Phase::Pending { deadline: _ }))
+        });
+        let woken = waiting.map(|(id, _)| id.clone()).collect::<Vec<_>>();
+        for id in &woken {
+            self.wake(id, now);
+        }
+        self.events.entry(name).or_insert((now, payload));
+        woken.len()
     }
 
     // --- [READ]
 
-    pub(crate) fn ready(&self, now: Timestamp) -> Option<Duration> { self.visible.first_key_value().map(|((at, _), _)| at.duration_since(now).max(SignedDuration::ZERO).unsigned_abs()) }
+    pub(crate) fn dead(&mut self, now: Instant) -> Vec<Envelope> {
+        self.sweep(now);
+        let dead = self.finished.values().filter_map(|id| self.jobs.get(id).map(|job| (id, job)));
+        let enveloped = dead.filter_map(|(id, job)| match job.state {
+            State::Finished { cause: Some(cause) } => {
+                let headers = job.headers.clone().into_iter().chain([("dead".to_owned(), cause.to_string())]).collect();
+                let attempt = NonZero::new(job.attempt)?;
+                Some(Envelope { lease: Lease { id: id.clone(), delivery: String::new(), attempt }, enqueued: job.enqueued, headers, payload: job.payload.clone() })
+            }
+            State::Finished { cause: None } | State::Waiting { visible: _, delivery: _ } => None,
+        });
+        enveloped.collect()
+    }
 
-    pub(crate) fn dead(&self, now: Timestamp) -> impl Iterator<Item = &Envelope> { self.dead.range((Bound::Excluded(expired(now)), Bound::Unbounded)).map(|(_, envelope)| envelope) }
-}
+    // --- [TRANSITIONS]
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+    fn issue(&mut self) -> String {
+        self.issued += 1;
+        self.issued.to_string()
+    }
 
-#[expect(clippy::expect_used, reason = "A saturating add of a length with no calendar unit fails for no input")]
-fn visible(now: Timestamp, wait: Duration) -> Timestamp { now.saturating_add(wait).expect("a length with no calendar unit") }
+    fn held(&mut self, lease: &Lease, now: Instant) -> Option<&mut Job> {
+        self.jobs.get_mut(&lease.id).filter(|job| matches!(&job.state, State::Waiting { visible: _, delivery: Some((held, until)) } if *held == lease.delivery && *until > now))
+    }
 
-#[expect(clippy::expect_used, reason = "A saturating subtraction of a length with no calendar unit fails for no input")]
-fn expired(now: Timestamp) -> (Timestamp, u64) {
-    const RETENTION: Duration = Duration::from_hours(7 * 24);
-    (now.saturating_sub(RETENTION).expect("a length with no calendar unit"), u64::MAX)
+    fn wake(&mut self, id: &str, at: Instant) {
+        let Some(job) = self.jobs.get_mut(id) else { return };
+        if let State::Waiting { visible, delivery: _ } = job.state {
+            self.visible.remove(&(visible, job.issued));
+        }
+        job.state = State::Waiting { visible: at, delivery: None };
+        self.visible.insert((at, job.issued), id.to_owned());
+    }
+
+    fn finish(&mut self, id: &str, cause: Option<Cause>, now: Instant) {
+        let Some(job) = self.jobs.get_mut(id) else { return };
+        if let State::Waiting { visible, delivery: _ } = job.state {
+            self.visible.remove(&(visible, job.issued));
+        }
+        job.state = State::Finished { cause };
+        if let Some(key) = job.key.take() {
+            self.keys.remove(&key);
+        }
+        self.finished.insert((now, job.issued), id.to_owned());
+    }
+
+    fn sweep(&mut self, now: Instant) {
+        let Some(horizon) = now.checked_sub(self.retention) else { return };
+        let kept = self.finished.split_off(&(horizon, u64::MAX));
+        self.events.retain(|_, (at, _)| *at >= horizon);
+        let gone = mem::replace(&mut self.finished, kept);
+        for id in gone.into_values() {
+            self.jobs.remove(&id);
+        }
+    }
 }

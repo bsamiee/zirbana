@@ -18,7 +18,7 @@ use sqlx::{AssertSqlSafe, Connection as _, PgConnection, Postgres};
 use tokio::time;
 use tokio::time::error::Elapsed;
 use validated::Validated;
-use zirbana_catalog::{LIMITS, Member, POOLER, WORK, WORK_VERSION, ports};
+use zirbana_catalog::{LIMITS, Member, POOLER, ports};
 use zirbana_planner::PlanError;
 use zirbana_planner::docker::Project;
 use zirbana_planner::share::{Bound, Capacity, Database, Home, IDLE, Login, Observed, Row, Server, Step, Wanted, Work, migrator, mover, senders, sql};
@@ -122,7 +122,7 @@ pub(super) async fn planned(docker: &Docker, project: &Project, instance: &Insta
         }
         #[derive(sqlx::FromRow)]
         struct Schema {
-            version: i32,
+            version: i64,
             used: bool,
             granted: Vec<String>,
         }
@@ -151,9 +151,9 @@ pub(super) async fn planned(docker: &Docker, project: &Project, instance: &Insta
              ARRAY(SELECT extname::text FROM pg_extension) AS extensions, \
              NOT EXISTS (SELECT kind, privilege FROM wanted EXCEPT SELECT kind, privilege_type FROM acl WHERE grantee = (SELECT oid FROM runtime)) \
              AND NOT EXISTS (SELECT FROM acl WHERE grantee = 0 AND kind = 'f') AS defaulted, \
-             to_regclass('zirbana.self') IS NOT NULL AS installed \
+             to_regclass('zirbana.migrations') IS NOT NULL AS installed \
              FROM pg_database d WHERE d.datname = current_database()";
-        const USED: &str = "SELECT (SELECT version FROM zirbana.self) AS version, \
+        const USED: &str = "SELECT coalesce((SELECT max(version) FROM zirbana.migrations WHERE success), 0) AS version, \
              coalesce((SELECT has_schema_privilege(r.oid, 'zirbana', 'USAGE') \
              AND NOT EXISTS (SELECT FROM pg_class c WHERE c.relnamespace = 'zirbana'::regnamespace AND c.relkind IN ('r', 'p') AND NOT c.relispartition \
              AND NOT has_table_privilege(r.oid, c.oid, 'SELECT, INSERT, UPDATE, DELETE')) \
@@ -171,7 +171,7 @@ pub(super) async fn planned(docker: &Docker, project: &Project, instance: &Insta
         let Seen { owner, comment, public, connects, connections, temp, idled, related, extensions, defaulted, installed } = query.fetch_one(&mut connection).await.map_err(&within)?;
         let work = if installed {
             let Schema { version, used, granted } = sqlx::query_as::<_, Schema>(USED).fetch_one(&mut connection).await.map_err(&within)?;
-            (version == WORK_VERSION).ok_or_else(|| DriverError::Version { database: spelling.to_owned(), installed: version })?;
+            (zirbana_worker::MINIMUM..=zirbana_worker::version()).contains(&version).ok_or_else(|| DriverError::Version { database: spelling.to_owned(), installed: version })?;
             let rows = sqlx::query_as::<_, Queued>(ROWS).fetch_all(&mut connection).await.map_err(&within)?;
             let rows = rows.into_iter().map(|Queued { name, stream, receiver, retention: micros, senders }| {
                 let retention = SignedDuration::from_micros(micros);
@@ -181,7 +181,7 @@ pub(super) async fn planned(docker: &Docker, project: &Project, instance: &Insta
                 };
                 Row { name, stream, home }
             });
-            Some(Work { rows: rows.collect(), used, senders: granted.into_iter().collect() })
+            Some(Work { current: version == zirbana_worker::version(), rows: rows.collect(), used, senders: granted.into_iter().collect() })
         } else {
             None
         };
@@ -300,7 +300,7 @@ pub(super) async fn carried(docker: &Docker, project: &Project, instance: &Insta
                 vec![
                     format("SELECT format('GRANT CONNECT ON DATABASE %I TO %I', $1::text, $2::text)").bind(database).bind(role),
                     format("SELECT format('GRANT USAGE ON SCHEMA zirbana TO %I', $1::text)").bind(role),
-                    format("SELECT format('GRANT EXECUTE ON FUNCTION zirbana.send, zirbana.emit TO %I', $1::text)").bind(role),
+                    format("SELECT format('GRANT EXECUTE ON FUNCTION zirbana.send, zirbana.emit, zirbana.version TO %I', $1::text)").bind(role),
                 ],
             ),
             Step::Limits { file } => Validated::Good(Session::Limits { file }),
@@ -336,15 +336,7 @@ pub(super) async fn carried(docker: &Docker, project: &Project, instance: &Insta
                 administered(address, database, vec![grant]).await?;
                 let on = refused(role, database);
                 let mut connection = connected(address.server, role, password, database).await?;
-                let mut transaction = connection.begin().await.map_err(&on)?;
-                sqlx::query::<Postgres>("SELECT pg_advisory_xact_lock(hashtextextended('zirbana.install', 0))").execute(&mut *transaction).await.map_err(&on)?;
-                let present = sqlx::query_scalar::<_, bool>("SELECT to_regclass('zirbana.self') IS NOT NULL").fetch_one(&mut *transaction).await.map_err(&on)?;
-                if !present {
-                    sqlx::query::<Postgres>("SELECT set_config('zirbana.version', $1::text, true)").bind(WORK_VERSION).execute(&mut *transaction).await.map_err(&on)?;
-                    sqlx::raw_sql(WORK).execute(&mut *transaction).await.map_err(&on)?;
-                    sqlx::raw_sql("REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA zirbana FROM PUBLIC").execute(&mut *transaction).await.map_err(&on)?;
-                }
-                transaction.commit().await.map_err(&on)?;
+                zirbana_worker::install(&mut connection, []).await.map_err(|source| DriverError::Work { database: database.to_owned(), source })?;
                 connection.close().await.map_err(on)
             }
             Session::Limits { file } => {

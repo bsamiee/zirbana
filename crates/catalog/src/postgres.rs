@@ -84,10 +84,6 @@ pub enum Extension {
 
 pub const MAX_IDENTIFIER_LENGTH: usize = 63;
 
-pub const WORK: &str = include_str!("../../worker/src/postgres.sql");
-
-pub const WORK_VERSION: i32 = include!("../../worker/src/postgres.version");
-
 pub const LIMITS: &str = "/etc/pgbouncer/limits.ini";
 
 pub const POOLER: &str = "pgbouncer";

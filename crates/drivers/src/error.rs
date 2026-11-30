@@ -19,7 +19,7 @@ use nonempty_collections::NEVec;
 use oci_spec::image::Digest;
 use russh::keys::ssh_key::Fingerprint;
 use url::ParseError;
-use zirbana_catalog::{Member, WORK_VERSION};
+use zirbana_catalog::Member;
 use zirbana_planner::PlanError;
 use zirbana_planner::docker::access::{RELEASE, SCRIPT, SCRIPT_SHA256};
 use zirbana_planner::docker::{allocated, outdated};
@@ -214,8 +214,10 @@ pub enum DriverError {
     Keyless { instance: Name, share: String, word: Generated },
     #[error("{member} serves no share")]
     Unshared { member: Member },
-    #[error("database `{database}` holds version {installed} of the work schema, where this engine installs version {WORK_VERSION}")]
-    Version { database: String, installed: i32 },
+    #[error("database `{database}` holds version {installed} of the work schema, where this engine installs versions {} to {}", zirbana_worker::MINIMUM, zirbana_worker::version())]
+    Version { database: String, installed: i64 },
+    #[error("the work schema did not install in database `{database}`")]
+    Work { database: String, source: zirbana_worker::WorkerError },
     #[error("{call} failed")]
     Postgres { call: Call, source: Box<sqlx::Error> },
     #[error("{call} failed")]

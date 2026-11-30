@@ -6,22 +6,34 @@ use jiff::{Span, SpanRelativeTo, Timestamp};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
-use serde_with::{DisplayFromStr, MapPreventDuplicates, serde_as};
+use serde_with::{MapPreventDuplicates, serde_as};
 
 use crate::decisions::Cron;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum Reason {
     Timeout,
     Shutdown,
+    Lost,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum Origin {
+    #[default]
+    Start,
+    End,
 }
 
 // --- [MODELS] --------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema), schemars(with = "String"))]
 pub struct Time(Duration);
 
 impl Time {
@@ -36,6 +48,8 @@ impl Time {
 
     #[must_use]
     pub const fn get(self) -> Duration { self.0 }
+
+    const fn week() -> Self { Self(Duration::from_hours(7 * 24)) }
 }
 
 impl<'de> Deserialize<'de> for Time {
@@ -51,6 +65,7 @@ impl<'de> Deserialize<'de> for Time {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema), schemars(with = "u32"))]
 pub struct Attempts(u32);
 
 impl Attempts {
@@ -77,25 +92,44 @@ impl<'de> Deserialize<'de> for Attempts {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(tag = "store", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Queue {
-    Memory,
-    Postgres { url: String, name: String },
-}
-
-#[serde_as]
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "lowercase", deny_unknown_fields)]
-pub enum Source {
-    Queue(Queue),
-    Schedule {
-        #[serde_as(deserialize_as = "DisplayFromStr")]
-        cron: Cron,
-        into: Queue,
+    Memory {
+        #[serde(default = "Time::week")]
+        retention: Time,
+    },
+    Postgres {
+        url: String,
+        name: String,
     },
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(tag = "store", rename_all = "lowercase", deny_unknown_fields)]
+pub enum Stream {
+    Postgres {
+        url: String,
+        name: String,
+        app: String,
+        worker: String,
+        #[serde(default)]
+        from: Origin,
+    },
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase", deny_unknown_fields)]
+pub enum Source {
+    Queue(Queue),
+    Stream(Stream),
+    Schedule { cron: Cron, into: Queue },
+}
+
 #[derive(Debug, Clone, Copy, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub struct Retry {
     pub attempts: Attempts,
@@ -107,39 +141,61 @@ impl Default for Retry {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Open {
     pub source: Source,
     pub timeout: Option<Time>,
     #[serde(default)]
     pub retry: Retry,
+    pub version: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
-pub struct Polling {
-    pub lease: bool,
+pub struct Poll {
+    pub slots: u16,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct Envelope {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct Lease {
     pub id: String,
     pub delivery: String,
     pub attempt: NonZero<u32>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct Envelope {
+    #[serde(flatten)]
+    pub lease: Lease,
+    #[cfg_attr(feature = "schemars", schemars(with = "String"))]
     pub enqueued: Timestamp,
     pub headers: BTreeMap<String, String>,
     pub payload: Box<RawValue>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct Cancel {
+    #[serde(flatten)]
+    pub lease: Lease,
+    pub reason: Reason,
+}
+
 #[derive(Debug, Serialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
-pub enum Poll {
+pub enum Answer {
     Work(Envelope),
-    Cancel { id: String, reason: Reason },
+    Cancel(Cancel),
     Shutdown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase", deny_unknown_fields)]
 pub enum Outcome {
     Completed,
@@ -149,8 +205,9 @@ pub enum Outcome {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
-pub struct Completion {
+pub struct Complete {
     pub id: String,
     pub delivery: String,
     pub outcome: Outcome,
@@ -158,8 +215,9 @@ pub struct Completion {
 
 #[serde_as]
 #[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
-pub struct Message {
+pub struct Send {
     pub payload: Box<RawValue>,
     pub key: Option<String>,
     pub delay: Option<Time>,
@@ -168,12 +226,52 @@ pub struct Message {
     pub headers: BTreeMap<String, String>,
 }
 
+impl Send {
+    #[cfg_attr(not(feature = "postgres"), expect(dead_code, reason = "The PostgreSQL store alone gathers sends into statements bounded by their cost"))]
+    pub(crate) fn cost(&self, name: &str) -> usize {
+        let Self { payload, key, delay: _, headers } = self;
+        let carried = headers.iter().map(|(header, text)| header.len() + text.len()).sum::<usize>();
+        name.len() + payload.get().len() + key.as_ref().map_or(0, String::len) + carried
+    }
+}
+
 #[derive(Debug, Clone, Copy, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
-pub struct Shutdown {
+pub struct Stop {
     pub grace: Time,
 }
 
-impl Default for Shutdown {
+impl Default for Stop {
     fn default() -> Self { Self { grace: const { Time::new(Duration::from_secs(8)).unwrap() } } }
+}
+
+#[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase", deny_unknown_fields)]
+pub enum Call {
+    Step { id: String, delivery: String, name: String, result: Option<Box<RawValue>> },
+    Sleep { id: String, delivery: String, duration: Time },
+    Wait { id: String, delivery: String, name: String, timeout: Time },
+    Emit { queue: String, name: String, payload: Box<RawValue> },
+    Key { id: String, name: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum Waited {
+    Event(Box<RawValue>),
+    Timeout,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum Reply {
+    Step(Option<Box<RawValue>>),
+    Sleep(bool),
+    Wait(Option<Waited>),
+    Emit(usize),
+    Key(String),
 }
