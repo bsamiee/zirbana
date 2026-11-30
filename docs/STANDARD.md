@@ -237,7 +237,7 @@ One crate owns each concern, `None` where no crate enters:
 |  [32]   | RFC 8785 bytes of a hashed body                            | `serde_jcs`                                                    |
 |  [33]   | Digests of hashed bytes, hex text, digests pinned at build | `hmac-sha256`, `hex`, `hex-literal`                            |
 |  [34]   | Docker Engine API, and its models with no client           | `bollard`, `bollard-stubs`                                     |
-|  [35]   | Docker's `name` filters, and TCP counters a kernel prints  | `regex-syntax`, `procfs-core`                                  |
+|  [35]   | Docker's `name` filters, and a container network's subnet  | `regex-syntax`, `ipnet`                                        |
 |  [36]   | Image references, and pushed manifests                     | `oci-spec`                                                     |
 |  [37]   | BuildKit messages, and bytes of each LLB operation         | `bollard-buildkit-proto`, `prost`                              |
 |  [38]   | Unary gRPC call of BuildKit's `Control.Solve`              | `tonic`, `tonic-prost`, `tower-service`                        |

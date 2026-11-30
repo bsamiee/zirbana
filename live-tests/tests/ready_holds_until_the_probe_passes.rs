@@ -12,7 +12,7 @@ use nonempty_collections::{IntoNonEmptyIterator as _, NEVec, NonEmptyIterator as
 use rstest::rstest;
 use tokio::time;
 use zirbana_docker::{Change, Docker, DockerError, Label, PIN, Project, Unready, Wanted, changed, labels, network, observe_daemon, reached, wanted};
-use zirbana_document::{DocumentError, Os, decoded};
+use zirbana_document::{DocumentError, Os, Probe, decoded};
 use zirbana_image::{AuthConfig, Authenticated, ImageError, resolve_images};
 use zirbana_plan::resolved;
 
@@ -90,7 +90,10 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<
         }
         Stop::Never | Stop::During => declared,
     };
-    if wanted.gate.as_ref().is_some_and(|gate| gate.probe.is_some()) {
+    if wanted.gate.as_ref().is_some_and(|gate| match gate.probe {
+        Probe::Http(_) | Probe::Tcp(_) => true,
+        Probe::Exec(_) => false,
+    }) {
         docker.create_image(Some(CreateImageOptions { from_image: Some(PIN.to_owned()), ..CreateImageOptions::default() }), None, None).try_collect::<Vec<_>>().await?;
     }
     let ports = format!("{backend}-ports");
@@ -159,6 +162,7 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<
 #[case::tcp_accepts_and_closes("ready-tcp-closes", r#"{"tcp":9002,"within":"10s"}"#, Stop::Never, Gate::Ready)]
 #[case::tcp_resets("ready-tcp-resets", r#"{"tcp":9003,"within":"10s"}"#, Stop::Never, Gate::Ready)]
 #[case::tcp_opens_late("ready-tcp-late", r#"{"tcp":9006,"within":"10s"}"#, Stop::Never, Gate::Ready)]
+#[case::tcp_within_dockers_old_start_interval("ready-tcp-short", r#"{"tcp":80,"within":"3s"}"#, Stop::Never, Gate::Ready)]
 #[case::tcp_holds_nothing("ready-tcp-nothing", r#"{"tcp":9009,"within":"8s"}"#, Stop::Never, Gate::Failed(1))]
 #[case::http_answers("ready-http-answers", r#"{"http":":80/health","within":"10s"}"#, Stop::Never, Gate::Ready)]
 #[case::http_refused("ready-http-refused", r#"{"http":":9009/health","within":"8s"}"#, Stop::Never, Gate::Failed(7))]
@@ -168,6 +172,7 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<
 #[case::probed_restarts("ready-probed-restarts", r#"{"tcp":9010,"within":"20s"}"#, Stop::Restarts, Gate::Ready)]
 #[case::probed_exits("ready-probed-exits", r#"{"tcp":9009,"within":"60s"}"#, Stop::During, Gate::Unready(Unready::Exited))]
 #[case::exec_healthy("ready-exec-healthy", r#"{"exec":["/whoami","-h"],"within":"10s"}"#, Stop::Never, Gate::Ready)]
+#[case::exec_within_dockers_old_start_interval("ready-exec-short", r#"{"exec":["/whoami","-h"],"within":"3s"}"#, Stop::Never, Gate::Ready)]
 #[case::exec_unhealthy("ready-exec-unhealthy", r#"{"exec":["/whoami","--refused"],"within":"8s"}"#, Stop::Never, Gate::Failed(2))]
 #[case::exec_exited("ready-exec-exited", r#"{"exec":["/whoami","-h"],"within":"60s"}"#, Stop::Before, Gate::Unready(Unready::Exited))]
 #[tokio::test]

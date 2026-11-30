@@ -171,8 +171,6 @@ pub enum Field {
     Attempts,
     #[display("a `keep.ready`")]
     Ready,
-    #[display("a `keep.ready.within`")]
-    Within,
     #[display("a `keep.stop.signal`")]
     Signal,
     #[display("a `limits.memory`")]

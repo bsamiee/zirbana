@@ -36,7 +36,7 @@ Every instance, development parts and fixtures included, starts its server with:
 - `ready` of `{ exec: ['psql', '--host=/var/run/postgresql', '--port=5432', '--username=postgres', '--no-align', '--tuples-only', "--command=select 1 / (current_setting('listen_addresses') <> '')::int"] }`
 - No setting 19.0 already sets, since its defaults hold the wanted I/O, TOAST, JIT, and lock values
 
-Readiness queries over the server's Unix socket, so Docker's health check opens no TCP connection a sweep would count as traffic. The image's first-start server listens on that socket with `listen_addresses` empty, where the query divides by zero and fails, and a server in crash recovery refuses the query, where `{ tcp: 5432 }` passes both.
+Readiness queries over the server's Unix socket. The image's first-start server listens on that socket with `listen_addresses` empty, where the query divides by zero and fails, and a server in crash recovery refuses the query, where `{ tcp: 5432 }` passes both.
 
 Values of 19.0 the member keeps and writes nowhere:
 - `io_min_workers` 2 and `io_max_workers` 8, which replace the removed `io_workers`

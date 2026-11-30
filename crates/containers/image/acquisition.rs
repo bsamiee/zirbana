@@ -14,7 +14,7 @@ use oci_spec::distribution::{ParseError, Reference};
 use oci_spec::image::{Arch, Digest, Platform};
 use secrecy::ExposeSecret as _;
 use zirbana_docker::{Change, DIGEST, Daemon, Docker, ImageSelector, PIN, Steps, Store, gone};
-use zirbana_document::{DOCKER_AUTH_CONFIG, Digests, ImageBuild, Member, Name, Pin, Refusal, Registry, SOURCE_DATE_EPOCH, Secret, Subject, literal, pin};
+use zirbana_document::{DOCKER_AUTH_CONFIG, Digests, ImageBuild, Member, Name, Pin, Probe, Refusal, Registry, SOURCE_DATE_EPOCH, Secret, Subject, literal, pin};
 
 use crate::ImageError;
 use crate::registry::{AuthConfig, AuthConfigError, Credential};
@@ -135,7 +135,16 @@ pub fn select_acquisitions<'image>(steps: &Steps, images: impl IntoIterator<Item
         | Change::Unchanged { name: _ }
         | Change::Remove { name: _ } => None,
     });
-    let probed = creates.clone().any(|row| row.started && row.gate.as_ref().is_some_and(|gate| gate.probe.is_some())).then(|| Image::from_reference(PIN, DIGEST));
+    let probed = creates
+        .clone()
+        .any(|row| {
+            row.started
+                && row.gate.as_ref().is_some_and(|gate| match gate.probe {
+                    Probe::Http(_) | Probe::Tcp(_) => true,
+                    Probe::Exec(_) => false,
+                })
+        })
+        .then(|| Image::from_reference(PIN, DIGEST));
     let wanted = creates.map(|row| (row.image.name.as_str(), &row.image.digest)).collect::<HashSet<_>>();
     let chosen = images.into_iter().filter(|image| wanted.contains(&(image.name.as_str(), &image.digest))).cloned();
     chosen

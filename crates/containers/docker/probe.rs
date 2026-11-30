@@ -1,18 +1,18 @@
-use core::iter;
 use core::num::NonZero;
-use core::ops::ControlFlow;
 use core::pin::pin;
 use core::time::Duration;
 use std::collections::HashMap;
 use std::io;
 use std::process::Stdio;
 
+use bollard::container::LogOutput;
 use bollard::errors::Error;
-use bollard::models::{ContainerCreateResponse, ContainerState, HealthStatusEnum, HealthcheckResult};
+use bollard::exec::StartExecResults;
+use bollard::models::{ContainerCreateResponse, ExecConfig};
 use bollard::query_parameters::EventsOptions;
-use bollard_stubs::models::HealthConfig;
 use futures::future::Either;
-use futures::{StreamExt as _, TryStreamExt as _, future, stream};
+use futures::{TryStreamExt as _, future};
+use itertools::Itertools as _;
 use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use tokio::io::{AsyncBufReadExt as _, BufReader};
@@ -21,7 +21,7 @@ use tokio::process::Command;
 use tokio::time::Instant;
 use tokio::time::error::Elapsed;
 use validated::Validated;
-use zirbana_document::{Probe, Ready};
+use zirbana_document::{Http, Probe};
 use zirbana_plan::GUEST;
 
 use crate::container::{Gate, Wanted, helper};
@@ -35,66 +35,48 @@ pub const PIN: &str = "quay.io/curl/curl:8.23.0@sha256:3fb7e13e5d179a845c97d7820
 
 pub const DIGEST: &str = zirbana_document::digest(PIN).unwrap();
 
-// --- [MODELS] --------------------------------------------------------------------------
-
-enum Checked {
-    Passed,
-    Ended(Option<HealthcheckResult>),
-    Late(Option<HealthcheckResult>),
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[must_use]
-pub fn gated(ready: Option<&Ready<NonZero<u16>>>) -> (Option<HealthConfig>, Option<Gate>) {
-    let Some(Ready::Probe { probe, within }) = ready else { return (None, None) };
-    let worded = |program: &str, arguments: &[&str], target: String| NEVec::from((program.to_owned(), iter::chain(arguments.iter().copied().map(str::to_owned), [target]).collect()));
-    let words = match probe {
-        Probe::Exec(exec) => return (Some(checked(exec.iter().cloned(), (*within).into())), Some(Gate { within: *within, probe: None })),
-        Probe::Http(http) => worded("curl", &["--globoff", "--fail", "--silent", "--output", "/dev/null"], format!("http://127.0.0.1:{}{}", http.port, http.path.as_ref())),
-        Probe::Tcp(tcp) => worded("nc", &["-z", "127.0.0.1"], tcp.to_string()),
-    };
-    (None, Some(Gate { within: *within, probe: Some(words) }))
+pub fn tried(probe: &Probe<NonZero<u16>>, left: Duration) -> NEVec<String> {
+    let seconds = seconds(left);
+    let worded = |program: &str, arguments: &[&str]| NEVec::from((program.to_owned(), arguments.iter().copied().map(str::to_owned).collect()));
+    match probe {
+        Probe::Exec(exec) => exec.clone(),
+        Probe::Http(Http { port, path }) => worded("curl", &["--globoff", "--fail", "--silent", "--output", "/dev/null", "--max-time", &seconds, &format!("http://127.0.0.1:{port}{}", path.as_ref())]),
+        Probe::Tcp(port) => worded("nc", &["-z", "-w", &seconds, "127.0.0.1", &port.to_string()]),
+    }
 }
 
-pub(crate) fn checked(test: impl IntoIterator<Item = String>, period: Duration) -> HealthConfig {
-    let nanoseconds = i64::try_from(period.as_nanos()).unwrap_or(i64::MAX);
-    HealthConfig { test: Some(iter::chain(["CMD".to_owned()], test).collect()), start_period: Some(nanoseconds), ..HealthConfig::default() }
-}
+pub(crate) fn seconds(left: Duration) -> String { left.as_nanos().div_ceil(Duration::from_secs(1).as_nanos()).to_string() }
 
 pub async fn ready(docker: &Docker, wanted: &Wanted) -> Result<(), NEVec<DockerError>> {
-    async fn helped(docker: &Docker, wanted: &Wanted, words: &NEVec<String>, deadline: Instant) -> Result<Checked, NEVec<DockerError>> {
-        let probed = async |id: &str| -> Result<ControlFlow<Checked>, DockerError> {
-            match docker.start_container(id, None).await {
-                Err(Error::DockerResponseServerError { status_code: 409, message: _ }) => return Ok(ControlFlow::Continue(())),
-                started => started?,
-            }
-            let checks = awaited(docker, id, deadline, healthy);
-            let mut stops = docker.wait_container(&wanted.name, None);
-            match future::select(pin!(checks), stops.try_next()).await {
-                Either::Left((checked, _)) => Ok(ControlFlow::Break(match checked? {
-                    Checked::Ended(last) | Checked::Late(last) => Checked::Late(last),
-                    Checked::Passed => Checked::Passed,
-                })),
-                Either::Right((Ok(Some(_)) | Err(Error::DockerContainerWaitError { error: _, code: _ } | Error::DockerResponseServerError { status_code: 404, message: _ }), _)) =>
-                    Ok(ControlFlow::Continue(())),
-                Either::Right((Ok(None), _)) => Err(DockerError::Unanswered { subject: wanted.name.clone() }),
-                Either::Right((Err(error), _)) => Err(error.into()),
-            }
+    async fn helped(docker: &Docker, probed: &str, kept: Option<(String, String)>, run: String, left: Duration) -> Result<(Option<(String, String)>, Option<String>), DockerError> {
+        let stale = match kept {
+            Some((held, id)) if held == run => return Ok((Some((held, id.clone())), Some(id))),
+            stale => stale,
         };
-        loop {
-            match awaited(docker, &wanted.name, deadline, |state| state.running == Some(true) && state.restarting != Some(true)).await? {
-                Checked::Passed => (),
-                Checked::Ended(_) | Checked::Late(_) => break Ok(Checked::Ended(None)),
-            }
-            let body = helper(&wanted.name, words, deadline.saturating_duration_since(Instant::now()));
-            let ContainerCreateResponse { id, warnings } = docker.create_container(None, body).await.map_err(DockerError::from)?;
-            warned(&id, warnings);
-            let flow = Validated::from(probed(&id).await).map2(Validated::from(discarded(docker, &id).await), |ran, ()| ran).ok()?;
-            if let ControlFlow::Break(checked) = flow {
-                break Ok(checked);
-            }
+        if let Some((_, id)) = stale {
+            discarded(docker, &id).await?;
         }
+        let ContainerCreateResponse { id, warnings } = docker.create_container(None, helper(probed, left)).await?;
+        warned(&id, warnings);
+        let started = match docker.start_container(&id, None).await {
+            Err(Error::DockerResponseServerError { status_code: 409, message: _ }) => None,
+            started => started.map(|()| Some(id.clone()))?,
+        };
+        Ok((Some((run, id)), started))
+    }
+    async fn ran(docker: &Docker, container: &str, words: &NEVec<String>) -> Result<Option<(i64, String)>, DockerError> {
+        let config = ExecConfig { attach_stdout: Some(true), attach_stderr: Some(true), cmd: Some(words.iter().cloned().collect()), ..ExecConfig::default() };
+        let made = match docker.create_exec(container, config).await {
+            Err(Error::DockerResponseServerError { status_code: 404 | 409, message: _ }) => return Ok(None),
+            made => made?,
+        };
+        let StartExecResults::Attached { output, input: _ } = docker.start_exec(&made.id, None).await? else { return Err(DockerError::Unanswered { subject: container.to_owned() }) };
+        let said = output.map_ok(|said| LogOutput::into_bytes(said).to_vec()).try_concat().await?;
+        let status = docker.inspect_exec(&made.id).await?.exit_code.ok_or_else(|| DockerError::Unanswered { subject: container.to_owned() })?;
+        Ok(Some((status, String::from_utf8_lossy(&said).trim_end().to_owned())))
     }
     async fn forwarded(docker: &Docker, container: &str) -> Result<(), DockerError> {
         async fn answered(published: &[(String, u16)]) -> Result<bool, DockerError> {
@@ -126,47 +108,67 @@ pub async fn ready(docker: &Docker, wanted: &Wanted) -> Result<(), NEVec<DockerE
         Ok(())
     }
     let Some(Gate { within, probe }) = &wanted.gate else { return Ok(()) };
-    let deadline = Instant::now() + Duration::from(*within);
-    let unready = |reason: Unready| DockerError::Unready { name: wanted.name.clone(), reason };
-    let (test, checked) = match probe {
-        None => {
-            let test = wanted.body.healthcheck.as_ref().and_then(|check| check.test.as_deref()).and_then(|test| test.get(1..)).unwrap_or_default();
-            (test.to_vec(), awaited(docker, &wanted.name, deadline, healthy).await?)
-        }
-        Some(words) => (words.iter().cloned().collect(), helped(docker, wanted, words, deadline).await?),
-    };
-    let reason = match checked {
-        Checked::Passed => None,
-        Checked::Ended(_) => Some(Unready::Exited),
-        Checked::Late(Some(HealthcheckResult { start: _, end: _, exit_code: Some(status), output })) => Some(Unready::Failed { command: test.join(" "), status, said: output }),
-        Checked::Late(Some(HealthcheckResult { start: _, end: _, exit_code: None, output: _ }) | None) => Some(Unready::Unprobed),
-    };
-    reason.map_or(Ok(()), |reason| Err(unready(reason)))?;
-    let forwarding = tokio::time::timeout_at(deadline, forwarded(docker, &wanted.name)).await;
-    Ok(forwarding.map_err(|Elapsed { .. }| unready(Unready::Unforwarded)).flatten()?)
-}
-
-fn healthy(state: &ContainerState) -> bool { state.health.as_ref().and_then(|health| health.status) == Some(HealthStatusEnum::HEALTHY) }
-
-async fn awaited(docker: &Docker, container: &str, deadline: Instant, passed: fn(&ContainerState) -> bool) -> Result<Checked, DockerError> {
-    let unanswered = || DockerError::Unanswered { subject: container.to_owned() };
-    let current = async || Ok::<_, DockerError>(inspect_container(docker, container).await?.map(|held| held.state.unwrap_or_default()));
-    let last = |state: Option<ContainerState>| state.and_then(|held| held.health?.log?.pop());
-    let judged = |state: Option<ContainerState>| match state {
-        Some(held) if passed(&held) => Some(Checked::Passed),
-        Some(held) if held.running == Some(true) => None,
-        held @ (Some(_) | None) => Some(Checked::Ended(last(held))),
-    };
-    let first = current().await?;
-    let recorded = first.as_ref().and_then(|held| held.started_at.as_deref());
-    let started = recorded.map(str::parse::<Timestamp>).transpose().map_err(|source| DockerError::Started { container: container.to_owned(), source })?;
+    let name = wanted.name.as_str();
+    let begun = Instant::now();
+    let ends = begun + Duration::from(*within);
+    let unanswered = || DockerError::Unanswered { subject: name.to_owned() };
+    let state = async || Ok::<_, DockerError>(inspect_container(docker, name).await?.and_then(|held| held.state).unwrap_or_default());
+    let recorded = state().await?.started_at;
+    let started = recorded.as_deref().map(str::parse::<Timestamp>).transpose().map_err(|source| DockerError::Started { container: name.to_owned(), source })?;
     let since = started.map(|at| format!("{}.{:09}", at.as_second(), at.subsec_nanosecond()));
-    let events = ["start", "die", "health_status"].map(str::to_owned).to_vec();
-    let filters = Some(HashMap::from([("container".to_owned(), vec![container.to_owned()]), ("event".to_owned(), events)]));
-    let woken = docker.events(Some(EventsOptions { since, filters, ..EventsOptions::default() })).map_err(DockerError::from).and_then(async |_| current().await);
-    let decided = stream::once(core::future::ready(Ok(first))).chain(woken).try_filter_map(async |held| Ok(judged(held)));
-    match tokio::time::timeout_at(deadline, pin!(decided).try_next()).await {
-        Ok(decided) => decided?.ok_or_else(unanswered),
-        Err(Elapsed { .. }) => Ok(Checked::Late(last(current().await?))),
-    }
+    let filters = Some(HashMap::from([("container".to_owned(), vec![name.to_owned()]), ("event".to_owned(), ["start", "die"].map(str::to_owned).to_vec())]));
+    let mut events = pin!(docker.events(Some(EventsOptions { since, filters, ..EventsOptions::default() })));
+    let (mut kept, mut last, mut next) = (None, None, begun);
+    let gated = loop {
+        let held = state().await?;
+        let run = match (held.running, held.restarting) {
+            (Some(true), Some(true)) => None,
+            (Some(true), Some(false) | None) => Some(held.started_at.unwrap_or_default()),
+            (Some(false) | None, _) => break Err(Unready::Exited),
+        };
+        let trying = Instant::now();
+        let due = run.clone().filter(|_| trying >= next);
+        let words = tried(probe, ends.saturating_duration_since(trying));
+        let at = match (due.clone(), probe) {
+            (None, _) => None,
+            (Some(_), Probe::Exec(_)) => Some(name.to_owned()),
+            (Some(current), Probe::Http(_) | Probe::Tcp(_)) => {
+                let (helping, at) = helped(docker, name, kept.take(), current, ends.saturating_duration_since(trying)).await?;
+                kept = helping;
+                at
+            }
+        };
+        let outcome = match (due, at) {
+            (Some(_), Some(at)) => Some(tokio::time::timeout_at(ends, ran(docker, &at, &words)).await),
+            (Some(_), None) => Some(Ok(Ok(None))),
+            (None, _) => None,
+        };
+        let now = Instant::now();
+        let fits = ends.checked_sub(now.duration_since(trying)).map(|latest| (now + begun.elapsed()).min(latest)).filter(|fits| *fits > now);
+        let failed = |status, said| Unready::Failed { command: words.iter().join(" "), status, said: Some(said) };
+        match (outcome, fits) {
+            (None, _) => (),
+            (Some(Err(Elapsed { .. })), _) => break Err(last.unwrap_or(Unready::Unprobed)),
+            (Some(Ok(Err(failure))), _) => return Err(NEVec::new(failure)),
+            (Some(Ok(Ok(None))), _) => next = ends,
+            (Some(Ok(Ok(Some((0, _))))), _) => break Ok(()),
+            (Some(Ok(Ok(Some((status, said))))), Some(fits)) => (next, last) = (fits, Some(failed(status, said))),
+            (Some(Ok(Ok(Some((status, said))))), None) => break Err(failed(status, said)),
+        }
+        let alarm = run.map_or(ends, |_| next);
+        match tokio::time::timeout_at(ends, future::select(events.try_next(), pin!(tokio::time::sleep_until(alarm)))).await {
+            Err(Elapsed { .. }) => break Err(last.unwrap_or(Unready::Unprobed)),
+            Ok(Either::Left((Ok(Some(_)), _))) => next = Instant::now(),
+            Ok(Either::Right(((), _))) => (),
+            Ok(Either::Left((Ok(None), _))) => return Err(NEVec::new(unanswered())),
+            Ok(Either::Left((Err(failure), _))) => return Err(NEVec::new(failure.into())),
+        }
+    };
+    let removed = match kept {
+        Some((_, helper)) => discarded(docker, &helper).await,
+        None => Ok(()),
+    };
+    Validated::from(gated.map_err(|reason| DockerError::Unready { name: name.to_owned(), reason })).map2(Validated::from(removed), |(), ()| ()).ok()?;
+    let forwarding = tokio::time::timeout_at(ends, forwarded(docker, name)).await;
+    Ok(forwarding.map_err(|Elapsed { .. }| DockerError::Unready { name: name.to_owned(), reason: Unready::Unforwarded }).flatten()?)
 }

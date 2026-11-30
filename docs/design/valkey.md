@@ -28,8 +28,7 @@ Valkey runs its official image by digest, configured by command arguments, varia
 - Under `'cluster'` the file is a Secret of the instance mounted at `/etc/valkey`, `--aclfile` naming `/etc/valkey/users.acl`, so a rescheduled pod with no volume starts with every user
 - Default user's line is `user default on #<sha256 of a generated password> ~* &* +@all`, ended by a newline
 - `nopass` default users serve any client, so the generated password guards the server from its first start
-- Container variable `VALKEYCLI_AUTH` holds that password, and readiness is `{ exec: ['valkey-cli', '-s', '/tmp/valkey.sock', '-e', 'ping'] }`
-- Server listens on `--unixsocket /tmp/valkey.sock` beside its port, so Docker's health check opens no TCP connection a sweep would count as traffic
+- Container variable `VALKEYCLI_AUTH` holds that password, and readiness is `{ exec: ['valkey-cli', '-e', 'ping'] }`
 - `PING` answers `-LOADING` while a dataset loads, where a TCP accept passes and every share command answers `-LOADING`
 - `valkey-cli ping` exits 0 under `-NOAUTH`, `WRONGPASS`, and `-LOADING`, where `-e` exits 1 under each
 

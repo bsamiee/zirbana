@@ -274,7 +274,7 @@ Kept images:
 - Under `'cluster'` it is a namespace
 - `plan` refuses a copy past its machines' memory or free disk, printing how many fit
 - First pushes make it, the `preview` job reconciles it at each push, and close or housekeeping removes it
-- It is `expiring('3d', { renew: 'activity' })`
+- It is `expiring('3d', { renew: 'activity' })`, one deadline of the whole copy, renewed by requests Traefik serves on its routes, its reconciles, and acts
 - Its database is its `structure` applied fresh, or its `once: 'release'` then `once: 'seed'` tasks
 - Production rows reach no copy until a masking value exists
 

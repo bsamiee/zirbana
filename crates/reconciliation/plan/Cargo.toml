@@ -18,7 +18,6 @@ hmac-sha256.workspace = true
 itertools.workspace = true
 nonempty-collections.workspace = true
 secrecy.workspace = true
-serde_jcs.workspace = true
 thiserror.workspace = true
 url.workspace = true
 zirbana-document.workspace = true

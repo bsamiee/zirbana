@@ -349,7 +349,7 @@ Each run trims the engine folder first, whatever Docker answers:
 
 It then reads Docker at the engine's endpoint:
 - It reads every container labelled `zirbana.lifetime=expiring` and its own folder's `zirbana.folder`, whatever its backend
-- It renews each that renews by activity from the bytes it received, and deletes each past its deadline, cause `Expired`
+- It renews each that renews by activity from the connections it accepted, and deletes each past its deadline, cause `Expired`
 - Each renewal and deletion runs under the container's lock file, its deadline read again there
 - Container labelled `zirbana.end=pause` past its deadline is paused in place of its deletion, an `Update` with cause `Expired`
 - Expired container a systemd unit holds loses its unit first, so no start of the unit finds it gone
@@ -365,7 +365,8 @@ It then reads Docker at the engine's endpoint:
 - Object labelled `zirbana.session` with no `zirbana.engine` or `zirbana.folder` is kept, since the engine writes each of them on every session object
 - Object's `zirbana.engine` names the one socket that owns it, `session/<version>.sock`, so no label of a creator process is needed
 - It removes each container labelled `zirbana.project=helper` made before the previous run that Docker lists created, exited, or dead
-- Helper's own command ends it, a probe's sleep with its gate and a closure reading's tool with its reading, so a running helper stays
+- Helper's own command ends it: a probe's sleep with its gate, a connection count's `nft` with its listing, a closure reading's tool with its reading
+- Running helper so stays
 - Containers go by force with their anonymous volumes, then networks, then volumes
 - Failed renewal ends no run: every container is still judged and removed, and each renewal's failure joins the report
 - Deadline file that does not decode is reported, and its container falls back to its label

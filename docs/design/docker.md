@@ -53,7 +53,7 @@ Each call waits for the head of its answer, and `bollard` bounds the transport's
 | [INDEX] | [CALL]                          | [WAITS]                                                 |
 | :-----: | :------------------------------ | :------------------------------------------------------ |
 |  [01]   | Any call                        | 120 seconds, `bollard`'s default                        |
-|  [02]   | Wait on an exit or on `healthy` | Its `within` alone, since Docker sends the head at once |
+|  [02]   | Wait on an exit, event, or exec | Its `within` alone, since Docker sends the head at once |
 |  [03]   | Stop                            | 120 seconds and the container's `StopTimeout`           |
 |  [04]   | Image build                     | 30 minutes with no status of its solve                  |
 
@@ -367,7 +367,7 @@ Operations the diff yields beside each container's:
 - Each development part an `up` holds is so no orphan
 - Merge that deletes a row is the stated act that ends a stable container, and delivery is one merge
 - `Create` of each network a wanted container joins, and `Delete` of a network of its project that no wanted or session-held container joins
-- Image is a resource of `docker`, its `Create` a pull: one per image a create or a replacement needs, the probe helper's at its pin's digest
+- Image is a resource of `docker`, its `Create` a pull: one per image a create or a replacement needs, the probe helper's at its pin's digest for an `{ http }` or `{ tcp }` gate
 - Pull of a reference by tag names its tag, `latest` where its text named none, since Docker pulls every tag of a repository whose reference names neither
 
 ## [09]-[APPLY]

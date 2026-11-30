@@ -106,8 +106,8 @@ syn = { version = "3.0.10", default-features = false, features = ["full", "parsi
 bollard = { version = "=0.21.1", default-features = false }  # Docker Engine API through a custom transport, which needs no feature, and `buildkit_providerless` off so `bollard-stubs` reaches no crate doing I/O
 bollard-stubs = { version = "=1.53.1-rc.29.3.1", default-features = false }  # Docker's request and inspect models, at the release `bollard` pins, which the planner fills and reads with no client
 http-auth = { version = "0.1.10", default-features = false }  # Challenges of a registry's `WWW-Authenticate` parsed into their scheme, realm, service, and scope
+ipnet = { version = "2.12.3", default-features = false, features = ["std"] }  # A container network's subnet from the address and prefix length Docker's inspect states, written as nftables reads a prefix
 oci-spec = { version = "0.10.0", default-features = false, features = ["distribution", "image"] }  # An image reference parsed into registry, repository, and tag or digest, and a pushed manifest decoded, as the OCI specifications state them
-procfs-core = { version = "0.18.0", default-features = false }  # The TCP connections a container's network namespace accepted, read from its `/proc/net/snmp` text with no clock or I/O of its own
 regex-syntax = { version = "0.8.12", default-features = false }  # Docker's `name` filters, a Go regular expression, built from an object's literal prefix
 
 # --- [BUILDKIT]

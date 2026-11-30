@@ -87,8 +87,9 @@ What each thing becomes under `'cluster'`:
 - Sessions renew annotation `zirbana.session` on each ephemeral Pod they hold every 10 seconds, and housekeeping deletes one renewed over 60 seconds ago
 - So a session that ends or dies ends its Pods on every node, as its last connection ends a container under Docker
 - It calls as that node's kubelet, which NodeRestriction lets read and delete Pods bound to its own node, so no node holds another credential
-- Renewal of an expiring Pod counts bytes it received from any address but its node's, read from its own iptables rule in a chain of the baseline's
-- Each rule matches its Pod's address and every source but its node's, and its counters outlive each connection, where conntrack's end with their flow
+- Renewal of an expiring Pod counts SYN-ACKs it sent to any address but its node's, read from its own iptables rule in a chain of the baseline's
+- Each rule matches its Pod's address and every destination but its node's, and its counters outlive each connection, unlike conntrack's
+- So a connection held open renews nothing after its opening, as under Docker
 - Kubelet probes reach a Pod from its node's address, so leaving that address out keeps the meaning of activity under both values of `scheduling`
 - Pods take `activeDeadlineSeconds` once and can then only lower it, so no Pod takes one and its deadline sits in its node's file and the engine's record
 - Daemons stay a systemd unit, since each has a command and no image and a K3s node runs systemd

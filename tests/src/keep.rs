@@ -82,12 +82,9 @@ fn kept(start: Start, restart: Restart) -> Result<Keep, Refusal> {
 #[case::notify(r#","keep":{"ready":"notify"}"#, &[Field::Ready])]
 #[case::request_naming_no_port_of_a_container_stating_none(r#","keep":{"ready":{"http":"/health"}}"#, &[Field::Ready])]
 #[case::request_naming_no_port_of_a_container_stating_one(r#","port":8080,"keep":{"ready":{"http":"/health"}}"#, &[])]
-#[case::command_probe_within_dockers_start_interval(r#","keep":{"ready":{"exec":["true"],"within":"5s"}}"#, &[Field::Within])]
-#[case::command_probe_within_a_microsecond_past_dockers_start_interval(r#","keep":{"ready":{"exec":["true"],"within":"5s 1us"}}"#, &[])]
-#[case::port_probe_within_dockers_start_interval(r#","keep":{"ready":{"tcp":7700,"within":"5s"}}"#, &[Field::Within])]
-#[case::command_probe_within_the_last_microsecond_docker_counts(r#","keep":{"ready":{"exec":["true"],"within":"9007199254740us"}}"#, &[])]
-#[case::command_probe_within_one_microsecond_past(r#","keep":{"ready":{"exec":["true"],"within":"9007199254741us"}}"#, &[Field::Within])]
-#[case::port_probe_within_past_what_a_command_probe_counts(r#","keep":{"ready":{"tcp":7700,"within":"105d"}}"#, &[])]
+#[case::command_probe_within_a_second(r#","keep":{"ready":{"exec":["true"],"within":"1s"}}"#, &[])]
+#[case::port_probe_within_part_of_a_second(r#","keep":{"ready":{"tcp":7700,"within":"500ms"}}"#, &[])]
+#[case::command_probe_within_105_days(r#","keep":{"ready":{"exec":["true"],"within":"105d"}}"#, &[])]
 #[case::signal_other_than_term(r#","keep":{"stop":{"signal":"INT"}}"#, &[])]
 fn docker_refuses_of_a_container_on_either_host_what_it_cannot_honor(#[case] fields: &str, #[case] faults: &[Field], #[values(Os::Macos, Os::Linux)] system: Os) -> Outcome {
     let want = unhonored(Kind::Container, "search", faults, Supervisor::Docker, &Subject::Local)?;

@@ -2,13 +2,14 @@ use core::assert_matches;
 use core::convert::identity;
 use core::net::Ipv4Addr;
 use core::num::NonZero;
+use core::time::Duration;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::slice;
 
 use bollard_stubs::models::{
-    ContainerConfig, ContainerCreateBody, ContainerInspectResponse, ContainerState, ContainerStateStatusEnum, ContainerSummary, ContainerUpdateBody, EndpointSettings, HostConfig, HostConfigLogConfig,
-    Mount, MountType, Network, NetworkCreateRequest, NetworkSettings, NetworkingConfig, PortBinding, RestartPolicy, RestartPolicyNameEnum,
+    ContainerConfig, ContainerCreateBody, ContainerInspectResponse, ContainerState, ContainerStateStatusEnum, ContainerSummary, ContainerUpdateBody, EndpointSettings, HealthConfig, HostConfig,
+    HostConfigLogConfig, Mount, MountType, Network, NetworkCreateRequest, NetworkSettings, NetworkingConfig, PortBinding, RestartPolicy, RestartPolicyNameEnum,
 };
 use jiff::Timestamp;
 use nonempty_collections::{NEVec, nev};
@@ -19,7 +20,8 @@ use rstest::rstest;
 use serde_json::error::Category;
 use serde_json::{Value, json};
 use zirbana_docker::{
-    Change, Daemon, DockerError, Gateway, Held, Holder, ImageSelector, Project, ProjectObservation, Record, Steps, Store, Wanted, allocated, config_hash, endpoint, outdated, planned, project, wanted,
+    Change, Daemon, DockerError, Gateway, Held, Holder, ImageSelector, Project, ProjectObservation, Record, Steps, Store, Wanted, allocated, config_hash, endpoint, outdated, planned, project, tried,
+    wanted,
 };
 use zirbana_document::{Container, Digests, DocumentError, Member, Name, Os, Refusal, Registry};
 use zirbana_image::{AuthConfig, AuthConfigError, Authenticated, Image, ImageError, ImageSource, RegistryAuth, resolve_images, select_acquisitions, want_registry};
@@ -153,14 +155,15 @@ fn restarting(name: RestartPolicyNameEnum, retries: i64) -> RestartPolicy { Rest
 // --- [BODIES]
 
 #[rstest]
-#[case::linux(Os::Linux, Some(vec!["host.docker.internal:172.17.0.1".to_owned()]), "f58408f811bcc56a1e6f12371cc6c4b33462693b52ee01baa235d9b510e2c308")]
-#[case::mac(Os::Macos, None, "02e3bb21ab99acaabd7cf1240668c0e50125e88cb0d7cae70d0958159395663f")]
+#[case::linux(Os::Linux, Some(vec!["host.docker.internal:172.17.0.1".to_owned()]), "a3e41658c7f3a4699b03844306fe3ad35d11518574603f210e4ed480705ffe88")]
+#[case::mac(Os::Macos, None, "7162e0c0f77b8d858c76263bc1c67c64d994554e144fab8231392e4752dd76cd")]
 fn bare_container_reaches_docker_named_labelled_and_kept_by_the_defaults_of_this_product(#[case] system: Os, #[case] extra_hosts: Option<Vec<String>>, #[case] hash: &str) -> Result<(), Failure> {
     let alias = EndpointSettings { aliases: Some(vec!["search".to_owned()]), ..EndpointSettings::default() };
     let want = Wanted {
         name: SEARCH.to_owned(),
         body: ContainerCreateBody {
             image: Some(IMAGE.to_owned()),
+            healthcheck: Some(HealthConfig { test: Some(vec!["NONE".to_owned()]), ..HealthConfig::default() }),
             stop_timeout: Some(10),
             labels: Some(labels([("zirbana.project", PROJECT), ("zirbana.name", "container:search"), ("zirbana.config-hash", hash), ("zirbana.image", DIGEST), ("zirbana.lifetime", "stable")])),
             networking_config: Some(NetworkingConfig { endpoints_config: Some(HashMap::from([("zirbana.tools.local".to_owned(), alias)])) }),
@@ -321,7 +324,7 @@ fn held_container_is_planned_from_its_labels_and_the_settings_docker_changes_in_
 #[rstest]
 #[case::started_and_probed_by_its_helper(r#","keep":{"ready":{"tcp":8080}}"#, &[(IMAGE, DIGEST), (PIN, "sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93")])]
 #[case::left_stopped(r#","keep":{"start":"manual","ready":{"tcp":8080}}"#, &[(IMAGE, DIGEST)])]
-#[case::probed_by_its_health_check(r#","keep":{"ready":{"exec":["true"]}}"#, &[(IMAGE, DIGEST)])]
+#[case::probed_in_itself(r#","keep":{"ready":{"exec":["true"]}}"#, &[(IMAGE, DIGEST)])]
 fn first_container_of_a_project_takes_its_pulls_and_network_before_it(#[case] fields: &str, #[case] pulls: &[(&str, &str)]) -> Result<(), Failure> {
     let search = search(fields, Os::Linux)?;
     let pulled = pulls.iter().map(|(name, digest)| Image::from_reference(name, digest)).collect::<Vec<_>>();
@@ -487,7 +490,7 @@ fn engines_registry_is_pulled_at_its_pin_and_publishes_on_loopback_alone_over_it
     let volume = Mount { target: Some("/var/lib/registry".to_owned()), source: Some("zirbana.registry.distribution".to_owned()), typ: Some(MountType::VOLUME), ..Mount::default() };
     let host = wanted.body.host_config.clone().unwrap_or_default();
     let labelled = |key: &str| wanted.body.labels.as_ref().and_then(|labels| labels.get(key)).cloned();
-    let probed = wanted.gate.as_ref().and_then(|gate| gate.probe.as_ref()).map(|probe| probe.last().clone());
+    let probed = wanted.gate.as_ref().map(|gate| tried(&gate.probe, Duration::from_secs(1)).last().clone());
     assert_eq!(
         (wanted.name.as_str(), &wanted.image, wanted.started, host.port_bindings, host.mounts, host.log_config, labelled("zirbana.project"), probed),
         (

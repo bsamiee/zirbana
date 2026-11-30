@@ -4494,16 +4494,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "procfs-core"
-version = "0.18.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e6401bf7b6af22f78b563665d15a22e9aef27775b79b149a66ca022468a4e405"
-dependencies = [
- "bitflags 2.13.2",
- "hex",
-]
-
-[[package]]
 name = "prodash"
 version = "31.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7207,11 +7197,11 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "ipnet",
  "itertools",
  "jiff 1.0.3",
  "nonempty-collections",
  "oci-spec",
- "procfs-core",
  "regex-syntax",
  "reqwest",
  "rustix",
@@ -7394,7 +7384,6 @@ dependencies = [
  "itertools",
  "nonempty-collections",
  "secrecy",
- "serde_jcs",
  "thiserror 2.0.21",
  "url",
  "zirbana-document",

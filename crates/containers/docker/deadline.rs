@@ -1,27 +1,40 @@
 use core::hash::BuildHasher;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::path::Path;
 
 use bollard::container::{AttachContainerResults, LogOutput};
 use bollard::query_parameters::{AttachContainerOptions, CreateImageOptions};
-use bollard_stubs::models::{ContainerCreateBody, ContainerCreateResponse, ContainerSummary, ContainerSummaryStateEnum, HostConfig};
+use bollard_stubs::models::{ContainerCreateBody, ContainerCreateResponse, ContainerSummary, ContainerSummaryStateEnum, EndpointSettings, HostConfig};
 use futures::{TryStreamExt as _, future};
+use ipnet::IpNet;
+use itertools::Itertools as _;
 use jiff::Timestamp;
 use nonempty_collections::{IntoNonEmptyIterator as _, NEVec, NonEmptyIterator as _};
-use procfs_core::FromBufRead as _;
-use procfs_core::net::Snmp;
+use serde::de::IgnoredAny;
 use tokio::task;
 use validated::Validated;
 use zirbana_document::{Duration, Logs, read};
 
 use crate::DockerError;
-use crate::container::log_config;
-use crate::convergence::{discarded, gone, identified, warned};
+use crate::container::{log_config, unchecked};
+use crate::convergence::{discarded, gone, identified, inspect_container, warned};
 use crate::download::staged;
 use crate::endpoint::Docker;
-use crate::probe::PIN;
 use crate::project::{Label, Project, labelled, labels};
+
+// --- [CONSTANTS] -----------------------------------------------------------------------
+
+const COUNTER: &str = "registry.k8s.io/kube-proxy:v1.38.0-beta.0@sha256:31d8eda976fba14e22fb0c1863b728b70d9f23e0b8be635ff2613f6d2d16b930";
+
+const COUNTED: &str = r#"for link in /sys/class/net/*; do link=${link##*/}; [ "$link" = lo ] || devices="${devices:+$devices, }\"$link\""; done
+{
+    echo 'add table netdev zirbana'
+    echo 'add counter netdev zirbana accepted'
+    [ -z "$devices" ] || printf '%s\n' "add chain netdev zirbana egress { type filter hook egress devices = { $devices } priority 0; policy accept; }" \
+        'flush chain netdev zirbana egress' "$RULES"
+    echo 'list counter netdev zirbana accepted'
+} | nft --json --file -"#;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -72,28 +85,72 @@ pub async fn held(file: &Path) -> Result<Option<Record>, DockerError> {
 
 pub async fn renewed(docker: &Docker, file: &Path, container: &ContainerSummary, now: Timestamp) -> Result<Option<Record>, NEVec<DockerError>> {
     async fn accepted(docker: &Docker, id: &str, state: Option<ContainerSummaryStateEnum>) -> Result<Option<u64>, DockerError> {
+        #[derive(serde::Deserialize)]
+        struct Listing {
+            nftables: (IgnoredAny, Listed),
+        }
+        #[derive(serde::Deserialize)]
+        struct Listed {
+            counter: Counter,
+        }
+        #[derive(serde::Deserialize)]
+        struct Counter {
+            packets: u64,
+        }
+        fn ruled(container: &str, networks: &HashMap<String, EndpointSettings>) -> Result<String, DockerError> {
+            let parsed = |address: &str, length: i64| {
+                let prefixed = format!("{address}/{length}");
+                prefixed.parse::<IpNet>().map_err(|source| DockerError::Addressed { container: container.to_owned(), address: prefixed, source })
+            };
+            let stated = |text: Option<&String>| text.filter(|held| !held.is_empty()).map(String::to_owned);
+            let held = networks.values().flat_map(|endpoint| {
+                [
+                    (stated(endpoint.ip_address.as_ref()), endpoint.ip_prefix_len.unwrap_or_default(), stated(endpoint.gateway.as_ref()), 32),
+                    (stated(endpoint.global_ipv6_address.as_ref()), endpoint.global_ipv6_prefix_len.unwrap_or_default(), stated(endpoint.ipv6_gateway.as_ref()), 128),
+                ]
+            });
+            let (subnets, gateways): (Vec<_>, Vec<_>) = held.map(|(address, length, gateway, host)| (address.map(|at| parsed(&at, length)), gateway.map(|at| parsed(&at, host)))).unzip();
+            let subnets = subnets.into_iter().flatten().map_ok(|subnet| subnet.trunc()).collect::<Result<BTreeSet<_>, _>>()?;
+            let gateways = gateways.into_iter().flatten().collect::<Result<BTreeSet<_>, _>>()?;
+            let family = |net: &IpNet| match net {
+                IpNet::V4(_) => "ip",
+                IpNet::V6(_) => "ip6",
+            };
+            let to = gateways.iter().into_group_map_by(|gateway| family(gateway)).into_iter().map(|(at, addresses)| (at, "", addresses.into_iter().map(IpNet::addr).join(", ")));
+            let inside = subnets.iter().into_group_map_by(|subnet| family(subnet)).into_iter().map(|(at, prefixes)| (at, "!= ", prefixes.into_iter().join(", ")));
+            let counted = "tcp flags & (syn | ack) == syn | ack counter name accepted";
+            Ok(to.chain(inside).sorted().map(|(at, not, set)| format!("add rule netdev zirbana egress {at} daddr {not}{{ {set} }} {counted}")).join("\n"))
+        }
         if state != Some(ContainerSummaryStateEnum::RUNNING) {
             return Ok(None);
         }
-        if gone(docker.inspect_image(PIN).await)?.is_none() {
-            docker.create_image(Some(CreateImageOptions { from_image: Some(PIN.to_owned()), ..CreateImageOptions::default() }), None, None).try_for_each(async |_| Ok(())).await?;
+        if gone(docker.inspect_image(COUNTER).await)?.is_none() {
+            docker.create_image(Some(CreateImageOptions { from_image: Some(COUNTER.to_owned()), ..CreateImageOptions::default() }), None, None).try_for_each(async |_| Ok(())).await?;
         }
+        let networks = inspect_container(docker, id).await?.and_then(|held| held.network_settings?.networks).unwrap_or_default();
         let body = ContainerCreateBody {
-            image: Some(PIN.to_owned()),
-            cmd: Some(["cat", "/proc/net/snmp"].map(str::to_owned).to_vec()),
+            image: Some(COUNTER.to_owned()),
+            env: Some(vec![format!("RULES={}", ruled(id, &networks)?)]),
+            entrypoint: Some(["sh", "-c", COUNTED].map(str::to_owned).to_vec()),
+            healthcheck: Some(unchecked()),
             labels: Some(labels(&Project::Helper)),
-            host_config: Some(HostConfig { network_mode: Some(format!("container:{id}")), log_config: Some(log_config(Logs::default())), ..HostConfig::default() }),
+            host_config: Some(HostConfig {
+                network_mode: Some(format!("container:{id}")),
+                cap_add: Some(vec!["NET_ADMIN".to_owned()]),
+                log_config: Some(log_config(Logs::default())),
+                ..HostConfig::default()
+            }),
             ..ContainerCreateBody::default()
         };
         let ContainerCreateResponse { id: helper, warnings } = docker.create_container(None, body).await?;
         warned(&helper, warnings);
         let read = async {
-            let attached = AttachContainerOptions { stream: true, stdout: true, ..AttachContainerOptions::default() };
+            let attached = AttachContainerOptions { stream: true, stdout: true, stderr: true, ..AttachContainerOptions::default() };
             let AttachContainerResults { output, input: _ } = docker.attach_container(&helper, Some(attached)).await?;
             docker.start_container(&helper, None).await?;
             let printed = output.map_ok(|said| LogOutput::into_bytes(said).to_vec()).try_concat().await?;
-            let snmp = Snmp::from_buf_read(printed.as_slice()).map_err(|source| DockerError::Counted { container: id.to_owned(), source })?;
-            Ok::<_, DockerError>(snmp.tcp_passive_opens)
+            let listing = read::<Listing>(&printed).map_err(|source| DockerError::Counted { container: id.to_owned(), said: String::from_utf8_lossy(&printed).trim_end().to_owned(), source })?;
+            Ok::<_, DockerError>(listing.nftables.1.counter.packets)
         };
         let counted = read.await;
         let removed = discarded(docker, &helper).await;

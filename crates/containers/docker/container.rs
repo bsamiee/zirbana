@@ -4,8 +4,8 @@ use core::{fmt, iter};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bollard_stubs::models::{
-    ContainerCreateBody, ContainerInspectResponse, ContainerUpdateBody, EndpointSettings, HostConfig, HostConfigLogConfig, Mount, MountType, NetworkingConfig, PortBinding, RestartPolicy,
-    RestartPolicyNameEnum,
+    ContainerCreateBody, ContainerInspectResponse, ContainerUpdateBody, EndpointSettings, HealthConfig, HostConfig, HostConfigLogConfig, Mount, MountType, NetworkingConfig, PortBinding,
+    RestartPolicy, RestartPolicyNameEnum,
 };
 use hmac_sha256::Hash;
 use itertools::Itertools as _;
@@ -14,7 +14,8 @@ use nonempty_collections::{IntoNonEmptyIterator as _, NEBTreeSet, NEVec, NonEmpt
 use oci_spec::image::Digest;
 use secrecy::ExposeSecret as _;
 use zirbana_document::{
-    Attempts, Category, Container, Duration, Id, Kind, Lifetime, LifetimeDiscriminants, Logs, Member, Name, Refusal, Restart, Routing, Service, Size, Start, Stop, Subject, Upload, interface,
+    Attempts, Category, Container, Duration, Id, Kind, Lifetime, LifetimeDiscriminants, Logs, Member, Name, Probe, Ready, Refusal, Restart, Routing, Service, Size, Start, Stop, Subject, Upload,
+    interface,
 };
 use zirbana_plan::{Front, InstancePort, Keep};
 
@@ -34,7 +35,7 @@ pub struct ImageSelector {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Gate {
     pub within: Duration,
-    pub probe: Option<NEVec<String>>,
+    pub probe: Probe<NonZero<u16>>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -69,17 +70,18 @@ pub struct Formed<'record> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[must_use]
-pub fn helper(probed: &str, probe: &NEVec<String>, left: core::time::Duration) -> ContainerCreateBody {
-    let seconds = left.as_nanos().div_ceil(core::time::Duration::from_secs(1).as_nanos()).to_string();
+pub fn helper(probed: &str, left: core::time::Duration) -> ContainerCreateBody {
     ContainerCreateBody {
         image: Some(crate::probe::PIN.to_owned()),
-        cmd: Some(vec!["sleep".to_owned(), seconds]),
-        healthcheck: Some(crate::probe::checked(probe.iter().cloned(), left)),
+        cmd: Some(vec!["sleep".to_owned(), crate::probe::seconds(left)]),
+        healthcheck: Some(unchecked()),
         labels: Some(labels(&Project::Helper)),
         host_config: Some(HostConfig { network_mode: Some(format!("container:{probed}")), log_config: Some(log_config(Logs::default())), ..HostConfig::default() }),
         ..ContainerCreateBody::default()
     }
 }
+
+pub(crate) fn unchecked() -> HealthConfig { HealthConfig { test: Some(vec!["NONE".to_owned()]), ..HealthConfig::default() } }
 
 pub(crate) fn log_config(Logs { max_size: Size(size), max_files }: Logs) -> HostConfigLogConfig {
     let options = [("max-size", size.to_string()), ("max-file", max_files.to_string()), ("tag", "{{.Name}}".to_owned()), ("labels", format!("{},{}", Label::Project, Label::Name))];
@@ -212,7 +214,10 @@ pub fn created<I>(
         Lifetime::Expiring { time, renew } => (renew.map(|renew| (renew, time)), None),
         Lifetime::Stable => (None, None),
     };
-    let (healthcheck, gate) = crate::probe::gated(ready.as_ref());
+    let gate = match ready {
+        Some(Ready::Probe { probe, within }) => Some(Gate { within: *within, probe: probe.clone() }),
+        Some(Ready::Notify) | None => None,
+    };
     let env = base.env.into_iter().flatten().chain(env.iter().map(|(key, value)| format!("{key}={value}"))).collect::<Vec<_>>();
     let extra_hosts = match gateway {
         Gateway::Bridge(address) => Some(vec![format!("host.docker.internal:{address}")]),
@@ -231,7 +236,7 @@ pub fn created<I>(
         image: Some(image.name.clone()),
         env: (!env.is_empty()).then_some(env),
         cmd: command.as_ref().map(|command| command.iter().cloned().collect()),
-        healthcheck,
+        healthcheck: Some(unchecked()),
         stop_signal: signal.map(|signal| format!("SIG{signal}")),
         stop_timeout: Some(stop.seconds()),
         networking_config: Some(NetworkingConfig {

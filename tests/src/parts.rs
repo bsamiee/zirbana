@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::slice;
 
 use bollard_stubs::models::{
-    ContainerCreateBody, EndpointSettings, HostConfig, Mount, MountType, Network, NetworkingConfig, PortBinding, RestartPolicy, RestartPolicyNameEnum, Volume, VolumeCreateRequest,
+    ContainerCreateBody, EndpointSettings, HealthConfig, HostConfig, Mount, MountType, Network, NetworkingConfig, PortBinding, RestartPolicy, RestartPolicyNameEnum, Volume, VolumeCreateRequest,
 };
 use nonempty_collections::{NEVec, nebts, nev};
 use secrecy::{ExposeSecret as _, SecretString};
@@ -98,6 +98,7 @@ fn each_unit_reaches_docker_under_its_alias_with_its_kept_port_its_stop_and_its_
     };
     let body = |alias: &str, port: NonZero<u16>, host: u16, mounts: Option<Vec<Mount>>| ContainerCreateBody {
         image: Some(valkey.name.clone()),
+        healthcheck: Some(HealthConfig { test: Some(vec!["NONE".to_owned()]), ..HealthConfig::default() }),
         networking_config: Some(NetworkingConfig {
             endpoints_config: Some(HashMap::from([("zirbana.tools.local".to_owned(), EndpointSettings { aliases: Some(vec![alias.to_owned()]), ..EndpointSettings::default() })])),
         }),
@@ -142,10 +143,10 @@ fn each_unit_reaches_docker_under_its_alias_with_its_kept_port_its_stop_and_its_
     };
     let uploads = iter::chain(kept("cache-pooler"), [("zirbana.uploads".to_owned(), "1a4cad76502b602e1b896ef65aca6ff89741f8ea0dba4e6525bbd366a6b267a1".to_owned())]).collect();
     let files = vec![Upload { path: "/etc/pooler/users.txt", uid: 70, gid: 71, bytes: b"ab".to_vec().into() }];
-    let gate = |port: &str| Some(Gate { within: Ready::within(), probe: Some(NEVec::from(("nc".to_owned(), ["-z", "127.0.0.1", port].map(str::to_owned).to_vec()))) });
+    let gate = |port| Some(Gate { within: Ready::within(), probe: Probe::Tcp(port) });
     let want = vec![
-        Wanted { name: "zirbana.tools.local.cache".to_owned(), body: hashed(served, kept("cache"))?, started: true, gate: gate("6379"), image: valkey.selector(), uploads: Vec::new() },
-        Wanted { name: "zirbana.tools.local.cache-pooler".to_owned(), body: hashed(pooled, uploads)?, started: true, gate: gate("6380"), image: valkey.selector(), uploads: files },
+        Wanted { name: "zirbana.tools.local.cache".to_owned(), body: hashed(served, kept("cache"))?, started: true, gate: gate(SERVED), image: valkey.selector(), uploads: Vec::new() },
+        Wanted { name: "zirbana.tools.local.cache-pooler".to_owned(), body: hashed(pooled, uploads)?, started: true, gate: gate(POOLED), image: valkey.selector(), uploads: files },
     ];
     let units = parted("cache", nev![server(), pooler()], &[(SERVED, 49155), (POOLED, 49156)], &[])??;
     assert_eq!(Vec::from(units), want, "the units of `cache`");

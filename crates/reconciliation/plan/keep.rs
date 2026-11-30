@@ -1,5 +1,5 @@
+use core::iter;
 use core::num::NonZero;
-use core::{iter, time};
 
 use zirbana_document::Supervisor::{Docker, Launchd, Systemd};
 use zirbana_document::{Attempts, By, Container, Daemon, Field, Http, Lifetime, Limits, Os, Probe, Ready, Refusal, Restart, Scope, Signal, Start, Subject, Supervisor, Thing};
@@ -14,15 +14,7 @@ pub const HOUSEKEEPING_MINUTES: u8 = 15;
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn supervised(supervisor: Supervisor, keep: zirbana_document::Keep<Start, Restart>, port: Option<NonZero<u16>>) -> (Option<Keep>, impl Iterator<Item = (Field, By)>) {
-    const START_INTERVAL: time::Duration = time::Duration::from_secs(5);
     let notified = matches!(keep.ready, Some(Ready::Notify));
-    let unbounded = match &keep.ready {
-        Some(Ready::Probe { probe, within }) => {
-            let length = time::Duration::from(*within);
-            length <= START_INTERVAL || (matches!(probe, Probe::Exec(_)) && length > time::Duration::from_nanos(serde_jcs::MAX_SAFE_INTEGER))
-        }
-        Some(Ready::Notify) | None => false,
-    };
     let restarted = match (keep.start, keep.restart) {
         (Start::Login, Restart::Never | Restart::OnFailure | Restart::Always) | (Start::Boot, Restart::Never | Restart::OnFailure) => true,
         (Start::Boot, Restart::Always) | (Start::Manual, Restart::Never | Restart::OnFailure | Restart::Always) => false,
@@ -44,7 +36,7 @@ pub(crate) fn supervised(supervisor: Supervisor, keep: zirbana_document::Keep<St
     };
     let unported = ready.is_none();
     let rows = match supervisor {
-        Docker => vec![(Field::Start, restarted), (Field::Attempts, counted), (Field::Ready, notified || unported), (Field::Within, unbounded)],
+        Docker => vec![(Field::Start, restarted), (Field::Attempts, counted), (Field::Ready, notified || unported)],
         Launchd => vec![(Field::Attempts, matches!(keep.attempts, Attempts::Count(_))), (Field::Ready, notified || unported), (Field::Signal, signalled)],
         Systemd => vec![(Field::Ready, unported)],
     };

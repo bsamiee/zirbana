@@ -27,7 +27,7 @@ const VALKEY: &[(&str, Generated)] = &[("VALKEYCLI_AUTH", Generated::Password)];
 
 const ACL: &[(&str, (u32, u32), &str)] = &[("/data/users.acl", (999, 999), "user default on #836958c35677a974a648ed7d50c05c2e3e0813182fb5baa6802fae31861cf99e ~* &* +@all\n")];
 
-const PING: &str = r#"{"exec":["valkey-cli","-s","/tmp/valkey.sock","-e","ping"]}"#;
+const PING: &str = r#"{"exec":["valkey-cli","-e","ping"]}"#;
 
 // --- [ERRORS] --------------------------------------------------------------------------
 
