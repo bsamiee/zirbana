@@ -100,6 +100,7 @@ Filter:
 - Stateful instances keep their volume's machine alone, so a recorded placement never moves by ranking
 - No feasible machine refuses the plan at planning as `Unhonored`, naming the thing, each count it needs, and each machine with what it lacks
 - Environments can hold no machine, and each app process or self-hosted part placed there is refused the same way, naming `machines`
+- Ingress machines hold the edge proxy, its certificates, and egress alone, so filtering keeps no other thing on them and no `place` row names one
 
 Rank:
 - New stateful instances take the machine with most free memory, then the first by name

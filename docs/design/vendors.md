@@ -17,31 +17,31 @@ Terms every subject uses in one meaning:
 
 Each vendor a definition names is one module, and its builders produce the values other kinds accept:
 
-| [INDEX] | [MODULE]                  | [BUILDERS]                               | [DECLARES]                                                   |
-| :-----: | :------------------------ | :--------------------------------------- | :----------------------------------------------------------- |
-|  [01]   | `zirbana/digitalocean`    | `server`                                 | Rented machine, the one sketches and fixtures use            |
-|  [02]   | `zirbana/aws`             | `server`, `s3`                           | Rented machine, object storage form and backup bucket        |
-|  [03]   | `zirbana/azure`           | `server`, `blob`, `redis`                | Machine, object storage, kept key-value form                 |
-|  [04]   | `zirbana/google`          | `server`, `model`, `storage`, `postgres` | Machine, Gemini models, object storage, relational form      |
-|  [05]   | `zirbana/incus`           | `server`                                 | Instance of an Incus server                                  |
-|  [06]   | `zirbana/cloudflare`      | `zone`, `r2`, `tunnel`                   | DNS zone, object storage form and backup bucket, Tunnel edge |
-|  [07]   | `zirbana/bunny`           | `cdn`                                    | CDN in front of self-hosted hosts                            |
-|  [08]   | `zirbana/fastly`          | `cdn`                                    | CDN in front of self-hosted hosts                            |
-|  [09]   | `zirbana/tailscale`       | `tailnet`                                | Private network                                              |
-|  [10]   | `zirbana/backblaze`       | `b2`                                     | Backup bucket                                                |
-|  [11]   | `zirbana/neon`            | `postgres`                               | Hosted relational form                                       |
-|  [12]   | `zirbana/aiven`           | `cache`                                  | Hosted cache form                                            |
-|  [13]   | `zirbana/clickhousecloud` | `service`                                | Hosted analytical form                                       |
-|  [14]   | `zirbana/doppler`         | `project`                                | Hosted secret store                                          |
-|  [15]   | `zirbana/github`          | `runner`                                 | Self-hosted runner daemon                                    |
-|  [16]   | `zirbana/grafana`         | `cloud`                                  | Hosted telemetry form                                        |
-|  [17]   | `zirbana/stripe`          | `events`                                 | Payment events                                               |
-|  [18]   | `zirbana/resend`          | `mail`, `events`                         | Delivering mail form, mail events                            |
-|  [19]   | `zirbana/pagerduty`       | `service`                                | On-call destination                                          |
-|  [20]   | `zirbana/openai`          | `model`                                  | OpenAI's models                                              |
-|  [21]   | `zirbana/anthropic`       | `model`                                  | Anthropic's models                                           |
-|  [22]   | `zirbana/openrouter`      | `model`                                  | Open-weight and vendors' models                              |
-|  [23]   | `zirbana`                 | `ssh`                                    | Owned machine, which is no vendor                            |
+| [INDEX] | [MODULE]                  | [BUILDERS]                                       | [DECLARES]                                          |
+| :-----: | :------------------------ | :----------------------------------------------- | :-------------------------------------------------- |
+|  [01]   | `zirbana/digitalocean`    | `server`, `zone`                                 | Rented machine, DNS zone                            |
+|  [02]   | `zirbana/aws`             | `server`, `s3`, `zone`                           | Machine, object storage and backup bucket, DNS zone |
+|  [03]   | `zirbana/azure`           | `server`, `blob`, `redis`, `zone`                | Machine, object storage, kept key-value, DNS zone   |
+|  [04]   | `zirbana/google`          | `server`, `model`, `storage`, `postgres`, `zone` | Machine, Gemini, storage, relational, DNS zone      |
+|  [05]   | `zirbana/incus`           | `server`                                         | Instance of an Incus server                         |
+|  [06]   | `zirbana/cloudflare`      | `zone`, `r2`, `tunnel`                           | DNS zone, object storage and backup bucket, Tunnel  |
+|  [07]   | `zirbana/bunny`           | `cdn`                                            | CDN in front of self-hosted hosts                   |
+|  [08]   | `zirbana/fastly`          | `cdn`                                            | CDN in front of self-hosted hosts                   |
+|  [09]   | `zirbana/tailscale`       | `tailnet`                                        | Private network                                     |
+|  [10]   | `zirbana/backblaze`       | `b2`                                             | Backup bucket                                       |
+|  [11]   | `zirbana/neon`            | `postgres`                                       | Hosted relational form                              |
+|  [12]   | `zirbana/aiven`           | `cache`                                          | Hosted cache form                                   |
+|  [13]   | `zirbana/clickhousecloud` | `service`                                        | Hosted analytical form                              |
+|  [14]   | `zirbana/doppler`         | `project`                                        | Hosted secret store                                 |
+|  [15]   | `zirbana/github`          | `runner`                                         | Self-hosted runner daemon                           |
+|  [16]   | `zirbana/grafana`         | `cloud`                                          | Hosted telemetry form                               |
+|  [17]   | `zirbana/stripe`          | `events`                                         | Payment events                                      |
+|  [18]   | `zirbana/resend`          | `mail`, `events`                                 | Delivering mail form, mail events                   |
+|  [19]   | `zirbana/pagerduty`       | `service`                                        | On-call destination                                 |
+|  [20]   | `zirbana/openai`          | `model`                                          | OpenAI's models                                     |
+|  [21]   | `zirbana/anthropic`       | `model`                                          | Anthropic's models                                  |
+|  [22]   | `zirbana/openrouter`      | `model`                                          | Open-weight and vendors' models                     |
+|  [23]   | `zirbana`                 | `ssh`                                            | Owned machine, which is no vendor                   |
 
 - Vendor modules are a vendor object in TypeScript, a module the root re-exports in Python, and a static class in C#
 - Vendor values print as their module, a dot, and their builder (`"digitalocean.server"`), with their fields or as that text alone
@@ -50,7 +50,7 @@ Each vendor a definition names is one module, and its builders produce the value
 - Vendors with kinds and no builder (Let's Encrypt, GitHub's repository and secrets, APNs, FCM) are reached through the values needing them
 - Naming a vendor elsewhere in a definition chooses no form
 - Vendor-only categories (payment events, push, vendor models, DNS zones) hold no member and no form choice, so each request names its vendor
-- Their request is that vendor's builder (`stripe.events`, `anthropic.model`, `cloudflare.zone`), or the field naming it (`apple` and `google` of `push`)
+- Their request is that vendor's builder (`stripe.events`, `anthropic.model`, `<vendor>.zone`), or the field naming it (`apple` and `google` of `push`)
 - Requests whose vendor credential the environment lacks are refused at planning, naming the request and the credential variable
 - ClickHouse Cloud's module is `clickhousecloud`, its brand words joined as `digitalocean` and `pagerduty` join theirs
 - `clickhousecloud.service()` names one ClickHouse Cloud service per instance, its vendor's word, and `clickhouse` stays the request alone
@@ -66,7 +66,7 @@ Known names of a vendor:
 Accounts each module reaches:
 - Cloudflare zones and buckets belong to the one account the token reaches, read through the client's account list at planning
 - Tokens reaching more than one Cloudflare account are refused, listing each, since every Cloudflare call names an account and no writer names one
-- Zone values hold their identity as `id`, `zone:<domain>`, which `cloudflare.zone` takes by position and a route names, typed `ZoneId` in `document`
+- Zone values hold their identity as `id`, `zone:<domain>`, which each `<vendor>.zone` takes by position and a route names, typed `ZoneId` in `document`
 - Stated `backup` takes its bucket by position, `aws.s3('<bucket>')`, `backblaze.b2('<bucket>')`, or `cloudflare.r2('<bucket>')`, and `forms` refuses one
 - Unstated `backup` names its bucket `<backend>-<environment>-backup`, and S3, Cloud Storage, and B2 names are global, so a taken one is refused by name at apply
 - Buckets the engine makes for stored state or backup are private and take no field, and a share's bucket takes its request's fields
@@ -108,6 +108,7 @@ Each vendor's client comes from the first source it publishes, the official Rust
 
 - AWS kinds take Cloud Control where its handlers serve their operations, and the service SDK elsewhere, IAM's mutations among them
 - Gemini's keys come from `google-cloud-apikeys-v2`, and its calls from a client generated over Discovery's `generativelanguage`
+- Zones take `aws-sdk-route53`, `google-cloud-dns-v1`, a client generated over Azure DNS's `dns.json`, and DigitalOcean's and Cloudflare's generated clients
 - Every S3-compatible store (R2, B2, SeaweedFS, RustFS, the state bucket) takes `aws-sdk-s3` with its own endpoint, and SeaweedFS's IAM `aws-sdk-iam`
 - Generated clients hold no retries, pagination, or waits, which each kind's lifecycle supplies
 - One client per vendor serves every boundary: provisioned kinds in the graph, the engine's bootstrap, and the relay's runtime calls

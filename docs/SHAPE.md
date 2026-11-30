@@ -135,6 +135,7 @@ Forms and slots:
 - Naming a vendor elsewhere in a definition chooses no form
 - Backends with machines state their object storage form with the first machine, and it holds stored state and each environment's first backup
 - Repository is the one the definition sits in, read from its Git remote, the registry is derived, and DNS zones are each environment's `zone`
+- `zone` is `cloudflare.zone`, `aws.zone`, `google.zone`, `azure.zone`, or `digitalocean.zone`, found at its vendor or created there, never deleted
 - Each slot's form is recorded at its first apply and printed by that plan, and a later change of one is a move the plan shows
 - Backends with `local` alone state neither `network` nor `forms`: stored state sits in files under the user's home
 
@@ -185,7 +186,7 @@ environment('staging', {
 
 | [INDEX] | [FIELD]      | [VALUES]                           | [DEFAULT]           | [EFFECT]                                                     |
 | :-----: | :----------- | :--------------------------------- | :------------------ | :----------------------------------------------------------- |
-|  [01]   | `zone`       | `cloudflare.zone(name)`            | None                | Zone its routes, directory, and mail answer under            |
+|  [01]   | `zone`       | `<vendor>.zone(name)`              | None                | Zone its routes, directory, and mail answer under            |
 |  [02]   | `label`      | Name                               | None                | Prefix of each of its names, to share a zone with another    |
 |  [03]   | `each`       | `'pull-request'`                   | No copies           | Copy of this environment per open pull request               |
 |  [04]   | `machines`   | Machine values                     | None                | Capacity this environment places things on                   |
@@ -714,9 +715,11 @@ Routes:
 - Paths inside one port are app code, and a path splitting one host name across processes is a declared route
 - Route names take their environment's edge form, and route rows read the same under every form
 - Self-hosted edge, the form with none stated, is A and AAAA records per machine with a public address, its proxy, and the engine's certificate
+- Environments whose machines hold no public address take 2 ingress machines the engine rents, places, and records, reaching them over the tailnet
 - `cloudflare.tunnel()` in `forms` serves route names through a Cloudflare Tunnel, nearest machine first, with no port open for them
 - Hosts a form cannot serve take the self-hosted edge, which `plan` prints with the fact that sent each
 - Under a Tunnel, routes stating `ca`, `{ tcp }` ports, names deeper than one label, waits past 125 seconds, and self-hosted bucket hosts take it
+- Tunnels serve hosts of a Cloudflare zone alone, and every route field holds the same on the self-hosted edge at every vendor and plan
 - `bunny.cdn()` or `fastly.cdn()` in `forms` fronts each self-hosted host with a CNAME to its CDN, its machines' records moving to `<label>-origin`
 - Changes of edge form are a move the plan shows, and no request fails during one
 - With no row, every environment with machines:

@@ -12,6 +12,9 @@ Machines an environment places things on: rented machines as vendor kinds, owned
 - Ten machines of unrelated purposes are ten machine values and an environment per purpose, since an environment groups machines with choices of form
 - Swapping a machine edits one value, and each language's compiler checks that a machine named by `on` exists
 - Each machine is its own unit, `machine/<name>`, holding its vendor objects, baseline, host key, and tailnet join
+- Environments whose machines hold no public or movable address take 2 ingress machines the engine derives, `machine:<environment>-ingress-1` and `-2`
+- Their units are `machine/<environment>-ingress-<n>`, and a stated machine of either name in the backend is refused at check as `Duplicate`
+- Each is its vendor's smallest size, in separate zones of the region holding most of the environment's machines, recorded, with a movable address
 
 `<vendor>.server({ size, region })` is each machine vendor's one builder:
 - `size` is required and `region` optional, each a known name or any text, since a vendor requires a size and can choose a location

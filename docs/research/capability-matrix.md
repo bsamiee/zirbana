@@ -115,7 +115,7 @@ Requests:
 
 | [INDEX] | [KIND]             | [REQUEST]                                 | [COMPANIES]                      | [OPERATIONS]                        |
 | :-----: | :----------------- | :---------------------------------------- | :------------------------------- | :---------------------------------- |
-|  [01]   | DNS zone           | `zone: cloudflare.zone(domain)`           | 1 to 10                          | Lifecycle, `Import`, `Forget`       |
+|  [01]   | DNS zone           | `zone: <vendor>.zone(domain)`             | 1 to 10                          | Lifecycle, `Import`, `Forget`       |
 |  [02]   | DNS record         | Derived per route, mail domain, challenge | 1 to 10                          | Lifecycle                           |
 |  [03]   | Certificate        | Derived per self-hosted host              | 1 to 10                          | `Create`, `Update` at renewal       |
 |  [04]   | Edge host          | Derived per route                         | 1 to 10                          | Lifecycle, Move between forms       |
@@ -136,11 +136,11 @@ Forms:
 
 | [INDEX] | [KIND]             | [SELF_HOSTED]                                       | [HOSTED]                                                    |
 | :-----: | :----------------- | :-------------------------------------------------- | :---------------------------------------------------------- |
-|  [01]   | DNS zone           | None: a zone sits at its vendor                     | `cloudflare.zone`                                           |
-|  [02]   | DNS record         | None: records sit at their zone's vendor            | Record at its zone's vendor, owned by its comment           |
+|  [01]   | DNS zone           | None: a zone sits at its vendor                     | Cloudflare, Route 53, Cloud DNS, Azure DNS, DigitalOcean    |
+|  [02]   | DNS record         | None: records sit at their zone's vendor            | Record at its zone's vendor, owned in state                 |
 |  [03]   | Certificate        | Engine's ACME DNS-01 order, renewed by ARI          | Cloudflare's certificate under its tunnel                   |
 |  [04]   | Edge host          | Records per machine, Traefik on each                | `cloudflare.tunnel()`                                       |
-|  [05]   | Tunnel             | None: tailnet carries private traffic               | Cloudflare Tunnel, connector token, CNAME per host          |
+|  [05]   | Tunnel             | Ingress machine over the tailnet, Traefik its edge  | Cloudflare Tunnel, connector token, CNAME per host          |
 |  [06]   | CDN cache          | None: origin headers alone                          | Cloudflare Cache Rule, Bunny, Fastly                        |
 |  [07]   | Route              | Traefik router, Gateway API route under K3s         | Host at its edge form                                       |
 |  [08]   | Balancing          | Traefik on every machine over every replica         | Tunnel's nearest connector                                  |
@@ -461,6 +461,14 @@ Azure and Google Cloud take a machine's access key inside their machine resource
 |  [33]   | Signed playback  | Fastly        | Snippet and private dictionary |
 |  [34]   | Signed playback  | AWS           | CloudFront public key          |
 |  [35]   | Signed playback  | AWS           | CloudFront key group           |
+|  [36]   | DNS zone         | AWS           | Route 53 hosted zone           |
+|  [37]   | DNS record       | AWS           | Route 53 record set            |
+|  [38]   | DNS zone         | Google Cloud  | Cloud DNS managed zone         |
+|  [39]   | DNS record       | Google Cloud  | Cloud DNS record set           |
+|  [40]   | DNS zone         | Azure         | Azure DNS zone                 |
+|  [41]   | DNS record       | Azure         | Azure DNS record set           |
+|  [42]   | DNS zone         | DigitalOcean  | Domain                         |
+|  [43]   | DNS record       | DigitalOcean  | Domain record                  |
 
 Vendor documents and SDKs were read on 2026-11-29. Each `[INDEX]` below names the row above, and `[ROW]` does in the table splitting a row across lines.
 
@@ -503,6 +511,14 @@ Clients:
 |  [33]   | Provisioned | `fastly-api`                                                                                                   |
 |  [34]   | Provisioned | `aws-sdk-cloudcontrol` over `AWS::CloudFront::PublicKey`                                                       |
 |  [35]   | Provisioned | `aws-sdk-cloudcontrol` over `AWS::CloudFront::KeyGroup`, `aws-sdk-cloudfront` for its distributions            |
+|  [36]   | Provisioned | `aws-sdk-route53`                                                                                              |
+|  [37]   | Provisioned | `aws-sdk-route53`                                                                                              |
+|  [38]   | Provisioned | `google-cloud-dns-v1`                                                                                          |
+|  [39]   | Provisioned | `google-cloud-dns-v1`                                                                                          |
+|  [40]   | Provisioned | Generated over `Microsoft.Network` `stable/2018-05-01/dns.json`, Swagger 2.0                                   |
+|  [41]   | Provisioned | Same client as row [40]                                                                                        |
+|  [42]   | Provisioned | Generated over DigitalOcean's `domains` paths                                                                  |
+|  [43]   | Provisioned | Generated over DigitalOcean's `domains` paths                                                                  |
 
 Operations:
 
@@ -567,6 +583,14 @@ Operations:
 |  [57]   | [33]  | `create_dictionary`, `list_dictionaries`, `delete_dictionary`, `upsert_dictionary_item`, `delete_dictionary_item`             |
 |  [58]   | [34]  | Cloud Control's five, `UpdatePublicKey` changing `Comment` alone                                                              |
 |  [59]   | [35]  | Cloud Control's five, `ListDistributionsByKeyGroup`                                                                           |
+|  [60]   | [36]  | `CreateHostedZone`, `GetHostedZone`, `ListHostedZonesByName`, `DeleteHostedZone`, `ChangeTagsForResource`                     |
+|  [61]   | [37]  | `ChangeResourceRecordSets`, `ListResourceRecordSets`, `GetChange`                                                             |
+|  [62]   | [38]  | `managedZones.create`, `managedZones.get`, `managedZones.list`, `managedZones.delete`                                         |
+|  [63]   | [39]  | `changes.create`, `changes.get`, `resourceRecordSets.list`                                                                    |
+|  [64]   | [40]  | `Zones_CreateOrUpdate`, `Zones_Get`, `Zones_ListByResourceGroup`, `Zones_Delete`                                              |
+|  [65]   | [41]  | `RecordSets_CreateOrUpdate`, `RecordSets_Get`, `RecordSets_ListByDnsZone`, `RecordSets_Delete`                                |
+|  [66]   | [42]  | `domains_create`, `domains_get`, `domains_list`, `domains_delete`                                                             |
+|  [67]   | [43]  | `domains_create_record`, `domains_patch_record`, `domains_list_records`, `domains_delete_record`                              |
 
 Lifecycle:
 
@@ -607,6 +631,14 @@ Lifecycle:
 |  [33]   | Typed Rust: snippet and dictionary per activated service version, items versionless, `write_only` set at create              |
 |  [34]   | Registry schema marks none create-only, `EncodedKey` and `Name` replaced, since its update changes `Comment` alone           |
 |  [35]   | Registry schema: `Id`, `LastModifiedTime` read-only, at most 5 keys, a cache behavior naming it under `TrustedKeyGroups`     |
+|  [36]   | Typed Rust: `CallerReference` once per create, and a name Route 53 holds more than once                                      |
+|  [37]   | Typed Rust: a change batch atomic, its `DELETE` naming the exact values, waited to `INSYNC`                                  |
+|  [38]   | Typed Rust: zone `name` unique in its project, `dnsName` not                                                                 |
+|  [39]   | Typed Rust: a change atomic, deletions matching exactly, waited to `done`                                                    |
+|  [40]   | Typed Rust: zone name unique in its resource group                                                                           |
+|  [41]   | Typed Rust: one set per call under `If-Match` of its `etag`, or `If-None-Match: *`                                           |
+|  [42]   | Typed Rust: domain name its path key                                                                                         |
+|  [43]   | Typed Rust: one record per call, no condition                                                                                |
 
 Identity and mark:
 
@@ -647,6 +679,14 @@ Identity and mark:
 |  [33]   | Snippet and dictionary `id`, `name` per version           | `name`, version `comment`                      |
 |  [34]   | `Id`, a URL's `Key-Pair-Id`, `Name` unique per account    | `Name`, `Comment` of 128 characters            |
 |  [35]   | `Id`, `Name` unique per account                           | `Name`, `Comment`                              |
+|  [36]   | Hosted zone `Id`, name held more than once                | Hosted zone tags                               |
+|  [37]   | Name and type in its zone                                 | None: state alone                              |
+|  [38]   | Zone `name` unique per project                            | Zone `labels`                                  |
+|  [39]   | Name and type in its zone                                 | None: state alone                              |
+|  [40]   | Zone name per resource group                              | Zone tags                                      |
+|  [41]   | Name and type in its zone                                 | Record set `metadata`                          |
+|  [42]   | Domain name                                               | None: state alone                              |
+|  [43]   | Record `id`                                               | None: state alone                              |
 
 Idempotency and secrets:
 
@@ -687,6 +727,14 @@ Idempotency and secrets:
 |  [33]   | None named in the SDK                                     | None: a private dictionary's items never read back                   |
 |  [34]   | `CallerReference`, after its name check                   | None: private key made locally                                       |
 |  [35]   | Name unique per account                                   | None                                                                 |
+|  [36]   | `CallerReference`                                         | None                                                                 |
+|  [37]   | None: its change id                                       | None                                                                 |
+|  [38]   | Zone `name`, `clientOperationId`                          | None                                                                 |
+|  [39]   | `clientOperationId`                                       | None                                                                 |
+|  [40]   | Zone name in its group, `If-None-Match: *`                | None                                                                 |
+|  [41]   | `If-Match`, `If-None-Match: *`                            | None                                                                 |
+|  [42]   | Domain name                                               | None                                                                 |
+|  [43]   | None                                                      | None                                                                 |
 
 Recovery:
 
@@ -727,6 +775,14 @@ Recovery:
 |  [33]   | `list_snippets` and `list_dictionaries` of the active version, matched on name                                  |
 |  [34]   | `GetResourceRequestStatus`, else `ListPublicKeys` matched on `Name` and `EncodedKey`                            |
 |  [35]   | `GetResourceRequestStatus`, else `ListKeyGroups` matched on `Name`                                              |
+|  [36]   | Replay of its `CallerReference`, else `ListHostedZonesByName` by recorded id                                    |
+|  [37]   | `GetChange` of its id, else `ListResourceRecordSets` by name and type                                           |
+|  [38]   | `managedZones.get` of its name                                                                                  |
+|  [39]   | `changes.get` of its id, else `resourceRecordSets.list` by name and type                                        |
+|  [40]   | `Zones_Get` by name in its group                                                                                |
+|  [41]   | `RecordSets_Get`, its `etag` compared                                                                           |
+|  [42]   | `domains_get` by name                                                                                           |
+|  [43]   | `domains_list_records` by name and type, values matched                                                         |
 
 Facts each row above leans on:
 - Cloud Control keeps a `ClientToken` 36 hours after use and its requests 7 days, and `RunInstances`' own token is regional or zonal by placement
@@ -1425,7 +1481,7 @@ BRIEF categories no company names in its first year or its BRIEF row:
 - Hardening: intrusion detection and bans on machines, image scanning
 - Data movement: major upgrades, since every company starts on a store's newest major
 - Delivery: drift, and a self-hosted CI runner
-- Networking: tunnels, whose one form serves the edge need of all ten
+- Networking: tunnels, whose ingress machine and Cloudflare Tunnel serve environments whose machines hold no public address
 - Compute: daemons of a consumer's own, since `tend` alone serves all ten
 - Integrations: notifications to an on-call destination
 
