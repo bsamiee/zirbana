@@ -102,7 +102,7 @@ pub(crate) const BUILT: Built = Built {
     platforms: &[
         (
             "linux/amd64",
-            Digests { manifest: "sha256:c7182c9ecedafc144ab005e4706b00363e4159977f72769ce03e4ebb97304d56", config: "sha256:7121fc0b7ec8fee44bfc28cfaba002f03de69761b927648dda27549fe2f9cb1f" },
+            Digests { manifest: "sha256:8861bc5cfce36aee1de7334e0da8d38308f2c34dcccf34504bd8cdf3eb5b8ea3", config: "sha256:73ed998932db8bb6ecddebd31f1e9c575399092261c12aeedc1819c2c44171b7" },
         ),
         (
             "linux/arm64",
