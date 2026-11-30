@@ -245,10 +245,10 @@ jobs:
         timeout-minutes: 5
         permissions:
             actions: write # dispatches the gate on the branch of the pins, as a pull request this token opens starts no workflow
-            contents: write # pushes the branch of the pins
-            pull-requests: write # opens its pull request
+            contents: write # pushes the branch of the pins, one per base branch, which each run replaces
+            pull-requests: write # opens its pull request where none is open
         env:
-            BRANCH: member-image/${{ github.run_id }}
+            BRANCH: member-image-pins/${{ github.ref_name }}
             GH_TOKEN: ${{ github.token }}
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -259,6 +259,6 @@ jobs:
                   git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
                   git switch --create "${BRANCH}"
                   git commit --all --message 'chore: pin the member image to the digests both registries answer'
-                  git push origin "${BRANCH}"
-                  gh pr create --base "${GITHUB_REF_NAME}" --head "${BRANCH}" --fill
+                  git push --force origin "${BRANCH}"
+                  [[ "$(gh pr list --head "${BRANCH}" --base "${GITHUB_REF_NAME}" --state open --json number --jq length)" -gt 0 ]] || gh pr create --base "${GITHUB_REF_NAME}" --head "${BRANCH}" --fill
                   gh workflow run gate.yml --ref "${BRANCH}"
