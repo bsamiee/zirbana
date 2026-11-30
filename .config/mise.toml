@@ -5,6 +5,7 @@ python                             = "3.15.2"
 uv                                 = "0.13.10"
 dotnet                             = "11.0.100"
 zig                                = "0.17.1"  # C compiler of each musl build, which aws-lc-sys needs
+rust                               = { version = "stable", profile = "minimal", components = ["clippy"] } # Stable `rustc` and `clippy-driver` the stable gate tasks hand nightly Cargo, while every other build takes the nightly of `rust-toolchain.toml`
 cargo-deny                         = "0.22.2"
 cargo-insta                        = "1.49.0"
 cargo-nextest                      = "0.9.152"
@@ -18,7 +19,8 @@ hk                                 = "2.14.0"
 regctl                             = "0.11.7"
 
 [env]
-_.path = ["{{env.HOME}}/.cargo/bin"] # rustup's own cargo ahead of mise's shim, which fails inside the Git checkout of the lint library and reads no `rust-toolchain.toml`
+_.path           = ["{{env.HOME}}/.cargo/bin"] # rustup's own cargo ahead of mise's shim, which fails inside the Git checkout of the lint library and reads no `rust-toolchain.toml`
+RUSTUP_TOOLCHAIN = false                          # mise exports the stable of `[tools]` to rustup, which would rank it above `rust-toolchain.toml`
 
 [hooks]
 postinstall = "hk install" # Git's hooks run `.config/hk.pkl` in every clone that installs these tools
