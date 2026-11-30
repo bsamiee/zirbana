@@ -167,7 +167,13 @@ pub async fn serve_registry(docker: &Docker, gateway: Gateway, bound: NonZero<us
                 docker.start_container(name, None).await.map_err(ImageError::from)?;
                 ready(docker, &wanted).await.map_err(raised)?;
             }
-            change => Box::pin(changed(docker, change)).await.map_err(raised)?,
+            change @ (Change::CreateNetwork(_)
+            | Change::RemoveNetwork { name: _ }
+            | Change::CreateVolume { name: _, body: _ }
+            | Change::Create(_)
+            | Change::Recreate(_)
+            | Change::Update { name: _, body: _ }
+            | Change::Remove { name: _ }) => Box::pin(changed(docker, change)).await.map_err(raised)?,
         }
     }
     let ports = inspect_container(docker, name).await.map_err(ImageError::from)?.and_then(|container| container.network_settings?.ports);
@@ -178,6 +184,19 @@ pub async fn serve_registry(docker: &Docker, gateway: Gateway, bound: NonZero<us
 }
 
 pub async fn push(docker: &Docker, registry: SocketAddr, image: &Digest, backend: &Name, app: &Name) -> Result<Digests<Digest>, NEVec<ImageError>> {
+    async fn get_manifest(address: SocketAddr, path: &str) -> Result<Bytes, ImageError> {
+        let manifest = MediaType::ImageManifest;
+        #[expect(clippy::expect_used, reason = "An OCI image manifest has a Docker v2 schema 2 media type")]
+        let schema2 = manifest.to_docker_v2s2().expect("the Docker type of a manifest");
+        let call = Call::Registry { path: path.to_owned() };
+        let sent = |source| ImageError::Sent { call: call.clone(), source };
+        let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).no_proxy().build().map_err(sent)?;
+        let answer = client.get(format!("http://{address}{path}")).header(ACCEPT, manifest.as_ref()).header(ACCEPT, schema2).send().await.map_err(sent)?;
+        let status = answer.status();
+        let body = answer.bytes().await.map_err(sent)?;
+        (status == StatusCode::OK).ok_or_else(|| ImageError::Answered { call, status, body: String::from_utf8_lossy(&body).into_owned() })?;
+        Ok(body)
+    }
     let (repository, tag) = (format!("{registry}/{backend}/{app}"), image.digest());
     let tagged = format!("{repository}:{tag}");
     docker.tag_image(image.as_ref(), Some(TagImageOptions { repo: Some(repository.clone()), tag: Some(tag.to_owned()) })).await.map_err(ImageError::from)?;
@@ -191,20 +210,6 @@ pub async fn push(docker: &Docker, registry: SocketAddr, image: &Digest, backend
     let decoded = serde_path_to_error::deserialize::<_, ImageManifest>(&mut serde_json::Deserializer::from_slice(&manifest));
     let decoded = decoded.map_err(|source| ImageError::Undecoded { call: call(), source })?;
     Ok(Digests { manifest: hash(&manifest), config: decoded.config().digest().clone() })
-}
-
-async fn get_manifest(address: SocketAddr, path: &str) -> Result<Bytes, ImageError> {
-    let manifest = MediaType::ImageManifest;
-    #[expect(clippy::expect_used, reason = "An OCI image manifest has a Docker v2 schema 2 media type")]
-    let schema2 = manifest.to_docker_v2s2().expect("the Docker type of a manifest");
-    let call = Call::Registry { path: path.to_owned() };
-    let sent = |source| ImageError::Sent { call: call.clone(), source };
-    let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).no_proxy().build().map_err(sent)?;
-    let answer = client.get(format!("http://{address}{path}")).header(ACCEPT, manifest.as_ref()).header(ACCEPT, schema2).send().await.map_err(sent)?;
-    let status = answer.status();
-    let body = answer.bytes().await.map_err(sent)?;
-    (status == StatusCode::OK).ok_or_else(|| ImageError::Answered { call, status, body: String::from_utf8_lossy(&body).into_owned() })?;
-    Ok(body)
 }
 
 pub fn want_registry(gateway: Gateway) -> Result<Wanted, ImageError> {

@@ -132,12 +132,10 @@ pub enum ImageError {
     Global { path: PathBuf, source: jsonc_parser::errors::ParseError },
     #[error("`{}` states `rollForward` {roll} with no SDK version", path.display())]
     Unversioned { path: PathBuf, roll: RollForward },
-    #[error("`{}` states Node {range}, which no image the catalog pins holds", path.display())]
-    Unpinned { path: PathBuf, range: Box<Range> },
+    #[error("`{}` states {tool} {range}, which {}", path.display(), match tool { Tool::Node => "no image the catalog pins holds", Tool::Pnpm => "no version its lockfile records satisfies" })]
+    Unsatisfied { path: PathBuf, tool: Tool, range: Box<Range> },
     #[error("`{}` pins no pnpm release at `{field}`", path.display())]
     Unmanaged { path: PathBuf, field: PackageManagerField },
-    #[error("`{}` states pnpm {range}, which no version its lockfile records satisfies", path.display())]
-    Unrecorded { path: PathBuf, range: Box<Range> },
     #[error("`{}` states SDK {version} under `rollForward` {roll}, which no SDK the catalog pins satisfies", path.display())]
     Unrolled { path: PathBuf, version: semver::Version, roll: RollForward },
     #[error(transparent)]
@@ -197,9 +195,8 @@ impl From<&ImageError> for ExitCode {
             | ImageError::Named { path: _, source: _ }
             | ImageError::Global { path: _, source: _ }
             | ImageError::Unversioned { path: _, roll: _ }
-            | ImageError::Unpinned { path: _, range: _ }
+            | ImageError::Unsatisfied { path: _, tool: _, range: _ }
             | ImageError::Unmanaged { path: _, field: _ }
-            | ImageError::Unrecorded { path: _, range: _ }
             | ImageError::Unrolled { path: _, version: _, roll: _ } => Self::DataErr,
             ImageError::Registry { image: _, source: _ }
             | ImageError::Unbuilt { platform: _ }
@@ -207,7 +204,7 @@ impl From<&ImageError> for ExitCode {
             | ImageError::Signalled { at: _, command: _, signal: _ }
             | ImageError::Sent { call: _, source: _ }
             | ImageError::Exchange { call: _, source: _ }
-            | ImageError::Answered { call: _, status: _, body: _ } => Self::Unavailable,
+            | ImageError::Answered { call: Call::Registry { path: _ } | Call::Manifest { reference: _ } | Call::Solve { name: _ }, status: _, body: _ } => Self::Unavailable,
             ImageError::Moved { image: _, digest: _ } => Self::TempFail,
             ImageError::Misdigested { call: _, found: _, source: _ }
             | ImageError::Undecoded { call: _, source: _ }
@@ -237,7 +234,7 @@ mod solve;
 
 pub use acquisition::{Authenticated, Image, ImageSource, RegistryAuth, Undigest, acquire, resolve_images, select_acquisitions};
 pub use closure::dotnet::RollForward;
-pub use closure::{Closure, Evaluation, Images, Input, PackageManagerField, evaluate, read_closure};
+pub use closure::{Closure, Evaluation, Images, Input, PackageManagerField, Tool, evaluate, read_closure};
 pub use recipe::{Build, Dockerfile, hash_build};
 pub use registry::authentication::{Ask, Authorization, Next, Unparsed, Unread, read_answer};
 pub use registry::manifest::read_manifests;

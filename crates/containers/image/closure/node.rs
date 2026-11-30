@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde::de::IgnoredAny;
 
 use crate::ImageError;
-use crate::closure::{Closure, Images, Input, PackageManagerField, find_present, find_root, join, join_within, reach};
+use crate::closure::{Closure, Images, Input, PackageManagerField, Tool, find_present, find_root, join, join_within, reach};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -202,11 +202,11 @@ pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Resul
         Version::new(release.major(), release.minor(), release.patch(), Vec::new(), Vec::new())
     };
     let image = match stated {
-        Some((stating, range)) => NODE
-            .into_iter()
-            .filter(|image| range.satisfies(&released(image)))
-            .max_by_key(|image| released(image))
-            .ok_or(ImageError::Unpinned { path: PathBuf::from(stating), range: Box::new(range) })?,
+        Some((stating, range)) => NODE.into_iter().filter(|image| range.satisfies(&released(image))).max_by_key(|image| released(image)).ok_or(ImageError::Unsatisfied {
+            path: PathBuf::from(stating),
+            tool: Tool::Node,
+            range: Box::new(range),
+        })?,
         None => newest,
     };
     let (path, declared, written) = pin.unwrap_or_else(|| (join(&root, "package.json"), None, None));
@@ -225,9 +225,9 @@ pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Resul
         (Some((name, Some(version), OnFail::Warn | OnFail::Error | OnFail::Download)), _) if name == "pnpm" => {
             let range = Range::parse(&version).map_err(|SemverError| unmanaged(PackageManagerField::DevEngines))?;
             let held = recorded.filter(|locked| range.satisfies(locked)).or_else(|| exact(&version));
-            held.ok_or_else(|| ImageError::Unrecorded { path: PathBuf::from(&path), range: Box::new(range) })?
+            held.ok_or_else(|| ImageError::Unsatisfied { path: PathBuf::from(&path), tool: Tool::Pnpm, range: Box::new(range) })?
         }
-        (Some((_, _, _)), _) => return Err(unmanaged(PackageManagerField::DevEngines)),
+        (Some((_, _, OnFail::Ignore | OnFail::Warn | OnFail::Error | OnFail::Download)), _) => return Err(unmanaged(PackageManagerField::DevEngines)),
         (None, Some(written)) => written.strip_prefix("pnpm@").and_then(exact).ok_or_else(|| unmanaged(PackageManagerField::PackageManager))?,
         (None, None) => return Err(unmanaged(PackageManagerField::PackageManager)),
     };
@@ -237,6 +237,6 @@ pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Resul
         Node::Folder(_) | Node::Key(_) => None,
     });
     let manifests = members.chain(folders.iter().cloned()).collect();
-    let files = find_present(&root, &FILES, snapshot).into_iter().chain(tarballs).chain(folders.iter().map(|at| join(at, "package.json"))).collect();
+    let files = iter::chain(find_present(&root, &FILES, snapshot), tarballs).chain(folders.iter().map(|at| join(at, "package.json"))).collect();
     Ok(Closure { root, files, manifests, sources: sources.collect(), stubs: BTreeSet::new(), installed: true, images })
 }

@@ -12,7 +12,7 @@ use nonempty_collections::nev;
 use rstest::rstest;
 use tempfile::TempDir;
 use zirbana_document::{Base, Crate, Dotnet, Folder, Key, Package, Refusal};
-use zirbana_image::{Build, Closure, Dockerfile, Evaluation, ImageError, Images, Input, PackageManagerField, RollForward, hash_build, read_closure};
+use zirbana_image::{Build, Closure, Dockerfile, Evaluation, ImageError, Images, Input, PackageManagerField, RollForward, Tool, hash_build, read_closure};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -651,7 +651,7 @@ fn cargo_closure_is_what_cargo_resolves_and_its_paths_with_their_stubs_load_alon
     node("./apps/portfolio"),
     stated(workspace(), &[("apps/portfolio/package.json", r#"{ "name": "portfolio", "engines": { "node": ">=1000" } }"#)]),
     ran,
-    |refused: &ImageError| matches!(refused, ImageError::Unpinned { path, range: _ } if path == Path::new("apps/portfolio/package.json"))
+    |refused: &ImageError| matches!(refused, ImageError::Unsatisfied { path, tool: Tool::Node, range: _ } if path == Path::new("apps/portfolio/package.json"))
 )]
 #[case::pnpm_package_manager_with_no_exact_version(
     node("./apps/portfolio"),
@@ -687,7 +687,10 @@ fn cargo_closure_is_what_cargo_resolves_and_its_paths_with_their_stubs_load_alon
     node("./apps/portfolio"),
     stated(workspace(), &[("package.json", r#"{ "devEngines": { "packageManager": { "name": "pnpm", "version": "^13" } } }"#)]),
     ran,
-    |refused: &ImageError| matches!(refused, ImageError::Unrecorded { path, range } if path == Path::new("package.json") && Range::parse("^13").is_ok_and(|stated| **range == stated))
+    |refused: &ImageError| matches!(
+        refused,
+        ImageError::Unsatisfied { path, tool: Tool::Pnpm, range } if path == Path::new("package.json") && Range::parse("^13").is_ok_and(|stated| **range == stated)
+    )
 )]
 #[case::cargo_crate_its_lockfile_lists_not(
     crate_("./crates/legacy", None),

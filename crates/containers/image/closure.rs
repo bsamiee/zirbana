@@ -33,6 +33,14 @@ pub enum PackageManagerField {
     PackageManager,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
+pub enum Tool {
+    #[display("Node")]
+    Node,
+    #[display("pnpm")]
+    Pnpm,
+}
+
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
 const DEBIAN: &str = "public.ecr.aws/docker/library/debian:13.8-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0";
