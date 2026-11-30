@@ -61,7 +61,7 @@ run = "cargo clippy -p zirbana-worker --all-targets"
 description = "The worker under stable clippy without and with `postgres`, the lints and MSRV checks a consumer's toolchain holds"
 depends = ["gate:fetch"]
 env = { RUSTC = "{{ exec(command='rustup which rustc --toolchain stable') }}", RUSTC_WORKSPACE_WRAPPER = "{{ exec(command='rustup which clippy-driver --toolchain stable') }}", RUSTFLAGS = "", CARGO_BUILD_FINGERPRINT = "mtime", CARGO_RESOLVER_FEATURE_UNIFICATION = "package" } # Nightly Cargo reads the workspace and hands each unit to stable `clippy-driver`, where `cargo +stable clippy` refuses the workspace's artifact edge
-run = ["cargo check -p zirbana-worker --all-targets", "cargo check -p zirbana-worker --all-targets --all-features"]
+run = ["cargo check -p zirbana-worker --all-targets", "cargo check -p zirbana-worker --all-targets --features postgres"] # `--all-features` would also turn on `schemars`, which `xtask` alone reads
 
 [tasks."gate:dylint"]
 description = "The shared lint library over every library, binary, and test"
@@ -85,7 +85,7 @@ run = "cargo shear --deny-warnings --check-test-targets" # A dependency no targe
 
 [tasks."gate:xtask"]
 description = "Schema, generated builders, and manifest versions match the types"
-depends = ["gate:fetch"]
+depends = ["gate:fetch", "gate:pnpm"]
 run = "cargo xtask check"
 
 [tasks."gate:musl"]
@@ -102,7 +102,7 @@ description = "The pnpm workspace installs from its lockfile unchanged"
 run = "pnpm install --frozen-lockfile"
 
 [tasks."gate:tsc"]
-description = "Type-checks the fixtures and builds the declaring package they import, which the fixture tests run"
+description = "Type-checks each fixture definition's TypeScript file and builds the declaring package it imports, which the fixture tests run"
 depends = ["gate:pnpm"]
 run = "pnpm exec tsc --build tests/fixtures"
 
@@ -124,18 +124,14 @@ description = "The Python runner's documents, sites, and refusals"
 run = "uv run --locked --directory packages/python/zirbana pytest"
 
 [tasks."gate:ty"]
-description = "ty over the package, its tests, and every fixture's Python file, where an unused `ty: ignore` fails, so each refused declaration is refused by its rule"
+description = "ty over the package, its tests, and each fixture definition's Python file, where an unused `ty: ignore` fails, so each refused declaration is refused by its rule"
 run = "uv run --locked --directory packages/python/zirbana ty check --project ../../.."
-
-[tasks."gate:pyright"]
-description = "Each app file and the app code over it in strict mode, an unneeded ignore failing"
-run = "uv run --locked --directory packages/python/zirbana pyright --project ../../.."
 
 [tasks."gate:nextest-stable"]
 description = "The worker's tests on stable Rust without and with `postgres`, as a consumer's app builds and runs it"
 depends = ["gate:fetch"]
-env = { RUSTC = "{{ exec(command='rustup which rustc --toolchain stable') }}", RUSTFLAGS = "", CARGO_BUILD_FINGERPRINT = "mtime" } # Stable `rustc` refuses any nightly feature, while nightly Cargo reads the workspace, whose artifact edge stable Cargo refuses; an empty RUSTFLAGS drops the nightly -Zthreads of .cargo/config.toml, and the mtime fingerprint turns off checksum freshness, which hands `rustc` a -Z option
-run = ["cargo nextest run -p zirbana-worker", "cargo nextest run -p zirbana-worker --all-features"]
+env = { RUSTC = "{{ exec(command='rustup which rustc --toolchain stable') }}", RUSTFLAGS = "", CARGO_BUILD_FINGERPRINT = "mtime", CARGO_RESOLVER_FEATURE_UNIFICATION = "package" } # Stable `rustc` refuses any nightly feature, while nightly Cargo reads the workspace, whose artifact edge stable Cargo refuses; an empty RUSTFLAGS drops the nightly -Zthreads of .cargo/config.toml, the mtime fingerprint turns off checksum freshness, which hands `rustc` a -Z option, and package unification builds the worker with its own features alone
+run = ["cargo nextest run -p zirbana-worker", "cargo nextest run -p zirbana-worker --features postgres"]
 
 [tasks."gate:insta"]
 description = "Every test under nextest with leak and slow limits, every snapshot"

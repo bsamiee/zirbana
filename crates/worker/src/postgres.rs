@@ -140,7 +140,6 @@ struct Database {
 impl Database {
     fn opened(url: &str) -> Result<Arc<Self>, WorkerError> {
         #[cfg_attr(dylint_lib = "rasm_lints", expect(interior_mutable_static, reason = "One pool per runtime and URL is a fact of the process"))]
-        #[expect(clippy::disallowed_types, reason = "The `nonpoison` lock is a nightly feature, and no insert panics while it holds the lock")]
         static OPENED: LazyLock<std::sync::Mutex<HashMap<(Id, String), Weak<Database>>>> = LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
         let runtime = runtime()?;
         let mut opened = OPENED.lock().unwrap_or_else(PoisonError::into_inner);

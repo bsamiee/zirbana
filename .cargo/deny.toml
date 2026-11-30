@@ -1,7 +1,7 @@
 # --- [GRAPH] ----------------------------------------------------------------------------
 
 [graph]
-targets = ["aarch64-apple-darwin", "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"] # The targets of `rust-toolchain.toml`, so a crate of another platform alone, as a wasm32 `chrono`, fails no ban
+targets = ["aarch64-apple-darwin", "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] # The targets of `rust-toolchain.toml`, so a crate of another platform alone, as a wasm32 `chrono`, fails no ban
 
 # --- [ADVISORIES] -----------------------------------------------------------------------
 
@@ -28,7 +28,7 @@ skip                          = [ # One row per older release a dependency's mac
     { crate = "hashbrown@0.16", reason = "clru 0.6.3, the newest, names it under gix-pack 0.78.0, beside the 0.17 of gix-hashtable" },
     { crate = "parking_lot@0.12", reason = "prodash 31.0.1, the newest, names it for `progress-tree`, which gix-hash and gix-odb turn on through gix-utils' `progress`, beside the 0.13 of gix" },
     { crate = "lock_api@0.4", reason = "parking_lot 0.12's, beside the 0.5 of parking_lot 0.13" },
-    { crate = "base64@0.23", reason = "age at str4d/rage main names it, beside the 0.22 of bollard 0.21.1, whose error converts the Docker transport's decode failure" },
+    { crate = "base64@0.22", reason = "bollard 0.21.1, tonic 0.14.9, http-auth 0.1.10, and sqlx at transact-rs/sqlx af2b683a30 name it, beside the 0.23 of age at str4d/rage 11c93ccd83" },
     { crate = "strum@0.27", reason = "oci-spec 0.10.0, the newest, names it, beside the 0.28 the planner derives a share call's name with" },
     { crate = "strum_macros@0.27", reason = "strum 0.27's, beside the 0.28 of strum 0.28" },
     { crate = "darling@0.20", reason = "derive_builder 0.20.2, the newest, pins it for the builders of oci-spec 0.10.0, beside the 0.24 of serde_with's macros" },
@@ -69,7 +69,6 @@ deny                          = [
     { crate = "time", reason = "jiff holds time" },
     { crate = "simd-json", reason = "serde_json holds JSON" },
     { crate = "sonic-rs", reason = "serde_json holds JSON" },
-    { crate = "xml-rs", reason = "quick-xml holds XML" },
     { crate = "serde_json_canonicalizer", reason = "It casts every integer to f64, and serde_jcs holds RFC 8785" },
     { crate = "newtype-uuid", reason = "An identity is `Id<KIND>` of zirbana-types, and newtype-uuid wraps a UUID alone" },
     { crate = "backon", reason = "A retry schedule is a closed form in zirbana-worker, and backon steps through an f32 factor" },
@@ -80,9 +79,8 @@ deny                          = [
     { crate = "native-tls", reason = "rustls is the one TLS stack" },
     { crate = "ring", reason = "aws-lc-rs is the one provider of rustls, and ring pulls a second windows-sys" },
     { crate = "rustls-graviola", reason = "graviola panics on an x86_64 CPU without adx, aes, avx, avx2, bmi1, and pclmulqdq" },
-    { crate = "reqwest", reason = "hyper is the one HTTP client" },
-    { crate = "ureq", reason = "hyper is the one HTTP client" },
-    { crate = "isahc", reason = "hyper is the one HTTP client" },
+    { crate = "ureq", reason = "reqwest is the one HTTP client" },
+    { crate = "isahc", reason = "reqwest is the one HTTP client" },
     { crate = "async-std", reason = "tokio is the one async runtime" },
     { crate = "smol", reason = "tokio is the one async runtime" },
 ]

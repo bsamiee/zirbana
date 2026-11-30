@@ -24,8 +24,10 @@ jobs:
                 include:
                     - name: macOS arm64 # launchd cases and the Mac engine
                       runner: macos-26
-                    - name: Linux x64 # systemd cases, and the musl check of both Linux engines
+                      profile: hosted-mac # Its image holds no Docker and no Lima
+                    - name: Linux x64 # Docker and systemd cases, and the musl check of both Linux engines
                       runner: ubuntu-26.04
+                      profile: default
         runs-on: ${{ matrix.runner }}
         timeout-minutes: 120
         permissions:
@@ -57,6 +59,8 @@ jobs:
                   restore-keys: packages-${{ runner.os }}-${{ runner.arch }}-
             - wait-all: true
             - run: mise run gate
+              env:
+                  NEXTEST_PROFILE: ${{ matrix.profile }}
             - if: ${{ github.event_name == 'push' && steps.packages.outputs.cache-hit != 'true' }}
               uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
               with:

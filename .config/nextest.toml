@@ -3,7 +3,7 @@ nextest-version = { required = "0.9.152" } # The release the gate runs, refusing
 [profile.default]
 fail-fast      = false
 failure-output = "immediate-final" # Each failure prints again after the last test, where a reader of the run's tail finds it
-default-filter = "not package(zirbana-live-tests) | package(zirbana-live-tests) & test(/^here::/)" # Live trials run apart, as `cargo nextest run -P live`, past their cases of `here`, which reach nothing outside their process
+default-filter = "(not package(zirbana-live-tests) | test(/^here::/)) & not test(/(^|::)(remote|account|inside)::/)" # Every case this Mac and the Linux runner hold the systems of, outside the `remote`, `account`, and `inside` modules; of the live trials, which run as `cargo nextest run -P live`, their cases of `here` alone, which reach nothing outside their process
 leak-timeout   = { period = "200ms", result = "fail" }
 slow-timeout   = { period = "60s", terminate-after = 3 }
 
@@ -14,6 +14,15 @@ slow-timeout = { period = "15s", terminate-after = 2 } # Each case of `emit` end
 [[profile.default.overrides]]
 filter       = "test(/^commands::session::/)"
 slow-timeout = { period = "15s", terminate-after = 2 } # The longest case waits on a removal that falls due 10 s after a close and ends in about 12 s, so an `attach` that holds on past an answer it refuses fails in 30 s, where it held the run 180
+
+[profile.hosted-mac] # Each setting of the default profile but its filter, set by `NEXTEST_PROFILE` on the macOS arm64 row of CI's gate workflow
+default-filter = "(not package(zirbana-live-tests) | test(/^here::/)) & not test(/(^|::)(docker|lima|remote|account|inside)::/)" # The default profile's cases outside the `docker` and `lima` modules, since the hosted runner's image holds no Docker and no Lima, and nextest's platform filter cannot tell that runner from this Mac
+
+[profile.remote] # Each setting of the default profile but its filter
+default-filter = "test(/(^|::)remote::/)" # Cases of `remote` modules, run by hand on a computer reaching the machine `ZIRBANA_TRIAL_MACHINE` names
+
+[profile.account] # Each setting of the default profile but its filter
+default-filter = "test(/(^|::)account::/)" # Cases of `account` modules, run by hand with the vendor credentials they read, `-E` narrowing to one vendor
 
 [profile.live] # Each setting of the default profile but its filter, and the overrides below
 default-filter = "package(zirbana-live-tests)" # Every live trial, or the one `-E 'test(/^<module>::/)'` names of the binary `live`, or `-E 'binary_id(zirbana-live-tests::<case>)'` of a case of its own

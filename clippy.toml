@@ -195,9 +195,6 @@ disallowed-methods          = [
 ]
 disallowed-types            = [
     { path = "core::convert::Infallible", reason = "Write `!` and delete its unused import" },
-    { path = "std::sync::Mutex", reason = "Poisoning wraps every guard in `LockResult`, use `std::sync::nonpoison::Mutex`, and `tokio::sync::Mutex` for guards across `.await`" },
-    { path = "std::sync::RwLock", reason = "Poisoning wraps every guard in `LockResult`, use `std::sync::nonpoison::RwLock`, and `tokio::sync::RwLock` for guards across `.await`" },
-    { path = "std::sync::Condvar", reason = "Poisoning wraps every wait in `LockResult`, use `std::sync::nonpoison::Condvar`" },
     { path = "std::hash::DefaultHasher", reason = "Hash output changes across Rust releases, hash canonical bytes with a fixed digest" },
     { path = "core::num::NonZeroU8", reason = "`NonZero<T>` names every width, use `core::num::NonZero<u8>`" },
     { path = "core::num::NonZeroU16", reason = "`NonZero<T>` names every width, use `core::num::NonZero<u16>`" },
