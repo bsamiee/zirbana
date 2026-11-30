@@ -93,7 +93,7 @@ fn lost_secrets_are_refused_naming_each_instance_and_its_volume_on_a_line_of_its
         StateError::Lost(lost).to_string(),
         concat!(
             "the store lacks a secret `postgres` reads, and its volume `zirbana.tools.local.postgres` may hold data written under it\n",
-            "the store lacks a secret `valkey-cache` reads, and its volume `zirbana.tools.local.valkey-cache` may hold data written under it\n",
+            "the store lacks a secret `valkey-cache` reads, and its volume `zirbana.tools.local.valkey-cache` may hold data written under it",
         ),
         "each lost instance and its volume, neither dropped nor merged"
     );

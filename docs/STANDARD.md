@@ -225,7 +225,7 @@ One crate owns each concern, `None` where no crate enters:
 |  [20]   | Running the built engine in tests                          | None: Cargo's artifact edge in `zirbana-testing-engine`        |
 |  [21]   | File calls, and walks under ignore files                   | `fs-err`, `ignore`                                             |
 |  [22]   | File locks                                                 | None: std's `File::lock` through `fs-err`                      |
-|  [23]   | Temporary folders, and files replaced by rename            | `tempfile`                                                     |
+|  [23]   | Temporary folders, and files replaced whole by rename      | `tempfile`, `atomic-write-file`                                |
 |  [24]   | Async runtime, tasks, streams                              | `tokio`, `tokio-util`, `futures`                               |
 |  [25]   | Request rates per vendor quota scope                       | `governor`                                                     |
 |  [26]   | Events, levels, and verbosity of the engine                | `tracing`, `tracing-subscriber`, `clap-verbosity-flag`         |
@@ -245,7 +245,7 @@ One crate owns each concern, `None` where no crate enters:
 |  [40]   | HTTPS client of each fetch, registry call, and vendor call | `reqwest` with `rustls` and `aws-lc-rs`                        |
 |  [41]   | Requests, answers, and headers of an HTTP call             | `http`                                                         |
 |  [42]   | URLs of each request, registry, and remote                 | `url`                                                          |
-|  [43]   | Registry challenges, and a credential written as Basic     | `http-auth`                                                    |
+|  [43]   | Registry challenges                                        | `http-auth`                                                    |
 |  [44]   | Base64 of a registry's `auth`                              | `base64`                                                       |
 |  [45]   | Archives of fetched programs and uploaded files            | `flate2`, `tar`                                                |
 |  [46]   | Property lists of launchd                                  | `plist`                                                        |
@@ -305,7 +305,9 @@ One crate owns each concern, `None` where no crate enters:
 - `assert_cmd` — refused: Cargo sets `CARGO_BIN_EXE_<name>` for the binary's own package alone, and its `Command` holds no process group
 - `fs-err` — `File::lock` blocks until the lock is free, so a second command wakes at release, and `try_lock` fails a second holder at once
 - `fs-err` — `lock_shared` holds beside every other shared holder and waits on an exclusive one, which waits on each shared holder
-- `tempfile` — `NamedTempFile::persist` replaces a file by rename, and the binary's `TempDir` is the folder `ZIRBANA_OUTDIR` names per run
+- `tempfile` — the binary's `TempDir` is the folder `ZIRBANA_OUTDIR` names per run
+- `atomic-write-file` — `commit` syncs the staged file, renames it over its target, and syncs that folder alone, so each writer syncs a folder it creates in its parent
+- `atomic-write-file` — its creation `mode` passes through the umask, so a writer owing an exact mode sets it on the staged file before `commit`
 - `jiff` — `Timestamp::now` reads `SystemTime`, so a wait measures on `tokio::time::Instant`
 - `jsonrpsee-types` — with no feature it turns on `raw_value` of the one `serde_json`, and `jsonrpsee` holds no Unix socket transport
 - `tracing-subscriber` — `tracing-appender` and its own `local-time` feature cannot enter, since each needs `time`, which vendor SDKs and `plist` alone bring
@@ -322,7 +324,7 @@ One crate owns each concern, `None` where no crate enters:
 - `oci-spec` — its parse reads a reference with no host as Docker Hub's, `index.docker.io` as `docker.io`, and one with neither tag nor digest at `latest`
 - `bollard-buildkit-proto` — its `grpc` feature turns on `tonic`'s defaults, `axum` and `tower` among them
 - `tonic` — a unary call over any `tower` service reads its status from the answer's trailers, and `hyper`'s HTTP/2 connection serves it
-- `reqwest` — Google's, Resend's, and the generated clients each name it, so it is the one HTTP client of Zirbana's own calls, and `hyper` stays beneath `bollard` and `tonic`
+- `reqwest` — Google's, Resend's, and the generated clients each name it, so it is the one HTTP client of Zirbana's own calls, and `hyper` stays beneath `bollard`, `tonic`, and the AWS SDKs
 - `reqwest-middleware` — refused: each kind's lifecycle owns its retries, honoring `Retry-After`
 - `aws-lc-rs` — `aws-lc-sys` builds both musl targets on a Mac with zig as `CC_<target>` and `zig ar` as `AR_<target>`
 - `aws-lc-rs` — zig's wrapper passes `-target <arch>-linux-musl` and `-fno-sanitize=undefined`, needing no `cmake`, `bindgen`, or assembler
@@ -331,6 +333,8 @@ One crate owns each concern, `None` where no crate enters:
 - `russh` — `russh-sftp` does not enter, since files reach a machine on an exec channel's standard input
 - `aws-sdk-s3` — `PutObject` takes `if_match` and `if_none_match`, which make each state manifest write and journal entry conditional
 - `aws-sdk-s3` — clients of S3-compatible stores set `request_checksum_calculation` to `when_required`, since not every such store reads the checksum headers the SDK adds by default
+- `aws-sdk-s3` — its standard retries send a conditional write again after an answer is lost, so the state bucket's client turns retries off, and a second `If-None-Match` claim cannot refuse its own lock
+- `aws-smithy-http-client` — the SDK's default HTTPS client reads `HTTP_PROXY` from behavior version 2025-08-07 on, so the state bucket's client is built from its `Builder` over rustls with `aws-lc-rs`, which sets no proxy
 - OpenAPI Generator — its `rust` target's stock `api.mustache` drops the status and answer headers and fails a bodiless 202:
   - Zirbana's template keeps both and decodes by status code
 - OpenAPI Generator — its stock form branch writes each value through `to_string()`, so Zirbana's template encodes each property by the body's `encoding` (`deepObject`, `explode`)

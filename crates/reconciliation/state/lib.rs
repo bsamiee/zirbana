@@ -1,10 +1,12 @@
-use core::str::Utf8Error;
 use std::io;
 use std::path::PathBuf;
 
+use aws_sdk_s3::config::http::HttpResponse;
+use aws_sdk_s3::error::SdkError;
+use aws_sdk_s3::primitives::ByteStreamError;
+use http::{Method, StatusCode};
 use itertools::Itertools as _;
 use nonempty_collections::NEVec;
-use reqwest::StatusCode;
 use sysexits::ExitCode;
 use zirbana_document::Name;
 use zirbana_plan::StateUnit;
@@ -33,18 +35,14 @@ pub enum StateError {
     Changed { backend: Name, unit: StateUnit },
     #[error("`{bucket}` answered 501 to a write under `If-None-Match: *`, so it holds no lock of a unit")]
     Unconditional { bucket: String },
-    #[error("`{bucket}` answered a write or read of `{object}` with no `ETag` readable as text")]
+    #[error("`{bucket}` answered a write or read of `{object}` with no `ETag`")]
     Untagged { bucket: String, object: String },
     #[error("`{bucket}` answered {status} to `{method} {object}`: {body}")]
-    Answered { bucket: String, method: &'static str, object: String, status: StatusCode, body: String },
+    Answered { bucket: String, method: Method, object: String, status: StatusCode, body: String },
     #[error("`{method} {object}` of `{bucket}` failed")]
-    Exchanged { bucket: String, method: &'static str, object: String, source: reqwest::Error },
-    #[error("the HTTPS client of the state bucket could not start")]
-    Client(#[source] reqwest::Error),
-    #[error("`{bucket}` answered a listing that is not UTF-8")]
-    Unicode { bucket: String, source: Utf8Error },
-    #[error("`{bucket}` answered a listing this engine cannot read")]
-    Listing { bucket: String, source: instant_xml::Error },
+    Exchanged { bucket: String, method: Method, object: String, source: Box<SdkError<aws_sdk_s3::Error, HttpResponse>> },
+    #[error("the answer to `GET {object}` of `{bucket}` broke off before its end")]
+    Broken { bucket: String, object: String, source: ByteStreamError },
     #[error("`{object}` is not sealed to the root key")]
     Sealed { object: String, source: age::DecryptError },
     #[error("could not seal an object to the root key")]
@@ -63,10 +61,14 @@ impl From<&StateError> for ExitCode {
             | StateError::Unread { at: _, source: _ }
             | StateError::Unconditional { bucket: _ }
             | StateError::Sealed { object: _, source: _ } => Self::DataErr,
-            StateError::Exchanged { bucket: _, method: _, object: _, source } if source.is_builder() => Self::Software,
-            StateError::Answered { bucket: _, method: _, object: _, status: _, body: _ } | StateError::Exchanged { bucket: _, method: _, object: _, source: _ } => Self::Unavailable,
-            StateError::Listing { bucket: _, source: _ } | StateError::Untagged { bucket: _, object: _ } | StateError::Unicode { bucket: _, source: _ } => Self::Protocol,
-            StateError::Seal(_) | StateError::Client(_) => Self::Software,
+            StateError::Answered { bucket: _, method: _, object: _, status: _, body: _ } | StateError::Broken { bucket: _, object: _, source: _ } => Self::Unavailable,
+            StateError::Exchanged { bucket: _, method: _, object: _, source } => match **source {
+                SdkError::ConstructionFailure(_) => Self::Software,
+                SdkError::ResponseError(_) => Self::Protocol,
+                _ => Self::Unavailable,
+            },
+            StateError::Untagged { bucket: _, object: _ } => Self::Protocol,
+            StateError::Seal(_) => Self::Software,
             StateError::Io(source) => source.kind().into(),
         }
     }

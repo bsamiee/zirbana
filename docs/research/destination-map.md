@@ -176,24 +176,24 @@ Parts:
 |  [02]   | `store/src/lib.rs`      | Moves   | `reconciliation/state/lib.rs`       | -                                  |
 |  [03]   | `store/src/bucket.rs`   | Splits  | Parts below                         | `state: bucket`, `bucket::account` |
 |  [04]   | `store/src/error.rs`    | Splits  | Parts below                         | `state: file`                      |
-|  [05]   | `store/src/exchange.rs` | Deleted | `reqwest` at each reader, at step 8 | -                                  |
+|  [05]   | `store/src/exchange.rs` | Deleted | Each reader's own client, at step 8 | -                                  |
 |  [06]   | `store/src/file.rs`     | Splits  | Parts below                         | `state: file`                      |
 |  [07]   | `store/src/record.rs`   | Moves   | `reconciliation/state/record.rs`    | `state: record`                    |
 
 Parts:
 - `store/src/bucket.rs`:
   - `Unit`, its `FromStr`, `ACCOUNT` -> `StateUnit` in `plan/address.rs`, as `plan`'s `Address` holds it
-  - `Kept` -> `ObjectKind`, and `Holder`, `Lock`, `Store`, `SILENCE`, `object`, `bucket`, `reached`, `checked`, `locked` -> `state/bucket.rs`
+  - `Kept` -> `ObjectKind`, and `Holder`, `Lock`, `Store`, `object`, `bucket`, `reached`, `checked`, `locked` -> `state/bucket.rs`
   - `released`, `unlocked`, `sealed`, `opened`, `listed`, `sent`, `answered`, `tagged`, `holding`, `claimed`, `removed`, `got` -> `state/bucket.rs`
-  - `sent` and `got` call `reqwest` with the 30-second answer and body bound `SILENCE` states, HTTPS alone
+  - Each call goes through `aws-sdk-s3` over its own HTTPS client with no proxy and no retry, signed in its header, with no bound of the engine's
   - `r2`'s Cloudflare calls (`called`, `Answer`, `Problem`, `Identified`, the account and token reads) -> `vendors/cloudflare.rs`
   - `r2`'s bucket descriptor and its `reached` call -> residual `cli/src/commands/bootstrap.rs` at step 8, then `deployment/bootstrap.rs`
 - `store/src/error.rs`:
   - `Stored` -> `StateLocation`, and `lost` with `StoreError`'s `Lost`, `Unread`, `Held`, `Changed`, `Unconditional` -> `StateError`
   - `Untagged`, `Answered`, `Unicode`, `Listing`, `Sealed`, `Seal`, `Io` -> `StateError` in `state/lib.rs`
-  - `Exchanged` -> `StateError::Exchanged` over `reqwest::Error`, its timeout, connect, and body cases told apart by its own methods
+  - `Exchanged` -> `StateError::Exchanged` over the SDK's error, a request built wrong, an answer unread, and a call lost told apart by its cases
   - `Token`, `Called`, `Cloudflare`, `Undecoded`, `Accounts` -> `VendorsError`'s variants over `Call::Cloudflare`, wrapped by residual `store` at step 7
-  - `Bucket` -> `DeploymentError::BucketEndpoint`, held by residual `cli`'s error from step 8 to step 12
+  - `Bucket` -> deleted, as the SDK takes the endpoint the bootstrap states with no parse of the engine's
 - `store/src/file.rs`:
   - `files`, `updated`, `created` -> `state/file.rs`
   - `written` -> deleted: each owner stages its own write as `written` does (parent creation, staged file, mode, file and folder sync)
@@ -483,7 +483,7 @@ Parts:
   - `Absent`, `Unplaced`, `Encode`, `Secretless`, `Unshared`, `Formless`, `Undrawn`, `Stranger`, `Unset`, `Line` -> `DeploymentError`
   - `Fact::Memory`, `Operation::{Count, Lock, Connect, Output, Signal, Terminal, Run}` -> `DeploymentError`
   - `Placed` (user configuration, `DataErr`) and `Resources` (generator, `Software`) -> `DeploymentError`, their `place` and `write` text kept
-  - `Bucket { backend, Unbucketed }` -> `DeploymentError::BucketPrerequisite`, its exit category kept apart from `BucketEndpoint`
+  - `Bucket { backend, Unbucketed }` -> `DeploymentError::BucketPrerequisite`, its exit category kept
   - `Unrooted` of `resources/cargo.rs` and `EngineError::Module` -> `DeploymentError` cases with their app and Cargo target
   - `Printed` and `printed` split by boundary: document output to `cli`, protocol answers to `session`, command lines to `deployment/host.rs`
   - `deployment` prints its mid-command lines (`plan`, `apply`, `up`) itself, flushing and the closed-pipe exit kept at each boundary
@@ -967,7 +967,7 @@ Places the settled documents leave open or contradict, each with its evidence an
   - No crate all six may read holds HTTP: `reqwest` reaches `shares` at step 6, `vendors` at step 7, and every other site at step 8
   - Step 8 also stages each write at its owner, residual `drivers` sites included
   - `reqwest` joins `Cargo.toml` and `deny.toml` in C2, owner of ledger row [40], and `hyper-rustls` leaves once its live readers move
-- Each `reqwest` client keeps the call it replaces: HTTPS alone but SeaweedFS's local HTTP, the answer and each body read bounded
+- Each client keeps the call it replaces: HTTPS alone but SeaweedFS's local HTTP, no proxy, and no time bound of the engine's, as the transport keeps liveness
   - Redirects stay off but at `fetched`, status and body reach each failure, and a request built wrong stays apart from one sent and lost
 - `fetch.rs` `exchanged`: foundations [09] point [09] keeps `hyper` at `image` for `registry.rs:77`, a loopback `TcpStream` `reqwest` reaches
   - Answer: `exchanged` at `supervisor/probe.rs` alone, an SSH channel stream, and `image`'s `got` and `read` on `reqwest`
@@ -991,7 +991,6 @@ Places the settled documents leave open or contradict, each with its evidence an
 - Roots record where app files sit: `app_file.rs` writes them and `fixture.rs` reads them, so their trim joins `deployment`, not `image`
 - `ConfigError` joins `CodegenError` with its `DataErr` exit kept per variant, the one enum holding both exit categories
 - Command logic calls `emitted` (`apply.rs:70`, `plan.rs:131`): `emit` stays in `cli`, which hands `deployment` the decoded `Document`
-- `StoreError::Bucket` and `EngineError::Bucket` differ in payload and exit: `BucketEndpoint` and `BucketPrerequisite` keep both
 - `ClosureError` joins `ImageError`, so a test enum holding both takes one `#[from]` of `ImageError`
 - ARCHITECTURE [07.3] drew no edge for reads the code holds: `cli` and `deployment` reading `document`, `cli` and `session` reading `plan`
   - Answer: each edge joined ARCHITECTURE [07.3], pure crates below, so no cycle forms

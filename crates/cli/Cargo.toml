@@ -20,6 +20,7 @@ zirbana-shares.workspace = true
 zirbana-state.workspace = true
 zirbana-types.workspace = true
 zirbana-vendors.workspace = true
+atomic-write-file.workspace = true
 cargo_metadata.workspace = true
 clap = { workspace = true, features = ["env", "suggestions"] }
 clap-verbosity-flag.workspace = true
@@ -36,7 +37,6 @@ nonempty-collections.workspace = true
 oci-spec.workspace = true
 rand = { workspace = true, features = ["sys_rng"] }
 rustix = { workspace = true, features = ["pty", "termios"] }
-rusty-s3.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_jcs.workspace = true

@@ -1,23 +1,23 @@
 use core::assert_matches;
-use core::time::Duration;
 use std::env::VarError;
 use std::io;
 use std::path::Path;
 use std::process::Stdio;
 
 use age::x25519::Identity;
+use aws_sdk_s3::Client;
+use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region, RequestChecksumCalculation};
+use aws_sdk_s3::primitives::ByteStreamError;
 use http_body_util::BodyExt as _;
 use hyper::body::Bytes;
 use hyper::{Method, Request, StatusCode};
-use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
-use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_rustls::HttpsConnectorBuilder;
+use hyper_util::client::legacy::Client as Hyper;
 use hyper_util::rt::TokioExecutor;
 use jiff::Timestamp;
 use rand::RngExt as _;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
-use rusty_s3::{Bucket, Credentials, S3Action, UrlStyle};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -33,9 +33,8 @@ use crate::support::built;
 // --- [MODELS] --------------------------------------------------------------------------
 
 struct Own {
-    bucket: Bucket,
-    key: Credentials,
-    client: Client<HttpsConnector<HttpConnector>, String>,
+    bucket: String,
+    client: Client,
 }
 
 // --- [ERRORS] --------------------------------------------------------------------------
@@ -44,8 +43,6 @@ struct Own {
 enum Untried {
     #[error("`{name}` is unset or not Unicode")]
     Unset { name: &'static str, source: VarError },
-    #[error("`{object}` answered {status} to its removal and is left in the bucket")]
-    Left { object: String, status: StatusCode },
     #[error("of two runs at once both took the lock")]
     Doubled,
     #[error("`{method} {url}` answered {status}: {body}")]
@@ -53,9 +50,11 @@ enum Untried {
     #[error(transparent)]
     Store(#[from] StateError),
     #[error(transparent)]
-    Vendors(#[from] VendorsError),
+    Bucket(#[from] Box<aws_sdk_s3::Error>),
     #[error(transparent)]
-    Bucket(#[from] rusty_s3::BucketError),
+    Broken(#[from] ByteStreamError),
+    #[error(transparent)]
+    Vendors(#[from] VendorsError),
     #[error(transparent)]
     Refused(#[from] Refusal),
     #[error(transparent)]
@@ -74,38 +73,38 @@ enum Untried {
 
 async fn r2(backend: Name, token: &SecretString) -> Result<Store, Untried> {
     let verified = cloudflare::verify_token(token).await?;
-    let endpoint = cloudflare::endpoint(&verified.account).parse().map_err(rusty_s3::BucketError::from)?;
-    let state = Bucket::new(endpoint, UrlStyle::Path, zirbana_state::bucket(&backend), cloudflare::REGION)?;
-    let secret = hex::encode(hmac_sha256::Hash::hash(token.expose_secret().as_bytes()));
-    Ok(reached(backend, state, Credentials::new(verified.id, secret))?)
+    let (named, secret) = (zirbana_state::bucket(&backend), SecretString::from(hex::encode(hmac_sha256::Hash::hash(token.expose_secret().as_bytes()))));
+    Ok(reached(backend, named, cloudflare::endpoint(&verified.account), cloudflare::REGION.to_owned(), verified.id, &secret))
 }
 
 #[expect(clippy::disallowed_methods, reason = "A vendor's credential reaches a trial through the variables its secret stores hold, which no argument of a test carries")]
 fn variable(name: &'static str) -> Result<String, Untried> { std::env::var(name).map_err(|source| Untried::Unset { name, source }) }
 
-fn own(endpoint: &str, bucket: String, region: String, key: Credentials) -> Result<Own, Untried> {
-    let bucket = Bucket::new(endpoint.parse().map_err(io::Error::other)?, UrlStyle::Path, bucket, region).map_err(io::Error::other)?;
-    let client = Client::builder(TokioExecutor::new()).build(HttpsConnectorBuilder::new().with_native_roots()?.https_only().enable_http1().build());
-    Ok(Own { bucket, key, client })
+fn own(endpoint: &str, bucket: String, region: &str, id: &str, secret: &str) -> Own {
+    let config = aws_sdk_s3::Config::builder()
+        .behavior_version(BehaviorVersion::latest())
+        .endpoint_url(endpoint)
+        .region(Region::new(region.to_owned()))
+        .credentials_provider(Credentials::new(id, secret, None, None, "trial"))
+        .force_path_style(true)
+        .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
+        .build();
+    Own { bucket, client: Client::from_conf(config) }
 }
 
 fn state(backend: &Name) -> Result<Own, Untried> {
-    let key = Credentials::new(variable("R2_ACCESS_KEY_ID")?, variable("R2_SECRET_ACCESS_KEY")?);
-    own(&variable("R2_ENDPOINT")?, format!("{backend}-state"), "auto".to_owned(), key)
+    Ok(own(&variable("R2_ENDPOINT")?, zirbana_state::bucket(backend), cloudflare::REGION, &variable("R2_ACCESS_KEY_ID")?, &variable("R2_SECRET_ACCESS_KEY")?))
 }
 
-async fn sent<'action, A>(own: &Own, action: A) -> Result<(StatusCode, Bytes), Untried>
-where A: S3Action<'action> {
-    let request = Request::builder().method(A::METHOD.to_str()).uri(action.sign(Duration::from_secs(60)).as_str()).body(String::new())?;
-    let answer = own.client.request(request).await?;
-    let status = answer.status();
-    Ok((status, answer.into_body().collect().await?.to_bytes()))
+async fn at_rest(own: &Own, object: &str) -> Result<Bytes, Untried> {
+    let answer = own.client.get_object().bucket(&own.bucket).key(object).send().await.map_err(aws_sdk_s3::Error::from).map_err(Box::new)?;
+    Ok(answer.body.collect().await?.into_bytes())
 }
 
 async fn cloudflare(method: Method, path: &str, body: String) -> Result<(), Untried> {
     const API: &str = "https://api.cloudflare.com/client/v4";
     let token = variable("CLOUDFLARE_API_TOKEN")?;
-    let client = Client::builder(TokioExecutor::new()).build::<_, String>(HttpsConnectorBuilder::new().with_native_roots()?.https_only().enable_http1().build());
+    let client = Hyper::builder(TokioExecutor::new()).build::<_, String>(HttpsConnectorBuilder::new().with_native_roots()?.https_only().enable_http1().build());
     let url = format!("{API}{path}");
     let request = Request::builder().method(method.clone()).uri(&url).header("authorization", format!("Bearer {token}")).header("content-type", "application/json");
     let answer = client.request(request.body(body)?).await?;
@@ -116,18 +115,17 @@ async fn cloudflare(method: Method, path: &str, body: String) -> Result<(), Untr
 
 async fn made(own: &Own) -> Result<(), Untried> {
     let path = format!("/accounts/{}/r2/buckets", variable("CLOUDFLARE_ACCOUNT_ID")?);
-    cloudflare(Method::POST, &path, json!({ "name": own.bucket.name() }).to_string()).await
+    cloudflare(Method::POST, &path, json!({ "name": own.bucket }).to_string()).await
 }
 
 async fn unmade(own: &Own) -> Result<(), Untried> {
-    let path = format!("/accounts/{}/r2/buckets/{}", variable("CLOUDFLARE_ACCOUNT_ID")?, own.bucket.name());
+    let path = format!("/accounts/{}/r2/buckets/{}", variable("CLOUDFLARE_ACCOUNT_ID")?, own.bucket);
     cloudflare(Method::DELETE, &path, String::new()).await
 }
 
 async fn removed(store: &Store, own: &Own, backend: &Name) -> Result<(), Untried> {
     for object in listed(store, &format!("{backend}/")).await? {
-        let (status, _) = sent(own, own.bucket.delete_object(Some(&own.key), &object)).await?;
-        (status.is_success() || status == StatusCode::NOT_FOUND).ok_or_else(|| Untried::Left { object, status })?;
+        own.client.delete_object().bucket(&own.bucket).key(object).send().await.map_err(aws_sdk_s3::Error::from).map_err(Box::new)?;
     }
     Ok(())
 }
@@ -149,13 +147,13 @@ async fn on_r2_two_runs_at_once_hold_one_lock_and_each_object_sits_sealed_to_the
     let (store, unit) = (r2(backend.clone(), &token).await?, StateUnit::Environment(Name::try_new("production")?));
     let (ann, bob, carl, root) = (run("ann")?, run("bob")?, run("carl")?, Identity::generate());
     let [credentials, state, lock] = [ObjectKind::Credentials, ObjectKind::State, ObjectKind::Lock].map(|kept| object(&backend, &unit, kept));
-    let ran = async {
+    let ran = Box::pin(async {
         checked(&store).await?;
         let raced = tokio::join!(locked(&store, unit.clone(), &ann), locked(&store, unit.clone(), &bob));
         let late = locked(&store, unit.clone(), &carl).await;
         sealed(&store, &credentials, &root, CREDENTIALS).await?;
         sealed(&store, &state, &root, STATE).await?;
-        let (_, at_rest) = sent(&own, own.bucket.get_object(Some(&own.key), &credentials)).await?;
+        let at_rest = at_rest(&own, &credentials).await?;
         let read = [opened(&store, &credentials, &root).await?, opened(&store, &state, &root).await?];
         let foreign = opened(&store, &credentials, &Identity::generate()).await;
         let unwritten = opened(&store, &object(&backend, &unit, ObjectKind::History(Timestamp::now())), &root).await?;
@@ -176,7 +174,7 @@ async fn on_r2_two_runs_at_once_hold_one_lock_and_each_object_sits_sealed_to_the
         released(&store, next).await?;
         let left = listed(&store, &format!("{backend}/")).await?;
         Ok((refused, late, at_rest, read, foreign, unwritten, held, unheld, outdated, left))
-    }
+    })
     .await;
     let cleaned = removed(&store, &own, &backend).await;
     let unbucketed = unmade(&own).await;
@@ -252,10 +250,9 @@ async fn unlock_removes_a_crashed_run_s_lock_on_r2_and_prints_its_holder_then_fi
 async fn on_b2_the_store_is_refused_by_name_and_nothing_is_written() -> Result<(), Untried> {
     let (endpoint, name) = (variable("BACKBLAZE_S3_ENDPOINT")?, variable("BACKBLAZE_BUCKET")?);
     let region = endpoint.split('.').nth(1).ok_or_else(|| io::Error::other(format!("`{endpoint}` names no region as `s3.<region>.backblazeb2.com`")))?.to_owned();
-    let key = Credentials::new(variable("BACKBLAZE_ACCESS_KEY_ID")?, variable("BACKBLAZE_SECRET_ACCESS_KEY")?);
-    let own = own(&endpoint, name.clone(), region, key.clone())?;
-    let backend = backend()?;
-    let store = reached(backend.clone(), own.bucket.clone(), key)?;
+    let (id, secret) = (variable("BACKBLAZE_ACCESS_KEY_ID")?, variable("BACKBLAZE_SECRET_ACCESS_KEY")?);
+    let (own, backend) = (own(&endpoint, name.clone(), &region, &id, &secret), backend()?);
+    let store = reached(backend.clone(), name.clone(), endpoint, region, id, &SecretString::from(secret));
     let ran = async { Ok::<_, Untried>((checked(&store).await, locked(&store, StateUnit::Account, &run("ann")?).await, listed(&store, &format!("{backend}/")).await?)) }.await;
     let cleaned = removed(&store, &own, &backend).await;
     let ((check, lock, left), ()) = (ran?, cleaned?);
@@ -271,7 +268,7 @@ async fn a_named_plan_checks_its_store_on_r2_and_refuses_one_the_token_does_not_
     const API: &str = "https://api.doppler.com/v3";
     let (doppler, token, backend) = (variable("DOPPLER_TOKEN")?, variable("CLOUDFLARE_API_TOKEN")?, backend()?);
     let own = state(&backend)?;
-    let client = Client::builder(TokioExecutor::new()).build::<_, String>(HttpsConnectorBuilder::new().with_native_roots()?.https_only().enable_http1().build());
+    let client = Hyper::builder(TokioExecutor::new()).build::<_, String>(HttpsConnectorBuilder::new().with_native_roots()?.https_only().enable_http1().build());
     let called = async |method: Method, path: &str, body: Value| {
         let url = format!("{API}{path}");
         let request = Request::builder().method(method.clone()).uri(&url).header("authorization", format!("Bearer {doppler}")).header("content-type", "application/json");

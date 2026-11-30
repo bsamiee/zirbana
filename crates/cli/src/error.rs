@@ -171,8 +171,6 @@ pub(crate) enum EngineError {
     Closed { exchange: Exchange },
     #[error(fmt = stored)]
     Store(StateError),
-    #[error("`{bucket}` names no bucket this engine reaches")]
-    BucketEndpoint { bucket: String, source: rusty_s3::BucketError },
     #[error(transparent)]
     Vendors(#[from] zirbana_vendors::VendorsError),
     #[error(fmt = bucket)]
@@ -356,10 +354,7 @@ impl From<EngineError> for ExitCode {
             | EngineError::Unset(_)
             | EngineError::Bucket { backend: _, fault: Unbucketed::Tokenless }
             | EngineError::Secretless { project: _, config: _ } => Self::Config,
-            EngineError::Shaped { source: _, written: _ }
-            | EngineError::Refused { refusals: _, written: _ }
-            | EngineError::Unexposed { instance: _, secret: _ }
-            | EngineError::BucketEndpoint { bucket: _, source: _ } => Self::DataErr,
+            EngineError::Shaped { source: _, written: _ } | EngineError::Refused { refusals: _, written: _ } | EngineError::Unexposed { instance: _, secret: _ } => Self::DataErr,
             EngineError::Decode { exchange: _, source: _ }
             | EngineError::Line(_)
             | EngineError::Unserved { exchange: _, answer: _ }

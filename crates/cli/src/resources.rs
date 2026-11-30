@@ -1,10 +1,11 @@
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::Permissions;
 use std::io::{self, ErrorKind, Write as _};
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{self, Path, PathBuf, StripPrefixError};
 
+use atomic_write_file::AtomicWriteFile;
+use atomic_write_file::unix::OpenOptionsExt as _;
 use zirbana_codegen::typescript::{Config, Extends};
 use zirbana_codegen::{CodegenError, csharp, python, rust, typescript};
 use zirbana_document::{App, Base, Document, Name, Source};
@@ -92,11 +93,10 @@ pub(crate) fn kept(document: &Document, home: &Path) -> Result<Vec<PathBuf>, Eng
             Err(absent) if absent.kind() == ErrorKind::NotFound => {}
             Err(unread) => return Err(unread),
         }
-        let within = place.with_file_name("");
-        fs_err::create_dir_all(&within)?;
-        let mut staged = tempfile::Builder::new().permissions(Permissions::from_mode(0o666)).tempfile_in(&within)?;
+        fs_err::create_dir_all(place.with_file_name(""))?;
+        let mut staged = AtomicWriteFile::options().preserve_mode(false).mode(0o666).open(place)?;
         staged.write_all(wanted)?;
-        staged.persist(place).map(drop).map_err(|kept| kept.error)
+        staged.commit()
     }
     let placed = document.apps.iter().map(placed).collect::<Result<Vec<_>, _>>()?;
     let files = placed.into_iter().flatten().map(|(file, text)| {

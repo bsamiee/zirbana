@@ -1,24 +1,26 @@
-use core::time::Duration;
 use std::io;
 
 use age::x25519::Identity;
+use aws_sdk_s3::Client;
+use aws_sdk_s3::config::http::HttpResponse;
+use aws_sdk_s3::config::retry::RetryConfig;
+use aws_sdk_s3::config::{Credentials, Region, RequestChecksumCalculation, ResponseChecksumValidation, SharedCredentialsProvider};
+use aws_sdk_s3::error::SdkError;
+use aws_sdk_s3::operation::get_object::GetObjectError;
+use aws_sdk_s3::primitives::ByteStream;
+use aws_smithy_http_client::tls::Provider;
+use aws_smithy_http_client::tls::rustls_provider::CryptoMode;
+use aws_types::SdkConfig;
 use bytes::Bytes;
+use http::{Method, StatusCode};
 use jiff::Timestamp;
-use reqwest::header::{CONTENT_LENGTH, ETAG, HeaderMap, IF_MATCH, IF_NONE_MATCH, ToStrError};
-use reqwest::redirect::Policy;
-use reqwest::{Client, StatusCode};
-use rusty_s3::actions::ListObjectsV2;
-use rusty_s3::{Bucket, Credentials, Method, S3Action};
+use secrecy::{ExposeSecret as _, SecretString};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use zirbana_document::{Name, read};
 use zirbana_plan::StateUnit;
 
 use crate::{StateError, StateLocation};
-
-// --- [CONSTANTS] -----------------------------------------------------------------------
-
-const SILENCE: Duration = Duration::from_secs(30);
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -46,20 +48,18 @@ pub struct Lock {
     tag: String,
 }
 
+struct Held {
+    tag: Option<String>,
+    body: Bytes,
+}
+
 // --- [SERVICES] ------------------------------------------------------------------------
 
 #[derive(Debug)]
 pub struct Store {
     backend: Name,
-    bucket: Bucket,
-    key: Credentials,
+    bucket: String,
     client: Client,
-}
-
-struct Answer {
-    status: StatusCode,
-    headers: HeaderMap,
-    body: Bytes,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -77,72 +77,70 @@ pub fn object(backend: &Name, unit: &StateUnit, kept: ObjectKind) -> String {
 #[must_use]
 pub fn bucket(backend: &Name) -> String { format!("{backend}-state") }
 
-pub fn reached(backend: Name, bucket: Bucket, key: Credentials) -> Result<Store, StateError> {
-    let client = Client::builder().https_only(true).redirect(Policy::none()).connect_timeout(SILENCE).read_timeout(SILENCE).build().map_err(StateError::Client)?;
-    Ok(Store { backend, bucket, key, client })
+#[must_use]
+pub fn reached(backend: Name, bucket: String, endpoint: String, region: String, id: String, secret: &SecretString) -> Store {
+    let shared = SdkConfig::builder()
+        .http_client(aws_smithy_http_client::Builder::new().tls_provider(Provider::Rustls(CryptoMode::AwsLc)).build_https())
+        .region(Region::new(region))
+        .endpoint_url(endpoint)
+        .credentials_provider(SharedCredentialsProvider::new(Credentials::new(id, secret.expose_secret(), None, None, env!("CARGO_PKG_NAME"))))
+        .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
+        .response_checksum_validation(ResponseChecksumValidation::WhenRequired)
+        .retry_config(RetryConfig::disabled())
+        .build();
+    Store { backend, bucket, client: Client::from_conf(aws_sdk_s3::config::Builder::from(&shared).force_path_style(true).build()) }
 }
 
-async fn sent<'action, A>(store: &Store, object: &str, mut action: A, headers: &[(&'action str, &'action str)], body: Bytes) -> Result<Answer, StateError>
-where A: S3Action<'action> {
-    const SKEW: Duration = Duration::from_mins(15);
-    let (bucket, method) = (store.bucket.name(), A::METHOD.to_str());
-    let failed = |source| StateError::Exchanged { bucket: bucket.to_owned(), method, object: object.to_owned(), source };
-    for &(name, value) in headers {
-        action.headers_mut().insert(name, value);
-    }
-    #[expect(clippy::expect_used, reason = "Each rusty-s3 action names its HTTP method by one of the standard tokens, which every HTTP method parse accepts")]
-    let verb = reqwest::Method::from_bytes(method.as_bytes()).expect("a standard HTTP method");
-    let request = store.client.request(verb, action.sign(SKEW)).header(CONTENT_LENGTH, body.len());
-    let request = headers.iter().fold(request, |request, &(name, value)| request.header(name, value));
-    let answer = request.body(body).send().await.map_err(failed)?;
-    let (status, received) = (answer.status(), answer.headers().clone());
-    Ok(Answer { status, headers: received, body: answer.bytes().await.map_err(failed)? })
-}
+fn status<E>(failure: &SdkError<E, HttpResponse>) -> Option<StatusCode> { failure.raw_response().map(|raw| raw.status().into()) }
 
-fn answered(store: &Store, method: Method, object: &str, answer: &Answer) -> StateError {
-    let body = String::from_utf8_lossy(&answer.body).into_owned();
-    StateError::Answered { bucket: store.bucket.name().to_owned(), method: method.to_str(), object: object.to_owned(), status: answer.status, body }
-}
-
-fn tagged(store: &Store, object: &str, answer: &Answer) -> Result<String, StateError> {
-    match answer.headers.get(ETAG).map(|tag| tag.to_str()) {
-        Some(Ok(tag)) => Ok(tag.to_owned()),
-        Some(Err(ToStrError { .. })) | None => Err(StateError::Untagged { bucket: store.bucket.name().to_owned(), object: object.to_owned() }),
+fn failed<E>(store: &Store, method: Method, object: &str, failure: SdkError<E, HttpResponse>) -> StateError
+where aws_sdk_s3::Error: From<E> {
+    let (bucket, object) = (store.bucket.clone(), object.to_owned());
+    match failure {
+        SdkError::ServiceError(context) => {
+            let body = String::from_utf8_lossy(context.raw().body().bytes().unwrap_or_default()).into_owned();
+            StateError::Answered { bucket, method, object, status: context.raw().status().into(), body }
+        }
+        unanswered => StateError::Exchanged { bucket, method, object, source: Box::new(unanswered.map_service_error(aws_sdk_s3::Error::from)) },
     }
 }
 
-fn holding(store: &Store, object: &str, answer: &Answer) -> Result<Holder, StateError> {
-    let at = StateLocation::Object { bucket: store.bucket.name().to_owned(), object: object.to_owned() };
-    read(&answer.body).map_err(|source| StateError::Unread { at, source })
+fn tagged(store: &Store, object: &str, tag: Option<String>) -> Result<String, StateError> { tag.ok_or_else(|| StateError::Untagged { bucket: store.bucket.clone(), object: object.to_owned() }) }
+
+fn holding(store: &Store, object: &str, held: &Held) -> Result<Holder, StateError> {
+    let at = StateLocation::Object { bucket: store.bucket.clone(), object: object.to_owned() };
+    read(&held.body).map_err(|source| StateError::Unread { at, source })
 }
 
 async fn claimed(store: &Store, object: &str, body: Bytes) -> Result<Option<String>, StateError> {
-    let answer = sent(store, object, store.bucket.put_object(Some(&store.key), object), &[(IF_NONE_MATCH.as_str(), "*")], body).await?;
-    match answer.status {
-        StatusCode::OK => tagged(store, object, &answer).map(Some),
-        StatusCode::PRECONDITION_FAILED => Ok(None),
-        StatusCode::NOT_IMPLEMENTED => Err(StateError::Unconditional { bucket: store.bucket.name().to_owned() }),
-        _ => Err(answered(store, Method::Put, object, &answer)),
+    match store.client.put_object().bucket(&store.bucket).key(object).if_none_match("*").body(ByteStream::from(body)).send().await {
+        Ok(written) => tagged(store, object, written.e_tag).map(Some),
+        Err(failure) => match status(&failure) {
+            Some(StatusCode::PRECONDITION_FAILED) => Ok(None),
+            Some(StatusCode::NOT_IMPLEMENTED) => Err(StateError::Unconditional { bucket: store.bucket.clone() }),
+            _ => Err(failed(store, Method::PUT, object, failure)),
+        },
     }
 }
 
 async fn removed(store: &Store, object: &str, tag: Option<&str>) -> Result<bool, StateError> {
-    let condition = tag.map(|tag| (IF_MATCH.as_str(), tag));
-    let answer = sent(store, object, store.bucket.delete_object(Some(&store.key), object), condition.as_slice(), Bytes::new()).await?;
-    match answer.status {
-        StatusCode::OK | StatusCode::NO_CONTENT => Ok(true),
-        StatusCode::PRECONDITION_FAILED | StatusCode::NOT_FOUND => Ok(false),
-        _ => Err(answered(store, Method::Delete, object, &answer)),
+    match store.client.delete_object().bucket(&store.bucket).key(object).set_if_match(tag.map(str::to_owned)).send().await {
+        Ok(_) => Ok(true),
+        Err(failure) => match status(&failure) {
+            Some(StatusCode::PRECONDITION_FAILED | StatusCode::NOT_FOUND) => Ok(false),
+            _ => Err(failed(store, Method::DELETE, object, failure)),
+        },
     }
 }
 
-async fn got(store: &Store, object: &str) -> Result<Option<Answer>, StateError> {
-    let answer = sent(store, object, store.bucket.get_object(Some(&store.key), object), &[], Bytes::new()).await?;
-    match answer.status {
-        StatusCode::OK => Ok(Some(answer)),
-        StatusCode::NOT_FOUND => Ok(None),
-        _ => Err(answered(store, Method::Get, object, &answer)),
-    }
+async fn got(store: &Store, object: &str) -> Result<Option<Held>, StateError> {
+    let answer = match store.client.get_object().bucket(&store.bucket).key(object).send().await {
+        Ok(answer) => answer,
+        Err(failure) if failure.as_service_error().is_some_and(GetObjectError::is_no_such_key) => return Ok(None),
+        Err(failure) => return Err(failed(store, Method::GET, object, failure)),
+    };
+    let body = answer.body.collect().await.map_err(|source| StateError::Broken { bucket: store.bucket.clone(), object: object.to_owned(), source })?;
+    Ok(Some(Held { tag: answer.e_tag, body: body.into_bytes() }))
 }
 
 pub async fn checked(store: &Store) -> Result<(), StateError> {
@@ -174,18 +172,15 @@ pub async fn released(store: &Store, lock: Lock) -> Result<(), StateError> {
 pub async fn unlocked(store: &Store, unit: StateUnit) -> Result<Option<Result<Holder, StateError>>, StateError> {
     let lock = object(&store.backend, &unit, ObjectKind::Lock);
     let Some(held) = got(store, &lock).await? else { return Ok(None) };
-    let gone = removed(store, &lock, Some(tagged(store, &lock, &held)?.as_str())).await?;
+    let gone = removed(store, &lock, Some(tagged(store, &lock, held.tag.clone())?.as_str())).await?;
     gone.ok_or_else(|| StateError::Changed { backend: store.backend.clone(), unit })?;
     Ok(Some(holding(store, &lock, &held)))
 }
 
 pub async fn sealed(store: &Store, object: &str, root: &Identity, bytes: &[u8]) -> Result<(), StateError> {
     let encrypted = age::encrypt(&root.to_public(), bytes)?;
-    let answer = sent(store, object, store.bucket.put_object(Some(&store.key), object), &[], encrypted.into()).await?;
-    match answer.status {
-        StatusCode::OK => Ok(()),
-        _ => Err(answered(store, Method::Put, object, &answer)),
-    }
+    let written = store.client.put_object().bucket(&store.bucket).key(object).body(ByteStream::from(encrypted)).send().await;
+    written.map(drop).map_err(|failure| failed(store, Method::PUT, object, failure))
 }
 
 pub async fn opened(store: &Store, object: &str, root: &Identity) -> Result<Option<Vec<u8>>, StateError> {
@@ -194,17 +189,7 @@ pub async fn opened(store: &Store, object: &str, root: &Identity) -> Result<Opti
 }
 
 pub async fn listed(store: &Store, prefix: &str) -> Result<Vec<String>, StateError> {
-    let (mut list, mut keys) = (store.bucket.list_objects_v2(Some(&store.key)), Vec::new());
-    list.with_prefix(prefix);
-    loop {
-        let answer = sent(store, prefix, list.clone(), &[], Bytes::new()).await?;
-        let text = match answer.status {
-            StatusCode::OK => str::from_utf8(&answer.body).map_err(|source| StateError::Unicode { bucket: store.bucket.name().to_owned(), source })?,
-            _ => return Err(answered(store, Method::Get, prefix, &answer)),
-        };
-        let page = ListObjectsV2::parse_response(text).map_err(|source| StateError::Listing { bucket: store.bucket.name().to_owned(), source })?;
-        keys.extend(page.contents.into_iter().map(|content| content.key));
-        let Some(token) = page.next_continuation_token else { return Ok(keys) };
-        list.with_continuation_token(token);
-    }
+    let pages = store.client.list_objects_v2().bucket(&store.bucket).prefix(prefix).into_paginator().send().try_collect().await;
+    let pages = pages.map_err(|failure| failed(store, Method::GET, prefix, failure))?;
+    Ok(pages.into_iter().flat_map(|page| page.contents.into_iter().flatten()).filter_map(|content| content.key).collect())
 }
