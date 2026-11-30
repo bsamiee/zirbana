@@ -13,6 +13,40 @@ pub(crate) enum PropertyType {
     Flag,
 }
 
+impl From<Property> for PropertyType {
+    fn from(value: Property) -> Self {
+        match value {
+            Property::Port => Self::Port,
+            Property::Store => Self::Word,
+            Property::Tls => Self::Flag,
+            Property::Host
+            | Property::User
+            | Property::Password
+            | Property::Database
+            | Property::Url
+            | Property::PoolUrl
+            | Property::Endpoint
+            | Property::Region
+            | Property::Bucket
+            | Property::AccessKeyId
+            | Property::SecretAccessKey
+            | Property::Prefix
+            | Property::Name
+            | Property::App
+            | Property::ReadUrl
+            | Property::From
+            | Property::Issuer
+            | Property::DiscoveryUrl
+            | Property::JwksUrl
+            | Property::Audience
+            | Property::ClientId
+            | Property::ClientSecret
+            | Property::Callback
+            | Property::Scopes => Self::Text,
+        }
+    }
+}
+
 // --- [MODELS] --------------------------------------------------------------------------
 
 pub(crate) struct PropertyBinding<'app> {
@@ -24,40 +58,8 @@ pub(crate) struct PropertyBinding<'app> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) const fn read(property: Property) -> PropertyType {
-    match property {
-        Property::Port => PropertyType::Port,
-        Property::Store => PropertyType::Word,
-        Property::Tls => PropertyType::Flag,
-        Property::Host
-        | Property::User
-        | Property::Password
-        | Property::Database
-        | Property::Url
-        | Property::PoolUrl
-        | Property::Endpoint
-        | Property::Region
-        | Property::Bucket
-        | Property::AccessKeyId
-        | Property::SecretAccessKey
-        | Property::Prefix
-        | Property::Name
-        | Property::App
-        | Property::ReadUrl
-        | Property::From
-        | Property::Issuer
-        | Property::DiscoveryUrl
-        | Property::JwksUrl
-        | Property::Audience
-        | Property::ClientId
-        | Property::ClientSecret
-        | Property::Callback
-        | Property::Scopes => PropertyType::Text,
-    }
-}
-
 pub(crate) fn valued<'need>(need: &'need Need<'_>) -> impl Iterator<Item = PropertyBinding<'need>> {
-    need.variables.iter().map(|(property, variable)| PropertyBinding { property: *property, variable, read: read(*property), hidden: secret(*property) })
+    need.variables.iter().map(|(property, variable)| PropertyBinding { property: *property, variable, read: PropertyType::from(*property), hidden: secret(*property) })
 }
 
 pub(crate) fn reads(app: &App, needs: &[(&Key, Need<'_>)]) -> BTreeSet<PropertyType> {

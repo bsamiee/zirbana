@@ -5,7 +5,7 @@ use std::io::{self, ErrorKind, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{self, Path, PathBuf, StripPrefixError};
 
-use zirbana_codegen::typescript::tsconfig::{Config, Extends};
+use zirbana_codegen::typescript::{Config, Extends};
 use zirbana_codegen::{CodegenError, csharp, python, rust, typescript};
 use zirbana_document::{App, Base, Document, Name, Source};
 use zirbana_plan::{EngineHome, Own};
@@ -50,15 +50,15 @@ pub(crate) fn kept(document: &Document, home: &Path) -> Result<Vec<PathBuf>, Eng
                 pending.extend(reached.into_iter().flatten());
                 configs.insert(at, config);
             }
-            let file = typescript::tsconfig::path(&within, &configs, &manifests).map_err(refused)?;
+            let file = typescript::path(&within, &configs, &manifests).map_err(refused)?;
             match file.strip_prefix(&within) {
                 Ok(relative) => Ok(folder.join(relative)),
                 Err(StripPrefixError { .. }) => Ok(file),
             }
         }
         fn pyproject(folder: &Path, app: &Name) -> Result<Option<PathBuf>, EngineError> {
-            let Some((_, text)) = present(folder.join(python::app_file::CONFIG))? else { return Ok(None) };
-            let packages = python::app_file::packages(folder, &text).map_err(|source| EngineError::Placed { app: app.clone(), source })?;
+            let Some((_, text)) = present(folder.join(python::CONFIG))? else { return Ok(None) };
+            let packages = python::packages(folder, &text).map_err(|source| EngineError::Placed { app: app.clone(), source })?;
             let held = packages.markers().map(|marker| match fs_err::metadata(&marker) {
                 Ok(metadata) => Ok(metadata.is_file().then_some(marker)),
                 Err(absent) if matches!(absent.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
@@ -70,8 +70,8 @@ pub(crate) fn kept(document: &Document, home: &Path) -> Result<Vec<PathBuf>, Eng
         let name = app.id.name();
         let unrooted = |source| EngineError::Module { app: name.clone(), source };
         let (file, text) = match &app.source {
-            Source::Base(Base::Node(package)) if fs_err::exists(package.folder.as_path())? => (tsconfig(package.folder.as_path(), name)?, typescript::resources::written(app)),
-            Source::Base(Base::Python(package)) if let Some(file) = pyproject(package.folder.as_path(), name)? => (file, python::app_file::written(app)),
+            Source::Base(Base::Node(package)) if fs_err::exists(package.folder.as_path())? => (tsconfig(package.folder.as_path(), name)?, typescript::written(app)),
+            Source::Base(Base::Python(package)) if let Some(file) = pyproject(package.folder.as_path(), name)? => (file, python::written(app)),
             Source::Base(Base::Dotnet(dotnet))
                 if let Some((file, namespace)) = csharp::placed(dotnet.project.as_path())
                     && fs_err::exists(dotnet.project.as_path())? =>

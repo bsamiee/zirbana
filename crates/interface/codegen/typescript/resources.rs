@@ -69,7 +69,7 @@ fn fields(category: Category, member: Member, variables: impl IntoIterator<Item 
     };
     let word = member.to_string();
     let read = variables.into_iter().map(|(property, variable)| {
-        let (typed, read) = match crate::property::read(property) {
+        let (typed, read) = match PropertyType::from(property) {
             PropertyType::Text => (quote!(string), quote!(text($(quoted(variable))))),
             PropertyType::Port => (quote!(number), quote!(port($(quoted(variable))))),
             PropertyType::Word => (quote!($(quoted(&word))), quote!(word($(quoted(variable)), $(quoted(&word))))),
@@ -175,7 +175,7 @@ pub(crate) fn category(category: Category) -> ([String; 2], js::Tokens) {
     let held = fields(category, member, properties.iter().map(|property| (*property, property.to_string())));
     let found = literal(held.iter().map(|field| (field.name.as_str(), field.read.clone(), field.hidden)), true);
     let refused = format!("throw new Error(`{category} values cannot be read: ${{refused.join(\", \")}}`);");
-    let reads = properties.iter().map(|property| crate::property::read(*property)).collect::<BTreeSet<_>>();
+    let reads = properties.iter().copied().map(PropertyType::from).collect::<BTreeSet<_>>();
     let read = body(None, &named, &found, &reads, &refused);
     let tokens = quote! {
         $(if held.iter().any(|field| field.hidden) => $SEALED$['\n'])

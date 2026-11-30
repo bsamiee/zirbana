@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use genco::lang::python;
 use genco::quote;
 use genco::tokens::quoted;
+use itertools::Itertools as _;
 use nonempty_collections::NEVec;
 use validated::Validated;
 use zirbana_document::Role;
@@ -58,7 +59,7 @@ fn accepting(scope: &Scope<'_, '_>, step: &Step<'_, '_>) -> python::Tokens {
 
     let Step { item, count: _, taken: _, kinds, rows, builders, words, tags, listed } = step;
     let listing = |held: &[&str]| tuple(&held.iter().map(|word| quote!($(quoted(*word)))).collect::<Vec<_>>());
-    let uncalled = builders.iter().map(|(word, home, other)| quote!(($(named(scope.module, Some(home), spelled(other.name))), $(quoted(*word)))));
+    let uncalled = builders.iter().map(|uncalled| quote!(($(named(scope.module, Some(uncalled.module), spelled(uncalled.builder.name))), $(quoted(uncalled.word)))));
     let members = match &item.shape {
         Shape::Union(members) if *listed => members.as_slice(),
         Shape::Null
@@ -277,8 +278,8 @@ fn function(read: &Description<'_>, module: &Module<'_>, built: &Builder<'_>) ->
         let builder = (!spoken(&scope.called)).then(|| CodegenError::Builder { builder: (*name).to_owned(), fault: BuilderFault::Unspelled });
         let unspelled = every.clone().filter(|parameter| !spoken(&parameter.spelled)).map(|parameter| refusal(parameter.field, FieldFault::Unspelled));
         let bound = every.clone().filter(|parameter| parameter.spelled == KERNEL).map(|parameter| refusal(parameter.field, FieldFault::Collides));
-        let collided = description::repeated(every.map(|parameter| (parameter.field, parameter.spelled.as_str())));
-        let collided = collided.map(|repeated| refusal(repeated, FieldFault::Collides));
+        let collided = every.map(|parameter| (parameter.field, parameter.spelled.as_str())).duplicates_by(|(_, spelled)| *spelled).next();
+        let collided = collided.map(|(repeated, _)| refusal(repeated, FieldFault::Collides));
         let left = |field: &str| description::placing(made).iter().any(|(placed, held, _)| *placed == field && !held.required);
         let optional = attached.iter().map(|(field, _)| *field).filter(|field| left(field));
         let unattached = optional.filter(|field| !spoken(field)).map(|field| refusal(field, FieldFault::Unattached));
@@ -449,7 +450,7 @@ pub fn modules(read: &Description<'_>) -> Result<Vec<(PathBuf, String)>, NEVec<C
         let exported = declared.iter().flat_map(|(names, _, _)| names.iter().map(|name| (name.clone(), quote!($name)))).chain(vendors).collect::<Vec<_>>();
         let private = declared.iter().flat_map(|(_, aliases, _)| aliases);
         let bound = iter::chain(exported.iter().map(|(name, _)| name), private).collect::<Vec<_>>();
-        let twice = description::repeated(bound.iter().map(|name| (*name, *name)));
+        let twice = bound.iter().copied().duplicates().next();
         let twice = twice.map(|name| CodegenError::Name { name: name.clone(), fault: NameFault::Twice });
         let kernel = bound.iter().find(|name| **name == KERNEL).map(|name| CodegenError::Name { name: (*name).clone(), fault: NameFault::Kernel });
         if let Some(refusals) = NEVec::try_from_vec(iter::chain(twice, kernel).collect()) {

@@ -33,7 +33,7 @@ struct Runner {
 }
 
 const TYPESCRIPT: Runner = Runner {
-    generate: typescript::builders::modules,
+    generate: typescript::modules,
     program: "node",
     arguments: &[
         "--input-type=module",
@@ -75,7 +75,7 @@ try {
 };
 
 const PYTHON: Runner = Runner {
-    generate: python::builders::modules,
+    generate: python::modules,
     program: "uv",
     arguments: &[
         "run",
@@ -1273,7 +1273,7 @@ proptest! {
     #[test]
     fn doc_of_any_text_closes_only_the_comments_the_generator_writes(text in "[a-z */\\\\\n\r]{1,40}") {
         let description = rooted(&json!({ "backend": { "description": text, "type": "string" } }), &json!(["backend"]), &json!({}));
-        let built = written(typescript::builders::modules, &description).map_err(Unran::Generated)?;
+        let built = written(typescript::modules, &description).map_err(Unran::Generated)?;
         prop_assert_eq!(built.iter().map(|(_, module)| module.matches("*/").count()).collect::<Vec<_>>(), [3], "one module, holding the root's comment, the field's, and the builder's");
     }
 }
@@ -1319,29 +1319,29 @@ document = g.backend("tools")
 
 #[rstest]
 #[case::positional_field_the_shape_lacks(
-    typescript::builders::modules,
+    typescript::modules,
     rooted(&json!({ "schema": { "type": "string", "x-zirbana": { "fill": "version" } } }), &json!(["backend"]), &json!({})),
     ("backend", "backend", FieldFault::Absent),
 )]
 #[case::positional_field_a_word_lacks(
-    typescript::builders::modules,
+    typescript::modules,
     rooted(&json!({ "mode": { "$ref": "#/$defs/Mode" } }), &json!([]), &json!({
         "Mode": { "oneOf": [{ "const": "on", "type": "string", "x-zirbana": { "builder": { "name": "on", "module": "zirbana", "positional": ["missing"] } } }] },
     })),
     ("on", "missing", FieldFault::Absent),
 )]
 #[case::positional_field_the_kernel_fills(
-    typescript::builders::modules,
+    typescript::modules,
     rooted(&json!({ "schema": { "type": "string", "x-zirbana": { "fill": "version" } } }), &json!(["schema"]), &json!({})),
     ("backend", "schema", FieldFault::Filled),
 )]
 #[case::positional_listed_twice(
-    typescript::builders::modules,
+    typescript::modules,
     rooted(&json!({ "backend": { "type": "string" } }), &json!(["backend", "backend"]), &json!({})),
     ("backend", "backend", FieldFault::Duplicate),
 )]
 #[case::required_option_after_an_optional_positional(
-    typescript::builders::modules,
+    typescript::modules,
     json!({
         "title": "Document",
         "type": "object",
@@ -1352,7 +1352,7 @@ document = g.backend("tools")
     ("backend", "image", FieldFault::Order),
 )]
 #[case::identity_the_builder_does_not_take_by_position(
-    typescript::builders::modules,
+    typescript::modules,
     rooted(
         &json!({ "id": { "$ref": "#/$defs/Id_backend", "x-zirbana": "identity" } }),
         &json!([]),
@@ -1361,17 +1361,17 @@ document = g.backend("tools")
     ("backend", "id", FieldFault::Unnamed),
 )]
 #[case::identity_of_a_shape_holding_no_kind(
-    typescript::builders::modules,
+    typescript::modules,
     rooted(&json!({ "backend": { "type": "string", "x-zirbana": "identity" } }), &json!(["backend"]), &json!({})),
     ("backend", "backend", FieldFault::Kindless),
 )]
 #[case::key_naming_a_field_no_builder_holds(
-    typescript::builders::modules,
+    typescript::modules,
     rooted(&json!({ "env": { "type": "object", "additionalProperties": { "type": "string" }, "x-zirbana": { "key": "settings" } } }), &json!([]), &json!({})),
     ("backend", "env", FieldFault::Unkeyed),
 )]
 #[case::key_of_a_field_two_builders_hold_as_maps_of_different_values(
-    typescript::builders::modules,
+    typescript::modules,
     rooted(&json!({
         "env": { "type": "object", "additionalProperties": { "type": "string" }, "x-zirbana": { "key": "settings" } },
         "settings": { "type": "object", "additionalProperties": { "type": "string" } },
@@ -1388,7 +1388,7 @@ document = g.backend("tools")
     ("other", "env", FieldFault::Rekeyed),
 )]
 #[case::key_whose_values_hold_a_field_of_that_key_in_place(
-    typescript::builders::modules,
+    typescript::modules,
     rooted(&json!({
         "settings": { "type": "object", "additionalProperties": {
             "type": "object",
@@ -1398,7 +1398,7 @@ document = g.backend("tools")
     ("backend", "settings", FieldFault::Recursive),
 )]
 #[case::attach_by_a_builder_that_tags_what_it_makes(
-    typescript::builders::modules,
+    typescript::modules,
     rooted(&json!({ "store": { "$ref": "#/$defs/Store" } }), &json!([]), &json!({
         "Held": { "type": "object", "properties": { "backend": { "$ref": "#/$defs/Id_backend" }, "name": { "type": "string" } }, "required": ["backend", "name"] },
         "Id_backend": { "type": "string", "x-zirbana": { "kind": { "word": "backend", "part": "name" } } },
@@ -1418,7 +1418,7 @@ document = g.backend("tools")
     ("r2", "rows", FieldFault::Unattached),
 )]
 #[case::attach_by_a_builder_of_no_identity(
-    typescript::builders::modules,
+    typescript::modules,
     rooted(&json!({ "rows": { "type": "object", "additionalProperties": { "$ref": "#/$defs/Row" }, "x-zirbana": { "attach": "Held" } } }), &json!([]), &json!({
         "Held": { "type": "object", "properties": { "name": { "type": "string" } }, "required": ["name"] },
         "Row": { "type": "object", "properties": {} },
@@ -1426,7 +1426,7 @@ document = g.backend("tools")
     ("backend", "rows", FieldFault::Unattached),
 )]
 #[case::attach_of_one_reference_to_rows_of_a_second_shape(
-    typescript::builders::modules,
+    typescript::modules,
     rooted(&json!({ "machine": { "$ref": "#/$defs/Machine" } }), &json!([]), &json!({
         "First": { "type": "object", "properties": { "port": { "type": "integer" } } },
         "Held": { "type": "object", "properties": { "machine": { "$ref": "#/$defs/Id_machine" }, "name": { "type": "string" } }, "required": ["machine", "name"] },
@@ -1458,7 +1458,7 @@ document = g.backend("tools")
     ("rack", "rows", FieldFault::Unattached),
 )]
 #[case::uncalled_word_no_builder_makes(
-    typescript::builders::modules,
+    typescript::modules,
     rooted(&json!({ "part": { "$ref": "#/$defs/Part", "x-zirbana": { "uncalled": "Request" } } }), &json!([]), &json!({
         "Part": { "enum": ["cache", "valkey"], "type": "string" },
         "Request": { "oneOf": [{ "const": "cache", "type": "string", "x-zirbana": { "builder": { "name": "cache", "module": "zirbana", "positional": [] } } }] },
@@ -1466,14 +1466,14 @@ document = g.backend("tools")
     ("backend", "part", FieldFault::Uncalled),
 )]
 #[case::uncalled_of_text(
-    typescript::builders::modules,
+    typescript::modules,
     rooted(&json!({ "part": { "type": "string", "x-zirbana": { "uncalled": "Request" } } }), &json!([]), &json!({
         "Request": { "oneOf": [{ "const": "cache", "type": "string", "x-zirbana": { "builder": { "name": "cache", "module": "zirbana", "positional": [] } } }] },
     })),
     ("backend", "part", FieldFault::Uncalled),
 )]
 #[case::uncalled_items_of_a_list(
-    typescript::builders::modules,
+    typescript::modules,
     rooted(&json!({ "parts": { "type": "array", "items": { "$ref": "#/$defs/Part", "x-zirbana": { "uncalled": "Request" } } } }), &json!([]), &json!({
         "Part": { "enum": ["cache"], "type": "string" },
         "Request": { "oneOf": [{ "const": "cache", "type": "string", "x-zirbana": { "builder": { "name": "cache", "module": "zirbana", "positional": [] } } }] },
@@ -1481,33 +1481,33 @@ document = g.backend("tools")
     ("backend", "parts", FieldFault::Uncalled),
 )]
 #[case::positional_word_javascript_reserves(
-    typescript::builders::modules,
+    typescript::modules,
     rooted(&json!({ "class": { "type": "string" } }), &json!(["class"]), &json!({})),
     ("backend", "class", FieldFault::Unspelled)
 )]
 #[case::positional_key_no_identifier(
-    typescript::builders::modules,
+    typescript::modules,
     rooted(&json!({ "max-size": { "type": "string" } }), &json!(["max-size"]), &json!({})),
     ("backend", "max-size", FieldFault::Unspelled)
 )]
 #[case::positional_named_as_the_options(
-    typescript::builders::modules,
+    typescript::modules,
     rooted(&json!({ "note": { "type": "string" }, "options": { "type": "string" } }), &json!(["options"]), &json!({})),
     ("backend", "options", FieldFault::Collides),
 )]
-#[case::option_python_spells_as_no_name(python::builders::modules, rooted(&json!({ "1st": { "type": "string" } }), &json!([]), &json!({})), ("backend", "1st", FieldFault::Unspelled))]
+#[case::option_python_spells_as_no_name(python::modules, rooted(&json!({ "1st": { "type": "string" } }), &json!([]), &json!({})), ("backend", "1st", FieldFault::Unspelled))]
 #[case::options_python_spells_alike(
-    python::builders::modules,
+    python::modules,
     rooted(&json!({ "on-failure": { "type": "string" }, "on_failure": { "type": "string" } }), &json!([]), &json!({})),
     ("backend", "on_failure", FieldFault::Collides),
 )]
 #[case::option_python_spells_as_a_keyword_with_its_underscore(
-    python::builders::modules,
+    python::modules,
     rooted(&json!({ "class": { "type": "string" }, "class_": { "type": "string" } }), &json!([]), &json!({})),
     ("backend", "class_", FieldFault::Collides),
 )]
 #[case::attached_map_left_out_under_a_key_no_class_field_spells(
-    python::builders::modules,
+    python::modules,
     rooted(&json!({
         "id": { "$ref": "#/$defs/Id_backend", "x-zirbana": "identity" },
         "on-x": { "type": "object", "additionalProperties": { "$ref": "#/$defs/Row" }, "x-zirbana": { "attach": "Held" } },
@@ -1527,18 +1527,18 @@ fn misplaced_field_is_refused_naming_builder_and_field(#[case] generate: Generat
 }
 
 #[rstest]
-#[case::word_and_a_record_of_no_field(typescript::builders::modules, "r2", json!({}), json!([]), &[])]
-#[case::word_and_a_record_of_two_positionals(typescript::builders::modules, "r2", json!({ "bucket": { "type": "string" }, "region": { "type": "string" } }), json!(["bucket", "region"]), &[])]
-#[case::word_and_a_record_taking_a_list_by_position(typescript::builders::modules, "r2", json!({ "buckets": { "type": "array", "items": { "type": "string" } } }), json!(["buckets"]), &[])]
+#[case::word_and_a_record_of_no_field(typescript::modules, "r2", json!({}), json!([]), &[])]
+#[case::word_and_a_record_of_two_positionals(typescript::modules, "r2", json!({ "bucket": { "type": "string" }, "region": { "type": "string" } }), json!(["bucket", "region"]), &[])]
+#[case::word_and_a_record_taking_a_list_by_position(typescript::modules, "r2", json!({ "buckets": { "type": "array", "items": { "type": "string" } } }), json!(["buckets"]), &[])]
 #[case::word_and_a_record_of_a_required_option(
-    typescript::builders::modules,
+    typescript::modules,
     "r2",
     json!({ "bucket": { "type": "string" }, "region": { "type": "string" } }),
     json!(["bucket"]),
     &["region"]
 )]
 #[case::word_and_a_record_of_a_required_positional_and_an_option(
-    typescript::builders::modules,
+    typescript::modules,
     "r2",
     json!({ "bucket": { "type": "string" }, "region": { "type": "string" } }),
     json!(["bucket"]),
@@ -1577,25 +1577,25 @@ fn builder_of_a_word_and_a_record_holding_other_than_one_plain_argument_and_opti
 
 #[rstest]
 #[case::shape_of_text(
-    typescript::builders::modules,
+    typescript::modules,
     "restart",
     json!({ "type": "string", "x-zirbana": { "builder": { "name": "restart", "module": "zirbana", "positional": [] } } }),
     BuilderFault::Shape,
 )]
 #[case::name_no_identifier_spells(
-    typescript::builders::modules,
+    typescript::modules,
     "web-box",
     json!({ "type": "object", "properties": {}, "x-zirbana": { "builder": { "name": "web-box", "module": "zirbana", "positional": [] } } }),
     BuilderFault::Unspelled,
 )]
 #[case::name_strict_javascript_reserves(
-    typescript::builders::modules,
+    typescript::modules,
     "static",
     json!({ "type": "object", "properties": {}, "x-zirbana": { "builder": { "name": "static", "module": "zirbana", "positional": [] } } }),
     BuilderFault::Unspelled,
 )]
 #[case::name_python_spells_as_no_name(
-    python::builders::modules,
+    python::modules,
     "_",
     json!({ "type": "object", "properties": {}, "x-zirbana": { "builder": { "name": "_", "module": "zirbana", "positional": [] } } }),
     BuilderFault::Unspelled,
@@ -1660,16 +1660,16 @@ fn builder_no_language_can_make_or_name_is_refused_by_its_name(#[case] generate:
 fn kind_no_builder_makes_where_each_kernel_reads_its_identity_is_refused_by_its_kind(#[case] shapes: Value, #[case] fault: KindFault) {
     let description = rooted(&json!({ "on": { "$ref": "#/$defs/Id_machine" } }), &json!([]), &shapes);
     assert_matches!(
-        written(typescript::builders::modules, &description),
+        written(typescript::modules, &description),
         Err(refusals) if matches!(refusals.first(), CodegenError::Kind { kind, fault: refused } if kind == "machine" && *refused == fault),
         "the kind the description declares, which no builder makes, a kernel cannot read the identity of, or its builders make of different shapes"
     );
 }
 
 #[rstest]
-#[case::reference_to_no_shape(typescript::builders::modules, rooted(&json!({ "server": { "$ref": "#/$defs/Server" } }), &json!([]), &json!({})), ("Server", NameFault::Unknown))]
+#[case::reference_to_no_shape(typescript::modules, rooted(&json!({ "server": { "$ref": "#/$defs/Server" } }), &json!([]), &json!({})), ("Server", NameFault::Unknown))]
 #[case::union_holding_itself(
-    typescript::builders::modules,
+    typescript::modules,
     rooted(&json!({ "mode": { "$ref": "#/$defs/Mode" } }), &json!([]), &json!({
         "Mode": { "anyOf": [{ "const": "on", "type": "string" }, { "$ref": "#/$defs/State" }] },
         "State": { "anyOf": [{ "$ref": "#/$defs/Mode" }, { "const": "off", "type": "string" }] },
@@ -1677,12 +1677,12 @@ fn kind_no_builder_makes_where_each_kernel_reads_its_identity_is_refused_by_its_
     ("Mode", NameFault::Cycle),
 )]
 #[case::root_named_again_under_defs(
-    typescript::builders::modules,
+    typescript::modules,
     rooted(&json!({ "backend": { "type": "string" } }), &json!(["backend"]), &json!({ "Document": { "type": "object", "properties": {} } })),
     ("Document", NameFault::Twice),
 )]
 #[case::builder_declared_twice_in_one_module(
-    typescript::builders::modules,
+    typescript::modules,
     rooted(&json!({ "backend": { "type": "string" } }), &json!(["backend"]), &json!({
         "Bucket": { "type": "object", "properties": { "name": { "type": "string" } }, "x-zirbana": { "builder": { "name": "bucket", "module": "zirbana", "positional": [] } } },
         "Store": { "type": "object", "properties": { "size": { "type": "string" } }, "x-zirbana": { "builder": { "name": "bucket", "module": "zirbana", "positional": [] } } },
@@ -1690,14 +1690,14 @@ fn kind_no_builder_makes_where_each_kernel_reads_its_identity_is_refused_by_its_
     ("bucket", NameFault::Twice),
 )]
 #[case::vendor_builder_named_as_its_vendor(
-    typescript::builders::modules,
+    typescript::modules,
     rooted(&json!({ "backend": { "type": "string" } }), &json!(["backend"]), &json!({
         "Secrets": { "type": "object", "properties": {}, "x-zirbana": { "builder": { "name": "doppler", "module": "zirbana/doppler", "positional": [] } } },
     })),
     ("doppler", NameFault::Twice),
 )]
 #[case::vendor_builder_named_as_a_root_builder_it_takes_uncalled(
-    typescript::builders::modules,
+    typescript::modules,
     rooted(&json!({ "backend": { "type": "string" } }), &json!(["backend"]), &json!({
         "Part": { "enum": ["queue"], "type": "string" },
         "Request": { "oneOf": [{ "const": "queue", "type": "string", "x-zirbana": { "builder": { "name": "queue", "module": "zirbana", "positional": [] } } }] },
@@ -1711,14 +1711,14 @@ fn kind_no_builder_makes_where_each_kernel_reads_its_identity_is_refused_by_its_
     ("queue", NameFault::Twice),
 )]
 #[case::module_no_identifier_ends_in(
-    typescript::builders::modules,
+    typescript::modules,
     rooted(&json!({ "backend": { "type": "string" } }), &json!(["backend"]), &json!({
         "Server": { "type": "object", "properties": {}, "x-zirbana": { "builder": { "name": "server", "module": "zirbana/do-x", "positional": [] } } },
     })),
     ("do-x", NameFault::Unspelled),
 )]
 #[case::modules_of_one_last_segment(
-    typescript::builders::modules,
+    typescript::modules,
     rooted(&json!({ "backend": { "type": "string" } }), &json!(["backend"]), &json!({
         "Map": { "type": "object", "properties": {}, "x-zirbana": { "builder": { "name": "map", "module": "zirbana/maps/google", "positional": [] } } },
         "Server": { "type": "object", "properties": {}, "x-zirbana": { "builder": { "name": "server", "module": "zirbana/cloud/google", "positional": [] } } },
@@ -1726,14 +1726,14 @@ fn kind_no_builder_makes_where_each_kernel_reads_its_identity_is_refused_by_its_
     ("google", NameFault::Shared),
 )]
 #[case::narrowing_of_a_field_the_shape_holds_as_no_optional_one(
-    typescript::builders::modules,
+    typescript::modules,
     rooted(&json!({ "queue": { "$ref": "#/$defs/Queue", "required": ["missing"] } }), &json!([]), &json!({
         "Queue": { "type": "object", "properties": { "name": { "type": "string" } } },
     })),
     ("Queue", NameFault::Narrowed),
 )]
 #[case::records_under_keys_python_names_alike(
-    python::builders::modules,
+    python::modules,
     rooted(&json!({ "record": { "$ref": "#/$defs/Record" } }), &json!([]), &json!({
         "Record": { "type": "object", "properties": {
             "on-failure": { "type": "object", "properties": { "a": { "type": "string" } } },
@@ -1743,7 +1743,7 @@ fn kind_no_builder_makes_where_each_kernel_reads_its_identity_is_refused_by_its_
     ("RecordOnFailure", NameFault::Twice),
 )]
 #[case::keys_of_a_functional_record_python_names_alike(
-    python::builders::modules,
+    python::modules,
     rooted(&json!({ "x": { "$ref": "#/$defs/X" } }), &json!([]), &json!({
         "X": { "type": "object", "properties": { "a-b": { "type": "string" }, "a_b": { "type": "string" } } },
     })),
@@ -1774,7 +1774,7 @@ fn name_of_no_one_thing_a_module_declares_is_refused(#[case] generate: Generate,
 #[case::kind_holding_a_capital(rooted(&json!({}), &json!([]), &json!({ "Id_box": { "type": "string", "x-zirbana": { "kind": { "word": "Box", "part": "name" } } } })), &["$defs", "Id_box"])]
 fn shape_no_generator_reads_is_refused_at_its_path(#[case] description: Value, #[case] path: &[&str]) {
     assert_matches!(
-        written(typescript::builders::modules, &description),
+        written(typescript::modules, &description),
         Err(refusals) if matches!(refusals.first(), CodegenError::Shape { source } if source.path().iter().map(ToString::to_string).eq(path.iter().copied())),
         "the path of the key or shape no generator reads, key by key"
     );

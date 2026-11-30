@@ -11,7 +11,7 @@ use insta::Settings;
 use rstest::rstest;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use zirbana_codegen::typescript::tsconfig::Config;
+use zirbana_codegen::typescript::Config;
 use zirbana_codegen::{CodegenError, csharp, python, rust, typescript};
 use zirbana_document::{App, DocumentError};
 
@@ -197,14 +197,14 @@ return 0;
     let mut command = match language {
         Language::TypeScript => {
             let file = folder.path().join("resources.ts");
-            fs_err::write(&file, typescript::resources::written(app)?)?;
+            fs_err::write(&file, typescript::written(app)?)?;
             let mut node = Command::new("node");
             node.args(["--input-type=module", "--eval", NODE]).arg(file).arg(read);
             node
         }
         Language::Python => {
             let file = folder.path().join("resources.py");
-            fs_err::write(&file, python::app_file::written(app)?)?;
+            fs_err::write(&file, python::written(app)?)?;
             let mut python = Command::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.venv/bin/python"));
             python.args(["-I", "-B", "-c", PYTHON]).arg(file).arg(read);
             python
@@ -302,12 +302,12 @@ fn snapshotted(project: &Path, language: &str, written: impl Fn(&Path, &str, &Ap
 
 fn placed(files: &[(&str, &str)]) -> Result<PathBuf, CodegenError> {
     let configs = files.iter().map(|(path, text)| Config::read(PathBuf::from(path), text).map(|config| (PathBuf::from(path), config))).collect::<Result<BTreeMap<_, _>, _>>()?;
-    typescript::tsconfig::path(Path::new(FOLDER), &configs, &BTreeMap::new())
+    typescript::path(Path::new(FOLDER), &configs, &BTreeMap::new())
 }
 
 fn packaged(pyproject: &str, held: &[&str]) -> Result<PathBuf, CodegenError> {
     let held = held.iter().map(|package| Path::new(package).join("__init__.py")).collect::<BTreeSet<_>>();
-    Ok(python::app_file::packages(Path::new(API), pyproject)?.path(&held))
+    Ok(python::packages(Path::new(API), pyproject)?.path(&held))
 }
 
 // --- [READING]
@@ -446,7 +446,7 @@ db.port = 1;
 export const read: readonly unknown[] = [port, pooled, replica, encrypted, store, streamed, reader, endpoint, region, addressed, reached(db), extension];
 "#;
     let project = TempDir::new()?;
-    fs_err::write(project.path().join("resources.ts"), typescript::resources::written(&stated(PORTFOLIO, "portfolio")?)?)?;
+    fs_err::write(project.path().join("resources.ts"), typescript::written(&stated(PORTFOLIO, "portfolio")?)?)?;
     fs_err::write(project.path().join("server.ts"), SERVER)?;
     tsc(project.path())
 }
@@ -474,7 +474,7 @@ r.db.port = 1  # pyright: ignore[reportAttributeAccessIssue]  # ty: ignore[inval
 "#;
     let project = TempDir::new()?;
     let (file, server) = (project.path().join("resources.py"), project.path().join("server.py"));
-    fs_err::write(&file, python::app_file::written(&stated(PORTFOLIO, "portfolio")?)?)?;
+    fs_err::write(&file, python::written(&stated(PORTFOLIO, "portfolio")?)?)?;
     fs_err::write(&server, SERVER)?;
     typed(project.path(), &[file, server])
 }
@@ -489,8 +489,8 @@ export const login = (found: Web): IdentityConfidentialClient => found.auth;
 export const callback = (client: IdentityConfidentialClient): string => client.callback;
 ";
     let project = TempDir::new()?;
-    fs_err::write(project.path().join("api.ts"), typescript::resources::written(&stated(IDENTITY, "api")?)?)?;
-    fs_err::write(project.path().join("web.ts"), typescript::resources::written(&stated(IDENTITY, "web")?)?)?;
+    fs_err::write(project.path().join("api.ts"), typescript::written(&stated(IDENTITY, "api")?)?)?;
+    fs_err::write(project.path().join("web.ts"), typescript::written(&stated(IDENTITY, "web")?)?)?;
     fs_err::write(project.path().join("check.ts"), CHECK)?;
     tsc(project.path())
 }
@@ -610,7 +610,7 @@ fn csharp_connection_string_holds_each_keyword_its_url_states(#[case] url: &str,
 #[test]
 fn typescript_app_file_of_every_definition_passes_tsc() -> Result<(), Failure> {
     let project = TempDir::new()?;
-    snapshotted(project.path(), "typescript", |folder, _, app| Ok((typescript::tsconfig::path(folder, &BTreeMap::new(), &BTreeMap::new())?, typescript::resources::written(app)?)))?;
+    snapshotted(project.path(), "typescript", |folder, _, app| Ok((typescript::path(folder, &BTreeMap::new(), &BTreeMap::new())?, typescript::written(app)?)))?;
     tsc(project.path())
 }
 
@@ -618,8 +618,8 @@ fn typescript_app_file_of_every_definition_passes_tsc() -> Result<(), Failure> {
 fn python_app_file_of_every_definition_passes_pyright_and_ty() -> Result<(), Failure> {
     let project = TempDir::new()?;
     let files = snapshotted(project.path(), "python", |folder, _, app| {
-        let packages = python::app_file::packages(folder, &format!("[project]\nname = \"{}\"", app.id.name()))?;
-        Ok((packages.path(&BTreeSet::new()), python::app_file::written(app)?))
+        let packages = python::packages(folder, &format!("[project]\nname = \"{}\"", app.id.name()))?;
+        Ok((packages.path(&BTreeSet::new()), python::written(app)?))
     })?;
     typed(project.path(), &files)
 }

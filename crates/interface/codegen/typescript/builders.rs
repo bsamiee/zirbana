@@ -7,6 +7,7 @@ use genco::lang::js;
 use genco::quote;
 use genco::tokens::{quoted, static_literal};
 use heck::AsUpperCamelCase;
+use itertools::Itertools as _;
 use nonempty_collections::NEVec;
 use validated::Validated;
 use zirbana_document::Category;
@@ -49,7 +50,7 @@ pub fn modules(read: &Description<'_>) -> Result<Vec<(PathBuf, String)>, NEVec<C
                 ParameterKind::Argument | ParameterKind::Option | ParameterKind::Kernel(_) => (*field, *field),
             });
             let names = iter::chain(options.first().map(|(field, _, _)| (*field, "options")), spelled).collect::<Vec<_>>();
-            let field = names.iter().find_map(|(field, name)| name.starts_with('_').then_some(*field)).or_else(|| description::repeated(names.iter().copied()))?;
+            let field = names.iter().find_map(|(field, name)| name.starts_with('_').then_some(*field)).or_else(|| names.iter().duplicates_by(|(_, name)| *name).next().map(|(field, _)| *field))?;
             Some(CodegenError::Field { builder: built.name.to_owned(), field: field.to_owned(), fault: FieldFault::Collides })
         }
 
@@ -59,11 +60,11 @@ pub fn modules(read: &Description<'_>) -> Result<Vec<(PathBuf, String)>, NEVec<C
         let category = vendor.is_none().then(|| resources::category(Category::RelationalDatabase));
         let shapes = read.shapes.iter().filter(|(_, (home, _))| home == module).collect::<Vec<_>>();
         let imported = builders.iter().flat_map(|built| description::placing(&built.made)).flat_map(|(_, placed, _)| reached(read, &placed.node));
-        let imported = imported.filter(|(_, home, _)| *home != module).map(|(_, home, other)| home.vendor().unwrap_or(other.name));
+        let imported = imported.filter(|uncalled| uncalled.module != module).map(|uncalled| uncalled.module.vendor().unwrap_or(uncalled.builder.name));
         let imported = imported.collect::<BTreeSet<_>>();
         let declared = category.iter().flat_map(|(names, _)| names.iter().map(String::as_str)).chain(shapes.iter().map(|(name, _)| **name));
         let bound = builders.iter().map(|built| built.name).chain(vendor).chain(imported).chain(declared).collect::<Vec<_>>();
-        let twice = description::repeated(bound.iter().map(|name| (*name, *name)));
+        let twice = bound.iter().copied().duplicates().next();
         let twice = twice.map(|name| CodegenError::Name { name: name.to_owned(), fault: NameFault::Twice });
         let kernel = bound.iter().find(|name| **name == KERNEL).map(|name| CodegenError::Name { name: (*name).to_owned(), fault: NameFault::Kernel });
         let refusals = iter::chain(twice, kernel).chain(builders.iter().filter_map(collided)).collect::<Vec<_>>();
@@ -218,7 +219,7 @@ fn typed(site: Site<'_, '_>, node: &Node<'_>, referred: bool, words: &BTreeSet<&
         Shape::Union(members) => {
             let open = members.iter().any(|member| known(read, member));
             let members = members.iter().map(|member| match description::uncalled(read, member).filter(|_| referred) {
-                Some(builders) => quote!($(for (_, home, other) in builders join ($[' ']|$[' ']) => typeof $(builder(site.module, home, other.name)))),
+                Some(builders) => quote!($(for uncalled in builders join ($[' ']|$[' ']) => typeof $(builder(site.module, uncalled.module, uncalled.builder.name)))),
                 None if open && matches!(member.shape, Shape::String) => quote!((string & {})),
                 None => typed(site, member, referred, words),
             });
@@ -261,7 +262,7 @@ fn accepted(site: Site<'_, '_>, field: &str, placed: &Field<'_>, narrowed: &[&st
     match description::step(site.read, &placed.node) {
         _ if narrowed.contains(&field) => quote!($(kept(field))),
         Some(Step { item: _, count: _, taken: Taken::Uncalled, kinds: _, rows: _, builders, words: _, tags: _, listed: _ }) =>
-            quote!($(for (_, home, other) in builders join ($[' ']|$[' ']) => typeof $(builder(site.module, home, other.name)))),
+            quote!($(for uncalled in builders join ($[' ']|$[' ']) => typeof $(builder(site.module, uncalled.module, uncalled.builder.name)))),
         Some(Step { item: _, count: _, taken: Taken::Thing | Taken::Row | Taken::Among, kinds: _, rows: _, builders: _, words: _, tags: _, listed: _ }) | None =>
             typed(site, &placed.node, true, &BTreeSet::new()),
     }
@@ -277,7 +278,7 @@ fn named_call(site: Site<'_, '_>, built: &Builder<'_>, word: &str, part: &str) -
 fn accepts(site: Site<'_, '_>, step: &Step<'_, '_>) -> js::Tokens {
     let Step { item, count: _, taken: _, kinds, rows, builders, words, tags, listed } = step;
     let listing = |held: &[&str]| quote!([$(for word in held join (, ) => $(quoted(*word)))]);
-    let uncalled = builders.iter().map(|(word, home, other)| quote!([$(builder(site.module, home, other.name)), $(quoted(*word))]));
+    let uncalled = builders.iter().map(|uncalled| quote!([$(builder(site.module, uncalled.module, uncalled.builder.name)), $(quoted(uncalled.word))]));
     let members = match &item.shape {
         Shape::Union(members) if *listed => members.as_slice(),
         Shape::Null
@@ -492,25 +493,25 @@ fn function(site: Site<'_, '_>, built: &Builder<'_>) -> js::Tokens {
             .filter(|((_, placed, _), before)| {
                 !placed.required && matches!(placed.node.shape, Shape::String) && before.iter().all(|(_, earlier, _)| earlier.required) && passing(site, built, &held, None).is_some()
             })
-            .map(|((argument, _, _), _)| *argument);
+            .map(|((argument, _, _), before)| (*argument, before));
         let overloads = (0..1_usize << optional.len()).rev().filter(|_| !optional.is_empty() || rebound.is_some()).map(|set| {
             let chosen = optional.iter().enumerate().filter(|(index, _)| set & (1 << index) != 0).map(|(_, field)| field);
             let narrowed = iter::chain(&held, chosen).copied().collect::<Vec<_>>();
             let generic = generics(site, built, &narrowed);
             let taken = parameters(site, built, &narrowed, true, None);
             let given = narrowing(site, built, &returns, &narrowed);
-            let alone = rebound
-                .filter(|argument| !narrowed.contains(argument))
-                .and_then(|_| passing(site, built, &narrowed, None))
-                .map(|(record, _)| quote!(export function $name$(&generic)($(for parameter in &taken[..arguments.len() - 1] => $parameter,$[' '])options: $record): $(&given);));
+            let alone = rebound.filter(|(argument, _)| !narrowed.contains(argument)).and_then(|(_, before)| {
+                let leading = iter::zip(&taken, before).map(|(parameter, _)| parameter);
+                passing(site, built, &narrowed, None).map(|(record, _)| quote!(export function $name$(&generic)($(for parameter in leading => $parameter,$[' '])options: $record): $(&given);))
+            });
             quote! {
                 $(&documented)
                 export function $name$(&generic)($(for parameter in taken join (, ) => $parameter)): $(&given);
                 $alone
             }
         });
-        let (generic, taken, given) = (generics(site, built, &held), parameters(site, built, &held, false, rebound), narrowing(site, built, &returns, &held));
-        let rebinding = rebound.map(|argument| quote!(if (typeof $argument === "object") [$argument, options] = [undefined, $argument];));
+        let (generic, taken, given) = (generics(site, built, &held), parameters(site, built, &held, false, rebound.map(|(argument, _)| argument)), narrowing(site, built, &returns, &held));
+        let rebinding = rebound.map(|(argument, _)| quote!(if (typeof $argument === "object") [$argument, options] = [undefined, $argument];));
         quote! {
             $(for overload in overloads => $overload$['\r'])
             $(if optional.is_empty() && rebound.is_none() { $(&documented) })

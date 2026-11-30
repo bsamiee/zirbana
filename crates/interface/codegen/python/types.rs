@@ -69,7 +69,7 @@ pub(super) fn typed(read: &Description<'_>, module: &Module<'_>, owner: Option<&
     match (&node.shape, description::valued(read, node)) {
         _ if referred && let Some(builders) = description::uncalled(read, node) => {
             let callable = python::import("collections.abc", "Callable");
-            quote!($(for (_, _, builder) in builders join ($[' ']|$[' ']) => $(&callable)[..., $(returned(read, module, builder))]))
+            quote!($(for uncalled in builders join ($[' ']|$[' ']) => $(&callable)[..., $(returned(read, module, uncalled.builder))]))
         }
         (Shape::Map(item), passed) => {
             let values = match (passed, referred) {

@@ -34,8 +34,6 @@ enum Plain<'description> {
     Tag(&'description str),
 }
 
-pub(crate) type Uncalled<'read, 'description> = (&'description str, &'read Module<'description>, &'read Builder<'description>);
-
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
 pub(crate) const KERNEL: &str = "_kernel";
@@ -93,6 +91,13 @@ pub(crate) struct Builder<'description> {
     pub(crate) made: Made<'description>,
     pub(crate) keyed: Vec<(&'description str, &'description str, Vec<Vec<Option<&'description str>>>)>,
     pub(crate) attached: Vec<(&'description str, Attach<'description>)>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Uncalled<'read, 'description> {
+    pub(crate) word: &'description str,
+    pub(crate) module: &'read Module<'description>,
+    pub(crate) builder: &'read Builder<'description>,
 }
 
 #[derive(Debug)]
@@ -231,18 +236,12 @@ pub(crate) fn uncalled<'read, 'description>(read: &'read Description<'descriptio
     let made = |word: &'description str| {
         let (module, index) = read.makers.get(&(shape, word))?;
         let (home, builders) = read.modules.get_key_value(module)?;
-        builders.get(*index).map(|builder| (word, home, builder))
+        builders.get(*index).map(|builder| Uncalled { word, module: home, builder })
     };
     Some(words(read, node).into_iter().filter_map(made).collect())
 }
 
 pub(crate) fn identifier(name: &str) -> bool { !name.is_empty() && name.bytes().enumerate().all(|position| matches!(position, (_, b'_' | b'$' | b'a'..=b'z' | b'A'..=b'Z') | (1.., b'0'..=b'9'))) }
-
-pub(crate) fn repeated<Item, Name>(items: impl IntoIterator<Item = (Item, Name)>) -> Option<Item>
-where Name: Ord {
-    let mut seen = BTreeSet::new();
-    items.into_iter().find_map(|(item, name)| (!seen.insert(name)).then_some(item))
-}
 
 pub(crate) fn placing<'made, 'description>(made: &'made Made<'description>) -> &'made [(&'description str, Field<'description>, ParameterKind<'description>)] {
     match made {

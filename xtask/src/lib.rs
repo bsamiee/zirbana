@@ -105,7 +105,7 @@ pub fn run(command: Command, root: &Path) -> Result<(), XtaskError> {
         let mut described = serde_json::to_string_pretty(&schema)?;
         described.push('\n');
         let packages = match Description::read(schema.as_value()) {
-            Ok(description) => [(JAVASCRIPT, typescript::builders::modules(&description)), (PYTHON, python::builders::modules(&description))]
+            Ok(description) => [(JAVASCRIPT, typescript::modules(&description)), (PYTHON, python::modules(&description))]
                 .into_iter()
                 .map(|(package, modules)| modules.map_or_else(Validated::Fail, |modules| Validated::Good((Path::new(package), modules))))
                 .collect::<Validated<Vec<_>, _>>(),

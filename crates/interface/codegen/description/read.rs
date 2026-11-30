@@ -2,9 +2,11 @@ use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 
 use nonempty_collections::NEVec;
+use petgraph::algo::tarjan_scc;
+use petgraph::graph::DiGraph;
 use serde_json::Value;
 use validated::Validated;
-use zirbana_document::Role;
+use zirbana_document::{Role, grouped};
 
 use super::{Attach, Builder, Description, Kind, Made, Module, ParameterKind, Tag, identifier, naming, placing, said, uncalled, words};
 use crate::python::types::spoken;
@@ -75,13 +77,8 @@ impl<'description> Description<'description> {
         }
 
         fn cycles(references: &[Reference<'_, '_>]) -> impl Iterator<Item = CodegenError> {
-            let unions = references.iter().filter(|reference| reference.bare).fold(BTreeMap::<_, Vec<_>>::new(), |mut unions, reference| {
-                unions.entry(reference.from).or_default().push(reference.target);
-                unions
-            });
-            let mut visited = BTreeMap::new();
-            let looped = unions.keys().filter_map(|name| cycle(name, &unions, &mut visited)).collect::<Vec<_>>();
-            looped.into_iter().map(|name| CodegenError::Name { name: name.to_owned(), fault: NameFault::Cycle })
+            let unions = grouped::<_, _, Vec<_>>(references.iter().filter(|reference| reference.bare).map(|reference| (reference.from, [reference.target])));
+            looped(&unions).map(|name| CodegenError::Name { name: name.to_owned(), fault: NameFault::Cycle })
         }
 
         fn unnarrowed<'description>(scope: Scope<'_, 'description>, narrowed: &BTreeMap<&'description str, BTreeSet<BTreeSet<&'description str>>>) -> impl Iterator<Item = CodegenError> {
@@ -106,14 +103,10 @@ impl<'description> Description<'description> {
         }
 
         fn segments(candidates: &[Candidate<'_, '_>]) -> impl Iterator<Item = CodegenError> {
-            let declared = candidates.iter().map(|candidate| &candidate.module).collect::<BTreeSet<_>>();
-            let counted = declared.iter().fold(BTreeMap::<_, usize>::new(), |mut counted, module| {
-                *counted.entry(module.last()).or_default() += 1;
-                counted
-            });
+            let counted = grouped::<_, _, BTreeSet<_>>(candidates.iter().map(|candidate| (candidate.module.last(), [&candidate.module])));
             let unspelled = counted.keys().filter(|last| !strict(last));
             let unspelled = unspelled.map(|last| CodegenError::Name { name: (*last).to_owned(), fault: NameFault::Unspelled });
-            let shared = counted.iter().filter(|(_, count)| **count > 1);
+            let shared = counted.iter().filter(|(_, modules)| modules.len() > 1);
             let shared = shared.map(|(last, _)| CodegenError::Name { name: (*last).to_owned(), fault: NameFault::Shared });
             iter::chain(unspelled, shared).collect::<Vec<_>>().into_iter()
         }
@@ -145,20 +138,15 @@ impl<'description> Description<'description> {
                 });
                 held.collect::<Vec<_>>()
             };
-            let looped = keys.iter().map(|(by, (_, values))| (*by, reached(values))).collect::<BTreeMap<_, _>>();
-            let mut followed = BTreeMap::new();
-            let found = looped.keys().filter_map(|key| cycle(key, &looped, &mut followed)).collect::<Vec<_>>();
-            let found = found.into_iter().filter_map(|key| keys.get_key_value(key)).map(|(by, (builder, _))| (*builder, *by));
+            let reaching = keys.iter().map(|(by, (_, values))| (*by, reached(values))).collect::<BTreeMap<_, _>>();
+            let found = looped(&reaching).filter_map(|key| keys.get_key_value(key)).map(|(by, (builder, _))| (*builder, *by));
             let refused = found.map(|(builder, by)| CodegenError::Field { builder: builder.to_owned(), field: by.to_owned(), fault: FieldFault::Recursive });
             refused.collect::<Vec<_>>().into_iter()
         }
 
         fn home<'description>(built: &[Built<'_, 'description>], scope: Scope<'_, 'description>) -> BTreeMap<&'description str, Module<'description>> {
             let first = built.iter().map(|built| &built.module).min();
-            let held = built.iter().fold(BTreeMap::<_, BTreeSet<_>>::new(), |mut held, built| {
-                held.entry(built.builder.shape).or_default().insert(&built.module);
-                held
-            });
+            let held = grouped::<_, _, BTreeSet<_>>(built.iter().map(|built| (built.builder.shape, [&built.module])));
             let homed = |name: &'description str| match held.get(name).map(|homes| homes.iter().copied().collect::<Vec<_>>()) {
                 Some([home]) => Some(home),
                 Some(_) | None => first,
@@ -202,10 +190,7 @@ impl<'description> Description<'description> {
         }
         let references = shapes.iter().flat_map(|(from, node)| references(from, node)).collect::<Vec<_>>();
         let narrowing = references.iter().filter(|reference| !reference.required.is_empty());
-        let narrowed = narrowing.fold(BTreeMap::<_, BTreeSet<_>>::new(), |mut narrowed, reference| {
-            narrowed.entry(reference.target).or_default().insert(reference.required.clone());
-            narrowed
-        });
+        let narrowed = grouped::<_, _, BTreeSet<_>>(narrowing.map(|reference| (reference.target, [reference.required.clone()])));
         let kinds = shapes
             .iter()
             .filter_map(|(name, node)| {
@@ -288,14 +273,14 @@ fn references<'node, 'description>(from: &'description str, node: &'node Node<'d
     })
 }
 
-fn cycle<'description>(name: &'description str, graph: &BTreeMap<&'description str, Vec<&'description str>>, finished: &mut BTreeMap<&'description str, bool>) -> Option<&'description str> {
-    if let Some(done) = finished.get(name) {
-        return (!*done).then_some(name);
-    }
-    finished.insert(name, false);
-    let found = graph.get(name).into_iter().flatten().find_map(|next| cycle(next, graph, finished));
-    finished.insert(name, true);
-    found
+fn looped<'description>(reaching: &BTreeMap<&'description str, Vec<&'description str>>) -> impl Iterator<Item = &'description str> + use<'description> {
+    let names = reaching.keys().copied().collect::<Vec<_>>();
+    let positions = names.iter().enumerate().map(|(position, name)| (*name, position)).collect::<BTreeMap<_, _>>();
+    let edges = reaching.values().enumerate().flat_map(|(from, next)| next.iter().filter_map(|to| positions.get(to)).map(move |to| (from, *to)));
+    let graph = DiGraph::<(), (), usize>::from_edges(edges);
+    let looped = tarjan_scc(&graph).into_iter().filter(|part| part.len() > 1 || part.iter().any(|node| graph.contains_edge(*node, *node)));
+    let looped = looped.flatten().filter_map(|node| names.get(node.index()).copied()).collect::<BTreeSet<_>>();
+    looped.into_iter()
 }
 
 fn candidates<'shape, 'description>(scope: Scope<'shape, 'description>, title: &'description str) -> Vec<Candidate<'shape, 'description>> {
@@ -480,10 +465,7 @@ fn build<'shape, 'description>(scope: Scope<'shape, 'description>, candidate: &C
     let near = marked.iter().filter(|mark| matches!(mark.node.role, Some(Role::Key(_))) && mark.crossed.is_empty());
     let near = near.map(|mark| (mark.field, mark.place)).collect();
     let served = keyed.iter().map(|(entry, _, _)| *entry).collect();
-    let runs = keyed.into_iter().fold(BTreeMap::<_, Vec<_>>::new(), |mut runs, (entry, above, steps)| {
-        runs.entry((above, entry.by)).or_default().push(steps);
-        runs
-    });
+    let runs = grouped::<_, _, Vec<_>>(keyed.into_iter().map(|(entry, above, steps)| ((above, entry.by), [steps])));
     let runs = runs.into_iter().map(|((above, by), paths)| (above, by, paths)).collect();
     let checked = iter::chain(unworded, unordered).map(Err).collect::<Validated<Vec<()>, _>>();
     let checked = checked.map2(attaching.collect(), |_, attached: Vec<_>| attached);
@@ -506,10 +488,7 @@ fn identify<'description>(
         };
         Some((word, (builder.shape, read)))
     });
-    let makers = makers.fold(BTreeMap::<_, Vec<_>>::new(), |mut makers, (word, maker)| {
-        makers.entry(word).or_default().push(maker);
-        makers
-    });
+    let makers = grouped::<_, _, Vec<_>>(makers.map(|(word, maker)| (word, [maker])));
     let identified = |(name, &(word, _)): (&&'description str, &(&'description str, &'description str))| {
         let refused = |fault| CodegenError::Kind { kind: word.to_owned(), fault };
         let Some(held @ [(shape, _), rest @ ..]) = makers.get(word).map(Vec::as_slice) else { return Err(refused(KindFault::Absent)) };
@@ -572,18 +551,15 @@ fn group<'description>(
         maker.into_iter().flat_map(move |word| iter::chain([builder.shape], absorbed).map(move |shape| ((shape, word), (module.clone(), index))))
     }
 
-    let grouped = builders.into_iter().enumerate().fold(BTreeMap::<_, (usize, Vec<_>)>::new(), |mut grouped, (index, (module, builder))| {
-        grouped.entry((module, builder.name)).or_insert_with(|| (index, Vec::new())).1.push(builder);
-        grouped
+    let named = grouped::<_, _, Vec<_>>(builders.into_iter().enumerate().map(|(index, (module, builder))| ((module, builder.name), [(index, builder)])));
+    let joined = named.into_iter().map(|((module, name), group)| {
+        let first = group.first().map(|(index, _)| *index);
+        (module, first, join(scope, name, group.into_iter().map(|(_, builder)| builder).collect()))
     });
-    let joined = grouped.into_iter().map(|((module, name), (first, group))| (module, first, join(scope, name, group)));
     let joined = joined.map(|(module, first, held)| held.map(|(builder, absorbed)| (module, first, builder, absorbed)));
     joined.collect::<Validated<Vec<_>, _>>().map(|mut joined| {
         joined.sort_by(|(module, first, _, _), (other, second, _, _)| (module, first).cmp(&(other, second)));
-        let modules = joined.into_iter().fold(BTreeMap::<_, Vec<_>>::new(), |mut modules, (module, _, builder, absorbed)| {
-            modules.entry(module).or_default().push((builder, absorbed));
-            modules
-        });
+        let modules = grouped::<_, _, Vec<_>>(joined.into_iter().map(|(module, _, builder, absorbed)| (module, [(builder, absorbed)])));
         let placed = modules.iter().flat_map(|(module, held)| iter::repeat(module).zip(held.iter().enumerate()));
         let placed = placed.map(|(module, (index, (builder, absorbed)))| (module, index, builder, *absorbed));
         let made = placed.flat_map(|(module, index, builder, absorbed)| makes(module, index, builder, absorbed));
