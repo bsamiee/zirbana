@@ -13,11 +13,9 @@ use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use secrecy::SecretString;
 use zirbana_docker::{Change, Docker, DockerError, Formed, Project, ProjectObservation, changed, containers, inspect_container, network, observe_daemon, parts};
-use zirbana_document::{Category, FixtureInstance, FixtureParams, Generated, Label, Name, Property, Request, ServiceMode, form, instance, interface, ports};
+use zirbana_document::{Category, FIXTURE, FixtureInstance, FixtureParams, Generated, Label, Name, Owner, Property, Request, ServiceMode, form, instance, interface, literal, ports};
 use zirbana_image::{Image, select_acquisitions};
 use zirbana_plan::{Connection, EngineHome, Front, Own, kept, outputs};
-use zirbana_planner::PlannerError;
-use zirbana_planner::session::fixture_owner;
 use zirbana_shares::postgres::{FIXTURE_REPLICAS, Fixture, Template, fixed, numbered, read, template, templated};
 use zirbana_shares::{Procedure, Wanted};
 use zirbana_state::{CredentialKind, CredentialRequest, Record, StateError, assign_ports, draw_credentials, draw_secrets};
@@ -66,7 +64,7 @@ pub async fn start_fixture(
     };
     let (category, member) = interface(Category::RelationalDatabase).instance;
     let (instance, machined) = (instance(category), form(category, member).ok_or(DeploymentError::Formless { category, member })?);
-    let unrecorded = || DeploymentError::from(PlannerError::Plan(zirbana_plan::PlanError::Unrecorded { instance: instance.clone() }));
+    let unrecorded = || DeploymentError::from(zirbana_plan::PlanError::Unrecorded { instance: instance.clone() });
     let folder = match (&postgres.structure, root.get()) {
         (None, _) => None,
         (Some(structure), Some(held)) => Some(held.join(&*structure.folder)),
@@ -173,3 +171,5 @@ pub async fn release_fixture(docker: &Docker, FixtureLease { copy, instance, ser
         Some((project, names)) => Ok(Box::pin(cleared(docker, &project, &names)).await?),
     }
 }
+
+fn fixture_owner() -> Owner { Owner::Backend { name: literal!(Name, FIXTURE) } }

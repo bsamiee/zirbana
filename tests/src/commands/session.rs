@@ -19,7 +19,7 @@ use tempfile::TempDir;
 use zirbana_docker::endpoint;
 use zirbana_document::{Os, read};
 use zirbana_plan::{EngineHome, Own, Subfolder, kept};
-use zirbana_planner::session::label;
+use zirbana_session::label;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 

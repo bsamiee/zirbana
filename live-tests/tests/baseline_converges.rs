@@ -14,8 +14,7 @@ use tempfile::TempDir;
 use zirbana_docker::{DockerError, Provision, RELEASE, dialed, file, prepared};
 use zirbana_document::{Host, Kind, Name, Os, Refusal, Scope, Size, Ssh, Subject, UserName};
 use zirbana_machine::{Installed, Login, MachineError, Step, converge, read};
-use zirbana_plan::{EngineHome, Own, Subfolder, kept};
-use zirbana_planner::PlannerError;
+use zirbana_plan::{EngineHome, Own, PlanError, Subfolder, kept};
 use zirbana_ssh::{Connection, SshError, connected, succeeded};
 use zirbana_supervisor::{
     Act, Change, Endpoint, Install, Status, SupervisorError, changed, contents, digested, folder, found, housekeeping, installed, located, observed, placed, planned, prefixed, read_status, timed,
@@ -61,15 +60,15 @@ enum Untried {
     #[error("refused: {0:?}")]
     Refused(NEVec<Refusal>),
     #[error(transparent)]
-    Plan(Box<PlannerError>),
+    Plan(Box<PlanError>),
     #[error("planning failed: {0:?}")]
-    Planned(NEVec<PlannerError>),
+    Planned(NEVec<PlanError>),
     #[error(transparent)]
     Io(#[from] io::Error),
 }
 
-impl From<PlannerError> for Untried {
-    fn from(value: PlannerError) -> Self { Self::Plan(Box::new(value)) }
+impl From<PlanError> for Untried {
+    fn from(value: PlanError) -> Self { Self::Plan(Box::new(value)) }
 }
 
 impl From<NEVec<SupervisorError>> for Untried {
@@ -80,8 +79,8 @@ impl From<NEVec<MachineError>> for Untried {
     fn from(value: NEVec<MachineError>) -> Self { Self::Machines(value) }
 }
 
-impl From<NEVec<PlannerError>> for Untried {
-    fn from(value: NEVec<PlannerError>) -> Self { Self::Planned(value) }
+impl From<NEVec<PlanError>> for Untried {
+    fn from(value: NEVec<PlanError>) -> Self { Self::Planned(value) }
 }
 
 async fn printed(machine: &Connection, command: &str) -> Result<String, Untried> { Ok(String::from_utf8_lossy(&succeeded(machine, ["sh", "-c", command], b"").await?).trim_end().to_owned()) }

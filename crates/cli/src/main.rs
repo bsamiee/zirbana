@@ -1,6 +1,7 @@
-#![feature(deref_patterns, error_reporter, exit_status_error, try_blocks)]
+#![feature(deref_patterns, error_reporter, exit_status_error)]
 
 use core::num::NonZero;
+use core::time::Duration;
 use std::error::Report;
 use std::ffi::OsString;
 use std::io::{self, Write as _};
@@ -9,6 +10,7 @@ use std::process::{self, Termination};
 use clap::Parser;
 use clap::builder::ValueParser;
 use clap_verbosity_flag::{Verbosity, VerbosityFilter, WarnLevel};
+use jiff::fmt::friendly::SpanParser;
 use sysexits::ExitCode;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::{Directive, LevelFilter};
@@ -18,7 +20,6 @@ use zirbana_plan::StateUnit;
 use zirbana_state::StateError;
 
 use crate::commands::emit::Written;
-use crate::commands::session::Session;
 use crate::error::CliError;
 use crate::host::{Home, Host, Scoped, Swept, ran, runtime};
 
@@ -109,7 +110,34 @@ enum Command {
     },
 }
 
+#[derive(Debug, clap::Subcommand)]
+#[command(about = "`zirbana session`, each in the engine's folder of user scope", long_about = None)]
+enum Session {
+    #[command(about = "Counts the connections holding each session label and removes a label's objects once its last closes, as `attach` starts \
+        it", long_about = None)]
+    #[command(hide = true)]
+    Serve(Served),
+    #[command(about = "Holds the session label of its caller's test runner until its own input closes, printing the answer to its \
+        hold", long_about = None)]
+    Attach(Home),
+}
+
+#[derive(Debug, clap::Args)]
+#[command(about = "The home of the session process and its two waits, Ryuk's unless stated", long_about = None)]
+struct Served {
+    #[command(flatten)]
+    home: Home,
+    #[arg(help = "How long after its last connection closes a label's objects are removed", long_help = None)]
+    #[arg(long, hide = true, default_value = "10s", value_parser = waited)]
+    due: Duration,
+    #[arg(help = "How long the process runs holding no label and running no removal before it exits", long_help = None)]
+    #[arg(long, hide = true, default_value = "1m", value_parser = waited)]
+    idle: Duration,
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn waited(text: &str) -> Result<Duration, jiff::Error> { SpanParser::new().parse_unsigned_duration(text) }
 
 fn targeted() -> ValueParser {
     ValueParser::new(|text: &str| {
@@ -162,8 +190,8 @@ fn main() -> process::ExitCode {
             Command::Unlock { unit, host } =>
                 ran(named, &host, async |run, written, document| zirbana_deployment::unlock(run, &document, &unit, &(&host).into()).await.map_err(|error| sited(&written, &document, error)))
                     .map(Termination::report),
-            Command::Session(Session::Serve(served)) => Ok(Termination::report(commands::session::serve(served)?)),
-            Command::Session(Session::Attach(Home { home })) => Ok(Termination::report(commands::session::attach(&home)?)),
+            Command::Session(Session::Serve(Served { home: Home { home }, due, idle })) => Ok(Termination::report(zirbana_session::serve(&home, due, idle)?)),
+            Command::Session(Session::Attach(Home { home })) => Ok(Termination::report(zirbana_session::attach(&home)?)),
             Command::Tend(Swept { scoped: Scoped { scope }, home }) => Ok(Termination::report(runtime()?.block_on(zirbana_deployment::sweep(scope, home.as_deref()))?)),
             Command::Probe { scoped: Scoped { scope }, name, ready } => Ok(Termination::report(commands::probe::run(scope, &name, &ready)?)),
         }

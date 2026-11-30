@@ -7100,10 +7100,8 @@ dependencies = [
  "clap-verbosity-flag",
  "derive_more",
  "fs-err",
- "futures",
  "itertools",
  "jiff 1.0.3",
- "jsonrpsee-types",
  "nonempty-collections",
  "rustix",
  "secrecy",
@@ -7112,18 +7110,14 @@ dependencies = [
  "serde_path_to_error",
  "strum 0.28.0",
  "sysexits",
- "sysinfo",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "tokio-util",
- "tracing",
  "tracing-subscriber",
  "zirbana-deployment",
- "zirbana-docker",
  "zirbana-document",
  "zirbana-plan",
- "zirbana-planner",
+ "zirbana-session",
  "zirbana-state",
  "zirbana-supervisor",
 ]
@@ -7187,7 +7181,6 @@ dependencies = [
  "zirbana-document",
  "zirbana-image",
  "zirbana-plan",
- "zirbana-planner",
  "zirbana-shares",
  "zirbana-state",
  "zirbana-supervisor",
@@ -7369,7 +7362,6 @@ dependencies = [
  "zirbana-image",
  "zirbana-machine",
  "zirbana-plan",
- "zirbana-planner",
  "zirbana-shares",
  "zirbana-ssh",
  "zirbana-state",
@@ -7409,15 +7401,30 @@ dependencies = [
 ]
 
 [[package]]
-name = "zirbana-planner"
+name = "zirbana-session"
 version = "0.0.0"
 dependencies = [
+ "derive_more",
+ "fs-err",
+ "futures",
  "hex",
  "hmac-sha256",
+ "jsonrpsee-types",
+ "nonempty-collections",
+ "rustix",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sysexits",
+ "sysinfo",
  "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "zirbana-deployment",
+ "zirbana-docker",
  "zirbana-document",
  "zirbana-plan",
- "zirbana-shares",
 ]
 
 [[package]]
@@ -7578,7 +7585,7 @@ dependencies = [
  "zirbana-image",
  "zirbana-machine",
  "zirbana-plan",
- "zirbana-planner",
+ "zirbana-session",
  "zirbana-shares",
  "zirbana-state",
  "zirbana-supervisor",

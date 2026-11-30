@@ -7,7 +7,6 @@ use zirbana_docker::{Docker, Project, read, written};
 use zirbana_document::postgres::{EngineRole, LIMITS, POOLER, engine_role};
 use zirbana_document::traefik::BUCKETS;
 use zirbana_document::{Generated, Name};
-use zirbana_planner::PlannerError;
 use zirbana_shares::postgres::Databases;
 use zirbana_shares::traefik::routers;
 use zirbana_shares::{Instance, Procedure, SharesError, Steps, Wanted};
@@ -70,7 +69,7 @@ pub async fn apply_shares(docker: &Docker, project: &Project, instance: &Name, r
 fn raised(failures: NEVec<SharesError>) -> NEVec<DriverError> { failures.into_nonempty_iter().map(DriverError::from).collect() }
 
 fn container(project: &Project, instance: &Name, unit: Option<&str>) -> Result<String, DriverError> {
-    zirbana_docker::unit(project, instance, unit).map_err(|refusal| PlannerError::Plan(zirbana_plan::PlanError::Refused(NEVec::new(refusal))).into())
+    zirbana_docker::unit(project, instance, unit).map_err(|refusal| zirbana_plan::PlanError::Refused(NEVec::new(refusal)).into())
 }
 
 async fn traefik_planned(docker: &Docker, project: &Project, instance: &Name, unlocked: &[(Name, String)]) -> Result<Option<Vec<u8>>, NEVec<DriverError>> {

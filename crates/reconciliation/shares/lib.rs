@@ -84,10 +84,8 @@ impl From<&SharesError> for ExitCode {
             | SharesError::Work { database: _, source: _ }
             | SharesError::Text { file: _, source: _ }
             | SharesError::Folder { folder: _, source: _ } => Self::DataErr,
-            SharesError::Postgres { call: _, source: _ }
-            | SharesError::Valkey { call: _, source: _ }
-            | SharesError::S3 { call: _, source: _ }
-            | SharesError::Iam { call: _, source: _ } => Self::Unavailable,
+            SharesError::Postgres { call: _, source: _ } | SharesError::Valkey { call: _, source: _ } | SharesError::S3 { call: _, source: _ } | SharesError::Iam { call: _, source: _ } =>
+                Self::Unavailable,
             SharesError::Undecoded { call: _, source: _ } | SharesError::Incomplete { call: _, field: _ } => Self::Protocol,
             SharesError::Io(source) => source.kind().into(),
         }

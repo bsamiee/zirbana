@@ -4,9 +4,9 @@ use std::collections::BTreeMap;
 
 use rstest::rstest;
 use secrecy::{ExposeSecret as _, SecretString};
+use zirbana_deployment::local_telemetry;
 use zirbana_document::{Category, DocumentError, Id, Member, Name, Owner, Property, Refusal};
 use zirbana_plan::{Connection, Instance, InstancePort, PlanError, Share, ShareKind, needed, outputs};
-use zirbana_planner::variables::local_telemetry;
 
 use crate::document::decode;
 

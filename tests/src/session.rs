@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use rstest::rstest;
 use zirbana_document::Label;
-use zirbana_planner::session::{Counts, label};
+use zirbana_session::{Counts, label};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 

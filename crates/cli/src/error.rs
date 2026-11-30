@@ -55,6 +55,8 @@ pub(crate) enum CliError {
     Refused { refusals: NEVec<Refusal>, written: Option<(PathBuf, NonZero<u32>)> },
     #[error(transparent)]
     Deployment(#[from] DeploymentError),
+    #[error(transparent)]
+    Session(#[from] zirbana_session::SessionError),
 }
 
 impl From<CliError> for ExitCode {
@@ -69,6 +71,7 @@ impl From<CliError> for ExitCode {
             | CliError::Unmapped { language: _, source: _ } => Self::Config,
             CliError::Shaped { source: _, written: _ } | CliError::Refused { refusals: _, written: _ } => Self::DataErr,
             CliError::Deployment(error) => error.into(),
+            CliError::Session(error) => error.into(),
         }
     }
 }

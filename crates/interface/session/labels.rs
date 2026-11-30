@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use hmac_sha256::Hash;
-use zirbana_document::{FIXTURE, Label, Owner, literal};
+use zirbana_document::Label;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -92,9 +92,6 @@ pub fn label(pid: u32, start: u64, group: u32) -> Label {
     #[expect(clippy::expect_used, reason = "The hex text of a 32-byte digest holds 64 characters")]
     Label::try_new(digest).expect("a digest's hex text")
 }
-
-#[must_use]
-pub fn fixture_owner() -> Owner { Owner::Backend { name: literal!(Name, FIXTURE) } }
 
 fn waits(removing: &BTreeSet<Label>, due: Duration, (label, hold): (&Label, &Hold)) -> Option<Instant> {
     match hold {

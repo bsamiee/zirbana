@@ -1,0 +1,38 @@
+[package]
+name = "zirbana-session"
+version.workspace = true
+edition.workspace = true
+description = "The session process: holds each test run's label, serves fixtures, and removes a label's objects once its last connection closes"
+publish = false
+
+[lib]
+path    = "lib.rs"
+test    = false # Every test reads the crate from `tests` as a consumer does, so the library's own harness would build no test
+doctest = false # No doc comment holds an example to run
+bench   = false # No benchmark exists, so no harness builds
+
+[dependencies]
+derive_more = { workspace = true, features = ["display", "from_str"] }
+fs-err = { workspace = true, features = ["tokio"] }
+futures = { workspace = true, features = ["alloc"] }
+hex.workspace = true
+hmac-sha256.workspace = true
+jsonrpsee-types.workspace = true
+nonempty-collections.workspace = true
+rustix = { workspace = true, features = ["process"] }
+secrecy.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+sysexits.workspace = true
+sysinfo.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
+tokio-util.workspace = true
+tracing.workspace = true
+zirbana-deployment.workspace = true
+zirbana-docker.workspace = true
+zirbana-document.workspace = true
+zirbana-plan.workspace = true
+
+[lints]
+workspace = true

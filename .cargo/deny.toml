@@ -53,13 +53,12 @@ std-replacements              = {}
 deny                          = [
     # --- [DIRECTIONS]
     { crate = "zirbana-vendors", wrappers = ["zirbana-deployment", "zirbana-live-tests"] },
-    { crate = "zirbana-document", wrappers = ["zirbana-cli", "zirbana-codegen", "zirbana-deployment", "zirbana-docker", "zirbana-image", "zirbana-plan", "zirbana-planner", "zirbana-shares", "zirbana-ssh", "zirbana-state", "zirbana-supervisor", "zirbana-vendors", "zirbana-tests", "zirbana-live-tests", "xtask"] },
-    { crate = "zirbana-plan", wrappers = ["zirbana-cli", "zirbana-deployment", "zirbana-docker", "zirbana-image", "zirbana-planner", "zirbana-shares", "zirbana-state", "zirbana-supervisor", "zirbana-tests", "zirbana-live-tests"] },
-    { crate = "zirbana-planner", wrappers = ["zirbana-cli", "zirbana-deployment", "zirbana-tests", "zirbana-live-tests"] },
-    { crate = "zirbana-shares", wrappers = ["zirbana-deployment", "zirbana-planner", "zirbana-tests", "zirbana-live-tests"] },
+    { crate = "zirbana-document", wrappers = ["zirbana-cli", "zirbana-codegen", "zirbana-deployment", "zirbana-docker", "zirbana-image", "zirbana-plan", "zirbana-session", "zirbana-shares", "zirbana-ssh", "zirbana-state", "zirbana-supervisor", "zirbana-vendors", "zirbana-tests", "zirbana-live-tests", "xtask"] },
+    { crate = "zirbana-plan", wrappers = ["zirbana-cli", "zirbana-deployment", "zirbana-docker", "zirbana-image", "zirbana-session", "zirbana-shares", "zirbana-state", "zirbana-supervisor", "zirbana-tests", "zirbana-live-tests"] },
+    { crate = "zirbana-shares", wrappers = ["zirbana-deployment", "zirbana-tests", "zirbana-live-tests"] },
     { crate = "zirbana-state", wrappers = ["zirbana-cli", "zirbana-deployment", "zirbana-tests", "zirbana-live-tests"] },
     { crate = "zirbana-image", wrappers = ["zirbana-deployment", "zirbana-tests", "zirbana-live-tests"] },
-    { crate = "zirbana-docker", wrappers = ["zirbana-cli", "zirbana-deployment", "zirbana-image", "zirbana-machine", "zirbana-tests", "zirbana-live-tests"] },
+    { crate = "zirbana-docker", wrappers = ["zirbana-deployment", "zirbana-image", "zirbana-machine", "zirbana-session", "zirbana-tests", "zirbana-live-tests"] },
     { crate = "zirbana-machine", wrappers = ["zirbana-tests", "zirbana-live-tests"] },
     { crate = "zirbana-supervisor", wrappers = ["zirbana-cli", "zirbana-deployment", "zirbana-tests", "zirbana-live-tests"] },
     { crate = "zirbana-ssh", wrappers = ["zirbana-docker", "zirbana-image", "zirbana-machine", "zirbana-supervisor", "zirbana-live-tests"] },

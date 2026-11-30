@@ -7,13 +7,13 @@ use std::path::PathBuf;
 
 use itertools::Itertools as _;
 use jsonrpsee_types::ErrorObjectOwned;
-use nonempty_collections::{IntoNonEmptyIterator as _, NEVec, NonEmptyIterator as _};
+use nonempty_collections::NEVec;
 use sysexits::ExitCode;
 use tokio_util::codec::LinesCodecError;
 use zirbana_docker::{DockerError, GROUP};
 use zirbana_document::{Category, Duration, Form, Generated, Kind, Label, Member, Name, Owner, Refusal, Signal, cloudflare, doppler, reserved};
 use zirbana_image::ImageError;
-use zirbana_planner::PlannerError;
+use zirbana_plan::PlanError;
 use zirbana_shares::SharesError;
 use zirbana_state::StateError;
 use zirbana_supervisor::SupervisorError;
@@ -70,18 +70,8 @@ pub enum Operation {
     Lock(PathBuf),
     #[display("run again under group `{}`", GROUP)]
     Regroup,
-    #[display("start a session of its own")]
-    Detach,
-    #[display("raise its limit of open files")]
-    Files,
-    #[display("listen on `{}`", _0.display())]
-    Listen(PathBuf),
-    #[display("accept a connection")]
-    Accept,
     #[display("reach the session process at `{}`", _0.display())]
     Connect(PathBuf),
-    #[display("relay between the caller and the session process")]
-    Relay,
     #[display("relay the command's output to the caller")]
     Output,
     #[display("listen for signals")]
@@ -104,8 +94,6 @@ pub enum Cancel {
 pub enum Fact {
     #[display("this computer's memory")]
     Memory,
-    #[display("the process table for process {_0}, its parent, and its start")]
-    Process(u32),
 }
 
 // --- [ERRORS] --------------------------------------------------------------------------
@@ -123,15 +111,15 @@ pub enum DriverError {
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error(transparent)]
-    Plan(Box<PlannerError>),
+    Plan(Box<PlanError>),
 }
 
 impl From<bollard::errors::Error> for DriverError {
     fn from(value: bollard::errors::Error) -> Self { Self::Docker(value.into()) }
 }
 
-impl From<PlannerError> for DriverError {
-    fn from(value: PlannerError) -> Self { Self::Plan(Box::new(value)) }
+impl From<PlanError> for DriverError {
+    fn from(value: PlanError) -> Self { Self::Plan(Box::new(value)) }
 }
 
 impl From<DriverError> for NEVec<DriverError> {
@@ -157,7 +145,7 @@ pub enum DeploymentError {
     #[error("could not read the session process's answer to its {exchange}")]
     Decode { exchange: Exchange, source: serde_path_to_error::Error<serde_json::Error> },
     #[error("{}", _0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]
-    Plan(NEVec<PlannerError>),
+    Plan(NEVec<PlanError>),
     #[error("{}", _0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]
     Driver(NEVec<DriverError>),
     #[error("{}", _0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]
@@ -176,8 +164,6 @@ pub enum DeploymentError {
     Resources { app: Name, source: zirbana_codegen::CodegenError },
     #[error("could not place the module app `{app}` reads its resources through")]
     Module { app: Name, source: Unrooted },
-    #[error("another session process holds `{}`", lock.display())]
-    Locked { lock: PathBuf },
     #[error("the session process sent a line past the limit or none")]
     Line(#[from] LinesCodecError),
     #[error("the session process refused its {exchange}: {}", answer.message())]
@@ -212,20 +198,12 @@ pub enum DeploymentError {
     Ended { command: &'static str, cancel: Cancel },
 }
 
-impl From<PlannerError> for DeploymentError {
-    fn from(value: PlannerError) -> Self { Self::Plan(NEVec::new(value)) }
+impl From<PlanError> for DeploymentError {
+    fn from(value: PlanError) -> Self { Self::Plan(NEVec::new(value)) }
 }
 
-impl From<NEVec<PlannerError>> for DeploymentError {
-    fn from(value: NEVec<PlannerError>) -> Self { Self::Plan(value) }
-}
-
-impl From<zirbana_plan::PlanError> for DeploymentError {
-    fn from(value: zirbana_plan::PlanError) -> Self { Self::Plan(NEVec::new(PlannerError::Plan(value))) }
-}
-
-impl From<NEVec<zirbana_plan::PlanError>> for DeploymentError {
-    fn from(value: NEVec<zirbana_plan::PlanError>) -> Self { Self::Plan(value.into_nonempty_iter().map(PlannerError::Plan).collect()) }
+impl From<NEVec<PlanError>> for DeploymentError {
+    fn from(value: NEVec<PlanError>) -> Self { Self::Plan(value) }
 }
 
 impl From<StateError> for DeploymentError {
@@ -274,16 +252,13 @@ impl From<NEVec<SharesError>> for DeploymentError {
 
 impl From<DeploymentError> for ExitCode {
     fn from(value: DeploymentError) -> Self {
-        let plan = |error: &PlannerError| match error {
-            PlannerError::Shares(source) => source.into(),
-            PlannerError::Plan(
-                zirbana_plan::PlanError::Refused(_)
-                | zirbana_plan::PlanError::Unported { ports: _ }
-                | zirbana_plan::PlanError::Unrecorded { instance: _ }
-                | zirbana_plan::PlanError::Unlogged { instance: _, spelling: _ }
-                | zirbana_plan::PlanError::Unvalued { instance: _, category: _ }
-                | zirbana_plan::PlanError::Unhomed { queue: _ },
-            ) => Self::DataErr,
+        let plan = |error: &PlanError| match error {
+            PlanError::Refused(_)
+            | PlanError::Unported { ports: _ }
+            | PlanError::Unrecorded { instance: _ }
+            | PlanError::Unlogged { instance: _, spelling: _ }
+            | PlanError::Unvalued { instance: _, category: _ }
+            | PlanError::Unhomed { queue: _ } => Self::DataErr,
         };
         let driver = |error: &DriverError| match error {
             DriverError::Plan(source) => plan(source),
@@ -295,20 +270,7 @@ impl From<DeploymentError> for ExitCode {
         };
         match value {
             DeploymentError::Io {
-                operation:
-                    Operation::Print(_)
-                    | Operation::Lock(_)
-                    | Operation::Regroup
-                    | Operation::Detach
-                    | Operation::Files
-                    | Operation::Listen(_)
-                    | Operation::Accept
-                    | Operation::Connect(_)
-                    | Operation::Relay
-                    | Operation::Output
-                    | Operation::Signal
-                    | Operation::Terminal
-                    | Operation::Run,
+                operation: Operation::Print(_) | Operation::Lock(_) | Operation::Regroup | Operation::Connect(_) | Operation::Output | Operation::Signal | Operation::Terminal | Operation::Run,
                 source,
             }
             | DeploymentError::File(source) => source.into(),
@@ -336,7 +298,7 @@ impl From<DeploymentError> for ExitCode {
             DeploymentError::Vendors(source) => Self::from(&source),
             DeploymentError::Plan(errors) => plan(errors.first()),
             DeploymentError::Store(error) => Self::from(&error),
-            DeploymentError::Locked { lock: _ } | DeploymentError::Ended { command: _, cancel: _ } => Self::TempFail,
+            DeploymentError::Ended { command: _, cancel: _ } => Self::TempFail,
             DeploymentError::Module { app: _, source } => match source {
                 Unrooted::Metadata { manifest: _, source: cargo_metadata::Error::Io(source) } | Unrooted::File(source) => source.into(),
                 Unrooted::Metadata { manifest: _, source: cargo_metadata::Error::CargoMetadata { stderr: _ } }
@@ -398,7 +360,7 @@ mod walk;
 pub use app_file::cargo::{Holder, Unrooted};
 pub use app_file::{IGNORE_FILE, IGNORE_TEXT, kept};
 pub use apply::apply;
-pub use exec::exec;
+pub use exec::{exec, local_telemetry};
 pub use fixture::{FixtureLease, release_fixture, start_fixture};
 pub use host::{Host, Run, STARTED, locked, printed, processors, tried, unread};
 pub use housekeeping::sweep;

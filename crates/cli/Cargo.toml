@@ -10,21 +10,18 @@ name = "zirbana"
 path = "src/main.rs"
 
 [dependencies]
-zirbana-docker.workspace = true
 zirbana-deployment.workspace = true
 zirbana-document.workspace = true
 zirbana-plan.workspace = true
-zirbana-planner.workspace = true
+zirbana-session.workspace = true
 zirbana-state.workspace = true
 zirbana-supervisor.workspace = true
 clap = { workspace = true, features = ["env", "suggestions"] }
 clap-verbosity-flag.workspace = true
 derive_more = { workspace = true, features = ["from_str"] }
 fs-err = { workspace = true, features = ["tokio"] }
-futures = { workspace = true, features = ["alloc"] }
 itertools.workspace = true
 jiff = { workspace = true, features = ["std"] }
-jsonrpsee-types.workspace = true
 nonempty-collections.workspace = true
 rustix = { workspace = true, features = ["pty", "termios"] }
 secrecy.workspace = true
@@ -33,12 +30,9 @@ serde_json = { workspace = true, features = ["raw_value"] }
 serde_path_to_error.workspace = true
 strum.workspace = true
 sysexits.workspace = true
-sysinfo.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
-tokio-util.workspace = true
-tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [lints]

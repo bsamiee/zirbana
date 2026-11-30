@@ -18,7 +18,6 @@ use zirbana_document::postgres::Extension;
 use zirbana_document::{Category, Container, Document, LOCAL, Label, MachineForm, Member, Name, Routing, SYSTEM, ServiceMode, form, instance, interface, literal, ports};
 use zirbana_image::{Image, acquire, select_acquisitions};
 use zirbana_plan::{EngineHome, Front, Instance, InstancePort, Keep, Own, Resources, Share, ShareKind, Subfolder, kept, resolved};
-use zirbana_planner::PlannerError;
 use zirbana_shares::postgres::{Row, read, roles, worked};
 use zirbana_shares::{Procedure, Wanted};
 use zirbana_state::{CredentialKind, CredentialRequest, Record, Replaced, StateError, assign_ports, draw_credentials, draw_secrets, update};
@@ -88,7 +87,7 @@ pub(crate) async fn started(document: &Document, host: &Host, containers: &[Cont
     let (backend, home, project, none) = (&document.backend, &host.home, project(&document.backend, &literal!(Name, LOCAL)), BTreeSet::new());
     #[expect(clippy::expect_used, reason = "A backend project's text holds its backend's name, which is never empty")]
     let label = Label::try_new(project.to_string()).expect("a project's text");
-    let unrecorded = |instance: &Name| DeploymentError::from(PlannerError::Plan(zirbana_plan::PlanError::Unrecorded { instance: instance.clone() }));
+    let unrecorded = |instance: &Name| DeploymentError::from(zirbana_plan::PlanError::Unrecorded { instance: instance.clone() });
     let asks = instances.iter().map(|instance| {
         let asked = instance.shares.iter().map(|share| {
             let (work, holds, extensions, folder) = match &share.kind {
@@ -205,13 +204,12 @@ pub async fn up(run: &mut Run, document: &Document, files: &[PathBuf], host: &Ho
         let Resources { containers, daemons: _, instances } = resolved(document, SYSTEM).map_err(|refusals| DeploymentError::Refused { refusals, environment: None })?;
         let bound = processors()?;
         let printing = |Started { session: _, parts, record, replaced }: &Started| -> Result<String, DeploymentError> {
-            let (address, unrecorded) = (Ipv4Addr::LOCALHOST, |instance: &Name| DeploymentError::from(PlannerError::Plan(zirbana_plan::PlanError::Unrecorded { instance: instance.clone() })));
+            let (address, unrecorded) = (Ipv4Addr::LOCALHOST, |instance: &Name| DeploymentError::from(zirbana_plan::PlanError::Unrecorded { instance: instance.clone() }));
             let stored = |instance: &Name| record.instances.get(instance).map(|found| &found.ports).ok_or_else(|| unrecorded(instance));
             let ported = parts.iter().map(|instance| Ok((instance, stored(instance)?)));
             let ported = ported.filter_ok(|(_, ports)| !ports.is_empty()).collect::<Result<Vec<_>, DeploymentError>>()?;
-            let current = |of, port: NonZero<u16>| {
-                stored(of)?.get(&port).ok_or_else(|| DeploymentError::from(PlannerError::Plan(zirbana_plan::PlanError::Unported { ports: nev![InstancePort { instance: of.clone(), port }] })))
-            };
+            let current =
+                |of, port: NonZero<u16>| stored(of)?.get(&port).ok_or_else(|| DeploymentError::from(zirbana_plan::PlanError::Unported { ports: nev![InstancePort { instance: of.clone(), port }] }));
             let moved = replaced.iter().map(|((instance, port), was)| Ok((instance, port, was, current(instance, *port)?)));
             let moved = moved.collect::<Result<Vec<_>, DeploymentError>>()?;
             let listed = ported.iter().format_with("", |(instance, ports), line| {

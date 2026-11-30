@@ -19,8 +19,7 @@ use tokio::process::Command;
 use tokio::time::{self, Instant};
 use zirbana_docker::{DockerError, Label, Project, Record, endpoint, expiring_labels, reached};
 use zirbana_document::{Name, Os, Scope, decoded};
-use zirbana_plan::{EngineHome, Own, Resources, Subfolder, kept, resolved};
-use zirbana_planner::PlannerError;
+use zirbana_plan::{EngineHome, Own, PlanError, Resources, Subfolder, kept, resolved};
 use zirbana_supervisor::{Act, Change, Endpoint, File, Status, changed, contents, digested, housekeeping, installed, placed, read_status, timed, timer};
 
 use crate::support::built;
@@ -44,7 +43,7 @@ enum Untried {
     #[error(transparent)]
     Time(#[from] jiff::Error),
     #[error(transparent)]
-    Plan(#[from] PlannerError),
+    Plan(#[from] PlanError),
     #[error("Docker holds objects a sweep reads that are not this case's, which `tend` would judge: {0:?}")]
     Foreign(Vec<String>),
 }

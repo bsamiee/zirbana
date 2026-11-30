@@ -2,8 +2,8 @@
 
 [workspace]
 resolver = "3"
-members = ["crates/background-work/worker", "crates/cli", "crates/containers/docker", "crates/containers/image", "crates/hosts/machine", "crates/hosts/ssh", "crates/hosts/supervisor", "crates/integrations/vendors", "crates/interface/codegen", "crates/interface/document", "crates/planner", "crates/reconciliation/deployment", "crates/reconciliation/plan", "crates/reconciliation/shares", "crates/reconciliation/state", "live-tests", "tests", "tests/background-work/worker", "xtask"]
-default-members = ["crates/background-work/worker", "crates/cli", "crates/containers/docker", "crates/containers/image", "crates/hosts/machine", "crates/hosts/ssh", "crates/hosts/supervisor", "crates/integrations/vendors", "crates/interface/codegen", "crates/interface/document", "crates/planner", "crates/reconciliation/deployment", "crates/reconciliation/plan", "crates/reconciliation/shares", "crates/reconciliation/state", "tests", "tests/background-work/worker", "xtask"]
+members = ["crates/background-work/worker", "crates/cli", "crates/containers/docker", "crates/containers/image", "crates/hosts/machine", "crates/hosts/ssh", "crates/hosts/supervisor", "crates/integrations/vendors", "crates/interface/codegen", "crates/interface/document", "crates/interface/session", "crates/reconciliation/deployment", "crates/reconciliation/plan", "crates/reconciliation/shares", "crates/reconciliation/state", "live-tests", "tests", "tests/background-work/worker", "xtask"]
+default-members = ["crates/background-work/worker", "crates/cli", "crates/containers/docker", "crates/containers/image", "crates/hosts/machine", "crates/hosts/ssh", "crates/hosts/supervisor", "crates/integrations/vendors", "crates/interface/codegen", "crates/interface/document", "crates/interface/session", "crates/reconciliation/deployment", "crates/reconciliation/plan", "crates/reconciliation/shares", "crates/reconciliation/state", "tests", "tests/background-work/worker", "xtask"]
 
 [workspace.package]
 version = "0.0.0"
@@ -23,8 +23,8 @@ zirbana-docker = { path = "crates/containers/docker" }
 zirbana-document = { path = "crates/interface/document" }
 zirbana-image = { path = "crates/containers/image" }
 zirbana-plan = { path = "crates/reconciliation/plan" }
-zirbana-planner = { path = "crates/planner" }
 zirbana-machine = { path = "crates/hosts/machine" }
+zirbana-session = { path = "crates/interface/session" }
 zirbana-shares = { path = "crates/reconciliation/shares" }
 zirbana-ssh = { path = "crates/hosts/ssh" }
 zirbana-supervisor = { path = "crates/hosts/supervisor" }
