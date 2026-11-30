@@ -25,6 +25,8 @@ skip                          = [ # One row per older release a dependency's mac
     { crate = "convert_case@0.10", reason = "derive_more's macros pin it, beside the 0.11 nutype's macros read" },
     { crate = "relative-path@1.9", reason = "rstest's macros pin it, beside the 2.0 genco reads" },
     { crate = "hashbrown@0.14", reason = "gix 0.91.0's gix-tempfile turns on dashmap 6.2.1 by its default `hp-hashmap`, which gix-lock and gix-index name; dashmap 7 is no release" },
+    { crate = "hashbrown@0.15", reason = "petgraph 0.8.3, the newest release, names ^0.15 with `default-hasher` for document's daemon graph, beside the 0.17 of gix-hashtable and sqlx's hashlink; petgraph's main holds 0.17 for its next release" },
+    { crate = "foldhash@0.1", reason = "hashbrown 0.15's `default-hasher`, which petgraph 0.8.3 turns on, beside the 0.2 of hashbrown 0.16 and 0.17" },
     { crate = "hashbrown@0.16", reason = "clru 0.6.3, the newest, names it under gix-pack 0.78.0, beside the 0.17 of gix-hashtable" },
     { crate = "parking_lot@0.12", reason = "prodash 31.0.1, the newest, names it for `progress-tree`, which gix-hash and gix-odb turn on through gix-utils' `progress`, beside the 0.13 of gix" },
     { crate = "lock_api@0.4", reason = "parking_lot 0.12's, beside the 0.5 of parking_lot 0.13" },

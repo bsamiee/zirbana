@@ -13,6 +13,7 @@ cargo-nextest                      = "0.9.152"
 "github:rust-cross/cargo-zigbuild" = "0.24.1" # zig as the C compiler and archiver of each musl target, the `--target` word cc-rs adds rewritten to zig's spelling
 "cargo:cargo-mutants"              = "27.1.0" # Built from its crate, since its releases hold no build for an arm64 Mac
 tombi                              = "1.11.3"
+actionlint                         = "1.7.12"
 hk                                 = "2.14.0"
 regctl                             = "0.11.7"
 
@@ -109,7 +110,11 @@ run = "pnpm exec tsc --build tests/fixtures"
 [tasks."gate:oxlint"]
 description = "Correctness, suspicious, pedantic, and performance rules over every JavaScript and TypeScript file, typed ones through the TypeScript 7 program"
 depends = ["gate:tsc"]
-run = "pnpm exec oxlint --type-aware --import-plugin --node-plugin --promise-plugin -D correctness -D suspicious -D pedantic -D perf -A max-lines --deny-warnings --report-unused-disable-directives" # `max-lines` counts a generated module's length, which the schema decides; typed rules read the package's built declarations, so `tsc --build` runs first
+run = "pnpm exec oxlint --type-aware --import-plugin --node-plugin --promise-plugin -D correctness -D suspicious -D pedantic -D perf -A max-lines -A typescript/prefer-readonly-parameter-types -A typescript/ban-types -A typescript/no-wrapper-object-types -A typescript/no-unsafe-type-assertion -A typescript/no-unnecessary-type-parameters -A typescript/unbound-method -A eslint/no-shadow -A eslint/no-underscore-dangle --deny-warnings --report-unused-disable-directives" # `max-lines` counts a generated module's length, which the schema decides; `prefer-readonly-parameter-types` refuses each parameter whose type its host declares, as Node's request and response, which no readonly form states; `ban-types` and `no-wrapper-object-types` refuse the `String` object a word is, which no primitive tells apart, and the `string & {}` that keeps a union's known names beside any text; `no-unsafe-type-assertion` and `no-unnecessary-type-parameters` refuse the kernel stating the type its untyped walk returns, which each generated call names; `unbound-method` refuses `Error.prepareStackTrace` held to be put back; `no-shadow` refuses a builder's parameter named for the field it fills; `no-underscore-dangle` refuses the `_tag` of each union case; typed rules read the package's built declarations, so `tsc --build` runs first
+
+[tasks."gate:actionlint"]
+description = "Every workflow against the keys, expressions, runner labels, and shell scripts GitHub reads"
+run = "actionlint"
 
 [tasks."gate:uv"]
 description = "The Python workspace syncs from its lockfile unchanged, the environment whose interpreter the fixture tests run"

@@ -126,16 +126,16 @@ fn name_past_the_limit_of_its_database_or_its_role_is_refused(#[case] apps: Vec<
 // --- [STRUCTURES]
 
 #[rstest]
-#[case::node_package(r#"{"node":{"folder":"./apps/portfolio"}}"#, r#"{"structure":"./sql"}"#, &[], Some("./apps/portfolio/sql"), &[])]
+#[case::node_package(r#"{"node":{"folder":"./apps/portfolio"}}"#, r#"{"structure":"./sql"}"#, &[], Some("apps/portfolio/sql"), &[])]
 #[case::python_project_under_the_fields_form(
     r#"{"python":{"folder":"./services/billing"}}"#,
     r#"{"structure":{"folder":"./db/schema","allow":["<hazard>"]}}"#,
     &[],
-    Some("./services/billing/db/schema"),
+    Some("services/billing/db/schema"),
     &["<hazard>"]
 )]
-#[case::rust_crate(r#"{"rust":{"folder":"./crates/api"}}"#, r#"{"structure":"./migrations"}"#, &[], Some("./crates/api/migrations"), &[])]
-#[case::dotnet_project_from_the_definitions_folder(r#"{"dotnet":{"project":"./apps/api/Api.csproj"}}"#, r#"{"structure":"./apps/api/sql"}"#, &[], Some("./apps/api/sql"), &[])]
+#[case::rust_crate(r#"{"rust":{"folder":"./crates/api"}}"#, r#"{"structure":"./migrations"}"#, &[], Some("crates/api/migrations"), &[])]
+#[case::dotnet_project_from_its_project_files_folder(r#"{"dotnet":{"project":"./apps/api/Api.csproj"}}"#, r#"{"structure":"./sql"}"#, &[], Some("apps/api/sql"), &[])]
 #[case::image_from_the_definitions_folder(
     r#"{"image":{"reference":"legacy@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}}"#,
     r#"{"structure":"./db/legacy"}"#,

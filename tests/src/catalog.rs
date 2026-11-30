@@ -70,7 +70,7 @@ fn homed(name: Result<Owner, Refusal>, stream: bool) -> Result<(bool, Work), Ref
 fn sent(name: Result<Owner, Refusal>, stream: bool, receiver: &str) -> Result<(bool, Work), Refusal> { Ok((stream, Work { name: name?, home: Home::There(Id::try_from(Name::try_new(receiver)?)?) })) }
 
 fn portfolio_db() -> Result<Share, Refusal> {
-    let structure = Structure { folder: Folder::try_from(PathBuf::from("./apps/portfolio/./sql"))?, allow: vec!["<hazard>".to_owned()] };
+    let structure = Structure { folder: Folder::try_from(PathBuf::from("apps/portfolio/sql"))?, allow: vec!["<hazard>".to_owned()] };
     share("portfolio", "db", ShareKind::Database { extensions: BTreeSet::from([Extension::Vector]), structure: Some(structure), .. })
 }
 
@@ -101,6 +101,7 @@ fn full_document_derives_one_instance_per_category_and_member_holding_every_shar
         ),
         machine(Category::ObjectStorage, Member::Seaweedfs, buckets),
         machine(Category::Cache, Member::Valkey, prefixes),
+        machine(Category::ReverseProxy, Member::Traefik, []),
     ]);
     let planned = derived(include_str!("../fixtures/definitions/needs-full/document.json"), system)?;
     let held = planned.map(|resources| (resources.containers.into_iter().map(|container| container.id).collect::<Vec<_>>(), resources.daemons.len(), resources.instances));
@@ -117,9 +118,10 @@ fn portfolio_fixture_derives_an_instance_of_its_own_for_kept_key_value_data(#[va
             twice(holding(portfolio_db(), [homed(private("portfolio", "jobs"), false), homed(backend("uploads"), false), sent(private("portfolio", "events"), true, "portfolio")]))?,
             twice(holding(database("portfolio", "events", &[]), [homed(private("portfolio", "events"), true)]))?,
         ]),
-        machine(Category::ObjectStorage, Member::Seaweedfs, [portfolio("files", ShareKind::Bucket { lock: false })?, portfolio("media", ShareKind::Bucket { lock: false })?]),
+        machine(Category::ObjectStorage, Member::Seaweedfs, [portfolio("files", ShareKind::Bucket { lock: false })?, portfolio("media", ShareKind::Bucket { lock: true })?]),
         machine(Category::Cache, Member::Valkey, [portfolio("cache", ShareKind::Prefix)?]),
         machine(Category::KeyValue, Member::Valkey, [portfolio("sessions", ShareKind::Prefix)?]),
+        machine(Category::ReverseProxy, Member::Traefik, []),
     ]);
     let planned = derived(include_str!("../fixtures/definitions/portfolio/document.json"), system)?;
     assert_eq!(planned, Ok(alone(want)), "the portfolio fixture on {system:?}");
@@ -156,36 +158,36 @@ fn queue_alone_derives_the_postgres_instance_holding_its_database(#[case] needs:
 #[case::named_queue_of_the_longest_name(
     "portfolio",
     &format!(r#"{{"inbox":{{"receive":{{"queue":{{"queue":{{"name":"{}"}}}}}}}}}}"#, "u".repeat(63)),
-    || Ok(postgres([holding(database("portfolio", "inbox", &[]), [homed(backend(&"u".repeat(63)), false)])?]))
+    || Ok(vec![postgres([holding(database("portfolio", "inbox", &[]), [homed(backend(&"u".repeat(63)), false)])?])])
 )]
 #[case::private_queue_past_pgmqs_47(
     "portfolio",
     &format!(r#"{{"db":{{"postgres":{{}}}},"{}":"queue"}}"#, "q".repeat(70)),
-    || Ok(postgres([holding(database("portfolio", "db", &[]), [homed(private("portfolio", &"q".repeat(70)), false)])?]))
+    || Ok(vec![postgres([holding(database("portfolio", "db", &[]), [homed(private("portfolio", &"q".repeat(70)), false)])?])])
 )]
 #[case::database(
     "portfolio",
     &format!(r#"{{"{}":{{"postgres":{{}}}}}}"#, "d".repeat(47)),
-    || Ok(postgres([database("portfolio", &"d".repeat(47), &[])?]))
+    || Ok(vec![postgres([database("portfolio", &"d".repeat(47), &[])?])])
 )]
 #[case::bucket(
     "portfolio",
     &format!(r#"{{"{}":{{"bucket":{{}}}}}}"#, "f".repeat(53)),
-    || Ok(machine(Category::ObjectStorage, Member::Seaweedfs, [share("portfolio", &"f".repeat(53), ShareKind::Bucket { lock: false })?]))
+    || Ok(vec![machine(Category::ObjectStorage, Member::Seaweedfs, [share("portfolio", &"f".repeat(53), ShareKind::Bucket { lock: false })?]), machine(Category::ReverseProxy, Member::Traefik, [])])
 )]
-#[case::received_queue_database(&"p".repeat(51), INBOX, || Ok(postgres([holding(database(&"p".repeat(51), "inbox", &[]), [homed(backend("uploads"), false)])?])))]
+#[case::received_queue_database(&"p".repeat(51), INBOX, || Ok(vec![postgres([holding(database(&"p".repeat(51), "inbox", &[]), [homed(backend("uploads"), false)])?])]))]
 #[case::cache_past_63(
     "portfolio",
     &format!(r#"{{"{}":"cache"}}"#, "c".repeat(60)),
-    || Ok(machine(Category::Cache, Member::Valkey, [share("portfolio", &"c".repeat(60), ShareKind::Prefix)?]))
+    || Ok(vec![machine(Category::Cache, Member::Valkey, [share("portfolio", &"c".repeat(60), ShareKind::Prefix)?])])
 )]
 #[case::stream_database(
     "portfolio",
     &format!(r#"{{"{}":{{"stream":{{}}}}}}"#, "s".repeat(47)),
-    || Ok(postgres([holding(database("portfolio", &"s".repeat(47), &[]), [homed(private("portfolio", &"s".repeat(47)), true)])?]))
+    || Ok(vec![postgres([holding(database("portfolio", &"s".repeat(47), &[]), [homed(private("portfolio", &"s".repeat(47)), true)])?])])
 )]
-fn share_whose_name_reaches_its_members_limit_is_kept(#[case] name: &str, #[case] needs: &str, #[case] seen: fn() -> Result<Instance, Refusal>) -> Result<(), Box<dyn Error>> {
-    assert_eq!(derived(&document(&[app(name, needs)]), Os::Linux)?, Ok(alone(vec![seen()?])), "app `{name}`, needs: {needs}");
+fn share_whose_name_reaches_its_members_limit_is_kept(#[case] name: &str, #[case] needs: &str, #[case] seen: fn() -> Result<Vec<Instance>, Refusal>) -> Result<(), Box<dyn Error>> {
+    assert_eq!(derived(&document(&[app(name, needs)]), Os::Linux)?, Ok(alone(seen()?)), "app `{name}`, needs: {needs}");
     Ok(())
 }
 

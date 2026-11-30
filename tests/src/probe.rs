@@ -28,7 +28,7 @@ fn looped(seconds: &str, lasts: &str, probe: &[&str]) -> ContainerCreateBody {
 
 fn gate(Gate { within, probe }: Gate) -> (Duration, Option<Vec<String>>) { (within.into(), probe.map(Vec::from)) }
 
-fn words(probe: &[&str]) -> Option<Vec<String>> { Some(probe.iter().copied().map(str::to_owned).collect()) }
+fn words(probe: &[&str]) -> Vec<String> { probe.iter().copied().map(str::to_owned).collect() }
 
 // --- [GATES]
 
@@ -53,7 +53,7 @@ fn exec_probe_is_a_health_check_whose_start_period_is_its_within_and_gates_on_it
 #[case::part_of_a_second(r#","keep":{"ready":{"tcp":7700,"within":"1500ms"}}"#, Duration::from_millis(1500), "7700")]
 fn tcp_probe_gates_on_nc_at_its_port_for_its_within(#[case] fields: &str, #[case] within: Duration, #[case] port: &str) -> Result<(), Failure> {
     let wanted = search(fields, Os::Linux)?;
-    assert_eq!((wanted.body.healthcheck, wanted.gate.map(gate)), (None, Some((within, words(&["nc", "-z", "-w", "1", "127.0.0.1", port])))), "fields: {fields}");
+    assert_eq!((wanted.body.healthcheck, wanted.gate.map(gate)), (None, Some((within, Some(words(&["nc", "-z", "-w", "1", "127.0.0.1", port]))))), "fields: {fields}");
     Ok(())
 }
 
@@ -64,7 +64,7 @@ fn tcp_probe_gates_on_nc_at_its_port_for_its_within(#[case] fields: &str, #[case
 fn http_probe_gates_on_curl_at_its_address_for_its_within(#[case] fields: &str, #[case] within: Duration, #[case] url: &str) -> Result<(), Failure> {
     let wanted = search(fields, Os::Linux)?;
     let probe = words(&["curl", "--globoff", "--fail", "--silent", "--output", "/dev/null", "--max-time", "1", url]);
-    assert_eq!((wanted.body.healthcheck, wanted.gate.map(gate)), (None, Some((within, probe))), "fields: {fields}");
+    assert_eq!((wanted.body.healthcheck, wanted.gate.map(gate)), (None, Some((within, Some(probe)))), "fields: {fields}");
     Ok(())
 }
 

@@ -185,6 +185,9 @@ importers:
 
   .:
     devDependencies:
+      '@types/node':
+        specifier: 26.6.11
+        version: 26.6.11
       oxlint:
         specifier: 1.95.0
         version: 1.95.0(oxlint-tsgolint@7.0.2009)

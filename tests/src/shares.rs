@@ -68,7 +68,7 @@ fn passed(ask: Ask, database: Option<Database>) -> Observed {
     Observed { roles: roles.map(|role| (role, Login::Passed)).collect(), database }
 }
 
-fn plan(asks: &[Ask], observed: Vec<(String, Observed)>, free: u64) -> Result<Result<Vec<Step>, NEVec<Refusal>>, Refusal> {
+fn plan(asks: &[Ask], observed: Vec<(String, Observed)>, free: u64, capacity: Capacity) -> Result<Result<Vec<Step>, NEVec<Refusal>>, Refusal> {
     let stated = asks
         .iter()
         .map(|ask| Ok((owner(ask.app)?, format!("{}_db", ask.app), ask.extensions.iter().copied().collect::<BTreeSet<_>>(), ask.folder.map(folder))))
@@ -82,7 +82,7 @@ fn plan(asks: &[Ask], observed: Vec<(String, Observed)>, free: u64) -> Result<Re
         work: &[],
         lock: false,
     });
-    let server = Server { free, capacity: CAPACITY, limits: None, shares: observed.into_iter().collect() };
+    let server = Server { free, capacity, limits: None, shares: observed.into_iter().collect() };
     Ok(planned(&wanted.collect::<Vec<_>>(), &server).map(|steps| steps.into_iter().filter(|step| !matches!(step, Step::Limits { file: _ })).collect()))
 }
 
@@ -120,7 +120,7 @@ fn a_fresh_database_runs_its_sql_files_in_byte_order_under_the_hash_of_their_nam
         }
     }
     let ask = Ask { folder: Some(files), ..PORTFOLIO };
-    let got = plan(&[ask], Vec::new(), FREE)?.map(|steps| steps.into_iter().filter_map(transacted).collect::<Vec<_>>());
+    let got = plan(&[ask], Vec::new(), FREE, CAPACITY)?.map(|steps| steps.into_iter().filter_map(transacted).collect::<Vec<_>>());
     let want = ran.iter().map(|(name, text)| (PathBuf::from(name), text.as_bytes().to_vec())).collect::<Vec<_>>();
     assert_eq!(got, Ok(vec![(want, hash.to_owned())]), "one transaction over {files:?}, its comment SHA-256 over each name and bytes behind 8 big-endian bytes of length");
     Ok(())
@@ -174,7 +174,7 @@ fn every_folder_the_plan_cannot_honor_is_refused_together_by_its_owner_and_path(
         refused("cased", entry("002_index.SQL"), By::Cased)?,
         refused("mixed", entry("old/000_seed.sQL"), By::Cased)?,
     ];
-    let got = plan(&asks, observed, FREE)?;
+    let got = plan(&asks, observed, FREE, Capacity { max_connections: 100, ..CAPACITY })?;
     let every = got.as_ref().err().is_some_and(|refusals| refusals.len().get() == want.len() && want.iter().all(move |refusal| refusals.contains(refusal)));
     assert!(every, "each refusal once, `shop_db` refusing nothing\n  got:  {got:?}\n  want: {want:?}");
     Ok(())
@@ -235,7 +235,7 @@ fn every_folder_the_plan_cannot_honor_is_refused_together_by_its_owner_and_path(
 )]
 fn a_share_takes_what_its_database_lacks_in_order(#[case] ask: Ask, #[case] found: Option<Database>, #[case] want: Vec<Step>) -> Result<(), Refusal> {
     let context = format!("`{}_db` over {found:?}", ask.app);
-    let got = plan(&[ask], vec![(format!("{}_db", ask.app), passed(ask, found))], FREE)?;
+    let got = plan(&[ask], vec![(format!("{}_db", ask.app), passed(ask, found))], FREE, CAPACITY)?;
     assert_eq!(got, Ok(want), "{context}");
     Ok(())
 }
@@ -320,7 +320,7 @@ fn a_runtime_role_takes_its_share_of_the_rest_by_weight_and_a_power_of_two_their
     let apps = ["shop", "blog"];
     let asks = iter::zip(apps, replicas).map(|(app, copies)| Ask { app, replicas: *copies, ..SHOP }).collect::<Vec<_>>();
     let observed = asks.iter().map(|ask| (format!("{}_db", ask.app), passed(*ask, Some(Database { bound: found, ..held(&format!("{}_db", ask.app), None, true, &[]) })))).collect();
-    let got = plan(&asks, observed, free)?;
+    let got = plan(&asks, observed, free, CAPACITY)?;
     let want = iter::zip(apps, want).map(|(app, (connections, temp))| Step::Bound { database: format!("{app}_db"), bound: Bound { connections: *connections, temp: *temp } }).collect::<Vec<_>>();
     assert_eq!(got, Ok(want), "replicas {replicas:?} over 6 connections left of 9, {free} bytes free, holding {found:?}");
     Ok(())
@@ -332,7 +332,7 @@ fn a_runtime_role_takes_its_share_of_the_rest_by_weight_and_a_power_of_two_their
 fn a_share_under_its_replicas_and_one_is_refused_by_its_owner_naming_the_rest(#[case] replicas: &[usize], #[case] starved: &[&str]) -> Result<(), Refusal> {
     let apps = ["shop", "blog"];
     let asks = iter::zip(apps, replicas).map(|(app, copies)| Ask { app, replicas: *copies, ..SHOP }).collect::<Vec<_>>();
-    let got = plan(&asks, Vec::new(), FREE)?;
+    let got = plan(&asks, Vec::new(), FREE, CAPACITY)?;
     let refused = |app: &str| -> Result<Refusal, Refusal> {
         Ok(Refusal::Unhonored { subject: Box::new(Subject::Owner(owner(app)?)), field: Field::Replicas, by: By::Capacity(6), within: Box::new(Subject::Local) })
     };

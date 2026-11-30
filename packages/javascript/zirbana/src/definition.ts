@@ -16,7 +16,7 @@ const sited = (value: object, path: Path): ReadonlyArray<readonly [Path, string,
     const frames: unknown = stack?.().stack;
     const [kernel, ...outer] = (Array.isArray(frames) ? frames : []).flatMap((frame: NodeJS.CallSite) => {
         const [name, line] = [frame.getFileName(), frame.getLineNumber()];
-        const file = name?.startsWith('file:') ? fileURLToPath(name) : name;
+        const file = name?.startsWith('file:') === true ? fileURLToPath(name) : name;
         return typeof file === 'string' && isAbsolute(file) && line !== null && line > 0 ? [[file, line] as const] : [];
     });
     const writer = outer.find(([file]) => kernel !== undefined && !file.startsWith(`${dirname(kernel[0])}${sep}`));
@@ -57,8 +57,9 @@ const stated = (backend: unknown) => {
 const run = async (folder: string | undefined, definition: string | undefined): Promise<ReadonlyArray<string>> => {
     if (folder === undefined) return ['ZIRBANA_OUTDIR names no folder: the engine starts this runner and names the folder it reads'];
     if (definition === undefined) return ['no definition named: the engine starts this runner with the file it runs as its last argument'];
-    const declared: { readonly default?: unknown; readonly 'module.exports'?: unknown } = await import(pathToFileURL(resolve(definition)).href);
-    const { document, sites, refused } = stated(Object.is(declared['module.exports'], declared.default) ? undefined : declared.default);
+    const loaded: unknown = await import(pathToFileURL(resolve(definition)).href);
+    const declared: { readonly [key: string]: unknown } = held(loaded) ? loaded : {};
+    const { document, sites, refused } = stated(Object.is(declared['module.exports'], declared['default']) ? undefined : declared['default']);
     if (refused.length > 0) return refused.map((refusal) => `\`${definition}\` declares a backend JSON cannot hold: ${refusal}`);
     if (document === undefined) return [`\`${definition}\` declares no backend: it has no default export, or one JSON cannot hold`];
     writeFileSync(join(folder, 'document.json'), document, { flag: 'wx' });
@@ -92,7 +93,7 @@ process.on('unhandledRejection', (reason) => {
     process.exitCode = 1;
 });
 const reports = await Promise.race([run(process.env['ZIRBANA_OUTDIR'], process.argv.slice(1).at(-1)), thrown]).catch((error: unknown) => [error]);
-reports.forEach(say);
+for (const line of reports) say(line);
 if (reports.length > 0) process.exitCode = 1;
 process.off('uncaughtException', threw).on('uncaughtException', say);
 setImmediate(ended);

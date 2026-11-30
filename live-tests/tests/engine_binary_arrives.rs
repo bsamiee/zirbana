@@ -280,14 +280,14 @@ fn packed(case: Platform) -> io::Result<Trial> {
         ("dotnet-test/global.json", material("nuget/global.json")?),
         ("dotnet-test/nuget.config", material("nuget/nuget.config")?),
     ];
-    written(&root.join("registry.mjs"), &material("npm/registry.mjs")?)?;
+    written(&root.join("registry.mts"), &material("npm/registry.mts")?)?;
     files.into_iter().try_for_each(|(file, text)| written(&root.join("projects").join(file), &text))?;
     let sizes = iter::chain(npm, [launcher]).map(|Packed { filename, size, integrity: _ }| (filename, size, None)).chain([wheel, nuget]).collect();
     Ok(Trial { folder, path, sizes })
 }
 
 fn serving(place: &Place<'_>) -> io::Result<Serving> {
-    let mut child = command(place, "", ("node", &["registry.mjs", "registry", "projects/npm", "projects/pnpm"])).stdout(Stdio::piped()).spawn()?;
+    let mut child = command(place, "", ("node", &["registry.mts", "registry", "projects/npm", "projects/pnpm"])).stdout(Stdio::piped()).spawn()?;
     let mut line = String::new();
     child.stdout.take().map_or(Ok(0), |stdout| BufReader::new(stdout).read_line(&mut line))?;
     let serving = Serving(child);
@@ -385,7 +385,7 @@ fn through_each_package_manager_with_no_install_script_under_each_registry_size_
     start.args(["run", "--detach", "--name", &tag, "--platform", docker, "--workdir", "/trial", &tag, "sleep", "infinity"]);
     prepared(start)?;
     let _container = Made { kind: "container", name: &tag };
-    ["registry.mjs", "registry", "packed", "wheels", "feed", "projects"].into_iter().try_for_each(|folder| {
+    ["registry.mts", "registry", "packed", "wheels", "feed", "projects"].into_iter().try_for_each(|folder| {
         let mut copy = Command::new("docker");
         copy.args(["cp", "--quiet"]).arg(trial.folder.path().join(folder)).arg(format!("{tag}:/trial/{folder}"));
         prepared(copy).map(drop)

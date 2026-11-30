@@ -31,6 +31,7 @@ Checks, rules, and crates particular to this repository.
 |  [21]   | `nextest`, stable rustc | `zirbana-worker-tests` on stable Rust, without and with `postgres`    | `.config/mise.toml`           |
 |  [22]   | `cargo insta test`      | Every case its runner's profile selects, and every snapshot           | `.config/nextest.toml`        |
 |  [23]   | Worker bindings         | Worker bindings loaded by Node, Python, and `dotnet test`             | `.config/mise.toml`           |
+|  [24]   | `actionlint`            | Workflow keys, expressions, runner labels, and run scripts            | `.github/actionlint.yaml`     |
 
 [FLAGS]:
 - `cargo fetch --locked` ahead of each Cargo step — a lockfile the manifests would change fails, and no later step resolves anew
@@ -52,6 +53,13 @@ Checks, rules, and crates particular to this repository.
 - `cargo-zigbuild check --target <arch>-unknown-linux-musl` — hands cc-rs zig as compiler and archiver, the target spelled as zig reads it
 - `oxlint --type-aware` — typed rules read the package's built declarations, so the check waits on `tsc --build`
 - `oxlint -A max-lines` — a generated module's length is the schema's
+- `oxlint -A typescript/prefer-readonly-parameter-types` — it refuses each parameter whose type its host declares, as Node's request and response of a server callback, which no readonly form states
+- `oxlint -A typescript/ban-types -A typescript/no-wrapper-object-types` — they refuse the `String` object a word is, which no primitive tells apart, and the `string & {}` that keeps a union's known names beside any text
+- `oxlint -A typescript/no-unsafe-type-assertion -A typescript/no-unnecessary-type-parameters` — they refuse the kernel stating the type its untyped walk returns, which each generated call names
+- `oxlint -A typescript/unbound-method` — it refuses `Error.prepareStackTrace` held to be put back
+- `oxlint -A eslint/no-shadow` — it refuses a builder's parameter named for the field it fills
+- `oxlint -A eslint/no-underscore-dangle` — it refuses the `_tag` of each union case
+- `actionlint` — `.github/actionlint.yaml` lists GitHub's Ubuntu 26.04 labels and ignores the `background`, `wait-all`, concurrency `queue`, and `cache-mode` keys, all of which its newest release predates
 - `oxlint --deny-warnings --report-unused-disable-directives` — a warning and an unneeded disable comment each fail
 - `cargo insta test --check --unreferenced reject` — holds `INSTA_UPDATE` at `no`, and fails a changed, pending, or orphaned snapshot
 - `--test-runner nextest --disable-nextest-doctest` — runs tests under nextest, doctests left out as nextest alone leaves them
@@ -332,6 +340,7 @@ One crate owns each concern, `None` where no crate enters:
 - `jsonc-parser` — `tsc --showConfig` cannot replace codegen's own `extends`, specifier, and `exports` resolution: it reports no configuration error and drops an empty `files`
 - `age` — taken from `str4d/rage` by the Git pin of `Cargo.toml` until a release past 0.12.1, which holds RUSTSEC-2026-0387 and second versions of shared crates
 - `gix` — its second `hashbrown` and `parking_lot` are `skip` rows of `deny.toml` until a release drops them
+- `petgraph` — 0.8.3 names `hashbrown` 0.15 with `default-hasher`, so that `hashbrown` and `foldhash` 0.1 are `skip` rows of `deny.toml` until a release takes the 0.17 its main holds
 - `shlex` — `bytes::try_join` round-trips every word but NUL through macOS `/bin/sh`, dash, and busybox ash, for the line `ZIRBANA_RERUN` hands `/bin/sh` under `sg docker`
 - `sqlx` — taken from `transact-rs/sqlx` by the Git pin of `Cargo.toml`, which holds one `hashbrown` and builds on every target, until a release past 0.9.1, so `zirbana-worker` publishes after that release
 - `sqlx` — the worker's `tls-rustls-aws-lc-rs` takes its roots from `webpki-roots` under CDLA-Permissive-2.0, a URL's `sslmode` deciding

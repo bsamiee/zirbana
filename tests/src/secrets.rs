@@ -40,7 +40,6 @@ enum Failure {
     }"#,
     &[
         "the backend wants credential `TAILSCALE_API_KEY`, or `TAILSCALE_OAUTH_CLIENT_ID` with `TAILSCALE_OAUTH_CLIENT_SECRET`",
-        "the backend wants credential `CLOUDFLARE_API_TOKEN`",
         "the backend wants secret `ZIRBANA_ROOT_KEY`",
         "`portfolio.stripeKey` wants secret `ZIRBANA_STRIPE_KEY`",
         "`machine:web-1` wants secret `ZIRBANA_MACHINE_WEB_1_KEY`",
@@ -68,7 +67,7 @@ enum Failure {
     }"#,
     &[
         "the backend wants credential `TAILSCALE_API_KEY`, or `TAILSCALE_OAUTH_CLIENT_ID` with `TAILSCALE_OAUTH_CLIENT_SECRET`",
-        "the backend wants credential `CLOUDFLARE_API_TOKEN`",
+        "`zone:example.com` wants credential `CLOUDFLARE_API_TOKEN`",
         "the backend wants secret `ZIRBANA_ROOT_KEY`",
         "`machine:web` wants credential `DIGITALOCEAN_TOKEN`, or `DIGITALOCEAN_ACCESS_TOKEN`",
         "`environment:production` wants credential `B2_APPLICATION_KEY_ID` with `B2_APPLICATION_KEY`",
@@ -87,7 +86,6 @@ enum Failure {
     }"#,
     &[
         "the backend wants credential `TAILSCALE_API_KEY`, or `TAILSCALE_OAUTH_CLIENT_ID` with `TAILSCALE_OAUTH_CLIENT_SECRET`",
-        "the backend wants credential `CLOUDFLARE_API_TOKEN`",
         "the backend wants secret `ZIRBANA_ROOT_KEY`",
     ]
 )]

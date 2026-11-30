@@ -60,7 +60,7 @@ export function written<Value>(value: Value): Value {
 }
 
 export function distinct<Word extends string>(word: Word): Distinct<Word> {
-    return Object(word);
+    return new Object(word) as Distinct<Word>;
 }
 
 export function named<Word extends string>(word: Word, name: string, builder: string, part: string): `${Word}:${string}` {
@@ -96,7 +96,7 @@ export function keyed<Value>(value: Value, keys: { readonly [key: string]: unkno
         const copied = { ...node, [step]: at(Reflect.get(node, step), rest) };
         return called in node ? Object.defineProperty(copied, called, { value: Reflect.get(node, called) }) : copied;
     };
-    return paths.reduce<unknown>(at, value) as Value;
+    return paths.reduce<unknown>((node, path) => at(node, path), value) as Value;
 }
 
 export function refer<Printed>(value: unknown, accepted: Accepted, builder: string, field: string): Printed {

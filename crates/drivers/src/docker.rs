@@ -227,7 +227,7 @@ pub(crate) async fn read(docker: &Docker, container: &str, path: &str) -> Result
 
 pub(crate) async fn written(docker: &Docker, container: &str, path: &str, (uid, gid): (u32, u32), bytes: &[u8]) -> Result<(), DriverError> {
     async fn executed(docker: &Docker, container: &str, command: &[&str]) -> Result<(), DriverError> {
-        let config = ExecConfig { attach_stderr: Some(true), cmd: Some(command.iter().map(|&word| word.to_owned()).collect()), ..ExecConfig::default() };
+        let config = ExecConfig { attach_stderr: Some(true), user: Some("0".to_owned()), cmd: Some(command.iter().map(|&word| word.to_owned()).collect()), ..ExecConfig::default() };
         let CreateExecResults { id } = docker.create_exec(container, config).await?;
         let StartExecResults::Attached { output, input: _ } = docker.start_exec(&id, None).await? else { return Err(DriverError::Unanswered { subject: id }) };
         let said = output.map_ok(|logged| logged.into_bytes().to_vec()).try_concat().await?;

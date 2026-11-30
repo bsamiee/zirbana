@@ -1,7 +1,6 @@
 use schemars::Schema;
 use schemars::transform::Transform;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::Form;
 
@@ -47,12 +46,15 @@ impl Transform for Role<'_> {
 #[must_use]
 #[expect(clippy::expect_used, reason = "Serde writes a tagged variant as its tag alone or as an object requiring its one tag key")]
 pub fn builder(positional: &'static [&'static str]) -> impl Transform {
+    #[derive(Deserialize)]
+    struct Variant {
+        #[serde(rename = "const")]
+        tag: Option<String>,
+        required: Option<(String,)>,
+    }
     move |schema: &mut Schema| {
-        let tag = match (schema.get("const"), schema.get("required").and_then(Value::as_array).map(Vec::as_slice)) {
-            (Some(Value::String(tag)), _) | (None, Some([Value::String(tag)])) => Some(tag.clone()),
-            (Some(_) | None, _) => None,
-        };
-        let tag = tag.expect("a variant's tag");
+        let Variant { tag, required } = serde_path_to_error::deserialize(schema.as_value()).expect("a variant's tag as text");
+        let tag = tag.or_else(|| required.map(|(key,)| key)).expect("a variant's tag");
         let (module, name) = match tag.split_once('.') {
             Some((vendor, name)) => (format!("zirbana/{vendor}"), name),
             None => ("zirbana".to_owned(), tag.as_str()),
