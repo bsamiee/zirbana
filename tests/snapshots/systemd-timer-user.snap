@@ -1,0 +1,18 @@
+---
+source: tests/systemd.rs
+expression: written
+---
+/home/d $v%1/.config/systemd/user/zirbana.tend.77dea9c45d77.service
+[Service]
+Type=oneshot
+ExecStart=:/bin/sh -c "test -e \"$5\" || { rm -f \"$2\" \"$3\" \"$4\"; systemctl \"$1\" stop \"$0\"; exec systemctl \"$1\" daemon-reload; }; shift 4; exec \"$@\"" zirbana.tend.77dea9c45d77.timer --user "/home/d $v%%1/.config/systemd/user/zirbana.tend.77dea9c45d77.timer" "/home/d $v%%1/.config/systemd/user/zirbana.tend.77dea9c45d77.service" "/home/d $v%%1/.config/systemd/user/timers.target.wants/zirbana.tend.77dea9c45d77.timer" "/home/d $v%%1/.zirbana/engine/<version>/zirbana" tend --home "/home/d $v%%1"
+Nice=1
+IOSchedulingClass=idle
+
+/home/d $v%1/.config/systemd/user/zirbana.tend.77dea9c45d77.timer
+[Timer]
+OnCalendar=*:0/15
+Persistent=true
+
+[Install]
+WantedBy=timers.target

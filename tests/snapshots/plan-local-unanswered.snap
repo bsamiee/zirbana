@@ -1,0 +1,8 @@
+---
+source: tests/plan.rs
+expression: plan.to_string()
+---
+engine 1.4.2 user: unchanged
+timer zirbana.tend: unchanged
+containers: planned once Docker answers
+daemon zirbana.tools.local.sync: load

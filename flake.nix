@@ -2,7 +2,7 @@
   description = "Declare whole backends: machines, networking, parts, apps, daemons, workers";
 
   inputs = {
-    forge = {
+    platform = {
       url = "github:bsamiee/Parametric_Forge";
       inputs.nix-darwin.follows = "";
       inputs.home-manager.follows = "";
@@ -12,14 +12,14 @@
       inputs.niks3.follows = "";
       inputs.llm-agents.follows = "";
     };
-    nixpkgs.follows = "forge/nixpkgs";
-    flake-parts.follows = "forge/flake-parts";
+    nixpkgs.follows = "platform/nixpkgs";
+    flake-parts.follows = "platform/flake-parts";
   };
 
   outputs =
     inputs@{
       flake-parts,
-      forge,
+      platform,
       nixpkgs,
       ...
     }:
@@ -29,7 +29,7 @@
         "aarch64-linux"
         "x86_64-linux"
       ];
-      imports = [ forge.flakeModules.default ];
+      imports = [ platform.flakeModules.envs ];
 
       # --- [ROUTES] -----------------------------------------------------------------------
 
@@ -45,109 +45,96 @@
           system,
           ...
         }:
+        let
+          dotnet = pkgs.dotnetCorePackages.sdk_11_0-bin;
+          nightly = ./rust-toolchain.toml;
+          gate = [
+            "rust"
+            "stable"
+            "python"
+            "javascript"
+            "dotnet"
+            "actions"
+            "nextest"
+            "gate"
+          ];
+        in
         {
           _module.args.pkgs = import nixpkgs {
             inherit system;
-            overlays = [ forge.overlays.default ];
-            config.allowUnfree = true;
-          };
-
-          # --- [TREEFMT] ------------------------------------------------------------------
-
-          treefmtConfig = {
-            checkSrc = lib.fileset.toSource {
-              root = ./.;
-              fileset = lib.fileset.fileFilter (f: f.hasExt "nix") ./.;
-            };
-            excludes = [
-              ".cargo/*"
-              ".github/workflows/actions.lock"
-              "**/.python-version"
-              "*.cjs"
-              "*.config"
-              "*.cs"
-              "*.csproj"
-              "*.css"
-              "*.Dockerfile"
-              "*.graphql"
-              "*.hbs"
-              "*.html"
-              "*.jq"
-              "*.js"
-              "*.json"
-              "*.json5"
-              "*.jsonc"
-              "*.jsx"
-              "*.lua"
-              "*.md"
-              "*.mdx"
-              "*.mjs"
-              "*.mts"
-              "*.mustache"
-              "*.pkl"
-              "*.props"
-              "*.py"
-              "*.pyi"
-              "*.rs"
-              "*.scss"
-              "*.snap"
-              "*.sql"
-              "*.toml"
-              "*.ts"
-              "*.tsx"
-              "*.txt"
-              "*.typed"
-              "*.vue"
-              "*.xml"
-              "*.yaml"
-              "*.yml"
-            ];
+            overlays = [ platform.overlays.default ];
           };
 
           # --- [DEVSHELLS] ----------------------------------------------------------------
 
           devEnvs = {
             slices = {
-              default = {
-                rust = {
-                  default = ./rust-toolchain.toml;
-                  stable = {
-                    channel = "stable";
-                    profile = "minimal";
-                    components = [ "clippy" ];
-                  };
+              rust = {
+                rust.default = nightly;
+                packages = with pkgs; [
+                  cmake
+                  local.cargo-zigbuild
+                  pkg-config
+                  zig
+                ];
+                variables.RUSTUP_TOOLCHAIN = null;
+              };
+
+              stable.rust = {
+                default = nightly;
+                stable = {
+                  channel = "stable";
+                  profile = "minimal";
+                  components = [ "clippy" ];
                 };
-                watchFiles = [ "rust-toolchain.toml" ];
+              };
+
+              python = {
+                python.primary = pkgs.python315;
+                packages = [ pkgs.local.uv ];
+              };
+
+              javascript = {
                 packages = [
                   pkgs.nodejs_27
                   pkgs.local.pnpm
-                  pkgs.local.cargo-nextest
-                  pkgs.local.cargo-zigbuild
-                  (pkgs.local.cargo-dylint.overrideAttrs { doInstallCheck = false; })
-                  pkgs.local.hk
-                  pkgs.python315
-                  pkgs.uv
-                  pkgs.zig
-                  pkgs.tombi
-                  pkgs.jactionlint
-                  pkgs.zizmor
-                  pkgs.gh-actions-lock
-                  pkgs.shellcheck
-                  pkgs.jq
-                  pkgs.cmake
-                  pkgs.regclient.regctl
-                  pkgs.dotnetCorePackages.sdk_11_0-bin
-                  pkgs.cargo-deny
-                  pkgs.cargo-insta
-                  pkgs.cargo-mutants
-                  pkgs.cargo-shear
                 ];
+                variables.pnpm_config_manage_package_manager_versions = "false";
+              };
+
+              dotnet = {
+                packages = [ dotnet ];
                 variables = {
-                  pnpm_config_manage_package_manager_versions = "false";
-                  DOTNET_ROOT = "${pkgs.dotnetCorePackages.sdk_11_0-bin}/share/dotnet";
+                  DOTNET_ROOT = "${dotnet}/share/dotnet";
                   DOTNET_CLI_TELEMETRY_OPTOUT = "1";
                   DOTNET_NOLOGO = "1";
                 };
+              };
+
+              actions.packages = with pkgs; [
+                gh-actions-lock
+                jactionlint
+                shellcheck
+              ];
+
+              registry.packages = [ pkgs.regclient.regctl ];
+              json.packages = [ pkgs.jq ];
+              nextest.packages = [ pkgs.local.cargo-nextest ];
+
+              gate.packages = with pkgs; [
+                cargo-deny
+                cargo-insta
+                cargo-shear
+                local.cargo-dylint
+                tombi
+                zizmor
+              ];
+
+              workspace = {
+                packages = with pkgs; [
+                  cargo-mutants
+                  local.hk
+                ];
                 setup = [
                   {
                     name = "hk";
@@ -155,32 +142,66 @@
                   }
                 ];
               };
-              ci-regctl.packages = [ pkgs.regclient.regctl ];
             };
+
             shells = {
-              default = [ "default" ];
-              ci-regctl = [ "ci-regctl" ];
+              default = gate ++ [
+                "json"
+                "registry"
+                "workspace"
+              ];
+              ci-gate = gate ++ [ "json" ];
+              ci-engine = [
+                "json"
+                "rust"
+                "python"
+              ];
+              ci-npm = [
+                "javascript"
+                "json"
+              ];
+              ci-nuget = [ "dotnet" ];
+              ci-pypi = [ "python" ];
+              ci-pins = [
+                "actions"
+                "json"
+              ];
+              ci-member = [
+                "rust"
+                "nextest"
+              ];
+              ci-member-pins = [
+                "json"
+                "rust"
+              ];
+              ci-regctl = [
+                "json"
+                "registry"
+              ];
             };
           };
 
-          # --- [PACKAGES] -----------------------------------------------------------------
+          # --- [OUTPUTS] ------------------------------------------------------------------
 
-          packages = lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-            postgres-image = pkgs.callPackage ./nix/postgres-image.nix { };
+          formatter = pkgs.nixfmt-tree;
+          checks = {
+            treefmt = pkgs.nixfmt-tree.check (
+              lib.fileset.toSource {
+                root = ./.;
+                fileset = ./flake.nix;
+              }
+            );
+            flake-lock =
+              let
+                findings = platform.lib.checkFlakeLock {
+                  lockFile = ./flake.lock;
+                  allowedExtraNixpkgs = [ "platform" ];
+                };
+                bad = lib.filterAttrs (_: findingsForRule: findingsForRule != [ ]) findings;
+              in
+              assert lib.assertMsg (bad == { }) "flake.lock hygiene failed: ${builtins.toJSON bad}";
+              pkgs.writeText "flake-lock-ok" "ok\n";
           };
-
-          # --- [CHECKS] -------------------------------------------------------------------
-
-          checks.flake-lock =
-            let
-              result = forge.lib.checkFlakeLock {
-                lockFile = ./flake.lock;
-                allowedExtraNixpkgs = [ "forge" ];
-              };
-              bad = lib.filterAttrs (_: v: v != [ ]) result;
-            in
-            assert lib.assertMsg (bad == { }) "flake.lock hygiene failed: ${builtins.toJSON bad}";
-            pkgs.writeText "flake-lock-ok" "ok\n";
         };
     };
 }

@@ -1,5 +1,5 @@
 [alias]
-xtask = "run --package xtask --"
+xtask = "run --locked --package xtask --"
 
 [build]
 rustflags   = ["-Zthreads=0"] # Parallel frontend on every core. This spelling may repeat, and it does: a worktree under this folder reads this file twice, where `--jobs-frontend` given twice stops rustc

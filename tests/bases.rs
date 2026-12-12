@@ -1,0 +1,873 @@
+use core::cell::RefCell;
+use core::error::Error;
+use core::pin::pin;
+use core::task::{Context, Poll, Waker};
+use core::{assert_matches, iter};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use cargo_metadata::MetadataCommand;
+use nodejs_semver::{Range, Version};
+use nonempty_collections::nev;
+use rstest::rstest;
+use tempfile::TempDir;
+use zirbana_document::{Base, Crate, Dotnet, Folder, Key, Package, Refusal};
+use zirbana_image::{Build, Closure, Dockerfile, Evaluation, ImageError, Images, Input, PackageManagerField, RollForward, Tool, hash_build, read_closure};
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+type Snapshot = BTreeMap<String, Vec<u8>>;
+
+type Offered = BTreeSet<(&'static str, String, BTreeSet<String>)>;
+
+// --- [CONSTANTS] -----------------------------------------------------------------------
+
+const DEBIAN: &str = "public.ecr.aws/docker/library/debian:13.8-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0";
+
+// --- [ERRORS] --------------------------------------------------------------------------
+
+#[derive(Debug, thiserror::Error)]
+enum Read {
+    #[error(transparent)]
+    Image(#[from] ImageError),
+    #[error(transparent)]
+    Refused(#[from] Refusal),
+    #[error("the reading ran `{command}`, which no answer of this case serves")]
+    Ran { command: String },
+    #[error("the reading waited, where each command here is answered at once")]
+    Waited,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn snapshot<'text>(files: impl IntoIterator<Item = (&'text str, &'text str)>) -> Snapshot { files.into_iter().map(|(path, text)| (path.to_owned(), text.as_bytes().to_vec())).collect() }
+
+fn set(paths: &[&str]) -> BTreeSet<String> { paths.iter().map(|path| (*path).to_owned()).collect() }
+
+fn read(base: &Base, snapshot: &Snapshot, answer: fn(&str) -> Option<&'static str>) -> Result<(Closure, Offered), Read> {
+    let offered = RefCell::new(Offered::new());
+    let run = async |Evaluation { image, files, workdir, command }: Evaluation<'_>| {
+        offered.borrow_mut().insert((image, workdir, files.keys().map(|path| (*path).to_owned()).collect()));
+        let words = command.join(" ");
+        answer(&words).map(|printed| printed.as_bytes().to_vec()).ok_or(Read::Ran { command: words })
+    };
+    let read = match pin!(read_closure(base, snapshot, run)).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(read) => read?,
+        Poll::Pending => return Err(Read::Waited),
+    };
+    Ok((read, offered.into_inner()))
+}
+
+fn ran(_: &str) -> Option<&'static str> { None }
+
+fn uv(command: &str) -> Option<&'static str> {
+    const MEMBERS: &str = "/repo/services\n/repo/services/apps/ingest\n/repo/services/apps/web\n/repo/services/packages/lib\n/repo/services/packages/other\n";
+    match command.split_whitespace().collect::<Vec<_>>() {
+        ["uv", "workspace", "list", "--paths"] => Some(MEMBERS),
+        ["uv", "export", "--package", "ingest", ..] => Some(include_str!("fixtures/bases/uv-ingest.pylock.toml")),
+        ["uv", "export", "--package", "web", ..] => Some("lock-version = \"1.0\"\n\n[[packages]]\nname = \"lib\"\ndirectory = { path = \"packages/lib\", editable = true }\n"),
+        _ => None,
+    }
+}
+
+fn sdk(command: &str) -> Option<&'static str> {
+    match command {
+        restore if restore.contains("-target:GenerateRestoreGraphFile") => Some(include_str!("fixtures/bases/dotnet-graph.json")),
+        preprocess if preprocess.contains("-preprocess") => Some(include_str!("fixtures/bases/dotnet-preprocessed.xml")),
+        _ => None,
+    }
+}
+
+fn folder(path: &str) -> Result<Folder, Refusal> { Folder::try_from(PathBuf::from(path)) }
+
+fn package(path: &str) -> Result<Package, Refusal> { Ok(Package { folder: folder(path)?, build: None, cache: Vec::new(), env: BTreeMap::new() }) }
+
+fn node(path: &str) -> Result<Base, Refusal> { package(path).map(Base::Node) }
+
+fn crate_(path: &str, bin: Option<&str>) -> Result<Base, Refusal> { Ok(Base::Rust(Crate { folder: folder(path)?, bin: bin.map(str::to_owned), build: None, cache: Vec::new(), env: BTreeMap::new() })) }
+
+fn project(path: &str) -> Result<Base, Refusal> { Ok(Base::Dotnet(Dotnet { project: folder(path)?, build: None, cache: Vec::new(), env: BTreeMap::new() })) }
+
+fn workspace() -> Snapshot {
+    const PNPM: &str = "---
+lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    configDependencies: {}
+    packageManagerDependencies:
+      pnpm:
+        specifier: 12.23.0
+        version: 12.23.0
+
+---
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .: {}
+
+  apps/portfolio:
+    dependencies:
+      '@studio/ui':
+        specifier: workspace:*
+        version: link:../../packages/ui
+
+  packages/tokens: {}
+
+  packages/ui:
+    devDependencies:
+      '@studio/tokens':
+        specifier: workspace:^
+        version: link:../tokens
+
+  packages/unrelated:
+    dependencies:
+      '@studio/ui':
+        specifier: workspace:*
+        version: link:../ui
+";
+    snapshot([
+        ("package.json", r#"{ "name": "studio", "private": true, "packageManager": "pnpm@12.23.0" }"#),
+        ("pnpm-workspace.yaml", "packages:\n  - apps/*\n  - packages/*\n"),
+        ("pnpm-lock.yaml", PNPM),
+        ("apps/portfolio/package.json", r#"{ "name": "portfolio", "version": "1.0.0", "dependencies": { "@studio/ui": "workspace:*" } }"#),
+        ("packages/ui/package.json", r#"{ "name": "@studio/ui", "version": "1.0.0", "devDependencies": { "@studio/tokens": "workspace:^" } }"#),
+        ("packages/tokens/package.json", r#"{ "name": "@studio/tokens", "version": "1.0.0" }"#),
+        ("packages/unrelated/package.json", r#"{ "name": "@studio/unrelated", "version": "1.0.0", "dependencies": { "@studio/ui": "workspace:*" } }"#),
+    ])
+}
+
+fn stated(mut snapshot: Snapshot, files: &[(&str, &str)]) -> Snapshot {
+    snapshot.extend(files.iter().map(|(path, text)| ((*path).to_owned(), text.as_bytes().to_vec())));
+    snapshot
+}
+
+fn without(snapshot: Snapshot, path: &str) -> Snapshot { snapshot.into_iter().filter(|(held, _)| held != path).collect() }
+
+fn services() -> Snapshot {
+    snapshot([
+        ("services/pyproject.toml", "[project]\nname = \"studio\"\nversion = \"0.1.0\"\n\n[tool.uv.workspace]\nmembers = [\"apps/*\", \"packages/*\"]\n\n[tool.uv]\npackage = false\n"),
+        ("services/.python-version", "3.14\n"),
+        ("services/uv.lock", "version = 1\n"),
+        ("services/apps/ingest/pyproject.toml", "[project]\nname = \"ingest\"\n"),
+        ("services/apps/ingest/src/ingest/__init__.py", "def main(): pass\n"),
+        ("services/apps/web/pyproject.toml", "[project]\nname = \"web\"\n"),
+        ("services/packages/lib/pyproject.toml", "[project]\nname = \"lib\"\n"),
+        ("services/packages/other/pyproject.toml", "[project]\nname = \"other\"\n"),
+        ("services/README.md", "Not a manifest\n"),
+        ("pyproject.toml", "[project]\nname = \"outside\"\n"),
+    ])
+}
+
+fn solution(global: Option<&str>) -> Snapshot {
+    let files = [
+        ("Directory.Build.props", "<Project />\n"),
+        ("apps/api/Api.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />\n"),
+        ("apps/api/Program.cs", "return;\n"),
+        ("libs/Shared/Shared.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><Import Project=\"../../build/common.targets\" /></Project>\n"),
+        ("libs/Other/Other.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />\n"),
+        ("build/common.targets", "<Project />\n"),
+        ("notes.txt", "Not read\n"),
+    ];
+    snapshot(iter::chain(files, global.map(|text| ("global.json", text))))
+}
+
+fn crates() -> Snapshot {
+    const TILER: &str = "# This file is automatically @generated by Cargo.\n# It is not intended for manual editing.\nversion = 4\n\n[[package]]\nname = \"tiler\"\nversion = \"0.1.0\"\n";
+    snapshot([
+        ("Cargo.toml", "[workspace]\nmembers = [\"apps/*\"]\nresolver = \"3\"\n"),
+        ("Cargo.lock", TILER),
+        ("apps/tiler/Cargo.toml", "[package]\nname = \"tiler\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        ("crates/legacy/Cargo.toml", "[package]\nname = \"legacy\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n"),
+    ])
+}
+
+fn closure_of(root: &str, [files, manifests, sources, stubs]: [&[&str]; 4], images: Images) -> Closure {
+    Closure { root: root.to_owned(), files: set(files), manifests: set(manifests), sources: set(sources), stubs: set(stubs), installed: true, images }
+}
+
+fn node26() -> Images {
+    const NODE: &str = "public.ecr.aws/docker/library/node:26.13.1-slim@sha256:abe7e5a82b61a8ef67b315b85497c9e65173387ccf2f4a029248184b8e020be5";
+    Images { build: NODE, run: NODE, manager: Some(Version::from((12, 23, 0))) }
+}
+
+fn uv_pin() -> Images { Images { build: "ghcr.io/astral-sh/uv:0.13.10-trixie-slim@sha256:8b48445a9a356d395bc87d0cc15d6a65e91e67424562f6de9fdcd6205ac3f040", run: DEBIAN, manager: None } }
+
+fn rust_pin() -> Images {
+    Images { build: "public.ecr.aws/docker/library/rust:1.100.0-slim-trixie@sha256:24516ae4487ab804e3db145c93f7240e58e225587ab9b7c62ea31a218727bf67", run: DEBIAN, manager: None }
+}
+
+fn portfolio() -> Closure {
+    let manifests = ["apps/portfolio/package.json", "packages/ui/package.json", "packages/unrelated/package.json"];
+    closure_of("", [&["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"], &manifests, &["apps/portfolio", "packages/ui"], &[]], node26())
+}
+
+fn evaluation(image: &'static str, (path, text): (&'static str, &'static str), workdir: &str, command: &[&str]) -> Evaluation<'static> {
+    Evaluation { image, files: BTreeMap::from([(path, text.as_bytes())]), workdir: workdir.to_owned(), command: command.iter().map(|word| (*word).to_owned()).collect() }
+}
+
+fn injected() -> Snapshot {
+    const LOCK: &str = "lockfileVersion: '9.0'
+
+importers:
+
+  .: {}
+
+  apps/web:
+    dependencies:
+      '@s/ui':
+        specifier: workspace:*
+        version: file:packages/ui
+      bar:
+        specifier: file:../../vendor/bar-1.0.0.tgz
+        version: file:vendor/bar-1.0.0.tgz
+      foo:
+        specifier: file:../../vendor/foo
+        version: file:vendor/foo
+      left-pad:
+        specifier: 1.3.0
+        version: 1.3.0
+      renamed:
+        specifier: workspace:@s/tokens@*
+        version: link:../../packages/tokens
+
+  packages/tokens: {}
+
+  packages/ui:
+    dependencies:
+      '@s/tokens':
+        specifier: workspace:*
+        version: link:../tokens
+
+  packages/unused: {}
+
+packages:
+
+  '@s/ui@file:packages/ui':
+    resolution: {directory: packages/ui, type: directory}
+
+  bar@file:vendor/bar-1.0.0.tgz:
+    resolution: {integrity: sha512-AAAA, tarball: file:vendor/bar-1.0.0.tgz}
+    version: 1.0.0
+
+  foo@file:vendor/foo:
+    resolution: {directory: vendor/foo, type: directory}
+
+  left-pad@1.3.0:
+    resolution: {integrity: sha512-AAAA}
+
+snapshots:
+
+  '@s/ui@file:packages/ui':
+    dependencies:
+      '@s/tokens': link:packages/tokens
+
+  bar@file:vendor/bar-1.0.0.tgz: {}
+
+  foo@file:vendor/foo:
+    dependencies:
+      '@s/tokens': link:packages/tokens
+
+  left-pad@1.3.0: {}
+";
+    snapshot([
+        ("package.json", r#"{ "name": "studio", "private": true, "packageManager": "pnpm@12.24.0" }"#),
+        ("pnpm-workspace.yaml", "packages:\n  - apps/*\n  - packages/*\n"),
+        ("pnpm-lock.yaml", LOCK),
+        ("apps/web/package.json", r#"{ "name": "web", "version": "1.0.0" }"#),
+        ("packages/ui/package.json", r#"{ "name": "@s/ui", "version": "1.0.0" }"#),
+        ("packages/tokens/package.json", r#"{ "name": "@s/tokens", "version": "1.0.0" }"#),
+        ("packages/unused/package.json", r#"{ "name": "@s/unused", "version": "1.0.0" }"#),
+        ("vendor/foo/package.json", r#"{ "name": "foo", "version": "1.0.0" }"#),
+        ("vendor/bar-1.0.0.tgz", "tarball"),
+    ])
+}
+
+fn tagged(reference: &str) -> Option<&str> { reference.split([':', '-', '@']).nth(1) }
+
+fn named(text: &str) -> BTreeSet<&str> {
+    let images = text.lines().filter_map(|line| line.strip_prefix("FROM ")).filter_map(|from| from.split_whitespace().find(|word| !word.starts_with("--")));
+    images.filter(|image| *image != "scratch").collect()
+}
+
+// --- [TESTS] ---------------------------------------------------------------------------
+
+#[rstest]
+#[case::node(
+    node("./apps/portfolio"),
+    portfolio(),
+    ("apps/portfolio/zirbana/resources.ts", "export const resources = (): string => \"portfolio\";\n"),
+    None,
+    "bases-node"
+)]
+#[case::node_at_its_workspace_root(
+    node("./"),
+    closure_of("", [&["package.json", "pnpm-lock.yaml"], &[], &[""], &[]], node26()),
+    ("zirbana/resources.ts", "export const resources = (): string => \"solo\";\n"),
+    None,
+    "bases-node-root"
+)]
+#[case::node_with_a_stated_build(
+    Key::try_new("assets").and_then(|assets| Ok(Base::Node(Package {
+        folder: folder("./apps/portfolio")?,
+        build: Some(nev!["pnpm".to_owned(), "run".to_owned(), "bundle".to_owned()]),
+        cache: vec![folder(".cache")?, folder("./apps/portfolio/.next/cache")?],
+        env: BTreeMap::from([("ASSET_HOST".parse()?, assets), ("API_URL".parse()?, Key::try_new("apiUrl")?)]),
+    }))),
+    portfolio(),
+    ("apps/portfolio/zirbana/resources.ts", "// A line the delimiter would end:\nZIRBANA\n"),
+    None,
+    "bases-node-stated"
+)]
+#[case::node_output_served_as_files(
+    node("./apps/docs"),
+    closure_of("", [&["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"], &["apps/docs/package.json"], &["apps/docs"], &[]], node26()),
+    ("apps/docs/zirbana/resources.ts", "export const resources = (): string => \"docs\";\n"),
+    Some("dist"),
+    "bases-files-node"
+)]
+#[case::python_below_the_repository_root(
+    package("./services/apps/ingest").map(Base::Python),
+    closure_of(
+        "services",
+        [
+            &["services/.python-version", "services/pyproject.toml", "services/uv.lock"],
+            &["services/apps/ingest/pyproject.toml", "services/packages/lib/pyproject.toml", "services/packages/other/pyproject.toml"],
+            &["services/apps/ingest", "services/packages/lib"],
+            &[],
+        ],
+        uv_pin()
+    ),
+    ("services/apps/ingest/src/ingest/zirbana/__init__.py", "proof = 1\n"),
+    None,
+    "bases-python"
+)]
+#[case::python_in_folders_holding_a_space(
+    package("./my services/apps/my ingest").map(Base::Python),
+    closure_of(
+        "my services",
+        [
+            &["my services/.python-version", "my services/pyproject.toml", "my services/uv.lock"],
+            &["my services/apps/my ingest/pyproject.toml"],
+            &["my services/apps/my ingest"],
+            &[],
+        ],
+        uv_pin()
+    ),
+    ("my services/apps/my ingest/src/ingest/zirbana/__init__.py", "proof = 1\n"),
+    None,
+    "bases-python-spaced"
+)]
+#[case::python_virtual_project(
+    package("./services/apps/web").map(Base::Python),
+    Closure {
+        installed: false,
+        ..closure_of(
+            "services",
+            [
+                &["services/.python-version", "services/pyproject.toml", "services/uv.lock"],
+                &["services/apps/ingest/pyproject.toml", "services/apps/web/pyproject.toml"],
+                &["services/apps/web", "services/packages/lib"],
+                &[],
+            ],
+            uv_pin()
+        )
+    },
+    ("services/apps/web/zirbana/__init__.py", "proof = 1\n"),
+    None,
+    "bases-python-virtual"
+)]
+#[case::dotnet(
+    project("./apps/api/Api.csproj"),
+    closure_of("", [&["Directory.Build.props"], &["apps/api/Api.csproj", "libs/Shared/Shared.csproj"], &["apps/api", "libs/Shared"], &[]], Images {
+        build: "mcr.microsoft.com/dotnet/sdk:11.0.100@sha256:2794448a07118a6eaf00f29ab5d2bf44928517ce5ff86505a63a69230374f599",
+        run: "mcr.microsoft.com/dotnet/runtime-deps:11.0.0@sha256:b392cb6e185b0c02cd8066b8b3b2e78d58f7cc15ba5d52ea3e2bfe8f3c0060f9",
+        manager: None,
+    }),
+    ("apps/api/zirbana/Zirbana.g.cs", "namespace Zirbana; public static class Proof { public const int Value = 1; }\n"),
+    None,
+    "bases-dotnet"
+)]
+#[case::rust_with_a_member_outside_its_closure(
+    crate_("./apps/tiler", Some("tiler")),
+    closure_of(
+        "",
+        [&["Cargo.lock", "Cargo.toml"], &["apps/tiler/Cargo.toml", "crates/geo/Cargo.toml", "crates/other/Cargo.toml"], &["apps/tiler", "crates/geo"], &["crates/other/src/lib.rs"]],
+        rust_pin()
+    ),
+    ("apps/tiler/src/backend/mod.rs", "pub const PROOF: u8 = 7;\n"),
+    None,
+    "bases-rust"
+)]
+#[case::rust_root_package_with_no_bin(
+    crate_("./", None),
+    closure_of("", [&["Cargo.lock", "Cargo.toml"], &[], &[""], &[]], rust_pin()),
+    ("src/backend/mod.rs", "pub const PROOF: u8 = 7;\n"),
+    None,
+    "bases-rust-root"
+)]
+#[case::rust_with_a_stated_build(
+    folder("./apps/viewer").and_then(|viewer| Ok(Base::Rust(Crate {
+        folder: viewer,
+        bin: None,
+        build: Some(nev!["trunk".to_owned(), "build".to_owned(), "--release".to_owned()]),
+        cache: vec![folder("apps/viewer/dist")?],
+        env: BTreeMap::new(),
+    }))),
+    closure_of("", [&["Cargo.lock", "Cargo.toml"], &["apps/viewer/Cargo.toml"], &["apps/viewer"], &[]], rust_pin()),
+    ("apps/viewer/src/backend/mod.rs", "pub const PROOF: u8 = 7;\n"),
+    None,
+    "bases-rust-stated"
+)]
+fn each_base_generates_its_dockerfile_and_pulls_each_image_it_names(
+    #[case] base: Result<Base, Refusal>,
+    #[case] read: Closure,
+    #[case] file: (&str, &str),
+    #[case] served: Option<&str>,
+    #[case] snapshot: &str,
+) -> Result<(), Box<dyn Error>> {
+    let generated = Dockerfile::from(&Build::Base { base: &base?, closure: &read, file, served: served.map(Path::new) });
+    insta::with_settings!({ prepend_module_to_snapshot => false }, { insta::assert_snapshot!(snapshot, &generated.text) });
+    assert_eq!(generated.bases, named(&generated.text), "each image a FROM line names is pulled before the solve");
+    Ok(())
+}
+
+#[test]
+fn a_folder_of_files_is_copied_onto_the_file_server() {
+    let generated = Dockerfile::from(&Build::Files { folder: Path::new("./apps/docs/public") });
+    insta::with_settings!({ prepend_module_to_snapshot => false }, { insta::assert_snapshot!("bases-files", &generated.text) });
+    assert_eq!(generated.bases, named(&generated.text), "each image a FROM line names is pulled before the solve");
+}
+
+#[test]
+fn rebuild_hash_is_the_sha256_of_its_inputs_canonical_json() {
+    const CANONICAL: &str = concat!(
+        r#"{"dockerfile":"FROM scratch\n","env":{"API_URL":"https://api.example"},"#,
+        r#""trees":{"apps/portfolio":"4b825dc642cb6eb9a060e54bf8d69288fbee4904","pnpm-lock.yaml":"e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"}}"#,
+    );
+    let env = BTreeMap::from([("API_URL".to_owned(), "https://api.example".to_owned())]);
+    let trees =
+        BTreeMap::from([("pnpm-lock.yaml".to_owned(), "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391".to_owned()), ("apps/portfolio".to_owned(), "4b825dc642cb6eb9a060e54bf8d69288fbee4904".to_owned())]);
+    assert_eq!(hash_build("FROM scratch\n", &env, &trees), "0473a9ab3b3660cb1fae7e71acfca630f01cbd760801b997962896802d6f277f", "SHA-256 of {CANONICAL}");
+}
+
+#[rstest]
+#[case::pnpm_links_through_dev_dependencies_and_leaves_dependents_out(
+    node("./apps/portfolio"),
+    stated(workspace(), &[("patches/left-pad@1.3.0.patch", "--- a\n"), (".npmrc", "auto-install-peers=true\n")]),
+    ran,
+    "",
+    [
+        set(&[".npmrc", "package.json", "patches", "pnpm-lock.yaml", "pnpm-workspace.yaml"]),
+        set(&["apps/portfolio/package.json", "packages/tokens/package.json", "packages/ui/package.json", "packages/unrelated/package.json"]),
+        set(&["apps/portfolio", "packages/tokens", "packages/ui"]),
+        set(&[]),
+    ],
+    None
+)]
+#[case::pnpm_workspace_below_the_repository_root(
+    node("web/packages/ui"),
+    workspace().into_iter().map(|(path, bytes)| (format!("web/{path}"), bytes)).collect(),
+    ran,
+    "web",
+    [
+        set(&["web/package.json", "web/pnpm-lock.yaml", "web/pnpm-workspace.yaml"]),
+        set(&["web/apps/portfolio/package.json", "web/packages/tokens/package.json", "web/packages/ui/package.json", "web/packages/unrelated/package.json"]),
+        set(&["web/packages/tokens", "web/packages/ui"]),
+        set(&[]),
+    ],
+    None
+)]
+#[case::pnpm_package_at_its_workspace_root(
+    node("./"),
+    workspace(),
+    ran,
+    "",
+    [
+        set(&["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"]),
+        set(&["apps/portfolio/package.json", "packages/tokens/package.json", "packages/ui/package.json", "packages/unrelated/package.json"]),
+        set(&[""]),
+        set(&[]),
+    ],
+    None
+)]
+#[case::pnpm_lone_package(
+    node("."),
+    snapshot([
+        ("package.json", r#"{ "name": "solo", "version": "1.0.0", "packageManager": "pnpm@12.24.0" }"#),
+        ("pnpm-lock.yaml", "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\n\nimporters:\n\n  .: {}\n"),
+    ]),
+    ran,
+    "",
+    [set(&["package.json", "pnpm-lock.yaml"]), set(&[]), set(&[""]), set(&[])],
+    None
+)]
+#[case::pnpm_file_folders_tarballs_and_injected_packages_before_the_install(
+    node("./apps/web"),
+    injected(),
+    ran,
+    "",
+    [
+        set(&["package.json", "packages/ui/package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "vendor/bar-1.0.0.tgz", "vendor/foo/package.json"]),
+        set(&["apps/web/package.json", "packages/tokens/package.json", "packages/ui", "packages/unused/package.json", "vendor/foo"]),
+        set(&["apps/web", "packages/tokens"]),
+        set(&[]),
+    ],
+    None
+)]
+#[case::pnpm_uses_v13_project_graph_with_a_v9_boot_document(
+    node("./apps/portfolio"),
+    stated(workspace(), &[("pnpm-lock.yaml", r#"---
+lockfileVersion: '9.0'
+importers:
+  .:
+    packageManagerDependencies:
+      pnpm: {specifier: 13.0.0-alpha.0, version: 13.0.0-alpha.0}
+---
+{
+	"lockfileVersion": "13.0",
+	"settings": {"catalogs": {"default": {"layout": "npm:layout-tools@1.0.0"}}},
+	"projects": {
+		".": {},
+		"apps/portfolio": {"dependencies": {"ui": "workspace:@studio/ui@*", "@studio/tokens": {"specifier": "workspace:*", "injected": true}, "layout": "catalog:"}},
+		"packages/ui": {"name": "@studio/ui", "optionalDependencies": {"schema": {"specifier": "file:../../schema.tgz", "version": "file:schema.tgz"}}},
+		"packages/tokens": {},
+		"packages/unrelated": {},
+	},
+	"packages": {
+		"layout-tools@1.0.0": {"integrity": "sha512-AAAA"},
+		"schema@file:schema.tgz": {"resolution": {"tarball": "file:schema.tgz"}, "integrity": "sha512-AAAA"},
+		"@studio/tokens@file:packages/tokens": {},
+	},
+}
+"#)]),
+    ran,
+    "",
+    [
+        set(&["package.json", "packages/tokens/package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "schema.tgz"]),
+        set(&["apps/portfolio/package.json", "packages/tokens", "packages/ui/package.json", "packages/unrelated/package.json"]),
+        set(&["apps/portfolio", "packages/ui"]),
+        set(&[]),
+    ],
+    None
+)]
+#[case::pnpm_reads_the_checked_in_workspace_lockfile(
+    node("."),
+    snapshot([
+        ("package.json", include_str!("../package.json")),
+        ("pnpm-lock.yaml", include_str!("../pnpm-lock.yaml")),
+        ("pnpm-workspace.yaml", include_str!("../pnpm-workspace.yaml")),
+        ("packages/javascript/zirbana/package.json", include_str!("../packages/javascript/zirbana/package.json")),
+    ]),
+    ran,
+    "",
+    [
+        set(&["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"]),
+        set(&["packages/javascript/zirbana/package.json"]),
+        set(&["", "packages/javascript/zirbana"]),
+        set(&[]),
+    ],
+    None
+)]
+#[case::uv_workspace_below_the_repository_root_with_a_virtual_member(
+    package("./services/apps/ingest").map(Base::Python),
+    stated(services(), &[("services/apps/ingest/.python-version", "3.15\n")]),
+    uv,
+    "services",
+    [
+        set(&["services/.python-version", "services/apps/ingest/.python-version", "services/pyproject.toml", "services/uv.lock"]),
+        set(&["services/apps/ingest/pyproject.toml", "services/apps/web/pyproject.toml", "services/packages/lib/pyproject.toml", "services/packages/other/pyproject.toml"]),
+        set(&["services/apps/ingest", "services/packages/lib"]),
+        set(&[]),
+    ],
+    Some(("/repo/services", &[
+        "services/.python-version",
+        "services/apps/ingest/.python-version",
+        "services/apps/ingest/pyproject.toml",
+        "services/apps/web/pyproject.toml",
+        "services/packages/lib/pyproject.toml",
+        "services/packages/other/pyproject.toml",
+        "services/pyproject.toml",
+        "services/uv.lock",
+    ][..]))
+)]
+#[case::dotnet_restore_graph_and_its_imports(
+    project("./apps/api/Api.csproj"),
+    solution(Some("{\n  // The SDK band this repository builds with.\n  \"sdk\": { \"version\": \"10.0.400\", \"rollForward\": \"latestFeature\" }\n}\n")),
+    sdk,
+    "",
+    [set(&["Directory.Build.props", "build/common.targets", "global.json"]), set(&["apps/api/Api.csproj", "libs/Shared/Shared.csproj"]), set(&["apps/api", "libs/Shared"]), set(&[])],
+    Some(("/repo", &["Directory.Build.props", "apps/api/Api.csproj", "build/common.targets", "global.json", "libs/Other/Other.csproj", "libs/Shared/Shared.csproj"][..]))
+)]
+fn closure_of_an_app_is_its_root_files_every_manifest_and_the_source_it_reaches(
+    #[case] base: Result<Base, Refusal>,
+    #[case] snapshot: Snapshot,
+    #[case] answer: fn(&str) -> Option<&'static str>,
+    #[case] root: &str,
+    #[case] paths: [BTreeSet<String>; 4],
+    #[case] container: Option<(&str, &[&str])>,
+) -> Result<(), Read> {
+    let (read, offered) = read(&base?, &snapshot, answer)?;
+    let expected = (root.to_owned(), paths);
+    assert_eq!((read.root.clone(), [read.files, read.manifests, read.sources, read.stubs]), expected, "root, root files, manifests, sources, and stubs");
+    let wanted = container.into_iter().map(|(workdir, held)| (read.images.build, workdir.to_owned(), set(held))).collect::<Offered>();
+    assert_eq!(offered, wanted, "a tool reads in a container of the base's build image at the workspace root, holding root files and manifests alone");
+    Ok(())
+}
+
+#[test]
+fn cargo_closure_is_what_cargo_resolves_and_its_paths_with_their_stubs_load_alone() -> Result<(), Box<dyn Error>> {
+    let manifest = |name: &str, rest: &str| format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{rest}");
+    let tools = concat!(
+        "\n[lib]\npath = \"lib/tools.rs\"\n\n[[bin]]\nname = \"tools\"\n\n[[bin]]\nname = \"probe\"\npath = \"probe.rs\"\n",
+        "\n[[example]]\nname = \"demo\"\n\n[[test]]\nname = \"it\"\n\n[[bench]]\nname = \"speed\"\n",
+    );
+    let fixture = [
+        ("Cargo.toml", manifest("site", "\n[workspace]\nmembers = [\"apps/*\", \"crates/*\"]\nexclude = [\"crates/legacy\"]\n\n[workspace.dependencies]\ngeo = { path = \"crates/geo\" }\n")),
+        (".cargo/config.toml", "[net]\noffline = true\n".to_owned()),
+        ("src/lib.rs", String::new()),
+        ("apps/tiler/Cargo.toml", manifest("tiler", "\n[dependencies]\ngeo.workspace = true\n")),
+        ("apps/tiler/src/main.rs", "fn main() {}\n".to_owned()),
+        ("crates/geo/Cargo.toml", manifest("geo", "\n[target.'cfg(unix)'.dev-dependencies]\ntestkit = { path = \"../../tools/testkit\" }\n")),
+        ("crates/geo/src/lib.rs", String::new()),
+        ("crates/other/Cargo.toml", manifest("other", "\n[dependencies]\ngeo = { path = \"../geo\" }\n")),
+        ("crates/other/src/lib.rs", String::new()),
+        ("crates/tools/Cargo.toml", manifest("tools", tools)),
+        ("crates/tools/lib/tools.rs", String::new()),
+        ("crates/tools/probe.rs", "fn main() {}\n".to_owned()),
+        ("crates/tools/src/bin/tools.rs", "fn main() {}\n".to_owned()),
+        ("crates/tools/examples/demo.rs", "fn main() {}\n".to_owned()),
+        ("crates/tools/tests/it.rs", String::new()),
+        ("crates/tools/benches/speed.rs", "fn main() {}\n".to_owned()),
+        ("crates/legacy/Cargo.toml", manifest("legacy", "\n[workspace]\n")),
+        ("crates/legacy/src/lib.rs", String::new()),
+        ("tools/testkit/Cargo.toml", manifest("testkit", "")),
+        ("tools/testkit/src/lib.rs", String::new()),
+        ("README.md", "Not a manifest\n".to_owned()),
+    ];
+    let metadata = |folder: &TempDir, options: &[&str]| MetadataCommand::new().current_dir(folder.path()).other_options(options.iter().map(|option| (*option).to_owned()).collect::<Vec<_>>()).exec();
+    let written = |folder: &TempDir, files: Vec<(&str, &[u8])>| {
+        files.into_iter().try_for_each(|(path, bytes)| {
+            let file = folder.path().join(path);
+            fs_err::create_dir_all(file.parent().unwrap_or_else(|| folder.path()))?;
+            fs_err::write(&file, bytes)
+        })
+    };
+    let whole = TempDir::new()?;
+    written(&whole, fixture.iter().map(|(path, text)| (*path, text.as_bytes())).collect())?;
+    let resolved = metadata(&whole, &[])?;
+    let lockfile = ("Cargo.lock".to_owned(), fs_err::read(whole.path().join("Cargo.lock"))?);
+    let snapshot = iter::chain(snapshot(fixture.iter().map(|(path, text)| (*path, text.as_str()))), [lockfile]).collect();
+    let (read, offered) = read(&crate_("./apps/tiler", None)?, &snapshot, ran)?;
+    let relative = |path: &cargo_metadata::camino::Utf8Path| path.strip_prefix(&resolved.workspace_root).map(|inner| inner.as_str().to_owned());
+    let folder = |package: &cargo_metadata::Package| relative(package.manifest_path.parent().unwrap_or(&package.manifest_path));
+    let packages = resolved.packages.iter().map(|package| Ok((folder(package)?, package))).collect::<Result<BTreeMap<_, _>, Box<dyn Error>>>()?;
+    let members = resolved.workspace_packages().into_iter().map(folder).collect::<Result<BTreeSet<_>, _>>()?;
+    let mut reached = BTreeSet::new();
+    let mut next = vec!["apps/tiler".to_owned()];
+    while let Some(at) = next.pop() {
+        let paths = packages.get(&at).into_iter().flat_map(|package| package.dependencies.iter().filter_map(|dependency| dependency.path.as_deref().map(relative)));
+        next.extend(paths.collect::<Result<Vec<_>, _>>()?.into_iter().filter(|path| !reached.contains(path)));
+        reached.insert(at);
+    }
+    let folders = read.manifests.iter().map(|listed| listed.trim_end_matches("/Cargo.toml").to_owned()).collect::<BTreeSet<_>>();
+    assert_eq!(read.sources, reached, "the sources are the path packages Cargo reaches from the app, through workspace, dev, and target tables");
+    assert_eq!(folders, (&members | &reached).into_iter().filter(|member| !member.is_empty()).collect(), "the manifests are every member's but the root's");
+    assert_eq!((&read.files, &offered), (&set(&[".cargo/config.toml", "Cargo.lock", "Cargo.toml"]), &Offered::new()), "the root files, read with no program run");
+    let part = TempDir::new()?;
+    let kept = snapshot.iter().filter(|(path, _)| read.files.contains(*path) || read.manifests.contains(*path) || read.sources.iter().any(|source| path.starts_with(&format!("{source}/"))));
+    written(&part, kept.map(|(path, bytes)| (path.as_str(), bytes.as_slice())).chain(read.stubs.iter().map(|stub| (stub.as_str(), &b""[..]))).collect())?;
+    let loaded = metadata(&part, &["--locked"])?;
+    assert_eq!(loaded.workspace_members.len(), resolved.workspace_members.len(), "Cargo loads the closure's paths and stubs alone as the whole workspace, its lockfile unchanged");
+    Ok(())
+}
+
+#[rstest]
+#[case::pnpm_folder_no_importer_names(
+    node("./apps/blog"),
+    workspace(),
+    ran,
+    |refused: &ImageError| matches!(refused, ImageError::Unlisted { folder, root } if folder == Path::new("apps/blog") && root.is_empty())
+)]
+#[case::pnpm_no_lockfile_at_or_above(
+    node("./apps/portfolio"),
+    without(workspace(), "pnpm-lock.yaml"),
+    ran,
+    |refused: &ImageError| matches!(refused, ImageError::Unlocked { folder, lockfile: "pnpm-lock.yaml" } if folder == Path::new("apps/portfolio"))
+)]
+#[case::node_range_no_pin_admits(
+    node("./apps/portfolio"),
+    stated(workspace(), &[("apps/portfolio/package.json", r#"{ "name": "portfolio", "engines": { "node": ">=1000" } }"#)]),
+    ran,
+    |refused: &ImageError| matches!(refused, ImageError::Unsatisfied { path, tool: Tool::Node, range: _ } if path == Path::new("apps/portfolio/package.json"))
+)]
+#[case::pnpm_package_manager_with_no_exact_version(
+    node("./apps/portfolio"),
+    stated(workspace(), &[("package.json", r#"{ "name": "studio", "packageManager": "pnpm@^12" }"#)]),
+    ran,
+    |refused: &ImageError| matches!(refused, ImageError::Unmanaged { path, field: PackageManagerField::PackageManager } if path == Path::new("package.json"))
+)]
+#[case::package_manager_other_than_pnpm(
+    node("./apps/portfolio"),
+    stated(workspace(), &[("package.json", r#"{ "name": "studio", "packageManager": "yarn@4.5.0" }"#)]),
+    ran,
+    |refused: &ImageError| matches!(refused, ImageError::Unmanaged { path, field: PackageManagerField::PackageManager } if path == Path::new("package.json"))
+)]
+#[case::root_pinning_no_package_manager(
+    node("./apps/portfolio"),
+    stated(workspace(), &[("package.json", r#"{ "name": "studio" }"#)]),
+    ran,
+    |refused: &ImageError| matches!(refused, ImageError::Unmanaged { path, field: PackageManagerField::PackageManager } if path == Path::new("package.json"))
+)]
+#[case::dev_engines_pnpm_ignores_over_a_package_manager(
+    node("./apps/portfolio"),
+    stated(workspace(), &[("package.json", r#"{ "packageManager": "pnpm@12.23.0", "devEngines": { "packageManager": { "name": "pnpm", "version": "^12", "onFail": "ignore" } } }"#)]),
+    ran,
+    |refused: &ImageError| matches!(refused, ImageError::Unmanaged { path, field: PackageManagerField::DevEngines } if path == Path::new("package.json"))
+)]
+#[case::dev_engines_entry_of_another_package_manager(
+    node("./apps/portfolio"),
+    stated(workspace(), &[("package.json", r#"{ "devEngines": { "packageManager": { "name": "npm", "version": "^11" } } }"#)]),
+    ran,
+    |refused: &ImageError| matches!(refused, ImageError::Unmanaged { path, field: PackageManagerField::DevEngines } if path == Path::new("package.json"))
+)]
+#[case::dev_engines_range_its_lockfile_records_no_version_of(
+    node("./apps/portfolio"),
+    stated(workspace(), &[("package.json", r#"{ "devEngines": { "packageManager": { "name": "pnpm", "version": "^13" } } }"#)]),
+    ran,
+    |refused: &ImageError| matches!(
+        refused,
+        ImageError::Unsatisfied { path, tool: Tool::Pnpm, range } if path == Path::new("package.json") && Range::parse("^13").is_ok_and(|stated| **range == stated)
+    )
+)]
+#[case::cargo_crate_its_lockfile_lists_not(
+    crate_("./crates/legacy", None),
+    crates(),
+    ran,
+    |refused: &ImageError| matches!(refused, ImageError::Unlisted { folder, root } if folder == Path::new("crates/legacy") && root.is_empty())
+)]
+#[case::cargo_no_lockfile(
+    crate_("./apps/tiler", None),
+    without(crates(), "Cargo.lock"),
+    ran,
+    |refused: &ImageError| matches!(refused, ImageError::Unlocked { folder, lockfile: "Cargo.lock" } if folder == Path::new("apps/tiler"))
+)]
+#[case::cargo_target_name_holding_a_nul(
+    crate_("./apps/tiler", None),
+    stated(crates(), &[("apps/tiler/Cargo.toml", "[package]\nname = \"tiler\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[[bin]]\nname = \"ti\\u0000ler\"\n")]),
+    ran,
+    |refused: &ImageError| matches!(refused, ImageError::Named { path, source: _ } if path == Path::new("apps/tiler/Cargo.toml"))
+)]
+#[case::uv_folder_no_member_holds(
+    package("./services/apps/blog").map(Base::Python),
+    services(),
+    uv,
+    |refused: &ImageError| matches!(refused, ImageError::Unlisted { folder, root } if folder == Path::new("services/apps/blog") && root == Path::new("services"))
+)]
+#[case::uv_project_name_holding_a_nul(
+    package("./services/apps/ingest").map(Base::Python),
+    stated(services(), &[("services/apps/ingest/pyproject.toml", "[project]\nname = \"in\\u0000gest\"\n")]),
+    uv,
+    |refused: &ImageError| matches!(refused, ImageError::Toml { input: Input::File(path), source: _ } if path == Path::new("services/apps/ingest/pyproject.toml"))
+)]
+fn closure_no_workspace_reads_is_refused_naming_its_cause(
+    #[case] base: Result<Base, Refusal>,
+    #[case] snapshot: Snapshot,
+    #[case] answer: fn(&str) -> Option<&'static str>,
+    #[case] refused: fn(&ImageError) -> bool,
+) -> Result<(), Refusal> {
+    let read = read(&base?, &snapshot, answer);
+    assert_matches!(&read, Err(Read::Image(error)) if refused(error), "the reading's refusal");
+    Ok(())
+}
+
+#[test]
+fn node_and_pnpm_are_the_newest_pins_the_apps_manifests_admit_else_the_workspaces() -> Result<(), Box<dyn Error>> {
+    let read = |own: Option<&str>, above: Option<&str>| {
+        let engines = |range: Option<&str>| match range {
+            Some(stated) => format!(r#", "engines": {{ "node": "{stated}" }}"#),
+            None => String::new(),
+        };
+        let app = format!(r#"{{ "name": "portfolio", "packageManager": "yarn@4.5.0"{} }}"#, engines(own));
+        let root = format!(r#"{{ "name": "studio", "packageManager": "pnpm@11.4.2+sha512.{}"{} }}"#, "0f".repeat(64), engines(above));
+        read(&node("./apps/portfolio")?, &stated(workspace(), &[("apps/portfolio/package.json", &app), ("package.json", &root)]), ran).map(|(closure, _)| closure.images)
+    };
+    let newest = read(None, None)?;
+    let newest_node = Version::parse(tagged(newest.build).ok_or("a tag of the newest Node pin")?)?;
+    let below = format!("<{}", newest_node.major());
+    let older = read(Some(&below), Some(">=0"))?;
+    let older_node = Version::parse(tagged(older.build).ok_or("a tag of the older Node pin")?)?;
+    assert_eq!(read(Some(">=0"), None)?, newest, "a range every pin meets takes the newest pin");
+    assert!(older_node < newest_node && Range::parse(&below)?.satisfies(&older_node), "the app's range over the workspace's: {older:?}");
+    assert_eq!(read(None, Some(&below))?, older, "the workspace's range where the app states none");
+    assert_eq!(newest.manager, Some(Version::from((11, 4, 2))), "the build installs the pnpm the root's `packageManager` names, its hash left off, and a member's is not read");
+    Ok(())
+}
+
+#[rstest]
+#[case::range_takes_the_version_its_lockfile_records(r#"{ "devEngines": { "packageManager": { "name": "pnpm", "version": "^12.20.0" } } }"#, (12, 23, 0))]
+#[case::dev_engines_governs_where_both_are_stated(
+    r#"{ "packageManager": "pnpm@11.4.2", "devEngines": { "packageManager": { "name": "pnpm", "version": "^12.20.0" } } }"#,
+    (12, 23, 0)
+)]
+#[case::listed_pnpm_entry_after_another_managers(
+    r#"{ "devEngines": { "packageManager": [{ "name": "npm", "version": "^11" }, { "name": "pnpm", "version": "^12.20.0" }] } }"#,
+    (12, 23, 0)
+)]
+#[case::exact_version_the_lockfile_records_not(r#"{ "devEngines": { "packageManager": { "name": "pnpm", "version": "12.24.0" } } }"#, (12, 24, 0))]
+fn pnpm_is_the_release_pnpm_itself_switches_to_for_its_workspace(#[case] root: &str, #[case] want: (u64, u64, u64)) -> Result<(), Read> {
+    let (read, _) = read(&node("./apps/portfolio")?, &stated(workspace(), &[("package.json", root)]), ran)?;
+    assert_eq!(read.images.manager, Some(Version::from(want)), "{root}");
+    Ok(())
+}
+
+#[test]
+fn uv_project_its_export_installs_none_of_is_built_from_its_own_folder() -> Result<(), Read> {
+    let (read, _) = read(&package("./services/apps/web").map(Base::Python)?, &services(), uv)?;
+    assert_eq!((read.installed, read.sources), (false, set(&["services/apps/web", "services/packages/lib"])), "a virtual project's folder joins the sources uv's export names");
+    Ok(())
+}
+
+#[rstest]
+#[case::no_global_json(None, [11, 0, 1])]
+#[case::no_version_stated(Some(r#"{ "sdk": {} }"#), [11, 0, 1])]
+#[case::patch_by_default_within_its_band(Some(r#"{ "sdk": { "version": "10.0.400" } }"#), [10, 0, 4])]
+#[case::latest_feature_past_its_band(Some(r#"{ "sdk": { "version": "10.0.100", "rollForward": "latestFeature" } }"#), [10, 0, 4])]
+#[case::major_to_the_next_band_first(Some(r#"{ "sdk": { "version": "10.0.100", "rollForward": "major" } }"#), [10, 0, 4])]
+#[case::major_past_its_major(Some(r#"{ "sdk": { "version": "10.0.500", "rollForward": "major" } }"#), [11, 0, 1])]
+#[case::latest_major_to_the_newest(Some(r#"{ "sdk": { "version": "10.0.100", "rollForward": "latestMajor" } }"#), [11, 0, 1])]
+fn dotnet_sdk_is_the_band_global_json_rolls_forward_to(#[case] global: Option<&str>, #[case] band: [u64; 3]) -> Result<(), Box<dyn Error>> {
+    let (Closure { images: Images { build, run: _, manager: _ }, root: _, files: _, manifests: _, sources: _, stubs: _, installed: _ }, _) =
+        read(&project("./apps/api/Api.csproj")?, &solution(global), sdk)?;
+    let semver::Version { major, minor, patch, pre: _, build: _ } = semver::Version::parse(tagged(build).ok_or("a tag of the SDK pin")?)?;
+    assert_eq!([major, minor, patch / 100], band, "the catalog pins SDK bands 10.0.4xx and 11.0.1xx, chosen by .NET's `rollForward` rules");
+    Ok(())
+}
+
+#[rstest]
+#[case::patch_with_no_pin_in_its_band(r#"{ "sdk": { "version": "10.0.100" } }"#, semver::Version::new(10, 0, 100), RollForward::Patch)]
+#[case::disable_at_a_version_no_pin_holds(r#"{ "sdk": { "version": "10.0.403", "rollForward": "disable" } }"#, semver::Version::new(10, 0, 403), RollForward::Disable)]
+#[case::latest_minor_above_every_pin(r#"{ "sdk": { "version": "11.1.100", "rollForward": "latestMinor" } }"#, semver::Version::new(11, 1, 100), RollForward::LatestMinor)]
+fn dotnet_sdk_no_pin_satisfies_is_refused_with_its_version_and_roll(#[case] global: &str, #[case] stated: semver::Version, #[case] rolled: RollForward) -> Result<(), Refusal> {
+    let read = read(&project("./apps/api/Api.csproj")?, &solution(Some(global)), sdk);
+    assert_matches!(read, Err(Read::Image(ImageError::Unrolled { path, version, roll })) if path == Path::new("global.json") && version == stated && roll == rolled, "{global}");
+    Ok(())
+}
+
+#[rstest]
+#[case::a_files_bytes(evaluation(uv_pin().build, ("services/uv.lock", "version = 2\n"), "/repo/services", &["uv", "workspace", "list", "--paths"]))]
+#[case::a_files_path(evaluation(uv_pin().build, ("uv.lock", "version = 1\n"), "/repo/services", &["uv", "workspace", "list", "--paths"]))]
+#[case::the_image(evaluation(DEBIAN, ("services/uv.lock", "version = 1\n"), "/repo/services", &["uv", "workspace", "list", "--paths"]))]
+#[case::the_workdir(evaluation(uv_pin().build, ("services/uv.lock", "version = 1\n"), "/repo", &["uv", "workspace", "list", "--paths"]))]
+#[case::the_command(evaluation(uv_pin().build, ("services/uv.lock", "version = 1\n"), "/repo/services", &["uv", "workspace", "list"]))]
+fn a_reading_is_kept_under_a_key_each_input_it_holds_changes(#[case] changed: Evaluation<'static>) {
+    let listing = || evaluation(uv_pin().build, ("services/uv.lock", "version = 1\n"), "/repo/services", &["uv", "workspace", "list", "--paths"]);
+    assert_eq!(listing().key(), listing().key(), "two evaluations built apart from equal parts share one key");
+    assert_ne!(changed.key(), listing().key(), "{changed:?} is read again");
+}

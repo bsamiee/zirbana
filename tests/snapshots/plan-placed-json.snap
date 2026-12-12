@@ -1,0 +1,100 @@
+---
+source: tests/plan.rs
+expression: rows
+---
+{
+  "placed": [
+    {
+      "kind": "image",
+      "name": "docker.io/library/busybox@sha256:8888888888888888888888888888888888888888888888888888888888888888",
+      "at": "sha256:8888888888888888888888888888888888888888888888888888888888888888"
+    },
+    {
+      "kind": "image",
+      "name": "ghcr.io/bsamiee/index:2 signed by ghcr.io",
+      "at": "sha256:9999999999999999999999999999999999999999999999999999999999999999"
+    },
+    {
+      "kind": "container",
+      "name": "index",
+      "on": "web"
+    },
+    {
+      "kind": "container",
+      "name": "search",
+      "on": "box"
+    },
+    {
+      "kind": "daemon",
+      "name": "sync",
+      "on": "web"
+    },
+    {
+      "kind": "instance",
+      "name": "main",
+      "on": "box"
+    },
+    {
+      "kind": "instance",
+      "name": "object-storage",
+      "at": "cloudflare.r2"
+    },
+    {
+      "kind": "instance",
+      "name": "reverse-proxy",
+      "on": "box"
+    },
+    {
+      "kind": "instance",
+      "name": "reverse-proxy",
+      "on": "web"
+    },
+    {
+      "kind": "process",
+      "name": "portfolio.web",
+      "on": {
+        "box": 2,
+        "web": 1
+      },
+      "entry": null,
+      "runs": "continuously",
+      "memory": 536870912,
+      "cpus": 2,
+      "gpus": null
+    },
+    {
+      "kind": "process",
+      "name": "portfolio.work",
+      "on": {
+        "box": 1
+      },
+      "entry": [
+        "node",
+        "dist/work.js",
+        "--queue",
+        "mail jobs"
+      ],
+      "runs": "once",
+      "memory": null,
+      "cpus": null,
+      "gpus": 1
+    }
+  ],
+  "routes": [
+    {
+      "kind": "route",
+      "name": "prod-api.example.com/v1",
+      "to": "portfolio.web"
+    },
+    {
+      "kind": "route",
+      "name": "prod-search.example.com",
+      "to": "container:search"
+    },
+    {
+      "kind": "route",
+      "name": "prod.example.com",
+      "to": "portfolio.web"
+    }
+  ]
+}

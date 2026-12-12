@@ -8,11 +8,11 @@ on:
     workflow_dispatch:
         inputs:
             dry-run:
-                description: Build and pack without publishing packages or undrafting the GitHub release
+                description: Build artifacts and checksums without publishing
                 type: boolean
                 default: true
 
-run-name: ${{ format('Release {0}{1}', github.ref_name, case(github.event_name == 'workflow_dispatch' && inputs.dry-run, ' (dry run)', '')) }}
+run-name: ${{ format('Release {0}{1}', github.ref_name, case(github.ref_type != 'tag' || (github.event_name == 'workflow_dispatch' && inputs.dry-run), ' (dry run)', '')) }}
 
 concurrency:
     group: ${{ github.workflow }}
@@ -41,6 +41,8 @@ jobs:
         outputs:
             version: ${{ steps.version.outputs.version }}
             tag: ${{ steps.version.outputs.tag }}
+            publish: ${{ steps.version.outputs.publish }}
+            source-date: ${{ steps.version.outputs.source-date }}
         steps:
             - name: Check out Cargo.toml
               uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -50,18 +52,23 @@ jobs:
                   sparse-checkout: Cargo.toml
                   sparse-checkout-cone-mode: false
             - id: version
-              name: Validate version and gate status
+              name: Resolve release version and publication eligibility
               run: |-
                   version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
-                  if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
-                    [[ "${GITHUB_REF_NAME}" == "v${version}" ]]
+                  if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+                    [[ "$GITHUB_REF_NAME" == "v$version" ]]
                   fi
-                  [[ "$(gh api "repos/${GITHUB_REPOSITORY}/compare/${DEFAULT_BRANCH}...${GITHUB_SHA}" --jq .status)" =~ ^(identical|behind)$ ]]
-                  [[ "$(gh run list --repo "${GITHUB_REPOSITORY}" --workflow gate.yml --commit "${GITHUB_SHA}" --status success --json databaseId --jq length)" -gt 0 ]]
-                  printf 'version=%s\ntag=%s\n' "${version}" "$([[ "${version}" == *-* ]] && echo next || echo latest)" >> "${GITHUB_OUTPUT}"
+                  if [[ "$PUBLISH" == true ]]; then
+                    revision="$(git rev-parse HEAD)"
+                    [[ "$(gh api "repos/$GITHUB_REPOSITORY/compare/$DEFAULT_BRANCH...$revision" --jq .status)" =~ ^(identical|behind)$ ]]
+                    [[ "$(gh run list --repo "$GITHUB_REPOSITORY" --workflow gate.yml --commit "$revision" --branch "$DEFAULT_BRANCH" --event push --status success --json databaseId --jq length)" -gt 0 ]]
+                  fi
+                  source_date=$(git show -s --format=%ct HEAD)
+                  printf 'version=%s\ntag=%s\npublish=%s\nsource-date=%s\n' "$version" "$([[ "${version%%+*}" == *-* ]] && echo next || echo latest)" "$PUBLISH" "$source_date" >> "$GITHUB_OUTPUT"
               env:
                   GH_TOKEN: ${{ github.token }}
                   DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+                  PUBLISH: ${{ github.ref_type == 'tag' && (github.event_name != 'workflow_dispatch' || !inputs.dry-run) }}
 
     # --- [ENGINE]
 
@@ -85,14 +92,14 @@ jobs:
                       os: linux
                       cpu: x64
                       rid: linux-x64
-                      wheel: --zig --compatibility manylinux2014 musllinux_1_2 # Static musl engine, one wheel for both libc families, zig as the C compiler `aws-lc-sys` needs
+                      wheel: --zig --auditwheel check --compatibility manylinux2014 musllinux_1_2 # Static musl engine, one wheel for both libc families, zig as the C compiler `aws-lc-sys` needs
                     - name: Linux arm64
                       runner: ubuntu-26.04-arm
                       target: aarch64-unknown-linux-musl
                       os: linux
                       cpu: arm64
                       rid: linux-arm64
-                      wheel: --zig --compatibility manylinux2014 musllinux_1_2
+                      wheel: --zig --auditwheel check --compatibility manylinux2014 musllinux_1_2
         runs-on: ${{ matrix.runner }}
         timeout-minutes: 90
         permissions:
@@ -100,10 +107,9 @@ jobs:
             id-token: write # exchanges for the niks3 OIDC token
         env:
             VERSION: ${{ needs.version.outputs.version }}
-            TARGET: ${{ matrix.target }}
+            SOURCE_DATE_EPOCH: ${{ needs.version.outputs.source-date }}
             OS: ${{ matrix.os }}
             CPU: ${{ matrix.cpu }}
-            RID: ${{ matrix.rid }}
         steps:
             - &checkout
               name: Check out repository
@@ -111,126 +117,46 @@ jobs:
               timeout-minutes: *net
               with:
                   persist-credentials: false
-            - &nix-env
-              name: Setup Nix environment
-              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@e9fc41c5c94d78110809676040b177324e71567b # v1.0.0
-              timeout-minutes: *net
+            - name: Setup Nix environment
+              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@94b3a1ea1805af7cc45be0a8c60bcea6f436869a # main
+              timeout-minutes: 15
               with:
                   server-url: ${{ vars.NIKS3_SERVER_URL }}
-                  dev-shell: .#default
-                  upload: "false"
+                  dev-shell: ci-engine
             - name: Build engine binary and Python wheel
-              run: cargo xtask py-build
+              run: uv build --wheel --package zirbana --out-dir dist
               env:
-                  MATURIN_PEP517_ARGS: --profile dist --target ${{ matrix.target }} ${{ matrix.wheel }}
-            - name: Stage release artifacts
+                  MATURIN_PEP517_ARGS: --locked --profile dist --target ${{ matrix.target }} ${{ matrix.wheel }}
+            - name: Verify the wheel's engine and stage its platform manifest
               run: |-
-                  engine="target/${TARGET}/dist/zirbana"
-                  [[ "$("${engine}" --version)" == "zirbana ${VERSION}" ]]
-                  package="platform/npm/cli-${OS}-${CPU}"
-                  mkdir -p "${package}" "platform/nuget/runtimes/${RID}/native" platform/wheel platform/release
-                  cp "${engine}" "${package}/zirbana"
-                  cp "${engine}" "platform/nuget/runtimes/${RID}/native/zirbana"
-                  cp "${engine}" "platform/release/zirbana-${OS}-${CPU}"
-                  cp dist/*.whl platform/wheel/
-                  jq -L .github --arg version "${VERSION}" --arg os "${OS}" --arg cpu "${CPU}" \
+                  shopt -s nullglob
+                  wheels=(dist/*.whl)
+                  [[ "${#wheels[@]}" -eq 1 ]]
+                  engine="$RUNNER_TEMP/zirbana"
+                  unzip -p "${wheels[0]}" '*.data/scripts/zirbana' >"$engine"
+                  chmod +x "$engine"
+                  [[ "$("$engine" --version)" == "zirbana $VERSION" ]]
+                  jq -L .github --arg version "$VERSION" --arg os "$OS" --arg cpu "$CPU" \
                       'include "release"; platform_manifest($version; $os; $cpu)' \
-                      packages/javascript/zirbana/package.json > "${package}/package.json"
-            - name: Upload platform artifacts
+                      packages/javascript/zirbana/package.json >dist/package.json
+            - name: Upload platform wheel and manifest
               uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
               timeout-minutes: *net
               with:
                   name: platform-${{ matrix.rid }}
-                  path: platform
+                  path: dist/
+                  compression-level: 0
                   if-no-files-found: error
+                  retention-days: 30
                   overwrite: true
 
     # --- [PACK_NPM]
 
     pack-npm:
         name: Pack npm tarballs
-        needs: engine
-        runs-on: ubuntu-26.04
-        timeout-minutes: 20
-        permissions:
-            contents: read
-            id-token: write # exchanges for the niks3 OIDC token
-        steps:
-            - *checkout
-            - *nix-env
-            - &platforms
-              name: Download platform artifacts
-              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-              timeout-minutes: *net
-              with:
-                  pattern: platform-*
-                  merge-multiple: true
-                  path: platform
-            - name: Build TypeScript package and pack npm tarballs
-              run: |-
-                  find platform -type f -name zirbana -exec chmod +x {} +
-                  mkdir -p npm-tarballs/platforms npm-tarballs/main
-                  for package in platform/npm/*/; do
-                    npm pack "${package}" --pack-destination npm-tarballs/platforms
-                  done
-                  pnpm install --frozen-lockfile
-                  pnpm exec tsc --build packages/javascript/zirbana
-                  manifest=packages/javascript/zirbana/package.json
-                  jq -L .github --slurpfile platforms <(jq --slurp '.' platform/npm/*/package.json) \
-                      'include "release"; with_optional_platforms($platforms[0])' \
-                      "${manifest}" > "${RUNNER_TEMP}/package.json"
-                  mv "${RUNNER_TEMP}/package.json" "${manifest}"
-                  npm pack packages/javascript/zirbana --pack-destination npm-tarballs/main
-            - name: Upload npm tarballs
-              uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-              timeout-minutes: *net
-              with:
-                  name: npm-tarballs
-                  path: npm-tarballs
-                  if-no-files-found: error
-                  retention-days: 1
-                  overwrite: true
-
-    # --- [PUBLISH_NPM]
-
-    publish-npm:
-        name: Publish npm
-        needs: [version, pack-npm]
-        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry-run }}
-        runs-on: ubuntu-26.04
-        timeout-minutes: 10
-        environment: &release
-            name: release
-            deployment: false
-        permissions:
-            id-token: write # trusted publishing
-        env:
-            TAG: ${{ needs.version.outputs.tag }}
-        steps:
-            - name: Download npm tarballs
-              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-              timeout-minutes: *net
-              with:
-                  name: npm-tarballs
-                  path: npm-tarballs
-            - name: Setup Node 24 for npm trusted publishing
-              uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-              timeout-minutes: *net
-              with:
-                  node-version: "24"
-            - name: Publish npm packages with provenance
-              run: |-
-                  for tgz in npm-tarballs/platforms/*.tgz npm-tarballs/main/*.tgz; do
-                    npm publish "${tgz}" --provenance --access public --tag "${TAG}"
-                  done
-
-    # --- [PACK_NUGET]
-
-    pack-nuget:
-        name: Pack NuGet packages
         needs: [version, engine]
         runs-on: ubuntu-26.04
-        timeout-minutes: 15
+        timeout-minutes: 30
         permissions:
             contents: read
             id-token: write # exchanges for the niks3 OIDC token
@@ -238,53 +164,161 @@ jobs:
             VERSION: ${{ needs.version.outputs.version }}
         steps:
             - *checkout
-            - *nix-env
+            - &npm-env
+              name: Setup Nix environment
+              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@94b3a1ea1805af7cc45be0a8c60bcea6f436869a # main
+              timeout-minutes: 15
+              with:
+                  server-url: ${{ vars.NIKS3_SERVER_URL }}
+                  dev-shell: ci-npm
+            - &platforms
+              name: Download platform artifacts
+              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+              timeout-minutes: *net
+              with:
+                  pattern: platform-*
+                  path: platform
+            - name: Build TypeScript package and pack npm tarballs
+              run: |-
+                  mkdir -p npm-tarballs/platforms npm-tarballs/main
+                  for package in platform/platform-*/; do
+                    unzip -p "${package}"*.whl '*.data/scripts/zirbana' >"${package}zirbana"
+                    chmod +x "${package}zirbana"
+                    npm pack "./$package" --pack-destination npm-tarballs/platforms
+                  done
+                  pnpm install --frozen-lockfile
+                  pnpm exec tsc --build packages/javascript/zirbana
+                  manifest=packages/javascript/zirbana/package.json
+                  jq -L .github -s --arg version "$VERSION" \
+                      'include "release"; .[1:] as $platforms | .[0] | .version = $version | with_optional_platforms($platforms)' \
+                      "$manifest" platform/platform-*/package.json >"$RUNNER_TEMP/package.json"
+                  mv "$RUNNER_TEMP/package.json" "$manifest"
+                  npm pack ./packages/javascript/zirbana --pack-destination npm-tarballs/main
+            - name: Upload npm tarballs
+              uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+              timeout-minutes: *net
+              with:
+                  name: npm-tarballs
+                  path: npm-tarballs
+                  compression-level: 0
+                  if-no-files-found: error
+                  retention-days: 30
+                  overwrite: true
+
+    # --- [PUBLISH_NPM]
+
+    publish-npm:
+        name: Publish npm
+        needs: [version, pack-npm, pack-nuget, attest]
+        if: ${{ needs.version.outputs.publish == 'true' }}
+        runs-on: ubuntu-26.04
+        timeout-minutes: 25
+        environment: &release
+            name: release
+            deployment: false
+        permissions:
+            contents: read
+            id-token: write # trusted publishing
+        env:
+            TAG: ${{ needs.version.outputs.tag }}
+            VERSION: ${{ needs.version.outputs.version }}
+        steps:
+            - *checkout
+            - *npm-env
+            - name: Download npm tarballs
+              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+              timeout-minutes: *net
+              with:
+                  name: npm-tarballs
+                  path: npm-tarballs
+            - name: Publish npm packages with provenance
+              run: python3 .github/publish.py npm "$VERSION" "$TAG" npm-tarballs/platforms/*.tgz npm-tarballs/main/*.tgz
+
+    # --- [PACK_NUGET]
+
+    pack-nuget:
+        name: Pack NuGet packages
+        needs: [version, engine]
+        runs-on: ubuntu-26.04
+        timeout-minutes: 30
+        permissions:
+            contents: read
+            id-token: write # exchanges for the niks3 OIDC token
+        env:
+            VERSION: ${{ needs.version.outputs.version }}
+            SOURCE_DATE_EPOCH: ${{ needs.version.outputs.source-date }}
+        steps:
+            - *checkout
+            - &nuget-env
+              name: Setup Nix environment
+              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@94b3a1ea1805af7cc45be0a8c60bcea6f436869a # main
+              timeout-minutes: 15
+              with:
+                  server-url: ${{ vars.NIKS3_SERVER_URL }}
+                  dev-shell: ci-nuget
             - *platforms
             - name: Pack NuGet package
               run: |-
-                  find platform -type f -name zirbana -exec chmod +x {} +
-                  cp -R platform/nuget/runtimes packages/dotnet/Zirbana/
-                  dotnet pack packages/dotnet/Zirbana --configuration Release "-p:Version=${VERSION}" --output feed
+                  shopt -s nullglob
+                  project=packages/dotnet/Zirbana
+                  for package in platform/platform-*; do
+                    native="$project/runtimes/${package#platform/platform-}/native"
+                    mkdir -p "$native"
+                    unzip -p "$package"/*.whl '*.data/scripts/zirbana' >"$native/zirbana"
+                    chmod +x "$native/zirbana"
+                  done
+                  dotnet pack "$project" --configuration Release "-p:Version=$VERSION" --output feed
+                  packages=(feed/*.nupkg)
+                  [[ "${#packages[@]}" -eq 1 ]]
+                  for engine in "$project"/runtimes/*/native/zirbana; do
+                    unzip -p "${packages[0]}" "${engine#"$project/"}" | cmp "$engine" -
+                  done
             - name: Upload NuGet packages
               uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
               timeout-minutes: *net
               with:
                   name: nuget-packages
                   path: feed/*.nupkg
+                  compression-level: 0
                   if-no-files-found: error
-                  retention-days: 1
+                  retention-days: 30
                   overwrite: true
 
     # --- [PUBLISH_NUGET]
 
     publish-nuget:
         name: Publish NuGet
-        needs: pack-nuget
-        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry-run }}
+        needs: [version, pack-npm, pack-nuget, attest]
+        if: ${{ needs.version.outputs.publish == 'true' }}
         runs-on: ubuntu-26.04
-        timeout-minutes: 10
+        timeout-minutes: 25
         environment: *release
         permissions:
+            contents: read
             id-token: write # trusted publishing
+        env:
+            VERSION: ${{ needs.version.outputs.version }}
         steps:
+            - *checkout
+            - *nuget-env
             - name: Download NuGet packages
               uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
               timeout-minutes: *net
               with:
                   name: nuget-packages
                   path: feed
-            - name: Setup .NET 11
-              uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-              timeout-minutes: *net
-              with:
-                  dotnet-version: "11.0.x"
+            - id: nuget
+              name: Determine whether NuGet already has this exact package
+              run: python3 .github/publish.py nuget "$VERSION" feed/*.nupkg >>"$GITHUB_OUTPUT"
             - id: login
               name: Exchange OIDC token for NuGet API key
+              if: ${{ steps.nuget.outputs.missing == 'true' }}
               uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
               timeout-minutes: *net
               with:
                   user: ${{ vars.NUGET_USER }}
             - name: Push NuGet packages
+              if: ${{ steps.nuget.outputs.missing == 'true' }}
               run: dotnet nuget push feed/*.nupkg --api-key "${NUGET_API_KEY}" --source https://api.nuget.org/v3/index.json
               env:
                   NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
@@ -293,57 +327,62 @@ jobs:
 
     publish-pypi:
         name: Publish PyPI
-        needs: engine
-        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry-run }}
-        runs-on: ubuntu-slim
-        timeout-minutes: 10
+        needs: [version, pack-npm, pack-nuget, attest]
+        if: ${{ needs.version.outputs.publish == 'true' }}
+        runs-on: ubuntu-26.04
+        timeout-minutes: 25
         environment: *release
         permissions:
+            contents: read
             id-token: write # trusted publishing
         steps:
-            - *platforms
-            - name: Publish wheels to PyPI
-              uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+            - *checkout
+            - name: Setup Nix environment
+              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@94b3a1ea1805af7cc45be0a8c60bcea6f436869a # main
+              timeout-minutes: 15
               with:
-                  packages-dir: platform/wheel
+                  server-url: ${{ vars.NIKS3_SERVER_URL }}
+                  dev-shell: ci-pypi
+            - *platforms
+            - name: Publish missing wheels with PyPI attestations
+              run: uv --preview-features pypi-attestations publish --trusted-publishing always --check-url https://pypi.org/simple 'platform/platform-*/*.whl'
 
-    # --- [ENGINES]
+    # --- [ASSEMBLE]
 
-    engines:
-        name: Engine release
-        needs: [version, engine]
-        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry-run }}
+    assemble:
+        name: Assemble engine release
+        needs: engine
         runs-on: ubuntu-slim
         timeout-minutes: 10
-        environment: *release
         permissions:
-            contents: write # creates the draft release and uploads binaries
-        env:
-            PRERELEASE: ${{ needs.version.outputs.tag == 'next' }}
-            GH_TOKEN: ${{ github.token }}
+            contents: read
         steps:
             - *platforms
-            - name: Create draft release with checksums
+            - name: Record engine checksums
               run: |-
-                  cd platform/release
-                  sha256sum zirbana-* > SHA256SUMS
-                  gh release create "${GITHUB_REF_NAME}" ./* --repo "${GITHUB_REPOSITORY}" --verify-tag --draft --title "${GITHUB_REF_NAME}" --generate-notes "--prerelease=${PRERELEASE}"
-            - name: Upload release checksums
+                  mkdir engines
+                  for package in platform/platform-*; do
+                    platform=$(jq -er '.os[0] + "-" + .cpu[0]' "$package/package.json")
+                    unzip -p "$package"/*.whl '*.data/scripts/zirbana' >"engines/zirbana-$platform"
+                  done
+                  cd engines
+                  sha256sum zirbana-darwin-arm64 zirbana-linux-x64 zirbana-linux-arm64 >SHA256SUMS
+            - name: Upload engine release assets
               uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
               timeout-minutes: *net
               with:
-                  name: release-checksums
-                  path: platform/release/SHA256SUMS
+                  name: engine-release
+                  path: engines
                   if-no-files-found: error
-                  retention-days: 1
+                  retention-days: 30
                   overwrite: true
 
     # --- [ATTEST]
 
     attest:
         name: Attest release checksums
-        needs: engines
-        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry-run }}
+        needs: [version, assemble]
+        if: ${{ needs.version.outputs.publish == 'true' }}
         runs-on: ubuntu-slim
         timeout-minutes: 5
         environment: *release
@@ -352,42 +391,45 @@ jobs:
             id-token: write # signs Sigstore attestations
             attestations: write # stores attestations
         steps:
-            - name: Check out jq modules
-              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-              timeout-minutes: *net
-              with:
-                  sparse-checkout: |
-                      .github/format.jq
-                      .github/release.jq
-                  sparse-checkout-cone-mode: false
-                  persist-credentials: false
-            - name: Download release checksums
+            - &engines
+              name: Download engine release assets
               uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
               timeout-minutes: *net
               with:
-                  name: release-checksums
+                  name: engine-release
+                  path: engines
+            - name: Verify engine checksums
+              working-directory: engines
+              run: sha256sum --check SHA256SUMS
             - name: Attest release binaries
               uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
               with:
-                  subject-checksums: SHA256SUMS
-            - name: Summarize attested release assets
-              run: |
-                  jq -Rn -L .github --arg tag "$GITHUB_REF_NAME" 'include "release"; release_assets_summary($tag)' SHA256SUMS \
-                    | tee -a "$GITHUB_STEP_SUMMARY"
+                  subject-checksums: engines/SHA256SUMS
 
     # --- [FINALIZE]
 
     finalize:
-        name: Publish draft release
-        needs: [publish-npm, publish-nuget, publish-pypi, attest]
-        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry-run }}
+        name: Publish GitHub release
+        needs: [version, publish-npm, publish-nuget, publish-pypi]
+        if: ${{ needs.version.outputs.publish == 'true' }}
         runs-on: ubuntu-slim
         timeout-minutes: 5
         environment: *release
         permissions:
-            contents: write # publishes draft release
+            contents: write # publishes release assets
         env:
             GH_TOKEN: ${{ github.token }}
+            PRERELEASE: ${{ needs.version.outputs.tag == 'next' }}
         steps:
-            - name: Undraft release after publishing and attestation
-              run: gh release edit "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --draft=false
+            - name: Check out the publication script
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              timeout-minutes: *net
+              with:
+                  persist-credentials: false
+                  sparse-checkout: .github/publish.py
+                  sparse-checkout-cone-mode: false
+            - *engines
+            - name: Publish verified release assets
+              run: |
+                  (cd engines && sha256sum --check SHA256SUMS)
+                  python3 .github/publish.py github "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" "$PRERELEASE" engines/*

@@ -350,7 +350,7 @@ HTTP:
 
 ### [03.2]-[GENERATION]
 
-Generation runs by `cargo xtask write` and again by `cargo xtask check`, which fails a generated file that differs:
+Planned vendor client generation integrates with `cargo xtask write` and `cargo xtask check`:
 1. Pins: each vendor's spec source, a repository commit or a URL with the SHA-256 of the bytes read, Stripe's being `latest/openapi.spec3.json`, which holds its v1 and v2 paths
 2. Corrections: RFC 6902 patch files beside the pin, applied by `json-patch`, each opening with `test` operations so a moved spec fails by name
 3. Patches: DigitalOcean's integer ids take `format: int64` in place of `i32`, and Cloudflare's `enum: [null]` leaves each selected schema
@@ -434,7 +434,6 @@ Process boundaries and fetching:
 - `docker` fetches `limactl` and Docker's install script, and `machine` the Linux engine it copies to a machine
 - Fetches use no tool manager of a consumer
 - Lima alone runs the guest from a file the engine writes, with no `docker` client and no Docker context on the Mac
-- Generation programs run at `cargo xtask write` and `check` alone, pinned by `.config/mise.toml` and the pnpm workspace
 - No helper protocol of Zirbana's own exists
 
 Programs that are no helper:
@@ -629,9 +628,9 @@ Names follow role, as Temporal names its packages: `-sdk` names an in-app librar
 
 One version serves every package:
 - Cargo workspace version is its source
-- Worker's Python package reads it through maturin, and `zirbana` reads `_generated/_version.py`, which `cargo xtask write` writes, so its tests build no binary
-- `cargo xtask write` writes it into `Directory.Build.props` for .NET, and `cargo xtask check` refuses each other manifest whose version differs
-- Per-platform packages and engine releases publish before the packages that name them
+- Maturin reads the version from Cargo. Python imports the version module written by `cargo xtask write`
+- The release workflow passes the workspace version to `dotnet pack`. `cargo xtask check` compares the JavaScript package version with Cargo's
+- npm publishes per-platform packages before the package that depends on them. GitHub releases follow successful registry publication and attestation
 - Release is one GitHub Actions workflow written by hand, its per-platform packaging a matrix job, and no release tool's configuration exists
 - Release starts on a `v<version>` tag of a commit on `main` whose gate passed, and builds each engine platform on a hosted runner of that platform
 - Engine release holds each platform's engine as `zirbana-<os>-<cpu>` beside `SHA256SUMS`
@@ -782,9 +781,10 @@ zirbana
 ├── docs
 ├── .github/workflows        # gate, release, and member image, written by hand
 ├── zirbana.schema.json      # generated, committed, checked
+├── flake.nix  flake.lock
 ├── Cargo.toml  Cargo.lock  rust-toolchain.toml  rustfmt.toml  clippy.toml
 ├── .cargo                   # config.toml, deny.toml
-├── .config                  # nextest.toml, hk.pkl, and mise.toml: runtimes, tools, and tasks
+├── .config                  # nextest.toml and hk.pkl
 ├── .vscode/settings.json  .gitattributes  LICENSE  README.md
 ├── package.json  pnpm-workspace.yaml  pnpm-lock.yaml
 └── pyproject.toml  uv.lock
@@ -928,12 +928,11 @@ Edges:
 - `session` reads `deployment`, `document`, `plan`, and `docker` for run-label reaping, and `cli` reads `session`, `deployment`, `codegen`, `document`, `plan`, `relay`, and `gateway`, and stays a thin entry
 - `cli` reads `supervisor` for `zirbana probe`, a daemon's readiness check, and `shares` for `zirbana instance-manager`
 - `worker` reads no engine crate, and `worker-c` and the binding crates read `worker`
-- `xtask` reads `document`, `codegen`, and `worker` with its `schemars` feature, and no crate names `xtask`
-- `xtask` decodes `matrix.toml` and the pins itself, and `cargo xtask bump` runs `vendors`' binary `bump`, so `xtask` names no generated client
+- `xtask` reads `document` and `codegen`
 - `zirbana-testing` reads no engine crate, and `zirbana-testing-engine` reads it, `document`, `plan`, `ssh`, `docker`, and the engine binary through Cargo's artifact edge
 - `zirbana` of `packages/rust` names no engine crate and reaches the engine as a binary, building on stable Rust as a consumer's app does
 
-Pure crates `document`, `codegen`, and `plan` reach no I/O client, and `cargo xtask check` fails a resolved closure of theirs that reaches one, since `deny.toml` wrappers check direct edges alone.
+Crates `document`, `codegen`, and `plan` exclude I/O clients from their dependency closures.
 
 ### [07.4]-[TESTS]
 
@@ -973,7 +972,7 @@ Where each profile runs:
 
 | [INDEX] | [PROFILE]    | [RUNS_ON]                                                                |
 | :-----: | :----------- | :----------------------------------------------------------------------- |
-|  [01]   | `default`    | `mise run gate` on this Mac and on the Linux x64 runner                  |
+|  [01]   | `default`    | Workspace gate on local machines and Linux x64 CI                        |
 |  [02]   | `hosted-mac` | Hosted macOS arm64 runner, its image holding no Docker and no Lima       |
 |  [03]   | `remote`     | By hand on a computer reaching the machine `ZIRBANA_TRIAL_MACHINE` names |
 |  [04]   | `account`    | By hand with the vendor credentials its cases read                       |
@@ -981,7 +980,7 @@ Where each profile runs:
 Conformance and snapshots:
 - `tests/fixtures/definitions/<case>/` holds a definition per language beside one reviewed `document.json`
 - `codegen`'s suite runs `zirbana emit` over each case in all four languages through `insta::glob!`, reporting every failing case
-- Conformance needs node, uv, the .NET SDK, and Cargo, which `mise install` and the toolchain set, and a missing runtime fails the case
+- Conformance uses Node.js, uv, the .NET SDK, and Cargo from the development shell. A missing runtime fails the case
 - Generated app files are snapshots, compiled by their language's compiler in the same suite
 - Need modules hold no snapshot, so `cargo insta test --check --unreferenced reject` under each runner's profile references every snapshot
 - `xtask` keeps its own test of generated output
@@ -996,17 +995,13 @@ Workspace and tasks:
 - Crate manifests state `[lib] path = "lib.rs"`, `test = false`, `doctest = false`, and `bench = false`
 - Manifests group rows by responsibility with dividers (`[PACKAGE]`, `[TARGETS]`, `[DEPENDENCIES]`, `[LINTS]`), and the root catalog never by vendor
 - `rust-toolchain.toml` holds an exact Rust channel, its components, and the release targets
-- `.config/mise.toml` holds Node, pnpm, Python, uv, .NET, zig as the C compiler of each musl build, the Cargo tools the gate runs, and hk
-- `.config/mise.toml` pins OpenAPI Generator with its JVM and `protoc`, and the pnpm workspace pins Redocly CLI
-- Git's hooks run through hk from `.config/hk.pkl`
-- Toolchain files pin this repository's own tools, and no consumer meets either
-- `cargo xtask write` writes the description, generated source, vendor clients, lifecycle tables, and versions
-- `cargo xtask check` fails each one stale or orphaned
-- `cargo xtask bump` rewrites each image pin from `regctl`'s reads of each registry the pin names, and `regctl` sits in `.config/mise.toml`
-- `cargo xtask bump` runs `vendors`' binary `bump`, which writes each compute vendor's size tables and known names through its generated client
-- `mise` tasks drive pnpm, uv, maturin, and dotnet, as Temporal's sdk-dotnet does, and `mise run gate` runs every check as one `depends` graph
-- `mise run clean` removes what builds and test runs write, through `cargo clean` and `tsc --build --clean`
-- Workflows are GitHub Actions workflows written by hand, one each running the gate, release, and the member image
+- Forge's locked flake supplies project tools through development shells for local work, CI, and releases
+- `nix run .#setup` installs hk's Git hooks from `.config/hk.pkl`
+- `cargo xtask write` writes the JSON Schema, TypeScript and Python builders, and the Python version module
+- `cargo xtask check` detects missing, stale, or orphaned outputs and checks the JavaScript package version against the workspace
+- `cargo xtask bump` updates image pins from registry manifests through `regctl`
+- `cargo xtask gate` runs independent checks in parallel and blocks tasks whose prerequisites failed
+- GitHub Actions runs the gate, engine releases, PostgreSQL member image delivery, and action pin updates
 - Workspaces of pnpm and uv sit at the root beside their lockfiles, as Biome and Rspack keep pnpm's and Turso and pydantic keep uv's
 - Both Python packages build with maturin: `bindings = "bin"` for `zirbana`, and `bindings = "pyo3"` for the worker
 - Each tool's own lockfile is committed, since this repository builds a binary: `Cargo.lock`, `pnpm-lock.yaml`, and `uv.lock`
@@ -1039,7 +1034,7 @@ Versions the code is shaped for, where each constrains a piece of the architectu
 
 | [INDEX] | [TARGET]              | [SHAPED_FOR]                      | [CONSTRAINS]                                                             |
 | :-----: | :-------------------- | :-------------------------------- | :----------------------------------------------------------------------- |
-|  [01]   | Node                  | 26                                | Definition files of erasable syntax, worker binding at Node-API 10       |
+|  [01]   | Node                  | Pinned development shell          | Definition files of erasable syntax, worker binding at Node-API 10       |
 |  [02]   | Bun                   | 1.4                               | Worker binding through Node-API                                          |
 |  [03]   | Python                | 3.15                              | One `abi3t` worker wheel per platform (PEP 803), `PyModExport` (PEP 793) |
 |  [04]   | .NET, C#              | 11, 15                            | `#:package` in `backend.cs`, native files under `runtimes/{rid}/native`  |

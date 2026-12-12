@@ -2,8 +2,8 @@
   "compilerOptions": {
     "composite": true,
     "isolatedDeclarations": true,
-    "rootDir": "src",
     "outDir": "dist",
+    "tsBuildInfoFile": "tsconfig.tsbuildinfo",
     "module": "nodenext",
     "types": ["node"],
     "rewriteRelativeImportExtensions": true,

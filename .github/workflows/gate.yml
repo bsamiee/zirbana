@@ -24,90 +24,75 @@ jobs:
     # --- [PLAN]
 
     plan:
-        name: Plan gate matrix
+        name: Plan pull request coverage
+        if: ${{ github.event_name == 'pull_request' }}
         runs-on: ubuntu-slim
         timeout-minutes: 5
         permissions:
             contents: read
         outputs:
-            matrix: ${{ steps.plan.outputs.matrix }}
+            linux-only: ${{ steps.paths.outputs.linux-only }}
         steps:
-            - name: Check out history metadata
+            - name: Check out merge commit and base
               uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-              timeout-minutes: &net 5
               with:
-                  fetch-depth: 0
-                  filter: tree:0
+                  fetch-depth: 2
+                  filter: blob:none
                   persist-credentials: false
-            - id: plan
-              name: Plan affected runners
-              env:
-                  PR_BASE: ${{ github.event.pull_request.base.sha }}
-                  PUSH_BEFORE: ${{ github.event.before }}
-              run: |
-                  base=""
-                  if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
-                    base="$PR_BASE"
-                  elif [[ "$GITHUB_EVENT_NAME" == "push" && "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]]; then
-                    base="$PUSH_BEFORE"
-                  fi
-                  matrix="$({ [[ -z "$base" ]] || git diff -z --name-only "$base" HEAD; } \
-                    | jq -Rsc -L .github --arg event "$GITHUB_EVENT_NAME" --arg ref "$GITHUB_REF" --arg base "$base" \
-                      'include "gate"; split("\u0000") | map(select(length > 0)) | gate_matrix($event; $ref; $base)')"
-                  printf 'matrix=%s\n' "$matrix" >>"$GITHUB_OUTPUT"
+                  sparse-checkout: .github/workflows/gate.yml
+                  sparse-checkout-cone-mode: false
+            - id: paths
+              name: Select Linux only for documentation changes
+              run: |-
+                  changed=0
+                  git diff --quiet --no-renames HEAD^1 HEAD -- . ':(exclude,glob)docs/**/*.md' ':(exclude)README.md' ':(exclude)CLAUDE.md' || changed=$?
+                  case "$changed" in
+                    0) printf 'linux-only=true\n' >>"$GITHUB_OUTPUT" ;;
+                    1) ;;
+                    *) exit "$changed" ;;
+                  esac
 
     # --- [CHECK]
 
     check:
-        name: ${{ matrix.name }}
+        name: ${{ case(matrix.runner == 'xcode-27', 'macOS arm64', 'Linux x64') }}
         needs: plan
+        if: ${{ !cancelled() && (needs.plan.result == 'success' || needs.plan.result == 'skipped') }}
         strategy:
             fail-fast: false
             matrix:
-                include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+                runner: ${{ fromJSON(case(needs.plan.outputs.linux-only == 'true', '["ubuntu-26.04"]', '["ubuntu-26.04","xcode-27"]')) }}
         runs-on: ${{ matrix.runner }}
-        timeout-minutes: ${{ matrix.timeout }}
+        timeout-minutes: 120
         permissions:
             contents: read
             id-token: write # exchanges for the niks3 OIDC token
         env:
-            HOST: ${{ matrix.host }}
-            NEXTEST_PROFILE: ${{ matrix.profile }}
-            S3_CACHE_ENABLED: ${{ secrets.AWS_ACCESS_KEY_ID != '' }}
+            NEXTEST_PROFILE: ${{ case(matrix.runner == 'xcode-27', 'hosted-mac', 'default') }}
+            R2_CACHE: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && secrets.AWS_ACCESS_KEY_ID != '' && secrets.AWS_SECRET_ACCESS_KEY != '' }}
         steps:
             - name: Check out repository
               uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-              timeout-minutes: *net
+              timeout-minutes: 5
               with:
                   persist-credentials: false
-            - id: disk-prune
-              name: Prune unused Linux SDKs when disk headroom is low
+            - name: Prune unused Linux SDKs when disk headroom is low
               if: ${{ runner.os == 'Linux' }}
-              background: true
               run: |
                   free_kib="$(df -Pk / | awk 'NR==2 {print $4}')"
                   if (( free_kib < 41943040 )); then
                     printf '%s\n' /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL \
                       | sudo xargs -n 1 -P 0 rm -rf
                   fi
-            - name: Setup Nix environment
-              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@e9fc41c5c94d78110809676040b177324e71567b # v1.0.0
-              timeout-minutes: *net
-              env:
-                  CARGO_HOME: ${{ runner.temp }}/cargo
-              with:
-                  server-url: ${{ vars.NIKS3_SERVER_URL }}
-                  dev-shell: .#default
-                  upload: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-                  upload-mode: post
-                  pin-name: ${{ format('{0}-default-{1}-{2}', github.event.repository.name, runner.os, runner.arch) }}
+            - name: Set Cargo cache location
+              run: printf 'CARGO_HOME=%s/cargo\n' "$RUNNER_TEMP" >>"$GITHUB_ENV"
             - id: cargo-cache
               name: Restore Cargo target and registry cache from S3
-              if: ${{ env.S3_CACHE_ENABLED == 'true' }}
+              if: ${{ env.R2_CACHE == 'true' }}
               background: true
+              continue-on-error: true
               uses: runs-on/cache/restore@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
               env: &bucket
-                  CARGO_HOME: ${{ runner.temp }}/cargo
                   RUNS_ON_S3_BUCKET_CACHE: ${{ vars.RUNS_ON_S3_BUCKET_CACHE }}
                   RUNS_ON_S3_BUCKET_ENDPOINT: ${{ vars.RUNS_ON_S3_BUCKET_ENDPOINT }}
                   RUNS_ON_S3_FORCE_PATH_STYLE: ${{ vars.RUNS_ON_S3_FORCE_PATH_STYLE }}
@@ -119,12 +104,13 @@ jobs:
                       target
                       ${{ runner.temp }}/cargo/registry/cache
                       ${{ runner.temp }}/cargo/git/db
-                  key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
-                  restore-keys: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
+                  key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml', 'flake.lock') }}-${{ hashFiles('Cargo.lock') }}
+                  restore-keys: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml', 'flake.lock') }}-
             - id: packages
               name: Restore pnpm and uv caches from S3
-              if: ${{ env.S3_CACHE_ENABLED == 'true' }}
+              if: ${{ env.R2_CACHE == 'true' }}
               background: true
+              continue-on-error: true
               uses: runs-on/cache/restore@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
               env: *bucket
               with:
@@ -132,68 +118,61 @@ jobs:
                       ~/.cache/uv
                       ~/.local/share/pnpm/store
                       ~/Library/pnpm/store
-                  key: packages-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'uv.lock') }}
+                  key: packages-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'uv.lock', 'flake.lock') }}
                   restore-keys: packages-${{ runner.os }}-${{ runner.arch }}-
-            - name: Wait for background disk prune and cache restores
+            - name: Setup Nix environment
+              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@94b3a1ea1805af7cc45be0a8c60bcea6f436869a # main
+              timeout-minutes: 15
+              with:
+                  server-url: ${{ vars.NIKS3_SERVER_URL }}
+                  dev-shell: ci-gate
+                  upload: ${{ vars.NIKS3_SERVER_URL != '' && github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+                  pin-name: ${{ case(github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch), format('{0}-gate-{1}-{2}', github.event.repository.name, runner.os, runner.arch), '') }}
+            - name: Wait for package cache restores
               wait:
-                  - disk-prune
                   - cargo-cache
                   - packages
             - id: gate
               name: Run workspace gate
-              env:
-                  CARGO_HOME: ${{ runner.temp }}/cargo
-              run: cargo xtask gate --host "$HOST" --json-report "$RUNNER_TEMP/gate.json"
+              run: cargo xtask gate --json-report "$RUNNER_TEMP/gate.json"
             - name: Summarize gate tasks
-              if: ${{ !cancelled() && steps.gate.outcome != 'skipped' }}
+              if: ${{ !cancelled() && (steps.gate.outcome == 'success' || steps.gate.outcome == 'failure') }}
               run: |
                   [[ -f "$RUNNER_TEMP/gate.json" ]] || exit 0
-                  jq -L .github -r --arg host "$HOST" 'include "gate"; gate_summary($host)' "$RUNNER_TEMP/gate.json" \
+                  jq -L .github -r 'include "gate"; gate_summary' "$RUNNER_TEMP/gate.json" \
                     | tee -a "$GITHUB_STEP_SUMMARY"
                   jq -L .github -r 'include "gate"; gate_errors' "$RUNNER_TEMP/gate.json"
             - name: Save Cargo target and registry cache to S3
-              if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && env.S3_CACHE_ENABLED == 'true' && steps.gate.outcome == 'success' && steps.cargo-cache.outputs.cache-hit != 'true' }}
+              if: ${{ success() && env.R2_CACHE == 'true' && steps.gate.outcome == 'success' && steps.cargo-cache.outputs.cache-primary-key != '' && steps.cargo-cache.outputs.cache-hit != 'true' }}
               background: true
+              continue-on-error: true
               uses: runs-on/cache/save@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
               env: *bucket
               with:
                   path: *cargo
                   key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
             - name: Save pnpm and uv caches to S3
-              if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && env.S3_CACHE_ENABLED == 'true' && steps.gate.outcome == 'success' && steps.packages.outputs.cache-hit != 'true' }}
+              if: ${{ success() && env.R2_CACHE == 'true' && steps.gate.outcome == 'success' && steps.packages.outputs.cache-primary-key != '' && steps.packages.outputs.cache-hit != 'true' }}
               background: true
+              continue-on-error: true
               uses: runs-on/cache/save@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
               env: *bucket
               with:
                   path: *packages
                   key: ${{ steps.packages.outputs.cache-primary-key }}
             - name: Wait for background cache saves
-              wait-all: true
+              wait-all:
 
     # --- [GATE]
 
     gate:
         name: CI
-        needs: [plan, check]
+        needs: check
         if: ${{ !cancelled() }}
         runs-on: ubuntu-slim
         timeout-minutes: 5
-        permissions:
-            contents: read
         steps:
-            - name: Check out jq modules
-              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-              timeout-minutes: *net
-              with:
-                  sparse-checkout: |
-                      .github/format.jq
-                      .github/diagnostics.jq
-                  sparse-checkout-cone-mode: false
-                  persist-credentials: false
-            - name: Summarize upstream jobs and require pass or skip
+            - name: Require every selected platform
               env:
-                  NEEDS: ${{ toJSON(needs) }}
-              run: |
-                  jq -L .github -r --arg server "$GITHUB_SERVER_URL" --arg repo "$GITHUB_REPOSITORY" --arg run_id "$GITHUB_RUN_ID" \
-                    'include "diagnostics"; gate_summary($server; $repo; $run_id)' <<<"$NEEDS" | tee -a "$GITHUB_STEP_SUMMARY"
-                  jq -L .github -r 'include "diagnostics"; gate_errors' <<<"$NEEDS"
+                  RESULT: ${{ needs.check.result }}
+              run: test "$RESULT" = success

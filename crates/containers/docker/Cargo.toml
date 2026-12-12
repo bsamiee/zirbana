@@ -17,7 +17,7 @@ base64.workspace = true
 bollard.workspace = true
 bollard-stubs.workspace = true
 bytesize.workspace = true
-derive_more = { workspace = true, features = ["as_ref", "deref", "display", "from_str"] }
+derive_more = { workspace = true, features = ["as_ref", "deref", "display", "error", "from_str"] }
 flate2.workspace = true
 fs-err = { workspace = true, features = ["tokio"] }
 futures = { workspace = true, features = ["alloc"] }

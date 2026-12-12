@@ -61,14 +61,13 @@ const PYTHON: &[&str] = &[
     "services/.python-version",
     "services/uv.lock",
     "services/apps/ingest/pyproject.toml",
-    "services/apps/ingest/src/ingest/__init__.py",
+    "services/apps/ingest/ingest/__init__.py",
     "services/packages/lib/pyproject.toml",
-    "services/packages/lib/src/lib/__init__.py",
+    "services/packages/lib/lib/__init__.py",
     "services/packages/other/pyproject.toml",
 ];
 
-const RUST: &[&str] =
-    &["Cargo.toml", "Cargo.lock", "apps/tiler/Cargo.toml", "apps/tiler/src/main.rs", "crates/geo/Cargo.toml", "crates/geo/src/lib.rs", "crates/other/Cargo.toml", "crates/other/src/lib.rs"];
+const RUST: &[&str] = &["Cargo.toml", "Cargo.lock", "apps/tiler/Cargo.toml", "apps/tiler/main.rs", "crates/geo/Cargo.toml", "crates/geo/lib.rs", "crates/other/Cargo.toml", "crates/other/lib.rs"];
 
 const DOTNET: &[&str] = &["Directory.Build.props", "apps/api/Api.csproj", "apps/api/Program.cs", "libs/Shared/Shared.csproj", "libs/Shared/Word.cs", "libs/Other/Other.csproj"];
 
@@ -251,8 +250,8 @@ async fn a_failed_evaluation_names_its_exit_and_what_it_said_and_keeps_no_readin
 #[rstest]
 #[case::node("node", NODE, Base::Node(package("./apps/portfolio")), ("apps/portfolio/zirbana/resources.js", "const proof = 1;\n"), &["dist/server.js"], "ui 1")]
 #[case::lone("lone", LONE, Base::Node(package("./")), ("zirbana/resources.js", "const proof = 1;\n"), &["dist/server.js"], "lone 1 on 24")]
-#[case::python("python", PYTHON, Base::Python(package("./services/apps/ingest")), ("services/apps/ingest/src/ingest/zirbana/__init__.py", "proof = 1\n"), &["ingest"], "lib 1")]
-#[case::rust("rust", RUST, crate_("./apps/tiler"), ("apps/tiler/src/backend/mod.rs", "pub const PROOF: u8 = 1;\n"), &["tiler"], "geo 1")]
+#[case::python("python", PYTHON, Base::Python(package("./services/apps/ingest")), ("services/apps/ingest/ingest/zirbana/__init__.py", "proof = 1\n"), &["ingest"], "lib 1")]
+#[case::rust("rust", RUST, crate_("./apps/tiler"), ("apps/tiler/backend/mod.rs", "pub const PROOF: u8 = 1;\n"), &["tiler"], "geo 1")]
 #[case::dotnet(
     "dotnet",
     DOTNET,

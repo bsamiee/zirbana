@@ -23,19 +23,6 @@ use crate::download::staged;
 use crate::endpoint::Docker;
 use crate::project::{Label, Project, labelled, labels};
 
-// --- [CONSTANTS] -----------------------------------------------------------------------
-
-const COUNTER: &str = "registry.k8s.io/kube-proxy:v1.38.0-beta.0@sha256:31d8eda976fba14e22fb0c1863b728b70d9f23e0b8be635ff2613f6d2d16b930";
-
-const COUNTED: &str = r#"for link in /sys/class/net/*; do link=${link##*/}; [ "$link" = lo ] || devices="${devices:+$devices, }\"$link\""; done
-{
-    echo 'add table netdev zirbana'
-    echo 'add counter netdev zirbana accepted'
-    [ -z "$devices" ] || printf '%s\n' "add chain netdev zirbana egress { type filter hook egress devices = { $devices } priority 0; policy accept; }" \
-        'flush chain netdev zirbana egress' "$RULES"
-    echo 'list counter netdev zirbana accepted'
-} | nft --json --file -"#;
-
 // --- [MODELS] --------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -85,6 +72,15 @@ pub async fn held(file: &Path) -> Result<Option<Record>, DockerError> {
 
 pub async fn renewed(docker: &Docker, file: &Path, container: &ContainerSummary, now: Timestamp) -> Result<Option<Record>, NEVec<DockerError>> {
     async fn accepted(docker: &Docker, id: &str, state: Option<ContainerSummaryStateEnum>) -> Result<Option<u64>, DockerError> {
+        const COUNTER: &str = "registry.k8s.io/kube-proxy:v1.38.0-beta.0@sha256:31d8eda976fba14e22fb0c1863b728b70d9f23e0b8be635ff2613f6d2d16b930";
+        const COUNTED: &str = r#"for link in /sys/class/net/*; do link=${link##*/}; [ "$link" = lo ] || devices="${devices:+$devices, }\"$link\""; done
+{
+    echo 'add table netdev zirbana'
+    echo 'add counter netdev zirbana accepted'
+    [ -z "$devices" ] || printf '%s\n' "add chain netdev zirbana egress { type filter hook egress devices = { $devices } priority 0; policy accept; }" \
+        'flush chain netdev zirbana egress' "$RULES"
+    echo 'list counter netdev zirbana accepted'
+} | nft --json --file -"#;
         #[derive(serde::Deserialize)]
         struct Listing {
             nftables: (IgnoredAny, Listed),

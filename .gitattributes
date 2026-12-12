@@ -1,7 +1,7 @@
 zirbana.schema.json linguist-generated
-packages/javascript/zirbana/src/generated/** linguist-generated
+packages/javascript/zirbana/generated/** linguist-generated
 packages/python/zirbana/python/zirbana/_generated/** linguist-generated
 Cargo.lock linguist-generated
 pnpm-lock.yaml linguist-generated
 uv.lock linguist-generated
-tests/src/snapshots/*.snap linguist-generated
+tests/snapshots/*.snap linguist-generated

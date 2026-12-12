@@ -88,7 +88,7 @@ pub fn modules(read: &Description<'_>) -> Result<Vec<(PathBuf, String)>, NEVec<C
                 export const $vendor: { $(for built in builders join (; ) => readonly $(built.name): typeof $(built.name)) } = { $(for built in builders join (, ) => $(built.name)) };
             )
         };
-        let file = Path::new("src/generated").join(spelled(module)).with_extension("ts");
+        let file = Path::new("generated").join(spelled(module)).with_extension("ts");
         match tokens.to_file_string() {
             Ok(source) => Ok((file, [HEADER, &source].concat())),
             Err(fmt::Error) => Err(NEVec::new(CodegenError::Format { file })),

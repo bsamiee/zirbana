@@ -9,6 +9,7 @@ publish = false
 ignored = ["zirbana-cli"] # Read by no code: an artifact edge whose binary the command cases run through `CARGO_BIN_FILE_ZIRBANA_CLI_zirbana`
 
 [lib]
+path    = "lib.rs"
 doctest = false # No doc comment holds an example to run
 
 [dev-dependencies]

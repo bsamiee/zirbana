@@ -2,6 +2,7 @@ use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use itertools::Itertools as _;
 use nodejs_semver::{Range, SemverError, Version, VersionParts};
 use oci_spec::distribution::Reference;
 use serde::Deserialize;
@@ -26,43 +27,79 @@ enum OnFail {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Lock {
-    importers: BTreeMap<String, Importer>,
+    #[serde(alias = "importers")]
+    projects: BTreeMap<String, Project>,
     packages: BTreeMap<String, Locked>,
     snapshots: BTreeMap<String, Snapshot>,
+    settings: Settings,
+}
+
+#[derive(Default, Deserialize)]
+struct Settings {
+    #[serde(default)]
+    catalogs: BTreeMap<String, BTreeMap<String, Dependency>>,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-struct Importer {
-    dependencies: BTreeMap<String, Resolved>,
-    dev_dependencies: BTreeMap<String, Resolved>,
-    optional_dependencies: BTreeMap<String, Resolved>,
-    package_manager_dependencies: BTreeMap<String, Resolved>,
-}
-
-#[derive(Deserialize)]
-struct Resolved {
-    version: String,
-}
-
-#[derive(Deserialize)]
-struct Locked {
-    resolution: Resolution,
+struct Project {
+    name: Option<String>,
+    dependencies: BTreeMap<String, Dependency>,
+    dev_dependencies: BTreeMap<String, Dependency>,
+    optional_dependencies: BTreeMap<String, Dependency>,
+    package_manager_dependencies: BTreeMap<String, Dependency>,
 }
 
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum Resolution {
-    Directory { directory: String },
-    Tarball { tarball: String },
+enum Dependency {
+    Text(String),
+    Fields { version: Option<String>, specifier: Option<String> },
+}
+
+impl Dependency {
+    fn version(&self) -> Option<&str> {
+        match self {
+            Self::Text(version) => Some(version),
+            Self::Fields { version, specifier: _ } => version.as_deref(),
+        }
+    }
+
+    fn specifier(&self) -> Option<&str> {
+        match self {
+            Self::Text(specifier) => Some(specifier),
+            Self::Fields { version: _, specifier } => specifier.as_deref(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Locked {
+    resolution: Option<Resolution<String>>,
+    integrity: Option<IgnoredAny>,
+    #[serde(flatten)]
+    shared: Snapshot,
+    #[serde(default)]
+    snapshots: Vec<Snapshot>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Resolution<P> {
+    Directory { directory: P },
+    Tarball { tarball: P },
     Registry(IgnoredAny),
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct Snapshot {
-    dependencies: BTreeMap<String, String>,
-    optional_dependencies: BTreeMap<String, String>,
+    dependencies: BTreeMap<String, Dependency>,
+    optional_dependencies: BTreeMap<String, Dependency>,
+}
+
+impl Snapshot {
+    fn targets(&self) -> impl Iterator<Item = (&str, &str)> { iter::chain(&self.dependencies, &self.optional_dependencies).filter_map(|(name, reference)| Some((name.as_str(), reference.version()?))) }
 }
 
 #[derive(Deserialize)]
@@ -141,31 +178,59 @@ pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Resul
             None => Ok(Node::Key(format!("{name}@{version}"))),
         }
     }
+    fn package_name(stated: &str) -> Option<&str> { stated.rsplit_once('@').and_then(|(name, _)| (!name.is_empty()).then_some(name)) }
     let (root, folder) = find_root(folder, "pnpm-lock.yaml", snapshot)?;
     let lockfile = join(&root, "pnpm-lock.yaml");
-    let documents = serde_saphyr::from_slice_multiple::<Lock>(&snapshot[&lockfile]).map_err(|source| ImageError::Yaml { path: PathBuf::from(&lockfile), source: Box::new(source) })?;
-    let top = documents.first().and_then(|first| first.importers.get("."));
-    let recorded = top.and_then(|held| held.package_manager_dependencies.get("pnpm")).and_then(|pnpm| exact(&pnpm.version));
-    let lock = documents.into_iter().fold(Lock::default(), |mut merged, Lock { importers, packages, snapshots }| {
-        merged.importers.extend(importers);
-        merged.packages.extend(packages);
-        merged.snapshots.extend(snapshots);
-        merged
-    });
-    let resolution = |key: &str| lock.packages.get(key.split('(').next().unwrap_or(key)).map(|locked| &locked.resolution);
-    let importers = lock.importers.iter().map(|(importer, held)| {
-        let Importer { dependencies, dev_dependencies, optional_dependencies, package_manager_dependencies: _ } = held;
-        let at = join_within(&root, importer)?;
+    let invalid = |source| ImageError::Yaml { path: PathBuf::from(&lockfile), source: Box::new(source) };
+    let documents = serde_saphyr::from_slice_multiple::<Lock>(&snapshot[&lockfile]).map_err(invalid)?;
+    let recorded = documents.first().and_then(|first| first.projects.get(".")).and_then(|held| held.package_manager_dependencies.get("pnpm")).and_then(Dependency::version).and_then(exact);
+    let empty = Lock::default();
+    let lock = documents.last().unwrap_or(&empty);
+    let resolution = |key: &str| {
+        let (key, held) = lock.packages.get_key_value(key).or_else(|| lock.packages.get_key_value(key.split_once('(')?.0))?;
+        match &held.resolution {
+            Some(Resolution::Directory { directory }) => Some(Resolution::Directory { directory: directory.as_str() }),
+            Some(Resolution::Tarball { tarball }) => Some(Resolution::Tarball { tarball: tarball.as_str() }),
+            None if held.integrity.is_none() => Some(Resolution::Directory { directory: key.split_once("@file:")?.1 }),
+            Some(Resolution::Registry(IgnoredAny)) | None => None,
+        }
+    };
+    let named = lock.projects.iter().filter_map(|(path, project)| Some((project.name.as_deref()?, path.as_str()))).into_group_map();
+    let file_packages = lock.packages.keys().filter_map(|key| Some((key.split_once("@file:")?.0, key.as_str()))).into_group_map();
+    let project_target = |name: &str, value: &str, base: &str| {
+        let catalog = value.strip_prefix("catalog:").and_then(|catalog| lock.settings.catalogs.get(if catalog.is_empty() { "default" } else { catalog })?.get(name));
+        let alias = catalog.and_then(Dependency::specifier).and_then(|specifier| specifier.strip_prefix("npm:")).and_then(package_name);
+        let name = alias.unwrap_or(name);
+        let value = catalog.and_then(Dependency::version).unwrap_or(value);
+        match value.strip_prefix("workspace:") {
+            Some(target) => {
+                let package = package_name(target).unwrap_or(name);
+                match (named.get(package).map(Vec::as_slice), file_packages.get(package).map(Vec::as_slice)) {
+                    (Some([path]), None | Some([_, _, ..])) => Ok(Node::Folder(join_within(&root, path)?)),
+                    (None | Some([_, _, ..]), Some([key])) => Ok(Node::Key((*key).to_owned())),
+                    _ => Err(invalid(serde::de::Error::custom(format_args!("cannot derive the workspace dependency {name} from {value}")))),
+                }
+            }
+            None => keyed(name, value.strip_prefix("npm:").unwrap_or(value), base),
+        }
+    };
+    let projects = lock.projects.iter().map(|(project, held)| {
+        let Project { name: _, dependencies, dev_dependencies, optional_dependencies, package_manager_dependencies: _ } = held;
+        let at = join_within(&root, project)?;
         let listed = [dependencies, dev_dependencies, optional_dependencies].into_iter().flatten();
-        let targets = listed.map(|(name, Resolved { version })| keyed(name, version, &at));
-        Ok((Node::Folder(at.clone()), targets.collect::<Result<BTreeSet<_>, ImageError>>()?))
+        let targets = listed
+            .filter_map(|(name, dep)| Some((name, dep.version().or_else(|| dep.specifier())?)))
+            .map(|(name, value)| project_target(name, value, &at))
+            .collect::<Result<BTreeSet<_>, ImageError>>()?;
+        Ok((Node::Folder(at), targets))
     });
-    let injected = lock.snapshots.iter().filter(|(key, _)| matches!(resolution(key), Some(Resolution::Directory { directory: _ })));
-    let injected = injected.map(|(key, Snapshot { dependencies, optional_dependencies })| {
-        let targets = iter::chain(dependencies, optional_dependencies).map(|(name, version)| keyed(name, version, &root));
+    let packages = lock.packages.iter().filter(|(key, _)| !lock.snapshots.contains_key(*key)).map(|(key, held)| (key, &held.shared, held.snapshots.as_slice()));
+    let legacy = lock.snapshots.iter().map(|(key, held)| (key, held, [].as_slice()));
+    let directories = packages.chain(legacy).filter(|(key, _, _)| matches!(resolution(key), Some(Resolution::Directory { directory: _ }))).map(|(key, shared, variants)| {
+        let targets = iter::chain([shared], variants).flat_map(Snapshot::targets).map(|(name, version)| keyed(name, version, &root));
         Ok((Node::Key(key.clone()), targets.collect::<Result<BTreeSet<_>, ImageError>>()?))
     });
-    let edges = importers.chain(injected).collect::<Result<BTreeMap<_, _>, ImageError>>()?;
+    let edges = projects.chain(directories).collect::<Result<BTreeMap<_, _>, ImageError>>()?;
     let app = Node::Folder(folder.clone());
     edges.contains_key(&app).ok_or_else(|| ImageError::Unlisted { folder: PathBuf::from(&folder), root: PathBuf::from(&root) })?;
     let reached = reach(app, &edges);

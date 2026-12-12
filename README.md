@@ -1,10 +1,24 @@
-# Zirbana
+# [ZIRBANA]
 
 Zirbana is a software development kit for a whole backend: a project imports it in its own language and declares machines, containers, backend parts (a database, object storage, a cache, a reverse proxy), apps, background processes, and background work as short values in code. An engine this product includes makes real systems match those declarations and keeps them matched.
 
-Read `docs/BRIEF.md` first, `docs/STANDARD.md` before writing Rust, and `docs/ARCHITECTURE.md` section 06 for where each crate, package, and test sits.
+Use `docs/BRIEF.md` for product scope, `docs/STANDARD.md` for checks, and `docs/ARCHITECTURE.md` for workspace layout.
+
+With Nix installed, run the workspace gate from the repository root.
 
 ```sh
-mise run gate                   # format, clippy, the shared lint library, bans, tests
-mise tasks                      # javascript:install, python:lock, python:build
+nix develop -c cargo xtask gate
 ```
+
+Use `nix develop` to enter the same development environment for individual commands.
+Run `nix run .#setup` once per clone to install its Git hooks.
+
+```sh
+pnpm install --frozen-lockfile
+uv sync --locked --package zirbana
+cargo xtask check
+```
+
+Run `uv lock` to refresh the Python lockfile or `uv build --wheel --package zirbana` to build the wheel.
+
+Local integration cases require Docker and, on macOS, Lima. Hosted macOS CI selects `NEXTEST_PROFILE=hosted-mac`.

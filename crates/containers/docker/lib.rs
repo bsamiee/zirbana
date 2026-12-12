@@ -18,7 +18,7 @@ use zirbana_document::Refusal;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display, derive_more::Error)]
 pub enum Unready {
     #[display("it exited before its probe passed")]
     Exited,

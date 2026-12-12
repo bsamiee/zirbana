@@ -29,7 +29,7 @@ fn written() -> Result<(TempDir, PathBuf), XtaskError> {
 
 #[test]
 fn tree_write_produced_passes_check_beside_hand_written_and_ignored_files() -> Result<(), XtaskError> {
-    const KERNEL: &str = "packages/javascript/zirbana/src/kernel.ts";
+    const KERNEL: &str = "packages/javascript/zirbana/kernel.ts";
     const CACHE: &str = "packages/python/zirbana/python/zirbana/_generated/__pycache__/__init__.cpython-315.pyc";
     let (_folder, root) = written()?;
     fs_err::write(root.join(KERNEL), "export const kernel = 1;\n")?;
@@ -51,7 +51,7 @@ fn check_names_every_drift_at_once_and_write_clears_each_stale_file() -> Result<
     const DESCRIPTION: &str = "zirbana.schema.json";
     const PYTHON: &str = "packages/python/zirbana/python/zirbana/_generated/__init__.py";
     const RELEASED: &str = "packages/python/zirbana/python/zirbana/_generated/_version.py";
-    const ORPHAN: &str = "packages/javascript/zirbana/src/generated/gone.ts";
+    const ORPHAN: &str = "packages/javascript/zirbana/generated/gone.ts";
     let (folder, root) = written()?;
     fs_err::write(root.join(MANIFEST), "{ \"version\": \"9.9.9\" }\n")?;
     fs_err::write(root.join(DESCRIPTION), "{}\n")?;

@@ -123,14 +123,14 @@ pub async fn ready(docker: &Docker, wanted: &Wanted) -> Result<(), NEVec<DockerE
         let held = state().await?;
         let run = match (held.running, held.restarting) {
             (Some(true), Some(true)) => None,
-            (Some(true), Some(false) | None) => Some(held.started_at.unwrap_or_default()),
+            (Some(true), Some(false) | None) => Some(held.started_at.ok_or_else(|| NEVec::new(unanswered()))?),
             (Some(false) | None, _) => break Err(Unready::Exited),
         };
         let trying = Instant::now();
         let due = run.clone().filter(|_| trying >= next);
         let words = tried(probe, ends.saturating_duration_since(trying));
         let at = match (due.clone(), probe) {
-            (None, _) => None,
+            (None, Probe::Exec(_) | Probe::Http(_) | Probe::Tcp(_)) => None,
             (Some(_), Probe::Exec(_)) => Some(name.to_owned()),
             (Some(current), Probe::Http(_) | Probe::Tcp(_)) => {
                 let (helping, at) = helped(docker, name, kept.take(), current, ends.saturating_duration_since(trying)).await?;

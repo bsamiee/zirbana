@@ -31,7 +31,7 @@ Delivery is no crate of its own, since each part of it is a concept another crat
 |  [05]   | `vendors`    | GitHub's and Doppler's generated clients: secrets, environments, issues, compares, dispatches         |
 
 - Release operations are operations of the plan graph, journaled once in their units' journals, and no second record of a release's operations exists
-- `cargo xtask bump` rewrites each action pin as it rewrites image pins, through `vendors`' `bump` binary, which reads each tag's commit with GitHub's generated client
+- Generated consumer workflows take action pins from the workflow writer. Zirbana's own Update pins workflow updates its Actions files and action lock
 
 ## [03]-[WORKFLOW_FILE]
 

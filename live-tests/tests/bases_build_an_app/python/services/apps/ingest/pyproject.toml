@@ -10,6 +10,9 @@ ingest = "ingest:main"
 [tool.uv.sources]
 lib = { workspace = true }
 
+[tool.uv.build-backend]
+module-root = ""
+
 [build-system]
 requires = ["uv_build>=0.13.10,<0.14"]
 build-backend = "uv_build"

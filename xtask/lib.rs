@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf, StripPrefixError};
 use clap::Parser as _;
 use ignore::WalkBuilder;
 use nonempty_collections::NEVec;
+use oci_spec::distribution::Reference;
 use serde::Deserialize;
 use sysexits::ExitCode;
 use validated::Validated;
@@ -29,11 +30,16 @@ pub enum Command {
     Check,
     #[command(about = "Writes each image pin of the engine's crates at the digests its tag holds at each registry it names, refusing a pin whose \
         `linux/amd64` and `linux/arm64` images differ between registries", long_about = None)]
-    Bump,
+    Bump {
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long, value_name = "IMAGE@DIGEST")]
+        image_index: Option<Reference>,
+    },
+    #[command(about = "Prints the PostgreSQL member image build inputs as JSON", long_about = None)]
+    MemberImage,
     #[command(about = "Runs the parallel workspace gate tasks", long_about = None)]
     Gate {
-        #[arg(long, value_enum)]
-        host: Option<Host>,
         #[arg(long, value_delimiter = ',')]
         only: Vec<String>,
         #[arg(long)]
@@ -43,14 +49,6 @@ pub enum Command {
         #[arg(long, env = "CLIPPY_DRIVER_STABLE", hide_env_values = true)]
         clippy_driver_stable: Option<PathBuf>,
     },
-    #[command(about = "Removes Cargo and TypeScript build outputs", long_about = None)]
-    Clean,
-    #[command(about = "Installs the pnpm workspace dependencies", long_about = None)]
-    JsInstall,
-    #[command(about = "Builds the Python wheel via uv", long_about = None)]
-    PyBuild,
-    #[command(about = "Updates uv.lock for the Python workspace", long_about = None)]
-    PyLock,
 }
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
@@ -102,7 +100,11 @@ impl From<XtaskError> for ExitCode {
             XtaskError::Description(_) | XtaskError::Unwritten(_) | XtaskError::Gate(_) => Self::Software,
             XtaskError::Manifest { path: _, source: _ } | XtaskError::Drifted(_) => Self::DataErr,
             XtaskError::Unbumped(errors) => match errors.first() {
-                Unbumped::Source { path: _, source: _ } | Unbumped::Unplatformed { reference: _, platform: _ } | Unbumped::Split { first: _, second: _, platform: _ } => Self::DataErr,
+                Unbumped::Untagged { reference: _ }
+                | Unbumped::Source { path: _, source: _ }
+                | Unbumped::AmbiguousPlatform { reference: _, platform: _ }
+                | Unbumped::Unplatformed { reference: _, platform: _ }
+                | Unbumped::Split { first: _, second: _, platform: _ } => Self::DataErr,
                 Unbumped::Started { reference: _, source: _ } | Unbumped::Answered { reference: _, printed: _ } => Self::Unavailable,
                 Unbumped::Undecoded { reference: _, source: _ } => Self::Protocol,
             },
@@ -200,15 +202,16 @@ where
             let drifts = iter::chain(versioned, iter::chain(compared, orphaned)).try_collect::<Vec<_>>()?;
             NEVec::try_from_vec(drifts).map_or(Ok(()), |drifts| Err(XtaskError::Drifted(drifts)))
         }
-        Command::Bump => bump::bumped(root),
-        Command::Gate { host, only, json_report, rustc_stable, clippy_driver_stable } => {
-            let toolchain = gate::Toolchain { rustc: rustc_stable, clippy_driver: clippy_driver_stable };
-            gate::run_gate(host, &only, json_report.as_deref(), &toolchain, root, stdout, stderr)
+        Command::Bump { workspace, image_index } => bump::bumped(workspace.as_deref().unwrap_or(root), image_index.as_ref()),
+        Command::MemberImage => {
+            let metadata = bump::member_image()?;
+            serde_json::to_writer(&mut *stdout, &metadata)?;
+            writeln!(stdout).map_err(XtaskError::from)
         }
-        Command::Clean => gate::run_utility("clean", &[("cargo", &["clean"]), ("pnpm", &["exec", "tsc", "--build", "--clean", "tests/fixtures"])], root, stdout, stderr),
-        Command::JsInstall => gate::run_utility("js-install", &[("pnpm", &["install"])], root, stdout, stderr),
-        Command::PyBuild => gate::run_utility("py-build", &[("uv", &["build", "--wheel", "--package", "zirbana"])], root, stdout, stderr),
-        Command::PyLock => gate::run_utility("py-lock", &[("uv", &["lock"])], root, stdout, stderr),
+        Command::Gate { only, json_report, rustc_stable, clippy_driver_stable } => {
+            let tools = gate::Tools { rustc: rustc_stable, clippy_driver: clippy_driver_stable };
+            gate::run_gate(&only, json_report.as_deref(), &tools, root, stdout, stderr)
+        }
     }
 }
 
@@ -230,4 +233,4 @@ mod gate;
 // --- [EXPORTS] -------------------------------------------------------------------------
 
 pub use bump::{Platform, Unbumped};
-pub use gate::{Failure, Host};
+pub use gate::Failure;

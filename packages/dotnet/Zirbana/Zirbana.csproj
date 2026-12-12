@@ -6,7 +6,6 @@
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup>
-    <None Include="runtimes/**/zirbana" Pack="true" PackagePath="runtimes" />
-    <None Include="build/Zirbana.props" Pack="true" PackagePath="build/" />
+    <None Update="runtimes/**/zirbana;build/Zirbana.props" Pack="true" PackagePath="" />
   </ItemGroup>
 </Project>

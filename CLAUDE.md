@@ -39,7 +39,7 @@ Zirbana is the one tool a company built from nothing needs for its whole backend
 - Use `search:web` skill for any fact outside the repository
 - Use `terminal:history` skill before rerunning, re-deriving, or asking what earlier work ran, printed, found, or settled
 - Use `writing:prose` skill when writing, editing, or reviewing prose of any kind
-- Run `mise run gate` before a change is called done
+- Run `nix develop -c cargo xtask gate` before a change is called done
 
 ## [02]-[IMPLEMENTATION_STANDARDS]
 
@@ -55,7 +55,7 @@ Values come from the code, host, or package that already states them:
 - ALWAYS group manifest items and dependency rows by responsibility and order each group consistently
 - ALWAYS close a dependency gap with a package, its configuration, a newer release, or a typed decode at the boundary, never a copy of its types
 - ALWAYS target the newest package, host, and language release, prereleases included, an older release from memory is a defect
-- ALWAYS pin versions in locks and root manifests (`[workspace.dependencies]`, `mise.toml`), a missing dependency joins its declaring file
+- ALWAYS pin dependencies in their package manifests and lockfiles, toolchains in `rust-toolchain.toml` and `flake.lock`
 - ALWAYS reference a package directly in every crate or package that names its types
 
 ## [04]-[CODE_QUALITY]

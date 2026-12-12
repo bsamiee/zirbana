@@ -124,10 +124,14 @@ async fn up_starts_each_part_an_exec_beside_it_reaches_and_its_end_removes_them(
         let logins = time::timeout(Duration::from_mins(1), async {
             let mut database = PgConnection::connect(&value("ZIRBANA_DB_URL")?).await?;
             let database = sqlx::query_as::<_, (String, String, i32, i32)>(
-                "select current_user::text, current_database()::text, rolconnlimit, current_setting('max_connections')::int - current_setting('superuser_reserved_connections')::int - current_setting('reserved_connections')::int from pg_roles where rolname = current_user",
+                "select current_user::text, current_database()::text, rolconnlimit,
+                        current_setting('max_connections')::int
+                      - current_setting('superuser_reserved_connections')::int
+                      - current_setting('reserved_connections')::int
+                   from pg_roles where rolname = current_user",
             )
-                .fetch_one(&mut database)
-                .await?;
+            .fetch_one(&mut database)
+            .await?;
             let mut pooled = PgConnection::connect(&value("ZIRBANA_DB_POOL_URL")?).await?;
             let pooled = sqlx::query_as::<_, (String,)>("select current_user::text").fetch_one(&mut pooled).await?;
             let (cache, sessions) = (cached("CACHE").await?, cached("SESSIONS").await?);
@@ -177,7 +181,7 @@ async fn up_starts_each_part_an_exec_beside_it_reaches_and_its_end_removes_them(
     assert_eq!(
         (status, (user, database, (3..capacity).contains(&limit)), pooled, cache.as_str(), sessions.as_str(), got.as_str()),
         (Some(0), (role.clone(), role.clone(), true), (role,), "yes", "yes", "kept"),
-        "the app's values reach each share from this computer, its database directly and through PgBouncer, and its role's limit of {limit} holds its two processes and its exec's session within the server's {capacity}"
+        "direct and pooled logins share the app role, with room for both processes and exec (limit {limit}, capacity {capacity})"
     );
     let ids = |listed: &BTreeMap<String, ContainerSummary>| listed.values().map(|summary| summary.id.clone()).collect::<Vec<_>>();
     assert_eq!(ids(&beside), ids(&held), "an `exec` beside `up` joins its parts and starts no second");
