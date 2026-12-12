@@ -346,38 +346,27 @@ fn rustup_which(id: &'static str, tool: &str, root: &Path) -> Result<PathBuf, Fa
     Ok(PathBuf::from(resolved))
 }
 
+fn resolve_tool(id: &'static str, tool: &str, configured: Option<&Path>, root: &Path) -> Result<PathBuf, Failure> {
+    configured.filter(|path| !path.as_os_str().is_empty()).map_or_else(|| rustup_which(id, tool, root), |path| Ok(path.to_path_buf()))
+}
+
 fn env_overrides(id: &'static str, mode: EnvMode, toolchain: &Toolchain, root: &Path) -> Result<Vec<(&'static str, OsString)>, Failure> {
     match mode {
         EnvMode::Default => Ok(Vec::new()),
         EnvMode::PackageUnification => Ok(vec![("CARGO_RESOLVER_FEATURE_UNIFICATION", OsString::from("package"))]),
-        EnvMode::StableCheck => {
-            let rustc = match &toolchain.rustc {
-                Some(path) => path.clone(),
-                None => rustup_which(id, "rustc", root)?,
-            };
-            Ok(vec![
+        EnvMode::StableCheck | EnvMode::StableClippy => {
+            let rustc = resolve_tool(id, "rustc", toolchain.rustc.as_deref(), root)?;
+            let mut vars = vec![
                 ("RUSTC", rustc.into_os_string()),
                 ("RUSTFLAGS", OsString::new()),
                 ("CARGO_BUILD_FINGERPRINT", OsString::from("mtime")),
                 ("CARGO_RESOLVER_FEATURE_UNIFICATION", OsString::from("package")),
-            ])
-        }
-        EnvMode::StableClippy => {
-            let rustc = match &toolchain.rustc {
-                Some(path) => path.clone(),
-                None => rustup_which(id, "rustc", root)?,
-            };
-            let driver = match &toolchain.clippy_driver {
-                Some(path) => path.clone(),
-                None => rustup_which(id, "clippy-driver", root)?,
-            };
-            Ok(vec![
-                ("RUSTC", rustc.into_os_string()),
-                ("RUSTC_WORKSPACE_WRAPPER", driver.into_os_string()),
-                ("RUSTFLAGS", OsString::new()),
-                ("CARGO_BUILD_FINGERPRINT", OsString::from("mtime")),
-                ("CARGO_RESOLVER_FEATURE_UNIFICATION", OsString::from("package")),
-            ])
+            ];
+            if matches!(mode, EnvMode::StableClippy) {
+                let driver = resolve_tool(id, "clippy-driver", toolchain.clippy_driver.as_deref(), root)?;
+                vars.push(("RUSTC_WORKSPACE_WRAPPER", driver.into_os_string()));
+            }
+            Ok(vars)
         }
     }
 }
@@ -405,22 +394,20 @@ fn run_step(id: &'static str, step: &Step, root: &Path, env: &[(&'static str, Os
     Err(Failure::Exited { id, status: exit_label(output.status), detail: tail_lines(&combined, 40) })
 }
 
-#[derive(serde::Deserialize)]
-struct FlakeArchive {
-    inputs: ArchiveInputs,
-}
-
-#[derive(serde::Deserialize)]
-struct ArchiveInputs {
-    forge: ArchiveSource,
-}
-
-#[derive(serde::Deserialize)]
-struct ArchiveSource {
-    path: PathBuf,
-}
-
 fn verify_forge_jq(root: &Path) -> Result<(), Failure> {
+    #[derive(serde::Deserialize)]
+    struct FlakeArchive {
+        inputs: ArchiveInputs,
+    }
+    #[derive(serde::Deserialize)]
+    struct ArchiveInputs {
+        forge: ArchiveSource,
+    }
+    #[derive(serde::Deserialize)]
+    struct ArchiveSource {
+        path: PathBuf,
+    }
+
     let output =
         ProcessCommand::new("nix").args(["flake", "archive", "--offline", "--json"]).current_dir(root).output().map_err(|source| Failure::Started { id: "actionlint", program: "nix", source })?;
     if !output.status.success() {
@@ -442,35 +429,16 @@ fn verify_forge_jq(root: &Path) -> Result<(), Failure> {
 }
 
 fn execute_task(spec: &TaskSpec, root: &Path, toolchain: &Toolchain) -> TaskOutcome {
+    const ACTIONLINT_CHECKS: [Step; 3] = [
+        Step { cwd: None, program: "jactionlint", args: &["--profile", "pedantic", "--strict-exit", "--no-online"] },
+        Step { cwd: None, program: "zizmor", args: &["--offline", "--min-severity", "medium", ".github"] },
+        Step { cwd: None, program: "gh-actions-lock", args: &["--verify-local"] },
+    ];
     let started = Timestamp::now();
     let result = match &spec.action {
-        Action::Commands(steps) => env_overrides(spec.id, spec.env, toolchain, root).and_then(|env| {
-            let mut last_tail = String::new();
-            for step in *steps {
-                last_tail = run_step(spec.id, step, root, &env)?;
-            }
-            Ok(last_tail)
-        }),
+        Action::Commands(steps) => env_overrides(spec.id, spec.env, toolchain, root).and_then(|env| steps.iter().try_fold(String::new(), |_, step| run_step(spec.id, step, root, &env))),
         Action::XtaskCheck => crate::run(Command::Check, root).map(|()| String::new()).map_err(|error| Failure::Check { id: spec.id, detail: format!("{}", std::error::Report::new(&error)) }),
-        Action::Actionlint => {
-            let checks = [
-                Step { cwd: None, program: "jactionlint", args: &["--profile", "pedantic", "--strict-exit", "--no-online"] },
-                Step { cwd: None, program: "zizmor", args: &["--offline", "--min-severity", "medium", ".github"] },
-                Step { cwd: None, program: "gh-actions-lock", args: &["--verify-local"] },
-            ];
-            let mut last_tail = String::new();
-            let mut outcome = Ok(());
-            for step in &checks {
-                match run_step(spec.id, step, root, &[]) {
-                    Ok(tail) => last_tail = tail,
-                    Err(failure) => {
-                        outcome = Err(failure);
-                        break;
-                    }
-                }
-            }
-            outcome.and_then(|()| verify_forge_jq(root)).map(|()| last_tail)
-        }
+        Action::Actionlint => ACTIONLINT_CHECKS.iter().try_fold(String::new(), |_, step| run_step(spec.id, step, root, &[])).and_then(|tail| verify_forge_jq(root).map(|()| tail)),
     };
     let duration_ms = Timestamp::now().duration_since(started).unsigned_abs().as_millis();
     match result {
@@ -538,7 +506,7 @@ where
             }
 
             if in_flight == 0 {
-                continue;
+                break;
             }
 
             let Ok(outcome) = receiver.recv() else { break };

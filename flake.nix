@@ -55,11 +55,53 @@
           # --- [TREEFMT] ------------------------------------------------------------------
 
           treefmtConfig = {
-            enableRustfmt = true;
             checkSrc = lib.fileset.toSource {
               root = ./.;
               fileset = lib.fileset.fileFilter (f: f.hasExt "nix") ./.;
             };
+            excludes = [
+              ".cargo/*"
+              ".github/workflows/actions.lock"
+              "**/.python-version"
+              "*.cjs"
+              "*.config"
+              "*.cs"
+              "*.csproj"
+              "*.css"
+              "*.Dockerfile"
+              "*.graphql"
+              "*.hbs"
+              "*.html"
+              "*.jq"
+              "*.js"
+              "*.json"
+              "*.json5"
+              "*.jsonc"
+              "*.jsx"
+              "*.lua"
+              "*.md"
+              "*.mdx"
+              "*.mjs"
+              "*.mts"
+              "*.mustache"
+              "*.pkl"
+              "*.props"
+              "*.py"
+              "*.pyi"
+              "*.rs"
+              "*.scss"
+              "*.snap"
+              "*.sql"
+              "*.toml"
+              "*.ts"
+              "*.tsx"
+              "*.txt"
+              "*.typed"
+              "*.vue"
+              "*.xml"
+              "*.yaml"
+              "*.yml"
+            ];
           };
 
           # --- [DEVSHELLS] ----------------------------------------------------------------
