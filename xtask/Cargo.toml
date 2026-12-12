@@ -21,6 +21,7 @@ bench = false # No benchmark exists, so no harness builds
 clap.workspace = true
 fs-err.workspace = true
 ignore.workspace = true
+jiff = { workspace = true, features = ["std"] }
 nonempty-collections.workspace = true
 oci-spec.workspace = true
 proc-macro2.workspace = true

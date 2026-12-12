@@ -6961,6 +6961,7 @@ dependencies = [
  "clap",
  "fs-err",
  "ignore",
+ "jiff 1.0.3",
  "nonempty-collections",
  "oci-spec",
  "proc-macro2",

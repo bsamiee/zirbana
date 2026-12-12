@@ -40,7 +40,7 @@ thiserror = { version = "2.0.21", default-features = false }  # One error enum p
 
 # --- [COMMAND_LINE]
 
-clap = { version = "4.6.10", default-features = false, features = ["derive", "error-context", "help", "std", "usage"] }  # Arguments of the engine: commands as an enum, help, usage, and the context of a refused argument
+clap = { version = "4.6.10", default-features = false, features = ["derive", "env", "error-context", "help", "std", "usage"] }  # Arguments of the engine: commands as an enum, help, usage, and the context of a refused argument
 clap-verbosity-flag = { version = "3.0.4", default-features = false, features = ["tracing"] }  # `-v` and `-q` of every command, global and exclusive, as the level of `tracing`
 
 # --- [DERIVES]
