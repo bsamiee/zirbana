@@ -4,7 +4,7 @@
     // --- [EXCLUSIONS]
 
     "files.exclude": {
-        "**/.mypy_cache": true,
+        ".cache": true,
         "**/.pytest_cache": true,
         "**/.ruff_cache": true,
         "**/.venv": true,
@@ -17,7 +17,7 @@
         "target": true
     },
     "files.watcherExclude": {
-        "**/.mypy_cache/**": true,
+        ".cache/**": true,
         "**/.pytest_cache/**": true,
         "**/.ruff_cache/**": true,
         "**/.venv/**": true,

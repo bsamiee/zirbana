@@ -1,16 +1,28 @@
 # --- [OPERATIONS] -----------------------------------------------------------------------
 
-# --- [ENGINE_MATRIX]
+# --- [PLAN]
 
-def engine_matrix:
-    "--zig --auditwheel check --compatibility manylinux2014 musllinux_1_2" as $musl
+def engine($target):
+    $target
+    | capture("^(?<arch>[^-]+)-[^-]+-(?<os>[^-]+)(?:-(?<abi>[^-]+))?$")
+    | select(.abi != "gnu") as {$arch, $os}
+    | {aarch64: "arm64", x86_64: "x64"}[$arch] as $cpu
     | {
-        include: [
-          {name: "macOS arm64", runner: "xcode-27", target: "aarch64-apple-darwin", os: "darwin", cpu: "arm64", rid: "osx-arm64", wheel: ""},
-          {name: "Linux x64", runner: "ubuntu-26.04", target: "x86_64-unknown-linux-musl", os: "linux", cpu: "x64", rid: "linux-x64", wheel: $musl},
-          {name: "Linux arm64", runner: "ubuntu-26.04-arm", target: "aarch64-unknown-linux-musl", os: "linux", cpu: "arm64", rid: "linux-arm64", wheel: $musl}
-        ]
+        name: "\($os) \($cpu)",
+        $target,
+        $os,
+        $cpu,
+        rid: "\({darwin: "osx"}[$os] // $os)-\($cpu)",
+        system: "\($arch)-\($os)",
+        wheel: {linux: "--zig --auditwheel check --compatibility manylinux2014 musllinux_1_2"}[$os] // ""
       };
+
+def plan:
+    . as [{workspace: {package: {$version}}}, {toolchain: {$targets}}]
+    | (select($ENV.GITHUB_REF_TYPE == "tag" and $ENV.GITHUB_REF_NAME != "v\($version)") | error({kind: "untagged", ref: $ENV.GITHUB_REF_NAME, $version})),
+      "version=\($version)",
+      "tag=\(first($version | select(split("+")[0] | contains("-")) | "next") // "latest")",
+      "engine-matrix=\({include: [engine($targets[])]} | tojson)";
 
 # --- [MANIFESTS]
 

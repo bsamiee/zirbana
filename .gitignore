@@ -1,17 +1,14 @@
 /target/
+/.cache/
 node_modules/
 .venv/
 __pycache__/
 .pytest_cache/
 .ruff_cache/
-.mypy_cache/
-*.egg-info/
 /dist/
 .claude/settings.local.json
 .claude/worktrees/
 /packages/javascript/*/dist/
 *.tsbuildinfo
-
-# Build output of every .NET project
 obj/
 bin/

@@ -24,156 +24,121 @@ jobs:
     # --- [PLAN]
 
     plan:
-        name: Plan pull request coverage
-        if: ${{ github.event_name == 'pull_request' }}
+        name: Plan
         runs-on: ubuntu-slim
         timeout-minutes: 5
         permissions:
             contents: read
         outputs:
-            linux-only: ${{ steps.paths.outputs.linux-only }}
+            systems: ${{ steps.systems.outputs.systems }}
+            toolchain: ${{ steps.toolchain.outputs.revisions }}
         steps:
-            - name: Check out merge commit and base
-              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+            - name: Check out the commit and its history
+              uses: actions/checkout@v7.0.1
               with:
-                  fetch-depth: 2
+                  fetch-depth: 0
                   filter: blob:none
                   persist-credentials: false
-                  sparse-checkout: .github/workflows/gate.yml
-                  sparse-checkout-cone-mode: false
-            - id: paths
-              name: Select Linux only for documentation changes
+                  sparse-checkout: .github
+            - id: systems
+              name: Select macOS unless prose alone changed
+              env:
+                  BASE: ${{ case(github.event_name == 'push' && !github.event.forced, github.event.before, 'HEAD^1') }}
               run: |-
-                  changed=0
-                  git diff --quiet --no-renames HEAD^1 HEAD -- . ':(exclude,glob)docs/**/*.md' ':(exclude)README.md' ':(exclude)CLAUDE.md' || changed=$?
-                  case "$changed" in
-                    0) printf 'linux-only=true\n' >>"$GITHUB_OUTPUT" ;;
-                    1) ;;
-                    *) exit "$changed" ;;
-                  esac
+                  git diff --name-only --no-renames "$BASE" HEAD -- . ':(exclude,glob)**/*.md' \
+                    | jq -Rnr '"systems=\(["x86_64-linux", (first(inputs) | "aarch64-darwin")] | tojson)"' >>"$GITHUB_OUTPUT"
+            # Compiled build scripts load the C library of the nixpkgs revision that linked them
+            - id: toolchain
+              name: Read the locked revisions that decide the compilers
+              run: |-
+                  jq -r '.nodes as $nodes | $nodes.platform.inputs
+                    | "revisions=\([$nodes[.nixpkgs, ."rust-overlay"].locked.rev[:12]] | join("-"))"' flake.lock >>"$GITHUB_OUTPUT"
 
     # --- [CHECK]
 
     check:
-        name: ${{ case(matrix.runner == 'xcode-27', 'macOS arm64', 'Linux x64') }}
+        name: ${{ matrix.system }}
         needs: plan
-        if: ${{ !cancelled() && (needs.plan.result == 'success' || needs.plan.result == 'skipped') }}
         strategy:
             fail-fast: false
             matrix:
-                runner: ${{ fromJSON(case(needs.plan.outputs.linux-only == 'true', '["ubuntu-26.04"]', '["ubuntu-26.04","xcode-27"]')) }}
-        runs-on: ${{ matrix.runner }}
+                system: ${{ fromJSON(needs.plan.outputs.systems) }}
+        runs-on: ${{ fromJSON(vars.CI_RUNNERS)[matrix.system].runner }}
         timeout-minutes: 120
         permissions:
             contents: read
-            id-token: write # exchanges for the niks3 OIDC token
         env:
-            NEXTEST_PROFILE: ${{ case(matrix.runner == 'xcode-27', 'hosted-mac', 'default') }}
-            DEFAULT_BRANCH_PUSH: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+            CARGO_INCREMENTAL: "0"
+            HK_SKIP_STEPS: ${{ case(matrix.system == 'aarch64-darwin', 'musl', '') }} # The Linux row checks both musl targets
+            NEXTEST_PROFILE: ${{ case(matrix.system == 'aarch64-darwin', 'hosted-mac', 'default') }}
         steps:
             - name: Check out repository
-              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              uses: actions/checkout@v7.0.1
               timeout-minutes: 5
               with:
                   persist-credentials: false
-            - name: Prune unused Linux SDKs when disk headroom is low
+            - name: Remove preinstalled SDKs the shell replaces
               if: ${{ runner.os == 'Linux' }}
-              run: |
-                  free_kib="$(df -Pk / | awk 'NR==2 {print $4}')"
-                  if (( free_kib < 41943040 )); then
-                    printf '%s\n' /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL \
-                      | sudo xargs -n 1 -P 0 rm -rf
-                  fi
-            - id: cache-config
-              name: Set Cargo cache location and resolve R2 availability
-              env:
-                  R2_CACHE: ${{ env.DEFAULT_BRANCH_PUSH == 'true' && secrets.AWS_ACCESS_KEY_ID != '' && secrets.AWS_SECRET_ACCESS_KEY != '' }}
-              run: |
-                  printf 'CARGO_HOME=%s/cargo\n' "$RUNNER_TEMP" >>"$GITHUB_ENV"
-                  printf 'r2=%s\n' "$R2_CACHE" >>"$GITHUB_OUTPUT"
-            - id: cargo-cache
-              name: Restore Cargo target and registry cache from S3
-              if: ${{ steps.cache-config.outputs.r2 == 'true' }}
+              background: true
+              run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+            - id: cargo
+              name: Restore the Cargo build snapshot
               background: true
               continue-on-error: true
-              uses: runs-on/cache/restore@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
+              uses: runs-on/cache/restore@v5.0.7
               env: &bucket
                   RUNS_ON_S3_BUCKET_CACHE: ${{ vars.RUNS_ON_S3_BUCKET_CACHE }}
                   RUNS_ON_S3_BUCKET_ENDPOINT: ${{ vars.RUNS_ON_S3_BUCKET_ENDPOINT }}
                   RUNS_ON_S3_FORCE_PATH_STYLE: ${{ vars.RUNS_ON_S3_FORCE_PATH_STYLE }}
                   AWS_REGION: ${{ vars.AWS_REGION }}
+                  # jactionlint ignore=secrets-outside-env
                   AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+                  # jactionlint ignore=secrets-outside-env
                   AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
               with:
                   path: &cargo |-
                       target
-                      ${{ env.CARGO_HOME }}/registry/cache
-                      ${{ env.CARGO_HOME }}/git/db
-                  key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml', 'flake.lock') }}-${{ hashFiles('Cargo.lock') }}
-                  restore-keys: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml', 'flake.lock') }}-
-            - id: packages
-              name: Restore pnpm and uv caches from S3
-              if: ${{ steps.cache-config.outputs.r2 == 'true' }}
-              background: true
-              continue-on-error: true
-              uses: runs-on/cache/restore@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
-              env: *bucket
-              with:
-                  path: &packages |-
-                      ~/.cache/uv
-                      ~/.local/share/pnpm/store
-                      ~/Library/pnpm/store
-                  key: packages-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'uv.lock', 'flake.lock') }}
-                  restore-keys: packages-${{ runner.os }}-${{ runner.arch }}-
+                      ~/.cargo/registry/cache
+                      ~/.cargo/git/db
+                      ~/.dylint_drivers
+                  key: cargo-${{ matrix.system }}-${{ needs.plan.outputs.toolchain }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-${{ hashFiles('Cargo.lock') }}
+                  restore-keys: cargo-${{ matrix.system }}-${{ needs.plan.outputs.toolchain }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-
             - name: Setup Nix environment
-              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@9553a20fbcf0372f278fb9e822cbdc75addc5c64 # main
+              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@cda5c72d6aab19b3bec782d3fa54809b56a0465b # main
               timeout-minutes: 15
               with:
-                  server-url: ${{ vars.NIKS3_SERVER_URL }}
+                  # jactionlint ignore=secrets-outside-env
+                  cache-access-key: ${{ secrets.NIX_CACHE_R2_ACCESS_KEY }}
+                  # jactionlint ignore=secrets-outside-env
+                  cache-secret-key: ${{ secrets.NIX_CACHE_R2_SECRET_KEY }}
+                  # jactionlint ignore=secrets-outside-env
+                  cache-signing-key: ${{ secrets.NIX_CACHE_SIGNING_KEY }}
                   dev-shell: ci-gate
-                  upload: ${{ vars.NIKS3_SERVER_URL != '' && env.DEFAULT_BRANCH_PUSH == 'true' }}
-                  pin-name: ${{ format('{0}-gate-{1}-{2}', github.event.repository.name, runner.os, runner.arch) }}
-            - name: Wait for package cache restores
-              wait:
-                  - cargo-cache
-                  - packages
+                  upload: true
+            - wait-all: true
             - id: gate
               name: Run workspace gate
-              run: cargo xtask gate --json-report "$RUNNER_TEMP/gate.json"
-            - name: Summarize gate tasks
-              if: ${{ !cancelled() && (steps.gate.outcome == 'success' || steps.gate.outcome == 'failure') }}
-              run: |
-                  [[ -f "$RUNNER_TEMP/gate.json" ]] || exit 0
-                  jq -L .github -r 'include "gate"; gate_report' "$RUNNER_TEMP/gate.json" \
-                    | tee -a "$GITHUB_STEP_SUMMARY"
-            - parallel:
-                  - name: Save Cargo target and registry cache to S3
-                    if: ${{ steps.cargo-cache.outputs.cache-primary-key != '' && steps.cargo-cache.outputs.cache-hit != 'true' }}
-                    continue-on-error: true
-                    uses: runs-on/cache/save@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
-                    env: *bucket
-                    with:
-                        path: *cargo
-                        key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
-                  - name: Save pnpm and uv caches to S3
-                    if: ${{ steps.packages.outputs.cache-primary-key != '' && steps.packages.outputs.cache-hit != 'true' }}
-                    continue-on-error: true
-                    uses: runs-on/cache/save@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
-                    env: *bucket
-                    with:
-                        path: *packages
-                        key: ${{ steps.packages.outputs.cache-primary-key }}
+              run: hk check --all --slow --github-annotations
+            # A failed gate can leave dependencies unbuilt, so its snapshot never takes the key that stops later saves
+            - name: Save the Cargo build snapshot
+              if: ${{ !cancelled() && github.event_name == 'push' && steps.cargo.outputs.cache-primary-key != '' && steps.cargo.outputs.cache-hit != 'true' }}
+              continue-on-error: true
+              uses: runs-on/cache/save@v5.0.7
+              env: *bucket
+              with:
+                  path: *cargo
+                  key: ${{ steps.cargo.outputs.cache-primary-key }}${{ case(steps.gate.outcome == 'success', '', '-partial') }}
 
     # --- [GATE]
 
     gate:
         name: CI
-        needs: check
+        needs: [plan, check]
         if: ${{ !cancelled() }}
         runs-on: ubuntu-slim
         timeout-minutes: 5
         steps:
             - name: Require every selected platform
               env:
-                  RESULT: ${{ needs.check.result }}
-              run: test "$RESULT" = success
+                  NEEDS: ${{ toJSON(needs) }}
+              run: jq --exit-status 'all(.[].result; . == "success")' <<<"$NEEDS"

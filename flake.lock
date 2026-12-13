@@ -88,27 +88,30 @@
     "platform": {
       "inputs": {
         "crane": "crane",
-        "deploy-rs": [],
         "disko": [],
         "flake-parts": "flake-parts",
         "home-manager": [],
         "import-tree": "import-tree",
         "llm-agents": [],
-        "niks3": [],
         "nix-darwin": [],
         "nix-index-database": [],
         "nix-wrapper-modules": "nix-wrapper-modules",
+        "nixos-apple-silicon": [],
+        "nixos-wsl": [],
         "nixpkgs": "nixpkgs",
+        "opnix": [],
+        "preservation": [],
         "pyproject-nix": "pyproject-nix",
         "rust-overlay": "rust-overlay",
+        "treefmt-nix": "treefmt-nix",
         "uv2nix": "uv2nix"
       },
       "locked": {
-        "lastModified": 1797137399,
-        "narHash": "sha256-E3V8z1QQRJ3qFANFNbJXiDcGYXi+jqscwim20dBrIQI=",
+        "lastModified": 1797177511,
+        "narHash": "sha256-ll/YuaYB9fNoRxa0iP5V0dn45vGEO+afcvJdfYNvKik=",
         "owner": "bsamiee",
         "repo": "Parametric_Forge",
-        "rev": "9553a20fbcf0372f278fb9e822cbdc75addc5c64",
+        "rev": "cda5c72d6aab19b3bec782d3fa54809b56a0465b",
         "type": "github"
       },
       "original": {
@@ -144,10 +147,6 @@
           "platform",
           "flake-parts"
         ],
-        "nixpkgs": [
-          "platform",
-          "nixpkgs"
-        ],
         "platform": "platform"
       }
     },
@@ -169,6 +168,27 @@
       "original": {
         "owner": "oxalica",
         "repo": "rust-overlay",
+        "type": "github"
+      }
+    },
+    "treefmt-nix": {
+      "inputs": {
+        "nixpkgs": [
+          "platform",
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1796678579,
+        "narHash": "sha256-2Q/NnIZQfZPvRPTXRUA0+3CCPJ8MvgqtYmSM3Q+wz0s=",
+        "owner": "numtide",
+        "repo": "treefmt-nix",
+        "rev": "a6b1779a5e91ce6f4533c1dba3317c5f2d71510a",
+        "type": "github"
+      },
+      "original": {
+        "owner": "numtide",
+        "repo": "treefmt-nix",
         "type": "github"
       }
     },

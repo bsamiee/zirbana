@@ -39,41 +39,36 @@ jobs:
             contents: read
             actions: read # reads the gate's runs of the tagged commit
         outputs:
-            version: ${{ steps.version.outputs.version }}
-            tag: ${{ steps.version.outputs.tag }}
-            publish: ${{ steps.version.outputs.publish }}
-            source-date: ${{ steps.version.outputs.source-date }}
-            engine-matrix: ${{ steps.version.outputs.engine-matrix }}
+            version: ${{ steps.plan.outputs.version }}
+            tag: ${{ steps.plan.outputs.tag }}
+            source-date: ${{ steps.plan.outputs.source-date }}
+            engine-matrix: ${{ steps.plan.outputs.engine-matrix }}
+            publish: ${{ github.ref_type == 'tag' && (github.event_name != 'workflow_dispatch' || !inputs.dry-run) }}
         steps:
             - name: Check out release inputs
-              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              uses: actions/checkout@v7.0.1
               timeout-minutes: &net 5
               with:
                   persist-credentials: false
                   sparse-checkout: |-
                       Cargo.toml
+                      rust-toolchain.toml
                       .github/release.jq
                   sparse-checkout-cone-mode: false
-            - id: version
-              name: Resolve release version, publication eligibility, and engine matrix
+            - id: plan
+              name: Resolve the release version and engine matrix
               run: |-
-                  version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
-                  if [[ "$GITHUB_REF_TYPE" == tag ]]; then
-                    [[ "$GITHUB_REF_NAME" == "v$version" ]]
-                  fi
-                  if [[ "$PUBLISH" == true ]]; then
-                    revision="$(git rev-parse HEAD)"
-                    [[ "$(gh api "repos/$GITHUB_REPOSITORY/compare/$DEFAULT_BRANCH...$revision" --jq .status)" =~ ^(identical|behind)$ ]]
-                    [[ "$(gh run list --repo "$GITHUB_REPOSITORY" --workflow gate.yml --commit "$revision" --branch "$DEFAULT_BRANCH" --event push --status success --json databaseId --jq length)" -gt 0 ]]
-                  fi
-                  source_date=$(git show -s --format=%ct HEAD)
-                  engine_matrix=$(jq -cen -L .github 'include "release"; engine_matrix')
-                  printf 'version=%s\ntag=%s\npublish=%s\nsource-date=%s\n' "$version" "$([[ "${version%%+*}" == *-* ]] && echo next || echo latest)" "$PUBLISH" "$source_date" >> "$GITHUB_OUTPUT"
-                  printf 'engine-matrix=%s\n' "$engine_matrix" >> "$GITHUB_OUTPUT"
+                  python3 -c 'import json, sys, tomllib; json.dump([tomllib.load(open(path, "rb")) for path in sys.argv[1:]], sys.stdout)' Cargo.toml rust-toolchain.toml \
+                    | jq -r -L .github 'include "release"; plan' >>"$GITHUB_OUTPUT"
+                  git show -s --format='source-date=%ct' >>"$GITHUB_OUTPUT"
+            - name: Require a default-branch commit the gate passed
+              if: ${{ github.ref_type == 'tag' && (github.event_name != 'workflow_dispatch' || !inputs.dry-run) }}
               env:
                   GH_TOKEN: ${{ github.token }}
                   DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-                  PUBLISH: ${{ github.ref_type == 'tag' && (github.event_name != 'workflow_dispatch' || !inputs.dry-run) }}
+              run: |-
+                  [[ "$(gh api "repos/$GITHUB_REPOSITORY/compare/$DEFAULT_BRANCH...$GITHUB_SHA" --jq .status)" =~ ^(identical|behind)$ ]]
+                  [[ "$(gh run list --workflow gate.yml --commit "$GITHUB_SHA" --branch "$DEFAULT_BRANCH" --event push --status success --json databaseId --jq length)" -gt 0 ]]
 
     # --- [ENGINE]
 
@@ -83,54 +78,47 @@ jobs:
         strategy: &native
             fail-fast: false
             matrix: ${{ fromJSON(needs.version.outputs.engine-matrix) }}
-        runs-on: ${{ matrix.runner }}
+        runs-on: ${{ fromJSON(vars.CI_RUNNERS)[matrix.system].runner }}
         timeout-minutes: 90
         permissions:
             contents: read
-            id-token: write # exchanges for the niks3 OIDC token
         env:
             VERSION: ${{ needs.version.outputs.version }}
             SOURCE_DATE_EPOCH: ${{ needs.version.outputs.source-date }}
             OS: ${{ matrix.os }}
             CPU: ${{ matrix.cpu }}
+            MATURIN_PEP517_ARGS: --target ${{ matrix.target }} ${{ matrix.wheel }}
         steps:
             - &checkout
               name: Check out repository
-              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              uses: actions/checkout@v7.0.1
               timeout-minutes: *net
               with:
                   persist-credentials: false
             - name: Setup Nix environment
-              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@9553a20fbcf0372f278fb9e822cbdc75addc5c64 # main
+              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@cda5c72d6aab19b3bec782d3fa54809b56a0465b # main
               timeout-minutes: 15
               with:
-                  server-url: ${{ vars.NIKS3_SERVER_URL }}
+                  # jactionlint ignore=secrets-outside-env
+                  cache-access-key: &cache-access-key ${{ secrets.NIX_CACHE_R2_ACCESS_KEY }}
+                  # jactionlint ignore=secrets-outside-env
+                  cache-secret-key: &cache-secret-key ${{ secrets.NIX_CACHE_R2_SECRET_KEY }}
                   dev-shell: ci-engine
-            - name: Build engine binary and Python wheel
-              run: uv build --wheel --package zirbana --out-dir dist
-              env:
-                  MATURIN_PEP517_ARGS: --target ${{ matrix.target }} ${{ matrix.wheel }}
-            - name: Verify the wheel's engine and stage its platform manifest
+            - name: Build the engine wheel and stage its npm platform package
               run: |-
-                  shopt -s nullglob
-                  wheels=(dist/*.whl)
-                  [[ "${#wheels[@]}" -eq 1 ]]
-                  engine="$RUNNER_TEMP/zirbana"
-                  unzip -p "${wheels[0]}" '*.data/scripts/zirbana' >"$engine"
-                  chmod +x "$engine"
-                  [[ "$("$engine" --version)" == "zirbana $VERSION" ]]
-                  jq -e -L .github --arg version "$VERSION" --arg os "$OS" --arg cpu "$CPU" \
+                  uv build --wheel --package zirbana --out-dir dist
+                  unzip -p dist/*.whl '*.data/scripts/zirbana' >dist/zirbana
+                  jq -L .github --arg version "$VERSION" --arg os "$OS" --arg cpu "$CPU" \
                       'include "release"; platform_manifest($version; $os; $cpu)' \
                       packages/javascript/zirbana/package.json >dist/package.json
-            - name: Upload platform wheel and manifest
-              uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+            - name: Upload platform wheel and package
+              uses: actions/upload-artifact@v7.0.2
               timeout-minutes: *net
               with:
                   name: platform-${{ matrix.rid }}
                   path: dist/
                   compression-level: 0
                   if-no-files-found: error
-                  retention-days: 30
                   overwrite: true
 
     # --- [PACK]
@@ -138,175 +126,83 @@ jobs:
     pack:
         name: Package the release
         needs: [version, engine]
-        runs-on: ubuntu-26.04
+        runs-on: ${{ fromJSON(vars.CI_RUNNERS)['x86_64-linux'].runner }}
         timeout-minutes: 30
         permissions:
             contents: read
-            id-token: write # exchanges for the niks3 OIDC token
         env:
             VERSION: ${{ needs.version.outputs.version }}
+            SOURCE_DATE_EPOCH: ${{ needs.version.outputs.source-date }}
+            ENGINE_MATRIX: ${{ needs.version.outputs.engine-matrix }}
         steps:
             - *checkout
             - parallel:
                   - name: Setup Nix environment
-                    uses: bsamiee/Parametric_Forge/.github/actions/nix-env@9553a20fbcf0372f278fb9e822cbdc75addc5c64 # main
+                    uses: bsamiee/Parametric_Forge/.github/actions/nix-env@cda5c72d6aab19b3bec782d3fa54809b56a0465b # main
                     timeout-minutes: 15
                     with:
-                        server-url: ${{ vars.NIKS3_SERVER_URL }}
+                        cache-access-key: *cache-access-key
+                        cache-secret-key: *cache-secret-key
                         dev-shell: ci-pack
                   - name: Download platform artifacts
-                    uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+                    uses: actions/download-artifact@v8.0.2
                     timeout-minutes: *net
                     with:
                         pattern: platform-*
                         path: platform
             - name: Stage engines and record checksums
-              env:
-                  ENGINE_MATRIX: ${{ needs.version.outputs.engine-matrix }}
               run: |-
-                  shopt -s nullglob
-                  rows=$(jq -er '.include[] | [.rid, "zirbana-\(.os)-\(.cpu)"] | @tsv' <<<"$ENGINE_MATRIX")
-                  platforms=(platform/platform-*)
-                  subjects=()
-                  mkdir engines
-                  while IFS=$'\t' read -r rid subject; do
-                    package="platform/platform-$rid"
-                    wheels=("$package/"*.whl)
-                    [[ "${#wheels[@]}" -eq 1 ]]
-                    unzip -p "${wheels[0]}" '*.data/scripts/zirbana' >"$package/zirbana"
-                    chmod +x "$package/zirbana"
-                    ln "$package/zirbana" "engines/$subject"
-                    subjects+=("$subject")
-                  done <<<"$rows"
-                  [[ "${#subjects[@]}" -eq "${#platforms[@]}" ]]
-                  (cd engines && sha256sum "${subjects[@]}" >SHA256SUMS)
+                  chmod +x platform/*/zirbana
+                  mkdir engines npm-tarballs
+                  jq -r '.include[] | "platform/platform-\(.rid)/zirbana", "engines/zirbana-\(.os)-\(.cpu)"' <<<"$ENGINE_MATRIX" | xargs -n 2 ln
+                  (cd engines && sha256sum -- * >SHA256SUMS)
             - name: Build TypeScript package and pack npm tarballs
               background: true
               run: |-
-                  mkdir -p npm-tarballs/platforms npm-tarballs/main
-                  for package in platform/platform-*/; do
-                    npm pack "./$package" --pack-destination npm-tarballs/platforms
-                  done
+                  mkdir npm-tarballs/platforms npm-tarballs/main
+                  npm pack platform/*/ --pack-destination npm-tarballs/platforms
                   pnpm install --frozen-lockfile
                   pnpm exec tsc --build packages/javascript/zirbana
                   manifest=packages/javascript/zirbana/package.json
-                  jq -e -L .github --arg version "$VERSION" \
-                      'include "release"; launcher_manifest($version; inputs)' \
-                      "$manifest" platform/platform-*/package.json >"$RUNNER_TEMP/package.json"
+                  jq -L .github --arg version "$VERSION" 'include "release"; launcher_manifest($version; inputs)' \
+                      "$manifest" platform/*/package.json >"$RUNNER_TEMP/package.json"
                   mv "$RUNNER_TEMP/package.json" "$manifest"
-                  npm pack ./packages/javascript/zirbana --pack-destination npm-tarballs/main
+                  npm pack "./${manifest%/*}" --pack-destination npm-tarballs/main
             - name: Pack NuGet package
               background: true
-              env:
-                  SOURCE_DATE_EPOCH: ${{ needs.version.outputs.source-date }}
               run: |-
-                  shopt -s nullglob
                   project=packages/dotnet/Zirbana
                   for package in platform/platform-*; do
-                    native="$project/runtimes/${package#platform/platform-}/native"
-                    mkdir -p "$native"
-                    cp "$package/zirbana" "$native/zirbana"
+                    install -D "$package/zirbana" "$project/runtimes/${package#platform/platform-}/native/zirbana"
                   done
-                  dotnet pack "$project" --configuration Release "-p:Version=$VERSION" --output feed
-                  packages=(feed/*.nupkg)
-                  [[ "${#packages[@]}" -eq 1 ]]
-                  for engine in "$project"/runtimes/*/native/zirbana; do
-                    unzip -p "${packages[0]}" "${engine#"$project/"}" | cmp "$engine" -
-                  done
+                  dotnet pack "$project" --configuration Release "-p:Version=$VERSION" --output nuget-packages
+            - wait-all: true
             - name: Upload engine release assets
-              uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+              uses: actions/upload-artifact@v7.0.2
               timeout-minutes: *net
               with:
                   name: engine-release
                   path: engines
                   if-no-files-found: error
-                  retention-days: 30
                   overwrite: true
-            - name: Wait for npm and NuGet packaging
-              wait-all:
             - name: Upload npm tarballs
-              uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+              uses: actions/upload-artifact@v7.0.2
               timeout-minutes: *net
               with:
                   name: npm-tarballs
                   path: npm-tarballs
                   compression-level: 0
                   if-no-files-found: error
-                  retention-days: 30
                   overwrite: true
             - name: Upload NuGet packages
-              uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+              uses: actions/upload-artifact@v7.0.2
               timeout-minutes: *net
               with:
                   name: nuget-packages
-                  path: feed/*.nupkg
+                  path: nuget-packages/*.nupkg
                   compression-level: 0
                   if-no-files-found: error
-                  retention-days: 30
                   overwrite: true
-
-    # --- [PUBLISH]
-
-    publish:
-        name: Publish ${{ matrix.registry }}
-        needs: [version, attest]
-        if: ${{ needs.version.outputs.publish == 'true' }}
-        strategy:
-            fail-fast: false
-            matrix:
-                include:
-                    - { registry: npm, shell: ci-npm, pattern: npm-tarballs, path: npm-tarballs }
-                    - { registry: NuGet, shell: ci-nuget, pattern: nuget-packages, path: feed }
-                    - { registry: PyPI, shell: ci-pypi, pattern: 'platform-*', path: platform }
-        runs-on: ubuntu-26.04
-        timeout-minutes: 25
-        environment: &release
-            name: release
-            deployment: false
-        permissions:
-            contents: read
-            id-token: write # trusted publishing
-        env:
-            TAG: ${{ needs.version.outputs.tag }}
-            VERSION: ${{ needs.version.outputs.version }}
-        steps:
-            - *checkout
-            - parallel:
-                  - name: Setup Nix environment
-                    uses: bsamiee/Parametric_Forge/.github/actions/nix-env@9553a20fbcf0372f278fb9e822cbdc75addc5c64 # main
-                    timeout-minutes: 15
-                    with:
-                        server-url: ${{ vars.NIKS3_SERVER_URL }}
-                        dev-shell: ${{ matrix.shell }}
-                  - name: Download packages for ${{ matrix.registry }}
-                    uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-                    timeout-minutes: *net
-                    with:
-                        pattern: ${{ matrix.pattern }}
-                        path: ${{ matrix.path }}
-            - name: Publish npm packages with provenance
-              if: ${{ matrix.registry == 'npm' }}
-              run: python3 .github/publish.py npm "$VERSION" "$TAG" npm-tarballs/platforms/*.tgz npm-tarballs/main/*.tgz
-            - id: nuget
-              name: Determine whether NuGet already has this exact package
-              if: ${{ matrix.registry == 'NuGet' }}
-              run: python3 .github/publish.py nuget "$VERSION" feed/*.nupkg >>"$GITHUB_OUTPUT"
-            - id: login
-              name: Exchange OIDC token for NuGet API key
-              if: ${{ steps.nuget.outputs.missing == 'true' }}
-              uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
-              timeout-minutes: *net
-              with:
-                  user: ${{ vars.NUGET_USER }}
-            - name: Push NuGet packages
-              if: ${{ steps.nuget.outputs.missing == 'true' }}
-              run: dotnet nuget push feed/*.nupkg --api-key "${NUGET_API_KEY}" --source https://api.nuget.org/v3/index.json
-              env:
-                  NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
-
-            - name: Publish missing wheels with PyPI attestations
-              if: ${{ matrix.registry == 'PyPI' }}
-              run: uv --preview-features pypi-attestations publish --trusted-publishing always --check-url https://pypi.org/simple 'platform/platform-*/*.whl'
 
     # --- [VERIFY]
 
@@ -314,22 +210,23 @@ jobs:
         name: Install release packages on ${{ matrix.name }}
         needs: [version, pack]
         strategy: *native
-        runs-on: ${{ matrix.runner }}
+        runs-on: ${{ fromJSON(vars.CI_RUNNERS)[matrix.system].runner }}
         timeout-minutes: 30
         permissions:
             contents: read
-            id-token: write # exchanges for the niks3 OIDC token
         steps:
             - *checkout
             - parallel:
-                  - name: Setup Nix environment
-                    uses: bsamiee/Parametric_Forge/.github/actions/nix-env@9553a20fbcf0372f278fb9e822cbdc75addc5c64 # main
+                  - &shell
+                    name: Setup Nix environment
+                    uses: bsamiee/Parametric_Forge/.github/actions/nix-env@cda5c72d6aab19b3bec782d3fa54809b56a0465b # main
                     timeout-minutes: 15
                     with:
-                        server-url: ${{ vars.NIKS3_SERVER_URL }}
-                        dev-shell: ci-release-test
+                        cache-access-key: *cache-access-key
+                        cache-secret-key: *cache-secret-key
+                        dev-shell: ci-install
                   - name: Download packages for this platform
-                    uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+                    uses: actions/download-artifact@v8.0.2
                     timeout-minutes: *net
                     with:
                         pattern: '{platform-${{ matrix.rid }},npm-tarballs,nuget-packages}'
@@ -340,59 +237,81 @@ jobs:
                   VERSION: ${{ needs.version.outputs.version }}
               run: node live-tests/tests/engine_binary_arrives/verify.ts "$RUNNER_TEMP/release" "$RID" "$VERSION"
 
-    # --- [ATTEST]
+    # --- [PUBLISH]
 
-    attest:
-        name: Attest release checksums
+    publish:
+        name: Publish packages
         needs: [version, verify]
         if: ${{ needs.version.outputs.publish == 'true' }}
-        runs-on: ubuntu-slim
-        timeout-minutes: 5
-        environment: *release
+        runs-on: ${{ fromJSON(vars.CI_RUNNERS)['x86_64-linux'].runner }}
+        timeout-minutes: 25
+        environment: &release
+            name: release
+            deployment: false
         permissions:
             contents: read
-            id-token: write # signs Sigstore attestations
-            attestations: write # stores attestations
+            id-token: write # trusted publishing
+        env:
+            TAG: ${{ needs.version.outputs.tag }}
         steps:
-            - &engines
-              name: Download engine release assets
-              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+            - *checkout
+            - parallel:
+                  - *shell
+                  - name: Download packages
+                    uses: actions/download-artifact@v8.0.2
+                    timeout-minutes: *net
+                    with:
+                        pattern: '{platform-*,npm-tarballs,nuget-packages}'
+                        path: release
+            - id: login
+              name: Exchange OIDC token for NuGet API key
+              uses: NuGet/login@v1.2.0
               timeout-minutes: *net
               with:
-                  name: engine-release
-                  path: engines
-            - name: Verify engine checksums
-              working-directory: engines
-              run: sha256sum --check SHA256SUMS
-            - name: Attest release binaries
-              uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-              with:
-                  subject-checksums: engines/SHA256SUMS
+                  user: ${{ vars.NUGET_USER }}
+            - name: Publish npm packages
+              background: true
+              run: |-
+                  for tarball in release/npm-tarballs/platforms/*.tgz release/npm-tarballs/main/*.tgz; do
+                    npm publish "$tarball" --access public --tag "$TAG" \
+                      || npm view "$(tar -xOzf "$tarball" package/package.json | jq -r '"\(.name)@\(.version)"')" version
+                  done
+            - name: Push NuGet packages
+              background: true
+              env:
+                  NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
+              run: dotnet nuget push release/nuget-packages/*.nupkg --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
+            - name: Publish wheels with PyPI attestations
+              background: true
+              run: uv --preview-features pypi-attestations publish --trusted-publishing always --check-url https://pypi.org/simple 'release/platform-*/*.whl'
+            - wait-all: true
 
-    # --- [FINALIZE]
+    # --- [RELEASE]
 
-    finalize:
-        name: Publish GitHub release
+    release:
+        name: Attest and publish the GitHub release
         needs: [version, publish]
         if: ${{ needs.version.outputs.publish == 'true' }}
         runs-on: ubuntu-slim
         timeout-minutes: 5
         environment: *release
         permissions:
-            contents: write # publishes release assets
-        env:
-            GH_TOKEN: ${{ github.token }}
-            PRERELEASE: ${{ needs.version.outputs.tag == 'next' }}
+            contents: write # publishes the release and its assets
+            id-token: write # signs Sigstore attestations
+            attestations: write # stores attestations
         steps:
-            - name: Check out the publication script
-              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+            - name: Download engine release assets
+              uses: actions/download-artifact@v8.0.2
               timeout-minutes: *net
               with:
-                  persist-credentials: false
-                  sparse-checkout: .github/publish.py
-                  sparse-checkout-cone-mode: false
-            - *engines
-            - name: Publish verified release assets
-              run: |
-                  (cd engines && sha256sum --check SHA256SUMS)
-                  python3 .github/publish.py github "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" "$PRERELEASE" engines/*
+                  name: engine-release
+                  path: engines
+            - name: Attest release binaries
+              uses: actions/attest@v4.2.2
+              with:
+                  subject-checksums: engines/SHA256SUMS
+            - name: Publish the GitHub release
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  PRERELEASE: ${{ needs.version.outputs.tag == 'next' }}
+              run: gh release create "$GITHUB_REF_NAME" engines/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --prerelease="$PRERELEASE"

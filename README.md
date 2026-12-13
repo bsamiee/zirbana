@@ -6,13 +6,13 @@ Use `docs/BRIEF.md` for product scope, `docs/STANDARD.md` for checks, and `docs/
 
 ## [01]-[DEVELOPMENT]
 
-Run the workspace gate from the repository root. The gate installs locked JavaScript and Python dependencies before their checks.
+Run the workspace gate from the repository root. Its slow steps install locked JavaScript and Python dependencies before their checks.
 
 ```sh
-nix develop -c cargo xtask gate
+nix develop -c hk check --all --slow
 ```
 
-Run `nix run .#setup` once per clone to install Git hooks and prepare the Python environment for editors. Run `dev-setup uv` from the development shell after `uv.lock` changes.
+Run `nix run .#setup` once per clone to install Git hooks, link the lint baseline, and prepare the Python environment for editors. Run `dev-setup uv` from the development shell after `uv.lock` changes.
 
 Use `nix develop` for individual commands. Run `cargo xtask check` to check generated files. Use `pnpm install --frozen-lockfile` for standalone JavaScript work, `uv lock` to refresh the Python lockfile, or `uv build --wheel --package zirbana` to build the wheel.
 
@@ -27,5 +27,5 @@ To install and run packaged releases locally as CI does, set `RUN_ID` to the Rel
 ```sh
 ARTIFACTS="$(mktemp -d)"
 gh run download "$RUN_ID" --dir "$ARTIFACTS" --name npm-tarballs --name nuget-packages --name "platform-$RID"
-nix develop .#ci-release-test -c node live-tests/tests/engine_binary_arrives/verify.ts "$ARTIFACTS" "$RID" "$VERSION"
+nix develop .#ci-install -c node live-tests/tests/engine_binary_arrives/verify.ts "$ARTIFACTS" "$RID" "$VERSION"
 ```

@@ -14,21 +14,68 @@ hooks {
 
 // --- [STEPS] ----------------------------------------------------------------------------
 
+local function slow(command: String): Step = new {
+  profiles = List("slow")
+  check = command
+}
+
 steps {
+  // --- [FILES]
+
   ["cargo-fmt"] = Builtins.cargo_fmt
-  ["tombi"] = Builtins.tombi
-  ["ruff"] {
-    glob = "packages/python/**/*.py"
-    check = new CommandSpec {
-      command = new Command { argv = List("uv", "run", "--locked", "--package", "zirbana", "ruff", "check", "--force-exclude", "{{files}}") }
-      effect = "read"
+  ["tombi"] { glob = "**/*.toml"; check = "tombi lint --quiet {{files}}" }
+  ["jactionlint"] {
+    glob = List(".github/workflows/*.yml", ".github/workflows/actions.lock")
+    diagnostic_format = "gcc"
+    check = "jactionlint --format gcc --profile pedantic --strict-exit --no-online"
+  }
+
+  // --- [TYPESCRIPT]
+
+  ["pnpm"] = slow("pnpm install --frozen-lockfile")
+  ["tsc"] = (slow("tsc --build tests/fixtures live-tests")) { depends = "pnpm" }
+  ["oxlint"] { glob = "**/*.{js,mjs,cjs,ts,mts,cts}"; depends = "tsc"; check = "oxlint {{files}}" }
+
+  // --- [PYTHON]
+
+  ["uv"] = slow("dev-setup lint uv")
+  ["ruff"] = (Builtins.ruff) { glob = "packages/python/**/*.py"; depends = "uv" }
+  ["ty"] { glob = "**/*.py"; depends = "uv"; check = "ty check" }
+  ["pytest"] = (slow("pytest")) { dir = "packages/python/zirbana"; depends = "uv" }
+
+  // --- [RUST]
+
+  ["insta"] = (slow("cargo insta test --workspace --test-runner nextest --check --unreferenced reject --disable-nextest-doctest")) {
+    depends = List("tsc", "uv")
+    env { ["UV_NO_SYNC"] = "1" }
+  }
+  ["xtask"] = (slow("cargo xtask check")) { depends = "insta" }
+  ["clippy"] = (slow("cargo clippy --locked --workspace --all-targets")) { depends = "xtask" }
+  ["clippy-worker"] = (slow("cargo clippy --locked --package zirbana-worker --all-targets")) {
+    depends = "clippy"
+    env { ["CARGO_RESOLVER_FEATURE_UNIFICATION"] = "package" }
+  }
+  ["worker-stable"] = (slow("""
+    export RUSTC="$RUSTC_STABLE"
+    for features in '' postgres; do
+      RUSTC_WORKSPACE_WRAPPER="$CLIPPY_DRIVER_STABLE" cargo check --locked --package zirbana-worker --all-targets --features "$features"
+      cargo nextest run --locked --package zirbana-worker-tests --features "$features"
+    done
+    """)) {
+    depends = "clippy-worker"
+    env {
+      ["CARGO_BUILD_FINGERPRINT"] = "mtime"
+      ["CARGO_ENCODED_RUSTFLAGS"] = ""
+      ["CARGO_RESOLVER_FEATURE_UNIFICATION"] = "package"
+      ["INSTA_UPDATE"] = "no"
     }
   }
-  ["oxlint"] {
-    glob = "**/*.{js,mjs,cjs,ts,mts,cts}"
-    check = new CommandSpec {
-      command = new Command { argv = List("pnpm", "exec", "oxlint", "{{files}}") }
-      effect = "read"
-    }
-  }
+  ["doc"] = (slow("cargo doc --locked --workspace --no-deps --document-private-items")) { depends = "worker-stable" }
+  ["musl"] = (slow("cargo zigbuild check --locked --workspace --all-targets --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl")) { depends = "doc" }
+
+  // --- [OUTSIDE_TARGET]
+
+  ["dylint"] = slow("cargo dylint --all --workspace --fail-on-no-libraries -- --lib --bins --tests")
+  ["deny"] = slow("cargo deny check --deny warnings")
+  ["shear"] = slow("cargo shear --deny-warnings")
 }

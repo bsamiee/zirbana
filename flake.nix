@@ -1,185 +1,109 @@
 {
   description = "Declare whole backends: machines, networking, parts, apps, daemons, workers";
 
+  # --- [INPUTS] -------------------------------------------------------------------------
+
   inputs = {
     platform = {
       url = "github:bsamiee/Parametric_Forge";
-      inputs.nix-darwin.follows = "";
-      inputs.home-manager.follows = "";
-      inputs.nix-index-database.follows = "";
-      inputs.disko.follows = "";
-      inputs.deploy-rs.follows = "";
-      inputs.niks3.follows = "";
-      inputs.llm-agents.follows = "";
+      inputs = {
+        nix-darwin.follows = "";
+        home-manager.follows = "";
+        nix-index-database.follows = "";
+        disko.follows = "";
+        llm-agents.follows = "";
+        nixos-apple-silicon.follows = "";
+        nixos-wsl.follows = "";
+        opnix.follows = "";
+        preservation.follows = "";
+      };
     };
-    nixpkgs.follows = "platform/nixpkgs";
     flake-parts.follows = "platform/flake-parts";
   };
 
+  # --- [OUTPUTS] ------------------------------------------------------------------------
+
   outputs =
-    inputs@{
-      flake-parts,
-      platform,
-      ...
-    }:
-    flake-parts.lib.mkFlake { inherit inputs; } {
-      imports = [ platform.flakeModules.default ];
+    inputs:
+    inputs.flake-parts.lib.mkFlake { inherit inputs; } {
+      imports = [
+        inputs.platform.flakeModules.default
+        ./nix/postgres.nix
+      ];
+      devEnvs.repository = "zirbana";
 
       perSystem =
         { lib, pkgs, ... }:
         let
           inherit (pkgs.stdenv.hostPlatform) isLinux;
-          dotnet = pkgs.dotnetCorePackages.sdk_11_0-bin;
-          rustToolchain = ./rust-toolchain.toml;
-          uvLock = ./uv.lock;
-          nativeRust = { inherit ((lib.importTOML rustToolchain).toolchain) channel profile; };
-          pack = [
-            "node"
-            "pnpm"
-            "dotnet"
-          ];
-          cross = [
-            "native"
-            "zig"
-          ];
+          compiler = lib.optional isLinux pkgs.stdenv.cc;
         in
         {
-          # --- [DEVSHELLS] ----------------------------------------------------------------
 
-          devEnvs = {
-            slices = {
-              native = {
-                rust = nativeRust;
-                watchFiles = [ (baseNameOf rustToolchain) ];
-                packages = [
-                  pkgs.cmake
-                  pkgs.pkg-config
-                ]
-                ++ lib.optional isLinux pkgs.stdenv.cc;
-              };
-              zig = {
-                packages = [ pkgs.zig ];
-                rust = nativeRust // {
-                  targets = lib.optional isLinux pkgs.pkgsMusl.stdenv.hostPlatform.rust.rustcTarget;
-                };
-              };
-              zigbuild.packages = [ pkgs.local.cargo-zigbuild ];
+          # --- [SLICES]
 
-              uv.packages = [ pkgs.local.uv ];
-              python = {
-                watchFiles = [ (baseNameOf uvLock) ];
-                python = {
-                  primary = platform.lib.envs.selectPython (lib.importTOML uvLock).requires-python [
-                    pkgs.python315
-                  ];
-                  uv.package = pkgs.local.uv;
-                };
-              };
-
-              node.packages = [ pkgs.nodejs_27 ];
-              pnpm.packages = [ pkgs.local.pnpm ];
-
-              dotnet = {
-                packages = [ dotnet ];
-                variables = {
-                  DOTNET_ROOT = "${dotnet}/share/dotnet";
-                  DOTNET_CLI_TELEMETRY_OPTOUT = "1";
-                  DOTNET_NOLOGO = "1";
-                };
-              };
-
-              actions.packages = with pkgs; [
-                gh-actions-lock
-                jactionlint
-                shellcheck
-              ];
-
-              registry.packages = [ pkgs.regclient.regctl ];
-              json.packages = [ pkgs.jq ];
-              nextest.packages = [ pkgs.local.cargo-nextest ];
-
-              gate = {
-                rust = {
-                  default = rustToolchain;
-                  stable = {
-                    channel = "stable";
-                    profile = "minimal";
-                    components = [ "clippy" ];
-                  };
-                };
-                packages = with pkgs; [
-                  cargo-deny
-                  cargo-insta
-                  cargo-shear
-                  local.cargo-dylint
-                  tombi
-                  zizmor
-                ];
-              };
-
-              workspace = {
-                packages = with pkgs; [
-                  cargo-mutants
-                  local.hk
-                ];
-                setup.hk = "hk install";
-              };
+          devEnvs.slices = {
+            # Cargo builds the one source wheel, so uv shares the compiler and SDK of every other Cargo step
+            python.python.sdk = null;
+            pack = {
+              node = { };
+              dotnet = { };
+              packages = [ pkgs.jq ];
             };
+            install.requires = [
+              "python"
+              "pack"
+            ];
+            engine = {
+              requires = [ "python" ];
+              rust = {
+                components = [ ];
+                targets = lib.optional isLinux pkgs.pkgsMusl.stdenv.hostPlatform.rust.rustcTarget;
+              };
+              packages = [ pkgs.jq ] ++ compiler ++ lib.optional isLinux pkgs.zig;
+            };
+            pins.packages = [
+              pkgs.gh-actions-lock
+              pkgs.jactionlint
+              pkgs.shellcheck
+            ];
+            regctl.packages = [ pkgs.regclient.regctl ];
 
-            shells = rec {
-              default = ci-gate ++ [
-                "registry"
-                "workspace"
+            gate = {
+              requires = [
+                "install"
+                "pins"
               ];
-              ci-gate =
-                cross
-                ++ pack
-                ++ [
-                  "zigbuild"
-                  "python"
-                  "actions"
-                  "nextest"
-                  "gate"
-                  "json"
-                ];
-              ci-engine =
-                [ "native" ]
-                ++ lib.optional isLinux "zig"
-                ++ [
-                  "json"
-                  "python"
-                ];
-              ci-npm = [ "node" ];
-              ci-nuget = [ "dotnet" ];
-              ci-pypi = [ "uv" ];
-              ci-pack = pack ++ [ "json" ];
-              ci-release-test = [ "python" ] ++ pack;
-              ci-pins = [
-                "actions"
-                "json"
+              rust.aliases.stable = {
+                channel = "stable";
+                components = [ "clippy" ];
+              };
+              packages = [
+                pkgs.cargo-deny
+                pkgs.cargo-insta
+                pkgs.cargo-shear
+                pkgs.local.cargo-dylint
+                pkgs.local.cargo-nextest
+                pkgs.local.cargo-zigbuild
+                pkgs.local.ruff
+                pkgs.local.tombi
+                pkgs.local.ty
+                pkgs.zig
+              ]
+              ++ compiler;
+            };
+            default = {
+              requires = [
+                "gate"
+                "regctl"
               ];
-              ci-member = [
-                "native"
-                "nextest"
-              ];
-              ci-member-pins = cross ++ [
-                "zigbuild"
-                "json"
-              ];
-              ci-regctl = [
-                "json"
-                "registry"
-              ];
+              packages = [ pkgs.cargo-mutants ];
             };
           };
 
-          # --- [OUTPUTS] ------------------------------------------------------------------
+          # --- [SHELLS]
 
-          formatter = pkgs.nixfmt-tree;
-          treefmtConfig.checkSrc = lib.fileset.toSource {
-            root = ./.;
-            fileset = ./flake.nix;
-          };
+          devEnvs.shells.default = [ "default" ];
         };
     };
 }

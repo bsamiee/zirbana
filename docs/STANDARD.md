@@ -4,47 +4,46 @@ Checks, rules, and crates particular to this repository.
 
 ## [01]-[GATE]
 
-Run `nix develop -c cargo xtask gate` from the repository root. Tasks run in parallel once their prerequisites pass. For a focused run, pass `--only <task>` to the gate. Selection includes the task's prerequisites. `--json-report <path>` writes task status, duration, and failure detail for CI.
+Run `nix develop -c hk check --all --slow` from the repository root. Steps run in parallel, each after the steps its `depends` names. `hk check --all` runs the file steps alone, the pre-commit hook runs them on staged files, and `--step <name>` selects one step. `.config/hk.pkl` holds each step.
 
-| [INDEX] | [TASK]           | [CHECK]                                                       |
-| :-----: | :--------------- | :------------------------------------------------------------ |
-|  [01]   | `fetch`          | Cargo dependencies from the unchanged lockfile                |
-|  [02]   | `fmt`            | Rust formatting under `rustfmt.toml`                          |
-|  [03]   | `clippy`         | Workspace targets under the workspace lints and path bans     |
-|  [04]   | `clippy-worker`  | Worker crate alone, with package feature unification          |
-|  [05]   | `clippy-stable`  | Stable worker Clippy with and without `postgres`               |
-|  [06]   | `dylint`         | Rasm lints over workspace libraries, binaries, and tests      |
-|  [07]   | `doc`            | Rustdoc over public and private workspace items                |
-|  [08]   | `deny`           | Cargo advisories, banned edges, versions, and licenses         |
-|  [09]   | `shear`          | Unused Cargo dependencies, including dev dependencies         |
-|  [10]   | `xtask`          | Generated files and JavaScript package version                 |
-|  [11]   | `musl`           | Workspace targets checked for Linux x64 and arm64 musl        |
-|  [12]   | `tombi`          | TOML against tool schemas and repository configuration        |
-|  [13]   | `pnpm`           | JavaScript workspace install from the unchanged lockfile      |
-|  [14]   | `tsc`            | Typed fixtures and the built package they import              |
-|  [15]   | `oxlint`         | JavaScript and TypeScript, including type-aware rules         |
-|  [16]   | `actionlint`     | Workflow lint, offline zizmor checks, and action lock         |
-|  [17]   | `uv`             | Python environment sync from the unchanged lockfile           |
-|  [18]   | `ruff`           | Python sources and tests                                      |
-|  [19]   | `pytest`         | Python definitions and error reporting                        |
-|  [20]   | `ty`             | Python package, tests, and fixture definitions                |
-|  [21]   | `nextest-stable` | Stable worker tests with and without `postgres`                |
-|  [22]   | `insta`          | Workspace tests selected by nextest and snapshot verification |
+| [INDEX] | [STEP]          | [PROFILE] | [CHECK]                                                       |
+| :-----: | :-------------- | :-------: | :------------------------------------------------------------ |
+|  [01]   | `cargo-fmt`     |   File    | Rust formatting under `rustfmt.toml`                          |
+|  [02]   | `tombi`         |   File    | TOML against tool schemas and repository configuration        |
+|  [03]   | `jactionlint`   |   File    | Workflow lint, zizmor audits, and action lock                 |
+|  [04]   | `pnpm`          |  `slow`   | JavaScript workspace install from the unchanged lockfile      |
+|  [05]   | `tsc`           |  `slow`   | Typed fixtures and the built package they import              |
+|  [06]   | `oxlint`        |   File    | JavaScript and TypeScript, including type-aware rules         |
+|  [07]   | `uv`            |  `slow`   | Ruff baseline and Python environment from the lockfiles       |
+|  [08]   | `ruff`          |   File    | Python sources and tests                                      |
+|  [09]   | `ty`            |   File    | Python package, tests, and fixture definitions                |
+|  [10]   | `pytest`        |  `slow`   | Python definitions and error reporting                        |
+|  [11]   | `insta`         |  `slow`   | Workspace tests selected by nextest and snapshot verification |
+|  [12]   | `xtask`         |  `slow`   | Generated files and JavaScript package version                |
+|  [13]   | `clippy`        |  `slow`   | Workspace targets under the workspace lints and path bans     |
+|  [14]   | `clippy-worker` |  `slow`   | Worker crate alone, with package feature unification          |
+|  [15]   | `worker-stable` |  `slow`   | Stable worker Clippy and tests with and without `postgres`    |
+|  [16]   | `doc`           |  `slow`   | Rustdoc over public and private workspace items               |
+|  [17]   | `musl`          |  `slow`   | Workspace targets checked for Linux x64 and arm64 musl        |
+|  [18]   | `dylint`        |  `slow`   | Rasm lints over workspace libraries, binaries, and tests      |
+|  [19]   | `deny`          |  `slow`   | Cargo advisories, banned edges, versions, and licenses        |
+|  [20]   | `shear`         |  `slow`   | Unused Cargo dependencies, including dev dependencies         |
 
 [FLAGS]:
-
-- Nightly Cargo reads the workspace's artifact edges and drives stable Rust for worker checks
-- Stable worker tasks use the dev shell's compiler and Clippy paths, clear nightly compiler flags, and use mtime fingerprints
-- Package feature unification isolates worker builds from workspace features. Stable pairs select `postgres` explicitly for the second run
-- Cargo fetch validates `Cargo.lock` before dependency readers. Insta passes arguments after `--` to the test harness
+- Cargo locks `target` for a whole build, so each step writing it depends on the one before, and none holds a job slot while it waits
+- `depends` orders steps alone, so a failed step leaves the steps after it running
+- Nightly Cargo reads the workspace's artifact edges, and `worker-stable` drives stable Rust for worker checks
+- `worker-stable` uses the dev shell's stable compiler and Clippy paths, clears nightly compiler flags, and uses mtime fingerprints
+- Package feature unification isolates worker builds from workspace features, and `worker-stable` selects `postgres` explicitly for its second run
 - Dylint requires at least one loaded lint library and selects library, binary, and test targets
 - Type-aware oxlint reads the declarations built by `tsc`
+- Ruff and ty are the shell's releases, which the platform pins with the lint baseline the `uv` step links at `.cache/lint`, and ty checks the lowest Python `requires-python` accepts
 - Oxlint allows generated module length, runtime callback types, boxed strings, builder field names, and generated `_tag` fields
 - Nextest reads the installed JavaScript package and the synced Python environment during the workspace tests
 - Insta rejects changed, pending, and unreferenced snapshots. Stable worker tests disable snapshot updates
 
 [RULES]:
-- CI runs the same gate on macOS arm64 and Linux x64. Its `hosted-mac` profile excludes Docker and Lima cases
+- CI runs the gate on macOS arm64 and Linux x64, and Linux alone runs `musl`, whose targets are the same from either host. Its `hosted-mac` profile excludes Docker and Lima cases
 - CI's gate workflow holds no check the local gate lacks
 - Need words (`docker`, `lima`, `remote`, `account`, `inside`) and platform words (`macos`, `linux`) name test modules alone, so a profile's filter matches exactly the cases needing that system
 - Selected cases whose prerequisite (tool, daemon, guest, machine, credential) is missing fail, and no case skips or takes `#[ignore]`
@@ -60,7 +59,7 @@ Run `nix develop -c cargo xtask gate` from the repository root. Tasks run in par
 - `cargo xtask check` compares generated files with in-memory output and reports drift
 - Decoded description is an `insta` snapshot, no written file
 - Nextest and hk read `.config`. Cargo Deny reads `.cargo/deny.toml`, and Tombi reads the root `pyproject.toml`
-- Git's pre-commit hook runs the checks of `.config/hk.pkl`, fixing nothing: `cargo fmt` once a Rust file is staged, and tombi, ruff, and oxlint over the files staged
+- Git's pre-commit hook runs the file steps, fixing nothing: `cargo-fmt`, `ty`, and `jactionlint` over the workspace once a file of theirs is staged, and tombi, ruff, and oxlint over the files staged
 - `rustfmt.toml` and `clippy.toml` stay at the root, the one project path each tool reads with no flag or variable
 - `CLIPPY_CONF_DIR` in Cargo's `[env]` reaches every process a test starts, so a consumer's app a test lints would take this repository's bans
 - Cargo's `fine-grain-locking` stays off until a Cargo release stops it deadlocking concurrent builds
@@ -93,16 +92,16 @@ Run `nix develop -c cargo xtask gate` from the repository root. Tasks run in par
 
 Outputs each with its own command and check:
 
-| [INDEX] | [OUTPUT]                       | [SOURCE]                  | [WRITE]                  | [CHECK]                                          |
-| :-----: | :----------------------------- | :------------------------ | :----------------------- | :----------------------------------------------- |
-|  [01]   | `Cargo.lock`                   | Workspace manifests       | `cargo update`           | `cargo fetch --locked`                           |
-|  [02]   | `pnpm-lock.yaml`               | `package.json` files      | `pnpm install`           | `pnpm install --frozen-lockfile`                 |
-|  [03]   | `uv.lock`                      | `pyproject.toml` files    | `uv lock`                | `uv sync --locked`                               |
-|  [04]   | `bases_build_an_app` lockfiles | Fixture manifests         | Same command per fixture | Base build, locked or frozen                     |
-|  [05]   | `tests/snapshots/*.snap`       | Engine text, app files    | `cargo insta review`     | `cargo insta test --check --unreferenced reject` |
-|  [06]   | Member image pins              | Tags per registry         | `cargo xtask bump`       | None, reads no registry                          |
-|  [07]   | Vendor sizes, regions, names   | Vendor API                | `vendors`' `bump` (X2)   | None, reads no vendor                            |
-|  [08]   | Action pins and lock           | Actions release commits   | Update pins workflow     | `gh-actions-lock --verify-local`                 |
+| [INDEX] | [OUTPUT]                       | [SOURCE]                | [WRITE]                  | [CHECK]                                          |
+| :-----: | :----------------------------- | :---------------------- | :----------------------- | :----------------------------------------------- |
+|  [01]   | `Cargo.lock`                   | Workspace manifests     | `cargo update`           | `--locked` on each Cargo step                    |
+|  [02]   | `pnpm-lock.yaml`               | `package.json` files    | `pnpm install`           | `pnpm install --frozen-lockfile`                 |
+|  [03]   | `uv.lock`                      | `pyproject.toml` files  | `uv lock`                | `uv sync --locked`                               |
+|  [04]   | `bases_build_an_app` lockfiles | Fixture manifests       | Same command per fixture | Base build, locked or frozen                     |
+|  [05]   | `tests/snapshots/*.snap`       | Engine text, app files  | `cargo insta review`     | `cargo insta test --check --unreferenced reject` |
+|  [06]   | Member image pins              | Tag of each image       | `cargo xtask bump`       | None, reads no registry                          |
+|  [07]   | Vendor sizes, regions, names   | Vendor API              | `vendors`' `bump` (X2)   | None, reads no vendor                            |
+|  [08]   | Action pins and lock           | Actions release commits | Update pins workflow     | `jactionlint` rule `actions-lock`                |
 
 - `.gitattributes` marks each tracked output `linguist-generated`, so `git ls-files -- ':(attr:linguist-generated)'` lists them
 - Build outputs (`target`, `dist`, `*.tsbuildinfo`) stay ignored and outside the register

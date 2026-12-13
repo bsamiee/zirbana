@@ -31,51 +31,56 @@ jobs:
 
     update:
         name: Update pins
-        runs-on: ubuntu-26.04
+        runs-on: ${{ fromJSON(vars.CI_RUNNERS)['x86_64-linux'].runner }}
         timeout-minutes: 30
+        environment:
+            name: pins
+            deployment: false
         permissions:
             contents: read
-            id-token: write # exchanges for the niks3 OIDC token
-        outputs:
-            artifact: ${{ steps.changes.outputs.artifact }}
         steps:
             - name: Check out repository
-              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              uses: actions/checkout@v7.0.1
               timeout-minutes: 5
               with:
                   persist-credentials: false
             - name: Setup Nix environment
-              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@9553a20fbcf0372f278fb9e822cbdc75addc5c64 # main
+              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@cda5c72d6aab19b3bec782d3fa54809b56a0465b # main
               timeout-minutes: 15
               with:
-                  server-url: ${{ vars.NIKS3_SERVER_URL }}
+                  cache-access-key: ${{ secrets.NIX_CACHE_R2_ACCESS_KEY }}
+                  cache-secret-key: ${{ secrets.NIX_CACHE_R2_SECRET_KEY }}
                   dev-shell: ci-pins
             - name: Synchronize the toolchain and workflow dependencies
-              uses: bsamiee/Parametric_Forge/.github/actions/sync-input@9553a20fbcf0372f278fb9e822cbdc75addc5c64 # main
+              uses: bsamiee/Parametric_Forge/.github/actions/sync-input@cda5c72d6aab19b3bec782d3fa54809b56a0465b # main
               timeout-minutes: 15
               with:
                   input: platform
-            - id: changes
-              uses: bsamiee/Parametric_Forge/.github/actions/pin-changes@9553a20fbcf0372f278fb9e822cbdc75addc5c64 # main
+            - name: Create pins App token
+              id: app-token
+              if: ${{ !inputs.dry-run && github.ref_name == github.event.repository.default_branch }}
+              uses: actions/create-github-app-token@v3.4.0
               timeout-minutes: 5
-
-    # --- [PUBLISH]
-
-    publish:
-        needs: update
-        if: ${{ needs.update.outputs.artifact != '' && !inputs.dry-run && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
-        permissions:
-            contents: read
-        name: Publish pin changes
-        runs-on: ubuntu-slim
-        timeout-minutes: 10
-        environment:
-            name: pins
-            deployment: false
-        steps:
-            - uses: bsamiee/Parametric_Forge/.github/actions/publish-pins@9553a20fbcf0372f278fb9e822cbdc75addc5c64 # main
-              timeout-minutes: 8
               with:
-                  artifact: ${{ needs.update.outputs.artifact }}
                   client-id: ${{ secrets.PINS_APP_CLIENT_ID }}
                   private-key: ${{ secrets.PINS_APP_PRIVATE_KEY }}
+                  permission-contents: write
+                  permission-pull-requests: write
+                  permission-workflows: write
+            - name: Refresh the pins pull request
+              if: ${{ steps.app-token.outcome == 'success' }}
+              shell: bash
+              env:
+                  GH_TOKEN: ${{ steps.app-token.outputs.token }}
+                  BOT: ${{ steps.app-token.outputs.app-slug }}[bot]
+                  TITLE: "chore(pins): refresh toolchain and actions"
+                  BODY: Pin updates from ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}.
+              run: |-
+                  git add --all
+                  ! git diff --cached --quiet || exit 0
+                  gh auth setup-git
+                  id=$(gh api "users/$BOT" --jq .id)
+                  git -c user.name="$BOT" -c user.email="$id+$BOT@users.noreply.github.com" commit --quiet --message "$TITLE"
+                  git push --force origin HEAD:refs/heads/update/pins
+                  [[ -n $(gh pr list --head update/pins --json number --jq '.[]') ]] \
+                    || gh pr create --head update/pins --title "$TITLE" --body "$BODY"
