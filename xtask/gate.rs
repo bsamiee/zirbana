@@ -147,8 +147,8 @@ impl DagState {
 
     fn record_outcome(&mut self, id: &'static str, outcome: TaskOutcome, stdout: &mut dyn Write, stderr: &mut dyn Write) {
         let TaskOutcome { duration_ms, result } = outcome;
-        let (status, diagnostics, stream) = match result {
-            Ok(()) => (Status::Passed, Vec::new(), stdout),
+        match result {
+            Ok(()) => self.record(TaskReport { id, status: Status::Passed, duration_ms, diagnostics: Vec::new() }, stdout),
             Err(failures) => {
                 let diagnostics = failures
                     .iter()
@@ -159,10 +159,9 @@ impl DagState {
                     })
                     .collect();
                 self.failures.extend(failures);
-                (Status::Failed, diagnostics, stderr)
+                self.record(TaskReport { id, status: Status::Failed, duration_ms, diagnostics }, stderr);
             }
-        };
-        self.record(TaskReport { id, status, duration_ms, diagnostics }, stream);
+        }
     }
 }
 
