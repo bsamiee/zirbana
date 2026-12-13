@@ -25,6 +25,7 @@ shellcheck:
 ignores:
     - rule: secrets-outside-env
       file: .github/workflows/gate.yml
+      job: check
       reason: The package cache reads credentials only on default-branch pushes
 
 # --- [UPDATE] ---------------------------------------------------------------------------

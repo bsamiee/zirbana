@@ -18,22 +18,10 @@
     "dist"
   ],
   "exports": {
-    ".": {
-      "types": "./dist/generated/zirbana.d.ts",
-      "default": "./dist/generated/zirbana.js"
-    },
-    "./definition": {
-      "types": "./dist/definition.d.ts",
-      "default": "./dist/definition.js"
-    },
-    "./test": {
-      "types": "./dist/test.d.ts",
-      "default": "./dist/test.js"
-    },
-    "./*": {
-      "types": "./dist/generated/zirbana/*.d.ts",
-      "default": "./dist/generated/zirbana/*.js"
-    }
+    ".": "./dist/generated/zirbana.js",
+    "./definition": "./dist/definition.js",
+    "./test": "./dist/test.js",
+    "./*": "./dist/generated/zirbana/*.js"
   },
   "devDependencies": {
     "@types/node": "26.6.11"

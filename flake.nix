@@ -25,34 +25,22 @@
     flake-parts.lib.mkFlake { inherit inputs; } {
       imports = [ platform.flakeModules.default ];
 
-      # --- [ROUTES] -----------------------------------------------------------------------
-
-      devEnvs = {
-        routes.default = [ "." ];
-        routeWatches = [ "rust-toolchain.toml" ];
-      };
-
       perSystem =
         { lib, pkgs, ... }:
         let
+          inherit (pkgs.stdenv.hostPlatform) isLinux;
           dotnet = pkgs.dotnetCorePackages.sdk_11_0-bin;
-          nightly = (lib.importTOML ./rust-toolchain.toml).toolchain;
-          native = { inherit (nightly) channel profile; };
-          cross = [
-            "build"
-            "musl"
-          ];
-          gate = [
-            "build"
-            "zig"
-            "zigbuild"
-            "checks"
-            "python"
-            "javascript"
+          rustToolchain = ./rust-toolchain.toml;
+          uvLock = ./uv.lock;
+          nativeRust = { inherit ((lib.importTOML rustToolchain).toolchain) channel profile; };
+          pack = [
+            "node"
+            "pnpm"
             "dotnet"
-            "actions"
-            "nextest"
-            "gate"
+          ];
+          cross = [
+            "native"
+            "zig"
           ];
         in
         {
@@ -60,44 +48,36 @@
 
           devEnvs = {
             slices = {
-              build = {
-                packages =
-                  with pkgs;
-                  [
-                    cmake
-                    pkg-config
-                  ]
-                  ++ lib.optional stdenv.hostPlatform.isLinux stdenv.cc;
-                variables.RUSTUP_TOOLCHAIN = null;
+              native = {
+                rust = nativeRust;
+                watchFiles = [ (baseNameOf rustToolchain) ];
+                packages = [
+                  pkgs.cmake
+                  pkgs.pkg-config
+                ]
+                ++ lib.optional isLinux pkgs.stdenv.cc;
               };
-              zig.packages = [ pkgs.zig ];
+              zig = {
+                packages = [ pkgs.zig ];
+                rust = nativeRust // {
+                  targets = lib.optional isLinux pkgs.pkgsMusl.stdenv.hostPlatform.rust.rustcTarget;
+                };
+              };
               zigbuild.packages = [ pkgs.local.cargo-zigbuild ];
-              host.rust = native;
-              musl.rust = native // {
-                targets = lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.pkgsMusl.stdenv.hostPlatform.rust.rustcTarget;
-              };
-              checks.rust = {
-                default = nightly;
-                stable = {
-                  channel = "stable";
-                  profile = "minimal";
-                  components = [ "clippy" ];
+
+              uv.packages = [ pkgs.local.uv ];
+              python = {
+                watchFiles = [ (baseNameOf uvLock) ];
+                python = {
+                  primary = platform.lib.envs.selectPython (lib.importTOML uvLock).requires-python [
+                    pkgs.python315
+                  ];
+                  uv.package = pkgs.local.uv;
                 };
               };
 
-              uv.packages = [ pkgs.local.uv ];
-              python.python = {
-                primary = pkgs.python315;
-                uv.package = pkgs.local.uv;
-              };
-
-              javascript = {
-                packages = [
-                  pkgs.nodejs_27
-                  pkgs.local.pnpm
-                ];
-                variables.pnpm_config_manage_package_manager_versions = "false";
-              };
+              node.packages = [ pkgs.nodejs_27 ];
+              pnpm.packages = [ pkgs.local.pnpm ];
 
               dotnet = {
                 packages = [ dotnet ];
@@ -118,14 +98,24 @@
               json.packages = [ pkgs.jq ];
               nextest.packages = [ pkgs.local.cargo-nextest ];
 
-              gate.packages = with pkgs; [
-                cargo-deny
-                cargo-insta
-                cargo-shear
-                local.cargo-dylint
-                tombi
-                zizmor
-              ];
+              gate = {
+                rust = {
+                  default = rustToolchain;
+                  stable = {
+                    channel = "stable";
+                    profile = "minimal";
+                    components = [ "clippy" ];
+                  };
+                };
+                packages = with pkgs; [
+                  cargo-deny
+                  cargo-insta
+                  cargo-shear
+                  local.cargo-dylint
+                  tombi
+                  zizmor
+                ];
+              };
 
               workspace = {
                 packages = with pkgs; [
@@ -136,42 +126,43 @@
               };
             };
 
-            shells = {
-              default = gate ++ [
-                "json"
+            shells = rec {
+              default = ci-gate ++ [
                 "registry"
                 "workspace"
               ];
-              ci-gate = gate ++ [ "json" ];
-              ci-engine =
+              ci-gate =
                 cross
+                ++ pack
+                ++ [
+                  "zigbuild"
+                  "python"
+                  "actions"
+                  "nextest"
+                  "gate"
+                  "json"
+                ];
+              ci-engine =
+                [ "native" ]
+                ++ lib.optional isLinux "zig"
                 ++ [
                   "json"
                   "python"
-                ]
-                ++ lib.optional pkgs.stdenv.hostPlatform.isLinux "zig";
-              ci-npm = [
-                "javascript"
-                "json"
-              ];
+                ];
+              ci-npm = [ "node" ];
               ci-nuget = [ "dotnet" ];
               ci-pypi = [ "uv" ];
-              ci-release-test = [
-                "python"
-                "javascript"
-                "dotnet"
-              ];
+              ci-pack = pack ++ [ "json" ];
+              ci-release-test = [ "python" ] ++ pack;
               ci-pins = [
                 "actions"
                 "json"
               ];
               ci-member = [
-                "build"
-                "host"
+                "native"
                 "nextest"
               ];
               ci-member-pins = cross ++ [
-                "zig"
                 "zigbuild"
                 "json"
               ];

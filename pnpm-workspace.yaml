@@ -1,2 +1,4 @@
 packages:
   - packages/javascript/*
+
+pmOnFail: ignore

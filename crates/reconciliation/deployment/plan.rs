@@ -63,7 +63,7 @@ pub(crate) async fn local(document: &Document, host: &Host, bound: NonZero<usize
         }
     };
     let restarting = matches!(guest, Some(Guest::Made { running: true, edits: Some(_) }));
-    let held = if restarting { docker(host).await? } else { None };
+    let held = if restarting { observe_docker(EngineHome::User(home)).await? } else { None };
     let restarted = match &held {
         Some((docker, _)) => running(docker).await?,
         None => Vec::new(),
@@ -75,14 +75,15 @@ pub(crate) async fn local(document: &Document, host: &Host, bound: NonZero<usize
     }
     drop(lock);
     let reach = match (SYSTEM, mode, &opening.guest) {
-        (Os::Linux, Mode::Plan | Mode::Apply, None | Some(Guest::Make | Guest::Made { running: _, edits: _ }))
+        (Os::Linux, Mode::Plan | Mode::Apply, _)
         | (Os::Macos, Mode::Plan, Some(Guest::Made { running: true, edits: _ }))
         | (Os::Macos, Mode::Apply, Some(Guest::Make | Guest::Made { running: _, edits: _ })) => true,
         (Os::Macos, Mode::Plan, Some(Guest::Make | Guest::Made { running: false, edits: _ }) | None) | (Os::Macos, Mode::Apply, None) => false,
     };
     let reached = match (mode, held) {
         (Mode::Plan, Some(answered)) => Some(answered),
-        (Mode::Plan, None) | (Mode::Apply, _) if reach => docker(host).await?,
+        (Mode::Apply, _) if reach && needs => docker(host).await?,
+        (Mode::Plan | Mode::Apply, _) if reach => observe_docker(EngineHome::User(home)).await?,
         (Mode::Plan | Mode::Apply, _) => None,
     };
     let (acquisitions, containers) = match (&reached, containers.is_empty()) {
@@ -154,17 +155,20 @@ pub(crate) async fn needed(document: &Document, host: &Host, needs: bool) -> Res
 }
 
 pub(crate) async fn docker(host: &Host) -> Result<Option<(Docker, zirbana_docker::Daemon)>, DeploymentError> {
-    let accessing = match SYSTEM {
-        Os::Linux => Some(accessed(&host.home, &endpoint(SYSTEM, EngineHome::User(&host.home))).await),
-        Os::Macos => None,
-    };
-    if let Some(Err(DockerError::Stopped { socket: _ })) = accessing {
-        return Ok(None);
+    let home = EngineHome::User(&host.home);
+    if matches!(SYSTEM, Os::Linux) {
+        match accessed(&host.home, &endpoint(SYSTEM, home)).await {
+            Ok(None) => (),
+            Ok(Some(mut again)) => return Err(DeploymentError::Io { operation: Operation::Regroup, source: again.env(crate::host::STARTED, host.started.to_string()).exec() }),
+            Err(DockerError::Stopped { socket: _ }) => return Ok(None),
+            Err(source) => return Err(source.into()),
+        }
     }
-    if let Some(mut again) = accessing.transpose()?.flatten() {
-        return Err(DeploymentError::Io { operation: Operation::Regroup, source: again.env(crate::host::STARTED, host.started.to_string()).exec() });
-    }
-    let Some(docker) = zirbana_docker::local(SYSTEM, EngineHome::User(&host.home)).await? else { return Ok(None) };
+    observe_docker(home).await
+}
+
+async fn observe_docker(home: EngineHome<'_>) -> Result<Option<(Docker, zirbana_docker::Daemon)>, DeploymentError> {
+    let Some(docker) = zirbana_docker::local(SYSTEM, home).await? else { return Ok(None) };
     let daemon = observe_daemon(&docker).await?;
     Ok(Some((docker, daemon)))
 }

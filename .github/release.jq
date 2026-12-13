@@ -27,5 +27,4 @@ def platform_manifest($version; $os; $cpu):
     };
 
 def launcher_manifest($version; platforms):
-    .version = $version
-    | .optionalDependencies = ([platforms | {key: .name, value: .version}] | from_entries);
+    . + {version: $version, optionalDependencies: (INDEX(platforms; .name) | map_values(.version))};

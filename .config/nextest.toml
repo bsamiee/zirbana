@@ -9,12 +9,8 @@ leak-timeout   = { period = "200ms", result = "fail" }
 slow-timeout   = { period = "60s", terminate-after = 3 }
 
 [[profile.default.overrides]]
-filter       = "test(/^commands::emit::/)"
-slow-timeout = { period = "15s", terminate-after = 2 } # Each case of `emit` ends in under a second, so a definition the runner leaves running fails in 30 s, where it held the run 180
-
-[[profile.default.overrides]]
-filter       = "test(/^commands::session::/)"
-slow-timeout = { period = "15s", terminate-after = 2 } # The longest case waits on a removal that falls due 10 s after a close and ends in about 12 s, so an `attach` that holds on past an answer it refuses fails in 30 s, where it held the run 180
+filter       = "test(/^commands::(emit|session)::/)"
+slow-timeout = { period = "15s", terminate-after = 2 } # A stuck child fails within 30 s, past the session's 10 s removal delay
 
 [profile.hosted-mac] # Each setting of the default profile but its filter, set by `NEXTEST_PROFILE` on the macOS arm64 row of CI's gate workflow
 default-filter = "(not package(zirbana-live-tests) | test(/^here::/)) & not test(/(^|::)(docker|lima|remote|account|inside)::/)" # The default profile's cases outside the `docker` and `lima` modules, since the hosted runner's image holds no Docker and no Lima, and nextest's platform filter cannot tell that runner from this Mac
@@ -34,22 +30,16 @@ slow-timeout = { period = "120s", terminate-after = 10 } # The guest case took 5
 test-group   = "lima"
 
 [[profile.live.overrides]]
-filter         = "test(/^baseline_converges::/)"
-slow-timeout   = { period = "120s", terminate-after = 10 } # The stand-in's guest boots and installs Docker by its script and Git, and twenty minutes leave room for a cold image
-success-output = "immediate"                               # The case writes each step it reached
+filter         = "test(/^(baseline_converges|guest_starts_under_its_home|lima_alone_runs_docker)::/)"
+slow-timeout   = { period = "120s", terminate-after = 10 } # Cold guest images and first-boot Docker installation
+success-output = "immediate"
 test-group     = "lima"
 
 [[profile.live.overrides]]
-filter         = "test(/^bases_build_an_app::/) | test(/^image_builds_over_grpc::/)"
+filter         = "test(/^(bases_build_an_app|image_builds_over_grpc)::/)"
 slow-timeout   = { period = "120s", terminate-after = 10 } # Each case's solve resolves its base's images and builds an app from nothing, the .NET SDK's restore and self-contained publish the longest
 success-output = "immediate"                               # The case of a changed file writes the bytes each fetch took through the forward
 test-group     = "image"                                   # One build at a time, and the case of a base its daemon lacks overlaps no build that reads one
-
-[[profile.live.overrides]]
-filter         = "test(/^guest_starts_under_its_home::/)"
-slow-timeout   = { period = "120s", terminate-after = 10 } # The guest case makes a Debian guest that installs Docker on its first boot and restarts it, and twenty minutes leave room for a cold image
-success-output = "immediate"                               # The case writes the time each step of the guest took
-test-group     = "lima"
 
 [[profile.live.overrides]]
 filter         = "test(/^systemd_keeps_a_unit::/)"
@@ -57,7 +47,10 @@ slow-timeout   = { period = "120s", terminate-after = 10 } # Each distribution b
 success-output = "immediate"                               # The case writes each distribution's systemd release and what the cases inside it printed
 
 [[profile.live.overrides]]
-filter     = "test(/^tend_sweeps_this_computer::/) | test(/^session_outlives_its_caller::/) | test(/^up_serves_an_app::/) | test(/^fixture_gives_each_test_a_database::/) | binary_id(zirbana-live-tests::parts_start_under_up) | binary_id(zirbana-live-tests::database_share_holds_its_grants) | binary_id(zirbana-live-tests::shares_of_valkey_and_seaweedfs) | binary_id(zirbana-live-tests::queue_share_sends_once)"
+filter     = """
+test(/^(fixture_gives_each_test_a_database|session_outlives_its_caller|tend_sweeps_this_computer|up_serves_an_app)::/)
+| binary_id(/^zirbana-live-tests::(database_share_holds_its_grants|parts_start_under_up|queue_share_sends_once|shares_of_valkey_and_seaweedfs)$/)
+"""
 test-group = "sweep"
 
 [[profile.live.overrides]]
@@ -65,33 +58,25 @@ filter           = "test(/^tend_sweeps_this_computer::/) | test(=session_outlive
 threads-required = "num-test-threads" # Its sweep reads and removes the objects every other case makes on this Docker, each labelled with its case's session or as expiring, as the container of `traffic_renews_a_deadline`
 
 [[profile.live.overrides]]
-filter           = "binary_id(zirbana-live-tests::parts_start_under_up) | binary_id(zirbana-live-tests::database_share_holds_its_grants) | test(/^up_serves_an_app::/) | binary_id(zirbana-live-tests::queue_share_sends_once) | test(/^fixture_gives_each_test_a_database::/)"
+filter           = """
+test(/^(fixture_gives_each_test_a_database|up_serves_an_app)::/)
+| binary_id(/^zirbana-live-tests::(database_share_holds_its_grants|parts_start_under_up|queue_share_sends_once)$/)
+"""
 slow-timeout     = { period = "120s", terminate-after = 5 } # PostgreSQL's case builds the member image, 30 to 90 s from nothing on arm64, then starts its part twice, each start gated by `pg_isready` and `PgBouncer`'s probe
 threads-required = "num-test-threads"                       # PostgreSQL's case pulls or builds the member image that the cases of group `image` remove, and one of them removed it between this case's build and its check on 2026-11-25
 
 [[profile.live.overrides]]
-filter         = "test(/^lima_alone_runs_docker::/)"
-slow-timeout   = { period = "120s", terminate-after = 10 } # Each case starts a Lima guest that installs Docker on its first boot, which took 40 to 189 s with its image cached, and twenty minutes leave room for a cold image and the launchd cases' boots
-success-output = "immediate"                               # The case writes the time each step of the guest took
-test-group     = "lima"
-
-[[profile.live.overrides]]
-filter         = "binary_id(zirbana-live-tests::postgres_image_holds_its_extensions) | binary_id(zirbana-live-tests::member_image_reaches_one_digest)"
+filter         = "binary_id(/^zirbana-live-tests::(member_image_reaches_one_digest|postgres_image_holds_its_extensions)$/)"
 slow-timeout   = { period = "120s", terminate-after = 15 } # A build from nothing took 30 to 100 s on arm64 and 103 to 484 s for amd64 under emulation, whose case builds twice
 success-output = "immediate"                               # The cases write each build's digest and time and the image's compressed size
 test-group     = "image"
 
 [[profile.live.overrides]]
-filter         = "test(/^plan_reads_the_secret_store::/)"
-success-output = "immediate" # The case writes each plan's status, stdout, and stderr
-
-[[profile.live.overrides]]
-filter         = "test(/^store_locks_a_unit::/)"
-success-output = "immediate" # The plan's case writes each plan's status, stdout, and stderr
-
-[[profile.live.overrides]]
-filter         = "test(/^snapshot_equals_git::a_snapshot_limited_by_pathspecs/)"
-success-output = "immediate" # The case writes the time of a snapshot limited by pathspecs and of a whole one over 20,000 files
+filter         = """
+test(/^(plan_reads_the_secret_store|ssh_reaches_docker_on_a_machine|store_locks_a_unit)::/)
+| test(/^snapshot_equals_git::a_snapshot_limited_by_pathspecs/)
+"""
+success-output = "immediate" # Reports plan output and transfer or snapshot timing
 
 [[profile.live.overrides]]
 filter         = "test(/^ssh_holds_a_bare_machine::/)"
@@ -103,10 +88,6 @@ test-group     = "lima"
 filter         = "test(/^registry_reaches_a_machine::/)"
 slow-timeout   = { period = "60s", terminate-after = 5 } # The machine's pull through the remote forward moves BusyBox's layer and the app's at this computer's upload
 success-output = "immediate"                               # The case writes the time of the pull through the forward
-
-[[profile.live.overrides]]
-filter         = "test(/^ssh_reaches_docker_on_a_machine::/)"
-success-output = "immediate" # The case of a command writes the time of its exec channel
 
 [test-groups]
 image = { max-threads = 1 } # The cases of the PostgreSQL image's extensions and of its digest build one image each and share its tag, so none of them overlaps another, and one build runs at a time, an app's among them

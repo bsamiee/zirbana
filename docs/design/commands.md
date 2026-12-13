@@ -8,7 +8,7 @@ Commands of the engine, each a command a person types, and each act among them a
 
 | [INDEX] | [COMMAND]                                              | [DOES]                                                                          |
 | :-----: | :----------------------------------------------------- | :------------------------------------------------------------------------------ |
-|  [01]   | `zirbana plan [environment]`                           | Prints what an apply of that environment would change, and changes nothing      |
+|  [01]   | `zirbana plan [environment]`                           | Previews changes to an environment's managed resources                          |
 |  [02]   | `zirbana apply [environment]`                          | Prints its plan, then makes that environment match the definition               |
 |  [03]   | `zirbana up`                                           | Starts the parts this directory's apps need, for a working session              |
 |  [04]   | `zirbana exec <app> -- <command>`                      | Runs one command here with an app's values, or a process's as `<app>.<process>` |
@@ -44,7 +44,7 @@ Commands of the engine, each a command a person types, and each act among them a
 
 `plan` and `apply` take the environment as their one positional argument, `local` where none is given, since `local` is the one environment every definition holds:
 - Environments the document lacks are refused, naming `local` and each environment it holds
-- `plan` installs and starts nothing, since a plan prints what an apply would change and changes nothing
+- `plan` observes existing endpoints and leaves Docker installation and guest startup to commands applying resources
 - Endpoints an earlier operation makes print as deferred, as `containers: planned once Docker answers` where Docker does not answer
 - Backends with no container start no guest and install no Docker, at plan and at apply
 - Plans of a named environment read its secret store and refuse each missing secret by name, and change nothing there

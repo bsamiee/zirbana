@@ -6,6 +6,12 @@ import "package://github.com/jdx/hk/releases/download/v2.16.0/hk@2.16.0#/Builtin
 
 fail_fast = false
 
+hooks {
+  ["pre-commit"] {
+    fix = false
+  }
+}
+
 // --- [STEPS] ----------------------------------------------------------------------------
 
 steps {

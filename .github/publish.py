@@ -1,8 +1,10 @@
 from base64 import b64encode
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from hashlib import file_digest
 from http import HTTPStatus
-from json import loads
+from http.client import HTTPResponse
+from json import load, loads
 from os import environ
 from pathlib import Path
 from shutil import copyfileobj
@@ -44,14 +46,18 @@ def digest(path: Path, algorithm: str, /) -> bytes:
         return file_digest(binary, algorithm).digest()
 
 
-def read_registry(request: Request, /) -> bytes | None:
+@contextmanager
+def registry_response(url: str, /) -> Iterator[HTTPResponse | None]:
     try:
-        with urlopen(request, timeout=30) as response:
-            return response.read()
+        response = urlopen(Request(url, headers={"Cache-Control": "no-cache"}), timeout=30)
     except HTTPError as error:
-        if error.code == HTTPStatus.NOT_FOUND:
-            return None
-        raise
+        if error.code != HTTPStatus.NOT_FOUND:
+            raise
+        error.close()
+        yield None
+    else:
+        with response:
+            yield response
 
 
 def npm_receipt(path: Path, version: str, /) -> tuple[Path, bool]:
@@ -64,12 +70,12 @@ def npm_receipt(path: Path, version: str, /) -> tuple[Path, bool]:
     if manifest["version"] != version:
         raise SystemExit(f"{path}: expected {version}, found {manifest['version']}")
 
-    request = Request(f"{NPM_REGISTRY}/{quote(name, safe='')}/{quote(version, safe='')}", headers={"Cache-Control": "no-cache"})
-    remote = read_registry(request)
-    if remote is None:
-        return path, False
+    with registry_response(f"{NPM_REGISTRY}/{quote(name, safe='')}/{quote(version, safe='')}") as remote:
+        if remote is None:
+            return path, False
+        published = load(remote)["dist"]["integrity"]
     integrity = "sha512-" + b64encode(digest(path, "sha512")).decode("ascii")
-    if loads(remote)["dist"]["integrity"] != integrity:
+    if published != integrity:
         raise SystemExit(f"{name}@{version}: the published tarball has a different digest")
     return path, True
 
@@ -89,26 +95,22 @@ def nuget_missing(path: Path, version: str, /) -> bool:
     identity = stem.removesuffix(f".{release}")
     if not identity or identity == stem:
         raise SystemExit(f"{path.name}: expected a package at version {release}")
-    index = read_registry(Request(NUGET_INDEX))
-    if index is None:
-        raise SystemExit(f"NuGet service index is missing: {NUGET_INDEX}")
-    base = next(row["@id"] for row in loads(index)["resources"] if row["@type"] == "PackageBaseAddress/3.0.0")
-    request = Request(f"{base.rstrip('/')}/{identity}/{release}/{identity}.{release}.nupkg", headers={"Cache-Control": "no-cache"})
-    with NamedTemporaryFile(suffix=".nupkg") as published:
-        try:
-            with urlopen(request, timeout=30) as response:
-                copyfileobj(response, published)
-        except HTTPError as error:
-            if error.code == HTTPStatus.NOT_FOUND:
-                return True
-            raise
+    with registry_response(NUGET_INDEX) as index:
+        if index is None:
+            raise SystemExit(f"NuGet service index is missing: {NUGET_INDEX}")
+        base = next(row["@id"] for row in load(index)["resources"] if row["@type"] == "PackageBaseAddress/3.0.0")
+    url = f"{base.rstrip('/')}/{identity}/{release}/{identity}.{release}.nupkg"
+    with registry_response(url) as response, NamedTemporaryFile(suffix=".nupkg") as published:
+        if response is None:
+            return True
+        copyfileobj(response, published)
         published.flush()
         try:
             verification = check_output(["dotnet", "nuget", "verify", "--all", published.name], env={**environ, "DOTNET_CLI_UI_LANGUAGE": "en"}, text=True)
         except CalledProcessError as error:
             raise SystemExit(error.output or f"NuGet signature verification failed for {path.name}") from error
     expected = b64encode(digest(path, "sha512")).decode("ascii")
-    if f"Content hash: {expected}" not in tuple(map(str.strip, verification.splitlines())):
+    if f"Content hash: {expected}" not in map(str.strip, verification.splitlines()):
         raise SystemExit(f"{path.name}: the signed NuGet package has a different content hash")
     print(f"Already published with the same content hash: {path.name}", file=stderr)
     return False

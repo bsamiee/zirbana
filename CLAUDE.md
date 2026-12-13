@@ -39,7 +39,7 @@ Zirbana is the one tool a company built from nothing needs for its whole backend
 - Use `search:web` skill for any fact outside the repository
 - Use `terminal:history` skill before rerunning, re-deriving, or asking what earlier work ran, printed, found, or settled
 - Use `writing:prose` skill when writing, editing, or reviewing prose of any kind
-- Run `nix develop -c cargo xtask gate` before a change is called done
+- Run the workspace gate in `docs/STANDARD.md` before completing a change
 
 ## [02]-[IMPLEMENTATION_STANDARDS]
 

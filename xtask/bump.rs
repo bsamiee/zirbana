@@ -6,14 +6,14 @@ use std::process::Command;
 
 use ignore::WalkBuilder;
 use nonempty_collections::NEVec;
-use oci_spec::distribution::{ParseError, Reference};
+use oci_spec::distribution::Reference;
 use oci_spec::image::{Arch, Digest, ImageIndex, ImageManifest, Os};
 use proc_macro2::Literal;
 use serde::{Deserialize, Serialize};
 use syn::visit::{self, Visit};
-use syn::{Expr, ExprLit, ExprStruct, ExprTuple, Lit, LitStr, Member};
+use syn::{Expr, ExprLit, ExprStruct, ExprTuple, Lit, LitStr};
 use validated::Validated;
-use zirbana_document::{ImageBuild, Member as CatalogMember, Pin, pin};
+use zirbana_document::{Digests, ImageBuild, Member, Pin, pin};
 
 use crate::XtaskError;
 
@@ -45,7 +45,7 @@ pub struct Platform {
 impl Platform {
     fn index(reference: &Reference) -> Result<BTreeMap<Self, Digest>, Unbumped> {
         let whole = reference.whole();
-        let index: ImageIndex = decoded(&regctl(&["manifest", "get", "--format", "raw-body"], &whole)?, &whole)?;
+        let index: ImageIndex = manifest(&whole)?;
         let entries = index.manifests().iter().filter_map(|entry| {
             let platform = entry.platform().as_ref()?;
             let (os, architecture) = (platform.os(), platform.architecture());
@@ -76,7 +76,7 @@ pub(crate) struct MemberImage {
 #[derive(Default)]
 struct Built {
     repositories: Vec<Reference>,
-    platforms: Vec<(Platform, Range<usize>, Range<usize>)>,
+    platforms: Vec<(Platform, Digests<Range<usize>>)>,
 }
 
 impl<'ast> Visit<'ast> for Built {
@@ -89,25 +89,28 @@ impl<'ast> Visit<'ast> for Built {
                 _ => None,
             }
         }
-        let [stated, Expr::Struct(digests)] = tuple.elems.iter().collect::<Vec<_>>()[..] else { return };
+        let mut elements = tuple.elems.iter();
+        let (Some(stated), Some(Expr::Struct(digests)), None) = (elements.next(), elements.next(), elements.next()) else { return };
         let written = text(stated).map(LitStr::value);
         let platform = written.as_deref().and_then(|written| written.split_once('/')).map(|(os, architecture)| Platform { os: os.to_owned(), architecture: architecture.to_owned() });
         let (manifest, config) = (field(digests, "manifest").and_then(text), field(digests, "config").and_then(text));
         if let (Some(platform), Some(manifest), Some(config)) = (platform, manifest, config) {
-            self.platforms.push((platform, manifest.span().byte_range(), config.span().byte_range()));
+            self.platforms.push((platform, Digests { manifest: manifest.span().byte_range(), config: config.span().byte_range() }));
         }
     }
 }
 
 #[derive(Default)]
 struct Found {
+    published: bool,
     pins: Vec<(Reference, Range<usize>)>,
     built: Vec<Built>,
 }
 
 impl<'ast> Visit<'ast> for Found {
     fn visit_lit_str(&mut self, literal: &'ast LitStr) {
-        if let Some(reference) = pinned(&literal.value())
+        if self.published
+            && let Some(reference) = pinned(&literal.value())
             && let (Some(tag), Some(_)) = (reference.tag(), reference.digest())
         {
             let tagged = Reference::with_tag(reference.registry().to_owned(), reference.repository().to_owned(), tag.to_owned());
@@ -154,29 +157,15 @@ impl From<Unbumped> for NEVec<Unbumped> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn field<'expr>(stated: &'expr ExprStruct, name: &str) -> Option<&'expr Expr> {
-    stated.fields.iter().find(|field| matches!(&field.member, Member::Named(ident) if ident == name)).map(|field| &field.expr)
+    stated.fields.iter().find(|field| matches!(&field.member, syn::Member::Named(ident) if ident == name)).map(|field| &field.expr)
 }
 
-fn pinned(written: &str) -> Option<Reference> {
-    match written.parse::<Reference>() {
-        Ok(reference) if reference.tag().is_some() => Some(reference),
-        Ok(_)
-        | Err(
-            ParseError::DigestInvalidFormat
-            | ParseError::DigestInvalidLength
-            | ParseError::DigestUnsupported
-            | ParseError::NameContainsUppercase
-            | ParseError::NameEmpty
-            | ParseError::NameTooLong
-            | ParseError::ReferenceInvalidFormat
-            | ParseError::TagInvalidFormat,
-        ) => None,
-    }
-}
+fn pinned(written: &str) -> Option<Reference> { written.parse::<Reference>().ok().filter(|reference| reference.tag().is_some()) }
 
-fn decoded<T>(text: &str, reference: &str) -> Result<T, Unbumped>
+fn manifest<T>(reference: &str) -> Result<T, Unbumped>
 where T: for<'de> Deserialize<'de> {
-    serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(text)).map_err(|source| Unbumped::Undecoded { reference: reference.to_owned(), source })
+    let text = regctl(&["manifest", "get", "--format", "raw-body"], reference)?;
+    serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(&text)).map_err(|source| Unbumped::Undecoded { reference: reference.to_owned(), source })
 }
 
 fn regctl(arguments: &[&str], reference: &str) -> Result<String, Unbumped> {
@@ -189,7 +178,7 @@ fn regctl(arguments: &[&str], reference: &str) -> Result<String, Unbumped> {
 }
 
 pub(crate) fn member_image() -> Result<MemberImage, XtaskError> {
-    let Pin::Built(ImageBuild { repositories, base, toolchain, epoch, platforms: _, dockerfile: _ }) = pin(CatalogMember::Postgres) else {
+    let Pin::Built(ImageBuild { repositories, base, toolchain, epoch, platforms: _, dockerfile: _ }) = pin(Member::Postgres) else {
         return Err(io::Error::other("PostgreSQL has no member image build").into());
     };
     let registries = repositories.iter().map(|&text| pinned(text).ok_or_else(|| Unbumped::Untagged { reference: text.to_owned() }));
@@ -207,14 +196,14 @@ pub(crate) fn bumped(root: &Path, image_index: Option<&Reference>) -> Result<(),
     let matches_index = |built: &Built, index: &Reference| built.repositories.iter().any(|repository| (repository.registry(), repository.repository()) == (index.registry(), index.repository()));
     let read = |built: &Built| -> Result<Vec<(Range<usize>, String)>, NEVec<Unbumped>> {
         let candidate = image_index.and_then(Reference::digest);
-        let listed = |repository: &Reference| -> Result<BTreeMap<Platform, (Digest, Digest)>, Unbumped> {
+        let listed = |repository: &Reference| -> Result<BTreeMap<Platform, Digests<Digest>>, Unbumped> {
             let indexed = candidate.map(|digest| repository.clone_with_digest(digest.to_owned()));
             let held = Platform::index(indexed.as_ref().unwrap_or(repository))?;
-            let wanted = built.platforms.iter().map(|(platform, _, _)| {
+            let wanted = built.platforms.iter().map(|(platform, _)| {
                 let digest = held.get(platform).ok_or_else(|| Unbumped::Platform { reference: repository.whole(), platform: platform.clone(), matched: PlatformMatch::Missing })?;
                 let at = repository.clone_with_digest(digest.to_string()).whole();
-                let manifest: ImageManifest = decoded(&regctl(&["manifest", "get", "--format", "raw-body"], &at)?, &at)?;
-                Ok((platform.clone(), (digest.clone(), manifest.config().digest().clone())))
+                let image: ImageManifest = manifest(&at)?;
+                Ok((platform.clone(), Digests { manifest: digest.clone(), config: image.config().digest().clone() }))
             });
             wanted.collect()
         };
@@ -228,7 +217,7 @@ pub(crate) fn bumped(root: &Path, image_index: Option<&Reference>) -> Result<(),
         let written = built
             .platforms
             .iter()
-            .filter_map(|(platform, manifest, config)| held.get(platform).map(|(digest, configured)| [(manifest.clone(), digest.to_string()), (config.clone(), configured.to_string())]));
+            .filter_map(|(platform, spans)| held.get(platform).map(|digests| [(spans.manifest.clone(), digests.manifest.to_string()), (spans.config.clone(), digests.config.to_string())]));
         Ok(written.flatten().collect())
     };
     let walked = WalkBuilder::new(root.join("crates")).standard_filters(false).filter_entry(|entry| entry.file_name() != "tests").build();
@@ -237,15 +226,18 @@ pub(crate) fn bumped(root: &Path, image_index: Option<&Reference>) -> Result<(),
         Ok(_) => None,
         Err(source) => Some(Err(source)),
     });
-    let sources = sources.collect::<Result<Vec<_>, _>>()?;
-    let files = sources.into_iter().map(|path| fs_err::read_to_string(&path).map(|text| (path, text))).collect::<io::Result<Vec<_>>>()?;
-    let parsed = files.into_iter().map(|(path, text)| match syn::parse_file(&text) {
-        Ok(file) => {
-            let mut found = Found::default();
+    let files = sources
+        .map(|source| {
+            let path = source?;
+            Ok((fs_err::read_to_string(&path)?, path))
+        })
+        .collect::<Result<Vec<_>, XtaskError>>()?;
+    let parsed = files.into_iter().map(|(text, path)| {
+        syn::parse_file(&text).map_err(|source| Unbumped::Source { path: path.clone(), source }).map(|file| {
+            let mut found = Found { published: image_index.is_none(), ..Found::default() };
             found.visit_file(&file);
-            Validated::Good((path, text, found))
-        }
-        Err(source) => Validated::Fail(NEVec::new(Unbumped::Source { path, source })),
+            (path, text, found)
+        })
     });
     let parsed = parsed.collect::<Validated<Vec<_>, _>>().ok().map_err(XtaskError::Unbumped)?;
     if let Some(index) = image_index
@@ -265,18 +257,23 @@ pub(crate) fn bumped(root: &Path, image_index: Option<&Reference>) -> Result<(),
             .map(|platform| Unbumped::Platform { reference: locked.whole(), platform, matched: PlatformMatch::Missing });
         NEVec::try_from_vec(absent.collect()).map_or_else(|| Ok(locked.whole()), Err)
     };
-    let edits = parsed.into_iter().map(|(path, text, Found { pins, built })| {
-        let pins = pins.iter().filter(|_| image_index.is_none()).map(|(tagged, at)| published(tagged).map(|written| vec![(at.clone(), written)]));
+    let edits = parsed.into_iter().map(|(path, text, Found { pins, built, .. })| {
+        let pins = pins.into_iter().map(|(tagged, at)| published(&tagged).map(|written| vec![(at, written)]));
         let builds = built.iter().filter(|built| image_index.is_none_or(|index| matches_index(built, index))).map(&read);
         let edits = pins.chain(builds).map(|edits| edits.map_or_else(Validated::Fail, Validated::Good)).collect::<Validated<Vec<_>, _>>();
         edits.map(|edits| (path, text, edits.into_iter().flatten().collect::<Vec<_>>()))
     });
     let edits = edits.collect::<Validated<Vec<_>, _>>().ok().map_err(XtaskError::Unbumped)?;
-    edits.into_iter().filter(|(_, _, edits)| !edits.is_empty()).try_for_each(|(path, mut text, mut edits)| {
-        edits.sort_by_key(|(at, _)| core::cmp::Reverse(at.start));
-        for (at, written) in edits {
-            text.replace_range(at, &Literal::string(&written).to_string());
+    edits.into_iter().try_for_each(|(path, mut text, mut edits)| {
+        edits.retain_mut(|(at, written)| {
+            *written = Literal::string(written).to_string();
+            text.get(at.clone()) != Some(written.as_str())
+        });
+        if edits.is_empty() {
+            return Ok(());
         }
+        edits.sort_by_key(|(at, _)| core::cmp::Reverse(at.start));
+        edits.into_iter().for_each(|(at, replacement)| text.replace_range(at, &replacement));
         fs_err::write(path, text).map_err(XtaskError::from)
     })
 }

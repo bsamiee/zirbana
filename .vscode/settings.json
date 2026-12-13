@@ -41,20 +41,5 @@
         "pnpm-lock.yaml": true,
         "uv.lock": true,
         "zirbana.schema.json": true
-    },
-    "search.followSymlinks": false,
-
-    // --- [EXPLORER] --------------------------------------------------------------------
-
-    "explorer.fileNesting.enabled": true,
-    "explorer.fileNesting.patterns": {
-        ".gitignore": ".gitattributes",
-        "Cargo.toml": "Cargo.lock, clippy.toml, rust-toolchain.toml, rustfmt.toml",
-        "CLAUDE.md": "AGENTS.md",
-        "flake.nix": "flake.lock",
-        "config.toml": "deny.toml",
-        "package.json": "pnpm-lock.yaml, pnpm-workspace.yaml, tsconfig*.json",
-        "pyproject.toml": "uv.lock",
-        "README.md": "LICENSE"
     }
 }

@@ -78,7 +78,7 @@ On a Linux computer with no Docker the engine installs it, as Kamal, Coolify, Do
 - Docker's package repository stays, so a later system upgrade raises Docker, since a hold keeps an old release
 - With no terminal each step runs `sudo -n`, and its refusal names the command to run, since a CI run has no one to answer a prompt
 - Distributions Docker's script does not support are refused with the command to run
-- `plan` reads Docker only where its socket exists and installs nothing, and `apply` installs it where a container is wanted
+- `plan` observes the system socket. `apply` can install Docker when a container needs it
 - Machine's baseline takes the same install, so the machine's user reaches Docker on its open SSH connection
 
 Socket ownership is the one form of access, as the Mac's guest states it and Lima's `docker-rootful` template does:

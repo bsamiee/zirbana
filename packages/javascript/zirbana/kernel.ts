@@ -59,7 +59,7 @@ const identity = (value: unknown, word: string): string | undefined => {
 };
 
 export const executable = (): string =>
-    fileURLToPath(new URL('zirbana', import.meta.resolve(`@zirbana/cli-${process.platform}-${process.arch}/package.json`)));
+    fileURLToPath(import.meta.resolve(`@zirbana/cli-${process.platform}-${process.arch}/zirbana`));
 
 export function written<Value>(value: Value): Value {
     if (!held(value)) return value;

@@ -12,6 +12,16 @@ dynamic = ["version"]
 [dependency-groups]
 dev = ["pyright>=1.1.414", "pytest>=9.2.0", "ruff>=0.17.6", "ty>=0.0.109"]
 
+[tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "../../../Cargo.toml" },
+    { file = "../../../Cargo.lock" },
+    { file = "../../../rust-toolchain.toml" },
+    { file = "../../../.cargo/config.toml" },
+    { file = "../../../crates/**/*" },
+]
+
 [tool.maturin]
 bindings = "bin"
 profile = "dist"

@@ -52,7 +52,7 @@ jobs:
               with:
                   persist-credentials: false
             - name: Setup Nix environment
-              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@0ed288fad2fb540af4264618efa6b9bc9ff51393 # main
+              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@9553a20fbcf0372f278fb9e822cbdc75addc5c64 # main
               timeout-minutes: 15
               with:
                   server-url: ${{ vars.NIKS3_SERVER_URL }}
@@ -170,7 +170,7 @@ jobs:
     # --- [INDEX]
 
     index:
-        name: Stage image index by digest
+        name: Stage image index and prepare pin updates
         needs: [pin, build]
         runs-on: ubuntu-26.04
         timeout-minutes: 30
@@ -182,6 +182,7 @@ jobs:
         outputs:
             digest: ${{ steps.index.outputs.digest }}
             repository: ${{ steps.index.outputs.repository }}
+            changed: ${{ steps.bump.outputs.changed }}
         env:
             NAMES: ${{ needs.pin.outputs.names }}
         steps:
@@ -190,31 +191,30 @@ jobs:
             - *hub
             - &regctl
               name: Setup Nix regctl environment
-              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@0ed288fad2fb540af4264618efa6b9bc9ff51393 # main
+              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@9553a20fbcf0372f278fb9e822cbdc75addc5c64 # main
               timeout-minutes: 15
               with:
                   server-url: ${{ vars.NIKS3_SERVER_URL }}
                   dev-shell: ci-regctl
-            - name: Download platform digests
+            - name: Download build digests and static xtask
               uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
               timeout-minutes: *net
               with:
-                  pattern: digest-*
-                  merge-multiple: true
-                  path: digests
+                  pattern: '{digest-*,xtask-musl}'
+                  path: ${{ runner.temp }}/member-image
             - id: index
               name: Stage the same OCI index in each registry
               run: |
                   IFS=, read -ra names <<< "$NAMES"
-                  amd64="$(<digests/amd64)" arm64="$(<digests/arm64)"
+                  artifacts="$RUNNER_TEMP/member-image"
+                  amd64="$(<"$artifacts/digest-amd64/amd64")" arm64="$(<"$artifacts/digest-arm64/arm64")"
                   [[ "$amd64" =~ ^sha256:[a-f0-9]{64}$ && "$arm64" =~ ^sha256:[a-f0-9]{64}$ && "$amd64" != "$arm64" ]]
                   index="$RUNNER_TEMP/index.json"
                   body="$(docker buildx imagetools create --dry-run --annotation "index:org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "${names[0]}@$amd64" "${names[0]}@$arm64")"
                   printf '%s' "$body" >"$index"
                   media_type="$(jq -er '
-                    . as $index
-                    | select(.mediaType == "application/vnd.oci.image.index.v1+json")
-                    | select([$index.manifests[] | select(.platform.os == "linux") | .platform.architecture] | sort == ["amd64", "arm64"])
+                    select(.mediaType == "application/vnd.oci.image.index.v1+json")
+                    | select([.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64", "arm64"])
                     | .mediaType
                   ' "$index")"
                   expected="sha256:$(sha256sum "$index" | cut -d' ' -f1)"
@@ -223,48 +223,24 @@ jobs:
                   done
                   printf 'repository=%s\ndigest=%s\n' "${names[0]}" "$expected" >>"$GITHUB_OUTPUT"
 
-    # --- [BUMP]
-
-    bump:
-        name: Bump
-        needs: index
-        runs-on: ubuntu-26.04
-        timeout-minutes: 30
-        environment: *registry
-        permissions:
-            contents: read
-            id-token: write # authenticates reads from the Nix cache
-            packages: read # reads the index from GHCR
-        outputs:
-            changed: ${{ steps.bump.outputs.changed }}
-        steps:
-            - *checkout
-            - *ghcr
-            - *hub
-            - name: Download static xtask binary
-              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-              timeout-minutes: *net
-              with:
-                  name: xtask-musl
-                  path: ${{ runner.temp }}/xtask-musl
-            - *regctl
             - id: bump
               name: Bump member image pins from the staged index
               env:
-                  INDEX: ${{ needs.index.outputs.repository }}@${{ needs.index.outputs.digest }}
+                  INDEX: ${{ steps.index.outputs.repository }}@${{ steps.index.outputs.digest }}
               run: |-
-                  xtask="$RUNNER_TEMP/xtask-musl/xtask"
+                  xtask="$RUNNER_TEMP/member-image/xtask-musl/xtask"
                   chmod +x "$xtask"
                   "$xtask" bump --workspace "$GITHUB_WORKSPACE" --image-index "$INDEX"
-                  git diff --binary > pins.patch
-                  printf 'changed=%s\n' "$([[ -s pins.patch ]] && echo true || echo false)" >> "${GITHUB_OUTPUT}"
+                  patch="$RUNNER_TEMP/pins.patch"
+                  git diff --binary > "$patch"
+                  printf 'changed=%s\n' "$([[ -s "$patch" ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
             - name: Upload pin diff patch
               if: ${{ steps.bump.outputs.changed == 'true' }}
               uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
               timeout-minutes: *net
               with:
                   name: pins
-                  path: pins.patch
+                  path: ${{ runner.temp }}/pins.patch
                   if-no-files-found: error
                   overwrite: true
 
@@ -272,7 +248,7 @@ jobs:
 
     verify:
         name: Verify ${{ matrix.arch }}
-        needs: [pin, bump]
+        needs: [pin, index]
         strategy: *native
         runs-on: ${{ matrix.runner }}
         timeout-minutes: 90
@@ -282,17 +258,17 @@ jobs:
             id-token: write # exchanges OIDC token for ECR Public and niks3 credentials
         steps:
             - *checkout
-            - name: Download pin diff patch
-              if: ${{ needs.bump.outputs.changed == 'true' }}
+            - &pins
+              name: Download pin diff patch
+              if: ${{ needs.index.outputs.changed == 'true' }}
               uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
               timeout-minutes: *net
               with:
                   name: pins
+                  path: ${{ runner.temp }}
             - name: Apply pin diff patch
-              if: ${{ needs.bump.outputs.changed == 'true' }}
-              run: |
-                  git apply pins.patch
-                  rm pins.patch
+              if: ${{ needs.index.outputs.changed == 'true' }}
+              run: git apply "$RUNNER_TEMP/pins.patch"
             - name: Enable containerd image store
               run: |- # The containerd image store the engine's own solve builds into, which names an image by its manifest digest
                   config=$(sudo cat /etc/docker/daemon.json 2>/dev/null || printf '{}')
@@ -308,7 +284,7 @@ jobs:
                   BASE: ${{ needs.pin.outputs.base }}
                   TOOLCHAIN: ${{ needs.pin.outputs.toolchain }}
             - name: Setup Nix environment
-              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@0ed288fad2fb540af4264618efa6b9bc9ff51393 # main
+              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@9553a20fbcf0372f278fb9e822cbdc75addc5c64 # main
               timeout-minutes: 15
               with:
                   server-url: ${{ vars.NIKS3_SERVER_URL }}
@@ -368,8 +344,8 @@ jobs:
 
     propose:
         name: Propose
-        needs: [bump, publish]
-        if: ${{ needs.bump.outputs.changed == 'true' }}
+        needs: [index, publish]
+        if: ${{ needs.index.outputs.changed == 'true' }}
         runs-on: ubuntu-slim
         timeout-minutes: 5
         environment:
@@ -380,16 +356,8 @@ jobs:
         env:
             BRANCH: member-image-pins/${{ github.ref_name }}
         steps:
-            - name: Check out repository
-              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-              timeout-minutes: *net
-              with:
-                  persist-credentials: false
-            - name: Download pin diff patch
-              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-              timeout-minutes: *net
-              with:
-                  name: pins
+            - *checkout
+            - *pins
             - id: app-token
               name: Create pins App token
               uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
@@ -406,8 +374,7 @@ jobs:
                   BASE: ${{ github.ref_name }}
               run: |-
                   [[ "$(git ls-remote origin "refs/heads/$BASE" | cut -f1)" == "$GITHUB_SHA" ]]
-                  git apply --index pins.patch
-                  rm pins.patch
+                  git apply --index "$RUNNER_TEMP/pins.patch"
                   bot_id="$(gh api "users/$BOT" --jq .id)"
                   git -c user.name="$BOT" -c user.email="$bot_id+$BOT@users.noreply.github.com" commit --message 'chore: pin the member image to the digests both registries answer'
                   gh auth setup-git

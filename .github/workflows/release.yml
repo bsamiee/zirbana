@@ -101,7 +101,7 @@ jobs:
               with:
                   persist-credentials: false
             - name: Setup Nix environment
-              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@0ed288fad2fb540af4264618efa6b9bc9ff51393 # main
+              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@9553a20fbcf0372f278fb9e822cbdc75addc5c64 # main
               timeout-minutes: 15
               with:
                   server-url: ${{ vars.NIKS3_SERVER_URL }}
@@ -133,10 +133,10 @@ jobs:
                   retention-days: 30
                   overwrite: true
 
-    # --- [PACK_NPM]
+    # --- [PACK]
 
-    pack-npm:
-        name: Pack npm tarballs
+    pack:
+        name: Package the release
         needs: [version, engine]
         runs-on: ubuntu-26.04
         timeout-minutes: 30
@@ -147,26 +147,44 @@ jobs:
             VERSION: ${{ needs.version.outputs.version }}
         steps:
             - *checkout
-            - &npm-env
-              name: Setup Nix environment
-              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@0ed288fad2fb540af4264618efa6b9bc9ff51393 # main
-              timeout-minutes: 15
-              with:
-                  server-url: ${{ vars.NIKS3_SERVER_URL }}
-                  dev-shell: ci-npm
-            - &platforms
-              name: Download platform artifacts
-              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-              timeout-minutes: *net
-              with:
-                  pattern: platform-*
-                  path: platform
+            - parallel:
+                  - name: Setup Nix environment
+                    uses: bsamiee/Parametric_Forge/.github/actions/nix-env@9553a20fbcf0372f278fb9e822cbdc75addc5c64 # main
+                    timeout-minutes: 15
+                    with:
+                        server-url: ${{ vars.NIKS3_SERVER_URL }}
+                        dev-shell: ci-pack
+                  - name: Download platform artifacts
+                    uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+                    timeout-minutes: *net
+                    with:
+                        pattern: platform-*
+                        path: platform
+            - name: Stage engines and record checksums
+              env:
+                  ENGINE_MATRIX: ${{ needs.version.outputs.engine-matrix }}
+              run: |-
+                  shopt -s nullglob
+                  rows=$(jq -er '.include[] | [.rid, "zirbana-\(.os)-\(.cpu)"] | @tsv' <<<"$ENGINE_MATRIX")
+                  platforms=(platform/platform-*)
+                  subjects=()
+                  mkdir engines
+                  while IFS=$'\t' read -r rid subject; do
+                    package="platform/platform-$rid"
+                    wheels=("$package/"*.whl)
+                    [[ "${#wheels[@]}" -eq 1 ]]
+                    unzip -p "${wheels[0]}" '*.data/scripts/zirbana' >"$package/zirbana"
+                    chmod +x "$package/zirbana"
+                    ln "$package/zirbana" "engines/$subject"
+                    subjects+=("$subject")
+                  done <<<"$rows"
+                  [[ "${#subjects[@]}" -eq "${#platforms[@]}" ]]
+                  (cd engines && sha256sum "${subjects[@]}" >SHA256SUMS)
             - name: Build TypeScript package and pack npm tarballs
+              background: true
               run: |-
                   mkdir -p npm-tarballs/platforms npm-tarballs/main
                   for package in platform/platform-*/; do
-                    unzip -p "${package}"*.whl '*.data/scripts/zirbana' >"${package}zirbana"
-                    chmod +x "${package}zirbana"
                     npm pack "./$package" --pack-destination npm-tarballs/platforms
                   done
                   pnpm install --frozen-lockfile
@@ -177,6 +195,35 @@ jobs:
                       "$manifest" platform/platform-*/package.json >"$RUNNER_TEMP/package.json"
                   mv "$RUNNER_TEMP/package.json" "$manifest"
                   npm pack ./packages/javascript/zirbana --pack-destination npm-tarballs/main
+            - name: Pack NuGet package
+              background: true
+              env:
+                  SOURCE_DATE_EPOCH: ${{ needs.version.outputs.source-date }}
+              run: |-
+                  shopt -s nullglob
+                  project=packages/dotnet/Zirbana
+                  for package in platform/platform-*; do
+                    native="$project/runtimes/${package#platform/platform-}/native"
+                    mkdir -p "$native"
+                    cp "$package/zirbana" "$native/zirbana"
+                  done
+                  dotnet pack "$project" --configuration Release "-p:Version=$VERSION" --output feed
+                  packages=(feed/*.nupkg)
+                  [[ "${#packages[@]}" -eq 1 ]]
+                  for engine in "$project"/runtimes/*/native/zirbana; do
+                    unzip -p "${packages[0]}" "${engine#"$project/"}" | cmp "$engine" -
+                  done
+            - name: Upload engine release assets
+              uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+              timeout-minutes: *net
+              with:
+                  name: engine-release
+                  path: engines
+                  if-no-files-found: error
+                  retention-days: 30
+                  overwrite: true
+            - name: Wait for npm and NuGet packaging
+              wait-all:
             - name: Upload npm tarballs
               uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
               timeout-minutes: *net
@@ -187,13 +234,30 @@ jobs:
                   if-no-files-found: error
                   retention-days: 30
                   overwrite: true
+            - name: Upload NuGet packages
+              uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+              timeout-minutes: *net
+              with:
+                  name: nuget-packages
+                  path: feed/*.nupkg
+                  compression-level: 0
+                  if-no-files-found: error
+                  retention-days: 30
+                  overwrite: true
 
-    # --- [PUBLISH_NPM]
+    # --- [PUBLISH]
 
-    publish-npm:
-        name: Publish npm
+    publish:
+        name: Publish ${{ matrix.registry }}
         needs: [version, attest]
         if: ${{ needs.version.outputs.publish == 'true' }}
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                    - { registry: npm, shell: ci-npm, pattern: npm-tarballs, path: npm-tarballs }
+                    - { registry: NuGet, shell: ci-nuget, pattern: nuget-packages, path: feed }
+                    - { registry: PyPI, shell: ci-pypi, pattern: 'platform-*', path: platform }
         runs-on: ubuntu-26.04
         timeout-minutes: 25
         environment: &release
@@ -207,91 +271,25 @@ jobs:
             VERSION: ${{ needs.version.outputs.version }}
         steps:
             - *checkout
-            - *npm-env
-            - name: Download npm tarballs
-              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-              timeout-minutes: *net
-              with:
-                  name: npm-tarballs
-                  path: npm-tarballs
+            - parallel:
+                  - name: Setup Nix environment
+                    uses: bsamiee/Parametric_Forge/.github/actions/nix-env@9553a20fbcf0372f278fb9e822cbdc75addc5c64 # main
+                    timeout-minutes: 15
+                    with:
+                        server-url: ${{ vars.NIKS3_SERVER_URL }}
+                        dev-shell: ${{ matrix.shell }}
+                  - name: Download packages for ${{ matrix.registry }}
+                    uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+                    timeout-minutes: *net
+                    with:
+                        pattern: ${{ matrix.pattern }}
+                        path: ${{ matrix.path }}
             - name: Publish npm packages with provenance
+              if: ${{ matrix.registry == 'npm' }}
               run: python3 .github/publish.py npm "$VERSION" "$TAG" npm-tarballs/platforms/*.tgz npm-tarballs/main/*.tgz
-
-    # --- [PACK_NUGET]
-
-    pack-nuget:
-        name: Pack NuGet packages
-        needs: [version, engine]
-        runs-on: ubuntu-26.04
-        timeout-minutes: 30
-        permissions:
-            contents: read
-            id-token: write # exchanges for the niks3 OIDC token
-        env:
-            VERSION: ${{ needs.version.outputs.version }}
-            SOURCE_DATE_EPOCH: ${{ needs.version.outputs.source-date }}
-        steps:
-            - *checkout
-            - &nuget-env
-              name: Setup Nix environment
-              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@0ed288fad2fb540af4264618efa6b9bc9ff51393 # main
-              timeout-minutes: 15
-              with:
-                  server-url: ${{ vars.NIKS3_SERVER_URL }}
-                  dev-shell: ci-nuget
-            - *platforms
-            - name: Pack NuGet package
-              run: |-
-                  shopt -s nullglob
-                  project=packages/dotnet/Zirbana
-                  for package in platform/platform-*; do
-                    native="$project/runtimes/${package#platform/platform-}/native"
-                    mkdir -p "$native"
-                    unzip -p "$package"/*.whl '*.data/scripts/zirbana' >"$native/zirbana"
-                    chmod +x "$native/zirbana"
-                  done
-                  dotnet pack "$project" --configuration Release "-p:Version=$VERSION" --output feed
-                  packages=(feed/*.nupkg)
-                  [[ "${#packages[@]}" -eq 1 ]]
-                  for engine in "$project"/runtimes/*/native/zirbana; do
-                    unzip -p "${packages[0]}" "${engine#"$project/"}" | cmp "$engine" -
-                  done
-            - name: Upload NuGet packages
-              uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-              timeout-minutes: *net
-              with:
-                  name: nuget-packages
-                  path: feed/*.nupkg
-                  compression-level: 0
-                  if-no-files-found: error
-                  retention-days: 30
-                  overwrite: true
-
-    # --- [PUBLISH_NUGET]
-
-    publish-nuget:
-        name: Publish NuGet
-        needs: [version, attest]
-        if: ${{ needs.version.outputs.publish == 'true' }}
-        runs-on: ubuntu-26.04
-        timeout-minutes: 25
-        environment: *release
-        permissions:
-            contents: read
-            id-token: write # trusted publishing
-        env:
-            VERSION: ${{ needs.version.outputs.version }}
-        steps:
-            - *checkout
-            - *nuget-env
-            - name: Download NuGet packages
-              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-              timeout-minutes: *net
-              with:
-                  name: nuget-packages
-                  path: feed
             - id: nuget
               name: Determine whether NuGet already has this exact package
+              if: ${{ matrix.registry == 'NuGet' }}
               run: python3 .github/publish.py nuget "$VERSION" feed/*.nupkg >>"$GITHUB_OUTPUT"
             - id: login
               name: Exchange OIDC token for NuGet API key
@@ -306,73 +304,15 @@ jobs:
               env:
                   NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
 
-    # --- [PUBLISH_PYPI]
-
-    publish-pypi:
-        name: Publish PyPI
-        needs: [version, attest]
-        if: ${{ needs.version.outputs.publish == 'true' }}
-        runs-on: ubuntu-26.04
-        timeout-minutes: 25
-        environment: *release
-        permissions:
-            contents: read
-            id-token: write # trusted publishing
-        steps:
-            - *checkout
-            - name: Setup Nix environment
-              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@0ed288fad2fb540af4264618efa6b9bc9ff51393 # main
-              timeout-minutes: 15
-              with:
-                  server-url: ${{ vars.NIKS3_SERVER_URL }}
-                  dev-shell: ci-pypi
-            - *platforms
             - name: Publish missing wheels with PyPI attestations
+              if: ${{ matrix.registry == 'PyPI' }}
               run: uv --preview-features pypi-attestations publish --trusted-publishing always --check-url https://pypi.org/simple 'platform/platform-*/*.whl'
-
-    # --- [ASSEMBLE]
-
-    assemble:
-        name: Assemble engine release
-        needs: [version, engine]
-        runs-on: ubuntu-slim
-        timeout-minutes: 10
-        permissions:
-            contents: read
-        steps:
-            - *platforms
-            - name: Record engine checksums
-              env:
-                  ENGINE_MATRIX: ${{ needs.version.outputs.engine-matrix }}
-              run: |-
-                  shopt -s nullglob
-                  rows=$(jq -er '.include[] | [.rid, "zirbana-\(.os)-\(.cpu)"] | @tsv' <<<"$ENGINE_MATRIX")
-                  platforms=(platform/platform-*)
-                  subjects=()
-                  mkdir engines
-                  while IFS=$'\t' read -r rid subject; do
-                    wheels=("platform/platform-$rid/"*.whl)
-                    [[ "${#wheels[@]}" -eq 1 ]]
-                    unzip -p "${wheels[0]}" '*.data/scripts/zirbana' >"engines/$subject"
-                    subjects+=("$subject")
-                  done <<<"$rows"
-                  [[ "${#subjects[@]}" -eq "${#platforms[@]}" ]]
-                  (cd engines && sha256sum "${subjects[@]}" >SHA256SUMS)
-            - name: Upload engine release assets
-              uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-              timeout-minutes: *net
-              with:
-                  name: engine-release
-                  path: engines
-                  if-no-files-found: error
-                  retention-days: 30
-                  overwrite: true
 
     # --- [VERIFY]
 
     verify:
         name: Install release packages on ${{ matrix.name }}
-        needs: [version, pack-npm, pack-nuget]
+        needs: [version, pack]
         strategy: *native
         runs-on: ${{ matrix.runner }}
         timeout-minutes: 30
@@ -381,30 +321,19 @@ jobs:
             id-token: write # exchanges for the niks3 OIDC token
         steps:
             - *checkout
-            - name: Setup Nix environment
-              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@0ed288fad2fb540af4264618efa6b9bc9ff51393 # main
-              timeout-minutes: 15
-              with:
-                  server-url: ${{ vars.NIKS3_SERVER_URL }}
-                  dev-shell: ci-release-test
-            - name: Download the native wheel
-              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-              timeout-minutes: *net
-              with:
-                  name: platform-${{ matrix.rid }}
-                  path: ${{ runner.temp }}/release/platform-${{ matrix.rid }}
-            - name: Download npm tarballs
-              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-              timeout-minutes: *net
-              with:
-                  name: npm-tarballs
-                  path: ${{ runner.temp }}/release/npm-tarballs
-            - name: Download the NuGet package
-              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-              timeout-minutes: *net
-              with:
-                  name: nuget-packages
-                  path: ${{ runner.temp }}/release/nuget-packages
+            - parallel:
+                  - name: Setup Nix environment
+                    uses: bsamiee/Parametric_Forge/.github/actions/nix-env@9553a20fbcf0372f278fb9e822cbdc75addc5c64 # main
+                    timeout-minutes: 15
+                    with:
+                        server-url: ${{ vars.NIKS3_SERVER_URL }}
+                        dev-shell: ci-release-test
+                  - name: Download packages for this platform
+                    uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+                    timeout-minutes: *net
+                    with:
+                        pattern: '{platform-${{ matrix.rid }},npm-tarballs,nuget-packages}'
+                        path: ${{ runner.temp }}/release
             - name: Install and run the packaged engine
               env:
                   RID: ${{ matrix.rid }}
@@ -415,7 +344,7 @@ jobs:
 
     attest:
         name: Attest release checksums
-        needs: [version, assemble, verify]
+        needs: [version, verify]
         if: ${{ needs.version.outputs.publish == 'true' }}
         runs-on: ubuntu-slim
         timeout-minutes: 5
@@ -444,7 +373,7 @@ jobs:
 
     finalize:
         name: Publish GitHub release
-        needs: [version, publish-npm, publish-nuget, publish-pypi]
+        needs: [version, publish]
         if: ${{ needs.version.outputs.publish == 'true' }}
         runs-on: ubuntu-slim
         timeout-minutes: 5

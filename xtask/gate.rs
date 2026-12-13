@@ -1,7 +1,6 @@
 use core::iter;
-use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
+use std::ffi::OsStr;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output};
@@ -29,22 +28,16 @@ enum EnvMode {
 }
 
 impl EnvMode {
-    fn environment(self, id: &'static str, tools: &Tools) -> Result<Vec<(&'static str, OsString)>, Failure> {
-        let require = |path: Option<&Path>, variable| path.filter(|path| !path.is_empty()).map(|path| path.as_os_str().to_owned()).ok_or(Failure::MissingTool { id, variable });
-        let package = || ("CARGO_RESOLVER_FEATURE_UNIFICATION", OsString::from("package"));
-        let stable = || {
-            Ok::<_, Failure>([
-                ("RUSTC", require(tools.rustc.as_deref(), "RUSTC_STABLE")?),
-                ("CARGO_ENCODED_RUSTFLAGS", OsString::new()),
-                ("CARGO_BUILD_FINGERPRINT", OsString::from("mtime")),
-                package(),
-            ])
-        };
+    fn environment<'a>(self, id: &'static str, tools: &'a Tools) -> Result<Vec<(&'static str, &'a OsStr)>, Failure> {
+        let require = |path: Option<&'a Path>, variable| path.filter(|path| !path.is_empty()).map(Path::as_os_str).ok_or(Failure::MissingTool { id, variable });
+        let package = ("CARGO_RESOLVER_FEATURE_UNIFICATION", OsStr::new("package"));
+        let stable =
+            || Ok::<_, Failure>([("RUSTC", require(tools.rustc.as_deref(), "RUSTC_STABLE")?), ("CARGO_ENCODED_RUSTFLAGS", OsStr::new("")), ("CARGO_BUILD_FINGERPRINT", OsStr::new("mtime")), package]);
         match self {
             Self::Default => Ok(Vec::new()),
-            Self::PackageUnification => Ok(vec![package()]),
-            Self::SyncedPython => Ok(vec![("UV_NO_SYNC", OsString::from("1"))]),
-            Self::StableCheck => Ok(iter::chain(stable()?, [("INSTA_UPDATE", OsString::from("no"))]).collect()),
+            Self::PackageUnification => Ok(vec![package]),
+            Self::SyncedPython => Ok(vec![("UV_NO_SYNC", OsStr::new("1"))]),
+            Self::StableCheck => Ok(iter::chain(stable()?, [("INSTA_UPDATE", OsStr::new("no"))]).collect()),
             Self::StableClippy => {
                 let driver = require(tools.clippy_driver.as_deref(), "CLIPPY_DRIVER_STABLE")?;
                 Ok(iter::chain(stable()?, [("RUSTC_WORKSPACE_WRAPPER", driver)]).collect())
@@ -69,16 +62,14 @@ struct Step {
 }
 
 impl Step {
-    fn run(&self, id: &'static str, root: &Path, env: &[(&'static str, OsString)]) -> Result<(), Failure> {
+    fn run(&self, id: &'static str, root: &Path, env: &[(&str, &OsStr)]) -> Result<(), Failure> {
         let Self { program, args } = *self;
-        let Output { status, stdout, stderr } = Command::new(program)
-            .args(args)
-            .current_dir(root)
-            .env_remove("UV_PROJECT_ENVIRONMENT")
-            .env_remove("UV_PROJECT")
-            .envs(env.iter().map(|(key, value)| (*key, value)))
-            .output()
-            .map_err(|source| Failure::Started { id, program, source })?;
+        let Output { status, stdout, stderr } =
+            Command::new(program).args(args).current_dir(root).env_remove("UV_PROJECT_ENVIRONMENT").env_remove("UV_PROJECT").envs(env.iter().copied()).output().map_err(|source| Failure::Started {
+                id,
+                program,
+                source,
+            })?;
         status.success().then_some(()).ok_or_else(|| {
             let streams = [stdout, stderr].map(String::from_utf8_lossy_owned);
             let detail = streams.iter().map(|text| text.trim_end()).filter(|text| !text.is_empty()).collect::<Vec<_>>().join("\n");
@@ -156,17 +147,22 @@ impl DagState {
 
     fn record_outcome(&mut self, id: &'static str, outcome: TaskOutcome, stdout: &mut dyn Write, stderr: &mut dyn Write) {
         let TaskOutcome { duration_ms, result } = outcome;
-        let Err(failures) = result else { return self.record(TaskReport { id, status: Status::Passed, duration_ms, diagnostics: Vec::new() }, stdout) };
-        let diagnostics = failures
-            .iter()
-            .map(|failure| {
-                let cause = std::error::Report::new(failure);
-                let Failure::Exited { id: _, program: _, arguments: _, status: _, detail } = failure else { return cause.to_string() };
-                format!("{cause}\n{detail}")
-            })
-            .collect();
-        self.failures.extend(failures);
-        self.record(TaskReport { id, status: Status::Failed, duration_ms, diagnostics }, stderr);
+        let (status, diagnostics, stream) = match result {
+            Ok(()) => (Status::Passed, Vec::new(), stdout),
+            Err(failures) => {
+                let diagnostics = failures
+                    .iter()
+                    .map(|failure| {
+                        let cause = std::error::Report::new(failure);
+                        let Failure::Exited { id: _, program: _, arguments: _, status: _, detail } = failure else { return cause.to_string() };
+                        format!("{cause}\n{detail}")
+                    })
+                    .collect();
+                self.failures.extend(failures);
+                (Status::Failed, diagnostics, stderr)
+            }
+        };
+        self.record(TaskReport { id, status, duration_ms, diagnostics }, stream);
     }
 }
 
@@ -322,7 +318,7 @@ pub(crate) fn run_gate(only: &[String], json_report: Option<&Path>, tools: &Tool
         }
     }
     let mut state = DagState { pending: TASKS.iter().filter(|spec| only.is_empty() || selected.contains(spec.id)).collect(), ..DagState::default() };
-    let max_workers = thread::available_parallelism().map(NonZero::get)?;
+    let max_workers = thread::available_parallelism()?.get();
 
     Builder::new_current_thread().build()?.block_on(async {
         // Cargo locks the same target directory for these builds. Dylint uses its own.

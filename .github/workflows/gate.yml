@@ -69,7 +69,7 @@ jobs:
             id-token: write # exchanges for the niks3 OIDC token
         env:
             NEXTEST_PROFILE: ${{ case(matrix.runner == 'xcode-27', 'hosted-mac', 'default') }}
-            R2_CACHE: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && secrets.AWS_ACCESS_KEY_ID != '' && secrets.AWS_SECRET_ACCESS_KEY != '' }}
+            DEFAULT_BRANCH_PUSH: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
         steps:
             - name: Check out repository
               uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -84,11 +84,16 @@ jobs:
                     printf '%s\n' /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL \
                       | sudo xargs -n 1 -P 0 rm -rf
                   fi
-            - name: Set Cargo cache location
-              run: printf 'CARGO_HOME=%s/cargo\n' "$RUNNER_TEMP" >>"$GITHUB_ENV"
+            - id: cache-config
+              name: Set Cargo cache location and resolve R2 availability
+              env:
+                  R2_CACHE: ${{ env.DEFAULT_BRANCH_PUSH == 'true' && secrets.AWS_ACCESS_KEY_ID != '' && secrets.AWS_SECRET_ACCESS_KEY != '' }}
+              run: |
+                  printf 'CARGO_HOME=%s/cargo\n' "$RUNNER_TEMP" >>"$GITHUB_ENV"
+                  printf 'r2=%s\n' "$R2_CACHE" >>"$GITHUB_OUTPUT"
             - id: cargo-cache
               name: Restore Cargo target and registry cache from S3
-              if: ${{ env.R2_CACHE == 'true' }}
+              if: ${{ steps.cache-config.outputs.r2 == 'true' }}
               background: true
               continue-on-error: true
               uses: runs-on/cache/restore@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
@@ -102,13 +107,13 @@ jobs:
               with:
                   path: &cargo |-
                       target
-                      ${{ runner.temp }}/cargo/registry/cache
-                      ${{ runner.temp }}/cargo/git/db
+                      ${{ env.CARGO_HOME }}/registry/cache
+                      ${{ env.CARGO_HOME }}/git/db
                   key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml', 'flake.lock') }}-${{ hashFiles('Cargo.lock') }}
                   restore-keys: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml', 'flake.lock') }}-
             - id: packages
               name: Restore pnpm and uv caches from S3
-              if: ${{ env.R2_CACHE == 'true' }}
+              if: ${{ steps.cache-config.outputs.r2 == 'true' }}
               background: true
               continue-on-error: true
               uses: runs-on/cache/restore@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
@@ -121,13 +126,13 @@ jobs:
                   key: packages-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'uv.lock', 'flake.lock') }}
                   restore-keys: packages-${{ runner.os }}-${{ runner.arch }}-
             - name: Setup Nix environment
-              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@0ed288fad2fb540af4264618efa6b9bc9ff51393 # main
+              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@9553a20fbcf0372f278fb9e822cbdc75addc5c64 # main
               timeout-minutes: 15
               with:
                   server-url: ${{ vars.NIKS3_SERVER_URL }}
                   dev-shell: ci-gate
-                  upload: ${{ vars.NIKS3_SERVER_URL != '' && github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
-                  pin-name: ${{ case(github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch), format('{0}-gate-{1}-{2}', github.event.repository.name, runner.os, runner.arch), '') }}
+                  upload: ${{ vars.NIKS3_SERVER_URL != '' && env.DEFAULT_BRANCH_PUSH == 'true' }}
+                  pin-name: ${{ format('{0}-gate-{1}-{2}', github.event.repository.name, runner.os, runner.arch) }}
             - name: Wait for package cache restores
               wait:
                   - cargo-cache
@@ -139,29 +144,25 @@ jobs:
               if: ${{ !cancelled() && (steps.gate.outcome == 'success' || steps.gate.outcome == 'failure') }}
               run: |
                   [[ -f "$RUNNER_TEMP/gate.json" ]] || exit 0
-                  jq -L .github -r 'include "gate"; gate_summary' "$RUNNER_TEMP/gate.json" \
+                  jq -L .github -r 'include "gate"; gate_report' "$RUNNER_TEMP/gate.json" \
                     | tee -a "$GITHUB_STEP_SUMMARY"
-                  jq -L .github -r 'include "gate"; gate_errors' "$RUNNER_TEMP/gate.json"
-            - name: Save Cargo target and registry cache to S3
-              if: ${{ success() && env.R2_CACHE == 'true' && steps.gate.outcome == 'success' && steps.cargo-cache.outputs.cache-primary-key != '' && steps.cargo-cache.outputs.cache-hit != 'true' }}
-              background: true
-              continue-on-error: true
-              uses: runs-on/cache/save@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
-              env: *bucket
-              with:
-                  path: *cargo
-                  key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
-            - name: Save pnpm and uv caches to S3
-              if: ${{ success() && env.R2_CACHE == 'true' && steps.gate.outcome == 'success' && steps.packages.outputs.cache-primary-key != '' && steps.packages.outputs.cache-hit != 'true' }}
-              background: true
-              continue-on-error: true
-              uses: runs-on/cache/save@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
-              env: *bucket
-              with:
-                  path: *packages
-                  key: ${{ steps.packages.outputs.cache-primary-key }}
-            - name: Wait for background cache saves
-              wait-all:
+            - parallel:
+                  - name: Save Cargo target and registry cache to S3
+                    if: ${{ steps.cargo-cache.outputs.cache-primary-key != '' && steps.cargo-cache.outputs.cache-hit != 'true' }}
+                    continue-on-error: true
+                    uses: runs-on/cache/save@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
+                    env: *bucket
+                    with:
+                        path: *cargo
+                        key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+                  - name: Save pnpm and uv caches to S3
+                    if: ${{ steps.packages.outputs.cache-primary-key != '' && steps.packages.outputs.cache-hit != 'true' }}
+                    continue-on-error: true
+                    uses: runs-on/cache/save@88d90644011a3a9957fd141a106f5a94f9794203 # v5.0.7
+                    env: *bucket
+                    with:
+                        path: *packages
+                        key: ${{ steps.packages.outputs.cache-primary-key }}
 
     # --- [GATE]
 

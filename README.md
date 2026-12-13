@@ -1,28 +1,28 @@
 # [ZIRBANA]
 
-Zirbana is a software development kit for a whole backend: a project imports it in its own language and declares machines, containers, backend parts (a database, object storage, a cache, a reverse proxy), apps, background processes, and background work as short values in code. An engine this product includes makes real systems match those declarations and keeps them matched.
+Zirbana is a software development kit for declaring a backend in code. Its engine reconciles machines, containers, services, apps, daemons, and background work with the project's definition.
 
 Use `docs/BRIEF.md` for product scope, `docs/STANDARD.md` for checks, and `docs/ARCHITECTURE.md` for workspace layout.
 
-With Nix installed, run the workspace gate from the repository root.
+## [01]-[DEVELOPMENT]
+
+Run the workspace gate from the repository root. The gate installs locked JavaScript and Python dependencies before their checks.
 
 ```sh
 nix develop -c cargo xtask gate
 ```
 
-Use `nix develop` to enter the same development environment for individual commands.
-Run `nix run .#setup` once per clone to install Git hooks and prepare the Python workspace. Inside the shell, `dev-setup uv` updates the locked editor environment and keeps its interpreter available across Nix cleanups.
+Run `nix run .#setup` once per clone to install Git hooks and prepare the Python environment for editors. Run `dev-setup uv` from the development shell after `uv.lock` changes.
 
-```sh
-pnpm install --frozen-lockfile
-cargo xtask check
-```
+Use `nix develop` for individual commands. Run `cargo xtask check` to check generated files. Use `pnpm install --frozen-lockfile` for standalone JavaScript work, `uv lock` to refresh the Python lockfile, or `uv build --wheel --package zirbana` to build the wheel.
 
-Run `uv lock` to refresh the Python lockfile or `uv build --wheel --package zirbana` to build the wheel.
+## [02]-[INTEGRATION]
 
-Linux integration cases use the system Docker daemon at `/var/run/docker.sock`. On macOS they use the product’s own Lima guest. Hosted macOS CI selects `NEXTEST_PROFILE=hosted-mac`.
+Nix supplies workspace tools. Docker cases on Linux need access to the rootful daemon at `/var/run/docker.sock`. On macOS, they use Zirbana's Lima guest. Hosted macOS CI selects the nextest `hosted-mac` profile, which excludes Docker and Lima cases.
 
-The Release workflow installs its npm, PyPI, and NuGet packages on each native runner before publishing. To repeat the trial locally, set `RUN_ID` to the Release workflow run, `VERSION` to its workspace version, and `RID` to this host's release platform (`osx-arm64`, `linux-arm64`, or `linux-x64`).
+## [03]-[RELEASE_TRIAL]
+
+To install and run packaged releases locally as CI does, set `RUN_ID` to the Release workflow run, `VERSION` to its workspace version, and `RID` to your host's release platform (`osx-arm64`, `linux-arm64`, or `linux-x64`).
 
 ```sh
 ARTIFACTS="$(mktemp -d)"
