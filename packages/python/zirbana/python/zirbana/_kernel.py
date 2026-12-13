@@ -1,17 +1,17 @@
-import copy
-import os
-import traceback
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
+import copy
 from dataclasses import dataclass
 from functools import reduce
 from itertools import chain
-from pathlib import PurePath
-from typing import Any, Protocol, cast
+import os
+from pathlib import Path, PurePath
+import traceback
+from typing import Any, cast, Protocol
 
 # --- [TYPES] ----------------------------------------------------------------------------
 
-type _Site = tuple[tuple[str | int, ...], str, int]
+type _Site = tuple[tuple[object, ...], str, int]
 
 
 class _Builder(Protocol):
@@ -31,10 +31,10 @@ class _Written(dict[str, object]):
     __slots__ = ("site",)
     site: tuple[str, int] | None
 
-    def __init__(self, record: Mapping[str, object], /) -> None:
+    def __init__(self, record: Mapping[Any, object], /) -> None:
         super().__init__(record)
         frames = ((frame.f_code.co_filename, line) for frame, line in traceback.walk_stack(None))
-        self.site = next(((file, line) for file, line in frames if os.path.isabs(file) and not PurePath(file).is_relative_to(_OWN)), None)
+        self.site = next(((file, line) for file, line in frames if Path(file).is_absolute() and not PurePath(file).is_relative_to(_OWN)), None)
 
 
 class Declared(_Written):
@@ -50,7 +50,7 @@ class _Row[R](_Written):
         self.reference = reference
 
     @staticmethod
-    def of[S](row: object, reference: S, builder: str, field: str, /) -> _Row[S]:
+    def of[S](row: Mapping[str, object], reference: S, builder: str, field: str, /) -> _Row[S]:
         match row:
             case Mapping():
                 return _Row(row, reference)
@@ -73,16 +73,14 @@ class Accepted:
 
     @property
     def wanted(self) -> str:
-        return _listed(
-            (
-                *((f"{_listed(self.kinds)} as a builder returned it",) if self.kinds else ()),
-                *(("a row as a builder returned it",) if self.rows else ()),
-                *((f"{_listed(tuple(taken.__name__ for taken, _ in self.builders))} uncalled",) if self.builders else ()),
-                *(f"`{word}`" for word in self.words),
-                *(f"a record under `{tag}` as a builder returned it" for tag in self.tags),
-                *((f"a list, each {self.each.wanted}",) if self.each is not None else ()),
-            )
-        )
+        return _listed((
+            *((f"{_listed(self.kinds)} as a builder returned it",) if self.kinds else ()),
+            *(("a row as a builder returned it",) if self.rows else ()),
+            *((f"{_listed(tuple(taken.__name__ for taken, _ in self.builders))} uncalled",) if self.builders else ()),
+            *(f"`{word}`" for word in self.words),
+            *(f"a record under `{tag}` as a builder returned it" for tag in self.tags),
+            *((f"a list, each {self.each.wanted}",) if self.each is not None else ()),
+        ))
 
 
 # --- [OPERATIONS] -----------------------------------------------------------------------
@@ -103,9 +101,9 @@ def _listed(items: Sequence[str], /) -> str:
 def written[V](value: V, kind: type[_Written] = _Written, /) -> V:
     match value:
         case dict():
-            return cast(V, kind(value))
+            return cast("V", kind(value))
         case str():
-            return cast(V, _Word(value))
+            return cast("V", _Word(value))
         case _:
             return value
 
@@ -116,7 +114,7 @@ def named(word: str, name: object, builder: str, part: str, /) -> str:
     return f"{word}:{name}"
 
 
-def attach[R](rows: object, of: Callable[[str], R], builder: str, field: str, /) -> frozendict[str, _Row[R]]:
+def attach[R](rows: Mapping[str, Mapping[str, object]], of: Callable[[str], R], builder: str, field: str, /) -> frozendict[str, _Row[R]]:
     match rows:
         case Mapping():
             return frozendict((key, _Row.of(row, of(key), builder, f"{field}.{key}")) for key, row in rows.items())
@@ -155,17 +153,17 @@ def keyed[V](value: V, keys: Mapping[str, object] | None, paths: Sequence[Sequen
                 return held
             case [None, *rest]:
                 return {key: at(item, rest) for key, item in held.items()}
-            case [step, *rest] if step in held:
-                copied = copy.copy(held) if isinstance(held, dict) else dict(held)
-                copied[step] = at(held[step], rest)
+            case [str(step), *rest] if step in held:
+                copied = copy.copy(held) if isinstance(held, _Written) else dict(held.items())
+                copied[step] = at(copied[step], rest)
                 return copied
             case _:
                 return held
 
-    return cast(V, reduce(at, paths, value))
+    return cast("V", reduce(at, paths, value))
 
 
-def stated(value: object, path: tuple[str | int, ...] = (), above: frozenset[int] = frozenset(), /) -> tuple[object, tuple[_Site, ...]]:
+def stated(value: object, path: tuple[object, ...] = (), above: frozenset[int] = frozenset(), /) -> tuple[object, tuple[_Site, ...]]:
     own = ((path, os.path.relpath(value.site[0]), value.site[1]),) if isinstance(value, _Written) and value.site is not None else ()
     match value:
         case Mapping() | [*_] if id(value) in above:

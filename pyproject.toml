@@ -1,6 +1,11 @@
 [tool.uv.workspace]
 members = ["packages/python/zirbana"]
 
+[tool.ty]
+analysis    = { return-type-inference = "always", strict-equality-semantics = true, strict-generic-narrowing = true } # ty reads no shared baseline, so each ty project states it
+environment = { python-platform = "all", python-version = "3.15" } # The lowest release `requires-python` accepts, where the shell's newest interpreter is one ty cannot read
+rules       = { all = "error" }
+
 [tool.ty.src]
 include = ["packages/python/zirbana", "tests/fixtures/definitions"]
 

@@ -1,7 +1,9 @@
+"""Runner the engine starts to execute a Python definition and write the document it declares."""
+
 import os
+from pathlib import Path
 import sys
 import types
-from pathlib import Path
 lazy import json
 from zirbana import _kernel
 
@@ -40,5 +42,5 @@ if __name__ == "__main__":
     except (TypeError, ValueError) as error:
         sys.exit(f"`{definition}` declares a backend JSON cannot hold: {error}")
     for name, text in texts.items():
-        with Path(folder, name).open("x") as file:
+        with Path(folder, name).open("x", encoding="utf-8") as file:
             file.write(text)

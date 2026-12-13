@@ -1,9 +1,11 @@
+"""Runs of the definition runner over definitions written into a temporary folder."""
+
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 import tomllib
-from pathlib import Path
 import pytest
 
 # --- [CONSTANTS] ------------------------------------------------------------------------
@@ -15,6 +17,7 @@ RELEASE = tomllib.loads((Path(__file__).resolve().parents[4] / "Cargo.toml").rea
 
 @pytest.fixture
 def folder(request: pytest.FixtureRequest, tmp_path: Path) -> Path:
+    """Writes each file of the case into a temporary folder."""
     for name, text in request.param.items():
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / name).write_text(text)
@@ -33,7 +36,7 @@ def folder(request: pytest.FixtureRequest, tmp_path: Path) -> Path:
                     'build = node("./apps/web")\n'
                     'web = app("web", files("dist", build))\n'
                     'tools = backend("tools", apps=[web], local={"containers": [cache], "daemons": [first, daemon("second", command=("second",), after=[first])]})\n'
-                ),
+                )
             },
             {
                 "schema": RELEASE,
@@ -65,7 +68,7 @@ def folder(request: pytest.FixtureRequest, tmp_path: Path) -> Path:
                     'keep = MappingProxyType({"attempts": 0, "restart": None})\n'
                     'containers = UserList([container("cache", image="<image>", command=(), env=MappingProxyType({"MODE": ""}), keep=keep)])\n'
                     'tools = backend("tools", local=MappingProxyType({"containers": containers, "daemons": UserList([first, daemon("second", command=("second",), after=UserList([first]))])}))\n'
-                ),
+                )
             },
             {
                 "schema": RELEASE,
@@ -97,7 +100,7 @@ def folder(request: pytest.FixtureRequest, tmp_path: Path) -> Path:
                     "token, key = secret(), secret()\n"
                     'web = app("web", node(".", env={"TOKEN": token, "KEY": key, "INLINE": secret()}), settings={"token": token, "key": key})\n'
                     'tools = backend("tools", apps=[web])\n'
-                ),
+                )
             },
             {
                 "schema": RELEASE,
@@ -135,6 +138,7 @@ def folder(request: pytest.FixtureRequest, tmp_path: Path) -> Path:
     indirect=["folder"],
 )
 def test_runner_writes_the_one_backend_of_the_named_file_and_the_line_that_built_each_record(folder: Path, document: object, sites: list[object]) -> None:
+    """The runner writes the one backend and the line that built each record."""
     written = folder / "written"
     written.mkdir()
     run = subprocess.run((sys.executable, "-m", "zirbana.definition", "backend.py"), cwd=folder, capture_output=True, text=True, env={**os.environ, "ZIRBANA_OUTDIR": str(written)}, check=False)
@@ -174,6 +178,7 @@ def test_runner_writes_the_one_backend_of_the_named_file_and_the_line_that_built
     indirect=["folder"],
 )
 def test_runner_refusing_a_run_prints_what_the_definition_printed_then_its_refusal_and_writes_nothing(folder: Path, arguments: tuple[str, ...], printed: str) -> None:
+    """A refused run prints what the definition printed, then its refusal, and writes nothing."""
     written = folder / "written"
     written.mkdir()
     env = {**os.environ, "ZIRBANA_OUTDIR": str(written)}
@@ -197,6 +202,7 @@ def test_runner_refusing_a_run_prints_what_the_definition_printed_then_its_refus
     indirect=True,
 )
 def test_definition_that_throws_reports_as_python_running_the_file_reports_it(folder: Path) -> None:
+    """A definition that throws reports as `python backend.py` reports it."""
     env = {**os.environ, "ZIRBANA_OUTDIR": str(folder)}
     ran, alone = (
         subprocess.run((sys.executable, *command), cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env, check=False)

@@ -93,7 +93,7 @@ with tempfile.TemporaryDirectory() as root:
         path.write_text(source)
     for kept in ("_kernel.py", "_generated/_version.py"):
         shutil.copy(pathlib.Path("python/zirbana", kept), pathlib.Path(root, "python/zirbana", kept))
-    command = (sys.executable, "-m", "ty", "check", "--error-on-warning", "--output-format", "concise", "python", "check.py", "wrong.py")
+    command = ("ty", "check", "--error-on-warning", "--output-format", "concise", "python", "check.py", "wrong.py")
     checked = subprocess.run(command, cwd=root, capture_output=True, text=True, check=False)
     print(checked.stdout, end="", file=sys.stderr)
     sys.path.insert(0, str(pathlib.Path(root, "python")))

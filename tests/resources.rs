@@ -261,7 +261,7 @@ fn typed(project: &Path, files: &[PathBuf]) -> Result<(), Failure> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     fs_err::write(project.join("pyrightconfig.json"), json!({ "extends": root.join("pyproject.toml") }).to_string())?;
     passed(Command::new(root.join(".venv/bin/pyright")).arg("--project").arg(project))?;
-    passed(Command::new(root.join(".venv/bin/ty")).arg("check").arg("--project").arg(&root).arg("--extra-search-path").arg(project).args(files))
+    passed(Command::new("ty").arg("check").arg("--project").arg(&root).arg("--extra-search-path").arg(project).args(files))
 }
 
 fn rustc(lib: &Path) -> Result<(), Failure> {
