@@ -393,20 +393,9 @@ Pull and create:
 
 Digest a store names is the platform manifest digest on the containerd image store and the config digest on a graph-driver store. A pull by a platform manifest digest gives an image id equal to it under containerd, and a create by `sha256:<digest>` runs where another registry's name answers no such image. Docker 29 on `overlay2` gives a pulled and a built image the config digest as id and answers `No such image` to a create by manifest digest, each store refuses the other's text, and a daemon that used a graph driver keeps it on Docker 29.
 
-Supply chain:
-- Release workflow sets `provenance: mode=max` and `sbom: true`, both held in the image's index
-- `build-push-action` gives a private repository `mode=min,inline-only=true`, so both are stated
-- `mode=max` adds build arguments, the Dockerfile, and its steps, which the engine already distributes
-- `mode=min` already names the repository, commit, and run, and Docker 29's containerd store pulls both with the image
-- Each release signs by keyless cosign: `cosign sign --recursive` on the index digest in GHCR
-- `regctl image copy --referrers` carries the signature to Docker Hub
-- No key, notation signature, or GitHub artifact attestation is made
-- Fulcio writes one certificate form for private and public repositories, adding the workflow file, ids, and visibility alone
-- Key without a log verified only under `--insecure-ignore-tlog`, and notation needs a trust policy per verifier
-- GitHub's artifact attestations need Enterprise Cloud for a private repository
-- `imagetools create` copied no signature from a registry without the referrers API
-- Engine checks no signature or attestation: containerd refuses bytes whose hash differs from the descriptor
-- Pin is part of the engine's release, and a check would add a Sigstore crate, a registry read, and a trust root to prove it again
+The [member-image workflow](../../.github/workflows/member-image.yml) requests BuildKit provenance and an SBOM for each build. It publishes a GitHub build attestation for the verified GHCR index digest before updating release tags. The workflow compares each registry’s digest to that same index.
+
+The engine uses the digest in the release pin. Containerd rejects content that differs from the descriptor. The engine does not fetch attestations at startup.
 
 ## [08]-[FORMS]
 
