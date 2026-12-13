@@ -257,7 +257,7 @@ pub(crate) fn bumped(root: &Path, image_index: Option<&Reference>) -> Result<(),
             .map(|platform| Unbumped::Platform { reference: locked.whole(), platform, matched: PlatformMatch::Missing });
         NEVec::try_from_vec(absent.collect()).map_or_else(|| Ok(locked.whole()), Err)
     };
-    let edits = parsed.into_iter().map(|(path, text, Found { pins, built, .. })| {
+    let edits = parsed.into_iter().map(|(path, text, Found { pins, built, published: _ })| {
         let pins = pins.into_iter().map(|(tagged, at)| published(&tagged).map(|written| vec![(at, written)]));
         let builds = built.iter().filter(|built| image_index.is_none_or(|index| matches_index(built, index))).map(&read);
         let edits = pins.chain(builds).map(|edits| edits.map_or_else(Validated::Fail, Validated::Good)).collect::<Validated<Vec<_>, _>>();
@@ -273,7 +273,9 @@ pub(crate) fn bumped(root: &Path, image_index: Option<&Reference>) -> Result<(),
             return Ok(());
         }
         edits.sort_by_key(|(at, _)| core::cmp::Reverse(at.start));
-        edits.into_iter().for_each(|(at, replacement)| text.replace_range(at, &replacement));
+        for (at, replacement) in edits {
+            text.replace_range(at, &replacement);
+        }
         fs_err::write(path, text).map_err(XtaskError::from)
     })
 }

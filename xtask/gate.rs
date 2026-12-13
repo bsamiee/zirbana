@@ -28,8 +28,8 @@ enum EnvMode {
 }
 
 impl EnvMode {
-    fn environment<'a>(self, id: &'static str, tools: &'a Tools) -> Result<Vec<(&'static str, &'a OsStr)>, Failure> {
-        let require = |path: Option<&'a Path>, variable| path.filter(|path| !path.is_empty()).map(Path::as_os_str).ok_or(Failure::MissingTool { id, variable });
+    fn environment<'tools>(self, id: &'static str, tools: &'tools Tools) -> Result<Vec<(&'static str, &'tools OsStr)>, Failure> {
+        let require = |path: Option<&'tools Path>, variable| path.filter(|path| !path.is_empty()).map(Path::as_os_str).ok_or(Failure::MissingTool { id, variable });
         let package = ("CARGO_RESOLVER_FEATURE_UNIFICATION", OsStr::new("package"));
         let stable =
             || Ok::<_, Failure>([("RUSTC", require(tools.rustc.as_deref(), "RUSTC_STABLE")?), ("CARGO_ENCODED_RUSTFLAGS", OsStr::new("")), ("CARGO_BUILD_FINGERPRINT", OsStr::new("mtime")), package]);
@@ -147,17 +147,15 @@ impl DagState {
 
     fn record_outcome(&mut self, id: &'static str, outcome: TaskOutcome, stdout: &mut dyn Write, stderr: &mut dyn Write) {
         let TaskOutcome { duration_ms, result } = outcome;
+        let diagnostic = |failure: &Failure| {
+            let cause = std::error::Report::new(failure);
+            let Failure::Exited { id: _, program: _, arguments: _, status: _, detail } = failure else { return cause.to_string() };
+            format!("{cause}\n{detail}")
+        };
         match result {
             Ok(()) => self.record(TaskReport { id, status: Status::Passed, duration_ms, diagnostics: Vec::new() }, stdout),
             Err(failures) => {
-                let diagnostics = failures
-                    .iter()
-                    .map(|failure| {
-                        let cause = std::error::Report::new(failure);
-                        let Failure::Exited { id: _, program: _, arguments: _, status: _, detail } = failure else { return cause.to_string() };
-                        format!("{cause}\n{detail}")
-                    })
-                    .collect();
+                let diagnostics = failures.iter().map(diagnostic).collect();
                 self.failures.extend(failures);
                 self.record(TaskReport { id, status: Status::Failed, duration_ms, diagnostics }, stderr);
             }

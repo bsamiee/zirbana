@@ -74,11 +74,10 @@ pub(crate) async fn local(document: &Document, host: &Host, bound: NonZero<usize
         carried_guest(document, host, opening.guest.as_ref()).await?;
     }
     drop(lock);
-    let reach = match (SYSTEM, mode, &opening.guest) {
-        (Os::Linux, Mode::Plan | Mode::Apply, _)
-        | (Os::Macos, Mode::Plan, Some(Guest::Made { running: true, edits: _ }))
-        | (Os::Macos, Mode::Apply, Some(Guest::Make | Guest::Made { running: _, edits: _ })) => true,
-        (Os::Macos, Mode::Plan, Some(Guest::Make | Guest::Made { running: false, edits: _ }) | None) | (Os::Macos, Mode::Apply, None) => false,
+    let reach = match (SYSTEM, mode) {
+        (Os::Linux, Mode::Plan | Mode::Apply) => true,
+        (Os::Macos, Mode::Plan) => matches!(opening.guest, Some(Guest::Made { running: true, edits: _ })),
+        (Os::Macos, Mode::Apply) => opening.guest.is_some(),
     };
     let reached = match (mode, held) {
         (Mode::Plan, Some(answered)) => Some(answered),
@@ -157,11 +156,12 @@ pub(crate) async fn needed(document: &Document, host: &Host, needs: bool) -> Res
 pub(crate) async fn docker(host: &Host) -> Result<Option<(Docker, zirbana_docker::Daemon)>, DeploymentError> {
     let home = EngineHome::User(&host.home);
     if matches!(SYSTEM, Os::Linux) {
-        match accessed(&host.home, &endpoint(SYSTEM, home)).await {
-            Ok(None) => (),
-            Ok(Some(mut again)) => return Err(DeploymentError::Io { operation: Operation::Regroup, source: again.env(crate::host::STARTED, host.started.to_string()).exec() }),
-            Err(DockerError::Stopped { socket: _ }) => return Ok(None),
-            Err(source) => return Err(source.into()),
+        let access = accessed(&host.home, &endpoint(SYSTEM, home)).await;
+        if matches!(access, Err(DockerError::Stopped { socket: _ })) {
+            return Ok(None);
+        }
+        if let Some(mut again) = access? {
+            return Err(DeploymentError::Io { operation: Operation::Regroup, source: again.env(crate::host::STARTED, host.started.to_string()).exec() });
         }
     }
     observe_docker(home).await
