@@ -7,7 +7,7 @@ use std::process::Command;
 use ignore::WalkBuilder;
 use nonempty_collections::NEVec;
 use oci_spec::distribution::{ParseError, Reference};
-use oci_spec::image::{Digest, ImageIndex, ImageManifest};
+use oci_spec::image::{Arch, Digest, ImageIndex, ImageManifest, Os};
 use proc_macro2::Literal;
 use serde::{Deserialize, Serialize};
 use syn::visit::{self, Visit};
@@ -17,12 +17,51 @@ use zirbana_document::{ImageBuild, Member as CatalogMember, Pin, pin};
 
 use crate::XtaskError;
 
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+pub enum PlatformMatch {
+    Missing,
+    Ambiguous,
+}
+
+impl PlatformMatch {
+    const fn description(self) -> &'static str {
+        match self {
+            Self::Missing => "no image",
+            Self::Ambiguous => "multiple images",
+        }
+    }
+}
+
 // --- [MODELS] --------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Platform {
     os: String,
     architecture: String,
+}
+
+impl Platform {
+    fn index(reference: &Reference) -> Result<BTreeMap<Self, Digest>, Unbumped> {
+        let whole = reference.whole();
+        let index: ImageIndex = decoded(&regctl(&["manifest", "get", "--format", "raw-body"], &whole)?, &whole)?;
+        let entries = index.manifests().iter().filter_map(|entry| {
+            let platform = entry.platform().as_ref()?;
+            let (os, architecture) = (platform.os(), platform.architecture());
+            match (os, architecture) {
+                (Os::Other(name), _) | (_, Arch::Other(name)) if name == "unknown" => None,
+                (os, architecture) => Some((Self { os: os.to_string(), architecture: architecture.to_string() }, entry.digest())),
+            }
+        });
+        let mut indexed = BTreeMap::new();
+        for (platform, digest) in entries {
+            if indexed.insert(platform.clone(), digest.clone()).is_some_and(|other| &other != digest) {
+                return Err(Unbumped::Platform { reference: whole, platform, matched: PlatformMatch::Ambiguous });
+            }
+        }
+        Ok(indexed)
+    }
 }
 
 #[derive(Serialize)]
@@ -102,10 +141,8 @@ pub enum Unbumped {
     Answered { reference: String, printed: String },
     #[error("`{reference}` is no image index or manifest as `regctl` printed it")]
     Undecoded { reference: String, source: serde_path_to_error::Error<serde_json::Error> },
-    #[error("`{reference}` holds no image of {os}/{architecture}", os = platform.os, architecture = platform.architecture)]
-    Unplatformed { reference: String, platform: Platform },
-    #[error("`{reference}` holds multiple images of {os}/{architecture}", os = platform.os, architecture = platform.architecture)]
-    AmbiguousPlatform { reference: String, platform: Platform },
+    #[error("`{reference}` holds {images} of {os}/{architecture}", images = matched.description(), os = platform.os, architecture = platform.architecture)]
+    Platform { reference: String, platform: Platform, matched: PlatformMatch },
     #[error("`{first}` and `{second}` hold different images of {os}/{architecture}", os = platform.os, architecture = platform.architecture)]
     Split { first: String, second: String, platform: Platform },
 }
@@ -151,37 +188,6 @@ fn regctl(arguments: &[&str], reference: &str) -> Result<String, Unbumped> {
     Err(Unbumped::Answered { reference: reference.to_owned(), printed: printed(output.stderr) })
 }
 
-fn platforms(reference: &Reference) -> Result<BTreeMap<Platform, Digest>, Unbumped> {
-    let whole = reference.whole();
-    let index: ImageIndex = decoded(&regctl(&["manifest", "get", "--format", "raw-body"], &whole)?, &whole)?;
-    let entries = index.manifests().iter().filter_map(|entry| {
-        let platform = entry.platform().as_ref()?;
-        let os = platform.os().to_string();
-        let architecture = platform.architecture().to_string();
-        (os != "unknown" && architecture != "unknown").then_some((Platform { os, architecture }, entry.digest()))
-    });
-    let mut indexed = BTreeMap::new();
-    for (platform, digest) in entries {
-        if indexed.insert(platform.clone(), digest.clone()).is_some_and(|other| &other != digest) {
-            return Err(Unbumped::AmbiguousPlatform { reference: whole, platform });
-        }
-    }
-    Ok(indexed)
-}
-
-fn published(tagged: &Reference) -> Result<String, NEVec<Unbumped>> {
-    let tag = tagged.tag().ok_or_else(|| Unbumped::Untagged { reference: tagged.whole() })?;
-    let digest = regctl(&["image", "digest"], &tagged.whole())?;
-    let locked = Reference::with_tag_and_digest(tagged.registry().to_owned(), tagged.repository().to_owned(), tag.to_owned(), digest);
-    let held = platforms(&locked)?;
-    let absent = ["amd64", "arm64"]
-        .map(|architecture| Platform { os: "linux".to_owned(), architecture: architecture.to_owned() })
-        .into_iter()
-        .filter(|platform| !held.contains_key(platform))
-        .map(|platform| Unbumped::Unplatformed { reference: locked.whole(), platform });
-    NEVec::try_from_vec(absent.collect()).map_or_else(|| Ok(locked.whole()), Err)
-}
-
 pub(crate) fn member_image() -> Result<MemberImage, XtaskError> {
     let Pin::Built(ImageBuild { repositories, base, toolchain, epoch, platforms: _, dockerfile: _ }) = pin(CatalogMember::Postgres) else {
         return Err(io::Error::other("PostgreSQL has no member image build").into());
@@ -203,9 +209,9 @@ pub(crate) fn bumped(root: &Path, image_index: Option<&Reference>) -> Result<(),
         let candidate = image_index.and_then(Reference::digest);
         let listed = |repository: &Reference| -> Result<BTreeMap<Platform, (Digest, Digest)>, Unbumped> {
             let indexed = candidate.map(|digest| repository.clone_with_digest(digest.to_owned()));
-            let held = platforms(indexed.as_ref().unwrap_or(repository))?;
+            let held = Platform::index(indexed.as_ref().unwrap_or(repository))?;
             let wanted = built.platforms.iter().map(|(platform, _, _)| {
-                let digest = held.get(platform).ok_or_else(|| Unbumped::Unplatformed { reference: repository.whole(), platform: platform.clone() })?;
+                let digest = held.get(platform).ok_or_else(|| Unbumped::Platform { reference: repository.whole(), platform: platform.clone(), matched: PlatformMatch::Missing })?;
                 let at = repository.clone_with_digest(digest.to_string()).whole();
                 let manifest: ImageManifest = decoded(&regctl(&["manifest", "get", "--format", "raw-body"], &at)?, &at)?;
                 Ok((platform.clone(), (digest.clone(), manifest.config().digest().clone())))
@@ -247,6 +253,18 @@ pub(crate) fn bumped(root: &Path, image_index: Option<&Reference>) -> Result<(),
     {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("no member image uses {}", index.whole())).into());
     }
+    let published = |tagged: &Reference| -> Result<String, NEVec<Unbumped>> {
+        let tag = tagged.tag().ok_or_else(|| Unbumped::Untagged { reference: tagged.whole() })?;
+        let digest = regctl(&["image", "digest"], &tagged.whole())?;
+        let locked = Reference::with_tag_and_digest(tagged.registry().to_owned(), tagged.repository().to_owned(), tag.to_owned(), digest);
+        let held = Platform::index(&locked)?;
+        let absent = [Arch::Amd64, Arch::ARM64]
+            .map(|architecture| Platform { os: Os::Linux.to_string(), architecture: architecture.to_string() })
+            .into_iter()
+            .filter(|platform| !held.contains_key(platform))
+            .map(|platform| Unbumped::Platform { reference: locked.whole(), platform, matched: PlatformMatch::Missing });
+        NEVec::try_from_vec(absent.collect()).map_or_else(|| Ok(locked.whole()), Err)
+    };
     let edits = parsed.into_iter().map(|(path, text, Found { pins, built })| {
         let pins = pins.iter().filter(|_| image_index.is_none()).map(|(tagged, at)| published(tagged).map(|written| vec![(at.clone(), written)]));
         let builds = built.iter().filter(|built| image_index.is_none_or(|index| matches_index(built, index))).map(&read);

@@ -121,7 +121,7 @@ jobs:
                   key: packages-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'uv.lock', 'flake.lock') }}
                   restore-keys: packages-${{ runner.os }}-${{ runner.arch }}-
             - name: Setup Nix environment
-              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@94b3a1ea1805af7cc45be0a8c60bcea6f436869a # main
+              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@0ed288fad2fb540af4264618efa6b9bc9ff51393 # main
               timeout-minutes: 15
               with:
                   server-url: ${{ vars.NIKS3_SERVER_URL }}

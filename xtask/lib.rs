@@ -102,8 +102,7 @@ impl From<XtaskError> for ExitCode {
             XtaskError::Unbumped(errors) => match errors.first() {
                 Unbumped::Untagged { reference: _ }
                 | Unbumped::Source { path: _, source: _ }
-                | Unbumped::AmbiguousPlatform { reference: _, platform: _ }
-                | Unbumped::Unplatformed { reference: _, platform: _ }
+                | Unbumped::Platform { reference: _, platform: _, matched: _ }
                 | Unbumped::Split { first: _, second: _, platform: _ } => Self::DataErr,
                 Unbumped::Started { reference: _, source: _ } | Unbumped::Answered { reference: _, printed: _ } => Self::Unavailable,
                 Unbumped::Undecoded { reference: _, source: _ } => Self::Protocol,
@@ -232,5 +231,5 @@ mod gate;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use bump::{Platform, Unbumped};
+pub use bump::{Platform, PlatformMatch, Unbumped};
 pub use gate::Failure;

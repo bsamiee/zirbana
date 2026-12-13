@@ -8,7 +8,7 @@ on:
     workflow_dispatch:
         inputs:
             dry-run:
-                description: Build artifacts and checksums without publishing
+                description: Build and test artifacts without publishing
                 type: boolean
                 default: true
 
@@ -43,16 +43,19 @@ jobs:
             tag: ${{ steps.version.outputs.tag }}
             publish: ${{ steps.version.outputs.publish }}
             source-date: ${{ steps.version.outputs.source-date }}
+            engine-matrix: ${{ steps.version.outputs.engine-matrix }}
         steps:
-            - name: Check out Cargo.toml
+            - name: Check out release inputs
               uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               timeout-minutes: &net 5
               with:
                   persist-credentials: false
-                  sparse-checkout: Cargo.toml
+                  sparse-checkout: |-
+                      Cargo.toml
+                      .github/release.jq
                   sparse-checkout-cone-mode: false
             - id: version
-              name: Resolve release version and publication eligibility
+              name: Resolve release version, publication eligibility, and engine matrix
               run: |-
                   version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
                   if [[ "$GITHUB_REF_TYPE" == tag ]]; then
@@ -64,7 +67,9 @@ jobs:
                     [[ "$(gh run list --repo "$GITHUB_REPOSITORY" --workflow gate.yml --commit "$revision" --branch "$DEFAULT_BRANCH" --event push --status success --json databaseId --jq length)" -gt 0 ]]
                   fi
                   source_date=$(git show -s --format=%ct HEAD)
+                  engine_matrix=$(jq -cen -L .github 'include "release"; engine_matrix')
                   printf 'version=%s\ntag=%s\npublish=%s\nsource-date=%s\n' "$version" "$([[ "${version%%+*}" == *-* ]] && echo next || echo latest)" "$PUBLISH" "$source_date" >> "$GITHUB_OUTPUT"
+                  printf 'engine-matrix=%s\n' "$engine_matrix" >> "$GITHUB_OUTPUT"
               env:
                   GH_TOKEN: ${{ github.token }}
                   DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
@@ -75,31 +80,9 @@ jobs:
     engine:
         name: Engine ${{ matrix.name }}
         needs: version
-        strategy:
+        strategy: &native
             fail-fast: false
-            matrix:
-                include:
-                    - name: macOS arm64
-                      runner: xcode-27
-                      target: aarch64-apple-darwin
-                      os: darwin
-                      cpu: arm64
-                      rid: osx-arm64
-                      wheel: ""
-                    - name: Linux x64
-                      runner: ubuntu-26.04
-                      target: x86_64-unknown-linux-musl
-                      os: linux
-                      cpu: x64
-                      rid: linux-x64
-                      wheel: --zig --auditwheel check --compatibility manylinux2014 musllinux_1_2 # Static musl engine, one wheel for both libc families, zig as the C compiler `aws-lc-sys` needs
-                    - name: Linux arm64
-                      runner: ubuntu-26.04-arm
-                      target: aarch64-unknown-linux-musl
-                      os: linux
-                      cpu: arm64
-                      rid: linux-arm64
-                      wheel: --zig --auditwheel check --compatibility manylinux2014 musllinux_1_2
+            matrix: ${{ fromJSON(needs.version.outputs.engine-matrix) }}
         runs-on: ${{ matrix.runner }}
         timeout-minutes: 90
         permissions:
@@ -118,7 +101,7 @@ jobs:
               with:
                   persist-credentials: false
             - name: Setup Nix environment
-              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@94b3a1ea1805af7cc45be0a8c60bcea6f436869a # main
+              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@0ed288fad2fb540af4264618efa6b9bc9ff51393 # main
               timeout-minutes: 15
               with:
                   server-url: ${{ vars.NIKS3_SERVER_URL }}
@@ -126,7 +109,7 @@ jobs:
             - name: Build engine binary and Python wheel
               run: uv build --wheel --package zirbana --out-dir dist
               env:
-                  MATURIN_PEP517_ARGS: --locked --profile dist --target ${{ matrix.target }} ${{ matrix.wheel }}
+                  MATURIN_PEP517_ARGS: --target ${{ matrix.target }} ${{ matrix.wheel }}
             - name: Verify the wheel's engine and stage its platform manifest
               run: |-
                   shopt -s nullglob
@@ -136,7 +119,7 @@ jobs:
                   unzip -p "${wheels[0]}" '*.data/scripts/zirbana' >"$engine"
                   chmod +x "$engine"
                   [[ "$("$engine" --version)" == "zirbana $VERSION" ]]
-                  jq -L .github --arg version "$VERSION" --arg os "$OS" --arg cpu "$CPU" \
+                  jq -e -L .github --arg version "$VERSION" --arg os "$OS" --arg cpu "$CPU" \
                       'include "release"; platform_manifest($version; $os; $cpu)' \
                       packages/javascript/zirbana/package.json >dist/package.json
             - name: Upload platform wheel and manifest
@@ -166,7 +149,7 @@ jobs:
             - *checkout
             - &npm-env
               name: Setup Nix environment
-              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@94b3a1ea1805af7cc45be0a8c60bcea6f436869a # main
+              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@0ed288fad2fb540af4264618efa6b9bc9ff51393 # main
               timeout-minutes: 15
               with:
                   server-url: ${{ vars.NIKS3_SERVER_URL }}
@@ -189,8 +172,8 @@ jobs:
                   pnpm install --frozen-lockfile
                   pnpm exec tsc --build packages/javascript/zirbana
                   manifest=packages/javascript/zirbana/package.json
-                  jq -L .github -s --arg version "$VERSION" \
-                      'include "release"; .[1:] as $platforms | .[0] | .version = $version | with_optional_platforms($platforms)' \
+                  jq -e -L .github --arg version "$VERSION" \
+                      'include "release"; launcher_manifest($version; inputs)' \
                       "$manifest" platform/platform-*/package.json >"$RUNNER_TEMP/package.json"
                   mv "$RUNNER_TEMP/package.json" "$manifest"
                   npm pack ./packages/javascript/zirbana --pack-destination npm-tarballs/main
@@ -209,7 +192,7 @@ jobs:
 
     publish-npm:
         name: Publish npm
-        needs: [version, pack-npm, pack-nuget, attest]
+        needs: [version, attest]
         if: ${{ needs.version.outputs.publish == 'true' }}
         runs-on: ubuntu-26.04
         timeout-minutes: 25
@@ -251,7 +234,7 @@ jobs:
             - *checkout
             - &nuget-env
               name: Setup Nix environment
-              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@94b3a1ea1805af7cc45be0a8c60bcea6f436869a # main
+              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@0ed288fad2fb540af4264618efa6b9bc9ff51393 # main
               timeout-minutes: 15
               with:
                   server-url: ${{ vars.NIKS3_SERVER_URL }}
@@ -288,7 +271,7 @@ jobs:
 
     publish-nuget:
         name: Publish NuGet
-        needs: [version, pack-npm, pack-nuget, attest]
+        needs: [version, attest]
         if: ${{ needs.version.outputs.publish == 'true' }}
         runs-on: ubuntu-26.04
         timeout-minutes: 25
@@ -327,7 +310,7 @@ jobs:
 
     publish-pypi:
         name: Publish PyPI
-        needs: [version, pack-npm, pack-nuget, attest]
+        needs: [version, attest]
         if: ${{ needs.version.outputs.publish == 'true' }}
         runs-on: ubuntu-26.04
         timeout-minutes: 25
@@ -338,7 +321,7 @@ jobs:
         steps:
             - *checkout
             - name: Setup Nix environment
-              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@94b3a1ea1805af7cc45be0a8c60bcea6f436869a # main
+              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@0ed288fad2fb540af4264618efa6b9bc9ff51393 # main
               timeout-minutes: 15
               with:
                   server-url: ${{ vars.NIKS3_SERVER_URL }}
@@ -351,7 +334,7 @@ jobs:
 
     assemble:
         name: Assemble engine release
-        needs: engine
+        needs: [version, engine]
         runs-on: ubuntu-slim
         timeout-minutes: 10
         permissions:
@@ -359,14 +342,22 @@ jobs:
         steps:
             - *platforms
             - name: Record engine checksums
+              env:
+                  ENGINE_MATRIX: ${{ needs.version.outputs.engine-matrix }}
               run: |-
+                  shopt -s nullglob
+                  rows=$(jq -er '.include[] | [.rid, "zirbana-\(.os)-\(.cpu)"] | @tsv' <<<"$ENGINE_MATRIX")
+                  platforms=(platform/platform-*)
+                  subjects=()
                   mkdir engines
-                  for package in platform/platform-*; do
-                    platform=$(jq -er '.os[0] + "-" + .cpu[0]' "$package/package.json")
-                    unzip -p "$package"/*.whl '*.data/scripts/zirbana' >"engines/zirbana-$platform"
-                  done
-                  cd engines
-                  sha256sum zirbana-darwin-arm64 zirbana-linux-x64 zirbana-linux-arm64 >SHA256SUMS
+                  while IFS=$'\t' read -r rid subject; do
+                    wheels=("platform/platform-$rid/"*.whl)
+                    [[ "${#wheels[@]}" -eq 1 ]]
+                    unzip -p "${wheels[0]}" '*.data/scripts/zirbana' >"engines/$subject"
+                    subjects+=("$subject")
+                  done <<<"$rows"
+                  [[ "${#subjects[@]}" -eq "${#platforms[@]}" ]]
+                  (cd engines && sha256sum "${subjects[@]}" >SHA256SUMS)
             - name: Upload engine release assets
               uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
               timeout-minutes: *net
@@ -377,11 +368,54 @@ jobs:
                   retention-days: 30
                   overwrite: true
 
+    # --- [VERIFY]
+
+    verify:
+        name: Install release packages on ${{ matrix.name }}
+        needs: [version, pack-npm, pack-nuget]
+        strategy: *native
+        runs-on: ${{ matrix.runner }}
+        timeout-minutes: 30
+        permissions:
+            contents: read
+            id-token: write # exchanges for the niks3 OIDC token
+        steps:
+            - *checkout
+            - name: Setup Nix environment
+              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@0ed288fad2fb540af4264618efa6b9bc9ff51393 # main
+              timeout-minutes: 15
+              with:
+                  server-url: ${{ vars.NIKS3_SERVER_URL }}
+                  dev-shell: ci-release-test
+            - name: Download the native wheel
+              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+              timeout-minutes: *net
+              with:
+                  name: platform-${{ matrix.rid }}
+                  path: ${{ runner.temp }}/release/platform-${{ matrix.rid }}
+            - name: Download npm tarballs
+              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+              timeout-minutes: *net
+              with:
+                  name: npm-tarballs
+                  path: ${{ runner.temp }}/release/npm-tarballs
+            - name: Download the NuGet package
+              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+              timeout-minutes: *net
+              with:
+                  name: nuget-packages
+                  path: ${{ runner.temp }}/release/nuget-packages
+            - name: Install and run the packaged engine
+              env:
+                  RID: ${{ matrix.rid }}
+                  VERSION: ${{ needs.version.outputs.version }}
+              run: node live-tests/tests/engine_binary_arrives/verify.ts "$RUNNER_TEMP/release" "$RID" "$VERSION"
+
     # --- [ATTEST]
 
     attest:
         name: Attest release checksums
-        needs: [version, assemble]
+        needs: [version, assemble, verify]
         if: ${{ needs.version.outputs.publish == 'true' }}
         runs-on: ubuntu-slim
         timeout-minutes: 5

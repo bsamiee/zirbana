@@ -2,10 +2,14 @@
   <PropertyGroup>
     <TargetFramework>net11.0</TargetFramework>
     <Description>Declaring, test fixtures, CLI, engine</Description>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <DeterministicTimestamp>$(SOURCE_DATE_EPOCH)</DeterministicTimestamp>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup>
+    <None Include="../../../$(PackageReadmeFile)" Pack="true" PackagePath="" />
     <None Update="runtimes/**/zirbana;build/Zirbana.props" Pack="true" PackagePath="" />
   </ItemGroup>
 </Project>

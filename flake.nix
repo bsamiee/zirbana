@@ -20,16 +20,10 @@
     inputs@{
       flake-parts,
       platform,
-      nixpkgs,
       ...
     }:
     flake-parts.lib.mkFlake { inherit inputs; } {
-      systems = [
-        "aarch64-darwin"
-        "aarch64-linux"
-        "x86_64-linux"
-      ];
-      imports = [ platform.flakeModules.envs ];
+      imports = [ platform.flakeModules.default ];
 
       # --- [ROUTES] -----------------------------------------------------------------------
 
@@ -39,18 +33,20 @@
       };
 
       perSystem =
-        {
-          lib,
-          pkgs,
-          system,
-          ...
-        }:
+        { lib, pkgs, ... }:
         let
           dotnet = pkgs.dotnetCorePackages.sdk_11_0-bin;
-          nightly = ./rust-toolchain.toml;
+          nightly = (lib.importTOML ./rust-toolchain.toml).toolchain;
+          native = { inherit (nightly) channel profile; };
+          cross = [
+            "build"
+            "musl"
+          ];
           gate = [
-            "rust"
-            "stable"
+            "build"
+            "zig"
+            "zigbuild"
+            "checks"
             "python"
             "javascript"
             "dotnet"
@@ -60,27 +56,27 @@
           ];
         in
         {
-          _module.args.pkgs = import nixpkgs {
-            inherit system;
-            overlays = [ platform.overlays.default ];
-          };
-
           # --- [DEVSHELLS] ----------------------------------------------------------------
 
           devEnvs = {
             slices = {
-              rust = {
-                rust.default = nightly;
-                packages = with pkgs; [
-                  cmake
-                  local.cargo-zigbuild
-                  pkg-config
-                  zig
-                ];
+              build = {
+                packages =
+                  with pkgs;
+                  [
+                    cmake
+                    pkg-config
+                  ]
+                  ++ lib.optional stdenv.hostPlatform.isLinux stdenv.cc;
                 variables.RUSTUP_TOOLCHAIN = null;
               };
-
-              stable.rust = {
+              zig.packages = [ pkgs.zig ];
+              zigbuild.packages = [ pkgs.local.cargo-zigbuild ];
+              host.rust = native;
+              musl.rust = native // {
+                targets = lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.pkgsMusl.stdenv.hostPlatform.rust.rustcTarget;
+              };
+              checks.rust = {
                 default = nightly;
                 stable = {
                   channel = "stable";
@@ -89,9 +85,10 @@
                 };
               };
 
-              python = {
-                python.primary = pkgs.python315;
-                packages = [ pkgs.local.uv ];
+              uv.packages = [ pkgs.local.uv ];
+              python.python = {
+                primary = pkgs.python315;
+                uv.package = pkgs.local.uv;
               };
 
               javascript = {
@@ -135,12 +132,7 @@
                   cargo-mutants
                   local.hk
                 ];
-                setup = [
-                  {
-                    name = "hk";
-                    run = "hk install";
-                  }
-                ];
+                setup.hk = "hk install";
               };
             };
 
@@ -151,28 +143,37 @@
                 "workspace"
               ];
               ci-gate = gate ++ [ "json" ];
-              ci-engine = [
-                "json"
-                "rust"
-                "python"
-              ];
+              ci-engine =
+                cross
+                ++ [
+                  "json"
+                  "python"
+                ]
+                ++ lib.optional pkgs.stdenv.hostPlatform.isLinux "zig";
               ci-npm = [
                 "javascript"
                 "json"
               ];
               ci-nuget = [ "dotnet" ];
-              ci-pypi = [ "python" ];
+              ci-pypi = [ "uv" ];
+              ci-release-test = [
+                "python"
+                "javascript"
+                "dotnet"
+              ];
               ci-pins = [
                 "actions"
                 "json"
               ];
               ci-member = [
-                "rust"
+                "build"
+                "host"
                 "nextest"
               ];
-              ci-member-pins = [
+              ci-member-pins = cross ++ [
+                "zig"
+                "zigbuild"
                 "json"
-                "rust"
               ];
               ci-regctl = [
                 "json"
@@ -184,23 +185,9 @@
           # --- [OUTPUTS] ------------------------------------------------------------------
 
           formatter = pkgs.nixfmt-tree;
-          checks = {
-            treefmt = pkgs.nixfmt-tree.check (
-              lib.fileset.toSource {
-                root = ./.;
-                fileset = ./flake.nix;
-              }
-            );
-            flake-lock =
-              let
-                findings = platform.lib.checkFlakeLock {
-                  lockFile = ./flake.lock;
-                  allowedExtraNixpkgs = [ "platform" ];
-                };
-                bad = lib.filterAttrs (_: findingsForRule: findingsForRule != [ ]) findings;
-              in
-              assert lib.assertMsg (bad == { }) "flake.lock hygiene failed: ${builtins.toJSON bad}";
-              pkgs.writeText "flake-lock-ok" "ok\n";
+          treefmtConfig.checkSrc = lib.fileset.toSource {
+            root = ./.;
+            fileset = ./flake.nix;
           };
         };
     };

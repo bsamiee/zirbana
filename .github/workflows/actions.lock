@@ -5,7 +5,7 @@ version: 'v0.0.3'
 workflows:
     '.github/workflows/gate.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
-        - 'bsamiee/parametric_forge@94b3a1ea1805af7cc45be0a8c60bcea6f436869a'
+        - 'bsamiee/parametric_forge@0ed288fad2fb540af4264618efa6b9bc9ff51393'
         - 'runs-on/cache@88d90644011a3a9957fd141a106f5a94f9794203'
     '.github/workflows/member-image.yml':
         - 'actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8'
@@ -15,7 +15,7 @@ workflows:
         - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
         - 'aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47'
         - 'aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e'
-        - 'bsamiee/parametric_forge@94b3a1ea1805af7cc45be0a8c60bcea6f436869a'
+        - 'bsamiee/parametric_forge@0ed288fad2fb540af4264618efa6b9bc9ff51393'
         - 'docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc'
         - 'docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550'
         - 'docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069'
@@ -24,11 +24,11 @@ workflows:
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'
         - 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
-        - 'bsamiee/parametric_forge@94b3a1ea1805af7cc45be0a8c60bcea6f436869a'
+        - 'bsamiee/parametric_forge@0ed288fad2fb540af4264618efa6b9bc9ff51393'
         - 'nuget/login@8d196754b4036150537f80ac539e15c2f1028841'
     '.github/workflows/update-pins.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
-        - 'bsamiee/parametric_forge@94b3a1ea1805af7cc45be0a8c60bcea6f436869a'
+        - 'bsamiee/parametric_forge@0ed288fad2fb540af4264618efa6b9bc9ff51393'
 dependencies:
     'actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8':
         ref: 'v4.2.2'
@@ -82,9 +82,9 @@ dependencies:
         commit: 'sha1-dc15517bef6b1d2dbba9c6871a971c61ecfbc08e'
         owner_id: 57468012
         repo_id: 220391287
-    'bsamiee/parametric_forge@94b3a1ea1805af7cc45be0a8c60bcea6f436869a':
+    'bsamiee/parametric_forge@0ed288fad2fb540af4264618efa6b9bc9ff51393':
         ref: 'main'
-        commit: 'sha1-94b3a1ea1805af7cc45be0a8c60bcea6f436869a'
+        commit: 'sha1-0ed288fad2fb540af4264618efa6b9bc9ff51393'
         owner_id: 155845508
         repo_id: 1044457900
         uses:

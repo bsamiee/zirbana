@@ -1,5 +1,5 @@
 #![cfg(test)]
-#![feature(closure_lifetime_binder, default_field_values, deref_patterns, nonpoison_mutex, sync_nonpoison, type_changing_struct_update)]
+#![feature(closure_lifetime_binder, default_field_values, deref_patterns, nonpoison_mutex, peer_credentials_unix_socket, sync_nonpoison, type_changing_struct_update)]
 
 mod access;
 mod apps;

@@ -15,10 +15,6 @@ name = "database_share_holds_its_grants"
 path = "tests/database_share_holds_its_grants.rs"
 
 [[test]]
-name = "engine_binary_arrives"
-path = "tests/engine_binary_arrives.rs"
-
-[[test]]
 name = "member_image_reaches_one_digest"
 path = "tests/member_image_reaches_one_digest.rs"
 

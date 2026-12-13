@@ -1,0 +1,17 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": ["unicorn", "typescript", "oxc", "import", "promise", "node"],
+  "options": { "typeAware": true, "denyWarnings": true, "reportUnusedDisableDirectives": "warn" },
+  "categories": { "correctness": "deny", "suspicious": "deny", "pedantic": "deny", "perf": "deny" },
+  "rules": {
+    "max-lines": "off",
+    "no-shadow": "off",
+    "no-underscore-dangle": "off",
+    "typescript/ban-types": "off",
+    "typescript/no-unnecessary-type-parameters": "off",
+    "typescript/no-unsafe-type-assertion": "off",
+    "typescript/no-wrapper-object-types": "off",
+    "typescript/prefer-readonly-parameter-types": "off",
+    "typescript/unbound-method": "off"
+  }
+}

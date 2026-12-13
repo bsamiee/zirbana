@@ -622,7 +622,7 @@ Each F task reads its design subject and its peers' approach paths, keeps one ca
 - F62c: previews per pull request (`each`) with instances and buckets of their own and a wildcard certificate, `github.runner()`
 - F63: one version, platform builds, npm, PyPI, NuGet, and crates.io, per-platform manifests, a signed member image, through `release.yml`
   - Names to claim: `@zirbana` and `zirbana` on npm, `zirbana` and `zirbana-worker` on PyPI and crates.io, `Zirbana` and `Zirbana.Worker` on NuGet
-  - Done: `engine_binary_arrives` installs and starts the engine through npm, pnpm, uv, and NuGet on macOS and Linux
+  - Done: the release trial installs and starts the packaged engine through npm, pnpm, uv, and NuGet on each native release runner
 - F64: flagd over OFREP, `flags()` under `needs`; an app reads a flag the definition sets
 - F70: stream source with a fresh token per entry, durable calls (step, sleep, wait, emit, key) with operation identities and code version
   - Memory store parity, home roles and receiver rows in the one installer, the mover program, a restore barrier suspending transfer

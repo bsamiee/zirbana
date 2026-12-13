@@ -21,7 +21,7 @@ steps {
   ["oxlint"] {
     glob = "**/*.{js,mjs,cjs,ts,mts,cts}"
     check = new CommandSpec {
-      command = new Command { argv = List("pnpm", "exec", "oxlint", "--type-aware", "--import-plugin", "--node-plugin", "--promise-plugin", "-D", "correctness", "-D", "suspicious", "-D", "pedantic", "-D", "perf", "-A", "max-lines", "-A", "typescript/prefer-readonly-parameter-types", "-A", "typescript/ban-types", "-A", "typescript/no-wrapper-object-types", "-A", "typescript/no-unsafe-type-assertion", "-A", "typescript/no-unnecessary-type-parameters", "-A", "typescript/unbound-method", "-A", "eslint/no-shadow", "-A", "eslint/no-underscore-dangle", "--deny-warnings", "--report-unused-disable-directives", "{{files}}") }
+      command = new Command { argv = List("pnpm", "exec", "oxlint", "{{files}}") }
       effect = "read"
     }
   }

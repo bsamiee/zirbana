@@ -1,19 +1,21 @@
+use core::iter;
 use core::num::NonZero;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::{self, Write};
-use std::panic::catch_unwind;
 use std::path::{Path, PathBuf};
-use std::process::{Command as ProcessCommand, ExitStatus};
-use std::sync::mpsc;
+use std::process::{Command, ExitStatus, Output};
 use std::thread;
 
-use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use serde::Serialize;
+use tokio::runtime::Builder;
+use tokio::task::JoinError;
+use tokio::time::Instant;
+use tokio_util::task::JoinMap;
 use validated::Validated;
 
-use crate::{Command, XtaskError};
+use crate::XtaskError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -26,6 +28,31 @@ enum EnvMode {
     StableClippy,
 }
 
+impl EnvMode {
+    fn environment(self, id: &'static str, tools: &Tools) -> Result<Vec<(&'static str, OsString)>, Failure> {
+        let require = |path: Option<&Path>, variable| path.filter(|path| !path.is_empty()).map(|path| path.as_os_str().to_owned()).ok_or(Failure::MissingTool { id, variable });
+        let package = || ("CARGO_RESOLVER_FEATURE_UNIFICATION", OsString::from("package"));
+        let stable = || {
+            Ok::<_, Failure>([
+                ("RUSTC", require(tools.rustc.as_deref(), "RUSTC_STABLE")?),
+                ("CARGO_ENCODED_RUSTFLAGS", OsString::new()),
+                ("CARGO_BUILD_FINGERPRINT", OsString::from("mtime")),
+                package(),
+            ])
+        };
+        match self {
+            Self::Default => Ok(Vec::new()),
+            Self::PackageUnification => Ok(vec![package()]),
+            Self::SyncedPython => Ok(vec![("UV_NO_SYNC", OsString::from("1"))]),
+            Self::StableCheck => Ok(iter::chain(stable()?, [("INSTA_UPDATE", OsString::from("no"))]).collect()),
+            Self::StableClippy => {
+                let driver = require(tools.clippy_driver.as_deref(), "CLIPPY_DRIVER_STABLE")?;
+                Ok(iter::chain(stable()?, [("RUSTC_WORKSPACE_WRAPPER", driver)]).collect())
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Status {
@@ -34,148 +61,36 @@ enum Status {
     Blocked,
 }
 
-enum Action {
-    Commands(&'static [Step]),
-    XtaskCheck,
-}
-
-// --- [CONSTANTS] -----------------------------------------------------------------------
-
-const OXLINT_ARGS: &[&str] = &[
-    "exec",
-    "oxlint",
-    "--type-aware",
-    "--import-plugin",
-    "--node-plugin",
-    "--promise-plugin",
-    "-D",
-    "correctness",
-    "-D",
-    "suspicious",
-    "-D",
-    "pedantic",
-    "-D",
-    "perf",
-    "-A",
-    "max-lines",
-    "-A",
-    "typescript/prefer-readonly-parameter-types",
-    "-A",
-    "typescript/ban-types",
-    "-A",
-    "typescript/no-wrapper-object-types",
-    "-A",
-    "typescript/no-unsafe-type-assertion",
-    "-A",
-    "typescript/no-unnecessary-type-parameters",
-    "-A",
-    "typescript/unbound-method",
-    "-A",
-    "eslint/no-shadow",
-    "-A",
-    "eslint/no-underscore-dangle",
-    "--deny-warnings",
-    "--report-unused-disable-directives",
-];
-
-const TASKS: &[TaskSpec] = &[
-    TaskSpec { id: "fetch", deps: &[], env: EnvMode::Default, action: Action::Commands(&[Step { program: "cargo", args: &["fetch", "--locked"] }]) },
-    TaskSpec { id: "fmt", deps: &[], env: EnvMode::Default, action: Action::Commands(&[Step { program: "cargo", args: &["fmt", "--all", "--check"] }]) },
-    TaskSpec { id: "clippy", deps: &["fetch"], env: EnvMode::Default, action: Action::Commands(&[Step { program: "cargo", args: &["clippy", "--locked", "--workspace", "--all-targets"] }]) },
-    TaskSpec {
-        id: "clippy-worker",
-        deps: &["fetch"],
-        env: EnvMode::PackageUnification,
-        action: Action::Commands(&[Step { program: "cargo", args: &["clippy", "--locked", "-p", "zirbana-worker", "--all-targets"] }]),
-    },
-    TaskSpec {
-        id: "clippy-stable",
-        deps: &["fetch"],
-        env: EnvMode::StableClippy,
-        action: Action::Commands(&[
-            Step { program: "cargo", args: &["check", "--locked", "-p", "zirbana-worker", "--all-targets"] },
-            Step { program: "cargo", args: &["check", "--locked", "-p", "zirbana-worker", "--all-targets", "--features", "postgres"] },
-        ]),
-    },
-    TaskSpec {
-        id: "dylint",
-        deps: &["fetch"],
-        env: EnvMode::Default,
-        action: Action::Commands(&[Step { program: "cargo", args: &["dylint", "--all", "--workspace", "--fail-on-no-libraries", "--", "--lib", "--bins", "--tests"] }]),
-    },
-    TaskSpec {
-        id: "doc",
-        deps: &["fetch"],
-        env: EnvMode::Default,
-        action: Action::Commands(&[Step { program: "cargo", args: &["doc", "--locked", "--workspace", "--no-deps", "--document-private-items"] }]),
-    },
-    TaskSpec { id: "deny", deps: &["fetch"], env: EnvMode::Default, action: Action::Commands(&[Step { program: "cargo", args: &["deny", "check", "-D", "warnings"] }]) },
-    TaskSpec { id: "shear", deps: &["fetch"], env: EnvMode::Default, action: Action::Commands(&[Step { program: "cargo", args: &["shear", "--deny-warnings"] }]) },
-    TaskSpec { id: "xtask", deps: &[], env: EnvMode::Default, action: Action::XtaskCheck },
-    TaskSpec {
-        id: "musl",
-        deps: &["fetch"],
-        env: EnvMode::Default,
-        action: Action::Commands(&[Step {
-            program: "cargo-zigbuild",
-            args: &["check", "--locked", "--workspace", "--all-targets", "--target", "x86_64-unknown-linux-musl", "--target", "aarch64-unknown-linux-musl"],
-        }]),
-    },
-    TaskSpec { id: "tombi", deps: &[], env: EnvMode::Default, action: Action::Commands(&[Step { program: "tombi", args: &["lint"] }]) },
-    TaskSpec { id: "pnpm", deps: &[], env: EnvMode::Default, action: Action::Commands(&[Step { program: "pnpm", args: &["install", "--frozen-lockfile"] }]) },
-    TaskSpec { id: "tsc", deps: &["pnpm"], env: EnvMode::Default, action: Action::Commands(&[Step { program: "pnpm", args: &["exec", "tsc", "--build", "tests/fixtures"] }]) },
-    TaskSpec { id: "oxlint", deps: &["tsc"], env: EnvMode::Default, action: Action::Commands(&[Step { program: "pnpm", args: OXLINT_ARGS }]) },
-    TaskSpec {
-        id: "actionlint",
-        deps: &[],
-        env: EnvMode::Default,
-        action: Action::Commands(&[
-            Step { program: "jactionlint", args: &["--strict-exit", "--no-online"] },
-            Step { program: "zizmor", args: &["--offline", "--min-severity", "medium", ".github"] },
-            Step { program: "gh-actions-lock", args: &["--verify-local"] },
-        ]),
-    },
-    TaskSpec { id: "uv", deps: &["fetch"], env: EnvMode::Default, action: Action::Commands(&[Step { program: "uv", args: &["sync", "--locked", "--package", "zirbana"] }]) },
-    TaskSpec {
-        id: "ruff",
-        deps: &["uv"],
-        env: EnvMode::Default,
-        action: Action::Commands(&[Step { program: "uv", args: &["run", "--no-sync", "--directory", "packages/python/zirbana", "ruff", "check"] }]),
-    },
-    TaskSpec {
-        id: "pytest",
-        deps: &["uv"],
-        env: EnvMode::Default,
-        action: Action::Commands(&[Step { program: "uv", args: &["run", "--no-sync", "--directory", "packages/python/zirbana", "pytest"] }]),
-    },
-    TaskSpec {
-        id: "ty",
-        deps: &["uv"],
-        env: EnvMode::Default,
-        action: Action::Commands(&[Step { program: "uv", args: &["run", "--no-sync", "--directory", "packages/python/zirbana", "ty", "check", "--project", "../../.."] }]),
-    },
-    TaskSpec {
-        id: "nextest-stable",
-        deps: &["fetch"],
-        env: EnvMode::StableCheck,
-        action: Action::Commands(&[
-            Step { program: "cargo", args: &["nextest", "run", "--locked", "-p", "zirbana-worker-tests"] },
-            Step { program: "cargo", args: &["nextest", "run", "--locked", "-p", "zirbana-worker-tests", "--features", "postgres"] },
-        ]),
-    },
-    TaskSpec {
-        id: "insta",
-        deps: &["fetch", "tsc", "uv"],
-        env: EnvMode::SyncedPython,
-        action: Action::Commands(&[Step { program: "cargo", args: &["insta", "test", "--workspace", "--test-runner", "nextest", "--check", "--unreferenced", "reject", "--disable-nextest-doctest"] }]),
-    },
-];
-
 // --- [MODELS] --------------------------------------------------------------------------
 
 struct Step {
     program: &'static str,
     args: &'static [&'static str],
+}
+
+impl Step {
+    fn run(&self, id: &'static str, root: &Path, env: &[(&'static str, OsString)]) -> Result<(), Failure> {
+        let Self { program, args } = *self;
+        let Output { status, stdout, stderr } = Command::new(program)
+            .args(args)
+            .current_dir(root)
+            .env_remove("UV_PROJECT_ENVIRONMENT")
+            .env_remove("UV_PROJECT")
+            .envs(env.iter().map(|(key, value)| (*key, value)))
+            .output()
+            .map_err(|source| Failure::Started { id, program, source })?;
+        status.success().then_some(()).ok_or_else(|| {
+            let streams = [stdout, stderr].map(String::from_utf8_lossy_owned);
+            let detail = streams.iter().map(|text| text.trim_end()).filter(|text| !text.is_empty()).collect::<Vec<_>>().join("\n");
+            Failure::Exited { id, program, arguments: args.join(" "), status, detail }
+        })
+    }
+}
+
+enum Action {
+    Commands(&'static [Step]),
+    Build(&'static [Step]),
+    XtaskCheck,
 }
 
 struct TaskSpec {
@@ -185,91 +100,78 @@ struct TaskSpec {
     action: Action,
 }
 
-#[derive(Debug)]
+impl TaskSpec {
+    const fn uses_target(&self) -> bool { matches!(self.action, Action::Build(_)) }
+
+    fn run(&self, root: &Path, tools: &Tools) -> TaskOutcome {
+        let started = Instant::now();
+        let result = match &self.action {
+            Action::Commands(steps) | Action::Build(steps) =>
+                self.env.environment(self.id, tools).map_err(NEVec::new).and_then(|env| steps.iter().map(|step| step.run(self.id, root, &env)).collect::<Validated<(), _>>().ok()),
+            Action::XtaskCheck => crate::run(crate::Command::Check, root).map_err(|source| NEVec::new(Failure::Check { id: self.id, source: Box::new(source) })),
+        };
+        TaskOutcome { duration_ms: started.elapsed().as_millis(), result }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct Tools {
     pub(crate) rustc: Option<PathBuf>,
     pub(crate) clippy_driver: Option<PathBuf>,
 }
 
+#[derive(Default)]
 struct DagState {
-    specs: BTreeMap<&'static str, &'static TaskSpec>,
-    remaining_deps: BTreeMap<&'static str, usize>,
-    dependents: BTreeMap<&'static str, Vec<&'static str>>,
-    ready: VecDeque<&'static TaskSpec>,
-    failed_tasks: BTreeSet<&'static str>,
-    reports: Vec<TaskReport>,
+    pending: Vec<&'static TaskSpec>,
+    reports: BTreeMap<&'static str, TaskReport>,
     failures: Vec<Failure>,
 }
 
 impl DagState {
-    fn new(specs: BTreeMap<&'static str, &'static TaskSpec>) -> Self {
-        let remaining_deps = specs.iter().map(|(&id, spec)| (id, spec.deps.len())).collect::<BTreeMap<_, _>>();
-        let mut dependents = specs.keys().map(|&id| (id, Vec::new())).collect::<BTreeMap<_, Vec<&'static str>>>();
-        for (dep, id) in TASKS.iter().filter(|spec| specs.contains_key(spec.id)).flat_map(|spec| spec.deps.iter().map(move |&dep| (dep, spec.id))) {
-            if let Some(list) = dependents.get_mut(dep) {
-                list.push(id);
-            }
+    fn record(&mut self, report: TaskReport, stream: &mut dyn Write) {
+        let TaskReport { id, status, duration_ms, diagnostics } = &report;
+        let printed = match status {
+            Status::Passed => writeln!(stream, "[PASS] {id} ({duration_ms} ms)"),
+            Status::Failed => writeln!(stream, "[FAIL] {id} ({duration_ms} ms)\n{}", diagnostics.join("\n")),
+            Status::Blocked => writeln!(stream, "[BLOCKED] {id} by {}", diagnostics.join(", ")),
+        };
+        match printed {
+            Ok(()) => (),
+            Err(source) if source.kind() == io::ErrorKind::BrokenPipe => (),
+            Err(source) => self.failures.push(Failure::Progress { id, source }),
         }
-        let ready = TASKS.iter().filter(|spec| remaining_deps.get(spec.id) == Some(&0)).collect();
-        let capacity = specs.len();
-        Self { specs, remaining_deps, dependents, ready, failed_tasks: BTreeSet::new(), reports: Vec::with_capacity(capacity), failures: Vec::new() }
+        self.reports.insert(*id, report);
     }
 
-    fn unlock_dependents(&mut self, id: &'static str) {
-        let Some(children) = self.dependents.get(id) else { return };
-        for &child in children {
-            let Some(count) = self.remaining_deps.get_mut(child) else { continue };
-            *count -= 1;
-            if *count == 0
-                && let Some(&spec) = self.specs.get(child)
-            {
-                self.ready.push_back(spec);
-            }
-        }
-    }
-
-    fn record_skip<WErr>(&mut self, id: &'static str, stderr: &mut WErr)
-    where WErr: Write {
-        self.failed_tasks.insert(id);
-        let detail = "dependency failed";
-        drop(writeln!(stderr, "[BLOCKED] {id}: {detail}"));
-        self.reports.push(TaskReport { id, status: Status::Blocked, duration_ms: 0, stderr_tail: detail.to_owned() });
-        self.unlock_dependents(id);
-    }
-
-    fn next_runnable<WErr>(&mut self, stderr: &mut WErr) -> Option<&'static TaskSpec>
-    where WErr: Write {
-        while let Some(spec) = self.ready.pop_front() {
-            if !spec.deps.iter().any(|dep| self.failed_tasks.contains(*dep)) {
+    fn next_runnable(&mut self, target_busy: bool, stderr: &mut dyn Write) -> Option<&'static TaskSpec> {
+        loop {
+            let spec = self.pending.extract_if(.., |spec| (!target_busy || !spec.uses_target()) && spec.deps.iter().all(|dep| self.reports.contains_key(dep))).next()?;
+            let blocked = spec.deps.iter().filter_map(|dep| self.reports.get(dep)).filter(|report| report.status != Status::Passed).map(|report| report.id.to_owned()).collect::<Vec<_>>();
+            if blocked.is_empty() {
                 return Some(spec);
             }
-            self.record_skip(spec.id, stderr);
+            self.record(TaskReport { id: spec.id, status: Status::Blocked, duration_ms: 0, diagnostics: blocked }, stderr);
         }
-        None
     }
 
-    fn record_outcome<WOut, WErr>(&mut self, outcome: TaskOutcome, stdout: &mut WOut, stderr: &mut WErr)
-    where
-        WOut: Write,
-        WErr: Write,
-    {
-        let TaskOutcome { id, duration_ms, result } = outcome;
-        let (status, stderr_tail) = match result {
-            Ok(()) => {
-                drop(writeln!(stdout, "[PASS] {id} ({duration_ms} ms)"));
-                (Status::Passed, String::new())
-            }
-            Err(failures) => {
-                self.failed_tasks.insert(id);
-                drop(writeln!(stderr, "[FAIL] {id} ({duration_ms} ms)"));
-                let detail = failures.iter().map(|failure| std::error::Report::new(failure).to_string()).collect::<Vec<_>>().join("\n");
-                self.failures.extend(failures);
-                (Status::Failed, detail)
-            }
-        };
-        self.reports.push(TaskReport { id, status, duration_ms, stderr_tail });
-        self.unlock_dependents(id);
+    fn record_outcome(&mut self, id: &'static str, outcome: TaskOutcome, stdout: &mut dyn Write, stderr: &mut dyn Write) {
+        let TaskOutcome { duration_ms, result } = outcome;
+        let Err(failures) = result else { return self.record(TaskReport { id, status: Status::Passed, duration_ms, diagnostics: Vec::new() }, stdout) };
+        let diagnostics = failures
+            .iter()
+            .map(|failure| {
+                let cause = std::error::Report::new(failure);
+                let Failure::Exited { id: _, program: _, arguments: _, status: _, detail } = failure else { return cause.to_string() };
+                format!("{cause}\n{detail}")
+            })
+            .collect();
+        self.failures.extend(failures);
+        self.record(TaskReport { id, status: Status::Failed, duration_ms, diagnostics }, stderr);
     }
+}
+
+impl From<Failure> for XtaskError {
+    fn from(value: Failure) -> Self { Self::Gate(NEVec::new(value)) }
 }
 
 #[derive(Debug, Serialize)]
@@ -277,7 +179,7 @@ struct TaskReport {
     id: &'static str,
     status: Status,
     duration_ms: u128,
-    stderr_tail: String,
+    diagnostics: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -287,7 +189,6 @@ struct Report {
 }
 
 struct TaskOutcome {
-    id: &'static str,
     duration_ms: u128,
     result: Result<(), NEVec<Failure>>,
 }
@@ -300,16 +201,18 @@ pub enum Failure {
     UnknownTask { name: String },
     #[error("gate task `{id}` failed to start `{program}`")]
     Started { id: &'static str, program: &'static str, source: io::Error },
-    #[error("gate task `{id}`: `{program} {arguments}` exited with {status}\n{detail}")]
+    #[error("gate task `{id}`: `{program} {arguments}` exited with {status}")]
     Exited { id: &'static str, program: &'static str, arguments: String, status: ExitStatus, detail: String },
-    #[error("gate task `{id}` failed: {detail}")]
-    Check { id: &'static str, detail: String },
+    #[error("gate task `{id}` failed")]
+    Check { id: &'static str, source: Box<XtaskError> },
     #[error("gate task `{id}` requires `{variable}`; enter the project dev shell")]
     MissingTool { id: &'static str, variable: &'static str },
     #[error("could not schedule all gate tasks")]
     Schedule,
     #[error("gate task `{id}` worker panicked")]
-    Panicked { id: &'static str },
+    Panicked { id: &'static str, source: JoinError },
+    #[error("could not report progress for gate task `{id}`")]
+    Progress { id: &'static str, source: io::Error },
     #[error("could not write gate report `{path}`", path = path.display())]
     Report { path: PathBuf, source: io::Error },
     #[error("could not encode gate report")]
@@ -318,142 +221,136 @@ pub enum Failure {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn tail_lines(text: &str, max_lines: usize) -> String {
-    let mut lines = text.lines().rev().take(max_lines).collect::<Vec<_>>();
-    lines.reverse();
-    lines.join("\n")
-}
+pub(crate) fn run_gate(only: &[String], json_report: Option<&Path>, tools: &Tools, root: &Path, stdout: &mut dyn Write, stderr: &mut dyn Write) -> Result<(), XtaskError> {
+    const TASKS: &[TaskSpec] = &[
+        TaskSpec { id: "fetch", deps: &[], env: EnvMode::Default, action: Action::Commands(&[Step { program: "cargo", args: &["fetch", "--locked"] }]) },
+        TaskSpec { id: "pnpm", deps: &[], env: EnvMode::Default, action: Action::Commands(&[Step { program: "pnpm", args: &["install", "--frozen-lockfile"] }]) },
+        TaskSpec { id: "uv", deps: &["fetch"], env: EnvMode::Default, action: Action::Build(&[Step { program: "dev-setup", args: &["uv"] }]) },
+        TaskSpec { id: "tsc", deps: &["pnpm"], env: EnvMode::Default, action: Action::Commands(&[Step { program: "pnpm", args: &["exec", "tsc", "--build", "tests/fixtures", "live-tests"] }]) },
+        TaskSpec { id: "oxlint", deps: &["tsc"], env: EnvMode::Default, action: Action::Commands(&[Step { program: "pnpm", args: &["exec", "oxlint"] }]) },
+        TaskSpec {
+            id: "ruff",
+            deps: &["uv"],
+            env: EnvMode::SyncedPython,
+            action: Action::Commands(&[Step { program: "uv", args: &["run", "--directory", "packages/python/zirbana", "ruff", "check"] }]),
+        },
+        TaskSpec {
+            id: "ty",
+            deps: &["uv"],
+            env: EnvMode::SyncedPython,
+            action: Action::Commands(&[Step { program: "uv", args: &["run", "--directory", "packages/python/zirbana", "ty", "check", "--project", "../../.."] }]),
+        },
+        TaskSpec { id: "pytest", deps: &["uv"], env: EnvMode::SyncedPython, action: Action::Commands(&[Step { program: "uv", args: &["run", "--directory", "packages/python/zirbana", "pytest"] }]) },
+        TaskSpec {
+            id: "insta",
+            deps: &["fetch", "tsc", "uv"],
+            env: EnvMode::SyncedPython,
+            action: Action::Build(&[Step {
+                program: "cargo",
+                args: &["insta", "test", "--workspace", "--test-runner", "nextest", "--check", "--unreferenced", "reject", "--disable-nextest-doctest"],
+            }]),
+        },
+        TaskSpec { id: "fmt", deps: &[], env: EnvMode::Default, action: Action::Commands(&[Step { program: "cargo", args: &["fmt", "--all", "--check"] }]) },
+        TaskSpec { id: "xtask", deps: &[], env: EnvMode::Default, action: Action::XtaskCheck },
+        TaskSpec {
+            id: "actionlint",
+            deps: &[],
+            env: EnvMode::Default,
+            action: Action::Commands(&[
+                Step { program: "jactionlint", args: &["--strict-exit", "--no-online"] },
+                Step { program: "zizmor", args: &["--offline", "--min-severity", "medium", ".github"] },
+                Step { program: "gh-actions-lock", args: &["--verify-local"] },
+            ]),
+        },
+        TaskSpec { id: "tombi", deps: &[], env: EnvMode::Default, action: Action::Commands(&[Step { program: "tombi", args: &["lint"] }]) },
+        TaskSpec { id: "deny", deps: &["fetch"], env: EnvMode::Default, action: Action::Commands(&[Step { program: "cargo", args: &["deny", "check", "-D", "warnings"] }]) },
+        TaskSpec { id: "shear", deps: &["fetch"], env: EnvMode::Default, action: Action::Commands(&[Step { program: "cargo", args: &["shear", "--deny-warnings"] }]) },
+        TaskSpec { id: "clippy", deps: &["fetch"], env: EnvMode::Default, action: Action::Build(&[Step { program: "cargo", args: &["clippy", "--locked", "--workspace", "--all-targets"] }]) },
+        TaskSpec {
+            id: "clippy-worker",
+            deps: &["fetch"],
+            env: EnvMode::PackageUnification,
+            action: Action::Build(&[Step { program: "cargo", args: &["clippy", "--locked", "-p", "zirbana-worker", "--all-targets"] }]),
+        },
+        TaskSpec {
+            id: "clippy-stable",
+            deps: &["fetch"],
+            env: EnvMode::StableClippy,
+            action: Action::Build(&[
+                Step { program: "cargo", args: &["check", "--locked", "-p", "zirbana-worker", "--all-targets"] },
+                Step { program: "cargo", args: &["check", "--locked", "-p", "zirbana-worker", "--all-targets", "--features", "postgres"] },
+            ]),
+        },
+        TaskSpec {
+            id: "nextest-stable",
+            deps: &["fetch"],
+            env: EnvMode::StableCheck,
+            action: Action::Build(&[
+                Step { program: "cargo", args: &["nextest", "run", "--locked", "-p", "zirbana-worker-tests"] },
+                Step { program: "cargo", args: &["nextest", "run", "--locked", "-p", "zirbana-worker-tests", "--features", "postgres"] },
+            ]),
+        },
+        TaskSpec {
+            id: "dylint",
+            deps: &["fetch"],
+            env: EnvMode::Default,
+            action: Action::Commands(&[Step { program: "cargo", args: &["dylint", "--all", "--workspace", "--fail-on-no-libraries", "--", "--lib", "--bins", "--tests"] }]),
+        },
+        TaskSpec {
+            id: "doc",
+            deps: &["fetch"],
+            env: EnvMode::Default,
+            action: Action::Build(&[Step { program: "cargo", args: &["doc", "--locked", "--workspace", "--no-deps", "--document-private-items"] }]),
+        },
+        TaskSpec {
+            id: "musl",
+            deps: &["fetch"],
+            env: EnvMode::Default,
+            action: Action::Build(&[Step {
+                program: "cargo-zigbuild",
+                args: &["check", "--locked", "--workspace", "--all-targets", "--target", "x86_64-unknown-linux-musl", "--target", "aarch64-unknown-linux-musl"],
+            }]),
+        },
+    ];
 
-fn env_overrides(id: &'static str, mode: EnvMode, tools: &Tools) -> Result<Vec<(&'static str, OsString)>, Failure> {
-    let require = |path: Option<&Path>, variable| path.filter(|path| !path.as_os_str().is_empty()).map_or(Err(Failure::MissingTool { id, variable }), |path| Ok(path.as_os_str().to_owned()));
-    let package = || ("CARGO_RESOLVER_FEATURE_UNIFICATION", OsString::from("package"));
-    match mode {
-        EnvMode::Default => Ok(Vec::new()),
-        EnvMode::PackageUnification => Ok(vec![package()]),
-        EnvMode::SyncedPython => Ok(vec![("UV_NO_SYNC", OsString::from("1"))]),
-        EnvMode::StableCheck | EnvMode::StableClippy => {
-            let rustc = require(tools.rustc.as_deref(), "RUSTC_STABLE")?;
-            let mut vars = vec![("RUSTC", rustc), ("CARGO_ENCODED_RUSTFLAGS", OsString::new()), ("CARGO_BUILD_FINGERPRINT", OsString::from("mtime")), package()];
-            if mode == EnvMode::StableClippy {
-                vars.push(("RUSTC_WORKSPACE_WRAPPER", require(tools.clippy_driver.as_deref(), "CLIPPY_DRIVER_STABLE")?));
-            } else {
-                vars.push(("INSTA_UPDATE", OsString::from("no")));
-            }
-            Ok(vars)
+    let mut selected = BTreeSet::new();
+    let mut pending = only.iter().map(|raw| raw.trim()).collect::<Vec<_>>();
+    while let Some(name) = pending.pop() {
+        let task = TASKS.iter().find(|spec| spec.id == name).ok_or_else(|| Failure::UnknownTask { name: name.to_owned() })?;
+        if selected.insert(task.id) {
+            pending.extend(task.deps);
         }
     }
-}
+    let mut state = DagState { pending: TASKS.iter().filter(|spec| only.is_empty() || selected.contains(spec.id)).collect(), ..DagState::default() };
+    let max_workers = thread::available_parallelism().map(NonZero::get)?;
 
-fn run_step(id: &'static str, step: &Step, root: &Path, env: &[(&'static str, OsString)]) -> Result<(), Failure> {
-    let output = ProcessCommand::new(step.program).args(step.args).current_dir(root).envs(env.iter().map(|(key, value)| (*key, value))).output().map_err(|source| Failure::Started {
-        id,
-        program: step.program,
-        source,
-    })?;
-    if output.status.success() {
-        return Ok(());
-    }
-    let detail = [String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)];
-    Err(Failure::Exited { id, program: step.program, arguments: step.args.join(" "), status: output.status, detail: tail_lines(&detail.join("\n"), 40) })
-}
-
-fn execute_task(spec: &TaskSpec, root: &Path, tools: &Tools) -> TaskOutcome {
-    catch_unwind(|| {
-        let started = Timestamp::now();
-        let result = match &spec.action {
-            Action::Commands(steps) =>
-                env_overrides(spec.id, spec.env, tools).map_err(NEVec::new).and_then(|env| steps.iter().map(|step| run_step(spec.id, step, root, &env)).collect::<Validated<(), _>>().ok()),
-            Action::XtaskCheck => crate::run(Command::Check, root).map_err(|error| NEVec::new(Failure::Check { id: spec.id, detail: std::error::Report::new(&error).to_string() })),
-        };
-        let duration_ms = Timestamp::now().duration_since(started).unsigned_abs().as_millis();
-        TaskOutcome { id: spec.id, duration_ms, result }
-    })
-    .unwrap_or_else(|_| TaskOutcome { id: spec.id, duration_ms: 0, result: Err(NEVec::new(Failure::Panicked { id: spec.id })) })
-}
-
-fn selected_tasks(only: &[String]) -> Result<BTreeMap<&'static str, &'static TaskSpec>, Failure> {
-    let by_id = TASKS.iter().map(|spec| (spec.id, spec)).collect::<BTreeMap<_, _>>();
-    if only.is_empty() {
-        return Ok(by_id);
-    }
-    let mut selected = BTreeMap::new();
-    let mut stack = Vec::new();
-    for raw in only {
-        let name = raw.trim();
-        let Some(&spec) = by_id.get(name) else {
-            return Err(Failure::UnknownTask { name: name.to_owned() });
-        };
-        if selected.insert(spec.id, spec).is_none() {
-            stack.push(spec);
-        }
-    }
-    while let Some(spec) = stack.pop() {
-        for &dep in spec.deps {
-            let &dependency = by_id.get(dep).ok_or(Failure::Schedule)?;
-            if selected.insert(dep, dependency).is_none() {
-                stack.push(dependency);
-            }
-        }
-    }
-    Ok(selected)
-}
-
-pub(crate) fn run_gate<WOut, WErr>(only: &[String], json_report: Option<&Path>, tools: &Tools, root: &Path, stdout: &mut WOut, stderr: &mut WErr) -> Result<(), XtaskError>
-where
-    WOut: Write,
-    WErr: Write,
-{
-    let selected = selected_tasks(only).map_err(|failure| XtaskError::Gate(NEVec::new(failure)))?;
-    let mut state = DagState::new(selected);
-    let max_workers = thread::available_parallelism().map_or(4_usize, NonZero::get);
-    let total = state.specs.len();
-
-    thread::scope(|scope| {
-        let (sender, receiver) = mpsc::channel::<TaskOutcome>();
-        let mut in_flight = 0_usize;
-        let mut handles = BTreeMap::new();
-
-        while state.reports.len() < total {
-            while in_flight < max_workers
-                && let Some(spec) = state.next_runnable(stderr)
+    Builder::new_current_thread().build()?.block_on(async {
+        // Cargo locks the same target directory for these builds. Dylint uses its own.
+        let mut workers = JoinMap::new();
+        loop {
+            while workers.len() < max_workers
+                && let Some(spec) = state.next_runnable(workers.keys().any(|&(_, building)| building), stderr)
             {
-                let id = spec.id;
-                let tx = sender.clone();
-                let handle = scope.spawn(move || drop(tx.send(execute_task(spec, root, tools))));
-                handles.insert(id, handle);
-                in_flight += 1;
+                let (root, tools) = (root.to_owned(), tools.clone());
+                workers.spawn_blocking((spec.id, spec.uses_target()), move || spec.run(&root, &tools));
             }
-
-            if in_flight == 0 {
-                state.failures.extend((state.reports.len() != total).then_some(Failure::Schedule));
-                break;
-            }
-
-            let Ok(outcome) = receiver.recv() else {
-                state.failures.push(Failure::Schedule);
-                break;
-            };
-            in_flight -= 1;
-            if let Some(handle) = handles.remove(outcome.id)
-                && handle.join().is_err()
-            {
-                state.failures.push(Failure::Panicked { id: outcome.id });
-            }
-            state.record_outcome(outcome, stdout, stderr);
+            let Some(((id, _), result)) = workers.join_next().await else { break };
+            let outcome = result.unwrap_or_else(|source| TaskOutcome { duration_ms: 0, result: Err(NEVec::new(Failure::Panicked { id, source })) });
+            state.record_outcome(id, outcome, stdout, stderr);
         }
     });
+    state.failures.extend((!state.pending.is_empty()).then_some(Failure::Schedule));
 
-    if let Some(path) = json_report {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs_err::create_dir_all(parent).map_err(|source| XtaskError::Gate(NEVec::new(Failure::Report { path: path.to_path_buf(), source })))?;
+    let write_report = |path: &Path| {
+        let report_error = |source| Failure::Report { path: path.to_path_buf(), source };
+        if let Some(parent) = path.parent().filter(|parent| !parent.is_empty()) {
+            fs_err::create_dir_all(parent).map_err(report_error)?;
         }
-        state.reports.sort_unstable_by_key(|row| row.id);
-        let mut json = serde_json::to_string_pretty(&Report { host: std::env::consts::OS, tasks: state.reports }).map_err(|source| XtaskError::Gate(NEVec::new(Failure::Encode(source))))?;
+        let mut json = serde_json::to_string_pretty(&Report { host: std::env::consts::OS, tasks: state.reports.into_values().collect() }).map_err(Failure::Encode)?;
         json.push('\n');
-        fs_err::write(path, json).map_err(|source| XtaskError::Gate(NEVec::new(Failure::Report { path: path.to_path_buf(), source })))?;
-    }
+        fs_err::write(path, json).map_err(report_error)
+    };
+    state.failures.extend(json_report.and_then(|path| write_report(path).err()));
 
     NEVec::try_from_vec(state.failures).map_or(Ok(()), |errors| Err(XtaskError::Gate(errors)))
 }

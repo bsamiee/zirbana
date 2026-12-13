@@ -10,11 +10,12 @@ use std::thread;
 
 use jsonrpsee_types::TwoPointZero;
 use rstest::rstest;
+use rustix::process::{Pid, Signal, kill_process};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sysexits::ExitCode;
-use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+use sysinfo::{Process, ProcessRefreshKind, ProcessesToUpdate, System};
 use tempfile::TempDir;
 use zirbana_docker::endpoint;
 use zirbana_document::{Os, SYSTEM, read};
@@ -287,7 +288,7 @@ fn serve_logs_each_label_it_holds_at_information(#[case] flags: &[&str], #[case]
 #[test]
 fn attach_holds_its_runners_label_and_serves_until_its_input_closes() -> io::Result<()> {
     let runner = || {
-        let parent = Pid::from_u32(parent_id());
+        let parent = sysinfo::Pid::from_u32(parent_id());
         let mut system = System::new().map_err(io::Error::other)?;
         system.refresh_processes_specifics(ProcessesToUpdate::Some(&[parent]), false, ProcessRefreshKind::nothing());
         let start = system.process(parent).map(Process::start_time).ok_or_else(|| io::Error::other(format!("no process {parent}")))?;
@@ -336,19 +337,27 @@ fn attach_starts_serve_and_reads_its_one_line(#[case] arranged: fn(&Path) -> io:
     let _docker = daemon(home.path())?;
     let lock = kept(EngineHome::User(home.path()), Own::SessionLock { version: VERSION });
     fs_err::create_dir_all(kept(EngineHome::User(home.path()), Own::In(Subfolder::Session)))?;
-    let _holding = arranged(&lock)?;
+    let holding = arranged(&lock)?;
     let mut attach = engine(home.path(), "attach").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let mut line = String::new();
     let read = attach.stdout.take().map(|stdout| BufReader::new(stdout).read_line(&mut line)).transpose();
     drop(attach.stdin.take());
     let ended = attach.wait_with_output()?;
-    let mut system = System::new().map_err(io::Error::other)?;
-    system.refresh_processes_specifics(ProcessesToUpdate::All, false, ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always));
-    let ended_serve = system.processes().values().filter(|process| process.cmd().iter().any(|word| *word == home.path().as_os_str())).map(Process::kill).collect::<Vec<_>>();
+    drop(holding);
+    let listening = match UnixStream::connect(socket(home.path())) {
+        Ok(peer) => {
+            let pid = peer.peer_cred()?.pid.and_then(Pid::from_raw).ok_or(io::ErrorKind::NotFound)?;
+            kill_process(pid, Signal::KILL)?;
+            fs_err::File::open(&lock)?.lock()?;
+            true
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error),
+    };
     let stderr = String::from_utf8_lossy(&ended.stderr).into_owned();
     read?;
-    let outcome = (ExitCode::try_from(ended.status), line.contains(r#""result":""#), lock.to_str().is_some_and(|named| stderr.contains(named)), ended_serve);
-    let want = if refused { (Ok(ExitCode::Protocol), false, true, Vec::new()) } else { (Ok(ExitCode::Ok), true, false, vec![true]) };
+    let outcome = (ExitCode::try_from(ended.status), line.contains(r#""result":""#), lock.to_str().is_some_and(|named| stderr.contains(named)), listening);
+    let want = if refused { (Ok(ExitCode::Protocol), false, true, false) } else { (Ok(ExitCode::Ok), true, false, true) };
     assert_eq!(outcome, want, "the exit, a printed hold, the lock its start names, and the `serve` it left: {line}{stderr}");
     Ok(())
 }

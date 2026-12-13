@@ -633,6 +633,7 @@ One version serves every package:
 - npm publishes per-platform packages before the package that depends on them. GitHub releases follow successful registry publication and attestation
 - Release is one GitHub Actions workflow written by hand, its per-platform packaging a matrix job, and no release tool's configuration exists
 - Release starts on a `v<version>` tag of a commit on `main` whose gate passed, and builds each engine platform on a hosted runner of that platform
+- Before publication, each native runner installs the release's wheel, npm tarballs, and NuGet package with uv, npm, pnpm, and .NET, then starts the installed engine
 - Engine release holds each platform's engine as `zirbana-<os>-<cpu>` beside `SHA256SUMS`
 - Registries npm, PyPI, and NuGet take the publishing job's OIDC token through a trusted publisher
 - GHCR takes the job's `GITHUB_TOKEN`, and Docker Hub a token of the repository's secrets
@@ -732,7 +733,7 @@ Worker library serves self-hosted backends and workers of any program, and runs 
 
 ## [07]-[REPOSITORY]
 
-One repository, `github.com/bsamiee/zirbana`, private under the MIT license of its `LICENSE`, holds one Cargo workspace at one version for the engine, the declaring packages, and the worker library. No workspace tool (Nx, Turbo, Bazel) sits above Cargo: each language's own tool builds its packages. Every name is an ordinary one that named Rust projects use.
+One repository, `github.com/bsamiee/zirbana`, under the MIT license of its `LICENSE`, holds one Cargo workspace at one version for the engine, the declaring packages, and the worker library. No workspace tool (Nx, Turbo, Bazel) sits above Cargo: each language's own tool builds its packages. Every name is an ordinary one that named Rust projects use.
 
 ### [07.1]-[TREE]
 

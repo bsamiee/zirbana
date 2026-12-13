@@ -45,7 +45,7 @@ pub async fn held(home: &Path, label: &Label) -> Result<(Framed<UnixStream, Line
         fs_err::tokio::create_dir_all(kept(EngineHome::User(home), Own::In(Subfolder::Logs))).await?;
         let log = fs_err::tokio::OpenOptions::new().create(true).append(true).open(kept(EngineHome::User(home), Own::Log { name: SESSION })).await?.into_std().await.into_file();
         let (writer, reader) = pipe::pipe().map_err(starting)?;
-        Command::new(env::current_exe().map_err(starting)?)
+        let mut child = Command::new(env::current_exe().map_err(starting)?)
             .args(["session", "serve", "--home"])
             .arg(home)
             .stdin(Stdio::null())
@@ -56,7 +56,10 @@ pub async fn held(home: &Path, label: &Label) -> Result<(Framed<UnixStream, Line
         let line = FramedRead::new(reader, codec()).next().await.transpose()?.ok_or(DeploymentError::Closed { exchange: Exchange::Start })?;
         match parsed::<&str>(&line, Exchange::Start)?.payload {
             ResponsePayload::Success(_) => UnixStream::connect(socket).await.map_err(|source| DeploymentError::Io { operation: Operation::Connect(socket.to_owned()), source }),
-            ResponsePayload::Error(answer) => Err(DeploymentError::Unserved { exchange: Exchange::Start, answer: answer.into_owned() }),
+            ResponsePayload::Error(answer) => {
+                child.wait().await.map_err(starting)?;
+                Err(DeploymentError::Unserved { exchange: Exchange::Start, answer: answer.into_owned() })
+            }
         }
     }
     let (socket, guard) = (kept(EngineHome::User(home), Own::Socket { version: VERSION }), kept(EngineHome::User(home), Own::SocketLock { version: VERSION }));
