@@ -42,11 +42,18 @@ pub async fn exec(run: &mut Run, document: &Document, app: &Name, command: &[OsS
         loop {
             let (ended, read) = tokio::select! {
                 biased;
-                () = exited.cancelled() => (true, rustix::io::read(from, spare_capacity(&mut buffer)).map_err(io::Error::from)),
+                () = exited.cancelled() => {
+                    let stopped: rustix::io::Result<()> = cfg_select! {
+                        target_os = "linux" => rustix::pty::ioctl_tiocgptpeer(from, OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)
+                            .and_then(|terminal| rustix::termios::tcflow(terminal, rustix::termios::Action::OOff)),
+                        _ => Ok(()),
+                    };
+                    (true, stopped.and_then(|()| rustix::io::read(from, spare_capacity(&mut buffer))).map_err(io::Error::from))
+                }
                 readiness = from.readable() => (false, readiness.and_then(|()| from.try_read_buf(&mut buffer))),
             };
             let last = match read {
-                Ok(count) => count == 0 || (ended && count < buffer.capacity()),
+                Ok(count) => count == 0 || (ended && cfg!(not(target_os = "linux")) && count < buffer.capacity()),
                 Err(error) if error.kind() == ErrorKind::WouldBlock => ended,
                 Err(error) if Errno::from_io_error(&error) == Some(Errno::IO) => true,
                 Err(source) => return Err(DeploymentError::Io { operation: Operation::Output, source }),

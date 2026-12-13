@@ -62,6 +62,9 @@ People reach a part by its port, and a saved client fails on a replaced port unt
 - One pseudo-terminal for all streams merges them and echoes typed input, where one each keeps them apart
 - Both relays end when the command ends, so a background descendant holding a pseudo-terminal keeps no `exec` open
 - Each relay reads its pseudo-terminal without blocking, and at the command's end reads what is still queued, so no output the command wrote is lost
+- Linux hands a terminal's output to its reader in steps, so a short read leaves output queued:
+  - At the command's end each relay stops its terminal's output with `tcflow`, which holds a background writer, and reads until nothing is queued
+- macOS reads the queue itself, so a short read empties it
 - Relays of a caller that stops reading keep reading and drop the output, so the command never blocks and `exec` keeps its status
 - Output a caller cannot take for a reason other than a closed reader is reported after the command ends, and `exec` keeps the command's status
 
