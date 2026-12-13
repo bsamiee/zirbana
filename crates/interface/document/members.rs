@@ -1,7 +1,7 @@
 use core::num::NonZero;
 use std::collections::BTreeMap;
 
-use nonempty_collections::{IntoNonEmptyIterator as _, NESlice, NEVec, NonEmptyIterator as _};
+use nonempty_collections::{IntoNonEmptyIterator as _, NEVec, NonEmptyIterator as _};
 use schemars::JsonSchema;
 use secrecy::{ExposeSecret as _, SecretSlice, SecretString};
 use serde::Deserialize;
@@ -106,24 +106,14 @@ pub struct Interface {
     pub properties: &'static [Property],
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Pin {
-    Published { reference: &'static str, digest: &'static str },
-    Built(ImageBuild),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ImageBuild {
-    pub repositories: NESlice<'static, &'static str>,
-    pub base: &'static str,
-    pub toolchain: &'static str,
-    pub epoch: u64,
-    pub platforms: &'static [(&'static str, Digests)],
-    pub dockerfile: &'static str,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pin {
+    pub reference: &'static str,
+    pub digest: &'static str,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Digests<D = &'static str> {
+pub struct Digests<D> {
     pub manifest: D,
     pub config: D,
 }
@@ -264,12 +254,12 @@ pub const fn digest(reference: &str) -> Option<&str> {
 pub const fn pin(member: Member) -> Pin {
     const fn published(reference: &'static str) -> Option<Pin> {
         match digest(reference) {
-            Some(digest) => Some(Pin::Published { reference, digest }),
+            Some(digest) => Some(Pin { reference, digest }),
             None => None,
         }
     }
     match member {
-        Member::Postgres => Pin::Built(postgres::IMAGE_BUILD),
+        Member::Postgres => const { published(postgres::PIN).unwrap() },
         Member::Valkey => const { published(valkey::PIN).unwrap() },
         Member::Seaweedfs => const { published(seaweedfs::PIN).unwrap() },
         Member::Rustfs => const { published(rustfs::PIN).unwrap() },
@@ -285,7 +275,7 @@ pub const fn major(member: Member) -> NonZero<u16> {
         NonZero::new(major)
     }
     match member {
-        Member::Postgres => const { majored(postgres::IMAGE_BUILD.repositories.first()).unwrap() },
+        Member::Postgres => const { majored(postgres::PIN).unwrap() },
         Member::Valkey => const { majored(valkey::PIN).unwrap() },
         Member::Seaweedfs => const { majored(seaweedfs::PIN).unwrap() },
         Member::Rustfs => const { majored(rustfs::PIN).unwrap() },

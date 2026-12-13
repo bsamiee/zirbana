@@ -62,14 +62,12 @@ filter           = """
 test(/^(fixture_gives_each_test_a_database|up_serves_an_app)::/)
 | binary_id(/^zirbana-live-tests::(database_share_holds_its_grants|parts_start_under_up|queue_share_sends_once)$/)
 """
-slow-timeout     = { period = "120s", terminate-after = 5 } # PostgreSQL's case builds the member image, 30 to 90 s from nothing on arm64, then starts its part twice, each start gated by `pg_isready` and `PgBouncer`'s probe
-threads-required = "num-test-threads"                       # PostgreSQL's case pulls or builds the member image that the cases of group `image` remove, and one of them removed it between this case's build and its check on 2026-11-25
+slow-timeout     = { period = "120s", terminate-after = 5 } # PostgreSQL's case pulls the member image, then starts its part twice, each start gated by `pg_isready` and `PgBouncer`'s probe
+threads-required = "num-test-threads"                       # PostgreSQL's case pulls the member image that the cases of group `image` remove
 
 [[profile.live.overrides]]
-filter         = "binary_id(/^zirbana-live-tests::(member_image_reaches_one_digest|postgres_image_holds_its_extensions)$/)"
-slow-timeout   = { period = "120s", terminate-after = 15 } # A build from nothing took 30 to 100 s on arm64 and 103 to 484 s for amd64 under emulation, whose case builds twice
-success-output = "immediate"                               # The cases write each build's digest and time and the image's compressed size
-test-group     = "image"
+filter     = "binary_id(/^zirbana-live-tests::postgres_image_holds_its_extensions$/)"
+test-group = "image"
 
 [[profile.live.overrides]]
 filter         = """
@@ -90,6 +88,6 @@ slow-timeout   = { period = "60s", terminate-after = 5 } # The machine's pull th
 success-output = "immediate"                               # The case writes the time of the pull through the forward
 
 [test-groups]
-image = { max-threads = 1 } # The cases of the PostgreSQL image's extensions and of its digest build one image each and share its tag, so none of them overlaps another, and one build runs at a time, an app's among them
+image = { max-threads = 1 } # The cases of the PostgreSQL image's extensions remove the image they pull, so no case reading it overlaps them, and one build runs at a time
 sweep = { max-threads = 1 } # A sweep of `tend` reads every object of every session on this Docker, both cases of a session outliving its caller hold their runner's one label, and the parts `up` starts hold a session label no session process holds, so none of them overlaps another
 lima  = { max-threads = 1 } # Each case runs a Lima guest, and the cases of the trial of Lima alone each run one of 2 GiB and time it, so none of them overlaps another

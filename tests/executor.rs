@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::nonpoison::Mutex;
 
-use nonempty_collections::{NEVec, nev};
+use nonempty_collections::NEVec;
 use oci_spec::OciSpecError;
 use oci_spec::image::Digest;
 use proptest::collection::vec;
@@ -235,11 +235,7 @@ async fn local_plan_carries_each_copy_and_timer_then_its_images_its_containers_a
     let (orphan, cache, search) = (Change::Remove { name: "orphan".to_owned() }, Change::Unchanged { name: "cache".to_owned() }, Change::Remove { name: "search".to_owned() });
     let steps = Steps { prepared: vec![orphan], waves: vec![vec![cache], vec![search]], cleared: vec![] };
     let reference = format!("docker.io/library/{IMAGE}:18");
-    let image = Image {
-        name: IMAGE.to_owned(),
-        digest: "sha256:1111111111111111111111111111111111111111111111111111111111111111".parse::<Digest>()?,
-        routes: nev![ImageSource::Registry { reference, signer: None }],
-    };
+    let image = Image { name: IMAGE.to_owned(), digest: "sha256:1111111111111111111111111111111111111111111111111111111111111111".parse::<Digest>()?, source: ImageSource { reference, signer: None } };
     let daemons = [vec![job("db", removed()), job("cron", removed())], vec![job("api", Act::Unchanged), job("web", Act::Load(BTreeMap::new()))]];
     let outcome = carried(&drivers, const { NonZero::new(2).unwrap() }, install, Some((&drivers, vec![image], steps)), &daemons).await;
     let failed = failing.map_or(Ok(()), |call| Err(NEVec::new(Failed { call })));

@@ -20,7 +20,7 @@ Its interface is SQL of `pg_textsearch`:
 
 PostgreSQL with `pg_textsearch` 1.6.0 is the category's default and sole member:
 - `pg_textsearch` is Tiger Data's extension under the PostgreSQL License, supporting PostgreSQL 17, 18, and 19
-- PGDG builds `postgresql-19-pg-textsearch` 1.6.0 for amd64 and arm64, and the member's image installs it
+- Nixpkgs builds `pg_textsearch` for PostgreSQL 19 on amd64 and arm64, and the member's image holds it
 - It takes `pg_textsearch` in `shared_preload_libraries`, which every instance preloads from its first start, so a database creates it later with no restart
 - BM25 scores by term frequency, document length, and how rare a term is across the table, where PostgreSQL's own `ts_rank` holds no corpus statistics
 - Its index is transactional with the rows it covers, so a committed row is searchable at once and a rolled-back one never is

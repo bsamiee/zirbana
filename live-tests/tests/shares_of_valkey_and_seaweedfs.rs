@@ -155,7 +155,7 @@ impl Case<'_> {
         })
         .await?;
         let daemon = observe_daemon(docker).await?;
-        let pinned = wanting.iter().map(|(_, _, held)| Image::resolve(*held, &daemon)).collect::<Result<Vec<_>, _>>()?;
+        let pinned = wanting.iter().map(|(_, _, held)| Image::resolve(*held)).collect::<Vec<_>>();
         let formed = iter::zip(&wanting, iter::zip(&forms, &pinned)).map(|((name, kind, held), ((_, stated), pin))| {
             let kept = record.instances.get(name).ok_or_else(|| io::Error::other(format!("the store kept no record of {name}")))?;
             let services = stated.services(name, ServiceMode::Deployed, &kept.secrets).map_err(|missing| io::Error::other(format!("the store kept no secret {name} reads: {missing:?}")))?;

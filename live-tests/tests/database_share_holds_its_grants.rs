@@ -192,7 +192,7 @@ async fn begun(backend: &str, asks: &[(&'static str, CredentialKind)]) -> Result
     let kept = record.instances.get(&instance).ok_or_else(|| io::Error::other("the store kept no record of the instance"))?;
     let formed = stated.services(&instance, ServiceMode::Deployed, &kept.secrets).map_err(|missing| io::Error::other(format!("the store kept no secret the member reads: {missing:?}")))?;
     let daemon = observe_daemon(&docker).await?;
-    let pinned = Image::resolve(member, &daemon)?;
+    let pinned = Image::resolve(member);
     let formed = vec![Formed { instance: instance.clone(), image: pinned.selector(), category, member, services: formed, ports: &kept.ports }];
     let fronting = fronts(&formed)?;
     let (flags, upload) = fronted(&fronting.iter().map(|(name, port)| Front { name, port: *port }).collect::<Vec<_>>())?;

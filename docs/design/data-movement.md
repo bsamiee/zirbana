@@ -45,7 +45,7 @@ Catalog pulls send no credential, so each counts against the pulling daemon's ow
 - ECR Public allows 1 unauthenticated pull a second and 500 GB a month
 - GHCR and Quay publish no pull-count window
 - Pull by digest of an image a daemon holds counts nothing
-- Catalog pins name Docker Hub for ClickHouse's `clickhouse/clickhouse-server`, which neither GHCR nor ECR Public holds, and for the PostgreSQL image's route after GHCR
+- Catalog pins name Docker Hub for ClickHouse's `clickhouse/clickhouse-server`, which neither GHCR nor ECR Public holds
 - `postgres:19` exists outside Docker Hub only on `public.ecr.aws` and `mirror.gcr.io`
 
 ## [02]-[UPGRADES]

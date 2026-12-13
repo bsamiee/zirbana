@@ -9,8 +9,8 @@ PostgreSQL member uses no outside tool where the server does the job. PostgreSQL
 | [INDEX] | [CONCERN]                   | [PRESET]                                                                       | [DONE_BY]          |
 | :-----: | :-------------------------- | :----------------------------------------------------------------------------- | :----------------- |
 |  [01]   | Version                     | Major 19, held per instance until a writer states `major`                      | Member module      |
-|  [02]   | Image                       | One image per release, built from `postgres:19` with PGDG packages             | This repository    |
-|  [03]   | Extensions                  | Installed in the image, preloaded per instance, created per database           | PGDG packages      |
+|  [02]   | Image                       | One image per release, built by Nix on the `postgres:19` image                 | This repository    |
+|  [03]   | Extensions                  | Installed in the image, preloaded per instance, created per database           | Nixpkgs            |
 |  [04]   | Transport                   | TCP with SCRAM on a Docker network or the private network, vendor TLS hosted   | Server             |
 |  [05]   | Pooling                     | Transaction mode, with a direct endpoint beside it                             | PgBouncer          |
 |  [06]   | Roles                       | Migrator and runtime role under `structure`, one owning role without, a reader | Server             |
@@ -83,12 +83,12 @@ Extensions act at levels Pigsty keeps apart:
 
 Image holds, beside the server's own contrib extensions:
 
-| [INDEX] | [EXTENSION]     | [PACKAGE]                | [USE]                                                           |
-| :-----: | :-------------- | :----------------------- | :-------------------------------------------------------------- |
-|  [01]   | `vector`        | PGDG pgvector 0.8.7      | Vector index category                                           |
-|  [02]   | `postgis`       | PGDG PostGIS 3.7.0       | With `postgis_raster`, `postgis_sfcgal`, and `postgis_topology` |
-|  [03]   | `pg_partman`    | PGDG pg_partman 5.5.1    | Created on request, no worker preloaded, no queue reads it      |
-|  [04]   | `pg_textsearch` | PGDG pg_textsearch 1.6.0 | Search index category, preloaded                                |
+| [INDEX] | [EXTENSION]     | [PACKAGE]               | [USE]                                                           |
+| :-----: | :-------------- | :---------------------- | :-------------------------------------------------------------- |
+|  [01]   | `vector`        | Nixpkgs `pgvector`      | Vector index category                                           |
+|  [02]   | `postgis`       | Nixpkgs `postgis`       | With `postgis_raster`, `postgis_sfcgal`, and `postgis_topology` |
+|  [03]   | `pg_partman`    | Nixpkgs `pg_partman`    | Created on request, no worker preloaded, no queue reads it      |
+|  [04]   | `pg_textsearch` | Nixpkgs `pg_textsearch` | Search index category, preloaded                                |
 
 Rules of the list:
 - Member's extension list names every extension `pg_available_extension_versions` gives in the built image
@@ -323,11 +323,10 @@ Changes:
 - Changes that remove are applied after the old release stops and its bake ends, since an old release still reads what a removal drops
 
 Diff tool:
-- Apache-2.0 pgschema, built from its newest tag with major 19 added to `mapToEmbeddedPostgresVersion`
-- Release 2.0.0 refuses a 19 server at that map before any plan, and with 19 added it planned, applied, and named a dropped column and table on 19.0
+- Apache-2.0 pgschema at its newest tag, with major 19 added to `mapToEmbeddedPostgresVersion` by `nix/pgschema-postgres-19.patch`
+- Pgschema refuses a 19 server at that map before any plan, and 2.0.0 with 19 added planned, applied, and named a dropped column and table on 19.0
 - Pgschema release that maps 19 replaces the patch
-- Built from tag `v2.0.0` at its commit by Go 1.27.4 for the image's platform, and copied into it as `/usr/local/bin/pgschema`
-- Built into the member's image and run as a one-off container of the instance's image on the instance's network
+- Nix package of the image, built against PostgreSQL 19 and run as a one-off container of the instance's image on the instance's network
 - Its plan host is a helper container of the instance's own image and major, started for one plan with its end in a label, never the instance
 - Plan host takes the folder's SQL into a temporary schema and stub roles of its own, so planning reads the instance and writes nothing there
 - Helper creates each extension the request lists before the plan, since pgschema installs none on a plan host
@@ -343,59 +342,35 @@ Diff tool:
 
 ## [07]-[IMAGE]
 
-One image per release serves every instance, so a first `up` pulls one image and a fixture runs the server a deployment runs. The member module's Dockerfile builds it on `ARG BASE`, the `19` tag at its newest digest at each release, read from `public.ecr.aws/docker/library/postgres:19` at Docker Hub's index digest. Debian's snapshot archive and PGDG's `trixie-pgdg-archive` serve each package at an exact version, so a rebuild installs the same files:
+One image per release serves every instance, so a first `up` pulls one image and a fixture runs the server a deployment runs. `nix/postgres.nix` builds it as `packages.<system>.postgres-image` with `dockerTools.streamLayeredImage` over `public.ecr.aws/docker/library/postgres:19` pinned by digest, so the base's entrypoint, `initdb` run, `POSTGRES_PASSWORD`, and uid 999 hold. Flake's nixpkgs fixes each package, and `nix/postgres.nix` overrides one whose nixpkgs release trails upstream:
 
-| [INDEX] | [PACKAGE]                     | [VERSION]                 |
-| :-----: | :---------------------------- | :------------------------ |
-|  [01]   | `postgresql-19-pgvector`      | 0.8.7                     |
-|  [02]   | `postgresql-19-postgis-3`     | 3.7.0                     |
-|  [03]   | `postgresql-19-partman`       | 5.5.1                     |
-|  [04]   | `postgresql-19-pg-textsearch` | 1.6.0                     |
-|  [05]   | `pgbouncer`                   | 1.26.1                    |
-|  [06]   | `pgbackrest`                  | 2.60.1                    |
-|  [07]   | `pgschema`                    | 2.0.0, built from its tag |
+| [INDEX] | [PACKAGE]                                 | [SOURCE]                                                |
+| :-----: | :---------------------------------------- | :------------------------------------------------------ |
+|  [01]   | `postgresql_<major>.withPackages`         | Nixpkgs                                                 |
+|  [02]   | `pgvector`, `pg_partman`, `pg_textsearch` | Nixpkgs                                                 |
+|  [03]   | `postgis`                                 | Nixpkgs with `withSfcgal`, at its newest tag            |
+|  [04]   | `pgbouncer`                               | Nixpkgs                                                 |
+|  [05]   | `pgbackrest`                              | Nixpkgs at its newest tag                               |
+|  [06]   | `pgschema`                                | Nixpkgs at its newest tag, `pgschema-postgres-19.patch` |
+
+Image configuration:
+- `PATH` opens with the Nix closure's `bin` folders, so the entrypoint runs Nix's `initdb`, `pg_ctl`, `postgres`, and `psql`
+- `dockerTools` keeps the base's `Env` alone, so the image states `Entrypoint`, `Cmd`, `StopSignal`, `ExposedPorts`, and `Volumes` again
+- `LOCALE_ARCHIVE` names an `en_US.UTF-8` archive, since Nix's glibc reads no Debian locale
+- Base's `PGDATA`, `LANG`, and `PG_MAJOR` stay from its `Env`
 
 Build and publish:
-- Built at each release once per platform, `linux/amd64` and `linux/arm64`, by one BuildKit solve each
-- Each solve sets `SOURCE_DATE_EPOCH` of the release, `rewrite-timestamp`, and OCI media types
-- Its install step removes `var/cache/ldconfig/aux-cache`, `var/log/dpkg.log`, `var/log/alternatives.log`, and `var/log/apt/{history,term}.log`
-- Those files differed between builds of one input, and with them removed every build reached one digest
-- Platform images merge into one index, pushed unchanged to `ghcr.io/<owner>/zirbana-postgres` and `docker.io/<owner>/zirbana-postgres`
-- One build pushed to both registries, a `crane copy`, and a one-source `imagetools create` each kept one digest
-- Annotations added at a copy are part of the hashed bytes, so a copy adds none
-- Repositories are `ghcr.io/bsamiee/zirbana-postgres` and `docker.io/bsamiee/zirbana-postgres`, tag `19`
-- Personal namespaces hold a public image of a private repository, and a Docker Hub organization costs at least $30 a month
-- Copy keeps every digest, so a change of owner edits the pin's repository lines alone
-- GHCR's package is pushed private before the first release and made public once at it, by the owner
-- Package's visibility has no REST endpoint, a public package cannot become private, and a private one takes no keyless signature
-- GHCR denies an anonymous pull of a private package, so until the first release every computer builds the image
-- Docker-Sponsored Open Source is not applied for: it requires public source, and Docker Hub is reached only where GHCR fails
+- [Member-image workflow](../../.github/workflows/member-image.yml) builds on a native runner per flake system that defines `postgres-image`
+- Each platform image enters GHCR by manifest digest, and one OCI index annotated with its source repository joins them
+- Workflow attests the index digest, tags it, and opens a pull request writing that digest into `PIN` of the member's module
+- `nix/postgres.nix` reads repository and tag from `PIN`, and the tag picks `postgresql_<major>`, so `PIN` alone names the major
+- GHCR package is public, so every computer pulls the image with no credential
+- Package visibility has no REST endpoint, and a public package cannot become private
 
-Pin, a typed constant of the member's module:
-
-| [INDEX] | [FIELD]        | [HOLDS]                                                                      |
-| :-----: | :------------- | :--------------------------------------------------------------------------- |
-|  [01]   | `repositories` | Both repository names at `:19`, in pull order                                |
-|  [02]   | `base`         | `<reference>@<digest>` the local build passes as `BASE` and pulls first      |
-|  [03]   | `toolchain`    | Go image by digest that builds pgschema, passed as `TOOLCHAIN` and pulled    |
-|  [04]   | `epoch`        | Seconds of the release's `SOURCE_DATE_EPOCH`                                 |
-|  [05]   | `platforms`    | Each platform as Docker writes one, with its `manifest` and `config` digests |
-|  [06]   | Index digest   | Digest of the index a release merges                                         |
-
-Build with its attestations reaches a different index each time, since each build's attestation manifests differ, so the pin holds an index digest only once a release merges one, and a local build reaches the published platform digests under its release's epoch alone.
-
-Pull and create:
-1. Engine pulls its platform's manifest digest from each repository in turn
-2. It builds the member's Dockerfile by one BuildKit solve where neither answers, or where `--build` is given to `up`, `exec`, or `apply`
-3. Solve with no session fails `no active sessions` where an image it names is not held, so `image` pulls the base and the toolchain first
-4. Pulled or built image whose id differs from the pinned digest its image store names is refused, naming both
-5. Every container of the member is created from `sha256:<that digest>`, its body naming no repository
-
-Digest a store names is the platform manifest digest on the containerd image store and the config digest on a graph-driver store. A pull by a platform manifest digest gives an image id equal to it under containerd, and a create by `sha256:<digest>` runs where another registry's name answers no such image. Docker 29 on `overlay2` gives a pulled and a built image the config digest as id and answers `No such image` to a create by manifest digest, each store refuses the other's text, and a daemon that used a graph driver keeps it on Docker 29.
-
-The [member-image workflow](../../.github/workflows/member-image.yml) requests BuildKit provenance and an SBOM for each build. It publishes a GitHub build attestation for the verified GHCR index digest before updating release tags. The workflow compares each registry’s digest to that same index.
-
-The engine uses the digest in the release pin. Containerd rejects content that differs from the descriptor. The engine does not fetch attestations at startup.
+Pin is `PIN`, a `<repository>:19@<index digest>` constant of the member's module, read as every other member's pin:
+1. Engine pulls `PIN`, and the daemon takes its platform's image from the index
+2. Pulled image whose id and repository digests both lack the pinned digest is refused, naming both
+3. Every container of the member is created from `PIN`
 
 ## [08]-[FORMS]
 

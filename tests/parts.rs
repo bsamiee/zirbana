@@ -69,7 +69,7 @@ fn proxy() -> Service {
 fn kept(ports: &[(NonZero<u16>, u16)]) -> BTreeMap<NonZero<u16>, NonZero<u16>> { ports.iter().filter_map(|(container, host)| Some((*container, NonZero::new(*host)?))).collect() }
 
 fn formed<'record>(instance: &str, category: Category, member: Member, units: NEVec<Service>, ports: &'record BTreeMap<NonZero<u16>, NonZero<u16>>) -> Result<Formed<'record>, Failure> {
-    Ok(Formed { instance: Name::try_new(instance)?, image: Image::resolve(member, &daemon()?)?.selector(), category, member, services: units, ports })
+    Ok(Formed { instance: Name::try_new(instance)?, image: Image::resolve(member).selector(), category, member, services: units, ports })
 }
 
 fn assembled(project: &Project, formed: Vec<Formed<'_>>, containers: &[Container<Keep>]) -> Result<Result<Vec<NEVec<Wanted>>, NEVec<DockerError>>, Failure> {
@@ -91,7 +91,7 @@ fn parted(instance: &str, units: NEVec<Service>, ports: &[(NonZero<u16>, u16)], 
 
 #[test]
 fn each_unit_reaches_docker_under_its_alias_with_its_kept_port_its_stop_and_its_files() -> Result<(), Failure> {
-    let valkey = Image::resolve(Member::Valkey, &daemon()?)?;
+    let valkey = Image::resolve(Member::Valkey);
     let hashed = |body: ContainerCreateBody, labelled: HashMap<String, String>| -> Result<ContainerCreateBody, Failure> {
         let hash = config_hash(&body)?;
         Ok(ContainerCreateBody { labels: Some(iter::chain(labelled, [("zirbana.config-hash".to_owned(), hash)]).collect()), ..body })
@@ -244,7 +244,7 @@ fn parts_start_unit_by_unit_once_every_container_and_first_unit_is_ready() -> Re
     let search = search("", Os::Linux)?;
     let cache = parted("cache", nev![server(), pooler()], &[(SERVED, 49155), (POOLED, 49156)], &[])??;
     let queue = parted("queue", nev![server()], &[(SERVED, 49157)], &[])??;
-    let valkey = Image::resolve(Member::Valkey, &daemon()?)?;
+    let valkey = Image::resolve(Member::Valkey);
     let volume = |instance: &str| {
         let identity = format!("container:{instance}");
         Change::CreateVolume {
@@ -272,7 +272,7 @@ fn part_volume_is_kept_where_its_project_holds_it_and_refuses_the_plan_where_ano
     let cache = parted("cache", nev![server()], &[(SERVED, 49155)], &[])??;
     let held = |pairs: HashMap<String, String>| Volume { name: "zirbana.tools.local.cache".to_owned(), labels: pairs, ..Volume::default() };
     let own = held(labels([("zirbana.project", PROJECT), ("zirbana.name", "container:cache")]));
-    let valkey = Image::resolve(Member::Valkey, &daemon()?)?;
+    let valkey = Image::resolve(Member::Valkey);
     let pulls = vec![valkey.clone(), Image::from_reference(PIN, "sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93")];
     let steps = planned(&tools()?, &[], slice::from_ref(&cache), &ProjectObservation { networks: vec![owned()], volumes: vec![own], ..ProjectObservation::default() })?;
     assert_eq!((select_acquisitions(&steps, [&valkey]), steps.prepared), (pulls, Vec::new()), "the volume its project holds takes no create");

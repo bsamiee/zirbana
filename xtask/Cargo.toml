@@ -31,8 +31,6 @@ serde_path_to_error.workspace = true
 syn.workspace = true
 sysexits.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt", "time"] }
-tokio-util = { workspace = true, features = ["join-map"] }
 validated.workspace = true
 zirbana-codegen.workspace = true
 zirbana-document.workspace = true

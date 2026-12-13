@@ -6,7 +6,9 @@ on:
     push:
         branches: [main]
         paths:
-            - crates/interface/document/members/postgres.Dockerfile
+            - nix/postgres.nix
+            - nix/pgschema-postgres-19.patch
+            - flake.lock
             - crates/interface/document/members/postgres.rs
     workflow_dispatch: {}
 
@@ -25,327 +27,152 @@ defaults:
 # --- [JOBS] -----------------------------------------------------------------------------
 
 jobs:
-    # --- [PIN]
+    # --- [PLAN]
 
-    pin:
-        name: Pin
+    plan:
+        name: Plan
         if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
-        runs-on: ubuntu-26.04
-        timeout-minutes: 30
+        runs-on: ${{ fromJSON(vars.CI_RUNNERS)['x86_64-linux'].runner }}
+        timeout-minutes: 20
+        permissions:
+            contents: read
+        outputs:
+            image: ${{ steps.image.outputs.image }}
+        steps:
+            - &checkout
+              name: Check out repository
+              uses: actions/checkout@v7.0.1
+              timeout-minutes: &net 5
+              with:
+                  persist-credentials: false
+            - &nix
+              id: nix
+              name: Setup Nix environment
+              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@cda5c72d6aab19b3bec782d3fa54809b56a0465b # main
+              timeout-minutes: 15
+              with:
+                  # jactionlint ignore=secrets-outside-env
+                  cache-access-key: ${{ secrets.NIX_CACHE_R2_ACCESS_KEY }}
+                  # jactionlint ignore=secrets-outside-env
+                  cache-secret-key: ${{ secrets.NIX_CACHE_R2_SECRET_KEY }}
+                  # jactionlint ignore=secrets-outside-env
+                  cache-signing-key: ${{ secrets.NIX_CACHE_SIGNING_KEY }}
+                  dev-shell: ${{ case(github.job == 'plan', '', 'ci-regctl') }}
+            - id: image
+              name: Read the systems, name, and tag of the image from the flake
+              env:
+                  APPLY: >-
+                      packages: let
+                        systems = builtins.filter (system: packages.${system} ? postgres-image) (builtins.attrNames packages);
+                        image = packages.${builtins.head systems}.postgres-image;
+                      in { inherit systems; name = image.imageName; tag = image.imageTag; }
+              run: printf 'image=%s\n' "$(nix eval --json .#packages --apply "$APPLY")" >>"$GITHUB_OUTPUT"
+
+    # --- [BUILD]
+
+    build:
+        name: Build ${{ matrix.system }}
+        needs: plan
+        strategy:
+            fail-fast: false
+            matrix:
+                system: ${{ fromJSON(needs.plan.outputs.image).systems }}
+        runs-on: ${{ fromJSON(vars.CI_RUNNERS)[matrix.system].runner }}
+        timeout-minutes: ${{ fromJSON(vars.CI_RUNNERS)[matrix.system].timeout }}
         environment: &registry
             name: registry
             deployment: false
         permissions:
             contents: read
-            id-token: write # authenticates reads from the Nix cache
-        outputs:
-            base: ${{ steps.pin.outputs.base }}
-            toolchain: ${{ steps.pin.outputs.toolchain }}
-            epoch: ${{ steps.pin.outputs.epoch }}
-            names: ${{ steps.pin.outputs.names }}
-            references: ${{ steps.pin.outputs.references }}
+            packages: write # pushes the platform image to GHCR by digest
+        env: &image
+            NAME: ${{ fromJSON(needs.plan.outputs.image).name }}
+            TAG: ${{ fromJSON(needs.plan.outputs.image).tag }}
         steps:
-            - &checkout
-              name: Check out repository
-              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-              timeout-minutes: &net 5
-              with:
-                  persist-credentials: false
-            - name: Setup Nix environment
-              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@9553a20fbcf0372f278fb9e822cbdc75addc5c64 # main
-              timeout-minutes: 15
-              with:
-                  server-url: ${{ vars.NIKS3_SERVER_URL }}
-                  dev-shell: ci-member-pins
-            - id: pin
-              name: Build static xtask and read pinned image inputs
-              run: |
-                  CARGO_RESOLVER_FEATURE_UNIFICATION=package cargo zigbuild --locked --release --package xtask --target x86_64-unknown-linux-musl
-                  target/x86_64-unknown-linux-musl/release/xtask member-image \
-                    | jq -er '.names |= join(",") | .references |= join(",") | to_entries[] | "\(.key)=\(.value)"' \
-                    >>"$GITHUB_OUTPUT"
-            - name: Upload static xtask binary
-              uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-              timeout-minutes: *net
-              with:
-                  name: xtask-musl
-                  path: target/x86_64-unknown-linux-musl/release/xtask
-                  if-no-files-found: error
-                  retention-days: 1
-                  overwrite: true
-
-    # --- [BUILD]
-
-    build:
-        name: Build ${{ matrix.arch }}
-        needs: pin
-        strategy: &native
-            fail-fast: false
-            matrix:
-                include:
-                    - arch: amd64
-                      runner: ubuntu-26.04
-                    - arch: arm64
-                      runner: ubuntu-26.04-arm
-        runs-on: ${{ matrix.runner }}
-        timeout-minutes: 60
-        environment: *registry
-        permissions:
-            contents: read
-            id-token: write # exchanges the job's OIDC token for ECR Public's pull credential
-            packages: write # pushes to GHCR
-        steps:
-            - name: Check out member image definition
-              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-              timeout-minutes: *net
-              with:
-                  persist-credentials: false
-                  sparse-checkout: crates/interface/document/members
-            - name: Set up BuildKit builder
-              uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-              timeout-minutes: *net
-              with:
-                  driver: docker-container
-                  driver-opts: image=moby/buildkit:v0.29.0@sha256:0039c1d47e8748b5afea56f4e85f14febaf34452bd99d9552d2daa82262b5cc5 # The BuildKit the runner's Docker 29.4.2 embeds, whose solve the live test compares
-            - &ghcr
+            - *checkout
+            - *nix
+            - &login
               name: Log in to GHCR
-              uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-              timeout-minutes: *net
-              with:
-                  registry: ghcr.io
-                  username: ${{ github.actor }}
-                  password: ${{ github.token }}
-            - &hub
-              name: Log in to Docker Hub
-              uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-              timeout-minutes: *net
-              with:
-                  registry: docker.io
-                  username: ${{ vars.DOCKERHUB_USERNAME }}
-                  password: ${{ secrets.DOCKERHUB_TOKEN }}
-            - &aws
-              name: Configure AWS credentials
-              uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
-              timeout-minutes: *net
-              with:
-                  role-to-assume: ${{ vars.AWS_ECR_PUBLIC_ROLE_ARN }}
-                  aws-region: us-east-1
-            - &ecr
-              name: Log in to ECR Public
-              uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47 # v2.2.1
-              timeout-minutes: *net
-              with:
-                  registry-type: public
-            - id: build
-              name: Build and push member image by digest
-              uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-              with:
-                  context: crates/interface/document/members
-                  file: crates/interface/document/members/postgres.Dockerfile
-                  platforms: linux/${{ matrix.arch }}
-                  build-args: |-
-                      BASE=${{ needs.pin.outputs.base }}
-                      TOOLCHAIN=${{ needs.pin.outputs.toolchain }}
-                      SOURCE_DATE_EPOCH=${{ needs.pin.outputs.epoch }}
-                  no-cache: true
-                  provenance: mode=max
-                  sbom: true
-                  outputs: type=image,"name=${{ needs.pin.outputs.names }}",push-by-digest=true,name-canonical=true,push=true,rewrite-timestamp=true,oci-mediatypes=true
-            - name: Record built platform digest
-              run: |
-                  [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
-                  printf '%s\n' "$DIGEST" >"$RUNNER_TEMP/$ARCH"
               env:
-                  ARCH: ${{ matrix.arch }}
-                  DIGEST: ${{ steps.build.outputs.digest }}
-            - name: Upload platform digest
-              uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-              timeout-minutes: *net
-              with:
-                  name: digest-${{ matrix.arch }}
-                  path: ${{ runner.temp }}/${{ matrix.arch }}
-                  if-no-files-found: error
-                  overwrite: true
-
-    # --- [INDEX]
-
-    index:
-        name: Stage image index and prepare pin updates
-        needs: [pin, build]
-        runs-on: ubuntu-26.04
-        timeout-minutes: 30
-        environment: *registry
-        permissions:
-            contents: read
-            id-token: write # authenticates reads from the Nix cache
-            packages: write # stages the index in GHCR
-        outputs:
-            digest: ${{ steps.index.outputs.digest }}
-            repository: ${{ steps.index.outputs.repository }}
-            changed: ${{ steps.bump.outputs.changed }}
-        env:
-            NAMES: ${{ needs.pin.outputs.names }}
-        steps:
-            - *checkout
-            - *ghcr
-            - *hub
-            - &regctl
-              name: Setup Nix regctl environment
-              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@9553a20fbcf0372f278fb9e822cbdc75addc5c64 # main
-              timeout-minutes: 15
-              with:
-                  server-url: ${{ vars.NIKS3_SERVER_URL }}
-                  dev-shell: ci-regctl
-            - name: Download build digests and static xtask
-              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-              timeout-minutes: *net
-              with:
-                  pattern: '{digest-*,xtask-musl}'
-                  path: ${{ runner.temp }}/member-image
-            - id: index
-              name: Stage the same OCI index in each registry
-              run: |
-                  IFS=, read -ra names <<< "$NAMES"
-                  artifacts="$RUNNER_TEMP/member-image"
-                  amd64="$(<"$artifacts/digest-amd64/amd64")" arm64="$(<"$artifacts/digest-arm64/arm64")"
-                  [[ "$amd64" =~ ^sha256:[a-f0-9]{64}$ && "$arm64" =~ ^sha256:[a-f0-9]{64}$ && "$amd64" != "$arm64" ]]
-                  index="$RUNNER_TEMP/index.json"
-                  body="$(docker buildx imagetools create --dry-run --annotation "index:org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "${names[0]}@$amd64" "${names[0]}@$arm64")"
-                  printf '%s' "$body" >"$index"
-                  media_type="$(jq -er '
-                    select(.mediaType == "application/vnd.oci.image.index.v1+json")
-                    | select([.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64", "arm64"])
-                    | .mediaType
-                  ' "$index")"
-                  expected="sha256:$(sha256sum "$index" | cut -d' ' -f1)"
-                  for name in "${names[@]}"; do
-                    [[ "$(regctl manifest put --by-digest --content-type "$media_type" "$name" <"$index")" == "$expected" ]]
-                  done
-                  printf 'repository=%s\ndigest=%s\n' "${names[0]}" "$expected" >>"$GITHUB_OUTPUT"
-
-            - id: bump
-              name: Bump member image pins from the staged index
+                  TOKEN: ${{ github.token }}
+              run: regctl registry login "${NAME%%/*}" --user "$GITHUB_ACTOR" --pass-stdin <<<"$TOKEN"
+            - id: push
+              name: Build the platform image and push it by digest
               env:
-                  INDEX: ${{ steps.index.outputs.repository }}@${{ steps.index.outputs.digest }}
+                  SYSTEM: ${{ matrix.system }}
               run: |-
-                  xtask="$RUNNER_TEMP/member-image/xtask-musl/xtask"
-                  chmod +x "$xtask"
-                  "$xtask" bump --workspace "$GITHUB_WORKSPACE" --image-index "$INDEX"
-                  patch="$RUNNER_TEMP/pins.patch"
-                  git diff --binary > "$patch"
-                  printf 'changed=%s\n' "$([[ -s "$patch" ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
-            - name: Upload pin diff patch
-              if: ${{ steps.bump.outputs.changed == 'true' }}
-              uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+                  stream="$(nix build --no-link --print-out-paths ".#packages.$SYSTEM.postgres-image")"
+                  "$stream" >"$RUNNER_TEMP/image.tar"
+                  layout="ocidir://$RUNNER_TEMP/oci:$TAG"
+                  regctl image import "$layout" "$RUNNER_TEMP/image.tar"
+                  digest="$(regctl image digest "$layout")"
+                  regctl image copy "$layout" "$NAME@$digest"
+                  printf '%s\n' "$digest" >"$RUNNER_TEMP/digest"
+                  printf 'stream=%s\n' "$stream" >>"$GITHUB_OUTPUT"
+            - name: Publish the image closure to the Nix cache
+              if: ${{ steps.nix.outputs.publish-store != '' }}
+              env:
+                  STORE: ${{ steps.nix.outputs.publish-store }}
+                  STREAM: ${{ steps.push.outputs.stream }}
+              run: nix copy --to "$STORE" "$STREAM"
+            - name: Upload platform digest
+              uses: actions/upload-artifact@v7.0.2
               timeout-minutes: *net
               with:
-                  name: pins
-                  path: ${{ runner.temp }}/pins.patch
+                  name: digest-${{ matrix.system }}
+                  path: ${{ runner.temp }}/digest
                   if-no-files-found: error
                   overwrite: true
-
-    # --- [VERIFY]
-
-    verify:
-        name: Verify ${{ matrix.arch }}
-        needs: [pin, index]
-        strategy: *native
-        runs-on: ${{ matrix.runner }}
-        timeout-minutes: 90
-        environment: *registry
-        permissions:
-            contents: read
-            id-token: write # exchanges OIDC token for ECR Public and niks3 credentials
-        steps:
-            - *checkout
-            - &pins
-              name: Download pin diff patch
-              if: ${{ needs.index.outputs.changed == 'true' }}
-              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-              timeout-minutes: *net
-              with:
-                  name: pins
-                  path: ${{ runner.temp }}
-            - name: Apply pin diff patch
-              if: ${{ needs.index.outputs.changed == 'true' }}
-              run: git apply "$RUNNER_TEMP/pins.patch"
-            - name: Enable containerd image store
-              run: |- # The containerd image store the engine's own solve builds into, which names an image by its manifest digest
-                  config=$(sudo cat /etc/docker/daemon.json 2>/dev/null || printf '{}')
-                  jq '.features["containerd-snapshotter"] = true' <<< "${config}" | sudo tee /etc/docker/daemon.json > /dev/null
-                  sudo systemctl restart docker
-                  docker info --format '{{json .DriverStatus}}' | jq --exit-status 'any(.[]; . == ["driver-type", "io.containerd.snapshotter.v1"])'
-            - *aws
-            - *ecr
-            - name: Pull base and toolchain images
-              run: |- # The engine's solve takes each base the daemon holds and pulls a missing one with no credential, so the bases enter through the login's Docker config
-                  for image in "${BASE}" "${TOOLCHAIN}"; do docker pull --quiet "${image}"; done
-              env:
-                  BASE: ${{ needs.pin.outputs.base }}
-                  TOOLCHAIN: ${{ needs.pin.outputs.toolchain }}
-            - name: Setup Nix environment
-              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@9553a20fbcf0372f278fb9e822cbdc75addc5c64 # main
-              timeout-minutes: 15
-              with:
-                  server-url: ${{ vars.NIKS3_SERVER_URL }}
-                  dev-shell: ci-member
-            - name: Verify reproducible member image digest
-              run: cargo nextest run --locked -P live -p zirbana-live-tests --test member_image_reaches_one_digest -E "test(/^two_builds_from_nothing_reach_the_pins_digests_of_their_platform::case_[0-9]+_${ARCH}$/)"
-              env:
-                  ARCH: ${{ matrix.arch }}
 
     # --- [PUBLISH]
 
     publish:
-        name: Publish the verified OCI index
-        needs: [pin, index, verify]
-        runs-on: ubuntu-26.04
+        name: Publish the image index
+        needs: [plan, build]
+        runs-on: ${{ fromJSON(vars.CI_RUNNERS)['x86_64-linux'].runner }}
         timeout-minutes: 30
         environment: *registry
         permissions:
             contents: read
-            attestations: write # stores provenance for the verified index
-            id-token: write # signs provenance and authenticates Nix cache reads
-            packages: write # publishes the verified GHCR tag and provenance
-        env:
-            REPOSITORY: ${{ needs.index.outputs.repository }}
-            DIGEST: ${{ needs.index.outputs.digest }}
-            REFERENCES: ${{ needs.pin.outputs.references }}
+            attestations: write # stores provenance for the index
+            id-token: write # signs provenance
+            packages: write # pushes the index, its provenance, and its tag to GHCR
+        env: *image
+        outputs:
+            digest: ${{ steps.index.outputs.digest }}
         steps:
             - *checkout
-            - *ghcr
-            - *hub
-            - *regctl
-            - name: Attest verified image provenance
-              uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+            - *nix
+            - *login
+            - name: Download platform digests
+              uses: actions/download-artifact@v8.0.2
+              timeout-minutes: *net
               with:
-                  subject-name: ${{ env.REPOSITORY }}
-                  subject-digest: ${{ env.DIGEST }}
+                  pattern: digest-*
+                  path: ${{ runner.temp }}/digests
+            - id: index
+              name: Push the OCI index by digest
+              run: |-
+                  mapfile -t digests < <(cat "$RUNNER_TEMP"/digests/digest-*/digest)
+                  digest="$(regctl index create "$NAME" --by-digest "${digests[@]/#/--digest=}" \
+                    --annotation "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY")"
+                  printf 'digest=%s\n' "$digest" >>"$GITHUB_OUTPUT"
+            - name: Attest image provenance
+              uses: actions/attest@v4.2.2
+              with:
+                  subject-name: ${{ env.NAME }}
+                  subject-digest: ${{ steps.index.outputs.digest }}
                   push-to-registry: true
-            - name: Update and verify each release tag
+            - name: Tag the index
               env:
-                  BASE: ${{ github.event.repository.default_branch }}
-              run: |
-                  index="$RUNNER_TEMP/index.json"
-                  regctl manifest get --format raw-body "$REPOSITORY@$DIGEST" >"$index"
-                  [[ "sha256:$(sha256sum "$index" | cut -d' ' -f1)" == "$DIGEST" ]]
-                  media_type="$(jq -er '.mediaType' "$index")"
-                  IFS=, read -ra references <<< "$REFERENCES"
-                  [[ "$(git ls-remote origin "refs/heads/$BASE" | cut -f1)" == "$GITHUB_SHA" ]]
-                  for reference in "${references[@]}"; do
-                    [[ "$(regctl image digest "${reference%:*}@$DIGEST")" == "$DIGEST" ]]
-                  done
-                  for reference in "${references[@]}"; do
-                    regctl manifest put --content-type "$media_type" "$reference" <"$index"
-                    [[ "$(regctl image digest "$reference")" == "$DIGEST" ]]
-                  done
+                  DIGEST: ${{ steps.index.outputs.digest }}
+              run: regctl image copy "$NAME@$DIGEST" "$NAME:$TAG"
 
     # --- [PROPOSE]
 
     propose:
         name: Propose
-        needs: [index, publish]
-        if: ${{ needs.index.outputs.changed == 'true' }}
+        needs: [plan, publish]
         runs-on: ubuntu-slim
         timeout-minutes: 5
         environment:
@@ -353,14 +180,21 @@ jobs:
             deployment: false
         permissions:
             contents: read
-        env:
-            BRANCH: member-image-pins/${{ github.ref_name }}
+        env: *image
         steps:
             - *checkout
-            - *pins
+            - id: pin
+              name: Pin the member image to the published index
+              env:
+                  DIGEST: ${{ needs.publish.outputs.digest }}
+              run: |-
+                  mapfile -t pins < <(grep --recursive --files-with-matches --fixed-strings "\"$NAME:$TAG@sha256:" crates)
+                  sed -i -E "s#\"$NAME:$TAG@sha256:[0-9a-f]{64}\"#\"$NAME:$TAG@$DIGEST\"#" "${pins[@]}"
+                  printf 'changed=%s\n' "$(git diff --name-only | paste -sd, -)" >>"$GITHUB_OUTPUT"
             - id: app-token
               name: Create pins App token
-              uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+              if: ${{ steps.pin.outputs.changed != '' }}
+              uses: actions/create-github-app-token@v3.4.0
               timeout-minutes: *net
               with:
                   client-id: ${{ secrets.PINS_APP_CLIENT_ID }}
@@ -368,16 +202,17 @@ jobs:
                   permission-contents: write
                   permission-pull-requests: write
             - name: Push pin branch and open or update PR
+              if: ${{ steps.pin.outputs.changed != '' }}
               env:
                   GH_TOKEN: ${{ steps.app-token.outputs.token }}
                   BOT: ${{ steps.app-token.outputs.app-slug }}[bot]
                   BASE: ${{ github.ref_name }}
+                  BRANCH: member-image-pins/${{ github.ref_name }}
               run: |-
                   [[ "$(git ls-remote origin "refs/heads/$BASE" | cut -f1)" == "$GITHUB_SHA" ]]
-                  git apply --index "$RUNNER_TEMP/pins.patch"
                   bot_id="$(gh api "users/$BOT" --jq .id)"
-                  git -c user.name="$BOT" -c user.email="$bot_id+$BOT@users.noreply.github.com" commit --message 'chore: pin the member image to the digests both registries answer'
+                  git -c user.name="$BOT" -c user.email="$bot_id+$BOT@users.noreply.github.com" commit --all --message 'chore: pin the member image to its published index'
                   gh auth setup-git
                   previous="$(git ls-remote origin "refs/heads/$BRANCH" | cut -f1)"
                   git push --force-with-lease="refs/heads/$BRANCH:$previous" origin "HEAD:refs/heads/$BRANCH"
-                  [[ "$(gh pr list --head "${BRANCH}" --base "${BASE}" --state open --json number --jq length)" -gt 0 ]] || gh pr create --base "${BASE}" --head "${BRANCH}" --fill
+                  [[ "$(gh pr list --head "$BRANCH" --base "$BASE" --state open --json number --jq length)" -gt 0 ]] || gh pr create --base "$BASE" --head "$BRANCH" --fill

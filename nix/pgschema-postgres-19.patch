@@ -1,0 +1,23 @@
+--- a/internal/postgres/embedded.go
++++ b/internal/postgres/embedded.go
+@@ -449,7 +449,7 @@
+ }
+ 
+ // mapToEmbeddedPostgresVersion maps a PostgreSQL major version to embedded-postgres version
+-// Supported versions: 14, 15, 16, 17, 18
++// Supported versions: 14, 15, 16, 17, 18, 19
+ func mapToEmbeddedPostgresVersion(majorVersion int) (PostgresVersion, error) {
+ 	switch majorVersion {
+ 	case 14:
+@@ -462,8 +462,10 @@
+ 		return embeddedpostgres.V17, nil
+ 	case 18:
+ 		return embeddedpostgres.V18, nil
++	case 19:
++		return "19.0.0", nil
+ 	default:
+-		return "", fmt.Errorf("unsupported PostgreSQL version %d (supported: 14-18)", majorVersion)
++		return "", fmt.Errorf("unsupported PostgreSQL version %d (supported: 14-19)", majorVersion)
+ 	}
+ }
+ 

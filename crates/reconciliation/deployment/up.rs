@@ -162,7 +162,7 @@ pub(crate) async fn started(document: &Document, host: &Host, containers: &[Cont
             let stored = record.instances.get(&asking.instance).ok_or_else(|| unrecorded(&asking.instance))?;
             let services = asking.form.services(&asking.instance, ServiceMode::Deployed, &stored.secrets);
             let services = services.map_err(|secrets| DeploymentError::Undrawn { instance: asking.instance.clone(), secrets })?;
-            let image = Image::resolve(asking.member, &daemon)?;
+            let image = Image::resolve(asking.member);
             let (instance, category, member) = (asking.instance.clone(), asking.category, asking.member);
             Ok::<_, DeploymentError>((Formed { instance, image: image.selector(), category, member, services, ports: &stored.ports }, image))
         });

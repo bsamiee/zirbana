@@ -1,7 +1,6 @@
 use core::net::Ipv4Addr;
 use core::{fmt, iter};
 use std::collections::{HashMap, HashSet};
-use std::error::Report;
 
 use bollard::auth::DockerCredentials;
 use bollard::query_parameters::CreateImageOptions;
@@ -11,14 +10,13 @@ use itertools::{Either, Itertools as _};
 use nonempty_collections::{IntoNonEmptyIterator as _, NEVec, NonEmptyIterator as _, nev};
 use oci_spec::OciSpecError;
 use oci_spec::distribution::{ParseError, Reference};
-use oci_spec::image::{Arch, Digest, Platform};
+use oci_spec::image::{Digest, Platform};
 use secrecy::ExposeSecret as _;
 use zirbana_docker::{Change, DIGEST, Daemon, Docker, ImageSelector, PIN, Steps, Store, gone};
-use zirbana_document::{DOCKER_AUTH_CONFIG, Digests, ImageBuild, Member, Name, Pin, Probe, Refusal, Registry, SOURCE_DATE_EPOCH, Secret, Subject, literal, pin};
+use zirbana_document::{DOCKER_AUTH_CONFIG, Digests, Member, Name, Pin, Probe, Refusal, Registry, Secret, Subject, literal, pin};
 
 use crate::ImageError;
 use crate::registry::{AuthConfig, AuthConfigError, Credential};
-use crate::solve::solve;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -26,34 +24,25 @@ use crate::solve::solve;
 pub struct Image {
     pub name: String,
     pub digest: Digest,
-    pub routes: NEVec<ImageSource>,
+    pub source: ImageSource,
 }
 
 impl Image {
-    pub fn resolve(member: Member, daemon: &Daemon) -> Result<Self, ImageError> {
-        match pin(member) {
-            Pin::Published { reference, digest } => Ok(Self::from_reference(reference, digest)),
-            Pin::Built(built) => {
-                let platform = &daemon.platform;
-                let serves = |key: &str| key.split_once('/').is_some_and(|(os, arch)| *platform.os() == oci_spec::image::Os::from(os) && *platform.architecture() == Arch::from(arch));
-                let (_, digests) = built.platforms.iter().find(|(key, _)| serves(key)).ok_or_else(|| ImageError::Unbuilt { platform: Box::new(platform.clone()) })?;
-                let held = *held_digest(digests, daemon.store);
-                let registries = built.repositories.nonempty_iter().map(|repository| ImageSource::Registry { reference: format!("{repository}@{}", digests.manifest), signer: None });
-                let routes = registries.chain([ImageSource::Build { built: built.clone(), platform: platform.clone() }]).collect();
-                Ok(Self { name: held.to_owned(), digest: parse_pin(held), routes })
-            }
-        }
+    #[must_use]
+    pub fn resolve(member: Member) -> Self {
+        let Pin { reference, digest } = pin(member);
+        Self::from_reference(reference, digest)
     }
 
     #[must_use]
     pub fn from_reference(reference: &str, digest: &str) -> Self {
-        Self { name: reference.to_owned(), digest: parse_pin(digest), routes: nev![ImageSource::Registry { reference: reference.to_owned(), signer: None }] }
+        Self { name: reference.to_owned(), digest: parse_pin(digest), source: ImageSource { reference: reference.to_owned(), signer: None } }
     }
 
     pub fn from_tunnel(backend: &Name, app: &Name, port: u16, digests: &Digests<Digest>, daemon: &Daemon) -> Result<Self, ImageError> {
         let held = held_digest(digests, daemon.store);
         let reference = format!("{}:{port}/{backend}/{app}@{}", Ipv4Addr::LOCALHOST, digests.manifest);
-        daemon.loopback.ok_or(ImageError::Untunnelled).map(|()| Self { name: held.to_string(), digest: held.clone(), routes: nev![ImageSource::Registry { reference, signer: None }] })
+        daemon.loopback.ok_or(ImageError::Untunnelled).map(|()| Self { name: held.to_string(), digest: held.clone(), source: ImageSource { reference, signer: None } })
     }
 
     #[must_use]
@@ -81,11 +70,10 @@ pub enum Authenticated {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
-pub enum ImageSource {
-    #[display("{reference}{}", signer.iter().format_with("", |RegistryAuth { host, credential: _ }, write| write(&format_args!(" signed by {host}"))))]
-    Registry { reference: String, signer: Option<RegistryAuth> },
-    #[display("a build of {} for {}/{}", built.repositories.first(), platform.os(), platform.architecture())]
-    Build { built: ImageBuild, platform: Platform },
+#[display("{reference}{}", signer.iter().format_with("", |RegistryAuth { host, credential: _ }, write| write(&format_args!(" signed by {host}"))))]
+pub struct ImageSource {
+    pub reference: String,
+    pub signer: Option<RegistryAuth>,
 }
 
 // --- [ERRORS] --------------------------------------------------------------------------
@@ -107,7 +95,7 @@ where R: IntoIterator<Item = (&'reference Reference, &'pull Authenticated)> {
     let read = |reference: &Reference, digest: &Digest, signer: Option<&RegistryAuth>| Image {
         name: reference.to_string(),
         digest: digest.clone(),
-        routes: nev![ImageSource::Registry { reference: reference.to_string(), signer: signer.cloned() }],
+        source: ImageSource { reference: reference.to_string(), signer: signer.cloned() },
     };
     let (images, unsigned) = reads.into_iter().partition_map::<HashMap<_, _>, Vec<_>, _, _, _>(|(reference, pull)| match pull {
         Authenticated::Anonymous { digest } => Either::Left((reference, read(reference, digest, None))),
@@ -155,7 +143,7 @@ pub fn select_acquisitions<'image>(steps: &Steps, images: impl IntoIterator<Item
 }
 
 pub async fn acquire(docker: &Docker, image: &Image) -> Result<(), NEVec<ImageError>> {
-    let Image { name, digest, routes } = image;
+    let Image { name, digest, source: ImageSource { reference: pulled, signer } } = image;
     let carries = |held: ImageInspect| {
         let refused = |found: &str, source: Undigest| ImageError::Undigested { image: name.clone(), found: found.to_owned(), source };
         let id = held.id.as_deref().map(|id| id.parse::<Digest>().map_err(|source| refused(id, source.into())));
@@ -167,31 +155,11 @@ pub async fn acquire(docker: &Docker, image: &Image) -> Result<(), NEVec<ImageEr
         Ok::<_, ImageError>(iter::chain(id, entries).collect::<Result<Vec<_>, _>>()?.contains(digest))
     };
     let holding = async || Ok::<_, ImageError>(gone(docker.inspect_image(name).await)?.map(carries).transpose()?.unwrap_or(false));
-    let brought = async |route: &ImageSource| match route {
-        ImageSource::Registry { reference, signer } => pull(docker, reference, None, signer.as_ref()).await,
-        ImageSource::Build { built: ImageBuild { repositories, base, toolchain, epoch, platforms: _, dockerfile }, platform } => {
-            let arguments = [("BASE", (*base).to_owned()), ("TOOLCHAIN", (*toolchain).to_owned()), (SOURCE_DATE_EPOCH, epoch.to_string())];
-            let attributes = arguments.map(|(argument, value)| (format!("build-arg:{argument}"), value));
-            let produced = solve(docker, dockerfile, [*base, *toolchain], platform, platform, attributes, repositories.first()).await?;
-            (produced == *digest).ok_or(ImageError::Unreproduced { built: produced, pinned: digest.clone() })
-        }
-    };
-    let moved = |route: &ImageSource| match route {
-        ImageSource::Registry { reference, signer: _ } => ImageError::Moved { image: reference.clone(), digest: digest.clone() },
-        ImageSource::Build { built, platform: _ } => ImageError::Moved { image: (*built.repositories.first()).to_owned(), digest: digest.clone() },
-    };
     if holding().await? {
         return Ok(());
     }
-    let mut failed = Vec::new();
-    for route in routes {
-        let Err(failure) = brought(route).await else {
-            failed.iter().map(Report::new).for_each(|earlier| tracing::warn!(%route, error = %earlier, "a route before this one brought no image"));
-            return holding().await?.ok_or_else(|| nev![moved(route)]);
-        };
-        failed.push(failure);
-    }
-    NEVec::try_from_vec(failed).map_or(Ok(()), Err)
+    pull(docker, pulled, None, signer.as_ref()).await?;
+    holding().await?.ok_or_else(|| nev![ImageError::Moved { image: pulled.clone(), digest: digest.clone() }])
 }
 
 #[expect(clippy::expect_used, reason = "Every digest a pin of this release names is `sha256:` and 64 lowercase hex digits, which `Digest` admits")]

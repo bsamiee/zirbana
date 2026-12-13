@@ -45,10 +45,10 @@ enum Failure {
 fn signed(reference: &str, host: &str) -> Result<ImageSource, Failure> {
     let held = r#"{"auths":{"ghcr.io":{"auth":"QWxhZGRpbjpvcGVuIHNlc2FtZQ=="}}}"#.parse::<AuthConfig>()?;
     let credential = held.auths.into_values().next().ok_or(Failure::Unheld)?;
-    Ok(ImageSource::Registry { reference: reference.to_owned(), signer: Some(RegistryAuth { host: Registry::try_new(host)?, credential }) })
+    Ok(ImageSource { reference: reference.to_owned(), signer: Some(RegistryAuth { host: Registry::try_new(host)?, credential }) })
 }
 
-fn unsigned(reference: String) -> ImageSource { ImageSource::Registry { reference, signer: None } }
+fn unsigned(reference: String) -> ImageSource { ImageSource { reference, signer: None } }
 
 // --- [SECRETS]
 
@@ -114,13 +114,12 @@ fn guest_line_names_what_the_guest_needs_first(#[case] guest: Guest, #[case] act
 fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Failure> {
     let change = |name: &str, scope, act| Change { name: name.to_owned(), scope, act, upload: None, ready: None };
     let member = "sha256:5dc9978190a960d97093daa31428391acc282501de334a24f7b73d58063d901e";
-    let blank = Image { name: String::new(), digest: member.parse()?, routes: nev![unsigned(String::new())] }.selector();
+    let blank = Image { name: String::new(), digest: member.parse()?, source: unsigned(String::new()) }.selector();
     let wanted = |name: &str| Wanted { name: name.to_owned(), body: ContainerCreateBody::default(), started: true, gate: None, image: blank.clone(), uploads: Vec::new() };
-    let routes = nev![unsigned(format!("ghcr.io/bsamiee/zirbana-postgres:19@{member}")), unsigned(format!("docker.io/bsamiee/zirbana-postgres:19@{member}"))];
     let app = "sha256:9a8b7c6d5e4f30211f2e3d4c5b6a79880f1e2d3c4b5a69788796a5b4c3d2e1f0";
     let acquisitions = vec![
-        Image { name: member.to_owned(), digest: member.parse()?, routes },
-        Image { name: "ghcr.io/bsamiee/app:1".to_owned(), digest: app.parse()?, routes: nev![signed("ghcr.io/bsamiee/app:1", "ghcr.io")?] },
+        Image { name: member.to_owned(), digest: member.parse()?, source: unsigned(format!("ghcr.io/bsamiee/zirbana-postgres:19@{member}")) },
+        Image { name: "ghcr.io/bsamiee/app:1".to_owned(), digest: app.parse()?, source: signed("ghcr.io/bsamiee/app:1", "ghcr.io")? },
     ];
     let containers = Steps {
         prepared: vec![
@@ -204,8 +203,8 @@ fn named_environment_prints_each_image_and_its_signer_where_each_thing_runs_what
     placement.resources.instances.reverse();
     let (busybox, index) = (format!("docker.io/library/busybox@sha256:{}", "8".repeat(64)), "ghcr.io/bsamiee/index:2");
     let images = vec![
-        Image { name: index.to_owned(), digest: format!("sha256:{}", "9".repeat(64)).parse()?, routes: nev![signed(index, "ghcr.io")?] },
-        Image { name: busybox.clone(), digest: format!("sha256:{}", "8".repeat(64)).parse()?, routes: nev![unsigned(busybox)] },
+        Image { name: index.to_owned(), digest: format!("sha256:{}", "9".repeat(64)).parse()?, source: signed(index, "ghcr.io")? },
+        Image { name: busybox.clone(), digest: format!("sha256:{}", "8".repeat(64)).parse()?, source: unsigned(busybox) },
     ];
     let plan = Plan::Placed { placement, images };
     let (text, rows) = (plan.to_string(), serde_json::to_string_pretty(&plan)?);

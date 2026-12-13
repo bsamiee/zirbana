@@ -23,7 +23,7 @@ use zirbana_docker::{
     Change, Daemon, DockerError, Gateway, Held, Holder, ImageSelector, Project, ProjectObservation, Record, Steps, Store, Wanted, allocated, config_hash, endpoint, outdated, planned, project, tried,
     wanted,
 };
-use zirbana_document::{Container, Digests, DocumentError, Member, Name, Os, Refusal, Registry};
+use zirbana_document::{Container, Digests, DocumentError, Name, Os, Refusal, Registry};
 use zirbana_image::{AuthConfig, AuthConfigError, Authenticated, Image, ImageError, ImageSource, RegistryAuth, resolve_images, select_acquisitions, want_registry};
 use zirbana_plan::{EngineHome, Keep, resolved};
 
@@ -457,7 +457,7 @@ fn app_image_is_pulled_through_the_tunnel_at_its_manifest_and_held_under_its_sto
     };
     let daemon = Daemon { platform: platform("amd64")?, store, loopback: true, gateway: Gateway::Lima };
     let reference = "127.0.0.1:43901/tools/web@sha256:1111111111111111111111111111111111111111111111111111111111111111".to_owned();
-    let want = Image { name: held.to_owned(), digest: held.parse()?, routes: nev![ImageSource::Registry { reference, signer: None }] };
+    let want = Image { name: held.to_owned(), digest: held.parse()?, source: ImageSource { reference, signer: None } };
     assert_eq!(Image::from_tunnel(&Name::try_new("tools")?, &Name::try_new("web")?, 43901, &digests, &daemon)?, want, "the image of `web` on {store:?}");
     let untunnelled = Daemon { loopback: false, ..daemon };
     assert_matches!(
@@ -465,19 +465,6 @@ fn app_image_is_pulled_through_the_tunnel_at_its_manifest_and_held_under_its_sto
         Err(ImageError::Untunnelled),
         "a Docker that pulls no plain HTTP from loopback"
     );
-    Ok(())
-}
-
-#[test]
-fn member_built_here_is_pulled_from_each_registry_at_its_manifest_then_built_and_held_under_its_stores_digest() -> Result<(), Failure> {
-    let on = |arch: &str, store| Ok::<_, Failure>(Image::resolve(Member::Postgres, &Daemon { platform: platform(arch)?, store, loopback: true, gateway: Gateway::Lima }));
-    let (containerd, graph) = (on("arm64", Store::Containerd)??, on("arm64", Store::Graph)??);
-    let routes = containerd.routes.iter().map(ImageSource::to_string).collect::<Vec<_>>();
-    let [ghcr, docker] = ["ghcr.io/bsamiee/zirbana-postgres:19", "docker.io/bsamiee/zirbana-postgres:19"].map(|repository| format!("{repository}@{}", containerd.name));
-    assert_eq!(routes, [ghcr, docker, "a build of ghcr.io/bsamiee/zirbana-postgres:19 for linux/arm64".to_owned()], "routes on containerd");
-    assert_eq!((graph.routes == containerd.routes, graph.name.parse::<Digest>()? == graph.digest, graph.name != containerd.name), (true, true, true), "graph {graph:?}, containerd {containerd:?}");
-    let riscv = platform("riscv64")?;
-    assert_matches!(on("riscv64", Store::Containerd)?, Err(ImageError::Unbuilt { platform }) if *platform == riscv, "a platform the pin builds no image of");
     Ok(())
 }
 
@@ -554,7 +541,7 @@ fn a_held_value_that_does_not_decode_leaves_a_plan_that_signs_nothing_to_run() -
     let undecoded = r#"{"auths":{"ghcr.io":"Aladdin:open sesame"}}"#.parse::<AuthConfig>();
     let public = "busybox:1.37.0".parse::<Reference>()?;
     let read = resolve_images([(&public, &Authenticated::Anonymous { digest: DIGEST.parse()? })], undecoded)?;
-    let want = Image { name: IMAGE.to_owned(), digest: DIGEST.parse()?, routes: nev![ImageSource::Registry { reference: IMAGE.to_owned(), signer: None }] };
+    let want = Image { name: IMAGE.to_owned(), digest: DIGEST.parse()?, source: ImageSource { reference: IMAGE.to_owned(), signer: None } };
     assert_eq!(read.get(&public), Some(&want), "`busybox:1.37.0` read anonymously beside a value refused at `auths.ghcr.io`");
     Ok(())
 }
@@ -573,10 +560,10 @@ fn a_signed_pull_carries_its_signer_into_the_pull_and_prints_only_its_host() -> 
     let search = wanted(&tools()?, &container, Gateway::Bridge(BRIDGE), &selected, NOW, &[], &BTreeMap::new())?;
     let steps = planned(&tools()?, slice::from_ref(&search), &[], &ProjectObservation::default())?;
     let acquired = select_acquisitions(&steps, read.values());
-    let route = ImageSource::Registry { reference: IMAGE.to_owned(), signer: Some(signer()?) };
+    let route = ImageSource { reference: IMAGE.to_owned(), signer: Some(signer()?) };
     #[cfg_attr(dylint_lib = "rasm_lints", expect(stringified_error, reason = "What its `Debug` prints is the behavior under test, which shows no credential"))]
     let shown = format!("{acquired:?}");
-    assert_eq!(acquired, vec![Image { name: IMAGE.to_owned(), digest: DIGEST.parse()?, routes: nev![route.clone()] }], "acquisitions {shown}");
+    assert_eq!(acquired, vec![Image { name: IMAGE.to_owned(), digest: DIGEST.parse()?, source: route.clone() }], "acquisitions {shown}");
     assert_eq!(
         (route.to_string(), shown.contains("Aladdin") || shown.contains("open sesame")),
         (format!("{IMAGE} signed by docker.io"), false),

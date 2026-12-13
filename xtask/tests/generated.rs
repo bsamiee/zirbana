@@ -68,15 +68,8 @@ fn check_names_every_drift_at_once_and_write_clears_each_stale_file() -> Result<
                 Drift::Stale { path } => (path, None),
             })
             .collect()),
-        Err(
-            refused @ (XtaskError::Io(_)
-            | XtaskError::Walk(_)
-            | XtaskError::Description(_)
-            | XtaskError::Unwritten(_)
-            | XtaskError::Manifest { path: _, source: _ }
-            | XtaskError::Unbumped(_)
-            | XtaskError::Gate(_)),
-        ) => Err(refused),
+        Err(refused @ (XtaskError::Io(_) | XtaskError::Walk(_) | XtaskError::Description(_) | XtaskError::Unwritten(_) | XtaskError::Manifest { path: _, source: _ } | XtaskError::Unbumped(_))) =>
+            Err(refused),
     };
     let version = (PathBuf::from(MANIFEST), Some("9.9.9".to_owned()));
     let stale = [DESCRIPTION, PYTHON, RELEASED, ORPHAN].map(|path| (PathBuf::from(path), None));

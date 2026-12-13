@@ -226,7 +226,7 @@ where for<'any> &'any C: Into<Option<&'any Steps>> {
         Row { kind, name, said: Said::Change(act) }
     };
     let stepped: Option<&'local Steps> = containers.into();
-    let acquired = acquisitions.iter().map(|image| Row { kind: Kind::Image, name: Cow::Owned(image.routes.iter().format(", ").to_string()), said: Said::Change(Act::Pull) });
+    let acquired = acquisitions.iter().map(|image| Row { kind: Kind::Image, name: Cow::Owned(image.source.to_string()), said: Said::Change(Act::Pull) });
     let planned = stepped.map(|Steps { prepared, waves, cleared }| acquired.chain(iter::chain(prepared, waves.iter().flatten()).chain(cleared).map(changed)).collect());
     let daemons = daemons.iter().flatten().map(|zirbana_supervisor::Change { name, scope: _, act, upload: _, ready: _ }| row(Kind::Daemon, name, Said::Change(act.into()))).collect();
     Rows::Local { guest, restarted, engine, containers: planned, daemons }
@@ -268,7 +268,7 @@ fn placed<'plan>(placement: &'plan Placement, images: &'plan [Image]) -> Rows<'p
         };
         Row { kind: Kind::Route, name: Cow::Owned(address), said: Said::To(to) }
     });
-    let images = images.iter().map(|image| (Kind::Image, Cow::Owned(image.routes.iter().format(", ").to_string()), Said::At(image.digest.to_string())));
+    let images = images.iter().map(|image| (Kind::Image, Cow::Owned(image.source.to_string()), Said::At(image.digest.to_string())));
     let placed = images.chain(containers).chain(daemons).chain(instances).chain(processes).map(|(kind, name, said)| Row { kind, name, said });
     Rows::Placed { placed: placed.sorted_unstable().collect(), routes: routes.sorted_unstable().collect() }
 }

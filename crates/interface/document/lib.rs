@@ -51,8 +51,8 @@ pub use keep::{Attempts, Command, Http, HttpPath, Keep, Lifetime, LifetimeDiscri
 pub use local::{Absolute, Bare, Binary, CommandLine, Container, Daemon, Docker, DockerStart, Limits, Local, Logs, Program, UserName, WorkingDirectory};
 pub use measure::{Days, Duration, Size};
 pub use members::{
-    ClientType, Digests, ImageBuild, Interface, MachineForm, Member, MemberOverride, Pin, Property, Routing, Service, ServiceMode, Upload, digest, form, instance, interface, major, pin, ports,
-    postgres, seaweedfs, secret, traefik,
+    ClientType, Digests, Interface, MachineForm, Member, MemberOverride, Pin, Property, Routing, Service, ServiceMode, Upload, digest, form, instance, interface, major, pin, ports, postgres,
+    seaweedfs, secret, traefik,
 };
 pub use names::{ContainerVariable, Domain, Folder, Host, Key, Name, PYTHON_KEYWORDS, VariableName};
 pub use refusal::{By, Field, Refusal, Row, Rule, Subject, grouped, repeated};

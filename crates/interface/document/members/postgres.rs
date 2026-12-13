@@ -3,7 +3,7 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use nonempty_collections::{NESlice, NEVec, nev};
+use nonempty_collections::{NEVec, nev};
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::de::value::MapAccessDeserializer;
@@ -13,7 +13,7 @@ use serde_with::{SetPreventDuplicates, TryFromInto, serde_as};
 use strum::{IntoStaticStr, VariantArray};
 
 use crate::tagged::ExternallyTagged;
-use crate::{Digests, Duration, Folder, Generated, ImageBuild, Name, Probe, Ready, Service, ServiceMode, Signal, Stop, Tagged, Upload};
+use crate::{Duration, Folder, Generated, Name, Probe, Ready, Service, ServiceMode, Signal, Stop, Tagged, Upload};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -109,23 +109,7 @@ pub(crate) const VOLUME: &str = "/var/lib/postgresql";
 
 pub(crate) const PORTS: [NonZero<u16>; 2] = [NonZero::new(5432).unwrap(), NonZero::new(6432).unwrap()];
 
-pub(crate) const IMAGE_BUILD: ImageBuild = ImageBuild {
-    repositories: NESlice::try_from_slice(&["ghcr.io/bsamiee/zirbana-postgres:19", "docker.io/bsamiee/zirbana-postgres:19"]).unwrap(),
-    base: "public.ecr.aws/docker/library/postgres:19@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e",
-    toolchain: "public.ecr.aws/docker/library/golang:1.27.4-trixie@sha256:430985542100b871e108ccc00e8dcc5eef08ca14ee5825e98ebf563d8ffec4ee",
-    epoch: 1_795_573_162,
-    platforms: &[
-        (
-            "linux/amd64",
-            Digests { manifest: "sha256:8861bc5cfce36aee1de7334e0da8d38308f2c34dcccf34504bd8cdf3eb5b8ea3", config: "sha256:73ed998932db8bb6ecddebd31f1e9c575399092261c12aeedc1819c2c44171b7" },
-        ),
-        (
-            "linux/arm64",
-            Digests { manifest: "sha256:755d520751736ab91b11267775e410f24948bbe988d299516cb9a14459d8dee3", config: "sha256:88bec614e6fed81446f601e5f73de9c6608b919cb53c5706b93b46850407e11a" },
-        ),
-    ],
-    dockerfile: include_str!("postgres.Dockerfile"),
-};
+pub(crate) const PIN: &str = "ghcr.io/bsamiee/zirbana-postgres:19@sha256:cf45eaf48015bbf285cd9ee499948a94295910247a77db129f06be31d95584a3";
 
 // --- [MODELS] --------------------------------------------------------------------------
 

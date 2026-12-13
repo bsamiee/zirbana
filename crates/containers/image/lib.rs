@@ -17,7 +17,7 @@ use itertools::Itertools as _;
 use nodejs_semver::Range;
 use nonempty_collections::NEVec;
 use oci_spec::distribution::Reference;
-use oci_spec::image::{Digest, Platform};
+use oci_spec::image::Digest;
 use sysexits::ExitCode;
 use url::ParseError;
 use zirbana_docker::{At, DockerError, classified};
@@ -61,8 +61,6 @@ pub enum ImageError {
     Registry { image: String, source: Error },
     #[error("`{image}` is no longer at {digest}, the digest `plan` read for it")]
     Moved { image: String, digest: Digest },
-    #[error("the build reached {built}, where the catalog's pin names {pinned}")]
-    Unreproduced { built: Digest, pinned: Digest },
     #[error("{call} answered the digest `{found}`, which this engine cannot read")]
     Misdigested { call: Call, found: String, source: oci_spec::OciSpecError },
     #[error("BuildKit failed the build of `{name}`")]
@@ -79,8 +77,6 @@ pub enum ImageError {
     Exchange { call: Call, source: hyper::Error },
     #[error("{call} answered JSON this engine cannot read")]
     Undecoded { call: Call, source: serde_path_to_error::Error<serde_json::Error> },
-    #[error("the catalog builds no image of `{}/{}`", platform.os(), platform.architecture())]
-    Unbuilt { platform: Box<Platform> },
     #[error("Docker names image `{image}` by `{found}`, which reads as no digest")]
     Undigested { image: String, found: String, source: Undigest },
     #[error(
@@ -177,7 +173,6 @@ impl From<&ImageError> for ExitCode {
             ImageError::Answered { call: Call::Manifest { reference: _ }, status: StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, body: _ } => Self::NoPerm,
             ImageError::Answered { call: Call::Manifest { reference: _ }, status: StatusCode::NOT_FOUND, body: _ }
             | ImageError::Exited { at: At::Container(_), command: _, status: _, said: _ }
-            | ImageError::Unreproduced { built: _, pinned: _ }
             | ImageError::Unsolved { name: _, source: _ }
             | ImageError::Unsnapped { refused: _ }
             | ImageError::Git(_)
@@ -199,7 +194,6 @@ impl From<&ImageError> for ExitCode {
             | ImageError::Unmanaged { path: _, field: _ }
             | ImageError::Unrolled { path: _, version: _, roll: _ } => Self::DataErr,
             ImageError::Registry { image: _, source: _ }
-            | ImageError::Unbuilt { platform: _ }
             | ImageError::Exited { at: At::Here, command: _, status: _, said: _ }
             | ImageError::Signalled { at: _, command: _, signal: _ }
             | ImageError::Sent { call: _, source: _ }

@@ -13,7 +13,7 @@ use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use tokio::time::error::Elapsed;
 use tokio::time::{self, Instant};
-use zirbana_docker::{Docker, DockerError, Project, labels, observe_daemon, reached};
+use zirbana_docker::{Docker, DockerError, Project, labels, reached};
 use zirbana_document::{Category, Generated, Member, Name, Refusal, ServiceMode, form};
 use zirbana_image::{Image, ImageError, acquire};
 use zirbana_worker::{
@@ -111,7 +111,7 @@ impl Served {
 
 async fn on<T>(case: &str, run: impl AsyncFnOnce(&Served) -> Result<T, Failed>) -> Result<T, Failed> {
     let docker = reached(&guested().await?)?;
-    let wanted = Image::resolve(Member::Postgres, &observe_daemon(&docker).await?)?;
+    let wanted = Image::resolve(Member::Postgres);
     let name = format!("zirbana-trial-front-w2-postgres-{case}");
     let unstarted = Served { docker, name, port: 0 };
     unstarted.removed().await?;

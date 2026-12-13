@@ -8,7 +8,7 @@ use bollard::models::{ContainerInspectResponse, RestartPolicyNameEnum};
 use bollard::query_parameters::{RemoveImageOptions, WaitContainerOptions};
 use futures::TryStreamExt as _;
 use jiff::Timestamp;
-use nonempty_collections::{NEVec, nev};
+use nonempty_collections::NEVec;
 use oci_spec::image::Digest;
 use tokio::process::Command;
 use zirbana_deployment::{DriverError, applied};
@@ -147,7 +147,7 @@ async fn apply_creates_recreates_updates_and_removes_until_its_plan_is_empty() -
     let run = Box::pin(async {
         let Planned { acquisitions, steps } = plan(&docker, &first).await?;
         let read = match &acquisitions {
-            [Image { name: _, digest, routes: _ }] => digest.clone(),
+            [Image { name: _, digest, source: _ }] => digest.clone(),
             _ => return Err(Unapplied::Unacquired(acquisitions.clone())),
         };
         carried(&docker, Planned { acquisitions, steps }).await.map_err(Unapplied::Drivers)?;
@@ -217,7 +217,7 @@ async fn apply_fails_naming_a_started_container_that_is_not_ready_and_leaves_it(
 async fn pull_that_finds_another_digest_than_the_plans_fails_naming_its_image_and_that_digest() -> Result<(), Box<dyn Error>> {
     let docker = reached(&guested().await?)?;
     let moved = format!("sha256:{}", "0".repeat(64)).parse::<Digest>()?;
-    let failures = acquire(&docker, &Image { name: BASE.to_owned(), digest: moved.clone(), routes: nev![ImageSource::Registry { reference: BASE.to_owned(), signer: None }] })
+    let failures = acquire(&docker, &Image { name: BASE.to_owned(), digest: moved.clone(), source: ImageSource { reference: BASE.to_owned(), signer: None } })
         .await
         .err()
         .ok_or("a pull Docker holds at no such digest passed")?;

@@ -14,7 +14,7 @@ use nonempty_collections::{IntoNonEmptyIterator as _, NonEmptyIterator as _};
 use secrecy::{ExposeSecret as _, SecretString};
 use strum::VariantArray as _;
 use tokio::time::{self, Instant};
-use zirbana_docker::{Change, Project, Wanted, changed, labels, network, observe_daemon, reached};
+use zirbana_docker::{Change, Project, Wanted, changed, labels, network, reached};
 use zirbana_document::postgres::Extension;
 use zirbana_document::{Category, Generated, Member, Name, Probe, Ready, Service, ServiceMode, form};
 use zirbana_image::{Image, acquire};
@@ -53,7 +53,7 @@ async fn psql(docker: &Docker, container: &str, database: &str, statements: &[&s
 
 async fn served<T>(case: &str, fronted: bool, run: impl AsyncFnOnce(&Docker, &str, &str) -> Result<T, Error>) -> Result<T, Error> {
     let docker = reached(&guested().await?).map_err(io::Error::other)?;
-    let wanted = Image::resolve(Member::Postgres, &observe_daemon(&docker).await.map_err(io::Error::other)?).map_err(io::Error::other)?;
+    let wanted = Image::resolve(Member::Postgres);
     let instance = format!("zirbana-trial-image-{case}").parse::<Name>().map_err(io::Error::other)?;
     let (server, pooler) = (instance.to_string(), format!("{instance}-pooler"));
     let trial = Project::Fixture { label: server.parse().map_err(io::Error::other)?, own: None };

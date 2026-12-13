@@ -115,7 +115,7 @@ pub async fn start_fixture(
     };
     let made = async || -> Result<zirbana_state::Instance, DeploymentError> {
         let daemon = observe_daemon(docker).await?;
-        let pinned = Image::resolve(member, &daemon)?;
+        let pinned = Image::resolve(member);
         let mut record = redrawn(docker, slice::from_ref(&instance), bound, async |refusing: &BTreeSet<NonZero<u16>>| {
             Box::pin(cleared(docker, &project, &called)).await?;
             let (record, _) = assign_ports(&fresh, ports(member).iter().map(|port| (&instance, *port)), &BTreeSet::new(), refusing)?;

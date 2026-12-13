@@ -136,7 +136,7 @@ fn kept(case: &str) -> Steps { Steps { waves: vec![vec![Change::Unchanged { name
 
 fn recreate(search: Wanted) -> Result<(Planned, Option<Vec<Image>>), OciSpecError> {
     const PULLED: &str = "docker.io/library/busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
-    let pulled = Image { name: PULLED.to_owned(), digest: DIGEST.parse()?, routes: nev![ImageSource::Registry { reference: PULLED.to_owned(), signer: None }] };
+    let pulled = Image { name: PULLED.to_owned(), digest: DIGEST.parse()?, source: ImageSource { reference: PULLED.to_owned(), signer: None } };
     Ok((Ok(Steps { waves: vec![vec![Change::Recreate(search)]], ..Steps::default() }), Some(vec![pulled])))
 }
 

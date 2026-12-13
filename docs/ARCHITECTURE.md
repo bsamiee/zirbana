@@ -636,9 +636,9 @@ One version serves every package:
 - Before publication, each native runner installs the release's wheel, npm tarballs, and NuGet package with uv, npm, pnpm, and .NET, then starts the installed engine
 - Engine release holds each platform's engine as `zirbana-<os>-<cpu>` beside `SHA256SUMS`
 - Registries npm, PyPI, and NuGet take the publishing job's OIDC token through a trusted publisher
-- GHCR takes the job's `GITHUB_TOKEN`, and Docker Hub a token of the repository's secrets
-- Member image builds in its own workflow when its Dockerfile or pin changes, each platform on a native runner, one index in GHCR and Docker Hub
-- Pins `cargo xtask bump` reads back from both registries reach `main` by pull request once the engine's own solve reproduces them on each platform
+- GHCR takes the job's `GITHUB_TOKEN`
+- Member image builds by Nix in its own workflow when its Nix files, pin, or `flake.lock` change, each platform on a native runner, one index in GHCR
+- Index digest the workflow publishes reaches `main` as the member's pin by pull request
 - Engine's workflow generator serves consumers' backends alone, never this repository's release
 - `zirbana-worker` and `zirbana` publish to crates.io under the MIT license of `LICENSE`
 - `[workspace.package]` states that license once a published member inherits it, since Cargo's lints refuse a workspace field no member inherits
@@ -840,7 +840,7 @@ Members and vendors inside `document`:
 - Categories are values of `Category`, `queue` and `stream` among them, and no module stands for one
 - Each base (`node`, `python`, `dotnet`, `rust`, `files`) owns its option types in `bases`, and `image` holds each base's build recipe
 - SeaweedFS's module states `REGION`, the region each SeaweedFS call is signed in and an app's variable holds
-- Each member's pin is a typed constant of its module, read at compile time, and each member image's Dockerfile sits beside its module
+- Each member's pin is a typed constant of its module, read at compile time
 - Vendor option types sit in one module of `vendors` per vendor, each with a Rust name like `cloudflare::Zone` and a schema name like `CloudflareZone`
 - Schema names join vendor and type through `#[schemars(rename)]`, since schemars numbers a repeated name and `module_name_repetitions` refuses `cloudflare::CloudflareZone`
 
@@ -1001,7 +1001,7 @@ Workspace and tasks:
 - `cargo xtask write` writes the JSON Schema, TypeScript and Python builders, and the Python version module
 - `cargo xtask check` detects missing, stale, or orphaned outputs and checks the JavaScript package version against the workspace
 - `cargo xtask bump` updates image pins from registry manifests through `regctl`
-- `cargo xtask gate` runs independent checks in parallel and blocks tasks whose prerequisites failed
+- `hk check --all --slow` runs independent steps in parallel and each step after the steps its `depends` names
 - GitHub Actions runs the gate, engine releases, PostgreSQL member image delivery, and action pin updates
 - Workspaces of pnpm and uv sit at the root beside their lockfiles, as Biome and Rspack keep pnpm's and Turso and pydantic keep uv's
 - Both Python packages build with maturin: `bindings = "bin"` for `zirbana`, and `bindings = "pyo3"` for the worker
