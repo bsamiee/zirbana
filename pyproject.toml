@@ -12,9 +12,8 @@ include = ["packages/python/zirbana", "tests/fixtures/definitions"]
 [tool.ty.terminal]
 error-on-warning = true
 
-[tool.pyright]
-typeCheckingMode = "strict"
-reportUnnecessaryTypeIgnoreComment = "error"
+[tool.ruff]
+cache-dir = ".cache/ruff"
 
 [tool.tombi.files]
 exclude = ["live-tests/tests/engine_binary_arrives/uv/pyproject.toml"] # A template the trial fills, holding `{version}` where a version stands
