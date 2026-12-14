@@ -48,7 +48,7 @@ jobs:
             - &nix
               id: nix
               name: Setup Nix environment
-              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@cda5c72d6aab19b3bec782d3fa54809b56a0465b # main
+              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@ff2b370652014340ace80ace091a956a270740b3 # main
               timeout-minutes: 15
               with:
                   # jactionlint ignore=secrets-outside-env
@@ -56,7 +56,7 @@ jobs:
                   # jactionlint ignore=secrets-outside-env
                   cache-secret-key: ${{ secrets.NIX_CACHE_R2_SECRET_KEY }}
                   # jactionlint ignore=secrets-outside-env
-                  cache-signing-key: ${{ secrets.NIX_CACHE_SIGNING_KEY }}
+                  cache-signing-key: ${{ case(github.job == 'build', secrets.NIX_CACHE_SIGNING_KEY, '') }}
                   dev-shell: ${{ case(github.job == 'plan', '', 'ci-regctl') }}
             - id: image
               name: Read the systems, name, and tag of the image from the flake
@@ -66,7 +66,10 @@ jobs:
                         systems = builtins.filter (system: packages.${system} ? postgres-image) (builtins.attrNames packages);
                         image = packages.${builtins.head systems}.postgres-image;
                       in { inherit systems; name = image.imageName; tag = image.imageTag; }
-              run: printf 'image=%s\n' "$(nix eval --json .#packages --apply "$APPLY")" >>"$GITHUB_OUTPUT"
+              run: |-
+                  image="$(nix eval --json .#packages --apply "$APPLY")"
+                  printf 'image=%s\n' "$image" >>"$GITHUB_OUTPUT"
+                  jq -r '"### Member image plan\n\n| Field | Value |\n| --- | --- |\n| Image | `\(.name):\(.tag)` |\n| Systems | `\(.systems | join(", "))` |"' <<<"$image" >>"$GITHUB_STEP_SUMMARY"
 
     # --- [BUILD]
 
@@ -93,6 +96,7 @@ jobs:
             - *nix
             - &login
               name: Log in to GHCR
+              timeout-minutes: *net
               env:
                   TOKEN: ${{ github.token }}
               run: regctl registry login "${NAME%%/*}" --user "$GITHUB_ACTOR" --pass-stdin <<<"$TOKEN"
@@ -101,20 +105,31 @@ jobs:
               env:
                   SYSTEM: ${{ matrix.system }}
               run: |-
+                  build_start=$EPOCHSECONDS
                   stream="$(nix build --no-link --print-out-paths ".#packages.$SYSTEM.postgres-image")"
                   "$stream" >"$RUNNER_TEMP/image.tar"
+                  build_s=$((EPOCHSECONDS - build_start))
+                  push_start=$EPOCHSECONDS
                   layout="ocidir://$RUNNER_TEMP/oci:$TAG"
                   regctl image import "$layout" "$RUNNER_TEMP/image.tar"
                   digest="$(regctl image digest "$layout")"
                   regctl image copy "$layout" "$NAME@$digest"
+                  push_s=$((EPOCHSECONDS - push_start))
+                  size_mib="$(du -m "$RUNNER_TEMP/image.tar" | cut -f1)"
                   printf '%s\n' "$digest" >"$RUNNER_TEMP/digest"
-                  printf 'stream=%s\n' "$stream" >>"$GITHUB_OUTPUT"
+                  printf 'stream=%s\ndigest=%s\n' "$stream" "$digest" >>"$GITHUB_OUTPUT"
+                  printf '### Platform image (%s)\n\n| Metric | Value |\n| --- | --- |\n| Digest | %s |\n| Archive size | %s MiB |\n| Nix build + stream | %ss |\n| OCI import + push | %ss |\n| Store path | %s |\n' \
+                    "$SYSTEM" "$digest" "$size_mib" "$build_s" "$push_s" "$stream" >>"$GITHUB_STEP_SUMMARY"
             - name: Publish the image closure to the Nix cache
               if: ${{ steps.nix.outputs.publish-store != '' }}
+              timeout-minutes: 15
               env:
                   STORE: ${{ steps.nix.outputs.publish-store }}
                   STREAM: ${{ steps.push.outputs.stream }}
-              run: nix copy --to "$STORE" "$STREAM"
+              run: |-
+                  start=$EPOCHSECONDS
+                  nix copy --to "$STORE" "$STREAM"
+                  printf '\n- Nix cache upload: %ss\n' "$((EPOCHSECONDS - start))" >>"$GITHUB_STEP_SUMMARY"
             - name: Upload platform digest
               uses: actions/upload-artifact@v7.0.2
               timeout-minutes: *net
@@ -152,18 +167,23 @@ jobs:
                   path: ${{ runner.temp }}/digests
             - id: index
               name: Push the OCI index by digest
+              timeout-minutes: *net
               run: |-
                   mapfile -t digests < <(cat "$RUNNER_TEMP"/digests/digest-*/digest)
                   digest="$(regctl index create "$NAME" --by-digest "${digests[@]/#/--digest=}" \
                     --annotation "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY")"
                   printf 'digest=%s\n' "$digest" >>"$GITHUB_OUTPUT"
+                  printf '### OCI image index\n\n| Field | Value |\n| --- | --- |\n| Image | %s:%s |\n| Index digest | %s |\n| Platform count | %s |\n' \
+                    "$NAME" "$TAG" "$digest" "${#digests[@]}" >>"$GITHUB_STEP_SUMMARY"
             - name: Attest image provenance
               uses: actions/attest@v4.2.2
+              timeout-minutes: *net
               with:
                   subject-name: ${{ env.NAME }}
                   subject-digest: ${{ steps.index.outputs.digest }}
                   push-to-registry: true
             - name: Tag the index
+              timeout-minutes: *net
               env:
                   DIGEST: ${{ steps.index.outputs.digest }}
               run: regctl image copy "$NAME@$DIGEST" "$NAME:$TAG"
@@ -188,9 +208,13 @@ jobs:
               env:
                   DIGEST: ${{ needs.publish.outputs.digest }}
               run: |-
-                  mapfile -t pins < <(grep --recursive --files-with-matches --fixed-strings "\"$NAME:$TAG@sha256:" crates)
-                  sed -i -E "s#\"$NAME:$TAG@sha256:[0-9a-f]{64}\"#\"$NAME:$TAG@$DIGEST\"#" "${pins[@]}"
-                  printf 'changed=%s\n' "$(git diff --name-only | paste -sd, -)" >>"$GITHUB_OUTPUT"
+                  mapfile -t pins < <(grep --recursive --files-with-matches --fixed-strings "\"$NAME:$TAG@sha256:" crates || [[ $? -eq 1 ]])
+                  (( ! ${#pins[@]} )) || sed -i -E "s#\"$NAME:$TAG@sha256:[0-9a-f]{64}\"#\"$NAME:$TAG@$DIGEST\"#" "${pins[@]}"
+                  changed="$(git diff --name-only | paste -sd, -)"
+                  printf 'changed=%s\n' "$changed" >>"$GITHUB_OUTPUT"
+                  jq -rn --arg digest "$DIGEST" --arg changed "${changed:-none}" '
+                    "### Member image pin proposal\n\n| Field | Value |\n| --- | --- |\n| Target digest | `\($digest)` |\n| Changed files | `\($changed)` |"
+                  ' >>"$GITHUB_STEP_SUMMARY"
             - id: app-token
               name: Create pins App token
               if: ${{ steps.pin.outputs.changed != '' }}
@@ -203,16 +227,21 @@ jobs:
                   permission-pull-requests: write
             - name: Push pin branch and open or update PR
               if: ${{ steps.pin.outputs.changed != '' }}
+              timeout-minutes: *net
               env:
                   GH_TOKEN: ${{ steps.app-token.outputs.token }}
                   BOT: ${{ steps.app-token.outputs.app-slug }}[bot]
                   BASE: ${{ github.ref_name }}
                   BRANCH: member-image-pins/${{ github.ref_name }}
               run: |-
-                  [[ "$(git ls-remote origin "refs/heads/$BASE" | cut -f1)" == "$GITHUB_SHA" ]]
+                  [[ "$(git ls-remote origin "refs/heads/$BASE" | cut -f1)" == "$GITHUB_SHA" ]] || {
+                    printf '::warning::Branch %s moved past %s; skipping stale pin update\n' "$BASE" "$GITHUB_SHA"
+                    exit 1
+                  }
                   bot_id="$(gh api "users/$BOT" --jq .id)"
                   git -c user.name="$BOT" -c user.email="$bot_id+$BOT@users.noreply.github.com" commit --all --message 'chore: pin the member image to its published index'
                   gh auth setup-git
                   previous="$(git ls-remote origin "refs/heads/$BRANCH" | cut -f1)"
                   git push --force-with-lease="refs/heads/$BRANCH:$previous" origin "HEAD:refs/heads/$BRANCH"
-                  [[ "$(gh pr list --head "$BRANCH" --base "$BASE" --state open --json number --jq length)" -gt 0 ]] || gh pr create --base "$BASE" --head "$BRANCH" --fill
+                  pr_count="$(gh pr list --head "$BRANCH" --base "$BASE" --state open --json number --jq length)"
+                  (( pr_count > 0 )) || gh pr create --base "$BASE" --head "$BRANCH" --fill

@@ -57,18 +57,34 @@ jobs:
                   sparse-checkout-cone-mode: false
             - id: plan
               name: Resolve the release version and engine matrix
+              env:
+                  PUBLISH: ${{ github.ref_type == 'tag' && (github.event_name != 'workflow_dispatch' || !inputs.dry-run) }}
               run: |-
-                  python3 -c 'import json, sys, tomllib; json.dump([tomllib.load(open(path, "rb")) for path in sys.argv[1:]], sys.stdout)' Cargo.toml rust-toolchain.toml \
-                    | jq -r -L .github 'include "release"; plan' >>"$GITHUB_OUTPUT"
-                  git show -s --format='source-date=%ct' >>"$GITHUB_OUTPUT"
+                  plan="$(python3 -c 'import json, pathlib, sys, tomllib; json.dump([tomllib.loads(pathlib.Path(p).read_text()) for p in sys.argv[1:]], sys.stdout)' Cargo.toml rust-toolchain.toml \
+                    | jq -r -L .github 'include "release"; plan')"
+                  source_date="$(git show -s --format='%ct')"
+                  printf '%s\nsource-date=%s\n' "$plan" "$source_date" >>"$GITHUB_OUTPUT"
+                  jq -Rnr --arg publish "$PUBLISH" --arg epoch "$source_date" '
+                    [inputs | capture("^(?<k>[^=]+)=(?<v>.*)$")] | from_entries |
+                    "### Release plan\n\n| Field | Value |\n| --- | --- |\n| Version | `\(.version)` |\n| npm dist-tag | `\(.tag)` |\n| Publish | `\($publish)` |\n| `SOURCE_DATE_EPOCH` | `\($epoch)` |\n| Targets | `\(.["engine-matrix"] | fromjson.include | map(.rid) | join(", "))` |"
+                  ' <<<"$plan" >>"$GITHUB_STEP_SUMMARY"
             - name: Require a default-branch commit the gate passed
               if: ${{ github.ref_type == 'tag' && (github.event_name != 'workflow_dispatch' || !inputs.dry-run) }}
+              timeout-minutes: *net
               env:
                   GH_TOKEN: ${{ github.token }}
                   DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
               run: |-
-                  [[ "$(gh api "repos/$GITHUB_REPOSITORY/compare/$DEFAULT_BRANCH...$GITHUB_SHA" --jq .status)" =~ ^(identical|behind)$ ]]
-                  [[ "$(gh run list --workflow gate.yml --commit "$GITHUB_SHA" --branch "$DEFAULT_BRANCH" --event push --status success --json databaseId --jq length)" -gt 0 ]]
+                  compare="$(gh api "repos/$GITHUB_REPOSITORY/compare/$DEFAULT_BRANCH...$GITHUB_SHA" --jq .status)"
+                  [[ "$compare" =~ ^(identical|behind)$ ]] || {
+                    printf '::error::Commit %s is %s relative to %s\n' "$GITHUB_SHA" "$compare" "$DEFAULT_BRANCH"
+                    exit 1
+                  }
+                  passed="$(gh run list --workflow gate.yml --commit "$GITHUB_SHA" --branch "$DEFAULT_BRANCH" --event push --status success --json databaseId --jq length)"
+                  (( passed > 0 )) || {
+                    printf '::error::No passing gate.yml push run found for %s on %s\n' "$GITHUB_SHA" "$DEFAULT_BRANCH"
+                    exit 1
+                  }
 
     # --- [ENGINE]
 
@@ -96,7 +112,7 @@ jobs:
               with:
                   persist-credentials: false
             - name: Setup Nix environment
-              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@cda5c72d6aab19b3bec782d3fa54809b56a0465b # main
+              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@ff2b370652014340ace80ace091a956a270740b3 # main
               timeout-minutes: 15
               with:
                   # jactionlint ignore=secrets-outside-env
@@ -105,12 +121,22 @@ jobs:
                   cache-secret-key: &cache-secret-key ${{ secrets.NIX_CACHE_R2_SECRET_KEY }}
                   dev-shell: ci-engine
             - name: Build the engine wheel and stage its npm platform package
+              env:
+                  TARGET: ${{ matrix.target }}
+                  RID: ${{ matrix.rid }}
               run: |-
+                  start=$EPOCHSECONDS
                   uv build --wheel --package zirbana --out-dir dist
                   unzip -p dist/*.whl '*.data/scripts/zirbana' >dist/zirbana
                   jq -L .github --arg version "$VERSION" --arg os "$OS" --arg cpu "$CPU" \
                       'include "release"; platform_manifest($version; $os; $cpu)' \
                       packages/javascript/zirbana/package.json >dist/package.json
+                  duration=$((EPOCHSECONDS - start))
+                  bin_kib="$(du -sk dist/zirbana | awk '{ print $1 }')"
+                  whl_kib="$(du -skc dist/*.whl | awk 'END { print $1 }')"
+                  jq -rn --arg rid "$RID" --arg target "$TARGET" --arg duration "$duration" --arg bin "$bin_kib" --arg whl "$whl_kib" '
+                    "### Engine build (`\($rid)`)\n\n| Metric | Value |\n| --- | --- |\n| Target | `\($target)` |\n| Duration | `\($duration)s` |\n| Binary size | `\($bin) KiB` |\n| Wheel size | `\($whl) KiB` |"
+                  ' >>"$GITHUB_STEP_SUMMARY"
             - name: Upload platform wheel and package
               uses: actions/upload-artifact@v7.0.2
               timeout-minutes: *net
@@ -138,7 +164,7 @@ jobs:
             - *checkout
             - parallel:
                   - name: Setup Nix environment
-                    uses: bsamiee/Parametric_Forge/.github/actions/nix-env@cda5c72d6aab19b3bec782d3fa54809b56a0465b # main
+                    uses: bsamiee/Parametric_Forge/.github/actions/nix-env@ff2b370652014340ace80ace091a956a270740b3 # main
                     timeout-minutes: 15
                     with:
                         cache-access-key: *cache-access-key
@@ -156,6 +182,7 @@ jobs:
                   mkdir engines npm-tarballs
                   jq -r '.include[] | "platform/platform-\(.rid)/zirbana", "engines/zirbana-\(.os)-\(.cpu)"' <<<"$ENGINE_MATRIX" | xargs -n 2 ln
                   (cd engines && sha256sum -- * >SHA256SUMS)
+                  jq -rn --rawfile sums engines/SHA256SUMS '"### Staged engine checksums\n\n```\n\($sums)```"' >>"$GITHUB_STEP_SUMMARY"
             - name: Build TypeScript package and pack npm tarballs
               background: true
               run: |-
@@ -171,11 +198,9 @@ jobs:
             - name: Pack NuGet package
               background: true
               run: |-
-                  project=packages/dotnet/Zirbana
-                  for package in platform/platform-*; do
-                    install -D "$package/zirbana" "$project/runtimes/${package#platform/platform-}/native/zirbana"
-                  done
-                  dotnet pack "$project" --configuration Release "-p:Version=$VERSION" --output nuget-packages
+                  jq -r '.include[] | "platform/platform-\(.rid)/zirbana", "packages/dotnet/Zirbana/runtimes/\(.rid)/native/zirbana"' <<<"$ENGINE_MATRIX" \
+                    | xargs -n 2 install -D
+                  dotnet pack packages/dotnet/Zirbana --configuration Release "-p:Version=$VERSION" --output nuget-packages
             - wait-all: true
             - name: Upload engine release assets
               uses: actions/upload-artifact@v7.0.2
@@ -219,7 +244,7 @@ jobs:
             - parallel:
                   - &shell
                     name: Setup Nix environment
-                    uses: bsamiee/Parametric_Forge/.github/actions/nix-env@cda5c72d6aab19b3bec782d3fa54809b56a0465b # main
+                    uses: bsamiee/Parametric_Forge/.github/actions/nix-env@ff2b370652014340ace80ace091a956a270740b3 # main
                     timeout-minutes: 15
                     with:
                         cache-access-key: *cache-access-key
@@ -235,7 +260,12 @@ jobs:
               env:
                   RID: ${{ matrix.rid }}
                   VERSION: ${{ needs.version.outputs.version }}
-              run: node live-tests/tests/engine_binary_arrives/verify.ts "$RUNNER_TEMP/release" "$RID" "$VERSION"
+              run: |-
+                  start=$EPOCHSECONDS
+                  node live-tests/tests/engine_binary_arrives/verify.ts "$RUNNER_TEMP/release" "$RID" "$VERSION"
+                  jq -rn --arg rid "$RID" --arg version "$VERSION" --arg duration "$((EPOCHSECONDS - start))" '
+                    "### Package verification (`\($rid)`)\n\n- Version: `\($version)`\n- Duration: `\($duration)s`"
+                  ' >>"$GITHUB_STEP_SUMMARY"
 
     # --- [PUBLISH]
 
@@ -271,20 +301,36 @@ jobs:
                   user: ${{ vars.NUGET_USER }}
             - name: Publish npm packages
               background: true
+              timeout-minutes: *net
               run: |-
-                  for tarball in release/npm-tarballs/platforms/*.tgz release/npm-tarballs/main/*.tgz; do
-                    npm publish "$tarball" --access public --tag "$TAG" \
-                      || npm view "$(tar -xOzf "$tarball" package/package.json | jq -r '"\(.name)@\(.version)"')" version
-                  done
+                  cat <<'EOF' >"$RUNNER_TEMP/publish-npm.sh"
+                  #!/usr/bin/env bash
+                  set -euo pipefail
+                  npm publish "$1" --access public --tag "$TAG" \
+                    || npm view "$(tar -xOzf "$1" package/package.json | jq -r '"\(.name)@\(.version)"')" version
+                  EOF
+                  printf '%s\0' release/npm-tarballs/platforms/*.tgz release/npm-tarballs/main/*.tgz \
+                    | xargs -0 -n 1 bash "$RUNNER_TEMP/publish-npm.sh"
             - name: Push NuGet packages
               background: true
+              timeout-minutes: *net
               env:
                   NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
               run: dotnet nuget push release/nuget-packages/*.nupkg --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
             - name: Publish wheels with PyPI attestations
               background: true
+              timeout-minutes: *net
               run: uv --preview-features pypi-attestations publish --trusted-publishing always --check-url https://pypi.org/simple 'release/platform-*/*.whl'
             - wait-all: true
+            - name: Summarize published packages
+              run: |-
+                  shopt -s nullglob
+                  npm_files=(release/npm-tarballs/platforms/*.tgz release/npm-tarballs/main/*.tgz)
+                  nuget_files=(release/nuget-packages/*.nupkg)
+                  wheel_files=(release/platform-*/*.whl)
+                  jq -rn --arg npm "${#npm_files[@]}" --arg tag "$TAG" --arg nuget "${#nuget_files[@]}" --arg wheel "${#wheel_files[@]}" '
+                    "### Package publication\n\n| Registry | Artifacts | Channel |\n| --- | --- | --- |\n| npm | `\($npm)` | `\($tag)` |\n| NuGet | `\($nuget)` | `api.nuget.org` |\n| PyPI | `\($wheel)` | `trusted-publishing` |"
+                  ' >>"$GITHUB_STEP_SUMMARY"
 
     # --- [RELEASE]
 
@@ -308,10 +354,16 @@ jobs:
                   path: engines
             - name: Attest release binaries
               uses: actions/attest@v4.2.2
+              timeout-minutes: *net
               with:
                   subject-checksums: engines/SHA256SUMS
             - name: Publish the GitHub release
+              timeout-minutes: *net
               env:
                   GH_TOKEN: ${{ github.token }}
                   PRERELEASE: ${{ needs.version.outputs.tag == 'next' }}
-              run: gh release create "$GITHUB_REF_NAME" engines/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --prerelease="$PRERELEASE"
+              run: |-
+                  gh release create "$GITHUB_REF_NAME" engines/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --prerelease="$PRERELEASE"
+                  jq -rn --arg ref "$GITHUB_REF_NAME" --arg pre "$PRERELEASE" --rawfile sums engines/SHA256SUMS '
+                    "### GitHub release\n\n- Tag: `\($ref)`\n- Prerelease: `\($pre)`\n\n```\n\($sums)```"
+                  ' >>"$GITHUB_STEP_SUMMARY"

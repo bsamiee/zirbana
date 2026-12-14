@@ -65,6 +65,7 @@
             pins.packages = [
               pkgs.gh-actions-lock
               pkgs.jactionlint
+              pkgs.jq
               pkgs.shellcheck
             ];
             regctl.packages = [ pkgs.regclient.regctl ];
@@ -84,20 +85,28 @@
                 pkgs.cargo-shear
                 pkgs.local.cargo-dylint
                 pkgs.local.cargo-nextest
-                pkgs.local.cargo-zigbuild
                 pkgs.local.ruff
                 pkgs.local.tombi
                 pkgs.local.ty
-                pkgs.zig
               ]
-              ++ compiler;
+              ++ compiler
+              ++ lib.optionals isLinux [
+                pkgs.local.cargo-zigbuild
+                pkgs.zig
+              ];
             };
             default = {
               requires = [
                 "gate"
                 "regctl"
               ];
-              packages = [ pkgs.cargo-mutants ];
+              packages = [
+                pkgs.cargo-mutants
+              ]
+              ++ lib.optionals (!isLinux) [
+                pkgs.local.cargo-zigbuild
+                pkgs.zig
+              ];
             };
           };
 
