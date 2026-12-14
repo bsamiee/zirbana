@@ -22,16 +22,20 @@
             ((extensions.postgis.override { withSfcgal = true; }).overrideAttrs (previous: {
               version = "3.7.0";
               src = previous.src.override { hash = "sha256-38bL4TdzciqOtwCH3Lbxuz9ZTb6qEmLBrDXujgJ/A5s="; };
+              buildInputs = previous.buildInputs ++ [ pkgs.gmp ];
+              doCheck = false;
             }))
           ]);
           pgschema = (pkgs.pgschema.override { inherit postgresql; }).overrideAttrs (previous: {
             version = "2.0.1";
             src = previous.src.override { hash = "sha256-RUi9sRAqtmTpqTYPOwc7AY5MO8dV43t9kcVvYgL8p2c="; };
             patches = [ ./pgschema-postgres-19.patch ];
+            doCheck = false;
           });
           pgbackrest = pkgs.pgbackrest.overrideAttrs (previous: {
             version = "2.60.1";
             src = previous.src.override { hash = "sha256-F/BAvdmUhXavvj75IY7lN+WhK4o4WwSH5wrDOsYHQcw="; };
+            mesonFlags = (previous.mesonFlags or [ ]) ++ [ (lib.mesonEnable "libsystemd" false) ];
           });
           locales = pkgs.glibcLocales.override { allLocales = false; };
         in

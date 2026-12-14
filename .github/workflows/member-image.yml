@@ -58,6 +58,7 @@ jobs:
                   # jactionlint ignore=secrets-outside-env
                   cache-signing-key: ${{ case(github.job == 'build', secrets.NIX_CACHE_SIGNING_KEY, '') }}
                   dev-shell: ${{ case(github.job == 'plan', '', 'ci-regctl') }}
+                  publish: ${{ github.job == 'build' }}
             - id: image
               name: Read the systems, name, and tag of the image from the flake
               env:
@@ -101,11 +102,22 @@ jobs:
                   TOKEN: ${{ github.token }}
               run: regctl registry login "${NAME%%/*}" --user "$GITHUB_ACTOR" --pass-stdin <<<"$TOKEN"
             - id: push
-              name: Build the platform image and push it by digest
+              name: Build the platform image, stream cache closures, and push by digest
               env:
                   SYSTEM: ${{ matrix.system }}
+                  STORE: ${{ steps.nix.outputs.publish-store }}
               run: |-
                   build_start=$EPOCHSECONDS
+                  nfb_args=(
+                    --flake ".#packages.$SYSTEM"
+                    --skip-cached
+                    --no-nom
+                    --option http-connections 16
+                    --option http3 false
+                  )
+                  [[ -z "$STORE" ]] || nfb_args+=(--copy-to "$STORE" --push-build-closure)
+                  env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN -u AWS_ENDPOINT_URL -u AWS_REGION \
+                    nix-fast-build "${nfb_args[@]}"
                   stream="$(nix build --no-link --print-out-paths ".#packages.$SYSTEM.postgres-image")"
                   "$stream" >"$RUNNER_TEMP/image.tar"
                   build_s=$((EPOCHSECONDS - build_start))
@@ -117,19 +129,9 @@ jobs:
                   push_s=$((EPOCHSECONDS - push_start))
                   size_mib="$(du -m "$RUNNER_TEMP/image.tar" | cut -f1)"
                   printf '%s\n' "$digest" >"$RUNNER_TEMP/digest"
-                  printf 'stream=%s\ndigest=%s\n' "$stream" "$digest" >>"$GITHUB_OUTPUT"
-                  printf '### Platform image (%s)\n\n| Metric | Value |\n| --- | --- |\n| Digest | %s |\n| Archive size | %s MiB |\n| Nix build + stream | %ss |\n| OCI import + push | %ss |\n| Store path | %s |\n' \
+                  printf 'digest=%s\n' "$digest" >>"$GITHUB_OUTPUT"
+                  printf '### Platform image (%s)\n\n| Metric | Value |\n| --- | --- |\n| Digest | %s |\n| Archive size | %s MiB |\n| Nix build + cache stream | %ss |\n| OCI import + push | %ss |\n| Store path | %s |\n' \
                     "$SYSTEM" "$digest" "$size_mib" "$build_s" "$push_s" "$stream" >>"$GITHUB_STEP_SUMMARY"
-            - name: Publish the image closure to the Nix cache
-              if: ${{ steps.nix.outputs.publish-store != '' }}
-              timeout-minutes: 15
-              env:
-                  STORE: ${{ steps.nix.outputs.publish-store }}
-                  STREAM: ${{ steps.push.outputs.stream }}
-              run: |-
-                  start=$EPOCHSECONDS
-                  nix copy --to "$STORE" "$STREAM"
-                  printf '\n- Nix cache upload: %ss\n' "$((EPOCHSECONDS - start))" >>"$GITHUB_STEP_SUMMARY"
             - name: Upload platform digest
               uses: actions/upload-artifact@v7.0.2
               timeout-minutes: *net

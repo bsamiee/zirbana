@@ -68,7 +68,10 @@
               pkgs.jq
               pkgs.shellcheck
             ];
-            regctl.packages = [ pkgs.regclient.regctl ];
+            regctl.packages = [
+              pkgs.nix-fast-build
+              pkgs.regclient.regctl
+            ];
 
             gate = {
               requires = [

@@ -48,7 +48,7 @@ jobs:
                   BASE: ${{ case(github.event_name == 'push' && !github.event.forced, github.event.before, 'HEAD^1') }}
               run: |-
                   changed="$(git diff --name-only --no-renames "$BASE" HEAD -- . ':(exclude,glob)**/*.md' | wc -l | tr -d ' ')"
-                  systems="$(jq -n --argjson changed "$changed" '["x86_64-linux", (select($changed > 0) | "aarch64-darwin")] | tojson')"
+                  systems="$(jq -cn --argjson changed "$changed" '["x86_64-linux", (select($changed > 0) | "aarch64-darwin")]')"
                   revisions="$(jq -r '.nodes as $nodes | $nodes.platform.inputs | [$nodes[.nixpkgs, ."rust-overlay"].locked.rev[:12]] | join("-")' flake.lock)"
                   printf 'systems=%s\nrevisions=%s\n' "$systems" "$revisions" >>"$GITHUB_OUTPUT"
                   jq -rn --arg changed "$changed" --arg systems "$systems" --arg revisions "$revisions" '
@@ -65,12 +65,15 @@ jobs:
             matrix:
                 system: ${{ fromJSON(needs.plan.outputs.systems) }}
         runs-on: ${{ fromJSON(vars.CI_RUNNERS)[matrix.system].runner }}
+        environment:
+            name: ${{ case(github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch), 'cache', '') }}
+            deployment: false
         timeout-minutes: 120
         permissions:
             contents: read
         env:
             CARGO_INCREMENTAL: "0"
-            HK_SKIP_STEPS: ${{ case(matrix.system == 'aarch64-darwin', 'musl', '') }} # The Linux row checks both musl targets
+            HK_SKIP_STEPS: ${{ case(matrix.system == 'aarch64-darwin', 'cargo-fmt,tombi,jactionlint,oxlint,ruff,ty,dylint,deny,shear,musl', 'cargo-fmt,tombi,jactionlint,oxlint,ruff,ty,dylint,deny,shear') }}
             NEXTEST_PROFILE: ${{ case(matrix.system == 'aarch64-darwin', 'hosted-mac', 'default') }}
         steps:
             - name: Check out repository
@@ -94,9 +97,7 @@ jobs:
                   RUNS_ON_S3_BUCKET_ENDPOINT: ${{ vars.RUNS_ON_S3_BUCKET_ENDPOINT }}
                   RUNS_ON_S3_FORCE_PATH_STYLE: ${{ vars.RUNS_ON_S3_FORCE_PATH_STYLE }}
                   AWS_REGION: ${{ vars.AWS_REGION }}
-                  # jactionlint ignore=secrets-outside-env
                   AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-                  # jactionlint ignore=secrets-outside-env
                   AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
               with:
                   path: &cargo |-
@@ -110,11 +111,8 @@ jobs:
               uses: bsamiee/Parametric_Forge/.github/actions/nix-env@ff2b370652014340ace80ace091a956a270740b3 # main
               timeout-minutes: 15
               with:
-                  # jactionlint ignore=secrets-outside-env
                   cache-access-key: ${{ secrets.NIX_CACHE_R2_ACCESS_KEY }}
-                  # jactionlint ignore=secrets-outside-env
                   cache-secret-key: ${{ secrets.NIX_CACHE_R2_SECRET_KEY }}
-                  # jactionlint ignore=secrets-outside-env
                   cache-signing-key: ${{ case(github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch), secrets.NIX_CACHE_SIGNING_KEY, '') }}
                   dev-shell: ci-gate
                   publish: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}

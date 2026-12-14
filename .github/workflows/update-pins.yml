@@ -58,6 +58,8 @@ jobs:
             - name: Refresh third-party actions
               if: ${{ github.event_name != 'repository_dispatch' }}
               timeout-minutes: 15
+              env:
+                  GH_TOKEN: ${{ github.token }}
               run: |-
                   source="$(jq -r '.nodes[.nodes[.root].inputs.platform].locked | "\(.owner)/\(.repo)"' flake.lock)"
                   # jactionlint skips workflows the lock covers, so the lock is rebuilt after the update

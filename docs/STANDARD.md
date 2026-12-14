@@ -4,7 +4,7 @@ Checks, rules, and crates particular to this repository.
 
 ## [01]-[GATE]
 
-Run `nix develop -c hk check --all --slow` from the repository root. Steps run in parallel, each after the steps its `depends` names. `hk check --all` runs the file steps alone, the pre-commit hook runs them on staged files, and `--step <name>` selects one step. `.config/hk.pkl` holds each step.
+Run `nix develop -c hk check --all --slow` from the repository root. Steps run in parallel, each after the steps its `depends` names. `hk check --all` runs the file steps alone, and `--step <name>` selects one step. `.config/hk.pkl` holds each step.
 
 | [INDEX] | [STEP]          | [PROFILE] | [CHECK]                                                       |
 | :-----: | :-------------- | :-------: | :------------------------------------------------------------ |
@@ -59,7 +59,6 @@ Run `nix develop -c hk check --all --slow` from the repository root. Steps run i
 - `cargo xtask check` compares generated files with in-memory output and reports drift
 - Decoded description is an `insta` snapshot, no written file
 - Nextest and hk read `.config`. Cargo Deny reads `.cargo/deny.toml`, and Tombi reads the root `pyproject.toml`
-- Git's pre-commit hook runs the file steps, fixing nothing: `cargo-fmt`, `ty`, and `jactionlint` over the workspace once a file of theirs is staged, and tombi, ruff, and oxlint over the files staged
 - `rustfmt.toml` and `clippy.toml` stay at the root, the one project path each tool reads with no flag or variable
 - `CLIPPY_CONF_DIR` in Cargo's `[env]` reaches every process a test starts, so a consumer's app a test lints would take this repository's bans
 - Cargo's `fine-grain-locking` stays off until a Cargo release stops it deadlocking concurrent builds
