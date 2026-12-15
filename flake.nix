@@ -37,7 +37,6 @@
         { lib, pkgs, ... }:
         let
           inherit (pkgs.stdenv.hostPlatform) isLinux;
-          compiler = lib.optional isLinux pkgs.stdenv.cc;
         in
         {
 
@@ -66,7 +65,7 @@
                 components = [ ];
                 targets = lib.optional isLinux pkgs.pkgsMusl.stdenv.hostPlatform.rust.rustcTarget;
               };
-              packages = [ pkgs.jq ] ++ compiler ++ lib.optional isLinux pkgs.zig;
+              packages = [ pkgs.jq ] ++ lib.optional isLinux pkgs.zig;
             };
             pins = {
               requires = [ "base" ];
@@ -92,8 +91,7 @@
                 pkgs.local.cargo-nextest
                 pkgs.local.ty
                 pkgs.sccache
-              ]
-              ++ compiler;
+              ];
             };
             gate-lint = {
               requires = [ "base" ];
@@ -105,7 +103,6 @@
                 pkgs.local.cargo-nextest
                 pkgs.sccache
               ]
-              ++ compiler
               ++ lib.optionals isLinux [
                 pkgs.local.cargo-zigbuild
                 pkgs.zig

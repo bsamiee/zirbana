@@ -37,7 +37,7 @@ Run `nix develop -c hk check --all --slow` from the repository root. Steps run i
 - Package feature unification isolates worker builds from workspace features, and `worker-stable` selects `postgres` explicitly for its second run
 - Dylint requires at least one loaded lint library and selects library, binary, and test targets
 - Type-aware oxlint reads the declarations built by `tsc`
-- Ruff and ty are the shell's releases, which the platform pins with the lint baseline the `uv` step links at `.cache/lint`, and ty checks the lowest Python `requires-python` accepts
+- Ruff and ty are the shell's releases, which the platform pins with the lint baseline the shell entry links at `.cache/lint`, and ty checks the lowest Python `requires-python` accepts
 - Oxlint allows generated module length, runtime callback types, boxed strings, builder field names, and generated `_tag` fields
 - Nextest reads the installed JavaScript package and the synced Python environment during the workspace tests
 - Insta rejects changed, pending, and unreferenced snapshots. Stable worker tests disable snapshot updates

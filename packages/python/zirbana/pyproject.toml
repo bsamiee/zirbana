@@ -34,7 +34,7 @@ python-source = "python"
 strict = true # An unknown marker, an unregistered configuration key, and an `xfail` that passes each fail the run
 
 [tool.ruff]
-extend         = "../../../.cache/lint/ruff/ruff.toml" # Forge lint baseline of the locked revision, linked by shell setup
+extend         = "../../../.cache/lint/ruff/ruff.toml" # Forge lint baseline of the locked revision, linked by the shell entry
 extend-exclude = ["python/zirbana/_generated"] # genco writes these builders
 
 [tool.ruff.lint.isort]
