@@ -60,14 +60,15 @@ jobs:
               env:
                   PUBLISH: ${{ github.ref_type == 'tag' && (github.event_name != 'workflow_dispatch' || !inputs.dry-run) }}
               run: |-
-                  plan="$(python3 -c 'import json, pathlib, sys, tomllib; json.dump([tomllib.loads(pathlib.Path(p).read_text()) for p in sys.argv[1:]], sys.stdout)' Cargo.toml rust-toolchain.toml \
-                    | jq -r -L .github 'include "release"; plan')"
                   source_date="$(git show -s --format='%ct')"
-                  printf '%s\nsource-date=%s\n' "$plan" "$source_date" >>"$GITHUB_OUTPUT"
-                  jq -Rnr --arg publish "$PUBLISH" --arg epoch "$source_date" '
-                    [inputs | capture("^(?<k>[^=]+)=(?<v>.*)$")] | from_entries |
-                    "### Release plan\n\n| Field | Value |\n| --- | --- |\n| Version | `\(.version)` |\n| npm dist-tag | `\(.tag)` |\n| Publish | `\($publish)` |\n| `SOURCE_DATE_EPOCH` | `\($epoch)` |\n| Targets | `\(.["engine-matrix"] | fromjson.include | map(.rid) | join(", "))` |"
-                  ' <<<"$plan" >>"$GITHUB_STEP_SUMMARY"
+                  mapfile -d '' -t emitted < <(
+                    python3 -c 'import json, pathlib, sys, tomllib; json.dump([tomllib.loads(pathlib.Path(p).read_text()) for p in sys.argv[1:]], sys.stdout)' Cargo.toml rust-toolchain.toml \
+                      | jq --raw-output0 -L .github --arg publish "$PUBLISH" --arg epoch "$source_date" \
+                          'include "release"; plan_emit($publish; $epoch)'
+                  )
+                  wait "$!"
+                  printf '%s\n' "${emitted[0]}" >>"$GITHUB_OUTPUT"
+                  printf '%s\n' "${emitted[1]}" >>"$GITHUB_STEP_SUMMARY"
             - name: Require a default-branch commit the gate passed
               if: ${{ github.ref_type == 'tag' && (github.event_name != 'workflow_dispatch' || !inputs.dry-run) }}
               timeout-minutes: *net
@@ -125,18 +126,18 @@ jobs:
                   TARGET: ${{ matrix.target }}
                   RID: ${{ matrix.rid }}
               run: |-
-                  start=$EPOCHSECONDS
+                  SECONDS=0
                   uv build --wheel --package zirbana --out-dir dist
                   unzip -p dist/*.whl '*.data/scripts/zirbana' >dist/zirbana
                   jq -L .github --arg version "$VERSION" --arg os "$OS" --arg cpu "$CPU" \
                       'include "release"; platform_manifest($version; $os; $cpu)' \
                       packages/javascript/zirbana/package.json >dist/package.json
-                  duration=$((EPOCHSECONDS - start))
-                  bin_kib="$(du -sk dist/zirbana | awk '{ print $1 }')"
-                  whl_kib="$(du -skc dist/*.whl | awk 'END { print $1 }')"
-                  jq -rn --arg rid "$RID" --arg target "$TARGET" --arg duration "$duration" --arg bin "$bin_kib" --arg whl "$whl_kib" '
-                    "### Engine build (`\($rid)`)\n\n| Metric | Value |\n| --- | --- |\n| Target | `\($target)` |\n| Duration | `\($duration)s` |\n| Binary size | `\($bin) KiB` |\n| Wheel size | `\($whl) KiB` |"
-                  ' >>"$GITHUB_STEP_SUMMARY"
+                  duration=$SECONDS
+                  read -r bin_kib _ < <(du -sk dist/zirbana)
+                  whl_kib=0
+                  while read -r kib _; do whl_kib=$kib; done < <(du -skc dist/*.whl)
+                  printf '### Engine build (\140%s\140)\n\n| Metric | Value |\n| --- | --- |\n| Target | \140%s\140 |\n| Duration | \140%ss\140 |\n| Binary size | \140%s KiB\140 |\n| Wheel size | \140%s KiB\140 |\n' \
+                    "$RID" "$TARGET" "$duration" "$bin_kib" "$whl_kib" >>"$GITHUB_STEP_SUMMARY"
             - name: Upload platform wheel and package
               uses: actions/upload-artifact@v7.0.2
               timeout-minutes: *net
@@ -182,7 +183,7 @@ jobs:
                   mkdir engines npm-tarballs
                   jq -r '.include[] | "platform/platform-\(.rid)/zirbana", "engines/zirbana-\(.os)-\(.cpu)"' <<<"$ENGINE_MATRIX" | xargs -n 2 ln
                   (cd engines && sha256sum -- * >SHA256SUMS)
-                  jq -rn --rawfile sums engines/SHA256SUMS '"### Staged engine checksums\n\n```\n\($sums)```"' >>"$GITHUB_STEP_SUMMARY"
+                  printf '### Staged engine checksums\n\n\140\140\140\n%s\n\140\140\140\n' "$(<engines/SHA256SUMS)" >>"$GITHUB_STEP_SUMMARY"
             - name: Build TypeScript package and pack npm tarballs
               background: true
               run: |-
@@ -261,11 +262,10 @@ jobs:
                   RID: ${{ matrix.rid }}
                   VERSION: ${{ needs.version.outputs.version }}
               run: |-
-                  start=$EPOCHSECONDS
+                  SECONDS=0
                   node live-tests/tests/engine_binary_arrives/verify.ts "$RUNNER_TEMP/release" "$RID" "$VERSION"
-                  jq -rn --arg rid "$RID" --arg version "$VERSION" --arg duration "$((EPOCHSECONDS - start))" '
-                    "### Package verification (`\($rid)`)\n\n- Version: `\($version)`\n- Duration: `\($duration)s`"
-                  ' >>"$GITHUB_STEP_SUMMARY"
+                  printf '### Package verification (\140%s\140)\n\n- Version: \140%s\140\n- Duration: \140%ss\140\n' \
+                    "$RID" "$VERSION" "$SECONDS" >>"$GITHUB_STEP_SUMMARY"
 
     # --- [PUBLISH]
 
@@ -303,14 +303,10 @@ jobs:
               background: true
               timeout-minutes: *net
               run: |-
-                  cat <<'EOF' >"$RUNNER_TEMP/publish-npm.sh"
-                  #!/usr/bin/env bash
-                  set -euo pipefail
-                  npm publish "$1" --access public --tag "$TAG" \
-                    || npm view "$(tar -xOzf "$1" package/package.json | jq -r '"\(.name)@\(.version)"')" version
-                  EOF
-                  printf '%s\0' release/npm-tarballs/platforms/*.tgz release/npm-tarballs/main/*.tgz \
-                    | xargs -0 -n 1 bash "$RUNNER_TEMP/publish-npm.sh"
+                  for tgz in release/npm-tarballs/platforms/*.tgz release/npm-tarballs/main/*.tgz; do
+                    npm publish "$tgz" --access public --tag "$TAG" \
+                      || npm view "$(tar -xOzf "$tgz" package/package.json | jq -r '"\(.name)@\(.version)"')" version
+                  done
             - name: Push NuGet packages
               background: true
               timeout-minutes: *net
@@ -328,9 +324,8 @@ jobs:
                   npm_files=(release/npm-tarballs/platforms/*.tgz release/npm-tarballs/main/*.tgz)
                   nuget_files=(release/nuget-packages/*.nupkg)
                   wheel_files=(release/platform-*/*.whl)
-                  jq -rn --arg npm "${#npm_files[@]}" --arg tag "$TAG" --arg nuget "${#nuget_files[@]}" --arg wheel "${#wheel_files[@]}" '
-                    "### Package publication\n\n| Registry | Artifacts | Channel |\n| --- | --- | --- |\n| npm | `\($npm)` | `\($tag)` |\n| NuGet | `\($nuget)` | `api.nuget.org` |\n| PyPI | `\($wheel)` | `trusted-publishing` |"
-                  ' >>"$GITHUB_STEP_SUMMARY"
+                  printf '### Package publication\n\n| Registry | Artifacts | Channel |\n| --- | --- | --- |\n| npm | \140%s\140 | \140%s\140 |\n| NuGet | \140%s\140 | \140api.nuget.org\140 |\n| PyPI | \140%s\140 | \140trusted-publishing\140 |\n' \
+                    "${#npm_files[@]}" "$TAG" "${#nuget_files[@]}" "${#wheel_files[@]}" >>"$GITHUB_STEP_SUMMARY"
 
     # --- [RELEASE]
 
@@ -364,6 +359,5 @@ jobs:
                   PRERELEASE: ${{ needs.version.outputs.tag == 'next' }}
               run: |-
                   gh release create "$GITHUB_REF_NAME" engines/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --prerelease="$PRERELEASE"
-                  jq -rn --arg ref "$GITHUB_REF_NAME" --arg pre "$PRERELEASE" --rawfile sums engines/SHA256SUMS '
-                    "### GitHub release\n\n- Tag: `\($ref)`\n- Prerelease: `\($pre)`\n\n```\n\($sums)```"
-                  ' >>"$GITHUB_STEP_SUMMARY"
+                  printf '### GitHub release\n\n- Tag: \140%s\140\n- Prerelease: \140%s\140\n\n\140\140\140\n%s\n\140\140\140\n' \
+                    "$GITHUB_REF_NAME" "$PRERELEASE" "$(<engines/SHA256SUMS)" >>"$GITHUB_STEP_SUMMARY"

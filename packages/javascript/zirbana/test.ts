@@ -2,10 +2,22 @@ import { spawn } from 'node:child_process';
 import { Socket } from 'node:net';
 import { createInterface } from 'node:readline';
 import { inspect } from 'node:util';
-import { type RelationalDatabase, type Request, relationalDatabase } from './generated/zirbana.ts';
-import { executable, held } from './kernel.ts';
+import type { Request } from './generated/zirbana.ts';
+import { executable, held, sealed } from './kernel.ts';
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+export interface RelationalDatabase {
+    readonly host: string;
+    readonly port: number;
+    readonly user: string;
+    readonly password: string;
+    readonly database: string;
+    readonly url: string;
+    readonly poolUrl: string;
+    readonly readUrl: string;
+    readonly tls: boolean;
+}
 
 type Fixed<Asked extends Request> = Asked extends { readonly postgres: unknown } ? RelationalDatabase : never;
 
@@ -103,6 +115,46 @@ const answered = (line: string): Answer | FixtureError => {
     } catch (cause) {
         return new FixtureError({ _tag: 'Unread', line }, { cause });
     }
+};
+
+const relationalDatabase = (values: { readonly [key: string]: string }): RelationalDatabase => {
+    const refused: string[] = [];
+    const read = (name: string): string | undefined => {
+        const value = values[name];
+        if (value === undefined) refused.push(`${name} is not set`);
+        return value;
+    };
+    const text = (name: string): string => read(name) ?? '';
+    const port = (name: string): number => {
+        const value = read(name);
+        if (value !== undefined && !(/^[1-9][0-9]{0,4}$/u.test(value) && Number(value) <= 65_535)) {
+            refused.push(`${name} holds ${JSON.stringify(value)}, not a port from 1 to 65535`);
+        }
+        return Number(value);
+    };
+    const flag = (name: string): boolean => {
+        const value = read(name);
+        if (value !== undefined && value !== 'true' && value !== 'false') {
+            refused.push(`${name} holds ${JSON.stringify(value)}, not true or false`);
+        }
+        return value === 'true';
+    };
+    const found: RelationalDatabase = sealed(
+        {
+            host: text('HOST'),
+            port: port('PORT'),
+            user: text('USER'),
+            password: text('PASSWORD'),
+            database: text('DATABASE'),
+            url: text('URL'),
+            poolUrl: text('POOL_URL'),
+            readUrl: text('READ_URL'),
+            tls: flag('TLS'),
+        },
+        ['password', 'url', 'poolUrl', 'readUrl'],
+    );
+    if (refused.length > 0) throw new Error(`relational-database values cannot be read: ${refused.join(', ')}`);
+    return found;
 };
 
 const fixed = (value: unknown): value is { readonly handle: number; readonly values: { readonly [key: string]: string } } =>

@@ -249,59 +249,96 @@ fn exported<'target>(exports: &'target Target, subpath: &'target str) -> Vec<Str
     chosen.map_or_else(Vec::new, |(target, middle)| targets(target, middle))
 }
 
+fn chained<'map>(config: &'map Config, configs: &'map BTreeMap<PathBuf, Config>, manifests: &BTreeMap<PathBuf, String>, seen: &[&'map Path]) -> Result<Vec<&'map Config>, CodegenError> {
+    let bases = config.extends.iter().map(|extends| {
+        let unresolved = || CodegenError::Unresolved { config: config.at.clone(), extends: extends.spelled.clone() };
+        let (at, extended) = extends.candidates(manifests).iter().find_map(|candidate| configs.get_key_value(candidate)).ok_or_else(unresolved)?;
+        if seen.contains(&at.as_path()) {
+            return Err(CodegenError::Circular { config: at.clone() });
+        }
+        chained(extended, configs, manifests, &[seen, slice::from_ref(&at.as_path())].concat())
+    });
+    let bases = bases.collect::<Result<Vec<_>, _>>()?;
+    Ok(iter::chain(bases.into_iter().flatten(), [config]).collect())
+}
+
+fn fitted(glob: &[u8], part: &[u8]) -> bool {
+    match (glob, part) {
+        ([], []) => true,
+        ([b'*', rest @ ..], _) => fitted(rest, part) || matches!(part, [_, after @ ..] if fitted(glob, after)),
+        ([b'?', rest @ ..], [_, after @ ..]) => {
+            let continued = after.iter().take_while(|byte| **byte & 0b1100_0000 == 0b1000_0000).count();
+            fitted(rest, after.get(continued..).unwrap_or_default())
+        }
+        ([wanted, rest @ ..], [found, after @ ..]) => wanted == found && fitted(rest, after),
+        ([_, ..], []) | ([], [_, ..]) => false,
+    }
+}
+
+fn matched(globs: &[&[u8]], file: &[&[u8]], mode: Usage) -> bool {
+    const PACKAGES: [&[u8]; 3] = [b"node_modules", b"bower_components", b"jspm_packages"];
+    let guarded = matches!(mode, Usage::Files);
+    let package = |part: &[u8]| guarded && PACKAGES.iter().any(move |listed| part.eq_ignore_ascii_case(listed));
+    let hidden = |part: &[u8]| guarded && part.first() == Some(&b'.');
+    match (globs, file) {
+        (_, []) => globs.iter().all(|glob| matches!(*glob, b"**")),
+        ([], [_, ..]) => !guarded,
+        ([b"**", rest @ ..], [part, tail @ ..]) => matched(rest, file, mode) || (!(hidden(part) || package(part)) && matched(globs, tail, mode)),
+        ([glob, rest @ ..], [part, tail @ ..]) if !glob.iter().any(|byte| b"*?".contains(byte)) => glob == part && matched(rest, tail, mode),
+        ([glob, rest @ ..], [part, tail @ ..]) => {
+            let starred = matches!(glob.first(), Some(b'*' | b'?'));
+            !(package(part) || (starred && hidden(part))) && fitted(glob, part) && matched(rest, tail, mode)
+        }
+    }
+}
+
+fn parts(path: &Path) -> Vec<&[u8]> { path.components().map(|component| component.as_os_str().as_encoded_bytes()).collect() }
+
+fn fits(pattern: &Path, target: &Path, usage: Usage) -> bool {
+    let components = parts(pattern);
+    let implicit = components.last().is_some_and(|last| !last.iter().any(|byte| b".*?".contains(byte)));
+    let spread: &[&[u8]] = if implicit { &[b"**", b"*"] } else { &[] };
+    match (&components, usage) {
+        ([.., b"**"], Usage::Files) => false,
+        ([..], Usage::Files | Usage::Exclude) => matched(&[components.as_slice(), spread].concat(), &parts(target), usage),
+    }
+}
+
+fn resolve_entry(normal: &Path, declared: &Config, spelled: &str) -> Result<PathBuf, CodegenError> {
+    let spelled = spelled.replace('\\', "/");
+    let within = declared.at.parent().unwrap_or(normal);
+    let configured = spelled.strip_prefix("${configDir}").map(|rest| normal.join(rest.trim_start_matches('/')));
+    let path = configured.unwrap_or_else(|| within.join(&spelled));
+    path.normalize_lexically().map_err(|source| CodegenError::Above { config: declared.at.clone(), path, source })
+}
+
+fn resolve_project<'map>(
+    normal: &Path,
+    at: &'map PathBuf,
+    config: &'map Config,
+    configs: &'map BTreeMap<PathBuf, Config>,
+    manifests: &BTreeMap<PathBuf, String>,
+) -> Result<(&'map PathBuf, PathBuf, Project), CodegenError> {
+    let chain = chained(config, configs, manifests, &[at.as_path()])?;
+    let last = |field: fn(&Config) -> Option<&Vec<String>>| {
+        let stated = chain.iter().rev().find_map(|declared| field(declared).map(move |items| (declared, items)));
+        stated.map(|(declared, items)| items.iter().map(|spelled| resolve_entry(normal, declared, spelled)).collect::<Result<Vec<_>, _>>()).transpose()
+    };
+    let root = chain.iter().rev().find_map(|declared| match declared.options.as_ref().map(|options| &options.root) {
+        None | Some(Root::Kept) => None,
+        Some(Root::Unset) => Some(None),
+        Some(Root::At(spelled)) => Some(Some((declared, spelled))),
+    });
+    let root = root.flatten().map(|(declared, spelled)| resolve_entry(normal, declared, spelled)).transpose()?;
+    let include = last(|stated| stated.include.as_ref())?;
+    let files = last(|stated| stated.files.as_ref())?;
+    let exclude = last(|stated| stated.exclude.as_ref())?;
+    Ok((at, root.unwrap_or_else(|| normal.to_path_buf()), Project { include, files, exclude }))
+}
+
 pub fn path(folder: &Path, configs: &BTreeMap<PathBuf, Config>, manifests: &BTreeMap<PathBuf, String>) -> Result<PathBuf, CodegenError> {
-    fn chained<'map>(config: &'map Config, configs: &'map BTreeMap<PathBuf, Config>, manifests: &BTreeMap<PathBuf, String>, seen: &[&'map Path]) -> Result<Vec<&'map Config>, CodegenError> {
-        let bases = config.extends.iter().map(|extends| {
-            let unresolved = || CodegenError::Unresolved { config: config.at.clone(), extends: extends.spelled.clone() };
-            let (at, extended) = extends.candidates(manifests).iter().find_map(|candidate| configs.get_key_value(candidate)).ok_or_else(unresolved)?;
-            if seen.contains(&at.as_path()) {
-                return Err(CodegenError::Circular { config: at.clone() });
-            }
-            chained(extended, configs, manifests, &[seen, slice::from_ref(&at.as_path())].concat())
-        });
-        let bases = bases.collect::<Result<Vec<_>, _>>()?;
-        Ok(iter::chain(bases.into_iter().flatten(), [config]).collect())
-    }
-    fn matched(globs: &[&[u8]], file: &[&[u8]], mode: Usage) -> bool {
-        const PACKAGES: [&[u8]; 3] = [b"node_modules", b"bower_components", b"jspm_packages"];
-        let guarded = matches!(mode, Usage::Files);
-        let package = |part: &[u8]| guarded && PACKAGES.iter().any(move |listed| part.eq_ignore_ascii_case(listed));
-        let hidden = |part: &[u8]| guarded && part.first() == Some(&b'.');
-        match (globs, file) {
-            (_, []) => globs.iter().all(|glob| matches!(*glob, b"**")),
-            ([], [_, ..]) => !guarded,
-            ([b"**", rest @ ..], [part, tail @ ..]) => matched(rest, file, mode) || (!(hidden(part) || package(part)) && matched(globs, tail, mode)),
-            ([glob, rest @ ..], [part, tail @ ..]) if !glob.iter().any(|byte| b"*?".contains(byte)) => glob == part && matched(rest, tail, mode),
-            ([glob, rest @ ..], [part, tail @ ..]) => {
-                let starred = matches!(glob.first(), Some(b'*' | b'?'));
-                !(package(part) || (starred && hidden(part))) && fitted(glob, part) && matched(rest, tail, mode)
-            }
-        }
-    }
-    fn fitted(glob: &[u8], part: &[u8]) -> bool {
-        match (glob, part) {
-            ([], []) => true,
-            ([b'*', rest @ ..], _) => fitted(rest, part) || matches!(part, [_, after @ ..] if fitted(glob, after)),
-            ([b'?', rest @ ..], [_, after @ ..]) => {
-                let continued = after.iter().take_while(|byte| **byte & 0b1100_0000 == 0b1000_0000).count();
-                fitted(rest, after.get(continued..).unwrap_or_default())
-            }
-            ([wanted, rest @ ..], [found, after @ ..]) => wanted == found && fitted(rest, after),
-            ([_, ..], []) | ([], [_, ..]) => false,
-        }
-    }
-    fn parts(path: &Path) -> Vec<&[u8]> { path.components().map(|component| component.as_os_str().as_encoded_bytes()).collect() }
     let normal = folder.normalize_lexically().map_err(|source| CodegenError::Above { config: folder.to_owned(), path: folder.to_owned(), source })?;
     let file = |root: &Path| root.join("zirbana/resources.ts");
-    let fits = |pattern: &Path, target: &Path, usage: Usage| {
-        let components = parts(pattern);
-        let implicit = components.last().is_some_and(|last| !last.iter().any(|byte| b".*?".contains(byte)));
-        let spread: &[&[u8]] = if implicit { &[b"**", b"*"] } else { &[] };
-        match (&components, usage) {
-            ([.., b"**"], Usage::Files) => false,
-            ([..], Usage::Files | Usage::Exclude) => matched(&[components.as_slice(), spread].concat(), &parts(target), usage),
-        }
-    };
     let everything = [normal.join("**/*")];
     let holds = |project: &Project, target: &Path| {
         let include: &[PathBuf] = match (&project.include, &project.files) {
@@ -314,30 +351,7 @@ pub fn path(folder: &Path, configs: &BTreeMap<PathBuf, Config>, manifests: &BTre
         listed || (included && !project.exclude.iter().flatten().any(move |pattern| fits(pattern, target, Usage::Exclude)))
     };
     let names = configs.keys().filter(|config| config.parent() == Some(folder)).filter_map(|config| config.file_name());
-    let projects = Config::projects(folder, names).filter_map(|config| configs.get_key_value(&config)).map(|(at, config)| {
-        let chain = chained(config, configs, manifests, &[at.as_path()])?;
-        let resolved = |declared: &Config, spelled: &String| {
-            let spelled = spelled.replace('\\', "/");
-            let within = declared.at.parent().unwrap_or(&normal);
-            let configured = spelled.strip_prefix("${configDir}").map(|rest| normal.join(rest.trim_start_matches('/')));
-            let path = configured.unwrap_or_else(move || within.join(&spelled));
-            path.normalize_lexically().map_err(|source| CodegenError::Above { config: declared.at.clone(), path, source })
-        };
-        let last = |field: fn(&Config) -> Option<&Vec<String>>| {
-            let stated = chain.iter().rev().find_map(|declared| field(declared).map(move |items| (declared, items)));
-            stated.map(|(declared, items)| items.iter().map(move |spelled| resolved(declared, spelled)).collect::<Result<Vec<_>, _>>()).transpose()
-        };
-        let root = chain.iter().rev().find_map(|declared| match declared.options.as_ref().map(|options| &options.root) {
-            None | Some(Root::Kept) => None,
-            Some(Root::Unset) => Some(None),
-            Some(Root::At(spelled)) => Some(Some((declared, spelled))),
-        });
-        let root = root.flatten().map(|(declared, spelled)| resolved(declared, spelled)).transpose()?;
-        let include = last(|stated| stated.include.as_ref())?;
-        let files = last(|stated| stated.files.as_ref())?;
-        let exclude = last(|stated| stated.exclude.as_ref())?;
-        Ok((at, root.unwrap_or_else(|| normal.clone()), Project { include, files, exclude }))
-    });
+    let projects = Config::projects(folder, names).filter_map(|config| configs.get_key_value(&config)).map(|(at, config)| resolve_project(&normal, at, config, configs, manifests));
     let projects = projects.collect::<Result<Vec<_>, CodegenError>>()?;
     let entered = |project: &Project, root: &Path| {
         let single = |entry: &&PathBuf| {

@@ -130,13 +130,17 @@ export type Daemon = {
 /** A time of whole days above zero, read as a duration is and counted in days, as `expire` of a bucket holds it. */
 export type Days = string;
 
+export type DigitaloceanRegion = "nyc1" | "nyc2" | "sgp1" | "lon1" | "nyc3" | "ams3" | "fra1" | "tor1" | "sfo2" | "blr1" | "sfo3" | "syd1" | "atl1" | "ric1" | "mkc1" | "mem1" | (string & {});
+
 /** A Droplet DigitalOcean rents by its size and region, each a known name of DigitalOcean's lists or any text, held as written for DigitalOcean to refuse at planning. */
 export type DigitaloceanServer = {
     /** Region of the Droplet, its machine's location, which DigitalOcean picks where it is left out. */
-    readonly region?: "nyc1" | "nyc2" | "sgp1" | "lon1" | "nyc3" | "ams3" | "fra1" | "tor1" | "sfo2" | "blr1" | "sfo3" | "syd1" | "atl1" | "ric1" | "mkc1" | "mem1" | (string & {});
+    readonly region?: DigitaloceanRegion;
     /** Size of the Droplet, its plan, whose memory and CPUs less the machine's baseline are what placement fills, every size x86-64. */
-    readonly size: "s-1vcpu-512mb-10gb" | "s-1vcpu-1gb" | "s-1vcpu-1gb-amd" | "s-1vcpu-1gb-intel" | "s-1vcpu-1gb-35gb-intel" | "s-1vcpu-2gb" | "s-1vcpu-2gb-amd" | "s-1vcpu-2gb-intel" | "s-1vcpu-2gb-70gb-intel" | "s5-1vcpu-1gb-30gb" | "s-2vcpu-2gb" | "s5-1vcpu-1gb-50gb" | "s5-1vcpu-2gb-30gb" | "s-2vcpu-2gb-amd" | "s-2vcpu-2gb-intel" | "s5-1vcpu-2gb-50gb" | "s5-1vcpu-1gb-80gb" | "s5-1vcpu-3gb-30gb" | "s-2vcpu-2gb-90gb-intel" | "s-2vcpu-4gb" | "s5-1vcpu-3gb-50gb" | "s5-1vcpu-2gb-80gb" | "s-2vcpu-4gb-amd" | "s-2vcpu-4gb-intel" | "s5-1vcpu-3gb-80gb" | "s-2vcpu-4gb-120gb-intel" | "s5-2vcpu-2gb-30gb" | "s5-2vcpu-2gb-50gb" | "s5-2vcpu-2gb-80gb" | "s5-2vcpu-4gb-30gb" | "s5-2vcpu-4gb-50gb" | "s-2vcpu-8gb-amd" | "c-2" | "s5-2vcpu-4gb-80gb" | "s5-2vcpu-6gb-30gb" | "s5-2vcpu-6gb-50gb" | "c2-2vcpu-4gb" | "s-2vcpu-8gb-160gb-intel" | "s-4vcpu-8gb" | "s5-2vcpu-6gb-80gb" | "s-4vcpu-8gb-amd" | "s-4vcpu-8gb-intel" | "g5-2vcpu-4gb-30gb" | "g5-2vcpu-4gb-50gb" | "g5-2vcpu-4gb-80gb" | "c5-2vcpu-4gb" | "s5-4vcpu-4gb-30gb" | "g-2vcpu-8gb" | "s-4vcpu-8gb-240gb-intel" | "s5-4vcpu-4gb-50gb" | "s5-4vcpu-4gb-80gb" | "gd-2vcpu-8gb" | "g5-2vcpu-8gb-30gb" | "g5-2vcpu-8gb-50gb" | "g5-2vcpu-8gb-80gb" | "s5-4vcpu-8gb-30gb" | "g-2vcpu-8gb-intel" | "s5-4vcpu-8gb-50gb" | "gd-2vcpu-8gb-intel" | "s5-4vcpu-8gb-80gb" | "g5-2vcpu-12gb-30gb" | "g5-2vcpu-12gb-50gb" | "s-4vcpu-16gb-amd" | "m-2vcpu-16gb" | "c-4" | "g5-2vcpu-12gb-80gb" | "s5-4vcpu-12gb-30gb" | "s5-4vcpu-12gb-50gb" | "g6_5-2vcpu-8gb" | "s5-4vcpu-12gb-80gb" | "s5-6vcpu-6gb-30gb" | "g5_5-2vcpu-8gb-intel" | "g5-2vcpu-16gb-30gb" | "s5-6vcpu-6gb-50gb" | "c2-4vcpu-8gb" | "g5-2vcpu-16gb-50gb" | "s-4vcpu-16gb-320gb-intel" | "s-8vcpu-16gb" | "s5-6vcpu-6gb-80gb" | "g5-2vcpu-16gb-80gb" | "m-2vcpu-16gb-intel" | "m3-2vcpu-16gb" | "c-4-intel" | "s5-6vcpu-12gb-30gb" | "m3-2vcpu-16gb-intel" | "g5-4vcpu-8gb-30gb" | "s5-6vcpu-12gb-50gb" | "s-8vcpu-16gb-amd" | "s-8vcpu-16gb-intel" | "g5-4vcpu-8gb-50gb" | "s5-6vcpu-12gb-80gb" | "g5-4vcpu-8gb-80gb" | "s5-8vcpu-8gb-30gb" | "c2-4vcpu-8gb-intel" | "s5-8vcpu-8gb-50gb" | "c5-4vcpu-8gb" | "g-4vcpu-16gb" | "s5-8vcpu-8gb-80gb" | "s5-6vcpu-18gb-30gb" | "s-8vcpu-16gb-480gb-intel" | "s5-6vcpu-18gb-50gb" | "so-2vcpu-16gb-intel" | "so-2vcpu-16gb" | "m6-2vcpu-16gb" | "s5-6vcpu-18gb-80gb" | "g5-4vcpu-16gb-30gb" | "gd-4vcpu-16gb" | "g5-4vcpu-16gb-50gb" | "so1_5-2vcpu-16gb-intel" | "g5-4vcpu-16gb-80gb" | "s5-8vcpu-16gb-30gb" | "s5-8vcpu-16gb-50gb" | "s5-8vcpu-16gb-80gb" | "g-4vcpu-16gb-intel" | "gd-4vcpu-16gb-intel" | "g5-4vcpu-24gb-30gb" | "g5-4vcpu-24gb-50gb" | "c5-4vcpu-8gb-intel" | "so1_5-2vcpu-16gb" | "g5-4vcpu-24gb-80gb" | "s-8vcpu-32gb-amd" | "m-4vcpu-32gb" | "c-8" | "s5-8vcpu-24gb-30gb" | "s5-8vcpu-24gb-50gb" | "s5-8vcpu-24gb-80gb" | "g6_5-4vcpu-16gb" | "g5-4vcpu-32gb-30gb" | "g5_5-4vcpu-16gb-intel" | "g5-4vcpu-32gb-50gb" | "g5-4vcpu-32gb-80gb" | "c2-8vcpu-16gb" | "s-8vcpu-32gb-640gb-intel" | "m-4vcpu-32gb-intel" | "m3-4vcpu-32gb" | "g5-8vcpu-16gb-30gb" | "c-8-intel" | "g5-8vcpu-16gb-50gb" | "m3-4vcpu-32gb-intel" | "g5-8vcpu-16gb-80gb" | "c2-8vcpu-16gb-intel" | "c5-8vcpu-16gb" | "g-8vcpu-32gb" | "so-4vcpu-32gb-intel" | "so-4vcpu-32gb" | "m6-4vcpu-32gb" | "g5-8vcpu-32gb-30gb" | "g5-8vcpu-32gb-50gb" | "g5-8vcpu-32gb-80gb" | "gd-8vcpu-32gb" | "so1_5-4vcpu-32gb-intel" | "g-8vcpu-32gb-intel" | "g5-8vcpu-48gb-30gb" | "g5-8vcpu-48gb-50gb" | "gd-8vcpu-32gb-intel" | "g5-8vcpu-48gb-80gb" | "c5-8vcpu-16gb-intel" | "so1_5-4vcpu-32gb" | "m-8vcpu-64gb" | "c-16" | "g6_5-8vcpu-32gb" | "g5-8vcpu-64gb-30gb" | "g5-8vcpu-64gb-50gb" | "g5_5-8vcpu-32gb-intel" | "g5-8vcpu-64gb-80gb" | "c2-16vcpu-32gb" | "m-8vcpu-64gb-intel" | "m3-8vcpu-64gb" | "g5-16vcpu-32gb-30gb" | "g5-16vcpu-32gb-50gb" | "c-16-intel" | "g5-16vcpu-32gb-80gb" | "m3-8vcpu-64gb-intel" | "c2-16vcpu-32gb-intel" | "c5-16vcpu-32gb" | "g-16vcpu-64gb" | "so-8vcpu-64gb-intel" | "so-8vcpu-64gb" | "m6-8vcpu-64gb" | "g5-16vcpu-64gb-30gb" | "g5-16vcpu-64gb-50gb" | "g5-16vcpu-64gb-80gb" | "gd-16vcpu-64gb" | "so1_5-8vcpu-64gb-intel" | "g-16vcpu-64gb-intel" | "g5-16vcpu-96gb-30gb" | "g5-16vcpu-96gb-50gb" | "g5-16vcpu-96gb-80gb" | "gd-16vcpu-64gb-intel" | "c5-16vcpu-32gb-intel" | "so1_5-8vcpu-64gb" | "m-16vcpu-128gb" | "c-32" | "g5-16vcpu-128gb-30gb" | "g5-16vcpu-128gb-50gb" | "g6_5-16vcpu-64gb" | "g5-16vcpu-128gb-80gb" | "g5_5-16vcpu-64gb-intel" | "c2-32vcpu-64gb" | "m-16vcpu-128gb-intel" | "m3-16vcpu-128gb" | "g5-32vcpu-64gb-30gb" | "g5-32vcpu-64gb-50gb" | "g5-32vcpu-64gb-80gb" | "c-32-intel" | "m3-16vcpu-128gb-intel" | "c2-32vcpu-64gb-intel" | "c5-32vcpu-64gb" | "c-48" | "m-24vcpu-192gb" | "g-32vcpu-128gb" | "so-16vcpu-128gb-intel" | "so-16vcpu-128gb" | "m6-16vcpu-128gb" | "g5-32vcpu-128gb-30gb" | "g5-32vcpu-128gb-50gb" | "g5-32vcpu-128gb-80gb" | "gd-32vcpu-128gb" | "so1_5-16vcpu-128gb-intel" | "c2-48vcpu-96gb" | "gpu-6000adax1-48gb" | "m-24vcpu-192gb-intel" | "g-32vcpu-128gb-intel" | "g5-32vcpu-192gb-30gb" | "m3-24vcpu-192gb" | "g5-32vcpu-192gb-50gb" | "g5-32vcpu-192gb-80gb" | "g-40vcpu-160gb" | "gd-32vcpu-128gb-intel" | "c5-32vcpu-64gb-intel" | "g5-48vcpu-96gb-30gb" | "g5-48vcpu-96gb-50gb" | "g5-48vcpu-96gb-80gb" | "so1_5-16vcpu-128gb" | "c-48-intel" | "m3-24vcpu-192gb-intel" | "m-32vcpu-256gb" | "gd-40vcpu-160gb" | "g5-32vcpu-256gb-30gb" | "g5-32vcpu-256gb-50gb" | "g5-32vcpu-256gb-80gb" | "g6_5-32vcpu-128gb" | "c2-48vcpu-96gb-intel" | "g5_5-32vcpu-128gb-intel" | "c5-48vcpu-96gb" | "so-24vcpu-192gb-intel" | "so-24vcpu-192gb" | "m6-24vcpu-192gb" | "g5-48vcpu-192gb-30gb" | "g5-48vcpu-192gb-50gb" | "m-32vcpu-256gb-intel" | "g5-48vcpu-192gb-80gb" | "c-60-intel" | "m3-32vcpu-256gb" | "so1_5-24vcpu-192gb-intel" | "g5-64vcpu-128gb-30gb" | "g5-64vcpu-128gb-50gb" | "g5-64vcpu-128gb-80gb" | "m3-32vcpu-256gb-intel" | "g6_5-40vcpu-160gb" | "g-48vcpu-192gb-intel" | "c2-60vcpu-120gb-intel" | "g5-48vcpu-288gb-30gb" | "g5-48vcpu-288gb-50gb" | "g5-48vcpu-288gb-80gb" | "gd-48vcpu-192gb-intel" | "c5-48vcpu-96gb-intel" | "so1_5-24vcpu-192gb" | "so-32vcpu-256gb-intel" | "so-32vcpu-256gb" | "m6-32vcpu-256gb" | "g5-64vcpu-256gb-30gb" | "g5-64vcpu-256gb-50gb" | "g5-64vcpu-256gb-80gb" | "g5-48vcpu-384gb-30gb" | "g5-48vcpu-384gb-50gb" | "g5-48vcpu-384gb-80gb" | "g5_5-48vcpu-192gb-intel" | "so1_5-32vcpu-256gb-intel" | "g-60vcpu-240gb-intel" | "m-48vcpu-384gb-intel" | "gd-60vcpu-240gb-intel" | "c5-60vcpu-120gb-intel" | "g5-64vcpu-384gb-30gb" | "g5-64vcpu-384gb-50gb" | "g5-64vcpu-384gb-80gb" | "so1_5-32vcpu-256gb" | "m3-48vcpu-384gb-intel" | "g5_5-60vcpu-240gb-intel" | "g5-64vcpu-512gb-30gb" | "g5-64vcpu-512gb-50gb" | "g5-64vcpu-512gb-80gb" | "so-48vcpu-384gb-intel" | "gpu-h100x1-80gb" | "gpu-h200x1-141gb" | "gpu-mi355x1-288gb-spot" | "gpu-b300x1-288gb-lc-spot" | (string & {});
+    readonly size: DigitaloceanSize;
 };
+
+export type DigitaloceanSize = "s-1vcpu-512mb-10gb" | "s-1vcpu-1gb" | "s-1vcpu-1gb-amd" | "s-1vcpu-1gb-intel" | "s-1vcpu-1gb-35gb-intel" | "s-1vcpu-2gb" | "s-1vcpu-2gb-amd" | "s-1vcpu-2gb-intel" | "s-1vcpu-2gb-70gb-intel" | "s5-1vcpu-1gb-30gb" | "s-2vcpu-2gb" | "s5-1vcpu-1gb-50gb" | "s5-1vcpu-2gb-30gb" | "s-2vcpu-2gb-amd" | "s-2vcpu-2gb-intel" | "s5-1vcpu-2gb-50gb" | "s5-1vcpu-1gb-80gb" | "s5-1vcpu-3gb-30gb" | "s-2vcpu-2gb-90gb-intel" | "s-2vcpu-4gb" | "s5-1vcpu-3gb-50gb" | "s5-1vcpu-2gb-80gb" | "s-2vcpu-4gb-amd" | "s-2vcpu-4gb-intel" | "s5-1vcpu-3gb-80gb" | "s-2vcpu-4gb-120gb-intel" | "s5-2vcpu-2gb-30gb" | "s5-2vcpu-2gb-50gb" | "s5-2vcpu-2gb-80gb" | "s5-2vcpu-4gb-30gb" | "s5-2vcpu-4gb-50gb" | "s-2vcpu-8gb-amd" | "c-2" | "s5-2vcpu-4gb-80gb" | "s5-2vcpu-6gb-30gb" | "s5-2vcpu-6gb-50gb" | "c2-2vcpu-4gb" | "s-2vcpu-8gb-160gb-intel" | "s-4vcpu-8gb" | "s5-2vcpu-6gb-80gb" | "s-4vcpu-8gb-amd" | "s-4vcpu-8gb-intel" | "g5-2vcpu-4gb-30gb" | "g5-2vcpu-4gb-50gb" | "g5-2vcpu-4gb-80gb" | "c5-2vcpu-4gb" | "s5-4vcpu-4gb-30gb" | "g-2vcpu-8gb" | "s-4vcpu-8gb-240gb-intel" | "s5-4vcpu-4gb-50gb" | "s5-4vcpu-4gb-80gb" | "gd-2vcpu-8gb" | "g5-2vcpu-8gb-30gb" | "g5-2vcpu-8gb-50gb" | "g5-2vcpu-8gb-80gb" | "s5-4vcpu-8gb-30gb" | "g-2vcpu-8gb-intel" | "s5-4vcpu-8gb-50gb" | "gd-2vcpu-8gb-intel" | "s5-4vcpu-8gb-80gb" | "g5-2vcpu-12gb-30gb" | "g5-2vcpu-12gb-50gb" | "s-4vcpu-16gb-amd" | "m-2vcpu-16gb" | "c-4" | "g5-2vcpu-12gb-80gb" | "s5-4vcpu-12gb-30gb" | "s5-4vcpu-12gb-50gb" | "g6_5-2vcpu-8gb" | "s5-4vcpu-12gb-80gb" | "s5-6vcpu-6gb-30gb" | "g5_5-2vcpu-8gb-intel" | "g5-2vcpu-16gb-30gb" | "s5-6vcpu-6gb-50gb" | "c2-4vcpu-8gb" | "g5-2vcpu-16gb-50gb" | "s-4vcpu-16gb-320gb-intel" | "s-8vcpu-16gb" | "s5-6vcpu-6gb-80gb" | "g5-2vcpu-16gb-80gb" | "m-2vcpu-16gb-intel" | "m3-2vcpu-16gb" | "c-4-intel" | "s5-6vcpu-12gb-30gb" | "m3-2vcpu-16gb-intel" | "g5-4vcpu-8gb-30gb" | "s5-6vcpu-12gb-50gb" | "s-8vcpu-16gb-amd" | "s-8vcpu-16gb-intel" | "g5-4vcpu-8gb-50gb" | "s5-6vcpu-12gb-80gb" | "g5-4vcpu-8gb-80gb" | "s5-8vcpu-8gb-30gb" | "c2-4vcpu-8gb-intel" | "s5-8vcpu-8gb-50gb" | "c5-4vcpu-8gb" | "g-4vcpu-16gb" | "s5-8vcpu-8gb-80gb" | "s5-6vcpu-18gb-30gb" | "s-8vcpu-16gb-480gb-intel" | "s5-6vcpu-18gb-50gb" | "so-2vcpu-16gb-intel" | "so-2vcpu-16gb" | "m6-2vcpu-16gb" | "s5-6vcpu-18gb-80gb" | "g5-4vcpu-16gb-30gb" | "gd-4vcpu-16gb" | "g5-4vcpu-16gb-50gb" | "so1_5-2vcpu-16gb-intel" | "g5-4vcpu-16gb-80gb" | "s5-8vcpu-16gb-30gb" | "s5-8vcpu-16gb-50gb" | "s5-8vcpu-16gb-80gb" | "g-4vcpu-16gb-intel" | "gd-4vcpu-16gb-intel" | "g5-4vcpu-24gb-30gb" | "g5-4vcpu-24gb-50gb" | "c5-4vcpu-8gb-intel" | "so1_5-2vcpu-16gb" | "g5-4vcpu-24gb-80gb" | "s-8vcpu-32gb-amd" | "m-4vcpu-32gb" | "c-8" | "s5-8vcpu-24gb-30gb" | "s5-8vcpu-24gb-50gb" | "s5-8vcpu-24gb-80gb" | "g6_5-4vcpu-16gb" | "g5-4vcpu-32gb-30gb" | "g5_5-4vcpu-16gb-intel" | "g5-4vcpu-32gb-50gb" | "g5-4vcpu-32gb-80gb" | "c2-8vcpu-16gb" | "s-8vcpu-32gb-640gb-intel" | "m-4vcpu-32gb-intel" | "m3-4vcpu-32gb" | "g5-8vcpu-16gb-30gb" | "c-8-intel" | "g5-8vcpu-16gb-50gb" | "m3-4vcpu-32gb-intel" | "g5-8vcpu-16gb-80gb" | "c2-8vcpu-16gb-intel" | "c5-8vcpu-16gb" | "g-8vcpu-32gb" | "so-4vcpu-32gb-intel" | "so-4vcpu-32gb" | "m6-4vcpu-32gb" | "g5-8vcpu-32gb-30gb" | "g5-8vcpu-32gb-50gb" | "g5-8vcpu-32gb-80gb" | "gd-8vcpu-32gb" | "so1_5-4vcpu-32gb-intel" | "g-8vcpu-32gb-intel" | "g5-8vcpu-48gb-30gb" | "g5-8vcpu-48gb-50gb" | "gd-8vcpu-32gb-intel" | "g5-8vcpu-48gb-80gb" | "c5-8vcpu-16gb-intel" | "so1_5-4vcpu-32gb" | "m-8vcpu-64gb" | "c-16" | "g6_5-8vcpu-32gb" | "g5-8vcpu-64gb-30gb" | "g5-8vcpu-64gb-50gb" | "g5_5-8vcpu-32gb-intel" | "g5-8vcpu-64gb-80gb" | "c2-16vcpu-32gb" | "m-8vcpu-64gb-intel" | "m3-8vcpu-64gb" | "g5-16vcpu-32gb-30gb" | "g5-16vcpu-32gb-50gb" | "c-16-intel" | "g5-16vcpu-32gb-80gb" | "m3-8vcpu-64gb-intel" | "c2-16vcpu-32gb-intel" | "c5-16vcpu-32gb" | "g-16vcpu-64gb" | "so-8vcpu-64gb-intel" | "so-8vcpu-64gb" | "m6-8vcpu-64gb" | "g5-16vcpu-64gb-30gb" | "g5-16vcpu-64gb-50gb" | "g5-16vcpu-64gb-80gb" | "gd-16vcpu-64gb" | "so1_5-8vcpu-64gb-intel" | "g-16vcpu-64gb-intel" | "g5-16vcpu-96gb-30gb" | "g5-16vcpu-96gb-50gb" | "g5-16vcpu-96gb-80gb" | "gd-16vcpu-64gb-intel" | "c5-16vcpu-32gb-intel" | "so1_5-8vcpu-64gb" | "m-16vcpu-128gb" | "c-32" | "g5-16vcpu-128gb-30gb" | "g5-16vcpu-128gb-50gb" | "g6_5-16vcpu-64gb" | "g5-16vcpu-128gb-80gb" | "g5_5-16vcpu-64gb-intel" | "c2-32vcpu-64gb" | "m-16vcpu-128gb-intel" | "m3-16vcpu-128gb" | "g5-32vcpu-64gb-30gb" | "g5-32vcpu-64gb-50gb" | "g5-32vcpu-64gb-80gb" | "c-32-intel" | "m3-16vcpu-128gb-intel" | "c2-32vcpu-64gb-intel" | "c5-32vcpu-64gb" | "c-48" | "m-24vcpu-192gb" | "g-32vcpu-128gb" | "so-16vcpu-128gb-intel" | "so-16vcpu-128gb" | "m6-16vcpu-128gb" | "g5-32vcpu-128gb-30gb" | "g5-32vcpu-128gb-50gb" | "g5-32vcpu-128gb-80gb" | "gd-32vcpu-128gb" | "so1_5-16vcpu-128gb-intel" | "c2-48vcpu-96gb" | "gpu-6000adax1-48gb" | "m-24vcpu-192gb-intel" | "g-32vcpu-128gb-intel" | "g5-32vcpu-192gb-30gb" | "m3-24vcpu-192gb" | "g5-32vcpu-192gb-50gb" | "g5-32vcpu-192gb-80gb" | "g-40vcpu-160gb" | "gd-32vcpu-128gb-intel" | "c5-32vcpu-64gb-intel" | "g5-48vcpu-96gb-30gb" | "g5-48vcpu-96gb-50gb" | "g5-48vcpu-96gb-80gb" | "so1_5-16vcpu-128gb" | "c-48-intel" | "m3-24vcpu-192gb-intel" | "m-32vcpu-256gb" | "gd-40vcpu-160gb" | "g5-32vcpu-256gb-30gb" | "g5-32vcpu-256gb-50gb" | "g5-32vcpu-256gb-80gb" | "g6_5-32vcpu-128gb" | "c2-48vcpu-96gb-intel" | "g5_5-32vcpu-128gb-intel" | "c5-48vcpu-96gb" | "so-24vcpu-192gb-intel" | "so-24vcpu-192gb" | "m6-24vcpu-192gb" | "g5-48vcpu-192gb-30gb" | "g5-48vcpu-192gb-50gb" | "m-32vcpu-256gb-intel" | "g5-48vcpu-192gb-80gb" | "c-60-intel" | "m3-32vcpu-256gb" | "so1_5-24vcpu-192gb-intel" | "g5-64vcpu-128gb-30gb" | "g5-64vcpu-128gb-50gb" | "g5-64vcpu-128gb-80gb" | "m3-32vcpu-256gb-intel" | "g6_5-40vcpu-160gb" | "g-48vcpu-192gb-intel" | "c2-60vcpu-120gb-intel" | "g5-48vcpu-288gb-30gb" | "g5-48vcpu-288gb-50gb" | "g5-48vcpu-288gb-80gb" | "gd-48vcpu-192gb-intel" | "c5-48vcpu-96gb-intel" | "so1_5-24vcpu-192gb" | "so-32vcpu-256gb-intel" | "so-32vcpu-256gb" | "m6-32vcpu-256gb" | "g5-64vcpu-256gb-30gb" | "g5-64vcpu-256gb-50gb" | "g5-64vcpu-256gb-80gb" | "g5-48vcpu-384gb-30gb" | "g5-48vcpu-384gb-50gb" | "g5-48vcpu-384gb-80gb" | "g5_5-48vcpu-192gb-intel" | "so1_5-32vcpu-256gb-intel" | "g-60vcpu-240gb-intel" | "m-48vcpu-384gb-intel" | "gd-60vcpu-240gb-intel" | "c5-60vcpu-120gb-intel" | "g5-64vcpu-384gb-30gb" | "g5-64vcpu-384gb-50gb" | "g5-64vcpu-384gb-80gb" | "so1_5-32vcpu-256gb" | "m3-48vcpu-384gb-intel" | "g5_5-60vcpu-240gb-intel" | "g5-64vcpu-512gb-30gb" | "g5-64vcpu-512gb-50gb" | "g5-64vcpu-512gb-80gb" | "so-48vcpu-384gb-intel" | "gpu-h100x1-80gb" | "gpu-h200x1-141gb" | "gpu-mi355x1-288gb-spot" | "gpu-b300x1-288gb-lc-spot" | (string & {});
 
 /** Docker of this computer, as a writer departs from the engine's own choices. */
 export type Docker = {
@@ -605,19 +609,16 @@ export type Window = {
 /** A folder a daemon runs in: a path from `/` with no `..` name, no NUL character, and no whitespace at its end. */
 export type WorkingDirectory = string;
 
+export type AppOptions = Omit<App, "id" | "source">;
+
 /**
  * An app of a backend: its identity and source, the parts it needs, the settings it reads, and the processes it runs.
  *
  * @param name Identity of this app: `app:` and the name its writer chose.
  * @param source What the engine builds this app's image from.
  */
-export function app<_Processes extends { readonly [key: string]: Process }>(name: string, source: Source, options: {
-    /** Each share of a part this app requests, under the key its code reads it by. */
-    readonly needs?: { readonly [key: string]: Request };
-    /** Each process this app runs, by its name, each of which its builder returns with a reference that a place row and a route print. */
+export function app<_Processes extends { readonly [key: string]: Process }>(name: string, source: Source, options: Omit<AppOptions, "processes"> & {
     readonly processes: _Processes;
-    /** Each setting this app reads, under its key. */
-    readonly settings?: { readonly [key: string]: Setting };
 }): Omit<App, "processes"> & { readonly processes: { readonly [_key in keyof _Processes]: _Processes[_key] & { readonly [_kernel.reference]: ProcessReference } } };
 /**
  * An app of a backend: its identity and source, the parts it needs, the settings it reads, and the processes it runs.
@@ -625,22 +626,8 @@ export function app<_Processes extends { readonly [key: string]: Process }>(name
  * @param name Identity of this app: `app:` and the name its writer chose.
  * @param source What the engine builds this app's image from.
  */
-export function app(name: string, source: Source, options?: {
-    /** Each share of a part this app requests, under the key its code reads it by. */
-    readonly needs?: { readonly [key: string]: Request };
-    /** Each process this app runs, by its name, each of which its builder returns with a reference that a place row and a route print. */
-    readonly processes?: { readonly [key: string]: Process };
-    /** Each setting this app reads, under its key. */
-    readonly settings?: { readonly [key: string]: Setting };
-}): App;
-export function app(name: string, source: Source, options: {
-    /** Each share of a part this app requests, under the key its code reads it by. */
-    readonly needs?: { readonly [key: string]: Request };
-    /** Each process this app runs, by its name, each of which its builder returns with a reference that a place row and a route print. */
-    readonly processes?: { readonly [key: string]: Process };
-    /** Each setting this app reads, under its key. */
-    readonly settings?: { readonly [key: string]: Setting };
-} = {}): App {
+export function app(name: string, source: Source, options?: AppOptions): App;
+export function app(name: string, source: Source, options: AppOptions = {}): App {
     const { needs: _0, processes: _1, ..._options } = options;
     return _kernel.written({ ..._options, id: _kernel.named("app", name, "app", "name"), source: _kernel.keyed(source, options.settings, [["files", "from", "node", "env", null], ["files", "from", "python", "env", null], ["files", "from", "dotnet", "env", null], ["files", "from", "rust", "env", null], ["node", "env", null], ["python", "env", null], ["dotnet", "env", null], ["rust", "env", null]]), ...(_0 !== undefined && { needs: _kernel.keyed(_0, options.needs, [[null, "queue", "database"], [null, "receive", "database"], [null, "receive", "queue", "queue", "database"]]) }), ...(_1 !== undefined && { processes: _kernel.attach(_1, (key): ProcessReference => ({ app: _kernel.named("app", name, "app", "name"), process: key }), "app", "processes") }) });
 }
@@ -650,11 +637,7 @@ export function app(name: string, source: Source, options: {
  *
  * @param folder Folder, from the repository's root.
  */
-export function node(folder: string, options: {
-    /** Argument list run after the install at the workspace root, in place of the base's own build. */
-    readonly build?: readonly [string, ...ReadonlyArray<string>];
-    /** Folders kept between builds, each from the repository's root. */
-    readonly cache?: ReadonlyArray<string>;
+export function node(folder: string, options: Omit<Package, "folder" | "env"> & {
     /** Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key. */
     readonly env?: { readonly [key: string]: Setting };
 } = {}): {
@@ -668,11 +651,7 @@ export function node(folder: string, options: {
  *
  * @param folder Folder, from the repository's root.
  */
-export function python(folder: string, options: {
-    /** Argument list run after the install at the workspace root, in place of the base's own build. */
-    readonly build?: readonly [string, ...ReadonlyArray<string>];
-    /** Folders kept between builds, each from the repository's root. */
-    readonly cache?: ReadonlyArray<string>;
+export function python(folder: string, options: Omit<Package, "folder" | "env"> & {
     /** Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key. */
     readonly env?: { readonly [key: string]: Setting };
 } = {}): {
@@ -686,11 +665,7 @@ export function python(folder: string, options: {
  *
  * @param project Project file, from the repository's root.
  */
-export function dotnet(project: string, options: {
-    /** Argument list run after the restore, in place of `dotnet publish`. */
-    readonly build?: readonly [string, ...ReadonlyArray<string>];
-    /** Folders kept between builds, each from the repository's root. */
-    readonly cache?: ReadonlyArray<string>;
+export function dotnet(project: string, options: Omit<Dotnet, "project" | "env"> & {
     /** Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key. */
     readonly env?: { readonly [key: string]: Setting };
 } = {}): {
@@ -704,13 +679,7 @@ export function dotnet(project: string, options: {
  *
  * @param folder Crate folder, from the repository's root.
  */
-export function rust(folder: string, options: {
-    /** Binary the image runs. */
-    readonly bin?: string;
-    /** Argument list run after the fetch, in place of building the binary. */
-    readonly build?: readonly [string, ...ReadonlyArray<string>];
-    /** Folders kept between builds, each from the repository's root. */
-    readonly cache?: ReadonlyArray<string>;
+export function rust(folder: string, options: Omit<Crate, "folder" | "env"> & {
     /** Each variable the build reads, with the setting of its app whose value it holds, which the document prints as that setting's key. */
     readonly env?: { readonly [key: string]: Setting };
 } = {}): {
@@ -727,12 +696,7 @@ export function file(file: string): {
 }
 
 /** A machine a project owns, reached over SSH. */
-export function ssh(options: {
-    /** Its IP address or host name. */
-    readonly host: string;
-    /** User it is reached as: `root` unless stated. */
-    readonly user?: UserName;
-}): {
+export function ssh(options: Ssh): {
     readonly ssh: Ssh;
 } {
     return _kernel.written({ ssh: { ...options } });
@@ -743,22 +707,7 @@ export function ssh(options: {
  *
  * @param name Identity of this container: `container:` and the name its writer chose.
  */
-export function container(name: string, options: {
-    /** Arguments that replace its image's command, run through its image's entrypoint. */
-    readonly command?: readonly [string, ...ReadonlyArray<string>];
-    /** Each variable its image reads, with its value. */
-    readonly env?: { readonly [key: string]: string };
-    /** Image it runs. */
-    readonly image: string;
-    /** How it is kept running. */
-    readonly keep?: Keep;
-    /** When it stops existing: stable unless stated. */
-    readonly lifetime?: Lifetime;
-    /** Its output, which Docker's `json-file` driver writes and rotates. */
-    readonly logs?: Logs;
-    /** Port it listens on, which a route to it and a `ready` probe naming no port reach. */
-    readonly port?: number;
-}): Container {
+export function container(name: string, options: Omit<Container, "id">): Container {
     return _kernel.written({ ...options, id: _kernel.named("container", name, "container", "name") });
 }
 
@@ -767,27 +716,9 @@ export function container(name: string, options: {
  *
  * @param name Identity of this daemon: `daemon:` and the name its writer chose.
  */
-export function daemon(name: string, options: {
+export function daemon(name: string, options: Omit<Daemon, "id" | "after"> & {
     /** Daemons it starts after. */
     readonly after?: ReadonlyArray<Daemon>;
-    /** Where its program comes from: present on its host unless stated. */
-    readonly binary?: Binary;
-    /** Program and its arguments. */
-    readonly command: readonly [string, ...ReadonlyArray<string>];
-    /** Folder it runs in: its scope's engine folder unless stated. */
-    readonly cwd?: WorkingDirectory;
-    /** Each variable it reads, with its value: `PATH` alone unless stated, which a stated `PATH` replaces. */
-    readonly env?: { readonly [key: string]: string };
-    /** How it is kept running. */
-    readonly keep?: Keep;
-    /** Resources it may hold. */
-    readonly limits?: Limits;
-    /** Its output, which `tend` rotates. */
-    readonly logs?: Logs;
-    /** Whose supervisor runs it, where its environment decides otherwise: its user's in `local`, and the system's on a machine. */
-    readonly scope?: Scope;
-    /** User it runs as, under system scope: root unless stated. */
-    readonly user?: UserName;
 }): Daemon {
     const { after: _0, ..._options } = options;
     return _kernel.written({ ..._options, id: _kernel.named("daemon", name, "daemon", "name"), ...(_0 !== undefined && { after: _kernel.refer<ReadonlyArray<`daemon:${string}`>>(_0, { each: { kinds: ["daemon"] } }, "daemon", "after") }) });
@@ -798,28 +729,7 @@ export function daemon(name: string, options: {
  *
  * @param backend Name of the backend, which marks everything made for it.
  */
-export function backend(backend: string, options: {
-    /** Apps of the backend, each of which every environment runs unless it narrows its apps. */
-    readonly apps?: ReadonlyArray<App>;
-    /** Environments of the backend beside `local`. */
-    readonly environments?: ReadonlyArray<Environment>;
-    /**
-     * Form values, one per category or slot at most, each serving every environment with machines whose own `forms` states no other.
-     *
-     * Its object storage form holds stored state and each environment's first backup target, so a backend with machines states one.
-     */
-    readonly forms?: ReadonlyArray<Form>;
-    /** This computer, an environment every backend has whether or not it is stated. */
-    readonly local?: Local;
-    /** The private network every machine and CI join, which a backend with machines states with its first machine. */
-    readonly network?: import("./zirbana/tailscale.ts").Network;
-    /**
-     * How long one act of this definition can take, counted from the command's start: when it passes, the run stops waiting on each call and fails naming it.
-     *
-     * Unstated, a run ends at its invoker's deadline alone: the `INT` or `TERM` a person, an agent's client, or CI at its job's limit sends.
-     */
-    readonly timeout?: Duration;
-} = {}): Document {
+export function backend(backend: string, options: Omit<Document, "backend" | "schema"> = {}): Document {
     return _kernel.written({ ...options, backend: backend, schema: _kernel.version });
 }
 
@@ -828,37 +738,9 @@ export function backend(backend: string, options: {
  *
  * @param name Identity of this environment: `environment:` and the name its writer chose, which is never `local`.
  */
-export function environment(name: string, options: {
+export function environment(name: string, options: Omit<Environment, "id" | "apps"> & {
     /** Apps of the backend that run here, at least one: every app unless stated. */
     readonly apps?: readonly [App, ...ReadonlyArray<App>];
-    /** Bucket every stateful part of this environment backs up into, where the plan warns of none. */
-    readonly backup?: Bucket;
-    /** Containers of this environment. */
-    readonly containers?: ReadonlyArray<Container>;
-    /** Programs a host's supervisor runs here. */
-    readonly daemons?: ReadonlyArray<Daemon>;
-    /** Form of each category, and of each slot of the backend, where it differs here from the backend's `forms`. */
-    readonly forms?: ReadonlyArray<Form>;
-    /** Instances that need their own values, each replacing the instance its member derives here. */
-    readonly instances?: ReadonlyArray<Instance>;
-    /** Name prefixing each of its names, so it shares a zone and a list of routes with another environment. */
-    readonly label?: string;
-    /** Machines this environment places things on, each stated whole here and in no other environment. */
-    readonly machines?: ReadonlyArray<Machine>;
-    /** Member serving each category in place of the catalog's default. */
-    readonly members?: ReadonlyArray<Member>;
-    /** Where a process, a container, a daemon, or an instance runs, and how many copies, beside the placement the engine derives and records. */
-    readonly place?: ReadonlyArray<Place>;
-    /** Host names and paths that reach a process, a container, or the directory, beside the routes the resolver derives. */
-    readonly routes?: ReadonlyArray<Route>;
-    /** Docker Engine on each machine, or one K3s cluster across them: `'machine'` unless stated. */
-    readonly scheduling?: Scheduling;
-    /** Values of an app's plain settings here, one row per app. */
-    readonly settings?: ReadonlyArray<Set>;
-    /** Hours in UTC when a step that pauses an instance's writes runs: the daily hour its instances took fewest writes, recorded and printed by every plan, unless stated. */
-    readonly window?: Window;
-    /** Zone its routes, its directory, and its mail answer under, where a route names no zone of its own. */
-    readonly zone?: import("./zirbana/cloudflare.ts").Zone;
 } = {}): Environment {
     const { apps: _0, ..._options } = options;
     return _kernel.written({ ..._options, id: _kernel.named("environment", name, "environment", "name"), ...(_0 !== undefined && { apps: _kernel.refer<readonly [`app:${string}`, ...ReadonlyArray<`app:${string}`>]>(_0, { each: { kinds: ["app"] } }, "environment", "apps") }) });
@@ -870,11 +752,7 @@ export function environment(name: string, options: {
  * @param part Part it runs, by the word of its request's builder.
  * @param name Identity of this instance: `instance:` and the name its writer chose, its part no part of it.
  */
-export function instance(part: typeof postgres | typeof bucket | typeof cache | typeof kv | typeof stream | typeof identity, name: string, options: {
-    /** Major version it holds or raises, the one place a writer names a version, which a hosted form serves where its vendor serves it. */
-    readonly major?: number;
-    /** Method of the move a change of its machine or form takes, in place of the method the plan derives. */
-    readonly move?: Move;
+export function instance(part: typeof postgres | typeof bucket | typeof cache | typeof kv | typeof stream | typeof identity, name: string, options: Omit<Instance, "part" | "id" | "serves"> & {
     /** Apps and named queues whose shares sit on it, taken from the first instance of its member: every app unless stated. */
     readonly serves?: readonly [{
         readonly queue: Queue & Required<Pick<Queue, "name">>;
@@ -939,104 +817,35 @@ export function rustfs(): "rustfs" {
  *
  * @param thing What it places: a process of an app, a container, a daemon, an instance, or a part's builder passed uncalled for its derived instance.
  */
-export function place(thing: Process & { readonly [_kernel.reference]: ProcessReference } | Container | Daemon | Instance | typeof postgres | typeof bucket | typeof cache | typeof kv | typeof stream | typeof identity, options: {
+export function place(thing: Process & { readonly [_kernel.reference]: ProcessReference } | Container | Daemon | Instance | typeof postgres | typeof bucket | typeof cache | typeof kv | typeof stream | typeof identity, options: Omit<Place, "thing" | "on"> & {
     /** Where it runs, a hard constraint: a machine of its environment, a list of them, or a hosted form of the thing's category, every machine of its environment unless stated. */
     readonly on?: Machine | readonly [Machine, ...ReadonlyArray<Machine>] | Form;
-    /** How many copies run in all, a stateful instance's primary and its standbys: one on each machine `on` counts unless stated. */
-    readonly replicas?: number;
 } = {}): Place {
     const { on: _0, ..._options } = options;
     return _kernel.written({ ..._options, thing: _kernel.refer<ProcessReference | `container:${string}` | `daemon:${string}` | `instance:${string}` | Part>(thing, { kinds: ["container", "daemon", "instance"], rows: true, builders: [[postgres, "postgres"], [bucket, "bucket"], [cache, "cache"], [kv, "kv"], [stream, "stream"], [identity, "identity"]] }, "place", "thing"), ...(_0 !== undefined && { on: _kernel.refer<`machine:${string}` | readonly [`machine:${string}`, ...ReadonlyArray<`machine:${string}`>] | Form>(_0, { kinds: ["machine"], words: ["cloudflare.r2", "doppler.project"], each: { kinds: ["machine"] } }, "place", "on") }) });
 }
 
 /** A PostgreSQL database. */
-export function postgres(options: {
-    /** Extensions the database creates, each named once. */
-    readonly extensions?: ReadonlyArray<Extension>;
-    /** Wanted structure of the database, written as its folder alone or with the hazards a change may carry. */
-    readonly structure?: string | Structure;
-} = {}): {
+export function postgres(options: Postgres = {}): {
     readonly postgres: Postgres;
 } {
     return _kernel.written({ postgres: { ...options } });
 }
+
+export type BucketOptions = Omit<Objects, "name">;
 
 /**
  * A bucket of object storage, with how its objects are served and kept, which the backend owns where it states a name and every app that passes it shares, and its app alone holds otherwise.
  *
  * @param name Name of the bucket, under which the backend owns it.
  */
-export function bucket(name?: string, options?: {
-    /**
-     * Time in whole days after which an object expires: never unless stated.
-     * Held by every self-hosted form, and by `cloudflare.r2`.
-     */
-    readonly expire?: Days;
-    /**
-     * Whether no app key deletes, hides, or replaces what a key shows, from its first write until `expire` removes it: `false` unless stated.
-     * Held by every self-hosted form, and by `cloudflare.r2`.
-     */
-    readonly lock?: boolean;
-    /**
-     * Whether anyone reads each object without signing, a listing and every write staying signed: `false` unless stated.
-     * Held by every self-hosted form, and by `cloudflare.r2`.
-     */
-    readonly public?: boolean;
-}): {
+export function bucket(name?: string, options?: BucketOptions): {
     readonly bucket: Objects;
 };
-export function bucket(options: {
-    /**
-     * Time in whole days after which an object expires: never unless stated.
-     * Held by every self-hosted form, and by `cloudflare.r2`.
-     */
-    readonly expire?: Days;
-    /**
-     * Whether no app key deletes, hides, or replaces what a key shows, from its first write until `expire` removes it: `false` unless stated.
-     * Held by every self-hosted form, and by `cloudflare.r2`.
-     */
-    readonly lock?: boolean;
-    /**
-     * Whether anyone reads each object without signing, a listing and every write staying signed: `false` unless stated.
-     * Held by every self-hosted form, and by `cloudflare.r2`.
-     */
-    readonly public?: boolean;
-}): {
+export function bucket(options: BucketOptions): {
     readonly bucket: Objects;
 };
-export function bucket(name?: string | {
-    /**
-     * Time in whole days after which an object expires: never unless stated.
-     * Held by every self-hosted form, and by `cloudflare.r2`.
-     */
-    readonly expire?: Days;
-    /**
-     * Whether no app key deletes, hides, or replaces what a key shows, from its first write until `expire` removes it: `false` unless stated.
-     * Held by every self-hosted form, and by `cloudflare.r2`.
-     */
-    readonly lock?: boolean;
-    /**
-     * Whether anyone reads each object without signing, a listing and every write staying signed: `false` unless stated.
-     * Held by every self-hosted form, and by `cloudflare.r2`.
-     */
-    readonly public?: boolean;
-}, options: {
-    /**
-     * Time in whole days after which an object expires: never unless stated.
-     * Held by every self-hosted form, and by `cloudflare.r2`.
-     */
-    readonly expire?: Days;
-    /**
-     * Whether no app key deletes, hides, or replaces what a key shows, from its first write until `expire` removes it: `false` unless stated.
-     * Held by every self-hosted form, and by `cloudflare.r2`.
-     */
-    readonly lock?: boolean;
-    /**
-     * Whether anyone reads each object without signing, a listing and every write staying signed: `false` unless stated.
-     * Held by every self-hosted form, and by `cloudflare.r2`.
-     */
-    readonly public?: boolean;
-} = {}): {
+export function bucket(name?: string | BucketOptions, options: BucketOptions = {}): {
     readonly bucket: Objects;
 } {
     if (typeof name === "object") [name, options] = [undefined, name];
@@ -1054,14 +863,16 @@ export function kv(): _kernel.Distinct<"kv"> {
 }
 
 /** A stream, with how long it keeps an entry no group read. */
-export function stream(options: {
-    /** How long an entry no group read is kept: 7 days unless stated. */
-    readonly retention?: Duration;
-} = {}): {
+export function stream(options: Stream = {}): {
     readonly stream: Stream;
 } {
     return _kernel.written({ stream: { ...options } });
 }
+
+export type QueueOptions = Omit<Queue, "name" | "database"> & {
+    /** The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that request's value and prints as its key: a private queue's alone, since a named queue's receiver states its own. */
+    readonly database?: Request;
+};
 
 /** A queue its app alone holds, kept at its default retention. */
 export function queue(): _kernel.Distinct<"queue">;
@@ -1070,47 +881,14 @@ export function queue(): _kernel.Distinct<"queue">;
  *
  * @param name Name of the queue, under which the backend owns it.
  */
-export function queue(name: string, options?: {
-    /** The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that request's value and prints as its key: a private queue's alone, since a named queue's receiver states its own. */
-    readonly database?: Request;
-    /** How long finished and dead work is kept: 7 days unless stated. */
-    readonly retention?: Duration;
-}): { readonly queue: Queue & Required<Pick<Queue, "name">> };
-export function queue(options: {
-    /** The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that request's value and prints as its key: a private queue's alone, since a named queue's receiver states its own. */
-    readonly database: Request;
-    /** How long finished and dead work is kept: 7 days unless stated. */
-    readonly retention?: Duration;
-}): {
+export function queue(name: string, options?: QueueOptions): { readonly queue: Queue & Required<Pick<Queue, "name">> };
+export function queue(options: QueueOptions & (Required<Pick<QueueOptions, "database">> | Required<Pick<QueueOptions, "retention">>)): {
     readonly queue: Queue;
 };
-export function queue(options: {
-    /** The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that request's value and prints as its key: a private queue's alone, since a named queue's receiver states its own. */
-    readonly database?: Request;
-    /** How long finished and dead work is kept: 7 days unless stated. */
-    readonly retention: Duration;
-}): {
+export function queue(options: QueueOptions): _kernel.Distinct<"queue"> | {
     readonly queue: Queue;
 };
-export function queue(options: {
-    /** The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that request's value and prints as its key: a private queue's alone, since a named queue's receiver states its own. */
-    readonly database?: Request;
-    /** How long finished and dead work is kept: 7 days unless stated. */
-    readonly retention?: Duration;
-}): _kernel.Distinct<"queue"> | {
-    readonly queue: Queue;
-};
-export function queue(name?: string | {
-    /** The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that request's value and prints as its key: a private queue's alone, since a named queue's receiver states its own. */
-    readonly database?: Request;
-    /** How long finished and dead work is kept: 7 days unless stated. */
-    readonly retention?: Duration;
-}, options: {
-    /** The PostgreSQL request of its app its work commits in, where it holds several, which a builder takes as that request's value and prints as its key: a private queue's alone, since a named queue's receiver states its own. */
-    readonly database?: Request;
-    /** How long finished and dead work is kept: 7 days unless stated. */
-    readonly retention?: Duration;
-} = {}): _kernel.Distinct<"queue"> | {
+export function queue(name?: string | QueueOptions, options: QueueOptions = {}): _kernel.Distinct<"queue"> | {
     readonly queue: Queue;
 } {
     if (typeof name === "object") [name, options] = [undefined, name];
@@ -1134,12 +912,7 @@ export function receive(queue: {
 }
 
 /** The environment's directory, in the protocol roles this app holds: a resource server whose tokens it checks, and a sign-in client where it states one. */
-export function identity(options: {
-    /** Path of the app's sign-in callback, which makes it a sign-in client, confidential on an app with a process and public with PKCE on a `files` app. */
-    readonly callback?: string;
-    /** Redirects of a native client, given a client of its own where it lists one: none unless stated. */
-    readonly native?: ReadonlyArray<Redirect>;
-} = {}): {
+export function identity(options: Identity = {}): {
     readonly identity: Identity;
 } {
     return _kernel.written({ identity: { ...options } });
@@ -1150,16 +923,7 @@ export function identity(options: {
  *
  * @param target What it reaches, at that thing's `port`.
  */
-export function route(target: Process & { readonly [_kernel.reference]: ProcessReference } | Container | typeof identity, options: {
-    /** Path from `/` it answers under, every path below it included: `/` unless stated. */
-    readonly path?: string;
-    /** Labels under the zone it answers: the zone's apex unless stated, and the directory's `auth`. */
-    readonly subdomain?: string;
-    /** How long the reverse proxy waits for an answer: its member's own unless stated. */
-    readonly timeout?: Duration;
-    /** Zone it answers under, where it is another than its environment's. */
-    readonly zone?: import("./zirbana/cloudflare.ts").Zone;
-} = {}): Route {
+export function route(target: Process & { readonly [_kernel.reference]: ProcessReference } | Container | typeof identity, options: Omit<Route, "target"> = {}): Route {
     return _kernel.written({ ...options, target: _kernel.refer<ProcessReference | `container:${string}` | "identity">(target, { kinds: ["container"], rows: true, builders: [[identity, "identity"]] }, "route", "target") });
 }
 
@@ -1207,62 +971,3 @@ export function image(reference: string): {
 } {
     return _kernel.written({ image: { reference: reference } });
 }
-
-const hiding = Object.defineProperty({}, "toJSON", {
-    value(this: object): object {
-        return Object.fromEntries(Object.entries(Object.getOwnPropertyDescriptors(this)).map(([key, field]) => [key, field.get === undefined ? field.value : "<hidden>"]));
-    },
-});
-
-const sealed = <const Fields extends object>(fields: Fields, secret: readonly (keyof Fields)[]): Fields => {
-    Reflect.setPrototypeOf(Object.defineProperties(fields, Object.fromEntries(secret.map((key) => {
-        const value = fields[key];
-        return [key, { get: () => value, enumerable: true }];
-    }))), hiding);
-    return fields;
-};
-
-export interface RelationalDatabase {
-    readonly host: string;
-    readonly port: number;
-    readonly user: string;
-    readonly password: string;
-    readonly database: string;
-    readonly url: string;
-    readonly poolUrl: string;
-    readonly readUrl: string;
-    readonly tls: boolean;
-}
-
-export const relationalDatabase = (values: { readonly [key: string]: string }): RelationalDatabase => {
-    const refused: string[] = [];
-    const read = (name: string): string | undefined => {
-        const value = values[name];
-        if (value === undefined) refused.push(`${name} is not set`);
-        return value;
-    };
-    const text = (name: string): string => read(name) ?? "";
-    const port = (name: string): number => {
-        const value = read(name);
-        if (value !== undefined && !(/^[1-9][0-9]{0,4}$/u.test(value) && Number(value) <= 65535)) refused.push(`${name} holds ${JSON.stringify(value)}, not a port from 1 to 65535`);
-        return Number(value);
-    };
-    const flag = (name: string): boolean => {
-        const value = read(name);
-        if (value !== undefined && value !== "true" && value !== "false") refused.push(`${name} holds ${JSON.stringify(value)}, not true or false`);
-        return value === "true";
-    };
-    const found: RelationalDatabase = sealed({
-        host: text("HOST"),
-        port: port("PORT"),
-        user: text("USER"),
-        password: text("PASSWORD"),
-        database: text("DATABASE"),
-        url: text("URL"),
-        poolUrl: text("POOL_URL"),
-        readUrl: text("READ_URL"),
-        tls: flag("TLS"),
-    }, ["password", "url", "poolUrl", "readUrl"]);
-    if (refused.length > 0) throw new Error(`relational-database values cannot be read: ${refused.join(", ")}`);
-    return found;
-};

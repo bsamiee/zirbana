@@ -32,9 +32,12 @@
             patches = [ ./pgschema-postgres-19.patch ];
             doCheck = false;
           });
-          pgbackrest = pkgs.pgbackrest.overrideAttrs (previous: {
+          pgbackrest = pkgs.pgbackrest.overrideAttrs (final: previous: {
             version = "2.60.1";
-            src = previous.src.override { hash = "sha256-F/BAvdmUhXavvj75IY7lN+WhK4o4WwSH5wrDOsYHQcw="; };
+            src = pkgs.fetchurl {
+              url = "https://github.com/pgbackrest/pgbackrest/releases/download/release/${final.version}/pgbackrest-${final.version}.tar.gz";
+              hash = "sha256-xtgZD+6YLw/r3SylyhEvg7SwkF75lJ6c9kpGpswTgCY=";
+            };
             mesonFlags = (previous.mesonFlags or [ ]) ++ [ (lib.mesonEnable "libsystemd" false) ];
           });
           locales = pkgs.glibcLocales.override { allLocales = false; };

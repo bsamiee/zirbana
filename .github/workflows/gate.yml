@@ -30,7 +30,7 @@ jobs:
         permissions:
             contents: read
         outputs:
-            systems: ${{ steps.plan.outputs.systems }}
+            darwin: ${{ steps.plan.outputs.darwin }}
             toolchain: ${{ steps.plan.outputs.revisions }}
         steps:
             - name: Check out the commit and its history
@@ -47,44 +47,38 @@ jobs:
               env:
                   BASE: ${{ case(github.event_name == 'push' && !github.event.forced, github.event.before, 'HEAD^1') }}
               run: |-
-                  changed="$(git diff --name-only --no-renames "$BASE" HEAD -- . ':(exclude,glob)**/*.md' | wc -l | tr -d ' ')"
-                  systems="$(jq -cn --argjson changed "$changed" '["x86_64-linux", (select($changed > 0) | "aarch64-darwin")]')"
+                  mapfile -t changed < <(git diff --name-only --no-renames "$BASE" HEAD -- . ':(exclude,glob)**/*.md')
+                  wait "$!"
                   revisions="$(jq -r '.nodes as $nodes | $nodes.platform.inputs | [$nodes[.nixpkgs, ."rust-overlay"].locked.rev[:12]] | join("-")' flake.lock)"
-                  printf 'systems=%s\nrevisions=%s\n' "$systems" "$revisions" >>"$GITHUB_OUTPUT"
-                  jq -rn --arg changed "$changed" --arg systems "$systems" --arg revisions "$revisions" '
-                    "### Gate plan\n\n| Metric | Value |\n| --- | --- |\n| Non-markdown files changed | `\($changed)` |\n| Platforms | `\($systems)` |\n| Toolchain revisions | `\($revisions)` |"
-                  ' >>"$GITHUB_STEP_SUMMARY"
+                  declare -ar flag=(false true)
+                  darwin=${flag[${#changed[@]} > 0]}
+                  printf 'darwin=%s\nrevisions=%s\n' "$darwin" "$revisions" >>"$GITHUB_OUTPUT"
+                  printf '### Gate plan\n\n| Metric | Value |\n| --- | --- |\n| Non-markdown files changed | \140%s\140 |\n| Darwin test | \140%s\140 |\n| Toolchain revisions | \140%s\140 |\n' \
+                    "${#changed[@]}" "$darwin" "$revisions" >>"$GITHUB_STEP_SUMMARY"
 
-    # --- [CHECK]
+    # --- [LINUX_TEST]
 
-    check:
-        name: ${{ matrix.system }}
+    linux-test:
+        name: x86_64-linux (test)
         needs: plan
-        strategy:
-            fail-fast: false
-            matrix:
-                system: ${{ fromJSON(needs.plan.outputs.systems) }}
-        runs-on: ${{ fromJSON(vars.CI_RUNNERS)[matrix.system].runner }}
-        environment:
+        runs-on: ${{ fromJSON(vars.CI_RUNNERS)['x86_64-linux'].runner }}
+        environment: &cache-env
             name: ${{ case(github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch), 'cache', '') }}
             deployment: false
-        timeout-minutes: 120
+        timeout-minutes: 90
         permissions:
             contents: read
         env:
             CARGO_INCREMENTAL: "0"
-            HK_SKIP_STEPS: ${{ case(matrix.system == 'aarch64-darwin', 'cargo-fmt,tombi,jactionlint,oxlint,ruff,ty,dylint,deny,shear,musl', 'cargo-fmt,tombi,jactionlint,oxlint,ruff,ty,dylint,deny,shear') }}
-            NEXTEST_PROFILE: ${{ case(matrix.system == 'aarch64-darwin', 'hosted-mac', 'default') }}
+            HK_SKIP_STEPS: cargo-fmt,tombi,jactionlint,oxlint,ruff,ty,dylint,deny,shear,clippy,clippy-worker,worker-stable,doc,musl
+            NEXTEST_PROFILE: default
         steps:
-            - name: Check out repository
+            - &checkout
+              name: Check out repository
               uses: actions/checkout@v7.0.1
               timeout-minutes: &net 5
               with:
                   persist-credentials: false
-            - name: Remove preinstalled SDKs the shell replaces
-              if: ${{ runner.os == 'Linux' }}
-              background: true
-              run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
             - id: cargo
               name: Restore the Cargo build snapshot
               if: ${{ vars.RUNS_ON_S3_BUCKET_CACHE != '' }}
@@ -104,29 +98,39 @@ jobs:
                       target
                       ~/.cargo/registry/cache
                       ~/.cargo/git/db
-                      ~/.dylint_drivers
-                  key: cargo-${{ matrix.system }}-${{ needs.plan.outputs.toolchain }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-${{ hashFiles('Cargo.lock') }}
-                  restore-keys: cargo-${{ matrix.system }}-${{ needs.plan.outputs.toolchain }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-
+                  key: cargo-test-x86_64-linux-${{ needs.plan.outputs.toolchain }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-${{ hashFiles('Cargo.lock') }}
+                  restore-keys: cargo-test-x86_64-linux-${{ needs.plan.outputs.toolchain }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-
             - name: Setup Nix environment
               uses: bsamiee/Parametric_Forge/.github/actions/nix-env@ff2b370652014340ace80ace091a956a270740b3 # main
               timeout-minutes: 15
               with:
-                  cache-access-key: ${{ secrets.NIX_CACHE_R2_ACCESS_KEY }}
-                  cache-secret-key: ${{ secrets.NIX_CACHE_R2_SECRET_KEY }}
-                  cache-signing-key: ${{ case(github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch), secrets.NIX_CACHE_SIGNING_KEY, '') }}
-                  dev-shell: ci-gate
-                  publish: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+                  cache-access-key: &cache-access-key ${{ secrets.NIX_CACHE_R2_ACCESS_KEY }}
+                  cache-secret-key: &cache-secret-key ${{ secrets.NIX_CACHE_R2_SECRET_KEY }}
+                  cache-signing-key: &cache-signing-key ${{ case(github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch), secrets.NIX_CACHE_SIGNING_KEY, '') }}
+                  dev-shell: ci-gate-test
+                  publish: &publish ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
             - wait-all: true
-            - id: gate
+            - &run-gate
+              id: gate
               name: Run workspace gate
+              env:
+                  SCCACHE_BUCKET: ${{ vars.RUNS_ON_S3_BUCKET_CACHE }}
+                  SCCACHE_ENDPOINT: ${{ vars.RUNS_ON_S3_BUCKET_ENDPOINT }}
+                  SCCACHE_REGION: ${{ vars.AWS_REGION }}
+                  SCCACHE_S3_KEY_PREFIX: sccache/zirbana
+                  SCCACHE_S3_USE_SSL: "true"
+                  AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+                  AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
               run: |-
-                  start=$EPOCHSECONDS
+                  [[ -z ${SCCACHE_BUCKET:-} || -z ${AWS_ACCESS_KEY_ID:-} || -z ${AWS_SECRET_ACCESS_KEY:-} ]] || { export RUSTC_WRAPPER=sccache && sccache --start-server; } || unset RUSTC_WRAPPER
+                  SECONDS=0
                   status=0
                   hk check --all --slow --github-annotations || status=$?
-                  printf 'duration=%s\n' "$((EPOCHSECONDS - start))" >>"$GITHUB_OUTPUT"
+                  printf 'duration=%s\n' "$SECONDS" >>"$GITHUB_OUTPUT"
                   exit "$status"
             # A failed gate can leave dependencies unbuilt, so its snapshot never takes the key that stops later saves
-            - id: cargo-save
+            - &cargo-save
+              id: cargo-save
               name: Save the Cargo build snapshot
               if: ${{ !cancelled() && vars.RUNS_ON_S3_BUCKET_CACHE != '' && github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.cargo.outputs.cache-primary-key != '' && steps.cargo.outputs.cache-hit != 'true' }}
               continue-on-error: true
@@ -139,37 +143,132 @@ jobs:
             - name: Report gate diagnostics
               if: ${{ !cancelled() }}
               env:
-                  SYSTEM: ${{ matrix.system }}
+                  LABEL: x86_64-linux (test)
                   GATE_OUTCOME: ${{ steps.gate.outcome }}
                   GATE_DURATION: ${{ steps.gate.outputs.duration }}
                   CACHE_HIT: ${{ steps.cargo.outputs.cache-hit }}
                   CACHE_MATCHED_KEY: ${{ steps.cargo.outputs.cache-matched-key }}
                   CACHE_SAVE_OUTCOME: ${{ steps.cargo-save.outcome }}
-                  CACHE_MODE: ${{ case(github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch), 'read-write', 'read-only') }}
-              run: |-
+                  CACHE_MODE: &cache-mode ${{ case(github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch), 'read-write', 'read-only') }}
+              run: &report |-
                   target_mib=0
-                  [[ ! -d target ]] || target_mib="$(du -sm target | cut -f1)"
+                  [[ ! -d target ]] || read -r target_mib _ < <(du -sm target)
                   cache_state="${CACHE_HIT:-disabled}"
                   [[ "$cache_state" != "false" || -z "$CACHE_MATCHED_KEY" ]] || cache_state="partial ($CACHE_MATCHED_KEY)"
-                  [[ "$CACHE_SAVE_OUTCOME" != "failure" ]] || printf '::warning::Cargo R2 cache save failed on %s\n' "$SYSTEM"
-                  jq -rn \
-                    --arg system "$SYSTEM" \
-                    --arg outcome "$GATE_OUTCOME" \
-                    --arg duration "${GATE_DURATION:-0}" \
-                    --arg cache "$cache_state" \
-                    --arg save "$CACHE_SAVE_OUTCOME" \
-                    --arg mode "$CACHE_MODE" \
-                    --arg mib "${target_mib:-0}" \
-                    --arg profile "$NEXTEST_PROFILE" \
-                    --arg skip "${HK_SKIP_STEPS:-none}" '
-                    "### Gate check (`\($system)`)\n\n| Metric | Value |\n| --- | --- |\n| Outcome | `\($outcome)` |\n| Duration | `\($duration)s` |\n| Cargo cache | `\($cache)` |\n| Cargo cache save | `\($save)` |\n| Cache mode | `\($mode)` |\n| `target/` size | `\($mib) MiB` |\n| Nextest profile | `\($profile)` |\n| Skipped hk steps | `\($skip)` |"
-                  ' >>"$GITHUB_STEP_SUMMARY"
+                  [[ "$CACHE_SAVE_OUTCOME" != "failure" ]] || printf '::warning::Cargo R2 cache save failed on %s\n' "$LABEL"
+                  printf '### Gate check (\140%s\140)\n\n| Metric | Value |\n| --- | --- |\n| Outcome | \140%s\140 |\n| Duration | \140%ss\140 |\n| Cargo cache | \140%s\140 |\n| Cargo cache save | \140%s\140 |\n| Cache mode | \140%s\140 |\n| \140target/\140 size | \140%s MiB\140 |\n| Nextest profile | \140%s\140 |\n| Skipped hk steps | \140%s\140 |\n' \
+                    "$LABEL" "$GATE_OUTCOME" "${GATE_DURATION:-0}" "$cache_state" "$CACHE_SAVE_OUTCOME" "$CACHE_MODE" "${target_mib:-0}" "$NEXTEST_PROFILE" "${HK_SKIP_STEPS:-none}" >>"$GITHUB_STEP_SUMMARY"
+
+    # --- [LINUX_LINT_MUSL]
+
+    linux-lint-musl:
+        name: x86_64-linux (lint + musl)
+        needs: plan
+        runs-on: ${{ fromJSON(vars.CI_RUNNERS)['x86_64-linux'].runner }}
+        environment: *cache-env
+        timeout-minutes: 90
+        permissions:
+            contents: read
+        env:
+            CARGO_INCREMENTAL: "0"
+            HK_SKIP_STEPS: cargo-fmt,tombi,jactionlint,pnpm,tsc,oxlint,uv,ruff,ty,pytest,insta,xtask,dylint,deny,shear
+            NEXTEST_PROFILE: default
+        steps:
+            - *checkout
+            - id: cargo
+              name: Restore the Cargo build snapshot
+              if: ${{ vars.RUNS_ON_S3_BUCKET_CACHE != '' }}
+              background: true
+              continue-on-error: true
+              timeout-minutes: *net
+              uses: runs-on/cache/restore@v5.0.7
+              env: *bucket
+              with:
+                  path: *cargo
+                  key: cargo-lint-x86_64-linux-${{ needs.plan.outputs.toolchain }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-${{ hashFiles('Cargo.lock') }}
+                  restore-keys: cargo-lint-x86_64-linux-${{ needs.plan.outputs.toolchain }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-
+            - name: Setup Nix environment
+              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@ff2b370652014340ace80ace091a956a270740b3 # main
+              timeout-minutes: 15
+              with:
+                  cache-access-key: *cache-access-key
+                  cache-secret-key: *cache-secret-key
+                  cache-signing-key: *cache-signing-key
+                  dev-shell: ci-gate-lint
+                  publish: *publish
+            - wait-all: true
+            - *run-gate
+            - *cargo-save
+            - name: Report gate diagnostics
+              if: ${{ !cancelled() }}
+              env:
+                  LABEL: x86_64-linux (lint + musl)
+                  GATE_OUTCOME: ${{ steps.gate.outcome }}
+                  GATE_DURATION: ${{ steps.gate.outputs.duration }}
+                  CACHE_HIT: ${{ steps.cargo.outputs.cache-hit }}
+                  CACHE_MATCHED_KEY: ${{ steps.cargo.outputs.cache-matched-key }}
+                  CACHE_SAVE_OUTCOME: ${{ steps.cargo-save.outcome }}
+                  CACHE_MODE: *cache-mode
+              run: *report
+
+    # --- [DARWIN_TEST]
+
+    darwin-test:
+        name: aarch64-darwin (test)
+        needs: plan
+        if: ${{ needs.plan.outputs.darwin == 'true' }}
+        runs-on: ${{ fromJSON(vars.CI_RUNNERS)['aarch64-darwin'].runner }}
+        environment: *cache-env
+        timeout-minutes: 90
+        permissions:
+            contents: read
+        env:
+            CARGO_INCREMENTAL: "0"
+            HK_SKIP_STEPS: cargo-fmt,tombi,jactionlint,oxlint,ruff,ty,pytest,xtask,clippy,clippy-worker,worker-stable,doc,musl,dylint,deny,shear
+            NEXTEST_PROFILE: hosted-mac
+        steps:
+            - *checkout
+            - id: cargo
+              name: Restore the Cargo build snapshot
+              if: ${{ vars.RUNS_ON_S3_BUCKET_CACHE != '' }}
+              background: true
+              continue-on-error: true
+              timeout-minutes: *net
+              uses: runs-on/cache/restore@v5.0.7
+              env: *bucket
+              with:
+                  path: *cargo
+                  key: cargo-test-aarch64-darwin-${{ needs.plan.outputs.toolchain }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-${{ hashFiles('Cargo.lock') }}
+                  restore-keys: cargo-test-aarch64-darwin-${{ needs.plan.outputs.toolchain }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-
+            - name: Setup Nix environment
+              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@ff2b370652014340ace80ace091a956a270740b3 # main
+              timeout-minutes: 15
+              with:
+                  cache-access-key: *cache-access-key
+                  cache-secret-key: *cache-secret-key
+                  cache-signing-key: *cache-signing-key
+                  dev-shell: ci-gate-test
+                  publish: *publish
+            - wait-all: true
+            - *run-gate
+            - *cargo-save
+            - name: Report gate diagnostics
+              if: ${{ !cancelled() }}
+              env:
+                  LABEL: aarch64-darwin (test)
+                  GATE_OUTCOME: ${{ steps.gate.outcome }}
+                  GATE_DURATION: ${{ steps.gate.outputs.duration }}
+                  CACHE_HIT: ${{ steps.cargo.outputs.cache-hit }}
+                  CACHE_MATCHED_KEY: ${{ steps.cargo.outputs.cache-matched-key }}
+                  CACHE_SAVE_OUTCOME: ${{ steps.cargo-save.outcome }}
+                  CACHE_MODE: *cache-mode
+              run: *report
 
     # --- [GATE]
 
     gate:
         name: CI
-        needs: [plan, check]
+        needs: [plan, linux-test, linux-lint-musl, darwin-test]
         if: ${{ !cancelled() }}
         runs-on: ubuntu-slim
         timeout-minutes: 5
@@ -178,5 +277,10 @@ jobs:
               env:
                   NEEDS: ${{ toJSON(needs) }}
               run: |-
-                  jq -r '"### Gate verdict\n\n| Job | Result |\n| --- | --- |", (to_entries[] | "| `\(.key)` | `\(.value.result)` |")' <<<"$NEEDS" >>"$GITHUB_STEP_SUMMARY"
-                  jq --exit-status 'all(.[].result; . == "success")' <<<"$NEEDS"
+                  mapfile -d '' -t verdict < <(jq --raw-output0 '
+                    (["### Gate verdict", "", "| Job | Result |", "| --- | --- |"] + [to_entries[] | "| `\(.key)` | `\(.value.result)` |"] | join("\n")),
+                    (all(to_entries[]; .value.result == "success" or (.key == "darwin-test" and .value.result == "skipped")) | tostring)
+                  ' <<<"$NEEDS")
+                  wait "$!"
+                  printf '%s\n' "${verdict[0]}" >>"$GITHUB_STEP_SUMMARY"
+                  [[ "${verdict[1]}" == true ]]

@@ -5,7 +5,7 @@ use genco::lang::js;
 use genco::quote;
 use genco::tokens::quoted;
 use heck::AsLowerCamelCase;
-use zirbana_document::{App, Category, Interface, Member, Property, given, interface, secret};
+use zirbana_document::{App, Category, Member, Property, given, secret};
 
 use crate::property::{PropertyType, SettingBinding, form, header, malformed, reads, record, request, settings, unread, unset};
 
@@ -166,22 +166,4 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
         export const fixtures = $(block(fixtures)) as const;
     };
     tokens.to_file_string()
-}
-
-pub(crate) fn category(category: Category) -> ([String; 2], js::Tokens) {
-    let Interface { instance: (_, member), limit: _, dot: _, endings: _, routing: _, properties } = interface(category);
-    let named = record(category, None);
-    let reader = AsLowerCamelCase(&named).to_string();
-    let held = fields(category, member, properties.iter().map(|property| (*property, property.to_string())));
-    let found = literal(held.iter().map(|field| (field.name.as_str(), field.read.clone(), field.hidden)), true);
-    let refused = format!("throw new Error(`{category} values cannot be read: ${{refused.join(\", \")}}`);");
-    let reads = properties.iter().copied().map(PropertyType::from).collect::<BTreeSet<_>>();
-    let read = body(None, &named, &found, &reads, &refused);
-    let tokens = quote! {
-        $(if held.iter().any(|field| field.hidden) => $SEALED$['\n'])
-        export interface $(&named) $(block(held.iter().map(|field| quote!(readonly $(&field.name): $(&field.typed);))))
-        $['\n']
-        export const $(&reader) = (values: { readonly [key: string]: string }): $(&named) => $read;
-    };
-    ([named, reader], tokens)
 }

@@ -43,10 +43,15 @@
           # --- [SLICES]
 
           devEnvs.slices = {
+            base.packages = [ pkgs.bash ];
             # Cargo builds the one source wheel, so uv shares the compiler and SDK of every other Cargo step
-            python.python.sdk = null;
+            python = {
+              requires = [ "base" ];
+              python.sdk = null;
+            };
             pack = {
-              node = { };
+              requires = [ "base" ];
+              node.packageManager = pkgs.local.pnpm;
               dotnet = { };
               packages = [ pkgs.jq ];
             };
@@ -62,35 +67,42 @@
               };
               packages = [ pkgs.jq ] ++ compiler ++ lib.optional isLinux pkgs.zig;
             };
-            pins.packages = [
-              pkgs.gh-actions-lock
-              pkgs.jactionlint
-              pkgs.jq
-              pkgs.shellcheck
-            ];
-            regctl.packages = [
-              pkgs.nix-fast-build
-              pkgs.regclient.regctl
-            ];
-
-            gate = {
-              requires = [
-                "install"
-                "pins"
+            pins = {
+              requires = [ "base" ];
+              packages = [
+                pkgs.gh-actions-lock
+                pkgs.jactionlint
+                pkgs.jq
+                pkgs.shellcheck
               ];
+            };
+            regctl = {
+              requires = [ "base" ];
+              packages = [
+                pkgs.nix-fast-build
+                pkgs.regclient.regctl
+              ];
+            };
+            gate-test = {
+              requires = [ "install" ];
+              rust = { };
+              packages = [
+                pkgs.cargo-insta
+                pkgs.local.cargo-nextest
+                pkgs.local.ty
+                pkgs.sccache
+              ]
+              ++ compiler;
+            };
+            gate-lint = {
+              requires = [ "base" ];
               rust.aliases.stable = {
                 channel = "stable";
                 components = [ "clippy" ];
               };
               packages = [
-                pkgs.cargo-deny
-                pkgs.cargo-insta
-                pkgs.cargo-shear
-                pkgs.local.cargo-dylint
                 pkgs.local.cargo-nextest
-                pkgs.local.ruff
-                pkgs.local.tombi
-                pkgs.local.ty
+                pkgs.sccache
               ]
               ++ compiler
               ++ lib.optionals isLinux [
@@ -98,9 +110,24 @@
                 pkgs.zig
               ];
             };
+            gate.requires = [
+              "gate-test"
+              "gate-lint"
+            ];
+            lint = {
+              requires = [ "pins" ];
+              packages = [
+                pkgs.cargo-deny
+                pkgs.cargo-shear
+                pkgs.local.cargo-dylint
+                pkgs.local.ruff
+                pkgs.local.tombi
+              ];
+            };
             default = {
               requires = [
                 "gate"
+                "lint"
                 "regctl"
               ];
               packages = [

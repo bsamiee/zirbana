@@ -17,12 +17,32 @@ def engine:
         wheel: ({linux: "--zig --auditwheel check --compatibility manylinux2014 musllinux_1_2"}[$os] // "")
       };
 
-def plan:
+def plan_data:
     . as [{workspace: {package: {$version}}}, {toolchain: {$targets}}]
     | (select($ENV.GITHUB_REF_TYPE == "tag" and $ENV.GITHUB_REF_NAME != "v\($version)") | error({kind: "untagged", ref: $ENV.GITHUB_REF_NAME, $version})),
-      "version=\($version)",
-      "tag=\((select($version | split("+")[0] | contains("-")) | "next") // "latest")",
-      "engine-matrix=\({include: [$targets[] | engine]} | tojson)";
+      {
+        $version,
+        tag: ((select($version | split("+")[0] | contains("-")) | "next") // "latest"),
+        include: [$targets[] | engine]
+      };
+
+def plan:
+    plan_data
+    | "version=\(.version)",
+      "tag=\(.tag)",
+      "engine-matrix=\({include} | tojson)";
+
+def plan_emit($publish; $epoch):
+    plan_data
+    | (
+        [
+          "version=\(.version)",
+          "tag=\(.tag)",
+          "source-date=\($epoch)",
+          "engine-matrix=\({include} | tojson)"
+        ] | join("\n")
+      ),
+      "### Release plan\n\n| Field | Value |\n| --- | --- |\n| Version | `\(.version)` |\n| npm dist-tag | `\(.tag)` |\n| Publish | `\($publish)` |\n| `SOURCE_DATE_EPOCH` | `\($epoch)` |\n| Targets | `\(.include | map(.rid) | join(", "))` |";
 
 # --- [MANIFESTS]
 

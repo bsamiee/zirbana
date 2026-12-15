@@ -57,26 +57,10 @@ fn accepting(scope: &Scope<'_, '_>, step: &Step<'_, '_>) -> python::Tokens {
         }
     }
 
-    let Step { item, count: _, taken: _, kinds, rows, builders, words, tags, listed } = step;
+    let Step { item: _, count: _, taken: _, kinds, rows, builders, words, tags, listed: _ } = step;
     let listing = |held: &[&str]| tuple(&held.iter().map(|word| quote!($(quoted(*word)))).collect::<Vec<_>>());
     let uncalled = builders.iter().map(|uncalled| quote!(($(named(scope.module, Some(uncalled.module), spelled(uncalled.builder.name))), $(quoted(uncalled.word)))));
-    let members = match &item.shape {
-        Shape::Union(members) if *listed => members.as_slice(),
-        Shape::Null
-        | Shape::String
-        | Shape::Integer
-        | Shape::Boolean
-        | Shape::Word(_)
-        | Shape::List { item: _, non_empty: _ }
-        | Shape::Map(_)
-        | Shape::Record(_)
-        | Shape::Union(_)
-        | Shape::Named { name: _, required: _ } => &[],
-    };
-    let each = members.iter().find_map(|member| {
-        let Shape::List { item: inner, non_empty: _ } = &member.shape else { return None };
-        description::step(scope.read, inner)
-    });
+    let each = step.nested(scope.read);
     let parts = [
         (!kinds.is_empty()).then(|| quote!(kinds=$(listing(&kinds.keys().copied().collect::<Vec<_>>())))),
         rows.then(|| quote!($("rows=True"))),
@@ -266,7 +250,7 @@ fn function(read: &Description<'_>, module: &Module<'_>, built: &Builder<'_>) ->
                 $(body(said.iter().flat_map(|text| text.lines()).map(Cow::Borrowed).collect()))
             @$(&overload)
             def $called($(&first.spelled): $(&first.ty), /$(for keyword in &keywords => , $keyword)) -> $(&taking):
-                $(body(docs(scope, &every)))
+                ...
             $(for declared in alone => $declared$['\r'])
             $widened
             def $called($(for parameter in signature(positional, options, &[]) join (, ) => $parameter)) -> $literal | $(&returns):
@@ -277,7 +261,7 @@ fn function(read: &Description<'_>, module: &Module<'_>, built: &Builder<'_>) ->
     }
 
     fn refused(scope: &Scope<'_, '_>, positional: &[Parameter<'_, '_>], options: &[Parameter<'_, '_>]) -> Result<(), NEVec<CodegenError>> {
-        let Builder { name, doc: _, shape: _, root: _, form: _, made, keyed: _, attached } = scope.built;
+        let Builder { name, doc: _, shape: _, owner: _, root: _, form: _, made, keyed: _, attached } = scope.built;
         let refusal = |field: &str, fault| CodegenError::Field { builder: (*name).to_owned(), field: field.to_owned(), fault };
         let every = iter::chain(positional, options);
         let builder = (!spoken(&scope.called)).then(|| CodegenError::Builder { builder: (*name).to_owned(), fault: BuilderFault::Unspelled });
@@ -308,7 +292,7 @@ fn function(read: &Description<'_>, module: &Module<'_>, built: &Builder<'_>) ->
     }
 
     fn scoped<'read, 'description>(read: &'read Description<'description>, module: &'read Module<'description>, built: &'read Builder<'description>) -> Scope<'read, 'description> {
-        let Builder { name, doc: _, shape, root: _, form, made, keyed: _, attached: _ } = built;
+        let Builder { name, doc: _, shape, owner: _, root: _, form, made, keyed: _, attached: _ } = built;
         let called = spelled(name);
         let qualified = module.vendor().map_or_else(|| called.clone(), |vendor| format!("{vendor}.{called}"));
         let (owner, context) = match (made, form.as_ref().map(|member| (member, &member.shape))) {

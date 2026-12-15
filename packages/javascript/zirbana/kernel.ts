@@ -35,7 +35,34 @@ export const called: unique symbol = Symbol.for('zirbana.called');
 
 const alternatives = new Intl.ListFormat('en', { type: 'disjunction' });
 
+const hiding = Object.defineProperty({}, 'toJSON', {
+    value(this: object): object {
+        return Object.fromEntries(
+            Object.entries(Object.getOwnPropertyDescriptors(this)).map(([key, field]) => [
+                key,
+                field.get === undefined ? field.value : '<hidden>',
+            ]),
+        );
+    },
+});
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+export const sealed = <const Fields extends object>(fields: Fields, secret: ReadonlyArray<keyof Fields>): Fields => {
+    Reflect.setPrototypeOf(
+        Object.defineProperties(
+            fields,
+            Object.fromEntries(
+                secret.map((key) => {
+                    const value = fields[key];
+                    return [key, { get: () => value, enumerable: true }];
+                }),
+            ),
+        ),
+        hiding,
+    );
+    return fields;
+};
 
 export const held = (value: unknown): value is { readonly [key: string]: unknown } => typeof value === 'object' && value !== null;
 

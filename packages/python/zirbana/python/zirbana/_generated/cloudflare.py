@@ -19,11 +19,7 @@ def r2() -> Literal["cloudflare.r2"]:
     """Cloudflare R2, for object storage."""
 @overload
 def r2(bucket: str, /) -> _generated.BucketCloudflareR2:
-    """A bucket of Cloudflare R2.
-
-    Args:
-        bucket: Name of the bucket: 3 to 63 lowercase letters, digits, and hyphens, with no hyphen at either end, unique within its account.
-    """
+    ...
 def r2(bucket: str | None = None, /) -> Literal["cloudflare.r2"] | _generated.BucketCloudflareR2:
     """A bucket of Cloudflare R2.
 

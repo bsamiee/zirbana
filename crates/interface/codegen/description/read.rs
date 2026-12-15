@@ -424,14 +424,14 @@ fn build<'shape, 'description>(scope: Scope<'shape, 'description>, candidate: &C
     let module = &candidate.module;
     let refused = |field: &str, fault| CodegenError::Field { builder: name.to_owned(), field: field.to_owned(), fault };
     let unbuilt = |fault| CodegenError::Builder { builder: name.to_owned(), fault };
-    let builder = |made, form, keyed, attached| Builder { name, doc: node.doc, shape, root, form, made, keyed, attached };
+    let builder = |owner, made, form, keyed, attached| Builder { name, doc: node.doc, shape, owner, root, form, made, keyed, attached };
     if !strict(name) {
         return Err(unbuilt(BuilderFault::Unspelled).into());
     }
     if let Shape::Word(word) = node.shape {
         return match positional {
             [] => {
-                let builder = builder(Made::Word(word), None, Vec::new(), Vec::new());
+                let builder = builder(None, Made::Word(word), None, Vec::new(), Vec::new());
                 Ok(Built { module: module.clone(), builder, served: Vec::new(), near: Vec::new() })
             }
             [first, ..] => Err(refused(first, FieldFault::Absent).into()),
@@ -473,7 +473,8 @@ fn build<'shape, 'description>(scope: Scope<'shape, 'description>, candidate: &C
     let checked = checked.map2(attaching.collect(), |_, attached: Vec<_>| attached);
     let attached = checked.ok()?;
     let form = variant.then(|| node.clone());
-    Ok(Built { module: module.clone(), builder: builder(made, form, runs, attached), served, near })
+    let record_owner = owner.or_else(|| (!variant).then_some(shape));
+    Ok(Built { module: module.clone(), builder: builder(record_owner, made, form, runs, attached), served, near })
 }
 
 fn identify<'description>(

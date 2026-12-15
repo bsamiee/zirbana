@@ -35,7 +35,7 @@ jobs:
 
     update:
         name: Update pins
-        runs-on: ${{ fromJSON(vars.CI_RUNNERS)['x86_64-linux'].runner }}
+        runs-on: ${{ fromJSON(vars.CI_RUNNERS)['aarch64-linux'].runner }}
         timeout-minutes: 30
         environment:
             name: pins
@@ -115,11 +115,8 @@ jobs:
                   EVENT: ${{ github.event_name }}
                   DRY_RUN: ${{ inputs.dry-run || github.ref != format('refs/heads/{0}', github.event.repository.default_branch) }}
               run: |-
-                  if [[ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]]; then
-                    diff_stat="$(git diff --stat "$GITHUB_SHA" HEAD)"
-                  else
-                    diff_stat="$(git diff --stat)"
-                  fi
-                  jq -rn --arg event "$EVENT" --arg dry "$DRY_RUN" --arg diff "${diff_stat:-No pin changes}" '
-                    "### Pin synchronization\n\n| Field | Value |\n| --- | --- |\n| Event | `\($event)` |\n| Dry run | `\($dry)` |\n\n```\n\($diff)\n```"
-                  ' >>"$GITHUB_STEP_SUMMARY"
+                  diff_args=(--stat)
+                  [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]] || diff_args+=("$GITHUB_SHA" HEAD)
+                  diff_stat="$(git diff "${diff_args[@]}")"
+                  printf '### Pin synchronization\n\n| Field | Value |\n| --- | --- |\n| Event | \140%s\140 |\n| Dry run | \140%s\140 |\n\n\140\140\140\n%s\n\140\140\140\n' \
+                    "$EVENT" "$DRY_RUN" "${diff_stat:-No pin changes}" >>"$GITHUB_STEP_SUMMARY"

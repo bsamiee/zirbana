@@ -20,8 +20,9 @@ steps {
   ["tombi"] { glob = "**/*.toml"; check = "tombi lint --quiet {{files}}" }
   ["jactionlint"] {
     glob = List(".github/workflows/*.yml", ".github/workflows/actions.lock")
+    cache = true
     diagnostic_format = "gcc"
-    check = "jactionlint --format gcc --profile pedantic --strict-exit --no-online"
+    check = "jactionlint --format gcc --profile pedantic --strict-exit --no-online {{files}}"
   }
 
   // --- [TYPESCRIPT]
@@ -44,10 +45,14 @@ steps {
     env { ["UV_NO_SYNC"] = "1" }
   }
   ["xtask"] = (slow("cargo xtask check")) { depends = "insta" }
-  ["clippy"] = (slow("cargo clippy --locked --workspace --all-targets")) { depends = "xtask" }
+  ["clippy"] = (slow("cargo clippy --locked --workspace --all-targets")) {
+    env { ["CARGO_TARGET_DIR"] = "target/clippy" }
+  }
   ["clippy-worker"] = (slow("cargo clippy --locked --package zirbana-worker --all-targets")) {
-    depends = "clippy"
-    env { ["CARGO_RESOLVER_FEATURE_UNIFICATION"] = "package" }
+    env {
+      ["CARGO_TARGET_DIR"] = "target/clippy-worker"
+      ["CARGO_RESOLVER_FEATURE_UNIFICATION"] = "package"
+    }
   }
   ["worker-stable"] = (slow("""
     export RUSTC="$RUSTC_STABLE"
@@ -56,16 +61,20 @@ steps {
       cargo nextest run --locked --package zirbana-worker-tests --features "$features"
     done
     """)) {
-    depends = "clippy-worker"
     env {
+      ["CARGO_TARGET_DIR"] = "target/worker-stable"
       ["CARGO_BUILD_FINGERPRINT"] = "mtime"
       ["CARGO_ENCODED_RUSTFLAGS"] = ""
       ["CARGO_RESOLVER_FEATURE_UNIFICATION"] = "package"
       ["INSTA_UPDATE"] = "no"
     }
   }
-  ["doc"] = (slow("cargo doc --locked --workspace --no-deps --document-private-items")) { depends = "worker-stable" }
-  ["musl"] = (slow("cargo zigbuild check --locked --workspace --all-targets --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl")) { depends = "doc" }
+  ["doc"] = (slow("cargo doc --locked --workspace --no-deps --document-private-items")) {
+    env { ["CARGO_TARGET_DIR"] = "target/doc" }
+  }
+  ["musl"] = (slow("cargo-zigbuild check --locked --workspace --all-targets --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl")) {
+    env { ["CARGO_TARGET_DIR"] = "target/musl" }
+  }
 
   // --- [OUTSIDE_TARGET]
 

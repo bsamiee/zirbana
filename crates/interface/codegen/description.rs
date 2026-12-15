@@ -100,6 +100,7 @@ pub(crate) struct Builder<'description> {
     pub(crate) name: &'description str,
     pub(crate) doc: Option<&'description str>,
     pub(crate) shape: &'description str,
+    pub(crate) owner: Option<&'description str>,
     pub(crate) root: bool,
     pub(crate) form: Option<Node<'description>>,
     pub(crate) made: Made<'description>,
@@ -146,6 +147,19 @@ pub(crate) struct Step<'read, 'description> {
     pub(crate) words: Vec<&'description str>,
     pub(crate) tags: Vec<&'description str>,
     pub(crate) listed: bool,
+}
+
+impl<'read, 'description> Step<'read, 'description> {
+    pub(crate) fn nested(&self, read: &'read Description<'description>) -> Option<Self> {
+        let Shape::Union(members) = &self.item.shape else { return None };
+        if !self.listed {
+            return None;
+        }
+        members.iter().find_map(|member| match &member.shape {
+            Shape::List { item: inner, non_empty: _ } => step(read, inner),
+            Shape::Null | Shape::String | Shape::Integer | Shape::Boolean | Shape::Word(_) | Shape::Map(_) | Shape::Record(_) | Shape::Union(_) | Shape::Named { name: _, required: _ } => None,
+        })
+    }
 }
 
 #[derive(Debug)]

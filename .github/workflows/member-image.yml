@@ -32,45 +32,36 @@ jobs:
     plan:
         name: Plan
         if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
-        runs-on: ${{ fromJSON(vars.CI_RUNNERS)['x86_64-linux'].runner }}
-        timeout-minutes: 20
+        runs-on: ubuntu-slim
+        timeout-minutes: 5
         permissions:
             contents: read
         outputs:
             image: ${{ steps.image.outputs.image }}
         steps:
-            - &checkout
-              name: Check out repository
+            - name: Check out image pin sources
               uses: actions/checkout@v7.0.1
               timeout-minutes: &net 5
               with:
                   persist-credentials: false
-            - &nix
-              id: nix
-              name: Setup Nix environment
-              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@ff2b370652014340ace80ace091a956a270740b3 # main
-              timeout-minutes: 15
-              with:
-                  # jactionlint ignore=secrets-outside-env
-                  cache-access-key: ${{ secrets.NIX_CACHE_R2_ACCESS_KEY }}
-                  # jactionlint ignore=secrets-outside-env
-                  cache-secret-key: ${{ secrets.NIX_CACHE_R2_SECRET_KEY }}
-                  # jactionlint ignore=secrets-outside-env
-                  cache-signing-key: ${{ case(github.job == 'build', secrets.NIX_CACHE_SIGNING_KEY, '') }}
-                  dev-shell: ${{ case(github.job == 'plan', '', 'ci-regctl') }}
-                  publish: ${{ github.job == 'build' }}
+                  sparse-checkout: |-
+                      crates/interface/document/members/postgres.rs
+                      nix/postgres.nix
+                  sparse-checkout-cone-mode: false
             - id: image
-              name: Read the systems, name, and tag of the image from the flake
-              env:
-                  APPLY: >-
-                      packages: let
-                        systems = builtins.filter (system: packages.${system} ? postgres-image) (builtins.attrNames packages);
-                        image = packages.${builtins.head systems}.postgres-image;
-                      in { inherit systems; name = image.imageName; tag = image.imageTag; }
+              name: Read the systems, name, and tag of the image
               run: |-
-                  image="$(nix eval --json .#packages --apply "$APPLY")"
-                  printf 'image=%s\n' "$image" >>"$GITHUB_OUTPUT"
-                  jq -r '"### Member image plan\n\n| Field | Value |\n| --- | --- |\n| Image | `\(.name):\(.tag)` |\n| Systems | `\(.systems | join(", "))` |"' <<<"$image" >>"$GITHUB_STEP_SUMMARY"
+                  mapfile -d '' -t planned < <(jq -Rn --raw-output0 \
+                    --rawfile pg crates/interface/document/members/postgres.rs \
+                    --rawfile nix nix/postgres.nix '
+                    ($pg | capture("const PIN: &str = \"(?<name>[^:\"]+):(?<tag>[0-9]+)@sha256:[0-9a-f]+\";")) as {$name, $tag}
+                    | ([$nix | scan("(?:x86_64|aarch64)-linux")] | unique) as $systems
+                    | ({$systems, $name, $tag} | tojson),
+                      "### Member image plan\n\n| Field | Value |\n| --- | --- |\n| Image | `\($name):\($tag)` |\n| Systems | `\($systems | join(", "))` |"
+                  ')
+                  wait "$!"
+                  printf 'image=%s\n' "${planned[0]}" >>"$GITHUB_OUTPUT"
+                  printf '%s\n' "${planned[1]}" >>"$GITHUB_STEP_SUMMARY"
 
     # --- [BUILD]
 
@@ -93,8 +84,22 @@ jobs:
             NAME: ${{ fromJSON(needs.plan.outputs.image).name }}
             TAG: ${{ fromJSON(needs.plan.outputs.image).tag }}
         steps:
-            - *checkout
-            - *nix
+            - &checkout
+              name: Check out repository
+              uses: actions/checkout@v7.0.1
+              timeout-minutes: *net
+              with:
+                  persist-credentials: false
+            - id: nix
+              name: Setup Nix environment
+              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@ff2b370652014340ace80ace091a956a270740b3 # main
+              timeout-minutes: 15
+              with:
+                  cache-access-key: ${{ secrets.NIX_CACHE_R2_ACCESS_KEY }}
+                  cache-secret-key: ${{ secrets.NIX_CACHE_R2_SECRET_KEY }}
+                  cache-signing-key: ${{ secrets.NIX_CACHE_SIGNING_KEY }}
+                  dev-shell: ci-regctl
+                  publish: true
             - &login
               name: Log in to GHCR
               timeout-minutes: *net
@@ -107,7 +112,7 @@ jobs:
                   SYSTEM: ${{ matrix.system }}
                   STORE: ${{ steps.nix.outputs.publish-store }}
               run: |-
-                  build_start=$EPOCHSECONDS
+                  SECONDS=0
                   nfb_args=(
                     --flake ".#packages.$SYSTEM"
                     --skip-cached
@@ -115,22 +120,22 @@ jobs:
                     --option http-connections 16
                     --option http3 false
                   )
-                  [[ -z "$STORE" ]] || nfb_args+=(--copy-to "$STORE" --push-build-closure)
+                  [[ -z "$STORE" ]] || nfb_args+=(--copy-to "$STORE")
                   env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN -u AWS_ENDPOINT_URL -u AWS_REGION \
                     nix-fast-build "${nfb_args[@]}"
                   stream="$(nix build --no-link --print-out-paths ".#packages.$SYSTEM.postgres-image")"
                   "$stream" >"$RUNNER_TEMP/image.tar"
-                  build_s=$((EPOCHSECONDS - build_start))
-                  push_start=$EPOCHSECONDS
+                  build_s=$SECONDS
+                  SECONDS=0
                   layout="ocidir://$RUNNER_TEMP/oci:$TAG"
                   regctl image import "$layout" "$RUNNER_TEMP/image.tar"
                   digest="$(regctl image digest "$layout")"
                   regctl image copy "$layout" "$NAME@$digest"
-                  push_s=$((EPOCHSECONDS - push_start))
-                  size_mib="$(du -m "$RUNNER_TEMP/image.tar" | cut -f1)"
+                  push_s=$SECONDS
+                  read -r size_mib _ < <(du -m "$RUNNER_TEMP/image.tar")
                   printf '%s\n' "$digest" >"$RUNNER_TEMP/digest"
                   printf 'digest=%s\n' "$digest" >>"$GITHUB_OUTPUT"
-                  printf '### Platform image (%s)\n\n| Metric | Value |\n| --- | --- |\n| Digest | %s |\n| Archive size | %s MiB |\n| Nix build + cache stream | %ss |\n| OCI import + push | %ss |\n| Store path | %s |\n' \
+                  printf '### Platform image (%s)\n\n| Metric | Value |\n| --- | --- |\n| Digest | \140%s\140 |\n| Archive size | \140%s MiB\140 |\n| Nix build + cache stream | \140%ss\140 |\n| OCI import + push | \140%ss\140 |\n| Store path | \140%s\140 |\n' \
                     "$SYSTEM" "$digest" "$size_mib" "$build_s" "$push_s" "$stream" >>"$GITHUB_STEP_SUMMARY"
             - name: Upload platform digest
               uses: actions/upload-artifact@v7.0.2
@@ -146,8 +151,8 @@ jobs:
     publish:
         name: Publish the image index
         needs: [plan, build]
-        runs-on: ${{ fromJSON(vars.CI_RUNNERS)['x86_64-linux'].runner }}
-        timeout-minutes: 30
+        runs-on: ubuntu-slim
+        timeout-minutes: 10
         environment: *registry
         permissions:
             contents: read
@@ -158,8 +163,18 @@ jobs:
         outputs:
             digest: ${{ steps.index.outputs.digest }}
         steps:
-            - *checkout
-            - *nix
+            - name: Install pinned regctl
+              timeout-minutes: *net
+              env:
+                  REGCTL_VERSION: v0.12.0
+                  REGCTL_SHA256: 5d29de7d03b04b50e03d7504bf57430d0d0cb434ffa126989b09960f1b0180e4
+              run: |-
+                  curl -fsSL --proto '=https' --tlsv1.2 --retry 3 \
+                    --output "$RUNNER_TEMP/regctl" \
+                    "https://github.com/regclient/regclient/releases/download/${REGCTL_VERSION}/regctl-linux-amd64"
+                  printf '%s  %s\n' "$REGCTL_SHA256" "$RUNNER_TEMP/regctl" | sha256sum --check -
+                  chmod +x "$RUNNER_TEMP/regctl"
+                  printf '%s\n' "$RUNNER_TEMP" >>"$GITHUB_PATH"
             - *login
             - name: Download platform digests
               uses: actions/download-artifact@v8.0.2
@@ -172,10 +187,11 @@ jobs:
               timeout-minutes: *net
               run: |-
                   mapfile -t digests < <(cat "$RUNNER_TEMP"/digests/digest-*/digest)
+                  wait "$!"
                   digest="$(regctl index create "$NAME" --by-digest "${digests[@]/#/--digest=}" \
                     --annotation "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY")"
                   printf 'digest=%s\n' "$digest" >>"$GITHUB_OUTPUT"
-                  printf '### OCI image index\n\n| Field | Value |\n| --- | --- |\n| Image | %s:%s |\n| Index digest | %s |\n| Platform count | %s |\n' \
+                  printf '### OCI image index\n\n| Field | Value |\n| --- | --- |\n| Image | \140%s:%s\140 |\n| Index digest | \140%s\140 |\n| Platform count | \140%s\140 |\n' \
                     "$NAME" "$TAG" "$digest" "${#digests[@]}" >>"$GITHUB_STEP_SUMMARY"
             - name: Attest image provenance
               uses: actions/attest@v4.2.2
@@ -210,13 +226,17 @@ jobs:
               env:
                   DIGEST: ${{ needs.publish.outputs.digest }}
               run: |-
-                  mapfile -t pins < <(grep --recursive --files-with-matches --fixed-strings "\"$NAME:$TAG@sha256:" crates || [[ $? -eq 1 ]])
+                  mapfile -t pins < <(git grep --files-with-matches --fixed-strings "\"$NAME:$TAG@sha256:" -- crates || [[ $? -eq 1 ]])
+                  wait "$!"
                   (( ! ${#pins[@]} )) || sed -i -E "s#\"$NAME:$TAG@sha256:[0-9a-f]{64}\"#\"$NAME:$TAG@$DIGEST\"#" "${pins[@]}"
-                  changed="$(git diff --name-only | paste -sd, -)"
+                  mapfile -t changed_files < <(git diff --name-only)
+                  wait "$!"
+                  IFS=,
+                  changed="${changed_files[*]}"
+                  unset IFS
                   printf 'changed=%s\n' "$changed" >>"$GITHUB_OUTPUT"
-                  jq -rn --arg digest "$DIGEST" --arg changed "${changed:-none}" '
-                    "### Member image pin proposal\n\n| Field | Value |\n| --- | --- |\n| Target digest | `\($digest)` |\n| Changed files | `\($changed)` |"
-                  ' >>"$GITHUB_STEP_SUMMARY"
+                  printf '### Member image pin proposal\n\n| Field | Value |\n| --- | --- |\n| Target digest | \140%s\140 |\n| Changed files | \140%s\140 |\n' \
+                    "$DIGEST" "${changed:-none}" >>"$GITHUB_STEP_SUMMARY"
             - id: app-token
               name: Create pins App token
               if: ${{ steps.pin.outputs.changed != '' }}
@@ -236,14 +256,16 @@ jobs:
                   BASE: ${{ github.ref_name }}
                   BRANCH: member-image-pins/${{ github.ref_name }}
               run: |-
-                  [[ "$(git ls-remote origin "refs/heads/$BASE" | cut -f1)" == "$GITHUB_SHA" ]] || {
+                  IFS=$'\t' read -r base_sha _ < <(git ls-remote origin "refs/heads/$BASE")
+                  [[ "$base_sha" == "$GITHUB_SHA" ]] || {
                     printf '::warning::Branch %s moved past %s; skipping stale pin update\n' "$BASE" "$GITHUB_SHA"
                     exit 1
                   }
                   bot_id="$(gh api "users/$BOT" --jq .id)"
                   git -c user.name="$BOT" -c user.email="$bot_id+$BOT@users.noreply.github.com" commit --all --message 'chore: pin the member image to its published index'
                   gh auth setup-git
-                  previous="$(git ls-remote origin "refs/heads/$BRANCH" | cut -f1)"
+                  previous=""
+                  IFS=$'\t' read -r previous _ < <(git ls-remote origin "refs/heads/$BRANCH") || true
                   git push --force-with-lease="refs/heads/$BRANCH:$previous" origin "HEAD:refs/heads/$BRANCH"
                   pr_count="$(gh pr list --head "$BRANCH" --base "$BASE" --state open --json number --jq length)"
                   (( pr_count > 0 )) || gh pr create --base "$BASE" --head "$BRANCH" --fill

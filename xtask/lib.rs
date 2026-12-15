@@ -96,6 +96,15 @@ where E: Error {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+fn write_if_changed(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    match fs_err::read(path) {
+        Ok(existing) if existing == bytes => Ok(()),
+        Ok(_) => fs_err::write(path, bytes),
+        Err(source) if source.kind() == ErrorKind::NotFound => fs_err::create_dir_all(path.with_file_name("")).and_then(|()| fs_err::write(path, bytes)),
+        Err(source) => Err(source),
+    }
+}
+
 pub fn run(command: Command, root: &Path) -> Result<(), XtaskError> {
     const JAVASCRIPT: &str = "packages/javascript/zirbana";
     const PYTHON: &str = "packages/python/zirbana";
@@ -148,10 +157,7 @@ pub fn run(command: Command, root: &Path) -> Result<(), XtaskError> {
         Command::Write => {
             let (wanted, walked) = generated(root)?;
             walked.into_iter().map(|path| root.join(path)).try_for_each(fs_err::remove_file)?;
-            wanted.into_iter().try_for_each(|(path, text)| {
-                let path = root.join(path);
-                fs_err::create_dir_all(path.with_file_name("")).and_then(|()| fs_err::write(path, text)).map_err(XtaskError::from)
-            })
+            wanted.into_iter().try_for_each(|(path, text)| write_if_changed(&root.join(path), text.as_bytes()).map_err(XtaskError::from))
         }
         Command::Check => {
             let (wanted, walked) = generated(root)?;
