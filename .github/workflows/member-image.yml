@@ -92,7 +92,7 @@ jobs:
                   persist-credentials: false
             - id: nix
               name: Setup Nix environment
-              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@ff2b370652014340ace80ace091a956a270740b3 # main
+              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@2e6595867843d9cf03129e4e09c74135b7a20e45 # main
               timeout-minutes: 15
               with:
                   cache-access-key: ${{ secrets.NIX_CACHE_R2_ACCESS_KEY }}
@@ -100,10 +100,9 @@ jobs:
                   cache-signing-key: ${{ secrets.NIX_CACHE_SIGNING_KEY }}
                   dev-shell: ci-regctl
                   publish: true
-            - &login
-              name: Log in to GHCR
+            - name: Log in to GHCR
               timeout-minutes: *net
-              env:
+              env: &ghcr
                   TOKEN: ${{ github.token }}
               run: regctl registry login "${NAME%%/*}" --user "$GITHUB_ACTOR" --pass-stdin <<<"$TOKEN"
             - id: push
@@ -175,7 +174,10 @@ jobs:
                   printf '%s  %s\n' "$REGCTL_SHA256" "$RUNNER_TEMP/regctl" | sha256sum --check -
                   chmod +x "$RUNNER_TEMP/regctl"
                   printf '%s\n' "$RUNNER_TEMP" >>"$GITHUB_PATH"
-            - *login
+            - name: Log in to GHCR for regctl and provenance
+              timeout-minutes: *net
+              env: *ghcr
+              run: docker login "${NAME%%/*}" --username "$GITHUB_ACTOR" --password-stdin <<<"$TOKEN"
             - name: Download platform digests
               uses: actions/download-artifact@v8.0.2
               timeout-minutes: *net

@@ -1,3 +1,6 @@
+[tool.uv]
+preview-features = ["lock-without-metadata"]
+
 [tool.uv.workspace]
 members = ["packages/python/zirbana"]
 
