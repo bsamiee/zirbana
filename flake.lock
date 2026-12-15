@@ -147,6 +147,10 @@
           "platform",
           "flake-parts"
         ],
+        "nixpkgs": [
+          "platform",
+          "nixpkgs"
+        ],
         "platform": "platform"
       }
     },

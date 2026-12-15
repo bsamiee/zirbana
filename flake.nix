@@ -19,6 +19,7 @@
       };
     };
     flake-parts.follows = "platform/flake-parts";
+    nixpkgs.follows = "platform/nixpkgs";
   };
 
   # --- [OUTPUTS] ------------------------------------------------------------------------
