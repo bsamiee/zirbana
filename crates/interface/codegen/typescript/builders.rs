@@ -560,8 +560,11 @@ fn function(site: Site<'_, '_>, built: &Builder<'_>, alias: Option<&str>) -> js:
         let has_overloads = !optional.is_empty() || rebound.is_some();
         let declared = has_overloads.then_some(base_shape.as_ref().zip(alias)).flatten().map(|(taken, alias_name)| quote!(export type $alias_name = $taken;));
         let base_ref = alias.filter(|_| has_overloads && base_shape.is_some()).map(|alias_name| quote!($alias_name));
-        let all = iter::chain(&held, &optional).copied().collect::<Vec<_>>();
-        let overloads = iter::chain((!optional.is_empty()).then_some(all.as_slice()), has_overloads.then_some(held.as_slice())).map(|narrowed| {
+        // Prefer the most specific call so each supplied map keeps its own row keys.
+        let choices = (0..=optional.len()).rev().filter(|_| has_overloads).flat_map(|count| optional.iter().copied().combinations(count));
+        let overloads = choices.map(|chosen| {
+            let keys = held.iter().copied().chain(chosen).collect::<Vec<_>>();
+            let narrowed = keys.as_slice();
             let generic = generics(site, built, narrowed);
             let taken = parameters(site, built, base_ref.as_ref(), narrowed, true, None);
             let given = narrowing(site, built, &returns, narrowed);

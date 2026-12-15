@@ -92,7 +92,7 @@ jobs:
                   persist-credentials: false
             - id: nix
               name: Setup Nix environment
-              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@2e6595867843d9cf03129e4e09c74135b7a20e45 # main
+              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@4d858b7afec89d0bc52d19f509339ddf3cf09ca3 # main
               timeout-minutes: 15
               with:
                   cache-access-key: ${{ secrets.NIX_CACHE_R2_ACCESS_KEY }}

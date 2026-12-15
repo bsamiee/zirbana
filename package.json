@@ -1,6 +1,7 @@
 {
   "private": true,
   "type": "module",
+  "packageManager": "pnpm@13.0.0-alpha.0",
   "devDependencies": {
     "@types/node": "26.6.11",
     "oxlint": "1.95.0",

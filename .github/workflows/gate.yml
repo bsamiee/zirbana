@@ -101,7 +101,7 @@ jobs:
                   key: cargo-test-x86_64-linux-${{ needs.plan.outputs.toolchain }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-${{ hashFiles('Cargo.lock') }}
                   restore-keys: cargo-test-x86_64-linux-${{ needs.plan.outputs.toolchain }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-
             - name: Setup Nix environment
-              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@2e6595867843d9cf03129e4e09c74135b7a20e45 # main
+              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@4d858b7afec89d0bc52d19f509339ddf3cf09ca3 # main
               timeout-minutes: 15
               with:
                   cache-access-key: &cache-access-key ${{ secrets.NIX_CACHE_R2_ACCESS_KEY }}
@@ -188,7 +188,7 @@ jobs:
                   key: cargo-lint-x86_64-linux-${{ needs.plan.outputs.toolchain }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-${{ hashFiles('Cargo.lock') }}
                   restore-keys: cargo-lint-x86_64-linux-${{ needs.plan.outputs.toolchain }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-
             - name: Setup Nix environment
-              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@2e6595867843d9cf03129e4e09c74135b7a20e45 # main
+              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@4d858b7afec89d0bc52d19f509339ddf3cf09ca3 # main
               timeout-minutes: 15
               with:
                   cache-access-key: *cache-access-key
@@ -241,7 +241,7 @@ jobs:
                   key: cargo-test-aarch64-darwin-${{ needs.plan.outputs.toolchain }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-${{ hashFiles('Cargo.lock') }}
                   restore-keys: cargo-test-aarch64-darwin-${{ needs.plan.outputs.toolchain }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-
             - name: Setup Nix environment
-              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@2e6595867843d9cf03129e4e09c74135b7a20e45 # main
+              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@4d858b7afec89d0bc52d19f509339ddf3cf09ca3 # main
               timeout-minutes: 15
               with:
                   cache-access-key: *cache-access-key
