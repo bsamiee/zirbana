@@ -1,13 +1,13 @@
-[tool.uv]
-preview-features = ["lock-without-metadata"]
+[tool.ruff]
+cache-dir = ".cache/.build/ruff"
 
-[tool.uv.workspace]
-members = ["packages/python/zirbana"]
+[tool.tombi.files]
+exclude = ["live-tests/tests/engine_binary_arrives/uv/pyproject.toml"]  # A template the trial fills, holding `{version}` where a version stands
 
 [tool.ty]
-analysis    = { return-type-inference = "always", strict-equality-semantics = true, strict-generic-narrowing = true } # ty reads no shared baseline, so each ty project states it
-environment = { python-platform = "all", python-version = "3.15" } # The lowest release `requires-python` accepts, where the shell's newest interpreter is one ty cannot read
-rules       = { all = "error" }
+analysis = { return-type-inference = "always", strict-equality-semantics = true, strict-generic-narrowing = true }  # ty reads no shared baseline, so each ty project states it
+environment = { python-version = "3.15" }  # The lowest release `requires-python` accepts, where the shell's newest interpreter is one ty cannot read
+rules = { all = "error" }
 
 [tool.ty.src]
 include = ["packages/python/zirbana", "tests/fixtures/definitions"]
@@ -15,8 +15,8 @@ include = ["packages/python/zirbana", "tests/fixtures/definitions"]
 [tool.ty.terminal]
 error-on-warning = true
 
-[tool.ruff]
-cache-dir = ".cache/ruff"
+[tool.uv]
+preview-features = ["lock-without-metadata"]
 
-[tool.tombi.files]
-exclude = ["live-tests/tests/engine_binary_arrives/uv/pyproject.toml"] # A template the trial fills, holding `{version}` where a version stands
+[tool.uv.workspace]
+members = ["packages/python/zirbana"]

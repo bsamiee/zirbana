@@ -1,6 +1,6 @@
-amends "package://github.com/jdx/hk/releases/download/v2.16.0/hk@2.16.0#/Config.pkl"
+amends "package://github.com/jdx/hk/releases/download/v2.17.0/hk@2.17.0#/Config.pkl"
 
-import "package://github.com/jdx/hk/releases/download/v2.16.0/hk@2.16.0#/Builtins.pkl"
+import "package://github.com/jdx/hk/releases/download/v2.17.0/hk@2.17.0#/Builtins.pkl"
 
 // --- [SETTINGS] -------------------------------------------------------------------------
 
@@ -33,7 +33,7 @@ steps {
 
   // --- [PYTHON]
 
-  ["uv"] = slow("dev-setup lint uv")
+  ["uv"] = slow("dev-setup uv")
   ["ruff"] = (Builtins.ruff) { glob = "packages/python/**/*.py"; depends = "uv" }
   ["ty"] { glob = "**/*.py"; depends = "uv"; check = "ty check" }
   ["pytest"] = (slow("pytest")) { dir = "packages/python/zirbana"; depends = "uv" }
