@@ -152,7 +152,7 @@ fn structure_folder_is_read_from_its_apps_folder_or_from_the_definitions_where_i
     #[case] allow: &[&str],
 ) -> Result<(), Failure> {
     let text = format!(r#"{{"schema":"<version>","backend":"studio","apps":[{{"id":"app:portfolio","source":{source},"needs":{{"db":{{"postgres":{postgres}}}}}}}]}}"#);
-    let structure = folder.map(|folder| Folder::try_from(PathBuf::from(folder))).transpose()?.map(|folder| Structure { folder, allow: allow.iter().map(|hazard| (*hazard).to_owned()).collect() });
+    let structure = folder.map(|folder| Folder::try_from(PathBuf::from(folder))).transpose()?.map(|folder| Structure { folder, allow: allow.iter().map(|&hazard| hazard.to_owned()).collect() });
     let kind = ShareKind::Database { extensions: extensions.iter().copied().collect(), structure, .. };
     let want = Share { owner: of("portfolio", "db")?, kind, spelling: "portfolio_db".to_owned(), replicas: 1 };
     let Resources { containers: _, daemons: _, instances } = planned(&text)?.map_err(Failure::Planned)?;

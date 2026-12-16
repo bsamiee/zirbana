@@ -1,13 +1,11 @@
+use core::num::NonZero;
+
 use nonempty_collections::NEVec;
 use rstest::rstest;
-use zirbana_document::{Attempts, By, Document, DocumentError, Duration, Field, Id, Kind, Name, Os, Ready, Refusal, Restart, Scope, Start, Stop, Subject, Supervisor};
-use zirbana_plan::{Keep, Placement, Resources, placed, resolved};
+use zirbana_document::{Attempts, By, Document, DocumentError, Duration, Field, Id, Keep, Kind, Name, Os, Ready, Refusal, Restart, Scope, Start, Stop, Subject, Supervisor};
+use zirbana_plan::{Placement, Resources, placed, resolved};
 
 use crate::document::{decode, thing};
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-type Outcome = Result<(), Failure>;
 
 // --- [ERRORS] --------------------------------------------------------------------------
 
@@ -47,8 +45,10 @@ fn machine(fields: &str) -> Result<Document, DocumentError> {
 }
 
 fn placed_alone(document: &Document) -> Result<Result<Placement, NEVec<Refusal>>, Failure> {
-    let [environment] = &document.environments else { return Err(Failure::Environments) };
-    Ok(placed(document, environment))
+    match &document.environments {
+        [environment] => Ok(placed(document, environment)),
+        _ => Err(Failure::Environments),
+    }
 }
 
 fn refusals<T>(outcome: Result<T, NEVec<Refusal>>) -> Result<(), NEVec<Refusal>> {
@@ -68,7 +68,7 @@ fn unhonored(kind: Kind, name: &str, fields: &[Field], supervisor: Supervisor, w
     Ok(want)
 }
 
-fn kept(start: Start, restart: Restart) -> Result<Keep, Refusal> {
+fn kept(start: Start, restart: Restart) -> Result<Keep<Start, Restart, NonZero<u16>>, Refusal> {
     Ok(Keep { start, restart, attempts: Attempts::Unlimited, ready: None, stop: Stop { signal: None, within: "10s".parse::<Duration>()? } })
 }
 
@@ -86,7 +86,7 @@ fn kept(start: Start, restart: Restart) -> Result<Keep, Refusal> {
 #[case::port_probe_within_part_of_a_second(r#","keep":{"ready":{"tcp":7700,"within":"500ms"}}"#, &[])]
 #[case::command_probe_within_105_days(r#","keep":{"ready":{"exec":["true"],"within":"105d"}}"#, &[])]
 #[case::signal_other_than_term(r#","keep":{"stop":{"signal":"INT"}}"#, &[])]
-fn docker_refuses_of_a_container_on_either_host_what_it_cannot_honor(#[case] fields: &str, #[case] faults: &[Field], #[values(Os::Macos, Os::Linux)] system: Os) -> Outcome {
+fn docker_refuses_of_a_container_on_either_host_what_it_cannot_honor(#[case] fields: &str, #[case] faults: &[Field], #[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Failure> {
     let want = unhonored(Kind::Container, "search", faults, Supervisor::Docker, &Subject::Local)?;
     assert_eq!(refusals(resolved(&search(fields)?, system)), failing(want), "container fields {fields} on {system:?}");
     Ok(())
@@ -97,7 +97,7 @@ fn docker_refuses_of_a_container_on_either_host_what_it_cannot_honor(#[case] fie
 #[case::expiring(r#","lifetime":{"expiring":{"time":"2d"}}"#, Start::Boot, Restart::Always)]
 #[case::ephemeral(r#","lifetime":"ephemeral""#, Start::Manual, Restart::Never)]
 #[case::stable_with_a_stated_start(r#","keep":{"start":"manual"}"#, Start::Manual, Restart::Always)]
-fn container_starts_and_restarts_by_its_lifetime_unless_it_states_otherwise(#[case] fields: &str, #[case] start: Start, #[case] restart: Restart) -> Outcome {
+fn container_starts_and_restarts_by_its_lifetime_unless_it_states_otherwise(#[case] fields: &str, #[case] start: Start, #[case] restart: Restart) -> Result<(), Failure> {
     let Resources { containers, daemons: _, instances: _ } = resolved(&search(fields)?, Os::Linux).map_err(Failure::Resolved)?;
     assert_eq!(containers.into_iter().map(|container| container.keep).collect::<Vec<_>>(), vec![kept(start, restart)?], "container fields {fields}");
     Ok(())
@@ -109,7 +109,7 @@ fn container_starts_and_restarts_by_its_lifetime_unless_it_states_otherwise(#[ca
 #[case::user_scope_by_default("", Scope::User, Start::Login)]
 #[case::system_scope_stated(r#","scope":"system""#, Scope::System, Start::Boot)]
 #[case::manual_start_stated(r#","keep":{"start":"manual"}"#, Scope::User, Start::Manual)]
-fn daemon_of_this_computer_runs_as_its_user_from_login_and_restarts_on_failure(#[case] fields: &str, #[case] scope: Scope, #[case] start: Start) -> Outcome {
+fn daemon_of_this_computer_runs_as_its_user_from_login_and_restarts_on_failure(#[case] fields: &str, #[case] scope: Scope, #[case] start: Start) -> Result<(), Failure> {
     let Resources { containers: _, daemons, instances: _ } = resolved(&sync(fields)?, Os::Linux).map_err(Failure::Resolved)?;
     let id = Id::try_from(Name::try_new("sync")?)?;
     let got = daemons.into_iter().find(|daemon| daemon.id == id).map(|daemon| (daemon.scope, daemon.keep));
@@ -120,7 +120,7 @@ fn daemon_of_this_computer_runs_as_its_user_from_login_and_restarts_on_failure(#
 #[rstest]
 #[case::system_scope_by_default("", Scope::System, Start::Boot)]
 #[case::user_scope_stated(r#","scope":"user""#, Scope::User, Start::Login)]
-fn daemon_of_a_machine_runs_under_system_scope_from_boot_unless_it_states_its_users(#[case] fields: &str, #[case] scope: Scope, #[case] start: Start) -> Outcome {
+fn daemon_of_a_machine_runs_under_system_scope_from_boot_unless_it_states_its_users(#[case] fields: &str, #[case] scope: Scope, #[case] start: Start) -> Result<(), Failure> {
     let document = machine(&format!(r#","daemons":[{{"id":"daemon:sync","command":["sync"]{fields}}}]"#))?;
     let Placement { resources: Resources { containers: _, daemons, instances: _ }, processes: _, routes: _ } = placed_alone(&document)?.map_err(Failure::Resolved)?;
     assert_eq!(daemons.into_iter().map(|daemon| (daemon.scope, daemon.keep)).collect::<Vec<_>>(), vec![(scope, kept(start, Restart::OnFailure)?)], "daemon fields {fields}");
@@ -149,7 +149,7 @@ fn daemon_of_a_machine_runs_under_system_scope_from_boot_unless_it_states_its_us
     &[Field::Attempts, Field::Ready, Field::Signal, Field::Memory, Field::Cpus, Field::Files],
     &[]
 )]
-fn each_supervisor_refuses_of_a_daemon_what_it_cannot_honor(#[case] fields: &str, #[case] launchd: &[Field], #[case] systemd: &[Field]) -> Outcome {
+fn each_supervisor_refuses_of_a_daemon_what_it_cannot_honor(#[case] fields: &str, #[case] launchd: &[Field], #[case] systemd: &[Field]) -> Result<(), Failure> {
     let document = sync(fields)?;
     let want = [failing(unhonored(Kind::Daemon, "sync", launchd, Supervisor::Launchd, &Subject::Local)?), failing(unhonored(Kind::Daemon, "sync", systemd, Supervisor::Systemd, &Subject::Local)?)];
     assert_eq!([Os::Macos, Os::Linux].map(|system| refusals(resolved(&document, system))), want, "daemon fields {fields} under launchd, then systemd");
@@ -157,7 +157,7 @@ fn each_supervisor_refuses_of_a_daemon_what_it_cannot_honor(#[case] fields: &str
 }
 
 #[test]
-fn machine_refuses_a_container_by_docker_and_a_daemon_by_systemd() -> Outcome {
+fn machine_refuses_a_container_by_docker_and_a_daemon_by_systemd() -> Result<(), Failure> {
     let things = concat!(
         r#","containers":[{"id":"container:search","image":"busybox:1.37.0","keep":{"start":"login"}}],"#,
         r#""daemons":[{"id":"daemon:sync","command":["sync"],"limits":{"memory":"1GiB"},"keep":{"start":"login"}}]"#
@@ -175,7 +175,7 @@ fn machine_refuses_a_container_by_docker_and_a_daemon_by_systemd() -> Outcome {
 #[case::tcp_within_a_stated_time(r#"{"tcp":9100,"within":"30s"}"#, r#"{"tcp":9100,"within":"30s"}"#)]
 #[case::http_within_its_default_minute(r#"{"http":":8765/health"}"#, r#"{"http":":8765/health","within":"1m"}"#)]
 #[case::exec_within_a_microsecond_past_a_second(r#"{"exec":["test","-e","/run/a b"],"within":"1s 1us"}"#, r#"{"exec":["test","-e","/run/a b"],"within":"1s 1µs"}"#)]
-fn probe_written_for_its_unit_reads_back_as_the_probe_stated(#[case] stated: &str, #[case] want: &str) -> Outcome {
+fn probe_written_for_its_unit_reads_back_as_the_probe_stated(#[case] stated: &str, #[case] want: &str) -> Result<(), Failure> {
     let ready = stated.parse::<Ready>()?;
     let written = serde_json::to_string(&ready)?;
     assert_eq!((written.as_str(), written.parse::<Ready>()?), (want, ready), "ready {stated}");

@@ -19,8 +19,6 @@ enum Json {
     Object,
 }
 
-pub(crate) type Fields<'description> = BTreeMap<&'description str, Field<'description>>;
-
 // --- [MODELS] --------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
@@ -35,7 +33,7 @@ impl<'description> TryFrom<Raw<'description>> for Root<'description> {
     type Error = Untyped;
 
     fn try_from(value: Raw<'description>) -> Result<Self, Untyped> {
-        let (Some(title), shapes) = (value.title, value.shapes.unwrap_or_default()) else { return Err(Untyped) };
+        let (title, shapes) = (value.title.ok_or(Untyped)?, value.shapes.unwrap_or_default());
         Ok(Self { title, shapes, node: Node::try_from(Raw { title: None, shapes: None, ..value })? })
     }
 }
@@ -104,41 +102,37 @@ impl<'description> TryFrom<Raw<'description>> for Node<'description> {
         let checks = [dialect, format, pattern, minimum, maximum, min_properties, unique_items, not];
         let stray = (!required.is_empty() && properties.is_none() && reference.is_none()) || shapes.is_some();
         let mut texts = iter::chain(word, words.iter().flatten().copied()).chain(properties.iter().flat_map(BTreeMap::keys).copied());
-        if unkind || stray || texts.any(|text| text.contains(char::is_control)) {
-            return Err(Untyped);
-        }
+        (!unkind && !stray && !texts.any(|text| text.contains(char::is_control))).ok_or(Untyped)?;
         let nullable = types.iter().any(|json| matches!(json, Json::Null));
         types.retain(|json| !matches!(json, Json::Null));
         let wrapped = nullable && !types.is_empty();
         let patterned = patterns.map(|patterns| <[_; 1]>::try_from(patterns.into_values().collect::<Vec<_>>()));
         let bare = |shape| Self { doc: None, role: None, shape };
-        let shape = match (reference, word, words, variants, &types, items, properties, patterned, additional) {
-            (Some(reference), None, None, None, [], None, None, None, None) if checks.iter().all(Option::is_none) && !nullable && min_items == 0 =>
-                reference.strip_prefix("#/$defs/").map(|name| Shape::Named { name, required }).ok_or(Untyped)?,
-            (None, Some(word), ..) => Shape::Word(word),
-            (None, None, Some(words), ..) if !words.is_empty() => Shape::Union(words.into_iter().map(Shape::Word).map(bare).collect()),
-            (None, None, None, Some(variants), ..) => joined(variants)?,
-            (None, None, None, None, [], ..) if nullable => Shape::Null,
-            (None, None, None, None, [Json::String], ..) => Shape::String,
-            (None, None, None, None, [Json::Integer], ..) => Shape::Integer,
-            (None, None, None, None, [Json::Boolean], ..) => Shape::Boolean,
-            (None, None, None, None, [Json::Array], Some(item), ..) if min_items <= 1 => Shape::List { item, non_empty: min_items == 1 },
-            (None, None, None, None, [Json::Object], _, Some(properties), None, None | Some(Additional::Closed(false))) => Shape::Record(
-                properties
-                    .into_iter()
-                    .map(|(name, node)| {
-                        if required.contains(name) {
-                            Ok((name, Field { required: true, node }))
-                        } else {
-                            optional(node.shape).map(|shape| (name, Field { required: false, node: Self { shape, ..node } }))
-                        }
-                    })
-                    .try_collect()?,
-            ),
-            (None, None, None, None, [Json::Object], _, None, Some(Ok([item])), Some(Additional::Closed(false))) => Shape::Map(Box::new(item)),
-            (None, None, None, None, [Json::Object], _, None, None, Some(Additional::Each(item))) => Shape::Map(item),
-            (.., None | Some(Additional::Closed(_) | Additional::Each(_))) => return Err(Untyped),
+        let field = |(name, node): (&'description str, Self)| {
+            let required = required.contains(name);
+            let shape = if required { node.shape } else { optional(node.shape)? };
+            Ok((name, Field { required, node: Self { shape, ..node } }))
         };
+        let shape = match (reference, word, words, variants, &types, items) {
+            (Some(reference), None, None, None, [], None)
+                if properties.is_none() && patterned.is_none() && additional.is_none() && checks.iter().all(Option::is_none) && !nullable && min_items == 0 =>
+                reference.strip_prefix("#/$defs/").map(|name| Shape::Named { name, required }).ok_or(Untyped),
+            (None, Some(word), ..) => Ok(Shape::Word(word)),
+            (None, None, Some(words), ..) if !words.is_empty() => Ok(Shape::Union(words.into_iter().map(Shape::Word).map(bare).collect())),
+            (None, None, None, Some(variants), ..) => joined(variants),
+            (None, None, None, None, [], _) if nullable => Ok(Shape::Null),
+            (None, None, None, None, [Json::String], _) => Ok(Shape::String),
+            (None, None, None, None, [Json::Integer], _) => Ok(Shape::Integer),
+            (None, None, None, None, [Json::Boolean], _) => Ok(Shape::Boolean),
+            (None, None, None, None, [Json::Array], Some(item)) if min_items <= 1 => Ok(Shape::List { item, non_empty: min_items == 1 }),
+            (None, None, None, None, [Json::Object], _) => match (properties, patterned, additional) {
+                (Some(properties), None, None | Some(Additional::Closed(false))) => properties.into_iter().map(field).collect::<Result<_, _>>().map(Shape::Record),
+                (None, Some(Ok([item])), Some(Additional::Closed(false))) => Ok(Shape::Map(Box::new(item))),
+                (None, None, Some(Additional::Each(item))) => Ok(Shape::Map(item)),
+                (_, _, None | Some(Additional::Closed(_) | Additional::Each(_))) => Err(Untyped),
+            },
+            _ => Err(Untyped),
+        }?;
         Ok(Self { doc, role, shape: if wrapped { Shape::Union(vec![bare(shape), bare(Shape::Null)]) } else { shape } })
     }
 }
@@ -152,9 +146,26 @@ pub(crate) enum Shape<'description> {
     Word(&'description str),
     List { item: Box<Node<'description>>, non_empty: bool },
     Map(Box<Node<'description>>),
-    Record(Fields<'description>),
+    Record(BTreeMap<&'description str, Field<'description>>),
     Union(Vec<Node<'description>>),
     Named { name: &'description str, required: BTreeSet<&'description str> },
+}
+
+impl<'description> Shape<'description> {
+    pub(crate) const fn named(&self) -> Option<(&'description str, &BTreeSet<&'description str>)> {
+        match self {
+            Self::Named { name, required } => Some((name, required)),
+            Self::Null | Self::String | Self::Integer | Self::Boolean | Self::Word(_) | Self::List { item: _, non_empty: _ } | Self::Map(_) | Self::Record(_) | Self::Union(_) => None,
+        }
+    }
+
+    pub(crate) const fn record(&self) -> Option<&BTreeMap<&'description str, Field<'description>>> {
+        match self {
+            Self::Record(fields) => Some(fields),
+            Self::Null | Self::String | Self::Integer | Self::Boolean | Self::Word(_) | Self::List { item: _, non_empty: _ } | Self::Map(_) | Self::Union(_) | Self::Named { name: _, required: _ } =>
+                None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

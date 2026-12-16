@@ -12,6 +12,7 @@ use aws_smithy_http_client::tls::Provider;
 use aws_smithy_http_client::tls::rustls_provider::CryptoMode;
 use bollard::models::ContainerSummary;
 use bollard::query_parameters::{ListContainersOptions, ListVolumesOptions, RemoveContainerOptions, RemoveVolumeOptions};
+use futures::{StreamExt as _, TryStreamExt as _, stream};
 use redis::{ConnectionAddr, IntoConnectionInfo as _, RedisConnectionInfo, RedisError};
 use rustix::process::{Pid, Signal, kill_process};
 use sqlx::Connection as _;
@@ -37,12 +38,14 @@ async fn up_starts_each_part_an_exec_beside_it_reaches_and_its_end_removes_them(
     );
     async fn awaited<T, E>(seconds: u64, read: impl AsyncFn() -> Result<T, E>, holds: impl Fn(&T) -> bool) -> Result<T, E> {
         let deadline = Instant::now() + Duration::from_secs(seconds);
-        let mut last = read().await?;
-        while !holds(&last) && Instant::now() <= deadline {
-            time::sleep(Duration::from_secs(1)).await;
-            last = read().await?;
-        }
-        Ok(last)
+        let tries = stream::repeat(()).filter_map(async |()| match read().await {
+            Ok(value) if !holds(&value) && Instant::now() <= deadline => {
+                time::sleep(Duration::from_secs(1)).await;
+                None
+            }
+            answer => Some(answer),
+        });
+        core::pin::pin!(tries).select_next_some().await
     }
     fn gone<T>(call: Result<T, bollard::errors::Error>) -> Result<(), bollard::errors::Error> {
         match call {
@@ -59,14 +62,17 @@ async fn up_starts_each_part_an_exec_beside_it_reaches_and_its_end_removes_them(
         _ => Os::Linux,
     };
     let endpoint = endpoint(system, EngineHome::User(home.path()));
-    if let Some(parent) = endpoint.parent().filter(|_| endpoint.starts_with(&folder)) {
+    futures::future::OptionFuture::from(endpoint.parent().filter(|_| endpoint.starts_with(&folder)).map(async |parent| {
         fs_err::tokio::create_dir_all(parent).await?;
         fs_err::tokio::symlink(&socket, &endpoint).await?;
         fs_err::tokio::create_dir_all(kept(EngineHome::User(home.path()), Own::In(Subfolder::Bin))).await?;
         let (listing, limactl) = (format!(r#"{{"status":"Running","cpus":4,"memory":4294967296,"param":{{"release":"{RELEASE}"}}}}"#), kept(EngineHome::User(home.path()), Own::Limactl));
         fs_err::tokio::write(&limactl, format!("#!/bin/sh\nprintf '%s\\n' '{listing}'\n")).await?;
         fs_err::tokio::set_permissions(&limactl, std::fs::Permissions::from_mode(0o755)).await?;
-    }
+        io::Result::Ok(())
+    }))
+    .await
+    .transpose()?;
     let root = tempfile::Builder::new().prefix("up-").tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
     fs_err::tokio::write(root.path().join("backend.ts"), DEFINITION.replace("<version>", env!("CARGO_PKG_VERSION"))).await?;
     fs_err::tokio::create_dir_all(root.path().join("portfolio")).await?;
@@ -80,28 +86,38 @@ async fn up_starts_each_part_an_exec_beside_it_reaches_and_its_end_removes_them(
         Ok::<_, bollard::errors::Error>(listed.volumes.into_iter().flatten().map(|volume| volume.name).collect::<Vec<_>>())
     };
     let cleared = async || {
-        for name in containers().await?.into_keys() {
-            gone(docker.remove_container(&name, Some(RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() })).await)?;
-        }
+        stream::iter(containers().await?.into_keys())
+            .then(async |name| {
+                gone(docker.remove_container(&name, Some(RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() })).await)?;
+                Ok::<(), bollard::errors::Error>(())
+            })
+            .try_collect::<()>()
+            .await?;
         gone(docker.remove_network(&format!("zirbana.{BACKEND}.local")).await)?;
-        for name in volumes().await? {
-            gone(docker.remove_volume(&name, None::<RemoveVolumeOptions>).await)?;
-        }
+        stream::iter(volumes().await?).then(async |name| gone(docker.remove_volume(&name, None::<RemoveVolumeOptions>).await)).try_collect::<()>().await?;
         Ok::<_, bollard::errors::Error>(())
     };
     let run = |arguments: &[&str]| {
         let mut command = Command::new(engine.as_std_path());
-        command.args(arguments).current_dir(root.path()).env("HOME", home.path()).stdin(Stdio::null()).kill_on_drop(true);
+        command.args(arguments).current_dir(&root).env("HOME", home.path()).stdin(Stdio::null()).kill_on_drop(true);
         command
     };
     cleared().await?;
     let outcome = async {
         let mut up = run(&["up"]).stdout(Stdio::piped()).spawn()?;
         let mut lines = BufReader::new(up.stdout.take().ok_or_else(|| io::Error::other("up has no stdout"))?).lines();
-        let mut printed = Vec::new();
-        while !printed.last().is_some_and(|last: &String| last.starts_with("file ")) {
-            printed.push(time::timeout(Duration::from_mins(30), lines.next_line()).await??.ok_or_else(|| io::Error::other(format!("up ended after printing {printed:?}")))?);
-        }
+        let complete = |text: &String| text.starts_with("file ");
+        let output = stream::unfold(Some(&mut lines), async |state| {
+            let reader = state?;
+            let line = time::timeout(Duration::from_mins(30), reader.next_line()).await.map(Result::transpose).transpose()?;
+            let next = match &line {
+                Ok(Ok(text)) if !complete(text) => Some(reader),
+                _ => None,
+            };
+            Some((line, next))
+        });
+        let printed = output.try_collect::<Vec<_>>().await?.into_iter().collect::<io::Result<Vec<_>>>()?;
+        printed.last().is_some_and(complete).then_some(()).ok_or_else(|| io::Error::other(format!("up ended after printing {printed:?}")))?;
         let held = containers().await?;
         let labels = held.values().map(|summary| summary.labels.as_ref().and_then(|labels| labels.get("zirbana.session").cloned())).collect::<Vec<_>>();
         let exec = run(&["exec", "portfolio", "--", "env"]).output().await?;

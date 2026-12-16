@@ -5,10 +5,11 @@ use std::collections::BTreeMap;
 
 use bytesize::ByteSize;
 use itertools::Itertools as _;
+use nonempty_collections::NEVec;
 use serde::{Serialize, Serializer};
 use shlex::{QuoteError, Quoter};
 use zirbana_docker::{Guest, Steps};
-use zirbana_document::{Command, ProcessReference, Restart, Size, Target};
+use zirbana_document::{ProcessReference, Restart, Size, Target};
 use zirbana_image::Image;
 use zirbana_plan::{Hosting, Placed, Placement, Resources, Routed, Run};
 use zirbana_supervisor::Install;
@@ -138,7 +139,7 @@ enum Said<'plan> {
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 struct Copies<'plan> {
     on: BTreeMap<&'plan str, NonZero<usize>>,
-    entry: Option<&'plan Command>,
+    entry: Option<&'plan NEVec<String>>,
     runs: Runs,
     memory: Option<NonZero<u64>>,
     cpus: Option<NonZero<u16>>,
@@ -151,7 +152,7 @@ impl fmt::Display for Copies<'_> {
         write!(f, "on {}", on.iter().format_with(", ", |(machine, copies), line| line(&format_args!("{machine} ({copies})"))))?;
         match entry {
             Some(words) => {
-                #[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error_source, reason = "A quoter that allows NUL joins every word, so its one failure never reaches `fmt`"))]
+                #[cfg_attr(dylint_lib = "taraz", expect(discarded_error_source, reason = "A quoter that allows NUL joins every word, so its one failure never reaches `fmt`"))]
                 let line = Quoter::new().allow_nul(true).join(words.iter().map(String::as_str)).map_err(|_: QuoteError| fmt::Error)?;
                 write!(f, ", running `{line}` {runs}")?;
             }
@@ -178,9 +179,7 @@ impl fmt::Display for Rows<'_> {
         let line = |out: &mut fmt::Formatter<'_>, Row { kind, name, said }: &Row<'_>| writeln!(out, "{kind} {name}: {said}");
         match self {
             Self::Local { guest, restarted, engine, containers, daemons } => {
-                if let Some(change) = guest {
-                    writeln!(f, "guest: {change}")?;
-                }
+                guest.iter().try_for_each(|change| writeln!(f, "guest: {change}"))?;
                 iter::chain(restarted, engine).try_for_each(|row| line(f, row))?;
                 match containers {
                     Some(stepped) => stepped.iter().try_for_each(|row| line(f, row))?,
@@ -254,7 +253,7 @@ fn placed<'plan>(placement: &'plan Placement, images: &'plan [Image]) -> Rows<'p
             Restart::Never => Runs::Once,
             Restart::OnFailure | Restart::Always => Runs::Continuously,
         };
-        let on = on.iter().map(|(machine, copies)| (machine.name().as_ref(), *copies)).collect();
+        let on = on.iter().map(|(machine, &copies)| (machine.name().as_ref(), copies)).collect();
         let copies = Copies { on, entry: entry.as_ref(), runs, memory: memory.map(|Size(bytes)| bytes), cpus: *cpus, gpus: *gpus };
         (Kind::Process, Cow::Owned(dotted(process)), Said::Copies(copies))
     });

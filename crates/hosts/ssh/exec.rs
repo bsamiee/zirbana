@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use futures::channel::oneshot;
 use futures::future::{Either, select};
-use futures::stream;
+use futures::{StreamExt as _, TryStreamExt as _, stream};
 use russh::ChannelMsg;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::io::StreamReader;
@@ -70,31 +70,32 @@ where I: IntoIterator<Item: AsRef<OsStr>> {
     let writer = write.make_writer();
     let (sender, ended) = oneshot::channel();
     let guard = DropGuard::new(write, |write| {
-        #[cfg_attr(dylint_lib = "rasm_lints", expect(detached_task, reason = "A drop cannot wait, and the close it sends ends once the session takes it"))]
+        #[cfg_attr(dylint_lib = "taraz", expect(detached_task, reason = "A drop cannot wait, and the close it sends ends once the session takes it"))]
         tokio::spawn(async move { write.close().await.unwrap_or_else(|error| tracing::debug!(error = %Report::new(&error), "a channel of a streamed command closed in failure")) });
     });
-    let state = (reader, Vec::new(), Arc::clone(&connection.host), Arc::<str>::from(String::from_utf8_lossy(&line)), Some(sender), guard);
-    let output = stream::unfold(state, async |(mut read, mut err, host, text, ending, closing)| {
-        let failed = loop {
-            match read.wait().await? {
-                ChannelMsg::Data { data } => return Some((Ok(data), (read, err, host, text, ending, closing))),
-                ChannelMsg::ExtendedData { data, ext: 1 } => err.extend_from_slice(&data),
-                ChannelMsg::ExitStatus { exit_status: status @ 1.. } => {
-                    break SshError::Exited { host: host.to_string(), command: text.to_string(), status, said: String::from_utf8_lossy(&err).into_owned() };
-                }
-                ChannelMsg::ExitSignal { signal_name, core_dumped: _, error_message: _, lang_tag: _ } => {
-                    break SshError::Signalled { host: host.to_string(), command: text.to_string(), signal: signal_name };
-                }
-                ChannelMsg::Failure => break SshError::Unended { host: host.to_string(), command: text.to_string(), reason: Unended::Refused },
-                _ => {}
+    let state = (reader, Vec::<u8>::new(), connection.host.clone(), Arc::<str>::from(String::from_utf8_lossy(&line)), Some(sender), guard);
+    let output = stream::unfold(state, async |(mut read, mut err, host, text, mut ending, closing)| {
+        let output = match read.wait().await? {
+            ChannelMsg::Data { data } => Some(Ok(data)),
+            ChannelMsg::ExtendedData { data, ext: 1 } => {
+                err.extend_from_slice(&data);
+                None
             }
+            ChannelMsg::ExitStatus { exit_status: status @ 1.. } =>
+                Some(Err(SshError::Exited { host: host.to_string(), command: text.to_string(), status, said: String::from_utf8_lossy(&err).into_owned() })),
+            ChannelMsg::ExitSignal { signal_name, core_dumped: _, error_message: _, lang_tag: _ } =>
+                Some(Err(SshError::Signalled { host: host.to_string(), command: text.to_string(), signal: signal_name })),
+            ChannelMsg::Failure => Some(Err(SshError::Unended { host: host.to_string(), command: text.to_string(), reason: Unended::Refused })),
+            _ => None,
         };
-        let carried = match ending {
-            Some(waiting) => waiting.send(failed).map_or_else(io::Error::other, |()| io::Error::from(io::ErrorKind::ConnectionAborted)),
-            None => io::Error::other(failed),
-        };
-        Some((Err(carried), (read, err, host, text, None, closing)))
-    });
+        let carried = output.transpose().map_err(|failed| match ending.take() {
+            Some(waiting) => waiting.send(failed),
+            None => Err(failed),
+        });
+        Some((carried.transpose(), (read, err, host, text, ending, closing)))
+    })
+    .filter_map(core::future::ready)
+    .map_err(|delivery| delivery.map_or_else(io::Error::other, |()| io::ErrorKind::ConnectionAborted.into()));
     Ok((tokio::io::join(StreamReader::new(Box::pin(output)), writer), ended))
 }
 
@@ -108,24 +109,29 @@ where I: IntoIterator<Item: AsRef<OsStr>> {
 async fn exchange(connection: &Connection, line: &[u8], input: &[u8]) -> Result<CommandOutput, SshError> {
     let channel = connection.handle.channel_open_session().await?;
     channel.exec(true, line).await?;
-    let (mut read, write) = channel.split();
+    let (read, write) = channel.split();
     let (host, command) = (|| connection.host().to_owned(), || String::from_utf8_lossy(line).into_owned());
     let sending = async {
         write.data(input).await?;
         write.eof().await
     };
     let receiving = async {
-        let (mut stdout, mut stderr, mut status, mut signal) = (Vec::new(), Vec::new(), None, None);
-        while let Some(message) = read.wait().await {
-            match message {
-                ChannelMsg::Data { data } => stdout.extend_from_slice(&data),
-                ChannelMsg::ExtendedData { data, ext: 1 } => stderr.extend_from_slice(&data),
-                ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
-                ChannelMsg::ExitSignal { signal_name, core_dumped: _, error_message: _, lang_tag: _ } => signal = Some(signal_name),
-                ChannelMsg::Failure => return Err(SshError::Unended { host: host(), command: command(), reason: Unended::Refused }),
-                _ => {}
-            }
-        }
+        let (stdout, stderr, status, signal) = stream::unfold(read, async |mut reader| Some((Ok(reader.wait().await?), reader)))
+            .try_fold((Vec::new(), Vec::new(), None, None), async |(mut stdout, mut stderr, status, signal), message| match message {
+                ChannelMsg::Data { data } => {
+                    stdout.extend_from_slice(&data);
+                    Ok((stdout, stderr, status, signal))
+                }
+                ChannelMsg::ExtendedData { data, ext: 1 } => {
+                    stderr.extend_from_slice(&data);
+                    Ok((stdout, stderr, status, signal))
+                }
+                ChannelMsg::ExitStatus { exit_status } => Ok((stdout, stderr, Some(exit_status), signal)),
+                ChannelMsg::ExitSignal { signal_name, core_dumped: _, error_message: _, lang_tag: _ } => Ok((stdout, stderr, status, Some(signal_name))),
+                ChannelMsg::Failure => Err(SshError::Unended { host: host(), command: command(), reason: Unended::Refused }),
+                _ => Ok((stdout, stderr, status, signal)),
+            })
+            .await?;
         match (status, signal) {
             (Some(status), _) => Ok(CommandOutput { stdout, stderr, status }),
             (None, Some(signal)) => Err(SshError::Signalled { host: host(), command: command(), signal }),

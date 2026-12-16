@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, PathBuf};
 
 use heck::AsShoutySnakeCase;
-use nonempty_collections::{NEBTreeSet, NonEmptyIterator as _, nebts};
+use nonempty_collections::{NEBTreeSet, NEVec, NonEmptyIterator as _, nebts};
 use oci_spec::OciSpecError;
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Digest, DigestAlgorithm};
@@ -19,8 +19,8 @@ use crate::local::referenced;
 use crate::postgres::{Postgres, Structure};
 use crate::tagged::ExternallyTagged;
 use crate::{
-    Base, By, Category, ClientType, Command, Crate, Dotnet, Field, Files, Folder, Id, Identity, Key, Kind, Member, Name, Named, Objects, Owner, Package, ProcessReference, Property, Queue, Ready,
-    Receive, Refusal, Request, Role, Rule, SOURCE, SOURCE_DATE_EPOCH, Size, Stop, Subject, Tagged, Text, VariableName, grouped, interface, literal, repeated,
+    Base, By, Category, ClientType, Crate, Dotnet, Field, Files, Folder, Id, Identity, Key, Kind, Member, Name, Named, Objects, Owner, Package, ProcessReference, Property, Queue, Ready, Receive,
+    Refusal, Request, Role, Rule, SOURCE, SOURCE_DATE_EPOCH, Size, Stop, Subject, Tagged, Text, VariableName, grouped, interface, literal, repeated,
 };
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -154,7 +154,7 @@ pub struct Process {
     #[schemars(description = "Arguments it runs, the first a program or a file of app code inside the built app: its base's entry unless stated.")]
     #[schemars(with = "Option<Vec<String>>", length(min = 1))]
     #[serde_as(deserialize_as = "Option<Text>")]
-    pub entry: Option<Command> = None,
+    pub entry: Option<NEVec<String>> = None,
     #[schemars(description = "Port it listens on, which a route reaches: none unless stated, so no route reaches it.")]
     pub port: Option<NonZero<u16>> = None,
     #[schemars(description = "Memory one copy needs, and may hold: no limit unless stated.")]
@@ -266,7 +266,7 @@ pub fn given(app: &App) -> impl Iterator<Item = (&Key, Need<'_>)> {
 
 pub(crate) fn broken(apps: &[App]) -> impl Iterator<Item = Refusal> {
     let written = apps.iter().filter_map(|app| match &app.source {
-        Source::Base(base) => Some((base.folder().components().filter(|part| *part != Component::CurDir).collect::<PathBuf>(), Subject::from(&app.id))),
+        Source::Base(base) => Some((base.folder().components().filter(|&part| part != Component::CurDir).collect::<PathBuf>(), Subject::from(&app.id))),
         Source::Files(_) | Source::Image(_) => None,
     });
     let folders = repeated(written).into_iter().map(|(place, by)| Refusal::Duplicate { subject: Subject::Folder(place), by });
@@ -274,7 +274,7 @@ pub(crate) fn broken(apps: &[App]) -> impl Iterator<Item = Refusal> {
         let yielded = given(app).flat_map(|(key, need)| need.variables.into_iter().map(move |(_, name)| (name, owner(app, key))));
         let yielded = yielded.chain(app.settings.keys().map(|key| (VariableName::from(key), owner(app, key))));
         let variables = repeated(yielded).into_iter().map(move |(name, by)| Refusal::Duplicate { subject: Subject::Variable { app: app.id.clone(), name: name.to_string() }, by });
-        let both = app.needs.keys().filter(move |key| app.settings.contains_key(*key));
+        let both = app.needs.keys().filter(move |&key| app.settings.contains_key(key));
         let both = both.map(move |key| Refusal::Duplicate { subject: owner(app, key), by: NEBTreeSet::new(Subject::from(&app.id)) });
         let cased = repeated(app.needs.keys().chain(app.settings.keys()).map(|key| (key.as_ref().to_ascii_lowercase(), owner(app, key))));
         let keys = both.chain(cased.into_values().map(|by| Refusal::Duplicate { subject: by.nonempty_iter().min().clone(), by }));

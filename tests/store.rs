@@ -16,10 +16,6 @@ use secrecy::{ExposeSecret as _, SecretString};
 use zirbana_document::{Generated, Name, Refusal, read};
 use zirbana_state::{CredentialKind, CredentialRequest, Instance, Lost, Record, Replaced, ShareCredentials, assign_ports, draw_credentials, draw_secrets};
 
-// --- [TYPES] ---------------------------------------------------------------------------
-
-type Plain = (BTreeMap<Generated, String>, BTreeMap<NonZero<u16>, NonZero<u16>>, BTreeMap<String, (CredentialKind, Vec<String>)>);
-
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
 const ONE: &str = "q8Lr2VxT0bNw5KcZ7mYa3HdJ9sFe1GuP";
@@ -77,12 +73,14 @@ fn exposed(share: &ShareCredentials) -> (CredentialKind, Vec<String>) {
     (holds, texts.into_iter().map(|text| text.expose_secret().to_owned()).collect())
 }
 
-fn plain(instance: &Instance) -> Plain {
-    let texts = instance.secrets.iter().map(|(secret, text)| (*secret, text.expose_secret().to_owned())).collect();
+fn plain(instance: &Instance) -> (BTreeMap<Generated, String>, BTreeMap<NonZero<u16>, NonZero<u16>>, BTreeMap<String, (CredentialKind, Vec<String>)>) {
+    let texts = instance.secrets.iter().map(|(&secret, text)| (secret, text.expose_secret().to_owned())).collect();
     (texts, instance.ports.clone(), instance.shares.iter().map(|(spelling, share)| (spelling.clone(), exposed(share))).collect())
 }
 
-fn plains(record: &Record) -> BTreeMap<String, Plain> { record.instances.iter().map(|(name, instance)| (name.to_string(), plain(instance))).collect() }
+fn plains(record: &Record) -> BTreeMap<String, (BTreeMap<Generated, String>, BTreeMap<NonZero<u16>, NonZero<u16>>, BTreeMap<String, (CredentialKind, Vec<String>)>)> {
+    record.instances.iter().map(|(name, instance)| (name.to_string(), plain(instance))).collect()
+}
 
 // --- [FORMS]
 
@@ -166,10 +164,9 @@ fn each_drawn_secret_takes_its_word_s_length_and_whole_alphabet_and_no_other_cha
 
 #[test]
 fn drawn_reads_nothing_from_its_random_source_where_it_draws_nothing() -> Result<(), Failure> {
-    type Case<'case> = (&'case str, &'case [(&'case str, &'case [Generated])], &'case [&'case str], Result<(), &'case [&'case str]>);
     let held =
         record([("postgres", instance(&[(Generated::Password, ONE)], &[], vec![])?), ("seaweedfs", instance(&[(Generated::AccessKeyId, TWO), (Generated::SecretAccessKey, THREE)], &[], vec![])?)])?;
-    let cases: [Case<'_>; 2] = [
+    let cases: [(&str, &[(&str, &[Generated])], &[&str], Result<(), &[&str]>); _] = [
         ("every secret held", &[("postgres", &[Generated::Password]), ("seaweedfs", &[Generated::AccessKeyId, Generated::SecretAccessKey])], &["postgres", "seaweedfs"], Ok(())),
         (
             "a secret lost beside one lacked",
@@ -178,7 +175,7 @@ fn drawn_reads_nothing_from_its_random_source_where_it_draws_nothing() -> Result
             Err(&["seaweedfs"]),
         ),
     ];
-    for (case, wanted, observed, want) in cases {
+    cases.into_iter().try_for_each(|(case, wanted, observed, want)| {
         let volumes = wanted.iter().map(|(name, _)| volume(name)).collect::<Vec<_>>();
         let parts = iter::zip(wanted, &volumes)
             .map(|(&(name, secrets), kept)| Ok(CredentialRequest { instance: Name::try_new(name)?, volume: Some(kept.as_str()), secrets }))
@@ -188,11 +185,11 @@ fn drawn_reads_nothing_from_its_random_source_where_it_draws_nothing() -> Result
         let got = draw_secrets(&held, &parts, &observed, &mut random)
             .map(|after| plains(&after))
             .map_err(|refused| refused.into_iter().map(|Lost { instance, volume: observed_volume }| (instance.to_string(), observed_volume)).collect::<Vec<_>>());
-        let want = want.map(|()| plains(&held)).map_err(|lost| lost.iter().map(|name| ((*name).to_owned(), volume(name))).collect::<Vec<_>>());
+        let want = want.map(|()| plains(&held)).map_err(|lost| lost.iter().map(|&name| (name.to_owned(), volume(name))).collect::<Vec<_>>());
         assert_eq!(got, want, "{case}: the record as it was, or each instance lost with its volume");
         assert_eq!(random.random::<u64>(), control.random::<u64>(), "{case}: nothing drawn from the random source");
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 // --- [SHARED]
@@ -233,14 +230,9 @@ fn a_share_keeps_each_secret_it_holds_and_draws_each_secret_its_ask_lacks() -> R
 
 fn unheld() -> io::Result<NonZero<u16>> {
     let free = |port: NonZero<u16>| [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)].into_iter().all(|address| TcpListener::bind((address, port.get())).is_ok());
-    loop {
-        let bound = NonZero::new(TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?.port());
-        if let Some(port) = bound
-            && free(port)
-        {
-            return Ok(port);
-        }
-    }
+    iter::repeat_with(|| TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr())
+        .find_map(|address| address.map(|bound| NonZero::new(bound.port()).filter(|&port| free(port))).transpose())
+        .ok_or(io::ErrorKind::AddrNotAvailable)?
 }
 
 #[test]
@@ -252,7 +244,7 @@ fn every_wanted_port_takes_one_loopback_port_of_its_own() -> Result<(), Failure>
     let containers = (1..=10_u16).filter_map(NonZero::new).collect::<Vec<_>>();
     let wanted = names.iter().flat_map(|name| containers.iter().map(move |&port| (name, port))).collect::<Vec<_>>();
     let (after, replaced) = assign_ports(&held, iter::chain(&wanted, &wanted).copied(), &BTreeSet::new(), &BTreeSet::new())?;
-    let ports = after.instances.iter().flat_map(|(name, kept)| kept.ports.iter().map(move |(port, loopback)| ((name.clone(), *port), *loopback))).collect::<BTreeMap<_, _>>();
+    let ports = after.instances.iter().flat_map(|(name, kept)| kept.ports.iter().map(move |(&port, &loopback)| ((name.clone(), port), loopback))).collect::<BTreeMap<_, _>>();
     let loopbacks = ports.values().collect::<BTreeSet<_>>();
     assert_eq!((ports.len(), loopbacks.len(), replaced.len()), (400, 400, 0), "40 instances of 10 ports, each named twice: a port apart for each, none replaced");
     assert_eq!(ports.get(&(first, container)), Some(&was), "the kept port {was}, free, stays");
@@ -326,29 +318,32 @@ proptest! {
         let parts = parts.collect::<Result<Vec<_>, Refusal>>()?;
         let volumes = observed.iter().map(|name| volume(name)).collect::<BTreeSet<_>>();
         let lacked = |name: &String, slots: &[Generated]| slots.iter().copied().filter(|secret| held.get(name).is_none_or(|kept| !kept.secrets.contains_key(secret))).collect::<BTreeSet<_>>();
-        let lost = wanted.iter().filter(|(name, slots)| !lacked(name, slots).is_empty() && observed.contains(*name)).map(|(name, _)| name.as_str()).collect::<BTreeSet<_>>();
+        let lost = wanted.iter().filter(|&(name, slots)| !lacked(name, slots).is_empty() && observed.contains(name)).map(|(name, _)| name.as_str()).collect::<BTreeSet<_>>();
         match draw_secrets(&record, &parts, &volumes, StdRng::seed_from_u64(seed)) {
             Err(refused) => {
                 prop_assert_eq!(refused.iter().map(|refusal| refusal.instance.as_ref()).collect::<BTreeSet<&str>>(), lost.clone(), "each lost instance, once");
                 prop_assert_eq!(refused.len().get(), lost.len(), "no instance named twice");
-                for refusal in &refused {
+                refused.iter().try_for_each(|refusal| -> Result<(), proptest::test_runner::TestCaseError> {
                     prop_assert_eq!(&refusal.volume, &volume(refusal.instance.as_ref()), "each with its own volume");
-                }
+Ok(())
+                })?;
             }
             Ok(after) => {
                 prop_assert!(lost.is_empty(), "lost {:?}", lost);
-                for (name, kept) in held.iter().filter(|(name, _)| !wanted.contains_key(*name)) {
-                    prop_assert_eq!(after.instances.get(&Name::try_new(name.as_str())?).map(plain), Some(plain(kept)), "unwanted `{}` unchanged", name);
-                }
-                for (name, slots) in &wanted {
+                held.iter().filter(|&(name, _)| !wanted.contains_key(name)).try_for_each(|(name, kept)| -> Result<(), proptest::test_runner::TestCaseError> {
+                    prop_assert_eq!(after.instances.get(&Name::try_new(name)?).map(plain), Some(plain(kept)), "unwanted `{}` unchanged", name);
+Ok(())
+                })?;
+                wanted.iter().try_for_each(|(name, slots)| -> Result<(), proptest::test_runner::TestCaseError> {
                     let before = held.get(name).map_or_default(plain);
-                    let made = after.instances.get(&Name::try_new(name.as_str())?).map_or_default(plain);
+                    let made = after.instances.get(&Name::try_new(name)?).map_or_default(plain);
                     let ((secrets, ports, shares), (held_secrets, held_ports, held_shares)) = (made, before);
                     let (kept, added) = secrets.into_iter().partition::<BTreeMap<_, _>, _>(|(secret, _)| held_secrets.contains_key(secret));
                     prop_assert_eq!(added.keys().copied().collect::<BTreeSet<_>>(), lacked(name, slots), "`{}` draws each secret it lacked alone", name);
-                    prop_assert!(added.iter().all(|(secret, text)| formed(*secret, text)), "`{}` draws each in its form: {:?}", name, added);
+                    prop_assert!(added.iter().all(|(&secret, text)| formed(secret, text)), "`{}` draws each in its form: {:?}", name, added);
                     prop_assert_eq!((kept, ports, shares), (held_secrets, held_ports, held_shares), "`{}` keeps each secret it held, its ports, and its shares", name);
-                }
+Ok(())
+                })?;
                 let names = held.keys().chain(wanted.keys()).map(String::as_str).collect::<BTreeSet<_>>();
                 prop_assert_eq!(after.instances.keys().map(AsRef::<str>::as_ref).collect::<BTreeSet<&str>>(), names, "held and wanted, no other");
             }

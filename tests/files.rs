@@ -42,13 +42,13 @@ enum Failure {
 fn a_record_is_written_whole_by_rename_at_mode_0600_under_folders_made_and_read_by_the_next_command() -> Result<(), Failure> {
     let listed = |folder: &Path| -> io::Result<BTreeSet<PathBuf>> { fs_err::read_dir(folder)?.map(|entry| Ok(entry?.path())).collect() };
     let (runtime, home, backend) = (Builder::new_current_thread().build()?, tempfile::tempdir()?, Name::try_new("tools")?);
-    let (folder, next, want) = (home.path().join("ann/.zirbana"), read::<Record>(FULL.as_bytes())?, serde_path_to_error::deserialize::<_, Value>(&mut serde_json::Deserializer::from_str(FULL))?);
+    let (folder, next, want) = (home.path().join("ann/.zirbana"), read::<Record>(FULL.as_bytes())?, read::<Value>(FULL.as_bytes())?);
     let store = folder.join("store");
     let (record, lock) = (store.join("tools.json"), store.join("tools.lock"));
     let (missing, ()) = runtime.block_on(update(&store, &backend, |held| Ok((held.clone(), ()))))?;
     let before = fs_err::metadata(&record)?;
     let (returned, ()) = runtime.block_on(update(&store, &backend, move |_| Ok((next, ()))))?;
-    let (after, disk) = (fs_err::metadata(&record)?, serde_path_to_error::deserialize::<_, Value>(&mut serde_json::Deserializer::from_slice(&fs_err::read(&record)?))?);
+    let (after, disk) = (fs_err::metadata(&record)?, read::<Value>(&fs_err::read(&record)?)?);
     let (again, ()) = runtime.block_on(update(&store, &backend, |held| Ok((held.clone(), ()))))?;
     assert!(missing.instances.is_empty(), "a backend with no record yet reads the empty record, under `ann/.zirbana/store` made: {missing:?}");
     assert_eq!([serde_json::to_value(&returned)?, disk, serde_json::to_value(&again)?], [want.clone(), want.clone(), want], "the record returned, on the disk, then read by the next command");
@@ -103,10 +103,11 @@ fn lost_secrets_are_refused_naming_each_instance_and_its_volume_on_a_line_of_its
 fn a_second_command_waits_on_the_lock_and_reads_what_the_first_wrote() -> Result<(), Failure> {
     const HELD: Duration = Duration::from_millis(500);
     let (runtime, folder, backend) = (Builder::new_current_thread().build()?, tempfile::tempdir()?, Name::try_new("tools")?);
-    let (next, want, second) = (read::<Record>(FULL.as_bytes())?, serde_path_to_error::deserialize::<_, Value>(&mut serde_json::Deserializer::from_str(FULL))?, Arc::new(OnceLock::new()));
-    let (place, name, handed) = (folder.path().to_owned(), backend.clone(), Arc::clone(&second));
+    let (next, want, second) = (read::<Record>(FULL.as_bytes())?, read::<Value>(FULL.as_bytes())?, Arc::new(OnceLock::new()));
+    let (place, name, handed) = (folder.path().to_owned(), backend.clone(), second.clone());
     runtime.block_on(update(folder.path(), &backend, move |_| {
-        handed.get_or_init(|| Handle::current().spawn(async move { update(&place, &name, |held| Ok((held.clone(), ()))).await }));
+        let read_held = |held: &Record| Ok((held.clone(), ()));
+        handed.get_or_init(|| Handle::current().spawn(async move { update(&place, &name, read_held).await }));
         thread::sleep(HELD);
         Ok((next, ()))
     }))?;

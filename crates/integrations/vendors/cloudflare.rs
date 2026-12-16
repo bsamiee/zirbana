@@ -44,14 +44,13 @@ pub async fn verify_token(token: &SecretString) -> Result<Token, VendorsError> {
         let request = client.get(format!("{API}{path}")).bearer_auth(token.expose_secret());
         let call = Call::Cloudflare { path };
         let (status, body) = exchange(&call, request).await?;
-        let refused = |reasons: Vec<String>| VendorsError::Answered { call: call.clone(), status, body: reasons.join("; ") };
-        let answered = match (status, read::<Answer<T>>(&body)) {
-            (StatusCode::OK, Ok(Answer { result: Some(result), errors: _ })) => Ok(result),
-            (_, Ok(Answer { result: _, errors })) => Err(refused(errors.into_iter().map(|problem| problem.message).collect())),
-            (StatusCode::OK, Err(source)) => return Err(VendorsError::Undecoded { call, source }),
-            (_, Err(serde_path_to_error::Error { .. })) => Err(refused(vec![String::from_utf8_lossy(&body).into_owned()])),
-        };
-        Ok((status, answered))
+        let refused = |message| VendorsError::Answered { call: call.clone(), status, body: message };
+        match (status, read::<Answer<T>>(&body)) {
+            (StatusCode::OK, Ok(Answer { result: Some(result), errors: _ })) => Ok((status, Ok(result))),
+            (_, Ok(Answer { result: _, errors })) => Ok((status, Err(refused(errors.into_iter().map(|problem| problem.message).collect::<Vec<_>>().join("; "))))),
+            (StatusCode::OK, Err(source)) => Err(VendorsError::Undecoded { call, source }),
+            (_, Err(serde_path_to_error::Error { .. })) => Ok((status, Err(refused(String::from_utf8_lossy(&body).into_owned())))),
+        }
     }
     let client = client()?;
     let (_, accounts) = called::<Vec<Identified>>(&client, token, "/accounts".to_owned()).await?;

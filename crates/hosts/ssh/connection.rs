@@ -1,5 +1,5 @@
 use core::net::SocketAddr;
-use core::{fmt, future};
+use core::{fmt, future, iter};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::error::Report;
@@ -70,26 +70,26 @@ impl client::Handler for Handler {
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> impl Future<Output = Result<(), SshError>> + Send {
-        let Some(local) = self.forwards.lock().get(&connected_port).copied() else { return future::ready(Ok(())) };
-        while let Some(joined) = self.relays.try_join_next() {
-            if let Err(failed) = joined
-                && failed.is_panic()
-            {
-                panic::resume_unwind(failed.into_panic());
-            }
-        }
-        self.relays.spawn(async move {
-            let relayed = match TcpStream::connect(local).await {
-                Ok(mut stream) => {
-                    reply.accept().await;
-                    tokio::io::copy_bidirectional(&mut channel.into_stream(), &mut stream).await.map(drop)
-                }
-                Err(refused) => {
-                    reply.reject(ChannelOpenFailure::ConnectFailed).await;
-                    Err(refused)
-                }
+        let local = self.forwards.lock().get(&connected_port).copied();
+        local.map(|local| (local, channel, reply)).into_iter().for_each(|(local, channel, reply)| {
+            let panicked = iter::from_fn(|| self.relays.try_join_next()).filter_map(Result::err).find(tokio::task::JoinError::is_panic);
+            let relay = async move {
+                let relayed = match TcpStream::connect(local).await {
+                    Ok(mut stream) => {
+                        reply.accept().await;
+                        tokio::io::copy_bidirectional(&mut channel.into_stream(), &mut stream).await.map(drop)
+                    }
+                    Err(refused) => {
+                        reply.reject(ChannelOpenFailure::ConnectFailed).await;
+                        Err(refused)
+                    }
+                };
+                relayed.unwrap_or_else(|error| tracing::warn!(%local, error = %Report::new(&error), "a forwarded connection ended in failure"));
             };
-            relayed.unwrap_or_else(|error| tracing::warn!(%local, error = %Report::new(&error), "a forwarded connection ended in failure"));
+            match panicked {
+                Some(failed) => panic::resume_unwind(failed.into_panic()),
+                None => self.relays.spawn(relay),
+            };
         });
         future::ready(Ok(()))
     }
@@ -99,15 +99,13 @@ impl client::Handler for Handler {
 
 pub async fn connected(ssh: &Ssh, key: Arc<PrivateKey>, host_key: PublicKey) -> Result<Connection, SshError> { connecting(ssh.host.as_ref().into(), ssh.user.as_ref().into(), key, host_key).await }
 
-pub async fn again(connection: &Connection) -> Result<Connection, SshError> {
-    connecting(Arc::clone(&connection.host), Arc::clone(&connection.user), Arc::clone(&connection.key), connection.kept.clone()).await
-}
+pub async fn again(connection: &Connection) -> Result<Connection, SshError> { connecting(connection.host.clone(), connection.user.clone(), connection.key.clone(), connection.kept.clone()).await }
 
 async fn connecting(host: Arc<str>, user: Arc<str>, key: Arc<PrivateKey>, kept: PublicKey) -> Result<Connection, SshError> {
     let preferred = Preferred { key: Cow::Owned(vec![kept.algorithm()]), ..Preferred::default() };
     let config = client::Config { preferred, ..client::Config::default() };
     let forwards = Arc::<Mutex<BTreeMap<u32, SocketAddr>>>::default();
-    let remote = Handler { host: Arc::clone(&host), kept: kept.clone(), forwards: Arc::clone(&forwards), relays: JoinSet::new() };
+    let remote = Handler { host: host.clone(), kept: kept.clone(), forwards: forwards.clone(), relays: JoinSet::new() };
     let opened = async {
         let stream = TcpStream::connect((&*host, 22)).await?;
         stream.set_nodelay(true)?;
@@ -116,7 +114,7 @@ async fn connecting(host: Arc<str>, user: Arc<str>, key: Arc<PrivateKey>, kept: 
     };
     let stream = opened.await.map_err(|source| SshError::Unreached { host: host.to_string(), source })?;
     let mut handle = client::connect_stream(Arc::new(config), stream, remote).await?;
-    match handle.authenticate_publickey(&*user, PrivateKeyWithHashAlg::new(Arc::clone(&key), None)).await? {
+    match handle.authenticate_publickey(&*user, PrivateKeyWithHashAlg::new(key.clone(), None)).await? {
         AuthResult::Success => Ok(Connection { host, user, key, kept, handle: Arc::new(handle), forwards }),
         AuthResult::Failure { remaining_methods: _, partial_success: _ } => Err(SshError::Login { host: host.to_string(), user: user.to_string() }),
     }

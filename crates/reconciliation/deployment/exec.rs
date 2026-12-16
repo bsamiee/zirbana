@@ -1,4 +1,5 @@
 use core::iter;
+use core::pin::pin;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::error::Report;
@@ -8,6 +9,7 @@ use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::os::unix::process::ExitStatusExt as _;
 use std::process::{self, Stdio};
 
+use futures::{StreamExt as _, stream};
 use itertools::{Either, Itertools as _};
 use nonempty_collections::NEVec;
 use rustix::buffer::spare_capacity;
@@ -35,11 +37,10 @@ use crate::{DeploymentError, Operation};
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn exec(run: &mut Run, document: &Document, app: &Name, command: &[OsString], host: &Host) -> Result<process::ExitCode, DeploymentError> {
-    async fn relayed<W>(from: &Receiver, mut to: W, exited: &CancellationToken) -> Result<io::Result<()>, DeploymentError>
+    async fn relayed<W>(from: &Receiver, to: W, exited: &CancellationToken) -> Result<io::Result<()>, DeploymentError>
     where W: AsyncWrite + Unpin {
-        let mut buffer = Vec::with_capacity(rustix::param::page_size());
-        let mut written: io::Result<()> = Ok(());
-        loop {
+        let initial = (Vec::with_capacity(rustix::param::page_size()), to, Ok(()));
+        let chunks = stream::try_unfold(initial, async |(mut buffer, mut destination, written)| {
             let (ended, read) = tokio::select! {
                 biased;
                 () = exited.cancelled() => {
@@ -53,27 +54,27 @@ pub async fn exec(run: &mut Run, document: &Document, app: &Name, command: &[OsS
                 readiness = from.readable() => (false, readiness.and_then(|()| from.try_read_buf(&mut buffer))),
             };
             let last = match read {
-                Ok(count) => count == 0 || (ended && cfg!(not(target_os = "linux")) && count < buffer.capacity()),
-                Err(error) if error.kind() == ErrorKind::WouldBlock => ended,
-                Err(error) if Errno::from_io_error(&error) == Some(Errno::IO) => true,
-                Err(source) => return Err(DeploymentError::Io { operation: Operation::Output, source }),
-            };
-            written = match written {
+                Ok(count) => Ok(count == 0 || (ended && cfg!(not(target_os = "linux")) && count < buffer.capacity())),
+                Err(error) if error.kind() == ErrorKind::WouldBlock => Ok(ended),
+                Err(error) if Errno::from_io_error(&error) == Some(Errno::IO) => Ok(true),
+                Err(source) => Err(DeploymentError::Io { operation: Operation::Output, source }),
+            }?;
+            let written = match written {
                 Ok(()) if !buffer.is_empty() =>
                     try {
-                        to.write_all(&buffer).await?;
-                        to.flush().await?
+                        destination.write_all(&buffer).await?;
+                        destination.flush().await?
                     },
                 held => held,
             };
             buffer.clear();
-            if last {
-                break Ok(unread(written));
-            }
-        }
+            let (done, pending) = if last { (Some(unread(written)), Ok(())) } else { (None, written) };
+            Ok::<_, DeploymentError>(Some((done, (buffer, destination, pending))))
+        });
+        pin!(chunks.filter_map(async |read| read.transpose()).fuse()).select_next_some().await
     }
     let failed = |operation: Operation| move |source| DeploymentError::Io { operation, source };
-    let [program, arguments @ ..] = command else { return Err(failed(Operation::Run)(ErrorKind::InvalidInput.into())) };
+    let (program, arguments) = command.split_first().ok_or_else(|| failed(Operation::Run)(ErrorKind::InvalidInput.into()))?;
     let ended = {
         let (found, names) = (document.apps.iter().find(|held| held.id.name() == app), document.apps.iter().map(|held| held.id.name().clone()));
         let app = found.ok_or_else(|| DeploymentError::Stranger { app: app.clone(), held: NEVec::try_from_vec(names.collect()) })?;
@@ -106,18 +107,22 @@ pub async fn exec(run: &mut Run, document: &Document, app: &Name, command: &[OsS
             .bounded(async || {
                 if parts.is_empty() {
                     tended(&host.home, bound).await;
-                    return Ok(None);
+                    Ok(None)
+                } else {
+                    started(document, host, &containers, &parts, bound).await.map(Some)
                 }
-                started(document, host, &containers, &parts, bound).await.map(Some)
             })
             .await?;
         let serving = holding.iter().flat_map(|held| &held.record.instances).map(|(instance, kept)| {
-            let credentials = kept.shares.iter().map(|(spelling, share)| {
-                let credential = match share {
-                    ShareCredentials::Login { password } | ShareCredentials::Migrated { password, migrator: _ } => Credential::Password(password),
-                    ShareCredentials::Key { id, secret } => Credential::Key { id, secret },
-                };
-                (spelling.as_str(), credential)
+            let credentials = kept.shares.iter().map(|(spelling, share)| (spelling.as_str(), share));
+            let credentials = credentials.map(|(spelling, share)| {
+                (
+                    spelling,
+                    match share {
+                        ShareCredentials::Login { password } | ShareCredentials::Migrated { password, migrator: _ } => Credential::Password(password),
+                        ShareCredentials::Key { id, secret } => Credential::Key { id, secret },
+                    },
+                )
             });
             (instance.clone(), Serving { ports: &kept.ports, credentials: credentials.collect() })
         });
@@ -149,15 +154,20 @@ pub async fn exec(run: &mut Run, document: &Document, app: &Name, command: &[OsS
         let exited = CancellationToken::new();
         let waited = async {
             let _exited = exited.drop_guard_ref();
-            loop {
-                let forwarded = tokio::select! {
-                    status = child.wait() => break status.map_err(failed(Operation::Run)),
-                    Some(()) = interrupted.recv() => passed(Signal::INT),
-                    Some(()) = terminated.recv() => passed(Signal::TERM),
-                    Some(()) = resized.recv() => sized(stdout.as_fd(), out.as_fd()).and_then(|()| sized(stderr.as_fd(), err.as_fd())).map_err(io::Error::from).map_err(failed(Operation::Terminal)),
+            let signals = (&mut child, &mut interrupted, &mut terminated, &mut resized);
+            let events = stream::unfold(signals, async |(running, sigint, sigterm, sigwinch)| {
+                let status = tokio::select! {
+                    status = running.wait() => Some(status.map_err(failed(Operation::Run))),
+                    Some(()) = sigint.recv() => { passed(Signal::INT).unwrap_or_else(reported); None },
+                    Some(()) = sigterm.recv() => { passed(Signal::TERM).unwrap_or_else(reported); None },
+                    Some(()) = sigwinch.recv() => {
+                        sized(stdout.as_fd(), out.as_fd()).and_then(|()| sized(stderr.as_fd(), err.as_fd())).map_err(io::Error::from).map_err(failed(Operation::Terminal)).unwrap_or_else(reported);
+                        None
+                    },
                 };
-                forwarded.unwrap_or_else(reported);
-            }
+                Some((status, (running, sigint, sigterm, sigwinch)))
+            });
+            pin!(events.filter_map(async |status| status).fuse()).select_next_some().await
         };
         let (out_relayed, err_relayed, waited) = tokio::join!(relayed(&out, tokio::io::stdout(), &exited), relayed(&err, tokio::io::stderr(), &exited), waited);
         let (out_written, err_written, ended) = (out_relayed?, err_relayed?, waited?);

@@ -1,3 +1,4 @@
+use core::iter;
 use core::net::{Ipv4Addr, Ipv6Addr, SocketAddrV6};
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
@@ -111,14 +112,14 @@ where R: CryptoRng {
 pub fn draw_secrets<R>(record: &Record, wanted: &[CredentialRequest<'_>], volumes: &BTreeSet<String>, mut random: R) -> Result<Record, NEVec<Lost>>
 where R: CryptoRng {
     let lacks = |part: &&CredentialRequest<'_>| part.secrets.iter().any(|secret| record.instances.get(&part.instance).is_none_or(|held| !held.secrets.contains_key(secret)));
-    let lost = wanted.iter().filter(lacks).filter_map(|part| part.volume.filter(|volume| volumes.contains(*volume)).map(|volume| Lost { instance: part.instance.clone(), volume: volume.to_owned() }));
+    let lost = wanted.iter().filter(lacks).filter_map(|part| part.volume.filter(|&volume| volumes.contains(volume)).map(|volume| Lost { instance: part.instance.clone(), volume: volume.to_owned() }));
     NEVec::try_from_vec(lost.collect()).map_or(Ok(()), Err)?;
-    let instances = wanted.iter().fold(record.instances.clone(), |mut instances, part| {
+    let mut instances = record.instances.clone();
+    wanted.iter().for_each(|part| {
         let held = &mut instances.entry(part.instance.clone()).or_default().secrets;
-        for &secret in part.secrets {
+        part.secrets.iter().for_each(|&secret| {
             held.entry(secret).or_insert_with(|| draw(secret, &mut random));
-        }
-        instances
+        });
     });
     Ok(Record { instances })
 }
@@ -153,30 +154,35 @@ pub fn assign_ports<'wanted>(
 ) -> io::Result<(Record, BTreeSet<Replaced>)> {
     let kept = &record.instances.values().flat_map(|instance| instance.ports.values().copied()).collect::<BTreeSet<_>>() | refused;
     let six = |port: NonZero<u16>| -> rustix::io::Result<Option<OwnedFd>> {
-        let socket = match socket(AddressFamily::INET6, SocketType::STREAM, None) {
-            Err(Errno::AFNOSUPPORT) => return Ok(None),
-            made => made?,
-        };
-        fcntl_setfd(&socket, FdFlags::CLOEXEC)?;
-        sockopt::set_ipv6_v6only(&socket, true)?;
-        match bind(&socket, &SocketAddrV6::new(Ipv6Addr::LOCALHOST, port.get(), 0, 0)) {
-            Err(Errno::ADDRNOTAVAIL) => Ok(None),
-            bound => bound.map(|()| Some(socket)),
+        match socket(AddressFamily::INET6, SocketType::STREAM, None) {
+            Err(Errno::AFNOSUPPORT) => Ok(None),
+            made => {
+                let socket = made?;
+                fcntl_setfd(&socket, FdFlags::CLOEXEC)?;
+                sockopt::set_ipv6_v6only(&socket, true)?;
+                match bind(&socket, &SocketAddrV6::new(Ipv6Addr::LOCALHOST, port.get(), 0, 0)) {
+                    Err(Errno::ADDRNOTAVAIL) => Ok(None),
+                    bound => {
+                        bound?;
+                        Ok(Some(socket))
+                    }
+                }
+            }
         }
     };
     let rebind = |port: NonZero<u16>| TcpListener::bind((Ipv4Addr::LOCALHOST, port.get())).and_then(|four| Ok((four, six(port)?)));
-    let free = |listeners: &mut Vec<(TcpListener, Option<OwnedFd>)>| loop {
-        let four = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-        let Some(port) = NonZero::new(four.local_addr()?.port()) else { continue };
-        match six(port) {
-            Ok(bound) if !kept.contains(&port) => {
-                listeners.push((four, bound));
-                break Ok::<_, io::Error>(port);
-            }
-            Ok(bound) => listeners.push((four, bound)),
-            Err(Errno::ADDRINUSE) => listeners.push((four, None)),
-            Err(failed) => return Err(failed.into()),
-        }
+    let free = |listeners: &mut Vec<(TcpListener, Option<OwnedFd>)>| {
+        let mut attempts = iter::repeat_with(|| TcpListener::bind((Ipv4Addr::LOCALHOST, 0))).map(|bound| {
+            let four = bound?;
+            let port = NonZero::new(four.local_addr()?.port());
+            let (sixth, available) = match port.map(six).transpose() {
+                Err(Errno::ADDRINUSE) => (None, None),
+                other => (other?.flatten(), port),
+            };
+            listeners.extend(port.map(|_| (four, sixth)));
+            Ok::<_, io::Error>(available.filter(|candidate| !kept.contains(candidate)))
+        });
+        attempts.find_map(Result::transpose).ok_or(io::ErrorKind::AddrNotAvailable)?
     };
     let start = (record.clone(), BTreeSet::new(), Vec::new());
     let wanted = wanted.into_iter().collect::<BTreeSet<_>>();
@@ -184,20 +190,20 @@ pub fn assign_ports<'wanted>(
         let loopback = record.instances.get(instance).and_then(|held| held.ports.get(&port)).copied();
         let rebound = loopback.filter(|kept_port| !published.contains(kept_port) && !refused.contains(kept_port)).map(rebind);
         let now = match (loopback, rebound) {
-            (Some(was), None) if !refused.contains(&was) => was,
+            (Some(was), None) if !refused.contains(&was) => Ok(was),
             (Some(was), Some(Ok(bound))) => {
                 listeners.push(bound);
-                was
+                Ok(was)
             }
-            (Some(_), Some(Err(source))) if source.kind() != io::ErrorKind::AddrInUse => return Err(source),
+            (Some(_), Some(Err(source))) if source.kind() != io::ErrorKind::AddrInUse => Err(source),
             (Some(was), None | Some(Err(io::Error { .. }))) => {
                 replaced.insert(Replaced { instance: instance.clone(), port, was });
-                free(&mut listeners)?
+                free(&mut listeners)
             }
-            (None, _) => free(&mut listeners)?,
-        };
+            (None, _) => free(&mut listeners),
+        }?;
         ported.instances.entry(instance.clone()).or_default().ports.insert(port, now);
-        Ok((ported, replaced, listeners))
+        Ok::<_, io::Error>((ported, replaced, listeners))
     })?;
     Ok((ported, replaced))
 }

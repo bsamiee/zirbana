@@ -39,21 +39,19 @@ fn a_sweep_where_docker_does_not_run_rotates_and_removes_logs_and_copies_and_exi
     let home = TempDir::new()?;
     let (agents, folder) = (home.path().join("Library/LaunchAgents"), home.path().join(".zirbana"));
     let (logs, engine) = (folder.join("logs"), folder.join("engine"));
-    for place in [&agents, &logs, &folder.join("daemons"), &engine.join("0.0.1-trial"), &engine.join("1.5.0"), &engine.join(".staged")] {
-        fs_err::create_dir_all(place)?;
-    }
+    [&agents, &logs, &folder.join("daemons"), &engine.join("0.0.1-trial"), &engine.join("1.5.0"), &engine.join(".staged")].into_iter().try_for_each(fs_err::create_dir_all)?;
     let copy = engine.join("1.5.0/zirbana");
     let runs = format!("\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>{}</string>\n\t\t<string>tend</string>\n\t</array>\n", copy.display());
-    for (file, text) in [
+    [
         (agents.join("zirbana.zirbana-trial-cli.local.writer.plist"), plist("zirbana.zirbana-trial-cli.local.writer", EIGHT_BYTES)),
         (agents.join("zirbana.tend.plist"), plist("zirbana.tend", &runs)),
         (folder.join("daemons/zirbana.zirbana-trial-cli.local.manual.plist"), plist("zirbana.zirbana-trial-cli.local.manual", EIGHT_BYTES)),
         (copy, "the engine the timer runs".to_owned()),
         (engine.join("0.0.1-trial/zirbana"), "an engine no job names".to_owned()),
-    ] {
-        fs_err::write(file, text)?;
-    }
-    for (file, text) in [
+    ]
+    .into_iter()
+    .try_for_each(|(file, text)| fs_err::write(file, text))?;
+    [
         ("zirbana.zirbana-trial-cli.local.writer.log", "0123456789\n"),
         ("zirbana.zirbana-trial-cli.local.writer.log.1", "one\n"),
         ("zirbana.zirbana-trial-cli.local.writer.log.2", "two\n"),
@@ -63,9 +61,9 @@ fn a_sweep_where_docker_does_not_run_rotates_and_removes_logs_and_copies_and_exi
         ("zirbana.zirbana-trial-cli.local.gone.log", "gone\n"),
         ("zirbana.zirbana-trial-cli.local.gone.log.3", "gone\n"),
         ("session.log", "the session process\n"),
-    ] {
-        fs_err::write(logs.join(file), text)?;
-    }
+    ]
+    .into_iter()
+    .try_for_each(|(file, text)| fs_err::write(logs.join(file), text))?;
     let mut writer = fs_err::OpenOptions::new().append(true).open(logs.join(format!("{WRITER}.log")))?;
     let output = tended(home.path())?;
     writer.write_all(b"after\n")?;
@@ -91,9 +89,7 @@ fn a_sweep_removes_each_root_whose_folder_is_gone_and_each_staging_file_older_th
     let (left, writing) = (roots.join(".tmpLeft00"), roots.join(".tmpWrite0"));
     fs_err::create_dir_all(&roots)?;
     fs_err::create_dir_all(&standing)?;
-    for (entry, root) in [(&held, &standing), (&gone, &deleted), (&left, &standing), (&writing, &standing)] {
-        fs_err::write(entry, root.as_os_str().as_encoded_bytes())?;
-    }
+    [(&held, &standing), (&gone, &deleted), (&left, &standing), (&writing, &standing)].into_iter().try_for_each(|(entry, root)| fs_err::write(entry, root.as_os_str().as_encoded_bytes()))?;
     let stale = fs_err::OpenOptions::new().write(true).open(&left)?;
     stale.set_modified(SystemTime::UNIX_EPOCH + Duration::from_hours(489_996))?;
     let output = tended(home.path())?;
@@ -108,9 +104,7 @@ fn a_sweep_removes_each_root_whose_folder_is_gone_and_each_staging_file_older_th
 fn a_sweep_while_another_holds_the_lock_leaves_the_folder_to_it_and_exits_zero() -> io::Result<()> {
     let home = TempDir::new()?;
     let (agents, logs) = (home.path().join("Library/LaunchAgents"), home.path().join(".zirbana/logs"));
-    for place in [&agents, &logs] {
-        fs_err::create_dir_all(place)?;
-    }
+    [&agents, &logs].into_iter().try_for_each(fs_err::create_dir_all)?;
     fs_err::write(agents.join(format!("{WRITER}.plist")), plist(WRITER, EIGHT_BYTES))?;
     fs_err::write(logs.join(format!("{WRITER}.log")), "0123456789\n")?;
     let first = logs.join(format!("{WRITER}.log.1"));
@@ -133,9 +127,7 @@ fn a_trim_failure_and_an_unusable_docker_socket_fail_the_sweep_in_that_order_wha
     let home = TempDir::new()?;
     let (agents, logs, socket) = (home.path().join("Library/LaunchAgents"), home.path().join(".zirbana/logs"), endpoint(Os::Macos, EngineHome::User(home.path())));
     let fourth = logs.join(format!("{WRITER}.log.4"));
-    for place in [agents.as_path(), fourth.as_path(), socket.parent().unwrap_or_else(|| home.path())] {
-        fs_err::create_dir_all(place)?;
-    }
+    [agents.as_path(), fourth.as_path(), socket.parent().unwrap_or_else(|| home.path())].into_iter().try_for_each(fs_err::create_dir_all)?;
     fs_err::write(agents.join(format!("{WRITER}.plist")), plist(WRITER, EIGHT_BYTES))?;
     fs_err::write(logs.join(format!("{WRITER}.log")), "0123456789\n")?;
     fs_err::write(logs.join(format!("{WRITER}.log.3")), "three\n")?;

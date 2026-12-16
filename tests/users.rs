@@ -8,8 +8,6 @@ use serde_json::{Value, json};
 use zirbana_shares::seaweedfs::{Action, Identity, Kept, Objects, actions, policy};
 use zirbana_shares::valkey::{Access, Acl, Held, rules, users};
 
-// --- [TYPES] ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone, Copy)]
 enum Seen {
     Current,
@@ -65,8 +63,8 @@ fn each_user_not_current_is_set_and_each_unasked_user_is_set_off(#[case] wanted:
         Seen::Stale => rules(user, &other),
         Seen::Off => Held { flags: vec![Rule::Off], ..rules(user, &password) },
     };
-    let stated = wanted.iter().map(|user| (*user, &password)).collect::<Vec<_>>();
-    let got = users(&stated, &observed.iter().map(|(user, seen)| ((*user).to_owned(), held(user, *seen))).collect());
+    let stated = wanted.iter().map(|&user| (user, &password)).collect::<Vec<_>>();
+    let got = users(&stated, &observed.iter().map(|&(user, seen)| (user.to_owned(), held(user, seen))).collect());
     assert_eq!(got, want, "{wanted:?} over {observed:?}, one change per user in the order of their names");
 }
 

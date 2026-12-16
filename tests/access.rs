@@ -61,7 +61,7 @@ fn the_script_runs_at_the_pinned_release_and_a_login_other_than_id_0_joins_docke
 
 #[test]
 fn a_listed_user_whose_process_lacks_the_group_runs_again_under_sg_with_each_word_and_its_own_path_whole() -> io::Result<()> {
-    let words: [&[u8]; 9] = [b"it's", b"two words", b"line\nbreak", b"", b"$HOME", b"`id`", b"a\\b", b"*", b"\xFF\x01\x7F"];
+    let words = [b"it's".as_slice(), b"two words", b"line\nbreak", b"", b"$HOME", b"`id`", b"a\\b", b"*", b"\xFF\x01\x7F"];
     let invocation = iter::chain([b"/bin/sh".as_slice(), b"-c", br#"printf '%s\0' "$PATH" "${ZIRBANA_RERUN-unset}" "$@""#, b"sh"], words).map(OsStr::from_bytes);
     let trial = account("zirbana-trial", 1000).map_err(io::Error::other)?;
     let rerun = regrouped(GROUPS, &trial, &[1000, 27], Some(OsStr::new("/usr/bin:/bin")), invocation).map_err(io::Error::other)?;

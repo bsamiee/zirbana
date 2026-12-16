@@ -3,15 +3,16 @@ use core::{iter, mem};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use futures::{StreamExt as _, future, stream};
+use futures::future::OptionFuture;
+use futures::{StreamExt as _, TryStreamExt as _, future, stream};
 use itertools::Itertools as _;
 use nonempty_collections::NEVec;
 use serde::{Deserialize, Deserializer, de};
 use serde_json::Value;
 use tokio::process::Command;
 use validated::Validated;
-use zirbana_document::{Attempts, CommandLine, Daemon, Limits, Logs, Os, Program, Ready, Restart, Scope, Size, Start, Stop};
-use zirbana_plan::{EngineHome, HOUSEKEEPING_MINUTES, Keep, Own, kept};
+use zirbana_document::{Attempts, CommandLine, Daemon, Keep, Limits, Logs, Os, Program, Ready, Restart, Scope, Size, Start, Stop};
+use zirbana_plan::{EngineHome, HOUSEKEEPING_MINUTES, Own, kept};
 
 use crate::control::{command, failed, laid, ran, removed, succeeded};
 use crate::daemon::{Act, Change, File, Filed, Kind, Shown, State, decode_status, filed, folder, text};
@@ -51,7 +52,15 @@ const KEPT: &str = "LogsMaxFiles";
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn files(prefix: &str, name: &str, program: &Program, daemon: &Daemon<Keep, Scope>, home: EngineHome<'_>, log: &str, cwd: &str) -> Result<BTreeMap<PathBuf, File>, SupervisorError> {
+pub(crate) fn files(
+    prefix: &str,
+    name: &str,
+    program: &Program,
+    daemon: &Daemon<Keep<Start, Restart, NonZero<u16>>, Scope>,
+    home: EngineHome<'_>,
+    log: &str,
+    cwd: &str,
+) -> Result<BTreeMap<PathBuf, File>, SupervisorError> {
     let Daemon {
         id: _,
         command: CommandLine { program: _, arguments },
@@ -162,11 +171,12 @@ pub(crate) fn parsed(unit: &str) -> Filed {
     let physical = unit.lines().filter(|line| !line.trim_start_matches(WHITESPACE).starts_with(['#', ';']));
     let logical = physical.scan(String::new(), |pending, line| {
         pending.push_str(line);
-        let joining = continued(pending);
-        if joining {
+        Some(if continued(pending) {
             pending.replace_range(pending.len() - 1.., " ");
-        }
-        Some((!joining).then(|| mem::take(pending)))
+            None
+        } else {
+            Some(mem::take(pending))
+        })
     });
     let entries = logical.flatten().scan(String::new(), |section, joined| {
         let line = joined.trim_matches(WHITESPACE);
@@ -215,7 +225,7 @@ pub(crate) fn timer<'line>(folder: &Path, name: &str, scope: Scope, tended: impl
     ]))
 }
 
-fn continued(line: &str) -> bool { !line.bytes().rev().take_while(|byte| *byte == b'\\').count().is_multiple_of(2) }
+fn continued(line: &str) -> bool { !line.bytes().rev().take_while(|&byte| byte == b'\\').count().is_multiple_of(2) }
 
 const fn target(scope: Scope) -> &'static str {
     match scope {
@@ -279,19 +289,20 @@ pub(crate) async fn observed(
         })
     }
     let scoped = async |scope: Scope| -> Result<(Vec<(String, Scope)>, Option<u64>), SupervisorError> {
-        if !managed(on, scope).await? {
-            return Ok((Vec::new(), None));
+        if managed(on, scope).await? {
+            let mine = folder(Os::Linux, EngineHome::new(scope, home));
+            let units = units(on, scope, &format!("{prefix}*.service")).await?;
+            let listed = units.keys().filter_map(|unit| Some(Path::new(unit).file_stem()?.to_str()?.to_owned()));
+            let filed = held.keys().filter(|path| path.parent() == Some(mine.as_path()) && matches!(Kind::of(path), Some(Kind::Service)));
+            let names = iter::chain(listed, filed.filter_map(|path| Some(path.file_stem()?.to_str()?.to_owned()))).collect::<BTreeSet<_>>();
+            let nofile = match scope {
+                Scope::User => ceiling(on).await?,
+                Scope::System => None,
+            };
+            Ok((names.into_iter().map(|name| (name, scope)).collect(), nofile))
+        } else {
+            Ok((Vec::new(), None))
         }
-        let mine = folder(Os::Linux, EngineHome::new(scope, home));
-        let units = units(on, scope, &format!("{prefix}*.service")).await?;
-        let listed = units.keys().filter_map(|unit| Some(Path::new(unit).file_stem()?.to_str()?.to_owned()));
-        let filed = held.keys().filter(|path| path.parent() == Some(mine.as_path()) && matches!(Kind::of(path), Some(Kind::Service)));
-        let names = iter::chain(listed, filed.filter_map(|path| Some(path.file_stem()?.to_str()?.to_owned()))).collect::<BTreeSet<_>>();
-        let nofile = match scope {
-            Scope::User => ceiling(on).await?,
-            Scope::System => None,
-        };
-        Ok((names.into_iter().map(|name| (name, scope)).collect(), nofile))
     };
     let (user, system) = future::join(scoped(Scope::User), scoped(Scope::System)).await;
     let (names, nofile) = Validated::from(user).map2(Validated::from(system), |(user, nofile), (system, _)| (iter::chain(user, system), nofile)).ok()?;
@@ -307,39 +318,34 @@ pub(crate) async fn read_status(on: Endpoint<'_>, scope: Scope, name: &str) -> R
 }
 
 pub(crate) async fn timed(on: Endpoint<'_>, scope: Scope, name: &str) -> Result<Option<State>, SupervisorError> {
-    if !managed(on, scope).await? {
-        return Ok(None);
-    }
     let timer = format!("{name}.timer");
-    for state in ["is-active", "is-enabled"] {
+    let loaded = async |state: &str| {
         let (command, answer) = ran(on, systemctl(on, scope, Scope::User).args([state, "--quiet", &timer]), &[]).await?;
         match answer.status {
-            1 | 3 | 4 => return Ok(Some(State::Unloaded)),
-            _ => succeeded(on, (command, answer)).map(drop)?,
+            1 | 3 | 4 => Ok(false),
+            _ => succeeded(on, (command, answer)).map(|_| true),
         }
-    }
-    Ok(Some(State::Loaded))
+    };
+    if managed(on, scope).await? { Ok(Some(if loaded("is-active").await? && loaded("is-enabled").await? { State::Loaded } else { State::Unloaded })) } else { Ok(None) }
 }
 
 pub(crate) async fn changed(on: Endpoint<'_>, home: &Path, change: &Change) -> Result<(), SupervisorError> {
     async fn reset(on: Endpoint<'_>, scope: Scope, unit: &str) -> Result<(), SupervisorError> {
-        if units(on, scope, unit).await?.is_empty() {
-            return Ok(());
-        }
-        succeeded(on, ran(on, systemctl(on, scope, scope).args(["reset-failed", unit]), &[]).await?).map(drop)
+        if units(on, scope, unit).await?.is_empty() { Ok(()) } else { succeeded(on, ran(on, systemctl(on, scope, scope).args(["reset-failed", unit]), &[]).await?).map(drop) }
     }
     let Change { name, scope, act, upload: _, ready: _ } = change;
     let (written, removal) = match act {
         Act::Load(files) | Act::Reload(files) | Act::Write(files) => (Some(files), None),
         Act::Remove(paths) => (None, Some(paths)),
-        Act::Unchanged => return Ok(()),
+        Act::Unchanged => (None, None),
     };
     let mut kinds = iter::chain(written.into_iter().flat_map(BTreeMap::values).map(|file| Some(file.kind)), removal.into_iter().flatten().map(|path| Kind::of(path)));
     let ticking = kinds.any(|kind| matches!(kind, Some(Kind::Timer)));
     let unit = format!("{name}.{}", if ticking { "timer" } else { "service" });
     let running = match act {
         Act::Load(_) | Act::Reload(_) => true,
-        Act::Write(_) | Act::Remove(_) | Act::Unchanged => managed(on, *scope).await?,
+        Act::Write(_) | Act::Remove(_) => managed(on, *scope).await?,
+        Act::Unchanged => false,
     };
     let (done, stopped): (&[u32], &[u32]) = (&[0], &[0, 5]);
     let steps: &[(&[&str], &[u32])] = match (act, ticking) {
@@ -352,25 +358,25 @@ pub(crate) async fn changed(on: Endpoint<'_>, home: &Path, change: &Change) -> R
         (Act::Write(_), true) | (Act::Unchanged, _) => &[],
         (Act::Remove(_), true) => &[(&["disable", "--now", &unit], done)],
     };
-    if let Some(files) = written {
-        laid(on, home, change, files).await?;
-    }
-    if let (Act::Reload(_), false) = (act, ticking) {
-        reset(on, *scope, &unit).await?;
-    }
-    for (arguments, accepted) in steps {
-        let (command, answer) = ran(on, systemctl(on, *scope, *scope).args(*arguments), &[]).await?;
-        if !accepted.contains(&answer.status) {
-            return Err(failed(on, (command, answer)));
+    OptionFuture::from(written.map(|files| laid(on, home, change, files))).await.transpose()?;
+    OptionFuture::from((!ticking && matches!(act, Act::Reload(_))).then(|| reset(on, *scope, &unit))).await.transpose()?;
+    stream::iter(steps.iter().map(Ok))
+        .try_for_each(async |&(arguments, accepted)| {
+            let (command, answer) = ran(on, systemctl(on, *scope, *scope).args(arguments), &[]).await?;
+            accepted.contains(&answer.status).ok_or_else(|| failed(on, (command, answer)))
+        })
+        .await?;
+    if let Some(paths) = removal {
+        removed(on, *scope, iter::chain(paths.iter().cloned(), [kept(EngineHome::new(*scope, home), Own::Uploads { name })])).await?;
+        if running {
+            succeeded(on, ran(on, systemctl(on, *scope, *scope).arg("daemon-reload"), &[]).await?)?;
+            reset(on, *scope, &unit).await
+        } else {
+            Ok(())
         }
+    } else {
+        Ok(())
     }
-    let Some(paths) = removal else { return Ok(()) };
-    removed(on, *scope, iter::chain(paths.iter().cloned(), [kept(EngineHome::new(*scope, home), Own::Uploads { name })])).await?;
-    if !running {
-        return Ok(());
-    }
-    succeeded(on, ran(on, systemctl(on, *scope, *scope).arg("daemon-reload"), &[]).await?)?;
-    reset(on, *scope, &unit).await
 }
 
 async fn managed(on: Endpoint<'_>, scope: Scope) -> Result<bool, SupervisorError> {
@@ -395,8 +401,7 @@ async fn units(on: Endpoint<'_>, scope: Scope, pattern: &str) -> Result<BTreeMap
     }
     let (command, answer) = ran(on, systemctl(on, scope, Scope::User).args(["list-units", "--all", "--output=json", pattern]), &[]).await?;
     let listed = succeeded(on, (command.clone(), answer))?;
-    let units = serde_path_to_error::deserialize::<_, Vec<Unit>>(&mut serde_json::Deserializer::from_slice(&listed.stdout))
-        .map_err(|source| SupervisorError::Undecoded { call: Call::Command { command }, source })?;
+    let units: Vec<Unit> = zirbana_document::read(&listed.stdout).map_err(|source| SupervisorError::Undecoded { call: Call::Command { command }, source })?;
     Ok(units.into_iter().map(|Unit { name, active }| (name, active)).collect())
 }
 

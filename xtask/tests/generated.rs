@@ -59,17 +59,24 @@ fn check_names_every_drift_at_once_and_write_clears_each_stale_file() -> Result<
     fs_err::write(root.join(RELEASED), "version = \"9.9.9\"\n")?;
     fs_err::write(root.join(ORPHAN), "export const gone = {};\n")?;
     fs_err::write(folder.path().join(".gitignore"), "gone.ts\n")?;
-    let drifted = || match xtask::run(Command::Check, &root) {
-        Ok(()) => Ok(BTreeSet::new()),
-        Err(XtaskError::Drifted(drifts)) => Ok(drifts
-            .into_iter()
-            .map(|drift| match drift {
-                Drift::Version { path, found } => (path, Some(found)),
-                Drift::Stale { path } => (path, None),
-            })
-            .collect()),
-        Err(refused @ (XtaskError::Io(_) | XtaskError::Walk(_) | XtaskError::Description(_) | XtaskError::Unwritten(_) | XtaskError::Manifest { path: _, source: _ } | XtaskError::Unbumped(_))) =>
-            Err(refused),
+    let drifted = || {
+        let drifts = match xtask::run(Command::Check, &root) {
+            Ok(()) => Ok(None),
+            Err(XtaskError::Drifted(drifts)) => Ok(Some(drifts)),
+            Err(
+                refused @ (XtaskError::Io(_) | XtaskError::Walk(_) | XtaskError::Description(_) | XtaskError::Unwritten(_) | XtaskError::Manifest { path: _, source: _ } | XtaskError::Unbumped(_)),
+            ) => Err(refused),
+        }?;
+        Ok::<_, XtaskError>(
+            drifts
+                .into_iter()
+                .flatten()
+                .map(|drift| match drift {
+                    Drift::Version { path, found } => (path, Some(found)),
+                    Drift::Stale { path } => (path, None),
+                })
+                .collect::<BTreeSet<_>>(),
+        )
     };
     let version = (PathBuf::from(MANIFEST), Some("9.9.9".to_owned()));
     let stale = [DESCRIPTION, PYTHON, RELEASED, ORPHAN].map(|path| (PathBuf::from(path), None));

@@ -10,8 +10,8 @@ use bollard_buildkit_proto::pb::file_action::Action;
 use bollard_buildkit_proto::pb::{Definition, FileAction, FileActionMkFile, FileOp, Input, Op, OpMetadata, WorkerConstraints, op};
 use futures::channel::oneshot;
 use futures::channel::oneshot::Canceled;
-use futures::future;
 use futures::future::Either;
+use futures::{TryStreamExt as _, future, stream};
 use hmac_sha256::Hash;
 use hyper::body::Incoming;
 use hyper::client::conn::http2;
@@ -111,15 +111,16 @@ pub async fn solve(
             Some((image.id, available.filter_map(|data| read(data.platform.os, data.platform.architecture)).collect::<Vec<_>>()))
         })
         .collect::<HashMap<_, _>>();
-    for (base, wanted) in bases.into_iter().cartesian_product([builder, platform].into_iter().dedup()) {
-        let held = gone(docker.inspect_image(base).await)?.map_or_default(|image| {
-            let manifested = image.id.and_then(|id| stored.get(&id).cloned());
-            manifested.unwrap_or_else(|| read(image.os, image.architecture).into_iter().collect())
-        });
-        if !held.contains(&(wanted.os().clone(), wanted.architecture().clone())) {
-            pull(docker, base, Some(wanted), None).await?;
-        }
-    }
+    let targets = bases.into_iter().cartesian_product([builder, platform].into_iter().dedup());
+    stream::iter(targets.map(Ok))
+        .try_for_each(async |(base, wanted)| {
+            let held = gone(docker.inspect_image(base).await)?.map_or_default(|image| {
+                let manifested = image.id.and_then(|id| stored.get(&id).cloned());
+                manifested.unwrap_or_else(|| read(image.os, image.architecture).into_iter().collect())
+            });
+            if held.contains(&(wanted.os().clone(), wanted.architecture().clone())) { Ok(()) } else { pull(docker, base, Some(wanted), None).await }
+        })
+        .await?;
     let mkfile = FileActionMkFile { path: "/Dockerfile".to_owned(), mode: 0o644, data: dockerfile.as_bytes().to_vec(), owner: None, timestamp: -1 };
     let action = FileAction { input: -1, secondary_input: -1, output: 0, action: Some(Action::Mkfile(mkfile)) };
     let file = Op { constraints: Some(WorkerConstraints::default()), op: Some(op::Op::File(FileOp { actions: vec![action] })), ..Op::default() }.encode_to_vec();

@@ -31,10 +31,10 @@ where
         let held = fs_err::OpenOptions::new().write(true).create(true).truncate(false).open(lock)?;
         held.lock()?;
         let record = match fs_err::read(&file) {
-            Ok(bytes) => read(&bytes).map_err(|source| StateError::Unread { at: StateLocation::File(file.clone()), source })?,
-            Err(absent) if absent.kind() == io::ErrorKind::NotFound => Record::default(),
-            Err(source) => return Err(source.into()),
-        };
+            Ok(bytes) => read(&bytes).map_err(|source| StateError::Unread { at: StateLocation::File(file.clone()), source }),
+            Err(absent) if absent.kind() == io::ErrorKind::NotFound => Ok(Record::default()),
+            Err(source) => Err(source.into()),
+        }?;
         let (next, told) = change(&record)?;
         let bytes = serde_json::to_vec_pretty(&next).map_err(io::Error::from)?;
         let mut staged = AtomicWriteFile::options().preserve_mode(false).mode(0o600).open(&file)?;

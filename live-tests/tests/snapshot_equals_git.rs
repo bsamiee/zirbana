@@ -1,4 +1,5 @@
 use core::assert_matches;
+use core::error::Error;
 use core::net::Ipv4Addr;
 use core::time::Duration;
 use std::fs::Permissions;
@@ -9,6 +10,7 @@ use std::process::Stdio;
 
 use fs_err::tokio::symlink;
 use futures::future::Either;
+use futures::{StreamExt as _, TryStreamExt as _, stream};
 use rstest::rstest;
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt as _;
@@ -19,8 +21,6 @@ use zirbana_docker::At;
 use zirbana_image::{ChangedPath, ImageError, SNAPSHOTS, SnapshotRefusal, serve_repository, snapshot};
 
 use crate::bases_build_an_app::Trial;
-
-type Failure = Box<dyn core::error::Error>;
 
 async fn git(folder: &Path, arguments: &[&str]) -> io::Result<String> {
     let output = Command::new("git").arg("-C").arg(folder).args(["-c", "commit.gpgSign=false", "-c", "core.hooksPath=/dev/null"]).args(arguments).stdin(Stdio::null()).output().await?;
@@ -37,7 +37,7 @@ async fn next_ephemeral(port: u16) -> io::Result<Option<u16>> {
     output.status.success().ok_or_else(|| io::Error::other(format!("sysctl {keys:?} ended with {}: {}", output.status, String::from_utf8_lossy(&output.stderr))))?;
     let stated = String::from_utf8_lossy(&output.stdout);
     let bounds = stated.split_ascii_whitespace().map(str::parse::<u16>).collect::<Result<Vec<_>, _>>().map_err(io::Error::other)?;
-    let [first, last] = *bounds.as_slice() else { return Err(io::Error::other(format!("sysctl {keys:?} states no first and last port: {stated}"))) };
+    let [first, last] = <[_; 2]>::try_from(bounds).map_err(|_| io::Error::other(format!("sysctl {keys:?} states no first and last port: {stated}")))?;
     Ok((first..=last).contains(&port).then(|| if port == last { first } else { port + 1 }))
 }
 
@@ -51,16 +51,17 @@ async fn committed(folder: &Path) -> io::Result<()> {
     git(folder, &["init", "-q", "-b", "main"]).await?;
     git(folder, &["config", "user.name", "Trial"]).await?;
     git(folder, &["config", "user.email", "trial@example.com"]).await?;
-    for (path, bytes) in [
+    stream::iter([
         ("apps/web/index.js", "console.log('web')\n"),
         ("apps/web/package.json", "{\"name\":\"web\"}\n"),
         ("apps/api/main.py", "print('api')\n"),
         ("libs/x/lib.js", "export const x = 1\n"),
         ("root.txt", "root\n"),
         (".gitignore", "*.log\n"),
-    ] {
-        wrote(folder, path, bytes.as_bytes()).await?;
-    }
+    ])
+    .then(|(path, bytes)| wrote(folder, path, bytes.as_bytes()))
+    .try_collect::<()>()
+    .await?;
     git(folder, &["add", "-A"]).await?;
     git(folder, &["commit", "-q", "-m", "base"]).await.map(drop)
 }
@@ -153,12 +154,15 @@ async fn reachable(origin: &Path) -> io::Result<String> {
 #[expect(clippy::disallowed_methods, reason = "The listener answers every request the case's snapshot sends after this returns, so it lives as long as the case's runtime, which ends it")]
 async fn challenging() -> io::Result<String> {
     async fn answered(listener: TcpListener) -> io::Result<()> {
-        loop {
-            let (mut stream, _) = listener.accept().await?;
-            stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"origin\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
-            stream.shutdown().await?;
-            tokio::io::copy(&mut stream, &mut tokio::io::sink()).await?;
-        }
+        stream::repeat(())
+            .then(|()| listener.accept())
+            .try_for_each(async |(mut stream, _)| {
+                stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"origin\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
+                stream.shutdown().await?;
+                tokio::io::copy(&mut stream, &mut tokio::io::sink()).await?;
+                Ok(())
+            })
+            .await
     }
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let port = listener.local_addr()?.port();
@@ -213,10 +217,13 @@ async fn submodule_untracked(folder: &Path) -> io::Result<()> {
 
 async fn submodule_nested(folder: &Path) -> io::Result<()> {
     let (inner, origin) = (folder.join("../inner"), folder.join("../origin"));
-    for repository in [&inner, &origin] {
-        fs_err::tokio::create_dir_all(repository).await?;
-        committed(repository).await?;
-    }
+    stream::iter([&inner, &origin])
+        .then(async |repository| {
+            fs_err::tokio::create_dir_all(repository).await?;
+            committed(repository).await
+        })
+        .try_collect::<()>()
+        .await?;
     let url = reachable(&origin).await?;
     git(&origin, &["-c", "protocol.file.allow=always", "submodule", "add", "-q", "../inner", "inner"]).await?;
     git(&origin, &["config", "-f", ".gitmodules", "submodule.inner.url", "git@example.invalid:inner.git"]).await?;
@@ -272,7 +279,7 @@ async fn large_file_outside(folder: &Path) -> io::Result<()> {
 #[case::large_file_outside(large_file_outside, &["apps"])]
 #[case::two_paths(staged_and_on_disk, &["apps/web", "libs"])]
 #[tokio::test]
-async fn a_snapshot_is_the_tree_git_writes_from_a_copy_of_the_index(#[case] changed: impl AsyncFn(&Path) -> io::Result<()>, #[case] pathspecs: &[&str]) -> Result<(), Failure> {
+async fn a_snapshot_is_the_tree_git_writes_from_a_copy_of_the_index(#[case] changed: impl AsyncFn(&Path) -> io::Result<()>, #[case] pathspecs: &[&str]) -> Result<(), Box<dyn Error>> {
     let home = TempDir::new()?;
     let folder = home.path().join("repository");
     fs_err::tokio::create_dir_all(&folder).await?;
@@ -297,7 +304,7 @@ async fn a_snapshot_is_the_tree_git_writes_from_a_copy_of_the_index(#[case] chan
 }
 
 #[tokio::test]
-async fn a_second_snapshot_of_one_tree_names_the_first_commit() -> Result<(), Failure> {
+async fn a_second_snapshot_of_one_tree_names_the_first_commit() -> Result<(), Box<dyn Error>> {
     let home = TempDir::new()?;
     committed(home.path()).await?;
     staged_and_on_disk(home.path()).await?;
@@ -309,7 +316,7 @@ async fn a_second_snapshot_of_one_tree_names_the_first_commit() -> Result<(), Fa
 }
 
 #[tokio::test]
-async fn a_snapshot_states_head_and_each_path_it_takes_from_the_index_or_the_disk_with_its_size() -> Result<(), Failure> {
+async fn a_snapshot_states_head_and_each_path_it_takes_from_the_index_or_the_disk_with_its_size() -> Result<(), Box<dyn Error>> {
     let home = TempDir::new()?;
     committed(home.path()).await?;
     staged_and_on_disk(home.path()).await?;
@@ -332,7 +339,7 @@ async fn a_snapshot_states_head_and_each_path_it_takes_from_the_index_or_the_dis
 #[case::staged(submodule_staged)]
 #[case::on_disk(submodule_moved)]
 #[tokio::test]
-async fn a_snapshot_states_a_moved_submodule_by_the_commit_it_takes(#[case] moved: impl AsyncFn(&Path) -> io::Result<()>) -> Result<(), Failure> {
+async fn a_snapshot_states_a_moved_submodule_by_the_commit_it_takes(#[case] moved: impl AsyncFn(&Path) -> io::Result<()>) -> Result<(), Box<dyn Error>> {
     let home = TempDir::new()?;
     let folder = home.path().join("repository");
     fs_err::tokio::create_dir_all(&folder).await?;
@@ -341,7 +348,7 @@ async fn a_snapshot_states_a_moved_submodule_by_the_commit_it_takes(#[case] move
     let taken = snapshot(home.path(), &folder, vec!["apps".to_owned()]).await.map_err(Trial::from)?;
     let checked_out = git(&folder.join("apps/sub"), &["rev-parse", "HEAD"]).await?;
     assert_eq!(
-        taken.entered.iter().map(|(path, entered)| (path.to_string(), *entered)).collect::<Vec<_>>(),
+        taken.entered.iter().map(|(path, &entered)| (path.to_string(), entered)).collect::<Vec<_>>(),
         [("apps/sub".to_owned(), ChangedPath::Commit { id: checked_out.parse()? })],
         "`plan` states a submodule a build takes at another commit by that commit, whose object the superproject does not hold"
     );
@@ -352,19 +359,23 @@ async fn a_snapshot_states_a_moved_submodule_by_the_commit_it_takes(#[case] move
 #[case::inside(&["apps"], None, true)]
 #[case::outside_of_no_reachable_remote(&["libs"], Some("../origin"), false)]
 #[tokio::test]
-async fn a_snapshot_states_whether_its_paths_hold_a_submodule(#[case] pathspecs: &[&str], #[case] url: Option<&str>, #[case] held: bool) -> Result<(), Failure> {
+async fn a_snapshot_states_whether_its_paths_hold_a_submodule(#[case] pathspecs: &[&str], #[case] url: Option<&str>, #[case] held: bool) -> Result<(), Box<dyn Error>> {
     let home = TempDir::new()?;
     let folder = home.path().join("repository");
     fs_err::tokio::create_dir_all(&folder).await?;
     committed(&folder).await?;
     submodule_from(&folder, url).await?;
     let taken = snapshot(home.path(), &folder, pathspecs.iter().map(|&pathspec| pathspec.to_owned()).collect()).await;
-    assert_matches!(taken, Ok(taken) if taken.submodules == held, "a submodule at `apps/sub` of {url:?}, the case's served origin where none, lies inside {pathspecs:?}: {held}, and one outside them is refused by no snapshot");
+    assert_matches!(
+     taken,
+     Ok(taken) if taken.submodules == held,
+     "a submodule at `apps/sub` of {url:?}, the case's served origin where none, lies inside {pathspecs:?}: {held}, and one outside them is refused by no snapshot"
+    );
     Ok(())
 }
 
 #[tokio::test]
-async fn a_clean_tree_names_head() -> Result<(), Failure> {
+async fn a_clean_tree_names_head() -> Result<(), Box<dyn Error>> {
     let home = TempDir::new()?;
     committed(home.path()).await?;
     wrote(home.path(), "notes/outside.txt", b"outside every path\n").await?;
@@ -376,7 +387,7 @@ async fn a_clean_tree_names_head() -> Result<(), Failure> {
 }
 
 #[tokio::test]
-async fn a_laptop_s_uncommitted_work_and_a_shallow_clone_of_it_committed_give_one_tree() -> Result<(), Failure> {
+async fn a_laptop_s_uncommitted_work_and_a_shallow_clone_of_it_committed_give_one_tree() -> Result<(), Box<dyn Error>> {
     let home = TempDir::new()?;
     let (laptop, pushed, ci) = (home.path().join("laptop"), home.path().join("pushed"), home.path().join("ci"));
     fs_err::tokio::create_dir_all(&laptop).await?;
@@ -387,9 +398,13 @@ async fn a_laptop_s_uncommitted_work_and_a_shallow_clone_of_it_committed_give_on
     staged_and_on_disk(&laptop).await?;
     let work = snapshot(home.path(), &laptop, Vec::new()).await.map_err(Trial::from)?;
     git(home.path(), &["clone", "-q", "origin.git", "pushed"]).await?;
-    for path in ["apps/web/index.js", "apps/web/new.js", "apps/web/package.json", "root.txt", "libs/x/lib.js"] {
-        fs_err::tokio::copy(laptop.join(path), pushed.join(path)).await?;
-    }
+    stream::iter(["apps/web/index.js", "apps/web/new.js", "apps/web/package.json", "root.txt", "libs/x/lib.js"])
+        .then(async |path| {
+            fs_err::tokio::copy(laptop.join(path), pushed.join(path)).await?;
+            Ok::<(), io::Error>(())
+        })
+        .try_collect::<()>()
+        .await?;
     git(&pushed, &["-c", "user.name=CI", "-c", "user.email=ci@example.com", "add", "-A"]).await?;
     git(&pushed, &["-c", "user.name=CI", "-c", "user.email=ci@example.com", "commit", "-q", "-m", "work"]).await?;
     git(&pushed, &["push", "-q", "origin", "main"]).await?;
@@ -402,14 +417,12 @@ async fn a_laptop_s_uncommitted_work_and_a_shallow_clone_of_it_committed_give_on
 }
 
 #[tokio::test]
-async fn a_snapshot_limited_by_pathspecs_gives_each_app_s_paths_the_subtrees_a_full_one_gives() -> Result<(), Failure> {
+async fn a_snapshot_limited_by_pathspecs_gives_each_app_s_paths_the_subtrees_a_full_one_gives() -> Result<(), Box<dyn Error>> {
     const FILES: usize = 20_000;
     const PATHS: [&str; 3] = ["apps/web", "libs/x", "root.txt"];
     let home = TempDir::new()?;
     committed(home.path()).await?;
-    for file in 0..FILES {
-        wrote(home.path(), &format!("vendor/{}/{file}.txt", file % 100), file.to_string().as_bytes()).await?;
-    }
+    stream::iter(0..FILES).then(async |file| wrote(home.path(), &format!("vendor/{}/{file}.txt", file % 100), file.to_string().as_bytes()).await).try_collect::<()>().await?;
     git(home.path(), &["add", "-A"]).await?;
     git(home.path(), &["commit", "-q", "-m", "vendor"]).await?;
     staged_and_on_disk(home.path()).await?;
@@ -420,10 +433,14 @@ async fn a_snapshot_limited_by_pathspecs_gives_each_app_s_paths_the_subtrees_a_f
     let full = snapshot(home.path(), home.path(), Vec::new()).await.map_err(Trial::from)?;
     let took = format!("a snapshot over {FILES} files: limited to {} in {:.3} s, whole in {:.3} s\n", PATHS.join(", "), limited_time.as_secs_f64(), started.elapsed().as_secs_f64());
     tokio::io::stdout().write_all(took.as_bytes()).await?;
-    for path in PATHS {
-        let (one, other) = (git(home.path(), &["rev-parse", &format!("{}:{path}", limited.tree)]).await?, git(home.path(), &["rev-parse", &format!("{}:{path}", full.tree)]).await?);
-        assert_eq!(one, other, "`{path}` holds one id in the limited and the whole snapshot");
-    }
+    stream::iter(PATHS)
+        .then(async |path| {
+            let (one, other) = (git(home.path(), &["rev-parse", &format!("{}:{path}", limited.tree)]).await?, git(home.path(), &["rev-parse", &format!("{}:{path}", full.tree)]).await?);
+            assert_eq!(one, other, "`{path}` holds one id in the limited and the whole snapshot");
+            Ok::<(), io::Error>(())
+        })
+        .try_collect::<()>()
+        .await?;
     let outside = git(home.path(), &["ls-tree", "--name-only", &limited.tree.to_string(), "notes"]).await?;
     assert_eq!(
         (outside.as_str(), git(home.path(), &["ls-tree", "--name-only", &full.tree.to_string(), "notes"]).await?.as_str()),
@@ -472,7 +489,7 @@ async fn large_file_committed(folder: &Path) -> io::Result<()> {
 #[case::submodule_url_holding_nul(submodule_url_holding_nul, "apps/sub", SnapshotRefusal::Nul)]
 #[case::unmerged_outside(async |folder: &Path| conflicted(folder, "libs/x/lib.js").await, "libs/x/lib.js", SnapshotRefusal::Unmerged)]
 #[tokio::test]
-async fn a_path_no_builder_can_take_is_refused_by_name(#[case] changed: impl AsyncFn(&Path) -> io::Result<()>, #[case] named: &str, #[case] reason: SnapshotRefusal) -> Result<(), Failure> {
+async fn a_path_no_builder_can_take_is_refused_by_name(#[case] changed: impl AsyncFn(&Path) -> io::Result<()>, #[case] named: &str, #[case] reason: SnapshotRefusal) -> Result<(), Box<dyn Error>> {
     let home = TempDir::new()?;
     let folder = home.path().join("repository");
     fs_err::tokio::create_dir_all(&folder).await?;
@@ -491,7 +508,7 @@ async fn a_path_no_builder_can_take_is_refused_by_name(#[case] changed: impl Asy
 }
 
 #[tokio::test]
-async fn a_submodule_remote_no_connection_reaches_fails_the_snapshot_with_the_command_git_ran() -> Result<(), Failure> {
+async fn a_submodule_remote_no_connection_reaches_fails_the_snapshot_with_the_command_git_ran() -> Result<(), Box<dyn Error>> {
     let home = TempDir::new()?;
     let folder = home.path().join("repository");
     fs_err::tokio::create_dir_all(&folder).await?;
@@ -510,7 +527,7 @@ async fn a_submodule_remote_no_connection_reaches_fails_the_snapshot_with_the_co
 }
 
 #[tokio::test]
-async fn git_daemon_serves_the_snapshot_s_ref_on_loopback_while_held() -> Result<(), Failure> {
+async fn git_daemon_serves_the_snapshot_s_ref_on_loopback_while_held() -> Result<(), Box<dyn Error>> {
     let home = TempDir::new()?;
     let folder = home.path().join("repository");
     fs_err::tokio::create_dir_all(&folder).await?;
@@ -538,7 +555,7 @@ async fn git_daemon_serves_the_snapshot_s_ref_on_loopback_while_held() -> Result
 }
 
 #[tokio::test]
-async fn one_repository_keeps_one_port_across_commands_and_a_second_command_at_once_takes_the_next() -> Result<(), Failure> {
+async fn one_repository_keeps_one_port_across_commands_and_a_second_command_at_once_takes_the_next() -> Result<(), Box<dyn Error>> {
     let home = TempDir::new()?;
     committed(home.path()).await?;
     let taken = snapshot(home.path(), home.path(), Vec::new()).await.map_err(Trial::from)?;
@@ -557,7 +574,7 @@ async fn one_repository_keeps_one_port_across_commands_and_a_second_command_at_o
 }
 
 #[tokio::test]
-async fn a_file_taken_from_the_disk_states_the_size_of_the_blob_git_stores() -> Result<(), Failure> {
+async fn a_file_taken_from_the_disk_states_the_size_of_the_blob_git_stores() -> Result<(), Box<dyn Error>> {
     let home = TempDir::new()?;
     committed(home.path()).await?;
     crlf_under_autocrlf(home.path()).await?;
@@ -572,14 +589,19 @@ async fn a_file_taken_from_the_disk_states_the_size_of_the_blob_git_stores() -> 
 }
 
 #[tokio::test]
-async fn a_folder_outside_git_is_taken_under_its_ignore_files_into_a_repository_the_engine_keeps() -> Result<(), Failure> {
+async fn a_folder_outside_git_is_taken_under_its_ignore_files_into_a_repository_the_engine_keeps() -> Result<(), Box<dyn Error>> {
     let (engine, home) = (TempDir::new()?, TempDir::new()?);
     let (folder, copy) = (home.path().join("folder"), home.path().join("copy"));
-    for root in [&folder, &copy] {
-        for (path, bytes) in [("apps/web/index.js", "console.log('web')\n"), ("apps/web/debug.log", "ignored\n"), (".gitignore", "*.log\n"), ("root.txt", "root\n")] {
-            wrote(root, path, bytes.as_bytes()).await?;
-        }
-    }
+    stream::iter([&folder, &copy])
+        .then(async |root| {
+            stream::iter([("apps/web/index.js", "console.log('web')\n"), ("apps/web/debug.log", "ignored\n"), (".gitignore", "*.log\n"), ("root.txt", "root\n")])
+                .then(|(path, bytes)| wrote(root, path, bytes.as_bytes()))
+                .try_collect::<()>()
+                .await?;
+            Ok::<(), io::Error>(())
+        })
+        .try_collect::<()>()
+        .await?;
     git(&copy, &["init", "-q"]).await?;
     git(&copy, &["add", "-A"]).await?;
     let want = git(&copy, &["write-tree"]).await?;
@@ -597,7 +619,7 @@ async fn a_folder_outside_git_is_taken_under_its_ignore_files_into_a_repository_
 #[case::named_paths(&["web"], &["apps/web"])]
 #[case::the_whole_folder(&[], &["apps"])]
 #[tokio::test]
-async fn a_folder_below_a_repository_s_root_takes_its_paths_inside_that_repository(#[case] pathspecs: &[&str], #[case] inside: &[&str]) -> Result<(), Failure> {
+async fn a_folder_below_a_repository_s_root_takes_its_paths_inside_that_repository(#[case] pathspecs: &[&str], #[case] inside: &[&str]) -> Result<(), Box<dyn Error>> {
     let home = TempDir::new()?;
     let folder = home.path().join("repository");
     fs_err::tokio::create_dir_all(&folder).await?;
@@ -618,7 +640,7 @@ async fn a_folder_below_a_repository_s_root_takes_its_paths_inside_that_reposito
 #[case::listening_on_every_address(Ipv4Addr::UNSPECIFIED, true)]
 #[case::bound_and_not_yet_listening(Ipv4Addr::LOCALHOST, false)]
 #[tokio::test]
-async fn a_port_another_socket_holds_under_so_reuseport_passes_the_repository_to_the_next_port_of_the_range(#[case] address: Ipv4Addr, #[case] listening: bool) -> Result<(), Failure> {
+async fn a_port_another_socket_holds_under_so_reuseport_passes_the_repository_to_the_next_port_of_the_range(#[case] address: Ipv4Addr, #[case] listening: bool) -> Result<(), Box<dyn Error>> {
     let home = TempDir::new()?;
     committed(home.path()).await?;
     let taken = snapshot(home.path(), home.path(), Vec::new()).await.map_err(Trial::from)?;

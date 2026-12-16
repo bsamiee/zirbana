@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::{io, thread};
 
+use futures::{StreamExt as _, TryStreamExt as _, stream};
 use serde_json::json;
 use tempfile::TempDir;
 use zirbana_document::{Name, Os, Scope, Subject};
@@ -42,9 +43,7 @@ async fn applied(home: &Path, backend: &str, rows: &serde_json::Value) -> io::Re
     let observation = observation.map_err(|failed| io::Error::other(format!("{failed:?}")))?;
     let stages = planned(Os::Macos, &prefixed(&named, &environment), home, &wanted, &observation, &Subject::Local);
     let plan = stages.map_err(|failed| io::Error::other(format!("{failed:?}")))?.into_iter().flatten().collect::<Vec<_>>();
-    for change in &plan {
-        changed(Endpoint::Here(Os::Macos), home, change).await.map_err(io::Error::other)?;
-    }
+    stream::iter(&plan).then(|change| changed(Endpoint::Here(Os::Macos), home, change)).try_collect::<()>().await.map_err(io::Error::other)?;
     Ok(plan)
 }
 
@@ -90,7 +89,7 @@ async fn a_daemon_is_loaded_left_reloaded_after_a_hand_edit_and_removed_with_its
 
     let removal = change(LABEL, removed(&files));
     assert_eq!(applied(path, BACKEND, &json!([])).await?, vec![removal], "a job no row wants is removed with its file");
-    assert_eq!(settled(Os::Macos, Scope::User, LABEL, |status| *status == Status::Unloaded).await?, Status::Unloaded, "the removed job is unloaded");
+    assert_eq!(settled(Os::Macos, Scope::User, LABEL, |&status| status == Status::Unloaded).await?, Status::Unloaded, "the removed job is unloaded");
     assert!(!fs_err::tokio::try_exists(&file).await?, "the removed job's file is gone");
     assert_eq!(applied(path, BACKEND, &json!([])).await?, vec![], "nothing is left to remove");
     Ok(())
@@ -127,7 +126,7 @@ async fn a_manual_daemon_is_written_unloaded_reloaded_once_started_by_hand_and_r
     assert_eq!(overridden(LABEL).await?, None, "neither the write nor the reload enables or disables the manual job");
 
     assert_eq!(applied(path, BACKEND, &json!([])).await?, vec![change(LABEL, removed(&files))], "its row's removal removes its file");
-    assert_eq!(settled(Os::Macos, Scope::User, LABEL, |status| *status == Status::Unloaded).await?, Status::Unloaded, "the removed manual job is unloaded");
+    assert_eq!(settled(Os::Macos, Scope::User, LABEL, |&status| status == Status::Unloaded).await?, Status::Unloaded, "the removed manual job is unloaded");
     assert!(!fs_err::tokio::try_exists(&file).await?, "the removed manual job's file is gone");
     assert_eq!(applied(path, BACKEND, &json!([])).await?, vec![], "nothing is left to remove");
     Ok(())
@@ -145,7 +144,7 @@ async fn a_running_job_whose_list_a_person_deleted_is_booted_out_by_a_plan_that_
     assert_matches!(settled(Os::Macos, Scope::User, LABEL, |status| matches!(status, Status::Running { pid: _ })).await?, Status::Running { pid: _ }, "the loaded job runs");
     fs_err::tokio::remove_file(&file).await?;
     assert_eq!(applied(path, BACKEND, &json!([])).await?, vec![change(LABEL, Act::Remove([].into()))], "a listed job no file holds is removed");
-    assert_eq!(settled(Os::Macos, Scope::User, LABEL, |status| *status == Status::Unloaded).await?, Status::Unloaded, "the removal boots out its job");
+    assert_eq!(settled(Os::Macos, Scope::User, LABEL, |&status| status == Status::Unloaded).await?, Status::Unloaded, "the removal boots out its job");
     assert_eq!(applied(path, BACKEND, &json!([])).await?, vec![], "nothing is left to remove");
     Ok(())
 }
@@ -186,7 +185,7 @@ async fn an_uploaded_binary_is_copied_reloaded_when_its_source_changes_and_remov
     assert!(!fs_err::tokio::try_exists(&folder).await?, "the reload takes the folder of a copy no row uploads");
 
     assert_eq!(applied(path, BACKEND, &json!([])).await?, vec![change(LABEL, removed(&files))], "its row's removal removes its job");
-    assert_eq!(settled(Os::Macos, Scope::User, LABEL, |status| *status == Status::Unloaded).await?, Status::Unloaded, "the removed job is unloaded");
+    assert_eq!(settled(Os::Macos, Scope::User, LABEL, |&status| status == Status::Unloaded).await?, Status::Unloaded, "the removed job is unloaded");
     assert!(!fs_err::tokio::try_exists(&folder).await?, "the removal takes its folder of uploads with it");
     Ok(())
 }

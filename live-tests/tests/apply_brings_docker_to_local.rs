@@ -74,7 +74,7 @@ async fn plan(docker: &Docker, document: &Document) -> Result<Planned, Unapplied
     let project = project(&document.backend, &Name::try_new("local").map_err(io::Error::other)?);
     let (seen, gateway, now) = (observe_project(docker, &project, BOUND).await.map_err(Unapplied::Observed)?, observe_daemon(docker).await?.gateway, Timestamp::now());
     let pulls = read_manifests(containers.iter().map(|container| &container.image), &AuthConfig::default(), BOUND).await.map_err(Unapplied::Read)?;
-    let answered = resolve_images(pulls.iter().map(|(reference, pull)| (*reference, pull)), Ok(AuthConfig::default()))?;
+    let answered = resolve_images(pulls.iter().map(|(&reference, pull)| (reference, pull)), Ok(AuthConfig::default()))?;
     let wanting = containers.iter().map(|container| {
         let image = answered.get(&container.image).ok_or_else(|| Unapplied::Imageless(container.image.clone()))?;
         Ok::<_, Unapplied>(wanted(&project, container, gateway, &image.selector(), now, &seen.containers, &BTreeMap::new())?)
@@ -102,14 +102,10 @@ async fn cleared(case: &str) -> io::Result<()> {
     let named = format!("name=^/zirbana\\.zirbana-trial-{case}\\.local\\.");
     let containers = [cli(&["ps", "--all", "--quiet", "--filter", &label]).await?, cli(&["ps", "--all", "--quiet", "--filter", &named]).await?].concat();
     let containers = containers.split_whitespace().collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
-    if !containers.is_empty() {
-        cli(&[["rm", "--force", "--volumes"].as_slice(), &containers].concat()).await?;
-    }
+    futures::future::OptionFuture::from((!containers.is_empty()).then(async || cli(&[["rm", "--force", "--volumes"].as_slice(), &containers].concat()).await)).await.transpose()?;
     let networks = cli(&["network", "ls", "--quiet", "--filter", &label]).await?;
     let networks = networks.split_whitespace().collect::<Vec<_>>();
-    if !networks.is_empty() {
-        cli(&[["network", "rm"].as_slice(), &networks].concat()).await?;
-    }
+    futures::future::OptionFuture::from((!networks.is_empty()).then(async || cli(&[["network", "rm"].as_slice(), &networks].concat()).await)).await.transpose()?;
     Ok(())
 }
 
@@ -147,9 +143,9 @@ async fn apply_creates_recreates_updates_and_removes_until_its_plan_is_empty() -
     let run = Box::pin(async {
         let Planned { acquisitions, steps } = plan(&docker, &first).await?;
         let read = match &acquisitions {
-            [Image { name: _, digest, source: _ }] => digest.clone(),
-            _ => return Err(Unapplied::Unacquired(acquisitions.clone())),
-        };
+            [Image { name: _, digest, source: _ }] => Ok(digest.clone()),
+            _ => Err(Unapplied::Unacquired(acquisitions.clone())),
+        }?;
         carried(&docker, Planned { acquisitions, steps }).await.map_err(Unapplied::Drivers)?;
         let pulled = docker.inspect_image(TAG).await?.repo_digests.unwrap_or_default();
         let made = (inspected("search").await?, inspected("cache").await?, inspected("temp").await?);
@@ -235,9 +231,7 @@ async fn image_written_with_no_tag_is_pulled_at_latest_alone() -> Result<(), Box
     let unpulled = async || {
         let images = cli(&["images", "--quiet", "--filter", &reference]).await?;
         let images = images.split_whitespace().collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
-        if !images.is_empty() {
-            cli(&[["rmi", "--force"].as_slice(), &images].concat()).await?;
-        }
+        futures::future::OptionFuture::from((!images.is_empty()).then(async || cli(&[["rmi", "--force"].as_slice(), &images].concat()).await)).await.transpose()?;
         io::Result::Ok(())
     };
     unpulled().await?;

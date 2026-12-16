@@ -42,23 +42,25 @@ pub fn placed(document: &Document, environment: &Environment) -> Result<Placemen
     fn routes<'document>(document: &'document Document, environment: &'document Environment) -> (Vec<Routed>, impl Iterator<Item = Refusal>) {
         let Document { schema: _, backend: _, network: _, forms: _, local: _, apps, environments, timeout: _ } = document;
         let key = |stated: &Routed| Subject::from(Row::Route { zone: stated.zone.clone(), subdomain: stated.subdomain.clone(), path: None });
+        let address = |of: &Environment, route: Route| match answered(of, &route) {
+            Ok(name) => (name.map(|(zone, subdomain)| Routed { zone, subdomain, route }), Vec::new()),
+            Err(refused) => (None, vec![refused]),
+        };
         let hosted = |of: &Environment| {
-            let address = |route: Route| match answered(of, &route) {
-                Ok(name) => (name.map(|(zone, subdomain)| Routed { zone, subdomain, route }), Vec::new()),
-                Err(refused) => (None, vec![refused]),
-            };
             let ported = runs(apps, of).into_iter().filter_map(|app| match &app.processes.iter().filter(|(_, process)| process.port.is_some()).collect::<Vec<_>>() {
                 [(process, _)] => Some(Route { target: Target::Process(ProcessReference { app: app.id.clone(), process: (*process).clone() }), .. }),
                 [] | [_, _, ..] => None,
             });
-            let (stated, unstated) = split(of.routes.iter().cloned().map(&address));
+            let (mut stated, mut unstated) = split(of.routes.iter().cloned().map(|route| address(of, route)));
             let addressed = stated.iter().map(key).collect::<BTreeSet<_>>();
             let (derived, underived) = split(ported.map(|route| {
-                let (at, refused) = address(route);
+                let (at, refused) = address(of, route);
                 (at.filter(|held| !addressed.contains(&key(held))), refused)
             }));
             let held = iter::chain(addressed, derived.iter().map(key)).collect::<Vec<_>>();
-            (held, iter::chain(stated, derived).collect::<Vec<_>>(), iter::chain(unstated, underived).collect::<Vec<_>>())
+            stated.extend(derived);
+            unstated.extend(underived);
+            (held, stated, unstated)
         };
         let within = Subject::from(&environment.id);
         let (held, routes, refused) = hosted(environment);
@@ -81,9 +83,9 @@ pub fn placed(document: &Document, environment: &Environment) -> Result<Placemen
         })
     }
     let within = Subject::from(&environment.id);
-    let backend = twice(Subject::Backend, Field::Forms, document.forms.iter().map(|form| zirbana_document::hosted(*form).serves));
-    let forms = twice(within.clone(), Field::Forms, environment.forms.iter().map(|form| zirbana_document::hosted(*form).serves));
-    let members = twice(within.clone(), Field::Members, environment.members.iter().map(|stated| Served::Category(membered(*stated).0)));
+    let backend = twice(Subject::Backend, Field::Forms, document.forms.iter().map(|&form| zirbana_document::hosted(form).serves));
+    let forms = twice(within.clone(), Field::Forms, environment.forms.iter().map(|&form| zirbana_document::hosted(form).serves));
+    let members = twice(within.clone(), Field::Members, environment.members.iter().map(|&stated| Served::Category(membered(stated).0)));
     let doubled = iter::chain(backend, forms).chain(members);
     let here = runs(&document.apps, environment);
     let (processes, running) = processes(environment, &here);
@@ -149,7 +151,7 @@ pub(crate) fn runs<'document>(apps: &'document [App], environment: &Environment)
 }
 
 pub(crate) fn serving(members: &[MemberOverride], category: Category) -> (Category, Member) {
-    members.iter().map(|stated| membered(*stated)).find(|(of, _)| *of == category).unwrap_or_else(|| interface(category).instance)
+    members.iter().copied().map(membered).find(|(of, _)| *of == category).unwrap_or_else(|| interface(category).instance)
 }
 
 pub(crate) const fn membered(stated: MemberOverride) -> (Category, Member) {

@@ -8,6 +8,7 @@ use std::io;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 
+use futures::{StreamExt as _, TryStreamExt as _, stream};
 use serde_json::json;
 use zirbana_document::{Name, Os, Scope};
 use zirbana_plan::EngineHome;
@@ -19,14 +20,20 @@ use crate::support::{daemon, daemons};
 async fn each_unqualified_program_is_the_first_file_its_scope_runs() -> io::Result<()> {
     let root = tempfile::Builder::new().prefix("zirbana-trial-path-").tempdir()?;
     let at = |folder: &str| root.path().join(folder);
-    for (folder, mode) in [("locked", 0o755), ("nested/syncd", 0o755), ("plain", 0o755), ("others", 0o755), ("bin", 0o755)] {
-        fs_err::tokio::create_dir_all(at(folder)).await?;
-        fs_err::tokio::set_permissions(at(folder), Permissions::from_mode(mode)).await?;
-    }
-    for (file, mode) in [("locked/syncd", 0o755), ("plain/syncd", 0o644), ("others/syncd", 0o011), ("bin/syncd", 0o755)] {
-        fs_err::tokio::write(at(file), "#!/bin/sh\n").await?;
-        fs_err::tokio::set_permissions(at(file), Permissions::from_mode(mode)).await?;
-    }
+    stream::iter([("locked", 0o755), ("nested/syncd", 0o755), ("plain", 0o755), ("others", 0o755), ("bin", 0o755)])
+        .then(async |(folder, mode)| {
+            fs_err::tokio::create_dir_all(at(folder)).await?;
+            fs_err::tokio::set_permissions(at(folder), Permissions::from_mode(mode)).await
+        })
+        .try_collect::<()>()
+        .await?;
+    stream::iter([("locked/syncd", 0o755), ("plain/syncd", 0o644), ("others/syncd", 0o011), ("bin/syncd", 0o755)])
+        .then(async |(file, mode)| {
+            fs_err::tokio::write(at(file), "#!/bin/sh\n").await?;
+            fs_err::tokio::set_permissions(at(file), Permissions::from_mode(mode)).await
+        })
+        .try_collect::<()>()
+        .await?;
     fs_err::tokio::set_permissions(at("locked"), Permissions::from_mode(0o000)).await?;
     let folders = ["locked", "nested", "plain", "others", "bin"].map(|folder| at(folder).display().to_string()).join(":");
     let rows = json!([
@@ -54,11 +61,14 @@ async fn a_write_and_a_removal_with_no_manager_change_the_files_alone() -> io::R
         (timed.as_str(), timer(Os::Linux, EngineHome::User(path)).map_err(io::Error::other)?),
         ("zirbana.zirbana-trial-path.local.sync", files(Os::Linux, &prefix, &manual, path).map_err(io::Error::other)?),
     ];
-    for (name, files) in &writes {
-        changed(Endpoint::Here(Os::Linux), path, &Change { name: (*name).to_owned(), scope: Scope::User, act: Act::Write(files.clone()), upload: None, ready: None })
-            .await
-            .map_err(io::Error::other)?;
-    }
+    stream::iter(&writes)
+        .then(async |(name, files)| {
+            changed(Endpoint::Here(Os::Linux), path, &Change { name: (*name).to_owned(), scope: Scope::User, act: Act::Write(files.clone()), upload: None, ready: None })
+                .await
+                .map_err(io::Error::other)
+        })
+        .try_collect::<()>()
+        .await?;
     let folders = [".config/systemd/user", ".zirbana/daemons", ".zirbana/logs"].map(|folder| path.join(folder));
     let listed = move || -> io::Result<BTreeMap<PathBuf, u32>> {
         let entries = folders.iter().map(fs_err::read_dir).collect::<io::Result<Vec<_>>>()?;
@@ -68,14 +78,21 @@ async fn a_write_and_a_removal_with_no_manager_change_the_files_alone() -> io::R
     let want = iter::chain(units.map(|(file, mode)| (path.join(".config/systemd/user").join(file), mode)), [(path.join(".zirbana/daemons/zirbana.zirbana-trial-path.local.sync.env"), 0o600)]);
     let written = tokio::task::spawn_blocking(listed.clone()).await.map_err(io::Error::from)??;
     assert_eq!(written, want.collect(), "each file at its mode, the `logs` folder made, and no staged file left");
-    for (file, held) in writes.iter().flat_map(|(_, files)| files) {
-        assert_eq!(fs_err::tokio::read(file).await?, held.bytes, "the written bytes of {}", file.display());
-    }
-    for (name, files) in &writes {
-        changed(Endpoint::Here(Os::Linux), path, &Change { name: (*name).to_owned(), scope: Scope::User, act: Act::Remove(files.keys().cloned().collect()), upload: None, ready: None })
-            .await
-            .map_err(io::Error::other)?;
-    }
+    stream::iter(writes.iter().flat_map(|(_, files)| files))
+        .then(async |(file, held)| {
+            assert_eq!(fs_err::tokio::read(file).await?, held.bytes, "the written bytes of {}", file.display());
+            Ok::<(), io::Error>(())
+        })
+        .try_collect::<()>()
+        .await?;
+    stream::iter(&writes)
+        .then(async |(name, files)| {
+            changed(Endpoint::Here(Os::Linux), path, &Change { name: (*name).to_owned(), scope: Scope::User, act: Act::Remove(files.keys().cloned().collect()), upload: None, ready: None })
+                .await
+                .map_err(io::Error::other)
+        })
+        .try_collect::<()>()
+        .await?;
     assert_eq!(tokio::task::spawn_blocking(listed).await.map_err(io::Error::from)??, BTreeMap::new(), "a removal removes each file it names");
     Ok(())
 }

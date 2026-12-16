@@ -30,19 +30,25 @@ where P: AsRef<Path> {
 
 pub async fn read(docker: &Docker, container: &str, path: &str) -> Result<Option<Vec<u8>>, DockerError> {
     let options = DownloadFromContainerOptions { path: path.to_owned() };
-    let Some(archive) = gone(docker.download_from_container(container, Some(options)).map_ok(|chunk| chunk.to_vec()).try_concat().await)? else { return Ok(None) };
-    let mut archive = tar::Archive::new(archive.as_slice());
-    let mut entry = archive.entries()?.next().ok_or_else(|| DockerError::Unarchived { container: container.to_owned(), path: path.to_owned() })??;
-    let mut bytes = Vec::new();
-    entry.read_to_end(&mut bytes)?;
-    Ok(Some(bytes))
+    gone(docker.download_from_container(container, Some(options)).map_ok(|chunk| chunk.to_vec()).try_concat().await)?
+        .map(|archive| {
+            let mut archive = tar::Archive::new(archive.as_slice());
+            let mut entry = archive.entries()?.next().ok_or_else(|| DockerError::Unarchived { container: container.to_owned(), path: path.to_owned() })??;
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        })
+        .transpose()
 }
 
 pub async fn written(docker: &Docker, container: &str, path: &str, (uid, gid): (u32, u32), bytes: &[u8]) -> Result<(), DockerError> {
     async fn executed(docker: &Docker, container: &str, command: &[&str]) -> Result<(), DockerError> {
         let config = ExecConfig { attach_stderr: Some(true), user: Some("0".to_owned()), cmd: Some(command.iter().map(|&word| word.to_owned()).collect()), ..ExecConfig::default() };
         let CreateExecResults { id } = docker.create_exec(container, config).await?;
-        let StartExecResults::Attached { output, input: _ } = docker.start_exec(&id, None).await? else { return Err(DockerError::Unanswered { subject: id }) };
+        let output = match docker.start_exec(&id, None).await? {
+            StartExecResults::Attached { output, input: _ } => Ok(output),
+            StartExecResults::Detached => Err(DockerError::Unanswered { subject: id.clone() }),
+        }?;
         let said = output.map_ok(|logged| logged.into_bytes().to_vec()).try_concat().await?;
         let line = || format!("{command:?}");
         match docker.inspect_exec(&id).await?.exit_code {

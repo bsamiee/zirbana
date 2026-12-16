@@ -13,12 +13,12 @@ doctest = false # No doc comment holds an example to run
 bench   = false # No benchmark exists, so no harness builds
 
 [features]
-postgres = ["dep:futures", "dep:jiff-sqlx", "dep:sqlx"] # The PostgreSQL store: its migrations, a queue's lease and settle, a stream group's entries, sends gathered by one task, the mover's steps with no bound, and one pool per runtime and URL over TLS where its `sslmode` asks
+postgres = ["dep:jiff-sqlx", "dep:sqlx"] # The PostgreSQL store: its migrations, a queue's lease and settle, a stream group's entries, sends gathered by one task, the mover's steps with no bound, and one pool per runtime and URL over TLS where its `sslmode` asks
 
 [dependencies]
 croner.workspace = true
 derive_more.workspace = true
-futures = { workspace = true, optional = true, features = ["alloc"] }
+futures = { workspace = true, features = ["alloc"] }
 jiff = { workspace = true, features = ["serde", "std"] }
 jiff-sqlx = { workspace = true, optional = true }
 md-5.workspace = true

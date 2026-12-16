@@ -22,14 +22,14 @@ zirbana-deployment = { path = "crates/reconciliation/deployment" }
 zirbana-docker = { path = "crates/containers/docker" }
 zirbana-document = { path = "crates/interface/document" }
 zirbana-image = { path = "crates/containers/image" }
-zirbana-plan = { path = "crates/reconciliation/plan" }
 zirbana-machine = { path = "crates/hosts/machine" }
+zirbana-plan = { path = "crates/reconciliation/plan" }
 zirbana-session = { path = "crates/interface/session" }
 zirbana-shares = { path = "crates/reconciliation/shares" }
 zirbana-ssh = { path = "crates/hosts/ssh" }
+zirbana-state = { path = "crates/reconciliation/state" }
 zirbana-supervisor = { path = "crates/hosts/supervisor" }
 zirbana-vendors = { path = "crates/integrations/vendors" }
-zirbana-state = { path = "crates/reconciliation/state" }
 zirbana-worker = { path = "crates/background-work/worker" }
 zirbana-worker-tests = { path = "tests/background-work/worker" }
 
@@ -320,7 +320,6 @@ string_slice = "deny"  # `&text[a..b]` byte-index slices panicking off a char bo
 
 # --- [OWNERSHIP]
 
-clone_on_ref_ptr = "deny"  # `.clone()` on `Rc`, `Arc`, and `Weak`, `Arc::clone(&x)` names the shared handle it copies
 empty_drop = "deny"  # Empty `Drop` impls, removals delete every mention
 mem_forget = "deny"  # `mem::forget` on values with destructors, release runs on every path
 rc_buffer = "deny"  # `Rc` or `Arc` over growable buffers, shared values publish as immutable `str` or slices
@@ -369,10 +368,14 @@ manual_assert = "allow"  # Rewrites flagged `panic!` calls into run-time asserti
 missing_errors_doc = "allow"  # Names and types state each contract in place of doc comments
 missing_panics_doc = "allow"  # Names and types state each contract in place of doc comments
 multiple_crate_versions = "allow"  # Resolves the whole dependency graph once per crate checked, for splits upstream releases own
+needless_for_each = "allow"  # Demands `for` over a `for_each` closure, where traversal stays one adapter chain
 option_if_let_else = "allow"  # Rewrites `match` and `if let` over `Option` into `map_or` or `map_or_else`, control flow selects by pattern matching result cases
+or_fun_call = "allow"  # Wraps a cheap eager value in a closure, one more level for Dylint `NESTED_LOGIC`
 redundant_field_names = "allow"  # Flags `field: field` literals, rustfmt `use_field_init_shorthand` rewrites each
 redundant_pub_crate = "allow"  # Demands `pub` on items in private modules where rustc `unreachable_pub` demands `pub(crate)`
+semicolon_if_nothing_returned = "allow"  # Demands `;` after unit expressions, turning closures rustfmt braces into statements
 significant_drop_tightening = "allow"  # Demands `drop` of lock guards before scope end, acquisition and release pair in one resource scope
+single_match_else = "allow"  # Rewrites a two-arm `match` into `if let .. else`, where `match` states the pattern and its other arm
 too_many_lines = "allow"  # Caps functions at 100 lines, data dependency decides composition in place of line count
 type_complexity = "allow"  # Scores nested generic types and asks for an alias or struct naming one instantiation, a signature states its type in place
 
@@ -412,7 +415,7 @@ missing_crate_level_docs = "allow"  # Asks for `//!` docs atop every crate, name
 # --- [DYLINT]
 
 [workspace.metadata.dylint]
-libraries = [{ git = "https://github.com/bsamiee/Rasm", rev = "887566c9e9ee19accc23ae1dc1424206c1296985", pattern = "tools/dylint" }]
+libraries = [{ git = "https://github.com/bsamiee/Rasm", rev = "afea4cb33c118862ff4c3bb93a202c580552414f", pattern = "products/developer/dylint/taraz" }]
 
 # --- [PROFILES] -------------------------------------------------------------------------
 
@@ -429,8 +432,8 @@ codegen-units = 1
 
 [profile.dist]  # The engine binary each registry package holds
 inherits = "release"
-panic = "abort"
 overflow-checks = true
+panic = "abort"
 
 # --- [PATCHES] --------------------------------------------------------------------------
 # `sqlx` at the commit that holds one `hashbrown` and builds on every target, until the first release past 0.9.1, before a first publish.

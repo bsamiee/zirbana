@@ -1,4 +1,4 @@
-use core::{fmt, iter};
+use core::fmt;
 use std::collections::BTreeSet;
 
 use genco::lang::rust;
@@ -82,7 +82,7 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
             let held = Field { doc: format!("/// Property `{property}`."), name: field.clone(), typed, built: quote!($(&field)?), hidden };
             (held, Reading { name: field, read: reading })
         });
-        let (read, readings): (Vec<_>, Vec<_>) = read.unzip();
+        let (mut fields, readings): (Vec<_>, Vec<_>) = read.unzip();
         let addressed = matches!(need.category, Category::ObjectStorage).then(|| Field {
             doc: "/// Path-style addressing, which an S3 client takes at any host name.".to_owned(),
             name: "force_path_style".to_owned(),
@@ -90,7 +90,7 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
             built: quote!(true),
             hidden: false,
         });
-        let fields = iter::chain(read, addressed).collect::<Vec<_>>();
+        fields.extend(addressed);
         let names = valued(need).map(|valued| quoted(valued.property.to_string()));
         let count = readings.len().to_string();
         quote! {
@@ -116,7 +116,7 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
     }
     let name = app.id.name();
     let given = given(app).collect::<Vec<_>>();
-    let ((needs, readings), fixtures): ((Vec<_>, Vec<_>), Vec<_>) = given
+    let ((mut entries, mut readings), fixtures): ((Vec<_>, Vec<_>), Vec<_>) = given
         .iter()
         .map(|(key, need)| {
             let typed = record(need.category, need.client_type);
@@ -137,9 +137,9 @@ pub fn written(app: &App) -> Result<String, fmt::Error> {
         let held = Field { doc: format!("/// Setting `{key}`, read from `{variable}`."), name: field.clone(), typed: quote!(String), built: quote!($(&field)?), hidden };
         (held, Reading { name: field, read: quote!(read.text($(quoted(variable.to_string())))) })
     });
-    let (set, settings): (Vec<_>, Vec<_>) = set.unzip();
-    let entries = iter::chain(needs, set).collect::<Vec<_>>();
-    let readings = iter::chain(readings, settings).collect::<Vec<_>>();
+    let (fields, values): (Vec<_>, Vec<_>) = set.unzip();
+    entries.extend(fields);
+    readings.extend(values);
     let words = given.iter().flat_map(|(_, need)| valued(need).map(|valued| (valued.read, need.member))).filter_map(|(read, member)| match read {
         PropertyType::Word => Some((AsUpperCamelCase(member.to_string()).to_string(), member)),
         PropertyType::Text | PropertyType::Port | PropertyType::Flag => None,

@@ -27,7 +27,7 @@ fn ran(definition: &str, command: &[&str], variables: &[(&str, &str)]) -> io::Re
     fs_err::write(root.path().join("backend.ts"), definition.replace("<version>", env!("CARGO_PKG_VERSION")))?;
     let output = Command::new(env!("CARGO_BIN_FILE_ZIRBANA_CLI_zirbana"))
         .args(command)
-        .current_dir(root.path())
+        .current_dir(&root)
         .env("HOME", home.path())
         .env_remove("ZIRBANA_LOG")
         .env_remove(zirbana_document::doppler::TOKEN)

@@ -3,14 +3,10 @@ use core::num::{NonZero, TryFromIntError};
 
 use nonempty_collections::{NEBTreeMap, NEBTreeSet, NEVec, nev};
 use rstest::rstest;
-use zirbana_document::{Category, Document, DocumentError, Domain, HttpPath, Id, Kind, Member, Name, ProcessReference, Refusal, Restart, Route, Row, Size, Start, Subject, Target, ZoneId};
-use zirbana_plan::{Hosting, Instance, Keep, Placed, Placement, Routed, Run, placed};
+use zirbana_document::{Category, Document, DocumentError, Domain, HttpPath, Id, Keep, Kind, Member, Name, ProcessReference, Refusal, Restart, Route, Row, Size, Start, Subject, Target, ZoneId};
+use zirbana_plan::{Hosting, Instance, Placed, Placement, Routed, Run, placed};
 
 use crate::document::{decode, thing};
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-type Outcome = Result<(), Failure>;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -89,7 +85,7 @@ fn environment_answers_its_stated_routes_and_one_derived_for_an_app_of_one_porte
     #[case] processes: &str,
     #[case] stated: &str,
     #[case] want: &[(Option<&str>, Option<&str>, Option<&str>, Option<&str>)],
-) -> Outcome {
+) -> Result<(), Failure> {
     let production = environment("production", &format!("{zone}{}{SEARCH}{stated}", machines(&["web"])));
     let document = backend(&[app("portfolio", &format!(r#","processes":{processes}"#))], &[production])?;
     let expected = |(container, subdomain, path, host): &(Option<&str>, Option<&str>, Option<&str>, Option<&str>)| -> Result<Routed, Refusal> {
@@ -121,7 +117,12 @@ fn environment_answers_its_stated_routes_and_one_derived_for_an_app_of_one_porte
     None,
     &[]
 )]
-fn address_held_twice_with_a_derived_route_is_refused_by_each_environment_holding_it(#[case] resize: &str, #[case] production: &str, #[case] staging: Option<&str>, #[case] by: &[&str]) -> Outcome {
+fn address_held_twice_with_a_derived_route_is_refused_by_each_environment_holding_it(
+    #[case] resize: &str,
+    #[case] production: &str,
+    #[case] staging: Option<&str>,
+    #[case] by: &[&str],
+) -> Result<(), Failure> {
     let apps = [app("portfolio", r#","processes":{"web":{"port":3000}}"#), app("resize", resize)];
     let stage = staging.map(|fields| environment("staging", &format!("{ZONE}{}{SEARCH}{fields}", machines(&["stage"]))));
     let environments = iter::chain([environment("production", &format!("{ZONE}{}{SEARCH}{production}", machines(&["web"])))], stage).collect::<Vec<_>>();
@@ -140,13 +141,13 @@ fn address_held_twice_with_a_derived_route_is_refused_by_each_environment_holdin
 #[case::on_alone_once_on_each_machine_it_names("", &["web", "box"], &[("box", 1), ("web", 1)])]
 #[case::more_copies_than_machines_the_rest_to_the_first_by_name(r#","replicas":7"#, &["edge", "web", "box"], &[("box", 3), ("edge", 2), ("web", 2)])]
 #[case::fewer_copies_than_machines_on_the_first_by_name(r#","replicas":2"#, &[], &[("box", 1), ("edge", 1)])]
-fn copies_spread_as_a_total_over_the_machines_a_place_row_counts(#[case] replicas: &str, #[case] on: &[&str], #[case] want: &[(&str, usize)]) -> Outcome {
+fn copies_spread_as_a_total_over_the_machines_a_place_row_counts(#[case] replicas: &str, #[case] on: &[&str], #[case] want: &[(&str, usize)]) -> Result<(), Failure> {
     let named = on.iter().map(|name| format!(r#""machine:{name}""#)).collect::<Vec<_>>();
     let on_field = if named.is_empty() { String::new() } else { format!(r#","on":[{}]"#, named.join(",")) };
     let row = format!(r#","place":[{{"thing":{{"app":"app:portfolio","process":"work"}}{on_field}{replicas}}}]"#);
     let document = backend(&[app("portfolio", r#","processes":{"work":{}}"#)], &[environment("production", &format!("{}{row}", machines(&["web", "edge", "box"])))])?;
     let spread = placements(&document).map_err(Failure::Resolved)?.into_iter().flat_map(|placement| placement.processes).map(|run| run.on).collect::<Vec<_>>();
-    let counts = want.iter().map(|(name, count)| Ok((machine(name)?, NonZero::try_from(*count)?))).collect::<Result<_, Failure>>()?;
+    let counts = want.iter().map(|&(name, count)| Ok((machine(name)?, NonZero::try_from(count)?))).collect::<Result<_, Failure>>()?;
     assert_eq!(spread, vec![NEBTreeMap::try_from_map(counts).ok_or(Failure::Unplaced)?], "replicas {replicas} over {on:?}");
     Ok(())
 }
@@ -158,8 +159,8 @@ fn copies_spread_as_a_total_over_the_machines_a_place_row_counts(#[case] replica
         process: reference("portfolio", "work")?,
         entry: Some(nev!["dist/work.js".to_owned()]),
         memory: Some(Size(const { NonZero::new(536_870_912).unwrap() })),
-        cpus: NonZero::new(2),
-        gpus: NonZero::new(1),
+        cpus: Some(const { NonZero::new(2).unwrap() }),
+        gpus: Some(NonZero::<u16>::MIN),
         on: NEBTreeMap::new(machine("web")?, NonZero::<usize>::MIN),
         keep: Keep { start: Start::Boot, restart: Restart::Always, .. },
     })
@@ -188,7 +189,7 @@ fn copies_spread_as_a_total_over_the_machines_a_place_row_counts(#[case] replica
         keep: Keep { start: Start::Boot, restart: Restart::Always, .. },
     })
 )]
-fn process_runs_as_its_writer_states_each_copy(#[case] processes: &str, #[case] want: fn() -> Result<Run, Refusal>) -> Outcome {
+fn process_runs_as_its_writer_states_each_copy(#[case] processes: &str, #[case] want: fn() -> Result<Run, Refusal>) -> Result<(), Failure> {
     let document = backend(&[app("portfolio", processes)], &[environment("production", &machines(&["web"]))])?;
     let runs = placements(&document).map_err(Failure::Resolved)?.into_iter().flat_map(|placement| placement.processes).collect::<Vec<_>>();
     assert_eq!(runs, vec![want()?], "processes: {processes}");
@@ -201,7 +202,7 @@ fn process_runs_as_its_writer_states_each_copy(#[case] processes: &str, #[case] 
 #[case::environment_routing_nothing("", r#"{"web":{"port":3000}}"#, "", &[])]
 #[case::derived_route_to_a_process_on_one_machine(ZONE, r#"{"web":{"port":3000}}"#, "", &["box", "web"])]
 #[case::stated_route_to_a_container_on_another(ZONE, r#"{"web":{}}"#, r#","routes":[{"target":"container:search","subdomain":"search"}]"#, &["box", "web"])]
-fn reverse_proxy_runs_on_every_machine_of_an_environment_that_routes(#[case] zone: &str, #[case] processes: &str, #[case] stated: &str, #[case] want: &[&str]) -> Outcome {
+fn reverse_proxy_runs_on_every_machine_of_an_environment_that_routes(#[case] zone: &str, #[case] processes: &str, #[case] stated: &str, #[case] want: &[&str]) -> Result<(), Failure> {
     let rows = r#","place":[{"thing":{"app":"app:portfolio","process":"web"},"on":"machine:web"},{"thing":"container:search","on":"machine:box"}]"#;
     let production = environment("production", &format!("{zone}{}{SEARCH}{rows}{stated}", machines(&["web", "box"])));
     let document = backend(&[app("portfolio", &format!(r#","processes":{processes}"#))], &[production])?;

@@ -18,11 +18,8 @@ fn keyword(word: &str) -> bool { PYTHON_KEYWORDS.binary_search(&word).is_ok() }
 pub(crate) fn spoken(key: &str) -> bool { !keyword(key) && !key.contains('$') && description::identifier(key) && (!key.starts_with("__") || key.ends_with("__")) }
 
 pub(super) fn spelled(word: &str) -> String {
-    let mut snake = AsSnakeCase(word).to_string();
-    if keyword(&snake) {
-        snake.push('_');
-    }
-    snake
+    let snake = AsSnakeCase(word).to_string();
+    if keyword(&snake) { format!("{snake}_") } else { snake }
 }
 
 pub(super) fn identity(word: &str) -> String { format!("{}Id", AsUpperCamelCase(word)) }
@@ -33,10 +30,7 @@ pub(super) fn narrowed<'field>(name: &str, fields: impl IntoIterator<Item = &'fi
     iter::once(name.to_owned()).chain(fields.into_iter().map(|field| AsUpperCamelCase(field).to_string())).collect()
 }
 
-pub(super) fn variant(name: &str, member: &Node<'_>) -> String {
-    let Shape::Record(fields) = &member.shape else { return name.to_owned() };
-    narrowed(name, fields.keys().copied())
-}
+pub(super) fn variant(name: &str, member: &Node<'_>) -> String { member.shape.record().map_or_else(|| name.to_owned(), |fields| narrowed(name, fields.keys().copied())) }
 
 // --- [REFERENCES]
 
@@ -53,8 +47,10 @@ pub(super) fn dotted<'description>(module: &Module<'description>) -> (String, &'
 }
 
 pub(super) fn named(module: &Module<'_>, home: Option<&Module<'_>>, name: String) -> python::Tokens {
-    let Some((path, last)) = home.filter(|other| *other != module).map(dotted) else { return quote!($name) };
-    quote!($(python::import(path, last)).$name)
+    match home.filter(|&other| other != module).map(dotted) {
+        Some((path, last)) => quote!($(python::import(path, last)).$name),
+        None => quote!($name),
+    }
 }
 
 // --- [ANNOTATIONS]
@@ -113,14 +109,24 @@ pub(super) fn typed(read: &Description<'_>, module: &Module<'_>, owner: Option<&
         (Shape::Union(members), None) => {
             let said = members
                 .iter()
-                .map(|member| {
-                    let Shape::Word(word) = &member.shape else { return None };
-                    (!referred || description::uncalled(read, member).is_none()).then_some(*word)
+                .map(|member| match &member.shape {
+                    Shape::Word(word) if !referred || description::uncalled(read, member).is_none() => Some(*word),
+                    Shape::Null
+                    | Shape::String
+                    | Shape::Integer
+                    | Shape::Boolean
+                    | Shape::Word(_)
+                    | Shape::List { item: _, non_empty: _ }
+                    | Shape::Map(_)
+                    | Shape::Record(_)
+                    | Shape::Union(_)
+                    | Shape::Named { name: _, required: _ } => None,
                 })
                 .collect::<Vec<_>>();
             let first = said.iter().position(Option::is_some);
             let printed = iter::zip(members, &said).enumerate().filter_map(|(index, (member, word))| match word {
-                Some(_) => (first == Some(index)).then(|| literal(said.iter().flatten().copied())),
+                Some(_) if first == Some(index) => Some(literal(said.iter().flatten().copied())),
+                Some(_) => None,
                 None => Some(typed(read, module, owner, member, referred, &variant(name, member))),
             });
             quote!($(for member in printed join ($[' ']|$[' ']) => $member))

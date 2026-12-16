@@ -1,7 +1,8 @@
 use core::num::NonZero;
 use std::ffi::OsString;
-use std::fs::TryLockError;
+use std::fs::{File, TryLockError};
 use std::io::{self, ErrorKind, Write as _};
+use std::os::fd::AsFd as _;
 use std::path::{Path, PathBuf};
 use std::thread;
 
@@ -81,15 +82,16 @@ impl Run {
     where E: From<DeploymentError> {
         let Self { command, signals, began, before, timeout } = self;
         let ended = |cancel| E::from(DeploymentError::Ended { command, cancel });
-        let left = timeout.map(|stated| (stated, core::time::Duration::from(stated).checked_sub(before.saturating_add(began.elapsed()))));
-        let passed = match left {
-            Some((stated, None)) => return Err(ended(Cancel::Timeout(stated))),
-            Some((stated, Some(rest))) => OptionFuture::from(Some(async move {
-                time::sleep(rest).await;
-                stated
-            })),
-            None => OptionFuture::from(None),
-        };
+        let left = timeout
+            .map(|stated| {
+                let rest = core::time::Duration::from(stated).checked_sub(before.saturating_add(began.elapsed()));
+                rest.map(|remaining| (stated, remaining)).ok_or_else(|| ended(Cancel::Timeout(stated)))
+            })
+            .transpose()?;
+        let passed = OptionFuture::from(left.map(async move |(stated, rest)| {
+            time::sleep(rest).await;
+            stated
+        }));
         tokio::select! {
             biased;
             Some(stated) = passed => Err(ended(Cancel::Timeout(stated))),
@@ -122,8 +124,8 @@ pub fn unread(written: io::Result<()>) -> io::Result<()> { written.or_else(|sour
 pub fn printed(what: Printed, bytes: &[u8]) -> Result<(), DeploymentError> {
     let mut stdout = io::stdout().lock();
     unread(try {
-        stdout.write_all(bytes)?;
-        stdout.flush()?
+        stdout.flush()?;
+        File::from(stdout.as_fd().try_clone_to_owned()?).write_all(bytes)?
     })
     .map_err(|source| DeploymentError::Io { operation: Operation::Print(what), source })
 }

@@ -30,10 +30,10 @@ pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Resul
         };
         held.then(|| name.clone())
     };
-    let mut edges = BTreeMap::<String, BTreeSet<String>>::new();
-    for package in local {
+    let edges = local.fold(BTreeMap::<String, BTreeSet<String>>::new(), |mut edges, package| {
         edges.entry(package.name.clone()).or_default().extend(package.dependencies.iter().flatten().filter_map(resolved));
-    }
+        edges
+    });
     let found = snapshot.iter().filter(|(path, _)| Path::new(path).file_name() == Some(OsStr::new("Cargo.toml")));
     let found = found.map(|(path, bytes)| {
         let manifest = toml::from_slice::<TomlManifest>(bytes);
@@ -50,7 +50,7 @@ pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Resul
         edges.contains_key(&name).then_some((Path::new(path).parent()?.display().to_string(), name, manifest))
     });
     let crates = crates.collect::<Vec<_>>();
-    let app = crates.iter().find(|(at, _, _)| *at == folder).map(|(_, name, _)| name.clone());
+    let app = crates.iter().find(|(at, _, _)| *at == folder).map(|(_, name, _)| name);
     let linked = reach(app.ok_or_else(|| ImageError::Unlisted { folder: PathBuf::from(folder), root: PathBuf::from(&root) })?, &edges);
     let (sources, outside) = crates.into_iter().partition::<Vec<_>, _>(|(_, name, _)| linked.contains(name));
     let manifests = iter::chain(&sources, &outside).filter(|(at, _, _)| *at != root).map(|(at, _, _)| join(at, "Cargo.toml")).collect();

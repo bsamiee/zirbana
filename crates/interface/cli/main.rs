@@ -221,8 +221,8 @@ fn waited(text: &str) -> Result<Duration, jiff::Error> { SpanParser::new().parse
 
 fn targeted() -> ValueParser { ValueParser::new(|text: &str| text.parse::<Name>().map(|name| if name == literal!(Name, LOCAL) { Target::Local } else { Target::Named(name) })) }
 
-fn sited(written: &Written, document: &Document, error: DeploymentError) -> CliError {
-    match error {
+fn sited<'input>(written: &'input Written, document: &'input Document) -> impl FnOnce(DeploymentError) -> CliError + 'input {
+    move |error| match error {
         DeploymentError::Refused { refusals, environment } => written.refused(document, environment.as_ref().and_then(|name| document.environment(name)), refusals),
         other => CliError::Deployment(other),
     }
@@ -248,36 +248,35 @@ fn main() -> process::ExitCode {
         match command {
             Command::Emit(host) => ran(named, &host, async |_, written, _| Ok(printed(Printed::Document, &written.bytes)?)).map(Termination::report),
             Command::Plan { environment, json, host } =>
-                ran(named, &host, async |run, written, document| zirbana_deployment::plan(run, &document, &environment, json, &(&host).into()).await.map_err(|error| sited(&written, &document, error)))
+                ran(named, &host, async |run, written, document| zirbana_deployment::plan(run, &document, &environment, json, &(&host).into()).await.map_err(sited(&written, &document)))
                     .map(Termination::report),
-            Command::Apply { environment, parallel, host } => ran(named, &host, async |run, written, document| {
-                zirbana_deployment::apply(run, &document, &environment, parallel, &(&host).into()).await.map_err(|error| sited(&written, &document, error))
-            })
-            .map(Termination::report),
-            Command::Up(host) =>
-                ran(named, &host, async |run, written, document| zirbana_deployment::up(run, &document, &written.files, &(&host).into()).await.map_err(|error| sited(&written, &document, error)))
+            Command::Apply { environment, parallel, host } =>
+                ran(named, &host, async |run, written, document| zirbana_deployment::apply(run, &document, &environment, parallel, &(&host).into()).await.map_err(sited(&written, &document)))
                     .map(Termination::report),
+            Command::Up(host) => ran(named, &host, async |run, written, document| zirbana_deployment::up(run, &document, &written.files, &(&host).into()).await.map_err(sited(&written, &document)))
+                .map(Termination::report),
             Command::Exec { app, command, host } =>
-                ran(named, &host, async |run, written, document| zirbana_deployment::exec(run, &document, &app, &command, &(&host).into()).await.map_err(|error| sited(&written, &document, error))),
+                ran(named, &host, async |run, written, document| zirbana_deployment::exec(run, &document, &app, &command, &(&host).into()).await.map_err(sited(&written, &document))),
             Command::Unlock { unit, host } =>
-                ran(named, &host, async |run, written, document| zirbana_deployment::unlock(run, &document, &unit, &(&host).into()).await.map_err(|error| sited(&written, &document, error)))
-                    .map(Termination::report),
+                ran(named, &host, async |run, written, document| zirbana_deployment::unlock(run, &document, &unit, &(&host).into()).await.map_err(sited(&written, &document))).map(Termination::report),
             Command::Session(Session::Serve(Served { home: Home { home }, due, idle })) => Ok(Termination::report(zirbana_session::serve(&home, due, idle)?)),
             Command::Session(Session::Attach(Home { home })) => Ok(Termination::report(zirbana_session::attach(&home)?)),
             Command::Tend(Swept { scoped: Scoped { scope }, home }) => blocked(async { Ok(zirbana_deployment::sweep(scope, home.as_deref()).await?) }).map(Termination::report),
             Command::Probe { scoped: Scoped { scope }, name, ready } => blocked(async { Ok(answered(Endpoint::Here(SYSTEM), scope, &name, &ready).await?) }).map(Termination::report),
         }
     };
+    let report = |error: &CliError, held: Option<&StateUnit>| {
+        let next = fmt::from_fn(|out| held.into_iter().try_for_each(|unit| write!(out, "\nnext: {} unlock {unit}", env!("CARGO_BIN_NAME"))));
+        writeln!(io::stderr(), "error: {}{next}", Report::new(error))
+    };
     let status = match Arguments::try_parse().map(run) {
         Ok(Ok(done)) => Ok(done),
         Ok(Err(error)) => {
-            let next = fmt::from_fn(|out| {
-                if let CliError::Deployment(DeploymentError::Store(StateError::Held { backend: _, unit, holder: _ })) = &error {
-                    return write!(out, "\nnext: {} unlock {unit}", env!("CARGO_BIN_NAME"));
-                }
-                Ok(())
-            });
-            writeln!(io::stderr(), "error: {}{next}", Report::new(&error)).map(|()| ExitCode::from(error).report())
+            let printed = match &error {
+                error if let CliError::Deployment(DeploymentError::Store(StateError::Held { backend: _, unit, holder: _ })) = error => report(error, Some(unit)),
+                error => report(error, None),
+            };
+            printed.map(|()| ExitCode::from(error).report())
         }
         Err(refused) if refused.use_stderr() => refused.print().map(|()| ExitCode::Usage.report()),
         Err(help) => unread(help.print()).map(|()| ExitCode::Ok.report()),

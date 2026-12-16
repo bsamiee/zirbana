@@ -7,8 +7,8 @@ use std::process::{ExitStatus, Stdio};
 use std::{env, io};
 
 use bollard::query_parameters::ListContainersOptions;
-use futures::future;
 use futures::future::OptionFuture;
+use futures::{TryStreamExt as _, future, stream};
 use hex_literal::hex;
 use nonempty_collections::{IntoIteratorExt as _, NEVec, NonEmptyIterator, nev};
 use semver::Version;
@@ -17,8 +17,8 @@ use serde_json::json;
 use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
 use validated::Validated;
-use zirbana_document::{CommandLine, Daemon, Docker, Id, Os, Program, Restart, Scope, Size, Start, literal, read};
-use zirbana_plan::{EngineHome, GUEST, Keep, Own, Subfolder, kept};
+use zirbana_document::{CommandLine, Daemon, Docker, Id, Keep, Os, Program, Restart, Scope, Size, Start, literal, read};
+use zirbana_plan::{EngineHome, GUEST, Own, Subfolder, kept};
 
 use crate::DockerError;
 use crate::access::{RELEASE, SCRIPT, SCRIPT_SHA256};
@@ -99,15 +99,13 @@ pub fn guest(docker: &Docker, home: &Path, listing: Option<&[u8]>, needs: bool) 
         Some(printed) => {
             let Listed { status, cpus: listed, memory: held, param: Param { release } } = read(printed)?;
             let Docker { cpus, memory, start: _ } = docker;
-            #[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error, reason = "A listed release that reads as no version is one the pin raises, so its parse failure is itself the edit"))]
-            let raised = match release.parse::<Version>() {
-                Ok(version) => version != RELEASE,
-                Err(semver::Error { .. }) => true,
-            };
             let edits = [
                 cpus.filter(|count| count.get() != listed).map(|count| format!(".cpus = {count}")),
-                memory.map(|Size(stated)| stated.get()).map(whole).filter(|bytes| *bytes != held).map(|bytes| format!(".memory = \"{bytes}\"")),
-                raised.then(|| format!(".param.release = \"{RELEASE}\"")),
+                memory.map(|Size(stated)| stated.get()).map(whole).filter(|&bytes| bytes != held).map(|bytes| format!(".memory = \"{bytes}\"")),
+                match release.parse::<Version>() {
+                    Ok(version) if version == RELEASE => None,
+                    Ok(_) | Err(semver::Error { .. }) => Some(format!(".param.release = \"{RELEASE}\"")),
+                },
             ];
             let running = match status {
                 Status::Running => true,
@@ -121,13 +119,13 @@ pub fn guest(docker: &Docker, home: &Path, listing: Option<&[u8]>, needs: bool) 
             Guest::Make => false,
             Guest::Made { running, edits: _ } => *running,
         };
-    if !acts {
-        return Ok(None);
-    }
-    let (socket, bytes) = (kept(EngineHome::User(home), Own::Guest).join(LONGEST_SOCK), home.as_os_str().len());
-    let tail = socket.as_os_str().len() - bytes;
-    (socket.as_os_str().len() < UNIX_PATH_MAX).ok_or_else(|| DockerError::Home { home: home.to_owned(), bytes, longest: UNIX_PATH_MAX - 1 - tail })?;
-    Ok(Some(guest))
+    acts.then(|| {
+        let (socket, bytes) = (kept(EngineHome::User(home), Own::Guest).join(LONGEST_SOCK), home.as_os_str().len());
+        let tail = socket.as_os_str().len() - bytes;
+        (socket.as_os_str().len() < UNIX_PATH_MAX).ok_or_else(|| DockerError::Home { home: home.to_owned(), bytes, longest: UNIX_PATH_MAX - 1 - tail })?;
+        Ok(guest)
+    })
+    .transpose()
 }
 
 #[must_use]
@@ -143,7 +141,7 @@ pub fn steps(guest: &Guest) -> Vec<Vec<&str>> {
     }
 }
 
-pub fn agent(home: &Path) -> Result<Daemon<Keep, Scope>, DockerError> {
+pub fn agent(home: &Path) -> Result<Daemon<Keep<Start, Restart, NonZero<u16>>, Scope>, DockerError> {
     const LOCKF: Program = Program::absolute("/usr/bin/lockf");
     let text = |own| kept(EngineHome::User(home), own).into_os_string().into_string().map_err(|unread| DockerError::NonUtf8Path { path: PathBuf::from(unread) });
     let (limactl, lima, bin, lock) = (text(Own::Limactl)?, text(Own::In(Subfolder::Lima))?, text(Own::In(Subfolder::Bin))?, text(Own::GuestLock)?);
@@ -162,15 +160,15 @@ pub fn agent(home: &Path) -> Result<Daemon<Keep, Scope>, DockerError> {
 fn whole(bytes: u64) -> u64 { bytes.max(bytesize::MIB) / bytesize::MIB * bytesize::MIB }
 
 pub async fn observe_guest(home: &Path, path: &OsStr) -> Result<Option<Vec<u8>>, DockerError> {
-    for own in [Own::Limactl, Own::Guest] {
-        if !fs_err::tokio::try_exists(kept(EngineHome::User(home), own)).await? {
-            return Ok(None);
-        }
+    let present = |own| fs_err::tokio::try_exists(kept(EngineHome::User(home), own));
+    if present(Own::Limactl).await? && present(Own::Guest).await? {
+        let mut command = limactl(home, path)?;
+        let output = command.args(LISTED).stderr(io::stderr()).output().await?;
+        ended(&command, output.status)?;
+        Ok(Some(output.stdout))
+    } else {
+        Ok(None)
     }
-    let mut command = limactl(home, path)?;
-    let output = command.args(LISTED).stderr(io::stderr()).output().await?;
-    ended(&command, output.status)?;
-    Ok(Some(output.stdout))
 }
 
 pub async fn running(docker: &crate::endpoint::Docker) -> Result<Vec<String>, DockerError> {
@@ -199,15 +197,17 @@ pub async fn carried(guest: &Guest, file: &str, home: &Path, path: &OsStr) -> Re
         Guest::Make => Stdio::piped,
         Guest::Made { running: _, edits: _ } => Stdio::null,
     };
-    for step in steps(guest) {
-        let mut command = limactl(home, path)?;
-        let mut child = command.args(&step).stdin(input()).stdout(io::stderr()).spawn()?;
-        let fed = OptionFuture::from(child.stdin.take().map(async move |mut stdin| stdin.write_all(file.as_bytes()).await));
-        let (status, written) = future::join(child.wait(), fed).await;
-        ended(&command, status?)?;
-        written.transpose()?;
-    }
-    Ok(())
+    stream::iter(steps(guest).into_iter().map(Ok))
+        .try_for_each(async |step| {
+            let mut command = limactl(home, path)?;
+            let mut child = command.args(&step).stdin(input()).stdout(io::stderr()).spawn()?;
+            let fed = OptionFuture::from(child.stdin.take().map(async move |mut stdin| stdin.write_all(file.as_bytes()).await));
+            let (status, written) = future::join(child.wait(), fed).await;
+            ended(&command, status?)?;
+            written.transpose()?;
+            Ok(())
+        })
+        .await
 }
 
 fn limactl(home: &Path, path: &OsStr) -> Result<Command, DockerError> {

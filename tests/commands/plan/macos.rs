@@ -26,7 +26,7 @@ fn a_plan_whose_guest_listing_never_answers_ends_as_a_temporary_failure_and_ends
     fs_err::write(root.path().join("backend.ts"), format!(r#"export default {{ schema: "{}", backend: "tools"{timeout} }};"#, env!("CARGO_PKG_VERSION")))?;
     let engine = Command::new(env!("CARGO_BIN_FILE_ZIRBANA_CLI_zirbana"))
         .arg("plan")
-        .current_dir(root.path())
+        .current_dir(&root)
         .env("HOME", home.path())
         .env_remove("ZIRBANA_LOG")
         .stdout(Stdio::piped())
@@ -41,9 +41,7 @@ fn a_plan_whose_guest_listing_never_answers_ends_as_a_temporary_failure_and_ends
         let mut reader = BufReader::new(fs_err::File::open(&held)?);
         let mut listing = String::new();
         reader.read_line(&mut listing)?;
-        if let Some(signal) = sent.filter(|_| !listing.is_empty()) {
-            kill_process(pid, signal)?;
-        }
+        sent.filter(|_| !listing.is_empty()).map(|signal| kill_process(pid, signal)).transpose()?;
         let mut rest = Vec::new();
         reader.read_to_end(&mut rest)?;
         Ok((waited.join().map_err(|_| io::Error::other("the engine's waiter panicked"))??, listing, rest))

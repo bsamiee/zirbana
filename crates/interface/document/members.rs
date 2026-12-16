@@ -7,7 +7,7 @@ use secrecy::{ExposeSecret as _, SecretSlice, SecretString};
 use serde::Deserialize;
 
 use self::postgres::{ENGINE_ROLE_SUFFIX, MAX_IDENTIFIER_LENGTH};
-use crate::{Category, Command, Generated, Name, Ready, Role, Stop};
+use crate::{Category, Generated, Name, Ready, Role, Stop};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -121,7 +121,7 @@ pub struct Digests<D> {
 #[derive(Debug)]
 pub struct Service {
     pub name: Option<&'static str> = None,
-    pub command: Command,
+    pub command: NEVec<String>,
     pub env: BTreeMap<Generated, (&'static str, SecretString)> = BTreeMap::new(),
     pub variables: &'static [(&'static str, &'static str)] = &[],
     pub user: Option<&'static str> = None,
@@ -238,15 +238,22 @@ pub const fn ports(member: Member) -> &'static [NonZero<u16>] {
 
 #[must_use]
 pub const fn digest(reference: &str) -> Option<&str> {
-    let mut rest = reference.as_bytes();
-    while let [byte, after @ ..] = rest
-        && *byte != b'@'
-    {
-        rest = after;
+    const fn after(bytes: &[u8]) -> Option<usize> {
+        match bytes {
+            [b'@', rest @ ..] => Some(rest.len()),
+            [] | [_] => None,
+            _ => {
+                let (left, right) = bytes.split_at(bytes.len() / 2);
+                match after(left) {
+                    Some(length) => Some(length + right.len()),
+                    None => after(right),
+                }
+            }
+        }
     }
-    match rest {
-        [_, digest @ ..] => Some(reference.split_at(reference.len() - digest.len()).1),
-        [] => None,
+    match after(reference.as_bytes()) {
+        Some(length) => Some(reference.split_at(reference.len() - length).1),
+        None => None,
     }
 }
 
@@ -270,39 +277,24 @@ pub const fn pin(member: Member) -> Pin {
 
 #[must_use]
 pub const fn major(member: Member) -> NonZero<u16> {
-    const fn majored(reference: &str) -> Option<NonZero<u16>> {
-        let [major, _, _] = tagged(reference);
-        NonZero::new(major)
+    const fn majored(bytes: &[u8], major: u16, reading: bool) -> Option<NonZero<u16>> {
+        match bytes {
+            [] | [b'@', ..] => NonZero::new(major),
+            [b':', rest @ ..] => majored(rest, 0, true),
+            [b'/', rest @ ..] => majored(rest, 0, false),
+            [b'v', rest @ ..] if reading && major == 0 => majored(rest, major, true),
+            [digit @ b'0'..=b'9', rest @ ..] if reading => majored(rest, major * 10 + (*digit - b'0') as u16, true),
+            [_, rest @ ..] => majored(rest, major, false),
+        }
     }
     match member {
-        Member::Postgres => const { majored(postgres::PIN).unwrap() },
-        Member::Valkey => const { majored(valkey::PIN).unwrap() },
-        Member::Seaweedfs => const { majored(seaweedfs::PIN).unwrap() },
-        Member::Rustfs => const { majored(rustfs::PIN).unwrap() },
-        Member::Traefik => const { majored(traefik::PIN).unwrap() },
-        Member::Zitadel => const { majored(zitadel::PIN).unwrap() },
+        Member::Postgres => const { majored(postgres::PIN.as_bytes(), 0, false).unwrap() },
+        Member::Valkey => const { majored(valkey::PIN.as_bytes(), 0, false).unwrap() },
+        Member::Seaweedfs => const { majored(seaweedfs::PIN.as_bytes(), 0, false).unwrap() },
+        Member::Rustfs => const { majored(rustfs::PIN.as_bytes(), 0, false).unwrap() },
+        Member::Traefik => const { majored(traefik::PIN.as_bytes(), 0, false).unwrap() },
+        Member::Zitadel => const { majored(zitadel::PIN.as_bytes(), 0, false).unwrap() },
     }
-}
-
-const fn tagged(reference: &str) -> [u16; 3] {
-    let (mut rest, mut version, mut part) = (reference.as_bytes(), [0_u16; 3], None);
-    while let [byte, after @ ..] = rest
-        && *byte != b'@'
-    {
-        (version, part) = match (*byte, part, version) {
-            (b':', _, _) => ([0; 3], Some(0)),
-            (b'v', Some(0), [0, 0, 0]) => (version, Some(0)),
-            (digit @ b'0'..=b'9', Some(0), [major, minor, patch]) => ([major * 10 + (digit - b'0') as u16, minor, patch], part),
-            (digit @ b'0'..=b'9', Some(1), [major, minor, patch]) => ([major, minor * 10 + (digit - b'0') as u16, patch], part),
-            (digit @ b'0'..=b'9', Some(2), [major, minor, patch]) => ([major, minor, patch * 10 + (digit - b'0') as u16], part),
-            (b'.', Some(0), _) => (version, Some(1)),
-            (b'.', Some(1), _) => (version, Some(2)),
-            (b'/', _, _) => ([0; 3], None),
-            _ => (version, None),
-        };
-        rest = after;
-    }
-    version
 }
 
 #[must_use]

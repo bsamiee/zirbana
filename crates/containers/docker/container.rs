@@ -1,5 +1,5 @@
 use core::net::Ipv4Addr;
-use core::num::NonZero;
+use core::num::{NonZero, ParseIntError};
 use core::{fmt, iter};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -14,10 +14,10 @@ use nonempty_collections::{IntoNonEmptyIterator as _, NEBTreeSet, NEVec, NonEmpt
 use oci_spec::image::Digest;
 use secrecy::ExposeSecret as _;
 use zirbana_document::{
-    Attempts, Category, Container, Duration, Id, Kind, Lifetime, LifetimeDiscriminants, Logs, Member, Name, Probe, Ready, Refusal, Restart, Routing, Service, Size, Start, Stop, Subject, Upload,
+    Attempts, Category, Container, Duration, Id, Keep, Kind, Lifetime, LifetimeDiscriminants, Logs, Member, Name, Probe, Ready, Refusal, Restart, Routing, Service, Size, Start, Stop, Subject, Upload,
     interface,
 };
-use zirbana_plan::{Front, InstancePort, Keep};
+use zirbana_plan::{Front, InstancePort};
 
 use crate::DockerError;
 use crate::convergence::named;
@@ -91,7 +91,7 @@ pub(crate) fn log_config(Logs { max_size: Size(size), max_files }: Logs) -> Host
 
 pub fn wanted(
     project: &Project,
-    container: &Container<Keep>,
+    container: &Container<Keep<Start, Restart, NonZero<u16>>>,
     gateway: Gateway,
     image: &ImageSelector,
     now: Timestamp,
@@ -115,7 +115,14 @@ pub fn fronts(formed: &[Formed<'_>]) -> Result<Vec<(Name, NonZero<u16>)>, Docker
     NEVec::try_from_vec(refused).map_or(Ok(named), |refused| Err(DockerError::Refused(refused)))
 }
 
-pub fn parts(project: &Project, formed: Vec<Formed<'_>>, containers: &[Container<Keep>], daemon: &Daemon, flags: &[String], fronted: &Upload) -> Result<Vec<NEVec<Wanted>>, NEVec<DockerError>> {
+pub fn parts(
+    project: &Project,
+    formed: Vec<Formed<'_>>,
+    containers: &[Container<Keep<Start, Restart, NonZero<u16>>>],
+    daemon: &Daemon,
+    flags: &[String],
+    fronted: &Upload,
+) -> Result<Vec<NEVec<Wanted>>, NEVec<DockerError>> {
     let shared = network(project).name;
     let session = match project {
         Project::Fixture { label, own: _ } => label.to_string(),
@@ -134,9 +141,9 @@ pub fn parts(project: &Project, formed: Vec<Formed<'_>>, containers: &[Container
     let ported = ported.collect::<Vec<_>>();
     let aliased = ported.iter().flat_map(|(instance, role, _, units)| units.iter().map(move |unit| (instance, *role, unit)));
     let (aliased, unaliased): (Vec<_>, Vec<_>) = aliased.map(|(instance, role, unit)| unit.as_ref().map(|(alias, held, loopback)| (instance, role, alias, held, loopback))).partition_result();
-    let clashed = aliased.iter().filter_map(|(instance, _, alias, _, _)| Some((instance, declared.get(alias)?)));
-    let clashed = clashed.map(|(instance, held)| Refusal::Duplicate { subject: held.clone(), by: nebts![held.clone(), Subject::Thing { kind: Kind::Instance, name: (*instance).clone() }] });
-    let unported = aliased.iter().filter_map(|(_, _, alias, _, loopback)| loopback.as_ref().err().map(|port| InstancePort { instance: (*alias).clone(), port: *port }));
+    let clashed = aliased.iter().filter_map(|&(instance, _, alias, _, _)| Some((instance, declared.get(alias)?)));
+    let clashed = clashed.map(|(instance, held)| Refusal::Duplicate { subject: held.clone(), by: nebts![held.clone(), Subject::Thing { kind: Kind::Instance, name: instance.clone() }] });
+    let unported = aliased.iter().filter_map(|&(_, _, alias, _, loopback)| loopback.as_ref().err().map(|&port| InstancePort { instance: alias.clone(), port }));
     let fronts = aliased.iter().filter_map(|(_, role, alias, unit, loopback)| match (role, loopback) {
         ((false, Routing::Proxied), Ok(Some(held))) => Some((Front { name: alias, port: unit.port }, *held)),
         ((false, Routing::Proxied), Ok(None) | Err(_)) | ((false, Routing::Direct) | (true, Routing::Direct | Routing::Proxied), _) => None,
@@ -150,17 +157,19 @@ pub fn parts(project: &Project, formed: Vec<Formed<'_>>, containers: &[Container
     let failed = iter::chain(NEVec::try_from_vec(refused).map(DockerError::Refused), NEVec::try_from_vec(unported.collect()).map(|ports| DockerError::Unported { ports }));
     NEVec::try_from_vec(failed.collect()).map_or(Ok(()), Err)?;
     let joined = NEVec::from((shared.clone(), fronts.iter().map(|(front, _)| name(project, front.name)).unique().collect()));
-    let published = fronts.iter().map(|(front, held)| (front.port, *held)).collect::<Vec<_>>();
+    let published = fronts.iter().map(|&(front, held)| (front.port, held)).collect::<Vec<_>>();
     let made = |instance: &Name, role: (bool, Routing), image: &ImageSelector, (alias, unit, loopback): (Name, Service, Result<Option<NonZero<u16>>, NonZero<u16>>)| -> Result<Wanted, DockerError> {
-        let Service { name: _, command, env, variables, user, port, volume, ready, stop, uploads } = unit;
+        let Service { name: _, mut command, env, variables, user, port, volume, ready, stop, mut uploads } = unit;
         let held = loopback.map_err(|unheld| DockerError::Unported { ports: nev![InstancePort { instance: alias.clone(), port: unheld }] })?;
-        let (networks, bindings, added, uploads) = match role {
-            (true, Routing::Direct | Routing::Proxied) => (joined.clone(), published.clone(), flags, iter::chain(uploads, [fronted.clone()]).collect()),
-            (false, Routing::Proxied) => (nev![name(project, instance)], Vec::new(), [].as_slice(), uploads),
-            (false, Routing::Direct) => (nev![shared.clone()], held.map(|bound| (port, bound)).into_iter().collect(), [].as_slice(), uploads),
+        let (networks, bindings) = match role {
+            (true, Routing::Direct | Routing::Proxied) => {
+                uploads.push(fronted.clone());
+                command.extend(flags.iter().cloned());
+                (joined.clone(), published.clone())
+            }
+            (false, Routing::Proxied) => (nev![name(project, instance)], Vec::new()),
+            (false, Routing::Direct) => (nev![shared.clone()], held.map(|bound| (port, bound)).into_iter().collect()),
         };
-        let mut command = command;
-        command.extend(added.iter().cloned());
         let container = name(project, &alias);
         let mounts = volume.map(|target| vec![Mount { target: Some(target.to_owned()), source: Some(container), typ: Some(MountType::VOLUME), ..Mount::default() }]);
         let exposed = bindings.iter().map(|(inside, _)| format!("{inside}/tcp")).collect::<Vec<_>>();
@@ -193,14 +202,19 @@ pub fn parts(project: &Project, formed: Vec<Formed<'_>>, containers: &[Container
 #[must_use]
 pub fn published(observed: &[ContainerInspectResponse]) -> BTreeSet<NonZero<u16>> {
     let bindings = observed.iter().flat_map(|held| held.host_config.iter().flat_map(|host| host.port_bindings.iter().flat_map(HashMap::values)));
-    let ports = bindings.flatten().flatten().filter_map(|binding| binding.host_port.as_deref());
-    #[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error, reason = "A `HostPort` that reads as no port is Docker's draw of a create the engine never sends"))]
-    ports.filter_map(|port| port.parse().ok()).collect()
+    bindings
+        .flatten()
+        .flatten()
+        .filter_map(|binding| match binding.host_port.as_deref().map(str::parse) {
+            Some(Ok(port)) => Some(port),
+            None | Some(Err(ParseIntError { .. })) => None,
+        })
+        .collect()
 }
 
 pub fn created<I>(
     project: &Project,
-    container: &Container<Keep, (), I>,
+    container: &Container<Keep<Start, Restart, NonZero<u16>>, (), I>,
     base: ContainerCreateBody,
     gateway: Gateway,
     image: &ImageSelector,

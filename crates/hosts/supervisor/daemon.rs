@@ -9,8 +9,8 @@ use itertools::Itertools as _;
 use nonempty_collections::NEVec;
 use serde::Deserialize;
 use serde_json::Value;
-use zirbana_document::{Binary, By, CommandLine, Daemon, Field, Name, Os, Program, Ready, Refusal, Rule, Scope, Size, Start, Subject, Supervisor, grouped};
-use zirbana_plan::{EngineHome, Keep, OWN, Own, Subfolder, kept};
+use zirbana_document::{Binary, By, CommandLine, Daemon, Field, Keep, Name, Os, Program, Ready, Refusal, Restart, Rule, Scope, Size, Start, Subject, Supervisor, grouped};
+use zirbana_plan::{EngineHome, OWN, Own, Subfolder, kept};
 
 use crate::{SupervisorError, launchd, systemd};
 
@@ -148,7 +148,7 @@ pub fn uploaded<K>(prefix: &str, daemon: &Daemon<K, Scope>, home: &Path) -> Opti
     }
 }
 
-pub fn files(os: Os, prefix: &str, daemon: &Daemon<Keep, Scope>, home: &Path) -> Result<BTreeMap<PathBuf, File>, SupervisorError> {
+pub fn files(os: Os, prefix: &str, daemon: &Daemon<Keep<Start, Restart, NonZero<u16>>, Scope>, home: &Path) -> Result<BTreeMap<PathBuf, File>, SupervisorError> {
     let (name, scoped) = (format!("{prefix}{}", daemon.id.name()), EngineHome::new(daemon.scope, home));
     let log = text(kept(scoped, Own::Log { name: &name }))?;
     let cwd = match &daemon.cwd {
@@ -168,7 +168,11 @@ pub fn files(os: Os, prefix: &str, daemon: &Daemon<Keep, Scope>, home: &Path) ->
     })
 }
 
-pub fn located(daemons: Vec<Daemon<Keep, Scope>>, found: &BTreeMap<(Scope, String), PathBuf>, within: &Subject) -> Result<Vec<Daemon<Keep, Scope>>, NEVec<Refusal>> {
+pub fn located(
+    daemons: Vec<Daemon<Keep<Start, Restart, NonZero<u16>>, Scope>>,
+    found: &BTreeMap<(Scope, String), PathBuf>,
+    within: &Subject,
+) -> Result<Vec<Daemon<Keep<Start, Restart, NonZero<u16>>, Scope>>, NEVec<Refusal>> {
     let (located, refused): (Vec<_>, Vec<_>) = daemons
         .into_iter()
         .map(|daemon| match (&daemon.command.program, &daemon.binary) {
@@ -228,28 +232,29 @@ pub fn decode_status(os: Os, name: &str, exit: u32, output: &str) -> Result<Show
                 drop_in_paths: String,
             }
             let service = serde_path_to_error::deserialize::<_, Service>(object(&mut output.lines().filter_map(|line| line.split_once('='))));
-            let service = service.map(|Service { main_pid, exec_main_code, exec_main_status, need_daemon_reload, drop_in_paths }| {
-                let read = (main_pid.map(|pid| pid.parse::<u32>().map(NonZero::new)), exec_main_code.map(|code| code.parse::<u8>()), exec_main_status.map(|ended| ended.parse::<u8>()));
-                let reload = match need_daemon_reload {
-                    Some(Answer::Yes) => true,
-                    Some(Answer::No) | None => false,
-                };
-                let drop_ins = drop_in_paths.split_whitespace().map(PathBuf::from).collect();
-                let status = match read {
-                    (Some(Ok(Some(pid))), Some(Ok(_)), Some(Ok(_))) => Some(Status::Running { pid }),
-                    (Some(Ok(None)), Some(Ok(0)), Some(Ok(_))) => Some(Status::Unloaded),
-                    (Some(Ok(None)), Some(Ok(1)), Some(Ok(code))) => Some(Status::Exited { code }),
-                    (Some(Ok(None)), Some(Ok(2 | 3)), Some(Ok(signal))) => NonZero::new(signal).map(|signal| Status::Signalled { signal }),
-                    (Some(Ok(None)), Some(Ok(4..=u8::MAX)), Some(Ok(_)))
-                    | (None | Some(Err(ParseIntError { .. })), _, _)
-                    | (_, None | Some(Err(ParseIntError { .. })), _)
-                    | (_, _, None | Some(Err(ParseIntError { .. }))) => None,
-                };
-                status.map(|status| Shown { status, reload, drop_ins })
-            });
-            match (exit, service) {
-                (0, Ok(Some(shown))) => Ok(shown),
-                (0, Ok(None) | Err(serde_path_to_error::Error { .. })) | (1..=u32::MAX, _) => Err(failed(Supervisor::Systemd)),
+            let Service { main_pid, exec_main_code, exec_main_status, need_daemon_reload, drop_in_paths } = match service {
+                Ok(service) => Ok(service),
+                Err(serde_path_to_error::Error { .. }) => Err(failed(Supervisor::Systemd)),
+            }?;
+            let read = (main_pid.map(|pid| pid.parse::<u32>().map(NonZero::new)), exec_main_code.map(|code| code.parse::<u8>()), exec_main_status.map(|ended| ended.parse::<u8>()));
+            let reload = match need_daemon_reload {
+                Some(Answer::Yes) => true,
+                Some(Answer::No) | None => false,
+            };
+            let drop_ins = drop_in_paths.split_whitespace().map(PathBuf::from).collect();
+            let status = match read {
+                (Some(Ok(Some(pid))), Some(Ok(_)), Some(Ok(_))) => Some(Status::Running { pid }),
+                (Some(Ok(None)), Some(Ok(0)), Some(Ok(_))) => Some(Status::Unloaded),
+                (Some(Ok(None)), Some(Ok(1)), Some(Ok(code))) => Some(Status::Exited { code }),
+                (Some(Ok(None)), Some(Ok(2 | 3)), Some(Ok(signal))) => NonZero::new(signal).map(|signal| Status::Signalled { signal }),
+                (Some(Ok(None)), Some(Ok(4..=u8::MAX)), Some(Ok(_)))
+                | (None | Some(Err(ParseIntError { .. })), _, _)
+                | (_, None | Some(Err(ParseIntError { .. })), _)
+                | (_, _, None | Some(Err(ParseIntError { .. }))) => None,
+            };
+            match (exit, status) {
+                (0, Some(status)) => Ok(Shown { status, reload, drop_ins }),
+                (0, None) | (1..=u32::MAX, _) => Err(failed(Supervisor::Systemd)),
             }
         }
     }
@@ -267,7 +272,14 @@ pub fn labels(printed: &str, prefix: &str) -> BTreeSet<String> {
     listed.map(|(_, label)| label).filter(|label| label.starts_with(prefix)).map(str::to_owned).collect()
 }
 
-pub fn planned(os: Os, prefix: &str, home: &Path, wanted: &[Daemon<Keep, Scope>], observed: &Observed, within: &Subject) -> Result<Vec<Vec<Change>>, NEVec<SupervisorError>> {
+pub fn planned(
+    os: Os,
+    prefix: &str,
+    home: &Path,
+    wanted: &[Daemon<Keep<Start, Restart, NonZero<u16>>, Scope>],
+    observed: &Observed,
+    within: &Subject,
+) -> Result<Vec<Vec<Change>>, NEVec<SupervisorError>> {
     let Observed { held, loaded, digests, nofile } = observed;
     let guarded = ["Desktop", "Documents", "Downloads"].map(|folder| home.join(folder));
     let refused = wanted.iter().filter_map(|daemon| {
@@ -296,7 +308,7 @@ pub fn planned(os: Os, prefix: &str, home: &Path, wanted: &[Daemon<Keep, Scope>]
     };
     let scoped = |path: &Path| {
         let parent = path.parent()?;
-        [Scope::User, Scope::System].into_iter().find(|scope| parent == folder(os, EngineHome::new(*scope, home)) || parent == kept(EngineHome::new(*scope, home), Own::In(Subfolder::Daemons)))
+        [Scope::User, Scope::System].into_iter().find(|&scope| parent == folder(os, EngineHome::new(scope, home)) || parent == kept(EngineHome::new(scope, home), Own::In(Subfolder::Daemons)))
     };
     let carrying = held.keys().filter_map(|path| Some(((named(path.file_name()?.to_str()?.strip_prefix(prefix)?.split_once('.')?.0)?, scoped(path)?), Some(path.clone()))));
     let listed = loaded.keys().filter_map(|(name, scope)| Some(((named(name.strip_prefix(prefix)?)?, *scope), None)));
@@ -315,7 +327,7 @@ pub fn planned(os: Os, prefix: &str, home: &Path, wanted: &[Daemon<Keep, Scope>]
     let start = waiting.values().map(|(daemon, _)| (daemon.id.name(), *daemon)).collect::<BTreeMap<_, _>>();
     let layers = iter::successors(Some(start), |left| {
         let holding = left.iter().filter(move |(_, daemon)| daemon.after.iter().any(move |before| left.contains_key(before.name())));
-        let next = holding.map(|(name, daemon)| (*name, *daemon)).collect::<BTreeMap<_, _>>();
+        let next = holding.map(|(&name, &daemon)| (name, daemon)).collect::<BTreeMap<_, _>>();
         match (left.is_empty(), next.len() == left.len()) {
             (true, _) => None,
             (false, true) => Some(BTreeMap::new()),
@@ -323,7 +335,7 @@ pub fn planned(os: Os, prefix: &str, home: &Path, wanted: &[Daemon<Keep, Scope>]
         }
     });
     let ranks = layers.enumerate().flat_map(|(rank, layer)| layer.into_keys().map(move |name| (name, rank))).collect::<BTreeMap<_, _>>();
-    let outdated = |daemon: &Daemon<Keep, Scope>| {
+    let outdated = |daemon: &Daemon<Keep<Start, Restart, NonZero<u16>>, Scope>| {
         uploaded(prefix, daemon, home).is_some_and(|(copy, source)| match (digests.get(&source), digests.get(&copy)) {
             (Some(stated), Some(found)) => stated != found,
             (Some(_) | None, None) | (None, Some(_)) => true,

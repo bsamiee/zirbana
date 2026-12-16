@@ -4,15 +4,18 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::slice;
 
 use bollard_stubs::models::{
-    ContainerCreateBody, EndpointSettings, HealthConfig, HostConfig, Mount, MountType, Network, NetworkingConfig, PortBinding, RestartPolicy, RestartPolicyNameEnum, Volume, VolumeCreateRequest,
+    ContainerCreateBody, EndpointSettings, HealthConfig, HostConfig, Mount, MountType, Network, NetworkCreateRequest, NetworkingConfig, PortBinding, RestartPolicy, RestartPolicyNameEnum, Volume,
+    VolumeCreateRequest,
 };
 use nonempty_collections::{NEVec, nebts, nev};
 use secrecy::{ExposeSecret as _, SecretString};
 use zirbana_docker::{Change, Daemon, DockerError, Formed, Gate, Gateway, Held, Holder, Project, ProjectObservation, Steps, Store, Wanted, config_hash, fronts, parts, planned, published};
 use zirbana_document::traefik::FRONTS;
-use zirbana_document::{Category, Container, Duration, Generated, Http, HttpPath, Kind, Label, Member, Name, Os, Probe, Ready, Refusal, Rule, Service, Signal, Stop, Subject, Upload, read};
+use zirbana_document::{
+    Category, Container, Duration, Generated, Http, HttpPath, Keep, Kind, Label, Member, Name, Os, Probe, Ready, Refusal, Restart, Rule, Service, Signal, Start, Stop, Subject, Upload, read,
+};
 use zirbana_image::{Image, select_acquisitions};
-use zirbana_plan::{Front, InstancePort, Keep};
+use zirbana_plan::{Front, InstancePort};
 use zirbana_shares::traefik::fronted;
 
 use crate::body::{BRIDGE, Failure, IMAGE, PIN, PROJECT, holding, labels, logs, owned, platform, row, search, tools};
@@ -30,8 +33,6 @@ const S3: NonZero<u16> = NonZero::new(8333).unwrap();
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [FIXTURES]
-
-fn daemon() -> Result<Daemon, Failure> { Ok(Daemon { platform: platform("amd64")?, store: Store::Containerd, loopback: true, gateway: Gateway::Bridge(BRIDGE) }) }
 
 fn server() -> Service {
     Service {
@@ -66,20 +67,25 @@ fn proxy() -> Service {
     Service { command: nev!["traefik".to_owned()], port: PING, ready: Ready::Probe { probe: Probe::Http(ping), .. }, stop: Stop { .. }, .. }
 }
 
-fn kept(ports: &[(NonZero<u16>, u16)]) -> BTreeMap<NonZero<u16>, NonZero<u16>> { ports.iter().filter_map(|(container, host)| Some((*container, NonZero::new(*host)?))).collect() }
+fn kept(ports: &[(NonZero<u16>, u16)]) -> BTreeMap<NonZero<u16>, NonZero<u16>> { ports.iter().filter_map(|&(container, host)| Some((container, NonZero::new(host)?))).collect() }
 
 fn formed<'record>(instance: &str, category: Category, member: Member, units: NEVec<Service>, ports: &'record BTreeMap<NonZero<u16>, NonZero<u16>>) -> Result<Formed<'record>, Failure> {
     Ok(Formed { instance: Name::try_new(instance)?, image: Image::resolve(member).selector(), category, member, services: units, ports })
 }
 
-fn assembled(project: &Project, formed: Vec<Formed<'_>>, containers: &[Container<Keep>]) -> Result<Result<Vec<NEVec<Wanted>>, NEVec<DockerError>>, Failure> {
+fn assembled(project: &Project, formed: Vec<Formed<'_>>, containers: &[Container<Keep<Start, Restart, NonZero<u16>>>]) -> Result<Result<Vec<NEVec<Wanted>>, NEVec<DockerError>>, Failure> {
     let fronts = fronts(&formed)?;
     let fronting = fronts.iter().map(|(name, port)| Front { name, port: *port }).collect::<Vec<_>>();
     let (flags, upload) = fronted(&fronting)?;
-    Ok(parts(project, formed, containers, &daemon()?, &flags, &upload))
+    Ok(parts(project, formed, containers, &Daemon { platform: platform("amd64")?, store: Store::Containerd, loopback: true, gateway: Gateway::Bridge(BRIDGE) }, &flags, &upload))
 }
 
-fn parted(instance: &str, units: NEVec<Service>, ports: &[(NonZero<u16>, u16)], containers: &[Container<Keep>]) -> Result<Result<NEVec<Wanted>, NEVec<DockerError>>, Failure> {
+fn parted(
+    instance: &str,
+    units: NEVec<Service>,
+    ports: &[(NonZero<u16>, u16)],
+    containers: &[Container<Keep<Start, Restart, NonZero<u16>>>],
+) -> Result<Result<NEVec<Wanted>, NEVec<DockerError>>, Failure> {
     let ports = kept(ports);
     match assembled(&tools()?, vec![formed(instance, Category::Cache, Member::Valkey, units, &ports)?], containers)? {
         Ok(machines) => Ok(Ok(machines.into_iter().next().ok_or(Failure::Machineless)?)),
@@ -231,13 +237,26 @@ fn part_is_refused_where_a_unit_has_no_kept_port_a_declared_name_or_too_long_a_n
 
 #[test]
 fn part_printed_for_debugging_names_its_variables_and_shows_none_of_their_secrets() -> Result<(), Failure> {
-    #[cfg_attr(dylint_lib = "rasm_lints", expect(stringified_error, reason = "What its `Debug` prints is the behavior under test, which shows no secret"))]
+    #[cfg_attr(dylint_lib = "taraz", expect(stringified_error, reason = "What its `Debug` prints is the behavior under test, which shows no secret"))]
     let printed = format!("{:?}", parted("cache", nev![server()], &[(SERVED, 49155)], &[])??);
     assert_eq!((printed.contains("VALKEYCLI_AUTH"), printed.contains(PASSWORD)), (true, false), "{printed}");
     Ok(())
 }
 
 // --- [PLANS]
+
+fn created_networks(steps: Steps) -> impl Iterator<Item = NetworkCreateRequest> {
+    steps.prepared.into_iter().filter_map(|change| match change {
+        Change::CreateNetwork(network) => Some(network),
+        Change::Unchanged { name: _ }
+        | Change::Remove { name: _ }
+        | Change::RemoveNetwork { name: _ }
+        | Change::CreateVolume { name: _, body: _ }
+        | Change::Create(_)
+        | Change::Recreate(_)
+        | Change::Update { name: _, body: _ } => None,
+    })
+}
 
 #[test]
 fn parts_start_unit_by_unit_once_every_container_and_first_unit_is_ready() -> Result<(), Failure> {
@@ -285,13 +304,7 @@ fn part_volume_is_kept_where_its_project_holds_it_and_refuses_the_plan_where_ano
 #[test]
 fn network_of_a_fixture_is_held_by_its_session_and_a_backends_by_its_project_alone() -> Result<(), Failure> {
     let cache = parted("cache", nev![server()], &[(SERVED, 49155)], &[])??;
-    let created = |steps: Steps| {
-        let labelled = steps.prepared.into_iter().filter_map(|change| {
-            let Change::CreateNetwork(network) = change else { return None };
-            network.labels
-        });
-        labelled.collect::<Vec<_>>()
-    };
+    let created = |steps| created_networks(steps).filter_map(|network| network.labels).collect::<Vec<_>>();
     let sessioned = labels([("zirbana.project", "fixture.laptop"), ("zirbana.session", "laptop"), ("zirbana.engine", env!("CARGO_PKG_VERSION"))]);
     let (laptop, ports) = (Project::Fixture { label: read::<Label>(br#""laptop""#)?, own: None }, kept(&[(SERVED, 49155)]));
     let held = assembled(&laptop, vec![formed("cache", Category::Cache, Member::Valkey, nev![server()], &ports)?], &[])??;
@@ -311,10 +324,7 @@ fn object_storage_network_is_made_under_the_session_its_parts_share_and_left_whi
     let formed =
         vec![formed("object-storage", Category::ObjectStorage, Member::Seaweedfs, nev![storage()], &stored)?, formed("reverse-proxy", Category::ReverseProxy, Member::Traefik, nev![proxy()], &none)?];
     let made = assembled(&tools()?, formed, &[])??;
-    let created = planned(&tools()?, &[], &made, &ProjectObservation::default())?.prepared.into_iter().filter_map(|change| {
-        let Change::CreateNetwork(network) = change else { return None };
-        Some((network.name, network.labels))
-    });
+    let created = created_networks(planned(&tools()?, &[], &made, &ProjectObservation::default())?).map(|network| (network.name, network.labels));
     let sessioned = labels([("zirbana.project", PROJECT), ("zirbana.session", PROJECT), ("zirbana.engine", env!("CARGO_PKG_VERSION"))]);
     let want = BTreeMap::from([("zirbana.tools.local".to_owned(), Some(labels([("zirbana.project", PROJECT)]))), ("zirbana.tools.local.object-storage".to_owned(), Some(sessioned))]);
     assert_eq!(created.collect::<BTreeMap<_, _>>(), want, "the project's network and object storage's own");

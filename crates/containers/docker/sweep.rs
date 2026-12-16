@@ -50,20 +50,29 @@ pub struct Sweep {
 
 pub async fn observe_expiry(docker: &Docker, home: EngineHome<'_>, bound: NonZero<usize>) -> Result<(SweepObservation, Vec<DockerError>), NEVec<DockerError>> {
     fn taken(lock: &Path) -> Result<bool, DockerError> {
-        let file = match fs_err::File::open(lock) {
-            Err(absent) if absent.kind() == io::ErrorKind::NotFound => return Ok(false),
-            opened => opened?,
-        };
-        match file.try_lock_shared() {
-            Ok(()) => Ok(false),
-            Err(TryLockError::WouldBlock) => Ok(true),
-            Err(TryLockError::Error(source)) => Err(source.into()),
+        match fs_err::File::open(lock) {
+            Err(absent) if absent.kind() == io::ErrorKind::NotFound => Ok(false),
+            opened => match opened?.try_lock_shared() {
+                Ok(()) => Ok(false),
+                Err(TryLockError::WouldBlock) => Ok(true),
+                Err(TryLockError::Error(source)) => Err(source.into()),
+            },
         }
     }
     let entries = async |folder: PathBuf| {
-        let listing = task::spawn_blocking(move || match fs_err::read_dir(&folder) {
-            Err(absent) if absent.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-            opened => opened?.map(|next| next.and_then(|item| Ok((item.path(), item.file_type()?)))).collect::<io::Result<Vec<(PathBuf, FileType)>>>(),
+        let listing = task::spawn_blocking(move || {
+            let opened = match fs_err::read_dir(folder) {
+                Err(absent) if absent.kind() == io::ErrorKind::NotFound => None,
+                opened => Some(opened?),
+            };
+            opened
+                .into_iter()
+                .flatten()
+                .map(|next| {
+                    let item = next?;
+                    Ok((item.path(), item.file_type()?))
+                })
+                .collect::<io::Result<Vec<(PathBuf, FileType)>>>()
         });
         Ok::<_, DockerError>(listing.await.map_err(io::Error::from)??)
     };
@@ -102,9 +111,9 @@ pub async fn observe_expiry(docker: &Docker, home: EngineHome<'_>, bound: NonZer
             (kept(home, Own::Socket { version: &version }) == socket).then_some((version, locks))
         });
         let sessions = sessions.collect::<Vec<_>>();
+        let occupied = |locks: [PathBuf; 2]| locks.iter().map(PathBuf::as_path).map(taken).process_results(|mut each| each.any(core::convert::identity));
         let read = task::spawn_blocking(move || {
-            let occupied = |locks: [PathBuf; 2]| locks.iter().map(PathBuf::as_path).map(taken).process_results(|mut each| each.any(|locked| locked));
-            let live = sessions.into_iter().map(|(version, locks)| occupied(locks).map(|locked| locked.then_some(version)));
+            let live = sessions.into_iter().map(|(version, locks)| Ok::<_, DockerError>(occupied(locks)?.then_some(version)));
             live.process_results(|versions| versions.flatten().collect::<BTreeSet<_>>())
         });
         read.await.map_err(io::Error::from).map_err(DockerError::from)?

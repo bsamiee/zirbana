@@ -59,12 +59,14 @@ pub async fn read(machine: &Connection) -> Result<Held, NEVec<MachineError>> {
         _ if groups.split(u8::is_ascii_whitespace).any(|group| group == GROUP.as_bytes()) => Login::Grouped,
         _ => Login::Ungrouped,
     });
-    #[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error, reason = "A release no semver reads, an absent `docker` printing none among them, is one the baseline installs over"))]
-    let release = cli.map_err(MachineError::from).map(|CommandOutput { stdout, stderr: _, status: _ }| Version::parse(String::from_utf8_lossy(&stdout).trim_ascii()).ok());
+    let release = cli.map_err(MachineError::from).map(|CommandOutput { stdout, stderr: _, status: _ }| Version::parse(String::from_utf8_lossy(&stdout).trim_ascii()));
     let running = Validated::from(systemd.map_err(MachineError::from));
     let found = Validated::from(command.map_err(MachineError::from));
     let held = login.map4(Validated::from(release), running, found, |login, release, running, git| Held {
-        docker: release.map(|release| Installed { release, running: running.status == 0 }),
+        docker: match release {
+            Ok(release) => Some(Installed { release, running: running.status == 0 }),
+            Err(semver::Error { .. }) => None,
+        },
         login,
         git: git.status == 0,
     });

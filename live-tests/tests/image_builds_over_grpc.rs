@@ -5,7 +5,7 @@ use std::path::Path;
 use bollard::errors::Error;
 use bollard::models::ContainerCreateBody;
 use bollard::query_parameters::{CreateContainerOptions, LogsOptions, RemoveContainerOptions, RemoveImageOptions};
-use futures::TryStreamExt as _;
+use futures::{StreamExt as _, TryStreamExt as _, stream};
 use rstest::rstest;
 use tempfile::TempDir;
 use tokio::process::Command;
@@ -18,18 +18,19 @@ use crate::ssh_reaches_docker_on_a_machine::machine;
 use crate::support::endpoint::guested;
 use crate::support::local_docker;
 
-type Failure = Box<dyn core::error::Error>;
-
 async fn committed() -> Result<(TempDir, Snapshot), Trial> {
     let home = TempDir::new()?;
-    for (path, bytes) in [("apps/docs/public/index.html", &b"<p>docs</p>\n"[..]), ("notes.txt", b"outside the folder served\n")] {
-        let file = home.path().join(path);
-        fs_err::tokio::create_dir_all(file.parent().unwrap_or_else(|| home.path())).await?;
-        fs_err::tokio::write(file, bytes).await?;
-    }
+    stream::iter([("apps/docs/public/index.html", &b"<p>docs</p>\n"[..]), ("notes.txt", b"outside the folder served\n")])
+        .then(async |(path, bytes)| {
+            let file = home.path().join(path);
+            fs_err::tokio::create_dir_all(file.parent().unwrap_or_else(|| home.path())).await?;
+            fs_err::tokio::write(file, bytes).await
+        })
+        .try_collect::<()>()
+        .await?;
     let git_command = |arguments: &[&str]| {
         let mut command = Command::new("git");
-        command.current_dir(home.path()).args(arguments);
+        command.current_dir(&home).args(arguments);
         command
     };
     ran(&mut git_command(&["init", "--quiet"])).await?;
@@ -47,7 +48,7 @@ async fn removed(docker: &Docker, image: &str) -> Result<(), Error> {
 }
 
 #[tokio::test]
-async fn two_builds_of_one_tree_give_one_image_id() -> Result<(), Failure> {
+async fn two_builds_of_one_tree_give_one_image_id() -> Result<(), Box<dyn core::error::Error>> {
     async fn filed(taken: &Snapshot, name: &str) -> Result<String, Trial> {
         let files = Build::Files { folder: Path::new("./apps/docs/public") };
         let (file, held) = (Dockerfile::from(&files), serve_repository(taken).await?);
@@ -60,15 +61,13 @@ async fn two_builds_of_one_tree_give_one_image_id() -> Result<(), Failure> {
     let first = filed(&taken, "zirbana-trial-bases:once").await?;
     let second = filed(&taken, "zirbana-trial-bases:twice").await?;
     let docker = reached(&guested().await?)?;
-    for tag in ["zirbana-trial-bases:once", "zirbana-trial-bases:twice"] {
-        removed(&docker, tag).await?;
-    }
+    stream::iter(["zirbana-trial-bases:once", "zirbana-trial-bases:twice"]).then(|tag| removed(&docker, tag)).try_collect::<()>().await?;
     assert_eq!(second, first, "the epoch and the rewritten layer times make one input one image");
     Ok(())
 }
 
 #[tokio::test]
-async fn a_base_image_the_daemon_holds_no_image_of_is_pulled_before_the_solve() -> Result<(), Failure> {
+async fn a_base_image_the_daemon_holds_no_image_of_is_pulled_before_the_solve() -> Result<(), Box<dyn core::error::Error>> {
     const BASE: &str = "public.ecr.aws/docker/library/hello-world@sha256:1e4c05b897a751332ce85c7e9449da2d93514ea2dea6dbb0e2753c9e949b2bfa";
     const NAME: &str = "zirbana-trial-bases:resolved";
     let docker = local_docker().await?;
@@ -92,7 +91,7 @@ async fn a_base_image_the_daemon_holds_no_image_of_is_pulled_before_the_solve() 
 }
 
 #[tokio::test]
-async fn an_app_builds_on_a_machine_s_docker_from_this_computer_s_snapshot_through_a_forward_of_its_port() -> Result<(), Failure> {
+async fn an_app_builds_on_a_machine_s_docker_from_this_computer_s_snapshot_through_a_forward_of_its_port() -> Result<(), Box<dyn core::error::Error>> {
     const RUN: &str = "zirbana-trial-s9-run";
     let machine = machine().await?;
     let docker = dialed(&machine)?;
@@ -110,7 +109,7 @@ async fn an_app_builds_on_a_machine_s_docker_from_this_computer_s_snapshot_throu
         docker.start_container(RUN, None).await?;
         docker.wait_container(RUN, None).try_collect::<Vec<_>>().await?;
         let said = docker.logs(RUN, Some(LogsOptions { stdout: true, ..LogsOptions::default() })).map_ok(|output| output.into_bytes().to_vec()).try_concat().await?;
-        Ok::<_, Failure>((held, String::from_utf8(said)?))
+        Ok::<_, Box<dyn core::error::Error>>((held, String::from_utf8(said)?))
     }
     .await;
     docker.remove_container(RUN, Some(RemoveContainerOptions { force: true, ..RemoveContainerOptions::default() })).await.or_else(|error| match error {
@@ -130,7 +129,7 @@ const BUSYBOX: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b08
 #[case::secret_mount("RUN --mount=type=secret,id=token true")]
 #[case::failing_step("RUN false")]
 #[tokio::test]
-async fn a_build_refused_answers_its_refusal_and_names_no_image(#[case] step: &str) -> Result<(), Failure> {
+async fn a_build_refused_answers_its_refusal_and_names_no_image(#[case] step: &str) -> Result<(), Box<dyn core::error::Error>> {
     const NAME: &str = "zirbana-trial-bases:refused-step";
     let docker = reached(&guested().await?)?;
     let platform = observe_daemon(&docker).await?.platform;

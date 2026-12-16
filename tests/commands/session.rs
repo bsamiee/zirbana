@@ -236,7 +236,11 @@ fn hold_of_a_label_whose_removal_runs_is_answered_once_it_ends() -> io::Result<(
             let connection = connection?;
             let mut asked = String::new();
             let mut reader = BufReader::new(&connection);
-            while reader.read_line(&mut asked)? > 2 && !asked.ends_with("\r\n\r\n") {}
+            iter::from_fn(|| {
+                let read = reader.read_line(&mut asked);
+                (!matches!(read, Ok(size) if size <= 2 || asked.ends_with("\r\n\r\n"))).then_some(read.map(drop))
+            })
+            .collect::<io::Result<()>>()?;
             let body = if asked.contains("/volumes") { r#"{"Volumes":[],"Warnings":[]}"# } else { "[]" };
             (&connection).write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes())
         })
@@ -349,11 +353,11 @@ fn attach_starts_serve_and_reads_its_one_line(#[case] arranged: fn(&Path) -> io:
             let pid = peer.peer_cred()?.pid.and_then(Pid::from_raw).ok_or(io::ErrorKind::NotFound)?;
             kill_process(pid, Signal::KILL)?;
             fs_err::File::open(&lock)?.lock()?;
-            true
+            Ok(true)
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-        Err(error) => return Err(error),
-    };
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }?;
     let stderr = String::from_utf8_lossy(&ended.stderr).into_owned();
     read?;
     let outcome = (ExitCode::try_from(ended.status), line.contains(r#""result":""#), lock.to_str().is_some_and(|named| stderr.contains(named)), listening);
@@ -439,7 +443,7 @@ fn attach_answers_each_line_of_its_input_and_refuses_what_no_fixture_serves() ->
 fn attach_reads_a_structure_folder_from_the_deepest_recorded_root_above_its_folder(#[case] roots: &[&str], #[case] working: &str, #[case] read_from: &str) -> io::Result<()> {
     let (home, made) = (TempDir::new()?, TempDir::new()?);
     let _docker = daemon(home.path())?;
-    let tree = fs_err::canonicalize(made.path())?;
+    let tree = fs_err::canonicalize(&made)?;
     let folders = ["repo/apps/api.Tests/bin/Debug/net11.0", "repo/apps/api", "repo/.worktrees/w/apps/api", "repo/.worktrees/v/apps/api"];
     folders.iter().try_for_each(|within| fs_err::create_dir_all(tree.join(within)))?;
     fs_err::os::unix::fs::symlink(tree.join("repo"), tree.join("link"))?;

@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use std::io;
 
 use bollard::query_parameters::{RemoveContainerOptions, RemoveVolumeOptions};
+use futures::{StreamExt as _, TryStreamExt as _, stream};
 use nonempty_collections::NEVec;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
@@ -79,17 +80,17 @@ async fn cleared(docker: &Docker, backend: &Name) -> Result<(), Unstarted> {
     let ProjectObservation { containers: held, networks, listed, volumes } = observe_project(docker, &project, NonZero::<usize>::MIN).await?;
     let forced = || Some(RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() });
     let named = held.iter().filter_map(|container| container.name.clone()).chain(listed.into_iter().flat_map(|listed| listed.names.into_iter().flatten()));
-    for name in named {
-        gone(docker.remove_container(name.trim_start_matches('/'), forced()).await)?;
-    }
+    stream::iter(named).then(async |name| gone(docker.remove_container(name.trim_start_matches('/'), forced()).await)).try_collect::<()>().await?;
     let owned = project.clone();
     let project = network(&project).name;
-    for name in networks.iter().filter(|bridge| belongs(bridge.labels.as_ref(), &owned)).filter_map(|bridge| bridge.name.as_deref()) {
-        gone(docker.remove_network(name).await)?;
-    }
-    for volume in volumes.iter().filter(|volume| volume.name.strip_prefix(project.as_str()).is_some_and(|rest| rest.starts_with('.'))) {
-        gone(docker.remove_volume(&volume.name, None::<RemoveVolumeOptions>).await)?;
-    }
+    stream::iter(networks.iter().filter(|bridge| belongs(bridge.labels.as_ref(), &owned)).filter_map(|bridge| bridge.name.as_deref()))
+        .then(async |name| gone(docker.remove_network(name).await))
+        .try_collect::<()>()
+        .await?;
+    stream::iter(volumes.iter().filter(|volume| volume.name.strip_prefix(&project).is_some_and(|rest| rest.starts_with('.'))))
+        .then(async |volume| gone(docker.remove_volume(&volume.name, None::<RemoveVolumeOptions>).await))
+        .try_collect::<()>()
+        .await?;
     Ok(())
 }
 
@@ -223,10 +224,11 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
         let logged = zirbana_worker::append(&log, "api_events").await?;
         let mut media = login(&case.record, "media_inbox", "media_inbox").await?;
         let lease = "SELECT message::text FROM zirbana.lease('uploads', 5, 1, '30 seconds', NULL)";
-        let mut messages = Vec::new();
-        while let Some(message) = sqlx::query_scalar::<_, String>(lease).fetch_optional(&mut media).await? {
-            messages.push(message);
-        }
+        let messages = stream::try_unfold(&mut media, async |connection| {
+            Ok::<_, sqlx::Error>(sqlx::query_scalar::<_, String>(lease).fetch_optional(&mut *connection).await?.map(|message| (message, connection)))
+        })
+        .try_collect::<Vec<_>>()
+        .await?;
         let admitted = sqlx::query_scalar::<_, Vec<String>>("SELECT senders FROM zirbana.queue WHERE name = 'uploads'").fetch_one(&mut media).await?;
         media.close().await?;
         let mut events = login(&case.record, "api_events", "api_events").await?;
@@ -235,9 +237,7 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
         let mut admin = login(&case.record, "api_db", "api_db").await?;
         let rows = sqlx::query_as::<_, (String, bool, bool, Option<String>)>("SELECT name, receiver IS NULL, stream, receiver FROM zirbana.queue ORDER BY name").fetch_all(&mut admin).await?;
         admin.close().await?;
-        for pool in [source, home, log] {
-            pool.close().await;
-        }
+        stream::iter([source, home, log]).for_each(async |pool| pool.close().await).await;
         Ok::<_, Unstarted>((first, second, (sent, read, keyed), (moved, again, retaken, logged), (messages, admitted), entries, rows))
     }
     .await;
@@ -246,25 +246,22 @@ async fn a_send_committed_in_one_apps_database_arrives_once_in_its_receivers() -
     swept?;
     let spellings = databases.iter().map(|database| database.spelling.as_str()).collect::<Vec<_>>();
     assert_eq!(spellings, ["api_db", "api_events", "media_inbox"], "`api`'s database, the stream's, and the received queue's own");
+    let work = |step: &&Step| match step {
+        Step::Install { database: _, mover: _ } | Step::Queue { database: _, row: _ } | Step::Use { database: _, role: _ } | Step::Send { database: _, role: _ } => true,
+        Step::CreateRole { role: _ }
+        | Step::ResetPassword { role: _ }
+        | Step::EnableLogin { role: _ }
+        | Step::Retire { role: _ }
+        | Step::Limit { role: _, connections: _ }
+        | Step::CreateDatabase { name: _, owner: _ }
+        | Step::Own { database: _, owner: _ }
+        | Step::Grant { database: _, structured: _ }
+        | Step::Bound { database: _, temp: _ }
+        | Step::CreateExtension { database: _, name: _ }
+        | Step::Apply { database: _, files: _, hash: _ } => false,
+    };
     let steps = |taken: &Steps| match taken {
-        Steps::Databases(listed) => listed
-            .steps
-            .iter()
-            .filter(|step| match step {
-                Step::Install { database: _, mover: _ } | Step::Queue { database: _, row: _ } | Step::Use { database: _, role: _ } | Step::Send { database: _, role: _ } => true,
-                Step::CreateRole { role: _ }
-                | Step::ResetPassword { role: _ }
-                | Step::EnableLogin { role: _ }
-                | Step::Retire { role: _ }
-                | Step::Limit { role: _, connections: _ }
-                | Step::CreateDatabase { name: _, owner: _ }
-                | Step::Own { database: _, owner: _ }
-                | Step::Grant { database: _, structured: _ }
-                | Step::Bound { database: _, temp: _ }
-                | Step::CreateExtension { database: _, name: _ }
-                | Step::Apply { database: _, files: _, hash: _ } => false,
-            })
-            .count(),
+        Steps::Databases(listed) => listed.steps.iter().filter(work).count(),
         Steps::Users(_) | Steps::Buckets(_) | Steps::Routers(_) => usize::MAX,
     };
     assert_eq!((steps(&first), second), (3 + 4 + 3 + 1, Steps::Databases(Databases::default())), "the work schema planned whole, and a second plan takes nothing");

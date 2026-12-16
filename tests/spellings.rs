@@ -9,10 +9,6 @@ use zirbana_plan::{Instance, Resources, resolved, spelled};
 
 use crate::document::checked;
 
-// --- [TYPES] ---------------------------------------------------------------------------
-
-type Shape = serde_path_to_error::Error<serde_json::Error>;
-
 #[derive(Debug, Clone, Copy)]
 enum Need {
     Bucket,
@@ -31,13 +27,11 @@ fn private(app: &str, key: &str) -> Result<Owner, Refusal> { Ok(Owner::App { app
 
 fn refused(owner: Owner, field: Field, by: By) -> Refusal { Refusal::Unhonored { subject: Box::new(Subject::Owner(owner)), field, by, within: Box::new(Subject::Local) } }
 
-fn kept(text: &str, spell: impl Fn(&Owner, Category) -> String) -> Result<Result<BTreeSet<(String, String)>, NEVec<Refusal>>, Shape> {
-    let planned = checked(text).map(|checked| checked.and_then(|document| resolved(&document, Os::Linux)));
-    planned.map(|held| {
-        held.map(|Resources { containers: _, daemons: _, instances }| {
-            instances.iter().flat_map(|Instance { category, shares, placed: _ }| shares.iter().map(|share| (instance(*category).to_string(), spell(&share.owner, *category)))).collect()
-        })
-    })
+fn kept(text: &str, spell: impl Fn(&Owner, Category) -> String) -> Result<Result<BTreeSet<(String, String)>, NEVec<Refusal>>, serde_path_to_error::Error<serde_json::Error>> {
+    let planned = checked(text)?.and_then(|document| resolved(&document, Os::Linux));
+    Ok(planned.map(|Resources { containers: _, daemons: _, instances }| {
+        instances.iter().flat_map(|Instance { category, shares, placed: _ }| shares.iter().map(|share| (instance(*category).to_string(), spell(&share.owner, *category)))).collect()
+    }))
 }
 
 fn pairs<const N: usize>(pairs: [(&str, &str); N]) -> BTreeSet<(String, String)> { pairs.into_iter().map(|(one, other)| (one.to_owned(), other.to_owned())).collect() }
@@ -69,16 +63,16 @@ proptest! {
         };
         let [one, other] = drawn;
         let (one, other) = (owner(one)?, owner(other)?);
-        let (spelling, written) = (spelled(&one, category), one.to_string());
+        let (spelling, written, rewritten) = (spelled(&one, category), one.to_string(), other.to_string());
         prop_assert_eq!(spelling.len(), written.len(), "`{}` in `{}`: {}", written, category, spelling);
         prop_assert!(!spelling.contains('.') && !spelling.bytes().any(|byte| byte.is_ascii_uppercase()), "`{}` in `{}`: {}", written, category, spelling);
-        let alike = written.to_lowercase() == other.to_string().to_lowercase();
+        let alike = written.to_lowercase() == rewritten.to_lowercase();
         prop_assert_eq!(spelling == spelled(&other, category), alike, "`{}` and `{}` in `{}`", one, other, category);
     }
 }
 
 #[test]
-fn full_fixture_names_each_instance_and_spells_each_share_inside_it() -> Result<(), Shape> {
+fn full_fixture_names_each_instance_and_spells_each_share_inside_it() -> Result<(), serde_path_to_error::Error<serde_json::Error>> {
     let want = pairs([
         ("main", "photo-desk_maindb"),
         ("main", "ingest2_db"),
@@ -101,7 +95,7 @@ proptest! {
     fn every_request_is_refused_by_its_spelling_exactly_where_its_member_refuses_it(
         name in prop_oneof!["[a-z]{1,3}", "[a-z]{1,3}-s3alia[s]?", "[a-z]-[s3]{1,2}alias"].prop_filter("app `pg` is refused at check", |name| name != "pg"),
         key in prop_oneof!["[sS]3[aA]lias", "[sS]3[aA]lia", "[a-z]{1,4}", "[sS]3[aA]lias[a-z]"]
-            .prop_filter("a key every language's file spells", |key| !matches!(Key::try_new(key.as_str()), Err(Refusal::Value { rule: Rule::Key, found: _ }))),
+            .prop_filter("a key every language's file spells", |key| !matches!(Key::try_new(key), Err(Refusal::Value { rule: Rule::Key, found: _ }))),
         need in select(&[Need::Bucket, Need::Queue, Need::Database, Need::Cache, Need::Kv, Need::Stream][..]),
     ) {
         let app = |named: &str, stated: &str| format!(r#"{{"id":"app:{named}","source":{{"node":{{"folder":"./apps/{named}"}}}},"needs":{stated}}}"#);

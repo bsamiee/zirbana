@@ -28,9 +28,7 @@ fn engine(root: &Path, app: &str, command: &[&str], secret: Option<&OsStr>) -> C
     let mut launched = Command::new(env!("CARGO_BIN_FILE_ZIRBANA_CLI_zirbana"));
     launched.args(["exec", app, "--"]).args(command).current_dir(root).env("HOME", root).stdin(Stdio::null());
     launched.env_remove("ZIRBANA_LOG").env_remove("ZIRBANA_STRIPE_KEY");
-    if let Some(secret) = secret {
-        launched.env("ZIRBANA_STRIPE_KEY", secret);
-    }
+    launched.envs(secret.map(|value| ("ZIRBANA_STRIPE_KEY", value)));
     launched
 }
 
@@ -71,7 +69,7 @@ async fn exec_passes_on_an_interrupt_its_terminal_did_not_send() -> io::Result<(
     let script = "trap 'exit 9' INT; printf 'ready\\n'; while :; do sleep 1; done";
     let mut command = tokio::process::Command::from(exec(root.path(), "web", script, Some(OsStr::new("sk_test"))));
     let mut child = command.process_group(0).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true).spawn()?;
-    let Some((id, stdout)) = child.id().zip(child.stdout.take()) else { return Err(ErrorKind::NotFound.into()) };
+    let (id, stdout) = child.id().zip(child.stdout.take()).ok_or(ErrorKind::NotFound)?;
     let ready = tokio::time::timeout(Duration::from_secs(60), BufReader::new(stdout).lines().next_line()).await??;
     let sent = tokio::process::Command::new("kill").args(["-INT", &id.to_string()]).status().await?;
     let ended = tokio::time::timeout(Duration::from_secs(10), child.wait()).await??;
@@ -139,7 +137,7 @@ async fn exec_keeps_its_commands_status_and_reports_the_output_it_could_not_writ
         Some(value) => command.env(name, value),
         None => command.env_remove(name),
     });
-    carried.current_dir(root.path()).stdin(Stdio::null());
+    carried.current_dir(&root).stdin(Stdio::null());
     let file = fs_err::tokio::File::create(root.path().join("capped")).await?.into_std().await.into_file();
     let output = tokio::time::timeout(Duration::from_secs(60), capped.stdout(file).stderr(Stdio::piped()).kill_on_drop(true).spawn()?.wait_with_output()).await??;
     let (code, _, stderr) = read(&output);

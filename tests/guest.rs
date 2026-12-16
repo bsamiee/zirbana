@@ -87,7 +87,7 @@ fn guest_size_is_stated_or_drawn_from_the_mac_in_whole_mebibytes(
         memory: String,
     }
     let text = file(&stated, processors, mac, "");
-    let Sized { cpus: written, memory: bytes } = serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(&text))?;
+    let Sized { cpus: written, memory: bytes } = zirbana_document::read(text.as_bytes())?;
     assert_eq!((written, bytes.as_str()), (cpus, memory), "stated {stated:?}, a Mac of {processors} processors and {mac} bytes");
     Ok(())
 }

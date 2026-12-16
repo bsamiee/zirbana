@@ -44,6 +44,6 @@ pub use instances::{Hosting, Instance, Placed, form};
 pub use keep::HOUSEKEEPING_MINUTES;
 pub use placement::{Placement, Routed, placed};
 pub use processes::Run;
-pub use resolution::{Keep, Resources, resolved};
+pub use resolution::{Resources, resolved};
 pub use secrets::{secrets, unheld};
 pub use shares::{Home, Share, ShareKind, Work, spelled};

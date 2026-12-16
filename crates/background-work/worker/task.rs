@@ -1,11 +1,13 @@
 use core::future;
-use core::pin::Pin;
 use std::collections::VecDeque;
 use std::sync::{Arc, LazyLock};
 use std::{io, panic};
 
+use futures::future::{BoxFuture, Either};
+use futures::stream::{self, StreamExt as _};
 use jiff::Timestamp;
 use tokio::runtime::{Builder, Handle, Runtime};
+use tokio::sync::mpsc::error::SendError;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot::error::TryRecvError;
 use tokio::sync::{Mutex, OnceCell, oneshot, watch};
@@ -17,25 +19,13 @@ use tokio::time::{self, Instant};
 use crate::WorkerError;
 #[cfg(feature = "postgres")]
 use crate::decisions::REST;
-use crate::decisions::{Answered, Channel, Command, Event, Machine, Request, Responder};
+use crate::decisions::{Answered, Channel, Command, Event, Machine, Request};
 use crate::memory::Memory;
 use crate::messages::{self, Answer, Call, Complete, Envelope, Open, Poll, Queue, Source, Stop, Stream};
 #[cfg(feature = "postgres")]
 use crate::postgres::Postgres;
 
-// --- [TYPES] ---------------------------------------------------------------------------
-
-type Flight = Pin<Box<dyn Future<Output = Result<Answered, WorkerError>> + Send>>;
-
 // --- [MODELS] --------------------------------------------------------------------------
-
-#[derive(Debug)]
-enum Ask {
-    Poll { slots: u16, reply: Responder<Answer> },
-    Unread { answer: Result<Answer, WorkerError> },
-    Complete { complete: Complete, reply: Responder<()> },
-    Call { call: Call, reply: Responder<messages::Reply> },
-}
 
 #[derive(Debug)]
 enum Queued {
@@ -56,7 +46,7 @@ enum Store {
 }
 
 impl Store {
-    fn run(&mut self, request: Request, now: Instant) -> Flight {
+    fn run(&mut self, request: Request, now: Instant) -> BoxFuture<'static, Result<Answered, WorkerError>> {
         match (self, request) {
             (Self::Memory { memory, queued: _ }, Request::Lease { count }) => {
                 let (envelopes, again) = memory.lease(count, now);
@@ -71,49 +61,50 @@ impl Store {
             (Self::Memory { memory: _, queued: _ }, Request::Release) => Box::pin(future::ready(Ok(Answered::Released))),
             #[cfg(feature = "postgres")]
             (Self::Postgres(postgres), Request::Lease { count }) => {
-                let leasing = postgres.lease(count);
+                let postgres = postgres.clone();
                 Box::pin(async move {
-                    let envelopes = leasing.await?;
+                    let envelopes = postgres.guarded(postgres.lease(count)).await?;
                     let again = envelopes.is_empty().then(|| Instant::now() + REST);
                     Ok(Answered::Leased { envelopes, again })
                 })
             }
             #[cfg(feature = "postgres")]
             (Self::Postgres(postgres), Request::Renew { at, until, leases }) => {
-                let renewing = time::timeout_at(until, postgres.renew(leases));
+                let postgres = postgres.clone();
+                let renewing = time::timeout_at(until, async move { postgres.guarded(postgres.renew(leases)).await });
                 Box::pin(async move { Ok(Answered::Renewed { at, statuses: renewing.await.map_err(|Elapsed { .. }| WorkerError::Unrenewed)?? }) })
             }
             #[cfg(feature = "postgres")]
             (Self::Postgres(postgres), Request::Settle { settlements }) => {
-                let settling = postgres.settle(settlements);
-                Box::pin(async move { Ok(Answered::Settled(settling.await?)) })
+                let postgres = postgres.clone();
+                Box::pin(async move { postgres.guarded(postgres.settle(settlements)).await.map(Answered::Settled) })
             }
             #[cfg(feature = "postgres")]
             (Self::Postgres(postgres), Request::Fire { slot }) => {
-                let firing = postgres.fire(slot);
+                let postgres = postgres.clone();
                 Box::pin(async move {
-                    firing.await?;
+                    postgres.guarded(postgres.fire(slot)).await?;
                     Ok(Answered::Fired { slot })
                 })
             }
             #[cfg(feature = "postgres")]
             (Self::Postgres(postgres), Request::Release) => {
-                let releasing = postgres.release();
+                let postgres = postgres.clone();
                 Box::pin(async move {
-                    releasing.await?;
+                    postgres.guarded(postgres.release()).await?;
                     Ok(Answered::Released)
                 })
             }
         }
     }
 
-    fn journal(&mut self, delivery: Option<String>, call: Call, reply: Responder<messages::Reply>, now: Instant) -> Pin<Box<dyn Future<Output = Event> + Send>> {
+    fn journal(&mut self, delivery: Option<String>, call: Call, reply: oneshot::Sender<Result<messages::Reply, WorkerError>>, now: Instant) -> BoxFuture<'static, Event> {
         match self {
             Self::Memory { memory, queued: _ } => Box::pin(future::ready(Event::Journaled { delivery, result: memory.journal(call, now), reply })),
             #[cfg(feature = "postgres")]
             Self::Postgres(postgres) => {
-                let journaling = postgres.journal(call);
-                Box::pin(async move { Event::Journaled { delivery, result: journaling.await, reply } })
+                let postgres = postgres.clone();
+                Box::pin(async move { Event::Journaled { delivery, result: postgres.journal(call).await, reply } })
             }
         }
     }
@@ -152,16 +143,13 @@ impl Spawned {
 
     pub(crate) async fn ended<T>(&self, ended: Result<T, WorkerError>) -> Result<T, WorkerError> {
         let joined = self.joined.get_or_init(async || (&mut *self.task.lock().await).await.map_err(Arc::new)).await;
-        match joined {
-            Ok(()) => ended,
-            Err(source) => Err(WorkerError::Ended { source: Some(Arc::clone(source)) }),
-        }
+        joined.clone().map_err(|source| WorkerError::Ended { source: Some(source) }).and(ended)
     }
 }
 
 #[derive(Debug)]
 pub struct Worker {
-    asks: UnboundedSender<Ask>,
+    asks: UnboundedSender<Event>,
     stops: watch::Sender<Option<Stop>>,
     task: Spawned,
 }
@@ -174,34 +162,98 @@ impl Worker {
         let handle = runtime()?;
         let _entered = handle.enter();
         let Open { source, timeout, retry, version } = open;
-        let (schedule, store) = match source {
-            Source::Queue(queue) => (None, queue),
-            Source::Schedule { cron, into } => (Some(cron), into),
+        let queue = |store, schedule| {
+            let machine = Machine::new(Channel::Queue, retry, timeout, schedule, Instant::now(), Timestamp::now());
+            match store {
+                Queue::Memory { retention } => {
+                    let (queued, received) = mpsc::unbounded_channel();
+                    let memory = Store::Memory { memory: Memory::new(retry.attempts, retention), queued: received };
+                    Ok(Opened::Memory(Self::spawned(&handle, memory, machine), MemoryQueue { queued }))
+                }
+                #[cfg(feature = "postgres")]
+                Queue::Postgres { url, name } => Ok(Opened::Postgres(Self::spawned(&handle, Store::Postgres(Postgres::queue(&url, name, retry.attempts, version)?), machine))),
+                #[cfg(not(feature = "postgres"))]
+                Queue::Postgres { url: _, name: _ } => Err(WorkerError::Unbuilt),
+            }
+        };
+        match source {
+            Source::Queue(store) => queue(store, None),
+            Source::Schedule { cron, into } => queue(into, Some(cron)),
             #[cfg(feature = "postgres")]
             Source::Stream(Stream::Postgres { url, name, app, worker, from }) => {
                 let store = Store::Postgres(Postgres::stream(&url, name, format!("{app}/{worker}"), from, retry.attempts)?);
-                return Ok(Opened::Postgres(Self::spawned(&handle, store, Machine::new(Channel::Stream, retry, timeout, None, Instant::now(), Timestamp::now()))));
+                Ok(Opened::Postgres(Self::spawned(&handle, store, Machine::new(Channel::Stream, retry, timeout, None, Instant::now(), Timestamp::now()))))
             }
             #[cfg(not(feature = "postgres"))]
-            Source::Stream(Stream::Postgres { url: _, name: _, app: _, worker: _, from: _ }) => return Err(WorkerError::Unbuilt),
-        };
-        let machine = Machine::new(Channel::Queue, retry, timeout, schedule, Instant::now(), Timestamp::now());
-        match store {
-            Queue::Memory { retention } => {
-                let (queued, received) = mpsc::unbounded_channel();
-                let memory = Store::Memory { memory: Memory::new(retry.attempts, retention), queued: received };
-                Ok(Opened::Memory(Self::spawned(&handle, memory, machine), MemoryQueue { queued }))
-            }
-            #[cfg(feature = "postgres")]
-            Queue::Postgres { url, name } => Ok(Opened::Postgres(Self::spawned(&handle, Store::Postgres(Postgres::queue(&url, name, retry.attempts, version)?), machine))),
-            #[cfg(not(feature = "postgres"))]
-            Queue::Postgres { url: _, name: _ } => Err(WorkerError::Unbuilt),
+            Source::Stream(Stream::Postgres { url: _, name: _, app: _, worker: _, from: _ }) => Err(WorkerError::Unbuilt),
         }
     }
 
     fn spawned(handle: &Handle, store: Store, machine: Machine) -> Self {
         let ((asks, asked), (stops, stopped)) = (mpsc::unbounded_channel(), watch::channel(None));
-        Self { asks, stops, task: Spawned::new(handle.spawn(driven(store, machine, asked, stopped))) }
+        let drive = async move |(mut backend, mut state, mut requests, mut shutdowns, mut journals, mut pending, mut flight, wake): (
+            Store,
+            Machine,
+            UnboundedReceiver<Event>,
+            watch::Receiver<Option<Stop>>,
+            JoinSet<Event>,
+            VecDeque<Event>,
+            Option<BoxFuture<'static, Result<Answered, WorkerError>>>,
+            Option<Instant>,
+        )| {
+            let event = match pending.pop_front() {
+                Some(event) => Some(event),
+                None => {
+                    let calling = flight.as_mut().map_or_else(|| Either::Left(future::pending()), Either::Right);
+                    let sleeping = wake.map(time::sleep_until).map_or_else(|| Either::Left(future::pending()), Either::Right);
+                    let resume = |failure: JoinError| panic::resume_unwind(failure.into_panic());
+                    tokio::select! {
+                        biased;
+                        Ok(()) = shutdowns.changed() => shutdowns.borrow_and_update().map(Event::ShutdownAsked),
+                        result = calling => {
+                            drop(flight.take());
+                            Some(Event::Answered { result })
+                        }
+                        ask = requests.recv() => Some(ask?),
+                        Some(joined) = journals.join_next() => Some(joined.unwrap_or_else(resume)),
+                        received = backend.received() => received,
+                        () = sleeping => Some(Event::Tick { now: Instant::now(), wall: Timestamp::now() }),
+                    }
+                }
+            };
+            let commands = event.into_iter().flat_map(|event| {
+                let now = Instant::now();
+                state.tick(now, Timestamp::now());
+                state.step(event).into_iter().map(move |command| (command, now))
+            });
+            let (flight, wake) = commands.into_iter().try_fold((flight, wake), |(flight, wake), (command, now)| match command {
+                Command::Answer { reply, answer } => {
+                    pending.extend(reply.send(answer).err().map(Event::Unread));
+                    Some((flight, wake))
+                }
+                Command::Completed { reply, result } => {
+                    drop(reply.send(result));
+                    Some((flight, wake))
+                }
+                Command::Replied { reply, result } => {
+                    drop(reply.send(result));
+                    Some((flight, wake))
+                }
+                Command::Journal { delivery, call, reply } => {
+                    drop(journals.spawn(backend.journal(delivery, call, reply, now)));
+                    Some((flight, wake))
+                }
+                Command::Call(request) => Some((Some(backend.run(request, now)), wake)),
+                Command::Wait { until } => Some((flight, until)),
+                Command::Exit => None,
+            })?;
+            Some(((), (backend, state, requests, shutdowns, journals, pending, flight, wake)))
+        };
+        let task = handle.spawn(async move {
+            let pending = VecDeque::from([Event::Tick { now: Instant::now(), wall: Timestamp::now() }]);
+            stream::unfold((store, machine, asked, stopped, JoinSet::new(), pending, None, None), drive).collect::<()>().await
+        });
+        Self { asks, stops, task: Spawned::new(task) }
     }
 
     // --- [ASKS]
@@ -209,7 +261,7 @@ impl Worker {
     pub async fn poll(&self, poll: Poll) -> Result<Answer, WorkerError> {
         let Poll { slots } = poll;
         let (reply, answer) = oneshot::channel();
-        drop(self.asks.send(Ask::Poll { slots, reply }));
+        drop(self.asks.send(Event::Asked { slots, reply }));
         let mut answering = Answering { worker: self, answer };
         match (&mut answering.answer).await {
             Ok(answered) => answered,
@@ -219,7 +271,7 @@ impl Worker {
 
     pub async fn complete(&self, complete: Complete) -> Result<(), WorkerError> {
         let (reply, answer) = oneshot::channel();
-        drop(self.asks.send(Ask::Complete { complete, reply }));
+        drop(self.asks.send(Event::Completed { complete, reply }));
         match answer.await {
             Ok(answered) => answered,
             Err(_ended) => self.task.ended(Err(WorkerError::Ended { source: None })).await,
@@ -228,7 +280,7 @@ impl Worker {
 
     pub async fn call(&self, call: Call) -> Result<messages::Reply, WorkerError> {
         let (reply, answer) = oneshot::channel();
-        drop(self.asks.send(Ask::Call { call, reply }));
+        drop(self.asks.send(Event::Called { call, reply }));
         match answer.await {
             Ok(answered) => answered,
             Err(_ended) => self.task.ended(Err(WorkerError::Ended { source: None })).await,
@@ -270,79 +322,23 @@ impl Drop for Answering<'_> {
     fn drop(&mut self) {
         self.answer.close();
         match self.answer.try_recv() {
-            Ok(answer) => drop(self.worker.asks.send(Ask::Unread { answer })),
-            Err(TryRecvError::Empty | TryRecvError::Closed) => {}
+            Ok(answer) => Some(Event::Unread(answer)),
+            Err(TryRecvError::Empty | TryRecvError::Closed) => None,
         }
+        .into_iter()
+        .for_each(|event| match self.worker.asks.send(event) {
+            Ok(()) | Err(SendError(_)) => {}
+        });
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn runtime() -> Result<Handle, WorkerError> {
-    #[cfg_attr(dylint_lib = "rasm_lints", expect(interior_mutable_static, reason = "One runtime serves a process that has none"))]
+    #[cfg_attr(dylint_lib = "taraz", expect(interior_mutable_static, reason = "One runtime serves a process that has none"))]
     static RUNTIME: LazyLock<Result<Runtime, Arc<io::Error>>> = LazyLock::new(|| Builder::new_multi_thread().enable_all().build().map_err(Arc::new));
     match Handle::try_current() {
         Ok(current) => Ok(current),
-        Err(_outside) => RUNTIME.as_ref().map(|built| built.handle().clone()).map_err(|source| WorkerError::Runtime { source: Arc::clone(source) }),
-    }
-}
-
-async fn driven(mut store: Store, mut machine: Machine, mut asks: UnboundedReceiver<Ask>, mut stops: watch::Receiver<Option<Stop>>) {
-    let mut flight = None::<Flight>;
-    let mut journals = JoinSet::new();
-    let mut pending = VecDeque::from([Event::Tick { now: Instant::now(), wall: Timestamp::now() }]);
-    let mut wake = None;
-    loop {
-        while let Some(event) = pending.pop_front() {
-            let now = Instant::now();
-            machine.tick(now, Timestamp::now());
-            for command in machine.step(event) {
-                match command {
-                    Command::Answer { reply, answer } => pending.extend(reply.send(answer).err().map(|answer| Event::Unread { answer })),
-                    Command::Completed { reply, result } => drop(reply.send(result)),
-                    Command::Replied { reply, result } => drop(reply.send(result)),
-                    Command::Journal { delivery, call, reply } => drop(journals.spawn(store.journal(delivery, call, reply, now))),
-                    Command::Call(request) => flight = Some(store.run(request, now)),
-                    Command::Wait { until } => wake = until,
-                    Command::Exit => return,
-                }
-            }
-        }
-        let calling = async {
-            match &mut flight {
-                Some(answering) => answering.await,
-                None => future::pending().await,
-            }
-        };
-        let sleeping = async {
-            match wake {
-                Some(until) => time::sleep_until(until).await,
-                None => future::pending().await,
-            }
-        };
-        tokio::select! {
-            biased;
-            Ok(()) = stops.changed() => {
-                let asked = *stops.borrow_and_update();
-                pending.extend(asked.map(|stop| Event::ShutdownAsked { stop }));
-            }
-            result = calling => {
-                flight = None;
-                pending.push_back(Event::Answered { result });
-            }
-            ask = asks.recv() => match ask {
-                Some(Ask::Poll { slots, reply }) => pending.push_back(Event::Asked { slots, reply }),
-                Some(Ask::Unread { answer }) => pending.push_back(Event::Unread { answer }),
-                Some(Ask::Complete { complete, reply }) => pending.push_back(Event::Completed { complete, reply }),
-                Some(Ask::Call { call, reply }) => pending.push_back(Event::Called { call, reply }),
-                None => return,
-            },
-            Some(joined) = journals.join_next() => match joined {
-                Ok(journaled) => pending.push_back(journaled),
-                Err(failure) => panic::resume_unwind(failure.into_panic()),
-            },
-            received = store.received() => pending.extend(received),
-            () = sleeping => pending.push_back(Event::Tick { now: Instant::now(), wall: Timestamp::now() }),
-        }
+        Err(_outside) => RUNTIME.as_ref().map(Runtime::handle).cloned().map_err(Arc::clone).map_err(|source| WorkerError::Runtime { source }),
     }
 }

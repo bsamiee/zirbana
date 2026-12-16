@@ -3,7 +3,7 @@ use core::net::Ipv4Addr;
 use core::num::NonZero;
 use std::collections::BTreeMap;
 
-use futures::{StreamExt as _, stream};
+use futures::{StreamExt as _, TryStreamExt as _, stream};
 use hmac_sha256::Hash;
 use itertools::{EitherOrBoth, Itertools as _};
 use nonempty_collections::NEVec;
@@ -70,7 +70,7 @@ pub fn users(wanted: &[(&str, &SecretString)], observed: &BTreeMap<String, Held>
         let alike = |read: &[Rule], asked: &[Rule]| read.iter().all(|rule| asked.contains(rule)) && asked.iter().all(|rule| read.contains(rule));
         iter::zip([flags, passwords, keys, channels, selectors], stated_rules).all(|(read, asked)| alike(read, asked)) && *commands == stated.commands
     };
-    let asked = wanted.iter().map(|(user, password)| (*user, rules(user, password))).collect::<BTreeMap<_, _>>();
+    let asked = wanted.iter().map(|&(user, password)| (user, rules(user, password))).collect::<BTreeMap<_, _>>();
     let joined = asked.into_iter().merge_join_by(observed, |(user, _), (held, _)| (*user).cmp(held.as_str()));
     let changed = joined.filter_map(|pair| match pair {
         EitherOrBoth::Left((user, _)) => Some(Acl { user: user.to_owned(), access: Access::Set }),
@@ -100,16 +100,19 @@ pub async fn carried(instance: &Instance<'_>, steps: &[Acl]) -> Result<(), NEVec
         Access::Set => instance.kept(user, Generated::Password).map(|password| {
             let Held { flags, passwords, commands, keys, channels, selectors } = rules(user, password);
             let words = iter::chain([Rule::Reset], [flags, passwords, keys, channels, commands, selectors].into_iter().flatten()).collect::<Vec<_>>();
-            (user, Cmd::acl_setuser_rules(user.as_str(), &words))
+            (user, Cmd::acl_setuser_rules(user, &words))
         }),
-        Access::Off => Ok((user, Cmd::acl_setuser_rules(user.as_str(), &[Rule::Off]))),
+        Access::Off => Ok((user, Cmd::acl_setuser_rules(user, &[Rule::Off]))),
     });
     let (reached, admin) = (Validated::from(instance.port(PORT)), Validated::from(instance.secret(Generated::Password)));
     let (port, password, sent) = reached.map3(admin, prepared.collect::<Validated<Vec<_>, _>>(), |port, password, sent| (port, password, sent)).ok()?;
-    let mut connection = connected(port, password).await?;
-    for (user, call) in sent {
-        call.exec_async(&mut connection).await.map_err(failed(user, "ACL SETUSER"))?;
-    }
+    let mut connection = stream::iter(sent)
+        .map(Ok)
+        .try_fold(connected(port, password).await?, async |mut connection, (user, call)| {
+            call.exec_async(&mut connection).await.map_err(failed(user, "ACL SETUSER"))?;
+            Ok::<_, SharesError>(connection)
+        })
+        .await?;
     Cmd::acl_save().exec_async(&mut connection).await.map_err(failed(ADMIN, "ACL SAVE"))?;
     Ok(())
 }

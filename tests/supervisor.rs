@@ -7,13 +7,11 @@ use std::path::{Path, PathBuf};
 
 use nonempty_collections::NEVec;
 use rstest::rstest;
-use zirbana_document::{By, CommandLine, Daemon, Document, DocumentError, Duration, Field, Kind, Name, Os, Probe, Program, Ready, Refusal, Rule, Scope, Subject, Supervisor};
-use zirbana_plan::{EngineHome, Keep, Resources, resolved};
+use zirbana_document::{By, CommandLine, Daemon, Document, DocumentError, Duration, Field, Keep, Kind, Name, Os, Probe, Program, Ready, Refusal, Restart, Rule, Scope, Start, Subject, Supervisor};
+use zirbana_plan::{EngineHome, Resources, resolved};
 use zirbana_supervisor::{Act, Change, File, Observed, Shown, Status, SupervisorError, decode_status, disabled, files, labels, located, planned, prefixed, timer};
 
 use crate::document::decode;
-
-// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
 enum Held {
@@ -56,12 +54,12 @@ fn local(daemons: &str) -> Result<Document, DocumentError> { decode(&format!(r#"
 
 fn sync(fields: &str) -> Result<Document, DocumentError> { local(&format!(r#"{{"id":"daemon:sync","command":["/opt/sync/sync","--watch"]{fields}}}"#)) }
 
-fn daemons(document: &Document, os: Os) -> Result<Vec<Daemon<Keep, Scope>>, Failure> {
+fn daemons(document: &Document, os: Os) -> Result<Vec<Daemon<Keep<Start, Restart, NonZero<u16>>, Scope>>, Failure> {
     let Resources { containers: _, daemons, instances: _ } = resolved(document, os).map_err(Failure::Resolved)?;
     Ok(daemons)
 }
 
-fn sole(document: &Document, os: Os) -> Result<Daemon<Keep, Scope>, Failure> {
+fn sole(document: &Document, os: Os) -> Result<Daemon<Keep<Start, Restart, NonZero<u16>>, Scope>, Failure> {
     let [daemon] = <[_; 1]>::try_from(daemons(document, os)?).map_err(|daemons| Failure::Daemons(daemons.len()))?;
     Ok(daemon)
 }
@@ -75,19 +73,19 @@ fn home(os: Os) -> &'static Path {
     })
 }
 
-fn rendered(os: Os, daemon: &Daemon<Keep, Scope>) -> Result<BTreeMap<PathBuf, File>, Failure> { Ok(files(os, &prefix()?, daemon, home(os))?) }
+fn rendered(os: Os, daemon: &Daemon<Keep<Start, Restart, NonZero<u16>>, Scope>) -> Result<BTreeMap<PathBuf, File>, Failure> { Ok(files(os, &prefix()?, daemon, home(os))?) }
 
 fn bytes(files: &BTreeMap<PathBuf, File>) -> BTreeMap<PathBuf, Vec<u8>> { files.iter().map(|(path, file)| (path.clone(), file.bytes.clone())).collect() }
 
 fn held(paths: &[&str]) -> BTreeMap<PathBuf, Vec<u8>> { paths.iter().map(|path| (PathBuf::from(path), b"<held>".to_vec())).collect() }
 
-fn staged(os: Os, wanted: &[Daemon<Keep, Scope>], files: &BTreeMap<PathBuf, Vec<u8>>, loaded: &[(&str, Scope, Status)]) -> Result<Vec<Vec<Change>>, Failure> {
-    let listed = loaded.iter().map(|(name, scope, status)| (((*name).to_owned(), *scope), Shown { status: *status, reload: false, drop_ins: Vec::new() })).collect();
+fn staged(os: Os, wanted: &[Daemon<Keep<Start, Restart, NonZero<u16>>, Scope>], files: &BTreeMap<PathBuf, Vec<u8>>, loaded: &[(&str, Scope, Status)]) -> Result<Vec<Vec<Change>>, Failure> {
+    let listed = loaded.iter().map(|&(name, scope, status)| ((name.to_owned(), scope), Shown { status, reload: false, drop_ins: Vec::new() })).collect();
     let observed = Observed { held: files.clone(), loaded: listed, ..Observed::default() };
     planned(os, &prefix()?, home(os), wanted, &observed, &Subject::Local).map_err(Failure::Planned)
 }
 
-fn plan(os: Os, wanted: &[Daemon<Keep, Scope>], files: &BTreeMap<PathBuf, Vec<u8>>, loaded: &[(&str, Scope, Status)]) -> Result<Vec<Change>, Failure> {
+fn plan(os: Os, wanted: &[Daemon<Keep<Start, Restart, NonZero<u16>>, Scope>], files: &BTreeMap<PathBuf, Vec<u8>>, loaded: &[(&str, Scope, Status)]) -> Result<Vec<Change>, Failure> {
     Ok(staged(os, wanted, files, loaded)?.into_iter().flatten().collect())
 }
 
@@ -198,9 +196,9 @@ fn each_program_its_host_lacks_or_answers_as_no_program_is_refused_naming_the_ho
     ];
     want.sort_by_key(ToString::to_string);
     let mut got = match located(daemons(&document, Os::Linux)?, &answers, &searched) {
-        Err(refused) => Vec::from(refused),
-        Ok(written) => return Err(Failure::Daemons(written.len())),
-    };
+        Err(refused) => Ok(Vec::from(refused)),
+        Ok(written) => Err(Failure::Daemons(written.len())),
+    }?;
     got.sort_by_key(ToString::to_string);
     assert_eq!(got, want, "`syncd` found nowhere on machine `box`, `netd` answered with a glob, `watchd` answered from no root");
     Ok(())

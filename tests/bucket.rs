@@ -52,8 +52,8 @@ fn a_lock_is_its_holder_as_json_read_back_whatever_field_a_later_engine_adds() -
 fn a_held_lock_is_refused_naming_its_unit_backend_and_holder() -> Result<(), Failure> {
     let refusal = StateError::Held { backend: Name::try_new("tools")?, unit: StateUnit::Environment(Name::try_new("production")?), holder: Box::new(ann()?) }.to_string();
     let named = ["`environment/production`", "`tools`", "2026-11-25T09:30:07Z", "ann on ann-mac.local", "`zirbana apply production`", "0.7.0"];
-    for fact in named {
+    named.into_iter().for_each(|fact| {
         assert!(refusal.contains(fact), "the unit, its backend, and the holder's start, user, host, command, and engine, `{fact}` among them: {refusal}");
-    }
+    });
     Ok(())
 }

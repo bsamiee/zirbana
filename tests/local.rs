@@ -27,7 +27,7 @@ fn with_keep(keep: &str) -> String { with_local(&format!(r#"{{"daemons":[{{"id":
                     "keep":{"start":"boot","restart":"always","attempts":3,"ready":"notify"}},
                    {"id":"daemon:net","command":["/usr/sbin/net"]}]}"#,
     || Ok(Local {
-        docker: Docker { cpus: NonZero::new(2), memory: Some(Size(NonZero::<u64>::MAX)), start: Some(DockerStart::Login) },
+        docker: Docker { cpus: Some(const { NonZero::new(2).unwrap() }), memory: Some(Size(NonZero::<u64>::MAX)), start: Some(DockerStart::Login) },
         containers: vec![Container {
             id: Id::try_from(Name::try_new("search")?)?,
             image: Reference::with_tag("docker.io".to_owned(), "getmeili/meilisearch".to_owned(), "v1.13".to_owned()),
@@ -41,7 +41,7 @@ fn with_keep(keep: &str) -> String { with_local(&format!(r#"{{"daemons":[{{"id":
                 ready: Some(Ready::Probe { probe: Probe::Tcp(const { NonZero::new(8080).unwrap() }), within: "60s".parse()? }),
                 stop: Stop { signal: Some(Signal::Quit), within: "60s".parse()? },
             },
-            port: NonZero::new(8080),
+            port: Some(const { NonZero::new(8080).unwrap() }),
             logs: Logs { max_size: Size(const { NonZero::new(20_000_000).unwrap() }), max_files: const { NonZero::new(3).unwrap() } },
             on: (),
         }],
@@ -54,7 +54,7 @@ fn with_keep(keep: &str) -> String { with_local(&format!(r#"{{"daemons":[{{"id":
                 env: BTreeMap::from([("PATH".parse()?, "/opt/bin".to_owned()), ("_LOG9".parse()?, "x".to_owned())]),
                 cwd: directory("/srv/sync")?,
                 user: Some("_sync".parse()?),
-                limits: Limits { memory: Some(Size(const { NonZero::new(1 << 30).unwrap() })), cpus: NonZero::new(2), files: NonZero::new(4096) },
+                limits: Limits { memory: Some(Size(const { NonZero::new(1 << 30).unwrap() })), cpus: Some(const { NonZero::new(2).unwrap() }), files: Some(const { NonZero::new(4096).unwrap() }) },
                 after: BTreeSet::from([Id::try_from(Name::try_new("net")?)?]),
                 logs: Logs { max_size: Size(const { NonZero::new(70_000_000).unwrap() }), .. },
                 keep: Keep {

@@ -393,16 +393,22 @@ struct Hours {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub fn answered(environment: &Environment, route: &Route) -> Result<Option<(ZoneId, Option<Domain>)>, Refusal> {
-    let Some(Zone::Cloudflare(zone)) = route.zone.as_ref().or(environment.zone.as_ref()) else { return Ok(None) };
-    let subdomain = match (&environment.label, &route.subdomain, &route.target) {
-        (None, Some(subdomain), Target::Process(_) | Target::Container(_) | Target::Identity) => Some(subdomain.clone()),
-        (None, None, Target::Identity) => Some(literal!(Domain, "auth")),
-        (None, None, Target::Process(_) | Target::Container(_)) => None,
-        (Some(label), Some(subdomain), Target::Process(_) | Target::Container(_) | Target::Identity) => Some(Domain::try_new(format!("{label}-{subdomain}"))?),
-        (Some(label), None, Target::Identity) => Some(Domain::try_new(format!("auth-{label}"))?),
-        (Some(label), None, Target::Process(_) | Target::Container(_)) => Some(Domain::try_new(label.as_ref())?),
-    };
-    Ok(Some((zone.id.clone(), subdomain)))
+    route
+        .zone
+        .as_ref()
+        .or(environment.zone.as_ref())
+        .map(|Zone::Cloudflare(zone)| {
+            let subdomain = match (&environment.label, &route.subdomain, &route.target) {
+                (None, Some(subdomain), Target::Process(_) | Target::Container(_) | Target::Identity) => Some(subdomain.clone()),
+                (None, None, Target::Identity) => Some(literal!(Domain, "auth")),
+                (None, None, Target::Process(_) | Target::Container(_)) => None,
+                (Some(label), Some(subdomain), Target::Process(_) | Target::Container(_) | Target::Identity) => Some(Domain::try_new(format!("{label}-{subdomain}"))?),
+                (Some(label), None, Target::Identity) => Some(Domain::try_new(format!("auth-{label}"))?),
+                (Some(label), None, Target::Process(_) | Target::Container(_)) => Some(Domain::try_new(label.as_ref())?),
+            };
+            Ok((zone.id.clone(), subdomain))
+        })
+        .transpose()
 }
 
 pub(crate) fn kept<'environment>(within: &'environment Subject, containers: &'environment [Container], daemons: &'environment [Daemon]) -> impl Iterator<Item = Refusal> {
@@ -415,16 +421,16 @@ pub(crate) fn kept<'environment>(within: &'environment Subject, containers: &'en
         (Binary::File(_) | Binary::Present, Program::Bare(_) | Program::Absolute(_)) => None,
     });
     let after = grouped::<_, _, BTreeSet<_>>(daemons.iter().map(|daemon| (&daemon.id, &daemon.after)));
-    let undeclared = after.iter().flat_map(|(daemon, ids)| {
-        ids.iter().filter(|id| !after.contains_key(*id)).map(|id| Refusal::Unresolved { subject: Subject::from(*daemon), names: Subject::from(*id), within: Box::new(within.clone()) })
+    let undeclared = after.iter().flat_map(|(&daemon, ids)| {
+        ids.iter().filter(|&id| !after.contains_key(id)).map(move |&id| Refusal::Unresolved { subject: Subject::from(daemon), names: Subject::from(id), within: Box::new(within.clone()) })
     });
     let ids = after.keys().copied().collect::<Vec<_>>();
-    let positions = ids.iter().enumerate().map(|(at, id)| (*id, at)).collect::<BTreeMap<_, _>>();
-    let edges = after.values().enumerate().flat_map(|(from, next)| next.iter().filter_map(|id| positions.get(id)).map(move |to| (from, *to)));
+    let positions = ids.iter().enumerate().map(|(at, &id)| (id, at)).collect::<BTreeMap<_, _>>();
+    let edges = after.values().enumerate().flat_map(|(from, next)| next.iter().filter_map(|id| positions.get(id)).map(move |&to| (from, to)));
     let graph = DiGraph::<(), (), usize>::from_edges(edges);
-    let looped = tarjan_scc(&graph).into_iter().filter(|part| part.len() > 1 || part.iter().any(|node| graph.contains_edge(*node, *node)));
+    let looped = tarjan_scc(&graph).into_iter().filter(|part| part.len() > 1 || part.iter().any(|&node| graph.contains_edge(node, node)));
     let looped = looped.flatten().map(NodeIndex::index).collect::<BTreeSet<_>>();
-    let cycles = looped.into_iter().filter_map(|at| ids.get(at)).map(|daemon| Refusal::Cycle { daemon: (*daemon).clone(), within: Box::new(within.clone()) });
+    let cycles = looped.into_iter().filter_map(|at| ids.get(at)).map(|&daemon| Refusal::Cycle { daemon: daemon.clone(), within: Box::new(within.clone()) });
     let ordering = undeclared.chain(cycles).collect::<Vec<_>>();
     repeats.chain(ordering).chain(restarts).chain(renamed)
 }
@@ -449,12 +455,13 @@ pub(crate) fn broken(document: &Document) -> impl Iterator<Item = Refusal> {
             let (answering, misnamed): (Vec<_>, Vec<_>) = environment.routes.iter().map(|route| answered(environment, route).map(|name| (route, name))).partition_result();
             let zoneless = answering.iter().any(|(_, name)| name.is_none()).then(|| unhonored(within.clone(), Field::Routes, By::NoZone, &Subject::Backend));
             let addressed = answering.into_iter().filter_map(|(route, name)| name.map(|(zone, subdomain)| (route, zone, subdomain))).collect::<Vec<_>>();
+            let has_port = |process: &crate::Process| process.port.is_some();
             let unported = addressed.iter().filter_map(|routed| {
                 let at = address(routed);
                 let ported = match &routed.0.target {
-                    Target::Process(reference) => process_of(environment, at.clone(), reference).map(|process| process.port.is_some()),
-                    Target::Container(id) =>
-                        containers.get(id).map(Option::is_some).ok_or_else(|| Refusal::Unresolved { subject: at.clone(), names: Subject::from(id), within: Box::new(within.clone()) }),
+                    Target::Process(reference) => process_of(environment, at.clone(), reference).map(has_port),
+                    Target::Container(id) if let Some(port) = containers.get(id) => Ok(port.is_some()),
+                    Target::Container(id) => Err(Refusal::Unresolved { subject: at.clone(), names: Subject::from(id), within: Box::new(within.clone()) }),
                     Target::Identity => Ok(true),
                 };
                 match ported {
@@ -480,8 +487,9 @@ pub(crate) fn broken(document: &Document) -> impl Iterator<Item = Refusal> {
                 let subject = Subject::from(&instance.id);
                 match serve {
                     Serve::App(app) => found(&declared, environment, &subject, app).err(),
-                    Serve::Queue(name) =>
-                        (!requested.contains(name)).then(|| Refusal::Unresolved { subject, names: Subject::Owner(Owner::Backend { name: name.clone() }), within: Box::new(Subject::Backend) }),
+                    Serve::Queue(name) if !requested.contains(name) =>
+                        Some(Refusal::Unresolved { subject, names: Subject::Owner(Owner::Backend { name: name.clone() }), within: Box::new(Subject::Backend) }),
+                    Serve::Queue(_) => None,
                 }
             });
             let daemons = environment.daemons.iter().map(|daemon| &daemon.id).collect::<BTreeSet<_>>();
@@ -492,33 +500,35 @@ pub(crate) fn broken(document: &Document) -> impl Iterator<Item = Refusal> {
                 let lacked = |absent: Subject| Refusal::Unresolved { subject: row.clone(), names: absent, within: Box::new(within.clone()) };
                 let (missing, of) = match thing {
                     Thing::Process(reference) => (process_of(environment, row.clone(), reference).err(), None),
-                    Thing::Container(id) => ((!containers.contains_key(id)).then(|| lacked(Subject::from(id))), None),
-                    Thing::Daemon(id) => ((!daemons.contains(id)).then(|| lacked(Subject::from(id))), None),
-                    Thing::Instance(id) => instances.get(id).map_or_else(|| (Some(lacked(Subject::from(id))), None), |part| (None, Some(Category::from(*part)))),
+                    Thing::Container(id) if !containers.contains_key(id) => (Some(lacked(Subject::from(id))), None),
+                    Thing::Daemon(id) if !daemons.contains(id) => (Some(lacked(Subject::from(id))), None),
+                    Thing::Container(_) | Thing::Daemon(_) => (None, None),
+                    Thing::Instance(id) if let Some(&part) = instances.get(id) => (None, Some(Category::from(part))),
+                    Thing::Instance(id) => (Some(lacked(Subject::from(id))), None),
                     Thing::Part(part) => (None, Some(Category::from(*part))),
                 };
                 let stated = match on {
                     Some(On::Machines(stated)) => stated.iter().collect::<BTreeSet<_>>(),
                     Some(On::Form(_)) | None => BTreeSet::new(),
                 };
-                let outside = stated.into_iter().filter(|machine| !machines.contains(*machine)).map(|machine| lacked(Subject::from(machine)));
+                let outside = stated.into_iter().filter(|&machine| !machines.contains(machine)).map(|machine| lacked(Subject::from(machine)));
                 let unheld = match on {
-                    Some(On::Form(form)) if of.is_none_or(|category| hosted(*form).serves != Served::Category(category)) => Some(*form),
+                    Some(On::Form(form)) if of.map(Served::Category) != Some(hosted(*form).serves) => Some(*form),
                     Some(On::Form(_) | On::Machines(_)) | None => None,
                 };
                 let unheld = unheld.map(|form| unhonored(row.clone(), Field::On, By::Form(form), &within));
                 iter::chain(missing, outside).chain(unheld).collect::<Vec<_>>()
             });
-            let settings = environment.settings.iter().flat_map(|Set { app, values }| {
+            let settings = environment.settings.iter().map(|Set { app, values }| {
                 let subject = Subject::from(Row::Set { app: app.clone() });
-                let (of, refused) = found(&declared, environment, &subject, app).map_or_else(|unresolved| (None, Some(unresolved)), |stated| (Some(stated), None));
-                let keyed = of.into_iter().flat_map(|stated| values.keys().map(move |key| (key, stated.settings.get(key))));
-                let keys = keyed.filter_map(move |(key, setting)| match setting {
-                    None => Some(Refusal::Unresolved { subject: subject.clone(), names: Subject::Owner(Owner::App { app: app.clone(), key: key.clone() }), within: Box::new(Subject::from(app)) }),
-                    Some(Setting::Secret) => Some(unhonored(subject.clone(), Field::Value(key.clone()), By::Secret, &Subject::from(&environment.id))),
-                    Some(Setting::Plain(_)) => None,
-                });
-                iter::chain(refused, keys)
+                let stated = found(&declared, environment, &subject, app)?;
+                Ok(values.keys().map(move |key| (app, subject.clone(), key, stated.settings.get(key))))
+            });
+            let settings = settings.flatten_ok().filter_map(|entry| match entry {
+                Err(refusal) => Some(refusal),
+                Ok((_, _, _, Some(Setting::Plain(_)))) => None,
+                Ok((_, subject, key, Some(Setting::Secret))) => Some(unhonored(subject, Field::Value(key.clone()), By::Secret, &within)),
+                Ok((app, subject, key, None)) => Some(Refusal::Unresolved { subject, names: Subject::Owner(Owner::App { app: app.clone(), key: key.clone() }), within: Box::new(Subject::from(app)) }),
             });
             let placed = serving.chain(placing).chain(settings);
             let refusals = declaring.chain(placed).chain(routed).chain(rows).collect::<Vec<_>>();

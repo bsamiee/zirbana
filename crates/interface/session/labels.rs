@@ -41,11 +41,12 @@ impl Counts {
 
     #[must_use]
     pub fn closed(mut self, label: &Label, now: Instant) -> Self {
-        if let Some(hold) = self.labels.get_mut(label)
-            && let Hold::Open(count) = *hold
-        {
-            *hold = NonZero::new(count.get() - 1).map_or(Hold::Closed(now), Hold::Open);
-        }
+        self.labels.get_mut(label).into_iter().for_each(|hold| {
+            *hold = match *hold {
+                Hold::Open(count) => NonZero::new(count.get() - 1).map_or(Hold::Closed(now), Hold::Open),
+                Hold::Closed(at) => Hold::Closed(at),
+            };
+        });
         self
     }
 
@@ -64,10 +65,8 @@ impl Counts {
 
     #[must_use]
     pub fn removed(mut self, label: &Label, now: Instant) -> Self {
-        if self.removing.remove(label) {
-            self.free = now;
-        }
-        self
+        let free = if self.removing.remove(label) { now } else { self.free };
+        Self { free, ..self }
     }
 
     // --- [WAITS]

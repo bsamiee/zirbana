@@ -117,16 +117,11 @@ fn recorded(reply: &Reply) -> Result<Option<String>, serde_path_to_error::Error<
 pub async fn ready_work_goes_out_in_the_order_it_grows_visible_then_in_the_order_it_was_sent(store: &impl Opening) -> Result<(), Failed> {
     let (worker, queue) = store.opened("").await?;
     let late = queue.send(decoded(r#"{"payload":{"n":0},"delay":"2s"}"#)?).await?;
-    let mut sent = Vec::new();
-    for count in 1..=3 {
-        sent.push(queue.send(decoded(&format!(r#"{{"payload":{{"n":{count}}}}}"#))?).await?);
-    }
-    sent.push(late);
-    let mut handed = Vec::new();
-    for _ in 0..4 {
-        handed.push(work(&worker).await?.lease.id);
-    }
-    assert_eq!(handed, sent, "three sends with no delay in their order, then the one delayed 2 s");
+    let send = async |count| Ok::<_, Failed>(queue.send(decoded(&format!(r#"{{"payload":{{"n":{count}}}}}"#))?).await?);
+    let expected = [send(1).await?, send(2).await?, send(3).await?, late];
+    let next = async || work(&worker).await.map(|envelope| envelope.lease.id);
+    let handed = [next().await?, next().await?, next().await?, next().await?];
+    assert_eq!(handed, expected, "three sends with no delay in their order, then the one delayed 2 s");
     Ok(())
 }
 

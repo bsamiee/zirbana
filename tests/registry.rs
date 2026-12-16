@@ -105,7 +105,7 @@ fn held() -> Result<AuthConfig, Failure> { Ok(r#"{"auths":{"ghcr.io":{"auth":"QW
 fn aladdin() -> Result<Credential, Failure> { held()?.auths.into_values().next().ok_or(Failure::Unheld) }
 
 fn answer(status: StatusCode, headers: &[(&str, &str)], body: &'static str) -> Result<Response<&'static str>, Failure> {
-    Ok(headers.iter().fold(Response::builder().status(status), |built, (name, value)| built.header(*name, *value)).body(body)?)
+    Ok(headers.iter().fold(Response::builder().status(status), |built, &(name, value)| built.header(name, value)).body(body)?)
 }
 
 fn anonymous_head(_: Url) -> Ask<'static> { Ask::Manifest { authorization: None } }
@@ -256,9 +256,9 @@ fn a_manifest_read_under_the_held_credential_is_a_pull_signed_by_its_host() -> R
     let want = Authenticated::Signed { digest: DIGEST.parse()?, signer: RegistryAuth { host: Registry::try_new("ghcr.io")?, credential: aladdin()? } };
     let bearer = Authorization::Bearer { token: SecretString::from("abc"), url: Url::parse(TOKEN)?, credential: Some(&credential) };
     let signed = [Ask::Manifest { authorization: Some(Authorization::Basic { credential: &credential }) }, Ask::Manifest { authorization: Some(bearer) }];
-    for asked in &signed {
+    signed.iter().for_each(|asked| {
         assert_matches!(read_answer(&reference, &config, asked, &stated), Ok(Next::Authenticated(pull)) if pull == want, "{asked:?}");
-    }
+    });
     Ok(())
 }
 
@@ -274,9 +274,9 @@ fn a_held_credential_refused_ends_the_read_as_the_registry_s_own_answer(#[case] 
         Ask::Manifest { authorization: Some(Authorization::Basic { credential: &credential }) },
         Ask::Manifest { authorization: Some(bearer) },
     ];
-    for asked in &signed {
+    signed.iter().for_each(|asked| {
         assert_matches!(read_answer(&reference, &config, asked, &refused), Err(Unread::Status), "{status} to {asked:?}");
-    }
+    });
     Ok(())
 }
 

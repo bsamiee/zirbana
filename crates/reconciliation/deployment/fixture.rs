@@ -51,16 +51,11 @@ pub async fn start_fixture(
     asked: &FixtureParams,
     bound: NonZero<usize>,
 ) -> Result<(FixtureLease, Vec<(Property, SecretString)>), DeploymentError> {
-    let unfixed = |category| Err(DeploymentError::Unfixed { category });
     let postgres = match &asked.request {
-        Request::Postgres(postgres) => postgres,
-        Request::Bucket(_) => return unfixed(Category::ObjectStorage),
-        Request::Cache => return unfixed(Category::Cache),
-        Request::Kv => return unfixed(Category::KeyValue),
-        Request::Stream(_) => return unfixed(Category::Stream),
-        Request::Identity(_) => return unfixed(Category::Identity),
-        Request::Queue(_) | Request::Receive(_) => return unfixed(Category::Queue),
-    };
+        Request::Postgres(postgres) => Ok(postgres),
+        other @ (Request::Bucket(_) | Request::Cache | Request::Kv | Request::Stream(_) | Request::Identity(_) | Request::Queue(_) | Request::Receive(_)) =>
+            Err(DeploymentError::Unfixed { category: Category::from(other) }),
+    }?;
     let (category, member) = interface(Category::RelationalDatabase).instance;
     let (instance, machined) = (instance(category), form(category, member).ok_or(DeploymentError::Formless { category, member })?);
     let unrecorded = || DeploymentError::from(zirbana_plan::PlanError::Unrecorded { instance: instance.clone() });
@@ -72,7 +67,7 @@ pub async fn start_fixture(
             let walked = tokio::task::spawn_blocking(move || -> io::Result<PathBuf> {
                 let working = fs_err::canonicalize(".")?;
                 let entries = working.ancestors().map(|ancestor| (ancestor, kept(EngineHome::User(&engine_home), Own::Root { root: ancestor })));
-                let mut recorded = entries.map(|(ancestor, entry)| fs_err::exists(entry).map(|held| held.then_some(ancestor)));
+                let mut recorded = entries.map(|(ancestor, entry)| Ok::<_, io::Error>(fs_err::exists(entry)?.then_some(ancestor)));
                 Ok(match recorded.find_map(Result::transpose).transpose()? {
                     Some(deepest) => deepest.to_owned(),
                     None => working,
@@ -95,44 +90,47 @@ pub async fn start_fixture(
     let undrawn = |secrets| DeploymentError::Undrawn { instance: instance.clone(), secrets };
     let sample = machined.services(&instance, ServiceMode::Fixture, &fresh.instances.get(&instance).ok_or_else(unrecorded)?.secrets).map_err(undrawn)?;
     let called = containers(&project, &instance, &sample)?;
-    let found = async || -> Result<Option<zirbana_state::Instance>, DeploymentError> {
-        let (inspections, failures): (Vec<_>, Vec<_>) = future::join_all(called.iter().map(|container| inspect_container(docker, container))).await.into_iter().partition_result();
-        NEVec::try_from_vec(failures).map_or(Ok(()), Err)?;
-        let running = inspections.into_iter().map(|held| held.filter(|container| container.state.as_ref().is_some_and(|state| state.running == Some(true))));
-        let Some(running) = running.collect::<Option<Vec<_>>>() else { return Ok(None) };
-        let unexposed = || DeploymentError::Unexposed { instance: instance.clone(), secret: Generated::Password };
-        let (variable, _) = sample.first().env.get(&Generated::Password).ok_or_else(unexposed)?;
-        let mut env = running.iter().flat_map(|container| container.config.iter().flat_map(|config| config.env.iter().flatten()));
-        let password = env.find_map(|pair| pair.strip_prefix(variable)?.strip_prefix('=')).ok_or_else(unexposed)?;
-        let bindings = iter::zip(&called, &running).flat_map(|(name, container)| container.host_config.iter().flat_map(|host| host.port_bindings.iter().flatten()).map(move |binding| (name, binding)));
-        let published = bindings.filter_map(|(name, (exposed, mapped))| Some((name, exposed.strip_suffix("/tcp")?, mapped.iter().flatten().find_map(|binding| binding.host_port.as_deref())?)));
-        let ports = published.map(|(name, exposed, host)| {
-            let unported = |source: ParseIntError| DockerError::Ported { container: name.clone(), source };
-            Ok::<_, DockerError>((exposed.parse().map_err(unported)?, host.parse().map_err(unported)?))
-        });
-        let ports = ports.collect::<Result<BTreeMap<_, _>, _>>()?;
-        Ok(Some(zirbana_state::Instance { secrets: BTreeMap::from([(Generated::Password, SecretString::from(password))]), ports, shares: BTreeMap::new() }))
-    };
+    let (inspections, failures): (Vec<_>, Vec<_>) = future::join_all(called.iter().map(|container| inspect_container(docker, container))).await.into_iter().partition_result();
+    NEVec::try_from_vec(failures).map_or(Ok(()), Err)?;
+    let running = inspections.into_iter().map(|held| held.filter(|container| container.state.as_ref().is_some_and(|state| state.running == Some(true))));
+    let found = running
+        .collect::<Option<Vec<_>>>()
+        .map(|running| {
+            let unexposed = || DeploymentError::Unexposed { instance: instance.clone(), secret: Generated::Password };
+            let (variable, _) = sample.first().env.get(&Generated::Password).ok_or_else(unexposed)?;
+            let mut env = running.iter().flat_map(|container| container.config.iter().flat_map(|config| config.env.iter().flatten()));
+            let password = env.find_map(|pair| pair.strip_prefix(variable)?.strip_prefix('=')).ok_or_else(unexposed)?;
+            let bindings =
+                iter::zip(&called, &running).flat_map(|(name, container)| container.host_config.iter().flat_map(|host| host.port_bindings.iter().flatten()).map(move |binding| (name, binding)));
+            let published = bindings.filter_map(|(name, (exposed, mapped))| Some((name, exposed.strip_suffix("/tcp")?, mapped.iter().flatten().find_map(|binding| binding.host_port.as_deref())?)));
+            let ports = published.map(|(name, exposed, host)| {
+                let unported = |source: ParseIntError| DockerError::Ported { container: name.clone(), source };
+                Ok::<_, DockerError>((exposed.parse().map_err(unported)?, host.parse().map_err(unported)?))
+            });
+            let ports = ports.collect::<Result<BTreeMap<_, _>, _>>()?;
+            Ok::<_, DeploymentError>(zirbana_state::Instance { secrets: BTreeMap::from([(Generated::Password, SecretString::from(password))]), ports, shares: BTreeMap::new() })
+        })
+        .transpose()?;
     let made = async || -> Result<zirbana_state::Instance, DeploymentError> {
         let daemon = observe_daemon(docker).await?;
         let pinned = Image::resolve(member);
-        let mut record = redrawn(docker, slice::from_ref(&instance), bound, async |refusing: &BTreeSet<NonZero<u16>>| {
-            Box::pin(cleared(docker, &project, &called)).await?;
-            let (record, _) = assign_ports(&fresh, ports(member).iter().map(|port| (&instance, *port)), &BTreeSet::new(), refusing)?;
+        let mut record = redrawn(docker, &daemon, slice::from_ref(&instance), bound, async |client, observed_daemon, refusing: &BTreeSet<NonZero<u16>>| {
+            Box::pin(cleared(client, &project, &called)).await?;
+            let (record, _) = assign_ports(&fresh, ports(member).iter().map(|&port| (&instance, port)), &BTreeSet::new(), refusing)?;
             let stored = record.instances.get(&instance).ok_or_else(unrecorded)?;
             let formed = machined.services(&instance, ServiceMode::Fixture, &stored.secrets).map_err(undrawn)?;
             let held = vec![Formed { instance: instance.clone(), image: pinned.selector(), category, member, services: formed, ports: &stored.ports }];
             let fronts = zirbana_docker::fronts(&held)?;
             let fronting = fronts.iter().map(|(name, port)| Front { name, port: *port }).collect::<Vec<_>>();
             let (flags, upload) = zirbana_shares::traefik::fronted(&fronting)?;
-            let staged = parts(&project, held, &[], &daemon, &flags, &upload)?;
+            let staged = parts(&project, held, &[], observed_daemon, &flags, &upload)?;
             let steps = zirbana_docker::planned(&project, &[], &staged, &ProjectObservation::default())?;
             Ok((record, select_acquisitions(&steps, [&pinned]), steps))
         })
         .await?;
         record.instances.remove(&instance).ok_or_else(unrecorded)
     };
-    let server = match Box::pin(found()).await? {
+    let server = match found {
         Some(server) => server,
         None => Box::pin(made()).await?,
     };
@@ -144,15 +142,17 @@ pub async fn start_fixture(
         }
         Template::Absent => true,
     };
-    if unmade {
+    OptionFuture::from(unmade.then(async || {
         let owner = Owner::Backend { name: literal!(Name, FIXTURE) };
         let holds = if files.is_some() { CredentialKind::Migrated } else { CredentialKind::Login };
         let record = draw_credentials(&Record { instances: BTreeMap::from([(instance.clone(), server.clone())]) }, &instance, [(named.as_str(), holds)], UnwrapErr(SysRng));
         let stored = record.instances.get(&instance).ok_or_else(unrecorded)?;
         let share = Wanted { owner: &owner, spelling: &named, extensions: &postgres.extensions, folder: files.as_ref(), replicas: FIXTURE_REPLICAS, work: &[], lock: false };
         apply_shares(docker, &project, &instance, stored, &plan_shares(&Procedure::Postgres, docker, &project, &instance, stored, &[share], bound).await?).await?;
-        fixed(&held(&instance, &server), Fixture::Template { database: &named }).await?;
-    }
+        fixed(&held(&instance, &server), Fixture::Template { database: &named }).await.map_err(DeploymentError::from)
+    }))
+    .await
+    .transpose()?;
     drop(lock);
     let (copy, password) = (format!("{named}_{}", numbered(&held(&instance, &server)).await?), draw(Generated::Password, &mut UnwrapErr(SysRng)));
     fixed(&held(&instance, &server), Fixture::Copy { database: &copy, template: &named, password: &password }).await?;

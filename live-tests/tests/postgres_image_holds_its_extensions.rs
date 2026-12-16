@@ -9,7 +9,7 @@ use bollard::errors::Error;
 use bollard::exec::{CreateExecOptions, StartExecResults};
 use bollard::models::{ContainerCreateBody, HostConfig};
 use bollard::query_parameters::{LogsOptions, RemoveContainerOptions, RemoveImageOptions};
-use futures::TryStreamExt as _;
+use futures::{StreamExt as _, TryStreamExt as _, stream};
 use nonempty_collections::{IntoNonEmptyIterator as _, NonEmptyIterator as _};
 use secrecy::{ExposeSecret as _, SecretString};
 use strum::VariantArray as _;
@@ -59,17 +59,13 @@ async fn served<T>(case: &str, fronted: bool, run: impl AsyncFnOnce(&Docker, &st
     let trial = Project::Fixture { label: server.parse().map_err(io::Error::other)?, own: None };
     let bridge = network(&trial);
     let forced = || Some(RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() });
+    let gone = |result| match result {
+        Ok(()) | Err(Error::DockerResponseServerError { status_code: 404, message: _ }) => Ok(()),
+        Err(error) => Err(error),
+    };
     let swept = async || {
-        for container in [&server, &pooler] {
-            match docker.remove_container(container, forced()).await {
-                Ok(()) | Err(Error::DockerResponseServerError { status_code: 404, message: _ }) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        match docker.remove_network(&bridge.name).await {
-            Ok(()) | Err(Error::DockerResponseServerError { status_code: 404, message: _ }) => Ok(()),
-            Err(error) => Err(error),
-        }
+        stream::iter([&server, &pooler]).then(async |container| gone(docker.remove_container(container, forced()).await)).try_collect::<()>().await?;
+        gone(docker.remove_network(&bridge.name).await)
     };
     let started = async |name: &str, container: &Service| {
         let body = ContainerCreateBody {
@@ -87,23 +83,27 @@ async fn served<T>(case: &str, fronted: bool, run: impl AsyncFnOnce(&Docker, &st
     };
     let settled = async |ready: &Ready<NonZero<u16>>| -> Result<(), Error> {
         let (command, within) = match ready {
-            Ready::Probe { probe: Probe::Exec(exec), within } => (exec.iter().cloned().collect::<Vec<_>>(), Duration::from(*within)),
-            Ready::Probe { probe: Probe::Tcp(tcp), within } => (vec!["pg_isready".to_owned(), format!("--host={pooler}"), format!("--port={tcp}")], Duration::from(*within)),
-            Ready::Notify | Ready::Probe { probe: Probe::Http(_), within: _ } => return Err(io::Error::other("the catalog states a probe the image holds no program for").into()),
-        };
+            Ready::Probe { probe: Probe::Exec(exec), within } => Ok((exec.iter().cloned().collect::<Vec<_>>(), Duration::from(*within))),
+            Ready::Probe { probe: Probe::Tcp(tcp), within } => Ok((vec!["pg_isready".to_owned(), format!("--host={pooler}"), format!("--port={tcp}")], Duration::from(*within))),
+            Ready::Notify | Ready::Probe { probe: Probe::Http(_), within: _ } => Err(io::Error::other("the catalog states a probe the image holds no program for")),
+        }?;
         let deadline = Instant::now() + within;
-        loop {
-            let tried = ran(&docker, &server, &command).await;
-            if matches!(tried, Err(Error::DockerResponseServerError { status_code: 409, message: _ })) {
+        let tries = stream::repeat(()).filter_map(async |()| match ran(&docker, &server, &command).await {
+            Ok((Some(0), _)) => Some(Ok(())),
+            Ok((code, said)) if Instant::now() > deadline => Some(Err(io::Error::other(format!("`{}` in {server} still ended {code:?} after {within:?}: {said}", command.join(" "))).into())),
+            Ok(_) => {
+                time::sleep(Duration::from_millis(200)).await;
+                None
+            }
+            Err(error) => Some(Err(error)),
+        });
+        match core::pin::pin!(tries).select_next_some().await {
+            Err(Error::DockerResponseServerError { status_code: 409, message: _ }) => {
                 let options = LogsOptions { stdout: true, stderr: true, tail: "12".to_owned(), ..LogsOptions::default() };
                 let said = docker.logs(&server, Some(options)).map_ok(|line| line.to_string()).try_collect::<String>().await?;
-                return Err(io::Error::other(format!("{server} ended, its last lines: {said}")).into());
+                Err(io::Error::other(format!("{server} ended, its last lines: {said}")).into())
             }
-            match tried? {
-                (Some(0), _) => return Ok(()),
-                (code, said) if Instant::now() > deadline => return Err(io::Error::other(format!("`{}` in {server} still ended {code:?} after {within:?}: {said}", command.join(" "))).into()),
-                (_, _) => time::sleep(Duration::from_millis(200)).await,
-            }
+            result => result,
         }
     };
     swept().await?;
@@ -116,10 +116,12 @@ async fn served<T>(case: &str, fronted: bool, run: impl AsyncFnOnce(&Docker, &st
         let (database, pool) = (laid.first(), laid.get(1));
         started(&server, database).await?;
         settled(&database.ready).await?;
-        if let Some(pool) = pool.filter(|_| fronted) {
-            started(&pooler, pool).await?;
-            settled(&pool.ready).await?;
-        }
+        futures::future::OptionFuture::from(pool.filter(|_| fronted).map(async |service| {
+            started(&pooler, service).await?;
+            settled(&service.ready).await
+        }))
+        .await
+        .transpose()?;
         run(&docker, &server, &pooler).await
     }
     .await;

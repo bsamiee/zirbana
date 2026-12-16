@@ -89,12 +89,16 @@ pub enum EngineRole {
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
 pub(crate) const ENGINE_ROLE_SUFFIX: usize = {
-    let (mut longest, mut rest) = (0, EngineRole::VARIANTS);
-    while let [role, others @ ..] = rest {
-        longest = if suffix(*role).len() > longest { suffix(*role).len() } else { longest };
-        rest = others;
+    const fn longest(roles: &[EngineRole]) -> usize {
+        match roles {
+            [] => 0,
+            [role, rest @ ..] => {
+                let (length, remaining) = (suffix(*role).len(), longest(rest));
+                if length > remaining { length } else { remaining }
+            }
+        }
     }
-    longest
+    longest(EngineRole::VARIANTS)
 };
 
 pub const MAX_IDENTIFIER_LENGTH: usize = 63;

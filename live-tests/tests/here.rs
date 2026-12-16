@@ -10,7 +10,7 @@ use std::process::Command;
 use bollard::errors::Error;
 use bollard::exec::StartExecResults;
 use bollard::query_parameters::InspectContainerOptions;
-use futures::TryStreamExt as _;
+use futures::{StreamExt as _, TryStreamExt as _, stream};
 use nonempty_collections::nev;
 use rstest::rstest;
 use tempfile::TempDir;
@@ -26,10 +26,7 @@ const PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
 async fn answered(listener: &UnixListener, answer: &[u8]) -> io::Result<(Vec<String>, UnixStream)> {
     let mut lines = BufReader::new(listener.accept().await?.0).lines();
-    let mut head = Vec::new();
-    while let Some(line) = lines.next_line().await?.filter(|line| !line.is_empty()) {
-        head.push(line);
-    }
+    let head = stream::try_unfold(&mut lines, async |request| Ok::<_, io::Error>(request.next_line().await?.filter(|line| !line.is_empty()).map(|line| (line, request)))).try_collect().await?;
     let mut stream = lines.into_inner().into_inner();
     stream.write_all(answer).await?;
     Ok((head, stream))
@@ -59,10 +56,10 @@ async fn every_request_names_the_version_and_the_host_over_a_connection_of_its_o
         [Some("GET /v1.53/_ping HTTP/1.1"), Some("GET /v1.53/containers/zirbana-trial-transport/json?size=true HTTP/1.1")],
         "each request names API 1.53 in its path, on a second connection while the first stays open"
     );
-    for head in &heads {
+    heads.iter().for_each(|head| {
         let hosts = head.iter().filter_map(|line| line.split_once(':')).filter(|(name, _)| name.eq_ignore_ascii_case("host")).map(|(_, value)| value.trim()).collect::<Vec<_>>();
         assert_eq!(hosts, ["api.moby.localhost"], "one Host header, Moby's own for a local socket, in {head:?}");
-    }
+    });
     Ok(())
 }
 
@@ -121,14 +118,11 @@ async fn a_folder_with_no_guest_is_seen_as_never_made_and_left_as_it_was(#[case]
     let home = TempDir::new_in("/tmp")?;
     let folder = home.path().join(".zirbana");
     fs_err::tokio::create_dir_all(&folder).await?;
-    for name in made {
-        fs_err::tokio::create_dir_all(folder.join(name)).await?;
-    }
+    stream::iter(made).then(|name| fs_err::tokio::create_dir_all(folder.join(name))).try_collect::<()>().await?;
     let observation = observe_guest(home.path(), OsStr::new(PATH)).await?;
-    let (mut entries, mut left) = (fs_err::tokio::read_dir(&folder).await?, Vec::new());
-    while let Some(entry) = entries.next_entry().await? {
-        left.push(entry.file_name());
-    }
+    let left = stream::try_unfold(fs_err::tokio::read_dir(&folder).await?, async |mut entries| io::Result::Ok(entries.next_entry().await?.map(|entry| (entry.file_name(), entries))))
+        .try_collect::<Vec<_>>()
+        .await?;
     let guest_s = fs_err::tokio::read_dir(folder.join("lima/zirbana")).await.ok();
     assert_eq!(observation, None, "no guest was made without the engine's `limactl` and the guest's folder");
     assert_eq!(

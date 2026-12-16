@@ -1,3 +1,5 @@
+use strum::VariantArray as _;
+
 use crate::{BucketOption, Category, Form, Served, Slot};
 
 // --- [MODELS] --------------------------------------------------------------------------
@@ -14,8 +16,7 @@ pub struct HostedForm {
 #[must_use]
 pub const fn hosted(form: Form) -> HostedForm {
     match form {
-        Form::CloudflareR2 =>
-            HostedForm { serves: Served::Category(Category::ObjectStorage), credential: cloudflare::CREDENTIAL, options: &[BucketOption::Public, BucketOption::Expire, BucketOption::Lock] },
+        Form::CloudflareR2 => HostedForm { serves: Served::Category(Category::ObjectStorage), credential: cloudflare::CREDENTIAL, options: BucketOption::VARIANTS },
         Form::DopplerProject => HostedForm { serves: Served::Slot(Slot::SecretStore), credential: doppler::CREDENTIAL, options: &[] },
     }
 }

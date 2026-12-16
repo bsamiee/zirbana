@@ -49,9 +49,10 @@ pub fn secrets(document: &Document, environment: &Environment, placement: &Place
 }
 
 pub fn unheld(wanted: BTreeMap<Secret, Subject>, held: &BTreeSet<String>, within: &Subject) -> Result<(), NEVec<Refusal>> {
+    let present = |&name: &&str| held.contains(name);
     let holds = |secret: &Secret| match secret {
         Secret::Named(name) => held.contains(name.as_ref()),
-        Secret::Credential(sets) => sets.iter().any(|set| set.iter().all(|name| held.contains(*name))),
+        Secret::Credential(sets) => sets.iter().any(|set| set.iter().all(present)),
     };
     let refused = wanted.into_iter().filter(|(secret, _)| !holds(secret));
     let refused = refused.map(|(secret, reader)| Refusal::Unresolved { subject: reader, names: Subject::Secret(secret), within: Box::new(within.clone()) });

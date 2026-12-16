@@ -8,7 +8,7 @@ use serde::{Deserialize, Deserializer};
 use serde_path_to_error::{Error, Track};
 use serde_with::DeserializeAs;
 
-use crate::{Command, Refusal, Rule};
+use crate::{Refusal, Rule};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -82,8 +82,8 @@ impl<'de> DeserializeAs<'de, String> for Text {
     }
 }
 
-impl<'de> DeserializeAs<'de, Command> for Text {
-    fn deserialize_as<D>(deserializer: D) -> Result<Command, D::Error>
+impl<'de> DeserializeAs<'de, NEVec<String>> for Text {
+    fn deserialize_as<D>(deserializer: D) -> Result<NEVec<String>, D::Error>
     where D: Deserializer<'de> {
         let words = <Vec<Self> as DeserializeAs<'de, Vec<String>>>::deserialize_as(deserializer)?;
         NEVec::try_from_vec(words).ok_or_else(|| D::Error::invalid_length(0, &"a command of one word at least"))

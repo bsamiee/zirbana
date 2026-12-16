@@ -91,12 +91,13 @@ async fn retry_waits_a_second_doubling_to_its_cap_with_no_jitter() -> Result<(),
     let (worker, queue) = Memory.opened(r#","retry":{"attempts":6,"cap":"2s"}"#).await?;
     queue.send(decoded(EMPTY)?).await?;
     let (thrown, stated) = (Outcome::Retry { delay: None }, Outcome::Retry { delay: PositiveDuration::new(Duration::from_secs(3)) });
-    let mut reads = Vec::new();
-    for outcome in [thrown, thrown, thrown, stated, thrown] {
+    let retry = async |outcome| {
         let held = work(&worker).await?;
-        reads.push(start.elapsed());
+        let at = start.elapsed();
         completed(&worker, &held, outcome).await?;
-    }
+        Ok::<_, Failed>(at)
+    };
+    let reads = [retry(thrown).await?, retry(thrown).await?, retry(thrown).await?, retry(stated).await?, retry(thrown).await?];
     assert_eq!(reads, [0, 1, 3, 5, 8].map(Duration::from_secs), "retries after 1 s, 2 s, the cap of 2 s where doubling gives 4 s, then a stated 3 s above the cap");
     Ok(())
 }
@@ -134,13 +135,16 @@ async fn read_past_its_attempts_hands_the_work_to_no_handler_kills_it_and_hands_
     let (worker, queue) = Memory.opened(r#","timeout":"10s","retry":{"attempts":2}"#).await?;
     let spent = queue.send(decoded(r#"{"payload":{"n":1}}"#)?).await?;
     let behind = queue.send(decoded(r#"{"payload":{"n":2},"delay":"1m"}"#)?).await?;
-    for at in [0, 30] {
+    let lapse = async |at| {
         let held = work(&worker).await?;
         let read_at = start.elapsed();
         let (answer, cancelled_at) = heard(&worker, NONE, start).await?;
         assert_eq!((held.lease.id.as_str(), read_at), (spent.as_str(), Duration::from_secs(at)), "setup: the read at {at} s");
         assert_eq!((cancelled(answer), cancelled_at), (Some(cancel(&held.lease, Reason::Timeout)), Duration::from_secs(at + 10)), "setup: its timeout");
-    }
+        Ok::<_, Failed>(())
+    };
+    lapse(0).await?;
+    lapse(30).await?;
     let next = work(&worker).await?;
     let dead = queue.dead().await?.into_iter().map(|envelope| (envelope.lease.id, envelope.lease.attempt.get(), envelope.headers.get("dead").cloned())).collect::<Vec<_>>();
     assert_eq!((next.lease.id, start.elapsed()), (behind, Duration::from_mins(1)), "the next due work, as its delay ends");
@@ -170,9 +174,9 @@ async fn buffered_work_handed_past_its_timeout_is_cancelled_as_it_is_handed() ->
     queue.send(decoded(EMPTY)?).await?;
     queue.send(decoded(EMPTY)?).await?;
     let first = match worker.poll(Poll { slots: 2 }).await? {
-        Answer::Work(first) => first,
-        answer @ (Answer::Cancel(_) | Answer::Shutdown) => return Err(Failed::Unworked { answer }),
-    };
+        Answer::Work(first) => Ok(first),
+        answer @ (Answer::Cancel(_) | Answer::Shutdown) => Err(Failed::Unworked { answer }),
+    }?;
     completed(&worker, &first, Outcome::Completed).await?;
     let handing = async {
         time::sleep_until(start + Duration::from_secs(3)).await;
@@ -194,9 +198,9 @@ async fn shutdown_answers_once_each_call_of_its_handlers_has_answered() -> Resul
 #[tokio::test(start_paused = true)]
 async fn schedule_over_a_memory_queue_enqueues_its_newest_slot_at_its_open() -> Result<(), Failed> {
     let slot = match Worker::open(decoded(r#"{"source":{"schedule":{"cron":"* * * * *","into":{"store":"memory"}}}}"#)?)? {
-        Opened::Memory(worker, _queue) => decoded::<Timestamp>(work(&worker).await?.payload.get())?,
-        Opened::Postgres(_) => return Err(Failed::WrongStore),
-    };
+        Opened::Memory(worker, _queue) => decoded::<Timestamp>(work(&worker).await?.payload.get()).map_err(Failed::from),
+        Opened::Postgres(_) => Err(Failed::WrongStore),
+    }?;
     let since = Timestamp::now().duration_since(slot);
     assert_eq!((since.is_negative(), since < SignedDuration::from_mins(1)), (false, true), "the newest minute at or before now, {since:#} before it");
     Ok(())

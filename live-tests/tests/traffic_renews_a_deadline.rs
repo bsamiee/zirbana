@@ -6,6 +6,7 @@ use std::io;
 use std::path::Path;
 use std::process::Stdio;
 
+use futures::{StreamExt as _, TryStreamExt as _, stream};
 use jiff::{Timestamp, ToSpan as _};
 use nonempty_collections::NEVec;
 use tokio::io::{AsyncBufReadExt as _, BufReader};
@@ -80,7 +81,7 @@ async fn a_connection_renews_the_deadline_of_an_expiring_container_and_its_own_l
         let (seen, gateway) = (observe_project(&docker, &project, const { NonZero::new(1).unwrap() }).await.map_err(Unrenewed::Containers)?, observe_daemon(&docker).await?.gateway);
         let containers = resolved(document, system).map_err(Unrenewed::Resolved)?.containers;
         let pulls = read_manifests(containers.iter().map(|container| &container.image), &AuthConfig::default(), NonZero::<usize>::MIN).await.map_err(Unrenewed::Images)?;
-        let answered = resolve_images(pulls.iter().map(|(reference, pull)| (*reference, pull)), Ok(AuthConfig::default()))?;
+        let answered = resolve_images(pulls.iter().map(|(&reference, pull)| (reference, pull)), Ok(AuthConfig::default()))?;
         let wanting = containers.iter().map(|container| {
             let image = answered.get(&container.image).ok_or_else(|| Unrenewed::Imageless(container.image.clone()))?;
             Ok::<_, Unrenewed>(wanted(&project, container, gateway, &image.selector(), now, &seen.containers, &BTreeMap::new())?)
@@ -99,24 +100,24 @@ async fn a_connection_renews_the_deadline_of_an_expiring_container_and_its_own_l
     let requested = async || cli(&["run", "--rm", "--name", "zirbana-trial-renew-client", "--network", "zirbana.zirbana-trial-renew.local", VALKEY, "valkey-cli", "-h", "search", "ping"]).await;
     let hosted = async |address: &str| cli(&["run", "--rm", "--name", "zirbana-trial-renew-host", "--network", "host", VALKEY, "valkey-cli", "-h", address, "ping"]).await;
     let probed = async || cli(&["exec", NAME, "valkey-cli", "-e", "ping"]).await;
-    let recorded = async |file: &Path| Ok::<Record, Unrenewed>(serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(&fs_err::tokio::read(file).await?))?);
+    let recorded = async |file: &Path| Ok::<Record, Unrenewed>(zirbana_document::read(&fs_err::tokio::read(file).await?)?);
     let cleared = async || {
         let label = "label=zirbana.project=zirbana-trial-renew.local";
         let filters = [label, "name=^/zirbana\\.zirbana-trial-renew\\.local\\.", "name=^/zirbana-trial-renew-(client|host|held)$"];
-        let mut containers = Vec::new();
-        for filter in filters {
-            containers.extend(cli(&["ps", "--all", "--quiet", "--filter", filter]).await?.split_whitespace().map(str::to_owned));
-        }
-        containers.sort_unstable();
-        containers.dedup();
-        if !containers.is_empty() {
-            cli(&[["rm", "--force", "--volumes"].as_slice(), &containers.iter().map(String::as_str).collect::<Vec<_>>()].concat()).await?;
-        }
+        let containers = stream::iter(filters)
+            .then(async |filter| io::Result::Ok(cli(&["ps", "--all", "--quiet", "--filter", filter]).await?.split_whitespace().map(str::to_owned).collect::<Vec<_>>()))
+            .try_concat()
+            .await?
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>();
+        futures::future::OptionFuture::from(
+            (!containers.is_empty()).then(async || cli(&[["rm", "--force", "--volumes"].as_slice(), &containers.iter().map(String::as_str).collect::<Vec<_>>()].concat()).await),
+        )
+        .await
+        .transpose()?;
         let networks = cli(&["network", "ls", "--quiet", "--filter", label]).await?;
         let networks = networks.split_whitespace().collect::<Vec<_>>();
-        if !networks.is_empty() {
-            cli(&[["network", "rm"].as_slice(), &networks].concat()).await?;
-        }
+        futures::future::OptionFuture::from((!networks.is_empty()).then(async || cli(&[["network", "rm"].as_slice(), &networks].concat()).await)).await.transpose()?;
         io::Result::Ok(())
     };
     cleared().await?;

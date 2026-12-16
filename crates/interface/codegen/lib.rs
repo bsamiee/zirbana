@@ -1,4 +1,4 @@
-#![feature(deref_patterns, iterator_try_collect, normalize_lexically)]
+#![feature(deref_patterns, normalize_lexically)]
 
 use std::path::{NormalizeError, PathBuf};
 

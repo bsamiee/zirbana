@@ -17,8 +17,6 @@ use zirbana_document::{App, DocumentError};
 
 use crate::document::decode;
 
-// --- [TYPES] ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone, Copy)]
 enum Language {
     TypeScript,
@@ -415,7 +413,7 @@ fn printed_record_hides_each_secret_that_app_code_reads_as_plain_text(#[case] la
 )]
 fn fixtures_hold_each_request_in_its_document_form(#[case] language: Language, #[case] read: &str, #[case] want: Value) -> Result<(), Failure> {
     let found = ran(language, &stated(PORTFOLIO, "portfolio")?, &[], read)?;
-    let found = serde_path_to_error::deserialize::<_, Value>(&mut serde_json::Deserializer::from_str(&found))?;
+    let found = zirbana_document::read::<Value>(found.as_bytes())?;
     assert_eq!(found, want, "a word and a record request as `document.json` states them, a `structure` folder from the definition root, and the record class where the file names one");
     Ok(())
 }
@@ -524,10 +522,11 @@ pub fn login(found: web::Resources) -> web::IdentityConfidentialClient { found.a
 pub fn callback(client: &web::IdentityConfidentialClient) -> &str { &client.callback }
 ";
     let root = TempDir::new()?;
-    for app in ["api", "web"] {
+    ["api", "web"].into_iter().try_for_each(|app| -> Result<(), Failure> {
         fs_err::create_dir_all(root.path().join(app))?;
         fs_err::write(root.path().join(app).join("mod.rs"), rust::written(&stated(IDENTITY, app)?)?)?;
-    }
+        Ok(())
+    })?;
     fs_err::write(root.path().join("lib.rs"), CHECK)?;
     rustc(&root.path().join("lib.rs"))
 }

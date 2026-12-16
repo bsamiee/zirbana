@@ -1,7 +1,8 @@
 use core::iter;
 use core::num::NonZero;
 
-use futures::{StreamExt as _, stream};
+use futures::future::OptionFuture;
+use futures::{StreamExt as _, TryStreamExt as _, stream};
 use nonempty_collections::NEVec;
 use zirbana_docker::{Change, Guest, Steps};
 use zirbana_document::Scope;
@@ -55,12 +56,13 @@ where
         });
         changes
     });
-    for (stage, changes) in stages.enumerate().filter(|(_, changes)| !changes.is_empty()) {
-        let count = changes.len();
-        fanned(&contained, bound, changes).await?;
-        tracing::info!(stage, changes = count, "carried out a stage of the containers' changes");
-    }
-    Ok(())
+    stream::iter(stages.enumerate().filter(|(_, changes)| !changes.is_empty()))
+        .map(Ok)
+        .try_for_each(async |(stage, changes)| {
+            let count = changes.len();
+            fanned(&contained, bound, changes).await.inspect(|()| tracing::info!(stage, changes = count, "carried out a stage of the containers' changes"))
+        })
+        .await
 }
 
 async fn supervised<'stage, D, S>(drivers: &D, stage: S) -> Result<(), NEVec<D::Fault>>
@@ -93,18 +95,22 @@ pub async fn carried<D>(
 where
     D: Drivers,
 {
-    for Install { version, differs, timer } in install {
-        if differs {
-            drivers.copied(&version, timer.scope).await?;
-            tracing::info!(version, scope = ?timer.scope, "wrote the engine's own copy");
-        }
-        supervised(drivers, [&timer]).await?;
-    }
-    if let Some((docker, acquisitions, steps)) = containers {
-        applied(async |image| D::acquired(docker, image).await, async |change| D::contained(docker, change).await, bound, acquisitions, steps).await?;
-    }
-    for stage in daemons {
-        supervised(drivers, stage).await?;
-    }
-    Ok(())
+    stream::iter(install)
+        .map(Ok)
+        .try_for_each(async |Install { version, differs, timer }| {
+            OptionFuture::from(differs.then(|| drivers.copied(&version, timer.scope)))
+                .await
+                .transpose()?
+                .into_iter()
+                .for_each(|()| tracing::info!(version, scope = ?timer.scope, "wrote the engine's own copy"));
+            supervised(drivers, [&timer]).await.map_err(D::Error::from)
+        })
+        .await?;
+    OptionFuture::from(
+        containers
+            .map(async |(docker, acquisitions, steps)| applied(async |image| D::acquired(docker, image).await, async |change| D::contained(docker, change).await, bound, acquisitions, steps).await),
+    )
+    .await
+    .transpose()?;
+    stream::iter(daemons).map(Ok).try_for_each(|stage| supervised(drivers, stage)).await.map_err(D::Error::from)
 }

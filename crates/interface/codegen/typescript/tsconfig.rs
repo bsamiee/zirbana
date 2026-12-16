@@ -246,55 +246,42 @@ fn exported<'target>(exports: &'target Target, subpath: &'target str) -> Vec<Str
         Some(((before.len(), key.len()), (target, middle)))
     });
     let chosen = exact.or_else(|| patterned.max_by_key(|(rank, _)| *rank).map(|(_, chosen)| chosen));
-    chosen.map_or_else(Vec::new, |(target, middle)| targets(target, middle))
-}
-
-fn chained<'map>(config: &'map Config, configs: &'map BTreeMap<PathBuf, Config>, manifests: &BTreeMap<PathBuf, String>, seen: &[&'map Path]) -> Result<Vec<&'map Config>, CodegenError> {
-    let bases = config.extends.iter().map(|extends| {
-        let unresolved = || CodegenError::Unresolved { config: config.at.clone(), extends: extends.spelled.clone() };
-        let (at, extended) = extends.candidates(manifests).iter().find_map(|candidate| configs.get_key_value(candidate)).ok_or_else(unresolved)?;
-        if seen.contains(&at.as_path()) {
-            return Err(CodegenError::Circular { config: at.clone() });
-        }
-        chained(extended, configs, manifests, &[seen, slice::from_ref(&at.as_path())].concat())
-    });
-    let bases = bases.collect::<Result<Vec<_>, _>>()?;
-    Ok(iter::chain(bases.into_iter().flatten(), [config]).collect())
-}
-
-fn fitted(glob: &[u8], part: &[u8]) -> bool {
-    match (glob, part) {
-        ([], []) => true,
-        ([b'*', rest @ ..], _) => fitted(rest, part) || matches!(part, [_, after @ ..] if fitted(glob, after)),
-        ([b'?', rest @ ..], [_, after @ ..]) => {
-            let continued = after.iter().take_while(|byte| **byte & 0b1100_0000 == 0b1000_0000).count();
-            fitted(rest, after.get(continued..).unwrap_or_default())
-        }
-        ([wanted, rest @ ..], [found, after @ ..]) => wanted == found && fitted(rest, after),
-        ([_, ..], []) | ([], [_, ..]) => false,
-    }
-}
-
-fn matched(globs: &[&[u8]], file: &[&[u8]], mode: Usage) -> bool {
-    const PACKAGES: [&[u8]; 3] = [b"node_modules", b"bower_components", b"jspm_packages"];
-    let guarded = matches!(mode, Usage::Files);
-    let package = |part: &[u8]| guarded && PACKAGES.iter().any(move |listed| part.eq_ignore_ascii_case(listed));
-    let hidden = |part: &[u8]| guarded && part.first() == Some(&b'.');
-    match (globs, file) {
-        (_, []) => globs.iter().all(|glob| matches!(*glob, b"**")),
-        ([], [_, ..]) => !guarded,
-        ([b"**", rest @ ..], [part, tail @ ..]) => matched(rest, file, mode) || (!(hidden(part) || package(part)) && matched(globs, tail, mode)),
-        ([glob, rest @ ..], [part, tail @ ..]) if !glob.iter().any(|byte| b"*?".contains(byte)) => glob == part && matched(rest, tail, mode),
-        ([glob, rest @ ..], [part, tail @ ..]) => {
-            let starred = matches!(glob.first(), Some(b'*' | b'?'));
-            !(package(part) || (starred && hidden(part))) && fitted(glob, part) && matched(rest, tail, mode)
-        }
-    }
+    chosen.map_or_default(|(target, middle)| targets(target, middle))
 }
 
 fn parts(path: &Path) -> Vec<&[u8]> { path.components().map(|component| component.as_os_str().as_encoded_bytes()).collect() }
 
 fn fits(pattern: &Path, target: &Path, usage: Usage) -> bool {
+    fn matched(globs: &[&[u8]], file: &[&[u8]], mode: Usage) -> bool {
+        fn fitted(glob: &[u8], part: &[u8]) -> bool {
+            match (glob, part) {
+                ([], []) => true,
+                ([b'*', rest @ ..], _) => fitted(rest, part) || matches!(part, [_, after @ ..] if fitted(glob, after)),
+                ([b'?', rest @ ..], [_, after @ ..]) => {
+                    let continued = after.iter().take_while(|&&byte| byte & 0b1100_0000 == 0b1000_0000).count();
+                    fitted(rest, after.get(continued..).unwrap_or_default())
+                }
+                ([wanted, rest @ ..], [found, after @ ..]) => wanted == found && fitted(rest, after),
+                ([_, ..], []) | ([], [_, ..]) => false,
+            }
+        }
+
+        const PACKAGES: [&[u8]; 3] = [b"node_modules", b"bower_components", b"jspm_packages"];
+        let guarded = matches!(mode, Usage::Files);
+        let package = |part: &[u8]| guarded && PACKAGES.iter().any(move |listed| part.eq_ignore_ascii_case(listed));
+        let hidden = |part: &[u8]| guarded && part.first() == Some(&b'.');
+        match (globs, file) {
+            (_, []) => globs.iter().all(|&glob| matches!(glob, b"**")),
+            ([], [_, ..]) => !guarded,
+            ([b"**", rest @ ..], [part, tail @ ..]) => matched(rest, file, mode) || (!(hidden(part) || package(part)) && matched(globs, tail, mode)),
+            ([glob, rest @ ..], [part, tail @ ..]) if !glob.iter().any(|byte| b"*?".contains(byte)) => glob == part && matched(rest, tail, mode),
+            ([glob, rest @ ..], [part, tail @ ..]) => {
+                let starred = matches!(glob.first(), Some(b'*' | b'?'));
+                !(package(part) || (starred && hidden(part))) && fitted(glob, part) && matched(rest, tail, mode)
+            }
+        }
+    }
+
     let components = parts(pattern);
     let implicit = components.last().is_some_and(|last| !last.iter().any(|byte| b".*?".contains(byte)));
     let spread: &[&[u8]] = if implicit { &[b"**", b"*"] } else { &[] };
@@ -319,6 +306,17 @@ fn resolve_project<'map>(
     configs: &'map BTreeMap<PathBuf, Config>,
     manifests: &BTreeMap<PathBuf, String>,
 ) -> Result<(&'map PathBuf, PathBuf, Project), CodegenError> {
+    fn chained<'map>(config: &'map Config, configs: &'map BTreeMap<PathBuf, Config>, manifests: &BTreeMap<PathBuf, String>, seen: &[&'map Path]) -> Result<Vec<&'map Config>, CodegenError> {
+        let bases = config.extends.iter().map(|extends| {
+            let unresolved = || CodegenError::Unresolved { config: config.at.clone(), extends: extends.spelled.clone() };
+            let (at, extended) = extends.candidates(manifests).iter().find_map(|candidate| configs.get_key_value(candidate)).ok_or_else(unresolved)?;
+            (!seen.contains(&at.as_path())).ok_or_else(|| CodegenError::Circular { config: at.clone() })?;
+            chained(extended, configs, manifests, &[seen, slice::from_ref(&at.as_path())].concat())
+        });
+        let bases = bases.collect::<Result<Vec<_>, _>>()?;
+        Ok(iter::chain(bases.into_iter().flatten(), [config]).collect())
+    }
+
     let chain = chained(config, configs, manifests, &[at.as_path()])?;
     let last = |field: fn(&Config) -> Option<&Vec<String>>| {
         let stated = chain.iter().rev().find_map(|declared| field(declared).map(move |items| (declared, items)));

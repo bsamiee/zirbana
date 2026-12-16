@@ -1,4 +1,4 @@
-#![feature(default_field_values, deref_patterns, error_reporter, impl_trait_in_assoc_type, normalize_lexically)]
+#![feature(default_field_values, deref_patterns, error_reporter, impl_trait_in_assoc_type, normalize_lexically, try_blocks)]
 
 use core::fmt;
 use core::num::ParseIntError;

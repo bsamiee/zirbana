@@ -37,7 +37,7 @@ enum Failure {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn loopback(ports: &[(u16, u16)]) -> BTreeMap<NonZero<u16>, NonZero<u16>> { ports.iter().filter_map(|(container, published)| Some((NonZero::new(*container)?, NonZero::new(*published)?))).collect() }
+fn loopback(ports: &[(u16, u16)]) -> BTreeMap<NonZero<u16>, NonZero<u16>> { ports.iter().filter_map(|&(container, published)| Some((NonZero::new(container)?, NonZero::new(published)?))).collect() }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -119,7 +119,7 @@ fn each_connection_reaches_its_part_at_the_loopback_port_of_the_unit_it_names(
         home: Owner::App { app: billing, key: "db".parse()? },
     };
     let given = outputs(connection(&held), &Name::try_new("main")?, member, &loopback(ports))?.into_iter().map(|(property, value)| (property, value.expose_secret().to_owned())).collect::<Vec<_>>();
-    let want = want.iter().map(|(property, value)| (*property, (*value).to_owned())).collect::<Vec<_>>();
+    let want = want.iter().map(|&(property, value)| (property, value.to_owned())).collect::<Vec<_>>();
     assert_eq!(given, want, "{member} at {ports:?}: a host process reads `127.0.0.1`, a URL at the unit its category names, and no TLS");
     Ok(())
 }
@@ -130,7 +130,7 @@ fn each_connection_reaches_its_part_at_the_loopback_port_of_the_unit_it_names(
 fn connection_whose_record_holds_no_loopback_port_for_a_unit_is_refused_naming_every_missing_port(#[case] kept: &[(u16, u16)], #[case] missing: &[NonZero<u16>]) -> Result<(), Refusal> {
     let (password, instance) = (SecretString::from("q8Lr2VxT"), Name::try_new("main")?);
     let unported = outputs(Connection::Database { spelling: "shop_db", password: &password }, &instance, Member::Postgres, &loopback(kept));
-    let want = missing.iter().map(|port| InstancePort { instance: instance.clone(), port: *port }).collect::<Vec<_>>();
+    let want = missing.iter().map(|&port| InstancePort { instance: instance.clone(), port }).collect::<Vec<_>>();
     assert_matches!(&unported, Err(PlanError::Unported { ports }) if ports.iter().eq(&want), "a database whose record keeps {kept:?}");
     Ok(())
 }

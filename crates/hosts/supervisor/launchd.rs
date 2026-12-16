@@ -2,17 +2,19 @@ use core::iter;
 use core::num::{NonZero, TryFromIntError};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
+use std::io::Cursor;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 
-use futures::{StreamExt as _, future, stream};
+use futures::future::OptionFuture;
+use futures::{StreamExt as _, TryStreamExt as _, future, stream};
 use nonempty_collections::NEVec;
 use plist::Value;
 use serde::{Deserialize, Serialize};
 use tokio::time::{self, Instant};
 use validated::Validated;
-use zirbana_document::{CommandLine, Daemon, Limits, Logs, Os, Restart, Scope, Size, Stop};
-use zirbana_plan::{EngineHome, HOUSEKEEPING_MINUTES, Keep, Own, kept};
+use zirbana_document::{CommandLine, Daemon, Keep, Limits, Logs, Os, Restart, Scope, Size, Start, Stop};
+use zirbana_plan::{EngineHome, HOUSEKEEPING_MINUTES, Own, kept};
 
 use crate::control::{command, laid, ran, removed, succeeded};
 use crate::daemon::{Act, Change, Filed, Kind, Shown, decode_status, disabled, folder, labels};
@@ -114,7 +116,7 @@ struct Calendar {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn job(name: &str, program: &str, daemon: &Daemon<Keep, Scope>, log: &str, cwd: &str) -> Vec<u8> {
+pub(crate) fn job(name: &str, program: &str, daemon: &Daemon<Keep<Start, Restart, NonZero<u16>>, Scope>, log: &str, cwd: &str) -> Vec<u8> {
     let Daemon {
         id: _,
         command: CommandLine { program: _, arguments },
@@ -158,16 +160,21 @@ pub(crate) fn timer<'list>(name: &'list str, scope: Scope, removed: &'list [Stri
     job.written()
 }
 
-#[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error, reason = "A list `plist` cannot read states no entry, as launchd loads no list it cannot read"))]
 pub(crate) fn parsed(bytes: &[u8]) -> Filed {
-    let Ok(Held { program_arguments, zirbana_logs_max_files, zirbana_logs_max_size }) = plist::from_bytes::<Held>(bytes) else { return Filed::default() };
-    let counted = |value: Option<Value>| value.as_ref().and_then(Value::as_unsigned_integer).and_then(NonZero::new);
-    let files = match counted(zirbana_logs_max_files).map(NonZero::<u32>::try_from) {
-        Some(Ok(kept)) => Some(kept),
-        Some(Err(TryFromIntError { .. })) | None => None,
-    };
-    let words = program_arguments.and_then(Value::into_array).into_iter().flatten().filter_map(Value::into_string);
-    Filed { limit: counted(zirbana_logs_max_size).map(Size), files, words: words.collect() }
+    let mut events = plist::stream::Reader::new(Cursor::new(bytes));
+    let held = serde_path_to_error::deserialize(&mut plist::Deserializer::new(&mut events));
+    match held {
+        Ok(Held { program_arguments, zirbana_logs_max_files, zirbana_logs_max_size }) if events.next().is_none() => {
+            let counted = |value: Option<Value>| value.as_ref().and_then(Value::as_unsigned_integer).and_then(NonZero::new);
+            let files = match counted(zirbana_logs_max_files).map(NonZero::<u32>::try_from) {
+                Some(Ok(kept)) => Some(kept),
+                Some(Err(TryFromIntError { .. })) | None => None,
+            };
+            let words = program_arguments.and_then(Value::into_array).into_iter().flatten().filter_map(Value::into_string);
+            Filed { limit: counted(zirbana_logs_max_size).map(Size), files, words: words.collect() }
+        }
+        Ok(_) | Err(serde_path_to_error::Error { .. }) => Filed::default(),
+    }
 }
 
 pub(crate) async fn observed(prefix: &str, bound: NonZero<usize>) -> Result<BTreeMap<(String, Scope), Shown>, NEVec<SupervisorError>> {
@@ -189,45 +196,49 @@ pub(crate) async fn read_status(scope: Scope, name: &str) -> Result<Shown, Super
 pub(crate) async fn changed(home: &Path, change: &Change) -> Result<(), SupervisorError> {
     async fn booted_out(scope: Scope, target: &str) -> Result<(), SupervisorError> {
         let started = Instant::now();
-        loop {
+        stream::try_unfold((), async |()| {
             let (command, answer) = ran(HERE, command(HERE, scope, "launchctl").args(["bootout", target]), &[]).await?;
             match answer.status {
-                3 | 113 => return Ok(()),
-                0 | 36 => time::sleep(started.elapsed()).await,
-                _ => return succeeded(HERE, (command, answer)).map(drop),
+                3 | 113 => Ok(None),
+                0 | 36 => {
+                    time::sleep(started.elapsed()).await;
+                    Ok(Some(((), ())))
+                }
+                _ => succeeded(HERE, (command, answer)).map(|_| None),
             }
-        }
+        })
+        .try_collect::<()>()
+        .await
     }
     let Change { name, scope, act, upload: _, ready: _ } = change;
-    let (written, removal, stopping) = match act {
-        Act::Load(files) | Act::Write(files) => (Some(files), None, false),
-        Act::Reload(files) => (Some(files), None, true),
-        Act::Remove(paths) => (None, Some(paths), true),
-        Act::Unchanged => return Ok(()),
+    let (written, removal, stopping, loading) = match act {
+        Act::Load(files) => (Some(files), None, false, true),
+        Act::Write(files) => (Some(files), None, false, false),
+        Act::Reload(files) => (Some(files), None, true, true),
+        Act::Remove(paths) => (None, Some(paths), true, false),
+        Act::Unchanged => (None, None, false, false),
     };
-    let domain = domain(*scope).await?;
-    let target = format!("{domain}/{name}");
-    let listed = written.into_iter().flatten().filter(|(_, file)| matches!(file.kind, Kind::List)).map(|(path, _)| path);
-    let job = iter::chain(listed, removal.into_iter().flatten().filter(|path| matches!(Kind::of(path), Some(Kind::List)))).next();
-    if let Some(paths) = removal {
-        removed(HERE, *scope, iter::chain(paths.iter().cloned(), [kept(EngineHome::new(*scope, home), Own::Uploads { name })])).await?;
-    }
-    if stopping {
-        booted_out(*scope, &target).await?;
-    }
-    if let Some(files) = written {
-        laid(HERE, home, change, files).await?;
-    }
-    if let (Some(job), Act::Load(_) | Act::Reload(_)) = (job, act) {
-        let enabling = job.starts_with(folder(Os::Macos, EngineHome::new(*scope, home)))
-            && disabled(&String::from_utf8_lossy(&succeeded(HERE, ran(HERE, command(HERE, Scope::User, "launchctl").args(["print-disabled", &domain]), &[]).await?)?.stdout), name);
-        if enabling {
-            succeeded(HERE, ran(HERE, command(HERE, *scope, "launchctl").args(["enable", &target]), &[]).await?)?;
+    if written.is_none() && removal.is_none() {
+        Ok(())
+    } else {
+        let domain = domain(*scope).await?;
+        let target = format!("{domain}/{name}");
+        let paths = removal.map(|paths| iter::chain(paths.iter().cloned(), [kept(EngineHome::new(*scope, home), Own::Uploads { name })]));
+        OptionFuture::from(paths.map(|paths| removed(HERE, *scope, paths))).await.transpose()?;
+        OptionFuture::from(stopping.then(|| booted_out(*scope, &target))).await.transpose()?;
+        OptionFuture::from(written.map(|files| laid(HERE, home, change, files))).await.transpose()?;
+        let job = written.filter(|_| loading).into_iter().flat_map(BTreeMap::iter).find(|(_, file)| matches!(file.kind, Kind::List));
+        if let Some((job, _)) = job {
+            let enabling = job.starts_with(folder(Os::Macos, EngineHome::new(*scope, home)))
+                && disabled(&String::from_utf8_lossy(&succeeded(HERE, ran(HERE, command(HERE, Scope::User, "launchctl").args(["print-disabled", &domain]), &[]).await?)?.stdout), name);
+            let enable = [OsStr::new("enable"), OsStr::new(&target)];
+            let bootstrap = [OsStr::new("bootstrap"), OsStr::new(&domain), job.as_os_str()];
+            let steps = iter::chain(enabling.then_some(enable.as_slice()), [bootstrap.as_slice()]);
+            stream::iter(steps.map(Ok)).try_for_each(async |args| succeeded(HERE, ran(HERE, command(HERE, *scope, "launchctl").args(args), &[]).await?).map(drop)).await
+        } else {
+            Ok(())
         }
-        let bootstrap = [OsStr::new("bootstrap"), OsStr::new(&domain), job.as_os_str()];
-        succeeded(HERE, ran(HERE, command(HERE, *scope, "launchctl").args(bootstrap), &[]).await?)?;
     }
-    Ok(())
 }
 
 async fn domain(scope: Scope) -> Result<String, SupervisorError> {

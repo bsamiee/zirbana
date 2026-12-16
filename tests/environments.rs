@@ -92,7 +92,14 @@ fn value_outside_its_shape_is_refused_at_its_path(#[case] fields: &str, #[case] 
 #[test]
 fn window_closing_past_midnight_and_a_machine_of_no_user_keep_what_was_stated() -> Result<(), Box<dyn core::error::Error>> {
     let environment = decode(&production(r#""machines":[@web],"window":{"weekdays":["sun","sat"],"start":22,"end":4}"#))?.environments.into_iter().next().ok_or("one environment")?;
-    let Some(Machine { id: _, capacity: Capacity::Ssh(ssh) }) = environment.machines.first() else { return Err("one owned machine".into()) };
+    let ssh = environment
+        .machines
+        .first()
+        .and_then(|Machine { id: _, capacity }| match capacity {
+            Capacity::Ssh(ssh) => Some(ssh),
+            Capacity::Digitalocean(_) => None,
+        })
+        .ok_or("one owned machine")?;
     let window = environment.window.as_ref().ok_or("a window")?;
     assert_eq!(
         (window.weekdays.iter().copied().collect::<Vec<_>>(), window.start, window.end, ssh.user.as_ref()),

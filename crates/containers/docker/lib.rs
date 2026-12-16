@@ -1,4 +1,4 @@
-#![feature(default_field_values, deref_patterns, iter_next_chunk)]
+#![feature(default_field_values, deref_patterns, iter_next_chunk, try_blocks)]
 use core::fmt;
 use core::net::AddrParseError;
 use core::num::{NonZero, ParseIntError};

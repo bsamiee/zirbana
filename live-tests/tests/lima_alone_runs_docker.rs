@@ -13,7 +13,7 @@ use std::thread;
 use bollard::models::{SystemVersion, VolumeCreateRequest};
 use futures::future;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use tempfile::TempDir;
 use tokio::runtime::{Builder, Runtime};
 use tokio::time::Instant;
@@ -43,33 +43,18 @@ struct Home(TempDir);
 impl Home {
     fn folder(&self) -> PathBuf { self.0.path().join(".zirbana") }
 
-    fn socket(&self) -> PathBuf { self.folder().join(format!("lima/{GUEST}/sock/docker.sock")) }
-
-    fn limactl<I>(&self, arguments: I) -> Command
-    where I: IntoIterator<Item: AsRef<OsStr>> {
-        let mut command = Command::new(self.folder().join("bin/limactl"));
-        command.args(arguments).env("LIMA_HOME", self.folder().join("lima")).env("PATH", PATH).stdin(Stdio::null());
-        command
-    }
-
     fn ran<I>(&self, arguments: I) -> io::Result<String>
     where I: IntoIterator<Item: AsRef<OsStr>> {
-        printed(&mut self.limactl(arguments))
+        printed(Command::new(self.folder().join("bin/limactl")).args(arguments).env("LIMA_HOME", self.folder().join("lima")).env("PATH", PATH))
     }
 
     fn listed(&self) -> io::Result<Listed> {
         let printed = self.ran(["list", "--json", GUEST])?;
-        serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(&printed)).map_err(io::Error::other)
-    }
-
-    fn made(&self, script: &str) -> io::Result<()> {
-        let file = self.0.path().join(format!("{GUEST}.yaml"));
-        fs_err::write(&file, engine_file(script))?;
-        self.ran([OsStr::new("create"), OsStr::new("--name"), OsStr::new(GUEST), OsStr::new("--tty=false"), file.as_os_str()]).map(drop)
+        zirbana_document::read(printed.as_bytes()).map_err(io::Error::other)
     }
 
     fn answered(&self, runtime: &Runtime, seconds: u16) -> io::Result<(Docker, SystemVersion)> {
-        let docker = reached(&self.socket()).map_err(io::Error::other)?;
+        let docker = reached(&self.folder().join(format!("lima/{GUEST}/sock/docker.sock"))).map_err(io::Error::other)?;
         let version = awaited(seconds, || Ok(runtime.block_on(docker.version())), Result::is_ok)?.map_err(io::Error::other)?;
         Ok((docker, version))
     }
@@ -94,25 +79,7 @@ struct Agent {
 }
 
 impl Agent {
-    fn new(home: &Home) -> io::Result<Self> {
-        let label = format!("zirbana.{GUEST}.local.lima");
-        fs_err::create_dir_all(kept(EngineHome::User(home.0.path()), Own::Log { name: &label }).parent().unwrap_or_else(|| home.0.path()))?;
-        let domain = format!("gui/{}", printed(Command::new("id").arg("-u"))?.trim_end());
-        let file = home.0.path().join(format!("{label}.plist"));
-        Ok(Self { domain, label, file })
-    }
-
     fn job(&self) -> String { format!("{}/{}", self.domain, self.label) }
-
-    fn bootstrapped(&self, home: &Home, arguments: &[&str], keep: &Value) -> io::Result<()> {
-        let command = iter::once(home.folder().join("bin/limactl").display().to_string()).chain(arguments.iter().map(|word| (*word).to_owned())).collect::<Vec<_>>();
-        let variables = BTreeMap::from([("LIMA_HOME", home.folder().join("lima").display().to_string()), ("PATH", PATH.to_owned())]);
-        let daemon = daemon(Os::Macos, GUEST, &json!([{ "id": "daemon:lima", "command": command, "env": variables, "scope": "user", "keep": keep }]))?;
-        let prefix = prefixed(&Name::try_new(GUEST).map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?);
-        let rendered = files(Os::Macos, &prefix, &daemon, home.0.path()).map_err(io::Error::other)?;
-        fs_err::write(&self.file, rendered.into_values().next().ok_or(ErrorKind::NotFound)?.bytes)?;
-        printed(Command::new("launchctl").args([OsStr::new("bootstrap"), OsStr::new(&self.domain), self.file.as_os_str()])).map(drop)
-    }
 
     fn supervised(&self) -> io::Result<Status> {
         let printed = Command::new("launchctl").args(["list", &self.label]).stdin(Stdio::null()).output()?;
@@ -120,8 +87,6 @@ impl Agent {
         let listed = str::from_utf8(&printed.stdout).map_err(io::Error::other)?;
         Ok(decode_status(Os::Macos, &self.label, exit.cast_unsigned(), listed).map_err(io::Error::other)?.status)
     }
-
-    fn booted_out(&self) -> io::Result<()> { printed(Command::new("launchctl").args(["bootout", &self.job()])).map(drop) }
 }
 
 impl Drop for Agent {
@@ -149,7 +114,7 @@ fn begun() -> io::Result<(Runtime, Home, Instant, String)> {
 
 fn logged(began: Instant, step: &str) -> io::Result<()> { writeln!(io::stdout(), "{step} by {:.1} s", began.elapsed().as_secs_f64()) }
 
-fn sized() -> zirbana_document::Docker { zirbana_document::Docker { cpus: NonZero::new(2), memory: NonZero::new(2 << 30).map(Size), start: None } }
+const fn sized() -> zirbana_document::Docker { zirbana_document::Docker { cpus: Some(const { NonZero::new(2).unwrap() }), memory: Some(Size(const { NonZero::new(2 << 30).unwrap() })), start: None } }
 
 fn engine_file(script: &str) -> String { file(&sized(), NonZero::<usize>::MIN, NonZero::<u64>::MIN, script) }
 
@@ -161,9 +126,7 @@ fn two_engine_starts_at_once_take_the_engine_s_lock_in_turn_and_leave_one_guest_
         let lock = locked(kept(EngineHome::User(home.0.path()), Own::GuestLock), fs_err::File::lock).await?;
         let entered = Instant::now();
         let needed = guest(&sizes, home.0.path(), observe_guest(home.0.path(), path).await?.as_deref(), true)?;
-        if let Some(changing) = &needed {
-            carried(changing, &written, home.0.path(), path).await?;
-        }
+        future::OptionFuture::from(needed.as_ref().map(|change| carried(change, &written, home.0.path(), path))).await.transpose()?;
         let left = Instant::now();
         drop(lock);
         Ok::<_, DeploymentError>((entered, needed, left))
@@ -189,9 +152,23 @@ fn two_engine_starts_at_once_take_the_engine_s_lock_in_turn_and_leave_one_guest_
 #[test]
 fn an_agent_of_plain_starts_leaves_its_guest_to_its_own_host_agent_and_a_planned_stop_shuts_it_down_in_order() -> io::Result<()> {
     let (runtime, home, began, script) = begun()?;
-    home.made(&script)?;
-    let agent = Agent::new(&home)?;
-    let bootstrapped = || agent.bootstrapped(&home, &["start", "--tty=false", GUEST], &json!({ "restart": "always" }));
+    let definition = home.0.path().join(format!("{GUEST}.yaml"));
+    fs_err::write(&definition, engine_file(&script))?;
+    home.ran([OsStr::new("create"), OsStr::new("--name"), OsStr::new(GUEST), OsStr::new("--tty=false"), definition.as_os_str()])?;
+    let label = format!("zirbana.{GUEST}.local.lima");
+    fs_err::create_dir_all(kept(EngineHome::User(home.0.path()), Own::Log { name: &label }).parent().unwrap_or_else(|| home.0.path()))?;
+    let domain = format!("gui/{}", printed(Command::new("id").arg("-u"))?.trim_end());
+    let file = home.0.path().join(format!("{label}.plist"));
+    let agent = Agent { domain, label, file };
+    let bootstrapped = || {
+        let command = [home.folder().join("bin/limactl").display().to_string(), "start".to_owned(), "--tty=false".to_owned(), GUEST.to_owned()];
+        let variables = BTreeMap::from([("LIMA_HOME", home.folder().join("lima").display().to_string()), ("PATH", PATH.to_owned())]);
+        let daemon = daemon(Os::Macos, GUEST, &json!([{ "id": "daemon:lima", "command": command, "env": variables, "scope": "user", "keep": { "restart": "always" } }]))?;
+        let prefix = prefixed(&Name::try_new(GUEST).map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?);
+        let rendered = files(Os::Macos, &prefix, &daemon, home.0.path()).map_err(io::Error::other)?;
+        fs_err::write(&agent.file, rendered.into_values().next().ok_or(ErrorKind::NotFound)?.bytes)?;
+        printed(Command::new("launchctl").args([OsStr::new("bootstrap"), OsStr::new(&agent.domain), agent.file.as_os_str()])).map(drop)
+    };
     bootstrapped()?;
     let first = awaited(600, || home.listed(), |listed| listed.status == "Running")?;
     let (started, _) = home.answered(&runtime, 600)?;
@@ -233,7 +210,7 @@ fn an_agent_of_plain_starts_leaves_its_guest_to_its_own_host_agent_and_a_planned
     assert_eq!((job_killed == agent_killed, cut.contains("Journal stopped")), (false, false), "the host agent's kill ends the guest's boot unordered, and the agent's next run boots it");
 
     written(&rebooted, "zirbana-trial-lima-bootout")?;
-    agent.booted_out()?;
+    printed(Command::new("launchctl").args(["bootout", &agent.job()]))?;
     thread::sleep(Duration::from_secs(12));
     let (left, after_bootout) = (home.booted()?, home.listed()?);
     logged(began, &format!("booted out, the guest's boot kept: {}", agent_killed == left))?;

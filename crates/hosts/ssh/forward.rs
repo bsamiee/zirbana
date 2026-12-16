@@ -7,26 +7,27 @@ use crate::{Connection, SshError, Unforwarded};
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn forwarded(connection: &Connection, port: u32, local: SocketAddr) -> Result<u32, SshError> {
-    if connection.forwards.lock().get(&port) == Some(&local) {
-        return Ok(port);
-    }
     let refused = |reason| SshError::Forward { host: connection.host().to_owned(), port, reason };
-    let probed = match (connection.handle.tcpip_forward("127.0.0.1", port).await, port) {
-        (Ok(bound), 0) | (Ok(_), bound) => {
-            connection.forwards.lock().insert(bound, local);
-            return Ok(bound);
+    let held = connection.forwards.lock().get(&port) == Some(&local);
+    if held {
+        Ok(port)
+    } else {
+        match (connection.handle.tcpip_forward("127.0.0.1", port).await, port) {
+            (Ok(bound), 0) | (Ok(_), bound) => {
+                connection.forwards.lock().insert(bound, local);
+                Ok(bound)
+            }
+            (Err(russh::Error::RequestDenied), 1..) => match connection.handle.channel_open_direct_tcpip("127.0.0.1", port, "127.0.0.1", 0).await {
+                Ok(probe) => {
+                    probe.close().await?;
+                    Err(refused(Unforwarded::Held))
+                }
+                Err(russh::Error::ChannelOpenFailure(_)) => Err(refused(Unforwarded::Disallowed)),
+                Err(error) => Err(error.into()),
+            },
+            (Err(russh::Error::RequestDenied), 0) => Err(refused(Unforwarded::Disallowed)),
+            (Err(error), _) => Err(error.into()),
         }
-        (Err(russh::Error::RequestDenied), 1..) => connection.handle.channel_open_direct_tcpip("127.0.0.1", port, "127.0.0.1", 0).await,
-        (Err(russh::Error::RequestDenied), 0) => return Err(refused(Unforwarded::Disallowed)),
-        (Err(error), _) => return Err(error.into()),
-    };
-    match probed {
-        Ok(held) => {
-            held.close().await?;
-            Err(refused(Unforwarded::Held))
-        }
-        Err(russh::Error::ChannelOpenFailure(_)) => Err(refused(Unforwarded::Disallowed)),
-        Err(error) => Err(error.into()),
     }
 }
 

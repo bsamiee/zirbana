@@ -8,7 +8,7 @@ use std::process::Stdio;
 use bollard::Docker;
 use bollard::query_parameters::{ListContainersOptions, RemoveContainerOptions};
 use cargo_metadata::camino::Utf8PathBuf;
-use futures::future;
+use futures::{StreamExt as _, future, stream};
 use nonempty_collections::NEVec;
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde::Deserialize;
@@ -100,7 +100,7 @@ struct Printed {
 
 fn decoded<T>(line: &str) -> Result<T, Untried>
 where T: DeserializeOwned {
-    Ok(serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(line))?)
+    Ok(zirbana_document::read(line.as_bytes())?)
 }
 
 struct Attached {
@@ -152,17 +152,19 @@ async fn logged(url: &str) -> Result<i32, sqlx::Error> { sqlx::query_scalar::<_,
 
 async fn awaited<T>(seconds: u64, read: impl AsyncFn() -> Result<T, Untried>, holds: impl Fn(&T) -> bool) -> Result<T, Untried> {
     let deadline = Instant::now() + Duration::from_secs(seconds);
-    let mut last = read().await?;
-    while !holds(&last) && Instant::now() <= deadline {
-        time::sleep(Duration::from_millis(500)).await;
-        last = read().await?;
-    }
-    Ok(last)
+    let tries = stream::repeat(()).filter_map(async |()| match read().await {
+        Ok(value) if !holds(&value) && Instant::now() <= deadline => {
+            time::sleep(Duration::from_millis(500)).await;
+            None
+        }
+        answer => Some(answer),
+    });
+    core::pin::pin!(tries).select_next_some().await
 }
 
 async fn listening(folder: &Path) -> Result<bool, Untried> {
     let socket = folder.join(format!("session/{}.sock", env!("CARGO_PKG_VERSION")));
-    awaited(100, async || Ok(fs_err::tokio::try_exists(&socket).await?), |held| !*held).await
+    awaited(100, async || Ok(fs_err::tokio::try_exists(&socket).await?), |&held| !held).await
 }
 
 async fn listed(docker: &Docker, label: Option<&str>) -> Result<Vec<(String, Option<String>)>, Untried> {
@@ -278,7 +280,7 @@ await lines.next();
     let mut test = Command::new("node")
         .arg("db.test.ts")
         .env("HOME", home.path())
-        .current_dir(project.path())
+        .current_dir(&project)
         .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

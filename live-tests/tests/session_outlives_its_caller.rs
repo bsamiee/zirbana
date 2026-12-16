@@ -11,7 +11,7 @@ use bollard::errors::Error;
 use bollard::models::{ContainerCreateBody, NetworkCreateRequest, VolumeCreateRequest};
 use bollard::query_parameters::{CreateContainerOptions, CreateImageOptions, ListContainersOptions, ListNetworksOptions, ListVolumesOptions, RemoveContainerOptions, RemoveVolumeOptions};
 use cargo_metadata::camino::Utf8PathBuf;
-use futures::TryStreamExt as _;
+use futures::{StreamExt as _, TryStreamExt as _, stream};
 use rustix::process::{Pid, Signal, kill_process, kill_process_group};
 use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt as _, BufReader};
@@ -56,7 +56,7 @@ async fn attached(engine: &Utf8PathBuf, home: &Path) -> Result<(Child, String), 
         .spawn()?;
     let mut line = String::new();
     BufReader::new(attach.stdout.take().ok_or_else(|| io::Error::other("attach has no stdout"))?).read_line(&mut line).await?;
-    let Answer { result: label } = serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(&line))?;
+    let Answer { result: label } = zirbana_document::read(line.as_bytes())?;
     Ok((attach, label))
 }
 
@@ -101,22 +101,22 @@ async fn held(docker: &Docker, name: &str) -> Result<[bool; 3], Error> {
 async fn session_removes_a_killed_callers_objects_and_then_exits() -> Result<(), Untried> {
     const NAME: &str = "zirbana-trial-session";
     const OTHERS: [&str; 2] = ["zirbana-trial-session-other-label", "zirbana-trial-session-other-engine"];
-    async fn first(from: Instant, step: Duration, limit: Duration, mut holds: impl AsyncFnMut() -> Result<bool, Untried>) -> Result<Option<Duration>, Untried> {
-        loop {
-            let (held, at) = (holds().await?, from.elapsed());
-            match (held, at > limit) {
-                (true, _) => break Ok(Some(at)),
-                (false, true) => break Ok(None),
-                (false, false) => time::sleep(step).await,
+    async fn first(from: Instant, step: Duration, limit: Duration, holds: impl AsyncFn() -> Result<bool, Untried>) -> Result<Option<Duration>, Untried> {
+        let tries = stream::repeat(()).filter_map(async |()| match (holds().await, from.elapsed()) {
+            (Ok(true), at) => Some(Ok(Some(at))),
+            (Ok(false), at) if at > limit => Some(Ok(None)),
+            (Ok(false), _) => {
+                time::sleep(step).await;
+                None
             }
-        }
+            (Err(error), _) => Some(Err(error)),
+        });
+        core::pin::pin!(tries).select_next_some().await
     }
     let (engine, (home, folder)) = (built("zirbana", &["--package", "zirbana-cli"], []).await?, home().await?);
     let docker = reached(&endpoint(SYSTEM, EngineHome::User(home.path())))?;
     cleared(&docker, NAME).await?;
-    for other in OTHERS {
-        cleared(&docker, other).await?;
-    }
+    stream::iter(OTHERS).then(|other| cleared(&docker, other)).try_collect::<()>().await?;
     let run = async {
         let (mut attach, label) = attached(&engine, home.path()).await?;
         let anonymous = made(&docker, NAME, &HashMap::from([(Label::Session.to_string(), label.clone()), (Label::Engine.to_string(), env!("CARGO_PKG_VERSION").to_owned())])).await?;
@@ -138,14 +138,11 @@ async fn session_removes_a_killed_callers_objects_and_then_exits() -> Result<(),
         let free = async || Ok::<_, Untried>(shared(&starting).await? && shared(&serving).await?);
         let exited = first(killed, Duration::from_secs(1), Duration::from_secs(100), free).await?;
         let listening = fs_err::tokio::try_exists(kept(owner, Own::Socket { version })).await?;
-        let unmounted = match anonymous {
-            Some(volume) => match docker.inspect_volume(&volume).await {
-                Ok(_) => false,
-                Err(Error::DockerResponseServerError { status_code: 404, message: _ }) => true,
-                Err(error) => return Err(error.into()),
-            },
-            None => false,
-        };
+        let unmounted = match futures::future::OptionFuture::from(anonymous.as_ref().map(|volume| docker.inspect_volume(volume))).await {
+            Some(Err(Error::DockerResponseServerError { status_code: 404, message: _ })) => Ok(true),
+            Some(Err(error)) => Err(error),
+            Some(Ok(_)) | None => Ok(false),
+        }?;
         Ok::<_, Untried>((before, status, gone, exited, [held(&docker, OTHERS[0]).await?, held(&docker, OTHERS[1]).await?], listening, unmounted))
     }
     .await;
@@ -174,19 +171,19 @@ async fn tend_removes_what_a_killed_session_process_left() -> Result<(), Untried
     let (engine, (home, folder)) = (built("zirbana", &["--package", "zirbana-cli"], []).await?, home().await?);
     let docker = reached(&endpoint(SYSTEM, EngineHome::User(home.path())))?;
     cleared(&docker, NAME).await?;
-    let mut foreign = Vec::new();
-    for filter in expiring_labels() {
-        let containers =
-            docker.list_containers(Some(ListContainersOptions { all: true, filters: Some(HashMap::from([("label".to_owned(), vec![filter])])), ..ListContainersOptions::default() })).await?;
-        foreign.extend(containers.into_iter().flat_map(|container| container.names.unwrap_or_default()));
-    }
+    let mut foreign = stream::iter(expiring_labels())
+        .then(async |filter| {
+            let containers =
+                docker.list_containers(Some(ListContainersOptions { all: true, filters: Some(HashMap::from([("label".to_owned(), vec![filter])])), ..ListContainersOptions::default() })).await?;
+            Ok::<_, Error>(containers.into_iter().flat_map(|container| container.names.unwrap_or_default()).collect::<Vec<_>>())
+        })
+        .try_concat()
+        .await?;
     let session = Some(HashMap::from([("label".to_owned(), vec![Label::Session.to_string()])]));
     foreign.extend(docker.list_networks(Some(ListNetworksOptions { filters: session.clone() })).await?.into_iter().filter_map(|network| network.name));
     foreign.extend(docker.list_volumes(Some(ListVolumesOptions { filters: session })).await?.volumes.into_iter().flatten().map(|volume| volume.name));
     foreign.retain(|name| name.trim_start_matches('/') != NAME);
-    if !foreign.is_empty() {
-        return Err(Untried::Foreign(foreign));
-    }
+    foreign.is_empty().then_some(()).ok_or(Untried::Foreign(foreign))?;
     let run = async {
         let (mut attach, label) = attached(&engine, home.path()).await?;
         let anonymous = made(&docker, NAME, &HashMap::from([(Label::Session.to_string(), label), (Label::Engine.to_string(), env!("CARGO_PKG_VERSION").to_owned())])).await?;
@@ -201,14 +198,11 @@ async fn tend_removes_what_a_killed_session_process_left() -> Result<(), Untried
         time::sleep(Duration::from_secs(12)).await;
         let left = held(&docker, NAME).await?;
         let tended = Command::new(engine.as_std_path()).arg("tend").env("HOME", home.path()).output().await?;
-        let unmounted = match anonymous {
-            Some(volume) => match docker.inspect_volume(&volume).await {
-                Ok(_) => false,
-                Err(Error::DockerResponseServerError { status_code: 404, message: _ }) => true,
-                Err(error) => return Err(error.into()),
-            },
-            None => false,
-        };
+        let unmounted = match futures::future::OptionFuture::from(anonymous.as_ref().map(|volume| docker.inspect_volume(volume))).await {
+            Some(Err(Error::DockerResponseServerError { status_code: 404, message: _ })) => Ok(true),
+            Some(Err(error)) => Err(error),
+            Some(Ok(_)) | None => Ok(false),
+        }?;
         Ok::<_, Untried>((left, tended, held(&docker, NAME).await?, unmounted))
     }
     .await;

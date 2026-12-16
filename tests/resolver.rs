@@ -5,18 +5,12 @@ use nonempty_collections::{NEVec, nebts, nev};
 use oci_spec::distribution::Reference;
 use rstest::rstest;
 use zirbana_document::{
-    Attempts, Binary, Category, CommandLine, Container, Daemon, Document, DocumentError, Duration, Id, Key, Lifetime, Limits, Logs, Member, Name, Os, Owner, Probe, ProcessReference, Program, Ready,
-    Refusal, Renew, Restart, Scope, Signal, Size, Start, Stop, Subject,
+    Attempts, Binary, Category, CommandLine, Container, Daemon, Document, DocumentError, Duration, Id, Keep, Key, Lifetime, Limits, Logs, Member, Name, Os, Owner, Probe, ProcessReference, Program,
+    Ready, Refusal, Renew, Restart, Scope, Signal, Size, Start, Stop, Subject,
 };
-use zirbana_plan::{Instance, Keep, Resources, Share, ShareKind, resolved};
+use zirbana_plan::{Instance, Resources, Share, ShareKind, resolved};
 
 use crate::document::{decode, directory};
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-type Outcome = Result<(), Failure>;
-
-type Resolved = Daemon<Keep, Scope>;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
@@ -37,9 +31,7 @@ fn sorted(outcome: Result<Resources, NEVec<Refusal>>) -> Result<Resources, NEVec
         .map(|Resources { mut containers, mut daemons, mut instances }| {
             containers.sort_by(|one, other| one.id.cmp(&other.id));
             daemons.sort_by(|one, other| one.id.cmp(&other.id));
-            for instance in &mut instances {
-                instance.shares.sort();
-            }
+            instances.iter_mut().for_each(|instance| instance.shares.sort());
             instances.sort_by_key(|instance| instance.category);
             Resources { containers, daemons, instances }
         })
@@ -59,9 +51,11 @@ fn ported(api: u16, more: &str) -> Result<Document, DocumentError> {
     ))
 }
 
-const fn only(containers: Vec<Container<Keep>>, daemons: Vec<Resolved>) -> Resources { Resources { containers, daemons, instances: Vec::new() } }
+const fn only(containers: Vec<Container<Keep<Start, Restart, NonZero<u16>>>>, daemons: Vec<Daemon<Keep<Start, Restart, NonZero<u16>>, Scope>>) -> Resources {
+    Resources { containers, daemons, instances: Vec::new() }
+}
 
-fn kept_search() -> Result<Container<Keep>, Refusal> {
+fn kept_search() -> Result<Container<Keep<Start, Restart, NonZero<u16>>>, Refusal> {
     let stop = Stop { signal: None, within: "10s".parse::<Duration>()? };
     let keep = Keep { start: Start::Boot, restart: Restart::Always, attempts: Attempts::Unlimited, ready: None, stop };
     let id = Id::try_from(Name::try_new("search")?)?;
@@ -69,7 +63,7 @@ fn kept_search() -> Result<Container<Keep>, Refusal> {
     Ok(Container { id, image, command: None, env: BTreeMap::new(), lifetime: Lifetime::Stable, keep, port: None, logs: Logs::default(), on: () })
 }
 
-fn kept_sync() -> Result<Resolved, Refusal> {
+fn kept_sync() -> Result<Daemon<Keep<Start, Restart, NonZero<u16>>, Scope>, Refusal> {
     let stop = Stop { signal: None, within: "10s".parse::<Duration>()? };
     Ok(Daemon {
         id: Id::try_from(Name::try_new("sync")?)?,
@@ -90,14 +84,14 @@ fn kept_sync() -> Result<Resolved, Refusal> {
 // --- [FIXTURES]
 
 #[rstest]
-fn bare_document_resolves_with_every_default(#[values(Os::Macos, Os::Linux)] system: Os) -> Outcome {
+fn bare_document_resolves_with_every_default(#[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Failure> {
     let document = decode(include_str!("fixtures/definitions/local-bare/document.json"))?;
     assert_eq!(sorted(resolved(&document, system)), Ok(only(vec![kept_search()?], vec![kept_sync()?])), "the bare fixture on {system:?}");
     Ok(())
 }
 
 #[test]
-fn full_document_resolves_on_linux_as_it_states() -> Outcome {
+fn full_document_resolves_on_linux_as_it_states() -> Result<(), Failure> {
     let document = decode(include_str!("fixtures/definitions/local-full/document.json"))?;
     let search = Container {
         id: Id::try_from(Name::try_new("search")?)?,
@@ -126,7 +120,7 @@ fn full_document_resolves_on_linux_as_it_states() -> Outcome {
         env: BTreeMap::from([("LOG".parse()?, "warn".to_owned())]),
         cwd: directory("/srv/sync")?,
         user: Some("sync".parse()?),
-        limits: Limits { memory: Some(Size(const { NonZero::new(1024 * 1024 * 1024).unwrap() })), cpus: NonZero::new(2), files: NonZero::new(4096) },
+        limits: Limits { memory: Some(Size(const { NonZero::new(1024 * 1024 * 1024).unwrap() })), cpus: Some(const { NonZero::new(2).unwrap() }), files: Some(const { NonZero::new(4096).unwrap() }) },
         after: BTreeSet::from([Id::try_from(Name::try_new("net")?)?]),
         logs: Logs { max_size: Size(const { NonZero::new(100_000_000).unwrap() }), .. },
         keep: Keep { start: Start::Boot, restart: Restart::Always, attempts: five, ready: Some(Ready::Notify), stop },
@@ -140,7 +134,7 @@ fn full_document_resolves_on_linux_as_it_states() -> Outcome {
 // --- [APPS]
 
 #[rstest]
-fn apps_alone_resolve_to_no_container_or_daemon_and_one_instance_per_category_they_request(#[values(Os::Macos, Os::Linux)] system: Os) -> Outcome {
+fn apps_alone_resolve_to_no_container_or_daemon_and_one_instance_per_category_they_request(#[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Failure> {
     let of = |app: &str, key: &str| -> Result<Owner, Refusal> { Ok(Owner::App { app: Id::try_from(Name::try_new(app)?)?, key: Key::try_new(key)? }) };
     let cache = |app: &str, replicas: usize| -> Result<Share, Refusal> { Ok(Share { owner: of(app, "cache")?, kind: ShareKind::Prefix, spelling: format!("{app}_cache"), replicas }) };
     let database = Share { owner: of("portfolio", "db")?, kind: ShareKind::Database { extensions: BTreeSet::new(), structure: None, .. }, spelling: "portfolio_db".to_owned(), replicas: 2 };
@@ -156,7 +150,7 @@ fn apps_alone_resolve_to_no_container_or_daemon_and_one_instance_per_category_th
 #[rstest]
 #[case::of_two_apps(3000, "", [("api", "web"), ("portfolio", "web")])]
 #[case::of_one_app(3001, r#","admin":{"port":3000}"#, [("portfolio", "admin"), ("portfolio", "web")])]
-fn processes_of_local_stating_one_port_are_refused_by_it(#[case] api: u16, #[case] more: &str, #[case] holders: [(&str, &str); 2]) -> Outcome {
+fn processes_of_local_stating_one_port_are_refused_by_it(#[case] api: u16, #[case] more: &str, #[case] holders: [(&str, &str); 2]) -> Result<(), Failure> {
     let [first, second] = holders.map(|(app, name)| -> Result<Subject, Refusal> { Ok(Subject::Process(ProcessReference { app: Id::try_from(Name::try_new(app)?)?, process: Name::try_new(name)? })) });
     let want = nev![Refusal::Duplicate { subject: Subject::Port(const { NonZero::new(3000).unwrap() }), by: nebts![first?, second?] }];
     assert_eq!(sorted(resolved(&ported(api, more)?, Os::Linux)), Err(want), "api on {api}, portfolio's more: {more}");

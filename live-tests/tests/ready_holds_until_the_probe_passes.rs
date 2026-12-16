@@ -6,7 +6,7 @@ use std::io;
 
 use bollard::models::{ContainerCreateBody, HostConfig, RestartPolicy, RestartPolicyNameEnum};
 use bollard::query_parameters::{CreateContainerOptions, CreateImageOptions, ListContainersOptions, RemoveContainerOptions};
-use futures::TryStreamExt as _;
+use futures::{StreamExt as _, TryStreamExt as _, stream};
 use jiff::Timestamp;
 use nonempty_collections::{IntoNonEmptyIterator as _, NEVec, NonEmptyIterator as _};
 use rstest::rstest;
@@ -90,12 +90,15 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<
         }
         Stop::Never | Stop::During => declared,
     };
-    if wanted.gate.as_ref().is_some_and(|gate| match gate.probe {
+    let needs_probe_image = wanted.gate.as_ref().is_some_and(|gate| match gate.probe {
         Probe::Http(_) | Probe::Tcp(_) => true,
         Probe::Exec(_) => false,
-    }) {
-        docker.create_image(Some(CreateImageOptions { from_image: Some(PIN.to_owned()), ..CreateImageOptions::default() }), None, None).try_collect::<Vec<_>>().await?;
-    }
+    });
+    futures::future::OptionFuture::from(
+        needs_probe_image.then(|| docker.create_image(Some(CreateImageOptions { from_image: Some(PIN.to_owned()), ..CreateImageOptions::default() }), None, None).try_collect::<Vec<_>>()),
+    )
+    .await
+    .transpose()?;
     let ports = format!("{backend}-ports");
     let script = concat!(
         r"nc -lk -p 9002 -e true & nc -lk -p 9005 -e printf 'HTTP/1.1 503 Service Unavailable\r\nRetry-After: 30\r\nContent-Length: 0\r\nConnection: close\r\n\r\n' & ",
@@ -108,25 +111,30 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<
         host_config: Some(HostConfig { network_mode: Some(format!("container:{}", wanted.name)), ..HostConfig::default() }),
         ..ContainerCreateBody::default()
     };
-    let held = async |running: bool| loop {
-        match docker.inspect_container(&wanted.name, None).await {
-            Ok(inspected) if !running || inspected.state.as_ref().and_then(|state| state.running) == Some(true) => break Ok::<_, bollard::errors::Error>(()),
-            Ok(_) | Err(bollard::errors::Error::DockerResponseServerError { status_code: 404, message: _ }) => time::sleep(Duration::from_millis(100)).await,
-            Err(error) => break Err(error),
-        }
+    let held = async |running: bool| {
+        let tries = stream::repeat(()).filter_map(async |()| match docker.inspect_container(&wanted.name, None).await {
+            Ok(inspected) if !running || inspected.state.as_ref().and_then(|state| state.running) == Some(true) => Some(Ok(())),
+            Ok(_) | Err(bollard::errors::Error::DockerResponseServerError { status_code: 404, message: _ }) => {
+                time::sleep(Duration::from_millis(100)).await;
+                None
+            }
+            Err(error) => Some(Err(error)),
+        });
+        core::pin::pin!(tries).select_next_some().await
     };
     let serving = async {
         time::timeout(Duration::from_secs(30), held(!matches!(stop, Stop::Before))).await.map_err(io::Error::from)??;
         docker.create_container(Some(CreateContainerOptions { name: Some(ports.clone()), ..CreateContainerOptions::default() }), server).await?;
-        if matches!(stop, Stop::Before) {
-            return Ok(());
+        match stop {
+            Stop::Before => Ok(()),
+            Stop::During => {
+                docker.start_container(&ports, None).await?;
+                time::sleep(Duration::from_secs(2)).await;
+                docker.stop_container(&wanted.name, None).await?;
+                Ok(())
+            }
+            Stop::Never | Stop::Restarts => docker.start_container(&ports, None).await.map_err(Ungated::from),
         }
-        docker.start_container(&ports, None).await?;
-        if matches!(stop, Stop::During) {
-            time::sleep(Duration::from_secs(2)).await;
-            docker.stop_container(&wanted.name, None).await?;
-        }
-        Ok::<_, Ungated>(())
     };
     let made = async {
         docker.create_network(network(&project)).await?;
@@ -145,15 +153,14 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<
     removed.0?;
     removed.1?;
     removed.2?;
-    let failure = match gate {
-        Ok(()) => return Ok((Gate::Ready, left)),
-        Err(failures) if failures.len() > NonZero::<usize>::MIN => return Err(Ungated::Several(failures)),
-        Err(failures) => failures.into_nonempty_iter().next().0,
-    };
-    let DockerError::Unready { name: _, reason } = failure else { return Err(failure.into()) };
-    match reason {
-        Unready::Failed { command: _, status, said: _ } => Ok((Gate::Failed(status), left)),
-        reason @ (Unready::Exited | Unready::Unprobed | Unready::Unforwarded) => Ok((Gate::Unready(reason), left)),
+    let outcome = gate.map_err(|failures| if failures.len() > NonZero::<usize>::MIN { Ungated::Several(failures) } else { Ungated::Docker(failures.into_nonempty_iter().next().0) });
+    match outcome {
+        Ok(()) => Ok((Gate::Ready, left)),
+        Err(Ungated::Docker(DockerError::Unready { name: _, reason })) => match reason {
+            Unready::Failed { command: _, status, said: _ } => Ok((Gate::Failed(status), left)),
+            reason @ (Unready::Exited | Unready::Unprobed | Unready::Unforwarded) => Ok((Gate::Unready(reason), left)),
+        },
+        Err(error) => Err(error),
     }
 }
 
@@ -178,9 +185,13 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<
 #[tokio::test]
 async fn a_started_container_is_ready_once_its_probe_passes(#[case] case: &str, #[case] stated: &str, #[case] stop: Stop, #[case] gate: Gate) -> Result<(), Box<dyn Error>> {
     let docker = reached(&guested().await?)?;
-    for image in [WHOAMI, PORTS] {
-        docker.create_image(Some(CreateImageOptions { from_image: Some(image.to_owned()), ..CreateImageOptions::default() }), None, None).try_collect::<Vec<_>>().await?;
-    }
+    stream::iter([WHOAMI, PORTS])
+        .then(async |image| {
+            docker.create_image(Some(CreateImageOptions { from_image: Some(image.to_owned()), ..CreateImageOptions::default() }), None, None).try_collect::<Vec<_>>().await?;
+            Ok::<(), bollard::errors::Error>(())
+        })
+        .try_collect::<()>()
+        .await?;
     assert_eq!(Box::pin(gated(&docker, case, stated, stop)).await?, (gate, 0), "gate of `{{ ready: {stated} }}`, and no helper left in its namespace");
     Ok(())
 }

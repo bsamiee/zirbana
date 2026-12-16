@@ -1,6 +1,5 @@
 use core::net::Ipv4Addr;
 use core::num::NonZero;
-use core::pin::pin;
 use core::time::Duration;
 use core::{assert_matches, iter};
 use std::error::Report;
@@ -20,8 +19,6 @@ use zirbana_docker::{dialed, file, prepared};
 use zirbana_document::{Host, Ssh, UserName};
 use zirbana_plan::{EngineHome, Own, Subfolder, kept};
 use zirbana_ssh::{CommandOutput, SshError, Unforwarded, connected, forwarded, ran};
-
-type Failure = Box<dyn core::error::Error>;
 
 const GUEST: &str = "zirbana-trial-ssh";
 
@@ -50,24 +47,24 @@ struct Base {
 }
 
 #[tokio::test]
-async fn a_bare_machine_holds_its_connection_its_commands_its_docker_s_absence_and_its_forwards() -> Result<(), Failure> {
+async fn a_bare_machine_holds_its_connection_its_commands_its_docker_s_absence_and_its_forwards() -> Result<(), Box<dyn core::error::Error>> {
     const PORT: u16 = 31_337;
     let home = Home(tempfile::Builder::new().prefix("zirbana-trial-ssh-").tempdir_in("/tmp")?);
     prepared(home.0.path()).await.map_err(|failed| io::Error::other(format!("{failed:?}")))?;
-    let sized = zirbana_document::Docker { cpus: NonZero::new(1), memory: None, start: None };
-    let Base { base } = serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(&file(&sized, NonZero::<usize>::MIN, NonZero::<u64>::MIN, "")))?;
+    let sized = zirbana_document::Docker { cpus: Some(NonZero::<u16>::MIN), memory: None, start: None };
+    let Base { base } = zirbana_document::read(file(&sized, NonZero::<usize>::MIN, NonZero::<u64>::MIN, "").as_bytes())?;
     let guest = json!({ "vmType": "vz", "base": base, "cpus": 1, "memory": "1GiB", "mounts": [], "containerd": { "system": false, "user": false }, "networks": [{ "vzNAT": true }] });
     let yaml = home.0.path().join(format!("{GUEST}.yaml"));
     fs_err::tokio::write(&yaml, guest.to_string()).await?;
     home.limactl([OsStr::new("start"), OsStr::new("--tty=false"), OsStr::new("--name"), OsStr::new(GUEST), yaml.as_os_str()])?;
     let shell = |words: &[&str]| home.limactl(iter::chain(&["shell", "--workdir", "/", GUEST], words));
     let address = shell(&["ip", "-4", "-o", "addr", "show", "lima0"])?;
-    let address = address.split_whitespace().skip_while(|word| *word != "inet").nth(1).and_then(|cidr| cidr.split_once('/')).map(|(address, _)| address.to_owned());
+    let address = address.split_whitespace().skip_while(|&word| word != "inet").nth(1).and_then(|cidr| cidr.split_once('/')).map(|(address, _)| address.to_owned());
     let host = Host::try_new(address.ok_or("the guest holds no address on `lima0`")?)?;
     let ecdsa = PublicKey::from_openssh(&shell(&["cat", "/etc/ssh/ssh_host_ecdsa_key.pub"])?)?;
     shell(&["sh", "-c", r#"sudo install -D -m 0600 "$HOME/.ssh/authorized_keys" /root/.ssh/authorized_keys"#])?;
     let key = Arc::new(load_secret_key(kept(EngineHome::User(home.0.path()), Own::In(Subfolder::Lima)).join("_config/user"), None)?);
-    let reach = async || connected(&Ssh { host: host.clone(), user: UserName::default() }, Arc::clone(&key), ecdsa.clone()).await;
+    let reach = async || connected(&Ssh { host: host.clone(), user: UserName::default() }, key.clone(), ecdsa.clone()).await;
     let machine = reach().await?;
 
     let early = time::timeout(Duration::from_secs(30), ran(&machine, ["sh", "-c", "exit 3"], &vec![b'x'; 4 << 20])).await?;
@@ -79,13 +76,8 @@ async fn a_bare_machine_holds_its_connection_its_commands_its_docker_s_absence_a
 
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let local = listener.local_addr()?;
-    let serving = tokio::spawn(async move {
-        let mut accepted = pin!(stream::repeat(()).then(|()| listener.accept()));
-        while let Some((mut stream, _)) = accepted.try_next().await? {
-            stream.write_all(b"served\n").await?;
-        }
-        Ok::<(), io::Error>(())
-    });
+    let mut serving = tokio::task::JoinSet::new();
+    serving.spawn(async move { stream::repeat(()).then(|()| listener.accept()).try_for_each(async |(mut stream, _)| stream.write_all(b"served\n").await).await });
     let read = format!("exec 3<>/dev/tcp/127.0.0.1/{PORT} && cat <&3");
     assert_eq!(forwarded(&machine, PORT.into(), local).await?, u32::from(PORT), "a stated port is the port bound, which OpenSSH answers with no port");
     let carried = ran(&machine, ["bash", "-c", &read], b"").await?;
@@ -102,7 +94,7 @@ async fn a_bare_machine_holds_its_connection_its_commands_its_docker_s_absence_a
     let second = reach().await?;
     let bound = forwarded(&second, PORT.into(), local).await?;
     let again = ran(&second, ["bash", "-c", &read], b"").await?;
-    serving.abort();
+    serving.abort_all();
     assert_eq!((bound, again.stdout.as_slice()), (u32::from(PORT), &b"served\n"[..]), "once the first connection's last handle drops, a later connection binds the port and carries it");
     Ok(())
 }

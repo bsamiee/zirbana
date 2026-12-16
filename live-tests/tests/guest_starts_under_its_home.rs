@@ -101,7 +101,7 @@ fn the_guest_is_made_restarted_and_started_under_its_home() -> Result<(), Unseen
     const MARKER: &str = "zirbana-trial-guest serves";
     let home = Home(TempDir::new_in("/tmp")?);
     let (folder, path, began, mut log) = (home.folder(), OsStr::new(PATH), Instant::now(), io::stdout());
-    let resolved = fs_err::canonicalize(home.0.path())?;
+    let resolved = fs_err::canonicalize(&home.0)?;
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let sized = |cpus: u16, memory: u64| Docker { cpus: NonZero::new(cpus), memory: NonZero::new(memory).map(Size), start: None };
     let page = |address: IpAddr, port: u16| {
@@ -155,13 +155,17 @@ fn the_guest_is_made_restarted_and_started_under_its_home() -> Result<(), Unseen
     let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))?;
     listener.set_nonblocking(true)?;
     let mut asking = run(&[IMAGE, "wget", "-q", "-O", "-", "-T", "20", &format!("http://host.docker.internal:{}/", listener.local_addr()?.port())]).stdout(Stdio::piped()).spawn()?;
-    while asking.try_wait()?.is_none() {
+    iter::from_fn(|| asking.try_wait().map(|status| status.is_none().then_some(())).transpose()).try_for_each(|running| {
+        running?;
         match listener.accept() {
-            Ok((mut stream, _)) => stream.set_nonblocking(false).and_then(|()| stream.write_all(format!("HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n{MARKER}", MARKER.len()).as_bytes()))?,
-            Err(error) if error.kind() == ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(100)),
-            Err(error) => return Err(error.into()),
+            Ok((mut stream, _)) => stream.set_nonblocking(false).and_then(|()| stream.write_all(format!("HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n{MARKER}", MARKER.len()).as_bytes())),
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(100));
+                Ok(())
+            }
+            Err(error) => Err(error),
         }
-    }
+    })?;
     let asked = asking.wait_with_output()?;
     assert_eq!((asked.status.code(), String::from_utf8_lossy(&asked.stdout).as_ref()), (Some(0), MARKER), "a container reaches the Mac's listener at `host.docker.internal`");
 

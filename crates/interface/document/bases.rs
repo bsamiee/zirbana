@@ -1,11 +1,12 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use nonempty_collections::NEVec;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_with::{MapPreventDuplicates, TryFromInto, serde_as};
 
-use crate::{Command, Folder, Key, Role, Text, VariableName};
+use crate::{Folder, Key, Role, Text, VariableName};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -60,7 +61,7 @@ pub struct Package {
     #[schemars(description = "Argument list run after the install at the workspace root, in place of the base's own build.")]
     #[schemars(with = "Option<Vec<String>>", length(min = 1))]
     #[serde_as(deserialize_as = "Option<Text>")]
-    pub build: Option<Command>,
+    pub build: Option<NEVec<String>>,
     #[schemars(description = "Folders kept between builds, each from the repository's root.")]
     #[serde_as(deserialize_as = "Vec<TryFromInto<PathBuf>>")]
     #[serde(default)]
@@ -84,7 +85,7 @@ pub struct Dotnet {
     #[schemars(description = "Argument list run after the restore, in place of `dotnet publish`.")]
     #[schemars(with = "Option<Vec<String>>", length(min = 1))]
     #[serde_as(deserialize_as = "Option<Text>")]
-    pub build: Option<Command>,
+    pub build: Option<NEVec<String>>,
     #[schemars(description = "Folders kept between builds, each from the repository's root.")]
     #[serde_as(deserialize_as = "Vec<TryFromInto<PathBuf>>")]
     #[serde(default)]
@@ -111,7 +112,7 @@ pub struct Crate {
     #[schemars(description = "Argument list run after the fetch, in place of building the binary.")]
     #[schemars(with = "Option<Vec<String>>", length(min = 1))]
     #[serde_as(deserialize_as = "Option<Text>")]
-    pub build: Option<Command>,
+    pub build: Option<NEVec<String>>,
     #[schemars(description = "Folders kept between builds, each from the repository's root.")]
     #[serde_as(deserialize_as = "Vec<TryFromInto<PathBuf>>")]
     #[serde(default)]

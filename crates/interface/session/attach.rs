@@ -3,8 +3,9 @@ use std::collections::BTreeMap;
 use std::os::unix::process::parent_id;
 use std::path::Path;
 
-use futures::stream::FuturesUnordered;
-use futures::{SinkExt as _, StreamExt as _};
+use futures::future::Either;
+use futures::stream::{self, FuturesUnordered};
+use futures::{SinkExt as _, StreamExt as _, TryStreamExt as _};
 use jsonrpsee_types::{ErrorCode, ErrorObject, ErrorObjectOwned, Id};
 use secrecy::ExposeSecret as _;
 use serde_json::value::RawValue;
@@ -27,7 +28,7 @@ pub fn attach(home: &Path) -> Result<(), SessionError> {
     system.refresh_processes_specifics(ProcessesToUpdate::Some(&[caller]), false, ProcessRefreshKind::nothing());
     let runner = system.process(caller).and_then(Process::parent).ok_or_else(|| unlisted(caller, None))?;
     system.refresh_processes_specifics(ProcessesToUpdate::Some(&[runner]), false, ProcessRefreshKind::nothing());
-    let start = system.process(runner).map(Process::start_time).filter(|start| *start > 0).ok_or_else(|| unlisted(runner, None))?;
+    let start = system.process(runner).map(Process::start_time).filter(|&start| start > 0).ok_or_else(|| unlisted(runner, None))?;
     let namespace = cfg_select! {
         target_os = "linux" =>
             Some(fs_err::metadata("/proc/self/ns/pid").map(|held| std::os::unix::fs::MetadataExt::ino(&held)).map_err(|source| SessionError::Io { operation: Operation::Namespace, source })?),
@@ -42,13 +43,13 @@ pub fn attach(home: &Path) -> Result<(), SessionError> {
     };
     let (runtime, bound) = (runtime()?, processors()?);
     let outcome: Result<(), SessionError> = runtime.block_on(async {
-        let (mut session, hold) = held(home, &mine).await?;
+        let (connection, hold) = held(home, &mine).await?;
         let docker = local(SYSTEM, EngineHome::User(home))
             .await
             .map_err(DeploymentError::from)?
             .ok_or_else(|| DeploymentError::from(DockerError::Stopped { socket: endpoint(SYSTEM, EngineHome::User(home)) }))?;
-        let mut lines = Framed::new(tokio::io::join(tokio::io::stdin(), tokio::io::stdout()), codec());
-        relayed(lines.send(hold).await)?;
+        let mut stdio = Framed::new(tokio::io::join(tokio::io::stdin(), tokio::io::stdout()), codec());
+        relayed(stdio.send(hold).await)?;
         let (fixtures, next, root) = (RefCell::new(BTreeMap::new()), Cell::new(1), OnceCell::new());
         let fixed = async |params: Option<&RawValue>| -> Result<FixtureResult, ErrorObjectOwned> {
             let asked = decoded::<FixtureParams>(params)?;
@@ -71,23 +72,32 @@ pub fn attach(home: &Path) -> Result<(), SessionError> {
                 Err(refused) => response::<()>(Err(refused), id),
             }
         };
-        let (mut answers, mut open) = (FuturesUnordered::new(), true);
-        while open || !answers.is_empty() {
-            tokio::select! {
-                line = lines.next(), if open => match line.map(|read| read.map_err(refusal)) {
-                    None => open = false,
-                    Some(Ok(line)) => answers.push(answered(line)),
-                    Some(Err(Ok(code))) => {
-                        lines = Framed::from_parts(lines.into_parts());
-                        relayed(lines.send(response::<()>(Err(code.into()), Id::Null)).await)?;
-                    }
-                    Some(Err(Err(error))) => return Err(relaying(error)),
-                },
-                Some(written) = answers.next() => relayed(lines.send(written).await)?,
-                Some(_) | None = session.next() => return Err(DeploymentError::Closed { exchange: Exchange::Hold }.into()),
-            }
-        }
-        Ok(())
+        let relay = stream::try_unfold((stdio, connection, FuturesUnordered::new(), true), async |(mut lines, mut session, mut answers, open)| {
+            let event = tokio::select! {
+                line = lines.next(), if open => Ok(Either::Left(line.transpose().map_err(refusal))),
+                Some(written) = answers.next() => Ok(Either::Right(written)),
+                Some(_) | None = session.next() => Err(DeploymentError::Closed { exchange: Exchange::Hold }),
+            }?;
+            let (lines, open) = match event {
+                Either::Left(Ok(None)) => Ok((lines, false)),
+                Either::Left(Ok(Some(line))) => {
+                    answers.push(answered(line));
+                    Ok((lines, true))
+                }
+                Either::Left(Err(Ok(code))) => {
+                    let mut resumed = Framed::from_parts(lines.into_parts());
+                    relayed(resumed.send(response::<()>(Err(code.into()), Id::Null)).await)?;
+                    Ok((resumed, true))
+                }
+                Either::Left(Err(Err(error))) => Err(relaying(error)),
+                Either::Right(written) => {
+                    relayed(lines.send(written).await)?;
+                    Ok((lines, open))
+                }
+            }?;
+            Ok((open || !answers.is_empty()).then_some(((), (lines, session, answers, open))))
+        });
+        relay.try_collect().await
     });
     runtime.shutdown_background();
     outcome

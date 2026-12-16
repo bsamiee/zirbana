@@ -64,7 +64,7 @@ fn held(owner: &str, comment: Option<&str>, related: bool, extensions: &[&str]) 
         owner: owner.to_owned(),
         comment: comment.map(str::to_owned),
         related,
-        extensions: extensions.iter().map(|name| (*name).to_owned()).collect(),
+        extensions: extensions.iter().map(|&name| name.to_owned()).collect(),
         public: false,
         granted: true,
         temp: Some(TEMP),
@@ -291,7 +291,7 @@ fn a_share_takes_what_its_database_lacks_in_order(#[case] ask: Ask, #[case] foun
 #[test]
 fn each_role_is_made_once_before_any_database_and_each_role_no_share_asks_is_retired_once() -> Result<(), Failure> {
     fn seen(roles: &[(&str, Login)], database: Option<Database>) -> Observed {
-        Observed { roles: roles.iter().map(|(role, login)| ((*role).to_owned(), Role { login: *login, connections: None })).collect(), database }
+        Observed { roles: roles.iter().map(|&(role, login)| (role.to_owned(), Role { login, connections: None })).collect(), database }
     }
     let (extensions, files) = (BTreeSet::new(), folder(&SAMPLE));
     let home = Home::Here { retention: SignedDuration::from_hours(24), senders: BTreeSet::from(["media_transcoded".to_owned()]) };
@@ -362,10 +362,10 @@ fn a_runtime_role_takes_its_share_of_the_rest_by_weight_and_a_power_of_two_their
     #[case] want: &[(i32, i32)],
 ) -> Result<(), Refusal> {
     let apps = ["blog", "shop"];
-    let asks = iter::zip(apps, replicas).map(|(app, copies)| Ask { app, replicas: *copies, ..SHOP }).collect::<Vec<_>>();
-    let observed = asks.iter().map(|ask| {
+    let asks = iter::zip(apps, replicas).map(|(app, &replicas)| Ask { app, replicas, ..SHOP }).collect::<Vec<_>>();
+    let observed = asks.iter().map(|&ask| {
         let database = Database { temp: found.map(|(_, temp)| temp), ..held(&format!("{}_db", ask.app), None, true, &[]) };
-        (format!("{}_db", ask.app), passed(*ask, found.map(|(connections, _)| connections), Some(database)))
+        (format!("{}_db", ask.app), passed(ask, found.map(|(connections, _)| connections), Some(database)))
     });
     let got = plan(&asks, observed.collect(), free, CAPACITY)?;
     let limits = iter::zip(apps, want).map(|(app, (connections, _))| Step::Limit { role: format!("{app}_db"), connections: *connections });
@@ -383,7 +383,7 @@ fn a_runtime_role_takes_its_share_of_the_rest_by_weight_and_a_power_of_two_their
 #[case::both_of_two_under_their_weight(&[3, 3], &["shop", "blog"], 4)]
 fn a_share_under_its_replicas_and_one_is_refused_by_its_owner_naming_the_rest(#[case] replicas: &[usize], #[case] starved: &[&str], #[case] rest: i32) -> Result<(), Refusal> {
     let apps = ["shop", "blog"];
-    let asks = iter::zip(apps, replicas).map(|(app, copies)| Ask { app, replicas: *copies, ..SHOP }).collect::<Vec<_>>();
+    let asks = iter::zip(apps, replicas).map(|(app, &replicas)| Ask { app, replicas, ..SHOP }).collect::<Vec<_>>();
     let got = plan(&asks, Vec::new(), FREE, CAPACITY)?;
     let refused = |app: &str| -> Result<Refusal, Refusal> {
         Ok(Refusal::Unhonored { subject: Box::new(Subject::Owner(owner(app)?)), field: Field::Replicas, by: By::Capacity(rest), within: Box::new(Subject::Local) })

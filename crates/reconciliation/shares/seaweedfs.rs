@@ -3,13 +3,13 @@ use core::net::{Ipv4Addr, SocketAddr};
 use core::num::NonZero;
 use std::collections::BTreeMap;
 
-use aws_sdk_iam::types::{AccessKeyMetadata, StatusType};
+use aws_sdk_iam::types::StatusType;
 use aws_sdk_s3::config::retry::RetryConfig;
 use aws_sdk_s3::config::{Credentials, Region, RequestChecksumCalculation, ResponseChecksumValidation, SharedCredentialsProvider};
 use aws_smithy_http_client::tls::Provider;
 use aws_smithy_http_client::tls::rustls_provider::CryptoMode;
 use aws_types::SdkConfig;
-use futures::{StreamExt as _, future, stream};
+use futures::{StreamExt as _, TryStreamExt as _, future, stream};
 use itertools::{EitherOrBoth, Itertools as _};
 use nonempty_collections::NEVec;
 use secrecy::{ExposeSecret as _, SecretString};
@@ -59,8 +59,6 @@ struct Server {
 }
 
 impl Server {
-    // --- [REACHED]
-
     fn reached(instance: &Instance<'_>) -> Validated<Self, SharesError> {
         const PORT: NonZero<u16> = {
             let [port] = *ports(Member::Seaweedfs).as_array().unwrap();
@@ -79,82 +77,6 @@ impl Server {
                 .build();
             Self { s3: aws_sdk_s3::Client::from_conf(aws_sdk_s3::config::Builder::from(&shared).force_path_style(true).build()), iam: aws_sdk_iam::Client::new(&shared) }
         })
-    }
-
-    // --- [OBSERVED]
-
-    async fn observed(&self, share: &str) -> Validated<(String, Objects), SharesError> {
-        let headed = self.s3.head_bucket().bucket(share).send();
-        let (bucket, user) = future::join(headed, self.user(share)).await;
-        let bucket = match bucket.map_err(aws_sdk_s3::Error::from) {
-            Ok(_) => Ok(true),
-            Err(aws_sdk_s3::Error::NotFound(_)) => Ok(false),
-            Err(source) => Err(SharesError::S3 { call: Call::Seaweedfs { action: "HeadBucket", share: share.to_owned() }, source: Box::new(source) }),
-        };
-        Validated::from(bucket).map2(user.map_or_else(Validated::Fail, Validated::Good), |bucket, user| (share.to_owned(), Objects { bucket, user }))
-    }
-
-    async fn user(&self, share: &str) -> Result<Option<Identity>, NEVec<SharesError>> {
-        fn found<T>(action: &'static str, share: &str, answer: Result<T, aws_sdk_iam::Error>) -> Result<Option<T>, SharesError> {
-            match answer {
-                Ok(output) => Ok(Some(output)),
-                Err(aws_sdk_iam::Error::NoSuchEntityException(_)) => Ok(None),
-                Err(source) => Err(SharesError::Iam { call: Call::Seaweedfs { action, share: share.to_owned() }, source: Box::new(source) }),
-            }
-        }
-        let existing = self.iam.get_user().user_name(share).send().await.map_err(aws_sdk_iam::Error::from);
-        let Some(_) = found("GetUser", share, existing)? else { return Ok(None) };
-        let listed = self.iam.list_access_keys().user_name(share).into_paginator().items().send().try_collect();
-        let policed = self.iam.get_user_policy().user_name(share).policy_name(share).send();
-        let (listed, policed) = future::join(listed, policed).await;
-        let keys = found("ListAccessKeys", share, listed.map_err(aws_sdk_iam::Error::from)).and_then(|listing| {
-            let incomplete = |field| SharesError::Incomplete { call: Call::Seaweedfs { action: "ListAccessKeys", share: share.to_owned() }, field };
-            let pairs = listing
-                .into_iter()
-                .flatten()
-                .map(|metadata: AccessKeyMetadata| Ok((metadata.access_key_id.ok_or_else(|| incomplete("AccessKeyId"))?, metadata.status.ok_or_else(|| incomplete("Status"))?)));
-            pairs.collect::<Result<BTreeMap<_, _>, _>>()
-        });
-        let policy = found("GetUserPolicy", share, policed.map_err(aws_sdk_iam::Error::from)).and_then(|output| {
-            let decoded = output.map(|held| serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(&held.policy_document)));
-            decoded.transpose().map_err(|source| SharesError::Undecoded { call: Call::Seaweedfs { action: "GetUserPolicy", share: share.to_owned() }, source })
-        });
-        Validated::from(keys).map2(Validated::from(policy), |keys, policy| Some(Identity { keys, policy })).ok()
-    }
-
-    // --- [CARRIED]
-
-    async fn carried(&self, instance: &Instance<'_>, step: &Action) -> Result<(), NEVec<SharesError>> {
-        let action = <&'static str>::from(step);
-        let iam = |share: &str| {
-            let call = Call::Seaweedfs { action, share: share.to_owned() };
-            move |source: aws_sdk_iam::Error| NEVec::new(SharesError::Iam { call, source: Box::new(source) })
-        };
-        match step {
-            Action::CreateBucket { bucket } => self
-                .s3
-                .create_bucket()
-                .bucket(bucket)
-                .send()
-                .await
-                .map(drop)
-                .map_err(|source| NEVec::new(SharesError::S3 { call: Call::Seaweedfs { action, share: bucket.clone() }, source: Box::new(aws_sdk_s3::Error::from(source)) })),
-            Action::CreateUser { user } => self.iam.create_user().user_name(user).send().await.map(drop).map_err(aws_sdk_iam::Error::from).map_err(iam(user)),
-            Action::CreateAccessKey { user } => {
-                let (id, secret) = key(instance, user).ok()?;
-                let suffix = form_urlencoded::Serializer::new(String::new()).append_pair("AccessKeyId", id.expose_secret()).append_pair("SecretAccessKey", secret.expose_secret()).finish();
-                let keyed = self.iam.create_access_key().user_name(user).customize().mutate_request(move |request| {
-                    let written = [request.body().bytes().unwrap_or_default(), b"&", suffix.as_bytes()].concat();
-                    request.headers_mut().insert("content-length", written.len().to_string());
-                    *request.body_mut() = written.into();
-                });
-                keyed.send().await.map(drop).map_err(aws_sdk_iam::Error::from).map_err(iam(user))
-            }
-            Action::UpdateAccessKey { user, key: held, status } =>
-                self.iam.update_access_key().user_name(user).access_key_id(held).status(status.clone()).send().await.map(drop).map_err(aws_sdk_iam::Error::from).map_err(iam(user)),
-            Action::PutUserPolicy { user, policy } =>
-                self.iam.put_user_policy().user_name(user).policy_name(user).policy_document(policy.to_string()).send().await.map(drop).map_err(aws_sdk_iam::Error::from).map_err(iam(user)),
-        }
     }
 }
 
@@ -199,10 +121,60 @@ pub fn actions(wanted: &[Kept<'_>], observed: &BTreeMap<String, Objects>) -> Vec
 }
 
 pub async fn planned(instance: &Instance<'_>, wanted: &[Wanted<'_>], bound: NonZero<usize>) -> Result<Vec<Action>, NEVec<SharesError>> {
-    let keys = wanted.iter().map(|share| instance.kept(share.spelling, Generated::AccessKeyId).map(|key| Kept { spelling: share.spelling, key: key.expose_secret(), lock: share.lock }));
-    let (server, kept) = Server::reached(instance).map2(keys.collect::<Validated<Vec<_>, _>>(), |server, kept| (server, kept)).ok()?;
-    let observed = stream::iter(instance.spellings(wanted)).map(|share| server.observed(share)).buffer_unordered(bound.get()).collect::<Vec<_>>().await;
-    Ok(actions(&kept, &observed.into_iter().collect::<Validated<BTreeMap<_, _>, _>>().ok()?))
+    fn found<T>(action: &'static str, share: &str, answer: Result<T, aws_sdk_iam::Error>) -> Result<Option<T>, SharesError> {
+        match answer {
+            Ok(output) => Ok(Some(output)),
+            Err(aws_sdk_iam::Error::NoSuchEntityException(_)) => Ok(None),
+            Err(source) => Err(SharesError::Iam { call: Call::Seaweedfs { action, share: share.to_owned() }, source: Box::new(source) }),
+        }
+    }
+    let requested_keys = wanted.iter().map(|share| instance.kept(share.spelling, Generated::AccessKeyId).map(|key| Kept { spelling: share.spelling, key: key.expose_secret(), lock: share.lock }));
+    let (server, kept) = Server::reached(instance).map2(requested_keys.collect::<Validated<Vec<_>, _>>(), |server, kept| (server, kept)).ok()?;
+    let readings = stream::iter(instance.spellings(wanted)).map(async |share| {
+        let user = async {
+            let existing = server.iam.get_user().user_name(share).send().await.map_err(aws_sdk_iam::Error::from);
+            let details = found("GetUser", share, existing)?.map(|_| {
+                let listed = server.iam.list_access_keys().user_name(share).into_paginator().items().send().try_collect();
+                let policed = server.iam.get_user_policy().user_name(share).policy_name(share).send();
+                future::join(listed, policed)
+            });
+            Ok::<_, SharesError>(future::OptionFuture::from(details).await)
+        };
+        let (bucket, user) = future::join(server.s3.head_bucket().bucket(share).send(), user).await;
+        (share, bucket, user)
+    });
+    let observed = readings.buffer_unordered(bound.get()).map(|(share, bucket, user)| {
+        let bucket = match bucket.map_err(aws_sdk_s3::Error::from) {
+            Ok(_) => Ok(true),
+            Err(aws_sdk_s3::Error::NotFound(_)) => Ok(false),
+            Err(source) => Err(SharesError::S3 { call: Call::Seaweedfs { action: "HeadBucket", share: share.to_owned() }, source: Box::new(source) }),
+        };
+        let incomplete = |field| move || SharesError::Incomplete { call: Call::Seaweedfs { action: "ListAccessKeys", share: share.to_owned() }, field };
+        let user = match user {
+            Err(failure) => Validated::Fail(NEVec::new(failure)),
+            Ok(None) => Validated::Good(None),
+            Ok(Some((listed, policed))) => {
+                let listing = found("ListAccessKeys", share, listed.map_err(aws_sdk_iam::Error::from));
+                let keys = listing
+                    .transpose()
+                    .into_iter()
+                    .flatten_ok()
+                    .map(|entry| {
+                        let metadata = entry?;
+                        Ok((metadata.access_key_id.ok_or_else(incomplete("AccessKeyId"))?, metadata.status.ok_or_else(incomplete("Status"))?))
+                    })
+                    .collect::<Result<BTreeMap<_, _>, SharesError>>();
+                let undecoded = |source| SharesError::Undecoded { call: Call::Seaweedfs { action: "GetUserPolicy", share: share.to_owned() }, source };
+                let policy = found("GetUserPolicy", share, policed.map_err(aws_sdk_iam::Error::from))
+                    .transpose()
+                    .map(|output| zirbana_document::read(output?.policy_document.as_bytes()).map_err(undecoded))
+                    .transpose();
+                Validated::from(keys).map2(Validated::from(policy), |statuses, policy| Some(Identity { keys: statuses, policy }))
+            }
+        };
+        Validated::from(bucket).map2(user, |bucket, user| (share.to_owned(), Objects { bucket, user }))
+    });
+    Ok(actions(&kept, &observed.collect::<Vec<_>>().await.into_iter().collect::<Validated<BTreeMap<_, _>, _>>().ok()?))
 }
 
 pub async fn carried(instance: &Instance<'_>, steps: &[Action]) -> Result<(), NEVec<SharesError>> {
@@ -211,10 +183,41 @@ pub async fn carried(instance: &Instance<'_>, steps: &[Action]) -> Result<(), NE
         Action::CreateBucket { bucket: _ } | Action::CreateUser { user: _ } | Action::UpdateAccessKey { user: _, key: _, status: _ } | Action::PutUserPolicy { user: _, policy: _ } => None,
     });
     let server = Server::reached(instance).map2(keyed.collect::<Validated<Vec<()>, _>>(), |server, _| server).ok()?;
-    for step in steps {
-        server.carried(instance, step).await?;
-    }
-    Ok(())
+    stream::iter(steps)
+        .map(Ok)
+        .try_for_each(async |step| {
+            let action = <&'static str>::from(step);
+            let iam = |share: &str| {
+                let call = Call::Seaweedfs { action, share: share.to_owned() };
+                move |source: aws_sdk_iam::Error| NEVec::new(SharesError::Iam { call, source: Box::new(source) })
+            };
+            match step {
+                Action::CreateBucket { bucket } => server
+                    .s3
+                    .create_bucket()
+                    .bucket(bucket)
+                    .send()
+                    .await
+                    .map(drop)
+                    .map_err(|source| NEVec::new(SharesError::S3 { call: Call::Seaweedfs { action, share: bucket.clone() }, source: Box::new(aws_sdk_s3::Error::from(source)) })),
+                Action::CreateUser { user } => server.iam.create_user().user_name(user).send().await.map(drop).map_err(aws_sdk_iam::Error::from).map_err(iam(user)),
+                Action::CreateAccessKey { user } => {
+                    let (id, secret) = key(instance, user).ok()?;
+                    let suffix = form_urlencoded::Serializer::new(String::new()).append_pair("AccessKeyId", id.expose_secret()).append_pair("SecretAccessKey", secret.expose_secret()).finish();
+                    let creation = server.iam.create_access_key().user_name(user).customize().mutate_request(move |request| {
+                        let written = [request.body().bytes().unwrap_or_default(), b"&", suffix.as_bytes()].concat();
+                        request.headers_mut().insert("content-length", written.len().to_string());
+                        *request.body_mut() = written.into();
+                    });
+                    creation.send().await.map(drop).map_err(aws_sdk_iam::Error::from).map_err(iam(user))
+                }
+                Action::UpdateAccessKey { user, key: held, status } =>
+                    server.iam.update_access_key().user_name(user).access_key_id(held).status(status.clone()).send().await.map(drop).map_err(aws_sdk_iam::Error::from).map_err(iam(user)),
+                Action::PutUserPolicy { user, policy } =>
+                    server.iam.put_user_policy().user_name(user).policy_name(user).policy_document(policy.to_string()).send().await.map(drop).map_err(aws_sdk_iam::Error::from).map_err(iam(user)),
+            }
+        })
+        .await
 }
 
 fn key<'record>(instance: &Instance<'record>, user: &str) -> Validated<(&'record SecretString, &'record SecretString), SharesError> {

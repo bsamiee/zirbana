@@ -29,11 +29,12 @@ pub async fn download_secrets(project: &Name, config: &Name, token: &SecretStrin
     let request = client()?.get(DOWNLOAD).query(&[("project", project.as_ref()), ("config", config.as_ref()), ("format", "json")]).bearer_auth(token.expose_secret());
     let (status, body) = exchange(&call, request).await?;
     if status == StatusCode::OK {
-        return read(&body).map_err(|source| VendorsError::Undecoded { call, source });
+        read(&body).map_err(|source| VendorsError::Undecoded { call, source })
+    } else {
+        let said = match read::<Reasons>(&body) {
+            Ok(Reasons { messages }) => messages.join("; "),
+            Err(serde_path_to_error::Error { .. }) => String::from_utf8_lossy(&body).into_owned(),
+        };
+        Err(VendorsError::Answered { call, status, body: said })
     }
-    let said = match read::<Reasons>(&body) {
-        Ok(Reasons { messages }) => messages.join("; "),
-        Err(serde_path_to_error::Error { .. }) => String::from_utf8_lossy(&body).into_owned(),
-    };
-    Err(VendorsError::Answered { call, status, body: said })
 }

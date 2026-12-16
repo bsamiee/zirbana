@@ -2,33 +2,29 @@ use core::iter;
 use core::num::NonZero;
 
 use nonempty_collections::NEVec;
-use zirbana_document::{By, Category, Container, Daemon, Document, Field, Member, Os, ProcessReference, Refusal, Restart, Routing, Scope, Served, Start, Subject, grouped, interface, repeated};
+use zirbana_document::{By, Category, Container, Daemon, Document, Field, Keep, Member, Os, ProcessReference, Refusal, Restart, Routing, Scope, Served, Start, Subject, grouped, interface, repeated};
 
 use crate::instances::{Instance, landed};
 use crate::keep::kept;
 use crate::shares::requested;
 
-// --- [TYPES] ---------------------------------------------------------------------------
-
-pub type Keep = zirbana_document::Keep<Start, Restart, NonZero<u16>>;
-
 // --- [MODELS] --------------------------------------------------------------------------
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Resources<M = (), P = Member> {
-    pub containers: Vec<Container<Keep, M>>,
-    pub daemons: Vec<Daemon<Keep, Scope, M>>,
+    pub containers: Vec<Container<Keep<Start, Restart, NonZero<u16>>, M>>,
+    pub daemons: Vec<Daemon<Keep<Start, Restart, NonZero<u16>>, Scope, M>>,
     pub instances: Vec<Instance<P>>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub fn resolved(document: &Document, system: Os) -> Result<Resources, NEVec<Refusal>> {
-    let doubled = twice(Subject::Backend, Field::Forms, document.forms.iter().map(|form| zirbana_document::hosted(*form).serves));
+    let doubled = twice(Subject::Backend, Field::Forms, document.forms.iter().map(|&form| zirbana_document::hosted(form).serves));
     let (containers, daemons, held) = kept(&document.local.containers, &document.local.daemons, system, Scope::User, &Subject::Local, |_, _| Ok(()));
     let (shares, asked) = requested(&document.apps, &Subject::Local, |app| zirbana_document::processes(app).count());
     let (found, served) = landed(shares, &[], &[], &Subject::Local);
-    let instances = found.map(|((category, member), _, taken)| Instance { category, shares: taken, placed: member }).collect::<Vec<_>>();
+    let mut instances = found.map(|((category, member), _, taken)| Instance { category, shares: taken, placed: member }).collect::<Vec<_>>();
     let unformed = instances.iter().filter(|instance| zirbana_document::form(instance.category, instance.placed).is_none()).flat_map(|instance| {
         let by = By::Unformed(instance.placed.into());
         instance.shares.iter().map(move |share| Refusal::Unhonored { subject: Subject::Owner(share.owner.clone()).into(), field: Field::Forms, by, within: Subject::Local.into() })
@@ -41,8 +37,8 @@ pub fn resolved(document: &Document, system: Os) -> Result<Resources, NEVec<Refu
     let refused = iter::chain(doubled, held).chain(asked).chain(served).chain(unformed).chain(collided).collect();
     let fronted = instances.iter().any(|instance| matches!(interface(instance.category).routing, Routing::Proxied));
     let (category, member) = interface(Category::ReverseProxy).instance;
-    let proxy = fronted.then(|| Instance { category, shares: Vec::new(), placed: member });
-    NEVec::try_from_vec(refused).map_or(Ok(Resources { containers, daemons, instances: iter::chain(instances, proxy).collect() }), Err)
+    instances.extend(fronted.then(|| Instance { category, shares: Vec::new(), placed: member }));
+    NEVec::try_from_vec(refused).map_or(Ok(Resources { containers, daemons, instances }), Err)
 }
 
 pub(crate) fn twice(subject: Subject, field: Field, served: impl Iterator<Item = Served>) -> impl Iterator<Item = Refusal> {

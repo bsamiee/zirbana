@@ -11,10 +11,6 @@ use zirbana_supervisor::{File, SupervisorError, files, prefixed, timer};
 
 use crate::document::decode;
 
-// --- [TYPES] ---------------------------------------------------------------------------
-
-type Outcome = Result<(), Failure>;
-
 // --- [ERRORS] --------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
@@ -64,7 +60,7 @@ fn rendered(stated: &str, home: &str) -> Result<BTreeMap<PathBuf, String>, Failu
     r#"{"id":"daemon:sync","command":["/opt/sync/sync"],"keep":{"start":"manual","restart":"never","ready":{"tcp":9100,"within":"30s"},"stop":{"within":"1s 1us"}}}"#,
     "systemd-unit-manual"
 )]
-fn each_daemon_renders_its_unit_and_environment_file(#[case] stated: &str, #[case] snapshot: &str) -> Outcome {
+fn each_daemon_renders_its_unit_and_environment_file(#[case] stated: &str, #[case] snapshot: &str) -> Result<(), Failure> {
     let written = printed(&rendered(stated, "/home/dev")?).replace(concat!("/engine/", env!("CARGO_PKG_VERSION"), "/"), "/engine/<version>/");
     insta::with_settings!({ prepend_module_to_snapshot => false }, { insta::assert_snapshot!(snapshot, written) });
     Ok(())
@@ -84,7 +80,7 @@ fn each_daemon_renders_its_unit_and_environment_file(#[case] stated: &str, #[cas
     "/home/dev",
     r#"ExecStartPost=+:/usr/local/sbin/zirbana/engine/<version>/zirbana probe --system zirbana.tools.local.sync "{\"exec\":[\"test\",\"-e\",\"/run/100%% $up\"],\"within\":\"1m 30s\"}""#
 )]
-fn each_value_is_written_as_systemd_reads_it(#[case] fields: &str, #[case] home: &str, #[case] want: &str) -> Outcome {
+fn each_value_is_written_as_systemd_reads_it(#[case] fields: &str, #[case] home: &str, #[case] want: &str) -> Result<(), Failure> {
     let want = want.replace("<version>", env!("CARGO_PKG_VERSION"));
     let written = rendered(&format!(r#"{{"id":"daemon:sync",{fields}}}"#), home)?;
     assert!(written.values().any(|text| text.lines().any(|line| line == want)), "{fields} under {home} writes the line {want}, in:\n{}", printed(&written));
@@ -102,7 +98,7 @@ fn value_a_unit_would_not_read_on_its_own_line_is_refused(#[case] fields: &str, 
 }
 
 #[test]
-fn each_variable_is_a_line_of_its_environment_file_in_byte_order_of_names() -> Outcome {
+fn each_variable_is_a_line_of_its_environment_file_in_byte_order_of_names() -> Result<(), Failure> {
     let env = r#"{"PATH":"/opt/my bin","lower":"","Zed":"AZaz09_./:@+,=-","_under":"say \"hi\" a\\b $HOME 100%","CR":"x\ny\rz"}"#;
     let written = rendered(&format!(r#"{{"id":"daemon:sync","command":["/opt/sync/sync"],"env":{env}}}"#), "/home/dev")?;
     let want = concat!("CR=\"x\ny\rz\"\n", "PATH=\"/opt/my bin\"\n", "Zed=AZaz09_./:@+,=-\n", r#"_under="say \"hi\" a\\b $HOME 100%""#, "\n", "lower=\n");
@@ -115,7 +111,7 @@ fn each_variable_is_a_line_of_its_environment_file_in_byte_order_of_names() -> O
 #[rstest]
 #[case::user_timer_of_a_home_needing_quotes(Scope::User, "/home/d $v%1", "systemd-timer-user")]
 #[case::system_timer(Scope::System, "/home/dev", "systemd-timer-system")]
-fn tend_on_linux_is_a_persistent_timer_running_the_own_copy(#[case] scope: Scope, #[case] home: &str, #[case] snapshot: &str) -> Outcome {
+fn tend_on_linux_is_a_persistent_timer_running_the_own_copy(#[case] scope: Scope, #[case] home: &str, #[case] snapshot: &str) -> Result<(), Failure> {
     let written = printed(&texts(timer(Os::Linux, EngineHome::new(scope, Path::new(home)))?)?).replace(concat!("/engine/", env!("CARGO_PKG_VERSION"), "/"), "/engine/<version>/");
     insta::with_settings!({ prepend_module_to_snapshot => false }, { insta::assert_snapshot!(snapshot, written) });
     Ok(())

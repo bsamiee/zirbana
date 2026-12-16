@@ -4,6 +4,7 @@ use core::num::NonZero;
 use core::time::Duration;
 use std::io;
 
+use futures::{StreamExt as _, TryStreamExt as _, stream};
 use rstest::rstest;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
@@ -59,21 +60,20 @@ async fn tcp_probe_of_a_port_nothing_holds_fails_once_within_ends() -> io::Resul
 async fn http(answer: &str) -> io::Result<Result<(), SupervisorError>> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let ready = probe(&json!({ "http": format!(":{}/health", listener.local_addr()?.port()), "within": "1s" }))?;
-    let serving = async {
-        loop {
-            let (stream, _) = listener.accept().await?;
-            let mut stream = BufReader::new(stream);
+    let serving = stream::repeat(()).then(|()| listener.accept()).try_for_each(async |(stream, _)| {
+        let mut reader = BufReader::new(stream);
+        stream::try_unfold(&mut reader, async |request| {
             let mut line = String::new();
-            while stream.read_line(&mut line).await? > 2 {
-                line.clear();
-            }
-            stream.get_mut().write_all(answer.as_bytes()).await?;
-            stream.get_mut().shutdown().await?;
-        }
-    };
+            io::Result::Ok((request.read_line(&mut line).await? > 2).then_some(((), request)))
+        })
+        .try_collect::<()>()
+        .await?;
+        reader.get_mut().write_all(answer.as_bytes()).await?;
+        reader.get_mut().shutdown().await
+    });
     tokio::select! {
         outcome = tried(&ready) => Ok(outcome),
-        served = serving => served,
+        served = serving => served.map(Ok),
     }
 }
 
@@ -112,30 +112,31 @@ async fn probe_passes_once_a_late_listener_holds_the_port() -> io::Result<()> {
         drop(listener);
         io::Result::Ok(())
     };
-    let outcome = tokio::select! {
-        outcome = tried(&ready) => outcome,
-        held = late => return held,
-    };
-    assert_matches!(outcome, Ok(()), "the listener bound after the first try");
-    Ok(())
+    tokio::select! {
+        outcome = tried(&ready) => {
+            assert_matches!(outcome, Ok(()), "the listener bound after the first try");
+        Ok(())
+        },
+        held = late => held,
+    }
 }
 
 #[tokio::test]
 async fn http_probe_of_a_listener_that_never_answers_stalls_once_within_ends() -> io::Result<()> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let ready = probe(&json!({ "http": format!(":{}/health", listener.local_addr()?.port()), "within": "2s" }))?;
-    #[expect(clippy::collection_is_never_read, reason = "Each accepted connection is held open, unanswered, until the try ends")]
-    let mut held = Vec::new();
-    let outcome = tokio::select! {
-        outcome = tried(&ready) => outcome,
-        accepted = async { loop { held.push(listener.accept().await?.0) } } => return accepted,
-    };
-    assert_matches!(
-        &outcome,
-        Err(SupervisorError::Missed { name: _, within, source: SupervisorError::Stalled { call: Call::Probe { port: _ }, within: _ } }) if *within == Duration::from_secs(2),
-        "a try that holds its connection open with no answer ends at `within`"
-    );
-    Ok(())
+    let accepted = stream::repeat(()).then(|()| listener.accept()).map_ok(|(socket, _)| socket).try_collect::<Vec<_>>();
+    tokio::select! {
+        outcome = tried(&ready) => {
+            assert_matches!(
+                &outcome,
+                Err(SupervisorError::Missed { name: _, within, source: SupervisorError::Stalled { call: Call::Probe { port: _ }, within: _ } }) if *within == Duration::from_secs(2),
+                "a try that holds its connection open with no answer ends at `within`"
+            );
+            Ok(())
+        },
+        held = accepted => held.map(drop),
+    }
 }
 
 #[tokio::test]

@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::{env, io};
 
 use bollard::query_parameters::{RemoveContainerOptions, RemoveVolumeOptions};
+use futures::{StreamExt as _, TryStreamExt as _, stream};
 use nonempty_collections::NEVec;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
@@ -81,17 +82,17 @@ async fn cleared(docker: &Docker, backend: &Name) -> Result<(), Unstarted> {
     let ProjectObservation { containers: held, networks, listed, volumes } = observe_project(docker, &project, NonZero::<usize>::MIN).await?;
     let forced = || Some(RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() });
     let named = held.iter().filter_map(|container| container.name.clone()).chain(listed.into_iter().flat_map(|listed| listed.names.into_iter().flatten()));
-    for name in named {
-        gone(docker.remove_container(name.trim_start_matches('/'), forced()).await)?;
-    }
+    stream::iter(named).then(async |name| gone(docker.remove_container(name.trim_start_matches('/'), forced()).await)).try_collect::<()>().await?;
     let owned = project.clone();
     let project = network(&project).name;
-    for name in networks.iter().filter(|bridge| belongs(bridge.labels.as_ref(), &owned)).filter_map(|bridge| bridge.name.as_deref()) {
-        gone(docker.remove_network(name).await)?;
-    }
-    for volume in volumes.iter().filter(|volume| volume.name.strip_prefix(project.as_str()).is_some_and(|rest| rest.starts_with('.'))) {
-        gone(docker.remove_volume(&volume.name, None::<RemoveVolumeOptions>).await)?;
-    }
+    stream::iter(networks.iter().filter(|bridge| belongs(bridge.labels.as_ref(), &owned)).filter_map(|bridge| bridge.name.as_deref()))
+        .then(async |name| gone(docker.remove_network(name).await))
+        .try_collect::<()>()
+        .await?;
+    stream::iter(volumes.iter().filter(|volume| volume.name.strip_prefix(&project).is_some_and(|rest| rest.starts_with('.'))))
+        .then(async |volume| gone(docker.remove_volume(&volume.name, None::<RemoveVolumeOptions>).await))
+        .try_collect::<()>()
+        .await?;
     Ok(())
 }
 
@@ -185,7 +186,7 @@ async fn begun(backend: &str, asks: &[(&'static str, CredentialKind)]) -> Result
         let secrets = drawn.instances.get(&owned).map(|drew| &drew.secrets).ok_or_else(|| io::Error::other("the store drew no record of the instance"))?;
         let units = stated.services(&owned, ServiceMode::Deployed, secrets).map_err(|missing| io::Error::other(format!("the store drew no secret the member reads: {missing:?}")))?;
         let ports = units.iter().map(|unit| (&owned, unit.port)).collect::<Vec<_>>();
-        let asked = asks.iter().map(|(spelling, holds)| (*spelling, *holds));
+        let asked = asks.iter().copied();
         Ok((draw_credentials(&assign_ports(&drawn, ports, &publishing, &BTreeSet::new())?.0, &owned, asked, UnwrapErr(SysRng)), ()))
     })
     .await?;
@@ -214,9 +215,7 @@ async fn database_shares_hold_their_grants_and_a_second_plan_takes_nothing() -> 
     ];
     const FOLDER_SHA256: &str = "60aabd9abf4b1c6f79969133dc8ca69f565db4e9e1b791da69a0c6108b161b55";
     let sql = tempfile::Builder::new().prefix("zirbana-trial-front-06-s7-sql-").tempdir()?;
-    for (name, text) in FOLDER {
-        fs_err::tokio::write(sql.path().join(name), text).await?;
-    }
+    stream::iter(FOLDER).then(async |(name, text)| fs_err::tokio::write(sql.path().join(name), text).await).try_collect::<()>().await?;
     fs_err::tokio::write(sql.path().join("README.md"), "# not applied\n").await?;
     let portfolio = Share { owner: owner("portfolio")?, spelling: "portfolio_db", extensions: BTreeSet::from([Extension::Vector]), folder: Some(read(sql.path()).await?), replicas: 2 };
     let shop = Share { owner: owner("shop")?, spelling: "shop_db", extensions: BTreeSet::new(), folder: None, replicas: 2 };
@@ -251,23 +250,22 @@ async fn database_shares_hold_their_grants_and_a_second_plan_takes_nothing() -> 
         runtime.close().await?;
         let foreign = code(login(address.server, "shop_db", &key("shop_db")?, "portfolio_db").await)?;
         let mut watch = login(address.server, "postgres", address.password.expose_secret(), "postgres").await?;
-        let (mut pooled, mut servers) = (Vec::new(), BTreeSet::new());
-        for _ in 0..each - 1 - i32::try_from(shop.replicas).map_err(io::Error::other)? {
-            let mut client = login(address.pooler, "shop_db", &key("shop_db")?, "shop_db").await?;
-            sqlx::raw_sql("BEGIN").execute(&mut client).await?;
-            servers.insert(sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()").fetch_one(&mut client).await?);
-            pooled.push(client);
-        }
-        let mut direct = Vec::new();
-        for _ in 0..shop.replicas {
-            direct.push(login(address.server, "shop_db", &key("shop_db")?, "shop_db").await?);
-        }
+        let (pooled, servers): (Vec<_>, BTreeSet<_>) = stream::iter(0..each - 1 - i32::try_from(shop.replicas).map_err(io::Error::other)?)
+            .then(async |_| {
+                let mut client = login(address.pooler, "shop_db", &key("shop_db")?, "shop_db").await?;
+                sqlx::raw_sql("BEGIN").execute(&mut client).await?;
+                let pid = sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()").fetch_one(&mut client).await?;
+                Ok::<_, Unstarted>((client, pid))
+            })
+            .try_collect::<Vec<_>>()
+            .await?
+            .into_iter()
+            .unzip();
+        let direct = stream::iter(0..shop.replicas).then(async |_| Ok::<_, Unstarted>(login(address.server, "shop_db", &key("shop_db")?, "shop_db").await?)).try_collect::<Vec<_>>().await?;
         let past = code(login(address.server, "shop_db", &key("shop_db")?, "shop_db").await)?;
         let migrating = login(address.server, "portfolio_db_owner", &key("portfolio_db_owner")?, "portfolio_db").await?;
         let counted = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pg_stat_activity WHERE usename = 'shop_db'").fetch_one(&mut watch).await?;
-        for session in iter::chain(pooled, direct).chain([migrating]) {
-            session.close().await?;
-        }
+        stream::iter(iter::chain(pooled, direct).chain([migrating])).then(async |session| session.close().await).try_collect::<()>().await?;
         watch.close().await?;
         let limited = (servers.len(), past, counted);
         let mut own = login(address.pooler, "shop_db", &key("shop_db")?, "shop_db").await?;
@@ -293,7 +291,7 @@ async fn database_shares_hold_their_grants_and_a_second_plan_takes_nothing() -> 
     let (first, second, retire, back) = (first.steps, second.steps, retire.steps, back.steps);
     let temp_limit = |connections: i32| {
         let fits = |per: i32| u64::from(per.unsigned_abs()) * 1024 * u64::from(connections.unsigned_abs()) * 2 < free;
-        (0..=30).rev().map(|power| 1_i32 << power).find(|per| fits(*per)).unwrap_or_default()
+        (0..=30).rev().map(|power| 1_i32 << power).find(|&per| fits(per)).unwrap_or_default()
     };
     let (temp, alone) = (temp_limit(each * 2), temp_limit(rest - 2));
     let bounded = |database: &str, per: i32| Step::Bound { database: database.to_owned(), temp: per };
@@ -358,65 +356,67 @@ async fn a_failed_folder_leaves_its_database_fresh_and_no_variable_of_the_caller
     let mended = Share { owner: blog.owner.clone(), spelling: blog.spelling, extensions: blog.extensions.clone(), folder: Some(BTreeMap::from([half])), replicas: blog.replicas };
     if let Some(handed) = env::var_os(HANDED) {
         let handed = handed.into_string().map_err(|text| io::Error::other(format!("a record of no UTF-8: {}", text.display())))?;
-        let record = serde_path_to_error::deserialize::<_, zirbana_state::Instance>(&mut serde_json::Deserializer::from_str(&handed))?;
+        let record = zirbana_document::read::<zirbana_state::Instance>(handed.as_bytes())?;
         let (docker, local) = (local().await?, project(&Name::try_new(BACKEND)?, &Name::try_new("local")?));
         let seen = plan_shares(&Procedure::Postgres, &docker, &local, &Name::try_new("postgres")?, &record, &[asked(&mended)], NonZero::<usize>::MIN).await;
         match env::var_os("PGOPTIONS") {
             Some(_) => assert_matches!(&seen, Err(failures) if matches!(failures.split_first(), (DriverError::Shares(SharesError::Options), [])), "`PGOPTIONS` refused, naming the variable"),
             None => assert_matches!(&seen, Ok(Steps::Databases(Databases { steps, limits: None })) if steps.is_empty(), "`PGHOST` and the rest leave the part reached and the mended share whole"),
         }
-        return Ok(());
-    }
-    let case = begun(BACKEND, &[("blog_db", CredentialKind::Migrated)]).await?;
-    let outcome = async {
-        let instance = Name::try_new("postgres")?;
-        let held = case.record.instances.get(&instance).ok_or_else(|| io::Error::other("no record of the instance"))?;
-        let (address, keys) = (address(held)?, passwords(held));
-        let mut admin = login(address.server, "postgres", address.password.expose_secret(), "postgres").await?;
-        let (rest, _) = measured(&mut admin).await?;
-        admin.close().await?;
-        let broken = plan(&case, &instance, held, &[&blog]).await?;
-        let failed = apply_shares(&case.docker, &case.project, &instance, held, &Steps::Databases(broken.clone())).await;
-        let mend = plan(&case, &instance, held, &[&mended]).await?;
-        apply_shares(&case.docker, &case.project, &instance, held, &Steps::Databases(mend.clone())).await?;
-        let key = keys.get("blog_db").map(|text| text.expose_secret().to_owned()).ok_or_else(|| io::Error::other("no password of blog_db"))?;
-        let mut runtime = login(address.pooler, "blog_db", &key, "blog_db").await?;
-        let rows = code(sqlx::raw_sql("SELECT count(*) FROM half").execute(&mut runtime).await)?;
-        runtime.close().await?;
-        let handed = serde_json::to_string(held)?;
-        let mut runs = Vec::new();
-        for variables in [
-            &[("PGOPTIONS", "-c default_transaction_read_only=on")][..],
-            &[("PGHOST", "/tmp"), ("PGHOSTADDR", "192.0.2.1"), ("PGSSLMODE", "require"), ("PGPORT", "1"), ("PGUSER", "nobody"), ("PGDATABASE", "none")],
-        ] {
-            let mut copy = Command::new(env::current_exe()?);
-            copy.args(["a_failed_folder_leaves_its_database_fresh_and_no_variable_of_the_caller_reaches_a_session", "--exact", "--nocapture"]).env(HANDED, &handed).envs(variables.iter().copied());
-            runs.push(copy.status().await?.success());
+    } else {
+        let case = begun(BACKEND, &[("blog_db", CredentialKind::Migrated)]).await?;
+        let outcome = async {
+            let instance = Name::try_new("postgres")?;
+            let held = case.record.instances.get(&instance).ok_or_else(|| io::Error::other("no record of the instance"))?;
+            let (address, keys) = (address(held)?, passwords(held));
+            let mut admin = login(address.server, "postgres", address.password.expose_secret(), "postgres").await?;
+            let (rest, _) = measured(&mut admin).await?;
+            admin.close().await?;
+            let broken = plan(&case, &instance, held, &[&blog]).await?;
+            let failed = apply_shares(&case.docker, &case.project, &instance, held, &Steps::Databases(broken.clone())).await;
+            let mend = plan(&case, &instance, held, &[&mended]).await?;
+            apply_shares(&case.docker, &case.project, &instance, held, &Steps::Databases(mend.clone())).await?;
+            let key = keys.get("blog_db").map(|text| text.expose_secret().to_owned()).ok_or_else(|| io::Error::other("no password of blog_db"))?;
+            let mut runtime = login(address.pooler, "blog_db", &key, "blog_db").await?;
+            let rows = code(sqlx::raw_sql("SELECT count(*) FROM half").execute(&mut runtime).await)?;
+            runtime.close().await?;
+            let handed = serde_json::to_string(held)?;
+            let runs = stream::iter([
+                &[("PGOPTIONS", "-c default_transaction_read_only=on")][..],
+                &[("PGHOST", "/tmp"), ("PGHOSTADDR", "192.0.2.1"), ("PGSSLMODE", "require"), ("PGPORT", "1"), ("PGUSER", "nobody"), ("PGDATABASE", "none")],
+            ])
+            .then(async |variables| {
+                let mut copy = Command::new(env::current_exe()?);
+                copy.args(["a_failed_folder_leaves_its_database_fresh_and_no_variable_of_the_caller_reaches_a_session", "--exact", "--nocapture"]).env(HANDED, &handed).envs(variables.iter().copied());
+                io::Result::Ok(copy.status().await?.success())
+            })
+            .try_collect::<Vec<_>>()
+            .await?;
+            Ok::<_, Unstarted>((rest, broken, failed, mend, rows, runs))
         }
-        Ok::<_, Unstarted>((rest, broken, failed, mend, rows, runs))
+        .await;
+        let swept = cleared(&case.docker, &case.backend).await;
+        let (rest, broken, failed, mend, rows, runs) = outcome?;
+        swept?;
+        let made = |role: &str| Step::CreateRole { role: role.to_owned() };
+        let (spelled, migrator) = ("blog_db".to_owned(), "blog_db_owner".to_owned());
+        let fresh = vec![
+            made("blog_db"),
+            Step::Limit { role: spelled.clone(), connections: rest - 4 },
+            made("blog_db_owner"),
+            Step::Limit { role: migrator.clone(), connections: 2 },
+            Step::CreateDatabase { name: spelled.clone(), owner: migrator },
+            Step::Grant { database: spelled, structured: true },
+        ];
+        assert_eq!(broken.steps.get(..6), Some(fresh.as_slice()), "a fresh structured share, its runtime role holding {rest} connections less `postgres`'s 2 and the migrator's 2");
+        let failures = failed.as_ref().err().map(NEVec::split_first);
+        assert_matches!(
+            failures,
+            Some((DriverError::Shares(SharesError::Postgres { call: Call::Postgres { role, database }, source: _ }), [])) if role == "blog_db_owner" && database == "blog_db",
+            "the folder's transaction failed as its migrator"
+        );
+        assert_matches!(&mend.steps, [Step::Apply { database, files, hash: _ }] if database == "blog_db" && files.len() == 1, "a failed folder's database takes its folder as fresh");
+        assert_eq!((rows, runs), (None, vec![true, true]), "the mended folder's table reaches its runtime role, and the caller's `PG` variables leave the part reached");
     }
-    .await;
-    let swept = cleared(&case.docker, &case.backend).await;
-    let (rest, broken, failed, mend, rows, runs) = outcome?;
-    swept?;
-    let made = |role: &str| Step::CreateRole { role: role.to_owned() };
-    let (spelled, migrator) = ("blog_db".to_owned(), "blog_db_owner".to_owned());
-    let fresh = vec![
-        made("blog_db"),
-        Step::Limit { role: spelled.clone(), connections: rest - 4 },
-        made("blog_db_owner"),
-        Step::Limit { role: migrator.clone(), connections: 2 },
-        Step::CreateDatabase { name: spelled.clone(), owner: migrator },
-        Step::Grant { database: spelled, structured: true },
-    ];
-    assert_eq!(broken.steps.get(..6), Some(fresh.as_slice()), "a fresh structured share, its runtime role holding {rest} connections less `postgres`'s 2 and the migrator's 2");
-    let failures = failed.as_ref().err().map(NEVec::split_first);
-    assert_matches!(
-        failures,
-        Some((DriverError::Shares(SharesError::Postgres { call: Call::Postgres { role, database }, source: _ }), [])) if role == "blog_db_owner" && database == "blog_db",
-        "the folder's transaction failed as its migrator"
-    );
-    assert_matches!(&mend.steps, [Step::Apply { database, files, hash: _ }] if database == "blog_db" && files.len() == 1, "a failed folder's database takes its folder as fresh");
-    assert_eq!((rows, runs), (None, vec![true, true]), "the mended folder's table reaches its runtime role, and the caller's `PG` variables leave the part reached");
     Ok(())
 }

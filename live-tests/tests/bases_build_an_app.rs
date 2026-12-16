@@ -4,6 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use bollard::query_parameters::RemoveImageOptions;
+use futures::{StreamExt as _, TryStreamExt as _, stream};
 use nonempty_collections::NEVec;
 use rstest::rstest;
 use tempfile::TempDir;
@@ -15,8 +16,6 @@ use zirbana_plan::{EngineHome, Own, kept};
 
 use crate::support::endpoint::guested;
 use crate::support::local_docker;
-
-type Failure = Box<dyn core::error::Error>;
 
 #[derive(Debug, Clone, Copy, strum::Display)]
 #[strum(serialize_all = "lowercase")]
@@ -76,12 +75,8 @@ const LONE: &[&str] = &["package.json", "pnpm-lock.yaml", "build.js"];
 const IMAGE: &str = "public.ecr.aws/docker/library/debian:13.8-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0";
 
 async fn fixture(case: &str, files: &[&str]) -> Result<BTreeMap<String, Vec<u8>>, Trial> {
-    let mut snapshot = BTreeMap::new();
-    for path in files {
-        let bytes = fs_err::tokio::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/bases_build_an_app").join(case).join(path)).await?;
-        snapshot.insert((*path).to_owned(), bytes);
-    }
-    Ok(snapshot)
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/bases_build_an_app").join(case);
+    stream::iter(files).then(async |&path| Ok((path.to_owned(), fs_err::tokio::read(root.join(path)).await?))).try_collect().await
 }
 
 pub(crate) async fn read(docker: &Docker, base: &Base, snapshot: &BTreeMap<String, Vec<u8>>) -> Result<Closure, Trial> {
@@ -98,22 +93,23 @@ pub(crate) async fn ran(command: &mut Command) -> Result<String, Trial> {
     output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim_end().to_owned()).ok_or_else(|| io::Error::other(said()).into())
 }
 
-pub(crate) type Stated = (String, BTreeMap<String, String>, i64);
-
 pub(crate) async fn served(
     docker: &Docker,
     case: &str,
     files: &[&str],
     generated: impl AsyncFnOnce(&BTreeMap<String, Vec<u8>>) -> Result<(Dockerfile, Vec<String>), Trial>,
-) -> Result<(String, Stated), Trial> {
+) -> Result<(String, (String, BTreeMap<String, String>, i64)), Trial> {
     let root = TempDir::new()?;
     let repository = root.path().join("mono");
     let fixture = fixture(case, files).await?;
-    for (path, bytes) in &fixture {
-        let file = repository.join(path);
-        fs_err::tokio::create_dir_all(file.parent().ok_or_else(|| io::Error::other("a path has a folder"))?).await?;
-        fs_err::tokio::write(file, bytes).await?;
-    }
+    stream::iter(&fixture)
+        .then(async |(path, bytes)| {
+            let file = repository.join(path);
+            fs_err::tokio::create_dir_all(file.parent().ok_or_else(|| io::Error::other("a path has a folder"))?).await?;
+            fs_err::tokio::write(file, bytes).await
+        })
+        .try_collect::<()>()
+        .await?;
     let (dockerfile, paths) = generated(&fixture).await?;
     let git_command = |arguments: &[&str]| {
         let mut command = Command::new("git");
@@ -126,11 +122,13 @@ pub(crate) async fn served(
     let taken = snapshot(root.path(), &repository, Vec::new()).await?;
     let (head, tree, epoch) =
         (ran(&mut git_command(&["rev-parse", "HEAD"])).await?, ran(&mut git_command(&["rev-parse", "HEAD:"])).await?, ran(&mut git_command(&["log", "-1", "--format=%ct"])).await?);
-    let mut trees = BTreeMap::new();
-    for path in paths {
-        let id = ran(&mut git_command(&["rev-parse", &format!("HEAD:{path}")])).await?;
-        trees.insert(path, id);
-    }
+    let trees = stream::iter(paths)
+        .then(async |path| {
+            let id = ran(&mut git_command(&["rev-parse", &format!("HEAD:{path}")])).await?;
+            Ok::<_, Trial>((path, id))
+        })
+        .try_collect::<BTreeMap<_, _>>()
+        .await?;
     let (env, tag) = (BTreeMap::new(), format!("zirbana-trial-bases:{case}"));
     let rebuild = hash_build(&dockerfile.text, &env, &trees);
     let serving = serve_repository(&taken).await?;
@@ -141,7 +139,7 @@ pub(crate) async fn served(
     Ok((tag, (id, labels, epoch.parse().map_err(io::Error::other)?)))
 }
 
-pub(crate) async fn stated(docker: &Docker, tag: &str) -> Result<Stated, Trial> {
+pub(crate) async fn stated(docker: &Docker, tag: &str) -> Result<(String, BTreeMap<String, String>, i64), Trial> {
     let inspected = docker.inspect_image(tag).await?;
     let labels = inspected.config.and_then(|config| config.labels).unwrap_or_default();
     let ours = labels.into_iter().filter(|(key, _)| key.starts_with("zirbana.") || key == "org.opencontainers.image.revision").collect();
@@ -168,7 +166,7 @@ fn crate_(path: &str) -> Base { Base::Rust(Crate { folder: folder(path), bin: No
 
 fn project(path: &str) -> Base { Base::Dotnet(Dotnet { project: folder(path), build: None, cache: Vec::new(), env: BTreeMap::new() }) }
 
-fn listed(files: &[&str], manifests: &[&str], sources: &[&str]) -> [BTreeSet<String>; 3] { [files, manifests, sources].map(|paths| paths.iter().map(|path| (*path).to_owned()).collect()) }
+fn listed(files: &[&str], manifests: &[&str], sources: &[&str]) -> [BTreeSet<String>; 3] { [files, manifests, sources].map(|paths| paths.iter().map(|&path| path.to_owned()).collect()) }
 
 #[rstest]
 #[case::python(
@@ -190,7 +188,7 @@ async fn uv_and_dotnet_closures_their_tool_reads_in_a_container_are_the_ones_the
     #[case] base: Base,
     #[case] root: &str,
     #[case] stated: [BTreeSet<String>; 3],
-) -> Result<(), Failure> {
+) -> Result<(), Box<dyn core::error::Error>> {
     let read = read(&reached(&guested().await?)?, &base, &fixture(case, files).await?).await?;
     assert_eq!((read.root.as_str(), [read.files, read.manifests, read.sources]), (root, stated), "the {case} tool lists the app's own closure and every member");
     Ok(())
@@ -202,21 +200,21 @@ struct Project {
 }
 
 #[tokio::test]
-async fn pnpm_closure_equals_what_pnpm_lists_of_the_apps_dependencies() -> Result<(), Failure> {
+async fn pnpm_closure_equals_what_pnpm_lists_of_the_apps_dependencies() -> Result<(), Box<dyn core::error::Error>> {
     let (docker, snapshot, home) = (reached(&guested().await?)?, fixture("node", NODE).await?, TempDir::new()?);
     let read = read(&docker, &Base::Node(package("./apps/portfolio")), &snapshot).await?;
     let files = snapshot.iter().map(|(path, bytes)| (path.as_str(), bytes.as_slice())).collect();
     let script = "npm install --global pnpm@12.23.0 >/dev/null 2>&1 && pnpm --filter '{./apps/portfolio}...' list --json --depth -1";
     let listing = Evaluation { image: read.images.build, files, workdir: "/repo".to_owned(), command: ["sh", "-c", script].map(str::to_owned).to_vec() };
     let printed = evaluate(&docker, EngineHome::User(home.path()), listing).await.map_err(|failures| Trial::Failed { stage: Stage::Evaluation, failures })?;
-    let projects = serde_path_to_error::deserialize::<_, Vec<Project>>(&mut serde_json::Deserializer::from_slice(&printed))?;
+    let projects = zirbana_document::read::<Vec<Project>>(&printed)?;
     let listed = projects.into_iter().map(|Project { path }| path.trim_start_matches("/repo/").to_owned()).collect::<BTreeSet<_>>();
     assert_eq!(read.sources, listed, "pnpm's `{{./apps/portfolio}}...` lists the closure's sources");
     Ok(())
 }
 
 #[tokio::test]
-async fn an_evaluation_runs_once_and_later_ones_read_the_reading_kept_under_its_key() -> Result<(), Failure> {
+async fn an_evaluation_runs_once_and_later_ones_read_the_reading_kept_under_its_key() -> Result<(), Box<dyn core::error::Error>> {
     let (docker, home) = (reached(&guested().await?)?, TempDir::new()?);
     let drawn = || Evaluation {
         image: IMAGE,
@@ -233,7 +231,7 @@ async fn an_evaluation_runs_once_and_later_ones_read_the_reading_kept_under_its_
 }
 
 #[tokio::test]
-async fn a_failed_evaluation_names_its_exit_and_what_it_said_and_keeps_no_reading() -> Result<(), Failure> {
+async fn a_failed_evaluation_names_its_exit_and_what_it_said_and_keeps_no_reading() -> Result<(), Box<dyn core::error::Error>> {
     let (docker, home) = (reached(&guested().await?)?, TempDir::new()?);
     let failing = || Evaluation { image: IMAGE, files: BTreeMap::new(), workdir: "/".to_owned(), command: ["sh", "-c", "echo printed; echo said >&2; exit 3"].map(str::to_owned).to_vec() };
     let failed = evaluate(&docker, EngineHome::User(home.path()), failing()).await;
@@ -268,7 +266,7 @@ async fn each_base_builds_its_app_from_the_closure_alone_and_the_image_runs_it(
     #[case] file: (&str, &str),
     #[case] arguments: &[&str],
     #[case] expected: &str,
-) -> Result<(), Failure> {
+) -> Result<(), Box<dyn core::error::Error>> {
     let docker = local_docker().await?;
     let (tag, wanted) = Box::pin(served(&docker, case, files, async |snapshot| {
         let read = read(&docker, &base, snapshot).await?;
@@ -281,7 +279,7 @@ async fn each_base_builds_its_app_from_the_closure_alone_and_the_image_runs_it(
 }
 
 #[tokio::test]
-async fn a_folder_of_files_is_served_by_the_file_server() -> Result<(), Failure> {
+async fn a_folder_of_files_is_served_by_the_file_server() -> Result<(), Box<dyn core::error::Error>> {
     let (tag, expected) = served(&local_docker().await?, "files", &["apps/docs/public/index.html", "notes.txt"], async |_| {
         Ok((Dockerfile::from(&Build::Files { folder: Path::new("./apps/docs/public") }), vec!["apps/docs/public".to_owned()]))
     })

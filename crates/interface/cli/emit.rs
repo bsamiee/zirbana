@@ -5,6 +5,7 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{self, Stdio};
 
+use futures::{TryStreamExt as _, stream};
 use nonempty_collections::NEVec;
 use rustix::io::Errno;
 use rustix::process::{Pid, RawPid, getuid, test_kill_process};
@@ -68,7 +69,11 @@ impl Written {
     pub(crate) fn refused(&self, document: &Document, environment: Option<&Environment>, refusals: NEVec<Refusal>) -> CliError {
         fn records(document: &Document) -> Vec<(Subject, Vec<Step>)> {
             fn listed(path: Vec<Step>, ids: impl Iterator<Item = Subject>) -> impl Iterator<Item = (Subject, Vec<Step>)> {
-                ids.enumerate().map(move |(index, id)| (id, iter::chain(path.clone(), [Step::Index(index)]).collect()))
+                ids.enumerate().map(move |(index, id)| {
+                    let mut site = path.clone();
+                    site.push(Step::Index(index));
+                    (id, site)
+                })
             }
             let key = |word: &str| Step::Key(word.to_owned());
             let zoned = |path: Vec<Step>, zone: &Option<Zone>| zone.as_ref().map(|Zone::Cloudflare(zone)| (Subject::from(&zone.id), path));
@@ -147,11 +152,11 @@ pub(crate) async fn emitted(home: &Path) -> Result<(Written, Document), CliError
     const RUN: &str = "zirbana-";
     let (typescript, python) = tokio::join!(fs_err::tokio::try_exists(Language::TypeScript.file()), fs_err::tokio::try_exists(Language::Python.file()));
     let language = match (typescript?, python?) {
-        (true, false) => Language::TypeScript,
-        (false, true) => Language::Python,
-        (false, false) => return Err(CliError::Definitions { found: Found::Neither }),
-        (true, true) => return Err(CliError::Definitions { found: Found::Both }),
-    };
+        (true, false) => Ok(Language::TypeScript),
+        (false, true) => Ok(Language::Python),
+        (false, false) => Err(CliError::Definitions { found: Found::Neither }),
+        (true, true) => Err(CliError::Definitions { found: Found::Both }),
+    }?;
     let (arguments, unset): (&[&str], &[&str]) = match language {
         Language::TypeScript => (&["--input-type=module", "--eval", r#"await import(process.env.ZIRBANA_RUNNER ?? "zirbana/definition")"#], &["NODE_OPTIONS"]),
         Language::Python => (&["-m", "zirbana.definition"], &["PYTHONSAFEPATH", "PYTHONINSPECT"]),
@@ -160,23 +165,22 @@ pub(crate) async fn emitted(home: &Path) -> Result<(Written, Document), CliError
     readable.map_err(|source| CliError::Io { operation: Operation::Read, source })?;
     let own = getuid().as_raw();
     let mut entries = fs_err::tokio::read_dir(tempfile::env::temp_dir()).await?;
-    while let Some(entry) = entries.next_entry().await? {
+    let entries = stream::poll_fn(|cx| entries.poll_next_entry(cx).map(Result::transpose));
+    let stale = entries.try_filter(|entry| {
         let name = entry.file_name();
         let engine = name.to_str().and_then(|text| text.strip_prefix(RUN)?.split_once('-')).map(|(pid, _)| pid.parse::<RawPid>());
         let stale = match engine {
             Some(Ok(raw)) => Pid::from_raw(raw).is_some_and(|pid| test_kill_process(pid) == Err(Errno::SRCH)),
             Some(Err(ParseIntError { .. })) | None => false,
         };
-        let owned = stale
-            && match entry.metadata().await {
-                Ok(held) => held.is_dir() && held.uid() == own,
-                Err(gone) if gone.kind() == ErrorKind::NotFound => false,
-                Err(unread) => return Err(unread.into()),
-            };
-        if owned {
-            fs_err::tokio::remove_dir_all(entry.path()).await.or_else(|unremoved| (unremoved.kind() == ErrorKind::NotFound).ok_or(unremoved))?;
-        }
-    }
+        core::future::ready(stale)
+    });
+    let owned = stale.try_filter_map(async |entry| match entry.metadata().await {
+        Ok(held) => Ok((held.is_dir() && held.uid() == own).then(|| entry.path())),
+        Err(gone) if gone.kind() == ErrorKind::NotFound => Ok(None),
+        Err(unread) => Err(unread),
+    });
+    owned.try_for_each(async |path| fs_err::tokio::remove_dir_all(path).await.or_else(|unremoved| (unremoved.kind() == ErrorKind::NotFound).ok_or(unremoved))).await?;
     let folder = TempDir::with_prefix(format!("{RUN}{}-", process::id()))?;
     unset
         .iter()
@@ -197,8 +201,9 @@ pub(crate) async fn emitted(home: &Path) -> Result<(Written, Document), CliError
     let (bytes, map) = (bytes.map_err(unwritten(Output::Document))?, map.map_err(unwritten(Output::Sites))?);
     let sites = read(&map).map_err(|source| CliError::Unmapped { language, source })?;
     let written = Written { bytes, sites, files: Vec::new() };
-    let decoded = zirbana_document::decoded(&written.bytes).map_err(|source| match source {
-        DocumentError::Shape(error) => {
+    let decoded = match zirbana_document::decoded(&written.bytes) {
+        Ok(document) => Ok(document),
+        Err(DocumentError::Shape(error)) => {
             let refused = error
                 .path()
                 .iter()
@@ -208,9 +213,9 @@ pub(crate) async fn emitted(home: &Path) -> Result<(Written, Document), CliError
                     Segment::Unknown => None,
                 })
                 .collect::<Vec<_>>();
-            CliError::Shaped { written: written.site(&refused), source: error }
+            Err(CliError::Shaped { written: written.site(&refused), source: error })
         }
-        DocumentError::Rules { document, refusals } => written.refused(&document, None, refusals),
-    })?;
+        Err(DocumentError::Rules { document, refusals }) => Err(written.refused(&document, None, refusals)),
+    }?;
     Ok((Written { files: zirbana_deployment::kept(&decoded, home)?, ..written }, decoded))
 }

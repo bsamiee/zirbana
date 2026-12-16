@@ -17,6 +17,7 @@ use aws_smithy_http_client::tls::Provider;
 use aws_smithy_http_client::tls::rustls_provider::CryptoMode;
 use aws_types::SdkConfig;
 use bollard::query_parameters::{RemoveContainerOptions, RemoveVolumeOptions};
+use futures::{StreamExt as _, TryStreamExt as _, stream};
 use hyper::{Request, StatusCode};
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
@@ -101,19 +102,22 @@ async fn cleared(docker: &Docker, backend: &Name, volumes_too: bool) -> Result<(
     let ProjectObservation { containers: held, networks, listed, volumes } = observe_project(docker, &project, NonZero::<usize>::MIN).await?;
     let forced = || Some(RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() });
     let named = held.iter().filter_map(|container| container.name.clone()).chain(listed.into_iter().flat_map(|listed| listed.names.into_iter().flatten()));
-    for name in named {
-        gone(docker.remove_container(name.trim_start_matches('/'), forced()).await)?;
-    }
-    if volumes_too {
+    stream::iter(named).then(async |name| gone(docker.remove_container(name.trim_start_matches('/'), forced()).await)).try_collect::<()>().await?;
+    futures::future::OptionFuture::from(volumes_too.then(async || {
         let owned = project.clone();
         let project = network(&project).name;
-        for name in networks.iter().filter(|bridge| belongs(bridge.labels.as_ref(), &owned)).filter_map(|bridge| bridge.name.as_deref()) {
-            gone(docker.remove_network(name).await)?;
-        }
-        for volume in volumes.iter().filter(|volume| volume.name.strip_prefix(project.as_str()).is_some_and(|rest| rest.starts_with('.'))) {
-            gone(docker.remove_volume(&volume.name, None::<RemoveVolumeOptions>).await)?;
-        }
-    }
+        stream::iter(networks.iter().filter(|bridge| belongs(bridge.labels.as_ref(), &owned)).filter_map(|bridge| bridge.name.as_deref()))
+            .then(async |name| gone(docker.remove_network(name).await))
+            .try_collect::<()>()
+            .await?;
+        stream::iter(volumes.iter().filter(|volume| volume.name.strip_prefix(&project).is_some_and(|rest| rest.starts_with('.'))))
+            .then(async |volume| gone(docker.remove_volume(&volume.name, None::<RemoveVolumeOptions>).await))
+            .try_collect::<()>()
+            .await?;
+        Ok::<(), bollard::errors::Error>(())
+    }))
+    .await
+    .transpose()?;
     Ok(())
 }
 
@@ -139,7 +143,7 @@ impl Case<'_> {
         let forms = wanting.iter().map(|(name, kind, held)| Ok((name.clone(), form(*kind, *held).ok_or_else(|| io::Error::other(format!("the catalog gives {held} no machine form")))?)));
         let forms = forms.collect::<Result<Vec<_>, io::Error>>()?;
         let volumes = forms.iter().map(|(name, _)| format!("zirbana.{backend}.local.{name}")).collect::<Vec<_>>();
-        let (owned, drawing, asked) = (instance.clone(), forms.clone(), asks.iter().map(|(spelling, holds)| ((*spelling).to_owned(), *holds)).collect::<Vec<_>>());
+        let (owned, drawing, asked) = (instance.clone(), forms.clone(), asks.iter().map(|&(spelling, holds)| (spelling.to_owned(), holds)).collect::<Vec<_>>());
         let (record, ()) = update(folder, backend, move |record| {
             let requests =
                 iter::zip(&drawing, &volumes).map(|((name, stated), volume)| CredentialRequest { instance: name.clone(), volume: stated.volume().map(|_| volume.as_str()), secrets: stated.secrets() });
@@ -240,7 +244,7 @@ async fn logged(port: u16, user: &str, password: &str) -> Result<bool, RedisErro
 }
 
 fn users(set: &[&str], off: &[&str]) -> Steps {
-    let changes = set.iter().map(|user| Acl { user: (*user).to_owned(), access: Access::Set }).chain(off.iter().map(|user| Acl { user: (*user).to_owned(), access: Access::Off }));
+    let changes = set.iter().map(|&user| Acl { user: user.to_owned(), access: Access::Set }).chain(off.iter().map(|&user| Acl { user: user.to_owned(), access: Access::Off }));
     Steps::Users(changes.collect())
 }
 
@@ -257,12 +261,10 @@ async fn cache_users_hold_their_prefix_are_retired_and_set_again_and_every_carry
         let first = case.made(&held, &["portfolio_cache", "shop_cache"]).await?;
         let second = case.plan(&held, &["portfolio_cache", "shop_cache"]).await?;
         let mut user = login(port, "portfolio_cache", &password).await?;
-        let mut reached = Vec::new();
-        for words in
-            [&["SET", "portfolio_cache:a", "kept"][..], &["PUBLISH", "portfolio_cache:c", "x"], &["INFO", "replication"], &["SET", "shop_cache:a", "x"], &["CONFIG", "GET", "*"], &["FLUSHALL"]]
-        {
-            reached.push(code(&mut user, words).await?);
-        }
+        let commands =
+            [&["SET", "portfolio_cache:a", "kept"][..], &["PUBLISH", "portfolio_cache:c", "x"], &["INFO", "replication"], &["SET", "shop_cache:a", "x"], &["CONFIG", "GET", "*"], &["FLUSHALL"]];
+        let reached =
+            stream::unfold((commands.into_iter(), &mut user), async |(mut pending, connection)| Some((code(connection, pending.next()?).await, (pending, connection)))).try_collect::<Vec<_>>().await?;
         let probe = async |wrong: Option<&str>| {
             let wrong = wrong.map(|text| format!("VALKEYCLI_AUTH={text}"));
             let mut exec = Command::new("docker");
@@ -388,8 +390,10 @@ async fn bucket_shares_reach_their_own_bucket_alone_are_retired_and_enabled_agai
         Box::new(aws_sdk_s3::Error::from(failure))
     }
     async fn text(answer: Option<GetObjectOutput>) -> Result<String, ByteStreamError> {
-        let Some(output) = answer else { return Ok(String::new()) };
-        Ok(String::from_utf8_lossy(&output.body.collect().await?.into_bytes()).into_owned())
+        match answer {
+            Some(output) => Ok(String::from_utf8_lossy(&output.body.collect().await?.into_bytes()).into_owned()),
+            None => Ok(String::new()),
+        }
     }
     let ((docker, _), folder) = (engine().await?, tempfile::Builder::new().prefix("zirbana-trial-front-06-s8-bucket-").tempdir()?);
     let backend = Name::try_new("zirbana-trial-front-06-s8-bucket")?;
@@ -404,7 +408,7 @@ async fn bucket_shares_reach_their_own_bucket_alone_are_retired_and_enabled_agai
         let (admin, _) = clients(&endpoint, &word(Generated::AccessKeyId)?, &word(Generated::SecretAccessKey)?);
         let put = async |bucket: &str, object: &str| status(share.put_object().bucket(bucket).key(object).body(ByteStream::from_static(b"kept")).send().await, s3).map(|(code, _)| code);
         let plain = Client::builder(TokioExecutor::new()).build_http::<String>();
-        let unsigned = plain.request(Request::get(endpoint.as_str()).body(String::new())?).await?.status().as_u16();
+        let unsigned = plain.request(Request::get(&endpoint).body(String::new())?).await?.status().as_u16();
         let first = case.made(&held, &["portfolio-files", "shop-files"]).await?;
         let second = case.plan(&held, &["portfolio-files", "shop-files"]).await?;
         let own = put("portfolio-files", "a.txt").await?;

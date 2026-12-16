@@ -39,93 +39,16 @@ struct Recipe {
     run: String,
 }
 
-impl Recipe {
-    fn for_base(base: &Base, closure: &Closure, folder: &str, app: &str, workdir: &str) -> Self {
-        const OUT: &str = "/out";
-        let cached = |mounts: &[&str], command: String| {
-            iter::once("RUN".to_owned()).chain(mounts.iter().map(|mount| format!("--mount=type=cache,target={mount}"))).chain([command]).collect::<Vec<_>>().join(" ")
-        };
-        let packaged = |from: &str| format!("WORKDIR /app\n{}", copy("build", from, "."));
-        match base {
-            Base::Node(_) => {
-                const STORE: &str = "/store";
-                const PNPM: &str = "/usr/local/lib/pnpm";
-                let filter = quote(&format!("./{app}")).into_owned();
-                let package = if app.is_empty() { "pnpm prune --prod".to_owned() } else { format!("pnpm --filter {filter} --prod deploy {OUT}") };
-                Self {
-                    prelude: closure.images.manager.as_ref().map(|manager| {
-                        let release = format!("https://github.com/pnpm/pnpm/releases/download/v{manager}/pnpm-linux-${{TARGETARCH/amd64/x64}}.tar.gz");
-                        format!("ARG TARGETARCH\nADD --unpack=true {release} {PNPM}/\nRUN ln -s {PNPM}/pnpm /usr/local/bin/pnpm")
-                    }),
-                    fetch: Some(cached(&[STORE], format!("pnpm fetch --store-dir {STORE}"))),
-                    install: Some(cached(&[STORE], format!("pnpm install --offline --frozen-lockfile --store-dir {STORE}"))),
-                    build: Some(format!("pnpm --filter {filter} run --if-present build")),
-                    package: Some(cached(&[STORE], format!("{package} --offline --store-dir {STORE}"))),
-                    output: in_repo(folder),
-                    run: packaged(if app.is_empty() { workdir } else { OUT }),
-                    ..
-                }
-            }
-            Base::Python(_) => {
-                const PYTHON: &str = "/python";
-                const CACHE: &[&str] = &["/root/.cache/uv"];
-                let project = quote(if app.is_empty() { "." } else { app });
-                let venv = format!("{workdir}/.venv");
-                Self {
-                    prelude: Some(format!("ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_INSTALL_DIR={PYTHON} UV_PYTHON_PREFERENCE=only-managed")),
-                    install: Some(cached(CACHE, format!("uv sync --project {project} --frozen --no-install-local"))),
-                    package: Some(cached(CACHE, format!("uv sync --project {project} --locked --no-editable --no-dev"))),
-                    output: in_repo(folder),
-                    run: iter::chain(
-                        [copy("build", PYTHON, PYTHON), copy("build", &venv, &venv), format!("ENV PATH=\"{}/bin:$PATH\"", venv.replace('\\', "\\\\").replace('"', "\\\"").replace('$', "\\$"))],
-                        (!closure.installed).then(|| packaged(&in_repo(folder))),
-                    )
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-                    ..
-                }
-            }
-            Base::Dotnet(Dotnet { project: _, build, cache: _, env: _ }) => {
-                const PACKAGES: &[&str] = &["/root/.nuget/packages"];
-                let output = if build.is_some() { in_repo(folder) } else { OUT.to_owned() };
-                let (app, run) = (quote(app), packaged(&output));
-                Self {
-                    platform: Some("$BUILDPLATFORM"),
-                    prelude: Some("ARG TARGETARCH".to_owned()),
-                    install: Some(cached(PACKAGES, format!("dotnet restore {app} -a $TARGETARCH"))),
-                    mounts: PACKAGES,
-                    build: Some(format!("dotnet publish {app} -a $TARGETARCH --self-contained -o {OUT}")),
-                    output,
-                    run,
-                    ..
-                }
-            }
-            Base::Rust(Crate { folder: _, bin, build, cache: _, env: _ }) => {
-                const BUILD_DIR: &str = "/target";
-                let selected = match bin {
-                    Some(named) => format!("--bin {}", quote(named)),
-                    None => "--bins".to_owned(),
-                };
-                let manifest = quote(&Path::new(app).join("Cargo.toml").display().to_string()).into_owned();
-                Self {
-                    prelude: Some(format!("ENV CARGO_BUILD_BUILD_DIR={BUILD_DIR}")),
-                    mounts: &["/usr/local/cargo/registry", "/usr/local/cargo/git", BUILD_DIR],
-                    build: Some(format!("cargo build --release --locked --manifest-path {manifest} --target-dir {OUT} {selected}")),
-                    package: build.is_none().then(|| format!("RUN find {OUT} -maxdepth 3 -path '*/release/*' -type f -perm -u+x -exec install -D -t {OUT}/bin {{}} +")),
-                    output: in_repo(folder),
-                    run: if build.is_some() { packaged(&in_repo(folder)) } else { copy("build", &format!("{OUT}/bin/"), "/usr/local/bin/") },
-                    ..
-                }
-            }
-        }
-    }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl From<&Build<'_>> for Dockerfile {
     fn from(value: &Build<'_>) -> Self {
         const FILE_SERVER: &str = "ghcr.io/static-web-server/static-web-server:2.44.3@sha256:ccf2d666ffe5f8ef2ec96bc40f07757605998c04b78f7d8fdb98a584dd4f5717";
+        const OUT: &str = "/out";
+        let cached = |mounts: &[&str], command: String| {
+            iter::once("RUN".to_owned()).chain(mounts.iter().map(|mount| format!("--mount=type=cache,target={mount}"))).chain([command]).collect::<Vec<_>>().join(" ")
+        };
+        let packaged = |from: &str| format!("WORKDIR /app\n{}", copy("build", from, "."));
         let written = |path: &str, text: &str| {
             let longest = text.lines().filter_map(|line| line.strip_prefix("ZIRBANA")).filter(|rest| rest.bytes().all(|byte| byte == b'_')).map(|rest| rest.len() + 1).max();
             let delimiter = format!("ZIRBANA{}", "_".repeat(longest.unwrap_or(0)));
@@ -136,52 +59,125 @@ impl From<&Build<'_>> for Dockerfile {
             let lines = iter::once(format!("FROM scratch AS src\nARG {SOURCE}\nADD ${{{SOURCE}}} /")).chain(stage).chain([format!("FROM {run}"), last]).collect::<Vec<_>>();
             format!("{}\n", lines.join("\n"))
         };
-        let (base, closure, (file, text), served) = match *value {
+        match *value {
             Build::Files { folder } => {
                 let text = assembled(Vec::new(), FILE_SERVER, copy("src", &spell_path(folder), "/public"));
-                return Self { text, bases: BTreeSet::from([FILE_SERVER]) };
+                Self { text, bases: BTreeSet::from([FILE_SERVER]) }
             }
-            Build::Base { base, closure, file, served } => (base, closure, file, served),
-        };
-        let (path, own, cache, env) = match base {
-            Base::Node(Package { folder, build, cache, env }) | Base::Python(Package { folder, build, cache, env }) | Base::Rust(Crate { folder, bin: _, build, cache, env }) =>
-                (folder, build, cache, env),
-            Base::Dotnet(Dotnet { project, build, cache, env }) => (project, build, cache, env),
-        };
-        let held = base.folder();
-        let (images, workdir) = (&closure.images, in_repo(&closure.root));
-        let normal = PathBuf::from(spell_path(path));
-        #[expect(clippy::expect_used, reason = "A closure roots at its app's folder or a folder above it")]
-        let app = normal.strip_prefix(&closure.root).expect("an app within its closure's root").display().to_string();
-        let recipe = Recipe::for_base(base, closure, &spell_path(&held), &app, &workdir);
-        let listed = |paths: &BTreeSet<String>| paths.iter().map(|entry| copy("src", entry, &in_repo(entry))).collect::<Vec<_>>();
-        let sources = if own.is_some() { vec![copy("src", ".", &in_repo(""))] } else { listed(&closure.sources) };
-        let mounts = recipe.mounts.iter().map(|mount| (*mount).to_owned()).chain(cache.iter().map(|cache| in_repo(&spell_path(cache))));
-        let mounts = mounts.map(|mount| format!("--mount=type=cache,target={}", quote(&mount)));
-        let stubs = closure.stubs.iter().map(|stub| written(&in_repo(stub), ""));
-        let command = own.as_ref().map(|own| Value::from(own.iter().map(String::as_str).collect::<Vec<_>>()).to_string()).or(recipe.build);
-        let (run, last) = match served {
-            Some(served) => (FILE_SERVER, copy("build", &spell_path(&Path::new(&recipe.output).join(served)), "/public")),
-            None => (images.run, recipe.run),
-        };
-        let from = match recipe.platform {
-            Some(platform) => format!("FROM --platform={platform} {} AS build", images.build),
-            None => format!("FROM {} AS build", images.build),
-        };
-        let stage = iter::once(from)
-            .chain(recipe.prelude)
-            .chain([format!("WORKDIR {workdir}")])
-            .chain(listed(&closure.files))
-            .chain(recipe.fetch)
-            .chain(listed(&closure.manifests))
-            .chain(stubs)
-            .chain(recipe.install)
-            .chain(sources)
-            .chain([written(&in_repo(&spell_path(Path::new(file))), text)])
-            .chain(env.keys().map(|name| format!("ARG {name}")))
-            .chain(command.map(|command| iter::once("RUN".to_owned()).chain(mounts).chain([command]).collect::<Vec<_>>().join(" ")))
-            .chain(recipe.package.filter(|_| served.is_none()));
-        Self { text: assembled(stage.collect(), run, last), bases: BTreeSet::from([images.build, run]) }
+            Build::Base { base, closure, file: (file, text), served } => {
+                let (path, own, cache, env) = match base {
+                    Base::Node(Package { folder, build, cache, env }) | Base::Python(Package { folder, build, cache, env }) | Base::Rust(Crate { folder, bin: _, build, cache, env }) =>
+                        (folder, build, cache, env),
+                    Base::Dotnet(Dotnet { project, build, cache, env }) => (project, build, cache, env),
+                };
+                let held = base.folder();
+                let (images, workdir) = (&closure.images, in_repo(&closure.root));
+                let normal = PathBuf::from(spell_path(path));
+                #[expect(clippy::expect_used, reason = "A closure roots at its app's folder or a folder above it")]
+                let app = normal.strip_prefix(&closure.root).expect("an app within its closure's root").display().to_string();
+                let (folder, app, workdir) = (spell_path(&held), app.as_str(), workdir.as_str());
+                let recipe = match base {
+                    Base::Node(_) => {
+                        const STORE: &str = "/store";
+                        const PNPM: &str = "/usr/local/lib/pnpm";
+                        let filter = quote(&format!("./{app}")).into_owned();
+                        let package = if app.is_empty() { "pnpm prune --prod".to_owned() } else { format!("pnpm --filter {filter} --prod deploy {OUT}") };
+                        Recipe {
+                            prelude: closure.images.manager.as_ref().map(|manager| {
+                                let release = format!("https://github.com/pnpm/pnpm/releases/download/v{manager}/pnpm-linux-${{TARGETARCH/amd64/x64}}.tar.gz");
+                                format!("ARG TARGETARCH\nADD --unpack=true {release} {PNPM}/\nRUN ln -s {PNPM}/pnpm /usr/local/bin/pnpm")
+                            }),
+                            fetch: Some(cached(&[STORE], format!("pnpm fetch --store-dir {STORE}"))),
+                            install: Some(cached(&[STORE], format!("pnpm install --offline --frozen-lockfile --store-dir {STORE}"))),
+                            build: Some(format!("pnpm --filter {filter} run --if-present build")),
+                            package: Some(cached(&[STORE], format!("{package} --offline --store-dir {STORE}"))),
+                            output: in_repo(&folder),
+                            run: packaged(if app.is_empty() { workdir } else { OUT }),
+                            ..
+                        }
+                    }
+                    Base::Python(_) => {
+                        const PYTHON: &str = "/python";
+                        const CACHE: &[&str] = &["/root/.cache/uv"];
+                        let project = quote(if app.is_empty() { "." } else { app });
+                        let venv = format!("{workdir}/.venv");
+                        Recipe {
+                            prelude: Some(format!("ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_INSTALL_DIR={PYTHON} UV_PYTHON_PREFERENCE=only-managed")),
+                            install: Some(cached(CACHE, format!("uv sync --project {project} --frozen --no-install-local"))),
+                            package: Some(cached(CACHE, format!("uv sync --project {project} --locked --no-editable --no-dev"))),
+                            output: in_repo(&folder),
+                            run: iter::chain(
+                                [copy("build", PYTHON, PYTHON), copy("build", &venv, &venv), format!("ENV PATH=\"{}/bin:$PATH\"", venv.replace('\\', "\\\\").replace('"', "\\\"").replace('$', "\\$"))],
+                                (!closure.installed).then(|| packaged(&in_repo(&folder))),
+                            )
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                            ..
+                        }
+                    }
+                    Base::Dotnet(Dotnet { project: _, build, cache: _, env: _ }) => {
+                        const PACKAGES: &[&str] = &["/root/.nuget/packages"];
+                        let output = if build.is_some() { in_repo(&folder) } else { OUT.to_owned() };
+                        let (app, run) = (quote(app), packaged(&output));
+                        Recipe {
+                            platform: Some("$BUILDPLATFORM"),
+                            prelude: Some("ARG TARGETARCH".to_owned()),
+                            install: Some(cached(PACKAGES, format!("dotnet restore {app} -a $TARGETARCH"))),
+                            mounts: PACKAGES,
+                            build: Some(format!("dotnet publish {app} -a $TARGETARCH --self-contained -o {OUT}")),
+                            output,
+                            run,
+                            ..
+                        }
+                    }
+                    Base::Rust(Crate { folder: _, bin, build, cache: _, env: _ }) => {
+                        const BUILD_DIR: &str = "/target";
+                        let selected = match bin {
+                            Some(named) => format!("--bin {}", quote(named)),
+                            None => "--bins".to_owned(),
+                        };
+                        let manifest = quote(&Path::new(app).join("Cargo.toml").display().to_string()).into_owned();
+                        Recipe {
+                            prelude: Some(format!("ENV CARGO_BUILD_BUILD_DIR={BUILD_DIR}")),
+                            mounts: &["/usr/local/cargo/registry", "/usr/local/cargo/git", BUILD_DIR],
+                            build: Some(format!("cargo build --release --locked --manifest-path {manifest} --target-dir {OUT} {selected}")),
+                            package: build.is_none().then(|| format!("RUN find {OUT} -maxdepth 3 -path '*/release/*' -type f -perm -u+x -exec install -D -t {OUT}/bin {{}} +")),
+                            output: in_repo(&folder),
+                            run: if build.is_some() { packaged(&in_repo(&folder)) } else { copy("build", &format!("{OUT}/bin/"), "/usr/local/bin/") },
+                            ..
+                        }
+                    }
+                };
+                let listed = |paths: &BTreeSet<String>| paths.iter().map(|entry| copy("src", entry, &in_repo(entry))).collect::<Vec<_>>();
+                let sources = if own.is_some() { vec![copy("src", ".", &in_repo(""))] } else { listed(&closure.sources) };
+                let mounts = recipe.mounts.iter().copied().map(str::to_owned).chain(cache.iter().map(|cache| in_repo(&spell_path(cache))));
+                let mounts = mounts.map(|mount| format!("--mount=type=cache,target={}", quote(&mount)));
+                let stubs = closure.stubs.iter().map(|stub| written(&in_repo(stub), ""));
+                let command = own.as_ref().map(|own| Value::from(own.iter().map(String::as_str).collect::<Vec<_>>()).to_string()).or(recipe.build);
+                let (run, last) = match served {
+                    Some(served) => (FILE_SERVER, copy("build", &spell_path(&Path::new(&recipe.output).join(served)), "/public")),
+                    None => (images.run, recipe.run),
+                };
+                let from = match recipe.platform {
+                    Some(platform) => format!("FROM --platform={platform} {} AS build", images.build),
+                    None => format!("FROM {} AS build", images.build),
+                };
+                let stage = iter::once(from)
+                    .chain(recipe.prelude)
+                    .chain([format!("WORKDIR {workdir}")])
+                    .chain(listed(&closure.files))
+                    .chain(recipe.fetch)
+                    .chain(listed(&closure.manifests))
+                    .chain(stubs)
+                    .chain(recipe.install)
+                    .chain(sources)
+                    .chain([written(&in_repo(&spell_path(Path::new(file))), text)])
+                    .chain(env.keys().map(|name| format!("ARG {name}")))
+                    .chain(command.map(|command| iter::once("RUN".to_owned()).chain(mounts).chain([command]).collect::<Vec<_>>().join(" ")))
+                    .chain(recipe.package.filter(|_| served.is_none()));
+                Self { text: assembled(stage.collect(), run, last), bases: BTreeSet::from([images.build, run]) }
+            }
+        }
     }
 }
 

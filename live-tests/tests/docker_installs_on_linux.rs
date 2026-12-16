@@ -23,11 +23,13 @@ fn docker_answers_inside_a_guest() -> io::Result<()> {
     let (arguments, runtime) = (env::args_os().skip(1).collect::<Vec<_>>(), Builder::new_current_thread().enable_all().build()?);
     writeln!(io::stdout(), "ran with {}", escaped(arguments.iter().map(|word| word.to_string_lossy())))?;
     let (home, socket) = (env::home_dir().ok_or(io::ErrorKind::NotFound)?, endpoint(Os::Linux, EngineHome::System));
-    if let Some(mut again) = runtime.block_on(accessed(&home, &socket)).map_err(io::Error::other)? {
-        return Err(again.exec());
+    match runtime.block_on(accessed(&home, &socket)).map_err(io::Error::other)? {
+        Some(mut again) => Err(again.exec()),
+        None => {
+            let version = runtime.block_on(reached(&socket).map_err(io::Error::other)?.version()).map_err(io::Error::other)?.version;
+            writeln!(io::stdout(), "reached Docker {}", version.ok_or_else(|| io::Error::other("Docker named no version"))?)
+        }
     }
-    let version = runtime.block_on(reached(&socket).map_err(io::Error::other)?.version()).map_err(io::Error::other)?.version;
-    writeln!(io::stdout(), "reached Docker {}", version.ok_or_else(|| io::Error::other("Docker named no version"))?)
 }
 
 struct Guest {

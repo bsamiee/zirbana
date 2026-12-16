@@ -12,10 +12,6 @@ use zirbana_supervisor::{Held, SupervisorError, Trim, files, housekeeping, prefi
 
 use crate::document::decode;
 
-// --- [TYPES] ---------------------------------------------------------------------------
-
-type Outcome = Result<(), Failure>;
-
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
 const NOW: Timestamp = Timestamp::constant(1_795_521_600, 0);
@@ -48,11 +44,11 @@ fn container(id: &str, pairs: &[(Label, &str)], created: Option<i64>) -> Contain
     ContainerSummary { id: Some(id.to_owned()), names: Some(vec![format!("/zirbana.tools.local.{id}")]), labels: Some(labels(pairs)), created, ..ContainerSummary::default() }
 }
 
-fn set(items: &[&str]) -> BTreeSet<String> { items.iter().map(|item| (*item).to_owned()).collect() }
+fn set(items: &[&str]) -> BTreeSet<String> { items.iter().map(|&item| item.to_owned()).collect() }
 
-fn rotated(names: &[&str]) -> BTreeMap<String, u32> { names.iter().map(|name| ((*name).to_owned(), 4)).collect() }
+fn rotated(names: &[&str]) -> BTreeMap<String, u32> { names.iter().map(|&name| (name.to_owned(), 4)).collect() }
 
-fn sized(logs: &[(&str, u64)]) -> BTreeMap<String, u64> { logs.iter().map(|(file, length)| ((*file).to_owned(), *length)).collect() }
+fn sized(logs: &[(&str, u64)]) -> BTreeMap<String, u64> { logs.iter().map(|&(file, length)| (file.to_owned(), length)).collect() }
 
 fn plist(entries: &str) -> Vec<u8> {
     let head = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n";
@@ -64,7 +60,7 @@ fn unit(sections: &str) -> Vec<u8> { format!("[Unit]\nStartLimitIntervalSec=0\n\
 // --- [SWEEP]
 
 #[test]
-fn expiring_container_past_the_deadline_in_force_goes_with_every_file_no_staying_one_holds() -> Outcome {
+fn expiring_container_past_the_deadline_in_force_goes_with_every_file_no_staying_one_holds() -> Result<(), Failure> {
     let expiring = |id: &str, deadline: &str| container(id, &[(Label::Lifetime, "expiring"), (Label::Deadline, deadline)], Some(YEAR_AGO));
     let record = |deadline: &str| -> Result<Record, jiff::Error> { Ok(Record { deadline: deadline.parse()?, accepted: 4 }) };
     let observed = SweepObservation {
@@ -204,7 +200,7 @@ fn log_past_the_limit_of_its_unit_is_rotated() {
 }
 
 #[rstest]
-fn log_past_the_limit_its_rendered_file_states_is_rotated(#[values((Os::Macos, "/Users/dev"), (Os::Linux, "/home/dev"))] host: (Os, &str)) -> Outcome {
+fn log_past_the_limit_its_rendered_file_states_is_rotated(#[values((Os::Macos, "/Users/dev"), (Os::Linux, "/home/dev"))] host: (Os, &str)) -> Result<(), Failure> {
     let (os, home) = host;
     let document = decode(r#"{"schema":"<version>","backend":"tools","local":{"daemons":[{"id":"daemon:sync","command":["/opt/sync/sync"],"logs":{"maxSize":"1MiB"}}]}}"#)?;
     let Resources { containers: _, daemons, instances: _ } = resolved(&document, os).map_err(SupervisorError::Refused)?;
@@ -272,7 +268,7 @@ fn logs_of_a_daemon_no_unit_names_are_removed_whatever_its_variables_file() {
 #[rstest]
 #[case::home_holding_markup_on_a_mac(Os::Macos, "/Users/a&b<c>")]
 #[case::home_needing_quotes_on_linux(Os::Linux, "/home/d $v%1")]
-fn own_copy_the_timer_runs_stays_and_every_other_goes(#[case] os: Os, #[case] home: &str) -> Outcome {
+fn own_copy_the_timer_runs_stays_and_every_other_goes(#[case] os: Os, #[case] home: &str) -> Result<(), Failure> {
     let home = Path::new(home);
     let copies = ["1.4.2", env!("CARGO_PKG_VERSION")].map(|version| (version.to_owned(), home.join(format!(".zirbana/engine/{version}/zirbana"))));
     let held = Held { copies: copies.into(), jobs: timer(os, EngineHome::User(home))?.into_iter().map(|(path, file)| (path, file.bytes)).collect(), ..Held::default() };
@@ -281,7 +277,7 @@ fn own_copy_the_timer_runs_stays_and_every_other_goes(#[case] os: Os, #[case] ho
 }
 
 #[test]
-fn own_timer_log_past_the_default_limit_is_rotated_and_kept_while_its_list_names_it() -> Outcome {
+fn own_timer_log_past_the_default_limit_is_rotated_and_kept_while_its_list_names_it() -> Result<(), Failure> {
     let home = Path::new("/Users/dev");
     let name = housekeeping(EngineHome::User(home));
     let held = Held {

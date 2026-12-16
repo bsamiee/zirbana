@@ -13,9 +13,9 @@ use nonempty_collections::{NEVec, nev};
 use oci_spec::OciSpecError;
 use tokio::process::Command;
 use zirbana_docker::{Change, Docker, DockerError, Held, Holder, Project, Steps, Wanted, network, observe_daemon, observe_project, planned, project, reached, wanted};
-use zirbana_document::{Container, DocumentError, Name, Os, Refusal, decoded};
+use zirbana_document::{Container, DocumentError, Keep, Name, Os, Refusal, Restart, Start, decoded};
 use zirbana_image::{AuthConfig, Authenticated, Image, ImageError, ImageSource, resolve_images, select_acquisitions};
-use zirbana_plan::{Keep, resolved};
+use zirbana_plan::resolved;
 
 use crate::support::endpoint::guested;
 use crate::support::inner;
@@ -23,8 +23,6 @@ use crate::support::inner;
 const BASE: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
 
 const DIGEST: &str = "sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
-
-type Planned = Result<Steps, NEVec<Held>>;
 
 #[derive(Debug, thiserror::Error)]
 enum Unplanned {
@@ -67,7 +65,7 @@ async fn search(docker: &Docker, case: &str) -> Result<(Name, Wanted, Image), Un
         _ => Os::Linux,
     };
     let resources = resolved(&document, system).map_err(Unplanned::Resolved)?;
-    let [container] = <[Container<Keep>; 1]>::try_from(resources.containers).map_err(|containers| Unplanned::Containers(containers.len()))?;
+    let [container] = <[Container<Keep<Start, Restart, NonZero<u16>>>; 1]>::try_from(resources.containers).map_err(|containers| Unplanned::Containers(containers.len()))?;
     let gateway = observe_daemon(docker).await?.gateway;
     let pinned = Authenticated::Anonymous { digest: DIGEST.parse()? };
     let answered = resolve_images([(&container.image, &pinned)], Ok(AuthConfig::default()))?;
@@ -76,12 +74,13 @@ async fn search(docker: &Docker, case: &str) -> Result<(Name, Wanted, Image), Un
     Ok((document.backend.clone(), search, image))
 }
 
-async fn plan(docker: &Docker, backend: &Name, search: &Wanted) -> Result<Planned, Unplanned> {
+async fn plan(docker: &Docker, backend: &Name, search: &Wanted) -> Result<Result<Steps, NEVec<Held>>, Unplanned> {
     let project = local(backend)?;
     let seen = observe_project(docker, &project, NonZero::<usize>::MIN).await.map_err(Unplanned::Read)?;
-    let planned = planned(&project, slice::from_ref(search), &[], &seen);
-    let Err(DockerError::Held(held)) = planned else { return Ok(Ok(planned?)) };
-    Ok(Err(held))
+    Ok(match planned(&project, slice::from_ref(search), &[], &seen).map(Ok) {
+        Err(DockerError::Held(held)) => Err(held),
+        other => other?,
+    })
 }
 
 async fn started(docker: &Docker, backend: &Name, search: &Wanted) -> Result<(), Unplanned> {
@@ -92,7 +91,7 @@ async fn started(docker: &Docker, backend: &Name, search: &Wanted) -> Result<(),
     Ok(())
 }
 
-async fn around(case: &str, change: impl AsyncFnOnce(&Wanted) -> io::Result<String>) -> Result<(String, [Planned; 2]), Unplanned> {
+async fn around(case: &str, change: impl AsyncFnOnce(&Wanted) -> io::Result<String>) -> Result<(String, [Result<Steps, NEVec<Held>>; 2]), Unplanned> {
     let docker = reached(&guested().await?)?;
     let (backend, search, _) = search(&docker, case).await?;
     let name = network(&local(&backend)?).name;
@@ -111,7 +110,7 @@ async fn around(case: &str, change: impl AsyncFnOnce(&Wanted) -> io::Result<Stri
     Ok(planned)
 }
 
-async fn recreated(case: &str, copied: &[&str]) -> Result<(String, [Planned; 2]), Unplanned> {
+async fn recreated(case: &str, copied: &[&str]) -> Result<(String, [Result<Steps, NEVec<Held>>; 2]), Unplanned> {
     around(case, async |search| {
         cli(&["rm", "--force", &search.name]).await?;
         let labels = search.body.labels.iter().flatten().filter(|(key, _)| copied.contains(&key.as_str()));
@@ -134,7 +133,7 @@ async fn recreated(case: &str, copied: &[&str]) -> Result<(String, [Planned; 2])
 
 fn kept(case: &str) -> Steps { Steps { waves: vec![vec![Change::Unchanged { name: format!("zirbana.zirbana-trial-{case}.local.search") }]], ..Steps::default() } }
 
-fn recreate(search: Wanted) -> Result<(Planned, Option<Vec<Image>>), OciSpecError> {
+fn recreate(search: Wanted) -> Result<(Result<Steps, NEVec<Held>>, Option<Vec<Image>>), OciSpecError> {
     const PULLED: &str = "docker.io/library/busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
     let pulled = Image { name: PULLED.to_owned(), digest: DIGEST.parse()?, source: ImageSource { reference: PULLED.to_owned(), signer: None } };
     Ok((Ok(Steps { waves: vec![vec![Change::Recreate(search)]], ..Steps::default() }), Some(vec![pulled])))

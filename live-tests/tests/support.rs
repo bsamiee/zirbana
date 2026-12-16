@@ -1,4 +1,5 @@
 use core::future;
+use core::num::NonZero;
 use core::pin::pin;
 use core::time::Duration;
 use std::env;
@@ -19,8 +20,8 @@ use tokio::process::Command;
 use tokio::task::JoinSet;
 use tokio::time;
 use zirbana_docker::{Docker, Project, labels, local, reached};
-use zirbana_document::{Daemon, Os, SYSTEM, Scope, decoded};
-use zirbana_plan::{EngineHome, Keep, Own, Resources, Subfolder, kept, resolved};
+use zirbana_document::{Daemon, Keep, Os, Restart, SYSTEM, Scope, Start, decoded};
+use zirbana_plan::{EngineHome, Own, Resources, Subfolder, kept, resolved};
 use zirbana_supervisor::{Endpoint, Status, read_status};
 
 use self::endpoint::guested;
@@ -43,11 +44,14 @@ pub(crate) async fn home() -> io::Result<(TempDir, PathBuf)> {
         Os::Macos => &[Own::In(Subfolder::Lima), Own::Limactl],
         Os::Linux => &[],
     };
-    for own in guest {
-        let link = kept(EngineHome::User(home.path()), *own);
-        fs_err::tokio::create_dir_all(link.parent().ok_or_else(|| io::Error::other(format!("`{}` names no folder", link.display())))?).await?;
-        fs_err::tokio::symlink(kept(EngineHome::User(&held), *own), &link).await?;
-    }
+    stream::iter(guest)
+        .then(async |&own| {
+            let link = kept(EngineHome::User(home.path()), own);
+            fs_err::tokio::create_dir_all(link.parent().ok_or_else(|| io::Error::other(format!("`{}` names no folder", link.display())))?).await?;
+            fs_err::tokio::symlink(kept(EngineHome::User(&held), own), &link).await
+        })
+        .try_collect::<()>()
+        .await?;
     let folder = home.path().join(".zirbana");
     Ok((home, folder))
 }
@@ -65,19 +69,19 @@ pub(crate) async fn inner<T>(docker: &Docker, name: &str, image: &str, arguments
     const PORT: &str = "2375/tcp";
     let forced = || Some(RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() });
     let pulled = match docker.inspect_image(image).await {
-        Ok(_) => false,
-        Err(Error::DockerResponseServerError { status_code: 404, message: _ }) => true,
-        Err(error) => return Err(error),
-    };
+        Ok(_) => Ok(false),
+        Err(Error::DockerResponseServerError { status_code: 404, message: _ }) => Ok(true),
+        Err(error) => Err(error),
+    }?;
     docker.create_image(Some(CreateImageOptions { from_image: Some(image.to_owned()), ..CreateImageOptions::default() }), None, None).try_for_each(async |_| Ok(())).await?;
     match docker.remove_container(name, forced()).await {
-        Ok(()) | Err(Error::DockerResponseServerError { status_code: 404, message: _ }) => {}
-        Err(error) => return Err(error),
-    }
+        Ok(()) | Err(Error::DockerResponseServerError { status_code: 404, message: _ }) => Ok(()),
+        Err(error) => Err(error),
+    }?;
     let ran = async {
         let binding = PortBinding { host_ip: Some("127.0.0.1".to_owned()), host_port: None };
         let host_config = HostConfig { privileged: Some(true), port_bindings: Some([(PORT.to_owned(), Some(vec![binding]))].into()), ..HostConfig::default() };
-        let cmd = Some(arguments.iter().map(|word| (*word).to_owned()).collect());
+        let cmd = Some(arguments.iter().map(|&word| word.to_owned()).collect());
         let trial = Project::Fixture { label: name.parse().map_err(io::Error::other)?, own: None };
         let body = ContainerCreateBody {
             image: Some(image.to_owned()),
@@ -106,10 +110,14 @@ pub(crate) async fn inner<T>(docker: &Docker, name: &str, image: &str, arguments
         let relay = async |mut unix: UnixStream, mut tcp: TcpStream| tokio::io::copy_bidirectional(&mut unix, &mut tcp).await;
         let relayed = async || -> io::Result<()> {
             let mut relays = JoinSet::new();
-            loop {
-                let (unix, _) = listener.accept().await?;
-                relays.spawn(relay(unix, TcpStream::connect(&address).await?));
-            }
+            stream::repeat(())
+                .then(|()| listener.accept())
+                .and_then(async |(unix, _)| Ok((unix, TcpStream::connect(&address).await?)))
+                .try_for_each(|(unix, tcp)| {
+                    relays.spawn(relay(unix, tcp));
+                    future::ready(Ok(()))
+                })
+                .await
         };
         tokio::select! {
             ended = relayed() => Err(Error::from(ended.err().unwrap_or_else(|| io::Error::other("the relay ended")))),
@@ -125,40 +133,36 @@ pub(crate) async fn inner<T>(docker: &Docker, name: &str, image: &str, arguments
     Ok(done)
 }
 
-pub(crate) fn daemons(system: Os, backend: &str, rows: &Value) -> io::Result<Vec<Daemon<Keep, Scope>>> {
+pub(crate) fn daemons(system: Os, backend: &str, rows: &Value) -> io::Result<Vec<Daemon<Keep<Start, Restart, NonZero<u16>>, Scope>>> {
     let document = json!({ "schema": env!("CARGO_PKG_VERSION"), "backend": backend, "local": { "daemons": rows } });
     let Resources { containers: _, daemons, instances: _ } =
         resolved(&decoded(document.to_string().as_bytes()).map_err(io::Error::other)?, system).map_err(|refusals| io::Error::other(format!("{refusals:?}")))?;
     Ok(daemons)
 }
 
-pub(crate) fn daemon(system: Os, backend: &str, rows: &Value) -> io::Result<Daemon<Keep, Scope>> {
+pub(crate) fn daemon(system: Os, backend: &str, rows: &Value) -> io::Result<Daemon<Keep<Start, Restart, NonZero<u16>>, Scope>> {
     let [daemon] = <[_; 1]>::try_from(daemons(system, backend, rows)?).map_err(|daemons| io::Error::other(format!("one daemon resolved, where {} were", daemons.len())))?;
     Ok(daemon)
 }
 
 pub(crate) async fn settled(system: Os, scope: Scope, name: &str, holds: impl Fn(&Status) -> bool) -> io::Result<Status> {
-    let mut last = read_status(Endpoint::Here(system), scope, name).await.map_err(io::Error::other)?.status;
-    for _ in 0..10 {
-        if holds(&last) {
-            return Ok(last);
-        }
-        time::sleep(Duration::from_secs(1)).await;
-        last = read_status(Endpoint::Here(system), scope, name).await.map_err(io::Error::other)?.status;
-    }
-    if holds(&last) { Ok(last) } else { Err(io::Error::new(ErrorKind::TimedOut, format!("{name} under {scope:?} reached no awaited status in ten seconds, last {last:?}"))) }
+    let tries = stream::repeat(()).enumerate().then(async |(attempt, ())| {
+        futures::future::OptionFuture::from((attempt > 0).then(|| time::sleep(Duration::from_secs(1)))).await;
+        let last = read_status(Endpoint::Here(system), scope, name).await.map_err(io::Error::other)?.status;
+        io::Result::Ok((attempt, last))
+    });
+    let found = tries.skip_while(|answer| future::ready(matches!(answer, Ok((attempt, last)) if *attempt < 10 && !holds(last))));
+    let (attempt, last) = pin!(found).select_next_some().await?;
+    if attempt < 10 || holds(&last) { Ok(last) } else { Err(io::Error::new(ErrorKind::TimedOut, format!("{name} under {scope:?} reached no awaited status in ten seconds, last {last:?}"))) }
 }
 
 pub(crate) fn awaited<T>(seconds: u16, mut read: impl FnMut() -> io::Result<T>, holds: impl Fn(&T) -> bool) -> io::Result<T> {
-    let mut last = read()?;
-    for _ in 0..seconds {
-        if holds(&last) {
-            break;
-        }
-        std::thread::sleep(Duration::from_secs(1));
-        last = read()?;
-    }
-    Ok(last)
+    (0..=seconds)
+        .find_map(|attempt| {
+            (attempt > 0).then(|| std::thread::sleep(Duration::from_secs(1)));
+            read().map(|value| (attempt == seconds || holds(&value)).then_some(value)).transpose()
+        })
+        .ok_or(ErrorKind::TimedOut)?
 }
 
 pub(crate) async fn built(name: &str, arguments: &[&str], variables: impl IntoIterator<Item = (String, PathBuf)>) -> io::Result<Utf8PathBuf> {
@@ -191,10 +195,10 @@ pub(crate) fn musl(name: &str, arguments: &[&str]) -> io::Result<Utf8PathBuf> {
         ),
         ("ar", "#!/bin/sh\nexec zig ar \"$@\"\n".to_owned()),
     ];
-    for (wrapper, text) in &wrappers {
+    wrappers.iter().try_for_each(|(wrapper, text)| {
         fs_err::write(folder.path().join(wrapper), text)?;
-        fs_err::set_permissions(folder.path().join(wrapper), std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
-    }
+        fs_err::set_permissions(folder.path().join(wrapper), std::os::unix::fs::PermissionsExt::from_mode(0o755))
+    })?;
     let variables = [
         (format!("CARGO_TARGET_{}_LINKER", target.to_uppercase().replace('-', "_")), PathBuf::from("rust-lld")),
         (format!("CC_{}", target.replace('-', "_")), folder.path().join("cc")),

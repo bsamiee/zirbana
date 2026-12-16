@@ -33,8 +33,16 @@ pub struct Name(String);
 impl Name {
     #[must_use]
     pub const fn holds(text: &str) -> bool {
+        const fn valid(bytes: &[u8]) -> bool {
+            match bytes {
+                [] => true,
+                [b'-', b'-', ..] | [b'-'] => false,
+                [b'a'..=b'z' | b'0'..=b'9' | b'-', rest @ ..] => valid(rest),
+                [_, ..] => false,
+            }
+        }
         match text.as_bytes() {
-            [b'a'..=b'z', rest @ ..] => labelled(rest) && !doubled(rest),
+            [b'a'..=b'z', rest @ ..] => rest.len() < LABEL_LENGTH && valid(rest),
             [] | [_, ..] => false,
         }
     }
@@ -135,17 +143,20 @@ pub struct VariableName(String);
 impl VariableName {
     #[must_use]
     pub const fn holds(text: &str) -> bool {
-        let mut rest = match text.as_bytes() {
-            [first, rest @ ..] if first.is_ascii_alphabetic() || *first == b'_' => rest,
-            [] | [_, ..] => return false,
-        };
-        while let [byte, others @ ..] = rest {
-            if !(byte.is_ascii_alphanumeric() || *byte == b'_') {
-                return false;
+        const fn valid(bytes: &[u8]) -> bool {
+            match bytes {
+                [] => true,
+                [byte] => byte.is_ascii_alphanumeric() || *byte == b'_',
+                _ => {
+                    let (left, right) = bytes.split_at(bytes.len() / 2);
+                    valid(left) && valid(right)
+                }
             }
-            rest = others;
         }
-        true
+        match text.as_bytes() {
+            [first, rest @ ..] => (first.is_ascii_alphabetic() || *first == b'_') && valid(rest),
+            [] => false,
+        }
     }
 }
 
@@ -189,39 +200,17 @@ text! {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-const fn labelled(rest: &[u8]) -> bool {
-    let mut bytes = rest;
-    while let [byte, others @ ..] = bytes {
-        if !matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-') {
-            return false;
-        }
-        bytes = others;
-    }
-    rest.len() < LABEL_LENGTH && !matches!(rest, [.., b'-'])
-}
-
-const fn doubled(text: &[u8]) -> bool {
-    let mut bytes = text;
-    while let [byte, others @ ..] = bytes {
-        if *byte == b'-' && matches!(others, [b'-', ..]) {
-            return true;
-        }
-        bytes = others;
-    }
-    false
-}
-
 const fn dotted(text: &[u8]) -> bool {
-    let (mut bytes, mut length, mut last) = (text, 0, b'.');
-    while let [byte, others @ ..] = bytes {
-        let held = matches!((*byte, last), (b'.' | b'-', b'a'..=b'z' | b'0'..=b'9') | (b'-', b'-') | (b'a'..=b'z' | b'0'..=b'9', _));
-        length = if *byte == b'.' { 0 } else { length + 1 };
-        if !held || length > LABEL_LENGTH {
-            return false;
+    const fn valid(bytes: &[u8], length: usize, last: u8) -> bool {
+        match (bytes, last) {
+            ([], b'a'..=b'z' | b'0'..=b'9') => true,
+            ([b'.', rest @ ..], b'a'..=b'z' | b'0'..=b'9') => valid(rest, 0, b'.'),
+            ([b'-', ..], b'.') => false,
+            ([byte @ (b'a'..=b'z' | b'0'..=b'9' | b'-'), rest @ ..], _) => length < LABEL_LENGTH && valid(rest, length + 1, *byte),
+            _ => false,
         }
-        (bytes, last) = (others, *byte);
     }
-    text.len() <= DOMAIN_LENGTH && matches!(last, b'a'..=b'z' | b'0'..=b'9')
+    text.len() <= DOMAIN_LENGTH && valid(text, 0, b'.')
 }
 
 pub(crate) fn name_pattern() -> String { format!("(?!.{{{}}})[a-z](?:-?[a-z0-9])*", LABEL_LENGTH + 1) }

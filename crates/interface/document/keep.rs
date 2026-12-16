@@ -18,8 +18,6 @@ use crate::{Duration, Refusal, Role, Rule, Tagged, Text, read};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-pub type Command = NEVec<String>;
-
 pub trait Port: Copy + Into<Option<NonZero<u16>>> {
     const RULE: Rule;
 
@@ -181,13 +179,13 @@ where P: Port
         let refused = || Refusal::Value { rule: P::RULE, found: s.to_owned() };
         let (head, path) = s.split_at(s.find('/').ok_or_else(refused)?);
         let port = match head.strip_prefix(':') {
-            None if head.is_empty() => None,
+            None if head.is_empty() => Ok(None),
             Some(digits)
                 if digits.bytes().all(|byte| byte.is_ascii_digit())
                     && let Ok(port) = digits.parse() =>
-                Some(port),
-            None | Some(_) => return Err(refused()),
-        };
+                Ok(Some(port)),
+            None | Some(_) => Err(refused()),
+        }?;
         Ok(Self { port: P::stated(port).ok_or_else(refused)?, path: path.parse()? })
     }
 }
@@ -207,7 +205,7 @@ where P: Port
 pub enum Probe<P = Option<NonZero<u16>>> {
     Http(Http<P>),
     Tcp(NonZero<u16>),
-    Exec(Command),
+    Exec(NEVec<String>),
 }
 
 #[serde_as]
@@ -285,17 +283,17 @@ where P: Port
             #[serde(default, deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize")]
             tcp: Option<NonZero<u16>>,
             #[serde(default, deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize")]
-            exec: Option<DeserializeAsWrap<Command, Text>>,
+            exec: Option<DeserializeAsWrap<NEVec<String>, Text>>,
             #[serde(default = "Ready::within")]
             within: Duration,
         }
         let Stated { http, tcp, exec, within } = Stated::<P>::deserialize(MapAccessDeserializer::new(map))?;
         let probe = match (http, tcp, exec) {
-            (Some(http), None, None) => Probe::Http(http),
-            (None, Some(tcp), None) => Probe::Tcp(tcp),
-            (None, None, Some(exec)) => Probe::Exec(exec.into_inner()),
-            (_, _, _) => return Err(A::Error::invalid_value(Unexpected::Map, &Self::EXPECTED)),
-        };
+            (Some(http), None, None) => Ok(Probe::Http(http)),
+            (None, Some(tcp), None) => Ok(Probe::Tcp(tcp)),
+            (None, None, Some(exec)) => Ok(Probe::Exec(exec.into_inner())),
+            (_, _, _) => Err(A::Error::invalid_value(Unexpected::Map, &Self::EXPECTED)),
+        }?;
         Ok(Self::Probe { probe, within })
     }
 }

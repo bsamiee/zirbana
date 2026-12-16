@@ -1,11 +1,12 @@
 use core::iter;
+use core::num::NonZero;
 use std::collections::BTreeMap;
 use std::env;
 use std::path::{Path, PathBuf};
 
 use futures::{StreamExt as _, TryStreamExt as _, stream};
-use zirbana_document::{Daemon, Os, SYSTEM, Scope, Start};
-use zirbana_plan::{EngineHome, Keep, Own, Subfolder, digest, kept};
+use zirbana_document::{Daemon, Keep, Os, Restart, SYSTEM, Scope, Start};
+use zirbana_plan::{EngineHome, Own, Subfolder, digest, kept};
 
 use crate::control::{contents, digested, timed};
 use crate::daemon::{Change, File, Kind, State, decided, filed, folder, own, text};
@@ -55,7 +56,7 @@ pub fn installed(home: EngineHome<'_>, differs: bool, files: BTreeMap<PathBuf, F
     Install { version: env!("CARGO_PKG_VERSION").to_owned(), differs, timer }
 }
 
-pub async fn install(home: &Path, daemons: &[Daemon<Keep, Scope>]) -> Result<Vec<Install>, SupervisorError> {
+pub async fn install(home: &Path, daemons: &[Daemon<Keep<Start, Restart, NonZero<u16>>, Scope>]) -> Result<Vec<Install>, SupervisorError> {
     let (here, running) = (Endpoint::Here(SYSTEM), env::current_exe()?);
     let system = daemons.iter().any(|daemon| matches!(daemon.scope, Scope::System)).then_some(Scope::System);
     let planned = stream::iter(iter::chain([Scope::User], system)).then(async |scope| {

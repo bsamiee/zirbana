@@ -12,8 +12,8 @@ use std::{io, thread};
 use rstest::rstest;
 use serde_json::json;
 use tempfile::TempDir;
-use zirbana_document::{Daemon, Name, Os, Scope};
-use zirbana_plan::{EngineHome, Keep, Own, kept};
+use zirbana_document::{Daemon, Keep, Name, Os, Restart, Scope, Start};
+use zirbana_plan::{EngineHome, Own, kept};
 use zirbana_supervisor::{Status, decode_status, files, housekeeping, prefixed, timer};
 
 use crate::support::{awaited, daemon, succeeded};
@@ -45,10 +45,7 @@ impl Drop for Loaded {
         let booted = run(self.root, "launchctl", ["bootout", &self.target]);
         let removed = run(self.root, "rm", iter::once(Path::new("-f")).chain(self.files.iter().map(PathBuf::as_path))).and_then(succeeded);
         let emptied = self.folders.iter().rev().try_for_each(|folder| run(self.root, "rmdir", [folder]).and_then(succeeded).map(drop));
-        match (booted, removed, emptied) {
-            (Ok(_), Ok(_), Ok(())) => (),
-            (booted, removed, emptied) => assert!(thread::panicking(), "the case removes {}: {booted:?} {removed:?} {emptied:?}", self.target),
-        }
+        assert!(booted.is_ok() && removed.is_ok() && emptied.is_ok() || thread::panicking(), "the case removes {}: {booted:?} {removed:?} {emptied:?}", self.target);
     }
 }
 
@@ -64,7 +61,7 @@ fn here() -> io::Result<Here> {
     Ok(Here { uid, home, own: tempfile::Builder::new().prefix("zirbana-trial-launchd-").tempdir()? })
 }
 
-fn loaded(here: &Here, domain: Domain, daemon: &Daemon<Keep, Scope>) -> io::Result<(Loaded, String, Output)> {
+fn loaded(here: &Here, domain: Domain, daemon: &Daemon<Keep<Start, Restart, NonZero<u16>>, Scope>) -> io::Result<(Loaded, String, Output)> {
     let label = format!("zirbana.{BACKEND}.local.{}", daemon.id.name());
     let rendered =
         files(Os::Macos, &prefixed(&Name::try_new(BACKEND).map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?), daemon, here.own.path()).map_err(io::Error::other)?;
@@ -79,9 +76,7 @@ fn loaded(here: &Here, domain: Domain, daemon: &Daemon<Keep, Scope>) -> io::Resu
     let folders = [folder.join("logs"), folder].into_iter().rev().filter_map(|made| fs_err::exists(&made).map(|held| (!held).then_some(made)).transpose());
     let folders = folders.collect::<io::Result<Vec<_>>>()?;
     let guard = Loaded { target: format!("{target}/{label}"), root, files: vec![file.clone(), kept(EngineHome::new(daemon.scope, here.own.path()), Own::Log { name: &label })], folders };
-    if !guard.folders.is_empty() {
-        succeeded(run(root, "mkdir", &guard.folders)?)?;
-    }
+    (!guard.folders.is_empty()).then(|| run(root, "mkdir", &guard.folders).and_then(succeeded)).transpose()?;
     let written = here.own.path().join(format!("{label}.plist"));
     fs_err::write(&written, &bytes.bytes)?;
     let owner = if root { ["-o", "root", "-g", "wheel"].as_slice() } else { [].as_slice() };
@@ -121,7 +116,7 @@ fn a_job_kept_on_failure_restarts_after_a_signal_or_a_code_and_never_after_succe
     assert!(bootstrapped.status.success(), "`launchctl bootstrap` of {label} exited {}: {}", bootstrapped.status, String::from_utf8_lossy(&bootstrapped.stderr));
     let log = kept(EngineHome::User(here.own.path()), Own::Log { name: &label });
     let counted = || Ok(fs_err::read_to_string(&log).or_else(|error| if error.kind() == io::ErrorKind::NotFound { Ok(String::new()) } else { Err(error) })?.lines().count());
-    let ran = awaited(20, counted, |ran| *ran > 1)?;
+    let ran = awaited(20, counted, |&ran| ran > 1)?;
     let reading = awaited(5, || listed(false, &label), |status| !matches!(status, Status::Running { pid: _ }))?;
     assert_eq!((ran.min(2), reading), (runs, last), "{label} running `{script}` ran {ran} times by its log, and `launchctl list` printed its last end");
     Ok(())
@@ -138,9 +133,7 @@ fn the_timer_runs_its_copy_and_once_its_engine_folder_is_gone_removes_itself_at_
     let rendered = timer(Os::Macos, EngineHome::User(home)).map_err(io::Error::other)?;
     let [(file, bytes)] = <[_; 1]>::try_from(rendered.into_iter().collect::<Vec<_>>()).map_err(|files| io::Error::other(format!("one property list, not {files:?}")))?;
     let (copy, said) = (kept(EngineHome::User(home), Own::Engine { version: VERSION }), home.join("said"));
-    for folder in [copy.parent(), file.parent()] {
-        fs_err::create_dir_all(folder.ok_or(io::ErrorKind::NotFound)?)?;
-    }
+    [copy.parent(), file.parent()].into_iter().try_for_each(|folder| fs_err::create_dir_all(folder.ok_or(io::ErrorKind::NotFound)?))?;
     fs_err::write(&copy, format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", said.display()))?;
     fs_err::set_permissions(&copy, Permissions::from_mode(0o755))?;
     fs_err::write(&file, &bytes.bytes)?;
@@ -153,7 +146,7 @@ fn the_timer_runs_its_copy_and_once_its_engine_folder_is_gone_removes_itself_at_
     fs_err::remove_dir_all(kept(EngineHome::User(home), Own::Folder))?;
     fired()?;
     let printing = || Ok(run(false, "launchctl", ["print", &format!("{target}/{label}")])?.status.code());
-    let loaded = awaited(10, printing, |code| *code != Some(0))?;
+    let loaded = awaited(10, printing, |&code| code != Some(0))?;
     let mut left = fs_err::read_dir(home)?.map(|entry| entry.map(|entry| entry.file_name())).collect::<io::Result<Vec<_>>>()?;
     left.sort();
     assert_eq!(printed, format!("tend\n--home\n{}\n", home.display()), "with its copy present {label} in {target} runs it as `tend --home <home>`");

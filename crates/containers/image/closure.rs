@@ -1,3 +1,4 @@
+use core::iter;
 use core::ops::Bound;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -9,6 +10,7 @@ use bollard::errors::Error;
 use bollard::models::{ContainerCreateBody, ContainerCreateResponse, ContainerWaitResponse, HostConfig, HostConfigLogConfig};
 use bollard::query_parameters::{AttachContainerOptions, UploadToContainerOptions};
 use futures::TryStreamExt as _;
+use futures::future::OptionFuture;
 use hmac_sha256::Hash;
 use itertools::Itertools as _;
 use nodejs_semver::Version;
@@ -78,7 +80,7 @@ impl Evaluation<'_> {
     #[expect(clippy::expect_used, reason = "RFC 8785 bytes of text alone under keys a map holds once: `serde_jcs` refuses only a number it cannot write and a repeated key")]
     pub fn key(&self) -> String {
         let Self { image, files, workdir, command } = self;
-        let files = files.iter().map(|(path, bytes)| (*path, hex::encode(Hash::hash(bytes)))).collect::<BTreeMap<_, _>>();
+        let files = files.iter().map(|(&path, bytes)| (path, hex::encode(Hash::hash(bytes)))).collect::<BTreeMap<_, _>>();
         let hashed = serde_json::json!({ "image": image, "files": files, "workdir": workdir, "command": command });
         hex::encode(Hash::hash(&serde_jcs::to_vec(&hashed).expect("an evaluation's key over text alone")))
     }
@@ -110,10 +112,10 @@ where E: From<ImageError> {
     }
 }
 
-pub(crate) fn spell_path(path: &Path) -> String { path.components().filter(|part| *part != Component::CurDir).collect::<PathBuf>().display().to_string() }
+pub(crate) fn spell_path(path: &Path) -> String { path.components().filter(|&part| part != Component::CurDir).collect::<PathBuf>().display().to_string() }
 
 pub(crate) fn join_within(from: &str, relative: &str) -> Result<String, ImageError> {
-    let path = Path::new(from).join(relative).components().filter(|part| *part != Component::CurDir).collect::<PathBuf>();
+    let path = Path::new(from).join(relative).components().filter(|&part| part != Component::CurDir).collect::<PathBuf>();
     match path.normalize_lexically() {
         Ok(normal) if normal.is_relative() => Ok(normal.display().to_string()),
         Ok(_) | Err(NormalizeError { .. }) => Err(ImageError::Escapes { path }),
@@ -141,75 +143,76 @@ pub(crate) fn find_present(root: &str, names: &[&str], snapshot: &BTreeMap<Strin
     names.iter().map(|name| join(root, name)).filter(held).collect()
 }
 
-pub(crate) fn reach<N>(start: N, edges: &BTreeMap<N, BTreeSet<N>>) -> BTreeSet<N>
+pub(crate) fn reach<N>(start: &N, edges: &BTreeMap<N, BTreeSet<N>>) -> BTreeSet<N>
 where N: Ord + Clone {
-    let mut reached = BTreeSet::new();
-    let mut next = vec![start];
-    while let Some(folder) = next.pop() {
-        next.extend(edges.get(&folder).into_iter().flatten().filter(|target| !reached.contains(*target)).cloned());
-        reached.insert(folder);
-    }
-    reached
+    let mut seen = BTreeSet::from([start]);
+    let mut pending = vec![start];
+    iter::from_fn(|| {
+        let folder = pending.pop()?;
+        pending.extend(edges.get(folder).into_iter().flatten().filter(|&target| seen.insert(target)));
+        Some(folder.clone())
+    })
+    .collect()
 }
 
 pub async fn evaluate(docker: &Docker, home: EngineHome<'_>, evaluation: Evaluation<'_>) -> Result<Vec<u8>, NEVec<ImageError>> {
     let key = evaluation.key();
     let stored = kept(home, Own::Reading { key: &key });
     match fs_err::tokio::read(&stored).await {
-        Ok(held) => return Ok(held),
-        Err(absent) if absent.kind() == io::ErrorKind::NotFound => {}
-        Err(failed) => return Err(ImageError::from(failed).into()),
-    }
-    let Evaluation { image, files, workdir, command } = evaluation;
-    let archive = archived(files.into_iter().map(|(path, bytes)| (Path::new(REPO).join(path), 0o644, 0, 0, bytes))).map_err(ImageError::from)?;
-    if gone(docker.inspect_image(image).await).map_err(ImageError::from)?.is_none() {
-        pull(docker, image, None, None).await?;
-    }
-    let host_config = HostConfig { log_config: Some(HostConfigLogConfig { typ: Some("none".to_owned()), config: None }), ..HostConfig::default() };
-    let body = ContainerCreateBody {
-        image: Some(image.to_owned()),
-        cmd: Some(command.clone()),
-        working_dir: Some(workdir),
-        labels: Some(labels(&Project::Helper)),
-        host_config: Some(host_config),
-        ..ContainerCreateBody::default()
-    };
-    let ContainerCreateResponse { id, warnings } = docker.create_container(None, body).await.map_err(ImageError::from)?;
-    warned(&id, warnings);
-    let contained = async {
-        let root = UploadToContainerOptions { path: "/".to_owned(), ..UploadToContainerOptions::default() };
-        docker.upload_to_container(&id, Some(root), body_full(archive.into())).await?;
-        let attached = AttachContainerOptions { stream: true, stdout: true, stderr: true, ..AttachContainerOptions::default() };
-        let AttachContainerResults { output, input: _ } = docker.attach_container(&id, Some(attached)).await?;
-        docker.start_container(&id, None).await?;
-        let (printed, said) = output
-            .try_fold((Vec::new(), Vec::new()), async |(mut printed, mut said), part| {
+        Ok(held) => Ok(held),
+        Err(absent) if absent.kind() == io::ErrorKind::NotFound => {
+            let Evaluation { image, files, workdir, command } = evaluation;
+            let archive = archived(files.into_iter().map(|(path, bytes)| (Path::new(REPO).join(path), 0o644, 0, 0, bytes))).map_err(ImageError::from)?;
+            let missing = gone(docker.inspect_image(image).await).map_err(ImageError::from)?.is_none();
+            OptionFuture::from(missing.then(|| pull(docker, image, None, None))).await.transpose()?;
+            let host_config = HostConfig { log_config: Some(HostConfigLogConfig { typ: Some("none".to_owned()), config: None }), ..HostConfig::default() };
+            let body = ContainerCreateBody {
+                image: Some(image.to_owned()),
+                cmd: Some(command.clone()),
+                working_dir: Some(workdir),
+                labels: Some(labels(&Project::Helper)),
+                host_config: Some(host_config),
+                ..ContainerCreateBody::default()
+            };
+            let ContainerCreateResponse { id, warnings } = docker.create_container(None, body).await.map_err(ImageError::from)?;
+            warned(&id, warnings);
+            let accumulate = async |(mut printed, mut said): (Vec<u8>, Vec<u8>), part| {
                 match part {
                     LogOutput::StdOut { message } => printed.extend_from_slice(&message),
                     LogOutput::StdErr { message } => said.extend_from_slice(&message),
                     LogOutput::StdIn { message: _ } | LogOutput::Console { message: _ } => {}
                 }
                 Ok((printed, said))
-            })
-            .await?;
-        let code = match docker.wait_container(&id, None).try_next().await {
-            Ok(Some(ContainerWaitResponse { status_code, error: _ })) => status_code,
-            Err(Error::DockerContainerWaitError { error: _, code }) => code,
-            Ok(None) => return Err(ImageError::Unanswered { subject: id.clone() }),
-            Err(failed) => return Err(failed.into()),
-        };
-        if code == 0 {
-            return Ok(printed);
+            };
+            let contained = async {
+                let root = UploadToContainerOptions { path: "/".to_owned(), ..UploadToContainerOptions::default() };
+                docker.upload_to_container(&id, Some(root), body_full(archive.into())).await?;
+                let attached = AttachContainerOptions { stream: true, stdout: true, stderr: true, ..AttachContainerOptions::default() };
+                let AttachContainerResults { output, input: _ } = docker.attach_container(&id, Some(attached)).await?;
+                docker.start_container(&id, None).await?;
+                let (printed, said) = output.try_fold((Vec::new(), Vec::new()), accumulate).await?;
+                let code = match docker.wait_container(&id, None).try_next().await {
+                    Ok(Some(ContainerWaitResponse { status_code, error: _ })) => Ok(status_code),
+                    Err(Error::DockerContainerWaitError { error: _, code }) => Ok(code),
+                    Ok(None) => Err(ImageError::Unanswered { subject: id.clone() }),
+                    Err(failed) => Err(failed.into()),
+                }?;
+                if code == 0 {
+                    Ok(printed)
+                } else {
+                    let line = command.iter().map(String::as_str).map(quote).join(" ");
+                    Err(ImageError::Exited { at: At::Container(image.to_owned()), command: line, status: code, said: String::from_utf8_lossy_owned(said) })
+                }
+            };
+            let printed = Validated::from(contained.await).map2(Validated::from(discarded(docker, &id).await.map_err(ImageError::from)), |stdout, ()| stdout).ok()?;
+            let writing = task::spawn_blocking(move || -> Result<Vec<u8>, ImageError> {
+                zirbana_docker::staged(&stored, 0o644, printed.as_slice())?;
+                Ok(printed)
+            });
+            Ok(writing.await.map_err(io::Error::from).map_err(ImageError::from)??)
         }
-        let line = command.iter().map(|word| quote(word)).join(" ");
-        Err(ImageError::Exited { at: At::Container(image.to_owned()), command: line, status: code, said: String::from_utf8_lossy_owned(said) })
-    };
-    let printed = Validated::from(contained.await).map2(Validated::from(discarded(docker, &id).await.map_err(ImageError::from)), |stdout, ()| stdout).ok()?;
-    let writing = task::spawn_blocking(move || -> Result<Vec<u8>, ImageError> {
-        zirbana_docker::staged(&stored, 0o644, printed.as_slice())?;
-        Ok(printed)
-    });
-    Ok(writing.await.map_err(io::Error::from).map_err(ImageError::from)??)
+        Err(failed) => Err(ImageError::from(failed).into()),
+    }
 }
 
 // --- [COMPOSITION] ---------------------------------------------------------------------

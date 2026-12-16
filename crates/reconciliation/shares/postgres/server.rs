@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use futures::future::{self, OptionFuture};
-use futures::stream::{self, StreamExt as _};
+use futures::stream::{self, StreamExt as _, TryStreamExt as _};
 use itertools::Itertools as _;
 use jiff::SignedDuration;
 use nonempty_collections::NEVec;
@@ -66,19 +66,15 @@ pub async fn observed(instance: &Instance<'_>, wanted: &[Wanted<'_>], bound: Non
     }
     async fn probed(address: Address<'_>, instance: &Instance<'_>, role: String, can: bool) -> Result<(String, Login), SharesError> {
         let password = instance.credentials.get(&role).and_then(|words| words.get(&Generated::Password)).copied();
-        let tried = match (can, password) {
-            (false, _) => return Ok((role, Login::Retired)),
-            (true, None) => return Ok((role, Login::Refused)),
-            (true, Some(password)) => connected(address.pooler, &role, password, SUPERUSER).await,
-        };
-        let login = match tried {
-            Ok(probe) => probe.close().await.map(|()| Login::Passed).map_err(refused(&role, SUPERUSER))?,
-            Err(failed) => {
-                let SharesError::Postgres { call: _, source: sqlx::Error::Database(answer) } = &failed else { return Err(failed) };
-                let wrong = answer.code().is_some_and(|code| code == "08P01");
-                wrong.then_some(Login::Refused).ok_or(failed)?
-            }
-        };
+        let login = match (can, password) {
+            (false, _) => Ok(Login::Retired),
+            (true, None) => Ok(Login::Refused),
+            (true, Some(password)) => match connected(address.pooler, &role, password, SUPERUSER).await {
+                Ok(probe) => probe.close().await.map(|()| Login::Passed).map_err(refused(&role, SUPERUSER)),
+                Err(SharesError::Postgres { call: _, source: sqlx::Error::Database(answer) }) if answer.code().as_deref() == Some("08P01") => Ok(Login::Refused),
+                Err(failed) => Err(failed),
+            },
+        }?;
         Ok((role, login))
     }
     async fn inside(address: Address<'_>, spelling: &str) -> Result<Database, SharesError> {
@@ -299,10 +295,15 @@ pub async fn carried(instance: &Instance<'_>, steps: &[Step]) -> Result<(), NEVe
             Session::Migrator { database, role, password, texts, comment } => {
                 let on = refused(&role, database);
                 let mut connection = connected(address.server, &role, password, database).await?;
-                let mut transaction = connection.begin().await.map_err(&on)?;
-                for text in texts {
-                    sqlx::raw_sql(AssertSqlSafe(text)).execute(&mut *transaction).await.map_err(&on)?;
-                }
+                let transaction = connection.begin().await.map_err(&on)?;
+                let mut transaction = stream::iter(texts)
+                    .map(Ok)
+                    .try_fold(transaction, async |mut held, text| {
+                        sqlx::raw_sql(AssertSqlSafe(text)).execute(&mut *held).await?;
+                        Ok(held)
+                    })
+                    .await
+                    .map_err(&on)?;
                 issued(&mut transaction, comment).await.map_err(&on)?;
                 transaction.commit().await.map_err(&on)?;
                 connection.close().await.map_err(on)
@@ -318,10 +319,7 @@ pub async fn carried(instance: &Instance<'_>, steps: &[Step]) -> Result<(), NEVe
     }
     let sessions = steps.iter().map(|step| session(instance, step)).collect::<Validated<Vec<_>, _>>();
     let (address, sessions) = Address::new(instance).map2(sessions, |found, built| (found, built)).ok()?;
-    for each in sessions {
-        run(address, each).await?;
-    }
-    Ok(())
+    stream::iter(sessions).map(Ok).try_for_each(|each| run(address, each)).await.map_err(NEVec::new)
 }
 
 pub async fn read(folder: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>, SharesError> {
@@ -350,10 +348,15 @@ pub(super) async fn connected(port: NonZero<u16>, role: &str, password: &SecretS
 
 pub(super) async fn administered(address: Address<'_>, database: &str, statements: Vec<QueryScalar<'_, Postgres, String, PgArguments>>) -> Result<(), SharesError> {
     let on = refused(SUPERUSER, database);
-    let mut connection = connected(address.server, SUPERUSER, address.password, database).await?;
-    for statement in statements {
-        issued(&mut connection, statement).await.map_err(&on)?;
-    }
+    let connection = connected(address.server, SUPERUSER, address.password, database).await?;
+    let connection = stream::iter(statements)
+        .map(Ok)
+        .try_fold(connection, async |mut held, statement| {
+            issued(&mut held, statement).await?;
+            Ok(held)
+        })
+        .await
+        .map_err(&on)?;
     connection.close().await.map_err(on)
 }
 

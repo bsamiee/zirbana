@@ -8,7 +8,7 @@ use std::io;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
-use futures::{StreamExt as _, future, stream};
+use futures::{FutureExt as _, StreamExt as _, future, stream};
 use itertools::Itertools as _;
 use jiff::Timestamp;
 use nonempty_collections::NEVec;
@@ -17,7 +17,7 @@ use zirbana_docker::{Docker, DockerError, cleared, endpoint, local, observe_expi
 use zirbana_document::{SYSTEM, Scope};
 use zirbana_image::{Entry, ImageError, read_entries, read_snapshots, remove_snapshots};
 use zirbana_plan::{EngineHome, Own, Subfolder, kept};
-use zirbana_supervisor::{Endpoint, State, Trim, held, housekeeping, tidied, timed, trimmed};
+use zirbana_supervisor::{Endpoint, Trim, held, housekeeping, tidied, timed, trimmed};
 
 use crate::host::{processors, tried};
 use crate::{DeploymentError, DriverError};
@@ -27,47 +27,51 @@ use crate::{DeploymentError, DriverError};
 pub async fn sweep(scope: Scope, home: Option<&Path>) -> Result<(), DeploymentError> {
     let home = home.map_or(EngineHome::System, |home| EngineHome::new(scope, home));
     let bound = processors()?;
-    let Some(_lock) = locked(home).await? else { return Ok(()) };
-    let (docker, unreached) = match local(SYSTEM, home).await {
-        Ok(docker) => (docker, None),
-        Err(unreached) => (None, Some(unreached)),
-    };
-    let outcome = tidy(docker.as_ref(), home, bound).await;
-    let failed = iter::chain(outcome.err().into_iter().flatten(), unreached.map(DriverError::from)).collect::<Vec<_>>();
-    NEVec::try_from_vec(failed).map_or(Ok(()), |failed| Err(DeploymentError::Driver(failed)))
+    match locked(home).await? {
+        None => Ok(()),
+        Some(_lock) => {
+            let (docker, unreached) = match local(SYSTEM, home).await {
+                Ok(docker) => (docker, None),
+                Err(unreached) => (None, Some(unreached)),
+            };
+            let outcome = tidy(docker.as_ref(), home, bound).await;
+            let failed = iter::chain(outcome.err().into_iter().flatten(), unreached.map(DriverError::from)).collect::<Vec<_>>();
+            NEVec::try_from_vec(failed).map_or(Ok(()), |failed| Err(DeploymentError::Driver(failed)))
+        }
+    }
 }
 
 pub(crate) async fn tended(home: &Path, bound: NonZero<usize>) {
     let home = EngineHome::User(home);
-    match timed(Endpoint::Here(SYSTEM), Scope::User, &housekeeping(home)).await {
-        Ok(Some(State::Loaded | State::Unloaded)) => return,
-        Ok(None) => (),
-        Err(unread) => tracing::warn!(error = %Report::new(unread), "no supervisor answered whether it runs the timer, so this command sweeps in its place"),
-    }
-    let _lock = match locked(home).await {
-        Ok(Some(lock)) => lock,
-        Ok(None) => return,
-        Err(unlocked) => {
-            tracing::warn!(error = %Report::new(unlocked), "the sweep before this command leaves the engine's folder to the next one");
-            return;
-        }
-    };
-    let docker = local(SYSTEM, home).await.unwrap_or_else(|unreached| {
-        tracing::warn!(error = %Report::new(unreached), "the sweep before this command leaves Docker's objects to the next one");
+    let timer = timed(Endpoint::Here(SYSTEM), Scope::User, &housekeeping(home)).await.unwrap_or_else(|unread| {
+        tracing::warn!(error = %Report::new(unread), "no supervisor answered whether it runs the timer, so this command sweeps in its place");
         None
     });
-    if let Err(failed) = tidy(docker.as_ref(), home, bound).await {
-        failed.iter().for_each(|failure| tracing::warn!(error = %Report::new(failure), "the sweep before this command leaves this to the next one, and the command acts"));
-    }
+    let lock = future::OptionFuture::from(timer.is_none().then(|| locked(home)))
+        .await
+        .transpose()
+        .unwrap_or_else(|unlocked| {
+            tracing::warn!(error = %Report::new(unlocked), "the sweep before this command leaves the engine's folder to the next one");
+            None
+        })
+        .flatten();
+    future::OptionFuture::from(lock.map(async |_lock| {
+        let docker = local(SYSTEM, home).await.unwrap_or_else(|unreached| {
+            tracing::warn!(error = %Report::new(unreached), "the sweep before this command leaves Docker's objects to the next one");
+            None
+        });
+        tidy(docker.as_ref(), home, bound).await.err().into_iter().flatten().for_each(|failure| {
+            tracing::warn!(error = %Report::new(failure), "the sweep before this command leaves this to the next one, and the command acts");
+        });
+    }))
+    .await;
 }
 
 async fn locked(home: EngineHome<'_>) -> Result<Option<fs_err::File>, DeploymentError> {
     let lock = kept(home, Own::TendLock);
     let taken = task::spawn_blocking(move || -> Result<Option<fs_err::File>, DeploymentError> {
         let held = tried(&lock, fs_err::File::try_lock)?;
-        if held.is_none() {
-            tracing::info!(lock = %lock.display(), "another sweep holds the lock, so this one leaves the folder to it");
-        }
+        held.is_none().then(|| tracing::info!(lock = %lock.display(), "another sweep holds the lock, so this one leaves the folder to it"));
         Ok(held)
     });
     taken.await.map_err(io::Error::from)?
@@ -94,14 +98,10 @@ async fn tidy(docker: Option<&Docker>, home: EngineHome<'_>, bound: NonZero<usiz
         let failed = tidying.err().into_iter().flatten().map(DriverError::from).chain(clearing.err().into_iter().flatten().map(DriverError::from));
         NEVec::try_from_vec(failed.chain(unrooting.into_iter().filter_map(Result::err)).collect()).map_or(Ok(()), Err)
     };
-    let sweeping = async {
-        let Some(docker) = docker else {
-            tracing::info!(socket = %endpoint(SYSTEM, home).display(), "Docker does not run, so its objects wait for a sweep that finds it running");
-            return Ok(());
-        };
-        let (mut seen, unread) = observe_expiry(docker, home, bound).await?;
+    let sweeping = future::OptionFuture::from(docker.map(async |client| {
+        let (mut seen, unread) = observe_expiry(client, home, bound).await?;
         let renewals = stream::iter(renewing(&seen.containers))
-            .map(async |(container, id)| Ok::<_, NEVec<DockerError>>(renewed(docker, &kept(home, Own::Deadline { id }), container, now).await?.map(|record| (id.to_owned(), record))))
+            .map(async |(container, id)| Ok::<_, NEVec<DockerError>>(renewed(client, &kept(home, Own::Deadline { id }), container, now).await?.map(|record| (id.to_owned(), record))))
             .buffer_unordered(bound.get())
             .collect::<Vec<_>>()
             .await;
@@ -110,10 +110,16 @@ async fn tidy(docker: Option<&Docker>, home: EngineHome<'_>, bound: NonZero<usiz
         tracing::info!(deadlines = seen.deadlines.len(), unrenewed = unrenewed.len(), "renewed expiring containers by their traffic");
         let removing = swept(&seen, now);
         tracing::info!(containers = removing.containers.len(), networks = removing.networks.len(), volumes = removing.volumes.len(), deadlines = removing.deadlines.len(), "sweeping");
-        let removals = cleared(docker, home, removing, bound).await;
+        let removals = cleared(client, home, removing, bound).await;
         let failed = iter::chain(unread, unrenewed.into_iter().flatten()).chain(removals.err().into_iter().flatten()).collect::<Vec<_>>();
         NEVec::try_from_vec(failed).map_or(Ok(()), Err)
-    };
+    }))
+    .map(|result| {
+        result.unwrap_or_else(|| {
+            tracing::info!(socket = %endpoint(SYSTEM, home).display(), "Docker does not run, so its objects wait for a sweep that finds it running");
+            Ok(())
+        })
+    });
     let (folder, objects) = future::join(trimming, sweeping).await;
     let failed = iter::chain(folder.err().into_iter().flatten(), objects.err().into_iter().flatten().map(DriverError::from)).collect::<Vec<_>>();
     NEVec::try_from_vec(failed).map_or(Ok(()), Err)

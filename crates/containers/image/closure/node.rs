@@ -98,10 +98,6 @@ struct Snapshot {
     optional_dependencies: BTreeMap<String, Dependency>,
 }
 
-impl Snapshot {
-    fn targets(&self) -> impl Iterator<Item = (&str, &str)> { iter::chain(&self.dependencies, &self.optional_dependencies).filter_map(|(name, reference)| Some((name.as_str(), reference.version()?))) }
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Manifest {
@@ -154,7 +150,7 @@ pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Resul
     ];
     const FILES: [&str; 9] = ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", ".npmrc", ".pnpmfile.cjs", ".pnpmfile.mjs", "patches", "tsconfig.json", "tsconfig.base.json"];
     fn manifest(path: String, snapshot: &BTreeMap<String, Vec<u8>>) -> Result<Option<(String, Manifest)>, ImageError> {
-        match snapshot.get(&path).map(|bytes| serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(bytes))) {
+        match snapshot.get(&path).map(|bytes| zirbana_document::read(bytes)) {
             Some(Ok(manifest)) => Ok(Some((path, manifest))),
             Some(Err(source)) => Err(ImageError::Json { input: Input::File(PathBuf::from(path)), source }),
             None => Ok(None),
@@ -227,13 +223,14 @@ pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Resul
     let packages = lock.packages.iter().filter(|(key, _)| !lock.snapshots.contains_key(*key)).map(|(key, held)| (key, &held.shared, held.snapshots.as_slice()));
     let legacy = lock.snapshots.iter().map(|(key, held)| (key, held, [].as_slice()));
     let directories = packages.chain(legacy).filter(|(key, _, _)| matches!(resolution(key), Some(Resolution::Directory { directory: _ }))).map(|(key, shared, variants)| {
-        let targets = iter::chain([shared], variants).flat_map(Snapshot::targets).map(|(name, version)| keyed(name, version, &root));
+        let listed = iter::chain([shared], variants).flat_map(|Snapshot { dependencies, optional_dependencies }| iter::chain(dependencies, optional_dependencies));
+        let targets = listed.filter_map(|(name, reference)| Some(keyed(name, reference.version()?, &root)));
         Ok((Node::Key(key.clone()), targets.collect::<Result<BTreeSet<_>, ImageError>>()?))
     });
     let edges = projects.chain(directories).collect::<Result<BTreeMap<_, _>, ImageError>>()?;
     let app = Node::Folder(folder.clone());
     edges.contains_key(&app).ok_or_else(|| ImageError::Unlisted { folder: PathBuf::from(&folder), root: PathBuf::from(&root) })?;
-    let reached = reach(app, &edges);
+    let reached = reach(&app, &edges);
     let sources = reached.iter().filter_map(|node| match node {
         Node::Folder(at) => Some(at.clone()),
         Node::Key(_) => None,
@@ -290,12 +287,12 @@ pub(crate) fn read(folder: &Path, snapshot: &BTreeMap<String, Vec<u8>>) -> Resul
         (Some((name, Some(version), OnFail::Warn | OnFail::Error | OnFail::Download)), _) if name == "pnpm" => {
             let range = Range::parse(&version).map_err(|SemverError| unmanaged(PackageManagerField::DevEngines))?;
             let held = recorded.filter(|locked| range.satisfies(locked)).or_else(|| exact(&version));
-            held.ok_or_else(|| ImageError::Unsatisfied { path: PathBuf::from(&path), tool: Tool::Pnpm, range: Box::new(range) })?
+            held.ok_or_else(|| ImageError::Unsatisfied { path: PathBuf::from(&path), tool: Tool::Pnpm, range: Box::new(range) })
         }
-        (Some((_, _, OnFail::Ignore | OnFail::Warn | OnFail::Error | OnFail::Download)), _) => return Err(unmanaged(PackageManagerField::DevEngines)),
-        (None, Some(written)) => written.strip_prefix("pnpm@").and_then(exact).ok_or_else(|| unmanaged(PackageManagerField::PackageManager))?,
-        (None, None) => return Err(unmanaged(PackageManagerField::PackageManager)),
-    };
+        (Some((_, _, OnFail::Ignore | OnFail::Warn | OnFail::Error | OnFail::Download)), _) => Err(unmanaged(PackageManagerField::DevEngines)),
+        (None, Some(written)) => written.strip_prefix("pnpm@").and_then(exact).ok_or_else(|| unmanaged(PackageManagerField::PackageManager)),
+        (None, None) => Err(unmanaged(PackageManagerField::PackageManager)),
+    }?;
     let images = Images { build: image, run: image, manager: Some(manager) };
     let members = edges.keys().filter_map(|member| match member {
         Node::Folder(at) if *at != root && !folders.contains(at) => Some(join(at, "package.json")),

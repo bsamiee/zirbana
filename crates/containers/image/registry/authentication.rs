@@ -70,7 +70,10 @@ where B: AsRef<[u8]> {
     let held = config.auths.get(&host);
     let pulled = |sent: Option<&Credential>| -> Result<Next<'held>, Unread<'answer>> {
         let stated = HeaderName::from_static("docker-content-digest");
-        let ((Some(found), _) | (None, Some(Ok(found)))) = (reference.digest(), headers.get(&stated).map(HeaderValue::to_str)) else { return Err(Unread::Digestless { header: stated }) };
+        let found = match (reference.digest(), headers.get(&stated).map(HeaderValue::to_str)) {
+            (Some(found), _) | (None, Some(Ok(found))) => Ok(found),
+            (None, None | Some(Err(ToStrError { .. }))) => Err(Unread::Digestless { header: stated }),
+        }?;
         let digest = found.parse::<Digest>().map_err(|source| Unread::Undigested { found: found.to_owned(), source })?;
         let signer = sent.map(|credential| RegistryAuth { host: host.clone(), credential: credential.clone() });
         Ok(Next::Authenticated(match signer {
@@ -91,7 +94,7 @@ where B: AsRef<[u8]> {
         let (parsed, unparsed): (Vec<ChallengeRef<'_>>, Vec<parser::Error<'_>>) = texts.into_iter().flat_map(ChallengeParser::new).partition_result();
         let realms = parsed.iter().filter(|challenge| challenge.scheme.eq_ignore_ascii_case("Bearer")).filter_map(|challenge| {
             let realm = challenge.params.iter().find(|(name, _)| name.eq_ignore_ascii_case("realm"))?.1.to_unescaped();
-            let scoped = challenge.params.iter().filter(|(name, _)| ["service", "scope"].iter().any(|kept| name.eq_ignore_ascii_case(kept)));
+            let scoped = challenge.params.iter().filter(|(name, _)| name.eq_ignore_ascii_case("service") || name.eq_ignore_ascii_case("scope"));
             Some(Url::parse_with_params(&realm, scoped.map(|(name, value)| (*name, value.to_unescaped()))).map_err(|source| Unparsed::Realm { realm, source }))
         });
         let (urls, unrealmed): (Vec<Url>, Vec<Unparsed<'_>>) = realms.partition_result();
@@ -107,7 +110,7 @@ where B: AsRef<[u8]> {
     };
     match (asked, answer.status()) {
         (Ask::Token { url, credential }, StatusCode::OK) => {
-            let granted: Granted = serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(answer.body().as_ref())).map_err(|source| Unread::Undecoded { source })?;
+            let granted: Granted = zirbana_document::read(answer.body().as_ref()).map_err(|source| Unread::Undecoded { source })?;
             let (Granted::Token { token } | Granted::Access { access_token: token }) = granted;
             Ok(Next::Ask(Ask::Manifest { authorization: Some(Authorization::Bearer { token, url: url.clone(), credential: *credential }) }))
         }

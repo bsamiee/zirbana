@@ -22,7 +22,7 @@ fn unlocked(definition: &str, unit: &str) -> io::Result<(Result<ExitCode, TryFro
     fs_err::write(root.path().join("backend.ts"), definition.replace("<version>", env!("CARGO_PKG_VERSION")))?;
     let output = Command::new(env!("CARGO_BIN_FILE_ZIRBANA_CLI_zirbana"))
         .args(["unlock", unit])
-        .current_dir(root.path())
+        .current_dir(&root)
         .env("HOME", home.path())
         .env_remove("ZIRBANA_LOG")
         .env_remove(zirbana_document::cloudflare::TOKEN)

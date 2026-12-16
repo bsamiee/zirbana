@@ -10,11 +10,12 @@ use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region, RequestChecksumCa
 use aws_sdk_s3::primitives::ByteStreamError;
 use aws_smithy_http_client::tls::Provider;
 use aws_smithy_http_client::tls::rustls_provider::CryptoMode;
+use futures::{StreamExt as _, TryStreamExt as _, stream};
 use http_body_util::BodyExt as _;
 use hyper::body::Bytes;
 use hyper::{Method, Request, StatusCode};
 use hyper_rustls::HttpsConnectorBuilder;
-use hyper_util::client::legacy::Client as Hyper;
+use hyper_util::client::legacy;
 use hyper_util::rt::TokioExecutor;
 use jiff::Timestamp;
 use rand::RngExt as _;
@@ -62,7 +63,7 @@ enum Untried {
     #[error(transparent)]
     Version(#[from] semver::Error),
     #[error(transparent)]
-    Request(#[from] hyper_util::client::legacy::Error),
+    Request(#[from] legacy::Error),
     #[error(transparent)]
     Body(#[from] hyper::Error),
     #[error(transparent)]
@@ -102,7 +103,7 @@ fn state(backend: &Name) -> Result<Own, Untried> {
 async fn cloudflare(method: Method, path: &str, body: String) -> Result<(), Untried> {
     const API: &str = "https://api.cloudflare.com/client/v4";
     let token = variable("CLOUDFLARE_API_TOKEN")?;
-    let client = Hyper::builder(TokioExecutor::new()).build::<_, String>(HttpsConnectorBuilder::new().with_native_roots()?.https_only().enable_http1().build());
+    let client = legacy::Client::builder(TokioExecutor::new()).build::<_, String>(HttpsConnectorBuilder::new().with_native_roots()?.https_only().enable_http1().build());
     let url = format!("{API}{path}");
     let request = Request::builder().method(method.clone()).uri(&url).header("authorization", format!("Bearer {token}")).header("content-type", "application/json");
     let answer = client.request(request.body(body)?).await?;
@@ -122,9 +123,13 @@ async fn unmade(own: &Own) -> Result<(), Untried> {
 }
 
 async fn removed(store: &Store, own: &Own, backend: &Name) -> Result<(), Untried> {
-    for object in store.list(&format!("{backend}/")).await? {
-        own.client.delete_object().bucket(&own.bucket).key(object).send().await.map_err(aws_sdk_s3::Error::from).map_err(Box::new)?;
-    }
+    stream::iter(store.list(&format!("{backend}/")).await?)
+        .then(async |object| {
+            own.client.delete_object().bucket(&own.bucket).key(object).send().await.map_err(aws_sdk_s3::Error::from).map_err(Box::new)?;
+            Ok::<(), Untried>(())
+        })
+        .try_collect::<()>()
+        .await?;
     Ok(())
 }
 
@@ -161,21 +166,21 @@ async fn on_r2_two_runs_at_once_hold_one_lock_and_each_object_sits_sealed_to_the
         let unwritten = store.open(&object(&backend, &unit, ObjectKind::History(Timestamp::now())), &root).await?;
         let held = store.list(&format!("{backend}/{unit}/")).await?;
         let (winner, refused) = match raced {
-            (Ok(holding), lost @ Err(_)) => (holding, (&ann, lost)),
-            (lost @ Err(_), Ok(holding)) => (holding, (&bob, lost)),
+            (Ok(holding), lost @ Err(_)) => Ok((holding, (&ann, lost))),
+            (lost @ Err(_), Ok(holding)) => Ok((holding, (&bob, lost))),
             (Ok(one), Ok(other)) => {
                 store.release(one).await?;
                 store.release(other).await?;
-                return Err::<_, Untried>(Untried::Doubled);
+                Err(Untried::Doubled)
             }
-            (Err(one), Err(_)) => return Err(one.into()),
-        };
+            (Err(one), Err(_)) => Err(one.into()),
+        }?;
         let unheld = store.unlock(unit.clone()).await?.transpose()?;
         let next = store.lock(unit.clone(), &carl).await?;
         let outdated = store.release(winner).await;
         store.release(next).await?;
         let left = store.list(&format!("{backend}/")).await?;
-        Ok((refused, late, at_rest, read, foreign, unwritten, held, unheld, outdated, left))
+        Ok::<_, Untried>((refused, late, at_rest, read, foreign, unwritten, held, unheld, outdated, left))
     })
     .await;
     let cleaned = removed(&store, &own, &backend).await;
@@ -217,7 +222,7 @@ async fn unlock_removes_a_crashed_run_s_lock_on_r2_and_prints_its_holder_then_fi
     fs_err::tokio::write(root.path().join("backend.ts"), definition).await?;
     let unlocking = async || {
         let mut unlock = Command::new(engine.as_std_path());
-        unlock.args(["unlock", "environment/production"]).current_dir(root.path()).env("CLOUDFLARE_API_TOKEN", &token).env_remove("ZIRBANA_LOG");
+        unlock.args(["unlock", "environment/production"]).current_dir(&root).env("CLOUDFLARE_API_TOKEN", &token).env_remove("ZIRBANA_LOG");
         let output = unlock.stdin(Stdio::null()).output().await?;
         let (stdout, stderr) = (String::from_utf8_lossy(&output.stdout).into_owned(), String::from_utf8_lossy(&output.stderr).into_owned());
         io::Result::Ok((output.status.code(), stdout, stderr))
@@ -278,7 +283,7 @@ async fn a_named_plan_checks_its_store_on_r2_and_refuses_one_the_token_does_not_
     const PINNED: &str = "sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
     let (doppler, token, backend) = (variable("DOPPLER_TOKEN")?, variable("CLOUDFLARE_API_TOKEN")?, backend()?);
     let own = state(&backend)?;
-    let client = Hyper::builder(TokioExecutor::new()).build::<_, String>(HttpsConnectorBuilder::new().with_native_roots()?.https_only().enable_http1().build());
+    let client = legacy::Client::builder(TokioExecutor::new()).build::<_, String>(HttpsConnectorBuilder::new().with_native_roots()?.https_only().enable_http1().build());
     let called = async |method: Method, path: &str, body: Value| {
         let url = format!("{API}{path}");
         let request = Request::builder().method(method.clone()).uri(&url).header("authorization", format!("Bearer {doppler}")).header("content-type", "application/json");

@@ -23,9 +23,9 @@ impl Slots {
         let from = Offset::UTC.to_datetime(at);
         let nearest = |forward: bool| {
             let step = if forward { 1 } else { -1 };
-            from.date().series(Span::new().days(step)).take(3000).take_while(|day| (1..=5000).contains(&day.year())).filter(|day| named(*day)).find_map(|day| {
+            from.date().series(Span::new().days(step)).take(3000).take_while(|day| (1..=5000).contains(&day.year())).filter(|&day| named(day)).find_map(|day| {
                 let slots = times.iter().map(move |&(hour, minute)| day.at(hour, minute, 0, 0));
-                let ahead = slots.filter(move |slot| (*slot > from) == forward);
+                let ahead = slots.filter(move |&slot| (slot > from) == forward);
                 ahead.min_by_key(move |slot| slot.duration_since(from).abs())
             })
         };

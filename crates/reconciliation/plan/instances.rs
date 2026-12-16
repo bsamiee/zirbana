@@ -36,7 +36,7 @@ pub enum Hosting {
 
 #[must_use]
 pub fn form(document: &Document, environment: &Environment, served: Served) -> Option<Form> {
-    iter::chain(&environment.forms, &document.forms).find(|stated| zirbana_document::hosted(**stated).serves == served).copied()
+    iter::chain(&environment.forms, &document.forms).copied().find(|&stated| zirbana_document::hosted(stated).serves == served)
 }
 
 pub(crate) fn landed<'environment>(
@@ -47,7 +47,7 @@ pub(crate) fn landed<'environment>(
 ) -> (impl Iterator<Item = ((Category, Member), Option<&'environment zirbana_document::Instance>, Vec<Share>)>, Vec<Refusal>) {
     let keyed = |category: Category| serving(members, interface(category).instance.0);
     let written = written.iter().map(|instance| (keyed(Category::from(instance.part)), instance)).collect::<Vec<_>>();
-    let unserving = grouped::<_, _, Vec<_>>(written.iter().filter(|(_, instance)| instance.serves.is_none()).map(|(key, instance)| (*key, [*instance])));
+    let unserving = grouped::<_, _, Vec<_>>(written.iter().filter(|(_, instance)| instance.serves.is_none()).map(|&(key, instance)| (key, [instance])));
     let second = unserving.values().flat_map(|held| held.iter().skip(1)).map(|instance| (Subject::from(&instance.id), By::Second));
     let queued = written.iter().filter(|(_, instance)| instance.serves.iter().flatten().any(|serve| matches!(serve, Serve::Queue(_))));
     let queued = queued.map(|(_, instance)| (Subject::from(&instance.id), By::Homed));
@@ -60,20 +60,18 @@ pub(crate) fn landed<'environment>(
     };
     let landing = shares.into_iter().map(|(category, share)| {
         let at = keyed(category);
-        let taking = written.iter().filter(|(key, instance)| *key == at && names(instance, &share.owner)).map(|(_, instance)| *instance).collect::<Vec<_>>();
+        let taking = written.iter().copied().filter(|&(key, instance)| key == at && names(instance, &share.owner)).map(|(_, instance)| instance).collect::<Vec<_>>();
         match &taking {
             [_, _, ..] => {
                 let by = taking.iter().map(|instance| Subject::from(&instance.id)).collect();
                 (None, NEBTreeSet::try_from_set(by).map(|by| Refusal::Duplicate { subject: Subject::Owner(share.owner), by }).into_iter().collect())
             }
-            chosen => {
-                let chosen = chosen.first().copied().or_else(|| unserving.get(&at).and_then(|held| held.first().copied()));
-                (Some(((at, chosen), share)), Vec::new())
-            }
+            [only] => (Some(((at, Some(*only)), share)), Vec::new()),
+            [] => (Some(((at, unserving.get(&at).and_then(|held| held.first().copied())), share)), Vec::new()),
         }
     });
     let (landed, taken) = split(landing);
-    let seeded = written.iter().map(|(key, instance)| ((*key, Some(&instance.id)), (Some(*instance), Vec::new()))).collect::<BTreeMap<_, _>>();
+    let seeded = written.iter().map(|&(key, instance)| ((key, Some(&instance.id)), (Some(instance), Vec::new()))).collect::<BTreeMap<_, _>>();
     let held = landed.into_iter().fold(seeded, |mut held, ((at, chosen), share)| {
         held.entry((at, chosen.map(|instance| &instance.id))).or_insert_with(|| (chosen, Vec::new())).1.push(share);
         held
@@ -89,9 +87,10 @@ pub(crate) fn instances(document: &Document, environment: &Environment, shares: 
         let subjects = stated.map_or_else(|| held.iter().map(|share| Subject::Owner(share.owner.clone())).collect(), |instance| vec![Subject::from(&instance.id)]);
         let refuse =
             |field: Field, by| subjects.iter().map(|subject| Refusal::Unhonored { subject: subject.clone().into(), field: field.clone(), by, within: within.clone().into() }).collect::<Vec<_>>();
+        let default_part = stated.is_none_or(|instance| instance.serves.is_none());
         let placing = environment.place.iter().find(|row| match (&row.thing, stated) {
             (Thing::Instance(id), Some(instance)) => *id == instance.id,
-            (Thing::Part(part), _) => interface(Category::from(*part)).instance.0 == category && stated.is_none_or(|instance| instance.serves.is_none()),
+            (Thing::Part(part), _) => interface(Category::from(*part)).instance.0 == category && default_part,
             (Thing::Instance(_), None) | (Thing::Process(_) | Thing::Container(_) | Thing::Daemon(_), _) => false,
         });
         let (hosted, machined) = match placing {
@@ -101,7 +100,7 @@ pub(crate) fn instances(document: &Document, environment: &Environment, shares: 
             None => (stated_form(category), None),
         };
         let (major, r#move) = stated.map_or((None, None), |instance| (instance.major, instance.r#move));
-        let uncataloged = major.filter(|holding| hosted.is_none() && *holding != zirbana_document::major(member)).map(|_| refuse(Field::Major, By::Catalog));
+        let uncataloged = major.filter(|&holding| hosted.is_none() && holding != zirbana_document::major(member)).map(|_| refuse(Field::Major, By::Catalog));
         let unformed = (hosted.is_none() && zirbana_document::form(category, member).is_none()).then(|| refuse(Field::Forms, By::Unformed(member.into())));
         let landing = match hosted {
             Some(vendor) => Ok(Hosting::Vendor(vendor)),
@@ -112,7 +111,7 @@ pub(crate) fn instances(document: &Document, environment: &Environment, shares: 
         (form.map(|form| Instance { category, shares: held, placed: Placed { id: stated.map(|instance| instance.id.clone()), form, major, r#move } }), refused)
     });
     let (instances, placing) = split(placed);
-    let members = environment.members.iter().map(|member| membered(*member)).collect::<BTreeSet<_>>();
+    let members = environment.members.iter().copied().map(membered).collect::<BTreeSet<_>>();
     let unrun = members.into_iter().filter(|(_, member)| !instances.iter().any(|instance| matches!(&instance.placed.form, Hosting::Machine { member: running, on: _ } if running == member)));
     let dropped = unrun.filter_map(|(category, _)| {
         let of = instances.iter().filter(|instance| instance.category == category);

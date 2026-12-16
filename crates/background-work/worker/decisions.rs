@@ -1,8 +1,9 @@
 use core::num::NonZero;
+use core::ops::RangeBounds;
 use core::str::FromStr;
 use core::time::Duration;
 use core::{iter, mem};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use croner::CronError;
 use croner::parser::{CronParser, Seconds, Year};
@@ -39,8 +40,6 @@ pub enum Channel {
     Queue,
     Stream,
 }
-
-pub(crate) type Responder<T> = oneshot::Sender<Result<T, WorkerError>>;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
@@ -149,23 +148,23 @@ pub(crate) enum Answered {
 #[derive(Debug)]
 pub(crate) enum Event {
     Tick { now: Instant, wall: Timestamp },
-    Asked { slots: u16, reply: Responder<Answer> },
-    Unread { answer: Result<Answer, WorkerError> },
-    Completed { complete: Complete, reply: Responder<()> },
-    Called { call: Call, reply: Responder<Reply> },
-    Journaled { delivery: Option<String>, result: Result<Reply, WorkerError>, reply: Responder<Reply> },
+    Asked { slots: u16, reply: oneshot::Sender<Result<Answer, WorkerError>> },
+    Unread(Result<Answer, WorkerError>),
+    Completed { complete: Complete, reply: oneshot::Sender<Result<(), WorkerError>> },
+    Called { call: Call, reply: oneshot::Sender<Result<Reply, WorkerError>> },
+    Journaled { delivery: Option<String>, result: Result<Reply, WorkerError>, reply: oneshot::Sender<Result<Reply, WorkerError>> },
     Sent,
     Answered { result: Result<Answered, WorkerError> },
-    ShutdownAsked { stop: Stop },
+    ShutdownAsked(Stop),
 }
 
 #[derive(Debug)]
 pub(crate) enum Command {
     Call(Request),
-    Journal { delivery: Option<String>, call: Call, reply: Responder<Reply> },
-    Answer { reply: Responder<Answer>, answer: Result<Answer, WorkerError> },
-    Completed { reply: Responder<()>, result: Result<(), WorkerError> },
-    Replied { reply: Responder<Reply>, result: Result<Reply, WorkerError> },
+    Journal { delivery: Option<String>, call: Call, reply: oneshot::Sender<Result<Reply, WorkerError>> },
+    Answer { reply: oneshot::Sender<Result<Answer, WorkerError>>, answer: Result<Answer, WorkerError> },
+    Completed { reply: oneshot::Sender<Result<(), WorkerError>>, result: Result<(), WorkerError> },
+    Replied { reply: oneshot::Sender<Result<Reply, WorkerError>>, result: Result<Reply, WorkerError> },
     Wait { until: Option<Instant> },
     Exit,
 }
@@ -203,6 +202,13 @@ struct Held {
     handler: Handler,
 }
 
+impl Held {
+    fn release(&mut self) -> Settlement {
+        self.handler = Handler::Settling;
+        Settlement { lease: self.lease.clone(), next: Next::Retry(Duration::ZERO) }
+    }
+}
+
 #[derive(Debug)]
 enum Flight {
     Lease { at: Instant },
@@ -229,10 +235,10 @@ pub(crate) struct Machine {
     wall: Timestamp,
     held: BTreeMap<String, Held>,
     buffered: VecDeque<String>,
-    polls: VecDeque<(u16, Responder<Answer>)>,
+    polls: VecDeque<(u16, oneshot::Sender<Result<Answer, WorkerError>>)>,
     answers: VecDeque<Result<Answer, WorkerError>>,
     owed: VecDeque<Settlement>,
-    replies: BTreeMap<String, Responder<()>>,
+    replies: BTreeMap<String, oneshot::Sender<Result<(), WorkerError>>>,
     flight: Option<Flight>,
     rest: Option<Instant>,
     idle: Idle,
@@ -273,92 +279,126 @@ impl Machine {
 
     pub(crate) fn step(&mut self, event: Event) -> Vec<Command> {
         let mut commands = Vec::new();
-        self.apply(event, &mut commands);
-        self.expire(&mut commands);
-        self.stop();
-        self.hand(&mut commands);
-        commands.extend(self.call());
-        commands.push(if self.exited { Command::Exit } else { Command::Wait { until: self.wake() } });
-        commands
-    }
-
-    // --- [EVENTS]
-
-    fn apply(&mut self, event: Event, commands: &mut Vec<Command>) {
         match event {
             Event::Tick { now, wall } => (self.now, self.wall) = (now, wall),
             Event::Asked { slots, reply } => self.polls.push_back((slots, reply)),
-            Event::Unread { answer: Ok(Answer::Work(envelope)) } => self.rebuffer(envelope),
-            Event::Unread { answer: answer @ (Ok(Answer::Cancel(_) | Answer::Shutdown) | Err(_)) } => self.answers.push_front(answer),
-            Event::Completed { complete, reply } => commands.extend(self.completed(complete, reply)),
-            Event::Called { call, reply } => commands.push(self.called(call, reply)),
-            Event::Journaled { delivery, result, reply } => commands.push(self.journaled(delivery, result, reply)),
-            Event::Sent => self.idle = Idle::Ready,
-            Event::Answered { result } => self.answered(result, commands),
-            Event::ShutdownAsked { stop } => {
-                let until = self.now + stop.grace.get();
-                self.stopping.get_or_insert(until);
-                for delivery in mem::take(&mut self.buffered) {
-                    self.release(&delivery);
+            Event::Unread(Ok(Answer::Work(envelope))) => {
+                let delivery = &envelope.lease.delivery;
+                let running = self.held.get_mut(delivery).filter(|held| held.lease == envelope.lease && matches!(held.handler, Handler::Running));
+                match (running, self.stopping) {
+                    (Some(held), Some(_)) => self.owed.push_back(held.release()),
+                    (Some(held), None) => {
+                        self.buffered.push_front(held.lease.delivery.clone());
+                        held.handler = Handler::Buffered(envelope);
+                    }
+                    (None, _) => {}
                 }
             }
-        }
-    }
-
-    fn rebuffer(&mut self, envelope: Envelope) {
-        let delivery = envelope.lease.delivery.clone();
-        let Some(held) = self.held.get_mut(&delivery).filter(|held| held.lease == envelope.lease && matches!(held.handler, Handler::Running)) else { return };
-        held.handler = Handler::Buffered(envelope);
-        match self.stopping {
-            Some(_) => self.release(&delivery),
-            None => self.buffered.push_front(delivery),
-        }
-    }
-
-    fn completed(&mut self, complete: Complete, reply: Responder<()>) -> Option<Command> {
-        let Complete { id, delivery, outcome } = complete;
-        let Some(held) = self.held.get_mut(&delivery).filter(|held| held.lease.id == id && held.handler.leased()) else {
-            return Some(Command::Completed { reply, result: Err(WorkerError::Unheld { id, delivery }) });
-        };
-        held.handler = Handler::Settling;
-        self.owed.push_back(Settlement { lease: held.lease.clone(), next: Next::of(&self.retry, held.lease.attempt, outcome) });
-        self.replies.insert(delivery, reply);
-        None
-    }
-
-    fn called(&mut self, call: Call, reply: Responder<Reply>) -> Command {
-        let named = match &call {
-            Call::Step { id, delivery, name: _, result: _ } | Call::Sleep { id, delivery, duration: _ } | Call::Wait { id, delivery, name: _, timeout: _ } => Some((id.clone(), delivery.clone())),
-            Call::Emit { queue: _, name: _, payload: _ } | Call::Key { id: _, name: _ } => None,
-        };
-        let unheld = named.as_ref().filter(|(id, delivery)| !self.held.get(delivery).is_some_and(|held| held.lease.id == *id && held.handler.leased()));
-        if let Some((id, delivery)) = unheld.cloned() {
-            return Command::Replied { reply, result: Err(WorkerError::Unheld { id, delivery }) };
-        }
-        match call {
-            Call::Key { id, name } => Command::Replied { reply, result: Ok(Reply::Key(key(&id, &name))) },
-            call @ (Call::Step { id: _, delivery: _, name: _, result: _ }
-            | Call::Sleep { id: _, delivery: _, duration: _ }
-            | Call::Wait { id: _, delivery: _, name: _, timeout: _ }
-            | Call::Emit { queue: _, name: _, payload: _ }) => {
-                self.journaling += 1;
-                Command::Journal { delivery: named.map(|(_, delivery)| delivery), call, reply }
+            Event::Unread(answer @ (Ok(Answer::Cancel(_) | Answer::Shutdown) | Err(_))) => self.answers.push_front(answer),
+            Event::Completed { complete: Complete { id, delivery, outcome }, reply } => match self.held.get_mut(&delivery) {
+                Some(held) if held.lease.id == id && held.handler.leased() => {
+                    held.handler = Handler::Settling;
+                    self.owed.push_back(Settlement { lease: held.lease.clone(), next: Next::of(&self.retry, held.lease.attempt, outcome) });
+                    self.replies.insert(delivery, reply);
+                }
+                Some(_) | None => commands.push(Command::Completed { reply, result: Err(WorkerError::Unheld { id, delivery }) }),
+            },
+            Event::Called { call, reply } => commands.push(match &call {
+                Call::Key { id, name } => Command::Replied { reply, result: Ok(Reply::Key(key(id, name))) },
+                Call::Emit { queue: _, name: _, payload: _ } => {
+                    self.journaling += 1;
+                    Command::Journal { delivery: None, call, reply }
+                }
+                Call::Step { id, delivery, name: _, result: _ } | Call::Sleep { id, delivery, duration: _ } | Call::Wait { id, delivery, name: _, timeout: _ } => match self.held.get(delivery) {
+                    Some(held) if held.lease.id == *id && held.handler.leased() => {
+                        self.journaling += 1;
+                        Command::Journal { delivery: Some(delivery.clone()), call, reply }
+                    }
+                    Some(_) | None => Command::Replied { reply, result: Err(WorkerError::Unheld { id: id.clone(), delivery: delivery.clone() }) },
+                },
+            }),
+            Event::Journaled { delivery, result, reply } => {
+                self.journaling -= 1;
+                self.idle = Idle::Ready;
+                let suspended = match &result {
+                    Ok(Reply::Sleep(false) | Reply::Wait(None)) => delivery,
+                    Ok(Reply::Step { result: _ } | Reply::Sleep(true) | Reply::Wait(Some(_)) | Reply::Emit(_) | Reply::Key(_)) | Err(_) => None,
+                };
+                suspended.into_iter().for_each(|released| drop(self.held.remove(&released)));
+                commands.push(Command::Replied { reply, result });
+            }
+            Event::Sent => self.idle = Idle::Ready,
+            Event::Answered { result } => self.answered(result, &mut commands),
+            Event::ShutdownAsked(stop) => {
+                self.stopping.get_or_insert(self.now + stop.grace.get());
+                self.owed.extend(self.buffered.drain(..).filter_map(|delivery| self.held.get_mut(&delivery).map(Held::release)));
             }
         }
+
+        let (now, timeout) = (self.now, self.timeout);
+        let timed = self.held.values_mut().filter(|held| matches!(held.handler, Handler::Running) && timeout.is_some_and(|limit| held.since + limit <= now));
+        self.answers.extend(timed.map(|held| {
+            held.handler = Handler::Cancelled;
+            Ok(Answer::Cancel(Cancel { lease: held.lease.clone(), reason: Reason::Timeout }))
+        }));
+        self.lose(..=now, .., &mut commands);
+
+        self.stopping.into_iter().for_each(|until| {
+            let ending = self.held.values_mut().filter(|held| now >= until && held.handler.leased());
+            self.owed.extend(ending.map(|held| {
+                self.answers.extend(matches!(held.handler, Handler::Running).then(|| Ok(Answer::Cancel(Cancel { lease: held.lease.clone(), reason: Reason::Shutdown }))));
+                held.release()
+            }));
+            let ended = self.released && self.quiet() && !self.answers.iter().any(|answer| matches!(answer, Ok(Answer::Shutdown)));
+            self.answers.extend(ended.then_some(Ok(Answer::Shutdown)));
+        });
+
+        self.polls.retain(|(_, reply)| !reply.is_closed());
+        commands.extend(iter::from_fn(|| {
+            let answer = (!self.exited && !self.polls.is_empty()).then(|| self.answers.pop_front()).flatten()?;
+            let (_, reply) = self.polls.pop_front()?;
+            self.exited = matches!(answer, Ok(Answer::Shutdown));
+            Some(Command::Answer { reply, answer })
+        }));
+        let serial = match self.channel {
+            Channel::Queue => false,
+            Channel::Stream => self.held.values().any(|held| held.handler.handed()),
+        };
+        commands.extend(iter::from_fn(|| {
+            let at = self.polls.iter().position(|(slots, _)| *slots > 0 && !serial && !self.exited)?;
+            let envelope = iter::from_fn(|| self.buffered.pop_front()).find_map(|delivery| match mem::replace(&mut self.held.get_mut(&delivery)?.handler, Handler::Running) {
+                Handler::Buffered(envelope) => Some(envelope),
+                Handler::Running | Handler::Cancelled | Handler::Settling => None,
+            })?;
+            let (_, reply) = self.polls.remove(at)?;
+            Some(Command::Answer { reply, answer: Ok(Answer::Work(envelope)) })
+        }));
+
+        let resting = self.rest.is_some_and(|until| until > now) || self.exited || self.flight.is_some();
+        commands.extend((!resting).then(|| self.call()).flatten().map(Command::Call));
+        commands.push(if self.exited {
+            Command::Exit
+        } else {
+            let idle = match self.idle {
+                Idle::Until(until) => Some(until),
+                Idle::Ready | Idle::Asleep => None,
+            };
+            let handler_timeout = self.held.values().filter(|held| matches!(held.handler, Handler::Running)).filter_map(|held| timeout.map(|limit| held.since + limit)).min();
+            let held = self.held.values().flat_map(|held| [Some(held.deadline), held.deadline.checked_sub(HALF), held.busy]);
+            let coming = self.schedule.as_ref().and_then(|(cron, _)| cron.following(self.wall)).map(|slot| now + slot.duration_since(self.wall).unsigned_abs());
+            let ahead = iter::chain([self.rest, idle, self.stopping, coming], held).flatten().filter(|&instant| instant > now).min();
+            Command::Wait { until: iter::chain(handler_timeout, ahead).min() }
+        });
+        commands
     }
 
-    fn journaled(&mut self, delivery: Option<String>, result: Result<Reply, WorkerError>, reply: Responder<Reply>) -> Command {
-        self.journaling -= 1;
-        self.idle = Idle::Ready;
-        let suspended = match &result {
-            Ok(Reply::Sleep(false) | Reply::Wait(None)) => delivery,
-            Ok(Reply::Step { result: _ } | Reply::Sleep(true) | Reply::Wait(Some(_)) | Reply::Emit(_) | Reply::Key(_)) | Err(_) => None,
-        };
-        suspended.inspect(|released| drop(self.held.remove(released)));
-        Command::Replied { reply, result }
-    }
+    // --- [ANSWERS]
 
     fn answered(&mut self, result: Result<Answered, WorkerError>, commands: &mut Vec<Command>) {
+        let complete = |machine: &mut Self, delivery: &str, outcome| {
+            machine.held.remove(delivery);
+            machine.replies.remove(delivery).map(|reply| Command::Completed { reply, result: outcome })
+        };
         let flight = self.flight.take();
         let asked = match flight {
             Some(Flight::Lease { at }) => at,
@@ -371,177 +411,85 @@ impl Machine {
                     (true, Some(until)) => Idle::Until(until),
                     (true, None) => Idle::Asleep,
                 };
-                for envelope in envelopes {
-                    self.leased(envelope, asked);
-                }
+                envelopes.into_iter().for_each(|envelope| {
+                    let lease = envelope.lease.clone();
+                    let delivery = lease.delivery.clone();
+                    let mut held = Held { lease, since: asked, deadline: asked + LEASE, busy: None, handler: Handler::Buffered(envelope) };
+                    match self.stopping {
+                        Some(_) => self.owed.push_back(held.release()),
+                        None => self.buffered.push_back(delivery.clone()),
+                    }
+                    self.held.insert(delivery, held);
+                });
             }
-            Ok(Answered::Renewed { at, statuses }) => statuses.into_iter().for_each(|(lease, status)| self.renewed(&lease, status, at, commands)),
+            Ok(Answered::Renewed { at, statuses }) => statuses.into_iter().for_each(|(lease, status)| match (self.held.get_mut(&lease.delivery).filter(|held| held.lease == lease), status) {
+                (Some(held), Status::Applied) => (held.deadline, held.busy) = (held.deadline.max(at + LEASE), None),
+                (Some(held), Status::Busy) => held.busy = Some(self.now + REST),
+                (Some(_), Status::Lost) => self.lose(.., &lease.delivery..=&lease.delivery, commands),
+                (None, Status::Applied | Status::Busy | Status::Lost) => {}
+            }),
             Ok(Answered::Settled(statuses)) => {
                 self.idle = Idle::Ready;
-                for (settlement, status) in statuses {
-                    self.settled(settlement, status, commands);
-                }
+                statuses.into_iter().for_each(|(settlement, status)| {
+                    let Lease { id, delivery, attempt: _ } = &settlement.lease;
+                    let busy = self.held.get_mut(delivery).filter(|_| status == Status::Busy);
+                    busy.into_iter().for_each(|held| held.busy = Some(self.now + REST));
+                    let retry = self.channel == Channel::Stream && matches!(settlement.next, Next::Retry(_)) && status != Status::Busy;
+                    match status {
+                        Status::Busy => self.owed.push_back(settlement),
+                        Status::Applied => commands.extend(complete(self, delivery, Ok(()))),
+                        Status::Lost => commands.extend(complete(self, delivery, Err(WorkerError::Unheld { id: id.clone(), delivery: delivery.clone() }))),
+                    }
+                    retry.then(|| mem::take(&mut self.buffered)).into_iter().flatten().for_each(|ahead| drop(self.held.remove(&ahead)));
+                });
             }
             Ok(Answered::Fired { slot }) => {
                 self.idle = Idle::Ready;
                 self.schedule.iter_mut().for_each(|(_, fired)| *fired = Some(slot));
             }
             Ok(Answered::Released) => self.released = true,
-            Err(failure) => self.failed(flight, failure, commands),
-        }
-    }
-
-    fn leased(&mut self, envelope: Envelope, at: Instant) {
-        let lease = envelope.lease.clone();
-        let delivery = lease.delivery.clone();
-        self.held.insert(delivery.clone(), Held { lease, since: at, deadline: at + LEASE, busy: None, handler: Handler::Buffered(envelope) });
-        match self.stopping {
-            Some(_) => self.release(&delivery),
-            None => self.buffered.push_back(delivery),
-        }
-    }
-
-    fn renewed(&mut self, lease: &Lease, status: Status, at: Instant, commands: &mut Vec<Command>) {
-        let now = self.now;
-        let Some(held) = self.held.get_mut(&lease.delivery).filter(|held| held.lease == *lease) else { return };
-        match status {
-            Status::Applied => (held.deadline, held.busy) = (held.deadline.max(at + LEASE), None),
-            Status::Busy => held.busy = Some(now + REST),
-            Status::Lost => self.lose(&lease.delivery, commands),
-        }
-    }
-
-    fn settled(&mut self, settlement: Settlement, status: Status, commands: &mut Vec<Command>) {
-        let Lease { id, delivery, attempt: _ } = &settlement.lease;
-        let result = match status {
-            Status::Applied => Ok(()),
-            Status::Lost => Err(WorkerError::Unheld { id: id.clone(), delivery: delivery.clone() }),
-            Status::Busy => {
-                let until = self.now + REST;
-                self.held.get_mut(delivery).iter_mut().for_each(|held| held.busy = Some(until));
-                return self.owed.push_back(settlement);
+            Err(failure) => {
+                self.rest = Some(self.now + REST);
+                match (flight, failure.transient()) {
+                    (Some(Flight::Settle(settlements)), true) => settlements.into_iter().rev().for_each(|settlement| self.owed.push_front(settlement)),
+                    (Some(Flight::Settle(settlements)), false) => commands.extend(settlements.into_iter().filter_map(|settlement| complete(self, &settlement.lease.delivery, Err(failure.clone())))),
+                    (Some(Flight::Release), false) => {
+                        self.released = true;
+                        self.answers.push_back(Err(failure));
+                    }
+                    (Some(Flight::Lease { at: _ } | Flight::Renew | Flight::Fire), false) => self.answers.push_back(Err(failure)),
+                    (Some(Flight::Lease { at: _ } | Flight::Renew | Flight::Fire | Flight::Release) | None, true) | (None, false) => {}
+                }
             }
-        };
-        self.held.remove(delivery);
-        commands.extend(self.replies.remove(delivery).map(|reply| Command::Completed { reply, result }));
-        let reread = match (self.channel, settlement.next) {
-            (Channel::Stream, Next::Retry(_)) => mem::take(&mut self.buffered),
-            (Channel::Queue, Next::Done | Next::Retry(_) | Next::Dead(_)) | (Channel::Stream, Next::Done | Next::Dead(_)) => VecDeque::new(),
-        };
-        for ahead in reread {
-            self.held.remove(&ahead);
         }
     }
 
-    fn failed(&mut self, flight: Option<Flight>, failure: WorkerError, commands: &mut Vec<Command>) {
-        self.rest = Some(self.now + REST);
-        match (flight, failure.transient()) {
-            (Some(Flight::Settle(settlements)), true) => settlements.into_iter().rev().for_each(|settlement| self.owed.push_front(settlement)),
-            (Some(Flight::Settle(settlements)), false) => settlements.into_iter().for_each(|settlement| {
-                self.held.remove(&settlement.lease.delivery);
-                commands.extend(self.replies.remove(&settlement.lease.delivery).map(|reply| Command::Completed { reply, result: Err(failure.clone()) }));
-            }),
-            (Some(Flight::Release), false) => {
-                self.released = true;
-                self.answers.push_back(Err(failure));
-            }
-            (Some(Flight::Lease { at: _ } | Flight::Renew | Flight::Fire), false) => self.answers.push_back(Err(failure)),
-            (Some(Flight::Lease { at: _ } | Flight::Renew | Flight::Fire | Flight::Release) | None, true) | (None, false) => {}
-        }
-    }
-
-    // --- [DECISIONS]
-
-    fn expire(&mut self, commands: &mut Vec<Command>) {
-        let (now, timeout) = (self.now, self.timeout);
-        let timed = self.held.values_mut().filter(|held| matches!(held.handler, Handler::Running) && timeout.is_some_and(|limit| held.since + limit <= now));
-        let cancels = timed.map(|held| {
-            held.handler = Handler::Cancelled;
-            Ok(Answer::Cancel(Cancel { lease: held.lease.clone(), reason: Reason::Timeout }))
-        });
-        self.answers.extend(cancels.collect::<Vec<_>>());
+    fn lose(&mut self, deadlines: impl RangeBounds<Instant>, deliveries: impl RangeBounds<String>, commands: &mut Vec<Command>) {
         let settling = match &self.flight {
-            Some(Flight::Settle(settlements)) => settlements.iter().map(|settlement| settlement.lease.delivery.clone()).collect(),
-            Some(Flight::Lease { at: _ } | Flight::Renew | Flight::Fire | Flight::Release) | None => Vec::new(),
+            Some(Flight::Settle(settlements)) => settlements.iter().map(|settlement| &settlement.lease.delivery).collect::<BTreeSet<_>>(),
+            Some(Flight::Lease { at: _ } | Flight::Renew | Flight::Fire | Flight::Release) | None => BTreeSet::new(),
         };
-        let lapsed = self.held.iter().filter(|(delivery, held)| held.deadline <= now && !settling.contains(*delivery)).map(|(delivery, _)| delivery.clone()).collect::<Vec<_>>();
-        for delivery in &lapsed {
-            self.lose(delivery, commands);
-        }
-    }
-
-    fn lose(&mut self, delivery: &str, commands: &mut Vec<Command>) {
-        let Some(Held { lease, since: _, deadline: _, busy: _, handler }) = self.held.remove(delivery) else { return };
-        match handler {
-            Handler::Running => self.answers.push_back(Ok(Answer::Cancel(Cancel { lease, reason: Reason::Lost }))),
-            Handler::Buffered(_) => self.buffered.retain(|buffered| buffered != delivery),
-            Handler::Settling => {
+        let losses = self.held.extract_if(deliveries, |delivery, held| deadlines.contains(&held.deadline) && !settling.contains(delivery));
+        losses.for_each(|(delivery, held)| match (held.handler, held.lease) {
+            (Handler::Running, lease) => self.answers.push_back(Ok(Answer::Cancel(Cancel { lease, reason: Reason::Lost }))),
+            (Handler::Buffered(_), _) => self.buffered.retain(|buffered| buffered != &delivery),
+            (Handler::Settling, lease) => {
                 self.owed.retain(|settlement| settlement.lease.delivery != delivery);
                 let unheld = WorkerError::Unheld { id: lease.id, delivery: lease.delivery };
-                commands.extend(self.replies.remove(delivery).map(|reply| Command::Completed { reply, result: Err(unheld) }));
+                commands.extend(self.replies.remove(&delivery).map(|reply| Command::Completed { reply, result: Err(unheld) }));
             }
-            Handler::Cancelled => {}
-        }
+            (Handler::Cancelled, _) => {}
+        });
     }
 
-    fn release(&mut self, delivery: &str) {
-        let Some(held) = self.held.get_mut(delivery) else { return };
-        held.handler = Handler::Settling;
-        self.owed.push_back(Settlement { lease: held.lease.clone(), next: Next::Retry(Duration::ZERO) });
-    }
+    // --- [REQUESTS]
 
     fn quiet(&self) -> bool {
         let holding = self.held.values().any(|held| held.handler.handed());
         self.flight.is_none() && self.owed.is_empty() && self.journaling == 0 && !holding
     }
 
-    fn stop(&mut self) {
-        let Some(until) = self.stopping else { return };
-        let ended = self.now >= until;
-        for held in self.held.values_mut().filter(|held| ended && held.handler.leased()) {
-            if matches!(held.handler, Handler::Running) {
-                self.answers.push_back(Ok(Answer::Cancel(Cancel { lease: held.lease.clone(), reason: Reason::Shutdown })));
-            }
-            held.handler = Handler::Settling;
-            self.owed.push_back(Settlement { lease: held.lease.clone(), next: Next::Retry(Duration::ZERO) });
-        }
-        if self.released && self.quiet() && !self.answers.iter().any(|answer| matches!(answer, Ok(Answer::Shutdown))) {
-            self.answers.push_back(Ok(Answer::Shutdown));
-        }
-    }
-
-    fn hand(&mut self, commands: &mut Vec<Command>) {
-        self.polls.retain(|(_, reply)| !reply.is_closed());
-        while let Some(answer) = self.answers.pop_front() {
-            let Some((_, reply)) = self.polls.pop_front() else {
-                self.answers.push_front(answer);
-                return;
-            };
-            self.exited = matches!(answer, Ok(Answer::Shutdown));
-            commands.push(Command::Answer { reply, answer });
-            if self.exited {
-                return;
-            }
-        }
-        let serial = match self.channel {
-            Channel::Queue => false,
-            Channel::Stream => self.held.values().any(|held| held.handler.handed()),
-        };
-        while let Some(at) = self.polls.iter().position(|(slots, _)| *slots > 0 && !serial) {
-            let Some(delivery) = self.buffered.pop_front() else { return };
-            let Some(Handler::Buffered(envelope)) = self.held.get_mut(&delivery).map(|held| mem::replace(&mut held.handler, Handler::Running)) else { continue };
-            let Some((_, reply)) = self.polls.remove(at) else { return };
-            commands.push(Command::Answer { reply, answer: Ok(Answer::Work(envelope)) });
-        }
-    }
-
-    fn call(&mut self) -> Option<Command> {
-        let resting = self.rest.is_some_and(|until| until > self.now) || self.exited || self.flight.is_some();
-        let request = (!resting).then(|| self.renewal().or_else(|| self.settlement()).or_else(|| self.firing()).or_else(|| self.leasing()).or_else(|| self.releasing()));
-        request.flatten().map(Command::Call)
-    }
-
-    fn renewal(&mut self) -> Option<Request> {
+    fn call(&mut self) -> Option<Request> {
         let (now, timeout) = (self.now, self.timeout);
         let due = self
             .held
@@ -555,67 +503,45 @@ impl Machine {
                 alive && held.deadline <= now + HALF && held.busy.is_none_or(|until| until <= now)
             })
             .collect::<Vec<_>>();
-        let until = due.iter().map(|held| held.deadline).min()?;
-        let leases = due.into_iter().map(|held| held.lease.clone()).collect();
-        self.flight = Some(Flight::Renew);
-        Some(Request::Renew { at: now, until, leases })
-    }
-
-    fn settlement(&mut self) -> Option<Request> {
-        let now = self.now;
-        let (settlements, waiting) =
-            self.owed.drain(..).partition::<VecDeque<_>, _>(|settlement| self.held.get(&settlement.lease.delivery).and_then(|held| held.busy).is_none_or(|until| until <= now));
-        self.owed = waiting;
-        let settlements = Vec::from(settlements);
-        (!settlements.is_empty()).then(|| {
-            self.flight = Some(Flight::Settle(settlements.clone()));
-            Request::Settle { settlements }
-        })
-    }
-
-    fn firing(&mut self) -> Option<Request> {
-        let (cron, fired) = self.schedule.as_ref().filter(|_| self.stopping.is_none())?;
-        let slot = cron.newest(self.wall).filter(|newest| Some(*newest) != *fired)?;
-        self.flight = Some(Flight::Fire);
-        Some(Request::Fire { slot })
-    }
-
-    fn leasing(&mut self) -> Option<Request> {
-        let ready = match self.idle {
-            Idle::Ready => true,
-            Idle::Until(until) => until <= self.now,
-            Idle::Asleep => false,
-        };
-        let slots = usize::from(self.polls.iter().map(|(slots, _)| *slots).max().unwrap_or(0));
-        let free = match self.channel {
-            Channel::Queue => slots.saturating_sub(self.buffered.len()),
-            Channel::Stream => usize::from(slots > 0 && self.buffered.is_empty() && self.held.len() < 2),
-        };
-        let count = u16::try_from(free).ok().and_then(NonZero::new).filter(|_| ready && self.stopping.is_none())?;
-        self.flight = Some(Flight::Lease { at: self.now });
-        Some(Request::Lease { count })
-    }
-
-    fn releasing(&mut self) -> Option<Request> {
-        (self.stopping.is_some() && !self.released && self.quiet()).then(|| {
-            self.flight = Some(Flight::Release);
-            Request::Release
-        })
-    }
-
-    // --- [WAKE]
-
-    fn wake(&self) -> Option<Instant> {
-        let now = self.now;
-        let idle = match self.idle {
-            Idle::Until(until) => Some(until),
-            Idle::Ready | Idle::Asleep => None,
-        };
-        let timed = self.held.values().filter(|held| matches!(held.handler, Handler::Running)).filter_map(|held| self.timeout.map(|limit| held.since + limit)).min();
-        let held = self.held.values().flat_map(|held| [Some(held.deadline), held.deadline.checked_sub(HALF), held.busy]);
-        let coming = self.schedule.as_ref().and_then(|(cron, _)| cron.following(self.wall)).map(|slot| now + slot.duration_since(self.wall).unsigned_abs());
-        let ahead = iter::chain([self.rest, idle, self.stopping, coming], held).flatten().filter(|instant| *instant > now).min();
-        iter::chain(timed, ahead).min()
+        due.iter()
+            .map(|held| held.deadline)
+            .min()
+            .map(|until| Request::Renew { at: now, until, leases: due.into_iter().map(|held| held.lease.clone()).collect() })
+            .or_else(|| {
+                let (settlements, waiting) =
+                    self.owed.drain(..).partition::<VecDeque<_>, _>(|settlement| self.held.get(&settlement.lease.delivery).and_then(|held| held.busy).is_none_or(|until| until <= now));
+                self.owed = waiting;
+                (!settlements.is_empty()).then(|| Request::Settle { settlements: settlements.into() })
+            })
+            .or_else(|| {
+                let (cron, fired) = self.schedule.as_ref().filter(|_| self.stopping.is_none())?;
+                let slot = cron.newest(self.wall).filter(|&newest| Some(newest) != *fired)?;
+                Some(Request::Fire { slot })
+            })
+            .or_else(|| {
+                let ready = match self.idle {
+                    Idle::Ready => true,
+                    Idle::Until(until) => until <= now,
+                    Idle::Asleep => false,
+                };
+                let slots = usize::from(self.polls.iter().map(|(slots, _)| *slots).max().unwrap_or(0));
+                let free = match self.channel {
+                    Channel::Queue => slots.saturating_sub(self.buffered.len()),
+                    Channel::Stream => usize::from(slots > 0 && self.buffered.is_empty() && self.held.len() < 2),
+                };
+                let count = u16::try_from(free).ok().and_then(NonZero::new).filter(|_| ready && self.stopping.is_none())?;
+                Some(Request::Lease { count })
+            })
+            .or_else(|| (self.stopping.is_some() && !self.released && self.quiet()).then_some(Request::Release))
+            .inspect(|request| {
+                self.flight = Some(match request {
+                    Request::Renew { at: _, until: _, leases: _ } => Flight::Renew,
+                    Request::Settle { settlements } => Flight::Settle(settlements.clone()),
+                    Request::Fire { slot: _ } => Flight::Fire,
+                    Request::Lease { count: _ } => Flight::Lease { at: now },
+                    Request::Release => Flight::Release,
+                });
+            })
     }
 }
 

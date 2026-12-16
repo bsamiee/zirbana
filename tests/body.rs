@@ -23,9 +23,9 @@ use zirbana_docker::{
     Change, Daemon, DockerError, Gateway, Held, Holder, ImageSelector, Project, ProjectObservation, Record, Steps, Store, Wanted, allocated, config_hash, endpoint, outdated, planned, project, tried,
     wanted,
 };
-use zirbana_document::{Container, Digests, DocumentError, Name, Os, Refusal, Registry};
+use zirbana_document::{Container, Digests, DocumentError, Keep, Name, Os, Refusal, Registry, Restart, Start};
 use zirbana_image::{AuthConfig, AuthConfigError, Authenticated, Image, ImageError, ImageSource, RegistryAuth, resolve_images, select_acquisitions, want_registry};
-use zirbana_plan::{EngineHome, Keep, resolved};
+use zirbana_plan::{EngineHome, resolved};
 
 use crate::document::decode;
 
@@ -106,14 +106,14 @@ pub(crate) fn logs() -> HostConfigLogConfig {
     HostConfigLogConfig { typ: Some("json-file".to_owned()), config: Some(labels(options)) }
 }
 
-pub(crate) fn row(name: &str, fields: &str, system: Os) -> Result<Container<Keep>, Failure> {
+pub(crate) fn row(name: &str, fields: &str, system: Os) -> Result<Container<Keep<Start, Restart, NonZero<u16>>>, Failure> {
     let document = decode(&format!(r#"{{"schema":"<version>","backend":"tools","local":{{"containers":[{{"id":"container:{name}","image":"busybox:1.37.0"{fields}}}]}}}}"#))?;
     let resources = resolved(&document, system).map_err(Failure::Resolved)?;
-    let [container] = <[Container<Keep>; 1]>::try_from(resources.containers).map_err(|containers| Failure::Containers(containers.len()))?;
+    let [container] = <[Container<Keep<Start, Restart, NonZero<u16>>>; 1]>::try_from(resources.containers).map_err(|containers| Failure::Containers(containers.len()))?;
     Ok(container)
 }
 
-fn wanted_of(container: &Container<Keep>, system: Os, observed: &[ContainerInspectResponse], records: &BTreeMap<String, Record>) -> Result<Wanted, Failure> {
+fn wanted_of(container: &Container<Keep<Start, Restart, NonZero<u16>>>, system: Os, observed: &[ContainerInspectResponse], records: &BTreeMap<String, Record>) -> Result<Wanted, Failure> {
     let gateway = match system {
         Os::Linux => Gateway::Bridge(BRIDGE),
         Os::Macos => Gateway::Lima,
@@ -342,7 +342,7 @@ fn objects_of_its_project_no_row_wants_are_removed_and_every_other_is_left() -> 
     let search = search("", Os::Linux)?;
     let held = |name: &str, pairs: &[(&str, &str)]| ContainerInspectResponse {
         name: Some(format!("/{name}")),
-        config: Some(ContainerConfig { labels: Some(pairs.iter().map(|(key, value)| ((*key).to_owned(), (*value).to_owned())).collect()), ..ContainerConfig::default() }),
+        config: Some(ContainerConfig { labels: Some(pairs.iter().map(|&(key, value)| (key.to_owned(), value.to_owned())).collect()), ..ContainerConfig::default() }),
         ..ContainerInspectResponse::default()
     };
     let observed = vec![
@@ -561,7 +561,7 @@ fn a_signed_pull_carries_its_signer_into_the_pull_and_prints_only_its_host() -> 
     let steps = planned(&tools()?, slice::from_ref(&search), &[], &ProjectObservation::default())?;
     let acquired = select_acquisitions(&steps, read.values());
     let route = ImageSource { reference: IMAGE.to_owned(), signer: Some(signer()?) };
-    #[cfg_attr(dylint_lib = "rasm_lints", expect(stringified_error, reason = "What its `Debug` prints is the behavior under test, which shows no credential"))]
+    #[cfg_attr(dylint_lib = "taraz", expect(stringified_error, reason = "What its `Debug` prints is the behavior under test, which shows no credential"))]
     let shown = format!("{acquired:?}");
     assert_eq!(acquired, vec![Image { name: IMAGE.to_owned(), digest: DIGEST.parse()?, source: route.clone() }], "acquisitions {shown}");
     assert_eq!(
@@ -594,7 +594,7 @@ fn docker_older_than_the_api_the_engine_names_is_known_by_its_refusal(#[case] st
     500,
     "driver failed programming external connectivity on endpoint zirbana.shop.local.postgres (8d3f0e5a7c1b2d4e6f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6): \
      Bind for 127.0.0.1:54321 failed: port is already allocated",
-    NonZero::new(54_321)
+    Some(const { NonZero::new(54_321).unwrap() })
 )]
 #[case::another_status(
     400,

@@ -95,19 +95,19 @@ pub fn connected(app: &App, needed: &[Instance], kept: &BTreeMap<Name, Serving<'
             Some(Credential::Key { id: _, secret: _ }) | None => Err(unlogged(login)),
         };
         let connection = match &request {
-            Request::Postgres(_) => Connection::Database { spelling: &spelling, password: password(&spelling)? },
-            Request::Cache | Request::Kv => Connection::Prefix { spelling: &spelling, password: password(&spelling)? },
+            Request::Postgres(_) => Ok(Connection::Database { spelling: &spelling, password: password(&spelling)? }),
+            Request::Cache | Request::Kv => Ok(Connection::Prefix { spelling: &spelling, password: password(&spelling)? }),
             Request::Bucket(_) => match served.credentials.get(spelling.as_str()) {
-                Some(Credential::Key { id, secret }) => Connection::Bucket { spelling: &spelling, id, secret },
-                Some(Credential::Password(_)) | None => return Err(unlogged(&spelling)),
+                Some(Credential::Key { id, secret }) => Ok(Connection::Bucket { spelling: &spelling, id, secret }),
+                Some(Credential::Password(_)) | None => Err(unlogged(&spelling)),
             },
-            Request::Stream(_) => Connection::Stream { spelling: &spelling, app: app.id.name(), password: password(&spelling)? },
+            Request::Stream(_) => Ok(Connection::Stream { spelling: &spelling, app: app.id.name(), password: password(&spelling)? }),
             Request::Queue(_) | Request::Receive(_) => {
                 let (database, role) = homing()?;
-                Connection::Queue { name: &queue, role, database, password: password(&spelled(role, Category::RelationalDatabase))? }
+                Ok(Connection::Queue { name: &queue, role, database, password: password(&spelled(role, Category::RelationalDatabase))? })
             }
-            Request::Identity(_) => return Err(PlanError::Unvalued { instance, category }),
-        };
+            Request::Identity(_) => Err(PlanError::Unvalued { instance: instance.clone(), category }),
+        }?;
         let mut values = outputs(connection, &instance, member, served.ports)?.into_iter().collect::<BTreeMap<_, _>>();
         let named = variables.into_iter().map(|(property, variable)| values.remove(&property).map(|value| (variable, value)));
         named.collect::<Option<Vec<_>>>().ok_or(PlanError::Unvalued { instance, category })
@@ -143,7 +143,7 @@ pub fn outputs(connection: Connection<'_>, instance: &Name, member: Member, loop
     });
     NEVec::try_from_vec(unported).map_or(Ok(()), |ports| Err(PlanError::Unported { ports }))?;
     let given = match (connection, published.as_slice()) {
-        (Connection::Database { spelling, password }, &[server, pooler]) => vec![
+        (Connection::Database { spelling, password }, &[server, pooler]) => Ok(vec![
             (Property::Host, HOST.to_string()),
             (Property::Port, server.to_string()),
             (Property::User, spelling.to_owned()),
@@ -152,30 +152,30 @@ pub fn outputs(connection: Connection<'_>, instance: &Name, member: Member, loop
             (Property::Url, located("postgresql", spelling, password, server, spelling, Some(DIRECT))),
             (Property::PoolUrl, located("postgresql", spelling, password, pooler, spelling, Some(DIRECT))),
             (Property::ReadUrl, located("postgresql", spelling, password, server, spelling, Some(READ))),
-        ],
-        (Connection::Prefix { spelling, password }, &[port]) => vec![
+        ]),
+        (Connection::Prefix { spelling, password }, &[port]) => Ok(vec![
             (Property::Host, HOST.to_string()),
             (Property::Port, port.to_string()),
             (Property::User, spelling.to_owned()),
             (Property::Password, password.expose_secret().to_owned()),
             (Property::Prefix, format!("{spelling}:")),
             (Property::Url, located("redis", spelling, password, port, "", None)),
-        ],
-        (Connection::Bucket { spelling, id, secret }, &[port]) => vec![
+        ]),
+        (Connection::Bucket { spelling, id, secret }, &[port]) => Ok(vec![
             (Property::Endpoint, format!("http://{HOST}:{port}")),
             (Property::Region, REGION.to_owned()),
             (Property::Bucket, spelling.to_owned()),
             (Property::AccessKeyId, id.expose_secret().to_owned()),
             (Property::SecretAccessKey, secret.expose_secret().to_owned()),
-        ],
+        ]),
         (Connection::Queue { name, role, database, password }, &[_, pooler]) => {
             let (role, database) = (spelled(role, Category::RelationalDatabase), spelled(database, Category::RelationalDatabase));
             let url = located("postgresql", &role, password, pooler, &database, Some(DIRECT));
-            vec![(Property::Store, member.to_string()), (Property::Url, url), (Property::Name, spelled(name, Category::Queue))]
+            Ok(vec![(Property::Store, member.to_string()), (Property::Url, url), (Property::Name, spelled(name, Category::Queue))])
         }
         (Connection::Stream { spelling, app, password }, &[_, pooler]) => {
             let url = located("postgresql", spelling, password, pooler, spelling, Some(DIRECT));
-            vec![(Property::Store, member.to_string()), (Property::Url, url), (Property::Name, spelling.to_owned()), (Property::App, app.to_string())]
+            Ok(vec![(Property::Store, member.to_string()), (Property::Url, url), (Property::Name, spelling.to_owned()), (Property::App, app.to_string())])
         }
         (
             Connection::Database { spelling: _, password: _ }
@@ -184,8 +184,8 @@ pub fn outputs(connection: Connection<'_>, instance: &Name, member: Member, loop
             | Connection::Queue { name: _, role: _, database: _, password: _ }
             | Connection::Stream { spelling: _, app: _, password: _ },
             _,
-        ) => return Err(unvalued()),
-    };
+        ) => Err(unvalued()),
+    }?;
     let mut given = iter::chain(given, [(Property::Tls, false.to_string())]).collect::<BTreeMap<_, _>>();
     let ordered = interface(category).properties.iter().map(|property| given.remove(property).map(|value| (*property, SecretString::from(value))));
     ordered.collect::<Option<Vec<_>>>().ok_or_else(unvalued)

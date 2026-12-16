@@ -2,9 +2,8 @@ use core::iter;
 use core::num::NonZero;
 
 use zirbana_document::Supervisor::{Docker, Launchd, Systemd};
-use zirbana_document::{Attempts, By, Container, Daemon, Field, Http, Lifetime, Limits, Os, Probe, Ready, Refusal, Restart, Scope, Signal, Start, Subject, Supervisor, Thing};
+use zirbana_document::{Attempts, By, Container, Daemon, Field, Http, Keep, Lifetime, Limits, Os, Probe, Ready, Refusal, Restart, Scope, Signal, Start, Subject, Supervisor, Thing};
 
-use crate::Keep;
 use crate::resolution::split;
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
@@ -13,7 +12,7 @@ pub const HOUSEKEEPING_MINUTES: u8 = 15;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn supervised(supervisor: Supervisor, keep: zirbana_document::Keep<Start, Restart>, port: Option<NonZero<u16>>) -> (Option<Keep>, impl Iterator<Item = (Field, By)>) {
+pub(crate) fn supervised(supervisor: Supervisor, keep: Keep<Start, Restart>, port: Option<NonZero<u16>>) -> (Option<Keep<Start, Restart, NonZero<u16>>>, impl Iterator<Item = (Field, By)>) {
     let notified = matches!(keep.ready, Some(Ready::Notify));
     let restarted = match (keep.start, keep.restart) {
         (Start::Login, Restart::Never | Restart::OnFailure | Restart::Always) | (Start::Boot, Restart::Never | Restart::OnFailure) => true,
@@ -51,13 +50,19 @@ pub(crate) fn kept<On>(
     scope: Scope,
     within: &Subject,
     land: impl Fn(&Thing, &Subject) -> Result<On, Refusal>,
-) -> (Vec<Container<Keep, On>>, Vec<Daemon<Keep, Scope, On>>, Vec<Refusal>) {
-    fn unhonored<At>(subject: &Subject, within: &Subject, faults: impl Iterator<Item = (Field, By)>, keep: Option<Keep>, landing: Result<At, Refusal>) -> (Option<(Keep, At)>, Vec<Refusal>) {
+) -> (Vec<Container<Keep<Start, Restart, NonZero<u16>>, On>>, Vec<Daemon<Keep<Start, Restart, NonZero<u16>>, Scope, On>>, Vec<Refusal>) {
+    fn unhonored<At>(
+        subject: &Subject,
+        within: &Subject,
+        faults: impl Iterator<Item = (Field, By)>,
+        keep: Option<Keep<Start, Restart, NonZero<u16>>>,
+        landing: Result<At, Refusal>,
+    ) -> (Option<(Keep<Start, Restart, NonZero<u16>>, At)>, Vec<Refusal>) {
         let (landed, unplaced) = landing.map_or_else(|refused| (None, Some(refused)), |on| (Some(on), None));
         let faulted = faults.map(|(field, by)| Refusal::Unhonored { subject: subject.clone().into(), field, by, within: within.clone().into() });
         (keep.zip(landed), faulted.chain(unplaced).collect())
     }
-    let filled = |stated: zirbana_document::Keep, start: Start, restart: Restart| zirbana_document::Keep { start: stated.start.unwrap_or(start), restart: stated.restart.unwrap_or(restart), ..stated };
+    let filled = |stated: Keep, start: Start, restart: Restart| Keep { start: stated.start.unwrap_or(start), restart: stated.restart.unwrap_or(restart), ..stated };
     let containers = containers.iter().cloned().map(|stated| {
         let (start, restart) = match stated.lifetime {
             Lifetime::Ephemeral => (Start::Manual, Restart::Never),
@@ -91,7 +96,8 @@ pub(crate) fn kept<On>(
         let (landed, refused) = unhonored(&subject, within, faults.chain(beyond), resolved, land(&Thing::Daemon(stated.id.clone()), &subject));
         (landed.map(|(keep, on)| Daemon { keep, scope, on, ..stated }), refused)
     });
-    let (containers, held) = split(containers);
+    let (containers, mut held) = split(containers);
     let (daemons, refused) = split(daemons);
-    (containers, daemons, iter::chain(held, refused).collect())
+    held.extend(refused);
+    (containers, daemons, held)
 }

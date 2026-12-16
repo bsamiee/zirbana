@@ -36,11 +36,16 @@ impl Image {
 
     #[must_use]
     pub fn from_reference(reference: &str, digest: &str) -> Self {
-        Self { name: reference.to_owned(), digest: parse_pin(digest), source: ImageSource { reference: reference.to_owned(), signer: None } }
+        #[expect(clippy::expect_used, reason = "Every digest a pin of this release names is `sha256:` and 64 lowercase hex digits, which `Digest` admits")]
+        let digest = digest.parse().expect("a pinned digest");
+        Self { name: reference.to_owned(), digest, source: ImageSource { reference: reference.to_owned(), signer: None } }
     }
 
     pub fn from_tunnel(backend: &Name, app: &Name, port: u16, digests: &Digests<Digest>, daemon: &Daemon) -> Result<Self, ImageError> {
-        let held = held_digest(digests, daemon.store);
+        let held = match daemon.store {
+            Store::Containerd => &digests.manifest,
+            Store::Graph => &digests.config,
+        };
         let reference = format!("{}:{port}/{backend}/{app}@{}", Ipv4Addr::LOCALHOST, digests.manifest);
         daemon.loopback.ok_or(ImageError::Untunnelled).map(|()| Self { name: held.to_string(), digest: held.clone(), source: ImageSource { reference, signer: None } })
     }
@@ -102,15 +107,16 @@ where R: IntoIterator<Item = (&'reference Reference, &'pull Authenticated)> {
         Authenticated::Signed { digest, signer } => Either::Left((reference, read(reference, digest, Some(signer)))),
         Authenticated::Unauthorized { host } => Either::Right((reference.clone(), host.clone())),
     });
-    let Some(unsigned) = NEVec::try_from_vec(unsigned.into_iter().sorted_by_cached_key(|(reference, _)| reference.whole()).collect()) else { return Ok(images) };
+    let unsigned = NEVec::try_from_vec(unsigned.into_iter().sorted_by_cached_key(|(reference, _)| reference.whole()).collect());
     let unheld = |(reference, host): (Reference, Registry)| {
         let within = Box::new(Subject::Secret(Secret::Named(literal!(VariableName, DOCKER_AUTH_CONFIG))));
         Refusal::Unresolved { subject: Subject::Image(reference.to_string()), names: Subject::Registry(host), within }
     };
-    Err(match decoded {
-        Ok(AuthConfig { auths: _ }) => ImageError::Refused(unsigned.into_nonempty_iter().map(unheld).collect()),
-        Err(error) => ImageError::Unsigned { pulls: unsigned, source: Box::new(error) },
-    })
+    match (unsigned, decoded) {
+        (None, _) => Ok(images),
+        (Some(pulls), Ok(AuthConfig { auths: _ })) => Err(ImageError::Refused(pulls.into_nonempty_iter().map(unheld).collect())),
+        (Some(pulls), Err(error)) => Err(ImageError::Unsigned { pulls, source: Box::new(error) }),
+    }
 }
 
 pub fn select_acquisitions<'image>(steps: &Steps, images: impl IntoIterator<Item = &'image Image>) -> Vec<Image> {
@@ -156,19 +162,10 @@ pub async fn acquire(docker: &Docker, image: &Image) -> Result<(), NEVec<ImageEr
     };
     let holding = async || Ok::<_, ImageError>(gone(docker.inspect_image(name).await)?.map(carries).transpose()?.unwrap_or(false));
     if holding().await? {
-        return Ok(());
-    }
-    pull(docker, pulled, None, signer.as_ref()).await?;
-    holding().await?.ok_or_else(|| nev![ImageError::Moved { image: pulled.clone(), digest: digest.clone() }])
-}
-
-#[expect(clippy::expect_used, reason = "Every digest a pin of this release names is `sha256:` and 64 lowercase hex digits, which `Digest` admits")]
-fn parse_pin(pinned: &str) -> Digest { pinned.parse().expect("a pinned digest") }
-
-pub(crate) const fn held_digest<D>(Digests { manifest, config }: &Digests<D>, store: Store) -> &D {
-    match store {
-        Store::Containerd => manifest,
-        Store::Graph => config,
+        Ok(())
+    } else {
+        pull(docker, pulled, None, signer.as_ref()).await?;
+        holding().await?.ok_or_else(|| nev![ImageError::Moved { image: pulled.clone(), digest: digest.clone() }])
     }
 }
 

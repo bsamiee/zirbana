@@ -3,7 +3,7 @@ use core::num::NonZero;
 use core::pin::pin;
 use core::time::Duration;
 
-use futures::future;
+use futures::{TryStreamExt as _, future, stream};
 use http::header::HOST;
 use http::{Request, Response, StatusCode};
 use http_body_util::BodyExt as _;
@@ -50,53 +50,67 @@ pub async fn answered(on: Endpoint<'_>, scope: Scope, name: &str, ready: &Ready<
                 (Either::Right(stream), at)
             }
         };
-        let Some(path) = path else { return Ok(()) };
-        let request = Request::get(path.as_ref()).header(HOST, at.to_string()).body(String::new()).map_err(|source| SupervisorError::Request { call: call(), source })?;
-        let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await.map_err(|source| SupervisorError::Exchange { call: call(), source })?;
-        let exchange = async {
-            let (head, body) = sender.send_request(request).await?.into_parts();
-            Ok::<_, hyper::Error>(Response::from_parts(head, body.collect().await?.to_bytes()))
-        };
-        let answer = match future::select(pin!(exchange), pin!(connection)).await {
-            future::Either::Left((answer, _)) => answer,
-            future::Either::Right((Err(closed), _)) => Err(closed),
-            future::Either::Right((Ok(()), pending)) => pending.await,
-        };
-        let answer = answer.map_err(|source| SupervisorError::Exchange { call: call(), source })?;
-        (answer.status() < StatusCode::BAD_REQUEST).ok_or_else(|| SupervisorError::Answered { call: call(), status: answer.status(), body: String::from_utf8_lossy(answer.body()).into_owned() })
-    }
-    let Ready::Probe { probe, within } = ready else { return Ok(()) };
-    let within = Duration::from(*within);
-    let checking = || {
-        let mut checking = command(on, scope, "env");
-        checking.arg(format!("PATH={}", os(on).default_path()));
-        checking
-    };
-    let call = match probe {
-        Probe::Tcp(port) | Probe::Http(Http { port, path: _ }) => Call::Probe { port: *port },
-        Probe::Exec(exec) => Call::Command { command: format!("{:?}", checking().args(exec.iter()).as_std()) },
-    };
-    let started = Instant::now();
-    let ends = started + within;
-    let mut finished = None;
-    loop {
-        let trying = Instant::now();
-        let attempt = async || match probe {
-            Probe::Tcp(port) => reached(on, *port, None).await,
-            Probe::Http(Http { port, path }) => reached(on, *port, Some(path)).await,
-            Probe::Exec(exec) => succeeded(on, ran(on, checking().args(exec.iter()), &[]).await?).map(drop),
-        };
-        let last = match time::timeout_at(ends, attempt()).await {
-            Ok(Ok(())) => return Ok(()),
-            Ok(Err(failed)) => failed,
-            Err(Elapsed { .. }) => finished.take().unwrap_or_else(|| SupervisorError::Stalled { call: call.clone(), within }),
-        };
-        let now = Instant::now();
-        let next = (now + started.elapsed()).min(ends - now.duration_since(trying));
-        if next <= now {
-            return Err(SupervisorError::Missed { name: name.to_owned(), within, source: Box::new(last) });
+        if let Some(path) = path {
+            let request = Request::get(path.as_ref()).header(HOST, at.to_string()).body(String::new()).map_err(|source| SupervisorError::Request { call: call(), source })?;
+            let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await.map_err(|source| SupervisorError::Exchange { call: call(), source })?;
+            let exchange = async {
+                let (head, body) = sender.send_request(request).await?.into_parts();
+                Ok::<_, hyper::Error>(Response::from_parts(head, body.collect().await?.to_bytes()))
+            };
+            let answer = match future::select(pin!(exchange), pin!(connection)).await {
+                future::Either::Left((answer, _)) => answer,
+                future::Either::Right((Err(closed), _)) => Err(closed),
+                future::Either::Right((Ok(()), pending)) => pending.await,
+            };
+            let answer = answer.map_err(|source| SupervisorError::Exchange { call: call(), source })?;
+            (answer.status() < StatusCode::BAD_REQUEST).ok_or_else(|| SupervisorError::Answered { call: call(), status: answer.status(), body: String::from_utf8_lossy(answer.body()).into_owned() })
+        } else {
+            Ok(())
         }
-        finished = Some(last);
-        time::sleep_until(next).await;
+    }
+    match ready {
+        Ready::Notify => Ok(()),
+        Ready::Probe { probe, within } => {
+            let within = Duration::from(*within);
+            let checking = || {
+                let mut checking = command(on, scope, "env");
+                checking.arg(format!("PATH={}", os(on).default_path()));
+                checking
+            };
+            let call = match probe {
+                Probe::Tcp(port) | Probe::Http(Http { port, path: _ }) => Call::Probe { port: *port },
+                Probe::Exec(exec) => Call::Command { command: format!("{:?}", checking().args(exec.iter()).as_std()) },
+            };
+            let started = Instant::now();
+            let ends = started + within;
+            let attempt = async || match probe {
+                Probe::Tcp(port) => reached(on, *port, None).await,
+                Probe::Http(Http { port, path }) => reached(on, *port, Some(path)).await,
+                Probe::Exec(exec) => succeeded(on, ran(on, checking().args(exec.iter()), &[]).await?).map(drop),
+            };
+            let stalled = || SupervisorError::Stalled { call: call.clone(), within };
+            stream::try_unfold(None, async |finished: Option<SupervisorError>| {
+                let trying = Instant::now();
+                let failure = match time::timeout_at(ends, attempt()).await {
+                    Ok(Ok(())) => None,
+                    Ok(Err(failed)) => Some(failed),
+                    Err(Elapsed { .. }) => Some(finished.unwrap_or_else(stalled)),
+                };
+                let scheduled = failure.map(|last| {
+                    let now = Instant::now();
+                    (last, now, (now + started.elapsed()).min(ends - now.duration_since(trying)))
+                });
+                match scheduled {
+                    None => Ok(None),
+                    Some((last, now, next)) if next <= now => Err(SupervisorError::Missed { name: name.to_owned(), within, source: Box::new(last) }),
+                    Some((last, _, next)) => {
+                        time::sleep_until(next).await;
+                        Ok(Some(((), Some(last))))
+                    }
+                }
+            })
+            .try_collect::<()>()
+            .await
+        }
     }
 }

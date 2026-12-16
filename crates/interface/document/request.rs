@@ -17,7 +17,7 @@ use crate::{By, Category, Days, Duration, Field, Form, HttpPath, Key, Name, Owne
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::VariantArray)]
 pub enum BucketOption {
     Public,
     Expire,
@@ -300,17 +300,19 @@ pub const fn shared(request: &Request) -> Option<&Name> {
     }
 }
 
-#[cfg_attr(dylint_lib = "rasm_lints", expect(untyped_json_access, reason = "A transform adds a form to the JSON Schema schemars derives, which no struct states"))]
 fn worded(schema: &mut Schema) {
-    if let Some(Value::Array(forms)) = schema.get_mut("oneOf") {
-        forms.push(json!({ "description": "A queue its app alone holds, kept at its default retention.", "type": "string", "const": "queue" }));
+    match schema.get_mut("oneOf") {
+        Some(Value::Array(forms)) => Some(forms),
+        _ => None,
     }
+    .into_iter()
+    .for_each(|forms| forms.push(json!({ "description": "A queue its app alone holds, kept at its default retention.", "type": "string", "const": <&str>::from(RequestTag::Queue) })));
 }
 
 fn retained(retention: &Duration) -> bool { *retention == RETENTION }
 
 fn holding(option: BucketOption) -> Role<'static> {
-    let held = Form::VARIANTS.iter().copied().filter(|form| hosted(*form).options.contains(&option));
+    let held = Form::VARIANTS.iter().copied().filter(|&form| hosted(form).options.contains(&option));
     Role::Forms(held.collect())
 }
 

@@ -7,9 +7,8 @@ use std::process::Command;
 use ignore::WalkBuilder;
 use nonempty_collections::NEVec;
 use oci_spec::distribution::{ParseError, Reference};
-use oci_spec::image::{Arch, Digest, ImageIndex, Os};
+use oci_spec::image::{Arch, ImageIndex, Os};
 use proc_macro2::Literal;
-use serde::Deserialize;
 use syn::LitStr;
 use syn::visit::Visit;
 use validated::Validated;
@@ -41,27 +40,6 @@ pub struct Platform {
     architecture: String,
 }
 
-impl Platform {
-    fn index(reference: &str) -> Result<BTreeMap<Self, Digest>, Unbumped> {
-        let index: ImageIndex = manifest(reference)?;
-        let entries = index.manifests().iter().filter_map(|entry| {
-            let platform = entry.platform().as_ref()?;
-            let (os, architecture) = (platform.os(), platform.architecture());
-            match (os, architecture) {
-                (Os::Other(name), _) | (_, Arch::Other(name)) if name == "unknown" => None,
-                (os, architecture) => Some((Self { os: os.to_string(), architecture: architecture.to_string() }, entry.digest())),
-            }
-        });
-        let mut indexed = BTreeMap::new();
-        for (platform, digest) in entries {
-            if indexed.insert(platform.clone(), digest.clone()).is_some_and(|other| &other != digest) {
-                return Err(Unbumped::Platform { reference: reference.to_owned(), platform, matched: PlatformMatch::Ambiguous });
-            }
-        }
-        Ok(indexed)
-    }
-}
-
 #[derive(Default)]
 struct Found {
     pins: Vec<(Reference, Range<usize>)>,
@@ -69,11 +47,11 @@ struct Found {
 
 impl<'ast> Visit<'ast> for Found {
     fn visit_lit_str(&mut self, literal: &'ast LitStr) {
-        match literal.value().parse::<Reference>() {
-            Ok(reference) => self.pins.extend(reference.tag().filter(|_| reference.digest().is_some()).map(|tag| {
+        let pin = match literal.value().parse::<Reference>() {
+            Ok(reference) => reference.tag().filter(|_| reference.digest().is_some()).map(|tag| {
                 let tagged = Reference::with_tag(reference.registry().to_owned(), reference.repository().to_owned(), tag.to_owned());
                 (tagged, literal.span().byte_range())
-            })),
+            }),
             Err(
                 ParseError::DigestInvalidFormat
                 | ParseError::DigestInvalidLength
@@ -83,8 +61,9 @@ impl<'ast> Visit<'ast> for Found {
                 | ParseError::NameTooLong
                 | ParseError::ReferenceInvalidFormat
                 | ParseError::TagInvalidFormat,
-            ) => (),
-        }
+            ) => None,
+        };
+        self.pins.extend(pin);
     }
 }
 
@@ -110,19 +89,10 @@ impl From<Unbumped> for NEVec<Unbumped> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn manifest<T>(reference: &str) -> Result<T, Unbumped>
-where T: for<'de> Deserialize<'de> {
-    let text = regctl(&["manifest", "get", "--format", "raw-body"], reference)?;
-    serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(&text)).map_err(|source| Unbumped::Undecoded { reference: reference.to_owned(), source })
-}
-
 fn regctl(arguments: &[&str], reference: &str) -> Result<String, Unbumped> {
     let output = Command::new("regctl").args(arguments).arg(reference).output().map_err(|source| Unbumped::Started { reference: reference.to_owned(), source })?;
     let printed = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).trim().to_owned();
-    if output.status.success() {
-        return Ok(printed(output.stdout));
-    }
-    Err(Unbumped::Answered { reference: reference.to_owned(), printed: printed(output.stderr) })
+    if output.status.success() { Ok(printed(output.stdout)) } else { Err(Unbumped::Answered { reference: reference.to_owned(), printed: printed(output.stderr) }) }
 }
 
 pub(crate) fn bumped(root: &Path) -> Result<(), XtaskError> {
@@ -149,7 +119,19 @@ pub(crate) fn bumped(root: &Path) -> Result<(), XtaskError> {
     let published = |tagged: &Reference| -> Result<String, NEVec<Unbumped>> {
         let tag = tagged.whole();
         let locked = format!("{tag}@{}", regctl(&["image", "digest"], &tag)?);
-        let held = Platform::index(&locked)?;
+        let text = regctl(&["manifest", "get", "--format", "raw-body"], &locked)?;
+        let index: ImageIndex = zirbana_document::read(text.as_bytes()).map_err(|source| Unbumped::Undecoded { reference: locked.clone(), source })?;
+        let mut entries = index.manifests().iter().filter_map(|entry| {
+            let platform = entry.platform().as_ref()?;
+            match (platform.os(), platform.architecture()) {
+                (Os::Other(name), _) | (_, Arch::Other(name)) if name == "unknown" => None,
+                (os, architecture) => Some((Platform { os: os.to_string(), architecture: architecture.to_string() }, entry.digest())),
+            }
+        });
+        let mut held = BTreeMap::new();
+        entries.try_for_each(|(platform, digest)| {
+            held.insert(platform.clone(), digest).is_none_or(|other| other == digest).ok_or(Unbumped::Platform { reference: locked.clone(), platform, matched: PlatformMatch::Ambiguous })
+        })?;
         let absent = [Arch::Amd64, Arch::ARM64]
             .map(|architecture| Platform { os: Os::Linux.to_string(), architecture: architecture.to_string() })
             .into_iter()
@@ -162,18 +144,18 @@ pub(crate) fn bumped(root: &Path) -> Result<(), XtaskError> {
         edits.map(|edits| (path, text, edits))
     });
     let edits = edits.collect::<Validated<Vec<_>, _>>().ok().map_err(XtaskError::Unbumped)?;
-    edits.into_iter().try_for_each(|(path, mut text, mut edits)| {
-        edits.retain_mut(|(at, written)| {
-            *written = Literal::string(written).to_string();
-            text.get(at.clone()) != Some(written.as_str())
-        });
-        if edits.is_empty() {
-            return Ok(());
-        }
-        edits.sort_by_key(|(at, _)| core::cmp::Reverse(at.start));
-        for (at, replacement) in edits {
-            text.replace_range(at, &replacement);
-        }
-        fs_err::write(path, text).map_err(XtaskError::from)
-    })
+    edits
+        .into_iter()
+        .filter_map(|(path, text, mut edits)| {
+            edits.retain_mut(|(at, written)| {
+                *written = Literal::string(written).to_string();
+                text.get(at.clone()) != Some(written.as_str())
+            });
+            (!edits.is_empty()).then_some((path, text, edits))
+        })
+        .try_for_each(|(path, mut text, mut edits)| {
+            edits.sort_by_key(|(at, _)| core::cmp::Reverse(at.start));
+            edits.into_iter().for_each(|(at, replacement)| text.replace_range(at, &replacement));
+            fs_err::write(path, text).map_err(XtaskError::from)
+        })
 }

@@ -91,8 +91,8 @@ pub fn dialed(machine: &Connection) -> Result<Docker, DockerError> { transported
 pub async fn local(os: Os, home: EngineHome<'_>) -> Result<Option<Docker>, DockerError> {
     let socket = Arc::<Path>::from(endpoint(os, home));
     let reach = match os {
-        Os::Macos => Reach::Guest { socket: Arc::clone(&socket), lima: kept(home, Own::In(Subfolder::Lima)).into(), limactl: kept(home, Own::Limactl).into() },
-        Os::Linux => Reach::Socket(Arc::clone(&socket)),
+        Os::Macos => Reach::Guest { socket: socket.clone(), lima: kept(home, Own::In(Subfolder::Lima)).into(), limactl: kept(home, Own::Limactl).into() },
+        Os::Linux => Reach::Socket(socket.clone()),
     };
     match UnixStream::connect(&socket).await {
         Ok(_) => Ok(Some(transported(reach)?)),
@@ -123,17 +123,15 @@ fn transported(reach: Reach) -> Result<Docker, DockerError> {
             let (mut head, body) = request.into_parts();
             head.uri = Uri::try_from(format!("/v{API_DEFAULT_VERSION}{}", head.uri.path_and_query().map_or("/", PathAndQuery::as_str)))?;
             head.headers.insert(HOST, HeaderValue::from_static(HOST_NAME));
-            if let Some(sent) = head.headers.get(AUTH) {
-                let encoded = BASE64_URL_SAFE.encode(BASE64_STANDARD.decode(sent.as_bytes())?);
-                head.headers.insert(AUTH, HeaderValue::try_from(encoded).map_err(http::Error::from)?);
-            }
+            let auth = head.headers.get(AUTH).map(|sent| BASE64_STANDARD.decode(sent.as_bytes())).transpose()?;
+            let encoded = auth.map(|bytes| HeaderValue::try_from(BASE64_URL_SAFE.encode(bytes))).transpose().map_err(http::Error::from)?;
+            encoded.into_iter().for_each(|value| {
+                head.headers.insert(AUTH, value);
+            });
             let (stream, mut ended) = opened(&dialed).await.map_err(io::Error::other)?;
             let sent = async {
                 let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
-                #[cfg_attr(
-                    dylint_lib = "rasm_lints",
-                    expect(detached_task, reason = "It ends once its sender and the body bollard reads both drop, and hyper hands its failure to that request or body")
-                )]
+                #[cfg_attr(dylint_lib = "taraz", expect(detached_task, reason = "It ends once its sender and the body bollard reads both drop, and hyper hands its failure to that request or body"))]
                 tokio::spawn(connection.with_upgrades());
                 sender.send_request(Request::from_parts(head, body)).await
             };

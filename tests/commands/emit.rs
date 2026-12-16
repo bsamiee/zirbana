@@ -1,4 +1,5 @@
 use core::iter;
+use core::ops::ControlFlow;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::Permissions;
@@ -79,9 +80,7 @@ fn engine(root: &Path, arguments: &[&str]) -> io::Result<Command> {
 fn listed(folder: &Path) -> io::Result<BTreeSet<PathBuf>> {
     let entries = fs_err::read_dir(folder)?.map(|entry| entry.map(|held| held.path())).collect::<io::Result<Vec<_>>>()?;
     entries.into_iter().try_fold(BTreeSet::new(), |mut held, entry| {
-        if fs_err::symlink_metadata(&entry)?.is_dir() {
-            held.extend(listed(&entry)?);
-        }
+        held.extend(fs_err::symlink_metadata(&entry)?.is_dir().then(|| listed(&entry)).transpose()?.into_iter().flatten());
         held.insert(entry);
         Ok(held)
     })
@@ -98,16 +97,19 @@ fn document(output: &Output) -> Result<Value, Failure> {
     Ok(read(&output.stdout)?)
 }
 
-fn ordered<'parts>(stream: &str, parts: &[&'parts str]) -> Vec<&'parts str> {
-    let mut rest = stream;
-    parts.iter().copied().take_while(|part| rest.split_once(part).map(|(_, after)| rest = after).is_some()).collect()
+fn ordered<'parts>(stream: &str, parts: &'parts [&str]) -> &'parts [&'parts str] {
+    let matched = parts.iter().enumerate().try_fold(stream, |rest, (index, part)| match rest.split_once(part) {
+        Some((_, after)) => ControlFlow::Continue(after),
+        None => ControlFlow::Break(parts.get(..index).unwrap_or_default()),
+    });
+    matched.break_value().unwrap_or(parts)
 }
 
 #[track_caller]
 fn assert_failed(output: &Output, status: ExitCode, parts: &[&str]) {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(
-        (ExitCode::try_from(output.status), output.stdout.as_slice(), ordered(&stderr, parts).as_slice()),
+        (ExitCode::try_from(output.status), output.stdout.as_slice(), ordered(&stderr, parts)),
         (Ok(status), b"".as_slice(), parts),
         "status, an empty stdout, and the parts stderr names in order: {stderr}"
     );
@@ -372,10 +374,11 @@ fn definition_the_engine_cannot_read_exits_by_its_io_error(#[case] made: fn(&Pat
 )]
 fn runtime_on_path_exits_its_status_and_names_the_fault(#[case] file: &str, #[case] node: Option<&str>, #[case] status: ExitCode, #[case] named: &[&str]) -> io::Result<()> {
     let root = folder(&[(file, DOCUMENT)])?;
-    if let Some(script) = node {
-        fs_err::write(root.path().join("node"), script.replace("<version>", VERSION))?;
-        fs_err::set_permissions(root.path().join("node"), Permissions::from_mode(0o755))?;
-    }
+    node.into_iter().try_for_each(|script| {
+        let path = root.path().join("node");
+        fs_err::write(&path, script.replace("<version>", VERSION))?;
+        fs_err::set_permissions(path, Permissions::from_mode(0o755))
+    })?;
     assert_failed(&engine(root.path(), &["emit"])?.env("PATH", ".").output()?, status, named);
     Ok(())
 }
@@ -568,7 +571,7 @@ fn run_writing_app_files_records_its_root_and_gives_each_fixture_its_structure_f
     let roots = fs_err::read_dir(root.path().join(".zirbana/roots"))?.map(|entry| entry.and_then(|held| fs_err::read(held.path()).map(|bytes| (held.file_name(), bytes))));
     let roots = roots.collect::<io::Result<Vec<_>>>()?;
     let named = roots.iter().map(|(name, bytes)| (name.len(), name.to_str().is_some_and(|text| text.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())), bytes.clone()));
-    let canonical = fs_err::canonicalize(root.path())?.into_os_string().into_encoded_bytes();
+    let canonical = fs_err::canonicalize(&root)?.into_os_string().into_encoded_bytes();
     assert_eq!(
         (ExitCode::try_from(output.status), file.contains(r#"{"postgres":{"extensions":["vector"],"structure":{"folder":"apps/shop/sql","allow":[]}}}"#), named.collect::<Vec<_>>()),
         (Ok(ExitCode::Ok), true, vec![(12, true, canonical)]),
@@ -613,7 +616,7 @@ fn app_file_refused_or_left_out_writes_nothing(#[case] source: &str, #[case] fil
     let output = engine(root.path(), &["emit"])?.output()?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(
-        (ExitCode::try_from(output.status), ordered(&stderr, parts).as_slice(), listed(root.path())?),
+        (ExitCode::try_from(output.status), ordered(&stderr, parts), listed(root.path())?),
         (Ok(status), parts, before),
         "status, the parts stderr names in order, and the definition's folder as it was: {stderr}"
     );
@@ -685,9 +688,7 @@ fn a_definition_that_never_prints_ends_as_a_temporary_failure_at_a_signal_and_en
         let mut reader = BufReader::new(fs_err::File::open(&held)?);
         let mut definition = String::new();
         reader.read_line(&mut definition)?;
-        if !definition.is_empty() {
-            kill_process(pid, sent)?;
-        }
+        (!definition.is_empty()).then(|| kill_process(pid, sent)).transpose()?;
         let mut rest = Vec::new();
         reader.read_to_end(&mut rest)?;
         Ok((waited.join().map_err(|_| io::Error::other("the engine's waiter panicked"))??, definition, rest))

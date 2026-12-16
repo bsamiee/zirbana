@@ -55,7 +55,7 @@ where E: From<ImageError> {
     let files = iter::chain(find_present(&root, &FILES, snapshot), version).collect::<BTreeSet<_>>();
     let manifest = |path: &Path| path.starts_with(&root) && path.file_name().is_some_and(|name| name == "pyproject.toml");
     let read = snapshot.iter().filter(|(path, _)| files.contains(*path) || manifest(Path::new(path))).map(|(path, bytes)| (path.as_str(), bytes.as_slice())).collect::<BTreeMap<_, _>>();
-    let evaluated = async |command: &[&str]| run(Evaluation { image: PIN.build, files: read.clone(), workdir: in_repo(&root), command: command.iter().map(|word| (*word).to_owned()).collect() }).await;
+    let evaluated = async |command: &[&str]| run(Evaluation { image: PIN.build, files: read.clone(), workdir: in_repo(&root), command: command.iter().copied().map(str::to_owned).collect() }).await;
     let listed = evaluated(&["uv", "workspace", "list", "--paths"]).await?;
     let listing = str::from_utf8(&listed).map_err(|source| ImageError::Text { input: Input::Members(PathBuf::from(&root)), source })?;
     let held = |line: &str| match Path::new(line).strip_prefix(in_repo("")) {
@@ -72,7 +72,7 @@ where E: From<ImageError> {
     let Pylock { packages } = toml::from_slice(&pylock).map_err(|source| ImageError::Toml { input: export, source: Box::new(source) })?;
     let exported = packages.into_iter().map(|Locked { local: Located { path } }| join_within(&root, &path)).collect::<Result<BTreeSet<_>, _>>()?;
     let installed = exported.contains(&folder);
-    let manifests = members.iter().filter(|member| **member != root).map(|member| join(member, "pyproject.toml")).collect();
+    let manifests = members.iter().filter(|&member| member != &root).map(|member| join(member, "pyproject.toml")).collect();
     let sources = iter::chain(exported, [folder]).collect();
     Ok(Closure { root, files, manifests, sources, stubs: BTreeSet::new(), installed, images: PIN })
 }

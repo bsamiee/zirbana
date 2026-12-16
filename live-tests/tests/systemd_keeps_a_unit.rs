@@ -8,11 +8,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::{env, thread};
 
+use futures::{StreamExt as _, TryStreamExt as _, stream};
 use rstest::rstest;
 use serde_json::{Value, json};
 use zirbana_docker::{Project, labels};
-use zirbana_document::{Daemon, Name, Os, Scope, Subject};
-use zirbana_plan::{EngineHome, Keep, Own, kept};
+use zirbana_document::{Daemon, Keep, Name, Os, Restart, Scope, Start, Subject};
+use zirbana_plan::{EngineHome, Own, kept};
 use zirbana_supervisor::{
     Act, Change, Endpoint, File, Status, Trim, changed, contents, digested, files, housekeeping, installed, observed, placed, planned, prefixed, read_status, tidied, timed, timer, trimmed,
 };
@@ -32,9 +33,7 @@ async fn applied(backend: &str, rows: &Value) -> io::Result<Vec<Change>> {
     let observation = observation.map_err(|failed| io::Error::other(format!("{failed:?}")))?;
     let stages = planned(Os::Linux, &prefixed(&named, &environment), Path::new(HOME), &wanted, &observation, &Subject::Local);
     let plan = stages.map_err(|failed| io::Error::other(format!("{failed:?}")))?.into_iter().flatten().collect::<Vec<_>>();
-    for change in &plan {
-        changed(Endpoint::Here(Os::Linux), Path::new(HOME), change).await.map_err(io::Error::other)?;
-    }
+    stream::iter(&plan).then(|change| changed(Endpoint::Here(Os::Linux), Path::new(HOME), change)).try_collect::<()>().await.map_err(io::Error::other)?;
     Ok(plan)
 }
 
@@ -51,7 +50,7 @@ async fn state(scope: Scope, verb: &str, unit: &str) -> io::Result<String> { tex
 
 async fn by_hand(scope: Scope, script: &str, path: &Path) -> io::Result<()> { succeeded(ran(scope == Scope::System, &["sh", "-c", script, "sh", &path.display().to_string()]).await?).map(drop) }
 
-fn one(backend: &str, rows: &Value) -> io::Result<(Daemon<Keep, Scope>, BTreeMap<PathBuf, File>)> {
+fn one(backend: &str, rows: &Value) -> io::Result<(Daemon<Keep<Start, Restart, NonZero<u16>>, Scope>, BTreeMap<PathBuf, File>)> {
     let daemon = daemon(Os::Linux, backend, rows)?;
     let rendered =
         files(Os::Linux, &prefixed(&Name::try_new(backend).map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?), &daemon, Path::new(HOME)).map_err(io::Error::other)?;
@@ -73,7 +72,7 @@ fn removal(name: &str, scope: Scope, files: impl IntoIterator<Item = PathBuf>) -
 }
 
 async fn environ(pid: u32) -> io::Result<BTreeSet<Vec<u8>>> {
-    Ok(succeeded(ran(true, &["cat", &format!("/proc/{pid}/environ")]).await?)?.stdout.split(|byte| *byte == 0).filter(|variable| !variable.is_empty()).map(<[u8]>::to_vec).collect())
+    Ok(succeeded(ran(true, &["cat", &format!("/proc/{pid}/environ")]).await?)?.stdout.split(|&byte| byte == 0).filter(|variable| !variable.is_empty()).map(<[u8]>::to_vec).collect())
 }
 
 #[rstest]
@@ -100,29 +99,33 @@ async fn inside_a_unit_is_loaded_left_reloaded_after_each_hand_edit_and_removed_
     let [file, environment] = <[PathBuf; 2]>::try_from(files.keys().cloned().collect::<Vec<_>>()).map_err(|paths| io::Error::other(format!("{paths:?}")))?;
 
     assert_eq!(applied(&backend, &rows).await?, vec![change(&name, scope, Act::Load(files.clone()))], "a first plan loads the unit");
-    let Status::Running { pid } = settled(Os::Linux, scope, &name, |status| matches!(status, Status::Running { pid: _ })).await? else { return Err(io::Error::other("no process")) };
+    let pid = match settled(Os::Linux, scope, &name, |status| matches!(status, Status::Running { pid: _ })).await? {
+        Status::Running { pid } => Ok(pid),
+        Status::Unloaded | Status::Exited { code: _ } | Status::Signalled { signal: _ } => Err(io::Error::other("no process")),
+    }?;
     assert!(environ(pid.get()).await?.contains(b"TEXT=x\ny\rz \"q\" \\ $HOME 100%".as_slice()), "a variable reaches the program as written");
     let states = [state(scope, "is-enabled", &service).await?, state(scope, "is-active", &service).await?];
     assert_eq!(states, ["enabled", "active"], "a unit that starts at login or boot is enabled under `WantedBy=` and started");
-    let mut modes = Vec::new();
-    for path in [&file, &environment] {
-        modes.push(fs_err::tokio::metadata(path).await?.permissions().mode() & 0o777);
-    }
+    let modes = stream::iter([&file, &environment]).then(async |path| io::Result::Ok(fs_err::tokio::metadata(path).await?.permissions().mode() & 0o777)).try_collect::<Vec<_>>().await?;
     assert_eq!(modes, [0o644, 0o600], "the environment file at mode 0600, and the unit, which holds no variable, at 0644");
     assert_eq!(applied(&backend, &rows).await?, vec![change(&name, scope, Act::Unchanged)], "a second plan of the same document changes nothing");
 
-    for (edit, script, of_unit) in EDITS {
-        let before = read_status(Endpoint::Here(Os::Linux), scope, &name).await.map_err(io::Error::other)?.status;
-        by_hand(scope, script, if of_unit { &file } else { &environment }).await?;
-        assert_eq!(applied(&backend, &rows).await?, vec![change(&name, scope, reloaded(&files))], "{edit} is seen and reloaded");
-        let after = settled(Os::Linux, scope, &name, |status| matches!(status, Status::Running { pid: _ }) && *status != before).await?;
-        assert_ne!(after, before, "after {edit} the reloaded unit runs as a process of its own, its count of starts reset");
-        assert!(!fs_err::tokio::try_exists(file.with_extension("service.d")).await?, "after {edit} no drop-in of a person's stays");
-        assert_eq!(applied(&backend, &rows).await?, vec![change(&name, scope, Act::Unchanged)], "after {edit} the reloaded unit is as wanted");
-    }
+    stream::iter(EDITS)
+        .then(async |(edit, script, of_unit)| {
+            let before = read_status(Endpoint::Here(Os::Linux), scope, &name).await.map_err(io::Error::other)?.status;
+            by_hand(scope, script, if of_unit { &file } else { &environment }).await?;
+            assert_eq!(applied(&backend, &rows).await?, vec![change(&name, scope, reloaded(&files))], "{edit} is seen and reloaded");
+            let after = settled(Os::Linux, scope, &name, |status| matches!(status, Status::Running { pid: _ }) && *status != before).await?;
+            assert_ne!(after, before, "after {edit} the reloaded unit runs as a process of its own, its count of starts reset");
+            assert!(!fs_err::tokio::try_exists(file.with_extension("service.d")).await?, "after {edit} no drop-in of a person's stays");
+            assert_eq!(applied(&backend, &rows).await?, vec![change(&name, scope, Act::Unchanged)], "after {edit} the reloaded unit is as wanted");
+            Ok::<(), io::Error>(())
+        })
+        .try_collect::<()>()
+        .await?;
 
     assert_eq!(applied(&backend, &json!([])).await?, vec![removal(&name, scope, files.keys().cloned())], "a unit no row wants is removed with its files");
-    assert_eq!(settled(Os::Linux, scope, &name, |status| *status == Status::Unloaded).await?, Status::Unloaded, "the removed unit is unloaded");
+    assert_eq!(settled(Os::Linux, scope, &name, |&status| status == Status::Unloaded).await?, Status::Unloaded, "the removed unit is unloaded");
     assert_eq!(state(scope, "is-active", &service).await?, "inactive", "the removed unit runs nothing");
     assert_eq!((fs_err::tokio::try_exists(&file).await?, fs_err::tokio::try_exists(&environment).await?), (false, false), "the removed unit's files are gone");
     assert_eq!(applied(&backend, &json!([])).await?, vec![], "nothing is left to remove");
@@ -158,7 +161,7 @@ async fn inside_a_manual_unit_is_written_unloaded_reloaded_once_started_by_hand_
     assert_eq!(state(scope, "is-enabled", &service).await?, "static", "the reload links nothing");
 
     assert_eq!(applied(&backend, &json!([])).await?, vec![removal(&name, scope, files.keys().cloned())], "its row's removal removes its files");
-    assert_eq!(settled(Os::Linux, scope, &name, |status| *status == Status::Unloaded).await?, Status::Unloaded, "the removed manual unit is unloaded");
+    assert_eq!(settled(Os::Linux, scope, &name, |&status| status == Status::Unloaded).await?, Status::Unloaded, "the removed manual unit is unloaded");
     let exist = [fs_err::tokio::try_exists(files.keys().next().ok_or(io::ErrorKind::NotFound)?).await?, fs_err::tokio::try_exists(&environment).await?];
     assert_eq!(exist, [false, false], "the removed manual unit's files are gone");
     assert_eq!(applied(&backend, &json!([])).await?, vec![], "nothing is left to remove");
@@ -184,7 +187,7 @@ async fn inside_a_running_unit_whose_files_a_person_removed_is_stopped_by_a_plan
     succeeded(ran(scope == Scope::System, &systemctl(scope, &["daemon-reload"])).await?)?;
     assert_matches!(read_status(Endpoint::Here(Os::Linux), scope, &name).await.map_err(io::Error::other)?.status, Status::Running { pid: _ }, "a unit whose files are gone runs on");
     assert_eq!(applied(&backend, &json!([])).await?, vec![removal(&name, scope, [])], "a listed unit no file holds is removed in its scope");
-    assert_eq!(settled(Os::Linux, scope, &name, |status| *status == Status::Unloaded).await?, Status::Unloaded, "the removal unloads its job");
+    assert_eq!(settled(Os::Linux, scope, &name, |&status| status == Status::Unloaded).await?, Status::Unloaded, "the removal unloads its job");
     assert_eq!(state(scope, "is-active", &format!("{name}.service")).await?, "inactive", "the removed unit runs nothing");
     assert_eq!(applied(&backend, &json!([])).await?, vec![], "nothing is left to remove, its dangling link gone");
     Ok(())
@@ -202,7 +205,7 @@ fn inside_a_unit_whose_scope_changes_leaves_its_old_manager_and_loads_under_the_
         assert_matches!(settled(Os::Linux, Scope::User, NAME, |status| matches!(status, Status::Running { pid: _ })).await?, Status::Running { pid: _ }, "the user's unit runs");
         let moved = vec![removal(NAME, Scope::User, user.keys().cloned()), change(NAME, Scope::System, Act::Load(system.clone()))];
         assert_eq!(applied(BACKEND, &rows("system")).await?, moved, "the user's files are removed before the system's unit loads");
-        assert_eq!(settled(Os::Linux, Scope::User, NAME, |status| *status == Status::Unloaded).await?, Status::Unloaded, "the user's manager no longer runs the unit");
+        assert_eq!(settled(Os::Linux, Scope::User, NAME, |&status| status == Status::Unloaded).await?, Status::Unloaded, "the user's manager no longer runs the unit");
         assert_matches!(settled(Os::Linux, Scope::System, NAME, |status| matches!(status, Status::Running { pid: _ })).await?, Status::Running { pid: _ }, "the system's manager runs it");
         assert_eq!(applied(BACKEND, &rows("system")).await?, vec![change(NAME, Scope::System, Act::Unchanged)], "the moved unit is as wanted");
 
@@ -211,9 +214,9 @@ fn inside_a_unit_whose_scope_changes_leaves_its_old_manager_and_loads_under_the_
         succeeded(ran(true, &["systemctl", "daemon-reload"]).await?)?;
         let back = vec![removal(NAME, Scope::System, []), change(NAME, Scope::User, Act::Load(user.clone()))];
         assert_eq!(applied(BACKEND, &rows("user")).await?, back, "the system's job, whose files are gone, is stopped before the user's loads");
-        assert_eq!(settled(Os::Linux, Scope::System, NAME, |status| *status == Status::Unloaded).await?, Status::Unloaded, "the system's manager no longer runs the unit");
+        assert_eq!(settled(Os::Linux, Scope::System, NAME, |&status| status == Status::Unloaded).await?, Status::Unloaded, "the system's manager no longer runs the unit");
         assert_eq!(applied(BACKEND, &json!([])).await?, vec![removal(NAME, Scope::User, user.keys().cloned())], "its row's removal removes the user's unit");
-        assert_eq!(settled(Os::Linux, Scope::User, NAME, |status| *status == Status::Unloaded).await?, Status::Unloaded, "the removed unit is unloaded");
+        assert_eq!(settled(Os::Linux, Scope::User, NAME, |&status| status == Status::Unloaded).await?, Status::Unloaded, "the removed unit is unloaded");
         assert_eq!(applied(BACKEND, &json!([])).await?, vec![], "nothing is left to remove");
         Ok(())
     })
@@ -319,16 +322,17 @@ fn inside_a_log_a_sweep_rotates_as_its_daemon_writes_keeps_each_line_once_in_ord
     let log = kept(EngineHome::User(Path::new(HOME)), Own::Log { name: NAME });
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
         applied(BACKEND, &rows).await?;
-        for _ in 0..300 {
-            if match fs_err::tokio::metadata(&log).await {
-                Err(absent) if absent.kind() == io::ErrorKind::NotFound => 0,
-                metadata => metadata?.len(),
-            } > 1024
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        let sizes = stream::iter(0..300).then(async |_| match fs_err::tokio::metadata(&log).await {
+            Err(absent) if absent.kind() == io::ErrorKind::NotFound => io::Result::Ok(0),
+            metadata => Ok(metadata?.len()),
+        });
+        sizes
+            .try_take_while(|&size| core::future::ready(Ok(size <= 1024)))
+            .try_for_each(async |_| {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                Ok(())
+            })
+            .await?;
         let trim = trimmed(Os::Linux, EngineHome::User(Path::new(HOME)), &zirbana_supervisor::held(Os::Linux, EngineHome::User(Path::new(HOME))).await.map_err(io::Error::other)?);
         assert_eq!(trim, Trim { rotated: BTreeMap::from([(NAME.to_owned(), 4)]), ..Trim::default() }, "the unit's limit rotates its log past 1 KiB");
         tidied(EngineHome::User(Path::new(HOME)), trim, NonZero::<usize>::MIN).await.map_err(|failed| io::Error::other(format!("{failed:?}")))?;
@@ -344,9 +348,7 @@ fn inside_a_log_a_sweep_rotates_as_its_daemon_writes_keeps_each_line_once_in_ord
             (Some(&1), true, true, true),
             "`.1` from the first line and the live file after the truncation, each line once and in order, missing those of the copy's gap alone: {rotated:?} {live:?}"
         );
-        for file in [log.with_added_extension("1"), log] {
-            fs_err::tokio::remove_file(file).await?;
-        }
+        stream::iter([log.with_added_extension("1"), log]).then(fs_err::tokio::remove_file).try_collect::<()>().await?;
         Ok(())
     })
 }
@@ -397,10 +399,7 @@ impl Drop for Host {
         let removed = docker(&self.socket, &["rm", "--force", "--volumes", &self.name]).and_then(succeeded);
         let unbuilt = docker(&self.socket, &["image", "rm", &self.name]).and_then(succeeded);
         let unpulled = self.pulled.map_or(Ok(()), |base| if held(&self.socket, base)? { docker(&self.socket, &["image", "rm", base]).and_then(succeeded).map(drop) } else { Ok(()) });
-        match (removed, unbuilt, unpulled) {
-            (Ok(_), Ok(_), Ok(())) => (),
-            (removed, unbuilt, unpulled) => assert!(thread::panicking(), "the case removes {}: {removed:?} {unbuilt:?} {unpulled:?}", self.name),
-        }
+        assert!(removed.is_ok() && unbuilt.is_ok() && unpulled.is_ok() || thread::panicking(), "the case removes {}: {removed:?} {unbuilt:?} {unpulled:?}", self.name);
     }
 }
 

@@ -6,6 +6,7 @@ use std::path::Path;
 use bollard::container::{AttachContainerResults, LogOutput};
 use bollard::query_parameters::{AttachContainerOptions, CreateImageOptions};
 use bollard_stubs::models::{ContainerCreateBody, ContainerCreateResponse, ContainerSummary, ContainerSummaryStateEnum, EndpointSettings, HostConfig};
+use futures::future::OptionFuture;
 use futures::{TryStreamExt as _, future};
 use ipnet::IpNet;
 use itertools::Itertools as _;
@@ -50,12 +51,12 @@ where S: BuildHasher {
 
 pub fn renewal(record: Option<&Record>, container: &ContainerSummary, accepted: Option<u64>, now: Timestamp) -> Result<Option<Record>, DockerError> {
     let labels = container.labels.as_ref();
-    let (Some(time), Some(accepted)) = (timed(labels)?, accepted) else { return Ok(None) };
-    match record {
-        None => Ok(due(None, labels).map(|deadline| Record { deadline, accepted })),
-        Some(held) if accepted < held.accepted => Ok(Some(Record { deadline: held.deadline, accepted })),
-        Some(held) if accepted == held.accepted => Ok(None),
-        Some(held) => {
+    match (timed(labels)?.zip(accepted), record) {
+        (None, _) => Ok(None),
+        (Some((_, accepted)), None) => Ok(due(None, labels).map(|deadline| Record { deadline, accepted })),
+        (Some((_, accepted)), Some(held)) if accepted < held.accepted => Ok(Some(Record { deadline: held.deadline, accepted })),
+        (Some((_, accepted)), Some(held)) if accepted == held.accepted => Ok(None),
+        (Some((time, accepted)), Some(held)) => {
             let later = now.checked_add(*time.as_ref())?;
             Ok((later > held.deadline).then_some(Record { deadline: later, accepted }))
         }
@@ -71,7 +72,7 @@ pub async fn held(file: &Path) -> Result<Option<Record>, DockerError> {
 }
 
 pub async fn renewed(docker: &Docker, file: &Path, container: &ContainerSummary, now: Timestamp) -> Result<Option<Record>, NEVec<DockerError>> {
-    async fn accepted(docker: &Docker, id: &str, state: Option<ContainerSummaryStateEnum>) -> Result<Option<u64>, DockerError> {
+    async fn accepted(docker: &Docker, id: &str) -> Result<u64, DockerError> {
         const COUNTER: &str = "registry.k8s.io/kube-proxy:v1.38.0-beta.0@sha256:31d8eda976fba14e22fb0c1863b728b70d9f23e0b8be635ff2613f6d2d16b930";
         const COUNTED: &str = r#"for link in /sys/class/net/*; do link=${link##*/}; [ "$link" = lo ] || devices="${devices:+$devices, }\"$link\""; done
 {
@@ -117,12 +118,9 @@ pub async fn renewed(docker: &Docker, file: &Path, container: &ContainerSummary,
             let counted = "tcp flags & (syn | ack) == syn | ack counter name accepted";
             Ok(to.chain(inside).sorted().map(|(at, not, set)| format!("add rule netdev zirbana egress {at} daddr {not}{{ {set} }} {counted}")).join("\n"))
         }
-        if state != Some(ContainerSummaryStateEnum::RUNNING) {
-            return Ok(None);
-        }
-        if gone(docker.inspect_image(COUNTER).await)?.is_none() {
-            docker.create_image(Some(CreateImageOptions { from_image: Some(COUNTER.to_owned()), ..CreateImageOptions::default() }), None, None).try_for_each(async |_| Ok(())).await?;
-        }
+        let missing = gone(docker.inspect_image(COUNTER).await)?.is_none();
+        let pull = missing.then(|| docker.create_image(Some(CreateImageOptions { from_image: Some(COUNTER.to_owned()), ..CreateImageOptions::default() }), None, None).try_for_each(async |_| Ok(())));
+        OptionFuture::from(pull).await.transpose()?;
         let networks = inspect_container(docker, id).await?.and_then(|held| held.network_settings?.networks).unwrap_or_default();
         let body = ContainerCreateBody {
             image: Some(COUNTER.to_owned()),
@@ -150,16 +148,20 @@ pub async fn renewed(docker: &Docker, file: &Path, container: &ContainerSummary,
         };
         let counted = read.await;
         let removed = discarded(docker, &helper).await;
-        Validated::from(counted).map2(Validated::from(removed), |count, ()| Some(count)).ok().map_err(|failures| failures.into_nonempty_iter().next().0)
+        Validated::from(counted).map2(Validated::from(removed), |count, ()| count).ok().map_err(|failures| failures.into_nonempty_iter().next().0)
     }
     let id = identified(container)?;
-    let (sampled, record) = future::join(accepted(docker, id, container.state), held(file)).await;
-    let (accepted, record) = Validated::from(sampled).map2(Validated::from(record), |count, kept| (count, kept)).ok()?;
-    let Some(next) = renewal(record.as_ref(), container, accepted, now)? else { return Ok(None) };
-    #[expect(clippy::expect_used, reason = "`Record` holds a `Timestamp`, which serializes through `collect_str`, and a `u64`, and `serde_json` writes either into a `Vec<u8>` for every value")]
-    let bytes = serde_json::to_vec(&next).expect("a record of plain fields");
-    let path = file.to_owned();
-    let wrote = task::spawn_blocking(move || staged(&path, 0o600, bytes.as_slice())).await;
-    wrote.map_err(io::Error::from).flatten().map_err(DockerError::from)?;
-    Ok(Some(next))
+    let sampling = (container.state == Some(ContainerSummaryStateEnum::RUNNING)).then(|| accepted(docker, id));
+    let (sampled, record) = future::join(OptionFuture::from(sampling), held(file)).await;
+    let (accepted, record) = Validated::from(sampled.transpose()).map2(Validated::from(record), |count, kept| (count, kept)).ok()?;
+    if let Some(next) = renewal(record.as_ref(), container, accepted, now)? {
+        #[expect(clippy::expect_used, reason = "`Record` holds a `Timestamp`, which serializes through `collect_str`, and a `u64`, and `serde_json` writes either into a `Vec<u8>` for every value")]
+        let bytes = serde_json::to_vec(&next).expect("a record of plain fields");
+        let path = file.to_owned();
+        let wrote = task::spawn_blocking(move || staged(&path, 0o600, bytes.as_slice())).await;
+        wrote.map_err(io::Error::from).flatten().map_err(DockerError::from)?;
+        Ok(Some(next))
+    } else {
+        Ok(None)
+    }
 }

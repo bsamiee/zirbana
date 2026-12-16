@@ -87,10 +87,8 @@ async fn a_named_plan_reads_the_config_of_its_environment_and_refuses_each_faile
     fs_err::tokio::write(root.path().join("backend.ts"), definition).await?;
     let planned = async |arguments: &[&str], given: Option<&str>| {
         let mut command = Command::new(engine.as_std_path());
-        command.args(arguments).current_dir(root.path()).env_remove("DOPPLER_TOKEN").env_remove("ZIRBANA_LOG").stdin(Stdio::null());
-        if let Some(value) = given {
-            command.env("DOPPLER_TOKEN", value);
-        }
+        command.args(arguments).current_dir(&root).env_remove("DOPPLER_TOKEN").env_remove("ZIRBANA_LOG").stdin(Stdio::null());
+        command.envs(given.map(|value| ("DOPPLER_TOKEN", value)));
         let output = command.output().await?;
         let (stdout, stderr) = (String::from_utf8_lossy(&output.stdout).into_owned(), String::from_utf8_lossy(&output.stderr).into_owned());
         tokio::io::stdout().write_all(format!("zirbana {} ended with {}\n--- stdout\n{stdout}--- stderr\n{stderr}---\n", arguments.join(" "), output.status).as_bytes()).await?;
@@ -127,7 +125,7 @@ async fn a_named_plan_reads_the_config_of_its_environment_and_refuses_each_faile
     assert_eq!((status, stdout, stderr.starts_with("error: the definition printed a document this engine refuses") && stderr.ends_with(&missing)), (Some(65), String::new(), true), "{stderr}");
     let (code, printed, said) = holding;
     assert_eq!((code, said.as_str()), (Some(0), ""), "every secret held, the environment is planned as placed");
-    let Plan { placed, routes } = serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(&printed)).map_err(Untried::Unplanned)?;
+    let Plan { placed, routes } = zirbana_document::read(printed.as_bytes()).map_err(Untried::Unplanned)?;
     let search = Row { kind: "container".to_owned(), name: "search".to_owned(), on: Some("web".to_owned()) };
     assert_eq!((placed.contains(&search), routes), (true, Vec::new()), "the container lands on the one machine of its environment: {placed:?}");
     let absent = format!("error: Doppler's read of the config `staging` of its project `{project}` answered 404 Not Found: Could not find requested config 'staging'\n");

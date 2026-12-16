@@ -5,6 +5,7 @@ use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::Path;
 use std::{env, io, process};
 
+use futures::{TryStreamExt as _, stream};
 use nonempty_collections::{NEVec, nev};
 use rustix::process::{Gid, getegid, getgroups, getuid};
 use semver::Version;
@@ -48,11 +49,11 @@ pub struct Account {
 
 #[must_use]
 pub fn login(passwd: &str, uid: u32) -> Option<Account> {
-    passwd.lines().find_map(|line| match line.split(':').next_chunk().ok()? {
-        #[cfg_attr(dylint_lib = "rasm_lints", expect(discarded_error, reason = "A name `UserName` refuses is no login `usermod` can be handed, so it answers as a user id with no entry"))]
-        [name, _, id] if id.parse() == Ok(uid) => name.parse::<UserName>().ok().map(|name| Account { name, uid }),
-        [_, _, _] => None,
-    })
+    passwd
+        .lines()
+        .filter_map(|line| line.split(':').next_chunk().ok())
+        .filter(|[_, _, id]| id.parse() == Ok(uid))
+        .find_map(|[name, _, _]| if let Ok(name) = name.parse::<UserName>() { Some(Account { name, uid }) } else { None })
 }
 
 #[must_use]
@@ -109,14 +110,16 @@ pub async fn accessed(home: &Path, socket: &Path) -> Result<Option<process::Comm
     let connected = if first.as_ref().is_err_and(|absent| absent.kind() == ErrorKind::NotFound) && !unit().await? {
         let (script, account) = (kept(EngineHome::User(home), Own::Install), user().await?);
         installed(SCRIPT, SCRIPT_SHA256, Packed::File { program: script.clone() }).await?;
-        for step in installing(&script, &account, io::stdin().is_terminal()) {
-            let (program, words) = step.split_first();
-            let mut run = Command::new(program);
-            run.args(words).kill_on_drop(true);
-            let command = format!("{:?}", run.as_std());
-            let status = run.status().await.map_err(|source| DockerError::Unrun { command: command.clone(), source })?;
-            status.success().ok_or_else(|| DockerError::ended(command, status, &[]))?;
-        }
+        stream::iter(installing(&script, &account, io::stdin().is_terminal()).into_iter().map(Ok))
+            .try_for_each(async |step| {
+                let (program, words) = step.split_first();
+                let mut run = Command::new(program);
+                run.args(words).kill_on_drop(true);
+                let command = format!("{:?}", run.as_std());
+                let status = run.status().await.map_err(|source| DockerError::Unrun { command: command.clone(), source })?;
+                status.success().ok_or_else(|| DockerError::ended(command, status, &[]))
+            })
+            .await?;
         UnixStream::connect(socket).await
     } else {
         first

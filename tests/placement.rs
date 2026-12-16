@@ -7,10 +7,6 @@ use zirbana_plan::{Hosting, Instance, Placed, Placement, Resources, placed};
 
 use crate::document::{assert_refusals, checked, thing};
 
-// --- [TYPES] ---------------------------------------------------------------------------
-
-type Outcome = Result<(), Failure>;
-
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
 const ONE: &str = r#","machines":[{"id":"machine:web","capacity":{"ssh":{"host":"203.0.113.7"}}}]"#;
@@ -88,7 +84,7 @@ fn unhonored(subject: Subject, field: Field, by: By, within: Subject) -> Refusal
 // --- [LANDING] -------------------------------------------------------------------------
 
 #[test]
-fn each_thing_lands_where_its_row_places_it_and_an_app_left_out_lands_nowhere() -> Outcome {
+fn each_thing_lands_where_its_row_places_it_and_an_app_left_out_lands_nowhere() -> Result<(), Failure> {
     let apps = [
         portfolio(r#","needs":{"db":{"postgres":{}},"files":{"bucket":{}},"sessions":"cache"},"processes":{"web":{"port":3000},"work":{}}"#),
         r#"{"id":"app:resize","source":{"node":{"folder":"./apps/resize"}},"needs":{"db":{"postgres":{}}},"processes":{"work":{}}}"#.to_owned(),
@@ -107,7 +103,7 @@ fn each_thing_lands_where_its_row_places_it_and_an_app_left_out_lands_nowhere() 
     let instances = r#","instances":[{"part":"postgres","id":"instance:main"},{"part":"postgres","id":"instance:jobs","serves":["app:resize"]}]"#;
     let fields = format!(r#"{TWO},"apps":["app:portfolio","app:resize"]{instances}{CONTAINER}{DAEMON},"place":[{}]"#, rows.join(","));
     let (web, on_box) = (Name::try_new("web")?, Name::try_new("box")?);
-    let copies = |counts: &[(&Name, usize)]| At::Machines(counts.iter().map(|(machine, count)| ((*machine).clone(), *count)).collect());
+    let copies = |counts: &[(&Name, usize)]| At::Machines(counts.iter().map(|&(machine, count)| (machine.clone(), count)).collect());
     let want = BTreeMap::from([
         (Held::Stated(thing(Kind::Container, "search")?), vec![copies(&[(&on_box, 1)])]),
         (Held::Stated(thing(Kind::Daemon, "sync")?), vec![copies(&[(&on_box, 1)])]),
@@ -165,7 +161,7 @@ fn each_thing_lands_where_its_row_places_it_and_an_app_left_out_lands_nowhere() 
     &format!(r#"{ONE},"members":["rustfs"],"place":[{{"thing":"bucket","on":"machine:web"}}]"#),
     || Ok(vec![unhonored(Subject::Owner(Owner::App { app: Id::try_from(Name::try_new("portfolio")?)?, key: "files".parse()? }), Field::Forms, By::Unformed("rustfs"), production()?)])
 )]
-fn thing_is_refused_by_name_unless_one_machine_holds_it(#[case] apps: &str, #[case] fields: &str, #[case] want: fn() -> Result<Vec<Refusal>, Refusal>) -> Outcome {
+fn thing_is_refused_by_name_unless_one_machine_holds_it(#[case] apps: &str, #[case] fields: &str, #[case] want: fn() -> Result<Vec<Refusal>, Refusal>) -> Result<(), Failure> {
     assert_refusals(&document(apps, fields), planned, &want()?, fields);
     Ok(())
 }
@@ -184,7 +180,7 @@ fn thing_is_refused_by_name_unless_one_machine_holds_it(#[case] apps: &str, #[ca
 #[case::stream_in_a_database(r#""events":{"stream":{}}"#, "", Category::RelationalDatabase, || Ok(At::Member(Member::Postgres, Name::try_new("web")?)))]
 #[case::cache(r#""sessions":"cache""#, "", Category::Cache, || Ok(At::Member(Member::Valkey, Name::try_new("web")?)))]
 #[case::kept_data(r#""sessions":"kv""#, "", Category::KeyValue, || Ok(At::Member(Member::Valkey, Name::try_new("web")?)))]
-fn request_derives_the_form_and_member_its_environment_gives(#[case] needs: &str, #[case] fields: &str, #[case] category: Category, #[case] want: fn() -> Result<At, Refusal>) -> Outcome {
+fn request_derives_the_form_and_member_its_environment_gives(#[case] needs: &str, #[case] fields: &str, #[case] category: Category, #[case] want: fn() -> Result<At, Refusal>) -> Result<(), Failure> {
     let text = document(&portfolio(&format!(r#","needs":{{{needs}}}"#)), &format!("{ONE}{fields}"));
     let got = planned(&text)?.map(|placements| landed(&placements).remove(&Held::Derived(category)));
     assert_eq!(got, Ok(Some(vec![want()?])), "needs {needs} with {fields}");
@@ -211,7 +207,7 @@ fn request_derives_the_form_and_member_its_environment_gives(#[case] needs: &str
         ])
     }
 )]
-fn two_forms_or_members_of_one_category_are_refused(#[case] text: &str, #[case] want: fn() -> Result<Vec<Refusal>, Refusal>) -> Outcome {
+fn two_forms_or_members_of_one_category_are_refused(#[case] text: &str, #[case] want: fn() -> Result<Vec<Refusal>, Refusal>) -> Result<(), Failure> {
     assert_refusals(text, planned, &want()?, "two forms or members of one category");
     Ok(())
 }
@@ -221,7 +217,7 @@ fn two_forms_or_members_of_one_category_are_refused(#[case] text: &str, #[case] 
 #[rstest]
 #[case::login_under_the_system_scope_it_defaults_to(r#","keep":{"start":"login"}"#, &[Field::Start])]
 #[case::ready_on_notice(r#","keep":{"ready":"notify"}"#, &[])]
-fn environment_daemon_is_a_system_unit_of_systemd(#[case] keep: &str, #[case] fields: &[Field]) -> Outcome {
+fn environment_daemon_is_a_system_unit_of_systemd(#[case] keep: &str, #[case] fields: &[Field]) -> Result<(), Failure> {
     let text = document("", &format!(r#"{ONE},"daemons":[{{"id":"daemon:sync","command":["sync"]{keep}}}]"#));
     let want = fields.iter().map(|field| Ok(unhonored(thing(Kind::Daemon, "sync")?, field.clone(), By::Supervisor(Supervisor::Systemd), production()?))).collect::<Result<Vec<_>, Refusal>>()?;
     assert_refusals(&text, planned, &want, keep);
@@ -247,7 +243,7 @@ fn environment_daemon_is_a_system_unit_of_systemd(#[case] keep: &str, #[case] fi
         ])
     }
 )]
-fn cluster_environment_is_refused_whole_by_its_scheduling(#[case] text: &str, #[case] want: fn() -> Result<Vec<Refusal>, Refusal>) -> Outcome {
+fn cluster_environment_is_refused_whole_by_its_scheduling(#[case] text: &str, #[case] want: fn() -> Result<Vec<Refusal>, Refusal>) -> Result<(), Failure> {
     assert_refusals(text, planned, &want()?, "an environment under `cluster`");
     Ok(())
 }

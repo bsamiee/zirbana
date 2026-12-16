@@ -11,7 +11,7 @@ use std::path::Path;
 use bollard::exec::{CreateExecOptions, StartExecResults};
 use bollard::models::PortBinding;
 use bollard::query_parameters::{RemoveContainerOptions, RemoveVolumeOptions};
-use futures::TryStreamExt as _;
+use futures::{StreamExt as _, TryStreamExt as _, stream};
 use nonempty_collections::NEVec;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
@@ -70,7 +70,7 @@ struct Case<'case> {
 
 async fn answered(port: u16, request: &[u8], length: u64, expected: &[u8]) -> io::Result<Vec<u8>> {
     let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
+    let tries = stream::repeat(()).filter_map(async |()| {
         let said = async {
             let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
             stream.write_all(request).await?;
@@ -79,12 +79,16 @@ async fn answered(port: u16, request: &[u8], length: u64, expected: &[u8]) -> io
             Ok::<_, io::Error>(said)
         };
         match time::timeout(Duration::from_secs(5), said).await {
-            Ok(Ok(said)) if said == expected || Instant::now() > deadline => return Ok(said),
-            Ok(Err(error)) if Instant::now() > deadline => return Err(error),
-            Err(elapsed) if Instant::now() > deadline => return Err(io::Error::other(elapsed)),
-            Ok(Ok(_) | Err(_)) | Err(_) => time::sleep(Duration::from_millis(250)).await,
+            Ok(Ok(said)) if said == expected || Instant::now() > deadline => Some(Ok(said)),
+            Ok(Err(error)) if Instant::now() > deadline => Some(Err(error)),
+            Err(elapsed) if Instant::now() > deadline => Some(Err(io::Error::other(elapsed))),
+            Ok(Ok(_) | Err(_)) | Err(_) => {
+                time::sleep(Duration::from_millis(250)).await;
+                None
+            }
         }
-    }
+    });
+    core::pin::pin!(tries).select_next_some().await
 }
 
 async fn twice<T>(case: &Case<'_>, reach: impl AsyncFn(&Case<'_>, &Record, &NEVec<Wanted>) -> Result<T, Unstarted>) -> Result<[(Vec<String>, Record, T); 2], Unstarted> {
@@ -138,17 +142,25 @@ async fn twice<T>(case: &Case<'_>, reach: impl AsyncFn(&Case<'_>, &Record, &NEVe
     async fn ended(case: &Case<'_>, record: &Record) -> Result<(), Unstarted> {
         let ProjectObservation { containers: held, networks: _, listed: _, volumes: _ } =
             observe_project(case.docker, &project(&case.backend, &Name::try_new("local").map_err(io::Error::other)?), BOUND).await?;
-        for name in held.iter().filter_map(|held| held.name.as_deref()) {
-            Box::pin(changed(case.docker, Change::Remove { name: name.trim_start_matches('/').to_owned() })).await?;
-        }
-        for port in record.instances.values().flat_map(|instance| instance.ports.values()) {
-            let deadline = Instant::now() + Duration::from_secs(20);
-            while let Err(taken) = TcpListener::bind((Ipv4Addr::LOCALHOST, port.get())) {
-                (Instant::now() <= deadline).then_some(()).ok_or(taken)?;
-                time::sleep(Duration::from_millis(250)).await;
-            }
-        }
-        Ok(())
+        stream::iter(held.iter().filter_map(|held| held.name.as_deref()))
+            .then(async |name| Box::pin(changed(case.docker, Change::Remove { name: name.trim_start_matches('/').to_owned() })).await)
+            .try_collect::<()>()
+            .await?;
+        stream::iter(record.instances.values().flat_map(|instance| instance.ports.values()))
+            .then(async |port| {
+                let deadline = Instant::now() + Duration::from_secs(20);
+                let tries = stream::repeat(()).filter_map(async |()| match TcpListener::bind((Ipv4Addr::LOCALHOST, port.get())) {
+                    Ok(_) => Some(Ok(())),
+                    Err(error) if Instant::now() > deadline => Some(Err(Unstarted::from(error))),
+                    Err(_) => {
+                        time::sleep(Duration::from_millis(250)).await;
+                        None
+                    }
+                });
+                core::pin::pin!(tries).select_next_some().await
+            })
+            .try_collect()
+            .await
     }
 
     async fn cleared(docker: &Docker, backend: &Name) -> Result<(), Unstarted> {
@@ -162,17 +174,17 @@ async fn twice<T>(case: &Case<'_>, reach: impl AsyncFn(&Case<'_>, &Record, &NEVe
         let ProjectObservation { containers: held, networks, listed, volumes } = observe_project(docker, &project, BOUND).await?;
         let forced = || Some(RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() });
         let named = held.iter().filter_map(|container| container.name.clone()).chain(listed.into_iter().flat_map(|listed| listed.names.into_iter().flatten()));
-        for name in named {
-            gone(docker.remove_container(name.trim_start_matches('/'), forced()).await)?;
-        }
+        stream::iter(named).then(async |name| gone(docker.remove_container(name.trim_start_matches('/'), forced()).await)).try_collect::<()>().await?;
         let owned = project.clone();
         let project = network(&project).name;
-        for name in networks.iter().filter(|bridge| belongs(bridge.labels.as_ref(), &owned)).filter_map(|bridge| bridge.name.as_deref()) {
-            gone(docker.remove_network(name).await)?;
-        }
-        for volume in volumes.iter().filter(|volume| volume.name.strip_prefix(project.as_str()).is_some_and(|rest| rest.starts_with('.'))) {
-            gone(docker.remove_volume(&volume.name, None::<RemoveVolumeOptions>).await)?;
-        }
+        stream::iter(networks.iter().filter(|bridge| belongs(bridge.labels.as_ref(), &owned)).filter_map(|bridge| bridge.name.as_deref()))
+            .then(async |name| gone(docker.remove_network(name).await))
+            .try_collect::<()>()
+            .await?;
+        stream::iter(volumes.iter().filter(|volume| volume.name.strip_prefix(&project).is_some_and(|rest| rest.starts_with('.'))))
+            .then(async |volume| gone(docker.remove_volume(&volume.name, None::<RemoveVolumeOptions>).await))
+            .try_collect::<()>()
+            .await?;
         Ok(())
     }
 

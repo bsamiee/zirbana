@@ -9,10 +9,6 @@ use zirbana_supervisor::{File, SupervisorError, files, prefixed, timer};
 
 use crate::document::decode;
 
-// --- [TYPES] ---------------------------------------------------------------------------
-
-type Outcome = Result<(), Failure>;
-
 // --- [ERRORS] --------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
@@ -31,7 +27,7 @@ enum Failure {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn listed(rendered: &[Vec<u8>], snapshot: &str) -> Outcome {
+fn listed(rendered: &[Vec<u8>], snapshot: &str) -> Result<(), Failure> {
     match rendered {
         [list] => {
             let text = core::str::from_utf8(list)?.replace(concat!("/engine/", env!("CARGO_PKG_VERSION"), "/"), "/engine/<version>/");
@@ -56,7 +52,7 @@ fn listed(rendered: &[Vec<u8>], snapshot: &str) -> Outcome {
     r#"{"id":"daemon:sync","command":["/opt/sync/sync"],"scope":"system","user":"backup","keep":{"start":"manual","restart":"never"}}"#,
     "launchd-system-as-a-user"
 )]
-fn daemon_renders_one_property_list_of_every_field_it_states(#[case] row: &str, #[case] snapshot: &str) -> Outcome {
+fn daemon_renders_one_property_list_of_every_field_it_states(#[case] row: &str, #[case] snapshot: &str) -> Result<(), Failure> {
     let document = decode(&format!(r#"{{"schema":"<version>","backend":"tools","local":{{"daemons":[{row}]}}}}"#))?;
     let Resources { containers: _, daemons, instances: _ } = resolved(&document, Os::Macos).map_err(SupervisorError::Refused)?;
     let prefix = prefixed(&document.backend, &Name::try_new("local")?);
@@ -67,6 +63,6 @@ fn daemon_renders_one_property_list_of_every_field_it_states(#[case] row: &str, 
 #[rstest]
 #[case::user_agent_of_a_home(Scope::User, "launchd-timer-user")]
 #[case::system_daemon_of_a_machine(Scope::System, "launchd-timer-system")]
-fn timer_renders_one_calendar_list_that_logs_into_its_engine_folder(#[case] scope: Scope, #[case] snapshot: &str) -> Outcome {
+fn timer_renders_one_calendar_list_that_logs_into_its_engine_folder(#[case] scope: Scope, #[case] snapshot: &str) -> Result<(), Failure> {
     listed(&timer(Os::Macos, EngineHome::new(scope, Path::new("/Users/dev")))?.into_values().map(|file: File| file.bytes).collect::<Vec<_>>(), snapshot)
 }

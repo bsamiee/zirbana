@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::{panic, thread};
 
 use futures::future::OptionFuture;
+use futures::{StreamExt as _, TryStreamExt as _, stream};
 use nonempty_collections::NEVec;
 use russh::keys::{PublicKey, load_secret_key};
 use serde_json::{Value, json};
@@ -88,16 +89,14 @@ async fn printed(machine: &Connection, command: &str) -> Result<String, Untried>
 struct Stand(TempDir);
 
 impl Stand {
-    fn limactl<I>(&self, arguments: I) -> Command
-    where I: IntoIterator<Item: AsRef<OsStr>> {
-        let mut command = Command::new(kept(EngineHome::User(self.0.path()), Own::Limactl));
-        command.args(arguments).env("LIMA_HOME", kept(EngineHome::User(self.0.path()), Own::In(Subfolder::Lima))).env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin").stdin(Stdio::null());
-        command
-    }
-
     fn ran<I>(&self, arguments: I) -> Result<String, Untried>
     where I: IntoIterator<Item: AsRef<OsStr>> {
-        let output = self.limactl(arguments).output()?;
+        let output = Command::new(kept(EngineHome::User(self.0.path()), Own::Limactl))
+            .args(arguments)
+            .env("LIMA_HOME", kept(EngineHome::User(self.0.path()), Own::In(Subfolder::Lima)))
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .stdin(Stdio::null())
+            .output()?;
         output
             .status
             .success()
@@ -164,9 +163,9 @@ async fn on_a_stand_in_one_path_brings_a_bare_machine_to_its_baseline_and_its_da
     let stand = Stand(tempfile::Builder::new().prefix("zirbana-trial-s6-").tempdir_in("/tmp")?);
     let logged = |step: &str| writeln!(io::stdout(), "{step}");
     prepared(stand.0.path()).await.map_err(Untried::Prepared)?;
-    let sized = zirbana_document::Docker { cpus: NonZero::new(2), memory: NonZero::new(2 << 30).map(Size), start: None };
+    let sized = zirbana_document::Docker { cpus: Some(const { NonZero::new(2).unwrap() }), memory: Some(Size(const { NonZero::new(2 << 30).unwrap() })), start: None };
     let guest = file(&sized, NonZero::<usize>::MIN, NonZero::<u64>::MIN, "");
-    let Guest { base } = serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(&guest))?;
+    let Guest { base } = zirbana_document::read(guest.as_bytes())?;
     let stand_in = json!({
         "vmType": "vz",
         "base": base,
@@ -182,13 +181,13 @@ async fn on_a_stand_in_one_path_brings_a_bare_machine_to_its_baseline_and_its_da
     stand.ran([OsStr::new("start"), OsStr::new("--tty=false"), OsStr::new("--name"), OsStr::new(GUEST), yaml.as_os_str()])?;
     logged("guest started")?;
     let address = stand.shell(&["ip", "-4", "-o", "addr", "show", "lima0"])?;
-    let address = address.split_whitespace().skip_while(|word| *word != "inet").nth(1).and_then(|cidr| cidr.split_once('/')).map(|(address, _)| address.to_owned());
+    let address = address.split_whitespace().skip_while(|&word| word != "inet").nth(1).and_then(|cidr| cidr.split_once('/')).map(|(address, _)| address.to_owned());
     let host = Host::try_new(address.ok_or(Untried::Unaddressed)?)?;
     let user = stand.shell(&["id", "-un"])?;
     let host_key = PublicKey::from_openssh(&stand.shell(&["cat", "/etc/ssh/ssh_host_ed25519_key.pub"])?)?;
     let key = Arc::new(load_secret_key(kept(EngineHome::User(stand.0.path()), Own::In(Subfolder::Lima)).join("_config/user"), None)?);
     stand.shell(&["sh", "-c", r#"sudo install -D -m 0600 "$HOME/.ssh/authorized_keys" /root/.ssh/authorized_keys"#])?;
-    let reach = async |login: &str| -> Result<Connection, Untried> { Ok(connected(&Ssh { host: host.clone(), user: login.parse::<UserName>()? }, Arc::clone(&key), host_key.clone()).await?) };
+    let reach = async |login: &str| -> Result<Connection, Untried> { Ok(connected(&Ssh { host: host.clone(), user: login.parse::<UserName>()? }, key.clone(), host_key.clone()).await?) };
 
     let root = reach("root").await?;
     let bare = read(&root).await?;
@@ -242,9 +241,7 @@ async fn on_a_stand_in_one_path_brings_a_bare_machine_to_its_baseline_and_its_da
         let wanted = located(stated, &programs, &Subject::Thing { kind: Kind::Machine, name: Name::try_new(GUEST)? }).map_err(Untried::Refused)?;
         let observation = observed(on, &home, &named, &local, &wanted, NonZero::<usize>::MIN).await?;
         let plan = planned(Os::Linux, &prefixed(&named, &local), &home, &wanted, &observation, &Subject::Local)?.into_iter().flatten().collect::<Vec<_>>();
-        for change in &plan {
-            changed(on, &home, change).await?;
-        }
+        stream::iter(&plan).then(|change| changed(on, &home, change)).try_collect::<()>().await?;
         let word = |act: &Act| match act {
             Act::Load(_) => "Load",
             Act::Reload(_) => "Reload",
@@ -260,13 +257,18 @@ async fn on_a_stand_in_one_path_brings_a_bare_machine_to_its_baseline_and_its_da
     ]);
     let [napper, web] = ["napper", "web"].map(|daemon| format!("zirbana.{backend}.local.{daemon}"));
     let plan = |acts: [&str; 2]| vec![(napper.clone(), Scope::User, acts[0].to_owned()), (web.clone(), Scope::System, acts[1].to_owned())];
-    for scope in [Scope::User, Scope::System] {
-        placed(on, scope, &(kept(EngineHome::new(scope, &home), Own::Engine { version: env!("CARGO_PKG_VERSION") }), engine.clone().into_std_path_buf())).await?;
-    }
+    stream::iter([Scope::User, Scope::System])
+        .then(async |scope| placed(on, scope, &(kept(EngineHome::new(scope, &home), Own::Engine { version: env!("CARGO_PKG_VERSION") }), engine.clone().into_std_path_buf())).await)
+        .try_collect::<()>()
+        .await?;
     assert_eq!(applied(&rows).await?, plan(["Load", "Load"]), "a first plan loads both, each once its probe passed");
-    for (daemon, scope) in [(&napper, Scope::User), (&web, Scope::System)] {
-        assert_matches!(read_status(on, scope, daemon).await?.status, Status::Running { pid: _ }, "{daemon} runs");
-    }
+    stream::iter([(&napper, Scope::User), (&web, Scope::System)])
+        .then(async |(daemon, scope)| {
+            assert_matches!(read_status(on, scope, daemon).await?.status, Status::Running { pid: _ }, "{daemon} runs");
+            Ok::<(), Untried>(())
+        })
+        .try_collect::<()>()
+        .await?;
     let unit = printed(&machine, &format!("cat /etc/systemd/system/{web}.service")).await?;
     assert!(unit.contains("ExecStart=:/usr/bin/python3 -m http.server --bind ::1 8765"), "the program as the machine holds it from `/`: {unit}");
     assert_eq!(applied(&rows).await?, plan(["Unchanged", "Unchanged"]), "a second plan changes nothing");

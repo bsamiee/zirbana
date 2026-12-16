@@ -151,10 +151,10 @@ where E: From<ImageError> {
     };
     let [newest, ..] = SDKS;
     let images = match global {
-        None => newest,
-        Some((path, Sdk { version: Some(version), roll_forward })) => rolled(path, version, roll_forward.unwrap_or(RollForward::Patch))?,
+        None => Ok(newest),
+        Some((path, Sdk { version: Some(version), roll_forward })) => rolled(path, version, roll_forward.unwrap_or(RollForward::Patch)),
         Some((path, Sdk { version: None, roll_forward })) => match roll_forward.unwrap_or(RollForward::LatestMajor) {
-            RollForward::LatestMajor => newest,
+            RollForward::LatestMajor => Ok(newest),
             roll @ (RollForward::Disable
             | RollForward::Patch
             | RollForward::LatestPatch
@@ -162,12 +162,12 @@ where E: From<ImageError> {
             | RollForward::LatestFeature
             | RollForward::Minor
             | RollForward::LatestMinor
-            | RollForward::Major) => return Err(ImageError::Unversioned { path, roll }.into()),
+            | RollForward::Major) => Err(ImageError::Unversioned { path, roll }),
         },
-    };
+    }?;
     let msbuild = |path: &Path| {
-        let kind = path.extension().is_some_and(|extension| extension.as_encoded_bytes().ends_with(b"proj") || IMPORTED.iter().any(|imported| extension == *imported));
-        kind || path.file_name().is_some_and(|name| HOST.iter().any(|host| name == *host))
+        let kind = path.extension().is_some_and(|extension| extension.as_encoded_bytes().ends_with(b"proj") || IMPORTED.iter().any(|&imported| extension == imported));
+        kind || path.file_name().is_some_and(|name| HOST.iter().any(|&host| name == host))
     };
     let evaluated = snapshot.iter().filter(|(path, _)| msbuild(Path::new(path))).map(|(path, bytes)| (path.as_str(), bytes.as_slice())).collect::<BTreeMap<_, _>>();
     let evaluation = |script: &str, arguments: Vec<String>| Evaluation {
@@ -178,8 +178,7 @@ where E: From<ImageError> {
     };
     let script = "dotnet msbuild \"$1\" -target:GenerateRestoreGraphFile -property:RestoreGraphOutputPath=/tmp/graph.json -nologo -verbosity:quiet >&2 && cat /tmp/graph.json";
     let printed = run(evaluation(script, vec![in_repo(&project)])).await?;
-    let graph = serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(&printed));
-    let Graph { restore } = graph.map_err(|source| ImageError::Json { input: Input::Graph(PathBuf::from(&project)), source })?;
+    let Graph { restore } = zirbana_document::read(&printed).map_err(|source| ImageError::Json { input: Input::Graph(PathBuf::from(&project)), source })?;
     let held = |text: &str| Path::new(text).strip_prefix(in_repo("")).map(|path| path.display().to_string());
     let unlisted = |key: String| ImageError::Unlisted { folder: PathBuf::from(key), root: PathBuf::from(&root) };
     let projects = restore.into_keys().map(|key| held(&key).map_err(|StripPrefixError { .. }| unlisted(key))).collect::<Result<BTreeSet<_>, _>>()?;

@@ -9,7 +9,7 @@ use base64::prelude::BASE64_STANDARD;
 use base64::{DecodeError, Engine as _};
 use bollard::query_parameters::{PushImageOptions, RemoveImageOptions, TagImageOptions};
 use bollard_stubs::models::{ContainerCreateBody, HostConfig, Mount, MountType, PortBinding};
-use futures::TryStreamExt as _;
+use futures::{TryStreamExt as _, stream};
 use http::StatusCode;
 use http::header::ACCEPT;
 use hyper::body::Bytes;
@@ -23,8 +23,7 @@ use serde_path_to_error::Path;
 use serde_with::{DeserializeFromStr, MapPreventDuplicates, serde_as};
 use validated::Validated;
 use zirbana_docker::{Change, Docker, DockerError, Gateway, Project, Steps, Wanted, changed, created, inspect_container, name, network, observe_project, planned, ready};
-use zirbana_document::{Container, DOCKER_AUTH_CONFIG, Digests, HUB_KEY, Http, HttpPath, Id, Name, Probe, Ready, Refusal, Registry, Restart, Rule, Start, literal};
-use zirbana_plan::Keep;
+use zirbana_document::{Container, DOCKER_AUTH_CONFIG, Digests, HUB_KEY, Http, HttpPath, Id, Keep, Name, Probe, Ready, Refusal, Registry, Restart, Rule, Start, literal};
 
 use crate::acquisition::Image;
 use crate::solve::hash;
@@ -99,7 +98,7 @@ impl FromStr for AuthConfig {
             let host = match key {
                 Key::Hub => Registry::try_new(HUB),
                 Key::Bare => Err(Refusal::Value { rule: Rule::Registry, found: HUB.to_owned() }),
-                Key::Host(written) => Registry::try_new(written.as_str()),
+                Key::Host(written) => Registry::try_new(written),
             };
             host.map_err(Unpaired::Host)
         };
@@ -112,8 +111,7 @@ impl FromStr for AuthConfig {
             Ok(Err(FromUtf8Error { .. })) => Err(Unpaired::Utf8),
             Err(DecodeError::InvalidByte(_, _) | DecodeError::InvalidLength(_) | DecodeError::InvalidLastSymbol(_, _) | DecodeError::InvalidPadding) => Err(Unpaired::Base64),
         };
-        let written = serde_path_to_error::deserialize::<_, Written>(&mut serde_json::Deserializer::from_str(s));
-        let Written { auths } = written.map_err(|error| AuthConfigError::Unread { path: error.path().clone(), category: error.inner().classify() })?;
+        let Written { auths } = zirbana_document::read(s.as_bytes()).map_err(|error| AuthConfigError::Unread { path: error.path().clone(), category: error.inner().classify() })?;
         let (held, refused) = auths.into_iter().partition_map::<BTreeMap<_, _>, Vec<_>, _, _, _>(|(key, entry)| match keyed(&key).and_then(|host| Ok((host, paired(entry)?))) {
             Ok(pair) => Either::Left(pair),
             Err(reason) => Either::Right((key.to_string(), reason)),
@@ -161,11 +159,12 @@ pub async fn serve_registry(docker: &Docker, gateway: Gateway, bound: NonZero<us
     let name = wanted.name.as_str();
     let held = observe_project(docker, &Project::Registry, bound).await.map_err(raised)?;
     let Steps { prepared, waves, cleared } = planned(&Project::Registry, slice::from_ref(&wanted), &[], &held).map_err(ImageError::from)?;
-    for change in iter::chain(prepared, waves.into_iter().flatten()).chain(cleared) {
-        match change {
+    let changes = iter::chain(prepared, waves.into_iter().flatten()).chain(cleared);
+    stream::iter(changes.map(Ok))
+        .try_for_each(async |change| match change {
             Change::Unchanged { name: _ } => {
                 docker.start_container(name, None).await.map_err(ImageError::from)?;
-                ready(docker, &wanted).await.map_err(raised)?;
+                ready(docker, &wanted).await.map_err(raised)
             }
             change @ (Change::CreateNetwork(_)
             | Change::RemoveNetwork { name: _ }
@@ -173,9 +172,9 @@ pub async fn serve_registry(docker: &Docker, gateway: Gateway, bound: NonZero<us
             | Change::Create(_)
             | Change::Recreate(_)
             | Change::Update { name: _, body: _ }
-            | Change::Remove { name: _ }) => Box::pin(changed(docker, change)).await.map_err(raised)?,
-        }
-    }
+            | Change::Remove { name: _ }) => Box::pin(changed(docker, change)).await.map_err(raised),
+        })
+        .await?;
     let ports = inspect_container(docker, name).await.map_err(ImageError::from)?.and_then(|container| container.network_settings?.ports);
     let published = ports.into_iter().flatten().flat_map(|(_, bindings)| bindings.into_iter().flatten()).find_map(|binding| binding.host_port);
     let published = published.ok_or_else(|| ImageError::Unanswered { subject: name.to_owned() })?;
@@ -207,8 +206,7 @@ pub async fn push(docker: &Docker, registry: SocketAddr, image: &Digest, backend
     let path = format!("/v2/{backend}/{app}/manifests/{tag}");
     let call = || Call::Registry { path: path.clone() };
     let manifest = get_manifest(registry, &path).await?;
-    let decoded = serde_path_to_error::deserialize::<_, ImageManifest>(&mut serde_json::Deserializer::from_slice(&manifest));
-    let decoded = decoded.map_err(|source| ImageError::Undecoded { call: call(), source })?;
+    let decoded: ImageManifest = zirbana_document::read(&manifest).map_err(|source| ImageError::Undecoded { call: call(), source })?;
     Ok(Digests { manifest: hash(&manifest), config: decoded.config().digest().clone() })
 }
 

@@ -6,7 +6,7 @@ use std::io;
 use bollard::errors::Error;
 use bollard::models::ContainerCreateBody;
 use bollard::query_parameters::{CreateContainerOptions, ListImagesOptions, LogsOptions, RemoveContainerOptions, RemoveImageOptions, RemoveVolumeOptions};
-use futures::TryStreamExt as _;
+use futures::{StreamExt as _, TryStreamExt as _, stream};
 use rand::RngExt as _;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
@@ -23,8 +23,6 @@ use crate::bases_build_an_app::{Trial, ran};
 use crate::ssh_reaches_docker_on_a_machine::machine;
 use crate::support::local_docker;
 
-type Failure = Box<dyn core::error::Error>;
-
 const BACKEND: &str = "zirbana-trial-s10";
 const RUN: &str = "zirbana-trial-s10-run";
 
@@ -40,14 +38,15 @@ async fn removed(docker: &Docker) -> Result<(), Error> {
     held(docker.remove_container(RUN, Some(RemoveContainerOptions { force: true, ..RemoveContainerOptions::default() })).await)?;
     let images = docker.list_images(Some(ListImagesOptions { all: true, ..ListImagesOptions::default() })).await?;
     let ours = images.into_iter().filter(|image| iter::chain(&image.repo_tags, &image.repo_digests).any(|name| name.contains(&format!("{BACKEND}/"))));
-    for image in ours {
-        held(docker.remove_image(&image.id, Some(RemoveImageOptions { force: true, ..RemoveImageOptions::default() }), None).await)?;
-    }
+    stream::iter(ours)
+        .then(async |image| held(docker.remove_image(&image.id, Some(RemoveImageOptions { force: true, ..RemoveImageOptions::default() }), None).await).map(drop))
+        .try_collect::<()>()
+        .await?;
     Ok(())
 }
 
 #[tokio::test]
-async fn an_image_built_here_runs_on_a_machine_that_pulled_it_by_digest_through_the_tunnel() -> Result<(), Failure> {
+async fn an_image_built_here_runs_on_a_machine_that_pulled_it_by_digest_through_the_tunnel() -> Result<(), Box<dyn core::error::Error>> {
     const BASE: &str = "public.ecr.aws/docker/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec";
     const PIN: &str = "ghcr.io/distribution/distribution:3.1.2@sha256:d106962e6fe3fa69c178cec77eeeee5edb626b8df6535b7bd6b95e658a0a5ca9";
     const REGISTRY: &str = "zirbana.registry.distribution";
@@ -60,7 +59,7 @@ async fn an_image_built_here_runs_on_a_machine_that_pulled_it_by_digest_through_
     fs_err::tokio::write(home.path().join("proof.txt"), &proof).await?;
     let git_command = |arguments: &[&str]| {
         let mut command = Command::new("git");
-        command.current_dir(home.path()).args(arguments);
+        command.current_dir(&home).args(arguments);
         command
     };
     ran(&mut git_command(&["init", "--quiet"])).await?;
@@ -97,21 +96,22 @@ async fn an_image_built_here_runs_on_a_machine_that_pulled_it_by_digest_through_
         docker.wait_container(RUN, None).try_collect::<Vec<_>>().await?;
         let said = docker.logs(RUN, Some(LogsOptions { stdout: true, ..LogsOptions::default() })).map_ok(|output| output.into_bytes().to_vec()).try_concat().await?;
         tokio::io::stdout().write_all(format!("a pull through the forward on port {port} took {pulled:?}\n").as_bytes()).await?;
-        Ok::<_, Failure>((id, [registry, again], [digests, repushed], present, String::from_utf8(said)?))
+        Ok::<_, Box<dyn core::error::Error>>((id, [registry, again], [digests, repushed], present, String::from_utf8(said)?))
     }
     .await;
     removed(&docker).await?;
     held(local.remove_image(BUILT, None::<RemoveImageOptions>, None).await)?;
-    if !kept[0] {
+    futures::future::OptionFuture::from((!kept[0]).then(async || {
         held(local.remove_container(REGISTRY, Some(RemoveContainerOptions { force: true, ..RemoveContainerOptions::default() })).await)?;
         held(local.remove_volume(REGISTRY, None::<RemoveVolumeOptions>).await)?;
-        held(local.remove_network(NETWORK).await)?;
-    }
-    for (image, held_before) in [(PIN, kept[1]), (BASE, kept[2])] {
-        if !held_before {
-            held(local.remove_image(image, None::<RemoveImageOptions>, None).await)?;
-        }
-    }
+        held(local.remove_network(NETWORK).await)
+    }))
+    .await
+    .transpose()?;
+    stream::iter([(PIN, kept[1]), (BASE, kept[2])].into_iter().filter_map(|(image, present)| (!present).then_some(image)))
+        .then(async |image| held(local.remove_image(image, None::<RemoveImageOptions>, None).await).map(drop))
+        .try_collect::<()>()
+        .await?;
     let (id, [registry, again], [digests, repushed], present, said) = outcome?;
     assert_eq!(again, registry, "a registry running at the pin's image is served again at its address");
     assert_eq!(repushed, digests, "a second push of one image answers the digests of the first");

@@ -5,7 +5,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 
-use futures::{StreamExt as _, stream};
+use futures::{StreamExt as _, TryStreamExt as _, stream};
 use nonempty_collections::NEVec;
 use tokio::task;
 use zirbana_document::{Logs, Os, Size};
@@ -54,10 +54,10 @@ pub fn trimmed(os: Os, home: EngineHome<'_>, held: &Held) -> Trim {
         (*limit, *files) = (limit.or(filed.limit), files.or(filed.files));
         carried
     });
-    let rotated = logs.iter().filter_map(|(file, length)| {
+    let rotated = logs.iter().filter_map(|(file, &length)| {
         let (name, live) = daemon(file)?;
         match carried.get(name) {
-            Some((Some(Size(limit)), files)) if live && *length > limit.get() => Some((name.to_owned(), files.unwrap_or(stated.max_files).get() - 1)),
+            Some((Some(Size(limit)), files)) if live && length > limit.get() => Some((name.to_owned(), files.unwrap_or(stated.max_files).get() - 1)),
             Some(_) | None => None,
         }
     });
@@ -89,9 +89,9 @@ pub async fn tidied(home: EngineHome<'_>, trim: Trim, bound: NonZero<usize>) -> 
     let files = stream::iter(removed).map(async |file| gone(fs_err::tokio::remove_file(kept(home, Own::In(Subfolder::Logs)).join(file)).await));
     let rotations = stream::iter(rotated).map(async |(name, count)| {
         let log = kept(home, Own::Log { name: &name });
-        for number in (1..count).rev() {
-            gone(fs_err::tokio::rename(log.with_added_extension(number.to_string()), log.with_added_extension((number + 1).to_string())).await)?;
-        }
+        stream::iter((1..count).rev().map(Ok))
+            .try_for_each(async |number| gone(fs_err::tokio::rename(log.with_added_extension(number.to_string()), log.with_added_extension((number + 1).to_string())).await))
+            .await?;
         let truncated = task::spawn_blocking(move || {
             let mut live = fs_err::OpenOptions::new().read(true).write(true).open(&log)?;
             let mode = live.metadata()?.permissions();

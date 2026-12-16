@@ -35,7 +35,7 @@ pub const LOCAL: &str = "local";
 
 macro_rules! field {
     ($type:ty, $field:ident) => {{
-        let _: usize = core::mem::offset_of!($type, $field);
+        _ = core::mem::offset_of!($type, $field);
         stringify!($field)
     }};
 }

@@ -13,7 +13,6 @@ doc-valid-idents = ["..", "DigitalOcean", "PyO3", "SeaweedFS"] # Product names t
 allow-mixed-uninlined-format-args            = false
 check-inconsistent-struct-field-initializers = true
 enforce-iter-loop-reborrow                   = true
-excessive-nesting-threshold                  = 4
 lint-commented-code                          = true
 matches-for-let-else                         = "AllTypes"
 warn-on-all-wildcard-imports                 = true

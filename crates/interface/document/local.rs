@@ -5,6 +5,7 @@ use core::{fmt, iter};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
+use nonempty_collections::NEVec;
 use nutype::nutype;
 use oci_spec::distribution::{ParseError, Reference};
 use schemars::JsonSchema;
@@ -15,7 +16,7 @@ use serde_with::{DeserializeAs, DeserializeFromStr, MapPreventDuplicates, SetPre
 
 use crate::decode::described;
 use crate::refusal::{FILE_NAME_LENGTH, PATH_LENGTH};
-use crate::{Command, ContainerVariable, Id, Keep, Kind, Lifetime, Refusal, Role, Rule, Scope, Size, Text, VariableName};
+use crate::{ContainerVariable, Id, Keep, Kind, Lifetime, Refusal, Role, Rule, Scope, Size, Text, VariableName};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -71,7 +72,7 @@ pub struct Container<K = Keep, O = (), I = Reference> {
     #[schemars(description = "Arguments that replace its image's command, run through its image's entrypoint.")]
     #[schemars(with = "Option<Vec<String>>", length(min = 1))]
     #[serde_as(deserialize_as = "Option<Text>")]
-    pub command: Option<Command> = None,
+    pub command: Option<NEVec<String>> = None,
     #[schemars(description = "Each variable its image reads, with its value.")]
     #[serde_as(deserialize_as = "MapPreventDuplicates<_, Text>")]
     #[serde(default)]
@@ -179,7 +180,7 @@ pub enum Program {
 impl Program {
     #[must_use]
     pub const fn absolute(path: &'static str) -> Self {
-        assert!(plain(path.as_bytes()) && rooted(path.as_bytes()) && ended(path.as_bytes()), "a path from `/` that `Rule::Program` holds");
+        assert!(rooted(path.as_bytes(), true) && ended(path.as_bytes()), "a path from `/` that `Rule::Program` holds");
         Self::Absolute(Absolute(Cow::Borrowed(path)))
     }
 }
@@ -207,10 +208,11 @@ impl FromStr for Program {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let text = s.as_bytes();
-        match (plain(text), bare(text), rooted(text) && ended(text)) {
-            (true, true, _) => Ok(Self::Bare(Bare(Cow::Owned(s.to_owned())))),
-            (true, false, true) => Ok(Self::Absolute(Absolute(Cow::Owned(s.to_owned())))),
-            (false, _, _) | (true, false, false) => Err(Refusal::Value { rule: Rule::Program, found: s.to_owned() }),
+        match text {
+            [b'/', ..] if rooted(text, true) && ended(text) => Ok(Self::Absolute(Absolute(Cow::Owned(s.to_owned())))),
+            [] | [b'.' | b';'] | [b'.', b'.'] | [b'-' | b'@' | b':' | b'|' | b'+' | b'!', ..] => Err(Refusal::Value { rule: Rule::Program, found: s.to_owned() }),
+            _ if text.len() <= FILE_NAME_LENGTH && text.iter().all(|&byte| byte != b'/' && plain(byte)) => Ok(Self::Bare(Bare(Cow::Owned(s.to_owned())))),
+            _ => Err(Refusal::Value { rule: Rule::Program, found: s.to_owned() }),
         }
     }
 }
@@ -300,7 +302,7 @@ impl<'de> DeserializeAs<'de, WorkingDirectory> for Text {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn directory(path: &str) -> Result<(), Refusal> {
-    let kept = rooted(path.as_bytes()) && !path.ends_with([' ', '\t', '\n', '\r']) && !path.split('/').any(|name| name == "..");
+    let kept = rooted(path.as_bytes(), false) && !path.ends_with([' ', '\t', '\n', '\r']) && !path.split('/').any(|name| name == "..");
     kept.ok_or_else(|| Refusal::Value { rule: Rule::WorkingDirectory, found: path.to_owned() })
 }
 
@@ -311,48 +313,28 @@ fn user(name: &str) -> Result<(), Refusal> {
     kept.ok_or_else(|| Refusal::Value { rule: Rule::UserName, found: name.to_owned() })
 }
 
-const fn plain(text: &[u8]) -> bool {
-    let mut rest = text;
-    while let [byte, others @ ..] = rest {
-        if byte.is_ascii_control() || matches!(byte, b'"' | b'\'' | b'\\' | b'*' | b'?' | b'[') {
-            return false;
+const fn plain(byte: u8) -> bool { !byte.is_ascii_control() && !matches!(byte, b'"' | b'\'' | b'\\' | b'*' | b'?' | b'[') }
+
+const fn rooted(text: &[u8], program: bool) -> bool {
+    const fn length(bytes: &[u8], start: usize, program: bool) -> Option<usize> {
+        match bytes {
+            [] => Some(start),
+            [b'/'] => Some(0),
+            [byte] if start < FILE_NAME_LENGTH && (!program || plain(*byte)) => Some(start + 1),
+            [_] => None,
+            _ => {
+                let (left, right) = bytes.split_at(bytes.len() / 2);
+                match length(left, start, program) {
+                    Some(at) => length(right, at, program),
+                    None => None,
+                }
+            }
         }
-        rest = others;
     }
-    true
+    matches!(text, [b'/', ..]) && text.len() <= PATH_LENGTH && length(text, 0, program).is_some()
 }
 
-const fn bare(text: &[u8]) -> bool {
-    let mut rest = text;
-    while let [byte, others @ ..] = rest {
-        if *byte == b'/' {
-            return false;
-        }
-        rest = others;
-    }
-    text.len() <= FILE_NAME_LENGTH && !matches!(text, [] | [b'.' | b';'] | [b'.', b'.'] | [b'-' | b'@' | b':' | b'|' | b'+' | b'!', ..])
-}
-
-const fn rooted(text: &[u8]) -> bool {
-    let (mut rest, mut length) = (text, 0);
-    while let [byte, others @ ..] = rest {
-        length = if *byte == b'/' { 0 } else { length + 1 };
-        if length > FILE_NAME_LENGTH {
-            return false;
-        }
-        rest = others;
-    }
-    matches!(text, [b'/', ..]) && text.len() <= PATH_LENGTH
-}
-
-const fn ended(text: &[u8]) -> bool {
-    let (mut rest, mut last) = (text, text);
-    while let [byte, others @ ..] = rest {
-        last = if *byte == b'/' { others } else { last };
-        rest = others;
-    }
-    !matches!(last, [] | [b'.'] | [b'.', b'.'])
-}
+const fn ended(text: &[u8]) -> bool { !matches!(text, [.., b'/'] | [.., b'/', b'.'] | [.., b'/', b'.', b'.']) }
 
 pub(crate) fn referenced(text: &str) -> Result<Reference, Refusal> {
     text.parse::<Reference>().map_err(|error| match error {

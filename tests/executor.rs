@@ -17,8 +17,6 @@ use zirbana_document::Scope;
 use zirbana_image::{Image, ImageSource};
 use zirbana_supervisor::{Act, Install};
 
-// --- [TYPES] ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone, Copy)]
 enum Kind {
     Unchanged,
@@ -107,40 +105,13 @@ struct Walk {
     ended: Mutex<Vec<Step>>,
 }
 
-impl Walk {
-    async fn contained(&self, change: Change) -> Result<(), NEVec<Step>> {
-        let marked = match change {
-            Change::Unchanged { name } | Change::Remove { name } => Some(name),
-            Change::CreateNetwork(_)
-            | Change::RemoveNetwork { name: _ }
-            | Change::CreateVolume { name: _, body: _ }
-            | Change::Create(_)
-            | Change::Recreate(_)
-            | Change::Update { name: _, body: _ } => None,
-        };
-        let Some(name) = marked else { return Ok(()) };
-        let Some(&(step, kind)) = self.planned.get(&name) else { return Ok(()) };
-        let open = self.open.fetch_add(1, Ordering::SeqCst) + 1;
-        self.peak.fetch_max(open, Ordering::SeqCst);
-        self.stages.lock().push(step.stage);
-        tokio::task::yield_now().await;
-        self.open.fetch_sub(1, Ordering::SeqCst);
-        self.stages.lock().push(step.stage);
-        self.ended.lock().push(step);
-        match kind {
-            Kind::Failing => Err(NEVec::new(step)),
-            Kind::Unchanged | Kind::Made => Ok(()),
-        }
-    }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [FIXTURES]
 
 fn walked(bound: NonZero<usize>, plan: &[Vec<Kind>]) -> Result<Walked, io::Error> {
     let named = |Step { stage, change }: Step| format!("{stage}.{change}");
-    let steps = plan.iter().enumerate().flat_map(|(stage, kinds)| kinds.iter().enumerate().map(move |(change, kind)| (Step { stage, change }, *kind)));
+    let steps = plan.iter().enumerate().flat_map(|(stage, kinds)| kinds.iter().enumerate().map(move |(change, &kind)| (Step { stage, change }, kind)));
     let steps = steps.collect::<Vec<_>>();
     let planned = steps.iter().map(|&(step, kind)| (named(step), (step, kind))).collect::<BTreeMap<_, _>>();
     let mut built = plan.iter().enumerate().map(|(stage, kinds)| {
@@ -152,7 +123,34 @@ fn walked(bound: NonZero<usize>, plan: &[Vec<Kind>]) -> Result<Walked, io::Error
     });
     let stepped = Steps { prepared: built.next().unwrap_or_default(), cleared: built.next_back().unwrap_or_default(), waves: built.collect() };
     let walk = Walk { planned, open: AtomicUsize::new(0), peak: AtomicUsize::new(0), stages: Mutex::new(Vec::new()), ended: Mutex::new(Vec::new()) };
-    let outcome = Builder::new_current_thread().build()?.block_on(applied(async |_: Image| Ok::<(), NEVec<Step>>(()), async |change| walk.contained(change).await, bound, Vec::new(), stepped));
+    let contained = async |change| {
+        let marked = match change {
+            Change::Unchanged { name } | Change::Remove { name } => Some(name),
+            Change::CreateNetwork(_)
+            | Change::RemoveNetwork { name: _ }
+            | Change::CreateVolume { name: _, body: _ }
+            | Change::Create(_)
+            | Change::Recreate(_)
+            | Change::Update { name: _, body: _ } => None,
+        };
+        match marked.as_ref().and_then(|name| walk.planned.get(name)) {
+            None => Ok(()),
+            Some(&(step, kind)) => {
+                let open = walk.open.fetch_add(1, Ordering::SeqCst) + 1;
+                walk.peak.fetch_max(open, Ordering::SeqCst);
+                walk.stages.lock().push(step.stage);
+                tokio::task::yield_now().await;
+                walk.open.fetch_sub(1, Ordering::SeqCst);
+                walk.stages.lock().push(step.stage);
+                walk.ended.lock().push(step);
+                match kind {
+                    Kind::Failing => Err(NEVec::new(step)),
+                    Kind::Unchanged | Kind::Made => Ok(()),
+                }
+            }
+        }
+    };
+    let outcome = Builder::new_current_thread().build()?.block_on(applied(async |_: Image| Ok::<(), NEVec<Step>>(()), contained, bound, Vec::new(), stepped));
     let Walk { planned: _, open: _, peak, stages, ended } = walk;
     let mut ended = ended.into_inner();
     ended.sort_unstable();

@@ -1,4 +1,4 @@
-use core::fmt;
+use core::{fmt, iter};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, ErrorKind, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
@@ -44,13 +44,16 @@ pub fn kept(document: &Document, home: &Path) -> Result<Vec<PathBuf>, Deployment
             let names = fs_err::read_dir(&within)?.map(|entry| entry.map(|entry| entry.file_name())).collect::<io::Result<Vec<_>>>()?;
             let mut pending = Config::projects(&within, names).map(|at| fs_err::read_to_string(&at).map(|text| (at, text))).collect::<io::Result<Vec<_>>>()?;
             let mut seen = pending.iter().map(|(at, _)| at.clone()).collect::<BTreeSet<_>>();
-            let (mut configs, mut manifests) = (BTreeMap::new(), BTreeMap::new());
-            while let Some((at, text)) = pending.pop() {
-                let config = Config::read(at.clone(), &text).map_err(refused)?;
-                let reached = config.extended().map(|extends| followed(extends, &mut manifests, &mut seen)).collect::<io::Result<Vec<_>>>()?;
-                pending.extend(reached.into_iter().flatten());
-                configs.insert(at, config);
-            }
+            let mut manifests = BTreeMap::new();
+            let configs = iter::from_fn(|| {
+                pending.pop().map(|(at, text)| {
+                    let config = Config::read(at.clone(), &text).map_err(refused)?;
+                    let reached = config.extended().map(|extends| followed(extends, &mut manifests, &mut seen));
+                    pending.extend(reached.collect::<io::Result<Vec<_>>>()?.into_iter().flatten());
+                    Ok((at, config))
+                })
+            })
+            .collect::<Result<BTreeMap<_, _>, DeploymentError>>()?;
             let file = typescript::path(&within, &configs, &manifests).map_err(refused)?;
             match file.strip_prefix(&within) {
                 Ok(relative) => Ok(folder.join(relative)),
@@ -58,45 +61,54 @@ pub fn kept(document: &Document, home: &Path) -> Result<Vec<PathBuf>, Deployment
             }
         }
         fn pyproject(folder: &Path, app: &Name) -> Result<Option<PathBuf>, DeploymentError> {
-            let Some((_, text)) = present(folder.join(python::CONFIG))? else { return Ok(None) };
-            let packages = python::packages(folder, &text).map_err(|source| DeploymentError::Resources { app: app.clone(), source })?;
-            let held = packages.markers().map(|marker| match fs_err::metadata(&marker) {
-                Ok(metadata) => Ok(metadata.is_file().then_some(marker)),
-                Err(absent) if matches!(absent.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
-                Err(unread) => Err(unread),
-            });
-            let held = held.filter_map(Result::transpose).collect::<io::Result<BTreeSet<_>>>()?;
-            Ok(Some(packages.path(&held)))
+            present(folder.join(python::CONFIG))?
+                .map(|(_, text)| {
+                    let packages = python::packages(folder, &text).map_err(|source| DeploymentError::Resources { app: app.clone(), source })?;
+                    let held = packages.markers().map(|marker| match fs_err::metadata(&marker) {
+                        Ok(metadata) => Ok(metadata.is_file().then_some(marker)),
+                        Err(absent) if matches!(absent.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
+                        Err(unread) => Err(unread),
+                    });
+                    let held = held.filter_map(Result::transpose).collect::<io::Result<BTreeSet<_>>>()?;
+                    Ok(packages.path(&held))
+                })
+                .transpose()
         }
         let name = app.id.name();
         let unrooted = |source| DeploymentError::Module { app: name.clone(), source };
-        let (file, text) = match &app.source {
-            Source::Base(Base::Node(package)) if fs_err::exists(package.folder.as_path())? => (tsconfig(package.folder.as_path(), name)?, typescript::written(app)),
-            Source::Base(Base::Python(package)) if let Some(file) = pyproject(package.folder.as_path(), name)? => (file, python::written(app)),
+        let generated = match &app.source {
+            Source::Base(Base::Node(package)) if fs_err::exists(package.folder.as_path())? => Some((tsconfig(package.folder.as_path(), name)?, typescript::written(app))),
+            Source::Base(Base::Python(package)) if let Some(file) = pyproject(package.folder.as_path(), name)? => Some((file, python::written(app))),
             Source::Base(Base::Dotnet(dotnet))
                 if let Some((file, namespace)) = csharp::placed(dotnet.project.as_path())
                     && fs_err::exists(dotnet.project.as_path())? =>
-                (file, csharp::written(app, &namespace)),
-            Source::Base(Base::Rust(source)) if let Some(file) = cargo::module(source.folder.as_path(), source.bin.as_deref()).map_err(unrooted)? => (file, rust::written(app)),
+                Some((file, csharp::written(app, &namespace))),
+            Source::Base(Base::Rust(source)) if let Some(file) = cargo::module(source.folder.as_path(), source.bin.as_deref()).map_err(unrooted)? => Some((file, rust::written(app))),
             Source::Base(Base::Node(_) | Base::Python(_) | Base::Dotnet(_) | Base::Rust(_)) | Source::Files(_) | Source::Image(_) => {
                 tracing::debug!(app = %name, "the app takes no file: this directory holds no folder or project file of it, or its base or language has no writer");
-                return Ok(None);
+                None
             }
         };
-        let text = text.map_err(|fmt::Error| DeploymentError::Resources { app: name.clone(), source: CodegenError::Format { file: file.clone() } })?;
-        Ok(Some((file, text)))
+        generated
+            .map(|(file, text)| {
+                let text = text.map_err(|fmt::Error| DeploymentError::Resources { app: name.clone(), source: CodegenError::Format { file: file.clone() } })?;
+                Ok((file, text))
+            })
+            .transpose()
     }
     fn written(place: &Path, wanted: &[u8]) -> io::Result<()> {
-        match fs_err::read(place) {
-            Ok(held) if held == wanted => return Ok(()),
-            Ok(_) => {}
-            Err(absent) if absent.kind() == ErrorKind::NotFound => {}
-            Err(unread) => return Err(unread),
+        let held = match fs_err::read(place) {
+            Err(absent) if absent.kind() == ErrorKind::NotFound => None,
+            read => Some(read?),
+        };
+        if held.as_deref() == Some(wanted) {
+            Ok(())
+        } else {
+            fs_err::create_dir_all(place.with_file_name(""))?;
+            let mut staged = AtomicWriteFile::options().preserve_mode(false).mode(0o666).open(place)?;
+            staged.write_all(wanted)?;
+            staged.commit()
         }
-        fs_err::create_dir_all(place.with_file_name(""))?;
-        let mut staged = AtomicWriteFile::options().preserve_mode(false).mode(0o666).open(place)?;
-        staged.write_all(wanted)?;
-        staged.commit()
     }
     let placed = document.apps.iter().map(placed).collect::<Result<Vec<_>, _>>()?;
     let files = placed.into_iter().flatten().map(|(file, text)| {
@@ -104,10 +116,12 @@ pub fn kept(document: &Document, home: &Path) -> Result<Vec<PathBuf>, Deployment
         written(&file, text.as_bytes()).map(|()| file)
     });
     let files = files.collect::<io::Result<Vec<_>>>()?;
-    if !files.is_empty() {
-        let root = fs_err::canonicalize(".")?;
-        written(&zirbana_plan::kept(EngineHome::User(home), Own::Root { root: &root }), root.as_os_str().as_encoded_bytes())?;
-    }
+    (!files.is_empty())
+        .then(|| {
+            let root = fs_err::canonicalize(".")?;
+            written(&zirbana_plan::kept(EngineHome::User(home), Own::Root { root: &root }), root.as_os_str().as_encoded_bytes())
+        })
+        .transpose()?;
     Ok(files)
 }
 

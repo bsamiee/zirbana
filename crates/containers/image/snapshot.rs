@@ -1,3 +1,4 @@
+use core::future::ready;
 use core::iter;
 use core::net::{Ipv4Addr, SocketAddr};
 use core::num::{NonZero, ParseIntError};
@@ -14,7 +15,6 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf, StripPrefixError};
 use std::process::{Output, Stdio};
 
-use futures::stream::FuturesUnordered;
 use futures::{StreamExt as _, future, stream};
 use gix::bstr::{BStr, BString, ByteSlice as _};
 use gix::config::tree::Core;
@@ -134,10 +134,9 @@ pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Res
     }
     fn discover(folder: &Path, keeping: &Path) -> Result<(Repository, PathBuf), ImageError> {
         let found = match gix::discover(folder) {
-            Ok(repo) => Some(repo),
-            Err(error) if error.is_not_found() => None,
-            Err(error) => return Err(error.into()),
-        };
+            Err(error) if error.is_not_found() => Ok(None),
+            discovered => discovered.map(Some),
+        }?;
         let root = found.as_ref().and_then(Repository::workdir).map(fs_err::canonicalize).transpose()?;
         match (found, root.as_deref().map(|top| folder.strip_prefix(top))) {
             (Some(repo), Some(Ok(within))) => Ok((repo, within.to_owned())),
@@ -145,21 +144,22 @@ pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Res
         }
     }
     fn open_kept(folder: &Path, keeping: &Path) -> Result<Repository, ImageError> {
-        if !fs_err::exists(keeping)? {
-            let parent = keeping.parent().unwrap_or(keeping);
-            fs_err::create_dir_all(parent)?;
-            let staged = tempfile::tempdir_in(parent)?;
-            let file = gix::init_bare(staged.path())?.common_dir().join("config");
-            let mut config = gix::config::File::from_path_no_includes(file.clone(), gix::config::Source::Local)?;
-            config.set_raw_value(&Core::BARE, "false")?;
-            config.set_raw_value(&Core::WORKTREE, folder.as_os_str().as_bytes().as_bstr())?;
-            zirbana_docker::staged(&file, fs_err::metadata(&file)?.permissions().mode(), config.to_bstring().as_slice())?;
-            match fs_err::rename(staged.path(), keeping) {
-                Ok(()) => {}
-                Err(error) if matches!(error.kind(), io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::AlreadyExists) => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
+        (!fs_err::exists(keeping)?)
+            .then(|| -> Result<(), ImageError> {
+                let parent = keeping.parent().unwrap_or(keeping);
+                fs_err::create_dir_all(parent)?;
+                let staged = tempfile::tempdir_in(parent)?;
+                let file = gix::init_bare(&staged)?.common_dir().join("config");
+                let mut config = gix::config::File::from_path_no_includes(file.clone(), gix::config::Source::Local)?;
+                config.set_raw_value(Core::BARE, "false")?;
+                config.set_raw_value(Core::WORKTREE, folder.as_os_str().as_bytes().as_bstr())?;
+                zirbana_docker::staged(&file, fs_err::metadata(&file)?.permissions().mode(), config.to_bstring().as_slice())?;
+                match fs_err::rename(&staged, keeping) {
+                    Err(error) if matches!(error.kind(), io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::AlreadyExists) => Ok(()),
+                    renamed => Ok(renamed?),
+                }
+            })
+            .transpose()?;
         Ok(gix::open(keeping)?)
     }
     fn write_worktree(
@@ -190,13 +190,13 @@ pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Res
         let mut editor = repo.edit_tree(head)?;
         let mut entered = BTreeMap::new();
         repo.tree_index_status(&head, index, None, TrackRenames::Disabled, |change, _, _| {
-            let Some((location, _, mode, id)) = change.rhs_fields() else {
+            if let Some((location, _, mode, id)) = change.rhs_fields() {
+                let kind = mode.to_tree_entry_mode().map_or(EntryKind::Blob, EntryKind::from);
+                editor.upsert(location, kind, id)?;
+                entered.insert(location.to_owned(), read_change(repo, kind, id.to_owned())?);
+            } else {
                 editor.remove(change.location())?;
-                return Ok(Action::Continue(()));
-            };
-            let kind = mode.to_tree_entry_mode().map_or(EntryKind::Blob, EntryKind::from);
-            editor.upsert(location, kind, id)?;
-            entered.insert(location.to_owned(), read_change(repo, kind, id.to_owned())?);
+            }
             Ok(Action::Continue(()))
         })?;
         let capabilities = repo.filesystem_options()?;
@@ -211,8 +211,9 @@ pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Res
         let ignored = modules.iter().filter_map(|(path, module)| module.ignore().map(|ignore| matches!(ignore, Some(Ignore::All)).then_some(path)).transpose()).collect::<Result<BTreeSet<_>, _>>()?;
         let (mut pipeline, _) = repo.filter_pipeline(None)?;
         let submodules = gix::status::Submodule::Given { ignore: Ignore::None, check_dirty: false };
-        for item in repo.status(Discard)?.untracked_files(UntrackedFiles::Files).index_worktree_submodules(submodules).index_worktree_rewrites(None).into_index_worktree_iter(patterns)? {
-            let (path, entry) = match item? {
+        let mut status = repo.status(Discard)?.untracked_files(UntrackedFiles::Files).index_worktree_submodules(submodules).index_worktree_rewrites(None).into_index_worktree_iter(patterns)?;
+        status.try_for_each(|item| -> Result<(), ImageError> {
+            let update = match item? {
                 Item::Modification {
                     entry: _,
                     entry_index: _,
@@ -221,7 +222,7 @@ pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Res
                 } if changes.as_ref().is_none_or(Vec::is_empty) && !ignored.contains(&rela_path) => {
                     editor.upsert(&rela_path, EntryKind::Commit, id)?;
                     entered.insert(rela_path, ChangedPath::Commit { id });
-                    continue;
+                    None
                 }
                 Item::Modification {
                     entry: _,
@@ -230,7 +231,7 @@ pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Res
                     status: EntryStatus::Change(Change::SubmoduleModification(Status { state: _, index_id: _, checked_out_head_id, changes })),
                 } if checked_out_head_id.is_none() || changes.as_ref().is_some_and(|listed| !listed.is_empty()) => {
                     refused.push((rela_path, SnapshotRefusal::Unclean));
-                    continue;
+                    None
                 }
                 Item::Modification {
                     entry,
@@ -240,24 +241,30 @@ pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Res
                         EntryStatus::Change(Change::Removed | Change::Modification { executable_bit_changed: _, content_change: _, set_entry_stat_size_zero: _ } | Change::Type { worktree_mode: _ })
                         | EntryStatus::IntentToAdd
                         | EntryStatus::Conflict { summary: _, entries: _ },
-                } => (rela_path, Some(entry.mode)),
-                Item::DirectoryContents { entry, collapsed_directory_status: _ } if entry.status == gix::dir::entry::Status::Untracked => (entry.rela_path, None),
+                } => Some((rela_path, Some(entry.mode))),
+                Item::DirectoryContents { entry, collapsed_directory_status: _ } if entry.status == gix::dir::entry::Status::Untracked => Some((entry.rela_path, None)),
                 Item::Modification { entry: _, entry_index: _, rela_path: _, status: EntryStatus::NeedsUpdate(_) | EntryStatus::Change(Change::SubmoduleModification(_)) }
                 | Item::DirectoryContents { entry: _, collapsed_directory_status: _ }
-                | Item::Rewrite { source: _, dirwalk_entry: _, dirwalk_entry_collapsed_directory_status: _, dirwalk_entry_id: _, similarity: _, copy: _ } => continue,
+                | Item::Rewrite { source: _, dirwalk_entry: _, dirwalk_entry_collapsed_directory_status: _, dirwalk_entry_id: _, similarity: _, copy: _ } => None,
             };
-            if entry.is_none() && stored(path.as_bstr())? {
-                refused.push((path, SnapshotRefusal::Stored));
-                continue;
+            match update {
+                None => Ok(()),
+                Some((path, None)) if stored(path.as_bstr())? => {
+                    refused.push((path, SnapshotRefusal::Stored));
+                    Ok(())
+                }
+                Some((path, entry)) => {
+                    if let Some((id, kind, _)) = pipeline.worktree_file_to_object(path.as_ref(), index)? {
+                        editor.upsert(&path, moded(kind, entry), id)?;
+                        entered.insert(path, read_change(repo, kind, id)?);
+                    } else {
+                        editor.remove(&path)?;
+                        entered.remove(&path);
+                    }
+                    Ok(())
+                }
             }
-            let Some((id, kind, _)) = pipeline.worktree_file_to_object(path.as_ref(), index)? else {
-                editor.remove(&path)?;
-                entered.remove(&path);
-                continue;
-            };
-            editor.upsert(&path, moded(kind, entry), id)?;
-            entered.insert(path, read_change(repo, kind, id)?);
-        }
+        })?;
         Ok((editor.write()?.detach(), entered, refused))
     }
     fn read_working_copy(repo: &Repository, head: ObjectId, working: ObjectId) -> Result<(ObjectId, BTreeMap<BString, ChangedPath>), ImageError> {
@@ -265,11 +272,12 @@ pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Res
         let changes = repo.diff_tree_to_tree(&repo.find_tree(head)?, &repo.find_tree(tree)?, gix::diff::Options::default())?;
         let entered = changes.into_iter().filter_map(|change| match change {
             ChangeDetached::Addition { location, relation: _, entry_mode, id } | ChangeDetached::Modification { location, previous_entry_mode: _, previous_id: _, entry_mode, id } =>
-                entry_mode.is_no_tree().then(|| read_change(repo, entry_mode.kind(), id).map(|taken| (location, taken))),
+                entry_mode.is_no_tree().then_some((location, entry_mode.kind(), id)),
             ChangeDetached::Deletion { location: _, relation: _, entry_mode: _, id: _ }
             | ChangeDetached::Rewrite { source_location: _, source_entry_mode: _, source_relation: _, source_id: _, similarity: _, entry_mode: _, id: _, location: _, relation: _, copy: _ } => None,
         });
-        Ok((tree, entered.collect::<Result<_, gix::Error>>()?))
+        let recorded = entered.map(|(location, kind, id)| Ok((location, read_change(repo, kind, id)?)));
+        Ok((tree, recorded.collect::<Result<_, gix::Error>>()?))
     }
     fn link_submodules(
         repo: &Repository,
@@ -283,55 +291,67 @@ pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Res
             modules: &BTreeMap<BString, gix::Submodule<'_>>,
         ) -> Result<Vec<(BString, Result<gix::Url, SnapshotRefusal>, Option<Repository>, ObjectId)>, gix::Error> {
             let held = repository.find_tree(tree)?;
-            let Some(object) = held.find_entry(".gitmodules").map(|entry| entry.object()).transpose()? else {
-                return Ok(Vec::new());
-            };
-            let file = gix::submodule::File::from_bytes(&object.data, None::<PathBuf>, &gix::config::File::default())?;
-            let located = |name: &BStr| match file.config().string_by("submodule", Some(name), "url") {
-                Some(written) if written.contains(&0) => Ok(Err(SnapshotRefusal::Nul)),
-                Some(_) | None => file.url(name).map(Ok),
-            };
-            let gitlinks = file.names().map(|name| {
-                let path = file.path(name)?;
-                let gitlink = held.lookup_entry(path.split(|&byte| byte == b'/'))?.filter(|entry| entry.mode().is_commit());
-                gitlink.map(|entry| Ok::<_, gix::Error>((path.clone(), located(name)?, modules.get(&path).map(gix::Submodule::open).transpose()?.flatten(), entry.object_id()))).transpose()
-            });
-            gitlinks.filter_map(Result::transpose).collect()
+            if let Some(object) = held.find_entry(".gitmodules").map(|entry| entry.object()).transpose()? {
+                let file = gix::submodule::File::from_bytes(&object.data, None::<PathBuf>, &gix::config::File::default())?;
+                let located = |name: &BStr| match file.config().string_by("submodule", Some(name), "url") {
+                    Some(written) if written.contains(&0) => Ok(Err(SnapshotRefusal::Nul)),
+                    Some(_) | None => file.url(name).map(Ok),
+                };
+                let gitlinks = file.names().map(|name| {
+                    let path = file.path(name)?;
+                    let gitlink = held.lookup_entry(path.split(|&byte| byte == b'/'))?.filter(|entry| entry.mode().is_commit());
+                    gitlink.map(|entry| Ok::<_, gix::Error>((path.clone(), located(name)?, modules.get(&path).map(gix::Submodule::open).transpose()?.flatten(), entry.object_id()))).transpose()
+                });
+                gitlinks.filter_map(Result::transpose).collect()
+            } else {
+                Ok(Vec::new())
+            }
         }
         let top = list_gitlinks(repo, tree, modules)?.into_iter().filter(|(path, _, _, _)| pathspec.is_included(path.as_bstr(), Some(true)));
         let mut pending = top.map(|(path, address, opened, gitlink)| (path, address, opened, gitlink, None)).collect::<VecDeque<_>>();
         let submodules = !pending.is_empty();
-        let (mut refused, mut remotes, mut seen) = (Vec::new(), BTreeMap::<BString, Vec<BString>>::new(), HashSet::new());
-        while let Some((path, address, opened, gitlink, base)) = pending.pop_front() {
-            let relative = address.as_ref().ok().filter(|url| matches!(url.scheme, Scheme::File) && Path::new(OsStr::from_bytes(&url.path)).is_relative());
-            let resolved = base.zip(relative).map(|(superproject, url): (gix::Url, _)| {
-                url::Url::parse(&format!("{}/", superproject.to_bstring().to_str_lossy().trim_end_matches('/'))).and_then(|parent| parent.join(&url.path.to_str_lossy()))
-            });
-            let reached = match (address, resolved) {
-                (Err(reason), _) => Err(reason),
-                (Ok(address), _) if matches!(address.scheme, Scheme::Http | Scheme::Https | Scheme::Git) => Ok(address),
-                (Ok(_), Some(Ok(joined))) => Ok(gix::url::parse(joined.as_str())?),
-                (Ok(_), Some(Err(source))) => Err(SnapshotRefusal::Unresolved(source)),
-                (Ok(_), None) => Err(SnapshotRefusal::Unreached),
+        let mut seen = HashSet::new();
+        let mut links = iter::from_fn(|| {
+            let (path, address, opened, gitlink, base) = pending.pop_front()?;
+            let link: Result<_, gix::Error> = try {
+                let relative = address.as_ref().ok().filter(|url| matches!(url.scheme, Scheme::File) && Path::new(OsStr::from_bytes(&url.path)).is_relative());
+                let resolved = base.zip(relative).map(|(superproject, url): (gix::Url, _)| {
+                    url::Url::parse(&format!("{}/", superproject.to_bstring().to_str_lossy().trim_end_matches('/'))).and_then(|parent| parent.join(&url.path.to_str_lossy()))
+                });
+                let reached = match (address, resolved) {
+                    (Err(reason), _) => Err(reason),
+                    (Ok(address), _) if matches!(address.scheme, Scheme::Http | Scheme::Https | Scheme::Git) => Ok(address),
+                    (Ok(_), Some(Ok(joined))) => Ok(gix::url::parse(joined.as_str())?),
+                    (Ok(_), Some(Err(source))) => Err(SnapshotRefusal::Unresolved(source)),
+                    (Ok(_), None) => Err(SnapshotRefusal::Unreached),
+                };
+                let nested = opened.filter(|_| reached.is_ok() && seen.insert(gitlink));
+                let object = nested.as_ref().map(|checkout| checkout.try_find_object(gitlink)).transpose()?.flatten();
+                let children = match (&reached, nested.as_ref(), object) {
+                    (Ok(remote), Some(nested), Some(object)) => {
+                        let below = object.try_into_commit()?.tree_id()?.detach();
+                        let beneath = map_submodules(nested)?;
+                        Some((remote, list_gitlinks(nested, below, &beneath)?))
+                    }
+                    (Ok(_) | Err(_), _, _) => None,
+                };
+                let inner = children.into_iter().flat_map(|(remote, links)| iter::repeat(remote).zip(links));
+                pending.extend(inner.map(|(remote, (within, located, checkout, held))| {
+                    let joined = BString::from([path.as_slice(), b"/", within.as_slice()].concat());
+                    (joined, located, checkout, held, Some(remote.clone()))
+                }));
+                (path, reached)
             };
-            let remote = match reached {
-                Ok(remote) => remote,
-                Err(reason) => {
-                    refused.push((path, reason));
-                    continue;
-                }
-            };
-            remotes.entry(remote.to_bstring()).or_default().push(path.clone());
-            let Some(nested) = opened.filter(|_| seen.insert(gitlink)) else { continue };
-            let Some(object) = nested.try_find_object(gitlink)? else { continue };
-            let below = object.try_into_commit()?.tree_id()?.detach();
-            let beneath = map_submodules(&nested)?;
-            let inner = list_gitlinks(&nested, below, &beneath)?.into_iter().map(|(within, located, checkout, held)| {
-                let joined = BString::from([path.as_slice(), b"/", within.as_slice()].concat());
-                (joined, located, checkout, held, Some(remote.clone()))
-            });
-            pending.extend(inner);
-        }
+            Some(link)
+        });
+        let (refused, remotes) = links.try_fold((Vec::new(), BTreeMap::<BString, Vec<BString>>::new()), |(mut refused, mut remotes), link| {
+            let (path, reached) = link?;
+            match reached {
+                Ok(remote) => remotes.entry(remote.to_bstring()).or_default().push(path),
+                Err(reason) => refused.push((path, reason)),
+            }
+            Ok::<_, ImageError>((refused, remotes))
+        })?;
         Ok((submodules, refused, remotes))
     }
     #[expect(clippy::expect_used, reason = "A path the system names holds no NUL")]
@@ -342,7 +362,7 @@ pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Res
         helper.push(OsStr::from_bytes(&shlex::bytes::try_quote(asked.as_os_str().as_encoded_bytes()).expect("a temporary path holds no NUL")));
         helper.push("; echo quit=1; }; f");
         let mut command = Command::new("git");
-        command.args(["-c", "credential.helper=", "-c"]).arg(helper).arg("ls-remote").arg(OsStr::from_bytes(remote)).arg("HEAD").current_dir(asking.path());
+        command.args(["-c", "credential.helper=", "-c"]).arg(helper).arg("ls-remote").arg(OsStr::from_bytes(remote)).arg("HEAD").current_dir(&asking);
         command.env("GIT_TERMINAL_PROMPT", "0").env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").env_remove("GIT_ASKPASS");
         let (line, output) = run(&mut command).await?;
         match (output.status.success(), fs_err::tokio::try_exists(&asked).await?) {
@@ -353,7 +373,7 @@ pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Res
     }
     fn name_snapshot(repo: &mut Repository, tree: ObjectId, head: ObjectId, revision: Option<ObjectId>, working: Option<ObjectId>) -> Result<ObjectId, ImageError> {
         let name = format!("{SNAPSHOTS}{tree}");
-        let previous = repo.try_find_reference(name.as_str())?.map(|mut reference| reference.peel_to_commit()).transpose()?;
+        let previous = repo.try_find_reference(&name)?.map(|mut reference| reference.peel_to_commit()).transpose()?;
         let standing = previous.filter(|commit| commit.parent_ids().map(gix::Id::detach).eq(revision)).map(|commit| commit.id);
         let commit = match (revision, standing.or(working)) {
             (Some(revision), _) if tree == head => revision,
@@ -401,12 +421,13 @@ pub async fn snapshot(home: &Path, folder: &Path, pathspecs: Vec<String>) -> Res
         let unanswered = answered.into_iter().filter(|&(_, reaches)| !reaches).flat_map(|(paths, _)| paths).map(|path| (path, SnapshotRefusal::Unreached));
         let unsnapped = NEVec::try_from_vec(iter::chain(refused, unreached).chain(unanswered).collect()).map(|held| ImageError::Unsnapped { refused: held });
         if let Some(failures) = NEVec::try_from_vec(iter::chain(unsnapped, failed).collect()) {
-            return Ok(Err(failures));
+            Ok(Err(failures))
+        } else {
+            let commit = name_snapshot(&mut repo, tree, head, revision, working)?;
+            let dated = revision.unwrap_or(commit);
+            let epoch = Timestamp::from_second(repo.find_commit(dated)?.time()?.seconds).map_err(|source| ImageError::Dated { commit: dated, source })?;
+            Ok(Ok(Snapshot { tree, commit, revision, epoch, entered, submodules, prefix: within, repository: repo.common_dir().to_owned() }))
         }
-        let commit = name_snapshot(&mut repo, tree, head, revision, working)?;
-        let dated = revision.unwrap_or(commit);
-        let epoch = Timestamp::from_second(repo.find_commit(dated)?.time()?.seconds).map_err(|source| ImageError::Dated { commit: dated, source })?;
-        Ok(Ok(Snapshot { tree, commit, revision, epoch, entered, submodules, prefix: within, repository: repo.common_dir().to_owned() }))
     }
     let folder = fs_err::tokio::canonicalize(folder).await.map_err(ImageError::from)?;
     let keeping = kept(EngineHome::User(home), Own::Snapshot { key: &hex::encode(Hash::hash(folder.as_os_str().as_bytes())) });
@@ -437,58 +458,65 @@ pub async fn serve_repository(snapshot: &Snapshot) -> Result<RepositoryServer, I
             let daemon = ["daemon", "--inetd", "--export-all", "--strict-paths"];
             Command::new("git").args(daemon).arg(&interpolated).arg(&repository).stdin(OwnedFd::from(stream)).stdout(output).stderr(Stdio::null()).kill_on_drop(true).spawn()
         };
-        let mut sessions = FuturesUnordered::new();
-        loop {
-            tokio::select! {
-                connection = listener.accept() => match connection.and_then(|(stream, _)| session(stream.into_std()?)) {
-                    Ok(mut daemon) => sessions.push(async move { daemon.wait().await }),
-                    Err(error) => tracing::warn!(error = %Report::new(&error), "git daemon took no connection"),
-                },
-                Some(ended) = sessions.next() => if let Err(error) = ended {
-                    tracing::warn!(error = %Report::new(&error), "git daemon ended");
-                },
-            }
-        }
+        let incoming = stream::unfold(listener, async |socket| Some((socket.accept().await, socket)));
+        incoming
+            .map(|connection| connection.and_then(|(stream, _)| session(stream.into_std()?)))
+            .for_each_concurrent(None, async |started| match started {
+                Ok(mut daemon) => daemon.wait().await.map_or_else(|error| tracing::warn!(error = %Report::new(&error), "git daemon ended"), drop),
+                Err(error) => tracing::warn!(error = %Report::new(&error), "git daemon took no connection"),
+            })
+            .await;
     }
     let repository = fs_err::tokio::canonicalize(&snapshot.repository).await?;
     let digest = Hash::hash(repository.as_os_str().as_bytes());
     let ports = read_ephemeral_ports()?;
     let drawn = usize::from(u16::from_be_bytes([digest[0], digest[1]])) % ports.len();
     let path = hex::encode(digest);
-    for port in ports.clone().cycle().skip(drawn).take(ports.len()) {
-        let listener = match TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).await {
-            Ok(listener) => listener,
-            Err(error) if error.kind() == io::ErrorKind::AddrInUse => continue,
-            Err(error) => return Err(error.into()),
+    let candidates = stream::iter(ports.clone().cycle().skip(drawn).take(ports.len())).then(async |port| {
+        let bound = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).await;
+        let listener = match bound {
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse => None,
+            bound => Some(bound?),
         };
-        let shared = cfg_select! {
-            target_os = "macos" => {{
-                let wildcard = tokio::net::TcpSocket::new_v4()?;
-                wildcard.set_reuseaddr(true)?;
-                match wildcard.bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))) {
-                    Ok(()) => false,
-                    Err(error) if error.kind() == io::ErrorKind::AddrInUse => true,
-                    Err(error) => return Err(error.into()),
-                }
-            }}
-            _ => false,
-        };
-        if shared {
-            continue;
-        }
-        let accepting = AbortOnDropHandle::new(tokio::spawn(accepted(listener, repository)));
-        return Ok(RepositoryServer { port, path, accepting });
-    }
-    Err(io::Error::from(io::ErrorKind::AddrInUse).into())
+        listener
+            .map(|listener| {
+                let shared = cfg_select! {
+                    target_os = "macos" => {{
+                        let wildcard = tokio::net::TcpSocket::new_v4()?;
+                        wildcard.set_reuseaddr(true)?;
+                        match wildcard.bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))) {
+                            Ok(()) => Ok(false),
+                            Err(error) if error.kind() == io::ErrorKind::AddrInUse => Ok(true),
+                            Err(error) => Err(error),
+                        }?
+                    }}
+                    _ => false,
+                };
+                Ok::<_, io::Error>((!shared).then_some((port, listener)))
+            })
+            .transpose()
+            .map(Option::flatten)
+    });
+    let available = candidates.filter_map(|result| ready(result.transpose()));
+    let (port, listener) = core::pin::pin!(available).next().await.transpose()?.ok_or(io::ErrorKind::AddrInUse).map_err(io::Error::from)?;
+    let accepting = AbortOnDropHandle::new(tokio::spawn(accepted(listener, repository)));
+    Ok(RepositoryServer { port, path, accepting })
 }
 
 pub async fn read_entries(folder: PathBuf, kind: fn(&FileType) -> bool, judged: fn(&Path) -> Result<Option<bool>, ImageError>) -> Result<BTreeMap<String, Entry>, ImageError> {
     let reading = task::spawn_blocking(move || -> Result<BTreeMap<String, Entry>, ImageError> {
         let listed = match fs_err::read_dir(&folder) {
-            Err(absent) if absent.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-            listed => listed?,
+            Err(absent) if absent.kind() == io::ErrorKind::NotFound => None,
+            listed => Some(listed?),
         };
-        let paths = listed.map(|read| read.and_then(|entry| Ok((entry.path(), kind(&entry.file_type()?))))).collect::<io::Result<Vec<_>>>()?;
+        let paths = listed
+            .into_iter()
+            .flatten()
+            .map(|read| {
+                let entry = read?;
+                Ok((entry.path(), kind(&entry.file_type()?)))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
         let named = paths.into_iter().filter(|(_, kept)| *kept).filter_map(|(path, _)| Some((path.file_name()?.to_str()?.to_owned(), path)));
         named.map(|(key, path)| Ok((key, Entry::read(&path, judged(&path)?)?))).collect()
     });
@@ -499,7 +527,7 @@ pub async fn read_snapshots(home: EngineHome<'_>) -> Result<BTreeMap<String, Ent
     let walked = |repository: &Path| -> Result<Option<bool>, ImageError> {
         let config = repository.join("config");
         let file = fs_err::exists(&config)?.then(|| gix::config::File::from_path_no_includes(config, gix::config::Source::Local)).transpose()?;
-        match file.as_ref().and_then(|file| file.string(&Core::WORKTREE)) {
+        match file.as_ref().and_then(|file| file.string(Core::WORKTREE)) {
             Some(worktree) => Ok(Some(fs_err::exists(gix::path::from_bstring(worktree)?)?)),
             None => Ok(None),
         }

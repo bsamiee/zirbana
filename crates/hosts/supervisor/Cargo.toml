@@ -25,7 +25,7 @@ hyper-util = { workspace = true, features = ["tokio"] }
 itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["std"] }
 nonempty-collections = { workspace = true, features = ["serde"] }
-plist.workspace = true
+plist = { workspace = true, features = ["enable_unstable_features_that_may_break_with_minor_version_bumps"] }
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true

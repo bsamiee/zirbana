@@ -54,7 +54,7 @@ pub enum Bucket {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn stored(forms: &[Form]) -> bool { forms.iter().any(|form| hosted(*form).serves == Served::Category(Category::ObjectStorage)) }
+pub(crate) fn stored(forms: &[Form]) -> bool { forms.iter().any(|&form| hosted(form).serves == Served::Category(Category::ObjectStorage)) }
 
 pub(crate) fn broken<'document>(network: Option<Network>, forms: &[Form], environments: &'document [Environment]) -> impl Iterator<Item = Refusal> + use<'document> {
     let unmet = [network.is_none().then_some(By::NoNetwork), (!stored(forms)).then_some(By::NoStore)];

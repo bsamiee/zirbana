@@ -60,7 +60,7 @@ fn unsigned(reference: String) -> ImageSource { ImageSource { reference, signer:
 #[case::each_unheld_secret_refused(&[], vec![Secret::Named(literal!(VariableName, "ROOT_KEY")), Secret::Credential(&[&["API_KEY"], &["CLIENT_ID", "CLIENT_SECRET"]])])]
 fn credential_is_held_where_every_variable_of_one_of_its_sets_is(#[case] held: &[&str], #[case] refused: Vec<Secret>) {
     let wanted = BTreeMap::from([(Secret::Credential(&[&["API_KEY"], &["CLIENT_ID", "CLIENT_SECRET"]]), Subject::Backend), (Secret::Named(literal!(VariableName, "ROOT_KEY")), Subject::Backend)]);
-    let holding = held.iter().map(|name| (*name).to_owned()).collect::<BTreeSet<_>>();
+    let holding = held.iter().map(|&name| name.to_owned()).collect::<BTreeSet<_>>();
     let want = refused.into_iter().map(|secret| Refusal::Unresolved { subject: Subject::Backend, names: Subject::Secret(secret), within: Box::new(Subject::Local) }).collect();
     assert_eq!(unheld(wanted, &holding, &Subject::Local), NEVec::try_from_vec(want).map_or(Ok(()), Err), "held {held:?}");
 }

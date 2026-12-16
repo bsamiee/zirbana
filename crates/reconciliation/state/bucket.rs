@@ -1,3 +1,4 @@
+use core::pin::pin;
 use std::io;
 
 use age::x25519::Identity;
@@ -12,6 +13,7 @@ use aws_smithy_http_client::tls::Provider;
 use aws_smithy_http_client::tls::rustls_provider::CryptoMode;
 use aws_types::SdkConfig;
 use bytes::Bytes;
+use futures::{StreamExt as _, stream};
 use http::{Method, StatusCode};
 use jiff::Timestamp;
 use secrecy::{ExposeSecret as _, SecretString};
@@ -124,13 +126,14 @@ impl Store {
     }
 
     async fn get(&self, object: &str) -> Result<Option<Held>, StateError> {
-        let answer = match self.client.get_object().bucket(&self.bucket).key(object).send().await {
-            Ok(answer) => answer,
-            Err(failure) if failure.as_service_error().is_some_and(GetObjectError::is_no_such_key) => return Ok(None),
-            Err(failure) => return Err(self.failure(Method::GET, object, failure)),
-        };
-        let body = answer.body.collect().await.map_err(|source| StateError::Broken { bucket: self.bucket.clone(), object: object.to_owned(), source })?;
-        Ok(Some(Held { tag: answer.e_tag, body: body.into_bytes() }))
+        match self.client.get_object().bucket(&self.bucket).key(object).send().await {
+            Ok(answer) => {
+                let body = answer.body.collect().await.map_err(|source| StateError::Broken { bucket: self.bucket.clone(), object: object.to_owned(), source })?;
+                Ok(Some(Held { tag: answer.e_tag, body: body.into_bytes() }))
+            }
+            Err(failure) if failure.as_service_error().is_some_and(GetObjectError::is_no_such_key) => Ok(None),
+            Err(failure) => Err(self.failure(Method::GET, object, failure)),
+        }
     }
 
     // --- [LOCKS]
@@ -145,14 +148,13 @@ impl Store {
     pub async fn lock(&self, unit: StateUnit, holder: &Holder) -> Result<Lock, StateError> {
         let lock = object(&self.backend, &unit, ObjectKind::Lock);
         let body = Bytes::from(serde_json::to_vec(holder).map_err(io::Error::from)?);
-        loop {
-            if let Some(tag) = self.claim(&lock, body.clone()).await? {
-                return Ok(Lock { unit, tag });
-            }
-            if let Some(held) = self.get(&lock).await? {
-                return Err(StateError::Held { backend: self.backend.clone(), unit, holder: Box::new(self.holder(&lock, &held)?) });
-            }
-        }
+        let claims = stream::repeat(()).then(async |()| match self.claim(&lock, body.clone()).await? {
+            Some(tag) => Ok(Some(tag)),
+            None if let Some(held) = self.get(&lock).await? => Err(StateError::Held { backend: self.backend.clone(), unit: unit.clone(), holder: Box::new(self.holder(&lock, &held)?) }),
+            None => Ok(None),
+        });
+        let tag = pin!(claims.filter_map(async |claim| claim.transpose()).fuse()).select_next_some().await?;
+        Ok(Lock { unit, tag })
     }
 
     pub async fn release(&self, lock: Lock) -> Result<(), StateError> {
@@ -163,10 +165,14 @@ impl Store {
 
     pub async fn unlock(&self, unit: StateUnit) -> Result<Option<Result<Holder, StateError>>, StateError> {
         let lock = object(&self.backend, &unit, ObjectKind::Lock);
-        let Some(held) = self.get(&lock).await? else { return Ok(None) };
-        let gone = self.remove(&lock, Some(self.tag(&lock, held.tag.clone())?.as_str())).await?;
-        gone.ok_or_else(|| StateError::Changed { backend: self.backend.clone(), unit })?;
-        Ok(Some(self.holder(&lock, &held)))
+        match self.get(&lock).await? {
+            None => Ok(None),
+            Some(held) => {
+                let tag = self.tag(&lock, held.tag.clone())?;
+                self.remove(&lock, Some(&tag)).await?.ok_or_else(|| StateError::Changed { backend: self.backend.clone(), unit })?;
+                Ok(Some(self.holder(&lock, &held)))
+            }
+        }
     }
 
     // --- [OBJECTS]

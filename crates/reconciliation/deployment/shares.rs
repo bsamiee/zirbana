@@ -58,10 +58,14 @@ pub async fn apply_shares(docker: &Docker, project: &Project, instance: &Name, r
     match steps {
         Steps::Databases(Databases { steps: databases, limits }) => {
             zirbana_shares::postgres::carried(&input, databases).await.map_err(raised)?;
-            let Some(file) = limits else { return Ok(()) };
-            let pooler = container(project, instance, Some(POOLER))?;
-            written(docker, &pooler, LIMITS, zirbana_document::postgres::USER, file).await.map_err(DriverError::from)?;
-            Ok(docker.kill_container(&pooler, Some(KillContainerOptions { signal: "HUP".to_owned() })).await.map_err(DriverError::from)?)
+            match limits {
+                None => Ok(()),
+                Some(file) => {
+                    let pooler = container(project, instance, Some(POOLER))?;
+                    written(docker, &pooler, LIMITS, zirbana_document::postgres::USER, file).await.map_err(DriverError::from)?;
+                    Ok(docker.kill_container(&pooler, Some(KillContainerOptions { signal: "HUP".to_owned() })).await.map_err(DriverError::from)?)
+                }
+            }
         }
         Steps::Users(users) => zirbana_shares::valkey::carried(&input, users).await.map_err(raised),
         Steps::Buckets(buckets) => zirbana_shares::seaweedfs::carried(&input, buckets).await.map_err(raised),

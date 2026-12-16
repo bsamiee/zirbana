@@ -58,9 +58,7 @@ pub async fn fetched(url: &'static str, sha256: [u8; 32]) -> Result<Vec<u8>, Doc
     let answer = client(Policy::default())?.get(url).send().await.map_err(sent)?;
     let status = answer.status();
     let bytes = answer.bytes().await.map_err(sent)?;
-    if status != StatusCode::OK {
-        return Err(DockerError::Answered { call, status, body: String::from_utf8_lossy(&bytes).into_owned() });
-    }
+    (status == StatusCode::OK).ok_or_else(|| DockerError::Answered { call, status, body: String::from_utf8_lossy(&bytes).into_owned() })?;
     let found = Hash::hash(&bytes);
     if found == sha256 { Ok(bytes.into()) } else { Err(DockerError::Mismatch { url, pinned: sha256, found }) }
 }
@@ -89,17 +87,18 @@ pub async fn installed(url: &'static str, sha256: [u8; 32], packed: Packed) -> R
         read => read?,
     };
     if received == sha256 && fs_err::tokio::try_exists(&program).await? {
-        return Ok(());
+        Ok(())
+    } else {
+        let bytes = fetched(url, sha256).await?;
+        let stamped = task::spawn_blocking(move || -> Result<(), DockerError> {
+            match packed {
+                Packed::File { program: _ } => staged(&program, 0o755, bytes.as_slice())?,
+                Packed::Tarball { root, member } => unpacked(bytes.as_slice(), &root, Path::new(member))?.ok_or(DockerError::Unpacked { url, member })?,
+            }
+            Ok(staged(&receipt, 0o644, sha256.as_slice())?)
+        });
+        stamped.await.map_err(io::Error::from)?
     }
-    let bytes = fetched(url, sha256).await?;
-    let stamped = task::spawn_blocking(move || -> Result<(), DockerError> {
-        match packed {
-            Packed::File { program: _ } => staged(&program, 0o755, bytes.as_slice())?,
-            Packed::Tarball { root, member } => unpacked(bytes.as_slice(), &root, Path::new(member))?.ok_or(DockerError::Unpacked { url, member })?,
-        }
-        Ok(staged(&receipt, 0o644, sha256.as_slice())?)
-    });
-    stamped.await.map_err(io::Error::from)?
 }
 
 pub fn staged<R>(file: &Path, mode: u32, mut source: R) -> io::Result<()>

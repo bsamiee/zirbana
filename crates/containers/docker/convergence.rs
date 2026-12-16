@@ -69,7 +69,7 @@ pub fn planned(project: &Project, wanted: &[Wanted], parts: &[NEVec<Wanted>], ob
         let labels = iter::chain([(Label::Project.to_string(), spelled.clone())], [Label::Session, Label::Engine].into_iter().filter_map(shared)).collect();
         known.get(joined).cloned().unwrap_or_else(|| NetworkCreateRequest { name: joined.to_owned(), driver: Some("bridge".to_owned()), labels: Some(labels), ..NetworkCreateRequest::default() })
     };
-    let requests = joining.iter().map(|(joined, rows)| ((*joined).to_owned(), network_of(joined, rows))).collect::<BTreeMap<_, _>>();
+    let requests = joining.iter().map(|(&joined, rows)| (joined.to_owned(), network_of(joined, rows))).collect::<BTreeMap<_, _>>();
     let foreign = |labels: Option<&HashMap<String, String>>| !belongs(labels, project);
     let short = |id: Option<&String>| id.map(|held| held.get(..12).unwrap_or(held).to_owned());
     let mounted = staged.iter().flat_map(|(_, row)| row.body.host_config.iter().flat_map(|host| host.mounts.iter().flatten()).map(move |mount| (mount, *row)));
@@ -80,33 +80,36 @@ pub fn planned(project: &Project, wanted: &[Wanted], parts: &[NEVec<Wanted>], ob
     let occupied = names.iter().filter_map(|name| holders.get(name).filter(|held| foreign(held.labels.as_ref())).map(move |held| ((*name).to_owned(), Holder::Container(short(held.id.as_ref())))));
     let taken = networks.iter().filter(|held| foreign(held.labels.as_ref())).filter_map(|held| Some((held.name.clone().filter(|name| requests.contains_key(name))?, held)));
     let taken = taken.map(|(name, held)| (name, Holder::Network(short(held.id.as_ref()))));
-    let claimed = mounted.keys().filter(|volume| existing.get(*volume).is_some_and(|labels| foreign(Some(labels)))).map(|volume| ((*volume).to_owned(), Holder::Volume));
+    let claimed = mounted.keys().filter(|&volume| existing.get(volume).is_some_and(|labels| foreign(Some(labels)))).map(|&volume| (volume.to_owned(), Holder::Volume));
     let refused = occupied.chain(taken).chain(claimed).map(|(name, holder)| Held { name, holder }).collect();
     NEVec::try_from_vec(refused).map_or(Ok(()), |refused| Err(DockerError::Held(refused)))?;
     let ours = observed.iter().filter(|held| !foreign(container_labels(held))).filter_map(|held| Some((named(held)?, held))).collect::<BTreeMap<_, _>>();
     let changed = |row: &Wanted| {
-        let Some(held) = ours.get(row.name.as_str()) else { return Change::Create(row.clone()) };
-        let keys = [Label::ConfigHash, Label::Image, Label::Lifetime, Label::Renew, Label::Time, Label::Session, Label::Engine, Label::Uploads];
-        let relabelled = keys.into_iter().any(move |key| labelled(row.body.labels.as_ref(), key) != labelled(container_labels(held), key));
-        let unstarted = row.started && held.state.as_ref().and_then(|state| state.status) == Some(ContainerStateStatusEnum::CREATED);
-        let unset = HostConfig::default();
-        match updated(row.body.host_config.as_ref().unwrap_or(&unset), held.host_config.as_ref().unwrap_or(&unset)).filter(move |_| !relabelled && !unstarted) {
-            None => Change::Recreate(row.clone()),
-            Some(None) => Change::Unchanged { name: row.name.clone() },
-            Some(Some(body)) => Change::Update { name: row.name.clone(), body },
+        if let Some(held) = ours.get(row.name.as_str()) {
+            let keys = [Label::ConfigHash, Label::Image, Label::Lifetime, Label::Renew, Label::Time, Label::Session, Label::Engine, Label::Uploads];
+            let relabelled = keys.into_iter().any(move |key| labelled(row.body.labels.as_ref(), key) != labelled(container_labels(held), key));
+            let unstarted = row.started && held.state.as_ref().and_then(|state| state.status) == Some(ContainerStateStatusEnum::CREATED);
+            let unset = HostConfig::default();
+            match updated(row.body.host_config.as_ref().unwrap_or(&unset), held.host_config.as_ref().unwrap_or(&unset)).filter(move |_| !relabelled && !unstarted) {
+                None => Change::Recreate(row.clone()),
+                Some(None) => Change::Unchanged { name: row.name.clone() },
+                Some(Some(body)) => Change::Update { name: row.name.clone(), body },
+            }
+        } else {
+            Change::Create(row.clone())
         }
     };
-    let ordered = staged.iter().map(|(wave, row)| ((*wave, row.name.as_str()), changed(row))).collect::<BTreeMap<_, _>>();
+    let ordered = staged.iter().map(|&(wave, row)| ((wave, row.name.as_str()), changed(row))).collect::<BTreeMap<_, _>>();
     let waves = ordered.into_iter().chunk_by(|((wave, _), _)| *wave).into_iter().map(|(_, wave)| wave.map(|(_, change)| change).collect()).collect();
     let identified = |identity: &str| Some(HashMap::from([(Label::Project.to_string(), spelled.clone()), (Label::Name.to_string(), identity.to_owned())]));
     let mounts = mounted.iter().filter(|(volume, _)| !existing.contains_key(*volume));
-    let mounts = mounts.map(|(volume, identity)| Change::CreateVolume { name: (*volume).to_owned(), body: VolumeCreateRequest { labels: identified(identity), ..VolumeCreateRequest::default() } });
+    let mounts = mounts.map(|(&volume, identity)| Change::CreateVolume { name: volume.to_owned(), body: VolumeCreateRequest { labels: identified(identity), ..VolumeCreateRequest::default() } });
     let sessioned = ours.values().filter(|held| labelled(container_labels(held), Label::Session).is_some());
     let attached = sessioned.flat_map(|held| held.network_settings.iter().flat_map(|settings| settings.networks.iter().flat_map(HashMap::keys))).collect::<BTreeSet<_>>();
     let owned = networks.iter().filter(|held| !foreign(held.labels.as_ref())).filter_map(|held| held.name.clone()).collect::<BTreeSet<_>>();
     let unjoined = owned.iter().filter(|name| !requests.contains_key(*name) && !attached.contains(name)).map(|name| Change::RemoveNetwork { name: name.clone() }).collect();
     let bridged = requests.into_iter().filter(|(name, _)| !owned.contains(name)).map(|(_, asked)| Change::CreateNetwork(asked));
-    let orphans = ours.iter().filter(|(name, held)| !names.contains(*name) && labelled(container_labels(held), Label::Session).is_none()).map(|(name, _)| Change::Remove { name: (*name).to_owned() });
+    let orphans = ours.iter().filter(|&(name, held)| !names.contains(name) && labelled(container_labels(held), Label::Session).is_none()).map(|(&name, _)| Change::Remove { name: name.to_owned() });
     let prepared = bridged.chain(mounts).chain(orphans).collect();
     Ok(Steps { prepared, waves, cleared: unjoined })
 }
@@ -129,9 +132,7 @@ pub(crate) fn identified(container: &ContainerSummary) -> Result<&str, DockerErr
 }
 
 pub fn warned(subject: &str, warnings: impl IntoIterator<Item = String>) {
-    for warning in warnings.into_iter().filter(|warning| !warning.is_empty()) {
-        tracing::warn!(subject, warning, "Docker answered with a warning");
-    }
+    warnings.into_iter().filter(|warning| !warning.is_empty()).for_each(|warning| tracing::warn!(subject, warning, "Docker answered with a warning"));
 }
 
 pub(crate) async fn listed_volumes(docker: &Docker, filters: HashMap<String, Vec<String>>) -> Result<Vec<Volume>, DockerError> {
@@ -186,13 +187,15 @@ pub async fn changed(docker: &Docker, change: Change) -> Result<(), NEVec<Docker
         let options = CreateContainerOptions { name: Some(container.to_owned()), ..CreateContainerOptions::default() };
         let ContainerCreateResponse { id: _, warnings } = docker.create_container(Some(options), wanted.body.clone()).await.map_err(DockerError::from)?;
         warned(container, warnings);
+        let files = wanted.uploads.iter().map(|Upload { path, uid, gid, bytes }| (path.trim_start_matches('/'), 0o600, *uid, *gid, bytes.expose_secret()));
         let uploaded = async {
             if wanted.uploads.is_empty() {
-                return Ok(());
+                Ok(())
+            } else {
+                let archive = archived(files)?;
+                let root = UploadToContainerOptions { path: "/".to_owned(), ..UploadToContainerOptions::default() };
+                Ok::<_, DockerError>(docker.upload_to_container(container, Some(root), body_full(archive.into())).await?)
             }
-            let archive = archived(wanted.uploads.iter().map(|Upload { path, uid, gid, bytes }| (path.trim_start_matches('/'), 0o600, *uid, *gid, bytes.expose_secret())))?;
-            let root = UploadToContainerOptions { path: "/".to_owned(), ..UploadToContainerOptions::default() };
-            Ok::<_, DockerError>(docker.upload_to_container(container, Some(root), body_full(archive.into())).await?)
         };
         undone(container, uploaded.await).await
     };
@@ -205,11 +208,12 @@ pub async fn changed(docker: &Docker, change: Change) -> Result<(), NEVec<Docker
         Ok(docker.rename_container(beside, RenameContainerOptions { name: wanted.name.clone() }).await?)
     };
     let begun = async |wanted: &Wanted| -> Result<(), NEVec<DockerError>> {
-        if !wanted.started {
-            return Ok(());
+        if wanted.started {
+            undone(&wanted.name, docker.start_container(&wanted.name, None).await.map_err(DockerError::from)).await?;
+            ready(docker, wanted).await
+        } else {
+            Ok(())
         }
-        undone(&wanted.name, docker.start_container(&wanted.name, None).await.map_err(DockerError::from)).await?;
-        ready(docker, wanted).await
     };
     match change {
         Change::CreateNetwork(request) => {
@@ -230,14 +234,14 @@ pub async fn changed(docker: &Docker, change: Change) -> Result<(), NEVec<Docker
         Change::Recreate(wanted) => {
             let held = inspect_container(docker, &wanted.name).await?;
             let id = held.map(|container| container.id.ok_or_else(|| DockerError::Unanswered { subject: wanted.name.clone() })).transpose()?;
-            let Some(id) = id else {
+            if let Some(id) = id {
+                let beside = format!("{}_{}", id.get(..12).unwrap_or(&id), wanted.name);
+                discarded(docker, &beside).await?;
+                made(&beside, &wanted).await?;
+                undone(&beside, swapped(&beside, &wanted).await).await?;
+            } else {
                 made(&wanted.name, &wanted).await?;
-                return begun(&wanted).await;
-            };
-            let beside = format!("{}_{}", id.get(..12).unwrap_or(&id), wanted.name);
-            discarded(docker, &beside).await?;
-            made(&beside, &wanted).await?;
-            undone(&beside, swapped(&beside, &wanted).await).await?;
+            }
             begun(&wanted).await
         }
         Change::Update { name, body } => Ok(docker.update_container(&name, body).await.map_err(DockerError::from)?),

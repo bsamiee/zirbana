@@ -55,9 +55,13 @@ impl Drivers for Here<'_> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) async fn carried_guest(document: &Document, host: &Host, guest: Option<&Guest>) -> Result<(), DeploymentError> {
-    let Some(changing) = guest.filter(|wanted| !matches!(wanted, Guest::Made { running: true, edits: None })) else { return Ok(()) };
-    let removal = agent(host, None).await?;
-    crate::walk::guested(&Here { host, sizes: document.local.docker }, removal.iter().flatten().next(), changing).await
+    match guest.filter(|wanted| !matches!(wanted, Guest::Made { running: true, edits: None })) {
+        None => Ok(()),
+        Some(changing) => {
+            let removal = agent(host, None).await?;
+            crate::walk::guested(&Here { host, sizes: document.local.docker }, removal.iter().flatten().next(), changing).await
+        }
+    }
 }
 
 pub async fn apply(run: &mut Run, document: &Document, environment: &Target, parallel: Option<NonZero<usize>>, host: &Host) -> Result<(), DeploymentError> {
