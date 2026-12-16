@@ -426,7 +426,7 @@ export const document = [
 ])]
 #[case::python(PYTHON, r#"
 from collections.abc import Callable
-from typing import cast
+from typing import Any, cast
 def refused(call: Callable[[], object]) -> str:
     try:
         call()
@@ -434,8 +434,8 @@ def refused(call: Callable[[], object]) -> str:
         return str(error)
     return "accepted"
 document = [
-    refused(lambda: g.container("search", on=cast(g.Host, "box"))), refused(lambda: g.container("search", on={"id": g.HostId("host:box")})),
-    refused(lambda: g.container("search", on=cast(g.Host, g.container("other")))), refused(lambda: g.instance(cast(g.Callable, "cache"))), g.container("found", on=g.host("box")),
+    refused(lambda: g.container("search", on=cast(Any, "box"))), refused(lambda: g.container("search", on={"id": g.HostId("host:box")})),
+    refused(lambda: g.container("search", on=cast(Any, g.container("other")))), refused(lambda: g.instance(cast(Any, "cache"))), g.container("found", on=g.host("box")),
 ]
 "#, &[
     "container(): `on` takes host as a builder returned it, and was given 'box'",
@@ -553,7 +553,7 @@ export const document = [
     );
     let python = r#"
 from collections.abc import Callable
-from typing import cast
+from typing import Any, cast
 def refused(call: Callable[[], object]) -> str:
     try:
         call()
@@ -563,7 +563,7 @@ def refused(call: Callable[[], object]) -> str:
 box = g.machine("box")
 document = [
     g.place(box), g.place([box]), g.place("r2"),
-    refused(lambda: g.place(cast(g.Machine, "machine:box"))), refused(lambda: g.place(box, serves=[cast(g.Machine, [box])])),
+    refused(lambda: g.place(cast(Any, "machine:box"))), refused(lambda: g.place(box, serves=[cast(Any, [box])])),
 ]
 "#;
     assert_eq!(

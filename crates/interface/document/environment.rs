@@ -509,7 +509,18 @@ pub(crate) fn broken(document: &Document) -> impl Iterator<Item = Refusal> {
                 let unheld = unheld.map(|form| unhonored(row.clone(), Field::On, By::Form(form), &within));
                 iter::chain(missing, outside).chain(unheld).collect::<Vec<_>>()
             });
-            let placed = serving.chain(placing).chain(set(environment, &declared));
+            let settings = environment.settings.iter().flat_map(|Set { app, values }| {
+                let subject = Subject::from(Row::Set { app: app.clone() });
+                let (of, refused) = found(&declared, environment, &subject, app).map_or_else(|unresolved| (None, Some(unresolved)), |declaring| (Some(declaring), None));
+                let keyed = of.into_iter().flat_map(|declaring| values.keys().map(move |key| (key, declaring.settings.get(key))));
+                let keys = keyed.filter_map(move |(key, setting)| match setting {
+                    None => Some(Refusal::Unresolved { subject: subject.clone(), names: Subject::Owner(Owner::App { app: app.clone(), key: key.clone() }), within: Box::new(Subject::from(app)) }),
+                    Some(Setting::Secret) => Some(unhonored(subject.clone(), Field::Value(key.clone()), By::Secret, &Subject::from(&environment.id))),
+                    Some(Setting::Plain(_)) => None,
+                });
+                iter::chain(refused, keys)
+            });
+            let placed = serving.chain(placing).chain(settings);
             let refusals = declaring.chain(placed).chain(routed).chain(rows).collect::<Vec<_>>();
             (names, refusals)
         })
@@ -533,18 +544,4 @@ fn found<'document>(declared: &BTreeMap<&Id<{ Kind::App }>, &'document App>, env
     let unresolved = |scope: Subject| Refusal::Unresolved { subject: subject.clone(), names: Subject::from(app), within: Box::new(scope) };
     let of = declared.get(app).copied().ok_or_else(|| unresolved(Subject::Backend))?;
     environment.apps.as_ref().is_none_or(|runs| runs.contains(app)).then_some(of).ok_or_else(|| unresolved(Subject::from(&environment.id)))
-}
-
-fn set<'document>(environment: &'document Environment, declared: &BTreeMap<&Id<{ Kind::App }>, &'document App>) -> impl Iterator<Item = Refusal> {
-    environment.settings.iter().flat_map(move |Set { app, values }| {
-        let subject = Subject::from(Row::Set { app: app.clone() });
-        let (of, refused) = found(declared, environment, &subject, app).map_or_else(|unresolved| (None, Some(unresolved)), |declaring| (Some(declaring), None));
-        let keyed = of.into_iter().flat_map(|declaring| values.keys().map(move |key| (key, declaring.settings.get(key))));
-        let keys = keyed.filter_map(move |(key, setting)| match setting {
-            None => Some(Refusal::Unresolved { subject: subject.clone(), names: Subject::Owner(Owner::App { app: app.clone(), key: key.clone() }), within: Box::new(Subject::from(app)) }),
-            Some(Setting::Secret) => Some(unhonored(subject.clone(), Field::Value(key.clone()), By::Secret, &Subject::from(&environment.id))),
-            Some(Setting::Plain(_)) => None,
-        });
-        iter::chain(refused, keys)
-    })
 }
