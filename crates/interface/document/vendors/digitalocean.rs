@@ -345,7 +345,7 @@ impl<const CATALOG: Catalog> JsonSchema for Known<CATALOG> {
                 "gpu-mi355x1-288gb-spot",
                 "gpu-b300x1-288gb-lc-spot",
             ],
-            Catalog::Region => &[&str] = &["nyc1", "nyc2", "sgp1", "lon1", "nyc3", "ams3", "fra1", "tor1", "sfo2", "blr1", "sfo3", "syd1", "atl1", "ric1", "mkc1", "mem1"],
+            Catalog::Region => &["nyc1", "nyc2", "sgp1", "lon1", "nyc3", "ams3", "fra1", "tor1", "sfo2", "blr1", "sfo3", "syd1", "atl1", "ric1", "mkc1", "mem1"],
         };
         json_schema!({ "anyOf": [{ "enum": names }, { "type": "string" }] })
     }

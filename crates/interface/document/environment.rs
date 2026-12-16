@@ -511,8 +511,8 @@ pub(crate) fn broken(document: &Document) -> impl Iterator<Item = Refusal> {
             });
             let settings = environment.settings.iter().flat_map(|Set { app, values }| {
                 let subject = Subject::from(Row::Set { app: app.clone() });
-                let (of, refused) = found(&declared, environment, &subject, app).map_or_else(|unresolved| (None, Some(unresolved)), |declaring| (Some(declaring), None));
-                let keyed = of.into_iter().flat_map(|declaring| values.keys().map(move |key| (key, declaring.settings.get(key))));
+                let (of, refused) = found(&declared, environment, &subject, app).map_or_else(|unresolved| (None, Some(unresolved)), |stated| (Some(stated), None));
+                let keyed = of.into_iter().flat_map(|stated| values.keys().map(move |key| (key, stated.settings.get(key))));
                 let keys = keyed.filter_map(move |(key, setting)| match setting {
                     None => Some(Refusal::Unresolved { subject: subject.clone(), names: Subject::Owner(Owner::App { app: app.clone(), key: key.clone() }), within: Box::new(Subject::from(app)) }),
                     Some(Setting::Secret) => Some(unhonored(subject.clone(), Field::Value(key.clone()), By::Secret, &Subject::from(&environment.id))),
