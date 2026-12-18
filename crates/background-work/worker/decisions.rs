@@ -30,7 +30,6 @@ pub(crate) enum Cause {
 #[cfg_attr(feature = "postgres", derive(sqlx::Type), sqlx(type_name = "text", rename_all = "lowercase"))]
 pub(crate) enum Status {
     Applied,
-    #[cfg_attr(not(feature = "postgres"), expect(dead_code, reason = "A handler's own transaction holds a job's row in the PostgreSQL store alone"))]
     Busy,
     Lost,
 }
