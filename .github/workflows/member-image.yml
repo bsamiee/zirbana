@@ -215,11 +215,10 @@ jobs:
         needs: [plan, publish]
         runs-on: ubuntu-slim
         timeout-minutes: 5
-        environment:
-            name: pins
-            deployment: false
         permissions:
-            contents: read
+            actions: write # dispatches Gate on the pin branch
+            contents: write # pushes the updated image pin
+            pull-requests: write # opens a pull request for the pin
         env: *image
         steps:
             - *checkout
@@ -239,22 +238,12 @@ jobs:
                   printf 'changed=%s\n' "$changed" >>"$GITHUB_OUTPUT"
                   printf '### Member image pin proposal\n\n| Field | Value |\n| --- | --- |\n| Target digest | \140%s\140 |\n| Changed files | \140%s\140 |\n' \
                     "$DIGEST" "${changed:-none}" >>"$GITHUB_STEP_SUMMARY"
-            - id: app-token
-              name: Create pins App token
-              if: ${{ steps.pin.outputs.changed != '' }}
-              uses: actions/create-github-app-token@v3.4.0
-              timeout-minutes: *net
-              with:
-                  client-id: ${{ secrets.PINS_APP_CLIENT_ID }}
-                  private-key: ${{ secrets.PINS_APP_PRIVATE_KEY }}
-                  permission-contents: write
-                  permission-pull-requests: write
-            - name: Push pin branch and open or update PR
+            - name: Open or update the pin pull request and run Gate
               if: ${{ steps.pin.outputs.changed != '' }}
               timeout-minutes: *net
               env:
-                  GH_TOKEN: ${{ steps.app-token.outputs.token }}
-                  BOT: ${{ steps.app-token.outputs.app-slug }}[bot]
+                  GH_TOKEN: ${{ github.token }}
+                  BOT: github-actions[bot]
                   BASE: ${{ github.ref_name }}
                   BRANCH: member-image-pins/${{ github.ref_name }}
               run: |-
@@ -264,10 +253,12 @@ jobs:
                     exit 1
                   }
                   bot_id="$(gh api "users/$BOT" --jq .id)"
+                  git switch --create "$BRANCH"
                   git -c user.name="$BOT" -c user.email="$bot_id+$BOT@users.noreply.github.com" commit --all --message 'chore: pin the member image to its published index'
                   gh auth setup-git
                   previous=""
                   IFS=$'\t' read -r previous _ < <(git ls-remote origin "refs/heads/$BRANCH") || true
-                  git push --force-with-lease="refs/heads/$BRANCH:$previous" origin "HEAD:refs/heads/$BRANCH"
+                  git push --force-with-lease="refs/heads/$BRANCH:$previous" origin "$BRANCH"
                   pr_count="$(gh pr list --head "$BRANCH" --base "$BASE" --state open --json number --jq length)"
                   (( pr_count > 0 )) || gh pr create --base "$BASE" --head "$BRANCH" --fill
+                  gh workflow run gate.yml --ref "$BRANCH"
