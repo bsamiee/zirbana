@@ -77,10 +77,7 @@
             };
             regctl = {
               requires = [ "base" ];
-              packages = [
-                pkgs.nix-fast-build
-                pkgs.regclient.regctl
-              ];
+              packages = [ pkgs.regclient.regctl ];
             };
             gate-test = {
               requires = [ "install" ];

@@ -99,7 +99,6 @@ jobs:
                   cache-secret-key: ${{ secrets.NIX_CACHE_R2_SECRET_KEY }}
                   cache-signing-key: ${{ secrets.NIX_CACHE_SIGNING_KEY }}
                   dev-shell: ci-regctl
-                  publish: true
             - name: Log in to GHCR
               timeout-minutes: *net
               env: &ghcr
