@@ -26,12 +26,6 @@ def plan_data:
         include: [$targets[] | engine]
       };
 
-def plan:
-    plan_data
-    | "version=\(.version)",
-      "tag=\(.tag)",
-      "engine-matrix=\({include} | tojson)";
-
 def plan_emit($publish; $epoch):
     plan_data
     | (

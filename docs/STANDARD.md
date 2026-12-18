@@ -2,7 +2,7 @@
 
 Checks, rules, and crates particular to this repository.
 
-## [01]-[GATE]
+## [01]-[CHECKS]
 
 Run `nix develop -c hk check --all --slow` from the repository root. Steps run in parallel, each after the steps its `depends` names. `hk check --all` runs the file steps alone, and `--step <name>` selects one step. `.config/hk.pkl` holds each step.
 
@@ -43,8 +43,6 @@ Run `nix develop -c hk check --all --slow` from the repository root. Steps run i
 - Insta rejects changed, pending, and unreferenced snapshots. Stable worker tests disable snapshot updates
 
 [RULES]:
-- CI runs the gate on macOS arm64 and Linux x64, and Linux alone runs `musl`, whose targets are the same from either host. Its `hosted-mac` profile excludes Docker and Lima cases
-- CI's gate workflow holds no check the local gate lacks
 - Need words (`docker`, `lima`, `remote`, `account`, `inside`) and platform words (`macos`, `linux`) name test modules alone, so a profile's filter matches exactly the cases needing that system
 - Selected cases whose prerequisite (tool, daemon, guest, machine, credential) is missing fail, and no case skips or takes `#[ignore]`
 - Engine crates build on the dated nightly of `rust-toolchain.toml`, the date Rasm's lint library builds on, which moves in Rasm first

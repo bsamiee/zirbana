@@ -973,8 +973,8 @@ Where each profile runs:
 
 | [INDEX] | [PROFILE]    | [RUNS_ON]                                                                |
 | :-----: | :----------- | :----------------------------------------------------------------------- |
-|  [01]   | `default`    | Workspace gate on local machines and Linux x64 CI                        |
-|  [02]   | `hosted-mac` | Hosted macOS arm64 runner, its image holding no Docker and no Lima       |
+|  [01]   | `default`    | Workspace checks on local machines                        |
+|  [02]   | `hosted-mac` | macOS without Docker or Lima       |
 |  [03]   | `remote`     | By hand on a computer reaching the machine `ZIRBANA_TRIAL_MACHINE` names |
 |  [04]   | `account`    | By hand with the vendor credentials its cases read                       |
 

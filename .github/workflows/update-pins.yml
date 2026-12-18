@@ -49,11 +49,9 @@ jobs:
               with:
                   persist-credentials: false
             - name: Setup Nix environment
-              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@4d858b7afec89d0bc52d19f509339ddf3cf09ca3 # main
+              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@3c8266d85f7fb04832ac44a8252b9164322b2d1a # main
               timeout-minutes: 15
               with:
-                  cache-access-key: ${{ secrets.NIX_CACHE_R2_ACCESS_KEY }}
-                  cache-secret-key: ${{ secrets.NIX_CACHE_R2_SECRET_KEY }}
                   dev-shell: ci-pins
             - name: Refresh third-party actions
               if: ${{ github.event_name != 'repository_dispatch' }}
@@ -65,7 +63,7 @@ jobs:
                   # jactionlint skips workflows the lock covers, so the lock is rebuilt after the update
                   rm -f .github/workflows/actions.lock
                   jactionlint update --apply --freeze --exclude-action "(?i)^${source//./[.]}/"
-                  gh-actions-lock --no-narrow
+                  gh-actions-lock --no-narrow --no-interactive
             - name: Promote the dispatched toolchain release
               if: ${{ github.event_name == 'repository_dispatch' }}
               timeout-minutes: 15
@@ -80,10 +78,16 @@ jobs:
                   nix flake lock --override-input platform "github:$source/$REVISION"
                   git ls-files -z '.github/workflows/*.yml' '.github/actions/*/action.yml' \
                     | SOURCE="$source" xargs -0 -r python3 -c 'import os, pathlib, re, sys; e = os.environ; pat = re.compile(r"(uses:\s+" + re.escape(e["SOURCE"]) + r"/\.github/(?:actions|workflows)/[^@\s]+)@\S+.*", re.I); suffix = "@" + e["REVISION"] + " # " + e["TAG"]; [pathlib.Path(p).write_text(pat.sub(lambda m: m.group(1) + suffix, pathlib.Path(p).read_text())) for p in sys.argv[1:]]'
-                  gh-actions-lock --no-narrow
+                  gh-actions-lock --no-narrow --no-interactive
+            - id: changes
+              name: Select changed pins
+              run: |-
+                  if ! git diff HEAD --quiet -- flake.lock .github/workflows; then
+                    printf 'changed=true\n' >>"$GITHUB_OUTPUT"
+                  fi
             - id: app-token
               name: Create pins App token
-              if: ${{ !inputs.dry-run && github.ref_name == github.event.repository.default_branch }}
+              if: ${{ steps.changes.outputs.changed == 'true' && !inputs.dry-run && github.ref_name == github.event.repository.default_branch }}
               uses: actions/create-github-app-token@v3.4.0
               timeout-minutes: *net
               with:
@@ -101,8 +105,7 @@ jobs:
                   TITLE: "chore(pins): refresh toolchain and actions"
                   BODY: Pin updates from ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}.
               run: |-
-                  git add --all
-                  ! git diff --cached --quiet || exit 0
+                  git add -- flake.lock .github/workflows
                   gh auth setup-git
                   bot_id="$(gh api "users/$BOT" --jq .id)"
                   git -c user.name="$BOT" -c user.email="$bot_id+$BOT@users.noreply.github.com" commit --quiet --message "$TITLE"

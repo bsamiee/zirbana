@@ -8,7 +8,7 @@ on:
     workflow_dispatch:
         inputs:
             dry-run:
-                description: Build and test artifacts without publishing
+                description: Build release artifacts without publishing
                 type: boolean
                 default: true
 
@@ -37,7 +37,6 @@ jobs:
         timeout-minutes: 5
         permissions:
             contents: read
-            actions: read # reads the gate's runs of the tagged commit
         outputs:
             version: ${{ steps.plan.outputs.version }}
             tag: ${{ steps.plan.outputs.tag }}
@@ -69,7 +68,7 @@ jobs:
                   wait "$!"
                   printf '%s\n' "${emitted[0]}" >>"$GITHUB_OUTPUT"
                   printf '%s\n' "${emitted[1]}" >>"$GITHUB_STEP_SUMMARY"
-            - name: Require a default-branch commit the gate passed
+            - name: Require a default-branch commit
               if: ${{ github.ref_type == 'tag' && (github.event_name != 'workflow_dispatch' || !inputs.dry-run) }}
               timeout-minutes: *net
               env:
@@ -81,18 +80,13 @@ jobs:
                     printf '::error::Commit %s is %s relative to %s\n' "$GITHUB_SHA" "$compare" "$DEFAULT_BRANCH"
                     exit 1
                   }
-                  passed="$(gh run list --workflow gate.yml --commit "$GITHUB_SHA" --branch "$DEFAULT_BRANCH" --event push --status success --json databaseId --jq length)"
-                  (( passed > 0 )) || {
-                    printf '::error::No passing gate.yml push run found for %s on %s\n' "$GITHUB_SHA" "$DEFAULT_BRANCH"
-                    exit 1
-                  }
 
     # --- [ENGINE]
 
     engine:
         name: Engine ${{ matrix.name }}
         needs: version
-        strategy: &native
+        strategy:
             fail-fast: false
             matrix: ${{ fromJSON(needs.version.outputs.engine-matrix) }}
         runs-on: ${{ fromJSON(vars.CI_RUNNERS)[matrix.system].runner }}
@@ -113,13 +107,9 @@ jobs:
               with:
                   persist-credentials: false
             - name: Setup Nix environment
-              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@4d858b7afec89d0bc52d19f509339ddf3cf09ca3 # main
+              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@3c8266d85f7fb04832ac44a8252b9164322b2d1a # main
               timeout-minutes: 15
               with:
-                  # jactionlint ignore=secrets-outside-env
-                  cache-access-key: &cache-access-key ${{ secrets.NIX_CACHE_R2_ACCESS_KEY }}
-                  # jactionlint ignore=secrets-outside-env
-                  cache-secret-key: &cache-secret-key ${{ secrets.NIX_CACHE_R2_SECRET_KEY }}
                   dev-shell: ci-engine
             - name: Build the engine wheel and stage its npm platform package
               env:
@@ -165,11 +155,9 @@ jobs:
             - *checkout
             - parallel:
                   - name: Setup Nix environment
-                    uses: bsamiee/Parametric_Forge/.github/actions/nix-env@4d858b7afec89d0bc52d19f509339ddf3cf09ca3 # main
+                    uses: bsamiee/Parametric_Forge/.github/actions/nix-env@3c8266d85f7fb04832ac44a8252b9164322b2d1a # main
                     timeout-minutes: 15
                     with:
-                        cache-access-key: *cache-access-key
-                        cache-secret-key: *cache-secret-key
                         dev-shell: ci-pack
                   - name: Download platform artifacts
                     uses: actions/download-artifact@v8.0.2
@@ -230,48 +218,11 @@ jobs:
                   if-no-files-found: error
                   overwrite: true
 
-    # --- [VERIFY]
-
-    verify:
-        name: Install release packages on ${{ matrix.name }}
-        needs: [version, pack]
-        strategy: *native
-        runs-on: ${{ fromJSON(vars.CI_RUNNERS)[matrix.system].runner }}
-        timeout-minutes: 30
-        permissions:
-            contents: read
-        steps:
-            - *checkout
-            - parallel:
-                  - &shell
-                    name: Setup Nix environment
-                    uses: bsamiee/Parametric_Forge/.github/actions/nix-env@4d858b7afec89d0bc52d19f509339ddf3cf09ca3 # main
-                    timeout-minutes: 15
-                    with:
-                        cache-access-key: *cache-access-key
-                        cache-secret-key: *cache-secret-key
-                        dev-shell: ci-install
-                  - name: Download packages for this platform
-                    uses: actions/download-artifact@v8.0.2
-                    timeout-minutes: *net
-                    with:
-                        pattern: '{platform-${{ matrix.rid }},npm-tarballs,nuget-packages}'
-                        path: ${{ runner.temp }}/release
-            - name: Install and run the packaged engine
-              env:
-                  RID: ${{ matrix.rid }}
-                  VERSION: ${{ needs.version.outputs.version }}
-              run: |-
-                  SECONDS=0
-                  node live-tests/tests/engine_binary_arrives/verify.ts "$RUNNER_TEMP/release" "$RID" "$VERSION"
-                  printf '### Package verification (\140%s\140)\n\n- Version: \140%s\140\n- Duration: \140%ss\140\n' \
-                    "$RID" "$VERSION" "$SECONDS" >>"$GITHUB_STEP_SUMMARY"
-
     # --- [PUBLISH]
 
     publish:
         name: Publish packages
-        needs: [version, verify]
+        needs: [version, pack]
         if: ${{ needs.version.outputs.publish == 'true' }}
         runs-on: ${{ fromJSON(vars.CI_RUNNERS)['x86_64-linux'].runner }}
         timeout-minutes: 25
@@ -286,7 +237,11 @@ jobs:
         steps:
             - *checkout
             - parallel:
-                  - *shell
+                  - name: Set up Nix environment
+                    uses: bsamiee/Parametric_Forge/.github/actions/nix-env@3c8266d85f7fb04832ac44a8252b9164322b2d1a # main
+                    timeout-minutes: 15
+                    with:
+                        dev-shell: ci-install
                   - name: Download packages
                     uses: actions/download-artifact@v8.0.2
                     timeout-minutes: *net

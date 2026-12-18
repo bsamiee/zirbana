@@ -6,7 +6,7 @@ Use `docs/BRIEF.md` for product scope, `docs/STANDARD.md` for checks, and `docs/
 
 ## [01]-[DEVELOPMENT]
 
-Run the workspace gate from the repository root. Its slow steps install locked JavaScript and Python dependencies before their checks.
+Run workspace checks from the repository root. Slow steps install locked JavaScript and Python dependencies.
 
 ```sh
 nix develop -c hk check --all --slow
@@ -18,11 +18,11 @@ Use `nix develop` for individual commands. Run `cargo xtask check` to check gene
 
 ## [02]-[INTEGRATION]
 
-Nix supplies workspace tools. Docker cases on Linux need access to the rootful daemon at `/var/run/docker.sock`. On macOS, they use Zirbana's Lima guest. Hosted macOS CI selects the nextest `hosted-mac` profile, which excludes Docker and Lima cases.
+Nix supplies workspace tools. Docker cases on Linux need access to the rootful daemon at `/var/run/docker.sock`. On macOS, they use Zirbana's Lima guest. Use nextest profile `hosted-mac` on Macs without Docker or Lima.
 
 ## [03]-[RELEASE_TRIAL]
 
-To install and run packaged releases locally as CI does, set `RUN_ID` to the Release workflow run, `VERSION` to its workspace version, and `RID` to your host's release platform (`osx-arm64`, `linux-arm64`, or `linux-x64`).
+To install and run packaged releases locally, set `RUN_ID` to the Release workflow run, `VERSION` to its workspace version, and `RID` to your host's release platform (`osx-arm64`, `linux-arm64`, or `linux-x64`).
 
 ```sh
 ARTIFACTS="$(mktemp -d)"

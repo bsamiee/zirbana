@@ -92,7 +92,7 @@ jobs:
                   persist-credentials: false
             - id: nix
               name: Setup Nix environment
-              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@4d858b7afec89d0bc52d19f509339ddf3cf09ca3 # main
+              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@3c8266d85f7fb04832ac44a8252b9164322b2d1a # main
               timeout-minutes: 15
               with:
                   cache-access-key: ${{ secrets.NIX_CACHE_R2_ACCESS_KEY }}
@@ -216,7 +216,6 @@ jobs:
         runs-on: ubuntu-slim
         timeout-minutes: 5
         permissions:
-            actions: write # dispatches Gate on the pin branch
             contents: write # pushes the updated image pin
             pull-requests: write # opens a pull request for the pin
         env: *image
@@ -238,7 +237,7 @@ jobs:
                   printf 'changed=%s\n' "$changed" >>"$GITHUB_OUTPUT"
                   printf '### Member image pin proposal\n\n| Field | Value |\n| --- | --- |\n| Target digest | \140%s\140 |\n| Changed files | \140%s\140 |\n' \
                     "$DIGEST" "${changed:-none}" >>"$GITHUB_STEP_SUMMARY"
-            - name: Open or update the pin pull request and run Gate
+            - name: Open or update the pin pull request
               if: ${{ steps.pin.outputs.changed != '' }}
               timeout-minutes: *net
               env:
@@ -261,4 +260,3 @@ jobs:
                   git push --force-with-lease="refs/heads/$BRANCH:$previous" origin "$BRANCH"
                   pr_count="$(gh pr list --head "$BRANCH" --base "$BASE" --state open --json number --jq length)"
                   (( pr_count > 0 )) || gh pr create --base "$BASE" --head "$BRANCH" --fill
-                  gh workflow run gate.yml --ref "$BRANCH"

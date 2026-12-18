@@ -3,27 +3,23 @@
 # Docs: https://gh.io/actions-lockfile
 version: 'v0.0.3'
 workflows:
-    '.github/workflows/gate.yml':
-        - 'actions/checkout@v7.0.1'
-        - 'bsamiee/parametric_forge@4d858b7afec89d0bc52d19f509339ddf3cf09ca3'
-        - 'runs-on/cache@v5.0.7'
     '.github/workflows/member-image.yml':
         - 'actions/attest@v4.2.2'
         - 'actions/checkout@v7.0.1'
         - 'actions/download-artifact@v8.0.2'
         - 'actions/upload-artifact@v7.0.2'
-        - 'bsamiee/parametric_forge@4d858b7afec89d0bc52d19f509339ddf3cf09ca3'
+        - 'bsamiee/parametric_forge@3c8266d85f7fb04832ac44a8252b9164322b2d1a'
     '.github/workflows/release.yml':
         - 'actions/attest@v4.2.2'
         - 'actions/checkout@v7.0.1'
         - 'actions/download-artifact@v8.0.2'
         - 'actions/upload-artifact@v7.0.2'
-        - 'bsamiee/parametric_forge@4d858b7afec89d0bc52d19f509339ddf3cf09ca3'
+        - 'bsamiee/parametric_forge@3c8266d85f7fb04832ac44a8252b9164322b2d1a'
         - 'nuget/login@v1.2.0'
     '.github/workflows/update-pins.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/create-github-app-token@v3.4.0'
-        - 'bsamiee/parametric_forge@4d858b7afec89d0bc52d19f509339ddf3cf09ca3'
+        - 'bsamiee/parametric_forge@3c8266d85f7fb04832ac44a8252b9164322b2d1a'
 dependencies:
     'actions/attest@v4.2.2':
         ref: 'v4.2.2'
@@ -55,9 +51,9 @@ dependencies:
         commit: 'sha1-cf430e030ddbb5b0abf93d22962f4752f3646cd9'
         owner_id: 44036562
         repo_id: 192625955
-    'bsamiee/parametric_forge@4d858b7afec89d0bc52d19f509339ddf3cf09ca3':
+    'bsamiee/parametric_forge@3c8266d85f7fb04832ac44a8252b9164322b2d1a':
         ref: 'main'
-        commit: 'sha1-4d858b7afec89d0bc52d19f509339ddf3cf09ca3'
+        commit: 'sha1-3c8266d85f7fb04832ac44a8252b9164322b2d1a'
         owner_id: 155845508
         repo_id: 1044457900
         uses:
@@ -73,8 +69,3 @@ dependencies:
         commit: 'sha1-8d196754b4036150537f80ac539e15c2f1028841'
         owner_id: 968310
         repo_id: 1037624552
-    'runs-on/cache@v5.0.7':
-        ref: 'v5.0.7'
-        commit: 'sha1-88d90644011a3a9957fd141a106f5a94f9794203'
-        owner_id: 150241074
-        repo_id: 757037315

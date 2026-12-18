@@ -12,7 +12,7 @@ slow-timeout   = { period = "60s", terminate-after = 3 }
 filter       = "test(/^commands::(emit|session)::/)"
 slow-timeout = { period = "15s", terminate-after = 2 } # A stuck child fails within 30 s, past the session's 10 s removal delay
 
-[profile.hosted-mac] # Each setting of the default profile but its filter, set by `NEXTEST_PROFILE` on the macOS arm64 row of CI's gate workflow
+[profile.hosted-mac] # Inherits default settings and excludes Docker and Lima cases
 default-filter = "(not package(zirbana-live-tests) | test(/^here::/)) & not test(/(^|::)(docker|lima|remote|account|inside)::/)" # The default profile's cases outside the `docker` and `lima` modules, since the hosted runner's image holds no Docker and no Lima, and nextest's platform filter cannot tell that runner from this Mac
 
 [profile.remote] # Each setting of the default profile but its filter

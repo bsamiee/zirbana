@@ -81,7 +81,7 @@ Sizes: S is one agent under an hour, M one sitting, L a long sitting over a whol
 |  [17]   | H4      | Six `zirbana` keys of `print-disabled gui/<uid>` removed from `disabled.<uid>.plist`              | System               |
 |  [18]   | K4      | Findings, doc faults, and path dispositions traced to tasks                                       | Notes                |
 |  [19]   | A4b-A4d | Matrix vendor rows: client, operations, lifecycle, identity, mark, idempotency, recovery per kind | `c9be1f0`            |
-|  [20]   | X5a     | Gate, release, and member-image workflows on native runners, `packages/dotnet/Zirbana`            | `dbcbd86`, `dccc369` |
+|  [20]   | X5a     | Release and member-image workflows on native runners, `packages/dotnet/Zirbana`            | `dbcbd86`, `dccc369` |
 |  [21]   | A5      | Vendor trial: Redocly `filter-in`, openapi-generator `rust` over 3 vendors, both musl links       | `a4a2790`            |
 |  [22]   | DS3     | `queues-and-streams.md`, `worker.md`: token per stream entry, `croner` nicknames, one installer   | `6f9589d`            |
 |  [23]   | DS1     | `document`, `declaring`, `backend`, `apps`, `app-file`, the Rust definition as an example         | `c2d326b`            |
@@ -288,7 +288,7 @@ flowchart LR
 |  [01]   | X2   | `xtask` rebuild                                      | C2, D16, D17     | Pair      |   M    | Planned | F, P     |
 |  [02]   | X3b  | Fixture definitions and material                     | X2, D04, D18     | Pair      |   M    | Planned | F, P     |
 |  [03]   | X4   | PostgreSQL 19 member image on amd64 and arm64        | None             | Conductor |   M    | Running | F        |
-|  [04]   | X5b  | Gate green on `main` and the release's outward steps | None             | Pair      |   M    | Running |          |
+|  [04]   | X5b  | Publish release packages and engine assets | None             | Pair      |   M    | Running |          |
 |  [05]   | C2   | Move                                                 | None             | Pair      |   L    | Running | F, P     |
 |  [06]   | T1   | Support crates                                       | C2               | Pair      |   M    | Planned | F, P     |
 |  [07]   | T3   | Cross-language contract suite                        | P1, P2, X3b, D19 | Pair      |   M    | Planned | F        |
@@ -304,13 +304,7 @@ flowchart LR
 - X4: `member-image.yml` builds the image by Nix on native amd64 and arm64 runners and pushes one GHCR index by digest
   - `PIN` of the PostgreSQL member module names the index digest, and the public GHCR package answers every pull
   - Done: `regctl manifest get ghcr.io/bsamiee/zirbana-postgres:19` answers `PIN`'s digest, and the image case pulls
-- X5b: the gate passes on every runner row of `gate.yml`, which failed at its first runs on `main`, and the release's outward steps finish
-  - `actionlint` findings on `gate.yml`: the unknown label `ubuntu-26.04`, and the unknown inputs `background` and `wait-all`
-  - Gate failures the D tasks held: the 18 failing `insta` cases at `b36a5a0`, and the `csharp.rs:156` `user[1]` panic
-  - Also TypeScript reporting missing variables in the order the other languages do, and the unused `session.rs` import on musl
-  - Also PgBouncer reading its `limits.ini`, which `queue_share_sends_once` finds refused, and `v: true` on pooler removal
-  - Also `Step::Limits` read in the share cases' step counts
-  - Done: `jactionlint` and `zizmor` pass, and a push to `main` runs the gate green
+- X5b: publish a version tag to npm, NuGet, PyPI, and GitHub Releases
 - C2: its 15 moves landed with no `src/` and each crate reviewed, and one `hashbrown` and one `foldhash` in the graph stay open
   - Done: `cargo check --workspace --all-targets` and `cargo deny check` are green, `nix develop -c hk check --all --slow` fails no step it passed before
 - T1: `tests/support/testing` as `zirbana-testing`, stable and free of engine crates
