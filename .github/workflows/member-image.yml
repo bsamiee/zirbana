@@ -105,24 +105,15 @@ jobs:
               env: &ghcr
                   TOKEN: ${{ github.token }}
               run: regctl registry login "${NAME%%/*}" --user "$GITHUB_ACTOR" --pass-stdin <<<"$TOKEN"
-            - id: push
-              name: Build the platform image, stream cache closures, and push by digest
+            - name: Build and push the platform image by digest
               env:
                   SYSTEM: ${{ matrix.system }}
                   STORE: ${{ steps.nix.outputs.publish-store }}
               run: |-
                   SECONDS=0
-                  nfb_args=(
-                    --flake ".#packages.$SYSTEM"
-                    --skip-cached
-                    --no-nom
-                    --option http-connections 16
-                    --option http3 false
-                  )
-                  [[ -z "$STORE" ]] || nfb_args+=(--copy-to "$STORE")
-                  env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN -u AWS_ENDPOINT_URL -u AWS_REGION \
-                    nix-fast-build "${nfb_args[@]}"
-                  stream="$(nix build --no-link --print-out-paths ".#packages.$SYSTEM.postgres-image")"
+                  stream="$(nix build --no-update-lock-file --no-link --print-out-paths ".#packages.$SYSTEM.postgres-image")"
+                  [[ -z "$STORE" ]] || env -u AWS_ACCESS_KEY_ID -u AWS_SECRET_ACCESS_KEY -u AWS_SESSION_TOKEN -u AWS_ENDPOINT_URL -u AWS_REGION \
+                    nix copy --to "$STORE" -- "$stream"
                   "$stream" >"$RUNNER_TEMP/image.tar"
                   build_s=$SECONDS
                   SECONDS=0
@@ -133,8 +124,7 @@ jobs:
                   push_s=$SECONDS
                   read -r size_mib _ < <(du -m "$RUNNER_TEMP/image.tar")
                   printf '%s\n' "$digest" >"$RUNNER_TEMP/digest"
-                  printf 'digest=%s\n' "$digest" >>"$GITHUB_OUTPUT"
-                  printf '### Platform image (%s)\n\n| Metric | Value |\n| --- | --- |\n| Digest | \140%s\140 |\n| Archive size | \140%s MiB\140 |\n| Nix build + cache stream | \140%ss\140 |\n| OCI import + push | \140%ss\140 |\n| Store path | \140%s\140 |\n' \
+                  printf '### Platform image (%s)\n\n| Metric | Value |\n| --- | --- |\n| Digest | \140%s\140 |\n| Archive size | \140%s MiB\140 |\n| Nix build and cache upload | \140%ss\140 |\n| OCI import and push | \140%ss\140 |\n| Store path | \140%s\140 |\n' \
                     "$SYSTEM" "$digest" "$size_mib" "$build_s" "$push_s" "$stream" >>"$GITHUB_STEP_SUMMARY"
             - name: Upload platform digest
               uses: actions/upload-artifact@v7.0.2
