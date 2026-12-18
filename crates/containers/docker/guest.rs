@@ -13,7 +13,7 @@ use hex_literal::hex;
 use nonempty_collections::{IntoIteratorExt as _, NEVec, NonEmptyIterator, nev};
 use semver::Version;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
 use validated::Validated;
@@ -42,35 +42,37 @@ pub enum Guest {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[must_use]
-pub fn file(docker: &Docker, processors: NonZero<usize>, memory: NonZero<u64>, script: &str) -> String {
+pub fn file(docker: &Docker, script: &str) -> String {
     const IMAGES: &str = "template:_images/debian-13";
     const INSTALL: &str = "/usr/local/lib/zirbana/install.sh";
-    let Docker { cpus, memory: stated, start: _ } = docker;
+    let Docker { cpus, memory, start: _ } = docker;
     let raise = format!(
         "#!/bin/sh\nset -eu\n\
          case \"$(dpkg-query -W -f '${{Version}}' docker-ce 2>/dev/null || true)\" in 5:\"$PARAM_release\"-*) exit 0 ;; esac\n\
          sh {INSTALL} --version \"$PARAM_release\"\n"
     );
-    let file = json!({
-        "vmType": "vz",
-        "base": IMAGES,
-        "cpus": cpus.map_or(processors.get(), |count| count.get().into()),
-        "memory": whole(stated.map_or(memory.get() / 2, |Size(bytes)| bytes.get())).to_string(),
-        "containerd": { "system": false, "user": false },
-        "param": { "release": RELEASE.to_string() },
-        "provision": [
-            { "mode": "data", "path": INSTALL, "content": script, "permissions": "755" },
-            { "mode": "system", "script": raise },
-            {
-                "mode": "yq",
-                "path": "/etc/systemd/system/docker.socket.d/override.conf",
-                "format": "ini",
-                "expression": ".Socket.SocketUser=\"{{.User}}\"",
-            },
-        ],
-        "hostResolver": { "hosts": { "host.docker.internal": "host.lima.internal" } },
-        "portForwards": [{ "guestSocket": SOCKET, "hostSocket": format!("{{{{.Dir}}}}/{FORWARDED}") }],
-    });
+    let provision = json!([
+        { "mode": "data", "path": INSTALL, "content": script, "permissions": "755" },
+        { "mode": "system", "script": raise },
+        {
+            "mode": "yq",
+            "path": "/etc/systemd/system/docker.socket.d/override.conf",
+            "format": "ini",
+            "expression": ".Socket.SocketUser=\"{{.User}}\"",
+        },
+    ]);
+    let guest = [
+        ("vmType", Value::from("vz")),
+        ("base", Value::from(IMAGES)),
+        ("containerd", json!({ "system": false, "user": false })),
+        ("param", json!({ "release": RELEASE.to_string() })),
+        ("provision", provision),
+        ("hostResolver", json!({ "hosts": { "host.docker.internal": "host.lima.internal" } })),
+        ("portForwards", json!([{ "guestSocket": SOCKET, "hostSocket": format!("{{{{.Dir}}}}/{FORWARDED}") }])),
+    ];
+    let file = iter::chain(guest, cpus.map(NonZero::get).map(|count| ("cpus", Value::from(count))))
+        .chain(memory.map(|Size(bytes)| bytes.get()).map(whole).map(|bytes| ("memory", Value::from(bytes.to_string()))))
+        .collect::<Value>();
     format!("{file:#}\n")
 }
 

@@ -116,12 +116,11 @@ fn logged(began: Instant, step: &str) -> io::Result<()> { writeln!(io::stdout(),
 
 const fn sized() -> zirbana_document::Docker { zirbana_document::Docker { cpus: Some(const { NonZero::new(2).unwrap() }), memory: Some(Size(const { NonZero::new(2 << 30).unwrap() })), start: None } }
 
-fn engine_file(script: &str) -> String { file(&sized(), NonZero::<usize>::MIN, NonZero::<u64>::MIN, script) }
-
 #[test]
 fn two_engine_starts_at_once_take_the_engine_s_lock_in_turn_and_leave_one_guest_running() -> io::Result<()> {
     let (runtime, home, began, script) = begun()?;
-    let (path, written, sizes) = (OsStr::new(PATH), engine_file(&script), sized());
+    let (path, sizes) = (OsStr::new(PATH), sized());
+    let written = file(&sizes, &script);
     let start = async || {
         let lock = locked(kept(EngineHome::User(home.0.path()), Own::GuestLock), fs_err::File::lock).await?;
         let entered = Instant::now();
@@ -153,7 +152,7 @@ fn two_engine_starts_at_once_take_the_engine_s_lock_in_turn_and_leave_one_guest_
 fn an_agent_of_plain_starts_leaves_its_guest_to_its_own_host_agent_and_a_planned_stop_shuts_it_down_in_order() -> io::Result<()> {
     let (runtime, home, began, script) = begun()?;
     let definition = home.0.path().join(format!("{GUEST}.yaml"));
-    fs_err::write(&definition, engine_file(&script))?;
+    fs_err::write(&definition, file(&sized(), &script))?;
     home.ran([OsStr::new("create"), OsStr::new("--name"), OsStr::new(GUEST), OsStr::new("--tty=false"), definition.as_os_str()])?;
     let label = format!("zirbana.{GUEST}.local.lima");
     fs_err::create_dir_all(kept(EngineHome::User(home.0.path()), Own::Log { name: &label }).parent().unwrap_or_else(|| home.0.path()))?;

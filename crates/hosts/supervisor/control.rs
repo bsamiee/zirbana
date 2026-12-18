@@ -238,7 +238,6 @@ pub(crate) async fn laid(on: Endpoint<'_>, home: &Path, change: &Change, files: 
     let Change { name, scope, act: _, upload, ready: _ } = change;
     removed(on, *scope, [kept(EngineHome::new(*scope, home), Own::Uploads { name })]).await?;
     OptionFuture::from(upload.as_ref().map(|upload| placed(on, *scope, upload))).await.transpose()?;
-    succeeded(on, ran(on, command(on, *scope, "mkdir").arg("-p").arg(kept(EngineHome::new(*scope, home), Own::In(Subfolder::Logs))), &[]).await?)?;
     stream::iter(files.iter().map(Ok))
         .try_for_each(async |(path, File { kind, bytes })| {
             let mode = match kind {

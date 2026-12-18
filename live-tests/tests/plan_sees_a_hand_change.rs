@@ -236,7 +236,7 @@ async fn container_log_is_json_file_and_each_line_carries_its_name_and_labels() 
     let (details, text) = line.split_once(' ').ok_or_else(|| io::Error::other(format!("no details in {line}")))?;
     let details = details.split(',').collect::<BTreeSet<_>>();
     let want = BTreeSet::from(["tag=zirbana.zirbana-trial-hand-log.local.search", "zirbana.name=container%3Asearch", "zirbana.project=zirbana-trial-hand-log.local"]);
-    assert_eq!((driver, details, text), ("json-file 50000000 5", want, "seq=1"), "`json-file` at 50 MB and five files, each line tagged with its name and labelled");
+    assert_eq!((driver, details, text), ("json-file 50000000 1", want, "seq=1"), "`json-file` at 50 MB and one file, each line tagged with its name and labelled");
     assert_eq!([before, after], [Ok(kept("hand-log")), Ok(kept("hand-log"))], "a line written changes no plan");
     Ok(())
 }

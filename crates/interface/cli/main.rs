@@ -118,7 +118,7 @@ enum Command {
         it", long_about = None)]
     #[command(subcommand)]
     Session(Session),
-    #[command(about = "Sweeps this computer once: rotates daemons' logs, removes the logs and own copies no job names and each snapshot \
+    #[command(about = "Sweeps this computer once. Rotates session and launchd logs, removes unused logs and engine copies and each snapshot \
         repository whose folder is gone, renews expiring containers by traffic, removes what expired, what a dead session left, helpers past \
         their own end, and deadline files no container holds", long_about = None)]
     Tend(Swept),

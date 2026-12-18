@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use tokio::time::{self, Instant};
 use validated::Validated;
 use zirbana_document::{CommandLine, Daemon, Keep, Limits, Logs, Os, Restart, Scope, Size, Start, Stop};
-use zirbana_plan::{EngineHome, HOUSEKEEPING_MINUTES, Own, kept};
+use zirbana_plan::{EngineHome, HOUSEKEEPING_MINUTES, Own, Subfolder, kept};
 
 use crate::control::{command, laid, ran, removed, succeeded};
 use crate::daemon::{Act, Change, Filed, Kind, Shown, decode_status, disabled, folder, labels};
@@ -147,7 +147,7 @@ pub(crate) fn job(name: &str, program: &str, daemon: &Daemon<Keep<Start, Restart
         soft_resource_limits: limits,
         user_name: user.as_ref().map(AsRef::as_ref),
         working_directory: Some(cwd),
-        ..Job::new(name, *scope, program, log, *logs)
+        ..Job::new(name, *scope, program, log, logs.unwrap_or_default())
     };
     job.written()
 }
@@ -171,7 +171,8 @@ pub(crate) fn parsed(bytes: &[u8]) -> Filed {
                 Some(Err(TryFromIntError { .. })) | None => None,
             };
             let words = program_arguments.and_then(Value::into_array).into_iter().flatten().filter_map(Value::into_string);
-            Filed { limit: counted(zirbana_logs_max_size).map(Size), files, words: words.collect() }
+            let logs = counted(zirbana_logs_max_size).map(|bytes| Logs { max_size: Size(bytes), max_files: files.unwrap_or(Logs::default().max_files) });
+            Filed { logs, words: words.collect() }
         }
         Ok(_) | Err(serde_path_to_error::Error { .. }) => Filed::default(),
     }
@@ -223,13 +224,19 @@ pub(crate) async fn changed(home: &Path, change: &Change) -> Result<(), Supervis
     } else {
         let domain = domain(*scope).await?;
         let target = format!("{domain}/{name}");
-        let paths = removal.map(|paths| iter::chain(paths.iter().cloned(), [kept(EngineHome::new(*scope, home), Own::Uploads { name })]));
+        let scoped = EngineHome::new(*scope, home);
+        let paths = removal.map(|paths| iter::chain(paths.iter().cloned(), [kept(scoped, Own::Uploads { name })]));
         OptionFuture::from(paths.map(|paths| removed(HERE, *scope, paths))).await.transpose()?;
         OptionFuture::from(stopping.then(|| booted_out(*scope, &target))).await.transpose()?;
-        OptionFuture::from(written.map(|files| laid(HERE, home, change, files))).await.transpose()?;
+        let install = written.map(async |files| {
+            let logs = kept(scoped, Own::In(Subfolder::Logs));
+            succeeded(HERE, ran(HERE, command(HERE, *scope, "mkdir").arg("-p").arg(logs), &[]).await?)?;
+            laid(HERE, home, change, files).await
+        });
+        OptionFuture::from(install).await.transpose()?;
         let job = written.filter(|_| loading).into_iter().flat_map(BTreeMap::iter).find(|(_, file)| matches!(file.kind, Kind::List));
         if let Some((job, _)) = job {
-            let enabling = job.starts_with(folder(Os::Macos, EngineHome::new(*scope, home)))
+            let enabling = job.starts_with(folder(Os::Macos, scoped))
                 && disabled(&String::from_utf8_lossy(&succeeded(HERE, ran(HERE, command(HERE, Scope::User, "launchctl").args(["print-disabled", &domain]), &[]).await?)?.stdout), name);
             let enable = [OsStr::new("enable"), OsStr::new(&target)];
             let bootstrap = [OsStr::new("bootstrap"), OsStr::new(&domain), job.as_os_str()];

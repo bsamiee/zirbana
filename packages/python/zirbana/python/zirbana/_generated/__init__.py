@@ -162,7 +162,7 @@ class Daemon(TypedDict):
     limits: NotRequired[Limits | None]
     """Resources it may hold."""
     logs: NotRequired[Logs | None]
-    """Its output, which `tend` rotates."""
+    """File limits for launchd on macOS. Omit on Linux, where the journal controls retention."""
     scope: NotRequired[Scope | None]
     """Whose supervisor runs it, where its environment decides otherwise: its user's in `local`, and the system's on a machine."""
     user: NotRequired[UserName | None]
@@ -187,9 +187,9 @@ class Docker(TypedDict):
     """Docker of this computer, as a writer departs from the engine's own choices."""
 
     cpus: NotRequired[int | None]
-    """Processors of the Linux guest of a Mac: every processor of the Mac unless stated."""
+    """Processors for the Linux guest on macOS. Lima chooses the initial count when omitted."""
     memory: NotRequired[Size | None]
-    """Memory of the Linux guest of a Mac: half the Mac's unless stated."""
+    """Memory for the Linux guest on macOS. Lima chooses the initial size when omitted."""
     start: NotRequired[DockerStart | None]
     """When Docker starts, where the engine starts it on first use otherwise."""
 
@@ -372,10 +372,10 @@ class Local(TypedDict):
     """Docker of this computer: the size of the Linux guest of a Mac, and when Docker starts."""
 
 class Logs(TypedDict):
-    """Output of a container or a daemon, written to files that rotate at a size, the one written among those kept."""
+    """Log file limits for a Docker container or a launchd job."""
 
     maxFiles: NotRequired[int | None]
-    """Files kept, the one written among them: 5 unless stated."""
+    """Maximum number of files including the active log. By default only the active log remains."""
     maxSize: NotRequired[Size | None]
     """Size at which a file rotates: 50 MB unless stated."""
 
@@ -792,7 +792,7 @@ def daemon(name: str, /, *, after: Sequence[Daemon] | None = None, binary: Binar
         env: Each variable it reads, with its value: `PATH` alone unless stated, which a stated `PATH` replaces.
         keep: How it is kept running.
         limits: Resources it may hold.
-        logs: Its output, which `tend` rotates.
+        logs: File limits for launchd on macOS. Omit on Linux, where the journal controls retention.
         scope: Whose supervisor runs it, where its environment decides otherwise: its user's in `local`, and the system's on a machine.
         user: User it runs as, under system scope: root unless stated.
     """

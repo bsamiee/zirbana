@@ -56,7 +56,7 @@ fn with_keep(keep: &str) -> String { with_local(&format!(r#"{{"daemons":[{{"id":
                 user: Some("_sync".parse()?),
                 limits: Limits { memory: Some(Size(const { NonZero::new(1 << 30).unwrap() })), cpus: Some(const { NonZero::new(2).unwrap() }), files: Some(const { NonZero::new(4096).unwrap() }) },
                 after: BTreeSet::from([Id::try_from(Name::try_new("net")?)?]),
-                logs: Logs { max_size: Size(const { NonZero::new(70_000_000).unwrap() }), .. },
+                logs: Some(Logs { max_size: Size(const { NonZero::new(70_000_000).unwrap() }), .. }),
                 keep: Keep {
                     start: Some(Start::Boot),
                     restart: Some(Restart::Always),
@@ -93,7 +93,7 @@ fn with_keep(keep: &str) -> String { with_local(&format!(r#"{{"daemons":[{{"id":
             lifetime: Lifetime::Stable,
             keep: Keep { start: None, restart: None, attempts: Attempts::Unlimited, ready: None, stop: Stop { signal: None, within: "10s".parse()? } },
             port: None,
-            logs: Logs { max_size: Size(const { NonZero::new(50_000_000).unwrap() }), max_files: const { NonZero::new(5).unwrap() } },
+            logs: Logs { max_size: Size(const { NonZero::new(50_000_000).unwrap() }), max_files: NonZero::MIN },
             on: (),
         }],
         daemons: vec![Daemon {
@@ -106,7 +106,7 @@ fn with_keep(keep: &str) -> String { with_local(&format!(r#"{{"daemons":[{{"id":
             user: None,
             limits: Limits { memory: None, cpus: None, files: None },
             after: BTreeSet::new(),
-            logs: Logs { max_size: Size(const { NonZero::new(50_000_000).unwrap() }), .. },
+            logs: None,
             keep: Keep { start: None, restart: None, attempts: Attempts::Unlimited, ready: None, stop: Stop { signal: None, within: "10s".parse()? } },
             on: (),
         }],
@@ -176,6 +176,8 @@ fn local_decodes_each_field_as_written_and_each_left_out_as_its_default(#[case] 
 #[case::user_of_two_dots(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"user":".."}]}"#, "local.daemons[0].user")]
 #[case::limit_it_does_not_hold(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"limits":{"swap":"1GiB"}}]}"#, "local.daemons[0].limits.swap")]
 #[case::daemon_logs_by_a_name_of_no_field(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"logs":{"max":"70 MB"}}]}"#, "local.daemons[0].logs.max")]
+#[case::daemon_logs_null(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"logs":null}]}"#, "local.daemons[0].logs")]
+#[case::no_active_log(r#"{"daemons":[{"id":"daemon:sync","command":["sync"],"logs":{"maxFiles":0}}]}"#, "local.daemons[0].logs.maxFiles")]
 fn refused_field_is_named_by_its_path(#[case] fields: &str, #[case] path: &str) { assert_refused_at(&with_local(fields), decode, path, "local"); }
 
 #[rstest]

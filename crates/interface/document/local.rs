@@ -46,9 +46,9 @@ pub struct Local {
 #[schemars(description = "Docker of this computer, as a writer departs from the engine's own choices.")]
 #[serde(deny_unknown_fields)]
 pub struct Docker {
-    #[schemars(description = "Processors of the Linux guest of a Mac: every processor of the Mac unless stated.")]
+    #[schemars(description = "Processors for the Linux guest on macOS. Lima chooses the initial count when omitted.")]
     pub cpus: Option<NonZero<u16>> = None,
-    #[schemars(description = "Memory of the Linux guest of a Mac: half the Mac's unless stated.")]
+    #[schemars(description = "Memory for the Linux guest on macOS. Lima chooses the initial size when omitted.")]
     pub memory: Option<Size> = None,
     #[schemars(description = "When Docker starts, where the engine starts it on first use otherwise.")]
     pub start: Option<DockerStart> = None,
@@ -131,9 +131,10 @@ pub struct Daemon<K = Keep, S = Option<Scope>, O = ()> {
     #[serde_as(deserialize_as = "SetPreventDuplicates<_>")]
     #[serde(default)]
     pub after: BTreeSet<Id<{ Kind::Daemon }>> = BTreeSet::new(),
-    #[schemars(description = "Its output, which `tend` rotates.")]
-    #[serde(default)]
-    pub logs: Logs = Logs { .. },
+    #[schemars(description = "File limits for launchd on macOS. Omit on Linux, where the journal controls retention.")]
+    #[schemars(with = "Logs")]
+    #[serde(default, deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize")]
+    pub logs: Option<Logs> = None,
     #[schemars(description = "How it is kept running.")]
     #[serde(default)]
     pub keep: K,
@@ -267,14 +268,14 @@ pub struct Limits {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
-#[schemars(description = "Output of a container or a daemon, written to files that rotate at a size, the one written among those kept.")]
+#[schemars(description = "Log file limits for a Docker container or a launchd job.")]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 #[expect(clippy::struct_field_names, reason = "Each field is the key of the `json-file` option it sets, `max-size` and `max-file`")]
 pub struct Logs {
     #[schemars(description = "Size at which a file rotates: 50 MB unless stated.")]
     pub max_size: Size = Size(NonZero::new(50_000_000).unwrap()),
-    #[schemars(description = "Files kept, the one written among them: 5 unless stated.")]
-    pub max_files: NonZero<u32> = NonZero::new(5).unwrap(),
+    #[schemars(description = "Maximum number of files including the active log. By default only the active log remains.")]
+    pub max_files: NonZero<u32> = NonZero::MIN,
 }
 
 // --- [CODECS] --------------------------------------------------------------------------

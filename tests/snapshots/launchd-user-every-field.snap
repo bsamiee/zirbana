@@ -56,7 +56,7 @@ expression: text
 	<key>WorkingDirectory</key>
 	<string>/srv/sync</string>
 	<key>ZirbanaLogsMaxFiles</key>
-	<integer>5</integer>
+	<integer>1</integer>
 	<key>ZirbanaLogsMaxSize</key>
 	<integer>1073741824</integer>
 </dict>

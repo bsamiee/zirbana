@@ -11,17 +11,13 @@ Type=exec
 ExecStart=:/opt/sync/sync --watch
 EnvironmentFile=/home/dev/.zirbana/daemons/zirbana.tools.local.sync.env
 WorkingDirectory=/home/dev/.zirbana
-StandardOutput=append:/home/dev/.zirbana/logs/zirbana.tools.local.sync.log
-StandardError=append:/home/dev/.zirbana/logs/zirbana.tools.local.sync.log
+StandardOutput=journal
+StandardError=journal
 Restart=on-failure
 TimeoutStopSec=10
 
 [Install]
 WantedBy=default.target
-
-[X-Zirbana]
-LogsMaxSize=50000000
-LogsMaxFiles=5
 
 /home/dev/.zirbana/daemons/zirbana.tools.local.sync.env
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin

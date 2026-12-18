@@ -51,7 +51,7 @@ fn rendered(stated: &str, home: &str) -> Result<BTreeMap<PathBuf, String>, Failu
 #[case::login_daemon_of_its_defaults(r#"{"id":"daemon:sync","command":["/opt/sync/sync","--watch"]}"#, "systemd-unit-defaults")]
 #[case::boot_daemon_stating_every_field(
     r#"{"id":"daemon:sync","command":["/opt/sync/sync","--watch"],"scope":"system","env":{"LOG":"warn"},"cwd":"/srv/sync","user":"backup",
-        "limits":{"memory":"1GiB","cpus":2,"files":4096},"after":["daemon:net"],"logs":{"maxSize":"100 MB"},
+        "limits":{"memory":"1GiB","cpus":2,"files":4096},"after":["daemon:net"],
         "keep":{"start":"boot","restart":"always","attempts":5,"ready":"notify","stop":{"signal":"HUP","within":"45s"}}},
        {"id":"daemon:net","command":["/opt/net/net"],"scope":"system"}"#,
     "systemd-unit-every-field"

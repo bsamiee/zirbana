@@ -144,6 +144,7 @@ fn daemon_of_a_machine_runs_under_system_scope_from_boot_unless_it_states_its_us
 #[case::open_files_under_system_scope(r#","scope":"system","limits":{"files":4096}"#, &[Field::Files], &[])]
 #[case::open_files_under_user_scope(r#","limits":{"files":4096}"#, &[], &[])]
 #[case::after(r#","after":["daemon:net"]"#, &[Field::After], &[])]
+#[case::log_files(r#","logs":{"maxFiles":1}"#, &[], &[Field::Logs])]
 #[case::every_field_launchd_refuses_at_once(
     r#","scope":"system","limits":{"memory":"1GiB","cpus":2,"files":4096},"keep":{"attempts":3,"ready":"notify","stop":{"signal":"HUP"}}"#,
     &[Field::Attempts, Field::Ready, Field::Signal, Field::Memory, Field::Cpus, Field::Files],

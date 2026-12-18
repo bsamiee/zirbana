@@ -56,7 +56,7 @@ expression: text
 		</dict>
 	</array>
 	<key>ZirbanaLogsMaxFiles</key>
-	<integer>5</integer>
+	<integer>1</integer>
 	<key>ZirbanaLogsMaxSize</key>
 	<integer>50000000</integer>
 </dict>

@@ -19,18 +19,14 @@ User=backup
 MemoryMax=1073741824
 CPUQuota=200%
 LimitNOFILE=4096
-StandardOutput=append:/var/lib/zirbana/logs/zirbana.tools.local.sync.log
-StandardError=append:/var/lib/zirbana/logs/zirbana.tools.local.sync.log
+StandardOutput=journal
+StandardError=journal
 Restart=always
 KillSignal=SIGHUP
 TimeoutStopSec=45
 
 [Install]
 WantedBy=multi-user.target
-
-[X-Zirbana]
-LogsMaxSize=100000000
-LogsMaxFiles=5
 
 /var/lib/zirbana/daemons/zirbana.tools.local.sync.env
 LOG=warn

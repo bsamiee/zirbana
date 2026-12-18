@@ -75,7 +75,7 @@ fn kept_sync() -> Result<Daemon<Keep<Start, Restart, NonZero<u16>>, Scope>, Refu
         user: None,
         limits: Limits { memory: None, cpus: None, files: None },
         after: BTreeSet::new(),
-        logs: Logs { max_size: Size(const { NonZero::new(50_000_000).unwrap() }), .. },
+        logs: None,
         keep: Keep { start: Start::Login, restart: Restart::OnFailure, attempts: Attempts::Unlimited, ready: None, stop },
         on: (),
     })
@@ -107,7 +107,7 @@ fn full_document_resolves_on_linux_as_it_states() -> Result<(), Failure> {
             stop: Stop { signal: Some(Signal::Int), within: "1m".parse::<Duration>()? },
         },
         port: None,
-        logs: Logs::default(),
+        logs: Logs { max_size: Size(const { NonZero::new(100_000_000).unwrap() }), .. },
         on: (),
     };
     let five = Attempts::Count(const { NonZero::new(5).unwrap() });
@@ -122,7 +122,7 @@ fn full_document_resolves_on_linux_as_it_states() -> Result<(), Failure> {
         user: Some("sync".parse()?),
         limits: Limits { memory: Some(Size(const { NonZero::new(1024 * 1024 * 1024).unwrap() })), cpus: Some(const { NonZero::new(2).unwrap() }), files: Some(const { NonZero::new(4096).unwrap() }) },
         after: BTreeSet::from([Id::try_from(Name::try_new("net")?)?]),
-        logs: Logs { max_size: Size(const { NonZero::new(100_000_000).unwrap() }), .. },
+        logs: None,
         keep: Keep { start: Start::Boot, restart: Restart::Always, attempts: five, ready: Some(Ready::Notify), stop },
         on: (),
     };

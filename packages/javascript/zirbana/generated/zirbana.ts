@@ -119,7 +119,7 @@ export type Daemon = {
     readonly keep?: Keep;
     /** Resources it may hold. */
     readonly limits?: Limits;
-    /** Its output, which `tend` rotates. */
+    /** File limits for launchd on macOS. Omit on Linux, where the journal controls retention. */
     readonly logs?: Logs;
     /** Whose supervisor runs it, where its environment decides otherwise: its user's in `local`, and the system's on a machine. */
     readonly scope?: Scope;
@@ -144,9 +144,9 @@ export type DigitaloceanSize = "s-1vcpu-512mb-10gb" | "s-1vcpu-1gb" | "s-1vcpu-1
 
 /** Docker of this computer, as a writer departs from the engine's own choices. */
 export type Docker = {
-    /** Processors of the Linux guest of a Mac: every processor of the Mac unless stated. */
+    /** Processors for the Linux guest on macOS. Lima chooses the initial count when omitted. */
     readonly cpus?: number;
-    /** Memory of the Linux guest of a Mac: half the Mac's unless stated. */
+    /** Memory for the Linux guest on macOS. Lima chooses the initial size when omitted. */
     readonly memory?: Size;
     /** When Docker starts, where the engine starts it on first use otherwise. */
     readonly start?: DockerStart;
@@ -331,9 +331,9 @@ export type Local = {
     readonly docker?: Docker;
 };
 
-/** Output of a container or a daemon, written to files that rotate at a size, the one written among those kept. */
+/** Log file limits for a Docker container or a launchd job. */
 export type Logs = {
-    /** Files kept, the one written among them: 5 unless stated. */
+    /** Maximum number of files including the active log. By default only the active log remains. */
     readonly maxFiles?: number;
     /** Size at which a file rotates: 50 MB unless stated. */
     readonly maxSize?: Size;

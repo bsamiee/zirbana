@@ -124,8 +124,6 @@ pub enum DeploymentError {
     Absent { environment: Name, held: Vec<Name> },
     #[error("`apply` of `{environment}` needs the driver of its machines, which this engine does not hold yet: `plan {environment}` prints where each thing runs")]
     Unplaced { environment: Name },
-    #[error("could not read this computer's memory")]
-    Memory { source: Option<sysinfo::Error> },
     #[error("could not read the session process's answer to its {exchange}")]
     Decode { exchange: Exchange, source: serde_path_to_error::Error<serde_json::Error> },
     #[error("{}", _0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]
@@ -228,7 +226,7 @@ impl From<DeploymentError> for ExitCode {
             | DeploymentError::Unshared { owner: _, category: _ }
             | DeploymentError::Unfixed { category: _ }
             | DeploymentError::Formless { category: _, member: _ } => Self::Unavailable,
-            DeploymentError::Io { operation: Operation::Count, source: _ } | DeploymentError::Memory { source: _ } => Self::OsErr,
+            DeploymentError::Io { operation: Operation::Count, source: _ } => Self::OsErr,
             DeploymentError::Resources { app: _, source } => source.into(),
             DeploymentError::Encode(_) | DeploymentError::Undrawn { instance: _, secrets: _ } => Self::Software,
             DeploymentError::Absent { environment: _, held: _ } | DeploymentError::Stranger { app: _, held: _ } | DeploymentError::Bucket { backend: _, fault: Unbucketed::Filed } => Self::Usage,

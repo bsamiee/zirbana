@@ -608,7 +608,7 @@
           "$ref": "#/$defs/Limits"
         },
         "logs": {
-          "description": "Its output, which `tend` rotates.",
+          "description": "File limits for launchd on macOS. Omit on Linux, where the journal controls retention.",
           "$ref": "#/$defs/Logs"
         },
         "scope": {
@@ -1019,7 +1019,7 @@
       "type": "object",
       "properties": {
         "cpus": {
-          "description": "Processors of the Linux guest of a Mac: every processor of the Mac unless stated.",
+          "description": "Processors for the Linux guest on macOS. Lima chooses the initial count when omitted.",
           "type": [
             "integer",
             "null"
@@ -1029,7 +1029,7 @@
           "minimum": 1
         },
         "memory": {
-          "description": "Memory of the Linux guest of a Mac: half the Mac's unless stated.",
+          "description": "Memory for the Linux guest on macOS. Lima chooses the initial size when omitted.",
           "anyOf": [
             {
               "$ref": "#/$defs/Size"
@@ -1745,14 +1745,14 @@
       "additionalProperties": false
     },
     "Logs": {
-      "description": "Output of a container or a daemon, written to files that rotate at a size, the one written among those kept.",
+      "description": "Log file limits for a Docker container or a launchd job.",
       "type": "object",
       "properties": {
         "maxFiles": {
-          "description": "Files kept, the one written among them: 5 unless stated.",
+          "description": "Maximum number of files including the active log. By default only the active log remains.",
           "type": "integer",
           "format": "uint32",
-          "default": 5,
+          "default": 1,
           "minimum": 1
         },
         "maxSize": {

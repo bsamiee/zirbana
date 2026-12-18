@@ -61,7 +61,9 @@ Collector is a distribution the catalog builds with `ocb` and publishes as an im
 - Its memory limit is a base and each served process's SDK bound, and a machine that cannot hold it is refused at planning
 - Its limit holds every served bound, since a memory limiter refusing at its limit refused producers that caused none
 
-Logs travel by file. Each container's log driver is `json-file` with `max-size` 50 MB and `max-file` 5 as defaults of a log field of the container, `tag` `{{.Name}}`, and `labels` `zirbana.project,zirbana.name`. Each Collector reads `/var/lib/docker/containers` through `file_log`'s `container` operator with `add_metadata_from_filepath: false`, its own container excluded, only containers labelled with its backend kept, `retry_on_failure` on, and its offsets in `file_storage`; under a cluster it reads `/var/log/pods` alike.
+Linux daemons send both output streams to the host journal. The Collector reads them through `journald`.
+
+Docker writes container logs with `json-file`. The container's `logs` defaults set `max-size` to 50 MB and `max-file` to 1, including the active log. The driver records `tag` `{{.Name}}` and `labels` `zirbana.project,zirbana.name`. Each Collector reads `/var/lib/docker/containers` through `file_log`'s `container` operator with `add_metadata_from_filepath: false` and `retry_on_failure` on. It keeps only containers labelled with its backend, excludes itself and stores offsets in `file_storage`. In a cluster it reads `/var/log/pods` the same way.
 
 - Each exporter holds a persistent sending queue in `file_storage`, retried with no deadline
 - Derived rules mark each interval an exporter's queue refused

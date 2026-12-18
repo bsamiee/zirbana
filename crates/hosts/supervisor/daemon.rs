@@ -9,7 +9,7 @@ use itertools::Itertools as _;
 use nonempty_collections::NEVec;
 use serde::Deserialize;
 use serde_json::Value;
-use zirbana_document::{Binary, By, CommandLine, Daemon, Field, Keep, Name, Os, Program, Ready, Refusal, Restart, Rule, Scope, Size, Start, Subject, Supervisor, grouped};
+use zirbana_document::{Binary, By, CommandLine, Daemon, Field, Keep, Logs, Name, Os, Program, Ready, Refusal, Restart, Rule, Scope, Start, Subject, Supervisor, grouped};
 use zirbana_plan::{EngineHome, OWN, Own, Subfolder, kept};
 
 use crate::{SupervisorError, launchd, systemd};
@@ -104,8 +104,7 @@ pub struct Observed {
 
 #[derive(Debug, Default)]
 pub(crate) struct Filed {
-    pub(crate) limit: Option<Size>,
-    pub(crate) files: Option<NonZero<u32>>,
+    pub(crate) logs: Option<Logs>,
     pub(crate) words: BTreeSet<String>,
 }
 
@@ -150,7 +149,6 @@ pub fn uploaded<K>(prefix: &str, daemon: &Daemon<K, Scope>, home: &Path) -> Opti
 
 pub fn files(os: Os, prefix: &str, daemon: &Daemon<Keep<Start, Restart, NonZero<u16>>, Scope>, home: &Path) -> Result<BTreeMap<PathBuf, File>, SupervisorError> {
     let (name, scoped) = (format!("{prefix}{}", daemon.id.name()), EngineHome::new(daemon.scope, home));
-    let log = text(kept(scoped, Own::Log { name: &name }))?;
     let cwd = match &daemon.cwd {
         Some(cwd) => cwd.as_ref().to_owned(),
         None => text(kept(scoped, Own::Folder))?,
@@ -161,10 +159,10 @@ pub fn files(os: Os, prefix: &str, daemon: &Daemon<Keep<Start, Restart, NonZero<
     };
     Ok(match os {
         Os::Macos => {
-            let job = filed(os, scoped, &name, daemon.keep.start);
+            let (job, log) = (filed(os, scoped, &name, daemon.keep.start), text(kept(scoped, Own::Log { name: &name }))?);
             BTreeMap::from([(job, File { kind: Kind::List, bytes: launchd::job(&name, program.as_ref(), daemon, &log, &cwd) })])
         }
-        Os::Linux => systemd::files(prefix, &name, &program, daemon, scoped, &log, &cwd)?,
+        Os::Linux => systemd::files(prefix, &name, &program, daemon, scoped, &cwd)?,
     })
 }
 

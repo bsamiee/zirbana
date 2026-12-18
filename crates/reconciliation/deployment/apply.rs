@@ -2,7 +2,6 @@ use core::num::NonZero;
 use std::env;
 
 use nonempty_collections::{IntoNonEmptyIterator as _, NEVec, NonEmptyIterator as _};
-use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 use zirbana_docker::{Docker, DockerError, Guest, changed, endpoint, file, prepared};
 use zirbana_document::{Document, SYSTEM, Scope};
 use zirbana_image::{Image, acquire};
@@ -29,11 +28,8 @@ impl Drivers for Here<'_> {
 
     async fn guest(&self, guest: &Guest) -> Result<(), DeploymentError> {
         let home = &self.host.home;
-        let unread = |source| DeploymentError::Memory { source };
-        let memory = System::new_with_specifics(RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram())).map_err(|source| unread(Some(source)))?.total_memory();
-        let (processors, memory) = (processors()?, NonZero::new(memory).ok_or_else(|| unread(None))?);
         let script = prepared(home).await?;
-        Ok(zirbana_docker::carried(guest, &file(&self.sizes, processors, memory, &script), home, &self.host.path).await?)
+        Ok(zirbana_docker::carried(guest, &file(&self.sizes, &script), home, &self.host.path).await?)
     }
 
     async fn copied(&self, version: &str, scope: Scope) -> Result<(), DeploymentError> {

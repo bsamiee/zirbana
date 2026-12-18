@@ -1,14 +1,10 @@
-use core::num::NonZero;
 use std::path::PathBuf;
-use std::{env, io, thread};
+use std::{env, io};
 
-use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 use zirbana_deployment::locked;
 use zirbana_docker::{Guest, carried, endpoint, file, guest, observe_guest, prepared};
 use zirbana_document::{Docker, Os, SYSTEM};
 use zirbana_plan::{EngineHome, Own, kept};
-
-// --- [CONSTANTS] -----------------------------------------------------------------------
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -23,10 +19,8 @@ pub(crate) async fn guested() -> io::Result<PathBuf> {
         let planned = guest(&sizes, &fs_err::tokio::canonicalize(&home).await?, listed.as_deref(), true).map_err(io::Error::other)?;
         let changing = planned.filter(|planned| !matches!(planned, Guest::Made { running: true, edits: None }));
         futures::future::OptionFuture::from(changing.map(async |transition| {
-            let ram = System::new_with_specifics(RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram())).map_err(io::Error::other)?.total_memory();
-            let memory = NonZero::new(ram).ok_or_else(|| io::Error::other("this computer reads no memory"))?;
             let script = prepared(&home).await.map_err(|failures| io::Error::other(format!("the guest's programs were not installed: {failures:?}")))?;
-            carried(&transition, &file(&sizes, thread::available_parallelism()?, memory, &script), &home, &path).await.map_err(io::Error::other)?;
+            carried(&transition, &file(&sizes, &script), &home, &path).await.map_err(io::Error::other)?;
             io::Result::Ok(())
         }))
         .await

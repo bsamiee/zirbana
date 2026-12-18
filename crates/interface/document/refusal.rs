@@ -181,6 +181,8 @@ pub enum Field {
     Files,
     #[display("an `after`")]
     After,
+    #[display("`logs`")]
+    Logs,
     #[display("a `user`")]
     User,
     #[display("`{_0}` in `env`")]

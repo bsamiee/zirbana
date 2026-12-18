@@ -197,7 +197,7 @@ async fn timer_runs_one_sweep_that_removes_what_expired_rotates_a_log_as_it_is_w
             .await?;
         let second = install().await?;
         let document = json!({ "schema": VERSION, "backend": "zirbana-trial-tend", "local": { "daemons": [{
-            "id": "daemon:writer", "command": ["/bin/sh", "-c", "i=0; while :; do i=$((i+1)); echo $i; sleep 0.02; done"], "logs": { "maxSize": "1KiB" }, "keep": { "start": "manual" }
+            "id": "daemon:writer", "command": ["/bin/sh", "-c", "i=0; while :; do i=$((i+1)); echo $i; sleep 0.02; done"], "logs": { "maxSize": "1KiB", "maxFiles": 2 }, "keep": { "start": "manual" }
         }] } });
         let Resources { containers: _, daemons, instances: _ } =
             resolved(&decoded(document.to_string().as_bytes()).map_err(io::Error::other)?, Os::Macos).map_err(|refusals| io::Error::other(format!("{refusals:?}")))?;

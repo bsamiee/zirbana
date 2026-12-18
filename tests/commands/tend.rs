@@ -16,7 +16,7 @@ use zirbana_plan::{EngineHome, Own, Subfolder, kept};
 
 // --- [CONSTANTS] -----------------------------------------------------------------------
 
-const EIGHT_BYTES: &str = "\t<key>ZirbanaLogsMaxSize</key>\n\t<integer>8</integer>\n";
+const EIGHT_BYTES_FIVE_FILES: &str = "\t<key>ZirbanaLogsMaxFiles</key>\n\t<integer>5</integer>\n\t<key>ZirbanaLogsMaxSize</key>\n\t<integer>8</integer>\n";
 
 const WRITER: &str = "zirbana.zirbana-trial-cli.local.writer";
 
@@ -43,9 +43,9 @@ fn a_sweep_where_docker_does_not_run_rotates_and_removes_logs_and_copies_and_exi
     let copy = engine.join("1.5.0/zirbana");
     let runs = format!("\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>{}</string>\n\t\t<string>tend</string>\n\t</array>\n", copy.display());
     [
-        (agents.join("zirbana.zirbana-trial-cli.local.writer.plist"), plist("zirbana.zirbana-trial-cli.local.writer", EIGHT_BYTES)),
+        (agents.join("zirbana.zirbana-trial-cli.local.writer.plist"), plist("zirbana.zirbana-trial-cli.local.writer", EIGHT_BYTES_FIVE_FILES)),
         (agents.join("zirbana.tend.plist"), plist("zirbana.tend", &runs)),
-        (folder.join("daemons/zirbana.zirbana-trial-cli.local.manual.plist"), plist("zirbana.zirbana-trial-cli.local.manual", EIGHT_BYTES)),
+        (folder.join("daemons/zirbana.zirbana-trial-cli.local.manual.plist"), plist("zirbana.zirbana-trial-cli.local.manual", "\t<key>ZirbanaLogsMaxSize</key>\n\t<integer>8</integer>\n")),
         (copy, "the engine the timer runs".to_owned()),
         (engine.join("0.0.1-trial/zirbana"), "an engine no job names".to_owned()),
     ]
@@ -57,7 +57,8 @@ fn a_sweep_where_docker_does_not_run_rotates_and_removes_logs_and_copies_and_exi
         ("zirbana.zirbana-trial-cli.local.writer.log.2", "two\n"),
         ("zirbana.zirbana-trial-cli.local.writer.log.3", "three\n"),
         ("zirbana.zirbana-trial-cli.local.writer.log.4", "four\n"),
-        ("zirbana.zirbana-trial-cli.local.manual.log", "12345678"),
+        ("zirbana.zirbana-trial-cli.local.manual.log", "123456789"),
+        ("zirbana.zirbana-trial-cli.local.manual.log.1", "previous\n"),
         ("zirbana.zirbana-trial-cli.local.gone.log", "gone\n"),
         ("zirbana.zirbana-trial-cli.local.gone.log.3", "gone\n"),
         ("session.log", "the session process\n"),
@@ -72,10 +73,10 @@ fn a_sweep_where_docker_does_not_run_rotates_and_removes_logs_and_copies_and_exi
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!((ExitCode::try_from(output.status), output.stdout.is_empty(), stderr.is_empty()), (Ok(ExitCode::Ok), true, true), "a Docker that does not run is no failure: {stderr}");
     assert_eq!(rotated, ["after\n", "0123456789\n", "one\n", "two\n", "three\n"], "copied to `.1` and truncated in place under the open handle, `.1` to `.3` moved up");
-    assert_eq!(fs_err::read_to_string(logs.join("zirbana.zirbana-trial-cli.local.manual.log"))?, "12345678", "a log at its limit stays as it is");
+    assert_eq!(fs_err::metadata(logs.join("zirbana.zirbana-trial-cli.local.manual.log"))?.len(), 0, "the default keeps the active file alone");
     let left = iter::chain(["session.log", "zirbana.zirbana-trial-cli.local.manual.log"], writer_logs.iter().map(String::as_str));
     let left = left.map(|file| logs.join(file)).collect::<BTreeSet<_>>();
-    assert_eq!(listed(&logs)?, left, "the unnamed daemon's logs go, every other file stays");
+    assert_eq!(listed(&logs)?, left, "the unnamed daemon's logs and the manual job's old backup go");
     assert_eq!(listed(&engine)?, BTreeSet::from([engine.join(".staged"), engine.join("1.5.0")]), "the copy no job names goes, and a staged folder is no copy");
     Ok(())
 }
@@ -105,7 +106,7 @@ fn a_sweep_while_another_holds_the_lock_leaves_the_folder_to_it_and_exits_zero()
     let home = TempDir::new()?;
     let (agents, logs) = (home.path().join("Library/LaunchAgents"), home.path().join(".zirbana/logs"));
     [&agents, &logs].into_iter().try_for_each(fs_err::create_dir_all)?;
-    fs_err::write(agents.join(format!("{WRITER}.plist")), plist(WRITER, EIGHT_BYTES))?;
+    fs_err::write(agents.join(format!("{WRITER}.plist")), plist(WRITER, EIGHT_BYTES_FIVE_FILES))?;
     fs_err::write(logs.join(format!("{WRITER}.log")), "0123456789\n")?;
     let first = logs.join(format!("{WRITER}.log.1"));
     let lock = fs_err::OpenOptions::new().create(true).truncate(false).write(true).open(kept(EngineHome::User(home.path()), Own::TendLock))?;
@@ -128,7 +129,7 @@ fn a_trim_failure_and_an_unusable_docker_socket_fail_the_sweep_in_that_order_wha
     let (agents, logs, socket) = (home.path().join("Library/LaunchAgents"), home.path().join(".zirbana/logs"), endpoint(Os::Macos, EngineHome::User(home.path())));
     let fourth = logs.join(format!("{WRITER}.log.4"));
     [agents.as_path(), fourth.as_path(), socket.parent().unwrap_or_else(|| home.path())].into_iter().try_for_each(fs_err::create_dir_all)?;
-    fs_err::write(agents.join(format!("{WRITER}.plist")), plist(WRITER, EIGHT_BYTES))?;
+    fs_err::write(agents.join(format!("{WRITER}.plist")), plist(WRITER, EIGHT_BYTES_FIVE_FILES))?;
     fs_err::write(logs.join(format!("{WRITER}.log")), "0123456789\n")?;
     fs_err::write(logs.join(format!("{WRITER}.log.3")), "three\n")?;
     fs_err::os::unix::fs::symlink(&socket, &socket)?;

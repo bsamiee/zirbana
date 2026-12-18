@@ -563,7 +563,7 @@ export default backend('tools', {
 - No machine value stands for this computer: a thing declared in `local` runs here
 - Docker works on a Mac and on Linux with no `local` row: the engine prepares it on first use
 - Under `local` and for `sandbox`, `DOCKER_AUTH_CONFIG` comes from the invoking environment, as Docker reads it
-- `docker` of `local` sizes the Linux guest of a Mac (`cpus`, `memory`), and `start: 'login'` starts Docker with its user
+- `docker` of `local` sizes a new Linux guest on a Mac. Lima chooses each of `cpus` and `memory` left unstated. `start: 'login'` starts Docker with its user
 - Containers of `local` reach an app run by `exec` at `host.docker.internal`, and that app binds `0.0.0.0`
 - Projects that need one daemon and no backend write that `local` block alone, and its root name marks the daemon as theirs
 
@@ -577,7 +577,7 @@ Fields of `container(name, {...})`:
 |  [04]   | `port`     | Port, or `{ tcp: <port> }`, a route and a portless probe reach | None                                 |
 |  [05]   | `keep`     | Keep value                                                     | Start at boot, restart always        |
 |  [06]   | `lifetime` | `ephemeral()`, `expiring(time, { renew, end })`, `stable()`    | `stable()`                           |
-|  [07]   | `logs`     | `{ maxSize, maxFiles }`                                        | 50 MB and 5 files, rotated by Docker |
+|  [07]   | `logs`     | `{ maxSize, maxFiles }`                                        | 50 MB and 1 file, rotated by Docker  |
 |  [08]   | `volume`   | Path in the container                                          | None, so nothing is kept             |
 
 Volumes:
@@ -592,18 +592,18 @@ Images:
 
 Fields of `daemon(name, {...})`:
 
-| [INDEX] | [FIELD]   | [VALUES]                  | [DEFAULT]                                                      |
-| :-----: | :-------- | :------------------------ | :------------------------------------------------------------- |
-|  [01]   | `command` | Program and its arguments | Required                                                       |
-|  [02]   | `binary`  | Present, or `file(path)`  | Present on the host                                            |
-|  [03]   | `scope`   | `'user'`, `'system'`      | `'user'` in `local`, `'system'` on a machine                   |
-|  [04]   | `env`     | Map of variable to text   | Default `PATH` alone                                           |
-|  [05]   | `cwd`     | Path from `/`             | `~/.zirbana` under user scope, `/var/lib/zirbana` under system |
-|  [06]   | `user`    | Name, under system scope  | Session's user, or root under system scope                     |
-|  [07]   | `limits`  | `{ memory, cpus, files }` | None                                                           |
-|  [08]   | `after`   | Daemon values             | None                                                           |
-|  [09]   | `logs`    | `{ maxSize, maxFiles }`   | 50 MB and 5 files, rotated by the engine                       |
-|  [10]   | `keep`    | Keep value                | Start at login or boot by scope, restart on failure            |
+| [INDEX] | [FIELD]   | [VALUES]                  | [DEFAULT]                                                              |
+| :-----: | :-------- | :------------------------ | :--------------------------------------------------------------------- |
+|  [01]   | `command` | Program and its arguments | Required                                                               |
+|  [02]   | `binary`  | Present, or `file(path)`  | Present on the host                                                    |
+|  [03]   | `scope`   | `'user'`, `'system'`      | `'user'` in `local`, `'system'` on a machine                           |
+|  [04]   | `env`     | Map of variable to text   | Default `PATH` alone                                                   |
+|  [05]   | `cwd`     | Path from `/`             | `~/.zirbana` under user scope, `/var/lib/zirbana` under system         |
+|  [06]   | `user`    | Name, under system scope  | Session's user, or root under system scope                             |
+|  [07]   | `limits`  | `{ memory, cpus, files }` | None                                                                   |
+|  [08]   | `after`   | Daemon values             | None                                                                   |
+|  [09]   | `logs`    | `{ maxSize, maxFiles }`   | 50 MB and 1 file on a Mac. Linux uses the journal and refuses `logs`  |
+|  [10]   | `keep`    | Keep value                | Start at login or boot by scope, restart on failure                    |
 
 Fields of `keep`, one value for a daemon, a container, and an app process's `ready` and `stop`:
 

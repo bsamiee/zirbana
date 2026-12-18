@@ -13,7 +13,7 @@ Engine files sit in `~/.zirbana` under user scope and in `/var/lib/zirbana` unde
 |  [03]   | `daemons/<name>.plist`                          | Property list of a launchd daemon whose `start` is `'manual'`      |
 |  [04]   | `daemons/<name>/<file>`                         | Uploaded `binary` of a daemon, mode 0755                           |
 |  [05]   | `daemons/<name>.starts`, `.ready`               | Starts `supervise` counted this boot, and its ready PID, on a Mac  |
-|  [06]   | `logs/<name>.log`, `.1` and on                  | Output of a job, and its rotated copies                            |
+|  [06]   | `logs/<name>.log`, `.1` and on                  | Output of a job on a Mac, and its rotated copies                   |
 |  [07]   | `logs/session.log`                              | Report of the session process                                      |
 |  [08]   | `deadlines/<container ID or Pod UID>`, `.lock`  | Deadline file of an expiring container or Pod, and its lock        |
 |  [09]   | `session/<version>.sock`, `.lock`, `.sock.lock` | Socket of the session process, its lock, and its socket's lock     |
@@ -86,10 +86,11 @@ Consumers state values of these fields and never name a supervisor, a unit file,
 |  [06]   | `user`    | Root under system scope, else the user | `UserName`                       | `User=`                                   |
 |  [07]   | `limits`  | None                                   | Held by `supervise`              | `MemoryMax=`, `CPUQuota=`, `LimitNOFILE=` |
 |  [08]   | `after`   | None                                   | Held by `supervise`              | `After=`, `Wants=`                        |
-|  [09]   | `logs`    | `{ maxSize, maxFiles }`, 50 MB, 5      | Output paths, `ZirbanaLogs` keys | `append:` paths, `[X-Zirbana]` keys       |
+|  [09]   | `logs`    | `{ maxSize, maxFiles }`, 50 MB, 1      | Output paths, `ZirbanaLogs` keys | Refused, both streams go to the journal    |
 
 Refusals, each naming the daemon, the field, and the supervisor or the rule:
 - `user` under user scope is `Unhonored` by the supervisor
+- A daemon's `logs` on Linux is `Unhonored` by systemd, since the journal sets retention for the host
 - `files` above `kern.maxfilesperproc` of a Mac is refused, since `setrlimit` refuses a count past it
 - `files` above the user manager's hard limit under user scope on systemd is refused, since such a unit fails at start
   - That limit is `LimitNOFILE` of `user@<uid>.service` read where the user manager runs, `infinity` stating none and any other word refused
@@ -252,20 +253,19 @@ Apply of each action on systemd:
 
 ## [05]-[LOGS]
 
-- Job's standard output and error both go to `logs/<name>.log` of its scope's engine folder, `<name>` being the job's name
-- Housekeeping rotates the file once its length passes the limit `logs: { maxSize }` states, on Linux as on a Mac
-- Rotation moves each rotated copy up one, copies the file to `.1`, and truncates it in place, keeping `maxFiles` less one rotated copies
-- `logs/session.log` rotates the same way at the default `logs`, and no housekeeping run removes it
-- Rotation keeps each line once and in order, losing only what a daemon writes between the copy's end and the truncation, as `logrotate` states of `copytruncate`
-- Both launchd and systemd open the file once, before exec and with `O_APPEND`, so a rename would leave the daemon writing to the old file
-- Truncated file takes the next write at its start
-- Caps of journald cover a whole journal and no single unit, so a per-daemon limit holds on both supervisors only as a file
+- On a Mac a job's standard output and error both go to `logs/<name>.log` of its scope's engine folder, `<name>` being the job's name
+- Linux units set both `StandardOutput=journal` and `StandardError=journal` so the host's journal keeps both streams even where the manager defaults differ
+- Read a user job with `journalctl --user -u <name>.service` and a system job with `journalctl -u <name>.service`
+- Housekeeping truncates a Mac log in place once it exceeds `maxSize`, 50 MB by default. The default `maxFiles` of 1 keeps only that file
+- For a larger count, housekeeping moves existing numbered copies up one in descending order and copies the live file to `.1` before truncating it. A write between the copy and truncation can be lost
+- launchd opens the file before exec with `O_APPEND`. A rename leaves the daemon writing to the old file, and inherited output has no common reopen signal
+- A reduction in `maxFiles` removes copies numbered `maxFiles` and above even when the live file fits
+- On both systems `logs/session.log` uses the default limits and stays in place
 - Document holding `logs: { max }` is refused as an unknown field
 
-Each log limit is written into its daemon's own supervisor file and read there alone:
-- Unit holds `LogsMaxSize=<bytes>` and `LogsMaxFiles=<count>` in a section `[X-Zirbana]`, which systemd ignores as an `X-` section
+Each log limit of a Mac daemon is written into its own property list and read there alone:
 - Property list holds the integer keys `ZirbanaLogsMaxSize` and `ZirbanaLogsMaxFiles` in its root dictionary, and launchd loads and runs a list holding an unknown key
-- Value that reads as no count above zero states no limit, and a key under `EnvironmentVariables` or held as text states none
+- Only a positive integer at the root sets a limit. Without a size the file stays untouched, and without a count the default applies
 - Changed limit is drift that `apply` rewrites, since the file is compared byte for byte
 - Housekeeping reads no definition and reads those files already, as logrotate and newsyslog read a limit from a file installed beside the job
 
@@ -299,7 +299,7 @@ Its files:
 - Its program is `/bin/sh -c` of a fixed line that runs the engine's own copy, `engine/<version>/zirbana housekeeping`, where `housekeeping.lock` of the engine folder exists
 - Its service is `Type=oneshot` with no `[Install]`
 - Install writes `housekeeping.lock` with the timer, and every run opens it and leaves it, so the file stands for the engine folder
-- Job's `logs` folder is made by launchd before the exec, and neither supervisor makes `housekeeping.lock`
+- The engine creates the job's `logs` folder on a Mac. Neither supervisor makes `housekeeping.lock`
 - Where that lock is gone, as once a person deletes the engine folder, the line deletes the timer's files and the copy first and unloads its job last
 - Engine folder a person deletes then leaves no job, no file in the supervisor's folder, no copy, and no folder, with no command run, under each scope
 - System scope's copy outside the engine folder so goes with it, where a test of the copy alone would keep the timer running
@@ -335,8 +335,8 @@ Each run trims the engine folder first, whatever Docker answers:
 - It removes each `engine/<version>` of its scope's copy folder, the engine folder or `/usr/local/sbin/zirbana`, whose copy no file under `zirbana.` in the supervisor folder or the `daemons` folder names
 - List names a copy by any word of its `ProgramArguments`, and a unit by any word of its `ExecStart=` or `ExecStartPost=`
 - Entries of `engine` whose name starts with `.` are no copies, so a staging folder there stays
-- It rotates each daemon's `logs/<name>.log` past the limit its supervisor file holds
-- It removes `logs/<name>.log` and each rotated copy once no file of its scope's supervisor folders names `<name>`
+- It rotates each Mac daemon's `logs/<name>.log` past the limit its property list holds
+- It removes `logs/<name>.log` and its copies once no property list or service of that scope owns the name. On Linux an older process can hold the file open until it exits, even after systemd reloads the unit
 - It removes each `roots/` entry whose path no longer exists
 - Entry of `roots/` whose name starts with `.` is a staging file, removed once last modified before the previous run
 - It removes each `snapshots/` repository whose `core.worktree` folder no longer exists

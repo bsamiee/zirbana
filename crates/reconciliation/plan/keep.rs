@@ -83,7 +83,7 @@ pub(crate) fn kept<On>(
         let Limits { memory, cpus, files } = stated.limits;
         let (supervisor, hosted) = match os {
             Os::Macos => (Launchd, vec![(Field::Memory, memory.is_some()), (Field::Cpus, cpus.is_some()), (Field::Files, !user && files.is_some()), (Field::After, !stated.after.is_empty())]),
-            Os::Linux => (Systemd, Vec::new()),
+            Os::Linux => (Systemd, vec![(Field::Logs, stated.logs.is_some())]),
         };
         let misstarted = match (scope, defaulted.start) {
             (Scope::User, Start::Boot) | (Scope::System, Start::Login) => true,

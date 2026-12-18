@@ -121,8 +121,8 @@ Engine's guest file states:
 | :-----: | :-------------- | :-------------------------------------------------------------------------------------------------------------------- |
 |  [01]   | `vmType`        | `vz`                                                                                                                  |
 |  [02]   | `base`          | Lima's own `template:_images/debian-13`                                                                               |
-|  [03]   | `cpus`          | `cpus` of `docker`, else every processor of the Mac                                                                   |
-|  [04]   | `memory`        | `memory` of `docker`, else half the Mac's, in bytes rounded down to a whole MiB, 1 MiB at least                       |
+|  [03]   | `cpus`          | `cpus` of `docker`, else Lima's default                                                                               |
+|  [04]   | `memory`        | `memory` of `docker` in bytes rounded down to a whole MiB, 1 MiB at least, else Lima's default                        |
 |  [05]   | Disk            | Lima's 100 GiB                                                                                                        |
 |  [06]   | Mounts          | None                                                                                                                  |
 |  [07]   | `containerd`    | Off for system and user                                                                                               |
@@ -150,7 +150,8 @@ Engine's guest file states:
 - Lima 2.3.0 forwards the Docker socket and every port over its gRPC tunnel, apart from SSH master forwards, unless `LIMA_SSH_PORT_FORWARDER` asks for SSH
 - Engine sets no `LIMA_SSH_PORT_FORWARDER`, so Lima's own default holds
 - Apple's Virtualization framework refuses memory not divisible by 1 MiB, and Lima passes the file's bytes as stated
-- Stated `cpus` or `memory` reaches the file as stated whatever the Mac holds, since neither Lima nor the engine knows Apple's limits
+- A new guest leaves each omitted size to Lima. An existing guest keeps each size until the definition supplies a different value
+- The engine rounds memory down to whole MiB with a minimum of 1 MiB. It imposes no upper bound on either size
 - Each guest Apple refuses fails its command with Lima's error and stays stopped
 - Guest of 2 CPUs and 2 GiB links no Rust or .NET build, and no row of the model mounts a host folder
 - Debian 13's image is the smallest that ran the pinned release under `vz` with ports on loopback alone

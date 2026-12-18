@@ -1,5 +1,4 @@
 use core::num::NonZero;
-use core::time::Duration;
 use core::{assert_matches, iter};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write as _};
@@ -15,7 +14,7 @@ use zirbana_docker::{Project, labels};
 use zirbana_document::{Daemon, Keep, Name, Os, Restart, Scope, Start, Subject};
 use zirbana_plan::{EngineHome, Own, kept};
 use zirbana_supervisor::{
-    Act, Change, Endpoint, File, Status, Trim, changed, contents, digested, files, housekeeping, installed, observed, placed, planned, prefixed, read_status, tidied, timed, timer, trimmed,
+    Act, Change, Endpoint, File, Status, changed, contents, digested, files, housekeeping, installed, observed, placed, planned, prefixed, read_status, timed, timer,
 };
 
 use crate::support::endpoint::guested;
@@ -313,46 +312,6 @@ fn inside_the_install_writes_the_copy_then_loads_the_timer_and_a_second_plan_cha
     })
 }
 
-#[test]
-#[ignore = "It loads units under the systemd of the computer that runs it, a container of `the_driver_carries_out_each_change_of_a_user_and_a_system_unit`"]
-fn inside_a_log_a_sweep_rotates_as_its_daemon_writes_keeps_each_line_once_in_order() -> io::Result<()> {
-    const BACKEND: &str = "zirbana-trial-rotate";
-    const NAME: &str = "zirbana.zirbana-trial-rotate.local.writer";
-    let rows = json!([{ "id": "daemon:writer", "command": ["/bin/sh", "-c", "i=0; while :; do i=$((i+1)); echo $i; sleep 0.02; done"], "logs": { "maxSize": "1KiB" } }]);
-    let log = kept(EngineHome::User(Path::new(HOME)), Own::Log { name: NAME });
-    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
-        applied(BACKEND, &rows).await?;
-        let sizes = stream::iter(0..300).then(async |_| match fs_err::tokio::metadata(&log).await {
-            Err(absent) if absent.kind() == io::ErrorKind::NotFound => io::Result::Ok(0),
-            metadata => Ok(metadata?.len()),
-        });
-        sizes
-            .try_take_while(|&size| core::future::ready(Ok(size <= 1024)))
-            .try_for_each(async |_| {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                Ok(())
-            })
-            .await?;
-        let trim = trimmed(Os::Linux, EngineHome::User(Path::new(HOME)), &zirbana_supervisor::held(Os::Linux, EngineHome::User(Path::new(HOME))).await.map_err(io::Error::other)?);
-        assert_eq!(trim, Trim { rotated: BTreeMap::from([(NAME.to_owned(), 4)]), ..Trim::default() }, "the unit's limit rotates its log past 1 KiB");
-        tidied(EngineHome::User(Path::new(HOME)), trim, NonZero::<usize>::MIN).await.map_err(|failed| io::Error::other(format!("{failed:?}")))?;
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        applied(BACKEND, &json!([])).await?;
-        let written = [fs_err::tokio::read_to_string(log.with_added_extension("1")).await?, fs_err::tokio::read_to_string(&log).await?];
-        let [rotated, live] = written.each_ref().map(|text| text.lines().map(str::parse::<u64>).collect::<Result<Vec<_>, _>>());
-        let (rotated, live) = (rotated.map_err(io::Error::other)?, live.map_err(io::Error::other)?);
-        assert!(written[0].len() > 1024 && !written[1].is_empty(), "`.1` holds the log past its limit, and the live file what came after: {written:?}");
-        let consecutive = |numbers: &[u64]| numbers.windows(2).all(|pair| matches!(pair, [first, second] if *second == first + 1));
-        assert_eq!(
-            (rotated.first(), consecutive(&rotated), consecutive(&live), rotated.last() < live.first()),
-            (Some(&1), true, true, true),
-            "`.1` from the first line and the live file after the truncation, each line once and in order, missing those of the copy's gap alone: {rotated:?} {live:?}"
-        );
-        stream::iter([log.with_added_extension("1"), log]).then(fs_err::tokio::remove_file).try_collect::<()>().await?;
-        Ok(())
-    })
-}
-
 #[tokio::test]
 #[ignore = "It loads units under the systemd of the computer that runs it, a container of `the_driver_carries_out_each_change_of_a_user_and_a_system_unit`"]
 async fn inside_memory_and_processors_of_a_user_unit_hold_under_its_lingering_manager() -> io::Result<()> {
@@ -376,15 +335,14 @@ async fn inside_each_argument_reaches_its_program_as_written_from_a_path_holding
     const ARGUMENTS: [&str; 16] = ["first\nsecond", "a\rb", r"back\slash", r"trailing\", r"a\nb", r#"say "hi""#, "it's", "$HOME", "${HOME}", "100%", "%n", ";", "", "tab\there", "two words", "café"];
     const PROGRAM: &str = "/opt/zirbana trial/print $x %n";
     by_hand(Scope::System, r#"mkdir -p "${1%/*}" && printf '#!/bin/sh\nexec printf "$@"\n' > "$1" && chmod 0755 "$1""#, Path::new(PROGRAM)).await?;
-    let command = [[PROGRAM, "[%s]"].as_slice(), &ARGUMENTS].concat();
+    let command = [[PROGRAM, r"[%s]\n"].as_slice(), &ARGUMENTS].concat();
     applied(BACKEND, &json!([{ "id": "daemon:escapes", "command": command, "keep": { "restart": "never" } }])).await?;
     let ended = settled(Os::Linux, Scope::User, NAME, |status| matches!(status, Status::Exited { code: _ })).await?;
-    let log = kept(EngineHome::User(Path::new(HOME)), Own::Log { name: NAME });
-    let printed = fs_err::tokio::read_to_string(&log).await?;
+    let printed = text(succeeded(ran(true, &["journalctl", "--output=cat", "--all", &format!("_SYSTEMD_USER_UNIT={NAME}.service"), "_TRANSPORT=stdout"]).await?)?.stdout)?;
     applied(BACKEND, &json!([])).await?;
-    fs_err::tokio::remove_file(&log).await?;
     by_hand(Scope::System, r#"rm -rf "${1%/*}""#, Path::new(PROGRAM)).await?;
-    assert_eq!((ended, printed), (Status::Exited { code: 0 }, ARGUMENTS.map(|argument| ["[", argument, "]"].concat()).concat()), "what `printf [%s]` at {PROGRAM:?} printed of each argument");
+    let expected = ARGUMENTS.map(|argument| format!("[{argument}]")).join("\n");
+    assert_eq!((ended, printed), (Status::Exited { code: 0 }, expected), "the journal holds each argument printed by {PROGRAM:?}");
     Ok(())
 }
 
@@ -437,8 +395,7 @@ fn started(socket: &Path, name: &str, base: &'static str, dockerfile: &str) -> i
 #[case::almalinux_10("zirbana-trial-systemd-unit-almalinux-10", "almalinux:10", "dnf.Dockerfile")]
 #[case::rocky_linux_10("zirbana-trial-systemd-unit-rocky-linux-10", "rockylinux/rockylinux:10", "dnf.Dockerfile")]
 fn the_driver_carries_out_each_change_of_a_user_and_a_system_unit(#[case] container: &str, #[case] base: &'static str, #[case] dockerfile: &str) -> io::Result<()> {
-    const INSIDE: [&str; 13] = [
-        "systemd_keeps_a_unit::inside_a_log_a_sweep_rotates_as_its_daemon_writes_keeps_each_line_once_in_order",
+    const INSIDE: [&str; 12] = [
         "systemd_keeps_a_unit::inside_a_manual_unit_is_written_unloaded_reloaded_once_started_by_hand_and_removed_with_its_row::case_1_user",
         "systemd_keeps_a_unit::inside_a_manual_unit_is_written_unloaded_reloaded_once_started_by_hand_and_removed_with_its_row::case_2_system",
         "systemd_keeps_a_unit::inside_a_running_unit_whose_files_a_person_removed_is_stopped_by_a_plan_that_wants_none::case_1_user",

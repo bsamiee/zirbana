@@ -1,4 +1,4 @@
-use core::num::{NonZero, ParseIntError};
+use core::num::NonZero;
 use core::{iter, mem};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -11,7 +11,7 @@ use serde::{Deserialize, Deserializer, de};
 use serde_json::Value;
 use tokio::process::Command;
 use validated::Validated;
-use zirbana_document::{Attempts, CommandLine, Daemon, Keep, Limits, Logs, Os, Program, Ready, Restart, Scope, Size, Start, Stop};
+use zirbana_document::{Attempts, CommandLine, Daemon, Keep, Limits, Os, Program, Ready, Restart, Scope, Size, Start, Stop};
 use zirbana_plan::{EngineHome, HOUSEKEEPING_MINUTES, Own, kept};
 
 use crate::control::{command, failed, laid, ran, removed, succeeded};
@@ -42,14 +42,6 @@ enum Active {
     Other,
 }
 
-// --- [CONSTANTS] -----------------------------------------------------------------------
-
-const SECTION: &str = "X-Zirbana";
-
-const KEY: &str = "LogsMaxSize";
-
-const KEPT: &str = "LogsMaxFiles";
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn files(
@@ -58,7 +50,6 @@ pub(crate) fn files(
     program: &Program,
     daemon: &Daemon<Keep<Start, Restart, NonZero<u16>>, Scope>,
     home: EngineHome<'_>,
-    log: &str,
     cwd: &str,
 ) -> Result<BTreeMap<PathBuf, File>, SupervisorError> {
     let Daemon {
@@ -71,14 +62,14 @@ pub(crate) fn files(
         user,
         limits: Limits { memory, cpus, files },
         after,
-        logs: Logs { max_size: Size(rotated), max_files },
+        logs: _,
         keep: Keep { start, restart, attempts, ready, stop: Stop { signal, within } },
         on: (),
     } = daemon;
     let held = kept(home, Own::Environment { name });
     let copy = text(kept(home, Own::Engine { version: env!("CARGO_PKG_VERSION") }))?;
     let directive = |value: &str| (!continued(value) && !value.contains(['\n', '\r', '\0'])).then(|| value.replace('%', "%%")).ok_or_else(|| SupervisorError::Broken { value: value.to_owned() });
-    let (environment, log, cwd, user) = (directive(&text(held.clone())?)?, directive(log)?, directive(cwd)?, user.as_ref().map(|user| directive(user.as_ref())).transpose()?);
+    let (environment, cwd, user) = (directive(&text(held.clone())?)?, directive(cwd)?, user.as_ref().map(|user| directive(user.as_ref())).transpose()?);
     let line = iter::chain([word(program.as_ref(), Position::Program)], arguments.iter().map(|argument| word(argument, Position::Argument))).format(" ");
     let ordered = after.iter().flat_map(|before| ["After", "Wants"].map(|key| format!("{key}={prefix}{}.service", before.name())));
     let attempted = match attempts {
@@ -115,7 +106,7 @@ pub(crate) fn files(
         memory.map(|Size(bytes)| format!("MemoryMax={bytes}")),
         cpus.map(|cpus| format!("CPUQuota={}%", u32::from(cpus.get()) * 100)),
         files.map(|files| format!("LimitNOFILE={files}")),
-        Some(format!("StandardOutput=append:{log}\nStandardError=append:{log}")),
+        Some("StandardOutput=journal\nStandardError=journal".to_owned()),
         Some(format!("Restart={restarted}")),
         signal.map(|signal| format!("KillSignal=SIG{signal}")),
         Some(format!("TimeoutStopSec={}", within.seconds())),
@@ -128,7 +119,6 @@ pub(crate) fn files(
         Some(format!("[Unit]\n{}\n", iter::chain(ordered, [attempted]).format("\n"))),
         Some(format!("[Service]\n{}\n", service.into_iter().flatten().format("\n"))),
         installed,
-        Some(format!("[{SECTION}]\n{KEY}={rotated}\n{KEPT}={max_files}\n")),
     ];
     let stated = env.iter().map(|(key, value)| (key.as_ref(), value.as_str()));
     let variables = iter::chain([("PATH", Os::Linux.default_path())], stated).collect::<BTreeMap<_, _>>();
@@ -140,33 +130,25 @@ pub(crate) fn files(
 
 pub(crate) fn parsed(unit: &str) -> Filed {
     const WHITESPACE: [char; 4] = [' ', '\t', '\n', '\r'];
-    fn unquoted(line: &str) -> BTreeSet<String> {
+    fn unquoted(line: &str) -> Vec<String> {
         let line = line.trim_start_matches(['@', '-', ':', '+', '!']);
-        let pushed = |word: Option<String>, character: char| {
-            let joined = word.map_or_else(
-                || character.to_string(),
-                |mut word| {
-                    word.push(character);
-                    word
-                },
-            );
-            Some(joined)
-        };
-        let (mut words, last, _) = line.chars().fold((Vec::new(), None, Quote::Out), |(mut words, word, quote), character| match (quote, character) {
-            (Quote::Out, ' ' | '\t') => {
-                words.extend(word);
-                (words, None, Quote::Out)
-            }
-            (Quote::Out, '"') => (words, word.or(Some(String::new())), Quote::In),
-            (Quote::In, '"') => (words, word, Quote::Out),
-            (Quote::In, '\\') => (words, word, Quote::Escaped),
-            (Quote::Escaped, 'n') => (words, pushed(word, '\n'), Quote::In),
-            (Quote::Escaped, 'r') => (words, pushed(word, '\r'), Quote::In),
-            (Quote::Escaped, other) => (words, pushed(word, other), Quote::In),
-            (Quote::In | Quote::Out, other) => (words, pushed(word, other), quote),
+        let input = line.chars().map(Some).chain([None]);
+        let words = input.scan((Quote::Out, None::<String>), |(quote, word), character| {
+            let (next, letter) = match (*quote, character) {
+                (_, None) | (Quote::Out, Some(' ' | '\t')) => return Some(word.take()),
+                (Quote::Out, Some('"')) => (Quote::In, None),
+                (Quote::In, Some('"')) => (Quote::Out, None),
+                (Quote::In, Some('\\')) => (Quote::Escaped, None),
+                (Quote::Escaped, Some('n')) => (Quote::In, Some('\n')),
+                (Quote::Escaped, Some('r')) => (Quote::In, Some('\r')),
+                (Quote::Escaped, other) => (Quote::In, other),
+                (Quote::In | Quote::Out, other) => (*quote, other),
+            };
+            *quote = next;
+            word.get_or_insert_default().extend(letter);
+            Some(None)
         });
-        words.extend(last);
-        words.into_iter().map(|word| word.replace("%%", "%")).collect()
+        words.flatten().map(|word| word.replace("%%", "%")).collect()
     }
     let physical = unit.lines().filter(|line| !line.trim_start_matches(WHITESPACE).starts_with(['#', ';']));
     let logical = physical.scan(String::new(), |pending, line| {
@@ -178,26 +160,20 @@ pub(crate) fn parsed(unit: &str) -> Filed {
             Some(mem::take(pending))
         })
     });
-    let entries = logical.flatten().scan(String::new(), |section, joined| {
+    let commands = logical.flatten().scan(false, |service, joined| {
         let line = joined.trim_matches(WHITESPACE);
-        let entry = match (line.strip_prefix('[').and_then(|header| header.strip_suffix(']')), line.split_once('=')) {
-            (Some(header), _) => {
-                header.clone_into(section);
+        Some(match line.strip_prefix('[').and_then(|header| header.strip_suffix(']')) {
+            Some(header) => {
+                *service = header == "Service";
                 None
             }
-            (None, Some((key, value))) => Some((section.clone(), key.trim_end_matches(WHITESPACE).to_owned(), value.trim_start_matches(WHITESPACE).to_owned())),
-            (None, None) => None,
-        };
-        Some(entry)
+            None => line
+                .split_once('=')
+                .filter(|(key, _)| *service && matches!(key.trim_end_matches(WHITESPACE), "ExecStart" | "ExecStartPost"))
+                .map(|(_, value)| unquoted(value.trim_start_matches(WHITESPACE))),
+        })
     });
-    entries.flatten().fold(Filed::default(), |filed, (section, key, value)| match (section.as_str(), key.as_str(), value.parse::<NonZero<u64>>(), value.parse::<NonZero<u32>>()) {
-        (SECTION, KEY, Ok(count), _) => Filed { limit: Some(Size(count)), ..filed },
-        (SECTION, KEY, Err(ParseIntError { .. }), _) => Filed { limit: None, ..filed },
-        (SECTION, KEPT, _, Ok(count)) => Filed { files: Some(count), ..filed },
-        (SECTION, KEPT, _, Err(ParseIntError { .. })) => Filed { files: None, ..filed },
-        ("Service", "ExecStart" | "ExecStartPost", _, _) => Filed { words: &filed.words | &unquoted(&value), ..filed },
-        (_, _, _, _) => filed,
-    })
+    Filed { logs: None, words: commands.flatten().flatten().collect() }
 }
 
 pub(crate) fn link(os: Os, home: EngineHome<'_>, name: &str) -> Option<PathBuf> {

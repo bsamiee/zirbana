@@ -102,7 +102,7 @@ pub(crate) fn platform(arch: &str) -> Result<Platform, Failure> { Ok(PlatformBui
 pub(crate) fn labels<const N: usize>(pairs: [(&str, &str); N]) -> HashMap<String, String> { pairs.into_iter().map(|(key, value)| (key.to_owned(), value.to_owned())).collect() }
 
 pub(crate) fn logs() -> HostConfigLogConfig {
-    let options = [("max-size", "50000000"), ("max-file", "5"), ("tag", "{{.Name}}"), ("labels", "zirbana.project,zirbana.name")];
+    let options = [("max-size", "50000000"), ("max-file", "1"), ("tag", "{{.Name}}"), ("labels", "zirbana.project,zirbana.name")];
     HostConfigLogConfig { typ: Some("json-file".to_owned()), config: Some(labels(options)) }
 }
 

@@ -40,55 +40,29 @@ fn listed(status: &str, cpus: u16, memory: u64, release: &str) -> Vec<u8> {
 #[test]
 fn file_holds_lima_s_debian_13_the_pinned_release_its_provisions_and_docker_s_socket() {
     let stated = docker(Some(const { NonZero::new(2).unwrap() }), Some(const { NonZero::new(2_147_483_648).unwrap() }));
-    let (processors, mac) = (const { NonZero::new(14).unwrap() }, const { NonZero::new(38_654_705_664).unwrap() });
-    let text = file(&stated, processors, mac, "#!/bin/sh\necho \"install $1 $2\"\n");
+    let text = file(&stated, "#!/bin/sh\necho \"install $1 $2\"\n");
     insta::with_settings!({ prepend_module_to_snapshot => false }, { insta::assert_snapshot!("guest-file", text) });
 }
 
 #[rstest]
-#[case::nothing_stated_takes_every_processor_and_half_the_memory(
-    Docker::default(),
-    const { NonZero::new(14).unwrap() },
-    const { NonZero::new(38_654_705_664).unwrap() },
-    14,
-    "19327352832"
-)]
-#[case::decimal_units_fall_to_a_whole_mebibyte(
-    docker(Some(const { NonZero::new(4).unwrap() }), Some(const { NonZero::new(6_000_000_000).unwrap() })),
-    const { NonZero::new(14).unwrap() },
-    const { NonZero::new(38_654_705_664).unwrap() },
-    4,
-    "5999951872"
-)]
-#[case::under_a_mebibyte_takes_one(
-    docker(None, Some(const { NonZero::new(1_000).unwrap() })),
-    const { NonZero::new(3).unwrap() },
-    const { NonZero::new(38_654_705_664).unwrap() },
-    3,
-    "1048576"
-)]
-#[case::half_of_an_odd_count_of_mebibytes_falls(
-    Docker::default(),
-    const { NonZero::new(3).unwrap() },
-    const { NonZero::new(5_369_757_696).unwrap() },
-    3,
-    "2684354560"
-)]
-fn guest_size_is_stated_or_drawn_from_the_mac_in_whole_mebibytes(
+#[case::nothing_stated_leaves_both_to_lima(Docker::default(), None, None)]
+#[case::only_processors(docker(Some(NonZero::MIN), None), Some(1), None)]
+#[case::decimal_units_fall_to_a_whole_mebibyte(docker(Some(const { NonZero::new(4).unwrap() }), Some(const { NonZero::new(6_000_000_000).unwrap() })), Some(4), Some("5999951872"))]
+#[case::under_a_mebibyte_takes_one(docker(None, Some(const { NonZero::new(1_000).unwrap() })), None, Some("1048576"))]
+fn guest_size_is_stated_in_whole_mebibytes_or_left_to_lima(
     #[case] stated: Docker,
-    #[case] processors: NonZero<usize>,
-    #[case] mac: NonZero<u64>,
-    #[case] cpus: u64,
-    #[case] memory: &str,
+    #[case] cpus: Option<u64>,
+    #[case] memory: Option<&str>,
 ) -> Result<(), serde_path_to_error::Error<serde_json::Error>> {
     #[derive(Deserialize)]
     struct Sized {
-        cpus: u64,
-        memory: String,
+        #[serde(default, with = "serde_with::rust::unwrap_or_skip")]
+        cpus: Option<u64>,
+        #[serde(default, with = "serde_with::rust::unwrap_or_skip")]
+        memory: Option<String>,
     }
-    let text = file(&stated, processors, mac, "");
-    let Sized { cpus: written, memory: bytes } = zirbana_document::read(text.as_bytes())?;
-    assert_eq!((written, bytes.as_str()), (cpus, memory), "stated {stated:?}, a Mac of {processors} processors and {mac} bytes");
+    let Sized { cpus: written, memory: bytes } = zirbana_document::read(file(&stated, "").as_bytes())?;
+    assert_eq!((written, bytes.as_deref()), (cpus, memory), "stated {stated:?}");
     Ok(())
 }
 

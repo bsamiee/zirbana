@@ -1,5 +1,4 @@
 use core::net::Ipv4Addr;
-use core::num::NonZero;
 use core::time::Duration;
 use core::{assert_matches, iter};
 use std::error::Report;
@@ -16,7 +15,7 @@ use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpListener;
 use tokio::time;
 use zirbana_docker::{dialed, file, prepared};
-use zirbana_document::{Host, Ssh, UserName};
+use zirbana_document::{Docker, Host, Ssh, UserName};
 use zirbana_plan::{EngineHome, Own, Subfolder, kept};
 use zirbana_ssh::{CommandOutput, SshError, Unforwarded, connected, forwarded, ran};
 
@@ -51,8 +50,7 @@ async fn a_bare_machine_holds_its_connection_its_commands_its_docker_s_absence_a
     const PORT: u16 = 31_337;
     let home = Home(tempfile::Builder::new().prefix("zirbana-trial-ssh-").tempdir_in("/tmp")?);
     prepared(home.0.path()).await.map_err(|failed| io::Error::other(format!("{failed:?}")))?;
-    let sized = zirbana_document::Docker { cpus: Some(NonZero::<u16>::MIN), memory: None, start: None };
-    let Base { base } = zirbana_document::read(file(&sized, NonZero::<usize>::MIN, NonZero::<u64>::MIN, "").as_bytes())?;
+    let Base { base } = zirbana_document::read(file(&Docker::default(), "").as_bytes())?;
     let guest = json!({ "vmType": "vz", "base": base, "cpus": 1, "memory": "1GiB", "mounts": [], "containerd": { "system": false, "user": false }, "networks": [{ "vzNAT": true }] });
     let yaml = home.0.path().join(format!("{GUEST}.yaml"));
     fs_err::tokio::write(&yaml, guest.to_string()).await?;

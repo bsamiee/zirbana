@@ -12,6 +12,7 @@ tools = backend(
                 command=["search", "--serve"],
                 env={"LOG": "warn"},
                 lifetime=expiring("2d", renew="activity"),
+                logs={"maxSize": "100 MB"},
                 keep={"start": "boot", "restart": "always", "attempts": "unlimited", "ready": {"tcp": 7700, "within": "30s"}, "stop": {"signal": "INT", "within": "1m"}},
             )
         ],
@@ -26,7 +27,6 @@ tools = backend(
                 user="sync",
                 limits={"memory": "1GiB", "cpus": 2, "files": 4096},
                 after=[net],
-                logs={"maxSize": "100 MB"},
                 keep={"start": "boot", "restart": "always", "attempts": 5, "ready": "notify", "stop": {"signal": "HUP", "within": "30s"}},
             ),
             net,

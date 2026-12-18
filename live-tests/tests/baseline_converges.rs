@@ -14,7 +14,7 @@ use russh::keys::{PublicKey, load_secret_key};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use zirbana_docker::{DockerError, Provision, RELEASE, dialed, file, prepared};
-use zirbana_document::{Host, Kind, Name, Os, Refusal, Scope, Size, Ssh, Subject, UserName};
+use zirbana_document::{Docker, Host, Kind, Name, Os, Refusal, Scope, Ssh, Subject, UserName};
 use zirbana_machine::{Installed, Login, MachineError, Step, converge, read};
 use zirbana_plan::{EngineHome, Own, PlanError, Subfolder, kept};
 use zirbana_ssh::{Connection, SshError, connected, succeeded};
@@ -163,9 +163,7 @@ async fn on_a_stand_in_one_path_brings_a_bare_machine_to_its_baseline_and_its_da
     let stand = Stand(tempfile::Builder::new().prefix("zirbana-trial-s6-").tempdir_in("/tmp")?);
     let logged = |step: &str| writeln!(io::stdout(), "{step}");
     prepared(stand.0.path()).await.map_err(Untried::Prepared)?;
-    let sized = zirbana_document::Docker { cpus: Some(const { NonZero::new(2).unwrap() }), memory: Some(Size(const { NonZero::new(2 << 30).unwrap() })), start: None };
-    let guest = file(&sized, NonZero::<usize>::MIN, NonZero::<u64>::MIN, "");
-    let Guest { base } = zirbana_document::read(guest.as_bytes())?;
+    let Guest { base } = zirbana_document::read(file(&Docker::default(), "").as_bytes())?;
     let stand_in = json!({
         "vmType": "vz",
         "base": base,
