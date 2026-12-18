@@ -43,7 +43,6 @@
 
           devEnvs.slices = {
             base.packages = [ pkgs.bash ];
-            # Cargo builds the one source wheel, so uv shares the compiler and SDK of every other Cargo step
             python = {
               requires = [ "base" ];
               python.sdk = null;
