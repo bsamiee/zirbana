@@ -113,7 +113,7 @@ pub(crate) const VOLUME: &str = "/var/lib/postgresql";
 
 pub(crate) const PORTS: [NonZero<u16>; 2] = [NonZero::new(5432).unwrap(), NonZero::new(6432).unwrap()];
 
-pub(crate) const PIN: &str = "ghcr.io/bsamiee/zirbana-postgres:19@sha256:ef92f6a2cb50e2e064a2485846db9f3fbb5a73161fe86a287f1841d8aaf94d45";
+pub(crate) const PIN: &str = "ghcr.io/bsamiee/zirbana-postgres:19@sha256:ed642a269c8be51150a80a701672b9c04e481bc0c1cdbac014f2dad6219ee27f";
 
 // --- [MODELS] --------------------------------------------------------------------------
 
