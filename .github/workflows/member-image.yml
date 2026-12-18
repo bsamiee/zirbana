@@ -8,6 +8,7 @@ on:
         paths:
             - nix/postgres.nix
             - nix/pgschema-postgres-19.patch
+            - flake.nix
             - flake.lock
             - crates/interface/document/members/postgres.rs
     workflow_dispatch: {}
@@ -98,7 +99,7 @@ jobs:
                   cache-access-key: ${{ secrets.NIX_CACHE_R2_ACCESS_KEY }}
                   cache-secret-key: ${{ secrets.NIX_CACHE_R2_SECRET_KEY }}
                   cache-signing-key: ${{ secrets.NIX_CACHE_SIGNING_KEY }}
-                  dev-shell: ci-regctl
+                  dev-shell: &regctl ci-regctl
             - name: Log in to GHCR
               timeout-minutes: *net
               env: &ghcr
@@ -139,8 +140,8 @@ jobs:
     publish:
         name: Publish the image index
         needs: [plan, build]
-        runs-on: ubuntu-slim
-        timeout-minutes: 10
+        runs-on: ${{ fromJSON(vars.CI_RUNNERS)['x86_64-linux'].runner }}
+        timeout-minutes: ${{ fromJSON(vars.CI_RUNNERS)['x86_64-linux'].timeout }}
         environment: *registry
         permissions:
             contents: read
@@ -151,18 +152,12 @@ jobs:
         outputs:
             digest: ${{ steps.index.outputs.digest }}
         steps:
-            - name: Install pinned regctl
-              timeout-minutes: *net
-              env:
-                  REGCTL_VERSION: v0.12.0
-                  REGCTL_SHA256: 5d29de7d03b04b50e03d7504bf57430d0d0cb434ffa126989b09960f1b0180e4
-              run: |-
-                  curl -fsSL --proto '=https' --tlsv1.2 --retry 3 \
-                    --output "$RUNNER_TEMP/regctl" \
-                    "https://github.com/regclient/regclient/releases/download/${REGCTL_VERSION}/regctl-linux-amd64"
-                  printf '%s  %s\n' "$REGCTL_SHA256" "$RUNNER_TEMP/regctl" | sha256sum --check -
-                  chmod +x "$RUNNER_TEMP/regctl"
-                  printf '%s\n' "$RUNNER_TEMP" >>"$GITHUB_PATH"
+            - *checkout
+            - name: Setup Nix environment
+              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@a5650ad0d4e7605d35a742016f96b58ff995e525 # main
+              timeout-minutes: 15
+              with:
+                  dev-shell: *regctl
             - name: Log in to GHCR for regctl and provenance
               timeout-minutes: *net
               env: *ghcr
