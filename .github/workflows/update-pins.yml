@@ -49,7 +49,7 @@ jobs:
               with:
                   persist-credentials: false
             - name: Setup Nix environment
-              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@fb41cf755dcb6eb8f521c152b2956fcbcb1af31b # main
+              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@a4c4c751bd90bdfb9b2b1bc4d08f75c6d21de0a8 # main
               timeout-minutes: 15
               with:
                   dev-shell: ci-pins
