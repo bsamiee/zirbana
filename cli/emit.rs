@@ -123,7 +123,7 @@ impl Written {
                 Subject::Owner(Owner::App { app, key: _ })
                 | Subject::Variable { app, name: _ }
                 | Subject::Process(ProcessReference { app, process: _ })
-                | Subject::Row(Row::Place { thing: Thing::Process(ProcessReference { app, process: _ }) } | Row::Set { app }) => Some(Subject::from(app)),
+                | Subject::Row(Row::Place { thing: Thing::Process(ProcessReference { app, process: _ }) } | Row::Override { app }) => Some(Subject::from(app)),
                 Subject::Row(Row::Place { thing: Thing::Container(id) }) => Some(Subject::from(id)),
                 Subject::Row(Row::Place { thing: Thing::Daemon(id) }) => Some(Subject::from(id)),
                 Subject::Row(Row::Place { thing: Thing::Instance(id) }) => Some(Subject::from(id)),

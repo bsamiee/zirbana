@@ -180,7 +180,7 @@ async fn submodule_from(folder: &Path, url: Option<&str>) -> io::Result<Option<R
     git(&origin, &["commit", "-q", "-am", "second"]).await?;
     let (url, server) = match url {
         Some(url) => (url.to_owned(), None),
-        None => reachable(&origin).await.map(|(url, held)| (url, Some(held)))?,
+        None => reachable(&origin).await.map(|(address, held)| (address, Some(held)))?,
     };
     git(folder, &["-c", "protocol.file.allow=always", "submodule", "add", "-q", "../origin", "apps/sub"]).await?;
     git(folder, &["config", "-f", ".gitmodules", "submodule.apps/sub.url", &url]).await?;

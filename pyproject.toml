@@ -1,4 +1,5 @@
 [tool.ruff]
+extend = ".cache/lint/ruff/ruff.toml"
 cache-dir = ".cache/.build/ruff"
 
 [tool.tombi.files]

@@ -112,8 +112,8 @@ pub enum Row {
     Route { zone: ZoneId, subdomain: Option<Domain>, path: Option<HttpPath> },
     #[display("the place row of {thing}")]
     Place { thing: Thing },
-    #[display("the set row of `{app}`")]
-    Set { app: Id<{ Kind::App }> },
+    #[display("the override of `{app}`")]
+    Override { app: Id<{ Kind::App }> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]

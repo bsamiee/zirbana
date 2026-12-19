@@ -1,10 +1,11 @@
 use core::num::NonZero;
 use core::time::Duration;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::io::{self, Write};
 
 use bollard::query_parameters::{ListContainersOptions, ListImagesOptions, ListNetworksOptions, ListVolumesOptions, RemoveImageOptions, RemoveVolumeOptions};
 use futures::{StreamExt, stream};
+use itertools::Itertools;
 use tokio::time::timeout;
 use zirbana_docker::{Docker, DockerError, Label, Reach, dialed, discarded, gone, labelled, reached};
 
@@ -65,8 +66,7 @@ impl Drop for Cleanup {
                         }
                     }
                 };
-                let docker = timeout(DEADLINE, connected).await??;
-                released(&docker, &scope).await
+                released(&timeout(DEADLINE, connected).await??, &scope).await
             })
         });
         let cleaned = closed.and_then(|thread| thread.join().map_err(|_| io::Error::other("cleanup thread terminated"))).flatten();
@@ -81,7 +81,7 @@ async fn released(docker: &Docker, scope: &Scope) -> io::Result<()> {
         match names {
             Err(source) => vec![format!("list {kind}: {source}")],
             Ok(names) =>
-                stream::iter(names.into_iter().collect::<BTreeSet<_>>())
+                stream::iter(names.into_iter().unique())
                     .map(async |name| match timeout(DEADLINE, operation(&name)).await {
                         Ok(Ok(())) => None,
                         Ok(Err(source)) => Some(format!("remove {kind} `{name}`: {source}")),
@@ -100,12 +100,12 @@ async fn released(docker: &Docker, scope: &Scope) -> io::Result<()> {
         Scope::Labelled { label, value, images } => {
             let filter = || Some([("label".to_owned(), vec![format!("{label}={value}")])].into());
             let owns = |held: Option<&HashMap<String, String>>| labelled(held, *label) == Some(value.as_str());
-            let listed = async {
+            let owned = async {
                 let listed =
                     timeout(DEADLINE, docker.list_containers(Some(ListContainersOptions { all: true, filters: filter(), ..ListContainersOptions::default() }))).await?.map_err(io::Error::other)?;
                 Ok(listed.into_iter().filter(|container| owns(container.labels.as_ref())).filter_map(|container| container.id).collect())
             };
-            let containers = remove_containers(listed.await).await;
+            let containers = remove_containers(owned.await).await;
             let networks = async {
                 let listed = timeout(DEADLINE, docker.list_networks(Some(ListNetworksOptions { filters: filter() }))).await?.map_err(io::Error::other)?;
                 Ok(listed.into_iter().filter(|network| owns(network.labels.as_ref())).filter_map(|network| network.id).collect())
@@ -135,8 +135,5 @@ async fn released(docker: &Docker, scope: &Scope) -> io::Result<()> {
         remove("image", images, async |id| gone(docker.remove_image(id, None::<RemoveImageOptions>, None).await).map(drop))
     );
     let failures = [containers, networks, volumes, images].into_iter().flatten().collect::<Vec<_>>();
-    match failures.is_empty() {
-        true => Ok(()),
-        false => Err(io::Error::other(failures.join("\n"))),
-    }
+    failures.is_empty().then_some(()).ok_or_else(|| io::Error::other(failures.join("\n")))
 }

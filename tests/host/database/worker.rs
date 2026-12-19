@@ -151,7 +151,7 @@ async fn on<T>(case: &str, run: impl AsyncFnOnce(&Served) -> Result<T, Failed>) 
         Ready::Notify => None,
     };
     let expected = Wanted { name: server.name.clone(), body, started: true, gate, image: wanted.selector(), uploads: Vec::new() };
-    zirbana_docker::ready(&server.docker, &expected).await.map_err(|errors| errors.into_nonempty_iter().reduce(|first, _| first))?;
+    Box::pin(zirbana_docker::ready(&server.docker, &expected)).await.map_err(|errors| errors.into_nonempty_iter().reduce(|first, _| first))?;
     let outcome = run(&server).await;
     let cleaned = cleanup.closed().await;
     drop(held);
@@ -1178,8 +1178,8 @@ async fn stream_worker_losing_its_lease_resumes_at_the_group_s_committed_positio
             handoff.commit().await?;
             let (repeated, settled) = (hand(events, &token, None, None, 1).await?, completed(&reader, &first, Outcome::Completed).await);
             assert_eq!(settled.err().and_then(|error| error.code()), Some(Code::Lapsed), "only the replacement can settle the first entry");
-            let [(0, delivery, 2)] = repeated.as_slice() else { return Err(io::Error::other(format!("the replacement did not retry position zero: {repeated:?}")).into()) };
-            let later = hand(events, &token, Some((1, delivery)), None, 1).await?;
+            let [(0, retried, 2)] = repeated.as_slice() else { return Err(io::Error::other(format!("the replacement did not retry position zero: {repeated:?}")).into()) };
+            let later = hand(events, &token, Some((1, retried)), None, 1).await?;
             let [(1, delivery, 1)] = later.as_slice() else { return Err(io::Error::other(format!("the replacement did not reach position one: {later:?}")).into()) };
             let released = sqlx::query_scalar::<_, String>("SELECT zirbana.renew('activity', 'api/feed', $1::uuid, '0 s', 2, $2::uuid)::text").bind(&token).bind(delivery).fetch_one(events).await?;
             assert_eq!(released, "applied", "the replacement commits both entries before releasing its lease");
@@ -1248,8 +1248,8 @@ async fn a_lift_waits_on_an_open_writer_of_jobs_and_on_no_reader_so_a_lease_past
 
 #[tokio::test]
 async fn worker_contracts_share_postgresql_with_separate_databases() -> Result<(), Failed> {
+    use core::panic::AssertUnwindSafe;
     use core::pin::Pin;
-    use std::panic::AssertUnwindSafe;
 
     use futures::FutureExt;
 

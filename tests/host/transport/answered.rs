@@ -3,7 +3,6 @@ use core::net::{Ipv4Addr, Ipv6Addr};
 use core::num::NonZero;
 use core::time::Duration;
 use std::io;
-use std::path::PathBuf;
 
 use futures::{StreamExt, TryStreamExt, stream};
 use rstest::rstest;
@@ -142,13 +141,7 @@ async fn http_probe_of_a_listener_that_never_answers_stalls_once_within_ends() -
 
 #[tokio::test]
 async fn exec_probe_slower_than_a_second_passes() -> io::Result<()> {
-    let sleep = std::env::var_os("PATH")
-        .iter()
-        .flat_map(std::env::split_paths)
-        .map(|folder: PathBuf| folder.join("sleep"))
-        .find(|program| program.is_file())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "sleep was not installed in the test runner's PATH"))?;
-    assert_matches!(tried(&probe(&json!({ "exec": [sleep, "2"], "within": "5s" }))?).await, Ok(()), "a try runs for what remains of `within`, not a second");
+    assert_matches!(tried(&probe(&json!({ "exec": ["/bin/sh", "-c", "sleep 2"], "within": "5s" }))?).await, Ok(()), "a try runs for what remains of `within`, not a second");
     Ok(())
 }
 

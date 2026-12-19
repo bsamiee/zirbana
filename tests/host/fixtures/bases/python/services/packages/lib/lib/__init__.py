@@ -1,1 +1,1 @@
-word = 'lib'
+"""Workspace package the app imports."""

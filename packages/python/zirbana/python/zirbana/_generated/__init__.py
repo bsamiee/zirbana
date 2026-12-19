@@ -362,7 +362,7 @@ class Environment(TypedDict):
     """Host names and paths that reach a process, a container, or the directory, beside the routes the resolver derives."""
     scheduling: NotRequired[Scheduling]
     """Docker Engine on each machine, or one K3s cluster across them: `'machine'` unless stated."""
-    settings: NotRequired[Sequence[Set]]
+    settings: NotRequired[Sequence[Override]]
     """Values of an app's plain settings here, one row per app."""
     window: NotRequired[Window | None]
     """Hours in UTC when a step that pauses an instance's writes runs: the daily hour its instances took fewest writes, recorded and printed by every plan, unless stated."""
@@ -584,6 +584,14 @@ class Objects(TypedDict):
     public: NotRequired[bool]
     """Whether anyone reads each object without signing, a listing and every write staying signed: `false` unless stated."""
 
+class Override(TypedDict):
+    """Values of one app's plain settings in an environment."""
+
+    app: AppId
+    """The app whose settings it overrides."""
+    values: Mapping[str, str]
+    """Text of each plain setting it overrides, by the setting's key."""
+
 class Package(TypedDict):
     """A package or project folder of a Node or Python workspace, and how its build departs from its base's own."""
 
@@ -802,14 +810,6 @@ class ServerDigitaloceanDropletFields(TypedDict):
     ipv6: NotRequired[bool]
     vpc: NotRequired[str | None]
     """VPC UUID. Omit to use the regional default VPC."""
-
-class Set(TypedDict):
-    """Values of one app's plain settings in an environment."""
-
-    app: AppId
-    """The app whose settings it sets."""
-    values: Mapping[str, str]
-    """Text of each plain setting it sets, by the setting's key."""
 
 type Setting = SettingSetting | Literal["secret"]
 """A setting an app reads: a plain value with its default, or a secret the secret store holds."""
@@ -1081,7 +1081,7 @@ def backend(backend: str, /, *, apps: Sequence[App] | None = None, environments:
     """
     return _kernel.written({"backend": backend, **({"apps": apps} if apps is not None else {}), **({"environments": environments} if environments is not None else {}), **({"forms": forms} if forms is not None else {}), **({"local": local} if local is not None else {}), **({"network": network} if network is not None else {}), "schema": _version.version, **({"state": state} if state is not None else {}), **({"timeout": timeout} if timeout is not None else {})}, _kernel.Declared)
 
-def environment(name: str, /, *, apps: Sequence[App] | None = None, backup: Bucket | None = None, containers: Sequence[Container] | None = None, daemons: Sequence[Daemon] | None = None, forms: Sequence[Form] | None = None, instances: Sequence[Instance] | None = None, label: str | None = None, machines: Sequence[Machine] | None = None, members: Sequence[Member] | None = None, networks: Sequence[VirtualNetwork] | None = None, place: Sequence[Place] | None = None, postgres: Mapping[str, PostgresSetting] | None = None, routes: Sequence[Route] | None = None, scheduling: Scheduling | None = None, settings: Sequence[Set] | None = None, window: Window | None = None, zone: Zone | None = None) -> Environment:
+def environment(name: str, /, *, apps: Sequence[App] | None = None, backup: Bucket | None = None, containers: Sequence[Container] | None = None, daemons: Sequence[Daemon] | None = None, forms: Sequence[Form] | None = None, instances: Sequence[Instance] | None = None, label: str | None = None, machines: Sequence[Machine] | None = None, members: Sequence[Member] | None = None, networks: Sequence[VirtualNetwork] | None = None, place: Sequence[Place] | None = None, postgres: Mapping[str, PostgresSetting] | None = None, routes: Sequence[Route] | None = None, scheduling: Scheduling | None = None, settings: Sequence[Override] | None = None, window: Window | None = None, zone: Zone | None = None) -> Environment:
     """An environment of the backend, holding what its writer stated, each field left out at its own default or at the one the resolver derives.
 
     Args:
@@ -1148,6 +1148,15 @@ def machine(name: str, capacity: Capacity, /, *, server: Server | None = None) -
 def rustfs() -> Literal["rustfs"]:
     """The member `rustfs`, for object storage."""
     return _kernel.written("rustfs")
+
+def override(app: App, values: Mapping[str, str], /) -> Override:
+    """Values of one app's plain settings in an environment.
+
+    Args:
+        app: The app whose settings it overrides.
+        values: Text of each plain setting it overrides, by the setting's key.
+    """
+    return _kernel.written({"app": cast(AppId, _kernel.refer(app, _kernel.Accepted(kinds=("app",)), "override", "app")), "values": values})
 
 def place(thing: _kernel.Row[ProcessReference] | Container | Daemon | Instance | Callable[..., RequestPostgres] | Callable[..., RequestBucket] | Callable[..., Literal["cache"]] | Callable[..., Literal["kv"]] | Callable[..., RequestStream] | Callable[..., RequestIdentity], /, *, on: Machine | Sequence[Machine] | Form | None = None, replicas: int | None = None) -> Place:
     """Where a thing of an environment runs, and how many copies run.
@@ -1256,15 +1265,6 @@ def route(target: _kernel.Row[ProcessReference] | Container | Callable[..., Requ
 
 def existing(id: str, /, *, port: int | None = None, private: bool | None = None, user: UserName | None = None) -> ServerExisting:
     return _kernel.written({"existing": {"id": id, **({"port": port} if port is not None else {}), **({"private": private} if private is not None else {}), **({"user": user} if user is not None else {})}})
-
-def set(app: App, values: Mapping[str, str], /) -> Set:
-    """Values of one app's plain settings in an environment.
-
-    Args:
-        app: The app whose settings it sets.
-        values: Text of each plain setting it sets, by the setting's key.
-    """
-    return _kernel.written({"app": cast(AppId, _kernel.refer(app, _kernel.Accepted(kinds=("app",)), "set", "app")), "values": values})
 
 def setting(setting: str, /) -> SettingSetting:
     """A plain value, with its default."""

@@ -56,7 +56,7 @@ async fn an_image_built_here_runs_on_a_machine_that_pulled_it_by_digest_through_
     let app = Name::try_new("proof")?;
     let machine = machine().await?;
     let docker = dialed(&machine)?;
-    let (registry, bridge, volume, base, pin) = tokio::join!(
+    let (service, bridge, volume, base, pin) = tokio::join!(
         local.inspect_container(REGISTRY, None),
         local.inspect_network(NETWORK, None),
         local.inspect_volume(REGISTRY),
@@ -64,9 +64,9 @@ async fn an_image_built_here_runs_on_a_machine_that_pulled_it_by_digest_through_
         local.inspect_image(PIN, None::<InspectImageOptions>)
     );
     let introduced = |name: &str, present: bool| (!present).then(|| name.to_owned()).into_iter().collect();
-    let images = [BASE, PIN].into_iter().zip([held(base)?, held(pin)?]).filter_map(|(name, present)| (!present).then(|| name.to_owned()));
+    let images = [BASE, PIN].into_iter().zip([held(base)?, held(pin)?]).filter(|&(_, present)| !present).map(|(name, _)| name.to_owned());
     let local_cleanup =
-        Cleanup::named(&local, introduced(REGISTRY, held(registry)?), introduced(NETWORK, held(bridge)?), introduced(REGISTRY, held(volume)?), core::iter::once(built.clone()).chain(images).collect());
+        Cleanup::named(&local, introduced(REGISTRY, held(service)?), introduced(NETWORK, held(bridge)?), introduced(REGISTRY, held(volume)?), core::iter::once(built.clone()).chain(images).collect());
     let outcome = async {
         let (machined, own) = (observe_daemon(&docker).await?, observe_daemon(&local).await?);
         let built = App { dockerfile: &file, builder: &own.platform, platform: &machined.platform, snapshot: &taken, served: &repository, env: &BTreeMap::new(), rebuild: "0", name: &built };
@@ -87,14 +87,14 @@ async fn an_image_built_here_runs_on_a_machine_that_pulled_it_by_digest_through_
             let closed = route.close().await;
             pulled?;
             closed?;
-            let pulled = pulling.elapsed();
+            let took = pulling.elapsed();
             let trial = Project::Fixture { label: run.parse()?, home: None, scope: None };
             let body = ContainerCreateBody { image: Some(image.name), cmd: Some(vec!["cat".to_owned(), "/proof.txt".to_owned()]), labels: Some(labels(&trial)), ..ContainerCreateBody::default() };
             docker.create_container(Some(CreateContainerOptions { name: Some(run.clone()), ..CreateContainerOptions::default() }), body).await?;
             docker.start_container(&run, None).await?;
             docker.wait_container(&run, None).try_collect::<Vec<_>>().await?;
             let said = docker.logs(&run, Some(LogsOptions { stdout: true, ..LogsOptions::default() })).map_ok(|output| output.into_bytes().to_vec()).try_concat().await?;
-            tokio::io::stdout().write_all(format!("a pull through the forward on port {port} took {pulled:?}\n").as_bytes()).await?;
+            tokio::io::stdout().write_all(format!("a pull through the forward on port {port} took {took:?}\n").as_bytes()).await?;
             Ok::<_, Box<dyn core::error::Error>>(String::from_utf8(said)?)
         }
         .await;

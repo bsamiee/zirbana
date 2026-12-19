@@ -117,7 +117,7 @@ async fn a_connection_renews_the_deadline_of_an_expiring_container_and_its_own_l
         let relabelled = labelled().await?;
         let project = project(&local("")?.backend, &Name::try_new("local").map_err(io::Error::other)?);
         let ProjectObservation { listed, .. } = observe_project(&docker, &project, const { NonZero::new(1).unwrap() }).await.map_err(Unrenewed::Containers)?;
-        let container = listed.into_iter().find(|held| held.names.iter().flatten().any(|listed| listed == &format!("/{name}"))).ok_or(Unrenewed::Unlisted)?;
+        let container = listed.into_iter().find(|held| held.names.iter().flatten().any(|alias| alias == &format!("/{name}"))).ok_or(Unrenewed::Unlisted)?;
         let file = kept(EngineHome::User(home.path()), Own::Deadline { id: container.id.as_deref().ok_or(Unrenewed::Unlisted)? });
         let inspected = docker.inspect_container(&name, None).await?;
         let networks = inspected.network_settings.and_then(|settings| settings.networks).unwrap_or_default();

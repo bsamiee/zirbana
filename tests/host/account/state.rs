@@ -1,7 +1,8 @@
 use core::assert_matches;
+use core::panic::AssertUnwindSafe;
 use std::env::VarError;
 use std::io;
-use std::panic::{AssertUnwindSafe, resume_unwind};
+use std::panic::resume_unwind;
 use std::process::Stdio;
 
 use age::x25519::Identity;
@@ -91,14 +92,14 @@ async fn conditional_writes_on_r2_keep_one_holder_and_preserve_its_records_after
     let (ann, bob, root) = (run("ann")?, run("bob")?, Identity::generate());
     let first = Revision::new(ann.started);
     let second = Revision::new(ann.started);
-    let ran = AssertUnwindSafe(async {
+    let ran = AssertUnwindSafe(Box::pin(async {
         let (mut holder, named, rejected) = match tokio::join!(store.lock(unit.clone(), &ann), store.lock(unit.clone(), &bob)) {
             (Ok(lock), Err(refused)) => (lock, ann, refused),
             (Err(refused), Ok(lock)) => (lock, bob, refused),
             (Err(failure), Err(_)) => return Err(failure.into()),
             (Ok(_), Ok(_)) => return Err(Untried::Race),
         };
-        assert_matches!(rejected, StateError::Held { holder, .. } if *holder == named);
+        assert_matches!(rejected, StateError::Held { holder: held, .. } if *held == named);
         holder.seal(ObjectKind::Credentials, &root, b"test credentials").await?;
         holder.seal(ObjectKind::History(first), &root, b"first").await?;
         holder.seal(ObjectKind::History(second), &root, b"second").await?;
@@ -134,11 +135,11 @@ async fn conditional_writes_on_r2_keep_one_holder_and_preserve_its_records_after
         assert_eq!(store.open(&unit, ObjectKind::Credentials, &root).await?, Some(b"test credentials".to_vec()));
         assert_eq!(store.unlock(unit.clone()).await?, None);
         Ok::<_, Untried>(())
-    })
+    }))
     .catch_unwind()
     .await;
     let cleaned = stream::iter([key, first.object(&backend, &unit), second.object(&backend, &unit)])
-        .then(async |key| own.delete_object().bucket(&bucket).key(key).send().await.map_err(aws_sdk_s3::Error::from).map_err(Box::new))
+        .then(async |record| own.delete_object().bucket(&bucket).key(record).send().await.map_err(aws_sdk_s3::Error::from).map_err(Box::new))
         .collect::<Vec<_>>()
         .await;
     ran.unwrap_or_else(|panic| resume_unwind(panic))?;
@@ -161,6 +162,6 @@ async fn backblaze_s3_explicitly_refuses_the_conditional_put() -> Result<(), Unt
         own.delete_object().bucket(&bucket).key(&key).send().await.map_err(aws_sdk_s3::Error::from).map_err(Box::new)?;
     }
     assert_matches!(&refused, Err(StateError::Unconditional { bucket: refused }) if *refused == bucket);
-    assert!(remaining.is_empty());
+    assert_eq!(remaining, Vec::<String>::new());
     Ok(())
 }

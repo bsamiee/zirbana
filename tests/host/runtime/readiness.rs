@@ -120,9 +120,9 @@ async fn gated(docker: &Docker, case: &str, stated: &str, stop: Stop) -> Result<
             [("type".to_owned(), vec!["container".to_owned()]), ("event".to_owned(), vec!["start".to_owned()]), ("label".to_owned(), vec![format!("{}={}", Label::Project, Project::Helper)])].into(),
         );
         let events = docker.events(Some(EventsOptions { since: Some(since.clone()), filters, ..EventsOptions::default() }));
-        let own = events.try_filter_map(async |event| {
-            let Some(id) = event.actor.and_then(|actor| actor.id) else { return Ok(None) };
-            let current = zirbana_docker::inspect_container(docker, &id).await.map_err(io::Error::other).map_err(bollard::errors::Error::from)?;
+        let own = events.try_filter_map(async |started| {
+            let Some(helper) = started.actor.and_then(|actor| actor.id) else { return Ok(None) };
+            let current = zirbana_docker::inspect_container(docker, &helper).await.map_err(io::Error::other).map_err(bollard::errors::Error::from)?;
             Ok(current.and_then(|held| held.host_config).and_then(|host| host.network_mode).filter(|network| network == &namespace))
         });
         time::timeout(Duration::from_secs(10), pin!(own).try_next()).await.map_err(io::Error::from)??.ok_or_else(|| io::Error::other("the container never entered its readiness probe"))?;

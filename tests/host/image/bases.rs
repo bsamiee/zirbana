@@ -60,8 +60,10 @@ const PYTHON: &[&str] = &[
     "services/uv.lock",
     "services/apps/ingest/pyproject.toml",
     "services/apps/ingest/ingest/__init__.py",
+    "services/apps/ingest/ingest/main.py",
     "services/packages/lib/pyproject.toml",
     "services/packages/lib/lib/__init__.py",
+    "services/packages/lib/lib/word.py",
     "services/packages/other/pyproject.toml",
 ];
 

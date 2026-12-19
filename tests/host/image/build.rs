@@ -49,9 +49,9 @@ async fn two_builds_of_one_tree_give_one_image_id() -> Result<(), Box<dyn core::
     let (_committed, taken) = committed().await?;
     let docker = local_docker().await?;
     let repository = unique("host-build");
-    let [first, second] = [format!("{repository}:once"), format!("{repository}:twice")];
-    let cleanup = Cleanup::images(&docker, vec![first.clone(), second.clone()]);
-    let outcome = async { Ok::<_, Trial>((filed(&taken, &first).await?, filed(&taken, &second).await?)) }.await;
+    let [once, twice] = ["once", "twice"].map(|tag| format!("{repository}:{tag}"));
+    let cleanup = Cleanup::images(&docker, vec![once.clone(), twice.clone()]);
+    let outcome = async { Ok::<_, Trial>((filed(&taken, &once).await?, filed(&taken, &twice).await?)) }.await;
     let cleaned = cleanup.closed().await;
     let (first, second) = outcome?;
     cleaned?;

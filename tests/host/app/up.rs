@@ -1,4 +1,5 @@
 use core::error::Error;
+use core::net::Ipv4Addr;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -36,7 +37,7 @@ async fn up_builds_declared_processes_and_exec_reuses_their_parts() -> Result<()
     let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
     let runner = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("packages/javascript/zirbana/definition.ts");
     fs_err::tokio::write(root.path().join("package.json"), r#"{"type":"module"}"#).await?;
-    let local = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let local = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let port = local.local_addr()?.port();
     drop(local);
     let definition = DEFINITION.replace("<version>", env!("CARGO_PKG_VERSION")).replace("<backend>", &backend).replace("<port>", &port.to_string());
@@ -46,12 +47,12 @@ async fn up_builds_declared_processes_and_exec_reuses_their_parts() -> Result<()
     let manifest = r#"{"name":"portfolio","version":"1.0.0","engines":{"node":"^24"},"packageManager":"pnpm@13.0.0-alpha.0"}"#;
     fs_err::tokio::write(app.join("package.json"), manifest).await?;
     fs_err::tokio::write(app.join("pnpm-lock.yaml"), include_str!("../fixtures/bases/lone/pnpm-lock.yaml")).await?;
-    let server = r#"const http = require('node:http');
+    let server = "const http = require('node:http');
 const database = new URL(process.env.ZIRBANA_DB_URL);
 const pool = new URL(process.env.ZIRBANA_DB_POOL_URL);
 const body = JSON.stringify({ database: database.hostname, pool: pool.hostname, log: process.env.ZIRBANA_LOG_LEVEL });
 http.createServer((_, response) => response.end(body)).listen(Number(process.env.PORT), '0.0.0.0');
-"#;
+";
     fs_err::tokio::write(app.join("server.js"), server).await?;
     let git = |arguments: &[&str]| {
         let mut command = Command::new("git");
@@ -83,14 +84,14 @@ http.createServer((_, response) => response.end(body)).listen(Number(process.env
         let mut up = run(&["up"]).stdout(Stdio::piped()).spawn()?;
         let mut lines = BufReader::new(up.stdout.take().ok_or_else(|| io::Error::other("up has no stdout"))?).lines();
         let complete = |text: &String| text.starts_with("process `web`");
-        let output = stream::try_unfold((&mut lines, false), async |(reader, done)| match done {
-            true => Ok::<_, io::Error>(None),
-            false => Ok(reader.next_line().await?.map(|line| {
-                let done = complete(&line);
-                (line, (reader, done))
+        let printing = stream::try_unfold(Some(&mut lines), async |unfinished| match unfinished {
+            None => Ok::<_, io::Error>(None),
+            Some(reader) => Ok(reader.next_line().await?.map(|line| {
+                let remaining = (!complete(&line)).then_some(reader);
+                (line, remaining)
             })),
         });
-        let printed = time::timeout(Duration::from_mins(10), output.try_collect::<Vec<_>>()).await??;
+        let printed = time::timeout(Duration::from_mins(10), printing.try_collect::<Vec<_>>()).await??;
         assert!(printed.last().is_some_and(complete), "up stopped before readiness: {printed:?}");
         let held = containers().await?;
         let web = docker.inspect_container(&format!("{project}.app.portfolio.web"), None).await?;
@@ -104,13 +105,13 @@ http.createServer((_, response) => response.end(body)).listen(Number(process.env
         let output =
             run(&["exec", "portfolio", "--", "node", "--print", "JSON.stringify([process.env.ZIRBANA_DB_URL,process.env.ZIRBANA_DB_POOL_URL,process.env.ZIRBANA_DB_READ_URL])"]).output().await?;
         assert!(output.status.success(), "exec exited with {}", output.status);
-        let [direct_url, pool_url, read_url]: [String; 3] = serde_json::from_slice(&output.stdout)?;
+        let [direct_url, pool_url, read_url] = zirbana_document::read::<[String; 3]>(&output.stdout)?;
         let login = async |url: &str| {
             let mut connection = PgConnection::connect(url).await?;
             Ok::<_, Box<dyn Error>>(sqlx::query_scalar::<_, String>("SELECT current_user::text").fetch_one(&mut connection).await?)
         };
-        let (writer, pool, reader) = time::timeout(Duration::from_mins(1), async { tokio::try_join!(login(&direct_url), login(&pool_url), login(&read_url)) }).await??;
-        assert_eq!([writer.as_str(), pool.as_str(), reader.as_str()], ["portfolio_db", "portfolio_db", "portfolio_db_read"], "host exec reaches the writer and read-only roles and the pool");
+        let (writer, pool, reader) = time::timeout(Duration::from_mins(1), async { tokio::join!(login(&direct_url), login(&pool_url), login(&read_url)) }).await?;
+        assert_eq!([writer?, pool?, reader?], ["portfolio_db", "portfolio_db", "portfolio_db_read"], "host exec reaches the writer and read-only roles and the pool");
         let beside = containers().await?;
         let ids = |listed: &BTreeMap<String, ContainerSummary>| listed.values().filter_map(|summary| summary.id.clone()).collect::<Vec<_>>();
         assert_eq!(ids(&beside), ids(&held), "exec reuses existing parts without launching app processes");

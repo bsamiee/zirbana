@@ -210,6 +210,13 @@ fn typed(site: Site<'_, '_>, node: &Node<'_>, referred: bool, words: &BTreeSet<&
             Shape::Null | Shape::String | Shape::Integer | Shape::Boolean | Shape::List { item: _, non_empty: _ } | Shape::Map(_) | Shape::Record(_) => false,
         }
     }
+    fn primitive<'read, 'description>(read: &'read Description<'description>, node: &'read Node<'description>) -> Option<&'read Node<'description>> {
+        match &node.shape {
+            Shape::Null | Shape::String | Shape::Integer | Shape::Boolean => node.role.is_none().then_some(node),
+            Shape::Named { name, required: _ } => read.shapes.get(name).and_then(|(_, named)| primitive(read, named)),
+            Shape::Word(_) | Shape::List { item: _, non_empty: _ } | Shape::Map(_) | Shape::Record(_) | Shape::Union(_) => None,
+        }
+    }
     let read = site.read;
     let passed = description::valued(read, node);
     match &node.shape {
@@ -242,6 +249,11 @@ fn typed(site: Site<'_, '_>, node: &Node<'_>, referred: bool, words: &BTreeSet<&
             let value = typed(site, &field.node, false, words);
             (name, description::lines(&field.node), field.required, nullable(field, value))
         })),
+        Shape::Union(members)
+            if let Some(primitives) = members.iter().map(|member| primitive(read, member)).collect::<Option<Vec<_>>>()
+                && let [first, ..] = primitives.as_slice()
+                && primitives.iter().map(|held| &held.shape).all_equal() =>
+            typed(site, first, referred, words),
         Shape::Union(members) => {
             let open = members.iter().any(|member| known(read, member));
             let members = members.iter().map(|member| match description::uncalled(read, member).filter(|_| referred) {

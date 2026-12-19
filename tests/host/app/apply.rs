@@ -222,9 +222,9 @@ async fn image_written_with_no_tag_resolves_to_latest_by_digest() -> Result<(), 
     }
     .await;
     let cleaned = cleanup.closed().await;
-    let (container, latest) = run?;
+    let (used, pulled) = run?;
     cleaned?;
-    assert!(latest.is_some() && container == latest, "a container declaring {REPOSITORY} uses the image at latest");
+    assert!(pulled.is_some() && used == pulled, "a container declaring {REPOSITORY} uses the image at latest");
     Ok(())
 }
 

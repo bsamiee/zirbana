@@ -322,7 +322,7 @@ export type Environment = {
     /** Docker Engine on each machine, or one K3s cluster across them: `'machine'` unless stated. */
     readonly scheduling?: Scheduling;
     /** Values of an app's plain settings here, one row per app. */
-    readonly settings?: ReadonlyArray<Set>;
+    readonly settings?: ReadonlyArray<Override>;
     /** Hours in UTC when a step that pauses an instance's writes runs: the daily hour its instances took fewest writes, recorded and printed by every plan, unless stated. */
     readonly window?: Window | null;
     /** Zone its routes, its directory, and its mail answer under, where a route names no zone of its own. */
@@ -430,7 +430,7 @@ export type Instance = {
 };
 
 /** An IPv4 or IPv6 address with prefix length */
-export type IpNet = Ipv4Net | Ipv6Net;
+export type IpNet = string;
 
 /** An IPv4 address with prefix length */
 export type Ipv4Net = string;
@@ -530,6 +530,14 @@ export type Objects = {
     readonly name?: string;
     /** Whether anyone reads each object without signing, a listing and every write staying signed: `false` unless stated. */
     readonly public?: boolean;
+};
+
+/** Values of one app's plain settings in an environment. */
+export type Override = {
+    /** The app whose settings it overrides. */
+    readonly app: `app:${string}`;
+    /** Text of each plain setting it overrides, by the setting's key. */
+    readonly values: { readonly [key: string]: string };
 };
 
 /** A package or project folder of a Node or Python workspace, and how its build departs from its base's own. */
@@ -719,14 +727,6 @@ export type Server = {
         /** VPC UUID. Omit to use the regional default VPC. */
         readonly vpc?: string | null;
     };
-};
-
-/** Values of one app's plain settings in an environment. */
-export type Set = {
-    /** The app whose settings it sets. */
-    readonly app: `app:${string}`;
-    /** Text of each plain setting it sets, by the setting's key. */
-    readonly values: { readonly [key: string]: string };
 };
 
 /** A setting an app reads: a plain value with its default, or a secret the secret store holds. */
@@ -1050,6 +1050,16 @@ export function rustfs(): "rustfs" {
 }
 
 /**
+ * Values of one app's plain settings in an environment.
+ *
+ * @param app The app whose settings it overrides.
+ * @param values Text of each plain setting it overrides, by the setting's key.
+ */
+export function override(app: App, values: { readonly [key: string]: string }): Override {
+    return written({ app: refer<`app:${string}`>(app, { kinds: ["app"] }, "override", "app"), values: values });
+}
+
+/**
  * Where a thing of an environment runs, and how many copies run.
  *
  * @param thing What it places: a process of an app, a container, a daemon, an instance, or a part's builder passed uncalled for its derived instance.
@@ -1185,16 +1195,6 @@ export function existing(id: string, options: {
     };
 } {
     return written({ existing: { ...options, id: id } });
-}
-
-/**
- * Values of one app's plain settings in an environment.
- *
- * @param app The app whose settings it sets.
- * @param values Text of each plain setting it sets, by the setting's key.
- */
-export function set(app: App, values: { readonly [key: string]: string }): Set {
-    return written({ app: refer<`app:${string}`>(app, { kinds: ["app"] }, "set", "app"), values: values });
 }
 
 /** A plain value, with its default. */

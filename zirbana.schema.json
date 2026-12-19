@@ -1241,7 +1241,7 @@
           "description": "Values of an app's plain settings here, one row per app.",
           "type": "array",
           "items": {
-            "$ref": "#/$defs/Set"
+            "$ref": "#/$defs/Override"
           }
         },
         "window": {
@@ -2185,6 +2185,41 @@
       },
       "additionalProperties": false
     },
+    "Override": {
+      "description": "Values of one app's plain settings in an environment.",
+      "type": "object",
+      "properties": {
+        "app": {
+          "description": "The app whose settings it overrides.",
+          "$ref": "#/$defs/Id_app"
+        },
+        "values": {
+          "description": "Text of each plain setting it overrides, by the setting's key.",
+          "type": "object",
+          "additionalProperties": false,
+          "patternProperties": {
+            "^[A-Za-z][A-Za-z0-9]*$": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "app",
+        "values"
+      ],
+      "x-zirbana": {
+        "builder": {
+          "module": "zirbana",
+          "name": "override",
+          "positional": [
+            "app",
+            "values"
+          ]
+        }
+      }
+    },
     "Package": {
       "description": "A package or project folder of a Node or Python workspace, and how its build departs from its base's own.",
       "type": "object",
@@ -3068,41 +3103,6 @@
           }
         }
       ]
-    },
-    "Set": {
-      "description": "Values of one app's plain settings in an environment.",
-      "type": "object",
-      "properties": {
-        "app": {
-          "description": "The app whose settings it sets.",
-          "$ref": "#/$defs/Id_app"
-        },
-        "values": {
-          "description": "Text of each plain setting it sets, by the setting's key.",
-          "type": "object",
-          "additionalProperties": false,
-          "patternProperties": {
-            "^[A-Za-z][A-Za-z0-9]*$": {
-              "type": "string"
-            }
-          }
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "app",
-        "values"
-      ],
-      "x-zirbana": {
-        "builder": {
-          "module": "zirbana",
-          "name": "set",
-          "positional": [
-            "app",
-            "values"
-          ]
-        }
-      }
     },
     "Setting": {
       "description": "A setting an app reads: a plain value with its default, or a secret the secret store holds.",

@@ -113,9 +113,9 @@ async fn an_unheld_credential_refuses_only_its_own_image(#[case] written: Option
         let registry = Registry::from(reference);
         match written {
             None => assert_matches!(failure, ImageError::Refused(refusals) if matches!(refusals.split_first(), (
-                Refusal::Unresolved { subject: Subject::Image(image), names: Subject::Registry(host), .. }, []
-            ) if *image == reference.whole() && *host == registry)),
-            Some(_) => assert_matches!(failure, ImageError::Unsigned { reference: image, host, source } if image == reference.whole() && host == registry
+                Refusal::Unresolved { subject: Subject::Image(unresolved), names: Subject::Registry(host), .. }, []
+            ) if *unresolved == reference.whole() && *host == registry)),
+            Some(_) => assert_matches!(failure, ImageError::Unsigned { reference: unsigned, host, source } if unsigned == reference.whole() && host == registry
                 && matches!(source.as_ref(), AuthConfigError::Unread { path, category: Category::Data } if path.to_string() == "auths.ghcr.io")),
         }
     }

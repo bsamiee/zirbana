@@ -18,22 +18,29 @@ const entries = (search: string) => sql`
 const sign = async (request: IncomingMessage) =>
     sql`INSERT INTO entries (message) VALUES (${await text(request)}) RETURNING id, message`;
 
+const answer = async (request: IncomingMessage): Promise<readonly [status: number, body: unknown]> => {
+    const { pathname, searchParams } = new URL(request.url ?? '/', 'http://localhost');
+    switch (`${request.method} ${pathname}`) {
+        case 'GET /': return [200, await entries(searchParams.get('q') ?? '')];
+        case 'POST /': return [201, await sign(request)];
+        default: return [404, { error: 'No such endpoint' }];
+    }
+};
+
+const unavailable = (error: unknown) => {
+    console.error(error);
+    return [500, { error: 'Guestbook unavailable' }] as const;
+};
+
 // --- [COMPOSITION] ---------------------------------------------------------------------
 
-const server = createServer(async (request, response) => {
-    const { pathname, searchParams } = new URL(request.url ?? '/', 'http://localhost');
-    const send = (status: number, body: unknown) => response.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body));
-    try {
-        switch (`${request.method} ${pathname}`) {
-            case 'GET /': return send(200, await entries(searchParams.get('q') ?? ''));
-            case 'POST /': return send(201, await sign(request));
-            default: return send(404, { error: 'No such endpoint' });
-        }
-    } catch (error) {
-        console.error(error);
-        return send(500, { error: 'Guestbook unavailable' });
-    }
+const server = createServer((request, response) => {
+    void answer(request).catch(unavailable).then(([status, body]) => response.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body)));
 });
 
 server.listen(Number(process.env.PORT), '0.0.0.0');
-process.once('SIGTERM', () => server.close(() => void sql.end()));
+process.once('SIGTERM', () => {
+    server.close(() => {
+        void sql.end();
+    });
+});

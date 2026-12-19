@@ -122,7 +122,7 @@ pub struct Environment {
     pub routes: Vec<Route> = Vec::new(),
     #[schemars(description = "Values of an app's plain settings here, one row per app.")]
     #[serde(default)]
-    pub settings: Vec<Set> = Vec::new(),
+    pub settings: Vec<Override> = Vec::new(),
     #[schemars(description = "Containers of this environment.")]
     #[serde(default)]
     pub containers: Vec<Container> = Vec::new(),
@@ -351,11 +351,11 @@ impl<'de> Tagged<'de> for Target {
 #[derive(Debug, PartialEq, Eq, Deserialize, JsonSchema)]
 #[schemars(description = "Values of one app's plain settings in an environment.")]
 #[serde(deny_unknown_fields)]
-#[schemars(transform = Role::Builder { name: "set", module: "zirbana", positional: vec!["app", "values"] })]
-pub struct Set {
-    #[schemars(description = "The app whose settings it sets.")]
+#[schemars(transform = Role::Builder { name: "override", module: "zirbana", positional: vec!["app", "values"] })]
+pub struct Override {
+    #[schemars(description = "The app whose settings it overrides.")]
     pub app: Id<{ Kind::App }>,
-    #[schemars(description = "Text of each plain setting it sets, by the setting's key.")]
+    #[schemars(description = "Text of each plain setting it overrides, by the setting's key.")]
     #[serde_as(deserialize_as = "MapPreventDuplicates<_, Text>")]
     pub values: BTreeMap<Key, String>,
 }
@@ -465,7 +465,7 @@ pub(crate) fn broken(document: &Document) -> impl Iterator<Item = Refusal> {
             let routed = zoneless.into_iter().chain(misnamed).chain(unported).chain(claimed).collect::<Vec<_>>();
             let rows = duplicates(environment.instances.iter().map(|instance| &instance.id), within.clone())
                 .chain(duplicates(environment.place.iter().map(|row| Subject::from(Row::Place { thing: row.thing.clone() })), within.clone()))
-                .chain(duplicates(environment.settings.iter().map(|row| Subject::from(Row::Set { app: row.app.clone() })), within.clone()))
+                .chain(duplicates(environment.settings.iter().map(|row| Subject::from(Row::Override { app: row.app.clone() })), within.clone()))
                 .chain(duplicates(addressed.iter().map(address), within.clone()));
             let names = addressed.iter().map(|(_, zone, subdomain)| ((zone.clone(), subdomain.clone()), within.clone())).collect::<Vec<_>>();
             let listed = environment.apps.iter().flatten().collect::<BTreeSet<_>>().into_iter().filter_map(|app| found(&declared, environment, &within, app).err());
@@ -509,8 +509,8 @@ pub(crate) fn broken(document: &Document) -> impl Iterator<Item = Refusal> {
                 let unheld = unheld.map(|form| unhonored(row.clone(), Field::On, By::Form(Box::new(form)), &within));
                 iter::chain(missing, outside).chain(unheld).collect::<Vec<_>>()
             });
-            let settings = environment.settings.iter().map(|Set { app, values }| {
-                let subject = Subject::from(Row::Set { app: app.clone() });
+            let settings = environment.settings.iter().map(|Override { app, values }| {
+                let subject = Subject::from(Row::Override { app: app.clone() });
                 let stated = found(&declared, environment, &subject, app)?;
                 Ok(values.keys().map(move |key| (app, subject.clone(), key, stated.settings.get(key))))
             });

@@ -379,12 +379,17 @@ pub fn modules(read: &Description<'_>) -> Result<Vec<(PathBuf, String)>, NEVec<C
             let builder_names = builders.iter().map(|builder| spelled(builder.name));
             let modules = submodules().map(|vendor| dotted(vendor).1.to_owned());
             let names = shapes.chain(identity_names()).chain(builder_names).chain(modules).sorted().collect::<Vec<_>>();
+            let imported = names.iter().sorted_by_cached_key(|name| name.to_lowercase());
             let exports = quote! {
-                from ._generated import (
-                    $(for name in &names => $name,$['\r'])
+                $(docstring(["Builders of a definition, and the shapes they return."]))
+                $['\n']
+                from $(module.package)._generated import (
+                    $(for name in imported => $name,$['\r'])
                 )
                 $['\n']
-                __all__ = [$(for name in &names join (, ) => $(quoted(name)))]
+                __all__ = [
+                    $(for name in &names => $(quoted(name)),$['\r'])
+                ]
             };
             (path, exports)
         });

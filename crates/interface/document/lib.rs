@@ -48,7 +48,7 @@ pub use bases::{Base, Crate, Dotnet, Files, Package, SOURCE, SOURCE_DATE_EPOCH};
 pub use category::{Category, Part, Served, Slot};
 pub use decode::{Document, Schema, decoded};
 pub use dns::{AzureDnsZone, CloudflareZone, DomainZone, GoogleDnsZone, Route53Zone, Zone};
-pub use environment::{Environment, Instance, Move, On, Place, Route, Scheduling, Serve, Set, Target, Weekday, Window, answered};
+pub use environment::{Environment, Instance, Move, On, Override, Place, Route, Scheduling, Serve, Target, Weekday, Window, answered};
 pub use host::{Os, SYSTEM, Scope, Supervisor};
 pub use identity::{Id, Kind, LOCAL, Owner, ProcessReference, Thing, ZoneId, reserved};
 pub use keep::{Attempts, Http, HttpPath, Keep, Lifetime, LifetimeDiscriminants, Port, Probe, Ready, Renew, Restart, Signal, Start, Stop};

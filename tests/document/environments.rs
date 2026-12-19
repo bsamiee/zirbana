@@ -44,7 +44,7 @@ fn production_id() -> Result<Subject, Refusal> { thing(Kind::Environment, "produ
 
 fn row(thing: Thing) -> Subject { Subject::from(Row::Place { thing }) }
 
-fn set_row(app: &str) -> Result<Subject, Refusal> { Ok(Subject::from(Row::Set { app: id(&format!("app:{app}"))? })) }
+fn override_row(app: &str) -> Result<Subject, Refusal> { Ok(Subject::from(Row::Override { app: id(&format!("app:{app}"))? })) }
 
 fn address(subdomain: Option<&str>, path: Option<&str>) -> Result<Subject, Refusal> {
     let zone = ZoneId { domain: Domain::try_new("example.com")? };
@@ -168,20 +168,23 @@ fn place_row_breaking_a_rule_is_refused_by_its_row(#[case] fields: &str, #[case]
     r#""instances":[{"part":"postgres","id":"instance:main"},{"part":"cache","id":"instance:main"}]"#,
     || Ok(vec![Refusal::Duplicate { subject: thing(Kind::Instance, "main")?, by: nebts![production_id()?] }])
 )]
-#[case::set_row_of_an_app_the_backend_lacks(r#""settings":[{"app":"app:shop","values":{"logLevel":"warn"}}]"#, || Ok(vec![unresolved(set_row("shop")?, thing(Kind::App, "shop")?, Subject::Backend)]))]
-#[case::set_row_of_a_missing_key_and_a_secret(
+#[case::override_of_an_app_the_backend_lacks(
+    r#""settings":[{"app":"app:shop","values":{"logLevel":"warn"}}]"#,
+    || Ok(vec![unresolved(override_row("shop")?, thing(Kind::App, "shop")?, Subject::Backend)])
+)]
+#[case::override_of_a_missing_key_and_a_secret(
     r#""settings":[{"app":"app:portfolio","values":{"logLevel":"warn","stripeKey":"sk_live","theme":"dark"}}]"#,
     || Ok(vec![
-        unresolved(set_row("portfolio")?, Subject::Owner(Owner::App { app: id("app:portfolio")?, key: Key::try_new("theme")? }), thing(Kind::App, "portfolio")?),
-        Refusal::Unhonored { subject: Box::new(set_row("portfolio")?), field: Field::Value(Key::try_new("stripeKey")?), by: By::Secret, within: Box::new(production_id()?) },
+        unresolved(override_row("portfolio")?, Subject::Owner(Owner::App { app: id("app:portfolio")?, key: Key::try_new("theme")? }), thing(Kind::App, "portfolio")?),
+        Refusal::Unhonored { subject: Box::new(override_row("portfolio")?), field: Field::Value(Key::try_new("stripeKey")?), by: By::Secret, within: Box::new(production_id()?) },
     ])
 )]
-#[case::second_set_row_the_first_of_no_value(
+#[case::second_override_the_first_of_no_value(
     r#""settings":[{"app":"app:portfolio","values":{}},{"app":"app:portfolio","values":{"logLevel":"error"}}]"#,
-    || Ok(vec![Refusal::Duplicate { subject: set_row("portfolio")?, by: nebts![production_id()?] }])
+    || Ok(vec![Refusal::Duplicate { subject: override_row("portfolio")?, by: nebts![production_id()?] }])
 )]
 fn reference_breaking_a_rule_is_refused_by_what_names_it(#[case] fields: &str, #[case] want: fn() -> Result<Vec<Refusal>, Refusal>) -> Result<(), Refusal> {
-    assert_refusals(&production(fields), checked, &want()?, "an app, a queue, an instance, or a set row, refused once by what names it");
+    assert_refusals(&production(fields), checked, &want()?, "an app, a queue, an instance, or an override, refused once by what names it");
     Ok(())
 }
 

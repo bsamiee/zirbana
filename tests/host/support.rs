@@ -104,6 +104,6 @@ pub(crate) async fn session(home: &std::path::Path) -> io::Result<tokio::process
         .spawn()?;
     let output = child.stdout.take().ok_or_else(|| io::Error::other("the session process opened no stdout"))?;
     let line = time::timeout(Duration::from_secs(10), BufReader::new(output).lines().next_line()).await??.ok_or_else(|| io::Error::other("the session process closed before serving"))?;
-    let answer: Value = serde_json::from_str(&line)?;
+    let answer = zirbana_document::read::<Value>(line.as_bytes()).map_err(io::Error::other)?;
     answer.get("result").is_some().then_some(child).ok_or_else(|| io::Error::other(format!("the session process refused to start: {answer}")))
 }

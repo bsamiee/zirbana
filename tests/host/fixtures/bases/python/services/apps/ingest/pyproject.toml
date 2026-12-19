@@ -5,7 +5,7 @@ requires-python = ">=3.14"
 dependencies = ["lib"]
 
 [project.scripts]
-ingest = "ingest:main"
+ingest = "ingest.main:main"
 
 [tool.uv.sources]
 lib = { workspace = true }

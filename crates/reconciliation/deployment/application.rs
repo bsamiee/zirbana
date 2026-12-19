@@ -198,7 +198,7 @@ async fn retired(docker: &Docker, project: &Project, labels: Option<&HashMap<Str
 
 fn fingerprint(value: &impl serde::Serialize) -> Result<String, DeploymentError> { Ok(hex::encode(hmac_sha256::Hash::hash(&serde_jcs::to_vec(value)?))) }
 
-pub(crate) fn overrides<'environment>(app: &App, environment: &'environment Environment) -> Option<&'environment zirbana_document::Set> {
+pub(crate) fn overrides<'environment>(app: &App, environment: &'environment Environment) -> Option<&'environment zirbana_document::Override> {
     environment.settings.iter().find(|setting| setting.app == app.id)
 }
 

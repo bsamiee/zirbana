@@ -5,7 +5,7 @@ use zirbana_docker::{Docker, configured, endpoint, local, stopped};
 use zirbana_document::SYSTEM;
 use zirbana_plan::EngineHome;
 
-fn user_home() -> io::Result<PathBuf> { env::home_dir().ok_or_else(|| io::Error::other("no home holds the Docker configuration")) }
+fn user_home() -> io::Result<PathBuf> { env::var_os("HOME").map(PathBuf::from).ok_or_else(|| io::Error::other("no home holds the Docker configuration")) }
 
 pub(crate) fn docker_socket() -> io::Result<PathBuf> {
     let home = user_home()?;
