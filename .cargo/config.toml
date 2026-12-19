@@ -15,3 +15,15 @@ checksum-freshness         = true
 feature-unification        = true
 embed-metadata             = false
 profile-hint-mostly-unused = true
+
+[profile.dev.package.aws-sdk-iam]
+hint-mostly-unused = true
+
+[profile.dev.package.rsdo]
+hint-mostly-unused = true
+
+[profile.dev.package.azure_mgmt_compute]
+hint-mostly-unused = true
+
+[profile.dev.package.azure_mgmt_network]
+hint-mostly-unused = true

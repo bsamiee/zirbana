@@ -123,8 +123,60 @@ async function installedLauncher(output: string, cwd: string) {
     assert.deepEqual(reachable, native.map(({ data }) => data.name));
 }
 
-const material = async (source: string) => (await promises.readFile(new URL(source, import.meta.url), 'utf8')).replaceAll('{version}', version);
-const nugetConfig = await material('nuget/nuget.config');
+const pyproject = `[project]
+name = "consumer"
+version = "0.0.0"
+requires-python = ">=3.15"
+
+[dependency-groups]
+dev = ["zirbana==${version}"]
+
+[tool.uv]
+find-links = ["../../wheels"]
+no-index = true
+`;
+const nugetConfig = `<?xml version="1.0" encoding="utf-8"?>
+<configuration>
+  <packageSources>
+    <clear />
+    <add key="trial" value="../../feed" />
+    <add key="nuget.org" value="https://api.nuget.org/v3/index.json" />
+  </packageSources>
+  <packageSourceMapping>
+    <packageSource key="trial">
+      <package pattern="Zirbana" />
+    </packageSource>
+    <packageSource key="nuget.org">
+      <package pattern="*" />
+    </packageSource>
+  </packageSourceMapping>
+</configuration>
+`;
+const testProject = `<Project Sdk="MSTest.Sdk/4.5.3">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Zirbana" Version="${version}" PrivateAssets="all" />
+  </ItemGroup>
+</Project>
+`;
+const engineTests = `using Zirbana;
+
+namespace Trial.Tests;
+
+[TestClass]
+public sealed class EngineTests
+{
+    [TestMethod]
+    public void EngineStartsFromTheTestOutput()
+    {
+        Assert.StartsWith(AppContext.BaseDirectory, Engine.Path);
+        Assert.AreEqual(0, Engine.Run("--version"));
+    }
+}
+`;
 const app = 'zirbana-trial-backend.cs';
 const managers: {
     name: string;
@@ -135,12 +187,12 @@ const managers: {
 }[] = [
     { name: 'npm', files: javascript, install: ['npm', 'install', '--ignore-scripts', '--no-audit', '--no-fund'], start: ['npx', '--no', '--', 'zirbana', 'emit'], verify: installedLauncher },
     { name: 'pnpm', files: javascript, install: ['pnpm', 'install', '--ignore-scripts'], start: ['pnpm', 'exec', 'zirbana', 'emit'], verify: installedLauncher },
-    { name: 'uv', files: { 'backend.py': 'from zirbana import backend\n\ntools = backend("tools")\n', 'pyproject.toml': await material('uv/pyproject.toml') },
+    { name: 'uv', files: { 'backend.py': 'from zirbana import backend\n\ntools = backend("tools")\n', 'pyproject.toml': pyproject },
         install: ['uv', 'sync', '--no-build'], start: ['uv', 'run', '--no-sync', 'zirbana', 'emit'], verify: emitted },
-    { name: 'dotnet', files: { [app]: await material(`nuget/${app}`), 'nuget.config': nugetConfig },
+    { name: 'dotnet', files: { [app]: `#:package Zirbana@${version}\nreturn Run(args);\n`, 'nuget.config': nugetConfig },
         install: ['dotnet', 'build', app], start: ['dotnet', 'run', '--file', app, '--no-build', '--', '--version'], verify: (output: string) => { assert.equal(output.trim(), `${main.name} ${version}`); } },
-    { name: 'dotnet-test', files: { 'Trial.Tests.csproj': await material('nuget/Trial.Tests.csproj'), 'EngineTests.cs': await material('nuget/EngineTests.cs'),
-        'global.json': await material('nuget/global.json'), 'nuget.config': nugetConfig },
+    { name: 'dotnet-test', files: { 'Trial.Tests.csproj': testProject, 'EngineTests.cs': engineTests,
+        'global.json': JSON.stringify({ test: { runner: 'Microsoft.Testing.Platform' } }), 'nuget.config': nugetConfig },
         install: ['dotnet', 'build'], start: ['dotnet', 'test', '--no-build', '--minimum-expected-tests', '1'] },
 ];
 await test(`release consumers on ${rid}`, { concurrency: 2 }, async (suite) => {
