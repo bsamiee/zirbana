@@ -4,9 +4,12 @@
   # --- [INPUTS] -------------------------------------------------------------------------
 
   inputs = {
+    rust-overlay.url = "github:oxalica/rust-overlay";
+    rust-overlay.inputs.nixpkgs.follows = "nixpkgs";
     platform = {
       url = "github:bsamiee/Parametric_Forge";
       inputs = {
+        rust-overlay.follows = "rust-overlay";
         nix-darwin.follows = "";
         home-manager.follows = "";
         nix-index-database.follows = "";
@@ -42,7 +45,12 @@
           # --- [SLICES]
 
           devEnvs.slices = {
-            base.packages = [ pkgs.bash ];
+            base = {
+              packages = [ pkgs.bash ] ++ lib.optionals isLinux [ pkgs.perl pkgs.pkg-config ];
+              variables = lib.optionalAttrs isLinux {
+                PKG_CONFIG_PATH = lib.makeSearchPath "lib/pkgconfig" [ pkgs.openssl.dev ];
+              };
+            };
             python = {
               requires = [ "base" ];
               python.sdk = null;
@@ -78,55 +86,15 @@
               requires = [ "base" ];
               packages = [ pkgs.regclient.regctl ];
             };
-            gate-test = {
-              requires = [ "install" ];
-              rust = { };
-              packages = [
-                pkgs.cargo-insta
-                pkgs.local.cargo-nextest
-                pkgs.local.ty
-                pkgs.sccache
-              ];
-            };
-            gate-lint = {
-              requires = [ "base" ];
-              rust.aliases.stable = {
-                channel = "stable";
-                components = [ "clippy" ];
-              };
-              packages = [
-                pkgs.local.cargo-nextest
-                pkgs.sccache
-              ]
-              ++ lib.optionals isLinux [
-                pkgs.local.cargo-zigbuild
-                pkgs.zig
-              ];
-            };
-            gate.requires = [
-              "gate-test"
-              "gate-lint"
-            ];
-            lint = {
-              requires = [ "pins" ];
-              packages = [
-                pkgs.cargo-deny
-                pkgs.cargo-shear
-                pkgs.local.cargo-dylint
-                pkgs.local.ruff
-                pkgs.local.tombi
-              ];
-            };
             default = {
               requires = [
-                "gate"
-                "lint"
+                "install"
                 "regctl"
               ];
+              rust = { };
               packages = [
-                pkgs.cargo-mutants
-              ]
-              ++ lib.optionals (!isLinux) [
+                pkgs.local.cargo-nextest
+                pkgs.local.ty
                 pkgs.local.cargo-zigbuild
                 pkgs.zig
               ];

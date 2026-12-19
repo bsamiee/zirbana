@@ -51,6 +51,27 @@
         "type": "github"
       }
     },
+    "niks3": {
+      "inputs": {
+        "nixpkgs": [
+          "platform",
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1797585618,
+        "narHash": "sha256-3y9gxZd/D8Pb63U/lonJGWemw9s+Df7cM/Lv8eKbajw=",
+        "owner": "Mic92",
+        "repo": "niks3",
+        "rev": "51e30e3dfbd46b0954a885267737a8b1fe30cb6e",
+        "type": "github"
+      },
+      "original": {
+        "owner": "Mic92",
+        "repo": "niks3",
+        "type": "github"
+      }
+    },
     "nix-wrapper-modules": {
       "inputs": {
         "nixpkgs": [
@@ -93,6 +114,7 @@
         "home-manager": [],
         "import-tree": "import-tree",
         "llm-agents": [],
+        "niks3": "niks3",
         "nix-darwin": [],
         "nix-index-database": [],
         "nix-wrapper-modules": "nix-wrapper-modules",
@@ -101,16 +123,18 @@
         "nixpkgs": "nixpkgs",
         "opnix": [],
         "pyproject-nix": "pyproject-nix",
-        "rust-overlay": "rust-overlay",
+        "rust-overlay": [
+          "rust-overlay"
+        ],
         "treefmt-nix": "treefmt-nix",
         "uv2nix": "uv2nix"
       },
       "locked": {
-        "lastModified": 1797586096,
-        "narHash": "sha256-t0LrT+hsbb3zXwDf5BteLf4DaPr/O6s+pHiJiAO982g=",
+        "lastModified": 1797685292,
+        "narHash": "sha256-H8OlhIS2QYPJ0ct0t93EzO2nDBKD7XW2c2B340LDAvU=",
         "owner": "bsamiee",
         "repo": "Parametric_Forge",
-        "rev": "a5650ad0d4e7605d35a742016f96b58ff995e525",
+        "rev": "a4c4c751bd90bdfb9b2b1bc4d08f75c6d21de0a8",
         "type": "github"
       },
       "original": {
@@ -150,22 +174,22 @@
           "platform",
           "nixpkgs"
         ],
-        "platform": "platform"
+        "platform": "platform",
+        "rust-overlay": "rust-overlay"
       }
     },
     "rust-overlay": {
       "inputs": {
         "nixpkgs": [
-          "platform",
           "nixpkgs"
         ]
       },
       "locked": {
-        "lastModified": 1797011676,
-        "narHash": "sha256-KXEAssYuJ2WRdhxEYNBnWWFpcAk7MFJwJxNb5y35FHc=",
+        "lastModified": 1797666009,
+        "narHash": "sha256-gPhZtT84P9Pfr4iiGoQPn3jgxgXrdl/mejqc9wBjgiU=",
         "owner": "oxalica",
         "repo": "rust-overlay",
-        "rev": "50e7fb59e4cb12a3371e42eebfb392fe9ffc963d",
+        "rev": "de366177c8e99842f0abb5cc74fcff8dadda5e9e",
         "type": "github"
       },
       "original": {

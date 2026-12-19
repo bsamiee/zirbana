@@ -1,8 +1,8 @@
 [toolchain]
-channel    = "nightly-2026-11-12" # Nightly Rasm's dylint library builds on, both repositories move together
+channel    = "nightly-2026-12-19"
 profile    = "minimal"
-components = ["clippy", "rustfmt", "rust-analyzer", "rust-src", "rust-docs-json", "llvm-tools", "rustc-dev"] # `rustc-dev` for the build of Rasm's lint library
-targets    = [ # The engine's three platforms, and the worker's two glibc ones its Node binding publishes beside them
+components = ["clippy", "rustfmt", "rust-analyzer", "rust-src"]
+targets    = [
     "aarch64-apple-darwin",
     "x86_64-unknown-linux-musl",
     "aarch64-unknown-linux-musl",

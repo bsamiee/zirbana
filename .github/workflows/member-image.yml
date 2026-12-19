@@ -7,7 +7,7 @@ on:
         branches: [main]
         paths:
             - nix/postgres.nix
-            - nix/pgschema-postgres-19.patch
+            - nix/pgschema-*.patch
             - flake.nix
             - flake.lock
             - crates/interface/document/members/postgres.rs
@@ -45,18 +45,17 @@ jobs:
               timeout-minutes: &net 5
               with:
                   persist-credentials: false
-                  sparse-checkout: |-
-                      crates/interface/document/members/postgres.rs
-                      nix/postgres.nix
+                  sparse-checkout: crates/interface/document/members/postgres.rs
                   sparse-checkout-cone-mode: false
             - id: image
-              name: Read the systems, name, and tag of the image
+              name: Read the Linux runners and PostgreSQL release
+              env:
+                  RUNNERS: ${{ vars.CI_RUNNERS }}
               run: |-
                   mapfile -d '' -t planned < <(jq -Rn --raw-output0 \
-                    --rawfile pg crates/interface/document/members/postgres.rs \
-                    --rawfile nix nix/postgres.nix '
+                    --rawfile pg crates/interface/document/members/postgres.rs '
                     ($pg | capture("const PIN: &str = \"(?<name>[^:\"]+):(?<tag>[0-9]+)@sha256:[0-9a-f]+\";")) as {$name, $tag}
-                    | ([$nix | scan("(?:x86_64|aarch64)-linux")] | unique) as $systems
+                    | (env.RUNNERS | fromjson | keys | map(select(endswith("-linux")))) as $systems
                     | ({$systems, $name, $tag} | tojson),
                       "### Member image plan\n\n| Field | Value |\n| --- | --- |\n| Image | `\($name):\($tag)` |\n| Systems | `\($systems | join(", "))` |"
                   ')
@@ -111,41 +110,40 @@ jobs:
               env: &ghcr
                   TOKEN: ${{ github.token }}
               run: regctl registry login "${NAME%%/*}" --user "$GITHUB_ACTOR" --pass-stdin <<<"$TOKEN"
-            - name: Build and push the platform image by digest
+            - name: Build and push the standard and spatial images by digest
               env:
                   SYSTEM: ${{ matrix.system }}
                   NIKS3: ${{ steps.cache.outputs.binary-dir }}
                   NIKS3_SERVER_URL: ${{ steps.nix.outputs.upload-url }}
                   TOKEN: ${{ steps.cache.outputs.auth-token-script }}
               run: |-
-                  SECONDS=0
-                  stream="$(nix build --no-update-lock-file --no-link --print-out-paths ".#packages.$SYSTEM.postgres-image")"
-                  [[ -z "$NIKS3" ]] || "$NIKS3/niks3" push --stdin --auth-token-script "$TOKEN" <<<"$stream"
-                  "$stream" >"$RUNNER_TEMP/image.tar"
-                  build_s=$SECONDS
-                  SECONDS=0
-                  layout="ocidir://$RUNNER_TEMP/oci:$TAG"
-                  regctl image import "$layout" "$RUNNER_TEMP/image.tar"
-                  digest="$(regctl image digest "$layout")"
-                  regctl image copy "$layout" "$NAME@$digest"
-                  push_s=$SECONDS
-                  read -r size_mib _ < <(du -m "$RUNNER_TEMP/image.tar")
-                  printf '%s\n' "$digest" >"$RUNNER_TEMP/digest"
-                  printf '### Platform image (%s)\n\n| Metric | Value |\n| --- | --- |\n| Digest | \140%s\140 |\n| Archive size | \140%s MiB\140 |\n| Nix build and cache upload | \140%ss\140 |\n| OCI import and push | \140%ss\140 |\n| Store path | \140%s\140 |\n' \
-                    "$SYSTEM" "$digest" "$size_mib" "$build_s" "$push_s" "$stream" >>"$GITHUB_STEP_SUMMARY"
-            - name: Upload platform digest
+                  mkdir "$RUNNER_TEMP/digests"
+                  for suffix in '' -spatial; do
+                    tag="$TAG$suffix"
+                    layout="ocidir://$RUNNER_TEMP/oci:$tag"
+                    stream="$(nix build --no-update-lock-file --no-link --print-out-paths ".#packages.$SYSTEM.postgres$suffix-image")"
+                    [[ -z "$NIKS3" ]] || "$NIKS3/niks3" push --stdin --auth-token-script "$TOKEN" <<<"$stream"
+                    "$stream" >"$RUNNER_TEMP/image.tar"
+                    regctl image import "$layout" "$RUNNER_TEMP/image.tar"
+                    rm "$RUNNER_TEMP/image.tar"
+                    digest="$(regctl image digest "$layout")"
+                    regctl image copy "$layout" "$NAME@$digest"
+                    printf '%s\n' "$digest" >"$RUNNER_TEMP/digests/$tag"
+                    printf '%s • %s:%s • %s\n\n' "$SYSTEM" "$NAME" "$tag" "$digest" >>"$GITHUB_STEP_SUMMARY"
+                  done
+            - name: Upload platform digests
               uses: actions/upload-artifact@v7.0.2
               timeout-minutes: *net
               with:
                   name: digest-${{ matrix.system }}
-                  path: ${{ runner.temp }}/digest
+                  path: ${{ runner.temp }}/digests
                   if-no-files-found: error
                   overwrite: true
 
     # --- [PUBLISH]
 
     publish:
-        name: Publish the image index
+        name: Publish the two image indexes
         needs: [plan, build]
         runs-on: ${{ fromJSON(vars.CI_RUNNERS)['x86_64-linux'].runner }}
         timeout-minutes: ${{ fromJSON(vars.CI_RUNNERS)['x86_64-linux'].timeout }}
@@ -158,6 +156,7 @@ jobs:
         env: *image
         outputs:
             digest: ${{ steps.index.outputs.digest }}
+            spatial: ${{ steps.index.outputs.spatial }}
         steps:
             - *checkout
             - name: Setup Nix environment
@@ -179,13 +178,16 @@ jobs:
               name: Push the OCI index by digest
               timeout-minutes: *net
               run: |-
-                  mapfile -t digests < <(cat "$RUNNER_TEMP"/digests/digest-*/digest)
-                  wait "$!"
-                  digest="$(regctl index create "$NAME" --by-digest "${digests[@]/#/--digest=}" \
-                    --annotation "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY")"
-                  printf 'digest=%s\n' "$digest" >>"$GITHUB_OUTPUT"
-                  printf '### OCI image index\n\n| Field | Value |\n| --- | --- |\n| Image | \140%s:%s\140 |\n| Index digest | \140%s\140 |\n| Platform count | \140%s\140 |\n' \
-                    "$NAME" "$TAG" "$digest" "${#digests[@]}" >>"$GITHUB_STEP_SUMMARY"
+                  for suffix in '' -spatial; do
+                    tag="$TAG$suffix"
+                    mapfile -t digests < <(cat "$RUNNER_TEMP"/digests/digest-*/"$tag")
+                    wait "$!"
+                    digest="$(regctl index create "$NAME" --by-digest "${digests[@]/#/--digest=}" \
+                      --annotation "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY")"
+                    output="${suffix#-}"
+                    printf '%s=%s\n' "${output:-digest}" "$digest" >>"$GITHUB_OUTPUT"
+                    printf '%s:%s • %s platforms • %s\n\n' "$NAME" "$tag" "${#digests[@]}" "$digest" >>"$GITHUB_STEP_SUMMARY"
+                  done
             - name: Attest image provenance
               uses: actions/attest@v4.2.2
               timeout-minutes: *net
@@ -193,11 +195,21 @@ jobs:
                   subject-name: ${{ env.NAME }}
                   subject-digest: ${{ steps.index.outputs.digest }}
                   push-to-registry: true
-            - name: Tag the index
+            - name: Attest spatial image provenance
+              uses: actions/attest@v4.2.2
+              timeout-minutes: *net
+              with:
+                  subject-name: ${{ env.NAME }}
+                  subject-digest: ${{ steps.index.outputs.spatial }}
+                  push-to-registry: true
+            - name: Tag the indexes
               timeout-minutes: *net
               env:
                   DIGEST: ${{ steps.index.outputs.digest }}
-              run: regctl image copy "$NAME@$DIGEST" "$NAME:$TAG"
+                  SPATIAL: ${{ steps.index.outputs.spatial }}
+              run: |-
+                  regctl image copy "$NAME@$SPATIAL" "$NAME:$TAG-spatial"
+                  regctl image copy "$NAME@$DIGEST" "$NAME:$TAG"
 
     # --- [PROPOSE]
 
@@ -216,18 +228,13 @@ jobs:
               name: Pin the member image to the published index
               env:
                   DIGEST: ${{ needs.publish.outputs.digest }}
+                  SPATIAL: ${{ needs.publish.outputs.spatial }}
               run: |-
-                  mapfile -t pins < <(git grep --files-with-matches --fixed-strings "\"$NAME:$TAG@sha256:" -- crates || [[ $? -eq 1 ]])
-                  wait "$!"
-                  (( ! ${#pins[@]} )) || sed -i -E "s#\"$NAME:$TAG@sha256:[0-9a-f]{64}\"#\"$NAME:$TAG@$DIGEST\"#" "${pins[@]}"
-                  mapfile -t changed_files < <(git diff --name-only)
-                  wait "$!"
-                  IFS=,
-                  changed="${changed_files[*]}"
-                  unset IFS
-                  printf 'changed=%s\n' "$changed" >>"$GITHUB_OUTPUT"
-                  printf '### Member image pin proposal\n\n| Field | Value |\n| --- | --- |\n| Target digest | \140%s\140 |\n| Changed files | \140%s\140 |\n' \
-                    "$DIGEST" "${changed:-none}" >>"$GITHUB_STEP_SUMMARY"
+                  sed -i -E \
+                    -e "s|\"$NAME:$TAG@sha256:[0-9a-f]{64}\"|\"$NAME:$TAG@$DIGEST\"|" \
+                    -e "s|\"$NAME:$TAG-spatial@sha256:[0-9a-f]{64}\"|\"$NAME:$TAG-spatial@$SPATIAL\"|" \
+                    crates/interface/document/members/postgres.rs
+                  printf 'changed=%s\n' "$(git diff --name-only)" >>"$GITHUB_OUTPUT"
             - name: Open or update the pin pull request
               if: ${{ steps.pin.outputs.changed != '' }}
               timeout-minutes: *net
